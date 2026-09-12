@@ -30,7 +30,7 @@ else
   echo "== Phase 0 skipped: $SEID_URL unreachable"
 fi
 
-FIXTURE="$SPECS_DIR/vectors/fixtures/autobahn-713715-h698.tar.gz"
+FIXTURE="$SPECS_DIR/vectors/fixtures/chain-713715-h698.tar.gz"
 if [ -f "$FIXTURE" ]; then
   echo "== Phase 1: golden corpus vs native seth on the fixture"
   tmp=$(mktemp -d)

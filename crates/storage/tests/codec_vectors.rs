@@ -37,7 +37,7 @@ fn golden_codec_vectors() {
     for (path, v) in vectors {
         let name = path.display();
         match v["encoding"].as_str().unwrap() {
-            "flatkv/account-row" => {
+            "state/account-row" => {
                 let row = AccountData::decode(&unhex(&v["value"]))
                     .unwrap()
                     .expect("present");
@@ -60,7 +60,7 @@ fn golden_codec_vectors() {
                     "{name}"
                 );
             }
-            "receiptdb/value-v1" => {
+            "receipt/value-v1" => {
                 let raw = unhex(&v["value"]);
                 let r = decode_receipt_value(&raw).unwrap();
                 let want = &v["decoded_protobuf"];
@@ -90,7 +90,7 @@ fn golden_codec_vectors() {
                 );
                 assert_eq!(json, v["json_rpc_result"], "{name}");
             }
-            "rlp/legacy-tx-hash" => {
+            "tx/legacy-hash" => {
                 let raw = unhex(&v["raw"]);
                 assert!(seth_codec::rlp::is_tx_envelope(&raw), "{name}");
                 assert_eq!(hex::encode_prefixed(keccak256(&raw)), v["hash"], "{name}");

@@ -58,6 +58,17 @@ fn main() {
                     .unwrap_or_default()
             );
         }
+        "meta" => {
+            let receipts = seth_storage::receipt::ReceiptStore::open(
+                &root.join("data/ledger/receipt/littidx"),
+            )
+            .unwrap();
+            println!("receipt_earliest={}", receipts.earliest_version().unwrap());
+            let db = BlockDb::open(&root.join("blockdb")).unwrap();
+            println!("block_latest={:?}", db.latest_number().unwrap());
+            let snap = current_snapshot_dir(&root.join("data/state_commit/flatkv")).unwrap();
+            println!("state_height={}", FlatKv::open(&snap).unwrap().height());
+        }
         other => panic!("unknown subcommand {other}"),
     }
 }

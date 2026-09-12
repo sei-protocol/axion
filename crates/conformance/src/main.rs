@@ -1,9 +1,10 @@
 //! Differential JSON-RPC harness.
 //!
-//! * `record`  — send a request list to a running `seid`, store each request/response pair as a
+//! * `record`  — send a request list to a running reference node, store each request/response pair as a
 //!   golden vector (`source: "recorded"`). Requests may carry a precomputed `expected` value for
-//!   methods the upstream does not serve (`source: "derived"`); when `--fallback` is given and
-//!   the upstream answers `-32601`, the fallback endpoint's answer is stored (`source: "<name>"`).
+//!   methods the reference node does not serve (`source: "derived"`); when `--fallback` is given
+//!   and the reference node answers `-32601`, the fallback endpoint's answer is stored
+//!   (`source: "<name>"`).
 //! * `replay`  — send every vector in a corpus to a target and diff the reply against the vector.
 //! * `diff`    — send a request list to two endpoints and diff their live replies.
 //!
@@ -22,7 +23,7 @@ use serde_json::{json, Value};
 #[derive(Parser)]
 #[command(
     version,
-    about = "Record, replay and diff JSON-RPC corpora against seid and seth"
+    about = "Record, replay and diff JSON-RPC corpora against a reference node and a client"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -36,10 +37,11 @@ enum Cmd {
         /// JSON Lines file of `{"name", "method", "params", ["expected"]}` requests.
         #[arg(long)]
         requests: PathBuf,
-        /// Endpoint of the reference implementation (real seid).
+        /// Endpoint of the reference node.
         #[arg(long, default_value = "http://127.0.0.1:8545")]
-        seid: String,
-        /// Endpoint consulted when seid answers "method not found", recorded as `source=<name>`.
+        reference: String,
+        /// Endpoint consulted when the reference node answers "method not found", recorded as
+        /// `source=<name>`.
         #[arg(long)]
         fallback: Option<String>,
         #[arg(long, default_value = "seth")]
@@ -193,7 +195,7 @@ async fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Record {
             requests,
-            seid,
+            reference,
             fallback,
             fallback_name,
             out,
@@ -204,7 +206,7 @@ async fn main() -> Result<()> {
                 let (expected, source) = match &spec.expected {
                     Some(e) => (e.clone(), "derived".to_string()),
                     None => {
-                        let got = call(&client, &seid, &spec.method, &spec.params).await?;
+                        let got = call(&client, &reference, &spec.method, &spec.params).await?;
                         match (&fallback, is_method_not_found(&got)) {
                             (Some(fb), true) => (
                                 call(&client, fb, &spec.method, &spec.params).await?,

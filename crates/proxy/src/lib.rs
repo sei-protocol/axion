@@ -1,4 +1,4 @@
-//! Forwards JSON-RPC payloads to an upstream EVM-only `seid`.
+//! Forwards JSON-RPC payloads to a reference node.
 //!
 //! Payloads are relayed byte-for-byte as parsed JSON, so anything `seth` does not (yet) serve
 //! natively behaves exactly as the upstream does, including its error codes and messages.

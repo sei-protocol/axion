@@ -1,26 +1,26 @@
-//! The EVM-only receipt store (sei-chain `sei-db/ledger_db/receipt`, `littidx` backend).
+//! The receipt table (`specs/encoding/README.md`, "Receipt records").
 //!
-//! Receipts for one block are concatenated into a single LittDB value keyed by
-//! `blockNumber(8) || part(4)`; each transaction hash is a secondary key aliasing exactly its
-//! receipt's byte range. A receipt value is `0x01 | blockNumber u64 | txOffset u32 | txLength u32`
-//! followed by the protobuf `Receipt`; any other leading byte marks a legacy bare protobuf body.
+//! A receipt value is `0x01 || block_number(8) || tx_offset(4) || tx_length(4) || Receipt`; any
+//! other leading byte marks a legacy bare protobuf body. The retention floor `m:earliest` lives in
+//! a separate metadata database and can move while the table is open.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use prost::Message;
-use seth_codec::proto::evm::Receipt;
+use seth_codec::proto::receipt::Receipt;
 
-use crate::litt::LittTable;
-use crate::pebble::PebbleDb;
+use crate::engine::litt::LittTable;
+use crate::engine::pebble::PebbleDb;
+use crate::layout::ReceiptDirs;
 use crate::{Error, KvReader, Result};
 
 const RECEIPT_DATA_V1: u8 = 1;
-/// `receiptEarliestVersionKey` in the pebble tag index: the KeepRecent retention floor.
+/// Metadata key holding the retention floor.
 const EARLIEST_VERSION_KEY: &[u8] = b"m:earliest";
 const V1_HEADER_LEN: usize = 1 + 8 + 4 + 4;
-/// How long a cached retention floor is trusted before the tag index is re-read.
+/// How long a cached retention floor is trusted before the metadata database is re-read.
 const FLOOR_TTL: Duration = Duration::from_secs(1);
 
 /// Decodes a stored receipt value into its protobuf record.
@@ -50,11 +50,11 @@ pub fn decode_receipt_value(raw: &[u8]) -> Result<Receipt> {
 }
 
 /// Read-only receipt lookups by transaction hash.
-pub struct ReceiptStore {
+pub struct ReceiptTable {
     table: LittTable,
     index_dir: PathBuf,
-    /// Receipts below this block are pruned even when litt still holds their bytes lazily.
-    /// A read-only pebble handle is a point-in-time view, so the index is reopened to refresh it.
+    /// Receipts below this block are not available even when their bytes are still present.
+    /// A read-only handle is a point-in-time view, so the database is reopened to refresh it.
     floor: Mutex<(Instant, u64)>,
 }
 
@@ -71,20 +71,11 @@ fn read_floor(index_dir: &Path) -> Result<u64> {
     }
 }
 
-impl ReceiptStore {
-    /// Opens the store rooted at `dir` — the `ledger/receipt/littidx` directory of an EVM-only node.
-    pub fn open(dir: &Path) -> Result<Self> {
-        let marker = dir.join("receipt-backend.txt");
-        if let Ok(text) = std::fs::read_to_string(&marker) {
-            if !text.contains("littidx") {
-                return Err(Error::Unsupported {
-                    what: "receipt backend",
-                    detail: text.trim().replace('\n', " "),
-                });
-            }
-        }
-        let table = LittTable::open(&dir.join("littdb").join("receipts"))?;
-        let index_dir = dir.join("log-index");
+impl ReceiptTable {
+    /// Opens the receipt table and its metadata database.
+    pub fn open(dirs: &ReceiptDirs) -> Result<Self> {
+        let table = LittTable::open(&dirs.table)?;
+        let index_dir = dirs.metadata.clone();
         let floor = read_floor(&index_dir)?;
         Ok(Self {
             table,
@@ -94,7 +85,7 @@ impl ReceiptStore {
     }
 
     /// The retention floor: receipts in blocks below it read as unknown.
-    pub fn earliest_version(&self) -> Result<u64> {
+    pub fn retention_floor(&self) -> Result<u64> {
         let mut cached = self.floor.lock().unwrap();
         if cached.0.elapsed() >= FLOOR_TTL {
             *cached = (Instant::now(), read_floor(&self.index_dir)?);
@@ -108,7 +99,7 @@ impl ReceiptStore {
             return Ok(None);
         };
         let r = decode_receipt_value(&raw)?;
-        let floor = self.earliest_version()?;
+        let floor = self.retention_floor()?;
         if floor > 0 && r.block_number < floor {
             return Ok(None);
         }

@@ -1,4 +1,4 @@
-# Phase 0: every method is proxied; seth in proxy mode must answer exactly like seid.
+# Phase 0: every method is forwarded; the client in proxy mode must answer exactly like the reference node.
 {"name": "receipt_known", "method": "eth_getTransactionReceipt", "params": ["0x82bd494c03d4d33ed7df16bb29ecb7efe7fed7a78e896544329bd183cd8e3b6c"]}
 {"name": "receipt_unknown", "method": "eth_getTransactionReceipt", "params": ["0xabababababababababababababababababababababababababababababababab"]}
 {"name": "receipt_err_short_hash", "method": "eth_getTransactionReceipt", "params": ["0x12"]}

@@ -1,20 +1,19 @@
-//! Read-only access to the on-disk state an EVM-only `seid` validator writes.
+//! Read-only access to the state records defined in `specs/encoding/README.md`.
 //!
-//! * [`KvReader`] is the engine-neutral point-lookup trait. [`pebble::PebbleDb`] implements it on
-//!   top of a Go/cgo shim around `cockroachdb/pebble` (the engine FlatKV uses); [`MemKv`] is an
-//!   in-memory implementation for tests. Nothing above this trait knows which engine is in use.
-//! * [`flatkv`] opens the `account/`, `code/`, `storage/`, `misc/` sub-databases of one FlatKV
-//!   snapshot and decodes account, code and storage rows.
-//! * [`litt`] reads sealed and in-progress LittDB segments directly from their `.keys`/`.values`
-//!   files; [`receipt`] and [`blockdb`] build the receipt store and Autobahn block store on it.
+//! * [`KvReader`] is the engine-neutral point-lookup trait; [`MemKv`] is an in-memory
+//!   implementation for tests. Nothing above this trait knows which engine is in use.
+//! * [`state`] reads the `account`, `code`, `storage` and `misc` tables at one snapshot height
+//!   and decodes account, code and storage rows. [`keys`] builds their physical keys.
+//! * [`receipts`] and [`blocks`] read the receipt and block tables.
+//! * [`engine`] holds the adapters for the concrete engines a data directory may use.
+//! * [`layout`] maps a node data directory onto the tables above.
 
-pub mod blockdb;
-pub mod flatkv;
+pub mod blocks;
+pub mod engine;
 pub mod keys;
-pub mod litt;
-#[cfg(feature = "pebble")]
-pub mod pebble;
-pub mod receipt;
+pub mod layout;
+pub mod receipts;
+pub mod state;
 
 use std::collections::HashMap;
 use std::sync::RwLock;

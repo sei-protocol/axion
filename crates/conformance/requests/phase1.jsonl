@@ -1,4 +1,4 @@
-# Phase 1 point-query corpus; state vectors assume the autobahn-713715-h698 fixture.
+# Phase 1 point-query corpus; state vectors assume the chain-713715-h698 fixture.
 {"name": "loader_nonce_862_block_698", "method": "eth_getTransactionReceipt", "params": ["0x22cf447ad87de4bd81f58c28952e5a2b587e35e0b213d134d4ef2fbd8c97ccd8"]}
 {"name": "loader_nonce_863_block_699", "method": "eth_getTransactionReceipt", "params": ["0x09f5a2f457eb466a3d5d61f215b409b862d1657710fc4229f04549a78ba1e1f6"]}
 {"name": "loader_nonce_1500_block_1216", "method": "eth_getTransactionReceipt", "params": ["0xad46526d8d2641782fabd91bd3b4c2defda3f29c2ff5d13e4bbfec39fa37e185"]}
@@ -10,7 +10,7 @@
 {"name": "err_non_string_hash", "method": "eth_getTransactionReceipt", "params": [12]}
 {"name": "err_missing_0x_prefix", "method": "eth_getTransactionReceipt", "params": ["82bd494c03d4d33ed7df16bb29ecb7efe7fed7a78e896544329bd183cd8e3b6c"]}
 {"name": "err_too_many_arguments", "method": "eth_getTransactionReceipt", "params": ["0x82bd494c03d4d33ed7df16bb29ecb7efe7fed7a78e896544329bd183cd8e3b6c", "x"]}
-{"name": "chain_id_713715", "method": "eth_chainId", "params": [], "expected": {"result": "0xae3f3"}, "note": "autobahn evmonly chain ID 713715"}
+{"name": "chain_id_713715", "method": "eth_chainId", "params": [], "expected": {"result": "0xae3f3"}, "note": "chain ID 713715"}
 {"name": "min_gas_price_1gwei", "method": "eth_gasPrice", "params": [], "expected": {"result": "0x3b9aca00"}, "note": "EVM-only minimum gas price 1 gwei"}
 {"name": "loader_latest", "method": "eth_getBalance", "params": ["0x70997970C51812dc3A010C7d01b50e0d17dc79C8", "latest"], "expected": {"result": "0xffffffffffffffffffffffffffffffffffffbf9d3a3ebc4ca1"}, "note": "2^200 base balance minus 863 transfers of 1 wei at 21000 gas * 1 gwei"}
 {"name": "dead_latest", "method": "eth_getBalance", "params": ["0x000000000000000000000000000000000000dEaD", "latest"], "expected": {"result": "0x10000000000000000000000000000000000000000000000035f"}, "note": "dEaD holds the base balance plus 863 wei received"}

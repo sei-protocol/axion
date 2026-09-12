@@ -1,26 +1,25 @@
-//! JSON rendering of a stored [`Receipt`](crate::proto::evm::Receipt).
+//! JSON rendering of a stored [`Receipt`](crate::proto::receipt::Receipt).
 //!
-//! Mirrors `encodeReceipt` in sei-chain `giga/evmonly/rpc/receipt.go`: the on-disk record
-//! carries no block hash (the executor does not know it yet), so the caller supplies the
-//! Autobahn block header hash resolved at read time.
+//! The stored record carries no block hash, so the caller supplies the header hash of the
+//! block that contains the transaction (see `specs/rpc/README.md`, "Receipts").
 
 use alloy_primitives::{Address, B256, U256};
 use serde_json::{json, Map, Value};
 
-use crate::proto::evm::Receipt;
+use crate::proto::receipt::Receipt;
 
-/// Big-endian minimal hex encoding used by go-ethereum's `hexutil.Uint64` / `hexutil.Big`.
+/// Minimal hex quantity encoding (`0x0`, no leading zeros).
 pub fn hex_u64(v: u64) -> String {
     format!("0x{v:x}")
 }
 
-/// Minimal hex encoding for a 256-bit quantity (`hexutil.Big`).
+/// Minimal hex quantity encoding for a 256-bit value.
 pub fn hex_u256(v: U256) -> String {
     format!("0x{v:x}")
 }
 
 fn parse_address(s: &str) -> Address {
-    // common.HexToAddress: tolerant parse, garbage becomes zero-padded bytes.
+    // Tolerant parse: a malformed hex string becomes left-padded bytes.
     s.parse()
         .unwrap_or_else(|_| Address::from_slice(&pad_left(hex_bytes(s), 20)))
 }
@@ -54,8 +53,7 @@ fn pad_left(mut v: Vec<u8>, n: usize) -> Vec<u8> {
 
 /// Renders `stored` as the `eth_getTransactionReceipt` result object.
 ///
-/// Field order is alphabetical to match Go's `map[string]any` marshalling, which is what the
-/// golden corpora in `specs` were recorded from.
+/// Keys are emitted in alphabetical order, matching the recorded corpora in `specs`.
 pub fn encode_receipt(tx_hash: B256, stored: &Receipt, block_hash: B256) -> Value {
     let logs: Vec<Value> = stored
         .logs

@@ -1,20 +1,20 @@
 //! Natively served point-query methods (Phase 1).
 //!
-//! State reads are anchored to one FlatKV snapshot at height `N`. A request for a block at or
-//! above `N` is served from that snapshot; a request below `N` is rejected with a clear error
-//! because that history is not available. Receipts come from the receipt store with the block
-//! header hash overlaid from the Autobahn block store at read time.
+//! State reads are anchored to one snapshot height `N`. A request for a block at or above `N`
+//! is served from that snapshot; a request below `N` is rejected with a clear error because that
+//! history is not available. Receipts come from the receipt table with the block header hash
+//! taken from the block table at read time (`specs/rpc/README.md`, "Native methods").
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, U256};
 use serde_json::{json, Value};
 use seth_codec::receipt::{encode_receipt, hex_u64};
-use seth_storage::blockdb::BlockDb;
-use seth_storage::flatkv::{self, FlatKv};
-use seth_storage::pebble::PebbleDb;
-use seth_storage::receipt::ReceiptStore;
+use seth_storage::blocks::BlockTable;
+use seth_storage::engine::pebble::PebbleDb;
+use seth_storage::layout::DataDirs;
+use seth_storage::receipts::ReceiptTable;
+use seth_storage::state::{self, StateReader};
 
 use crate::jsonrpc::RpcError;
 
@@ -30,31 +30,8 @@ pub const NATIVE_METHODS: &[&str] = &[
     "eth_getTransactionReceipt",
 ];
 
-/// Filesystem roots under a node's Autobahn data directory (`$HOME/.sei/data/autobahn`).
-#[derive(Clone, Debug)]
-pub struct DataDirs {
-    /// A FlatKV snapshot directory containing `account/ code/ storage/ misc/`.
-    pub flatkv_snapshot: PathBuf,
-    /// `data/ledger/receipt/littidx`.
-    pub receipts: PathBuf,
-    /// `blockdb`.
-    pub blockdb: PathBuf,
-}
-
-impl DataDirs {
-    /// Derives the standard layout from an Autobahn data root, resolving `flatkv/current`.
-    pub fn from_autobahn_root(root: &Path) -> seth_storage::Result<Self> {
-        let flatkv_root = root.join("data/state_commit/flatkv");
-        Ok(Self {
-            flatkv_snapshot: flatkv::current_snapshot_dir(&flatkv_root)?,
-            receipts: root.join("data/ledger/receipt/littidx"),
-            blockdb: root.join("blockdb"),
-        })
-    }
-}
-
-/// `evmOnlyBaseBalance` in sei-tendermint `internal/evmonlyapp/app.go`: the balance the EVM-only
-/// chain credits to any address that has no account row yet (`1 << 200` wei).
+/// The base balance of an address with no account row: `2^200` wei (`specs/rpc/README.md`,
+/// "Accounts").
 pub fn default_base_balance() -> U256 {
     U256::from(1u8) << 200
 }
@@ -63,9 +40,9 @@ pub struct Native {
     chain_id: u64,
     gas_price: u64,
     base_balance: U256,
-    flatkv: FlatKv<PebbleDb>,
-    receipts: ReceiptStore,
-    blocks: BlockDb,
+    state: StateReader<PebbleDb>,
+    receipts: ReceiptTable,
+    blocks: BlockTable,
 }
 
 impl Native {
@@ -75,25 +52,25 @@ impl Native {
         base_balance: U256,
         dirs: &DataDirs,
     ) -> seth_storage::Result<Arc<Self>> {
-        let flatkv = FlatKv::open(&dirs.flatkv_snapshot)?;
+        let state = StateReader::open(&dirs.state)?;
         tracing::info!(
-            snapshot = %dirs.flatkv_snapshot.display(),
-            height = flatkv.height(),
-            "opened FlatKV snapshot"
+            dir = %dirs.state.display(),
+            height = state.height(),
+            "opened state tables"
         );
         Ok(Arc::new(Self {
             chain_id,
             gas_price,
             base_balance,
-            flatkv,
-            receipts: ReceiptStore::open(&dirs.receipts)?,
-            blocks: BlockDb::open(&dirs.blockdb)?,
+            state,
+            receipts: ReceiptTable::open(&dirs.receipts)?,
+            blocks: BlockTable::open(&dirs.blocks)?,
         }))
     }
 
     /// The snapshot height `N` every state read is anchored to.
     pub fn snapshot_height(&self) -> u64 {
-        self.flatkv.height()
+        self.state.height()
     }
 
     pub fn is_native(method: &str) -> bool {
@@ -132,7 +109,7 @@ impl Native {
             "eth_getCode" => {
                 let (addr, _) = self.addr_and_block(params, "eth_getCode")?;
                 let code = self
-                    .flatkv
+                    .state
                     .code(&addr.0 .0)
                     .map_err(storage_err)?
                     .unwrap_or_default();
@@ -144,7 +121,7 @@ impl Native {
                 let slot = parse_slot(&params[1], 1)?;
                 self.check_block(&params[2])?;
                 let v = self
-                    .flatkv
+                    .state
                     .storage(&addr.0 .0, &slot.0)
                     .map_err(storage_err)?
                     .unwrap_or([0u8; 32]);
@@ -164,15 +141,15 @@ impl Native {
         Ok(json!(hex_u64(n.unwrap_or(0))))
     }
 
-    fn account(&self, addr: &Address) -> Result<Option<flatkv::AccountData>, RpcError> {
-        self.flatkv.account(&addr.0 .0).map_err(storage_err)
+    fn account(&self, addr: &Address) -> Result<Option<state::AccountRow>, RpcError> {
+        self.state.account(&addr.0 .0).map_err(storage_err)
     }
 
     fn receipt(&self, hash: B256) -> Result<Value, RpcError> {
         let Some(stored) = self.receipts.get(&hash.0).map_err(storage_err)? else {
             return Ok(Value::Null);
         };
-        // Like the Go reference, a receipt whose block is not (yet) readable reads as unknown.
+        // A receipt whose block is not present in the block table reads as unknown.
         let Some(block_hash) = self
             .blocks
             .hash_by_number(stored.block_number)
@@ -231,8 +208,7 @@ fn storage_err(e: seth_storage::Error) -> RpcError {
     RpcError::internal(e)
 }
 
-/// Argument errors use go-ethereum's `rpc` package wording so that error vectors recorded from
-/// `seid` replay byte-for-byte against `seth`.
+/// Argument errors use the exact wording specified in `specs/rpc/README.md` ("Errors").
 fn expect_arity(params: &[Value], n: usize, _method: &str) -> Result<(), RpcError> {
     if params.len() < n {
         return Err(RpcError::invalid_params(format!(
@@ -252,7 +228,7 @@ fn arg_err(idx: usize, msg: impl std::fmt::Display) -> RpcError {
     RpcError::invalid_params(format!("invalid argument {idx}: {msg}"))
 }
 
-/// `hexutil.UnmarshalFixedJSON` semantics for a `want`-byte Go type named `ty`.
+/// Decodes a fixed-length hex argument, producing the specified `<reason>` text for `ty`.
 fn parse_fixed(v: &Value, idx: usize, want: usize, ty: &str) -> Result<Vec<u8>, RpcError> {
     let s = v.as_str().ok_or_else(|| {
         arg_err(

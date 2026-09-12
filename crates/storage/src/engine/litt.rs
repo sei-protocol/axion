@@ -1,4 +1,4 @@
-//! Direct reader for a LittDB table (sei-chain `sei-db/db_engine/litt`).
+//! Direct reader for a LittDB table: an append-only segmented key/value engine.
 //!
 //! A table directory holds `segments/` with, per segment `N`:
 //!
@@ -9,8 +9,8 @@
 //! ```
 //!
 //! where `address = segment u32 | offset u32 | shard u8 | valueSize u32` (big-endian). LittDB
-//! itself resolves keys through a PebbleDB keymap, but the `.keys` files are written before the
-//! keymap and carry the same addresses, so scanning them rebuilds an equivalent index without
+//! resolves keys through a separate keymap database, but the `.keys` files are written before
+//! the keymap and carry the same addresses, so scanning them rebuilds an equivalent index without
 //! touching the live keymap. Segment files vanish wholesale when LittDB garbage-collects them,
 //! which is how expired records drop out of the index.
 
@@ -50,7 +50,7 @@ impl Address {
     }
 }
 
-/// `types.KeyKind`.
+/// Role of a key record inside a value group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyKind {
     Standalone,
@@ -235,7 +235,7 @@ impl LittTable {
         Ok(())
     }
 
-    /// Every indexed key record, for callers that need to join on addresses (see [`crate::blockdb`]).
+    /// Every indexed key record, for callers that need to join on addresses (see [`crate::blocks`]).
     pub fn entries(&self) -> Vec<(Vec<u8>, Address)> {
         self.index
             .read()

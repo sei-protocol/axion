@@ -12,7 +12,7 @@ use tower::{Layer, Service};
 
 type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// Rejects requests whose `Host` header is not in the allowlist (go-ethereum `--http.vhosts`).
+/// Rejects requests whose `Host` header is not in the allowlist.
 #[derive(Clone)]
 pub struct VhostLayer {
     allowed: Arc<Vec<String>>,

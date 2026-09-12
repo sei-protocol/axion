@@ -1,16 +1,17 @@
-//! Protobuf types generated from the canonical sei-chain IDL.
+//! Protobuf message types. The normative field tables are in the `specs` repository
+//! (`encoding/README.md`); `proto/` in this repository mirrors them for code generation.
 
-/// `proto/eth/tx.proto` — Ethereum transaction envelopes as carried inside Sei.
-pub mod eth {
-    include!(concat!(env!("OUT_DIR"), "/seiprotocol.seichain.eth.rs"));
+/// Transaction bodies and access lists (`proto/transaction.proto`).
+pub mod transaction {
+    include!(concat!(env!("OUT_DIR"), "/sei.evm.transaction.v1.rs"));
 }
 
-/// `proto/evm/receipt.proto` — the receipt record persisted by the EVM-only executor.
-pub mod evm {
-    include!(concat!(env!("OUT_DIR"), "/seiprotocol.seichain.evm.rs"));
+/// Stored receipts and logs (`proto/receipt.proto`).
+pub mod receipt {
+    include!(concat!(env!("OUT_DIR"), "/sei.evm.receipt.v1.rs"));
 }
 
-/// `sei-db/proto/changeset.proto` — the per-block state changeset.
-pub mod seidb {
-    include!(concat!(env!("OUT_DIR"), "/iavl.rs"));
+/// State change records (`proto/changeset.proto`).
+pub mod changeset {
+    include!(concat!(env!("OUT_DIR"), "/sei.state.changeset.v1.rs"));
 }

@@ -1,9 +1,7 @@
-//! Canonical codecs for Sei EVM-only data.
+//! Codecs for the protocol encodings defined in the `specs` repository.
 //!
-//! * [`keccak256`] and [`rlp`] cover the Ethereum wire formats.
-//! * [`proto`] holds the prost types generated from the sei-chain IDL that the
-//!   `specs` repository designates as the canonical binary encodings
-//!   (`proto/eth/tx.proto`, `proto/evm/receipt.proto`, `sei-db/proto/changeset.proto`).
+//! * [`keccak256`] and [`rlp`] cover transaction envelopes.
+//! * [`proto`] holds the generated protobuf message types.
 //! * [`receipt`] renders a stored receipt as the JSON object `eth_getTransactionReceipt` returns.
 
 pub mod proto;

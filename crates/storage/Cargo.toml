@@ -3,7 +3,7 @@ name = "seth-storage"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Read-only access to Sei FlatKV state and LittDB ledger tables"
+description = "Read-only readers for the state, receipt and block records"
 links = "seth_pebble"
 
 [features]

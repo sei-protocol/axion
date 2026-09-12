@@ -3,7 +3,7 @@ name = "seth-conformance"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Differential JSON-RPC harness: record from seid, replay against seid and seth, diff"
+description = "Differential JSON-RPC harness: record from a reference node, replay, diff"
 
 [[bin]]
 name = "seth-conformance"

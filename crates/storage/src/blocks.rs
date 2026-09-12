@@ -1,24 +1,22 @@
-//! The Autobahn block store (sei-chain `sei-db/ledger_db/block/littblock`).
+//! The block table (`specs/encoding/README.md`, "Block records").
 //!
-//! Records are keyed `'b' || number(8)` (blocks), `'q'`/`'a'`/`'p'` (QCs, app QCs, proposals) and
-//! `'h' || headerHash(32)` — a secondary key aliasing the block value. Because the alias shares
-//! the block's address, the header hash of block `n` is recovered by joining the two key sets,
-//! without decoding or re-hashing the block itself.
+//! Records are keyed `'b' || block_number(8)` and aliased by `'h' || header_hash(32)`. Because
+//! the alias shares the block's address, the header hash of block `n` is recovered by joining
+//! the two key sets, without decoding the block record itself.
 //!
-//! Blocks are retained only for a short window (`block_db.retention`), after which their segments
-//! are deleted; a lookup then yields `None`, matching `ErrPruned` in the Go reader.
+//! The table keeps a limited range of blocks; a lookup outside it yields `None`.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::RwLock;
 
-use crate::litt::{Address, LittTable};
+use crate::engine::litt::{Address, LittTable};
 use crate::Result;
 
 pub const KIND_BLOCK: u8 = b'b';
 pub const KIND_BLOCK_HASH: u8 = b'h';
 
-/// `numberKey(kindBlock, n)`.
+/// Key of the block record for `n`.
 pub fn block_key(n: u64) -> [u8; 9] {
     let mut k = [0u8; 9];
     k[0] = KIND_BLOCK;
@@ -26,16 +24,16 @@ pub fn block_key(n: u64) -> [u8; 9] {
     k
 }
 
-/// Read-only Autobahn block metadata.
-pub struct BlockDb {
+/// Read-only block table.
+pub struct BlockTable {
     table: LittTable,
     hashes: RwLock<HashMap<Address, [u8; 32]>>,
 }
 
-impl BlockDb {
-    /// Opens `dir`, the `blockdb` directory under Autobahn's persistent state.
+impl BlockTable {
+    /// Opens the block table stored at `dir`.
     pub fn open(dir: &Path) -> Result<Self> {
-        let table = LittTable::open(&dir.join("blocks"))?;
+        let table = LittTable::open(dir)?;
         let db = Self {
             table,
             hashes: RwLock::new(HashMap::new()),
@@ -54,7 +52,7 @@ impl BlockDb {
         *self.hashes.write().unwrap() = map;
     }
 
-    /// The header hash of block `n`, or `None` when the block is not (or no longer) stored.
+    /// The header hash of block `n`, or `None` when the block is not (or no longer) present.
     pub fn hash_by_number(&self, n: u64) -> Result<Option<[u8; 32]>> {
         let Some(addr) = self.table.address_of(&block_key(n))? else {
             return Ok(None);
@@ -66,7 +64,7 @@ impl BlockDb {
         Ok(self.hashes.read().unwrap().get(&addr).copied())
     }
 
-    /// The highest block number currently stored, after re-scanning for fresh records.
+    /// The highest block number currently present, after re-scanning for fresh records.
     pub fn latest_number(&self) -> Result<Option<u64>> {
         self.table.refresh()?;
         Ok(self

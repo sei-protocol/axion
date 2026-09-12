@@ -2,18 +2,18 @@
 
 A high-performance, EVM-only Sei chain client in Rust ("Sei + reth"). `seth` serves the JSON-RPC
 surface specified in [sei-protocol/specs](https://github.com/sei-protocol/specs): read-only point
-queries are answered natively from the node's on-disk state (FlatKV, ReceiptDB, BlockDB) and every
-other method is forwarded to a reference EVM-only `seid`.
+queries are answered natively from the state, receipt and block records defined in
+`specs/encoding`, and every other method is forwarded to a reference node.
 
 ## Crates
 
 | Crate | Purpose |
 | --- | --- |
 | `crates/rpc-server` | JSON-RPC 2.0 over HTTP and WebSocket (axum + tower) with the `requestSizeLimiter → rateLimit → gzip → vhost → cors → rpc` middleware chain, native method dispatch and proxy fallback. Builds the `seth` binary. |
-| `crates/codec` | RLP helpers, keccak256, and protobuf decoders generated from the canonical sei-chain IDL in `proto/`. Renders receipts as JSON-RPC objects. |
-| `crates/storage` | Read-only `KvReader` trait, a PebbleDB reader (Go/cgo shim in `pebble-go/`), FlatKV key mapping and row decoders, and direct LittDB readers for ReceiptDB and BlockDB. |
-| `crates/proxy` | Forwards JSON-RPC payloads to the upstream `seid`. |
-| `crates/conformance` | `seth-conformance`: records golden request/response vectors from `seid`, replays a corpus against a target, and diffs two live endpoints. |
+| `crates/codec` | RLP helpers, keccak256, and protobuf decoders generated from `proto/` (a copy of the non-normative proto3 files in `specs`). Renders receipts as JSON-RPC objects. |
+| `crates/storage` | Read-only `KvReader` trait; state, receipt and block table readers that decode the record formats in `specs/encoding`; engine adapters (`engine/`: Pebble via a Go/cgo shim, LittDB segments) and a `layout` module that maps the reference node's data directory onto the tables. |
+| `crates/proxy` | Forwards JSON-RPC payloads to the reference node. |
+| `crates/conformance` | `seth-conformance`: records golden request/response vectors from a reference node, replays a corpus against a target, and diffs two live endpoints. |
 
 ## Build
 
@@ -27,17 +27,18 @@ cargo test --workspace
 
 ## Run
 
-Proxy everything to a local EVM-only `seid`:
+Forward everything to a local reference node:
 
 ```sh
 seth --listen 127.0.0.1:8546 --upstream http://127.0.0.1:8545
 ```
 
-Serve point queries natively from an Autobahn data directory (`$HOME/.sei/data/autobahn`); state
-reads are anchored to the FlatKV snapshot height `N` and heights below `N` are rejected:
+Serve point queries natively from a node data directory (reference layout, see
+`crates/storage/src/layout.rs`); state reads are anchored to the snapshot height `N` and heights
+below `N` are rejected:
 
 ```sh
-seth --listen 127.0.0.1:8546 --data-dir ~/.sei/data/autobahn [--flatkv-snapshot <dir>]
+seth --listen 127.0.0.1:8546 --data-dir <data-root> [--state-dir <dir>]
 ```
 
 Native methods: `eth_chainId`, `eth_blockNumber`, `eth_gasPrice`, `eth_getBalance`,
@@ -45,7 +46,8 @@ Native methods: `eth_chainId`, `eth_blockNumber`, `eth_gasPrice`, `eth_getBalanc
 
 ## Conformance
 
-`scripts/conformance.sh` runs the Phase 0 live differential (proxy mode vs. `seid`) and replays
+`scripts/conformance.sh` runs the Phase 0 live differential (proxy mode vs. the reference node,
+`REFERENCE_URL`) and replays
 the Phase 1 golden corpus from `specs` against a native `seth` serving the state fixture:
 
 ```sh

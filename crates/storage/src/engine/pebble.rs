@@ -1,7 +1,6 @@
 //! [`KvReader`] over a PebbleDB directory, via the Go shim in `pebble-go/`.
 //!
-//! Ownership follows the sei-wasmvm `libwasmvm` convention: buffers are freed by the side that
-//! allocated them. Values come back in Go-`malloc`ed memory and are released with
+//! Ownership rule: buffers are freed by the side that allocated them. Values come back in Go-`malloc`ed memory and are released with
 //! `seth_pebble_free` as soon as they are copied into a `Vec`.
 
 use std::ffi::{c_char, c_int, CStr, CString};
@@ -48,7 +47,7 @@ fn take_error(handle: u64) -> String {
 
 impl PebbleDb {
     /// Opens `dir` read-only. With `ignore_lock`, pebble's directory `LOCK` is not honoured, which
-    /// is only safe for directories nobody writes to any more (sealed FlatKV snapshots, copies).
+    /// is only safe for directories nobody writes to any more (sealed snapshots, copies).
     pub fn open(dir: &Path, ignore_lock: bool) -> Result<Self> {
         let c = CString::new(dir.to_string_lossy().as_bytes())
             .map_err(|e| Error::Engine(format!("invalid path: {e}")))?;

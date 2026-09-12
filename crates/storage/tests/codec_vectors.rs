@@ -1,12 +1,12 @@
 //! Replays the golden byte vectors in `specs/vectors/codec` against the storage decoders.
-//! Skipped unless `SETH_SPECS_DIR` points at a checkout of `sei-protocol/specs`.
+//! Skipped unless `SETH_SPECS_DIR` points at a checkout of the `specs` repository.
 
 use std::path::PathBuf;
 
 use alloy_primitives::{hex, keccak256};
 use serde_json::Value;
-use seth_storage::flatkv::AccountData;
-use seth_storage::receipt::decode_receipt_value;
+use seth_storage::receipts::decode_receipt_value;
+use seth_storage::state::AccountRow;
 
 fn vectors() -> Option<Vec<(PathBuf, Value)>> {
     let dir = PathBuf::from(std::env::var_os("SETH_SPECS_DIR")?).join("vectors/codec");
@@ -38,7 +38,7 @@ fn golden_codec_vectors() {
         let name = path.display();
         match v["encoding"].as_str().unwrap() {
             "state/account-row" => {
-                let row = AccountData::decode(&unhex(&v["value"]))
+                let row = AccountRow::decode(&unhex(&v["value"]))
                     .unwrap()
                     .expect("present");
                 let want = &v["decoded"];

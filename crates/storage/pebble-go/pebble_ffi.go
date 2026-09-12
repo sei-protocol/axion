@@ -1,8 +1,7 @@
 // Package main exposes a minimal read-only PebbleDB surface over cgo.
 //
-// Ownership model (mirrors sei-chain/sei-wasmvm/libwasmvm): every buffer that
-// crosses the boundary is allocated by the side that fills it and released by
-// the side that allocated it. Go returns values via C.malloc and Rust must call
+// Ownership model: every buffer that crosses the boundary is allocated by the
+// side that fills it and released by the side that allocated it. Go returns values via C.malloc and Rust must call
 // seth_pebble_free on them; Rust-owned key slices are only borrowed for the
 // duration of a call.
 package main
@@ -40,7 +39,7 @@ var (
 	lastErr        = map[uint64]string{}
 )
 
-// nolockFS wraps vfs.Default so a snapshot directory that a live seid still
+// nolockFS wraps vfs.Default so a snapshot directory that a live writer still
 // holds a LOCK on can be opened read-only. Callers must only point this at
 // directories that are no longer written to (sealed snapshots or copies).
 type nolockFS struct{ vfs.FS }

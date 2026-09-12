@@ -8,7 +8,7 @@ pub const INVALID_REQUEST: i64 = -32600;
 pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
 pub const INTERNAL_ERROR: i64 = -32603;
-/// go-ethereum's default code for application errors returned by handlers.
+/// Code for application errors returned by handlers (`specs/rpc/README.md`, "Errors").
 pub const SERVER_ERROR: i64 = -32000;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -1,13 +1,13 @@
 //! JSON-RPC 2.0 over HTTP and WebSocket for `seth`.
 //!
-//! Middleware order matches sei-chain `evmrpc/AGENTS.md`, outermost first:
+//! Middleware order follows `specs/rpc/README.md` ("Transport"), outermost first:
 //!
 //! ```text
 //! requestSizeLimiter → rateLimit → gzip → vhost → cors → rpc
 //! ```
 //!
 //! Every request is dispatched per method: [`native::Native`] answers what it can, the rest is
-//! forwarded verbatim to the upstream `seid` through [`seth_proxy::Upstream`].
+//! forwarded verbatim to the reference node through [`seth_proxy::Upstream`].
 
 pub mod jsonrpc;
 pub mod middleware;
@@ -107,7 +107,7 @@ pub fn router(state: AppState, cfg: &ServerConfig) -> Router {
 
 async fn http_rpc(State(state): State<AppState>, body: Bytes) -> HttpResponse {
     if body.is_empty() {
-        // go-ethereum answers an empty POST/GET with 200 and no body (health probe behaviour).
+        // An empty POST/GET is answered with 200 and no body (health probe behaviour).
         return StatusCode::OK.into_response();
     }
     let Some(out) = handle_payload(&state, &body).await else {

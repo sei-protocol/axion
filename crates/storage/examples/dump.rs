@@ -1,18 +1,23 @@
 //! Dumps raw on-disk records as hex for building golden byte vectors.
 //!
 //! ```text
-//! cargo run -p seth-storage --example dump -- <autobahn-root> account <addr-hex>
-//! cargo run -p seth-storage --example dump -- <autobahn-root> receipt <txhash-hex>
-//! cargo run -p seth-storage --example dump -- <autobahn-root> block-hash <number>
+//! cargo run -p seth-storage --example dump -- <data-root> account <addr-hex>
+//! cargo run -p seth-storage --example dump -- <data-root> receipt <txhash-hex>
+//! cargo run -p seth-storage --example dump -- <data-root> block-hash <number>
+//! cargo run -p seth-storage --example dump -- <data-root> meta
 //! ```
+//!
+//! `<data-root>` uses the reference node layout (see `seth_storage::layout`).
 
 use std::path::Path;
 
-use seth_storage::blockdb::BlockDb;
-use seth_storage::flatkv::{current_snapshot_dir, FlatKv};
+use seth_storage::blocks::BlockTable;
+use seth_storage::engine::litt::LittTable;
+use seth_storage::engine::pebble::PebbleDb;
 use seth_storage::keys::account_key;
-use seth_storage::litt::LittTable;
-use seth_storage::pebble::PebbleDb;
+use seth_storage::layout::DataDirs;
+use seth_storage::receipts::ReceiptTable;
+use seth_storage::state::StateReader;
 use seth_storage::KvReader;
 
 fn hex(b: &[u8]) -> String {
@@ -25,10 +30,10 @@ fn unhex(s: &str) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let root = Path::new(&args[1]);
+    let dirs = DataDirs::from_reference_root(Path::new(&args[1])).unwrap();
     match args[2].as_str() {
         "account" => {
-            let snap = current_snapshot_dir(&root.join("data/state_commit/flatkv")).unwrap();
+            let snap = dirs.state;
             let addr: [u8; 20] = unhex(&args[3]).try_into().unwrap();
             let key = account_key(&addr);
             let db = PebbleDb::open(&snap.join("account"), true).unwrap();
@@ -36,19 +41,18 @@ fn main() {
             println!("snapshot={}", snap.display());
             println!("key={}", hex(&key));
             println!("value={}", raw.as_deref().map(hex).unwrap_or_default());
-            let kv = FlatKv::open(&snap).unwrap();
+            let kv = StateReader::open(&snap).unwrap();
             println!("decoded={:?}", kv.account(&addr).unwrap());
         }
         "receipt" => {
-            let table =
-                LittTable::open(&root.join("data/ledger/receipt/littidx/littdb/receipts")).unwrap();
+            let table = LittTable::open(&dirs.receipts.table).unwrap();
             let key = unhex(&args[3]);
             let raw = table.get(&key).unwrap();
             println!("key={}", hex(&key));
             println!("value={}", raw.as_deref().map(hex).unwrap_or_default());
         }
         "block-hash" => {
-            let db = BlockDb::open(&root.join("blockdb")).unwrap();
+            let db = BlockTable::open(&dirs.blocks).unwrap();
             let n: u64 = args[3].parse().unwrap();
             println!(
                 "hash={}",
@@ -59,15 +63,17 @@ fn main() {
             );
         }
         "meta" => {
-            let receipts = seth_storage::receipt::ReceiptStore::open(
-                &root.join("data/ledger/receipt/littidx"),
-            )
-            .unwrap();
-            println!("receipt_earliest={}", receipts.earliest_version().unwrap());
-            let db = BlockDb::open(&root.join("blockdb")).unwrap();
+            let receipts = ReceiptTable::open(&dirs.receipts).unwrap();
+            println!(
+                "receipt_retention_floor={}",
+                receipts.retention_floor().unwrap()
+            );
+            let db = BlockTable::open(&dirs.blocks).unwrap();
             println!("block_latest={:?}", db.latest_number().unwrap());
-            let snap = current_snapshot_dir(&root.join("data/state_commit/flatkv")).unwrap();
-            println!("state_height={}", FlatKv::open(&snap).unwrap().height());
+            println!(
+                "state_height={}",
+                StateReader::open(&dirs.state).unwrap().height()
+            );
         }
         other => panic!("unknown subcommand {other}"),
     }

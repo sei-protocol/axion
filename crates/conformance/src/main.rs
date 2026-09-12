@@ -1,7 +1,7 @@
 //! Differential JSON-RPC harness.
 //!
 //! * `record`  — send a request list to a running `seid`, store each request/response pair as a
-//!   golden vector (`source: "seid"`). Requests may carry a precomputed `expected` value for
+//!   golden vector (`source: "recorded"`). Requests may carry a precomputed `expected` value for
 //!   methods the upstream does not serve (`source: "derived"`); when `--fallback` is given and
 //!   the upstream answers `-32601`, the fallback endpoint's answer is stored (`source: "<name>"`).
 //! * `replay`  — send every vector in a corpus to a target and diff the reply against the vector.
@@ -54,7 +54,7 @@ enum Cmd {
         corpus: PathBuf,
         #[arg(long)]
         target: String,
-        /// Only replay vectors from these sources (comma-separated), e.g. `seid,derived`.
+        /// Only replay vectors from these sources (comma-separated), e.g. `recorded,derived`.
         #[arg(long, value_delimiter = ',')]
         sources: Option<Vec<String>>,
         /// Only replay these methods (comma-separated).
@@ -210,7 +210,7 @@ async fn main() -> Result<()> {
                                 call(&client, fb, &spec.method, &spec.params).await?,
                                 fallback_name.clone(),
                             ),
-                            _ => (got, "seid".to_string()),
+                            _ => (got, "recorded".to_string()),
                         }
                     }
                 };

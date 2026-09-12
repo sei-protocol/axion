@@ -220,7 +220,7 @@ impl Native {
         };
         if requested < n {
             return Err(RpcError::server(format!(
-                "requested height {requested} is below the snapshot height {n}; seth serves state at height {n} and later only"
+                "requested height {requested} is below the snapshot height {n}"
             )));
         }
         Ok(requested)

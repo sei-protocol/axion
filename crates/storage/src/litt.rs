@@ -80,9 +80,16 @@ pub struct KeyRecord {
     pub address: Address,
 }
 
-/// Parses complete records from `buf`, returning them and the number of bytes consumed.
+/// Parses committed records from `buf`, returning them and the number of bytes consumed.
+///
+/// Records are group-atomic like LittDB's own recovery: a `Standalone` record is a group by itself,
+/// and `Primary` followed by `Secondary*` is committed only once its `LastSecondary` is present.
+/// Consumption stops at the start of an unterminated trailing group so a later call can resume
+/// there; a stray secondary with no open group is skipped.
 pub fn parse_key_records(buf: &[u8]) -> (Vec<KeyRecord>, usize) {
     let mut out = Vec::new();
+    let mut group: Vec<KeyRecord> = Vec::new();
+    let mut committed = 0;
     let mut i = 0;
     while i + KEY_RECORD_HEADER <= buf.len() {
         let kind = KeyKind::from(buf[i]);
@@ -93,10 +100,29 @@ pub fn parse_key_records(buf: &[u8]) -> (Vec<KeyRecord>, usize) {
         }
         let key = buf[i + KEY_RECORD_HEADER..i + KEY_RECORD_HEADER + key_len].to_vec();
         let address = Address::decode(&buf[end - ADDRESS_LEN..end]).unwrap();
-        out.push(KeyRecord { kind, key, address });
+        let rec = KeyRecord { kind, key, address };
         i = end;
+        match kind {
+            KeyKind::Standalone => {
+                group.clear();
+                out.push(rec);
+                committed = i;
+            }
+            KeyKind::Primary => {
+                group.clear();
+                group.push(rec);
+            }
+            KeyKind::Secondary if !group.is_empty() => group.push(rec),
+            KeyKind::LastSecondary if !group.is_empty() => {
+                group.push(rec);
+                out.append(&mut group);
+                committed = i;
+            }
+            KeyKind::Secondary | KeyKind::LastSecondary => committed = i,
+            KeyKind::Unknown(_) => break,
+        }
     }
-    (out, i)
+    (out, committed)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -299,23 +325,36 @@ mod tests {
             shard: 0,
             size: 3,
         };
-        let mut buf = record(1, b"k1", a);
-        buf.extend_from_slice(
-            &record(
-                3,
-                b"k2",
-                Address {
-                    offset: 3,
-                    size: 2,
-                    ..a
-                },
-            )[..10],
+        let standalone = record(0, b"s", a);
+        let mut buf = standalone.clone();
+        buf.extend_from_slice(&record(1, b"k1", a));
+        let tail = record(
+            3,
+            b"k2",
+            Address {
+                offset: 3,
+                size: 2,
+                ..a
+            },
         );
+
+        // primary without its terminator: only the standalone group is committed
         let (recs, used) = parse_key_records(&buf);
         assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].kind, KeyKind::Primary);
-        assert_eq!(recs[0].key, b"k1");
-        assert_eq!(used, 2 + 3 + 13);
+        assert_eq!(recs[0].kind, KeyKind::Standalone);
+        assert_eq!(used, standalone.len());
+
+        // partial terminator record: same
+        buf.extend_from_slice(&tail[..10]);
+        assert_eq!(parse_key_records(&buf).1, standalone.len());
+
+        // complete group
+        buf.extend_from_slice(&tail[10..]);
+        let (recs, used) = parse_key_records(&buf);
+        assert_eq!(recs.len(), 3);
+        assert_eq!(recs[1].kind, KeyKind::Primary);
+        assert_eq!(recs[2].key, b"k2");
+        assert_eq!(used, buf.len());
     }
 
     #[test]

@@ -5,7 +5,9 @@
 //! receipt's byte range. A receipt value is `0x01 | blockNumber u64 | txOffset u32 | txLength u32`
 //! followed by the protobuf `Receipt`; any other leading byte marks a legacy bare protobuf body.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use prost::Message;
 use seth_codec::proto::evm::Receipt;
@@ -18,6 +20,8 @@ const RECEIPT_DATA_V1: u8 = 1;
 /// `receiptEarliestVersionKey` in the pebble tag index: the KeepRecent retention floor.
 const EARLIEST_VERSION_KEY: &[u8] = b"m:earliest";
 const V1_HEADER_LEN: usize = 1 + 8 + 4 + 4;
+/// How long a cached retention floor is trusted before the tag index is re-read.
+const FLOOR_TTL: Duration = Duration::from_secs(1);
 
 /// Decodes a stored receipt value into its protobuf record.
 pub fn decode_receipt_value(raw: &[u8]) -> Result<Receipt> {
@@ -48,8 +52,23 @@ pub fn decode_receipt_value(raw: &[u8]) -> Result<Receipt> {
 /// Read-only receipt lookups by transaction hash.
 pub struct ReceiptStore {
     table: LittTable,
+    index_dir: PathBuf,
     /// Receipts below this block are pruned even when litt still holds their bytes lazily.
-    earliest_version: u64,
+    /// A read-only pebble handle is a point-in-time view, so the index is reopened to refresh it.
+    floor: Mutex<(Instant, u64)>,
+}
+
+fn read_floor(index_dir: &Path) -> Result<u64> {
+    let index = PebbleDb::open(index_dir, true)?;
+    match index.get(EARLIEST_VERSION_KEY)? {
+        None => Ok(0),
+        Some(v) => Ok(u64::from_be_bytes(v.as_slice().try_into().map_err(
+            |_| Error::Corrupt {
+                what: "receipt index m:earliest",
+                detail: format!("{} bytes", v.len()),
+            },
+        )?)),
+    }
 }
 
 impl ReceiptStore {
@@ -65,23 +84,22 @@ impl ReceiptStore {
             }
         }
         let table = LittTable::open(&dir.join("littdb").join("receipts"))?;
-        let index = PebbleDb::open(&dir.join("log-index"), true)?;
-        let earliest_version = match index.get(EARLIEST_VERSION_KEY)? {
-            None => 0,
-            Some(v) => u64::from_be_bytes(v.as_slice().try_into().map_err(|_| Error::Corrupt {
-                what: "receipt index m:earliest",
-                detail: format!("{} bytes", v.len()),
-            })?),
-        };
+        let index_dir = dir.join("log-index");
+        let floor = read_floor(&index_dir)?;
         Ok(Self {
             table,
-            earliest_version,
+            index_dir,
+            floor: Mutex::new((Instant::now(), floor)),
         })
     }
 
     /// The retention floor: receipts in blocks below it read as unknown.
-    pub fn earliest_version(&self) -> u64 {
-        self.earliest_version
+    pub fn earliest_version(&self) -> Result<u64> {
+        let mut cached = self.floor.lock().unwrap();
+        if cached.0.elapsed() >= FLOOR_TTL {
+            *cached = (Instant::now(), read_floor(&self.index_dir)?);
+        }
+        Ok(cached.1)
     }
 
     /// The receipt for `tx_hash`, or `None` when unknown or below the retention floor.
@@ -90,7 +108,8 @@ impl ReceiptStore {
             return Ok(None);
         };
         let r = decode_receipt_value(&raw)?;
-        if self.earliest_version > 0 && r.block_number < self.earliest_version {
+        let floor = self.earliest_version()?;
+        if floor > 0 && r.block_number < floor {
             return Ok(None);
         }
         Ok(Some(r))

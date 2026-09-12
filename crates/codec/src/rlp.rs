@@ -22,14 +22,20 @@ pub fn raw_tx_hash(raw: &[u8]) -> B256 {
     keccak256(raw)
 }
 
-/// Whether `raw` looks like a syntactically valid signed transaction envelope: either an
-/// RLP list (legacy) or a known EIP-2718 type byte followed by an RLP list.
+/// Whether `raw` is a syntactically well-formed signed transaction envelope: either an RLP list
+/// (legacy) or a known EIP-2718 type byte followed by an RLP list, spanning exactly the input.
+/// Field-level validation belongs to the executor; this only guards framing.
 pub fn is_tx_envelope(raw: &[u8]) -> bool {
-    match raw.first() {
-        None => false,
-        Some(b) if *b >= 0xc0 => payload(raw).map(|(h, _)| h.list).unwrap_or(false),
-        Some(0x01..=0x04) => payload(&raw[1..]).map(|(h, _)| h.list).unwrap_or(false),
-        Some(_) => false,
+    let body = match raw.first() {
+        None => return false,
+        Some(b) if *b >= 0xc0 => raw,
+        Some(0x01..=0x04) => &raw[1..],
+        Some(_) => return false,
+    };
+    let mut cursor = body;
+    match Header::decode(&mut cursor) {
+        Ok(h) => h.list && h.payload_length == cursor.len(),
+        Err(_) => false,
     }
 }
 
@@ -49,5 +55,7 @@ mod tests {
         );
         assert!(is_tx_envelope(&raw));
         assert!(!is_tx_envelope(&[0x80]));
+        assert!(!is_tx_envelope(&[0xc0, 0xde, 0xad]));
+        assert!(!is_tx_envelope(&[0xc2, 0x01]));
     }
 }

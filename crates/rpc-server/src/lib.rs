@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::{any, get};
@@ -37,6 +37,8 @@ use seth_proxy::Upstream;
 pub struct AppState {
     pub upstream: Upstream,
     pub native: Option<Arc<Native>>,
+    /// Cap applied to HTTP bodies and WebSocket messages alike.
+    pub max_request_bytes: usize,
 }
 
 /// Tunables for the middleware stack.
@@ -87,12 +89,15 @@ pub fn router(state: AppState, cfg: &ServerConfig) -> Router {
     let rate = middleware::RateLimitLayer::new(cfg.rate_limit_rps, cfg.rate_limit_burst);
 
     // axum applies `.layer` calls inside-out, so the innermost (closest to the handler) is added
-    // first: cors → vhost → gzip → rateLimit → requestSizeLimiter (outermost).
+    // first: cors → vhost → gzip → rateLimit → requestSizeLimiter (outermost). The inner body
+    // limit re-applies the cap to the decompressed stream.
     Router::new()
         .route("/", any(http_rpc))
         .route("/ws", get(ws_upgrade))
+        .layer(DefaultBodyLimit::max(cfg.max_request_bytes))
         .layer(cors)
         .layer(vhost)
+        .layer(RequestBodyLimitLayer::new(cfg.max_request_bytes))
         .layer(RequestDecompressionLayer::new())
         .layer(CompressionLayer::new())
         .layer(rate)
@@ -105,7 +110,9 @@ async fn http_rpc(State(state): State<AppState>, body: Bytes) -> HttpResponse {
         // go-ethereum answers an empty POST/GET with 200 and no body (health probe behaviour).
         return StatusCode::OK.into_response();
     }
-    let out = handle_payload(&state, &body).await;
+    let Some(out) = handle_payload(&state, &body).await else {
+        return StatusCode::OK.into_response();
+    };
     let mut resp = axum::Json(out).into_response();
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
@@ -113,7 +120,9 @@ async fn http_rpc(State(state): State<AppState>, body: Bytes) -> HttpResponse {
 }
 
 async fn ws_upgrade(State(state): State<AppState>, ws: WebSocketUpgrade) -> HttpResponse {
-    ws.on_upgrade(move |socket| ws_session(state, socket))
+    ws.max_message_size(state.max_request_bytes)
+        .max_frame_size(state.max_request_bytes)
+        .on_upgrade(move |socket| ws_session(state, socket))
 }
 
 async fn ws_session(state: AppState, socket: WebSocket) {
@@ -129,7 +138,9 @@ async fn ws_session(state: AppState, socket: WebSocket) {
             Message::Close(_) => break,
             Message::Pong(_) => continue,
         };
-        let out = handle_payload(&state, &payload).await;
+        let Some(out) = handle_payload(&state, &payload).await else {
+            continue;
+        };
         if tx
             .send(Message::Text(out.to_string().into()))
             .await
@@ -140,38 +151,52 @@ async fn ws_session(state: AppState, socket: WebSocket) {
     }
 }
 
-/// Handles a raw JSON-RPC payload: a single request or a batch.
-pub async fn handle_payload(state: &AppState, raw: &[u8]) -> Value {
+/// Handles a raw JSON-RPC payload: a single request or a batch. Returns `None` when nothing is
+/// owed to the client (a notification, or a batch consisting only of notifications).
+pub async fn handle_payload(state: &AppState, raw: &[u8]) -> Option<Value> {
     let parsed: Value = match serde_json::from_slice(raw) {
         Ok(v) => v,
         Err(e) => {
-            return serde_json::to_value(Response::err(
-                Value::Null,
-                RpcError::new(PARSE_ERROR, e.to_string()),
-            ))
-            .unwrap()
+            return Some(
+                serde_json::to_value(Response::err(
+                    Value::Null,
+                    RpcError::new(PARSE_ERROR, e.to_string()),
+                ))
+                .unwrap(),
+            )
         }
     };
     match parsed {
         Value::Array(items) => {
             if items.is_empty() {
-                return serde_json::to_value(Response::err(
-                    Value::Null,
-                    RpcError::new(INVALID_REQUEST, "empty batch"),
-                ))
-                .unwrap();
+                return Some(
+                    serde_json::to_value(Response::err(
+                        Value::Null,
+                        RpcError::new(INVALID_REQUEST, "empty batch"),
+                    ))
+                    .unwrap(),
+                );
             }
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(handle_one(state, item).await);
+                if let Some(v) = handle_one(state, item).await {
+                    out.push(v);
+                }
             }
-            Value::Array(out)
+            (!out.is_empty()).then_some(Value::Array(out))
         }
         other => handle_one(state, other).await,
     }
 }
 
-async fn handle_one(state: &AppState, raw: Value) -> Value {
+/// Handles one request object. Notifications (no `id` member) are executed but yield `None`.
+async fn handle_one(state: &AppState, raw: Value) -> Option<Value> {
+    let is_notification = raw.is_object() && raw.get("id").is_none();
+    let resp = handle_request(state, raw).await;
+    (!is_notification).then_some(resp)
+}
+
+async fn handle_request(state: &AppState, raw: Value) -> Value {
     let req: Request = match serde_json::from_value(raw.clone()) {
         Ok(r) => r,
         Err(e) => {

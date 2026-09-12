@@ -97,6 +97,7 @@ async fn main() -> anyhow::Result<()> {
         AppState {
             upstream: Upstream::new(args.upstream.clone()),
             native,
+            max_request_bytes: cfg.max_request_bytes,
         },
         &cfg,
     );

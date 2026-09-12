@@ -103,9 +103,18 @@ impl Native {
     /// Dispatches a native method. Callers must check [`Native::is_native`] first.
     pub fn call(&self, method: &str, params: &[Value]) -> Result<Value, RpcError> {
         match method {
-            "eth_chainId" => Ok(json!(hex_u64(self.chain_id))),
-            "eth_gasPrice" => Ok(json!(hex_u64(self.gas_price))),
-            "eth_blockNumber" => self.block_number(),
+            "eth_chainId" => {
+                expect_arity(params, 0, method)?;
+                Ok(json!(hex_u64(self.chain_id)))
+            }
+            "eth_gasPrice" => {
+                expect_arity(params, 0, method)?;
+                Ok(json!(hex_u64(self.gas_price)))
+            }
+            "eth_blockNumber" => {
+                expect_arity(params, 0, method)?;
+                self.block_number()
+            }
             "eth_getBalance" => {
                 let (addr, _) = self.addr_and_block(params, "eth_getBalance")?;
                 // EvmBalance: an address without an account row holds the chain's base balance.
@@ -163,16 +172,14 @@ impl Native {
         let Some(stored) = self.receipts.get(&hash.0).map_err(storage_err)? else {
             return Ok(Value::Null);
         };
-        let block_hash = self
+        // Like the Go reference, a receipt whose block is not (yet) readable reads as unknown.
+        let Some(block_hash) = self
             .blocks
             .hash_by_number(stored.block_number)
             .map_err(storage_err)?
-            .ok_or_else(|| {
-                RpcError::server(format!(
-                    "block {} for receipt {hash} not found",
-                    stored.block_number
-                ))
-            })?;
+        else {
+            return Ok(Value::Null);
+        };
         Ok(encode_receipt(hash, &stored, B256::from(block_hash)))
     }
 

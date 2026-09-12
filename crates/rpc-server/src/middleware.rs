@@ -82,7 +82,7 @@ where
     }
 }
 
-/// A process-wide token bucket; `rps == 0` disables limiting.
+/// A process-wide token bucket; `rps == 0` disables limiting and `burst == 0` means `rps`.
 #[derive(Clone)]
 pub struct RateLimitLayer {
     bucket: Option<Arc<Mutex<Bucket>>>,
@@ -115,7 +115,7 @@ impl RateLimitLayer {
         if rps == 0 {
             return Self { bucket: None };
         }
-        let capacity = burst.max(rps) as f64;
+        let capacity = if burst == 0 { rps } else { burst } as f64;
         Self {
             bucket: Some(Arc::new(Mutex::new(Bucket {
                 tokens: capacity,

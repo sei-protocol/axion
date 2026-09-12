@@ -1,0 +1,122 @@
+//! The EVM-only receipt store (sei-chain `sei-db/ledger_db/receipt`, `littidx` backend).
+//!
+//! Receipts for one block are concatenated into a single LittDB value keyed by
+//! `blockNumber(8) || part(4)`; each transaction hash is a secondary key aliasing exactly its
+//! receipt's byte range. A receipt value is `0x01 | blockNumber u64 | txOffset u32 | txLength u32`
+//! followed by the protobuf `Receipt`; any other leading byte marks a legacy bare protobuf body.
+
+use std::path::Path;
+
+use prost::Message;
+use seth_codec::proto::evm::Receipt;
+
+use crate::litt::LittTable;
+use crate::pebble::PebbleDb;
+use crate::{Error, KvReader, Result};
+
+const RECEIPT_DATA_V1: u8 = 1;
+/// `receiptEarliestVersionKey` in the pebble tag index: the KeepRecent retention floor.
+const EARLIEST_VERSION_KEY: &[u8] = b"m:earliest";
+const V1_HEADER_LEN: usize = 1 + 8 + 4 + 4;
+
+/// Decodes a stored receipt value into its protobuf record.
+pub fn decode_receipt_value(raw: &[u8]) -> Result<Receipt> {
+    let body = match raw.first() {
+        None => {
+            return Err(Error::Corrupt {
+                what: "receipt value",
+                detail: "empty".into(),
+            })
+        }
+        Some(&RECEIPT_DATA_V1) => {
+            if raw.len() < V1_HEADER_LEN {
+                return Err(Error::Corrupt {
+                    what: "receipt value",
+                    detail: format!("v1 header truncated: {} bytes", raw.len()),
+                });
+            }
+            &raw[V1_HEADER_LEN..]
+        }
+        Some(_) => raw,
+    };
+    Receipt::decode(body).map_err(|e| Error::Corrupt {
+        what: "receipt protobuf",
+        detail: e.to_string(),
+    })
+}
+
+/// Read-only receipt lookups by transaction hash.
+pub struct ReceiptStore {
+    table: LittTable,
+    /// Receipts below this block are pruned even when litt still holds their bytes lazily.
+    earliest_version: u64,
+}
+
+impl ReceiptStore {
+    /// Opens the store rooted at `dir` — the `ledger/receipt/littidx` directory of an EVM-only node.
+    pub fn open(dir: &Path) -> Result<Self> {
+        let marker = dir.join("receipt-backend.txt");
+        if let Ok(text) = std::fs::read_to_string(&marker) {
+            if !text.contains("littidx") {
+                return Err(Error::Unsupported {
+                    what: "receipt backend",
+                    detail: text.trim().replace('\n', " "),
+                });
+            }
+        }
+        let table = LittTable::open(&dir.join("littdb").join("receipts"))?;
+        let index = PebbleDb::open(&dir.join("log-index"), true)?;
+        let earliest_version = match index.get(EARLIEST_VERSION_KEY)? {
+            None => 0,
+            Some(v) => u64::from_be_bytes(v.as_slice().try_into().map_err(|_| Error::Corrupt {
+                what: "receipt index m:earliest",
+                detail: format!("{} bytes", v.len()),
+            })?),
+        };
+        Ok(Self {
+            table,
+            earliest_version,
+        })
+    }
+
+    /// The retention floor: receipts in blocks below it read as unknown.
+    pub fn earliest_version(&self) -> u64 {
+        self.earliest_version
+    }
+
+    /// The receipt for `tx_hash`, or `None` when unknown or below the retention floor.
+    pub fn get(&self, tx_hash: &[u8; 32]) -> Result<Option<Receipt>> {
+        let Some(raw) = self.table.get(tx_hash)? else {
+            return Ok(None);
+        };
+        let r = decode_receipt_value(&raw)?;
+        if self.earliest_version > 0 && r.block_number < self.earliest_version {
+            return Ok(None);
+        }
+        Ok(Some(r))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_v1_and_legacy_values() {
+        let r = Receipt {
+            block_number: 9,
+            gas_used: 21000,
+            status: 1,
+            ..Default::default()
+        };
+        let body = r.encode_to_vec();
+        let mut v1 = vec![RECEIPT_DATA_V1];
+        v1.extend_from_slice(&9u64.to_be_bytes());
+        v1.extend_from_slice(&0u32.to_be_bytes());
+        v1.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        v1.extend_from_slice(&body);
+        assert_eq!(decode_receipt_value(&v1).unwrap(), r);
+        assert_eq!(decode_receipt_value(&body).unwrap(), r);
+        assert!(decode_receipt_value(&[]).is_err());
+    }
+}

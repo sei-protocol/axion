@@ -1,0 +1,17 @@
+[package]
+name = "seth-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RLP, keccak256 and protobuf codecs for Sei EVM-only data"
+
+[dependencies]
+alloy-primitives.workspace = true
+alloy-rlp.workspace = true
+prost.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+protoc-bin-vendored.workspace = true

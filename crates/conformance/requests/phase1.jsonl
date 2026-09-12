@@ -1,0 +1,28 @@
+# Phase 1 point-query corpus; state vectors assume the autobahn-713715-h698 fixture.
+{"name": "loader_nonce_862_block_698", "method": "eth_getTransactionReceipt", "params": ["0x22cf447ad87de4bd81f58c28952e5a2b587e35e0b213d134d4ef2fbd8c97ccd8"]}
+{"name": "loader_nonce_863_block_699", "method": "eth_getTransactionReceipt", "params": ["0x09f5a2f457eb466a3d5d61f215b409b862d1657710fc4229f04549a78ba1e1f6"]}
+{"name": "loader_nonce_1500_block_1216", "method": "eth_getTransactionReceipt", "params": ["0xad46526d8d2641782fabd91bd3b4c2defda3f29c2ff5d13e4bbfec39fa37e185"]}
+{"name": "cast_publish_block_1754", "method": "eth_getTransactionReceipt", "params": ["0x82bd494c03d4d33ed7df16bb29ecb7efe7fed7a78e896544329bd183cd8e3b6c"]}
+{"name": "unknown_hash_is_null", "method": "eth_getTransactionReceipt", "params": ["0xabababababababababababababababababababababababababababababababab"]}
+{"name": "pruned_below_retention_floor_is_null", "method": "eth_getTransactionReceipt", "params": ["0x00c5ce36aad04ae6a7ff4fefa1f222e588708641b57f5b3df49bff3342d20e67"], "note": "loader nonce 0, block 1; below the KeepRecent floor in both seid and the fixture"}
+{"name": "err_missing_argument", "method": "eth_getTransactionReceipt", "params": []}
+{"name": "err_short_hash", "method": "eth_getTransactionReceipt", "params": ["0x12"]}
+{"name": "err_non_string_hash", "method": "eth_getTransactionReceipt", "params": [12]}
+{"name": "err_missing_0x_prefix", "method": "eth_getTransactionReceipt", "params": ["82bd494c03d4d33ed7df16bb29ecb7efe7fed7a78e896544329bd183cd8e3b6c"]}
+{"name": "err_too_many_arguments", "method": "eth_getTransactionReceipt", "params": ["0x82bd494c03d4d33ed7df16bb29ecb7efe7fed7a78e896544329bd183cd8e3b6c", "x"]}
+{"name": "chain_id_713715", "method": "eth_chainId", "params": [], "expected": {"result": "0xae3f3"}, "note": "autobahn evmonly chain ID 713715"}
+{"name": "min_gas_price_1gwei", "method": "eth_gasPrice", "params": [], "expected": {"result": "0x3b9aca00"}, "note": "EVM-only minimum gas price 1 gwei"}
+{"name": "loader_latest", "method": "eth_getBalance", "params": ["0x70997970C51812dc3A010C7d01b50e0d17dc79C8", "latest"], "expected": {"result": "0xffffffffffffffffffffffffffffffffffffbf9d3a3ebc4ca1"}, "note": "2^200 base balance minus 863 transfers of 1 wei at 21000 gas * 1 gwei"}
+{"name": "dead_latest", "method": "eth_getBalance", "params": ["0x000000000000000000000000000000000000dEaD", "latest"], "expected": {"result": "0x10000000000000000000000000000000000000000000000035f"}, "note": "dEaD holds the base balance plus 863 wei received"}
+{"name": "unseen_address_gets_base_balance", "method": "eth_getBalance", "params": ["0x1111111111111111111111111111111111111111", "latest"], "expected": {"result": "0x100000000000000000000000000000000000000000000000000"}, "note": "evmOnlyBaseBalance for an address with no account row"}
+{"name": "explicit_snapshot_height", "method": "eth_getBalance", "params": ["0x1111111111111111111111111111111111111111", "0x2ba"], "expected": {"result": "0x100000000000000000000000000000000000000000000000000"}}
+{"name": "err_below_snapshot_height", "method": "eth_getBalance", "params": ["0x1111111111111111111111111111111111111111", "0x100"], "expected": {"error": {"code": -32000, "message": "requested height 256 is below the snapshot height 698; seth serves state at height 698 and later only"}}}
+{"name": "err_short_address", "method": "eth_getBalance", "params": ["0x12", "latest"], "expected": {"error": {"code": -32602, "message": "invalid argument 0: hex string has length 2, want 40 for common.Address"}}}
+{"name": "err_missing_block", "method": "eth_getBalance", "params": ["0x1111111111111111111111111111111111111111"], "expected": {"error": {"code": -32602, "message": "missing value for required argument 1"}}}
+{"name": "loader_latest", "method": "eth_getTransactionCount", "params": ["0x70997970C51812dc3A010C7d01b50e0d17dc79C8", "latest"], "expected": {"result": "0x35f"}}
+{"name": "dead_latest", "method": "eth_getTransactionCount", "params": ["0x000000000000000000000000000000000000dEaD", "latest"], "expected": {"result": "0x0"}}
+{"name": "unseen_latest", "method": "eth_getTransactionCount", "params": ["0x1111111111111111111111111111111111111111", "latest"], "expected": {"result": "0x0"}}
+{"name": "eoa_has_no_code", "method": "eth_getCode", "params": ["0x70997970C51812dc3A010C7d01b50e0d17dc79C8", "latest"], "expected": {"result": "0x"}}
+{"name": "unseen_has_no_code", "method": "eth_getCode", "params": ["0x1111111111111111111111111111111111111111", "latest"], "expected": {"result": "0x"}}
+{"name": "unset_slot_is_zero", "method": "eth_getStorageAt", "params": ["0x70997970C51812dc3A010C7d01b50e0d17dc79C8", "0x0", "latest"], "expected": {"result": "0x0000000000000000000000000000000000000000000000000000000000000000"}}
+{"name": "unset_slot_short_key", "method": "eth_getStorageAt", "params": ["0x1111111111111111111111111111111111111111", "0x1", "latest"], "expected": {"result": "0x0000000000000000000000000000000000000000000000000000000000000000"}}

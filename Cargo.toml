@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/sei-protocol/seth"
+
+[workspace.dependencies]
+seth-codec = { path = "crates/codec" }
+seth-storage = { path = "crates/storage" }
+seth-proxy = { path = "crates/proxy" }
+seth-rpc-server = { path = "crates/rpc-server" }
+
+alloy-primitives = { version = "1.2", features = ["serde", "rlp"] }
+alloy-rlp = "0.3"
+anyhow = "1"
+axum = { version = "0.8", features = ["ws", "macros"] }
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+hex = "0.4"
+hyper = "1"
+prost = "0.13"
+prost-build = "0.13"
+protoc-bin-vendored = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.26"
+tower = { version = "0.5", features = ["limit", "util"] }
+tower-http = { version = "0.6", features = ["cors", "compression-gzip", "decompression-gzip", "limit", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

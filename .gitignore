@@ -1,0 +1,5 @@
+/target
+**/*.rs.bk
+/crates/storage/pebble-go/*.a
+/crates/storage/pebble-go/*.h
+/data

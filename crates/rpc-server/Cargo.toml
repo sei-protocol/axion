@@ -1,0 +1,29 @@
+[package]
+name = "seth-rpc-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "JSON-RPC 2.0 HTTP + WebSocket server for seth"
+
+[[bin]]
+name = "seth"
+path = "src/main.rs"
+
+[dependencies]
+seth-codec.workspace = true
+seth-proxy.workspace = true
+seth-storage.workspace = true
+alloy-primitives.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

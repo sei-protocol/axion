@@ -1,0 +1,13 @@
+# Phase 0: every method is proxied; seth in proxy mode must answer exactly like seid.
+{"name": "receipt_known", "method": "eth_getTransactionReceipt", "params": ["0x82bd494c03d4d33ed7df16bb29ecb7efe7fed7a78e896544329bd183cd8e3b6c"]}
+{"name": "receipt_unknown", "method": "eth_getTransactionReceipt", "params": ["0xabababababababababababababababababababababababababababababababab"]}
+{"name": "receipt_err_short_hash", "method": "eth_getTransactionReceipt", "params": ["0x12"]}
+{"name": "send_raw_err_missing_arg", "method": "eth_sendRawTransaction", "params": []}
+{"name": "send_raw_err_not_rlp", "method": "eth_sendRawTransaction", "params": ["0x00"]}
+{"name": "send_raw_err_garbage", "method": "eth_sendRawTransaction", "params": ["0xdeadbeef"]}
+{"name": "unsupported_chain_id", "method": "eth_chainId", "params": []}
+{"name": "unsupported_block_number", "method": "eth_blockNumber", "params": []}
+{"name": "unsupported_get_balance", "method": "eth_getBalance", "params": ["0x000000000000000000000000000000000000dEaD", "latest"]}
+{"name": "unsupported_get_block", "method": "eth_getBlockByNumber", "params": ["latest", false]}
+{"name": "unsupported_net_version", "method": "net_version", "params": []}
+{"name": "unsupported_unknown_method", "method": "foo_bar", "params": []}

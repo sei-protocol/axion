@@ -230,24 +230,6 @@ fn check_lthash_evm_state(
     Ok(())
 }
 
-/// Older vector revisions carry no `computes` field; the last word of the
-/// case name selects the computed output.
-fn name_computes(name: &str) -> Option<&'static str> {
-    if name.ends_with("-evm") {
-        Some("evm_address")
-    } else if name.ends_with("-sei") {
-        Some("sei_address")
-    } else if name.ends_with("-sha256") {
-        Some("transaction_hash")
-    } else if name.ends_with("-eth-tx-hash") {
-        Some("ethereum_transaction_hash")
-    } else if name.ends_with("-sender") {
-        Some("sender")
-    } else {
-        None
-    }
-}
-
 #[test]
 fn vectors() {
     let vectors = specs_dir().join("vectors");
@@ -281,13 +263,9 @@ fn vectors() {
         for case in doc["cases"].as_array().expect("cases array") {
             cases += 1;
             let name = case["name"].as_str().unwrap_or("unnamed");
-            let computes = case["computes"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| name_computes(name).map(str::to_owned))
-                .unwrap_or_default();
+            let computes = case["computes"].as_str().unwrap_or("");
             let result = match prefix {
-                "01" => check_chapter_01(&stem, &case["input"], &case["output"], &computes),
+                "01" => check_chapter_01(&stem, &case["input"], &case["output"], computes),
                 "02" if stem == "02-store-node-hash" => {
                     seth_legacy_memiavl::node_hash(&case["input"]).and_then(|actual| {
                         let expected = hex_value(&case["output"])?;
@@ -307,7 +285,7 @@ fn vectors() {
                     check_lthash_evm_state(case, &mut evm_states)
                 }
                 "02" if stem == "02-evm-envelope" => {
-                    seth_legacy_cosmos::evm_envelope(&case["input"], &computes).and_then(|actual| {
+                    seth_legacy_cosmos::evm_envelope(&case["input"], computes).and_then(|actual| {
                         let expected = hex_value(&case["output"])?;
                         if actual == expected {
                             Ok(())
@@ -320,7 +298,7 @@ fn vectors() {
                         }
                     })
                 }
-                "02" => seth_types::compute(&stem, &case["input"], &computes).and_then(|actual| {
+                "02" => seth_types::compute(&stem, &case["input"], computes).and_then(|actual| {
                     let expected = hex_value(&case["output"])?;
                     if actual == expected {
                         Ok(())

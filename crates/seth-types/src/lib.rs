@@ -1,6 +1,6 @@
 use serde_json::Value;
 use seth_crypto::{
-    evm_address, keccak256, lp, merkle_root, pb_bytes, pb_msg, pb_uvarint, pb_varint,
+    evm_address, keccak256, lp, merkle_root, pb_bytes, pb_msg, pb_uvarint, pb_varint, public_keys,
     recover_public_key, sha256, svarint,
 };
 
@@ -429,16 +429,19 @@ fn msg_proto(type_url: &str, fields: Vec<Vec<u8>>) -> Vec<u8> {
     pb_msg(1, &tx_proto(type_url, fields), true)
 }
 
-fn tx_envelope(type_url: &str, fields: Vec<Vec<u8>>) -> Vec<u8> {
-    let msg = msg_proto(type_url, fields);
+fn tx_envelope_from_msg(msg: &[u8]) -> Vec<u8> {
     let body_message = [
         pb_bytes(1, b"/seiprotocol.seichain.evm.MsgEVMTransaction"),
-        pb_bytes(2, &msg),
+        pb_bytes(2, msg),
     ]
     .concat();
     let body_any = body_message;
     let body = pb_bytes(1, &body_any);
     [pb_bytes(1, &body), pb_bytes(2, &[0x12, 0])].concat()
+}
+
+fn tx_envelope(type_url: &str, fields: Vec<Vec<u8>>) -> Vec<u8> {
+    tx_envelope_from_msg(&msg_proto(type_url, fields))
 }
 
 fn evm_envelope(value: &Value, case_name: &str) -> Result<Vec<u8>> {
@@ -534,14 +537,32 @@ fn evm_envelope(value: &Value, case_name: &str) -> Result<Vec<u8>> {
             parity,
         )
     };
+    let rebuilt_msg = msg_proto(type_url, fields.clone());
+    if rebuilt_msg != bytes(value, "msg_evm_transaction_proto")? {
+        return Err("rebuilt msg_evm_transaction_proto differs from input".to_owned());
+    }
+    let rebuilt_envelope = tx_envelope(type_url, fields);
+    if rebuilt_envelope != bytes(value, "envelope")? {
+        return Err("rebuilt envelope differs from input".to_owned());
+    }
+    let private_key: [u8; 32] = bytes(value, "private_key")?
+        .try_into()
+        .map_err(|_| "private_key must be 32 bytes".to_owned())?;
+    let (_, expected_public) = public_keys(&private_key);
+    let expected_sender = evm_address(&expected_public);
+    let recovered_public = recover_public_key(&signing_hash, &r, &s, recovery_id)?;
+    let recovered_sender = evm_address(&recovered_public);
+    if recovered_sender != expected_sender {
+        return Err("recovered sender differs from input private_key address".to_owned());
+    }
+    // TODO(specs): vector should carry an explicit output kind.
     if case_name.contains("envelope") {
-        return Ok(sha256(&tx_envelope(type_url, fields)).to_vec());
+        return Ok(sha256(&rebuilt_envelope).to_vec());
     }
     if case_name.contains("eth-tx-hash") {
         return Ok(keccak256(&raw).to_vec());
     }
-    let public = recover_public_key(&signing_hash, &r, &s, recovery_id)?;
-    Ok(evm_address(&public).to_vec())
+    Ok(recovered_sender.to_vec())
 }
 
 fn to_string(bytes: &[u8]) -> Vec<u8> {

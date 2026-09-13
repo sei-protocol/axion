@@ -4,6 +4,7 @@ members = [
     "crates/seth-crypto",
     "crates/seth-evm-tx",
     "crates/seth-legacy-cosmos",
+    "crates/seth-lthash",
     "crates/seth-state-layout",
     "crates/seth-legacy-memiavl",
     "crates/seth-types",

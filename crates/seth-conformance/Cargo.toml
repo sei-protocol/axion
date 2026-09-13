@@ -1,0 +1,14 @@
+[package]
+name = "seth-conformance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+serde_json.workspace = true
+seth-crypto = { path = "../seth-crypto" }
+seth-types = { path = "../seth-types" }
+
+[lints]
+workspace = true

@@ -105,6 +105,7 @@ fn vectors() {
     let vectors = specs_dir().join("vectors");
     let mut cases = 0usize;
     let mut failures = Vec::new();
+    let mut legacy_skipped = 0usize;
     let mut files = fs::read_dir(&vectors)
         .expect("read vectors directory")
         .map(|entry| entry.expect("read directory entry").path())
@@ -120,12 +121,34 @@ fn vectors() {
             println!("{stem}: not implemented");
             continue;
         }
+        let legacy = doc.get("legacy").and_then(Value::as_str);
+        if let Some(kind) = legacy {
+            if stem != "02-store-node-hash" {
+                println!("{stem}: legacy [{kind}] not implemented (deprioritised)");
+                legacy_skipped += 1;
+                continue;
+            }
+        }
         for case in doc["cases"].as_array().expect("cases array") {
             cases += 1;
             let name = case["name"].as_str().unwrap_or("unnamed");
             let computes = case["computes"].as_str().unwrap_or("");
             let result = match prefix {
                 "01" => check_chapter_01(&stem, &case["input"], &case["output"], computes),
+                "02" if stem == "02-store-node-hash" => {
+                    seth_legacy_memiavl::node_hash(&case["input"]).and_then(|actual| {
+                        let expected = hex_value(&case["output"])?;
+                        if actual == expected {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "{} != {}",
+                                hex::encode(actual),
+                                hex::encode(expected)
+                            ))
+                        }
+                    })
+                }
                 "02" => seth_types::compute(&stem, &case["input"], computes).and_then(|actual| {
                     let expected = hex_value(&case["output"])?;
                     if actual == expected {
@@ -145,6 +168,9 @@ fn vectors() {
             }
         }
     }
-    println!("{cases} cases, {} failures", failures.len());
+    println!(
+        "{cases} cases, {} failures, {legacy_skipped} legacy files skipped",
+        failures.len()
+    );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

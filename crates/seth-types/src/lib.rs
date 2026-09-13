@@ -1,41 +1,53 @@
 use serde_json::Value;
 use seth_crypto::{
     evm_address, keccak256, lp, merkle_root, pb_bytes, pb_msg, pb_uvarint, pb_varint, public_keys,
-    recover_public_key, sha256, svarint,
+    recover_public_key, sha256,
 };
 
 type Result<T> = std::result::Result<T, String>;
+
+pub mod json {
+    use serde_json::Value;
+
+    pub fn bytes(value: &Value, key: &str) -> std::result::Result<Vec<u8>, String> {
+        let text = value
+            .get(key)
+            .ok_or_else(|| format!("missing input field {key}"))?
+            .as_str()
+            .ok_or_else(|| format!("{key} is not a string"))?;
+        hex::decode(text).map_err(|e| format!("{key}: {e}"))
+    }
+
+    pub fn string(value: &Value, key: &str) -> std::result::Result<String, String> {
+        value
+            .get(key)
+            .ok_or_else(|| format!("missing input field {key}"))?
+            .as_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| format!("{key} is not a string"))
+    }
+
+    pub fn i64_value(value: &Value, key: &str) -> std::result::Result<i64, String> {
+        let field = value
+            .get(key)
+            .ok_or_else(|| format!("missing input field {key}"))?;
+        if let Some(n) = field.as_i64() {
+            return Ok(n);
+        }
+        field
+            .as_str()
+            .ok_or_else(|| format!("{key} is not an integer"))?
+            .parse()
+            .map_err(|e| format!("{key}: {e}"))
+    }
+}
+
+use json::{bytes, i64_value, string};
 
 fn obj<'a>(value: &'a Value, key: &str) -> Result<&'a Value> {
     value
         .get(key)
         .ok_or_else(|| format!("missing input field {key}"))
-}
-
-fn bytes(value: &Value, key: &str) -> Result<Vec<u8>> {
-    let text = obj(value, key)?
-        .as_str()
-        .ok_or_else(|| format!("{key} is not a string"))?;
-    hex::decode(text).map_err(|e| format!("{key}: {e}"))
-}
-
-fn string(value: &Value, key: &str) -> Result<String> {
-    obj(value, key)?
-        .as_str()
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| format!("{key} is not a string"))
-}
-
-fn i64_value(value: &Value, key: &str) -> Result<i64> {
-    let field = obj(value, key)?;
-    if let Some(n) = field.as_i64() {
-        return Ok(n);
-    }
-    field
-        .as_str()
-        .ok_or_else(|| format!("{key} is not an integer"))?
-        .parse()
-        .map_err(|e| format!("{key}: {e}"))
 }
 
 fn u64_value(value: &Value, key: &str) -> Result<u64> {
@@ -227,18 +239,11 @@ fn last_results_hash(value: &Value) -> Result<Vec<u8>> {
     ))
 }
 
-fn node_hash(value: &Value) -> Result<Vec<u8>> {
-    let mut head = svarint(i64_value(value, "height")?);
-    head.extend(svarint(i64_value(value, "size")?));
-    head.extend(svarint(i64_value(value, "version")?));
-    if string(value, "kind")? == "leaf" {
-        head.extend(lp(&bytes(value, "key")?));
-        head.extend(lp(&sha256(&bytes(value, "value")?)));
-    } else {
-        head.extend(lp(&bytes(value, "left_hash")?));
-        head.extend(lp(&bytes(value, "right_hash")?));
-    }
-    Ok(sha256(&head).to_vec())
+/// Supplies the 32-byte store root consumed by application-hash construction
+/// in chapter 02 §2.7.5; the engine behind the root is swappable.
+pub trait StoreCommitment {
+    /// Returns the 32-byte root consumed by application-hash encoding.
+    fn store_root(&self, name: &str, entries: &[(Vec<u8>, Vec<u8>)]) -> [u8; 32];
 }
 
 fn application_hash(value: &Value) -> Result<Vec<u8>> {
@@ -577,7 +582,6 @@ pub fn compute(stem: &str, input: &Value, computes: &str) -> Result<Vec<u8>> {
         "02-last-commit-hash" => last_commit_hash(input),
         "02-data-hash" => data_hash(input),
         "02-last-results-hash" => last_results_hash(input),
-        "02-store-node-hash" => node_hash(input),
         "02-application-hash" => application_hash(input),
         "02-validators-hash" => validators_hash(input),
         "02-consensus-hash" => consensus_hash(input),

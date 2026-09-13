@@ -8,6 +8,7 @@ license.workspace = true
 hex.workspace = true
 serde_json.workspace = true
 seth-crypto = { path = "../seth-crypto" }
+seth-legacy-memiavl = { path = "../seth-legacy-memiavl" }
 seth-types = { path = "../seth-types" }
 
 [lints]

@@ -1,0 +1,13 @@
+[package]
+name = "seth-legacy-memiavl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+seth-crypto = { path = "../seth-crypto" }
+seth-types = { path = "../seth-types" }
+
+[lints]
+workspace = true

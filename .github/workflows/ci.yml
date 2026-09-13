@@ -18,7 +18,7 @@ jobs:
         with:
           repository: sei-protocol/specs
           path: specs
-          token: ${{ github.token }}
+          token: ${{ secrets.SPECS_READ_TOKEN }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable

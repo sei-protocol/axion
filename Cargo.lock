@@ -2214,6 +2214,8 @@ dependencies = [
  "seth-crypto",
  "seth-legacy-cosmos",
  "seth-legacy-memiavl",
+ "seth-lthash",
+ "seth-state-layout",
  "seth-types",
 ]
 

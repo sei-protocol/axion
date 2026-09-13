@@ -444,7 +444,7 @@ fn tx_envelope(type_url: &str, fields: Vec<Vec<u8>>) -> Vec<u8> {
     tx_envelope_from_msg(&msg_proto(type_url, fields))
 }
 
-fn evm_envelope(value: &Value, case_name: &str) -> Result<Vec<u8>> {
+fn evm_envelope(value: &Value, computes: &str) -> Result<Vec<u8>> {
     let raw = bytes(value, "eth_tx_rlp")?;
     let typed = raw.first().copied();
     let payload = if typed == Some(2) {
@@ -555,14 +555,12 @@ fn evm_envelope(value: &Value, case_name: &str) -> Result<Vec<u8>> {
     if recovered_sender != expected_sender {
         return Err("recovered sender differs from input private_key address".to_owned());
     }
-    // TODO(specs): vector should carry an explicit output kind.
-    if case_name.contains("envelope") {
-        return Ok(sha256(&rebuilt_envelope).to_vec());
+    match computes {
+        "transaction_hash" => Ok(sha256(&rebuilt_envelope).to_vec()),
+        "ethereum_transaction_hash" => Ok(keccak256(&raw).to_vec()),
+        "sender" => Ok(recovered_sender.to_vec()),
+        _ => Err(format!("unknown or missing computes value: {computes:?}")),
     }
-    if case_name.contains("eth-tx-hash") {
-        return Ok(keccak256(&raw).to_vec());
-    }
-    Ok(recovered_sender.to_vec())
 }
 
 fn to_string(bytes: &[u8]) -> Vec<u8> {
@@ -572,7 +570,7 @@ fn to_string(bytes: &[u8]) -> Vec<u8> {
     format!("0x{}", hex::encode(bytes)).into_bytes()
 }
 
-pub fn compute(stem: &str, input: &Value, case_name: &str) -> Result<Vec<u8>> {
+pub fn compute(stem: &str, input: &Value, computes: &str) -> Result<Vec<u8>> {
     match stem {
         "02-block-hash" => block_hash(input),
         "02-part-set-header" => part_set_case(input),
@@ -583,7 +581,7 @@ pub fn compute(stem: &str, input: &Value, case_name: &str) -> Result<Vec<u8>> {
         "02-application-hash" => application_hash(input),
         "02-validators-hash" => validators_hash(input),
         "02-consensus-hash" => consensus_hash(input),
-        "02-evm-envelope" => evm_envelope(input, case_name),
+        "02-evm-envelope" => evm_envelope(input, computes),
         _ => Err(format!("no chapter 02 dispatcher for {stem}")),
     }
 }

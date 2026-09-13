@@ -25,7 +25,12 @@ fn specs_dir() -> PathBuf {
     )
 }
 
-fn check_chapter_01(stem: &str, input: &Value, output: &Value) -> Result<(), String> {
+fn check_chapter_01(
+    stem: &str,
+    input: &Value,
+    output: &Value,
+    computes: &str,
+) -> Result<(), String> {
     match stem {
         "01-merkle-root" => {
             let items = input["items"]
@@ -76,10 +81,10 @@ fn check_chapter_01(stem: &str, input: &Value, output: &Value) -> Result<(), Str
             let evm = evm_address(&uncompressed);
             let sei = sei_address(&compressed);
             let expected = output.as_str().ok_or("output")?;
-            let actual = if input.get("sei_bech32").is_some() {
-                hex::encode(sei)
-            } else {
-                hex::encode(evm)
+            let actual = match computes {
+                "evm_address" => hex::encode(evm),
+                "sei_address" => hex::encode(sei),
+                _ => return Err(format!("unknown or missing computes value: {computes:?}")),
             };
             if actual != expected {
                 return Err(format!("{actual} != {expected}"));
@@ -118,9 +123,10 @@ fn vectors() {
         for case in doc["cases"].as_array().expect("cases array") {
             cases += 1;
             let name = case["name"].as_str().unwrap_or("unnamed");
+            let computes = case["computes"].as_str().unwrap_or("");
             let result = match prefix {
-                "01" => check_chapter_01(&stem, &case["input"], &case["output"]),
-                "02" => seth_types::compute(&stem, &case["input"], name).and_then(|actual| {
+                "01" => check_chapter_01(&stem, &case["input"], &case["output"], computes),
+                "02" => seth_types::compute(&stem, &case["input"], computes).and_then(|actual| {
                     let expected = hex_value(&case["output"])?;
                     if actual == expected {
                         Ok(())

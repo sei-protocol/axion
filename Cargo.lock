@@ -428,6 +428,7 @@ dependencies = [
  "hex",
  "serde_json",
  "seth-crypto",
+ "seth-legacy-cosmos",
  "seth-legacy-memiavl",
  "seth-types",
 ]
@@ -447,6 +448,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-legacy-cosmos"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde_json",
+ "seth-crypto",
+ "seth-types",
+]
+
+[[package]]
 name = "seth-legacy-memiavl"
 version = "0.1.0"
 dependencies = [
@@ -460,10 +471,8 @@ name = "seth-types"
 version = "0.1.0"
 dependencies = [
  "hex",
- "k256",
  "serde_json",
  "seth-crypto",
- "sha2",
 ]
 
 [[package]]

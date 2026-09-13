@@ -149,6 +149,20 @@ fn vectors() {
                         }
                     })
                 }
+                "02" if stem == "02-evm-envelope" => {
+                    seth_legacy_cosmos::evm_envelope(&case["input"], computes).and_then(|actual| {
+                        let expected = hex_value(&case["output"])?;
+                        if actual == expected {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "{} != {}",
+                                hex::encode(actual),
+                                hex::encode(expected)
+                            ))
+                        }
+                    })
+                }
                 "02" => seth_types::compute(&stem, &case["input"], computes).and_then(|actual| {
                     let expected = hex_value(&case["output"])?;
                     if actual == expected {

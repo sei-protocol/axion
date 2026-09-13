@@ -1,0 +1,486 @@
+//! Decodes raw EIP-2718 Ethereum transactions and recovers their senders for
+//! the Giga node executor, following chapter 03 §3.2.
+
+use alloy_consensus::{transaction::SignerRecoverable, Transaction, TxEnvelope};
+use alloy_eips::{eip2718::Decodable2718, eip2930::AccessList, eip7702::SignedAuthorization};
+use alloy_primitives::U256;
+
+/// Why a raw transaction failed to decode or is invalid at every height.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxError {
+    /// The bytes are malformed or carry an unknown type byte.
+    Rlp(String),
+    /// Type 0x03; chapter 03 §3.2.1 step 7: invalid at every height.
+    BlobTransaction,
+    /// Chapter 03 §3.2.3: v in {0, 1, 27, 28}, no EIP-155 chain id.
+    UnprotectedLegacy,
+    /// Chapter 01 §1.6 / chapter 03 §3.2.3: chain id is not the network's.
+    ChainIdMismatch { expected: u64, actual: u64 },
+    /// Sender recovery failed, including EIP-2 high-s signatures.
+    Signature(String),
+}
+
+impl std::fmt::Display for TxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rlp(e) => write!(f, "malformed transaction: {e}"),
+            Self::BlobTransaction => write!(f, "blob transactions are invalid at every height"),
+            Self::UnprotectedLegacy => {
+                write!(f, "legacy transaction without EIP-155 replay protection")
+            }
+            Self::ChainIdMismatch { expected, actual } => {
+                write!(f, "chain id {actual} does not match expected {expected}")
+            }
+            Self::Signature(e) => write!(f, "signature recovery failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for TxError {}
+
+/// A decoded Ethereum transaction with its hash and recovered sender.
+#[derive(Debug)]
+pub struct DecodedTx {
+    /// keccak256 of the raw EIP-2718 bytes.
+    pub hash: [u8; 32],
+    /// The recovered signer address.
+    pub sender: [u8; 20],
+    /// The decoded envelope.
+    pub tx: TxEnvelope,
+}
+
+/// Decodes `raw` as an EIP-2718 transaction valid for `evm_chain_id`.
+///
+/// Rejects trailing bytes, blob transactions, unprotected legacy
+/// transactions, chain id mismatches, and signatures that fail recovery
+/// (including EIP-2 high-s, which `alloy` enforces inside `recover_signer`).
+pub fn decode(raw: &[u8], evm_chain_id: u64) -> Result<DecodedTx, TxError> {
+    let mut buf = raw;
+    let envelope = TxEnvelope::decode_2718(&mut buf).map_err(|e| TxError::Rlp(e.to_string()))?;
+    if !buf.is_empty() {
+        return Err(TxError::Rlp("trailing bytes after transaction".to_owned()));
+    }
+    if let TxEnvelope::Eip4844(_) = envelope {
+        return Err(TxError::BlobTransaction);
+    }
+    if let TxEnvelope::Legacy(signed) = &envelope {
+        match signed.tx().chain_id {
+            // Chapter 01 §1.6 allows only 0 or the network chain id in a legacy
+            // v, and chain id 0 there means unprotected.
+            None | Some(0) => return Err(TxError::UnprotectedLegacy),
+            Some(actual) if actual != evm_chain_id => {
+                return Err(TxError::ChainIdMismatch {
+                    expected: evm_chain_id,
+                    actual,
+                });
+            }
+            _ => {}
+        }
+    } else {
+        let actual = envelope.chain_id().unwrap_or(0);
+        if actual != evm_chain_id {
+            return Err(TxError::ChainIdMismatch {
+                expected: evm_chain_id,
+                actual,
+            });
+        }
+    }
+    let sender = envelope
+        .recover_signer()
+        .map_err(|e| TxError::Signature(e.to_string()))?;
+    Ok(DecodedTx {
+        hash: envelope.tx_hash().0,
+        sender: sender.into_array(),
+        tx: envelope,
+    })
+}
+
+impl DecodedTx {
+    /// The EIP-2718 transaction type byte (0 for legacy).
+    pub fn tx_type(&self) -> u8 {
+        self.tx.tx_type() as u8
+    }
+
+    /// The transaction nonce.
+    pub fn nonce(&self) -> u64 {
+        self.tx.nonce()
+    }
+
+    /// The gas limit.
+    pub fn gas_limit(&self) -> u64 {
+        self.tx.gas_limit()
+    }
+
+    /// The fee cap per gas (`gas_price` for legacy transactions).
+    pub fn max_fee_per_gas(&self) -> u128 {
+        self.tx.max_fee_per_gas()
+    }
+
+    /// The priority fee cap per gas, `None` for legacy transactions.
+    pub fn max_priority_fee_per_gas(&self) -> Option<u128> {
+        self.tx.max_priority_fee_per_gas()
+    }
+
+    /// The destination address, `None` for contract creation.
+    pub fn to(&self) -> Option<[u8; 20]> {
+        self.tx.to().map(|address| address.into_array())
+    }
+
+    /// The wei value transferred.
+    pub fn value(&self) -> U256 {
+        self.tx.value()
+    }
+
+    /// The calldata or initcode.
+    pub fn input(&self) -> &[u8] {
+        self.tx.input()
+    }
+
+    /// The EIP-2930 access list, `None` for legacy transactions.
+    pub fn access_list(&self) -> Option<&AccessList> {
+        self.tx.access_list()
+    }
+
+    /// The EIP-7702 authorization list, `None` for other types.
+    pub fn authorization_list(&self) -> Option<&[SignedAuthorization]> {
+        self.tx.authorization_list()
+    }
+
+    /// The chain id carried by the transaction, `None` for unprotected legacy.
+    pub fn chain_id(&self) -> Option<u64> {
+        self.tx.chain_id()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::{
+        SignableTransaction, Signed, TxEip1559, TxEip2930, TxEip4844, TxEip4844Variant, TxEip7702,
+        TxLegacy,
+    };
+    use alloy_eips::{eip2718::Encodable2718, eip7702::Authorization};
+    use alloy_primitives::{address, b256, Address, Bytes, Signature, TxKind};
+    use k256::ecdsa::SigningKey;
+
+    const CHAIN_ID: u64 = 1329;
+
+    fn key(byte: u8) -> SigningKey {
+        SigningKey::from_slice(&[byte; 32]).expect("key")
+    }
+
+    fn ecdsa(key: &SigningKey, hash: alloy_primitives::B256) -> Signature {
+        let (sig, recid) = key.sign_prehash_recoverable(hash.as_slice()).expect("sign");
+        let bytes = sig.to_bytes();
+        Signature::new(
+            U256::from_be_slice(&bytes[..32]),
+            U256::from_be_slice(&bytes[32..]),
+            recid.is_y_odd(),
+        )
+    }
+
+    fn sender_of(key: &SigningKey) -> [u8; 20] {
+        let point = key.verifying_key().to_encoded_point(false);
+        let uncompressed: [u8; 65] = point.as_bytes().try_into().expect("65-byte key");
+        seth_crypto::evm_address(&uncompressed)
+    }
+
+    fn roundtrip(envelope: TxEnvelope) -> (Vec<u8>, DecodedTx) {
+        let mut raw = Vec::new();
+        envelope.encode_2718(&mut raw);
+        let decoded = decode(&raw, CHAIN_ID).expect("decode");
+        (raw, decoded)
+    }
+
+    #[test]
+    fn legacy_eip155() {
+        let signer = key(0x01);
+        let tx = TxLegacy {
+            chain_id: Some(CHAIN_ID),
+            nonce: 7,
+            gas_price: 1_000_000_000,
+            gas_limit: 21_000,
+            to: address!("1111111111111111111111111111111111111111").into(),
+            value: U256::from(1000u64),
+            input: Bytes::new(),
+        };
+        let hash = tx.signature_hash();
+        let signed = tx.into_signed(ecdsa(&signer, hash));
+        let (raw, decoded) = roundtrip(TxEnvelope::Legacy(signed));
+        assert_eq!(decoded.tx_type(), 0);
+        assert_eq!(decoded.sender, sender_of(&signer));
+        assert_eq!(decoded.hash, *alloy_primitives::keccak256(&raw));
+        assert_eq!(decoded.nonce(), 7);
+        assert_eq!(decoded.gas_limit(), 21_000);
+        assert_eq!(decoded.max_fee_per_gas(), 1_000_000_000);
+        assert_eq!(decoded.max_priority_fee_per_gas(), None);
+        assert_eq!(
+            decoded.to(),
+            Some(address!("1111111111111111111111111111111111111111").into_array())
+        );
+        assert_eq!(decoded.value(), U256::from(1000u64));
+        assert!(decoded.input().is_empty());
+        assert!(decoded.access_list().is_none());
+        assert!(decoded.authorization_list().is_none());
+        assert_eq!(decoded.chain_id(), Some(CHAIN_ID));
+    }
+
+    #[test]
+    fn eip2930() {
+        let signer = key(0x02);
+        let access: AccessList = vec![alloy_eips::eip2930::AccessListItem {
+            address: address!("2222222222222222222222222222222222222222"),
+            storage_keys: vec![b256!(
+                "0000000000000000000000000000000000000000000000000000000000000001"
+            )],
+        }]
+        .into();
+        let tx = TxEip2930 {
+            chain_id: CHAIN_ID,
+            nonce: 3,
+            gas_price: 2_000_000_000,
+            gas_limit: 50_000,
+            to: TxKind::Create,
+            value: U256::ZERO,
+            access_list: access,
+            input: Bytes::from_static(&[0x60, 0x80]),
+        };
+        let hash = tx.signature_hash();
+        let signed = tx.into_signed(ecdsa(&signer, hash));
+        let (raw, decoded) = roundtrip(TxEnvelope::Eip2930(signed));
+        assert_eq!(decoded.tx_type(), 1);
+        assert_eq!(decoded.sender, sender_of(&signer));
+        assert_eq!(decoded.hash, *alloy_primitives::keccak256(&raw));
+        assert_eq!(decoded.nonce(), 3);
+        assert_eq!(decoded.to(), None);
+        assert_eq!(decoded.input(), &[0x60, 0x80]);
+        assert_eq!(decoded.access_list().map(|l| l.len()), Some(1));
+        assert_eq!(decoded.chain_id(), Some(CHAIN_ID));
+    }
+
+    #[test]
+    fn eip1559() {
+        let signer = key(0x03);
+        let tx = TxEip1559 {
+            chain_id: CHAIN_ID,
+            nonce: 9,
+            gas_limit: 100_000,
+            max_fee_per_gas: 30_000_000_000,
+            max_priority_fee_per_gas: 1_500_000_000,
+            to: address!("3333333333333333333333333333333333333333").into(),
+            value: U256::from(5u64),
+            access_list: AccessList::default(),
+            input: Bytes::from_static(&[0xaa]),
+        };
+        let hash = tx.signature_hash();
+        let signed = tx.into_signed(ecdsa(&signer, hash));
+        let (_raw, decoded) = roundtrip(TxEnvelope::Eip1559(signed));
+        assert_eq!(decoded.tx_type(), 2);
+        assert_eq!(decoded.sender, sender_of(&signer));
+        assert_eq!(decoded.nonce(), 9);
+        assert_eq!(decoded.max_fee_per_gas(), 30_000_000_000);
+        assert_eq!(decoded.max_priority_fee_per_gas(), Some(1_500_000_000));
+        assert_eq!(
+            decoded.to(),
+            Some(address!("3333333333333333333333333333333333333333").into_array())
+        );
+        assert_eq!(decoded.value(), U256::from(5u64));
+        assert_eq!(decoded.access_list().map(|l| l.len()), Some(0));
+        assert_eq!(decoded.chain_id(), Some(CHAIN_ID));
+    }
+
+    #[test]
+    fn eip7702() {
+        let signer = key(0x04);
+        let authorizer = key(0x05);
+        let auth = Authorization {
+            chain_id: U256::from(CHAIN_ID),
+            address: address!("4444444444444444444444444444444444444444"),
+            nonce: 1,
+        };
+        let auth_hash = auth.signature_hash();
+        let auth = auth.into_signed(ecdsa(&authorizer, auth_hash));
+        let tx = TxEip7702 {
+            chain_id: CHAIN_ID,
+            nonce: 2,
+            gas_limit: 200_000,
+            max_fee_per_gas: 10_000_000_000,
+            max_priority_fee_per_gas: 100_000_000,
+            to: Address::ZERO,
+            value: U256::ZERO,
+            access_list: AccessList::default(),
+            authorization_list: vec![auth],
+            input: Bytes::new(),
+        };
+        let hash = tx.signature_hash();
+        let signed = tx.into_signed(ecdsa(&signer, hash));
+        let (_raw, decoded) = roundtrip(TxEnvelope::Eip7702(signed));
+        assert_eq!(decoded.tx_type(), 4);
+        assert_eq!(decoded.sender, sender_of(&signer));
+        assert_eq!(decoded.authorization_list().map(|a| a.len()), Some(1));
+        assert_eq!(decoded.chain_id(), Some(CHAIN_ID));
+    }
+
+    #[test]
+    fn blob_transaction_rejected() {
+        let tx = TxEip4844 {
+            chain_id: CHAIN_ID,
+            nonce: 0,
+            gas_limit: 21_000,
+            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: 0,
+            to: Address::ZERO,
+            value: U256::ZERO,
+            access_list: AccessList::default(),
+            blob_versioned_hashes: vec![b256!(
+                "0111111111111111111111111111111111111111111111111111111111111111"
+            )],
+            max_fee_per_blob_gas: 1,
+            input: Bytes::new(),
+        };
+        let signed = Signed::new_unchecked(
+            TxEip4844Variant::TxEip4844(tx),
+            Signature::new(U256::from(1u64), U256::from(1u64), false),
+            b256!("0000000000000000000000000000000000000000000000000000000000000000"),
+        );
+        let mut raw = Vec::new();
+        TxEnvelope::Eip4844(signed).encode_2718(&mut raw);
+        assert_eq!(
+            decode(&raw, CHAIN_ID).unwrap_err(),
+            TxError::BlobTransaction
+        );
+    }
+
+    #[test]
+    fn unprotected_legacy_rejected() {
+        let signer = key(0x06);
+        let tx = TxLegacy {
+            chain_id: None,
+            nonce: 0,
+            gas_price: 1_000_000_000,
+            gas_limit: 21_000,
+            to: Address::ZERO.into(),
+            value: U256::ZERO,
+            input: Bytes::new(),
+        };
+        let hash = tx.signature_hash();
+        let signed = tx.into_signed(ecdsa(&signer, hash));
+        let mut raw = Vec::new();
+        TxEnvelope::Legacy(signed).encode_2718(&mut raw);
+        assert_eq!(
+            decode(&raw, CHAIN_ID).unwrap_err(),
+            TxError::UnprotectedLegacy
+        );
+    }
+
+    #[test]
+    fn legacy_wrong_chain_rejected() {
+        let signer = key(0x07);
+        let tx = TxLegacy {
+            chain_id: Some(1),
+            nonce: 0,
+            gas_price: 1_000_000_000,
+            gas_limit: 21_000,
+            to: Address::ZERO.into(),
+            value: U256::ZERO,
+            input: Bytes::new(),
+        };
+        let hash = tx.signature_hash();
+        let signed = tx.into_signed(ecdsa(&signer, hash));
+        let mut raw = Vec::new();
+        TxEnvelope::Legacy(signed).encode_2718(&mut raw);
+        assert_eq!(
+            decode(&raw, CHAIN_ID).unwrap_err(),
+            TxError::ChainIdMismatch {
+                expected: CHAIN_ID,
+                actual: 1
+            }
+        );
+    }
+
+    #[test]
+    fn eip1559_wrong_chain_rejected() {
+        let signer = key(0x08);
+        let tx = TxEip1559 {
+            chain_id: 1,
+            nonce: 0,
+            gas_limit: 21_000,
+            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: 0,
+            to: Address::ZERO.into(),
+            value: U256::ZERO,
+            access_list: AccessList::default(),
+            input: Bytes::new(),
+        };
+        let hash = tx.signature_hash();
+        let signed = tx.into_signed(ecdsa(&signer, hash));
+        let mut raw = Vec::new();
+        TxEnvelope::Eip1559(signed).encode_2718(&mut raw);
+        assert_eq!(
+            decode(&raw, CHAIN_ID).unwrap_err(),
+            TxError::ChainIdMismatch {
+                expected: CHAIN_ID,
+                actual: 1
+            }
+        );
+    }
+
+    #[test]
+    fn high_s_rejected() {
+        let signer = key(0x09);
+        let tx = TxEip1559 {
+            chain_id: CHAIN_ID,
+            nonce: 0,
+            gas_limit: 21_000,
+            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: 0,
+            to: Address::ZERO.into(),
+            value: U256::ZERO,
+            access_list: AccessList::default(),
+            input: Bytes::new(),
+        };
+        let hash = tx.signature_hash();
+        let sig = ecdsa(&signer, hash);
+        // k256 always produces a low-s signature; mirror it across the
+        // secp256k1 group order to get the EIP-2-invalid high-s form.
+        let order = U256::from_be_bytes(alloy_primitives::hex!(
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141"
+        ));
+        let high = Signature::new(sig.r(), order - sig.s(), !sig.v());
+        let signed = tx.into_signed(high);
+        let mut raw = Vec::new();
+        TxEnvelope::Eip1559(signed).encode_2718(&mut raw);
+        assert!(matches!(decode(&raw, CHAIN_ID), Err(TxError::Signature(_))));
+    }
+
+    #[test]
+    fn trailing_bytes_rejected() {
+        let signer = key(0x0a);
+        let tx = TxEip1559 {
+            chain_id: CHAIN_ID,
+            nonce: 0,
+            gas_limit: 21_000,
+            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: 0,
+            to: Address::ZERO.into(),
+            value: U256::ZERO,
+            access_list: AccessList::default(),
+            input: Bytes::new(),
+        };
+        let hash = tx.signature_hash();
+        let signed = tx.into_signed(ecdsa(&signer, hash));
+        let mut raw = Vec::new();
+        TxEnvelope::Eip1559(signed).encode_2718(&mut raw);
+        raw.push(0);
+        assert!(matches!(decode(&raw, CHAIN_ID), Err(TxError::Rlp(_))));
+    }
+
+    #[test]
+    fn malformed_rejected() {
+        assert!(matches!(
+            decode(&[0x06, 0x01], CHAIN_ID),
+            Err(TxError::Rlp(_))
+        ));
+        assert!(matches!(decode(&[0xc0], CHAIN_ID), Err(TxError::Rlp(_))));
+    }
+}

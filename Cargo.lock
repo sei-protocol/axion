@@ -2171,6 +2171,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-state-layout"
+version = "0.1.0"
+
+[[package]]
 name = "seth-types"
 version = "0.1.0"
 dependencies = [

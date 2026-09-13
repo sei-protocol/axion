@@ -1,5 +1,6 @@
 //! Decodes raw EIP-2718 Ethereum transactions and recovers their senders for
-//! the Giga node executor, following chapter 03 §3.2.
+//! the Giga node executor (chapter 03 §3.10.1); the admission checks of
+//! §3.10.2 are separate, so no admission rule is baked into the block path.
 
 use alloy_consensus::{transaction::SignerRecoverable, Transaction, TxEnvelope};
 use alloy_eips::{eip2718::Decodable2718, eip2930::AccessList, eip7702::SignedAuthorization};
@@ -49,12 +50,13 @@ pub struct DecodedTx {
     pub tx: TxEnvelope,
 }
 
-/// Decodes `raw` as an EIP-2718 transaction valid for `evm_chain_id`.
+/// Decodes `raw` as an EIP-2718 transaction.
 ///
-/// Rejects trailing bytes, blob transactions, unprotected legacy
-/// transactions, chain id mismatches, and signatures that fail recovery
-/// (including EIP-2 high-s, which `alloy` enforces inside `recover_signer`).
-pub fn decode(raw: &[u8], evm_chain_id: u64) -> Result<DecodedTx, TxError> {
+/// Rejects trailing bytes, blob transactions, and signatures that fail
+/// recovery (including EIP-2 high-s, which `alloy` enforces inside
+/// `recover_signer`). It does not check replay protection or the chain id;
+/// those are admission rules, checked by [`check_admission`].
+pub fn decode(raw: &[u8]) -> Result<DecodedTx, TxError> {
     let mut buf = raw;
     let envelope = TxEnvelope::decode_2718(&mut buf).map_err(|e| TxError::Rlp(e.to_string()))?;
     if !buf.is_empty() {
@@ -62,28 +64,6 @@ pub fn decode(raw: &[u8], evm_chain_id: u64) -> Result<DecodedTx, TxError> {
     }
     if let TxEnvelope::Eip4844(_) = envelope {
         return Err(TxError::BlobTransaction);
-    }
-    if let TxEnvelope::Legacy(signed) = &envelope {
-        match signed.tx().chain_id {
-            // Chapter 01 §1.6 allows only 0 or the network chain id in a legacy
-            // v, and chain id 0 there means unprotected.
-            None | Some(0) => return Err(TxError::UnprotectedLegacy),
-            Some(actual) if actual != evm_chain_id => {
-                return Err(TxError::ChainIdMismatch {
-                    expected: evm_chain_id,
-                    actual,
-                });
-            }
-            _ => {}
-        }
-    } else {
-        let actual = envelope.chain_id().unwrap_or(0);
-        if actual != evm_chain_id {
-            return Err(TxError::ChainIdMismatch {
-                expected: evm_chain_id,
-                actual,
-            });
-        }
     }
     let sender = envelope
         .recover_signer()
@@ -95,7 +75,38 @@ pub fn decode(raw: &[u8], evm_chain_id: u64) -> Result<DecodedTx, TxError> {
     })
 }
 
+/// Admission rule of the reference test application (chapter 03 §3.10.2,
+/// proposal B.1): a legacy transaction MUST be protected and every chain ID
+/// MUST be the network's. OPEN whether block validity enforces this; the
+/// block path calls `decode` only.
+pub fn check_admission(tx: &DecodedTx, evm_chain_id: u64) -> Result<(), TxError> {
+    if !tx.is_protected() {
+        return Err(TxError::UnprotectedLegacy);
+    }
+    // Chapter 01 §1.6 allows only the network chain id; a typed transaction
+    // always carries one, so `unwrap_or(0)` only guards a protected legacy
+    // transaction that decoded with chain id 0.
+    let actual = tx.chain_id().unwrap_or(0);
+    if actual != evm_chain_id {
+        return Err(TxError::ChainIdMismatch {
+            expected: evm_chain_id,
+            actual,
+        });
+    }
+    Ok(())
+}
+
 impl DecodedTx {
+    /// Whether the transaction is replay protected: false only for a legacy
+    /// transaction whose chain id is `None` or `0`; true for every typed
+    /// transaction.
+    pub fn is_protected(&self) -> bool {
+        match &self.tx {
+            TxEnvelope::Legacy(signed) => !matches!(signed.tx().chain_id, None | Some(0)),
+            _ => true,
+        }
+    }
+
     /// The EIP-2718 transaction type byte (0 for legacy).
     pub fn tx_type(&self) -> u8 {
         self.tx.tx_type() as u8
@@ -188,7 +199,7 @@ mod tests {
     fn roundtrip(envelope: TxEnvelope) -> (Vec<u8>, DecodedTx) {
         let mut raw = Vec::new();
         envelope.encode_2718(&mut raw);
-        let decoded = decode(&raw, CHAIN_ID).expect("decode");
+        let decoded = decode(&raw).expect("decode");
         (raw, decoded)
     }
 
@@ -287,6 +298,8 @@ mod tests {
         assert_eq!(decoded.value(), U256::from(5u64));
         assert_eq!(decoded.access_list().map(|l| l.len()), Some(0));
         assert_eq!(decoded.chain_id(), Some(CHAIN_ID));
+        assert!(decoded.is_protected());
+        assert_eq!(check_admission(&decoded, CHAIN_ID), Ok(()));
     }
 
     #[test]
@@ -345,10 +358,7 @@ mod tests {
         );
         let mut raw = Vec::new();
         TxEnvelope::Eip4844(signed).encode_2718(&mut raw);
-        assert_eq!(
-            decode(&raw, CHAIN_ID).unwrap_err(),
-            TxError::BlobTransaction
-        );
+        assert_eq!(decode(&raw).unwrap_err(), TxError::BlobTransaction);
     }
 
     #[test]
@@ -367,9 +377,12 @@ mod tests {
         let signed = tx.into_signed(ecdsa(&signer, hash));
         let mut raw = Vec::new();
         TxEnvelope::Legacy(signed).encode_2718(&mut raw);
+        let decoded = decode(&raw).expect("decode");
+        assert!(!decoded.is_protected());
+        assert_eq!(decoded.sender, sender_of(&signer));
         assert_eq!(
-            decode(&raw, CHAIN_ID).unwrap_err(),
-            TxError::UnprotectedLegacy
+            check_admission(&decoded, CHAIN_ID),
+            Err(TxError::UnprotectedLegacy)
         );
     }
 
@@ -389,12 +402,14 @@ mod tests {
         let signed = tx.into_signed(ecdsa(&signer, hash));
         let mut raw = Vec::new();
         TxEnvelope::Legacy(signed).encode_2718(&mut raw);
+        let decoded = decode(&raw).expect("decode");
+        assert!(decoded.is_protected());
         assert_eq!(
-            decode(&raw, CHAIN_ID).unwrap_err(),
-            TxError::ChainIdMismatch {
+            check_admission(&decoded, CHAIN_ID),
+            Err(TxError::ChainIdMismatch {
                 expected: CHAIN_ID,
                 actual: 1
-            }
+            })
         );
     }
 
@@ -416,12 +431,13 @@ mod tests {
         let signed = tx.into_signed(ecdsa(&signer, hash));
         let mut raw = Vec::new();
         TxEnvelope::Eip1559(signed).encode_2718(&mut raw);
+        let decoded = decode(&raw).expect("decode");
         assert_eq!(
-            decode(&raw, CHAIN_ID).unwrap_err(),
-            TxError::ChainIdMismatch {
+            check_admission(&decoded, CHAIN_ID),
+            Err(TxError::ChainIdMismatch {
                 expected: CHAIN_ID,
                 actual: 1
-            }
+            })
         );
     }
 
@@ -450,7 +466,7 @@ mod tests {
         let signed = tx.into_signed(high);
         let mut raw = Vec::new();
         TxEnvelope::Eip1559(signed).encode_2718(&mut raw);
-        assert!(matches!(decode(&raw, CHAIN_ID), Err(TxError::Signature(_))));
+        assert!(matches!(decode(&raw), Err(TxError::Signature(_))));
     }
 
     #[test]
@@ -472,15 +488,12 @@ mod tests {
         let mut raw = Vec::new();
         TxEnvelope::Eip1559(signed).encode_2718(&mut raw);
         raw.push(0);
-        assert!(matches!(decode(&raw, CHAIN_ID), Err(TxError::Rlp(_))));
+        assert!(matches!(decode(&raw), Err(TxError::Rlp(_))));
     }
 
     #[test]
     fn malformed_rejected() {
-        assert!(matches!(
-            decode(&[0x06, 0x01], CHAIN_ID),
-            Err(TxError::Rlp(_))
-        ));
-        assert!(matches!(decode(&[0xc0], CHAIN_ID), Err(TxError::Rlp(_))));
+        assert!(matches!(decode(&[0x06, 0x01]), Err(TxError::Rlp(_))));
+        assert!(matches!(decode(&[0xc0]), Err(TxError::Rlp(_))));
     }
 }

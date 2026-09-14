@@ -8,6 +8,7 @@ members = [
     "crates/seth-lthash",
     "crates/seth-state-layout",
     "crates/seth-legacy-memiavl",
+    "crates/seth-executor",
     "crates/seth-types",
     "crates/seth-conformance",
 ]
@@ -27,6 +28,7 @@ ed25519-dalek = { version = "=2.1.1", features = ["default"] }
 hex = "=0.4.3"
 k256 = { version = "=0.13.4", features = ["ecdsa"] }
 proptest = "=1.10.0"
+revm = { version = "=42.0.1", default-features = false, features = ["std", "secp256k1"] }
 ripemd = "=0.1.3"
 serde = { version = "=1.0.219", features = ["derive"] }
 serde_json = "=1.0.140"

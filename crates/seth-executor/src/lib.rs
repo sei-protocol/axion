@@ -1,0 +1,957 @@
+//! Executes one ordered block of raw Ethereum transactions against the FlatKV
+//! `evm` store and produces the receipts and the lattice checksum (chapter 03
+//! §3.10, TARGET [Giga]).
+
+use std::collections::BTreeSet;
+use std::convert::Infallible;
+
+use alloy_primitives::{keccak256, Address, Bloom, Bytes, TxKind, B256, U256};
+use revm::{
+    context::{result::EVMError, BlockEnv, CfgEnv, Context, JournalTr, TxEnv},
+    context_interface::block::BlobExcessGasAndPrice,
+    database::{AccountState, CacheDB},
+    primitives::{HashMap, StorageKey, StorageValue},
+    state::{AccountInfo, Bytecode},
+    Database, DatabaseRef, ExecuteCommitEvm, ExecuteEvm, MainBuilder, MainContext,
+};
+use seth_evm_tx::{check_chain_id, decode, DecodedTx, TxError};
+use seth_lthash::LtHash;
+use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
+use seth_types::{OrderedBlock, RuleSet};
+
+pub use revm::primitives::hardfork::SpecId;
+
+/// Executor configuration for the Giga EVM-only state transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainSpec {
+    pub chain_id: u64,
+    pub spec: SpecId,
+    /// Minimum effective gas price in wei; block validity when the rule set says so.
+    pub min_gas_price: u128,
+}
+
+/// FlatKV state and its incremental lattice commitment.
+#[derive(Debug, Clone, Default)]
+pub struct FlatState {
+    entries: flat::Entries,
+    lattice: LtHash,
+}
+
+impl FlatState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_entries(entries: flat::Entries) -> Self {
+        let mut lattice = LtHash::new();
+        for (key, (_, value)) in &entries {
+            lattice.update(key, None, Some(value));
+        }
+        Self { entries, lattice }
+    }
+
+    pub fn entries(&self) -> &flat::Entries {
+        &self.entries
+    }
+
+    pub fn checksum(&self) -> [u8; 32] {
+        self.lattice.checksum()
+    }
+
+    pub fn balance(&self, addr: &[u8; 20]) -> U256 {
+        self.account_row(addr)
+            .map(|row| U256::from_be_slice(&row.balance))
+            .unwrap_or(U256::ZERO)
+    }
+
+    pub fn nonce(&self, addr: &[u8; 20]) -> u64 {
+        self.account_row(addr)
+            .map(|row| u64::from_be_bytes(row.nonce))
+            .unwrap_or(0)
+    }
+
+    pub fn code(&self, addr: &[u8; 20]) -> Vec<u8> {
+        self.entries
+            .get(&flat::physical_key("evm", &code_key(addr)).1)
+            .and_then(|(_, value)| value.get(9..).map(ToOwned::to_owned))
+            .unwrap_or_default()
+    }
+
+    pub fn code_hash(&self, addr: &[u8; 20]) -> Option<[u8; 32]> {
+        self.account_row(addr)
+            .map(|row| row.code_hash)
+            .filter(|hash| *hash != [0; 32])
+    }
+
+    pub fn storage(&self, addr: &[u8; 20], slot: &[u8; 32]) -> [u8; 32] {
+        self.entries
+            .get(&flat::physical_key("evm", &storage_key(addr, slot)).1)
+            .and_then(|(_, value)| value.get(9..))
+            .and_then(|value| value.try_into().ok())
+            .unwrap_or([0; 32])
+    }
+
+    pub fn apply(&mut self, height: u64, writes: &[flat::Write]) -> Result<(), String> {
+        let before = self.entries.clone();
+        flat::apply_block(&mut self.entries, "evm", height, writes)?;
+        let keys = before
+            .keys()
+            .chain(self.entries.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        for key in keys {
+            let old = before.get(&key).map(|(_, value)| value.as_slice());
+            let new = self.entries.get(&key).map(|(_, value)| value.as_slice());
+            if old != new {
+                self.lattice.update(&key, old, new);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn with_account(
+        height: u64,
+        addr: [u8; 20],
+        balance: U256,
+        nonce: u64,
+        code: Vec<u8>,
+        storage: impl IntoIterator<Item = ([u8; 32], [u8; 32])>,
+    ) -> Result<Self, String> {
+        let mut state = Self::new();
+        let mut balance_bytes = [0u8; 32];
+        balance.to_be_bytes::<32>().clone_into(&mut balance_bytes);
+        let mut writes = vec![
+            flat::Write {
+                key: balance_key(&addr).to_vec(),
+                value: if balance.is_zero() {
+                    None
+                } else {
+                    Some(balance_bytes.to_vec())
+                },
+            },
+            flat::Write {
+                key: nonce_key(&addr).to_vec(),
+                value: if nonce == 0 {
+                    None
+                } else {
+                    Some(nonce.to_be_bytes().to_vec())
+                },
+            },
+            flat::Write {
+                key: code_key(&addr).to_vec(),
+                value: if code.is_empty() {
+                    None
+                } else {
+                    Some(code.clone())
+                },
+            },
+            flat::Write {
+                key: code_hash_key(&addr).to_vec(),
+                value: if code.is_empty() {
+                    None
+                } else {
+                    Some(keccak256(&code).to_vec())
+                },
+            },
+        ];
+        writes.extend(storage.into_iter().map(|(slot, value)| flat::Write {
+            key: storage_key(&addr, &slot).to_vec(),
+            value: if value == [0; 32] {
+                None
+            } else {
+                Some(value.to_vec())
+            },
+        }));
+        state.apply(height, &writes)?;
+        Ok(state)
+    }
+
+    fn account_row(&self, addr: &[u8; 20]) -> Option<flat::AccountRow> {
+        let key = flat::physical_key("evm", &nonce_key(addr)).1;
+        self.entries
+            .get(&key)
+            .and_then(|(_, value)| flat::AccountRow::parse(value))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BlockDb {
+    state: FlatState,
+    number: u64,
+    parent_hash: B256,
+}
+
+impl DatabaseRef for BlockDb {
+    type Error = Infallible;
+
+    fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+        let addr = address.into_array();
+        let row = self.state.account_row(&addr);
+        let code = self.state.code(&addr);
+        if row.is_none() && code.is_empty() {
+            return Ok(None);
+        }
+        let row = row.unwrap_or_default();
+        let code_hash = B256::from(row.code_hash);
+        let code = if code.is_empty() {
+            None
+        } else {
+            Some(Bytecode::new_raw(Bytes::from(code)))
+        };
+        Ok(Some(AccountInfo {
+            balance: U256::from_be_slice(&row.balance),
+            nonce: u64::from_be_bytes(row.nonce),
+            code_hash: if code_hash.is_zero() {
+                revm::primitives::KECCAK_EMPTY
+            } else {
+                code_hash
+            },
+            code,
+            account_id: None,
+        }))
+    }
+
+    fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+        for addr in self.addresses() {
+            if self.state.code_hash(&addr) == Some(code_hash.into()) {
+                return Ok(Bytecode::new_raw(Bytes::from(self.state.code(&addr))));
+            }
+        }
+        Ok(Bytecode::default())
+    }
+
+    fn storage_ref(
+        &self,
+        address: Address,
+        index: StorageKey,
+    ) -> Result<StorageValue, Self::Error> {
+        Ok(U256::from_be_slice(
+            &self
+                .state
+                .storage(&address.into_array(), &index.to_be_bytes()),
+        ))
+    }
+
+    fn block_hash_ref(&self, number: u64) -> Result<B256, Self::Error> {
+        Ok(if number + 1 == self.number {
+            self.parent_hash
+        } else {
+            B256::ZERO
+        })
+    }
+}
+
+impl Database for BlockDb {
+    type Error = Infallible;
+
+    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+        self.basic_ref(address)
+    }
+
+    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+        self.code_by_hash_ref(code_hash)
+    }
+
+    fn storage(
+        &mut self,
+        address: Address,
+        index: StorageKey,
+    ) -> Result<StorageValue, Self::Error> {
+        self.storage_ref(address, index)
+    }
+
+    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
+        self.block_hash_ref(number)
+    }
+}
+
+impl BlockDb {
+    fn addresses(&self) -> BTreeSet<[u8; 20]> {
+        self.state
+            .entries
+            .keys()
+            .filter_map(|key| {
+                if key.len() == 25 && key.starts_with(b"evm/\x0a") {
+                    key[5..25].try_into().ok()
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Log {
+    pub address: [u8; 20],
+    pub topics: Vec<[u8; 32]>,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Receipt {
+    pub tx_type: u8,
+    pub status: bool,
+    pub gas_used: u64,
+    pub cumulative_gas_used: u64,
+    pub effective_gas_price: u128,
+    pub logs: Vec<Log>,
+    pub bloom: [u8; 256],
+    pub tx_hash: [u8; 32],
+    pub tx_index: u64,
+    pub sender: [u8; 20],
+    pub contract_address: Option<[u8; 20]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockOutput {
+    pub receipts: Vec<Receipt>,
+    pub gas_used: u64,
+    pub writes: Vec<flat::Write>,
+    pub evm_lattice: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvalidTx {
+    Decode(String),
+    WrongChainId { have: u64, want: u64 },
+    ExceedsBlockGasPool { gas_limit: u64, remaining: u64 },
+    GasPriceBelowMinimum { effective: u128, minimum: u128 },
+    Ethereum(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockError {
+    UnsupportedRules(&'static str),
+    ZeroGasLimit,
+    InvalidTx {
+        index: usize,
+        tx_hash: Option<[u8; 32]>,
+        reason: InvalidTx,
+    },
+    Internal(String),
+}
+
+pub fn execute_block(
+    state: &mut FlatState,
+    block: &OrderedBlock,
+    chain: &ChainSpec,
+) -> Result<BlockOutput, BlockError> {
+    validate_rules(&block.rules)?;
+    if block.context.gas_limit == 0 {
+        return Err(BlockError::ZeroGasLimit);
+    }
+    let decoded = block
+        .txs
+        .iter()
+        .enumerate()
+        .map(|(index, raw)| {
+            decode(raw)
+                .map_err(|error| BlockError::InvalidTx {
+                    index,
+                    tx_hash: None,
+                    reason: InvalidTx::Decode(error.to_string()),
+                })
+                .and_then(|tx| validate_decoded(index, tx, chain, &block.context, block.rules))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let original = state.clone();
+    let mut cache = CacheDB::new(BlockDb {
+        state: original.clone(),
+        number: block.context.number,
+        parent_hash: B256::from(block.context.parent_hash),
+    });
+    let mut cfg = CfgEnv::new_with_spec(chain.spec);
+    cfg.chain_id = chain.chain_id;
+    cfg.tx_chain_id_check = false;
+    let block_env = BlockEnv {
+        number: U256::from(block.context.number),
+        timestamp: U256::from(block.context.timestamp),
+        gas_limit: block.context.gas_limit,
+        beneficiary: Address::from(block.context.coinbase),
+        basefee: u64::try_from(U256::from_be_slice(&block.context.base_fee))
+            .map_err(|_| BlockError::Internal("base fee exceeds u64".to_owned()))?,
+        difficulty: U256::ZERO,
+        prevrandao: Some(B256::from(block.context.prevrandao)),
+        blob_excess_gas_and_price: Some(BlobExcessGasAndPrice {
+            excess_blob_gas: 0,
+            blob_gasprice: 0,
+        }),
+        slot_num: 0,
+    };
+    let mut evm = Context::mainnet()
+        .with_db(cache)
+        .with_cfg(cfg)
+        .with_block(block_env)
+        .build_mainnet();
+    let base_fee = U256::from_be_slice(&block.context.base_fee);
+    let mut remaining = block.context.gas_limit;
+    let mut cumulative = 0u64;
+    let mut receipts = Vec::with_capacity(decoded.len());
+
+    for (index, tx) in decoded.iter().enumerate() {
+        if block.rules.block_gas_pool && tx.gas_limit() > remaining {
+            return Err(invalid(
+                index,
+                tx,
+                InvalidTx::ExceedsBlockGasPool {
+                    gas_limit: tx.gas_limit(),
+                    remaining,
+                },
+            ));
+        }
+        let effective =
+            effective_gas_price(tx, base_fee).map_err(|reason| invalid(index, tx, reason))?;
+        if block.rules.min_gas_price_is_block_validity && effective < chain.min_gas_price {
+            return Err(invalid(
+                index,
+                tx,
+                InvalidTx::GasPriceBelowMinimum {
+                    effective,
+                    minimum: chain.min_gas_price,
+                },
+            ));
+        }
+        if block.rules.block_gas_pool {
+            remaining -= tx.gas_limit();
+        }
+        let env = tx_env(tx);
+        let outcome = evm.transact(env).map_err(|error| match error {
+            EVMError::Transaction(reason) => {
+                invalid(index, tx, InvalidTx::Ethereum(reason.to_string()))
+            }
+            other => BlockError::Internal(format!("{other:?}")),
+        })?;
+        let gas_used = outcome.result.tx_gas_used();
+        if block.rules.block_gas_pool {
+            remaining = remaining.saturating_add(tx.gas_limit().saturating_sub(gas_used));
+        }
+        cumulative = cumulative.saturating_add(gas_used);
+        evm.commit(outcome.state);
+        let base_fee_reward = base_fee
+            .checked_mul(U256::from(gas_used))
+            .ok_or_else(|| BlockError::Internal("coinbase fee overflow".to_owned()))?;
+        if !base_fee_reward.is_zero() {
+            let db = evm.ctx.journaled_state.db_mut();
+            let address = Address::from(block.context.coinbase);
+            let mut info = db
+                .basic(address)
+                .map_err(|error| BlockError::Internal(format!("{error:?}")))?
+                .unwrap_or_default();
+            info.balance += base_fee_reward;
+            db.insert_account_info(address, info);
+        }
+        receipts.push(receipt(
+            tx,
+            index as u64,
+            cumulative,
+            effective,
+            &outcome.result,
+        ));
+    }
+
+    cache = evm.ctx.journaled_state.db().clone();
+    let writes = diff_writes(&original, &cache)?;
+    let mut post = original;
+    post.apply(block.context.number, &writes)
+        .map_err(BlockError::Internal)?;
+    let output = BlockOutput {
+        receipts,
+        gas_used: cumulative,
+        writes,
+        evm_lattice: post.checksum(),
+    };
+    *state = post;
+    Ok(output)
+}
+
+fn validate_rules(rules: &RuleSet) -> Result<(), BlockError> {
+    if rules.era != seth_types::Era::Giga {
+        return Err(BlockError::UnsupportedRules(
+            "only RuleSet::GIGA is executable",
+        ));
+    }
+    if rules.invalid_tx != seth_types::InvalidTxPolicy::InvalidatesBlock {
+        return Err(BlockError::UnsupportedRules(
+            "status-zero invalid transaction policy",
+        ));
+    }
+    if rules.fee_destination != seth_types::FeeDestination::Coinbase {
+        return Err(BlockError::UnsupportedRules(
+            "holding-address fee destination",
+        ));
+    }
+    if rules.sei_precompiles {
+        return Err(BlockError::UnsupportedRules("Sei custom precompiles"));
+    }
+    Ok(())
+}
+
+fn validate_decoded(
+    index: usize,
+    tx: DecodedTx,
+    chain: &ChainSpec,
+    context: &seth_types::BlockContext,
+    rules: RuleSet,
+) -> Result<DecodedTx, BlockError> {
+    if let Err(error) = check_chain_id(&tx, chain.chain_id) {
+        return Err(invalid(
+            index,
+            &tx,
+            match error {
+                TxError::ChainIdMismatch { actual, .. } => InvalidTx::WrongChainId {
+                    have: actual,
+                    want: chain.chain_id,
+                },
+                other => InvalidTx::Decode(other.to_string()),
+            },
+        ));
+    }
+    if !matches!(tx.tx_type(), 0 | 1 | 2 | 4) {
+        return Err(invalid(
+            index,
+            &tx,
+            InvalidTx::Decode(format!("unsupported transaction type {}", tx.tx_type())),
+        ));
+    }
+    if rules.block_gas_pool && tx.gas_limit() > context.gas_limit {
+        return Err(invalid(
+            index,
+            &tx,
+            InvalidTx::ExceedsBlockGasPool {
+                gas_limit: tx.gas_limit(),
+                remaining: context.gas_limit,
+            },
+        ));
+    }
+    Ok(tx)
+}
+
+fn invalid(index: usize, tx: &DecodedTx, reason: InvalidTx) -> BlockError {
+    BlockError::InvalidTx {
+        index,
+        tx_hash: Some(tx.hash),
+        reason,
+    }
+}
+
+fn effective_gas_price(tx: &DecodedTx, base_fee: U256) -> Result<u128, InvalidTx> {
+    let fee_cap = U256::from(tx.max_fee_per_gas());
+    let effective = if let Some(tip) = tx.max_priority_fee_per_gas() {
+        let tip = U256::from(tip);
+        if fee_cap < base_fee || tip > fee_cap {
+            return Err(InvalidTx::Ethereum("fee cap below base fee".to_owned()));
+        }
+        let room = fee_cap - base_fee;
+        base_fee + tip.min(room)
+    } else {
+        if fee_cap < base_fee {
+            return Err(InvalidTx::Ethereum("gas price below base fee".to_owned()));
+        }
+        fee_cap
+    };
+    effective
+        .try_into()
+        .map_err(|_| InvalidTx::Ethereum("effective gas price exceeds u128".to_owned()))
+}
+
+fn tx_env(tx: &DecodedTx) -> TxEnv {
+    let mut env = TxEnv {
+        tx_type: tx.tx_type(),
+        caller: Address::from(tx.sender),
+        gas_limit: tx.gas_limit(),
+        gas_price: tx.max_fee_per_gas(),
+        kind: tx
+            .to()
+            .map(Address::from)
+            .map(TxKind::Call)
+            .unwrap_or(TxKind::Create),
+        value: tx.value(),
+        data: Bytes::copy_from_slice(tx.input()),
+        nonce: tx.nonce(),
+        chain_id: tx.chain_id(),
+        access_list: tx.access_list().cloned().unwrap_or_default(),
+        gas_priority_fee: tx.max_priority_fee_per_gas(),
+        blob_hashes: Vec::new(),
+        max_fee_per_blob_gas: 0,
+        authorization_list: Vec::new(),
+    };
+    if let Some(auth) = tx.authorization_list() {
+        env.set_signed_authorization(auth.to_vec());
+    }
+    env
+}
+
+fn receipt(
+    tx: &DecodedTx,
+    index: u64,
+    cumulative: u64,
+    effective: u128,
+    result: &revm::context::result::ExecutionResult,
+) -> Receipt {
+    let logs = result
+        .logs()
+        .iter()
+        .map(|log| Log {
+            address: log.address.into_array(),
+            topics: log.topics().iter().map(|topic| topic.0).collect(),
+            data: log.data.data.to_vec(),
+        })
+        .collect::<Vec<_>>();
+    let mut bloom = Bloom::ZERO;
+    for log in result.logs() {
+        bloom.accrue_log(log);
+    }
+    Receipt {
+        tx_type: tx.tx_type(),
+        status: result.is_success(),
+        gas_used: result.tx_gas_used(),
+        cumulative_gas_used: cumulative,
+        effective_gas_price: effective,
+        logs,
+        bloom: *bloom.0,
+        tx_hash: tx.hash,
+        tx_index: index,
+        sender: tx.sender,
+        contract_address: result.created_address().map(|address| address.into_array()),
+    }
+}
+
+fn diff_writes(
+    original: &FlatState,
+    cache: &CacheDB<BlockDb>,
+) -> Result<Vec<flat::Write>, BlockError> {
+    let mut addresses = BTreeSet::new();
+    addresses.extend(original.addresses());
+    addresses.extend(
+        cache
+            .cache
+            .accounts
+            .keys()
+            .map(|address| address.into_array()),
+    );
+    let mut writes = Vec::new();
+    for addr in addresses {
+        let old_balance = original.balance(&addr);
+        let old_nonce = original.nonce(&addr);
+        let old_code = original.code(&addr);
+        let (new_balance, new_nonce, new_code, account_state, storage) =
+            match cache.cache.accounts.get(&Address::from(addr)) {
+                Some(account) => {
+                    let info = account.info();
+                    let info = info.unwrap_or_default();
+                    let mut code = cache
+                        .cache
+                        .contracts
+                        .get(&info.code_hash)
+                        .map(|code| code.original_byte_slice().to_vec())
+                        .unwrap_or_default();
+                    if code.is_empty() && !old_code.is_empty() {
+                        code = old_code.clone();
+                    }
+                    (
+                        info.balance,
+                        info.nonce,
+                        code,
+                        account.account_state.clone(),
+                        account.storage.clone(),
+                    )
+                }
+                None => (
+                    old_balance,
+                    old_nonce,
+                    old_code.clone(),
+                    AccountState::None,
+                    HashMap::default(),
+                ),
+            };
+        if new_balance != old_balance {
+            writes.push(flat::Write {
+                key: balance_key(&addr).to_vec(),
+                value: if new_balance.is_zero() {
+                    None
+                } else {
+                    Some(new_balance.to_be_bytes::<32>().to_vec())
+                },
+            });
+        }
+        if new_nonce != old_nonce {
+            writes.push(flat::Write {
+                key: nonce_key(&addr).to_vec(),
+                value: if new_nonce == 0 {
+                    None
+                } else {
+                    Some(new_nonce.to_be_bytes().to_vec())
+                },
+            });
+        }
+        if new_code != old_code {
+            writes.push(flat::Write {
+                key: code_key(&addr).to_vec(),
+                value: if new_code.is_empty() {
+                    None
+                } else {
+                    Some(new_code.clone())
+                },
+            });
+            writes.push(flat::Write {
+                key: code_hash_key(&addr).to_vec(),
+                value: if new_code.is_empty() {
+                    None
+                } else {
+                    Some(keccak256(&new_code).to_vec())
+                },
+            });
+        }
+        let mut slots = BTreeSet::new();
+        slots.extend(original.storage_slots(&addr));
+        slots.extend(storage.keys().map(|key| key.to_be_bytes()));
+        for slot in slots {
+            let old = original.storage(&addr, &slot);
+            let new = if matches!(
+                account_state,
+                AccountState::StorageCleared | AccountState::NotExisting
+            ) {
+                [0; 32]
+            } else {
+                storage
+                    .get(&StorageKey::from(U256::from_be_slice(&slot)))
+                    .map(|value| value.to_be_bytes::<32>())
+                    .unwrap_or(old)
+            };
+            if old != new {
+                writes.push(flat::Write {
+                    key: storage_key(&addr, &slot).to_vec(),
+                    value: if new == [0; 32] {
+                        None
+                    } else {
+                        Some(new.to_vec())
+                    },
+                });
+            }
+        }
+    }
+    writes.sort_by(|left, right| left.key.cmp(&right.key));
+    Ok(writes)
+}
+
+impl FlatState {
+    fn addresses(&self) -> BTreeSet<[u8; 20]> {
+        self.entries
+            .keys()
+            .filter_map(|key| {
+                if key.len() >= 25
+                    && key.starts_with(b"evm/")
+                    && matches!(key[4], 0x03 | 0x07 | 0x08 | 0x0a)
+                {
+                    key[5..25].try_into().ok()
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn storage_slots(&self, addr: &[u8; 20]) -> BTreeSet<[u8; 32]> {
+        self.entries
+            .keys()
+            .filter_map(|key| {
+                if key.len() == 57 && key.starts_with(b"evm/\x03") && key[5..25] == addr[..] {
+                    key[25..].try_into().ok()
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+    use alloy_eips::eip2718::Encodable2718;
+    use alloy_primitives::{address, Signature, TxKind};
+    use k256::ecdsa::SigningKey;
+
+    fn block(txs: Vec<Vec<u8>>) -> OrderedBlock {
+        OrderedBlock {
+            context: seth_types::BlockContext {
+                number: 5,
+                timestamp: 1_700_000_000,
+                gas_limit: 30_000_000,
+                chain_id: 713_715,
+                coinbase: [0xd2; 20],
+                base_fee: {
+                    let mut value = [0; 32];
+                    value[31] = 7;
+                    value
+                },
+                prevrandao: [1; 32],
+                parent_hash: [2; 32],
+            },
+            txs,
+            rules: RuleSet::GIGA,
+        }
+    }
+
+    fn signed_transfer() -> (Vec<u8>, [u8; 20]) {
+        let signer = SigningKey::from_slice(&[1; 32]).expect("signer");
+        let tx = TxEip1559 {
+            chain_id: 713_715,
+            nonce: 0,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 10,
+            gas_limit: 21_000,
+            to: TxKind::Call(address!("1111111111111111111111111111111111111111")),
+            value: U256::from(100u64),
+            access_list: Default::default(),
+            input: Bytes::new(),
+        };
+        let hash = tx.signature_hash();
+        let (sig, recid) = signer
+            .sign_prehash_recoverable(hash.as_slice())
+            .expect("signature");
+        let signature = Signature::new(
+            U256::from_be_slice(&sig.to_bytes()[..32]),
+            U256::from_be_slice(&sig.to_bytes()[32..]),
+            recid.is_y_odd(),
+        );
+        let mut raw = Vec::new();
+        TxEnvelope::Eip1559(tx.into_signed(signature)).encode_2718(&mut raw);
+        let sender = decode(&raw).expect("decode").sender;
+        (raw, sender)
+    }
+
+    #[test]
+    fn empty_state_has_stable_checksum() {
+        assert_eq!(FlatState::new().checksum(), LtHash::new().checksum());
+    }
+
+    #[test]
+    fn empty_block_succeeds_without_mutating_state() {
+        let mut state = FlatState::new();
+        let before = state.clone();
+        let output = execute_block(
+            &mut state,
+            &block(Vec::new()),
+            &ChainSpec {
+                chain_id: 713_715,
+                spec: SpecId::PRAGUE,
+                min_gas_price: 0,
+            },
+        )
+        .expect("empty block");
+        assert!(output.receipts.is_empty());
+        assert_eq!(output.gas_used, 0);
+        assert!(output.writes.is_empty());
+        assert_eq!(state.entries(), before.entries());
+        assert_eq!(state.checksum(), before.checksum());
+    }
+
+    #[test]
+    fn legacy_rules_are_not_executable() {
+        let mut state = FlatState::new();
+        let mut block = block(Vec::new());
+        block.rules = RuleSet::LEGACY;
+        let error = execute_block(
+            &mut state,
+            &block,
+            &ChainSpec {
+                chain_id: 713_715,
+                spec: SpecId::PRAGUE,
+                min_gas_price: 0,
+            },
+        )
+        .expect_err("legacy rules");
+        assert!(matches!(error, BlockError::UnsupportedRules(_)));
+    }
+
+    #[test]
+    fn block_db_exposes_only_parent_block_hash() {
+        let parent_hash = B256::from([9; 32]);
+        let db = BlockDb {
+            state: FlatState::new(),
+            number: 5,
+            parent_hash,
+        };
+        assert_eq!(db.block_hash_ref(4).expect("hash"), parent_hash);
+        assert_eq!(db.block_hash_ref(3).expect("hash"), B256::ZERO);
+    }
+
+    #[test]
+    fn transfer_commits_and_invalid_second_transaction_is_atomic() {
+        let (raw, sender) = signed_transfer();
+        let mut state =
+            FlatState::with_account(0, sender, U256::from(1_000_000u64), 0, Vec::new(), [])
+                .expect("state");
+        let before = state.clone();
+        let mut block = block(vec![raw.clone(), raw]);
+        let error = execute_block(
+            &mut state,
+            &block,
+            &ChainSpec {
+                chain_id: 713_715,
+                spec: SpecId::PRAGUE,
+                min_gas_price: 0,
+            },
+        )
+        .expect_err("nonce mismatch");
+        assert!(matches!(error, BlockError::InvalidTx { index: 1, .. }));
+        assert_eq!(state.entries(), before.entries());
+        assert_eq!(state.checksum(), before.checksum());
+
+        block.txs.truncate(1);
+        let output = execute_block(
+            &mut state,
+            &block,
+            &ChainSpec {
+                chain_id: 713_715,
+                spec: SpecId::PRAGUE,
+                min_gas_price: 0,
+            },
+        )
+        .expect("transfer");
+        assert_eq!(output.receipts.len(), 1);
+        assert!(output.receipts[0].status);
+        assert!(output
+            .writes
+            .windows(2)
+            .all(|writes| writes[0].key <= writes[1].key));
+        assert!(output
+            .writes
+            .iter()
+            .all(|write| !matches!(write.value.as_deref(), Some(value) if value.is_empty())));
+        assert_eq!(state.nonce(&sender), 1);
+        assert_eq!(
+            state.balance(&address!("1111111111111111111111111111111111111111").into_array()),
+            U256::from(100)
+        );
+        assert_eq!(
+            state.balance(&[0xd2; 20]),
+            U256::from(output.receipts[0].gas_used as u128 * 8)
+        );
+    }
+
+    #[test]
+    fn executing_from_the_same_pre_state_is_deterministic() {
+        let (raw, sender) = signed_transfer();
+        let initial =
+            FlatState::with_account(0, sender, U256::from(1_000_000u64), 0, Vec::new(), [])
+                .expect("state");
+        let block = block(vec![raw]);
+        let chain = ChainSpec {
+            chain_id: 713_715,
+            spec: SpecId::PRAGUE,
+            min_gas_price: 0,
+        };
+        let mut first_state = initial.clone();
+        let mut second_state = initial;
+        let first = execute_block(&mut first_state, &block, &chain).expect("first");
+        let second = execute_block(&mut second_state, &block, &chain).expect("second");
+        assert_eq!(first, second);
+        assert_eq!(first_state.entries(), second_state.entries());
+        assert_eq!(first_state.checksum(), second_state.checksum());
+    }
+}

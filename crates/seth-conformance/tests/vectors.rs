@@ -1,10 +1,13 @@
+use alloy_primitives::keccak256;
 use serde_json::Value;
 use seth_crypto::{
     evm_address, merkle_root, public_keys, sei_address, sei_bech32, validator_address,
 };
+use seth_executor::{execute_block, ChainSpec, FlatState, SpecId};
 use seth_state_layout::flat::{self, Entries, Write};
+use seth_types::{BlockContext, OrderedBlock, RuleSet};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     env, fs,
     path::{Path, PathBuf},
 };
@@ -13,7 +16,243 @@ fn hex_value(value: &Value) -> Result<Vec<u8>, String> {
     value
         .as_str()
         .ok_or_else(|| "expected hex string".to_owned())
-        .and_then(|text| hex::decode(text).map_err(|e| e.to_string()))
+        .and_then(|text| {
+            hex::decode(text.strip_prefix("0x").unwrap_or(text)).map_err(|e| e.to_string())
+        })
+}
+
+fn fixed_hex<const N: usize>(value: &Value, name: &str) -> Result<[u8; N], String> {
+    let bytes = hex_value(value)?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("{name} must be {N} bytes"))
+}
+
+fn check_evm_only(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let output = &case["output"];
+    let context = &input["context"];
+    let number = context["number"].as_u64().ok_or("number missing")?;
+    let block_context = BlockContext {
+        number,
+        timestamp: context["timestamp"].as_u64().ok_or("timestamp missing")?,
+        gas_limit: context["gas_limit"].as_u64().ok_or("gas_limit missing")?,
+        chain_id: input["chain_id"].as_u64().ok_or("chain_id missing")?,
+        coinbase: fixed_hex(&context["coinbase"], "coinbase")?,
+        base_fee: fixed_hex(&context["base_fee"], "base_fee")?,
+        prevrandao: fixed_hex(&context["prevrandao"], "prevrandao")?,
+        parent_hash: fixed_hex(&context["parent_hash"], "parent_hash")?,
+    };
+    let mut writes = Vec::new();
+    for account in input["pre_state"].as_array().ok_or("pre_state missing")? {
+        let address = fixed_hex(&account["address"], "address")?;
+        let balance = account["balance"]
+            .as_str()
+            .ok_or("balance missing")?
+            .parse::<u128>()
+            .map_err(|e| e.to_string())?
+            .to_be_bytes();
+        if balance != [0; 16] {
+            let mut value = vec![0; 32];
+            value[16..].copy_from_slice(&balance);
+            writes.push(seth_state_layout::flat::Write {
+                key: seth_state_layout::balance_key(&address).to_vec(),
+                value: Some(value),
+            });
+        }
+        let nonce = account["nonce"].as_u64().ok_or("nonce missing")?;
+        if nonce != 0 {
+            writes.push(seth_state_layout::flat::Write {
+                key: seth_state_layout::nonce_key(&address).to_vec(),
+                value: Some(nonce.to_be_bytes().to_vec()),
+            });
+        }
+        let code = hex_value(&account["code"])?;
+        if !code.is_empty() {
+            writes.push(seth_state_layout::flat::Write {
+                key: seth_state_layout::code_key(&address).to_vec(),
+                value: Some(code.clone()),
+            });
+            writes.push(seth_state_layout::flat::Write {
+                key: seth_state_layout::code_hash_key(&address).to_vec(),
+                value: Some(keccak256(&code).to_vec()),
+            });
+        }
+        for slot in account["storage"].as_array().into_iter().flatten() {
+            let slot_key = fixed_hex(&slot["slot"], "slot")?;
+            let value = fixed_hex(&slot["value"], "storage value")?;
+            if value != [0; 32] {
+                writes.push(seth_state_layout::flat::Write {
+                    key: seth_state_layout::storage_key(&address, &slot_key).to_vec(),
+                    value: Some(value.to_vec()),
+                });
+            }
+        }
+    }
+    let mut state = FlatState::new();
+    state
+        .apply(number.saturating_sub(1), &writes)
+        .map_err(|e| e.to_string())?;
+    let txs = input["txs"]
+        .as_array()
+        .ok_or("txs missing")?
+        .iter()
+        .map(hex_value)
+        .collect::<Result<Vec<_>, _>>()?;
+    let block = OrderedBlock {
+        context: block_context,
+        txs,
+        rules: RuleSet::GIGA,
+    };
+    let chain = ChainSpec {
+        chain_id: block.context.chain_id,
+        spec: match input["fork"].as_str() {
+            Some("prague") => SpecId::PRAGUE,
+            Some(other) => return Err(format!("unsupported fork {other}")),
+            None => return Err("fork missing".to_owned()),
+        },
+        min_gas_price: input["min_gas_price"]
+            .as_str()
+            .ok_or("min_gas_price missing")?
+            .parse::<u128>()
+            .map_err(|e| e.to_string())?,
+    };
+    let result = execute_block(&mut state, &block, &chain);
+    let valid = output["valid"].as_bool().ok_or("valid missing")?;
+    if result.is_ok() != valid {
+        return Err(format!(
+            "validity mismatch: got {}, want {valid}",
+            result.is_ok()
+        ));
+    }
+    if !valid {
+        return Ok(());
+    }
+    let result = result.map_err(|e| format!("execution failed: {e:?}"))?;
+    let expected_gas = output["gas_used"].as_u64().ok_or("gas_used missing")?;
+    if result.gas_used != expected_gas {
+        return Err(format!(
+            "gas used mismatch: {} != {expected_gas}",
+            result.gas_used
+        ));
+    }
+    let receipts = output["receipts"].as_array().ok_or("receipts missing")?;
+    if receipts.len() != result.receipts.len() {
+        return Err("receipt length mismatch".to_owned());
+    }
+    for (actual, expected) in result.receipts.iter().zip(receipts) {
+        let expected_type = expected["type"].as_u64().ok_or("receipt type missing")?;
+        if actual.tx_type as u64 != expected_type
+            || actual.status != (expected["status"].as_u64().ok_or("status missing")? == 1)
+            || actual.gas_used != expected["gas_used"].as_u64().ok_or("receipt gas missing")?
+            || actual.cumulative_gas_used
+                != expected["cumulative_gas_used"]
+                    .as_u64()
+                    .ok_or("cumulative gas missing")?
+            || actual.effective_gas_price.to_string()
+                != expected["effective_gas_price"]
+                    .as_str()
+                    .ok_or("effective gas price missing")?
+        {
+            return Err("receipt scalar mismatch".to_owned());
+        }
+        let bloom = expected["bloom"].as_str().ok_or("bloom missing")?;
+        if hex::encode(actual.bloom) != bloom.trim_start_matches("0x") {
+            return Err("receipt bloom mismatch".to_owned());
+        }
+        let contract = expected["contract_address"].as_str();
+        if actual
+            .contract_address
+            .map(|v| format!("0x{}", hex::encode(v)))
+            != contract.map(str::to_owned)
+        {
+            return Err("contract address mismatch".to_owned());
+        }
+        let logs = expected["logs"].as_array().ok_or("logs missing")?;
+        if logs.len() != actual.logs.len() {
+            return Err("log length mismatch".to_owned());
+        }
+        for (actual_log, expected_log) in actual.logs.iter().zip(logs) {
+            if format!("0x{}", hex::encode(actual_log.address))
+                != expected_log["address"]
+                    .as_str()
+                    .ok_or("log address missing")?
+                || format!("0x{}", hex::encode(&actual_log.data))
+                    != expected_log["data"].as_str().ok_or("log data missing")?
+            {
+                return Err("log mismatch".to_owned());
+            }
+            let topics = expected_log["topics"].as_array().ok_or("topics missing")?;
+            if topics.len() != actual_log.topics.len()
+                || actual_log
+                    .topics
+                    .iter()
+                    .zip(topics)
+                    .any(|(a, e)| format!("0x{}", hex::encode(a)) != e.as_str().unwrap_or_default())
+            {
+                return Err("log topics mismatch".to_owned());
+            }
+        }
+    }
+    let expected_accounts = output["post_state"]
+        .as_array()
+        .ok_or("post_state missing")?;
+    let expected_addresses = expected_accounts
+        .iter()
+        .map(|account| fixed_hex(&account["address"], "post-state address"))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let actual_addresses = state
+        .entries()
+        .keys()
+        .filter_map(|key| {
+            if key.len() >= 25
+                && key.starts_with(b"evm/")
+                && matches!(key[4], 0x03 | 0x07 | 0x08 | 0x0a)
+            {
+                key[5..25].try_into().ok()
+            } else {
+                None
+            }
+        })
+        .collect::<BTreeSet<[u8; 20]>>();
+    if actual_addresses != expected_addresses {
+        return Err(format!(
+            "post-state account set mismatch: actual={actual_addresses:?} expected={expected_addresses:?}"
+        ));
+    }
+    for account in expected_accounts {
+        let address = fixed_hex(&account["address"], "post-state address")?;
+        let expected_balance = account["balance"]
+            .as_str()
+            .ok_or("post-state balance missing")?
+            .parse::<u128>()
+            .map_err(|e| e.to_string())?;
+        if state.balance(&address) != alloy_primitives::U256::from(expected_balance)
+            || state.nonce(&address) != account["nonce"].as_u64().ok_or("post-state nonce")?
+            || state.code(&address) != hex_value(&account["code"])?
+        {
+            return Err(format!(
+                "post-state account mismatch at {}: balance={} nonce={} code=0x{}",
+                account["address"],
+                state.balance(&address),
+                state.nonce(&address),
+                hex::encode(state.code(&address))
+            ));
+        }
+        for slot in account["storage"].as_array().into_iter().flatten() {
+            let slot_key = fixed_hex(&slot["slot"], "post-state slot")?;
+            if state.storage(&address, &slot_key) != fixed_hex(&slot["value"], "post-state value")?
+            {
+                return Err("post-state storage mismatch".to_owned());
+            }
+        }
+    }
+    if state.checksum() != result.evm_lattice
+        || FlatState::from_entries(state.entries().clone()).checksum() != result.evm_lattice
+    {
+        return Err("incremental lattice mismatch".to_owned());
+    }
+    Ok(())
 }
 
 fn specs_dir() -> PathBuf {
@@ -248,7 +487,7 @@ fn vectors() {
         let doc: Value =
             serde_json::from_slice(&fs::read(&path).expect("read vector")).expect("parse vector");
         let prefix = stem.get(..2).unwrap_or_default();
-        if prefix >= "03" {
+        if stem != "03-evm-only-execution" && prefix >= "03" {
             println!("{stem}: not implemented");
             continue;
         }
@@ -312,6 +551,7 @@ fn vectors() {
                         }
                     },
                 ),
+                "03" if stem == "03-evm-only-execution" => check_evm_only(case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };
             if let Err(error) = result {

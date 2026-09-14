@@ -23,12 +23,17 @@ the storage-commitment seam.
 | Milestone | Status | Content | Specs dependency |
 | --- | --- | --- | --- |
 | M0 | done | Workspace, chapter 01 cryptography, legacy chapter 02 hashing, transaction envelopes, and conformance vectors. | chapters 01 and 02 |
-| M1 | in progress | Execution core: revm over the FlatKV layout, with both `RuleSet` values as data. | chapter 03; chapter 02 §§2.7.6–2.7.7 |
+| M1 | delivered by `seth-executor` | EVM-only execution core: revm over the FlatKV layout, with both `RuleSet` values as data. | chapter 03; chapter 02 §§2.7.6–2.7.7 |
 | M2 | planned | Load a FlatKV snapshot at the verified-from height and commit `evm_lattice`. | Snapshot format and migration height are OPEN in chapters 02 and 08. |
 | M2b | planned | Legacy Tendermint front-end: follow headers and commits, unwrap envelopes, and accept supplied non-EVM store roots. | chapter 02 `LEGACY [Giga]`; chapter 05 |
 | M3 | planned | Autobahn front-end. | Autobahn wire format must settle. |
 | M4 | planned | Consensus participation. | Autobahn consensus, validator set, and evidence rules must settle. |
 | M5 | planned | RPC surface. | chapter 07; first Giga surface is tracked below. |
+
+M1 executes ordered raw Ethereum blocks over FlatKV and returns receipts and
+the `evm_lattice` checksum. It does not support `RuleSet::LEGACY`, the Sei
+SSTORE gas override, custom Sei precompiles, or blob transactions. Generated
+reference vectors cross-check the executor.
 
 The first Giga RPC surface tracked from `sei-chain` is
 `eth_sendRawTransaction` forwarding and `eth_getBalance` for latest, safe,

@@ -35,6 +35,13 @@ The first Giga RPC surface tracked from `sei-chain` is
 finalized, and pending only. Historical selectors are rejected. This is from
 sei-chain PR #4140 and remains OPEN.
 
+## Boundaries
+
+- Active crates: `seth-crypto`, `seth-types`, `seth-evm-tx`, `seth-state-layout`, `seth-lthash`.
+- Legacy crates: `seth-legacy-tendermint`, `seth-legacy-cosmos`, `seth-legacy-memiavl`. Only `seth-conformance` and a legacy front-end may depend on them.
+- `OrderedBlock`, `BlockContext`, `BlockSource`, and `RuleSet` in `seth-types` are the boundary of chapter 03 §3.10.9. Front-ends fill them; they do not define them.
+- `StoreCommitment` in `seth-types` is the seam between the application hash and the storage engine.
+
 ## Pure-Giga switch
 
 Add `seth-autobahn`, then delete the `seth-legacy-*` crates and

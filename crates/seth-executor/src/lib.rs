@@ -2,7 +2,7 @@
 //! `evm` store and produces the receipts and the lattice checksum (chapter 03
 //! §3.10, TARGET [Giga]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 
 use alloy_primitives::{keccak256, Address, Bloom, Bytes, TxKind, B256, U256};
@@ -10,7 +10,7 @@ use revm::{
     context::{result::EVMError, BlockEnv, CfgEnv, Context, JournalTr, TxEnv},
     context_interface::block::BlobExcessGasAndPrice,
     database::{AccountState, CacheDB},
-    primitives::{HashMap, StorageKey, StorageValue},
+    primitives::{StorageKey, StorageValue},
     state::{AccountInfo, Bytecode},
     Database, DatabaseRef, ExecuteCommitEvm, ExecuteEvm, MainBuilder, MainContext,
 };
@@ -35,6 +35,7 @@ pub struct ChainSpec {
 pub struct FlatState {
     entries: flat::Entries,
     lattice: LtHash,
+    code_by_hash: BTreeMap<[u8; 32], Vec<u8>>,
 }
 
 impl FlatState {
@@ -47,7 +48,12 @@ impl FlatState {
         for (key, (_, value)) in &entries {
             lattice.update(key, None, Some(value));
         }
-        Self { entries, lattice }
+        let code_by_hash = code_index(&entries);
+        Self {
+            entries,
+            lattice,
+            code_by_hash,
+        }
     }
 
     pub fn entries(&self) -> &flat::Entries {
@@ -106,6 +112,7 @@ impl FlatState {
                 self.lattice.update(&key, old, new);
             }
         }
+        self.code_by_hash = code_index(&self.entries);
         Ok(())
     }
 
@@ -175,13 +182,13 @@ impl FlatState {
 }
 
 #[derive(Debug, Clone)]
-struct BlockDb {
-    state: FlatState,
+struct BlockDb<'a> {
+    state: &'a FlatState,
     number: u64,
     parent_hash: B256,
 }
 
-impl DatabaseRef for BlockDb {
+impl DatabaseRef for BlockDb<'_> {
     type Error = Infallible;
 
     fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
@@ -212,12 +219,14 @@ impl DatabaseRef for BlockDb {
     }
 
     fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, Self::Error> {
-        for addr in self.addresses() {
-            if self.state.code_hash(&addr) == Some(code_hash.into()) {
-                return Ok(Bytecode::new_raw(Bytes::from(self.state.code(&addr))));
-            }
-        }
-        Ok(Bytecode::default())
+        let code_hash: [u8; 32] = code_hash.into();
+        Ok(self
+            .state
+            .code_by_hash
+            .get(&code_hash)
+            .cloned()
+            .map(|code| Bytecode::new_raw(Bytes::from(code)))
+            .unwrap_or_default())
     }
 
     fn storage_ref(
@@ -238,46 +247,6 @@ impl DatabaseRef for BlockDb {
         } else {
             B256::ZERO
         })
-    }
-}
-
-impl Database for BlockDb {
-    type Error = Infallible;
-
-    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        self.basic_ref(address)
-    }
-
-    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
-        self.code_by_hash_ref(code_hash)
-    }
-
-    fn storage(
-        &mut self,
-        address: Address,
-        index: StorageKey,
-    ) -> Result<StorageValue, Self::Error> {
-        self.storage_ref(address, index)
-    }
-
-    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
-        self.block_hash_ref(number)
-    }
-}
-
-impl BlockDb {
-    fn addresses(&self) -> BTreeSet<[u8; 20]> {
-        self.state
-            .entries
-            .keys()
-            .filter_map(|key| {
-                if key.len() == 25 && key.starts_with(b"evm/\x0a") {
-                    key[5..25].try_into().ok()
-                } else {
-                    None
-                }
-            })
-            .collect()
     }
 }
 
@@ -356,9 +325,8 @@ pub fn execute_block(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let original = state.clone();
-    let mut cache = CacheDB::new(BlockDb {
-        state: original.clone(),
+    let cache = CacheDB::new(BlockDb {
+        state,
         number: block.context.number,
         parent_hash: B256::from(block.context.parent_hash),
     });
@@ -451,9 +419,12 @@ pub fn execute_block(
         ));
     }
 
-    cache = evm.ctx.journaled_state.db().clone();
-    let writes = diff_writes(&original, &cache)?;
-    let mut post = original;
+    let writes = {
+        let cache = evm.ctx.journaled_state.db();
+        diff_writes(state, cache)?
+    };
+    drop(evm);
+    let mut post = state.clone();
     post.apply(block.context.number, &writes)
         .map_err(BlockError::Internal)?;
     let output = BlockOutput {
@@ -620,52 +591,41 @@ fn receipt(
 
 fn diff_writes(
     original: &FlatState,
-    cache: &CacheDB<BlockDb>,
+    cache: &CacheDB<BlockDb<'_>>,
 ) -> Result<Vec<flat::Write>, BlockError> {
-    let mut addresses = BTreeSet::new();
-    addresses.extend(original.addresses());
-    addresses.extend(
-        cache
-            .cache
-            .accounts
-            .keys()
-            .map(|address| address.into_array()),
-    );
     let mut writes = Vec::new();
-    for addr in addresses {
+    for addr in cache
+        .cache
+        .accounts
+        .keys()
+        .map(|address| address.into_array())
+    {
         let old_balance = original.balance(&addr);
         let old_nonce = original.nonce(&addr);
         let old_code = original.code(&addr);
-        let (new_balance, new_nonce, new_code, account_state, storage) =
-            match cache.cache.accounts.get(&Address::from(addr)) {
-                Some(account) => {
-                    let info = account.info();
-                    let info = info.unwrap_or_default();
-                    let mut code = cache
-                        .cache
-                        .contracts
-                        .get(&info.code_hash)
-                        .map(|code| code.original_byte_slice().to_vec())
-                        .unwrap_or_default();
-                    if code.is_empty() && !old_code.is_empty() {
-                        code = old_code.clone();
-                    }
-                    (
-                        info.balance,
-                        info.nonce,
-                        code,
-                        account.account_state.clone(),
-                        account.storage.clone(),
-                    )
-                }
-                None => (
-                    old_balance,
-                    old_nonce,
-                    old_code.clone(),
-                    AccountState::None,
-                    HashMap::default(),
-                ),
+        let account = cache
+            .cache
+            .accounts
+            .get(&Address::from(addr))
+            .ok_or_else(|| BlockError::Internal("cached account disappeared".to_owned()))?;
+        let info = account.info().unwrap_or_default();
+        let new_code =
+            if info.code_hash == revm::primitives::KECCAK_EMPTY || info.code_hash == B256::ZERO {
+                Vec::new()
+            } else if let Some(code) = cache.cache.contracts.get(&info.code_hash) {
+                code.original_byte_slice().to_vec()
+            } else if keccak256(&old_code) == info.code_hash {
+                old_code.clone()
+            } else {
+                return Err(BlockError::Internal(format!(
+                    "code for hash {} not found",
+                    info.code_hash
+                )));
             };
+        let new_balance = info.balance;
+        let new_nonce = info.nonce;
+        let account_state = account.account_state.clone();
+        let storage = &account.storage;
         if new_balance != old_balance {
             writes.push(flat::Write {
                 key: balance_key(&addr).to_vec(),
@@ -705,20 +665,25 @@ fn diff_writes(
             });
         }
         let mut slots = BTreeSet::new();
-        slots.extend(original.storage_slots(&addr));
         slots.extend(storage.keys().map(|key| key.to_be_bytes()));
+        if matches!(
+            &account_state,
+            AccountState::StorageCleared | AccountState::NotExisting
+        ) {
+            slots.extend(original.storage_slots(&addr));
+        }
         for slot in slots {
             let old = original.storage(&addr, &slot);
-            let new = if matches!(
-                account_state,
-                AccountState::StorageCleared | AccountState::NotExisting
-            ) {
-                [0; 32]
-            } else {
-                storage
+            let new = match &account_state {
+                AccountState::StorageCleared => storage
                     .get(&StorageKey::from(U256::from_be_slice(&slot)))
                     .map(|value| value.to_be_bytes::<32>())
-                    .unwrap_or(old)
+                    .unwrap_or([0; 32]),
+                AccountState::NotExisting => [0; 32],
+                _ => storage
+                    .get(&StorageKey::from(U256::from_be_slice(&slot)))
+                    .map(|value| value.to_be_bytes::<32>())
+                    .unwrap_or(old),
             };
             if old != new {
                 writes.push(flat::Write {
@@ -737,22 +702,6 @@ fn diff_writes(
 }
 
 impl FlatState {
-    fn addresses(&self) -> BTreeSet<[u8; 20]> {
-        self.entries
-            .keys()
-            .filter_map(|key| {
-                if key.len() >= 25
-                    && key.starts_with(b"evm/")
-                    && matches!(key[4], 0x03 | 0x07 | 0x08 | 0x0a)
-                {
-                    key[5..25].try_into().ok()
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-
     fn storage_slots(&self, addr: &[u8; 20]) -> BTreeSet<[u8; 32]> {
         self.entries
             .keys()
@@ -767,11 +716,25 @@ impl FlatState {
     }
 }
 
+fn code_index(entries: &flat::Entries) -> BTreeMap<[u8; 32], Vec<u8>> {
+    entries
+        .iter()
+        .filter_map(|(key, (_, value))| {
+            if key.len() == 25 && key.starts_with(b"evm/\x07") {
+                let code = value.get(9..)?;
+                Some((keccak256(code).0, code.to_vec()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
-    use alloy_eips::eip2718::Encodable2718;
+    use alloy_consensus::{SignableTransaction, TxEip1559, TxEip7702, TxEnvelope};
+    use alloy_eips::{eip2718::Encodable2718, eip7702::Authorization};
     use alloy_primitives::{address, Signature, TxKind};
     use k256::ecdsa::SigningKey;
 
@@ -825,6 +788,110 @@ mod tests {
     }
 
     #[test]
+    fn eip7702_zero_authorization_clears_delegation_code() {
+        let signer = SigningKey::from_slice(&[1; 32]).expect("signer");
+        let authority = SigningKey::from_slice(&[2; 32]).expect("authority");
+        let public_key = authority.verifying_key().to_encoded_point(false);
+        let authority_address: [u8; 20] = keccak256(&public_key.as_bytes()[1..])[12..]
+            .try_into()
+            .expect("address");
+        let designator = {
+            let mut code = vec![0xef, 0x01, 0x00];
+            code.extend_from_slice(&[0x11; 20]);
+            code
+        };
+        let authorization = Authorization {
+            chain_id: U256::from(713_715),
+            address: Address::ZERO,
+            nonce: 0,
+        }
+        .into_signed({
+            let hash = Authorization {
+                chain_id: U256::from(713_715),
+                address: Address::ZERO,
+                nonce: 0,
+            }
+            .signature_hash();
+            let (sig, recid) = authority
+                .sign_prehash_recoverable(hash.as_slice())
+                .expect("authorization signature");
+            Signature::new(
+                U256::from_be_slice(&sig.to_bytes()[..32]),
+                U256::from_be_slice(&sig.to_bytes()[32..]),
+                recid.is_y_odd(),
+            )
+        });
+        let tx = TxEip7702 {
+            chain_id: 713_715,
+            nonce: 0,
+            gas_limit: 100_000,
+            max_fee_per_gas: 10,
+            max_priority_fee_per_gas: 1,
+            to: address!("1111111111111111111111111111111111111111"),
+            value: U256::ZERO,
+            access_list: Default::default(),
+            input: Bytes::new(),
+            authorization_list: vec![authorization],
+        };
+        let hash = tx.signature_hash();
+        let (sig, recid) = signer
+            .sign_prehash_recoverable(hash.as_slice())
+            .expect("transaction signature");
+        let mut raw = Vec::new();
+        TxEnvelope::Eip7702(tx.into_signed(Signature::new(
+            U256::from_be_slice(&sig.to_bytes()[..32]),
+            U256::from_be_slice(&sig.to_bytes()[32..]),
+            recid.is_y_odd(),
+        )))
+        .encode_2718(&mut raw);
+        let sender = decode(&raw).expect("decode").sender;
+        let mut state =
+            FlatState::with_account(0, sender, U256::from(2_000_000u64), 0, Vec::new(), [])
+                .expect("sender state");
+        state
+            .apply(
+                0,
+                &[
+                    flat::Write {
+                        key: code_key(&authority_address).to_vec(),
+                        value: Some(designator),
+                    },
+                    flat::Write {
+                        key: code_hash_key(&authority_address).to_vec(),
+                        value: Some(
+                            keccak256({
+                                let mut code = vec![0xef, 0x01, 0x00];
+                                code.extend_from_slice(&[0x11; 20]);
+                                code
+                            })
+                            .to_vec(),
+                        ),
+                    },
+                ],
+            )
+            .expect("authority state");
+        let output = execute_block(
+            &mut state,
+            &block(vec![raw]),
+            &ChainSpec {
+                chain_id: 713_715,
+                spec: SpecId::PRAGUE,
+                min_gas_price: 0,
+            },
+        )
+        .expect("clear delegation");
+        assert!(state.code(&authority_address).is_empty());
+        assert_eq!(state.code_hash(&authority_address), None);
+        assert!(output
+            .writes
+            .iter()
+            .any(|write| write.key == code_key(&authority_address) && write.value.is_none()));
+        assert!(output.writes.iter().any(|write| {
+            write.key == code_hash_key(&authority_address) && write.value.is_none()
+        }));
+    }
+
+    #[test]
     fn empty_state_has_stable_checksum() {
         assert_eq!(FlatState::new().checksum(), LtHash::new().checksum());
     }
@@ -871,8 +938,9 @@ mod tests {
     #[test]
     fn block_db_exposes_only_parent_block_hash() {
         let parent_hash = B256::from([9; 32]);
+        let state = FlatState::new();
         let db = BlockDb {
-            state: FlatState::new(),
+            state: &state,
             number: 5,
             parent_hash,
         };

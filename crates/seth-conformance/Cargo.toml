@@ -10,9 +10,9 @@ serde_json.workspace = true
 seth-crypto = { path = "../seth-crypto" }
 seth-legacy-cosmos = { path = "../seth-legacy-cosmos" }
 seth-legacy-memiavl = { path = "../seth-legacy-memiavl" }
+seth-legacy-tendermint = { path = "../seth-legacy-tendermint" }
 seth-lthash = { path = "../seth-lthash" }
 seth-state-layout = { path = "../seth-state-layout" }
-seth-types = { path = "../seth-types" }
 
 [lints]
 workspace = true

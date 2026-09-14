@@ -298,18 +298,20 @@ fn vectors() {
                         }
                     })
                 }
-                "02" => seth_types::compute(&stem, &case["input"], computes).and_then(|actual| {
-                    let expected = hex_value(&case["output"])?;
-                    if actual == expected {
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "{} != {}",
-                            hex::encode(actual),
-                            hex::encode(expected)
-                        ))
-                    }
-                }),
+                "02" => seth_legacy_tendermint::compute(&stem, &case["input"], computes).and_then(
+                    |actual| {
+                        let expected = hex_value(&case["output"])?;
+                        if actual == expected {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "{} != {}",
+                                hex::encode(actual),
+                                hex::encode(expected)
+                            ))
+                        }
+                    },
+                ),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };
             if let Err(error) = result {

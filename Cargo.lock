@@ -2214,9 +2214,9 @@ dependencies = [
  "seth-crypto",
  "seth-legacy-cosmos",
  "seth-legacy-memiavl",
+ "seth-legacy-tendermint",
  "seth-lthash",
  "seth-state-layout",
- "seth-types",
 ]
 
 [[package]]
@@ -2264,6 +2264,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-legacy-tendermint"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde_json",
+ "seth-crypto",
+ "seth-types",
+]
+
+[[package]]
 name = "seth-lthash"
 version = "0.1.0"
 dependencies = [
@@ -2282,7 +2292,6 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "serde_json",
- "seth-crypto",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
-//! Implements chapter 02 §2.7.2–2.7.4, marked LEGACY [FlatKV]; it retires when
-//! MemIAVL is retired, and nothing outside this crate may depend on it except
-//! the conformance harness.
+//! Implements the LEGACY [FlatKV] MemIAVL node hash for history tests and
+//! compatibility only. It is not an active state engine, and nothing active
+//! may depend on it.
 
 use serde_json::Value;
 use seth_crypto::{lp, sha256, svarint};

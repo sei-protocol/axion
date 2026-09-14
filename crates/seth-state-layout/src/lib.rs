@@ -254,6 +254,7 @@ pub mod flat {
     }
 
     /// A logical write of one state-store key; `value: None` is a delete.
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Write {
         /// The logical key.
         pub key: Vec<u8>,

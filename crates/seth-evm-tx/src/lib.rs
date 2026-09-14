@@ -77,21 +77,25 @@ pub fn decode(raw: &[u8]) -> Result<DecodedTx, TxError> {
 
 /// Admission rule of the reference test application (chapter 03 §3.10.2,
 /// proposal B.1): a legacy transaction MUST be protected and every chain ID
-/// MUST be the network's. OPEN whether block validity enforces this; the
-/// block path calls `decode` only.
+/// MUST be the network's.
 pub fn check_admission(tx: &DecodedTx, evm_chain_id: u64) -> Result<(), TxError> {
     if !tx.is_protected() {
         return Err(TxError::UnprotectedLegacy);
     }
-    // Chapter 01 §1.6 allows only the network chain id; a typed transaction
-    // always carries one, so `unwrap_or(0)` only guards a protected legacy
-    // transaction that decoded with chain id 0.
-    let actual = tx.chain_id().unwrap_or(0);
-    if actual != evm_chain_id {
-        return Err(TxError::ChainIdMismatch {
-            expected: evm_chain_id,
-            actual,
-        });
+    check_chain_id(tx, evm_chain_id)
+}
+
+/// Checks the chain ID rule used during block execution.
+///
+/// An unprotected legacy transaction has no chain ID and is accepted here.
+pub fn check_chain_id(tx: &DecodedTx, evm_chain_id: u64) -> Result<(), TxError> {
+    if let Some(actual) = tx.chain_id() {
+        if actual != evm_chain_id {
+            return Err(TxError::ChainIdMismatch {
+                expected: evm_chain_id,
+                actual,
+            });
+        }
     }
     Ok(())
 }
@@ -384,6 +388,7 @@ mod tests {
             check_admission(&decoded, CHAIN_ID),
             Err(TxError::UnprotectedLegacy)
         );
+        assert_eq!(check_chain_id(&decoded, CHAIN_ID), Ok(()));
     }
 
     #[test]

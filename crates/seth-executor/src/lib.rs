@@ -97,22 +97,39 @@ impl FlatState {
             .unwrap_or([0; 32])
     }
 
+    /// Applies one block of writes. On error the state is unchanged.
     pub fn apply(&mut self, height: u64, writes: &[flat::Write]) -> Result<(), String> {
-        let before = self.entries.clone();
-        flat::apply_block(&mut self.entries, "evm", height, writes)?;
-        let keys = before
-            .keys()
-            .chain(self.entries.keys())
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        for key in keys {
-            let old = before.get(&key).map(|(_, value)| value.as_slice());
-            let new = self.entries.get(&key).map(|(_, value)| value.as_slice());
+        let before = writes
+            .iter()
+            .map(|write| flat::physical_key("evm", &write.key).1)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|key| {
+                let old = self.entries.get(&key).cloned();
+                (key, old)
+            })
+            .collect::<Vec<_>>();
+        if let Err(err) = flat::apply_block(&mut self.entries, "evm", height, writes) {
+            for (key, old) in before {
+                match old {
+                    Some(entry) => self.entries.insert(key, entry),
+                    None => self.entries.remove(&key),
+                };
+            }
+            return Err(err);
+        }
+        let mut code_changed = false;
+        for (key, old) in &before {
+            let old = old.as_ref().map(|(_, value)| value.as_slice());
+            let new = self.entries.get(key).map(|(_, value)| value.as_slice());
             if old != new {
-                self.lattice.update(&key, old, new);
+                self.lattice.update(key, old, new);
+                code_changed |= key.starts_with(b"evm/\x07");
             }
         }
-        self.code_by_hash = code_index(&self.entries);
+        if code_changed {
+            self.code_by_hash = code_index(&self.entries);
+        }
         Ok(())
     }
 
@@ -410,17 +427,15 @@ pub fn execute_block(
         diff_writes(state, cache)?
     };
     drop(evm);
-    let mut post = state.clone();
-    post.apply(block.context.number, &writes)
+    state
+        .apply(block.context.number, &writes)
         .map_err(BlockError::Internal)?;
-    let output = BlockOutput {
+    Ok(BlockOutput {
         receipts,
         gas_used: cumulative,
+        evm_lattice: state.checksum(),
         writes,
-        evm_lattice: post.checksum(),
-    };
-    *state = post;
-    Ok(output)
+    })
 }
 
 fn validate_decoded(
@@ -698,6 +713,24 @@ mod tests {
     use alloy_eips::{eip2718::Encodable2718, eip7702::Authorization};
     use alloy_primitives::{address, Signature, TxKind};
     use k256::ecdsa::SigningKey;
+
+    #[test]
+    fn failed_apply_leaves_state_unchanged() {
+        let mut state = FlatState::new();
+        let writes = [
+            flat::Write {
+                key: balance_key(&[1; 20]).to_vec(),
+                value: Some(vec![1; 32]),
+            },
+            flat::Write {
+                key: nonce_key(&[2; 20]).to_vec(),
+                value: Some(vec![1; 3]),
+            },
+        ];
+        assert!(state.apply(1, &writes).is_err());
+        assert!(state.entries().is_empty());
+        assert_eq!(state.checksum(), FlatState::new().checksum());
+    }
 
     fn block(txs: Vec<Vec<u8>>) -> OrderedBlock {
         OrderedBlock {

@@ -1,0 +1,17 @@
+[package]
+name = "seth-evm-tx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
+alloy-primitives.workspace = true
+
+[dev-dependencies]
+k256.workspace = true
+seth-crypto = { path = "../seth-crypto" }
+
+[lints]
+workspace = true

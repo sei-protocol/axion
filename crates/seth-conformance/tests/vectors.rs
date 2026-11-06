@@ -412,6 +412,16 @@ fn check_lthash_evm_state(
     Ok(())
 }
 
+/// A vector integer: a JSON number, or a decimal string above 53 bits.
+fn json_u64(value: &Value) -> Result<u64, String> {
+    match value {
+        Value::String(text) => text
+            .parse()
+            .map_err(|e: std::num::ParseIntError| e.to_string()),
+        _ => value.as_u64().ok_or_else(|| "integer missing".to_owned()),
+    }
+}
+
 fn check_ordering(case: &Value) -> Result<(), String> {
     let input = &case["input"];
     let mut txs = Vec::new();
@@ -419,7 +429,7 @@ fn check_ordering(case: &Value) -> Result<(), String> {
         txs.push(seth_ordering::TxMeta {
             hash: fixed_hex(&tx["hash"], "hash")?,
             sender: fixed_hex(&tx["sender"], "sender")?,
-            nonce: tx["nonce"].as_u64().ok_or("nonce missing")?,
+            nonce: json_u64(&tx["nonce"])?,
             tip: tx["tip"]
                 .as_str()
                 .ok_or("tip missing")?
@@ -433,7 +443,7 @@ fn check_ordering(case: &Value) -> Result<(), String> {
         .ok_or("next_nonces missing")?
     {
         let sender: [u8; 20] = fixed_hex(&entry["sender"], "sender")?;
-        nonces.insert(sender, entry["nonce"].as_u64().ok_or("nonce missing")?);
+        nonces.insert(sender, json_u64(&entry["nonce"])?);
     }
     let got = seth_ordering::order(&txs, |sender| nonces.get(sender).copied()).ok();
     let want = match case["output"]["valid"].as_bool() {

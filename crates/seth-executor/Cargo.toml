@@ -1,0 +1,21 @@
+[package]
+name = "seth-executor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
+alloy-primitives.workspace = true
+revm.workspace = true
+seth-evm-tx = { path = "../seth-evm-tx" }
+seth-lthash = { path = "../seth-lthash" }
+seth-state-layout = { path = "../seth-state-layout" }
+seth-types = { path = "../seth-types" }
+
+[dev-dependencies]
+k256.workspace = true
+
+[lints]
+workspace = true

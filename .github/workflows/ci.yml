@@ -9,6 +9,8 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    env:
+      SPECS_DIR: ${{ github.workspace }}/specs
     steps:
       - name: Checkout seth
         uses: actions/checkout@v4
@@ -48,4 +50,4 @@ jobs:
         run: cargo test --workspace
 
       - name: Run conformance
-        run: SPECS_DIR="$GITHUB_WORKSPACE/specs" scripts/conformance.sh
+        run: scripts/conformance.sh

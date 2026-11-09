@@ -9,16 +9,28 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    env:
+      SPECS_DIR: ${{ github.workspace }}/specs
     steps:
       - name: Checkout seth
         uses: actions/checkout@v4
+
+      - name: Create specs read token
+        id: specs-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.PLATFORM_CODE_AGENT_APP_ID }}
+          private-key: ${{ secrets.PLATFORM_CODE_AGENT_APP_PK }}
+          owner: ${{ github.repository_owner }}
+          repositories: specs
+          permission-contents: read
 
       - name: Checkout specs
         uses: actions/checkout@v4
         with:
           repository: sei-protocol/specs
           path: specs
-          token: ${{ secrets.SPECS_READ_TOKEN }}
+          token: ${{ steps.specs-token.outputs.token }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -38,4 +50,4 @@ jobs:
         run: cargo test --workspace
 
       - name: Run conformance
-        run: SPECS_DIR="$GITHUB_WORKSPACE/specs" scripts/conformance.sh
+        run: scripts/conformance.sh

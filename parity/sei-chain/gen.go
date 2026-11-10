@@ -21,7 +21,7 @@ var (
 	contractCode = hexutil.MustDecode("0x60003580600055600052" +
 		"7f" + strings.Repeat("ab", 32) + "60206000a1" +
 		"600035600114603a57005b60008080fd")
-	initCode = append(hexutil.MustDecode(fmt.Sprintf("0x60%02x80600c6000396000f3", len(contractCode))), contractCode...)
+	initCode = append(hexutil.MustDecode(fmt.Sprintf("0x60%02x80600b6000396000f3", len(contractCode))), contractCode...)
 	deployed = common.HexToAddress("0x00000000000000000000000000000000000000c0")
 )
 

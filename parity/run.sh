@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Runs the same blocks through sei-chain's giga/evmonly executor and Seth, and
+# prints every field where they differ.
+#
+# Usage: parity/run.sh <sei-chain checkout> [seed] [count]
+# With SPECS_DIR set, the specs execution vectors are included.
+set -euo pipefail
+
+sei_chain=$(cd "$1" && pwd)
+seed=${2:-1}
+count=${3:-500}
+root=$(cd "$(dirname "$0")/.." && pwd)
+out=$root/target/parity
+mkdir -p "$out"
+
+# The runner is built inside the checkout so it uses sei-chain's own go.mod.
+runner=$sei_chain/_seth_parity
+rm -rf "$runner"
+cp -r "$root/parity/sei-chain" "$runner"
+trap 'rm -rf "$runner"' EXIT
+
+args=(-ref "$(git -C "$sei_chain" rev-parse HEAD)" -seed "$seed" -count "$count" -out "$out/sei-chain.json")
+if [[ -n ${SPECS_DIR:-} ]]; then
+	args+=(-vectors "$SPECS_DIR/vectors/03-evm-only-execution.json")
+fi
+(cd "$sei_chain" && go run ./_seth_parity "${args[@]}")
+{
+	echo "seed $seed, count $count"
+	cargo run -q --release -p seth-parity -- "$out/sei-chain.json"
+} | tee "$out/report.txt"

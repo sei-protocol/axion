@@ -1,0 +1,82 @@
+name: sei-chain parity
+
+on:
+  pull_request:
+    paths:
+      - crates/**
+      - parity/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/sei-chain-parity.yml
+  schedule:
+    - cron: "37 2 * * *"
+  workflow_dispatch:
+    inputs:
+      sei_chain_ref:
+        description: sei-chain branch, tag or commit
+        required: true
+        default: main
+      seed:
+        description: Seed for the generated blocks (default the run number)
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    env:
+      SPECS_DIR: ${{ github.workspace }}/specs
+      SEED: ${{ inputs.seed || github.run_number }}
+    steps:
+      - name: Checkout seth
+        uses: actions/checkout@v4
+
+      - name: Create specs read token
+        id: specs-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.PLATFORM_CODE_AGENT_APP_ID }}
+          private-key: ${{ secrets.PLATFORM_CODE_AGENT_APP_PK }}
+          owner: ${{ github.repository_owner }}
+          repositories: specs
+          permission-contents: read
+
+      - name: Checkout specs
+        uses: actions/checkout@v4
+        with:
+          repository: sei-protocol/specs
+          path: specs
+          token: ${{ steps.specs-token.outputs.token }}
+
+      - name: Checkout sei-chain
+        uses: actions/checkout@v4
+        with:
+          repository: sei-protocol/sei-chain
+          ref: ${{ inputs.sei_chain_ref || 'main' }}
+          path: sei-chain
+          persist-credentials: false
+
+      - name: Install Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: sei-chain/go.mod
+          cache-dependency-path: sei-chain/go.sum
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run parity
+        run: parity/run.sh sei-chain "$SEED"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sei-chain-parity
+          path: target/parity/
+          if-no-files-found: ignore

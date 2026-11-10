@@ -1,0 +1,163 @@
+//! Runs every case of a file written by the sei-chain runner through Seth and
+//! prints each field where the two executors disagree.
+
+use serde_json::{json, Value};
+use seth_conformance::evm_only_input;
+use seth_executor::{execute_block, FlatState, Receipt};
+use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX};
+use std::{collections::BTreeMap, env, fs, process::ExitCode};
+
+fn main() -> ExitCode {
+    let Some(path) = env::args().nth(1) else {
+        eprintln!("usage: seth-parity <sei-chain output>");
+        return ExitCode::from(2);
+    };
+    let doc: Value = match fs::read(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|raw| serde_json::from_slice(&raw).map_err(|e| e.to_string()))
+    {
+        Ok(doc) => doc,
+        Err(error) => {
+            eprintln!("{path}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let cases = doc["cases"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut differences = 0usize;
+    for case in cases {
+        let name = case["name"].as_str().unwrap_or("unnamed");
+        let mut found = Vec::new();
+        match run(&case["input"]) {
+            Ok(seth) => compare("", &seth, &case["output"], &mut found),
+            Err(error) => found.push(format!("input rejected by Seth: {error}")),
+        }
+        for difference in &found {
+            println!("{name}: {difference}");
+        }
+        differences += found.len();
+    }
+    println!(
+        "sei-chain {}: {} cases, {differences} differences",
+        doc["sei_chain"].as_str().unwrap_or("unknown"),
+        cases.len()
+    );
+    if differences == 0 && !cases.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn run(input: &Value) -> Result<Value, String> {
+    let (mut state, block, chain) = evm_only_input(input)?;
+    Ok(match execute_block(&mut state, &block, &chain) {
+        Ok(output) => json!({
+            "valid": true,
+            "gas_used": output.gas_used,
+            "post_state": post_state(&state),
+            "receipts": output.receipts.iter().map(receipt).collect::<Vec<_>>(),
+        }),
+        Err(error) => json!({ "valid": false, "error": format!("{error:?}") }),
+    })
+}
+
+/// Compares Seth's output with sei-chain's field by field. Invalid blocks are
+/// compared on validity only, since the two report errors differently.
+fn compare(path: &str, seth: &Value, sei: &Value, found: &mut Vec<String>) {
+    if path.is_empty() && (seth["valid"] != true || sei["valid"] != true) {
+        if seth["valid"] != sei["valid"] {
+            found.push(format!(
+                "valid: seth={} ({}) sei-chain={} ({})",
+                seth["valid"], seth["error"], sei["valid"], sei["error"]
+            ));
+        }
+        return;
+    }
+    match (seth, sei) {
+        (Value::Object(a), Value::Object(b)) => {
+            for key in a.keys().chain(b.keys().filter(|key| !a.contains_key(*key))) {
+                let missing = Value::Null;
+                let (x, y) = (
+                    a.get(key).unwrap_or(&missing),
+                    b.get(key).unwrap_or(&missing),
+                );
+                compare(&format!("{path}/{key}"), x, y, found);
+            }
+        }
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            for (index, (a, b)) in a.iter().zip(b).enumerate() {
+                compare(&format!("{path}/{index}"), a, b, found);
+            }
+        }
+        _ if seth != sei => found.push(format!("{path}: seth={seth} sei-chain={sei}")),
+        _ => {}
+    }
+}
+
+fn hex0x(bytes: impl AsRef<[u8]>) -> String {
+    format!("0x{}", hex::encode(bytes))
+}
+
+fn receipt(receipt: &Receipt) -> Value {
+    json!({
+        "type": receipt.tx_type,
+        "status": u64::from(receipt.status),
+        "gas_used": receipt.gas_used,
+        "cumulative_gas_used": receipt.cumulative_gas_used,
+        "effective_gas_price": receipt.effective_gas_price.to_string(),
+        "contract_address": receipt.contract_address.map(hex0x),
+        "logs": receipt.logs.iter().map(|log| json!({
+            "address": hex0x(log.address),
+            "topics": log.topics.iter().map(hex0x).collect::<Vec<_>>(),
+            "data": hex0x(&log.data),
+        })).collect::<Vec<_>>(),
+        "bloom": hex0x(receipt.bloom),
+    })
+}
+
+/// Every non-empty account in `state`, by address, with its non-zero slots.
+fn post_state(state: &FlatState) -> Vec<Value> {
+    let mut accounts = BTreeMap::<[u8; 20], Vec<Value>>::new();
+    for key in state.entries().keys() {
+        let Some(key) = key.strip_prefix(b"evm/") else {
+            continue;
+        };
+        let Some(address) = key.get(1..21).and_then(|a| <[u8; 20]>::try_from(a).ok()) else {
+            continue;
+        };
+        if ![NONCE_PREFIX, CODE_PREFIX, STORAGE_PREFIX].contains(&key[0]) {
+            continue;
+        }
+        let slots = accounts.entry(address).or_default();
+        if key[0] == STORAGE_PREFIX {
+            if let Some(slot) = key.get(21..53).and_then(|s| <[u8; 32]>::try_from(s).ok()) {
+                let value = state.storage(&address, &slot);
+                if value != [0; 32] {
+                    slots.push(json!({ "slot": hex0x(slot), "value": hex0x(value) }));
+                }
+            }
+        }
+    }
+    accounts
+        .into_iter()
+        .filter_map(|(address, storage)| {
+            let balance = state.balance(&address);
+            let nonce = state.nonce(&address);
+            let code = state.code(&address);
+            (!balance.is_zero() || nonce != 0 || !code.is_empty() || !storage.is_empty()).then(
+                || {
+                    json!({
+                        "address": hex0x(address),
+                        "balance": balance.to_string(),
+                        "nonce": nonce,
+                        "code": hex0x(code),
+                        "storage": storage,
+                    })
+                },
+            )
+        })
+        .collect()
+}

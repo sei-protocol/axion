@@ -9,6 +9,7 @@ members = [
     "crates/seth-executor",
     "crates/seth-types",
     "crates/seth-conformance",
+    "parity/seth",
 ]
 
 [workspace.package]

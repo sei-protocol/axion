@@ -26,9 +26,10 @@ var (
 )
 
 type sender struct {
-	key   *ecdsa.PrivateKey
-	addr  common.Address
-	nonce uint64
+	key     *ecdsa.PrivateKey
+	addr    common.Address
+	nonce   uint64
+	balance *big.Int
 }
 
 // generate returns count random blocks of transfers, contract creations and
@@ -64,14 +65,18 @@ func generate(seed int64, count int) []tcase {
 			if err != nil {
 				panic(err)
 			}
-			s := &sender{key: key, addr: crypto.PubkeyToAddress(key.PublicKey), nonce: uint64(r.Intn(3))}
+			balance := []int64{1_000_000_000_000_000_000, 1_000_000_000_000_000, 100_000}[r.Intn(3)]
+			s := &sender{key: key, addr: crypto.PubkeyToAddress(key.PublicKey), nonce: uint64(r.Intn(3)), balance: big.NewInt(balance)}
 			senders[j] = s
-			balance := []string{"1000000000000000000", "1000000000000000", "100000"}[r.Intn(3)]
-			in.PreState = append(in.PreState, account{Address: strings.ToLower(s.addr.Hex()), Balance: balance, Nonce: s.nonce, Code: "0x"})
+			in.PreState = append(in.PreState, account{Address: strings.ToLower(s.addr.Hex()), Balance: s.balance.String(), Nonce: s.nonce, Code: "0x"})
 		}
+		room := gasLimit
 		for range r.Intn(9) {
 			s := senders[r.Intn(len(senders))]
-			tx := randomTx(r, s, baseFee, gasLimit)
+			tx := randomTx(r, s, baseFee, gasLimit, &room)
+			if tx == nil {
+				continue
+			}
 			raw, err := ethtypes.MustSignNewTx(s.key, signer, tx).MarshalBinary()
 			if err != nil {
 				panic(err)
@@ -83,7 +88,10 @@ func generate(seed int64, count int) []tcase {
 	return cases
 }
 
-func randomTx(r *rand.Rand, s *sender, baseFee int64, gasLimit uint64) ethtypes.TxData {
+// randomTx returns nil instead of a transaction meant to apply that might not
+// fit in the block gas left or the sender's balance, since a rejection would
+// leave the sender's later nonces unused.
+func randomTx(r *rand.Rand, s *sender, baseFee int64, gasLimit uint64, room *uint64) ethtypes.TxData {
 	nonce, gas, value := s.nonce, uint64(100_000), big.NewInt(int64(r.Intn(1000)))
 	to, data := &deployed, common.BigToHash(big.NewInt(int64(r.Intn(3)))).Bytes()
 	tip := big.NewInt(int64(r.Intn(3)))
@@ -91,7 +99,7 @@ func randomTx(r *rand.Rand, s *sender, baseFee int64, gasLimit uint64) ethtypes.
 	valid := true
 	switch r.Intn(16) {
 	case 0, 1:
-		to, data, gas = &common.Address{0xee, byte(r.Intn(256))}, nil, 21_000
+		to, data, gas = &common.Address{0xee, byte(r.Intn(256))}, nil, 30_000
 	case 2:
 		to, data, gas = nil, initCode, 200_000
 	case 3:
@@ -108,6 +116,12 @@ func randomTx(r *rand.Rand, s *sender, baseFee int64, gasLimit uint64) ethtypes.
 		to, gas, valid = nil, 21_000, false
 	}
 	if valid {
+		cost := new(big.Int).Add(new(big.Int).Mul(new(big.Int).SetUint64(gas), feeCap), value)
+		if gas > *room || cost.Cmp(s.balance) > 0 {
+			return nil
+		}
+		*room -= gas
+		s.balance.Sub(s.balance, cost)
 		s.nonce++
 	}
 	if tip.Cmp(feeCap) > 0 {

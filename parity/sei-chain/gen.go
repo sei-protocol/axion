@@ -1,0 +1,131 @@
+package main
+
+import (
+	"crypto/ecdsa"
+	"fmt"
+	"math/big"
+	"math/rand"
+	"strings"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	ethtypes "github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+)
+
+const chainID = 713715
+
+// contractCode stores its first calldata word in slot 0, logs it, and reverts when
+// it is 1.
+var (
+	contractCode = hexutil.MustDecode("0x60003580600055600052" +
+		"7f" + strings.Repeat("ab", 32) + "60206000a1" +
+		"600035600114603a57005b60008080fd")
+	initCode = append(hexutil.MustDecode(fmt.Sprintf("0x60%02x80600c6000396000f3", len(contractCode))), contractCode...)
+	deployed = common.HexToAddress("0x00000000000000000000000000000000000000c0")
+)
+
+type sender struct {
+	key   *ecdsa.PrivateKey
+	addr  common.Address
+	nonce uint64
+}
+
+// generate returns count random blocks of transfers, contract creations and
+// calls, storage writes, reverts, logs, and transactions the executor must
+// reject for their nonce, balance, gas or fee cap.
+func generate(seed int64, count int) []tcase {
+	r := rand.New(rand.NewSource(seed))
+	signer := ethtypes.LatestSignerForChainID(big.NewInt(chainID))
+	cases := make([]tcase, count)
+	for i := range cases {
+		baseFee := []int64{0, 1, 7, 1_000_000_000}[r.Intn(4)]
+		gasLimit := []uint64{30_000_000, 100_000}[r.Intn(2)]
+		in := input{
+			ChainID:     chainID,
+			Fork:        "prague",
+			MinGasPrice: "0",
+			Context: blockCtx{
+				Number:     1 + uint64(r.Intn(1000)),
+				Timestamp:  1_700_000_000 + uint64(r.Intn(1000)),
+				GasLimit:   gasLimit,
+				Coinbase:   hexutil.Encode(randBytes(r, 20)),
+				BaseFee:    common.BigToHash(big.NewInt(baseFee)).Hex(),
+				Prevrandao: hexutil.Encode(randBytes(r, 32)),
+				ParentHash: hexutil.Encode(randBytes(r, 32)),
+			},
+			PreState: []account{{Address: strings.ToLower(deployed.Hex()), Balance: "0", Code: hexutil.Encode(contractCode),
+				Storage: []slot{{Slot: common.Hash{}.Hex(), Value: common.BigToHash(big.NewInt(9)).Hex()}}}},
+			Txs: []string{},
+		}
+		senders := make([]*sender, 1+r.Intn(4))
+		for j := range senders {
+			key, err := crypto.ToECDSA(crypto.Keccak256([]byte(fmt.Sprintf("parity/%d/%d/%d", seed, i, j))))
+			if err != nil {
+				panic(err)
+			}
+			s := &sender{key: key, addr: crypto.PubkeyToAddress(key.PublicKey), nonce: uint64(r.Intn(3))}
+			senders[j] = s
+			balance := []string{"1000000000000000000", "1000000000000000", "100000"}[r.Intn(3)]
+			in.PreState = append(in.PreState, account{Address: strings.ToLower(s.addr.Hex()), Balance: balance, Nonce: s.nonce, Code: "0x"})
+		}
+		for range r.Intn(9) {
+			s := senders[r.Intn(len(senders))]
+			tx := randomTx(r, s, baseFee, gasLimit)
+			raw, err := ethtypes.MustSignNewTx(s.key, signer, tx).MarshalBinary()
+			if err != nil {
+				panic(err)
+			}
+			in.Txs = append(in.Txs, hexutil.Encode(raw))
+		}
+		cases[i] = tcase{Name: fmt.Sprintf("generated/%d/%d", seed, i), Input: in}
+	}
+	return cases
+}
+
+func randomTx(r *rand.Rand, s *sender, baseFee int64, gasLimit uint64) ethtypes.TxData {
+	nonce, gas, value := s.nonce, uint64(100_000), big.NewInt(int64(r.Intn(1000)))
+	to, data := &deployed, common.BigToHash(big.NewInt(int64(r.Intn(3)))).Bytes()
+	tip := big.NewInt(int64(r.Intn(3)))
+	feeCap := new(big.Int).Add(big.NewInt(baseFee), big.NewInt(int64(r.Intn(3))))
+	valid := true
+	switch r.Intn(16) {
+	case 0, 1:
+		to, data, gas = &common.Address{0xee, byte(r.Intn(256))}, nil, 21_000
+	case 2:
+		to, data, gas = nil, initCode, 200_000
+	case 3:
+		nonce, valid = nonce+1+uint64(r.Intn(3)), false
+	case 4:
+		value, valid = new(big.Int).Lsh(big.NewInt(1), 80), false
+	case 5:
+		gas, valid = gasLimit+1, false
+	case 6:
+		if baseFee > 0 {
+			feeCap, valid = big.NewInt(baseFee-1), false
+		}
+	case 7:
+		to, gas, valid = nil, 21_000, false
+	}
+	if valid {
+		s.nonce++
+	}
+	if tip.Cmp(feeCap) > 0 {
+		tip.Set(feeCap)
+	}
+	switch r.Intn(3) {
+	case 0:
+		return &ethtypes.LegacyTx{Nonce: nonce, GasPrice: feeCap, Gas: gas, To: to, Value: value, Data: data}
+	case 1:
+		return &ethtypes.AccessListTx{ChainID: big.NewInt(chainID), Nonce: nonce, GasPrice: feeCap, Gas: gas, To: to, Value: value, Data: data,
+			AccessList: ethtypes.AccessList{{Address: deployed, StorageKeys: []common.Hash{{}}}}}
+	default:
+		return &ethtypes.DynamicFeeTx{ChainID: big.NewInt(chainID), Nonce: nonce, GasTipCap: tip, GasFeeCap: feeCap, Gas: gas, To: to, Value: value, Data: data}
+	}
+}
+
+func randBytes(r *rand.Rand, n int) []byte {
+	b := make([]byte, n)
+	r.Read(b)
+	return b
+}

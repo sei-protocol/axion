@@ -4,16 +4,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[dev-dependencies]
+[dependencies]
 alloy-primitives.workspace = true
 hex.workspace = true
 serde_json.workspace = true
 seth-executor = { path = "../seth-executor" }
+seth-state-layout = { path = "../seth-state-layout" }
+seth-types = { path = "../seth-types" }
+
+[dev-dependencies]
 seth-ordering = { path = "../seth-ordering" }
 seth-crypto = { path = "../seth-crypto" }
 seth-lthash = { path = "../seth-lthash" }
-seth-state-layout = { path = "../seth-state-layout" }
-seth-types = { path = "../seth-types" }
 
 [lints]
 workspace = true

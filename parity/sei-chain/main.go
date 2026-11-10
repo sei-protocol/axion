@@ -1,0 +1,262 @@
+// Command sei-chain runs EVM-only blocks through sei-chain's giga/evmonly
+// executor and writes each case with sei-chain's output, for seth-parity to
+// compare against Seth.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"math/big"
+	"os"
+	"slices"
+	"strings"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	ethtypes "github.com/ethereum/go-ethereum/core/types"
+	"github.com/sei-protocol/sei-chain/giga/evmonly"
+	gigatypes "github.com/sei-protocol/sei-chain/sei-db/state_db/giga/types"
+)
+
+type file struct {
+	SeiChain string  `json:"sei_chain"`
+	Cases    []tcase `json:"cases"`
+}
+
+type tcase struct {
+	Name   string  `json:"name"`
+	Input  input   `json:"input"`
+	Output *output `json:"output,omitempty"`
+}
+
+type input struct {
+	ChainID     uint64    `json:"chain_id"`
+	Fork        string    `json:"fork"`
+	MinGasPrice string    `json:"min_gas_price"`
+	Context     blockCtx  `json:"context"`
+	PreState    []account `json:"pre_state"`
+	Txs         []string  `json:"txs"`
+}
+
+type blockCtx struct {
+	Number     uint64 `json:"number"`
+	Timestamp  uint64 `json:"timestamp"`
+	GasLimit   uint64 `json:"gas_limit"`
+	Coinbase   string `json:"coinbase"`
+	BaseFee    string `json:"base_fee"`
+	Prevrandao string `json:"prevrandao"`
+	ParentHash string `json:"parent_hash"`
+}
+
+type account struct {
+	Address string `json:"address"`
+	Balance string `json:"balance"`
+	Nonce   uint64 `json:"nonce"`
+	Code    string `json:"code"`
+	Storage []slot `json:"storage"`
+}
+
+type slot struct {
+	Slot  string `json:"slot"`
+	Value string `json:"value"`
+}
+
+type output struct {
+	Valid     bool      `json:"valid"`
+	Error     string    `json:"error,omitempty"`
+	GasUsed   uint64    `json:"gas_used"`
+	PostState []account `json:"post_state"`
+	Receipts  []receipt `json:"receipts"`
+}
+
+type receipt struct {
+	Type              uint8      `json:"type"`
+	Status            uint64     `json:"status"`
+	GasUsed           uint64     `json:"gas_used"`
+	CumulativeGasUsed uint64     `json:"cumulative_gas_used"`
+	EffectiveGasPrice string     `json:"effective_gas_price"`
+	ContractAddress   *string    `json:"contract_address"`
+	Logs              []logEntry `json:"logs"`
+	Bloom             string     `json:"bloom"`
+}
+
+type logEntry struct {
+	Address string   `json:"address"`
+	Topics  []string `json:"topics"`
+	Data    string   `json:"data"`
+}
+
+func main() {
+	vectors := flag.String("vectors", "", "specs 03-evm-only-execution.json whose inputs to include")
+	seed := flag.Int64("seed", 1, "seed for generated cases")
+	count := flag.Int("count", 200, "number of generated cases")
+	ref := flag.String("ref", "", "sei-chain commit, recorded in the output")
+	out := flag.String("out", "", "output file")
+	flag.Parse()
+	if *out == "" {
+		log.Fatal("-out is required")
+	}
+	var cases []tcase
+	if *vectors != "" {
+		raw, err := os.ReadFile(*vectors)
+		if err != nil {
+			log.Fatal(err)
+		}
+		var doc file
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			log.Fatalf("parse %s: %v", *vectors, err)
+		}
+		for _, c := range doc.Cases {
+			cases = append(cases, tcase{Name: "specs/" + c.Name, Input: c.Input})
+		}
+	}
+	cases = append(cases, generate(*seed, *count)...)
+	for i := range cases {
+		o, err := run(cases[i].Input)
+		if err != nil {
+			log.Fatalf("%s: %v", cases[i].Name, err)
+		}
+		cases[i].Output = o
+	}
+	raw, err := json.MarshalIndent(file{SeiChain: *ref, Cases: cases}, "", " ")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := os.WriteFile(*out, append(raw, '\n'), 0o644); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// readOnlyStore lets the executor read the in-memory state without committing
+// to it; run applies the change set itself.
+type readOnlyStore struct{ *evmonly.MemoryStore }
+
+func (readOnlyStore) CommitStateChanges(int64, *gigatypes.StateChangeSet) error { return nil }
+
+func run(in input) (*output, error) {
+	if in.Fork != "prague" {
+		return nil, fmt.Errorf("unsupported fork %q", in.Fork)
+	}
+	minGasPrice, ok := new(big.Int).SetString(in.MinGasPrice, 10)
+	if !ok {
+		return nil, fmt.Errorf("bad min_gas_price %q", in.MinGasPrice)
+	}
+	state := evmonly.NewMemoryState()
+	addresses := map[common.Address]map[common.Hash]struct{}{}
+	for _, a := range in.PreState {
+		addr := common.HexToAddress(a.Address)
+		balance, ok := new(big.Int).SetString(a.Balance, 10)
+		if !ok {
+			return nil, fmt.Errorf("bad balance %q", a.Balance)
+		}
+		code, err := hexutil.Decode(a.Code)
+		if err != nil {
+			return nil, err
+		}
+		state.SetBalance(addr, balance)
+		state.SetNonce(addr, a.Nonce)
+		state.SetCode(addr, code)
+		addresses[addr] = map[common.Hash]struct{}{}
+		for _, s := range a.Storage {
+			key := common.HexToHash(s.Slot)
+			state.SetState(addr, key, common.HexToHash(s.Value))
+			addresses[addr][key] = struct{}{}
+		}
+	}
+	txs := make([][]byte, len(in.Txs))
+	for i, tx := range in.Txs {
+		raw, err := hexutil.Decode(tx)
+		if err != nil {
+			return nil, err
+		}
+		txs[i] = raw
+	}
+	executor := evmonly.NewExecutor(
+		evmonly.Config{MinGasPrice: minGasPrice, RejectUnappliableTxs: true},
+		evmonly.WithStore(readOnlyStore{evmonly.NewMemoryStore(state)}),
+		evmonly.WithReceiptStore(evmonly.NewMemoryReceiptStore()),
+	)
+	defer executor.Close()
+	result, err := executor.ExecuteBlock(context.Background(), evmonly.BlockRequest{
+		Context: evmonly.BlockContext{
+			Number:      in.Context.Number,
+			Time:        in.Context.Timestamp,
+			GasLimit:    in.Context.GasLimit,
+			ChainID:     new(big.Int).SetUint64(in.ChainID),
+			BaseFee:     new(big.Int).SetBytes(common.FromHex(in.Context.BaseFee)),
+			BlobBaseFee: new(big.Int),
+			Coinbase:    common.HexToAddress(in.Context.Coinbase),
+			ParentHash:  common.HexToHash(in.Context.ParentHash),
+			PrevRandao:  common.HexToHash(in.Context.Prevrandao),
+		},
+		Txs: txs,
+	})
+	if err != nil {
+		return &output{Error: err.Error(), PostState: []account{}, Receipts: []receipt{}}, nil
+	}
+	defer result.Release()
+	state.ApplyChangeSet(result.ChangeSet)
+	for _, change := range result.ChangeSet.Accounts {
+		if addresses[common.Address(change.Address)] == nil {
+			addresses[common.Address(change.Address)] = map[common.Hash]struct{}{}
+		}
+	}
+	for _, change := range result.ChangeSet.Storage {
+		addr := common.Address(change.Address)
+		if addresses[addr] == nil {
+			addresses[addr] = map[common.Hash]struct{}{}
+		}
+		addresses[addr][common.Hash(change.Key)] = struct{}{}
+	}
+	o := &output{Valid: true, GasUsed: result.GasUsed, PostState: []account{}, Receipts: []receipt{}}
+	for addr, keys := range addresses {
+		a := account{
+			Address: strings.ToLower(addr.Hex()),
+			Balance: state.GetBalance(addr).String(),
+			Nonce:   state.GetNonce(addr),
+			Code:    hexutil.Encode(state.GetCode(addr)),
+			Storage: []slot{},
+		}
+		for key := range keys {
+			if value := state.GetState(addr, key); value != (common.Hash{}) {
+				a.Storage = append(a.Storage, slot{Slot: key.Hex(), Value: value.Hex()})
+			}
+		}
+		slices.SortFunc(a.Storage, func(x, y slot) int { return strings.Compare(x.Slot, y.Slot) })
+		if a.Balance != "0" || a.Nonce != 0 || a.Code != "0x" || len(a.Storage) > 0 {
+			o.PostState = append(o.PostState, a)
+		}
+	}
+	slices.SortFunc(o.PostState, func(x, y account) int { return strings.Compare(x.Address, y.Address) })
+	for i, r := range result.Receipts {
+		o.Receipts = append(o.Receipts, toReceipt(r, result.Txs[i]))
+	}
+	return o, nil
+}
+
+func toReceipt(r *ethtypes.Receipt, tx evmonly.TxResult) receipt {
+	out := receipt{
+		Type:              r.Type,
+		Status:            r.Status,
+		GasUsed:           r.GasUsed,
+		CumulativeGasUsed: r.CumulativeGasUsed,
+		EffectiveGasPrice: tx.EffectiveGasPrice.String(),
+		Logs:              []logEntry{},
+		Bloom:             hexutil.Encode(r.Bloom[:]),
+	}
+	if r.ContractAddress != (common.Address{}) {
+		addr := strings.ToLower(r.ContractAddress.Hex())
+		out.ContractAddress = &addr
+	}
+	for _, l := range r.Logs {
+		entry := logEntry{Address: strings.ToLower(l.Address.Hex()), Topics: []string{}, Data: hexutil.Encode(l.Data)}
+		for _, topic := range l.Topics {
+			entry.Topics = append(entry.Topics, topic.Hex())
+		}
+		out.Logs = append(out.Logs, entry)
+	}
+	return out
+}

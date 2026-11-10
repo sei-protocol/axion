@@ -1,6 +1,10 @@
 name: sei-chain parity
 
 on:
+  pull_request:
+    paths:
+      - parity/**
+      - .github/workflows/sei-chain-parity.yml
   schedule:
     - cron: "37 2 * * *"
   workflow_dispatch:

@@ -1,5 +1,6 @@
 //! SIP-6 canonical transaction ordering of one cut.
 
+use alloy_primitives::U256;
 use std::cmp::Reverse;
 use std::collections::{btree_map::Entry, BTreeMap, BinaryHeap};
 
@@ -13,7 +14,7 @@ pub struct TxMeta {
     pub sender: Address,
     pub nonce: u64,
     /// `min(max_priority_fee_per_gas, max_fee_per_gas - base_fee)`, checked upstream.
-    pub tip: u128,
+    pub tip: U256,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,7 +99,7 @@ pub fn order(
 }
 
 /// Greater tip first, then lower hash.
-fn priority(tx: &TxMeta) -> (u128, Reverse<TxHash>) {
+fn priority(tx: &TxMeta) -> (U256, Reverse<TxHash>) {
     (tx.tip, Reverse(tx.hash))
 }
 
@@ -107,16 +108,16 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn tx(sender: u8, nonce: u64, tip: u128, hash: u8) -> TxMeta {
+    fn tx(sender: u8, nonce: u64, tip: u64, hash: u8) -> TxMeta {
         TxMeta {
             hash: [hash; 32],
             sender: [sender; 20],
             nonce,
-            tip,
+            tip: U256::from(tip),
         }
     }
 
-    fn tips(txs: &[TxMeta], next: u64) -> Vec<u128> {
+    fn tips(txs: &[TxMeta], next: u64) -> Vec<U256> {
         order(txs, |_| Some(next))
             .unwrap()
             .into_iter()
@@ -132,7 +133,7 @@ mod tests {
             tx(2, 0, 4, 3),
             tx(2, 1, 10, 4),
         ];
-        assert_eq!(tips(&txs, 0), [5, 4, 10, 1]);
+        assert_eq!(tips(&txs, 0), [5, 4, 10, 1].map(U256::from));
     }
 
     #[test]
@@ -147,13 +148,13 @@ mod tests {
         ];
         assert_eq!(order(&txs, |_| Some(0)).unwrap(), [5, 0, 2]);
         // Next nonce 1: nonce 0 is stale.
-        assert_eq!(tips(&txs, 1), [7]);
+        assert_eq!(tips(&txs, 1), [U256::from(7)]);
     }
 
     #[test]
     fn rejects_bad_input() {
         let mut copy = tx(1, 0, 1, 1);
-        copy.tip = 2;
+        copy.tip = U256::from(2);
         assert_eq!(
             order(&[tx(1, 0, 1, 1), copy], |_| Some(0)),
             Err(OrderError::InconsistentDuplicate([1; 32]))
@@ -165,6 +166,15 @@ mod tests {
     }
 
     #[test]
+    fn compares_full_width_tips() {
+        let mut low = tx(1, 0, 0, 1);
+        low.tip = U256::from(u128::MAX);
+        let mut high = tx(2, 0, 0, 2);
+        high.tip = U256::from(u128::MAX) + U256::from(1);
+        assert_eq!(order(&[low, high], |_| Some(0)).unwrap(), [1, 0]);
+    }
+
+    #[test]
     fn nonce_at_max_ends_chain() {
         let txs = [tx(1, u64::MAX, 1, 1)];
         assert_eq!(order(&txs, |_| Some(u64::MAX)).unwrap(), [0]);
@@ -173,7 +183,7 @@ mod tests {
     proptest! {
         #[test]
         fn permutation_invariant(
-            raw in prop::collection::vec((0u8..4, 0u64..4, 0u128..4), 0..24),
+            raw in prop::collection::vec((0u8..4, 0u64..4, 0u64..4), 0..24),
             seed in any::<u64>(),
         ) {
             let txs: Vec<_> = raw

@@ -1,4 +1,4 @@
-use alloy_primitives::keccak256;
+use alloy_primitives::{keccak256, U256};
 use serde_json::Value;
 use seth_crypto::{evm_address, public_keys};
 use seth_executor::{execute_block, ChainSpec, FlatState, SpecId};
@@ -433,8 +433,8 @@ fn check_ordering(case: &Value) -> Result<(), String> {
             tip: tx["tip"]
                 .as_str()
                 .ok_or("tip missing")?
-                .parse()
-                .map_err(|e: std::num::ParseIntError| e.to_string())?,
+                .parse::<U256>()
+                .map_err(|e| e.to_string())?,
         });
     }
     let mut nonces = HashMap::new();

@@ -2743,6 +2743,7 @@ dependencies = [
 name = "seth-ordering"
 version = "0.1.0"
 dependencies = [
+ "alloy-primitives",
  "proptest",
 ]
 

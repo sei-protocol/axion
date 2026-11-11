@@ -57,6 +57,8 @@ pub struct Follower<E> {
     epochs: E,
     qcs: Stream,
     next: u64,
+    /// A verified road whose lane blocks are not all fetched yet.
+    pending: Option<Road>,
 }
 
 impl<E: Epochs> Follower<E> {
@@ -68,11 +70,15 @@ impl<E: Epochs> Follower<E> {
             epochs,
             qcs,
             next,
+            pending: None,
         })
     }
 
     /// Returns the next road block once it and all its lane blocks verify.
     pub async fn next(&mut self) -> Result<RoadBlock> {
+        if let Some(road) = self.pending.take() {
+            return self.finish(road).await;
+        }
         let road = loop {
             let qc = self.qcs.recv_msg::<FullCommitQc>().await?;
             let index = qc
@@ -95,9 +101,20 @@ impl<E: Epochs> Follower<E> {
                 .ok_or_else(|| invalid(format!("no committee for road {index}")))?;
             break verify_full_commit_qc(&qc, &epoch).map_err(invalid)?;
         };
-        let blocks = self.fetch(&road).await?;
-        self.next += 1;
-        Ok(RoadBlock { road, blocks })
+        self.finish(road).await
+    }
+
+    async fn finish(&mut self, road: Road) -> Result<RoadBlock> {
+        match self.fetch(&road).await {
+            Ok(blocks) => {
+                self.next += 1;
+                Ok(RoadBlock { road, blocks })
+            }
+            Err(error) => {
+                self.pending = Some(road);
+                Err(error)
+            }
+        }
     }
 
     async fn fetch(&self, road: &Road) -> Result<Vec<Block>> {

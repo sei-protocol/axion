@@ -70,6 +70,8 @@ struct Header {
 struct Frame {
     header: Header,
     payload: Vec<u8>,
+    /// How much of `payload` earlier frames already carried.
+    sent: usize,
 }
 
 #[derive(Default)]
@@ -108,7 +110,7 @@ impl Inner {
                 id,
                 ..Default::default()
             },
-            payload: Vec::new(),
+            ..Default::default()
         })
     }
 
@@ -129,13 +131,20 @@ impl Inner {
         *left.entry(kind).or_default() += 1;
     }
 
+    /// Takes the next frame of stream `id`, splitting payloads above `frame_size`.
     fn pop(&mut self, id: u64, frame_size: usize) -> Frame {
         let f = self.queue.get_mut(&id).expect("queued stream");
-        if f.payload.len() <= frame_size {
-            return self.queue.remove(&id).unwrap();
+        if f.payload.len() - f.sent <= frame_size {
+            let mut f = self.queue.remove(&id).unwrap();
+            if f.sent > 0 {
+                f.payload.drain(..f.sent);
+                f.header.payload_size = Some(f.payload.len() as u64);
+            }
+            return f;
         }
-        let rest = f.payload.split_off(frame_size);
-        let first = Frame {
+        let payload = f.payload[f.sent..][..frame_size].to_vec();
+        f.sent += frame_size;
+        Frame {
             header: Header {
                 id,
                 kind: f.header.kind.take(),
@@ -144,10 +153,9 @@ impl Inner {
                 payload_size: Some(frame_size as u64),
                 ..Default::default()
             },
-            payload: std::mem::replace(&mut f.payload, rest),
-        };
-        f.header.payload_size = Some(f.payload.len() as u64);
-        first
+            payload,
+            sent: 0,
+        }
     }
 }
 

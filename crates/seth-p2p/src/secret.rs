@@ -10,7 +10,7 @@ use merlin::Transcript;
 use prost::Message;
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
-use x25519_dalek::{PublicKey, StaticSecret};
+use x25519_dalek::{EphemeralSecret, PublicKey};
 
 const LEN_SIZE: usize = 4;
 const DATA_MAX: usize = 1024;
@@ -42,7 +42,7 @@ impl<S: AsyncRead + AsyncWrite> SecretConnection<S> {
     where
         S: Unpin,
     {
-        let local = StaticSecret::random_from_rng(rand_core::OsRng);
+        let local = EphemeralSecret::random_from_rng(rand_core::OsRng);
         let local_public = PublicKey::from(&local).to_bytes();
         let preface = Preface {
             sts_public_key: local_public.to_vec(),

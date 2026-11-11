@@ -1,0 +1,16 @@
+[package]
+name = "seth-giga"
+description = "Compatibility with the live giga-testnet-0 network"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+alloy-primitives = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+hex = { workspace = true }
+
+[lints]
+workspace = true

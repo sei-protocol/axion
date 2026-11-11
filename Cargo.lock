@@ -2939,6 +2939,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-giga"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "hex",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "seth-lthash"
 version = "0.1.0"
 dependencies = [

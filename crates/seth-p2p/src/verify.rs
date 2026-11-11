@@ -241,6 +241,9 @@ pub fn verify_full_commit_qc(f: &FullCommitQc, ep: &Epoch) -> Result<Road> {
         }
         total += len;
     }
+    if f.headers.len() as u64 != total {
+        bail!("{} headers for {total} blocks", f.headers.len());
+    }
     let signed = CommitVote {
         header: Some(header),
         view_number: Some(req(vote.view_number, "view_number")?),
@@ -248,9 +251,6 @@ pub fn verify_full_commit_qc(f: &FullCommitQc, ep: &Epoch) -> Result<Road> {
     c.verify_qc(&msg_hash(MsgKind::CommitVote, &signed), &qc.sigs)?;
     let header = signed.header.unwrap();
 
-    if f.headers.len() as u64 != total {
-        bail!("{} headers for {total} blocks", f.headers.len());
-    }
     let mut hashes = Vec::with_capacity(f.headers.len());
     for m in c.members() {
         let Some(r) = header

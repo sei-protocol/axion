@@ -2942,9 +2942,15 @@ dependencies = [
 name = "seth-giga"
 version = "0.1.0"
 dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
  "alloy-primitives",
  "hex",
+ "k256",
+ "seth-engine",
+ "seth-executor",
  "seth-state-layout",
+ "seth-types",
  "sha2 0.10.9",
 ]
 

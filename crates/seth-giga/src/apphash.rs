@@ -1,7 +1,7 @@
 //! The app hash giga-testnet-0 validators sign in App QCs, as defined by
 //! sei-chain's `giga/apphash` specifications.
 
-use alloy_primitives::Log;
+use seth_executor::Log;
 use sha2::{Digest, Sha256};
 
 pub type Hash = [u8; 32];
@@ -110,14 +110,13 @@ impl Receipt<'_> {
 
 /// EVM logs carry at most four topics, so the padding below is exact.
 fn log_leaf(log: &Log) -> Vec<u8> {
-    let topics = log.topics();
-    let mut out = Vec::with_capacity(149 + log.data.data.len());
-    out.extend_from_slice(log.address.as_slice());
-    out.push(topics.len() as u8);
+    let mut out = Vec::with_capacity(149 + log.data.len());
+    out.extend_from_slice(&log.address);
+    out.push(log.topics.len() as u8);
     for i in 0..4 {
-        out.extend_from_slice(topics.get(i).map_or(&[0; 32], |t| &t.0));
+        out.extend_from_slice(log.topics.get(i).unwrap_or(&[0; 32]));
     }
-    out.extend_from_slice(&log.data.data);
+    out.extend_from_slice(&log.data);
     out
 }
 
@@ -191,7 +190,6 @@ pub fn bud_hash(budlets: &[Budlet]) -> Result<Hash, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::{Address, Bytes, B256};
 
     fn h(s: &str) -> Hash {
         hex::decode(s).unwrap().try_into().unwrap()
@@ -257,14 +255,12 @@ mod tests {
 
     #[test]
     fn receipt_vectors() {
-        let log = |a: u8, topics: Vec<B256>, data: &[u8]| {
-            Log::new_unchecked(
-                Address::repeat_byte(a),
-                topics,
-                Bytes::copy_from_slice(data),
-            )
+        let log = |a: u8, topics: Vec<[u8; 32]>, data: &[u8]| Log {
+            address: [a; 20],
+            topics,
+            data: data.to_vec(),
         };
-        let log0 = log(0x11, vec![B256::repeat_byte(0x22)], &[0xbe, 0xef]);
+        let log0 = log(0x11, vec![[0x22; 32]], &[0xbe, 0xef]);
         let log1 = log(0x33, vec![], &[]);
         let logs = [log0, log1.clone()];
         assert_eq!(

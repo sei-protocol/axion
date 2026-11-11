@@ -7,10 +7,16 @@ version.workspace = true
 
 [dependencies]
 alloy-primitives = { workspace = true }
+seth-engine = { path = "../seth-engine" }
+seth-executor = { path = "../seth-executor" }
 seth-state-layout = { path = "../seth-state-layout" }
+seth-types = { path = "../seth-types" }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+alloy-consensus = { workspace = true }
+alloy-eips = { workspace = true }
+k256 = { workspace = true }
 hex = { workspace = true }
 
 [lints]

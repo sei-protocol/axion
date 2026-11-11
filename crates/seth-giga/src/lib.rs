@@ -3,4 +3,5 @@
 //! selected.
 
 pub mod apphash;
+pub mod block;
 pub mod cursor;

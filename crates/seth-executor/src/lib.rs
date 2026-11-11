@@ -346,6 +346,7 @@ pub struct BlockOutput {
     pub gas_used: u64,
     pub writes: Vec<flat::Write>,
     pub evm_lattice: [u8; 32],
+    pub prior: PriorValues,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -465,14 +466,15 @@ pub fn execute_block_with(
         })
         .collect();
     let writes = diff_writes(state, chain.missing_account_balance, &output.changes)?;
-    state
-        .apply(block.context.number, &writes)
+    let prior = state
+        .apply_store("evm", block.context.number, &writes)
         .map_err(BlockError::Internal)?;
     Ok(BlockOutput {
         receipts,
         gas_used: cumulative,
         evm_lattice: state.checksum(),
         writes,
+        prior,
     })
 }
 

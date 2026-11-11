@@ -8,6 +8,7 @@ license.workspace = true
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
+rayon.workspace = true
 revm.workspace = true
 seth-evm-tx = { path = "../seth-evm-tx" }
 seth-lthash = { path = "../seth-lthash" }

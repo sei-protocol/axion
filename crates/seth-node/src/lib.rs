@@ -16,6 +16,9 @@ use seth_ordering::{order, TxMeta};
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key};
 use seth_types::{BlockContext, OrderedBlock};
 
+/// The most transactions the mempool holds.
+pub const MAX_PENDING: usize = 100_000;
+
 /// The head of the chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Head {
@@ -115,6 +118,12 @@ impl Node {
         if tx.nonce() < self.state.nonce(&tx.sender) {
             return Err("nonce too low".to_owned());
         }
+        if tx.gas_limit() > self.gas_limit {
+            return Err("gas limit above block gas limit".to_owned());
+        }
+        if self.pool.len() >= MAX_PENDING {
+            return Err("mempool full".to_owned());
+        }
         let hash = tx.hash;
         if self.pooled.insert(hash) {
             self.pool.push((raw, tx));
@@ -126,7 +135,8 @@ impl Node {
         self.pool.len()
     }
 
-    /// Orders the mempool by SIP-6, executes it as the next block, and logs it.
+    /// Executes the longest SIP-6 ordered prefix of the mempool that fits the
+    /// block gas limit as the next block, and logs it.
     pub fn produce(&mut self, timestamp: u64) -> Result<BlockOutput, String> {
         let metas = self
             .pool
@@ -142,8 +152,17 @@ impl Node {
             })
             .collect::<Vec<_>>();
         let state = &self.state;
-        let picked =
+        let mut picked =
             order(&metas, |sender| Some(state.nonce(sender))).map_err(|e| format!("{e:?}"))?;
+        let mut gas = 0u64;
+        let fits = picked
+            .iter()
+            .take_while(|&&index| {
+                gas = gas.saturating_add(self.pool[index].1.gas_limit());
+                gas <= self.gas_limit
+            })
+            .count();
+        picked.truncate(fits);
         let txs = picked
             .iter()
             .map(|&index| self.pool[index].0.clone())

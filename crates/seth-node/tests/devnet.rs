@@ -99,3 +99,25 @@ fn produces_and_replays_blocks() {
     assert_eq!(node.state().checksum(), checksum);
     std::fs::remove_dir_all(&data).expect("cleanup");
 }
+
+#[test]
+fn defers_what_does_not_fit_the_block() {
+    let alice = SigningKey::from_slice(&[1; 32]).expect("key");
+    let genesis = json!({
+        "chain_id": CHAIN_ID,
+        "gas_limit": 42_000,
+        "alloc": [{"address": hex::encode(address(&alice)), "balance": "1000000000000000000"}],
+    });
+    let data = std::env::temp_dir().join(format!("seth-node-fit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let mut node = Node::open(&genesis, &data).expect("open");
+    for nonce in 0..3 {
+        node.submit(transfer(&alice, nonce, 1, [9; 20]))
+            .expect("submit");
+    }
+    assert_eq!(node.produce(1).expect("block 1").receipts.len(), 2);
+    assert_eq!(node.pending(), 1);
+    assert_eq!(node.produce(2).expect("block 2").receipts.len(), 1);
+    assert_eq!(node.state().nonce(&address(&alice)), 3);
+    std::fs::remove_dir_all(&data).expect("cleanup");
+}

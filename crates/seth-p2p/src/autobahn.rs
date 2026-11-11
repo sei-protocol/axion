@@ -13,13 +13,13 @@ pub struct Timestamp {
     pub nanos: Option<i32>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Message)]
+#[derive(Clone, PartialEq, Message)]
 pub struct PublicKey {
     #[prost(bytes = "vec", optional, tag = "1")]
     pub ed25519: Option<Vec<u8>>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Message)]
+#[derive(Clone, PartialEq, Message)]
 pub struct LaneId {
     #[prost(message, optional, tag = "1")]
     pub validator: Option<PublicKey>,

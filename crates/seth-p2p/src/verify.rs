@@ -6,7 +6,7 @@ use std::fmt;
 
 use crate::autobahn::{
     hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitVote, FullCommitQc, Hash,
-    LaneRange, MsgKind, PublicKey, RoadBlockHeader, Signature, Timestamp,
+    LaneRange, MsgKind, Payload, PublicKey, RoadBlockHeader, Signature, Timestamp,
 };
 use crate::ed25519;
 
@@ -213,7 +213,6 @@ fn block_header_hash(h: &BlockHeader) -> Result<Hash> {
 pub struct Road {
     pub header: RoadBlockHeader,
     pub hash: Hash,
-    pub headers: Vec<BlockHeader>,
     pub header_hashes: Vec<Hash>,
 }
 
@@ -279,7 +278,6 @@ pub fn verify_full_commit_qc(f: &FullCommitQc, ep: &Epoch) -> Result<Road> {
     Ok(Road {
         hash: hash(&header),
         header,
-        headers: f.headers.clone(),
         header_hashes: hashes,
     })
 }
@@ -296,9 +294,18 @@ pub fn verify_block(b: &Block, want: &Hash) -> Result<()> {
     {
         bail!("payload above the block limits");
     }
-    let mut canonical = payload.clone();
-    canonical.created_at = Some(timestamp(&payload.created_at)?);
-    if hash(&canonical) != bytes::<32>(&header.payload_hash, "payload_hash")? {
+    req(payload.total_gas_wanted, "total_gas_wanted")?;
+    req(payload.total_gas_estimated, "total_gas_estimated")?;
+    let created_at = timestamp(&payload.created_at)?;
+    let got = if payload.created_at.as_ref() == Some(&created_at) {
+        hash(payload)
+    } else {
+        hash(&Payload {
+            created_at: Some(created_at),
+            ..payload.clone()
+        })
+    };
+    if got != bytes::<32>(&header.payload_hash, "payload_hash")? {
         bail!("payload does not match its header");
     }
     Ok(())

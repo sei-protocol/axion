@@ -517,92 +517,114 @@ fn diff_writes(
     original: &FlatState,
     changes: &BTreeMap<Address, AccountChange>,
 ) -> Result<Vec<flat::Write>, BlockError> {
-    let mut writes = Vec::new();
-    for (address, change) in changes {
-        let addr = address.into_array();
-        let old_balance = original.balance(&addr);
-        let old_nonce = original.nonce(&addr);
-        let old_code = original.code(&addr);
-        let info = change.info.clone().unwrap_or_default();
-        let new_code =
-            if info.code_hash == revm::primitives::KECCAK_EMPTY || info.code_hash == B256::ZERO {
-                Vec::new()
-            } else if let Some(code) = &info.code {
-                code.original_byte_slice().to_vec()
-            } else if keccak256(&old_code) == info.code_hash {
-                old_code.clone()
-            } else {
-                return Err(BlockError::Internal(format!(
-                    "code for hash {} not found",
-                    info.code_hash
-                )));
-            };
-        let new_balance = info.balance;
-        let new_nonce = info.nonce;
-        let storage = &change.storage;
-        if new_balance != old_balance {
-            writes.push(flat::Write {
-                key: balance_key(&addr).to_vec(),
-                value: if new_balance.is_zero() {
-                    None
-                } else {
-                    Some(new_balance.to_be_bytes::<32>().to_vec())
-                },
-            });
-        }
-        if new_nonce != old_nonce {
-            writes.push(flat::Write {
-                key: nonce_key(&addr).to_vec(),
-                value: if new_nonce == 0 {
-                    None
-                } else {
-                    Some(new_nonce.to_be_bytes().to_vec())
-                },
-            });
-        }
-        if new_code != old_code {
-            writes.push(flat::Write {
-                key: code_key(&addr).to_vec(),
-                value: if new_code.is_empty() {
-                    None
-                } else {
-                    Some(new_code.clone())
-                },
-            });
-            writes.push(flat::Write {
-                key: code_hash_key(&addr).to_vec(),
-                value: if new_code.is_empty() {
-                    None
-                } else {
-                    Some(keccak256(&new_code).to_vec())
-                },
-            });
-        }
-        let mut slots = BTreeSet::new();
-        slots.extend(storage.keys().map(|key| key.to_be_bytes()));
-        if change.storage_reset {
-            slots.extend(original.storage_slots(&addr));
-        }
-        for slot in slots {
-            let old = original.storage(&addr, &slot);
-            let new = storage
-                .get(&U256::from_be_slice(&slot))
-                .map(|value| value.to_be_bytes::<32>())
-                .unwrap_or(if change.storage_reset { [0; 32] } else { old });
-            if old != new {
-                writes.push(flat::Write {
-                    key: storage_key(&addr, &slot).to_vec(),
-                    value: if new == [0; 32] {
-                        None
-                    } else {
-                        Some(new.to_vec())
-                    },
-                });
-            }
-        }
+    let per_account = |(address, change): (&Address, &AccountChange)| {
+        let mut writes = Vec::new();
+        account_writes(original, address, change, &mut writes).map(|()| writes)
+    };
+    let mut writes = if changes.len() < PARALLEL_WRITES {
+        changes
+            .iter()
+            .map(per_account)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        changes
+            .par_iter()
+            .map(per_account)
+            .collect::<Result<Vec<_>, _>>()?
     }
+    .concat();
     writes.sort_by(|left, right| left.key.cmp(&right.key));
     Ok(writes)
+}
+
+fn account_writes(
+    original: &FlatState,
+    address: &Address,
+    change: &AccountChange,
+    writes: &mut Vec<flat::Write>,
+) -> Result<(), BlockError> {
+    let addr = address.into_array();
+    let old_balance = original.balance(&addr);
+    let old_nonce = original.nonce(&addr);
+    let old_code = original.code(&addr);
+    let info = change.info.clone().unwrap_or_default();
+    let new_code =
+        if info.code_hash == revm::primitives::KECCAK_EMPTY || info.code_hash == B256::ZERO {
+            Vec::new()
+        } else if let Some(code) = &info.code {
+            code.original_byte_slice().to_vec()
+        } else if keccak256(&old_code) == info.code_hash {
+            old_code.clone()
+        } else {
+            return Err(BlockError::Internal(format!(
+                "code for hash {} not found",
+                info.code_hash
+            )));
+        };
+    let new_balance = info.balance;
+    let new_nonce = info.nonce;
+    let storage = &change.storage;
+    if new_balance != old_balance {
+        writes.push(flat::Write {
+            key: balance_key(&addr).to_vec(),
+            value: if new_balance.is_zero() {
+                None
+            } else {
+                Some(new_balance.to_be_bytes::<32>().to_vec())
+            },
+        });
+    }
+    if new_nonce != old_nonce {
+        writes.push(flat::Write {
+            key: nonce_key(&addr).to_vec(),
+            value: if new_nonce == 0 {
+                None
+            } else {
+                Some(new_nonce.to_be_bytes().to_vec())
+            },
+        });
+    }
+    if new_code != old_code {
+        writes.push(flat::Write {
+            key: code_key(&addr).to_vec(),
+            value: if new_code.is_empty() {
+                None
+            } else {
+                Some(new_code.clone())
+            },
+        });
+        writes.push(flat::Write {
+            key: code_hash_key(&addr).to_vec(),
+            value: if new_code.is_empty() {
+                None
+            } else {
+                Some(keccak256(&new_code).to_vec())
+            },
+        });
+    }
+    let mut slots = BTreeSet::new();
+    slots.extend(storage.keys().map(|key| key.to_be_bytes()));
+    if change.storage_reset {
+        slots.extend(original.storage_slots(&addr));
+    }
+    for slot in slots {
+        let old = original.storage(&addr, &slot);
+        let new = storage
+            .get(&U256::from_be_slice(&slot))
+            .map(|value| value.to_be_bytes::<32>())
+            .unwrap_or(if change.storage_reset { [0; 32] } else { old });
+        if old != new {
+            writes.push(flat::Write {
+                key: storage_key(&addr, &slot).to_vec(),
+                value: if new == [0; 32] {
+                    None
+                } else {
+                    Some(new.to_vec())
+                },
+            });
+        }
+    }
+    Ok(())
 }
 
 impl FlatState {

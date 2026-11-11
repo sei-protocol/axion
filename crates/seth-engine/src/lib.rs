@@ -125,7 +125,8 @@ impl fmt::Display for EngineError {
 impl std::error::Error for EngineError {}
 
 /// Executes the transactions of one block in order. Every engine MUST return
-/// exactly what [`Sequential`] returns.
+/// the outcomes and the state after the block that [`Sequential`] returns;
+/// `changes` MAY also list accounts the block only read.
 pub trait Engine: Sync {
     fn execute(
         &self,

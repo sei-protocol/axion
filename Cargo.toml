@@ -8,6 +8,7 @@ members = [
     "crates/seth-state-layout",
     "crates/seth-engine",
     "crates/seth-executor",
+    "crates/seth-blockstm",
     "crates/seth-types",
     "crates/seth-conformance",
     "parity/seth",

@@ -2,15 +2,30 @@
 //! prints each field where the two executors disagree.
 
 use serde_json::{json, Value};
+use seth_blockstm::BlockStm;
 use seth_conformance::evm_only_input;
-use seth_executor::{execute_block, FlatState, Receipt};
+use seth_engine::{Engine, Sequential};
+use seth_executor::{execute_block_with, FlatState, Receipt};
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX};
 use std::{collections::BTreeMap, env, fs, process::ExitCode};
 
 fn main() -> ExitCode {
-    let Some(path) = env::args().nth(1) else {
-        eprintln!("usage: seth-parity <sei-chain output>");
+    let block_stm = BlockStm {
+        min_txs: 0,
+        min_gas: 0,
+        ..BlockStm::default()
+    };
+    let (Some(path), engine) = (env::args().nth(1), env::args().nth(2)) else {
+        eprintln!("usage: seth-parity <sei-chain output> [sequential|block-stm]");
         return ExitCode::from(2);
+    };
+    let engine: &dyn Engine = match engine.as_deref() {
+        None | Some("sequential") => &Sequential,
+        Some("block-stm") => &block_stm,
+        Some(other) => {
+            eprintln!("unknown engine {other}");
+            return ExitCode::from(2);
+        }
     };
     let doc: Value = match fs::read(&path)
         .map_err(|e| e.to_string())
@@ -30,7 +45,7 @@ fn main() -> ExitCode {
     for case in cases {
         let name = case["name"].as_str().unwrap_or("unnamed");
         let mut found = Vec::new();
-        match run(&case["input"]) {
+        match run(engine, &case["input"]) {
             Ok(seth) => compare("", &seth, &case["output"], &mut found),
             Err(error) => found.push(format!("input rejected by Seth: {error}")),
         }
@@ -51,17 +66,19 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(input: &Value) -> Result<Value, String> {
+fn run(engine: &dyn Engine, input: &Value) -> Result<Value, String> {
     let (mut state, block, chain) = evm_only_input(input)?;
-    Ok(match execute_block(&mut state, &block, &chain) {
-        Ok(output) => json!({
-            "valid": true,
-            "gas_used": output.gas_used,
-            "post_state": post_state(&state),
-            "receipts": output.receipts.iter().map(receipt).collect::<Vec<_>>(),
-        }),
-        Err(error) => json!({ "valid": false, "error": format!("{error:?}") }),
-    })
+    Ok(
+        match execute_block_with(engine, &mut state, &block, &chain) {
+            Ok(output) => json!({
+                "valid": true,
+                "gas_used": output.gas_used,
+                "post_state": post_state(&state),
+                "receipts": output.receipts.iter().map(receipt).collect::<Vec<_>>(),
+            }),
+            Err(error) => json!({ "valid": false, "error": format!("{error:?}") }),
+        },
+    )
 }
 
 /// Compares Seth's output with sei-chain's field by field. Invalid blocks are

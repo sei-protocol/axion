@@ -2723,6 +2723,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-blockstm"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "k256",
+ "proptest",
+ "rayon",
+ "revm",
+ "seth-engine",
+ "seth-evm-tx",
+ "seth-executor",
+ "seth-state-layout",
+ "seth-types",
+]
+
+[[package]]
 name = "seth-conformance"
 version = "0.1.0"
 dependencies = [
@@ -2809,7 +2827,9 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "serde_json",
+ "seth-blockstm",
  "seth-conformance",
+ "seth-engine",
  "seth-executor",
  "seth-state-layout",
 ]

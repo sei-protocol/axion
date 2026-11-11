@@ -1,0 +1,375 @@
+//! Multi-version memory: every location keeps one entry per transaction that
+//! wrote it, and a read at transaction `t` sees the highest entry below `t`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, RwLock};
+
+use alloy_primitives::{Address, B256, U256};
+use revm::state::{AccountInfo, Bytecode};
+use seth_engine::{AccountChange, PreState};
+
+const SHARDS: usize = 64;
+
+/// FxHash: locations are addresses and slots, so a fast hash is enough.
+#[derive(Default)]
+pub(crate) struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type Fx = BuildHasherDefault<FxHasher>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Location {
+    Account(Address),
+    Slot(Address, U256),
+    /// The account's storage was wiped, by creation or self-destruct.
+    Reset(Address),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Entry {
+    /// The writer is re-executing; readers wait for it.
+    Estimate,
+    Account(Option<AccountInfo>),
+    /// A fee credited to the coinbase; kept per transaction, outside the map.
+    Credit(U256),
+    Slot(U256),
+    Reset,
+}
+
+/// The part of an account a transaction can observe through `basic`.
+pub(crate) type Seen = Option<(U256, u64, B256)>;
+
+pub(crate) fn seen(info: &Option<AccountInfo>) -> Seen {
+    info.as_ref()
+        .map(|info| (info.balance, info.nonce, info.code_hash))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Read {
+    Account(Address, Seen),
+    Slot(Address, U256, U256),
+}
+
+/// The entries of one location, sorted by writer. Most locations have one.
+#[derive(Debug, Default)]
+struct Versions(Vec<(usize, Entry)>);
+
+impl Versions {
+    /// The entries of writers below `tx`.
+    fn below(&self, tx: usize) -> &[(usize, Entry)] {
+        &self.0[..self.0.partition_point(|(writer, _)| *writer < tx)]
+    }
+
+    fn insert(&mut self, tx: usize, entry: Entry) {
+        match self.0.binary_search_by_key(&tx, |(writer, _)| *writer) {
+            Ok(index) => self.0[index].1 = entry,
+            Err(index) => self.0.insert(index, (tx, entry)),
+        }
+    }
+
+    fn remove(&mut self, tx: usize) {
+        if let Ok(index) = self.0.binary_search_by_key(&tx, |(writer, _)| *writer) {
+            self.0.remove(index);
+        }
+    }
+
+    fn get_mut(&mut self, tx: usize) -> Option<&mut Entry> {
+        let index = self
+            .0
+            .binary_search_by_key(&tx, |(writer, _)| *writer)
+            .ok()?;
+        Some(&mut self.0[index].1)
+    }
+}
+
+fn with_credit(info: Option<AccountInfo>, credit: U256) -> Option<AccountInfo> {
+    if credit.is_zero() {
+        return info;
+    }
+    let mut info = info.unwrap_or_default();
+    info.balance += credit;
+    Some(info)
+}
+
+pub(crate) struct Memory<'a> {
+    pre: &'a dyn PreState,
+    shards: Vec<RwLock<HashMap<Location, Versions, Fx>>>,
+    written: Vec<Mutex<HashSet<Location, Fx>>>,
+    /// Whether any transaction wiped storage; until then slot reads skip it.
+    resets: AtomicBool,
+    code: RwLock<HashMap<B256, Bytecode>>,
+    coinbase: Address,
+    /// The fee each transaction credits to the coinbase. Kept apart from
+    /// the coinbase account so fees commute: only reads of it conflict.
+    fees: Vec<Mutex<Fee>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Fee {
+    None,
+    Estimate,
+    Paid(U256),
+}
+
+impl<'a> Memory<'a> {
+    pub(crate) fn new(pre: &'a dyn PreState, len: usize, coinbase: Address) -> Self {
+        Self {
+            pre,
+            shards: (0..SHARDS).map(|_| RwLock::default()).collect(),
+            written: (0..len).map(|_| Mutex::default()).collect(),
+            resets: AtomicBool::new(false),
+            code: RwLock::default(),
+            coinbase,
+            fees: (0..len).map(|_| Mutex::new(Fee::None)).collect(),
+        }
+    }
+
+    fn shard(&self, location: &Location) -> &RwLock<HashMap<Location, Versions, Fx>> {
+        &self.shards[(Fx::default().hash_one(location) >> 32) as usize % SHARDS]
+    }
+
+    /// Marks `location` as about to be written by `tx`, so readers above
+    /// wait for it instead of running on the older value.
+    pub(crate) fn expect_write(&self, tx: usize, location: Location) {
+        self.shard(&location)
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(location)
+            .or_default()
+            .insert(tx, Entry::Estimate);
+        self.written[tx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(location);
+    }
+
+    /// The highest entry of `location` below `tx`, or `Err` with the
+    /// transaction to wait for.
+    fn latest(&self, location: Location, tx: usize) -> Result<Option<(usize, Entry)>, usize> {
+        let shard = self
+            .shard(&location)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        match shard
+            .get(&location)
+            .and_then(|versions| versions.below(tx).last())
+        {
+            Some((writer, Entry::Estimate)) => Err(*writer),
+            Some((writer, entry)) => Ok(Some((*writer, entry.clone()))),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn account(
+        &self,
+        address: Address,
+        tx: usize,
+    ) -> Result<Option<AccountInfo>, usize> {
+        let (writer, info) = match self.latest(Location::Account(address), tx)? {
+            Some((writer, Entry::Account(info))) => (Some(writer), info),
+            Some(_) => unreachable!("account location holds accounts"),
+            None => (None, self.pre.account(address)),
+        };
+        if address != self.coinbase {
+            return Ok(info);
+        }
+        let from = writer.map_or(0, |writer| writer + 1);
+        let mut credit = U256::ZERO;
+        for (index, fee) in self.fees[from..tx.min(self.fees.len())].iter().enumerate() {
+            match *fee.lock().unwrap_or_else(|e| e.into_inner()) {
+                Fee::None => {}
+                Fee::Estimate => return Err(from + index),
+                Fee::Paid(amount) => credit += amount,
+            }
+        }
+        Ok(with_credit(info, credit))
+    }
+
+    pub(crate) fn storage(&self, address: Address, slot: U256, tx: usize) -> Result<U256, usize> {
+        let written = self.latest(Location::Slot(address, slot), tx)?;
+        let reset = if self.resets.load(Ordering::SeqCst) {
+            self.latest(Location::Reset(address), tx)?
+                .map(|(writer, _)| writer)
+        } else {
+            None
+        };
+        Ok(match (written, reset) {
+            (Some((writer, Entry::Slot(value))), reset) if reset.is_none_or(|r| writer >= r) => {
+                value
+            }
+            (_, Some(_)) => U256::ZERO,
+            (_, None) => self.pre.storage(address, slot),
+        })
+    }
+
+    pub(crate) fn code_by_hash(&self, hash: B256) -> Bytecode {
+        let created = self
+            .code
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&hash)
+            .cloned();
+        created.unwrap_or_else(|| self.pre.code_by_hash(hash))
+    }
+
+    pub(crate) fn add_code(&self, hash: B256, code: Bytecode) {
+        self.code
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(hash)
+            .or_insert(code);
+    }
+
+    /// Whether every read of `tx` still sees the same value.
+    pub(crate) fn validate(&self, tx: usize, reads: &[Read]) -> bool {
+        reads.iter().all(|read| match read {
+            Read::Account(address, observed) => self
+                .account(*address, tx)
+                .is_ok_and(|info| seen(&info) == *observed),
+            Read::Slot(address, slot, observed) => {
+                self.storage(*address, *slot, tx) == Ok(*observed)
+            }
+        })
+    }
+
+    /// Replaces the writes of `tx`. Returns whether it wrote a location its
+    /// previous incarnation did not.
+    pub(crate) fn record(&self, tx: usize, mut writes: Vec<(Location, Entry)>) -> bool {
+        let mut written = self.written[tx].lock().unwrap_or_else(|e| e.into_inner());
+        let mut paid = Fee::None;
+        writes.retain(|(location, entry)| match (location, entry) {
+            (Location::Account(address), Entry::Credit(amount)) if *address == self.coinbase => {
+                paid = Fee::Paid(*amount);
+                false
+            }
+            _ => true,
+        });
+        let new_fee = {
+            let mut fee = self.fees[tx].lock().unwrap_or_else(|e| e.into_inner());
+            let new_fee = matches!(*fee, Fee::None) && matches!(paid, Fee::Paid(_));
+            *fee = paid;
+            new_fee
+        };
+        let next = writes
+            .iter()
+            .map(|(location, _)| *location)
+            .collect::<HashSet<_, Fx>>();
+        if next
+            .iter()
+            .any(|location| matches!(location, Location::Reset(_)))
+        {
+            self.resets.store(true, Ordering::SeqCst);
+        }
+        for stale in written.difference(&next) {
+            let mut shard = self.shard(stale).write().unwrap_or_else(|e| e.into_inner());
+            if let Some(versions) = shard.get_mut(stale) {
+                versions.remove(tx);
+            }
+        }
+        for (location, entry) in writes {
+            self.shard(&location)
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(location)
+                .or_default()
+                .insert(tx, entry);
+        }
+        let wrote_new = new_fee || !next.is_subset(&written);
+        *written = next;
+        wrote_new
+    }
+
+    /// Marks every write of `tx` as an estimate, before it re-executes.
+    pub(crate) fn estimate(&self, tx: usize) {
+        let mut fee = self.fees[tx].lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*fee, Fee::Paid(_)) {
+            *fee = Fee::Estimate;
+        }
+        drop(fee);
+        let written = self.written[tx].lock().unwrap_or_else(|e| e.into_inner());
+        for location in written.iter() {
+            if let Some(entry) = self
+                .shard(location)
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(location)
+                .and_then(|versions| versions.get_mut(tx))
+            {
+                *entry = Entry::Estimate;
+            }
+        }
+    }
+
+    /// The state of every written account after the last transaction.
+    pub(crate) fn changes(&self) -> Option<BTreeMap<Address, AccountChange>> {
+        let mut changes = BTreeMap::<Address, AccountChange>::new();
+        let mut resets = HashMap::<Address, usize, Fx>::default();
+        let mut infos = HashMap::<Address, Option<AccountInfo>, Fx>::default();
+        let mut slots = Vec::new();
+        for shard in &self.shards {
+            let shard = shard.read().unwrap_or_else(|e| e.into_inner());
+            for (location, versions) in shard.iter() {
+                let Some(&(writer, ref last)) = versions.0.last() else {
+                    continue;
+                };
+                match (location, last) {
+                    (_, Entry::Estimate) => return None,
+                    (Location::Reset(address), _) => {
+                        resets.insert(*address, writer);
+                        changes.entry(*address).or_default().storage_reset = true;
+                    }
+                    (Location::Slot(address, slot), Entry::Slot(value)) => {
+                        slots.push((*address, *slot, writer, *value));
+                    }
+                    (Location::Account(address), Entry::Account(info)) => {
+                        infos.insert(*address, info.clone());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        for (address, slot, writer, value) in slots {
+            let change = changes.entry(address).or_default();
+            if resets.get(&address).is_none_or(|reset| writer >= *reset) {
+                change.storage.insert(slot, value);
+            }
+        }
+        let paid = self
+            .fees
+            .iter()
+            .any(|fee| matches!(*fee.lock().unwrap_or_else(|e| e.into_inner()), Fee::Paid(_)));
+        if paid || infos.contains_key(&self.coinbase) {
+            let info = self.account(self.coinbase, self.fees.len()).ok()?;
+            infos.insert(self.coinbase, info);
+        }
+        for address in infos.keys() {
+            changes.entry(*address).or_default();
+        }
+        for (address, change) in &mut changes {
+            change.info = match infos.remove(address) {
+                Some(info) => info,
+                None => self.pre.account(*address),
+            };
+        }
+        Some(changes)
+    }
+}

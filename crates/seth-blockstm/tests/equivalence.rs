@@ -1,0 +1,291 @@
+//! Block-STM must return exactly what the sequential engine returns.
+
+use std::num::NonZeroUsize;
+
+use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+use alloy_eips::eip2718::Encodable2718;
+use alloy_primitives::{keccak256, Bytes, Signature, TxKind, U256};
+use k256::ecdsa::SigningKey;
+use seth_blockstm::BlockStm;
+use seth_executor::{execute_block, execute_block_with, ChainSpec, FlatState, SpecId};
+use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key};
+use seth_types::{BlockContext, OrderedBlock};
+
+const CHAIN_ID: u64 = 713_715;
+/// slot0 += 1
+const COUNTER: &[u8] = &[0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x00, 0x55, 0x00];
+/// slot[calldata[32..64]] = calldata[0..32], then LOG0
+const KEYED: &[u8] = &[
+    0x60, 0x00, 0x35, 0x60, 0x20, 0x35, 0x55, 0x60, 0x20, 0x60, 0x00, 0xa0, 0x00,
+];
+/// slot0 = BALANCE(COINBASE)
+const COINBASE_READER: &[u8] = &[0x41, 0x31, 0x60, 0x00, 0x55, 0x00];
+/// slot0 += 1, then REVERT
+const REVERTER: &[u8] = &[
+    0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xfd,
+];
+/// SELFDESTRUCT(COINBASE)
+const DESTRUCTOR: &[u8] = &[0x41, 0xff];
+/// Sends CALLVALUE on to calldata[12..32] and stores the balance of it.
+const FORWARDER: &[u8] = &[
+    0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x34, 0x60, 0x00, 0x35, 0x5a, 0xf1, 0x50, 0x60,
+    0x00, 0x35, 0x31, 0x60, 0x00, 0x55, 0x00,
+];
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+fn address(key: &SigningKey) -> [u8; 20] {
+    let point = key.verifying_key().to_encoded_point(false);
+    keccak256(&point.as_bytes()[1..])[12..]
+        .try_into()
+        .expect("address")
+}
+
+fn sign(key: &SigningKey, tx: TxEip1559) -> Vec<u8> {
+    let (sig, recid) = key
+        .sign_prehash_recoverable(tx.signature_hash().as_slice())
+        .expect("signature");
+    let signature = Signature::new(
+        U256::from_be_slice(&sig.to_bytes()[..32]),
+        U256::from_be_slice(&sig.to_bytes()[32..]),
+        recid.is_y_odd(),
+    );
+    let mut raw = Vec::new();
+    TxEnvelope::Eip1559(tx.into_signed(signature)).encode_2718(&mut raw);
+    raw
+}
+
+/// Init code that stores 1 in slot 0 and returns `runtime`.
+fn init_code(runtime: &[u8]) -> Vec<u8> {
+    let mut code = vec![
+        0x60,
+        0x01,
+        0x60,
+        0x00,
+        0x55,
+        0x60,
+        runtime.len() as u8,
+        0x60,
+        0x11,
+        0x60,
+        0x00,
+        0x39,
+        0x60,
+        runtime.len() as u8,
+        0x60,
+        0x00,
+        0xf3,
+    ];
+    code.extend_from_slice(runtime);
+    code
+}
+
+fn account_writes(addr: [u8; 20], balance: U256, code: &[u8]) -> Vec<flat::Write> {
+    let mut writes = vec![
+        flat::Write {
+            key: balance_key(&addr).to_vec(),
+            value: Some(balance.to_be_bytes::<32>().to_vec()),
+        },
+        flat::Write {
+            key: nonce_key(&addr).to_vec(),
+            value: (!code.is_empty()).then(|| 1u64.to_be_bytes().to_vec()),
+        },
+    ];
+    if !code.is_empty() {
+        writes.push(flat::Write {
+            key: code_key(&addr).to_vec(),
+            value: Some(code.to_vec()),
+        });
+        writes.push(flat::Write {
+            key: code_hash_key(&addr).to_vec(),
+            value: Some(keccak256(code).to_vec()),
+        });
+    }
+    writes
+}
+
+struct Case {
+    state: FlatState,
+    block: OrderedBlock,
+}
+
+fn case(seed: u64) -> Case {
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let keys = (1..=6u8)
+        .map(|i| SigningKey::from_slice(&[i; 32]).expect("key"))
+        .collect::<Vec<_>>();
+    let senders = keys.iter().map(address).collect::<Vec<_>>();
+    let contracts = [
+        COUNTER,
+        KEYED,
+        COINBASE_READER,
+        REVERTER,
+        DESTRUCTOR,
+        FORWARDER,
+    ];
+    let contract_addresses = (0..contracts.len())
+        .map(|i| [0xc0 + i as u8; 20])
+        .collect::<Vec<_>>();
+    let coinbase = match rng.below(3) {
+        0 => senders[0],
+        1 => contract_addresses[1],
+        _ => [0xd2; 20],
+    };
+    let mut writes = Vec::new();
+    for sender in &senders {
+        writes.extend(account_writes(
+            *sender,
+            U256::from(rng.below(3) + 1) * U256::from(10u64).pow(U256::from(16)),
+            &[],
+        ));
+    }
+    for (addr, code) in contract_addresses.iter().zip(contracts) {
+        writes.extend(account_writes(*addr, U256::from(1000), code));
+    }
+    let mut state = FlatState::new();
+    state.apply(0, &writes).expect("pre-state");
+
+    let mut nonces = vec![0u64; keys.len()];
+    let len = 2 + rng.below(40) as usize;
+    let gas_limit = if rng.below(3) == 0 {
+        200_000 + rng.below(400_000)
+    } else {
+        30_000_000
+    };
+    let mut txs = Vec::with_capacity(len);
+    for _ in 0..len {
+        let from = rng.below(keys.len() as u64) as usize;
+        let nonce = match rng.below(20) {
+            0 => nonces[from] + 1,
+            1 => nonces[from].saturating_sub(1),
+            _ => nonces[from],
+        };
+        if nonce == nonces[from] {
+            nonces[from] += 1;
+        }
+        let word = |value: U256| value.to_be_bytes::<32>().to_vec();
+        let (to, input, gas) = match rng.below(8) {
+            0 => (
+                TxKind::Call(senders[rng.below(senders.len() as u64) as usize].into()),
+                Vec::new(),
+                21_000,
+            ),
+            1 => (TxKind::Call(coinbase.into()), Vec::new(), 30_000),
+            2 => (
+                TxKind::Create,
+                init_code(if rng.below(2) == 0 {
+                    COUNTER
+                } else {
+                    DESTRUCTOR
+                }),
+                150_000,
+            ),
+            3 => {
+                let mut input = word(U256::from(rng.below(4)));
+                input.extend(word(U256::from(rng.below(3))));
+                (TxKind::Call(contract_addresses[1].into()), input, 60_000)
+            }
+            4 => {
+                let target = [senders[0], coinbase, contract_addresses[0]][rng.below(3) as usize];
+                let mut input = vec![0; 12];
+                input.extend_from_slice(&target);
+                (TxKind::Call(contract_addresses[5].into()), input, 80_000)
+            }
+            _ => {
+                let contract = [0, 2, 3, 4][rng.below(4) as usize];
+                (
+                    TxKind::Call(contract_addresses[contract].into()),
+                    Vec::new(),
+                    60_000,
+                )
+            }
+        };
+        let gas_limit_tx = if rng.below(15) == 0 {
+            gas_limit + 1
+        } else {
+            gas
+        };
+        let value = match rng.below(10) {
+            0 => U256::from(10u64).pow(U256::from(17)),
+            1..=4 => U256::from(rng.below(1000)),
+            _ => U256::ZERO,
+        };
+        txs.push(sign(
+            &keys[from],
+            TxEip1559 {
+                chain_id: CHAIN_ID,
+                nonce,
+                max_priority_fee_per_gas: rng.below(5) as u128,
+                max_fee_per_gas: 7 + rng.below(20) as u128,
+                gas_limit: gas_limit_tx,
+                to,
+                value,
+                access_list: Default::default(),
+                input: Bytes::from(input),
+            },
+        ));
+    }
+    Case {
+        state,
+        block: OrderedBlock {
+            context: BlockContext {
+                number: 5,
+                timestamp: 1_700_000_000,
+                gas_limit,
+                chain_id: CHAIN_ID,
+                coinbase,
+                base_fee: U256::from(7).to_be_bytes::<32>(),
+                prevrandao: [1; 32],
+                parent_hash: [2; 32],
+            },
+            txs,
+        },
+    }
+}
+
+#[test]
+fn block_stm_matches_sequential_execution() {
+    let chain = ChainSpec {
+        chain_id: CHAIN_ID,
+        spec: SpecId::PRAGUE,
+        min_gas_price: 0,
+    };
+    let engine = BlockStm {
+        workers: NonZeroUsize::new(4).expect("workers"),
+        min_txs: 0,
+        min_gas: 0,
+    };
+    let mut executed = 0;
+    for seed in 0..400 {
+        let Case { state, block } = case(seed);
+        let mut sequential_state = state.clone();
+        let sequential = execute_block(&mut sequential_state, &block, &chain);
+        for _ in 0..3 {
+            let mut parallel_state = state.clone();
+            let parallel = execute_block_with(&engine, &mut parallel_state, &block, &chain);
+            assert_eq!(parallel, sequential, "seed {seed}");
+            assert_eq!(
+                parallel_state.entries(),
+                sequential_state.entries(),
+                "seed {seed}"
+            );
+        }
+        if let Ok(output) = &sequential {
+            executed += output.receipts.iter().filter(|r| r.status).count();
+        }
+    }
+    assert!(executed > 2_000, "only {executed} transactions succeeded");
+}

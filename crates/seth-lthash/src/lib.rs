@@ -88,7 +88,7 @@ impl LtHash {
         }
     }
 
-    /// Adds every entry of `other` limb-wise modulo 2^16.
+    /// Adds the accumulator `other` limb-wise modulo 2^16.
     pub fn merge(&mut self, other: &LtHash) {
         for (limb, addend) in self.limbs.iter_mut().zip(other.limbs.iter()) {
             *limb = limb.wrapping_add(*addend);

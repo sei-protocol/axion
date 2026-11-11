@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
+use std::ops::Bound::{Included, Unbounded};
 
 use alloy_primitives::{keccak256, Address, Bloom, Bytes, TxKind, B256, U256};
 use rayon::prelude::*;
@@ -148,7 +149,10 @@ impl FlatState {
         self.lattice.merge(&delta);
         let code_replaced = before.iter().any(|(key, old)| {
             key.starts_with(b"evm/\x07")
-                && matches!(old, Some((_, value)) if self.entries.get(key).map(|(_, new)| new) != Some(value))
+                && matches!(
+                    old,
+                    Some((_, value)) if self.entries.get(key).map(|(_, new)| new) != Some(value)
+                )
         });
         if code_replaced {
             self.code_by_hash = code_index(&self.entries);
@@ -721,7 +725,7 @@ impl FlatState {
     fn storage_slots(&self, addr: &[u8; 20]) -> BTreeSet<[u8; 32]> {
         let prefix = [&b"evm/\x03"[..], addr].concat();
         self.entries
-            .range(prefix.clone()..)
+            .range::<[u8], _>((Included(prefix.as_slice()), Unbounded))
             .map(|(key, _)| key)
             .take_while(|key| key.starts_with(&prefix))
             .filter_map(|key| key.get(25..).and_then(|slot| slot.try_into().ok()))

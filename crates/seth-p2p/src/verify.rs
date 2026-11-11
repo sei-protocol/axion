@@ -261,7 +261,16 @@ pub fn verify_full_commit_qc(f: &FullCommitQc, ep: &Epoch) -> Result<Road> {
             continue;
         };
         let at = hashes.len();
-        let len = (r.next.unwrap() - r.first.unwrap()) as usize;
+        let first = r.first.unwrap();
+        let len = (r.next.unwrap() - first) as usize;
+        for (number, h) in (first..).zip(&f.headers[at..at + len]) {
+            let l = req(h.lane_id.as_ref(), "lane_id")?;
+            if (key(&l.validator)?, req(l.joined, "joined")?) != (m.key, m.joined)
+                || h.block_number != Some(number)
+            {
+                bail!("lane block header is not at its committed position");
+            }
+        }
         let lane_hashes = f.headers[at..at + len]
             .iter()
             .map(block_header_hash)

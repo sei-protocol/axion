@@ -24,6 +24,7 @@ pub struct Network {
     pub evm: ChainSpec,
     /// The chain ID the app hash commits to, which the live network leaves at 0.
     pub app_chain_id: u64,
+    /// The genesis consensus max gas, which every block executes at.
     pub gas_limit: u64,
 }
 
@@ -175,7 +176,7 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+    use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope, TxLegacy};
     use alloy_eips::eip2718::Encodable2718;
     use alloy_primitives::{Bytes, Signature, TxKind};
     use k256::ecdsa::SigningKey;
@@ -184,8 +185,20 @@ mod tests {
 
     const GAS_LIMIT: u64 = 30_000_000;
 
-    fn transfer(nonce: u64) -> Vec<u8> {
+    fn sign<T: SignableTransaction<Signature>>(tx: &T) -> Signature {
         let signer = SigningKey::from_slice(&[1; 32]).expect("signer");
+        let (sig, recid) = signer
+            .sign_prehash_recoverable(tx.signature_hash().as_slice())
+            .expect("signature");
+        let bytes = sig.to_bytes();
+        Signature::new(
+            U256::from_be_slice(&bytes[..32]),
+            U256::from_be_slice(&bytes[32..]),
+            recid.is_y_odd(),
+        )
+    }
+
+    fn transfer(nonce: u64) -> Vec<u8> {
         let tx = TxEip1559 {
             chain_id: 713_715,
             nonce,
@@ -197,15 +210,7 @@ mod tests {
             access_list: Default::default(),
             input: Bytes::new(),
         };
-        let (sig, recid) = signer
-            .sign_prehash_recoverable(tx.signature_hash().as_slice())
-            .expect("signature");
-        let bytes = sig.to_bytes();
-        let signature = Signature::new(
-            U256::from_be_slice(&bytes[..32]),
-            U256::from_be_slice(&bytes[32..]),
-            recid.is_y_odd(),
-        );
+        let signature = sign(&tx);
         let mut raw = Vec::new();
         TxEnvelope::Eip1559(tx.into_signed(signature)).encode_2718(&mut raw);
         raw
@@ -291,5 +296,83 @@ mod tests {
         // The cursor row carries the previous internal hash, so state differs too.
         assert_ne!(second.state_hash, other.state_hash);
         assert_ne!(second.tip.app_hash, other.tip.app_hash);
+    }
+
+    /// The test transfer of sei-chain's EVM-only app tests.
+    fn legacy_transfer(nonce: u64) -> Vec<u8> {
+        let tx = TxLegacy {
+            chain_id: Some(713_715),
+            nonce,
+            gas_price: MIN_GAS_PRICE,
+            gas_limit: 21_000,
+            to: TxKind::Call(
+                [
+                    0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]
+                .into(),
+            ),
+            value: U256::from(1),
+            input: Bytes::new(),
+        };
+        let signature = sign(&tx);
+        let mut raw = Vec::new();
+        TxEnvelope::Legacy(tx.into_signed(signature)).encode_2718(&mut raw);
+        raw
+    }
+
+    /// Two blocks run by sei-chain's EVM-only app (c03430f14) with the
+    /// default storage config, starting from InitChain at height 1.
+    #[test]
+    fn matches_sei_chain() {
+        let expected = [
+            (
+                vec![legacy_transfer(1), legacy_transfer(0)],
+                "3204180e53be46d2f532182af8d8aa1d7454cd1bc29f049ae5d33a77f1ee49ff",
+                "a5bde9e17351f2da3313e72d55af9b2cf7e6068195a22089715251aa02d74410",
+                "4aaf54453df1156bb2b6fdbdffe874d15e683a81e4be3b36b4da55c90f2fe7b8",
+                "e4a6981aff8c7d40ba2c8233a68e0a979c5453c6dac467c9d130cb02cc7fcc34",
+                "f5126d5cd677b42258829f41341446200b0aeba3054f198d36d45b798783848c",
+            ),
+            (
+                vec![legacy_transfer(1)],
+                "ae6d772dfcb382f44946437082ddf6d0a41a70205ffd3c2523e83b5de3e7c635",
+                "bcaf46c89931435a419cf396ab282d721ba7aaed5682ae31943b98b2ce1f8130",
+                "c0caa74664e5b5bff2f9bfc54097a05b4b3d2eef3c74cdac534866295b8dcea2",
+                "8f34ebea4fb917984345ca55d053d21ce29a07a0f065f57a77b0d7587f78f84a",
+                "da322c7342ce9ef06dc8b04458f69fe6c421dd7ecd2e43ebbce5ceafffbb8214",
+            ),
+        ];
+        let mut state = FlatState::new();
+        let mut tip = Tip::default();
+        for (i, (txs, legacy, state_hash, bud, receipts, app)) in expected.into_iter().enumerate() {
+            let height = i as u64 + 1;
+            let mut preimage = b"block-".to_vec();
+            preimage.extend_from_slice(&height.to_be_bytes());
+            let block = Block {
+                height,
+                timestamp: 1_700_000_000 + height,
+                hash: keccak256(preimage).0,
+                txs,
+            };
+            let out = execute(&Sequential, &mut state, &network(), &tip, block).expect("block");
+            assert_eq!(
+                hex::encode(out.tip.legacy_hash),
+                legacy,
+                "legacy hash {height}"
+            );
+            assert_eq!(
+                hex::encode(out.state_hash),
+                state_hash,
+                "state hash {height}"
+            );
+            assert_eq!(hex::encode(out.bud_hash), bud, "BUD hash {height}");
+            assert_eq!(
+                hex::encode(out.receipt_hash),
+                receipts,
+                "receipt hash {height}"
+            );
+            assert_eq!(hex::encode(out.tip.app_hash), app, "app hash {height}");
+            tip = out.tip;
+        }
     }
 }

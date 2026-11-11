@@ -2939,6 +2939,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-follow"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde_json",
+ "seth-blockstm",
+ "seth-engine",
+ "seth-executor",
+ "seth-giga",
+ "seth-p2p",
+ "tokio",
+]
+
+[[package]]
 name = "seth-giga"
 version = "0.1.0"
 dependencies = [

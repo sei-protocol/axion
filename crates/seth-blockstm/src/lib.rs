@@ -1,0 +1,472 @@
+//! A Block-STM engine (Gelashvili et al., 2022) for Seth.
+//!
+//! Every transaction runs optimistically on a worker against multi-version
+//! memory and records what it read. Validation re-reads those values in
+//! block order; a transaction whose reads changed runs again. Fee credits
+//! to `COINBASE` are kept as commutative credits, so they conflict only with
+//! transactions that read the coinbase account. The result equals the
+//! [`Sequential`] engine's.
+
+mod memory;
+mod scheduler;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::Mutex;
+use std::thread;
+
+use alloy_primitives::{Address, B256, U256};
+use revm::{
+    context::{
+        result::{EVMError, InvalidTransaction},
+        ContextSetters, ContextTr, JournalTr,
+    },
+    context_interface::result::HaltReason,
+    handler::{EvmTr, EvmTrError, FrameResult, FrameTr, Handler},
+    interpreter::interpreter_action::FrameInit,
+    primitives::{StorageKey, StorageValue},
+    state::{AccountInfo, Bytecode, EvmState},
+    Context, Database, ExecuteEvm, MainBuilder, MainContext,
+};
+use seth_engine::{tx_env, Engine, EngineError, EngineOutput, Env, Outcome, PreState, Sequential};
+use seth_evm_tx::DecodedTx;
+
+use memory::{seen, Entry, Location, Memory, Read};
+use scheduler::{Scheduler, Task};
+
+/// Executions after which a block where most validations fail falls back
+/// to [`Sequential`].
+const CONTENTION_SAMPLE: usize = 64;
+
+/// The Block-STM engine.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockStm {
+    /// Worker threads.
+    pub workers: NonZeroUsize,
+    /// Blocks with fewer transactions run on [`Sequential`].
+    pub min_txs: usize,
+    /// Blocks whose transactions declare less gas than this beyond the
+    /// intrinsic 21,000 each run on [`Sequential`]: their transactions are
+    /// too cheap for parallel execution to pay off.
+    pub min_gas: u64,
+}
+
+impl Default for BlockStm {
+    fn default() -> Self {
+        Self {
+            workers: thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
+            min_txs: 64,
+            min_gas: 4_000_000,
+        }
+    }
+}
+
+impl Engine for BlockStm {
+    fn execute(
+        &self,
+        env: &Env,
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+    ) -> Result<EngineOutput, EngineError> {
+        let gas = txs
+            .iter()
+            .map(|tx| tx.gas_limit().saturating_sub(21_000))
+            .fold(0u64, u64::saturating_add);
+        if self.workers.get() == 1 || txs.len() < self.min_txs.max(2) || gas < self.min_gas {
+            return Sequential.execute(env, txs, state);
+        }
+        let block = Block {
+            env,
+            txs,
+            state,
+            memory: Memory::new(state, txs.len(), env.coinbase),
+            scheduler: Scheduler::new(txs.len()),
+            runs: txs.iter().map(|_| Mutex::new(None)).collect(),
+            error: Mutex::new(None),
+            executions: AtomicUsize::new(0),
+            aborts: AtomicUsize::new(0),
+            contended: AtomicBool::new(false),
+        };
+        // A sender's next transaction reads the nonce its previous one writes.
+        let mut last = BTreeMap::new();
+        for (index, tx) in txs.iter().enumerate() {
+            if let Some(previous) = last.insert(tx.sender, index) {
+                block
+                    .memory
+                    .expect_write(previous, Location::Account(Address::from(tx.sender)));
+            }
+        }
+        rayon::scope(|scope| {
+            for _ in 1..self.workers.get() {
+                scope.spawn(|_| block.work());
+            }
+            block.work();
+        });
+        if let Some(error) = block.error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return Err(error);
+        }
+        if block.contended.load(SeqCst) {
+            return Sequential.execute(env, txs, state);
+        }
+        block.finish()
+    }
+}
+
+/// One execution of one transaction.
+struct Run {
+    outcome: Outcome,
+    reads: Vec<Read>,
+}
+
+enum Stop {
+    /// It read a location an unfinished lower transaction is rewriting.
+    Blocked(usize),
+    /// The block needs the sequential engine.
+    Sequential,
+    Fatal(EngineError),
+}
+
+struct Block<'a> {
+    env: &'a Env,
+    txs: &'a [DecodedTx],
+    state: &'a dyn PreState,
+    memory: Memory<'a>,
+    scheduler: Scheduler,
+    runs: Vec<Mutex<Option<Run>>>,
+    error: Mutex<Option<EngineError>>,
+    executions: AtomicUsize,
+    aborts: AtomicUsize,
+    /// Most transactions conflict, or a case only the sequential engine
+    /// handles came up: the block runs on [`Sequential`] instead.
+    contended: AtomicBool,
+}
+
+impl Block<'_> {
+    fn work(&self) {
+        let mut evm = self.evm();
+        let mut task = None;
+        let mut idle = 0u32;
+        while !self.scheduler.done() {
+            task = match task {
+                Some(Task::Execute(tx, incarnation)) => self.try_execute(&mut evm, tx, incarnation),
+                Some(Task::Validate(tx, incarnation)) => self.validate(tx, incarnation),
+                None => {
+                    let next = self.scheduler.next_task();
+                    if next.is_some() {
+                        idle = 0;
+                    } else if idle < 128 {
+                        idle += 1;
+                        std::hint::spin_loop();
+                    } else {
+                        thread::yield_now();
+                    }
+                    next
+                }
+            };
+        }
+    }
+
+    fn fail(&self, error: EngineError) {
+        self.error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(error);
+        self.scheduler.halt();
+    }
+
+    fn try_execute(&self, evm: &mut WorkerEvm<'_>, tx: usize, incarnation: usize) -> Option<Task> {
+        loop {
+            match self.execute(evm, tx) {
+                Ok((run, writes)) => {
+                    self.executions.fetch_add(1, SeqCst);
+                    let wrote_new = self.memory.record(tx, writes);
+                    *self.runs[tx].lock().unwrap_or_else(|e| e.into_inner()) = Some(run);
+                    return self.scheduler.finish_execution(tx, incarnation, wrote_new);
+                }
+                Err(Stop::Blocked(blocking)) => {
+                    if self.scheduler.add_dependency(tx, blocking) {
+                        return None;
+                    }
+                }
+                Err(Stop::Sequential) => {
+                    self.contended.store(true, SeqCst);
+                    self.scheduler.halt();
+                    return None;
+                }
+                Err(Stop::Fatal(error)) => {
+                    self.fail(error);
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn validate(&self, tx: usize, incarnation: usize) -> Option<Task> {
+        let valid = self.runs[tx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|run| self.memory.validate(tx, &run.reads));
+        let aborted = !valid && self.scheduler.try_validation_abort(tx, incarnation);
+        if aborted {
+            self.memory.estimate(tx);
+            let aborts = self.aborts.fetch_add(1, SeqCst) + 1;
+            let executions = self.executions.load(SeqCst);
+            if executions >= CONTENTION_SAMPLE.min(self.txs.len()) && aborts * 2 > executions {
+                self.contended.store(true, SeqCst);
+                self.scheduler.halt();
+            }
+        }
+        self.scheduler.finish_validation(tx, aborted)
+    }
+
+    /// Runs `tx` against the memory as seen from its position.
+    fn evm(&self) -> WorkerEvm<'_> {
+        let db = MemoryDb {
+            memory: &self.memory,
+            env: self.env,
+            tx: 0,
+            reads: Vec::new(),
+        };
+        Context::mainnet()
+            .with_db(db)
+            .with_cfg(self.env.cfg())
+            .with_block(self.env.block())
+            .build_mainnet()
+    }
+
+    fn execute(
+        &self,
+        evm: &mut WorkerEvm<'_>,
+        tx: usize,
+    ) -> Result<(Run, Vec<(Location, Entry)>), Stop> {
+        let decoded = &self.txs[tx];
+        if decoded.gas_limit() > self.env.gas_limit {
+            let run = Run {
+                outcome: Outcome::Rejected,
+                reads: Vec::new(),
+            };
+            return Ok((run, Vec::new()));
+        }
+        let db = evm.ctx.journaled_state.db_mut();
+        db.tx = tx;
+        db.reads.clear();
+        evm.ctx.set_tx(tx_env(decoded));
+        let result = NoReward::<_, EVMError<Blocked, InvalidTransaction>, _>::default().run(evm);
+        let state = evm.finalize();
+        let reads = std::mem::take(&mut evm.ctx.journaled_state.db_mut().reads);
+        match result {
+            Ok(result) => {
+                let fee = self.env.fee(decoded, result.tx_gas_used());
+                let writes = self.writes(state, fee)?;
+                let run = Run {
+                    outcome: Outcome::Executed(result),
+                    reads,
+                };
+                Ok((run, writes))
+            }
+            Err(EVMError::Database(Blocked(blocking))) => Err(Stop::Blocked(blocking)),
+            Err(EVMError::Transaction(_)) => {
+                let run = Run {
+                    outcome: Outcome::Rejected,
+                    reads,
+                };
+                Ok((run, Vec::new()))
+            }
+            Err(other) => Err(Stop::Fatal(EngineError(format!("{other:?}")))),
+        }
+    }
+
+    /// The writes of one transaction, with its `fee` credited to the coinbase.
+    fn writes(&self, state: EvmState, fee: U256) -> Result<Vec<(Location, Entry)>, Stop> {
+        let coinbase = self.env.coinbase;
+        let mut writes = Vec::new();
+        let mut credited = fee.is_zero();
+        for (address, account) in state {
+            if !account.is_touched() {
+                continue;
+            }
+            if account.is_selfdestructed() {
+                if address == coinbase && !credited {
+                    // The sequential engine pays the tip into the destroyed
+                    // account before it is cleared; let it decide.
+                    return Err(Stop::Sequential);
+                }
+                writes.push((Location::Account(address), Entry::Account(None)));
+                writes.push((Location::Reset(address), Entry::Reset));
+                continue;
+            }
+            let created = account.is_created();
+            if created {
+                writes.push((Location::Reset(address), Entry::Reset));
+            }
+            let original = account.original_info();
+            let mut info = account.info;
+            if address == coinbase {
+                info.balance += fee;
+                credited = true;
+            }
+            if let Some(code) = info.code.as_ref().filter(|code| !code.is_empty()) {
+                self.memory.add_code(info.code_hash, code.clone());
+            }
+            if created || address == coinbase || seen(&Some(info.clone())) != seen(&Some(original))
+            {
+                let info = (!info.is_empty()).then_some(info);
+                writes.push((Location::Account(address), Entry::Account(info)));
+            }
+            for (slot, value) in account.storage {
+                if created || value.is_changed() {
+                    writes.push((
+                        Location::Slot(address, slot),
+                        Entry::Slot(value.present_value()),
+                    ));
+                }
+            }
+        }
+        if !credited {
+            writes.push((Location::Account(coinbase), Entry::Credit(fee)));
+        }
+        Ok(writes)
+    }
+
+    /// Applies the block gas pool in order. Transactions from the first one
+    /// that no longer fits are re-run in order on the final prefix.
+    fn finish(mut self) -> Result<EngineOutput, EngineError> {
+        let mut runs = std::mem::take(&mut self.runs)
+            .into_iter()
+            .map(|run| run.into_inner().unwrap_or_else(|e| e.into_inner()))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| EngineError("a transaction never ran".to_owned()))?
+            .into_iter()
+            .map(|run| run.outcome)
+            .collect::<Vec<_>>();
+        let mut remaining = self.env.gas_limit;
+        let mut cut = None;
+        for (index, outcome) in runs.iter().enumerate() {
+            if let Outcome::Executed(result) = outcome {
+                if self.txs[index].gas_limit() > remaining {
+                    cut = Some(index);
+                    break;
+                }
+                remaining = remaining.saturating_sub(result.tx_gas_used());
+            }
+        }
+        if let Some(cut) = cut {
+            let mut evm = self.evm();
+            for tx in cut..self.txs.len() {
+                self.memory.record(tx, Vec::new());
+            }
+            for (tx, outcome) in runs.iter_mut().enumerate().skip(cut) {
+                *outcome = if self.txs[tx].gas_limit() > remaining {
+                    Outcome::Rejected
+                } else {
+                    let (run, writes) = match self.execute(&mut evm, tx) {
+                        Ok(executed) => executed,
+                        Err(Stop::Sequential) => {
+                            return Sequential.execute(self.env, self.txs, self.state)
+                        }
+                        Err(Stop::Blocked(_)) => {
+                            return Err(EngineError("blocked after scheduling".to_owned()))
+                        }
+                        Err(Stop::Fatal(error)) => return Err(error),
+                    };
+                    self.memory.record(tx, writes);
+                    if let Outcome::Executed(result) = &run.outcome {
+                        remaining = remaining.saturating_sub(result.tx_gas_used());
+                    }
+                    run.outcome
+                };
+            }
+        }
+        Ok(EngineOutput {
+            outcomes: runs,
+            changes: self
+                .memory
+                .changes()
+                .ok_or_else(|| EngineError("estimate left after scheduling".to_owned()))?,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Blocked(usize);
+
+impl fmt::Display for Blocked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "blocked on transaction {}", self.0)
+    }
+}
+
+impl std::error::Error for Blocked {}
+
+impl revm::database_interface::DBErrorMarker for Blocked {}
+
+type WorkerEvm<'a> = revm::handler::MainnetEvm<
+    Context<revm::context::BlockEnv, revm::context::TxEnv, revm::context::CfgEnv, MemoryDb<'a>>,
+>;
+
+/// The view of one transaction: memory below its index, plus its reads.
+struct MemoryDb<'a> {
+    memory: &'a Memory<'a>,
+    env: &'a Env,
+    tx: usize,
+    reads: Vec<Read>,
+}
+
+impl Database for MemoryDb<'_> {
+    type Error = Blocked;
+
+    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Blocked> {
+        let info = self.memory.account(address, self.tx).map_err(Blocked)?;
+        self.reads.push(Read::Account(address, seen(&info)));
+        Ok(info)
+    }
+
+    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Blocked> {
+        Ok(self.memory.code_by_hash(code_hash))
+    }
+
+    fn storage(&mut self, address: Address, index: StorageKey) -> Result<StorageValue, Blocked> {
+        let value = self
+            .memory
+            .storage(address, index, self.tx)
+            .map_err(Blocked)?;
+        self.reads.push(Read::Slot(address, index, value));
+        Ok(value)
+    }
+
+    fn block_hash(&mut self, number: u64) -> Result<B256, Blocked> {
+        Ok(self.env.block_hash(number))
+    }
+}
+
+/// The mainnet handler without the coinbase tip, which [`Block::writes`]
+/// credits instead.
+struct NoReward<EVM, ERROR, FRAME>(std::marker::PhantomData<(EVM, ERROR, FRAME)>);
+
+impl<EVM, ERROR, FRAME> Default for NoReward<EVM, ERROR, FRAME> {
+    fn default() -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
+
+impl<EVM, ERROR, FRAME> Handler for NoReward<EVM, ERROR, FRAME>
+where
+    EVM: EvmTr<Context: ContextTr<Journal: JournalTr<State = EvmState>>, Frame = FRAME>,
+    ERROR: EvmTrError<EVM>,
+    FRAME: FrameTr<FrameResult = FrameResult, FrameInit = FrameInit>,
+{
+    type Evm = EVM;
+    type Error = ERROR;
+    type HaltReason = HaltReason;
+
+    fn reward_beneficiary(
+        &self,
+        _evm: &mut Self::Evm,
+        _exec_result: &mut FrameResult,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}

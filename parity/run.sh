@@ -26,5 +26,10 @@ fi
 (cd "$sei_chain" && go run ./_seth_parity "${args[@]}")
 {
 	echo "seed $seed, count $count"
-	cargo run -q --release -p seth-parity -- "$out/sei-chain.json"
+	status=0
+	for engine in sequential block-stm; do
+		echo "engine $engine"
+		cargo run -q --release -p seth-parity -- "$out/sei-chain.json" "$engine" || status=1
+	done
+	exit $status
 } | tee "$out/report.txt"

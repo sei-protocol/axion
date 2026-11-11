@@ -6,8 +6,8 @@ receipt field, and the full post-state.
 
 `sei-chain/` is a Go runner that executes the specs execution vectors and
 seeded random blocks through sei-chain and writes each case with its output.
-`seth/` runs the same cases through `seth-executor` and prints every field that
-differs. Blocks are given already ordered, so canonical ordering is not
+`seth/` runs the same cases through `seth-executor`, once with each engine, and
+prints every field that differs. Blocks are given already ordered, so canonical ordering is not
 compared.
 
 ```sh

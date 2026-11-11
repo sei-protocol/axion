@@ -316,3 +316,155 @@ pub fn verify_app_qc(q: &AppQc, ep: &Epoch) -> Result<AppProposal> {
         .verify_qc(&msg_hash(MsgKind::AppVote, p), &q.sigs)?;
     Ok(p.clone())
 }
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use super::*;
+
+    struct Golden {
+        epoch: Epoch,
+        fqc: FullCommitQc,
+        road_hash: Hash,
+        blocks: Vec<Block>,
+        app_qc: AppQc,
+    }
+
+    /// Certificates signed by sei-tendermint for a 4-validator committee at
+    /// road 150 of epoch 3, which spans roads [100, 200).
+    fn golden() -> Golden {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/autobahn_golden.json")).unwrap();
+        let raw = |v: &serde_json::Value| hex::decode(v.as_str().unwrap()).unwrap();
+        let members = v["members"].as_array().unwrap().iter();
+        let members = members.map(|m| Member {
+            key: raw(&m["key"]).try_into().unwrap(),
+            joined: m["joined"].as_u64().unwrap(),
+            weight: m["weight"].as_u64().unwrap(),
+        });
+        Golden {
+            epoch: Epoch {
+                index: 3,
+                first_road: 100,
+                next_road: 200,
+                committee: Committee::new(members.collect()).unwrap(),
+            },
+            fqc: FullCommitQc::decode(&raw(&v["fqc"])[..]).unwrap(),
+            road_hash: raw(&v["road_hash"]).try_into().unwrap(),
+            blocks: v["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| Block::decode(&raw(b)[..]).unwrap())
+                .collect(),
+            app_qc: AppQc::decode(&raw(&v["app_qc"])[..]).unwrap(),
+        }
+    }
+
+    #[test]
+    fn verifies_live_certificates() {
+        let g = golden();
+        let road = verify_full_commit_qc(&g.fqc, &g.epoch).unwrap();
+        assert_eq!((road.index(), road.hash), (150, g.road_hash));
+        assert_eq!(road.header_hashes.len(), g.blocks.len());
+        for (b, h) in g.blocks.iter().zip(&road.header_hashes) {
+            verify_block(b, h).unwrap();
+        }
+        let p = verify_app_qc(&g.app_qc, &g.epoch).unwrap();
+        assert_eq!((p.road_index, p.epoch_index), (Some(150), Some(3)));
+    }
+
+    #[test]
+    fn hashes_lane_ranges_in_lane_order() {
+        fn ranges(g: &mut Golden) -> &mut Vec<LaneRange> {
+            let vote = g.fqc.qc.as_mut().unwrap().vote.as_mut().unwrap();
+            &mut vote.header.as_mut().unwrap().lane_ranges
+        }
+        let mut g = golden();
+        ranges(&mut g).reverse();
+        assert_eq!(
+            verify_full_commit_qc(&g.fqc, &g.epoch).unwrap().hash,
+            g.road_hash
+        );
+        let dup = ranges(&mut g)[0].clone();
+        ranges(&mut g).push(dup);
+        assert!(verify_full_commit_qc(&g.fqc, &g.epoch).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_certificates() {
+        type Tamper = fn(&mut Golden);
+        let cases: &[(&str, Tamper)] = &[
+            ("below quorum", |g| {
+                g.fqc.qc.as_mut().unwrap().sigs.truncate(2)
+            }),
+            ("duplicate signer", |g| {
+                let sigs = &mut g.fqc.qc.as_mut().unwrap().sigs;
+                sigs[1] = sigs[0].clone();
+            }),
+            ("other epoch", |g| g.epoch.index = 4),
+            ("road outside epoch", |g| g.epoch.next_road = 150),
+            ("other view", |g| {
+                g.fqc
+                    .qc
+                    .as_mut()
+                    .unwrap()
+                    .vote
+                    .as_mut()
+                    .unwrap()
+                    .view_number = Some(3)
+            }),
+            ("missing header", |g| drop(g.fqc.headers.pop())),
+            ("reordered headers", |g| g.fqc.headers.swap(0, 1)),
+            ("altered header", |g| {
+                g.fqc.headers[0].payload_hash = Some(vec![1; 32])
+            }),
+            ("non-member", |g| {
+                let mut m = g.epoch.committee.members().to_vec();
+                m[0].key = [7; 32];
+                g.epoch.committee = Committee::new(m).unwrap();
+            }),
+        ];
+        for (name, tamper) in cases {
+            let mut g = golden();
+            tamper(&mut g);
+            assert!(verify_full_commit_qc(&g.fqc, &g.epoch).is_err(), "{name}");
+        }
+
+        let mut g = golden();
+        g.app_qc.vote.as_mut().unwrap().app_hash = Some(vec![0; 32]);
+        assert!(verify_app_qc(&g.app_qc, &g.epoch).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_blocks() {
+        let g = golden();
+        let road = verify_full_commit_qc(&g.fqc, &g.epoch).unwrap();
+        assert!(verify_block(&g.blocks[0], &road.header_hashes[1]).is_err());
+        let mut b = g.blocks[0].clone();
+        b.payload.as_mut().unwrap().txs.push(vec![1]);
+        assert!(verify_block(&b, &road.header_hashes[0]).is_err());
+        b.payload.as_mut().unwrap().txs = vec![vec![]; MAX_TXS + 1];
+        assert!(verify_block(&b, &road.header_hashes[0]).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_committees() {
+        let m = Member {
+            key: [1; 32],
+            joined: 0,
+            weight: 1,
+        };
+        assert!(Committee::new(vec![]).is_err());
+        assert!(Committee::new(vec![m, m]).is_err());
+        assert!(Committee::new(vec![Member { weight: 0, ..m }]).is_err());
+        let big = Member {
+            key: [2; 32],
+            weight: u64::MAX,
+            ..m
+        };
+        assert!(Committee::new(vec![m, big]).is_err());
+        assert_eq!(Committee::new(vec![m]).unwrap().quorum(), 1);
+    }
+}

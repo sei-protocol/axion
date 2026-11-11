@@ -12,6 +12,7 @@ seth-engine = { path = "../seth-engine" }
 seth-executor = { path = "../seth-executor" }
 seth-giga = { path = "../seth-giga" }
 seth-p2p = { path = "../seth-p2p" }
+seth-state-layout = { path = "../seth-state-layout" }
 tokio = { version = "=1.52.1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [lints]

@@ -2949,6 +2949,7 @@ dependencies = [
  "seth-executor",
  "seth-giga",
  "seth-p2p",
+ "seth-state-layout",
  "tokio",
 ]
 

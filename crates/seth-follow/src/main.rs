@@ -3,7 +3,9 @@
 //! the committee signs in AppQCs.
 
 use std::collections::BTreeMap;
-use std::io::{Error, ErrorKind, Read, Result};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Error, ErrorKind, Read, Result, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{env, fs, process::ExitCode};
 
@@ -19,11 +21,12 @@ use seth_p2p::giga::{client_config, stream_app_qcs};
 use seth_p2p::handshake::handshake;
 use seth_p2p::mux::Mux;
 use seth_p2p::verify::{verify_app_qc, Committee, Epoch, Member};
+use seth_state_layout::flat::{Database, Entries};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{self, error::TryRecvError};
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--first-road N] \
-                     [--gas-limit GAS] [--sequential]";
+                     [--gas-limit GAS] [--data DIR] [--sequential]";
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT: Duration = Duration::from_secs(1);
 /// How long a peer may go without finalising a road before trying another.
@@ -31,6 +34,9 @@ const STALL: Duration = Duration::from_secs(60);
 /// Roads whose hashes are kept to check AppQCs that arrive after them.
 const KEEP: u64 = 4096;
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
+/// Checked roads between saves of the state to `--data`.
+const SAVE_EVERY: u64 = 1000;
+const MAGIC: &[u8; 16] = b"seth-follow-v1\0\0";
 
 fn invalid(e: impl ToString) -> Error {
     Error::new(ErrorKind::InvalidData, e.to_string())
@@ -51,7 +57,7 @@ struct Computed {
 
 /// Why following stopped for good, as opposed to a peer failing.
 enum Halt {
-    Diverged(String),
+    Fatal(String),
     Peer(Error),
 }
 
@@ -92,6 +98,8 @@ struct Chain {
     next: u64,
     computed: BTreeMap<u64, Computed>,
     checked: u64,
+    data: Option<PathBuf>,
+    saved: u64,
 }
 
 impl Chain {
@@ -122,7 +130,7 @@ impl Chain {
             &self.tip,
             block,
         )
-        .map_err(|e| Halt::Diverged(format!("road {index} does not execute: {e:?}")))?;
+        .map_err(|e| Halt::Fatal(format!("road {index} does not execute: {e:?}")))?;
         self.tip = executed.tip;
         self.computed.insert(
             index,
@@ -146,7 +154,7 @@ impl Chain {
             return Ok(());
         };
         if c.app != signed {
-            return Err(Halt::Diverged(format!(
+            return Err(Halt::Fatal(format!(
                 "road {road}: committee signed app hash {}, Seth computed {} \
                  (state {}, BUD {}, receipts {})",
                 hex::encode(signed),
@@ -157,7 +165,44 @@ impl Chain {
             )));
         }
         self.checked = road;
+        if let Some(dir) = &self.data {
+            if road + 1 == self.next && road >= self.saved + SAVE_EVERY {
+                self.save(dir)
+                    .map_err(|e| Halt::Fatal(format!("{}: {e}", dir.display())))?;
+                self.saved = road;
+            }
+        }
         Ok(())
+    }
+
+    /// Replaces `dir/state` with the state after the last checked road.
+    fn save(&self, dir: &Path) -> Result<()> {
+        let tmp = dir.join("state.tmp");
+        let mut w = BufWriter::new(File::create(&tmp)?);
+        w.write_all(MAGIC)?;
+        w.write_all(&self.next.to_be_bytes())?;
+        for hash in [self.tip.app_hash, self.tip.legacy_hash, self.tip.block_hash] {
+            w.write_all(&hash)?;
+        }
+        let entries = self.state.entries();
+        w.write_all(&(entries.len() as u64).to_be_bytes())?;
+        for (key, (database, value)) in entries {
+            let database = match database {
+                Database::Account => 0,
+                Database::Code => 1,
+                Database::Storage => 2,
+                Database::Misc => 3,
+            };
+            w.write_all(&[database])?;
+            for bytes in [key, value] {
+                let len = u32::try_from(bytes.len()).map_err(invalid)?;
+                w.write_all(&len.to_be_bytes())?;
+                w.write_all(bytes)?;
+            }
+        }
+        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        fs::rename(&tmp, dir.join("state"))?;
+        File::open(dir)?.sync_all()
     }
 }
 
@@ -175,14 +220,15 @@ async fn main() -> ExitCode {
 async fn run() -> std::result::Result<std::convert::Infallible, String> {
     let mut args = env::args().skip(1);
     let config = args.next().ok_or(USAGE)?;
-    let (mut peer, mut first_road, mut gas_limit, mut sequential) =
-        (None, 1, 30_000_000_000, false);
+    let (mut peer, mut first_road, mut gas_limit, mut data, mut sequential) =
+        (None, 1, 30_000_000_000, None, false);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(USAGE);
         match arg.as_str() {
             "--peer" => peer = Some(value()?),
             "--first-road" => first_road = value()?.parse().map_err(|_| USAGE)?,
             "--gas-limit" => gas_limit = value()?.parse().map_err(|_| USAGE)?,
+            "--data" => data = Some(PathBuf::from(value()?)),
             "--sequential" => sequential = true,
             _ => return Err(USAGE.into()),
         }
@@ -210,11 +256,23 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         next: first_road,
         computed: BTreeMap::new(),
         checked: 0,
+        data: None,
+        saved: 0,
     };
+    if let Some(dir) = data {
+        let at = |e: Error| format!("{}: {e}", dir.display());
+        fs::create_dir_all(&dir).map_err(at)?;
+        if let Some((next, tip, state)) = restore(&dir).map_err(at)? {
+            println!("resuming at road {next}");
+            (chain.next, chain.tip, chain.state) = (next, tip, state);
+            (chain.checked, chain.saved) = (next - 1, next - 1);
+        }
+        chain.data = Some(dir);
+    }
     let seed = seed().map_err(|e| format!("node key: {e}"))?;
     for peer in peers.iter().cycle() {
         match follow(&mut chain, peer, &seed).await {
-            Halt::Diverged(why) => return Err(why),
+            Halt::Fatal(why) => return Err(why),
             Halt::Peer(e) => eprintln!("{}: {e}; trying the next validator", peer.address),
         }
         tokio::time::sleep(RECONNECT).await;
@@ -259,6 +317,61 @@ fn key(v: &Value, prefix: &str) -> Result<[u8; 32]> {
     let mut key = [0; 32];
     hex::decode_to_slice(hex, &mut key).map_err(invalid)?;
     Ok(key)
+}
+
+/// The state saved by `Chain::save`, if any.
+fn restore(dir: &Path) -> Result<Option<(u64, Tip, FlatState)>> {
+    let file = match File::open(dir.join("state")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut r = BufReader::new(file);
+    if read_array::<16>(&mut r)? != *MAGIC {
+        return Err(invalid("not a seth-follow state file"));
+    }
+    let next = u64::from_be_bytes(read_array(&mut r)?);
+    if next == 0 {
+        return Err(invalid("saved at road 0"));
+    }
+    let tip = Tip {
+        app_hash: read_array(&mut r)?,
+        legacy_hash: read_array(&mut r)?,
+        block_hash: read_array(&mut r)?,
+    };
+    let mut entries = Entries::new();
+    for _ in 0..u64::from_be_bytes(read_array(&mut r)?) {
+        let database = match read_array::<1>(&mut r)? {
+            [0] => Database::Account,
+            [1] => Database::Code,
+            [2] => Database::Storage,
+            [3] => Database::Misc,
+            _ => return Err(invalid("unknown database")),
+        };
+        let key = read_bytes(&mut r)?;
+        entries.insert(key, (database, read_bytes(&mut r)?));
+    }
+    if r.read(&mut [0])? != 0 {
+        return Err(invalid("trailing bytes"));
+    }
+    Ok(Some((next, tip, FlatState::from_entries(entries))))
+}
+
+fn read_array<const N: usize>(r: &mut impl Read) -> Result<[u8; N]> {
+    let mut a = [0; N];
+    r.read_exact(&mut a)?;
+    Ok(a)
+}
+
+/// Reads a length-prefixed byte string, growing the buffer only as bytes arrive.
+fn read_bytes(r: &mut impl Read) -> Result<Vec<u8>> {
+    let len = u32::from_be_bytes(read_array(r)?).into();
+    let mut bytes = Vec::new();
+    r.take(len).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != len {
+        return Err(ErrorKind::UnexpectedEof.into());
+    }
+    Ok(bytes)
 }
 
 /// A fresh node key: a follower needs no identity across restarts.
@@ -388,6 +501,60 @@ mod tests {
         );
         assert_eq!(e.committee.members()[0].key, [1; 32]);
         assert!(epochs.epoch(u64::MAX).is_none());
+    }
+
+    #[test]
+    fn saved_state_restores_exactly() {
+        let dir = env::temp_dir().join(format!("seth-follow-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let entries = Entries::from([
+            (vec![1, 2], (Database::Account, vec![3; 40])),
+            (vec![4], (Database::Misc, vec![])),
+        ]);
+        let chain = Chain {
+            engine: Box::new(Sequential),
+            network: Network::giga_testnet_0(1),
+            epochs: Ungoverned(Genesis {
+                committee: Committee::new(vec![Member {
+                    key: [1; 32],
+                    joined: 0,
+                    weight: 1,
+                }])
+                .unwrap(),
+                first_road: 1,
+            }),
+            state: FlatState::from_entries(entries.clone()),
+            tip: Tip {
+                app_hash: [5; 32],
+                legacy_hash: [6; 32],
+                block_hash: [7; 32],
+            },
+            next: 9,
+            computed: BTreeMap::new(),
+            checked: 8,
+            data: None,
+            saved: 0,
+        };
+        chain.save(&dir).unwrap();
+        let (next, tip, state) = restore(&dir).unwrap().unwrap();
+        assert_eq!(next, 9);
+        assert_eq!(
+            (tip.app_hash, tip.legacy_hash, tip.block_hash),
+            ([5; 32], [6; 32], [7; 32])
+        );
+        assert_eq!(state.entries(), &entries);
+        assert_eq!(state.checksum(), chain.state.checksum());
+
+        let file = dir.join("state");
+        let len = fs::metadata(&file).unwrap().len();
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(len - 1)
+            .unwrap();
+        assert!(restore(&dir).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

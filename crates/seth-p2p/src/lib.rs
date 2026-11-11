@@ -4,4 +4,5 @@
 
 pub mod ed25519;
 pub mod handshake;
+pub mod mux;
 pub mod secret;

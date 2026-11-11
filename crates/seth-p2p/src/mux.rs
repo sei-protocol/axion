@@ -1,0 +1,666 @@
+//! The sei-tendermint stream multiplexer. Each stream carries whole
+//! messages in both directions, with credit-based flow control: a receiver
+//! advertises how many messages it can buffer (`window_end`) and the largest
+//! it accepts (`max_msg_size`). Frames are `[header size: u8][Header][payload]`.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{Error, ErrorKind, Result};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use prost::Message;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Notify;
+
+use crate::secret::{Reader, Writer};
+
+const HANDSHAKE_MAX: u32 = 10 * 1024;
+
+/// A stream kind identifies a protocol, such as one RPC.
+pub type Kind = u64;
+
+/// How many streams of one kind each side may open.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KindConfig {
+    pub max_connects: u64,
+    pub max_accepts: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// The largest payload sent in one frame, so big messages interleave.
+    pub frame_size: usize,
+    pub kinds: BTreeMap<Kind, KindConfig>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct StreamKindConfig {
+    #[prost(uint64, tag = "1")]
+    kind: u64,
+    #[prost(uint64, tag = "2")]
+    max_connects: u64,
+    #[prost(uint64, tag = "3")]
+    max_accepts: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Handshake {
+    #[prost(message, repeated, tag = "1")]
+    kinds: Vec<StreamKindConfig>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Header {
+    #[prost(uint64, tag = "1")]
+    id: u64,
+    #[prost(uint64, optional, tag = "2")]
+    kind: Option<u64>,
+    #[prost(uint64, optional, tag = "3")]
+    max_msg_size: Option<u64>,
+    #[prost(uint64, optional, tag = "4")]
+    window_end: Option<u64>,
+    #[prost(uint64, optional, tag = "5")]
+    payload_size: Option<u64>,
+    #[prost(bool, optional, tag = "6")]
+    msg_end: Option<bool>,
+    #[prost(bool, optional, tag = "7")]
+    close: Option<bool>,
+}
+
+#[derive(Default)]
+struct Frame {
+    header: Header,
+    payload: Vec<u8>,
+}
+
+#[derive(Default)]
+struct StreamState {
+    kind: Kind,
+    recv_opened: bool,
+    recv_max: u64,
+    recv_begin: u64,
+    recv_used: u64,
+    recv_end: u64,
+    recv_msgs: Vec<Vec<u8>>,
+    send_opened: bool,
+    send_max: u64,
+    send_begin: u64,
+    send_end: u64,
+    send_buf_begin: u64,
+    closed_local: bool,
+    closed_remote: bool,
+}
+
+#[derive(Default)]
+struct Inner {
+    streams: HashMap<u64, StreamState>,
+    next_id: u64,
+    accepts_left: HashMap<Kind, u64>,
+    connects_left: HashMap<Kind, u64>,
+    accepted: HashMap<Kind, VecDeque<u64>>,
+    queue: BTreeMap<u64, Frame>,
+    failed: Option<String>,
+}
+
+impl Inner {
+    fn frame(&mut self, id: u64) -> &mut Frame {
+        self.queue.entry(id).or_insert_with(|| Frame {
+            header: Header {
+                id,
+                ..Default::default()
+            },
+            payload: Vec::new(),
+        })
+    }
+
+    fn try_prune(&mut self, id: u64) {
+        let Some(s) = self.streams.get(&id) else {
+            return;
+        };
+        if !(s.closed_local && s.closed_remote) {
+            return;
+        }
+        let kind = s.kind;
+        self.streams.remove(&id);
+        let left = if is_connect(id) {
+            &mut self.connects_left
+        } else {
+            &mut self.accepts_left
+        };
+        *left.entry(kind).or_default() += 1;
+    }
+
+    fn pop(&mut self, id: u64, frame_size: usize) -> Frame {
+        let f = self.queue.get_mut(&id).expect("queued stream");
+        if f.payload.len() <= frame_size {
+            return self.queue.remove(&id).unwrap();
+        }
+        let rest = f.payload.split_off(frame_size);
+        let first = Frame {
+            header: Header {
+                id,
+                kind: f.header.kind.take(),
+                max_msg_size: f.header.max_msg_size.take(),
+                window_end: f.header.window_end.take(),
+                payload_size: Some(frame_size as u64),
+                ..Default::default()
+            },
+            payload: std::mem::replace(&mut f.payload, rest),
+        };
+        f.header.payload_size = Some(f.payload.len() as u64);
+        first
+    }
+}
+
+fn is_connect(id: u64) -> bool {
+    id & 1 == 0
+}
+
+fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
+    Error::new(ErrorKind::InvalidData, error)
+}
+
+fn closed() -> Error {
+    Error::new(ErrorKind::BrokenPipe, "stream closed")
+}
+
+struct Shared {
+    cfg: Config,
+    inner: Mutex<Inner>,
+    changed: Notify,
+}
+
+/// One multiplexed connection. Cloning shares it.
+#[derive(Clone)]
+pub struct Mux(Arc<Shared>);
+
+impl Mux {
+    pub fn new(cfg: Config) -> Self {
+        Self(Arc::new(Shared {
+            cfg,
+            inner: Mutex::default(),
+            changed: Notify::new(),
+        }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.0.inner.lock().unwrap()
+    }
+
+    fn changed(&self) {
+        self.0.changed.notify_waiters();
+    }
+
+    /// Waits until `f` returns a result, re-checking after every state change.
+    async fn wait<T>(&self, mut f: impl FnMut(&mut Inner) -> Option<Result<T>>) -> Result<T> {
+        loop {
+            let notified = self.0.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut inner = self.lock();
+                if let Some(error) = &inner.failed {
+                    return Err(Error::new(ErrorKind::ConnectionAborted, error.clone()));
+                }
+                if let Some(result) = f(&mut inner) {
+                    return result;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Runs the connection until it fails. Streams fail once this returns.
+    pub async fn run<R, W>(&self, mut reader: Reader<R>, mut writer: Writer<W>) -> Result<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let result = async {
+            self.handshake(&mut reader, &mut writer).await?;
+            tokio::try_join!(self.run_recv(&mut reader), self.run_send(&mut writer)).map(|_| ())
+        }
+        .await;
+        let error = result
+            .as_ref()
+            .err()
+            .map_or("connection closed".to_owned(), Error::to_string);
+        self.lock().failed = Some(error);
+        self.changed();
+        result
+    }
+
+    async fn handshake<R, W>(&self, reader: &mut Reader<R>, writer: &mut Writer<W>) -> Result<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let local = &self.0.cfg.kinds;
+        let msg = Handshake {
+            kinds: local
+                .iter()
+                .map(|(&kind, c)| StreamKindConfig {
+                    kind,
+                    max_connects: c.max_connects,
+                    max_accepts: c.max_accepts,
+                })
+                .collect(),
+        }
+        .encode_to_vec();
+        let send = async {
+            writer.write(&(msg.len() as u32).to_le_bytes()).await?;
+            writer.write(&msg).await?;
+            writer.flush().await
+        };
+        let recv = async {
+            let mut size = [0; 4];
+            reader.read_exact(&mut size).await?;
+            let size = u32::from_le_bytes(size);
+            if size > HANDSHAKE_MAX {
+                return Err(invalid("mux handshake too large"));
+            }
+            let mut raw = vec![0; size as usize];
+            reader.read_exact(&mut raw).await?;
+            Handshake::decode(raw.as_slice()).map_err(invalid)
+        };
+        let (sent, remote) = tokio::join!(send, recv);
+        sent?;
+        let remote: HashMap<Kind, StreamKindConfig> =
+            remote?.kinds.into_iter().map(|k| (k.kind, k)).collect();
+        let mut inner = self.lock();
+        for (&kind, c) in local {
+            let r = remote.get(&kind).cloned().unwrap_or_default();
+            inner
+                .accepts_left
+                .insert(kind, c.max_accepts.min(r.max_connects));
+            inner
+                .connects_left
+                .insert(kind, c.max_connects.min(r.max_accepts));
+        }
+        drop(inner);
+        self.changed();
+        Ok(())
+    }
+
+    async fn run_recv<R: AsyncRead + Unpin>(&self, reader: &mut Reader<R>) -> Result<()> {
+        loop {
+            let mut size = [0];
+            reader.read_exact(&mut size).await?;
+            let mut raw = vec![0; usize::from(size[0])];
+            reader.read_exact(&mut raw).await?;
+            let h = Header::decode(raw.as_slice()).map_err(invalid)?;
+            let id = h.id ^ 1;
+            let payload_size = h.payload_size.unwrap_or(0);
+            self.recv_header(id, &h, payload_size)?;
+            if payload_size > 0 {
+                let mut payload = vec![0; payload_size as usize];
+                reader.read_exact(&mut payload).await?;
+                let mut inner = self.lock();
+                let s = inner
+                    .streams
+                    .get_mut(&id)
+                    .ok_or_else(|| invalid("stream pruned mid-frame"))?;
+                let i = (s.recv_used % s.recv_msgs.len() as u64) as usize;
+                s.recv_msgs[i].extend_from_slice(&payload);
+            }
+            let mut inner = self.lock();
+            let s = inner
+                .streams
+                .get_mut(&id)
+                .ok_or_else(|| invalid("stream pruned mid-frame"))?;
+            if h.msg_end == Some(true) {
+                if s.recv_used == s.recv_end {
+                    return Err(invalid("receive buffer full"));
+                }
+                s.recv_used += 1;
+            }
+            if h.close == Some(true) {
+                s.closed_remote = true;
+                inner.try_prune(id);
+            }
+            drop(inner);
+            self.changed();
+        }
+    }
+
+    /// Applies a frame's OPEN and RESIZE parts and checks its payload fits.
+    fn recv_header(&self, id: u64, h: &Header, payload_size: u64) -> Result<()> {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let kind = h.kind.unwrap_or_default();
+        if !inner.streams.contains_key(&id) {
+            if is_connect(id) || h.kind.is_none() {
+                return Err(invalid(format!("frame for unknown stream {id}")));
+            }
+            let left = inner
+                .accepts_left
+                .get_mut(&kind)
+                .filter(|n| **n > 0)
+                .ok_or_else(|| invalid(format!("too many streams of kind {kind}")))?;
+            *left -= 1;
+            inner.streams.insert(
+                id,
+                StreamState {
+                    kind,
+                    ..Default::default()
+                },
+            );
+        }
+        let s = inner.streams.get_mut(&id).unwrap();
+        if h.kind.is_some() && s.kind != kind {
+            return Err(invalid("stream kind mismatch"));
+        }
+        if s.closed_remote {
+            return Err(invalid("frame after close"));
+        }
+        if h.kind.is_some() {
+            if s.send_opened || (is_connect(id) && !s.recv_opened) {
+                return Err(invalid("unexpected stream open"));
+            }
+            s.send_opened = true;
+            s.send_max = h.max_msg_size.unwrap_or(0);
+            if !is_connect(id) {
+                inner.accepted.entry(kind).or_default().push_back(id);
+            }
+        }
+        if let Some(end) = h.window_end {
+            s.send_end = s.send_end.max(end);
+        }
+        if payload_size > 0 {
+            if s.recv_used == s.recv_end {
+                return Err(invalid("too many messages"));
+            }
+            let current =
+                s.recv_msgs[(s.recv_used % s.recv_msgs.len() as u64) as usize].len() as u64;
+            if s.recv_max - current < payload_size {
+                return Err(invalid("message too large"));
+            }
+        }
+        drop(guard);
+        self.changed();
+        Ok(())
+    }
+
+    async fn run_send<W: AsyncWrite + Unpin>(&self, writer: &mut Writer<W>) -> Result<()> {
+        loop {
+            let (frames, flush) = self
+                .wait(|inner| {
+                    if inner.queue.is_empty() {
+                        return None;
+                    }
+                    let ids: Vec<u64> = inner.queue.keys().copied().collect();
+                    let frames: Vec<Frame> = ids
+                        .into_iter()
+                        .map(|id| inner.pop(id, self.0.cfg.frame_size))
+                        .collect();
+                    for f in &frames {
+                        let id = f.header.id;
+                        if f.header.msg_end == Some(true) {
+                            if let Some(s) = inner.streams.get_mut(&id) {
+                                s.send_buf_begin += 1;
+                            }
+                        }
+                        if f.header.close == Some(true) {
+                            inner.try_prune(id);
+                        }
+                    }
+                    Some(Ok((frames, inner.queue.is_empty())))
+                })
+                .await?;
+            self.changed();
+            for f in frames {
+                let header = f.header.encode_to_vec();
+                let size = u8::try_from(header.len())
+                    .map_err(|_| invalid("frame header above 255 bytes"))?;
+                writer.write(&[size]).await?;
+                writer.write(&header).await?;
+                writer.write(&f.payload).await?;
+            }
+            if flush {
+                writer.flush().await?;
+            }
+        }
+    }
+
+    /// Opens a stream of `kind`, once the peer has capacity for one.
+    pub async fn connect(&self, kind: Kind, max_msg_size: u64, window: u64) -> Result<Stream> {
+        self.known(kind)?;
+        let id = self
+            .wait(|inner| {
+                let left = inner.connects_left.get_mut(&kind).filter(|n| **n > 0)?;
+                *left -= 1;
+                let id = inner.next_id;
+                inner.next_id += 2;
+                inner.streams.insert(
+                    id,
+                    StreamState {
+                        kind,
+                        ..Default::default()
+                    },
+                );
+                Some(Ok(id))
+            })
+            .await?;
+        self.open(id, max_msg_size, window).await
+    }
+
+    /// Waits for the peer to open a stream of `kind`.
+    pub async fn accept(&self, kind: Kind, max_msg_size: u64, window: u64) -> Result<Stream> {
+        self.known(kind)?;
+        let id = self
+            .wait(|inner| inner.accepted.get_mut(&kind)?.pop_front().map(Ok))
+            .await?;
+        self.open(id, max_msg_size, window).await
+    }
+
+    fn known(&self, kind: Kind) -> Result<()> {
+        if self.0.cfg.kinds.contains_key(&kind) {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("unknown stream kind {kind}"),
+            ))
+        }
+    }
+
+    async fn open(&self, id: u64, max_msg_size: u64, window: u64) -> Result<Stream> {
+        if window == 0 {
+            return Err(Error::new(ErrorKind::InvalidInput, "zero window"));
+        }
+        {
+            let mut inner = self.lock();
+            let s = inner.streams.get_mut(&id).ok_or_else(closed)?;
+            let kind = s.kind;
+            s.recv_opened = true;
+            s.recv_max = max_msg_size;
+            s.recv_end = window;
+            s.recv_msgs = vec![Vec::new(); window as usize];
+            let h = &mut inner.frame(id).header;
+            h.kind = Some(kind);
+            h.max_msg_size = Some(max_msg_size);
+            h.window_end = Some(window);
+        }
+        self.changed();
+        let stream = Stream {
+            mux: self.clone(),
+            id,
+        };
+        self.wait(|inner| match inner.streams.get(&id) {
+            Some(s) if s.send_opened => Some(Ok(())),
+            Some(s) if !s.closed_remote => None,
+            _ => Some(Err(closed())),
+        })
+        .await?;
+        Ok(stream)
+    }
+}
+
+/// One stream of a [`Mux`]. Dropping it closes it.
+pub struct Stream {
+    mux: Mux,
+    id: u64,
+}
+
+impl Stream {
+    /// Sends one message, waiting for the peer to have room for it.
+    pub async fn send(&self, msg: &[u8]) -> Result<()> {
+        let id = self.id;
+        self.mux
+            .wait(|inner| {
+                let Some(s) = inner.streams.get_mut(&id).filter(|s| !s.closed_local) else {
+                    return Some(Err(closed()));
+                };
+                if s.send_buf_begin == s.send_begin && s.send_begin < s.send_end {
+                    if msg.len() as u64 > s.send_max {
+                        return Some(Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "message above the peer's limit",
+                        )));
+                    }
+                    s.send_begin += 1;
+                    let f = inner.frame(id);
+                    f.header.payload_size = Some(msg.len() as u64);
+                    f.header.msg_end = Some(true);
+                    f.payload = msg.to_vec();
+                    return Some(Ok(()));
+                }
+                s.closed_remote.then(|| Err(closed()))
+            })
+            .await?;
+        self.mux.changed();
+        Ok(())
+    }
+
+    /// Receives the next message, and gives its buffer slot back to the peer.
+    pub async fn recv(&self) -> Result<Vec<u8>> {
+        let id = self.id;
+        let msg = self
+            .mux
+            .wait(|inner| {
+                let Some(s) = inner.streams.get_mut(&id) else {
+                    return Some(Err(closed()));
+                };
+                if s.recv_begin == s.recv_used {
+                    return s.closed_remote.then(|| Err(closed()));
+                }
+                let window = s.recv_msgs.len() as u64;
+                let msg = std::mem::take(&mut s.recv_msgs[(s.recv_begin % window) as usize]);
+                s.recv_begin += 1;
+                if !s.closed_local {
+                    s.recv_end = s.recv_begin + window;
+                    let end = s.recv_end;
+                    inner.frame(id).header.window_end = Some(end);
+                }
+                Some(Ok(msg))
+            })
+            .await?;
+        self.mux.changed();
+        Ok(msg)
+    }
+
+    pub async fn send_msg(&self, msg: &impl Message) -> Result<()> {
+        self.send(&msg.encode_to_vec()).await
+    }
+
+    pub async fn recv_msg<M: Message + Default>(&self) -> Result<M> {
+        M::decode(self.recv().await?.as_slice()).map_err(invalid)
+    }
+
+    /// Tells the peer this side sends nothing more.
+    pub fn close(&self) {
+        let mut inner = self.mux.lock();
+        if let Some(s) = inner.streams.get_mut(&self.id).filter(|s| !s.closed_local) {
+            s.closed_local = true;
+            inner.frame(self.id).header.close = Some(true);
+            drop(inner);
+            self.mux.changed();
+        }
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secret::SecretConnection;
+
+    fn config(max_connects: u64, max_accepts: u64) -> Config {
+        Config {
+            frame_size: 10 * 1024,
+            kinds: BTreeMap::from([(
+                7,
+                KindConfig {
+                    max_connects,
+                    max_accepts,
+                },
+            )]),
+        }
+    }
+
+    async fn pair() -> (Mux, Mux) {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (a, b) = tokio::join!(SecretConnection::new(a), SecretConnection::new(b));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let (server, client) = (Mux::new(config(2, 0)), Mux::new(config(0, 2)));
+        tokio::spawn({
+            let m = server.clone();
+            async move { m.run(a.reader, a.writer).await }
+        });
+        tokio::spawn({
+            let m = client.clone();
+            async move { m.run(b.reader, b.writer).await }
+        });
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn streams_carry_large_messages_under_flow_control() {
+        let (server, client) = pair().await;
+        let (s, c) = tokio::join!(server.connect(7, 100, 1), client.accept(7, 50_000, 2));
+        let (s, c) = (s.unwrap(), c.unwrap());
+        let msgs: Vec<Vec<u8>> = (0..10u8)
+            .map(|i| vec![i; 25_000 + usize::from(i)])
+            .collect();
+        let send = async {
+            for m in &msgs {
+                s.send(m).await.unwrap();
+            }
+            s.close();
+        };
+        let recv = async {
+            for m in &msgs {
+                assert_eq!(&c.recv().await.unwrap(), m);
+            }
+            assert!(c.recv().await.is_err(), "closed after the last message");
+            c.send(b"ok").await.unwrap();
+        };
+        tokio::join!(send, recv);
+        assert!(s.send(&[0; 101]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn limits_streams_to_negotiated_capacity() {
+        let (server, client) = pair().await;
+        let (a, c1) = tokio::join!(server.connect(7, 10, 1), client.accept(7, 10, 1));
+        let (b, c2) = tokio::join!(server.connect(7, 10, 1), client.accept(7, 10, 1));
+        let (_a, _c1, b, c2) = (a.unwrap(), c1.unwrap(), b.unwrap(), c2.unwrap());
+        let third = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            server.connect(7, 10, 1),
+        );
+        assert!(
+            third.await.is_err(),
+            "a third stream must wait for a free slot"
+        );
+        drop((b, c2));
+        let (third, accepted) = tokio::join!(server.connect(7, 10, 1), client.accept(7, 10, 1));
+        third.unwrap();
+        accepted.unwrap();
+        assert!(server.connect(8, 10, 1).await.is_err(), "unknown kind");
+    }
+}

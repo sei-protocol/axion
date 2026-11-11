@@ -262,6 +262,7 @@ fn block_stm_matches_sequential_execution() {
         chain_id: CHAIN_ID,
         spec: SpecId::PRAGUE,
         min_gas_price: 0,
+        missing_account_balance: U256::ZERO,
     };
     let engine = BlockStm {
         workers: NonZeroUsize::new(4).expect("workers"),

@@ -3,25 +3,18 @@
 //! TARGET [Giga]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::convert::Infallible;
 use std::ops::Bound::{Included, Unbounded};
 
-use alloy_primitives::{keccak256, Address, Bloom, Bytes, TxKind, B256, U256};
+use alloy_primitives::{keccak256, Address, Bloom, Bytes, B256, U256};
 use rayon::prelude::*;
-use revm::{
-    context::{result::EVMError, BlockEnv, CfgEnv, Context, JournalTr, TxEnv},
-    context_interface::block::BlobExcessGasAndPrice,
-    database::{AccountState, CacheDB},
-    primitives::{StorageKey, StorageValue},
-    state::{AccountInfo, Bytecode},
-    Database, DatabaseRef, ExecuteCommitEvm, ExecuteEvm, MainBuilder, MainContext,
-};
+use revm::state::{AccountInfo, Bytecode};
+use seth_engine::{effective_gas_price, AccountChange, Engine, Env, Outcome, PreState, Sequential};
 use seth_evm_tx::{check_chain_id, decode, DecodedTx, TxError};
 use seth_lthash::LtHash;
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
 use seth_types::OrderedBlock;
 
-pub use revm::primitives::hardfork::SpecId;
+pub use seth_engine::SpecId;
 
 // Below these sizes, sender recovery and lattice hashing stay on the
 // calling thread, where they cost less than waking the thread pool.
@@ -235,22 +228,13 @@ impl FlatState {
     }
 }
 
-#[derive(Debug, Clone)]
-struct BlockDb<'a> {
-    state: &'a FlatState,
-    number: u64,
-    parent_hash: B256,
-}
-
-impl DatabaseRef for BlockDb<'_> {
-    type Error = Infallible;
-
-    fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+impl PreState for FlatState {
+    fn account(&self, address: Address) -> Option<AccountInfo> {
         let addr = address.into_array();
-        let row = self.state.account_row(&addr);
-        let code = self.state.code(&addr);
+        let row = self.account_row(&addr);
+        let code = self.code(&addr);
         if row.is_none() && code.is_empty() {
-            return Ok(None);
+            return None;
         }
         let row = row.unwrap_or_default();
         let code_hash = B256::from(row.code_hash);
@@ -259,7 +243,7 @@ impl DatabaseRef for BlockDb<'_> {
         } else {
             Some(Bytecode::new_raw(Bytes::from(code)))
         };
-        Ok(Some(AccountInfo {
+        Some(AccountInfo {
             balance: U256::from_be_slice(&row.balance),
             nonce: u64::from_be_bytes(row.nonce),
             code_hash: if code_hash.is_zero() {
@@ -269,38 +253,24 @@ impl DatabaseRef for BlockDb<'_> {
             },
             code,
             account_id: None,
-        }))
+        })
     }
 
-    fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+    fn code_by_hash(&self, code_hash: B256) -> Bytecode {
         let code_hash: [u8; 32] = code_hash.into();
-        Ok(self
-            .state
-            .code_by_hash
+        self.code_by_hash
             .get(&code_hash)
             .cloned()
             .map(|code| Bytecode::new_raw(Bytes::from(code)))
-            .unwrap_or_default())
+            .unwrap_or_default()
     }
 
-    fn storage_ref(
-        &self,
-        address: Address,
-        index: StorageKey,
-    ) -> Result<StorageValue, Self::Error> {
-        Ok(U256::from_be_slice(
-            &self
-                .state
-                .storage(&address.into_array(), &index.to_be_bytes()),
+    fn storage(&self, address: Address, slot: U256) -> U256 {
+        U256::from_be_slice(&FlatState::storage(
+            self,
+            &address.into_array(),
+            &slot.to_be_bytes(),
         ))
-    }
-
-    fn block_hash_ref(&self, number: u64) -> Result<B256, Self::Error> {
-        Ok(if number + 1 == self.number {
-            self.parent_hash
-        } else {
-            B256::ZERO
-        })
     }
 }
 
@@ -353,7 +323,18 @@ pub enum BlockError {
     Internal(String),
 }
 
+/// Executes `block` with the [`Sequential`] reference engine.
 pub fn execute_block(
+    state: &mut FlatState,
+    block: &OrderedBlock,
+    chain: &ChainSpec,
+) -> Result<BlockOutput, BlockError> {
+    execute_block_with(&Sequential, state, block, chain)
+}
+
+/// Executes `block` with `engine`. On error the state is unchanged.
+pub fn execute_block_with(
+    engine: &dyn Engine,
     state: &mut FlatState,
     block: &OrderedBlock,
     chain: &ChainSpec,
@@ -383,41 +364,20 @@ pub fn execute_block(
     .into_iter()
     .collect::<Result<Vec<_>, _>>()?;
 
-    let cache = CacheDB::new(BlockDb {
-        state,
+    let env = Env {
+        chain_id: chain.chain_id,
+        spec: chain.spec,
         number: block.context.number,
-        parent_hash: B256::from(block.context.parent_hash),
-    });
-    let mut cfg = CfgEnv::new_with_spec(chain.spec);
-    cfg.chain_id = chain.chain_id;
-    cfg.tx_chain_id_check = false;
-    let block_env = BlockEnv {
-        number: U256::from(block.context.number),
-        timestamp: U256::from(block.context.timestamp),
+        timestamp: block.context.timestamp,
         gas_limit: block.context.gas_limit,
-        beneficiary: Address::from(block.context.coinbase),
-        basefee: u64::try_from(U256::from_be_slice(&block.context.base_fee))
+        coinbase: Address::from(block.context.coinbase),
+        base_fee: u64::try_from(U256::from_be_slice(&block.context.base_fee))
             .map_err(|_| BlockError::Internal("base fee exceeds u64".to_owned()))?,
-        difficulty: U256::ZERO,
-        prevrandao: Some(B256::from(block.context.prevrandao)),
-        blob_excess_gas_and_price: Some(BlobExcessGasAndPrice {
-            excess_blob_gas: 0,
-            blob_gasprice: 0,
-        }),
-        slot_num: 0,
+        prevrandao: B256::from(block.context.prevrandao),
+        parent_hash: B256::from(block.context.parent_hash),
     };
-    let mut evm = Context::mainnet()
-        .with_db(cache)
-        .with_cfg(cfg)
-        .with_block(block_env)
-        .build_mainnet();
-    let base_fee = U256::from_be_slice(&block.context.base_fee);
-    let mut remaining = block.context.gas_limit;
-    let mut cumulative = 0u64;
-    let mut receipts = Vec::with_capacity(decoded.len());
-
     for (index, tx) in decoded.iter().enumerate() {
-        let effective = effective_gas_price(tx, base_fee);
+        let effective = effective_gas_price(tx, env.base_fee);
         if effective < chain.min_gas_price {
             return Err(invalid(
                 index,
@@ -428,49 +388,32 @@ pub fn execute_block(
                 },
             ));
         }
-        if tx.gas_limit() > remaining {
-            receipts.push(rejected(tx, index as u64, cumulative, effective));
-            continue;
-        }
-        let outcome = match evm.transact(tx_env(tx)) {
-            Ok(outcome) => outcome,
-            Err(EVMError::Transaction(_)) => {
-                receipts.push(rejected(tx, index as u64, cumulative, effective));
-                continue;
-            }
-            Err(other) => return Err(BlockError::Internal(format!("{other:?}"))),
-        };
-        let gas_used = outcome.result.tx_gas_used();
-        remaining = remaining.saturating_sub(gas_used);
-        cumulative = cumulative.saturating_add(gas_used);
-        evm.commit(outcome.state);
-        let base_fee_reward = base_fee
-            .checked_mul(U256::from(gas_used))
-            .ok_or_else(|| BlockError::Internal("coinbase fee overflow".to_owned()))?;
-        if !base_fee_reward.is_zero() {
-            let db = evm.ctx.journaled_state.db_mut();
-            let address = Address::from(block.context.coinbase);
-            let mut info = db
-                .basic(address)
-                .map_err(|error| BlockError::Internal(format!("{error:?}")))?
-                .unwrap_or_default();
-            info.balance += base_fee_reward;
-            db.insert_account_info(address, info);
-        }
-        receipts.push(receipt(
-            tx,
-            index as u64,
-            cumulative,
-            effective,
-            &outcome.result,
+    }
+    let output = engine
+        .execute(&env, &decoded, &*state)
+        .map_err(|error| BlockError::Internal(error.0))?;
+    if output.outcomes.len() != decoded.len() {
+        return Err(BlockError::Internal(
+            "engine returned the wrong number of outcomes".to_owned(),
         ));
     }
-
-    let writes = {
-        let cache = evm.ctx.journaled_state.db();
-        diff_writes(state, cache)?
-    };
-    drop(evm);
+    let mut cumulative = 0u64;
+    let receipts = decoded
+        .iter()
+        .zip(&output.outcomes)
+        .enumerate()
+        .map(|(index, (tx, outcome))| {
+            let effective = effective_gas_price(tx, env.base_fee);
+            match outcome {
+                Outcome::Rejected => rejected(tx, index as u64, cumulative, effective),
+                Outcome::Executed(result) => {
+                    cumulative = cumulative.saturating_add(result.tx_gas_used());
+                    receipt(tx, index as u64, cumulative, effective, result)
+                }
+            }
+        })
+        .collect();
+    let writes = diff_writes(state, &output.changes)?;
     state
         .apply(block.context.number, &writes)
         .map_err(BlockError::Internal)?;
@@ -516,45 +459,6 @@ fn invalid(index: usize, tx: &DecodedTx, reason: InvalidTx) -> BlockError {
         tx_hash: Some(tx.hash),
         reason,
     }
-}
-
-/// Geth's effective gas price: `min(fee_cap, base_fee + tip)`, or the gas price of a legacy tx.
-fn effective_gas_price(tx: &DecodedTx, base_fee: U256) -> u128 {
-    let fee_cap = tx.max_fee_per_gas();
-    match tx.max_priority_fee_per_gas() {
-        Some(tip) => u128::try_from(base_fee)
-            .unwrap_or(u128::MAX)
-            .saturating_add(tip)
-            .min(fee_cap),
-        None => fee_cap,
-    }
-}
-
-fn tx_env(tx: &DecodedTx) -> TxEnv {
-    let mut env = TxEnv {
-        tx_type: tx.tx_type(),
-        caller: Address::from(tx.sender),
-        gas_limit: tx.gas_limit(),
-        gas_price: tx.max_fee_per_gas(),
-        kind: tx
-            .to()
-            .map(Address::from)
-            .map(TxKind::Call)
-            .unwrap_or(TxKind::Create),
-        value: tx.value(),
-        data: Bytes::copy_from_slice(tx.input()),
-        nonce: tx.nonce(),
-        chain_id: tx.chain_id(),
-        access_list: tx.access_list().cloned().unwrap_or_default(),
-        gas_priority_fee: tx.max_priority_fee_per_gas(),
-        blob_hashes: Vec::new(),
-        max_fee_per_blob_gas: 0,
-        authorization_list: Vec::new(),
-    };
-    if let Some(auth) = tx.authorization_list() {
-        env.set_signed_authorization(auth.to_vec());
-    }
-    env
 }
 
 /// The receipt of a transaction that cannot be applied: status 0, no gas, no state change.
@@ -611,28 +515,19 @@ fn receipt(
 
 fn diff_writes(
     original: &FlatState,
-    cache: &CacheDB<BlockDb<'_>>,
+    changes: &BTreeMap<Address, AccountChange>,
 ) -> Result<Vec<flat::Write>, BlockError> {
     let mut writes = Vec::new();
-    for addr in cache
-        .cache
-        .accounts
-        .keys()
-        .map(|address| address.into_array())
-    {
+    for (address, change) in changes {
+        let addr = address.into_array();
         let old_balance = original.balance(&addr);
         let old_nonce = original.nonce(&addr);
         let old_code = original.code(&addr);
-        let account = cache
-            .cache
-            .accounts
-            .get(&Address::from(addr))
-            .ok_or_else(|| BlockError::Internal("cached account disappeared".to_owned()))?;
-        let info = account.info().unwrap_or_default();
+        let info = change.info.clone().unwrap_or_default();
         let new_code =
             if info.code_hash == revm::primitives::KECCAK_EMPTY || info.code_hash == B256::ZERO {
                 Vec::new()
-            } else if let Some(code) = cache.cache.contracts.get(&info.code_hash) {
+            } else if let Some(code) = &info.code {
                 code.original_byte_slice().to_vec()
             } else if keccak256(&old_code) == info.code_hash {
                 old_code.clone()
@@ -644,8 +539,7 @@ fn diff_writes(
             };
         let new_balance = info.balance;
         let new_nonce = info.nonce;
-        let account_state = account.account_state.clone();
-        let storage = &account.storage;
+        let storage = &change.storage;
         if new_balance != old_balance {
             writes.push(flat::Write {
                 key: balance_key(&addr).to_vec(),
@@ -686,25 +580,15 @@ fn diff_writes(
         }
         let mut slots = BTreeSet::new();
         slots.extend(storage.keys().map(|key| key.to_be_bytes()));
-        if matches!(
-            &account_state,
-            AccountState::StorageCleared | AccountState::NotExisting
-        ) {
+        if change.storage_reset {
             slots.extend(original.storage_slots(&addr));
         }
         for slot in slots {
             let old = original.storage(&addr, &slot);
-            let new = match &account_state {
-                AccountState::StorageCleared => storage
-                    .get(&StorageKey::from(U256::from_be_slice(&slot)))
-                    .map(|value| value.to_be_bytes::<32>())
-                    .unwrap_or([0; 32]),
-                AccountState::NotExisting => [0; 32],
-                _ => storage
-                    .get(&StorageKey::from(U256::from_be_slice(&slot)))
-                    .map(|value| value.to_be_bytes::<32>())
-                    .unwrap_or(old),
-            };
+            let new = storage
+                .get(&U256::from_be_slice(&slot))
+                .map(|value| value.to_be_bytes::<32>())
+                .unwrap_or(if change.storage_reset { [0; 32] } else { old });
             if old != new {
                 writes.push(flat::Write {
                     key: storage_key(&addr, &slot).to_vec(),
@@ -975,19 +859,6 @@ mod tests {
         assert!(output.writes.is_empty());
         assert_eq!(state.entries(), before.entries());
         assert_eq!(state.checksum(), before.checksum());
-    }
-
-    #[test]
-    fn block_db_exposes_only_parent_block_hash() {
-        let parent_hash = B256::from([9; 32]);
-        let state = FlatState::new();
-        let db = BlockDb {
-            state: &state,
-            number: 5,
-            parent_hash,
-        };
-        assert_eq!(db.block_hash_ref(4).expect("hash"), parent_hash);
-        assert_eq!(db.block_hash_ref(3).expect("hash"), B256::ZERO);
     }
 
     #[test]

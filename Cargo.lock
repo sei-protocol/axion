@@ -2956,6 +2956,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-giga-replay"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "serde_json",
+ "seth-blockstm",
+ "seth-conformance",
+ "seth-engine",
+ "seth-executor",
+ "seth-giga",
+ "seth-state-layout",
+]
+
+[[package]]
 name = "seth-lthash"
 version = "0.1.0"
 dependencies = [

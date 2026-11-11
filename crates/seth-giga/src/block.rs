@@ -3,7 +3,7 @@
 
 use alloy_primitives::{hex, keccak256, U256};
 use seth_engine::Engine;
-use seth_executor::{execute_block_with, BlockError, BlockOutput, ChainSpec, FlatState};
+use seth_executor::{execute_block_with, BlockError, BlockOutput, ChainSpec, FlatState, SpecId};
 use seth_state_layout::flat::Write;
 use seth_types::{BlockContext, OrderedBlock};
 
@@ -26,6 +26,22 @@ pub struct Network {
     pub app_chain_id: u64,
     /// The genesis consensus max gas, which every block executes at.
     pub gas_limit: u64,
+}
+
+impl Network {
+    /// giga-testnet-0, whose genesis sets the gas limit.
+    pub fn giga_testnet_0(gas_limit: u64) -> Self {
+        Self {
+            evm: ChainSpec {
+                chain_id: 713_715,
+                spec: SpecId::PRAGUE,
+                min_gas_price: MIN_GAS_PRICE,
+                missing_account_balance: missing_account_balance(),
+            },
+            app_chain_id: 0,
+            gas_limit,
+        }
+    }
 }
 
 /// The hashes a block builds on.
@@ -180,7 +196,6 @@ mod tests {
     use k256::ecdsa::SigningKey;
     use seth_blockstm::BlockStm;
     use seth_engine::{Engine, Sequential};
-    use seth_executor::SpecId;
 
     const GAS_LIMIT: u64 = 30_000_000;
 
@@ -195,19 +210,6 @@ mod tests {
             U256::from_be_slice(&bytes[32..]),
             recid.is_y_odd(),
         )
-    }
-
-    fn network() -> Network {
-        Network {
-            evm: ChainSpec {
-                chain_id: 713_715,
-                spec: SpecId::PRAGUE,
-                min_gas_price: MIN_GAS_PRICE,
-                missing_account_balance: missing_account_balance(),
-            },
-            app_chain_id: 0,
-            gas_limit: GAS_LIMIT,
-        }
     }
 
     fn legacy(nonce: u64, to: TxKind, gas_limit: u64, value: u64, input: &str) -> Vec<u8> {
@@ -304,7 +306,14 @@ mod tests {
                     hash: keccak256(preimage).0,
                     txs,
                 };
-                let out = execute(engine, &mut state, &network(), &tip, block).expect("block");
+                let out = execute(
+                    engine,
+                    &mut state,
+                    &Network::giga_testnet_0(GAS_LIMIT),
+                    &tip,
+                    block,
+                )
+                .expect("block");
                 assert_eq!(
                     hex::encode(out.tip.legacy_hash),
                     legacy,

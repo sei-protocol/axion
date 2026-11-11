@@ -13,6 +13,7 @@ members = [
     "crates/seth-giga",
     "crates/seth-types",
     "crates/seth-conformance",
+    "parity/giga",
     "parity/seth",
 ]
 

@@ -6,9 +6,10 @@
 use std::collections::{btree_map::Entry, BTreeMap};
 use std::{env, fs, process::ExitCode};
 
-use alloy_consensus::{SignableTransaction, TxEip1559, TxEip2930, TxEnvelope, TxLegacy};
+use alloy_consensus::{SignableTransaction, TxEip1559, TxEip2930, TxEip7702, TxEnvelope, TxLegacy};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_eips::eip2930::{AccessList, AccessListItem};
+use alloy_eips::eip7702::{Authorization, SignedAuthorization};
 use alloy_primitives::{keccak256, Address, Signature, TxKind, B256, U256};
 use serde_json::{Map, Value};
 use seth_blockstm::BlockStm;
@@ -450,6 +451,44 @@ fn raw_tx(tx: &Value) -> Result<Vec<u8>> {
                 input,
             };
             TxEnvelope::Eip1559(unsigned.into_signed(Signature::new(r, s, typed_parity()?)))
+        }
+        4 => {
+            let TxKind::Call(to) = to else {
+                return Err("type-4 transaction without a recipient".to_owned());
+            };
+            let authorizations = tx["authorizationList"]
+                .as_array()
+                .ok_or("authorizationList missing")?
+                .iter()
+                .map(|a| {
+                    let authorization = Authorization {
+                        chain_id: quantity(&a["chainId"])?,
+                        address: fixed_hex::<20>(&a["address"], "address")?.into(),
+                        nonce: quantity(&a["nonce"])?.to(),
+                    };
+                    let y_parity = quantity(&a["yParity"])?.to();
+                    let (r, s) = (quantity(&a["r"])?, quantity(&a["s"])?);
+                    Ok(SignedAuthorization::new_unchecked(
+                        authorization,
+                        y_parity,
+                        r,
+                        s,
+                    ))
+                })
+                .collect::<Result<_>>()?;
+            let unsigned = TxEip7702 {
+                chain_id: quantity(&tx["chainId"])?.to(),
+                nonce,
+                gas_limit,
+                max_fee_per_gas: quantity(&tx["maxFeePerGas"])?.to(),
+                max_priority_fee_per_gas: quantity(&tx["maxPriorityFeePerGas"])?.to(),
+                to,
+                value,
+                access_list: access_list()?,
+                authorization_list: authorizations,
+                input,
+            };
+            TxEnvelope::Eip7702(unsigned.into_signed(Signature::new(r, s, typed_parity()?)))
         }
         other => return Err(format!("transaction type {other} is not replayed")),
     };

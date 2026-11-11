@@ -78,10 +78,29 @@ impl Node {
                 .map_err(|e| e.to_string())?,
             engine: BlockStm::default(),
         };
-        let replay = File::open(&path).map_err(|e| e.to_string())?;
-        for line in BufReader::new(replay).lines() {
-            let entry: Value = serde_json::from_str(&line.map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
+        let genesis_hash = hex::encode(node.head.hash);
+        let mut replay = BufReader::new(File::open(&path).map_err(|e| e.to_string())?);
+        let (mut line, mut offset, mut first) = (String::new(), 0, true);
+        loop {
+            line.clear();
+            let read = replay.read_line(&mut line).map_err(|e| e.to_string())?;
+            if read == 0 {
+                break;
+            }
+            if !line.ends_with('\n') {
+                // A crash during an append leaves a torn final record.
+                node.log.set_len(offset).map_err(|e| e.to_string())?;
+                break;
+            }
+            offset += read as u64;
+            let entry: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+            if first {
+                if entry["genesis"].as_str() != Some(&genesis_hash) {
+                    return Err("block log belongs to a different genesis".to_owned());
+                }
+                first = false;
+                continue;
+            }
             let txs = entry["txs"]
                 .as_array()
                 .ok_or("log entry without txs")?
@@ -95,6 +114,11 @@ impl Node {
                 .as_u64()
                 .ok_or("log entry without timestamp")?;
             node.execute(timestamp, txs)?;
+        }
+        if first {
+            writeln!(node.log, "{}", json!({ "genesis": genesis_hash }))
+                .and_then(|()| node.log.sync_data())
+                .map_err(|e| e.to_string())?;
         }
         Ok(node)
     }

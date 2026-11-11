@@ -94,9 +94,19 @@ fn produces_and_replays_blocks() {
     let checksum = node.state().checksum();
     drop(node);
 
+    let log = data.join("blocks.jsonl");
+    let mut torn = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+    std::io::Write::write_all(&mut torn, b"{\"timestamp\":").unwrap();
     let node = Node::open(&genesis, &data).expect("reopen");
     assert_eq!(node.head(), head);
     assert_eq!(node.state().checksum(), checksum);
+    drop(node);
+    assert!(std::fs::read(&log).unwrap().ends_with(b"\n"));
+
+    let mut other = genesis.clone();
+    other["alloc"][0]["balance"] = json!("1");
+    let error = Node::open(&other, &data).err().expect("other genesis");
+    assert!(error.contains("different genesis"), "{error}");
     std::fs::remove_dir_all(&data).expect("cleanup");
 }
 

@@ -14,11 +14,11 @@ use seth_executor::FlatState;
 use seth_giga::apphash::Hash;
 use seth_giga::block::{execute, Block, Network, Tip};
 use seth_p2p::autobahn::AppQc;
-use seth_p2p::follow::{Epochs, Follower, Genesis, RoadBlock};
+use seth_p2p::follow::{Epochs, Follower, Genesis, RoadBlock, EPOCH_LENGTH};
 use seth_p2p::giga::{client_config, stream_app_qcs};
 use seth_p2p::handshake::handshake;
 use seth_p2p::mux::Mux;
-use seth_p2p::verify::{verify_app_qc, Committee, Member};
+use seth_p2p::verify::{verify_app_qc, Committee, Epoch, Member};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{self, error::TryRecvError};
 
@@ -26,9 +26,11 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--fi
                      [--gas-limit GAS] [--sequential]";
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT: Duration = Duration::from_secs(1);
+/// How long a peer may go without finalising a road before trying another.
+const STALL: Duration = Duration::from_secs(60);
 /// Roads whose hashes are kept to check AppQCs that arrive after them.
 const KEEP: u64 = 4096;
-const LOG_EVERY: u64 = 1000;
+const LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 fn invalid(e: impl ToString) -> Error {
     Error::new(ErrorKind::InvalidData, e.to_string())
@@ -40,7 +42,6 @@ struct Peer {
 }
 
 /// The hashes Seth computed for one road, to explain a divergence.
-#[derive(Debug, Clone, Copy)]
 struct Computed {
     app: Hash,
     state: Hash,
@@ -60,10 +61,32 @@ impl From<Error> for Halt {
     }
 }
 
+/// Without EVM governance the validators never change, so every epoch keeps
+/// the genesis committee and its lanes.
+#[derive(Clone)]
+struct Ungoverned(Genesis);
+
+impl Epochs for Ungoverned {
+    fn epoch(&self, road: u64) -> Option<Epoch> {
+        let Genesis {
+            committee,
+            first_road,
+        } = &self.0;
+        let index = road.checked_sub(*first_road)? / EPOCH_LENGTH;
+        let first_road = first_road + index * EPOCH_LENGTH;
+        Some(Epoch {
+            index,
+            first_road,
+            next_road: first_road.checked_add(EPOCH_LENGTH)?,
+            committee: committee.clone(),
+        })
+    }
+}
+
 struct Chain {
     engine: Box<dyn Engine>,
     network: Network,
-    genesis: Genesis,
+    epochs: Ungoverned,
     state: FlatState,
     tip: Tip,
     next: u64,
@@ -110,7 +133,9 @@ impl Chain {
                 receipts: executed.receipt_hash,
             },
         );
-        self.computed.retain(|&r, _| r + KEEP > index);
+        while self.computed.len() as u64 > KEEP {
+            self.computed.pop_first();
+        }
         self.next = index + 1;
         Ok(())
     }
@@ -176,10 +201,10 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
             Box::new(BlockStm::default())
         },
         network: Network::giga_testnet_0(gas_limit),
-        genesis: Genesis {
+        epochs: Ungoverned(Genesis {
             committee,
             first_road,
-        },
+        }),
         state: FlatState::new(),
         tip: Tip::default(),
         next: first_road,
@@ -201,6 +226,9 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
 /// Every genesis validator has weight 1.
 fn load(path: &str) -> Result<(Committee, Vec<Peer>)> {
     let config: Value = serde_json::from_slice(&fs::read(path)?).map_err(invalid)?;
+    if !config["evm_governance"].is_null() {
+        return Err(invalid("EVM governance is not supported"));
+    }
     let validators = config["validators"]
         .as_array()
         .ok_or_else(|| invalid("no validators"))?;
@@ -261,7 +289,7 @@ async fn follow(chain: &mut Chain, peer: &Peer, seed: &[u8; 32]) -> Halt {
         Err(e) => return e.into(),
     };
     let (tx, mut rx) = mpsc::channel::<Result<(u64, Hash)>>(1);
-    let genesis = chain.genesis.clone();
+    let epochs = chain.epochs.clone();
     let from = chain.next;
     let app_qcs = tokio::spawn({
         let mux = mux.clone();
@@ -272,7 +300,7 @@ async fn follow(chain: &mut Chain, peer: &Peer, seed: &[u8; 32]) -> Halt {
                     let qc = qcs.recv_msg::<AppQc>().await?;
                     let road = qc.vote.as_ref().and_then(|v| v.road_index);
                     let road = road.ok_or_else(|| invalid("AppQC without road index"))?;
-                    let epoch = genesis
+                    let epoch = epochs
                         .epoch(road)
                         .ok_or_else(|| invalid(format!("no committee for road {road}")))?;
                     let vote = verify_app_qc(&qc, &epoch).map_err(invalid)?;
@@ -289,11 +317,14 @@ async fn follow(chain: &mut Chain, peer: &Peer, seed: &[u8; 32]) -> Halt {
         }
     });
     let halt: std::result::Result<std::convert::Infallible, Halt> = async {
-        let mut follower = Follower::new(mux, chain.genesis.clone(), chain.next).await?;
+        let mut follower = Follower::new(mux, chain.epochs.clone(), chain.next).await?;
         let mut pending = None;
-        let started = (Instant::now(), chain.next);
+        let (mut logged, mut logged_road) = (Instant::now(), chain.next);
         loop {
-            chain.apply(follower.next().await?)?;
+            let road = tokio::time::timeout(STALL, follower.next())
+                .await
+                .map_err(|_| Error::new(ErrorKind::TimedOut, "no road for a minute"))??;
+            chain.apply(road)?;
             loop {
                 let (road, hash) = match pending {
                     Some(qc) => qc,
@@ -312,13 +343,17 @@ async fn follow(chain: &mut Chain, peer: &Peer, seed: &[u8; 32]) -> Halt {
                 pending = None;
                 chain.check(road, hash)?;
             }
-            if chain.next.is_multiple_of(LOG_EVERY) {
-                let rate = (chain.next - started.1) as f64 / started.0.elapsed().as_secs_f64();
+            if chain.next - chain.checked > KEEP {
+                return Err(invalid(format!("no AppQC since road {}", chain.checked)).into());
+            }
+            if logged.elapsed() >= LOG_INTERVAL {
+                let rate = (chain.next - logged_road) as f64 / logged.elapsed().as_secs_f64();
                 println!(
                     "road {}: app hash matches the committee up to road {} ({rate:.0} roads/s)",
                     chain.next - 1,
                     chain.checked
                 );
+                (logged, logged_road) = (Instant::now(), chain.next);
             }
         }
     }
@@ -327,5 +362,43 @@ async fn follow(chain: &mut Chain, peer: &Peer, seed: &[u8; 32]) -> Halt {
     match halt {
         Ok(never) => match never {},
         Err(h) => h,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_epoch_keeps_the_genesis_committee() {
+        let member = Member {
+            key: [1; 32],
+            joined: 0,
+            weight: 1,
+        };
+        let epochs = Ungoverned(Genesis {
+            committee: Committee::new(vec![member]).unwrap(),
+            first_road: 5,
+        });
+        assert!(epochs.epoch(4).is_none());
+        let e = epochs.epoch(5 + 3 * EPOCH_LENGTH + 7).unwrap();
+        assert_eq!(
+            (e.index, e.first_road, e.next_road),
+            (3, 5 + 3 * EPOCH_LENGTH, 5 + 4 * EPOCH_LENGTH)
+        );
+        assert_eq!(e.committee.members()[0].key, [1; 32]);
+        assert!(epochs.epoch(u64::MAX).is_none());
+    }
+
+    #[test]
+    fn keys_need_their_prefix() {
+        let k = Value::from(format!("node:ed25519:public:{}", "ab".repeat(32)));
+        assert_eq!(key(&k, "node:ed25519:public:").unwrap(), [0xab; 32]);
+        assert!(key(&k, "validator:ed25519:public:").is_err());
+        assert!(key(
+            &Value::from("node:ed25519:public:ab"),
+            "node:ed25519:public:"
+        )
+        .is_err());
     }
 }

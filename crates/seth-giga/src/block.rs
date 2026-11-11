@@ -139,6 +139,7 @@ pub fn execute(
         previous: tip.app_hash,
     }
     .hash();
+    output.prior = prior;
     Ok(Executed {
         output,
         state_hash,

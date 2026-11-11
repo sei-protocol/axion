@@ -2,9 +2,9 @@
 //! validator, executes it in the compatibility mode and checks the app hashes
 //! the committee signs in AppQCs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Error, ErrorKind, Read, Result, Write};
+use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -22,10 +22,12 @@ use seth_p2p::giga::{client_config, stream_app_qcs};
 use seth_p2p::handshake::handshake;
 use seth_p2p::mux::Mux;
 use seth_p2p::verify::{verify_app_qc, Committee, Epoch, Member};
-use seth_state_layout::flat::{Database, Entries};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::JoinHandle;
+
+mod store;
+use store::Store;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--first-road N] \
                      [--gas-limit GAS] [--data DIR] [--sequential]";
@@ -38,7 +40,6 @@ const KEEP: u64 = 4096;
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// Checked roads between saves of the state to `--data`.
 const SAVE_EVERY: u64 = 1000;
-const MAGIC: &[u8; 16] = b"seth-follow-v2\0\0";
 
 fn invalid(e: impl ToString) -> Error {
     Error::new(ErrorKind::InvalidData, e.to_string())
@@ -102,7 +103,9 @@ struct Chain {
     next: u64,
     computed: BTreeMap<u64, Computed>,
     checked: u64,
-    data: Option<PathBuf>,
+    store: Option<Store>,
+    /// Physical keys written since the last save.
+    dirty: BTreeSet<Vec<u8>>,
     saved: u64,
 }
 
@@ -136,6 +139,10 @@ impl Chain {
         )
         .map_err(|e| Halt::Fatal(format!("road {index} does not execute: {e:?}")))?;
         self.tip = executed.tip;
+        if self.store.is_some() {
+            let written = executed.output.prior.into_iter().map(|(key, _)| key);
+            self.dirty.extend(written);
+        }
         self.computed.insert(
             index,
             Computed {
@@ -176,54 +183,18 @@ impl Chain {
             )));
         }
         self.checked = road;
-        if let Some(dir) = &self.data {
+        if let Some(store) = &self.store {
             if self.next > self.saved + SAVE_EVERY {
-                self.save(dir)
-                    .map_err(|e| Halt::Fatal(format!("{}: {e}", dir.display())))?;
+                let unchecked = self.computed.range(self.checked + 1..);
+                let at = (self.next, self.checked, &self.tip);
+                store
+                    .save(at, unchecked, self.state.entries(), &self.dirty)
+                    .map_err(|e| Halt::Fatal(format!("saving the state: {e}")))?;
+                self.dirty.clear();
                 self.saved = self.next - 1;
             }
         }
         Ok(())
-    }
-
-    /// Replaces `dir/state` with the state after the last executed road and
-    /// the hashes of the executed roads no AppQC has checked yet.
-    fn save(&self, dir: &Path) -> Result<()> {
-        let tmp = dir.join("state.tmp");
-        let mut w = BufWriter::new(File::create(&tmp)?);
-        w.write_all(MAGIC)?;
-        w.write_all(&self.next.to_be_bytes())?;
-        w.write_all(&self.checked.to_be_bytes())?;
-        for hash in [self.tip.app_hash, self.tip.legacy_hash, self.tip.block_hash] {
-            w.write_all(&hash)?;
-        }
-        let unchecked = self.computed.range(self.checked + 1..);
-        w.write_all(&(unchecked.clone().count() as u64).to_be_bytes())?;
-        for (road, c) in unchecked {
-            w.write_all(&road.to_be_bytes())?;
-            for hash in [c.app, c.state, c.bud, c.receipts] {
-                w.write_all(&hash)?;
-            }
-        }
-        let entries = self.state.entries();
-        w.write_all(&(entries.len() as u64).to_be_bytes())?;
-        for (key, (database, value)) in entries {
-            let database = match database {
-                Database::Account => 0,
-                Database::Code => 1,
-                Database::Storage => 2,
-                Database::Misc => 3,
-            };
-            w.write_all(&[database])?;
-            for bytes in [key, value] {
-                let len = u32::try_from(bytes.len()).map_err(invalid)?;
-                w.write_all(&len.to_be_bytes())?;
-                w.write_all(bytes)?;
-            }
-        }
-        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        fs::rename(&tmp, dir.join("state"))?;
-        File::open(dir)?.sync_all()
     }
 }
 
@@ -282,20 +253,22 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         next: first_road,
         computed: BTreeMap::new(),
         checked: first_road - 1,
-        data: None,
+        store: None,
+        dirty: BTreeSet::new(),
         saved: first_road - 1,
     };
-    if let Some(dir) = data {
-        let at = |e: Error| format!("{}: {e}", dir.display());
-        fs::create_dir_all(&dir).map_err(at)?;
-        if let Some((next, checked, tip, computed, state)) = restore(&dir).map_err(at)? {
+    if let Some(dir) = &data {
+        let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
+        fs::create_dir_all(dir).map_err(|e| at(&e))?;
+        let store = Store::open(dir).map_err(|e| at(&e))?;
+        if let Some((next, checked, tip, computed, state)) = store.load().map_err(|e| at(&e))? {
             println!("resuming at road {next}, checked up to road {checked}");
             (chain.next, chain.checked, chain.tip) = (next, checked, tip);
             (chain.computed, chain.state, chain.saved) = (computed, state, next - 1);
         }
-        chain.data = Some(dir);
+        chain.store = Some(store);
     }
-    let seed = seed(chain.data.as_deref()).map_err(|e| format!("node key: {e}"))?;
+    let seed = seed(data.as_deref()).map_err(|e| format!("node key: {e}"))?;
     for peer in peers.iter().cycle() {
         match follow(&mut chain, peer, &seed).await {
             Halt::Fatal(why) => return Err(why),
@@ -343,83 +316,6 @@ fn key(v: &Value, prefix: &str) -> Result<[u8; 32]> {
     let mut key = [0; 32];
     hex::decode_to_slice(hex, &mut key).map_err(invalid)?;
     Ok(key)
-}
-
-/// The state saved by `Chain::save`, if any.
-/// A saved follower: the next road, the last checked road, the tip, the
-/// unchecked roads' hashes and the state.
-type Saved = (u64, u64, Tip, BTreeMap<u64, Computed>, FlatState);
-
-fn restore(dir: &Path) -> Result<Option<Saved>> {
-    let file = match File::open(dir.join("state")) {
-        Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut r = BufReader::new(file);
-    if read_array::<16>(&mut r)? != *MAGIC {
-        return Err(invalid("not a seth-follow state file"));
-    }
-    let next = u64::from_be_bytes(read_array(&mut r)?);
-    let checked = u64::from_be_bytes(read_array(&mut r)?);
-    if checked >= next {
-        return Err(invalid(format!(
-            "checked road {checked} not below road {next}"
-        )));
-    }
-    let tip = Tip {
-        app_hash: read_array(&mut r)?,
-        legacy_hash: read_array(&mut r)?,
-        block_hash: read_array(&mut r)?,
-    };
-    let mut computed = BTreeMap::new();
-    for _ in 0..u64::from_be_bytes(read_array(&mut r)?).min(KEEP + 1) {
-        let road = u64::from_be_bytes(read_array(&mut r)?);
-        if road <= checked || road >= next {
-            return Err(invalid(format!("unchecked road {road} out of range")));
-        }
-        let c = Computed {
-            app: read_array(&mut r)?,
-            state: read_array(&mut r)?,
-            bud: read_array(&mut r)?,
-            receipts: read_array(&mut r)?,
-        };
-        computed.insert(road, c);
-    }
-    let mut entries = Entries::new();
-    for _ in 0..u64::from_be_bytes(read_array(&mut r)?) {
-        let database = match read_array::<1>(&mut r)? {
-            [0] => Database::Account,
-            [1] => Database::Code,
-            [2] => Database::Storage,
-            [3] => Database::Misc,
-            _ => return Err(invalid("unknown database")),
-        };
-        let key = read_bytes(&mut r)?;
-        entries.insert(key, (database, read_bytes(&mut r)?));
-    }
-    if r.read(&mut [0])? != 0 {
-        return Err(invalid("trailing bytes"));
-    }
-    let state = FlatState::from_entries(entries);
-    Ok(Some((next, checked, tip, computed, state)))
-}
-
-fn read_array<const N: usize>(r: &mut impl Read) -> Result<[u8; N]> {
-    let mut a = [0; N];
-    r.read_exact(&mut a)?;
-    Ok(a)
-}
-
-/// Reads a length-prefixed byte string, growing the buffer only as bytes arrive.
-fn read_bytes(r: &mut impl Read) -> Result<Vec<u8>> {
-    let len = u32::from_be_bytes(read_array(r)?).into();
-    let mut bytes = Vec::new();
-    r.take(len).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != len {
-        return Err(ErrorKind::UnexpectedEof.into());
-    }
-    Ok(bytes)
 }
 
 /// The node key seed, kept in `dir/node_key` so the follower keeps its
@@ -567,6 +463,7 @@ async fn follow(chain: &mut Chain, peer: &Peer, seed: &[u8; 32]) -> Halt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use seth_state_layout::flat::{Database, Entries};
 
     #[test]
     fn every_epoch_keeps_the_genesis_committee() {
@@ -623,7 +520,8 @@ mod tests {
                 })
                 .collect(),
             checked: 6,
-            data: None,
+            store: None,
+            dirty: BTreeSet::new(),
             saved: 0,
         }
     }
@@ -693,17 +591,26 @@ mod tests {
     }
 
     #[test]
-    fn saved_state_restores_exactly() {
+    fn saves_only_changed_rows_and_restores_exactly() {
         let dir = env::temp_dir().join(format!("seth-follow-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let entries = Entries::from([
+        let store = Store::open(&dir).unwrap();
+        assert!(store.load().unwrap().is_none());
+        let save = |chain: &Chain, dirty: &[&[u8]]| {
+            let dirty = dirty.iter().map(|k| k.to_vec()).collect();
+            let at = (chain.next, chain.checked, &chain.tip);
+            let unchecked = chain.computed.range(chain.checked + 1..);
+            store
+                .save(at, unchecked, chain.state.entries(), &dirty)
+                .unwrap();
+            store.load().unwrap().unwrap()
+        };
+        let mut chain = chain();
+        chain.state = FlatState::from_entries(Entries::from([
             (vec![1, 2], (Database::Account, vec![3; 40])),
             (vec![4], (Database::Misc, vec![])),
-        ]);
-        let mut chain = chain();
-        chain.state = FlatState::from_entries(entries.clone());
-        chain.save(&dir).unwrap();
-        let (next, checked, tip, computed, state) = restore(&dir).unwrap().unwrap();
+        ]));
+        let (next, checked, tip, computed, state) = save(&chain, &[&[1, 2], &[4]]);
         assert_eq!((next, checked), (9, 6));
         assert_eq!(
             computed.iter().collect::<Vec<_>>(),
@@ -713,18 +620,18 @@ mod tests {
             (tip.app_hash, tip.legacy_hash, tip.block_hash),
             ([5; 32], [6; 32], [7; 32])
         );
-        assert_eq!(state.entries(), &entries);
+        assert_eq!(state.entries(), chain.state.entries());
         assert_eq!(state.checksum(), chain.state.checksum());
 
-        let file = dir.join("state");
-        let len = fs::metadata(&file).unwrap().len();
-        File::options()
-            .write(true)
-            .open(&file)
-            .unwrap()
-            .set_len(len - 1)
-            .unwrap();
-        assert!(restore(&dir).is_err());
+        let rows = Entries::from([
+            (vec![1, 2], (Database::Account, vec![3; 40])),
+            (vec![5], (Database::Storage, vec![6])),
+        ]);
+        chain.state = FlatState::from_entries(rows.clone());
+        chain.checked = 8;
+        let (_, checked, _, computed, state) = save(&chain, &[&[4], &[5]]);
+        assert_eq!((checked, computed.len()), (8, 0));
+        assert_eq!(state.entries(), &rows);
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -125,34 +125,42 @@ impl FlatState {
             return Err(err);
         }
         let entries = &self.entries;
-        let hash = |mut delta: LtHash,
-                    (key, old): &(Vec<u8>, Option<(flat::Database, Vec<u8>)>)| {
-            let old = old.as_ref().map(|(_, value)| value.as_slice());
-            let new = entries.get(key).map(|(_, value)| value.as_slice());
-            if old != new {
-                delta.update(key, old, new);
-            }
-            delta
-        };
+        let add_delta =
+            |mut delta: LtHash, (key, old): &(Vec<u8>, Option<(flat::Database, Vec<u8>)>)| {
+                let old = old.as_ref().map(|(_, value)| value.as_slice());
+                let new = entries.get(key).map(|(_, value)| value.as_slice());
+                if old != new {
+                    delta.update(key, old, new);
+                }
+                delta
+            };
         let delta = if before.len() < PARALLEL_WRITES {
-            before.iter().fold(LtHash::new(), hash)
+            before.iter().fold(LtHash::new(), add_delta)
         } else {
             before
                 .par_iter()
-                .fold(LtHash::new, hash)
+                .fold(LtHash::new, add_delta)
                 .reduce(LtHash::new, |mut left, right| {
                     left.merge(&right);
                     left
                 })
         };
         self.lattice.merge(&delta);
-        for (key, _) in &before {
-            if let Some((hash, code)) = self
-                .entries
-                .get(key)
-                .and_then(|(_, value)| code_entry(key, value))
-            {
-                self.code_by_hash.entry(hash).or_insert(code);
+        let code_replaced = before.iter().any(|(key, old)| {
+            key.starts_with(b"evm/\x07")
+                && matches!(old, Some((_, value)) if self.entries.get(key).map(|(_, new)| new) != Some(value))
+        });
+        if code_replaced {
+            self.code_by_hash = code_index(&self.entries);
+        } else {
+            for (key, _) in &before {
+                if let Some((hash, code)) = self
+                    .entries
+                    .get(key)
+                    .and_then(|(_, value)| code_entry(key, value))
+                {
+                    self.code_by_hash.entry(hash).or_insert(code);
+                }
             }
         }
         Ok(())

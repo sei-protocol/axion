@@ -3,6 +3,7 @@
 //! and the typed Giga RPCs on top of it.
 
 pub mod ed25519;
+pub mod giga;
 pub mod handshake;
 pub mod mux;
 pub mod secret;

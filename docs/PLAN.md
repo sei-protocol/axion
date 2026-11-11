@@ -9,7 +9,8 @@ Seth implements the Giga protocol of `sei-protocol/specs`: Autobahn consensus, c
 | `seth-crypto` | Keccak-256, SHA-256, address derivation | chapter 01 |
 | `seth-evm-tx` | EIP-2718 decoding and sender recovery | chapter 03 §3.1 |
 | `seth-ordering` | canonical ordering of one ordering batch | chapter 03 §3.2 |
-| `seth-executor` | revm execution of one ordered block over FlatKV | chapter 03 §3.3 to §3.8 |
+| `seth-engine` | the engine interface and the sequential reference engine | chapter 03 §3.4 to §3.6 |
+| `seth-executor` | block validity, receipts and the FlatKV apply around an engine | chapter 03 §3.3 to §3.8 |
 | `seth-state-layout` | FlatKV keys | chapter 02 §2.5.2 |
 | `seth-lthash` | lattice accumulator and state hash | chapter 02 §2.5.1 |
 | `seth-types` | `BlockContext`, `OrderedBlock`, `BlockSource` | chapter 03 §3.9 |

@@ -1,0 +1,297 @@
+//! The boundary between Seth and an EVM execution engine.
+//!
+//! An [`Engine`] runs the ordered, sender-recovered transactions of one block
+//! against a read-only [`PreState`] and returns each transaction's
+//! [`Outcome`] and the merged [`AccountChange`]s. Decoding, block validity,
+//! receipts, the FlatKV apply and the lattice hash stay outside, so engines
+//! are interchangeable as long as they reproduce [`Sequential`].
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::fmt;
+
+use alloy_primitives::{Address, Bytes, TxKind, B256, U256};
+use revm::{
+    context::{
+        result::{EVMError, ExecutionResult},
+        BlockEnv, CfgEnv, Context, JournalTr, TxEnv,
+    },
+    context_interface::block::BlobExcessGasAndPrice,
+    database::{AccountState, CacheDB},
+    primitives::{StorageKey, StorageValue},
+    state::{AccountInfo, Bytecode},
+    Database, DatabaseRef, ExecuteCommitEvm, ExecuteEvm, MainBuilder, MainContext,
+};
+use seth_evm_tx::DecodedTx;
+
+pub use revm::primitives::hardfork::SpecId;
+
+/// The block an engine executes in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Env {
+    pub chain_id: u64,
+    pub spec: SpecId,
+    pub number: u64,
+    pub timestamp: u64,
+    pub gas_limit: u64,
+    pub coinbase: Address,
+    pub base_fee: u64,
+    pub prevrandao: B256,
+    pub parent_hash: B256,
+}
+
+impl Env {
+    /// `BLOCKHASH`: only the parent block is visible.
+    pub fn block_hash(&self, number: u64) -> B256 {
+        if number + 1 == self.number {
+            self.parent_hash
+        } else {
+            B256::ZERO
+        }
+    }
+
+    pub fn cfg(&self) -> CfgEnv {
+        let mut cfg = CfgEnv::new_with_spec(self.spec);
+        cfg.chain_id = self.chain_id;
+        cfg.tx_chain_id_check = false;
+        cfg
+    }
+
+    pub fn block(&self) -> BlockEnv {
+        BlockEnv {
+            number: U256::from(self.number),
+            timestamp: U256::from(self.timestamp),
+            gas_limit: self.gas_limit,
+            beneficiary: self.coinbase,
+            basefee: self.base_fee,
+            difficulty: U256::ZERO,
+            prevrandao: Some(self.prevrandao),
+            blob_excess_gas_and_price: Some(BlobExcessGasAndPrice {
+                excess_blob_gas: 0,
+                blob_gasprice: 0,
+            }),
+            slot_num: 0,
+        }
+    }
+
+    /// The whole fee of a transaction, credited to `COINBASE`.
+    pub fn fee(&self, tx: &DecodedTx, gas_used: u64) -> U256 {
+        U256::from(effective_gas_price(tx, self.base_fee)) * U256::from(gas_used)
+    }
+}
+
+/// The state before the block. Absent accounts are `None`.
+pub trait PreState: Sync {
+    fn account(&self, address: Address) -> Option<AccountInfo>;
+    fn storage(&self, address: Address, slot: U256) -> U256;
+    fn code_by_hash(&self, hash: B256) -> Bytecode;
+}
+
+/// What happened to one transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// It cannot be applied: it does not fit the remaining block gas, or its
+    /// nonce or balance is wrong. It uses no gas and changes no state.
+    Rejected,
+    Executed(ExecutionResult),
+}
+
+/// The state of one account after the block.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountChange {
+    /// `None` when the account is absent after the block.
+    pub info: Option<AccountInfo>,
+    /// Storage the account had before the block is gone; only `storage` remains.
+    pub storage_reset: bool,
+    /// Every slot the block may have changed, with its value after the block.
+    pub storage: BTreeMap<U256, U256>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineOutput {
+    pub outcomes: Vec<Outcome>,
+    pub changes: BTreeMap<Address, AccountChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineError(pub String);
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+/// Executes the transactions of one block in order. Every engine MUST return
+/// exactly what [`Sequential`] returns.
+pub trait Engine: Sync {
+    fn execute(
+        &self,
+        env: &Env,
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+    ) -> Result<EngineOutput, EngineError>;
+}
+
+/// Geth's effective gas price: `min(fee_cap, base_fee + tip)`, or the gas price of a legacy tx.
+pub fn effective_gas_price(tx: &DecodedTx, base_fee: u64) -> u128 {
+    let fee_cap = tx.max_fee_per_gas();
+    match tx.max_priority_fee_per_gas() {
+        Some(tip) => u128::from(base_fee).saturating_add(tip).min(fee_cap),
+        None => fee_cap,
+    }
+}
+
+pub fn tx_env(tx: &DecodedTx) -> TxEnv {
+    let mut env = TxEnv {
+        tx_type: tx.tx_type(),
+        caller: Address::from(tx.sender),
+        gas_limit: tx.gas_limit(),
+        gas_price: tx.max_fee_per_gas(),
+        kind: tx
+            .to()
+            .map(Address::from)
+            .map(TxKind::Call)
+            .unwrap_or(TxKind::Create),
+        value: tx.value(),
+        data: Bytes::copy_from_slice(tx.input()),
+        nonce: tx.nonce(),
+        chain_id: tx.chain_id(),
+        access_list: tx.access_list().cloned().unwrap_or_default(),
+        gas_priority_fee: tx.max_priority_fee_per_gas(),
+        blob_hashes: Vec::new(),
+        max_fee_per_blob_gas: 0,
+        authorization_list: Vec::new(),
+    };
+    if let Some(auth) = tx.authorization_list() {
+        env.set_signed_authorization(auth.to_vec());
+    }
+    env
+}
+
+/// The reference engine: one transaction after another on one thread.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Sequential;
+
+impl Engine for Sequential {
+    fn execute(
+        &self,
+        env: &Env,
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+    ) -> Result<EngineOutput, EngineError> {
+        let mut evm = Context::mainnet()
+            .with_db(CacheDB::new(StateDb { state, env }))
+            .with_cfg(env.cfg())
+            .with_block(env.block())
+            .build_mainnet();
+        let mut remaining = env.gas_limit;
+        let mut outcomes = Vec::with_capacity(txs.len());
+        for tx in txs {
+            if tx.gas_limit() > remaining {
+                outcomes.push(Outcome::Rejected);
+                continue;
+            }
+            let outcome = match evm.transact(tx_env(tx)) {
+                Ok(outcome) => outcome,
+                Err(EVMError::Transaction(_)) => {
+                    outcomes.push(Outcome::Rejected);
+                    continue;
+                }
+                Err(other) => return Err(EngineError(format!("{other:?}"))),
+            };
+            let gas_used = outcome.result.tx_gas_used();
+            remaining = remaining.saturating_sub(gas_used);
+            evm.commit(outcome.state);
+            // revm pays the coinbase the tip; Giga also credits it the base fee.
+            let base_fee_reward = U256::from(env.base_fee) * U256::from(gas_used);
+            if !base_fee_reward.is_zero() {
+                let db = evm.ctx.journaled_state.db_mut();
+                let mut info = db
+                    .basic(env.coinbase)
+                    .map_err(|error| EngineError(format!("{error:?}")))?
+                    .unwrap_or_default();
+                info.balance += base_fee_reward;
+                db.insert_account_info(env.coinbase, info);
+            }
+            outcomes.push(Outcome::Executed(outcome.result));
+        }
+        let cache = &evm.ctx.journaled_state.db().cache;
+        let changes = cache
+            .accounts
+            .iter()
+            .map(|(address, account)| {
+                let info = account.info().map(|mut info| {
+                    if info.code.is_none() {
+                        info.code = cache.contracts.get(&info.code_hash).cloned();
+                    }
+                    info
+                });
+                let change = AccountChange {
+                    info,
+                    storage_reset: matches!(
+                        account.account_state,
+                        AccountState::StorageCleared | AccountState::NotExisting
+                    ),
+                    storage: account.storage.iter().map(|(k, v)| (*k, *v)).collect(),
+                };
+                (*address, change)
+            })
+            .collect();
+        Ok(EngineOutput { outcomes, changes })
+    }
+}
+
+struct StateDb<'a> {
+    state: &'a dyn PreState,
+    env: &'a Env,
+}
+
+impl DatabaseRef for StateDb<'_> {
+    type Error = Infallible;
+
+    fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+        Ok(self.state.account(address))
+    }
+
+    fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+        Ok(self.state.code_by_hash(code_hash))
+    }
+
+    fn storage_ref(
+        &self,
+        address: Address,
+        index: StorageKey,
+    ) -> Result<StorageValue, Self::Error> {
+        Ok(self.state.storage(address, index))
+    }
+
+    fn block_hash_ref(&self, number: u64) -> Result<B256, Self::Error> {
+        Ok(self.env.block_hash(number))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_parent_block_hash_is_visible() {
+        let env = Env {
+            chain_id: 1,
+            spec: SpecId::PRAGUE,
+            number: 5,
+            timestamp: 0,
+            gas_limit: 1,
+            coinbase: Address::ZERO,
+            base_fee: 0,
+            prevrandao: B256::ZERO,
+            parent_hash: B256::from([9; 32]),
+        };
+        assert_eq!(env.block_hash(4), B256::from([9; 32]));
+        assert_eq!(env.block_hash(3), B256::ZERO);
+        assert_eq!(env.block_hash(5), B256::ZERO);
+    }
+}

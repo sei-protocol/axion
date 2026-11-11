@@ -1,0 +1,13 @@
+[package]
+name = "seth-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alloy-primitives.workspace = true
+revm.workspace = true
+seth-evm-tx = { path = "../seth-evm-tx" }
+
+[lints]
+workspace = true

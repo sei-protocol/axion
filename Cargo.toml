@@ -6,6 +6,7 @@ members = [
     "crates/seth-lthash",
     "crates/seth-ordering",
     "crates/seth-state-layout",
+    "crates/seth-engine",
     "crates/seth-executor",
     "crates/seth-types",
     "crates/seth-conformance",

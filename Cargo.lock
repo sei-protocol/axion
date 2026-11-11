@@ -2750,6 +2750,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-engine"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "revm",
+ "seth-evm-tx",
+]
+
+[[package]]
 name = "seth-evm-tx"
 version = "0.1.0"
 dependencies = [
@@ -2770,6 +2779,7 @@ dependencies = [
  "k256",
  "rayon",
  "revm",
+ "seth-engine",
  "seth-evm-tx",
  "seth-lthash",
  "seth-state-layout",

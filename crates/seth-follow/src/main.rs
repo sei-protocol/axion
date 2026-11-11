@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use std::{env, fs, process::ExitCode};
 
@@ -22,15 +23,18 @@ use seth_p2p::giga::{client_config, stream_app_qcs};
 use seth_p2p::handshake::handshake;
 use seth_p2p::mux::Mux;
 use seth_p2p::verify::{verify_app_qc, Committee, Epoch, Member};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::JoinHandle;
 
+mod metrics;
 mod store;
+use metrics::{Metrics, METRICS};
 use store::Store;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--first-road N] \
-                     [--gas-limit GAS] [--data DIR] [--sequential]";
+                     [--gas-limit GAS] [--data DIR] [--metrics host:port] \
+                     [--sequential]";
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT: Duration = Duration::from_secs(1);
 /// How long a peer may go without finalising a road before trying another.
@@ -130,6 +134,7 @@ impl Chain {
             hash: road.road.hash,
             txs,
         };
+        let started = Instant::now();
         let executed = execute(
             &*self.engine,
             &mut self.state,
@@ -138,6 +143,8 @@ impl Chain {
             block,
         )
         .map_err(|e| Halt::Fatal(format!("road {index} does not execute: {e:?}")))?;
+        Metrics::add_nanos(&METRICS.execute_nanos, started.elapsed());
+        METRICS.roads.fetch_add(1, Relaxed);
         self.tip = executed.tip;
         if self.store.is_some() {
             let written = executed.output.prior.into_iter().map(|(key, _)| key);
@@ -156,6 +163,7 @@ impl Chain {
             self.computed.pop_first();
         }
         self.next = index + 1;
+        METRICS.next_road.store(self.next, Relaxed);
         Ok(())
     }
 
@@ -183,13 +191,17 @@ impl Chain {
             )));
         }
         self.checked = road;
+        METRICS.checked_road.store(road, Relaxed);
         if let Some(store) = &self.store {
             if self.next > self.saved + SAVE_EVERY {
+                let started = Instant::now();
                 let unchecked = self.computed.range(self.checked + 1..);
                 let at = (self.next, self.checked, &self.tip);
                 store
                     .save(at, unchecked, self.state.entries(), &self.dirty)
                     .map_err(|e| Halt::Fatal(format!("saving the state: {e}")))?;
+                Metrics::add_nanos(&METRICS.save_nanos, started.elapsed());
+                METRICS.saves.fetch_add(1, Relaxed);
                 self.dirty.clear();
                 self.saved = self.next - 1;
             }
@@ -212,8 +224,8 @@ async fn main() -> ExitCode {
 async fn run() -> std::result::Result<std::convert::Infallible, String> {
     let mut args = env::args().skip(1);
     let config = args.next().ok_or(USAGE)?;
-    let (mut peer, mut first_road, mut gas_limit, mut data, mut sequential) =
-        (None, 1, 30_000_000_000, None, false);
+    let (mut peer, mut first_road, mut gas_limit, mut data, mut metrics, mut sequential) =
+        (None, 1, 30_000_000_000, None, None, false);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(USAGE);
         match arg.as_str() {
@@ -226,6 +238,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
             }
             "--gas-limit" => gas_limit = value()?.parse().map_err(|_| USAGE)?,
             "--data" => data = Some(PathBuf::from(value()?)),
+            "--metrics" => metrics = Some(value()?),
             "--sequential" => sequential = true,
             _ => return Err(USAGE.into()),
         }
@@ -269,10 +282,20 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         chain.store = Some(store);
     }
     let seed = seed(data.as_deref()).map_err(|e| format!("node key: {e}"))?;
+    METRICS.next_road.store(chain.next, Relaxed);
+    METRICS.checked_road.store(chain.checked, Relaxed);
+    if let Some(addr) = metrics {
+        let listener = TcpListener::bind(&addr).await;
+        let listener = listener.map_err(|e| format!("metrics on {addr}: {e}"))?;
+        tokio::spawn(metrics::serve(listener));
+    }
     for peer in peers.iter().cycle() {
         match follow(&mut chain, peer, &seed).await {
             Halt::Fatal(why) => return Err(why),
-            Halt::Peer(e) => eprintln!("{}: {e}; trying the next validator", peer.address),
+            Halt::Peer(e) => {
+                METRICS.peer_switches.fetch_add(1, Relaxed);
+                eprintln!("{}: {e}; trying the next validator", peer.address)
+            }
         }
         tokio::time::sleep(RECONNECT).await;
     }

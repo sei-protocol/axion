@@ -16,3 +16,15 @@ cat > genesis.json <<'JSON'
 JSON
 cargo run --release -p seth-node -- --genesis genesis.json --data seth-data --block-time 500
 ```
+
+## Following a Giga network
+
+`seth-follow` syncs a Giga network from a committee validator, executes every road in the giga-testnet-0 compatibility mode and stops at the first app hash that differs from the one the committee signed. It needs the network's `autobahn.json`, and with `--data` it keeps its node key and state across restarts.
+
+```sh
+docker build -t seth-follow .
+docker run -v "$PWD/autobahn.json:/etc/seth/autobahn.json:ro" -v seth-follow:/data \
+  -p 9464:9464 seth-follow /etc/seth/autobahn.json --data /data --metrics 0.0.0.0:9464
+```
+
+`--metrics` serves Prometheus metrics: the next and last checked road, execution and save time, and peer switches.

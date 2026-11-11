@@ -1,0 +1,101 @@
+//! A devnet produces blocks in SIP-6 order and recovers them on restart.
+
+use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+use alloy_eips::eip2718::Encodable2718;
+use alloy_primitives::{keccak256, Signature, TxKind, U256};
+use k256::ecdsa::SigningKey;
+use serde_json::json;
+use seth_node::Node;
+
+const CHAIN_ID: u64 = 713_714;
+
+fn address(key: &SigningKey) -> [u8; 20] {
+    let point = key.verifying_key().to_encoded_point(false);
+    keccak256(&point.as_bytes()[1..])[12..]
+        .try_into()
+        .expect("address")
+}
+
+fn transfer(key: &SigningKey, nonce: u64, tip: u128, to: [u8; 20]) -> Vec<u8> {
+    let tx = TxEip1559 {
+        chain_id: CHAIN_ID,
+        nonce,
+        gas_limit: 21_000,
+        max_fee_per_gas: tip,
+        max_priority_fee_per_gas: tip,
+        to: TxKind::Call(to.into()),
+        value: U256::from(1_000),
+        ..Default::default()
+    };
+    let (sig, recid) = key
+        .sign_prehash_recoverable(tx.signature_hash().as_slice())
+        .expect("signature");
+    let signature = Signature::new(
+        U256::from_be_slice(&sig.to_bytes()[..32]),
+        U256::from_be_slice(&sig.to_bytes()[32..]),
+        recid.is_y_odd(),
+    );
+    let mut raw = Vec::new();
+    TxEnvelope::Eip1559(tx.into_signed(signature)).encode_2718(&mut raw);
+    raw
+}
+
+#[test]
+fn produces_and_replays_blocks() {
+    let alice = SigningKey::from_slice(&[1; 32]).expect("key");
+    let bob = SigningKey::from_slice(&[2; 32]).expect("key");
+    let carol = [0xcc; 20];
+    let genesis = json!({
+        "chain_id": CHAIN_ID,
+        "gas_limit": 30_000_000,
+        "alloc": [
+            {"address": hex::encode(address(&alice)), "balance": "1000000000000000000"},
+            {"address": hex::encode(address(&bob)), "balance": "1000000000000000000"},
+        ],
+    });
+    let data = std::env::temp_dir().join(format!("seth-node-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let mut node = Node::open(&genesis, &data).expect("open");
+
+    // Submitted out of nonce order; Alice's nonce 3 is a gap and waits.
+    for raw in [
+        transfer(&alice, 1, 1, carol),
+        transfer(&bob, 0, 5, carol),
+        transfer(&alice, 0, 2, carol),
+        transfer(&alice, 3, 9, carol),
+    ] {
+        node.submit(raw).expect("submit");
+    }
+    // A lower-tip replacement for Alice's nonce 0 loses the SIP-6 conflict.
+    node.submit(transfer(&alice, 0, 1, [0; 20]))
+        .expect("submit");
+    let output = node.produce(10).expect("block 1");
+    assert_eq!(output.receipts.len(), 3, "the gapped transaction waits");
+    assert!(output.receipts.iter().all(|receipt| receipt.status));
+    assert_eq!(node.state().nonce(&address(&alice)), 2);
+    assert_eq!(node.state().nonce(&address(&bob)), 1);
+    assert_eq!(node.state().balance(&carol), U256::from(3_000));
+    assert_eq!(node.pending(), 1);
+    assert!(
+        node.submit(transfer(&alice, 1, 1, carol)).is_err(),
+        "stale nonce"
+    );
+
+    // An unfunded sender is rejected in the block and leaves the mempool.
+    let dave = SigningKey::from_slice(&[4; 32]).expect("key");
+    node.submit(transfer(&alice, 2, 1, carol)).expect("submit");
+    node.submit(transfer(&dave, 0, 1, carol)).expect("submit");
+    let output = node.produce(11).expect("block 2");
+    assert_eq!(output.receipts.len(), 3);
+    assert_eq!(output.receipts.iter().filter(|r| !r.status).count(), 1);
+    assert_eq!(node.pending(), 0);
+    assert_eq!(node.state().nonce(&address(&alice)), 4);
+    let head = node.head();
+    let checksum = node.state().checksum();
+    drop(node);
+
+    let node = Node::open(&genesis, &data).expect("reopen");
+    assert_eq!(node.head(), head);
+    assert_eq!(node.state().checksum(), checksum);
+    std::fs::remove_dir_all(&data).expect("cleanup");
+}

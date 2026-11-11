@@ -2814,6 +2814,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-node"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "hex",
+ "k256",
+ "serde_json",
+ "seth-blockstm",
+ "seth-evm-tx",
+ "seth-executor",
+ "seth-ordering",
+ "seth-state-layout",
+ "seth-types",
+]
+
+[[package]]
 name = "seth-ordering"
 version = "0.1.0"
 dependencies = [

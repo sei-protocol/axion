@@ -145,13 +145,15 @@ impl Node {
         if tx.gas_limit() > self.gas_limit {
             return Err("gas limit above block gas limit".to_owned());
         }
+        let hash = tx.hash;
+        if self.pooled.contains(&hash) {
+            return Ok(hash);
+        }
         if self.pool.len() >= MAX_PENDING {
             return Err("mempool full".to_owned());
         }
-        let hash = tx.hash;
-        if self.pooled.insert(hash) {
-            self.pool.push((raw, tx));
-        }
+        self.pooled.insert(hash);
+        self.pool.push((raw, tx));
         Ok(hash)
     }
 

@@ -22,8 +22,8 @@ use seth_types::OrderedBlock;
 
 pub use revm::primitives::hardfork::SpecId;
 
-/// Below these sizes, sender recovery and lattice hashing stay on the
-/// calling thread, where they cost less than waking the thread pool.
+// Below these sizes, sender recovery and lattice hashing stay on the
+// calling thread, where they cost less than waking the thread pool.
 const PARALLEL_TXS: usize = 2;
 const PARALLEL_WRITES: usize = 32;
 

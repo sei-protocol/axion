@@ -172,6 +172,18 @@ pub fn tx_env(tx: &DecodedTx) -> TxEnv {
     env
 }
 
+/// Runs `tx` on top of `state` in `env` and discards its effects, as `eth_call` does.
+pub fn call(env: &Env, state: &dyn PreState, tx: TxEnv) -> Result<ExecutionResult, EngineError> {
+    Context::mainnet()
+        .with_db(CacheDB::new(StateDb { state, env }))
+        .with_cfg(env.cfg())
+        .with_block(env.block())
+        .build_mainnet()
+        .transact(tx)
+        .map(|outcome| outcome.result)
+        .map_err(|error| EngineError(format!("{error:?}")))
+}
+
 /// The reference engine: one transaction after another on one thread.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Sequential;

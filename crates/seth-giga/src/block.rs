@@ -178,9 +178,10 @@ mod tests {
     use super::*;
     use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope, TxLegacy};
     use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::{Bytes, Signature, TxKind};
+    use alloy_primitives::{address, Bytes, Signature, TxKind};
     use k256::ecdsa::SigningKey;
-    use seth_engine::Sequential;
+    use seth_blockstm::BlockStm;
+    use seth_engine::{Engine, Sequential};
     use seth_executor::SpecId;
 
     const GAS_LIMIT: u64 = 30_000_000;
@@ -298,21 +299,15 @@ mod tests {
         assert_ne!(second.tip.app_hash, other.tip.app_hash);
     }
 
-    /// The test transfer of sei-chain's EVM-only app tests.
-    fn legacy_transfer(nonce: u64) -> Vec<u8> {
+    fn legacy(nonce: u64, to: TxKind, gas_limit: u64, value: u64, input: &str) -> Vec<u8> {
         let tx = TxLegacy {
             chain_id: Some(713_715),
             nonce,
             gas_price: MIN_GAS_PRICE,
-            gas_limit: 21_000,
-            to: TxKind::Call(
-                [
-                    0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]
-                .into(),
-            ),
-            value: U256::from(1),
-            input: Bytes::new(),
+            gas_limit,
+            to,
+            value: U256::from(value),
+            input: hex::decode(input).expect("input").into(),
         };
         let signature = sign(&tx);
         let mut raw = Vec::new();
@@ -320,10 +315,19 @@ mod tests {
         raw
     }
 
-    /// Two blocks run by sei-chain's EVM-only app (c03430f14) with the
-    /// default storage config, starting from InitChain at height 1.
+    /// The test transfer of sei-chain's EVM-only app tests.
+    fn legacy_transfer(nonce: u64) -> Vec<u8> {
+        let to = address!("1000000000000000000000000000000000000001");
+        legacy(nonce, TxKind::Call(to), 21_000, 1, "")
+    }
+
+    /// Blocks run by sei-chain's EVM-only app (c03430f14) with the default
+    /// storage config, starting from InitChain at height 1: a transaction
+    /// rejected for its header position, a create that writes storage and
+    /// logs, a call that fails, and an empty block.
     #[test]
     fn matches_sei_chain() {
+        let sender = address!("1a642f0E3c3aF545E7AcBD38b07251B3990914F1");
         let expected = [
             (
                 vec![legacy_transfer(1), legacy_transfer(0)],
@@ -341,38 +345,82 @@ mod tests {
                 "8f34ebea4fb917984345ca55d053d21ce29a07a0f065f57a77b0d7587f78f84a",
                 "da322c7342ce9ef06dc8b04458f69fe6c421dd7ecd2e43ebbce5ceafffbb8214",
             ),
+            (
+                vec![
+                    legacy(
+                        2,
+                        TxKind::Create,
+                        200_000,
+                        0,
+                        "600160005560aa60006000a160fe60005360016000f3",
+                    ),
+                    legacy(3, TxKind::Call(sender.create(2)), 50_000, 0, ""),
+                ],
+                "74fb35e1e96ac2ca667d46bf4ad1d57a785655c10e3cac2bbb38cf0cffae0141",
+                "39a79af61d2b3d0919c018aee57dd0fd808eb7958ad963633a90e2b076e8f089",
+                "6b728ffe1878f1b3cafde957305bd416e3690cb4691b80ae3466a972ece0b288",
+                "4759d2b39d80cf88d2d21e1d80391ffdf06c19761a49a0e242e978e71bf6d285",
+                "81866f243759bccdda8284001dd933793b4ae4f5c217a0233696e1060977cfdd",
+            ),
+            (
+                vec![],
+                "0063f70795ae102f1fbd6967e921f66733a666706090125a0b6aac37e9f49468",
+                "d79305fc617ef84d4562a4471c8e7aa5efc3f8fe0c56367c5e7809fdbbb37402",
+                "392c5cdd67c036f0280c71eeab474fecfee48839a6f61604ca09b4aaf21950d0",
+                "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
+                "801b5d7181036af752ca1978cb8a8c360621cdad18ec39c7e0bd71c5a1e98ca3",
+            ),
         ];
-        let mut state = FlatState::new();
-        let mut tip = Tip::default();
-        for (i, (txs, legacy, state_hash, bud, receipts, app)) in expected.into_iter().enumerate() {
-            let height = i as u64 + 1;
-            let mut preimage = b"block-".to_vec();
-            preimage.extend_from_slice(&height.to_be_bytes());
-            let block = Block {
-                height,
-                timestamp: 1_700_000_000 + height,
-                hash: keccak256(preimage).0,
-                txs,
-            };
-            let out = execute(&Sequential, &mut state, &network(), &tip, block).expect("block");
-            assert_eq!(
-                hex::encode(out.tip.legacy_hash),
-                legacy,
-                "legacy hash {height}"
-            );
-            assert_eq!(
-                hex::encode(out.state_hash),
-                state_hash,
-                "state hash {height}"
-            );
-            assert_eq!(hex::encode(out.bud_hash), bud, "BUD hash {height}");
-            assert_eq!(
-                hex::encode(out.receipt_hash),
-                receipts,
-                "receipt hash {height}"
-            );
-            assert_eq!(hex::encode(out.tip.app_hash), app, "app hash {height}");
-            tip = out.tip;
+        let block_stm = BlockStm {
+            min_txs: 0,
+            ..BlockStm::default()
+        };
+        for (name, engine) in [
+            ("sequential", &Sequential as &dyn Engine),
+            ("block-stm", &block_stm),
+        ] {
+            let mut state = FlatState::new();
+            let mut tip = Tip::default();
+            for (i, (txs, legacy, state_hash, bud, receipts, app)) in
+                expected.iter().cloned().enumerate()
+            {
+                let height = i as u64 + 1;
+                let mut preimage = b"block-".to_vec();
+                preimage.extend_from_slice(&height.to_be_bytes());
+                let block = Block {
+                    height,
+                    timestamp: 1_700_000_000 + height,
+                    hash: keccak256(preimage).0,
+                    txs,
+                };
+                let out = execute(engine, &mut state, &network(), &tip, block).expect("block");
+                assert_eq!(
+                    hex::encode(out.tip.legacy_hash),
+                    legacy,
+                    "legacy hash {height} on {name}"
+                );
+                assert_eq!(
+                    hex::encode(out.state_hash),
+                    state_hash,
+                    "state hash {height} on {name}"
+                );
+                assert_eq!(
+                    hex::encode(out.bud_hash),
+                    bud,
+                    "BUD hash {height} on {name}"
+                );
+                assert_eq!(
+                    hex::encode(out.receipt_hash),
+                    receipts,
+                    "receipt hash {height} on {name}"
+                );
+                assert_eq!(
+                    hex::encode(out.tip.app_hash),
+                    app,
+                    "app hash {height} on {name}"
+                );
+                tip = out.tip;
+            }
         }
     }
 }

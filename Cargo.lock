@@ -2947,6 +2947,7 @@ dependencies = [
  "alloy-primitives",
  "hex",
  "k256",
+ "seth-blockstm",
  "seth-engine",
  "seth-executor",
  "seth-state-layout",

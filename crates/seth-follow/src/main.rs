@@ -108,7 +108,7 @@ struct Chain {
     computed: BTreeMap<u64, Computed>,
     checked: u64,
     /// AppQCs for roads not executed yet. They outlive the peer that sent
-    /// them, and at most one is taken from each peer's stream at a time.
+    /// them, and no more is taken from a stream while one is queued.
     signed: BTreeMap<u64, Hash>,
     store: Option<Store>,
     /// Physical keys written since the last save.
@@ -477,11 +477,7 @@ async fn follow(chain: &mut Chain, peer: &Peer, seed: &[u8; 32]) -> Halt {
                 .map_err(|_| Error::new(ErrorKind::TimedOut, "no road for a minute"))??;
             chain.apply(road)?;
             chain.settle()?;
-            while chain
-                .signed
-                .last_key_value()
-                .is_none_or(|(r, _)| *r < chain.next)
-            {
+            while chain.signed.is_empty() {
                 match rx.try_recv() {
                     Ok(qc) => {
                         let (road, hash) = qc?;

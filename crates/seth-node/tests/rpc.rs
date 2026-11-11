@@ -89,6 +89,13 @@ async fn serves_the_ethereum_api() {
     let fees = get("eth_feeHistory", rpc_params!["0x4", "latest", [50]]).await;
     assert_eq!(fees["oldestBlock"], json!("0x0"));
     assert_eq!(fees["reward"], json!([["0x3b9aca00"]]));
+    assert!(client
+        .request::<Value, _>(
+            "eth_feeHistory",
+            rpc_params!["0x1", "latest", vec![50; 101]]
+        )
+        .await
+        .is_err());
     let call = json!({"to": hex20(answer)});
     assert_eq!(
         get("eth_call", rpc_params![call.clone(), "latest"]).await,
@@ -104,15 +111,29 @@ async fn serves_the_ethereum_api() {
     assert_eq!(
         get(
             "eth_estimateGas",
-            rpc_params![unfunded.clone(), "latest", funded]
+            rpc_params![unfunded.clone(), "latest", funded.clone()]
         )
         .await,
         json!("0x5208")
     );
+    let priced =
+        json!({"from": hex20([0xf0; 20]), "to": hex20(bob), "value": "0x5", "gasPrice": "0x1"});
+    assert!(client
+        .request::<Value, _>("eth_estimateGas", rpc_params![priced, "latest", funded])
+        .await
+        .is_err());
     assert!(client
         .request::<Value, _>("eth_estimateGas", rpc_params![unfunded])
         .await
         .is_err());
+    let listed = json!({
+        "to": hex20(bob),
+        "accessList": [{"address": hex20(bob), "storageKeys": [format!("0x{:064x}", 1)]}],
+    });
+    assert_eq!(
+        get("eth_estimateGas", rpc_params![listed]).await,
+        json!(format!("0x{:x}", 21_000 + 2_400 + 1_900))
+    );
 
     let pay = get(
         "eth_sendRawTransaction",
@@ -145,6 +166,9 @@ async fn serves_the_ethereum_api() {
         get("eth_getTransactionReceipt", rpc_params![pay.clone()]).await,
         Value::Null
     );
+    let pending = get("eth_getTransactionByHash", rpc_params![pay.clone()]).await;
+    assert_eq!(pending["hash"], json!(pay));
+    assert_eq!(pending["blockHash"], Value::Null);
 
     rpc.produce(1).expect("block 1");
     assert_eq!(get("eth_blockNumber", rpc_params![]).await, json!("0x1"));
@@ -170,6 +194,9 @@ async fn serves_the_ethereum_api() {
         .await,
         block
     );
+    let full = get("eth_getBlockByNumber", rpc_params!["latest", true]).await;
+    assert_eq!(full["transactions"][1]["hash"], json!(emit));
+    assert_eq!(full["transactions"][1]["transactionIndex"], json!("0x1"));
     let topic = format!("0x{:064x}", 7);
     let logs = get(
         "eth_getLogs",

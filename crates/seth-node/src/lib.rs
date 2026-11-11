@@ -236,6 +236,15 @@ impl Node {
         Some((self.block(number)?, index))
     }
 
+    /// The raw bytes of a pooled transaction.
+    pub fn pending_tx(&self, hash: &[u8; 32]) -> Option<&[u8]> {
+        if !self.pooled.contains(hash) {
+            return None;
+        }
+        let (raw, _) = self.pool.iter().find(|(_, tx)| tx.hash == *hash)?;
+        Some(raw)
+    }
+
     /// Runs `tx` on the head state as if in the next block, without keeping its effects.
     /// `balances` replace the balances of the given accounts.
     pub fn call(
@@ -251,7 +260,7 @@ impl Node {
             gas_limit: self.gas_limit,
             coinbase: Address::ZERO,
             base_fee: 0,
-            prevrandao: B256::ZERO,
+            prevrandao: keccak256((self.head.timestamp + 1).to_be_bytes()),
             parent_hash: B256::from(self.head.hash),
         };
         let state = Overridden {

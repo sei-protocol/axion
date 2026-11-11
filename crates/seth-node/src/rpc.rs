@@ -10,9 +10,10 @@ use alloy_primitives::{b256, keccak256, Address, Bytes, TxKind, B256, U256};
 use jsonrpsee::server::{RandomStringIdProvider, RpcModule, Server, ServerConfig, ServerHandle};
 use jsonrpsee::types::{ErrorObjectOwned, Params};
 use revm::context::result::ExecutionResult;
+use revm::context::transaction::{AccessList, AccessListItem};
 use revm::context::TxEnv;
 use serde_json::{json, Value};
-use seth_evm_tx::decode;
+use seth_evm_tx::{decode, DecodedTx};
 use seth_executor::BlockOutput;
 use tokio::sync::broadcast;
 
@@ -24,6 +25,9 @@ pub const GAS_PRICE: u64 = 1_000_000_000;
 pub const MAX_LOG_BLOCKS: u64 = 10_000;
 /// The most logs one `eth_getLogs` call returns.
 pub const MAX_LOGS: usize = 10_000;
+
+/// The most reward percentiles one `eth_feeHistory` call takes.
+pub const MAX_PERCENTILES: usize = 100;
 
 const EMPTY_ROOT: B256 = b256!("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421");
 const EMPTY_UNCLES: B256 =
@@ -55,7 +59,9 @@ impl Rpc {
         let (output, head) = {
             let mut node = self.node();
             let output = node.produce(timestamp)?;
-            let head = node.block(node.head().number).map(block_json);
+            let head = node
+                .block(node.head().number)
+                .map(|block| block_json(block, false));
             (output, head)
         };
         if let Some(head) = head {
@@ -117,11 +123,17 @@ fn module(rpc: Arc<Rpc>) -> RpcModule<Rpc> {
         }),
         ("eth_getBlockByNumber", |node, args| {
             let number = block_number(node, arg(args, 0)?)?;
-            Ok(node.block(number).map_or(Value::Null, block_json))
+            let full = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+            Ok(node
+                .block(number)
+                .map_or(Value::Null, |block| block_json(block, full)))
         }),
         ("eth_getBlockByHash", |node, args| {
             let hash = hash(arg(args, 0)?)?;
-            Ok(node.block_by_hash(&hash).map_or(Value::Null, block_json))
+            let full = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+            Ok(node
+                .block_by_hash(&hash)
+                .map_or(Value::Null, |block| block_json(block, full)))
         }),
         ("eth_getBlockTransactionCountByNumber", |node, args| {
             let number = block_number(node, arg(args, 0)?)?;
@@ -137,9 +149,14 @@ fn module(rpc: Arc<Rpc>) -> RpcModule<Rpc> {
         }),
         ("eth_getTransactionByHash", |node, args| {
             let hash = hash(arg(args, 0)?)?;
-            Ok(node
-                .transaction(&hash)
-                .map_or(Value::Null, |(block, index)| transaction_json(block, index)))
+            if let Some((block, index)) = node.transaction(&hash) {
+                return Ok(transaction_json(block, index));
+            }
+            Ok(node.pending_tx(&hash).map_or(Value::Null, |raw| {
+                decode(raw).map_or(Value::Null, |tx| {
+                    tx_json(&tx, quantity(tx.max_fee_per_gas()), None)
+                })
+            }))
         }),
         ("eth_getLogs", |node, args| get_logs(node, arg(args, 0)?)),
         ("eth_call", |node, args| {
@@ -328,7 +345,12 @@ fn call_tx(node: &Node, call: &Value) -> Result<TxEnv, ErrorObjectOwned> {
     Ok(TxEnv {
         caller: Address::from(caller),
         gas_limit,
-        gas_price: 0,
+        gas_price: call_gas_price(call)?,
+        tx_type: u8::from(field("accessList").is_some()),
+        access_list: field("accessList")
+            .map(access_list)
+            .transpose()?
+            .unwrap_or_default(),
         kind: field("to")
             .map(address)
             .transpose()?
@@ -344,6 +366,41 @@ fn call_tx(node: &Node, call: &Value) -> Result<TxEnv, ErrorObjectOwned> {
         nonce: node.state().nonce(&caller),
         ..TxEnv::default()
     })
+}
+
+/// The price a call pays per gas with no base fee: `gasPrice`, or the
+/// priority fee capped by the fee cap.
+fn call_gas_price(call: &Value) -> Result<u128, ErrorObjectOwned> {
+    let field = |name: &str| {
+        let value = call.get(name).filter(|value| !value.is_null());
+        value.map(u256).transpose()
+    };
+    let price = match (field("gasPrice")?, field("maxFeePerGas")?) {
+        (Some(price), _) => price,
+        (None, Some(cap)) => field("maxPriorityFeePerGas")?.map_or(cap, |tip| tip.min(cap)),
+        (None, None) => U256::ZERO,
+    };
+    u128::try_from(price).map_err(|_| invalid("gas price above 128 bits"))
+}
+
+fn access_list(value: &Value) -> Result<AccessList, ErrorObjectOwned> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| invalid("accessList is not a list"))?;
+    let items = items.iter().map(|item| {
+        let keys = item["storageKeys"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        Ok::<_, ErrorObjectOwned>(AccessListItem {
+            address: address(&item["address"])?.into(),
+            storage_keys: keys
+                .iter()
+                .map(|key| hash(key).map(B256::from))
+                .collect::<Result<_, _>>()?,
+        })
+    });
+    Ok(AccessList(items.collect::<Result<_, _>>()?))
 }
 
 /// The least gas limit with which the call succeeds, found by bisection.
@@ -397,6 +454,11 @@ fn fee_history(node: &Node, args: &[Value]) -> RpcResult {
     let oldest = newest + 1 - count;
     let blocks = (oldest..=newest).filter_map(|number| node.block(number));
     let percentiles = args.get(2).and_then(Value::as_array).map_or(0, Vec::len);
+    if percentiles > MAX_PERCENTILES {
+        return Err(invalid(format!(
+            "at most {MAX_PERCENTILES} reward percentiles"
+        )));
+    }
     Ok(json!({
         "oldestBlock": quantity(oldest),
         "baseFeePerGas": vec!["0x0"; usize::try_from(count).unwrap_or(0) + 1],
@@ -503,7 +565,7 @@ fn root(block: &Block, item: impl Fn(&seth_executor::Receipt) -> Vec<u8>) -> B25
     }
 }
 
-fn block_json(block: &Block) -> Value {
+fn block_json(block: &Block, full: bool) -> Value {
     let mut bloom = [0u8; 256];
     for receipt in &block.receipts {
         for (out, bits) in bloom.iter_mut().zip(receipt.bloom) {
@@ -532,7 +594,15 @@ fn block_json(block: &Block) -> Value {
         "timestamp": quantity(block.timestamp),
         "baseFeePerGas": "0x0",
         "mixHash": data(&[0; 32]),
-        "transactions": block.receipts.iter().map(|r| data(&r.tx_hash)).collect::<Vec<_>>(),
+        "transactions": (0..block.receipts.len())
+            .map(|index| {
+                if full {
+                    transaction_json(block, index)
+                } else {
+                    data(&block.receipts[index].tx_hash)
+                }
+            })
+            .collect::<Vec<_>>(),
         "uncles": [],
     })
 }
@@ -566,9 +636,14 @@ fn receipt_json(block: &Block, index: usize) -> Value {
 
 /// The transaction without its signature fields.
 fn transaction_json(block: &Block, index: usize) -> Value {
-    let Ok(tx) = decode(&block.txs[index]) else {
-        return Value::Null;
-    };
+    decode(&block.txs[index]).map_or(Value::Null, |tx| {
+        let price = quantity(block.receipts[index].effective_gas_price);
+        tx_json(&tx, price, Some((block, index)))
+    })
+}
+
+/// A transaction with its inclusion fields, null while it is pending.
+fn tx_json(tx: &DecodedTx, gas_price: Value, included: Option<(&Block, usize)>) -> Value {
     json!({
         "hash": data(&tx.hash),
         "from": data(&tx.sender),
@@ -579,11 +654,11 @@ fn transaction_json(block: &Block, index: usize) -> Value {
         "value": quantity(tx.value()),
         "input": data(tx.input()),
         "chainId": tx.chain_id().map_or(Value::Null, quantity),
-        "gasPrice": quantity(block.receipts[index].effective_gas_price),
+        "gasPrice": gas_price,
         "maxFeePerGas": quantity(tx.max_fee_per_gas()),
         "maxPriorityFeePerGas": tx.max_priority_fee_per_gas().map_or(Value::Null, quantity),
-        "blockHash": data(&block.hash),
-        "blockNumber": quantity(block.number),
-        "transactionIndex": quantity(index),
+        "blockHash": included.map_or(Value::Null, |(block, _)| data(&block.hash)),
+        "blockNumber": included.map_or(Value::Null, |(block, _)| quantity(block.number)),
+        "transactionIndex": included.map_or(Value::Null, |(_, index)| quantity(index)),
     })
 }

@@ -4,6 +4,7 @@
 
 pub mod autobahn;
 pub mod ed25519;
+pub mod follow;
 pub mod giga;
 pub mod handshake;
 pub mod mux;

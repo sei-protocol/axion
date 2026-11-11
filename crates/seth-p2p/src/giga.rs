@@ -142,12 +142,12 @@ pub async fn get_block(mux: &Mux, index: u64, offset: u64) -> Result<Option<Bloc
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::autobahn::{AppProposal, AppQc, Payload};
     use crate::secret::SecretConnection;
 
-    async fn pair() -> (Mux, Mux) {
+    pub(crate) async fn pair() -> (Mux, Mux) {
         let (a, b) = tokio::io::duplex(1 << 16);
         let (a, b) = tokio::join!(SecretConnection::new(a), SecretConnection::new(b));
         let (a, b) = (a.unwrap(), b.unwrap());

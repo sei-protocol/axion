@@ -318,22 +318,22 @@ pub fn verify_app_qc(q: &AppQc, ep: &Epoch) -> Result<AppProposal> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use prost::Message;
 
     use super::*;
 
-    struct Golden {
-        epoch: Epoch,
-        fqc: FullCommitQc,
-        road_hash: Hash,
-        blocks: Vec<Block>,
-        app_qc: AppQc,
+    pub(crate) struct Golden {
+        pub epoch: Epoch,
+        pub fqc: FullCommitQc,
+        pub road_hash: Hash,
+        pub blocks: Vec<Block>,
+        pub app_qc: AppQc,
     }
 
     /// Certificates signed by sei-tendermint for a 4-validator committee at
     /// road 150 of epoch 3, which spans roads [100, 200).
-    fn golden() -> Golden {
+    pub(crate) fn golden() -> Golden {
         let v: serde_json::Value =
             serde_json::from_str(include_str!("../testdata/autobahn_golden.json")).unwrap();
         let raw = |v: &serde_json::Value| hex::decode(v.as_str().unwrap()).unwrap();

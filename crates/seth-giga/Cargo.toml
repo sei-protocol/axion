@@ -16,9 +16,9 @@ sha2 = { workspace = true }
 [dev-dependencies]
 alloy-consensus = { workspace = true }
 alloy-eips = { workspace = true }
+hex = { workspace = true }
 k256 = { workspace = true }
 seth-blockstm = { path = "../seth-blockstm" }
-hex = { workspace = true }
 
 [lints]
 workspace = true

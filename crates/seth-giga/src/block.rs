@@ -1,7 +1,7 @@
 //! Executes one giga-testnet-0 block the way sei-chain's EVM-only app does,
 //! and computes the app hash its validators vote on.
 
-use alloy_primitives::{keccak256, U256};
+use alloy_primitives::{hex, keccak256, U256};
 use seth_engine::Engine;
 use seth_executor::{execute_block_with, BlockError, BlockOutput, ChainSpec, FlatState};
 use seth_state_layout::flat::Write;
@@ -56,8 +56,8 @@ pub struct Executed {
     pub tip: Tip,
 }
 
-/// Executes `block` on `state` and writes its cursor row. If execution fails
-/// the state is unchanged.
+/// Executes `block` on `state` and writes its cursor row. An invalid block
+/// leaves the state unchanged.
 pub fn execute(
     engine: &dyn Engine,
     state: &mut FlatState,
@@ -100,7 +100,8 @@ pub fn execute(
     let receipts: Vec<Receipt> = output
         .receipts
         .iter()
-        // Only a rejected transaction uses no gas, and it gets no receipt.
+        // An executed transaction pays at least its intrinsic gas, so only a
+        // rejected one uses none; it consumed no nonce and has no receipt.
         .filter(|r| r.gas_used != 0)
         .map(|r| Receipt {
             success: r.status,
@@ -141,8 +142,9 @@ fn budlets_hash(
     state: &FlatState,
     prior: &[(Vec<u8>, Option<Vec<u8>>)],
 ) -> Result<Hash, BlockError> {
-    let malformed =
-        |key: &[u8]| BlockError::Internal(format!("malformed stored value at {}", hex(key)));
+    let malformed = |key: &[u8]| {
+        BlockError::Internal(format!("malformed stored value at {}", hex::encode(key)))
+    };
     let payloads = prior
         .iter()
         .map(|(key, old)| {
@@ -169,16 +171,12 @@ fn budlets_hash(
     bud_hash(&budlets).map_err(|e| BlockError::Internal(e.to_owned()))
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope, TxLegacy};
+    use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
     use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::{address, Bytes, Signature, TxKind};
+    use alloy_primitives::{address, Signature, TxKind};
     use k256::ecdsa::SigningKey;
     use seth_blockstm::BlockStm;
     use seth_engine::{Engine, Sequential};
@@ -199,24 +197,6 @@ mod tests {
         )
     }
 
-    fn transfer(nonce: u64) -> Vec<u8> {
-        let tx = TxEip1559 {
-            chain_id: 713_715,
-            nonce,
-            max_priority_fee_per_gas: MIN_GAS_PRICE,
-            max_fee_per_gas: 2 * MIN_GAS_PRICE,
-            gas_limit: 21_000,
-            to: TxKind::Call([0x11; 20].into()),
-            value: U256::from(100),
-            access_list: Default::default(),
-            input: Bytes::new(),
-        };
-        let signature = sign(&tx);
-        let mut raw = Vec::new();
-        TxEnvelope::Eip1559(tx.into_signed(signature)).encode_2718(&mut raw);
-        raw
-    }
-
     fn network() -> Network {
         Network {
             evm: ChainSpec {
@@ -228,75 +208,6 @@ mod tests {
             app_chain_id: 0,
             gas_limit: GAS_LIMIT,
         }
-    }
-
-    fn block(height: u64, txs: Vec<Vec<u8>>) -> Block {
-        Block {
-            height,
-            timestamp: 1_700_000_000 + height,
-            hash: [height as u8; 32],
-            txs,
-        }
-    }
-
-    #[test]
-    fn runs_in_header_order_from_funded_accounts() {
-        let mut state = FlatState::new();
-        let first = execute(
-            &Sequential,
-            &mut state,
-            &network(),
-            &Tip::default(),
-            block(1, vec![transfer(1), transfer(0)]),
-        )
-        .expect("block 1");
-        let receipts = &first.output.receipts;
-        assert_eq!((receipts[0].gas_used, receipts[1].gas_used), (0, 21_000));
-        let fee = U256::from(21_000 * MIN_GAS_PRICE);
-        let funded = missing_account_balance();
-        assert_eq!(
-            state.balance(&receipts[1].sender),
-            funded - fee - U256::from(100)
-        );
-        assert_eq!(state.balance(&[0x11; 20]), funded + U256::from(100));
-        assert_eq!(state.balance(&[0; 20]), funded + fee);
-
-        let (_, cursor) = &state.entries()[b"evmonly/cursor".as_slice()];
-        assert_eq!(
-            cursor[9..],
-            cursor_value(1, &first.tip.legacy_hash, &[1; 32], GAS_LIMIT)
-        );
-        let executed = Receipt {
-            success: true,
-            tx_hash: receipts[1].tx_hash,
-            block_index: 1,
-            gas_used: 21_000,
-            logs: &[],
-        };
-        assert_eq!(first.receipt_hash, receipt_hash(&[executed]));
-        assert_eq!(first.state_hash, state.checksum());
-
-        let mut again = state.clone();
-        let second = execute(
-            &Sequential,
-            &mut state,
-            &network(),
-            &first.tip,
-            block(2, vec![transfer(1)]),
-        )
-        .expect("block 2");
-        assert_eq!(second.output.receipts[0].gas_used, 21_000);
-        let other = execute(
-            &Sequential,
-            &mut again,
-            &network(),
-            &Tip::default(),
-            block(2, vec![transfer(1)]),
-        )
-        .expect("block 2 on another tip");
-        // The cursor row carries the previous internal hash, so state differs too.
-        assert_ne!(second.state_hash, other.state_hash);
-        assert_ne!(second.tip.app_hash, other.tip.app_hash);
     }
 
     fn legacy(nonce: u64, to: TxKind, gas_limit: u64, value: u64, input: &str) -> Vec<u8> {

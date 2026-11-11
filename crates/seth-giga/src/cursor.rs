@@ -49,7 +49,7 @@ pub fn legacy_hash(
                 (None, Kind::Nonce) => (false, &[0; 8]),
                 (None, _) => (true, &[]),
             };
-            h.update(((write.key.len()) as u64).to_be_bytes());
+            h.update((write.key.len() as u64).to_be_bytes());
             h.update([memory]);
             h.update(&write.key[1..]);
             h.update([delete as u8]);

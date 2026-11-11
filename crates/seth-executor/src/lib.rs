@@ -33,10 +33,10 @@ pub struct ChainSpec {
     pub missing_account_balance: U256,
 }
 
-/// FlatKV state and its incremental lattice commitment.
 /// Physical keys a block wrote, in key order, with their previous stored values.
 pub type PriorValues = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
+/// FlatKV state and its incremental lattice commitment.
 #[derive(Debug, Clone, Default)]
 pub struct FlatState {
     entries: flat::Entries,

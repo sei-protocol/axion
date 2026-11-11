@@ -2,7 +2,7 @@
 //! validator, executes it in the compatibility mode and checks the app hashes
 //! the committee signs in AppQCs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -116,8 +116,6 @@ struct Chain {
     /// are queued.
     signed: BTreeMap<u64, Hash>,
     store: Option<Store>,
-    /// Physical keys written since the last save.
-    dirty: BTreeSet<Vec<u8>>,
     saved: u64,
 }
 
@@ -154,10 +152,6 @@ impl Chain {
         Metrics::add_nanos(&METRICS.execute_nanos, started.elapsed());
         METRICS.roads.fetch_add(1, Relaxed);
         self.tip = executed.tip;
-        if self.store.is_some() {
-            let written = executed.output.prior.into_iter().map(|(key, _)| key);
-            self.dirty.extend(written);
-        }
         self.computed.insert(
             index,
             Computed {
@@ -175,9 +169,6 @@ impl Chain {
         Ok(())
     }
 
-    /// Compares an AppQC with the road it certifies, already executed.
-    /// Each app hash chains its predecessor, so a match also confirms every
-    /// earlier road; an AppQC at or below the checked road adds nothing.
     /// Checks an AppQC against the computed app hash, or queues it until its
     /// road executes.
     fn receive(&mut self, road: u64, signed: Hash) -> std::result::Result<(), Halt> {
@@ -206,6 +197,9 @@ impl Chain {
         Ok(())
     }
 
+    /// Compares an AppQC with the road it certifies, already executed.
+    /// Each app hash chains its predecessor, so a match also confirms every
+    /// earlier road; an AppQC at or below the checked road adds nothing.
     fn check(&mut self, road: u64, signed: Hash) -> std::result::Result<(), Halt> {
         let Some(c) = self.computed.get(&road) else {
             if road <= self.checked {
@@ -237,11 +231,10 @@ impl Chain {
                 let unchecked = self.computed.range(self.checked + 1..);
                 let at = (self.next, self.checked, &self.tip);
                 store
-                    .save(at, unchecked, self.state.entries(), &self.dirty)
+                    .save(at, unchecked, &mut self.state)
                     .map_err(|e| Halt::Fatal(format!("saving the state: {e}")))?;
                 Metrics::add_nanos(&METRICS.save_nanos, started.elapsed());
                 METRICS.saves.fetch_add(1, Relaxed);
-                self.dirty.clear();
                 self.saved = self.next - 1;
             }
         }
@@ -307,7 +300,6 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         checked: first_road - 1,
         signed: BTreeMap::new(),
         store: None,
-        dirty: BTreeSet::new(),
         saved: first_road - 1,
     };
     if let Some(dir) = &data {
@@ -530,7 +522,8 @@ async fn follow(chain: &mut Chain, peer: &Peer, peers: &[Peer], seed: &[u8; 32])
 #[cfg(test)]
 mod tests {
     use super::*;
-    use seth_state_layout::flat::{Database, Entries};
+    use seth_state_layout::flat::{self, Write};
+    use seth_state_layout::{balance_key, nonce_key, storage_key};
 
     #[test]
     fn every_epoch_keeps_the_genesis_committee() {
@@ -578,7 +571,6 @@ mod tests {
             checked: 6,
             signed: BTreeMap::new(),
             store: None,
-            dirty: BTreeSet::new(),
             saved: 0,
         }
     }
@@ -681,26 +673,50 @@ mod tests {
     }
 
     #[test]
-    fn saves_only_changed_rows_and_restores_exactly() {
+    fn reads_saved_rows_from_disk_and_saves_only_changed_ones() {
         let dir = env::temp_dir().join(format!("seth-follow-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir).unwrap();
         assert!(store.load().unwrap().is_none());
-        let save = |chain: &Chain, dirty: &[&[u8]]| {
-            let dirty = dirty.iter().map(|k| k.to_vec()).collect();
+        let account = [1; 20];
+        let write = |key: &[u8], value: Option<&[u8]>| Write {
+            key: key.to_vec(),
+            value: value.map(<[u8]>::to_vec),
+        };
+        let blocks = [
+            vec![
+                write(&balance_key(&account), Some(&[1; 32])),
+                write(&nonce_key(&account), Some(&[0, 0, 0, 0, 0, 0, 0, 1])),
+                write(&storage_key(&account, &[1; 32]), Some(&[2; 32])),
+                write(&storage_key(&account, &[2; 32]), Some(&[3; 32])),
+            ],
+            vec![
+                write(&balance_key(&account), Some(&[4; 32])),
+                write(&storage_key(&account, &[1; 32]), None),
+            ],
+        ];
+        let mut want = FlatState::new();
+        let mut chain = chain();
+        for (height, writes) in (1..).zip(&blocks) {
+            want.apply(height, writes).unwrap();
+            chain.state.apply(height, writes).unwrap();
+            assert_eq!(chain.state.checksum(), want.checksum());
+            for write in blocks.iter().flatten() {
+                let key = flat::physical_key("evm", &write.key).1;
+                assert_eq!(chain.state.row(&key), want.row(&key));
+            }
             let at = (chain.next, chain.checked, &chain.tip);
             let unchecked = chain.computed.range(chain.checked + 1..);
-            store
-                .save(at, unchecked, chain.state.entries(), &dirty)
-                .unwrap();
-            store.load().unwrap().unwrap()
-        };
-        let mut chain = chain();
-        chain.state = FlatState::from_entries(Entries::from([
-            (vec![1, 2], (Database::Account, vec![3; 40])),
-            (vec![4], (Database::Misc, vec![])),
-        ]));
-        let (next, checked, tip, computed, state) = save(&chain, &[&[1, 2], &[4]]);
+            let changed = chain.state.changes().count();
+            assert_eq!(
+                changed,
+                [3, 2][height as usize - 1],
+                "rows changed in block {height}"
+            );
+            store.save(at, unchecked, &mut chain.state).unwrap();
+            assert!(chain.state.entries().is_empty());
+        }
+        let (next, checked, tip, computed, state) = store.load().unwrap().unwrap();
         assert_eq!((next, checked), (9, 6));
         assert_eq!(
             computed.iter().collect::<Vec<_>>(),
@@ -710,18 +726,14 @@ mod tests {
             (tip.app_hash, tip.legacy_hash, tip.block_hash),
             ([5; 32], [6; 32], [7; 32])
         );
-        assert_eq!(state.entries(), chain.state.entries());
-        assert_eq!(state.checksum(), chain.state.checksum());
-
-        let rows = Entries::from([
-            (vec![1, 2], (Database::Account, vec![3; 40])),
-            (vec![5], (Database::Storage, vec![6])),
-        ]);
-        chain.state = FlatState::from_entries(rows.clone());
-        chain.checked = 8;
-        let (_, checked, _, computed, state) = save(&chain, &[&[4], &[5]]);
-        assert_eq!((checked, computed.len()), (8, 0));
-        assert_eq!(state.entries(), &rows);
+        assert!(state.entries().is_empty());
+        assert_eq!(state.checksum(), want.checksum());
+        assert_eq!(state.changes().count(), 0);
+        for (key, row) in want.entries() {
+            assert_eq!(state.row(key).as_deref(), Some(row));
+        }
+        assert_eq!(state.storage(&account, &[1; 32]), [0; 32]);
+        assert_eq!(state.storage(&account, &[2; 32]), [3; 32]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -165,8 +165,8 @@ fn budlets_hash(
     let payloads = prior
         .iter()
         .map(|(key, old)| {
-            let value = match state.entries().get(key) {
-                Some((_, stored)) => bud_payload(stored).ok_or_else(|| malformed(key))?.0,
+            let value = match state.row(key) {
+                Some(row) => bud_payload(&row.1).ok_or_else(|| malformed(key))?.0,
                 None => Vec::new(),
             };
             let (previous, since) = match old {

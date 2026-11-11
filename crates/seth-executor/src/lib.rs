@@ -2,8 +2,11 @@
 //! FlatKV state and produces the receipts and the state hash (chapter 03,
 //! TARGET [Giga]).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::ops::Bound::{Included, Unbounded};
+use std::sync::Arc;
 
 use alloy_primitives::{keccak256, Address, Bloom, Bytes, B256, U256};
 use rayon::prelude::*;
@@ -21,6 +24,8 @@ pub use seth_engine::SpecId;
 const PARALLEL_TXS: usize = 2;
 const PARALLEL_WRITES: usize = 32;
 
+const CODE_PREFIX: &[u8] = b"evm/\x07";
+
 /// Executor configuration for the Giga EVM-only state transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainSpec {
@@ -36,12 +41,51 @@ pub struct ChainSpec {
 /// Physical keys a block wrote, in key order, with their previous stored values.
 pub type PriorValues = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
-/// FlatKV state and its incremental lattice commitment.
-#[derive(Debug, Clone, Default)]
+/// A stored row: its database and value.
+pub type Row = (flat::Database, Vec<u8>);
+
+/// Rows a [`FlatState`] reads when it holds no newer copy of them, such as a
+/// database on disk.
+pub trait Rows: Send + Sync {
+    fn get(&self, key: &[u8]) -> Option<Row>;
+    /// Every row whose key starts with `prefix`, in key order.
+    fn prefixed(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Row)>;
+}
+
+impl Rows for flat::Entries {
+    fn get(&self, key: &[u8]) -> Option<Row> {
+        BTreeMap::get(self, key).cloned()
+    }
+
+    fn prefixed(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Row)> {
+        self.range::<[u8], _>((Included(prefix), Unbounded))
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .map(|(key, row)| (key.clone(), row.clone()))
+            .collect()
+    }
+}
+
+/// FlatKV state and its incremental lattice commitment. It holds every row
+/// in memory, or, over a base of [`Rows`], only the rows changed since.
+#[derive(Clone, Default)]
 pub struct FlatState {
     entries: flat::Entries,
+    /// Rows of `base` deleted since.
+    deleted: BTreeSet<Vec<u8>>,
+    base: Option<Arc<dyn Rows>>,
     lattice: LtHash,
+    /// Content addressed, so the entry of code since replaced stays valid.
     code_by_hash: BTreeMap<[u8; 32], Vec<u8>>,
+}
+
+impl fmt::Debug for FlatState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FlatState")
+            .field("entries", &self.entries)
+            .field("deleted", &self.deleted)
+            .field("base", &self.base.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl FlatState {
@@ -59,11 +103,62 @@ impl FlatState {
             entries,
             lattice,
             code_by_hash,
+            ..Self::default()
         }
     }
 
+    /// The state whose rows are `base`, committed to by `lattice`. The code
+    /// of every contract in `base` is kept in memory.
+    pub fn over(base: Arc<dyn Rows>, lattice: LtHash) -> Self {
+        let code_by_hash = base
+            .prefixed(CODE_PREFIX)
+            .iter()
+            .filter_map(|(key, (_, value))| code_entry(key, value))
+            .collect();
+        Self {
+            base: Some(base),
+            lattice,
+            code_by_hash,
+            ..Self::default()
+        }
+    }
+
+    /// Reads from `base` from now on, which must hold every row as this
+    /// state has it, and drops the rows held in memory.
+    pub fn rebase(&mut self, base: Arc<dyn Rows>) {
+        self.entries.clear();
+        self.deleted.clear();
+        self.base = Some(base);
+    }
+
+    /// The rows held in memory: all of them unless the state has a base.
     pub fn entries(&self) -> &flat::Entries {
         &self.entries
+    }
+
+    /// The rows that differ from the base, `None` for deleted ones.
+    pub fn changes(&self) -> impl Iterator<Item = (&[u8], Option<&Row>)> {
+        let written = self
+            .entries
+            .iter()
+            .map(|(key, row)| (key.as_slice(), Some(row)));
+        written.chain(self.deleted.iter().map(|key| (key.as_slice(), None)))
+    }
+
+    /// The stored row at physical key `key`.
+    pub fn row(&self, key: &[u8]) -> Option<Cow<'_, Row>> {
+        if let Some(row) = self.entries.get(key) {
+            return Some(Cow::Borrowed(row));
+        }
+        let base = self.base.as_ref()?;
+        if self.deleted.contains(key) {
+            return None;
+        }
+        base.get(key).map(Cow::Owned)
+    }
+
+    pub fn lattice(&self) -> &LtHash {
+        &self.lattice
     }
 
     pub fn checksum(&self) -> [u8; 32] {
@@ -83,9 +178,8 @@ impl FlatState {
     }
 
     pub fn code(&self, addr: &[u8; 20]) -> Vec<u8> {
-        self.entries
-            .get(&flat::physical_key("evm", &code_key(addr)).1)
-            .and_then(|(_, value)| value.get(9..).map(ToOwned::to_owned))
+        self.row(&flat::physical_key("evm", &code_key(addr)).1)
+            .and_then(|row| row.1.get(9..).map(ToOwned::to_owned))
             .unwrap_or_default()
     }
 
@@ -96,10 +190,8 @@ impl FlatState {
     }
 
     pub fn storage(&self, addr: &[u8; 20], slot: &[u8; 32]) -> [u8; 32] {
-        self.entries
-            .get(&flat::physical_key("evm", &storage_key(addr, slot)).1)
-            .and_then(|(_, value)| value.get(9..))
-            .and_then(|value| value.try_into().ok())
+        self.row(&flat::physical_key("evm", &storage_key(addr, slot)).1)
+            .and_then(|row| row.1.get(9..).and_then(|value| value.try_into().ok()))
             .unwrap_or([0; 32])
     }
 
@@ -123,10 +215,19 @@ impl FlatState {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .map(|key| {
-                let old = self.entries.get(&key).cloned();
+                let old = self.row(&key).map(Cow::into_owned);
                 (key, old)
             })
             .collect::<Vec<_>>();
+        if self.base.is_some() {
+            for (key, old) in &before {
+                if let Some(row) = old {
+                    self.entries
+                        .entry(key.clone())
+                        .or_insert_with(|| row.clone());
+                }
+            }
+        }
         if let Err(err) = flat::apply_block(&mut self.entries, store, height, writes) {
             for (key, old) in before {
                 match old {
@@ -137,15 +238,14 @@ impl FlatState {
             return Err(err);
         }
         let entries = &self.entries;
-        let add_delta =
-            |mut delta: LtHash, (key, old): &(Vec<u8>, Option<(flat::Database, Vec<u8>)>)| {
-                let old = old.as_ref().map(|(_, value)| value.as_slice());
-                let new = entries.get(key).map(|(_, value)| value.as_slice());
-                if old != new {
-                    delta.update(key, old, new);
-                }
-                delta
-            };
+        let add_delta = |mut delta: LtHash, (key, old): &(Vec<u8>, Option<Row>)| {
+            let old = old.as_ref().map(|(_, value)| value.as_slice());
+            let new = entries.get(key).map(|(_, value)| value.as_slice());
+            if old != new {
+                delta.update(key, old, new);
+            }
+            delta
+        };
         let delta = if before.len() < PARALLEL_WRITES {
             before.iter().fold(LtHash::new(), add_delta)
         } else {
@@ -158,23 +258,16 @@ impl FlatState {
                 })
         };
         self.lattice.merge(&delta);
-        let code_replaced = before.iter().any(|(key, old)| {
-            key.starts_with(b"evm/\x07")
-                && matches!(
-                    old,
-                    Some((_, value)) if self.entries.get(key).map(|(_, new)| new) != Some(value)
-                )
-        });
-        if code_replaced {
-            self.code_by_hash = code_index(&self.entries);
-        } else {
-            for (key, _) in &before {
-                if let Some((hash, code)) = self
-                    .entries
-                    .get(key)
-                    .and_then(|(_, value)| code_entry(key, value))
-                {
-                    self.code_by_hash.entry(hash).or_insert(code);
+        for (key, _) in &before {
+            let row = self.entries.get(key);
+            if let Some((hash, code)) = row.and_then(|(_, value)| code_entry(key, value)) {
+                self.code_by_hash.entry(hash).or_insert(code);
+            }
+            if self.base.is_some() {
+                if row.is_some() {
+                    self.deleted.remove(key);
+                } else {
+                    self.deleted.insert(key.clone());
                 }
             }
         }
@@ -243,9 +336,8 @@ impl FlatState {
 
     fn account_row(&self, addr: &[u8; 20]) -> Option<flat::AccountRow> {
         let key = flat::physical_key("evm", &nonce_key(addr)).1;
-        self.entries
-            .get(&key)
-            .and_then(|(_, value)| flat::AccountRow::parse(value))
+        self.row(&key)
+            .and_then(|row| flat::AccountRow::parse(&row.1))
     }
 }
 
@@ -691,12 +783,20 @@ fn account_writes(
 impl FlatState {
     fn storage_slots(&self, addr: &[u8; 20]) -> BTreeSet<[u8; 32]> {
         let prefix = [&b"evm/\x03"[..], addr].concat();
-        self.entries
+        let slot = |key: &[u8]| key.get(25..).and_then(|slot| slot.try_into().ok());
+        let mut slots = self
+            .entries
             .range::<[u8], _>((Included(prefix.as_slice()), Unbounded))
             .map(|(key, _)| key)
             .take_while(|key| key.starts_with(&prefix))
-            .filter_map(|key| key.get(25..).and_then(|slot| slot.try_into().ok()))
-            .collect()
+            .filter_map(|key| slot(key))
+            .collect::<BTreeSet<_>>();
+        if let Some(base) = &self.base {
+            let rows = base.prefixed(&prefix);
+            let kept = rows.iter().filter(|(key, _)| !self.deleted.contains(key));
+            slots.extend(kept.filter_map(|(key, _)| slot(key)));
+        }
+        slots
     }
 }
 
@@ -708,7 +808,7 @@ fn code_index(entries: &flat::Entries) -> BTreeMap<[u8; 32], Vec<u8>> {
 }
 
 fn code_entry(key: &[u8], value: &[u8]) -> Option<([u8; 32], Vec<u8>)> {
-    if key.len() == 25 && key.starts_with(b"evm/\x07") {
+    if key.len() == 25 && key.starts_with(CODE_PREFIX) {
         let code = value.get(9..)?;
         Some((keccak256(code).0, code.to_vec()))
     } else {

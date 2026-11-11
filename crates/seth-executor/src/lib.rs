@@ -532,7 +532,9 @@ fn diff_writes(
             .map(per_account)
             .collect::<Result<Vec<_>, _>>()?
     }
-    .concat();
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
     writes.sort_by(|left, right| left.key.cmp(&right.key));
     Ok(writes)
 }

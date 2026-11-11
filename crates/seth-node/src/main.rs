@@ -1,4 +1,4 @@
-//! `seth-node --genesis <file> --data <dir> [--block-time <ms>] [--rpc <addr>]`
+//! `seth-node --genesis <file> --data <dir> [--block-time <ms>] [--rpc <addr>] [--ws <addr>]`
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -13,6 +13,7 @@ fn main() -> ExitCode {
     let mut data = PathBuf::from("seth-data");
     let mut block_time = 500u64;
     let mut rpc_addr = SocketAddr::from(([127, 0, 0, 1], 8545));
+    let mut ws_addr = SocketAddr::from(([127, 0, 0, 1], 8546));
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match (arg.as_str(), args.next()) {
@@ -24,6 +25,10 @@ fn main() -> ExitCode {
             },
             ("--rpc", Some(addr)) => match addr.parse() {
                 Ok(addr) => rpc_addr = addr,
+                Err(_) => return usage(),
+            },
+            ("--ws", Some(addr)) => match addr.parse() {
+                Ok(addr) => ws_addr = addr,
                 Err(_) => return usage(),
             },
             _ => return usage(),
@@ -63,16 +68,19 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let _server = match runtime.block_on(rpc::serve(rpc.clone(), rpc_addr)) {
-        Ok((addr, server)) => {
-            println!("rpc on http://{addr} and ws://{addr}");
-            server
+    let mut servers = Vec::new();
+    for (scheme, addr) in [("http", rpc_addr), ("ws", ws_addr)] {
+        match runtime.block_on(rpc::serve(rpc.clone(), addr)) {
+            Ok((addr, server)) => {
+                println!("rpc on {scheme}://{addr}");
+                servers.push(server);
+            }
+            Err(error) => {
+                eprintln!("rpc {addr}: {error}");
+                return ExitCode::FAILURE;
+            }
         }
-        Err(error) => {
-            eprintln!("rpc {rpc_addr}: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    }
     loop {
         std::thread::sleep(Duration::from_millis(block_time));
         let now = SystemTime::now()
@@ -95,6 +103,8 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: seth-node --genesis <file> --data <dir> [--block-time <ms>] [--rpc <addr>]");
+    eprintln!(
+        "usage: seth-node --genesis <file> --data <dir> [--block-time <ms>] [--rpc <addr>] [--ws <addr>]"
+    );
     ExitCode::from(2)
 }

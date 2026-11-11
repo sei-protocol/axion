@@ -6,7 +6,7 @@ Seth is a Rust EVM-only Sei client. It aims to provide an independent client imp
 
 ## Running a devnet
 
-`seth-node` runs a single-node devnet. It loads a genesis file, orders its mempool by SIP-6 each block, executes with Block-STM, and appends every block to `blocks.jsonl` in the data directory. On restart it replays that log. It serves Ethereum JSON-RPC over HTTP and WebSocket on `--rpc` (default `127.0.0.1:8545`), enough for `cast`, Foundry and sei-load. State queries only see the head block.
+`seth-node` runs a single-node devnet. It loads a genesis file, orders its mempool by SIP-6 each block, executes with Block-STM, and appends every block to `blocks.jsonl` in the data directory. On restart it replays that log. It serves Ethereum JSON-RPC, including `eth_subscribe` to `newHeads`, on `--rpc` (default `127.0.0.1:8545`) and `--ws` (default `127.0.0.1:8546`); both ports accept HTTP and WebSocket. That is enough for `cast`, Foundry and sei-load. State queries only see the head block.
 
 ```sh
 cat > genesis.json <<'JSON'

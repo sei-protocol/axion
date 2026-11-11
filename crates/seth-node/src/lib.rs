@@ -34,7 +34,7 @@ pub struct Head {
 }
 
 /// A block the node produced, kept for RPC queries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Block {
     pub number: u64,
     pub hash: [u8; 32],
@@ -57,6 +57,7 @@ pub struct Node {
     log: File,
     engine: BlockStm,
     blocks: Vec<Block>,
+    block_index: HashMap<[u8; 32], u64>,
     tx_index: HashMap<[u8; 32], (u64, usize)>,
 }
 
@@ -102,8 +103,10 @@ impl Node {
                 .map_err(|e| e.to_string())?,
             engine: BlockStm::default(),
             blocks: Vec::new(),
+            block_index: HashMap::new(),
             tx_index: HashMap::new(),
         };
+        node.block_index.insert(node.head.hash, 0);
         node.blocks.push(Block {
             number: 0,
             hash: node.head.hash,
@@ -224,7 +227,7 @@ impl Node {
     }
 
     pub fn block_by_hash(&self, hash: &[u8; 32]) -> Option<&Block> {
-        self.blocks.iter().rev().find(|block| block.hash == *hash)
+        self.block(*self.block_index.get(hash)?)
     }
 
     /// The block holding a transaction and its index in that block.
@@ -347,6 +350,7 @@ impl Node {
             hash: keccak256(&header).0,
             timestamp,
         };
+        self.block_index.insert(self.head.hash, number);
         for (index, receipt) in output.receipts.iter().enumerate() {
             self.tx_index.insert(receipt.tx_hash, (number, index));
         }

@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use alloy_primitives::{b256, keccak256, Address, Bytes, TxKind, B256, U256};
-use jsonrpsee::server::{RpcModule, Server, ServerHandle};
+use jsonrpsee::server::{RandomStringIdProvider, RpcModule, Server, ServerConfig, ServerHandle};
 use jsonrpsee::types::{ErrorObjectOwned, Params};
 use revm::context::result::ExecutionResult;
 use revm::context::TxEnv;
@@ -67,7 +67,10 @@ impl Rpc {
 
 /// Serves `rpc` on `addr` and returns the bound address.
 pub async fn serve(rpc: Arc<Rpc>, addr: SocketAddr) -> std::io::Result<(SocketAddr, ServerHandle)> {
-    let server = Server::builder().build(addr).await?;
+    let config = ServerConfig::builder()
+        .set_id_provider(RandomStringIdProvider::new(16))
+        .build();
+    let server = Server::builder().set_config(config).build(addr).await?;
     let addr = server.local_addr()?;
     Ok((addr, server.start(module(rpc))))
 }
@@ -420,7 +423,7 @@ fn get_logs(node: &Node, filter: &Value) -> RpcResult {
         ),
     };
     let to = to.min(node.head().number);
-    if from > to.saturating_add(1) || to.saturating_sub(from) >= MAX_LOG_BLOCKS {
+    if to.saturating_sub(from) >= MAX_LOG_BLOCKS {
         return Err(invalid(format!(
             "block range must be at most {MAX_LOG_BLOCKS} blocks"
         )));

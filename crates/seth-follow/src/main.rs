@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Error, ErrorKind, Read, Result, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{env, fs, process::ExitCode};
@@ -57,6 +58,7 @@ struct Computed {
 }
 
 /// Why following stopped for good, as opposed to a peer failing.
+#[derive(Debug)]
 enum Halt {
     Fatal(String),
     Peer(Error),
@@ -150,9 +152,16 @@ impl Chain {
     }
 
     /// Compares an AppQC with the road it certifies, already executed.
+    /// Each app hash chains its predecessor, so a match also confirms every
+    /// earlier road; an AppQC at or below the checked road adds nothing.
     fn check(&mut self, road: u64, signed: Hash) -> std::result::Result<(), Halt> {
-        let Some(c) = self.computed.get(&road) else {
+        if road <= self.checked {
             return Ok(());
+        }
+        let Some(c) = self.computed.get(&road) else {
+            return Err(Halt::Fatal(format!(
+                "road {road}: AppQC for a road whose hashes are no longer kept"
+            )));
         };
         if c.app != signed {
             return Err(Halt::Fatal(format!(
@@ -285,7 +294,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         }
         chain.data = Some(dir);
     }
-    let seed = seed().map_err(|e| format!("node key: {e}"))?;
+    let seed = seed(chain.data.as_deref()).map_err(|e| format!("node key: {e}"))?;
     for peer in peers.iter().cycle() {
         match follow(&mut chain, peer, &seed).await {
             Halt::Fatal(why) => return Err(why),
@@ -412,10 +421,39 @@ fn read_bytes(r: &mut impl Read) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// A fresh node key: a follower needs no identity across restarts.
-fn seed() -> Result<[u8; 32]> {
+/// The node key seed, kept in `dir/node_key` so the follower keeps its
+/// identity across restarts; without a data directory each run gets a new one.
+fn seed(dir: Option<&Path>) -> Result<[u8; 32]> {
+    let Some(dir) = dir else {
+        return random();
+    };
+    let file = dir.join("node_key");
+    match fs::read(&file) {
+        Ok(seed) => seed
+            .try_into()
+            .map_err(|_| invalid(format!("{} is not 32 bytes", file.display()))),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let seed = random()?;
+            let tmp = dir.join("node_key.tmp");
+            let mut w = File::options()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            w.write_all(&seed)?;
+            w.sync_all()?;
+            fs::rename(&tmp, &file)?;
+            File::open(dir)?.sync_all()?;
+            Ok(seed)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn random() -> Result<[u8; 32]> {
     let mut seed = [0; 32];
-    fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
+    File::open("/dev/urandom")?.read_exact(&mut seed)?;
     Ok(seed)
 }
 
@@ -541,15 +579,9 @@ mod tests {
         assert!(epochs.epoch(u64::MAX).is_none());
     }
 
-    #[test]
-    fn saved_state_restores_exactly() {
-        let dir = env::temp_dir().join(format!("seth-follow-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let entries = Entries::from([
-            (vec![1, 2], (Database::Account, vec![3; 40])),
-            (vec![4], (Database::Misc, vec![])),
-        ]);
-        let chain = Chain {
+    /// A chain at road 9 that executed roads 6 to 8 and checked up to road 6.
+    fn chain() -> Chain {
+        Chain {
             engine: Box::new(Sequential),
             network: Network::giga_testnet_0(1),
             epochs: Ungoverned(Genesis {
@@ -561,7 +593,7 @@ mod tests {
                 .unwrap(),
                 first_road: 1,
             }),
-            state: FlatState::from_entries(entries.clone()),
+            state: FlatState::new(),
             tip: Tip {
                 app_hash: [5; 32],
                 legacy_hash: [6; 32],
@@ -583,7 +615,42 @@ mod tests {
             checked: 6,
             data: None,
             saved: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn app_qcs_only_move_the_checked_road_forward() {
+        let mut c = chain();
+        c.check(8, [8; 32]).unwrap();
+        c.check(7, [0; 32]).unwrap();
+        assert_eq!(c.checked, 8);
+        assert!(matches!(chain().check(7, [0; 32]), Err(Halt::Fatal(_))));
+        let mut c = chain();
+        c.computed.remove(&7);
+        assert!(matches!(c.check(7, [7; 32]), Err(Halt::Fatal(_))));
+    }
+
+    #[test]
+    fn node_key_survives_restarts() {
+        let dir = env::temp_dir().join(format!("seth-follow-key-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let seed = super::seed(Some(&dir)).unwrap();
+        assert_eq!(super::seed(Some(&dir)).unwrap(), seed);
+        fs::write(dir.join("node_key"), [1; 31]).unwrap();
+        assert!(super::seed(Some(&dir)).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saved_state_restores_exactly() {
+        let dir = env::temp_dir().join(format!("seth-follow-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let entries = Entries::from([
+            (vec![1, 2], (Database::Account, vec![3; 40])),
+            (vec![4], (Database::Misc, vec![])),
+        ]);
+        let mut chain = chain();
+        chain.state = FlatState::from_entries(entries.clone());
         chain.save(&dir).unwrap();
         let (next, checked, tip, computed, state) = restore(&dir).unwrap().unwrap();
         assert_eq!((next, checked), (9, 6));

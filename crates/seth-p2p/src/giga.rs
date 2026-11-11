@@ -7,6 +7,7 @@ use std::io::Result;
 
 use prost::Message;
 
+use crate::autobahn::{Block, GetBlockReq, GetBlockResp, LaneBlockPos, StreamQcsReq};
 use crate::mux::{Config, Kind, KindConfig, Mux, Stream};
 
 const KB: u64 = 1024;
@@ -110,13 +111,43 @@ pub struct PingReq {}
 #[derive(Clone, PartialEq, Message)]
 pub struct PingResp {}
 
+/// Opens a stream of every FullCommitQC from road index `next` on; read them
+/// with `recv_msg::<FullCommitQc>`.
+pub async fn stream_full_commit_qcs(mux: &Mux, next: u64) -> Result<Stream> {
+    stream_qcs(&STREAM_FULL_COMMIT_QCS, mux, next).await
+}
+
+/// Opens a stream of every AppQC from road index `next` on; read them with
+/// `recv_msg::<AppQc>`.
+pub async fn stream_app_qcs(mux: &Mux, next: u64) -> Result<Stream> {
+    stream_qcs(&STREAM_APP_QCS, mux, next).await
+}
+
+async fn stream_qcs(rpc: &Rpc, mux: &Mux, next: u64) -> Result<Stream> {
+    let s = rpc.call(mux).await?;
+    s.send_msg(&StreamQcsReq { next_block: next }).await?;
+    Ok(s)
+}
+
+/// Fetches the lane block at `offset` among the headers of road `index`'s
+/// FullCommitQC, or `None` if the peer does not have it.
+pub async fn get_block(mux: &Mux, index: u64, offset: u64) -> Result<Option<Block>> {
+    let s = GET_BLOCK.call(mux).await?;
+    let pos = LaneBlockPos {
+        index: Some(index),
+        offset: Some(offset),
+    };
+    s.send_msg(&GetBlockReq { pos: Some(pos) }).await?;
+    Ok(s.recv_msg::<GetBlockResp>().await?.block)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::autobahn::{AppProposal, AppQc, Payload};
     use crate::secret::SecretConnection;
 
-    #[tokio::test]
-    async fn client_calls_server() {
+    async fn pair() -> (Mux, Mux) {
         let (a, b) = tokio::io::duplex(1 << 16);
         let (a, b) = tokio::join!(SecretConnection::new(a), SecretConnection::new(b));
         let (a, b) = (a.unwrap(), b.unwrap());
@@ -129,6 +160,12 @@ mod tests {
             let m = client.clone();
             async move { m.run(b.reader, b.writer).await }
         });
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn client_calls_server() {
+        let (server, client) = pair().await;
         tokio::spawn(async move {
             loop {
                 let s = PING.serve(&server).await.unwrap();
@@ -141,5 +178,51 @@ mod tests {
             s.send_msg(&PingReq {}).await.unwrap();
             s.recv_msg::<PingResp>().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn fetches_qcs_and_blocks() {
+        let (server, client) = pair().await;
+        let qc = |index| AppQc {
+            vote: Some(AppProposal {
+                road_index: Some(index),
+                ..Default::default()
+            }),
+            sigs: vec![],
+        };
+        let block = Block {
+            payload: Some(Payload {
+                txs: vec![vec![7; 300 * 1024]],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        tokio::spawn({
+            let server = server.clone();
+            async move {
+                let s = STREAM_APP_QCS.serve(&server).await.unwrap();
+                let next = s.recv_msg::<StreamQcsReq>().await.unwrap().next_block;
+                for i in next..next + 25 {
+                    s.send_msg(&qc(i)).await.unwrap();
+                }
+            }
+        });
+        tokio::spawn({
+            let block = block.clone();
+            async move {
+                loop {
+                    let s = GET_BLOCK.serve(&server).await.unwrap();
+                    let pos = s.recv_msg::<GetBlockReq>().await.unwrap().pos.unwrap();
+                    let block = (pos.offset == Some(0)).then(|| block.clone());
+                    s.send_msg(&GetBlockResp { block }).await.unwrap();
+                }
+            }
+        });
+        let s = stream_app_qcs(&client, 5).await.unwrap();
+        for i in 5..30 {
+            assert_eq!(s.recv_msg::<AppQc>().await.unwrap(), qc(i));
+        }
+        assert_eq!(get_block(&client, 1, 0).await.unwrap(), Some(block));
+        assert_eq!(get_block(&client, 1, 1).await.unwrap(), None);
     }
 }

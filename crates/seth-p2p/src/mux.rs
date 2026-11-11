@@ -100,6 +100,8 @@ struct Inner {
     connects_left: HashMap<Kind, u64>,
     accepted: HashMap<Kind, VecDeque<u64>>,
     queue: BTreeMap<u64, Frame>,
+    /// Pruned streams whose received messages the caller has not read yet.
+    draining: HashMap<u64, StreamState>,
     failed: Option<String>,
 }
 
@@ -122,7 +124,10 @@ impl Inner {
             return;
         }
         let kind = s.kind;
-        self.streams.remove(&id);
+        let s = self.streams.remove(&id).expect("stream");
+        if s.recv_begin < s.recv_used {
+            self.draining.insert(id, s);
+        }
         let left = if is_connect(id) {
             &mut self.connects_left
         } else {
@@ -431,7 +436,7 @@ impl Mux {
 
     /// Opens a stream of `kind`, once the peer has capacity for one.
     pub async fn connect(&self, kind: Kind, max_msg_size: u64, window: u64) -> Result<Stream> {
-        self.known(kind)?;
+        self.known(kind, window)?;
         let id = self
             .wait(|inner| {
                 let left = inner.connects_left.get_mut(&kind).filter(|n| **n > 0)?;
@@ -453,15 +458,17 @@ impl Mux {
 
     /// Waits for the peer to open a stream of `kind`.
     pub async fn accept(&self, kind: Kind, max_msg_size: u64, window: u64) -> Result<Stream> {
-        self.known(kind)?;
+        self.known(kind, window)?;
         let id = self
             .wait(|inner| inner.accepted.get_mut(&kind)?.pop_front().map(Ok))
             .await?;
         self.open(id, max_msg_size, window).await
     }
 
-    fn known(&self, kind: Kind) -> Result<()> {
-        if self.0.cfg.kinds.contains_key(&kind) {
+    fn known(&self, kind: Kind, window: u64) -> Result<()> {
+        if window == 0 {
+            Err(Error::new(ErrorKind::InvalidInput, "zero window"))
+        } else if self.0.cfg.kinds.contains_key(&kind) {
             Ok(())
         } else {
             Err(Error::new(
@@ -472,9 +479,6 @@ impl Mux {
     }
 
     async fn open(&self, id: u64, max_msg_size: u64, window: u64) -> Result<Stream> {
-        if window == 0 {
-            return Err(Error::new(ErrorKind::InvalidInput, "zero window"));
-        }
         {
             let mut inner = self.lock();
             let s = inner.streams.get_mut(&id).ok_or_else(closed)?;
@@ -546,7 +550,16 @@ impl Stream {
             .mux
             .wait(|inner| {
                 let Some(s) = inner.streams.get_mut(&id) else {
-                    return Some(Err(closed()));
+                    let Some(s) = inner.draining.get_mut(&id) else {
+                        return Some(Err(closed()));
+                    };
+                    let window = s.recv_msgs.len() as u64;
+                    let msg = std::mem::take(&mut s.recv_msgs[(s.recv_begin % window) as usize]);
+                    s.recv_begin += 1;
+                    if s.recv_begin == s.recv_used {
+                        inner.draining.remove(&id);
+                    }
+                    return Some(Ok(msg));
                 };
                 if s.recv_begin == s.recv_used {
                     return s.closed_remote.then(|| Err(closed()));
@@ -589,6 +602,7 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.close();
+        self.mux.lock().draining.remove(&self.id);
     }
 }
 
@@ -670,5 +684,21 @@ mod tests {
         third.unwrap();
         accepted.unwrap();
         assert!(server.connect(8, 10, 1).await.is_err(), "unknown kind");
+        assert!(server.connect(7, 10, 0).await.is_err(), "zero window");
+    }
+
+    #[tokio::test]
+    async fn reads_messages_buffered_before_both_sides_close() {
+        let (server, client) = pair().await;
+        let (s, c) = tokio::join!(server.connect(7, 10, 2), client.accept(7, 10, 2));
+        let (s, c) = (s.unwrap(), c.unwrap());
+        c.send(b"one").await.unwrap();
+        c.send(b"two").await.unwrap();
+        c.close();
+        s.close();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(s.recv().await.unwrap(), b"one");
+        assert_eq!(s.recv().await.unwrap(), b"two");
+        assert!(s.recv().await.is_err());
     }
 }

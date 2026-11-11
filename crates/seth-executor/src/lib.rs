@@ -34,6 +34,9 @@ pub struct ChainSpec {
 }
 
 /// FlatKV state and its incremental lattice commitment.
+/// Physical keys a block wrote, in key order, with their previous stored values.
+pub type PriorValues = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+
 #[derive(Debug, Clone, Default)]
 pub struct FlatState {
     entries: flat::Entries,
@@ -102,9 +105,21 @@ impl FlatState {
 
     /// Applies one block of writes. On error the state is unchanged.
     pub fn apply(&mut self, height: u64, writes: &[flat::Write]) -> Result<(), String> {
+        self.apply_store("evm", height, writes).map(drop)
+    }
+
+    /// Applies one block of writes to `store` and returns every physical key
+    /// written, in key order, with its previous stored value. On error the
+    /// state is unchanged.
+    pub fn apply_store(
+        &mut self,
+        store: &str,
+        height: u64,
+        writes: &[flat::Write],
+    ) -> Result<PriorValues, String> {
         let before = writes
             .iter()
-            .map(|write| flat::physical_key("evm", &write.key).1)
+            .map(|write| flat::physical_key(store, &write.key).1)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .map(|key| {
@@ -112,7 +127,7 @@ impl FlatState {
                 (key, old)
             })
             .collect::<Vec<_>>();
-        if let Err(err) = flat::apply_block(&mut self.entries, "evm", height, writes) {
+        if let Err(err) = flat::apply_block(&mut self.entries, store, height, writes) {
             for (key, old) in before {
                 match old {
                     Some(entry) => self.entries.insert(key, entry),
@@ -163,7 +178,10 @@ impl FlatState {
                 }
             }
         }
-        Ok(())
+        Ok(before
+            .into_iter()
+            .map(|(key, old)| (key, old.map(|(_, value)| value)))
+            .collect())
     }
 
     pub fn with_account(

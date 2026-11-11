@@ -2944,6 +2944,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "hex",
+ "seth-state-layout",
  "sha2 0.10.9",
 ]
 

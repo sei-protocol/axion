@@ -7,6 +7,7 @@ version.workspace = true
 
 [dependencies]
 alloy-primitives = { workspace = true }
+seth-state-layout = { path = "../seth-state-layout" }
 sha2 = { workspace = true }
 
 [dev-dependencies]

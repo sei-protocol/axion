@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 
 use alloy_primitives::{keccak256, Address, Bloom, Bytes, TxKind, B256, U256};
+use rayon::prelude::*;
 use revm::{
     context::{result::EVMError, BlockEnv, CfgEnv, Context, JournalTr, TxEnv},
     context_interface::block::BlobExcessGasAndPrice,
@@ -20,6 +21,11 @@ use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, s
 use seth_types::OrderedBlock;
 
 pub use revm::primitives::hardfork::SpecId;
+
+/// Below these sizes, sender recovery and lattice hashing stay on the
+/// calling thread, where they cost less than waking the thread pool.
+const PARALLEL_TXS: usize = 2;
+const PARALLEL_WRITES: usize = 32;
 
 /// Executor configuration for the Giga EVM-only state transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,17 +124,36 @@ impl FlatState {
             }
             return Err(err);
         }
-        let mut code_changed = false;
-        for (key, old) in &before {
+        let entries = &self.entries;
+        let hash = |mut delta: LtHash,
+                    (key, old): &(Vec<u8>, Option<(flat::Database, Vec<u8>)>)| {
             let old = old.as_ref().map(|(_, value)| value.as_slice());
-            let new = self.entries.get(key).map(|(_, value)| value.as_slice());
+            let new = entries.get(key).map(|(_, value)| value.as_slice());
             if old != new {
-                self.lattice.update(key, old, new);
-                code_changed |= key.starts_with(b"evm/\x07");
+                delta.update(key, old, new);
             }
-        }
-        if code_changed {
-            self.code_by_hash = code_index(&self.entries);
+            delta
+        };
+        let delta = if before.len() < PARALLEL_WRITES {
+            before.iter().fold(LtHash::new(), hash)
+        } else {
+            before
+                .par_iter()
+                .fold(LtHash::new, hash)
+                .reduce(LtHash::new, |mut left, right| {
+                    left.merge(&right);
+                    left
+                })
+        };
+        self.lattice.merge(&delta);
+        for (key, _) in &before {
+            if let Some((hash, code)) = self
+                .entries
+                .get(key)
+                .and_then(|(_, value)| code_entry(key, value))
+            {
+                self.code_by_hash.entry(hash).or_insert(code);
+            }
         }
         Ok(())
     }
@@ -324,20 +349,27 @@ pub fn execute_block(
     if block.context.gas_limit == 0 {
         return Err(BlockError::ZeroGasLimit);
     }
-    let decoded = block
-        .txs
-        .iter()
-        .enumerate()
-        .map(|(index, raw)| {
-            decode(raw)
-                .map_err(|error| BlockError::InvalidTx {
-                    index,
-                    tx_hash: None,
-                    reason: InvalidTx::Decode(error.to_string()),
-                })
-                .and_then(|tx| validate_decoded(index, tx, chain))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let decode_one = |(index, raw): (usize, &Vec<u8>)| {
+        decode(raw)
+            .map_err(|error| BlockError::InvalidTx {
+                index,
+                tx_hash: None,
+                reason: InvalidTx::Decode(error.to_string()),
+            })
+            .and_then(|tx| validate_decoded(index, tx, chain))
+    };
+    let decoded = if block.txs.len() < PARALLEL_TXS {
+        block
+            .txs
+            .iter()
+            .enumerate()
+            .map(decode_one)
+            .collect::<Vec<_>>()
+    } else {
+        block.txs.par_iter().enumerate().map(decode_one).collect()
+    }
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()?;
 
     let cache = CacheDB::new(BlockDb {
         state,
@@ -679,15 +711,12 @@ fn diff_writes(
 
 impl FlatState {
     fn storage_slots(&self, addr: &[u8; 20]) -> BTreeSet<[u8; 32]> {
+        let prefix = [&b"evm/\x03"[..], addr].concat();
         self.entries
-            .keys()
-            .filter_map(|key| {
-                if key.len() == 57 && key.starts_with(b"evm/\x03") && key[5..25] == addr[..] {
-                    key[25..].try_into().ok()
-                } else {
-                    None
-                }
-            })
+            .range(prefix.clone()..)
+            .map(|(key, _)| key)
+            .take_while(|key| key.starts_with(&prefix))
+            .filter_map(|key| key.get(25..).and_then(|slot| slot.try_into().ok()))
             .collect()
     }
 }
@@ -695,15 +724,17 @@ impl FlatState {
 fn code_index(entries: &flat::Entries) -> BTreeMap<[u8; 32], Vec<u8>> {
     entries
         .iter()
-        .filter_map(|(key, (_, value))| {
-            if key.len() == 25 && key.starts_with(b"evm/\x07") {
-                let code = value.get(9..)?;
-                Some((keccak256(code).0, code.to_vec()))
-            } else {
-                None
-            }
-        })
+        .filter_map(|(key, (_, value))| code_entry(key, value))
         .collect()
+}
+
+fn code_entry(key: &[u8], value: &[u8]) -> Option<([u8; 32], Vec<u8>)> {
+    if key.len() == 25 && key.starts_with(b"evm/\x07") {
+        let code = value.get(9..)?;
+        Some((keccak256(code).0, code.to_vec()))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -730,6 +761,30 @@ mod tests {
         assert!(state.apply(1, &writes).is_err());
         assert!(state.entries().is_empty());
         assert_eq!(state.checksum(), FlatState::new().checksum());
+    }
+
+    #[test]
+    fn parallel_lattice_update_matches_recomputed_checksum() {
+        let mut state = FlatState::new();
+        let balance = |seed: u8| flat::Write {
+            key: balance_key(&[seed; 20]).to_vec(),
+            value: Some(vec![seed; 32]),
+        };
+        let writes = (1..=PARALLEL_WRITES as u8 * 2)
+            .map(balance)
+            .collect::<Vec<_>>();
+        state.apply(1, &writes).expect("insert");
+        let updates = writes
+            .iter()
+            .enumerate()
+            .map(|(index, write)| flat::Write {
+                key: write.key.clone(),
+                value: (index % 2 == 0).then(|| vec![0xee; 32]),
+            })
+            .collect::<Vec<_>>();
+        state.apply(2, &updates).expect("update and delete");
+        let recomputed = FlatState::from_entries(state.entries().clone());
+        assert_eq!(state.checksum(), recomputed.checksum());
     }
 
     fn block(txs: Vec<Vec<u8>>) -> OrderedBlock {

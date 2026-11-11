@@ -2,6 +2,7 @@
 //! in SIP-6 canonical order and executed with Block-STM. Blocks are appended
 //! to a log in the data directory and replayed on restart.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write as _};
 use std::path::Path;
@@ -29,6 +30,7 @@ pub struct Node {
     state: FlatState,
     head: Head,
     pool: Vec<(Vec<u8>, DecodedTx)>,
+    pooled: HashSet<[u8; 32]>,
     log: File,
     engine: BlockStm,
 }
@@ -65,6 +67,7 @@ impl Node {
                 timestamp: field("timestamp").unwrap_or(0),
             },
             pool: Vec::new(),
+            pooled: HashSet::new(),
             log: OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -80,7 +83,10 @@ impl Node {
                 .as_array()
                 .ok_or("log entry without txs")?
                 .iter()
-                .map(|tx| hex::decode(tx.as_str().unwrap_or_default()).map_err(|e| e.to_string()))
+                .map(|tx| {
+                    hex::decode(tx.as_str().ok_or("log entry tx is not a string")?)
+                        .map_err(|e| e.to_string())
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let timestamp = entry["timestamp"]
                 .as_u64()
@@ -110,7 +116,7 @@ impl Node {
             return Err("nonce too low".to_owned());
         }
         let hash = tx.hash;
-        if !self.pool.iter().any(|(_, pooled)| pooled.hash == hash) {
+        if self.pooled.insert(hash) {
             self.pool.push((raw, tx));
         }
         Ok(hash)
@@ -157,8 +163,13 @@ impl Node {
         }
         let state = &self.state;
         let mut included = included.into_iter();
+        let pooled = &mut self.pooled;
         self.pool.retain(|(_, tx)| {
-            !included.next().unwrap_or(false) && tx.nonce() >= state.nonce(&tx.sender)
+            let keep = !included.next().unwrap_or(false) && tx.nonce() >= state.nonce(&tx.sender);
+            if !keep {
+                pooled.remove(&tx.hash);
+            }
+            keep
         });
         Ok(output)
     }

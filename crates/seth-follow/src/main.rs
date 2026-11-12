@@ -41,6 +41,9 @@ const RECONNECT: Duration = Duration::from_secs(1);
 const STALL: Duration = Duration::from_secs(60);
 /// Roads whose hashes are kept to check AppQCs that arrive after them.
 const KEEP: u64 = 4096;
+/// The most AppQCs queued ahead of execution. More than one lets a new
+/// validator's AppQCs in ahead of a distant one an earlier validator sent.
+const QUEUED_APP_QCS: usize = 64;
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// Checked roads between saves of the state to `--data`.
 const SAVE_EVERY: u64 = 1000;
@@ -107,6 +110,10 @@ struct Chain {
     next: u64,
     computed: BTreeMap<u64, Computed>,
     checked: u64,
+    /// AppQCs for roads not executed yet. They outlive the peer that sent
+    /// them, and a stream is read only while fewer than [`QUEUED_APP_QCS`]
+    /// are queued.
+    signed: BTreeMap<u64, Hash>,
     store: Option<Store>,
     /// Physical keys written since the last save.
     dirty: BTreeSet<Vec<u8>>,
@@ -170,11 +177,39 @@ impl Chain {
     /// Compares an AppQC with the road it certifies, already executed.
     /// Each app hash chains its predecessor, so a match also confirms every
     /// earlier road; an AppQC at or below the checked road adds nothing.
-    fn check(&mut self, road: u64, signed: Hash) -> std::result::Result<(), Halt> {
-        if road <= self.checked {
-            return Ok(());
+    /// Checks an AppQC against the computed app hash, or queues it until its
+    /// road executes.
+    fn receive(&mut self, road: u64, signed: Hash) -> std::result::Result<(), Halt> {
+        if road < self.next {
+            return self.check(road, signed);
         }
+        match self.signed.insert(road, signed) {
+            Some(other) if other != signed => Err(Halt::Fatal(format!(
+                "road {road}: the committee signed both app hash {} and {}",
+                hex::encode(other),
+                hex::encode(signed)
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Checks the queued AppQCs whose roads have executed.
+    fn settle(&mut self) -> std::result::Result<(), Halt> {
+        while let Some((road, signed)) = self.signed.pop_first() {
+            if road >= self.next {
+                self.signed.insert(road, signed);
+                break;
+            }
+            self.check(road, signed)?;
+        }
+        Ok(())
+    }
+
+    fn check(&mut self, road: u64, signed: Hash) -> std::result::Result<(), Halt> {
         let Some(c) = self.computed.get(&road) else {
+            if road <= self.checked {
+                return Ok(());
+            }
             return Err(Halt::Fatal(format!(
                 "road {road}: AppQC for a road whose hashes are no longer kept"
             )));
@@ -189,6 +224,9 @@ impl Chain {
                 hex::encode(c.bud),
                 hex::encode(c.receipts),
             )));
+        }
+        if road <= self.checked {
+            return Ok(());
         }
         self.checked = road;
         METRICS.checked_road.store(road, Relaxed);
@@ -266,6 +304,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         next: first_road,
         computed: BTreeMap::new(),
         checked: first_road - 1,
+        signed: BTreeMap::new(),
         store: None,
         dirty: BTreeSet::new(),
         saved: first_road - 1,
@@ -435,30 +474,24 @@ async fn follow(chain: &mut Chain, peer: &Peer, seed: &[u8; 32]) -> Halt {
         let mut follower = tokio::time::timeout(DIAL_TIMEOUT, follower)
             .await
             .map_err(|_| Error::new(ErrorKind::TimedOut, "no FullCommitQC stream"))??;
-        let mut pending = None;
         let (mut logged, mut logged_road) = (Instant::now(), chain.next);
         loop {
             let road = tokio::time::timeout(STALL, follower.next())
                 .await
                 .map_err(|_| Error::new(ErrorKind::TimedOut, "no road for a minute"))??;
             chain.apply(road)?;
-            loop {
-                let (road, hash) = match pending {
-                    Some(qc) => qc,
-                    None => match rx.try_recv() {
-                        Ok(qc) => qc?,
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            return Err(invalid("AppQC stream ended").into())
-                        }
-                    },
-                };
-                if road >= chain.next {
-                    pending = Some((road, hash));
-                    break;
+            chain.settle()?;
+            while chain.signed.len() < QUEUED_APP_QCS {
+                match rx.try_recv() {
+                    Ok(qc) => {
+                        let (road, hash) = qc?;
+                        chain.receive(road, hash)?;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        return Err(invalid("AppQC stream ended").into())
+                    }
                 }
-                pending = None;
-                chain.check(road, hash)?;
             }
             if chain.next - chain.checked > KEEP {
                 return Err(invalid(format!("no AppQC since road {}", chain.checked)).into());
@@ -530,35 +563,58 @@ mod tests {
                 block_hash: [7; 32],
             },
             next: 9,
-            computed: (6..9)
-                .map(|road| {
-                    let h = [road as u8; 32];
-                    let c = Computed {
-                        app: h,
-                        state: h,
-                        bud: h,
-                        receipts: h,
-                    };
-                    (road, c)
-                })
-                .collect(),
+            computed: (6..9).map(|road| (road, computed(road))).collect(),
             checked: 6,
+            signed: BTreeMap::new(),
             store: None,
             dirty: BTreeSet::new(),
             saved: 0,
         }
     }
 
+    fn computed(road: u64) -> Computed {
+        let h = [road as u8; 32];
+        Computed {
+            app: h,
+            state: h,
+            bud: h,
+            receipts: h,
+        }
+    }
+
     #[test]
-    fn app_qcs_only_move_the_checked_road_forward() {
+    fn app_qcs_are_checked_in_road_order_whatever_order_they_arrive_in() {
         let mut c = chain();
-        c.check(8, [8; 32]).unwrap();
-        c.check(7, [0; 32]).unwrap();
+        c.receive(10, [10; 32]).unwrap();
+        c.receive(10, [10; 32]).unwrap();
+        c.receive(8, [8; 32]).unwrap();
+        c.receive(7, [7; 32]).unwrap();
+        c.receive(5, [0; 32]).unwrap();
+        assert_eq!((c.checked, c.signed.len()), (8, 1));
+        c.settle().unwrap();
         assert_eq!(c.checked, 8);
-        assert!(matches!(chain().check(7, [0; 32]), Err(Halt::Fatal(_))));
+        c.computed.extend([(9, computed(9)), (10, computed(10))]);
+        c.next = 11;
+        c.settle().unwrap();
+        assert_eq!((c.checked, c.signed.len()), (10, 0));
+    }
+
+    #[test]
+    fn halts_on_app_qcs_it_cannot_agree_with() {
+        let fatal = |r: std::result::Result<(), Halt>| matches!(r, Err(Halt::Fatal(_)));
+        assert!(fatal(chain().receive(7, [0; 32])));
+        let mut c = chain();
+        c.receive(8, [8; 32]).unwrap();
+        assert!(
+            fatal(c.receive(7, [0; 32])),
+            "conflicts with a checked road"
+        );
+        let mut c = chain();
+        c.receive(10, [10; 32]).unwrap();
+        assert!(fatal(c.receive(10, [0; 32])), "two hashes for one road");
         let mut c = chain();
         c.computed.remove(&7);
-        assert!(matches!(c.check(7, [7; 32]), Err(Halt::Fatal(_))));
+        assert!(fatal(c.receive(7, [7; 32])), "hashes no longer kept");
     }
 
     #[test]

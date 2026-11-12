@@ -27,6 +27,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
 
+mod import;
 mod metrics;
 mod store;
 use metrics::{Metrics, METRICS};
@@ -34,7 +35,7 @@ use store::Store;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--first-road N] \
                      [--gas-limit GAS] [--data DIR] [--metrics host:port] \
-                     [--sequential]";
+                     [--sequential] [--import DUMP --app-hash HEX]";
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT: Duration = Duration::from_secs(1);
 /// How long a peer may go without finalising a road before trying another.
@@ -258,6 +259,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
     let config = args.next().ok_or(USAGE)?;
     let (mut peer, mut first_road, mut gas_limit, mut data, mut metrics, mut sequential) =
         (None, 1, 30_000_000_000, None, None, false);
+    let (mut dump, mut app_hash) = (None, None);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(USAGE);
         match arg.as_str() {
@@ -272,8 +274,16 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
             "--data" => data = Some(PathBuf::from(value()?)),
             "--metrics" => metrics = Some(value()?),
             "--sequential" => sequential = true,
+            "--import" => dump = Some(PathBuf::from(value()?)),
+            "--app-hash" => {
+                let hash = hex::decode(value()?).ok().and_then(|h| h.try_into().ok());
+                app_hash = Some(hash.ok_or(USAGE)?);
+            }
             _ => return Err(USAGE.into()),
         }
+    }
+    if dump.is_some() != app_hash.is_some() || (dump.is_some() && data.is_none()) {
+        return Err(USAGE.into());
     }
     let (committee, mut peers) = load(&config).map_err(|e| format!("{config}: {e}"))?;
     if let Some(address) = peer {
@@ -306,6 +316,14 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
         let store = Store::open(dir).map_err(|e| at(&e))?;
+        if let (Some(dump), Some(app_hash)) = (&dump, app_hash) {
+            if store.has_tip().map_err(|e| at(&e))? {
+                return Err(at(&"holds state already; import into an empty directory"));
+            }
+            let road = import::import(dump, &store, app_hash, gas_limit)
+                .map_err(|e| format!("{}: {e}", dump.display()))?;
+            println!("imported the state of road {road}");
+        }
         if let Some((next, checked, tip, computed, state)) = store.load().map_err(|e| at(&e))? {
             println!("resuming at road {next}, checked up to road {checked}");
             (chain.next, chain.checked, chain.tip) = (next, checked, tip);

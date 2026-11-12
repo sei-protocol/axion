@@ -584,8 +584,9 @@ fn fee_history(node: &dyn Chain, args: &[Value]) -> RpcResult {
         arg(args, 0).and_then(|count| count.as_u64().map_or_else(|| u64_quantity(count), Ok))?;
     let newest = block_number(node, arg(args, 1)?)?.min(node.head().number);
     let count = count.clamp(1, 1_024).min(newest + 1);
-    let oldest = newest + 1 - count;
-    let blocks = (oldest..=newest).filter_map(|number| node.block(number));
+    let blocks: Vec<_> = (newest + 1 - count..=newest)
+        .filter_map(|number| node.block(number))
+        .collect();
     let percentiles = args.get(2).and_then(Value::as_array).map_or(0, Vec::len);
     if percentiles > MAX_PERCENTILES {
         return Err(invalid(format!(
@@ -593,15 +594,13 @@ fn fee_history(node: &dyn Chain, args: &[Value]) -> RpcResult {
         )));
     }
     Ok(json!({
-        "oldestBlock": quantity(oldest),
-        "baseFeePerGas": vec!["0x0"; usize::try_from(count).unwrap_or(0) + 1],
+        "oldestBlock": quantity(blocks.first().map_or(newest + 1, |block| block.number)),
+        "baseFeePerGas": vec!["0x0"; blocks.len() + 1],
         "gasUsedRatio": blocks
-            .clone()
+            .iter()
             .map(|block| block.gas_used as f64 / block.gas_limit as f64)
             .collect::<Vec<_>>(),
-        "reward": blocks
-            .map(|_| vec![quantity(GAS_PRICE); percentiles])
-            .collect::<Vec<_>>(),
+        "reward": vec![vec![quantity(GAS_PRICE); percentiles]; blocks.len()],
     }))
 }
 

@@ -41,6 +41,9 @@ const RECONNECT: Duration = Duration::from_secs(1);
 const STALL: Duration = Duration::from_secs(60);
 /// Roads whose hashes are kept to check AppQCs that arrive after them.
 const KEEP: u64 = 4096;
+/// The most AppQCs queued ahead of execution. More than one lets a new
+/// validator's AppQCs in ahead of a distant one an earlier validator sent.
+const QUEUED_APP_QCS: usize = 64;
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// Checked roads between saves of the state to `--data`.
 const SAVE_EVERY: u64 = 1000;
@@ -108,7 +111,8 @@ struct Chain {
     computed: BTreeMap<u64, Computed>,
     checked: u64,
     /// AppQCs for roads not executed yet. They outlive the peer that sent
-    /// them, and no more is taken from a stream while one is queued.
+    /// them, and a stream is read only while fewer than [`QUEUED_APP_QCS`]
+    /// are queued.
     signed: BTreeMap<u64, Hash>,
     store: Option<Store>,
     /// Physical keys written since the last save.
@@ -477,7 +481,7 @@ async fn follow(chain: &mut Chain, peer: &Peer, seed: &[u8; 32]) -> Halt {
                 .map_err(|_| Error::new(ErrorKind::TimedOut, "no road for a minute"))??;
             chain.apply(road)?;
             chain.settle()?;
-            while chain.signed.is_empty() {
+            while chain.signed.len() < QUEUED_APP_QCS {
                 match rx.try_recv() {
                     Ok(qc) => {
                         let (road, hash) = qc?;

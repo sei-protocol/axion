@@ -562,7 +562,10 @@ fn receipt(
         tx_hash: tx.hash,
         tx_index: index,
         sender: tx.sender,
-        contract_address: result.created_address().map(|address| address.into_array()),
+        contract_address: tx
+            .to()
+            .is_none()
+            .then(|| Address::from(tx.sender).create(tx.nonce()).into_array()),
     }
 }
 
@@ -787,8 +790,7 @@ mod tests {
     }
 
     fn signed_transfer() -> (Vec<u8>, [u8; 20]) {
-        let signer = SigningKey::from_slice(&[1; 32]).expect("signer");
-        let tx = TxEip1559 {
+        sign(TxEip1559 {
             chain_id: 713_715,
             nonce: 0,
             max_priority_fee_per_gas: 1,
@@ -798,7 +800,11 @@ mod tests {
             value: U256::from(100u64),
             access_list: Default::default(),
             input: Bytes::new(),
-        };
+        })
+    }
+
+    fn sign(tx: TxEip1559) -> (Vec<u8>, [u8; 20]) {
+        let signer = SigningKey::from_slice(&[1; 32]).expect("signer");
         let hash = tx.signature_hash();
         let (sig, recid) = signer
             .sign_prehash_recoverable(hash.as_slice())
@@ -985,6 +991,49 @@ mod tests {
         assert_eq!(
             state.balance(&[0xd2; 20]),
             U256::from(output.receipts[0].gas_used as u128 * 8)
+        );
+    }
+
+    #[test]
+    fn failed_creation_reports_its_contract_address() {
+        let (raw, sender) = sign(TxEip1559 {
+            chain_id: 713_715,
+            nonce: 0,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 10,
+            gas_limit: 100_000,
+            to: TxKind::Create,
+            value: U256::ZERO,
+            access_list: Default::default(),
+            // PUSH1 0 PUSH1 0 REVERT
+            input: Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xfd]),
+        });
+        let mut state = FlatState::new();
+        let balance = U256::from(10_000_000u64).to_be_bytes::<32>().to_vec();
+        state
+            .apply(
+                1,
+                &[flat::Write {
+                    key: balance_key(&sender).to_vec(),
+                    value: Some(balance),
+                }],
+            )
+            .expect("fund sender");
+        let output = execute_block(
+            &mut state,
+            &block(vec![raw]),
+            &ChainSpec {
+                chain_id: 713_715,
+                spec: SpecId::PRAGUE,
+                min_gas_price: 0,
+                missing_account_balance: U256::ZERO,
+            },
+        )
+        .expect("creation");
+        assert!(!output.receipts[0].status);
+        assert_eq!(
+            output.receipts[0].contract_address,
+            Some(Address::from(sender).create(0).into_array())
         );
     }
 

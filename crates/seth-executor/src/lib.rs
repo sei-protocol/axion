@@ -10,13 +10,14 @@ use std::sync::Arc;
 
 use alloy_primitives::{keccak256, Address, Bloom, Bytes, B256, U256};
 use rayon::prelude::*;
-use revm::state::{AccountInfo, Bytecode};
+use revm::state::Bytecode;
 use seth_engine::{effective_gas_price, AccountChange, Engine, Env, Outcome, PreState, Sequential};
 use seth_evm_tx::{check_chain_id, decode, DecodedTx, TxError};
 use seth_lthash::LtHash;
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
 use seth_types::OrderedBlock;
 
+pub use revm::state::AccountInfo;
 pub use seth_engine::SpecId;
 
 // Below these sizes, sender recovery and lattice hashing stay on the
@@ -33,13 +34,7 @@ pub struct ChainSpec {
     pub spec: SpecId,
     /// Minimum effective gas price in wei; a transaction below it invalidates the block.
     pub min_gas_price: u128,
-    /// Balance an account with no state reads as. Zero in the specification;
-    /// giga-testnet-0 funds every new account.
-    pub missing_account_balance: U256,
 }
-
-/// Physical keys a block wrote, in key order, with their previous stored values.
-pub type PriorValues = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
 /// A stored row: its database and value.
 pub type Row = (flat::Database, Vec<u8>);
@@ -197,18 +192,16 @@ impl FlatState {
 
     /// Applies one block of writes. On error the state is unchanged.
     pub fn apply(&mut self, height: u64, writes: &[flat::Write]) -> Result<(), String> {
-        self.apply_store("evm", height, writes).map(drop)
+        self.apply_store("evm", height, writes)
     }
 
-    /// Applies one block of writes to `store` and returns every physical key
-    /// written, in key order, with its previous stored value. On error the
-    /// state is unchanged.
+    /// Applies one block of writes to `store`. On error the state is unchanged.
     pub fn apply_store(
         &mut self,
         store: &str,
         height: u64,
         writes: &[flat::Write],
-    ) -> Result<PriorValues, String> {
+    ) -> Result<(), String> {
         let before = writes
             .iter()
             .map(|write| flat::physical_key(store, &write.key).1)
@@ -275,10 +268,7 @@ impl FlatState {
                 }
             }
         }
-        Ok(before
-            .into_iter()
-            .map(|(key, old)| (key, old.map(|(_, value)| value)))
-            .collect())
+        Ok(())
     }
 
     pub fn with_account(
@@ -345,18 +335,21 @@ impl FlatState {
     }
 }
 
-/// FlatState as execution sees it: an account with no row reads as holding
-/// `balance`.
-struct Funded<'a> {
+/// What an account with no state reads as during execution.
+pub type Absent = dyn Fn(Address) -> Option<AccountInfo> + Sync;
+
+/// FlatState as execution sees it: an account with no row reads as `absent`
+/// says.
+struct WithAbsent<'a> {
     state: &'a FlatState,
-    balance: U256,
+    absent: &'a Absent,
 }
 
-impl PreState for Funded<'_> {
+impl PreState for WithAbsent<'_> {
     fn account(&self, address: Address) -> Option<AccountInfo> {
         self.state
             .account(address)
-            .or_else(|| (!self.balance.is_zero()).then(|| AccountInfo::from_balance(self.balance)))
+            .or_else(|| (self.absent)(address))
     }
 
     fn storage(&self, address: Address, slot: U256) -> U256 {
@@ -442,7 +435,6 @@ pub struct BlockOutput {
     pub gas_used: u64,
     pub writes: Vec<flat::Write>,
     pub evm_lattice: [u8; 32],
-    pub prior: PriorValues,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -480,6 +472,46 @@ pub fn execute_block_with(
     block: &OrderedBlock,
     chain: &ChainSpec,
 ) -> Result<BlockOutput, BlockError> {
+    execute_block_over(engine, state, &|_| None, block, chain)
+}
+
+/// [`execute_block_with`], where an account with no state reads as `absent`
+/// says instead of as empty.
+pub fn execute_block_over(
+    engine: &dyn Engine,
+    state: &mut FlatState,
+    absent: &Absent,
+    block: &OrderedBlock,
+    chain: &ChainSpec,
+) -> Result<BlockOutput, BlockError> {
+    let planned = plan_block(engine, state, absent, block, chain)?;
+    state
+        .apply(block.context.number, &planned.writes)
+        .map_err(BlockError::Internal)?;
+    Ok(BlockOutput {
+        receipts: planned.receipts,
+        gas_used: planned.gas_used,
+        evm_lattice: state.checksum(),
+        writes: planned.writes,
+    })
+}
+
+/// A block's receipts and `evm` store writes, not yet applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Planned {
+    pub receipts: Vec<Receipt>,
+    pub gas_used: u64,
+    pub writes: Vec<flat::Write>,
+}
+
+/// Executes `block` on `state` without changing it.
+pub fn plan_block(
+    engine: &dyn Engine,
+    state: &FlatState,
+    absent: &Absent,
+    block: &OrderedBlock,
+    chain: &ChainSpec,
+) -> Result<Planned, BlockError> {
     if block.context.gas_limit == 0 {
         return Err(BlockError::ZeroGasLimit);
     }
@@ -531,14 +563,7 @@ pub fn execute_block_with(
         }
     }
     let output = engine
-        .execute(
-            &env,
-            &decoded,
-            &Funded {
-                state,
-                balance: chain.missing_account_balance,
-            },
-        )
+        .execute(&env, &decoded, &WithAbsent { state, absent })
         .map_err(|error| BlockError::Internal(error.0))?;
     if output.outcomes.len() != decoded.len() {
         return Err(BlockError::Internal(
@@ -561,16 +586,11 @@ pub fn execute_block_with(
             }
         })
         .collect();
-    let writes = diff_writes(state, chain.missing_account_balance, &output.changes)?;
-    let prior = state
-        .apply_store("evm", block.context.number, &writes)
-        .map_err(BlockError::Internal)?;
-    Ok(BlockOutput {
+    let writes = diff_writes(state, absent, &output.changes)?;
+    Ok(Planned {
         receipts,
         gas_used: cumulative,
-        evm_lattice: state.checksum(),
         writes,
-        prior,
     })
 }
 
@@ -667,12 +687,12 @@ fn receipt(
 
 fn diff_writes(
     original: &FlatState,
-    missing_balance: U256,
+    absent: &Absent,
     changes: &BTreeMap<Address, AccountChange>,
 ) -> Result<Vec<flat::Write>, BlockError> {
     let per_account = |(address, change): (&Address, &AccountChange)| {
         let mut writes = Vec::new();
-        account_writes(original, missing_balance, address, change, &mut writes).map(|()| writes)
+        account_writes(original, absent, address, change, &mut writes).map(|()| writes)
     };
     let mut writes = if changes.len() < PARALLEL_WRITES {
         changes
@@ -694,17 +714,18 @@ fn diff_writes(
 
 fn account_writes(
     original: &FlatState,
-    missing_balance: U256,
+    absent: &Absent,
     address: &Address,
     change: &AccountChange,
     writes: &mut Vec<flat::Write>,
 ) -> Result<(), BlockError> {
     let addr = address.into_array();
-    // Like FlatKV, only changed fields are merged into the stored row, so a
-    // missing account's funded balance is stored only once it changes.
-    let old_balance = original
-        .account_row(&addr)
-        .map_or(missing_balance, |row| U256::from_be_slice(&row.balance));
+    // Like FlatKV, only changed fields are merged into the stored row, so an
+    // absent account's balance is stored only once it changes.
+    let old_balance = original.account_row(&addr).map_or_else(
+        || absent(*address).map_or(U256::ZERO, |info| info.balance),
+        |row| U256::from_be_slice(&row.balance),
+    );
     let old_nonce = original.nonce(&addr);
     let old_code = original.code(&addr);
     let info = change.info.clone().unwrap_or_default();
@@ -1021,7 +1042,6 @@ mod tests {
                 chain_id: 713_715,
                 spec: SpecId::PRAGUE,
                 min_gas_price: 0,
-                missing_account_balance: U256::ZERO,
             },
         )
         .expect("clear delegation");
@@ -1052,7 +1072,6 @@ mod tests {
                 chain_id: 713_715,
                 spec: SpecId::PRAGUE,
                 min_gas_price: 0,
-                missing_account_balance: U256::ZERO,
             },
         )
         .expect("empty block");
@@ -1077,7 +1096,6 @@ mod tests {
                 chain_id: 713_715,
                 spec: SpecId::PRAGUE,
                 min_gas_price: 0,
-                missing_account_balance: U256::ZERO,
             },
         )
         .expect("transfer");
@@ -1153,14 +1171,15 @@ mod tests {
         let funded = U256::from(1u8) << 200;
         let (raw, sender) = signed_transfer();
         let mut state = FlatState::new();
-        let output = execute_block(
+        let output = execute_block_over(
+            &Sequential,
             &mut state,
+            &move |_| Some(AccountInfo::from_balance(funded)),
             &block(vec![raw]),
             &ChainSpec {
                 chain_id: 713_715,
                 spec: SpecId::PRAGUE,
                 min_gas_price: 0,
-                missing_account_balance: funded,
             },
         )
         .expect("transfer");
@@ -1185,7 +1204,6 @@ mod tests {
             chain_id: 713_715,
             spec: SpecId::PRAGUE,
             min_gas_price: 0,
-            missing_account_balance: U256::ZERO,
         };
         let mut first_state = initial.clone();
         let mut second_state = initial;

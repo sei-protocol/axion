@@ -90,6 +90,8 @@ struct StreamState {
     send_buf_begin: u64,
     closed_local: bool,
     closed_remote: bool,
+    /// The [`Stream`] handle is gone, so nothing will read what is left.
+    dropped: bool,
 }
 
 #[derive(Default)]
@@ -125,7 +127,7 @@ impl Inner {
         }
         let kind = s.kind;
         let s = self.streams.remove(&id).expect("stream");
-        if s.recv_begin < s.recv_used {
+        if s.recv_begin < s.recv_used && !s.dropped {
             self.draining.insert(id, s);
         }
         let left = if is_connect(id) {
@@ -602,7 +604,11 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.close();
-        self.mux.lock().draining.remove(&self.id);
+        let mut inner = self.mux.lock();
+        inner.draining.remove(&self.id);
+        if let Some(s) = inner.streams.get_mut(&self.id) {
+            s.dropped = true;
+        }
     }
 }
 
@@ -685,6 +691,19 @@ mod tests {
         accepted.unwrap();
         assert!(server.connect(8, 10, 1).await.is_err(), "unknown kind");
         assert!(server.connect(7, 10, 0).await.is_err(), "zero window");
+    }
+
+    #[tokio::test]
+    async fn forgets_messages_that_arrive_after_the_stream_is_dropped() {
+        let (server, client) = pair().await;
+        let (s, c) = tokio::join!(server.connect(7, 10, 2), client.accept(7, 10, 2));
+        let (s, c) = (s.unwrap(), c.unwrap());
+        drop(s);
+        c.send(b"late").await.unwrap();
+        c.close();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let inner = server.lock();
+        assert!(inner.streams.is_empty() && inner.draining.is_empty());
     }
 
     #[tokio::test]

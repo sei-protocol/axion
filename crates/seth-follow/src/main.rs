@@ -25,7 +25,7 @@ use seth_p2p::mux::Mux;
 use seth_p2p::verify::{verify_app_qc, Committee, Epoch, Member};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, error::TryRecvError};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 mod metrics;
 mod store;
@@ -52,6 +52,7 @@ fn invalid(e: impl ToString) -> Error {
     Error::new(ErrorKind::InvalidData, e.to_string())
 }
 
+#[derive(Clone)]
 struct Peer {
     node_key: [u8; 32],
     address: String,
@@ -329,7 +330,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         tokio::spawn(metrics::serve(listener));
     }
     for peer in peers.iter().cycle() {
-        match follow(&mut chain, peer, &seed).await {
+        match follow(&mut chain, peer, &peers, &seed).await {
             Halt::Fatal(why) => return Err(why),
             Halt::Peer(e) => {
                 METRICS.peer_switches.fetch_add(1, Relaxed);
@@ -435,12 +436,20 @@ async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> 
     Ok((mux, run))
 }
 
-/// Follows one peer until it fails or the chain diverges.
-async fn follow(chain: &mut Chain, peer: &Peer, seed: &[u8; 32]) -> Halt {
+/// Follows one peer, fetching lane blocks it lacks from the other `peers`,
+/// until it fails or the chain diverges.
+async fn follow(chain: &mut Chain, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) -> Halt {
     let (mux, run) = match connect(peer, seed).await {
         Ok(c) => c,
         Err(e) => return e.into(),
     };
+    let mut dials = JoinSet::new();
+    for other in peers.iter().filter(|p| p.address != peer.address) {
+        let (other, seed) = (other.clone(), *seed);
+        dials.spawn(async move { connect(&other, &seed).await });
+    }
+    let (others, other_runs): (Vec<_>, Vec<_>) =
+        dials.join_all().await.into_iter().flatten().unzip();
     let (tx, mut rx) = mpsc::channel::<Result<(u64, Hash)>>(1);
     let epochs = chain.epochs.clone();
     let from = chain.checked + 1;
@@ -471,9 +480,10 @@ async fn follow(chain: &mut Chain, peer: &Peer, seed: &[u8; 32]) -> Halt {
     });
     let halt: std::result::Result<std::convert::Infallible, Halt> = async {
         let follower = Follower::new(mux, chain.epochs.clone(), chain.next);
-        let mut follower = tokio::time::timeout(DIAL_TIMEOUT, follower)
+        let follower = tokio::time::timeout(DIAL_TIMEOUT, follower)
             .await
             .map_err(|_| Error::new(ErrorKind::TimedOut, "no FullCommitQC stream"))??;
+        let mut follower = follower.with_others(others);
         let (mut logged, mut logged_road) = (Instant::now(), chain.next);
         loop {
             let road = tokio::time::timeout(STALL, follower.next())
@@ -510,6 +520,7 @@ async fn follow(chain: &mut Chain, peer: &Peer, seed: &[u8; 32]) -> Halt {
     .await;
     app_qcs.abort();
     run.abort();
+    other_runs.iter().for_each(JoinHandle::abort);
     match halt {
         Ok(never) => match never {},
         Err(h) => h,

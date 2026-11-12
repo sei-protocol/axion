@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Error, ErrorKind, Read, Result, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{env, fs, process::ExitCode};
@@ -24,6 +25,7 @@ use seth_p2p::verify::{verify_app_qc, Committee, Epoch, Member};
 use seth_state_layout::flat::{Database, Entries};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{self, error::TryRecvError};
+use tokio::task::JoinHandle;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--first-road N] \
                      [--gas-limit GAS] [--data DIR] [--sequential]";
@@ -57,6 +59,7 @@ struct Computed {
 }
 
 /// Why following stopped for good, as opposed to a peer failing.
+#[derive(Debug)]
 enum Halt {
     Fatal(String),
     Peer(Error),
@@ -150,9 +153,16 @@ impl Chain {
     }
 
     /// Compares an AppQC with the road it certifies, already executed.
+    /// Each app hash chains its predecessor, so a match also confirms every
+    /// earlier road; an AppQC at or below the checked road adds nothing.
     fn check(&mut self, road: u64, signed: Hash) -> std::result::Result<(), Halt> {
-        let Some(c) = self.computed.get(&road) else {
+        if road <= self.checked {
             return Ok(());
+        }
+        let Some(c) = self.computed.get(&road) else {
+            return Err(Halt::Fatal(format!(
+                "road {road}: AppQC for a road whose hashes are no longer kept"
+            )));
         };
         if c.app != signed {
             return Err(Halt::Fatal(format!(
@@ -285,7 +295,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         }
         chain.data = Some(dir);
     }
-    let seed = seed().map_err(|e| format!("node key: {e}"))?;
+    let seed = seed(chain.data.as_deref()).map_err(|e| format!("node key: {e}"))?;
     for peer in peers.iter().cycle() {
         match follow(&mut chain, peer, &seed).await {
             Halt::Fatal(why) => return Err(why),
@@ -412,31 +422,65 @@ fn read_bytes(r: &mut impl Read) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// A fresh node key: a follower needs no identity across restarts.
-fn seed() -> Result<[u8; 32]> {
+/// The node key seed, kept in `dir/node_key` so the follower keeps its
+/// identity across restarts; without a data directory each run gets a new one.
+fn seed(dir: Option<&Path>) -> Result<[u8; 32]> {
+    let Some(dir) = dir else {
+        return random();
+    };
+    let file = dir.join("node_key");
+    match fs::read(&file) {
+        Ok(seed) => seed
+            .try_into()
+            .map_err(|_| invalid(format!("{} is not 32 bytes", file.display()))),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let seed = random()?;
+            let tmp = dir.join("node_key.tmp");
+            let mut w = File::options()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            w.write_all(&seed)?;
+            w.sync_all()?;
+            fs::rename(&tmp, &file)?;
+            File::open(dir)?.sync_all()?;
+            Ok(seed)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn random() -> Result<[u8; 32]> {
     let mut seed = [0; 32];
-    fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
+    File::open("/dev/urandom")?.read_exact(&mut seed)?;
     Ok(seed)
 }
 
-async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<Mux> {
-    let io = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(&peer.address))
-        .await
-        .map_err(|_| Error::new(ErrorKind::TimedOut, "dial timed out"))??;
-    let (conn, remote) = handshake(io, seed, None).await?;
+/// Connects to a peer, returning its mux and the task that drives it.
+async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> {
+    let timed_out = |_| Error::new(ErrorKind::TimedOut, "handshake timed out");
+    let (conn, remote) = tokio::time::timeout(DIAL_TIMEOUT, async {
+        handshake(TcpStream::connect(&peer.address).await?, seed, None).await
+    })
+    .await
+    .map_err(timed_out)??;
     if remote.node_key != peer.node_key {
         return Err(invalid("peer has a different node key"));
     }
     let mux = Mux::new(client_config());
     let run = mux.clone();
-    tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
-    Ok(mux)
+    let run = tokio::spawn(async move {
+        let _ = run.run(conn.reader, conn.writer).await;
+    });
+    Ok((mux, run))
 }
 
 /// Follows one peer until it fails or the chain diverges.
 async fn follow(chain: &mut Chain, peer: &Peer, seed: &[u8; 32]) -> Halt {
-    let mux = match connect(peer, seed).await {
-        Ok(mux) => mux,
+    let (mux, run) = match connect(peer, seed).await {
+        Ok(c) => c,
         Err(e) => return e.into(),
     };
     let (tx, mut rx) = mpsc::channel::<Result<(u64, Hash)>>(1);
@@ -468,7 +512,10 @@ async fn follow(chain: &mut Chain, peer: &Peer, seed: &[u8; 32]) -> Halt {
         }
     });
     let halt: std::result::Result<std::convert::Infallible, Halt> = async {
-        let mut follower = Follower::new(mux, chain.epochs.clone(), chain.next).await?;
+        let follower = Follower::new(mux, chain.epochs.clone(), chain.next);
+        let mut follower = tokio::time::timeout(DIAL_TIMEOUT, follower)
+            .await
+            .map_err(|_| Error::new(ErrorKind::TimedOut, "no FullCommitQC stream"))??;
         let mut pending = None;
         let (mut logged, mut logged_road) = (Instant::now(), chain.next);
         loop {
@@ -510,6 +557,7 @@ async fn follow(chain: &mut Chain, peer: &Peer, seed: &[u8; 32]) -> Halt {
     }
     .await;
     app_qcs.abort();
+    run.abort();
     match halt {
         Ok(never) => match never {},
         Err(h) => h,
@@ -541,15 +589,9 @@ mod tests {
         assert!(epochs.epoch(u64::MAX).is_none());
     }
 
-    #[test]
-    fn saved_state_restores_exactly() {
-        let dir = env::temp_dir().join(format!("seth-follow-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let entries = Entries::from([
-            (vec![1, 2], (Database::Account, vec![3; 40])),
-            (vec![4], (Database::Misc, vec![])),
-        ]);
-        let chain = Chain {
+    /// A chain at road 9 that executed roads 6 to 8 and checked up to road 6.
+    fn chain() -> Chain {
+        Chain {
             engine: Box::new(Sequential),
             network: Network::giga_testnet_0(1),
             epochs: Ungoverned(Genesis {
@@ -561,7 +603,7 @@ mod tests {
                 .unwrap(),
                 first_road: 1,
             }),
-            state: FlatState::from_entries(entries.clone()),
+            state: FlatState::new(),
             tip: Tip {
                 app_hash: [5; 32],
                 legacy_hash: [6; 32],
@@ -583,7 +625,83 @@ mod tests {
             checked: 6,
             data: None,
             saved: 0,
+        }
+    }
+
+    #[test]
+    fn app_qcs_only_move_the_checked_road_forward() {
+        let mut c = chain();
+        c.check(8, [8; 32]).unwrap();
+        c.check(7, [0; 32]).unwrap();
+        assert_eq!(c.checked, 8);
+        assert!(matches!(chain().check(7, [0; 32]), Err(Halt::Fatal(_))));
+        let mut c = chain();
+        c.computed.remove(&7);
+        assert!(matches!(c.check(7, [7; 32]), Err(Halt::Fatal(_))));
+    }
+
+    #[test]
+    fn rejects_bad_configs() {
+        let v = |key: &str, node: &str| {
+            format!(
+                r#"{{"validator_key":"validator:ed25519:public:{key}","node_key":"node:ed25519:public:{node}","address":"a:1"}}"#
+            )
         };
+        let (k1, k2) = ("11".repeat(32), "22".repeat(32));
+        let file = env::temp_dir().join(format!("seth-follow-config-{}", std::process::id()));
+        let load = |json: String| {
+            fs::write(&file, json).unwrap();
+            load(file.to_str().unwrap())
+        };
+        let ok = load(format!(
+            r#"{{"validators":[{},{}]}}"#,
+            v(&k1, &k1),
+            v(&k2, &k2)
+        ));
+        assert_eq!(ok.unwrap().1.len(), 2);
+        for bad in [
+            format!(r#"{{"validators":[{},{}]}}"#, v(&k1, &k1), v(&k1, &k2)),
+            format!(r#"{{"validators":[{}]}}"#, v(&k1[2..], &k1)),
+            format!(r#"{{"validators":[{}]}}"#, v(&k1, &"zz".repeat(32))),
+            format!(r#"{{"validators":[{}]}}"#, v(&k1, &k1).replace("node:", "")),
+            format!(
+                r#"{{"validators":[{}]}}"#,
+                v(&k1, &k1).replace(r#","address":"a:1""#, "")
+            ),
+            format!(
+                r#"{{"validators":[{}],"evm_governance":{{}}}}"#,
+                v(&k1, &k1)
+            ),
+            r#"{"validators":[]}"#.into(),
+            "{}".into(),
+            "not json".into(),
+        ] {
+            assert!(load(bad.clone()).is_err(), "{bad}");
+        }
+        fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn node_key_survives_restarts() {
+        let dir = env::temp_dir().join(format!("seth-follow-key-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let seed = super::seed(Some(&dir)).unwrap();
+        assert_eq!(super::seed(Some(&dir)).unwrap(), seed);
+        fs::write(dir.join("node_key"), [1; 31]).unwrap();
+        assert!(super::seed(Some(&dir)).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saved_state_restores_exactly() {
+        let dir = env::temp_dir().join(format!("seth-follow-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let entries = Entries::from([
+            (vec![1, 2], (Database::Account, vec![3; 40])),
+            (vec![4], (Database::Misc, vec![])),
+        ]);
+        let mut chain = chain();
+        chain.state = FlatState::from_entries(entries.clone());
         chain.save(&dir).unwrap();
         let (next, checked, tip, computed, state) = restore(&dir).unwrap().unwrap();
         assert_eq!((next, checked), (9, 6));

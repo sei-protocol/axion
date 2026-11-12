@@ -14,7 +14,7 @@ use std::{env, fs, process::ExitCode};
 use serde_json::Value;
 use seth_blockstm::BlockStm;
 use seth_engine::{Engine, Sequential};
-use seth_executor::FlatState;
+use seth_executor::{FlatState, Receipt};
 use seth_giga::apphash::Hash;
 use seth_giga::block::{execute, Block, Network, Tip};
 use seth_p2p::autobahn::AppQc;
@@ -27,9 +27,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
 
+mod history;
 mod import;
 mod metrics;
 mod store;
+use history::Road;
 use metrics::{Metrics, METRICS};
 use store::Store;
 
@@ -141,6 +143,8 @@ impl Chain {
             hash: road.road.hash,
             txs,
         };
+        let recorded = self.store.is_some().then(|| block.txs.clone());
+        let (parent_hash, block_hash) = (self.tip.block_hash, block.hash);
         let started = Instant::now();
         let executed = execute(
             &*self.engine,
@@ -152,6 +156,37 @@ impl Chain {
         .map_err(|e| Halt::Fatal(format!("road {index} does not execute: {e:?}")))?;
         Metrics::add_nanos(&METRICS.execute_nanos, started.elapsed());
         METRICS.roads.fetch_add(1, Relaxed);
+        if let (Some(store), Some(mut txs)) = (&self.store, recorded) {
+            // A rejected transaction used no gas; it is not in the block.
+            let receipts = executed.output.receipts.iter().filter(|r| r.gas_used != 0);
+            let (txs, receipts) = receipts
+                .enumerate()
+                .map(|(i, r)| {
+                    let tx = std::mem::take(&mut txs[r.tx_index as usize]);
+                    (
+                        tx,
+                        Receipt {
+                            tx_index: i as u64,
+                            ..r.clone()
+                        },
+                    )
+                })
+                .unzip();
+            let road = Road {
+                number: index,
+                hash: block_hash,
+                parent_hash,
+                timestamp,
+                gas_limit: self.network.gas_limit,
+                gas_used: executed.output.gas_used,
+                state_root: executed.state_hash,
+                txs,
+                receipts,
+            };
+            store
+                .record(&road)
+                .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
+        }
         self.tip = executed.tip;
         self.computed.insert(
             index,

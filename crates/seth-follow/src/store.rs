@@ -118,6 +118,16 @@ impl Store {
         Ok(txn.commit()?)
     }
 
+    /// Whether a tip was saved, even one that no longer loads. Rows without
+    /// one are an import that did not finish.
+    pub fn has_tip(&self) -> Result<bool> {
+        match self.0.begin_read()?.open_table(META) {
+            Ok(_) => Ok(true),
+            Err(TableError::TableDoesNotExist(_)) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// The last save, or `None` if nothing was saved yet.
     pub fn load(&self) -> Result<Option<Saved>> {
         let txn = self.0.begin_read()?;

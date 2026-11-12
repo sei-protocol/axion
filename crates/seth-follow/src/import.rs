@@ -95,7 +95,7 @@ impl Dump {
         if self.last.as_ref().is_some_and(|last| *last >= key) {
             return Err("key out of order".into());
         }
-        if database_of(&key) != database {
+        if database_of(&key) != Some(database) {
             return Err("key of another database".into());
         }
         let height = value
@@ -153,12 +153,15 @@ fn line(reader: &mut BufReader<File>) -> Result<Option<String>> {
     }
 }
 
-fn database_of(key: &[u8]) -> Database {
+/// The database a physical key belongs to, or `None` for a balance or code
+/// hash key: those fields live in the account row under the nonce key.
+fn database_of(key: &[u8]) -> Option<Database> {
     match key.strip_prefix(b"evm/").map(flat::kind) {
-        Some(Kind::Nonce | Kind::CodeHash | Kind::Balance) => Database::Account,
-        Some(Kind::Code) => Database::Code,
-        Some(Kind::Storage) => Database::Storage,
-        _ => Database::Misc,
+        Some(Kind::Nonce) => Some(Database::Account),
+        Some(Kind::CodeHash | Kind::Balance) => None,
+        Some(Kind::Code) => Some(Database::Code),
+        Some(Kind::Storage) => Some(Database::Storage),
+        _ => Some(Database::Misc),
     }
 }
 
@@ -248,7 +251,7 @@ mod tests {
         const CODE: usize = 1;
         const STORAGE: usize = 2;
         const MISC: usize = 3;
-        let cases: [(&str, Edit); 12] = [
+        let cases: [(&str, Edit); 13] = [
             ("header", |f| f[CODE][0] = "Bucket code at height 2".into()),
             ("version", |f| {
                 f[CODE][0] = "Bucket code at version 3".into()
@@ -258,6 +261,11 @@ mod tests {
             ("database", |f| {
                 let key = hex::encode(b"evmonly/x");
                 f[ACCOUNT].push(format!("Key: {key}, Value: 00"));
+            }),
+            ("account key", |f| {
+                let key = hex::encode_upper([&b"evm/"[..], &[0x21], &[9; 20]].concat());
+                let (_, value) = f[ACCOUNT][1].split_once(", Value: ").unwrap();
+                f[ACCOUNT].push(format!("Key: {key}, Value: {value}"));
             }),
             ("hex", |f| f[STORAGE].push("Key: ZZ, Value: 00".into())),
             ("truncated", |f| f[STORAGE].push("Key: 657666".into())),

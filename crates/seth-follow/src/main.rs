@@ -317,7 +317,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
         let store = Store::open(dir).map_err(|e| at(&e))?;
         if let (Some(dump), Some(app_hash)) = (&dump, app_hash) {
-            if matches!(store.load(), Ok(Some(_))) {
+            if store.has_tip().map_err(|e| at(&e))? {
                 return Err(at(&"holds state already; import into an empty directory"));
             }
             let road = import::import(dump, &store, app_hash, gas_limit)

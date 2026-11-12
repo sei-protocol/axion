@@ -9,6 +9,7 @@ members = [
     "crates/seth-engine",
     "crates/seth-executor",
     "crates/seth-blockstm",
+    "crates/seth-p2p",
     "crates/seth-types",
     "crates/seth-conformance",
     "parity/seth",

@@ -1,0 +1,9 @@
+//! Wire protocol for talking to Giga nodes on the live network: the
+//! Tendermint SecretConnection, the giga handshake, the stream multiplexer
+//! and the typed Giga RPCs on top of it.
+
+pub mod ed25519;
+pub mod giga;
+pub mod handshake;
+pub mod mux;
+pub mod secret;

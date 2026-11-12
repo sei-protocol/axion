@@ -1,7 +1,7 @@
 //! Input handling shared by the specs vector tests and the sei-chain parity
 //! runner.
 
-use alloy_primitives::keccak256;
+use alloy_primitives::{keccak256, U256};
 use serde_json::Value;
 use seth_executor::{ChainSpec, FlatState, SpecId};
 use seth_types::{BlockContext, OrderedBlock};
@@ -103,6 +103,7 @@ pub fn evm_only_input(input: &Value) -> Result<(FlatState, OrderedBlock, ChainSp
             Some(other) => return Err(format!("unsupported fork {other}")),
             None => return Err("fork missing".to_owned()),
         },
+        missing_account_balance: U256::ZERO,
         min_gas_price: input["min_gas_price"]
             .as_str()
             .ok_or("min_gas_price missing")?

@@ -18,3 +18,19 @@ The runner is copied into the sei-chain checkout and built against its
 `go.mod`, so any sei-chain commit can be checked without changing sei-chain.
 The `sei-chain parity` workflow runs nightly against sei-chain `main` and can
 be started by hand with another branch, tag or commit.
+
+## giga-testnet-0 replay
+
+`giga/` replays live giga-testnet-0 blocks through Seth's compatibility mode.
+`fetch.py` reads each block, its receipts and its prestate traces from a node's
+EVM RPC; `seth-giga-replay` re-encodes the transactions, checks they reproduce
+their hashes, runs the block from the traced pre-state, and compares gas used,
+every receipt and the post-state of every account the block touched.
+
+```sh
+parity/giga/fetch.py https://giga-testnet-0-evm.prod.platform.sei.io 206300 206304 blocks
+cargo run --release -p seth-giga-replay -- [--block-stm] blocks/*.json
+```
+
+The pre-state covers only what the block touched, so app hashes are not
+compared.

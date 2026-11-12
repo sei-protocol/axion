@@ -1,0 +1,346 @@
+//! Executes one giga-testnet-0 block the way sei-chain's EVM-only app does,
+//! and computes the app hash its validators vote on.
+
+use alloy_primitives::{hex, keccak256, U256};
+use seth_engine::Engine;
+use seth_executor::{execute_block_with, BlockError, BlockOutput, ChainSpec, FlatState, SpecId};
+use seth_state_layout::flat::Write;
+use seth_types::{BlockContext, OrderedBlock};
+
+use crate::apphash::{bud_hash, bud_payload, receipt_hash, AppHashData, Budlet, Hash, Receipt};
+use crate::cursor::{cursor_value, legacy_hash, CURSOR_KEY, CURSOR_STORE};
+
+/// The minimum gas price giga-testnet-0 accepts, in wei.
+pub const MIN_GAS_PRICE: u128 = 1_000_000_000;
+
+/// The balance an account with no state reads as on giga-testnet-0.
+pub fn missing_account_balance() -> U256 {
+    U256::from(1) << 200
+}
+
+/// What a network fixes for every block.
+#[derive(Debug, Clone)]
+pub struct Network {
+    pub evm: ChainSpec,
+    /// The chain ID the app hash commits to, which the live network leaves at 0.
+    pub app_chain_id: u64,
+    /// The genesis consensus max gas, which every block executes at.
+    pub gas_limit: u64,
+}
+
+impl Network {
+    /// giga-testnet-0, whose genesis sets the gas limit.
+    pub fn giga_testnet_0(gas_limit: u64) -> Self {
+        Self {
+            evm: ChainSpec {
+                chain_id: 713_715,
+                spec: SpecId::PRAGUE,
+                min_gas_price: MIN_GAS_PRICE,
+                missing_account_balance: missing_account_balance(),
+            },
+            app_chain_id: 0,
+            gas_limit,
+        }
+    }
+}
+
+/// The hashes a block builds on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tip {
+    pub app_hash: Hash,
+    /// The internal hash chain kept in the cursor row.
+    pub legacy_hash: Hash,
+    pub block_hash: Hash,
+}
+
+/// A finalized road block, its transactions in lane-header order.
+#[derive(Debug, Clone)]
+pub struct Block {
+    pub height: u64,
+    /// Unix seconds.
+    pub timestamp: u64,
+    pub hash: Hash,
+    pub txs: Vec<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Executed {
+    pub output: BlockOutput,
+    pub state_hash: Hash,
+    pub bud_hash: Hash,
+    pub receipt_hash: Hash,
+    pub tip: Tip,
+}
+
+/// Executes `block` on `state` and writes its cursor row. An invalid block
+/// leaves the state unchanged.
+pub fn execute(
+    engine: &dyn Engine,
+    state: &mut FlatState,
+    network: &Network,
+    tip: &Tip,
+    block: Block,
+) -> Result<Executed, BlockError> {
+    let ordered = OrderedBlock {
+        context: BlockContext {
+            number: block.height,
+            timestamp: block.timestamp,
+            gas_limit: network.gas_limit,
+            chain_id: network.evm.chain_id,
+            coinbase: [0; 20],
+            base_fee: [0; 32],
+            prevrandao: keccak256(block.timestamp.to_be_bytes()).0,
+            parent_hash: tip.block_hash,
+        },
+        txs: block.txs,
+    };
+    let mut output = execute_block_with(engine, state, &ordered, &network.evm)?;
+    let legacy = legacy_hash(
+        &tip.legacy_hash,
+        block.height,
+        &block.hash,
+        output.gas_used,
+        &output.writes,
+    );
+    let cursor = Write {
+        key: CURSOR_KEY.to_vec(),
+        value: Some(cursor_value(block.height, &legacy, &block.hash, network.gas_limit).to_vec()),
+    };
+    let mut prior = state
+        .apply_store(CURSOR_STORE, block.height, &[cursor])
+        .map_err(BlockError::Internal)?;
+    prior.append(&mut output.prior);
+    prior.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let bud_hash = budlets_hash(state, &prior)?;
+    let receipts: Vec<Receipt> = output
+        .receipts
+        .iter()
+        // An executed transaction pays at least its intrinsic gas, so only a
+        // rejected one uses none; it consumed no nonce and has no receipt.
+        .filter(|r| r.gas_used != 0)
+        .map(|r| Receipt {
+            success: r.status,
+            tx_hash: r.tx_hash,
+            block_index: r.tx_index,
+            gas_used: r.gas_used,
+            logs: &r.logs,
+        })
+        .collect();
+    let receipt_hash = receipt_hash(&receipts);
+    let state_hash = state.checksum();
+    let app_hash = AppHashData {
+        chain_id: network.app_chain_id,
+        height: block.height,
+        block_hash: block.hash,
+        state_hash,
+        bud_hash,
+        receipt_hash,
+        previous: tip.app_hash,
+    }
+    .hash();
+    Ok(Executed {
+        output,
+        state_hash,
+        bud_hash,
+        receipt_hash,
+        tip: Tip {
+            app_hash,
+            legacy_hash: legacy,
+            block_hash: block.hash,
+        },
+    })
+}
+
+/// The BUD hash of the physical keys a block wrote, given their previous
+/// stored values sorted by key.
+fn budlets_hash(
+    state: &FlatState,
+    prior: &[(Vec<u8>, Option<Vec<u8>>)],
+) -> Result<Hash, BlockError> {
+    let malformed = |key: &[u8]| {
+        BlockError::Internal(format!("malformed stored value at {}", hex::encode(key)))
+    };
+    let payloads = prior
+        .iter()
+        .map(|(key, old)| {
+            let value = match state.entries().get(key) {
+                Some((_, stored)) => bud_payload(stored).ok_or_else(|| malformed(key))?.0,
+                None => Vec::new(),
+            };
+            let (previous, since) = match old {
+                Some(stored) => bud_payload(stored).ok_or_else(|| malformed(key))?,
+                None => (Vec::new(), 0),
+            };
+            Ok((key, value, previous, since))
+        })
+        .collect::<Result<Vec<_>, BlockError>>()?;
+    let budlets: Vec<Budlet> = payloads
+        .iter()
+        .map(|(key, value, previous, since)| Budlet {
+            key,
+            value,
+            previous,
+            not_modified_since: *since,
+        })
+        .collect();
+    bud_hash(&budlets).map_err(|e| BlockError::Internal(e.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
+    use alloy_eips::eip2718::Encodable2718;
+    use alloy_primitives::{address, Signature, TxKind};
+    use k256::ecdsa::SigningKey;
+    use seth_blockstm::BlockStm;
+    use seth_engine::{Engine, Sequential};
+
+    const GAS_LIMIT: u64 = 30_000_000;
+
+    fn sign<T: SignableTransaction<Signature>>(tx: &T) -> Signature {
+        let signer = SigningKey::from_slice(&[1; 32]).expect("signer");
+        let (sig, recid) = signer
+            .sign_prehash_recoverable(tx.signature_hash().as_slice())
+            .expect("signature");
+        let bytes = sig.to_bytes();
+        Signature::new(
+            U256::from_be_slice(&bytes[..32]),
+            U256::from_be_slice(&bytes[32..]),
+            recid.is_y_odd(),
+        )
+    }
+
+    fn legacy(nonce: u64, to: TxKind, gas_limit: u64, value: u64, input: &str) -> Vec<u8> {
+        let tx = TxLegacy {
+            chain_id: Some(713_715),
+            nonce,
+            gas_price: MIN_GAS_PRICE,
+            gas_limit,
+            to,
+            value: U256::from(value),
+            input: hex::decode(input).expect("input").into(),
+        };
+        let signature = sign(&tx);
+        let mut raw = Vec::new();
+        TxEnvelope::Legacy(tx.into_signed(signature)).encode_2718(&mut raw);
+        raw
+    }
+
+    /// The test transfer of sei-chain's EVM-only app tests.
+    fn legacy_transfer(nonce: u64) -> Vec<u8> {
+        let to = address!("1000000000000000000000000000000000000001");
+        legacy(nonce, TxKind::Call(to), 21_000, 1, "")
+    }
+
+    /// Blocks run by sei-chain's EVM-only app (c03430f14) with the default
+    /// storage config, starting from InitChain at height 1: a transaction
+    /// rejected for its header position, a create that writes storage and
+    /// logs, a call that fails, and an empty block.
+    #[test]
+    fn matches_sei_chain() {
+        let sender = address!("1a642f0E3c3aF545E7AcBD38b07251B3990914F1");
+        let expected = [
+            (
+                vec![legacy_transfer(1), legacy_transfer(0)],
+                "3204180e53be46d2f532182af8d8aa1d7454cd1bc29f049ae5d33a77f1ee49ff",
+                "a5bde9e17351f2da3313e72d55af9b2cf7e6068195a22089715251aa02d74410",
+                "4aaf54453df1156bb2b6fdbdffe874d15e683a81e4be3b36b4da55c90f2fe7b8",
+                "e4a6981aff8c7d40ba2c8233a68e0a979c5453c6dac467c9d130cb02cc7fcc34",
+                "f5126d5cd677b42258829f41341446200b0aeba3054f198d36d45b798783848c",
+            ),
+            (
+                vec![legacy_transfer(1)],
+                "ae6d772dfcb382f44946437082ddf6d0a41a70205ffd3c2523e83b5de3e7c635",
+                "bcaf46c89931435a419cf396ab282d721ba7aaed5682ae31943b98b2ce1f8130",
+                "c0caa74664e5b5bff2f9bfc54097a05b4b3d2eef3c74cdac534866295b8dcea2",
+                "8f34ebea4fb917984345ca55d053d21ce29a07a0f065f57a77b0d7587f78f84a",
+                "da322c7342ce9ef06dc8b04458f69fe6c421dd7ecd2e43ebbce5ceafffbb8214",
+            ),
+            (
+                vec![
+                    legacy(
+                        2,
+                        TxKind::Create,
+                        200_000,
+                        0,
+                        "600160005560aa60006000a160fe60005360016000f3",
+                    ),
+                    legacy(3, TxKind::Call(sender.create(2)), 50_000, 0, ""),
+                ],
+                "74fb35e1e96ac2ca667d46bf4ad1d57a785655c10e3cac2bbb38cf0cffae0141",
+                "39a79af61d2b3d0919c018aee57dd0fd808eb7958ad963633a90e2b076e8f089",
+                "6b728ffe1878f1b3cafde957305bd416e3690cb4691b80ae3466a972ece0b288",
+                "4759d2b39d80cf88d2d21e1d80391ffdf06c19761a49a0e242e978e71bf6d285",
+                "81866f243759bccdda8284001dd933793b4ae4f5c217a0233696e1060977cfdd",
+            ),
+            (
+                vec![],
+                "0063f70795ae102f1fbd6967e921f66733a666706090125a0b6aac37e9f49468",
+                "d79305fc617ef84d4562a4471c8e7aa5efc3f8fe0c56367c5e7809fdbbb37402",
+                "392c5cdd67c036f0280c71eeab474fecfee48839a6f61604ca09b4aaf21950d0",
+                "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
+                "801b5d7181036af752ca1978cb8a8c360621cdad18ec39c7e0bd71c5a1e98ca3",
+            ),
+        ];
+        let block_stm = BlockStm {
+            min_txs: 0,
+            ..BlockStm::default()
+        };
+        for (name, engine) in [
+            ("sequential", &Sequential as &dyn Engine),
+            ("block-stm", &block_stm),
+        ] {
+            let mut state = FlatState::new();
+            let mut tip = Tip::default();
+            for (i, (txs, legacy, state_hash, bud, receipts, app)) in
+                expected.iter().cloned().enumerate()
+            {
+                let height = i as u64 + 1;
+                let mut preimage = b"block-".to_vec();
+                preimage.extend_from_slice(&height.to_be_bytes());
+                let block = Block {
+                    height,
+                    timestamp: 1_700_000_000 + height,
+                    hash: keccak256(preimage).0,
+                    txs,
+                };
+                let out = execute(
+                    engine,
+                    &mut state,
+                    &Network::giga_testnet_0(GAS_LIMIT),
+                    &tip,
+                    block,
+                )
+                .expect("block");
+                assert_eq!(
+                    hex::encode(out.tip.legacy_hash),
+                    legacy,
+                    "legacy hash {height} on {name}"
+                );
+                assert_eq!(
+                    hex::encode(out.state_hash),
+                    state_hash,
+                    "state hash {height} on {name}"
+                );
+                assert_eq!(
+                    hex::encode(out.bud_hash),
+                    bud,
+                    "BUD hash {height} on {name}"
+                );
+                assert_eq!(
+                    hex::encode(out.receipt_hash),
+                    receipts,
+                    "receipt hash {height} on {name}"
+                );
+                assert_eq!(
+                    hex::encode(out.tip.app_hash),
+                    app,
+                    "app hash {height} on {name}"
+                );
+                tip = out.tip;
+            }
+        }
+    }
+}

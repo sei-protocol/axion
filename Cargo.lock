@@ -2939,6 +2939,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-giga"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "hex",
+ "k256",
+ "seth-blockstm",
+ "seth-engine",
+ "seth-executor",
+ "seth-state-layout",
+ "seth-types",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "seth-giga-replay"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "serde_json",
+ "seth-blockstm",
+ "seth-conformance",
+ "seth-engine",
+ "seth-executor",
+ "seth-giga",
+ "seth-state-layout",
+]
+
+[[package]]
 name = "seth-lthash"
 version = "0.1.0"
 dependencies = [

@@ -10,8 +10,10 @@ members = [
     "crates/seth-executor",
     "crates/seth-blockstm",
     "crates/seth-p2p",
+    "crates/seth-giga",
     "crates/seth-types",
     "crates/seth-conformance",
+    "parity/giga",
     "parity/seth",
 ]
 

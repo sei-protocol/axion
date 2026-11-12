@@ -1,15 +1,21 @@
-//! The follower's state on disk, in a redb database: the FlatKV rows, the tip
-//! and the hashes of executed roads no AppQC has checked yet. A save writes
-//! only the rows changed since the previous one, in one transaction, so a
-//! crash leaves the previous save whole.
+//! The follower's state on disk, in a redb database: the FlatKV rows, their
+//! lattice hash, the tip and the hashes of executed roads no AppQC has
+//! checked yet. A save writes only the rows changed since the previous one,
+//! in one transaction, so a crash leaves the previous save whole. Between
+//! saves the state reads its rows from the last one and keeps only the
+//! changed rows in memory.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
-use redb::{ReadableDatabase, ReadableTable, TableDefinition, TableError};
-use seth_executor::FlatState;
+use redb::{
+    ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, TableError,
+};
+use seth_executor::{FlatState, Row, Rows};
 use seth_giga::block::Tip;
-use seth_state_layout::flat::{Database, Entries};
+use seth_lthash::LtHash;
+use seth_state_layout::flat::Database;
 
 use crate::Computed;
 
@@ -32,29 +38,28 @@ impl Store {
         Ok(Self(redb::Database::create(dir.join("state.redb"))?))
     }
 
-    /// Writes the rows in `dirty` as they are in `entries`, and replaces the
-    /// tip and the unchecked roads.
+    /// Writes the rows `state` changed, replaces the tip and the unchecked
+    /// roads, and moves `state` onto what it saved.
     pub fn save<'a>(
         &self,
         (next, checked, tip): (u64, u64, &Tip),
         unchecked: impl Iterator<Item = (&'a u64, &'a Computed)>,
-        entries: &Entries,
-        dirty: &BTreeSet<Vec<u8>>,
+        state: &mut FlatState,
     ) -> Result<()> {
         let txn = self.0.begin_write()?;
         {
             let mut rows = txn.open_table(ROWS)?;
             let mut row = Vec::new();
-            for key in dirty {
-                match entries.get(key) {
+            for (key, stored) in state.changes() {
+                match stored {
                     Some((database, value)) => {
                         row.clear();
                         row.push(database_byte(*database));
                         row.extend_from_slice(value);
-                        rows.insert(key.as_slice(), row.as_slice())?;
+                        rows.insert(key, row.as_slice())?;
                     }
                     None => {
-                        rows.remove(key.as_slice())?;
+                        rows.remove(key)?;
                     }
                 }
             }
@@ -71,8 +76,11 @@ impl Store {
             meta.insert("checked", checked.to_be_bytes().as_slice())?;
             let tip = [tip.app_hash, tip.legacy_hash, tip.block_hash].concat();
             meta.insert("tip", tip.as_slice())?;
+            meta.insert("lattice", state.lattice().to_bytes().as_slice())?;
         }
-        Ok(txn.commit()?)
+        txn.commit()?;
+        state.rebase(snapshot(&self.0.begin_read()?)?);
+        Ok(())
     }
 
     /// The last save, or `None` if nothing was saved yet.
@@ -116,22 +124,46 @@ impl Store {
                 },
             );
         }
-        let mut entries = Entries::new();
-        for row in txn.open_table(ROWS)?.iter()? {
-            let (key, value) = row?;
-            let (&database, value) = value.value().split_first().ok_or("empty row")?;
-            let database = match database {
-                0 => Database::Account,
-                1 => Database::Code,
-                2 => Database::Storage,
-                3 => Database::Misc,
-                _ => return Err("unknown database".into()),
-            };
-            entries.insert(key.value().to_vec(), (database, value.to_vec()));
-        }
-        let state = FlatState::from_entries(entries);
+        let lattice = LtHash::from_bytes(&array(&get("lattice")?)?);
+        let state = FlatState::over(snapshot(&txn)?, lattice);
         Ok(Some((next, checked, tip, computed, state)))
     }
+}
+
+const READ: &str = "reading the state database";
+
+/// The rows as of one save. A read that fails panics: execution cannot go
+/// on without the row, and the save it would build on stays whole.
+struct Snapshot(ReadOnlyTable<&'static [u8], &'static [u8]>);
+
+fn snapshot(txn: &ReadTransaction) -> Result<Arc<dyn Rows>> {
+    Ok(Arc::new(Snapshot(txn.open_table(ROWS)?)))
+}
+
+impl Rows for Snapshot {
+    fn get(&self, key: &[u8]) -> Option<Row> {
+        let row = self.0.get(key).expect(READ)?;
+        Some(decode(row.value()).expect(READ))
+    }
+
+    fn prefixed(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Row)> {
+        let rows = self.0.range(prefix..).expect(READ).map(|r| r.expect(READ));
+        rows.take_while(|(key, _)| key.value().starts_with(prefix))
+            .map(|(key, row)| (key.value().to_vec(), decode(row.value()).expect(READ)))
+            .collect()
+    }
+}
+
+fn decode(row: &[u8]) -> Result<Row> {
+    let (&database, value) = row.split_first().ok_or("empty row")?;
+    let database = match database {
+        0 => Database::Account,
+        1 => Database::Code,
+        2 => Database::Storage,
+        3 => Database::Misc,
+        _ => return Err("unknown database".into()),
+    };
+    Ok((database, value.to_vec()))
 }
 
 fn database_byte(database: Database) -> u8 {

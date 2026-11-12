@@ -3673,6 +3673,7 @@ dependencies = [
  "seth-engine",
  "seth-executor",
  "seth-giga",
+ "seth-lthash",
  "seth-p2p",
  "seth-state-layout",
  "tokio",

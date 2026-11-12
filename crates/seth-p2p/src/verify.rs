@@ -1,0 +1,486 @@
+//! Verification of Autobahn certificates and blocks against an epoch's
+//! committee. Messages are canonicalised the way Go decodes and re-encodes
+//! them before hashing, so hashes match the ones validators signed.
+
+use std::fmt;
+
+use crate::autobahn::{
+    hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitVote, FullCommitQc, Hash,
+    LaneRange, MsgKind, Payload, PublicKey, RoadBlockHeader, Signature, Timestamp,
+};
+use crate::ed25519;
+
+const TAG: &[u8] = b"sei_giga_autobahn";
+const MAX_VALIDATORS: usize = 100;
+const MAX_LANE_RANGE: u64 = 10;
+const MAX_TXS: usize = 2000;
+const MAX_TXS_BYTES: usize = MAX_TXS * 1024;
+const NANOS: i64 = 1_000_000_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error(String);
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+macro_rules! bail {
+    ($($arg:tt)*) => { return Err(Error(format!($($arg)*))) };
+}
+
+fn req<T>(v: Option<T>, what: &str) -> Result<T> {
+    v.ok_or_else(|| Error(format!("{what}: missing")))
+}
+
+fn bytes<const N: usize>(v: &Option<Vec<u8>>, what: &str) -> Result<[u8; N]> {
+    req(v.as_deref(), what)?
+        .try_into()
+        .map_err(|_| Error(format!("{what}: want {N} bytes")))
+}
+
+fn key(k: &Option<PublicKey>) -> Result<[u8; 32]> {
+    bytes(&req(k.as_ref(), "key")?.ed25519, "key")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Member {
+    pub key: [u8; 32],
+    /// The epoch in which this validator's lane began.
+    pub joined: u64,
+    pub weight: u64,
+}
+
+/// The validators of one epoch, sorted by key as Go orders lanes.
+#[derive(Debug, Clone)]
+pub struct Committee {
+    members: Vec<Member>,
+    total: u64,
+}
+
+impl Committee {
+    pub fn new(mut members: Vec<Member>) -> Result<Self> {
+        if members.is_empty() || members.len() > MAX_VALIDATORS {
+            bail!("committee of {} validators", members.len());
+        }
+        members.sort_by_key(|m| m.key);
+        if members.windows(2).any(|w| w[0].key == w[1].key) {
+            bail!("duplicate validator");
+        }
+        let mut total = 0u64;
+        for m in &members {
+            if m.weight == 0 {
+                bail!("zero weight");
+            }
+            total = total
+                .checked_add(m.weight)
+                .ok_or(Error("total weight overflow".into()))?;
+        }
+        Ok(Self { members, total })
+    }
+
+    pub fn members(&self) -> &[Member] {
+        &self.members
+    }
+
+    pub fn member(&self, key: &[u8; 32]) -> Option<&Member> {
+        self.members
+            .binary_search_by_key(key, |m| m.key)
+            .ok()
+            .map(|i| &self.members[i])
+    }
+
+    /// The weight a QC needs: all but the at most a third that may be faulty.
+    pub fn quorum(&self) -> u64 {
+        self.total - (self.total - 1) / 3
+    }
+
+    fn verify_qc(&self, hash: &Hash, sigs: &[Signature]) -> Result<()> {
+        if sigs.len() > self.members.len() {
+            bail!(
+                "{} signatures from {} validators",
+                sigs.len(),
+                self.members.len()
+            );
+        }
+        let mut signers = Vec::with_capacity(sigs.len());
+        let mut weight = 0;
+        for s in sigs {
+            let k = key(&s.key)?;
+            let Some(m) = self.member(&k) else {
+                bail!("signer is not a validator")
+            };
+            if signers.contains(&k) {
+                bail!("duplicate signature");
+            }
+            if !ed25519::verify(&k, Some(TAG), hash, &bytes(&s.sig, "sig")?) {
+                bail!("bad signature");
+            }
+            signers.push(k);
+            weight += m.weight;
+        }
+        if weight < self.quorum() {
+            bail!("signature weight {weight} below quorum {}", self.quorum());
+        }
+        Ok(())
+    }
+}
+
+/// A committee and the road indices `[first_road, next_road)` it certifies.
+#[derive(Debug, Clone)]
+pub struct Epoch {
+    pub index: u64,
+    pub first_road: u64,
+    pub next_road: u64,
+    pub committee: Committee,
+}
+
+impl Epoch {
+    fn check(&self, epoch: u64, road: u64) -> Result<()> {
+        if epoch != self.index {
+            bail!("epoch {epoch}, want {}", self.index);
+        }
+        if !(self.first_road..self.next_road).contains(&road) {
+            bail!("road {road} outside epoch {}", self.index);
+        }
+        Ok(())
+    }
+}
+
+fn timestamp(t: &Option<Timestamp>) -> Result<Timestamp> {
+    let t = req(t.as_ref(), "timestamp")?;
+    let (s, n) = (
+        req(t.seconds, "seconds")?,
+        i64::from(req(t.nanos, "nanos")?),
+    );
+    let seconds = s
+        .checked_add(n.div_euclid(NANOS))
+        .ok_or(Error("timestamp overflow".into()))?;
+    Ok(Timestamp {
+        seconds: Some(seconds),
+        nanos: Some(n.rem_euclid(NANOS) as i32),
+    })
+}
+
+fn lane(r: &LaneRange) -> Result<([u8; 32], u64)> {
+    let l = req(r.lane_id.as_ref(), "lane_id")?;
+    Ok((key(&l.validator)?, req(l.joined, "joined")?))
+}
+
+fn road_header(h: &RoadBlockHeader) -> Result<RoadBlockHeader> {
+    let mut ranges = Vec::with_capacity(h.lane_ranges.len());
+    for r in &h.lane_ranges {
+        let (first, next) = (req(r.first, "first")?, req(r.next, "next")?);
+        let last: Hash = bytes(&r.last_hash, "last_hash")?;
+        if first > next {
+            bail!("lane range [{first}, {next})");
+        }
+        if next == 0 && last != Hash::default() {
+            bail!("non-zero hash for height 0");
+        }
+        ranges.push((lane(r)?, r.clone()));
+    }
+    ranges.sort_by_key(|(l, _)| *l);
+    if ranges.windows(2).any(|w| w[0].0 == w[1].0) {
+        bail!("duplicate lane range");
+    }
+    Ok(RoadBlockHeader {
+        timestamp: Some(timestamp(&h.timestamp)?),
+        lane_ranges: ranges.into_iter().map(|(_, r)| r).collect(),
+        epoch_index: Some(req(h.epoch_index, "epoch_index")?),
+        index: Some(req(h.index, "index")?),
+    })
+}
+
+fn block_header_hash(h: &BlockHeader) -> Result<Hash> {
+    req(h.block_number, "block_number")?;
+    bytes::<32>(&h.parent_hash, "parent_hash")?;
+    bytes::<32>(&h.payload_hash, "payload_hash")?;
+    let l = req(h.lane_id.as_ref(), "lane_id")?;
+    key(&l.validator)?;
+    req(l.joined, "joined")?;
+    Ok(hash(h))
+}
+
+/// A road block whose CommitQC verified, with its lane block headers in
+/// execution order.
+#[derive(Debug, Clone)]
+pub struct Road {
+    pub header: RoadBlockHeader,
+    pub hash: Hash,
+    pub header_hashes: Vec<Hash>,
+}
+
+impl Road {
+    pub fn index(&self) -> u64 {
+        self.header.index.unwrap()
+    }
+}
+
+/// Verifies a FullCommitQC and that its headers are the lane blocks it finalises.
+pub fn verify_full_commit_qc(f: &FullCommitQc, ep: &Epoch) -> Result<Road> {
+    let qc = req(f.qc.as_ref(), "qc")?;
+    let vote = req(qc.vote.as_ref(), "vote")?;
+    let header = road_header(req(vote.header.as_ref(), "header")?)?;
+    ep.check(header.epoch_index.unwrap(), header.index.unwrap())?;
+    let c = &ep.committee;
+    let mut total = 0;
+    for r in &header.lane_ranges {
+        let (k, joined) = lane(r)?;
+        if c.member(&k).is_none_or(|m| m.joined != joined) {
+            bail!("lane range for a lane outside the committee");
+        }
+        let len = r.next.unwrap() - r.first.unwrap();
+        if len > MAX_LANE_RANGE {
+            bail!("lane range of {len} blocks");
+        }
+        total += len;
+    }
+    if f.headers.len() as u64 != total {
+        bail!("{} headers for {total} blocks", f.headers.len());
+    }
+    let signed = CommitVote {
+        header: Some(header),
+        view_number: Some(req(vote.view_number, "view_number")?),
+    };
+    c.verify_qc(&msg_hash(MsgKind::CommitVote, &signed), &qc.sigs)?;
+    let header = signed.header.unwrap();
+
+    let mut hashes = Vec::with_capacity(f.headers.len());
+    for m in c.members() {
+        let Some(r) = header
+            .lane_ranges
+            .iter()
+            .find(|r| lane(r).is_ok_and(|l| l == (m.key, m.joined)))
+        else {
+            continue;
+        };
+        let at = hashes.len();
+        let first = r.first.unwrap();
+        let len = (r.next.unwrap() - first) as usize;
+        for (number, h) in (first..).zip(&f.headers[at..at + len]) {
+            let l = req(h.lane_id.as_ref(), "lane_id")?;
+            if (key(&l.validator)?, req(l.joined, "joined")?) != (m.key, m.joined)
+                || h.block_number != Some(number)
+            {
+                bail!("lane block header is not at its committed position");
+            }
+        }
+        let lane_hashes = f.headers[at..at + len]
+            .iter()
+            .map(block_header_hash)
+            .collect::<Result<Vec<_>>>()?;
+        let mut want: Hash = r.last_hash.as_deref().unwrap().try_into().unwrap();
+        for (h, got) in f.headers[at..at + len].iter().zip(&lane_hashes).rev() {
+            if *got != want {
+                bail!("lane block header does not chain to the committed range");
+            }
+            want = h.parent_hash.as_deref().unwrap().try_into().unwrap();
+        }
+        hashes.extend(lane_hashes);
+    }
+    Ok(Road {
+        hash: hash(&header),
+        header,
+        header_hashes: hashes,
+    })
+}
+
+/// Verifies that `b` is the lane block whose header hashes to `want`.
+pub fn verify_block(b: &Block, want: &Hash) -> Result<()> {
+    let header = req(b.header.as_ref(), "header")?;
+    if block_header_hash(header)? != *want {
+        bail!("block header is not the committed one");
+    }
+    let payload = req(b.payload.as_ref(), "payload")?;
+    if payload.txs.len() > MAX_TXS
+        || payload.txs.iter().map(Vec::len).sum::<usize>() > MAX_TXS_BYTES
+    {
+        bail!("payload above the block limits");
+    }
+    req(payload.total_gas_wanted, "total_gas_wanted")?;
+    req(payload.total_gas_estimated, "total_gas_estimated")?;
+    let created_at = timestamp(&payload.created_at)?;
+    let got = if payload.created_at.as_ref() == Some(&created_at) {
+        hash(payload)
+    } else {
+        hash(&Payload {
+            created_at: Some(created_at),
+            ..payload.clone()
+        })
+    };
+    if got != bytes::<32>(&header.payload_hash, "payload_hash")? {
+        bail!("payload does not match its header");
+    }
+    Ok(())
+}
+
+/// Verifies an AppQC and returns the app hash it certifies.
+pub fn verify_app_qc(q: &AppQc, ep: &Epoch) -> Result<AppProposal> {
+    let p = req(q.vote.as_ref(), "vote")?;
+    bytes::<32>(&p.app_hash, "app_hash")?;
+    ep.check(
+        req(p.epoch_index, "epoch_index")?,
+        req(p.road_index, "road_index")?,
+    )?;
+    ep.committee
+        .verify_qc(&msg_hash(MsgKind::AppVote, p), &q.sigs)?;
+    Ok(p.clone())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use prost::Message;
+
+    use super::*;
+
+    pub(crate) struct Golden {
+        pub epoch: Epoch,
+        pub fqc: FullCommitQc,
+        pub road_hash: Hash,
+        pub blocks: Vec<Block>,
+        pub app_qc: AppQc,
+    }
+
+    /// Certificates signed by sei-tendermint for a 4-validator committee at
+    /// road 150 of epoch 3, which spans roads [100, 200).
+    pub(crate) fn golden() -> Golden {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/autobahn_golden.json")).unwrap();
+        let raw = |v: &serde_json::Value| hex::decode(v.as_str().unwrap()).unwrap();
+        let members = v["members"].as_array().unwrap().iter();
+        let members = members.map(|m| Member {
+            key: raw(&m["key"]).try_into().unwrap(),
+            joined: m["joined"].as_u64().unwrap(),
+            weight: m["weight"].as_u64().unwrap(),
+        });
+        Golden {
+            epoch: Epoch {
+                index: 3,
+                first_road: 100,
+                next_road: 200,
+                committee: Committee::new(members.collect()).unwrap(),
+            },
+            fqc: FullCommitQc::decode(&raw(&v["fqc"])[..]).unwrap(),
+            road_hash: raw(&v["road_hash"]).try_into().unwrap(),
+            blocks: v["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| Block::decode(&raw(b)[..]).unwrap())
+                .collect(),
+            app_qc: AppQc::decode(&raw(&v["app_qc"])[..]).unwrap(),
+        }
+    }
+
+    #[test]
+    fn verifies_live_certificates() {
+        let g = golden();
+        let road = verify_full_commit_qc(&g.fqc, &g.epoch).unwrap();
+        assert_eq!((road.index(), road.hash), (150, g.road_hash));
+        assert_eq!(road.header_hashes.len(), g.blocks.len());
+        for (b, h) in g.blocks.iter().zip(&road.header_hashes) {
+            verify_block(b, h).unwrap();
+        }
+        let p = verify_app_qc(&g.app_qc, &g.epoch).unwrap();
+        assert_eq!((p.road_index, p.epoch_index), (Some(150), Some(3)));
+    }
+
+    #[test]
+    fn hashes_lane_ranges_in_lane_order() {
+        fn ranges(g: &mut Golden) -> &mut Vec<LaneRange> {
+            let vote = g.fqc.qc.as_mut().unwrap().vote.as_mut().unwrap();
+            &mut vote.header.as_mut().unwrap().lane_ranges
+        }
+        let mut g = golden();
+        ranges(&mut g).reverse();
+        assert_eq!(
+            verify_full_commit_qc(&g.fqc, &g.epoch).unwrap().hash,
+            g.road_hash
+        );
+        let dup = ranges(&mut g)[0].clone();
+        ranges(&mut g).push(dup);
+        assert!(verify_full_commit_qc(&g.fqc, &g.epoch).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_certificates() {
+        type Tamper = fn(&mut Golden);
+        let cases: &[(&str, Tamper)] = &[
+            ("below quorum", |g| {
+                g.fqc.qc.as_mut().unwrap().sigs.truncate(2)
+            }),
+            ("duplicate signer", |g| {
+                let sigs = &mut g.fqc.qc.as_mut().unwrap().sigs;
+                sigs[1] = sigs[0].clone();
+            }),
+            ("other epoch", |g| g.epoch.index = 4),
+            ("road outside epoch", |g| g.epoch.next_road = 150),
+            ("other view", |g| {
+                g.fqc
+                    .qc
+                    .as_mut()
+                    .unwrap()
+                    .vote
+                    .as_mut()
+                    .unwrap()
+                    .view_number = Some(3)
+            }),
+            ("missing header", |g| drop(g.fqc.headers.pop())),
+            ("reordered headers", |g| g.fqc.headers.swap(0, 1)),
+            ("altered header", |g| {
+                g.fqc.headers[0].payload_hash = Some(vec![1; 32])
+            }),
+            ("non-member", |g| {
+                let mut m = g.epoch.committee.members().to_vec();
+                m[0].key = [7; 32];
+                g.epoch.committee = Committee::new(m).unwrap();
+            }),
+        ];
+        for (name, tamper) in cases {
+            let mut g = golden();
+            tamper(&mut g);
+            assert!(verify_full_commit_qc(&g.fqc, &g.epoch).is_err(), "{name}");
+        }
+
+        let mut g = golden();
+        g.app_qc.vote.as_mut().unwrap().app_hash = Some(vec![0; 32]);
+        assert!(verify_app_qc(&g.app_qc, &g.epoch).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_blocks() {
+        let g = golden();
+        let road = verify_full_commit_qc(&g.fqc, &g.epoch).unwrap();
+        assert!(verify_block(&g.blocks[0], &road.header_hashes[1]).is_err());
+        let mut b = g.blocks[0].clone();
+        b.payload.as_mut().unwrap().txs.push(vec![1]);
+        assert!(verify_block(&b, &road.header_hashes[0]).is_err());
+        b.payload.as_mut().unwrap().txs = vec![vec![]; MAX_TXS + 1];
+        assert!(verify_block(&b, &road.header_hashes[0]).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_committees() {
+        let m = Member {
+            key: [1; 32],
+            joined: 0,
+            weight: 1,
+        };
+        assert!(Committee::new(vec![]).is_err());
+        assert!(Committee::new(vec![m, m]).is_err());
+        assert!(Committee::new(vec![Member { weight: 0, ..m }]).is_err());
+        let big = Member {
+            key: [2; 32],
+            weight: u64::MAX,
+            ..m
+        };
+        assert!(Committee::new(vec![m, big]).is_err());
+        assert_eq!(Committee::new(vec![m]).unwrap().quorum(), 1);
+    }
+}

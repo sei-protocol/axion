@@ -119,9 +119,17 @@ async fn serves_the_ethereum_api() {
     let priced =
         json!({"from": hex20([0xf0; 20]), "to": hex20(bob), "value": "0x5", "gasPrice": "0x1"});
     assert!(client
-        .request::<Value, _>("eth_estimateGas", rpc_params![priced, "latest", funded])
+        .request::<Value, _>(
+            "eth_estimateGas",
+            rpc_params![priced.clone(), "latest", funded]
+        )
         .await
         .is_err());
+    let affordable = json!({hex20([0xf0; 20]): {"balance": format!("0x{:x}", 21_005)}});
+    assert_eq!(
+        get("eth_estimateGas", rpc_params![priced, "latest", affordable]).await,
+        json!("0x5208")
+    );
     assert!(client
         .request::<Value, _>("eth_estimateGas", rpc_params![unfunded])
         .await

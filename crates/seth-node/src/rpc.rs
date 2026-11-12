@@ -409,7 +409,16 @@ fn estimate_gas(
     call: &Value,
     balances: &HashMap<Address, U256>,
 ) -> Result<u64, ErrorObjectOwned> {
-    let base = call_tx(node, call)?;
+    let mut base = call_tx(node, call)?;
+    if base.gas_price > 0 {
+        // Like go-ethereum, search only the gas the caller can pay for.
+        let balance = balances
+            .get(&base.caller)
+            .copied()
+            .unwrap_or_else(|| node.state().balance(&base.caller.into_array()));
+        let affordable = balance.saturating_sub(base.value) / U256::from(base.gas_price);
+        base.gas_limit = base.gas_limit.min(affordable.saturating_to());
+    }
     let succeeds = |gas_limit| {
         node.call(
             TxEnv {

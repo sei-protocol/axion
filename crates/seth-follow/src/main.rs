@@ -1,0 +1,624 @@
+//! Follows giga-testnet-0 from genesis: syncs every road from a committee
+//! validator, executes it in the compatibility mode and checks the app hashes
+//! the committee signs in AppQCs.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Error, ErrorKind, Read, Result, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use std::{env, fs, process::ExitCode};
+
+use serde_json::Value;
+use seth_blockstm::BlockStm;
+use seth_engine::{Engine, Sequential};
+use seth_executor::FlatState;
+use seth_giga::apphash::Hash;
+use seth_giga::block::{execute, Block, Network, Tip};
+use seth_p2p::autobahn::AppQc;
+use seth_p2p::follow::{Epochs, Follower, Genesis, RoadBlock, EPOCH_LENGTH};
+use seth_p2p::giga::{client_config, stream_app_qcs};
+use seth_p2p::handshake::handshake;
+use seth_p2p::mux::Mux;
+use seth_p2p::verify::{verify_app_qc, Committee, Epoch, Member};
+use seth_state_layout::flat::{Database, Entries};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc::{self, error::TryRecvError};
+
+const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--first-road N] \
+                     [--gas-limit GAS] [--data DIR] [--sequential]";
+const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const RECONNECT: Duration = Duration::from_secs(1);
+/// How long a peer may go without finalising a road before trying another.
+const STALL: Duration = Duration::from_secs(60);
+/// Roads whose hashes are kept to check AppQCs that arrive after them.
+const KEEP: u64 = 4096;
+const LOG_INTERVAL: Duration = Duration::from_secs(10);
+/// Checked roads between saves of the state to `--data`.
+const SAVE_EVERY: u64 = 1000;
+const MAGIC: &[u8; 16] = b"seth-follow-v2\0\0";
+
+fn invalid(e: impl ToString) -> Error {
+    Error::new(ErrorKind::InvalidData, e.to_string())
+}
+
+struct Peer {
+    node_key: [u8; 32],
+    address: String,
+}
+
+/// The hashes Seth computed for one road, to explain a divergence.
+#[derive(Debug, PartialEq)]
+struct Computed {
+    app: Hash,
+    state: Hash,
+    bud: Hash,
+    receipts: Hash,
+}
+
+/// Why following stopped for good, as opposed to a peer failing.
+enum Halt {
+    Fatal(String),
+    Peer(Error),
+}
+
+impl From<Error> for Halt {
+    fn from(e: Error) -> Self {
+        Halt::Peer(e)
+    }
+}
+
+/// Without EVM governance the validators never change, so every epoch keeps
+/// the genesis committee and its lanes.
+#[derive(Clone)]
+struct Ungoverned(Genesis);
+
+impl Epochs for Ungoverned {
+    fn epoch(&self, road: u64) -> Option<Epoch> {
+        let Genesis {
+            committee,
+            first_road,
+        } = &self.0;
+        let index = road.checked_sub(*first_road)? / EPOCH_LENGTH;
+        let first_road = first_road + index * EPOCH_LENGTH;
+        Some(Epoch {
+            index,
+            first_road,
+            next_road: first_road.checked_add(EPOCH_LENGTH)?,
+            committee: committee.clone(),
+        })
+    }
+}
+
+struct Chain {
+    engine: Box<dyn Engine>,
+    network: Network,
+    epochs: Ungoverned,
+    state: FlatState,
+    tip: Tip,
+    next: u64,
+    computed: BTreeMap<u64, Computed>,
+    checked: u64,
+    data: Option<PathBuf>,
+    saved: u64,
+}
+
+impl Chain {
+    fn apply(&mut self, road: RoadBlock) -> std::result::Result<(), Halt> {
+        let index = road.road.index();
+        let timestamp = road
+            .road
+            .header
+            .timestamp
+            .as_ref()
+            .and_then(|t| u64::try_from(t.seconds?).ok())
+            .ok_or_else(|| invalid(format!("road {index} has no timestamp")))?;
+        let txs = road
+            .blocks
+            .into_iter()
+            .flat_map(|b| b.payload.map(|p| p.txs).unwrap_or_default())
+            .collect();
+        let block = Block {
+            height: index,
+            timestamp,
+            hash: road.road.hash,
+            txs,
+        };
+        let executed = execute(
+            &*self.engine,
+            &mut self.state,
+            &self.network,
+            &self.tip,
+            block,
+        )
+        .map_err(|e| Halt::Fatal(format!("road {index} does not execute: {e:?}")))?;
+        self.tip = executed.tip;
+        self.computed.insert(
+            index,
+            Computed {
+                app: executed.tip.app_hash,
+                state: executed.state_hash,
+                bud: executed.bud_hash,
+                receipts: executed.receipt_hash,
+            },
+        );
+        while self.computed.len() as u64 > KEEP {
+            self.computed.pop_first();
+        }
+        self.next = index + 1;
+        Ok(())
+    }
+
+    /// Compares an AppQC with the road it certifies, already executed.
+    fn check(&mut self, road: u64, signed: Hash) -> std::result::Result<(), Halt> {
+        let Some(c) = self.computed.get(&road) else {
+            return Ok(());
+        };
+        if c.app != signed {
+            return Err(Halt::Fatal(format!(
+                "road {road}: committee signed app hash {}, Seth computed {} \
+                 (state {}, BUD {}, receipts {})",
+                hex::encode(signed),
+                hex::encode(c.app),
+                hex::encode(c.state),
+                hex::encode(c.bud),
+                hex::encode(c.receipts),
+            )));
+        }
+        self.checked = road;
+        if let Some(dir) = &self.data {
+            if self.next > self.saved + SAVE_EVERY {
+                self.save(dir)
+                    .map_err(|e| Halt::Fatal(format!("{}: {e}", dir.display())))?;
+                self.saved = self.next - 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces `dir/state` with the state after the last executed road and
+    /// the hashes of the executed roads no AppQC has checked yet.
+    fn save(&self, dir: &Path) -> Result<()> {
+        let tmp = dir.join("state.tmp");
+        let mut w = BufWriter::new(File::create(&tmp)?);
+        w.write_all(MAGIC)?;
+        w.write_all(&self.next.to_be_bytes())?;
+        w.write_all(&self.checked.to_be_bytes())?;
+        for hash in [self.tip.app_hash, self.tip.legacy_hash, self.tip.block_hash] {
+            w.write_all(&hash)?;
+        }
+        let unchecked = self.computed.range(self.checked + 1..);
+        w.write_all(&(unchecked.clone().count() as u64).to_be_bytes())?;
+        for (road, c) in unchecked {
+            w.write_all(&road.to_be_bytes())?;
+            for hash in [c.app, c.state, c.bud, c.receipts] {
+                w.write_all(&hash)?;
+            }
+        }
+        let entries = self.state.entries();
+        w.write_all(&(entries.len() as u64).to_be_bytes())?;
+        for (key, (database, value)) in entries {
+            let database = match database {
+                Database::Account => 0,
+                Database::Code => 1,
+                Database::Storage => 2,
+                Database::Misc => 3,
+            };
+            w.write_all(&[database])?;
+            for bytes in [key, value] {
+                let len = u32::try_from(bytes.len()).map_err(invalid)?;
+                w.write_all(&len.to_be_bytes())?;
+                w.write_all(bytes)?;
+            }
+        }
+        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        fs::rename(&tmp, dir.join("state"))?;
+        File::open(dir)?.sync_all()
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(never) => match never {},
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> std::result::Result<std::convert::Infallible, String> {
+    let mut args = env::args().skip(1);
+    let config = args.next().ok_or(USAGE)?;
+    let (mut peer, mut first_road, mut gas_limit, mut data, mut sequential) =
+        (None, 1, 30_000_000_000, None, false);
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(USAGE);
+        match arg.as_str() {
+            "--peer" => peer = Some(value()?),
+            "--first-road" => {
+                first_road = value()?.parse().map_err(|_| USAGE)?;
+                if first_road == 0 {
+                    return Err(USAGE.into());
+                }
+            }
+            "--gas-limit" => gas_limit = value()?.parse().map_err(|_| USAGE)?,
+            "--data" => data = Some(PathBuf::from(value()?)),
+            "--sequential" => sequential = true,
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let (committee, mut peers) = load(&config).map_err(|e| format!("{config}: {e}"))?;
+    if let Some(address) = peer {
+        peers.retain(|p| p.address == address);
+        if peers.is_empty() {
+            return Err(format!("{address} is not a validator in {config}"));
+        }
+    }
+    let mut chain = Chain {
+        engine: if sequential {
+            Box::new(Sequential)
+        } else {
+            Box::new(BlockStm::default())
+        },
+        network: Network::giga_testnet_0(gas_limit),
+        epochs: Ungoverned(Genesis {
+            committee,
+            first_road,
+        }),
+        state: FlatState::new(),
+        tip: Tip::default(),
+        next: first_road,
+        computed: BTreeMap::new(),
+        checked: first_road - 1,
+        data: None,
+        saved: first_road - 1,
+    };
+    if let Some(dir) = data {
+        let at = |e: Error| format!("{}: {e}", dir.display());
+        fs::create_dir_all(&dir).map_err(at)?;
+        if let Some((next, checked, tip, computed, state)) = restore(&dir).map_err(at)? {
+            println!("resuming at road {next}, checked up to road {checked}");
+            (chain.next, chain.checked, chain.tip) = (next, checked, tip);
+            (chain.computed, chain.state, chain.saved) = (computed, state, next - 1);
+        }
+        chain.data = Some(dir);
+    }
+    let seed = seed().map_err(|e| format!("node key: {e}"))?;
+    for peer in peers.iter().cycle() {
+        match follow(&mut chain, peer, &seed).await {
+            Halt::Fatal(why) => return Err(why),
+            Halt::Peer(e) => eprintln!("{}: {e}; trying the next validator", peer.address),
+        }
+        tokio::time::sleep(RECONNECT).await;
+    }
+    unreachable!("peers is not empty")
+}
+
+/// The genesis committee and its addresses, from the network's autobahn.json.
+/// Every genesis validator has weight 1.
+fn load(path: &str) -> Result<(Committee, Vec<Peer>)> {
+    let config: Value = serde_json::from_slice(&fs::read(path)?).map_err(invalid)?;
+    if !config["evm_governance"].is_null() {
+        return Err(invalid("EVM governance is not supported"));
+    }
+    let validators = config["validators"]
+        .as_array()
+        .ok_or_else(|| invalid("no validators"))?;
+    let mut members = Vec::new();
+    let mut peers = Vec::new();
+    for v in validators {
+        members.push(Member {
+            key: key(&v["validator_key"], "validator:ed25519:public:")?,
+            joined: 0,
+            weight: 1,
+        });
+        peers.push(Peer {
+            node_key: key(&v["node_key"], "node:ed25519:public:")?,
+            address: v["address"]
+                .as_str()
+                .ok_or_else(|| invalid("validator without address"))?
+                .to_owned(),
+        });
+    }
+    Ok((Committee::new(members).map_err(invalid)?, peers))
+}
+
+fn key(v: &Value, prefix: &str) -> Result<[u8; 32]> {
+    let hex = v
+        .as_str()
+        .and_then(|s| s.strip_prefix(prefix))
+        .ok_or_else(|| invalid(format!("want a {prefix}<hex> key, got {v}")))?;
+    let mut key = [0; 32];
+    hex::decode_to_slice(hex, &mut key).map_err(invalid)?;
+    Ok(key)
+}
+
+/// The state saved by `Chain::save`, if any.
+/// A saved follower: the next road, the last checked road, the tip, the
+/// unchecked roads' hashes and the state.
+type Saved = (u64, u64, Tip, BTreeMap<u64, Computed>, FlatState);
+
+fn restore(dir: &Path) -> Result<Option<Saved>> {
+    let file = match File::open(dir.join("state")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut r = BufReader::new(file);
+    if read_array::<16>(&mut r)? != *MAGIC {
+        return Err(invalid("not a seth-follow state file"));
+    }
+    let next = u64::from_be_bytes(read_array(&mut r)?);
+    let checked = u64::from_be_bytes(read_array(&mut r)?);
+    if checked >= next {
+        return Err(invalid(format!(
+            "checked road {checked} not below road {next}"
+        )));
+    }
+    let tip = Tip {
+        app_hash: read_array(&mut r)?,
+        legacy_hash: read_array(&mut r)?,
+        block_hash: read_array(&mut r)?,
+    };
+    let mut computed = BTreeMap::new();
+    for _ in 0..u64::from_be_bytes(read_array(&mut r)?).min(KEEP + 1) {
+        let road = u64::from_be_bytes(read_array(&mut r)?);
+        if road <= checked || road >= next {
+            return Err(invalid(format!("unchecked road {road} out of range")));
+        }
+        let c = Computed {
+            app: read_array(&mut r)?,
+            state: read_array(&mut r)?,
+            bud: read_array(&mut r)?,
+            receipts: read_array(&mut r)?,
+        };
+        computed.insert(road, c);
+    }
+    let mut entries = Entries::new();
+    for _ in 0..u64::from_be_bytes(read_array(&mut r)?) {
+        let database = match read_array::<1>(&mut r)? {
+            [0] => Database::Account,
+            [1] => Database::Code,
+            [2] => Database::Storage,
+            [3] => Database::Misc,
+            _ => return Err(invalid("unknown database")),
+        };
+        let key = read_bytes(&mut r)?;
+        entries.insert(key, (database, read_bytes(&mut r)?));
+    }
+    if r.read(&mut [0])? != 0 {
+        return Err(invalid("trailing bytes"));
+    }
+    let state = FlatState::from_entries(entries);
+    Ok(Some((next, checked, tip, computed, state)))
+}
+
+fn read_array<const N: usize>(r: &mut impl Read) -> Result<[u8; N]> {
+    let mut a = [0; N];
+    r.read_exact(&mut a)?;
+    Ok(a)
+}
+
+/// Reads a length-prefixed byte string, growing the buffer only as bytes arrive.
+fn read_bytes(r: &mut impl Read) -> Result<Vec<u8>> {
+    let len = u32::from_be_bytes(read_array(r)?).into();
+    let mut bytes = Vec::new();
+    r.take(len).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != len {
+        return Err(ErrorKind::UnexpectedEof.into());
+    }
+    Ok(bytes)
+}
+
+/// A fresh node key: a follower needs no identity across restarts.
+fn seed() -> Result<[u8; 32]> {
+    let mut seed = [0; 32];
+    fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
+    Ok(seed)
+}
+
+async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<Mux> {
+    let io = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(&peer.address))
+        .await
+        .map_err(|_| Error::new(ErrorKind::TimedOut, "dial timed out"))??;
+    let (conn, remote) = handshake(io, seed, None).await?;
+    if remote.node_key != peer.node_key {
+        return Err(invalid("peer has a different node key"));
+    }
+    let mux = Mux::new(client_config());
+    let run = mux.clone();
+    tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
+    Ok(mux)
+}
+
+/// Follows one peer until it fails or the chain diverges.
+async fn follow(chain: &mut Chain, peer: &Peer, seed: &[u8; 32]) -> Halt {
+    let mux = match connect(peer, seed).await {
+        Ok(mux) => mux,
+        Err(e) => return e.into(),
+    };
+    let (tx, mut rx) = mpsc::channel::<Result<(u64, Hash)>>(1);
+    let epochs = chain.epochs.clone();
+    let from = chain.checked + 1;
+    let app_qcs = tokio::spawn({
+        let mux = mux.clone();
+        async move {
+            let item = async {
+                let qcs = stream_app_qcs(&mux, from).await?;
+                loop {
+                    let qc = qcs.recv_msg::<AppQc>().await?;
+                    let road = qc.vote.as_ref().and_then(|v| v.road_index);
+                    let road = road.ok_or_else(|| invalid("AppQC without road index"))?;
+                    let epoch = epochs
+                        .epoch(road)
+                        .ok_or_else(|| invalid(format!("no committee for road {road}")))?;
+                    let vote = verify_app_qc(&qc, &epoch).map_err(invalid)?;
+                    let hash = vote.app_hash.unwrap_or_default().try_into();
+                    let hash: Hash = hash.map_err(|_| invalid("app hash is not 32 bytes"))?;
+                    if tx.send(Ok((road, hash))).await.is_err() {
+                        return Ok::<_, Error>(());
+                    }
+                }
+            };
+            if let Err(e) = item.await {
+                let _ = tx.send(Err(e)).await;
+            }
+        }
+    });
+    let halt: std::result::Result<std::convert::Infallible, Halt> = async {
+        let mut follower = Follower::new(mux, chain.epochs.clone(), chain.next).await?;
+        let mut pending = None;
+        let (mut logged, mut logged_road) = (Instant::now(), chain.next);
+        loop {
+            let road = tokio::time::timeout(STALL, follower.next())
+                .await
+                .map_err(|_| Error::new(ErrorKind::TimedOut, "no road for a minute"))??;
+            chain.apply(road)?;
+            loop {
+                let (road, hash) = match pending {
+                    Some(qc) => qc,
+                    None => match rx.try_recv() {
+                        Ok(qc) => qc?,
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            return Err(invalid("AppQC stream ended").into())
+                        }
+                    },
+                };
+                if road >= chain.next {
+                    pending = Some((road, hash));
+                    break;
+                }
+                pending = None;
+                chain.check(road, hash)?;
+            }
+            if chain.next - chain.checked > KEEP {
+                return Err(invalid(format!("no AppQC since road {}", chain.checked)).into());
+            }
+            if logged.elapsed() >= LOG_INTERVAL {
+                let rate = (chain.next - logged_road) as f64 / logged.elapsed().as_secs_f64();
+                println!(
+                    "road {}: app hash matches the committee up to road {} ({rate:.0} roads/s)",
+                    chain.next - 1,
+                    chain.checked
+                );
+                (logged, logged_road) = (Instant::now(), chain.next);
+            }
+        }
+    }
+    .await;
+    app_qcs.abort();
+    match halt {
+        Ok(never) => match never {},
+        Err(h) => h,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_epoch_keeps_the_genesis_committee() {
+        let member = Member {
+            key: [1; 32],
+            joined: 0,
+            weight: 1,
+        };
+        let epochs = Ungoverned(Genesis {
+            committee: Committee::new(vec![member]).unwrap(),
+            first_road: 5,
+        });
+        assert!(epochs.epoch(4).is_none());
+        let e = epochs.epoch(5 + 3 * EPOCH_LENGTH + 7).unwrap();
+        assert_eq!(
+            (e.index, e.first_road, e.next_road),
+            (3, 5 + 3 * EPOCH_LENGTH, 5 + 4 * EPOCH_LENGTH)
+        );
+        assert_eq!(e.committee.members()[0].key, [1; 32]);
+        assert!(epochs.epoch(u64::MAX).is_none());
+    }
+
+    #[test]
+    fn saved_state_restores_exactly() {
+        let dir = env::temp_dir().join(format!("seth-follow-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let entries = Entries::from([
+            (vec![1, 2], (Database::Account, vec![3; 40])),
+            (vec![4], (Database::Misc, vec![])),
+        ]);
+        let chain = Chain {
+            engine: Box::new(Sequential),
+            network: Network::giga_testnet_0(1),
+            epochs: Ungoverned(Genesis {
+                committee: Committee::new(vec![Member {
+                    key: [1; 32],
+                    joined: 0,
+                    weight: 1,
+                }])
+                .unwrap(),
+                first_road: 1,
+            }),
+            state: FlatState::from_entries(entries.clone()),
+            tip: Tip {
+                app_hash: [5; 32],
+                legacy_hash: [6; 32],
+                block_hash: [7; 32],
+            },
+            next: 9,
+            computed: (6..9)
+                .map(|road| {
+                    let h = [road as u8; 32];
+                    let c = Computed {
+                        app: h,
+                        state: h,
+                        bud: h,
+                        receipts: h,
+                    };
+                    (road, c)
+                })
+                .collect(),
+            checked: 6,
+            data: None,
+            saved: 0,
+        };
+        chain.save(&dir).unwrap();
+        let (next, checked, tip, computed, state) = restore(&dir).unwrap().unwrap();
+        assert_eq!((next, checked), (9, 6));
+        assert_eq!(
+            computed.iter().collect::<Vec<_>>(),
+            chain.computed.range(7..).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            (tip.app_hash, tip.legacy_hash, tip.block_hash),
+            ([5; 32], [6; 32], [7; 32])
+        );
+        assert_eq!(state.entries(), &entries);
+        assert_eq!(state.checksum(), chain.state.checksum());
+
+        let file = dir.join("state");
+        let len = fs::metadata(&file).unwrap().len();
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(len - 1)
+            .unwrap();
+        assert!(restore(&dir).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keys_need_their_prefix() {
+        let k = Value::from(format!("node:ed25519:public:{}", "ab".repeat(32)));
+        assert_eq!(key(&k, "node:ed25519:public:").unwrap(), [0xab; 32]);
+        assert!(key(&k, "validator:ed25519:public:").is_err());
+        assert!(key(
+            &Value::from("node:ed25519:public:ab"),
+            "node:ed25519:public:"
+        )
+        .is_err());
+    }
+}

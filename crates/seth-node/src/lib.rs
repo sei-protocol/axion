@@ -2,22 +2,17 @@
 //! in SIP-6 canonical order and executed with Block-STM. Blocks are appended
 //! to a log in the data directory and replayed on restart.
 
-pub mod rpc;
-
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write as _};
 use std::path::Path;
 
-use alloy_primitives::{keccak256, Address, B256, U256};
-use revm::context::result::ExecutionResult;
-use revm::context::TxEnv;
-use revm::state::{AccountInfo, Bytecode};
+use alloy_primitives::{keccak256, U256};
 use serde_json::{json, Value};
 use seth_blockstm::BlockStm;
-use seth_engine::{call, Env, PreState};
 use seth_evm_tx::{check_admission, decode, DecodedTx};
-use seth_executor::{execute_block_with, BlockOutput, ChainSpec, FlatState, Receipt, SpecId};
+use seth_executor::{execute_block_with, BlockOutput, ChainSpec, FlatState, SpecId};
 use seth_ordering::{order, TxMeta};
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key};
 use seth_types::{BlockContext, OrderedBlock};
@@ -25,27 +20,7 @@ use seth_types::{BlockContext, OrderedBlock};
 /// The most transactions the mempool holds.
 pub const MAX_PENDING: usize = 100_000;
 
-/// The head of the chain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Head {
-    pub number: u64,
-    pub hash: [u8; 32],
-    pub timestamp: u64,
-}
-
-/// A block the node produced, kept for RPC queries.
-#[derive(Debug, Clone)]
-pub struct Block {
-    pub number: u64,
-    pub hash: [u8; 32],
-    pub parent_hash: [u8; 32],
-    pub timestamp: u64,
-    pub gas_limit: u64,
-    pub gas_used: u64,
-    pub state_root: [u8; 32],
-    pub txs: Vec<Vec<u8>>,
-    pub receipts: Vec<Receipt>,
-}
+pub use seth_rpc::{Block, Chain, Head};
 
 pub struct Node {
     chain: ChainSpec,
@@ -163,111 +138,8 @@ impl Node {
         Ok(node)
     }
 
-    pub fn head(&self) -> Head {
-        self.head
-    }
-
-    pub fn state(&self) -> &FlatState {
-        &self.state
-    }
-
-    pub fn chain(&self) -> &ChainSpec {
-        &self.chain
-    }
-
-    /// Admits a raw transaction to the mempool and returns its hash.
-    pub fn submit(&mut self, raw: Vec<u8>) -> Result<[u8; 32], String> {
-        let tx = decode(&raw).map_err(|e| e.to_string())?;
-        check_admission(&tx, self.chain.chain_id).map_err(|e| e.to_string())?;
-        if tx.nonce() < self.state.nonce(&tx.sender) {
-            return Err("nonce too low".to_owned());
-        }
-        if tx.gas_limit() > self.gas_limit {
-            return Err("gas limit above block gas limit".to_owned());
-        }
-        let hash = tx.hash;
-        if self.pooled.contains(&hash) {
-            return Ok(hash);
-        }
-        if self.pool.len() >= MAX_PENDING {
-            return Err("mempool full".to_owned());
-        }
-        self.pooled.insert(hash);
-        self.pool.push((raw, tx));
-        Ok(hash)
-    }
-
     pub fn pending(&self) -> usize {
         self.pool.len()
-    }
-
-    /// The nonce after the sender's mempool transactions that follow its state nonce.
-    pub fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
-        let pooled = self
-            .pool
-            .iter()
-            .filter(|(_, tx)| tx.sender == *sender)
-            .map(|(_, tx)| tx.nonce())
-            .collect::<HashSet<_>>();
-        let mut nonce = self.state.nonce(sender);
-        while pooled.contains(&nonce) {
-            nonce += 1;
-        }
-        nonce
-    }
-
-    pub fn gas_limit(&self) -> u64 {
-        self.gas_limit
-    }
-
-    pub fn block(&self, number: u64) -> Option<&Block> {
-        usize::try_from(number)
-            .ok()
-            .and_then(|index| self.blocks.get(index))
-    }
-
-    pub fn block_by_hash(&self, hash: &[u8; 32]) -> Option<&Block> {
-        self.block(*self.block_index.get(hash)?)
-    }
-
-    /// The block holding a transaction and its index in that block.
-    pub fn transaction(&self, hash: &[u8; 32]) -> Option<(&Block, usize)> {
-        let &(number, index) = self.tx_index.get(hash)?;
-        Some((self.block(number)?, index))
-    }
-
-    /// The raw bytes of a pooled transaction.
-    pub fn pending_tx(&self, hash: &[u8; 32]) -> Option<&[u8]> {
-        if !self.pooled.contains(hash) {
-            return None;
-        }
-        let (raw, _) = self.pool.iter().find(|(_, tx)| tx.hash == *hash)?;
-        Some(raw)
-    }
-
-    /// Runs `tx` on the head state as if in the next block, without keeping its effects.
-    /// `balances` replace the balances of the given accounts.
-    pub fn call(
-        &self,
-        tx: TxEnv,
-        balances: &HashMap<Address, U256>,
-    ) -> Result<ExecutionResult, String> {
-        let env = Env {
-            chain_id: self.chain.chain_id,
-            spec: self.chain.spec,
-            number: self.head.number + 1,
-            timestamp: self.head.timestamp + 1,
-            gas_limit: self.gas_limit,
-            coinbase: Address::ZERO,
-            base_fee: 0,
-            prevrandao: keccak256((self.head.timestamp + 1).to_be_bytes()),
-            parent_hash: B256::from(self.head.hash),
-        };
-        let state = Overridden {
-            state: &self.state,
-            balances,
-        };
-        call(&env, &state, tx).map_err(|error| error.0)
     }
 
     /// Executes the longest SIP-6 ordered prefix of the mempool that fits the
@@ -378,29 +250,82 @@ impl Node {
     }
 }
 
-struct Overridden<'a> {
-    state: &'a FlatState,
-    balances: &'a HashMap<Address, U256>,
-}
+impl Chain for Node {
+    fn head(&self) -> Head {
+        self.head
+    }
 
-impl PreState for Overridden<'_> {
-    fn account(&self, address: Address) -> Option<AccountInfo> {
-        let info = self.state.account(address);
-        match self.balances.get(&address) {
-            Some(&balance) => Some(AccountInfo {
-                balance,
-                ..info.unwrap_or_default()
-            }),
-            None => info,
+    fn state(&self) -> &FlatState {
+        &self.state
+    }
+
+    fn chain(&self) -> &ChainSpec {
+        &self.chain
+    }
+
+    /// Admits a raw transaction to the mempool and returns its hash.
+    fn submit(&mut self, raw: Vec<u8>) -> Result<[u8; 32], String> {
+        let tx = decode(&raw).map_err(|e| e.to_string())?;
+        check_admission(&tx, self.chain.chain_id).map_err(|e| e.to_string())?;
+        if tx.nonce() < self.state.nonce(&tx.sender) {
+            return Err("nonce too low".to_owned());
         }
+        if tx.gas_limit() > self.gas_limit {
+            return Err("gas limit above block gas limit".to_owned());
+        }
+        let hash = tx.hash;
+        if self.pooled.contains(&hash) {
+            return Ok(hash);
+        }
+        if self.pool.len() >= MAX_PENDING {
+            return Err("mempool full".to_owned());
+        }
+        self.pooled.insert(hash);
+        self.pool.push((raw, tx));
+        Ok(hash)
     }
 
-    fn storage(&self, address: Address, slot: U256) -> U256 {
-        PreState::storage(self.state, address, slot)
+    /// The nonce after the sender's mempool transactions that follow its state nonce.
+    fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
+        let pooled = self
+            .pool
+            .iter()
+            .filter(|(_, tx)| tx.sender == *sender)
+            .map(|(_, tx)| tx.nonce())
+            .collect::<HashSet<_>>();
+        let mut nonce = self.state.nonce(sender);
+        while pooled.contains(&nonce) {
+            nonce += 1;
+        }
+        nonce
     }
 
-    fn code_by_hash(&self, hash: B256) -> Bytecode {
-        self.state.code_by_hash(hash)
+    fn gas_limit(&self) -> u64 {
+        self.gas_limit
+    }
+
+    fn block(&self, number: u64) -> Option<Cow<'_, Block>> {
+        let block = self.blocks.get(usize::try_from(number).ok()?)?;
+        Some(Cow::Borrowed(block))
+    }
+
+    fn block_by_hash(&self, hash: &[u8; 32]) -> Option<Cow<'_, Block>> {
+        self.block(*self.block_index.get(hash)?)
+    }
+
+    /// The block holding a transaction and its index in that block.
+    fn transaction(&self, hash: &[u8; 32]) -> Option<(Cow<'_, Block>, usize)> {
+        let &(number, index) = self.tx_index.get(hash)?;
+        Some((self.block(number)?, index))
+    }
+
+    /// The raw bytes of a pooled transaction.
+    fn pending_tx(&self, hash: &[u8; 32]) -> Option<&[u8]> {
+        if !self.pooled.contains(hash) {
+            return None;
+        }
+        let (raw, _) = self.pool.iter().find(|(_, tx)| tx.hash == *hash)?;
+        Some(raw)
     }
 }
 

@@ -3730,13 +3730,12 @@ dependencies = [
  "hex",
  "jsonrpsee",
  "k256",
- "revm",
  "serde_json",
  "seth-blockstm",
- "seth-engine",
  "seth-evm-tx",
  "seth-executor",
  "seth-ordering",
+ "seth-rpc",
  "seth-state-layout",
  "seth-types",
  "tokio",
@@ -3779,6 +3778,21 @@ dependencies = [
  "seth-engine",
  "seth-executor",
  "seth-state-layout",
+]
+
+[[package]]
+name = "seth-rpc"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "hex",
+ "jsonrpsee",
+ "revm",
+ "serde_json",
+ "seth-engine",
+ "seth-evm-tx",
+ "seth-executor",
+ "tokio",
 ]
 
 [[package]]

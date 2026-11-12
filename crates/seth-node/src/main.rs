@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use seth_node::rpc::{self, Rpc};
 use seth_node::Node;
+use seth_rpc::{self as rpc, Chain, Rpc};
 
 fn main() -> ExitCode {
     let mut genesis = None;
@@ -86,10 +86,14 @@ fn main() -> ExitCode {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
-        match rpc.produce(now) {
+        let produced = rpc.chain().produce(now);
+        if produced.is_ok() {
+            rpc.announce();
+        }
+        match produced {
             Ok(output) => println!(
                 "block {} txs {} gas {} state {}",
-                rpc.node().head().number,
+                rpc.chain().head().number,
                 output.receipts.len(),
                 output.gas_used,
                 hex::encode(output.evm_lattice)

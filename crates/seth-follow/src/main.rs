@@ -115,8 +115,8 @@ struct Chain {
     epochs: Ungoverned,
     state: FlatState,
     tip: Tip,
-    /// Unix seconds of road `next - 1`.
-    timestamp: u64,
+    /// Road `next - 1` as the RPC serves it, if it executed or was recorded.
+    head: Option<Road>,
     next: u64,
     computed: BTreeMap<u64, Computed>,
     checked: u64,
@@ -149,7 +149,7 @@ impl Chain {
             hash: road.road.hash,
             txs,
         };
-        let recorded = self.store.is_some().then(|| block.txs.clone());
+        let mut txs = block.txs.clone();
         let (parent_hash, block_hash) = (self.tip.block_hash, block.hash);
         let started = Instant::now();
         let executed = execute(
@@ -162,39 +162,39 @@ impl Chain {
         .map_err(|e| Halt::Fatal(format!("road {index} does not execute: {e:?}")))?;
         Metrics::add_nanos(&METRICS.execute_nanos, started.elapsed());
         METRICS.roads.fetch_add(1, Relaxed);
-        if let (Some(store), Some(mut txs)) = (&self.store, recorded) {
-            // A rejected transaction used no gas; it is not in the block.
-            let receipts = executed.output.receipts.iter().filter(|r| r.gas_used != 0);
-            let (txs, receipts) = receipts
-                .enumerate()
-                .map(|(i, r)| {
-                    let tx = std::mem::take(&mut txs[r.tx_index as usize]);
-                    (
-                        tx,
-                        Receipt {
-                            tx_index: i as u64,
-                            ..r.clone()
-                        },
-                    )
-                })
-                .unzip();
-            let road = Road {
-                number: index,
-                hash: block_hash,
-                parent_hash,
-                timestamp,
-                gas_limit: self.network.gas_limit,
-                gas_used: executed.output.gas_used,
-                state_root: executed.state_hash,
-                txs,
-                receipts,
-            };
+        // A rejected transaction used no gas; it is not in the block.
+        let receipts = executed.output.receipts.iter().filter(|r| r.gas_used != 0);
+        let (txs, receipts) = receipts
+            .enumerate()
+            .map(|(i, r)| {
+                let tx = std::mem::take(&mut txs[r.tx_index as usize]);
+                (
+                    tx,
+                    Receipt {
+                        tx_index: i as u64,
+                        ..r.clone()
+                    },
+                )
+            })
+            .unzip();
+        let road = Road {
+            number: index,
+            hash: block_hash,
+            parent_hash,
+            timestamp,
+            gas_limit: self.network.gas_limit,
+            gas_used: executed.output.gas_used,
+            state_root: executed.state_hash,
+            txs,
+            receipts,
+        };
+        if let Some(store) = &self.store {
             store
                 .record(&road)
                 .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
         }
         self.tip = executed.tip;
-        self.timestamp = timestamp;
+        self.head = Some(road);
         self.computed.insert(
             index,
             Computed {
@@ -299,7 +299,7 @@ impl seth_rpc::Chain for Chain {
         Head {
             number: self.next - 1,
             hash: self.tip.block_hash,
-            timestamp: self.timestamp,
+            timestamp: self.head.as_ref().map_or(0, |road| road.timestamp),
         }
     }
 
@@ -308,11 +308,17 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn block(&self, number: u64) -> Option<Cow<'_, Road>> {
-        self.history(|store| store.road(number))
+        match &self.head {
+            Some(head) if head.number == number => Some(Cow::Borrowed(head)),
+            _ => self.history(|store| store.road(number)),
+        }
     }
 
     fn block_by_hash(&self, hash: &[u8; 32]) -> Option<Cow<'_, Road>> {
-        self.history(|store| store.road_by_hash(hash))
+        match &self.head {
+            Some(head) if head.hash == *hash => Some(Cow::Borrowed(head)),
+            _ => self.history(|store| store.road_by_hash(hash)),
+        }
     }
 
     fn transaction(&self, hash: &[u8; 32]) -> Option<(Cow<'_, Road>, usize)> {
@@ -413,7 +419,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         }),
         state: FlatState::new(),
         tip: Tip::default(),
-        timestamp: 0,
+        head: None,
         next: first_road,
         computed: BTreeMap::new(),
         checked: first_road - 1,
@@ -437,8 +443,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
             println!("resuming at road {next}, checked up to road {checked}");
             (chain.next, chain.checked, chain.tip) = (next, checked, tip);
             (chain.computed, chain.state, chain.saved) = (computed, state, next - 1);
-            let head = store.road(next - 1).map_err(|e| at(&e))?;
-            chain.timestamp = head.map_or(0, |road| road.timestamp);
+            chain.head = store.road(next - 1).map_err(|e| at(&e))?;
         }
         chain.store = Some(store);
     }
@@ -713,7 +718,7 @@ mod tests {
                 legacy_hash: [6; 32],
                 block_hash: [7; 32],
             },
-            timestamp: 0,
+            head: None,
             next: 9,
             computed: (6..9).map(|road| (road, computed(road))).collect(),
             checked: 6,
@@ -795,7 +800,26 @@ mod tests {
         assert!(get("eth_sendRawTransaction", rpc_params!["0x02"])
             .await
             .is_err());
+        // Roads 5 and 6 predate the history, so the fees start at road 7.
+        let fees = get("eth_feeHistory", rpc_params!["0x4", "latest", [50]]);
+        let fees = fees.await.unwrap();
+        assert_eq!(fees["oldestBlock"], json!("0x7"));
+        assert_eq!(fees["baseFeePerGas"].as_array().unwrap().len(), 3);
+        assert_eq!(fees["reward"].as_array().unwrap().len(), 2);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn serves_the_head_road_without_a_store() {
+        use seth_rpc::Chain as _;
+
+        let mut chain = chain();
+        let head = road(8);
+        chain.head = Some(head.clone());
+        assert_eq!(chain.head().timestamp, head.timestamp);
+        assert_eq!(chain.block(8).as_deref(), Some(&head));
+        assert_eq!(chain.block_by_hash(&head.hash).as_deref(), Some(&head));
+        assert_eq!(chain.block(7), None);
     }
 
     fn computed(road: u64) -> Computed {

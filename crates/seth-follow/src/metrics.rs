@@ -1,0 +1,113 @@
+//! Prometheus metrics in the text format, served on `--metrics ADDR`.
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+pub struct Metrics {
+    pub next_road: AtomicU64,
+    pub checked_road: AtomicU64,
+    pub roads: AtomicU64,
+    pub execute_nanos: AtomicU64,
+    pub saves: AtomicU64,
+    pub save_nanos: AtomicU64,
+    pub peer_switches: AtomicU64,
+}
+
+pub static METRICS: Metrics = Metrics {
+    next_road: AtomicU64::new(0),
+    checked_road: AtomicU64::new(0),
+    roads: AtomicU64::new(0),
+    execute_nanos: AtomicU64::new(0),
+    saves: AtomicU64::new(0),
+    save_nanos: AtomicU64::new(0),
+    peer_switches: AtomicU64::new(0),
+};
+
+impl Metrics {
+    pub fn add_nanos(counter: &AtomicU64, d: Duration) {
+        counter.fetch_add(d.as_nanos().try_into().unwrap_or(u64::MAX), Relaxed);
+    }
+
+    fn render(&self) -> String {
+        let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
+        let rows: [(&str, &str, &str, f64); 7] = [
+            (
+                "next_road",
+                "gauge",
+                "The next road to execute.",
+                self.next_road.load(Relaxed) as f64,
+            ),
+            (
+                "checked_road",
+                "gauge",
+                "The last road whose app hash an AppQC confirmed.",
+                self.checked_road.load(Relaxed) as f64,
+            ),
+            (
+                "roads_total",
+                "counter",
+                "Roads executed.",
+                self.roads.load(Relaxed) as f64,
+            ),
+            (
+                "execute_seconds_total",
+                "counter",
+                "Time spent executing roads.",
+                seconds(&self.execute_nanos),
+            ),
+            (
+                "saves_total",
+                "counter",
+                "Saves of the state to --data.",
+                self.saves.load(Relaxed) as f64,
+            ),
+            (
+                "save_seconds_total",
+                "counter",
+                "Time spent saving the state.",
+                seconds(&self.save_nanos),
+            ),
+            (
+                "peer_switches_total",
+                "counter",
+                "Times the follower left a validator for the next one.",
+                self.peer_switches.load(Relaxed) as f64,
+            ),
+        ];
+        let mut out = String::new();
+        for (name, kind, help, value) in rows {
+            out += &format!(
+                "# HELP seth_follow_{name} {help}\n# TYPE seth_follow_{name} {kind}\nseth_follow_{name} {value}\n"
+            );
+        }
+        out
+    }
+}
+
+/// Answers every HTTP request on `listener` with the metrics.
+pub async fn serve(listener: TcpListener) {
+    loop {
+        let Ok((mut conn, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        tokio::spawn(async move {
+            let mut request = [0; 1024];
+            let read = tokio::time::timeout(Duration::from_secs(5), conn.read(&mut request));
+            if !matches!(read.await, Ok(Ok(n)) if n > 0) {
+                return;
+            }
+            let body = METRICS.render();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = conn.write_all(response.as_bytes()).await;
+            let _ = conn.shutdown().await;
+        });
+    }
+}

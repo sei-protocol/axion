@@ -22,6 +22,8 @@ use tokio::sync::broadcast;
 
 /// The gas price the node quotes. Blocks have no base fee, so this only sets tips.
 pub const GAS_PRICE: u64 = 1_000_000_000;
+/// The most gas an `eth_call` or `eth_estimateGas` runs with, as in sei-chain.
+pub const CALL_GAS_CAP: u64 = 10_000_000;
 /// The most blocks one `eth_getLogs` call scans.
 pub const MAX_LOG_BLOCKS: u64 = 10_000;
 /// The most logs one `eth_getLogs` call returns.
@@ -46,7 +48,7 @@ pub struct Head {
 }
 
 /// A block as the RPC serves it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     pub number: u64,
     pub hash: [u8; 32],
@@ -60,7 +62,7 @@ pub struct Block {
 }
 
 /// The chain an RPC server reads, and where it sends transactions.
-pub trait Chain: Send + 'static {
+pub trait Chain: Send + Sync + 'static {
     fn chain(&self) -> &ChainSpec;
     fn gas_limit(&self) -> u64;
     fn head(&self) -> Head;
@@ -76,6 +78,11 @@ pub trait Chain: Send + 'static {
     /// The sender's next nonce, counting transactions not yet in a block.
     fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
         self.state().nonce(sender)
+    }
+
+    /// What an account with no state reads as; `None` reads as empty.
+    fn absent(&self, _address: Address) -> Option<AccountInfo> {
+        None
     }
 
     /// The raw bytes of a transaction not yet in a block.
@@ -104,6 +111,9 @@ impl<C: Chain> Rpc<C> {
 
     /// Announces the head block to `newHeads` subscribers.
     pub fn announce(&self) {
+        if self.heads.receiver_count() == 0 {
+            return;
+        }
         let head = {
             let chain = self.chain();
             let head = chain.block(chain.head().number);
@@ -147,21 +157,18 @@ fn call(
         prevrandao: keccak256((head.timestamp + 1).to_be_bytes()),
         parent_hash: B256::from(head.hash),
     };
-    let state = Overridden {
-        state: chain.state(),
-        balances,
-    };
+    let state = Overridden { chain, balances };
     seth_engine::call(&env, &state, tx).map_err(|error| error.0)
 }
 
 struct Overridden<'a> {
-    state: &'a FlatState,
+    chain: &'a dyn Chain,
     balances: &'a HashMap<Address, U256>,
 }
 
 impl PreState for Overridden<'_> {
     fn account(&self, address: Address) -> Option<AccountInfo> {
-        let info = self.state.account(address);
+        let info = account(self.chain, address);
         match self.balances.get(&address) {
             Some(&balance) => Some(AccountInfo {
                 balance,
@@ -172,17 +179,29 @@ impl PreState for Overridden<'_> {
     }
 
     fn storage(&self, address: Address, slot: U256) -> U256 {
-        PreState::storage(self.state, address, slot)
+        PreState::storage(self.chain.state(), address, slot)
     }
 
     fn code_by_hash(&self, hash: B256) -> Bytecode {
-        self.state.code_by_hash(hash)
+        self.chain.state().code_by_hash(hash)
     }
+}
+
+/// The head state's account at `address`, as the chain executes it.
+fn account(chain: &dyn Chain, address: Address) -> Option<AccountInfo> {
+    chain
+        .state()
+        .account(address)
+        .or_else(|| chain.absent(address))
+}
+
+fn balance(chain: &dyn Chain, address: Address) -> U256 {
+    account(chain, address).map_or(U256::ZERO, |info| info.balance)
 }
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 21] = [
+    let methods: [(&'static str, Method); 20] = [
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
@@ -199,7 +218,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
         ("eth_getBalance", |node, args| {
             let address = address(arg(args, 0)?)?;
             head_state(node, args.get(1))?;
-            Ok(quantity(node.state().balance(&address)))
+            Ok(quantity(balance(node, address.into())))
         }),
         ("eth_getTransactionCount", |node, args| {
             let address = address(arg(args, 0)?)?;
@@ -257,7 +276,6 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
                 })
             }))
         }),
-        ("eth_getLogs", |node, args| get_logs(node, arg(args, 0)?)),
         ("eth_call", |node, args| {
             let balances = overrides(args.get(2))?;
             head_state(node, args.get(1))?;
@@ -280,13 +298,18 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
     ];
     for (name, method) in methods {
         let register = move |params: Params, rpc: &Rpc<C>| method(&*rpc.chain(), &args(&params));
-        let registered = if matches!(name, "eth_call" | "eth_estimateGas" | "eth_getLogs") {
+        let registered = if matches!(name, "eth_call" | "eth_estimateGas") {
             module.register_blocking_method(name, move |params, rpc, _| register(params, &rpc))
         } else {
             module.register_method(name, move |params, rpc, _| register(params, rpc))
         };
         registered.expect("method names are unique");
     }
+    module
+        .register_blocking_method("eth_getLogs", |params, rpc, _| {
+            get_logs(&rpc, arg(&args(&params), 0)?)
+        })
+        .expect("method names are unique");
     module
         .register_method("eth_sendRawTransaction", |params, rpc, _| {
             let raw = bytes(arg(&args(&params), 0)?)?;
@@ -437,10 +460,11 @@ fn overrides(value: Option<&Value>) -> Result<HashMap<Address, U256>, ErrorObjec
 fn call_tx(node: &dyn Chain, call: &Value) -> Result<TxEnv, ErrorObjectOwned> {
     let field = |name: &str| call.get(name).filter(|value| !value.is_null());
     let caller = field("from").map(address).transpose()?.unwrap_or_default();
+    let cap = node.gas_limit().min(CALL_GAS_CAP);
     let gas_limit = field("gas")
         .map(u64_quantity)
         .transpose()?
-        .map_or(node.gas_limit(), |gas| gas.min(node.gas_limit()));
+        .map_or(cap, |gas| gas.min(cap));
     Ok(TxEnv {
         caller: Address::from(caller),
         gas_limit,
@@ -514,7 +538,7 @@ fn estimate_gas(
         let balance = balances
             .get(&base.caller)
             .copied()
-            .unwrap_or_else(|| node.state().balance(&base.caller.into_array()));
+            .unwrap_or_else(|| balance(node, base.caller));
         let affordable = balance.saturating_sub(base.value) / U256::from(base.gas_price);
         base.gas_limit = base.gas_limit.min(affordable.saturating_to());
     }
@@ -581,24 +605,16 @@ fn fee_history(node: &dyn Chain, args: &[Value]) -> RpcResult {
     }))
 }
 
-fn get_logs(node: &dyn Chain, filter: &Value) -> RpcResult {
+/// Scans each block under its own lock, so a long scan does not hold up
+/// whatever extends the chain.
+fn get_logs<C: Chain>(rpc: &Rpc<C>, filter: &Value) -> RpcResult {
     let field = |name: &str| filter.get(name).filter(|value| !value.is_null());
-    let (from, to) = match field("blockHash") {
-        Some(hash_value) => {
-            let number = block_number(node, &json!({ "blockHash": hash_value }))?;
-            (number, number)
-        }
-        None => (
-            field("fromBlock").map_or(Ok(node.head().number), |tag| block_number(node, tag))?,
-            field("toBlock").map_or(Ok(node.head().number), |tag| block_number(node, tag))?,
-        ),
-    };
-    let to = to.min(node.head().number);
-    if to.saturating_sub(from) >= MAX_LOG_BLOCKS {
-        return Err(invalid(format!(
-            "block range must be at most {MAX_LOG_BLOCKS} blocks"
-        )));
-    }
+    let (from, to) = log_range(
+        &*rpc.chain(),
+        field("blockHash"),
+        field("fromBlock"),
+        field("toBlock"),
+    )?;
     let addresses = match field("address") {
         None => None,
         Some(Value::Array(list)) => Some(
@@ -625,7 +641,11 @@ fn get_logs(node: &dyn Chain, filter: &Value) -> RpcResult {
         Some(_) => return Err(invalid("topics must be an array")),
     };
     let mut logs = Vec::new();
-    for block in (from..=to).filter_map(|number| node.block(number)) {
+    for number in from..=to {
+        let chain = rpc.chain();
+        let Some(block) = chain.block(number) else {
+            continue;
+        };
         let mut log_index = 0usize;
         for (tx_index, receipt) in block.receipts.iter().enumerate() {
             for log in &receipt.logs {
@@ -650,6 +670,31 @@ fn get_logs(node: &dyn Chain, filter: &Value) -> RpcResult {
         }
     }
     Ok(Value::Array(logs))
+}
+
+fn log_range(
+    node: &dyn Chain,
+    block_hash: Option<&Value>,
+    from: Option<&Value>,
+    to: Option<&Value>,
+) -> Result<(u64, u64), ErrorObjectOwned> {
+    let (from, to) = match block_hash {
+        Some(hash_value) => {
+            let number = block_number(node, &json!({ "blockHash": hash_value }))?;
+            (number, number)
+        }
+        None => (
+            from.map_or(Ok(node.head().number), |tag| block_number(node, tag))?,
+            to.map_or(Ok(node.head().number), |tag| block_number(node, tag))?,
+        ),
+    };
+    let to = to.min(node.head().number);
+    if to.saturating_sub(from) >= MAX_LOG_BLOCKS {
+        return Err(invalid(format!(
+            "block range must be at most {MAX_LOG_BLOCKS} blocks"
+        )));
+    }
+    Ok((from, to))
 }
 
 fn log_json(block: &Block, tx_index: usize, log_index: usize, log: &seth_executor::Log) -> Value {

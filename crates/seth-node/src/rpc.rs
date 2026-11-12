@@ -1,0 +1,673 @@
+//! Ethereum JSON-RPC over HTTP and WebSocket for a devnet [`Node`].
+//!
+//! State queries only see the head block: there is no historical state.
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use alloy_primitives::{b256, keccak256, Address, Bytes, TxKind, B256, U256};
+use jsonrpsee::server::{RandomStringIdProvider, RpcModule, Server, ServerConfig, ServerHandle};
+use jsonrpsee::types::{ErrorObjectOwned, Params};
+use revm::context::result::ExecutionResult;
+use revm::context::transaction::{AccessList, AccessListItem};
+use revm::context::TxEnv;
+use serde_json::{json, Value};
+use seth_evm_tx::{decode, DecodedTx};
+use seth_executor::BlockOutput;
+use tokio::sync::broadcast;
+
+use crate::{Block, Node};
+
+/// The gas price the node quotes. Blocks have no base fee, so this only sets tips.
+pub const GAS_PRICE: u64 = 1_000_000_000;
+/// The most blocks one `eth_getLogs` call scans.
+pub const MAX_LOG_BLOCKS: u64 = 10_000;
+/// The most logs one `eth_getLogs` call returns.
+pub const MAX_LOGS: usize = 10_000;
+
+/// The most reward percentiles one `eth_feeHistory` call takes.
+pub const MAX_PERCENTILES: usize = 100;
+
+const EMPTY_ROOT: B256 = b256!("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421");
+const EMPTY_UNCLES: B256 =
+    b256!("1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347");
+
+type RpcResult = Result<Value, ErrorObjectOwned>;
+type Method = fn(&Node, &[Value]) -> RpcResult;
+
+/// A node shared between block production and RPC.
+pub struct Rpc {
+    node: Mutex<Node>,
+    heads: broadcast::Sender<Value>,
+}
+
+impl Rpc {
+    pub fn new(node: Node) -> Arc<Self> {
+        Arc::new(Self {
+            node: Mutex::new(node),
+            heads: broadcast::channel(64).0,
+        })
+    }
+
+    pub fn node(&self) -> MutexGuard<'_, Node> {
+        self.node.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Produces the next block and announces it to `newHeads` subscribers.
+    pub fn produce(&self, timestamp: u64) -> Result<BlockOutput, String> {
+        let (output, head) = {
+            let mut node = self.node();
+            let output = node.produce(timestamp)?;
+            let head = node
+                .block(node.head().number)
+                .map(|block| block_json(block, false));
+            (output, head)
+        };
+        if let Some(head) = head {
+            let _ = self.heads.send(head);
+        }
+        Ok(output)
+    }
+}
+
+/// Serves `rpc` on `addr` and returns the bound address.
+pub async fn serve(rpc: Arc<Rpc>, addr: SocketAddr) -> std::io::Result<(SocketAddr, ServerHandle)> {
+    let config = ServerConfig::builder()
+        .set_id_provider(RandomStringIdProvider::new(16))
+        .build();
+    let server = Server::builder().set_config(config).build(addr).await?;
+    let addr = server.local_addr()?;
+    Ok((addr, server.start(module(rpc))))
+}
+
+fn module(rpc: Arc<Rpc>) -> RpcModule<Rpc> {
+    let mut module = RpcModule::from_arc(rpc);
+    let methods: [(&'static str, Method); 21] = [
+        ("web3_clientVersion", |_, _| {
+            Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
+        }),
+        ("net_version", |node, _| {
+            Ok(json!(node.chain().chain_id.to_string()))
+        }),
+        ("eth_chainId", |node, _| Ok(quantity(node.chain().chain_id))),
+        ("eth_syncing", |_, _| Ok(json!(false))),
+        ("eth_blockNumber", |node, _| {
+            Ok(quantity(node.head().number))
+        }),
+        ("eth_gasPrice", |_, _| Ok(quantity(GAS_PRICE))),
+        ("eth_maxPriorityFeePerGas", |_, _| Ok(quantity(GAS_PRICE))),
+        ("eth_getBalance", |node, args| {
+            let address = address(arg(args, 0)?)?;
+            head_state(node, args.get(1))?;
+            Ok(quantity(node.state().balance(&address)))
+        }),
+        ("eth_getTransactionCount", |node, args| {
+            let address = address(arg(args, 0)?)?;
+            if args.get(1).and_then(Value::as_str) == Some("pending") {
+                return Ok(quantity(node.pending_nonce(&address)));
+            }
+            head_state(node, args.get(1))?;
+            Ok(quantity(node.state().nonce(&address)))
+        }),
+        ("eth_getCode", |node, args| {
+            let address = address(arg(args, 0)?)?;
+            head_state(node, args.get(1))?;
+            Ok(data(&node.state().code(&address)))
+        }),
+        ("eth_getStorageAt", |node, args| {
+            let address = address(arg(args, 0)?)?;
+            let slot = u256(arg(args, 1)?)?.to_be_bytes::<32>();
+            head_state(node, args.get(2))?;
+            Ok(data(&node.state().storage(&address, &slot)))
+        }),
+        ("eth_getBlockByNumber", |node, args| {
+            let number = block_number(node, arg(args, 0)?)?;
+            let full = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+            Ok(node
+                .block(number)
+                .map_or(Value::Null, |block| block_json(block, full)))
+        }),
+        ("eth_getBlockByHash", |node, args| {
+            let hash = hash(arg(args, 0)?)?;
+            let full = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+            Ok(node
+                .block_by_hash(&hash)
+                .map_or(Value::Null, |block| block_json(block, full)))
+        }),
+        ("eth_getBlockTransactionCountByNumber", |node, args| {
+            let number = block_number(node, arg(args, 0)?)?;
+            Ok(node
+                .block(number)
+                .map_or(Value::Null, |block| quantity(block.receipts.len())))
+        }),
+        ("eth_getTransactionReceipt", |node, args| {
+            let hash = hash(arg(args, 0)?)?;
+            Ok(node
+                .transaction(&hash)
+                .map_or(Value::Null, |(block, index)| receipt_json(block, index)))
+        }),
+        ("eth_getTransactionByHash", |node, args| {
+            let hash = hash(arg(args, 0)?)?;
+            if let Some((block, index)) = node.transaction(&hash) {
+                return Ok(transaction_json(block, index));
+            }
+            Ok(node.pending_tx(&hash).map_or(Value::Null, |raw| {
+                decode(raw).map_or(Value::Null, |tx| {
+                    tx_json(&tx, quantity(tx.max_fee_per_gas()), None)
+                })
+            }))
+        }),
+        ("eth_getLogs", |node, args| get_logs(node, arg(args, 0)?)),
+        ("eth_call", |node, args| {
+            let balances = overrides(args.get(2))?;
+            head_state(node, args.get(1))?;
+            let tx = call_tx(node, arg(args, 0)?)?;
+            let result = node.call(tx, &balances).map_err(failed)?;
+            match result {
+                ExecutionResult::Success { .. } => {
+                    Ok(data(result.output().map_or(&[][..], |out| out)))
+                }
+                other => Err(reverted(&other)),
+            }
+        }),
+        ("eth_estimateGas", |node, args| {
+            let balances = overrides(args.get(2))?;
+            head_state(node, args.get(1))?;
+            estimate_gas(node, arg(args, 0)?, &balances).map(quantity)
+        }),
+        ("eth_accounts", |_, _| Ok(json!([]))),
+        ("eth_feeHistory", fee_history),
+    ];
+    for (name, method) in methods {
+        let register = move |params: Params, rpc: &Rpc| method(&rpc.node(), &args(&params));
+        let registered = if matches!(name, "eth_call" | "eth_estimateGas" | "eth_getLogs") {
+            module.register_blocking_method(name, move |params, rpc, _| register(params, &rpc))
+        } else {
+            module.register_method(name, move |params, rpc, _| register(params, rpc))
+        };
+        registered.expect("method names are unique");
+    }
+    module
+        .register_method("eth_sendRawTransaction", |params, rpc, _| {
+            let raw = bytes(arg(&args(&params), 0)?)?;
+            rpc.node()
+                .submit(raw)
+                .map(|hash| data(&hash))
+                .map_err(failed)
+        })
+        .expect("method names are unique");
+    module
+        .register_subscription(
+            "eth_subscribe",
+            "eth_subscription",
+            "eth_unsubscribe",
+            |params, pending, rpc, _| async move {
+                if params.sequence().next::<String>().ok().as_deref() != Some("newHeads") {
+                    pending.reject(invalid("only newHeads is supported")).await;
+                    return Ok(());
+                }
+                let mut heads = rpc.heads.subscribe();
+                let sink = pending.accept().await?;
+                loop {
+                    tokio::select! {
+                        () = sink.closed() => return Ok(()),
+                        head = heads.recv() => match head {
+                            Ok(head) => sink.send(serde_json::value::to_raw_value(&head)?).await?,
+                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                        },
+                    }
+                }
+            },
+        )
+        .expect("method names are unique");
+    module
+}
+
+fn args(params: &Params) -> Vec<Value> {
+    params.parse().unwrap_or_default()
+}
+
+fn arg(args: &[Value], index: usize) -> Result<&Value, ErrorObjectOwned> {
+    args.get(index)
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| invalid(format!("missing parameter {index}")))
+}
+
+fn invalid(message: impl Into<String>) -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(-32602, message, None::<()>)
+}
+
+fn failed(message: impl Into<String>) -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(-32000, message, None::<()>)
+}
+
+fn reverted(result: &ExecutionResult) -> ErrorObjectOwned {
+    match result {
+        ExecutionResult::Halt { reason, .. } => failed(format!("execution halted: {reason:?}")),
+        _ => ErrorObjectOwned::owned(
+            3,
+            "execution reverted",
+            Some(data(result.output().map_or(&[][..], |out| out))),
+        ),
+    }
+}
+
+fn quantity(value: impl std::fmt::LowerHex) -> Value {
+    json!(format!("{value:#x}"))
+}
+
+fn data(bytes: &[u8]) -> Value {
+    json!(format!("0x{}", hex::encode(bytes)))
+}
+
+fn text(value: &Value) -> Result<&str, ErrorObjectOwned> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| invalid("expected a hex string"))?;
+    Ok(text.strip_prefix("0x").unwrap_or(text))
+}
+
+fn bytes(value: &Value) -> Result<Vec<u8>, ErrorObjectOwned> {
+    hex::decode(text(value)?).map_err(|e| invalid(e.to_string()))
+}
+
+fn address(value: &Value) -> Result<[u8; 20], ErrorObjectOwned> {
+    bytes(value)?
+        .try_into()
+        .map_err(|_| invalid("an address is 20 bytes"))
+}
+
+fn hash(value: &Value) -> Result<[u8; 32], ErrorObjectOwned> {
+    bytes(value)?
+        .try_into()
+        .map_err(|_| invalid("a hash is 32 bytes"))
+}
+
+fn u256(value: &Value) -> Result<U256, ErrorObjectOwned> {
+    U256::from_str_radix(text(value)?, 16).map_err(|e| invalid(e.to_string()))
+}
+
+fn u64_quantity(value: &Value) -> Result<u64, ErrorObjectOwned> {
+    u64::try_from(u256(value)?).map_err(|_| invalid("quantity exceeds 64 bits"))
+}
+
+fn block_number(node: &Node, tag: &Value) -> Result<u64, ErrorObjectOwned> {
+    match tag.as_str() {
+        Some("latest" | "pending" | "safe" | "finalized") => Ok(node.head().number),
+        Some("earliest") => Ok(0),
+        _ => match tag.get("blockHash") {
+            Some(hash_value) => node
+                .block_by_hash(&hash(hash_value)?)
+                .map(|block| block.number)
+                .ok_or_else(|| failed("unknown block")),
+            None => u64_quantity(tag.get("blockNumber").unwrap_or(tag)),
+        },
+    }
+}
+
+fn head_state(node: &Node, tag: Option<&Value>) -> Result<(), ErrorObjectOwned> {
+    match tag.filter(|tag| !tag.is_null()) {
+        Some(tag) if block_number(node, tag)? != node.head().number => {
+            Err(failed("only the head state is available"))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn overrides(value: Option<&Value>) -> Result<HashMap<Address, U256>, ErrorObjectOwned> {
+    let Some(accounts) = value.and_then(Value::as_object) else {
+        return Ok(HashMap::new());
+    };
+    accounts
+        .iter()
+        .map(|(account, fields)| {
+            let fields = fields
+                .as_object()
+                .ok_or_else(|| invalid("override is not an object"))?;
+            if fields.keys().any(|field| field != "balance") {
+                return Err(invalid("only balance overrides are supported"));
+            }
+            let balance = fields.get("balance").map_or(Ok(U256::ZERO), u256)?;
+            Ok((Address::from(address(&json!(account))?), balance))
+        })
+        .collect()
+}
+
+fn call_tx(node: &Node, call: &Value) -> Result<TxEnv, ErrorObjectOwned> {
+    let field = |name: &str| call.get(name).filter(|value| !value.is_null());
+    let caller = field("from").map(address).transpose()?.unwrap_or_default();
+    let gas_limit = field("gas")
+        .map(u64_quantity)
+        .transpose()?
+        .map_or(node.gas_limit(), |gas| gas.min(node.gas_limit()));
+    Ok(TxEnv {
+        caller: Address::from(caller),
+        gas_limit,
+        gas_price: call_gas_price(call)?,
+        tx_type: u8::from(field("accessList").is_some()),
+        access_list: field("accessList")
+            .map(access_list)
+            .transpose()?
+            .unwrap_or_default(),
+        kind: field("to")
+            .map(address)
+            .transpose()?
+            .map_or(TxKind::Create, |to| TxKind::Call(to.into())),
+        value: field("value").map(u256).transpose()?.unwrap_or_default(),
+        data: Bytes::from(
+            field("input")
+                .or(field("data"))
+                .map(bytes)
+                .transpose()?
+                .unwrap_or_default(),
+        ),
+        nonce: node.state().nonce(&caller),
+        ..TxEnv::default()
+    })
+}
+
+/// The price a call pays per gas with no base fee: `gasPrice`, or the
+/// priority fee capped by the fee cap.
+fn call_gas_price(call: &Value) -> Result<u128, ErrorObjectOwned> {
+    let field = |name: &str| {
+        let value = call.get(name).filter(|value| !value.is_null());
+        value.map(u256).transpose()
+    };
+    let price = match (field("gasPrice")?, field("maxFeePerGas")?) {
+        (Some(price), _) => price,
+        (None, Some(cap)) => field("maxPriorityFeePerGas")?.map_or(cap, |tip| tip.min(cap)),
+        (None, None) => U256::ZERO,
+    };
+    u128::try_from(price).map_err(|_| invalid("gas price above 128 bits"))
+}
+
+fn access_list(value: &Value) -> Result<AccessList, ErrorObjectOwned> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| invalid("accessList is not a list"))?;
+    let items = items.iter().map(|item| {
+        let keys = item["storageKeys"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        Ok::<_, ErrorObjectOwned>(AccessListItem {
+            address: address(&item["address"])?.into(),
+            storage_keys: keys
+                .iter()
+                .map(|key| hash(key).map(B256::from))
+                .collect::<Result<_, _>>()?,
+        })
+    });
+    Ok(AccessList(items.collect::<Result<_, _>>()?))
+}
+
+/// The least gas limit with which the call succeeds, found by bisection.
+fn estimate_gas(
+    node: &Node,
+    call: &Value,
+    balances: &HashMap<Address, U256>,
+) -> Result<u64, ErrorObjectOwned> {
+    let mut base = call_tx(node, call)?;
+    if base.gas_price > 0 {
+        // Like go-ethereum, search only the gas the caller can pay for.
+        let balance = balances
+            .get(&base.caller)
+            .copied()
+            .unwrap_or_else(|| node.state().balance(&base.caller.into_array()));
+        let affordable = balance.saturating_sub(base.value) / U256::from(base.gas_price);
+        base.gas_limit = base.gas_limit.min(affordable.saturating_to());
+    }
+    let succeeds = |gas_limit| {
+        node.call(
+            TxEnv {
+                gas_limit,
+                ..base.clone()
+            },
+            balances,
+        )
+        .is_ok_and(|result| result.is_success())
+    };
+    let full = node.call(base.clone(), balances).map_err(failed)?;
+    if !full.is_success() {
+        return Err(reverted(&full));
+    }
+    let mut low = full.tx_gas_used().saturating_sub(1);
+    let mut high = base.gas_limit;
+    let guess = (full.tx_gas_used().saturating_mul(64) / 63).saturating_add(2_300);
+    if guess < high {
+        if succeeds(guess) {
+            high = guess;
+        } else {
+            low = guess;
+        }
+    }
+    while low + 1 < high {
+        let mid = low + (high - low) / 2;
+        if succeeds(mid) {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    Ok(high)
+}
+
+/// Blocks have no base fee, so every tip reward is [`GAS_PRICE`].
+fn fee_history(node: &Node, args: &[Value]) -> RpcResult {
+    let count =
+        arg(args, 0).and_then(|count| count.as_u64().map_or_else(|| u64_quantity(count), Ok))?;
+    let newest = block_number(node, arg(args, 1)?)?.min(node.head().number);
+    let count = count.clamp(1, 1_024).min(newest + 1);
+    let oldest = newest + 1 - count;
+    let blocks = (oldest..=newest).filter_map(|number| node.block(number));
+    let percentiles = args.get(2).and_then(Value::as_array).map_or(0, Vec::len);
+    if percentiles > MAX_PERCENTILES {
+        return Err(invalid(format!(
+            "at most {MAX_PERCENTILES} reward percentiles"
+        )));
+    }
+    Ok(json!({
+        "oldestBlock": quantity(oldest),
+        "baseFeePerGas": vec!["0x0"; usize::try_from(count).unwrap_or(0) + 1],
+        "gasUsedRatio": blocks
+            .clone()
+            .map(|block| block.gas_used as f64 / block.gas_limit as f64)
+            .collect::<Vec<_>>(),
+        "reward": blocks
+            .map(|_| vec![quantity(GAS_PRICE); percentiles])
+            .collect::<Vec<_>>(),
+    }))
+}
+
+fn get_logs(node: &Node, filter: &Value) -> RpcResult {
+    let field = |name: &str| filter.get(name).filter(|value| !value.is_null());
+    let (from, to) = match field("blockHash") {
+        Some(hash_value) => {
+            let number = block_number(node, &json!({ "blockHash": hash_value }))?;
+            (number, number)
+        }
+        None => (
+            field("fromBlock").map_or(Ok(node.head().number), |tag| block_number(node, tag))?,
+            field("toBlock").map_or(Ok(node.head().number), |tag| block_number(node, tag))?,
+        ),
+    };
+    let to = to.min(node.head().number);
+    if to.saturating_sub(from) >= MAX_LOG_BLOCKS {
+        return Err(invalid(format!(
+            "block range must be at most {MAX_LOG_BLOCKS} blocks"
+        )));
+    }
+    let addresses = match field("address") {
+        None => None,
+        Some(Value::Array(list)) => Some(
+            list.iter()
+                .map(address)
+                .collect::<Result<HashSet<_>, _>>()?,
+        ),
+        Some(one) => Some(HashSet::from([address(one)?])),
+    };
+    let topics = match field("topics") {
+        None => Vec::new(),
+        Some(Value::Array(positions)) => positions
+            .iter()
+            .map(|position| match position {
+                Value::Null => Ok(None),
+                Value::Array(list) => list
+                    .iter()
+                    .map(hash)
+                    .collect::<Result<HashSet<_>, _>>()
+                    .map(Some),
+                one => hash(one).map(|topic| Some(HashSet::from([topic]))),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err(invalid("topics must be an array")),
+    };
+    let mut logs = Vec::new();
+    for block in (from..=to).filter_map(|number| node.block(number)) {
+        let mut log_index = 0usize;
+        for (tx_index, receipt) in block.receipts.iter().enumerate() {
+            for log in &receipt.logs {
+                let address_matches = addresses
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&log.address));
+                let topics_match = topics.iter().enumerate().all(|(position, wanted)| {
+                    wanted.as_ref().is_none_or(|set| {
+                        log.topics
+                            .get(position)
+                            .is_some_and(|topic| set.contains(topic))
+                    })
+                });
+                if address_matches && topics_match {
+                    if logs.len() == MAX_LOGS {
+                        return Err(invalid(format!("more than {MAX_LOGS} logs match")));
+                    }
+                    logs.push(log_json(block, tx_index, log_index, log));
+                }
+                log_index += 1;
+            }
+        }
+    }
+    Ok(Value::Array(logs))
+}
+
+fn log_json(block: &Block, tx_index: usize, log_index: usize, log: &seth_executor::Log) -> Value {
+    json!({
+        "address": data(&log.address),
+        "topics": log.topics.iter().map(|topic| data(topic)).collect::<Vec<_>>(),
+        "data": data(&log.data),
+        "blockNumber": quantity(block.number),
+        "blockHash": data(&block.hash),
+        "transactionHash": data(&block.receipts[tx_index].tx_hash),
+        "transactionIndex": quantity(tx_index),
+        "logIndex": quantity(log_index),
+        "removed": false,
+    })
+}
+
+fn root(block: &Block, item: impl Fn(&seth_executor::Receipt) -> Vec<u8>) -> B256 {
+    if block.receipts.is_empty() {
+        EMPTY_ROOT
+    } else {
+        keccak256(block.receipts.iter().flat_map(item).collect::<Vec<_>>())
+    }
+}
+
+fn block_json(block: &Block, full: bool) -> Value {
+    let mut bloom = [0u8; 256];
+    for receipt in &block.receipts {
+        for (out, bits) in bloom.iter_mut().zip(receipt.bloom) {
+            *out |= bits;
+        }
+    }
+    json!({
+        "number": quantity(block.number),
+        "hash": data(&block.hash),
+        "parentHash": data(&block.parent_hash),
+        "nonce": "0x0000000000000000",
+        "sha3Uncles": data(EMPTY_UNCLES.as_slice()),
+        "logsBloom": data(&bloom),
+        "transactionsRoot": data(root(block, |r| r.tx_hash.to_vec()).as_slice()),
+        "receiptsRoot": data(root(block, |r| {
+            [&r.tx_hash[..], &[u8::from(r.status)], &r.cumulative_gas_used.to_be_bytes()].concat()
+        }).as_slice()),
+        "stateRoot": data(&block.state_root),
+        "miner": data(&[0; 20]),
+        "difficulty": "0x0",
+        "totalDifficulty": "0x0",
+        "extraData": "0x",
+        "size": "0x0",
+        "gasLimit": quantity(block.gas_limit),
+        "gasUsed": quantity(block.gas_used),
+        "timestamp": quantity(block.timestamp),
+        "baseFeePerGas": "0x0",
+        "mixHash": data(&[0; 32]),
+        "transactions": (0..block.receipts.len())
+            .map(|index| {
+                if full {
+                    transaction_json(block, index)
+                } else {
+                    data(&block.receipts[index].tx_hash)
+                }
+            })
+            .collect::<Vec<_>>(),
+        "uncles": [],
+    })
+}
+
+fn receipt_json(block: &Block, index: usize) -> Value {
+    let receipt = &block.receipts[index];
+    let first_log = block.receipts[..index]
+        .iter()
+        .map(|r| r.logs.len())
+        .sum::<usize>();
+    let to = decode(&block.txs[index]).ok().and_then(|tx| tx.to());
+    json!({
+        "transactionHash": data(&receipt.tx_hash),
+        "transactionIndex": quantity(index),
+        "blockHash": data(&block.hash),
+        "blockNumber": quantity(block.number),
+        "from": data(&receipt.sender),
+        "to": to.map_or(Value::Null, |to| data(&to)),
+        "type": quantity(receipt.tx_type),
+        "status": quantity(u8::from(receipt.status)),
+        "gasUsed": quantity(receipt.gas_used),
+        "cumulativeGasUsed": quantity(receipt.cumulative_gas_used),
+        "effectiveGasPrice": quantity(receipt.effective_gas_price),
+        "contractAddress": receipt.contract_address.map_or(Value::Null, |address| data(&address)),
+        "logs": receipt.logs.iter().enumerate()
+            .map(|(offset, log)| log_json(block, index, first_log + offset, log))
+            .collect::<Vec<_>>(),
+        "logsBloom": data(&receipt.bloom),
+    })
+}
+
+/// The transaction without its signature fields.
+fn transaction_json(block: &Block, index: usize) -> Value {
+    decode(&block.txs[index]).map_or(Value::Null, |tx| {
+        let price = quantity(block.receipts[index].effective_gas_price);
+        tx_json(&tx, price, Some((block, index)))
+    })
+}
+
+/// A transaction with its inclusion fields, null while it is pending.
+fn tx_json(tx: &DecodedTx, gas_price: Value, included: Option<(&Block, usize)>) -> Value {
+    json!({
+        "hash": data(&tx.hash),
+        "from": data(&tx.sender),
+        "to": tx.to().map_or(Value::Null, |to| data(&to)),
+        "type": quantity(tx.tx_type()),
+        "nonce": quantity(tx.nonce()),
+        "gas": quantity(tx.gas_limit()),
+        "value": quantity(tx.value()),
+        "input": data(tx.input()),
+        "chainId": tx.chain_id().map_or(Value::Null, quantity),
+        "gasPrice": gas_price,
+        "maxFeePerGas": quantity(tx.max_fee_per_gas()),
+        "maxPriorityFeePerGas": tx.max_priority_fee_per_gas().map_or(Value::Null, quantity),
+        "blockHash": included.map_or(Value::Null, |(block, _)| data(&block.hash)),
+        "blockNumber": included.map_or(Value::Null, |(block, _)| quantity(block.number)),
+        "transactionIndex": included.map_or(Value::Null, |(_, index)| quantity(index)),
+    })
+}

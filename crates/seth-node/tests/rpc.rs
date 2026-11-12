@@ -1,0 +1,233 @@
+//! The JSON-RPC endpoint serves what `cast`, Foundry and sei-load read.
+
+use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+use alloy_eips::eip2718::Encodable2718;
+use alloy_primitives::{keccak256, Signature, TxKind, U256};
+use jsonrpsee::core::client::ClientT;
+use jsonrpsee::http_client::HttpClientBuilder;
+use jsonrpsee::rpc_params;
+use k256::ecdsa::SigningKey;
+use serde_json::{json, Value};
+use seth_node::rpc::{serve, Rpc};
+use seth_node::Node;
+
+const CHAIN_ID: u64 = 713_714;
+/// Returns the word 42.
+const ANSWER: &str = "602a60005260206000f3";
+/// Emits `LOG1(topic 7)` with no data.
+const EMITTER: &str = "600760006000a100";
+
+fn address(key: &SigningKey) -> [u8; 20] {
+    let point = key.verifying_key().to_encoded_point(false);
+    keccak256(&point.as_bytes()[1..])[12..]
+        .try_into()
+        .expect("address")
+}
+
+fn signed(key: &SigningKey, nonce: u64, to: [u8; 20], value: u64) -> String {
+    let tx = TxEip1559 {
+        chain_id: CHAIN_ID,
+        nonce,
+        gas_limit: 100_000,
+        max_fee_per_gas: 1_000_000_000,
+        max_priority_fee_per_gas: 1_000_000_000,
+        to: TxKind::Call(to.into()),
+        value: U256::from(value),
+        ..Default::default()
+    };
+    let (sig, recid) = key
+        .sign_prehash_recoverable(tx.signature_hash().as_slice())
+        .expect("signature");
+    let signature = Signature::new(
+        U256::from_be_slice(&sig.to_bytes()[..32]),
+        U256::from_be_slice(&sig.to_bytes()[32..]),
+        recid.is_y_odd(),
+    );
+    let mut raw = Vec::new();
+    TxEnvelope::Eip1559(tx.into_signed(signature)).encode_2718(&mut raw);
+    format!("0x{}", hex::encode(raw))
+}
+
+fn hex20(address: [u8; 20]) -> String {
+    format!("0x{}", hex::encode(address))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serves_the_ethereum_api() {
+    let alice = SigningKey::from_slice(&[1; 32]).expect("key");
+    let (answer, emitter, bob) = ([0xa1; 20], [0xe1; 20], [0xb0; 20]);
+    let genesis = json!({
+        "chain_id": CHAIN_ID,
+        "gas_limit": 30_000_000,
+        "alloc": [
+            {"address": hex::encode(address(&alice)), "balance": "1000000000000000000"},
+            {"address": hex::encode(answer), "code": ANSWER},
+            {"address": hex::encode(emitter), "code": EMITTER},
+        ],
+    });
+    let data = std::env::temp_dir().join(format!("seth-node-rpc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    let (addr, _server) = serve(rpc.clone(), "127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("serve");
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .expect("client");
+    let get = |method: &'static str, params| {
+        let client = &client;
+        async move {
+            client
+                .request::<Value, _>(method, params)
+                .await
+                .unwrap_or_else(|e| panic!("{method}: {e}"))
+        }
+    };
+
+    assert_eq!(get("eth_chainId", rpc_params![]).await, json!("0xae3f2"));
+    assert_eq!(get("eth_blockNumber", rpc_params![]).await, json!("0x0"));
+    let fees = get("eth_feeHistory", rpc_params!["0x4", "latest", [50]]).await;
+    assert_eq!(fees["oldestBlock"], json!("0x0"));
+    assert_eq!(fees["reward"], json!([["0x3b9aca00"]]));
+    assert!(client
+        .request::<Value, _>(
+            "eth_feeHistory",
+            rpc_params!["0x1", "latest", vec![50; 101]]
+        )
+        .await
+        .is_err());
+    let call = json!({"to": hex20(answer)});
+    assert_eq!(
+        get("eth_call", rpc_params![call.clone(), "latest"]).await,
+        json!(format!("0x{:064x}", 42))
+    );
+    let transfer = json!({"from": hex20(address(&alice)), "to": hex20(bob), "value": "0x1"});
+    assert_eq!(
+        get("eth_estimateGas", rpc_params![transfer]).await,
+        json!("0x5208")
+    );
+    let unfunded = json!({"from": hex20([0xf0; 20]), "to": hex20(bob), "value": "0x5"});
+    let funded = json!({hex20([0xf0; 20]): {"balance": "0x5"}});
+    assert_eq!(
+        get(
+            "eth_estimateGas",
+            rpc_params![unfunded.clone(), "latest", funded.clone()]
+        )
+        .await,
+        json!("0x5208")
+    );
+    let priced =
+        json!({"from": hex20([0xf0; 20]), "to": hex20(bob), "value": "0x5", "gasPrice": "0x1"});
+    assert!(client
+        .request::<Value, _>(
+            "eth_estimateGas",
+            rpc_params![priced.clone(), "latest", funded]
+        )
+        .await
+        .is_err());
+    let affordable = json!({hex20([0xf0; 20]): {"balance": format!("0x{:x}", 21_005)}});
+    assert_eq!(
+        get("eth_estimateGas", rpc_params![priced, "latest", affordable]).await,
+        json!("0x5208")
+    );
+    assert!(client
+        .request::<Value, _>("eth_estimateGas", rpc_params![unfunded])
+        .await
+        .is_err());
+    let listed = json!({
+        "to": hex20(bob),
+        "accessList": [{"address": hex20(bob), "storageKeys": [format!("0x{:064x}", 1)]}],
+    });
+    assert_eq!(
+        get("eth_estimateGas", rpc_params![listed]).await,
+        json!(format!("0x{:x}", 21_000 + 2_400 + 1_900))
+    );
+
+    let pay = get(
+        "eth_sendRawTransaction",
+        rpc_params![signed(&alice, 0, bob, 7)],
+    )
+    .await;
+    let emit = get(
+        "eth_sendRawTransaction",
+        rpc_params![signed(&alice, 1, emitter, 0)],
+    )
+    .await;
+    let alice_hex = hex20(address(&alice));
+    assert_eq!(
+        get(
+            "eth_getTransactionCount",
+            rpc_params![alice_hex.clone(), "pending"]
+        )
+        .await,
+        json!("0x2")
+    );
+    assert_eq!(
+        get(
+            "eth_getTransactionCount",
+            rpc_params![alice_hex.clone(), "latest"]
+        )
+        .await,
+        json!("0x0")
+    );
+    assert_eq!(
+        get("eth_getTransactionReceipt", rpc_params![pay.clone()]).await,
+        Value::Null
+    );
+    let pending = get("eth_getTransactionByHash", rpc_params![pay.clone()]).await;
+    assert_eq!(pending["hash"], json!(pay));
+    assert_eq!(pending["blockHash"], Value::Null);
+
+    rpc.produce(1).expect("block 1");
+    assert_eq!(get("eth_blockNumber", rpc_params![]).await, json!("0x1"));
+    assert_eq!(
+        get("eth_getBalance", rpc_params![hex20(bob), "latest"]).await,
+        json!("0x7")
+    );
+    let receipt = get("eth_getTransactionReceipt", rpc_params![pay.clone()]).await;
+    assert_eq!(receipt["status"], json!("0x1"));
+    assert_eq!(receipt["gasUsed"], json!("0x5208"));
+    assert_eq!(receipt["to"], json!(hex20(bob)));
+    let receipt = get("eth_getTransactionReceipt", rpc_params![emit.clone()]).await;
+    assert_eq!(receipt["logs"][0]["logIndex"], json!("0x0"));
+    assert_eq!(receipt["logs"][0]["transactionIndex"], json!("0x1"));
+
+    let block = get("eth_getBlockByNumber", rpc_params!["latest", false]).await;
+    assert_eq!(block["transactions"], json!([pay, emit]));
+    assert_eq!(
+        get(
+            "eth_getBlockByHash",
+            rpc_params![block["hash"].clone(), false]
+        )
+        .await,
+        block
+    );
+    let full = get("eth_getBlockByNumber", rpc_params!["latest", true]).await;
+    assert_eq!(full["transactions"][1]["hash"], json!(emit));
+    assert_eq!(full["transactions"][1]["transactionIndex"], json!("0x1"));
+    let topic = format!("0x{:064x}", 7);
+    let logs = get(
+        "eth_getLogs",
+        rpc_params![json!({"fromBlock": "0x0", "address": hex20(emitter), "topics": [topic]})],
+    )
+    .await;
+    assert_eq!(logs.as_array().map(Vec::len), Some(1));
+    let none = get(
+        "eth_getLogs",
+        rpc_params![json!({"topics": [format!("0x{:064x}", 8)]})],
+    )
+    .await;
+    assert_eq!(none, json!([]));
+    assert!(client
+        .request::<Value, _>("eth_getBalance", rpc_params![hex20(bob), "0x0"])
+        .await
+        .is_err());
+    assert!(client
+        .request::<Value, _>(
+            "eth_sendRawTransaction",
+            rpc_params![signed(&alice, 0, bob, 1)]
+        )
+        .await
+        .is_err());
+    std::fs::remove_dir_all(&data).expect("cleanup");
+}

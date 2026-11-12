@@ -2,16 +2,22 @@
 //! in SIP-6 canonical order and executed with Block-STM. Blocks are appended
 //! to a log in the data directory and replayed on restart.
 
-use std::collections::HashSet;
+pub mod rpc;
+
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write as _};
 use std::path::Path;
 
-use alloy_primitives::{keccak256, U256};
+use alloy_primitives::{keccak256, Address, B256, U256};
+use revm::context::result::ExecutionResult;
+use revm::context::TxEnv;
+use revm::state::{AccountInfo, Bytecode};
 use serde_json::{json, Value};
 use seth_blockstm::BlockStm;
+use seth_engine::{call, Env, PreState};
 use seth_evm_tx::{check_admission, decode, DecodedTx};
-use seth_executor::{execute_block_with, BlockOutput, ChainSpec, FlatState, SpecId};
+use seth_executor::{execute_block_with, BlockOutput, ChainSpec, FlatState, Receipt, SpecId};
 use seth_ordering::{order, TxMeta};
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key};
 use seth_types::{BlockContext, OrderedBlock};
@@ -27,6 +33,20 @@ pub struct Head {
     pub timestamp: u64,
 }
 
+/// A block the node produced, kept for RPC queries.
+#[derive(Debug, Clone)]
+pub struct Block {
+    pub number: u64,
+    pub hash: [u8; 32],
+    pub parent_hash: [u8; 32],
+    pub timestamp: u64,
+    pub gas_limit: u64,
+    pub gas_used: u64,
+    pub state_root: [u8; 32],
+    pub txs: Vec<Vec<u8>>,
+    pub receipts: Vec<Receipt>,
+}
+
 pub struct Node {
     chain: ChainSpec,
     gas_limit: u64,
@@ -36,6 +56,9 @@ pub struct Node {
     pooled: HashSet<[u8; 32]>,
     log: File,
     engine: BlockStm,
+    blocks: Vec<Block>,
+    block_index: HashMap<[u8; 32], u64>,
+    tx_index: HashMap<[u8; 32], (u64, usize)>,
 }
 
 impl Node {
@@ -61,6 +84,7 @@ impl Node {
         state.apply(0, &writes)?;
         fs::create_dir_all(data).map_err(|e| e.to_string())?;
         let path = data.join("blocks.jsonl");
+        let checksum = state.checksum();
         let mut node = Self {
             chain,
             gas_limit,
@@ -78,7 +102,22 @@ impl Node {
                 .open(&path)
                 .map_err(|e| e.to_string())?,
             engine: BlockStm::default(),
+            blocks: Vec::new(),
+            block_index: HashMap::new(),
+            tx_index: HashMap::new(),
         };
+        node.block_index.insert(node.head.hash, 0);
+        node.blocks.push(Block {
+            number: 0,
+            hash: node.head.hash,
+            parent_hash: [0; 32],
+            timestamp: node.head.timestamp,
+            gas_limit,
+            gas_used: 0,
+            state_root: checksum,
+            txs: Vec::new(),
+            receipts: Vec::new(),
+        });
         let genesis_hash = hex::encode(node.head.hash);
         let mut replay = BufReader::new(File::open(&path).map_err(|e| e.to_string())?);
         let (mut line, mut offset, mut first) = (String::new(), 0, true);
@@ -160,6 +199,75 @@ impl Node {
 
     pub fn pending(&self) -> usize {
         self.pool.len()
+    }
+
+    /// The nonce after the sender's mempool transactions that follow its state nonce.
+    pub fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
+        let pooled = self
+            .pool
+            .iter()
+            .filter(|(_, tx)| tx.sender == *sender)
+            .map(|(_, tx)| tx.nonce())
+            .collect::<HashSet<_>>();
+        let mut nonce = self.state.nonce(sender);
+        while pooled.contains(&nonce) {
+            nonce += 1;
+        }
+        nonce
+    }
+
+    pub fn gas_limit(&self) -> u64 {
+        self.gas_limit
+    }
+
+    pub fn block(&self, number: u64) -> Option<&Block> {
+        usize::try_from(number)
+            .ok()
+            .and_then(|index| self.blocks.get(index))
+    }
+
+    pub fn block_by_hash(&self, hash: &[u8; 32]) -> Option<&Block> {
+        self.block(*self.block_index.get(hash)?)
+    }
+
+    /// The block holding a transaction and its index in that block.
+    pub fn transaction(&self, hash: &[u8; 32]) -> Option<(&Block, usize)> {
+        let &(number, index) = self.tx_index.get(hash)?;
+        Some((self.block(number)?, index))
+    }
+
+    /// The raw bytes of a pooled transaction.
+    pub fn pending_tx(&self, hash: &[u8; 32]) -> Option<&[u8]> {
+        if !self.pooled.contains(hash) {
+            return None;
+        }
+        let (raw, _) = self.pool.iter().find(|(_, tx)| tx.hash == *hash)?;
+        Some(raw)
+    }
+
+    /// Runs `tx` on the head state as if in the next block, without keeping its effects.
+    /// `balances` replace the balances of the given accounts.
+    pub fn call(
+        &self,
+        tx: TxEnv,
+        balances: &HashMap<Address, U256>,
+    ) -> Result<ExecutionResult, String> {
+        let env = Env {
+            chain_id: self.chain.chain_id,
+            spec: self.chain.spec,
+            number: self.head.number + 1,
+            timestamp: self.head.timestamp + 1,
+            gas_limit: self.gas_limit,
+            coinbase: Address::ZERO,
+            base_fee: 0,
+            prevrandao: keccak256((self.head.timestamp + 1).to_be_bytes()),
+            parent_hash: B256::from(self.head.hash),
+        };
+        let state = Overridden {
+            state: &self.state,
+            balances,
+        };
+        call(&env, &state, tx).map_err(|error| error.0)
     }
 
     /// Executes the longest SIP-6 ordered prefix of the mempool that fits the
@@ -245,12 +353,54 @@ impl Node {
         for receipt in &output.receipts {
             header.extend_from_slice(&receipt.tx_hash);
         }
+        let parent_hash = self.head.hash;
         self.head = Head {
             number,
             hash: keccak256(&header).0,
             timestamp,
         };
+        self.block_index.insert(self.head.hash, number);
+        for (index, receipt) in output.receipts.iter().enumerate() {
+            self.tx_index.insert(receipt.tx_hash, (number, index));
+        }
+        self.blocks.push(Block {
+            number,
+            hash: self.head.hash,
+            parent_hash,
+            timestamp,
+            gas_limit: self.gas_limit,
+            gas_used: output.gas_used,
+            state_root: output.evm_lattice,
+            txs: block.txs,
+            receipts: output.receipts.clone(),
+        });
         Ok(output)
+    }
+}
+
+struct Overridden<'a> {
+    state: &'a FlatState,
+    balances: &'a HashMap<Address, U256>,
+}
+
+impl PreState for Overridden<'_> {
+    fn account(&self, address: Address) -> Option<AccountInfo> {
+        let info = self.state.account(address);
+        match self.balances.get(&address) {
+            Some(&balance) => Some(AccountInfo {
+                balance,
+                ..info.unwrap_or_default()
+            }),
+            None => info,
+        }
+    }
+
+    fn storage(&self, address: Address, slot: U256) -> U256 {
+        PreState::storage(self.state, address, slot)
+    }
+
+    fn code_by_hash(&self, hash: B256) -> Bytecode {
+        self.state.code_by_hash(hash)
     }
 }
 

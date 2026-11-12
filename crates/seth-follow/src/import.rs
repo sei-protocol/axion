@@ -1,0 +1,314 @@
+//! Imports the FlatKV state of a road from a dump by sei-chain's
+//! `seidb dump-flatkv`: a file per database, each a `Bucket <name> at version
+//! <road>` line and then `Key: <HEX>, Value: <HEX>` lines in key order. The
+//! state is not checked here: the next road's AppQC commits to it.
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+
+use seth_executor::Row;
+use seth_giga::apphash::Hash;
+use seth_giga::block::Tip;
+use seth_giga::cursor::{CURSOR_KEY, CURSOR_STORE};
+use seth_lthash::LtHash;
+use seth_state_layout::flat::{self, database_name, AccountRow, Database, Kind};
+
+use crate::store::{Result, Store};
+
+/// Longer than any row's line: a key and a value of contract code, in hex.
+const MAX_LINE: u64 = 1 << 20;
+
+const DATABASES: [Database; 4] = [
+    Database::Account,
+    Database::Code,
+    Database::Storage,
+    Database::Misc,
+];
+
+/// Imports the dump in `dir` into `store`, which must hold no state, as the
+/// checked state of its road, whose AppQC signed `app_hash`. Returns the road.
+pub fn import(dir: &Path, store: &Store, app_hash: Hash, gas_limit: u64) -> Result<u64> {
+    let mut dump = Dump::open(dir)?;
+    store.import(&mut dump)?;
+    let road = dump.road;
+    let cursor = dump.cursor.ok_or("no cursor row")?;
+    let field = |at: usize| u64::from_be_bytes(cursor[at..at + 8].try_into().unwrap());
+    if field(0) != road {
+        return Err(format!("cursor at height {}, dump at road {road}", field(0)).into());
+    }
+    if field(72) != gas_limit {
+        return Err(format!("cursor gas limit {}, not {gas_limit}", field(72)).into());
+    }
+    let tip = Tip {
+        app_hash,
+        legacy_hash: cursor[8..40].try_into().unwrap(),
+        block_hash: cursor[40..72].try_into().unwrap(),
+    };
+    store.start_at(road, &tip, &dump.lattice)?;
+    Ok(road)
+}
+
+/// The rows of a dump, checked one file at a time as they are read.
+struct Dump {
+    road: u64,
+    files: Vec<(Database, BufReader<File>)>,
+    last: Option<Vec<u8>>,
+    lattice: LtHash,
+    cursor: Option<[u8; 80]>,
+}
+
+impl Dump {
+    fn open(dir: &Path) -> Result<Self> {
+        let mut road = None;
+        let mut files = Vec::new();
+        for database in DATABASES {
+            let name = database_name(database);
+            let file = File::open(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+            let mut lines = BufReader::new(file);
+            let header = line(&mut lines)?.ok_or(format!("{name}: empty"))?;
+            let version = header
+                .strip_prefix(&format!("Bucket {name} at version "))
+                .and_then(|v| v.parse::<u64>().ok())
+                .ok_or(format!("{name}: header {header:?}"))?;
+            if *road.get_or_insert(version) != version {
+                return Err(format!("{name}: version {version}, not {}", road.unwrap()).into());
+            }
+            files.push((database, lines));
+        }
+        files.reverse();
+        Ok(Self {
+            road: road.unwrap(),
+            files,
+            last: None,
+            lattice: LtHash::new(),
+            cursor: None,
+        })
+    }
+
+    fn row(&mut self, database: Database, line: &str) -> Result<(Vec<u8>, Row)> {
+        let (key, value) = line
+            .strip_prefix("Key: ")
+            .and_then(|line| line.split_once(", Value: "))
+            .ok_or("not a row")?;
+        let (key, value) = (hex::decode(key)?, hex::decode(value)?);
+        if self.last.as_ref().is_some_and(|last| *last >= key) {
+            return Err("key out of order".into());
+        }
+        if database_of(&key) != database {
+            return Err("key of another database".into());
+        }
+        let height = value
+            .get(..9)
+            .filter(|header| header[0] == 0)
+            .map(|header| u64::from_be_bytes(header[1..].try_into().unwrap()))
+            .ok_or("no value header")?;
+        if height > self.road {
+            return Err(format!("written at height {height}, after the dump").into());
+        }
+        if database == Database::Account && AccountRow::parse(&value).is_none() {
+            return Err("malformed account row".into());
+        }
+        if key == flat::physical_key(CURSOR_STORE, CURSOR_KEY).1 {
+            self.cursor = Some(value[9..].try_into().map_err(|_| "malformed cursor row")?);
+        }
+        self.lattice.update(&key, None, Some(&value));
+        self.last = Some(key.clone());
+        Ok((key, (database, value)))
+    }
+}
+
+impl Iterator for Dump {
+    type Item = Result<(Vec<u8>, Row)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let (database, lines) = self.files.last_mut()?;
+            let database = *database;
+            let row = match line(lines) {
+                Ok(None) => {
+                    self.files.pop();
+                    self.last = None;
+                    continue;
+                }
+                Ok(Some(line)) => self.row(database, &line),
+                Err(e) => Err(e),
+            };
+            let name = database_name(database);
+            return Some(row.map_err(|e| format!("{name}: {e}").into()));
+        }
+    }
+}
+
+/// The next line, without its newline, or `None` at the end.
+fn line(reader: &mut BufReader<File>) -> Result<Option<String>> {
+    let mut line = String::new();
+    reader.take(MAX_LINE).read_line(&mut line)?;
+    if line.is_empty() {
+        return Ok(None);
+    }
+    match line.strip_suffix('\n') {
+        Some(stripped) => Ok(Some(stripped.to_owned())),
+        None => Err("line too long or not ended".into()),
+    }
+}
+
+fn database_of(key: &[u8]) -> Database {
+    match key.strip_prefix(b"evm/").map(flat::kind) {
+        Some(Kind::Nonce | Kind::CodeHash | Kind::Balance) => Database::Account,
+        Some(Kind::Code) => Database::Code,
+        Some(Kind::Storage) => Database::Storage,
+        _ => Database::Misc,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{env, fs};
+
+    use seth_executor::FlatState;
+    use seth_giga::cursor::cursor_value;
+    use seth_state_layout::flat::Write;
+    use seth_state_layout::{balance_key, code_key, nonce_key, storage_key};
+
+    use super::*;
+
+    const GAS: u64 = 35_000_000;
+
+    /// A state at road 2 and its dump, as `seidb dump-flatkv` writes it.
+    fn dumped(dir: &Path) -> FlatState {
+        let write = |key: &[u8], value: &[u8]| Write {
+            key: key.to_vec(),
+            value: Some(value.to_vec()),
+        };
+        let mut state = FlatState::new();
+        let (a, b) = ([1; 20], [2; 20]);
+        state
+            .apply(
+                1,
+                &[
+                    write(&balance_key(&a), &[1; 32]),
+                    write(&nonce_key(&b), &[1; 8]),
+                ],
+            )
+            .unwrap();
+        state
+            .apply(2, &[write(&storage_key(&a, &[1; 32]), &[2; 32])])
+            .unwrap();
+        let cursor = cursor_value(2, &[3; 32], &[4; 32], GAS);
+        state
+            .apply_store(CURSOR_STORE, 2, &[write(CURSOR_KEY, &cursor)])
+            .unwrap();
+        fs::create_dir_all(dir).unwrap();
+        for database in DATABASES {
+            let name = database_name(database);
+            let mut text = format!("Bucket {name} at version 2\n");
+            for (key, (_, value)) in state.entries().iter().filter(|(_, r)| r.0 == database) {
+                text += &format!(
+                    "Key: {}, Value: {}\n",
+                    hex::encode_upper(key),
+                    hex::encode_upper(value)
+                );
+            }
+            fs::write(dir.join(name), text).unwrap();
+        }
+        state
+    }
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        let dir = env::temp_dir().join(format!("seth-import-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn imports_a_dump_as_the_checked_state_of_its_road() {
+        let dir = dir("ok");
+        let want = dumped(&dir.join("dump"));
+        let store = Store::open(&dir).unwrap();
+        assert_eq!(import(&dir.join("dump"), &store, [5; 32], GAS).unwrap(), 2);
+        let (next, checked, tip, computed, state) = store.load().unwrap().unwrap();
+        assert_eq!((next, checked), (3, 2));
+        assert!(computed.is_empty());
+        assert_eq!(
+            (tip.app_hash, tip.legacy_hash, tip.block_hash),
+            ([5; 32], [3; 32], [4; 32])
+        );
+        assert_eq!(state.checksum(), want.checksum());
+        for (key, row) in want.entries() {
+            assert_eq!(state.row(key).as_deref(), Some(row));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_malformed_dumps() {
+        type Edit = fn(&mut [Vec<String>; 4]);
+        const ACCOUNT: usize = 0;
+        const CODE: usize = 1;
+        const STORAGE: usize = 2;
+        const MISC: usize = 3;
+        let cases: [(&str, Edit); 12] = [
+            ("header", |f| f[CODE][0] = "Bucket code at height 2".into()),
+            ("version", |f| {
+                f[CODE][0] = "Bucket code at version 3".into()
+            }),
+            ("order", |f| f[ACCOUNT].swap(1, 2)),
+            ("duplicate", |f| f[ACCOUNT].push(f[ACCOUNT][1].clone())),
+            ("database", |f| {
+                let key = hex::encode(b"evmonly/x");
+                f[ACCOUNT].push(format!("Key: {key}, Value: 00"));
+            }),
+            ("hex", |f| f[STORAGE].push("Key: ZZ, Value: 00".into())),
+            ("truncated", |f| f[STORAGE].push("Key: 657666".into())),
+            ("long", |f| {
+                let (_, key) = flat::physical_key("evm", &code_key(&[9; 20]));
+                let value = [&[0; 9][..], &[0x5b; MAX_LINE as usize / 2]].concat();
+                let (key, value) = (hex::encode(key), hex::encode(value));
+                f[CODE].push(format!("Key: {key}, Value: {value}"));
+            }),
+            ("cursor", |f| f[MISC].truncate(1)),
+            ("cursor height", |f| {
+                for file in f {
+                    file[0] = file[0].replace("version 2", "version 4");
+                }
+            }),
+            ("value", |f| {
+                let (key, value) = f[STORAGE][1].split_once(", Value: ").unwrap();
+                f[STORAGE][1] = format!("{key}, Value: 01{}", &value[2..]);
+            }),
+            ("missing", |f| f[MISC].clear()),
+        ];
+        for (name, edit) in cases {
+            let dir = dir(&name.replace(' ', "-"));
+            let dump = dir.join("dump");
+            dumped(&dump);
+            let path = |database| dump.join(database_name(database));
+            let mut files = DATABASES.map(|database| {
+                let text = fs::read_to_string(path(database)).unwrap();
+                text.lines().map(Into::into).collect::<Vec<String>>()
+            });
+            edit(&mut files);
+            for (database, lines) in DATABASES.into_iter().zip(files) {
+                match lines.is_empty() {
+                    true => fs::remove_file(path(database)).unwrap(),
+                    false => fs::write(path(database), lines.join("\n") + "\n").unwrap(),
+                }
+            }
+            let store = Store::open(&dir).unwrap();
+            assert!(import(&dump, &store, [5; 32], GAS).is_err(), "{name}");
+            assert!(!matches!(store.load(), Ok(Some(_))), "{name}");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_another_gas_limit() {
+        let dir = dir("gas");
+        dumped(&dir.join("dump"));
+        let store = Store::open(&dir).unwrap();
+        assert!(import(&dir.join("dump"), &store, [5; 32], GAS + 1).is_err());
+        assert!(!matches!(store.load(), Ok(Some(_))));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

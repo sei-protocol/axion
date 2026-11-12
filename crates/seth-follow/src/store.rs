@@ -10,7 +10,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use redb::{
-    ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, TableError,
+    ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    TableDefinition, TableError,
 };
 use seth_executor::{FlatState, Row, Rows};
 use seth_giga::block::Tip;
@@ -19,7 +20,7 @@ use seth_state_layout::flat::Database;
 
 use crate::Computed;
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Physical key to the database byte followed by the stored value.
 const ROWS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("rows");
@@ -72,15 +73,49 @@ impl Store {
                 )?;
             }
             let mut meta = txn.open_table(META)?;
-            meta.insert("next", next.to_be_bytes().as_slice())?;
-            meta.insert("checked", checked.to_be_bytes().as_slice())?;
-            let tip = [tip.app_hash, tip.legacy_hash, tip.block_hash].concat();
-            meta.insert("tip", tip.as_slice())?;
-            meta.insert("lattice", state.lattice().to_bytes().as_slice())?;
+            put_tip(&mut meta, (next, checked, tip), state.lattice())?;
         }
         txn.commit()?;
         state.rebase(snapshot(&self.0.begin_read()?)?);
         Ok(())
+    }
+
+    /// Replaces every row with `rows`, in a transaction per batch. The store
+    /// holds no state until [`Store::start_at`] saves a tip over them.
+    pub fn import(&self, rows: impl Iterator<Item = Result<(Vec<u8>, Row)>>) -> Result<()> {
+        let txn = self.0.begin_write()?;
+        txn.delete_table(META)?;
+        txn.delete_table(UNCHECKED)?;
+        txn.delete_table(ROWS)?;
+        txn.commit()?;
+        let mut rows = rows.peekable();
+        while rows.peek().is_some() {
+            let txn = self.0.begin_write()?;
+            {
+                let mut table = txn.open_table(ROWS)?;
+                let mut row = Vec::new();
+                for item in rows.by_ref().take(IMPORT_BATCH) {
+                    let (key, (database, value)) = item?;
+                    row.clear();
+                    row.push(database_byte(database));
+                    row.extend_from_slice(&value);
+                    table.insert(key.as_slice(), row.as_slice())?;
+                }
+            }
+            txn.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Saves the rows as they are as the checked state of `road`.
+    pub fn start_at(&self, road: u64, tip: &Tip, lattice: &LtHash) -> Result<()> {
+        let next = road.checked_add(1).ok_or("road out of range")?;
+        let txn = self.0.begin_write()?;
+        {
+            txn.open_table(UNCHECKED)?;
+            put_tip(&mut txn.open_table(META)?, (next, road, tip), lattice)?;
+        }
+        Ok(txn.commit()?)
     }
 
     /// The last save, or `None` if nothing was saved yet.
@@ -88,7 +123,15 @@ impl Store {
         let txn = self.0.begin_read()?;
         let meta = match txn.open_table(META) {
             Ok(meta) => meta,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(TableError::TableDoesNotExist(_)) => {
+                return match txn.open_table(ROWS) {
+                    Ok(rows) if !rows.is_empty()? => {
+                        Err("rows without a tip: an import did not finish".into())
+                    }
+                    Ok(_) | Err(TableError::TableDoesNotExist(_)) => Ok(None),
+                    Err(e) => Err(e.into()),
+                };
+            }
             Err(e) => return Err(e.into()),
         };
         let get = |name: &str| -> Result<Vec<u8>> {
@@ -128,6 +171,22 @@ impl Store {
         let state = FlatState::over(snapshot(&txn)?, lattice);
         Ok(Some((next, checked, tip, computed, state)))
     }
+}
+
+/// Rows imported per transaction.
+const IMPORT_BATCH: usize = 100_000;
+
+fn put_tip(
+    meta: &mut redb::Table<&str, &[u8]>,
+    (next, checked, tip): (u64, u64, &Tip),
+    lattice: &LtHash,
+) -> Result<()> {
+    meta.insert("next", next.to_be_bytes().as_slice())?;
+    meta.insert("checked", checked.to_be_bytes().as_slice())?;
+    let tip = [tip.app_hash, tip.legacy_hash, tip.block_hash].concat();
+    meta.insert("tip", tip.as_slice())?;
+    meta.insert("lattice", lattice.to_bytes().as_slice())?;
+    Ok(())
 }
 
 const READ: &str = "reading the state database";

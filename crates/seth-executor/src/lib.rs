@@ -219,6 +219,10 @@ impl FlatState {
                 (key, old)
             })
             .collect::<Vec<_>>();
+        let held = before
+            .iter()
+            .map(|(key, _)| self.entries.contains_key(key))
+            .collect::<Vec<_>>();
         if self.base.is_some() {
             for (key, old) in &before {
                 if let Some(row) = old {
@@ -229,8 +233,8 @@ impl FlatState {
             }
         }
         if let Err(err) = flat::apply_block(&mut self.entries, store, height, writes) {
-            for (key, old) in before {
-                match old {
+            for ((key, old), held) in before.into_iter().zip(held) {
+                match old.filter(|_| held) {
                     Some(entry) => self.entries.insert(key, entry),
                     None => self.entries.remove(&key),
                 };
@@ -840,6 +844,13 @@ mod tests {
         assert!(state.apply(1, &writes).is_err());
         assert!(state.entries().is_empty());
         assert_eq!(state.checksum(), FlatState::new().checksum());
+
+        state.apply(1, &writes[..1]).unwrap();
+        let base = Arc::new(state.entries().clone());
+        let mut over = FlatState::over(base, state.lattice().clone());
+        assert!(over.apply(2, &writes).is_err());
+        assert_eq!(over.changes().count(), 0);
+        assert_eq!(over.checksum(), state.checksum());
     }
 
     #[test]

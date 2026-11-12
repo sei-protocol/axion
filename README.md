@@ -3,3 +3,16 @@
 **Highly experimental: Seth is a work in progress, is not usable, and its APIs and layout will change.**
 
 Seth is a Rust EVM-only Sei client. It aims to provide an independent client implementation for Sei. Seth is implemented from the `sei-protocol/specs` protocol specification rather than from `sei-chain`. The protocol specification's vectors are Seth's conformance tests. Seth targets the Giga node protocol: Autobahn consensus, EVM-only execution, and the FlatKV lattice state commitment.
+
+## Running a devnet
+
+`seth-node` runs a single-node devnet. It loads a genesis file, orders its mempool by SIP-6 each block, executes with Block-STM, and appends every block to `blocks.jsonl` in the data directory. On restart it replays that log. It has no RPC yet.
+
+```sh
+cat > genesis.json <<'JSON'
+{"chain_id": 713714, "gas_limit": 30000000, "alloc": [
+  {"address": "0x1000000000000000000000000000000000000001", "balance": "1000000000000000000000"}
+]}
+JSON
+cargo run --release -p seth-node -- --genesis genesis.json --data seth-data --block-time 500
+```

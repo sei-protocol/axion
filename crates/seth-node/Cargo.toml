@@ -1,0 +1,24 @@
+[package]
+name = "seth-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alloy-primitives.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+seth-blockstm = { path = "../seth-blockstm" }
+seth-evm-tx = { path = "../seth-evm-tx" }
+seth-executor = { path = "../seth-executor" }
+seth-ordering = { path = "../seth-ordering" }
+seth-state-layout = { path = "../seth-state-layout" }
+seth-types = { path = "../seth-types" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
+k256.workspace = true

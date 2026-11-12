@@ -3666,7 +3666,9 @@ dependencies = [
 name = "seth-follow"
 version = "0.1.0"
 dependencies = [
+ "alloy-primitives",
  "hex",
+ "jsonrpsee",
  "redb",
  "serde_json",
  "seth-blockstm",
@@ -3675,6 +3677,7 @@ dependencies = [
  "seth-giga",
  "seth-lthash",
  "seth-p2p",
+ "seth-rpc",
  "seth-state-layout",
  "tokio",
 ]

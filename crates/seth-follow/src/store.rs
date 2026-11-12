@@ -18,7 +18,7 @@ use seth_giga::block::Tip;
 use seth_lthash::LtHash;
 use seth_state_layout::flat::Database;
 
-use crate::history::Road;
+use crate::history::{self, Road};
 use crate::Computed;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -146,7 +146,7 @@ impl Store {
         txn.set_durability(Durability::None)?;
         {
             txn.open_table(ROADS)?
-                .insert(road.number, road.encode().as_slice())?;
+                .insert(road.number, history::encode(road).as_slice())?;
             txn.open_table(BLOCK_HASHES)?
                 .insert(road.hash.as_slice(), road.number)?;
             let mut txs = txn.open_table(TXS)?;
@@ -165,7 +165,7 @@ impl Store {
             return Ok(None);
         };
         let road = roads.get(number)?;
-        road.map(|road| Road::decode(road.value())).transpose()
+        road.map(|road| history::decode(road.value())).transpose()
     }
 
     /// The recorded road whose block hash is `hash`.

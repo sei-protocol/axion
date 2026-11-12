@@ -8,123 +8,110 @@ use crate::store::Result;
 
 /// An executed road. Rejected transactions are left out: they changed no
 /// state and have no receipt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Road {
-    pub number: u64,
-    pub hash: [u8; 32],
-    pub parent_hash: [u8; 32],
-    pub timestamp: u64,
-    pub gas_limit: u64,
-    pub gas_used: u64,
-    pub state_root: [u8; 32],
-    pub txs: Vec<Vec<u8>>,
-    pub receipts: Vec<Receipt>,
+pub use seth_rpc::Block as Road;
+
+pub fn encode(road: &Road) -> Vec<u8> {
+    let mut out = Vec::new();
+    for n in [road.number, road.timestamp, road.gas_limit, road.gas_used] {
+        out.extend_from_slice(&n.to_be_bytes());
+    }
+    out.extend_from_slice(&road.hash);
+    out.extend_from_slice(&road.parent_hash);
+    out.extend_from_slice(&road.state_root);
+    put_len(&mut out, road.txs.len());
+    for (tx, r) in road.txs.iter().zip(&road.receipts) {
+        put_bytes(&mut out, tx);
+        out.push(r.tx_type);
+        out.push(r.status.into());
+        out.extend_from_slice(&r.gas_used.to_be_bytes());
+        out.extend_from_slice(&r.cumulative_gas_used.to_be_bytes());
+        out.extend_from_slice(&r.effective_gas_price.to_be_bytes());
+        out.extend_from_slice(&r.bloom);
+        out.extend_from_slice(&r.tx_hash);
+        out.extend_from_slice(&r.tx_index.to_be_bytes());
+        out.extend_from_slice(&r.sender);
+        match &r.contract_address {
+            Some(address) => {
+                out.push(1);
+                out.extend_from_slice(address);
+            }
+            None => out.push(0),
+        }
+        put_len(&mut out, r.logs.len());
+        for log in &r.logs {
+            out.extend_from_slice(&log.address);
+            put_len(&mut out, log.topics.len());
+            for topic in &log.topics {
+                out.extend_from_slice(topic);
+            }
+            put_bytes(&mut out, &log.data);
+        }
+    }
+    out
 }
 
-impl Road {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        for n in [self.number, self.timestamp, self.gas_limit, self.gas_used] {
-            out.extend_from_slice(&n.to_be_bytes());
-        }
-        out.extend_from_slice(&self.hash);
-        out.extend_from_slice(&self.parent_hash);
-        out.extend_from_slice(&self.state_root);
-        put_len(&mut out, self.txs.len());
-        for (tx, r) in self.txs.iter().zip(&self.receipts) {
-            put_bytes(&mut out, tx);
-            out.push(r.tx_type);
-            out.push(r.status.into());
-            out.extend_from_slice(&r.gas_used.to_be_bytes());
-            out.extend_from_slice(&r.cumulative_gas_used.to_be_bytes());
-            out.extend_from_slice(&r.effective_gas_price.to_be_bytes());
-            out.extend_from_slice(&r.bloom);
-            out.extend_from_slice(&r.tx_hash);
-            out.extend_from_slice(&r.tx_index.to_be_bytes());
-            out.extend_from_slice(&r.sender);
-            match &r.contract_address {
-                Some(address) => {
-                    out.push(1);
-                    out.extend_from_slice(address);
-                }
-                None => out.push(0),
-            }
-            put_len(&mut out, r.logs.len());
-            for log in &r.logs {
-                out.extend_from_slice(&log.address);
-                put_len(&mut out, log.topics.len());
-                for topic in &log.topics {
-                    out.extend_from_slice(topic);
-                }
-                put_bytes(&mut out, &log.data);
-            }
-        }
-        out
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut r = Reader(bytes);
-        let mut road = Road {
-            number: r.u64()?,
-            timestamp: r.u64()?,
-            gas_limit: r.u64()?,
-            gas_used: r.u64()?,
-            hash: r.array()?,
-            parent_hash: r.array()?,
-            state_root: r.array()?,
-            txs: Vec::new(),
-            receipts: Vec::new(),
+pub fn decode(bytes: &[u8]) -> Result<Road> {
+    let mut r = Reader(bytes);
+    let mut road = Road {
+        number: r.u64()?,
+        timestamp: r.u64()?,
+        gas_limit: r.u64()?,
+        gas_used: r.u64()?,
+        hash: r.array()?,
+        parent_hash: r.array()?,
+        state_root: r.array()?,
+        txs: Vec::new(),
+        receipts: Vec::new(),
+    };
+    for _ in 0..r.len()? {
+        road.txs.push(r.bytes()?.to_vec());
+        let tx_type = r.u8()?;
+        let status = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err("bad receipt status".into()),
         };
+        let gas_used = r.u64()?;
+        let cumulative_gas_used = r.u64()?;
+        let effective_gas_price = u128::from_be_bytes(r.array()?);
+        let bloom = r.array()?;
+        let tx_hash = r.array()?;
+        let tx_index = r.u64()?;
+        let sender = r.array()?;
+        let contract_address = match r.u8()? {
+            0 => None,
+            1 => Some(r.array()?),
+            _ => return Err("bad contract address flag".into()),
+        };
+        let mut logs = Vec::new();
         for _ in 0..r.len()? {
-            road.txs.push(r.bytes()?.to_vec());
-            let tx_type = r.u8()?;
-            let status = match r.u8()? {
-                0 => false,
-                1 => true,
-                _ => return Err("bad receipt status".into()),
-            };
-            let gas_used = r.u64()?;
-            let cumulative_gas_used = r.u64()?;
-            let effective_gas_price = u128::from_be_bytes(r.array()?);
-            let bloom = r.array()?;
-            let tx_hash = r.array()?;
-            let tx_index = r.u64()?;
-            let sender = r.array()?;
-            let contract_address = match r.u8()? {
-                0 => None,
-                1 => Some(r.array()?),
-                _ => return Err("bad contract address flag".into()),
-            };
-            let mut logs = Vec::new();
-            for _ in 0..r.len()? {
-                let address = r.array()?;
-                let topics = (0..r.len()?).map(|_| r.array()).collect::<Result<_>>()?;
-                let data = r.bytes()?.to_vec();
-                logs.push(Log {
-                    address,
-                    topics,
-                    data,
-                });
-            }
-            road.receipts.push(Receipt {
-                tx_type,
-                status,
-                gas_used,
-                cumulative_gas_used,
-                effective_gas_price,
-                logs,
-                bloom,
-                tx_hash,
-                tx_index,
-                sender,
-                contract_address,
+            let address = r.array()?;
+            let topics = (0..r.len()?).map(|_| r.array()).collect::<Result<_>>()?;
+            let data = r.bytes()?.to_vec();
+            logs.push(Log {
+                address,
+                topics,
+                data,
             });
         }
-        if !r.0.is_empty() {
-            return Err("trailing bytes after a road".into());
-        }
-        Ok(road)
+        road.receipts.push(Receipt {
+            tx_type,
+            status,
+            gas_used,
+            cumulative_gas_used,
+            effective_gas_price,
+            logs,
+            bloom,
+            tx_hash,
+            tx_index,
+            sender,
+            contract_address,
+        });
     }
+    if !r.0.is_empty() {
+        return Err("trailing bytes after a road".into());
+    }
+    Ok(road)
 }
 
 fn put_len(out: &mut Vec<u8>, len: usize) {
@@ -171,11 +158,11 @@ impl<'a> Reader<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::store::Store;
 
-    fn road(number: u64) -> Road {
+    pub(crate) fn road(number: u64) -> Road {
         let receipt = |index: u8, logs: Vec<Log>| Receipt {
             tx_type: 2,
             status: index == 0,
@@ -210,12 +197,12 @@ mod tests {
     #[test]
     fn roads_decode_to_what_was_encoded() {
         let road = road(7);
-        let encoded = road.encode();
-        assert_eq!(Road::decode(&encoded).unwrap(), road);
+        let encoded = encode(&road);
+        assert_eq!(decode(&encoded).unwrap(), road);
         for len in 0..encoded.len() {
-            assert!(Road::decode(&encoded[..len]).is_err(), "prefix {len}");
+            assert!(decode(&encoded[..len]).is_err(), "prefix {len}");
         }
-        assert!(Road::decode(&[encoded, vec![0]].concat()).is_err());
+        assert!(decode(&[encoded, vec![0]].concat()).is_err());
     }
 
     #[test]

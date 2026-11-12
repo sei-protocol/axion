@@ -2,19 +2,22 @@
 //! validator, executes it in the compatibility mode and checks the app hashes
 //! the committee signs in AppQCs.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result, Write};
+use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use std::{env, fs, process::ExitCode};
 
+use alloy_primitives::Address;
 use serde_json::Value;
 use seth_blockstm::BlockStm;
 use seth_engine::{Engine, Sequential};
-use seth_executor::{FlatState, Receipt};
+use seth_executor::{AccountInfo, ChainSpec, FlatState, Receipt};
 use seth_giga::apphash::Hash;
 use seth_giga::block::{execute, Block, Network, Tip};
 use seth_p2p::autobahn::AppQc;
@@ -23,6 +26,7 @@ use seth_p2p::giga::{client_config, stream_app_qcs};
 use seth_p2p::handshake::handshake;
 use seth_p2p::mux::Mux;
 use seth_p2p::verify::{verify_app_qc, Committee, Epoch, Member};
+use seth_rpc::{Head, Rpc};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
@@ -37,7 +41,7 @@ use store::Store;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--first-road N] \
                      [--gas-limit GAS] [--data DIR] [--metrics host:port] \
-                     [--sequential] [--import DUMP --app-hash HEX]";
+                     [--rpc host:port] [--sequential] [--import DUMP --app-hash HEX]";
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT: Duration = Duration::from_secs(1);
 /// How long a peer may go without finalising a road before trying another.
@@ -106,11 +110,13 @@ impl Epochs for Ungoverned {
 }
 
 struct Chain {
-    engine: Box<dyn Engine>,
+    engine: Box<dyn Engine + Send>,
     network: Network,
     epochs: Ungoverned,
     state: FlatState,
     tip: Tip,
+    /// Unix seconds of road `next - 1`.
+    timestamp: u64,
     next: u64,
     computed: BTreeMap<u64, Computed>,
     checked: u64,
@@ -188,6 +194,7 @@ impl Chain {
                 .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
         }
         self.tip = executed.tip;
+        self.timestamp = timestamp;
         self.computed.insert(
             index,
             Computed {
@@ -278,6 +285,70 @@ impl Chain {
     }
 }
 
+/// The follower serves what it executed. It takes no transactions.
+impl seth_rpc::Chain for Chain {
+    fn chain(&self) -> &ChainSpec {
+        &self.network.evm
+    }
+
+    fn gas_limit(&self) -> u64 {
+        self.network.gas_limit
+    }
+
+    fn head(&self) -> Head {
+        Head {
+            number: self.next - 1,
+            hash: self.tip.block_hash,
+            timestamp: self.timestamp,
+        }
+    }
+
+    fn state(&self) -> &FlatState {
+        &self.state
+    }
+
+    fn block(&self, number: u64) -> Option<Cow<'_, Road>> {
+        self.history(|store| store.road(number))
+    }
+
+    fn block_by_hash(&self, hash: &[u8; 32]) -> Option<Cow<'_, Road>> {
+        self.history(|store| store.road_by_hash(hash))
+    }
+
+    fn transaction(&self, hash: &[u8; 32]) -> Option<(Cow<'_, Road>, usize)> {
+        let found = self.store.as_ref()?.tx(hash);
+        let (road, index) = found.unwrap_or_else(fail_read)?;
+        (road.number < self.next).then_some((Cow::Owned(road), index))
+    }
+
+    fn submit(&mut self, _raw: Vec<u8>) -> std::result::Result<[u8; 32], String> {
+        Err("this node follows the chain and takes no transactions".into())
+    }
+
+    fn absent(&self, _address: Address) -> Option<AccountInfo> {
+        Some(AccountInfo::from_balance(
+            self.network.missing_account_balance,
+        ))
+    }
+}
+
+impl Chain {
+    /// A recorded road up to the head. Roads past it were recorded before a
+    /// restart that resumed from an earlier save.
+    fn history(
+        &self,
+        read: impl FnOnce(&Store) -> store::Result<Option<Road>>,
+    ) -> Option<Cow<'_, Road>> {
+        let road = read(self.store.as_ref()?).unwrap_or_else(fail_read)?;
+        (road.number < self.next).then_some(Cow::Owned(road))
+    }
+}
+
+fn fail_read<T>(e: impl std::fmt::Display) -> Option<T> {
+    eprintln!("reading the road history: {e}");
+    None
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match run().await {
@@ -294,6 +365,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
     let config = args.next().ok_or(USAGE)?;
     let (mut peer, mut first_road, mut gas_limit, mut data, mut metrics, mut sequential) =
         (None, 1, 30_000_000_000, None, None, false);
+    let mut rpc_addr: Option<SocketAddr> = None;
     let (mut dump, mut app_hash) = (None, None);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(USAGE);
@@ -308,6 +380,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
             "--gas-limit" => gas_limit = value()?.parse().map_err(|_| USAGE)?,
             "--data" => data = Some(PathBuf::from(value()?)),
             "--metrics" => metrics = Some(value()?),
+            "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| USAGE)?),
             "--sequential" => sequential = true,
             "--import" => dump = Some(PathBuf::from(value()?)),
             "--app-hash" => {
@@ -340,6 +413,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         }),
         state: FlatState::new(),
         tip: Tip::default(),
+        timestamp: 0,
         next: first_road,
         computed: BTreeMap::new(),
         checked: first_road - 1,
@@ -363,6 +437,8 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
             println!("resuming at road {next}, checked up to road {checked}");
             (chain.next, chain.checked, chain.tip) = (next, checked, tip);
             (chain.computed, chain.state, chain.saved) = (computed, state, next - 1);
+            let head = store.road(next - 1).map_err(|e| at(&e))?;
+            chain.timestamp = head.map_or(0, |road| road.timestamp);
         }
         chain.store = Some(store);
     }
@@ -374,8 +450,19 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         let listener = listener.map_err(|e| format!("metrics on {addr}: {e}"))?;
         tokio::spawn(metrics::serve(listener));
     }
+    let rpc = Rpc::new(chain);
+    let _server = match rpc_addr {
+        Some(addr) => {
+            let (addr, server) = seth_rpc::serve(rpc.clone(), addr)
+                .await
+                .map_err(|e| format!("rpc on {addr}: {e}"))?;
+            println!("rpc on http://{addr} and ws://{addr}");
+            Some(server)
+        }
+        None => None,
+    };
     for peer in peers.iter().cycle() {
-        match follow(&mut chain, peer, &peers, &seed).await {
+        match follow(&rpc, peer, &peers, &seed).await {
             Halt::Fatal(why) => return Err(why),
             Halt::Peer(e) => {
                 METRICS.peer_switches.fetch_add(1, Relaxed);
@@ -482,8 +569,9 @@ async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> 
 }
 
 /// Follows one peer, fetching lane blocks it lacks from the other `peers`,
-/// until it fails or the chain diverges.
-async fn follow(chain: &mut Chain, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) -> Halt {
+/// until it fails or the chain diverges. The chain is locked only while a
+/// road executes, so the RPC reads it between roads.
+async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) -> Halt {
     let (mux, run) = match connect(peer, seed).await {
         Ok(c) => c,
         Err(e) => return e.into(),
@@ -496,8 +584,11 @@ async fn follow(chain: &mut Chain, peer: &Peer, peers: &[Peer], seed: &[u8; 32])
     let (others, other_runs): (Vec<_>, Vec<_>) =
         dials.join_all().await.into_iter().flatten().unzip();
     let (tx, mut rx) = mpsc::channel::<Result<(u64, Hash)>>(1);
-    let epochs = chain.epochs.clone();
-    let from = chain.checked + 1;
+    let (epochs, from, next) = {
+        let chain = rpc.chain();
+        (chain.epochs.clone(), chain.checked + 1, chain.next)
+    };
+    let follower = Follower::new(mux.clone(), epochs.clone(), next);
     let app_qcs = tokio::spawn({
         let mux = mux.clone();
         async move {
@@ -524,16 +615,16 @@ async fn follow(chain: &mut Chain, peer: &Peer, peers: &[Peer], seed: &[u8; 32])
         }
     });
     let halt: std::result::Result<std::convert::Infallible, Halt> = async {
-        let follower = Follower::new(mux, chain.epochs.clone(), chain.next);
         let follower = tokio::time::timeout(DIAL_TIMEOUT, follower)
             .await
             .map_err(|_| Error::new(ErrorKind::TimedOut, "no FullCommitQC stream"))??;
         let mut follower = follower.with_others(others);
-        let (mut logged, mut logged_road) = (Instant::now(), chain.next);
+        let (mut logged, mut logged_road) = (Instant::now(), next);
         loop {
             let road = tokio::time::timeout(STALL, follower.next())
                 .await
                 .map_err(|_| Error::new(ErrorKind::TimedOut, "no road for a minute"))??;
+            let mut chain = rpc.chain();
             chain.apply(road)?;
             chain.settle()?;
             while chain.signed.len() < QUEUED_APP_QCS {
@@ -560,6 +651,8 @@ async fn follow(chain: &mut Chain, peer: &Peer, peers: &[Peer], seed: &[u8; 32])
                 );
                 (logged, logged_road) = (Instant::now(), chain.next);
             }
+            drop(chain);
+            rpc.announce();
         }
     }
     .await;
@@ -575,6 +668,7 @@ async fn follow(chain: &mut Chain, peer: &Peer, peers: &[Peer], seed: &[u8; 32])
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::tests::road;
     use seth_state_layout::flat::{self, Write};
     use seth_state_layout::{balance_key, nonce_key, storage_key};
 
@@ -619,6 +713,7 @@ mod tests {
                 legacy_hash: [6; 32],
                 block_hash: [7; 32],
             },
+            timestamp: 0,
             next: 9,
             computed: (6..9).map(|road| (road, computed(road))).collect(),
             checked: 6,
@@ -626,6 +721,81 @@ mod tests {
             store: None,
             saved: 0,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn serves_executed_roads_over_rpc() {
+        use jsonrpsee::core::client::ClientT;
+        use jsonrpsee::http_client::HttpClientBuilder;
+        use jsonrpsee::rpc_params;
+        use serde_json::json;
+
+        let dir = env::temp_dir().join(format!("seth-follow-rpc-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir).unwrap();
+        // Road 12 was recorded before a restart that resumed at road 9.
+        let (eight, twelve) = (road(8), road(12));
+        for road in [&road(7), &eight, &twelve] {
+            store.record(road).unwrap();
+        }
+        let mut chain = chain();
+        (chain.store, chain.network.gas_limit) = (Some(store), 30_000_000_000);
+        let (addr, _server) = seth_rpc::serve(Rpc::new(chain), ([127, 0, 0, 1], 0).into())
+            .await
+            .unwrap();
+        let client = HttpClientBuilder::default()
+            .build(format!("http://{addr}"))
+            .unwrap();
+        let hex = |bytes: &[u8]| json!(format!("0x{}", hex::encode(bytes)));
+        let get = |method: &'static str, params| client.request::<Value, _>(method, params);
+
+        assert_eq!(
+            get("eth_blockNumber", rpc_params![]).await.unwrap(),
+            json!("0x8")
+        );
+        let block = get("eth_getBlockByNumber", rpc_params!["0x8", false]);
+        assert_eq!(block.await.unwrap()["hash"], hex(&eight.hash));
+        let block = get("eth_getBlockByHash", rpc_params![hex(&eight.hash), false]);
+        assert_eq!(block.await.unwrap()["number"], json!("0x8"));
+        let receipt = get(
+            "eth_getTransactionReceipt",
+            rpc_params![hex(&eight.receipts[1].tx_hash)],
+        );
+        let receipt = receipt.await.unwrap();
+        assert_eq!(
+            (&receipt["blockNumber"], &receipt["transactionIndex"]),
+            (&json!("0x8"), &json!("0x1"))
+        );
+        for (method, past_head) in [
+            ("eth_getBlockByHash", hex(&twelve.hash)),
+            (
+                "eth_getTransactionReceipt",
+                hex(&twelve.receipts[0].tx_hash),
+            ),
+        ] {
+            let params = if method == "eth_getBlockByHash" {
+                rpc_params![past_head, false]
+            } else {
+                rpc_params![past_head]
+            };
+            assert_eq!(get(method, params).await.unwrap(), Value::Null, "{method}");
+        }
+
+        // Accounts with no state read as funded, as the chain executes them.
+        let fresh = hex(&[0xf1; 20]);
+        let balance = get("eth_getBalance", rpc_params![fresh.clone(), "latest"]);
+        assert_eq!(
+            balance.await.unwrap(),
+            json!(format!("0x1{}", "0".repeat(50)))
+        );
+        let transfer =
+            json!({"from": fresh, "to": hex(&[2; 20]), "value": "0x1", "gasPrice": "0x3b9aca00"});
+        let gas = get("eth_estimateGas", rpc_params![transfer]);
+        assert_eq!(gas.await.unwrap(), json!("0x5208"));
+        assert!(get("eth_sendRawTransaction", rpc_params!["0x02"])
+            .await
+            .is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn computed(road: u64) -> Computed {

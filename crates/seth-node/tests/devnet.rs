@@ -5,7 +5,7 @@ use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{keccak256, Signature, TxKind, U256};
 use k256::ecdsa::SigningKey;
 use serde_json::json;
-use seth_node::Node;
+use seth_node::{Chain, Node};
 
 const CHAIN_ID: u64 = 713_714;
 

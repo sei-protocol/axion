@@ -13,6 +13,7 @@ members = [
     "crates/seth-p2p",
     "crates/seth-follow",
     "crates/seth-giga",
+    "crates/seth-rpc",
     "crates/seth-types",
     "crates/seth-conformance",
     "parity/giga",

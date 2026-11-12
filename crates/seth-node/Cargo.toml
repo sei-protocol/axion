@@ -7,14 +7,12 @@ license.workspace = true
 [dependencies]
 alloy-primitives.workspace = true
 hex.workspace = true
-jsonrpsee = { workspace = true, features = ["server"] }
-revm.workspace = true
 serde_json.workspace = true
 seth-blockstm = { path = "../seth-blockstm" }
-seth-engine = { path = "../seth-engine" }
 seth-evm-tx = { path = "../seth-evm-tx" }
 seth-executor = { path = "../seth-executor" }
 seth-ordering = { path = "../seth-ordering" }
+seth-rpc = { path = "../seth-rpc" }
 seth-state-layout = { path = "../seth-state-layout" }
 seth-types = { path = "../seth-types" }
 tokio.workspace = true

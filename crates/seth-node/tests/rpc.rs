@@ -8,8 +8,8 @@ use jsonrpsee::http_client::HttpClientBuilder;
 use jsonrpsee::rpc_params;
 use k256::ecdsa::SigningKey;
 use serde_json::{json, Value};
-use seth_node::rpc::{serve, Rpc};
 use seth_node::Node;
+use seth_rpc::{serve, Rpc};
 
 const CHAIN_ID: u64 = 713_714;
 /// Returns the word 42.
@@ -178,7 +178,8 @@ async fn serves_the_ethereum_api() {
     assert_eq!(pending["hash"], json!(pay));
     assert_eq!(pending["blockHash"], Value::Null);
 
-    rpc.produce(1).expect("block 1");
+    rpc.chain().produce(1).expect("block 1");
+    rpc.announce();
     assert_eq!(get("eth_blockNumber", rpc_params![]).await, json!("0x1"));
     assert_eq!(
         get("eth_getBalance", rpc_params![hex20(bob), "latest"]).await,

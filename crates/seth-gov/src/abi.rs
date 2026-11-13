@@ -1,6 +1,7 @@
 //! The Solidity ABI encoding the contracts use, decoded as go-ethereum's
 //! `accounts/abi` decodes it.
 
+use crate::goprint::is_print;
 use alloy_primitives::{keccak256, U256};
 
 /// The 4-byte selector of `signature`.
@@ -132,10 +133,10 @@ pub fn go_quote(value: &[u8], runes: usize) -> String {
                 c if (c as u32) < 0x20 || c == '\u{7f}' => {
                     out.push_str(&format!("\\x{:02x}", c as u32))
                 }
-                c if c.is_control() && (c as u32) < 0x10000 => {
+                c if !is_print(c) && (c as u32) < 0x10000 => {
                     out.push_str(&format!("\\u{:04x}", c as u32))
                 }
-                c if c.is_control() => out.push_str(&format!("\\U{:08x}", c as u32)),
+                c if !is_print(c) => out.push_str(&format!("\\U{:08x}", c as u32)),
                 c => out.push(c),
             }
         }
@@ -171,5 +172,12 @@ mod tests {
         a[0] = b'a';
         let expected = [word(1), word(2), word(96), word(1), a].concat();
         assert_eq!(encoded, expected);
+    }
+
+    #[test]
+    fn quotes_like_go() {
+        let value = "a\u{a0}b\u{200b}\u{e0001}\u{378}é😀 x".as_bytes();
+        let quoted = go_quote(&[value, b"\xff"].concat(), 64);
+        assert_eq!(quoted, r#""a\u00a0b\u200b\U000e0001\u0378é😀 x\xff""#);
     }
 }

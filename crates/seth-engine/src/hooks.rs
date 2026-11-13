@@ -41,9 +41,6 @@ fn hook(
     natives: &dyn Natives,
     run: impl FnOnce(&dyn Natives, &mut dyn NativeState) -> Result<(), String>,
 ) -> Result<Changes, EngineError> {
-    if natives.addresses().is_empty() {
-        return Ok(Changes::new());
-    }
     let mut evm = evm(env, CacheDB::new(StateDb { state, env }), natives);
     let mut journal = JournalState::new(&mut evm.ctx, false, None);
     run(natives, &mut journal).map_err(EngineError)?;

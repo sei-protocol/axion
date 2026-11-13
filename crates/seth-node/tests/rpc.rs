@@ -244,8 +244,9 @@ async fn forwards_raw_transactions() {
         "chain_id": CHAIN_ID,
         "alloc": [{"address": hex::encode(address(&alice)), "balance": "1000000000000000000"}],
     });
+    let dir = |name: &str| std::env::temp_dir().join(format!("seth-{name}-{}", std::process::id()));
     let open = |name: &str, gas_limit: u64| {
-        let data = std::env::temp_dir().join(format!("seth-{name}-{}", std::process::id()));
+        let data = dir(name);
         let _ = std::fs::remove_dir_all(&data);
         let mut genesis = genesis.clone();
         genesis["gas_limit"] = json!(gas_limit);
@@ -278,7 +279,21 @@ async fn forwards_raw_transactions() {
         json!(hash.to_string())
     );
     assert_eq!(nonce(&upstream).await, json!("0x1"));
-    assert_eq!(nonce(&forwarding).await, json!("0x0"));
+    assert_eq!(nonce(&forwarding).await, json!("0x1"));
+    let latest = rpc_params![alice_hex.clone(), "latest"];
+    let count = forwarding.request::<Value, _>("eth_getTransactionCount", latest);
+    assert_eq!(count.await.expect("nonce"), json!("0x0"));
+    let by_hash = rpc_params![hash.to_string()];
+    let pending: Value = forwarding
+        .request("eth_getTransactionByHash", by_hash.clone())
+        .await
+        .expect("pending");
+    let upstream_view: Value = upstream
+        .request("eth_getTransactionByHash", by_hash)
+        .await
+        .expect("pending");
+    assert_eq!(pending, upstream_view);
+    assert_eq!(pending["hash"], json!(hash.to_string()));
 
     let foreign = signed_for(CHAIN_ID + 1, &alice, 1, [0xb0; 20], 7);
     let rejected = upstream
@@ -291,6 +306,9 @@ async fn forwards_raw_transactions() {
     );
     assert!(send("0x02").await.is_err());
     assert_eq!(nonce(&upstream).await, json!("0x1"));
+    for name in ["upstream", "forwarding"] {
+        std::fs::remove_dir_all(dir(name)).expect("cleanup");
+    }
 }
 
 async fn pending_nonce(client: &HttpClient, address: String) -> Value {

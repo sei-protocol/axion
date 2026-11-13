@@ -28,12 +28,19 @@ const DATABASES: [Database; 4] = [
 
 /// Imports the dump in `dump` into the store in `data`, replacing it, as the
 /// checked state of its road, whose AppQC signed `app_hash`. Returns the
-/// road. A failed import leaves `data` as it was.
-pub fn import(dump: &Path, data: &Path, app_hash: Hash, gas_limit: u64) -> Result<u64> {
+/// road. The store records `committee` with it. A failed import leaves
+/// `data` as it was.
+pub fn import(
+    dump: &Path,
+    data: &Path,
+    app_hash: Hash,
+    gas_limit: u64,
+    committee: &[u8],
+) -> Result<u64> {
     let mut road = 0;
     Store::build(data, |store| {
         road = import_into(store, dump, app_hash, gas_limit)?;
-        Ok(())
+        store.check_committee(committee, true)
     })?;
     Ok(road)
 }
@@ -187,6 +194,7 @@ mod tests {
     use super::*;
 
     const GAS: u64 = 35_000_000;
+    const COMMITTEE: &[u8] = b"committee";
 
     /// A state at road 2 and its dump, as `seidb dump-flatkv` writes it.
     fn dumped(dir: &Path) -> FlatState {
@@ -246,9 +254,13 @@ mod tests {
     fn imports_a_dump_as_the_checked_state_of_its_road() {
         let dir = dir("ok");
         let want = dumped(&dir.join("dump"));
-        assert_eq!(import(&dir.join("dump"), &dir, [5; 32], GAS).unwrap(), 2);
+        assert_eq!(
+            import(&dir.join("dump"), &dir, [5; 32], GAS, COMMITTEE).unwrap(),
+            2
+        );
         assert!(!dir.join("importing.redb").exists());
         let store = Store::open(&dir).unwrap();
+        store.check_committee(COMMITTEE, false).unwrap();
         let (next, checked, tip, computed, state) = store.load().unwrap().unwrap();
         assert_eq!((next, checked), (3, 2));
         assert!(computed.is_empty());
@@ -322,7 +334,10 @@ mod tests {
                     false => fs::write(path(database), lines.join("\n") + "\n").unwrap(),
                 }
             }
-            assert!(import(&dump, &dir, [5; 32], GAS).is_err(), "{name}");
+            assert!(
+                import(&dump, &dir, [5; 32], GAS, COMMITTEE).is_err(),
+                "{name}"
+            );
             assert_untouched(&dir, name);
             fs::remove_dir_all(&dir).unwrap();
         }
@@ -332,7 +347,7 @@ mod tests {
     fn rejects_another_gas_limit() {
         let dir = dir("gas");
         dumped(&dir.join("dump"));
-        assert!(import(&dir.join("dump"), &dir, [5; 32], GAS + 1).is_err());
+        assert!(import(&dir.join("dump"), &dir, [5; 32], GAS + 1, COMMITTEE).is_err());
         assert_untouched(&dir, "gas");
         fs::remove_dir_all(&dir).unwrap();
     }

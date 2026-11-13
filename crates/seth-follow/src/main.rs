@@ -449,7 +449,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
             }
             // The open store keeps other followers out of `dir` until the
             // import is in place.
-            let road = import::import(dump, dir, app_hash, gas_limit)
+            let road = import::import(dump, dir, app_hash, gas_limit, &followed)
                 .map_err(|e| format!("{}: {e}", dump.display()))?;
             println!("imported the state of road {road}");
             drop(store);

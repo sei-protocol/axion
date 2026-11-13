@@ -158,14 +158,21 @@ impl Chain {
         let mut txs = block.txs.clone();
         let (parent_hash, block_hash) = (self.tip.block_hash, block.hash);
         let started = Instant::now();
-        let executed = execute(
+        let executed = match execute(
             &*self.engine,
             &mut self.state,
             &self.network,
             &self.tip,
             block,
-        )
-        .map_err(|e| Halt::Fatal(format!("road {index} does not execute: {e:?}")))?;
+        ) {
+            Ok(executed) => executed,
+            Err(e) => {
+                // A halt such as an upgrade's is resumed by a restart from
+                // here, on a binary that has its handler.
+                self.save()?;
+                return Err(Halt::Fatal(format!("road {index} does not execute: {e:?}")));
+            }
+        };
         Metrics::add_nanos(&METRICS.execute_nanos, started.elapsed());
         METRICS.roads.fetch_add(1, Relaxed);
         // A rejected transaction used no gas; it is not in the block.
@@ -274,20 +281,27 @@ impl Chain {
         }
         self.checked = road;
         METRICS.checked_road.store(road, Relaxed);
-        if let Some(store) = &self.store {
-            if self.next > self.saved + SAVE_EVERY {
-                let started = Instant::now();
-                let unchecked = self.computed.range(self.checked + 1..);
-                let at = (self.next, self.checked, &self.tip);
-                let history_from = self.history.map_or(0, |n| self.next.saturating_sub(n));
-                store
-                    .save(at, unchecked, &mut self.state, history_from)
-                    .map_err(|e| Halt::Fatal(format!("saving the state: {e}")))?;
-                Metrics::add_nanos(&METRICS.save_nanos, started.elapsed());
-                METRICS.saves.fetch_add(1, Relaxed);
-                self.saved = self.next - 1;
-            }
+        if self.next > self.saved + SAVE_EVERY {
+            self.save()?;
         }
+        Ok(())
+    }
+
+    /// Saves the state to `--data`, if set, with the roads not yet checked.
+    fn save(&mut self) -> std::result::Result<(), Halt> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let unchecked = self.computed.range(self.checked + 1..);
+        let at = (self.next, self.checked, &self.tip);
+        let history_from = self.history.map_or(0, |n| self.next.saturating_sub(n));
+        store
+            .save(at, unchecked, &mut self.state, history_from)
+            .map_err(|e| Halt::Fatal(format!("saving the state: {e}")))?;
+        Metrics::add_nanos(&METRICS.save_nanos, started.elapsed());
+        METRICS.saves.fetch_add(1, Relaxed);
+        self.saved = self.next - 1;
         Ok(())
     }
 }

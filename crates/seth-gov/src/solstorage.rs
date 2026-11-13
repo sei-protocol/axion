@@ -207,3 +207,194 @@ fn string_length(head: &[u8; 32]) -> Result<(usize, bool), InvalidString> {
         _ => Err(InvalidString(format!("length {n}"))),
     }
 }
+
+/// Solidity's `bytes32` set: a length-prefixed array at `base`, and each
+/// member's 1-based position in the mapping at `base + 1`.
+#[derive(Debug, Clone, Copy)]
+pub struct Set {
+    pub base: U256,
+}
+
+impl Set {
+    pub fn len(&self, s: &mut Store<'_>) -> u64 {
+        s.u64(self.base, 0)
+    }
+
+    pub fn at(&self, s: &mut Store<'_>, i: u64) -> [u8; 32] {
+        s.word(offset(array_data(self.base), i))
+    }
+
+    pub fn contains(&self, s: &mut Store<'_>, v: [u8; 32]) -> bool {
+        self.position(s, v) != 0
+    }
+
+    pub fn add(&self, s: &mut Store<'_>, v: [u8; 32]) -> Option<u64> {
+        if self.contains(s, v) {
+            return None;
+        }
+        let n = self.len(s);
+        s.set_word(offset(array_data(self.base), n), v);
+        s.set_word(self.base, slot(n + 1).to_be_bytes());
+        self.set_position(s, v, n + 1);
+        Some(n)
+    }
+
+    pub fn remove(&self, s: &mut Store<'_>, v: [u8; 32]) -> bool {
+        let (pos, n) = (self.position(s, v), self.len(s));
+        if pos == 0 || pos > n {
+            return false;
+        }
+        let last = n - 1;
+        let data = array_data(self.base);
+        if pos - 1 != last {
+            let moved = s.word(offset(data, last));
+            s.set_word(offset(data, pos - 1), moved);
+            self.set_position(s, moved, pos);
+        }
+        s.set_word(offset(data, last), [0; 32]);
+        s.set_word(self.base, slot(last).to_be_bytes());
+        self.set_position(s, v, 0);
+        true
+    }
+
+    fn position_slot(&self, v: [u8; 32]) -> U256 {
+        map_word(offset(self.base, 1), B256::from(v))
+    }
+
+    fn position(&self, s: &mut Store<'_>, v: [u8; 32]) -> u64 {
+        s.u64(self.position_slot(v), 0)
+    }
+
+    fn set_position(&self, s: &mut Store<'_>, v: [u8; 32], pos: u64) {
+        s.set_word(self.position_slot(v), slot(pos).to_be_bytes());
+    }
+}
+
+/// A min-heap of words over a [`Set`]'s array, ordered bytewise.
+#[derive(Debug, Clone, Copy)]
+pub struct Heap {
+    pub set: Set,
+}
+
+impl Heap {
+    pub fn new(base: U256) -> Self {
+        Self { set: Set { base } }
+    }
+
+    pub fn len(&self, s: &mut Store<'_>) -> u64 {
+        self.set.len(s)
+    }
+
+    pub fn at(&self, s: &mut Store<'_>, i: u64) -> [u8; 32] {
+        self.set.at(s, i)
+    }
+
+    pub fn contains(&self, s: &mut Store<'_>, v: [u8; 32]) -> bool {
+        self.set.contains(s, v)
+    }
+
+    pub fn push(&self, s: &mut Store<'_>, v: [u8; 32]) -> bool {
+        match self.set.add(s, v) {
+            Some(i) => {
+                self.up(s, i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn remove(&self, s: &mut Store<'_>, v: [u8; 32]) -> bool {
+        let (pos, n) = (self.set.position(s, v), self.len(s));
+        if pos == 0 || pos > n {
+            return false;
+        }
+        let (i, last) = (pos - 1, n - 1);
+        if i != last {
+            self.swap(s, i, last);
+        }
+        s.set_word(self.slot(last), [0; 32]);
+        s.set_word(self.set.base, slot(last).to_be_bytes());
+        self.set.set_position(s, v, 0);
+        if i != last {
+            self.down(s, i);
+            self.up(s, i);
+        }
+        true
+    }
+
+    pub fn pop_min(&self, s: &mut Store<'_>) -> bool {
+        let n = self.len(s);
+        if n == 0 {
+            return false;
+        }
+        let (root, last) = (self.at(s, 0), n - 1);
+        if last != 0 {
+            let moved = self.at(s, last);
+            s.set_word(self.slot(0), moved);
+            self.set.set_position(s, moved, 1);
+        }
+        s.set_word(self.slot(last), [0; 32]);
+        s.set_word(self.set.base, slot(last).to_be_bytes());
+        self.set.set_position(s, root, 0);
+        if last != 0 {
+            self.down(s, 0);
+        }
+        true
+    }
+
+    fn up(&self, s: &mut Store<'_>, mut i: u64) {
+        while i > 0 {
+            let parent = (i - 1) / 2;
+            if !self.less(s, i, parent) {
+                return;
+            }
+            self.swap(s, i, parent);
+            i = parent;
+        }
+    }
+
+    fn down(&self, s: &mut Store<'_>, mut i: u64) {
+        let n = self.len(s);
+        loop {
+            let mut least = i;
+            for child in [2 * i + 1, 2 * i + 2] {
+                if child < n && self.less(s, child, least) {
+                    least = child;
+                }
+            }
+            if least == i {
+                return;
+            }
+            self.swap(s, i, least);
+            i = least;
+        }
+    }
+
+    fn less(&self, s: &mut Store<'_>, i: u64, j: u64) -> bool {
+        self.at(s, i) < self.at(s, j)
+    }
+
+    fn swap(&self, s: &mut Store<'_>, i: u64, j: u64) {
+        let (a, b) = (self.at(s, i), self.at(s, j));
+        s.set_word(self.slot(i), b);
+        s.set_word(self.slot(j), a);
+        self.set.set_position(s, b, i + 1);
+        self.set.set_position(s, a, j + 1);
+    }
+
+    fn slot(&self, i: u64) -> U256 {
+        offset(array_data(self.set.base), i)
+    }
+}
+
+pub fn address_key(a: Address) -> [u8; 32] {
+    B256::left_padding_from(a.as_slice()).0
+}
+
+pub fn member_address(v: [u8; 32]) -> Address {
+    Address::from_slice(&v[12..])
+}
+
+pub fn member_u64(v: [u8; 32]) -> u64 {
+    u64::from_be_bytes(v[24..].try_into().expect("8 bytes"))
+}

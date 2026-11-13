@@ -201,7 +201,7 @@ fn balance(chain: &dyn Chain, address: Address) -> U256 {
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 20] = [
+    let methods: [(&'static str, Method); 19] = [
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
@@ -294,7 +294,6 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
             estimate_gas(node, arg(args, 0)?, &balances).map(quantity)
         }),
         ("eth_accounts", |_, _| Ok(json!([]))),
-        ("eth_feeHistory", fee_history),
     ];
     for (name, method) in methods {
         let register = move |params: Params, rpc: &Rpc<C>| method(&*rpc.chain(), &args(&params));
@@ -305,6 +304,11 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
         };
         registered.expect("method names are unique");
     }
+    module
+        .register_blocking_method("eth_feeHistory", |params, rpc, _| {
+            fee_history(&rpc, &args(&params))
+        })
+        .expect("method names are unique");
     module
         .register_blocking_method("eth_getLogs", |params, rpc, _| {
             get_logs(&rpc, arg(&args(&params), 0)?)
@@ -579,28 +583,39 @@ fn estimate_gas(
 }
 
 /// Blocks have no base fee, so every tip reward is [`GAS_PRICE`].
-fn fee_history(node: &dyn Chain, args: &[Value]) -> RpcResult {
+///
+/// Reads each block under its own lock and keeps only its gas ratio, so a
+/// long range neither holds up whatever extends the chain nor keeps whole
+/// blocks in memory.
+fn fee_history<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> RpcResult {
     let count =
         arg(args, 0).and_then(|count| count.as_u64().map_or_else(|| u64_quantity(count), Ok))?;
-    let newest = block_number(node, arg(args, 1)?)?.min(node.head().number);
-    let count = count.clamp(1, 1_024).min(newest + 1);
-    let blocks: Vec<_> = (newest + 1 - count..=newest)
-        .filter_map(|number| node.block(number))
-        .collect();
     let percentiles = args.get(2).and_then(Value::as_array).map_or(0, Vec::len);
     if percentiles > MAX_PERCENTILES {
         return Err(invalid(format!(
             "at most {MAX_PERCENTILES} reward percentiles"
         )));
     }
+    let newest = {
+        let chain = rpc.chain();
+        block_number(&*chain, arg(args, 1)?)?.min(chain.head().number)
+    };
+    let count = count.clamp(1, 1_024).min(newest + 1);
+    let mut oldest = None;
+    let mut ratios = Vec::new();
+    for number in newest + 1 - count..=newest {
+        let chain = rpc.chain();
+        let Some(block) = chain.block(number) else {
+            continue;
+        };
+        oldest.get_or_insert(block.number);
+        ratios.push(block.gas_used as f64 / block.gas_limit as f64);
+    }
     Ok(json!({
-        "oldestBlock": quantity(blocks.first().map_or(newest + 1, |block| block.number)),
-        "baseFeePerGas": vec!["0x0"; blocks.len() + 1],
-        "gasUsedRatio": blocks
-            .iter()
-            .map(|block| block.gas_used as f64 / block.gas_limit as f64)
-            .collect::<Vec<_>>(),
-        "reward": vec![vec![quantity(GAS_PRICE); percentiles]; blocks.len()],
+        "oldestBlock": quantity(oldest.unwrap_or(newest + 1)),
+        "baseFeePerGas": vec!["0x0"; ratios.len() + 1],
+        "gasUsedRatio": ratios,
+        "reward": vec![vec![quantity(GAS_PRICE); percentiles]; ratios.len()],
     }))
 }
 

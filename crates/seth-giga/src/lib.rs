@@ -11,8 +11,11 @@
 //! - Accounts with no state read as 2^200 wei ([`block::Network`]).
 //! - Lane-header order with every occurrence kept instead of SIP-6 ordering
 //!   (spec 3.2 OPEN; `seth-follow`).
-//! - The genesis committee with weight 1 in every epoch; a config with
-//!   governance is refused (`seth-follow`).
+//! - The genesis committee with weight 1 in every epoch (`seth-follow`).
+//! - With `evm_governance`, sei-chain's gov, params and upgrade contracts
+//!   ([`governance`], `seth-gov`): a genesis electorate of each validator's
+//!   `evm_voter` at power 1, and sei-chain's release names as upgrades that
+//!   change no state.
 //! - Snapshots in `seidb dump-flatkv` format, trusted through `--app-hash`
 //!   until the next AppQC (`seth-follow`).
 //! - The road header hash as block hash (spec 2.6 OPEN).
@@ -21,3 +24,4 @@
 pub mod apphash;
 pub mod block;
 pub mod cursor;
+pub mod governance;

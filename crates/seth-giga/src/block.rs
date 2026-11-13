@@ -3,11 +3,14 @@
 
 use alloy_primitives::{hex, keccak256, U256};
 use seth_engine::Engine;
+use seth_engine::{Natives, NoNatives};
 use seth_executor::{
     plan_block, AccountInfo, BlockError, BlockOutput, ChainSpec, FlatState, SpecId,
 };
+use seth_gov::Governance;
 use seth_state_layout::flat::{physical_key, Write};
 use seth_types::{BlockContext, OrderedBlock};
+use std::sync::Arc;
 
 use crate::apphash::{bud_hash, bud_payload, receipt_hash, AppHashData, Budlet, Hash, Receipt};
 use crate::cursor::{cursor_value, legacy_hash, CURSOR_KEY, CURSOR_STORE};
@@ -30,9 +33,19 @@ pub struct Network {
     pub app_chain_id: u64,
     /// The genesis consensus max gas, which every block executes at.
     pub gas_limit: u64,
+    /// The contracts a network with `evm_governance` runs.
+    pub governance: Option<Arc<Governance>>,
 }
 
 impl Network {
+    /// The native contracts every block runs with.
+    pub fn natives(&self) -> &dyn Natives {
+        match &self.governance {
+            Some(governance) => governance.as_ref(),
+            None => &NoNatives,
+        }
+    }
+
     /// giga-testnet-0, whose genesis sets the gas limit.
     pub fn giga_testnet_0(gas_limit: u64) -> Self {
         Self {
@@ -44,6 +57,7 @@ impl Network {
             missing_account_balance: missing_account_balance(),
             app_chain_id: 0,
             gas_limit,
+            governance: None,
         }
     }
 }
@@ -101,7 +115,7 @@ pub fn execute(
     let funded = AccountInfo::from_balance(network.missing_account_balance);
     let planned = plan_block(
         engine,
-        &seth_executor::NoNatives,
+        network.natives(),
         state,
         &move |_| Some(funded.clone()),
         &ordered,

@@ -14,6 +14,7 @@ use seth_engine::{Env, NativeCall, NativeOutcome, NativeState, Natives};
 pub use upgrade::Upgrades;
 
 /// The governance contracts, run as [`Natives`].
+#[derive(Debug)]
 pub struct Governance {
     pub genesis: gov::Genesis,
     pub electorate: gov::Electorate,

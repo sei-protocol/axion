@@ -1155,7 +1155,6 @@ mod tests {
                 chain_id: 713_715,
                 spec: SpecId::PRAGUE,
                 min_gas_price: 0,
-                missing_account_balance: U256::ZERO,
             },
         )
         .expect("creation");

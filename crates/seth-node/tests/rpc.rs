@@ -3,13 +3,17 @@
 use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{keccak256, Signature, TxKind, U256};
-use jsonrpsee::core::client::ClientT;
+use jsonrpsee::core::client::{ClientT, Error as ClientError};
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use jsonrpsee::rpc_params;
+use jsonrpsee::server::ServerHandle;
 use k256::ecdsa::SigningKey;
 use serde_json::{json, Value};
 use seth_node::Node;
 use seth_rpc::{serve, Rpc};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::task::JoinHandle;
 
 const CHAIN_ID: u64 = 713_714;
 /// Returns the word 42.
@@ -316,4 +320,74 @@ async fn pending_nonce(client: &HttpClient, address: String) -> Value {
         .request("eth_getTransactionCount", rpc_params![address, "pending"])
         .await
         .expect("nonce")
+}
+
+/// Starts a 10M-gas `method` call to `code`, which loops until it runs out of
+/// gas, on a node of its own.
+async fn spin(
+    name: &str,
+    code: &str,
+    method: &'static str,
+) -> (
+    Arc<Rpc<Node>>,
+    JoinHandle<Result<Value, ClientError>>,
+    ServerHandle,
+) {
+    let spin = [0x5f; 20];
+    let genesis = json!({
+        "chain_id": CHAIN_ID,
+        "gas_limit": 30_000_000,
+        "alloc": [{"address": hex::encode(spin), "code": code}],
+    });
+    let data = std::env::temp_dir().join(format!("seth-node-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    let local = "127.0.0.1:0".parse().expect("addr");
+    let (addr, server) = serve(rpc.clone(), local).await.expect("serve");
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .expect("client");
+    let call = tokio::spawn(async move {
+        let spin = json!({"to": hex20(spin), "gas": "0x989680"});
+        client.request::<Value, _>(method, rpc_params![spin]).await
+    });
+    (rpc, call, server)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn simulations_leave_the_chain_unlocked() {
+    let (rpc, call, _server) = spin("spin", "5b600056", "eth_estimateGas").await;
+    let (started, mut longest) = (Instant::now(), Duration::ZERO);
+    while !call.is_finished() {
+        let waiting = Instant::now();
+        drop(rpc.chain());
+        longest = longest.max(waiting.elapsed());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let ran = started.elapsed();
+    assert!(call.await.expect("join").is_err(), "it runs out of gas");
+    assert!(
+        longest * 10 < ran,
+        "waited {longest:?} for the lock during a {ran:?} simulation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_simulation_the_head_moved_under_reruns_holding_the_lock() {
+    // Reads the balance of a new account on every loop.
+    let (rpc, call, _server) = spin("moving", "5b5a3150600056", "eth_call").await;
+    let (started, mut longest, mut timestamp) = (Instant::now(), Duration::ZERO, 1);
+    while !call.is_finished() {
+        let waiting = Instant::now();
+        rpc.chain().produce(timestamp).expect("produce");
+        longest = longest.max(waiting.elapsed());
+        timestamp += 1;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let ran = started.elapsed();
+    assert!(call.await.expect("join").is_err(), "it runs out of gas");
+    assert!(
+        longest * 4 > ran,
+        "waited at most {longest:?} for the lock during a {ran:?} simulation"
+    );
 }

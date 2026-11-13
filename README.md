@@ -29,4 +29,4 @@ docker run -v "$PWD/autobahn.json:/etc/seth/autobahn.json:ro" -v seth-follow:/da
 
 `--metrics` serves Prometheus metrics: the next and last checked road, execution and save time, and peer switches.
 
-`--rpc host:port` serves Ethereum JSON-RPC over HTTP and WebSocket from the executed state. With `--data` it also serves the blocks, transactions, receipts and logs it executed. It takes no transactions: `eth_sendRawTransaction` returns an error.
+`--rpc host:port` serves Ethereum JSON-RPC over HTTP and WebSocket from the executed state. With `--data` it also serves the blocks, transactions, receipts and logs it executed. `--forward URL` sends `eth_sendRawTransaction` on to that JSON-RPC server, typically a validator's EVM RPC, and passes back its answer; without it the follower takes no transactions.

@@ -6,8 +6,12 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use alloy_primitives::{b256, keccak256, Address, Bytes, TxKind, B256, U256};
+use jsonrpsee::core::client::{ClientT, Error as ClientError};
+use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
+use jsonrpsee::rpc_params;
 use jsonrpsee::server::{RandomStringIdProvider, RpcModule, Server, ServerConfig, ServerHandle};
 use jsonrpsee::types::{ErrorObjectOwned, Params};
 use revm::context::result::ExecutionResult;
@@ -31,6 +35,9 @@ pub const MAX_LOGS: usize = 10_000;
 
 /// The most reward percentiles one `eth_feeHistory` call takes.
 pub const MAX_PERCENTILES: usize = 100;
+
+/// How long a forwarded transaction may wait for the server it goes to.
+pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 
 const EMPTY_ROOT: B256 = b256!("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421");
 const EMPTY_UNCLES: B256 =
@@ -95,13 +102,29 @@ pub trait Chain: Send + Sync + 'static {
 pub struct Rpc<C> {
     chain: Mutex<C>,
     heads: broadcast::Sender<Value>,
+    forward: Option<HttpClient>,
 }
 
 impl<C: Chain> Rpc<C> {
     pub fn new(chain: C) -> Arc<Self> {
+        Self::with(chain, None)
+    }
+
+    /// Like [`Rpc::new`], but sends raw transactions to the JSON-RPC server
+    /// at `url` instead of to [`Chain::submit`].
+    pub fn forwarding(chain: C, url: &str) -> Result<Arc<Self>, String> {
+        let client = HttpClientBuilder::default()
+            .request_timeout(FORWARD_TIMEOUT)
+            .build(url)
+            .map_err(|e| format!("{url}: {e}"))?;
+        Ok(Self::with(chain, Some(client)))
+    }
+
+    fn with(chain: C, forward: Option<HttpClient>) -> Arc<Self> {
         Arc::new(Self {
             chain: Mutex::new(chain),
             heads: broadcast::channel(64).0,
+            forward,
         })
     }
 
@@ -136,6 +159,19 @@ pub async fn serve<C: Chain>(
     let server = Server::builder().set_config(config).build(addr).await?;
     let addr = server.local_addr()?;
     Ok((addr, server.start(module(rpc))))
+}
+
+/// Sends `raw` on if it decodes, passing back the server's answer and errors.
+async fn forward(client: &HttpClient, raw: &[u8]) -> RpcResult {
+    decode(raw).map_err(|e| invalid(e.to_string()))?;
+    let params = rpc_params![data(raw)];
+    client
+        .request("eth_sendRawTransaction", params)
+        .await
+        .map_err(|e| match e {
+            ClientError::Call(error) => error,
+            other => failed(format!("forwarding: {other}")),
+        })
 }
 
 /// Runs `tx` on the head state as if in the next block, without keeping its
@@ -315,12 +351,16 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
         })
         .expect("method names are unique");
     module
-        .register_method("eth_sendRawTransaction", |params, rpc, _| {
+        .register_async_method("eth_sendRawTransaction", |params, rpc, _| async move {
             let raw = bytes(arg(&args(&params), 0)?)?;
-            rpc.chain()
-                .submit(raw)
-                .map(|hash| data(&hash))
-                .map_err(failed)
+            match &rpc.forward {
+                Some(client) => forward(client, &raw).await,
+                None => rpc
+                    .chain()
+                    .submit(raw)
+                    .map(|hash| data(&hash))
+                    .map_err(failed),
+            }
         })
         .expect("method names are unique");
     module

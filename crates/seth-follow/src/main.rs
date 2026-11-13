@@ -41,7 +41,7 @@ use store::Store;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--first-road N] \
                      [--gas-limit GAS] [--data DIR] [--metrics host:port] \
-                     [--rpc host:port] [--sequential] [--import DUMP --app-hash HEX]";
+                     [--rpc host:port] [--forward URL] [--sequential] [--import DUMP --app-hash HEX]";
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT: Duration = Duration::from_secs(1);
 /// How long a peer may go without finalising a road before trying another.
@@ -328,7 +328,7 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn submit(&mut self, _raw: Vec<u8>) -> std::result::Result<[u8; 32], String> {
-        Err("this node follows the chain and takes no transactions".into())
+        Err("this node takes no transactions; start it with --forward to send them on".into())
     }
 
     fn absent(&self, _address: Address) -> Option<AccountInfo> {
@@ -371,7 +371,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
     let config = args.next().ok_or(USAGE)?;
     let (mut peer, mut first_road, mut gas_limit, mut data, mut metrics, mut sequential) =
         (None, 1, 30_000_000_000, None, None, false);
-    let mut rpc_addr: Option<SocketAddr> = None;
+    let (mut rpc_addr, mut forward): (Option<SocketAddr>, Option<String>) = (None, None);
     let (mut dump, mut app_hash) = (None, None);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(USAGE);
@@ -387,6 +387,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
             "--data" => data = Some(PathBuf::from(value()?)),
             "--metrics" => metrics = Some(value()?),
             "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| USAGE)?),
+            "--forward" => forward = Some(value()?),
             "--sequential" => sequential = true,
             "--import" => dump = Some(PathBuf::from(value()?)),
             "--app-hash" => {
@@ -455,7 +456,10 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         let listener = listener.map_err(|e| format!("metrics on {addr}: {e}"))?;
         tokio::spawn(metrics::serve(listener));
     }
-    let rpc = Rpc::new(chain);
+    let rpc = match forward {
+        Some(url) => Rpc::forwarding(chain, &url)?,
+        None => Rpc::new(chain),
+    };
     let _server = match rpc_addr {
         Some(addr) => {
             let (addr, server) = seth_rpc::serve(rpc.clone(), addr)

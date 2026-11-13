@@ -7,6 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
+        # The push role trusts only runs from main, so dispatch it on main.
         description: '`seth` git ref'
         required: true
         type: string
@@ -28,7 +29,7 @@ jobs:
         uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-region: us-east-2
-          role-to-assume: arn:aws:iam::189176372795:role/common/gha
+          role-to-assume: arn:aws:iam::189176372795:role/common/gha-seth
           role-duration-seconds: 900
       - name: Login to Amazon ECR
         id: login-ecr
@@ -53,8 +54,8 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: '.'
-          cache-from: type=registry,ref=${{ steps.login-ecr.outputs.registry }}/sei/build-cache:seth
-          cache-to: type=registry,ref=${{ steps.login-ecr.outputs.registry }}/sei/build-cache:seth,mode=max
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           platforms: linux/amd64
           push: true
           tags: ${{ steps.login-ecr.outputs.registry }}/sei/seth:${{ steps.tag.outputs.tag }}

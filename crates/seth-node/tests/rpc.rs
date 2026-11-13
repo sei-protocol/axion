@@ -4,7 +4,7 @@ use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{keccak256, Signature, TxKind, U256};
 use jsonrpsee::core::client::ClientT;
-use jsonrpsee::http_client::HttpClientBuilder;
+use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use jsonrpsee::rpc_params;
 use k256::ecdsa::SigningKey;
 use serde_json::{json, Value};
@@ -25,8 +25,12 @@ fn address(key: &SigningKey) -> [u8; 20] {
 }
 
 fn signed(key: &SigningKey, nonce: u64, to: [u8; 20], value: u64) -> String {
+    signed_for(CHAIN_ID, key, nonce, to, value)
+}
+
+fn signed_for(chain_id: u64, key: &SigningKey, nonce: u64, to: [u8; 20], value: u64) -> String {
     let tx = TxEip1559 {
-        chain_id: CHAIN_ID,
+        chain_id,
         nonce,
         gas_limit: 100_000,
         max_fee_per_gas: 1_000_000_000,
@@ -231,4 +235,85 @@ async fn serves_the_ethereum_api() {
         .await
         .is_err());
     std::fs::remove_dir_all(&data).expect("cleanup");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forwards_raw_transactions() {
+    let alice = SigningKey::from_slice(&[1; 32]).expect("key");
+    let genesis = json!({
+        "chain_id": CHAIN_ID,
+        "alloc": [{"address": hex::encode(address(&alice)), "balance": "1000000000000000000"}],
+    });
+    let dir = |name: &str| std::env::temp_dir().join(format!("seth-{name}-{}", std::process::id()));
+    let open = |name: &str, gas_limit: u64| {
+        let data = dir(name);
+        let _ = std::fs::remove_dir_all(&data);
+        let mut genesis = genesis.clone();
+        genesis["gas_limit"] = json!(gas_limit);
+        Node::open(&genesis, &data).expect("open")
+    };
+    let local = "127.0.0.1:0".parse().expect("addr");
+    let upstream = Rpc::new(open("upstream", 30_000_000));
+    let (upstream, _upstream) = serve(upstream, local).await.expect("serve");
+    // Its block gas limit is below the transactions', so its own mempool would refuse them.
+    let forwarding = Rpc::forwarding(open("forwarding", 50_000), &format!("http://{upstream}"));
+    let (addr, _server) = serve(forwarding.expect("client"), local)
+        .await
+        .expect("serve");
+    let client = |addr| {
+        HttpClientBuilder::default()
+            .build(format!("http://{addr}"))
+            .expect("client")
+    };
+    let (upstream, forwarding) = (client(upstream), client(addr));
+    let alice_hex = hex20(address(&alice));
+    let nonce = |client| pending_nonce(client, alice_hex.clone());
+
+    let pay = signed(&alice, 0, [0xb0; 20], 7);
+    let send = |raw: &str| {
+        forwarding.request::<Value, _>("eth_sendRawTransaction", rpc_params![raw.to_owned()])
+    };
+    let hash = keccak256(hex::decode(&pay[2..]).expect("hex"));
+    assert_eq!(
+        send(&pay).await.expect("forwarded"),
+        json!(hash.to_string())
+    );
+    assert_eq!(nonce(&upstream).await, json!("0x1"));
+    assert_eq!(nonce(&forwarding).await, json!("0x1"));
+    let latest = rpc_params![alice_hex.clone(), "latest"];
+    let count = forwarding.request::<Value, _>("eth_getTransactionCount", latest);
+    assert_eq!(count.await.expect("nonce"), json!("0x0"));
+    let by_hash = rpc_params![hash.to_string()];
+    let pending: Value = forwarding
+        .request("eth_getTransactionByHash", by_hash.clone())
+        .await
+        .expect("pending");
+    let upstream_view: Value = upstream
+        .request("eth_getTransactionByHash", by_hash)
+        .await
+        .expect("pending");
+    assert_eq!(pending, upstream_view);
+    assert_eq!(pending["hash"], json!(hash.to_string()));
+
+    let foreign = signed_for(CHAIN_ID + 1, &alice, 1, [0xb0; 20], 7);
+    let rejected = upstream
+        .request::<Value, _>("eth_sendRawTransaction", rpc_params![foreign.clone()])
+        .await
+        .expect_err("foreign");
+    assert_eq!(
+        send(&foreign).await.expect_err("foreign").to_string(),
+        rejected.to_string()
+    );
+    assert!(send("0x02").await.is_err());
+    assert_eq!(nonce(&upstream).await, json!("0x1"));
+    for name in ["upstream", "forwarding"] {
+        std::fs::remove_dir_all(dir(name)).expect("cleanup");
+    }
+}
+
+async fn pending_nonce(client: &HttpClient, address: String) -> Value {
+    client
+        .request("eth_getTransactionCount", rpc_params![address, "pending"])
+        .await
+        .expect("nonce")
 }

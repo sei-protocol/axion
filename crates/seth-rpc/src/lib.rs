@@ -6,8 +6,12 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use alloy_primitives::{b256, keccak256, Address, Bytes, TxKind, B256, U256};
+use jsonrpsee::core::client::{ClientT, Error as ClientError};
+use jsonrpsee::core::params::ArrayParams;
+use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use jsonrpsee::server::{RandomStringIdProvider, RpcModule, Server, ServerConfig, ServerHandle};
 use jsonrpsee::types::{ErrorObjectOwned, Params};
 use revm::context::result::ExecutionResult;
@@ -31,6 +35,9 @@ pub const MAX_LOGS: usize = 10_000;
 
 /// The most reward percentiles one `eth_feeHistory` call takes.
 pub const MAX_PERCENTILES: usize = 100;
+
+/// How long a forwarded transaction may wait for the server it goes to.
+pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 
 const EMPTY_ROOT: B256 = b256!("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421");
 const EMPTY_UNCLES: B256 =
@@ -95,13 +102,29 @@ pub trait Chain: Send + Sync + 'static {
 pub struct Rpc<C> {
     chain: Mutex<C>,
     heads: broadcast::Sender<Value>,
+    forward: Option<HttpClient>,
 }
 
 impl<C: Chain> Rpc<C> {
     pub fn new(chain: C) -> Arc<Self> {
+        Self::with(chain, None)
+    }
+
+    /// Like [`Rpc::new`], but sends raw transactions to the JSON-RPC server
+    /// at `url` instead of to [`Chain::submit`].
+    pub fn forwarding(chain: C, url: &str) -> Result<Arc<Self>, String> {
+        let client = HttpClientBuilder::default()
+            .request_timeout(FORWARD_TIMEOUT)
+            .build(url)
+            .map_err(|e| format!("{url}: {e}"))?;
+        Ok(Self::with(chain, Some(client)))
+    }
+
+    fn with(chain: C, forward: Option<HttpClient>) -> Arc<Self> {
         Arc::new(Self {
             chain: Mutex::new(chain),
             heads: broadcast::channel(64).0,
+            forward,
         })
     }
 
@@ -136,6 +159,25 @@ pub async fn serve<C: Chain>(
     let server = Server::builder().set_config(config).build(addr).await?;
     let addr = server.local_addr()?;
     Ok((addr, server.start(module(rpc))))
+}
+
+/// Sends `raw` on if it decodes, passing back the server's answer and errors.
+async fn forward(client: &HttpClient, raw: &[u8]) -> RpcResult {
+    decode(raw).map_err(|e| invalid(e.to_string()))?;
+    relay(client, "eth_sendRawTransaction", vec![data(raw)]).await
+}
+
+/// Asks the node transactions are forwarded to, which holds them until they
+/// are in a block, and passes back its answer.
+async fn relay(client: &HttpClient, method: &str, args: Vec<Value>) -> RpcResult {
+    let mut params = ArrayParams::new();
+    for arg in args {
+        params.insert(arg).map_err(|e| failed(e.to_string()))?;
+    }
+    client.request(method, params).await.map_err(|e| match e {
+        ClientError::Call(error) => error,
+        other => failed(format!("forwarding: {other}")),
+    })
 }
 
 /// Runs `tx` on the head state as if in the next block, without keeping its
@@ -201,7 +243,7 @@ fn balance(chain: &dyn Chain, address: Address) -> U256 {
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 19] = [
+    let methods: [(&'static str, Method); 17] = [
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
@@ -219,14 +261,6 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
             let address = address(arg(args, 0)?)?;
             head_state(node, args.get(1))?;
             Ok(quantity(balance(node, address.into())))
-        }),
-        ("eth_getTransactionCount", |node, args| {
-            let address = address(arg(args, 0)?)?;
-            if args.get(1).and_then(Value::as_str) == Some("pending") {
-                return Ok(quantity(node.pending_nonce(&address)));
-            }
-            head_state(node, args.get(1))?;
-            Ok(quantity(node.state().nonce(&address)))
         }),
         ("eth_getCode", |node, args| {
             let address = address(arg(args, 0)?)?;
@@ -264,17 +298,6 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
             Ok(node
                 .transaction(&hash)
                 .map_or(Value::Null, |(block, index)| receipt_json(&block, index)))
-        }),
-        ("eth_getTransactionByHash", |node, args| {
-            let hash = hash(arg(args, 0)?)?;
-            if let Some((block, index)) = node.transaction(&hash) {
-                return Ok(transaction_json(&block, index));
-            }
-            Ok(node.pending_tx(&hash).map_or(Value::Null, |raw| {
-                decode(raw).map_or(Value::Null, |tx| {
-                    tx_json(&tx, quantity(tx.max_fee_per_gas()), None)
-                })
-            }))
         }),
         ("eth_call", |node, args| {
             let balances = overrides(args.get(2))?;
@@ -315,12 +338,38 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
         })
         .expect("method names are unique");
     module
-        .register_method("eth_sendRawTransaction", |params, rpc, _| {
+        .register_async_method("eth_getTransactionCount", |params, rpc, _| async move {
+            let args = args(&params);
+            let pending = args.get(1).and_then(Value::as_str) == Some("pending");
+            match &rpc.forward {
+                Some(client) if pending => relay(client, "eth_getTransactionCount", args).await,
+                _ => transaction_count(&*rpc.chain(), &args),
+            }
+        })
+        .expect("method names are unique");
+    module
+        .register_async_method("eth_getTransactionByHash", |params, rpc, _| async move {
+            let args = args(&params);
+            let local = transaction_by_hash(&*rpc.chain(), &args)?;
+            match &rpc.forward {
+                Some(client) if local.is_null() => {
+                    relay(client, "eth_getTransactionByHash", args).await
+                }
+                _ => Ok(local),
+            }
+        })
+        .expect("method names are unique");
+    module
+        .register_async_method("eth_sendRawTransaction", |params, rpc, _| async move {
             let raw = bytes(arg(&args(&params), 0)?)?;
-            rpc.chain()
-                .submit(raw)
-                .map(|hash| data(&hash))
-                .map_err(failed)
+            match &rpc.forward {
+                Some(client) => forward(client, &raw).await,
+                None => rpc
+                    .chain()
+                    .submit(raw)
+                    .map(|hash| data(&hash))
+                    .map_err(failed),
+            }
         })
         .expect("method names are unique");
     module
@@ -349,6 +398,29 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
         )
         .expect("method names are unique");
     module
+}
+
+/// A follower that forwards transactions asks where it sent them for the
+/// pending nonce, as its own state only moves once they are in a block.
+fn transaction_count(node: &dyn Chain, args: &[Value]) -> RpcResult {
+    let address = address(arg(args, 0)?)?;
+    if args.get(1).and_then(Value::as_str) == Some("pending") {
+        return Ok(quantity(node.pending_nonce(&address)));
+    }
+    head_state(node, args.get(1))?;
+    Ok(quantity(node.state().nonce(&address)))
+}
+
+fn transaction_by_hash(node: &dyn Chain, args: &[Value]) -> RpcResult {
+    let hash = hash(arg(args, 0)?)?;
+    if let Some((block, index)) = node.transaction(&hash) {
+        return Ok(transaction_json(&block, index));
+    }
+    Ok(node.pending_tx(&hash).map_or(Value::Null, |raw| {
+        decode(raw).map_or(Value::Null, |tx| {
+            tx_json(&tx, quantity(tx.max_fee_per_gas()), None)
+        })
+    }))
 }
 
 fn args(params: &Params) -> Vec<Value> {

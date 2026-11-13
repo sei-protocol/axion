@@ -21,12 +21,6 @@ pub const MAX_VOTING_PERIOD: u64 = 30 * 24 * 3_600 * NANOS_PER_SECOND;
 pub const MIN_CHANGED_VOTING_PERIOD: u64 = 5 * 60 * NANOS_PER_SECOND;
 const WEI_PER_USEI: U256 = U256::from_limbs([1_000_000_000_000, 0, 0, 0]);
 const DEC_ONE: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]);
-const MAX_MIN_DEPOSIT: U256 = U256::from_limbs([
-    1_000_000_000_000_000_000_000_000u128 as u64,
-    (1_000_000_000_000_000_000_000_000u128 >> 64) as u64,
-    0,
-    0,
-]);
 const MAX_QUORUM: U256 = U256::from_limbs([800_000_000_000_000_000, 0, 0, 0]);
 const MAX_THRESHOLD: U256 = MAX_QUORUM;
 
@@ -364,8 +358,9 @@ impl Gov {
                 ));
             }
         }
-        if self.min_deposit > MAX_MIN_DEPOSIT {
-            return Err(format!("min_deposit must be at most {MAX_MIN_DEPOSIT} wei"));
+        let max_min_deposit = WEI_PER_USEI * U256::from(1_000_000_000_000u64);
+        if self.min_deposit > max_min_deposit {
+            return Err(format!("min_deposit must be at most {max_min_deposit} wei"));
         }
         if self.min_expedited_deposit <= self.min_deposit {
             return Err("min_expedited_deposit must be above min_deposit".into());

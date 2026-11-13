@@ -27,6 +27,8 @@ docker run -v "$PWD/autobahn.json:/etc/seth/autobahn.json:ro" -v seth-follow:/da
   -p 9464:9464 seth-follow /etc/seth/autobahn.json --data /data --metrics 0.0.0.0:9464
 ```
 
+The executed chain defaults to giga-testnet-0's: `--gas-limit` sets the block gas limit, which must equal the genesis `consensus_params.block.max_gas`, and `--chain-id` sets the EVM chain ID, which sei-chain derives from the Cosmos chain ID (713714 for any chain it does not list).
+
 `--metrics` serves Prometheus metrics: the next and last checked road, execution and save time, and peer switches.
 
 With `--data` the follower refuses to start if `autobahn.json` names a different genesis committee or first road from the one its state followed, or if its state was saved without one. `--history ROADS` keeps only the last ROADS roads of block history, dropping older ones at each save; without it every road is kept.

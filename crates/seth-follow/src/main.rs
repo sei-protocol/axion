@@ -40,7 +40,7 @@ use metrics::{Metrics, METRICS};
 use store::Store;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--first-road N] \
-                     [--gas-limit GAS] [--data DIR] [--metrics host:port] \
+                     [--gas-limit GAS] [--chain-id ID] [--data DIR] [--metrics host:port] \
                      [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX]";
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -376,6 +376,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
     let (mut peer, mut first_road, mut gas_limit, mut data, mut metrics, mut sequential) =
         (None, 1, 30_000_000_000, None, None, false);
     let (mut rpc_addr, mut forward): (Option<SocketAddr>, Option<String>) = (None, None);
+    let mut chain_id = None;
     let (mut dump, mut app_hash, mut history) = (None, None, None);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(USAGE);
@@ -388,6 +389,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
                 }
             }
             "--gas-limit" => gas_limit = value()?.parse().map_err(|_| USAGE)?,
+            "--chain-id" => chain_id = Some(value()?.parse().map_err(|_| USAGE)?),
             "--data" => data = Some(PathBuf::from(value()?)),
             "--metrics" => metrics = Some(value()?),
             "--history" => {
@@ -416,13 +418,17 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         }
     }
     let followed = fingerprint(&committee, first_road);
+    let mut network = Network::giga_testnet_0(gas_limit);
+    if let Some(id) = chain_id {
+        network.evm.chain_id = id;
+    }
     let mut chain = Chain {
         engine: if sequential {
             Box::new(Sequential)
         } else {
             Box::new(BlockStm::default())
         },
-        network: Network::giga_testnet_0(gas_limit),
+        network,
         epochs: Ungoverned(Genesis {
             committee,
             first_road,

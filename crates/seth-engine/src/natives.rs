@@ -1,0 +1,83 @@
+//! Native contracts: precompiles a network adds beside Ethereum's, run with
+//! the calling transaction's state so every engine tracks what they touch.
+
+use alloy_primitives::{Address, Bytes, Log, U256};
+
+use crate::Env;
+
+/// The largest input a native contract accepts.
+pub const MAX_INPUT: usize = 20 << 10;
+
+/// One call to a native contract.
+#[derive(Debug, Clone, Copy)]
+pub struct NativeCall<'a> {
+    pub caller: Address,
+    pub address: Address,
+    pub value: U256,
+    pub read_only: bool,
+    pub delegate_call: bool,
+    pub input: &'a [u8],
+    pub env: &'a Env,
+}
+
+/// How a native call ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeOutcome {
+    Return(Bytes),
+    /// Reverts with this data, refunding the unused gas.
+    Revert(Bytes),
+    /// Fails, using all the gas.
+    Halt(String),
+}
+
+/// The state a native contract reads and writes. Storage and log access is
+/// charged as the EVM charges `SLOAD`, `SSTORE` and `LOG`; once an access
+/// fails, the call has failed and later reads return zero.
+pub trait NativeState {
+    fn balance(&mut self, address: Address) -> U256;
+    fn add_balance(&mut self, address: Address, amount: U256);
+    fn sub_balance(&mut self, address: Address, amount: U256) -> bool;
+    fn nonce(&mut self, address: Address) -> u64;
+    fn set_nonce(&mut self, address: Address, nonce: u64);
+    fn code(&mut self, address: Address) -> Bytes;
+    fn storage(&mut self, address: Address, slot: U256) -> U256;
+    fn set_storage(&mut self, address: Address, slot: U256, value: U256);
+    fn log(&mut self, log: Log);
+    fn failed(&self) -> bool;
+    fn snapshot(&mut self) -> usize;
+    fn revert_to(&mut self, snapshot: usize);
+}
+
+/// The native contracts of a network, and what they run around each block.
+pub trait Natives: Sync {
+    /// The addresses, in ascending order.
+    fn addresses(&self) -> &[Address];
+    /// The flat cost of a call, before its storage and log access.
+    fn required_gas(&self, address: Address, input: &[u8]) -> u64;
+    fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome;
+    /// Runs before the block's transactions, which see its writes, free of
+    /// gas. An error fails the block.
+    fn begin_block(&self, _env: &Env, _state: &mut dyn NativeState) -> Result<(), String> {
+        Ok(())
+    }
+    /// Runs after the block's transactions, free of gas.
+    fn end_block(&self, _env: &Env, _state: &mut dyn NativeState) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// No native contracts, as the specification defines.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoNatives;
+
+impl Natives for NoNatives {
+    fn addresses(&self) -> &[Address] {
+        &[]
+    }
+    fn required_gas(&self, _: Address, _: &[u8]) -> u64 {
+        0
+    }
+    fn run(&self, _: &NativeCall<'_>, _: &mut dyn NativeState) -> NativeOutcome {
+        NativeOutcome::Halt("no native contract".to_owned())
+    }
+}

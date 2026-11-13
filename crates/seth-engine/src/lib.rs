@@ -18,11 +18,21 @@ use revm::{
     },
     context_interface::block::BlobExcessGasAndPrice,
     database::{AccountState, CacheDB},
+    handler::{instructions::EthInstructions, EthFrame, MainnetContext},
+    interpreter::interpreter::EthInterpreter,
     primitives::{StorageKey, StorageValue},
     state::{AccountInfo, Bytecode},
-    Database, DatabaseRef, ExecuteCommitEvm, ExecuteEvm, MainBuilder, MainContext,
+    Database, DatabaseRef, ExecuteCommitEvm, ExecuteEvm, MainContext,
 };
 use seth_evm_tx::DecodedTx;
+
+mod hooks;
+mod natives;
+mod provider;
+
+pub use hooks::{begin_block, end_block, merge, Overlay};
+pub use natives::{NativeCall, NativeOutcome, NativeState, Natives, NoNatives, MAX_INPUT};
+pub use provider::{JournalState, Provider};
 
 pub use revm::primitives::hardfork::SpecId;
 
@@ -133,6 +143,7 @@ pub trait Engine: Sync {
         env: &Env,
         txs: &[DecodedTx],
         state: &dyn PreState,
+        natives: &dyn Natives,
     ) -> Result<EngineOutput, EngineError>;
 }
 
@@ -173,15 +184,39 @@ pub fn tx_env(tx: &DecodedTx) -> TxEnv {
 }
 
 /// Runs `tx` on top of `state` in `env` and discards its effects, as `eth_call` does.
-pub fn call(env: &Env, state: &dyn PreState, tx: TxEnv) -> Result<ExecutionResult, EngineError> {
-    Context::mainnet()
-        .with_db(CacheDB::new(StateDb { state, env }))
-        .with_cfg(env.cfg())
-        .with_block(env.block())
-        .build_mainnet()
+pub fn call(
+    env: &Env,
+    state: &dyn PreState,
+    natives: &dyn Natives,
+    tx: TxEnv,
+) -> Result<ExecutionResult, EngineError> {
+    evm(env, CacheDB::new(StateDb { state, env }), natives)
         .transact(tx)
         .map(|outcome| outcome.result)
         .map_err(|error| EngineError(format!("{error:?}")))
+}
+
+/// The mainnet EVM of a context, with `natives` beside Ethereum's precompiles.
+pub type NativeEvm<'a, DB> = revm::context::Evm<
+    MainnetContext<DB>,
+    (),
+    EthInstructions<EthInterpreter, MainnetContext<DB>>,
+    Provider<'a>,
+    EthFrame<EthInterpreter>,
+>;
+
+/// Builds the EVM every engine runs `env`'s transactions on.
+pub fn evm<'a, DB: Database>(env: &'a Env, db: DB, natives: &'a dyn Natives) -> NativeEvm<'a, DB> {
+    revm::context::Evm {
+        ctx: Context::mainnet()
+            .with_db(db)
+            .with_cfg(env.cfg())
+            .with_block(env.block()),
+        inspector: (),
+        instruction: EthInstructions::new_mainnet_with_spec(env.spec),
+        precompiles: Provider::new(env.spec, natives, env),
+        frame_stack: revm::context::FrameStack::new_prealloc(8),
+    }
 }
 
 /// The reference engine: one transaction after another on one thread.
@@ -194,12 +229,9 @@ impl Engine for Sequential {
         env: &Env,
         txs: &[DecodedTx],
         state: &dyn PreState,
+        natives: &dyn Natives,
     ) -> Result<EngineOutput, EngineError> {
-        let mut evm = Context::mainnet()
-            .with_db(CacheDB::new(StateDb { state, env }))
-            .with_cfg(env.cfg())
-            .with_block(env.block())
-            .build_mainnet();
+        let mut evm = evm(env, CacheDB::new(StateDb { state, env }), natives);
         let mut remaining = env.gas_limit;
         let mut outcomes = Vec::with_capacity(txs.len());
         for tx in txs {
@@ -231,30 +263,34 @@ impl Engine for Sequential {
             }
             outcomes.push(Outcome::Executed(outcome.result));
         }
-        let cache = &evm.ctx.journaled_state.db().cache;
-        let changes = cache
-            .accounts
-            .iter()
-            .map(|(address, account)| {
-                let info = account.info().map(|mut info| {
-                    if info.code.is_none() {
-                        info.code = cache.contracts.get(&info.code_hash).cloned();
-                    }
-                    info
-                });
-                let change = AccountChange {
-                    info,
-                    storage_reset: matches!(
-                        account.account_state,
-                        AccountState::StorageCleared | AccountState::NotExisting
-                    ),
-                    storage: account.storage.iter().map(|(k, v)| (*k, *v)).collect(),
-                };
-                (*address, change)
-            })
-            .collect();
+        let changes = cache_changes(&evm.ctx.journaled_state.db().cache);
         Ok(EngineOutput { outcomes, changes })
     }
+}
+
+/// What a [`CacheDB`] over the pre-state holds after its writes.
+fn cache_changes(cache: &revm::database::Cache) -> BTreeMap<Address, AccountChange> {
+    cache
+        .accounts
+        .iter()
+        .map(|(address, account)| {
+            let info = account.info().map(|mut info| {
+                if info.code.is_none() {
+                    info.code = cache.contracts.get(&info.code_hash).cloned();
+                }
+                info
+            });
+            let change = AccountChange {
+                info,
+                storage_reset: matches!(
+                    account.account_state,
+                    AccountState::StorageCleared | AccountState::NotExisting
+                ),
+                storage: account.storage.iter().map(|(k, v)| (*k, *v)).collect(),
+            };
+            (*address, change)
+        })
+        .collect()
 }
 
 struct StateDb<'a> {

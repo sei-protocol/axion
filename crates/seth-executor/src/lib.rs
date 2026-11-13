@@ -11,14 +11,17 @@ use std::sync::Arc;
 use alloy_primitives::{keccak256, Address, Bloom, Bytes, B256, U256};
 use rayon::prelude::*;
 use revm::state::Bytecode;
-use seth_engine::{effective_gas_price, AccountChange, Engine, Env, Outcome, PreState, Sequential};
+use seth_engine::{
+    effective_gas_price, AccountChange, Engine, Env, Natives, Outcome, Overlay, PreState,
+    Sequential,
+};
 use seth_evm_tx::{check_chain_id, decode, DecodedTx, TxError};
 use seth_lthash::LtHash;
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
 use seth_types::OrderedBlock;
 
 pub use revm::state::AccountInfo;
-pub use seth_engine::SpecId;
+pub use seth_engine::{NoNatives, SpecId};
 
 // Below these sizes, sender recovery and lattice hashing stay on the
 // calling thread, where they cost less than waking the thread pool.
@@ -472,19 +475,20 @@ pub fn execute_block_with(
     block: &OrderedBlock,
     chain: &ChainSpec,
 ) -> Result<BlockOutput, BlockError> {
-    execute_block_over(engine, state, &|_| None, block, chain)
+    execute_block_over(engine, &NoNatives, state, &|_| None, block, chain)
 }
 
 /// [`execute_block_with`], where an account with no state reads as `absent`
 /// says instead of as empty.
 pub fn execute_block_over(
     engine: &dyn Engine,
+    natives: &dyn Natives,
     state: &mut FlatState,
     absent: &Absent,
     block: &OrderedBlock,
     chain: &ChainSpec,
 ) -> Result<BlockOutput, BlockError> {
-    let planned = plan_block(engine, state, absent, block, chain)?;
+    let planned = plan_block(engine, natives, state, absent, block, chain)?;
     state
         .apply(block.context.number, &planned.writes)
         .map_err(BlockError::Internal)?;
@@ -507,6 +511,7 @@ pub struct Planned {
 /// Executes `block` on `state` without changing it.
 pub fn plan_block(
     engine: &dyn Engine,
+    natives: &dyn Natives,
     state: &FlatState,
     absent: &Absent,
     block: &OrderedBlock,
@@ -562,9 +567,24 @@ pub fn plan_block(
             ));
         }
     }
-    let output = engine
-        .execute(&env, &decoded, &WithAbsent { state, absent })
-        .map_err(|error| BlockError::Internal(error.0))?;
+    let pre = WithAbsent { state, absent };
+    let internal = |error: seth_engine::EngineError| BlockError::Internal(error.0);
+    let begun = seth_engine::begin_block(&env, &pre, natives).map_err(internal)?;
+    let over = Overlay {
+        base: &pre,
+        changes: &begun,
+    };
+    let start: &dyn PreState = if begun.is_empty() { &pre } else { &over };
+    let mut output = engine
+        .execute(&env, &decoded, start, natives)
+        .map_err(internal)?;
+    let changes = seth_engine::merge(begun, std::mem::take(&mut output.changes));
+    let over = Overlay {
+        base: &pre,
+        changes: &changes,
+    };
+    let ended = seth_engine::end_block(&env, &over, natives).map_err(internal)?;
+    output.changes = seth_engine::merge(changes, ended);
     if output.outcomes.len() != decoded.len() {
         return Err(BlockError::Internal(
             "engine returned the wrong number of outcomes".to_owned(),
@@ -1172,6 +1192,7 @@ mod tests {
         let mut state = FlatState::new();
         let output = execute_block_over(
             &Sequential,
+            &NoNatives,
             &mut state,
             &move |_| Some(AccountInfo::from_balance(funded)),
             &block(vec![raw]),

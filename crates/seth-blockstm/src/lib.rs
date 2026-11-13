@@ -28,9 +28,11 @@ use revm::{
     interpreter::interpreter_action::FrameInit,
     primitives::{StorageKey, StorageValue},
     state::{AccountInfo, Bytecode, EvmState},
-    Context, Database, ExecuteEvm, MainBuilder, MainContext,
+    Database, ExecuteEvm,
 };
-use seth_engine::{tx_env, Engine, EngineError, EngineOutput, Env, Outcome, PreState, Sequential};
+use seth_engine::{
+    tx_env, Engine, EngineError, EngineOutput, Env, Natives, Outcome, PreState, Sequential,
+};
 use seth_evm_tx::DecodedTx;
 
 use memory::{seen, Entry, Location, Memory, Read};
@@ -69,16 +71,18 @@ impl Engine for BlockStm {
         env: &Env,
         txs: &[DecodedTx],
         state: &dyn PreState,
+        natives: &dyn Natives,
     ) -> Result<EngineOutput, EngineError> {
         let gas = txs
             .iter()
             .map(|tx| tx.gas_limit().saturating_sub(21_000))
             .fold(0u64, u64::saturating_add);
         if self.workers.get() == 1 || txs.len() < self.min_txs.max(2) || gas < self.min_gas {
-            return Sequential.execute(env, txs, state);
+            return Sequential.execute(env, txs, state, natives);
         }
         let block = Block {
             env,
+            natives,
             txs,
             state,
             memory: Memory::new(state, txs.len(), env.coinbase),
@@ -108,7 +112,7 @@ impl Engine for BlockStm {
             return Err(error);
         }
         if block.contended.load(SeqCst) {
-            return Sequential.execute(env, txs, state);
+            return Sequential.execute(env, txs, state, natives);
         }
         block.finish()
     }
@@ -130,6 +134,7 @@ enum Stop {
 
 struct Block<'a> {
     env: &'a Env,
+    natives: &'a dyn Natives,
     txs: &'a [DecodedTx],
     state: &'a dyn PreState,
     memory: Memory<'a>,
@@ -230,11 +235,7 @@ impl Block<'_> {
             tx: 0,
             reads: Vec::new(),
         };
-        Context::mainnet()
-            .with_db(db)
-            .with_cfg(self.env.cfg())
-            .with_block(self.env.block())
-            .build_mainnet()
+        seth_engine::evm(self.env, db, self.natives)
     }
 
     fn execute(
@@ -365,7 +366,7 @@ impl Block<'_> {
                     let (run, writes) = match self.execute(&mut evm, tx) {
                         Ok(executed) => executed,
                         Err(Stop::Sequential) => {
-                            return Sequential.execute(self.env, self.txs, self.state)
+                            return Sequential.execute(self.env, self.txs, self.state, self.natives)
                         }
                         Err(Stop::Blocked(_)) => {
                             return Err(EngineError("blocked after scheduling".to_owned()))
@@ -403,9 +404,7 @@ impl std::error::Error for Blocked {}
 
 impl revm::database_interface::DBErrorMarker for Blocked {}
 
-type WorkerEvm<'a> = revm::handler::MainnetEvm<
-    Context<revm::context::BlockEnv, revm::context::TxEnv, revm::context::CfgEnv, MemoryDb<'a>>,
->;
+type WorkerEvm<'a> = seth_engine::NativeEvm<'a, MemoryDb<'a>>;
 
 /// The view of one transaction: memory below its index, plus its reads.
 struct MemoryDb<'a> {

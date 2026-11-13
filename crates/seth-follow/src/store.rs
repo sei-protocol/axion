@@ -148,9 +148,10 @@ impl Store {
         Ok(txn.commit()?)
     }
 
-    /// Saves `committee` on first use, and otherwise fails unless it is the
-    /// one saved: the state was checked against that committee only.
-    pub fn check_committee(&self, committee: &[u8]) -> Result<()> {
+    /// Fails unless `committee` is the one saved: the state was checked
+    /// against that committee only. Saves it on first use, which must be on
+    /// a `fresh` store, one that started empty or was just imported.
+    pub fn check_committee(&self, committee: &[u8], fresh: bool) -> Result<()> {
         let txn = self.0.begin_write()?;
         {
             let mut meta = txn.open_table(META)?;
@@ -162,6 +163,11 @@ impl Store {
                 }
                 return Ok(());
             }
+            if !fresh {
+                return Err("the state was saved without the committee it followed; \
+                            import it again or start from an empty directory"
+                    .into());
+            }
             meta.insert("committee", committee)?;
         }
         Ok(txn.commit()?)
@@ -171,7 +177,7 @@ impl Store {
     /// one are an import that did not finish.
     pub fn has_tip(&self) -> Result<bool> {
         match self.0.begin_read()?.open_table(META) {
-            Ok(_) => Ok(true),
+            Ok(meta) => Ok(meta.get("next")?.is_some()),
             Err(TableError::TableDoesNotExist(_)) => Ok(false),
             Err(e) => Err(e.into()),
         }
@@ -239,8 +245,8 @@ impl Store {
     pub fn load(&self) -> Result<Option<Saved>> {
         let txn = self.0.begin_read()?;
         let meta = match txn.open_table(META) {
-            Ok(meta) => meta,
-            Err(TableError::TableDoesNotExist(_)) => {
+            Ok(meta) if meta.get("next")?.is_some() => meta,
+            Ok(_) | Err(TableError::TableDoesNotExist(_)) => {
                 return match txn.open_table(ROWS) {
                     Ok(rows) if !rows.is_empty()? => {
                         Err("rows without a tip: an import did not finish".into())

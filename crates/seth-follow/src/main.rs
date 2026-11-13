@@ -442,17 +442,22 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
         let mut store = Store::open(dir).map_err(|e| at(&e))?;
+        let fresh = !store.has_tip().map_err(|e| at(&e))?;
         if let (Some(dump), Some(app_hash)) = (&dump, app_hash) {
-            if store.has_tip().map_err(|e| at(&e))? {
+            if !fresh {
                 return Err(at(&"holds state already; import into an empty directory"));
             }
-            drop(store);
+            // The open store keeps other followers out of `dir` until the
+            // import is in place.
             let road = import::import(dump, dir, app_hash, gas_limit)
                 .map_err(|e| format!("{}: {e}", dump.display()))?;
             println!("imported the state of road {road}");
+            drop(store);
             store = Store::open(dir).map_err(|e| at(&e))?;
         }
-        store.check_committee(&followed).map_err(|e| at(&e))?;
+        store
+            .check_committee(&followed, fresh)
+            .map_err(|e| at(&e))?;
         if let Some((next, checked, tip, computed, state)) = store.load().map_err(|e| at(&e))? {
             println!("resuming at road {next}, checked up to road {checked}");
             (chain.next, chain.checked, chain.tip) = (next, checked, tip);
@@ -1050,21 +1055,19 @@ mod tests {
             };
             Committee::new(vec![member]).unwrap()
         };
+        let check = |store: &Store, key, first_road, fresh| {
+            store.check_committee(&fingerprint(&committee(key), first_road), fresh)
+        };
         let store = Store::open(&dir).unwrap();
-        store
-            .check_committee(&fingerprint(&committee([1; 32]), 1))
-            .unwrap();
+        assert!(check(&store, [1; 32], 1, false).is_err());
+        check(&store, [1; 32], 1, true).unwrap();
+        assert!(!store.has_tip().unwrap());
+        assert!(store.load().unwrap().is_none());
         drop(store);
         let store = Store::open(&dir).unwrap();
-        store
-            .check_committee(&fingerprint(&committee([1; 32]), 1))
-            .unwrap();
-        assert!(store
-            .check_committee(&fingerprint(&committee([2; 32]), 1))
-            .is_err());
-        assert!(store
-            .check_committee(&fingerprint(&committee([1; 32]), 2))
-            .is_err());
+        check(&store, [1; 32], 1, false).unwrap();
+        assert!(check(&store, [2; 32], 1, false).is_err());
+        assert!(check(&store, [1; 32], 2, false).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

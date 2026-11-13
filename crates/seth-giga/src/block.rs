@@ -449,13 +449,12 @@ mod tests {
                     hash: [height as u8; 32],
                     txs,
                 };
-                let executed =
-                    execute(engine, &mut state, &network, &tip, block).expect("executes");
+                let executed = execute(engine, &mut state, network, &tip, block).expect("executes");
                 assert!(
                     executed.output.receipts.iter().all(|r| r.status),
                     "block {height}"
                 );
-                tip = executed.tip.clone();
+                tip = executed.tip;
                 out.push((executed.state_hash, executed.output.gas_used));
             }
             out

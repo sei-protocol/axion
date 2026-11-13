@@ -87,9 +87,8 @@ impl<CTX: ContextTr> PrecompileProvider<CTX> for Provider<'_> {
             return halt(gas, InstructionResult::PrecompileOOG);
         }
         let delegate_call = inputs.scheme == CallScheme::DelegateCall;
-        let read_only = inputs.is_static || delegate_call;
-        let mut state = JournalState::new(context, read_only, Some(gas.remaining()));
-        if !read_only {
+        let mut state = JournalState::new(context, inputs.is_static, Some(gas.remaining()));
+        if !inputs.is_static {
             state.materialize(address);
         }
         let call = NativeCall {
@@ -133,8 +132,8 @@ enum Failure {
     Other,
 }
 
-/// [`NativeState`] over a revm journal. A read-only state refuses writes, as
-/// sei-chain does in static and delegate calls. With `gas`, access is paid
+/// [`NativeState`] over a revm journal. A read-only state, as in a static
+/// call, refuses writes. With `gas`, access is paid
 /// from it; without, as at the start or end of a block, it is free.
 pub struct JournalState<'c, CTX: ContextTr> {
     context: &'c mut CTX,

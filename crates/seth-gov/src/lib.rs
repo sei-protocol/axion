@@ -45,8 +45,11 @@ impl Natives for Governance {
     }
 
     fn begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), String> {
-        upgrade::begin_block(&self.upgrades, state, env.number, false)
-            .map(drop)
-            .map_err(|halt| halt.to_string())
+        let notices = upgrade::begin_block(&self.upgrades, state, env.number, false)
+            .map_err(|halt| halt.to_string())?;
+        for notice in notices {
+            eprintln!("block {}: upgrade: {notice}", env.number);
+        }
+        Ok(())
     }
 }

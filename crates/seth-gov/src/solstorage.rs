@@ -30,8 +30,8 @@ pub fn map_address(base: U256, key: Address) -> U256 {
     map_word(base, key.into_word())
 }
 
-pub fn map_string(base: U256, key: &str) -> U256 {
-    let mut preimage = key.as_bytes().to_vec();
+pub fn map_string(base: U256, key: &[u8]) -> U256 {
+    let mut preimage = key.to_vec();
     preimage.extend_from_slice(&base.to_be_bytes::<32>());
     keccak256(preimage).into()
 }

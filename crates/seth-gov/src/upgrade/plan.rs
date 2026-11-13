@@ -37,8 +37,8 @@ fn plan_slot(member: u64) -> U256 {
     offset(slot(SLOT_PLAN), member)
 }
 
-fn applied_height_slot(name: &str) -> U256 {
-    map_string(slot(SLOT_APPLIED_HEIGHT), name)
+fn applied_height_slot(name: impl AsRef<[u8]>) -> U256 {
+    map_string(slot(SLOT_APPLIED_HEIGHT), name.as_ref())
 }
 
 pub fn validate_name(name: &str) -> Result<(), String> {
@@ -165,7 +165,7 @@ pub fn scheduled_plan(state: &mut dyn NativeState) -> Result<Option<Plan>, Strin
     }))
 }
 
-pub fn applied(state: &mut dyn NativeState, name: &str) -> u64 {
+pub fn applied(state: &mut dyn NativeState, name: impl AsRef<[u8]>) -> u64 {
     store(state).u64(applied_height_slot(name), 0)
 }
 

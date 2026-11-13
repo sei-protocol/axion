@@ -10,8 +10,8 @@ pub fn selector(signature: &str) -> [u8; 4] {
         .expect("4 bytes")
 }
 
-/// The `index`th argument of `args`, read as a `string`.
-pub fn string(args: &[u8], index: usize) -> Result<String, String> {
+/// The bytes of the `index`th argument of `args`, read as a `string`.
+pub fn string(args: &[u8], index: usize) -> Result<Vec<u8>, String> {
     if args.is_empty() {
         return Err(
             "abi: attempting to unmarshall an empty string while arguments are expected".into(),
@@ -30,7 +30,7 @@ pub fn string(args: &[u8], index: usize) -> Result<String, String> {
                 start.saturating_add(length)
             )
         })?;
-    Ok(String::from_utf8_lossy(&args[start..end]).into_owned())
+    Ok(args[start..end].to_vec())
 }
 
 fn word_usize(args: &[u8], at: usize) -> Result<usize, String> {

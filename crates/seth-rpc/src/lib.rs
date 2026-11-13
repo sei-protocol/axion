@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -22,12 +23,16 @@ use serde_json::{json, Value};
 use seth_engine::{Env, PreState};
 use seth_evm_tx::{decode, DecodedTx};
 use seth_executor::{ChainSpec, FlatState, Receipt};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
 
 /// The gas price the node quotes. Blocks have no base fee, so this only sets tips.
 pub const GAS_PRICE: u64 = 1_000_000_000;
 /// The most gas an `eth_call` or `eth_estimateGas` runs with, as in sei-chain.
 pub const CALL_GAS_CAP: u64 = 10_000_000;
+/// The most `eth_call` and `eth_estimateGas` requests that run at once.
+pub const MAX_SIMULATIONS: usize = 4;
+/// How many times a simulation runs off the chain lock before it holds it.
+const UNLOCKED_RUNS: usize = 2;
 /// The most blocks one `eth_getLogs` call scans.
 pub const MAX_LOG_BLOCKS: u64 = 10_000;
 /// The most logs one `eth_getLogs` call returns.
@@ -103,6 +108,7 @@ pub struct Rpc<C> {
     chain: Mutex<C>,
     heads: broadcast::Sender<Value>,
     forward: Option<HttpClient>,
+    simulations: Arc<Semaphore>,
 }
 
 impl<C: Chain> Rpc<C> {
@@ -125,6 +131,7 @@ impl<C: Chain> Rpc<C> {
             chain: Mutex::new(chain),
             heads: broadcast::channel(64).0,
             forward,
+            simulations: Arc::new(Semaphore::new(MAX_SIMULATIONS)),
         })
     }
 
@@ -182,13 +189,47 @@ async fn relay(client: &HttpClient, method: &str, args: Vec<Value>) -> RpcResult
 
 /// Runs `tx` on the head state as if in the next block, without keeping its
 /// effects. `balances` replace the balances of the given accounts.
-fn call(
-    chain: &dyn Chain,
-    tx: TxEnv,
+///
+/// A run takes the chain lock only for each state read, so it does not hold
+/// up whatever extends the chain. A run during which the head moved is
+/// repeated, and the last attempt holds the lock throughout.
+fn call<C: Chain>(
+    rpc: &Rpc<C>,
+    tx: &TxEnv,
     balances: &HashMap<Address, U256>,
 ) -> Result<ExecutionResult, String> {
+    for _ in 0..UNLOCKED_RUNS {
+        let (env, head) = {
+            let chain = rpc.chain();
+            (next_env(&*chain), chain.head())
+        };
+        let live = Live {
+            rpc,
+            head,
+            moved: AtomicBool::new(false),
+        };
+        let result = run(&env, &live, tx, balances);
+        if !live.moved.load(Relaxed) {
+            return result;
+        }
+    }
+    let chain = rpc.chain();
+    run(&next_env(&*chain), &AsExecuted(&*chain), tx, balances)
+}
+
+fn run(
+    env: &Env,
+    state: &dyn PreState,
+    tx: &TxEnv,
+    balances: &HashMap<Address, U256>,
+) -> Result<ExecutionResult, String> {
+    let state = Overridden { state, balances };
+    seth_engine::call(env, &state, tx.clone()).map_err(|error| error.0)
+}
+
+fn next_env(chain: &dyn Chain) -> Env {
     let head = chain.head();
-    let env = Env {
+    Env {
         chain_id: chain.chain().chain_id,
         spec: chain.chain().spec,
         number: head.number + 1,
@@ -198,19 +239,66 @@ fn call(
         base_fee: 0,
         prevrandao: keccak256((head.timestamp + 1).to_be_bytes()),
         parent_hash: B256::from(head.hash),
-    };
-    let state = Overridden { chain, balances };
-    seth_engine::call(&env, &state, tx).map_err(|error| error.0)
+    }
+}
+
+/// The head state as the chain executes it.
+struct AsExecuted<'a>(&'a dyn Chain);
+
+impl PreState for AsExecuted<'_> {
+    fn account(&self, address: Address) -> Option<AccountInfo> {
+        account(self.0, address)
+    }
+
+    fn storage(&self, address: Address, slot: U256) -> U256 {
+        PreState::storage(self.0.state(), address, slot)
+    }
+
+    fn code_by_hash(&self, hash: B256) -> Bytecode {
+        self.0.state().code_by_hash(hash)
+    }
+}
+
+/// The head state, read under the chain lock one access at a time. Notes
+/// when a read finds the head is no longer `head`.
+struct Live<'a, C> {
+    rpc: &'a Rpc<C>,
+    head: Head,
+    moved: AtomicBool,
+}
+
+impl<C: Chain> Live<'_, C> {
+    fn read<T>(&self, read: impl FnOnce(&AsExecuted<'_>) -> T) -> T {
+        let chain = self.rpc.chain();
+        if chain.head() != self.head {
+            self.moved.store(true, Relaxed);
+        }
+        read(&AsExecuted(&*chain))
+    }
+}
+
+impl<C: Chain> PreState for Live<'_, C> {
+    fn account(&self, address: Address) -> Option<AccountInfo> {
+        self.read(|state| state.account(address))
+    }
+
+    fn storage(&self, address: Address, slot: U256) -> U256 {
+        self.read(|state| state.storage(address, slot))
+    }
+
+    fn code_by_hash(&self, hash: B256) -> Bytecode {
+        self.read(|state| state.code_by_hash(hash))
+    }
 }
 
 struct Overridden<'a> {
-    chain: &'a dyn Chain,
+    state: &'a dyn PreState,
     balances: &'a HashMap<Address, U256>,
 }
 
 impl PreState for Overridden<'_> {
     fn account(&self, address: Address) -> Option<AccountInfo> {
-        let info = account(self.chain, address);
+        let info = self.state.account(address);
         match self.balances.get(&address) {
             Some(&balance) => Some(AccountInfo {
                 balance,
@@ -221,11 +309,11 @@ impl PreState for Overridden<'_> {
     }
 
     fn storage(&self, address: Address, slot: U256) -> U256 {
-        PreState::storage(self.chain.state(), address, slot)
+        self.state.storage(address, slot)
     }
 
     fn code_by_hash(&self, hash: B256) -> Bytecode {
-        self.chain.state().code_by_hash(hash)
+        self.state.code_by_hash(hash)
     }
 }
 
@@ -243,7 +331,7 @@ fn balance(chain: &dyn Chain, address: Address) -> U256 {
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 17] = [
+    let methods: [(&'static str, Method); 15] = [
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
@@ -299,34 +387,25 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
                 .transaction(&hash)
                 .map_or(Value::Null, |(block, index)| receipt_json(&block, index)))
         }),
-        ("eth_call", |node, args| {
-            let balances = overrides(args.get(2))?;
-            head_state(node, args.get(1))?;
-            let tx = call_tx(node, arg(args, 0)?)?;
-            let result = call(node, tx, &balances).map_err(failed)?;
-            match result {
-                ExecutionResult::Success { .. } => {
-                    Ok(data(result.output().map_or(&[][..], |out| out)))
-                }
-                other => Err(reverted(&other)),
-            }
-        }),
-        ("eth_estimateGas", |node, args| {
-            let balances = overrides(args.get(2))?;
-            head_state(node, args.get(1))?;
-            estimate_gas(node, arg(args, 0)?, &balances).map(quantity)
-        }),
         ("eth_accounts", |_, _| Ok(json!([]))),
     ];
     for (name, method) in methods {
-        let register = move |params: Params, rpc: &Rpc<C>| method(&*rpc.chain(), &args(&params));
-        let registered = if matches!(name, "eth_call" | "eth_estimateGas") {
-            module.register_blocking_method(name, move |params, rpc, _| register(params, &rpc))
-        } else {
-            module.register_method(name, move |params, rpc, _| register(params, rpc))
-        };
-        registered.expect("method names are unique");
+        module
+            .register_method(name, move |params: Params, rpc, _| {
+                method(&*rpc.chain(), &args(&params))
+            })
+            .expect("method names are unique");
     }
+    module
+        .register_async_method("eth_call", |params, rpc, _| simulate(rpc, params, eth_call))
+        .expect("method names are unique");
+    module
+        .register_async_method("eth_estimateGas", |params, rpc, _| {
+            simulate(rpc, params, |rpc, args| {
+                estimate_gas(rpc, args).map(quantity)
+            })
+        })
+        .expect("method names are unique");
     module
         .register_blocking_method("eth_feeHistory", |params, rpc, _| {
             fee_history(&rpc, &args(&params))
@@ -602,34 +681,66 @@ fn access_list(value: &Value) -> Result<AccessList, ErrorObjectOwned> {
     Ok(AccessList(items.collect::<Result<_, _>>()?))
 }
 
+/// Runs `method` on a blocking thread once fewer than [`MAX_SIMULATIONS`]
+/// others are running. A dropped request still holds its place until the
+/// run ends.
+async fn simulate<C: Chain>(
+    rpc: Arc<Rpc<C>>,
+    params: Params<'static>,
+    method: fn(&Rpc<C>, &[Value]) -> RpcResult,
+) -> RpcResult {
+    let permit = rpc.simulations.clone().acquire_owned().await;
+    let permit = permit.expect("never closed");
+    let args = args(&params);
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        method(&rpc, &args)
+    })
+    .await
+    .map_err(|e| failed(e.to_string()))?
+}
+
+fn eth_call<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> RpcResult {
+    let balances = overrides(args.get(2))?;
+    let tx = {
+        let chain = rpc.chain();
+        head_state(&*chain, args.get(1))?;
+        call_tx(&*chain, arg(args, 0)?)?
+    };
+    let result = call(rpc, &tx, &balances).map_err(failed)?;
+    match result {
+        ExecutionResult::Success { .. } => Ok(data(result.output().map_or(&[][..], |out| out))),
+        other => Err(reverted(&other)),
+    }
+}
+
 /// The least gas limit with which the call succeeds, found by bisection.
-fn estimate_gas(
-    node: &dyn Chain,
-    request: &Value,
-    balances: &HashMap<Address, U256>,
-) -> Result<u64, ErrorObjectOwned> {
-    let mut base = call_tx(node, request)?;
-    if base.gas_price > 0 {
-        // Like go-ethereum, search only the gas the caller can pay for.
+/// Each run sees one head state, but the head may move between runs.
+fn estimate_gas<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Result<u64, ErrorObjectOwned> {
+    let balances = overrides(args.get(2))?;
+    let (mut base, balance) = {
+        let chain = rpc.chain();
+        head_state(&*chain, args.get(1))?;
+        let base = call_tx(&*chain, arg(args, 0)?)?;
         let balance = balances
             .get(&base.caller)
             .copied()
-            .unwrap_or_else(|| balance(node, base.caller));
+            .unwrap_or_else(|| balance(&*chain, base.caller));
+        (base, balance)
+    };
+    if base.gas_price > 0 {
+        // Like go-ethereum, search only the gas the caller can pay for.
         let affordable = balance.saturating_sub(base.value) / U256::from(base.gas_price);
         base.gas_limit = base.gas_limit.min(affordable.saturating_to());
     }
     let succeeds = |gas_limit| {
-        call(
-            node,
-            TxEnv {
-                gas_limit,
-                ..base.clone()
-            },
-            balances,
-        )
-        .is_ok_and(|result| result.is_success())
+        let tx = TxEnv {
+            gas_limit,
+            ..base.clone()
+        };
+        call(rpc, &tx, &balances).is_ok_and(|result| result.is_success())
     };
-    let full = call(node, base.clone(), balances).map_err(failed)?;
+    let full = call(rpc, &base, &balances).map_err(failed)?;
     if !full.is_success() {
         return Err(reverted(&full));
     }

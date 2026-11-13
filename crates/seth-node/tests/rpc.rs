@@ -10,6 +10,7 @@ use k256::ecdsa::SigningKey;
 use serde_json::{json, Value};
 use seth_node::Node;
 use seth_rpc::{serve, Rpc};
+use std::time::{Duration, Instant};
 
 const CHAIN_ID: u64 = 713_714;
 /// Returns the word 42.
@@ -316,4 +317,42 @@ async fn pending_nonce(client: &HttpClient, address: String) -> Value {
         .request("eth_getTransactionCount", rpc_params![address, "pending"])
         .await
         .expect("nonce")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn simulations_leave_the_chain_unlocked() {
+    // Loops until it runs out of gas.
+    let spin = [0x5f; 20];
+    let genesis = json!({
+        "chain_id": CHAIN_ID,
+        "gas_limit": 30_000_000,
+        "alloc": [{"address": hex::encode(spin), "code": "5b600056"}],
+    });
+    let data = std::env::temp_dir().join(format!("seth-node-spin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    let local = "127.0.0.1:0".parse().expect("addr");
+    let (addr, _server) = serve(rpc.clone(), local).await.expect("serve");
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .expect("client");
+    let call = tokio::spawn(async move {
+        let spin = json!({"to": hex20(spin), "gas": "0x989680"});
+        client
+            .request::<Value, _>("eth_estimateGas", rpc_params![spin])
+            .await
+    });
+    let (started, mut longest) = (Instant::now(), Duration::ZERO);
+    while !call.is_finished() {
+        let waiting = Instant::now();
+        drop(rpc.chain());
+        longest = longest.max(waiting.elapsed());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let ran = started.elapsed();
+    assert!(call.await.expect("join").is_err(), "it runs out of gas");
+    assert!(
+        longest * 10 < ran,
+        "waited {longest:?} for the lock during a {ran:?} simulation"
+    );
 }

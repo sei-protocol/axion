@@ -157,9 +157,11 @@ impl Store {
             let mut meta = txn.open_table(META)?;
             if let Some(saved) = meta.get("committee")? {
                 if saved.value() != committee {
-                    return Err("the network's committee differs from the one this state \
-                                followed"
-                        .into());
+                    return Err(
+                        "the network's committee, first road, chain ID or gas limit \
+                         differs from the one this state followed"
+                            .into(),
+                    );
                 }
                 return Ok(());
             }

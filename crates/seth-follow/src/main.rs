@@ -417,11 +417,11 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
             return Err(format!("{address} is not a validator in {config}"));
         }
     }
-    let followed = fingerprint(&committee, first_road);
     let mut network = Network::giga_testnet_0(gas_limit);
     if let Some(id) = chain_id {
         network.evm.chain_id = id;
     }
+    let followed = fingerprint(&committee, first_road, &network);
     let mut chain = Chain {
         engine: if sequential {
             Box::new(Sequential)
@@ -507,10 +507,12 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
     unreachable!("peers is not empty")
 }
 
-/// The genesis committee and first road a state follows, as its store keeps
-/// them.
-fn fingerprint(committee: &Committee, first_road: u64) -> Vec<u8> {
+/// The genesis committee, first road, EVM chain ID and gas limit a state
+/// follows, as its store keeps them.
+fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec<u8> {
     let mut out = first_road.to_be_bytes().to_vec();
+    out.extend_from_slice(&network.evm.chain_id.to_be_bytes());
+    out.extend_from_slice(&network.gas_limit.to_be_bytes());
     for member in committee.members() {
         out.extend_from_slice(&member.key);
         out.extend_from_slice(&member.weight.to_be_bytes());
@@ -1061,19 +1063,28 @@ mod tests {
             };
             Committee::new(vec![member]).unwrap()
         };
-        let check = |store: &Store, key, first_road, fresh| {
-            store.check_committee(&fingerprint(&committee(key), first_road), fresh)
+        let network = |chain_id, gas_limit| {
+            let mut network = Network::giga_testnet_0(gas_limit);
+            network.evm.chain_id = chain_id;
+            network
         };
+        let check = |store: &Store, key, first_road, (chain_id, gas_limit), fresh| {
+            let followed = fingerprint(&committee(key), first_road, &network(chain_id, gas_limit));
+            store.check_committee(&followed, fresh)
+        };
+        let testnet = (713_715, 30_000_000);
         let store = Store::open(&dir).unwrap();
-        assert!(check(&store, [1; 32], 1, false).is_err());
-        check(&store, [1; 32], 1, true).unwrap();
+        assert!(check(&store, [1; 32], 1, testnet, false).is_err());
+        check(&store, [1; 32], 1, testnet, true).unwrap();
         assert!(!store.has_tip().unwrap());
         assert!(store.load().unwrap().is_none());
         drop(store);
         let store = Store::open(&dir).unwrap();
-        check(&store, [1; 32], 1, false).unwrap();
-        assert!(check(&store, [2; 32], 1, false).is_err());
-        assert!(check(&store, [1; 32], 2, false).is_err());
+        check(&store, [1; 32], 1, testnet, false).unwrap();
+        assert!(check(&store, [2; 32], 1, testnet, false).is_err());
+        assert!(check(&store, [1; 32], 2, testnet, false).is_err());
+        assert!(check(&store, [1; 32], 1, (1, 30_000_000), false).is_err());
+        assert!(check(&store, [1; 32], 1, (713_715, 1), false).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

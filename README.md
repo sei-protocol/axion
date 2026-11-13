@@ -31,6 +31,6 @@ The executed chain defaults to giga-testnet-0's: `--gas-limit` sets the block ga
 
 `--metrics` serves Prometheus metrics: the next and last checked road, execution and save time, and peer switches.
 
-With `--data` the follower refuses to start if `autobahn.json` names a different genesis committee or first road from the one its state followed, or if its state was saved without one. `--history ROADS` keeps only the last ROADS roads of block history, dropping older ones at each save; without it every road is kept.
+With `--data` the follower refuses to start if its state followed a different genesis committee or first road from `autobahn.json`, or a different `--chain-id` or `--gas-limit`, or if its state was saved without them. `--history ROADS` keeps only the last ROADS roads of block history, dropping older ones at each save; without it every road is kept.
 
 `--rpc host:port` serves Ethereum JSON-RPC over HTTP and WebSocket from the executed state. With `--data` it also serves the blocks, transactions, receipts and logs it executed. `--forward URL` sends `eth_sendRawTransaction` on to that JSON-RPC server, typically a validator's EVM RPC, and passes back its answer; without it the follower takes no transactions.

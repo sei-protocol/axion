@@ -3,9 +3,11 @@
 //! checked yet. A save writes only the rows changed since the previous one,
 //! in one transaction, so a crash leaves the previous save whole. Between
 //! saves the state reads its rows from the last one and keeps only the
-//! changed rows in memory.
+//! changed rows in memory. An import builds a database of its own and
+//! replaces the empty one only once it is whole.
 
 use std::collections::BTreeMap;
+use std::fs::{self, File};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -39,22 +41,48 @@ const TXS: TableDefinition<&[u8], (u64, u32)> = TableDefinition::new("txs");
 /// unchecked roads' hashes and the state.
 pub type Saved = (u64, u64, Tip, BTreeMap<u64, Computed>, FlatState);
 
+const FILE: &str = "state.redb";
+const IMPORTING: &str = "importing.redb";
+
 pub struct Store(redb::Database);
 
 impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
-        Ok(Self(redb::Database::create(dir.join("state.redb"))?))
+        Ok(Self(redb::Database::create(dir.join(FILE))?))
+    }
+
+    /// Builds a store for `dir` with `build`, in a file of its own, and
+    /// moves it into place only if `build` succeeds. Whatever was there is
+    /// replaced, so the caller checks first that it holds nothing.
+    pub fn build(dir: &Path, build: impl FnOnce(&Store) -> Result<()>) -> Result<()> {
+        let path = dir.join(IMPORTING);
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        let built = Self(redb::Database::create(&path)?);
+        if let Err(e) = build(&built) {
+            drop(built);
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
+        drop(built);
+        fs::rename(&path, dir.join(FILE))?;
+        Ok(File::open(dir)?.sync_all()?)
     }
 
     /// Writes the rows `state` changed, replaces the tip and the unchecked
-    /// roads, and moves `state` onto what it saved.
+    /// roads, drops the history of roads below `history_from`, and moves
+    /// `state` onto what it saved.
     pub fn save<'a>(
         &self,
         (next, checked, tip): (u64, u64, &Tip),
         unchecked: impl Iterator<Item = (&'a u64, &'a Computed)>,
         state: &mut FlatState,
+        history_from: u64,
     ) -> Result<()> {
         let txn = self.0.begin_write()?;
+        prune(&txn, history_from)?;
         {
             let mut rows = txn.open_table(ROWS)?;
             let mut row = Vec::new();
@@ -87,17 +115,9 @@ impl Store {
         Ok(())
     }
 
-    /// Replaces every row with `rows`, in a transaction per batch. The store
-    /// holds no state until [`Store::start_at`] saves a tip over them.
+    /// Writes `rows` into an empty store, in a transaction per batch. The
+    /// store holds no state until [`Store::start_at`] saves a tip over them.
     pub fn import(&self, rows: impl Iterator<Item = Result<(Vec<u8>, Row)>>) -> Result<()> {
-        let txn = self.0.begin_write()?;
-        txn.delete_table(META)?;
-        txn.delete_table(UNCHECKED)?;
-        txn.delete_table(ROWS)?;
-        txn.delete_table(ROADS)?;
-        txn.delete_table(BLOCK_HASHES)?;
-        txn.delete_table(TXS)?;
-        txn.commit()?;
         let mut rows = rows.peekable();
         while rows.peek().is_some() {
             let txn = self.0.begin_write()?;
@@ -128,11 +148,36 @@ impl Store {
         Ok(txn.commit()?)
     }
 
+    /// Fails unless `committee` is the one saved: the state was checked
+    /// against that committee only. Saves it on first use, which must be on
+    /// a `fresh` store, one that started empty or was just imported.
+    pub fn check_committee(&self, committee: &[u8], fresh: bool) -> Result<()> {
+        let txn = self.0.begin_write()?;
+        {
+            let mut meta = txn.open_table(META)?;
+            if let Some(saved) = meta.get("committee")? {
+                if saved.value() != committee {
+                    return Err("the network's committee differs from the one this state \
+                                followed"
+                        .into());
+                }
+                return Ok(());
+            }
+            if !fresh {
+                return Err("the state was saved without the committee it followed; \
+                            import it again or start from an empty directory"
+                    .into());
+            }
+            meta.insert("committee", committee)?;
+        }
+        Ok(txn.commit()?)
+    }
+
     /// Whether a tip was saved, even one that no longer loads. Rows without
     /// one are an import that did not finish.
     pub fn has_tip(&self) -> Result<bool> {
         match self.0.begin_read()?.open_table(META) {
-            Ok(_) => Ok(true),
+            Ok(meta) => Ok(meta.get("next")?.is_some()),
             Err(TableError::TableDoesNotExist(_)) => Ok(false),
             Err(e) => Err(e.into()),
         }
@@ -200,8 +245,8 @@ impl Store {
     pub fn load(&self) -> Result<Option<Saved>> {
         let txn = self.0.begin_read()?;
         let meta = match txn.open_table(META) {
-            Ok(meta) => meta,
-            Err(TableError::TableDoesNotExist(_)) => {
+            Ok(meta) if meta.get("next")?.is_some() => meta,
+            Ok(_) | Err(TableError::TableDoesNotExist(_)) => {
                 return match txn.open_table(ROWS) {
                     Ok(rows) if !rows.is_empty()? => {
                         Err("rows without a tip: an import did not finish".into())
@@ -260,6 +305,29 @@ fn open<K: redb::Key + 'static, V: redb::Value + 'static>(
         Err(TableError::TableDoesNotExist(_)) => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Drops the recorded roads below `from` and their indexes. A transaction
+/// hash that a later road recorded again stays indexed to that road.
+fn prune(txn: &redb::WriteTransaction, from: u64) -> Result<()> {
+    let mut roads = txn.open_table(ROADS)?;
+    let mut hashes = txn.open_table(BLOCK_HASHES)?;
+    let mut txs = txn.open_table(TXS)?;
+    let old = roads
+        .range(..from)?
+        .map(|r| r.map(|(number, _)| number.value()));
+    for number in old.collect::<std::result::Result<Vec<_>, _>>()? {
+        let road = roads.remove(number)?.ok_or("road vanished while pruning")?;
+        let road = history::decode(road.value())?;
+        hashes.remove(road.hash.as_slice())?;
+        for receipt in &road.receipts {
+            let hash = receipt.tx_hash.as_slice();
+            if txs.get(hash)?.is_some_and(|at| at.value().0 == number) {
+                txs.remove(hash)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Rows imported per transaction.

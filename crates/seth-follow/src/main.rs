@@ -41,7 +41,8 @@ use store::Store;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--first-road N] \
                      [--gas-limit GAS] [--data DIR] [--metrics host:port] \
-                     [--rpc host:port] [--forward URL] [--sequential] [--import DUMP --app-hash HEX]";
+                     [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
+                     [--import DUMP --app-hash HEX]";
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT: Duration = Duration::from_secs(1);
 /// How long a peer may go without finalising a road before trying another.
@@ -126,6 +127,8 @@ struct Chain {
     signed: BTreeMap<u64, Hash>,
     store: Option<Store>,
     saved: u64,
+    /// Roads of history the store keeps for the RPC, or every road.
+    history: Option<u64>,
 }
 
 impl Chain {
@@ -273,8 +276,9 @@ impl Chain {
                 let started = Instant::now();
                 let unchecked = self.computed.range(self.checked + 1..);
                 let at = (self.next, self.checked, &self.tip);
+                let history_from = self.history.map_or(0, |n| self.next.saturating_sub(n));
                 store
-                    .save(at, unchecked, &mut self.state)
+                    .save(at, unchecked, &mut self.state, history_from)
                     .map_err(|e| Halt::Fatal(format!("saving the state: {e}")))?;
                 Metrics::add_nanos(&METRICS.save_nanos, started.elapsed());
                 METRICS.saves.fetch_add(1, Relaxed);
@@ -372,7 +376,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
     let (mut peer, mut first_road, mut gas_limit, mut data, mut metrics, mut sequential) =
         (None, 1, 30_000_000_000, None, None, false);
     let (mut rpc_addr, mut forward): (Option<SocketAddr>, Option<String>) = (None, None);
-    let (mut dump, mut app_hash) = (None, None);
+    let (mut dump, mut app_hash, mut history) = (None, None, None);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(USAGE);
         match arg.as_str() {
@@ -386,6 +390,10 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
             "--gas-limit" => gas_limit = value()?.parse().map_err(|_| USAGE)?,
             "--data" => data = Some(PathBuf::from(value()?)),
             "--metrics" => metrics = Some(value()?),
+            "--history" => {
+                let roads = value()?.parse::<u64>().ok().filter(|&n| n > 0);
+                history = Some(roads.ok_or(USAGE)?);
+            }
             "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| USAGE)?),
             "--forward" => forward = Some(value()?),
             "--sequential" => sequential = true,
@@ -407,6 +415,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
             return Err(format!("{address} is not a validator in {config}"));
         }
     }
+    let followed = fingerprint(&committee, first_road);
     let mut chain = Chain {
         engine: if sequential {
             Box::new(Sequential)
@@ -427,19 +436,28 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         signed: BTreeMap::new(),
         store: None,
         saved: first_road - 1,
+        history,
     };
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
-        let store = Store::open(dir).map_err(|e| at(&e))?;
+        let mut store = Store::open(dir).map_err(|e| at(&e))?;
+        let fresh = !store.has_tip().map_err(|e| at(&e))?;
         if let (Some(dump), Some(app_hash)) = (&dump, app_hash) {
-            if store.has_tip().map_err(|e| at(&e))? {
+            if !fresh {
                 return Err(at(&"holds state already; import into an empty directory"));
             }
-            let road = import::import(dump, &store, app_hash, gas_limit)
+            // The open store keeps other followers out of `dir` until the
+            // import is in place.
+            let road = import::import(dump, dir, app_hash, gas_limit, &followed)
                 .map_err(|e| format!("{}: {e}", dump.display()))?;
             println!("imported the state of road {road}");
+            drop(store);
+            store = Store::open(dir).map_err(|e| at(&e))?;
         }
+        store
+            .check_committee(&followed, fresh)
+            .map_err(|e| at(&e))?;
         if let Some((next, checked, tip, computed, state)) = store.load().map_err(|e| at(&e))? {
             println!("resuming at road {next}, checked up to road {checked}");
             (chain.next, chain.checked, chain.tip) = (next, checked, tip);
@@ -481,6 +499,17 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         tokio::time::sleep(RECONNECT).await;
     }
     unreachable!("peers is not empty")
+}
+
+/// The genesis committee and first road a state follows, as its store keeps
+/// them.
+fn fingerprint(committee: &Committee, first_road: u64) -> Vec<u8> {
+    let mut out = first_road.to_be_bytes().to_vec();
+    for member in committee.members() {
+        out.extend_from_slice(&member.key);
+        out.extend_from_slice(&member.weight.to_be_bytes());
+    }
+    out
 }
 
 /// The genesis committee and its addresses, from the network's autobahn.json.
@@ -729,6 +758,7 @@ mod tests {
             signed: BTreeMap::new(),
             store: None,
             saved: 0,
+            history: None,
         }
     }
 
@@ -964,7 +994,7 @@ mod tests {
                 [3, 2][height as usize - 1],
                 "rows changed in block {height}"
             );
-            store.save(at, unchecked, &mut chain.state).unwrap();
+            store.save(at, unchecked, &mut chain.state, 0).unwrap();
             assert!(chain.state.entries().is_empty());
         }
         let (next, checked, tip, computed, state) = store.load().unwrap().unwrap();
@@ -985,6 +1015,59 @@ mod tests {
         }
         assert_eq!(state.storage(&account, &[1; 32]), [0; 32]);
         assert_eq!(state.storage(&account, &[2; 32]), [3; 32]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prunes_the_history_below_a_road_at_each_save() {
+        let dir = env::temp_dir().join(format!("seth-follow-prune-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir).unwrap();
+        // Road 4's first transaction hash is road 5's second one.
+        let roads: Vec<_> = (2..=5).map(road).collect();
+        for road in &roads {
+            store.record(road).unwrap();
+        }
+        let mut chain = chain();
+        let at = (chain.next, chain.checked, &chain.tip);
+        let unchecked = chain.computed.range(chain.checked + 1..);
+        store.save(at, unchecked, &mut chain.state, 5).unwrap();
+        for road in &roads {
+            let kept = road.number == 5;
+            assert_eq!(store.road(road.number).unwrap().is_some(), kept);
+            assert_eq!(store.road_by_hash(&road.hash).unwrap().is_some(), kept);
+        }
+        assert!(store.tx(&roads[1].receipts[0].tx_hash).unwrap().is_none());
+        let (road, index) = store.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
+        assert_eq!((road.number, index), (5, 1));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_the_committee_its_state_followed() {
+        let dir = env::temp_dir().join(format!("seth-follow-committee-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let committee = |key| {
+            let member = Member {
+                key,
+                joined: 0,
+                weight: 1,
+            };
+            Committee::new(vec![member]).unwrap()
+        };
+        let check = |store: &Store, key, first_road, fresh| {
+            store.check_committee(&fingerprint(&committee(key), first_road), fresh)
+        };
+        let store = Store::open(&dir).unwrap();
+        assert!(check(&store, [1; 32], 1, false).is_err());
+        check(&store, [1; 32], 1, true).unwrap();
+        assert!(!store.has_tip().unwrap());
+        assert!(store.load().unwrap().is_none());
+        drop(store);
+        let store = Store::open(&dir).unwrap();
+        check(&store, [1; 32], 1, false).unwrap();
+        assert!(check(&store, [2; 32], 1, false).is_err());
+        assert!(check(&store, [1; 32], 2, false).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1,0 +1,474 @@
+//! sei-chain's params contract at `0x1013`: gov's parameters, read by flat
+//! key and changed only by passed proposals.
+
+use alloy_primitives::{address, Address, U256};
+use seth_engine::{NativeCall, NativeOutcome, NativeState};
+
+use crate::abi::{self, Token};
+use crate::solstorage::{offset, slot, Store};
+
+pub const ADDRESS: Address = address!("0000000000000000000000000000000000001013");
+
+const UNKNOWN_METHOD_GAS: u64 = 3_000;
+const QUERY_GAS: u64 = 1_000;
+const QUERY_BYTE_GAS: u64 = 3;
+const INVALID: &str = "invalid param value";
+
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+pub const MIN_PERIOD: u64 = NANOS_PER_SECOND;
+pub const MAX_PERIOD: u64 = 1 << 62;
+pub const MAX_VOTING_PERIOD: u64 = 30 * 24 * 3_600 * NANOS_PER_SECOND;
+pub const MIN_CHANGED_VOTING_PERIOD: u64 = 5 * 60 * NANOS_PER_SECOND;
+const WEI_PER_USEI: U256 = U256::from_limbs([1_000_000_000_000, 0, 0, 0]);
+const DEC_ONE: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]);
+const MAX_MIN_DEPOSIT: U256 = U256::from_limbs([
+    1_000_000_000_000_000_000_000_000u128 as u64,
+    (1_000_000_000_000_000_000_000_000u128 >> 64) as u64,
+    0,
+    0,
+]);
+const MAX_QUORUM: U256 = U256::from_limbs([800_000_000_000_000_000, 0, 0, 0]);
+const MAX_THRESHOLD: U256 = MAX_QUORUM;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Dec,
+    Duration,
+    Coins,
+}
+
+impl Kind {
+    pub fn sol_type(self) -> &'static str {
+        match self {
+            Kind::Duration => "uint64",
+            Kind::Dec | Kind::Coins => "uint256",
+        }
+    }
+
+    fn bits(self) -> usize {
+        match self {
+            Kind::Duration => 64,
+            Kind::Dec | Kind::Coins => 256,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Param {
+    pub key: &'static str,
+    pub kind: Kind,
+    slot: u64,
+    offset: usize,
+    least: u64,
+}
+
+#[derive(Debug)]
+pub struct Subspace {
+    pub name: &'static str,
+    slot: u64,
+    pub params: &'static [Param],
+}
+
+const fn param(key: &'static str, kind: Kind, slot: u64, offset: usize) -> Param {
+    Param {
+        key,
+        kind,
+        slot,
+        offset,
+        least: 0,
+    }
+}
+
+const MIN_DEPOSIT: &str = "depositparams.min_deposit";
+const MAX_DEPOSIT_PERIOD: &str = "depositparams.max_deposit_period";
+const MIN_EXPEDITED_DEPOSIT: &str = "depositparams.min_expedited_deposit";
+const VOTING_PERIOD: &str = "votingparams.voting_period";
+const EXPEDITED_VOTING_PERIOD: &str = "votingparams.expedited_voting_period";
+const QUORUM: &str = "tallyparams.quorum";
+const THRESHOLD: &str = "tallyparams.threshold";
+const VETO_THRESHOLD: &str = "tallyparams.veto_threshold";
+const EXPEDITED_QUORUM: &str = "tallyparams.expedited_quorum";
+const EXPEDITED_THRESHOLD: &str = "tallyparams.expedited_threshold";
+
+pub static GOV: Subspace = Subspace {
+    name: "gov",
+    slot: 0,
+    params: &[
+        param(MIN_DEPOSIT, Kind::Coins, 1, 0),
+        param(MAX_DEPOSIT_PERIOD, Kind::Duration, 0, 0),
+        param(MIN_EXPEDITED_DEPOSIT, Kind::Coins, 2, 0),
+        Param {
+            least: MIN_CHANGED_VOTING_PERIOD,
+            ..param(VOTING_PERIOD, Kind::Duration, 0, 8)
+        },
+        param(EXPEDITED_VOTING_PERIOD, Kind::Duration, 0, 16),
+        param(QUORUM, Kind::Dec, 3, 0),
+        param(THRESHOLD, Kind::Dec, 4, 0),
+        param(VETO_THRESHOLD, Kind::Dec, 5, 0),
+        param(EXPEDITED_QUORUM, Kind::Dec, 6, 0),
+        param(EXPEDITED_THRESHOLD, Kind::Dec, 7, 0),
+    ],
+};
+
+static SUBSPACES: [&Subspace; 1] = [&GOV];
+
+/// A subspace's values, in its params' order.
+type Values = Vec<U256>;
+
+impl Subspace {
+    fn index(&self, key: &[u8]) -> Option<usize> {
+        self.params.iter().position(|p| p.key.as_bytes() == key)
+    }
+
+    fn slot_of(&self, p: &Param) -> U256 {
+        offset(slot(self.slot), p.slot)
+    }
+
+    fn get(&self, store: &mut Store<'_>, p: &Param) -> U256 {
+        let word = store.word(self.slot_of(p));
+        let end = 32 - p.offset;
+        U256::from_be_slice(&word[end - p.kind.bits() / 8..end])
+    }
+
+    fn set(&self, store: &mut Store<'_>, p: &Param, value: U256) {
+        let slot = self.slot_of(p);
+        let mut word = store.word(slot);
+        let end = 32 - p.offset;
+        let bytes = value.to_be_bytes::<32>();
+        let width = p.kind.bits() / 8;
+        word[end - width..end].copy_from_slice(&bytes[32 - width..]);
+        store.set_word(slot, word);
+    }
+
+    fn read(&self, store: &mut Store<'_>) -> Values {
+        self.params.iter().map(|p| self.get(store, p)).collect()
+    }
+
+    fn validate(&self, values: &Values) -> Result<(), String> {
+        for (p, value) in self.params.iter().zip(values) {
+            if value.bit_len() > p.kind.bits() {
+                return Err(format!(
+                    "{INVALID}: {} does not fit {}",
+                    p.key,
+                    p.kind.sol_type()
+                ));
+            }
+        }
+        Gov::from_values(values).validate()
+    }
+}
+
+fn lookup(name: &[u8], key: &[u8]) -> Result<(&'static Subspace, usize), String> {
+    let Some(subspace) = SUBSPACES.iter().find(|s| s.name.as_bytes() == name) else {
+        return Err(format!(
+            "unknown param subspace: {}",
+            abi::go_quote(name, 64)
+        ));
+    };
+    let Some(index) = subspace.index(key) else {
+        return Err(format!(
+            "unknown param key: {}/{}",
+            abi::go_quote(name, 64),
+            abi::go_quote(key, 64)
+        ));
+    };
+    Ok((subspace, index))
+}
+
+fn store(state: &mut dyn NativeState) -> Store<'_> {
+    Store {
+        state,
+        address: ADDRESS,
+    }
+}
+
+/// A proposed change: `value` is the new value as one ABI word.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub subspace: Vec<u8>,
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+struct Update {
+    subspace: &'static Subspace,
+    index: usize,
+    value: U256,
+}
+
+fn resolve(changes: &[Change]) -> Result<Vec<Update>, String> {
+    if changes.is_empty() {
+        return Err("at least one parameter change must be specified".into());
+    }
+    let mut updates: Vec<Update> = Vec::with_capacity(changes.len());
+    for change in changes {
+        let (subspace, index) = lookup(&change.subspace, &change.key)?;
+        let p = &subspace.params[index];
+        if updates
+            .iter()
+            .any(|u| std::ptr::eq(u.subspace, subspace) && u.index == index)
+        {
+            return Err(format!(
+                "param changed more than once: {}/{}",
+                subspace.name, p.key
+            ));
+        }
+        let value = decode(p, &change.value)
+            .map_err(|error| format!("{}/{}: {error}", subspace.name, p.key))?;
+        updates.push(Update {
+            subspace,
+            index,
+            value,
+        });
+    }
+    Ok(updates)
+}
+
+fn decode(p: &Param, value: &[u8]) -> Result<U256, String> {
+    if value.len() != 32 {
+        return Err(format!("{INVALID}: {} bytes, want 32", value.len()));
+    }
+    let value = U256::from_be_slice(value);
+    if value.bit_len() > p.kind.bits() {
+        return Err(format!("{INVALID}: does not fit {}", p.kind.sol_type()));
+    }
+    if value < U256::from(p.least) {
+        return Err(format!("{INVALID}: must be at least {}", p.least));
+    }
+    Ok(value)
+}
+
+fn plan(state: &mut dyn NativeState, changes: &[Change]) -> Result<Vec<Update>, String> {
+    let updates = resolve(changes)?;
+    let mut store = store(state);
+    let mut working: Vec<(&'static Subspace, Values)> = Vec::new();
+    for update in &updates {
+        let at = match working
+            .iter()
+            .position(|(s, _)| std::ptr::eq(*s, update.subspace))
+        {
+            Some(at) => at,
+            None => {
+                working.push((update.subspace, update.subspace.read(&mut store)));
+                working.len() - 1
+            }
+        };
+        working[at].1[update.index] = update.value;
+    }
+    for (subspace, values) in &working {
+        subspace
+            .validate(values)
+            .map_err(|error| format!("{INVALID}: {}: {error}", subspace.name))?;
+    }
+    Ok(updates)
+}
+
+/// Checks `changes` without reading state.
+pub fn check_changes(changes: &[Change]) -> Result<(), String> {
+    resolve(changes).map(drop)
+}
+
+/// Checks `changes` against the current values.
+pub fn check(state: &mut dyn NativeState, changes: &[Change]) -> Result<(), String> {
+    plan(state, changes).map(drop)
+}
+
+pub fn apply(state: &mut dyn NativeState, changes: &[Change]) -> Result<(), String> {
+    let updates = plan(state, changes)?;
+    let mut store = store(state);
+    for update in updates {
+        let p = &update.subspace.params[update.index];
+        update.subspace.set(&mut store, p, update.value);
+    }
+    Ok(())
+}
+
+/// Gov's params: periods in nanoseconds, deposits in wei, ratios scaled by 1e18.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Gov {
+    pub max_deposit_period: u64,
+    pub voting_period: u64,
+    pub expedited_voting_period: u64,
+    pub min_deposit: U256,
+    pub min_expedited_deposit: U256,
+    pub quorum: U256,
+    pub threshold: U256,
+    pub veto_threshold: U256,
+    pub expedited_quorum: U256,
+    pub expedited_threshold: U256,
+}
+
+impl Gov {
+    fn from_values(v: &Values) -> Self {
+        let get = |key: &str| v[GOV.index(key.as_bytes()).expect("declared")];
+        let period = |key: &str| get(key).saturating_to::<u64>();
+        Gov {
+            max_deposit_period: period(MAX_DEPOSIT_PERIOD),
+            voting_period: period(VOTING_PERIOD),
+            expedited_voting_period: period(EXPEDITED_VOTING_PERIOD),
+            min_deposit: get(MIN_DEPOSIT),
+            min_expedited_deposit: get(MIN_EXPEDITED_DEPOSIT),
+            quorum: get(QUORUM),
+            threshold: get(THRESHOLD),
+            veto_threshold: get(VETO_THRESHOLD),
+            expedited_quorum: get(EXPEDITED_QUORUM),
+            expedited_threshold: get(EXPEDITED_THRESHOLD),
+        }
+    }
+
+    fn values(&self) -> Values {
+        GOV.params
+            .iter()
+            .map(|p| match p.key {
+                MAX_DEPOSIT_PERIOD => U256::from(self.max_deposit_period),
+                VOTING_PERIOD => U256::from(self.voting_period),
+                EXPEDITED_VOTING_PERIOD => U256::from(self.expedited_voting_period),
+                MIN_DEPOSIT => self.min_deposit,
+                MIN_EXPEDITED_DEPOSIT => self.min_expedited_deposit,
+                QUORUM => self.quorum,
+                THRESHOLD => self.threshold,
+                VETO_THRESHOLD => self.veto_threshold,
+                EXPEDITED_QUORUM => self.expedited_quorum,
+                _ => self.expedited_threshold,
+            })
+            .collect()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, v) in [
+            ("voting_period", self.voting_period),
+            ("expedited_voting_period", self.expedited_voting_period),
+            ("max_deposit_period", self.max_deposit_period),
+        ] {
+            if !(MIN_PERIOD..=MAX_PERIOD).contains(&v) {
+                return Err(format!(
+                    "{name} must be in {MIN_PERIOD}..{MAX_PERIOD} nanoseconds"
+                ));
+            }
+        }
+        if self.voting_period > MAX_VOTING_PERIOD {
+            return Err(format!(
+                "voting_period must be at most {MAX_VOTING_PERIOD} nanoseconds"
+            ));
+        }
+        if self.expedited_voting_period >= self.voting_period {
+            return Err("expedited_voting_period must be below voting_period".into());
+        }
+        for (name, v) in [
+            ("min_deposit", self.min_deposit),
+            ("min_expedited_deposit", self.min_expedited_deposit),
+        ] {
+            if v.is_zero() || !(v % WEI_PER_USEI).is_zero() {
+                return Err(format!(
+                    "{name} must be a positive whole number of usei, in wei"
+                ));
+            }
+        }
+        if self.min_deposit > MAX_MIN_DEPOSIT {
+            return Err(format!("min_deposit must be at most {MAX_MIN_DEPOSIT} wei"));
+        }
+        if self.min_expedited_deposit <= self.min_deposit {
+            return Err("min_expedited_deposit must be above min_deposit".into());
+        }
+        for (name, v) in [
+            ("quorum", self.quorum),
+            ("expedited_quorum", self.expedited_quorum),
+        ] {
+            if v > DEC_ONE {
+                return Err(format!("{name} must be in 0..1"));
+            }
+        }
+        for (name, v) in [
+            ("threshold", self.threshold),
+            ("veto_threshold", self.veto_threshold),
+            ("expedited_threshold", self.expedited_threshold),
+        ] {
+            if v.is_zero() || v > DEC_ONE {
+                return Err(format!("{name} must be above 0 and at most 1"));
+            }
+        }
+        if self.quorum > MAX_QUORUM {
+            return Err(format!("quorum must be at most {MAX_QUORUM}"));
+        }
+        if self.threshold > MAX_THRESHOLD {
+            return Err(format!("threshold must be at most {MAX_THRESHOLD}"));
+        }
+        if self.expedited_quorum <= self.quorum {
+            return Err("expedited_quorum must be above quorum".into());
+        }
+        if self.expedited_threshold <= self.threshold {
+            return Err("expedited_threshold must be above threshold".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn read_gov(state: &mut dyn NativeState) -> Gov {
+    Gov::from_values(&GOV.read(&mut store(state)))
+}
+
+pub fn has_gov(state: &mut dyn NativeState) -> bool {
+    let p = &GOV.params[GOV.index(VOTING_PERIOD.as_bytes()).expect("declared")];
+    !GOV.get(&mut store(state), p).is_zero()
+}
+
+pub fn write_gov(state: &mut dyn NativeState, gov: &Gov) -> Result<(), String> {
+    if has_gov(state) {
+        return Err("gov's params are already written".into());
+    }
+    let values = gov.values();
+    GOV.validate(&values)?;
+    let mut store = store(state);
+    for (p, value) in GOV.params.iter().zip(values) {
+        GOV.set(&mut store, p, value);
+    }
+    Ok(())
+}
+
+fn is_param(input: &[u8]) -> Option<bool> {
+    let selector: [u8; 4] = input.get(..4)?.try_into().ok()?;
+    if selector == abi::selector("param(string,string)") {
+        Some(true)
+    } else if selector == abi::selector("params(string,string)") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub fn required_gas(input: &[u8]) -> u64 {
+    match is_param(input) {
+        None => UNKNOWN_METHOD_GAS,
+        Some(_) => QUERY_GAS + QUERY_BYTE_GAS * (input.len() as u64 - 4),
+    }
+}
+
+pub fn run(call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
+    if call.delegate_call {
+        return NativeOutcome::Halt("cannot delegatecall params".into());
+    }
+    match is_param(call.input) {
+        None => NativeOutcome::Halt("unknown params method".into()),
+        Some(false) => NativeOutcome::Revert(abi::revert(
+            "params(string,string) is not supported; use param(string,string), which takes a flat key and returns the ABI-encoded value",
+        ).into()),
+        Some(true) => {
+            let args = &call.input[4..];
+            let (name, key) = match (abi::string(args, 0), abi::string(args, 1)) {
+                (Ok(name), Ok(key)) => (name, key),
+                (Err(error), _) | (_, Err(error)) => return NativeOutcome::Halt(error),
+            };
+            if !call.value.is_zero() {
+                return NativeOutcome::Halt("sending funds to a non-payable function".into());
+            }
+            match lookup(&name, &key) {
+                Err(error) => NativeOutcome::Revert(abi::revert(&error).into()),
+                Ok((subspace, index)) => {
+                    let value = subspace.get(&mut store(state), &subspace.params[index]);
+                    let word = value.to_be_bytes::<32>();
+                    NativeOutcome::Return(abi::encode(&[Token::Bytes(&word)]).into())
+                }
+            }
+        }
+    }
+}

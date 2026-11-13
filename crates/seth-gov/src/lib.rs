@@ -1,7 +1,8 @@
 //! sei-chain's governance contracts for Giga networks that set
-//! `evm_governance`: upgrade, and later params and gov.
+//! `evm_governance`: params and upgrade, and later gov.
 
 pub mod abi;
+pub mod params;
 pub mod solstorage;
 pub mod upgrade;
 
@@ -20,7 +21,7 @@ impl Governance {
     pub fn new(upgrades: Upgrades) -> Self {
         Self {
             upgrades,
-            addresses: vec![upgrade::ADDRESS],
+            addresses: vec![params::ADDRESS, upgrade::ADDRESS],
         }
     }
 }
@@ -32,6 +33,7 @@ impl Natives for Governance {
 
     fn required_gas(&self, address: Address, input: &[u8]) -> u64 {
         match address {
+            params::ADDRESS => params::required_gas(input),
             upgrade::ADDRESS => upgrade::required_gas(input),
             _ => 0,
         }
@@ -39,6 +41,7 @@ impl Natives for Governance {
 
     fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
         match call.address {
+            params::ADDRESS => params::run(call, state),
             upgrade::ADDRESS => upgrade::run(call, state),
             _ => NativeOutcome::Halt("unknown governance contract".into()),
         }

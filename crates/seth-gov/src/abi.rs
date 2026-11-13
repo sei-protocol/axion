@@ -109,6 +109,48 @@ fn encode_bytes(value: &[u8], out: &mut Vec<u8>) {
     out.resize(out.len() + (32 - value.len() % 32) % 32, 0);
 }
 
+/// `value` cut to `runes` runes and quoted as Go's `%.<runes>q` quotes it.
+pub fn go_quote(value: &[u8], runes: usize) -> String {
+    let mut out = String::from("\"");
+    let mut left = runes;
+    for chunk in value.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if left == 0 {
+                break;
+            }
+            left -= 1;
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\u{7}' => out.push_str("\\a"),
+                '\u{8}' => out.push_str("\\b"),
+                '\u{c}' => out.push_str("\\f"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\u{b}' => out.push_str("\\v"),
+                c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                    out.push_str(&format!("\\x{:02x}", c as u32))
+                }
+                c if c.is_control() && (c as u32) < 0x10000 => {
+                    out.push_str(&format!("\\u{:04x}", c as u32))
+                }
+                c if c.is_control() => out.push_str(&format!("\\U{:08x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        for byte in chunk.invalid() {
+            if left == 0 {
+                break;
+            }
+            left -= 1;
+            out.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// The revert data of Solidity's `Error(string)`.
 pub fn revert(reason: &str) -> Vec<u8> {
     let mut out = selector("Error(string)").to_vec();

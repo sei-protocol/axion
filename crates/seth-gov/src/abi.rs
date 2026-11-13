@@ -66,15 +66,24 @@ impl Token<'_> {
             Token::Tuple(items) => items.iter().any(Token::dynamic),
         }
     }
+
+    /// The bytes the token takes in its list's head.
+    fn head_len(&self) -> usize {
+        match self {
+            Token::Tuple(items) if !self.dynamic() => items.iter().map(Token::head_len).sum(),
+            _ => 32,
+        }
+    }
 }
 
 /// `tokens` encoded as a function's return values.
 pub fn encode(tokens: &[Token<'_>]) -> Vec<u8> {
-    let mut head = Vec::with_capacity(tokens.len() * 32);
+    let head_len: usize = tokens.iter().map(Token::head_len).sum();
+    let mut head = Vec::with_capacity(head_len);
     let mut tail = Vec::new();
     for token in tokens {
         if token.dynamic() {
-            head.extend_from_slice(&U256::from(tokens.len() * 32 + tail.len()).to_be_bytes::<32>());
+            head.extend_from_slice(&U256::from(head_len + tail.len()).to_be_bytes::<32>());
             encode_value(token, &mut tail);
         } else {
             encode_value(token, &mut head);
@@ -101,4 +110,20 @@ pub fn revert(reason: &str) -> Vec<u8> {
     let mut out = selector("Error(string)").to_vec();
     out.extend_from_slice(&encode(&[Token::String(reason)]));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_offsets_count_static_tuple_words() {
+        let word = |n: usize| U256::from(n).to_be_bytes::<32>();
+        let pair = Token::Tuple(vec![Token::Uint(U256::from(1)), Token::Uint(U256::from(2))]);
+        let encoded = encode(&[pair, Token::String("a")]);
+        let mut a = [0u8; 32];
+        a[0] = b'a';
+        let expected = [word(1), word(2), word(96), word(1), a].concat();
+        assert_eq!(encoded, expected);
+    }
 }

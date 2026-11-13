@@ -443,11 +443,11 @@ fn a_passed_upgrade_is_scheduled() {
     let plan = UpgradePlan {
         name: b"v7.0".to_vec().into(),
         height: 1_000,
-        info: Bytes::new(),
+        info: vec![0xff; upgrade::MAX_INFO_LENGTH].into(),
     };
     let input = call(
         "submitSoftwareUpgradeProposal(string,string,bool,(string,uint64,string))",
-        (b"t".to_vec(), b"d".to_vec(), false, plan).abi_encode_params(),
+        (b"t".to_vec(), b"d".to_vec(), false, plan.clone()).abi_encode_params(),
     );
     chain.ok(voter(0), E18, &input);
     for n in 0..4 {
@@ -457,6 +457,7 @@ fn a_passed_upgrade_is_scheduled() {
     assert!(chain.end_block().is_empty());
     let scheduled = upgrade::current_plan(&mut chain.state).unwrap().unwrap();
     assert_eq!((scheduled.name.as_str(), scheduled.height), ("v7.0", 1_000));
+    assert_eq!(scheduled.info, plan.info);
 }
 
 #[test]

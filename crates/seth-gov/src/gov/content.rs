@@ -31,7 +31,7 @@ pub fn plan(p: &types::UpgradePlan) -> Plan {
     Plan {
         name: String::from_utf8_lossy(&p.name).into_owned(),
         height: p.height,
-        info: String::from_utf8_lossy(&p.info).into_owned(),
+        info: p.info.to_vec(),
     }
 }
 

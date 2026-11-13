@@ -10,14 +10,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 use redb::{
-    ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
-    TableDefinition, TableError,
+    Durability, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
+    ReadableTableMetadata, TableDefinition, TableError,
 };
 use seth_executor::{FlatState, Row, Rows};
 use seth_giga::block::Tip;
 use seth_lthash::LtHash;
 use seth_state_layout::flat::Database;
 
+use crate::history::{self, Road};
 use crate::Computed;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -27,6 +28,12 @@ const ROWS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("rows");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 /// Road to its app, state, BUD and receipt hashes.
 const UNCHECKED: TableDefinition<u64, &[u8]> = TableDefinition::new("unchecked");
+/// Road to its encoded [`Road`].
+const ROADS: TableDefinition<u64, &[u8]> = TableDefinition::new("roads");
+/// Block hash to its road.
+const BLOCK_HASHES: TableDefinition<&[u8], u64> = TableDefinition::new("block_hashes");
+/// Transaction hash to its road and its index there.
+const TXS: TableDefinition<&[u8], (u64, u32)> = TableDefinition::new("txs");
 
 /// A saved follower: the next road, the last checked road, the tip, the
 /// unchecked roads' hashes and the state.
@@ -87,6 +94,9 @@ impl Store {
         txn.delete_table(META)?;
         txn.delete_table(UNCHECKED)?;
         txn.delete_table(ROWS)?;
+        txn.delete_table(ROADS)?;
+        txn.delete_table(BLOCK_HASHES)?;
+        txn.delete_table(TXS)?;
         txn.commit()?;
         let mut rows = rows.peekable();
         while rows.peek().is_some() {
@@ -126,6 +136,64 @@ impl Store {
             Err(TableError::TableDoesNotExist(_)) => Ok(false),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Records an executed road for the RPC. The record becomes durable with
+    /// the next save; one lost in a crash is recorded again when its road
+    /// executes again.
+    pub fn record(&self, road: &Road) -> Result<()> {
+        let mut txn = self.0.begin_write()?;
+        txn.set_durability(Durability::None)?;
+        {
+            txn.open_table(ROADS)?
+                .insert(road.number, history::encode(road).as_slice())?;
+            txn.open_table(BLOCK_HASHES)?
+                .insert(road.hash.as_slice(), road.number)?;
+            let mut txs = txn.open_table(TXS)?;
+            for (index, receipt) in road.receipts.iter().enumerate() {
+                let index = u32::try_from(index)?;
+                txs.insert(receipt.tx_hash.as_slice(), (road.number, index))?;
+            }
+        }
+        Ok(txn.commit()?)
+    }
+
+    /// The recorded road `number`.
+    pub fn road(&self, number: u64) -> Result<Option<Road>> {
+        let txn = self.0.begin_read()?;
+        let Some(roads) = open(&txn, ROADS)? else {
+            return Ok(None);
+        };
+        let road = roads.get(number)?;
+        road.map(|road| history::decode(road.value())).transpose()
+    }
+
+    /// The recorded road whose block hash is `hash`.
+    pub fn road_by_hash(&self, hash: &[u8; 32]) -> Result<Option<Road>> {
+        let txn = self.0.begin_read()?;
+        let Some(hashes) = open(&txn, BLOCK_HASHES)? else {
+            return Ok(None);
+        };
+        let Some(number) = hashes.get(hash.as_slice())? else {
+            return Ok(None);
+        };
+        self.road(number.value())
+    }
+
+    /// The recorded road holding transaction `hash`, and its index there.
+    pub fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>> {
+        let txn = self.0.begin_read()?;
+        let Some(txs) = open(&txn, TXS)? else {
+            return Ok(None);
+        };
+        let Some(at) = txs.get(hash.as_slice())? else {
+            return Ok(None);
+        };
+        let (number, index) = at.value();
+        let road = self
+            .road(number)?
+            .ok_or("indexed transaction without its road")?;
+        Ok(Some((road, index as usize)))
     }
 
     /// The last save, or `None` if nothing was saved yet.
@@ -180,6 +248,17 @@ impl Store {
         let lattice = LtHash::from_bytes(&array(&get("lattice")?)?);
         let state = FlatState::over(snapshot(&txn)?, lattice);
         Ok(Some((next, checked, tip, computed, state)))
+    }
+}
+
+fn open<K: redb::Key + 'static, V: redb::Value + 'static>(
+    txn: &ReadTransaction,
+    table: TableDefinition<K, V>,
+) -> Result<Option<ReadOnlyTable<K, V>>> {
+    match txn.open_table(table) {
+        Ok(table) => Ok(Some(table)),
+        Err(TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 

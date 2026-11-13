@@ -391,4 +391,79 @@ mod tests {
             }
         }
     }
+
+    /// A proposal submitted, voted on and passed through the governance
+    /// contracts ends with the same state under both engines.
+    #[test]
+    fn governed_blocks_match_across_engines() {
+        use seth_gov::abi::{encode, selector, Token};
+        let call = |signature: &str, args: &[Token<'_>]| {
+            let mut input = selector(signature).to_vec();
+            input.extend(encode(args));
+            hex::encode(input)
+        };
+        let gov = TxKind::Call(seth_gov::gov::ADDRESS);
+        let autobahn = r#"{"validators":[{"evm_voter":"0x1a642f0E3c3aF545E7AcBD38b07251B3990914F1"}],
+            "evm_governance":{"params":{"voting_period":"48h","expedited_voting_period":"24h",
+            "min_deposit":10000000000000000000,"max_deposit_period":"48h",
+            "min_expedited_deposit":20000000000000000000,"quorum":334000000000000000,
+            "threshold":500000000000000000,"veto_threshold":334000000000000000,
+            "expedited_quorum":667000000000000000,"expedited_threshold":667000000000000000}}}"#;
+        let governance = crate::governance::from_autobahn(autobahn.as_bytes(), vec![], false)
+            .expect("config")
+            .expect("governed");
+        let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        network.governance = Some(Arc::new(governance));
+        let submit = call(
+            "submitTextProposal(string,string,bool)",
+            &[
+                Token::String("t"),
+                Token::String("d"),
+                Token::Uint(U256::ZERO),
+            ],
+        );
+        let vote = call(
+            "vote(uint64,int32)",
+            &[Token::Uint(U256::from(1)), Token::Uint(U256::from(1))],
+        );
+        let deposit = 10_000_000_000_000_000_000u64;
+        let start = 1_700_000_000;
+        let blocks = [
+            (start, vec![legacy_transfer(0)]),
+            (
+                start + 1,
+                vec![
+                    legacy(1, gov, 1_000_000, deposit, &submit),
+                    legacy(2, gov, 1_000_000, 0, &vote),
+                ],
+            ),
+            (start + 1 + 48 * 3_600, vec![legacy_transfer(3)]),
+        ];
+        let run = |engine: &dyn Engine, network: &Network| {
+            let (mut state, mut tip) = (FlatState::new(), Tip::default());
+            let mut out = Vec::new();
+            for (height, (timestamp, txs)) in (1..).zip(blocks.clone()) {
+                let block = Block {
+                    height,
+                    timestamp,
+                    hash: [height as u8; 32],
+                    txs,
+                };
+                let executed =
+                    execute(engine, &mut state, &network, &tip, block).expect("executes");
+                assert!(
+                    executed.output.receipts.iter().all(|r| r.status),
+                    "block {height}"
+                );
+                tip = executed.tip.clone();
+                out.push((executed.state_hash, executed.output.gas_used));
+            }
+            out
+        };
+        let sequential = run(&Sequential, &network);
+        assert_eq!(sequential, run(&BlockStm::default(), &network));
+        assert_eq!(sequential, run(&BlockStm::default(), &network));
+        let ungoverned = Network::giga_testnet_0(GAS_LIMIT);
+        assert_ne!(sequential[0].0, run(&Sequential, &ungoverned)[0].0);
+    }
 }

@@ -4,6 +4,7 @@
 pub mod content;
 mod end;
 mod store;
+mod strict;
 mod tally;
 pub mod types;
 
@@ -13,7 +14,7 @@ use std::sync::LazyLock;
 use alloy_primitives::{address, keccak256, Address, Bytes, Log, B256, U256};
 use alloy_sol_types::abi::TokenSeq;
 use alloy_sol_types::sol_data::{self, Array, Bool, Int, Uint};
-use alloy_sol_types::{SolType, SolValue};
+use alloy_sol_types::SolValue;
 use seth_engine::{NativeCall, NativeOutcome, NativeState};
 
 use crate::abi;
@@ -26,6 +27,7 @@ use store::{valid_option, GovStore, Proposal, WeightedVote, DEPOSIT_QUEUE, VOTIN
 pub use store::{
     STATUS_DEPOSIT_PERIOD, STATUS_FAILED, STATUS_PASSED, STATUS_REJECTED, STATUS_VOTING_PERIOD,
 };
+use strict::Strict;
 use types::*;
 
 pub const ADDRESS: Address = address!("0000000000000000000000000000000000001006");
@@ -223,11 +225,14 @@ fn revert(message: impl Into<String>) -> Stop {
     Stop::Revert(message.into())
 }
 
-fn decode<T: SolType>(args: &[u8]) -> Res<T::RustType>
+fn decode<T: Strict>(args: &[u8]) -> Res<T::RustType>
 where
     for<'a> T::Token<'a>: TokenSeq<'a>,
 {
-    T::abi_decode_params(args).map_err(|e| halt(e.to_string()))
+    let token = alloy_sol_types::abi::decode_params::<T::Token<'_>>(args)
+        .map_err(|e| halt(e.to_string()))?;
+    T::check(&token).map_err(halt)?;
+    Ok(T::detokenize(token))
 }
 
 pub fn run(

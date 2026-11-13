@@ -2,8 +2,8 @@
 //! `evm_governance`: gov, params and upgrade.
 
 pub mod abi;
-pub mod gov;
 mod goprint;
+pub mod gov;
 pub mod params;
 pub mod solstorage;
 pub mod upgrade;

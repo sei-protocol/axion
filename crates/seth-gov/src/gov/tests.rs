@@ -503,6 +503,15 @@ fn call_guards() {
     assert!(
         matches!(chain.call(voter(0), 0, &bad), NativeOutcome::Revert(out) if out[..] == reason[..])
     );
+    let wide = (U256::from(1) << 64) + U256::from(id);
+    let wide = call("vote(uint64,int32)", (wide, OPTION_YES).abi_encode_params());
+    assert!(halts(chain.call(voter(0), 0, &wide)), "uint64 overflow");
+    let mut text = call(
+        "submitTextProposal(string,string,bool)",
+        (b"t".to_vec(), b"d".to_vec(), true).abi_encode_params(),
+    );
+    text[4 + 95] = 2;
+    assert!(halts(chain.call(voter(0), E18, &text)), "bool 2");
     let retired = call("revokeVoteAuthorization(address)", voter(1).abi_encode());
     let reason = abi::revert(AUTHZ_UNSUPPORTED);
     assert!(

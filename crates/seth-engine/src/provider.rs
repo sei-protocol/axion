@@ -141,7 +141,7 @@ pub struct JournalState<'c, CTX: ContextTr> {
     gas: Option<u64>,
     refund: i64,
     failure: Option<Failure>,
-    checkpoints: Vec<JournalCheckpoint>,
+    checkpoints: Vec<(JournalCheckpoint, i64)>,
 }
 
 impl<'c, CTX: ContextTr> JournalState<'c, CTX> {
@@ -318,6 +318,9 @@ impl<CTX: ContextTr> NativeState for JournalState<'_, CTX> {
             return;
         }
         self.materialize(address);
+        if self.failure.is_some() {
+            return;
+        }
         let stored = self.context.journal_mut().sstore(address, slot, value);
         let Some(load) = self.db(stored) else {
             return;
@@ -373,14 +376,15 @@ impl<CTX: ContextTr> NativeState for JournalState<'_, CTX> {
 
     fn snapshot(&mut self) -> usize {
         let checkpoint = self.context.journal_mut().checkpoint();
-        self.checkpoints.push(checkpoint);
+        self.checkpoints.push((checkpoint, self.refund));
         self.checkpoints.len() - 1
     }
 
     fn revert_to(&mut self, snapshot: usize) {
         while self.checkpoints.len() > snapshot {
-            if let Some(checkpoint) = self.checkpoints.pop() {
+            if let Some((checkpoint, refund)) = self.checkpoints.pop() {
                 self.context.journal_mut().checkpoint_revert(checkpoint);
+                self.refund = refund;
             }
         }
     }

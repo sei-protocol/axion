@@ -176,3 +176,96 @@ fn native_contracts_run_alike_on_both_engines() {
         assert_eq!(parallel_state.entries(), sequential_state.entries());
     }
 }
+
+/// Begins each block with slot 0 at 5. Input `[1]` clears it and `[2]` sets
+/// it to 6, each undone before returning; a block hook runs without
+/// addresses when `hooks_only`.
+struct Undo {
+    hooks_only: bool,
+}
+
+impl Natives for Undo {
+    fn addresses(&self) -> &[Address] {
+        if self.hooks_only {
+            &[]
+        } else {
+            &[COUNTER]
+        }
+    }
+
+    fn required_gas(&self, _: Address, _: &[u8]) -> u64 {
+        REQUIRED
+    }
+
+    fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
+        let snapshot = state.snapshot();
+        let value = if call.input == [1] { 0 } else { 6 };
+        state.set_storage(COUNTER, U256::ZERO, U256::from(value));
+        state.revert_to(snapshot);
+        NativeOutcome::Return(Bytes::new())
+    }
+
+    fn begin_block(&self, _: &Env, state: &mut dyn NativeState) -> Result<(), String> {
+        state.set_storage(COUNTER, U256::ZERO, U256::from(5));
+        Ok(())
+    }
+}
+
+fn run_undo(engine: &dyn Engine, natives: &Undo) -> (BlockOutput, FlatState) {
+    let (mut state, mut block) = case();
+    block.txs = (0..2u8)
+        .map(|i| {
+            let key = SigningKey::from_slice(&[i + 1; 32]).expect("key");
+            sign(
+                &key,
+                TxEip1559 {
+                    chain_id: CHAIN_ID,
+                    nonce: 0,
+                    max_priority_fee_per_gas: 0,
+                    max_fee_per_gas: 7,
+                    gas_limit: 100_000,
+                    to: TxKind::Call(COUNTER),
+                    value: U256::ZERO,
+                    access_list: Default::default(),
+                    input: Bytes::from(vec![i + 1]),
+                },
+            )
+        })
+        .collect();
+    let chain = ChainSpec {
+        chain_id: CHAIN_ID,
+        spec: SpecId::PRAGUE,
+        min_gas_price: 0,
+    };
+    let output =
+        execute_block_over(engine, natives, &mut state, &|_| None, &block, &chain).expect("block");
+    (output, state)
+}
+
+#[test]
+fn undone_native_writes_keep_no_refund() {
+    let engine = BlockStm {
+        workers: NonZeroUsize::new(4).expect("workers"),
+        min_txs: 0,
+        min_gas: 0,
+    };
+    let undo = Undo { hooks_only: false };
+    let (sequential, _) = run_undo(&Sequential, &undo);
+    assert!(sequential.receipts.iter().all(|receipt| receipt.status));
+    let gas: Vec<_> = sequential.receipts.iter().map(|r| r.gas_used).collect();
+    assert_eq!(gas[0], gas[1], "{gas:?}");
+    assert_eq!(run_undo(&engine, &undo).0, sequential);
+}
+
+#[test]
+fn block_hooks_run_without_native_addresses() {
+    let (_, state) = run_undo(&Sequential, &Undo { hooks_only: true });
+    let key = storage_key(&COUNTER.0 .0, &U256::ZERO.to_be_bytes::<32>());
+    let row = state
+        .row(&flat::physical_key("evm", &key).1)
+        .expect("slot 0");
+    assert_eq!(
+        U256::from_be_slice(&row.1[row.1.len() - 32..]),
+        U256::from(5)
+    );
+}

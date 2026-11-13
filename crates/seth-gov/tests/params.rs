@@ -93,7 +93,7 @@ fn writes_gov_once_and_applies_changes_as_a_whole() {
     );
 
     let quorum = change("tallyparams.quorum", U256::from(E18 / 10));
-    params::apply(&mut state, &[quorum.clone()]).unwrap();
+    params::apply(&mut state, std::slice::from_ref(&quorum)).unwrap();
     assert_eq!(params::read_gov(&mut state).quorum, U256::from(E18 / 10));
     assert_eq!(params::read_gov(&mut state).voting_period, 3 * DAY);
 

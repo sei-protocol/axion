@@ -3,8 +3,10 @@
 
 use alloy_primitives::{hex, keccak256, U256};
 use seth_engine::Engine;
-use seth_executor::{execute_block_with, BlockError, BlockOutput, ChainSpec, FlatState, SpecId};
-use seth_state_layout::flat::Write;
+use seth_executor::{
+    plan_block, AccountInfo, BlockError, BlockOutput, ChainSpec, FlatState, SpecId,
+};
+use seth_state_layout::flat::{physical_key, Write};
 use seth_types::{BlockContext, OrderedBlock};
 
 use crate::apphash::{bud_hash, bud_payload, receipt_hash, AppHashData, Budlet, Hash, Receipt};
@@ -22,6 +24,8 @@ pub fn missing_account_balance() -> U256 {
 #[derive(Debug, Clone)]
 pub struct Network {
     pub evm: ChainSpec,
+    /// The balance an account with no state reads as.
+    pub missing_account_balance: U256,
     /// The chain ID the app hash commits to, which the live network leaves at 0.
     pub app_chain_id: u64,
     /// The genesis consensus max gas, which every block executes at.
@@ -36,8 +40,8 @@ impl Network {
                 chain_id: 713_715,
                 spec: SpecId::PRAGUE,
                 min_gas_price: MIN_GAS_PRICE,
-                missing_account_balance: missing_account_balance(),
             },
+            missing_account_balance: missing_account_balance(),
             app_chain_id: 0,
             gas_limit,
         }
@@ -94,23 +98,52 @@ pub fn execute(
         },
         txs: block.txs,
     };
-    let mut output = execute_block_with(engine, state, &ordered, &network.evm)?;
+    let funded = AccountInfo::from_balance(network.missing_account_balance);
+    let planned = plan_block(
+        engine,
+        state,
+        &move |_| Some(funded.clone()),
+        &ordered,
+        &network.evm,
+    )?;
     let legacy = legacy_hash(
         &tip.legacy_hash,
         block.height,
         &block.hash,
-        output.gas_used,
-        &output.writes,
+        planned.gas_used,
+        &planned.writes,
     );
     let cursor = Write {
         key: CURSOR_KEY.to_vec(),
         value: Some(cursor_value(block.height, &legacy, &block.hash, network.gas_limit).to_vec()),
     };
-    let mut prior = state
+    let mut prior = planned
+        .writes
+        .iter()
+        .map(|w| physical_key("evm", &w.key).1)
+        .chain([physical_key(CURSOR_STORE, &cursor.key).1])
+        .collect::<Vec<_>>();
+    prior.sort_unstable();
+    prior.dedup();
+    let prior = prior
+        .into_iter()
+        .map(|key| {
+            let old = state.row(&key).map(|row| row.1.clone());
+            (key, old)
+        })
+        .collect::<Vec<_>>();
+    state
+        .apply(block.height, &planned.writes)
+        .map_err(BlockError::Internal)?;
+    let output = BlockOutput {
+        receipts: planned.receipts,
+        gas_used: planned.gas_used,
+        evm_lattice: state.checksum(),
+        writes: planned.writes,
+    };
+    state
         .apply_store(CURSOR_STORE, block.height, &[cursor])
         .map_err(BlockError::Internal)?;
-    prior.append(&mut output.prior);
-    prior.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let bud_hash = budlets_hash(state, &prior)?;
     let receipts: Vec<Receipt> = output
@@ -139,7 +172,6 @@ pub fn execute(
         previous: tip.app_hash,
     }
     .hash();
-    output.prior = prior;
     Ok(Executed {
         output,
         state_hash,

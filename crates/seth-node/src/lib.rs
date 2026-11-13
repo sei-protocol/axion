@@ -48,7 +48,6 @@ impl Node {
             chain_id: field("chain_id")?,
             spec: SpecId::PRAGUE,
             min_gas_price: 0,
-            missing_account_balance: U256::ZERO,
         };
         let gas_limit = field("gas_limit")?;
         let mut writes = Vec::new();

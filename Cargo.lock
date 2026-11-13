@@ -3716,6 +3716,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-gov"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "revm",
+ "serde_json",
+ "seth-engine",
+]
+
+[[package]]
 name = "seth-lthash"
 version = "0.1.0"
 dependencies = [

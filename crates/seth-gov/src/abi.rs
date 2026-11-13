@@ -1,0 +1,104 @@
+//! The Solidity ABI encoding the contracts use, decoded as go-ethereum's
+//! `accounts/abi` decodes it.
+
+use alloy_primitives::{keccak256, U256};
+
+/// The 4-byte selector of `signature`.
+pub fn selector(signature: &str) -> [u8; 4] {
+    keccak256(signature.as_bytes())[..4]
+        .try_into()
+        .expect("4 bytes")
+}
+
+/// The `index`th argument of `args`, read as a `string`.
+pub fn string(args: &[u8], index: usize) -> Result<String, String> {
+    if args.is_empty() {
+        return Err(
+            "abi: attempting to unmarshall an empty string while arguments are expected".into(),
+        );
+    }
+    let offset = word_usize(args, index * 32)?;
+    let length = word_usize(args, offset)?;
+    let start = offset + 32;
+    let end = start
+        .checked_add(length)
+        .filter(|end| *end <= args.len())
+        .ok_or_else(|| {
+            format!(
+                "abi: cannot marshal into go type: length insufficient {} require {}",
+                args.len(),
+                start.saturating_add(length)
+            )
+        })?;
+    Ok(String::from_utf8_lossy(&args[start..end]).into_owned())
+}
+
+fn word_usize(args: &[u8], at: usize) -> Result<usize, String> {
+    let word = at
+        .checked_add(32)
+        .and_then(|end| args.get(at..end))
+        .ok_or_else(|| {
+            format!(
+                "abi: cannot marshal in to go type: length insufficient {} require {}",
+                args.len(),
+                at.saturating_add(32)
+            )
+        })?;
+    let value = U256::from_be_slice(word);
+    usize::try_from(value)
+        .ok()
+        .filter(|v| *v <= i64::MAX as usize)
+        .ok_or_else(|| "abi: offset larger than int64".into())
+}
+
+/// An ABI value to encode.
+pub enum Token<'a> {
+    Uint(U256),
+    String(&'a str),
+    Tuple(Vec<Token<'a>>),
+}
+
+impl Token<'_> {
+    fn dynamic(&self) -> bool {
+        match self {
+            Token::Uint(_) => false,
+            Token::String(_) => true,
+            Token::Tuple(items) => items.iter().any(Token::dynamic),
+        }
+    }
+}
+
+/// `tokens` encoded as a function's return values.
+pub fn encode(tokens: &[Token<'_>]) -> Vec<u8> {
+    let mut head = Vec::with_capacity(tokens.len() * 32);
+    let mut tail = Vec::new();
+    for token in tokens {
+        if token.dynamic() {
+            head.extend_from_slice(&U256::from(tokens.len() * 32 + tail.len()).to_be_bytes::<32>());
+            encode_value(token, &mut tail);
+        } else {
+            encode_value(token, &mut head);
+        }
+    }
+    head.extend_from_slice(&tail);
+    head
+}
+
+fn encode_value(token: &Token<'_>, out: &mut Vec<u8>) {
+    match token {
+        Token::Uint(value) => out.extend_from_slice(&value.to_be_bytes::<32>()),
+        Token::String(value) => {
+            out.extend_from_slice(&U256::from(value.len()).to_be_bytes::<32>());
+            out.extend_from_slice(value.as_bytes());
+            out.resize(out.len() + (32 - value.len() % 32) % 32, 0);
+        }
+        Token::Tuple(items) => out.extend_from_slice(&encode(items)),
+    }
+}
+
+/// The revert data of Solidity's `Error(string)`.
+pub fn revert(reason: &str) -> Vec<u8> {
+    let mut out = selector("Error(string)").to_vec();
+    out.extend_from_slice(&encode(&[Token::String(reason)]));
+    out
+}

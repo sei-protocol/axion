@@ -32,7 +32,7 @@ pub const CALL_GAS_CAP: u64 = 10_000_000;
 /// The most `eth_call` and `eth_estimateGas` requests that run at once.
 pub const MAX_SIMULATIONS: usize = 4;
 /// How many times a simulation runs off the chain lock before it holds it.
-const UNLOCKED_RUNS: usize = 2;
+const UNLOCKED_RUNS: usize = 1;
 /// The most blocks one `eth_getLogs` call scans.
 pub const MAX_LOG_BLOCKS: u64 = 10_000;
 /// The most logs one `eth_getLogs` call returns.
@@ -760,6 +760,13 @@ fn estimate_gas<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Result<u64, ErrorObje
             high = mid;
         } else {
             low = mid;
+        }
+    }
+    if high == base.gas_limit {
+        // No probe succeeded, and each may have run on a later head than `full`.
+        let last = call(rpc, &base, &balances).map_err(failed)?;
+        if !last.is_success() {
+            return Err(reverted(&last));
         }
     }
     Ok(high)

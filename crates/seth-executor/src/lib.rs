@@ -210,12 +210,12 @@ impl FlatState {
             writes
                 .par_iter()
                 .map(|write| flat::part(store, write))
-                .collect()
+                .collect::<Result<Vec<_>, _>>()?
         } else {
             writes
                 .iter()
                 .map(|write| flat::part(store, write))
-                .collect::<Vec<_>>()
+                .collect::<Result<Vec<_>, _>>()?
         };
         parts.par_sort_by(|left, right| left.key().cmp(right.key()));
         let updates = flat::group(parts);

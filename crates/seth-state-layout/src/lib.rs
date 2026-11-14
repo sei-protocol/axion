@@ -305,8 +305,8 @@ pub mod flat {
     }
 
     /// Places one logical write of `store` at its physical key. A deleted
-    /// account field becomes a zero field.
-    pub fn part<'a>(store: &str, write: &'a Write) -> Part<'a> {
+    /// account field becomes a zero field. A storage value must be 32 bytes.
+    pub fn part<'a>(store: &str, write: &'a Write) -> Result<Part<'a>, String> {
         let kind = if store == "evm" {
             kind(&write.key)
         } else {
@@ -319,18 +319,26 @@ pub mod flat {
             Kind::Balance => (FIELD_BALANCE, 32),
             _ => {
                 let value = write.value.as_deref();
+                if let (Kind::Storage, Some(value)) = (kind, value) {
+                    if value.len() != 32 {
+                        return Err(format!(
+                            "storage value is not 32 bytes: {} bytes",
+                            value.len()
+                        ));
+                    }
+                }
                 let piece = Piece::Other {
                     kind,
                     database,
                     value,
                 };
-                return Part { key, piece };
+                return Ok(Part { key, piece });
             }
         };
         let addr = write.key[1..].try_into().expect("21-byte key");
         let value = write.value.as_deref().unwrap_or(&ZERO[..len]);
         let piece = Piece::Field { addr, field, value };
-        Part { key, piece }
+        Ok(Part { key, piece })
     }
 
     /// The writes of one block to a single physical key: every field written
@@ -440,9 +448,7 @@ pub mod flat {
                         (Kind::Code, Some(code)) => code_value(height, code),
                         (Kind::Storage, Some(value)) if *value == ZERO => None,
                         (Kind::Storage, Some(value)) => {
-                            let slot: &[u8; 32] = value.try_into().map_err(|_| {
-                                format!("storage value is not 32 bytes: {} bytes", value.len())
-                            })?;
+                            let slot: &[u8; 32] = value.try_into().expect("checked by part");
                             Some(storage_value(height, slot).expect("nonzero"))
                         }
                         (_, Some(value)) => Some(misc_value(height, value)),
@@ -477,7 +483,7 @@ pub mod flat {
         let mut parts = writes
             .iter()
             .map(|write| part(store, write))
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, _>>()?;
         parts.sort_by(|left, right| left.key.cmp(&right.key));
         let changes = group(parts)
             .into_iter()
@@ -735,8 +741,6 @@ mod tests {
             assert!(
                 apply_block(&mut entries, "evm", 1, &[write(&nonce_key(&ADDR), &[1])]).is_err()
             );
-            let mut bad_slot = vec![0; 53];
-            bad_slot[0] = 0x03;
             assert!(apply_block(
                 &mut entries,
                 "evm",
@@ -744,7 +748,16 @@ mod tests {
                 &[write(&storage_key(&ADDR, &SLOT), &[1, 2, 3])]
             )
             .is_err());
-            let _ = bad_slot;
+            assert!(apply_block(
+                &mut entries,
+                "evm",
+                1,
+                &[
+                    write(&storage_key(&ADDR, &SLOT), &[1, 2, 3]),
+                    write(&storage_key(&ADDR, &SLOT), &[1; 32])
+                ]
+            )
+            .is_err());
             assert!(apply_block(
                 &mut entries,
                 "evm",

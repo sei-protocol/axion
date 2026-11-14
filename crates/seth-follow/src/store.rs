@@ -72,15 +72,15 @@ impl Store {
     }
 
     /// Writes the rows `state` changed, replaces the tip and the unchecked
-    /// roads, drops the history of roads below `history_from`, and moves
-    /// `state` onto what it saved.
-    pub fn save<'a>(
+    /// roads, and drops the history of roads below `history_from`. Returns
+    /// the saved rows, to rebase `state` onto.
+    pub fn write<'a>(
         &self,
         (next, checked, tip): (u64, u64, &Tip),
         unchecked: impl Iterator<Item = (&'a u64, &'a Computed)>,
-        state: &mut FlatState,
+        state: &FlatState,
         history_from: u64,
-    ) -> Result<()> {
+    ) -> Result<Arc<dyn Rows>> {
         let txn = self.0.begin_write()?;
         prune(&txn, history_from)?;
         {
@@ -111,8 +111,7 @@ impl Store {
             put_tip(&mut meta, (next, checked, tip), state.lattice())?;
         }
         txn.commit()?;
-        state.rebase(snapshot(&self.0.begin_read()?)?);
-        Ok(())
+        snapshot(&self.0.begin_read()?)
     }
 
     /// Writes `rows` into an empty store, in a transaction per batch. The

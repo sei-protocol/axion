@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use alloy_primitives::{b256, keccak256, Address, Bytes, TxKind, B256, U256};
@@ -87,6 +87,11 @@ pub trait Chain: Send + Sync + 'static {
     /// Takes a raw transaction for inclusion and returns its hash.
     fn submit(&mut self, raw: Vec<u8>) -> Result<[u8; 32], String>;
 
+    /// Why the chain refuses every transaction, if it does.
+    fn refusal(&self) -> Option<&'static str> {
+        None
+    }
+
     /// The sender's next nonce, counting transactions not yet in a block.
     fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
         self.state().nonce(sender)
@@ -110,7 +115,7 @@ pub trait Chain: Send + Sync + 'static {
 
 /// A chain shared between whatever extends it and the RPC.
 pub struct Rpc<C> {
-    chain: Mutex<C>,
+    chain: RwLock<C>,
     heads: broadcast::Sender<Value>,
     forward: Option<HttpClient>,
     simulations: Arc<Semaphore>,
@@ -133,15 +138,21 @@ impl<C: Chain> Rpc<C> {
 
     fn with(chain: C, forward: Option<HttpClient>) -> Arc<Self> {
         Arc::new(Self {
-            chain: Mutex::new(chain),
+            chain: RwLock::new(chain),
             heads: broadcast::channel(64).0,
             forward,
             simulations: Arc::new(Semaphore::new(MAX_SIMULATIONS)),
         })
     }
 
-    pub fn chain(&self) -> MutexGuard<'_, C> {
-        self.chain.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Shares the chain with other readers.
+    pub fn chain(&self) -> RwLockReadGuard<'_, C> {
+        self.chain.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the chain from every reader, to extend it.
+    pub fn chain_mut(&self) -> RwLockWriteGuard<'_, C> {
+        self.chain.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Announces the head block to `newHeads` subscribers.
@@ -404,8 +415,9 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
     ];
     for (name, method) in methods {
         module
-            .register_method(name, move |params: Params, rpc, _| {
-                method(&*rpc.chain(), &args(&params))
+            .register_async_method(name, move |params: Params, rpc, _| {
+                let args = args(&params);
+                read(rpc, move |chain| method(chain, &args))
             })
             .expect("method names are unique");
     }
@@ -435,14 +447,17 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
             let pending = args.get(1).and_then(Value::as_str) == Some("pending");
             match &rpc.forward {
                 Some(client) if pending => relay(client, "eth_getTransactionCount", args).await,
-                _ => transaction_count(&*rpc.chain(), &args),
+                _ => read(rpc, move |chain| transaction_count(chain, &args)).await,
             }
         })
         .expect("method names are unique");
     module
         .register_async_method("eth_getTransactionByHash", |params, rpc, _| async move {
             let args = args(&params);
-            let local = transaction_by_hash(&*rpc.chain(), &args)?;
+            let local = {
+                let args = args.clone();
+                read(rpc.clone(), move |chain| transaction_by_hash(chain, &args)).await?
+            };
             match &rpc.forward {
                 Some(client) if local.is_null() => {
                     relay(client, "eth_getTransactionByHash", args).await
@@ -456,11 +471,15 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
             let raw = bytes(arg(&args(&params), 0)?)?;
             match &rpc.forward {
                 Some(client) => forward(client, &raw).await,
-                None => rpc
-                    .chain()
-                    .submit(raw)
-                    .map(|hash| data(&hash))
-                    .map_err(failed),
+                None => {
+                    if let Some(refusal) = rpc.chain().refusal() {
+                        return Err(failed(refusal));
+                    }
+                    rpc.chain_mut()
+                        .submit(raw)
+                        .map(|hash| data(&hash))
+                        .map_err(failed)
+                }
             }
         })
         .expect("method names are unique");
@@ -490,6 +509,20 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
         )
         .expect("method names are unique");
     module
+}
+
+/// Runs `method` on the chain, on a blocking thread if the chain is being
+/// extended, so waiting for it holds up no other request.
+async fn read<C: Chain>(
+    rpc: Arc<Rpc<C>>,
+    method: impl FnOnce(&C) -> RpcResult + Send + 'static,
+) -> RpcResult {
+    if let Ok(chain) = rpc.chain.try_read() {
+        return method(&chain);
+    }
+    tokio::task::spawn_blocking(move || method(&rpc.chain()))
+        .await
+        .map_err(|e| failed(e.to_string()))?
 }
 
 /// A follower that forwards transactions asks where it sent them for the

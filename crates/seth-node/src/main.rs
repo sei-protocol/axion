@@ -86,7 +86,7 @@ fn main() -> ExitCode {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
-        let produced = rpc.chain().produce(now);
+        let produced = rpc.chain_mut().produce(now);
         if produced.is_ok() {
             rpc.announce();
         }

@@ -5,7 +5,7 @@ use alloy_primitives::{hex, keccak256, U256};
 use seth_engine::Engine;
 use seth_engine::{Natives, NoNatives};
 use seth_executor::{
-    plan_block, AccountInfo, BlockError, BlockOutput, ChainSpec, FlatState, SpecId,
+    plan_block, AccountInfo, BlockError, BlockOutput, ChainSpec, FlatState, Planned, SpecId,
 };
 use seth_gov::Governance;
 use seth_state_layout::flat::{physical_key, Write};
@@ -107,6 +107,29 @@ pub fn execute(
     tip: &Tip,
     block: Block,
 ) -> Result<Executed, ExecuteError> {
+    let plan = plan(engine, state, network, tip, block)?;
+    commit(state, network, tip, plan)
+}
+
+/// A block executed against a state, with the rows it reads, not yet applied.
+#[derive(Debug)]
+pub struct Plan {
+    height: u64,
+    hash: Hash,
+    planned: Planned,
+    legacy: Hash,
+    cursor: Write,
+    prior: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+}
+
+/// Executes `block` on `state` without changing it, for [`commit`] to apply.
+pub fn plan(
+    engine: &dyn Engine,
+    state: &FlatState,
+    network: &Network,
+    tip: &Tip,
+    block: Block,
+) -> Result<Plan, ExecuteError> {
     let ordered = OrderedBlock {
         context: BlockContext {
             number: block.height,
@@ -156,8 +179,33 @@ pub fn execute(
             (key, old)
         })
         .collect::<Vec<_>>();
+    Ok(Plan {
+        height: block.height,
+        hash: block.hash,
+        planned,
+        legacy,
+        cursor,
+        prior,
+    })
+}
+
+/// Applies a [`plan`] made on `state` and `tip`, and hashes the result.
+pub fn commit(
+    state: &mut FlatState,
+    network: &Network,
+    tip: &Tip,
+    plan: Plan,
+) -> Result<Executed, ExecuteError> {
+    let Plan {
+        height,
+        hash,
+        planned,
+        legacy,
+        cursor,
+        prior,
+    } = plan;
     state
-        .apply(block.height, &planned.writes)
+        .apply(height, &planned.writes)
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
     let output = BlockOutput {
         receipts: planned.receipts,
@@ -166,7 +214,7 @@ pub fn execute(
         writes: planned.writes,
     };
     state
-        .apply_store(CURSOR_STORE, block.height, &[cursor])
+        .apply_store(CURSOR_STORE, height, &[cursor])
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
 
     let bud_hash = budlets_hash(state, &prior).map_err(ExecuteError::Apply)?;
@@ -188,8 +236,8 @@ pub fn execute(
     let state_hash = state.checksum();
     let app_hash = AppHashData {
         chain_id: network.app_chain_id,
-        height: block.height,
-        block_hash: block.hash,
+        height,
+        block_hash: hash,
         state_hash,
         bud_hash,
         receipt_hash,
@@ -204,7 +252,7 @@ pub fn execute(
         tip: Tip {
             app_hash,
             legacy_hash: legacy,
-            block_hash: block.hash,
+            block_hash: hash,
         },
     })
 }

@@ -55,6 +55,7 @@ fn word_usize(args: &[u8], at: usize) -> Result<usize, String> {
 pub enum Token<'a> {
     Uint(U256),
     String(&'a str),
+    Bytes(&'a [u8]),
     Tuple(Vec<Token<'a>>),
 }
 
@@ -62,7 +63,7 @@ impl Token<'_> {
     fn dynamic(&self) -> bool {
         match self {
             Token::Uint(_) => false,
-            Token::String(_) => true,
+            Token::String(_) | Token::Bytes(_) => true,
             Token::Tuple(items) => items.iter().any(Token::dynamic),
         }
     }
@@ -96,13 +97,16 @@ pub fn encode(tokens: &[Token<'_>]) -> Vec<u8> {
 fn encode_value(token: &Token<'_>, out: &mut Vec<u8>) {
     match token {
         Token::Uint(value) => out.extend_from_slice(&value.to_be_bytes::<32>()),
-        Token::String(value) => {
-            out.extend_from_slice(&U256::from(value.len()).to_be_bytes::<32>());
-            out.extend_from_slice(value.as_bytes());
-            out.resize(out.len() + (32 - value.len() % 32) % 32, 0);
-        }
+        Token::String(value) => encode_bytes(value.as_bytes(), out),
+        Token::Bytes(value) => encode_bytes(value, out),
         Token::Tuple(items) => out.extend_from_slice(&encode(items)),
     }
+}
+
+fn encode_bytes(value: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&U256::from(value.len()).to_be_bytes::<32>());
+    out.extend_from_slice(value);
+    out.resize(out.len() + (32 - value.len() % 32) % 32, 0);
 }
 
 /// The revert data of Solidity's `Error(string)`.

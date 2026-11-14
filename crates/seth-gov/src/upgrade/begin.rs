@@ -25,7 +25,9 @@ impl std::fmt::Display for Halt {
             Halt::Needed { plan, .. } => write!(
                 f,
                 "UPGRADE \"{}\" NEEDED at height: {}: {}",
-                plan.name, plan.height, plan.info
+                plan.name,
+                plan.height,
+                String::from_utf8_lossy(&plan.info)
             ),
             Halt::UpdatedBeforeTrigger(name) => write!(
                 f,
@@ -108,7 +110,9 @@ fn apply_due(
         write_plan_cleared(state).map_err(Halt::Failed)?;
         failures.push(format!(
             "UPGRADE \"{}\" SKIPPED at {}: {}",
-            plan.name, plan.height, plan.info
+            plan.name,
+            plan.height,
+            String::from_utf8_lossy(&plan.info)
         ));
         return Ok(failures);
     }

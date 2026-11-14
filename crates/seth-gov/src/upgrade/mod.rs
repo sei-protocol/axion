@@ -99,7 +99,7 @@ pub fn run(call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome 
                 let tuple = Token::Tuple(vec![
                     Token::String(&plan.name),
                     Token::Uint(U256::from(plan.height)),
-                    Token::String(&plan.info),
+                    Token::Bytes(&plan.info),
                 ]);
                 NativeOutcome::Return(abi::encode(&[tuple]).into())
             }

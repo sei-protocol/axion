@@ -126,10 +126,15 @@ impl Store<'_> {
     }
 
     pub fn string(&mut self, slot: U256) -> Result<String, InvalidString> {
+        Ok(String::from_utf8_lossy(&self.bytes(slot)?).into_owned())
+    }
+
+    /// A Solidity `string` or `bytes`, which share one layout.
+    pub fn bytes(&mut self, slot: U256) -> Result<Vec<u8>, InvalidString> {
         let head = self.word(slot);
         let (length, inline) = string_length(&head)?;
         if inline {
-            return Ok(String::from_utf8_lossy(&head[..length]).into_owned());
+            return Ok(head[..length].to_vec());
         }
         let data = array_data(slot);
         let mut out = Vec::with_capacity(length);
@@ -139,10 +144,14 @@ impl Store<'_> {
             out.extend_from_slice(&chunk[..32.min(length - out.len())]);
             i += 1;
         }
-        Ok(String::from_utf8_lossy(&out).into_owned())
+        Ok(out)
     }
 
     pub fn set_string(&mut self, slot: U256, value: &str) -> Result<(), InvalidString> {
+        self.set_bytes(slot, value.as_bytes())
+    }
+
+    pub fn set_bytes(&mut self, slot: U256, value: &[u8]) -> Result<(), InvalidString> {
         if value.len() > MAX_STRING_LENGTH {
             return Err(InvalidString(format!(
                 "{} bytes, max {MAX_STRING_LENGTH}",
@@ -154,11 +163,11 @@ impl Store<'_> {
         let mut new_chunks = 0;
         let data = array_data(slot);
         if value.len() <= 31 {
-            head[..value.len()].copy_from_slice(value.as_bytes());
+            head[..value.len()].copy_from_slice(value);
             head[31] = (value.len() * 2) as u8;
         } else {
             head = U256::from(value.len() * 2 + 1).to_be_bytes();
-            for chunk in value.as_bytes().chunks(32) {
+            for chunk in value.chunks(32) {
                 let mut word = [0u8; 32];
                 word[..chunk.len()].copy_from_slice(chunk);
                 self.set_word(offset(data, new_chunks), word);

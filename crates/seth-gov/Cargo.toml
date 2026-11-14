@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 alloy-primitives.workspace = true
 seth-engine = { path = "../seth-engine" }
+serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

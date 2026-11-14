@@ -1,7 +1,10 @@
 //! The scheduled upgrade plan and the record of applied upgrades, laid out as
 //! sei-chain's `precompiles/upgrade` stores them.
 
+use std::fmt;
+
 use alloy_primitives::{Address, U256};
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 use seth_engine::NativeState;
 
 use crate::solstorage::{map_string, offset, slot, Store};
@@ -23,7 +26,7 @@ const PLAN_INFO: u64 = 2;
 pub struct Plan {
     pub name: String,
     pub height: u64,
-    pub info: String,
+    pub info: Vec<u8>,
 }
 
 fn store(state: &mut dyn NativeState) -> Store<'_> {
@@ -79,13 +82,56 @@ impl Plan {
     /// Whether `info` is JSON naming a minor upgrade, which a binary may
     /// carry before its height.
     pub fn is_minor_release(&self) -> bool {
-        let Ok(serde_json::Value::Object(info)) = serde_json::from_str(&self.info) else {
-            return false;
-        };
-        info.iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case("upgradeType"))
-            .and_then(|(_, kind)| kind.as_str())
-            .is_some_and(|kind| kind.eq_ignore_ascii_case("minor"))
+        serde_json::from_str::<UpgradeType>(&String::from_utf8_lossy(&self.info))
+            .is_ok_and(|kind| kind.0.eq_ignore_ascii_case(b"minor"))
+    }
+}
+
+/// The `upgradeType` Go's `json.Unmarshal` reads from a JSON object into a
+/// struct field: the last key matching it in any case wins, a `null` keeps the
+/// value before it, and any other non-string value is an error.
+struct UpgradeType(Vec<u8>);
+
+/// A JSON string's bytes, with lone surrogate escapes kept rather than refused.
+struct RawString(Vec<u8>);
+
+impl<'de> Deserialize<'de> for RawString {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = RawString;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<RawString, E> {
+                Ok(RawString(v.to_vec()))
+            }
+        }
+        d.deserialize_bytes(V)
+    }
+}
+
+impl<'de> Deserialize<'de> for UpgradeType {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = UpgradeType;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<UpgradeType, A::Error> {
+                let mut kind = Vec::new();
+                while let Some(RawString(key)) = map.next_key()? {
+                    if !key.eq_ignore_ascii_case(b"upgradeType") {
+                        map.next_value::<IgnoredAny>()?;
+                    } else if let Some(RawString(value)) = map.next_value()? {
+                        kind = value;
+                    }
+                }
+                Ok(UpgradeType(kind))
+            }
+        }
+        d.deserialize_map(V)
     }
 }
 
@@ -138,9 +184,9 @@ pub fn current_plan(state: &mut dyn NativeState) -> Result<Option<Plan>, String>
     Ok(Some(plan))
 }
 
-pub(crate) fn plan_info(state: &mut dyn NativeState) -> Result<String, String> {
+pub(crate) fn plan_info(state: &mut dyn NativeState) -> Result<Vec<u8>, String> {
     store(state)
-        .string(plan_slot(PLAN_INFO))
+        .bytes(plan_slot(PLAN_INFO))
         .map_err(|e| format!("upgrade plan info: {}", e.0))
 }
 
@@ -161,7 +207,7 @@ pub fn scheduled_plan(state: &mut dyn NativeState) -> Result<Option<Plan>, Strin
     Ok(Some(Plan {
         name,
         height,
-        info: String::new(),
+        info: Vec::new(),
     }))
 }
 
@@ -229,13 +275,17 @@ pub(crate) fn mark_applied(
 fn write_plan(s: &mut Store<'_>, plan: &Plan) -> Result<(), String> {
     set_string(s, plan_slot(PLAN_NAME), &plan.name)?;
     s.set_u64(plan_slot(PLAN_HEIGHT), 0, plan.height);
-    set_string(s, plan_slot(PLAN_INFO), &plan.info)
+    set_bytes(s, plan_slot(PLAN_INFO), &plan.info)
+}
+
+fn set_string(s: &mut Store<'_>, at: U256, value: &str) -> Result<(), String> {
+    set_bytes(s, at, value.as_bytes())
 }
 
 /// Writes `value`, first clearing a head word that holds no valid string.
-fn set_string(s: &mut Store<'_>, at: U256, value: &str) -> Result<(), String> {
+fn set_bytes(s: &mut Store<'_>, at: U256, value: &[u8]) -> Result<(), String> {
     if s.string_chunks(at).is_err() {
         s.set_word(at, [0; 32]);
     }
-    s.set_string(at, value).map_err(|e| e.0)
+    s.set_bytes(at, value).map_err(|e| e.0)
 }

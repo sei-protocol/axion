@@ -144,3 +144,55 @@ fn halts_a_binary_without_the_last_applied_handler() {
         Ok(vec![])
     );
 }
+
+/// Cases from sei-chain's `TestIsMinorRelease`, plus duplicate and unusual
+/// `upgradeType` keys as Go's `json.Unmarshal` reads them.
+#[test]
+fn reads_minor_releases_as_go_does() {
+    for (info, minor) in [
+        (&b""[..], false),
+        (br#"{"upgradeType":"minor"}"#, true),
+        (br#"{"upgradeType":"MINOR"}"#, true),
+        (br#"{"upgradeType":"major"}"#, false),
+        (br#"{"binaries":{}}"#, false),
+        (b"not json", false),
+        (br#"{"upgradeType":"minor""#, false),
+        (br#"{"upgradeType":"minor","x":1}"#, true),
+        (br#"{"upgradeType":"minor"} x"#, false),
+        (br#"{"UpgradeType":"major","upgradeType":"minor"}"#, true),
+        (br#"{"upgradeType":"minor","UPGRADETYPE":"major"}"#, false),
+        (br#"{"upgradeType":"minor","upgradeType":null}"#, true),
+        (br#"{"upgradeType":"minor","upgradeType":1}"#, false),
+        (br#"{"upgradeType":["minor"]}"#, false),
+        (br#"{"upgradeType":"\ud800","upgradeType":"minor"}"#, true),
+        (br#"{"x":"\ud800","upgradeType":"minor"}"#, true),
+        (b"{\"x\":\"\xff\",\"upgradeType\":\"minor\"}", true),
+        (b"\xff{\"upgradeType\":\"minor\"}", false),
+        (b"{\"upgradeType\":\"minor\xff\"}", false),
+        (br#"["minor"]"#, false),
+        (b"null", false),
+    ] {
+        let plan = Plan {
+            info: info.to_vec(),
+            ..Plan::default()
+        };
+        assert_eq!(
+            plan.is_minor_release(),
+            minor,
+            "{}",
+            String::from_utf8_lossy(info)
+        );
+    }
+}
+
+#[test]
+fn keeps_plan_info_bytes() {
+    let mut state = MemState::default();
+    let plan = Plan {
+        name: "v7.0".into(),
+        height: 10,
+        info: vec![0xff; upgrade::MAX_INFO_LENGTH],
+    };
+    upgrade::schedule(&mut state, 1, &plan).unwrap();
+    assert_eq!(upgrade::current_plan(&mut state).unwrap(), Some(plan));
+}

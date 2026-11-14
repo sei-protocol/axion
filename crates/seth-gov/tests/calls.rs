@@ -64,7 +64,7 @@ fn call(pre: &Pre, input: Vec<u8>, value: u64) -> ExecutionResult {
         .chain_id(Some(713_715))
         .build()
         .unwrap();
-    let governance = Governance::new(Upgrades::default());
+    let governance = Governance::new(Default::default(), Default::default(), Upgrades::default());
     seth_engine::call(&env(), pre, &governance, tx).unwrap()
 }
 

@@ -30,6 +30,7 @@ use seth_p2p::mux::Mux;
 use seth_p2p::verify::{verify_app_qc, Committee, Epoch, Member};
 use seth_rpc::{Head, Rpc};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -488,7 +489,7 @@ fn fail_read<T>(e: impl std::fmt::Display) -> Option<T> {
 #[tokio::main]
 async fn main() -> ExitCode {
     match run().await {
-        Ok(never) => match never {},
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE
@@ -496,7 +497,8 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> std::result::Result<std::convert::Infallible, String> {
+/// Follows the network until it halts or the process is told to stop.
+async fn run() -> std::result::Result<(), String> {
     let mut args = env::args().skip(1);
     let config = args.next().ok_or(USAGE)?;
     let (mut peer, mut first_road, mut gas_limit, mut data, mut metrics, mut sequential) =
@@ -632,17 +634,30 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         }
         None => None,
     };
-    for peer in peers.iter().cycle() {
-        match follow(&rpc, peer, &peers, &seed).await {
-            Halt::Fatal(why) => return Err(why),
-            Halt::Peer(e) => {
-                METRICS.peer_switches.fetch_add(1, Relaxed);
-                eprintln!("{}: {e}; trying the next validator", peer.address)
+    let mut terminate = signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM: {e}"))?;
+    let following = async {
+        for peer in peers.iter().cycle() {
+            match follow(&rpc, peer, &peers, &seed).await {
+                Halt::Fatal(why) => return Err(why),
+                Halt::Peer(e) => {
+                    METRICS.peer_switches.fetch_add(1, Relaxed);
+                    eprintln!("{}: {e}; trying the next validator", peer.address)
+                }
             }
+            tokio::time::sleep(RECONNECT).await;
         }
-        tokio::time::sleep(RECONNECT).await;
+        unreachable!("peers is not empty")
+    };
+    // Stopping between roads, once a running save is done, closes the
+    // databases cleanly, so the next start need not check them.
+    tokio::select! {
+        halted = following => return halted,
+        _ = terminate.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
     }
-    unreachable!("peers is not empty")
+    println!("stopping at road {}", rpc.chain().next);
+    let saved = rpc.chain_mut().finish_save(true);
+    saved.map_err(|h| format!("{h:?}"))
 }
 
 /// The genesis committee, first road, EVM chain ID and gas limit a state

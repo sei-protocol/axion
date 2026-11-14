@@ -17,7 +17,7 @@ seth-lthash = { path = "../seth-lthash" }
 seth-p2p = { path = "../seth-p2p" }
 seth-rpc = { path = "../seth-rpc" }
 seth-state-layout = { path = "../seth-state-layout" }
-tokio = { version = "=1.52.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "=1.52.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [lints]
 workspace = true

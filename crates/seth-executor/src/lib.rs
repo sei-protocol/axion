@@ -205,43 +205,43 @@ impl FlatState {
         height: u64,
         writes: &[flat::Write],
     ) -> Result<(), String> {
-        let mut keys = writes
-            .iter()
-            .map(|write| flat::physical_key(store, &write.key).1)
-            .collect::<Vec<_>>();
-        keys.par_sort_unstable();
-        keys.dedup();
-        let with_old = |key: Vec<u8>| {
+        let parallel = writes.len() >= PARALLEL_WRITES;
+        let mut parts = if parallel {
+            writes
+                .par_iter()
+                .map(|write| flat::part(store, write))
+                .collect()
+        } else {
+            writes
+                .iter()
+                .map(|write| flat::part(store, write))
+                .collect::<Vec<_>>()
+        };
+        parts.par_sort_by(|left, right| left.key().cmp(right.key()));
+        let updates = flat::group(parts);
+        let with_old = |update: &flat::Update| {
+            let key = update.key().to_vec();
             let old = self.row(&key).map(Cow::into_owned);
             (key, old)
         };
-        let before = if keys.len() < PARALLEL_WRITES {
-            keys.into_iter().map(with_old).collect::<Vec<_>>()
+        let before = if parallel {
+            updates.par_iter().map(with_old).collect()
         } else {
-            keys.into_par_iter().map(with_old).collect()
+            updates.iter().map(with_old).collect::<Vec<_>>()
         };
-        let held = before
-            .iter()
-            .map(|(key, _)| self.entries.contains_key(key))
-            .collect::<Vec<_>>();
-        if self.base.is_some() {
-            for (key, old) in &before {
-                if let Some(row) = old {
-                    self.entries
-                        .entry(key.clone())
-                        .or_insert_with(|| row.clone());
-                }
-            }
-        }
-        if let Err(err) = flat::apply_block(&mut self.entries, store, height, writes) {
-            for ((key, old), held) in before.into_iter().zip(held) {
-                match old.filter(|_| held) {
-                    Some(entry) => self.entries.insert(key, entry),
-                    None => self.entries.remove(&key),
-                };
-            }
-            return Err(err);
-        }
+        let change = |(update, (_, old)): (flat::Update, &(Vec<u8>, Option<Row>))| {
+            update.into_change(height, old.as_ref().map(|(_, value)| value.as_slice()))
+        };
+        let changes = if parallel {
+            updates.into_par_iter().zip(&before).map(change).collect()
+        } else {
+            updates
+                .into_iter()
+                .zip(&before)
+                .map(change)
+                .collect::<Result<Vec<_>, _>>()
+        };
+        flat::apply_changes(&mut self.entries, changes?);
         let entries = &self.entries;
         let add_delta = |mut delta: LtHash, (key, old): &(Vec<u8>, Option<Row>)| {
             let old = old.as_ref().map(|(_, value)| value.as_slice());

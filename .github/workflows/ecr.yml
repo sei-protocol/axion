@@ -46,32 +46,33 @@ jobs:
       - name: Login to Amazon ECR
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2
+      - name: Compute the tag
+        # main-<UTC committer timestamp>-<sha7>, which Flux image policies can
+        # order numerically, or sha-<sha7> for a dispatched ref.
+        id: tag
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse --short=7 HEAD)
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            ts=$(TZ=UTC0 git show -s --format=%cd --date=format-local:%Y%m%d%H%M%S HEAD)
+            echo "tag=main-${ts}-${sha}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=sha-${sha}" >> "$GITHUB_OUTPUT"
+          fi
       - name: Set up Docker Buildx
         # See: https://github.com/docker/setup-buildx-action/releases/tag/v4.1.0
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5
       - name: Build and push seth-follow
-        # Pushed by digest only; the publisher job tags both platforms as one image.
-        id: build
+        # Tagged <arch>-<tag> so the untagged-image expiry never removes it from
+        # under the multi-platform <tag>.
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: '.'
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: type=gha,scope=${{ matrix.arch }},mode=max
           platforms: linux/${{ matrix.arch }}
-          outputs: type=image,name=${{ steps.login-ecr.outputs.registry }}/sei/seth,push-by-digest=true,name-canonical=true,push=true
-      - name: Save the digest
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          mkdir -p digests
-          echo "$DIGEST" > "digests/$ARCH"
-      - name: Upload the digest
-        uses: actions/upload-artifact@v4
-        with:
-          name: digest-${{ matrix.arch }}
-          path: digests/${{ matrix.arch }}
-          retention-days: 1
+          push: true
+          tags: ${{ steps.login-ecr.outputs.registry }}/sei/seth:${{ matrix.arch }}-${{ steps.tag.outputs.tag }}
 
   publisher:
     name: Publish Container
@@ -109,12 +110,6 @@ jobs:
           else
             echo "tag=sha-${sha}" >> "$GITHUB_OUTPUT"
           fi
-      - name: Download the digests
-        uses: actions/download-artifact@v4
-        with:
-          pattern: digest-*
-          path: digests
-          merge-multiple: true
       - name: Set up Docker Buildx
         # See: https://github.com/docker/setup-buildx-action/releases/tag/v4.1.0
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5
@@ -124,6 +119,5 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
-          docker buildx imagetools create -t "$REPO:$TAG" \
-            "$REPO@$(cat digests/amd64)" "$REPO@$(cat digests/arm64)"
+          docker buildx imagetools create -t "$REPO:$TAG" "$REPO:amd64-$TAG" "$REPO:arm64-$TAG"
           docker buildx imagetools inspect "$REPO:$TAG"

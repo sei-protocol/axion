@@ -12,13 +12,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use std::{env, fs, process::ExitCode};
+use std::{env, fs, process::ExitCode, thread};
 
 use alloy_primitives::Address;
 use serde_json::Value;
 use seth_blockstm::BlockStm;
 use seth_engine::{Engine, Natives, NoNatives, Sequential};
-use seth_executor::{AccountInfo, ChainSpec, FlatState, Receipt, Rows};
+use seth_executor::{AccountInfo, ChainSpec, FlatState, Layer, Receipt, Rows};
 use seth_giga::apphash::Hash;
 use seth_giga::block::{commit, plan, Block, ExecuteError, Network, Plan, Tip};
 use seth_giga::governance;
@@ -72,7 +72,7 @@ struct Peer {
 }
 
 /// The hashes Seth computed for one road, to explain a divergence.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Computed {
     app: Hash,
     state: Hash,
@@ -130,8 +130,9 @@ struct Chain {
     /// them, and a stream is read only while fewer than [`QUEUED_APP_QCS`]
     /// are queued.
     signed: BTreeMap<u64, Hash>,
-    store: Option<Store>,
+    store: Option<Arc<Store>>,
     saved: u64,
+    saving: Option<Saving>,
     /// Roads of history the store keeps for the RPC, or every road.
     history: Option<u64>,
 }
@@ -225,9 +226,12 @@ impl Chain {
             receipts,
         };
         if let Some(store) = &self.store {
+            let started = Instant::now();
+            let keep_from = self.history.map_or(0, |n| (index + 1).saturating_sub(n));
             store
-                .record(&road)
+                .record(&road, keep_from)
                 .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
+            Metrics::add_nanos(&METRICS.record_nanos, started.elapsed());
         }
         self.tip = executed.tip;
         self.head = Some(road);
@@ -323,51 +327,71 @@ impl Chain {
         self.store.is_some() && self.next > self.saved + SAVE_EVERY
     }
 
-    /// Saves the state to `--data`, if set, with the roads not yet checked.
-    fn save(&mut self) -> std::result::Result<(), Halt> {
-        let started = Instant::now();
-        if let Some(base) = self.write()? {
-            self.rebase(base, started.elapsed());
+    /// Starts saving the state to `--data`, if set, with the roads not yet
+    /// checked, unless a save is running. Execution goes on meanwhile.
+    fn start_save(&mut self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        if self.saving.is_some() {
+            return;
         }
+        let (store, at) = (store.clone(), (self.next, self.checked, self.tip));
+        let unchecked = self.computed.range(self.checked + 1..);
+        let unchecked = unchecked
+            .map(|(road, c)| (*road, c.clone()))
+            .collect::<Vec<_>>();
+        let lattice = self.state.lattice().clone();
+        let layer = self.state.freeze();
+        let frozen = layer.clone();
+        let done = thread::spawn(move || {
+            let (next, checked, tip) = at;
+            let unchecked = unchecked.iter().map(|(road, c)| (road, c));
+            store.write((next, checked, &tip), unchecked, frozen.changes(), &lattice)
+        });
+        self.saving = Some(Saving {
+            layer,
+            road: self.next - 1,
+            started: Instant::now(),
+            done,
+        });
+    }
+
+    /// Moves the state onto the rows a finished save wrote, first waiting
+    /// for a running one if `wait`.
+    fn finish_save(&mut self, wait: bool) -> std::result::Result<(), Halt> {
+        if !wait && !self.saving.as_ref().is_some_and(|s| s.done.is_finished()) {
+            return Ok(());
+        }
+        let Some(saving) = self.saving.take() else {
+            return Ok(());
+        };
+        let base = saving
+            .done
+            .join()
+            .map_err(|_| Halt::Fatal("saving the state panicked".into()))?
+            .map_err(|e| Halt::Fatal(format!("saving the state: {e}")))?;
+        self.state.unfreeze(&saving.layer, base);
+        Metrics::add_nanos(&METRICS.save_nanos, saving.started.elapsed());
+        METRICS.saves.fetch_add(1, Relaxed);
+        self.saved = saving.road;
         Ok(())
     }
 
-    /// Writes what [`Chain::save`] saves without changing the chain, so it
-    /// can run while the RPC reads it.
-    fn write(&self) -> std::result::Result<Option<Arc<dyn Rows>>, Halt> {
-        let Some(store) = &self.store else {
-            return Ok(None);
-        };
-        let unchecked = self.computed.range(self.checked + 1..);
-        let at = (self.next, self.checked, &self.tip);
-        let history_from = self.history.map_or(0, |n| self.next.saturating_sub(n));
-        let base = store
-            .write(at, unchecked, &self.state, history_from)
-            .map_err(|e| Halt::Fatal(format!("saving the state: {e}")))?;
-        Ok(Some(base))
-    }
-
-    /// Moves the state onto the rows [`Chain::write`] saved, which took
-    /// `written` to write.
-    fn rebase(&mut self, base: Arc<dyn Rows>, written: Duration) {
-        let started = Instant::now();
-        self.state.rebase(base);
-        Metrics::add_nanos(&METRICS.save_nanos, written + started.elapsed());
-        METRICS.saves.fetch_add(1, Relaxed);
-        self.saved = self.next - 1;
+    /// Saves the state and waits for the save.
+    fn save(&mut self) -> std::result::Result<(), Halt> {
+        self.finish_save(true)?;
+        self.start_save();
+        self.finish_save(true)
     }
 }
 
-/// Saves the chain while the RPC goes on reading it. Only the follower
-/// extends the chain, so it is still as written when it is rebased.
-fn save(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
-    let started = Instant::now();
-    let base = rpc.chain().write()?;
-    let written = started.elapsed();
-    if let Some(base) = base {
-        rpc.chain_mut().rebase(base, written);
-    }
-    Ok(())
+/// A save of the state up to `road`, writing `layer` beside execution.
+struct Saving {
+    layer: Arc<Layer>,
+    road: u64,
+    started: Instant,
+    done: thread::JoinHandle<store::Result<Arc<dyn Rows>>>,
 }
 
 /// A road executed on the chain, not yet applied to it.
@@ -555,6 +579,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         signed: BTreeMap::new(),
         store: None,
         saved: first_road - 1,
+        saving: None,
         history,
     };
     if let Some(dir) = &data {
@@ -583,7 +608,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
             (chain.computed, chain.state, chain.saved) = (computed, state, next - 1);
             chain.head = store.road(next - 1).map_err(|e| at(&e))?;
         }
-        chain.store = Some(store);
+        chain.store = Some(Arc::new(store));
     }
     let seed = seed(data.as_deref()).map_err(|e| format!("node key: {e}"))?;
     METRICS.next_road.store(chain.next, Relaxed);
@@ -809,7 +834,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 .await
                 .map_err(|_| Error::new(ErrorKind::TimedOut, "no road for a minute"))??;
             let planned = rpc.chain().plan(road)?;
-            let due = {
+            {
                 let mut chain = rpc.chain_mut();
                 chain.extend(planned)?;
                 chain.settle()?;
@@ -834,12 +859,12 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                     );
                     (logged, logged_road) = (Instant::now(), chain.next);
                 }
-                chain.save_due()
-            };
-            rpc.announce();
-            if due {
-                save(rpc)?;
+                chain.finish_save(false)?;
+                if chain.save_due() {
+                    chain.start_save();
+                }
             }
+            rpc.announce();
         }
     }
     .await;
@@ -907,6 +932,7 @@ mod tests {
             signed: BTreeMap::new(),
             store: None,
             saved: 0,
+            saving: None,
             history: None,
         }
     }
@@ -924,10 +950,10 @@ mod tests {
         // Road 12 was recorded before a restart that resumed at road 9.
         let (eight, twelve) = (road(8), road(12));
         for road in [&road(7), &eight, &twelve] {
-            store.record(road).unwrap();
+            store.record(road, 0).unwrap();
         }
         let mut chain = chain();
-        (chain.store, chain.network.gas_limit) = (Some(store), 30_000_000_000);
+        (chain.store, chain.network.gas_limit) = (Some(Arc::new(store)), 30_000_000_000);
         let (addr, _server) = seth_rpc::serve(Rpc::new(chain), ([127, 0, 0, 1], 0).into())
             .await
             .unwrap();
@@ -1112,7 +1138,7 @@ mod tests {
     fn reads_saved_rows_from_disk_and_saves_only_changed_ones() {
         let dir = env::temp_dir().join(format!("seth-follow-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir).unwrap();
+        let store = Arc::new(Store::open(&dir).unwrap());
         assert!(store.load().unwrap().is_none());
         let account = [1; 20];
         let write = |key: &[u8], value: Option<&[u8]>| Write {
@@ -1133,6 +1159,7 @@ mod tests {
         ];
         let mut want = FlatState::new();
         let mut chain = chain();
+        chain.store = Some(store.clone());
         for (height, writes) in (1..).zip(&blocks) {
             want.apply(height, writes).unwrap();
             chain.state.apply(height, writes).unwrap();
@@ -1141,16 +1168,13 @@ mod tests {
                 let key = flat::physical_key("evm", &write.key).1;
                 assert_eq!(chain.state.row(&key), want.row(&key));
             }
-            let at = (chain.next, chain.checked, &chain.tip);
-            let unchecked = chain.computed.range(chain.checked + 1..);
             let changed = chain.state.changes().count();
             assert_eq!(
                 changed,
                 [3, 2][height as usize - 1],
                 "rows changed in block {height}"
             );
-            let base = store.write(at, unchecked, &chain.state, 0).unwrap();
-            chain.state.rebase(base);
+            chain.save().unwrap();
             assert!(chain.state.entries().is_empty());
         }
         let (next, checked, tip, computed, state) = store.load().unwrap().unwrap();
@@ -1175,20 +1199,15 @@ mod tests {
     }
 
     #[test]
-    fn prunes_the_history_below_a_road_at_each_save() {
+    fn prunes_the_history_below_a_road_as_it_records() {
         let dir = env::temp_dir().join(format!("seth-follow-prune-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir).unwrap();
         // Road 4's first transaction hash is road 5's second one.
         let roads: Vec<_> = (2..=5).map(road).collect();
         for road in &roads {
-            store.record(road).unwrap();
+            store.record(road, road.number).unwrap();
         }
-        let mut chain = chain();
-        let at = (chain.next, chain.checked, &chain.tip);
-        let unchecked = chain.computed.range(chain.checked + 1..);
-        let base = store.write(at, unchecked, &chain.state, 5).unwrap();
-        chain.state.rebase(base);
         for road in &roads {
             let kept = road.number == 5;
             assert_eq!(store.road(road.number).unwrap().is_some(), kept);

@@ -63,6 +63,47 @@ impl Rows for flat::Entries {
     }
 }
 
+/// The rows a [`FlatState`] changed over its base, frozen by
+/// [`FlatState::freeze`] so they can be saved while the state goes on.
+pub struct Layer {
+    entries: flat::Entries,
+    deleted: BTreeSet<Vec<u8>>,
+    base: Option<Arc<dyn Rows>>,
+}
+
+impl Layer {
+    /// The rows that differ from the base, `None` for deleted ones.
+    pub fn changes(&self) -> impl Iterator<Item = (&[u8], Option<&Row>)> {
+        let written = self
+            .entries
+            .iter()
+            .map(|(key, row)| (key.as_slice(), Some(row)));
+        written.chain(self.deleted.iter().map(|key| (key.as_slice(), None)))
+    }
+}
+
+impl Rows for Layer {
+    fn get(&self, key: &[u8]) -> Option<Row> {
+        if let Some(row) = self.entries.get(key) {
+            return Some(row.clone());
+        }
+        if self.deleted.contains(key) {
+            return None;
+        }
+        self.base.as_ref()?.get(key)
+    }
+
+    fn prefixed(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Row)> {
+        let mut rows = self.base.as_ref().map_or_else(BTreeMap::new, |base| {
+            let kept = base.prefixed(prefix).into_iter();
+            kept.filter(|(key, _)| !self.deleted.contains(key))
+                .collect()
+        });
+        rows.extend(self.entries.prefixed(prefix));
+        rows.into_iter().collect()
+    }
+}
+
 /// FlatKV state and its incremental lattice commitment. It holds every row
 /// in memory, or, over a base of [`Rows`], only the rows changed since.
 #[derive(Clone, Default)]
@@ -127,6 +168,27 @@ impl FlatState {
         self.entries.clear();
         self.deleted.clear();
         self.base = Some(base);
+    }
+
+    /// Moves the rows changed since the base into a [`Layer`] over it, reads
+    /// through that layer from now on, and returns it to be saved.
+    pub fn freeze(&mut self) -> Arc<Layer> {
+        let layer = Arc::new(Layer {
+            entries: std::mem::take(&mut self.entries),
+            deleted: std::mem::take(&mut self.deleted),
+            base: self.base.take(),
+        });
+        self.base = Some(layer.clone());
+        layer
+    }
+
+    /// Reads from `base`, which must hold every row `layer` does, instead of
+    /// `layer`. Does nothing unless the state still reads through `layer`.
+    pub fn unfreeze(&mut self, layer: &Arc<Layer>, base: Arc<dyn Rows>) {
+        let frozen = Arc::as_ptr(layer).cast::<()>();
+        if self.base.as_ref().map(|b| Arc::as_ptr(b).cast::<()>()) == Some(frozen) {
+            self.base = Some(base);
+        }
     }
 
     /// The rows held in memory: all of them unless the state has a base.
@@ -898,6 +960,56 @@ mod tests {
     use alloy_eips::{eip2718::Encodable2718, eip7702::Authorization};
     use alloy_primitives::{address, Signature, TxKind};
     use k256::ecdsa::SigningKey;
+
+    #[test]
+    fn a_frozen_state_reads_through_its_layer_until_saved() {
+        let key = |addr: u8| flat::physical_key("evm", &balance_key(&[addr; 20])).1;
+        let write = |addr: u8, value: Option<u8>| flat::Write {
+            key: balance_key(&[addr; 20]).to_vec(),
+            value: value.map(|v| vec![v; 32]),
+        };
+        let mut state = FlatState::new();
+        state
+            .apply(1, &[write(1, Some(1)), write(2, Some(2))])
+            .unwrap();
+        let mut disk = state.entries().clone();
+        let mut state = FlatState::over(Arc::new(disk.clone()), state.lattice().clone());
+        state
+            .apply(2, &[write(1, None), write(3, Some(3))])
+            .unwrap();
+        let mut want = state.clone();
+
+        let layer = state.freeze();
+        assert!(state.entries().is_empty());
+        state
+            .apply(3, &[write(2, Some(4)), write(3, None)])
+            .unwrap();
+        want.apply(3, &[write(2, Some(4)), write(3, None)]).unwrap();
+        let check = |state: &FlatState| {
+            assert_eq!(state.checksum(), want.checksum());
+            for addr in 1..=3 {
+                assert_eq!(state.row(&key(addr)), want.row(&key(addr)), "row {addr}");
+            }
+        };
+        check(&state);
+        assert_eq!(layer.prefixed(b"evm/").len(), 2);
+
+        for (key, row) in layer.changes() {
+            match row {
+                Some(row) => disk.insert(key.to_vec(), row.clone()),
+                None => disk.remove(key),
+            };
+        }
+        let stale = Arc::new(Layer {
+            entries: Default::default(),
+            deleted: Default::default(),
+            base: None,
+        });
+        state.unfreeze(&stale, Arc::new(flat::Entries::new()));
+        check(&state);
+        state.unfreeze(&layer, Arc::new(disk));
+        check(&state);
+    }
 
     #[test]
     fn failed_apply_leaves_state_unchanged() {

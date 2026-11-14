@@ -5,6 +5,9 @@
 //! saves the state reads its rows from the last one and keeps only the
 //! changed rows in memory. An import builds a database of its own and
 //! replaces the empty one only once it is whole.
+//!
+//! The roads recorded for the RPC live in a second database, so recording
+//! one never waits for a save to finish.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -42,51 +45,66 @@ const TXS: TableDefinition<&[u8], (u64, u32)> = TableDefinition::new("txs");
 pub type Saved = (u64, u64, Tip, BTreeMap<u64, Computed>, FlatState);
 
 const FILE: &str = "state.redb";
+const HISTORY: &str = "history.redb";
 const IMPORTING: &str = "importing.redb";
+const IMPORTING_HISTORY: &str = "importing-history.redb";
 
-pub struct Store(redb::Database);
+pub struct Store {
+    state: redb::Database,
+    history: redb::Database,
+}
 
 impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
-        Ok(Self(redb::Database::create(dir.join(FILE))?))
+        let state = redb::Database::create(dir.join(FILE))?;
+        drop_old_history(&state)?;
+        let history = redb::Database::create(dir.join(HISTORY))?;
+        Ok(Self { state, history })
     }
 
     /// Builds a store for `dir` with `build`, in a file of its own, and
     /// moves it into place only if `build` succeeds. Whatever was there is
     /// replaced, so the caller checks first that it holds nothing.
     pub fn build(dir: &Path, build: impl FnOnce(&Store) -> Result<()>) -> Result<()> {
-        let path = dir.join(IMPORTING);
-        match fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
+        let (path, history) = (dir.join(IMPORTING), dir.join(IMPORTING_HISTORY));
+        for path in [&path, &history] {
+            match fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
         }
-        let built = Self(redb::Database::create(&path)?);
+        let built = Self {
+            state: redb::Database::create(&path)?,
+            history: redb::Database::create(&history)?,
+        };
         if let Err(e) = build(&built) {
             drop(built);
             let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(&history);
             return Err(e);
         }
         drop(built);
+        fs::rename(&history, dir.join(HISTORY))?;
         fs::rename(&path, dir.join(FILE))?;
         Ok(File::open(dir)?.sync_all()?)
     }
 
-    /// Writes the rows `state` changed, replaces the tip and the unchecked
-    /// roads, and drops the history of roads below `history_from`. Returns
-    /// the saved rows, to rebase `state` onto.
+    /// Writes the `changes` to the rows and replaces the tip, its lattice
+    /// hash and the unchecked roads, once every road recorded so far is on
+    /// disk. Returns the saved rows, to read the state from.
     pub fn write<'a>(
         &self,
         (next, checked, tip): (u64, u64, &Tip),
         unchecked: impl Iterator<Item = (&'a u64, &'a Computed)>,
-        state: &FlatState,
-        history_from: u64,
+        changes: impl Iterator<Item = (&'a [u8], Option<&'a Row>)>,
+        lattice: &LtHash,
     ) -> Result<Arc<dyn Rows>> {
-        let txn = self.0.begin_write()?;
-        prune(&txn, history_from)?;
+        self.history.begin_write()?.commit()?;
+        let txn = self.state.begin_write()?;
         {
             let mut rows = txn.open_table(ROWS)?;
             let mut row = Vec::new();
-            for (key, stored) in state.changes() {
+            for (key, stored) in changes {
                 match stored {
                     Some((database, value)) => {
                         row.clear();
@@ -108,10 +126,10 @@ impl Store {
                 )?;
             }
             let mut meta = txn.open_table(META)?;
-            put_tip(&mut meta, (next, checked, tip), state.lattice())?;
+            put_tip(&mut meta, (next, checked, tip), lattice)?;
         }
         txn.commit()?;
-        snapshot(&self.0.begin_read()?)
+        snapshot(&self.state.begin_read()?)
     }
 
     /// Writes `rows` into an empty store, in a transaction per batch. The
@@ -119,7 +137,7 @@ impl Store {
     pub fn import(&self, rows: impl Iterator<Item = Result<(Vec<u8>, Row)>>) -> Result<()> {
         let mut rows = rows.peekable();
         while rows.peek().is_some() {
-            let txn = self.0.begin_write()?;
+            let txn = self.state.begin_write()?;
             {
                 let mut table = txn.open_table(ROWS)?;
                 let mut row = Vec::new();
@@ -139,7 +157,7 @@ impl Store {
     /// Saves the rows as they are as the checked state of `road`.
     pub fn start_at(&self, road: u64, tip: &Tip, lattice: &LtHash) -> Result<()> {
         let next = road.checked_add(1).ok_or("road out of range")?;
-        let txn = self.0.begin_write()?;
+        let txn = self.state.begin_write()?;
         {
             txn.open_table(UNCHECKED)?;
             put_tip(&mut txn.open_table(META)?, (next, road, tip), lattice)?;
@@ -151,7 +169,7 @@ impl Store {
     /// against that committee only. Saves it on first use, which must be on
     /// a `fresh` store, one that started empty or was just imported.
     pub fn check_committee(&self, committee: &[u8], fresh: bool) -> Result<()> {
-        let txn = self.0.begin_write()?;
+        let txn = self.state.begin_write()?;
         {
             let mut meta = txn.open_table(META)?;
             if let Some(saved) = meta.get("committee")? {
@@ -177,19 +195,20 @@ impl Store {
     /// Whether a tip was saved, even one that no longer loads. Rows without
     /// one are an import that did not finish.
     pub fn has_tip(&self) -> Result<bool> {
-        match self.0.begin_read()?.open_table(META) {
+        match self.state.begin_read()?.open_table(META) {
             Ok(meta) => Ok(meta.get("next")?.is_some()),
             Err(TableError::TableDoesNotExist(_)) => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
 
-    /// Records an executed road for the RPC. The record becomes durable with
-    /// the next save; one lost in a crash is recorded again when its road
-    /// executes again.
-    pub fn record(&self, road: &Road) -> Result<()> {
-        let mut txn = self.0.begin_write()?;
+    /// Records an executed road for the RPC and drops the roads below
+    /// `keep_from`. The record becomes durable with the next save; one lost
+    /// in a crash is recorded again when its road executes again.
+    pub fn record(&self, road: &Road, keep_from: u64) -> Result<()> {
+        let mut txn = self.history.begin_write()?;
         txn.set_durability(Durability::None)?;
+        prune(&txn, keep_from)?;
         {
             txn.open_table(ROADS)?
                 .insert(road.number, history::encode(road).as_slice())?;
@@ -206,7 +225,7 @@ impl Store {
 
     /// The recorded road `number`.
     pub fn road(&self, number: u64) -> Result<Option<Road>> {
-        let txn = self.0.begin_read()?;
+        let txn = self.history.begin_read()?;
         let Some(roads) = open(&txn, ROADS)? else {
             return Ok(None);
         };
@@ -216,7 +235,7 @@ impl Store {
 
     /// The recorded road whose block hash is `hash`.
     pub fn road_by_hash(&self, hash: &[u8; 32]) -> Result<Option<Road>> {
-        let txn = self.0.begin_read()?;
+        let txn = self.history.begin_read()?;
         let Some(hashes) = open(&txn, BLOCK_HASHES)? else {
             return Ok(None);
         };
@@ -228,7 +247,7 @@ impl Store {
 
     /// The recorded road holding transaction `hash`, and its index there.
     pub fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>> {
-        let txn = self.0.begin_read()?;
+        let txn = self.history.begin_read()?;
         let Some(txs) = open(&txn, TXS)? else {
             return Ok(None);
         };
@@ -244,7 +263,7 @@ impl Store {
 
     /// The last save, or `None` if nothing was saved yet.
     pub fn load(&self) -> Result<Option<Saved>> {
-        let txn = self.0.begin_read()?;
+        let txn = self.state.begin_read()?;
         let meta = match txn.open_table(META) {
             Ok(meta) if meta.get("next")?.is_some() => meta,
             Ok(_) | Err(TableError::TableDoesNotExist(_)) => {
@@ -327,6 +346,26 @@ fn prune(txn: &redb::WriteTransaction, from: u64) -> Result<()> {
                 txs.remove(hash)?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Drops the roads that saves before the history had its own database
+/// recorded beside the state.
+fn drop_old_history(state: &redb::Database) -> Result<()> {
+    let txn = state.begin_write()?;
+    let mut dropped = false;
+    for dropped_table in [
+        txn.delete_table(ROADS)?,
+        txn.delete_table(BLOCK_HASHES)?,
+        txn.delete_table(TXS)?,
+    ] {
+        dropped |= dropped_table;
+    }
+    if dropped {
+        txn.commit()?;
+    } else {
+        txn.abort()?;
     }
     Ok(())
 }

@@ -90,15 +90,23 @@ pub struct Executed {
     pub tip: Tip,
 }
 
-/// Executes `block` on `state` and writes its cursor row. An invalid block
-/// leaves the state unchanged.
+/// Why [`execute`] failed, and so what `state` holds afterwards.
+#[derive(Debug)]
+pub enum ExecuteError {
+    /// The block does not execute; `state` is unchanged.
+    Invalid(BlockError),
+    /// The executed block could not be applied; `state` is part-way through it.
+    Apply(BlockError),
+}
+
+/// Executes `block` on `state` and writes its cursor row.
 pub fn execute(
     engine: &dyn Engine,
     state: &mut FlatState,
     network: &Network,
     tip: &Tip,
     block: Block,
-) -> Result<Executed, BlockError> {
+) -> Result<Executed, ExecuteError> {
     let ordered = OrderedBlock {
         context: BlockContext {
             number: block.height,
@@ -120,7 +128,8 @@ pub fn execute(
         &move |_| Some(funded.clone()),
         &ordered,
         &network.evm,
-    )?;
+    )
+    .map_err(ExecuteError::Invalid)?;
     let legacy = legacy_hash(
         &tip.legacy_hash,
         block.height,
@@ -149,7 +158,7 @@ pub fn execute(
         .collect::<Vec<_>>();
     state
         .apply(block.height, &planned.writes)
-        .map_err(BlockError::Internal)?;
+        .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
     let output = BlockOutput {
         receipts: planned.receipts,
         gas_used: planned.gas_used,
@@ -158,9 +167,9 @@ pub fn execute(
     };
     state
         .apply_store(CURSOR_STORE, block.height, &[cursor])
-        .map_err(BlockError::Internal)?;
+        .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
 
-    let bud_hash = budlets_hash(state, &prior)?;
+    let bud_hash = budlets_hash(state, &prior).map_err(ExecuteError::Apply)?;
     let receipts: Vec<Receipt> = output
         .receipts
         .iter()

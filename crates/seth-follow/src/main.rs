@@ -20,7 +20,7 @@ use seth_blockstm::BlockStm;
 use seth_engine::{Engine, Natives, NoNatives, Sequential};
 use seth_executor::{AccountInfo, ChainSpec, FlatState, Receipt};
 use seth_giga::apphash::Hash;
-use seth_giga::block::{execute, Block, Network, Tip};
+use seth_giga::block::{execute, Block, ExecuteError, Network, Tip};
 use seth_giga::governance;
 use seth_p2p::autobahn::AppQc;
 use seth_p2p::follow::{Epochs, Follower, Genesis, RoadBlock, EPOCH_LENGTH};
@@ -166,11 +166,14 @@ impl Chain {
             block,
         ) {
             Ok(executed) => executed,
-            Err(e) => {
+            Err(ExecuteError::Invalid(e)) => {
                 // A halt such as an upgrade's is resumed by a restart from
                 // here, on a binary that has its handler.
                 self.save()?;
                 return Err(Halt::Fatal(format!("road {index} does not execute: {e:?}")));
+            }
+            Err(ExecuteError::Apply(e)) => {
+                return Err(Halt::Fatal(format!("road {index} does not apply: {e:?}")));
             }
         };
         Metrics::add_nanos(&METRICS.execute_nanos, started.elapsed());

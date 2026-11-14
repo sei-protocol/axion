@@ -14,9 +14,16 @@ on:
         type: string
 
 jobs:
-  publisher:
-    name: Publish Container
-    runs-on: ubuntu-latest
+  build:
+    name: Build ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     permissions:
       id-token: write
       contents: read
@@ -56,11 +63,61 @@ jobs:
         # See: https://github.com/docker/setup-buildx-action/releases/tag/v4.1.0
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5
       - name: Build and push seth-follow
+        # Tagged <arch>-<tag> so the untagged-image expiry never removes it from
+        # under the multi-platform <tag>.
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: '.'
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          platforms: linux/amd64
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+          platforms: linux/${{ matrix.arch }}
           push: true
-          tags: ${{ steps.login-ecr.outputs.registry }}/sei/seth:${{ steps.tag.outputs.tag }}
+          tags: ${{ steps.login-ecr.outputs.registry }}/sei/seth:${{ matrix.arch }}-${{ steps.tag.outputs.tag }}
+
+  publisher:
+    name: Publish Container
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout
+        # See: https://github.com/actions/checkout/releases/tag/v7.0.0
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+      - name: AWS Login
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          aws-region: us-east-2
+          role-to-assume: arn:aws:iam::189176372795:role/common/gha-seth
+          role-duration-seconds: 900
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2
+      - name: Compute the tag
+        # main-<UTC committer timestamp>-<sha7>, which Flux image policies can
+        # order numerically, or sha-<sha7> for a dispatched ref.
+        id: tag
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse --short=7 HEAD)
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            ts=$(TZ=UTC0 git show -s --format=%cd --date=format-local:%Y%m%d%H%M%S HEAD)
+            echo "tag=main-${ts}-${sha}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=sha-${sha}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up Docker Buildx
+        # See: https://github.com/docker/setup-buildx-action/releases/tag/v4.1.0
+        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5
+      - name: Tag the amd64 and arm64 image
+        env:
+          REPO: ${{ steps.login-ecr.outputs.registry }}/sei/seth
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create -t "$REPO:$TAG" "$REPO:amd64-$TAG" "$REPO:arm64-$TAG"
+          docker buildx imagetools inspect "$REPO:$TAG"

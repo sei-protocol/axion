@@ -174,19 +174,23 @@ impl Chain {
             started,
         } = planned;
         let parent_hash = self.tip.block_hash;
-        let executed =
-            match plan.and_then(|plan| commit(&mut self.state, &self.network, &self.tip, plan)) {
-                Ok(executed) => executed,
-                Err(ExecuteError::Invalid(e)) => {
-                    // A halt such as an upgrade's is resumed by a restart from
-                    // here, on a binary that has its handler.
-                    self.save()?;
-                    return Err(Halt::Fatal(format!("road {index} does not execute: {e:?}")));
-                }
-                Err(ExecuteError::Apply(e)) => {
-                    return Err(Halt::Fatal(format!("road {index} does not apply: {e:?}")));
-                }
-            };
+        let executed = match plan.and_then(|plan| {
+            let started = Instant::now();
+            let executed = commit(&mut self.state, &self.network, &self.tip, plan);
+            Metrics::add_nanos(&METRICS.commit_nanos, started.elapsed());
+            executed
+        }) {
+            Ok(executed) => executed,
+            Err(ExecuteError::Invalid(e)) => {
+                // A halt such as an upgrade's is resumed by a restart from
+                // here, on a binary that has its handler.
+                self.save()?;
+                return Err(Halt::Fatal(format!("road {index} does not execute: {e:?}")));
+            }
+            Err(ExecuteError::Apply(e)) => {
+                return Err(Halt::Fatal(format!("road {index} does not apply: {e:?}")));
+            }
+        };
         Metrics::add_nanos(&METRICS.execute_nanos, started.elapsed());
         METRICS.roads.fetch_add(1, Relaxed);
         // A rejected transaction used no gas; it is not in the block.

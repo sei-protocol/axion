@@ -14,6 +14,7 @@ pub struct Metrics {
     pub saves: AtomicU64,
     pub save_nanos: AtomicU64,
     pub record_nanos: AtomicU64,
+    pub commit_nanos: AtomicU64,
     pub peer_switches: AtomicU64,
 }
 
@@ -25,6 +26,7 @@ pub static METRICS: Metrics = Metrics {
     saves: AtomicU64::new(0),
     save_nanos: AtomicU64::new(0),
     record_nanos: AtomicU64::new(0),
+    commit_nanos: AtomicU64::new(0),
     peer_switches: AtomicU64::new(0),
 };
 
@@ -35,7 +37,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 8] = [
+        let rows: [(&str, &str, &str, f64); 9] = [
             (
                 "next_road",
                 "gauge",
@@ -77,6 +79,12 @@ impl Metrics {
                 "counter",
                 "Time spent recording executed roads for the RPC.",
                 seconds(&self.record_nanos),
+            ),
+            (
+                "commit_seconds_total",
+                "counter",
+                "Time spent applying executed roads to the state and hashing it.",
+                seconds(&self.commit_nanos),
             ),
             (
                 "peer_switches_total",

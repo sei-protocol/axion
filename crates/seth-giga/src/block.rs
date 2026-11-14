@@ -101,6 +101,7 @@ pub fn execute(
     let funded = AccountInfo::from_balance(network.missing_account_balance);
     let planned = plan_block(
         engine,
+        &seth_executor::NoNatives,
         state,
         &move |_| Some(funded.clone()),
         &ordered,

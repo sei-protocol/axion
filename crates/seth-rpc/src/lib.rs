@@ -224,7 +224,7 @@ fn run(
     balances: &HashMap<Address, U256>,
 ) -> Result<ExecutionResult, String> {
     let state = Overridden { state, balances };
-    seth_engine::call(env, &state, tx.clone()).map_err(|error| error.0)
+    seth_engine::call(env, &state, &seth_engine::NoNatives, tx.clone()).map_err(|error| error.0)
 }
 
 fn next_env(chain: &dyn Chain) -> Env {

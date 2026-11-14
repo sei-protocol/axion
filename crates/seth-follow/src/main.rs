@@ -37,10 +37,12 @@ use tokio::task::{JoinHandle, JoinSet};
 mod history;
 mod import;
 mod metrics;
+mod storage;
 mod store;
 use history::Road;
 use metrics::{Metrics, METRICS};
-use store::Store;
+use storage::{History, State, Store};
+use store::RedbStore;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--first-road N] \
                      [--gas-limit GAS] [--chain-id ID] [--data DIR] [--metrics host:port] \
@@ -133,7 +135,7 @@ struct Chain {
     /// them, and a stream is read only while fewer than [`QUEUED_APP_QCS`]
     /// are queued.
     signed: BTreeMap<u64, Hash>,
-    store: Option<Arc<Store>>,
+    store: Option<Arc<dyn Store>>,
     saved: u64,
     saving: Option<Saving>,
     /// Roads of history the store keeps for the RPC, or every road.
@@ -348,8 +350,15 @@ impl Chain {
         let frozen = layer.clone();
         let done = thread::spawn(move || {
             let (next, checked, tip) = at;
-            let unchecked = unchecked.iter().map(|(road, c)| (road, c));
-            store.write((next, checked, &tip), unchecked, frozen.changes(), &lattice)
+            store.sync()?;
+            let mut unchecked = unchecked.iter().map(|(road, c)| (road, c));
+            let mut changes = frozen.changes();
+            store.write(
+                (next, checked, &tip),
+                &mut unchecked,
+                &mut changes,
+                &lattice,
+            )
         });
         self.saving = Some(Saving {
             layer,
@@ -393,7 +402,7 @@ struct Saving {
     layer: Arc<Layer>,
     road: u64,
     started: Instant,
-    done: thread::JoinHandle<store::Result<Arc<dyn Rows>>>,
+    done: thread::JoinHandle<storage::Result<Arc<dyn Rows>>>,
 }
 
 /// The block a road orders, its lanes' transactions in order.
@@ -540,9 +549,9 @@ impl Chain {
     /// restart that resumed from an earlier save.
     fn history(
         &self,
-        read: impl FnOnce(&Store) -> store::Result<Option<Road>>,
+        read: impl FnOnce(&dyn Store) -> storage::Result<Option<Road>>,
     ) -> Option<Cow<'_, Road>> {
-        let road = read(self.store.as_ref()?).unwrap_or_else(fail_read)?;
+        let road = read(self.store.as_deref()?).unwrap_or_else(fail_read)?;
         (road.number < self.next).then_some(Cow::Owned(road))
     }
 }
@@ -653,7 +662,7 @@ async fn run() -> std::result::Result<(), String> {
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
-        let mut store = Store::open(dir).map_err(|e| at(&e))?;
+        let mut store = RedbStore::open(dir).map_err(|e| at(&e))?;
         let fresh = !store.has_tip().map_err(|e| at(&e))?;
         if let (Some(dump), Some(app_hash)) = (&dump, app_hash) {
             if !fresh {
@@ -665,7 +674,7 @@ async fn run() -> std::result::Result<(), String> {
                 .map_err(|e| format!("{}: {e}", dump.display()))?;
             println!("imported the state of road {road}");
             drop(store);
-            store = Store::open(dir).map_err(|e| at(&e))?;
+            store = RedbStore::open(dir).map_err(|e| at(&e))?;
         }
         store
             .check_committee(&followed, fresh)
@@ -1041,14 +1050,15 @@ mod tests {
 
         let dir = env::temp_dir().join(format!("seth-follow-rpc-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir).unwrap();
+        let store = RedbStore::open(&dir).unwrap();
         // Road 12 was recorded before a restart that resumed at road 9.
         let (eight, twelve) = (road(8), road(12));
         for road in [&road(7), &eight, &twelve] {
             store.record(road, 0).unwrap();
         }
         let mut chain = chain();
-        (chain.store, chain.network.gas_limit) = (Some(Arc::new(store)), 30_000_000_000);
+        (chain.store, chain.network.gas_limit) =
+            (Some(Arc::new(store) as Arc<dyn Store>), 30_000_000_000);
         let (addr, _server) = seth_rpc::serve(Rpc::new(chain), ([127, 0, 0, 1], 0).into())
             .await
             .unwrap();
@@ -1233,7 +1243,7 @@ mod tests {
     fn reads_saved_rows_from_disk_and_saves_only_changed_ones() {
         let dir = env::temp_dir().join(format!("seth-follow-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let store = Arc::new(Store::open(&dir).unwrap());
+        let store = Arc::new(RedbStore::open(&dir).unwrap());
         assert!(store.load().unwrap().is_none());
         let account = [1; 20];
         let write = |key: &[u8], value: Option<&[u8]>| Write {
@@ -1297,7 +1307,7 @@ mod tests {
     fn prunes_the_history_below_a_road_as_it_records() {
         let dir = env::temp_dir().join(format!("seth-follow-prune-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir).unwrap();
+        let store = RedbStore::open(&dir).unwrap();
         // Road 4's first transaction hash is road 5's second one.
         let roads: Vec<_> = (2..=5).map(road).collect();
         for road in &roads {
@@ -1331,18 +1341,18 @@ mod tests {
             network.evm.chain_id = chain_id;
             network
         };
-        let check = |store: &Store, key, first_road, (chain_id, gas_limit), fresh| {
+        let check = |store: &RedbStore, key, first_road, (chain_id, gas_limit), fresh| {
             let followed = fingerprint(&committee(key), first_road, &network(chain_id, gas_limit));
             store.check_committee(&followed, fresh)
         };
         let testnet = (713_715, 30_000_000);
-        let store = Store::open(&dir).unwrap();
+        let store = RedbStore::open(&dir).unwrap();
         assert!(check(&store, [1; 32], 1, testnet, false).is_err());
         check(&store, [1; 32], 1, testnet, true).unwrap();
         assert!(!store.has_tip().unwrap());
         assert!(store.load().unwrap().is_none());
         drop(store);
-        let store = Store::open(&dir).unwrap();
+        let store = RedbStore::open(&dir).unwrap();
         check(&store, [1; 32], 1, testnet, false).unwrap();
         assert!(check(&store, [2; 32], 1, testnet, false).is_err());
         assert!(check(&store, [1; 32], 2, testnet, false).is_err());

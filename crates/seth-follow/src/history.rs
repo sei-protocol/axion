@@ -4,7 +4,7 @@
 
 use seth_executor::{Log, Receipt};
 
-use crate::store::Result;
+use crate::storage::Result;
 
 /// An executed road. Rejected transactions are left out: they changed no
 /// state and have no receipt.
@@ -160,7 +160,8 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::store::Store;
+    use crate::storage::History;
+    use crate::store::RedbStore;
 
     pub(crate) fn road(number: u64) -> Road {
         let receipt = |index: u8, logs: Vec<Log>| Receipt {
@@ -209,7 +210,7 @@ pub(crate) mod tests {
     fn finds_recorded_roads_by_number_block_hash_and_transaction() {
         let dir = std::env::temp_dir().join(format!("seth-follow-history-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir).unwrap();
+        let store = RedbStore::open(&dir).unwrap();
         assert_eq!(store.road(5).unwrap(), None);
         assert_eq!(store.tx(&[0; 32]).unwrap(), None);
         let (five, six) = (road(5), road(6));

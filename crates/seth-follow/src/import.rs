@@ -14,7 +14,8 @@ use seth_giga::cursor::{CURSOR_KEY, CURSOR_STORE};
 use seth_lthash::LtHash;
 use seth_state_layout::flat::{self, database_name, AccountRow, Database, Kind};
 
-use crate::store::{Result, Store};
+use crate::storage::{Result, State};
+use crate::store::RedbStore;
 
 /// Longer than any row's line: a key and a value of contract code, in hex.
 const MAX_LINE: u64 = 1 << 20;
@@ -38,14 +39,14 @@ pub fn import(
     committee: &[u8],
 ) -> Result<u64> {
     let mut road = 0;
-    Store::build(data, |store| {
+    RedbStore::build(data, |store| {
         road = import_into(store, dump, app_hash, gas_limit)?;
         store.check_committee(committee, true)
     })?;
     Ok(road)
 }
 
-fn import_into(store: &Store, dir: &Path, app_hash: Hash, gas_limit: u64) -> Result<u64> {
+fn import_into(store: &dyn State, dir: &Path, app_hash: Hash, gas_limit: u64) -> Result<u64> {
     let mut dump = Dump::open(dir)?;
     store.import(&mut dump)?;
     let road = dump.road;
@@ -259,7 +260,7 @@ mod tests {
             2
         );
         assert!(!dir.join("importing.redb").exists());
-        let store = Store::open(&dir).unwrap();
+        let store = RedbStore::open(&dir).unwrap();
         store.check_committee(COMMITTEE, false).unwrap();
         let (next, checked, tip, computed, state) = store.load().unwrap().unwrap();
         assert_eq!((next, checked), (3, 2));

@@ -20,7 +20,7 @@ use seth_blockstm::BlockStm;
 use seth_engine::{Engine, Natives, NoNatives, Sequential};
 use seth_executor::{AccountInfo, ChainSpec, FlatState, Receipt, Rows};
 use seth_giga::apphash::Hash;
-use seth_giga::block::{execute, Block, ExecuteError, Network, Tip};
+use seth_giga::block::{commit, plan, Block, ExecuteError, Network, Plan, Tip};
 use seth_giga::governance;
 use seth_p2p::autobahn::AppQc;
 use seth_p2p::follow::{Epochs, Follower, Genesis, RoadBlock, EPOCH_LENGTH};
@@ -135,7 +135,9 @@ struct Chain {
 }
 
 impl Chain {
-    fn apply(&mut self, road: RoadBlock) -> std::result::Result<(), Halt> {
+    /// Executes `road` on the chain without changing it, for
+    /// [`Chain::extend`] to apply.
+    fn plan(&self, road: RoadBlock) -> std::result::Result<Planned, Halt> {
         let index = road.road.index();
         let timestamp = road
             .road
@@ -155,27 +157,43 @@ impl Chain {
             hash: road.road.hash,
             txs,
         };
-        let mut txs = block.txs.clone();
-        let (parent_hash, block_hash) = (self.tip.block_hash, block.hash);
+        let txs = block.txs.clone();
         let started = Instant::now();
-        let executed = match execute(
-            &*self.engine,
-            &mut self.state,
-            &self.network,
-            &self.tip,
-            block,
-        ) {
-            Ok(executed) => executed,
-            Err(ExecuteError::Invalid(e)) => {
-                // A halt such as an upgrade's is resumed by a restart from
-                // here, on a binary that has its handler.
-                self.save()?;
-                return Err(Halt::Fatal(format!("road {index} does not execute: {e:?}")));
-            }
-            Err(ExecuteError::Apply(e)) => {
-                return Err(Halt::Fatal(format!("road {index} does not apply: {e:?}")));
-            }
-        };
+        let plan = plan(&*self.engine, &self.state, &self.network, &self.tip, block);
+        Ok(Planned {
+            index,
+            timestamp,
+            hash: road.road.hash,
+            txs,
+            plan,
+            started,
+        })
+    }
+
+    /// Extends the chain with a road [`Chain::plan`] executed on it.
+    fn extend(&mut self, planned: Planned) -> std::result::Result<(), Halt> {
+        let Planned {
+            index,
+            timestamp,
+            hash: block_hash,
+            mut txs,
+            plan,
+            started,
+        } = planned;
+        let parent_hash = self.tip.block_hash;
+        let executed =
+            match plan.and_then(|plan| commit(&mut self.state, &self.network, &self.tip, plan)) {
+                Ok(executed) => executed,
+                Err(ExecuteError::Invalid(e)) => {
+                    // A halt such as an upgrade's is resumed by a restart from
+                    // here, on a binary that has its handler.
+                    self.save()?;
+                    return Err(Halt::Fatal(format!("road {index} does not execute: {e:?}")));
+                }
+                Err(ExecuteError::Apply(e)) => {
+                    return Err(Halt::Fatal(format!("road {index} does not apply: {e:?}")));
+                }
+            };
         Metrics::add_nanos(&METRICS.execute_nanos, started.elapsed());
         METRICS.roads.fetch_add(1, Relaxed);
         // A rejected transaction used no gas; it is not in the block.
@@ -334,6 +352,16 @@ fn save(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
         rpc.chain_mut().rebase(base, started);
     }
     Ok(())
+}
+
+/// A road executed on the chain, not yet applied to it.
+struct Planned {
+    index: u64,
+    timestamp: u64,
+    hash: Hash,
+    txs: Vec<Vec<u8>>,
+    plan: std::result::Result<Plan, ExecuteError>,
+    started: Instant,
 }
 
 /// The follower serves what it executed. It takes no transactions.
@@ -732,9 +760,10 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             let road = tokio::time::timeout(STALL, follower.next())
                 .await
                 .map_err(|_| Error::new(ErrorKind::TimedOut, "no road for a minute"))??;
+            let planned = rpc.chain().plan(road)?;
             let due = {
                 let mut chain = rpc.chain_mut();
-                chain.apply(road)?;
+                chain.extend(planned)?;
                 chain.settle()?;
                 while chain.signed.len() < QUEUED_APP_QCS {
                     match rx.try_recv() {

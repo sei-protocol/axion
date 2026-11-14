@@ -186,7 +186,7 @@ async fn serves_the_ethereum_api() {
     assert_eq!(pending["hash"], json!(pay));
     assert_eq!(pending["blockHash"], Value::Null);
 
-    rpc.chain().produce(1).expect("block 1");
+    rpc.chain_mut().produce(1).expect("block 1");
     rpc.announce();
     assert_eq!(get("eth_blockNumber", rpc_params![]).await, json!("0x1"));
     assert_eq!(
@@ -360,7 +360,7 @@ async fn simulations_leave_the_chain_unlocked() {
     let (started, mut longest) = (Instant::now(), Duration::ZERO);
     while !call.is_finished() {
         let waiting = Instant::now();
-        drop(rpc.chain());
+        drop(rpc.chain_mut());
         longest = longest.max(waiting.elapsed());
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
@@ -379,7 +379,7 @@ async fn a_simulation_the_head_moved_under_reruns_holding_the_lock() {
     let (started, mut longest, mut timestamp) = (Instant::now(), Duration::ZERO, 1);
     while !call.is_finished() {
         let waiting = Instant::now();
-        rpc.chain().produce(timestamp).expect("produce");
+        rpc.chain_mut().produce(timestamp).expect("produce");
         longest = longest.max(waiting.elapsed());
         timestamp += 1;
         tokio::time::sleep(Duration::from_millis(1)).await;

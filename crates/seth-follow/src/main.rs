@@ -18,7 +18,7 @@ use alloy_primitives::Address;
 use serde_json::Value;
 use seth_blockstm::BlockStm;
 use seth_engine::{Engine, Natives, NoNatives, Sequential};
-use seth_executor::{AccountInfo, ChainSpec, FlatState, Receipt};
+use seth_executor::{AccountInfo, ChainSpec, FlatState, Receipt, Rows};
 use seth_giga::apphash::Hash;
 use seth_giga::block::{execute, Block, ExecuteError, Network, Tip};
 use seth_giga::governance;
@@ -284,29 +284,56 @@ impl Chain {
         }
         self.checked = road;
         METRICS.checked_road.store(road, Relaxed);
-        if self.next > self.saved + SAVE_EVERY {
-            self.save()?;
-        }
         Ok(())
+    }
+
+    /// Whether enough roads have executed since the last save to save again.
+    fn save_due(&self) -> bool {
+        self.store.is_some() && self.next > self.saved + SAVE_EVERY
     }
 
     /// Saves the state to `--data`, if set, with the roads not yet checked.
     fn save(&mut self) -> std::result::Result<(), Halt> {
-        let Some(store) = &self.store else {
-            return Ok(());
-        };
         let started = Instant::now();
+        if let Some(base) = self.write()? {
+            self.rebase(base, started);
+        }
+        Ok(())
+    }
+
+    /// Writes what [`Chain::save`] saves without changing the chain, so it
+    /// can run while the RPC reads it.
+    fn write(&self) -> std::result::Result<Option<Arc<dyn Rows>>, Halt> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
         let unchecked = self.computed.range(self.checked + 1..);
         let at = (self.next, self.checked, &self.tip);
         let history_from = self.history.map_or(0, |n| self.next.saturating_sub(n));
-        store
-            .save(at, unchecked, &mut self.state, history_from)
+        let base = store
+            .write(at, unchecked, &self.state, history_from)
             .map_err(|e| Halt::Fatal(format!("saving the state: {e}")))?;
+        Ok(Some(base))
+    }
+
+    /// Moves the state onto the rows [`Chain::write`] saved.
+    fn rebase(&mut self, base: Arc<dyn Rows>, started: Instant) {
+        self.state.rebase(base);
         Metrics::add_nanos(&METRICS.save_nanos, started.elapsed());
         METRICS.saves.fetch_add(1, Relaxed);
         self.saved = self.next - 1;
-        Ok(())
     }
+}
+
+/// Saves the chain while the RPC goes on reading it. Only the follower
+/// extends the chain, so it is still as written when it is rebased.
+fn save(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
+    let started = Instant::now();
+    let base = rpc.chain().write()?;
+    if let Some(base) = base {
+        rpc.chain_mut().rebase(base, started);
+    }
+    Ok(())
 }
 
 /// The follower serves what it executed. It takes no transactions.
@@ -705,35 +732,40 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             let road = tokio::time::timeout(STALL, follower.next())
                 .await
                 .map_err(|_| Error::new(ErrorKind::TimedOut, "no road for a minute"))??;
-            let mut chain = rpc.chain();
-            chain.apply(road)?;
-            chain.settle()?;
-            while chain.signed.len() < QUEUED_APP_QCS {
-                match rx.try_recv() {
-                    Ok(qc) => {
-                        let (road, hash) = qc?;
-                        chain.receive(road, hash)?;
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        return Err(invalid("AppQC stream ended").into())
+            let due = {
+                let mut chain = rpc.chain_mut();
+                chain.apply(road)?;
+                chain.settle()?;
+                while chain.signed.len() < QUEUED_APP_QCS {
+                    match rx.try_recv() {
+                        Ok(qc) => {
+                            let (road, hash) = qc?;
+                            chain.receive(road, hash)?;
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            return Err(invalid("AppQC stream ended").into())
+                        }
                     }
                 }
-            }
-            if chain.next - chain.checked > KEEP {
-                return Err(invalid(format!("no AppQC since road {}", chain.checked)).into());
-            }
-            if logged.elapsed() >= LOG_INTERVAL {
-                let rate = (chain.next - logged_road) as f64 / logged.elapsed().as_secs_f64();
-                println!(
-                    "road {}: app hash matches the committee up to road {} ({rate:.0} roads/s)",
-                    chain.next - 1,
-                    chain.checked
-                );
-                (logged, logged_road) = (Instant::now(), chain.next);
-            }
-            drop(chain);
+                if chain.next - chain.checked > KEEP {
+                    return Err(invalid(format!("no AppQC since road {}", chain.checked)).into());
+                }
+                if logged.elapsed() >= LOG_INTERVAL {
+                    let rate = (chain.next - logged_road) as f64 / logged.elapsed().as_secs_f64();
+                    println!(
+                        "road {}: app hash matches the committee up to road {} ({rate:.0} roads/s)",
+                        chain.next - 1,
+                        chain.checked
+                    );
+                    (logged, logged_road) = (Instant::now(), chain.next);
+                }
+                chain.save_due()
+            };
             rpc.announce();
+            if due {
+                save(rpc)?;
+            }
         }
     }
     .await;
@@ -1033,7 +1065,8 @@ mod tests {
                 [3, 2][height as usize - 1],
                 "rows changed in block {height}"
             );
-            store.save(at, unchecked, &mut chain.state, 0).unwrap();
+            let base = store.write(at, unchecked, &chain.state, 0).unwrap();
+            chain.state.rebase(base);
             assert!(chain.state.entries().is_empty());
         }
         let (next, checked, tip, computed, state) = store.load().unwrap().unwrap();
@@ -1070,7 +1103,8 @@ mod tests {
         let mut chain = chain();
         let at = (chain.next, chain.checked, &chain.tip);
         let unchecked = chain.computed.range(chain.checked + 1..);
-        store.save(at, unchecked, &mut chain.state, 5).unwrap();
+        let base = store.write(at, unchecked, &chain.state, 5).unwrap();
+        chain.state.rebase(base);
         for road in &roads {
             let kept = road.number == 5;
             assert_eq!(store.road(road.number).unwrap().is_some(), kept);

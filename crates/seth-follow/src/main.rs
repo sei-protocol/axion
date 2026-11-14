@@ -10,16 +10,18 @@ use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{env, fs, process::ExitCode};
 
 use alloy_primitives::Address;
 use serde_json::Value;
 use seth_blockstm::BlockStm;
-use seth_engine::{Engine, Sequential};
+use seth_engine::{Engine, Natives, NoNatives, Sequential};
 use seth_executor::{AccountInfo, ChainSpec, FlatState, Receipt};
 use seth_giga::apphash::Hash;
-use seth_giga::block::{execute, Block, Network, Tip};
+use seth_giga::block::{execute, Block, ExecuteError, Network, Tip};
+use seth_giga::governance;
 use seth_p2p::autobahn::AppQc;
 use seth_p2p::follow::{Epochs, Follower, Genesis, RoadBlock, EPOCH_LENGTH};
 use seth_p2p::giga::{client_config, stream_app_qcs};
@@ -42,7 +44,8 @@ use store::Store;
 const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--first-road N] \
                      [--gas-limit GAS] [--chain-id ID] [--data DIR] [--metrics host:port] \
                      [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
-                     [--import DUMP --app-hash HEX]";
+                     [--import DUMP --app-hash HEX] [--unsafe-skip-upgrades H[,H...]] \
+                     [--giga-test-upgrades]";
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT: Duration = Duration::from_secs(1);
 /// How long a peer may go without finalising a road before trying another.
@@ -155,14 +158,24 @@ impl Chain {
         let mut txs = block.txs.clone();
         let (parent_hash, block_hash) = (self.tip.block_hash, block.hash);
         let started = Instant::now();
-        let executed = execute(
+        let executed = match execute(
             &*self.engine,
             &mut self.state,
             &self.network,
             &self.tip,
             block,
-        )
-        .map_err(|e| Halt::Fatal(format!("road {index} does not execute: {e:?}")))?;
+        ) {
+            Ok(executed) => executed,
+            Err(ExecuteError::Invalid(e)) => {
+                // A halt such as an upgrade's is resumed by a restart from
+                // here, on a binary that has its handler.
+                self.save()?;
+                return Err(Halt::Fatal(format!("road {index} does not execute: {e:?}")));
+            }
+            Err(ExecuteError::Apply(e)) => {
+                return Err(Halt::Fatal(format!("road {index} does not apply: {e:?}")));
+            }
+        };
         Metrics::add_nanos(&METRICS.execute_nanos, started.elapsed());
         METRICS.roads.fetch_add(1, Relaxed);
         // A rejected transaction used no gas; it is not in the block.
@@ -271,20 +284,27 @@ impl Chain {
         }
         self.checked = road;
         METRICS.checked_road.store(road, Relaxed);
-        if let Some(store) = &self.store {
-            if self.next > self.saved + SAVE_EVERY {
-                let started = Instant::now();
-                let unchecked = self.computed.range(self.checked + 1..);
-                let at = (self.next, self.checked, &self.tip);
-                let history_from = self.history.map_or(0, |n| self.next.saturating_sub(n));
-                store
-                    .save(at, unchecked, &mut self.state, history_from)
-                    .map_err(|e| Halt::Fatal(format!("saving the state: {e}")))?;
-                Metrics::add_nanos(&METRICS.save_nanos, started.elapsed());
-                METRICS.saves.fetch_add(1, Relaxed);
-                self.saved = self.next - 1;
-            }
+        if self.next > self.saved + SAVE_EVERY {
+            self.save()?;
         }
+        Ok(())
+    }
+
+    /// Saves the state to `--data`, if set, with the roads not yet checked.
+    fn save(&mut self) -> std::result::Result<(), Halt> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let unchecked = self.computed.range(self.checked + 1..);
+        let at = (self.next, self.checked, &self.tip);
+        let history_from = self.history.map_or(0, |n| self.next.saturating_sub(n));
+        store
+            .save(at, unchecked, &mut self.state, history_from)
+            .map_err(|e| Halt::Fatal(format!("saving the state: {e}")))?;
+        Metrics::add_nanos(&METRICS.save_nanos, started.elapsed());
+        METRICS.saves.fetch_add(1, Relaxed);
+        self.saved = self.next - 1;
         Ok(())
     }
 }
@@ -340,6 +360,13 @@ impl seth_rpc::Chain for Chain {
             self.network.missing_account_balance,
         ))
     }
+
+    fn natives(&self) -> Arc<dyn Natives + Send> {
+        match &self.network.governance {
+            Some(governance) => governance.clone(),
+            None => Arc::new(NoNatives),
+        }
+    }
 }
 
 impl Chain {
@@ -378,6 +405,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
     let (mut rpc_addr, mut forward): (Option<SocketAddr>, Option<String>) = (None, None);
     let mut chain_id = None;
     let (mut dump, mut app_hash, mut history) = (None, None, None);
+    let (mut skip_upgrades, mut test_upgrades) = (Vec::new(), false);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(USAGE);
         match arg.as_str() {
@@ -399,6 +427,12 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
             "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| USAGE)?),
             "--forward" => forward = Some(value()?),
             "--sequential" => sequential = true,
+            "--unsafe-skip-upgrades" => {
+                let heights: std::result::Result<Vec<u64>, _> =
+                    value()?.split(',').map(str::parse).collect();
+                skip_upgrades = heights.map_err(|_| USAGE)?;
+            }
+            "--giga-test-upgrades" => test_upgrades = true,
             "--import" => dump = Some(PathBuf::from(value()?)),
             "--app-hash" => {
                 let hash = hex::decode(value()?).ok().and_then(|h| h.try_into().ok());
@@ -421,6 +455,10 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
     if let Some(id) = chain_id {
         network.evm.chain_id = id;
     }
+    let autobahn = fs::read(&config).map_err(|e| format!("{config}: {e}"))?;
+    network.governance = governance::from_autobahn(&autobahn, skip_upgrades, test_upgrades)
+        .map_err(|e| format!("{config}: {e}"))?
+        .map(Arc::new);
     let followed = fingerprint(&committee, first_road, &network);
     let mut chain = Chain {
         engine: if sequential {
@@ -524,9 +562,6 @@ fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec
 /// Every genesis validator has weight 1.
 fn load(path: &str) -> Result<(Committee, Vec<Peer>)> {
     let config: Value = serde_json::from_slice(&fs::read(path)?).map_err(invalid)?;
-    if !config["evm_governance"].is_null() {
-        return Err(invalid("EVM governance is not supported"));
-    }
     let validators = config["validators"]
         .as_array()
         .ok_or_else(|| invalid("no validators"))?;
@@ -936,10 +971,6 @@ mod tests {
             format!(
                 r#"{{"validators":[{}]}}"#,
                 v(&k1, &k1).replace(r#","address":"a:1""#, "")
-            ),
-            format!(
-                r#"{{"validators":[{}],"evm_governance":{{}}}}"#,
-                v(&k1, &k1)
             ),
             r#"{"validators":[]}"#.into(),
             "{}".into(),

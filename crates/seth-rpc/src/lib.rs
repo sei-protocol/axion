@@ -20,7 +20,7 @@ use revm::context::transaction::{AccessList, AccessListItem};
 use revm::context::TxEnv;
 use revm::state::{AccountInfo, Bytecode};
 use serde_json::{json, Value};
-use seth_engine::{Env, PreState};
+use seth_engine::{Env, Natives, NoNatives, PreState};
 use seth_evm_tx::{decode, DecodedTx};
 use seth_executor::{ChainSpec, FlatState, Receipt};
 use tokio::sync::{broadcast, Semaphore};
@@ -100,6 +100,11 @@ pub trait Chain: Send + Sync + 'static {
     /// The raw bytes of a transaction not yet in a block.
     fn pending_tx(&self, _hash: &[u8; 32]) -> Option<&[u8]> {
         None
+    }
+
+    /// The native contracts calls run with.
+    fn natives(&self) -> Arc<dyn Natives + Send> {
+        Arc::new(NoNatives)
     }
 }
 
@@ -198,6 +203,7 @@ fn call<C: Chain>(
     tx: &TxEnv,
     balances: &HashMap<Address, U256>,
 ) -> Result<ExecutionResult, String> {
+    let natives = rpc.chain().natives();
     for _ in 0..UNLOCKED_RUNS {
         let (env, head) = {
             let chain = rpc.chain();
@@ -208,23 +214,30 @@ fn call<C: Chain>(
             head,
             moved: AtomicBool::new(false),
         };
-        let result = run(&env, &live, tx, balances);
+        let result = run(&env, &live, &*natives, tx, balances);
         if !live.moved.load(Relaxed) {
             return result;
         }
     }
     let chain = rpc.chain();
-    run(&next_env(&*chain), &AsExecuted(&*chain), tx, balances)
+    run(
+        &next_env(&*chain),
+        &AsExecuted(&*chain),
+        &*natives,
+        tx,
+        balances,
+    )
 }
 
 fn run(
     env: &Env,
     state: &dyn PreState,
+    natives: &dyn Natives,
     tx: &TxEnv,
     balances: &HashMap<Address, U256>,
 ) -> Result<ExecutionResult, String> {
     let state = Overridden { state, balances };
-    seth_engine::call(env, &state, &seth_engine::NoNatives, tx.clone()).map_err(|error| error.0)
+    seth_engine::call(env, &state, natives, tx.clone()).map_err(|error| error.0)
 }
 
 fn next_env(chain: &dyn Chain) -> Env {

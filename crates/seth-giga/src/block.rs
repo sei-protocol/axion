@@ -3,11 +3,14 @@
 
 use alloy_primitives::{hex, keccak256, U256};
 use seth_engine::Engine;
+use seth_engine::{Natives, NoNatives};
 use seth_executor::{
     plan_block, AccountInfo, BlockError, BlockOutput, ChainSpec, FlatState, SpecId,
 };
+use seth_gov::Governance;
 use seth_state_layout::flat::{physical_key, Write};
 use seth_types::{BlockContext, OrderedBlock};
+use std::sync::Arc;
 
 use crate::apphash::{bud_hash, bud_payload, receipt_hash, AppHashData, Budlet, Hash, Receipt};
 use crate::cursor::{cursor_value, legacy_hash, CURSOR_KEY, CURSOR_STORE};
@@ -30,9 +33,19 @@ pub struct Network {
     pub app_chain_id: u64,
     /// The genesis consensus max gas, which every block executes at.
     pub gas_limit: u64,
+    /// The contracts a network with `evm_governance` runs.
+    pub governance: Option<Arc<Governance>>,
 }
 
 impl Network {
+    /// The native contracts every block runs with.
+    pub fn natives(&self) -> &dyn Natives {
+        match &self.governance {
+            Some(governance) => governance.as_ref(),
+            None => &NoNatives,
+        }
+    }
+
     /// giga-testnet-0, whose genesis sets the gas limit.
     pub fn giga_testnet_0(gas_limit: u64) -> Self {
         Self {
@@ -44,6 +57,7 @@ impl Network {
             missing_account_balance: missing_account_balance(),
             app_chain_id: 0,
             gas_limit,
+            governance: None,
         }
     }
 }
@@ -76,15 +90,23 @@ pub struct Executed {
     pub tip: Tip,
 }
 
-/// Executes `block` on `state` and writes its cursor row. An invalid block
-/// leaves the state unchanged.
+/// Why [`execute`] failed, and so what `state` holds afterwards.
+#[derive(Debug)]
+pub enum ExecuteError {
+    /// The block does not execute; `state` is unchanged.
+    Invalid(BlockError),
+    /// The executed block could not be applied; `state` is part-way through it.
+    Apply(BlockError),
+}
+
+/// Executes `block` on `state` and writes its cursor row.
 pub fn execute(
     engine: &dyn Engine,
     state: &mut FlatState,
     network: &Network,
     tip: &Tip,
     block: Block,
-) -> Result<Executed, BlockError> {
+) -> Result<Executed, ExecuteError> {
     let ordered = OrderedBlock {
         context: BlockContext {
             number: block.height,
@@ -101,12 +123,13 @@ pub fn execute(
     let funded = AccountInfo::from_balance(network.missing_account_balance);
     let planned = plan_block(
         engine,
-        &seth_executor::NoNatives,
+        network.natives(),
         state,
         &move |_| Some(funded.clone()),
         &ordered,
         &network.evm,
-    )?;
+    )
+    .map_err(ExecuteError::Invalid)?;
     let legacy = legacy_hash(
         &tip.legacy_hash,
         block.height,
@@ -135,7 +158,7 @@ pub fn execute(
         .collect::<Vec<_>>();
     state
         .apply(block.height, &planned.writes)
-        .map_err(BlockError::Internal)?;
+        .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
     let output = BlockOutput {
         receipts: planned.receipts,
         gas_used: planned.gas_used,
@@ -144,9 +167,9 @@ pub fn execute(
     };
     state
         .apply_store(CURSOR_STORE, block.height, &[cursor])
-        .map_err(BlockError::Internal)?;
+        .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
 
-    let bud_hash = budlets_hash(state, &prior)?;
+    let bud_hash = budlets_hash(state, &prior).map_err(ExecuteError::Apply)?;
     let receipts: Vec<Receipt> = output
         .receipts
         .iter()
@@ -376,5 +399,79 @@ mod tests {
                 tip = out.tip;
             }
         }
+    }
+
+    /// A proposal submitted, voted on and passed through the governance
+    /// contracts ends with the same state under both engines.
+    #[test]
+    fn governed_blocks_match_across_engines() {
+        use seth_gov::abi::{encode, selector, Token};
+        let call = |signature: &str, args: &[Token<'_>]| {
+            let mut input = selector(signature).to_vec();
+            input.extend(encode(args));
+            hex::encode(input)
+        };
+        let gov = TxKind::Call(seth_gov::gov::ADDRESS);
+        let autobahn = r#"{"validators":[{"evm_voter":"0x1a642f0E3c3aF545E7AcBD38b07251B3990914F1"}],
+            "evm_governance":{"params":{"voting_period":"48h","expedited_voting_period":"24h",
+            "min_deposit":10000000000000000000,"max_deposit_period":"48h",
+            "min_expedited_deposit":20000000000000000000,"quorum":334000000000000000,
+            "threshold":500000000000000000,"veto_threshold":334000000000000000,
+            "expedited_quorum":667000000000000000,"expedited_threshold":667000000000000000}}}"#;
+        let governance = crate::governance::from_autobahn(autobahn.as_bytes(), vec![], false)
+            .expect("config")
+            .expect("governed");
+        let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        network.governance = Some(Arc::new(governance));
+        let submit = call(
+            "submitTextProposal(string,string,bool)",
+            &[
+                Token::String("t"),
+                Token::String("d"),
+                Token::Uint(U256::ZERO),
+            ],
+        );
+        let vote = call(
+            "vote(uint64,int32)",
+            &[Token::Uint(U256::from(1)), Token::Uint(U256::from(1))],
+        );
+        let deposit = 10_000_000_000_000_000_000u64;
+        let start = 1_700_000_000;
+        let blocks = [
+            (start, vec![legacy_transfer(0)]),
+            (
+                start + 1,
+                vec![
+                    legacy(1, gov, 1_000_000, deposit, &submit),
+                    legacy(2, gov, 1_000_000, 0, &vote),
+                ],
+            ),
+            (start + 1 + 48 * 3_600, vec![legacy_transfer(3)]),
+        ];
+        let run = |engine: &dyn Engine, network: &Network| {
+            let (mut state, mut tip) = (FlatState::new(), Tip::default());
+            let mut out = Vec::new();
+            for (height, (timestamp, txs)) in (1..).zip(blocks.clone()) {
+                let block = Block {
+                    height,
+                    timestamp,
+                    hash: [height as u8; 32],
+                    txs,
+                };
+                let executed = execute(engine, &mut state, network, &tip, block).expect("executes");
+                assert!(
+                    executed.output.receipts.iter().all(|r| r.status),
+                    "block {height}"
+                );
+                tip = executed.tip;
+                out.push((executed.state_hash, executed.output.gas_used));
+            }
+            out
+        };
+        let sequential = run(&Sequential, &network);
+        assert_eq!(sequential, run(&BlockStm::default(), &network));
+        assert_eq!(sequential, run(&BlockStm::default(), &network));
+        let ungoverned = Network::giga_testnet_0(GAS_LIMIT);
+        assert_ne!(sequential[0].0, run(&Sequential, &ungoverned)[0].0);
     }
 }

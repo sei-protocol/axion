@@ -219,14 +219,6 @@ impl Chain {
             txs,
             receipts,
         };
-        if let Some(store) = &self.store {
-            let started = Instant::now();
-            let keep_from = self.history.map_or(0, |n| (index + 1).saturating_sub(n));
-            store
-                .record(&road, keep_from)
-                .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
-            Metrics::add_nanos(&METRICS.record_nanos, started.elapsed());
-        }
         self.tip = executed.tip;
         self.head = Some(road);
         self.computed.insert(
@@ -243,6 +235,22 @@ impl Chain {
         }
         self.next = index + 1;
         METRICS.next_road.store(self.next, Relaxed);
+        Ok(())
+    }
+
+    /// Records the last executed road for the RPC's history. It needs only a
+    /// shared lock, so reads continue while redb commits.
+    fn record_head(&self) -> std::result::Result<(), Halt> {
+        let (Some(store), Some(road)) = (&self.store, &self.head) else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let index = road.number;
+        let keep_from = self.history.map_or(0, |n| (index + 1).saturating_sub(n));
+        store
+            .record(road, keep_from)
+            .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
+        Metrics::add_nanos(&METRICS.record_nanos, started.elapsed());
         Ok(())
     }
 
@@ -495,6 +503,11 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn transaction(&self, hash: &[u8; 32]) -> Option<(Cow<'_, Road>, usize)> {
+        if let Some(head) = &self.head {
+            if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
+                return Some((Cow::Borrowed(head), index));
+            }
+        }
         let found = self.store.as_ref()?.tx(hash);
         let (road, index) = found.unwrap_or_else(fail_read)?;
         (road.number < self.next).then_some((Cow::Owned(road), index))
@@ -936,6 +949,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                     chain.start_save();
                 }
             }
+            rpc.chain().record_head()?;
             rpc.announce();
         }
     }

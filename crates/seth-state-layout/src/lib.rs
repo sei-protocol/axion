@@ -271,108 +271,230 @@ pub mod flat {
     const FIELD_CODE_HASH: usize = 1;
     const FIELD_BALANCE: usize = 2;
 
+    /// The new physical entry of a key, or `None` to remove it.
+    pub type Change = (Vec<u8>, Option<(Database, Vec<u8>)>);
+
+    const ZERO: [u8; 32] = [0; 32];
+
+    /// One logical write placed at its physical key.
+    #[derive(Debug)]
+    pub struct Part<'a> {
+        key: Vec<u8>,
+        piece: Piece<'a>,
+    }
+
+    #[derive(Debug)]
+    enum Piece<'a> {
+        Field {
+            addr: [u8; 20],
+            field: usize,
+            value: &'a [u8],
+        },
+        Other {
+            kind: Kind,
+            database: Database,
+            value: Option<&'a [u8]>,
+        },
+    }
+
+    impl Part<'_> {
+        /// The physical key the write lands on.
+        pub fn key(&self) -> &[u8] {
+            &self.key
+        }
+    }
+
+    /// Places one logical write of `store` at its physical key. A deleted
+    /// account field becomes a zero field. A storage value must be 32 bytes.
+    pub fn part<'a>(store: &str, write: &'a Write) -> Result<Part<'a>, String> {
+        let kind = if store == "evm" {
+            kind(&write.key)
+        } else {
+            Kind::Misc
+        };
+        let (database, key) = physical_key(store, &write.key);
+        let (field, len) = match kind {
+            Kind::Nonce => (FIELD_NONCE, 8),
+            Kind::CodeHash => (FIELD_CODE_HASH, 32),
+            Kind::Balance => (FIELD_BALANCE, 32),
+            _ => {
+                let value = write.value.as_deref();
+                if let (Kind::Storage, Some(value)) = (kind, value) {
+                    if value.len() != 32 {
+                        return Err(format!(
+                            "storage value is not 32 bytes: {} bytes",
+                            value.len()
+                        ));
+                    }
+                }
+                let piece = Piece::Other {
+                    kind,
+                    database,
+                    value,
+                };
+                return Ok(Part { key, piece });
+            }
+        };
+        let addr = write.key[1..].try_into().expect("21-byte key");
+        let value = write.value.as_deref().unwrap_or(&ZERO[..len]);
+        let piece = Piece::Field { addr, field, value };
+        Ok(Part { key, piece })
+    }
+
+    /// The writes of one block to a single physical key: every field written
+    /// to one account row, or the last write to any other key.
+    #[derive(Debug)]
+    pub struct Update<'a> {
+        key: Vec<u8>,
+        target: Target<'a>,
+    }
+
+    #[derive(Debug)]
+    enum Target<'a> {
+        Account {
+            addr: [u8; 20],
+            fields: [Option<&'a [u8]>; ACCOUNT_FIELDS],
+        },
+        Other {
+            kind: Kind,
+            database: Database,
+            value: Option<&'a [u8]>,
+        },
+    }
+
+    impl<'a> Piece<'a> {
+        fn into_target(self) -> Target<'a> {
+            match self {
+                Piece::Field { addr, field, value } => {
+                    let mut fields = [None; ACCOUNT_FIELDS];
+                    fields[field] = Some(value);
+                    Target::Account { addr, fields }
+                }
+                Piece::Other {
+                    kind,
+                    database,
+                    value,
+                } => Target::Other {
+                    kind,
+                    database,
+                    value,
+                },
+            }
+        }
+    }
+
+    /// Groups `parts`, sorted by key with equal keys in write order, into
+    /// one update per physical key, in key order.
+    pub fn group(parts: Vec<Part<'_>>) -> Vec<Update<'_>> {
+        let mut updates: Vec<Update> = Vec::new();
+        for Part { key, piece } in parts {
+            match (updates.last_mut(), piece) {
+                (
+                    Some(Update {
+                        key: last,
+                        target: Target::Account { fields, .. },
+                    }),
+                    Piece::Field { field, value, .. },
+                ) if *last == key => fields[field] = Some(value),
+                (Some(last), piece) if last.key == key => last.target = piece.into_target(),
+                (_, piece) => updates.push(Update {
+                    key,
+                    target: piece.into_target(),
+                }),
+            }
+        }
+        updates
+    }
+
+    impl Update<'_> {
+        /// The physical key this update changes.
+        pub fn key(&self) -> &[u8] {
+            &self.key
+        }
+
+        /// The change this update makes at `height`. `old` is the key's
+        /// stored value before the block; only an account update reads it.
+        pub fn into_change(self, height: u64, old: Option<&[u8]>) -> Result<Change, String> {
+            let entry = match self.target {
+                Target::Account { addr, fields } => {
+                    let mut row = old
+                        .map(|stored| AccountRow::parse(stored).unwrap_or_default())
+                        .unwrap_or_default();
+                    let field = |value: Option<&[u8]>, target: &mut [u8]| {
+                        if let Some(value) = value {
+                            if value.len() != target.len() {
+                                return Err(format!(
+                                    "account field with a wrong length for {}",
+                                    hex(&addr)
+                                ));
+                            }
+                            target.copy_from_slice(value);
+                        }
+                        Ok(())
+                    };
+                    field(fields[FIELD_NONCE], &mut row.nonce)?;
+                    field(fields[FIELD_CODE_HASH], &mut row.code_hash)?;
+                    field(fields[FIELD_BALANCE], &mut row.balance)?;
+                    row.encode(height)
+                        .map(|encoded| (Database::Account, encoded))
+                }
+                Target::Other {
+                    kind,
+                    database,
+                    value,
+                } => {
+                    let stored = match (kind, value) {
+                        (_, None) => None,
+                        (Kind::Code, Some(code)) => code_value(height, code),
+                        (Kind::Storage, Some(value)) if *value == ZERO => None,
+                        (Kind::Storage, Some(value)) => {
+                            let slot: &[u8; 32] = value.try_into().expect("checked by part");
+                            Some(storage_value(height, slot).expect("nonzero"))
+                        }
+                        (_, Some(value)) => Some(misc_value(height, value)),
+                    };
+                    stored.map(|stored| (database, stored))
+                }
+            };
+            Ok((self.key, entry))
+        }
+    }
+
+    /// Stores each change in `entries`, in order.
+    pub fn apply_changes(entries: &mut Entries, changes: Vec<Change>) {
+        for (key, entry) in changes {
+            match entry {
+                Some(entry) => entries.insert(key, entry),
+                None => entries.remove(&key),
+            };
+        }
+    }
+
     /// Applies the logical `writes` of one block of `store` at `height` to
     /// `entries` (chapter 02 §2.5). Account fields of one address merge
     /// into the account row; fields not written in the block come from the
-    /// row stored before it.
+    /// row stored before it. On an error `entries` is unchanged.
     pub fn apply_block(
         entries: &mut Entries,
         store: &str,
         height: u64,
         writes: &[Write],
     ) -> Result<(), String> {
-        // Per address, the fields written this block, in nonce, code_hash,
-        // balance order; a delete or a zero write stores the zero field.
-        let mut account_updates: BTreeMap<[u8; 20], [Option<Vec<u8>>; ACCOUNT_FIELDS]> =
-            BTreeMap::new();
-        for write in writes {
-            let kind = if store == "evm" {
-                kind(&write.key)
-            } else {
-                Kind::Misc
-            };
-            match kind {
-                Kind::Nonce | Kind::CodeHash | Kind::Balance => {
-                    let addr: [u8; 20] = write.key[1..].try_into().expect("21-byte key");
-                    let update = account_updates.entry(addr).or_default();
-                    let (field, len) = match kind {
-                        Kind::Nonce => (FIELD_NONCE, 8),
-                        Kind::CodeHash => (FIELD_CODE_HASH, 32),
-                        _ => (FIELD_BALANCE, 32),
-                    };
-                    update[field] = Some(match &write.value {
-                        Some(value) => value.clone(),
-                        None => vec![0; len],
-                    });
-                }
-                Kind::Code => {
-                    let (database, pkey) = physical_key(store, &write.key);
-                    match write
-                        .value
-                        .as_deref()
-                        .and_then(|code| code_value(height, code))
-                    {
-                        Some(value) => entries.insert(pkey, (database, value)),
-                        None => entries.remove(&pkey),
-                    };
-                }
-                Kind::Storage => {
-                    let (database, pkey) = physical_key(store, &write.key);
-                    match write.value.as_deref() {
-                        Some(value) if *value != [0; 32] => {
-                            let slot: &[u8; 32] = value.try_into().map_err(|_| {
-                                format!("storage value is not 32 bytes: {} bytes", value.len())
-                            })?;
-                            entries.insert(
-                                pkey,
-                                (database, storage_value(height, slot).expect("nonzero")),
-                            );
-                        }
-                        _ => {
-                            entries.remove(&pkey);
-                        }
-                    }
-                }
-                Kind::Misc => {
-                    let (database, pkey) = physical_key(store, &write.key);
-                    match &write.value {
-                        Some(value) => entries.insert(pkey, (database, misc_value(height, value))),
-                        None => entries.remove(&pkey),
-                    };
-                }
-            }
-        }
-        for (addr, update) in account_updates {
-            let mut physical = b"evm/".to_vec();
-            physical.push(NONCE_PREFIX);
-            physical.extend_from_slice(&addr);
-            let mut row = entries
-                .get(&physical)
-                .map(|(_, stored)| AccountRow::parse(stored).unwrap_or_default())
-                .unwrap_or_default();
-            if let Some(nonce) = &update[FIELD_NONCE] {
-                row.nonce = nonce
-                    .clone()
-                    .try_into()
-                    .map_err(|_| format!("account field with a wrong length for {}", hex(&addr)))?;
-            }
-            if let Some(code_hash) = &update[FIELD_CODE_HASH] {
-                row.code_hash = code_hash
-                    .clone()
-                    .try_into()
-                    .map_err(|_| format!("account field with a wrong length for {}", hex(&addr)))?;
-            }
-            if let Some(balance) = &update[FIELD_BALANCE] {
-                row.balance = balance
-                    .clone()
-                    .try_into()
-                    .map_err(|_| format!("account field with a wrong length for {}", hex(&addr)))?;
-            }
-            match row.encode(height) {
-                Some(encoded) => entries.insert(physical, (Database::Account, encoded)),
-                None => entries.remove(&physical),
-            };
-        }
+        let mut parts = writes
+            .iter()
+            .map(|write| part(store, write))
+            .collect::<Result<Vec<_>, _>>()?;
+        parts.sort_by(|left, right| left.key.cmp(&right.key));
+        let changes = group(parts)
+            .into_iter()
+            .map(|update| {
+                let old = entries
+                    .get(&update.key)
+                    .map(|(_, stored)| stored.as_slice());
+                update.into_change(height, old)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        apply_changes(entries, changes);
         Ok(())
     }
 
@@ -583,13 +705,42 @@ mod tests {
         }
 
         #[test]
+        fn repeated_writes_keep_the_last() {
+            let mut entries = Entries::new();
+            apply_block(
+                &mut entries,
+                "evm",
+                1,
+                &[
+                    write(&nonce_key(&ADDR), &1u64.to_be_bytes()),
+                    write(&storage_key(&ADDR, &SLOT), &[1; 32]),
+                    write(&balance_key(&ADDR), &[2; 32]),
+                    write(&storage_key(&ADDR, &SLOT), &[3; 32]),
+                    write(&nonce_key(&ADDR), &4u64.to_be_bytes()),
+                ],
+            )
+            .expect("apply");
+            let row = AccountRow {
+                balance: [2; 32],
+                nonce: 4u64.to_be_bytes(),
+                code_hash: [0; 32],
+            };
+            let (_, account) = physical_key("evm", &nonce_key(&ADDR));
+            let (_, slot) = physical_key("evm", &storage_key(&ADDR, &SLOT));
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[&account].1, row.encode(1).expect("nonzero"));
+            assert_eq!(
+                entries[&slot].1,
+                storage_value(1, &[3; 32]).expect("nonzero")
+            );
+        }
+
+        #[test]
         fn wrong_lengths_error() {
             let mut entries = Entries::new();
             assert!(
                 apply_block(&mut entries, "evm", 1, &[write(&nonce_key(&ADDR), &[1])]).is_err()
             );
-            let mut bad_slot = vec![0; 53];
-            bad_slot[0] = 0x03;
             assert!(apply_block(
                 &mut entries,
                 "evm",
@@ -597,7 +748,27 @@ mod tests {
                 &[write(&storage_key(&ADDR, &SLOT), &[1, 2, 3])]
             )
             .is_err());
-            let _ = bad_slot;
+            assert!(apply_block(
+                &mut entries,
+                "evm",
+                1,
+                &[
+                    write(&storage_key(&ADDR, &SLOT), &[1, 2, 3]),
+                    write(&storage_key(&ADDR, &SLOT), &[1; 32])
+                ]
+            )
+            .is_err());
+            assert!(apply_block(
+                &mut entries,
+                "evm",
+                1,
+                &[
+                    write(&storage_key(&ADDR, &SLOT), &[1; 32]),
+                    write(&nonce_key(&ADDR), &[1])
+                ]
+            )
+            .is_err());
+            assert!(entries.is_empty());
         }
     }
 }

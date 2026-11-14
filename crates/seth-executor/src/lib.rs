@@ -205,16 +205,21 @@ impl FlatState {
         height: u64,
         writes: &[flat::Write],
     ) -> Result<(), String> {
-        let before = writes
+        let mut keys = writes
             .iter()
             .map(|write| flat::physical_key(store, &write.key).1)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(|key| {
-                let old = self.row(&key).map(Cow::into_owned);
-                (key, old)
-            })
             .collect::<Vec<_>>();
+        keys.par_sort_unstable();
+        keys.dedup();
+        let with_old = |key: Vec<u8>| {
+            let old = self.row(&key).map(Cow::into_owned);
+            (key, old)
+        };
+        let before = if keys.len() < PARALLEL_WRITES {
+            keys.into_iter().map(with_old).collect::<Vec<_>>()
+        } else {
+            keys.into_par_iter().map(with_old).collect()
+        };
         let held = before
             .iter()
             .map(|(key, _)| self.entries.contains_key(key))
@@ -590,22 +595,44 @@ pub fn plan_block(
             "engine returned the wrong number of outcomes".to_owned(),
         ));
     }
-    let mut cumulative = 0u64;
-    let receipts = decoded
+    let cumulative_gas = output
+        .outcomes
         .iter()
-        .zip(&output.outcomes)
-        .enumerate()
-        .map(|(index, (tx, outcome))| {
+        .scan(0u64, |cumulative, outcome| {
+            if let Outcome::Executed(result) = outcome {
+                *cumulative = cumulative.saturating_add(result.tx_gas_used());
+            }
+            Some(*cumulative)
+        })
+        .collect::<Vec<_>>();
+    let cumulative = cumulative_gas.last().copied().unwrap_or(0);
+    let to_receipt =
+        |(index, ((tx, outcome), cumulative)): (usize, ((&DecodedTx, &Outcome), &u64))| {
             let effective = effective_gas_price(tx, env.base_fee);
             match outcome {
-                Outcome::Rejected => rejected(tx, index as u64, cumulative, effective),
+                Outcome::Rejected => rejected(tx, index as u64, *cumulative, effective),
                 Outcome::Executed(result) => {
-                    cumulative = cumulative.saturating_add(result.tx_gas_used());
-                    receipt(tx, index as u64, cumulative, effective, result)
+                    receipt(tx, index as u64, *cumulative, effective, result)
                 }
             }
-        })
-        .collect();
+        };
+    let receipts = if decoded.len() < PARALLEL_TXS {
+        decoded
+            .iter()
+            .zip(&output.outcomes)
+            .zip(&cumulative_gas)
+            .enumerate()
+            .map(to_receipt)
+            .collect()
+    } else {
+        decoded
+            .par_iter()
+            .zip(&output.outcomes)
+            .zip(&cumulative_gas)
+            .enumerate()
+            .map(to_receipt)
+            .collect()
+    };
     let writes = diff_writes(state, absent, &output.changes)?;
     Ok(Planned {
         receipts,

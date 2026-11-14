@@ -56,6 +56,9 @@ fn hook(
 
 /// `later`'s changes applied over `earlier`'s.
 pub fn merge(mut earlier: Changes, later: Changes) -> Changes {
+    if earlier.is_empty() {
+        return later;
+    }
     for (address, change) in later {
         match earlier.get_mut(&address) {
             Some(before) if !change.storage_reset => {

@@ -15,13 +15,14 @@ use seth_engine::{
     effective_gas_price, AccountChange, Engine, Env, Natives, Outcome, Overlay, PreState,
     Sequential,
 };
-use seth_evm_tx::{check_chain_id, decode, DecodedTx, TxError};
+use seth_evm_tx::{check_chain_id, decode, TxError};
 use seth_lthash::LtHash;
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
-use seth_types::OrderedBlock;
+use seth_types::{BlockContext, OrderedBlock};
 
 pub use revm::state::AccountInfo;
 pub use seth_engine::{NoNatives, SpecId};
+pub use seth_evm_tx::DecodedTx;
 
 // Below these sizes, sender recovery and lattice hashing stay on the
 // calling thread, where they cost less than waking the thread pool.
@@ -584,9 +585,21 @@ pub fn plan_block(
     block: &OrderedBlock,
     chain: &ChainSpec,
 ) -> Result<Planned, BlockError> {
-    if block.context.gas_limit == 0 {
-        return Err(BlockError::ZeroGasLimit);
-    }
+    let decoded = decode_block(&block.txs, chain)?;
+    plan_decoded(
+        engine,
+        natives,
+        state,
+        absent,
+        &block.context,
+        &decoded,
+        chain,
+    )
+}
+
+/// Decodes a block's transactions and recovers their senders, which needs
+/// no state, so it can run before the block's turn to execute.
+pub fn decode_block(txs: &[Vec<u8>], chain: &ChainSpec) -> Result<Vec<DecodedTx>, BlockError> {
     let decode_one = |(index, raw): (usize, &Vec<u8>)| {
         decode(raw)
             .map_err(|error| BlockError::InvalidTx {
@@ -596,30 +609,38 @@ pub fn plan_block(
             })
             .and_then(|tx| validate_decoded(index, tx, chain))
     };
-    let decoded = if block.txs.len() < PARALLEL_TXS {
-        block
-            .txs
-            .iter()
-            .enumerate()
-            .map(decode_one)
-            .collect::<Vec<_>>()
+    if txs.len() < PARALLEL_TXS {
+        txs.iter().enumerate().map(decode_one).collect()
     } else {
-        block.txs.par_iter().enumerate().map(decode_one).collect()
+        txs.par_iter().enumerate().map(decode_one).collect()
     }
-    .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
+}
 
+/// Executes a block of transactions [`decode_block`] decoded on `state`
+/// without changing it.
+pub fn plan_decoded(
+    engine: &dyn Engine,
+    natives: &dyn Natives,
+    state: &FlatState,
+    absent: &Absent,
+    context: &BlockContext,
+    decoded: &[DecodedTx],
+    chain: &ChainSpec,
+) -> Result<Planned, BlockError> {
+    if context.gas_limit == 0 {
+        return Err(BlockError::ZeroGasLimit);
+    }
     let env = Env {
         chain_id: chain.chain_id,
         spec: chain.spec,
-        number: block.context.number,
-        timestamp: block.context.timestamp,
-        gas_limit: block.context.gas_limit,
-        coinbase: Address::from(block.context.coinbase),
-        base_fee: u64::try_from(U256::from_be_slice(&block.context.base_fee))
+        number: context.number,
+        timestamp: context.timestamp,
+        gas_limit: context.gas_limit,
+        coinbase: Address::from(context.coinbase),
+        base_fee: u64::try_from(U256::from_be_slice(&context.base_fee))
             .map_err(|_| BlockError::Internal("base fee exceeds u64".to_owned()))?,
-        prevrandao: B256::from(block.context.prevrandao),
-        parent_hash: B256::from(block.context.parent_hash),
+        prevrandao: B256::from(context.prevrandao),
+        parent_hash: B256::from(context.parent_hash),
     };
     for (index, tx) in decoded.iter().enumerate() {
         let effective = effective_gas_price(tx, env.base_fee);
@@ -643,7 +664,7 @@ pub fn plan_block(
     };
     let start: &dyn PreState = if begun.is_empty() { &pre } else { &over };
     let mut output = engine
-        .execute(&env, &decoded, start, natives)
+        .execute(&env, decoded, start, natives)
         .map_err(internal)?;
     let changes = seth_engine::merge(begun, std::mem::take(&mut output.changes));
     let over = Overlay {

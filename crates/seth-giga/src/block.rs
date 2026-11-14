@@ -5,11 +5,12 @@ use alloy_primitives::{hex, keccak256, U256};
 use seth_engine::Engine;
 use seth_engine::{Natives, NoNatives};
 use seth_executor::{
-    plan_block, AccountInfo, BlockError, BlockOutput, ChainSpec, FlatState, Planned, SpecId,
+    decode_block, plan_decoded, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
+    FlatState, Planned, SpecId,
 };
 use seth_gov::Governance;
 use seth_state_layout::flat::{physical_key, Write};
-use seth_types::{BlockContext, OrderedBlock};
+use seth_types::BlockContext;
 use std::sync::Arc;
 
 use crate::apphash::{bud_hash, bud_payload, receipt_hash, AppHashData, Budlet, Hash, Receipt};
@@ -107,8 +108,27 @@ pub fn execute(
     tip: &Tip,
     block: Block,
 ) -> Result<Executed, ExecuteError> {
-    let plan = plan(engine, state, network, tip, block)?;
+    let plan = plan(engine, state, network, tip, decode(network, block))?;
     commit(state, network, tip, plan)
+}
+
+/// A block with its transactions decoded and their senders recovered.
+pub struct Decoded {
+    block: Block,
+    txs: Result<Vec<DecodedTx>, BlockError>,
+}
+
+impl Decoded {
+    pub fn block(&self) -> &Block {
+        &self.block
+    }
+}
+
+/// Decodes `block`'s transactions for [`plan`]. It needs no state, so it
+/// can run while earlier blocks execute.
+pub fn decode(network: &Network, block: Block) -> Decoded {
+    let txs = decode_block(&block.txs, &network.evm);
+    Decoded { block, txs }
 }
 
 /// A block executed against a state, with the rows it reads, not yet applied.
@@ -128,28 +148,27 @@ pub fn plan(
     state: &FlatState,
     network: &Network,
     tip: &Tip,
-    block: Block,
+    Decoded { block, txs }: Decoded,
 ) -> Result<Plan, ExecuteError> {
-    let ordered = OrderedBlock {
-        context: BlockContext {
-            number: block.height,
-            timestamp: block.timestamp,
-            gas_limit: network.gas_limit,
-            chain_id: network.evm.chain_id,
-            coinbase: [0; 20],
-            base_fee: [0; 32],
-            prevrandao: keccak256(block.timestamp.to_be_bytes()).0,
-            parent_hash: tip.block_hash,
-        },
-        txs: block.txs,
+    let txs = txs.map_err(ExecuteError::Invalid)?;
+    let context = BlockContext {
+        number: block.height,
+        timestamp: block.timestamp,
+        gas_limit: network.gas_limit,
+        chain_id: network.evm.chain_id,
+        coinbase: [0; 20],
+        base_fee: [0; 32],
+        prevrandao: keccak256(block.timestamp.to_be_bytes()).0,
+        parent_hash: tip.block_hash,
     };
     let funded = AccountInfo::from_balance(network.missing_account_balance);
-    let planned = plan_block(
+    let planned = plan_decoded(
         engine,
         network.natives(),
         state,
         &move |_| Some(funded.clone()),
-        &ordered,
+        &context,
+        &txs,
         &network.evm,
     )
     .map_err(ExecuteError::Invalid)?;

@@ -20,7 +20,7 @@ use seth_blockstm::BlockStm;
 use seth_engine::{Engine, Natives, NoNatives, Sequential};
 use seth_executor::{AccountInfo, ChainSpec, FlatState, Layer, Receipt, Rows};
 use seth_giga::apphash::Hash;
-use seth_giga::block::{commit, plan, Block, ExecuteError, Network, Plan, Tip};
+use seth_giga::block::{commit, decode, plan, Block, Decoded, ExecuteError, Network, Plan, Tip};
 use seth_giga::governance;
 use seth_p2p::autobahn::AppQc;
 use seth_p2p::follow::{Epochs, Follower, Genesis, RoadBlock, EPOCH_LENGTH};
@@ -59,6 +59,8 @@ const QUEUED_APP_QCS: usize = 64;
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// Checked roads between saves of the state to `--data`.
 const SAVE_EVERY: u64 = 1000;
+/// Roads decoded ahead of the one executing.
+const DECODED_AHEAD: usize = 4;
 /// Why the follower refuses transactions sent to it without `--forward`.
 const REFUSAL: &str = "this node takes no transactions; start it with --forward to send them on";
 
@@ -141,37 +143,24 @@ struct Chain {
 impl Chain {
     /// Executes `road` on the chain without changing it, for
     /// [`Chain::extend`] to apply.
-    fn plan(&self, road: RoadBlock) -> std::result::Result<Planned, Halt> {
-        let index = road.road.index();
-        let timestamp = road
-            .road
-            .header
-            .timestamp
-            .as_ref()
-            .and_then(|t| u64::try_from(t.seconds?).ok())
-            .ok_or_else(|| invalid(format!("road {index} has no timestamp")))?;
-        let txs = road
-            .blocks
-            .into_iter()
-            .flat_map(|b| b.payload.map(|p| p.txs).unwrap_or_default())
-            .collect();
-        let block = Block {
-            height: index,
+    fn plan(&self, road: Decoded) -> Planned {
+        let Block {
+            height,
             timestamp,
-            hash: road.road.hash,
-            txs,
-        };
-        let txs = block.txs.clone();
+            hash,
+            ref txs,
+        } = *road.block();
+        let txs = txs.clone();
         let started = Instant::now();
-        let plan = plan(&*self.engine, &self.state, &self.network, &self.tip, block);
-        Ok(Planned {
-            index,
+        let plan = plan(&*self.engine, &self.state, &self.network, &self.tip, road);
+        Planned {
+            index: height,
             timestamp,
-            hash: road.road.hash,
+            hash,
             txs,
             plan,
             started,
-        })
+        }
     }
 
     /// Extends the chain with a road [`Chain::plan`] executed on it.
@@ -393,6 +382,66 @@ struct Saving {
     road: u64,
     started: Instant,
     done: thread::JoinHandle<store::Result<Arc<dyn Rows>>>,
+}
+
+/// The block a road orders, its lanes' transactions in order.
+fn road_block(road: RoadBlock) -> Result<Block> {
+    let index = road.road.index();
+    let timestamp = road
+        .road
+        .header
+        .timestamp
+        .as_ref()
+        .and_then(|t| u64::try_from(t.seconds?).ok())
+        .ok_or_else(|| invalid(format!("road {index} has no timestamp")))?;
+    let txs = road
+        .blocks
+        .into_iter()
+        .flat_map(|b| b.payload.map(|p| p.txs).unwrap_or_default())
+        .collect();
+    Ok(Block {
+        height: index,
+        timestamp,
+        hash: road.road.hash,
+        txs,
+    })
+}
+
+/// Fetches roads from `follower` and decodes their transactions ahead of
+/// execution, until `roads` closes or a road fails to arrive.
+async fn decode_roads<E: Epochs + Send + 'static>(
+    mut follower: Follower<E>,
+    network: Network,
+    roads: mpsc::Sender<Result<Decoded>>,
+) {
+    loop {
+        let fetched = tokio::time::timeout(STALL, follower.next()).await;
+        let block = match fetched {
+            Ok(road) => road.and_then(road_block),
+            Err(_) => Err(Error::new(ErrorKind::TimedOut, "no road for a minute")),
+        };
+        let decoded = match block {
+            Ok(block) => {
+                let network = network.clone();
+                let decoded = tokio::task::spawn_blocking(move || decode(&network, block));
+                decoded.await.map_err(invalid)
+            }
+            Err(e) => Err(e),
+        };
+        let failed = decoded.is_err();
+        if roads.send(decoded).await.is_err() || failed {
+            return;
+        }
+    }
+}
+
+/// Aborts a task when dropped.
+struct Aborting<T>(JoinHandle<T>);
+
+impl<T> Drop for Aborting<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// A road executed on the chain, not yet applied to it.
@@ -830,7 +879,10 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
         let follower = tokio::time::timeout(DIAL_TIMEOUT, follower)
             .await
             .map_err(|_| Error::new(ErrorKind::TimedOut, "no FullCommitQC stream"))??;
-        let mut follower = follower.with_others(others);
+        let follower = follower.with_others(others);
+        let (roads_tx, mut roads) = mpsc::channel(DECODED_AHEAD);
+        let network = rpc.chain().network.clone();
+        let _decoding = Aborting(tokio::spawn(decode_roads(follower, network, roads_tx)));
         let (mut logged, mut logged_road) = (Instant::now(), next);
         loop {
             let awaits = {
@@ -845,10 +897,11 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 await_app_qc(rpc, &mut rx).await?;
                 continue;
             }
-            let road = tokio::time::timeout(STALL, follower.next())
+            let road = roads
+                .recv()
                 .await
-                .map_err(|_| Error::new(ErrorKind::TimedOut, "no road for a minute"))??;
-            let planned = rpc.chain().plan(road)?;
+                .ok_or_else(|| invalid("road stream ended"))??;
+            let planned = rpc.chain().plan(road);
             {
                 let mut chain = rpc.chain_mut();
                 chain.extend(planned)?;

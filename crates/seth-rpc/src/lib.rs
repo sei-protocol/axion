@@ -87,6 +87,11 @@ pub trait Chain: Send + Sync + 'static {
     /// Takes a raw transaction for inclusion and returns its hash.
     fn submit(&mut self, raw: Vec<u8>) -> Result<[u8; 32], String>;
 
+    /// Why the chain refuses every transaction, if it does.
+    fn refusal(&self) -> Option<&'static str> {
+        None
+    }
+
     /// The sender's next nonce, counting transactions not yet in a block.
     fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
         self.state().nonce(sender)
@@ -466,11 +471,15 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
             let raw = bytes(arg(&args(&params), 0)?)?;
             match &rpc.forward {
                 Some(client) => forward(client, &raw).await,
-                None => rpc
-                    .chain_mut()
-                    .submit(raw)
-                    .map(|hash| data(&hash))
-                    .map_err(failed),
+                None => {
+                    if let Some(refusal) = rpc.chain().refusal() {
+                        return Err(failed(refusal));
+                    }
+                    rpc.chain_mut()
+                        .submit(raw)
+                        .map(|hash| data(&hash))
+                        .map_err(failed)
+                }
             }
         })
         .expect("method names are unique");

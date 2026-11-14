@@ -58,6 +58,8 @@ const QUEUED_APP_QCS: usize = 64;
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// Checked roads between saves of the state to `--data`.
 const SAVE_EVERY: u64 = 1000;
+/// Why the follower refuses transactions sent to it without `--forward`.
+const REFUSAL: &str = "this node takes no transactions; start it with --forward to send them on";
 
 fn invalid(e: impl ToString) -> Error {
     Error::new(ErrorKind::InvalidData, e.to_string())
@@ -314,7 +316,7 @@ impl Chain {
     fn save(&mut self) -> std::result::Result<(), Halt> {
         let started = Instant::now();
         if let Some(base) = self.write()? {
-            self.rebase(base, started);
+            self.rebase(base, started.elapsed());
         }
         Ok(())
     }
@@ -334,10 +336,12 @@ impl Chain {
         Ok(Some(base))
     }
 
-    /// Moves the state onto the rows [`Chain::write`] saved.
-    fn rebase(&mut self, base: Arc<dyn Rows>, started: Instant) {
+    /// Moves the state onto the rows [`Chain::write`] saved, which took
+    /// `written` to write.
+    fn rebase(&mut self, base: Arc<dyn Rows>, written: Duration) {
+        let started = Instant::now();
         self.state.rebase(base);
-        Metrics::add_nanos(&METRICS.save_nanos, started.elapsed());
+        Metrics::add_nanos(&METRICS.save_nanos, written + started.elapsed());
         METRICS.saves.fetch_add(1, Relaxed);
         self.saved = self.next - 1;
     }
@@ -348,8 +352,9 @@ impl Chain {
 fn save(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
     let started = Instant::now();
     let base = rpc.chain().write()?;
+    let written = started.elapsed();
     if let Some(base) = base {
-        rpc.chain_mut().rebase(base, started);
+        rpc.chain_mut().rebase(base, written);
     }
     Ok(())
 }
@@ -407,7 +412,11 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn submit(&mut self, _raw: Vec<u8>) -> std::result::Result<[u8; 32], String> {
-        Err("this node takes no transactions; start it with --forward to send them on".into())
+        Err(REFUSAL.into())
+    }
+
+    fn refusal(&self) -> Option<&'static str> {
+        Some(REFUSAL)
     }
 
     fn absent(&self, _address: Address) -> Option<AccountInfo> {

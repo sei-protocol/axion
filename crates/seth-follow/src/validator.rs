@@ -1,0 +1,228 @@
+//! Runs the follower as a committee member: the [`Node`] takes part in
+//! consensus with the other members while the follower executes the roads
+//! they finalise and app-votes for each.
+
+use std::io::{Error, ErrorKind, Result};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use seth_p2p::autobahn::Timestamp;
+use seth_p2p::giga::{client_config, server_config};
+use seth_p2p::handshake::{handshake_as_validator, Peer as Remote, Validator};
+use seth_p2p::mux::Mux;
+use seth_p2p::verify::Epoch;
+use seth_p2p::{ed25519, serve};
+use seth_validator::mempool::Limits;
+use seth_validator::node::{Config, Node};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::{invalid, Peer, DIAL_TIMEOUT, RECONNECT};
+
+/// The most transactions this member's mempool holds.
+const MEMPOOL: usize = 10_000;
+/// How often the member tries to produce a lane block and to propose.
+const TICK: Duration = Duration::from_millis(50);
+
+/// What `--validator-*` options configure.
+pub struct Options {
+    pub key: PathBuf,
+    /// Where other members connect to this one.
+    pub listen: String,
+    /// The address this member advertises in its handshake.
+    pub addr: String,
+    pub evm_rpc: String,
+    pub genesis: PathBuf,
+    pub view_timeout: Duration,
+}
+
+/// Opens the member in `dir` for `epoch`, and starts it, its listener and
+/// a connection to every other member in `peers`.
+pub async fn start(
+    opts: &Options,
+    dir: &Path,
+    node_seed: [u8; 32],
+    epoch: Epoch,
+    peers: &[Peer],
+) -> std::result::Result<Arc<Node>, String> {
+    let key =
+        seth_validator::key::load(&opts.key).map_err(|e| format!("{}: {e}", opts.key.display()))?;
+    if epoch.committee.member(&ed25519::public(&key)).is_none() {
+        return Err(format!("{} is not in the committee", opts.key.display()));
+    }
+    let genesis =
+        genesis_time(&opts.genesis).map_err(|e| format!("{}: {e}", opts.genesis.display()))?;
+    let node = Node::open(Config {
+        seed: key,
+        dir: dir.to_owned(),
+        epoch: epoch.clone(),
+        genesis,
+        view_timeout: opts.view_timeout,
+        limits: Limits {
+            txs: seth_p2p::verify::MAX_TXS,
+            gas_wanted: u64::MAX,
+            gas_estimated: u64::MAX,
+        },
+        mempool: MEMPOOL,
+        tick: TICK,
+    })
+    .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let listener = TcpListener::bind(&opts.listen)
+        .await
+        .map_err(|e| format!("validator on {}: {e}", opts.listen))?;
+    let me = Me {
+        node: node.clone(),
+        key,
+        node_seed,
+        addr: opts.addr.clone(),
+        evm_rpc: opts.evm_rpc.clone(),
+        epoch,
+    };
+    let me = Arc::new(me);
+    tokio::spawn({
+        let node = node.clone();
+        async move {
+            if let Err(e) = node.run().await {
+                eprintln!("validator stopped: {e}");
+                std::process::exit(1);
+            }
+        }
+    });
+    tokio::spawn(me.clone().accept(listener));
+    let own = ed25519::public(&node_seed);
+    for peer in peers.iter().filter(|p| p.node_key != own) {
+        tokio::spawn(me.clone().dial(peer.clone()));
+    }
+    Ok(node)
+}
+
+struct Me {
+    node: Arc<Node>,
+    key: [u8; 32],
+    node_seed: [u8; 32],
+    addr: String,
+    evm_rpc: String,
+    epoch: Epoch,
+}
+
+impl Me {
+    async fn handshake(
+        &self,
+        io: TcpStream,
+    ) -> Result<(seth_p2p::secret::SecretConnection<TcpStream>, [u8; 32])> {
+        let validator = Validator {
+            seed: &self.key,
+            evm_rpc: &self.evm_rpc,
+        };
+        let (conn, remote) = tokio::time::timeout(
+            DIAL_TIMEOUT,
+            handshake_as_validator(io, &self.node_seed, &self.addr, validator),
+        )
+        .await
+        .map_err(|_| Error::new(ErrorKind::TimedOut, "handshake timed out"))??;
+        Ok((conn, self.member(&remote)?))
+    }
+
+    fn member(&self, remote: &Remote) -> Result<[u8; 32]> {
+        let key = remote.validator.as_ref().map(|v| v.key);
+        key.filter(|k| *k != ed25519::public(&self.key) && self.epoch.committee.member(k).is_some())
+            .ok_or_else(|| invalid("peer is not another committee member"))
+    }
+
+    /// Serves every member that connects.
+    async fn accept(self: Arc<Self>, listener: TcpListener) {
+        loop {
+            let Ok((io, from)) = listener.accept().await else {
+                continue;
+            };
+            let me = self.clone();
+            tokio::spawn(async move {
+                let served = async {
+                    let (conn, key) = me.handshake(io).await?;
+                    let mux = Mux::new(server_config());
+                    let run = mux.clone();
+                    tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
+                    serve::serve_validator(&mux, key, me.node.clone()).await
+                };
+                if let Err(e) = served.await {
+                    eprintln!("validator connection from {from}: {e}");
+                }
+            });
+        }
+    }
+
+    /// Keeps a connection to `peer`, taking its consensus traffic.
+    async fn dial(self: Arc<Self>, peer: Peer) {
+        loop {
+            let dialled = async {
+                let io = TcpStream::connect(&peer.address).await?;
+                let (conn, key) = self.handshake(io).await?;
+                let mux = Mux::new(client_config());
+                let run = mux.clone();
+                let run = tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
+                let r = self.node.clone().run_peer(mux, key).await;
+                run.abort();
+                r
+            };
+            if let Err(e) = dialled.await {
+                eprintln!("validator {}: {e}", peer.address);
+            }
+            tokio::time::sleep(RECONNECT).await;
+        }
+    }
+}
+
+/// The `genesis_time` of a CometBFT genesis file, an RFC 3339 UTC time.
+fn genesis_time(path: &Path) -> Result<Timestamp> {
+    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?).map_err(invalid)?;
+    let time = doc["genesis_time"]
+        .as_str()
+        .ok_or_else(|| invalid("no genesis_time"))?;
+    parse_time(time).ok_or_else(|| invalid(format!("bad genesis_time {time}")))
+}
+
+fn parse_time(s: &str) -> Option<Timestamp> {
+    let s = s.strip_suffix('Z')?;
+    let (date, time) = s.split_once('T')?;
+    let mut d = date.splitn(3, '-').map(str::parse::<i64>);
+    let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
+    let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
+    let mut t = hms.splitn(3, ':').map(str::parse::<i64>);
+    let (h, min, sec) = (t.next()?.ok()?, t.next()?.ok()?, t.next()?.ok()?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&day) || h > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    if frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let nanos = format!("{frac:0<9}").parse::<i32>().ok()?;
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(Timestamp {
+        seconds: Some(days * 86_400 + h * 3600 + min * 60 + sec),
+        nanos: Some(nanos),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_time;
+
+    #[test]
+    fn parses_rfc3339_utc() {
+        let t = parse_time("2026-11-15T10:44:21.5Z").unwrap();
+        assert_eq!(
+            (t.seconds, t.nanos),
+            (Some(1_794_739_461), Some(500_000_000))
+        );
+        let t = parse_time("1970-01-01T00:00:00Z").unwrap();
+        assert_eq!((t.seconds, t.nanos), (Some(0), Some(0)));
+        assert!(parse_time("2026-13-01T00:00:00Z").is_none());
+        assert!(parse_time("2026-11-15T10:44:21").is_none());
+    }
+}

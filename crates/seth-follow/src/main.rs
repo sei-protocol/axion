@@ -41,6 +41,7 @@ mod metrics;
 mod recorder;
 mod storage;
 mod store;
+mod validator;
 use history::Road;
 use metrics::{Metrics, METRICS};
 use recorder::Recorder;
@@ -53,7 +54,8 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--fi
                      [--gas-limit GAS] [--chain-id ID] [--data DIR] [--metrics host:port] \
                      [--store redb|changelog] [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX] [--unsafe-skip-upgrades H[,H...]] \
-                     [--giga-test-upgrades]";
+                     [--giga-test-upgrades] [--validator-key FILE --validator-listen host:port \
+                     --validator-addr host:port --evm-rpc URL --genesis FILE [--view-timeout-ms MS]]";
 /// Roads of history kept without `--history`.
 const HISTORY: u64 = 100_000;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -150,6 +152,8 @@ struct Chain {
     /// Roads of history the store keeps for the RPC. Bounded, since their
     /// transactions are indexed in memory.
     history: u64,
+    /// The committee member app-voting for each executed road.
+    validator: Option<Arc<seth_validator::node::Node>>,
 }
 
 impl Chain {
@@ -233,6 +237,9 @@ impl Chain {
         };
         self.tip = executed.tip;
         self.head = Some(road);
+        if let Some(v) = &self.validator {
+            v.app_vote(index, executed.tip.app_hash);
+        }
         self.computed.insert(
             index,
             Computed {
@@ -606,6 +613,9 @@ async fn run() -> std::result::Result<(), String> {
     let mut backend = Backend::Redb;
     let (mut dump, mut app_hash, mut history) = (None, None, None);
     let (mut skip_upgrades, mut test_upgrades) = (Vec::new(), false);
+    let (mut v_key, mut v_listen, mut v_addr, mut evm_rpc, mut genesis) =
+        (None, None, None, None, None);
+    let mut view_timeout = Duration::from_millis(1500);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(USAGE);
         match arg.as_str() {
@@ -639,9 +649,31 @@ async fn run() -> std::result::Result<(), String> {
                 let hash = hex::decode(value()?).ok().and_then(|h| h.try_into().ok());
                 app_hash = Some(hash.ok_or(USAGE)?);
             }
+            "--validator-key" => v_key = Some(PathBuf::from(value()?)),
+            "--validator-listen" => v_listen = Some(value()?),
+            "--validator-addr" => v_addr = Some(value()?),
+            "--evm-rpc" => evm_rpc = Some(value()?),
+            "--genesis" => genesis = Some(PathBuf::from(value()?)),
+            "--view-timeout-ms" => {
+                view_timeout = Duration::from_millis(value()?.parse().map_err(|_| USAGE)?)
+            }
             _ => return Err(USAGE.into()),
         }
     }
+    let validator = match (v_key, v_listen, v_addr, evm_rpc, genesis) {
+        (Some(key), Some(listen), Some(addr), Some(evm_rpc), Some(genesis)) if data.is_some() => {
+            Some(validator::Options {
+                key,
+                listen,
+                addr,
+                evm_rpc,
+                genesis,
+                view_timeout,
+            })
+        }
+        (None, None, None, None, None) => None,
+        _ => return Err(USAGE.into()),
+    };
     if dump.is_some() != app_hash.is_some() || (dump.is_some() && data.is_none()) {
         return Err(USAGE.into());
     }
@@ -684,6 +716,7 @@ async fn run() -> std::result::Result<(), String> {
         saved: first_road - 1,
         saving: None,
         history: history.unwrap_or(HISTORY),
+        validator: None,
     };
     // Without --history, an older history beyond the default is refused
     // rather than dropped.
@@ -722,6 +755,12 @@ async fn run() -> std::result::Result<(), String> {
         chain.store = Some(store);
     }
     let seed = seed(data.as_deref()).map_err(|e| format!("node key: {e}"))?;
+    if let (Some(opts), Some(dir)) = (&validator, &data) {
+        let epoch = chain.epochs.epoch(chain.next);
+        let epoch = epoch.ok_or_else(|| format!("no committee for road {}", chain.next))?;
+        let dir = dir.join("validator");
+        chain.validator = Some(validator::start(opts, &dir, seed, epoch, &peers).await?);
+    }
     METRICS.next_road.store(chain.next, Relaxed);
     METRICS.checked_road.store(chain.checked, Relaxed);
     if let Some(addr) = metrics {
@@ -1075,6 +1114,7 @@ mod tests {
             signed: BTreeMap::new(),
             store: None,
             recorder: None,
+            validator: None,
             saved: 0,
             saving: None,
             history: HISTORY,

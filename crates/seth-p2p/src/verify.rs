@@ -5,8 +5,9 @@
 use std::fmt;
 
 use crate::autobahn::{
-    hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitVote, FullCommitQc, Hash,
-    LaneRange, MsgKind, Payload, PublicKey, RoadBlockHeader, Signature, Timestamp,
+    hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitVote, FullCommitQc, FullProposal,
+    FullTimeoutVote, Hash, LaneQc, LaneRange, MsgKind, Payload, PrepareQc, PrepareVote, Proposal,
+    PublicKey, RoadBlockHeader, Signature, SignedTimeoutVote, TimeoutQc, Timestamp,
 };
 use crate::ed25519;
 
@@ -101,6 +102,35 @@ impl Committee {
     }
 
     fn verify_qc(&self, hash: &Hash, sigs: &[Signature]) -> Result<()> {
+        self.verify_qc_at(hash, sigs, self.quorum())
+    }
+
+    /// The weight of faulty validators the committee tolerates: `3f < n`.
+    pub fn faulty(&self) -> u64 {
+        (self.total - 1) / 3
+    }
+
+    /// The leader of view `number` at road `index`: sha256 of both, big
+    /// endian, reduced mod the total weight and walked over the members.
+    pub fn leader(&self, index: u64, number: u64) -> [u8; 32] {
+        let mut seed = [0u8; 16];
+        seed[..8].copy_from_slice(&index.to_be_bytes());
+        seed[8..].copy_from_slice(&number.to_be_bytes());
+        let h = <sha2::Sha256 as sha2::Digest>::digest(seed);
+        let total = u128::from(self.total);
+        let mut y = h
+            .iter()
+            .fold(0u128, |r, b| ((r << 8) | u128::from(*b)) % total) as u64;
+        for m in &self.members {
+            if y < m.weight {
+                return m.key;
+            }
+            y -= m.weight;
+        }
+        unreachable!("y < total weight")
+    }
+
+    fn verify_qc_at(&self, hash: &Hash, sigs: &[Signature], quorum: u64) -> Result<()> {
         if sigs.len() > self.members.len() {
             bail!(
                 "{} signatures from {} validators",
@@ -124,8 +154,8 @@ impl Committee {
             signers.push(k);
             weight += m.weight;
         }
-        if weight < self.quorum() {
-            bail!("signature weight {weight} below quorum {}", self.quorum());
+        if weight < quorum {
+            bail!("signature weight {weight} below quorum {quorum}");
         }
         Ok(())
     }
@@ -333,6 +363,288 @@ pub fn verify_app_qc(q: &AppQc, ep: &Epoch) -> Result<AppProposal> {
     Ok(p.clone())
 }
 
+/// A consensus view: the road it decides and the attempt at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct View {
+    pub epoch: u64,
+    pub index: u64,
+    pub number: u64,
+}
+
+impl View {
+    pub fn next(self) -> Self {
+        Self {
+            number: self.number + 1,
+            ..self
+        }
+    }
+}
+
+/// Verifies a LaneQC against `c` and returns the hash of the header it certifies.
+pub fn verify_lane_qc(q: &LaneQc, c: &Committee) -> Result<Hash> {
+    let header = req(q.vote.as_ref(), "vote")?;
+    let hash = block_header_hash(header)?;
+    c.verify_qc_at(
+        &msg_hash(MsgKind::LaneVote, header),
+        &q.sigs,
+        c.faulty() + 1,
+    )?;
+    Ok(hash)
+}
+
+fn prepare_vote(v: &PrepareVote, ep: &Epoch) -> Result<(PrepareVote, View)> {
+    let header = road_header(req(v.header.as_ref(), "header")?)?;
+    let view = View {
+        epoch: header.epoch_index.unwrap(),
+        index: header.index.unwrap(),
+        number: req(v.view_number, "view_number")?,
+    };
+    ep.check(view.epoch, view.index)?;
+    let vote = PrepareVote {
+        header: Some(header),
+        view_number: Some(view.number),
+    };
+    Ok((vote, view))
+}
+
+/// Verifies a PrepareQC and returns the view it was formed in.
+pub fn verify_prepare_qc(q: &PrepareQc, ep: &Epoch) -> Result<View> {
+    let (vote, view) = prepare_vote(req(q.vote.as_ref(), "vote")?, ep)?;
+    ep.committee
+        .verify_qc(&msg_hash(MsgKind::PrepareVote, &vote), &q.sigs)?;
+    Ok(view)
+}
+
+/// Verifies a signed timeout vote and returns its signer, view and the view
+/// number of the latest PrepareQC it claims.
+fn timeout_vote(v: &SignedTimeoutVote, ep: &Epoch) -> Result<([u8; 32], View, Option<u64>)> {
+    let msg = req(v.msg.as_ref(), "msg")?;
+    let sig = req(v.sig.as_ref(), "sig")?;
+    let w = req(msg.view.as_ref(), "view")?;
+    let view = View {
+        epoch: req(w.epoch_index, "epoch_index")?,
+        index: req(w.index, "index")?,
+        number: req(w.number, "number")?,
+    };
+    ep.check(view.epoch, view.index)?;
+    let signer = key(&sig.key)?;
+    if ep.committee.member(&signer).is_none() {
+        bail!("timeout vote from a non-validator");
+    }
+    if !ed25519::verify(
+        &signer,
+        Some(TAG),
+        &msg_hash(MsgKind::TimeoutVote, msg),
+        &bytes(&sig.sig, "sig")?,
+    ) {
+        bail!("bad timeout vote signature");
+    }
+    Ok((signer, view, msg.latest_prepare_qc_view_number))
+}
+
+/// Checks that `qc` is present exactly when `number` is, and is the PrepareQC
+/// of that number in `view`'s road.
+fn latest_prepare_qc(
+    qc: &Option<PrepareQc>,
+    number: Option<u64>,
+    view: View,
+    ep: &Epoch,
+) -> Result<()> {
+    match (qc, number) {
+        (None, None) => Ok(()),
+        (Some(qc), Some(number)) => {
+            if verify_prepare_qc(qc, ep)? != (View { number, ..view }) {
+                bail!("latest PrepareQC of another view");
+            }
+            Ok(())
+        }
+        (None, Some(_)) => bail!("missing latest PrepareQC"),
+        (Some(_), None) => bail!("unnecessary latest PrepareQC"),
+    }
+}
+
+/// Verifies a timeout vote with the PrepareQC it carries; returns its signer and view.
+pub fn verify_full_timeout_vote(v: &FullTimeoutVote, ep: &Epoch) -> Result<([u8; 32], View)> {
+    let (signer, view, number) = timeout_vote(req(v.vote.as_ref(), "vote")?, ep)?;
+    latest_prepare_qc(&v.latest_prepare_qc, number, view, ep)?;
+    Ok((signer, view))
+}
+
+/// Verifies a TimeoutQC for road `index`, the one after the last CommitQC,
+/// and returns its view.
+pub fn verify_timeout_qc(q: &TimeoutQc, ep: &Epoch, index: u64) -> Result<View> {
+    let c = &ep.committee;
+    if q.votes.is_empty() || q.votes.len() > c.members().len() {
+        bail!("timeout QC of {} votes", q.votes.len());
+    }
+    let mut signers = Vec::with_capacity(q.votes.len());
+    let (mut weight, mut view, mut latest) = (0, None, None);
+    for v in &q.votes {
+        let (signer, got, number) = timeout_vote(v, ep)?;
+        if *view.get_or_insert(got) != got {
+            bail!("timeout votes of different views");
+        }
+        if signers.contains(&signer) {
+            bail!("duplicate timeout vote");
+        }
+        signers.push(signer);
+        weight += c.member(&signer).unwrap().weight;
+        latest = latest.max(number);
+    }
+    let view = view.unwrap();
+    if view.index != index {
+        bail!("timeout QC for road {}, want {index}", view.index);
+    }
+    if weight < c.quorum() {
+        bail!("timeout weight {weight} below quorum {}", c.quorum());
+    }
+    latest_prepare_qc(&q.latest_prepare_qc, latest, view, ep)?;
+    Ok(view)
+}
+
+fn nanos(t: &Timestamp) -> i128 {
+    i128::from(t.seconds.unwrap()) * i128::from(NANOS) + i128::from(t.nanos.unwrap())
+}
+
+/// The lane range a road header holds for `lane`, empty from 0 if it has none.
+fn range_of(h: Option<&RoadBlockHeader>, lane: ([u8; 32], u64)) -> Result<(u64, u64, Hash)> {
+    for r in h.into_iter().flat_map(|h| &h.lane_ranges) {
+        if self::lane(r)? == lane {
+            return Ok((
+                r.first.unwrap(),
+                r.next.unwrap(),
+                bytes(&r.last_hash, "last_hash")?,
+            ));
+        }
+    }
+    Ok((0, 0, Hash::default()))
+}
+
+/// What a proposal for the current view must agree with.
+pub struct ViewSpec<'a> {
+    pub epoch: &'a Epoch,
+    /// The header of the last CommitQC, if any.
+    pub committed: Option<&'a RoadBlockHeader>,
+    /// The timestamp the first road may carry.
+    pub genesis: &'a Timestamp,
+    pub view: View,
+    /// The view of the TimeoutQC that started this view, if one did.
+    pub timeout: Option<View>,
+    pub view_timeout: std::time::Duration,
+}
+
+/// Verifies the leader's proposal for `vs.view` and returns the proposal to
+/// prepare-vote for.
+pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal> {
+    let (ep, c) = (vs.epoch, &vs.epoch.committee);
+    let signed = req(p.proposal.as_ref(), "proposal")?;
+    let msg = req(signed.msg.as_ref(), "msg")?;
+    let proposal = Proposal {
+        header: Some(road_header(req(msg.header.as_ref(), "header")?)?),
+        view_number: Some(req(msg.view_number, "view_number")?),
+    };
+    let header = proposal.header.as_ref().unwrap();
+    let view = View {
+        epoch: header.epoch_index.unwrap(),
+        index: header.index.unwrap(),
+        number: proposal.view_number.unwrap(),
+    };
+    if view != vs.view {
+        bail!("proposal for view {view:?}, want {:?}", vs.view);
+    }
+    let earliest = match vs.committed {
+        Some(h) => nanos(&timestamp(&h.timestamp)?) + 1_000,
+        None => nanos(&timestamp(&Some(vs.genesis.clone()))?),
+    };
+    let latest = earliest + vs.view_timeout.as_nanos() as i128 * (i128::from(view.number) + 1);
+    if !(earliest..=latest).contains(&nanos(header.timestamp.as_ref().unwrap())) {
+        bail!("proposal timestamp outside the view's range");
+    }
+    let sig = req(signed.sig.as_ref(), "sig")?;
+    let signer = key(&sig.key)?;
+    if signer != c.leader(view.index, view.number) {
+        bail!("proposal not from the view's leader");
+    }
+    if !ed25519::verify(
+        &signer,
+        Some(TAG),
+        &msg_hash(MsgKind::Proposal, &proposal),
+        &bytes(&sig.sig, "sig")?,
+    ) {
+        bail!("bad proposal signature");
+    }
+    for q in &p.lane_qcs {
+        let h = req(q.vote.as_ref(), "lane QC vote")?;
+        req(h.block_number, "block_number")?;
+        let l = req(h.lane_id.as_ref(), "lane_id")?;
+        key(&l.validator)?;
+        req(l.joined, "joined")?;
+    }
+    let timeout = match &p.timeout_qc {
+        Some(q) => Some((q, verify_timeout_qc(q, ep, view.index)?)),
+        None => None,
+    };
+    if timeout.map(|t| t.1) != vs.timeout {
+        bail!("proposal with an inconsistent TimeoutQC");
+    }
+    if let Some(pqc) = timeout.and_then(|t| t.0.latest_prepare_qc.as_ref()) {
+        let vote = req(pqc.vote.as_ref(), "vote")?;
+        let want = Proposal {
+            header: Some(road_header(req(vote.header.as_ref(), "header")?)?),
+            view_number: Some(view.number),
+        };
+        if !p.lane_qcs.is_empty() || proposal != want {
+            bail!("proposal is not the reproposal its TimeoutQC requires");
+        }
+        return Ok(proposal);
+    }
+    ep.check(view.epoch, view.index)?;
+    for r in &header.lane_ranges {
+        let (k, joined) = lane(r)?;
+        if c.member(&k).is_none_or(|m| m.joined != joined) {
+            bail!("lane range for a lane outside the committee");
+        }
+    }
+    for m in c.members() {
+        let lane = (m.key, m.joined);
+        let (first, next, last) = range_of(Some(header), lane)?;
+        let (_, prev_next, prev_last) = range_of(vs.committed, lane)?;
+        if first != prev_next {
+            bail!("lane range starts at {first}, want {prev_next}");
+        }
+        if next - first > MAX_LANE_RANGE {
+            bail!("lane range of {} blocks", next - first);
+        }
+        if first == next {
+            if last != prev_last {
+                bail!("empty lane range with another last hash");
+            }
+            continue;
+        }
+        // sei-tendermint keys the QCs by lane, so the last one for a lane wins.
+        let qc = p
+            .lane_qcs
+            .iter()
+            .rev()
+            .find(|q| {
+                q.vote
+                    .as_ref()
+                    .and_then(|h| h.lane_id.as_ref())
+                    .is_some_and(|l| {
+                        l.validator.as_ref().and_then(|k| k.ed25519.as_deref()) == Some(&m.key[..])
+                            && l.joined == Some(m.joined)
+                    })
+            })
+            .ok_or(Error("missing lane QC".into()))?;
+        if qc.vote.as_ref().unwrap().block_number != Some(next - 1)
+            || verify_lane_qc(qc, c)? != last
+        {
+            bail!("lane QC for another block than the range ends at");
+        }
+    }
+    Ok(proposal)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use prost::Message;
@@ -482,5 +794,104 @@ pub(crate) mod tests {
         };
         assert!(Committee::new(vec![m, big]).is_err());
         assert_eq!(Committee::new(vec![m]).unwrap().quorum(), 1);
+    }
+
+    /// Leaders sei-tendermint picks for a committee of unequal weights.
+    #[test]
+    fn leader_matches_sei_tendermint() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/leader.json")).unwrap();
+        let key = |v: &serde_json::Value| -> [u8; 32] {
+            hex::decode(v.as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        let members = v["Members"].as_array().unwrap().iter().map(|m| Member {
+            key: key(&m["Key"]),
+            joined: 0,
+            weight: m["Weight"].as_u64().unwrap(),
+        });
+        let c = Committee::new(members.collect()).unwrap();
+        for l in v["Leaders"].as_array().unwrap() {
+            let (index, number) = (l["Index"].as_u64().unwrap(), l["Number"].as_u64().unwrap());
+            assert_eq!(
+                c.leader(index, number),
+                key(&l["Leader"]),
+                "{index}/{number}"
+            );
+        }
+    }
+
+    /// A proposal, its PrepareQC, a TimeoutQC over it and the reproposal that
+    /// follows, all built and accepted by sei-tendermint.
+    #[test]
+    fn views_match_sei_tendermint() {
+        use crate::autobahn::{Consensus, ConsensusMsg};
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/views.json")).unwrap();
+        let raw = |k: &str| hex::decode(v[k].as_str().unwrap()).unwrap();
+        let msg = |k: &str| ConsensusMsg::decode(&raw(k)[..]).unwrap().t.unwrap();
+        let members = v["Members"].as_array().unwrap().iter().map(|m| Member {
+            key: hex::decode(m["Key"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            joined: m["Joined"].as_u64().unwrap(),
+            weight: m["Weight"].as_u64().unwrap(),
+        });
+        let e: Vec<u64> = serde_json::from_value(v["Epoch"].clone()).unwrap();
+        let ep = Epoch {
+            index: e[0],
+            first_road: e[1],
+            next_road: e[2],
+            committee: Committee::new(members.collect()).unwrap(),
+        };
+        let genesis = Timestamp {
+            seconds: v["Genesis"].as_i64(),
+            nanos: Some(0),
+        };
+        let view = View {
+            epoch: e[0],
+            index: e[1],
+            number: 0,
+        };
+        let mut vs = ViewSpec {
+            epoch: &ep,
+            committed: None,
+            genesis: &genesis,
+            view,
+            timeout: None,
+            view_timeout: std::time::Duration::from_millis(1500),
+        };
+        let Consensus::Proposal(p) = msg("Proposal") else {
+            panic!()
+        };
+        verify_full_proposal(&p, &vs).unwrap();
+        vs.view_timeout = std::time::Duration::ZERO;
+        assert!(verify_full_proposal(&p, &vs).is_err());
+
+        let pqc = PrepareQc::decode(&raw("PrepareQC")[..]).unwrap();
+        assert_eq!(verify_prepare_qc(&pqc, &ep).unwrap(), view);
+        let Consensus::TimeoutVote(tv) = msg("TimeoutVote") else {
+            panic!()
+        };
+        assert_eq!(verify_full_timeout_vote(&tv, &ep).unwrap().1, view);
+        let Consensus::TimeoutQc(tqc) = msg("TimeoutQC") else {
+            panic!()
+        };
+        assert_eq!(verify_timeout_qc(&tqc, &ep, view.index).unwrap(), view);
+        assert!(verify_timeout_qc(&tqc, &ep, view.index + 1).is_err());
+
+        let Consensus::Proposal(rp) = msg("Reproposal") else {
+            panic!()
+        };
+        vs.view = view.next();
+        vs.view_timeout = std::time::Duration::from_millis(1500);
+        assert!(verify_full_proposal(&rp, &vs).is_err());
+        vs.timeout = Some(view);
+        let want = p.proposal.unwrap().msg.unwrap();
+        let got = verify_full_proposal(&rp, &vs).unwrap();
+        assert_eq!((got.header, got.view_number), (want.header, Some(1)));
     }
 }

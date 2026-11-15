@@ -614,15 +614,18 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
             }
             continue;
         }
+        // sei-tendermint keys the QCs by lane, so the last one for a lane wins.
         let qc = p
             .lane_qcs
             .iter()
+            .rev()
             .find(|q| {
                 q.vote
                     .as_ref()
                     .and_then(|h| h.lane_id.as_ref())
                     .is_some_and(|l| {
                         l.validator.as_ref().and_then(|k| k.ed25519.as_deref()) == Some(&m.key[..])
+                            && l.joined == Some(m.joined)
                     })
             })
             .ok_or(Error("missing lane QC".into()))?;

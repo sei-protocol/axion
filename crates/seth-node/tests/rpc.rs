@@ -244,11 +244,22 @@ async fn serves_the_ethereum_api() {
     assert_eq!(receipts[1], receipt);
     let by_hash = rpc_params![block["hash"].clone()];
     assert_eq!(get("eth_getBlockReceipts", by_hash).await, receipts);
+    let by_object = rpc_params![json!({"blockHash": block["hash"]})];
+    assert_eq!(get("eth_getBlockReceipts", by_object).await, receipts);
     let unknown = format!("0x{:064x}", 9);
-    assert_eq!(
-        get("eth_getBlockReceipts", rpc_params![unknown]).await,
-        Value::Null
-    );
+    for (method, params) in [
+        ("eth_getBlockReceipts", rpc_params![unknown.clone()]),
+        (
+            "eth_getBlockTransactionCountByHash",
+            rpc_params![unknown.clone()],
+        ),
+        (
+            "eth_getTransactionByBlockHashAndIndex",
+            rpc_params![unknown.clone(), "0x0"],
+        ),
+    ] {
+        assert_eq!(get(method, params).await, Value::Null, "{method}");
+    }
     let topic = format!("0x{:064x}", 7);
     let logs = get(
         "eth_getLogs",

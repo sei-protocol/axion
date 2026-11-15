@@ -381,6 +381,30 @@ async fn serves_a_request_beside_hundreds_in_flight() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn refuses_a_request_body_over_the_limit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let genesis = json!({"chain_id": CHAIN_ID, "gas_limit": 30_000_000, "alloc": []});
+    let data = std::env::temp_dir().join(format!("seth-node-body-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    let local = "127.0.0.1:0".parse().expect("addr");
+    let (addr, _server) = serve(rpc, local).await.expect("serve");
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let head = format!(
+        "POST / HTTP/1.1\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        seth_rpc::MAX_REQUEST_BODY + 1
+    );
+    stream.write_all(head.as_bytes()).await.expect("write");
+    let mut status = [0; 12];
+    let read = stream.read_exact(&mut status);
+    tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .expect("answered before the body")
+        .expect("read");
+    assert_eq!(&status, b"HTTP/1.1 413");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn simulations_leave_the_chain_unlocked() {
     let (rpc, call, _server) = spin("spin", "5b600056", "eth_estimateGas").await;
     let (started, mut longest) = (Instant::now(), Duration::ZERO);

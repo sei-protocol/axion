@@ -563,3 +563,239 @@ impl Consensus {
         Ok((header, qcs))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use seth_p2p::autobahn::Payload;
+    use seth_p2p::ed25519;
+    use seth_p2p::verify::{Committee, Member};
+
+    use super::*;
+    use crate::lanes::Lanes;
+
+    const T0: i64 = 1_700_000_000;
+
+    struct Net {
+        nodes: Vec<Consensus>,
+        seeds: Vec<[u8; 32]>,
+        stored: Vec<Option<Inner>>,
+        committed: Vec<Vec<CommitQc>>,
+    }
+
+    fn epoch(seeds: &[[u8; 32]]) -> Epoch {
+        let members = seeds.iter().map(|s| Member {
+            key: ed25519::public(s),
+            joined: 0,
+            weight: 1,
+        });
+        Epoch {
+            index: 3,
+            first_road: 10,
+            next_road: 1_000,
+            committee: Committee::new(members.collect()).unwrap(),
+        }
+    }
+
+    fn node(seeds: &[[u8; 32]], i: usize, inner: Option<Inner>) -> Consensus {
+        let genesis = Timestamp {
+            seconds: Some(T0),
+            nanos: Some(0),
+        };
+        Consensus::new(
+            seeds[i],
+            epoch(seeds),
+            genesis,
+            Duration::from_millis(1500),
+            None,
+            inner,
+        )
+        .unwrap()
+    }
+
+    fn now() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(T0 as u64) + Duration::from_millis(1)
+    }
+
+    impl Net {
+        fn new() -> Self {
+            let seeds: Vec<[u8; 32]> = (1..=4u8).map(|i| [i; 32]).collect();
+            Self {
+                nodes: (0..4).map(|i| node(&seeds, i, None)).collect(),
+                seeds,
+                stored: vec![None; 4],
+                committed: vec![Vec::new(); 4],
+            }
+        }
+
+        fn leader(&self) -> usize {
+            let l = self.nodes[0].leader();
+            self.nodes.iter().position(|n| n.key == l).unwrap()
+        }
+
+        /// Applies `step` at node `i`, then delivers everything sent to the
+        /// nodes `up` holds, until nothing is left to send.
+        fn run(&mut self, i: usize, step: Step, up: &[usize], drop_commits: bool) {
+            let mut queue = VecDeque::from([(i, step)]);
+            while let Some((i, step)) = queue.pop_front() {
+                if let Some(inner) = step.persist {
+                    self.stored[i] = Some(inner);
+                }
+                self.committed[i].extend(step.committed);
+                for out in step.send {
+                    if drop_commits && matches!(out, Out::Commit(_)) {
+                        continue;
+                    }
+                    for &j in up.iter().filter(|&&j| j != i) {
+                        let n = &mut self.nodes[j];
+                        let s = match out.clone() {
+                            Out::Prepare(v) => n.on_prepare_vote(v),
+                            Out::Commit(v) => n.on_commit_vote(v),
+                            Out::Timeout(v) => n.on_timeout_vote(v),
+                            Out::TimeoutQc(q) => n.on_timeout_qc(q),
+                        };
+                        queue.push_back((j, s.unwrap()));
+                    }
+                }
+            }
+        }
+
+        fn propose(&mut self, lane_qcs: &HashMap<[u8; 32], LaneQc>, up: &[usize]) -> FullProposal {
+            let l = self.leader();
+            let p = self.nodes[l].propose(now(), lane_qcs).unwrap().unwrap();
+            for &j in up {
+                let s = self.nodes[j].on_proposal(p.clone()).unwrap();
+                self.run(j, s, up, false);
+            }
+            p
+        }
+
+        fn time_out(&mut self, up: &[usize]) {
+            let v = self.nodes[up[0]].view();
+            for &j in up {
+                let s = self.nodes[j].on_view_timeout(v).unwrap();
+                self.run(j, s, up, false);
+            }
+        }
+    }
+
+    fn header(qc: &CommitQc) -> &RoadBlockHeader {
+        qc.vote.as_ref().unwrap().header.as_ref().unwrap()
+    }
+
+    const ALL: [usize; 4] = [0, 1, 2, 3];
+
+    #[test]
+    fn commits_a_road_with_a_lane_block() {
+        let mut net = Net::new();
+        let mut lanes: Vec<_> = net
+            .seeds
+            .iter()
+            .map(|s| {
+                let ids = net.seeds.iter().map(|s| {
+                    let id = LaneId {
+                        validator: Some(PublicKey {
+                            ed25519: Some(ed25519::public(s).to_vec()),
+                        }),
+                        joined: Some(0),
+                    };
+                    (id, 0)
+                });
+                Lanes::new(*s, ids).unwrap()
+            })
+            .collect();
+        let block = lanes[0]
+            .produce(Payload {
+                created_at: Some(Timestamp {
+                    seconds: Some(T0),
+                    nanos: Some(0),
+                }),
+                txs: vec![vec![1]],
+                total_gas_wanted: Some(21_000),
+                total_gas_estimated: Some(21_000),
+            })
+            .unwrap();
+        let h = block.msg.unwrap().header.unwrap();
+        let qc = LaneQc {
+            sigs: lanes[..2].iter().filter_map(|l| l.vote(&h).sig).collect(),
+            vote: Some(h.clone()),
+        };
+        let key = ed25519::public(&net.seeds[0]);
+        net.propose(&HashMap::from([(key, qc)]), &ALL);
+        for (i, c) in net.committed.iter().enumerate() {
+            assert_eq!(c.len(), 1, "node {i}");
+            assert_eq!(header(&c[0]).index, Some(10));
+            let (first, next, last) = lane_range(Some(header(&c[0])), (key, 0)).unwrap();
+            assert_eq!((first, next, last), (0, 1, block_header_hash(&h).unwrap()));
+        }
+        assert!(net.nodes.iter().all(|n| n.view().index == 11));
+        net.propose(&HashMap::new(), &ALL);
+        assert!(net.committed.iter().all(|c| c.len() == 2));
+    }
+
+    #[test]
+    fn a_view_without_a_leader_times_out() {
+        let mut net = Net::new();
+        let leader = net.leader();
+        let up: Vec<usize> = ALL.into_iter().filter(|&i| i != leader).collect();
+        net.time_out(&up);
+        for &i in &up {
+            assert_eq!(net.nodes[i].view().number, 1, "node {i}");
+        }
+        let qc = net.nodes[up[0]].inner.timeout_qc.clone().unwrap();
+        let s = net.nodes[leader].on_timeout_qc(qc).unwrap();
+        net.run(leader, s, &[leader], false);
+        assert_eq!(net.nodes[leader].view().number, 1);
+        net.propose(&HashMap::new(), &ALL);
+        assert!(net.committed.iter().all(|c| c.len() == 1));
+    }
+
+    #[test]
+    fn a_prepared_road_is_reproposed_after_a_timeout() {
+        let mut net = Net::new();
+        let l = net.leader();
+        let p = net.nodes[l]
+            .propose(now(), &HashMap::new())
+            .unwrap()
+            .unwrap();
+        for j in ALL {
+            let s = net.nodes[j].on_proposal(p.clone()).unwrap();
+            net.run(j, s, &ALL, true);
+        }
+        assert!(net.nodes.iter().all(|n| n.inner.prepare_qc.is_some()));
+        assert!(net.committed.iter().all(Vec::is_empty));
+        net.time_out(&ALL);
+        let rp = net.propose(&HashMap::new(), &ALL);
+        let msg = |p: &FullProposal| p.proposal.clone().unwrap().msg.unwrap();
+        assert_eq!(msg(&rp).header, msg(&p).header);
+        assert_eq!(msg(&rp).view_number, Some(1));
+        for c in &net.committed {
+            assert_eq!(header(&c[0]), msg(&p).header.as_ref().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_restarted_validator_does_not_vote_twice() {
+        let mut net = Net::new();
+        let l = net.leader();
+        let p = net.nodes[l]
+            .propose(now(), &HashMap::new())
+            .unwrap()
+            .unwrap();
+        let s = net.nodes[0].on_proposal(p.clone()).unwrap();
+        net.run(0, s, &[0], false);
+        let stored = net.stored[0].clone();
+        assert!(stored.as_ref().unwrap().prepare_vote.is_some());
+        let mut again = node(&net.seeds, 0, stored);
+        assert!(matches!(&again.rebroadcast()[..], [Out::Prepare(_)]));
+        assert!(again.on_proposal(p).unwrap().send.is_empty());
+        let v = again.view();
+        assert!(again
+            .on_view_timeout(v)
+            .unwrap()
+            .send
+            .iter()
+            .any(|o| matches!(o, Out::Timeout(_))));
+    }
+}

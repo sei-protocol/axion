@@ -328,19 +328,18 @@ impl History for RedbHistory {
     }
 
     fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>> {
-        let at = self
-            .txs
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(hash)
-            .copied();
-        let Some((number, index)) = at else {
+        let txs = self.txs.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(&(number, index)) = txs.get(hash) else {
             return Ok(None);
         };
-        let road = self
-            .road(number)?
+        // Held until the snapshot is taken, so a prune cannot land between.
+        let txn = self.db.begin_read()?;
+        drop(txs);
+        let road = open(&txn, ROADS)?
+            .and_then(|roads| roads.get(number).transpose())
+            .transpose()?
             .ok_or("indexed transaction without its road")?;
-        Ok(Some((road, index as usize)))
+        Ok(Some((history::decode(road.value())?, index as usize)))
     }
 
     fn sync(&self) -> Result<()> {

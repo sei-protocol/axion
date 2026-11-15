@@ -9,4 +9,5 @@ pub mod giga;
 pub mod handshake;
 pub mod mux;
 pub mod secret;
+pub mod serve;
 pub mod verify;

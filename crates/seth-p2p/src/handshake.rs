@@ -78,17 +78,57 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     seed: &[u8; 32],
     self_addr: Option<&str>,
 ) -> Result<(SecretConnection<S>, Peer)> {
-    let mut conn = SecretConnection::new(io).await?;
-    let msg = HandshakeMsg {
+    let conn = SecretConnection::new(io).await?;
+    let msg = node_msg(&conn.challenge, seed, self_addr.map(str::to_owned));
+    exchange(conn, msg).await
+}
+
+/// The secret key of a committee member and the EVM RPC URL it advertises.
+pub struct Validator<'a> {
+    pub seed: &'a [u8; 32],
+    pub evm_rpc: &'a str,
+}
+
+/// Runs a giga handshake as the committee member `validator`, reachable at
+/// `self_addr`, with the node key `seed`.
+pub async fn handshake_as_validator<S: AsyncRead + AsyncWrite + Unpin>(
+    io: S,
+    seed: &[u8; 32],
+    self_addr: &str,
+    validator: Validator<'_>,
+) -> Result<(SecretConnection<S>, Peer)> {
+    let conn = SecretConnection::new(io).await?;
+    let mut msg = node_msg(&conn.challenge, seed, Some(self_addr.to_owned()));
+    let signed = claim_sign_bytes(
+        &conn.challenge,
+        &ed25519::public(seed),
+        self_addr,
+        validator.evm_rpc,
+    );
+    msg.validator_auth_key = Some(ed25519::public(validator.seed).to_vec());
+    msg.validator_auth_sig =
+        Some(ed25519::sign(validator.seed, Some(VALIDATOR_TAG), &signed).to_vec());
+    msg.evm_rpc = Some(validator.evm_rpc.to_owned());
+    exchange(conn, msg).await
+}
+
+fn node_msg(challenge: &Challenge, seed: &[u8; 32], self_addr: Option<String>) -> HandshakeMsg {
+    HandshakeMsg {
         node_auth_key: Some(NodePublicKey {
             ed25519: ed25519::public(seed).to_vec(),
         }),
-        node_auth_sig: ed25519::sign(seed, None, &conn.challenge).to_vec(),
+        node_auth_sig: ed25519::sign(seed, None, challenge).to_vec(),
         sei_giga_connection: true,
-        self_addr: self_addr.map(str::to_owned),
+        self_addr,
         ..Default::default()
     }
-    .encode_to_vec();
+}
+
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    mut conn: SecretConnection<S>,
+    msg: HandshakeMsg,
+) -> Result<(SecretConnection<S>, Peer)> {
+    let msg = msg.encode_to_vec();
     let send = async {
         conn.writer.write_sized(&msg).await?;
         conn.writer.flush().await
@@ -222,6 +262,23 @@ mod tests {
         assert_eq!(a.self_addr.as_deref(), Some(addr.as_str()));
         assert_eq!(b.node_key, ed25519::public(&[1; 32]));
         assert!(a.giga && a.validator.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_validator_proves_its_claim() {
+        let addr = format!("mconn://{}@h:1", node_id(&ed25519::public(&[2; 32])));
+        let validator = Validator {
+            seed: &[3; 32],
+            evm_rpc: "http://v:8545",
+        };
+        let (a, b) = tokio::io::duplex(64);
+        let (a, _) = tokio::join!(
+            handshake(a, &[1; 32], None),
+            handshake_as_validator(b, &[2; 32], &addr, validator)
+        );
+        let claim = a.unwrap().1.validator.unwrap();
+        assert_eq!(claim.key, ed25519::public(&[3; 32]));
+        assert_eq!(claim.evm_rpc, "http://v:8545");
     }
 
     #[test]

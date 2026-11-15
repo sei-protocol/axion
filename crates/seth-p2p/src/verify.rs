@@ -573,6 +573,13 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     ) {
         bail!("bad proposal signature");
     }
+    for q in &p.lane_qcs {
+        let h = req(q.vote.as_ref(), "lane QC vote")?;
+        req(h.block_number, "block_number")?;
+        let l = req(h.lane_id.as_ref(), "lane_id")?;
+        key(&l.validator)?;
+        req(l.joined, "joined")?;
+    }
     let timeout = match &p.timeout_qc {
         Some(q) => Some((q, verify_timeout_qc(q, ep, view.index)?)),
         None => None,

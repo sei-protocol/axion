@@ -408,15 +408,8 @@ fn open_shard(dir: &Path, committed: u64) -> Result<(Log, Map)> {
         }
         kept = end;
     }
-    // A save's frames are synced before its tip, so only frames of the
-    // pending save may be torn.
-    if kept == end {
-        if let Some(seq) = bytes.get(end + 4..end + 12) {
-            let seq = u64::from_le_bytes(array(seq)?);
-            if seq <= committed {
-                return Err(format!("{}: corrupt frame of save {seq}", dir.display()).into());
-            }
-        }
+    if kept == end && is_corrupt(&bytes, end) {
+        return Err(format!("{}: corrupt frame at byte {end}", dir.display()).into());
     }
     let file = OpenOptions::new().create(true).append(true).open(&path)?;
     truncate(&file, kept, bytes.len())?;
@@ -476,6 +469,18 @@ fn frames(bytes: &[u8]) -> (Vec<Frame<'_>>, usize) {
         found.push((seq, payload, at));
     }
     (found, at)
+}
+
+/// Whether the frame at `at`, which failed its check, is followed by a valid
+/// one. A torn write leaves only a partial tail, so that is corruption.
+fn is_corrupt(bytes: &[u8], at: usize) -> bool {
+    let Some(len) = bytes.get(at..at + 4) else {
+        return false;
+    };
+    let next = at + HEADER + u32::from_le_bytes(len.try_into().unwrap()) as usize;
+    bytes
+        .get(next..)
+        .is_some_and(|rest| !frames(rest).0.is_empty())
 }
 
 /// Appends a row, or its deletion for `None`.
@@ -740,13 +745,31 @@ mod tests {
             let state = ChangelogState::open(&dir).unwrap();
             state.start_at(5, &tip(0), &LtHash::new()).unwrap();
             save(&state, 7, &[(keys[0].clone(), Some(row(1)))]);
+            save(&state, 8, &[(keys[0].clone(), Some(row(2)))]);
         }
         let log = dir.join(format!("s{}", shard(&keys[0]))).join(LOG);
         let mut bytes = fs::read(&log).unwrap();
-        *bytes.last_mut().unwrap() ^= 1;
+        bytes[HEADER] ^= 1;
         fs::write(&log, bytes).unwrap();
         let opened = ChangelogState::open(&dir).err().unwrap().to_string();
-        assert!(opened.contains("corrupt frame of save 2"), "{opened}");
+        assert!(opened.contains("corrupt frame at byte 0"), "{opened}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn drops_a_zeroed_tail() {
+        let dir = dir("zeroed");
+        let keys = keys(1);
+        {
+            let state = ChangelogState::open(&dir).unwrap();
+            state.start_at(5, &tip(0), &LtHash::new()).unwrap();
+            save(&state, 7, &[(keys[0].clone(), Some(row(1)))]);
+        }
+        let log = dir.join(format!("s{}", shard(&keys[0]))).join(LOG);
+        let mut file = OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(&[0; 4096]).unwrap();
+        let state = ChangelogState::open(&dir).unwrap();
+        assert_eq!(state.rows.get(&keys[0]), Some(row(1)));
         fs::remove_dir_all(&dir).unwrap();
     }
 

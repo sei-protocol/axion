@@ -4,10 +4,11 @@
 //! blocks, its lane and app votes, CommitQCs).
 
 use std::future::Future;
-use std::io::Result;
+use std::io::{Error, Result};
 use std::sync::Arc;
 
 use tokio::sync::broadcast;
+use tokio::task::JoinSet;
 
 use crate::autobahn::{
     AppQc, Block, CommitQc, ConsensusMsg, FullCommitQc, GetBlockReq, GetBlockResp, LaneBlockPos,
@@ -46,16 +47,18 @@ pub async fn serve<D: Data>(mux: &Mux, data: Arc<D>) -> Result<()> {
 }
 
 /// Offers `rpc` to the client again and again, handling each call on a task
-/// of its own.
+/// of its own. The tasks are aborted once this returns or is dropped.
 async fn each<D, F, Fut>(rpc: &Rpc, mux: &Mux, data: &Arc<D>, handle: F) -> Result<()>
 where
     D: Send + Sync + 'static,
     F: Fn(Stream, Arc<D>) -> Fut,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
+    let mut tasks = JoinSet::new();
     loop {
         let stream = rpc.serve(mux).await?;
-        tokio::spawn(handle(stream, data.clone()));
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(handle(stream, data.clone()));
     }
 }
 
@@ -97,6 +100,13 @@ async fn block<D: Data>(s: Stream, data: Arc<D>) -> Result<()> {
     .await
 }
 
+/// Votes a validator serves to a peer: those it holds, then the new ones.
+/// `new` is subscribed before `held` is read, so no vote falls between them.
+pub struct Votes<T> {
+    pub held: Vec<T>,
+    pub new: broadcast::Receiver<T>,
+}
+
 /// The consensus and availability state a committee member serves to the
 /// other members.
 pub trait Validator: Send + Sync + 'static {
@@ -108,11 +118,11 @@ pub trait Validator: Send + Sync + 'static {
         number: u64,
     ) -> impl Future<Output = Result<Option<SignedBlock>>> + Send;
 
-    /// The lane votes this validator signs from now on.
-    fn lane_votes(&self) -> broadcast::Receiver<SignedBlockHeader>;
+    /// The lane votes this validator holds, and those it signs from now on.
+    fn lane_votes(&self) -> Votes<SignedBlockHeader>;
 
-    /// The app votes this validator signs from now on.
-    fn app_votes(&self) -> broadcast::Receiver<SignedAppVote>;
+    /// The app votes this validator holds, and those it signs from now on.
+    fn app_votes(&self) -> Votes<SignedAppVote>;
 
     /// Waits for the CommitQC of road `next`, or of the first road still held
     /// if `next` was pruned.
@@ -167,14 +177,20 @@ async fn lane_proposals<V: Validator>(s: Stream, v: Arc<V>) -> Result<()> {
 
 async fn feed<T: Clone, M: prost::Message>(
     s: Stream,
-    mut items: broadcast::Receiver<T>,
+    votes: Votes<T>,
     wrap: impl Fn(T) -> M,
 ) -> Result<()> {
+    let Votes { held, mut new } = votes;
     s.recv_msg::<Empty>().await?;
+    for item in held {
+        s.send_msg(&wrap(item)).await?;
+    }
     loop {
-        match items.recv().await {
+        match new.recv().await {
             Ok(item) => s.send_msg(&wrap(item)).await?,
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                return Err(Error::other(format!("fell {n} votes behind")));
+            }
             Err(broadcast::error::RecvError::Closed) => return Ok(()),
         }
     }
@@ -202,7 +218,11 @@ fn invalid(msg: &str) -> std::io::Error {
 mod tests {
     use super::*;
     use crate::autobahn::{AppProposal, CommitQc, CommitVote, Payload, RoadBlockHeader};
-    use crate::giga::{get_block, stream_app_qcs, stream_full_commit_qcs, tests::pair};
+    use crate::giga::{
+        client_config, get_block, server_config, stream_app_qcs, stream_full_commit_qcs,
+        tests::pair,
+    };
+    use crate::secret::SecretConnection;
 
     struct Held;
 
@@ -257,15 +277,24 @@ mod tests {
             Ok((number < 3).then(SignedBlock::default))
         }
 
-        fn lane_votes(&self) -> broadcast::Receiver<SignedBlockHeader> {
-            self.lane_votes.subscribe()
+        fn lane_votes(&self) -> Votes<SignedBlockHeader> {
+            Votes {
+                new: self.lane_votes.subscribe(),
+                held: vec![],
+            }
         }
 
-        fn app_votes(&self) -> broadcast::Receiver<SignedAppVote> {
-            self.app_votes.subscribe()
+        fn app_votes(&self) -> Votes<SignedAppVote> {
+            Votes {
+                new: self.app_votes.subscribe(),
+                held: vec![],
+            }
         }
 
         async fn commit_qc(&self, next: u64) -> Result<CommitQc> {
+            if next >= FIRST + 2 {
+                std::future::pending::<()>().await;
+            }
             let header = RoadBlockHeader {
                 index: Some(next.max(FIRST)),
                 ..Default::default()
@@ -344,6 +373,49 @@ mod tests {
             let qc = s.recv_msg::<CommitQc>().await.unwrap();
             assert_eq!(qc.vote.unwrap().header.unwrap().index, Some(want));
         }
+    }
+
+    #[tokio::test]
+    async fn ends_its_handlers_with_the_connection() {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (a, b) = tokio::join!(SecretConnection::new(a), SecretConnection::new(b));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let (server, client) = (Mux::new(server_config()), Mux::new(client_config()));
+        tokio::spawn({
+            let m = server.clone();
+            async move { m.run(a.reader, a.writer).await }
+        });
+        let link = tokio::spawn({
+            let m = client.clone();
+            async move { m.run(b.reader, b.writer).await }
+        });
+        let (pushed, _received) = tokio::sync::mpsc::unbounded_channel();
+        let member = Arc::new(Member {
+            lane_votes: broadcast::channel(8).0,
+            app_votes: broadcast::channel(8).0,
+            pushed,
+        });
+        let served = tokio::spawn({
+            let member = member.clone();
+            async move { serve_validator(&server, [9; 32], member).await }
+        });
+
+        let s = STREAM_COMMIT_QCS.call(&client).await.unwrap();
+        s.send_msg(&Empty {}).await.unwrap();
+        for _ in 0..2 {
+            s.recv_msg::<CommitQc>().await.unwrap();
+        }
+        assert!(Arc::strong_count(&member) > 2);
+
+        link.abort();
+        assert!(served.await.unwrap().is_err());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while Arc::strong_count(&member) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the parked handler is dropped");
     }
 
     #[tokio::test]

@@ -133,6 +133,127 @@ pub struct AppQc {
     pub sigs: Vec<Signature>,
 }
 
+#[derive(Clone, PartialEq, Message)]
+pub struct View {
+    #[prost(uint64, optional, tag = "1")]
+    pub index: Option<u64>,
+    #[prost(uint64, optional, tag = "2")]
+    pub number: Option<u64>,
+    #[prost(uint64, optional, tag = "3")]
+    pub epoch_index: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Proposal {
+    #[prost(message, optional, tag = "7")]
+    pub header: Option<RoadBlockHeader>,
+    #[prost(uint64, optional, tag = "8")]
+    pub view_number: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct PrepareVote {
+    #[prost(message, optional, tag = "7")]
+    pub header: Option<RoadBlockHeader>,
+    #[prost(uint64, optional, tag = "8")]
+    pub view_number: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct TimeoutVote {
+    #[prost(message, optional, tag = "1")]
+    pub view: Option<View>,
+    #[prost(uint64, optional, tag = "2")]
+    pub latest_prepare_qc_view_number: Option<u64>,
+}
+
+macro_rules! signed {
+    ($($name:ident($msg:ty);)*) => {$(
+        #[derive(Clone, PartialEq, Message)]
+        pub struct $name {
+            #[prost(message, optional, tag = "1")]
+            pub msg: Option<$msg>,
+            #[prost(message, optional, tag = "2")]
+            pub sig: Option<Signature>,
+        }
+    )*};
+}
+
+signed! {
+    SignedBlock(Block);
+    SignedBlockHeader(BlockHeader);
+    SignedProposal(Proposal);
+    SignedPrepareVote(PrepareVote);
+    SignedCommitVote(CommitVote);
+    SignedTimeoutVote(TimeoutVote);
+    SignedAppVote(AppProposal);
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LaneQc {
+    #[prost(message, optional, tag = "1")]
+    pub vote: Option<BlockHeader>,
+    #[prost(message, repeated, tag = "2")]
+    pub sigs: Vec<Signature>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct PrepareQc {
+    #[prost(message, repeated, tag = "2")]
+    pub sigs: Vec<Signature>,
+    #[prost(message, optional, tag = "3")]
+    pub vote: Option<PrepareVote>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct TimeoutQc {
+    #[prost(message, optional, tag = "2")]
+    pub latest_prepare_qc: Option<PrepareQc>,
+    #[prost(message, repeated, tag = "3")]
+    pub votes: Vec<SignedTimeoutVote>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct FullTimeoutVote {
+    #[prost(message, optional, tag = "2")]
+    pub latest_prepare_qc: Option<PrepareQc>,
+    #[prost(message, optional, tag = "3")]
+    pub vote: Option<SignedTimeoutVote>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct FullProposal {
+    #[prost(message, repeated, tag = "2")]
+    pub lane_qcs: Vec<LaneQc>,
+    #[prost(message, optional, tag = "3")]
+    pub app_qc: Option<AppQc>,
+    #[prost(message, optional, tag = "4")]
+    pub timeout_qc: Option<TimeoutQc>,
+    #[prost(message, optional, tag = "5")]
+    pub proposal: Option<SignedProposal>,
+}
+
+/// A message of the consensus protocol, as validators broadcast it.
+#[derive(Clone, PartialEq, Message)]
+pub struct ConsensusMsg {
+    #[prost(oneof = "Consensus", tags = "1, 4, 5, 8, 9")]
+    pub t: Option<Consensus>,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum Consensus {
+    #[prost(message, tag = "1")]
+    Proposal(FullProposal),
+    #[prost(message, tag = "4")]
+    TimeoutVote(FullTimeoutVote),
+    #[prost(message, tag = "5")]
+    TimeoutQc(TimeoutQc),
+    #[prost(message, tag = "8")]
+    PrepareVote(SignedPrepareVote),
+    #[prost(message, tag = "9")]
+    CommitVote(SignedCommitVote),
+}
+
 #[derive(Clone, Copy, PartialEq, Message)]
 pub struct LaneBlockPos {
     #[prost(uint64, optional, tag = "1")]
@@ -167,10 +288,15 @@ pub fn hash(msg: &impl Message) -> Hash {
     Sha256::digest(msg.encode_to_vec()).into()
 }
 
-/// The `Msg` oneof fields that QCs sign.
+/// The fields of the `Msg` oneof, one per kind of signed message.
 #[derive(Clone, Copy)]
 pub enum MsgKind {
+    LaneProposal = 1,
+    LaneVote = 2,
+    Proposal = 3,
+    TimeoutVote = 6,
     AppVote = 7,
+    PrepareVote = 8,
     CommitVote = 9,
 }
 
@@ -185,4 +311,48 @@ pub fn msg_hash(kind: MsgKind, msg: &impl Message) -> Hash {
     prost::encoding::encode_varint(msg.encoded_len() as u64, &mut buf);
     msg.encode(&mut buf).expect("Vec grows");
     Sha256::digest(buf).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ed25519, verify::TAG};
+
+    /// Consensus messages encoded, hashed and signed by sei-tendermint.
+    #[test]
+    fn consensus_messages_match_sei_tendermint() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/consensus.json")).unwrap();
+        for v in vectors.as_array().unwrap() {
+            let raw = |k: &str| hex::decode(v[k].as_str().unwrap()).unwrap();
+            let encoded = raw("ConsensusMsg");
+            let msg = ConsensusMsg::decode(&encoded[..]).unwrap();
+            assert_eq!(msg.encode_to_vec(), encoded, "{}", v["Kind"]);
+            let timeout =
+                |m: SignedTimeoutVote| (msg_hash(MsgKind::TimeoutVote, &m.msg.unwrap()), m.sig);
+            let (hash, sig) = match msg.t.unwrap() {
+                Consensus::Proposal(m) => {
+                    let p = m.proposal.unwrap();
+                    (msg_hash(MsgKind::Proposal, &p.msg.unwrap()), p.sig)
+                }
+                Consensus::PrepareVote(m) => {
+                    (msg_hash(MsgKind::PrepareVote, &m.msg.unwrap()), m.sig)
+                }
+                Consensus::CommitVote(m) => (msg_hash(MsgKind::CommitVote, &m.msg.unwrap()), m.sig),
+                Consensus::TimeoutVote(m) => timeout(m.vote.unwrap()),
+                Consensus::TimeoutQc(m) => timeout(m.votes.into_iter().next().unwrap()),
+            };
+            assert_eq!(hash.to_vec(), raw("Hash"), "{}", v["Kind"]);
+            assert_eq!(Sha256::digest(raw("Msg")).to_vec(), raw("Hash"));
+            let sig = sig.unwrap();
+            assert_eq!(sig.key.unwrap().ed25519.unwrap(), raw("Key"));
+            let key = raw("Key").try_into().unwrap();
+            let bytes = sig.sig.unwrap().try_into().unwrap();
+            assert!(
+                ed25519::verify(&key, Some(TAG), &hash, &bytes),
+                "{}",
+                v["Kind"]
+            );
+        }
+    }
 }

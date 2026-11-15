@@ -10,7 +10,7 @@ use crate::autobahn::{
 };
 use crate::ed25519;
 
-const TAG: &[u8] = b"sei_giga_autobahn";
+pub(crate) const TAG: &[u8] = b"sei_giga_autobahn";
 const MAX_VALIDATORS: usize = 100;
 const MAX_LANE_RANGE: u64 = 10;
 const MAX_TXS: usize = 2000;

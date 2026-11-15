@@ -16,6 +16,7 @@ members = [
     "crates/seth-gov",
     "crates/seth-rpc",
     "crates/seth-types",
+    "crates/seth-wal",
     "crates/seth-conformance",
     "parity/giga",
     "parity/seth",

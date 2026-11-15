@@ -551,6 +551,7 @@ impl seth_rpc::Chain for Chain {
 
     fn submit(&mut self, raw: Vec<u8>) -> std::result::Result<[u8; 32], String> {
         let node = self.validator.as_ref().ok_or(REFUSAL)?;
+        // Giga roads execute at a zero base fee.
         let tx = seth_executor::admit(&raw, &self.network.evm, 0).map_err(|e| format!("{e:?}"))?;
         if tx.nonce() < self.state.nonce(&tx.sender) {
             return Err("nonce too low".into());
@@ -568,7 +569,7 @@ impl seth_rpc::Chain for Chain {
             gas_wanted: gas,
             gas_estimated: gas,
         })
-        .map_err(|_| "the lane's mempool is full")?;
+        .map_err(|_| "the lane's mempool cannot take it")?;
         Ok(tx_hash)
     }
 

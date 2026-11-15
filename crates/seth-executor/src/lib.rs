@@ -600,15 +600,7 @@ pub fn plan_block(
 /// Decodes a block's transactions and recovers their senders, which needs
 /// no state, so it can run before the block's turn to execute.
 pub fn decode_block(txs: &[Vec<u8>], chain: &ChainSpec) -> Result<Vec<DecodedTx>, BlockError> {
-    let decode_one = |(index, raw): (usize, &Vec<u8>)| {
-        decode(raw)
-            .map_err(|error| BlockError::InvalidTx {
-                index,
-                tx_hash: None,
-                reason: InvalidTx::Decode(error.to_string()),
-            })
-            .and_then(|tx| validate_decoded(index, tx, chain))
-    };
+    let decode_one = |(index, raw): (usize, &Vec<u8>)| decode_tx(index, raw, chain);
     if txs.len() < PARALLEL_TXS {
         txs.iter().enumerate().map(decode_one).collect()
     } else {
@@ -620,9 +612,7 @@ pub fn decode_block(txs: &[Vec<u8>], chain: &ChainSpec) -> Result<Vec<DecodedTx>
 /// the rules that make a block holding it invalid, so a transaction it admits
 /// can at worst be rejected when the block executes.
 pub fn admit(raw: &[u8], chain: &ChainSpec, base_fee: u64) -> Result<DecodedTx, BlockError> {
-    let [tx] = decode_block(&[raw.to_vec()], chain)?
-        .try_into()
-        .expect("one transaction decodes to one");
+    let tx = decode_tx(0, raw, chain)?;
     check_gas_price(0, &tx, base_fee, chain)?;
     Ok(tx)
 }
@@ -751,6 +741,15 @@ fn validate_decoded(
         ));
     }
     Ok(tx)
+}
+
+fn decode_tx(index: usize, raw: &[u8], chain: &ChainSpec) -> Result<DecodedTx, BlockError> {
+    let tx = decode(raw).map_err(|error| BlockError::InvalidTx {
+        index,
+        tx_hash: None,
+        reason: InvalidTx::Decode(error.to_string()),
+    })?;
+    validate_decoded(index, tx, chain)
 }
 
 fn check_gas_price(

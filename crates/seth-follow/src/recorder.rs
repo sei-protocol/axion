@@ -28,6 +28,9 @@ struct Queue {
     waiting: Vec<Road>,
     writing: Arc<[Road]>,
     keep_from: u64,
+    /// Roads queued and roads recorded since the recorder started.
+    queued: u64,
+    recorded: u64,
     failed: Option<String>,
     stopped: bool,
 }
@@ -59,14 +62,16 @@ impl Recorder {
         }
         queue.waiting.push(road);
         queue.keep_from = keep_from;
+        queue.queued += 1;
         self.shared.changed.notify_all();
         Ok(())
     }
 
-    /// Waits until every queued road is recorded.
+    /// Waits until every road queued so far is recorded.
     pub fn flush(&self) -> Result<()> {
         let mut queue = self.shared.lock();
-        while queue.failed.is_none() && !(queue.waiting.is_empty() && queue.writing.is_empty()) {
+        let queued = queue.queued;
+        while queue.failed.is_none() && queue.recorded < queued {
             queue = self.shared.wait(queue);
         }
         queue.failed.clone().map_or(Ok(()), |e| Err(e.into()))
@@ -139,6 +144,7 @@ impl Shared {
             Metrics::add_nanos(&METRICS.record_nanos, started.elapsed());
             queue = self.lock();
             queue.writing = Arc::default();
+            queue.recorded += roads.len() as u64;
             if let Err(e) = written {
                 queue.failed = Some(e.to_string());
                 queue.waiting.clear();

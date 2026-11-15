@@ -29,8 +29,11 @@ use tokio::sync::{broadcast, Semaphore};
 pub const GAS_PRICE: u64 = 1_000_000_000;
 /// The most gas an `eth_call` or `eth_estimateGas` runs with, as in sei-chain.
 pub const CALL_GAS_CAP: u64 = 10_000_000;
-/// The most `eth_call` and `eth_estimateGas` requests that run at once.
-pub const MAX_SIMULATIONS: usize = 4;
+/// The most `eth_call` and `eth_estimateGas` requests that run at once: one
+/// per core.
+pub fn max_simulations() -> usize {
+    std::thread::available_parallelism().map_or(4, std::num::NonZero::get)
+}
 /// How many times a simulation runs off the chain lock before it holds it.
 const UNLOCKED_RUNS: usize = 1;
 /// The most blocks one `eth_getLogs` call scans.
@@ -146,7 +149,7 @@ impl<C: Chain> Rpc<C> {
             chain: RwLock::new(chain),
             heads: broadcast::channel(64).0,
             forward,
-            simulations: Arc::new(Semaphore::new(MAX_SIMULATIONS)),
+            simulations: Arc::new(Semaphore::new(max_simulations())),
         })
     }
 
@@ -732,7 +735,7 @@ fn access_list(value: &Value) -> Result<AccessList, ErrorObjectOwned> {
     Ok(AccessList(items.collect::<Result<_, _>>()?))
 }
 
-/// Runs `method` on a blocking thread once fewer than [`MAX_SIMULATIONS`]
+/// Runs `method` on a blocking thread once fewer than [`max_simulations`]
 /// others are running. A dropped request still holds its place until the
 /// run ends.
 async fn simulate<C: Chain>(

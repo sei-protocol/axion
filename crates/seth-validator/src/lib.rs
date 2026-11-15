@@ -9,6 +9,7 @@ pub mod lanes;
 pub mod mempool;
 pub mod node;
 pub mod persisted;
+pub mod stats;
 
 use seth_p2p::autobahn::{Hash, PublicKey, Signature};
 use seth_p2p::{ed25519, verify::TAG};

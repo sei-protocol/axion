@@ -1,8 +1,10 @@
 //! Prometheus metrics in the text format, served on `--metrics ADDR`.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use seth_validator::node::Node;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -16,6 +18,8 @@ pub struct Metrics {
     pub record_nanos: AtomicU64,
     pub commit_nanos: AtomicU64,
     pub peer_switches: AtomicU64,
+    /// The committee member, when the follower runs as one.
+    pub validator: OnceLock<Arc<Node>>,
 }
 
 pub static METRICS: Metrics = Metrics {
@@ -28,6 +32,7 @@ pub static METRICS: Metrics = Metrics {
     record_nanos: AtomicU64::new(0),
     commit_nanos: AtomicU64::new(0),
     peer_switches: AtomicU64::new(0),
+    validator: OnceLock::new(),
 };
 
 impl Metrics {
@@ -99,8 +104,70 @@ impl Metrics {
                 "# HELP seth_follow_{name} {help}\n# TYPE seth_follow_{name} {kind}\nseth_follow_{name} {value}\n"
             );
         }
+        if let Some(node) = self.validator.get() {
+            out += &validator_rows(node);
+        }
         out
     }
+}
+
+/// The committee member's own work, as `seth_validator_*` series.
+fn validator_rows(node: &Node) -> String {
+    let s = node.stats();
+    let n = |c: &AtomicU64| c.load(Relaxed) as f64;
+    let rows: [(&str, &str, &str, f64); 9] = [
+        ("road", "gauge", "The last road finalised.", n(&s.road)),
+        ("roads_total", "counter", "Roads finalised.", n(&s.roads)),
+        (
+            "proposals_total",
+            "counter",
+            "Proposals made as a view's leader.",
+            n(&s.proposals),
+        ),
+        (
+            "prepare_votes_total",
+            "counter",
+            "Prepare votes sent.",
+            n(&s.prepare_votes),
+        ),
+        (
+            "commit_votes_total",
+            "counter",
+            "Commit votes sent.",
+            n(&s.commit_votes),
+        ),
+        (
+            "timeout_votes_total",
+            "counter",
+            "Timeout votes sent.",
+            n(&s.timeout_votes),
+        ),
+        (
+            "lane_blocks_total",
+            "counter",
+            "Blocks produced on this member's lane.",
+            n(&s.lane_blocks),
+        ),
+        (
+            "lane_blocks_final_total",
+            "counter",
+            "Blocks of this member's lane that a CommitQC finalised.",
+            n(&s.lane_blocks_final),
+        ),
+        (
+            "lane_final_seconds_total",
+            "counter",
+            "Time from producing each finalised lane block to its CommitQC.",
+            n(&s.lane_final_nanos) / 1e9,
+        ),
+    ];
+    let mut out = String::new();
+    for (name, kind, help, value) in rows {
+        out += &format!(
+            "# HELP seth_validator_{name} {help}\n# TYPE seth_validator_{name} {kind}\nseth_validator_{name} {value}\n"
+        );
+    }
+    out
 }
 
 /// Answers every HTTP request on `listener` with the metrics.

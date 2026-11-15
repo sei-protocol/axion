@@ -788,6 +788,7 @@ async fn run() -> std::result::Result<(), String> {
         let epochs = Arc::new(chain.epochs.clone());
         let dir = dir.join("validator");
         let node = validator::start(opts, &dir, seed, epochs, chain.next, &peers).await?;
+        let _ = METRICS.validator.set(node.clone());
         chain.validator = Some(node);
     }
     METRICS.next_road.store(chain.next, Relaxed);

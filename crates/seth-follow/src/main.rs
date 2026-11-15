@@ -29,7 +29,7 @@ use seth_p2p::handshake::handshake;
 use seth_p2p::mux::Mux;
 use seth_p2p::verify::{verify_app_qc, Committee, Epoch, Member};
 use seth_rpc::{Head, Rpc};
-use seth_validator::mempool::Tx;
+use seth_validator::mempool::{Refused, Tx};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc::{self, error::TryRecvError};
@@ -241,6 +241,7 @@ impl Chain {
         self.head = Some(road);
         if let Some(v) = &self.validator {
             v.app_vote(index, executed.tip.app_hash);
+            v.executed(index);
         }
         self.computed.insert(
             index,
@@ -553,9 +554,6 @@ impl seth_rpc::Chain for Chain {
         let node = self.validator.as_ref().ok_or(REFUSAL)?;
         // Giga roads execute at a zero base fee.
         let tx = seth_executor::admit(&raw, &self.network.evm, 0).map_err(|e| format!("{e:?}"))?;
-        if tx.nonce() < self.state.nonce(&tx.sender) {
-            return Err("nonce too low".into());
-        }
         let gas = tx.gas_limit();
         if gas > self.network.gas_limit {
             return Err(format!(
@@ -563,14 +561,27 @@ impl seth_rpc::Chain for Chain {
                 self.network.gas_limit
             ));
         }
-        let tx_hash = tx.hash;
-        node.submit(Tx {
+        let pending = Tx {
             raw,
+            sender: tx.sender,
+            nonce: tx.nonce(),
             gas_wanted: gas,
             gas_estimated: gas,
-        })
-        .map_err(|_| "the lane's mempool cannot take it")?;
-        Ok(tx_hash)
+        };
+        match node.submit(pending, self.state.nonce(&tx.sender)) {
+            Ok(()) => Ok(tx.hash),
+            Err(Refused::Full) => Err("the lane's mempool cannot take it".into()),
+            Err(Refused::Nonce { want }) => {
+                Err(format!("bad nonce: got {}, want {want}", tx.nonce()))
+            }
+        }
+    }
+
+    fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
+        let executed = self.state.nonce(sender);
+        self.validator
+            .as_ref()
+            .map_or(executed, |v| v.pending_nonce(sender, executed))
     }
 
     fn refusal(&self) -> Option<&'static str> {

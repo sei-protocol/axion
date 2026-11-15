@@ -123,10 +123,12 @@ mod tests {
         for i in 0..3 {
             let tx = Tx {
                 raw: vec![i],
+                sender: [i; 20],
+                nonce: 0,
                 gas_wanted: 21_000,
                 gas_estimated: 21_000,
             };
-            assert!(pool.insert(tx).is_ok());
+            assert!(pool.insert(tx, 0).is_ok());
             let b = lanes.produce(pool.seal(SystemTime::now())).unwrap();
             store.append(&key, i.into(), &b).unwrap();
             produced.push(b);

@@ -75,8 +75,8 @@ impl Blocks {
         log.append(number, &block.encode_to_vec())
     }
 
-    pub fn sync(&self, key: &[u8; 32]) -> Result<()> {
-        self.logs.get(key).map_or(Ok(()), Log::sync)
+    pub fn sync(&mut self, key: &[u8; 32]) -> Result<()> {
+        self.logs.get_mut(key).map_or(Ok(()), Log::sync)
     }
 
     /// Drops the lane's blocks below `first` that whole segments hold.

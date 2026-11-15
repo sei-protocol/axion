@@ -1,0 +1,118 @@
+{
+ "Members": [
+  {
+   "Key": "13e2ed9534282a0bf8b34cd80942b1b9f39f1fd4c76de92c69f6925f21535ffe",
+   "Weight": 1
+  },
+  {
+   "Key": "09883dd6317dda54e39cbdd1176de7286dc1db7e3dbddaac54175e48415f84d0",
+   "Weight": 4
+  },
+  {
+   "Key": "bf5e096f0d2ba8a56ea59f819bb0ea41d6fb1df3255411ec1954cd73a92c1979",
+   "Weight": 7
+  },
+  {
+   "Key": "8d79e69dd7df8ca670f2d62b7aa20fb447754a933469fbed7f2626abcc322f89",
+   "Weight": 10
+  }
+ ],
+ "Shards": [
+  {
+   "Sender": "0x98F2aF38599d261dB6e115034CDE99fc39207904",
+   "Owner": "8d79e69dd7df8ca670f2d62b7aa20fb447754a933469fbed7f2626abcc322f89"
+  },
+  {
+   "Sender": "0xD2DF33D475ba138b192B878E99403020D71821A7",
+   "Owner": "8d79e69dd7df8ca670f2d62b7aa20fb447754a933469fbed7f2626abcc322f89"
+  },
+  {
+   "Sender": "0x62618A985139E9107E5da557444cBc05f88A2A86",
+   "Owner": "13e2ed9534282a0bf8b34cd80942b1b9f39f1fd4c76de92c69f6925f21535ffe"
+  },
+  {
+   "Sender": "0x2784191FFfF18Dc12d46E6742c4BB5a69584B8C1",
+   "Owner": "09883dd6317dda54e39cbdd1176de7286dc1db7e3dbddaac54175e48415f84d0"
+  },
+  {
+   "Sender": "0x0E2012f102769Ec6EFf4586CB2BFD1C427F612eC",
+   "Owner": "8d79e69dd7df8ca670f2d62b7aa20fb447754a933469fbed7f2626abcc322f89"
+  },
+  {
+   "Sender": "0xe9E3aA8b15278C66F834Fa4Ed77a246D6cD803f8",
+   "Owner": "8d79e69dd7df8ca670f2d62b7aa20fb447754a933469fbed7f2626abcc322f89"
+  },
+  {
+   "Sender": "0x3Cd283EA7Fb19884e2B80A47A192eDe77C29d1EF",
+   "Owner": "8d79e69dd7df8ca670f2d62b7aa20fb447754a933469fbed7f2626abcc322f89"
+  },
+  {
+   "Sender": "0x3683825215a131B3eC30af5bb0f97303e71A0FaB",
+   "Owner": "bf5e096f0d2ba8a56ea59f819bb0ea41d6fb1df3255411ec1954cd73a92c1979"
+  },
+  {
+   "Sender": "0x8CE4f7B8a16D17e9B8Fa04C73e9ca37344ec9886",
+   "Owner": "09883dd6317dda54e39cbdd1176de7286dc1db7e3dbddaac54175e48415f84d0"
+  },
+  {
+   "Sender": "0x7562B7c745E09306A3Cc10FC551BA4D711A49E6b",
+   "Owner": "8d79e69dd7df8ca670f2d62b7aa20fb447754a933469fbed7f2626abcc322f89"
+  },
+  {
+   "Sender": "0x1Ceb5c4E03838ab33f1Fd640C89E204EA806B519",
+   "Owner": "09883dd6317dda54e39cbdd1176de7286dc1db7e3dbddaac54175e48415f84d0"
+  },
+  {
+   "Sender": "0x11d23F0DA02298659119cbB807b47c45C7d60B11",
+   "Owner": "bf5e096f0d2ba8a56ea59f819bb0ea41d6fb1df3255411ec1954cd73a92c1979"
+  },
+  {
+   "Sender": "0xad8f0C544e61066DC3b75E4452994117a3B72a55",
+   "Owner": "bf5e096f0d2ba8a56ea59f819bb0ea41d6fb1df3255411ec1954cd73a92c1979"
+  },
+  {
+   "Sender": "0x6A30Ce526663613Af12Fc68f623606945227681D",
+   "Owner": "bf5e096f0d2ba8a56ea59f819bb0ea41d6fb1df3255411ec1954cd73a92c1979"
+  },
+  {
+   "Sender": "0x16bF91f1364E831Ba13dde0de88FCd8EC371d2fd",
+   "Owner": "8d79e69dd7df8ca670f2d62b7aa20fb447754a933469fbed7f2626abcc322f89"
+  },
+  {
+   "Sender": "0xfb86B635eb30B1D3ba1bd29428551403896129B1",
+   "Owner": "09883dd6317dda54e39cbdd1176de7286dc1db7e3dbddaac54175e48415f84d0"
+  },
+  {
+   "Sender": "0x010DeFE5384654817258F7865945A58dE77193Bb",
+   "Owner": "13e2ed9534282a0bf8b34cd80942b1b9f39f1fd4c76de92c69f6925f21535ffe"
+  },
+  {
+   "Sender": "0x32cC6fC2dae42E9E835b0Af7604541ea6a09D705",
+   "Owner": "8d79e69dd7df8ca670f2d62b7aa20fb447754a933469fbed7f2626abcc322f89"
+  },
+  {
+   "Sender": "0x74C22B420aF9873015dc55c6b804f7955A4B2b46",
+   "Owner": "09883dd6317dda54e39cbdd1176de7286dc1db7e3dbddaac54175e48415f84d0"
+  },
+  {
+   "Sender": "0x428D25CF56D2435995d15f950Aca087A342b2883",
+   "Owner": "8d79e69dd7df8ca670f2d62b7aa20fb447754a933469fbed7f2626abcc322f89"
+  },
+  {
+   "Sender": "0x591765a0c58509d558569481Ec049922d5319637",
+   "Owner": "8d79e69dd7df8ca670f2d62b7aa20fb447754a933469fbed7f2626abcc322f89"
+  },
+  {
+   "Sender": "0x74a94eB9161616DdDEb4D02dAE37cDbcF1aFF76d",
+   "Owner": "bf5e096f0d2ba8a56ea59f819bb0ea41d6fb1df3255411ec1954cd73a92c1979"
+  },
+  {
+   "Sender": "0x3F71e9DbE4f03FB8600E094a427b3D35bdBEb307",
+   "Owner": "bf5e096f0d2ba8a56ea59f819bb0ea41d6fb1df3255411ec1954cd73a92c1979"
+  },
+  {
+   "Sender": "0x6612049373201fEE3d97d0927665C4bd75c32d03",
+   "Owner": "8d79e69dd7df8ca670f2d62b7aa20fb447754a933469fbed7f2626abcc322f89"
+  }
+ ]
+}

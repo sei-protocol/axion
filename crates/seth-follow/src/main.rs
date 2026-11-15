@@ -3,7 +3,7 @@
 //! the committee signs in AppQCs.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::net::SocketAddr;
@@ -156,7 +156,13 @@ struct Chain {
     history: u64,
     /// The committee member app-voting for each executed road.
     validator: Option<Arc<seth_validator::node::Node>>,
+    /// The EVM RPC of each other member, which takes the transactions of the
+    /// senders in its shard.
+    routes: Routes,
 }
+
+/// The EVM RPC of each member, by validator key.
+type Routes = HashMap<[u8; 32], String>;
 
 impl Chain {
     /// Executes `road` on the chain without changing it, for
@@ -577,6 +583,11 @@ impl seth_rpc::Chain for Chain {
         self.validator.is_none().then_some(REFUSAL)
     }
 
+    fn owner(&self, sender: &[u8; 20]) -> Option<String> {
+        let owner = self.validator.as_ref()?.evm_shard(sender)?;
+        self.routes.get(&owner).cloned()
+    }
+
     fn absent(&self, _address: Address) -> Option<AccountInfo> {
         Some(AccountInfo::from_balance(
             self.network.missing_account_balance,
@@ -702,7 +713,7 @@ async fn run() -> std::result::Result<(), String> {
     if dump.is_some() != app_hash.is_some() || (dump.is_some() && data.is_none()) {
         return Err(USAGE.into());
     }
-    let (committee, mut peers) = load(&config).map_err(|e| format!("{config}: {e}"))?;
+    let (committee, mut peers, routes) = load(&config).map_err(|e| format!("{config}: {e}"))?;
     if let Some(address) = peer {
         peers.retain(|p| p.address == address);
         if peers.is_empty() {
@@ -742,6 +753,7 @@ async fn run() -> std::result::Result<(), String> {
         saving: None,
         history: history.unwrap_or(HISTORY),
         validator: None,
+        routes,
     };
     // Without --history, an older history beyond the default is refused
     // rather than dropped.
@@ -859,21 +871,27 @@ fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec
     out
 }
 
-/// The genesis committee and its addresses, from the network's autobahn.json.
+/// The genesis committee, its addresses and EVM RPCs, from the network's
+/// autobahn.json.
 /// Every genesis validator has weight 1.
-fn load(path: &str) -> Result<(Committee, Vec<Peer>)> {
+fn load(path: &str) -> Result<(Committee, Vec<Peer>, Routes)> {
     let config: Value = serde_json::from_slice(&fs::read(path)?).map_err(invalid)?;
     let validators = config["validators"]
         .as_array()
         .ok_or_else(|| invalid("no validators"))?;
     let mut members = Vec::new();
     let mut peers = Vec::new();
+    let mut routes = HashMap::new();
     for v in validators {
+        let member = key(&v["validator_key"], "validator:ed25519:public:")?;
         members.push(Member {
-            key: key(&v["validator_key"], "validator:ed25519:public:")?,
+            key: member,
             joined: 0,
             weight: 1,
         });
+        if let Some(url) = v["evmrpc"].as_str() {
+            routes.insert(member, url.to_owned());
+        }
         peers.push(Peer {
             node_key: key(&v["node_key"], "node:ed25519:public:")?,
             address: v["address"]
@@ -882,7 +900,7 @@ fn load(path: &str) -> Result<(Committee, Vec<Peer>)> {
                 .to_owned(),
         });
     }
-    Ok((Committee::new(members).map_err(invalid)?, peers))
+    Ok((Committee::new(members).map_err(invalid)?, peers, routes))
 }
 
 fn key(v: &Value, prefix: &str) -> Result<[u8; 32]> {
@@ -1145,6 +1163,7 @@ mod tests {
             store: None,
             recorder: None,
             validator: None,
+            routes: HashMap::new(),
             saved: 0,
             saving: None,
             history: HISTORY,

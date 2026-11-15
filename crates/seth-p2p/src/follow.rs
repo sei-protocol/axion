@@ -237,13 +237,20 @@ mod tests {
 
     /// Serves the golden road 150's FullCommitQC.
     fn serve_qc(server: Mux) {
+        serve_qcs(server, vec![golden().fqc]);
+    }
+
+    /// Serves `qcs` to a follower starting at road 150.
+    fn serve_qcs(server: Mux, qcs: Vec<FullCommitQc>) {
         tokio::spawn(async move {
-            let qcs = STREAM_FULL_COMMIT_QCS.serve(&server).await.unwrap();
+            let stream = STREAM_FULL_COMMIT_QCS.serve(&server).await.unwrap();
             assert_eq!(
-                qcs.recv_msg::<StreamQcsReq>().await.unwrap().next_block,
+                stream.recv_msg::<StreamQcsReq>().await.unwrap().next_block,
                 150
             );
-            qcs.send_msg(&golden().fqc).await.unwrap();
+            for qc in &qcs {
+                stream.send_msg(qc).await.unwrap();
+            }
             std::future::pending::<()>().await;
         });
     }
@@ -289,6 +296,25 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn returns_a_later_road_error_once_earlier_roads_are_delivered() {
+        let (server, client) = pair().await;
+        let mut skipped = golden().fqc;
+        let header = skipped
+            .qc
+            .as_mut()
+            .and_then(|q| q.vote.as_mut()?.header.as_mut());
+        header.unwrap().index = Some(152);
+        serve_qcs(server.clone(), vec![golden().fqc, skipped]);
+        serve_blocks(server, golden().blocks);
+        let mut follower = Follower::new(client, golden().epoch, 150).await.unwrap();
+        let b = follower.next().await.unwrap();
+        assert_eq!((b.road.index(), b.blocks), (150, golden().blocks));
+        let err = follower.next().await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("from road 151 to 152"), "{err}");
     }
 
     #[tokio::test]

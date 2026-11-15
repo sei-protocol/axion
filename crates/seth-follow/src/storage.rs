@@ -57,10 +57,9 @@ pub trait State: Send + Sync {
 
 /// The executed roads, kept for the RPC.
 pub trait History: Send + Sync {
-    /// Records an executed road and drops the roads below `keep_from`. The
-    /// record may stay in memory until [`History::sync`]; one lost in a
+    /// Records executed `roads` and drops the roads below `keep_from`. The
+    /// records may stay in memory until [`History::sync`]; one lost in a
     /// crash is recorded again when its road executes again.
-    /// Records `roads` and drops the recorded roads below `keep_from`.
     fn record(&self, roads: &[Road], keep_from: u64) -> Result<()>;
 
     /// The recorded road `number`.

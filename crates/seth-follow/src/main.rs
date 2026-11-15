@@ -350,10 +350,9 @@ impl Chain {
         let frozen = layer.clone();
         let done = thread::spawn(move || {
             let (next, checked, tip) = at;
-            store.sync()?;
             let mut unchecked = unchecked.iter().map(|(road, c)| (road, c));
             let mut changes = frozen.changes();
-            store.write(
+            store.save(
                 (next, checked, &tip),
                 &mut unchecked,
                 &mut changes,

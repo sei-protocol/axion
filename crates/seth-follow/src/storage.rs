@@ -43,7 +43,7 @@ pub trait State: Send + Sync {
 
     /// Writes the `changes` to the rows and replaces the tip, its lattice
     /// hash and the unchecked roads. Returns the saved rows, to read the
-    /// state from.
+    /// state from. Callers save through [`Store::save`].
     fn write<'a>(
         &self,
         at: (u64, u64, &Tip),
@@ -74,6 +74,19 @@ pub trait History: Send + Sync {
 }
 
 /// A store keeping both the state and the history.
-pub trait Store: State + History {}
+pub trait Store: State + History {
+    /// Makes the recorded roads durable, then [`State::write`]s, so a saved
+    /// tip's road is always in the history.
+    fn save<'a>(
+        &self,
+        at: (u64, u64, &Tip),
+        unchecked: &mut dyn Iterator<Item = (&'a u64, &'a Computed)>,
+        changes: &mut dyn Iterator<Item = (&'a [u8], Option<&'a Row>)>,
+        lattice: &LtHash,
+    ) -> Result<Arc<dyn Rows>> {
+        self.sync()?;
+        self.write(at, unchecked, changes, lattice)
+    }
+}
 
 impl<T: State + History> Store for T {}

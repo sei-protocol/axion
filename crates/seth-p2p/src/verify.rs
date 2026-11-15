@@ -7,8 +7,8 @@ use std::fmt;
 use crate::autobahn::{
     hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitQc, CommitVote, FullCommitQc,
     FullProposal, FullTimeoutVote, Hash, LaneQc, LaneRange, MsgKind, Payload, PrepareQc,
-    PrepareVote, Proposal, PublicKey, RoadBlockHeader, Signature, SignedAppVote, SignedCommitVote,
-    SignedPrepareVote, SignedTimeoutVote, TimeoutQc, Timestamp,
+    PrepareVote, Proposal, PublicKey, RoadBlockHeader, Signature, SignedAppVote, SignedBlockHeader,
+    SignedCommitVote, SignedPrepareVote, SignedTimeoutVote, TimeoutQc, Timestamp,
 };
 use crate::ed25519;
 
@@ -417,6 +417,15 @@ pub fn verify_lane_qc(q: &LaneQc, c: &Committee) -> Result<Hash> {
         c.faulty() + 1,
     )?;
     Ok(hash)
+}
+
+/// Verifies a lane vote from a member of `c`; returns its signer and the
+/// hash of the header it votes for.
+pub fn verify_lane_vote(v: &SignedBlockHeader, c: &Committee) -> Result<([u8; 32], Hash)> {
+    let header = req(v.msg.as_ref(), "msg")?;
+    let hash = block_header_hash(header)?;
+    let signer = signer(&v.sig, &msg_hash(MsgKind::LaneVote, header), c)?;
+    Ok((signer, hash))
 }
 
 fn prepare_vote(v: &PrepareVote, ep: &Epoch) -> Result<(PrepareVote, View)> {

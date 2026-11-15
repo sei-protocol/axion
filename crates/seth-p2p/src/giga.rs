@@ -165,6 +165,47 @@ async fn stream_qcs(rpc: &Rpc, mux: &Mux, next: u64) -> Result<Stream> {
     Ok(s)
 }
 
+/// Opens the stream a committee member sends its consensus messages on.
+pub async fn consensus(mux: &Mux) -> Result<Stream> {
+    CONSENSUS.call(mux).await
+}
+
+/// Opens a stream of the blocks of `lane` from `first` on; read them with
+/// `recv_msg::<LaneProposal>`.
+pub async fn stream_lane_proposals(mux: &Mux, lane: LaneId, first: u64) -> Result<Stream> {
+    let s = STREAM_LANE_PROPOSALS.call(mux).await?;
+    s.send_msg(&StreamLaneProposalsReq {
+        first_block_number: first,
+        lane_id: Some(lane),
+    })
+    .await?;
+    Ok(s)
+}
+
+/// Opens a stream of a committee member's lane votes; read them with
+/// `recv_msg::<LaneVote>`.
+pub async fn stream_lane_votes(mux: &Mux) -> Result<Stream> {
+    open(&STREAM_LANE_VOTES, mux).await
+}
+
+/// Opens a stream of a committee member's app votes; read them with
+/// `recv_msg::<AppVote>`.
+pub async fn stream_app_votes(mux: &Mux) -> Result<Stream> {
+    open(&STREAM_APP_VOTES, mux).await
+}
+
+/// Opens a stream of the CommitQCs a committee member holds and forms; read
+/// them with `recv_msg::<CommitQc>`.
+pub async fn stream_commit_qcs(mux: &Mux) -> Result<Stream> {
+    open(&STREAM_COMMIT_QCS, mux).await
+}
+
+async fn open(rpc: &Rpc, mux: &Mux) -> Result<Stream> {
+    let s = rpc.call(mux).await?;
+    s.send_msg(&Empty {}).await?;
+    Ok(s)
+}
+
 /// Fetches the lane block at `offset` among the headers of road `index`'s
 /// FullCommitQC, or `None` if the peer does not have it.
 pub async fn get_block(mux: &Mux, index: u64, offset: u64) -> Result<Option<Block>> {

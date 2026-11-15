@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write as _};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use alloy_primitives::{keccak256, U256};
 use serde_json::{json, Value};
@@ -22,13 +23,19 @@ pub const MAX_PENDING: usize = 100_000;
 
 pub use seth_rpc::{Block, Chain, Head};
 
+/// Transactions waiting for a block, with their hashes.
+#[derive(Default)]
+struct Pool {
+    txs: Vec<(Vec<u8>, DecodedTx)>,
+    hashes: HashSet<[u8; 32]>,
+}
+
 pub struct Node {
     chain: ChainSpec,
     gas_limit: u64,
     state: FlatState,
     head: Head,
-    pool: Vec<(Vec<u8>, DecodedTx)>,
-    pooled: HashSet<[u8; 32]>,
+    pool: Mutex<Pool>,
     log: File,
     engine: BlockStm,
     blocks: Vec<Block>,
@@ -68,8 +75,7 @@ impl Node {
                 hash: keccak256(genesis.to_string()).0,
                 timestamp: field("timestamp").unwrap_or(0),
             },
-            pool: Vec::new(),
-            pooled: HashSet::new(),
+            pool: Mutex::default(),
             log: OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -138,14 +144,19 @@ impl Node {
     }
 
     pub fn pending(&self) -> usize {
-        self.pool.len()
+        self.pool().txs.len()
+    }
+
+    fn pool(&self) -> std::sync::MutexGuard<'_, Pool> {
+        self.pool.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Executes the longest SIP-6 ordered prefix of the mempool that fits the
     /// block gas limit as the next block, and logs it.
     pub fn produce(&mut self, timestamp: u64) -> Result<BlockOutput, String> {
-        let metas = self
-            .pool
+        let pool = self.pool.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let metas = pool
+            .txs
             .iter()
             .map(|(_, tx)| TxMeta {
                 hash: tx.hash,
@@ -164,14 +175,14 @@ impl Node {
         let fits = picked
             .iter()
             .take_while(|&&index| {
-                gas = gas.saturating_add(self.pool[index].1.gas_limit());
+                gas = gas.saturating_add(pool.txs[index].1.gas_limit());
                 gas <= self.gas_limit
             })
             .count();
         picked.truncate(fits);
         let txs = picked
             .iter()
-            .map(|&index| self.pool[index].0.clone())
+            .map(|&index| pool.txs[index].0.clone())
             .collect::<Vec<_>>();
         let timestamp = timestamp.max(self.head.timestamp + 1);
         let output = self.execute(timestamp, txs.clone())?;
@@ -182,17 +193,18 @@ impl Node {
         writeln!(self.log, "{entry}")
             .and_then(|()| self.log.sync_data())
             .map_err(|e| e.to_string())?;
-        let mut included = vec![false; self.pool.len()];
+        let pool = self.pool.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let mut included = vec![false; pool.txs.len()];
         for index in picked {
             included[index] = true;
         }
         let state = &self.state;
         let mut included = included.into_iter();
-        let pooled = &mut self.pooled;
-        self.pool.retain(|(_, tx)| {
+        let hashes = &mut pool.hashes;
+        pool.txs.retain(|(_, tx)| {
             let keep = !included.next().unwrap_or(false) && tx.nonce() >= state.nonce(&tx.sender);
             if !keep {
-                pooled.remove(&tx.hash);
+                hashes.remove(&tx.hash);
             }
             keep
         });
@@ -263,7 +275,7 @@ impl Chain for Node {
     }
 
     /// Admits a raw transaction to the mempool and returns its hash.
-    fn submit(&mut self, raw: Vec<u8>) -> Result<[u8; 32], String> {
+    fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String> {
         let tx = decode(&raw).map_err(|e| e.to_string())?;
         check_admission(&tx, self.chain.chain_id).map_err(|e| e.to_string())?;
         if tx.nonce() < self.state.nonce(&tx.sender) {
@@ -273,21 +285,23 @@ impl Chain for Node {
             return Err("gas limit above block gas limit".to_owned());
         }
         let hash = tx.hash;
-        if self.pooled.contains(&hash) {
+        let mut pool = self.pool();
+        if pool.hashes.contains(&hash) {
             return Ok(hash);
         }
-        if self.pool.len() >= MAX_PENDING {
+        if pool.txs.len() >= MAX_PENDING {
             return Err("mempool full".to_owned());
         }
-        self.pooled.insert(hash);
-        self.pool.push((raw, tx));
+        pool.hashes.insert(hash);
+        pool.txs.push((raw, tx));
         Ok(hash)
     }
 
     /// The nonce after the sender's mempool transactions that follow its state nonce.
     fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
         let pooled = self
-            .pool
+            .pool()
+            .txs
             .iter()
             .filter(|(_, tx)| tx.sender == *sender)
             .map(|(_, tx)| tx.nonce())
@@ -319,12 +333,13 @@ impl Chain for Node {
     }
 
     /// The raw bytes of a pooled transaction.
-    fn pending_tx(&self, hash: &[u8; 32]) -> Option<&[u8]> {
-        if !self.pooled.contains(hash) {
+    fn pending_tx(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
+        let pool = self.pool();
+        if !pool.hashes.contains(hash) {
             return None;
         }
-        let (raw, _) = self.pool.iter().find(|(_, tx)| tx.hash == *hash)?;
-        Some(raw)
+        let (raw, _) = pool.txs.iter().find(|(_, tx)| tx.hash == *hash)?;
+        Some(raw.clone())
     }
 }
 

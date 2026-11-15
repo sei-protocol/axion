@@ -549,7 +549,7 @@ impl seth_rpc::Chain for Chain {
         (road.number < self.next).then_some((Cow::Owned(road), index))
     }
 
-    fn submit(&mut self, raw: Vec<u8>) -> std::result::Result<[u8; 32], String> {
+    fn submit(&self, raw: Vec<u8>) -> std::result::Result<[u8; 32], String> {
         let node = self.validator.as_ref().ok_or(REFUSAL)?;
         // Giga roads execute at a zero base fee.
         let tx = seth_executor::admit(&raw, &self.network.evm, 0).map_err(|e| format!("{e:?}"))?;

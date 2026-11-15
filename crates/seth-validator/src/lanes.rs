@@ -1,0 +1,341 @@
+//! The lane blocks a committee member holds: those it produces on its own lane
+//! and the other members' blocks, which it keeps so it can vote that they are
+//! available. As in sei-tendermint, a lane holds at most [`BLOCKS_PER_LANE`]
+//! unpruned blocks, and a block is pruned once a CommitQC has passed it.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+
+use seth_p2p::autobahn::{
+    msg_hash, Block, BlockHeader, Hash, LaneId, MsgKind, Payload, PublicKey, Signature,
+    SignedBlock, SignedBlockHeader,
+};
+use seth_p2p::ed25519;
+use seth_p2p::verify::{block_header_hash, verify_block, TAG};
+
+/// The unpruned blocks a lane may hold: six proposals' worth of lane range.
+pub const BLOCKS_PER_LANE: u64 = 60;
+
+#[derive(Debug)]
+pub struct Error(String);
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+fn err<T>(msg: impl Into<String>) -> Result<T> {
+    Err(Error(msg.into()))
+}
+
+/// What became of a block a peer sent.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Pushed {
+    /// It is the lane's next block and is now held.
+    Added,
+    /// It is ahead of the lane's next block or past its capacity; offer it again
+    /// once the lane has advanced or been pruned.
+    Later,
+    /// It is not wanted: already held or pruned, on a lane outside the
+    /// committee, or not naming the held predecessor as its parent.
+    Dropped,
+}
+
+struct Lane {
+    id: LaneId,
+    first: u64,
+    /// The header hash of the block at `first - 1`, zero before any prune.
+    parent_of_first: Hash,
+    blocks: VecDeque<(Hash, SignedBlock)>,
+}
+
+impl Lane {
+    fn next(&self) -> u64 {
+        self.first + self.blocks.len() as u64
+    }
+
+    fn parent(&self) -> Hash {
+        self.blocks.back().map_or(self.parent_of_first, |(h, _)| *h)
+    }
+}
+
+pub struct Lanes {
+    seed: [u8; 32],
+    key: [u8; 32],
+    lanes: HashMap<[u8; 32], Lane>,
+}
+
+fn lane_key(id: &LaneId) -> Result<[u8; 32]> {
+    id.validator
+        .as_ref()
+        .and_then(|k| k.ed25519.as_deref())
+        .and_then(|k| k.try_into().ok())
+        .map_or_else(|| err("lane without an ed25519 validator"), Ok)
+}
+
+fn signature(seed: &[u8; 32], hash: &Hash) -> Option<Signature> {
+    Some(Signature {
+        key: Some(PublicKey {
+            ed25519: Some(ed25519::public(seed).to_vec()),
+        }),
+        sig: Some(ed25519::sign(seed, Some(TAG), hash).to_vec()),
+    })
+}
+
+impl Lanes {
+    /// The committee's lanes, each starting empty at block `first`.
+    pub fn new(seed: [u8; 32], lanes: impl IntoIterator<Item = (LaneId, u64)>) -> Result<Self> {
+        let mut map = HashMap::new();
+        for (id, first) in lanes {
+            let lane = Lane {
+                id,
+                first,
+                parent_of_first: [0; 32],
+                blocks: VecDeque::new(),
+            };
+            map.insert(lane_key(&lane.id)?, lane);
+        }
+        Ok(Self {
+            key: ed25519::public(&seed),
+            seed,
+            lanes: map,
+        })
+    }
+
+    /// The number of the next block on `validator`'s lane.
+    pub fn next(&self, validator: &[u8; 32]) -> Option<u64> {
+        self.lanes.get(validator).map(Lane::next)
+    }
+
+    pub fn block(&self, validator: &[u8; 32], number: u64) -> Option<&SignedBlock> {
+        let lane = self.lanes.get(validator)?;
+        let i = number.checked_sub(lane.first)?;
+        lane.blocks.get(usize::try_from(i).ok()?).map(|(_, b)| b)
+    }
+
+    /// Whether this member's lane can take another block.
+    pub fn has_capacity(&self) -> bool {
+        self.lanes
+            .get(&self.key)
+            .is_some_and(|l| (l.blocks.len() as u64) < BLOCKS_PER_LANE)
+    }
+
+    /// Signs `payload` as the next block on this member's own lane and holds it.
+    /// The caller must persist the block before sending it.
+    pub fn produce(&mut self, payload: Payload) -> Result<SignedBlock> {
+        let Some(lane) = self.lanes.get_mut(&self.key) else {
+            return err("this validator has no lane in the committee");
+        };
+        if lane.blocks.len() as u64 >= BLOCKS_PER_LANE {
+            return err("lane full");
+        }
+        let header = BlockHeader {
+            block_number: Some(lane.next()),
+            parent_hash: Some(lane.parent().to_vec()),
+            payload_hash: Some(seth_p2p::autobahn::hash(&payload).to_vec()),
+            lane_id: Some(lane.id.clone()),
+        };
+        let hash = block_header_hash(&header).map_err(|e| Error(e.to_string()))?;
+        let block = Block {
+            header: Some(header),
+            payload: Some(payload),
+        };
+        verify_block(&block, &hash).map_err(|e| Error(e.to_string()))?;
+        let sig = signature(&self.seed, &msg_hash(MsgKind::LaneProposal, &block));
+        let signed = SignedBlock {
+            msg: Some(block),
+            sig,
+        };
+        lane.blocks.push_back((hash, signed.clone()));
+        Ok(signed)
+    }
+
+    /// Takes a block a lane's validator sent. An invalid block, or one signed by
+    /// anyone but its lane's validator, is an error and its sender misbehaved.
+    pub fn push(&mut self, signed: SignedBlock) -> Result<Pushed> {
+        let (Some(block), Some(sig)) = (&signed.msg, &signed.sig) else {
+            return err("lane proposal without a block or signature");
+        };
+        let Some(header) = &block.header else {
+            return err("block without a header");
+        };
+        let id = header
+            .lane_id
+            .as_ref()
+            .map_or_else(|| err("block without a lane"), Ok)?;
+        let validator = lane_key(id)?;
+        if sig.key.as_ref().and_then(|k| k.ed25519.as_deref()) != Some(&validator[..]) {
+            return err("lane proposal not signed by its lane's validator");
+        }
+        let hash = block_header_hash(header).map_err(|e| Error(e.to_string()))?;
+        verify_block(block, &hash).map_err(|e| Error(e.to_string()))?;
+        let sig: [u8; 64] = match sig.sig.as_deref().map(TryInto::try_into) {
+            Some(Ok(s)) => s,
+            _ => return err("malformed lane proposal signature"),
+        };
+        if !ed25519::verify(
+            &validator,
+            Some(TAG),
+            &msg_hash(MsgKind::LaneProposal, block),
+            &sig,
+        ) {
+            return err("bad lane proposal signature");
+        }
+        let Some(lane) = self.lanes.get_mut(&validator) else {
+            return Ok(Pushed::Dropped);
+        };
+        if lane.id != *id {
+            return Ok(Pushed::Dropped);
+        }
+        let n = header.block_number.unwrap_or_default();
+        if n < lane.next() {
+            return Ok(Pushed::Dropped);
+        }
+        if n > lane.next() || lane.blocks.len() as u64 >= BLOCKS_PER_LANE {
+            return Ok(Pushed::Later);
+        }
+        // As in sei-tendermint, the parent is only checked against a held
+        // predecessor; a block right after a prune is taken on its CommitQC.
+        if !lane.blocks.is_empty() && header.parent_hash.as_deref() != Some(&lane.parent()[..]) {
+            return Ok(Pushed::Dropped);
+        }
+        lane.blocks.push_back((hash, signed));
+        Ok(Pushed::Added)
+    }
+
+    /// Drops `validator`'s blocks below `first`, which a CommitQC has passed,
+    /// with `parent` the header hash it certified at `first - 1`.
+    pub fn prune(&mut self, validator: &[u8; 32], first: u64, parent: Hash) {
+        let Some(lane) = self.lanes.get_mut(validator) else {
+            return;
+        };
+        if first < lane.first {
+            return;
+        }
+        let drop = (first - lane.first).min(lane.blocks.len() as u64);
+        lane.blocks.drain(..drop as usize);
+        lane.first = first;
+        lane.parent_of_first = parent;
+    }
+
+    /// This member's vote that `header`'s block is available. The caller must
+    /// persist the block before sending the vote.
+    pub fn vote(&self, header: &BlockHeader) -> SignedBlockHeader {
+        SignedBlockHeader {
+            msg: Some(header.clone()),
+            sig: signature(&self.seed, &msg_hash(MsgKind::LaneVote, header)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seth_p2p::autobahn::Timestamp;
+
+    fn id(seed: &[u8; 32]) -> LaneId {
+        LaneId {
+            validator: Some(PublicKey {
+                ed25519: Some(ed25519::public(seed).to_vec()),
+            }),
+            joined: Some(0),
+        }
+    }
+
+    fn payload(tx: u8) -> Payload {
+        Payload {
+            created_at: Some(Timestamp {
+                seconds: Some(1),
+                nanos: Some(0),
+            }),
+            txs: vec![vec![tx]],
+            total_gas_wanted: Some(21_000),
+            total_gas_estimated: Some(21_000),
+        }
+    }
+
+    #[test]
+    fn peers_take_produced_blocks_in_order() {
+        let (a, b) = ([1; 32], [2; 32]);
+        let lanes = || [(id(&a), 0), (id(&b), 0)];
+        let mut producer = Lanes::new(a, lanes()).unwrap();
+        let mut peer = Lanes::new(b, lanes()).unwrap();
+        let blocks: Vec<_> = (0..3)
+            .map(|i| producer.produce(payload(i)).unwrap())
+            .collect();
+        let key = ed25519::public(&a);
+
+        assert_eq!(peer.push(blocks[1].clone()).unwrap(), Pushed::Later);
+        assert_eq!(peer.push(blocks[0].clone()).unwrap(), Pushed::Added);
+        assert_eq!(peer.push(blocks[0].clone()).unwrap(), Pushed::Dropped);
+        assert_eq!(peer.push(blocks[1].clone()).unwrap(), Pushed::Added);
+        assert_eq!(peer.block(&key, 1), Some(&blocks[1]));
+
+        let mut forged = blocks[2].clone();
+        forged.msg.as_mut().unwrap().payload = Some(payload(9));
+        assert!(peer.push(forged).is_err());
+
+        let mut stolen = Lanes::new(b, lanes()).unwrap();
+        let mut theirs = stolen.produce(payload(0)).unwrap();
+        theirs
+            .msg
+            .as_mut()
+            .unwrap()
+            .header
+            .as_mut()
+            .unwrap()
+            .lane_id = Some(id(&a));
+        assert!(peer.push(theirs).is_err());
+
+        peer.prune(&key, 2, [7; 32]);
+        assert_eq!(peer.block(&key, 1), None);
+        assert_eq!(peer.push(blocks[2].clone()).unwrap(), Pushed::Added);
+
+        let vote = peer.vote(blocks[2].msg.as_ref().unwrap().header.as_ref().unwrap());
+        let sig: [u8; 64] = vote.sig.unwrap().sig.unwrap().try_into().unwrap();
+        let hash = msg_hash(MsgKind::LaneVote, vote.msg.as_ref().unwrap());
+        assert!(ed25519::verify(
+            &ed25519::public(&b),
+            Some(TAG),
+            &hash,
+            &sig
+        ));
+    }
+
+    #[test]
+    fn a_lane_holds_at_most_blocks_per_lane() {
+        let a = [1; 32];
+        let mut lanes = Lanes::new(a, [(id(&a), 5)]).unwrap();
+        for i in 0..BLOCKS_PER_LANE {
+            lanes.produce(payload(i as u8)).unwrap();
+        }
+        assert!(!lanes.has_capacity());
+        assert!(lanes.produce(payload(0)).is_err());
+        let tip = *lanes.lanes[&ed25519::public(&a)]
+            .blocks
+            .back()
+            .map(|(h, _)| h)
+            .unwrap();
+        lanes.prune(&ed25519::public(&a), 6, [0; 32]);
+        let next = lanes.produce(payload(0)).unwrap();
+        let header = next.msg.unwrap().header.unwrap();
+        assert_eq!(header.block_number, Some(5 + BLOCKS_PER_LANE));
+        assert_eq!(header.parent_hash, Some(tip.to_vec()));
+    }
+
+    #[test]
+    fn a_lane_opened_past_a_commit_chains_to_its_certified_parent() {
+        let seed = [1; 32];
+        let mut lanes = Lanes::new(seed, [(id(&seed), 5)]).unwrap();
+        lanes.prune(&ed25519::public(&seed), 5, [7; 32]);
+        let b = lanes.produce(payload(1)).unwrap();
+        let header = b.msg.unwrap().header.unwrap();
+        assert_eq!(header.block_number, Some(5));
+        assert_eq!(header.parent_hash, Some(vec![7; 32]));
+    }
+}

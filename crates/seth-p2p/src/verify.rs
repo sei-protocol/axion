@@ -10,11 +10,11 @@ use crate::autobahn::{
 };
 use crate::ed25519;
 
-pub(crate) const TAG: &[u8] = b"sei_giga_autobahn";
+pub const TAG: &[u8] = b"sei_giga_autobahn";
 const MAX_VALIDATORS: usize = 100;
 const MAX_LANE_RANGE: u64 = 10;
-const MAX_TXS: usize = 2000;
-const MAX_TXS_BYTES: usize = MAX_TXS * 1024;
+pub const MAX_TXS: usize = 2000;
+pub const MAX_TXS_BYTES: usize = MAX_TXS * 1024;
 const NANOS: i64 = 1_000_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,7 +197,7 @@ fn road_header(h: &RoadBlockHeader) -> Result<RoadBlockHeader> {
     })
 }
 
-fn block_header_hash(h: &BlockHeader) -> Result<Hash> {
+pub fn block_header_hash(h: &BlockHeader) -> Result<Hash> {
     req(h.block_number, "block_number")?;
     bytes::<32>(&h.parent_hash, "parent_hash")?;
     bytes::<32>(&h.payload_hash, "payload_hash")?;

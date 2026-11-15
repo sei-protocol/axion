@@ -29,10 +29,12 @@ use tokio::sync::{broadcast, Semaphore};
 pub const GAS_PRICE: u64 = 1_000_000_000;
 /// The most gas an `eth_call` or `eth_estimateGas` runs with, as in sei-chain.
 pub const CALL_GAS_CAP: u64 = 10_000_000;
-/// The most `eth_call` and `eth_estimateGas` requests that run at once: one
-/// per core.
+/// The most `eth_call` and `eth_estimateGas` requests that run at once:
+/// `SETH_MAX_SIMULATIONS` when set, otherwise one per core.
 pub fn max_simulations() -> usize {
-    std::thread::available_parallelism().map_or(4, std::num::NonZero::get)
+    let set = std::env::var("SETH_MAX_SIMULATIONS").ok();
+    let set = set.and_then(|n| n.parse().ok()).filter(|&n| n > 0);
+    set.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZero::get))
 }
 /// How many times a simulation runs off the chain lock before it holds it.
 const UNLOCKED_RUNS: usize = 1;

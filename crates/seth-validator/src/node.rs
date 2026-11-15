@@ -1,7 +1,8 @@
 //! A committee member at work: drives [`Consensus`], its lane and the lane
 //! votes over the committee RPCs, and persists what it signs before sending it.
 //! Executing finalised roads is the caller's; it hands each app hash to
-//! [`Node::app_vote`] once the road is durable.
+//! [`Node::app_vote`] once the road is durable. The member moves from one
+//! epoch to the next as consensus finalises the last road of each.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Error, Result};
@@ -14,10 +15,11 @@ use seth_p2p::autobahn::{
     BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg, Hash, LaneId, LaneQc, PublicKey,
     Signature, SignedAppVote, SignedBlock, SignedBlockHeader, Timestamp,
 };
+use seth_p2p::follow::Epochs;
 use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
 use seth_p2p::mux::Mux;
 use seth_p2p::serve::{self, Votes};
-use seth_p2p::verify::{lane_range, verify_lane_vote, Epoch};
+use seth_p2p::verify::{lane_range, verify_commit_qc, verify_lane_vote, Epoch};
 use seth_p2p::{ed25519, serve::Validator};
 use seth_wal::Log;
 use tokio::sync::{broadcast, watch};
@@ -27,20 +29,25 @@ use crate::blocks::Blocks;
 use crate::consensus::{Consensus, Out, Step, MAX_LANE_RANGE};
 use crate::lanes::{Lanes, Pushed, BLOCKS_PER_LANE};
 use crate::mempool::{Limits, Mempool, Tx};
-use crate::persisted::Persisted;
+use crate::persisted::{Inner, Persisted};
 
 const SEGMENT_SIZE: u64 = 64 << 20;
 /// CommitQCs kept to serve peers catching up.
 const KEEP_QCS: usize = 256;
 /// Own app votes kept to serve peers that reconnect.
 const KEEP_APP_VOTES: usize = 64;
+/// Refused consensus messages kept to retry in the next epoch.
+const KEEP_REFUSED: usize = 256;
 
 pub struct Config {
     pub seed: [u8; 32],
     /// Where the consensus record, CommitQCs and lane blocks are kept.
     pub dir: PathBuf,
-    pub epoch: Epoch,
-    /// The timestamp the epoch's first road may carry.
+    /// The committee of each road.
+    pub epochs: Arc<dyn Epochs + Send + Sync>,
+    /// The road to decide first when none is committed yet.
+    pub start: u64,
+    /// The timestamp the first road may carry.
     pub genesis: Timestamp,
     pub view_timeout: Duration,
     pub limits: Limits,
@@ -118,6 +125,8 @@ impl Tally {
 }
 
 struct State {
+    /// The epoch of the road being decided.
+    epoch: Epoch,
     consensus: Consensus,
     persisted: Persisted,
     commits: Log,
@@ -133,12 +142,16 @@ struct State {
     app_votes: VecDeque<SignedAppVote>,
     /// The latest message of each kind sent, for peers that reconnect.
     last: [Option<ConsensusMsg>; 5],
+    /// Peers' messages this epoch's consensus refused, oldest first. Some
+    /// may be for the next epoch, which peers can reach first.
+    refused: VecDeque<ConsensusMsg>,
 }
 
 pub struct Node {
     seed: [u8; 32],
     key: [u8; 32],
-    epoch: Epoch,
+    epochs: Arc<dyn Epochs + Send + Sync>,
+    genesis: Timestamp,
     view_timeout: Duration,
     tick: Duration,
     state: Mutex<State>,
@@ -177,6 +190,17 @@ fn road_of(qc: &CommitQc) -> Option<u64> {
     qc.vote.as_ref()?.header.as_ref()?.index
 }
 
+/// Hands a peer's consensus message to `c`.
+fn take(c: &mut Consensus, m: ConsensusMsg) -> Option<seth_p2p::verify::Result<Step>> {
+    Some(match m.t? {
+        Msg::Proposal(p) => c.on_proposal(p),
+        Msg::PrepareVote(v) => c.on_prepare_vote(v),
+        Msg::CommitVote(v) => c.on_commit_vote(v),
+        Msg::TimeoutVote(v) => c.on_timeout_vote(v),
+        Msg::TimeoutQc(q) => c.on_timeout_qc(q),
+    })
+}
+
 fn kind(m: &ConsensusMsg) -> usize {
     match m.t {
         Some(Msg::Proposal(_)) => 0,
@@ -200,10 +224,18 @@ impl Node {
             qcs.push_front(CommitQc::decode(&r[..]).map_err(other)?);
         }
         let committed = qcs.back().cloned();
+        let road = committed
+            .as_ref()
+            .and_then(road_of)
+            .map_or(cfg.start, |r| r + 1);
+        let epoch = cfg
+            .epochs
+            .epoch(road)
+            .ok_or_else(|| other(format!("no committee for road {road}")))?;
         let header = committed
             .as_ref()
             .and_then(|q| q.vote.as_ref()?.header.as_ref());
-        let members = cfg.epoch.committee.members().to_vec();
+        let members = epoch.committee.members().to_vec();
         let mut lanes = Lanes::new(
             cfg.seed,
             members.iter().map(|m| (lane_id(&m.key, m.joined), 0)),
@@ -226,15 +258,16 @@ impl Node {
         }
         let consensus = Consensus::new(
             cfg.seed,
-            cfg.epoch.clone(),
-            cfg.genesis,
+            epoch.clone(),
+            cfg.genesis.clone(),
             cfg.view_timeout,
             committed,
             inner,
         )
         .map_err(other)?;
-        let app = AppVotes::new(cfg.epoch.clone(), consensus.index().saturating_sub(1));
+        let app = AppVotes::new(epoch.clone(), consensus.index().saturating_sub(1));
         let state = State {
+            epoch,
             consensus,
             persisted,
             commits,
@@ -247,11 +280,13 @@ impl Node {
             lane_votes: Vec::new(),
             app_votes: VecDeque::new(),
             last: Default::default(),
+            refused: VecDeque::new(),
         };
         let node = Arc::new(Self {
             seed: cfg.seed,
             key,
-            epoch: cfg.epoch,
+            epochs: cfg.epochs,
+            genesis: cfg.genesis,
             view_timeout: cfg.view_timeout,
             tick: cfg.tick,
             state: Mutex::new(state),
@@ -280,6 +315,11 @@ impl Node {
         self.lock().consensus.index()
     }
 
+    /// Whether `key` is in the committee of the road being decided.
+    pub fn is_member(&self, key: &[u8; 32]) -> bool {
+        self.lock().epoch.committee.member(key).is_some()
+    }
+
     /// Queues a transaction for this member's lane, or hands it back.
     pub fn submit(&self, tx: Tx) -> std::result::Result<(), Tx> {
         self.lock().mempool.insert(tx)
@@ -287,7 +327,10 @@ impl Node {
 
     /// Signs and sends this member's app vote for the executed, durable `road`.
     pub fn app_vote(&self, road: u64, app_hash: Hash) {
-        let v = app::vote(&self.seed, self.epoch.index, road, app_hash);
+        let Some(epoch) = self.epochs.epoch(road) else {
+            return;
+        };
+        let v = app::vote(&self.seed, epoch.index, road, app_hash);
         let mut st = self.lock();
         let _ = st.app.push(&v);
         if st.app_votes.len() == KEEP_APP_VOTES {
@@ -301,10 +344,13 @@ impl Node {
     /// synced before the record for the road after it, which a restart keeps
     /// only once that CommitQC is on disk.
     fn handle(&self, st: &mut State, step: Step) -> Result<()> {
+        let epoch = st.epoch.index;
         if let Some(qc) = step.committed {
             self.committed(st, qc)?;
         }
-        if let Some(inner) = &step.persist {
+        // Entering an epoch stores its own record; the old epoch's is stale.
+        let entered = st.epoch.index != epoch;
+        if let Some(inner) = step.persist.as_ref().filter(|_| !entered) {
             st.persisted.store(inner)?;
         }
         for o in step.send {
@@ -317,6 +363,13 @@ impl Node {
             self.send(st, ConsensusMsg { t: Some(t) });
         }
         self.changed.send_modify(|n| *n += 1);
+        if entered {
+            for m in std::mem::take(&mut st.refused) {
+                if let Some(Ok(step)) = take(&mut st.consensus, m) {
+                    self.handle(st, step)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -335,7 +388,7 @@ impl Node {
         st.commits.sync()?;
         st.commits.prune(index.saturating_sub(KEEP_QCS as u64))?;
         let header = qc.vote.as_ref().and_then(|v| v.header.as_ref());
-        for m in self.epoch.committee.members() {
+        for m in st.epoch.committee.members() {
             let (_, next, last) = lane_range(header, (m.key, m.joined)).map_err(other)?;
             st.lanes.prune(&m.key, next, last);
             st.blocks.prune(&m.key, next)?;
@@ -350,7 +403,62 @@ impl Node {
             st.qcs.pop_front();
         }
         st.qcs.push_back(qc);
+        if index + 1 == st.epoch.next_road {
+            let road = index + 1;
+            let next = self
+                .epochs
+                .epoch(road)
+                .ok_or_else(|| other(format!("no committee for road {road}")))?;
+            self.enter(st, next, st.qcs.back().cloned())?;
+            st.persisted.store(&Inner {
+                index: Some(road),
+                ..Inner::default()
+            })?;
+        }
         Ok(())
+    }
+
+    /// Moves consensus to `epoch`, resuming after `committed`. The caller
+    /// persists the record of the road it then decides.
+    fn enter(&self, st: &mut State, epoch: Epoch, committed: Option<CommitQc>) -> Result<()> {
+        let lanes = |e: &Epoch| -> Vec<_> {
+            e.committee
+                .members()
+                .iter()
+                .map(|m| (m.key, m.joined))
+                .collect()
+        };
+        if lanes(&epoch) != lanes(&st.epoch) {
+            return Err(other(format!(
+                "the lanes change in epoch {}, which this member cannot follow yet",
+                epoch.index
+            )));
+        }
+        st.consensus = Consensus::new(
+            self.seed,
+            epoch.clone(),
+            self.genesis.clone(),
+            self.view_timeout,
+            committed,
+            None,
+        )
+        .map_err(other)?;
+        st.app = AppVotes::new(epoch.clone(), st.app.next());
+        st.epoch = epoch;
+        Ok(())
+    }
+
+    /// Takes a CommitQC for `road`, in an epoch after the current one, once
+    /// that epoch's committee has verified it.
+    fn leap(&self, st: &mut State, road: u64, qc: CommitQc) -> Result<Option<Step>> {
+        let Some(epoch) = self.epochs.epoch(road) else {
+            return Ok(None);
+        };
+        if verify_commit_qc(&qc, &epoch).is_err() {
+            return Ok(None);
+        }
+        self.enter(st, epoch, None)?;
+        Ok(st.consensus.on_commit_qc(qc).ok())
     }
 
     /// Counts and serves this member's own lane vote.
@@ -362,7 +470,7 @@ impl Node {
 
     /// Counts a lane vote for a committee lane; any other is dropped.
     fn count(&self, st: &mut State, v: &SignedBlockHeader) {
-        let c = &self.epoch.committee;
+        let c = &st.epoch.committee;
         let Some(header) = v.msg.as_ref() else {
             return;
         };
@@ -465,6 +573,7 @@ impl Node {
     /// its lane blocks, lane and app votes and CommitQCs.
     pub async fn run_peer(self: Arc<Self>, mux: Mux, peer: [u8; 32]) -> Result<()> {
         let member = *self
+            .lock()
             .epoch
             .committee
             .member(&peer)
@@ -502,7 +611,11 @@ impl Node {
         loop {
             let qc = s.recv_msg::<CommitQc>().await?;
             let mut st = self.lock();
-            if let Ok(step) = st.consensus.on_commit_qc(qc) {
+            let step = match road_of(&qc) {
+                Some(road) if road >= st.epoch.next_road => self.leap(&mut st, road, qc)?,
+                _ => st.consensus.on_commit_qc(qc).ok(),
+            };
+            if let Some(step) = step {
                 self.handle(&mut st, step)?;
             }
         }
@@ -566,15 +679,13 @@ impl Node {
 
 impl Validator for Node {
     async fn lane_proposal(&self, lane: &LaneId, number: u64) -> Result<Option<SignedBlock>> {
-        if *lane
-            != lane_id(
-                &self.key,
-                self.epoch
-                    .committee
-                    .member(&self.key)
-                    .map_or(0, |m| m.joined),
-            )
-        {
+        let joined = self
+            .lock()
+            .epoch
+            .committee
+            .member(&self.key)
+            .map_or(0, |m| m.joined);
+        if *lane != lane_id(&self.key, joined) {
             return Ok(None);
         }
         loop {
@@ -627,18 +738,16 @@ impl Validator for Node {
 
     async fn push(&self, _from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
         let mut st = self.lock();
-        let c = &mut st.consensus;
-        let step = match msg.t {
-            Some(Msg::Proposal(p)) => c.on_proposal(p),
-            Some(Msg::PrepareVote(v)) => c.on_prepare_vote(v),
-            Some(Msg::CommitVote(v)) => c.on_commit_vote(v),
-            Some(Msg::TimeoutVote(v)) => c.on_timeout_vote(v),
-            Some(Msg::TimeoutQc(q)) => c.on_timeout_qc(q),
-            None => return Ok(()),
-        };
         // A message for a past view, or a bad one, changes nothing.
-        if let Ok(step) = step {
-            self.handle(&mut st, step)?;
+        match take(&mut st.consensus, msg.clone()) {
+            Some(Ok(step)) => self.handle(&mut st, step)?,
+            Some(Err(_)) => {
+                if st.refused.len() == KEEP_REFUSED {
+                    st.refused.pop_front();
+                }
+                st.refused.push_back(msg);
+            }
+            None => {}
         }
         Ok(())
     }
@@ -688,8 +797,23 @@ mod tests {
     /// Held by each test running a committee, so they don't starve each other.
     static COMMITTEE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// Epochs of `len` roads, all run by one committee.
+    struct Every(u64, Committee);
+
+    impl Epochs for Every {
+        fn epoch(&self, road: u64) -> Option<Epoch> {
+            let index = road / self.0;
+            Some(Epoch {
+                index,
+                first_road: index * self.0,
+                next_road: (index + 1) * self.0,
+                committee: self.1.clone(),
+            })
+        }
+    }
+
     struct Net {
-        epoch: Epoch,
+        epochs: Arc<Every>,
         genesis: Timestamp,
         seeds: Vec<[u8; 32]>,
         dirs: Vec<tempfile::TempDir>,
@@ -697,6 +821,11 @@ mod tests {
 
     impl Net {
         fn new() -> Self {
+            Self::with_epochs(1 << 20)
+        }
+
+        /// A committee whose epochs are `len` roads long.
+        fn with_epochs(len: u64) -> Self {
             let seeds: Vec<[u8; 32]> = (1..=4).map(|i| [i; 32]).collect();
             let members = seeds
                 .iter()
@@ -710,12 +839,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap();
             Self {
-                epoch: Epoch {
-                    index: 0,
-                    first_road: 0,
-                    next_road: 1 << 20,
-                    committee: Committee::new(members).unwrap(),
-                },
+                epochs: Arc::new(Every(len, Committee::new(members).unwrap())),
                 genesis: Timestamp {
                     seconds: Some(now.as_secs() as i64),
                     nanos: Some(0),
@@ -730,7 +854,8 @@ mod tests {
             Node::open(Config {
                 seed: self.seeds[i],
                 dir: self.dirs[i].path().to_owned(),
-                epoch: self.epoch.clone(),
+                epochs: self.epochs.clone(),
+                start: 0,
                 genesis: self.genesis.clone(),
                 view_timeout: Duration::from_secs(2),
                 limits: Limits {
@@ -786,6 +911,18 @@ mod tests {
             up.push((n, tasks));
         }
         up
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn members_carry_on_into_later_epochs() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::with_epochs(2);
+        let up = start(&net, 0..4).await;
+        for (n, _) in &up {
+            let qc = reach(n, 4).await;
+            let header = qc.vote.as_ref().and_then(|v| v.header.as_ref()).unwrap();
+            assert_eq!(header.epoch_index, Some(header.index.unwrap() / 2));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

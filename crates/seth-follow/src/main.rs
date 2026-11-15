@@ -785,10 +785,10 @@ async fn run() -> std::result::Result<(), String> {
     };
     let seed = seed.map_err(|e| format!("node key: {e}"))?;
     if let (Some(opts), Some(dir)) = (&validator, &data) {
-        let epoch = chain.epochs.epoch(chain.next);
-        let epoch = epoch.ok_or_else(|| format!("no committee for road {}", chain.next))?;
+        let epochs = Arc::new(chain.epochs.clone());
         let dir = dir.join("validator");
-        chain.validator = Some(validator::start(opts, &dir, seed, epoch, &peers).await?);
+        let node = validator::start(opts, &dir, seed, epochs, chain.next, &peers).await?;
+        chain.validator = Some(node);
     }
     METRICS.next_road.store(chain.next, Relaxed);
     METRICS.checked_road.store(chain.checked, Relaxed);

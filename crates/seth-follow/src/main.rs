@@ -269,6 +269,12 @@ impl Chain {
         self.next - self.checked - 1
     }
 
+    /// Whether to wait for an AppQC before executing more roads: half of
+    /// [`KEEP`] roads are unchecked and none queued will check once they run.
+    fn awaits_app_qc(&self) -> bool {
+        self.unchecked() >= KEEP / 2 && self.signed.range(self.next..).next().is_none()
+    }
+
     /// Checks the queued AppQCs whose roads have executed.
     fn settle(&mut self) -> std::result::Result<(), Halt> {
         while let Some((road, signed)) = self.signed.pop_first() {
@@ -787,7 +793,15 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
         let mut follower = follower.with_others(others);
         let (mut logged, mut logged_road) = (Instant::now(), next);
         loop {
-            if rpc.chain().unchecked() >= KEEP / 2 {
+            let awaits = {
+                let chain = rpc.chain();
+                if chain.unchecked() >= KEEP {
+                    let why = format!("no AppQC within {KEEP} roads of road {}", chain.checked);
+                    return Err(invalid(why).into());
+                }
+                chain.awaits_app_qc()
+            };
+            if awaits {
                 await_app_qc(rpc, &mut rx).await?;
                 continue;
             }
@@ -1016,6 +1030,16 @@ mod tests {
         c.next = 11;
         c.settle().unwrap();
         assert_eq!((c.checked, c.signed.len()), (10, 0));
+    }
+
+    #[test]
+    fn awaits_an_app_qc_only_when_none_queued_will_check() {
+        let mut c = chain();
+        assert!(!c.awaits_app_qc());
+        c.next = c.checked + 1 + KEEP / 2;
+        assert!(c.awaits_app_qc());
+        c.receive(c.next + 10, [0; 32]).unwrap();
+        assert!(!c.awaits_app_qc());
     }
 
     #[test]

@@ -72,6 +72,9 @@ pub struct Follower<E> {
     ahead: VecDeque<(Road, JoinHandle<Result<Vec<Block>>>)>,
     /// A verified road whose lane blocks are not all fetched yet.
     pending: Option<Road>,
+    /// Why receiving a road past `ahead` failed, returned once `ahead` is
+    /// delivered.
+    failed: Option<Error>,
 }
 
 impl<E> Drop for Follower<E> {
@@ -93,6 +96,7 @@ impl<E: Epochs> Follower<E> {
             queued: next,
             ahead: VecDeque::new(),
             pending: None,
+            failed: None,
         })
     }
 
@@ -110,8 +114,11 @@ impl<E: Epochs> Follower<E> {
             self.ahead.push_front((road, fetch));
         }
         loop {
-            let room = self.ahead.len() < PREFETCH;
+            let room = self.ahead.len() < PREFETCH && self.failed.is_none();
             let Some((_, front)) = self.ahead.front_mut() else {
+                if let Some(error) = self.failed.take() {
+                    return Err(error);
+                }
                 let road = self.recv_road().await?;
                 self.queue(road);
                 continue;
@@ -122,9 +129,10 @@ impl<E: Epochs> Follower<E> {
                     let (road, _) = self.ahead.pop_front().expect("front was fetched");
                     return self.finish(road, fetched.map_err(Error::other).and_then(|b| b));
                 }
-                road = recv_road(&self.qcs, &self.epochs, self.queued), if room => {
-                    self.queue(road?);
-                }
+                road = recv_road(&self.qcs, &self.epochs, self.queued), if room => match road {
+                    Ok(road) => self.queue(road),
+                    Err(error) => self.failed = Some(error),
+                },
             }
         }
     }

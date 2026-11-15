@@ -332,6 +332,13 @@ impl Node {
         self.lock().epoch.committee.member(key).is_some()
     }
 
+    /// The member whose lane sequences `sender`'s transactions, unless it is
+    /// this one.
+    pub fn evm_shard(&self, sender: &[u8; 20]) -> Option<[u8; 32]> {
+        let owner = self.lock().epoch.committee.evm_shard(sender);
+        (owner != self.key).then_some(owner)
+    }
+
     /// Queues a transaction for this member's lane. `executed` is its
     /// sender's nonce in executed state.
     pub fn submit(&self, tx: Tx, executed: u64) -> std::result::Result<(), Refused> {

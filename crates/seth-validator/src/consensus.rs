@@ -529,7 +529,9 @@ impl Consensus {
 
     /// The proposal for the current view if this validator leads it and has
     /// not proposed in it yet. `lane_qcs` are verified LaneQCs by lane
-    /// validator; the caller then hands the proposal to `on_proposal` too.
+    /// validator; the caller then hands the proposal to `on_proposal` too,
+    /// and sends it only once that Step is persisted, so a restart cannot
+    /// sign a second proposal for the view.
     pub fn propose(
         &mut self,
         now: SystemTime,

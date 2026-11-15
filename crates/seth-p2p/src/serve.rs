@@ -72,7 +72,7 @@ async fn full_commit_qcs<D: Data>(s: Stream, data: Arc<D>) -> Result<()> {
             qc.qc
                 .as_ref()
                 .and_then(|qc| qc.vote.as_ref()?.header.as_ref()?.index),
-        ) + 1;
+        )? + 1;
         s.send_msg(&qc).await?;
     }
 }
@@ -81,7 +81,7 @@ async fn app_qcs<D: Data>(s: Stream, data: Arc<D>) -> Result<()> {
     let mut next = s.recv_msg::<StreamQcsReq>().await?.next_block;
     loop {
         let qc = data.app_qc(next).await?;
-        next = road(qc.vote.as_ref().and_then(|v| v.road_index)) + 1;
+        next = road(qc.vote.as_ref().and_then(|v| v.road_index))? + 1;
         s.send_msg(&qc).await?;
     }
 }
@@ -185,13 +185,13 @@ async fn commit_qcs<V: Validator>(s: Stream, v: Arc<V>) -> Result<()> {
     let mut next = 0;
     loop {
         let qc = v.commit_qc(next).await?;
-        next = road(qc.vote.as_ref().and_then(|v| v.header.as_ref()?.index)) + 1;
+        next = road(qc.vote.as_ref().and_then(|v| v.header.as_ref()?.index))? + 1;
         s.send_msg(&qc).await?;
     }
 }
 
-fn road(index: Option<u64>) -> u64 {
-    index.expect("a held QC has a road index")
+fn road(index: Option<u64>) -> Result<u64> {
+    index.ok_or_else(|| invalid("a held QC has no road index"))
 }
 
 fn invalid(msg: &str) -> std::io::Error {

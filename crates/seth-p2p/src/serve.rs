@@ -62,7 +62,7 @@ where
     }
 }
 
-async fn ping<D: Data>(s: Stream, _: Arc<D>) -> Result<()> {
+async fn ping<T>(s: Stream, _: Arc<T>) -> Result<()> {
     s.recv_msg::<PingReq>().await?;
     s.send_msg(&PingResp {}).await
 }
@@ -136,6 +136,7 @@ pub trait Validator: Send + Sync + 'static {
 /// closes.
 pub async fn serve_validator<V: Validator>(mux: &Mux, from: [u8; 32], v: Arc<V>) -> Result<()> {
     tokio::try_join!(
+        each(&PING, mux, &v, ping),
         each(&CONSENSUS, mux, &v, move |s, v| consensus(s, v, from)),
         each(&STREAM_LANE_PROPOSALS, mux, &v, lane_proposals),
         each(&STREAM_LANE_VOTES, mux, &v, |s, v: Arc<V>| {

@@ -57,10 +57,10 @@ pub trait State: Send + Sync {
 
 /// The executed roads, kept for the RPC.
 pub trait History: Send + Sync {
-    /// Records an executed road and drops the roads below `keep_from`. The
-    /// record may stay in memory until [`History::sync`]; one lost in a
+    /// Records executed `roads` and drops the roads below `keep_from`. The
+    /// records may stay in memory until [`History::sync`]; one lost in a
     /// crash is recorded again when its road executes again.
-    fn record(&self, road: &Road, keep_from: u64) -> Result<()>;
+    fn record(&self, roads: &[Road], keep_from: u64) -> Result<()>;
 
     /// The recorded road `number`.
     fn road(&self, number: u64) -> Result<Option<Road>>;
@@ -129,8 +129,8 @@ impl<S: State, H: Send + Sync> State for Split<S, H> {
 }
 
 impl<S: Send + Sync, H: History> History for Split<S, H> {
-    fn record(&self, road: &Road, keep_from: u64) -> Result<()> {
-        self.1.record(road, keep_from)
+    fn record(&self, roads: &[Road], keep_from: u64) -> Result<()> {
+        self.1.record(roads, keep_from)
     }
 
     fn road(&self, number: u64) -> Result<Option<Road>> {
@@ -157,6 +157,23 @@ pub enum Backend {
     Changelog,
 }
 
+/// The roads of history a store keeps.
+#[derive(Clone, Copy, Debug)]
+pub struct Retention {
+    /// The number of latest roads kept.
+    pub roads: u64,
+    /// Whether to drop older roads found on opening, rather than refuse them.
+    pub prune: bool,
+}
+
+impl Retention {
+    /// Keeps every road.
+    pub const ALL: Self = Self {
+        roads: u64::MAX,
+        prune: false,
+    };
+}
+
 impl Backend {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
@@ -166,11 +183,11 @@ impl Backend {
         }
     }
 
-    pub fn open(self, dir: &Path) -> Result<Box<dyn Store>> {
+    pub fn open(self, dir: &Path, keep: Retention) -> Result<Box<dyn Store>> {
         self.check(dir)?;
         Ok(match self {
-            Self::Redb => Box::new(RedbStore::open(dir)?),
-            Self::Changelog => Box::new(changelog::open(dir)?),
+            Self::Redb => Box::new(RedbStore::open(dir, keep)?),
+            Self::Changelog => Box::new(changelog::open(dir, keep)?),
         })
     }
 

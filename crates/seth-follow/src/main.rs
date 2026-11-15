@@ -38,17 +38,21 @@ mod changelog;
 mod history;
 mod import;
 mod metrics;
+mod recorder;
 mod storage;
 mod store;
 use history::Road;
 use metrics::{Metrics, METRICS};
-use storage::{Backend, Store};
+use recorder::Recorder;
+use storage::{Backend, Retention, Store};
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--first-road N] \
                      [--gas-limit GAS] [--chain-id ID] [--data DIR] [--metrics host:port] \
                      [--store redb|changelog] [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades]";
+/// Roads of history kept without `--history`.
+const HISTORY: u64 = 100_000;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT: Duration = Duration::from_secs(1);
 /// How long a peer may go without finalising a road before trying another.
@@ -136,10 +140,13 @@ struct Chain {
     /// are queued.
     signed: BTreeMap<u64, Hash>,
     store: Option<Arc<dyn Store>>,
+    /// Records executed roads into the store's history.
+    recorder: Option<Arc<Recorder>>,
     saved: u64,
     saving: Option<Saving>,
-    /// Roads of history the store keeps for the RPC, or every road.
-    history: Option<u64>,
+    /// Roads of history the store keeps for the RPC. Bounded, since their
+    /// transactions are indexed in memory.
+    history: u64,
 }
 
 impl Chain {
@@ -240,20 +247,16 @@ impl Chain {
         Ok(())
     }
 
-    /// Records the last executed road for the RPC's history. It needs only a
-    /// shared lock, so reads continue while redb commits.
+    /// Queues the last executed road to be recorded for the RPC's history.
     fn record_head(&self) -> std::result::Result<(), Halt> {
-        let (Some(store), Some(road)) = (&self.store, &self.head) else {
+        let (Some(recorder), Some(road)) = (&self.recorder, &self.head) else {
             return Ok(());
         };
-        let started = Instant::now();
         let index = road.number;
-        let keep_from = self.history.map_or(0, |n| (index + 1).saturating_sub(n));
-        store
-            .record(road, keep_from)
-            .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
-        Metrics::add_nanos(&METRICS.record_nanos, started.elapsed());
-        Ok(())
+        let keep_from = (index + 1).saturating_sub(self.history);
+        recorder
+            .push(road.clone(), keep_from)
+            .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))
     }
 
     /// Checks an AppQC against the computed app hash, or queues it until its
@@ -341,6 +344,7 @@ impl Chain {
             return;
         }
         let (store, at) = (store.clone(), (self.next, self.checked, self.tip));
+        let recorder = self.recorder.clone();
         let unchecked = self.computed.range(self.checked + 1..);
         let unchecked = unchecked
             .map(|(road, c)| (*road, c.clone()))
@@ -350,6 +354,9 @@ impl Chain {
         let frozen = layer.clone();
         let done = thread::spawn(move || {
             let (next, checked, tip) = at;
+            if let Some(recorder) = recorder {
+                recorder.flush()?;
+            }
             let mut unchecked = unchecked.iter().map(|(road, c)| (road, c));
             let mut changes = frozen.changes();
             store.save(
@@ -499,14 +506,18 @@ impl seth_rpc::Chain for Chain {
     fn block(&self, number: u64) -> Option<Cow<'_, Road>> {
         match &self.head {
             Some(head) if head.number == number => Some(Cow::Borrowed(head)),
-            _ => self.history(|store| store.road(number)),
+            _ => self
+                .recent(|recorder| recorder.road(number))
+                .or_else(|| self.history(|store| store.road(number))),
         }
     }
 
     fn block_by_hash(&self, hash: &[u8; 32]) -> Option<Cow<'_, Road>> {
         match &self.head {
             Some(head) if head.hash == *hash => Some(Cow::Borrowed(head)),
-            _ => self.history(|store| store.road_by_hash(hash)),
+            _ => self
+                .recent(|recorder| recorder.road_by_hash(hash))
+                .or_else(|| self.history(|store| store.road_by_hash(hash))),
         }
     }
 
@@ -515,6 +526,10 @@ impl seth_rpc::Chain for Chain {
             if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
                 return Some((Cow::Borrowed(head), index));
             }
+        }
+        let recent = self.recorder.as_ref().and_then(|r| r.tx(hash));
+        if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
+            return Some((Cow::Owned(road), index));
         }
         let found = self.store.as_ref()?.tx(hash);
         let (road, index) = found.unwrap_or_else(fail_read)?;
@@ -544,6 +559,12 @@ impl seth_rpc::Chain for Chain {
 }
 
 impl Chain {
+    /// A road up to the head still waiting to be recorded.
+    fn recent(&self, find: impl FnOnce(&Recorder) -> Option<Road>) -> Option<Cow<'_, Road>> {
+        let road = find(self.recorder.as_deref()?)?;
+        (road.number < self.next).then_some(Cow::Owned(road))
+    }
+
     /// A recorded road up to the head. Roads past it were recorded before a
     /// restart that resumed from an earlier save.
     fn history(
@@ -656,14 +677,21 @@ async fn run() -> std::result::Result<(), String> {
         checked: first_road - 1,
         signed: BTreeMap::new(),
         store: None,
+        recorder: None,
         saved: first_road - 1,
         saving: None,
-        history,
+        history: history.unwrap_or(HISTORY),
+    };
+    // Without --history, an older history beyond the default is refused
+    // rather than dropped.
+    let keep = Retention {
+        roads: chain.history,
+        prune: history.is_some(),
     };
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
-        let mut store = backend.open(dir).map_err(|e| at(&e))?;
+        let mut store = backend.open(dir, keep).map_err(|e| at(&e))?;
         let fresh = !store.has_tip().map_err(|e| at(&e))?;
         if let (Some(dump), Some(app_hash)) = (&dump, app_hash) {
             if !fresh {
@@ -675,7 +703,7 @@ async fn run() -> std::result::Result<(), String> {
                 .map_err(|e| format!("{}: {e}", dump.display()))?;
             println!("imported the state of road {road}");
             drop(store);
-            store = backend.open(dir).map_err(|e| at(&e))?;
+            store = backend.open(dir, keep).map_err(|e| at(&e))?;
         }
         store
             .check_committee(&followed, fresh)
@@ -686,7 +714,9 @@ async fn run() -> std::result::Result<(), String> {
             (chain.computed, chain.state, chain.saved) = (computed, state, next - 1);
             chain.head = store.road(next - 1).map_err(|e| at(&e))?;
         }
-        chain.store = Some(Arc::from(store));
+        let store: Arc<dyn Store> = Arc::from(store);
+        chain.recorder = Some(Arc::new(Recorder::spawn(store.clone())));
+        chain.store = Some(store);
     }
     let seed = seed(data.as_deref()).map_err(|e| format!("node key: {e}"))?;
     METRICS.next_road.store(chain.next, Relaxed);
@@ -738,7 +768,10 @@ async fn run() -> std::result::Result<(), String> {
     }
     println!("stopping at road {}", rpc.chain().next);
     let saved = rpc.chain_mut().finish_save(true);
-    saved.map_err(|h| format!("{h:?}"))
+    let recorder = rpc.chain().recorder.clone();
+    let recorded = recorder.map_or(Ok(()), |r| r.flush());
+    saved.map_err(|h| format!("{h:?}"))?;
+    recorded.map_err(|e| format!("recording roads: {e}"))
 }
 
 /// The genesis committee, first road, EVM chain ID and gas limit a state
@@ -986,7 +1019,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
 mod tests {
     use super::*;
     use crate::history::tests::road;
-    use crate::storage::{History, State};
+    use crate::storage::{History, Retention, State};
     use crate::store::RedbStore;
     use seth_state_layout::flat::{self, Write};
     use seth_state_layout::{balance_key, nonce_key, storage_key};
@@ -1038,9 +1071,10 @@ mod tests {
             checked: 6,
             signed: BTreeMap::new(),
             store: None,
+            recorder: None,
             saved: 0,
             saving: None,
-            history: None,
+            history: HISTORY,
         }
     }
 
@@ -1053,11 +1087,11 @@ mod tests {
 
         let dir = env::temp_dir().join(format!("seth-follow-rpc-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let store = RedbStore::open(&dir).unwrap();
+        let store = RedbStore::open(&dir, Retention::ALL).unwrap();
         // Road 12 was recorded before a restart that resumed at road 9.
         let (eight, twelve) = (road(8), road(12));
         for road in [&road(7), &eight, &twelve] {
-            store.record(road, 0).unwrap();
+            store.record(std::slice::from_ref(road), 0).unwrap();
         }
         let mut chain = chain();
         (chain.store, chain.network.gas_limit) =
@@ -1253,17 +1287,17 @@ mod tests {
     fn refuses_the_state_of_another_backend() {
         let dir = env::temp_dir().join(format!("seth-follow-backends-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        drop(Backend::Changelog.open(&dir).unwrap());
-        assert!(Backend::Redb.open(&dir).is_err());
+        drop(Backend::Changelog.open(&dir, Retention::ALL).unwrap());
+        assert!(Backend::Redb.open(&dir, Retention::ALL).is_err());
         assert!(Backend::Redb.build(&dir, |_| Ok(())).is_err());
-        Backend::Changelog.open(&dir).unwrap();
+        Backend::Changelog.open(&dir, Retention::ALL).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 
     fn reads_saved_rows_from(backend: Backend) {
         let dir = env::temp_dir().join(format!("seth-follow-{backend:?}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let store: Arc<dyn Store> = Arc::from(backend.open(&dir).unwrap());
+        let store: Arc<dyn Store> = Arc::from(backend.open(&dir, Retention::ALL).unwrap());
         assert!(store.load().unwrap().is_none());
         let account = [1; 20];
         let write = |key: &[u8], value: Option<&[u8]>| Write {
@@ -1327,20 +1361,57 @@ mod tests {
     fn prunes_the_history_below_a_road_as_it_records() {
         let dir = env::temp_dir().join(format!("seth-follow-prune-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let store = RedbStore::open(&dir).unwrap();
+        let store = RedbStore::open(&dir, Retention::ALL).unwrap();
         // Road 4's first transaction hash is road 5's second one.
         let roads: Vec<_> = (2..=5).map(road).collect();
         for road in &roads {
-            store.record(road, road.number).unwrap();
+            store
+                .record(std::slice::from_ref(road), road.number)
+                .unwrap();
         }
         for road in &roads {
             let kept = road.number == 5;
             assert_eq!(store.road(road.number).unwrap().is_some(), kept);
             assert_eq!(store.road_by_hash(&road.hash).unwrap().is_some(), kept);
         }
-        assert!(store.tx(&roads[1].receipts[0].tx_hash).unwrap().is_none());
+        let indexed = |store: &RedbStore| {
+            assert!(store.tx(&roads[1].receipts[0].tx_hash).unwrap().is_none());
+            let (road, index) = store.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
+            assert_eq!((road.number, index), (5, 1));
+        };
+        indexed(&store);
+        drop(store);
+        indexed(&RedbStore::open(&dir, Retention::ALL).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn records_queued_roads_in_one_write_and_serves_them_meanwhile() {
+        let dir = env::temp_dir().join(format!("seth-follow-recorder-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir, Retention::ALL).unwrap());
+        let recorder = Recorder::spawn(store.clone());
+        let roads: Vec<_> = (2..=5).map(road).collect();
+        for road in &roads {
+            recorder.push(road.clone(), 4).unwrap();
+            // Roads below 4 may be pruned as soon as they are written.
+            if road.number >= 4 {
+                assert!(
+                    recorder.road(road.number).is_some()
+                        || store.road(road.number).unwrap().is_some()
+                );
+            }
+        }
+        recorder.flush().unwrap();
+        assert!(recorder.road(5).is_none());
+        for road in &roads {
+            let kept = road.number >= 4;
+            assert_eq!(store.road(road.number).unwrap().is_some(), kept);
+            assert_eq!(store.road_by_hash(&road.hash).unwrap().is_some(), kept);
+        }
         let (road, index) = store.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
         assert_eq!((road.number, index), (5, 1));
+        drop(recorder);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1366,13 +1437,13 @@ mod tests {
             store.check_committee(&followed, fresh)
         };
         let testnet = (713_715, 30_000_000);
-        let store = RedbStore::open(&dir).unwrap();
+        let store = RedbStore::open(&dir, Retention::ALL).unwrap();
         assert!(check(&store, [1; 32], 1, testnet, false).is_err());
         check(&store, [1; 32], 1, testnet, true).unwrap();
         assert!(!store.has_tip().unwrap());
         assert!(store.load().unwrap().is_none());
         drop(store);
-        let store = RedbStore::open(&dir).unwrap();
+        let store = RedbStore::open(&dir, Retention::ALL).unwrap();
         check(&store, [1; 32], 1, testnet, false).unwrap();
         assert!(check(&store, [2; 32], 1, testnet, false).is_err());
         assert!(check(&store, [1; 32], 2, testnet, false).is_err());

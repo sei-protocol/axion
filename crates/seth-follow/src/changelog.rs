@@ -18,7 +18,7 @@ use seth_executor::{FlatState, Row, Rows};
 use seth_giga::block::Tip;
 use seth_lthash::LtHash;
 
-use crate::storage::{self, Result, Split, State};
+use crate::storage::{self, Result, Retention, Split, State};
 use crate::store::{array, database_byte, database_of, hashes, RedbHistory};
 use crate::Computed;
 
@@ -42,10 +42,10 @@ pub type ChangelogStore = Split<ChangelogState, RedbHistory>;
 
 /// Opens the store in `dir`: the state in its own directory and the history
 /// in redb.
-pub fn open(dir: &Path) -> Result<ChangelogStore> {
+pub fn open(dir: &Path, keep: Retention) -> Result<ChangelogStore> {
     let state = ChangelogState::open(&dir.join(DIR))?;
     File::open(dir)?.sync_all()?;
-    Ok(Split(state, RedbHistory::open(dir)?))
+    Ok(Split(state, RedbHistory::open(dir, keep)?))
 }
 
 /// Builds the state for `dir` with `build` in a directory of its own, and

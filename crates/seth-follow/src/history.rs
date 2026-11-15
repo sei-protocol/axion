@@ -50,6 +50,12 @@ pub fn encode(road: &Road) -> Vec<u8> {
     out
 }
 
+/// The block hash of an encoded road.
+pub fn hash_of(bytes: &[u8]) -> Result<[u8; 32]> {
+    let hash = bytes.get(32..64).ok_or("road too short")?;
+    Ok(hash.try_into()?)
+}
+
 pub fn decode(bytes: &[u8]) -> Result<Road> {
     let mut r = Reader(bytes);
     let mut road = Road {
@@ -210,12 +216,12 @@ pub(crate) mod tests {
     fn finds_recorded_roads_by_number_block_hash_and_transaction() {
         let dir = std::env::temp_dir().join(format!("seth-follow-history-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = RedbStore::open(&dir).unwrap();
+        let store = RedbStore::open(&dir, crate::storage::Retention::ALL).unwrap();
         assert_eq!(store.road(5).unwrap(), None);
         assert_eq!(store.tx(&[0; 32]).unwrap(), None);
         let (five, six) = (road(5), road(6));
-        store.record(&five, 0).unwrap();
-        store.record(&six, 0).unwrap();
+        store.record(std::slice::from_ref(&five), 0).unwrap();
+        store.record(std::slice::from_ref(&six), 0).unwrap();
         assert_eq!(store.road(6).unwrap(), Some(six.clone()));
         assert_eq!(store.road_by_hash(&five.hash).unwrap(), Some(five.clone()));
         assert_eq!(store.road_by_hash(&[0; 32]).unwrap(), None);

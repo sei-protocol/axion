@@ -1,6 +1,7 @@
 //! What a Seth node needs to sign as a Giga committee member: its validator
 //! key and the consensus state it must not forget across a crash.
 
+pub mod app;
 pub mod blocks;
 pub mod consensus;
 pub mod key;

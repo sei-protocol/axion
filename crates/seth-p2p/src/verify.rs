@@ -7,8 +7,8 @@ use std::fmt;
 use crate::autobahn::{
     hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitVote, FullCommitQc, FullProposal,
     FullTimeoutVote, Hash, LaneQc, LaneRange, MsgKind, Payload, PrepareQc, PrepareVote, Proposal,
-    PublicKey, RoadBlockHeader, Signature, SignedCommitVote, SignedPrepareVote, SignedTimeoutVote,
-    TimeoutQc, Timestamp,
+    PublicKey, RoadBlockHeader, Signature, SignedAppVote, SignedCommitVote, SignedPrepareVote,
+    SignedTimeoutVote, TimeoutQc, Timestamp,
 };
 use crate::ed25519;
 
@@ -364,6 +364,20 @@ pub fn verify_app_qc(q: &AppQc, ep: &Epoch) -> Result<AppProposal> {
     ep.committee
         .verify_qc(&msg_hash(MsgKind::AppVote, p), &q.sigs)?;
     Ok(p.clone())
+}
+
+/// Verifies a signed app vote; returns its signer and the vote in canonical
+/// form.
+pub fn verify_app_vote(v: &SignedAppVote, ep: &Epoch) -> Result<([u8; 32], AppProposal)> {
+    let p = req(v.msg.as_ref(), "msg")?;
+    let vote = AppProposal {
+        road_index: Some(req(p.road_index, "road_index")?),
+        app_hash: Some(bytes::<32>(&p.app_hash, "app_hash")?.to_vec()),
+        epoch_index: Some(req(p.epoch_index, "epoch_index")?),
+    };
+    ep.check(vote.epoch_index.unwrap(), vote.road_index.unwrap())?;
+    let signer = signer(&v.sig, &msg_hash(MsgKind::AppVote, &vote), &ep.committee)?;
+    Ok((signer, vote))
 }
 
 /// A consensus view: the road it decides and the attempt at it.

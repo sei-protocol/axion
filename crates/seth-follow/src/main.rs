@@ -29,6 +29,7 @@ use seth_p2p::handshake::handshake;
 use seth_p2p::mux::Mux;
 use seth_p2p::verify::{verify_app_qc, Committee, Epoch, Member};
 use seth_rpc::{Head, Rpc};
+use seth_validator::mempool::Tx;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc::{self, error::TryRecvError};
@@ -73,7 +74,8 @@ const SAVE_EVERY: u64 = 1000;
 /// Roads decoded ahead of the one executing.
 const DECODED_AHEAD: usize = 4;
 /// Why the follower refuses transactions sent to it without `--forward`.
-const REFUSAL: &str = "this node takes no transactions; start it with --forward to send them on";
+const REFUSAL: &str =
+    "this node takes no transactions; start it with --forward or --validator-key to take them";
 
 fn invalid(e: impl ToString) -> Error {
     Error::new(ErrorKind::InvalidData, e.to_string())
@@ -491,7 +493,8 @@ struct Planned {
     started: Instant,
 }
 
-/// The follower serves what it executed. It takes no transactions.
+/// The follower serves what it executed. As a committee member it puts the
+/// transactions sent to it on its own lane; otherwise it takes none.
 impl seth_rpc::Chain for Chain {
     fn chain(&self) -> &ChainSpec {
         &self.network.evm
@@ -546,12 +549,32 @@ impl seth_rpc::Chain for Chain {
         (road.number < self.next).then_some((Cow::Owned(road), index))
     }
 
-    fn submit(&mut self, _raw: Vec<u8>) -> std::result::Result<[u8; 32], String> {
-        Err(REFUSAL.into())
+    fn submit(&mut self, raw: Vec<u8>) -> std::result::Result<[u8; 32], String> {
+        let node = self.validator.as_ref().ok_or(REFUSAL)?;
+        // Giga roads execute at a zero base fee.
+        let tx = seth_executor::admit(&raw, &self.network.evm, 0).map_err(|e| format!("{e:?}"))?;
+        if tx.nonce() < self.state.nonce(&tx.sender) {
+            return Err("nonce too low".into());
+        }
+        let gas = tx.gas_limit();
+        if gas > self.network.gas_limit {
+            return Err(format!(
+                "gas limit {gas} above the block's {}",
+                self.network.gas_limit
+            ));
+        }
+        let tx_hash = tx.hash;
+        node.submit(Tx {
+            raw,
+            gas_wanted: gas,
+            gas_estimated: gas,
+        })
+        .map_err(|_| "the lane's mempool cannot take it")?;
+        Ok(tx_hash)
     }
 
     fn refusal(&self) -> Option<&'static str> {
-        Some(REFUSAL)
+        self.validator.is_none().then_some(REFUSAL)
     }
 
     fn absent(&self, _address: Address) -> Option<AccountInfo> {

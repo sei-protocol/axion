@@ -600,20 +600,21 @@ pub fn plan_block(
 /// Decodes a block's transactions and recovers their senders, which needs
 /// no state, so it can run before the block's turn to execute.
 pub fn decode_block(txs: &[Vec<u8>], chain: &ChainSpec) -> Result<Vec<DecodedTx>, BlockError> {
-    let decode_one = |(index, raw): (usize, &Vec<u8>)| {
-        decode(raw)
-            .map_err(|error| BlockError::InvalidTx {
-                index,
-                tx_hash: None,
-                reason: InvalidTx::Decode(error.to_string()),
-            })
-            .and_then(|tx| validate_decoded(index, tx, chain))
-    };
+    let decode_one = |(index, raw): (usize, &Vec<u8>)| decode_tx(index, raw, chain);
     if txs.len() < PARALLEL_TXS {
         txs.iter().enumerate().map(decode_one).collect()
     } else {
         txs.par_iter().enumerate().map(decode_one).collect()
     }
+}
+
+/// Decodes a transaction offered for a block at `base_fee` and checks it by
+/// the rules that make a block holding it invalid, so a transaction it admits
+/// can at worst be rejected when the block executes.
+pub fn admit(raw: &[u8], chain: &ChainSpec, base_fee: u64) -> Result<DecodedTx, BlockError> {
+    let tx = decode_tx(0, raw, chain)?;
+    check_gas_price(0, &tx, base_fee, chain)?;
+    Ok(tx)
 }
 
 /// Executes a block of transactions [`decode_block`] decoded on `state`
@@ -643,17 +644,7 @@ pub fn plan_decoded(
         parent_hash: B256::from(context.parent_hash),
     };
     for (index, tx) in decoded.iter().enumerate() {
-        let effective = effective_gas_price(tx, env.base_fee);
-        if effective < chain.min_gas_price {
-            return Err(invalid(
-                index,
-                tx,
-                InvalidTx::GasPriceBelowMinimum {
-                    effective,
-                    minimum: chain.min_gas_price,
-                },
-            ));
-        }
+        check_gas_price(index, tx, env.base_fee, chain)?;
     }
     let pre = WithAbsent { state, absent };
     let internal = |error: seth_engine::EngineError| BlockError::Internal(error.0);
@@ -750,6 +741,35 @@ fn validate_decoded(
         ));
     }
     Ok(tx)
+}
+
+fn decode_tx(index: usize, raw: &[u8], chain: &ChainSpec) -> Result<DecodedTx, BlockError> {
+    let tx = decode(raw).map_err(|error| BlockError::InvalidTx {
+        index,
+        tx_hash: None,
+        reason: InvalidTx::Decode(error.to_string()),
+    })?;
+    validate_decoded(index, tx, chain)
+}
+
+fn check_gas_price(
+    index: usize,
+    tx: &DecodedTx,
+    base_fee: u64,
+    chain: &ChainSpec,
+) -> Result<(), BlockError> {
+    let effective = effective_gas_price(tx, base_fee);
+    if effective < chain.min_gas_price {
+        return Err(invalid(
+            index,
+            tx,
+            InvalidTx::GasPriceBelowMinimum {
+                effective,
+                minimum: chain.min_gas_price,
+            },
+        ));
+    }
+    Ok(())
 }
 
 fn invalid(index: usize, tx: &DecodedTx, reason: InvalidTx) -> BlockError {
@@ -1099,6 +1119,21 @@ mod tests {
             },
             txs,
         }
+    }
+
+    #[test]
+    fn admits_what_a_block_may_hold() {
+        let (raw, _) = signed_transfer();
+        let chain = |chain_id, min_gas_price| ChainSpec {
+            chain_id,
+            spec: SpecId::PRAGUE,
+            min_gas_price,
+        };
+        assert!(admit(&raw, &chain(713_715, 0), 0).is_ok());
+        assert!(admit(&raw, &chain(713_715, 6), 5).is_ok());
+        assert!(admit(&raw, &chain(713_715, 2), 0).is_err());
+        assert!(admit(&raw, &chain(1, 0), 0).is_err());
+        assert!(admit(&[0x02], &chain(713_715, 0), 0).is_err());
     }
 
     fn signed_transfer() -> (Vec<u8>, [u8; 20]) {

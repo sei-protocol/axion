@@ -2,4 +2,6 @@
 //! key and the consensus state it must not forget across a crash.
 
 pub mod key;
+pub mod lanes;
+pub mod mempool;
 pub mod persisted;

@@ -22,7 +22,7 @@ use seth_p2p::mux::Mux;
 use seth_p2p::serve::{self, Votes};
 use seth_p2p::verify::{lane_range, verify_commit_qc, verify_lane_vote, Epoch};
 use seth_p2p::{ed25519, serve::Validator};
-use seth_wal::Log;
+use seth_wal::{Log, Syncer};
 use tokio::sync::{broadcast, watch};
 
 use crate::app::{self, AppVotes};
@@ -146,6 +146,8 @@ struct State {
     last: [Option<ConsensusMsg>; 5],
     /// Own lane blocks not yet finalised, by number, with when each was made.
     produced: VecDeque<(u64, Instant)>,
+    /// The own lane block written but not yet synced, which is not served.
+    unsynced: Option<u64>,
     /// Peers' messages this epoch's consensus refused, oldest first. Some
     /// may be for the next epoch, which peers can reach first.
     refused: VecDeque<ConsensusMsg>,
@@ -287,6 +289,7 @@ impl Node {
             last: Default::default(),
             refused: VecDeque::new(),
             produced: VecDeque::new(),
+            unsynced: None,
         };
         let node = Arc::new(Self {
             seed: cfg.seed,
@@ -539,8 +542,9 @@ impl Node {
         st.tally.push(lane, signer, weight, c.faulty() + 1, v, hash);
     }
 
-    /// Holds and votes for `block`, once it is synced to disk.
-    fn hold(&self, st: &mut State, block: &SignedBlock) -> Result<()> {
+    /// Writes the held `block` to disk, returning its header and what syncs
+    /// it. The sync runs without the state lock, before `voted` is called.
+    fn write(&self, st: &mut State, block: &SignedBlock) -> Result<(BlockHeader, Syncer)> {
         let header = block
             .msg
             .as_ref()
@@ -549,10 +553,43 @@ impl Node {
         let lane = lane_of(&header).ok_or_else(|| other("block without a lane"))?;
         let n = header.block_number.unwrap_or_default();
         st.blocks.append(&lane, n, block)?;
-        st.blocks.sync(&lane)?;
-        let v = st.lanes.vote(&header);
-        self.vote(st, v);
+        let sync = st
+            .blocks
+            .syncer(&lane)
+            .expect("the lane's log was appended to");
+        Ok((header, sync))
+    }
+
+    /// Syncs a written block to disk on a blocking thread.
+    async fn sync(sync: Syncer) -> Result<()> {
+        tokio::task::spawn_blocking(move || sync.sync())
+            .await
+            .map_err(other)?
+    }
+
+    /// Votes for the synced block `header`, unless it is no longer held.
+    fn voted(&self, st: &mut State, header: &BlockHeader) {
+        let lane = lane_of(header).expect("a written block has a lane");
+        let n = header.block_number.unwrap_or_default();
+        let held = st
+            .lanes
+            .block(&lane, n)
+            .and_then(|b| b.msg.as_ref()?.header.as_ref());
+        if held == Some(header) {
+            let v = st.lanes.vote(header);
+            self.vote(st, v);
+        }
         self.changed.send_modify(|n| *n += 1);
+    }
+
+    /// Votes for a written block once it is synced to disk.
+    async fn hold(&self, (header, sync): (BlockHeader, Syncer)) -> Result<()> {
+        Self::sync(sync).await?;
+        let mut st = self.lock();
+        if lane_of(&header) == Some(self.key) {
+            st.unsynced = None;
+        }
+        self.voted(&mut st, &header);
         Ok(())
     }
 
@@ -567,20 +604,27 @@ impl Node {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
+            let written = {
+                let mut st = self.lock();
+                let st = &mut *st;
+                if !st.mempool.is_empty() && st.lanes.has_capacity() {
+                    let payload = st.mempool.seal(SystemTime::now());
+                    let block = st.lanes.produce(payload).map_err(other)?;
+                    let written = self.write(st, &block)?;
+                    let n = written.0.block_number.unwrap_or_default();
+                    st.unsynced = Some(n);
+                    st.produced.push_back((n, Instant::now()));
+                    Stats::bump(&self.stats.lane_blocks);
+                    Some(written)
+                } else {
+                    None
+                }
+            };
+            if let Some(written) = written {
+                self.hold(written).await?;
+            }
             let mut st = self.lock();
             let st = &mut *st;
-            if !st.mempool.is_empty() && st.lanes.has_capacity() {
-                let payload = st.mempool.seal(SystemTime::now());
-                let block = st.lanes.produce(payload).map_err(other)?;
-                self.hold(st, &block)?;
-                let n = block
-                    .msg
-                    .as_ref()
-                    .and_then(|b| b.header.as_ref()?.block_number);
-                st.produced
-                    .push_back((n.unwrap_or_default(), Instant::now()));
-                Stats::bump(&self.stats.lane_blocks);
-            }
             let qcs = st.tally.usable();
             if let Some(p) = st
                 .consensus
@@ -723,13 +767,16 @@ impl Node {
     async fn take_block(&self, block: SignedBlock) -> Result<()> {
         loop {
             let mut changed = self.changed.subscribe();
-            {
+            let written = {
                 let mut st = self.lock();
                 match st.lanes.push(block.clone()).map_err(other)? {
-                    Pushed::Added => return self.hold(&mut st, &block),
+                    Pushed::Added => Some(self.write(&mut st, &block)?),
                     Pushed::Dropped => return Ok(()),
-                    Pushed::Later => {}
+                    Pushed::Later => None,
                 }
+            };
+            if let Some(written) = written {
+                return self.hold(written).await;
             }
             changed.changed().await.map_err(other)?;
         }
@@ -751,11 +798,13 @@ impl Validator for Node {
             let mut changed = self.changed.subscribe();
             {
                 let st = self.lock();
-                if let Some(b) = st.lanes.block(&self.key, number) {
-                    return Ok(Some(b.clone()));
-                }
-                if st.lanes.next(&self.key).is_some_and(|n| number < n) {
-                    return Ok(None);
+                if st.unsynced != Some(number) {
+                    if let Some(b) = st.lanes.block(&self.key, number) {
+                        return Ok(Some(b.clone()));
+                    }
+                    if st.lanes.next(&self.key).is_some_and(|n| number < n) {
+                        return Ok(None);
+                    }
                 }
             }
             changed.changed().await.map_err(other)?;

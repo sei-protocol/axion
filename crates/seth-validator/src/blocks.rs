@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use prost::Message;
 use seth_p2p::autobahn::SignedBlock;
-use seth_wal::Log;
+use seth_wal::{Log, Syncer};
 
 const SEGMENT_SIZE: u64 = 64 << 20;
 
@@ -77,6 +77,12 @@ impl Blocks {
 
     pub fn sync(&mut self, key: &[u8; 32]) -> Result<()> {
         self.logs.get_mut(key).map_or(Ok(()), Log::sync)
+    }
+
+    /// A handle that syncs the lane's blocks appended so far, without holding
+    /// the blocks.
+    pub fn syncer(&self, key: &[u8; 32]) -> Option<Syncer> {
+        self.logs.get(key).map(Log::syncer)
     }
 
     /// Drops the lane's blocks below `first` that whole segments hold.

@@ -4,5 +4,5 @@
 pub mod log;
 pub mod slot;
 
-pub use log::Log;
+pub use log::{Log, Syncer};
 pub use slot::Slot;

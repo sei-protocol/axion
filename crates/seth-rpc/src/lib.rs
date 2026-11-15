@@ -2,6 +2,8 @@
 //!
 //! State queries only see the head block: there is no historical state.
 
+mod filters;
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -24,6 +26,9 @@ use serde_json::{json, Value};
 use seth_engine::{Env, Natives, NoNatives, PreState};
 use seth_evm_tx::{decode, DecodedTx};
 use seth_executor::{ChainSpec, FlatState, Receipt};
+
+use filters::{Filters, MAX_BLOCK_FILTER_HASHES, MAX_POLL_BLOCKS};
+pub use filters::{FILTER_TIMEOUT, MAX_FILTERS};
 use tokio::sync::{broadcast, Semaphore};
 
 /// The gas price the node quotes. Blocks have no base fee, so this only sets tips.
@@ -136,6 +141,7 @@ pub struct Rpc<C> {
     /// Clients for the owners [`Chain::owner`] names, by URL.
     owners: Arc<Mutex<HashMap<String, Slot>>>,
     simulations: Arc<Semaphore>,
+    filters: Filters,
 }
 
 /// How long a node whose EVM RPC could not be reached is left before it is
@@ -211,6 +217,7 @@ impl<C: Chain> Rpc<C> {
             forward,
             owners: Arc::default(),
             simulations: Arc::new(Semaphore::new(max_simulations())),
+            filters: Filters::default(),
         })
     }
 
@@ -609,6 +616,51 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
     module
         .register_blocking_method("eth_getLogs", |params, rpc, _| {
             get_logs(&rpc, arg(&args(&params), 0)?)
+        })
+        .expect("method names are unique");
+    module
+        .register_blocking_method("eth_newFilter", |params, rpc, _| {
+            let criteria = arg(&args(&params), 0)?.clone();
+            Matcher::new(&criteria)?;
+            if let Some(block) = criteria.get("blockHash").filter(|value| !value.is_null()) {
+                hash(block)?;
+            }
+            let start = poll_start(&*rpc.chain(), &criteria)?;
+            let id = rpc.filters.add(Some(criteria), start).map_err(failed)?;
+            Ok::<_, ErrorObjectOwned>(json!(id))
+        })
+        .expect("method names are unique");
+    module
+        .register_blocking_method("eth_newBlockFilter", |_, rpc, _| {
+            let start = rpc.chain().head().number + 1;
+            let id = rpc.filters.add(None, start).map_err(failed)?;
+            Ok::<_, ErrorObjectOwned>(json!(id))
+        })
+        .expect("method names are unique");
+    module
+        .register_method("eth_newPendingTransactionFilter", |_, _, _| {
+            Err::<Value, _>(failed(
+                "eth_newPendingTransactionFilter is not supported on Sei EVM RPC",
+            ))
+        })
+        .expect("method names are unique");
+    module
+        .register_blocking_method("eth_getFilterChanges", |params, rpc, _| {
+            filter_changes(&rpc, &filter_id(&args(&params))?)
+        })
+        .expect("method names are unique");
+    module
+        .register_blocking_method("eth_getFilterLogs", |params, rpc, _| {
+            let id = filter_id(&args(&params))?;
+            match rpc.filters.get(&id).and_then(|filter| filter.logs.clone()) {
+                Some(criteria) => get_logs(&rpc, &criteria),
+                None => Err(no_filter()),
+            }
+        })
+        .expect("method names are unique");
+    module
+        .register_method("eth_uninstallFilter", |params, rpc, _| {
+            Ok::<_, ErrorObjectOwned>(json!(rpc.filters.remove(&filter_id(&args(&params))?)))
         })
         .expect("method names are unique");
     module
@@ -1063,61 +1115,206 @@ fn get_logs<C: Chain>(rpc: &Rpc<C>, filter: &Value) -> RpcResult {
         field("fromBlock"),
         field("toBlock"),
     )?;
-    let addresses = match field("address") {
-        None => None,
-        Some(Value::Array(list)) => Some(
-            list.iter()
-                .map(address)
-                .collect::<Result<HashSet<_>, _>>()?,
-        ),
-        Some(one) => Some(HashSet::from([address(one)?])),
-    };
-    let topics = match field("topics") {
-        None => Vec::new(),
-        Some(Value::Array(positions)) => positions
-            .iter()
-            .map(|position| match position {
-                Value::Null => Ok(None),
-                Value::Array(list) => list
-                    .iter()
-                    .map(hash)
-                    .collect::<Result<HashSet<_>, _>>()
-                    .map(Some),
-                one => hash(one).map(|topic| Some(HashSet::from([topic]))),
-            })
-            .collect::<Result<Vec<_>, _>>()?,
-        Some(_) => return Err(invalid("topics must be an array")),
-    };
-    let mut logs = Vec::new();
-    for number in from..=to {
-        let chain = rpc.chain();
-        let Some(block) = chain.block(number) else {
-            continue;
+    let logs = Matcher::new(filter)?.scan(rpc, from, to);
+    logs.map(Value::Array)
+        .ok_or_else(|| invalid(format!("more than {MAX_LOGS} logs match")))
+}
+
+/// The logs a filter's `address` and `topics` select.
+struct Matcher {
+    addresses: Option<HashSet<[u8; 20]>>,
+    topics: Vec<Option<HashSet<[u8; 32]>>>,
+}
+
+impl Matcher {
+    fn new(filter: &Value) -> Result<Self, ErrorObjectOwned> {
+        let field = |name: &str| filter.get(name).filter(|value| !value.is_null());
+        let addresses = match field("address") {
+            None => None,
+            Some(Value::Array(list)) => Some(
+                list.iter()
+                    .map(address)
+                    .collect::<Result<HashSet<_>, _>>()?,
+            ),
+            Some(one) => Some(HashSet::from([address(one)?])),
         };
-        let mut log_index = 0usize;
-        for (tx_index, receipt) in block.receipts.iter().enumerate() {
-            for log in &receipt.logs {
-                let address_matches = addresses
-                    .as_ref()
-                    .is_none_or(|set| set.contains(&log.address));
-                let topics_match = topics.iter().enumerate().all(|(position, wanted)| {
-                    wanted.as_ref().is_none_or(|set| {
-                        log.topics
-                            .get(position)
-                            .is_some_and(|topic| set.contains(topic))
-                    })
-                });
-                if address_matches && topics_match {
-                    if logs.len() == MAX_LOGS {
-                        return Err(invalid(format!("more than {MAX_LOGS} logs match")));
+        let topics = match field("topics") {
+            None => Vec::new(),
+            Some(Value::Array(positions)) => positions
+                .iter()
+                .map(|position| match position {
+                    Value::Null => Ok(None),
+                    Value::Array(list) => list
+                        .iter()
+                        .map(hash)
+                        .collect::<Result<HashSet<_>, _>>()
+                        .map(Some),
+                    one => hash(one).map(|topic| Some(HashSet::from([topic]))),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(_) => return Err(invalid("topics must be an array")),
+        };
+        Ok(Self { addresses, topics })
+    }
+
+    fn matches(&self, log: &seth_executor::Log) -> bool {
+        let address_matches = self
+            .addresses
+            .as_ref()
+            .is_none_or(|set| set.contains(&log.address));
+        address_matches
+            && self.topics.iter().enumerate().all(|(position, wanted)| {
+                wanted.as_ref().is_none_or(|set| {
+                    log.topics
+                        .get(position)
+                        .is_some_and(|topic| set.contains(topic))
+                })
+            })
+    }
+
+    /// The matching logs in blocks `from` through `to`, or none when more
+    /// than [`MAX_LOGS`] match.
+    fn scan<C: Chain>(&self, rpc: &Rpc<C>, from: u64, to: u64) -> Option<Vec<Value>> {
+        let mut logs = Vec::new();
+        for number in from..=to {
+            let chain = rpc.chain();
+            let Some(block) = chain.block(number) else {
+                continue;
+            };
+            let mut log_index = 0usize;
+            for (tx_index, receipt) in block.receipts.iter().enumerate() {
+                for log in &receipt.logs {
+                    if self.matches(log) {
+                        if logs.len() == MAX_LOGS {
+                            return None;
+                        }
+                        logs.push(log_json(&block, tx_index, log_index, log));
                     }
-                    logs.push(log_json(&block, tx_index, log_index, log));
+                    log_index += 1;
                 }
-                log_index += 1;
             }
         }
+        Some(logs)
     }
-    Ok(Value::Array(logs))
+}
+
+fn filter_id(args: &[Value]) -> Result<String, ErrorObjectOwned> {
+    arg(args, 0)?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("filter id must be a string"))
+}
+
+fn no_filter() -> ErrorObjectOwned {
+    failed("filter does not exist")
+}
+
+/// A block number a filter names as a number or as `earliest`.
+fn numeric_bound(bound: Option<&Value>) -> Result<Option<u64>, ErrorObjectOwned> {
+    match bound.filter(|bound| !bound.is_null()) {
+        None => Ok(None),
+        Some(Value::String(tag))
+            if matches!(tag.as_str(), "latest" | "pending" | "safe" | "finalized") =>
+        {
+            Ok(None)
+        }
+        Some(Value::String(tag)) if tag == "earliest" => Ok(Some(0)),
+        Some(number) => u64_quantity(number).map(Some),
+    }
+}
+
+/// The first block a log filter's polls scan: 0 for a `blockHash` filter or
+/// an `earliest` `fromBlock`, a numeric `fromBlock` as given, and otherwise
+/// the block after the head.
+fn poll_start(node: &dyn Chain, criteria: &Value) -> Result<u64, ErrorObjectOwned> {
+    let field = |name: &str| criteria.get(name).filter(|value| !value.is_null());
+    if field("blockHash").is_some() {
+        return Ok(0);
+    }
+    let start = numeric_bound(field("fromBlock"))?.unwrap_or(node.head().number + 1);
+    match numeric_bound(field("toBlock"))? {
+        Some(to) if to < start => Err(invalid(format!(
+            "toBlock {to} is before the filter's start block {start}"
+        ))),
+        _ => Ok(start),
+    }
+}
+
+/// What the filter installed as `id` matched since its previous poll: block
+/// hashes for a block filter, logs for a log filter.
+fn filter_changes<C: Chain>(rpc: &Rpc<C>, id: &str) -> RpcResult {
+    let filter = rpc.filters.get(id).ok_or_else(no_filter)?;
+    let mut cursor = filter.cursor();
+    match &filter.logs {
+        None => block_changes(rpc, id, &mut cursor),
+        Some(criteria) => log_changes(rpc, criteria, &mut cursor),
+    }
+}
+
+/// The hashes of the blocks from `cursor` to the head. A filter that fell
+/// more than [`MAX_BLOCK_FILTER_HASHES`] blocks behind is removed instead.
+fn block_changes<C: Chain>(rpc: &Rpc<C>, id: &str, cursor: &mut u64) -> RpcResult {
+    let head = rpc.chain().head().number;
+    if *cursor > head {
+        return Ok(json!([]));
+    }
+    if head - *cursor + 1 > MAX_BLOCK_FILTER_HASHES {
+        rpc.filters.remove(id);
+        return Err(failed(format!(
+            "filter does not exist: it was not polled for more than {MAX_BLOCK_FILTER_HASHES} blocks"
+        )));
+    }
+    let mut hashes = Vec::new();
+    while *cursor <= head {
+        let Some(block) = rpc.chain().block(*cursor).map(|block| block.hash) else {
+            break;
+        };
+        hashes.push(data(&block));
+        *cursor += 1;
+    }
+    Ok(Value::Array(hashes))
+}
+
+/// The logs a log filter matches from `cursor` to the head, or to its numeric
+/// `toBlock`, over at most [`MAX_POLL_BLOCKS`] blocks. When more than
+/// [`MAX_LOGS`] match, it scans fewer blocks, and fails on a block that alone
+/// has more, moving past it.
+fn log_changes<C: Chain>(rpc: &Rpc<C>, criteria: &Value, cursor: &mut u64) -> RpcResult {
+    let field = |name: &str| criteria.get(name).filter(|value| !value.is_null());
+    let (from, last) = match field("blockHash") {
+        Some(_) if *cursor > 0 => return Ok(json!([])),
+        Some(hash_value) => {
+            let hash = hash(hash_value)?;
+            let number = rpc.chain().block_by_hash(&hash).map(|block| block.number);
+            let Some(number) = number else {
+                return Ok(json!([]));
+            };
+            (number, number)
+        }
+        None => {
+            let head = rpc.chain().head().number;
+            let last = numeric_bound(field("toBlock"))?.map_or(head, |to| to.min(head));
+            (*cursor, last)
+        }
+    };
+    if from > last {
+        return Ok(json!([]));
+    }
+    let matcher = Matcher::new(criteria)?;
+    let mut to = last.min(from + MAX_POLL_BLOCKS - 1);
+    loop {
+        if let Some(logs) = matcher.scan(rpc, from, to) {
+            *cursor = to + 1;
+            return Ok(Value::Array(logs));
+        }
+        if from == to {
+            *cursor = to + 1;
+            return Err(invalid(format!(
+                "block {from} has more than {MAX_LOGS} matching logs"
+            )));
+        }
+        to = from + (to - from) / 2;
+    }
 }
 
 fn log_range(

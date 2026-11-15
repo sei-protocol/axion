@@ -3974,6 +3974,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-validator"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "prost",
+ "serde_json",
+ "seth-p2p",
+ "seth-wal",
+ "tempfile",
+]
+
+[[package]]
 name = "seth-wal"
 version = "0.1.0"
 dependencies = [

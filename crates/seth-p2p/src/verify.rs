@@ -112,11 +112,23 @@ impl Committee {
     }
 
     /// The leader of view `number` at road `index`: sha256 of both, big
-    /// endian, reduced mod the total weight and walked over the members.
+    /// endian, walked over the members by weight.
     pub fn leader(&self, index: u64, number: u64) -> [u8; 32] {
         let mut seed = [0u8; 16];
         seed[..8].copy_from_slice(&index.to_be_bytes());
         seed[8..].copy_from_slice(&number.to_be_bytes());
+        self.replica(&seed)
+    }
+
+    /// The member whose lane sequences transactions from `sender`, as
+    /// sei-tendermint's `Committee.EvmShard` picks it.
+    pub fn evm_shard(&self, sender: &[u8; 20]) -> [u8; 32] {
+        self.replica(sender)
+    }
+
+    /// The member sha256 of `seed`, reduced mod the total weight, lands on
+    /// when walked over the members in key order.
+    fn replica(&self, seed: &[u8]) -> [u8; 32] {
         let h = <sha2::Sha256 as sha2::Digest>::digest(seed);
         let total = u128::from(self.total);
         let mut y = h
@@ -893,29 +905,53 @@ pub(crate) mod tests {
         assert_eq!(Committee::new(vec![m]).unwrap().quorum(), 1);
     }
 
+    fn hex_key<const N: usize>(v: &serde_json::Value) -> [u8; N] {
+        let hex = v.as_str().unwrap();
+        hex::decode(hex.strip_prefix("0x").unwrap_or(hex))
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+
+    /// The committee of unequal weights in a sei-tendermint vector file.
+    fn weighted(v: &serde_json::Value) -> Committee {
+        let members = v["Members"].as_array().unwrap().iter().map(|m| Member {
+            key: hex_key(&m["Key"]),
+            joined: 0,
+            weight: m["Weight"].as_u64().unwrap(),
+        });
+        Committee::new(members.collect()).unwrap()
+    }
+
     /// Leaders sei-tendermint picks for a committee of unequal weights.
     #[test]
     fn leader_matches_sei_tendermint() {
         let v: serde_json::Value =
             serde_json::from_str(include_str!("../testdata/leader.json")).unwrap();
-        let key = |v: &serde_json::Value| -> [u8; 32] {
-            hex::decode(v.as_str().unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap()
-        };
-        let members = v["Members"].as_array().unwrap().iter().map(|m| Member {
-            key: key(&m["Key"]),
-            joined: 0,
-            weight: m["Weight"].as_u64().unwrap(),
-        });
-        let c = Committee::new(members.collect()).unwrap();
+        let c = weighted(&v);
         for l in v["Leaders"].as_array().unwrap() {
             let (index, number) = (l["Index"].as_u64().unwrap(), l["Number"].as_u64().unwrap());
             assert_eq!(
                 c.leader(index, number),
-                key(&l["Leader"]),
+                hex_key(&l["Leader"]),
                 "{index}/{number}"
+            );
+        }
+    }
+
+    /// The shard owners sei-tendermint's `EvmShard` picks for that committee.
+    #[test]
+    fn evm_shard_matches_sei_tendermint() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/shard.json")).unwrap();
+        let c = weighted(&v);
+        for s in v["Shards"].as_array().unwrap() {
+            let sender = hex_key(&s["Sender"]);
+            assert_eq!(
+                c.evm_shard(&sender),
+                hex_key(&s["Owner"]),
+                "{}",
+                s["Sender"]
             );
         }
     }

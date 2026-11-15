@@ -156,6 +156,8 @@ struct Chain {
     history: u64,
     /// The committee member app-voting for each executed road.
     validator: Option<Arc<seth_validator::node::Node>>,
+    /// Where the other members take transactions from senders in their shards.
+    routes: Arc<validator::Routes>,
 }
 
 impl Chain {
@@ -577,6 +579,11 @@ impl seth_rpc::Chain for Chain {
         self.validator.is_none().then_some(REFUSAL)
     }
 
+    fn owner(&self, sender: &[u8; 20]) -> Option<String> {
+        let owner = self.validator.as_ref()?.evm_shard(sender)?;
+        self.routes.get(&owner)
+    }
+
     fn absent(&self, _address: Address) -> Option<AccountInfo> {
         Some(AccountInfo::from_balance(
             self.network.missing_account_balance,
@@ -742,6 +749,7 @@ async fn run() -> std::result::Result<(), String> {
         saving: None,
         history: history.unwrap_or(HISTORY),
         validator: None,
+        routes: Arc::default(),
     };
     // Without --history, an older history beyond the default is refused
     // rather than dropped.
@@ -787,7 +795,16 @@ async fn run() -> std::result::Result<(), String> {
     if let (Some(opts), Some(dir)) = (&validator, &data) {
         let epochs = Arc::new(chain.epochs.clone());
         let dir = dir.join("validator");
-        let node = validator::start(opts, &dir, seed, epochs, chain.next, &peers).await?;
+        let node = validator::start(
+            opts,
+            &dir,
+            seed,
+            epochs,
+            chain.next,
+            &peers,
+            chain.routes.clone(),
+        )
+        .await?;
         let _ = METRICS.validator.set(node.clone());
         chain.validator = Some(node);
     }
@@ -1145,6 +1162,7 @@ mod tests {
             store: None,
             recorder: None,
             validator: None,
+            routes: Arc::default(),
             saved: 0,
             saving: None,
             history: HISTORY,

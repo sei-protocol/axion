@@ -15,6 +15,7 @@ use jsonrpsee::core::params::ArrayParams;
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use jsonrpsee::server::{RandomStringIdProvider, RpcModule, Server, ServerConfig, ServerHandle};
 use jsonrpsee::types::{ErrorObjectOwned, Params};
+use jsonrpsee::ws_client::{WsClient, WsClientBuilder};
 use revm::context::result::ExecutionResult;
 use revm::context::transaction::{AccessList, AccessListItem};
 use revm::context::TxEnv;
@@ -23,7 +24,7 @@ use serde_json::{json, Value};
 use seth_engine::{Env, Natives, NoNatives, PreState};
 use seth_evm_tx::{decode, DecodedTx};
 use seth_executor::{ChainSpec, FlatState, Receipt};
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::{broadcast, Mutex, Semaphore};
 
 /// The gas price the node quotes. Blocks have no base fee, so this only sets tips.
 pub const GAS_PRICE: u64 = 1_000_000_000;
@@ -102,6 +103,12 @@ pub trait Chain: Send + Sync + 'static {
         None
     }
 
+    /// The EVM RPC of the node that sequences `sender`'s transactions, when
+    /// that is not this one.
+    fn owner(&self, _sender: &[u8; 20]) -> Option<String> {
+        None
+    }
+
     /// The raw bytes of a transaction not yet in a block.
     fn pending_tx(&self, _hash: &[u8; 32]) -> Option<&[u8]> {
         None
@@ -118,7 +125,46 @@ pub struct Rpc<C> {
     chain: RwLock<C>,
     heads: broadcast::Sender<Value>,
     forward: Option<HttpClient>,
+    /// Clients for the owners [`Chain::owner`] names, by URL.
+    owners: Mutex<HashMap<String, Arc<Owner>>>,
     simulations: Arc<Semaphore>,
+}
+
+/// A client for another node's EVM RPC.
+enum Owner {
+    Http(HttpClient),
+    Ws(WsClient),
+}
+
+impl Owner {
+    async fn connect(url: &str) -> Result<Self, String> {
+        if url.starts_with("ws://") || url.starts_with("wss://") {
+            let client = WsClientBuilder::default()
+                .request_timeout(FORWARD_TIMEOUT)
+                .connection_timeout(FORWARD_TIMEOUT)
+                .build(url)
+                .await;
+            return client.map(Self::Ws).map_err(|e| format!("{url}: {e}"));
+        }
+        let client = HttpClientBuilder::default()
+            .request_timeout(FORWARD_TIMEOUT)
+            .build(url);
+        client.map(Self::Http).map_err(|e| format!("{url}: {e}"))
+    }
+
+    fn connected(&self) -> bool {
+        match self {
+            Self::Http(_) => true,
+            Self::Ws(client) => client.is_connected(),
+        }
+    }
+
+    async fn relay(&self, method: &str, args: Vec<Value>) -> RpcResult {
+        match self {
+            Self::Http(client) => relay(client, method, args).await,
+            Self::Ws(client) => relay(client, method, args).await,
+        }
+    }
 }
 
 impl<C: Chain> Rpc<C> {
@@ -141,6 +187,7 @@ impl<C: Chain> Rpc<C> {
             chain: RwLock::new(chain),
             heads: broadcast::channel(64).0,
             forward,
+            owners: Mutex::default(),
             simulations: Arc::new(Semaphore::new(MAX_SIMULATIONS)),
         })
     }
@@ -153,6 +200,20 @@ impl<C: Chain> Rpc<C> {
     /// Takes the chain from every reader, to extend it.
     pub fn chain_mut(&self) -> RwLockWriteGuard<'_, C> {
         self.chain.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A client for the owner of `sender`'s shard, if another node owns it.
+    async fn owner(&self, sender: &[u8; 20]) -> Result<Option<Arc<Owner>>, ErrorObjectOwned> {
+        let Some(url) = self.chain().owner(sender) else {
+            return Ok(None);
+        };
+        let mut owners = self.owners.lock().await;
+        if let Some(owner) = owners.get(&url).filter(|owner| owner.connected()) {
+            return Ok(Some(owner.clone()));
+        }
+        let owner = Arc::new(Owner::connect(&url).await.map_err(failed)?);
+        owners.insert(url, owner.clone());
+        Ok(Some(owner))
     }
 
     /// Announces the head block to `newHeads` subscribers.
@@ -192,7 +253,7 @@ async fn forward(client: &HttpClient, raw: &[u8]) -> RpcResult {
 
 /// Asks the node transactions are forwarded to, which holds them until they
 /// are in a block, and passes back its answer.
-async fn relay(client: &HttpClient, method: &str, args: Vec<Value>) -> RpcResult {
+async fn relay(client: &impl ClientT, method: &str, args: Vec<Value>) -> RpcResult {
     let mut params = ArrayParams::new();
     for arg in args {
         params.insert(arg).map_err(|e| failed(e.to_string()))?;
@@ -447,6 +508,13 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
             let pending = args.get(1).and_then(Value::as_str) == Some("pending");
             match &rpc.forward {
                 Some(client) if pending => relay(client, "eth_getTransactionCount", args).await,
+                None if pending => {
+                    let sender = address(arg(&args, 0)?)?;
+                    match rpc.owner(&sender).await? {
+                        Some(owner) => owner.relay("eth_getTransactionCount", args).await,
+                        None => read(rpc, move |chain| transaction_count(chain, &args)).await,
+                    }
+                }
                 _ => read(rpc, move |chain| transaction_count(chain, &args)).await,
             }
         })
@@ -474,6 +542,14 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
                 None => {
                     if let Some(refusal) = rpc.chain().refusal() {
                         return Err(failed(refusal));
+                    }
+                    // A transaction without a sender is the chain's to refuse.
+                    if let Ok(tx) = decode(&raw) {
+                        if let Some(owner) = rpc.owner(&tx.sender).await? {
+                            return owner
+                                .relay("eth_sendRawTransaction", vec![data(&raw)])
+                                .await;
+                        }
                     }
                     rpc.chain_mut()
                         .submit(raw)

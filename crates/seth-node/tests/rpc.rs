@@ -315,6 +315,107 @@ async fn forwards_raw_transactions() {
     }
 }
 
+/// A node whose every sender is in the shard of the node at `owner`.
+struct Routed {
+    node: Node,
+    owner: String,
+}
+
+impl seth_rpc::Chain for Routed {
+    fn chain(&self) -> &seth_executor::ChainSpec {
+        self.node.chain()
+    }
+    fn gas_limit(&self) -> u64 {
+        self.node.gas_limit()
+    }
+    fn head(&self) -> seth_rpc::Head {
+        self.node.head()
+    }
+    fn state(&self) -> &seth_executor::FlatState {
+        self.node.state()
+    }
+    fn block(&self, number: u64) -> Option<std::borrow::Cow<'_, seth_rpc::Block>> {
+        self.node.block(number)
+    }
+    fn block_by_hash(&self, hash: &[u8; 32]) -> Option<std::borrow::Cow<'_, seth_rpc::Block>> {
+        self.node.block_by_hash(hash)
+    }
+    fn transaction(
+        &self,
+        hash: &[u8; 32],
+    ) -> Option<(std::borrow::Cow<'_, seth_rpc::Block>, usize)> {
+        self.node.transaction(hash)
+    }
+    fn submit(&mut self, raw: Vec<u8>) -> Result<[u8; 32], String> {
+        self.node.submit(raw)
+    }
+    fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
+        self.node.pending_nonce(sender)
+    }
+    fn owner(&self, _sender: &[u8; 20]) -> Option<String> {
+        Some(self.owner.clone())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn routes_transactions_to_their_owner() {
+    let alice = SigningKey::from_slice(&[1; 32]).expect("key");
+    let genesis = json!({
+        "chain_id": CHAIN_ID,
+        "alloc": [{"address": hex::encode(address(&alice)), "balance": "1000000000000000000"}],
+    });
+    let local = "127.0.0.1:0".parse().expect("addr");
+    for scheme in ["ws", "http"] {
+        let dir = |name: &str| {
+            std::env::temp_dir().join(format!("seth-route-{scheme}-{name}-{}", std::process::id()))
+        };
+        let open = |name: &str, gas_limit: u64| {
+            let data = dir(name);
+            let _ = std::fs::remove_dir_all(&data);
+            let mut genesis = genesis.clone();
+            genesis["gas_limit"] = json!(gas_limit);
+            Node::open(&genesis, &data).expect("open")
+        };
+        let (owner, _owner) = serve(Rpc::new(open("owner", 30_000_000)), local)
+            .await
+            .expect("serve");
+        // Its block gas limit is below the transactions', so its own mempool would refuse them.
+        let routed = Routed {
+            node: open("routed", 50_000),
+            owner: format!("{scheme}://{owner}"),
+        };
+        let (routed, _routed) = serve(Rpc::new(routed), local).await.expect("serve");
+        let client = |addr| {
+            HttpClientBuilder::default()
+                .build(format!("http://{addr}"))
+                .expect("client")
+        };
+        let (owner, routed) = (client(owner), client(routed));
+        let alice_hex = hex20(address(&alice));
+        let pay = signed(&alice, 0, [0xb0; 20], 7);
+        let hash = keccak256(hex::decode(&pay[2..]).expect("hex"));
+        let sent = routed
+            .request::<Value, _>("eth_sendRawTransaction", rpc_params![pay])
+            .await
+            .expect("routed");
+        assert_eq!(sent, json!(hash.to_string()), "{scheme}");
+        assert_eq!(pending_nonce(&owner, alice_hex.clone()).await, json!("0x1"));
+        assert_eq!(
+            pending_nonce(&routed, alice_hex.clone()).await,
+            json!("0x1")
+        );
+        let latest = rpc_params![alice_hex, "latest"];
+        let count = routed.request::<Value, _>("eth_getTransactionCount", latest);
+        assert_eq!(count.await.expect("nonce"), json!("0x0"));
+        // A transaction with no sender to route is refused where it was sent.
+        let malformed = routed.request::<Value, _>("eth_sendRawTransaction", rpc_params!["0x02"]);
+        assert!(malformed.await.is_err());
+        for name in ["owner", "routed"] {
+            std::fs::remove_dir_all(dir(name)).expect("cleanup");
+        }
+    }
+}
+
 async fn pending_nonce(client: &HttpClient, address: String) -> Value {
     client
         .request("eth_getTransactionCount", rpc_params![address, "pending"])

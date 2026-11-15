@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use seth_p2p::autobahn::Timestamp;
+use seth_p2p::follow::Epochs;
 use seth_p2p::giga::{client_config, server_config};
 use seth_p2p::handshake::{handshake_as_validator, node_id, Peer as Remote, Validator};
 use seth_p2p::mux::Mux;
-use seth_p2p::verify::Epoch;
 use seth_p2p::{ed25519, serve};
 use seth_validator::mempool::Limits;
 use seth_validator::node::{Config, Node};
@@ -36,17 +36,22 @@ pub struct Options {
     pub view_timeout: Duration,
 }
 
-/// Opens the member in `dir` for `epoch`, and starts it, its listener and
-/// a connection to every other member in `peers`.
+/// Opens the member in `dir`, deciding from road `start` on unless it has
+/// committed past it, and starts it, its listener and a connection to every
+/// other member in `peers`.
 pub async fn start(
     opts: &Options,
     dir: &Path,
     node_seed: [u8; 32],
-    epoch: Epoch,
+    epochs: Arc<dyn Epochs + Send + Sync>,
+    start: u64,
     peers: &[Peer],
 ) -> std::result::Result<Arc<Node>, String> {
     let key =
         seth_validator::key::load(&opts.key).map_err(|e| format!("{}: {e}", opts.key.display()))?;
+    let epoch = epochs
+        .epoch(start)
+        .ok_or_else(|| format!("no committee for road {start}"))?;
     if epoch.committee.member(&ed25519::public(&key)).is_none() {
         return Err(format!("{} is not in the committee", opts.key.display()));
     }
@@ -55,7 +60,8 @@ pub async fn start(
     let node = Node::open(Config {
         seed: key,
         dir: dir.to_owned(),
-        epoch: epoch.clone(),
+        epochs,
+        start,
         genesis,
         view_timeout: opts.view_timeout,
         limits: Limits {
@@ -76,7 +82,6 @@ pub async fn start(
         node_seed,
         addr: advertised(&opts.addr, &node_seed),
         evm_rpc: opts.evm_rpc.clone(),
-        epoch,
     };
     let me = Arc::new(me);
     tokio::spawn({
@@ -112,7 +117,6 @@ struct Me {
     node_seed: [u8; 32],
     addr: String,
     evm_rpc: String,
-    epoch: Epoch,
 }
 
 impl Me {
@@ -135,7 +139,7 @@ impl Me {
 
     fn member(&self, remote: &Remote) -> Result<[u8; 32]> {
         let key = remote.validator.as_ref().map(|v| v.key);
-        key.filter(|k| *k != ed25519::public(&self.key) && self.epoch.committee.member(k).is_some())
+        key.filter(|k| *k != ed25519::public(&self.key) && self.node.is_member(k))
             .ok_or_else(|| invalid("peer is not another committee member"))
     }
 

@@ -269,7 +269,7 @@ mod tests {
             2
         );
         assert!(!dir.join("importing.redb").exists());
-        let store = RedbStore::open(&dir).unwrap();
+        let store = RedbStore::open(&dir, crate::storage::Retention::ALL).unwrap();
         store.check_committee(COMMITTEE, false).unwrap();
         let (next, checked, tip, computed, state) = store.load().unwrap().unwrap();
         assert_eq!((next, checked), (3, 2));

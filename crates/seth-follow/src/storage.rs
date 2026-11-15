@@ -157,6 +157,23 @@ pub enum Backend {
     Changelog,
 }
 
+/// The roads of history a store keeps.
+#[derive(Clone, Copy, Debug)]
+pub struct Retention {
+    /// The number of latest roads kept.
+    pub roads: u64,
+    /// Whether to drop older roads found on opening, rather than refuse them.
+    pub prune: bool,
+}
+
+impl Retention {
+    /// Keeps every road.
+    pub const ALL: Self = Self {
+        roads: u64::MAX,
+        prune: false,
+    };
+}
+
 impl Backend {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
@@ -166,11 +183,11 @@ impl Backend {
         }
     }
 
-    pub fn open(self, dir: &Path) -> Result<Box<dyn Store>> {
+    pub fn open(self, dir: &Path, keep: Retention) -> Result<Box<dyn Store>> {
         self.check(dir)?;
         Ok(match self {
-            Self::Redb => Box::new(RedbStore::open(dir)?),
-            Self::Changelog => Box::new(changelog::open(dir)?),
+            Self::Redb => Box::new(RedbStore::open(dir, keep)?),
+            Self::Changelog => Box::new(changelog::open(dir, keep)?),
         })
     }
 

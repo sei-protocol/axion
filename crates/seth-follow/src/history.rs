@@ -216,7 +216,7 @@ pub(crate) mod tests {
     fn finds_recorded_roads_by_number_block_hash_and_transaction() {
         let dir = std::env::temp_dir().join(format!("seth-follow-history-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = RedbStore::open(&dir).unwrap();
+        let store = RedbStore::open(&dir, crate::storage::Retention::ALL).unwrap();
         assert_eq!(store.road(5).unwrap(), None);
         assert_eq!(store.tx(&[0; 32]).unwrap(), None);
         let (five, six) = (road(5), road(6));

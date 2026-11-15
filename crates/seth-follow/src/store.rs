@@ -24,7 +24,7 @@ use seth_lthash::LtHash;
 use seth_state_layout::flat::Database;
 
 use crate::history::{self, Road};
-use crate::storage::{History, Result, Saved, Split, State};
+use crate::storage::{History, Result, Retention, Saved, Split, State};
 use crate::Computed;
 
 /// Physical key to the database byte followed by the stored value.
@@ -59,12 +59,13 @@ pub struct RedbHistory {
 pub type RedbStore = Split<RedbState, RedbHistory>;
 
 impl RedbHistory {
-    pub fn open(dir: &Path) -> Result<Self> {
-        Self::new(redb::Database::create(dir.join(HISTORY))?)
+    pub fn open(dir: &Path, keep: Retention) -> Result<Self> {
+        Self::new(redb::Database::create(dir.join(HISTORY))?, keep)
     }
 
-    fn new(db: redb::Database) -> Result<Self> {
+    fn new(db: redb::Database, keep: Retention) -> Result<Self> {
         index_old_roads(&db)?;
+        retain(&db, keep)?;
         let mut txs = HashMap::new();
         if let Some(table) = open(&db.begin_read()?, ROAD_TXS)? {
             for row in table.iter()? {
@@ -82,11 +83,11 @@ impl RedbHistory {
 }
 
 impl RedbStore {
-    pub fn open(dir: &Path) -> Result<Self> {
+    pub fn open(dir: &Path, keep: Retention) -> Result<Self> {
         let state = redb::Database::create(dir.join(FILE))?;
         let history = redb::Database::create(dir.join(HISTORY))?;
         move_old_history(&state, &history)?;
-        Ok(Split(RedbState(state), RedbHistory::new(history)?))
+        Ok(Split(RedbState(state), RedbHistory::new(history, keep)?))
     }
 
     /// Builds a store for `dir` with `build`, in a file of its own, and
@@ -102,7 +103,7 @@ impl RedbStore {
         }
         let built = Split(
             RedbState(redb::Database::create(&path)?),
-            RedbHistory::new(redb::Database::create(&history)?)?,
+            RedbHistory::new(redb::Database::create(&history)?, Retention::ALL)?,
         );
         if let Err(e) = build(&built) {
             drop(built);
@@ -377,6 +378,33 @@ fn prune(txn: &redb::WriteTransaction, from: u64) -> Result<Vec<(u64, Vec<u8>)>>
     Ok(pruned)
 }
 
+/// Drops the roads `keep` doesn't keep, or refuses them unless it prunes.
+fn retain(db: &redb::Database, keep: Retention) -> Result<()> {
+    let txn = db.begin_write()?;
+    let span = {
+        let roads = txn.open_table(ROADS)?;
+        let first = roads.first()?.map(|(n, _)| n.value());
+        let last = roads.last()?.map(|(n, _)| n.value());
+        first.zip(last)
+    };
+    let Some((first, last)) = span else {
+        return Ok(());
+    };
+    let from = (last + 1).saturating_sub(keep.roads);
+    if first < from {
+        if !keep.prune {
+            return Err(format!(
+                "the history holds roads {first} to {last}, more than the {} kept by \
+                 default; pass --history to choose how many to keep",
+                keep.roads
+            )
+            .into());
+        }
+        prune(&txn, from)?;
+    }
+    Ok(txn.commit()?)
+}
+
 /// Indexes the transactions of roads recorded with an index on disk by
 /// road, and drops that index.
 fn index_old_roads(db: &redb::Database) -> Result<()> {
@@ -516,6 +544,35 @@ pub(crate) fn hashes<const N: usize>(bytes: &[u8]) -> Result<[[u8; 32]; N]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::tests::road;
+
+    #[test]
+    fn keeps_only_the_retained_roads_on_opening() {
+        let dir = std::env::temp_dir().join(format!("seth-retain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let roads: Vec<_> = (2..=5).map(road).collect();
+        let history = RedbHistory::open(&dir, Retention::ALL).unwrap();
+        history.record(&roads, 0).unwrap();
+        drop(history);
+        let keep = |prune| Retention { roads: 2, prune };
+        let err = RedbHistory::open(&dir, keep(false)).err().unwrap();
+        assert!(err.to_string().contains("roads 2 to 5"), "{err}");
+        let history = RedbHistory::open(&dir, keep(true)).unwrap();
+        for road in &roads {
+            assert_eq!(
+                history.road(road.number).unwrap().is_some(),
+                road.number >= 4
+            );
+        }
+        assert!(history.tx(&roads[1].receipts[0].tx_hash).unwrap().is_none());
+        // Road 4's first transaction hash is road 5's second one.
+        let (road, index) = history.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
+        assert_eq!((road.number, index), (5, 1));
+        drop(history);
+        RedbHistory::open(&dir, keep(false)).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn moves_roads_recorded_beside_the_state() {

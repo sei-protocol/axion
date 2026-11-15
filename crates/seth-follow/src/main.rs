@@ -241,7 +241,7 @@ impl Chain {
         self.head = Some(road);
         if let Some(v) = &self.validator {
             v.app_vote(index, executed.tip.app_hash);
-            v.executed(index);
+            v.executed(index, |sender| self.state.nonce(sender));
         }
         self.computed.insert(
             index,

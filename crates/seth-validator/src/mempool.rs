@@ -50,6 +50,18 @@ struct Pending {
     next: u64,
     /// The road that finalised the lane block holding nonce `first - 1`.
     road: u64,
+    /// Tells this record apart from the sender's earlier ones.
+    id: u64,
+}
+
+/// A sender's transaction that a road finalised.
+struct Finalised {
+    road: u64,
+    sender: [u8; 20],
+    /// The sender's pending record when it was finalised.
+    id: u64,
+    /// The sender's nonce once the transaction executes.
+    after: u64,
 }
 
 pub struct Mempool {
@@ -60,9 +72,9 @@ pub struct Mempool {
     /// The sender and nonce of each transaction in each sealed lane block not
     /// yet finalised, oldest first.
     sealed: VecDeque<Vec<([u8; 20], u64)>>,
-    /// Senders whose transactions are all in finalised lane blocks, with the
-    /// road that finalised the last of them.
-    finalised: VecDeque<(u64, [u8; 20])>,
+    /// Finalised transactions not yet executed, oldest first.
+    finalised: VecDeque<Finalised>,
+    ids: u64,
 }
 
 impl Mempool {
@@ -75,6 +87,7 @@ impl Mempool {
             pending: HashMap::new(),
             sealed: VecDeque::new(),
             finalised: VecDeque::new(),
+            ids: 0,
         }
     }
 
@@ -114,11 +127,14 @@ impl Mempool {
         if !fits || self.queue.len() >= self.capacity {
             return Err(Refused::Full);
         }
+        let id = self.ids;
         let p = self.pending.entry(tx.sender).or_insert(Pending {
             first: tx.nonce,
             next: tx.nonce,
             road: 0,
+            id,
         });
+        self.ids += 1;
         p.next += 1;
         self.queue.push_back(tx);
         Ok(())
@@ -132,19 +148,31 @@ impl Mempool {
             };
             p.first += 1;
             p.road = road;
-            if p.first == p.next {
-                self.finalised.push_back((road, sender));
-            }
+            self.finalised.push_back(Finalised {
+                road,
+                sender,
+                id: p.id,
+                after: p.first,
+            });
         }
     }
 
-    /// Forgets the senders whose transactions all executed by `road`. A
-    /// transaction execution skipped leaves its sender's nonce where it was.
-    pub fn executed(&mut self, road: u64) {
-        while let Some(&(_, sender)) = self.finalised.front().filter(|(r, _)| *r <= road) {
+    /// Records that `road` executed, where `nonce` gives a sender's nonce in
+    /// executed state. Senders whose transactions all executed are forgotten.
+    /// A sender whose finalised transaction did not execute starts again from
+    /// its executed nonce, and its queued transactions, which can no longer
+    /// execute, are dropped.
+    pub fn executed(&mut self, road: u64, nonce: impl Fn(&[u8; 20]) -> u64) {
+        while let Some(f) = self.finalised.front().filter(|f| f.road <= road) {
+            let (sender, id, after) = (f.sender, f.id, f.after);
             self.finalised.pop_front();
-            let done = |p: &Pending| p.first == p.next && p.road <= road;
-            if self.pending.get(&sender).is_some_and(done) {
+            let Some(p) = self.pending.get(&sender).filter(|p| p.id == id) else {
+                continue;
+            };
+            if nonce(&sender) < after {
+                self.pending.remove(&sender);
+                self.queue.retain(|tx| tx.sender != sender);
+            } else if p.first == p.next && p.road <= road {
                 self.pending.remove(&sender);
             }
         }
@@ -291,10 +319,39 @@ mod tests {
         // nonce 6, so the sender's next nonce is 6 again once it executes.
         assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs.len(), 4);
         pool.finalise(8);
-        pool.executed(7);
+        let executed = |sender: &[u8; 20]| [0, 6, 2][usize::from(sender[0])];
+        pool.executed(7, executed);
         assert_eq!(pool.next_nonce(&[1; 20], 6), 7);
-        pool.executed(8);
+        pool.executed(8, executed);
         assert_eq!(pool.next_nonce(&[1; 20], 6), 6);
         assert!(pool.insert(from(1, 6), 6).is_ok());
+    }
+
+    #[test]
+    fn a_skipped_nonce_restarts_a_sender_with_later_ones_pending() {
+        let limits = Limits {
+            txs: 10,
+            gas_wanted: u64::MAX,
+            gas_estimated: u64::MAX,
+        };
+        let mut pool = Mempool::new(limits, 10);
+        let sender = [1; 20];
+        assert!(pool.insert(from(1, 0), 0).is_ok());
+        pool.seal(SystemTime::UNIX_EPOCH);
+        assert!(pool.insert(from(1, 1), 0).is_ok());
+        pool.seal(SystemTime::UNIX_EPOCH);
+        assert!(pool.insert(from(1, 2), 0).is_ok());
+        pool.finalise(5);
+        pool.finalise(6);
+
+        // Road 5 skips nonce 0, so nonces 1 and 2 can never execute.
+        pool.executed(5, |_| 0);
+        assert_eq!(pool.next_nonce(&sender, 0), 0);
+        assert!(pool.is_empty());
+        assert!(pool.insert(from(1, 0), 0).is_ok());
+
+        // Road 6's record of nonce 1 belongs to the sender's earlier run.
+        pool.executed(6, |_| 0);
+        assert_eq!(pool.next_nonce(&sender, 0), 1);
     }
 }

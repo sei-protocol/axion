@@ -344,9 +344,10 @@ impl Node {
         self.lock().mempool.next_nonce(sender, executed)
     }
 
-    /// Records that `road` executed.
-    pub fn executed(&self, road: u64) {
-        self.lock().mempool.executed(road);
+    /// Records that `road` executed, where `nonce` gives a sender's nonce in
+    /// executed state.
+    pub fn executed(&self, road: u64, nonce: impl Fn(&[u8; 20]) -> u64) {
+        self.lock().mempool.executed(road, nonce);
     }
 
     /// Signs and sends this member's app vote for the executed, durable `road`.

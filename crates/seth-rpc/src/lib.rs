@@ -41,6 +41,11 @@ pub const MAX_LOGS: usize = 10_000;
 
 /// The most reward percentiles one `eth_feeHistory` call takes.
 pub const MAX_PERCENTILES: usize = 100;
+/// The most HTTP requests and WebSocket connections the server serves at once,
+/// sei-chain's default for its open connections.
+pub const MAX_CONNECTIONS: u32 = 2_000;
+/// The largest request body the server reads, geth's and sei-chain's default.
+pub const MAX_REQUEST_BODY: u32 = 5 * 1024 * 1024;
 
 /// How long a forwarded transaction may wait for the server it goes to.
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -86,7 +91,7 @@ pub trait Chain: Send + Sync + 'static {
     /// The block holding a transaction and its index in that block.
     fn transaction(&self, hash: &[u8; 32]) -> Option<(Cow<'_, Block>, usize)>;
     /// Takes a raw transaction for inclusion and returns its hash.
-    fn submit(&mut self, raw: Vec<u8>) -> Result<[u8; 32], String>;
+    fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String>;
 
     /// Why the chain refuses every transaction, if it does.
     fn refusal(&self) -> Option<&'static str> {
@@ -110,7 +115,7 @@ pub trait Chain: Send + Sync + 'static {
     }
 
     /// The raw bytes of a transaction not yet in a block.
-    fn pending_tx(&self, _hash: &[u8; 32]) -> Option<&[u8]> {
+    fn pending_tx(&self, _hash: &[u8; 32]) -> Option<Vec<u8>> {
         None
     }
 
@@ -280,6 +285,8 @@ pub async fn serve<C: Chain>(
 ) -> std::io::Result<(SocketAddr, ServerHandle)> {
     let config = ServerConfig::builder()
         .set_id_provider(RandomStringIdProvider::new(16))
+        .max_connections(MAX_CONNECTIONS)
+        .max_request_body_size(MAX_REQUEST_BODY)
         .build();
     let server = Server::builder().set_config(config).build(addr).await?;
     let addr = server.local_addr()?;
@@ -620,10 +627,11 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
                             return answer;
                         }
                     }
-                    rpc.chain_mut()
-                        .submit(raw)
-                        .map(|hash| data(&hash))
-                        .map_err(failed)
+                    read(rpc, move |chain| match chain.refusal() {
+                        Some(refusal) => Err(failed(refusal)),
+                        None => chain.submit(raw).map(|hash| data(&hash)).map_err(failed),
+                    })
+                    .await
                 }
             }
         })
@@ -687,7 +695,7 @@ fn transaction_by_hash(node: &dyn Chain, args: &[Value]) -> RpcResult {
         return Ok(transaction_json(&block, index));
     }
     Ok(node.pending_tx(&hash).map_or(Value::Null, |raw| {
-        decode(raw).map_or(Value::Null, |tx| {
+        decode(&raw).map_or(Value::Null, |tx| {
             tx_json(&tx, quantity(tx.max_fee_per_gas()), None)
         })
     }))

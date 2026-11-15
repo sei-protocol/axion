@@ -623,3 +623,104 @@ impl Validator for Node {
 pub async fn serve(mux: &Mux, from: [u8; 32], node: Arc<Node>) -> Result<()> {
     serve::serve_validator(mux, from, node).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seth_p2p::giga::{client_config, server_config};
+    use seth_p2p::secret::SecretConnection;
+    use seth_p2p::verify::{Committee, Member};
+
+    async fn link(a: Arc<Node>, b: Arc<Node>) {
+        let (x, y) = tokio::io::duplex(1 << 20);
+        let (x, y) = tokio::join!(SecretConnection::new(x), SecretConnection::new(y));
+        let (x, y) = (x.unwrap(), y.unwrap());
+        let (client, server) = (Mux::new(client_config()), Mux::new(server_config()));
+        let c = client.clone();
+        tokio::spawn(async move { c.run(x.reader, x.writer).await });
+        let s = server.clone();
+        tokio::spawn(async move { s.run(y.reader, y.writer).await });
+        let (ka, kb) = (a.key, b.key);
+        tokio::spawn(async move { serve(&server, ka, b).await });
+        tokio::spawn(async move { a.run_peer(client, kb).await });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn four_members_finalise_a_lane_block() {
+        let seeds: Vec<[u8; 32]> = (1..=4).map(|i| [i; 32]).collect();
+        let members = seeds
+            .iter()
+            .map(|s| Member {
+                key: ed25519::public(s),
+                joined: 0,
+                weight: 1,
+            })
+            .collect();
+        let epoch = Epoch {
+            index: 0,
+            first_road: 0,
+            next_road: 1 << 20,
+            committee: Committee::new(members).unwrap(),
+        };
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let genesis = Timestamp {
+            seconds: Some(now.as_secs() as i64),
+            nanos: Some(0),
+        };
+        let dirs: Vec<_> = seeds.iter().map(|_| tempfile::tempdir().unwrap()).collect();
+        let nodes: Vec<_> = seeds
+            .iter()
+            .zip(&dirs)
+            .map(|(seed, dir)| {
+                Node::open(Config {
+                    seed: *seed,
+                    dir: dir.path().to_owned(),
+                    epoch: epoch.clone(),
+                    genesis: genesis.clone(),
+                    view_timeout: Duration::from_millis(500),
+                    limits: Limits {
+                        txs: 100,
+                        gas_wanted: u64::MAX,
+                        gas_estimated: u64::MAX,
+                    },
+                    mempool: 100,
+                    tick: Duration::from_millis(20),
+                })
+                .unwrap()
+            })
+            .collect();
+        for a in &nodes {
+            for b in &nodes {
+                if a.key != b.key {
+                    link(a.clone(), b.clone()).await;
+                }
+            }
+            tokio::spawn(a.clone().run());
+        }
+        let tx = Tx {
+            raw: vec![7],
+            gas_wanted: 21_000,
+            gas_estimated: 21_000,
+        };
+        assert!(nodes[0].submit(tx).is_ok());
+        let lane = nodes[0].key;
+        for n in &nodes {
+            let mut next = 0;
+            let found = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let qc = n.commit_qc(next).await.unwrap();
+                    next = road_of(&qc).unwrap() + 1;
+                    let header = qc.vote.as_ref().and_then(|v| v.header.as_ref());
+                    if lane_range(header, (lane, 0)).unwrap().1 > 0 {
+                        return next;
+                    }
+                }
+            })
+            .await
+            .expect("the lane block is finalised");
+            assert!(found > 0);
+        }
+    }
+}

@@ -4,8 +4,8 @@
 //! is a frame `[len u32][index u64][8-byte blake3 of index and record]
 //! [record]`, appended to the newest segment, which is sealed once it
 //! reaches the segment size. A record is durable once `sync` returns.
-//! Reopening drops a tail torn by a crash and refuses a frame corrupted
-//! anywhere else.
+//! Reopening drops everything from the first bad frame of the newest segment
+//! on, as a crash may have torn it, and refuses a bad frame in a sealed one.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Error, ErrorKind, Result, Write};
@@ -27,13 +27,15 @@ pub struct Log {
     file: Option<File>,
     written: u64,
     next: Option<u64>,
+    /// Set once an append or sync fails, as what reached the disk is unknown.
+    failed: bool,
 }
 
 impl Log {
     /// Opens the log in `dir`, creating the directory if needed, and returns
     /// it with every record it holds, by index.
     pub fn open(dir: &Path, segment_size: u64) -> Result<(Self, Records)> {
-        fs::create_dir_all(dir)?;
+        create_dir(dir)?;
         let lock = File::create(dir.join(LOCK))?;
         lock.try_lock()
             .map_err(|e| invalid(format!("{}: in use: {e}", dir.display())))?;
@@ -65,7 +67,7 @@ impl Log {
                 (at, expect) = (end, index + 1);
             }
             let last = i + 1 == segments.len();
-            if at != bytes.len() && (!last || valid_after(&bytes, at, expect)) {
+            if at != bytes.len() && !last {
                 return Err(invalid(format!(
                     "{}: corrupt record at byte {at}",
                     path.display()
@@ -98,6 +100,7 @@ impl Log {
             file,
             written,
             next,
+            failed: false,
         };
         Ok((log, records))
     }
@@ -108,14 +111,34 @@ impl Log {
     }
 
     /// Appends the record `index`, the one after the newest, or any index
-    /// if the log is empty. It is durable once `sync` returns.
+    /// if the log is empty. It is durable once `sync` returns. Once an append
+    /// or sync fails, every later one does too, until the log is reopened.
     pub fn append(&mut self, index: u64, record: &[u8]) -> Result<()> {
+        self.usable()?;
         if self.next.is_some_and(|n| n != index) {
             return Err(invalid(format!(
                 "appending {index} to a log expecting {:?}",
                 self.next
             )));
         }
+        let len =
+            u32::try_from(record.len()).map_err(|_| invalid("record of 4 GiB or more".into()))?;
+        let written = self.write(index, len, record);
+        self.failed = written.is_err();
+        written
+    }
+
+    fn usable(&self) -> Result<()> {
+        if self.failed {
+            return Err(Error::other(format!(
+                "{}: a write failed; reopen the log",
+                self.dir.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, index: u64, len: u32, record: &[u8]) -> Result<()> {
         if self.file.is_none() || self.written >= self.segment_size {
             if let Some(file) = &self.file {
                 file.sync_data()?;
@@ -129,8 +152,6 @@ impl Log {
             self.file = Some(file);
             self.written = 0;
         }
-        let len =
-            u32::try_from(record.len()).map_err(|_| invalid("record of 4 GiB or more".into()))?;
         let mut frame = Vec::with_capacity(HEADER + record.len());
         frame.extend_from_slice(&len.to_le_bytes());
         frame.extend_from_slice(&index.to_le_bytes());
@@ -146,11 +167,14 @@ impl Log {
     }
 
     /// Makes every record appended so far durable.
-    pub fn sync(&self) -> Result<()> {
-        match &self.file {
+    pub fn sync(&mut self) -> Result<()> {
+        self.usable()?;
+        let synced = match &self.file {
             Some(file) => file.sync_data(),
             None => Ok(()),
-        }
+        };
+        self.failed = synced.is_err();
+        synced
     }
 
     /// Deletes the sealed segments holding only records below `index`.
@@ -192,10 +216,22 @@ fn decode(bytes: &[u8], at: usize) -> Option<(u64, &[u8], usize)> {
     (header[12..] == check(index, record)).then_some((index, record, end))
 }
 
-/// Whether a valid record from `expect` on follows the bad bytes at `at`,
-/// which makes them corruption rather than a tail torn by a crash.
-fn valid_after(bytes: &[u8], at: usize, expect: u64) -> bool {
-    (at + 1..bytes.len()).any(|i| decode(bytes, i).is_some_and(|(index, ..)| index >= expect))
+/// Creates `dir` and any missing parents, syncing each new entry into its
+/// parent so the directory survives a power loss.
+pub(crate) fn create_dir(dir: &Path) -> Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let parent = match dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    create_dir(parent)?;
+    match fs::create_dir(dir) {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        r => r?,
+    }
+    File::open(parent)?.sync_all()
 }
 
 fn check(index: u64, record: &[u8]) -> [u8; 8] {
@@ -248,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn drops_a_torn_tail_and_refuses_corruption() {
+    fn drops_a_torn_tail_and_refuses_a_corrupt_sealed_segment() {
         let dir = tempfile::tempdir().unwrap();
         let (mut log, _) = Log::open(dir.path(), 1 << 20).unwrap();
         for i in 0..3 {
@@ -276,9 +312,31 @@ mod tests {
             fs::write(&path, &whole).unwrap();
         }
 
-        let mut flipped = whole.clone();
-        flipped[frame + HEADER] ^= 1;
-        fs::write(&path, &flipped).unwrap();
-        assert!(Log::open(dir.path(), 1 << 20).is_err());
+        // A frame that looks valid inside a torn record is torn with it.
+        let mut torn = whole[..frame + HEADER].to_vec();
+        torn.extend_from_slice(&whole[2 * frame..]);
+        fs::write(&path, &torn).unwrap();
+        let (log, records) = Log::open(dir.path(), 1 << 20).unwrap();
+        assert_eq!(indices(&records), [0]);
+
+        drop(log);
+
+        // With one record per segment, only the newest segment may be torn.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = Log::open(dir.path(), 1).unwrap();
+        for i in 0..3 {
+            log.append(i, b"record").unwrap();
+        }
+        log.sync().unwrap();
+        drop(log);
+        for (i, opens) in [(2, true), (0, false)] {
+            let path = segment(dir.path(), i);
+            let mut flipped = fs::read(&path).unwrap();
+            flipped[HEADER] ^= 1;
+            fs::write(&path, &flipped).unwrap();
+            let opened = Log::open(dir.path(), 1).map(|(_, r)| indices(&r));
+            assert_eq!(opened.is_ok(), opens, "segment {i}");
+            assert!(opened.is_err() || opened.unwrap() == [0, 1]);
+        }
     }
 }

@@ -18,13 +18,21 @@ pub struct Slot {
     dir: PathBuf,
     /// The seq of the newest record and the file holding it.
     newest: Option<(u64, usize)>,
+    _lock: File,
 }
 
 impl Slot {
     /// Opens the slot `name` in the existing directory `dir`, returning it
     /// and its newest record, if any. Fails if both files exist and neither
-    /// holds a whole record.
+    /// holds a whole record, or if another `Slot` has it open.
     pub fn open(dir: &Path, name: &str) -> Result<(Self, Option<Vec<u8>>)> {
+        let lock = File::create(dir.join(format!("{name}.lock")))?;
+        lock.try_lock().map_err(|e| {
+            Error::new(
+                ErrorKind::InvalidData,
+                format!("{}: {name} in use: {e}", dir.display()),
+            )
+        })?;
         let files = [0, 1].map(|i| dir.join(format!("{name}.{}", ["a", "b"][i])));
         let mut found = 0;
         let mut newest: Option<(u64, usize, Vec<u8>)> = None;
@@ -54,6 +62,7 @@ impl Slot {
             files,
             dir: dir.to_owned(),
             newest: newest.as_ref().map(|(seq, i, _)| (*seq, *i)),
+            _lock: lock,
         };
         Ok((slot, newest.map(|(.., record)| record)))
     }
@@ -103,19 +112,20 @@ fn check(seq: u64, record: &[u8]) -> [u8; 8] {
 mod tests {
     use super::*;
 
-    fn reopen(dir: &Path) -> Option<Vec<u8>> {
-        Slot::open(dir, "inner").unwrap().1
-    }
-
     #[test]
     fn keeps_the_newest_whole_record() {
         let dir = tempfile::tempdir().unwrap();
         let (mut slot, none) = Slot::open(dir.path(), "inner").unwrap();
         assert_eq!(none, None);
+        assert!(Slot::open(dir.path(), "inner").is_err());
         for record in [&b"one"[..], b"two", b"three"] {
             slot.write(record).unwrap();
-            assert_eq!(reopen(dir.path()).as_deref(), Some(record));
+            drop(slot);
+            let got;
+            (slot, got) = Slot::open(dir.path(), "inner").unwrap();
+            assert_eq!(got.as_deref(), Some(record));
         }
+        drop(slot);
 
         // A write torn by a crash leaves the record before it.
         let newest = dir.path().join("inner.a");
@@ -126,12 +136,16 @@ mod tests {
             .unwrap()
             .set_len(len - 1)
             .unwrap();
-        assert_eq!(reopen(dir.path()).as_deref(), Some(&b"two"[..]));
+        let (mut slot, got) = Slot::open(dir.path(), "inner").unwrap();
+        assert_eq!(got.as_deref(), Some(&b"two"[..]));
 
         // Writing again after reopening replaces the torn file, not the good one.
-        let (mut slot, _) = Slot::open(dir.path(), "inner").unwrap();
         slot.write(b"four").unwrap();
-        assert_eq!(reopen(dir.path()).as_deref(), Some(&b"four"[..]));
+        drop(slot);
+        assert_eq!(
+            Slot::open(dir.path(), "inner").unwrap().1.as_deref(),
+            Some(&b"four"[..])
+        );
         assert_eq!(
             decode(&std::fs::read(dir.path().join("inner.b")).unwrap()),
             Some((2, &b"two"[..]))

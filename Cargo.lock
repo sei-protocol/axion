@@ -3983,6 +3983,7 @@ dependencies = [
  "seth-p2p",
  "seth-wal",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

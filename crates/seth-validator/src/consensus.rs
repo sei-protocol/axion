@@ -23,7 +23,7 @@ use crate::persisted::Inner;
 use crate::signature;
 
 /// The most blocks of one lane a proposal may certify.
-const MAX_LANE_RANGE: u64 = 10;
+pub(crate) const MAX_LANE_RANGE: u64 = 10;
 /// How many view numbers past the current one votes and proposals are held for.
 const AHEAD: u64 = 4;
 

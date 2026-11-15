@@ -553,7 +553,7 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
         bail!("proposal for view {view:?}, want {:?}", vs.view);
     }
     let earliest = match vs.committed {
-        Some(h) => nanos(h.timestamp.as_ref().unwrap()) + 1_000,
+        Some(h) => nanos(&timestamp(&h.timestamp)?) + 1_000,
         None => nanos(&timestamp(&Some(vs.genesis.clone()))?),
     };
     let latest = earliest + vs.view_timeout.as_nanos() as i128 * (i128::from(view.number) + 1);

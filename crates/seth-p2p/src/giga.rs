@@ -7,7 +7,10 @@ use std::io::Result;
 
 use prost::Message;
 
-use crate::autobahn::{Block, GetBlockReq, GetBlockResp, LaneBlockPos, StreamQcsReq};
+use crate::autobahn::{
+    Block, GetBlockReq, GetBlockResp, LaneBlockPos, LaneId, SignedAppVote, SignedBlock,
+    SignedBlockHeader, StreamQcsReq,
+};
 use crate::mux::{Config, Kind, KindConfig, Mux, Stream};
 
 const KB: u64 = 1024;
@@ -104,6 +107,39 @@ impl Rpc {
         mux.connect(self.kind, self.req.size, self.req.window).await
     }
 }
+
+/// Asks a validator for the blocks of its lane `lane_id` from
+/// `first_block_number` on.
+#[derive(Clone, PartialEq, Message)]
+pub struct StreamLaneProposalsReq {
+    #[prost(uint64, tag = "1")]
+    pub first_block_number: u64,
+    #[prost(message, optional, tag = "2")]
+    pub lane_id: Option<LaneId>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LaneProposal {
+    #[prost(message, optional, tag = "2")]
+    pub lane_proposal: Option<SignedBlock>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LaneVote {
+    #[prost(message, optional, tag = "2")]
+    pub lane_vote: Option<SignedBlockHeader>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AppVote {
+    #[prost(message, optional, tag = "2")]
+    pub app_vote: Option<SignedAppVote>,
+}
+
+/// The request that opens the lane vote, CommitQC and app vote streams, and
+/// the response to consensus messages; all are empty.
+#[derive(Clone, PartialEq, Message)]
+pub struct Empty {}
 
 #[derive(Clone, PartialEq, Message)]
 pub struct PingReq {}

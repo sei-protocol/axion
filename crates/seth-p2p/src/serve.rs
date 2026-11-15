@@ -1,15 +1,22 @@
-//! The server side of the Giga RPCs every node offers: ping, the streams of
-//! FullCommitQCs and AppQCs, and lane blocks by position.
+//! The server side of the Giga RPCs: those every node offers (ping, the
+//! streams of FullCommitQCs and AppQCs, lane blocks by position) and those a
+//! committee member offers the other members (consensus messages, its lane's
+//! blocks, its lane and app votes, CommitQCs).
 
 use std::future::Future;
 use std::io::Result;
 use std::sync::Arc;
 
+use tokio::sync::broadcast;
+
 use crate::autobahn::{
-    AppQc, Block, FullCommitQc, GetBlockReq, GetBlockResp, LaneBlockPos, StreamQcsReq,
+    AppQc, Block, CommitQc, ConsensusMsg, FullCommitQc, GetBlockReq, GetBlockResp, LaneBlockPos,
+    LaneId, SignedAppVote, SignedBlock, SignedBlockHeader, StreamQcsReq,
 };
 use crate::giga::{
-    PingReq, PingResp, Rpc, GET_BLOCK, PING, STREAM_APP_QCS, STREAM_FULL_COMMIT_QCS,
+    AppVote, Empty, LaneProposal, LaneVote, PingReq, PingResp, Rpc, StreamLaneProposalsReq,
+    CONSENSUS, GET_BLOCK, PING, STREAM_APP_QCS, STREAM_APP_VOTES, STREAM_COMMIT_QCS,
+    STREAM_FULL_COMMIT_QCS, STREAM_LANE_PROPOSALS, STREAM_LANE_VOTES,
 };
 use crate::mux::{Mux, Stream};
 
@@ -42,7 +49,7 @@ pub async fn serve<D: Data>(mux: &Mux, data: Arc<D>) -> Result<()> {
 /// of its own.
 async fn each<D, F, Fut>(rpc: &Rpc, mux: &Mux, data: &Arc<D>, handle: F) -> Result<()>
 where
-    D: Data,
+    D: Send + Sync + 'static,
     F: Fn(Stream, Arc<D>) -> Fut,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
@@ -88,6 +95,99 @@ async fn block<D: Data>(s: Stream, data: Arc<D>) -> Result<()> {
         block: data.block(&pos)?,
     })
     .await
+}
+
+/// The consensus and availability state a committee member serves to the
+/// other members.
+pub trait Validator: Send + Sync + 'static {
+    /// Waits for block `number` of this validator's lane `lane`, or returns
+    /// `None` once that lane is closed or is not this validator's.
+    fn lane_proposal(
+        &self,
+        lane: &LaneId,
+        number: u64,
+    ) -> impl Future<Output = Result<Option<SignedBlock>>> + Send;
+
+    /// The lane votes this validator signs from now on.
+    fn lane_votes(&self) -> broadcast::Receiver<SignedBlockHeader>;
+
+    /// The app votes this validator signs from now on.
+    fn app_votes(&self) -> broadcast::Receiver<SignedAppVote>;
+
+    /// Waits for the CommitQC of road `next`, or of the first road still held
+    /// if `next` was pruned.
+    fn commit_qc(&self, next: u64) -> impl Future<Output = Result<CommitQc>> + Send;
+
+    /// Takes a consensus message the committee member `from` sent.
+    fn push(&self, from: [u8; 32], msg: ConsensusMsg) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Serves the committee member `from` on a server mux until the connection
+/// closes.
+pub async fn serve_validator<V: Validator>(mux: &Mux, from: [u8; 32], v: Arc<V>) -> Result<()> {
+    tokio::try_join!(
+        each(&CONSENSUS, mux, &v, move |s, v| consensus(s, v, from)),
+        each(&STREAM_LANE_PROPOSALS, mux, &v, lane_proposals),
+        each(&STREAM_LANE_VOTES, mux, &v, |s, v: Arc<V>| {
+            let votes = v.lane_votes();
+            feed(s, votes, |v| LaneVote { lane_vote: Some(v) })
+        }),
+        each(&STREAM_APP_VOTES, mux, &v, |s, v: Arc<V>| {
+            let votes = v.app_votes();
+            feed(s, votes, |v| AppVote { app_vote: Some(v) })
+        }),
+        each(&STREAM_COMMIT_QCS, mux, &v, commit_qcs),
+    )?;
+    Ok(())
+}
+
+async fn consensus<V: Validator>(s: Stream, v: Arc<V>, from: [u8; 32]) -> Result<()> {
+    loop {
+        v.push(from, s.recv_msg::<ConsensusMsg>().await?).await?;
+    }
+}
+
+async fn lane_proposals<V: Validator>(s: Stream, v: Arc<V>) -> Result<()> {
+    let req = s.recv_msg::<StreamLaneProposalsReq>().await?;
+    let lane = req
+        .lane_id
+        .ok_or_else(|| invalid("StreamLaneProposalsReq without a lane"))?;
+    for number in req.first_block_number.. {
+        let Some(block) = v.lane_proposal(&lane, number).await? else {
+            break;
+        };
+        s.send_msg(&LaneProposal {
+            lane_proposal: Some(block),
+        })
+        .await?;
+    }
+    s.close();
+    Ok(())
+}
+
+async fn feed<T: Clone, M: prost::Message>(
+    s: Stream,
+    mut items: broadcast::Receiver<T>,
+    wrap: impl Fn(T) -> M,
+) -> Result<()> {
+    s.recv_msg::<Empty>().await?;
+    loop {
+        match items.recv().await {
+            Ok(item) => s.send_msg(&wrap(item)).await?,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return Ok(()),
+        }
+    }
+}
+
+async fn commit_qcs<V: Validator>(s: Stream, v: Arc<V>) -> Result<()> {
+    s.recv_msg::<Empty>().await?;
+    let mut next = 0;
+    loop {
+        let qc = v.commit_qc(next).await?;
+        next = road(qc.vote.as_ref().and_then(|v| v.header.as_ref()?.index)) + 1;
+        s.send_msg(&qc).await?;
+    }
 }
 
 fn road(index: Option<u64>) -> u64 {
@@ -143,6 +243,106 @@ mod tests {
                 payload: Some(Payload::default()),
                 ..Default::default()
             }))
+        }
+    }
+
+    struct Member {
+        lane_votes: broadcast::Sender<SignedBlockHeader>,
+        app_votes: broadcast::Sender<SignedAppVote>,
+        pushed: tokio::sync::mpsc::UnboundedSender<([u8; 32], ConsensusMsg)>,
+    }
+
+    impl Validator for Member {
+        async fn lane_proposal(&self, _: &LaneId, number: u64) -> Result<Option<SignedBlock>> {
+            Ok((number < 3).then(SignedBlock::default))
+        }
+
+        fn lane_votes(&self) -> broadcast::Receiver<SignedBlockHeader> {
+            self.lane_votes.subscribe()
+        }
+
+        fn app_votes(&self) -> broadcast::Receiver<SignedAppVote> {
+            self.app_votes.subscribe()
+        }
+
+        async fn commit_qc(&self, next: u64) -> Result<CommitQc> {
+            let header = RoadBlockHeader {
+                index: Some(next.max(FIRST)),
+                ..Default::default()
+            };
+            Ok(CommitQc {
+                vote: Some(CommitVote {
+                    header: Some(header),
+                    ..Default::default()
+                }),
+                sigs: vec![],
+            })
+        }
+
+        async fn push(&self, from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
+            self.pushed.send((from, msg)).unwrap();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn serves_a_committee_member() {
+        let (server, client) = pair().await;
+        let (pushed, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let member = Arc::new(Member {
+            lane_votes: broadcast::channel(8).0,
+            app_votes: broadcast::channel(8).0,
+            pushed,
+        });
+        tokio::spawn({
+            let member = member.clone();
+            async move { serve_validator(&server, [9; 32], member).await }
+        });
+
+        let s = CONSENSUS.call(&client).await.unwrap();
+        s.send_msg(&ConsensusMsg::default()).await.unwrap();
+        assert_eq!(
+            received.recv().await.unwrap(),
+            ([9; 32], ConsensusMsg::default())
+        );
+
+        let s = STREAM_LANE_PROPOSALS.call(&client).await.unwrap();
+        s.send_msg(&StreamLaneProposalsReq {
+            first_block_number: 1,
+            lane_id: Some(LaneId::default()),
+        })
+        .await
+        .unwrap();
+        for _ in 1..3 {
+            assert!(s
+                .recv_msg::<LaneProposal>()
+                .await
+                .unwrap()
+                .lane_proposal
+                .is_some());
+        }
+        assert!(s.recv_msg::<LaneProposal>().await.is_err());
+
+        let s = STREAM_LANE_VOTES.call(&client).await.unwrap();
+        s.send_msg(&Empty {}).await.unwrap();
+        let a = STREAM_APP_VOTES.call(&client).await.unwrap();
+        a.send_msg(&Empty {}).await.unwrap();
+        while member.lane_votes.receiver_count() == 0 || member.app_votes.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        member
+            .lane_votes
+            .send(SignedBlockHeader::default())
+            .unwrap();
+        member.app_votes.send(SignedAppVote::default()).unwrap();
+        assert!(s.recv_msg::<LaneVote>().await.unwrap().lane_vote.is_some());
+        assert!(a.recv_msg::<AppVote>().await.unwrap().app_vote.is_some());
+
+        let s = STREAM_COMMIT_QCS.call(&client).await.unwrap();
+        s.send_msg(&Empty {}).await.unwrap();
+        for want in FIRST..FIRST + 2 {
+            let qc = s.recv_msg::<CommitQc>().await.unwrap();
+            assert_eq!(qc.vote.unwrap().header.unwrap().index, Some(want));
         }
     }
 

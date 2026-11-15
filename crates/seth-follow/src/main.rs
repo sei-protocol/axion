@@ -51,6 +51,8 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--fi
                      [--store redb|changelog] [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades]";
+/// Roads of history kept without `--history`.
+const HISTORY: u64 = 100_000;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT: Duration = Duration::from_secs(1);
 /// How long a peer may go without finalising a road before trying another.
@@ -142,8 +144,9 @@ struct Chain {
     recorder: Option<Arc<Recorder>>,
     saved: u64,
     saving: Option<Saving>,
-    /// Roads of history the store keeps for the RPC, or every road.
-    history: Option<u64>,
+    /// Roads of history the store keeps for the RPC. Bounded, since their
+    /// transactions are indexed in memory.
+    history: u64,
 }
 
 impl Chain {
@@ -250,7 +253,7 @@ impl Chain {
             return Ok(());
         };
         let index = road.number;
-        let keep_from = self.history.map_or(0, |n| (index + 1).saturating_sub(n));
+        let keep_from = (index + 1).saturating_sub(self.history);
         recorder
             .push(road.clone(), keep_from)
             .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))
@@ -598,7 +601,7 @@ async fn run() -> std::result::Result<(), String> {
     let (mut rpc_addr, mut forward): (Option<SocketAddr>, Option<String>) = (None, None);
     let mut chain_id = None;
     let mut backend = Backend::Redb;
-    let (mut dump, mut app_hash, mut history) = (None, None, None);
+    let (mut dump, mut app_hash, mut history) = (None, None, HISTORY);
     let (mut skip_upgrades, mut test_upgrades) = (Vec::new(), false);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(USAGE);
@@ -617,7 +620,7 @@ async fn run() -> std::result::Result<(), String> {
             "--store" => backend = Backend::parse(&value()?).ok_or(USAGE)?,
             "--history" => {
                 let roads = value()?.parse::<u64>().ok().filter(|&n| n > 0);
-                history = Some(roads.ok_or(USAGE)?);
+                history = roads.ok_or(USAGE)?;
             }
             "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| USAGE)?),
             "--forward" => forward = Some(value()?),
@@ -1065,7 +1068,7 @@ mod tests {
             recorder: None,
             saved: 0,
             saving: None,
-            history: None,
+            history: HISTORY,
         }
     }
 
@@ -1385,9 +1388,13 @@ mod tests {
         let roads: Vec<_> = (2..=5).map(road).collect();
         for road in &roads {
             recorder.push(road.clone(), 4).unwrap();
-            assert!(
-                recorder.road(road.number).is_some() || store.road(road.number).unwrap().is_some()
-            );
+            // Roads below 4 may be pruned as soon as they are written.
+            if road.number >= 4 {
+                assert!(
+                    recorder.road(road.number).is_some()
+                        || store.road(road.number).unwrap().is_some()
+                );
+            }
         }
         recorder.flush().unwrap();
         assert!(recorder.road(5).is_none());

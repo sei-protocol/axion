@@ -289,8 +289,9 @@ impl History for RedbHistory {
             }
         }
         let pruned = prune(&txn, keep_from)?;
-        txn.commit()?;
+        // Held across the commit, so no lookup sees a pruned road's index.
         let mut txs = self.txs.write().unwrap_or_else(PoisonError::into_inner);
+        txn.commit()?;
         for road in roads {
             for (index, receipt) in road.receipts.iter().enumerate() {
                 txs.insert(receipt.tx_hash, (road.number, u32::try_from(index)?));
@@ -383,6 +384,7 @@ fn index_old_roads(db: &redb::Database) -> Result<()> {
     let txn = db.begin_write()?;
     let indexed_on_disk = txn.delete_table(TXS)?;
     if indexed_on_disk {
+        txn.delete_table(ROAD_TXS)?;
         let roads = txn.open_table(ROADS)?;
         let mut road_txs = txn.open_table(ROAD_TXS)?;
         for row in roads.iter()? {

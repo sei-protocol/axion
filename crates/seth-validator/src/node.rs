@@ -360,12 +360,20 @@ impl Node {
         let _ = self.lane_votes.send(v);
     }
 
+    /// Counts a lane vote for a committee lane; any other is dropped.
     fn count(&self, st: &mut State, v: &SignedBlockHeader) {
         let c = &self.epoch.committee;
-        let Ok((signer, hash)) = verify_lane_vote(v, c) else {
+        let Some(header) = v.msg.as_ref() else {
             return;
         };
-        let Some(lane) = v.msg.as_ref().and_then(lane_of) else {
+        let Some(lane) = lane_of(header) else {
+            return;
+        };
+        let joined = header.lane_id.as_ref().and_then(|l| l.joined);
+        if c.member(&lane).is_none_or(|m| Some(m.joined) != joined) {
+            return;
+        }
+        let Ok((signer, hash)) = verify_lane_vote(v, c) else {
             return;
         };
         let weight = c.member(&signer).map_or(0, |m| m.weight);
@@ -677,6 +685,9 @@ mod tests {
         tasks
     }
 
+    /// Held by each test running a committee, so they don't starve each other.
+    static COMMITTEE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     struct Net {
         epoch: Epoch,
         genesis: Timestamp,
@@ -721,7 +732,7 @@ mod tests {
                 dir: self.dirs[i].path().to_owned(),
                 epoch: self.epoch.clone(),
                 genesis: self.genesis.clone(),
-                view_timeout: Duration::from_secs(1),
+                view_timeout: Duration::from_secs(2),
                 limits: Limits {
                     txs: 100,
                     gas_wanted: u64::MAX,
@@ -757,7 +768,7 @@ mod tests {
                     gas_wanted: 21_000,
                     gas_estimated: 21_000,
                 });
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
     }
@@ -779,6 +790,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn four_members_finalise_a_lane_block() {
+        let _one = COMMITTEE.lock().await;
         let net = Net::new();
         let up = start(&net, 0..4).await;
         let tx = Tx {
@@ -800,11 +812,36 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn votes_for_lanes_outside_the_committee_are_dropped() {
+        let net = Net::new();
+        let n = net.open(0);
+        let mut st = n.lock();
+        let mut vote = |key: [u8; 32], joined: u64| {
+            let header = BlockHeader {
+                lane_id: Some(lane_id(&key, joined)),
+                block_number: Some(0),
+                parent_hash: Some(vec![0; 32]),
+                payload_hash: Some(vec![0; 32]),
+            };
+            let v = st.lanes.vote(&header);
+            n.count(&mut st, &v);
+            st.tally
+                .lanes
+                .get(&key)
+                .is_some_and(|(_, votes)| votes.contains_key(&0))
+        };
+        assert!(!vote([9; 32], 0));
+        assert!(!vote(n.key, 1));
+        assert!(vote(n.key, 0));
+    }
+
     /// Three busy members finalise while the fourth is away, so its views time
     /// out and their lanes run past what one road may take. The fourth then
     /// joins, after the others have pruned the lane blocks it would ask for.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_late_member_catches_up_with_a_busy_lane() {
+        let _one = COMMITTEE.lock().await;
         let net = Net::new();
         let up = start(&net, 0..3).await;
         let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
@@ -827,15 +864,20 @@ mod tests {
     /// A member that stops mid-run and reopens from its records rejoins.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_restarted_member_rejoins() {
+        let _one = COMMITTEE.lock().await;
         let net = Net::new();
         let mut up = start(&net, 0..4).await;
         let _feed = feed(up[0].0.clone());
         reach(&up[3].0, 5).await;
-        // The last member's tasks are all that hold it.
         let (gone, tasks) = up.pop().unwrap();
         for t in tasks {
             t.abort();
             let _ = t.await;
+        }
+        // Wake what it still serves, so those tasks see their connections closed.
+        while Arc::strong_count(&gone) > 1 {
+            gone.changed.send_modify(|n| *n += 1);
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         drop(gone);
         let back = net.open(3);

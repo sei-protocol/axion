@@ -365,7 +365,14 @@ async fn routes_transactions_to_their_owner() {
         "alloc": [{"address": hex::encode(address(&alice)), "balance": "1000000000000000000"}],
     });
     let local = "127.0.0.1:0".parse().expect("addr");
-    for scheme in ["ws", "http"] {
+    let alice_hex = hex20(address(&alice));
+    let pay = |nonce| signed(&alice, nonce, [0xb0; 20], 7);
+    let client = |addr| {
+        HttpClientBuilder::default()
+            .build(format!("http://{addr}"))
+            .expect("client")
+    };
+    for scheme in ["ws", "http", "unreachable"] {
         let dir = |name: &str| {
             std::env::temp_dir().join(format!("seth-route-{scheme}-{name}-{}", std::process::id()))
         };
@@ -379,37 +386,51 @@ async fn routes_transactions_to_their_owner() {
         let (owner, _owner) = serve(Rpc::new(open("owner", 30_000_000)), local)
             .await
             .expect("serve");
-        // Its block gas limit is below the transactions', so its own mempool would refuse them.
+        let (gas_limit, url) = match scheme {
+            // The owner cannot be reached, so the transactions stay here.
+            "unreachable" => (30_000_000, "ws://127.0.0.1:1".to_owned()),
+            // Below the transactions' gas, so this node's mempool refuses them.
+            _ => (50_000, format!("{scheme}://{owner}")),
+        };
         let routed = Routed {
-            node: open("routed", 50_000),
-            owner: format!("{scheme}://{owner}"),
+            node: open("routed", gas_limit),
+            owner: url,
         };
         let (routed, _routed) = serve(Rpc::new(routed), local).await.expect("serve");
-        let client = |addr| {
-            HttpClientBuilder::default()
-                .build(format!("http://{addr}"))
-                .expect("client")
-        };
         let (owner, routed) = (client(owner), client(routed));
-        let alice_hex = hex20(address(&alice));
-        let pay = signed(&alice, 0, [0xb0; 20], 7);
-        let hash = keccak256(hex::decode(&pay[2..]).expect("hex"));
-        let sent = routed
-            .request::<Value, _>("eth_sendRawTransaction", rpc_params![pay])
-            .await
-            .expect("routed");
-        assert_eq!(sent, json!(hash.to_string()), "{scheme}");
-        assert_eq!(pending_nonce(&owner, alice_hex.clone()).await, json!("0x1"));
+        let send = |raw: String| {
+            let routed = &routed;
+            async move {
+                routed
+                    .request::<Value, _>("eth_sendRawTransaction", rpc_params![raw])
+                    .await
+            }
+        };
+        // The owner is dialled on the first transaction for it.
+        let mut sent = send(pay(0)).await;
+        for _ in 0..100 {
+            if sent.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            sent = send(pay(0)).await;
+        }
+        let hash = keccak256(hex::decode(&pay(0)[2..]).expect("hex"));
+        assert_eq!(sent.expect(scheme), json!(hash.to_string()), "{scheme}");
+        assert!(send("0x02".into()).await.is_err(), "{scheme}");
+        let held = if scheme == "unreachable" {
+            "0x0"
+        } else {
+            "0x1"
+        };
+        assert_eq!(pending_nonce(&owner, alice_hex.clone()).await, json!(held));
         assert_eq!(
             pending_nonce(&routed, alice_hex.clone()).await,
             json!("0x1")
         );
-        let latest = rpc_params![alice_hex, "latest"];
+        let latest = rpc_params![alice_hex.clone(), "latest"];
         let count = routed.request::<Value, _>("eth_getTransactionCount", latest);
         assert_eq!(count.await.expect("nonce"), json!("0x0"));
-        // A transaction with no sender to route is refused where it was sent.
-        let malformed = routed.request::<Value, _>("eth_sendRawTransaction", rpc_params!["0x02"]);
-        assert!(malformed.await.is_err());
         for name in ["owner", "routed"] {
             std::fs::remove_dir_all(dir(name)).expect("cleanup");
         }

@@ -2,11 +2,9 @@
 //! consensus with the other members while the follower executes the roads
 //! they finalise and app-votes for each.
 
-use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Result};
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use seth_p2p::autobahn::Timestamp;
@@ -38,25 +36,9 @@ pub struct Options {
     pub view_timeout: Duration,
 }
 
-/// The EVM RPC each member this one is connected to advertised in its
-/// handshake, so transactions can go to the member whose shard they are in.
-#[derive(Default)]
-pub struct Routes(Mutex<HashMap<[u8; 32], String>>);
-
-impl Routes {
-    /// The EVM RPC of `member`, if this member is connected to it.
-    pub fn get(&self, member: &[u8; 32]) -> Option<String> {
-        self.lock().get(member).cloned()
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], String>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
 /// Opens the member in `dir`, deciding from road `start` on unless it has
 /// committed past it, and starts it, its listener and a connection to every
-/// other member in `peers`, keeping `routes` to the members it dials.
+/// other member in `peers`.
 pub async fn start(
     opts: &Options,
     dir: &Path,
@@ -64,7 +46,6 @@ pub async fn start(
     epochs: Arc<dyn Epochs + Send + Sync>,
     start: u64,
     peers: &[Peer],
-    routes: Arc<Routes>,
 ) -> std::result::Result<Arc<Node>, String> {
     let key =
         seth_validator::key::load(&opts.key).map_err(|e| format!("{}: {e}", opts.key.display()))?;
@@ -101,7 +82,6 @@ pub async fn start(
         node_seed,
         addr: advertised(&opts.addr, &node_seed),
         evm_rpc: opts.evm_rpc.clone(),
-        routes,
     };
     let me = Arc::new(me);
     tokio::spawn({
@@ -137,17 +117,13 @@ struct Me {
     node_seed: [u8; 32],
     addr: String,
     evm_rpc: String,
-    routes: Arc<Routes>,
 }
 
 impl Me {
     async fn handshake(
         &self,
         io: TcpStream,
-    ) -> Result<(
-        seth_p2p::secret::SecretConnection<TcpStream>,
-        ([u8; 32], String),
-    )> {
+    ) -> Result<(seth_p2p::secret::SecretConnection<TcpStream>, [u8; 32])> {
         let validator = Validator {
             seed: &self.key,
             evm_rpc: &self.evm_rpc,
@@ -161,12 +137,9 @@ impl Me {
         Ok((conn, self.member(&remote)?))
     }
 
-    /// The remote member's key and the EVM RPC it advertised.
-    fn member(&self, remote: &Remote) -> Result<([u8; 32], String)> {
-        let claim = remote.validator.as_ref();
-        claim
-            .filter(|v| v.key != ed25519::public(&self.key) && self.node.is_member(&v.key))
-            .map(|v| (v.key, v.evm_rpc.clone()))
+    fn member(&self, remote: &Remote) -> Result<[u8; 32]> {
+        let key = remote.validator.as_ref().map(|v| v.key);
+        key.filter(|k| *k != ed25519::public(&self.key) && self.node.is_member(k))
             .ok_or_else(|| invalid("peer is not another committee member"))
     }
 
@@ -179,7 +152,7 @@ impl Me {
             let me = self.clone();
             tokio::spawn(async move {
                 let served = async {
-                    let (conn, (key, _)) = me.handshake(io).await?;
+                    let (conn, key) = me.handshake(io).await?;
                     let mux = Mux::new(server_config());
                     let run = mux.clone();
                     tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
@@ -197,19 +170,11 @@ impl Me {
         loop {
             let dialled = async {
                 let io = TcpStream::connect(&peer.address).await?;
-                let (conn, (key, evm_rpc)) = self.handshake(io).await?;
+                let (conn, key) = self.handshake(io).await?;
                 let mux = Mux::new(client_config());
                 let run = mux.clone();
                 let run = tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
-                // As sei-tendermint, send a member's shard only to the members dialled.
-                let routed = routable(&evm_rpc);
-                if routed {
-                    self.routes.lock().insert(key, evm_rpc);
-                }
                 let r = self.node.clone().run_peer(mux, key).await;
-                if routed {
-                    self.routes.lock().remove(&key);
-                }
                 run.abort();
                 r
             };
@@ -217,45 +182,6 @@ impl Me {
                 eprintln!("validator {}: {e}", peer.address);
             }
             tokio::time::sleep(RECONNECT).await;
-        }
-    }
-}
-
-/// Whether other nodes could reach the EVM RPC at `url`. As in
-/// sei-tendermint, a loopback, unspecified or link-local host is not.
-fn routable(url: &str) -> bool {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
-    if !["http", "https", "ws", "wss"].contains(&scheme) {
-        return false;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let authority = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let host = match authority.strip_prefix('[') {
-        Some(v6) => v6.split(']').next(),
-        None => authority.split(':').next(),
-    };
-    let host = host.unwrap_or_default();
-    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
-        return false;
-    }
-    let ip = match host.parse::<IpAddr>() {
-        Ok(IpAddr::V6(ip)) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
-        Ok(ip) => ip,
-        Err(_) => return true,
-    };
-    match ip {
-        IpAddr::V4(ip) => {
-            let link_local_multicast = ip.octets()[..3] == [224, 0, 0];
-            !(ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() || link_local_multicast)
-        }
-        IpAddr::V6(ip) => {
-            let s = ip.segments()[0];
-            let link_local = s & 0xffc0 == 0xfe80 || s & 0xff0f == 0xff02;
-            !(ip.is_loopback() || ip.is_unspecified() || link_local)
         }
     }
 }
@@ -299,27 +225,7 @@ fn parse_time(s: &str) -> Option<Timestamp> {
 
 #[cfg(test)]
 mod tests {
-    use super::{advertised, ed25519, node_id, parse_time, routable};
-
-    #[test]
-    fn routes_only_to_reachable_hosts() {
-        for (url, want) in [
-            ("ws://v-0.nodes.svc:8546", true),
-            ("http://10.0.0.7:8545/", true),
-            ("https://[2001:db8::1]:8545", true),
-            ("ws://localhost:8546", false),
-            ("http://127.0.0.1:8545", false),
-            ("http://0.0.0.0:8545", false),
-            ("http://169.254.1.1:8545", false),
-            ("http://[::1]:8545", false),
-            ("http://[fe80::1]:8545", false),
-            ("http://[::ffff:127.0.0.1]:8545", false),
-            ("tcp://v-0:8545", false),
-            ("v-0:8545", false),
-        ] {
-            assert_eq!(routable(url), want, "{url}");
-        }
-    }
+    use super::{advertised, ed25519, node_id, parse_time};
 
     #[test]
     fn advertises_the_node_id() {

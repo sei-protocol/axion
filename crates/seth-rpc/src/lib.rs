@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use alloy_primitives::{b256, keccak256, Address, Bytes, TxKind, B256, U256};
@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use seth_engine::{Env, Natives, NoNatives, PreState};
 use seth_evm_tx::{decode, DecodedTx};
 use seth_executor::{ChainSpec, FlatState, Receipt};
-use tokio::sync::{broadcast, Mutex, Semaphore};
+use tokio::sync::{broadcast, Semaphore};
 
 /// The gas price the node quotes. Blocks have no base fee, so this only sets tips.
 pub const GAS_PRICE: u64 = 1_000_000_000;
@@ -126,8 +126,18 @@ pub struct Rpc<C> {
     heads: broadcast::Sender<Value>,
     forward: Option<HttpClient>,
     /// Clients for the owners [`Chain::owner`] names, by URL.
-    owners: Mutex<HashMap<String, Arc<Owner>>>,
+    owners: Arc<Mutex<HashMap<String, Slot>>>,
     simulations: Arc<Semaphore>,
+}
+
+/// How long a node whose EVM RPC could not be reached is left before it is
+/// dialled again.
+const REDIAL: Duration = Duration::from_secs(1);
+
+/// A client for another node's EVM RPC, or the dial for one.
+enum Slot {
+    Dialling,
+    Ready(Arc<Owner>),
 }
 
 /// A client for another node's EVM RPC.
@@ -187,7 +197,7 @@ impl<C: Chain> Rpc<C> {
             chain: RwLock::new(chain),
             heads: broadcast::channel(64).0,
             forward,
-            owners: Mutex::default(),
+            owners: Arc::default(),
             simulations: Arc::new(Semaphore::new(MAX_SIMULATIONS)),
         })
     }
@@ -202,18 +212,21 @@ impl<C: Chain> Rpc<C> {
         self.chain.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A client for the owner of `sender`'s shard, if another node owns it.
-    async fn owner(&self, sender: &[u8; 20]) -> Result<Option<Arc<Owner>>, ErrorObjectOwned> {
-        let Some(url) = self.chain().owner(sender) else {
-            return Ok(None);
-        };
-        let mut owners = self.owners.lock().await;
-        if let Some(owner) = owners.get(&url).filter(|owner| owner.connected()) {
-            return Ok(Some(owner.clone()));
+    /// A client for the owner of `sender`'s shard, if another node owns it
+    /// and is connected. As in sei-tendermint, a transaction for an owner not
+    /// yet connected stays with this node, and the owner is dialled for the
+    /// next.
+    fn owner(&self, sender: &[u8; 20]) -> Option<Arc<Owner>> {
+        let url = self.chain().owner(sender)?;
+        let mut owners = self.owners.lock().unwrap_or_else(PoisonError::into_inner);
+        match owners.get(&url) {
+            Some(Slot::Ready(owner)) if owner.connected() => return Some(owner.clone()),
+            Some(Slot::Dialling) => return None,
+            _ => {}
         }
-        let owner = Arc::new(Owner::connect(&url).await.map_err(failed)?);
-        owners.insert(url, owner.clone());
-        Ok(Some(owner))
+        owners.insert(url.clone(), Slot::Dialling);
+        tokio::spawn(dial(self.owners.clone(), url));
+        None
     }
 
     /// Announces the head block to `newHeads` subscribers.
@@ -249,6 +262,21 @@ pub async fn serve<C: Chain>(
 async fn forward(client: &HttpClient, raw: &[u8]) -> RpcResult {
     decode(raw).map_err(|e| invalid(e.to_string()))?;
     relay(client, "eth_sendRawTransaction", vec![data(raw)]).await
+}
+
+/// Connects to the owner at `url` in `owners`, or leaves it to be dialled
+/// again after [`REDIAL`].
+async fn dial(owners: Arc<Mutex<HashMap<String, Slot>>>, url: String) {
+    let owner = Owner::connect(&url).await;
+    if let Err(e) = &owner {
+        eprintln!("owner {e}");
+        tokio::time::sleep(REDIAL).await;
+    }
+    let mut owners = owners.lock().unwrap_or_else(PoisonError::into_inner);
+    match owner {
+        Ok(owner) => owners.insert(url, Slot::Ready(Arc::new(owner))),
+        Err(_) => owners.remove(&url),
+    };
 }
 
 /// Asks the node transactions are forwarded to, which holds them until they
@@ -510,7 +538,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
                 Some(client) if pending => relay(client, "eth_getTransactionCount", args).await,
                 None if pending => {
                     let sender = address(arg(&args, 0)?)?;
-                    match rpc.owner(&sender).await? {
+                    match rpc.owner(&sender) {
                         Some(owner) => owner.relay("eth_getTransactionCount", args).await,
                         None => read(rpc, move |chain| transaction_count(chain, &args)).await,
                     }
@@ -545,7 +573,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
                     }
                     // A transaction without a sender is the chain's to refuse.
                     if let Ok(tx) = decode(&raw) {
-                        if let Some(owner) = rpc.owner(&tx.sender).await? {
+                        if let Some(owner) = rpc.owner(&tx.sender) {
                             return owner
                                 .relay("eth_sendRawTransaction", vec![data(&raw)])
                                 .await;

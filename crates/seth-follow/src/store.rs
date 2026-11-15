@@ -24,7 +24,7 @@ use seth_lthash::LtHash;
 use seth_state_layout::flat::Database;
 
 use crate::history::{self, Road};
-use crate::storage::{History, Result, Saved, State};
+use crate::storage::{History, Result, Saved, Split, State};
 use crate::Computed;
 
 /// Physical key to the database byte followed by the stored value.
@@ -39,14 +39,23 @@ const BLOCK_HASHES: TableDefinition<&[u8], u64> = TableDefinition::new("block_ha
 /// Transaction hash to its road and its index there.
 const TXS: TableDefinition<&[u8], (u64, u32)> = TableDefinition::new("txs");
 
-const FILE: &str = "state.redb";
+pub(crate) const FILE: &str = "state.redb";
 const HISTORY: &str = "history.redb";
 const IMPORTING: &str = "importing.redb";
 const IMPORTING_HISTORY: &str = "importing-history.redb";
 
-pub struct RedbStore {
-    state: redb::Database,
-    history: redb::Database,
+/// The rows, tip and unchecked roads.
+pub struct RedbState(redb::Database);
+
+/// The roads recorded for the RPC.
+pub struct RedbHistory(redb::Database);
+
+pub type RedbStore = Split<RedbState, RedbHistory>;
+
+impl RedbHistory {
+    pub fn open(dir: &Path) -> Result<Self> {
+        Ok(Self(redb::Database::create(dir.join(HISTORY))?))
+    }
 }
 
 impl RedbStore {
@@ -54,7 +63,7 @@ impl RedbStore {
         let state = redb::Database::create(dir.join(FILE))?;
         let history = redb::Database::create(dir.join(HISTORY))?;
         move_old_history(&state, &history)?;
-        Ok(Self { state, history })
+        Ok(Split(RedbState(state), RedbHistory(history)))
     }
 
     /// Builds a store for `dir` with `build`, in a file of its own, and
@@ -68,10 +77,10 @@ impl RedbStore {
                 _ => {}
             }
         }
-        let built = Self {
-            state: redb::Database::create(&path)?,
-            history: redb::Database::create(&history)?,
-        };
+        let built = Split(
+            RedbState(redb::Database::create(&path)?),
+            RedbHistory(redb::Database::create(&history)?),
+        );
         if let Err(e) = build(&built) {
             drop(built);
             let _ = fs::remove_file(&path);
@@ -85,9 +94,9 @@ impl RedbStore {
     }
 }
 
-impl State for RedbStore {
+impl State for RedbState {
     fn load(&self) -> Result<Option<Saved>> {
-        let txn = self.state.begin_read()?;
+        let txn = self.0.begin_read()?;
         let meta = match txn.open_table(META) {
             Ok(meta) if meta.get("next")?.is_some() => meta,
             Ok(_) | Err(TableError::TableDoesNotExist(_)) => {
@@ -140,7 +149,7 @@ impl State for RedbStore {
     }
 
     fn has_tip(&self) -> Result<bool> {
-        match self.state.begin_read()?.open_table(META) {
+        match self.0.begin_read()?.open_table(META) {
             Ok(meta) => Ok(meta.get("next")?.is_some()),
             Err(TableError::TableDoesNotExist(_)) => Ok(false),
             Err(e) => Err(e.into()),
@@ -148,7 +157,7 @@ impl State for RedbStore {
     }
 
     fn check_committee(&self, committee: &[u8], fresh: bool) -> Result<()> {
-        let txn = self.state.begin_write()?;
+        let txn = self.0.begin_write()?;
         {
             let mut meta = txn.open_table(META)?;
             if let Some(saved) = meta.get("committee")? {
@@ -174,7 +183,7 @@ impl State for RedbStore {
     fn import(&self, rows: &mut dyn Iterator<Item = Result<(Vec<u8>, Row)>>) -> Result<()> {
         let mut rows = rows.peekable();
         while rows.peek().is_some() {
-            let txn = self.state.begin_write()?;
+            let txn = self.0.begin_write()?;
             {
                 let mut table = txn.open_table(ROWS)?;
                 let mut row = Vec::new();
@@ -193,7 +202,7 @@ impl State for RedbStore {
 
     fn start_at(&self, road: u64, tip: &Tip, lattice: &LtHash) -> Result<()> {
         let next = road.checked_add(1).ok_or("road out of range")?;
-        let txn = self.state.begin_write()?;
+        let txn = self.0.begin_write()?;
         {
             txn.open_table(UNCHECKED)?;
             put_tip(&mut txn.open_table(META)?, (next, road, tip), lattice)?;
@@ -208,7 +217,7 @@ impl State for RedbStore {
         changes: &mut dyn Iterator<Item = (&'a [u8], Option<&'a Row>)>,
         lattice: &LtHash,
     ) -> Result<Arc<dyn Rows>> {
-        let txn = self.state.begin_write()?;
+        let txn = self.0.begin_write()?;
         {
             let mut rows = txn.open_table(ROWS)?;
             let mut row = Vec::new();
@@ -237,13 +246,13 @@ impl State for RedbStore {
             put_tip(&mut meta, (next, checked, tip), lattice)?;
         }
         txn.commit()?;
-        snapshot(&self.state.begin_read()?)
+        snapshot(&self.0.begin_read()?)
     }
 }
 
-impl History for RedbStore {
+impl History for RedbHistory {
     fn record(&self, road: &Road, keep_from: u64) -> Result<()> {
-        let mut txn = self.history.begin_write()?;
+        let mut txn = self.0.begin_write()?;
         txn.set_durability(Durability::None)?;
         prune(&txn, keep_from)?;
         {
@@ -261,7 +270,7 @@ impl History for RedbStore {
     }
 
     fn road(&self, number: u64) -> Result<Option<Road>> {
-        let txn = self.history.begin_read()?;
+        let txn = self.0.begin_read()?;
         let Some(roads) = open(&txn, ROADS)? else {
             return Ok(None);
         };
@@ -270,7 +279,7 @@ impl History for RedbStore {
     }
 
     fn road_by_hash(&self, hash: &[u8; 32]) -> Result<Option<Road>> {
-        let txn = self.history.begin_read()?;
+        let txn = self.0.begin_read()?;
         let Some(hashes) = open(&txn, BLOCK_HASHES)? else {
             return Ok(None);
         };
@@ -281,7 +290,7 @@ impl History for RedbStore {
     }
 
     fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>> {
-        let txn = self.history.begin_read()?;
+        let txn = self.0.begin_read()?;
         let Some(txs) = open(&txn, TXS)? else {
             return Ok(None);
         };
@@ -296,7 +305,7 @@ impl History for RedbStore {
     }
 
     fn sync(&self) -> Result<()> {
-        Ok(self.history.begin_write()?.commit()?)
+        Ok(self.0.begin_write()?.commit()?)
     }
 }
 
@@ -414,17 +423,20 @@ impl Rows for Snapshot {
 
 fn decode(row: &[u8]) -> Result<Row> {
     let (&database, value) = row.split_first().ok_or("empty row")?;
-    let database = match database {
+    Ok((database_of(database)?, value.to_vec()))
+}
+
+pub(crate) fn database_of(byte: u8) -> Result<Database> {
+    Ok(match byte {
         0 => Database::Account,
         1 => Database::Code,
         2 => Database::Storage,
         3 => Database::Misc,
         _ => return Err("unknown database".into()),
-    };
-    Ok((database, value.to_vec()))
+    })
 }
 
-fn database_byte(database: Database) -> u8 {
+pub(crate) fn database_byte(database: Database) -> u8 {
     match database {
         Database::Account => 0,
         Database::Code => 1,
@@ -433,13 +445,13 @@ fn database_byte(database: Database) -> u8 {
     }
 }
 
-fn array<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
+pub(crate) fn array<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
     Ok(bytes
         .try_into()
         .map_err(|_| format!("{} bytes, want {N}", bytes.len()))?)
 }
 
-fn hashes<const N: usize>(bytes: &[u8]) -> Result<[[u8; 32]; N]> {
+pub(crate) fn hashes<const N: usize>(bytes: &[u8]) -> Result<[[u8; 32]; N]> {
     if bytes.len() != 32 * N {
         return Err(format!("{} bytes, want {}", bytes.len(), 32 * N).into());
     }

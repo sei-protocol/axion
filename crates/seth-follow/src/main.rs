@@ -34,6 +34,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
 
+mod changelog;
 mod history;
 mod import;
 mod metrics;
@@ -41,12 +42,11 @@ mod storage;
 mod store;
 use history::Road;
 use metrics::{Metrics, METRICS};
-use storage::{History, State, Store};
-use store::RedbStore;
+use storage::{Backend, Store};
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--first-road N] \
                      [--gas-limit GAS] [--chain-id ID] [--data DIR] [--metrics host:port] \
-                     [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
+                     [--store redb|changelog] [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades]";
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -579,6 +579,7 @@ async fn run() -> std::result::Result<(), String> {
         (None, 1, 30_000_000_000, None, None, false);
     let (mut rpc_addr, mut forward): (Option<SocketAddr>, Option<String>) = (None, None);
     let mut chain_id = None;
+    let mut backend = Backend::Redb;
     let (mut dump, mut app_hash, mut history) = (None, None, None);
     let (mut skip_upgrades, mut test_upgrades) = (Vec::new(), false);
     while let Some(arg) = args.next() {
@@ -595,6 +596,7 @@ async fn run() -> std::result::Result<(), String> {
             "--chain-id" => chain_id = Some(value()?.parse().map_err(|_| USAGE)?),
             "--data" => data = Some(PathBuf::from(value()?)),
             "--metrics" => metrics = Some(value()?),
+            "--store" => backend = Backend::parse(&value()?).ok_or(USAGE)?,
             "--history" => {
                 let roads = value()?.parse::<u64>().ok().filter(|&n| n > 0);
                 history = Some(roads.ok_or(USAGE)?);
@@ -661,7 +663,7 @@ async fn run() -> std::result::Result<(), String> {
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
-        let mut store = RedbStore::open(dir).map_err(|e| at(&e))?;
+        let mut store = backend.open(dir).map_err(|e| at(&e))?;
         let fresh = !store.has_tip().map_err(|e| at(&e))?;
         if let (Some(dump), Some(app_hash)) = (&dump, app_hash) {
             if !fresh {
@@ -669,11 +671,11 @@ async fn run() -> std::result::Result<(), String> {
             }
             // The open store keeps other followers out of `dir` until the
             // import is in place.
-            let road = import::import(dump, dir, app_hash, gas_limit, &followed)
+            let road = import::import(backend, dump, dir, app_hash, gas_limit, &followed)
                 .map_err(|e| format!("{}: {e}", dump.display()))?;
             println!("imported the state of road {road}");
             drop(store);
-            store = RedbStore::open(dir).map_err(|e| at(&e))?;
+            store = backend.open(dir).map_err(|e| at(&e))?;
         }
         store
             .check_committee(&followed, fresh)
@@ -684,7 +686,7 @@ async fn run() -> std::result::Result<(), String> {
             (chain.computed, chain.state, chain.saved) = (computed, state, next - 1);
             chain.head = store.road(next - 1).map_err(|e| at(&e))?;
         }
-        chain.store = Some(Arc::new(store));
+        chain.store = Some(Arc::from(store));
     }
     let seed = seed(data.as_deref()).map_err(|e| format!("node key: {e}"))?;
     METRICS.next_road.store(chain.next, Relaxed);
@@ -984,6 +986,8 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
 mod tests {
     use super::*;
     use crate::history::tests::road;
+    use crate::storage::{History, State};
+    use crate::store::RedbStore;
     use seth_state_layout::flat::{self, Write};
     use seth_state_layout::{balance_key, nonce_key, storage_key};
 
@@ -1240,9 +1244,26 @@ mod tests {
 
     #[test]
     fn reads_saved_rows_from_disk_and_saves_only_changed_ones() {
-        let dir = env::temp_dir().join(format!("seth-follow-{}", std::process::id()));
+        for backend in [Backend::Redb, Backend::Changelog] {
+            reads_saved_rows_from(backend);
+        }
+    }
+
+    #[test]
+    fn refuses_the_state_of_another_backend() {
+        let dir = env::temp_dir().join(format!("seth-follow-backends-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let store = Arc::new(RedbStore::open(&dir).unwrap());
+        drop(Backend::Changelog.open(&dir).unwrap());
+        assert!(Backend::Redb.open(&dir).is_err());
+        assert!(Backend::Redb.build(&dir, |_| Ok(())).is_err());
+        Backend::Changelog.open(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn reads_saved_rows_from(backend: Backend) {
+        let dir = env::temp_dir().join(format!("seth-follow-{backend:?}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn Store> = Arc::from(backend.open(&dir).unwrap());
         assert!(store.load().unwrap().is_none());
         let account = [1; 20];
         let write = |key: &[u8], value: Option<&[u8]>| Write {

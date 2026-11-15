@@ -14,8 +14,7 @@ use seth_giga::cursor::{CURSOR_KEY, CURSOR_STORE};
 use seth_lthash::LtHash;
 use seth_state_layout::flat::{self, database_name, AccountRow, Database, Kind};
 
-use crate::storage::{Result, State};
-use crate::store::RedbStore;
+use crate::storage::{Backend, Result, State};
 
 /// Longer than any row's line: a key and a value of contract code, in hex.
 const MAX_LINE: u64 = 1 << 20;
@@ -27,11 +26,12 @@ const DATABASES: [Database; 4] = [
     Database::Misc,
 ];
 
-/// Imports the dump in `dump` into the store in `data`, replacing it, as the
+/// Imports the dump in `dump` into a `backend` store in `data`, replacing it, as the
 /// checked state of its road, whose AppQC signed `app_hash`. Returns the
 /// road. The store records `committee` with it. A failed import leaves
 /// `data` as it was.
 pub fn import(
+    backend: Backend,
     dump: &Path,
     data: &Path,
     app_hash: Hash,
@@ -39,7 +39,7 @@ pub fn import(
     committee: &[u8],
 ) -> Result<u64> {
     let mut road = 0;
-    RedbStore::build(data, |store| {
+    backend.build(data, |store| {
         road = import_into(store, dump, app_hash, gas_limit)?;
         store.check_committee(committee, true)
     })?;
@@ -193,6 +193,7 @@ mod tests {
     use seth_state_layout::{balance_key, code_key, nonce_key, storage_key};
 
     use super::*;
+    use crate::store::RedbStore;
 
     const GAS: u64 = 35_000_000;
     const COMMITTEE: &[u8] = b"committee";
@@ -256,7 +257,15 @@ mod tests {
         let dir = dir("ok");
         let want = dumped(&dir.join("dump"));
         assert_eq!(
-            import(&dir.join("dump"), &dir, [5; 32], GAS, COMMITTEE).unwrap(),
+            import(
+                Backend::Redb,
+                &dir.join("dump"),
+                &dir,
+                [5; 32],
+                GAS,
+                COMMITTEE
+            )
+            .unwrap(),
             2
         );
         assert!(!dir.join("importing.redb").exists());
@@ -336,7 +345,7 @@ mod tests {
                 }
             }
             assert!(
-                import(&dump, &dir, [5; 32], GAS, COMMITTEE).is_err(),
+                import(Backend::Redb, &dump, &dir, [5; 32], GAS, COMMITTEE).is_err(),
                 "{name}"
             );
             assert_untouched(&dir, name);
@@ -348,7 +357,15 @@ mod tests {
     fn rejects_another_gas_limit() {
         let dir = dir("gas");
         dumped(&dir.join("dump"));
-        assert!(import(&dir.join("dump"), &dir, [5; 32], GAS + 1, COMMITTEE).is_err());
+        assert!(import(
+            Backend::Redb,
+            &dir.join("dump"),
+            &dir,
+            [5; 32],
+            GAS + 1,
+            COMMITTEE
+        )
+        .is_err());
         assert_untouched(&dir, "gas");
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -1,8 +1,9 @@
 //! What the follower keeps on disk, as traits, so the state and the road
 //! history can live in any store. [`crate::store::RedbStore`] keeps both in
-//! redb.
+//! redb; [`crate::changelog`] keeps the state in logs beside redb history.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use seth_executor::{FlatState, Row, Rows};
@@ -10,7 +11,8 @@ use seth_giga::block::Tip;
 use seth_lthash::LtHash;
 
 use crate::history::Road;
-use crate::Computed;
+use crate::store::{self, RedbStore};
+use crate::{changelog, Computed};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -90,3 +92,111 @@ pub trait Store: State + History {
 }
 
 impl<T: State + History> Store for T {}
+
+/// A store whose state is kept by `S` and whose history by `H`.
+pub struct Split<S, H>(pub S, pub H);
+
+impl<S: State, H: Send + Sync> State for Split<S, H> {
+    fn load(&self) -> Result<Option<Saved>> {
+        self.0.load()
+    }
+
+    fn has_tip(&self) -> Result<bool> {
+        self.0.has_tip()
+    }
+
+    fn check_committee(&self, committee: &[u8], fresh: bool) -> Result<()> {
+        self.0.check_committee(committee, fresh)
+    }
+
+    fn import(&self, rows: &mut dyn Iterator<Item = Result<(Vec<u8>, Row)>>) -> Result<()> {
+        self.0.import(rows)
+    }
+
+    fn start_at(&self, road: u64, tip: &Tip, lattice: &LtHash) -> Result<()> {
+        self.0.start_at(road, tip, lattice)
+    }
+
+    fn write<'a>(
+        &self,
+        at: (u64, u64, &Tip),
+        unchecked: &mut dyn Iterator<Item = (&'a u64, &'a Computed)>,
+        changes: &mut dyn Iterator<Item = (&'a [u8], Option<&'a Row>)>,
+        lattice: &LtHash,
+    ) -> Result<Arc<dyn Rows>> {
+        self.0.write(at, unchecked, changes, lattice)
+    }
+}
+
+impl<S: Send + Sync, H: History> History for Split<S, H> {
+    fn record(&self, road: &Road, keep_from: u64) -> Result<()> {
+        self.1.record(road, keep_from)
+    }
+
+    fn road(&self, number: u64) -> Result<Option<Road>> {
+        self.1.road(number)
+    }
+
+    fn road_by_hash(&self, hash: &[u8; 32]) -> Result<Option<Road>> {
+        self.1.road_by_hash(hash)
+    }
+
+    fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>> {
+        self.1.tx(hash)
+    }
+
+    fn sync(&self) -> Result<()> {
+        self.1.sync()
+    }
+}
+
+/// The kinds of state store the follower can keep.
+#[derive(Clone, Copy, Debug)]
+pub enum Backend {
+    Redb,
+    Changelog,
+}
+
+impl Backend {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "redb" => Some(Self::Redb),
+            "changelog" => Some(Self::Changelog),
+            _ => None,
+        }
+    }
+
+    pub fn open(self, dir: &Path) -> Result<Box<dyn Store>> {
+        self.check(dir)?;
+        Ok(match self {
+            Self::Redb => Box::new(RedbStore::open(dir)?),
+            Self::Changelog => Box::new(changelog::open(dir)?),
+        })
+    }
+
+    /// Builds the state for `dir` with `build` apart from it, and moves it
+    /// into place only if `build` succeeds.
+    pub fn build(self, dir: &Path, build: impl FnOnce(&dyn State) -> Result<()>) -> Result<()> {
+        self.check(dir)?;
+        match self {
+            Self::Redb => RedbStore::build(dir, build),
+            Self::Changelog => changelog::build(dir, build),
+        }
+    }
+
+    /// Refuses `dir` if it holds the state of another backend.
+    fn check(self, dir: &Path) -> Result<()> {
+        let (other, name) = match self {
+            Self::Redb => (changelog::DIR, "changelog"),
+            Self::Changelog => (store::FILE, "redb"),
+        };
+        if dir.join(other).exists() {
+            return Err(format!(
+                "{} holds a {name} state; pass --store {name}",
+                dir.display()
+            )
+            .into());
+        }
+        Ok(())
+    }
+}

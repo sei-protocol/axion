@@ -11,6 +11,7 @@ prost = "=0.13.5"
 serde_json.workspace = true
 seth-p2p = { path = "../seth-p2p" }
 seth-wal = { path = "../seth-wal" }
+tokio = { version = "=1.52.1", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 tempfile = "3"

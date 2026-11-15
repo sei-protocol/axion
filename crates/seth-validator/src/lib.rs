@@ -7,6 +7,7 @@ pub mod consensus;
 pub mod key;
 pub mod lanes;
 pub mod mempool;
+pub mod node;
 pub mod persisted;
 
 use seth_p2p::autobahn::{Hash, PublicKey, Signature};

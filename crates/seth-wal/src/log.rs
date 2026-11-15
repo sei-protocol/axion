@@ -218,7 +218,7 @@ fn decode(bytes: &[u8], at: usize) -> Option<(u64, &[u8], usize)> {
 
 /// Creates `dir` and any missing parents, syncing each new entry into its
 /// parent so the directory survives a power loss.
-pub(crate) fn create_dir(dir: &Path) -> Result<()> {
+pub fn create_dir(dir: &Path) -> Result<()> {
     if dir.is_dir() {
         return Ok(());
     }

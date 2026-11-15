@@ -158,8 +158,12 @@ impl Owner {
         }
         let client = HttpClientBuilder::default()
             .request_timeout(FORWARD_TIMEOUT)
-            .build(url);
-        client.map(Self::Http).map_err(|e| format!("{url}: {e}"))
+            .build(url)
+            .map_err(|e| format!("{url}: {e}"))?;
+        // Building an HTTP client opens no connection, so ask for something.
+        let probe = client.request::<Value, _>("eth_chainId", ArrayParams::new());
+        probe.await.map_err(|e| format!("{url}: {e}"))?;
+        Ok(Self::Http(client))
     }
 
     fn connected(&self) -> bool {
@@ -169,10 +173,10 @@ impl Owner {
         }
     }
 
-    async fn relay(&self, method: &str, args: Vec<Value>) -> RpcResult {
+    async fn request(&self, method: &str, args: Vec<Value>) -> Result<Value, ClientError> {
         match self {
-            Self::Http(client) => relay(client, method, args).await,
-            Self::Ws(client) => relay(client, method, args).await,
+            Self::Http(client) => request(client, method, args).await,
+            Self::Ws(client) => request(client, method, args).await,
         }
     }
 }
@@ -216,17 +220,41 @@ impl<C: Chain> Rpc<C> {
     /// and is connected. As in sei-tendermint, a transaction for an owner not
     /// yet connected stays with this node, and the owner is dialled for the
     /// next.
-    fn owner(&self, sender: &[u8; 20]) -> Option<Arc<Owner>> {
+    fn owner(&self, sender: &[u8; 20]) -> Option<(String, Arc<Owner>)> {
         let url = self.chain().owner(sender)?;
         let mut owners = self.owners.lock().unwrap_or_else(PoisonError::into_inner);
         match owners.get(&url) {
-            Some(Slot::Ready(owner)) if owner.connected() => return Some(owner.clone()),
+            Some(Slot::Ready(owner)) if owner.connected() => return Some((url, owner.clone())),
             Some(Slot::Dialling) => return None,
             _ => {}
         }
         owners.insert(url.clone(), Slot::Dialling);
         tokio::spawn(dial(self.owners.clone(), url));
         None
+    }
+
+    /// Asks the owner of `sender`'s shard, if another node owns it and is
+    /// connected. `None` means this node answers: there is no such owner, or
+    /// it failed to answer, and is then dropped to be dialled again.
+    async fn ask_owner(
+        &self,
+        sender: &[u8; 20],
+        method: &str,
+        args: Vec<Value>,
+    ) -> Option<RpcResult> {
+        let (url, owner) = self.owner(sender)?;
+        match owner.request(method, args).await {
+            Ok(value) => Some(Ok(value)),
+            Err(ClientError::Call(error)) => Some(Err(error)),
+            Err(e) => {
+                eprintln!("owner {url}: {e}");
+                let mut owners = self.owners.lock().unwrap_or_else(PoisonError::into_inner);
+                if matches!(owners.get(&url), Some(Slot::Ready(o)) if Arc::ptr_eq(o, &owner)) {
+                    owners.remove(&url);
+                }
+                None
+            }
+        }
     }
 
     /// Announces the head block to `newHeads` subscribers.
@@ -282,14 +310,22 @@ async fn dial(owners: Arc<Mutex<HashMap<String, Slot>>>, url: String) {
 /// Asks the node transactions are forwarded to, which holds them until they
 /// are in a block, and passes back its answer.
 async fn relay(client: &impl ClientT, method: &str, args: Vec<Value>) -> RpcResult {
-    let mut params = ArrayParams::new();
-    for arg in args {
-        params.insert(arg).map_err(|e| failed(e.to_string()))?;
-    }
-    client.request(method, params).await.map_err(|e| match e {
+    request(client, method, args).await.map_err(|e| match e {
         ClientError::Call(error) => error,
         other => failed(format!("forwarding: {other}")),
     })
+}
+
+async fn request(
+    client: &impl ClientT,
+    method: &str,
+    args: Vec<Value>,
+) -> Result<Value, ClientError> {
+    let mut params = ArrayParams::new();
+    for arg in args {
+        params.insert(arg)?;
+    }
+    client.request(method, params).await
 }
 
 /// Runs `tx` on the head state as if in the next block, without keeping its
@@ -538,10 +574,15 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
                 Some(client) if pending => relay(client, "eth_getTransactionCount", args).await,
                 None if pending => {
                     let sender = address(arg(&args, 0)?)?;
-                    match rpc.owner(&sender) {
-                        Some(owner) => owner.relay("eth_getTransactionCount", args).await,
-                        None => read(rpc, move |chain| transaction_count(chain, &args)).await,
-                    }
+                    let asked = rpc.ask_owner(&sender, "eth_getTransactionCount", args.clone());
+                    let owner = asked.await.transpose()?;
+                    let local = read(rpc, move |chain| transaction_count(chain, &args)).await?;
+                    // This node may hold transactions sent while the owner
+                    // was out of reach.
+                    Ok(match owner {
+                        Some(owner) if count(&owner)? > count(&local)? => owner,
+                        _ => local,
+                    })
                 }
                 _ => read(rpc, move |chain| transaction_count(chain, &args)).await,
             }
@@ -573,10 +614,10 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
                     }
                     // A transaction without a sender is the chain's to refuse.
                     if let Ok(tx) = decode(&raw) {
-                        if let Some(owner) = rpc.owner(&tx.sender) {
-                            return owner
-                                .relay("eth_sendRawTransaction", vec![data(&raw)])
-                                .await;
+                        let asked =
+                            rpc.ask_owner(&tx.sender, "eth_sendRawTransaction", vec![data(&raw)]);
+                        if let Some(answer) = asked.await {
+                            return answer;
                         }
                     }
                     rpc.chain_mut()
@@ -679,6 +720,13 @@ fn reverted(result: &ExecutionResult) -> ErrorObjectOwned {
             Some(data(result.output().map_or(&[][..], |out| out))),
         ),
     }
+}
+
+/// A transaction count as `eth_getTransactionCount` answers it.
+fn count(value: &Value) -> Result<u64, ErrorObjectOwned> {
+    let hex = value.as_str().and_then(|s| s.strip_prefix("0x"));
+    hex.and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .ok_or_else(|| failed(format!("bad transaction count {value}")))
 }
 
 fn quantity(value: impl std::fmt::LowerHex) -> Value {

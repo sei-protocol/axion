@@ -372,7 +372,7 @@ async fn routes_transactions_to_their_owner() {
             .build(format!("http://{addr}"))
             .expect("client")
     };
-    for scheme in ["ws", "http", "unreachable"] {
+    for scheme in ["ws", "http", "ws-unreachable", "http-unreachable"] {
         let dir = |name: &str| {
             std::env::temp_dir().join(format!("seth-route-{scheme}-{name}-{}", std::process::id()))
         };
@@ -388,7 +388,8 @@ async fn routes_transactions_to_their_owner() {
             .expect("serve");
         let (gas_limit, url) = match scheme {
             // The owner cannot be reached, so the transactions stay here.
-            "unreachable" => (30_000_000, "ws://127.0.0.1:1".to_owned()),
+            "ws-unreachable" => (30_000_000, "ws://127.0.0.1:1".to_owned()),
+            "http-unreachable" => (30_000_000, "http://127.0.0.1:1".to_owned()),
             // Below the transactions' gas, so this node's mempool refuses them.
             _ => (50_000, format!("{scheme}://{owner}")),
         };
@@ -417,16 +418,19 @@ async fn routes_transactions_to_their_owner() {
         }
         let hash = keccak256(hex::decode(&pay(0)[2..]).expect("hex"));
         assert_eq!(sent.expect(scheme), json!(hash.to_string()), "{scheme}");
+        // Once the dial has had time to finish, the next goes the same way.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(send(pay(1)).await.is_ok(), "{scheme}");
         assert!(send("0x02".into()).await.is_err(), "{scheme}");
-        let held = if scheme == "unreachable" {
+        let held = if scheme.ends_with("unreachable") {
             "0x0"
         } else {
-            "0x1"
+            "0x2"
         };
         assert_eq!(pending_nonce(&owner, alice_hex.clone()).await, json!(held));
         assert_eq!(
             pending_nonce(&routed, alice_hex.clone()).await,
-            json!("0x1")
+            json!("0x2")
         );
         let latest = rpc_params![alice_hex.clone(), "latest"];
         let count = routed.request::<Value, _>("eth_getTransactionCount", latest);

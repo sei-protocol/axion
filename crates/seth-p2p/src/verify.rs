@@ -5,9 +5,9 @@
 use std::fmt;
 
 use crate::autobahn::{
-    hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitVote, FullCommitQc,
-    FullTimeoutVote, Hash, LaneQc, LaneRange, MsgKind, Payload, PrepareQc, PrepareVote, PublicKey,
-    RoadBlockHeader, Signature, SignedTimeoutVote, TimeoutQc, Timestamp,
+    hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitVote, FullCommitQc, FullProposal,
+    FullTimeoutVote, Hash, LaneQc, LaneRange, MsgKind, Payload, PrepareQc, PrepareVote, Proposal,
+    PublicKey, RoadBlockHeader, Signature, SignedTimeoutVote, TimeoutQc, Timestamp,
 };
 use crate::ed25519;
 
@@ -500,6 +500,139 @@ pub fn verify_timeout_qc(q: &TimeoutQc, ep: &Epoch, index: u64) -> Result<View> 
     }
     latest_prepare_qc(&q.latest_prepare_qc, latest, view, ep)?;
     Ok(view)
+}
+
+fn nanos(t: &Timestamp) -> i128 {
+    i128::from(t.seconds.unwrap()) * i128::from(NANOS) + i128::from(t.nanos.unwrap())
+}
+
+/// The lane range a road header holds for `lane`, empty from 0 if it has none.
+fn range_of(h: Option<&RoadBlockHeader>, lane: ([u8; 32], u64)) -> Result<(u64, u64, Hash)> {
+    for r in h.into_iter().flat_map(|h| &h.lane_ranges) {
+        if self::lane(r)? == lane {
+            return Ok((
+                r.first.unwrap(),
+                r.next.unwrap(),
+                bytes(&r.last_hash, "last_hash")?,
+            ));
+        }
+    }
+    Ok((0, 0, Hash::default()))
+}
+
+/// What a proposal for the current view must agree with.
+pub struct ViewSpec<'a> {
+    pub epoch: &'a Epoch,
+    /// The header of the last CommitQC, if any.
+    pub committed: Option<&'a RoadBlockHeader>,
+    /// The timestamp the first road may carry.
+    pub genesis: &'a Timestamp,
+    pub view: View,
+    /// The view of the TimeoutQC that started this view, if one did.
+    pub timeout: Option<View>,
+    pub view_timeout: std::time::Duration,
+}
+
+/// Verifies the leader's proposal for `vs.view` and returns the proposal to
+/// prepare-vote for.
+pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal> {
+    let (ep, c) = (vs.epoch, &vs.epoch.committee);
+    let signed = req(p.proposal.as_ref(), "proposal")?;
+    let msg = req(signed.msg.as_ref(), "msg")?;
+    let proposal = Proposal {
+        header: Some(road_header(req(msg.header.as_ref(), "header")?)?),
+        view_number: Some(req(msg.view_number, "view_number")?),
+    };
+    let header = proposal.header.as_ref().unwrap();
+    let view = View {
+        epoch: header.epoch_index.unwrap(),
+        index: header.index.unwrap(),
+        number: proposal.view_number.unwrap(),
+    };
+    if view != vs.view {
+        bail!("proposal for view {view:?}, want {:?}", vs.view);
+    }
+    let earliest = match vs.committed {
+        Some(h) => nanos(h.timestamp.as_ref().unwrap()) + 1_000,
+        None => nanos(&timestamp(&Some(vs.genesis.clone()))?),
+    };
+    let latest = earliest + vs.view_timeout.as_nanos() as i128 * (i128::from(view.number) + 1);
+    if !(earliest..=latest).contains(&nanos(header.timestamp.as_ref().unwrap())) {
+        bail!("proposal timestamp outside the view's range");
+    }
+    let sig = req(signed.sig.as_ref(), "sig")?;
+    let signer = key(&sig.key)?;
+    if signer != c.leader(view.index, view.number) {
+        bail!("proposal not from the view's leader");
+    }
+    if !ed25519::verify(
+        &signer,
+        Some(TAG),
+        &msg_hash(MsgKind::Proposal, &proposal),
+        &bytes(&sig.sig, "sig")?,
+    ) {
+        bail!("bad proposal signature");
+    }
+    let timeout = match &p.timeout_qc {
+        Some(q) => Some((q, verify_timeout_qc(q, ep, view.index)?)),
+        None => None,
+    };
+    if timeout.map(|t| t.1) != vs.timeout {
+        bail!("proposal with an inconsistent TimeoutQC");
+    }
+    if let Some(pqc) = timeout.and_then(|t| t.0.latest_prepare_qc.as_ref()) {
+        let vote = req(pqc.vote.as_ref(), "vote")?;
+        let want = Proposal {
+            header: Some(road_header(req(vote.header.as_ref(), "header")?)?),
+            view_number: Some(view.number),
+        };
+        if !p.lane_qcs.is_empty() || proposal != want {
+            bail!("proposal is not the reproposal its TimeoutQC requires");
+        }
+        return Ok(proposal);
+    }
+    ep.check(view.epoch, view.index)?;
+    for r in &header.lane_ranges {
+        let (k, joined) = lane(r)?;
+        if c.member(&k).is_none_or(|m| m.joined != joined) {
+            bail!("lane range for a lane outside the committee");
+        }
+    }
+    for m in c.members() {
+        let lane = (m.key, m.joined);
+        let (first, next, last) = range_of(Some(header), lane)?;
+        let (_, prev_next, prev_last) = range_of(vs.committed, lane)?;
+        if first != prev_next {
+            bail!("lane range starts at {first}, want {prev_next}");
+        }
+        if next - first > MAX_LANE_RANGE {
+            bail!("lane range of {} blocks", next - first);
+        }
+        if first == next {
+            if last != prev_last {
+                bail!("empty lane range with another last hash");
+            }
+            continue;
+        }
+        let qc = p
+            .lane_qcs
+            .iter()
+            .find(|q| {
+                q.vote
+                    .as_ref()
+                    .and_then(|h| h.lane_id.as_ref())
+                    .is_some_and(|l| {
+                        l.validator.as_ref().and_then(|k| k.ed25519.as_deref()) == Some(&m.key[..])
+                    })
+            })
+            .ok_or(Error("missing lane QC".into()))?;
+        if qc.vote.as_ref().unwrap().block_number != Some(next - 1)
+            || verify_lane_qc(qc, c)? != last
+        {
+            bail!("lane QC for another block than the range ends at");
+        }
+    }
+    Ok(proposal)
 }
 
 #[cfg(test)]

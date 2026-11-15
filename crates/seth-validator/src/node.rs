@@ -24,7 +24,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::app::{self, AppVotes};
 use crate::blocks::Blocks;
-use crate::consensus::{Consensus, Out, Step};
+use crate::consensus::{Consensus, Out, Step, MAX_LANE_RANGE};
 use crate::lanes::{Lanes, Pushed, BLOCKS_PER_LANE};
 use crate::mempool::{Limits, Mempool, Tx};
 use crate::persisted::Persisted;
@@ -57,8 +57,8 @@ type LaneVotes = BTreeMap<u64, (HashSet<[u8; 32]>, HashMap<Hash, (u64, Vec<Signa
 #[derive(Default)]
 struct Tally {
     lanes: HashMap<[u8; 32], (u64, LaneVotes)>,
-    /// The highest LaneQC formed on each lane.
-    qcs: HashMap<[u8; 32], LaneQc>,
+    /// The LaneQCs formed on each lane, by block number.
+    qcs: HashMap<[u8; 32], BTreeMap<u64, LaneQc>>,
 }
 
 impl Tally {
@@ -86,30 +86,33 @@ impl Tally {
         let (w, sigs) = by_hash.entry(hash).or_default();
         *w += weight;
         sigs.push(sig.clone());
-        let higher = self
-            .qcs
-            .get(&lane)
-            .and_then(|q| q.vote.as_ref()?.block_number)
-            .is_none_or(|m| n > m);
-        if *w >= need && higher {
-            let qc = LaneQc {
+        if *w >= need {
+            let qcs = self.qcs.entry(lane).or_default();
+            qcs.entry(n).or_insert_with(|| LaneQc {
                 vote: Some(header.clone()),
                 sigs: sigs.clone(),
-            };
-            self.qcs.insert(lane, qc);
+            });
         }
+    }
+
+    /// The highest LaneQC on each lane that a proposal may extend it to.
+    fn usable(&self) -> HashMap<[u8; 32], LaneQc> {
+        let mut out = HashMap::new();
+        for (lane, qcs) in &self.qcs {
+            let first = self.lanes.get(lane).map_or(0, |(f, _)| *f);
+            if let Some((_, qc)) = qcs.range(..first + MAX_LANE_RANGE).next_back() {
+                out.insert(*lane, qc.clone());
+            }
+        }
+        out
     }
 
     fn prune(&mut self, lane: [u8; 32], first: u64) {
         let (f, votes) = self.lanes.entry(lane).or_default();
         *f = first.max(*f);
         votes.retain(|n, _| *n >= first);
-        let stale = self
-            .qcs
-            .get(&lane)
-            .and_then(|q| q.vote.as_ref()?.block_number);
-        if stale.is_some_and(|n| n < first) {
-            self.qcs.remove(&lane);
+        if let Some(qcs) = self.qcs.get_mut(&lane) {
+            qcs.retain(|n, _| *n >= first);
         }
     }
 }
@@ -294,13 +297,15 @@ impl Node {
         let _ = self.app_votes.send(v);
     }
 
-    /// Persists what `step` changed, then sends its messages.
+    /// Persists what `step` changed, then sends its messages. A CommitQC is
+    /// synced before the record for the road after it, which a restart keeps
+    /// only once that CommitQC is on disk.
     fn handle(&self, st: &mut State, step: Step) -> Result<()> {
-        if let Some(inner) = &step.persist {
-            st.persisted.store(inner)?;
-        }
         if let Some(qc) = step.committed {
             self.committed(st, qc)?;
+        }
+        if let Some(inner) = &step.persist {
+            st.persisted.store(inner)?;
         }
         for o in step.send {
             let t = match o {
@@ -402,7 +407,7 @@ impl Node {
                 let block = st.lanes.produce(payload).map_err(other)?;
                 self.hold(st, &block)?;
             }
-            let qcs = st.tally.qcs.clone();
+            let qcs = st.tally.usable();
             if let Some(p) = st
                 .consensus
                 .propose(SystemTime::now(), &qcs)
@@ -513,28 +518,40 @@ impl Node {
         }
     }
 
+    /// Takes `peer`'s lane blocks. The peer ends the stream at a block it no
+    /// longer holds, so it is reopened once a commit moves the lane past it.
     async fn take_blocks(&self, mux: &Mux, lane: LaneId, peer: [u8; 32]) -> Result<()> {
-        let first = self.lock().lanes.next(&peer).unwrap_or_default();
-        let s = giga::stream_lane_proposals(mux, lane, first).await?;
         loop {
-            let Some(block) = s.recv_msg::<LaneProposal>().await?.lane_proposal else {
-                continue;
-            };
+            let first = self.lock().lanes.next(&peer).unwrap_or_default();
+            let s = giga::stream_lane_proposals(mux, lane.clone(), first).await?;
+            while let Ok(m) = s.recv_msg::<LaneProposal>().await {
+                if let Some(block) = m.lane_proposal {
+                    self.take_block(block).await?;
+                }
+            }
             loop {
                 let mut changed = self.changed.subscribe();
-                {
-                    let mut st = self.lock();
-                    match st.lanes.push(block.clone()).map_err(other)? {
-                        Pushed::Added => {
-                            self.hold(&mut st, &block)?;
-                            break;
-                        }
-                        Pushed::Dropped => break,
-                        Pushed::Later => {}
-                    }
+                if self.lock().lanes.next(&peer).unwrap_or_default() > first {
+                    break;
                 }
                 changed.changed().await.map_err(other)?;
             }
+        }
+    }
+
+    /// Holds a peer's lane block once the blocks before it are held.
+    async fn take_block(&self, block: SignedBlock) -> Result<()> {
+        loop {
+            let mut changed = self.changed.subscribe();
+            {
+                let mut st = self.lock();
+                match st.lanes.push(block.clone()).map_err(other)? {
+                    Pushed::Added => return self.hold(&mut st, &block),
+                    Pushed::Dropped => return Ok(()),
+                    Pushed::Later => {}
+                }
+            }
+            changed.changed().await.map_err(other)?;
         }
     }
 }
@@ -630,97 +647,200 @@ mod tests {
     use seth_p2p::giga::{client_config, server_config};
     use seth_p2p::secret::SecretConnection;
     use seth_p2p::verify::{Committee, Member};
+    use tokio::task::JoinHandle;
 
-    async fn link(a: Arc<Node>, b: Arc<Node>) {
+    /// Connects `a` to `b`, returning the tasks that serve the connection.
+    async fn link(a: Arc<Node>, b: Arc<Node>) -> Vec<JoinHandle<()>> {
         let (x, y) = tokio::io::duplex(1 << 20);
         let (x, y) = tokio::join!(SecretConnection::new(x), SecretConnection::new(y));
         let (x, y) = (x.unwrap(), y.unwrap());
         let (client, server) = (Mux::new(client_config()), Mux::new(server_config()));
-        let c = client.clone();
-        tokio::spawn(async move { c.run(x.reader, x.writer).await });
-        let s = server.clone();
-        tokio::spawn(async move { s.run(y.reader, y.writer).await });
+        let (c, s) = (client.clone(), server.clone());
         let (ka, kb) = (a.key, b.key);
-        tokio::spawn(async move { serve(&server, ka, b).await });
-        tokio::spawn(async move { a.run_peer(client, kb).await });
+        vec![
+            tokio::spawn(async move { drop(c.run(x.reader, x.writer).await) }),
+            tokio::spawn(async move { drop(s.run(y.reader, y.writer).await) }),
+            tokio::spawn(async move { drop(serve(&server, ka, b).await) }),
+            tokio::spawn(async move { drop(a.run_peer(client, kb).await) }),
+        ]
+    }
+
+    /// Links `node` both ways with each of `others` and runs it.
+    async fn join(node: &Arc<Node>, others: &[Arc<Node>]) -> Vec<JoinHandle<()>> {
+        let mut tasks = Vec::new();
+        for o in others.iter().filter(|o| o.key != node.key) {
+            tasks.extend(link(node.clone(), o.clone()).await);
+            tasks.extend(link(o.clone(), node.clone()).await);
+        }
+        let n = node.clone();
+        tasks.push(tokio::spawn(async move { drop(n.run().await) }));
+        tasks
+    }
+
+    struct Net {
+        epoch: Epoch,
+        genesis: Timestamp,
+        seeds: Vec<[u8; 32]>,
+        dirs: Vec<tempfile::TempDir>,
+    }
+
+    impl Net {
+        fn new() -> Self {
+            let seeds: Vec<[u8; 32]> = (1..=4).map(|i| [i; 32]).collect();
+            let members = seeds
+                .iter()
+                .map(|s| Member {
+                    key: ed25519::public(s),
+                    joined: 0,
+                    weight: 1,
+                })
+                .collect();
+            let now = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            Self {
+                epoch: Epoch {
+                    index: 0,
+                    first_road: 0,
+                    next_road: 1 << 20,
+                    committee: Committee::new(members).unwrap(),
+                },
+                genesis: Timestamp {
+                    seconds: Some(now.as_secs() as i64),
+                    nanos: Some(0),
+                },
+                dirs: seeds.iter().map(|_| tempfile::tempdir().unwrap()).collect(),
+                seeds,
+            }
+        }
+
+        /// Opens member `i` from its directory.
+        fn open(&self, i: usize) -> Arc<Node> {
+            Node::open(Config {
+                seed: self.seeds[i],
+                dir: self.dirs[i].path().to_owned(),
+                epoch: self.epoch.clone(),
+                genesis: self.genesis.clone(),
+                view_timeout: Duration::from_secs(1),
+                limits: Limits {
+                    txs: 100,
+                    gas_wanted: u64::MAX,
+                    gas_estimated: u64::MAX,
+                },
+                mempool: 1000,
+                tick: Duration::from_millis(20),
+            })
+            .unwrap()
+        }
+    }
+
+    /// Waits for `n` to finalise `road` or a later one.
+    async fn reach(n: &Node, road: u64) -> CommitQc {
+        tokio::time::timeout(Duration::from_secs(60), n.commit_qc(road))
+            .await
+            .unwrap_or_else(|_| panic!("road {road} is finalised"))
+            .unwrap()
+    }
+
+    /// Where `qc` leaves `lane`: the next block number a road may take.
+    fn lane_next(qc: &CommitQc, lane: [u8; 32]) -> u64 {
+        let header = qc.vote.as_ref().and_then(|v| v.header.as_ref());
+        lane_range(header, (lane, 0)).unwrap().1
+    }
+
+    /// Keeps `node`'s mempool fed with distinct transactions.
+    fn feed(node: Arc<Node>) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            for i in 0u64..=u64::MAX {
+                let _ = node.submit(Tx {
+                    raw: i.to_be_bytes().to_vec(),
+                    gas_wanted: 21_000,
+                    gas_estimated: 21_000,
+                });
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    }
+
+    /// Opens and runs members `ids`, each linked with the ones before it.
+    async fn start(
+        net: &Net,
+        ids: std::ops::Range<usize>,
+    ) -> Vec<(Arc<Node>, Vec<JoinHandle<()>>)> {
+        let mut up: Vec<(Arc<Node>, Vec<JoinHandle<()>>)> = Vec::new();
+        for i in ids {
+            let n = net.open(i);
+            let others: Vec<_> = up.iter().map(|(o, _)| o.clone()).collect();
+            let tasks = join(&n, &others).await;
+            up.push((n, tasks));
+        }
+        up
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn four_members_finalise_a_lane_block() {
-        let seeds: Vec<[u8; 32]> = (1..=4).map(|i| [i; 32]).collect();
-        let members = seeds
-            .iter()
-            .map(|s| Member {
-                key: ed25519::public(s),
-                joined: 0,
-                weight: 1,
-            })
-            .collect();
-        let epoch = Epoch {
-            index: 0,
-            first_road: 0,
-            next_road: 1 << 20,
-            committee: Committee::new(members).unwrap(),
-        };
-        let now = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap();
-        let genesis = Timestamp {
-            seconds: Some(now.as_secs() as i64),
-            nanos: Some(0),
-        };
-        let dirs: Vec<_> = seeds.iter().map(|_| tempfile::tempdir().unwrap()).collect();
-        let nodes: Vec<_> = seeds
-            .iter()
-            .zip(&dirs)
-            .map(|(seed, dir)| {
-                Node::open(Config {
-                    seed: *seed,
-                    dir: dir.path().to_owned(),
-                    epoch: epoch.clone(),
-                    genesis: genesis.clone(),
-                    view_timeout: Duration::from_millis(500),
-                    limits: Limits {
-                        txs: 100,
-                        gas_wanted: u64::MAX,
-                        gas_estimated: u64::MAX,
-                    },
-                    mempool: 100,
-                    tick: Duration::from_millis(20),
-                })
-                .unwrap()
-            })
-            .collect();
-        for a in &nodes {
-            for b in &nodes {
-                if a.key != b.key {
-                    link(a.clone(), b.clone()).await;
-                }
-            }
-            tokio::spawn(a.clone().run());
-        }
+        let net = Net::new();
+        let up = start(&net, 0..4).await;
         let tx = Tx {
             raw: vec![7],
             gas_wanted: 21_000,
             gas_estimated: 21_000,
         };
-        assert!(nodes[0].submit(tx).is_ok());
-        let lane = nodes[0].key;
-        for n in &nodes {
+        assert!(up[0].0.submit(tx).is_ok());
+        let lane = up[0].0.key;
+        for (n, _) in &up {
             let mut next = 0;
-            let found = tokio::time::timeout(Duration::from_secs(20), async {
-                loop {
-                    let qc = n.commit_qc(next).await.unwrap();
-                    next = road_of(&qc).unwrap() + 1;
-                    let header = qc.vote.as_ref().and_then(|v| v.header.as_ref());
-                    if lane_range(header, (lane, 0)).unwrap().1 > 0 {
-                        return next;
-                    }
+            loop {
+                let qc = reach(n, next).await;
+                next = road_of(&qc).unwrap() + 1;
+                if lane_next(&qc, lane) > 0 {
+                    break;
                 }
-            })
-            .await
-            .expect("the lane block is finalised");
-            assert!(found > 0);
+            }
         }
+    }
+
+    /// Three busy members finalise while the fourth is away, so its views time
+    /// out and their lanes run past what one road may take. The fourth then
+    /// joins, after the others have pruned the lane blocks it would ask for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_late_member_catches_up_with_a_busy_lane() {
+        let net = Net::new();
+        let up = start(&net, 0..3).await;
+        let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+        let busy = up[0].0.clone();
+        let past = async {
+            let mut qc = reach(&busy, 0).await;
+            while lane_next(&qc, busy.key) <= 3 * MAX_LANE_RANGE {
+                qc = reach(&busy, road_of(&qc).unwrap() + 1).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), past)
+            .await
+            .expect("the busy lane runs past what one road may take");
+        let late = net.open(3);
+        let others: Vec<_> = up.iter().map(|(n, _)| n.clone()).collect();
+        let _tasks = join(&late, &others).await;
+        reach(&late, busy.index() + 3).await;
+    }
+
+    /// A member that stops mid-run and reopens from its records rejoins.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restarted_member_rejoins() {
+        let net = Net::new();
+        let mut up = start(&net, 0..4).await;
+        let _feed = feed(up[0].0.clone());
+        reach(&up[3].0, 5).await;
+        // The last member's tasks are all that hold it.
+        let (gone, tasks) = up.pop().unwrap();
+        for t in tasks {
+            t.abort();
+            let _ = t.await;
+        }
+        drop(gone);
+        let back = net.open(3);
+        let others: Vec<_> = up.iter().map(|(n, _)| n.clone()).collect();
+        let _tasks = join(&back, &others).await;
+        reach(&back, up[0].0.index() + 3).await;
     }
 }

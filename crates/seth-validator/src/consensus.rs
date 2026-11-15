@@ -17,6 +17,8 @@ use seth_p2p::verify::{
     Result, View, ViewSpec,
 };
 
+use seth_p2p::{ed25519, verify::TAG};
+
 use crate::persisted::Inner;
 use crate::signature;
 
@@ -150,7 +152,7 @@ impl Consensus {
     ) -> Result<Self> {
         let mut c = Self {
             seed,
-            key: seth_p2p::ed25519::public(&seed),
+            key: ed25519::public(&seed),
             epoch,
             genesis,
             view_timeout,
@@ -306,6 +308,24 @@ impl Consensus {
         Ok(step)
     }
 
+    /// Whether `p` carries a valid signature by the leader of `view`.
+    fn signed_by_leader(&self, p: &FullProposal, view: View) -> bool {
+        let Some((msg, sig)) = p
+            .proposal
+            .as_ref()
+            .and_then(|s| Some((s.msg.as_ref()?, s.sig.as_ref()?)))
+        else {
+            return false;
+        };
+        let key = sig.key.as_ref().and_then(|k| k.ed25519.as_deref());
+        let leader = self.epoch.committee.leader(view.index, view.number);
+        let sig: Option<[u8; 64]> = sig.sig.as_deref().and_then(|s| s.try_into().ok());
+        key == Some(&leader[..])
+            && sig.is_some_and(|s| {
+                ed25519::verify(&leader, Some(TAG), &msg_hash(MsgKind::Proposal, msg), &s)
+            })
+    }
+
     /// Prepare-votes for the leader's proposal of the current view, holding a
     /// proposal for a later view until this validator reaches it.
     pub fn on_proposal(&mut self, p: FullProposal) -> Result<Step> {
@@ -328,7 +348,9 @@ impl Consensus {
             return Ok(Step::default());
         }
         if view != self.view() {
-            self.proposals.insert(view, p);
+            if self.signed_by_leader(&p, view) {
+                self.proposals.insert(view, p);
+            }
             return Ok(Step::default());
         }
         let proposal = verify_full_proposal(&p, &self.spec())?;
@@ -569,7 +591,6 @@ mod tests {
     use std::collections::VecDeque;
 
     use seth_p2p::autobahn::Payload;
-    use seth_p2p::ed25519;
     use seth_p2p::verify::{Committee, Member};
 
     use super::*;

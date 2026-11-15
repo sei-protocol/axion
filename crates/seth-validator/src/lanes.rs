@@ -214,7 +214,7 @@ impl Lanes {
         let Some(lane) = self.lanes.get_mut(validator) else {
             return;
         };
-        if first <= lane.first {
+        if first < lane.first {
             return;
         }
         let drop = (first - lane.first).min(lane.blocks.len() as u64);
@@ -326,5 +326,16 @@ mod tests {
         let header = next.msg.unwrap().header.unwrap();
         assert_eq!(header.block_number, Some(5 + BLOCKS_PER_LANE));
         assert_eq!(header.parent_hash, Some(tip.to_vec()));
+    }
+
+    #[test]
+    fn a_lane_opened_past_a_commit_chains_to_its_certified_parent() {
+        let seed = [1; 32];
+        let mut lanes = Lanes::new(seed, [(id(&seed), 5)]).unwrap();
+        lanes.prune(&ed25519::public(&seed), 5, [7; 32]);
+        let b = lanes.produce(payload(1)).unwrap();
+        let header = b.msg.unwrap().header.unwrap();
+        assert_eq!(header.block_number, Some(5));
+        assert_eq!(header.parent_hash, Some(vec![7; 32]));
     }
 }

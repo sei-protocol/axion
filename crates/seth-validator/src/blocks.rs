@@ -62,8 +62,15 @@ impl Blocks {
     /// once [`Blocks::sync`] returns.
     pub fn append(&mut self, key: &[u8; 32], number: u64, block: &SignedBlock) -> Result<()> {
         let log = self.log(key)?;
-        if log.next().is_some_and(|n| n != number) {
-            log.clear()?;
+        match log.next() {
+            Some(n) if number < n => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("block {number} is below the lane's next block {n}"),
+                ))
+            }
+            Some(n) if number > n => log.clear()?,
+            _ => {}
         }
         log.append(number, &block.encode_to_vec())
     }
@@ -137,6 +144,7 @@ mod tests {
 
         store.prune(&key, 7).unwrap();
         store.append(&key, 7, &produced[0]).unwrap();
+        assert!(store.append(&key, 7, &produced[1]).is_err());
         store.sync(&key).unwrap();
         drop(store);
         let (_, held) = Blocks::open(dir.path(), &[key]).unwrap();

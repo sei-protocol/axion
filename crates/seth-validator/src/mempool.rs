@@ -78,8 +78,13 @@ impl Mempool {
         let (mut bytes, mut wanted, mut estimated) = (0, 0u64, 0u64);
         for (i, tx) in self.queue.iter().enumerate() {
             bytes += tx.raw.len();
-            wanted = wanted.saturating_add(tx.gas_wanted);
-            estimated = estimated.saturating_add(tx.gas_estimated);
+            let (Some(w), Some(e)) = (
+                wanted.checked_add(tx.gas_wanted),
+                estimated.checked_add(tx.gas_estimated),
+            ) else {
+                return i;
+            };
+            (wanted, estimated) = (w, e);
             if !self.limits.fits(i + 1, bytes, wanted, estimated) {
                 return i;
             }
@@ -140,5 +145,23 @@ mod tests {
         assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs.len(), 1);
         assert!(pool.is_empty() && !pool.is_full());
         assert!(pool.seal(SystemTime::UNIX_EPOCH).txs.is_empty());
+    }
+
+    #[test]
+    fn gas_that_would_overflow_ends_the_block() {
+        let limits = Limits {
+            txs: 3,
+            gas_wanted: u64::MAX,
+            gas_estimated: u64::MAX,
+        };
+        let mut pool = Mempool::new(limits, 5);
+        assert!(pool.insert(tx(1, u64::MAX)).is_ok());
+        assert!(pool.insert(tx(1, 1)).is_ok());
+        assert!(pool.is_full());
+        assert_eq!(
+            pool.seal(SystemTime::UNIX_EPOCH).total_gas_wanted,
+            Some(u64::MAX)
+        );
+        assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).total_gas_wanted, Some(1));
     }
 }

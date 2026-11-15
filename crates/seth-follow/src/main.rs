@@ -264,6 +264,17 @@ impl Chain {
         }
     }
 
+    /// How many executed roads no AppQC has confirmed yet.
+    fn unchecked(&self) -> u64 {
+        self.next - self.checked - 1
+    }
+
+    /// Whether to wait for an AppQC before executing more roads: half of
+    /// [`KEEP`] roads are unchecked and none queued will check once they run.
+    fn awaits_app_qc(&self) -> bool {
+        self.unchecked() >= KEEP / 2 && self.signed.range(self.next..).next().is_none()
+    }
+
     /// Checks the queued AppQCs whose roads have executed.
     fn settle(&mut self) -> std::result::Result<(), Halt> {
         while let Some((road, signed)) = self.signed.pop_first() {
@@ -713,6 +724,22 @@ async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> 
     Ok((mux, run))
 }
 
+/// Waits for the next AppQC and checks it, so execution stays within
+/// [`KEEP`] roads of the last checked one.
+async fn await_app_qc(
+    rpc: &Rpc<Chain>,
+    rx: &mut mpsc::Receiver<Result<(u64, Hash)>>,
+) -> std::result::Result<(), Halt> {
+    let checked = rpc.chain().checked;
+    let qc = tokio::time::timeout(STALL, rx.recv())
+        .await
+        .map_err(|_| invalid(format!("no AppQC since road {checked}")))?;
+    let (road, hash) = qc.ok_or_else(|| invalid("AppQC stream ended"))??;
+    let mut chain = rpc.chain_mut();
+    chain.receive(road, hash)?;
+    chain.settle()
+}
+
 /// Follows one peer, fetching lane blocks it lacks from the other `peers`,
 /// until it fails or the chain diverges. The chain is locked only while a
 /// road executes, so the RPC reads it between roads.
@@ -728,7 +755,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
     }
     let (others, other_runs): (Vec<_>, Vec<_>) =
         dials.join_all().await.into_iter().flatten().unzip();
-    let (tx, mut rx) = mpsc::channel::<Result<(u64, Hash)>>(1);
+    let (tx, mut rx) = mpsc::channel::<Result<(u64, Hash)>>(QUEUED_APP_QCS);
     let (epochs, from, next) = {
         let chain = rpc.chain();
         (chain.epochs.clone(), chain.checked + 1, chain.next)
@@ -766,6 +793,18 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
         let mut follower = follower.with_others(others);
         let (mut logged, mut logged_road) = (Instant::now(), next);
         loop {
+            let awaits = {
+                let chain = rpc.chain();
+                if chain.unchecked() >= KEEP {
+                    let why = format!("no AppQC within {KEEP} roads of road {}", chain.checked);
+                    return Err(invalid(why).into());
+                }
+                chain.awaits_app_qc()
+            };
+            if awaits {
+                await_app_qc(rpc, &mut rx).await?;
+                continue;
+            }
             let road = tokio::time::timeout(STALL, follower.next())
                 .await
                 .map_err(|_| Error::new(ErrorKind::TimedOut, "no road for a minute"))??;
@@ -785,9 +824,6 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                             return Err(invalid("AppQC stream ended").into())
                         }
                     }
-                }
-                if chain.next - chain.checked > KEEP {
-                    return Err(invalid(format!("no AppQC since road {}", chain.checked)).into());
                 }
                 if logged.elapsed() >= LOG_INTERVAL {
                     let rate = (chain.next - logged_road) as f64 / logged.elapsed().as_secs_f64();
@@ -994,6 +1030,16 @@ mod tests {
         c.next = 11;
         c.settle().unwrap();
         assert_eq!((c.checked, c.signed.len()), (10, 0));
+    }
+
+    #[test]
+    fn awaits_an_app_qc_only_when_none_queued_will_check() {
+        let mut c = chain();
+        assert!(!c.awaits_app_qc());
+        c.next = c.checked + 1 + KEEP / 2;
+        assert!(c.awaits_app_qc());
+        c.receive(c.next + 10, [0; 32]).unwrap();
+        assert!(!c.awaits_app_qc());
     }
 
     #[test]

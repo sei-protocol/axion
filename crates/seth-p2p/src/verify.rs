@@ -586,8 +586,6 @@ pub struct ViewSpec<'a> {
     pub view_timeout: std::time::Duration,
 }
 
-/// Verifies the leader's proposal for `vs.view` and returns the proposal to
-/// prepare-vote for.
 impl ViewSpec<'_> {
     /// The timestamps, in nanoseconds since the Unix epoch, a proposal for the
     /// view may carry.
@@ -601,6 +599,8 @@ impl ViewSpec<'_> {
     }
 }
 
+/// Verifies the leader's proposal for `vs.view` and returns the proposal to
+/// prepare-vote for.
 pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal> {
     let (ep, c) = (vs.epoch, &vs.epoch.committee);
     let signed = req(p.proposal.as_ref(), "proposal")?;

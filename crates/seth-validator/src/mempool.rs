@@ -2,7 +2,7 @@
 //! block is available, so what a member admits and in what order is its own
 //! policy; its blocks need only stay within the limits every member enforces.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::SystemTime;
 
 use seth_p2p::autobahn::{Payload, Timestamp};
@@ -69,9 +69,9 @@ pub struct Mempool {
     capacity: usize,
     queue: VecDeque<Tx>,
     pending: HashMap<[u8; 20], Pending>,
-    /// The sender and nonce of each transaction in each sealed lane block not
-    /// yet finalised, oldest first.
-    sealed: VecDeque<Vec<([u8; 20], u64)>>,
+    /// The sender, nonce and pending record of each transaction in each
+    /// sealed lane block not yet finalised, oldest first.
+    sealed: VecDeque<Vec<([u8; 20], u64, u64)>>,
     /// Finalised transactions not yet executed, oldest first.
     finalised: VecDeque<Finalised>,
     ids: u64,
@@ -142,8 +142,9 @@ impl Mempool {
 
     /// Records that `road` finalised the oldest sealed lane block.
     pub fn finalise(&mut self, road: u64) {
-        for (sender, nonce) in self.sealed.pop_front().unwrap_or_default() {
-            let Some(p) = self.pending.get_mut(&sender).filter(|p| p.first == nonce) else {
+        for (sender, nonce, id) in self.sealed.pop_front().unwrap_or_default() {
+            let p = self.pending.get_mut(&sender);
+            let Some(p) = p.filter(|p| p.id == id && p.first == nonce) else {
                 continue;
             };
             p.first += 1;
@@ -163,6 +164,7 @@ impl Mempool {
     /// its executed nonce, and its queued transactions, which can no longer
     /// execute, are dropped.
     pub fn executed(&mut self, road: u64, nonce: impl Fn(&[u8; 20]) -> u64) {
+        let mut restarted = HashSet::new();
         while let Some(f) = self.finalised.front().filter(|f| f.road <= road) {
             let (sender, id, after) = (f.sender, f.id, f.after);
             self.finalised.pop_front();
@@ -171,10 +173,13 @@ impl Mempool {
             };
             if nonce(&sender) < after {
                 self.pending.remove(&sender);
-                self.queue.retain(|tx| tx.sender != sender);
+                restarted.insert(sender);
             } else if p.first == p.next && p.road <= road {
                 self.pending.remove(&sender);
             }
+        }
+        if !restarted.is_empty() {
+            self.queue.retain(|tx| !restarted.contains(&tx.sender));
         }
     }
 
@@ -205,8 +210,11 @@ impl Mempool {
     /// Takes the next block's worth of transactions, in arrival order.
     pub fn seal(&mut self, now: SystemTime) -> Payload {
         let txs: Vec<Tx> = self.queue.drain(..self.count()).collect();
-        self.sealed
-            .push_back(txs.iter().map(|t| (t.sender, t.nonce)).collect());
+        let ids = txs.iter().map(|t| {
+            let id = self.pending.get(&t.sender).map_or(u64::MAX, |p| p.id);
+            (t.sender, t.nonce, id)
+        });
+        self.sealed.push_back(ids.collect());
         let since = now
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default();
@@ -353,5 +361,32 @@ mod tests {
         // Road 6's record of nonce 1 belongs to the sender's earlier run.
         pool.executed(6, |_| 0);
         assert_eq!(pool.next_nonce(&sender, 0), 1);
+    }
+
+    #[test]
+    fn a_nonce_sealed_in_an_earlier_run_is_not_credited_to_a_later_one() {
+        let limits = Limits {
+            txs: 10,
+            gas_wanted: u64::MAX,
+            gas_estimated: u64::MAX,
+        };
+        let mut pool = Mempool::new(limits, 10);
+        let sender = [1; 20];
+        assert!(pool.insert(from(1, 0), 0).is_ok());
+        pool.seal(SystemTime::UNIX_EPOCH);
+        assert!(pool.insert(from(1, 1), 0).is_ok());
+        pool.seal(SystemTime::UNIX_EPOCH);
+        pool.finalise(5);
+        pool.executed(5, |_| 0);
+
+        // Another lane executed nonce 0, and the sender sends nonces 1 and 2
+        // again here.
+        assert!(pool.insert(from(1, 1), 1).is_ok());
+        assert!(pool.insert(from(1, 2), 1).is_ok());
+        // The earlier run's nonce 1 is finalised, and does not execute.
+        pool.finalise(6);
+        pool.executed(6, |_| 1);
+        assert_eq!(pool.next_nonce(&sender, 1), 3);
+        assert_eq!(pool.len(), 2);
     }
 }

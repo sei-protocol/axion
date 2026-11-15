@@ -90,7 +90,7 @@ pub trait Chain: Send + Sync + 'static {
     /// The block holding a transaction and its index in that block.
     fn transaction(&self, hash: &[u8; 32]) -> Option<(Cow<'_, Block>, usize)>;
     /// Takes a raw transaction for inclusion and returns its hash.
-    fn submit(&mut self, raw: Vec<u8>) -> Result<[u8; 32], String>;
+    fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String>;
 
     /// Why the chain refuses every transaction, if it does.
     fn refusal(&self) -> Option<&'static str> {
@@ -108,7 +108,7 @@ pub trait Chain: Send + Sync + 'static {
     }
 
     /// The raw bytes of a transaction not yet in a block.
-    fn pending_tx(&self, _hash: &[u8; 32]) -> Option<&[u8]> {
+    fn pending_tx(&self, _hash: &[u8; 32]) -> Option<Vec<u8>> {
         None
     }
 
@@ -479,13 +479,11 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
             match &rpc.forward {
                 Some(client) => forward(client, &raw).await,
                 None => {
-                    if let Some(refusal) = rpc.chain().refusal() {
-                        return Err(failed(refusal));
-                    }
-                    rpc.chain_mut()
-                        .submit(raw)
-                        .map(|hash| data(&hash))
-                        .map_err(failed)
+                    read(rpc, move |chain| match chain.refusal() {
+                        Some(refusal) => Err(failed(refusal)),
+                        None => chain.submit(raw).map(|hash| data(&hash)).map_err(failed),
+                    })
+                    .await
                 }
             }
         })
@@ -549,7 +547,7 @@ fn transaction_by_hash(node: &dyn Chain, args: &[Value]) -> RpcResult {
         return Ok(transaction_json(&block, index));
     }
     Ok(node.pending_tx(&hash).map_or(Value::Null, |raw| {
-        decode(raw).map_or(Value::Null, |tx| {
+        decode(&raw).map_or(Value::Null, |tx| {
             tx_json(&tx, quantity(tx.max_fee_per_gas()), None)
         })
     }))

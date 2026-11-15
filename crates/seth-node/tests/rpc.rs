@@ -441,3 +441,36 @@ async fn a_simulation_the_head_moved_under_reruns_holding_the_lock() {
         "waited at most {longest:?} for the lock during a {ran:?} simulation"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn takes_a_transaction_while_a_reader_holds_the_chain() {
+    let genesis = json!({"chain_id": CHAIN_ID, "gas_limit": 30_000_000, "alloc": []});
+    let data = std::env::temp_dir().join(format!("seth-node-shared-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    let local = "127.0.0.1:0".parse().expect("addr");
+    let (addr, _server) = serve(rpc.clone(), local).await.expect("serve");
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .expect("client");
+    let key = SigningKey::from_slice(&[7; 32]).expect("key");
+
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let reader = {
+        let rpc = rpc.clone();
+        std::thread::spawn(move || {
+            let _chain = rpc.chain();
+            held.send(()).expect("held");
+            let _ = released.recv();
+        })
+    };
+    holding.recv().expect("holding");
+    let raw = signed(&key, 0, [1; 20], 1);
+    let sent = client.request::<Value, _>("eth_sendRawTransaction", rpc_params![raw]);
+    let sent = tokio::time::timeout(Duration::from_secs(10), sent).await;
+    drop(release);
+    reader.join().expect("reader");
+    sent.expect("taken beside the reader").expect("taken");
+    assert_eq!(rpc.chain().pending(), 1);
+}

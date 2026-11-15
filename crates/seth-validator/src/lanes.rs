@@ -7,11 +7,12 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
 use seth_p2p::autobahn::{
-    msg_hash, Block, BlockHeader, Hash, LaneId, MsgKind, Payload, PublicKey, Signature,
-    SignedBlock, SignedBlockHeader,
+    msg_hash, Block, BlockHeader, Hash, LaneId, MsgKind, Payload, SignedBlock, SignedBlockHeader,
 };
 use seth_p2p::ed25519;
 use seth_p2p::verify::{block_header_hash, verify_block, TAG};
+
+use crate::signature;
 
 /// The unpruned blocks a lane may hold: six proposals' worth of lane range.
 pub const BLOCKS_PER_LANE: u64 = 60;
@@ -76,15 +77,6 @@ fn lane_key(id: &LaneId) -> Result<[u8; 32]> {
         .and_then(|k| k.ed25519.as_deref())
         .and_then(|k| k.try_into().ok())
         .map_or_else(|| err("lane without an ed25519 validator"), Ok)
-}
-
-fn signature(seed: &[u8; 32], hash: &Hash) -> Option<Signature> {
-    Some(Signature {
-        key: Some(PublicKey {
-            ed25519: Some(ed25519::public(seed).to_vec()),
-        }),
-        sig: Some(ed25519::sign(seed, Some(TAG), hash).to_vec()),
-    })
 }
 
 impl Lanes {
@@ -236,7 +228,7 @@ impl Lanes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use seth_p2p::autobahn::Timestamp;
+    use seth_p2p::autobahn::{PublicKey, Timestamp};
 
     fn id(seed: &[u8; 32]) -> LaneId {
         LaneId {

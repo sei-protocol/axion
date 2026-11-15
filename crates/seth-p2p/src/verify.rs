@@ -5,9 +5,10 @@
 use std::fmt;
 
 use crate::autobahn::{
-    hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitVote, FullCommitQc, FullProposal,
-    FullTimeoutVote, Hash, LaneQc, LaneRange, MsgKind, Payload, PrepareQc, PrepareVote, Proposal,
-    PublicKey, RoadBlockHeader, Signature, SignedTimeoutVote, TimeoutQc, Timestamp,
+    hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitQc, CommitVote, FullCommitQc,
+    FullProposal, FullTimeoutVote, Hash, LaneQc, LaneRange, MsgKind, Payload, PrepareQc,
+    PrepareVote, Proposal, PublicKey, RoadBlockHeader, Signature, SignedAppVote, SignedCommitVote,
+    SignedPrepareVote, SignedTimeoutVote, TimeoutQc, Timestamp,
 };
 use crate::ed25519;
 
@@ -202,7 +203,9 @@ fn lane(r: &LaneRange) -> Result<([u8; 32], u64)> {
     Ok((key(&l.validator)?, req(l.joined, "joined")?))
 }
 
-fn road_header(h: &RoadBlockHeader) -> Result<RoadBlockHeader> {
+/// Checks a road header and returns it in canonical form, its lane ranges in
+/// lane order.
+pub fn road_header(h: &RoadBlockHeader) -> Result<RoadBlockHeader> {
     let mut ranges = Vec::with_capacity(h.lane_ranges.len());
     for r in &h.lane_ranges {
         let (first, next) = (req(r.first, "first")?, req(r.next, "next")?);
@@ -252,14 +255,13 @@ impl Road {
     }
 }
 
-/// Verifies a FullCommitQC and that its headers are the lane blocks it finalises.
-pub fn verify_full_commit_qc(f: &FullCommitQc, ep: &Epoch) -> Result<Road> {
-    let qc = req(f.qc.as_ref(), "qc")?;
+/// Verifies a CommitQC and returns the road header it commits in canonical
+/// form.
+pub fn verify_commit_qc(qc: &CommitQc, ep: &Epoch) -> Result<RoadBlockHeader> {
     let vote = req(qc.vote.as_ref(), "vote")?;
     let header = road_header(req(vote.header.as_ref(), "header")?)?;
     ep.check(header.epoch_index.unwrap(), header.index.unwrap())?;
     let c = &ep.committee;
-    let mut total = 0;
     for r in &header.lane_ranges {
         let (k, joined) = lane(r)?;
         if c.member(&k).is_none_or(|m| m.joined != joined) {
@@ -269,17 +271,28 @@ pub fn verify_full_commit_qc(f: &FullCommitQc, ep: &Epoch) -> Result<Road> {
         if len > MAX_LANE_RANGE {
             bail!("lane range of {len} blocks");
         }
-        total += len;
-    }
-    if f.headers.len() as u64 != total {
-        bail!("{} headers for {total} blocks", f.headers.len());
     }
     let signed = CommitVote {
         header: Some(header),
         view_number: Some(req(vote.view_number, "view_number")?),
     };
     c.verify_qc(&msg_hash(MsgKind::CommitVote, &signed), &qc.sigs)?;
-    let header = signed.header.unwrap();
+    Ok(signed.header.unwrap())
+}
+
+/// Verifies a FullCommitQC and that its headers are the lane blocks it finalises.
+pub fn verify_full_commit_qc(f: &FullCommitQc, ep: &Epoch) -> Result<Road> {
+    let qc = req(f.qc.as_ref(), "qc")?;
+    let header = verify_commit_qc(qc, ep)?;
+    let c = &ep.committee;
+    let total: u64 = header
+        .lane_ranges
+        .iter()
+        .map(|r| r.next.unwrap() - r.first.unwrap())
+        .sum();
+    if f.headers.len() as u64 != total {
+        bail!("{} headers for {total} blocks", f.headers.len());
+    }
 
     let mut hashes = Vec::with_capacity(f.headers.len());
     for m in c.members() {
@@ -363,6 +376,20 @@ pub fn verify_app_qc(q: &AppQc, ep: &Epoch) -> Result<AppProposal> {
     Ok(p.clone())
 }
 
+/// Verifies a signed app vote; returns its signer and the vote in canonical
+/// form.
+pub fn verify_app_vote(v: &SignedAppVote, ep: &Epoch) -> Result<([u8; 32], AppProposal)> {
+    let p = req(v.msg.as_ref(), "msg")?;
+    let vote = AppProposal {
+        road_index: Some(req(p.road_index, "road_index")?),
+        app_hash: Some(bytes::<32>(&p.app_hash, "app_hash")?.to_vec()),
+        epoch_index: Some(req(p.epoch_index, "epoch_index")?),
+    };
+    ep.check(vote.epoch_index.unwrap(), vote.road_index.unwrap())?;
+    let signer = signer(&v.sig, &msg_hash(MsgKind::AppVote, &vote), &ep.committee)?;
+    Ok((signer, vote))
+}
+
 /// A consensus view: the road it decides and the attempt at it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct View {
@@ -405,6 +432,55 @@ fn prepare_vote(v: &PrepareVote, ep: &Epoch) -> Result<(PrepareVote, View)> {
         view_number: Some(view.number),
     };
     Ok((vote, view))
+}
+
+fn signer(sig: &Option<Signature>, hash: &Hash, c: &Committee) -> Result<[u8; 32]> {
+    let sig = req(sig.as_ref(), "sig")?;
+    let signer = key(&sig.key)?;
+    if c.member(&signer).is_none() {
+        bail!("vote from a non-validator");
+    }
+    if !ed25519::verify(&signer, Some(TAG), hash, &bytes(&sig.sig, "sig")?) {
+        bail!("bad vote signature");
+    }
+    Ok(signer)
+}
+
+/// Verifies a signed prepare vote; returns its signer, the vote in canonical
+/// form and its view.
+pub fn verify_prepare_vote(
+    v: &SignedPrepareVote,
+    ep: &Epoch,
+) -> Result<([u8; 32], PrepareVote, View)> {
+    let (vote, view) = prepare_vote(req(v.msg.as_ref(), "msg")?, ep)?;
+    let signer = signer(
+        &v.sig,
+        &msg_hash(MsgKind::PrepareVote, &vote),
+        &ep.committee,
+    )?;
+    Ok((signer, vote, view))
+}
+
+/// Verifies a signed commit vote; returns its signer, the vote in canonical
+/// form and its view.
+pub fn verify_commit_vote(
+    v: &SignedCommitVote,
+    ep: &Epoch,
+) -> Result<([u8; 32], CommitVote, View)> {
+    let m = req(v.msg.as_ref(), "msg")?;
+    let (p, view) = prepare_vote(
+        &PrepareVote {
+            header: m.header.clone(),
+            view_number: m.view_number,
+        },
+        ep,
+    )?;
+    let vote = CommitVote {
+        header: p.header,
+        view_number: p.view_number,
+    };
+    let signer = signer(&v.sig, &msg_hash(MsgKind::CommitVote, &vote), &ep.committee)?;
+    Ok((signer, vote, view))
 }
 
 /// Verifies a PrepareQC and returns the view it was formed in.
@@ -506,8 +582,9 @@ fn nanos(t: &Timestamp) -> i128 {
     i128::from(t.seconds.unwrap()) * i128::from(NANOS) + i128::from(t.nanos.unwrap())
 }
 
-/// The lane range a road header holds for `lane`, empty from 0 if it has none.
-fn range_of(h: Option<&RoadBlockHeader>, lane: ([u8; 32], u64)) -> Result<(u64, u64, Hash)> {
+/// The `(first, next, last_hash)` of the lane range `h` holds for `lane`,
+/// empty from 0 if it holds none.
+pub fn lane_range(h: Option<&RoadBlockHeader>, lane: ([u8; 32], u64)) -> Result<(u64, u64, Hash)> {
     for r in h.into_iter().flat_map(|h| &h.lane_ranges) {
         if self::lane(r)? == lane {
             return Ok((
@@ -533,6 +610,19 @@ pub struct ViewSpec<'a> {
     pub view_timeout: std::time::Duration,
 }
 
+impl ViewSpec<'_> {
+    /// The timestamps, in nanoseconds since the Unix epoch, a proposal for the
+    /// view may carry.
+    pub fn timestamps(&self) -> Result<std::ops::RangeInclusive<i128>> {
+        let earliest = match self.committed {
+            Some(h) => nanos(&timestamp(&h.timestamp)?) + 1_000,
+            None => nanos(&timestamp(&Some(self.genesis.clone()))?),
+        };
+        let views = i128::from(self.view.number) + 1;
+        Ok(earliest..=earliest + self.view_timeout.as_nanos() as i128 * views)
+    }
+}
+
 /// Verifies the leader's proposal for `vs.view` and returns the proposal to
 /// prepare-vote for.
 pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal> {
@@ -552,12 +642,10 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     if view != vs.view {
         bail!("proposal for view {view:?}, want {:?}", vs.view);
     }
-    let earliest = match vs.committed {
-        Some(h) => nanos(&timestamp(&h.timestamp)?) + 1_000,
-        None => nanos(&timestamp(&Some(vs.genesis.clone()))?),
-    };
-    let latest = earliest + vs.view_timeout.as_nanos() as i128 * (i128::from(view.number) + 1);
-    if !(earliest..=latest).contains(&nanos(header.timestamp.as_ref().unwrap())) {
+    if !vs
+        .timestamps()?
+        .contains(&nanos(header.timestamp.as_ref().unwrap()))
+    {
         bail!("proposal timestamp outside the view's range");
     }
     let sig = req(signed.sig.as_ref(), "sig")?;
@@ -607,8 +695,8 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     }
     for m in c.members() {
         let lane = (m.key, m.joined);
-        let (first, next, last) = range_of(Some(header), lane)?;
-        let (_, prev_next, prev_last) = range_of(vs.committed, lane)?;
+        let (first, next, last) = lane_range(Some(header), lane)?;
+        let (_, prev_next, prev_last) = lane_range(vs.committed, lane)?;
         if first != prev_next {
             bail!("lane range starts at {first}, want {prev_next}");
         }

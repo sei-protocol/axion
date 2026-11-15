@@ -5,8 +5,9 @@
 use std::fmt;
 
 use crate::autobahn::{
-    hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitVote, FullCommitQc, Hash,
-    LaneRange, MsgKind, Payload, PublicKey, RoadBlockHeader, Signature, Timestamp,
+    hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitVote, FullCommitQc,
+    FullTimeoutVote, Hash, LaneQc, LaneRange, MsgKind, Payload, PrepareQc, PrepareVote, PublicKey,
+    RoadBlockHeader, Signature, SignedTimeoutVote, TimeoutQc, Timestamp,
 };
 use crate::ed25519;
 
@@ -101,6 +102,35 @@ impl Committee {
     }
 
     fn verify_qc(&self, hash: &Hash, sigs: &[Signature]) -> Result<()> {
+        self.verify_qc_at(hash, sigs, self.quorum())
+    }
+
+    /// The weight of faulty validators the committee tolerates: `3f < n`.
+    pub fn faulty(&self) -> u64 {
+        (self.total - 1) / 3
+    }
+
+    /// The leader of view `number` at road `index`: sha256 of both, big
+    /// endian, reduced mod the total weight and walked over the members.
+    pub fn leader(&self, index: u64, number: u64) -> [u8; 32] {
+        let mut seed = [0u8; 16];
+        seed[..8].copy_from_slice(&index.to_be_bytes());
+        seed[8..].copy_from_slice(&number.to_be_bytes());
+        let h = <sha2::Sha256 as sha2::Digest>::digest(seed);
+        let total = u128::from(self.total);
+        let mut y = h
+            .iter()
+            .fold(0u128, |r, b| ((r << 8) | u128::from(*b)) % total) as u64;
+        for m in &self.members {
+            if y < m.weight {
+                return m.key;
+            }
+            y -= m.weight;
+        }
+        unreachable!("y < total weight")
+    }
+
+    fn verify_qc_at(&self, hash: &Hash, sigs: &[Signature], quorum: u64) -> Result<()> {
         if sigs.len() > self.members.len() {
             bail!(
                 "{} signatures from {} validators",
@@ -124,8 +154,8 @@ impl Committee {
             signers.push(k);
             weight += m.weight;
         }
-        if weight < self.quorum() {
-            bail!("signature weight {weight} below quorum {}", self.quorum());
+        if weight < quorum {
+            bail!("signature weight {weight} below quorum {quorum}");
         }
         Ok(())
     }
@@ -333,6 +363,145 @@ pub fn verify_app_qc(q: &AppQc, ep: &Epoch) -> Result<AppProposal> {
     Ok(p.clone())
 }
 
+/// A consensus view: the road it decides and the attempt at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct View {
+    pub epoch: u64,
+    pub index: u64,
+    pub number: u64,
+}
+
+impl View {
+    pub fn next(self) -> Self {
+        Self {
+            number: self.number + 1,
+            ..self
+        }
+    }
+}
+
+/// Verifies a LaneQC against `c` and returns the hash of the header it certifies.
+pub fn verify_lane_qc(q: &LaneQc, c: &Committee) -> Result<Hash> {
+    let header = req(q.vote.as_ref(), "vote")?;
+    let hash = block_header_hash(header)?;
+    c.verify_qc_at(
+        &msg_hash(MsgKind::LaneVote, header),
+        &q.sigs,
+        c.faulty() + 1,
+    )?;
+    Ok(hash)
+}
+
+fn prepare_vote(v: &PrepareVote, ep: &Epoch) -> Result<(PrepareVote, View)> {
+    let header = road_header(req(v.header.as_ref(), "header")?)?;
+    let view = View {
+        epoch: header.epoch_index.unwrap(),
+        index: header.index.unwrap(),
+        number: req(v.view_number, "view_number")?,
+    };
+    ep.check(view.epoch, view.index)?;
+    let vote = PrepareVote {
+        header: Some(header),
+        view_number: Some(view.number),
+    };
+    Ok((vote, view))
+}
+
+/// Verifies a PrepareQC and returns the view it was formed in.
+pub fn verify_prepare_qc(q: &PrepareQc, ep: &Epoch) -> Result<View> {
+    let (vote, view) = prepare_vote(req(q.vote.as_ref(), "vote")?, ep)?;
+    ep.committee
+        .verify_qc(&msg_hash(MsgKind::PrepareVote, &vote), &q.sigs)?;
+    Ok(view)
+}
+
+/// Verifies a signed timeout vote and returns its signer, view and the view
+/// number of the latest PrepareQC it claims.
+fn timeout_vote(v: &SignedTimeoutVote, ep: &Epoch) -> Result<([u8; 32], View, Option<u64>)> {
+    let msg = req(v.msg.as_ref(), "msg")?;
+    let sig = req(v.sig.as_ref(), "sig")?;
+    let w = req(msg.view.as_ref(), "view")?;
+    let view = View {
+        epoch: req(w.epoch_index, "epoch_index")?,
+        index: req(w.index, "index")?,
+        number: req(w.number, "number")?,
+    };
+    ep.check(view.epoch, view.index)?;
+    let signer = key(&sig.key)?;
+    if ep.committee.member(&signer).is_none() {
+        bail!("timeout vote from a non-validator");
+    }
+    if !ed25519::verify(
+        &signer,
+        Some(TAG),
+        &msg_hash(MsgKind::TimeoutVote, msg),
+        &bytes(&sig.sig, "sig")?,
+    ) {
+        bail!("bad timeout vote signature");
+    }
+    Ok((signer, view, msg.latest_prepare_qc_view_number))
+}
+
+/// Checks that `qc` is present exactly when `number` is, and is the PrepareQC
+/// of that number in `view`'s road.
+fn latest_prepare_qc(
+    qc: &Option<PrepareQc>,
+    number: Option<u64>,
+    view: View,
+    ep: &Epoch,
+) -> Result<()> {
+    match (qc, number) {
+        (None, None) => Ok(()),
+        (Some(qc), Some(number)) => {
+            if verify_prepare_qc(qc, ep)? != (View { number, ..view }) {
+                bail!("latest PrepareQC of another view");
+            }
+            Ok(())
+        }
+        (None, Some(_)) => bail!("missing latest PrepareQC"),
+        (Some(_), None) => bail!("unnecessary latest PrepareQC"),
+    }
+}
+
+/// Verifies a timeout vote with the PrepareQC it carries; returns its signer and view.
+pub fn verify_full_timeout_vote(v: &FullTimeoutVote, ep: &Epoch) -> Result<([u8; 32], View)> {
+    let (signer, view, number) = timeout_vote(req(v.vote.as_ref(), "vote")?, ep)?;
+    latest_prepare_qc(&v.latest_prepare_qc, number, view, ep)?;
+    Ok((signer, view))
+}
+
+/// Verifies a TimeoutQC for road `index`, the one after the last CommitQC,
+/// and returns its view.
+pub fn verify_timeout_qc(q: &TimeoutQc, ep: &Epoch, index: u64) -> Result<View> {
+    let c = &ep.committee;
+    if q.votes.is_empty() || q.votes.len() > c.members().len() {
+        bail!("timeout QC of {} votes", q.votes.len());
+    }
+    let mut signers = Vec::with_capacity(q.votes.len());
+    let (mut weight, mut view, mut latest) = (0, None, None);
+    for v in &q.votes {
+        let (signer, got, number) = timeout_vote(v, ep)?;
+        if *view.get_or_insert(got) != got {
+            bail!("timeout votes of different views");
+        }
+        if signers.contains(&signer) {
+            bail!("duplicate timeout vote");
+        }
+        signers.push(signer);
+        weight += c.member(&signer).unwrap().weight;
+        latest = latest.max(number);
+    }
+    let view = view.unwrap();
+    if view.index != index {
+        bail!("timeout QC for road {}, want {index}", view.index);
+    }
+    if weight < c.quorum() {
+        bail!("timeout weight {weight} below quorum {}", c.quorum());
+    }
+    latest_prepare_qc(&q.latest_prepare_qc, latest, view, ep)?;
+    Ok(view)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use prost::Message;
@@ -482,5 +651,32 @@ pub(crate) mod tests {
         };
         assert!(Committee::new(vec![m, big]).is_err());
         assert_eq!(Committee::new(vec![m]).unwrap().quorum(), 1);
+    }
+
+    /// Leaders sei-tendermint picks for a committee of unequal weights.
+    #[test]
+    fn leader_matches_sei_tendermint() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/leader.json")).unwrap();
+        let key = |v: &serde_json::Value| -> [u8; 32] {
+            hex::decode(v.as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        let members = v["Members"].as_array().unwrap().iter().map(|m| Member {
+            key: key(&m["Key"]),
+            joined: 0,
+            weight: m["Weight"].as_u64().unwrap(),
+        });
+        let c = Committee::new(members.collect()).unwrap();
+        for l in v["Leaders"].as_array().unwrap() {
+            let (index, number) = (l["Index"].as_u64().unwrap(), l["Number"].as_u64().unwrap());
+            assert_eq!(
+                c.leader(index, number),
+                key(&l["Leader"]),
+                "{index}/{number}"
+            );
+        }
     }
 }

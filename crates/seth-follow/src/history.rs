@@ -50,6 +50,12 @@ pub fn encode(road: &Road) -> Vec<u8> {
     out
 }
 
+/// The block hash of an encoded road.
+pub fn hash_of(bytes: &[u8]) -> Result<[u8; 32]> {
+    let hash = bytes.get(32..64).ok_or("road too short")?;
+    Ok(hash.try_into()?)
+}
+
 pub fn decode(bytes: &[u8]) -> Result<Road> {
     let mut r = Reader(bytes);
     let mut road = Road {

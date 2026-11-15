@@ -1365,9 +1365,14 @@ mod tests {
             assert_eq!(store.road(road.number).unwrap().is_some(), kept);
             assert_eq!(store.road_by_hash(&road.hash).unwrap().is_some(), kept);
         }
-        assert!(store.tx(&roads[1].receipts[0].tx_hash).unwrap().is_none());
-        let (road, index) = store.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
-        assert_eq!((road.number, index), (5, 1));
+        let indexed = |store: &RedbStore| {
+            assert!(store.tx(&roads[1].receipts[0].tx_hash).unwrap().is_none());
+            let (road, index) = store.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
+            assert_eq!((road.number, index), (5, 1));
+        };
+        indexed(&store);
+        drop(store);
+        indexed(&RedbStore::open(&dir).unwrap());
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -57,8 +57,8 @@ pub struct Store {
 impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
         let state = redb::Database::create(dir.join(FILE))?;
-        drop_old_history(&state)?;
         let history = redb::Database::create(dir.join(HISTORY))?;
+        move_old_history(&state, &history)?;
         Ok(Self { state, history })
     }
 
@@ -352,20 +352,38 @@ fn prune(txn: &redb::WriteTransaction, from: u64) -> Result<()> {
 
 /// Drops the roads that saves before the history had its own database
 /// recorded beside the state.
-fn drop_old_history(state: &redb::Database) -> Result<()> {
-    let txn = state.begin_write()?;
-    let mut dropped = false;
-    for dropped_table in [
-        txn.delete_table(ROADS)?,
-        txn.delete_table(BLOCK_HASHES)?,
-        txn.delete_table(TXS)?,
-    ] {
-        dropped |= dropped_table;
+/// Moves the roads an older follower recorded beside the state into
+/// `history`. A crash partway leaves them in the state, to move again.
+fn move_old_history(state: &redb::Database, history: &redb::Database) -> Result<()> {
+    let read = state.begin_read()?;
+    if open(&read, ROADS)?.is_none() {
+        return Ok(());
     }
-    if dropped {
-        txn.commit()?;
-    } else {
-        txn.abort()?;
+    let txn = history.begin_write()?;
+    copy(&read, &txn, ROADS)?;
+    copy(&read, &txn, BLOCK_HASHES)?;
+    copy(&read, &txn, TXS)?;
+    txn.commit()?;
+    drop(read);
+    let txn = state.begin_write()?;
+    txn.delete_table(ROADS)?;
+    txn.delete_table(BLOCK_HASHES)?;
+    txn.delete_table(TXS)?;
+    Ok(txn.commit()?)
+}
+
+fn copy<K: redb::Key + 'static, V: redb::Value + 'static>(
+    from: &ReadTransaction,
+    to: &redb::WriteTransaction,
+    table: TableDefinition<K, V>,
+) -> Result<()> {
+    let Some(rows) = open(from, table)? else {
+        return Ok(());
+    };
+    let mut out = to.open_table(table)?;
+    for row in rows.iter()? {
+        let (key, value) = row?;
+        out.insert(key.value(), value.value())?;
     }
     Ok(())
 }
@@ -444,4 +462,51 @@ fn hashes<const N: usize>(bytes: &[u8]) -> Result<[[u8; 32]; N]> {
     Ok(std::array::from_fn(|i| {
         bytes[32 * i..][..32].try_into().unwrap()
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moves_roads_recorded_beside_the_state() {
+        let dir = std::env::temp_dir().join(format!("seth-old-history-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (state, history) = (dir.join(FILE), dir.join(HISTORY));
+        let (state, history) = (
+            redb::Database::create(state).unwrap(),
+            redb::Database::create(history).unwrap(),
+        );
+        {
+            let txn = state.begin_write().unwrap();
+            txn.open_table(ROADS)
+                .unwrap()
+                .insert(7, b"road".as_slice())
+                .unwrap();
+            txn.open_table(BLOCK_HASHES)
+                .unwrap()
+                .insert([1; 32].as_slice(), 7)
+                .unwrap();
+            txn.open_table(TXS)
+                .unwrap()
+                .insert([2; 32].as_slice(), (7, 0))
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        move_old_history(&state, &history).unwrap();
+        let (state, history) = (state.begin_read().unwrap(), history.begin_read().unwrap());
+        assert!(open(&state, ROADS).unwrap().is_none());
+        let roads = open(&history, ROADS).unwrap().unwrap();
+        assert_eq!(roads.get(7).unwrap().unwrap().value(), b"road");
+        let hashes = open(&history, BLOCK_HASHES).unwrap().unwrap();
+        assert_eq!(hashes.get([1; 32].as_slice()).unwrap().unwrap().value(), 7);
+        let txs = open(&history, TXS).unwrap().unwrap();
+        assert_eq!(
+            txs.get([2; 32].as_slice()).unwrap().unwrap().value(),
+            (7, 0)
+        );
+        drop((state, history));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

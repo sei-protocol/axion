@@ -717,7 +717,12 @@ async fn run() -> std::result::Result<(), String> {
     // Stopping between roads, once a running save is done, closes the
     // databases cleanly, so the next start need not check them.
     tokio::select! {
-        halted = following => return halted,
+        halted = following => {
+            if let Err(saving) = rpc.chain_mut().finish_save(true) {
+                eprintln!("saving: {saving:?}");
+            }
+            return halted;
+        }
         _ = terminate.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
@@ -945,11 +950,15 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                     (logged, logged_road) = (Instant::now(), chain.next);
                 }
                 chain.finish_save(false)?;
+            }
+            rpc.chain().record_head()?;
+            // The save covers the head, so it starts once the head is recorded.
+            {
+                let mut chain = rpc.chain_mut();
                 if chain.save_due() {
                     chain.start_save();
                 }
             }
-            rpc.chain().record_head()?;
             rpc.announce();
         }
     }

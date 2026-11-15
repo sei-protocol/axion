@@ -250,6 +250,10 @@ async fn serves_the_ethereum_api() {
     for (method, params) in [
         ("eth_getBlockReceipts", rpc_params![unknown.clone()]),
         (
+            "eth_getBlockReceipts",
+            rpc_params![json!({"blockHash": unknown})],
+        ),
+        (
             "eth_getBlockTransactionCountByHash",
             rpc_params![unknown.clone()],
         ),

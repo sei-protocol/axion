@@ -120,6 +120,8 @@ pub struct Consensus {
     /// The view the stored TimeoutQC ends.
     timeout: Option<View>,
     proposals: BTreeMap<View, FullProposal>,
+    /// PrepareQCs formed for later views, held until this validator reaches them.
+    prepared: BTreeMap<View, PrepareQc>,
     proposed: Option<View>,
     prepares: Tally<SignedPrepareVote>,
     commits: Tally<SignedCommitVote>,
@@ -160,6 +162,7 @@ impl Consensus {
             inner: Inner::default(),
             timeout: None,
             proposals: BTreeMap::new(),
+            prepared: BTreeMap::new(),
             proposed: None,
             prepares: Tally::default(),
             commits: Tally::default(),
@@ -202,15 +205,25 @@ impl Consensus {
         self.epoch.committee.leader(v.index, v.number)
     }
 
-    /// The messages to send again after a restart.
-    pub fn rebroadcast(&self) -> Vec<Out> {
-        let i = &self.inner;
-        let mut out = Vec::new();
-        out.extend(i.prepare_vote.clone().map(Out::Prepare));
-        out.extend(i.commit_vote.clone().map(Out::Commit));
-        out.extend(i.timeout_vote.clone().map(Out::Timeout));
-        out.extend(i.timeout_qc.clone().map(Out::TimeoutQc));
-        out
+    /// What to do first after a restart: send this validator's persisted
+    /// votes again, and count them, as the tallies start empty.
+    pub fn resume(&mut self) -> Result<Step> {
+        let i = self.inner.clone();
+        let mut step = Step::default();
+        step.send.extend(i.prepare_vote.clone().map(Out::Prepare));
+        step.send.extend(i.commit_vote.clone().map(Out::Commit));
+        step.send.extend(i.timeout_vote.clone().map(Out::Timeout));
+        step.send.extend(i.timeout_qc.map(Out::TimeoutQc));
+        if let Some(v) = i.prepare_vote {
+            step.merge(self.on_prepare_vote(v)?);
+        }
+        if let Some(v) = i.commit_vote {
+            step.merge(self.on_commit_vote(v)?);
+        }
+        if let Some(v) = i.timeout_vote {
+            step.merge(self.on_timeout_vote(v)?);
+        }
+        Ok(step)
     }
 
     fn committed_header(&self) -> Option<&RoadBlockHeader> {
@@ -270,7 +283,9 @@ impl Consensus {
             ..Inner::default()
         };
         self.timeout = None;
-        self.advanced()
+        let mut step = self.advanced()?;
+        step.committed = Some(self.committed.clone().unwrap());
+        Ok(step)
     }
 
     /// Takes a TimeoutQC that ends a view of the current road at or after the
@@ -306,9 +321,14 @@ impl Consensus {
         self.commits.prune(cur);
         self.timeouts.prune(cur);
         self.proposals.retain(|v, _| *v >= cur);
+        self.prepared.retain(|v, _| *v >= cur);
         let mut step = self.persisted();
-        if let Some(p) = self.proposals.remove(&cur) {
-            step.merge(self.on_proposal(p)?);
+        // A held proposal is checked only now; an invalid one is dropped.
+        if let Some(Ok(s)) = self.proposals.remove(&cur).map(|p| self.on_proposal(p)) {
+            step.merge(s);
+        }
+        if let Some(qc) = self.prepared.remove(&cur) {
+            step.merge(self.on_prepare_qc(qc, cur)?);
         }
         Ok(step)
     }
@@ -399,6 +419,10 @@ impl Consensus {
     }
 
     fn on_prepare_qc(&mut self, qc: PrepareQc, view: View) -> Result<Step> {
+        if view > self.view() {
+            self.prepared.insert(view, qc);
+            return Ok(Step::default());
+        }
         let i = &self.inner;
         if view != self.view() || i.timeout_vote.is_some() || i.prepare_qc.is_some() {
             return Ok(Step::default());
@@ -438,9 +462,7 @@ impl Consensus {
             sigs: votes.into_iter().filter_map(|v| v.sig).collect(),
             vote: Some(vote),
         };
-        let mut step = self.commit(qc.clone())?;
-        step.committed = Some(qc);
-        Ok(step)
+        self.commit(qc)
     }
 
     /// Votes to end `view` if it is still current and this validator has not
@@ -514,7 +536,12 @@ impl Consensus {
         lane_qcs: &HashMap<[u8; 32], LaneQc>,
     ) -> Result<Option<FullProposal>> {
         let view = self.view();
-        if self.leader() != self.key || self.proposed == Some(view) {
+        // A prepare vote in its own view means this leader proposed before a
+        // restart; proposing again would sign a second proposal.
+        if self.leader() != self.key
+            || self.proposed == Some(view)
+            || self.inner.prepare_vote.is_some()
+        {
             return Ok(None);
         }
         let timeout_qc = self.inner.timeout_qc.clone();
@@ -814,7 +841,10 @@ mod tests {
         let stored = net.stored[0].clone();
         assert!(stored.as_ref().unwrap().prepare_vote.is_some());
         let mut again = node(&net.seeds, 0, stored);
-        assert!(matches!(&again.rebroadcast()[..], [Out::Prepare(_)]));
+        assert!(matches!(
+            &again.resume().unwrap().send[..],
+            [Out::Prepare(_)]
+        ));
         assert!(again.on_proposal(p).unwrap().send.is_empty());
         let v = again.view();
         assert!(again
@@ -823,5 +853,27 @@ mod tests {
             .send
             .iter()
             .any(|o| matches!(o, Out::Timeout(_))));
+    }
+
+    #[test]
+    fn a_quorum_restarted_mid_view_still_times_it_out() {
+        let mut net = Net::new();
+        let leader = net.leader();
+        let up: Vec<usize> = ALL.into_iter().filter(|&i| i != leader).collect();
+        let v = net.nodes[up[0]].view();
+        for &j in &up {
+            let s = net.nodes[j].on_view_timeout(v).unwrap();
+            net.run(j, s, &[j], false);
+        }
+        for &j in &up {
+            net.nodes[j] = node(&net.seeds, j, net.stored[j].clone());
+        }
+        for &j in &up {
+            let s = net.nodes[j].resume().unwrap();
+            net.run(j, s, &up, false);
+        }
+        for &j in &up {
+            assert_eq!(net.nodes[j].view().number, 1, "node {j}");
+        }
     }
 }

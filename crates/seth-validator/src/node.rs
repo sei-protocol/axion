@@ -7,8 +7,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Error, Result};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use prost::Message;
 use seth_p2p::autobahn::{
@@ -30,6 +31,7 @@ use crate::consensus::{Consensus, Out, Step, MAX_LANE_RANGE};
 use crate::lanes::{Lanes, Pushed, BLOCKS_PER_LANE};
 use crate::mempool::{Limits, Mempool, Tx};
 use crate::persisted::{Inner, Persisted};
+use crate::stats::Stats;
 
 const SEGMENT_SIZE: u64 = 64 << 20;
 /// CommitQCs kept to serve peers catching up.
@@ -142,6 +144,8 @@ struct State {
     app_votes: VecDeque<SignedAppVote>,
     /// The latest message of each kind sent, for peers that reconnect.
     last: [Option<ConsensusMsg>; 5],
+    /// Own lane blocks not yet finalised, by number, with when each was made.
+    produced: VecDeque<(u64, Instant)>,
     /// Peers' messages this epoch's consensus refused, oldest first. Some
     /// may be for the next epoch, which peers can reach first.
     refused: VecDeque<ConsensusMsg>,
@@ -155,6 +159,7 @@ pub struct Node {
     view_timeout: Duration,
     tick: Duration,
     state: Mutex<State>,
+    stats: Stats,
     /// Bumped whenever the state changes, waking whatever waits on it.
     changed: watch::Sender<u64>,
     out: broadcast::Sender<ConsensusMsg>,
@@ -281,6 +286,7 @@ impl Node {
             app_votes: VecDeque::new(),
             last: Default::default(),
             refused: VecDeque::new(),
+            produced: VecDeque::new(),
         };
         let node = Arc::new(Self {
             seed: cfg.seed,
@@ -290,6 +296,7 @@ impl Node {
             view_timeout: cfg.view_timeout,
             tick: cfg.tick,
             state: Mutex::new(state),
+            stats: Stats::default(),
             changed: watch::channel(0).0,
             out: broadcast::channel(1024).0,
             lane_votes: broadcast::channel(4096).0,
@@ -313,6 +320,11 @@ impl Node {
     /// The road being decided.
     pub fn index(&self) -> u64 {
         self.lock().consensus.index()
+    }
+
+    /// What this member has done since it opened.
+    pub fn stats(&self) -> &Stats {
+        &self.stats
     }
 
     /// Whether `key` is in the committee of the road being decided.
@@ -355,9 +367,18 @@ impl Node {
         }
         for o in step.send {
             let t = match o {
-                Out::Prepare(v) => Msg::PrepareVote(v),
-                Out::Commit(v) => Msg::CommitVote(v),
-                Out::Timeout(v) => Msg::TimeoutVote(v),
+                Out::Prepare(v) => {
+                    Stats::bump(&self.stats.prepare_votes);
+                    Msg::PrepareVote(v)
+                }
+                Out::Commit(v) => {
+                    Stats::bump(&self.stats.commit_votes);
+                    Msg::CommitVote(v)
+                }
+                Out::Timeout(v) => {
+                    Stats::bump(&self.stats.timeout_votes);
+                    Msg::TimeoutVote(v)
+                }
                 Out::TimeoutQc(q) => Msg::TimeoutQc(q),
             };
             self.send(st, ConsensusMsg { t: Some(t) });
@@ -391,6 +412,13 @@ impl Node {
         for m in st.epoch.committee.members() {
             let (_, next, last) = lane_range(header, (m.key, m.joined)).map_err(other)?;
             st.lanes.prune(&m.key, next, last);
+            if m.key == self.key {
+                while let Some(&(_, made)) = st.produced.front().filter(|(n, _)| *n < next) {
+                    st.produced.pop_front();
+                    Stats::bump(&self.stats.lane_blocks_final);
+                    Stats::add(&self.stats.lane_final_nanos, made.elapsed());
+                }
+            }
             st.blocks.prune(&m.key, next)?;
             st.tally.prune(m.key, next);
             st.lane_votes.retain(|v| {
@@ -403,6 +431,8 @@ impl Node {
             st.qcs.pop_front();
         }
         st.qcs.push_back(qc);
+        Stats::bump(&self.stats.roads);
+        self.stats.road.store(index, Relaxed);
         if index + 1 == st.epoch.next_road {
             let road = index + 1;
             let next = self
@@ -522,6 +552,13 @@ impl Node {
                 let payload = st.mempool.seal(SystemTime::now());
                 let block = st.lanes.produce(payload).map_err(other)?;
                 self.hold(st, &block)?;
+                let n = block
+                    .msg
+                    .as_ref()
+                    .and_then(|b| b.header.as_ref()?.block_number);
+                st.produced
+                    .push_back((n.unwrap_or_default(), Instant::now()));
+                Stats::bump(&self.stats.lane_blocks);
             }
             let qcs = st.tally.usable();
             if let Some(p) = st
@@ -529,6 +566,7 @@ impl Node {
                 .propose(SystemTime::now(), &qcs)
                 .map_err(other)?
             {
+                Stats::bump(&self.stats.proposals);
                 let step = st.consensus.on_proposal(p.clone()).map_err(other)?;
                 self.handle(st, step)?;
                 self.send(
@@ -937,6 +975,7 @@ mod tests {
         };
         assert!(up[0].0.submit(tx).is_ok());
         let lane = up[0].0.key;
+        let stats = up[0].0.stats();
         for (n, _) in &up {
             let mut next = 0;
             loop {
@@ -947,6 +986,9 @@ mod tests {
                 }
             }
         }
+        assert_eq!(stats.lane_blocks.load(Relaxed), 1);
+        assert_eq!(stats.lane_blocks_final.load(Relaxed), 1);
+        assert!(stats.roads.load(Relaxed) > 0);
     }
 
     #[tokio::test]

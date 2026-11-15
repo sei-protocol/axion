@@ -29,7 +29,7 @@ use crate::app::{self, AppVotes};
 use crate::blocks::Blocks;
 use crate::consensus::{Consensus, Out, Step, MAX_LANE_RANGE};
 use crate::lanes::{Lanes, Pushed, BLOCKS_PER_LANE};
-use crate::mempool::{Limits, Mempool, Tx};
+use crate::mempool::{Limits, Mempool, Refused, Tx};
 use crate::persisted::{Inner, Persisted};
 use crate::stats::Stats;
 
@@ -339,9 +339,22 @@ impl Node {
         (owner != self.key).then_some(owner)
     }
 
-    /// Queues a transaction for this member's lane, or hands it back.
-    pub fn submit(&self, tx: Tx) -> std::result::Result<(), Tx> {
-        self.lock().mempool.insert(tx)
+    /// Queues a transaction for this member's lane. `executed` is its
+    /// sender's nonce in executed state.
+    pub fn submit(&self, tx: Tx, executed: u64) -> std::result::Result<(), Refused> {
+        self.lock().mempool.insert(tx, executed)
+    }
+
+    /// The next nonce of `sender`, whose nonce in executed state is `executed`,
+    /// counting its transactions in this member's lane.
+    pub fn pending_nonce(&self, sender: &[u8; 20], executed: u64) -> u64 {
+        self.lock().mempool.next_nonce(sender, executed)
+    }
+
+    /// Records that `road` executed, where `nonce` gives a sender's nonce in
+    /// executed state.
+    pub fn executed(&self, road: u64, nonce: impl Fn(&[u8; 20]) -> u64) {
+        self.lock().mempool.executed(road, nonce);
     }
 
     /// Signs and sends this member's app vote for the executed, durable `road`.
@@ -422,6 +435,7 @@ impl Node {
             if m.key == self.key {
                 while let Some(&(_, made)) = st.produced.front().filter(|(n, _)| *n < next) {
                     st.produced.pop_front();
+                    st.mempool.finalise(index);
                     Stats::bump(&self.stats.lane_blocks_final);
                     Stats::add(&self.stats.lane_final_nanos, made.elapsed());
                 }
@@ -933,11 +947,16 @@ mod tests {
     fn feed(node: Arc<Node>) -> JoinHandle<()> {
         tokio::spawn(async move {
             for i in 0u64..=u64::MAX {
-                let _ = node.submit(Tx {
+                let mut sender = [0; 20];
+                sender[..8].copy_from_slice(&i.to_be_bytes());
+                let tx = Tx {
                     raw: i.to_be_bytes().to_vec(),
+                    sender,
+                    nonce: 0,
                     gas_wanted: 21_000,
                     gas_estimated: 21_000,
-                });
+                };
+                let _ = node.submit(tx, 0);
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
@@ -977,10 +996,12 @@ mod tests {
         let up = start(&net, 0..4).await;
         let tx = Tx {
             raw: vec![7],
+            sender: [7; 20],
+            nonce: 0,
             gas_wanted: 21_000,
             gas_estimated: 21_000,
         };
-        assert!(up[0].0.submit(tx).is_ok());
+        assert!(up[0].0.submit(tx, 0).is_ok());
         let lane = up[0].0.key;
         let stats = up[0].0.stats();
         for (n, _) in &up {

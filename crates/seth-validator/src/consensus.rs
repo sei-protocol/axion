@@ -1,0 +1,565 @@
+//! One validator's part in Autobahn consensus, as sei-tendermint runs it, with
+//! no IO: each event returns the state to persist and the messages to send, and
+//! the caller persists before it sends.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use seth_p2p::autobahn::{
+    msg_hash, CommitQc, CommitVote, FullProposal, FullTimeoutVote, Hash, LaneId, LaneQc, LaneRange,
+    MsgKind, PrepareQc, PrepareVote, Proposal, PublicKey, RoadBlockHeader, SignedCommitVote,
+    SignedPrepareVote, SignedProposal, SignedTimeoutVote, TimeoutQc, TimeoutVote, Timestamp,
+    View as WireView,
+};
+use seth_p2p::verify::{
+    block_header_hash, lane_range, road_header, verify_commit_vote, verify_full_proposal,
+    verify_full_timeout_vote, verify_prepare_qc, verify_prepare_vote, verify_timeout_qc, Epoch,
+    Result, View, ViewSpec,
+};
+
+use crate::persisted::Inner;
+use crate::signature;
+
+/// The most blocks of one lane a proposal may certify.
+const MAX_LANE_RANGE: u64 = 10;
+/// How many view numbers past the current one votes and proposals are held for.
+const AHEAD: u64 = 4;
+
+/// A message for the other validators.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Out {
+    Prepare(SignedPrepareVote),
+    Commit(SignedCommitVote),
+    Timeout(FullTimeoutVote),
+    TimeoutQc(TimeoutQc),
+}
+
+/// What an event changed: the record to persist, then the messages to send and
+/// the CommitQC that finalised a road, if one did.
+#[derive(Debug, Default)]
+pub struct Step {
+    pub persist: Option<Inner>,
+    pub send: Vec<Out>,
+    pub committed: Option<CommitQc>,
+}
+
+impl Step {
+    fn merge(&mut self, o: Step) {
+        self.persist = o.persist.or(self.persist.take());
+        self.send.extend(o.send);
+        self.committed = o.committed.or(self.committed.take());
+    }
+}
+
+/// The validators who voted in a view, and their votes and weight by what they
+/// vote for.
+type Votes<V> = (HashSet<[u8; 32]>, HashMap<Hash, (u64, Vec<V>)>);
+
+/// Votes of one kind, grouped by view and then by what they vote for.
+struct Tally<V> {
+    views: BTreeMap<View, Votes<V>>,
+    formed: Option<View>,
+}
+
+impl<V> Default for Tally<V> {
+    fn default() -> Self {
+        Self {
+            views: BTreeMap::new(),
+            formed: None,
+        }
+    }
+}
+
+impl<V> Tally<V> {
+    /// Adds `signer`'s first vote in `view`, returning the votes for `bucket`
+    /// once they reach `quorum`, at most once and only for a newer view.
+    fn add(
+        &mut self,
+        view: View,
+        signer: [u8; 32],
+        weight: u64,
+        bucket: Hash,
+        vote: V,
+        quorum: u64,
+    ) -> Option<Vec<V>> {
+        if self.formed.is_some_and(|f| f >= view) {
+            return None;
+        }
+        let (signers, buckets) = self.views.entry(view).or_default();
+        if !signers.insert(signer) {
+            return None;
+        }
+        let (w, votes) = buckets.entry(bucket).or_default();
+        *w += weight;
+        votes.push(vote);
+        if *w < quorum {
+            return None;
+        }
+        self.formed = Some(view);
+        let votes = std::mem::take(votes);
+        self.views.retain(|v, _| *v > view);
+        Some(votes)
+    }
+
+    fn prune(&mut self, current: View) {
+        self.views.retain(|v, _| *v >= current);
+    }
+}
+
+/// A validator's consensus state for one epoch.
+pub struct Consensus {
+    seed: [u8; 32],
+    key: [u8; 32],
+    epoch: Epoch,
+    genesis: Timestamp,
+    view_timeout: Duration,
+    committed: Option<CommitQc>,
+    inner: Inner,
+    /// The view the stored TimeoutQC ends.
+    timeout: Option<View>,
+    proposals: BTreeMap<View, FullProposal>,
+    proposed: Option<View>,
+    prepares: Tally<SignedPrepareVote>,
+    commits: Tally<SignedCommitVote>,
+    timeouts: Tally<FullTimeoutVote>,
+}
+
+fn now_nanos(t: SystemTime) -> i128 {
+    t.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i128)
+}
+
+fn wire_view(v: View) -> WireView {
+    WireView {
+        index: Some(v.index),
+        number: Some(v.number),
+        epoch_index: Some(v.epoch),
+    }
+}
+
+impl Consensus {
+    /// Resumes consensus after the road `committed` finalised, from the record
+    /// last persisted, if it is for the road now being decided.
+    pub fn new(
+        seed: [u8; 32],
+        epoch: Epoch,
+        genesis: Timestamp,
+        view_timeout: Duration,
+        committed: Option<CommitQc>,
+        inner: Option<Inner>,
+    ) -> Result<Self> {
+        let mut c = Self {
+            seed,
+            key: seth_p2p::ed25519::public(&seed),
+            epoch,
+            genesis,
+            view_timeout,
+            committed,
+            inner: Inner::default(),
+            timeout: None,
+            proposals: BTreeMap::new(),
+            proposed: None,
+            prepares: Tally::default(),
+            commits: Tally::default(),
+            timeouts: Tally::default(),
+        };
+        c.inner.index = Some(c.index());
+        if let Some(i) = inner.filter(|i| i.index == Some(c.index())) {
+            if let Some(q) = &i.timeout_qc {
+                c.timeout = Some(verify_timeout_qc(q, &c.epoch, c.index())?);
+            }
+            if let Some(q) = &i.prepare_qc {
+                verify_prepare_qc(q, &c.epoch)?;
+            }
+            c.inner = i;
+        }
+        Ok(c)
+    }
+
+    /// The road being decided.
+    pub fn index(&self) -> u64 {
+        self.committed_header()
+            .map_or(self.epoch.first_road, |h| h.index.unwrap() + 1)
+    }
+
+    /// The current view: the one after the stored TimeoutQC's, or the road's first.
+    pub fn view(&self) -> View {
+        self.timeout.map_or(
+            View {
+                epoch: self.epoch.index,
+                index: self.index(),
+                number: 0,
+            },
+            View::next,
+        )
+    }
+
+    /// The leader of the current view.
+    pub fn leader(&self) -> [u8; 32] {
+        let v = self.view();
+        self.epoch.committee.leader(v.index, v.number)
+    }
+
+    /// The messages to send again after a restart.
+    pub fn rebroadcast(&self) -> Vec<Out> {
+        let i = &self.inner;
+        let mut out = Vec::new();
+        out.extend(i.prepare_vote.clone().map(Out::Prepare));
+        out.extend(i.commit_vote.clone().map(Out::Commit));
+        out.extend(i.timeout_vote.clone().map(Out::Timeout));
+        out.extend(i.timeout_qc.clone().map(Out::TimeoutQc));
+        out
+    }
+
+    fn committed_header(&self) -> Option<&RoadBlockHeader> {
+        self.committed.as_ref()?.vote.as_ref()?.header.as_ref()
+    }
+
+    fn spec(&self) -> ViewSpec<'_> {
+        ViewSpec {
+            epoch: &self.epoch,
+            committed: self.committed_header(),
+            genesis: &self.genesis,
+            view: self.view(),
+            timeout: self.timeout,
+            view_timeout: self.view_timeout,
+        }
+    }
+
+    fn weight(&self, k: &[u8; 32]) -> u64 {
+        self.epoch.committee.member(k).map_or(0, |m| m.weight)
+    }
+
+    /// Whether a vote or proposal for `view` is close enough to keep.
+    fn near(&self, view: View) -> bool {
+        let cur = self.view();
+        view.epoch == cur.epoch
+            && view.index == cur.index
+            && view >= cur
+            && view.number <= cur.number + AHEAD
+    }
+
+    fn persisted(&self) -> Step {
+        Step {
+            persist: Some(self.inner.clone()),
+            ..Step::default()
+        }
+    }
+
+    /// Moves to the road after `qc`'s, a CommitQC formed here or verified by the
+    /// caller.
+    pub fn on_commit_qc(&mut self, qc: CommitQc) -> Result<Step> {
+        let index = qc
+            .vote
+            .as_ref()
+            .and_then(|v| v.header.as_ref())
+            .and_then(|h| h.index);
+        if index.is_none_or(|i| i < self.index()) {
+            return Ok(Step::default());
+        }
+        self.committed = Some(qc);
+        self.inner = Inner {
+            index: Some(self.index()),
+            ..Inner::default()
+        };
+        self.timeout = None;
+        self.advanced()
+    }
+
+    /// Takes a TimeoutQC that ends a view of the current road at or after the
+    /// current one.
+    pub fn on_timeout_qc(&mut self, qc: TimeoutQc) -> Result<Step> {
+        let index = qc
+            .votes
+            .first()
+            .and_then(|v| v.msg.as_ref()?.view.as_ref()?.index);
+        if index != Some(self.index()) {
+            return Ok(Step::default());
+        }
+        let view = verify_timeout_qc(&qc, &self.epoch, self.index())?;
+        if view < self.view() {
+            return Ok(Step::default());
+        }
+        self.inner = Inner {
+            index: Some(self.index()),
+            timeout_qc: Some(qc.clone()),
+            ..Inner::default()
+        };
+        self.timeout = Some(view);
+        let mut step = self.advanced()?;
+        step.send.insert(0, Out::TimeoutQc(qc));
+        Ok(step)
+    }
+
+    /// Clears what belongs to earlier views and takes up a proposal held for
+    /// the new one.
+    fn advanced(&mut self) -> Result<Step> {
+        let cur = self.view();
+        self.prepares.prune(cur);
+        self.commits.prune(cur);
+        self.timeouts.prune(cur);
+        self.proposals.retain(|v, _| *v >= cur);
+        let mut step = self.persisted();
+        if let Some(p) = self.proposals.remove(&cur) {
+            step.merge(self.on_proposal(p)?);
+        }
+        Ok(step)
+    }
+
+    /// Prepare-votes for the leader's proposal of the current view, holding a
+    /// proposal for a later view until this validator reaches it.
+    pub fn on_proposal(&mut self, p: FullProposal) -> Result<Step> {
+        let Some(view) = p
+            .proposal
+            .as_ref()
+            .and_then(|s| s.msg.as_ref())
+            .and_then(|m| {
+                let h = m.header.as_ref()?;
+                Some(View {
+                    epoch: h.epoch_index?,
+                    index: h.index?,
+                    number: m.view_number?,
+                })
+            })
+        else {
+            return Ok(Step::default());
+        };
+        if !self.near(view) {
+            return Ok(Step::default());
+        }
+        if view != self.view() {
+            self.proposals.insert(view, p);
+            return Ok(Step::default());
+        }
+        let proposal = verify_full_proposal(&p, &self.spec())?;
+        if self.inner.timeout_vote.is_some() || self.inner.prepare_vote.is_some() {
+            return Ok(Step::default());
+        }
+        let vote = PrepareVote {
+            header: proposal.header,
+            view_number: proposal.view_number,
+        };
+        let signed = SignedPrepareVote {
+            sig: signature(&self.seed, &msg_hash(MsgKind::PrepareVote, &vote)),
+            msg: Some(vote),
+        };
+        self.inner.prepare_vote = Some(signed.clone());
+        let mut step = self.persisted();
+        step.send.push(Out::Prepare(signed.clone()));
+        step.merge(self.on_prepare_vote(signed)?);
+        Ok(step)
+    }
+
+    /// Counts a prepare vote, commit-voting once they form a PrepareQC.
+    pub fn on_prepare_vote(&mut self, v: SignedPrepareVote) -> Result<Step> {
+        let (signer, vote, view) = verify_prepare_vote(&v, &self.epoch)?;
+        if !self.near(view) {
+            return Ok(Step::default());
+        }
+        let bucket = msg_hash(MsgKind::PrepareVote, &vote);
+        let quorum = self.epoch.committee.quorum();
+        let Some(votes) = self
+            .prepares
+            .add(view, signer, self.weight(&signer), bucket, v, quorum)
+        else {
+            return Ok(Step::default());
+        };
+        let qc = PrepareQc {
+            sigs: votes.into_iter().filter_map(|v| v.sig).collect(),
+            vote: Some(vote),
+        };
+        self.on_prepare_qc(qc, view)
+    }
+
+    fn on_prepare_qc(&mut self, qc: PrepareQc, view: View) -> Result<Step> {
+        let i = &self.inner;
+        if view != self.view() || i.timeout_vote.is_some() || i.prepare_qc.is_some() {
+            return Ok(Step::default());
+        }
+        let p = qc.vote.as_ref().unwrap();
+        let vote = CommitVote {
+            header: p.header.clone(),
+            view_number: p.view_number,
+        };
+        let signed = SignedCommitVote {
+            sig: signature(&self.seed, &msg_hash(MsgKind::CommitVote, &vote)),
+            msg: Some(vote),
+        };
+        self.inner.prepare_qc = Some(qc);
+        self.inner.commit_vote = Some(signed.clone());
+        let mut step = self.persisted();
+        step.send.push(Out::Commit(signed.clone()));
+        step.merge(self.on_commit_vote(signed)?);
+        Ok(step)
+    }
+
+    /// Counts a commit vote, finalising the road once they form a CommitQC.
+    pub fn on_commit_vote(&mut self, v: SignedCommitVote) -> Result<Step> {
+        let (signer, vote, view) = verify_commit_vote(&v, &self.epoch)?;
+        if !self.near(view) {
+            return Ok(Step::default());
+        }
+        let bucket = msg_hash(MsgKind::CommitVote, &vote);
+        let quorum = self.epoch.committee.quorum();
+        let Some(votes) = self
+            .commits
+            .add(view, signer, self.weight(&signer), bucket, v, quorum)
+        else {
+            return Ok(Step::default());
+        };
+        let qc = CommitQc {
+            sigs: votes.into_iter().filter_map(|v| v.sig).collect(),
+            vote: Some(vote),
+        };
+        let mut step = self.on_commit_qc(qc.clone())?;
+        step.committed = Some(qc);
+        Ok(step)
+    }
+
+    /// Votes to end `view` if it is still current and this validator has not
+    /// already; the caller calls this once the view has run for its timeout.
+    pub fn on_view_timeout(&mut self, view: View) -> Result<Step> {
+        if view != self.view() || self.inner.timeout_vote.is_some() {
+            return Ok(Step::default());
+        }
+        let latest = self
+            .inner
+            .prepare_qc
+            .clone()
+            .or_else(|| self.inner.timeout_qc.as_ref()?.latest_prepare_qc.clone());
+        let vote = TimeoutVote {
+            view: Some(wire_view(view)),
+            latest_prepare_qc_view_number: latest
+                .as_ref()
+                .and_then(|q| q.vote.as_ref()?.view_number),
+        };
+        let full = FullTimeoutVote {
+            latest_prepare_qc: latest,
+            vote: Some(SignedTimeoutVote {
+                sig: signature(&self.seed, &msg_hash(MsgKind::TimeoutVote, &vote)),
+                msg: Some(vote),
+            }),
+        };
+        self.inner.timeout_vote = Some(full.clone());
+        let mut step = self.persisted();
+        step.send.push(Out::Timeout(full.clone()));
+        step.merge(self.on_timeout_vote(full)?);
+        Ok(step)
+    }
+
+    /// Counts a timeout vote, moving to the next view once they form a TimeoutQC.
+    pub fn on_timeout_vote(&mut self, v: FullTimeoutVote) -> Result<Step> {
+        let (signer, view) = verify_full_timeout_vote(&v, &self.epoch)?;
+        if !self.near(view) {
+            return Ok(Step::default());
+        }
+        let quorum = self.epoch.committee.quorum();
+        let Some(votes) = self.timeouts.add(
+            view,
+            signer,
+            self.weight(&signer),
+            Hash::default(),
+            v,
+            quorum,
+        ) else {
+            return Ok(Step::default());
+        };
+        let number =
+            |v: &FullTimeoutVote| v.vote.as_ref()?.msg.as_ref()?.latest_prepare_qc_view_number;
+        let latest = votes
+            .iter()
+            .filter(|v| number(v).is_some())
+            .max_by_key(|v| number(v))
+            .and_then(|v| v.latest_prepare_qc.clone());
+        let qc = TimeoutQc {
+            latest_prepare_qc: latest,
+            votes: votes.into_iter().filter_map(|v| v.vote).collect(),
+        };
+        self.on_timeout_qc(qc)
+    }
+
+    /// The proposal for the current view if this validator leads it and has
+    /// not proposed in it yet. `lane_qcs` are verified LaneQCs by lane
+    /// validator; the caller then hands the proposal to `on_proposal` too.
+    pub fn propose(
+        &mut self,
+        now: SystemTime,
+        lane_qcs: &HashMap<[u8; 32], LaneQc>,
+    ) -> Result<Option<FullProposal>> {
+        let view = self.view();
+        if self.leader() != self.key || self.proposed == Some(view) {
+            return Ok(None);
+        }
+        let timeout_qc = self.inner.timeout_qc.clone();
+        let (header, qcs) = match timeout_qc
+            .as_ref()
+            .and_then(|q| q.latest_prepare_qc.as_ref())
+        {
+            Some(pqc) => (
+                pqc.vote.as_ref().unwrap().header.clone().unwrap(),
+                Vec::new(),
+            ),
+            None => self.build(now, lane_qcs)?,
+        };
+        let msg = Proposal {
+            header: Some(header),
+            view_number: Some(view.number),
+        };
+        self.proposed = Some(view);
+        Ok(Some(FullProposal {
+            lane_qcs: qcs,
+            app_qc: None,
+            timeout_qc,
+            proposal: Some(SignedProposal {
+                sig: signature(&self.seed, &msg_hash(MsgKind::Proposal, &msg)),
+                msg: Some(msg),
+            }),
+        }))
+    }
+
+    /// A new road header extending each lane to its LaneQC, as far as a
+    /// proposal may.
+    fn build(
+        &self,
+        now: SystemTime,
+        lane_qcs: &HashMap<[u8; 32], LaneQc>,
+    ) -> Result<(RoadBlockHeader, Vec<LaneQc>)> {
+        let spec = self.spec();
+        let range = spec.timestamps()?;
+        let t = now_nanos(now).clamp(*range.start(), *range.end());
+        let (mut ranges, mut qcs) = (Vec::new(), Vec::new());
+        for m in self.epoch.committee.members() {
+            let (_, first, prev) = lane_range(spec.committed, (m.key, m.joined))?;
+            let (mut next, mut last) = (first, prev);
+            if let Some(qc) = lane_qcs.get(&m.key) {
+                let header = qc.vote.as_ref().unwrap();
+                let end = header.block_number.unwrap() + 1;
+                if end > first && end - first <= MAX_LANE_RANGE {
+                    (next, last) = (end, block_header_hash(header)?);
+                    qcs.push(qc.clone());
+                }
+            }
+            ranges.push(LaneRange {
+                first: Some(first),
+                next: Some(next),
+                last_hash: Some(last.to_vec()),
+                lane_id: Some(LaneId {
+                    validator: Some(PublicKey {
+                        ed25519: Some(m.key.to_vec()),
+                    }),
+                    joined: Some(m.joined),
+                }),
+            });
+        }
+        let header = road_header(&RoadBlockHeader {
+            timestamp: Some(Timestamp {
+                seconds: Some(t.div_euclid(1_000_000_000) as i64),
+                nanos: Some(t.rem_euclid(1_000_000_000) as i32),
+            }),
+            lane_ranges: ranges,
+            epoch_index: Some(self.epoch.index),
+            index: Some(self.index()),
+        })?;
+        Ok((header, qcs))
+    }
+}

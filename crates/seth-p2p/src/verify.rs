@@ -812,4 +812,76 @@ pub(crate) mod tests {
             );
         }
     }
+
+    /// A proposal, its PrepareQC, a TimeoutQC over it and the reproposal that
+    /// follows, all built and accepted by sei-tendermint.
+    #[test]
+    fn views_match_sei_tendermint() {
+        use crate::autobahn::{Consensus, ConsensusMsg};
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/views.json")).unwrap();
+        let raw = |k: &str| hex::decode(v[k].as_str().unwrap()).unwrap();
+        let msg = |k: &str| ConsensusMsg::decode(&raw(k)[..]).unwrap().t.unwrap();
+        let members = v["Members"].as_array().unwrap().iter().map(|m| Member {
+            key: hex::decode(m["Key"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            joined: m["Joined"].as_u64().unwrap(),
+            weight: m["Weight"].as_u64().unwrap(),
+        });
+        let e: Vec<u64> = serde_json::from_value(v["Epoch"].clone()).unwrap();
+        let ep = Epoch {
+            index: e[0],
+            first_road: e[1],
+            next_road: e[2],
+            committee: Committee::new(members.collect()).unwrap(),
+        };
+        let genesis = Timestamp {
+            seconds: v["Genesis"].as_i64(),
+            nanos: Some(0),
+        };
+        let view = View {
+            epoch: e[0],
+            index: e[1],
+            number: 0,
+        };
+        let mut vs = ViewSpec {
+            epoch: &ep,
+            committed: None,
+            genesis: &genesis,
+            view,
+            timeout: None,
+            view_timeout: std::time::Duration::from_millis(1500),
+        };
+        let Consensus::Proposal(p) = msg("Proposal") else {
+            panic!()
+        };
+        verify_full_proposal(&p, &vs).unwrap();
+        vs.view_timeout = std::time::Duration::ZERO;
+        assert!(verify_full_proposal(&p, &vs).is_err());
+
+        let pqc = PrepareQc::decode(&raw("PrepareQC")[..]).unwrap();
+        assert_eq!(verify_prepare_qc(&pqc, &ep).unwrap(), view);
+        let Consensus::TimeoutVote(tv) = msg("TimeoutVote") else {
+            panic!()
+        };
+        assert_eq!(verify_full_timeout_vote(&tv, &ep).unwrap().1, view);
+        let Consensus::TimeoutQc(tqc) = msg("TimeoutQC") else {
+            panic!()
+        };
+        assert_eq!(verify_timeout_qc(&tqc, &ep, view.index).unwrap(), view);
+        assert!(verify_timeout_qc(&tqc, &ep, view.index + 1).is_err());
+
+        let Consensus::Proposal(rp) = msg("Reproposal") else {
+            panic!()
+        };
+        vs.view = view.next();
+        vs.view_timeout = std::time::Duration::from_millis(1500);
+        assert!(verify_full_proposal(&rp, &vs).is_err());
+        vs.timeout = Some(view);
+        let want = p.proposal.unwrap().msg.unwrap();
+        let got = verify_full_proposal(&rp, &vs).unwrap();
+        assert_eq!((got.header, got.view_number), (want.header, Some(1)));
+    }
 }

@@ -54,7 +54,7 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--fi
                      [--gas-limit GAS] [--chain-id ID] [--data DIR] [--metrics host:port] \
                      [--store redb|changelog] [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX] [--unsafe-skip-upgrades H[,H...]] \
-                     [--giga-test-upgrades] [--validator-key FILE --validator-listen host:port \
+                     [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
                      --validator-addr host:port --evm-rpc URL --genesis FILE [--view-timeout-ms MS]]";
 /// Roads of history kept without `--history`.
 const HISTORY: u64 = 100_000;
@@ -616,6 +616,7 @@ async fn run() -> std::result::Result<(), String> {
     let (mut v_key, mut v_listen, mut v_addr, mut evm_rpc, mut genesis) =
         (None, None, None, None, None);
     let mut view_timeout = Duration::from_millis(1500);
+    let mut node_key = None;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(USAGE);
         match arg.as_str() {
@@ -649,6 +650,7 @@ async fn run() -> std::result::Result<(), String> {
                 let hash = hex::decode(value()?).ok().and_then(|h| h.try_into().ok());
                 app_hash = Some(hash.ok_or(USAGE)?);
             }
+            "--node-key" => node_key = Some(PathBuf::from(value()?)),
             "--validator-key" => v_key = Some(PathBuf::from(value()?)),
             "--validator-listen" => v_listen = Some(value()?),
             "--validator-addr" => v_addr = Some(value()?),
@@ -754,7 +756,11 @@ async fn run() -> std::result::Result<(), String> {
         chain.recorder = Some(Arc::new(Recorder::spawn(store.clone())));
         chain.store = Some(store);
     }
-    let seed = seed(data.as_deref()).map_err(|e| format!("node key: {e}"))?;
+    let seed = match &node_key {
+        Some(path) => seth_validator::key::load_node(path),
+        None => seed(data.as_deref()),
+    };
+    let seed = seed.map_err(|e| format!("node key: {e}"))?;
     if let (Some(opts), Some(dir)) = (&validator, &data) {
         let epoch = chain.epochs.epoch(chain.next);
         let epoch = epoch.ok_or_else(|| format!("no committee for road {}", chain.next))?;

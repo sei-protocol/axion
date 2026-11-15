@@ -14,6 +14,16 @@ const PUBLIC_KEY: &str = "tendermint/PubKeyEd25519";
 /// Reads the ed25519 seed from the key file at `path`, checking that the
 /// public key it records is the seed's.
 pub fn load(path: &Path) -> Result<[u8; 32]> {
+    read(path, true)
+}
+
+/// Reads the ed25519 seed from a sei-tendermint `node_key.json`, which
+/// records no public key.
+pub fn load_node(path: &Path) -> Result<[u8; 32]> {
+    read(path, false)
+}
+
+fn read(path: &Path, with_public: bool) -> Result<[u8; 32]> {
     let bad = |what: &str| {
         Error::new(
             ErrorKind::InvalidData,
@@ -35,7 +45,10 @@ pub fn load(path: &Path) -> Result<[u8; 32]> {
             .map_err(|e| bad(&format!("{field}: {e}")))
     };
     let secret = bytes("priv_key", SECRET_KEY)?;
-    let public = bytes("pub_key", PUBLIC_KEY)?;
+    let public = match with_public {
+        true => bytes("pub_key", PUBLIC_KEY)?,
+        false => secret.get(32..).unwrap_or_default().to_vec(),
+    };
     let (Ok(seed), Ok(public)) = (
         <[u8; 32]>::try_from(secret.get(..32).unwrap_or_default()),
         <[u8; 32]>::try_from(public.as_slice()),
@@ -70,5 +83,23 @@ mod tests {
         assert_eq!(load(&path).unwrap(), seed);
         std::fs::write(&path, file(seed, ed25519::public(&[8; 32]))).unwrap();
         assert!(load(&path).is_err());
+    }
+
+    #[test]
+    fn loads_a_sei_tendermint_node_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node_key.json");
+        let seed = [7; 32];
+        let secret = |public: [u8; 32]| [seed, public].concat();
+        let file = |public| {
+            format!(
+                r#"{{"priv_key":{{"type":"{SECRET_KEY}","value":"{}"}}}}"#,
+                STANDARD.encode(secret(public))
+            )
+        };
+        std::fs::write(&path, file(ed25519::public(&seed))).unwrap();
+        assert_eq!(load_node(&path).unwrap(), seed);
+        std::fs::write(&path, file(ed25519::public(&[8; 32]))).unwrap();
+        assert!(load_node(&path).is_err());
     }
 }

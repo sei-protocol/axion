@@ -394,7 +394,7 @@ fn open_shard(dir: &Path, committed: u64) -> Result<(Log, Map)> {
     }
     let path = dir.join(LOG);
     let bytes = read(&path)?;
-    let (found, _) = frames(&bytes);
+    let (found, end) = frames(&bytes);
     let mut kept = 0;
     for (seq, payload, end) in found {
         if seq > committed {
@@ -404,6 +404,16 @@ fn open_shard(dir: &Path, committed: u64) -> Result<(Log, Map)> {
             apply(&mut rows, payload)?;
         }
         kept = end;
+    }
+    // A save's frames are synced before its tip, so only frames of the
+    // pending save may be torn.
+    if kept == end {
+        if let Some(seq) = bytes.get(end + 4..end + 12) {
+            let seq = u64::from_le_bytes(array(seq)?);
+            if seq <= committed {
+                return Err(format!("{}: corrupt frame of save {seq}", dir.display()).into());
+            }
+        }
     }
     let file = OpenOptions::new().create(true).append(true).open(&path)?;
     truncate(&file, kept, bytes.len())?;
@@ -708,6 +718,24 @@ mod tests {
         drop(state);
         let state = ChangelogState::open(&dir).unwrap();
         assert_eq!(state.rows.get(&keys[1]), Some(row(3)));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_corrupt_committed_frame() {
+        let dir = dir("corrupt");
+        let keys = keys(1);
+        {
+            let state = ChangelogState::open(&dir).unwrap();
+            state.start_at(5, &tip(0), &LtHash::new()).unwrap();
+            save(&state, 7, &[(keys[0].clone(), Some(row(1)))]);
+        }
+        let log = dir.join(format!("s{}", shard(&keys[0]))).join(LOG);
+        let mut bytes = fs::read(&log).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&log, bytes).unwrap();
+        let opened = ChangelogState::open(&dir).err().unwrap().to_string();
+        assert!(opened.contains("corrupt frame of save 2"), "{opened}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

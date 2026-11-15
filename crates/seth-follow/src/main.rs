@@ -1249,6 +1249,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn refuses_the_state_of_another_backend() {
+        let dir = env::temp_dir().join(format!("seth-follow-backends-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        drop(Backend::Changelog.open(&dir).unwrap());
+        assert!(Backend::Redb.open(&dir).is_err());
+        assert!(Backend::Redb.build(&dir, |_| Ok(())).is_err());
+        Backend::Changelog.open(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn reads_saved_rows_from(backend: Backend) {
         let dir = env::temp_dir().join(format!("seth-follow-{backend:?}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();

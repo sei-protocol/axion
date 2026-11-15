@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{BufWriter, ErrorKind, Write};
 use std::ops::Bound::{Included, Unbounded};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -23,12 +23,13 @@ use crate::store::{array, database_byte, database_of, hashes, RedbHistory};
 use crate::Computed;
 
 const SHARDS: usize = 8;
-const DIR: &str = "state";
+pub(crate) const DIR: &str = "state";
 const IMPORTING: &str = "importing-state";
 const TIPS: &str = "tips";
 const COMMITTEE: &str = "committee";
 const LOG: &str = "log";
 const SNAPSHOT: &str = "snapshot";
+const LOCK: &str = "lock";
 /// The smallest log that a shard rewrites into a snapshot.
 const MIN_SNAPSHOT: u64 = 64 << 20;
 /// Rows written per frame.
@@ -42,10 +43,9 @@ pub type ChangelogStore = Split<ChangelogState, RedbHistory>;
 /// Opens the store in `dir`: the state in its own directory and the history
 /// in redb.
 pub fn open(dir: &Path) -> Result<ChangelogStore> {
-    Ok(Split(
-        ChangelogState::open(&dir.join(DIR))?,
-        RedbHistory::open(dir)?,
-    ))
+    let state = ChangelogState::open(&dir.join(DIR))?;
+    File::open(dir)?.sync_all()?;
+    Ok(Split(state, RedbHistory::open(dir)?))
 }
 
 /// Builds the state for `dir` with `build` in a directory of its own, and
@@ -69,6 +69,8 @@ pub fn build(dir: &Path, build: impl FnOnce(&dyn State) -> Result<()>) -> Result
 /// The state kept in logs.
 pub struct ChangelogState {
     dir: PathBuf,
+    /// Held while open, so that one follower at a time uses the state.
+    _lock: File,
     rows: Arc<Shards>,
     logs: Vec<Mutex<Log>>,
     tips: Mutex<Log>,
@@ -93,6 +95,9 @@ struct Log {
 impl ChangelogState {
     fn open(dir: &Path) -> Result<Self> {
         fs::create_dir_all(dir)?;
+        let lock = File::create(dir.join(LOCK))?;
+        lock.try_lock()
+            .map_err(|e| format!("{}: in use by another follower: {e}", dir.display()))?;
         let (tips, last) = open_tips(dir)?;
         let committed = last.as_ref().map_or(0, |(seq, _)| *seq);
         let opened = thread::scope(|s| {
@@ -113,6 +118,7 @@ impl ChangelogState {
         File::open(dir)?.sync_all()?;
         Ok(Self {
             dir: dir.into(),
+            _lock: lock,
             rows: Arc::new(Shards(maps)),
             logs,
             tips: Mutex::new(tips),
@@ -318,28 +324,25 @@ impl Log {
 
     /// Writes `rows`, as of save `seq`, as the snapshot and empties the log.
     fn snapshot(&mut self, seq: u64, rows: &Map) -> Result<()> {
-        let mut frames = Vec::new();
+        let tmp = self.dir.join("snapshot.tmp");
+        let mut file = BufWriter::new(File::create(&tmp)?);
+        let mut written = 0;
         let mut payload = Vec::new();
         for (i, (key, row)) in rows.iter().enumerate() {
             put(&mut payload, key, Some(row))?;
-            if (i + 1) % FRAME_ROWS == 0 {
-                frames.push(frame(seq, &std::mem::take(&mut payload)));
+            if (i + 1) % FRAME_ROWS == 0 || i + 1 == rows.len() {
+                written += write_frame(&mut file, seq, &std::mem::take(&mut payload))?;
             }
         }
-        if !payload.is_empty() || frames.is_empty() {
-            frames.push(frame(seq, &payload));
+        if rows.is_empty() {
+            written += write_frame(&mut file, seq, &payload)?;
         }
-        let tmp = self.dir.join("snapshot.tmp");
-        let mut file = File::create(&tmp)?;
-        for frame in &frames {
-            file.write_all(frame)?;
-        }
-        file.sync_all()?;
+        file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         fs::rename(&tmp, self.dir.join(SNAPSHOT))?;
         File::open(&self.dir)?.sync_all()?;
         self.file.set_len(0)?;
         self.file.sync_all()?;
-        self.snapshot = frames.iter().map(|f| f.len() as u64).sum();
+        self.snapshot = written;
         self.bytes = 0;
         Ok(())
     }
@@ -417,6 +420,7 @@ fn open_shard(dir: &Path, committed: u64) -> Result<(Log, Map)> {
     }
     let file = OpenOptions::new().create(true).append(true).open(&path)?;
     truncate(&file, kept, bytes.len())?;
+    File::open(dir)?.sync_all()?;
     let log = Log {
         dir: dir.into(),
         file,
@@ -591,6 +595,13 @@ fn read(path: &Path) -> Result<Vec<u8>> {
 }
 
 /// Replaces the file `name` in `dir` with `bytes`, durably.
+/// Writes a frame of `payload` as of save `seq`, returning its length.
+fn write_frame(out: &mut impl Write, seq: u64, payload: &[u8]) -> Result<u64> {
+    let frame = frame(seq, payload);
+    out.write_all(&frame)?;
+    Ok(frame.len() as u64)
+}
+
 fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let tmp = dir.join(format!("{name}.tmp"));
     let mut file = File::create(&tmp)?;
@@ -768,6 +779,16 @@ mod tests {
         assert_eq!(state.rows.get(&keys[0]), None);
         assert_eq!(state.rows.get(&keys[1]), Some(row(2)));
         assert_eq!(state.rows.get(&keys[2]), Some(row(1)));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_a_second_follower_out() {
+        let dir = dir("locked");
+        let state = ChangelogState::open(&dir).unwrap();
+        assert!(ChangelogState::open(&dir).is_err());
+        drop(state);
+        ChangelogState::open(&dir).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 

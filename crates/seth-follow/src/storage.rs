@@ -11,7 +11,7 @@ use seth_giga::block::Tip;
 use seth_lthash::LtHash;
 
 use crate::history::Road;
-use crate::store::RedbStore;
+use crate::store::{self, RedbStore};
 use crate::{changelog, Computed};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -167,6 +167,7 @@ impl Backend {
     }
 
     pub fn open(self, dir: &Path) -> Result<Box<dyn Store>> {
+        self.check(dir)?;
         Ok(match self {
             Self::Redb => Box::new(RedbStore::open(dir)?),
             Self::Changelog => Box::new(changelog::open(dir)?),
@@ -176,9 +177,26 @@ impl Backend {
     /// Builds the state for `dir` with `build` apart from it, and moves it
     /// into place only if `build` succeeds.
     pub fn build(self, dir: &Path, build: impl FnOnce(&dyn State) -> Result<()>) -> Result<()> {
+        self.check(dir)?;
         match self {
             Self::Redb => RedbStore::build(dir, build),
             Self::Changelog => changelog::build(dir, build),
         }
+    }
+
+    /// Refuses `dir` if it holds the state of another backend.
+    fn check(self, dir: &Path) -> Result<()> {
+        let (other, name) = match self {
+            Self::Redb => (changelog::DIR, "changelog"),
+            Self::Changelog => (store::FILE, "redb"),
+        };
+        if dir.join(other).exists() {
+            return Err(format!(
+                "{} holds a {name} state; pass --store {name}",
+                dir.display()
+            )
+            .into());
+        }
+        Ok(())
     }
 }

@@ -39,7 +39,7 @@ const BLOCK_HASHES: TableDefinition<&[u8], u64> = TableDefinition::new("block_ha
 /// Transaction hash to its road and its index there.
 const TXS: TableDefinition<&[u8], (u64, u32)> = TableDefinition::new("txs");
 
-const FILE: &str = "state.redb";
+pub(crate) const FILE: &str = "state.redb";
 const HISTORY: &str = "history.redb";
 const IMPORTING: &str = "importing.redb";
 const IMPORTING_HISTORY: &str = "importing-history.redb";

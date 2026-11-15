@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use seth_p2p::autobahn::Timestamp;
 use seth_p2p::giga::{client_config, server_config};
-use seth_p2p::handshake::{handshake_as_validator, Peer as Remote, Validator};
+use seth_p2p::handshake::{handshake_as_validator, node_id, Peer as Remote, Validator};
 use seth_p2p::mux::Mux;
 use seth_p2p::verify::Epoch;
 use seth_p2p::{ed25519, serve};
@@ -74,7 +74,7 @@ pub async fn start(
         node: node.clone(),
         key,
         node_seed,
-        addr: opts.addr.clone(),
+        addr: advertised(&opts.addr, &node_seed),
         evm_rpc: opts.evm_rpc.clone(),
         epoch,
     };
@@ -94,6 +94,16 @@ pub async fn start(
         tokio::spawn(me.clone().dial(peer.clone()));
     }
     Ok(node)
+}
+
+/// The address in sei-tendermint's `mconn://<node id>@host:port` form, which
+/// its peers require and sign over.
+fn advertised(addr: &str, node_seed: &[u8; 32]) -> String {
+    let addr = addr.strip_prefix("mconn://").unwrap_or(addr);
+    if addr.contains('@') {
+        return format!("mconn://{addr}");
+    }
+    format!("mconn://{}@{addr}", node_id(&ed25519::public(node_seed)))
 }
 
 struct Me {
@@ -211,7 +221,17 @@ fn parse_time(s: &str) -> Option<Timestamp> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_time;
+    use super::{advertised, ed25519, node_id, parse_time};
+
+    #[test]
+    fn advertises_the_node_id() {
+        let seed = [7; 32];
+        let id = node_id(&ed25519::public(&seed));
+        let want = format!("mconn://{id}@v-3:26656");
+        assert_eq!(advertised("v-3:26656", &seed), want);
+        assert_eq!(advertised(&want, &seed), want);
+        assert_eq!(advertised(&format!("{id}@v-3:26656"), &seed), want);
+    }
 
     #[test]
     fn parses_rfc3339_utc() {

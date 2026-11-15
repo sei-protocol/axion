@@ -24,9 +24,8 @@ use seth_lthash::LtHash;
 use seth_state_layout::flat::Database;
 
 use crate::history::{self, Road};
+use crate::storage::{History, Result, Saved, State};
 use crate::Computed;
-
-pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Physical key to the database byte followed by the stored value.
 const ROWS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("rows");
@@ -40,21 +39,17 @@ const BLOCK_HASHES: TableDefinition<&[u8], u64> = TableDefinition::new("block_ha
 /// Transaction hash to its road and its index there.
 const TXS: TableDefinition<&[u8], (u64, u32)> = TableDefinition::new("txs");
 
-/// A saved follower: the next road, the last checked road, the tip, the
-/// unchecked roads' hashes and the state.
-pub type Saved = (u64, u64, Tip, BTreeMap<u64, Computed>, FlatState);
-
 const FILE: &str = "state.redb";
 const HISTORY: &str = "history.redb";
 const IMPORTING: &str = "importing.redb";
 const IMPORTING_HISTORY: &str = "importing-history.redb";
 
-pub struct Store {
+pub struct RedbStore {
     state: redb::Database,
     history: redb::Database,
 }
 
-impl Store {
+impl RedbStore {
     pub fn open(dir: &Path) -> Result<Self> {
         let state = redb::Database::create(dir.join(FILE))?;
         let history = redb::Database::create(dir.join(HISTORY))?;
@@ -65,7 +60,7 @@ impl Store {
     /// Builds a store for `dir` with `build`, in a file of its own, and
     /// moves it into place only if `build` succeeds. Whatever was there is
     /// replaced, so the caller checks first that it holds nothing.
-    pub fn build(dir: &Path, build: impl FnOnce(&Store) -> Result<()>) -> Result<()> {
+    pub fn build(dir: &Path, build: impl FnOnce(&dyn State) -> Result<()>) -> Result<()> {
         let (path, history) = (dir.join(IMPORTING), dir.join(IMPORTING_HISTORY));
         for path in [&path, &history] {
             match fs::remove_file(path) {
@@ -88,181 +83,10 @@ impl Store {
         fs::rename(&path, dir.join(FILE))?;
         Ok(File::open(dir)?.sync_all()?)
     }
+}
 
-    /// Writes the `changes` to the rows and replaces the tip, its lattice
-    /// hash and the unchecked roads, once every road recorded so far is on
-    /// disk. Returns the saved rows, to read the state from.
-    pub fn write<'a>(
-        &self,
-        (next, checked, tip): (u64, u64, &Tip),
-        unchecked: impl Iterator<Item = (&'a u64, &'a Computed)>,
-        changes: impl Iterator<Item = (&'a [u8], Option<&'a Row>)>,
-        lattice: &LtHash,
-    ) -> Result<Arc<dyn Rows>> {
-        self.history.begin_write()?.commit()?;
-        let txn = self.state.begin_write()?;
-        {
-            let mut rows = txn.open_table(ROWS)?;
-            let mut row = Vec::new();
-            for (key, stored) in changes {
-                match stored {
-                    Some((database, value)) => {
-                        row.clear();
-                        row.push(database_byte(*database));
-                        row.extend_from_slice(value);
-                        rows.insert(key, row.as_slice())?;
-                    }
-                    None => {
-                        rows.remove(key)?;
-                    }
-                }
-            }
-            txn.delete_table(UNCHECKED)?;
-            let mut table = txn.open_table(UNCHECKED)?;
-            for (road, c) in unchecked {
-                table.insert(
-                    road,
-                    [c.app, c.state, c.bud, c.receipts].concat().as_slice(),
-                )?;
-            }
-            let mut meta = txn.open_table(META)?;
-            put_tip(&mut meta, (next, checked, tip), lattice)?;
-        }
-        txn.commit()?;
-        snapshot(&self.state.begin_read()?)
-    }
-
-    /// Writes `rows` into an empty store, in a transaction per batch. The
-    /// store holds no state until [`Store::start_at`] saves a tip over them.
-    pub fn import(&self, rows: impl Iterator<Item = Result<(Vec<u8>, Row)>>) -> Result<()> {
-        let mut rows = rows.peekable();
-        while rows.peek().is_some() {
-            let txn = self.state.begin_write()?;
-            {
-                let mut table = txn.open_table(ROWS)?;
-                let mut row = Vec::new();
-                for item in rows.by_ref().take(IMPORT_BATCH) {
-                    let (key, (database, value)) = item?;
-                    row.clear();
-                    row.push(database_byte(database));
-                    row.extend_from_slice(&value);
-                    table.insert(key.as_slice(), row.as_slice())?;
-                }
-            }
-            txn.commit()?;
-        }
-        Ok(())
-    }
-
-    /// Saves the rows as they are as the checked state of `road`.
-    pub fn start_at(&self, road: u64, tip: &Tip, lattice: &LtHash) -> Result<()> {
-        let next = road.checked_add(1).ok_or("road out of range")?;
-        let txn = self.state.begin_write()?;
-        {
-            txn.open_table(UNCHECKED)?;
-            put_tip(&mut txn.open_table(META)?, (next, road, tip), lattice)?;
-        }
-        Ok(txn.commit()?)
-    }
-
-    /// Fails unless `committee` is the one saved: the state was checked
-    /// against that committee only. Saves it on first use, which must be on
-    /// a `fresh` store, one that started empty or was just imported.
-    pub fn check_committee(&self, committee: &[u8], fresh: bool) -> Result<()> {
-        let txn = self.state.begin_write()?;
-        {
-            let mut meta = txn.open_table(META)?;
-            if let Some(saved) = meta.get("committee")? {
-                if saved.value() != committee {
-                    return Err(
-                        "the network's committee, first road, chain ID or gas limit \
-                         differs from the one this state followed"
-                            .into(),
-                    );
-                }
-                return Ok(());
-            }
-            if !fresh {
-                return Err("the state was saved without the committee it followed; \
-                            import it again or start from an empty directory"
-                    .into());
-            }
-            meta.insert("committee", committee)?;
-        }
-        Ok(txn.commit()?)
-    }
-
-    /// Whether a tip was saved, even one that no longer loads. Rows without
-    /// one are an import that did not finish.
-    pub fn has_tip(&self) -> Result<bool> {
-        match self.state.begin_read()?.open_table(META) {
-            Ok(meta) => Ok(meta.get("next")?.is_some()),
-            Err(TableError::TableDoesNotExist(_)) => Ok(false),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    /// Records an executed road for the RPC and drops the roads below
-    /// `keep_from`. The record becomes durable with the next save; one lost
-    /// in a crash is recorded again when its road executes again.
-    pub fn record(&self, road: &Road, keep_from: u64) -> Result<()> {
-        let mut txn = self.history.begin_write()?;
-        txn.set_durability(Durability::None)?;
-        prune(&txn, keep_from)?;
-        {
-            txn.open_table(ROADS)?
-                .insert(road.number, history::encode(road).as_slice())?;
-            txn.open_table(BLOCK_HASHES)?
-                .insert(road.hash.as_slice(), road.number)?;
-            let mut txs = txn.open_table(TXS)?;
-            for (index, receipt) in road.receipts.iter().enumerate() {
-                let index = u32::try_from(index)?;
-                txs.insert(receipt.tx_hash.as_slice(), (road.number, index))?;
-            }
-        }
-        Ok(txn.commit()?)
-    }
-
-    /// The recorded road `number`.
-    pub fn road(&self, number: u64) -> Result<Option<Road>> {
-        let txn = self.history.begin_read()?;
-        let Some(roads) = open(&txn, ROADS)? else {
-            return Ok(None);
-        };
-        let road = roads.get(number)?;
-        road.map(|road| history::decode(road.value())).transpose()
-    }
-
-    /// The recorded road whose block hash is `hash`.
-    pub fn road_by_hash(&self, hash: &[u8; 32]) -> Result<Option<Road>> {
-        let txn = self.history.begin_read()?;
-        let Some(hashes) = open(&txn, BLOCK_HASHES)? else {
-            return Ok(None);
-        };
-        let Some(number) = hashes.get(hash.as_slice())? else {
-            return Ok(None);
-        };
-        self.road(number.value())
-    }
-
-    /// The recorded road holding transaction `hash`, and its index there.
-    pub fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>> {
-        let txn = self.history.begin_read()?;
-        let Some(txs) = open(&txn, TXS)? else {
-            return Ok(None);
-        };
-        let Some(at) = txs.get(hash.as_slice())? else {
-            return Ok(None);
-        };
-        let (number, index) = at.value();
-        let road = self
-            .road(number)?
-            .ok_or("indexed transaction without its road")?;
-        Ok(Some((road, index as usize)))
-    }
-
-    /// The last save, or `None` if nothing was saved yet.
-    pub fn load(&self) -> Result<Option<Saved>> {
+impl State for RedbStore {
+    fn load(&self) -> Result<Option<Saved>> {
         let txn = self.state.begin_read()?;
         let meta = match txn.open_table(META) {
             Ok(meta) if meta.get("next")?.is_some() => meta,
@@ -313,6 +137,166 @@ impl Store {
         let lattice = LtHash::from_bytes(&array(&get("lattice")?)?);
         let state = FlatState::over(snapshot(&txn)?, lattice);
         Ok(Some((next, checked, tip, computed, state)))
+    }
+
+    fn has_tip(&self) -> Result<bool> {
+        match self.state.begin_read()?.open_table(META) {
+            Ok(meta) => Ok(meta.get("next")?.is_some()),
+            Err(TableError::TableDoesNotExist(_)) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn check_committee(&self, committee: &[u8], fresh: bool) -> Result<()> {
+        let txn = self.state.begin_write()?;
+        {
+            let mut meta = txn.open_table(META)?;
+            if let Some(saved) = meta.get("committee")? {
+                if saved.value() != committee {
+                    return Err(
+                        "the network's committee, first road, chain ID or gas limit \
+                         differs from the one this state followed"
+                            .into(),
+                    );
+                }
+                return Ok(());
+            }
+            if !fresh {
+                return Err("the state was saved without the committee it followed; \
+                            import it again or start from an empty directory"
+                    .into());
+            }
+            meta.insert("committee", committee)?;
+        }
+        Ok(txn.commit()?)
+    }
+
+    fn import(&self, rows: &mut dyn Iterator<Item = Result<(Vec<u8>, Row)>>) -> Result<()> {
+        let mut rows = rows.peekable();
+        while rows.peek().is_some() {
+            let txn = self.state.begin_write()?;
+            {
+                let mut table = txn.open_table(ROWS)?;
+                let mut row = Vec::new();
+                for item in rows.by_ref().take(IMPORT_BATCH) {
+                    let (key, (database, value)) = item?;
+                    row.clear();
+                    row.push(database_byte(database));
+                    row.extend_from_slice(&value);
+                    table.insert(key.as_slice(), row.as_slice())?;
+                }
+            }
+            txn.commit()?;
+        }
+        Ok(())
+    }
+
+    fn start_at(&self, road: u64, tip: &Tip, lattice: &LtHash) -> Result<()> {
+        let next = road.checked_add(1).ok_or("road out of range")?;
+        let txn = self.state.begin_write()?;
+        {
+            txn.open_table(UNCHECKED)?;
+            put_tip(&mut txn.open_table(META)?, (next, road, tip), lattice)?;
+        }
+        Ok(txn.commit()?)
+    }
+
+    fn write<'a>(
+        &self,
+        (next, checked, tip): (u64, u64, &Tip),
+        unchecked: &mut dyn Iterator<Item = (&'a u64, &'a Computed)>,
+        changes: &mut dyn Iterator<Item = (&'a [u8], Option<&'a Row>)>,
+        lattice: &LtHash,
+    ) -> Result<Arc<dyn Rows>> {
+        let txn = self.state.begin_write()?;
+        {
+            let mut rows = txn.open_table(ROWS)?;
+            let mut row = Vec::new();
+            for (key, stored) in changes {
+                match stored {
+                    Some((database, value)) => {
+                        row.clear();
+                        row.push(database_byte(*database));
+                        row.extend_from_slice(value);
+                        rows.insert(key, row.as_slice())?;
+                    }
+                    None => {
+                        rows.remove(key)?;
+                    }
+                }
+            }
+            txn.delete_table(UNCHECKED)?;
+            let mut table = txn.open_table(UNCHECKED)?;
+            for (road, c) in unchecked {
+                table.insert(
+                    road,
+                    [c.app, c.state, c.bud, c.receipts].concat().as_slice(),
+                )?;
+            }
+            let mut meta = txn.open_table(META)?;
+            put_tip(&mut meta, (next, checked, tip), lattice)?;
+        }
+        txn.commit()?;
+        snapshot(&self.state.begin_read()?)
+    }
+}
+
+impl History for RedbStore {
+    fn record(&self, road: &Road, keep_from: u64) -> Result<()> {
+        let mut txn = self.history.begin_write()?;
+        txn.set_durability(Durability::None)?;
+        prune(&txn, keep_from)?;
+        {
+            txn.open_table(ROADS)?
+                .insert(road.number, history::encode(road).as_slice())?;
+            txn.open_table(BLOCK_HASHES)?
+                .insert(road.hash.as_slice(), road.number)?;
+            let mut txs = txn.open_table(TXS)?;
+            for (index, receipt) in road.receipts.iter().enumerate() {
+                let index = u32::try_from(index)?;
+                txs.insert(receipt.tx_hash.as_slice(), (road.number, index))?;
+            }
+        }
+        Ok(txn.commit()?)
+    }
+
+    fn road(&self, number: u64) -> Result<Option<Road>> {
+        let txn = self.history.begin_read()?;
+        let Some(roads) = open(&txn, ROADS)? else {
+            return Ok(None);
+        };
+        let road = roads.get(number)?;
+        road.map(|road| history::decode(road.value())).transpose()
+    }
+
+    fn road_by_hash(&self, hash: &[u8; 32]) -> Result<Option<Road>> {
+        let txn = self.history.begin_read()?;
+        let Some(hashes) = open(&txn, BLOCK_HASHES)? else {
+            return Ok(None);
+        };
+        let Some(number) = hashes.get(hash.as_slice())? else {
+            return Ok(None);
+        };
+        self.road(number.value())
+    }
+
+    fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>> {
+        let txn = self.history.begin_read()?;
+        let Some(txs) = open(&txn, TXS)? else {
+            return Ok(None);
+        };
+        let Some(at) = txs.get(hash.as_slice())? else {
+            return Ok(None);
+        };
+        let (number, index) = at.value();
+        let road = self
+            .road(number)?
+            .ok_or("indexed transaction without its road")?;
+        Ok(Some((road, index as usize)))
+    }
+
+    fn sync(&self) -> Result<()> {
+        Ok(self.history.begin_write()?.commit()?)
     }
 }
 

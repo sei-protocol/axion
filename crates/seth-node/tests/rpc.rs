@@ -192,6 +192,13 @@ async fn serves_the_ethereum_api() {
     let emitted = get("eth_newFilter", rpc_params![criteria]).await;
     let from_genesis = json!({"fromBlock": "earliest", "topics": [format!("0x{:064x}", 8)]});
     let unmatched = get("eth_newFilter", rpc_params![from_genesis]).await;
+    let genesis = json!({"fromBlock": "earliest", "toBlock": "earliest"});
+    let genesis = get("eth_newFilter", rpc_params![genesis]).await;
+    let bad_hash = json!({"blockHash": "0x01"});
+    assert!(client
+        .request::<Value, _>("eth_newFilter", rpc_params![bad_hash])
+        .await
+        .is_err());
     assert_ne!(blocks, emitted);
     assert_eq!(
         get("eth_getFilterChanges", rpc_params![blocks.clone()]).await,
@@ -249,6 +256,8 @@ async fn serves_the_ethereum_api() {
     let all = rpc_params![emitted.clone()];
     assert_eq!(get("eth_getFilterLogs", all).await, logs);
     let changes = rpc_params![unmatched.clone()];
+    assert_eq!(get("eth_getFilterChanges", changes).await, json!([]));
+    let changes = rpc_params![genesis.clone()];
     assert_eq!(get("eth_getFilterChanges", changes).await, json!([]));
     let uninstall = rpc_params![emitted.clone()];
     assert_eq!(get("eth_uninstallFilter", uninstall).await, json!(true));

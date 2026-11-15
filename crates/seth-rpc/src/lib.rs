@@ -452,6 +452,9 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
         .register_blocking_method("eth_newFilter", |params, rpc, _| {
             let criteria = arg(&args(&params), 0)?.clone();
             Matcher::new(&criteria)?;
+            if let Some(block) = criteria.get("blockHash").filter(|value| !value.is_null()) {
+                hash(block)?;
+            }
             let start = poll_start(&*rpc.chain(), &criteria)?;
             let id = rpc.filters.add(Some(criteria), start).map_err(failed)?;
             Ok::<_, ErrorObjectOwned>(json!(id))
@@ -1008,18 +1011,16 @@ fn no_filter() -> ErrorObjectOwned {
     failed("filter does not exist")
 }
 
-/// A block number a filter names as a number rather than a tag.
+/// A block number a filter names as a number or as `earliest`.
 fn numeric_bound(bound: Option<&Value>) -> Result<Option<u64>, ErrorObjectOwned> {
     match bound.filter(|bound| !bound.is_null()) {
         None => Ok(None),
         Some(Value::String(tag))
-            if matches!(
-                tag.as_str(),
-                "latest" | "pending" | "safe" | "finalized" | "earliest"
-            ) =>
+            if matches!(tag.as_str(), "latest" | "pending" | "safe" | "finalized") =>
         {
             Ok(None)
         }
+        Some(Value::String(tag)) if tag == "earliest" => Ok(Some(0)),
         Some(number) => u64_quantity(number).map(Some),
     }
 }
@@ -1032,10 +1033,7 @@ fn poll_start(node: &dyn Chain, criteria: &Value) -> Result<u64, ErrorObjectOwne
     if field("blockHash").is_some() {
         return Ok(0);
     }
-    let start = match field("fromBlock") {
-        Some(Value::String(tag)) if tag == "earliest" => 0,
-        from => numeric_bound(from)?.unwrap_or(node.head().number + 1),
-    };
+    let start = numeric_bound(field("fromBlock"))?.unwrap_or(node.head().number + 1);
     match numeric_bound(field("toBlock"))? {
         Some(to) if to < start => Err(invalid(format!(
             "toBlock {to} is before the filter's start block {start}"

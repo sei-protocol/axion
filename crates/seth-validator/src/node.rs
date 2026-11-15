@@ -344,18 +344,13 @@ impl Node {
     /// synced before the record for the road after it, which a restart keeps
     /// only once that CommitQC is on disk.
     fn handle(&self, st: &mut State, step: Step) -> Result<()> {
+        let epoch = st.epoch.index;
         if let Some(qc) = step.committed {
-            let epoch = st.epoch.index;
             self.committed(st, qc)?;
-            if st.epoch.index != epoch {
-                for m in std::mem::take(&mut st.refused) {
-                    if let Some(Ok(step)) = take(&mut st.consensus, m) {
-                        self.handle(st, step)?;
-                    }
-                }
-            }
         }
-        if let Some(inner) = &step.persist {
+        // Entering an epoch stores its own record; the old epoch's is stale.
+        let entered = st.epoch.index != epoch;
+        if let Some(inner) = step.persist.as_ref().filter(|_| !entered) {
             st.persisted.store(inner)?;
         }
         for o in step.send {
@@ -368,6 +363,13 @@ impl Node {
             self.send(st, ConsensusMsg { t: Some(t) });
         }
         self.changed.send_modify(|n| *n += 1);
+        if entered {
+            for m in std::mem::take(&mut st.refused) {
+                if let Some(Ok(step)) = take(&mut st.consensus, m) {
+                    self.handle(st, step)?;
+                }
+            }
+        }
         Ok(())
     }
 

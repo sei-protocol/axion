@@ -251,21 +251,23 @@ impl State for RedbState {
 }
 
 impl History for RedbHistory {
-    fn record(&self, road: &Road, keep_from: u64) -> Result<()> {
+    fn record(&self, roads: &[Road], keep_from: u64) -> Result<()> {
         let mut txn = self.0.begin_write()?;
         txn.set_durability(Durability::None)?;
-        prune(&txn, keep_from)?;
         {
-            txn.open_table(ROADS)?
-                .insert(road.number, history::encode(road).as_slice())?;
-            txn.open_table(BLOCK_HASHES)?
-                .insert(road.hash.as_slice(), road.number)?;
+            let mut table = txn.open_table(ROADS)?;
+            let mut hashes = txn.open_table(BLOCK_HASHES)?;
             let mut txs = txn.open_table(TXS)?;
-            for (index, receipt) in road.receipts.iter().enumerate() {
-                let index = u32::try_from(index)?;
-                txs.insert(receipt.tx_hash.as_slice(), (road.number, index))?;
+            for road in roads {
+                table.insert(road.number, history::encode(road).as_slice())?;
+                hashes.insert(road.hash.as_slice(), road.number)?;
+                for (index, receipt) in road.receipts.iter().enumerate() {
+                    let index = u32::try_from(index)?;
+                    txs.insert(receipt.tx_hash.as_slice(), (road.number, index))?;
+                }
             }
         }
+        prune(&txn, keep_from)?;
         Ok(txn.commit()?)
     }
 

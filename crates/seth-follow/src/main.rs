@@ -38,10 +38,12 @@ mod changelog;
 mod history;
 mod import;
 mod metrics;
+mod recorder;
 mod storage;
 mod store;
 use history::Road;
 use metrics::{Metrics, METRICS};
+use recorder::Recorder;
 use storage::{Backend, Store};
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--first-road N] \
@@ -136,6 +138,8 @@ struct Chain {
     /// are queued.
     signed: BTreeMap<u64, Hash>,
     store: Option<Arc<dyn Store>>,
+    /// Records executed roads into the store's history.
+    recorder: Option<Arc<Recorder>>,
     saved: u64,
     saving: Option<Saving>,
     /// Roads of history the store keeps for the RPC, or every road.
@@ -240,20 +244,16 @@ impl Chain {
         Ok(())
     }
 
-    /// Records the last executed road for the RPC's history. It needs only a
-    /// shared lock, so reads continue while redb commits.
+    /// Queues the last executed road to be recorded for the RPC's history.
     fn record_head(&self) -> std::result::Result<(), Halt> {
-        let (Some(store), Some(road)) = (&self.store, &self.head) else {
+        let (Some(recorder), Some(road)) = (&self.recorder, &self.head) else {
             return Ok(());
         };
-        let started = Instant::now();
         let index = road.number;
         let keep_from = self.history.map_or(0, |n| (index + 1).saturating_sub(n));
-        store
-            .record(road, keep_from)
-            .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
-        Metrics::add_nanos(&METRICS.record_nanos, started.elapsed());
-        Ok(())
+        recorder
+            .push(road.clone(), keep_from)
+            .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))
     }
 
     /// Checks an AppQC against the computed app hash, or queues it until its
@@ -341,6 +341,7 @@ impl Chain {
             return;
         }
         let (store, at) = (store.clone(), (self.next, self.checked, self.tip));
+        let recorder = self.recorder.clone();
         let unchecked = self.computed.range(self.checked + 1..);
         let unchecked = unchecked
             .map(|(road, c)| (*road, c.clone()))
@@ -350,6 +351,9 @@ impl Chain {
         let frozen = layer.clone();
         let done = thread::spawn(move || {
             let (next, checked, tip) = at;
+            if let Some(recorder) = recorder {
+                recorder.flush()?;
+            }
             let mut unchecked = unchecked.iter().map(|(road, c)| (road, c));
             let mut changes = frozen.changes();
             store.save(
@@ -499,14 +503,18 @@ impl seth_rpc::Chain for Chain {
     fn block(&self, number: u64) -> Option<Cow<'_, Road>> {
         match &self.head {
             Some(head) if head.number == number => Some(Cow::Borrowed(head)),
-            _ => self.history(|store| store.road(number)),
+            _ => self
+                .recent(|recorder| recorder.road(number))
+                .or_else(|| self.history(|store| store.road(number))),
         }
     }
 
     fn block_by_hash(&self, hash: &[u8; 32]) -> Option<Cow<'_, Road>> {
         match &self.head {
             Some(head) if head.hash == *hash => Some(Cow::Borrowed(head)),
-            _ => self.history(|store| store.road_by_hash(hash)),
+            _ => self
+                .recent(|recorder| recorder.road_by_hash(hash))
+                .or_else(|| self.history(|store| store.road_by_hash(hash))),
         }
     }
 
@@ -515,6 +523,10 @@ impl seth_rpc::Chain for Chain {
             if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
                 return Some((Cow::Borrowed(head), index));
             }
+        }
+        let recent = self.recorder.as_ref().and_then(|r| r.tx(hash));
+        if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
+            return Some((Cow::Owned(road), index));
         }
         let found = self.store.as_ref()?.tx(hash);
         let (road, index) = found.unwrap_or_else(fail_read)?;
@@ -544,6 +556,12 @@ impl seth_rpc::Chain for Chain {
 }
 
 impl Chain {
+    /// A road up to the head still waiting to be recorded.
+    fn recent(&self, find: impl FnOnce(&Recorder) -> Option<Road>) -> Option<Cow<'_, Road>> {
+        let road = find(self.recorder.as_deref()?)?;
+        (road.number < self.next).then_some(Cow::Owned(road))
+    }
+
     /// A recorded road up to the head. Roads past it were recorded before a
     /// restart that resumed from an earlier save.
     fn history(
@@ -656,6 +674,7 @@ async fn run() -> std::result::Result<(), String> {
         checked: first_road - 1,
         signed: BTreeMap::new(),
         store: None,
+        recorder: None,
         saved: first_road - 1,
         saving: None,
         history,
@@ -686,7 +705,9 @@ async fn run() -> std::result::Result<(), String> {
             (chain.computed, chain.state, chain.saved) = (computed, state, next - 1);
             chain.head = store.road(next - 1).map_err(|e| at(&e))?;
         }
-        chain.store = Some(Arc::from(store));
+        let store: Arc<dyn Store> = Arc::from(store);
+        chain.recorder = Some(Arc::new(Recorder::spawn(store.clone())));
+        chain.store = Some(store);
     }
     let seed = seed(data.as_deref()).map_err(|e| format!("node key: {e}"))?;
     METRICS.next_road.store(chain.next, Relaxed);
@@ -738,7 +759,10 @@ async fn run() -> std::result::Result<(), String> {
     }
     println!("stopping at road {}", rpc.chain().next);
     let saved = rpc.chain_mut().finish_save(true);
-    saved.map_err(|h| format!("{h:?}"))
+    let recorder = rpc.chain().recorder.clone();
+    let recorded = recorder.map_or(Ok(()), |r| r.flush());
+    saved.map_err(|h| format!("{h:?}"))?;
+    recorded.map_err(|e| format!("recording roads: {e}"))
 }
 
 /// The genesis committee, first road, EVM chain ID and gas limit a state
@@ -1038,6 +1062,7 @@ mod tests {
             checked: 6,
             signed: BTreeMap::new(),
             store: None,
+            recorder: None,
             saved: 0,
             saving: None,
             history: None,
@@ -1057,7 +1082,7 @@ mod tests {
         // Road 12 was recorded before a restart that resumed at road 9.
         let (eight, twelve) = (road(8), road(12));
         for road in [&road(7), &eight, &twelve] {
-            store.record(road, 0).unwrap();
+            store.record(std::slice::from_ref(road), 0).unwrap();
         }
         let mut chain = chain();
         (chain.store, chain.network.gas_limit) =
@@ -1331,7 +1356,9 @@ mod tests {
         // Road 4's first transaction hash is road 5's second one.
         let roads: Vec<_> = (2..=5).map(road).collect();
         for road in &roads {
-            store.record(road, road.number).unwrap();
+            store
+                .record(std::slice::from_ref(road), road.number)
+                .unwrap();
         }
         for road in &roads {
             let kept = road.number == 5;
@@ -1341,6 +1368,32 @@ mod tests {
         assert!(store.tx(&roads[1].receipts[0].tx_hash).unwrap().is_none());
         let (road, index) = store.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
         assert_eq!((road.number, index), (5, 1));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn records_queued_roads_in_one_write_and_serves_them_meanwhile() {
+        let dir = env::temp_dir().join(format!("seth-follow-recorder-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir).unwrap());
+        let recorder = Recorder::spawn(store.clone());
+        let roads: Vec<_> = (2..=5).map(road).collect();
+        for road in &roads {
+            recorder.push(road.clone(), 4).unwrap();
+            assert!(
+                recorder.road(road.number).is_some() || store.road(road.number).unwrap().is_some()
+            );
+        }
+        recorder.flush().unwrap();
+        assert!(recorder.road(5).is_none());
+        for road in &roads {
+            let kept = road.number >= 4;
+            assert_eq!(store.road(road.number).unwrap().is_some(), kept);
+            assert_eq!(store.road_by_hash(&road.hash).unwrap().is_some(), kept);
+        }
+        let (road, index) = store.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
+        assert_eq!((road.number, index), (5, 1));
+        drop(recorder);
         fs::remove_dir_all(&dir).unwrap();
     }
 

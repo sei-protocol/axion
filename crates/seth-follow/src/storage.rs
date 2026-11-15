@@ -60,7 +60,8 @@ pub trait History: Send + Sync {
     /// Records an executed road and drops the roads below `keep_from`. The
     /// record may stay in memory until [`History::sync`]; one lost in a
     /// crash is recorded again when its road executes again.
-    fn record(&self, road: &Road, keep_from: u64) -> Result<()>;
+    /// Records `roads` and drops the recorded roads below `keep_from`.
+    fn record(&self, roads: &[Road], keep_from: u64) -> Result<()>;
 
     /// The recorded road `number`.
     fn road(&self, number: u64) -> Result<Option<Road>>;
@@ -129,8 +130,8 @@ impl<S: State, H: Send + Sync> State for Split<S, H> {
 }
 
 impl<S: Send + Sync, H: History> History for Split<S, H> {
-    fn record(&self, road: &Road, keep_from: u64) -> Result<()> {
-        self.1.record(road, keep_from)
+    fn record(&self, roads: &[Road], keep_from: u64) -> Result<()> {
+        self.1.record(roads, keep_from)
     }
 
     fn road(&self, number: u64) -> Result<Option<Road>> {

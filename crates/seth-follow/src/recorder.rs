@@ -1,0 +1,151 @@
+//! Records executed roads into the history on a thread of its own, every
+//! waiting road in one write, and serves the roads not written yet.
+
+use std::mem;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Instant;
+
+use crate::history::Road;
+use crate::metrics::{Metrics, METRICS};
+use crate::storage::{History, Result};
+
+/// Roads waiting beyond which recording another waits for the writer.
+const MAX_WAITING: usize = 1024;
+
+pub struct Recorder {
+    shared: Arc<Shared>,
+    writer: Option<thread::JoinHandle<()>>,
+}
+
+struct Shared {
+    queue: Mutex<Queue>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Queue {
+    waiting: Vec<Road>,
+    writing: Arc<[Road]>,
+    keep_from: u64,
+    failed: Option<String>,
+    stopped: bool,
+}
+
+impl Recorder {
+    pub fn spawn(history: Arc<dyn History>) -> Self {
+        let shared = Arc::new(Shared {
+            queue: Mutex::default(),
+            changed: Condvar::new(),
+        });
+        let writer = {
+            let shared = shared.clone();
+            thread::spawn(move || shared.write(&*history))
+        };
+        Self {
+            shared,
+            writer: Some(writer),
+        }
+    }
+
+    /// Queues `road` to be recorded, keeping the roads from `keep_from` on.
+    pub fn push(&self, road: Road, keep_from: u64) -> Result<()> {
+        let mut queue = self.shared.lock();
+        while queue.waiting.len() >= MAX_WAITING && queue.failed.is_none() {
+            queue = self.shared.wait(queue);
+        }
+        if let Some(e) = &queue.failed {
+            return Err(e.clone().into());
+        }
+        queue.waiting.push(road);
+        queue.keep_from = keep_from;
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    /// Waits until every queued road is recorded.
+    pub fn flush(&self) -> Result<()> {
+        let mut queue = self.shared.lock();
+        while queue.failed.is_none() && !(queue.waiting.is_empty() && queue.writing.is_empty()) {
+            queue = self.shared.wait(queue);
+        }
+        queue.failed.clone().map_or(Ok(()), |e| Err(e.into()))
+    }
+
+    /// The newest queued road numbered `number`.
+    pub fn road(&self, number: u64) -> Option<Road> {
+        self.find(|road| (road.number == number).then_some(()))
+            .map(|(road, ())| road)
+    }
+
+    /// The newest queued road hashed `hash`.
+    pub fn road_by_hash(&self, hash: &[u8; 32]) -> Option<Road> {
+        self.find(|road| (road.hash == *hash).then_some(()))
+            .map(|(road, ())| road)
+    }
+
+    /// The newest queued road with transaction `hash`, and its index.
+    pub fn tx(&self, hash: &[u8; 32]) -> Option<(Road, usize)> {
+        self.find(|road| road.receipts.iter().position(|r| r.tx_hash == *hash))
+    }
+
+    fn find<T>(&self, matches: impl Fn(&Road) -> Option<T>) -> Option<(Road, T)> {
+        let queue = self.shared.lock();
+        let queued = queue.writing.iter().chain(&queue.waiting);
+        queued
+            .rev()
+            .find_map(|road| matches(road).map(|found| (road.clone(), found)))
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.shared.lock().stopped = true;
+        self.shared.changed.notify_all();
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait<'a>(&self, queue: MutexGuard<'a, Queue>) -> MutexGuard<'a, Queue> {
+        self.changed
+            .wait(queue)
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records the waiting roads into `history` until stopped, once none
+    /// are left.
+    fn write(&self, history: &dyn History) {
+        let mut queue = self.lock();
+        loop {
+            while queue.waiting.is_empty() && !queue.stopped {
+                queue = self.wait(queue);
+            }
+            if queue.waiting.is_empty() {
+                return;
+            }
+            let roads: Arc<[Road]> = mem::take(&mut queue.waiting).into();
+            queue.writing = roads.clone();
+            let keep_from = queue.keep_from;
+            drop(queue);
+            let started = Instant::now();
+            let written = history.record(&roads, keep_from);
+            Metrics::add_nanos(&METRICS.record_nanos, started.elapsed());
+            queue = self.lock();
+            queue.writing = Arc::default();
+            if let Err(e) = written {
+                queue.failed = Some(e.to_string());
+                queue.waiting.clear();
+                self.changed.notify_all();
+                return;
+            }
+            self.changed.notify_all();
+        }
+    }
+}

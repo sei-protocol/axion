@@ -1,0 +1,74 @@
+//! The validator key, read from sei-tendermint's `priv_validator_key.json`
+//! so one key can move between the two clients.
+
+use std::io::{Error, ErrorKind, Result};
+use std::path::Path;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use seth_p2p::ed25519;
+
+const SECRET_KEY: &str = "tendermint/PrivKeyEd25519";
+const PUBLIC_KEY: &str = "tendermint/PubKeyEd25519";
+
+/// Reads the ed25519 seed from the key file at `path`, checking that the
+/// public key it records is the seed's.
+pub fn load(path: &Path) -> Result<[u8; 32]> {
+    let bad = |what: &str| {
+        Error::new(
+            ErrorKind::InvalidData,
+            format!("{}: {what}", path.display()),
+        )
+    };
+    let file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path)?).map_err(|e| bad(&e.to_string()))?;
+    let bytes = |field: &str, kind: &str| -> Result<Vec<u8>> {
+        let key = &file[field];
+        if key["type"] != kind {
+            return Err(bad(&format!("{field} is not a {kind}")));
+        }
+        let value = key["value"]
+            .as_str()
+            .ok_or_else(|| bad(&format!("{field} has no value")))?;
+        STANDARD
+            .decode(value)
+            .map_err(|e| bad(&format!("{field}: {e}")))
+    };
+    let secret = bytes("priv_key", SECRET_KEY)?;
+    let public = bytes("pub_key", PUBLIC_KEY)?;
+    let (Ok(seed), Ok(public)) = (
+        <[u8; 32]>::try_from(secret.get(..32).unwrap_or_default()),
+        <[u8; 32]>::try_from(public.as_slice()),
+    ) else {
+        return Err(bad("keys of the wrong length"));
+    };
+    if secret.len() != 64 || secret[32..] != public || ed25519::public(&seed) != public {
+        return Err(bad("pub_key is not priv_key's"));
+    }
+    Ok(seed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(seed: [u8; 32], public: [u8; 32]) -> String {
+        let secret = [seed, ed25519::public(&seed)].concat();
+        format!(
+            r#"{{"address":"A1","pub_key":{{"type":"{PUBLIC_KEY}","value":"{}"}},"priv_key":{{"type":"{SECRET_KEY}","value":"{}"}}}}"#,
+            STANDARD.encode(public),
+            STANDARD.encode(secret),
+        )
+    }
+
+    #[test]
+    fn loads_a_sei_tendermint_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("priv_validator_key.json");
+        let seed = [7; 32];
+        std::fs::write(&path, file(seed, ed25519::public(&seed))).unwrap();
+        assert_eq!(load(&path).unwrap(), seed);
+        std::fs::write(&path, file(seed, ed25519::public(&[8; 32]))).unwrap();
+        assert!(load(&path).is_err());
+    }
+}

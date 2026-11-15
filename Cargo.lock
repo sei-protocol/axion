@@ -3974,6 +3974,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-validator"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "prost",
+ "serde_json",
+ "seth-p2p",
+ "seth-wal",
+ "tempfile",
+]
+
+[[package]]
+name = "seth-wal"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "tempfile",
+]
+
+[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

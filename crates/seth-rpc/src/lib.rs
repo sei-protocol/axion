@@ -29,8 +29,11 @@ use tokio::sync::{broadcast, Semaphore};
 pub const GAS_PRICE: u64 = 1_000_000_000;
 /// The most gas an `eth_call` or `eth_estimateGas` runs with, as in sei-chain.
 pub const CALL_GAS_CAP: u64 = 10_000_000;
-/// The most `eth_call` and `eth_estimateGas` requests that run at once.
-pub const MAX_SIMULATIONS: usize = 4;
+/// The most `eth_call` and `eth_estimateGas` requests that run at once: one
+/// per core.
+pub fn max_simulations() -> usize {
+    std::thread::available_parallelism().map_or(4, std::num::NonZero::get)
+}
 /// How many times a simulation runs off the chain lock before it holds it.
 const UNLOCKED_RUNS: usize = 1;
 /// The most blocks one `eth_getLogs` call scans.
@@ -40,6 +43,11 @@ pub const MAX_LOGS: usize = 10_000;
 
 /// The most reward percentiles one `eth_feeHistory` call takes.
 pub const MAX_PERCENTILES: usize = 100;
+/// The most HTTP requests and WebSocket connections the server serves at once,
+/// sei-chain's default for its open connections.
+pub const MAX_CONNECTIONS: u32 = 2_000;
+/// The largest request body the server reads, geth's and sei-chain's default.
+pub const MAX_REQUEST_BODY: u32 = 5 * 1024 * 1024;
 
 /// How long a forwarded transaction may wait for the server it goes to.
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -85,7 +93,7 @@ pub trait Chain: Send + Sync + 'static {
     /// The block holding a transaction and its index in that block.
     fn transaction(&self, hash: &[u8; 32]) -> Option<(Cow<'_, Block>, usize)>;
     /// Takes a raw transaction for inclusion and returns its hash.
-    fn submit(&mut self, raw: Vec<u8>) -> Result<[u8; 32], String>;
+    fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String>;
 
     /// Why the chain refuses every transaction, if it does.
     fn refusal(&self) -> Option<&'static str> {
@@ -103,7 +111,7 @@ pub trait Chain: Send + Sync + 'static {
     }
 
     /// The raw bytes of a transaction not yet in a block.
-    fn pending_tx(&self, _hash: &[u8; 32]) -> Option<&[u8]> {
+    fn pending_tx(&self, _hash: &[u8; 32]) -> Option<Vec<u8>> {
         None
     }
 
@@ -141,7 +149,7 @@ impl<C: Chain> Rpc<C> {
             chain: RwLock::new(chain),
             heads: broadcast::channel(64).0,
             forward,
-            simulations: Arc::new(Semaphore::new(MAX_SIMULATIONS)),
+            simulations: Arc::new(Semaphore::new(max_simulations())),
         })
     }
 
@@ -178,6 +186,8 @@ pub async fn serve<C: Chain>(
 ) -> std::io::Result<(SocketAddr, ServerHandle)> {
     let config = ServerConfig::builder()
         .set_id_provider(RandomStringIdProvider::new(16))
+        .max_connections(MAX_CONNECTIONS)
+        .max_request_body_size(MAX_REQUEST_BODY)
         .build();
     let server = Server::builder().set_config(config).build(addr).await?;
     let addr = server.local_addr()?;
@@ -355,7 +365,7 @@ fn balance(chain: &dyn Chain, address: Address) -> U256 {
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 15] = [
+    let methods: [(&'static str, Method); 19] = [
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
@@ -404,6 +414,41 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
             Ok(node
                 .block(number)
                 .map_or(Value::Null, |block| quantity(block.receipts.len())))
+        }),
+        ("eth_getBlockTransactionCountByHash", |node, args| {
+            let hash = hash(arg(args, 0)?)?;
+            Ok(node
+                .block_by_hash(&hash)
+                .map_or(Value::Null, |block| quantity(block.receipts.len())))
+        }),
+        ("eth_getTransactionByBlockNumberAndIndex", |node, args| {
+            let number = block_number(node, arg(args, 0)?)?;
+            let index = u64_quantity(arg(args, 1)?)?;
+            Ok(node
+                .block(number)
+                .map_or(Value::Null, |block| transaction_at(&block, index)))
+        }),
+        ("eth_getTransactionByBlockHashAndIndex", |node, args| {
+            let hash = hash(arg(args, 0)?)?;
+            let index = u64_quantity(arg(args, 1)?)?;
+            Ok(node
+                .block_by_hash(&hash)
+                .map_or(Value::Null, |block| transaction_at(&block, index)))
+        }),
+        ("eth_getBlockReceipts", |node, args| {
+            let tag = arg(args, 0)?;
+            let block = match tag.as_str().filter(|tag| tag.len() == 66) {
+                Some(_) => node.block_by_hash(&hash(tag)?),
+                None => match tag.get("blockHash") {
+                    Some(hash_value) => node.block_by_hash(&hash(hash_value)?),
+                    None => node.block(block_number(node, tag)?),
+                },
+            };
+            Ok(block.map_or(Value::Null, |block| {
+                (0..block.receipts.len())
+                    .map(|index| receipt_json(&block, index))
+                    .collect()
+            }))
         }),
         ("eth_getTransactionReceipt", |node, args| {
             let hash = hash(arg(args, 0)?)?;
@@ -472,13 +517,11 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
             match &rpc.forward {
                 Some(client) => forward(client, &raw).await,
                 None => {
-                    if let Some(refusal) = rpc.chain().refusal() {
-                        return Err(failed(refusal));
-                    }
-                    rpc.chain_mut()
-                        .submit(raw)
-                        .map(|hash| data(&hash))
-                        .map_err(failed)
+                    read(rpc, move |chain| match chain.refusal() {
+                        Some(refusal) => Err(failed(refusal)),
+                        None => chain.submit(raw).map(|hash| data(&hash)).map_err(failed),
+                    })
+                    .await
                 }
             }
         })
@@ -542,7 +585,7 @@ fn transaction_by_hash(node: &dyn Chain, args: &[Value]) -> RpcResult {
         return Ok(transaction_json(&block, index));
     }
     Ok(node.pending_tx(&hash).map_or(Value::Null, |raw| {
-        decode(raw).map_or(Value::Null, |tx| {
+        decode(&raw).map_or(Value::Null, |tx| {
             tx_json(&tx, quantity(tx.max_fee_per_gas()), None)
         })
     }))
@@ -727,7 +770,7 @@ fn access_list(value: &Value) -> Result<AccessList, ErrorObjectOwned> {
     Ok(AccessList(items.collect::<Result<_, _>>()?))
 }
 
-/// Runs `method` on a blocking thread once fewer than [`MAX_SIMULATIONS`]
+/// Runs `method` on a blocking thread once fewer than [`max_simulations`]
 /// others are running. A dropped request still holds its place until the
 /// run ends.
 async fn simulate<C: Chain>(
@@ -1036,6 +1079,14 @@ fn receipt_json(block: &Block, index: usize) -> Value {
             .collect::<Vec<_>>(),
         "logsBloom": data(&receipt.bloom),
     })
+}
+
+/// The transaction at `index` in `block`, null past its end.
+fn transaction_at(block: &Block, index: u64) -> Value {
+    usize::try_from(index)
+        .ok()
+        .filter(|&index| index < block.txs.len())
+        .map_or(Value::Null, |index| transaction_json(block, index))
 }
 
 /// The transaction without its signature fields.

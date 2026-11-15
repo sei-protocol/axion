@@ -214,6 +214,41 @@ async fn serves_the_ethereum_api() {
     let full = get("eth_getBlockByNumber", rpc_params!["latest", true]).await;
     assert_eq!(full["transactions"][1]["hash"], json!(emit));
     assert_eq!(full["transactions"][1]["transactionIndex"], json!("0x1"));
+    let by_hash = rpc_params![block["hash"].clone(), "0x1"];
+    assert_eq!(
+        get("eth_getTransactionByBlockHashAndIndex", by_hash).await,
+        full["transactions"][1]
+    );
+    assert_eq!(
+        get(
+            "eth_getTransactionByBlockNumberAndIndex",
+            rpc_params!["0x1", "0x0"]
+        )
+        .await,
+        full["transactions"][0]
+    );
+    assert_eq!(
+        get(
+            "eth_getTransactionByBlockNumberAndIndex",
+            rpc_params!["0x1", "0x2"]
+        )
+        .await,
+        Value::Null
+    );
+    let count = rpc_params![block["hash"].clone()];
+    assert_eq!(
+        get("eth_getBlockTransactionCountByHash", count).await,
+        json!("0x2")
+    );
+    let receipts = get("eth_getBlockReceipts", rpc_params!["latest"]).await;
+    assert_eq!(receipts[1], receipt);
+    let by_hash = rpc_params![block["hash"].clone()];
+    assert_eq!(get("eth_getBlockReceipts", by_hash).await, receipts);
+    let unknown = format!("0x{:064x}", 9);
+    assert_eq!(
+        get("eth_getBlockReceipts", rpc_params![unknown]).await,
+        Value::Null
+    );
     let topic = format!("0x{:064x}", 7);
     let logs = get(
         "eth_getLogs",

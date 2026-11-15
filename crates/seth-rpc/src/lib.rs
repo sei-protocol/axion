@@ -355,7 +355,7 @@ fn balance(chain: &dyn Chain, address: Address) -> U256 {
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 15] = [
+    let methods: [(&'static str, Method); 19] = [
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
@@ -404,6 +404,41 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
             Ok(node
                 .block(number)
                 .map_or(Value::Null, |block| quantity(block.receipts.len())))
+        }),
+        ("eth_getBlockTransactionCountByHash", |node, args| {
+            let hash = hash(arg(args, 0)?)?;
+            Ok(node
+                .block_by_hash(&hash)
+                .map_or(Value::Null, |block| quantity(block.receipts.len())))
+        }),
+        ("eth_getTransactionByBlockNumberAndIndex", |node, args| {
+            let number = block_number(node, arg(args, 0)?)?;
+            let index = u64_quantity(arg(args, 1)?)?;
+            Ok(node
+                .block(number)
+                .map_or(Value::Null, |block| transaction_at(&block, index)))
+        }),
+        ("eth_getTransactionByBlockHashAndIndex", |node, args| {
+            let hash = hash(arg(args, 0)?)?;
+            let index = u64_quantity(arg(args, 1)?)?;
+            Ok(node
+                .block_by_hash(&hash)
+                .map_or(Value::Null, |block| transaction_at(&block, index)))
+        }),
+        ("eth_getBlockReceipts", |node, args| {
+            let tag = arg(args, 0)?;
+            let block = match tag.as_str().filter(|tag| tag.len() == 66) {
+                Some(_) => node.block_by_hash(&hash(tag)?),
+                None => match tag.get("blockHash") {
+                    Some(hash_value) => node.block_by_hash(&hash(hash_value)?),
+                    None => node.block(block_number(node, tag)?),
+                },
+            };
+            Ok(block.map_or(Value::Null, |block| {
+                (0..block.receipts.len())
+                    .map(|index| receipt_json(&block, index))
+                    .collect()
+            }))
         }),
         ("eth_getTransactionReceipt", |node, args| {
             let hash = hash(arg(args, 0)?)?;
@@ -1036,6 +1071,14 @@ fn receipt_json(block: &Block, index: usize) -> Value {
             .collect::<Vec<_>>(),
         "logsBloom": data(&receipt.bloom),
     })
+}
+
+/// The transaction at `index` in `block`, null past its end.
+fn transaction_at(block: &Block, index: u64) -> Value {
+    usize::try_from(index)
+        .ok()
+        .filter(|&index| index < block.txs.len())
+        .map_or(Value::Null, |index| transaction_json(block, index))
 }
 
 /// The transaction without its signature fields.

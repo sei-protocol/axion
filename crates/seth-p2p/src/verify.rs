@@ -5,10 +5,10 @@
 use std::fmt;
 
 use crate::autobahn::{
-    hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitVote, FullCommitQc, FullProposal,
-    FullTimeoutVote, Hash, LaneQc, LaneRange, MsgKind, Payload, PrepareQc, PrepareVote, Proposal,
-    PublicKey, RoadBlockHeader, Signature, SignedAppVote, SignedCommitVote, SignedPrepareVote,
-    SignedTimeoutVote, TimeoutQc, Timestamp,
+    hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitQc, CommitVote, FullCommitQc,
+    FullProposal, FullTimeoutVote, Hash, LaneQc, LaneRange, MsgKind, Payload, PrepareQc,
+    PrepareVote, Proposal, PublicKey, RoadBlockHeader, Signature, SignedAppVote, SignedCommitVote,
+    SignedPrepareVote, SignedTimeoutVote, TimeoutQc, Timestamp,
 };
 use crate::ed25519;
 
@@ -255,14 +255,13 @@ impl Road {
     }
 }
 
-/// Verifies a FullCommitQC and that its headers are the lane blocks it finalises.
-pub fn verify_full_commit_qc(f: &FullCommitQc, ep: &Epoch) -> Result<Road> {
-    let qc = req(f.qc.as_ref(), "qc")?;
+/// Verifies a CommitQC and returns the road header it commits in canonical
+/// form.
+pub fn verify_commit_qc(qc: &CommitQc, ep: &Epoch) -> Result<RoadBlockHeader> {
     let vote = req(qc.vote.as_ref(), "vote")?;
     let header = road_header(req(vote.header.as_ref(), "header")?)?;
     ep.check(header.epoch_index.unwrap(), header.index.unwrap())?;
     let c = &ep.committee;
-    let mut total = 0;
     for r in &header.lane_ranges {
         let (k, joined) = lane(r)?;
         if c.member(&k).is_none_or(|m| m.joined != joined) {
@@ -272,17 +271,28 @@ pub fn verify_full_commit_qc(f: &FullCommitQc, ep: &Epoch) -> Result<Road> {
         if len > MAX_LANE_RANGE {
             bail!("lane range of {len} blocks");
         }
-        total += len;
-    }
-    if f.headers.len() as u64 != total {
-        bail!("{} headers for {total} blocks", f.headers.len());
     }
     let signed = CommitVote {
         header: Some(header),
         view_number: Some(req(vote.view_number, "view_number")?),
     };
     c.verify_qc(&msg_hash(MsgKind::CommitVote, &signed), &qc.sigs)?;
-    let header = signed.header.unwrap();
+    Ok(signed.header.unwrap())
+}
+
+/// Verifies a FullCommitQC and that its headers are the lane blocks it finalises.
+pub fn verify_full_commit_qc(f: &FullCommitQc, ep: &Epoch) -> Result<Road> {
+    let qc = req(f.qc.as_ref(), "qc")?;
+    let header = verify_commit_qc(qc, ep)?;
+    let c = &ep.committee;
+    let total: u64 = header
+        .lane_ranges
+        .iter()
+        .map(|r| r.next.unwrap() - r.first.unwrap())
+        .sum();
+    if f.headers.len() as u64 != total {
+        bail!("{} headers for {total} blocks", f.headers.len());
+    }
 
     let mut hashes = Vec::with_capacity(f.headers.len());
     for m in c.members() {

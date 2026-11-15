@@ -12,9 +12,9 @@ use seth_p2p::autobahn::{
     View as WireView,
 };
 use seth_p2p::verify::{
-    block_header_hash, lane_range, road_header, verify_commit_vote, verify_full_proposal,
-    verify_full_timeout_vote, verify_prepare_qc, verify_prepare_vote, verify_timeout_qc, Epoch,
-    Result, View, ViewSpec,
+    block_header_hash, lane_range, road_header, verify_commit_qc, verify_commit_vote,
+    verify_full_proposal, verify_full_timeout_vote, verify_prepare_qc, verify_prepare_vote,
+    verify_timeout_qc, Epoch, Result, View, ViewSpec,
 };
 
 use seth_p2p::{ed25519, verify::TAG};
@@ -248,9 +248,14 @@ impl Consensus {
         }
     }
 
-    /// Moves to the road after `qc`'s, a CommitQC formed here or verified by the
-    /// caller.
+    /// Verifies a CommitQC a peer sent and moves to the road after its own.
     pub fn on_commit_qc(&mut self, qc: CommitQc) -> Result<Step> {
+        verify_commit_qc(&qc, &self.epoch)?;
+        self.commit(qc)
+    }
+
+    /// Moves to the road after `qc`'s, a verified CommitQC.
+    fn commit(&mut self, qc: CommitQc) -> Result<Step> {
         let index = qc
             .vote
             .as_ref()
@@ -433,7 +438,7 @@ impl Consensus {
             sigs: votes.into_iter().filter_map(|v| v.sig).collect(),
             vote: Some(vote),
         };
-        let mut step = self.on_commit_qc(qc.clone())?;
+        let mut step = self.commit(qc.clone())?;
         step.committed = Some(qc);
         Ok(step)
     }

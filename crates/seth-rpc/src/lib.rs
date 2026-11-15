@@ -32,9 +32,15 @@ pub const CALL_GAS_CAP: u64 = 10_000_000;
 /// The most `eth_call` and `eth_estimateGas` requests that run at once:
 /// `SETH_MAX_SIMULATIONS` when set, otherwise one per core.
 pub fn max_simulations() -> usize {
-    let set = std::env::var("SETH_MAX_SIMULATIONS").ok();
+    simulations(std::env::var("SETH_MAX_SIMULATIONS").ok().as_deref())
+}
+
+/// The simulation limit `set` names, if it is a positive integer, otherwise
+/// one per core, at most what a semaphore can hold.
+fn simulations(set: Option<&str>) -> usize {
     let set = set.and_then(|n| n.parse().ok()).filter(|&n| n > 0);
-    set.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZero::get))
+    let cores = || std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    set.unwrap_or_else(cores).min(Semaphore::MAX_PERMITS)
 }
 /// How many times a simulation runs off the chain lock before it holds it.
 const UNLOCKED_RUNS: usize = 1;
@@ -1118,4 +1124,21 @@ fn tx_json(tx: &DecodedTx, gas_price: Value, included: Option<(&Block, usize)>) 
         "blockNumber": included.map_or(Value::Null, |(block, _)| quantity(block.number)),
         "transactionIndex": included.map_or(Value::Null, |(_, index)| quantity(index)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_simulation_limit_falls_back_to_one_per_core() {
+        let cores = simulations(None);
+        assert!(cores > 0);
+        assert_eq!(simulations(Some("8")), 8);
+        for bad in ["0", "-1", "eight", "8 ", ""] {
+            assert_eq!(simulations(Some(bad)), cores, "{bad:?}");
+        }
+        let huge = usize::MAX.to_string();
+        assert_eq!(simulations(Some(&huge)), Semaphore::MAX_PERMITS);
+    }
 }

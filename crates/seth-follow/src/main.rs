@@ -46,6 +46,9 @@ use metrics::{Metrics, METRICS};
 use recorder::Recorder;
 use storage::{Backend, Retention, Store};
 
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--first-road N] \
                      [--gas-limit GAS] [--chain-id ID] [--data DIR] [--metrics host:port] \
                      [--store redb|changelog] [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \

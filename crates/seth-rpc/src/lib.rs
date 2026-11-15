@@ -40,6 +40,9 @@ pub const MAX_LOGS: usize = 10_000;
 
 /// The most reward percentiles one `eth_feeHistory` call takes.
 pub const MAX_PERCENTILES: usize = 100;
+/// The most HTTP requests and WebSocket connections the server serves at once,
+/// sei-chain's default for its open connections.
+pub const MAX_CONNECTIONS: u32 = 2_000;
 
 /// How long a forwarded transaction may wait for the server it goes to.
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -178,6 +181,7 @@ pub async fn serve<C: Chain>(
 ) -> std::io::Result<(SocketAddr, ServerHandle)> {
     let config = ServerConfig::builder()
         .set_id_provider(RandomStringIdProvider::new(16))
+        .max_connections(MAX_CONNECTIONS)
         .build();
     let server = Server::builder().set_config(config).build(addr).await?;
     let addr = server.local_addr()?;

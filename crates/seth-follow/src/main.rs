@@ -12,15 +12,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use std::{env, fs, process::ExitCode};
+use std::{env, fs, process::ExitCode, thread};
 
 use alloy_primitives::Address;
 use serde_json::Value;
 use seth_blockstm::BlockStm;
 use seth_engine::{Engine, Natives, NoNatives, Sequential};
-use seth_executor::{AccountInfo, ChainSpec, FlatState, Receipt, Rows};
+use seth_executor::{AccountInfo, ChainSpec, FlatState, Layer, Receipt, Rows};
 use seth_giga::apphash::Hash;
-use seth_giga::block::{commit, plan, Block, ExecuteError, Network, Plan, Tip};
+use seth_giga::block::{commit, decode, plan, Block, Decoded, ExecuteError, Network, Plan, Tip};
 use seth_giga::governance;
 use seth_p2p::autobahn::AppQc;
 use seth_p2p::follow::{Epochs, Follower, Genesis, RoadBlock, EPOCH_LENGTH};
@@ -30,6 +30,7 @@ use seth_p2p::mux::Mux;
 use seth_p2p::verify::{verify_app_qc, Committee, Epoch, Member};
 use seth_rpc::{Head, Rpc};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -58,6 +59,8 @@ const QUEUED_APP_QCS: usize = 64;
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// Checked roads between saves of the state to `--data`.
 const SAVE_EVERY: u64 = 1000;
+/// Roads decoded ahead of the one executing.
+const DECODED_AHEAD: usize = 4;
 /// Why the follower refuses transactions sent to it without `--forward`.
 const REFUSAL: &str = "this node takes no transactions; start it with --forward to send them on";
 
@@ -72,7 +75,7 @@ struct Peer {
 }
 
 /// The hashes Seth computed for one road, to explain a divergence.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Computed {
     app: Hash,
     state: Hash,
@@ -130,8 +133,9 @@ struct Chain {
     /// them, and a stream is read only while fewer than [`QUEUED_APP_QCS`]
     /// are queued.
     signed: BTreeMap<u64, Hash>,
-    store: Option<Store>,
+    store: Option<Arc<Store>>,
     saved: u64,
+    saving: Option<Saving>,
     /// Roads of history the store keeps for the RPC, or every road.
     history: Option<u64>,
 }
@@ -139,37 +143,24 @@ struct Chain {
 impl Chain {
     /// Executes `road` on the chain without changing it, for
     /// [`Chain::extend`] to apply.
-    fn plan(&self, road: RoadBlock) -> std::result::Result<Planned, Halt> {
-        let index = road.road.index();
-        let timestamp = road
-            .road
-            .header
-            .timestamp
-            .as_ref()
-            .and_then(|t| u64::try_from(t.seconds?).ok())
-            .ok_or_else(|| invalid(format!("road {index} has no timestamp")))?;
-        let txs = road
-            .blocks
-            .into_iter()
-            .flat_map(|b| b.payload.map(|p| p.txs).unwrap_or_default())
-            .collect();
-        let block = Block {
-            height: index,
+    fn plan(&self, road: Decoded) -> Planned {
+        let Block {
+            height,
             timestamp,
-            hash: road.road.hash,
-            txs,
-        };
-        let txs = block.txs.clone();
+            hash,
+            ref txs,
+        } = *road.block();
+        let txs = txs.clone();
         let started = Instant::now();
-        let plan = plan(&*self.engine, &self.state, &self.network, &self.tip, block);
-        Ok(Planned {
-            index,
+        let plan = plan(&*self.engine, &self.state, &self.network, &self.tip, road);
+        Planned {
+            index: height,
             timestamp,
-            hash: road.road.hash,
+            hash,
             txs,
             plan,
             started,
-        })
+        }
     }
 
     /// Extends the chain with a road [`Chain::plan`] executed on it.
@@ -183,19 +174,23 @@ impl Chain {
             started,
         } = planned;
         let parent_hash = self.tip.block_hash;
-        let executed =
-            match plan.and_then(|plan| commit(&mut self.state, &self.network, &self.tip, plan)) {
-                Ok(executed) => executed,
-                Err(ExecuteError::Invalid(e)) => {
-                    // A halt such as an upgrade's is resumed by a restart from
-                    // here, on a binary that has its handler.
-                    self.save()?;
-                    return Err(Halt::Fatal(format!("road {index} does not execute: {e:?}")));
-                }
-                Err(ExecuteError::Apply(e)) => {
-                    return Err(Halt::Fatal(format!("road {index} does not apply: {e:?}")));
-                }
-            };
+        let executed = match plan.and_then(|plan| {
+            let started = Instant::now();
+            let executed = commit(&mut self.state, &self.network, &self.tip, plan);
+            Metrics::add_nanos(&METRICS.commit_nanos, started.elapsed());
+            executed
+        }) {
+            Ok(executed) => executed,
+            Err(ExecuteError::Invalid(e)) => {
+                // A halt such as an upgrade's is resumed by a restart from
+                // here, on a binary that has its handler.
+                self.save()?;
+                return Err(Halt::Fatal(format!("road {index} does not execute: {e:?}")));
+            }
+            Err(ExecuteError::Apply(e)) => {
+                return Err(Halt::Fatal(format!("road {index} does not apply: {e:?}")));
+            }
+        };
         Metrics::add_nanos(&METRICS.execute_nanos, started.elapsed());
         METRICS.roads.fetch_add(1, Relaxed);
         // A rejected transaction used no gas; it is not in the block.
@@ -224,11 +219,6 @@ impl Chain {
             txs,
             receipts,
         };
-        if let Some(store) = &self.store {
-            store
-                .record(&road)
-                .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
-        }
         self.tip = executed.tip;
         self.head = Some(road);
         self.computed.insert(
@@ -245,6 +235,22 @@ impl Chain {
         }
         self.next = index + 1;
         METRICS.next_road.store(self.next, Relaxed);
+        Ok(())
+    }
+
+    /// Records the last executed road for the RPC's history. It needs only a
+    /// shared lock, so reads continue while redb commits.
+    fn record_head(&self) -> std::result::Result<(), Halt> {
+        let (Some(store), Some(road)) = (&self.store, &self.head) else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let index = road.number;
+        let keep_from = self.history.map_or(0, |n| (index + 1).saturating_sub(n));
+        store
+            .record(road, keep_from)
+            .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
+        Metrics::add_nanos(&METRICS.record_nanos, started.elapsed());
         Ok(())
     }
 
@@ -323,51 +329,131 @@ impl Chain {
         self.store.is_some() && self.next > self.saved + SAVE_EVERY
     }
 
-    /// Saves the state to `--data`, if set, with the roads not yet checked.
-    fn save(&mut self) -> std::result::Result<(), Halt> {
-        let started = Instant::now();
-        if let Some(base) = self.write()? {
-            self.rebase(base, started.elapsed());
+    /// Starts saving the state to `--data`, if set, with the roads not yet
+    /// checked, unless a save is running. Execution goes on meanwhile.
+    fn start_save(&mut self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        if self.saving.is_some() {
+            return;
         }
+        let (store, at) = (store.clone(), (self.next, self.checked, self.tip));
+        let unchecked = self.computed.range(self.checked + 1..);
+        let unchecked = unchecked
+            .map(|(road, c)| (*road, c.clone()))
+            .collect::<Vec<_>>();
+        let lattice = self.state.lattice().clone();
+        let layer = self.state.freeze();
+        let frozen = layer.clone();
+        let done = thread::spawn(move || {
+            let (next, checked, tip) = at;
+            let unchecked = unchecked.iter().map(|(road, c)| (road, c));
+            store.write((next, checked, &tip), unchecked, frozen.changes(), &lattice)
+        });
+        self.saving = Some(Saving {
+            layer,
+            road: self.next - 1,
+            started: Instant::now(),
+            done,
+        });
+    }
+
+    /// Moves the state onto the rows a finished save wrote, first waiting
+    /// for a running one if `wait`.
+    fn finish_save(&mut self, wait: bool) -> std::result::Result<(), Halt> {
+        if !wait && !self.saving.as_ref().is_some_and(|s| s.done.is_finished()) {
+            return Ok(());
+        }
+        let Some(saving) = self.saving.take() else {
+            return Ok(());
+        };
+        let base = saving
+            .done
+            .join()
+            .map_err(|_| Halt::Fatal("saving the state panicked".into()))?
+            .map_err(|e| Halt::Fatal(format!("saving the state: {e}")))?;
+        self.state.unfreeze(&saving.layer, base);
+        Metrics::add_nanos(&METRICS.save_nanos, saving.started.elapsed());
+        METRICS.saves.fetch_add(1, Relaxed);
+        self.saved = saving.road;
         Ok(())
     }
 
-    /// Writes what [`Chain::save`] saves without changing the chain, so it
-    /// can run while the RPC reads it.
-    fn write(&self) -> std::result::Result<Option<Arc<dyn Rows>>, Halt> {
-        let Some(store) = &self.store else {
-            return Ok(None);
-        };
-        let unchecked = self.computed.range(self.checked + 1..);
-        let at = (self.next, self.checked, &self.tip);
-        let history_from = self.history.map_or(0, |n| self.next.saturating_sub(n));
-        let base = store
-            .write(at, unchecked, &self.state, history_from)
-            .map_err(|e| Halt::Fatal(format!("saving the state: {e}")))?;
-        Ok(Some(base))
-    }
-
-    /// Moves the state onto the rows [`Chain::write`] saved, which took
-    /// `written` to write.
-    fn rebase(&mut self, base: Arc<dyn Rows>, written: Duration) {
-        let started = Instant::now();
-        self.state.rebase(base);
-        Metrics::add_nanos(&METRICS.save_nanos, written + started.elapsed());
-        METRICS.saves.fetch_add(1, Relaxed);
-        self.saved = self.next - 1;
+    /// Saves the state and waits for the save.
+    fn save(&mut self) -> std::result::Result<(), Halt> {
+        self.finish_save(true)?;
+        self.start_save();
+        self.finish_save(true)
     }
 }
 
-/// Saves the chain while the RPC goes on reading it. Only the follower
-/// extends the chain, so it is still as written when it is rebased.
-fn save(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
-    let started = Instant::now();
-    let base = rpc.chain().write()?;
-    let written = started.elapsed();
-    if let Some(base) = base {
-        rpc.chain_mut().rebase(base, written);
+/// A save of the state up to `road`, writing `layer` beside execution.
+struct Saving {
+    layer: Arc<Layer>,
+    road: u64,
+    started: Instant,
+    done: thread::JoinHandle<store::Result<Arc<dyn Rows>>>,
+}
+
+/// The block a road orders, its lanes' transactions in order.
+fn road_block(road: RoadBlock) -> Result<Block> {
+    let index = road.road.index();
+    let timestamp = road
+        .road
+        .header
+        .timestamp
+        .as_ref()
+        .and_then(|t| u64::try_from(t.seconds?).ok())
+        .ok_or_else(|| invalid(format!("road {index} has no timestamp")))?;
+    let txs = road
+        .blocks
+        .into_iter()
+        .flat_map(|b| b.payload.map(|p| p.txs).unwrap_or_default())
+        .collect();
+    Ok(Block {
+        height: index,
+        timestamp,
+        hash: road.road.hash,
+        txs,
+    })
+}
+
+/// Fetches roads from `follower` and decodes their transactions ahead of
+/// execution, until `roads` closes or a road fails to arrive.
+async fn decode_roads<E: Epochs + Send + 'static>(
+    mut follower: Follower<E>,
+    network: Network,
+    roads: mpsc::Sender<Result<Decoded>>,
+) {
+    loop {
+        let fetched = tokio::time::timeout(STALL, follower.next()).await;
+        let block = match fetched {
+            Ok(road) => road.and_then(road_block),
+            Err(_) => Err(Error::new(ErrorKind::TimedOut, "no road for a minute")),
+        };
+        let decoded = match block {
+            Ok(block) => {
+                let network = network.clone();
+                let decoded = tokio::task::spawn_blocking(move || decode(&network, block));
+                decoded.await.map_err(invalid)
+            }
+            Err(e) => Err(e),
+        };
+        let failed = decoded.is_err();
+        if roads.send(decoded).await.is_err() || failed {
+            return;
+        }
     }
-    Ok(())
+}
+
+/// Aborts a task when dropped.
+struct Aborting<T>(JoinHandle<T>);
+
+impl<T> Drop for Aborting<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// A road executed on the chain, not yet applied to it.
@@ -417,6 +503,11 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn transaction(&self, hash: &[u8; 32]) -> Option<(Cow<'_, Road>, usize)> {
+        if let Some(head) = &self.head {
+            if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
+                return Some((Cow::Borrowed(head), index));
+            }
+        }
         let found = self.store.as_ref()?.tx(hash);
         let (road, index) = found.unwrap_or_else(fail_read)?;
         (road.number < self.next).then_some((Cow::Owned(road), index))
@@ -464,7 +555,7 @@ fn fail_read<T>(e: impl std::fmt::Display) -> Option<T> {
 #[tokio::main]
 async fn main() -> ExitCode {
     match run().await {
-        Ok(never) => match never {},
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE
@@ -472,7 +563,8 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> std::result::Result<std::convert::Infallible, String> {
+/// Follows the network until it halts or the process is told to stop.
+async fn run() -> std::result::Result<(), String> {
     let mut args = env::args().skip(1);
     let config = args.next().ok_or(USAGE)?;
     let (mut peer, mut first_road, mut gas_limit, mut data, mut metrics, mut sequential) =
@@ -555,6 +647,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         signed: BTreeMap::new(),
         store: None,
         saved: first_road - 1,
+        saving: None,
         history,
     };
     if let Some(dir) = &data {
@@ -583,7 +676,7 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
             (chain.computed, chain.state, chain.saved) = (computed, state, next - 1);
             chain.head = store.road(next - 1).map_err(|e| at(&e))?;
         }
-        chain.store = Some(store);
+        chain.store = Some(Arc::new(store));
     }
     let seed = seed(data.as_deref()).map_err(|e| format!("node key: {e}"))?;
     METRICS.next_road.store(chain.next, Relaxed);
@@ -607,17 +700,35 @@ async fn run() -> std::result::Result<std::convert::Infallible, String> {
         }
         None => None,
     };
-    for peer in peers.iter().cycle() {
-        match follow(&rpc, peer, &peers, &seed).await {
-            Halt::Fatal(why) => return Err(why),
-            Halt::Peer(e) => {
-                METRICS.peer_switches.fetch_add(1, Relaxed);
-                eprintln!("{}: {e}; trying the next validator", peer.address)
+    let mut terminate = signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM: {e}"))?;
+    let following = async {
+        for peer in peers.iter().cycle() {
+            match follow(&rpc, peer, &peers, &seed).await {
+                Halt::Fatal(why) => return Err(why),
+                Halt::Peer(e) => {
+                    METRICS.peer_switches.fetch_add(1, Relaxed);
+                    eprintln!("{}: {e}; trying the next validator", peer.address)
+                }
             }
+            tokio::time::sleep(RECONNECT).await;
         }
-        tokio::time::sleep(RECONNECT).await;
+        unreachable!("peers is not empty")
+    };
+    // Stopping between roads, once a running save is done, closes the
+    // databases cleanly, so the next start need not check them.
+    tokio::select! {
+        halted = following => {
+            if let Err(saving) = rpc.chain_mut().finish_save(true) {
+                eprintln!("saving: {saving:?}");
+            }
+            return halted;
+        }
+        _ = terminate.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
     }
-    unreachable!("peers is not empty")
+    println!("stopping at road {}", rpc.chain().next);
+    let saved = rpc.chain_mut().finish_save(true);
+    saved.map_err(|h| format!("{h:?}"))
 }
 
 /// The genesis committee, first road, EVM chain ID and gas limit a state
@@ -790,7 +901,10 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
         let follower = tokio::time::timeout(DIAL_TIMEOUT, follower)
             .await
             .map_err(|_| Error::new(ErrorKind::TimedOut, "no FullCommitQC stream"))??;
-        let mut follower = follower.with_others(others);
+        let follower = follower.with_others(others);
+        let (roads_tx, mut roads) = mpsc::channel(DECODED_AHEAD);
+        let network = rpc.chain().network.clone();
+        let _decoding = Aborting(tokio::spawn(decode_roads(follower, network, roads_tx)));
         let (mut logged, mut logged_road) = (Instant::now(), next);
         loop {
             let awaits = {
@@ -805,11 +919,12 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 await_app_qc(rpc, &mut rx).await?;
                 continue;
             }
-            let road = tokio::time::timeout(STALL, follower.next())
+            let road = roads
+                .recv()
                 .await
-                .map_err(|_| Error::new(ErrorKind::TimedOut, "no road for a minute"))??;
-            let planned = rpc.chain().plan(road)?;
-            let due = {
+                .ok_or_else(|| invalid("road stream ended"))??;
+            let planned = rpc.chain().plan(road);
+            {
                 let mut chain = rpc.chain_mut();
                 chain.extend(planned)?;
                 chain.settle()?;
@@ -834,12 +949,17 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                     );
                     (logged, logged_road) = (Instant::now(), chain.next);
                 }
-                chain.save_due()
-            };
-            rpc.announce();
-            if due {
-                save(rpc)?;
+                chain.finish_save(false)?;
             }
+            rpc.chain().record_head()?;
+            // The save covers the head, so it starts once the head is recorded.
+            {
+                let mut chain = rpc.chain_mut();
+                if chain.save_due() {
+                    chain.start_save();
+                }
+            }
+            rpc.announce();
         }
     }
     .await;
@@ -907,6 +1027,7 @@ mod tests {
             signed: BTreeMap::new(),
             store: None,
             saved: 0,
+            saving: None,
             history: None,
         }
     }
@@ -924,10 +1045,10 @@ mod tests {
         // Road 12 was recorded before a restart that resumed at road 9.
         let (eight, twelve) = (road(8), road(12));
         for road in [&road(7), &eight, &twelve] {
-            store.record(road).unwrap();
+            store.record(road, 0).unwrap();
         }
         let mut chain = chain();
-        (chain.store, chain.network.gas_limit) = (Some(store), 30_000_000_000);
+        (chain.store, chain.network.gas_limit) = (Some(Arc::new(store)), 30_000_000_000);
         let (addr, _server) = seth_rpc::serve(Rpc::new(chain), ([127, 0, 0, 1], 0).into())
             .await
             .unwrap();
@@ -1112,7 +1233,7 @@ mod tests {
     fn reads_saved_rows_from_disk_and_saves_only_changed_ones() {
         let dir = env::temp_dir().join(format!("seth-follow-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir).unwrap();
+        let store = Arc::new(Store::open(&dir).unwrap());
         assert!(store.load().unwrap().is_none());
         let account = [1; 20];
         let write = |key: &[u8], value: Option<&[u8]>| Write {
@@ -1133,6 +1254,7 @@ mod tests {
         ];
         let mut want = FlatState::new();
         let mut chain = chain();
+        chain.store = Some(store.clone());
         for (height, writes) in (1..).zip(&blocks) {
             want.apply(height, writes).unwrap();
             chain.state.apply(height, writes).unwrap();
@@ -1141,16 +1263,13 @@ mod tests {
                 let key = flat::physical_key("evm", &write.key).1;
                 assert_eq!(chain.state.row(&key), want.row(&key));
             }
-            let at = (chain.next, chain.checked, &chain.tip);
-            let unchecked = chain.computed.range(chain.checked + 1..);
             let changed = chain.state.changes().count();
             assert_eq!(
                 changed,
                 [3, 2][height as usize - 1],
                 "rows changed in block {height}"
             );
-            let base = store.write(at, unchecked, &chain.state, 0).unwrap();
-            chain.state.rebase(base);
+            chain.save().unwrap();
             assert!(chain.state.entries().is_empty());
         }
         let (next, checked, tip, computed, state) = store.load().unwrap().unwrap();
@@ -1175,20 +1294,15 @@ mod tests {
     }
 
     #[test]
-    fn prunes_the_history_below_a_road_at_each_save() {
+    fn prunes_the_history_below_a_road_as_it_records() {
         let dir = env::temp_dir().join(format!("seth-follow-prune-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir).unwrap();
         // Road 4's first transaction hash is road 5's second one.
         let roads: Vec<_> = (2..=5).map(road).collect();
         for road in &roads {
-            store.record(road).unwrap();
+            store.record(road, road.number).unwrap();
         }
-        let mut chain = chain();
-        let at = (chain.next, chain.checked, &chain.tip);
-        let unchecked = chain.computed.range(chain.checked + 1..);
-        let base = store.write(at, unchecked, &chain.state, 5).unwrap();
-        chain.state.rebase(base);
         for road in &roads {
             let kept = road.number == 5;
             assert_eq!(store.road(road.number).unwrap().is_some(), kept);

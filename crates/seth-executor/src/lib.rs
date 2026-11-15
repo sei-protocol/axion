@@ -15,13 +15,14 @@ use seth_engine::{
     effective_gas_price, AccountChange, Engine, Env, Natives, Outcome, Overlay, PreState,
     Sequential,
 };
-use seth_evm_tx::{check_chain_id, decode, DecodedTx, TxError};
+use seth_evm_tx::{check_chain_id, decode, TxError};
 use seth_lthash::LtHash;
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
-use seth_types::OrderedBlock;
+use seth_types::{BlockContext, OrderedBlock};
 
 pub use revm::state::AccountInfo;
 pub use seth_engine::{NoNatives, SpecId};
+pub use seth_evm_tx::DecodedTx;
 
 // Below these sizes, sender recovery and lattice hashing stay on the
 // calling thread, where they cost less than waking the thread pool.
@@ -60,6 +61,47 @@ impl Rows for flat::Entries {
             .take_while(|(key, _)| key.starts_with(prefix))
             .map(|(key, row)| (key.clone(), row.clone()))
             .collect()
+    }
+}
+
+/// The rows a [`FlatState`] changed over its base, frozen by
+/// [`FlatState::freeze`] so they can be saved while the state goes on.
+pub struct Layer {
+    entries: flat::Entries,
+    deleted: BTreeSet<Vec<u8>>,
+    base: Option<Arc<dyn Rows>>,
+}
+
+impl Layer {
+    /// The rows that differ from the base, `None` for deleted ones.
+    pub fn changes(&self) -> impl Iterator<Item = (&[u8], Option<&Row>)> {
+        let written = self
+            .entries
+            .iter()
+            .map(|(key, row)| (key.as_slice(), Some(row)));
+        written.chain(self.deleted.iter().map(|key| (key.as_slice(), None)))
+    }
+}
+
+impl Rows for Layer {
+    fn get(&self, key: &[u8]) -> Option<Row> {
+        if let Some(row) = self.entries.get(key) {
+            return Some(row.clone());
+        }
+        if self.deleted.contains(key) {
+            return None;
+        }
+        self.base.as_ref()?.get(key)
+    }
+
+    fn prefixed(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Row)> {
+        let mut rows = self.base.as_ref().map_or_else(BTreeMap::new, |base| {
+            let kept = base.prefixed(prefix).into_iter();
+            kept.filter(|(key, _)| !self.deleted.contains(key))
+                .collect()
+        });
+        rows.extend(self.entries.prefixed(prefix));
+        rows.into_iter().collect()
     }
 }
 
@@ -127,6 +169,27 @@ impl FlatState {
         self.entries.clear();
         self.deleted.clear();
         self.base = Some(base);
+    }
+
+    /// Moves the rows changed since the base into a [`Layer`] over it, reads
+    /// through that layer from now on, and returns it to be saved.
+    pub fn freeze(&mut self) -> Arc<Layer> {
+        let layer = Arc::new(Layer {
+            entries: std::mem::take(&mut self.entries),
+            deleted: std::mem::take(&mut self.deleted),
+            base: self.base.take(),
+        });
+        self.base = Some(layer.clone());
+        layer
+    }
+
+    /// Reads from `base`, which must hold every row `layer` does, instead of
+    /// `layer`. Does nothing unless the state still reads through `layer`.
+    pub fn unfreeze(&mut self, layer: &Arc<Layer>, base: Arc<dyn Rows>) {
+        let frozen = Arc::as_ptr(layer).cast::<()>();
+        if self.base.as_ref().map(|b| Arc::as_ptr(b).cast::<()>()) == Some(frozen) {
+            self.base = Some(base);
+        }
     }
 
     /// The rows held in memory: all of them unless the state has a base.
@@ -522,9 +585,21 @@ pub fn plan_block(
     block: &OrderedBlock,
     chain: &ChainSpec,
 ) -> Result<Planned, BlockError> {
-    if block.context.gas_limit == 0 {
-        return Err(BlockError::ZeroGasLimit);
-    }
+    let decoded = decode_block(&block.txs, chain)?;
+    plan_decoded(
+        engine,
+        natives,
+        state,
+        absent,
+        &block.context,
+        &decoded,
+        chain,
+    )
+}
+
+/// Decodes a block's transactions and recovers their senders, which needs
+/// no state, so it can run before the block's turn to execute.
+pub fn decode_block(txs: &[Vec<u8>], chain: &ChainSpec) -> Result<Vec<DecodedTx>, BlockError> {
     let decode_one = |(index, raw): (usize, &Vec<u8>)| {
         decode(raw)
             .map_err(|error| BlockError::InvalidTx {
@@ -534,30 +609,38 @@ pub fn plan_block(
             })
             .and_then(|tx| validate_decoded(index, tx, chain))
     };
-    let decoded = if block.txs.len() < PARALLEL_TXS {
-        block
-            .txs
-            .iter()
-            .enumerate()
-            .map(decode_one)
-            .collect::<Vec<_>>()
+    if txs.len() < PARALLEL_TXS {
+        txs.iter().enumerate().map(decode_one).collect()
     } else {
-        block.txs.par_iter().enumerate().map(decode_one).collect()
+        txs.par_iter().enumerate().map(decode_one).collect()
     }
-    .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
+}
 
+/// Executes a block of transactions [`decode_block`] decoded on `state`
+/// without changing it.
+pub fn plan_decoded(
+    engine: &dyn Engine,
+    natives: &dyn Natives,
+    state: &FlatState,
+    absent: &Absent,
+    context: &BlockContext,
+    decoded: &[DecodedTx],
+    chain: &ChainSpec,
+) -> Result<Planned, BlockError> {
+    if context.gas_limit == 0 {
+        return Err(BlockError::ZeroGasLimit);
+    }
     let env = Env {
         chain_id: chain.chain_id,
         spec: chain.spec,
-        number: block.context.number,
-        timestamp: block.context.timestamp,
-        gas_limit: block.context.gas_limit,
-        coinbase: Address::from(block.context.coinbase),
-        base_fee: u64::try_from(U256::from_be_slice(&block.context.base_fee))
+        number: context.number,
+        timestamp: context.timestamp,
+        gas_limit: context.gas_limit,
+        coinbase: Address::from(context.coinbase),
+        base_fee: u64::try_from(U256::from_be_slice(&context.base_fee))
             .map_err(|_| BlockError::Internal("base fee exceeds u64".to_owned()))?,
-        prevrandao: B256::from(block.context.prevrandao),
-        parent_hash: B256::from(block.context.parent_hash),
+        prevrandao: B256::from(context.prevrandao),
+        parent_hash: B256::from(context.parent_hash),
     };
     for (index, tx) in decoded.iter().enumerate() {
         let effective = effective_gas_price(tx, env.base_fee);
@@ -581,7 +664,7 @@ pub fn plan_block(
     };
     let start: &dyn PreState = if begun.is_empty() { &pre } else { &over };
     let mut output = engine
-        .execute(&env, &decoded, start, natives)
+        .execute(&env, decoded, start, natives)
         .map_err(internal)?;
     let changes = seth_engine::merge(begun, std::mem::take(&mut output.changes));
     let over = Overlay {
@@ -898,6 +981,56 @@ mod tests {
     use alloy_eips::{eip2718::Encodable2718, eip7702::Authorization};
     use alloy_primitives::{address, Signature, TxKind};
     use k256::ecdsa::SigningKey;
+
+    #[test]
+    fn a_frozen_state_reads_through_its_layer_until_saved() {
+        let key = |addr: u8| flat::physical_key("evm", &balance_key(&[addr; 20])).1;
+        let write = |addr: u8, value: Option<u8>| flat::Write {
+            key: balance_key(&[addr; 20]).to_vec(),
+            value: value.map(|v| vec![v; 32]),
+        };
+        let mut state = FlatState::new();
+        state
+            .apply(1, &[write(1, Some(1)), write(2, Some(2))])
+            .unwrap();
+        let mut disk = state.entries().clone();
+        let mut state = FlatState::over(Arc::new(disk.clone()), state.lattice().clone());
+        state
+            .apply(2, &[write(1, None), write(3, Some(3))])
+            .unwrap();
+        let mut want = state.clone();
+
+        let layer = state.freeze();
+        assert!(state.entries().is_empty());
+        state
+            .apply(3, &[write(2, Some(4)), write(3, None)])
+            .unwrap();
+        want.apply(3, &[write(2, Some(4)), write(3, None)]).unwrap();
+        let check = |state: &FlatState| {
+            assert_eq!(state.checksum(), want.checksum());
+            for addr in 1..=3 {
+                assert_eq!(state.row(&key(addr)), want.row(&key(addr)), "row {addr}");
+            }
+        };
+        check(&state);
+        assert_eq!(layer.prefixed(b"evm/").len(), 2);
+
+        for (key, row) in layer.changes() {
+            match row {
+                Some(row) => disk.insert(key.to_vec(), row.clone()),
+                None => disk.remove(key),
+            };
+        }
+        let stale = Arc::new(Layer {
+            entries: Default::default(),
+            deleted: Default::default(),
+            base: None,
+        });
+        state.unfreeze(&stale, Arc::new(flat::Entries::new()));
+        check(&state);
+        state.unfreeze(&layer, Arc::new(disk));
+        check(&state);
+    }
 
     #[test]
     fn failed_apply_leaves_state_unchanged() {

@@ -213,8 +213,8 @@ pub(crate) mod tests {
         assert_eq!(store.road(5).unwrap(), None);
         assert_eq!(store.tx(&[0; 32]).unwrap(), None);
         let (five, six) = (road(5), road(6));
-        store.record(&five).unwrap();
-        store.record(&six).unwrap();
+        store.record(&five, 0).unwrap();
+        store.record(&six, 0).unwrap();
         assert_eq!(store.road(6).unwrap(), Some(six.clone()));
         assert_eq!(store.road_by_hash(&five.hash).unwrap(), Some(five.clone()));
         assert_eq!(store.road_by_hash(&[0; 32]).unwrap(), None);

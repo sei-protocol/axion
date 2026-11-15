@@ -36,6 +36,8 @@ const SEGMENT_SIZE: u64 = 64 << 20;
 const KEEP_QCS: usize = 256;
 /// Own app votes kept to serve peers that reconnect.
 const KEEP_APP_VOTES: usize = 64;
+/// Refused consensus messages kept to retry in the next epoch.
+const KEEP_REFUSED: usize = 256;
 
 pub struct Config {
     pub seed: [u8; 32],
@@ -140,6 +142,9 @@ struct State {
     app_votes: VecDeque<SignedAppVote>,
     /// The latest message of each kind sent, for peers that reconnect.
     last: [Option<ConsensusMsg>; 5],
+    /// Peers' messages this epoch's consensus refused, oldest first. Some
+    /// may be for the next epoch, which peers can reach first.
+    refused: VecDeque<ConsensusMsg>,
 }
 
 pub struct Node {
@@ -183,6 +188,17 @@ fn lane_of(h: &BlockHeader) -> Option<[u8; 32]> {
 
 fn road_of(qc: &CommitQc) -> Option<u64> {
     qc.vote.as_ref()?.header.as_ref()?.index
+}
+
+/// Hands a peer's consensus message to `c`.
+fn take(c: &mut Consensus, m: ConsensusMsg) -> Option<seth_p2p::verify::Result<Step>> {
+    Some(match m.t? {
+        Msg::Proposal(p) => c.on_proposal(p),
+        Msg::PrepareVote(v) => c.on_prepare_vote(v),
+        Msg::CommitVote(v) => c.on_commit_vote(v),
+        Msg::TimeoutVote(v) => c.on_timeout_vote(v),
+        Msg::TimeoutQc(q) => c.on_timeout_qc(q),
+    })
 }
 
 fn kind(m: &ConsensusMsg) -> usize {
@@ -264,6 +280,7 @@ impl Node {
             lane_votes: Vec::new(),
             app_votes: VecDeque::new(),
             last: Default::default(),
+            refused: VecDeque::new(),
         };
         let node = Arc::new(Self {
             seed: cfg.seed,
@@ -328,7 +345,15 @@ impl Node {
     /// only once that CommitQC is on disk.
     fn handle(&self, st: &mut State, step: Step) -> Result<()> {
         if let Some(qc) = step.committed {
+            let epoch = st.epoch.index;
             self.committed(st, qc)?;
+            if st.epoch.index != epoch {
+                for m in std::mem::take(&mut st.refused) {
+                    if let Some(Ok(step)) = take(&mut st.consensus, m) {
+                        self.handle(st, step)?;
+                    }
+                }
+            }
         }
         if let Some(inner) = &step.persist {
             st.persisted.store(inner)?;
@@ -711,18 +736,16 @@ impl Validator for Node {
 
     async fn push(&self, _from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
         let mut st = self.lock();
-        let c = &mut st.consensus;
-        let step = match msg.t {
-            Some(Msg::Proposal(p)) => c.on_proposal(p),
-            Some(Msg::PrepareVote(v)) => c.on_prepare_vote(v),
-            Some(Msg::CommitVote(v)) => c.on_commit_vote(v),
-            Some(Msg::TimeoutVote(v)) => c.on_timeout_vote(v),
-            Some(Msg::TimeoutQc(q)) => c.on_timeout_qc(q),
-            None => return Ok(()),
-        };
         // A message for a past view, or a bad one, changes nothing.
-        if let Ok(step) = step {
-            self.handle(&mut st, step)?;
+        match take(&mut st.consensus, msg.clone()) {
+            Some(Ok(step)) => self.handle(&mut st, step)?,
+            Some(Err(_)) => {
+                if st.refused.len() == KEEP_REFUSED {
+                    st.refused.pop_front();
+                }
+                st.refused.push_back(msg);
+            }
+            None => {}
         }
         Ok(())
     }

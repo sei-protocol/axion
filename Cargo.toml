@@ -49,3 +49,13 @@ tokio = { version = "=1.52.1", features = ["rt-multi-thread", "macros", "sync", 
 
 [workspace.lints.rust]
 warnings = "deny"
+
+# Signature checks and the secret connection run in every consensus test, and
+# unoptimised they are slow enough to time a committee out on a loaded runner.
+[profile.dev.package]
+chacha20 = { opt-level = 3 }
+chacha20poly1305 = { opt-level = 3 }
+curve25519-dalek = { opt-level = 3 }
+ed25519-dalek = { opt-level = 3 }
+poly1305 = { opt-level = 3 }
+sha2 = { opt-level = 3 }

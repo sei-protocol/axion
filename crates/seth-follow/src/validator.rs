@@ -14,8 +14,9 @@ use seth_p2p::handshake::{handshake_as_validator, node_id, Peer as Remote, Valid
 use seth_p2p::mux::Mux;
 use seth_p2p::{ed25519, serve};
 use seth_validator::mempool::Limits;
-use seth_validator::node::{Config, Node};
+use seth_validator::node::{self, Config, Node};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 use crate::genesis::GasLimits;
 use crate::{invalid, Peer, DIAL_TIMEOUT, RECONNECT};
@@ -24,6 +25,11 @@ use crate::{invalid, Peer, DIAL_TIMEOUT, RECONNECT};
 pub const MEMPOOL: usize = 10_000;
 /// How often the member tries to produce a lane block and to propose.
 pub const TICK: Duration = Duration::from_millis(50);
+/// The most MiB the finalised roads the member keeps to serve nodes outside
+/// the committee may encode to.
+pub const SERVED_MIB: usize = 4096;
+/// The most nodes outside the committee served at once.
+const MAX_OUTSIDERS: usize = 64;
 
 /// What `--validator-*` options configure.
 pub struct Options {
@@ -39,6 +45,7 @@ pub struct Options {
     pub min_road_block_interval: Duration,
     pub tick: Duration,
     pub mempool: usize,
+    pub served_mib: usize,
 }
 
 /// Opens the member in `dir`, deciding from road `start` on unless it has
@@ -76,6 +83,7 @@ pub async fn start(
         limits: limits(opts.gas),
         mempool: opts.mempool,
         tick: opts.tick,
+        served_bytes: opts.served_mib.saturating_mul(1 << 20),
     })
     .map_err(|e| format!("{}: {e}", dir.display()))?;
     let listener = TcpListener::bind(&opts.listen)
@@ -87,6 +95,7 @@ pub async fn start(
         node_seed,
         addr: advertised(&opts.addr, &node_seed),
         evm_rpc: opts.evm_rpc.clone(),
+        outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
     };
     let me = Arc::new(me);
     tokio::spawn({
@@ -122,24 +131,25 @@ struct Me {
     node_seed: [u8; 32],
     addr: String,
     evm_rpc: String,
+    /// Permits for the nodes outside the committee being served.
+    outsiders: Arc<Semaphore>,
 }
 
 impl Me {
     async fn handshake(
         &self,
         io: TcpStream,
-    ) -> Result<(seth_p2p::secret::SecretConnection<TcpStream>, [u8; 32])> {
+    ) -> Result<(seth_p2p::secret::SecretConnection<TcpStream>, Remote)> {
         let validator = Validator {
             seed: &self.key,
             evm_rpc: &self.evm_rpc,
         };
-        let (conn, remote) = tokio::time::timeout(
+        tokio::time::timeout(
             DIAL_TIMEOUT,
             handshake_as_validator(io, &self.node_seed, &self.addr, validator),
         )
         .await
-        .map_err(|_| Error::new(ErrorKind::TimedOut, "handshake timed out"))??;
-        Ok((conn, self.member(&remote)?))
+        .map_err(|_| Error::new(ErrorKind::TimedOut, "handshake timed out"))?
     }
 
     fn member(&self, remote: &Remote) -> Result<[u8; 32]> {
@@ -148,7 +158,8 @@ impl Me {
             .ok_or_else(|| invalid("peer is not another committee member"))
     }
 
-    /// Serves every member that connects.
+    /// Serves consensus to every other member that connects as one, and
+    /// finalised roads to up to `MAX_OUTSIDERS` other nodes.
     async fn accept(self: Arc<Self>, listener: TcpListener) {
         loop {
             let Ok((io, from)) = listener.accept().await else {
@@ -157,11 +168,21 @@ impl Me {
             let me = self.clone();
             tokio::spawn(async move {
                 let served = async {
-                    let (conn, key) = me.handshake(io).await?;
+                    let (conn, remote) = me.handshake(io).await?;
+                    let member = me.member(&remote).ok();
+                    let _outsider = match member {
+                        Some(_) => None,
+                        None => Some(me.outsiders.clone().try_acquire_owned().map_err(|_| {
+                            invalid("too many nodes outside the committee are connected")
+                        })?),
+                    };
                     let mux = Mux::new(server_config());
                     let run = mux.clone();
                     tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
-                    serve::serve_validator(&mux, key, me.node.clone()).await
+                    match member {
+                        Some(key) => serve::serve_validator(&mux, key, me.node.clone()).await,
+                        None => node::serve_node(&mux, me.node.clone()).await,
+                    }
                 };
                 if let Err(e) = served.await {
                     eprintln!("validator connection from {from}: {e}");
@@ -175,7 +196,8 @@ impl Me {
         loop {
             let dialled = async {
                 let io = TcpStream::connect(&peer.address).await?;
-                let (conn, key) = self.handshake(io).await?;
+                let (conn, remote) = self.handshake(io).await?;
+                let key = self.member(&remote)?;
                 let mux = Mux::new(client_config());
                 let run = mux.clone();
                 let run = tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
@@ -244,7 +266,92 @@ mod tests {
 
     use seth_validator::mempool::{Mempool, Refused, Tx};
 
-    use super::{advertised, ed25519, limits, node_id, parse_time, GasLimits};
+    use seth_p2p::giga::{client_config, get_block};
+    use seth_p2p::handshake::handshake;
+    use seth_p2p::verify::{Committee, Epoch, Member};
+
+    use super::*;
+
+    struct One(Committee);
+
+    impl Epochs for One {
+        fn epoch(&self, _: u64) -> Option<Epoch> {
+            Some(Epoch {
+                index: 0,
+                first_road: 0,
+                next_road: u64::MAX,
+                committee: self.0.clone(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn serves_roads_to_a_node_outside_the_committee() {
+        let (seed, node_seed) = ([1; 32], [2; 32]);
+        let member = Member {
+            key: ed25519::public(&seed),
+            joined: 0,
+            weight: 1,
+        };
+        let dir = std::env::temp_dir().join(format!("seth-follow-serves-{}", std::process::id()));
+        let node = Node::open(Config {
+            seed,
+            dir: dir.clone(),
+            epochs: Arc::new(One(Committee::new(vec![member]).unwrap())),
+            start: 0,
+            genesis: Timestamp {
+                seconds: Some(0),
+                nanos: Some(0),
+            },
+            view_timeout: Duration::from_secs(2),
+            limits: limits(GasLimits {
+                max_gas: 1,
+                max_gas_wanted: 1,
+            }),
+            mempool: 1,
+            tick: Duration::from_millis(20),
+            served_bytes: 1,
+            min_road_block_interval: Duration::ZERO,
+        })
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let me = Me {
+            node,
+            key: seed,
+            node_seed,
+            addr: advertised(&addr.to_string(), &node_seed),
+            evm_rpc: String::new(),
+            outsiders: Arc::new(Semaphore::new(2)),
+        };
+        tokio::spawn(Arc::new(me).accept(listener));
+
+        let outsider = Validator {
+            seed: &[4; 32],
+            evm_rpc: "",
+        };
+        // Connections stay open, so the third is one more than the two served.
+        for (validator, served) in [(None, true), (Some(outsider), true), (None, false)] {
+            let io = TcpStream::connect(addr).await.unwrap();
+            let (conn, _) = match validator {
+                None => handshake(io, &[3; 32], None).await,
+                Some(v) => {
+                    let addr = advertised("127.0.0.1:1", &[3; 32]);
+                    handshake_as_validator(io, &[3; 32], &addr, v).await
+                }
+            }
+            .unwrap();
+            let mux = Mux::new(client_config());
+            let run = mux.clone();
+            tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
+            let block = tokio::time::timeout(Duration::from_secs(10), get_block(&mux, 0, 0)).await;
+            match served {
+                true => assert_eq!(block.expect("answered").unwrap(), None),
+                false => assert!(!matches!(block, Ok(Ok(_))), "{block:?}"),
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn lane_blocks_keep_to_the_genesis_gas_limits() {

@@ -1,39 +1,44 @@
 //! sei-chain's evmonly staking contract at `0x1005`.
 
 pub mod dec;
+mod delegation;
+pub mod endblock;
+mod methods;
 pub mod storage;
 
 use alloy_primitives::{address, keccak256, Address, U256};
 
+pub use endblock::end_block;
+pub use methods::{required_gas, run};
+
 pub const ADDRESS: Address = address!("0000000000000000000000000000000000001005");
 
-/// Holds the tokens of bonded validators.
-pub fn bonded_escrow() -> Address {
-    escrow(b"bonded")
-}
-
-/// Holds the tokens of unbonded and unbonding validators and the balance of
-/// every unbonding entry.
-pub fn not_bonded_escrow() -> Address {
-    escrow(b"not_bonded")
-}
-
-fn escrow(name: &[u8]) -> Address {
-    let mut preimage = b"sei.evmonly.escrow".to_vec();
-    preimage.extend_from_slice(ADDRESS.as_slice());
-    preimage.extend_from_slice(name);
-    Address::from_slice(&keccak256(preimage)[12..])
-}
-
-/// The wei in one usei, the smallest unit an amount may hold.
+/// The wei in one usei.
 pub const WEI_PER_USEI: U256 = U256::from_limbs([1_000_000_000_000, 0, 0, 0]);
 
-/// The tokens in one unit of consensus power: one SEI.
+/// The wei in one consensus power unit: 1 SEI.
 pub const POWER_REDUCTION: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]);
 
-/// The consensus power `tokens` are worth.
+/// The consensus power `tokens` wei carry.
 pub fn consensus_power(tokens: U256) -> U256 {
     tokens / POWER_REDUCTION
+}
+
+/// The account holding the tokens of bonded validators.
+pub fn bonded_escrow() -> Address {
+    escrow("bonded")
+}
+
+/// The account holding the tokens of unbonded and unbonding validators.
+pub fn not_bonded_escrow() -> Address {
+    escrow("not_bonded")
+}
+
+fn escrow(name: &str) -> Address {
+    let mut preimage = b"sei.evmonly.escrow".to_vec();
+    preimage.extend_from_slice(ADDRESS.as_slice());
+    preimage.extend_from_slice(name.as_bytes());
+    Address::from_slice(&keccak256(preimage)[12..])
 }
 
 #[cfg(test)]

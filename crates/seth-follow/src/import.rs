@@ -46,7 +46,7 @@ pub fn open(
     });
     let build = build
         .as_mut()
-        .map(|(app_hash, build)| (*app_hash, build as Build<'_>));
+        .map(|(app_hash, build)| (Some(*app_hash), build as Build<'_>));
     open_with(backend, data, keep, build, committee)
 }
 
@@ -63,7 +63,7 @@ pub fn open_with(
     backend: Backend,
     data: &Path,
     keep: Retention,
-    build: Option<(Hash, Build<'_>)>,
+    build: Option<(Option<Hash>, Build<'_>)>,
     committee: &[u8],
 ) -> Result<(Box<dyn Store>, bool)> {
     let store = backend.open(data, keep)?;
@@ -75,7 +75,8 @@ pub fn open_with(
         return Ok((store, fresh));
     };
     if !fresh {
-        if store.imported()? != Some(app_hash) {
+        let imported = store.imported()?;
+        if imported.is_none() || app_hash.is_some_and(|want| imported != Some(want)) {
             return Err("holds state already; import into an empty directory".into());
         }
         return Ok((store, fresh));
@@ -97,7 +98,7 @@ fn import_into(store: &dyn State, dir: &Path, app_hash: Hash, gas_limit: u64) ->
     let mut dump = Dump::open(dir)?;
     store.import(&mut dump)?;
     crash::point("rows");
-    dump.checker.start(store, app_hash, gas_limit)?;
+    dump.checker.start(store, app_hash, gas_limit, None)?;
     Ok(dump.checker.road)
 }
 
@@ -154,7 +155,13 @@ impl Checker {
 
     /// Starts `store`, which holds the rows checked, at their road, whose
     /// AppQC signed `app_hash`.
-    pub fn start(&self, store: &dyn State, app_hash: Hash, gas_limit: u64) -> Result<()> {
+    pub fn start(
+        &self,
+        store: &dyn State,
+        app_hash: Hash,
+        gas_limit: u64,
+        block_hash: Option<Hash>,
+    ) -> Result<()> {
         let road = self.road;
         let cursor = self.cursor.ok_or("no cursor row")?;
         let field = |at: usize| u64::from_be_bytes(cursor[at..at + 8].try_into().unwrap());
@@ -169,6 +176,9 @@ impl Checker {
             legacy_hash: cursor[8..40].try_into().unwrap(),
             block_hash: cursor[40..72].try_into().unwrap(),
         };
+        if block_hash.is_some_and(|want| want != tip.block_hash) {
+            return Err("cursor block hash is not that of the road the proof commits".into());
+        }
         store.start_at(road, &tip, &self.lattice)
     }
 }

@@ -1177,6 +1177,17 @@ fn calls_match_sei_chain() {
             expected_changes(&c["changed"]),
             "call {i}"
         );
+        let (slots, seized) = expected_changes(&c["tamper"]);
+        let restore: Vec<_> = slots
+            .iter()
+            .map(|&(address, slot, _)| (address, slot, state.storage(address, slot)))
+            .collect();
+        for (address, slot, value) in slots {
+            state.set_storage(address, slot, value);
+        }
+        for &(address, amount) in &seized {
+            assert!(state.sub_balance(address, amount), "end block {i}");
+        }
         let before = state.clone();
         let failures = staking::end_block(&mut state, env.number, env.timestamp);
         let want: Vec<String> = c["endBlockFailures"]
@@ -1192,6 +1203,12 @@ fn calls_match_sei_chain() {
             expected_changes(&c["endBlockChanged"]),
             "end block {i}"
         );
+        for (address, slot, value) in restore {
+            state.set_storage(address, slot, value);
+        }
+        for (address, amount) in seized {
+            state.add_balance(address, amount);
+        }
     }
 }
 

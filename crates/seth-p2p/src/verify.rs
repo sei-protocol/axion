@@ -2,6 +2,7 @@
 //! committee. Messages are canonicalised the way Go decodes and re-encodes
 //! them before hashing, so hashes match the ones validators signed.
 
+use std::cell::Cell;
 use std::fmt;
 
 use crate::autobahn::{
@@ -215,6 +216,23 @@ fn lane(r: &LaneRange) -> Result<([u8; 32], u64)> {
     Ok((key(&l.validator)?, req(l.joined, "joined")?))
 }
 
+thread_local! {
+    static HASHED_EMPTY_RANGES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with road headers allowed to give an empty lane range a non-zero
+/// hash, as headers signed before that was rejected do.
+pub fn allowing_hashed_empty_ranges<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HASHED_EMPTY_RANGES.set(self.0);
+        }
+    }
+    let _reset = Reset(HASHED_EMPTY_RANGES.replace(true));
+    f()
+}
+
 /// Checks a road header and returns it in canonical form, its lane ranges in
 /// lane order.
 pub fn road_header(h: &RoadBlockHeader) -> Result<RoadBlockHeader> {
@@ -225,7 +243,7 @@ pub fn road_header(h: &RoadBlockHeader) -> Result<RoadBlockHeader> {
         if first > next {
             bail!("lane range [{first}, {next})");
         }
-        if first == next && last != Hash::default() {
+        if first == next && last != Hash::default() && !HASHED_EMPTY_RANGES.get() {
             bail!("non-zero hash for an empty lane range");
         }
         ranges.push((lane(r)?, r.clone()));
@@ -864,6 +882,8 @@ pub(crate) mod tests {
         let r = &mut h.lane_ranges[0];
         assert_ne!(r.last_hash, Some(vec![0; 32]));
         (r.first, r.next) = (Some(1), Some(1));
+        assert!(road_header(&h).is_err());
+        allowing_hashed_empty_ranges(|| road_header(&h)).unwrap();
         assert!(road_header(&h).is_err());
         h.lane_ranges[0].last_hash = Some(vec![0; 32]);
         road_header(&h).unwrap();

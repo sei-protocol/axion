@@ -12,9 +12,9 @@ use seth_p2p::autobahn::{
     View as WireView,
 };
 use seth_p2p::verify::{
-    block_header_hash, lane_range, road_header, verify_commit_qc, verify_commit_vote,
-    verify_full_proposal, verify_full_timeout_vote, verify_prepare_qc, verify_prepare_vote,
-    verify_timeout_qc, Epoch, Result, View, ViewSpec,
+    allowing_hashed_empty_ranges, block_header_hash, lane_range, road_header, verify_commit_qc,
+    verify_commit_vote, verify_full_proposal, verify_full_timeout_vote, verify_prepare_qc,
+    verify_prepare_vote, verify_timeout_qc, Epoch, Result, View, ViewSpec,
 };
 
 use seth_p2p::{ed25519, verify::TAG};
@@ -108,6 +108,49 @@ impl<V> Tally<V> {
     }
 }
 
+/// Whether `h` has an empty lane range with a non-zero hash, as headers
+/// signed before that was rejected may.
+fn legacy(h: Option<&RoadBlockHeader>) -> bool {
+    h.is_some_and(|h| {
+        h.lane_ranges.iter().any(|r| {
+            r.first == r.next
+                && r.last_hash
+                    .as_deref()
+                    .is_some_and(|b| b.iter().any(|&x| x != 0))
+        })
+    })
+}
+
+fn prepare_qc_header(q: Option<&PrepareQc>) -> Option<&RoadBlockHeader> {
+    q?.vote.as_ref()?.header.as_ref()
+}
+
+/// Whether `q` carries a PrepareQC over a legacy header, which peers reject.
+fn stale_timeout_qc(q: &TimeoutQc) -> bool {
+    legacy(prepare_qc_header(q.latest_prepare_qc.as_ref()))
+}
+
+/// Whether `v` carries a PrepareQC over a legacy header, which peers reject.
+fn stale_timeout_vote(v: &FullTimeoutVote) -> bool {
+    legacy(prepare_qc_header(v.latest_prepare_qc.as_ref()))
+}
+
+/// Verifies a persisted item with `check`, returning what it gives and
+/// whether the item is stale: valid but for an empty lane range with a
+/// non-zero hash. Any other failure is an error. `then` says what becomes of
+/// a stale item.
+fn restored<T>(what: &str, then: &str, check: impl Fn() -> Result<T>) -> Result<(T, bool)> {
+    let e = match check() {
+        Ok(t) => return Ok((t, false)),
+        Err(e) => e,
+    };
+    let Ok(t) = allowing_hashed_empty_ranges(&check) else {
+        return Err(e);
+    };
+    eprintln!("warning: persisted {what} has a non-zero hash for an empty lane range: {then}");
+    Ok((t, true))
+}
+
 /// A validator's consensus state for one epoch.
 pub struct Consensus {
     seed: [u8; 32],
@@ -170,15 +213,42 @@ impl Consensus {
         };
         c.inner.index = Some(c.index());
         if let Some(i) = inner.filter(|i| i.index == Some(c.index())) {
-            if let Some(q) = &i.timeout_qc {
-                c.timeout = Some(verify_timeout_qc(q, &c.epoch, c.index())?);
-            }
-            if let Some(q) = &i.prepare_qc {
-                verify_prepare_qc(q, &c.epoch)?;
-            }
-            c.inner = i;
+            c.restore(i)?;
         }
         Ok(c)
+    }
+
+    /// Takes the persisted record of the current road. Stale items are never
+    /// sent: a stale PrepareQC is dropped, and a stale TimeoutQC or vote is
+    /// kept, so this validator keeps its view and does not vote twice in it.
+    fn restore(&mut self, mut i: Inner) -> Result<()> {
+        let (ep, index) = (&self.epoch, self.index());
+        if let Some(q) = &i.timeout_qc {
+            let then = "kept for its view, not sent";
+            let (view, _) = restored("TimeoutQC", then, || verify_timeout_qc(q, ep, index))?;
+            self.timeout = Some(view);
+        }
+        if let Some(q) = &i.prepare_qc {
+            if restored("PrepareQC", "dropped", || verify_prepare_qc(q, ep))?.1 {
+                i.prepare_qc = None;
+            }
+        }
+        if let Some(v) = &i.prepare_vote {
+            restored("prepare vote", "kept, not sent", || {
+                verify_prepare_vote(v, ep)
+            })?;
+        }
+        if let Some(v) = &i.commit_vote {
+            restored("commit vote", "kept, not sent", || {
+                verify_commit_vote(v, ep)
+            })?;
+        }
+        if let Some(v) = &i.timeout_vote {
+            let then = "signed again without its PrepareQC";
+            restored("timeout vote", then, || verify_full_timeout_vote(v, ep))?;
+        }
+        self.inner = i;
+        Ok(())
     }
 
     /// The road being decided.
@@ -206,22 +276,44 @@ impl Consensus {
     }
 
     /// What to do first after a restart: send this validator's persisted
-    /// votes again, and count them, as the tallies start empty.
+    /// votes and TimeoutQC again, but not stale ones, and count the votes, as
+    /// the tallies start empty. A stale timeout vote is signed again without
+    /// its PrepareQC, since peers reject it.
     pub fn resume(&mut self) -> Result<Step> {
         let i = self.inner.clone();
+        let prepare = i
+            .prepare_vote
+            .filter(|v| !legacy(v.msg.as_ref().and_then(|m| m.header.as_ref())));
+        let commit = i
+            .commit_vote
+            .filter(|v| !legacy(v.msg.as_ref().and_then(|m| m.header.as_ref())));
+        let (timeout, resign) = match i.timeout_vote {
+            Some(v) if stale_timeout_vote(&v) => (None, true),
+            v => (v, false),
+        };
         let mut step = Step::default();
-        step.send.extend(i.prepare_vote.clone().map(Out::Prepare));
-        step.send.extend(i.commit_vote.clone().map(Out::Commit));
-        step.send.extend(i.timeout_vote.clone().map(Out::Timeout));
-        step.send.extend(i.timeout_qc.map(Out::TimeoutQc));
-        if let Some(v) = i.prepare_vote {
+        step.send.extend(prepare.clone().map(Out::Prepare));
+        step.send.extend(commit.clone().map(Out::Commit));
+        step.send.extend(timeout.clone().map(Out::Timeout));
+        step.send.extend(
+            i.timeout_qc
+                .filter(|q| !stale_timeout_qc(q))
+                .map(Out::TimeoutQc),
+        );
+        if let Some(v) = prepare {
             step.merge(self.on_prepare_vote(v)?);
         }
-        if let Some(v) = i.commit_vote {
+        if let Some(v) = commit {
             step.merge(self.on_commit_vote(v)?);
         }
-        if let Some(v) = i.timeout_vote {
+        if let Some(v) = timeout {
             step.merge(self.on_timeout_vote(v)?);
+        }
+        if resign {
+            // The vote is for the current view, as a TimeoutQC clears the record.
+            self.inner.timeout_vote = None;
+            let view = self.view();
+            step.merge(self.on_view_timeout(view)?);
         }
         Ok(step)
     }
@@ -424,7 +516,7 @@ impl Consensus {
             return Ok(Step::default());
         }
         let i = &self.inner;
-        if view != self.view() || i.timeout_vote.is_some() || i.prepare_qc.is_some() {
+        if view != self.view() || i.timeout_vote.is_some() || i.commit_vote.is_some() {
             return Ok(Step::default());
         }
         let p = qc.vote.as_ref().unwrap();
@@ -471,11 +563,12 @@ impl Consensus {
         if view != self.view() || self.inner.timeout_vote.is_some() {
             return Ok(Step::default());
         }
-        let latest = self
-            .inner
-            .prepare_qc
-            .clone()
-            .or_else(|| self.inner.timeout_qc.as_ref()?.latest_prepare_qc.clone());
+        let latest = self.inner.prepare_qc.clone().or_else(|| {
+            let q = self.inner.timeout_qc.as_ref();
+            q.filter(|q| !stale_timeout_qc(q))?
+                .latest_prepare_qc
+                .clone()
+        });
         let vote = TimeoutVote {
             view: Some(wire_view(view)),
             latest_prepare_qc_view_number: latest
@@ -539,10 +632,12 @@ impl Consensus {
     ) -> Result<Option<FullProposal>> {
         let view = self.view();
         // A prepare vote in its own view means this leader proposed before a
-        // restart; proposing again would sign a second proposal.
+        // restart; proposing again would sign a second proposal. A stale
+        // TimeoutQC, which peers reject, justifies no proposal.
         if self.leader() != self.key
             || self.proposed == Some(view)
             || self.inner.prepare_vote.is_some()
+            || self.inner.timeout_qc.as_ref().is_some_and(stale_timeout_qc)
         {
             return Ok(None);
         }
@@ -654,6 +749,10 @@ mod tests {
     }
 
     fn node(seeds: &[[u8; 32]], i: usize, inner: Option<Inner>) -> Consensus {
+        try_node(seeds, i, inner).unwrap()
+    }
+
+    fn try_node(seeds: &[[u8; 32]], i: usize, inner: Option<Inner>) -> Result<Consensus> {
         let genesis = Timestamp {
             seconds: Some(T0),
             nanos: Some(0),
@@ -666,7 +765,6 @@ mod tests {
             None,
             inner,
         )
-        .unwrap()
     }
 
     fn now() -> SystemTime {
@@ -859,6 +957,158 @@ mod tests {
             .send
             .iter()
             .any(|o| matches!(o, Out::Timeout(_))));
+    }
+
+    /// `vote` with its empty first lane range given a hash, as written before
+    /// that was rejected: the first seed's signed vote and a PrepareQC.
+    fn legacy_votes(seeds: &[[u8; 32]], mut vote: PrepareVote) -> (SignedPrepareVote, PrepareQc) {
+        let h = vote.header.as_mut().unwrap();
+        assert_eq!(h.lane_ranges[0].first, h.lane_ranges[0].next);
+        h.lane_ranges[0].last_hash = Some(vec![7; 32]);
+        let votes: Vec<_> = seeds
+            .iter()
+            .map(|s| SignedPrepareVote {
+                sig: signature(s, &msg_hash(MsgKind::PrepareVote, &vote)),
+                msg: Some(vote.clone()),
+            })
+            .collect();
+        let qc = PrepareQc {
+            sigs: votes[..3].iter().filter_map(|v| v.sig.clone()).collect(),
+            vote: Some(vote),
+        };
+        (votes[0].clone(), qc)
+    }
+
+    /// The timeout vote `seed` signs for `view` naming the stale PrepareQC `qc`.
+    fn legacy_timeout_vote(seed: &[u8; 32], view: View, qc: PrepareQc) -> FullTimeoutVote {
+        let vote = TimeoutVote {
+            view: Some(wire_view(view)),
+            latest_prepare_qc_view_number: qc.vote.as_ref().unwrap().view_number,
+        };
+        FullTimeoutVote {
+            latest_prepare_qc: Some(qc),
+            vote: Some(SignedTimeoutVote {
+                sig: signature(seed, &msg_hash(MsgKind::TimeoutVote, &vote)),
+                msg: Some(vote),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_record_with_a_stale_vote_keeps_it_unsent() {
+        let mut net = Net::new();
+        let l = net.leader();
+        let p = net.nodes[l]
+            .propose(now(), &HashMap::new())
+            .unwrap()
+            .unwrap();
+        let msg = p.proposal.clone().unwrap().msg.unwrap();
+        let (own, qc) = legacy_votes(
+            &net.seeds,
+            PrepareVote {
+                header: msg.header,
+                view_number: msg.view_number,
+            },
+        );
+        let commit = CommitVote {
+            header: qc.vote.clone().unwrap().header,
+            view_number: msg.view_number,
+        };
+        let stored = Inner {
+            index: Some(10),
+            prepare_qc: Some(qc),
+            prepare_vote: Some(own),
+            commit_vote: Some(SignedCommitVote {
+                sig: signature(&net.seeds[0], &msg_hash(MsgKind::CommitVote, &commit)),
+                msg: Some(commit),
+            }),
+            ..Inner::default()
+        };
+        let mut forged = stored.clone();
+        forged.prepare_vote.as_mut().unwrap().sig = forged.commit_vote.clone().unwrap().sig;
+        assert!(try_node(&net.seeds, 0, Some(forged)).is_err());
+        let mut again = node(&net.seeds, 0, Some(stored.clone()));
+        assert_eq!(
+            again.inner,
+            Inner {
+                prepare_qc: None,
+                ..stored
+            }
+        );
+        assert!(again.resume().unwrap().send.is_empty());
+        assert!(again.prepares.views.is_empty() && again.commits.views.is_empty());
+        assert!(again.on_proposal(p).unwrap().send.is_empty());
+    }
+
+    #[test]
+    fn a_stale_timeout_qc_keeps_its_view_across_restarts() {
+        let mut net = Net::new();
+        let l = net.leader();
+        let p = net.nodes[l]
+            .propose(now(), &HashMap::new())
+            .unwrap()
+            .unwrap();
+        for j in ALL {
+            let s = net.nodes[j].on_proposal(p.clone()).unwrap();
+            net.run(j, s, &ALL, true);
+        }
+        net.time_out(&ALL);
+        let j = (0..4)
+            .find(|&j| net.nodes[j].leader() == net.nodes[j].key)
+            .unwrap();
+        let mut stored = net.stored[j].clone().unwrap();
+        let tqc = stored.timeout_qc.as_mut().unwrap();
+        let vote = tqc.latest_prepare_qc.clone().unwrap().vote.unwrap();
+        let (_, qc) = legacy_votes(&net.seeds, vote);
+        tqc.latest_prepare_qc = Some(qc.clone());
+        let view = net.nodes[j].view();
+        stored.timeout_vote = Some(legacy_timeout_vote(&net.seeds[j], view, qc));
+        let mut again = node(&net.seeds, j, Some(stored.clone()));
+        assert_eq!((again.view(), &again.inner), (view, &stored));
+        assert!(again.propose(now(), &HashMap::new()).unwrap().is_none());
+        let s = again.resume().unwrap();
+        let [Out::Timeout(v)] = &s.send[..] else {
+            panic!("sent {} messages", s.send.len());
+        };
+        assert!(v.latest_prepare_qc.is_none());
+        verify_full_timeout_vote(v, &again.epoch).unwrap();
+        assert_eq!(again.timeouts.views.len(), 1);
+        let mut third = node(&net.seeds, j, s.persist);
+        assert_eq!(third.view(), view);
+        assert!(third.propose(now(), &HashMap::new()).unwrap().is_none());
+        assert!(matches!(&third.resume().unwrap().send[..], [Out::Timeout(w)] if w == v));
+    }
+
+    #[test]
+    fn a_quorum_restarted_with_stale_timeout_votes_ends_the_view() {
+        let mut net = Net::new();
+        let l = net.leader();
+        let p = net.nodes[l]
+            .propose(now(), &HashMap::new())
+            .unwrap()
+            .unwrap();
+        let msg = p.proposal.unwrap().msg.unwrap();
+        let vote = PrepareVote {
+            header: msg.header,
+            view_number: msg.view_number,
+        };
+        let (_, qc) = legacy_votes(&net.seeds, vote);
+        let view = net.nodes[0].view();
+        for j in ALL {
+            let stored = Inner {
+                index: Some(view.index),
+                timeout_vote: Some(legacy_timeout_vote(&net.seeds[j], view, qc.clone())),
+                ..Inner::default()
+            };
+            net.nodes[j] = node(&net.seeds, j, Some(stored));
+        }
+        for j in ALL {
+            let s = net.nodes[j].resume().unwrap();
+            net.run(j, s, &ALL, false);
+        }
+        for j in ALL {
+            assert_eq!(net.nodes[j].view().number, 1, "node {j}");
+        }
     }
 
     #[test]

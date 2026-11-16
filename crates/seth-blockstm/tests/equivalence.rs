@@ -274,19 +274,16 @@ fn block_stm_matches_sequential_execution() {
         let Case { state, block } = case(seed);
         let mut sequential_state = state.clone();
         let sequential = execute_block(&mut sequential_state, &block, &chain);
-        let mut based = FlatState::over(Arc::new(state.entries().clone()), state.lattice().clone());
+        let mut based = FlatState::over(Arc::new(state.entries()), state.lattice().clone());
         assert_eq!(
             execute_block_with(&engine, &mut based, &block, &chain),
             sequential,
             "seed {seed}"
         );
         assert_eq!(based.checksum(), sequential_state.checksum(), "seed {seed}");
-        for key in state
-            .entries()
-            .keys()
-            .chain(sequential_state.entries().keys())
-        {
-            let row = sequential_state.entries().get(key);
+        let sequential_rows = sequential_state.entries();
+        for key in state.entries().keys().chain(sequential_rows.keys()) {
+            let row = sequential_rows.get(key);
             assert_eq!(based.row(key).as_deref(), row, "seed {seed}");
         }
         for _ in 0..3 {

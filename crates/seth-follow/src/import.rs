@@ -394,7 +394,7 @@ mod tests {
             ([5; 32], [3; 32], [4; 32])
         );
         assert_eq!(state.checksum(), want.checksum());
-        for (key, row) in want.entries() {
+        for (key, row) in &want.entries() {
             assert_eq!(state.row(key).as_deref(), Some(row));
         }
         fs::remove_dir_all(&dir).unwrap();

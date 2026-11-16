@@ -1098,7 +1098,7 @@ async fn run() -> std::result::Result<(), String> {
         chain.recorder = Some(Arc::new(Recorder::spawn(store.clone())));
         chain.store = Some(store);
     }
-    if chain.next == first_road && chain.state.entries().is_empty() {
+    if chain.next == first_road && chain.state.is_empty() {
         check_alloc_start(chain.network.alloc.as_deref(), chain.next)?;
     }
     let seed = match &node_key {
@@ -1996,7 +1996,7 @@ mod tests {
                 "rows changed in block {height}"
             );
             chain.save().unwrap();
-            assert!(chain.state.entries().is_empty());
+            assert!(chain.state.is_empty());
         }
         chain.checked = 8;
         assert_eq!(chain.keep_from(), 7);
@@ -2013,7 +2013,7 @@ mod tests {
         assert!(state.entries().is_empty());
         assert_eq!(state.checksum(), want.checksum());
         assert_eq!(state.changes().count(), 0);
-        for (key, row) in want.entries() {
+        for (key, row) in &want.entries() {
             assert_eq!(state.row(key).as_deref(), Some(row));
         }
         assert_eq!(state.storage(&account, &[1; 32]), [0; 32]);

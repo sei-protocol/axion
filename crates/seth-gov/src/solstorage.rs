@@ -111,6 +111,14 @@ impl Store<'_> {
         self.set_packed(slot, offset, &[value]);
     }
 
+    pub fn address_at(&mut self, slot: U256, offset: usize) -> Address {
+        Address::from_slice(&self.word(slot)[32 - offset - 20..32 - offset])
+    }
+
+    pub fn set_address_at(&mut self, slot: U256, offset: usize, value: Address) {
+        self.set_packed(slot, offset, value.as_slice());
+    }
+
     pub fn bool(&mut self, slot: U256, offset: usize) -> bool {
         self.u8(slot, offset) != 0
     }

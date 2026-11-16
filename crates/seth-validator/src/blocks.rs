@@ -8,7 +8,8 @@ use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
 
 use prost::Message;
-use seth_p2p::autobahn::SignedBlock;
+use seth_p2p::autobahn::{Hash, SignedBlock};
+use seth_p2p::verify::block_header_hash;
 use seth_wal::{Log, Syncer};
 
 const SEGMENT_SIZE: u64 = 64 << 20;
@@ -85,15 +86,27 @@ impl Blocks {
         self.logs.get(key).map(Log::syncer)
     }
 
-    /// Drops the lane's blocks below `first` that whole segments hold.
+    /// Drops the lane's blocks below `first` that whole segments hold, keeping
+    /// the block at `first - 1` so a restart can chain to it.
     pub fn prune(&mut self, key: &[u8; 32], first: u64) -> Result<()> {
         let log = self.log(key)?;
-        if log.next().is_some_and(|n| n <= first) {
+        if log.next().is_some_and(|n| n < first) {
             log.clear()
         } else {
-            log.prune(first)
+            log.prune(first.saturating_sub(1))
         }
     }
+}
+
+/// The header hash of block `next - 1` among a lane's `stored` blocks.
+pub fn stored_parent(stored: &[SignedBlock], next: u64) -> Result<Option<Hash>> {
+    let header = stored
+        .iter()
+        .filter_map(|b| b.msg.as_ref()?.header.as_ref())
+        .find(|h| h.block_number.is_some_and(|n| n + 1 == next));
+    header
+        .map(|h| block_header_hash(h).map_err(|e| Error::new(ErrorKind::InvalidData, e)))
+        .transpose()
 }
 
 #[cfg(test)]
@@ -149,6 +162,14 @@ mod tests {
             assert_eq!(restored.push(b).unwrap(), Pushed::Added);
         }
         assert_eq!(restored.next(&key), Some(3));
+
+        store.prune(&key, 3).unwrap();
+        drop(store);
+        let (mut store, held) = Blocks::open(dir.path(), &[key]).unwrap();
+        let tip = produced[2].msg.as_ref().unwrap().header.as_ref().unwrap();
+        let tip = block_header_hash(tip).unwrap();
+        assert_eq!(stored_parent(&held[0].1, 3).unwrap(), Some(tip));
+        assert_eq!(stored_parent(&held[0].1, 9).unwrap(), None);
 
         store.prune(&key, 7).unwrap();
         store.append(&key, 7, &produced[0]).unwrap();

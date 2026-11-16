@@ -1123,7 +1123,9 @@ fn get_logs<C: Chain>(rpc: &Rpc<C>, filter: &Value) -> RpcResult {
         field("fromBlock"),
         field("toBlock"),
     )?;
-    let logs = Matcher::new(filter)?.scan(rpc, from, to);
+    let logs = Matcher::new(filter)?
+        .scan(rpc, from, to)
+        .map_err(not_held)?;
     logs.map(Value::Array)
         .ok_or_else(|| invalid(format!("more than {MAX_LOGS} logs match")))
 }
@@ -1181,20 +1183,19 @@ impl Matcher {
     }
 
     /// The matching logs in blocks `from` through `to`, or none when more
-    /// than [`MAX_LOGS`] match.
-    fn scan<C: Chain>(&self, rpc: &Rpc<C>, from: u64, to: u64) -> Option<Vec<Value>> {
+    /// than [`MAX_LOGS`] match. Fails with the number of the first block
+    /// the chain does not hold, such as one pruned from its history.
+    fn scan<C: Chain>(&self, rpc: &Rpc<C>, from: u64, to: u64) -> Result<Option<Vec<Value>>, u64> {
         let mut logs = Vec::new();
         for number in from..=to {
             let chain = rpc.chain();
-            let Some(block) = chain.block(number) else {
-                continue;
-            };
+            let block = chain.block(number).ok_or(number)?;
             let mut log_index = 0usize;
             for (tx_index, receipt) in block.receipts.iter().enumerate() {
                 for log in &receipt.logs {
                     if self.matches(log) {
                         if logs.len() == MAX_LOGS {
-                            return None;
+                            return Ok(None);
                         }
                         logs.push(log_json(&block, tx_index, log_index, log));
                     }
@@ -1202,7 +1203,7 @@ impl Matcher {
                 }
             }
         }
-        Some(logs)
+        Ok(Some(logs))
     }
 }
 
@@ -1211,6 +1212,10 @@ fn filter_id(args: &[Value]) -> Result<String, ErrorObjectOwned> {
         .as_str()
         .map(str::to_owned)
         .ok_or_else(|| invalid("filter id must be a string"))
+}
+
+fn not_held(number: u64) -> ErrorObjectOwned {
+    failed(format!("block {number} is not in this node's history"))
 }
 
 fn no_filter() -> ErrorObjectOwned {
@@ -1285,8 +1290,8 @@ fn block_changes<C: Chain>(rpc: &Rpc<C>, id: &str, cursor: &mut u64) -> RpcResul
 
 /// The logs a log filter matches from `cursor` to the head, or to its numeric
 /// `toBlock`, over at most [`MAX_POLL_BLOCKS`] blocks. When more than
-/// [`MAX_LOGS`] match, it scans fewer blocks, and fails on a block that alone
-/// has more, moving past it.
+/// [`MAX_LOGS`] match, it scans fewer blocks. It fails on a block it does not
+/// hold or that alone has more, moving past it.
 fn log_changes<C: Chain>(rpc: &Rpc<C>, criteria: &Value, cursor: &mut u64) -> RpcResult {
     let field = |name: &str| criteria.get(name).filter(|value| !value.is_null());
     let (from, last) = match field("blockHash") {
@@ -1311,7 +1316,11 @@ fn log_changes<C: Chain>(rpc: &Rpc<C>, criteria: &Value, cursor: &mut u64) -> Rp
     let matcher = Matcher::new(criteria)?;
     let mut to = last.min(from + MAX_POLL_BLOCKS - 1);
     loop {
-        if let Some(logs) = matcher.scan(rpc, from, to) {
+        let logs = matcher.scan(rpc, from, to).map_err(|number| {
+            *cursor = number + 1;
+            not_held(number)
+        })?;
+        if let Some(logs) = logs {
             *cursor = to + 1;
             return Ok(Value::Array(logs));
         }

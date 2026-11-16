@@ -1283,6 +1283,16 @@ mod tests {
         assert_eq!(fees["oldestBlock"], json!("0x7"));
         assert_eq!(fees["baseFeePerGas"].as_array().unwrap().len(), 3);
         assert_eq!(fees["reward"].as_array().unwrap().len(), 2);
+        // Their logs are refused rather than read as none.
+        let logs = |from: &str| get("eth_getLogs", rpc_params![json!({"fromBlock": from})]);
+        assert!(logs("0x6").await.is_err());
+        let held = logs("0x7").await.unwrap();
+        assert_eq!(held.as_array().map(Vec::len), Some(2));
+        let filter = get("eth_newFilter", rpc_params![json!({"fromBlock": "0x6"})]);
+        let filter = filter.await.unwrap();
+        let changes = || get("eth_getFilterChanges", rpc_params![filter.clone()]);
+        assert!(changes().await.is_err());
+        assert_eq!(changes().await.unwrap(), held);
         fs::remove_dir_all(&dir).unwrap();
     }
 

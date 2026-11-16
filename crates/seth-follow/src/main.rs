@@ -65,7 +65,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer host:port] [--first-road N] \
                      [--data DIR] [--metrics host:port] \
-                     [--store redb|changelog] [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
+                     [--store redb|changelog] [--history ROADS|all] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] \
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
@@ -169,7 +169,7 @@ struct Chain {
     /// The checked road of the last finished save.
     saved_checked: u64,
     saving: Option<Saving>,
-    /// Roads of history the store keeps for the RPC.
+    /// Roads of history the store keeps for the RPC, `u64::MAX` for `all`.
     history: u64,
     /// The committee member app-voting for each executed road.
     validator: Option<Arc<seth_validator::node::Node>>,
@@ -889,6 +889,14 @@ async fn main() -> ExitCode {
     }
 }
 
+/// The roads `--history` keeps: a positive count, or every road for `all`.
+fn history_roads(value: &str) -> Option<u64> {
+    match value {
+        "all" => Some(u64::MAX),
+        roads => roads.parse().ok().filter(|&n| n > 0),
+    }
+}
+
 /// Follows the network until it halts or the process is told to stop.
 async fn run() -> std::result::Result<(), String> {
     let mut args = env::args().skip(1);
@@ -921,10 +929,7 @@ async fn run() -> std::result::Result<(), String> {
             "--data" => data = Some(PathBuf::from(value()?)),
             "--metrics" => metrics = Some(value()?),
             "--store" => backend = Backend::parse(&value()?).ok_or(USAGE)?,
-            "--history" => {
-                let roads = value()?.parse::<u64>().ok().filter(|&n| n > 0);
-                history = Some(roads.ok_or(USAGE)?);
-            }
+            "--history" => history = Some(history_roads(&value()?).ok_or(USAGE)?),
             "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| USAGE)?),
             "--forward" => forward = Some(value()?),
             "--sequential" => sequential = true,
@@ -1483,6 +1488,13 @@ mod tests {
     use crate::store::RedbStore;
     use seth_state_layout::flat::{self, Write};
     use seth_state_layout::{balance_key, nonce_key, storage_key};
+
+    #[test]
+    fn keeps_every_road_for_history_all() {
+        assert_eq!(history_roads("all"), Some(u64::MAX));
+        assert_eq!(history_roads("5"), Some(5));
+        assert_eq!(history_roads("0"), None);
+    }
 
     #[test]
     fn refuses_an_empty_start_past_the_alloc() {

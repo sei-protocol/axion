@@ -105,7 +105,9 @@ fn killed(mut child: Child) {
     child.wait().unwrap();
 }
 
+/// The binary holds an import at a step only in a debug build.
 #[test]
+#[cfg_attr(not(debug_assertions), ignore)]
 fn resumes_after_a_kill_at_any_step_of_an_import() {
     let resumed = format!(
         "resuming at road 3, checked up to road 2, app hash {}",

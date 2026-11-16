@@ -23,7 +23,7 @@ use seth_p2p::serve::{self, Votes};
 use seth_p2p::verify::{lane_range, verify_commit_qc, verify_lane_vote, Epoch};
 use seth_p2p::{ed25519, serve::Validator};
 use seth_wal::{Log, Syncer};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::app::{self, AppVotes};
 use crate::blocks::Blocks;
@@ -148,6 +148,9 @@ struct State {
     produced: VecDeque<(u64, Instant)>,
     /// The own lane block written but not yet synced, which is not served.
     unsynced: Option<u64>,
+    /// Per peer lane, ends when the last block written to it is synced. A sync
+    /// waits for the one before it, so a failed sync fails the next.
+    syncing: HashMap<[u8; 32], oneshot::Receiver<()>>,
     /// Peers' messages this epoch's consensus refused, oldest first. Some
     /// may be for the next epoch, which peers can reach first.
     refused: VecDeque<ConsensusMsg>,
@@ -290,6 +293,7 @@ impl Node {
             refused: VecDeque::new(),
             produced: VecDeque::new(),
             unsynced: None,
+            syncing: HashMap::new(),
         };
         let node = Arc::new(Self {
             seed: cfg.seed,
@@ -744,7 +748,7 @@ impl Node {
 
     /// Takes `peer`'s lane blocks. The peer ends the stream at a block it no
     /// longer holds, so it is reopened once a commit moves the lane past it.
-    async fn take_blocks(&self, mux: &Mux, lane: LaneId, peer: [u8; 32]) -> Result<()> {
+    async fn take_blocks(self: &Arc<Self>, mux: &Mux, lane: LaneId, peer: [u8; 32]) -> Result<()> {
         loop {
             let first = self.lock().lanes.next(&peer).unwrap_or_default();
             let s = giga::stream_lane_proposals(mux, lane.clone(), first).await?;
@@ -763,20 +767,36 @@ impl Node {
         }
     }
 
-    /// Holds a peer's lane block once the blocks before it are held.
-    async fn take_block(&self, block: SignedBlock) -> Result<()> {
+    /// Holds a peer's lane block once the blocks before it are held. Its sync
+    /// and vote run on their own task, which a dropped peer stream cannot cancel.
+    async fn take_block(self: &Arc<Self>, block: SignedBlock) -> Result<()> {
         loop {
             let mut changed = self.changed.subscribe();
             let written = {
                 let mut st = self.lock();
                 match st.lanes.push(block.clone()).map_err(other)? {
-                    Pushed::Added => Some(self.write(&mut st, &block)?),
+                    Pushed::Added => {
+                        let written = self.write(&mut st, &block)?;
+                        let lane = lane_of(&written.0).expect("a written block has a lane");
+                        let (done, synced) = oneshot::channel();
+                        Some((written, st.syncing.insert(lane, synced), done))
+                    }
                     Pushed::Dropped => return Ok(()),
                     Pushed::Later => None,
                 }
             };
-            if let Some(written) = written {
-                return self.hold(written).await;
+            if let Some((written, before, done)) = written {
+                let node = self.clone();
+                tokio::spawn(async move {
+                    if let Some(before) = before {
+                        let _ = before.await;
+                    }
+                    if let Err(e) = node.hold(written).await {
+                        eprintln!("lane block not held: {e}");
+                    }
+                    drop(done);
+                });
+                return Ok(());
             }
             changed.changed().await.map_err(other)?;
         }
@@ -1090,6 +1110,32 @@ mod tests {
         assert!(!vote([9; 32], 0));
         assert!(!vote(n.key, 1));
         assert!(vote(n.key, 0));
+    }
+
+    #[tokio::test]
+    async fn a_peer_block_is_voted_for_after_its_stream_is_dropped() {
+        let net = Net::new();
+        let (n, peer) = (net.open(0), net.open(1));
+        let block = {
+            let mut st = peer.lock();
+            let payload = st.mempool.seal(SystemTime::now());
+            st.lanes.produce(payload).unwrap()
+        };
+        let mut changed = n.changed.subscribe();
+        let _ = tokio::time::timeout(Duration::ZERO, n.take_block(block)).await;
+        let voted = |n: &Node| {
+            n.lock()
+                .lane_votes
+                .iter()
+                .any(|v| v.msg.as_ref().and_then(lane_of) == Some(peer.key))
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !voted(&n) {
+                changed.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the block is voted for");
     }
 
     /// Three busy members finalise while the fourth is away, so its views time

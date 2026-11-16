@@ -540,13 +540,14 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn earliest(&self) -> u64 {
+        // Before the store, as a road leaves the queue only once it is stored.
+        let queued = self.recorder.as_ref().and_then(|r| r.first());
         let recorded = match self.store.as_ref().map(|store| store.first()) {
             // Claims nothing pruned, so a filter does not skip what it failed to read.
             Some(Err(e)) => return fail_read(e).unwrap_or(0),
             Some(Ok(first)) => first,
             None => None,
         };
-        let queued = self.recorder.as_ref().and_then(|r| r.first());
         let head = self.next - 1;
         [recorded, queued]
             .into_iter()

@@ -14,7 +14,7 @@ use seth_p2p::handshake::{handshake_as_validator, node_id, Peer as Remote, Valid
 use seth_p2p::mux::Mux;
 use seth_p2p::{ed25519, serve};
 use seth_validator::mempool::Limits;
-use seth_validator::node::{Config, Node};
+use seth_validator::node::{self, Config, Node};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::genesis::GasLimits;
@@ -126,18 +126,17 @@ impl Me {
     async fn handshake(
         &self,
         io: TcpStream,
-    ) -> Result<(seth_p2p::secret::SecretConnection<TcpStream>, [u8; 32])> {
+    ) -> Result<(seth_p2p::secret::SecretConnection<TcpStream>, Remote)> {
         let validator = Validator {
             seed: &self.key,
             evm_rpc: &self.evm_rpc,
         };
-        let (conn, remote) = tokio::time::timeout(
+        tokio::time::timeout(
             DIAL_TIMEOUT,
             handshake_as_validator(io, &self.node_seed, &self.addr, validator),
         )
         .await
-        .map_err(|_| Error::new(ErrorKind::TimedOut, "handshake timed out"))??;
-        Ok((conn, self.member(&remote)?))
+        .map_err(|_| Error::new(ErrorKind::TimedOut, "handshake timed out"))?
     }
 
     fn member(&self, remote: &Remote) -> Result<[u8; 32]> {
@@ -146,7 +145,8 @@ impl Me {
             .ok_or_else(|| invalid("peer is not another committee member"))
     }
 
-    /// Serves every member that connects.
+    /// Serves consensus to every other member that connects as one, and
+    /// finalised roads to every node that connects without a validator key.
     async fn accept(self: Arc<Self>, listener: TcpListener) {
         loop {
             let Ok((io, from)) = listener.accept().await else {
@@ -155,11 +155,16 @@ impl Me {
             let me = self.clone();
             tokio::spawn(async move {
                 let served = async {
-                    let (conn, key) = me.handshake(io).await?;
+                    let (conn, remote) = me.handshake(io).await?;
+                    let member = remote.validator.is_some().then(|| me.member(&remote));
+                    let member = member.transpose()?;
                     let mux = Mux::new(server_config());
                     let run = mux.clone();
                     tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
-                    serve::serve_validator(&mux, key, me.node.clone()).await
+                    match member {
+                        Some(key) => serve::serve_validator(&mux, key, me.node.clone()).await,
+                        None => node::serve_node(&mux, me.node.clone()).await,
+                    }
                 };
                 if let Err(e) = served.await {
                     eprintln!("validator connection from {from}: {e}");
@@ -173,7 +178,8 @@ impl Me {
         loop {
             let dialled = async {
                 let io = TcpStream::connect(&peer.address).await?;
-                let (conn, key) = self.handshake(io).await?;
+                let (conn, remote) = self.handshake(io).await?;
+                let key = self.member(&remote)?;
                 let mux = Mux::new(client_config());
                 let run = mux.clone();
                 let run = tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
@@ -242,7 +248,72 @@ mod tests {
 
     use seth_validator::mempool::{Mempool, Refused, Tx};
 
-    use super::{advertised, ed25519, limits, node_id, parse_time, GasLimits};
+    use seth_p2p::giga::{client_config, get_block};
+    use seth_p2p::handshake::handshake;
+    use seth_p2p::verify::{Committee, Epoch, Member};
+
+    use super::*;
+
+    struct One(Committee);
+
+    impl Epochs for One {
+        fn epoch(&self, _: u64) -> Option<Epoch> {
+            Some(Epoch {
+                index: 0,
+                first_road: 0,
+                next_road: u64::MAX,
+                committee: self.0.clone(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn serves_roads_to_a_node_without_a_validator_key() {
+        let (seed, node_seed) = ([1; 32], [2; 32]);
+        let member = Member {
+            key: ed25519::public(&seed),
+            joined: 0,
+            weight: 1,
+        };
+        let dir = std::env::temp_dir().join(format!("seth-follow-serves-{}", std::process::id()));
+        let node = Node::open(Config {
+            seed,
+            dir: dir.clone(),
+            epochs: Arc::new(One(Committee::new(vec![member]).unwrap())),
+            start: 0,
+            genesis: Timestamp {
+                seconds: Some(0),
+                nanos: Some(0),
+            },
+            view_timeout: Duration::from_secs(2),
+            limits: limits(GasLimits {
+                max_gas: 1,
+                max_gas_wanted: 1,
+            }),
+            mempool: 1,
+            tick: Duration::from_millis(20),
+        })
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let me = Me {
+            node,
+            key: seed,
+            node_seed,
+            addr: advertised(&addr.to_string(), &node_seed),
+            evm_rpc: String::new(),
+        };
+        tokio::spawn(Arc::new(me).accept(listener));
+
+        let io = TcpStream::connect(addr).await.unwrap();
+        let (conn, _) = handshake(io, &[3; 32], None).await.unwrap();
+        let mux = Mux::new(client_config());
+        let run = mux.clone();
+        tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
+        let block = tokio::time::timeout(Duration::from_secs(10), get_block(&mux, 0, 0)).await;
+        assert_eq!(block.expect("answered").unwrap(), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn lane_blocks_keep_to_the_genesis_gas_limits() {

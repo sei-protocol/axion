@@ -5,7 +5,7 @@
 //! epoch to the next as consensus finalises the last road of each.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::{Error, Result};
+use std::io::{Error, ErrorKind, Result};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -13,14 +13,17 @@ use std::time::{Duration, Instant, SystemTime};
 
 use prost::Message;
 use seth_p2p::autobahn::{
-    BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg, Hash, LaneId, LaneQc, PublicKey,
-    Signature, SignedAppVote, SignedBlock, SignedBlockHeader, Timestamp,
+    AppQc, Block, BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg, FullCommitQc, Hash,
+    LaneBlockPos, LaneId, LaneQc, PublicKey, Signature, SignedAppVote, SignedBlock,
+    SignedBlockHeader, Timestamp,
 };
 use seth_p2p::follow::Epochs;
 use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
 use seth_p2p::mux::Mux;
 use seth_p2p::serve::{self, Votes};
-use seth_p2p::verify::{lane_range, verify_commit_qc, verify_lane_vote, Epoch};
+use seth_p2p::verify::{
+    lane_range, verify_commit_qc, verify_full_commit_qc, verify_lane_vote, Epoch,
+};
 use seth_p2p::{ed25519, serve::Validator};
 use seth_wal::{Log, Syncer};
 use tokio::sync::{broadcast, oneshot, watch};
@@ -31,6 +34,7 @@ use crate::consensus::{Consensus, Out, Step, MAX_LANE_RANGE};
 use crate::lanes::{Lanes, Pushed, BLOCKS_PER_LANE};
 use crate::mempool::{Limits, Mempool, Refused, Tx};
 use crate::persisted::{Inner, Persisted};
+use crate::served::Served;
 use crate::stats::Stats;
 
 const SEGMENT_SIZE: u64 = 64 << 20;
@@ -38,6 +42,8 @@ const SEGMENT_SIZE: u64 = 64 << 20;
 const KEEP_QCS: usize = 256;
 /// Own app votes kept to serve peers that reconnect.
 const KEEP_APP_VOTES: usize = 64;
+/// Finalised roads kept to serve nodes outside the committee.
+const KEEP_SERVED: usize = 2048;
 /// Refused consensus messages kept to retry in the next epoch.
 const KEEP_REFUSED: usize = 256;
 
@@ -142,6 +148,7 @@ struct State {
     /// This member's votes for the lane blocks it holds.
     lane_votes: Vec<SignedBlockHeader>,
     app_votes: VecDeque<SignedAppVote>,
+    served: Served,
     /// The latest message of each kind sent, for peers that reconnect.
     last: [Option<ConsensusMsg>; 5],
     /// Own lane blocks not yet finalised, by number, with when each was made.
@@ -219,6 +226,29 @@ fn restored_parent(
         }
     }
     Ok(None)
+}
+
+/// Road `qc`'s FullCommitQC and the lane blocks of it `st` holds, if a held
+/// block or a LaneQC gives every block header in it.
+fn served_road(st: &State, qc: &CommitQc) -> Option<(FullCommitQc, Vec<Option<Block>>)> {
+    let header = qc.vote.as_ref().and_then(|v| v.header.as_ref());
+    let (mut headers, mut blocks) = (Vec::new(), Vec::new());
+    for m in st.epoch.committee.members() {
+        let (first, next, _) = lane_range(header, (m.key, m.joined)).ok()?;
+        let qcs = st.tally.qcs.get(&m.key);
+        for n in first..next {
+            let block = st.lanes.block(&m.key, n).and_then(|b| b.msg.clone());
+            let held = block.as_ref().and_then(|b| b.header.clone());
+            headers.push(held.or_else(|| qcs?.get(&n)?.vote.clone())?);
+            blocks.push(block);
+        }
+    }
+    let full = FullCommitQc {
+        qc: Some(qc.clone()),
+        headers,
+    };
+    verify_full_commit_qc(&full, &st.epoch).ok()?;
+    Some((full, blocks))
 }
 
 fn road_of(qc: &CommitQc) -> Option<u64> {
@@ -356,6 +386,7 @@ impl Node {
             app,
             lane_votes: Vec::new(),
             app_votes: VecDeque::new(),
+            served: Served::new(KEEP_SERVED),
             last: Default::default(),
             refused: VecDeque::new(),
             produced: VecDeque::new(),
@@ -385,6 +416,29 @@ impl Node {
             node.handle(&mut st, step)?;
         }
         Ok(node)
+    }
+
+    /// Keeps the AppQC an app vote completed, if any, to serve.
+    fn keep_app_qc<E>(&self, st: &mut State, qc: std::result::Result<Option<AppQc>, E>) {
+        let Ok(Some(qc)) = qc else {
+            return;
+        };
+        if let Some(road) = qc.vote.as_ref().and_then(|v| v.road_index) {
+            st.served.push_app_qc(road, qc);
+            self.changed.send_modify(|n| *n += 1);
+        }
+    }
+
+    /// Waits until `get` finds what it looks for among the served roads.
+    async fn served<T>(&self, get: impl Fn(&Served) -> Option<T>) -> Result<T> {
+        loop {
+            let mut changed = self.changed.subscribe();
+            let found = get(&self.lock().served);
+            if let Some(t) = found {
+                return Ok(t);
+            }
+            changed.changed().await.map_err(other)?;
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -444,7 +498,8 @@ impl Node {
         };
         let v = app::vote(&self.seed, epoch.index, road, app_hash);
         let mut st = self.lock();
-        let _ = st.app.push(&v);
+        let qc = st.app.push(&v);
+        self.keep_app_qc(&mut st, qc);
         if st.app_votes.len() == KEEP_APP_VOTES {
             st.app_votes.pop_front();
         }
@@ -508,6 +563,12 @@ impl Node {
         st.commits.append(index, &qc.encode_to_vec())?;
         st.commits.sync()?;
         st.commits.prune(index.saturating_sub(KEEP_QCS as u64))?;
+        match served_road(st, &qc) {
+            Some((full, blocks)) => st.served.push_road(index, full, blocks),
+            None => {
+                eprintln!("warning: road {index} is not served: a block header in it is unknown")
+            }
+        }
         let header = qc.vote.as_ref().and_then(|v| v.header.as_ref());
         for m in st.epoch.committee.members() {
             let (_, next, last) = lane_range(header, (m.key, m.joined)).map_err(other)?;
@@ -771,7 +832,9 @@ impl Node {
         let s = giga::stream_app_votes(mux).await?;
         loop {
             if let Some(v) = s.recv_msg::<AppVote>().await?.app_vote {
-                let _ = self.lock().app.push(&v);
+                let mut st = self.lock();
+                let qc = st.app.push(&v);
+                self.keep_app_qc(&mut st, qc);
             }
         }
     }
@@ -944,6 +1007,31 @@ impl Validator for Node {
     }
 }
 
+impl serve::Data for Node {
+    async fn full_commit_qc(&self, next: u64) -> Result<FullCommitQc> {
+        self.served(|s| s.full_commit_qc(next).cloned()).await
+    }
+
+    async fn app_qc(&self, next: u64) -> Result<AppQc> {
+        self.served(|s| s.app_qc(next).cloned()).await
+    }
+
+    fn block(&self, pos: &LaneBlockPos) -> Result<Option<Block>> {
+        let (Some(index), Some(offset)) = (pos.index, pos.offset) else {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "lane block position without a road or offset",
+            ));
+        };
+        Ok(self.lock().served.block(index, offset).cloned())
+    }
+}
+
+/// Serves a node outside the committee on a server mux.
+pub async fn serve_node(mux: &Mux, node: Arc<Node>) -> Result<()> {
+    serve::serve(mux, node).await
+}
+
 /// Serves the committee member `from` on a server mux.
 pub async fn serve(mux: &Mux, from: [u8; 32], node: Arc<Node>) -> Result<()> {
     serve::serve_validator(mux, from, node).await
@@ -973,6 +1061,22 @@ mod tests {
         ]
     }
 
+    /// Connects a node outside the committee to `member`, returning its mux
+    /// and the tasks that serve the connection.
+    async fn outsider(member: Arc<Node>) -> (Mux, Vec<JoinHandle<()>>) {
+        let (x, y) = tokio::io::duplex(1 << 20);
+        let (x, y) = tokio::join!(SecretConnection::new(x), SecretConnection::new(y));
+        let (x, y) = (x.unwrap(), y.unwrap());
+        let (client, server) = (Mux::new(client_config()), Mux::new(server_config()));
+        let (c, s) = (client.clone(), server.clone());
+        let tasks = vec![
+            tokio::spawn(async move { drop(c.run(x.reader, x.writer).await) }),
+            tokio::spawn(async move { drop(s.run(y.reader, y.writer).await) }),
+            tokio::spawn(async move { drop(serve_node(&server, member).await) }),
+        ];
+        (client, tasks)
+    }
+
     /// Links `node` both ways with each of `others` and runs it.
     async fn join(node: &Arc<Node>, others: &[Arc<Node>]) -> Vec<JoinHandle<()>> {
         let mut tasks = Vec::new();
@@ -989,6 +1093,7 @@ mod tests {
     static COMMITTEE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// Epochs of `len` roads, all run by one committee.
+    #[derive(Clone)]
     struct Every(u64, Committee);
 
     impl Epochs for Every {
@@ -1153,6 +1258,38 @@ mod tests {
         assert_eq!(stats.lane_blocks.load(Relaxed), 1);
         assert_eq!(stats.lane_blocks_final.load(Relaxed), 1);
         assert!(stats.roads.load(Relaxed) > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_outside_the_committee_follows_a_member() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let up = start(&net, 0..4).await;
+        let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+        let (mux, _tasks) = outsider(up[0].0.clone()).await;
+        let epochs = (*net.epochs).clone();
+        let mut follower = seth_p2p::follow::Follower::new(mux, epochs, 0)
+            .await
+            .unwrap();
+        let mut blocks = 0;
+        for road in 0..20 {
+            let next = tokio::time::timeout(Duration::from_secs(60), follower.next());
+            let b = next.await.expect("road is served").unwrap();
+            assert_eq!(b.road.index(), road);
+            blocks += b.blocks.len();
+        }
+        assert!(blocks > 0);
+
+        for (n, _) in &up {
+            n.app_vote(3, [5; 32]);
+        }
+        let qc = serve::Data::app_qc(&*up[0].0, 0);
+        let qc = tokio::time::timeout(Duration::from_secs(60), qc).await;
+        let vote = qc.expect("AppQC is served").unwrap().vote.unwrap();
+        assert_eq!(
+            (vote.road_index, vote.app_hash),
+            (Some(3), Some([5; 32].to_vec()))
+        );
     }
 
     #[tokio::test]

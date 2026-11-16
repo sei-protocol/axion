@@ -1,0 +1,247 @@
+//! The committee of each epoch, kept in the data directory so that a restart
+//! reads the epochs this node followed rather than deriving them again.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+
+use seth_p2p::follow::{Epochs, Genesis, EPOCH_LENGTH};
+use seth_p2p::verify::{Committee, Epoch, Member};
+use seth_wal::Slot;
+
+use crate::storage::Result;
+
+const SLOT: &str = "epochs";
+/// Derived epochs kept besides the genesis ones.
+const KEEP: usize = 3;
+const MEMBER: usize = 32 + 8 + 8;
+
+/// The epochs from the first road on: the first two run by the genesis
+/// committee, each later one registered, durably, when the road that
+/// closes the epoch two before it executes.
+#[derive(Clone)]
+pub struct Registry(Arc<Inner>);
+
+struct Inner {
+    first_road: u64,
+    epochs: RwLock<BTreeMap<u64, Committee>>,
+    slot: Option<Mutex<Slot>>,
+}
+
+impl Registry {
+    /// The epochs saved in `dir`, or the genesis ones if it holds none, or
+    /// kept only in memory without `dir`. Fails if the saved epochs began
+    /// from another genesis.
+    pub fn open(genesis: Genesis, dir: Option<&Path>) -> Result<Self> {
+        let mut epochs = BTreeMap::from([(0, genesis.committee.clone()), (1, genesis.committee)]);
+        let slot = match dir {
+            Some(dir) => {
+                let (slot, record) = Slot::open(dir, SLOT)?;
+                if let Some(record) = record {
+                    let (first_road, saved) = decode(&record)?;
+                    let same = |i| epochs.get(&i).map(members) == saved.get(&i).map(members);
+                    if first_road != genesis.first_road || !same(0) || !same(1) {
+                        return Err("the network's committee or first road differs from \
+                                    the epochs this state followed"
+                            .into());
+                    }
+                    epochs = saved;
+                }
+                Some(Mutex::new(slot))
+            }
+            None => None,
+        };
+        let registry = Self(Arc::new(Inner {
+            first_road: genesis.first_road,
+            epochs: RwLock::new(epochs),
+            slot,
+        }));
+        registry.persist(
+            &registry
+                .0
+                .epochs
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )?;
+        Ok(registry)
+    }
+
+    /// Registers the epochs up to the one after that of the road after
+    /// `road`, so a node that executed `road` knows the committee of every
+    /// road it may certify next. A new epoch keeps the latest committee: no
+    /// executed state changes it yet. Persists before the epochs are served.
+    pub fn reach(&self, road: u64) -> Result<()> {
+        let next = road.checked_add(1).ok_or("road out of range")?;
+        let Some(index) = next
+            .checked_sub(self.0.first_road)
+            .map(|r| r / EPOCH_LENGTH)
+        else {
+            return Ok(());
+        };
+        let mut epochs = self
+            .0
+            .epochs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let latest = *epochs.keys().next_back().expect("genesis epochs");
+        if latest > index {
+            return Ok(());
+        }
+        let mut next = epochs.clone();
+        let committee = next[&latest].clone();
+        for i in latest + 1..=index + 1 {
+            next.insert(i, committee.clone());
+        }
+        while next.len() > 2 + KEEP {
+            let oldest = *next.keys().nth(2).expect("more than two epochs");
+            next.remove(&oldest);
+        }
+        self.persist(&next)?;
+        *epochs = next;
+        Ok(())
+    }
+
+    fn persist(&self, epochs: &BTreeMap<u64, Committee>) -> Result<()> {
+        let Some(slot) = &self.0.slot else {
+            return Ok(());
+        };
+        let record = encode(self.0.first_road, epochs);
+        Ok(slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write(&record)?)
+    }
+}
+
+impl Epochs for Registry {
+    fn epoch(&self, road: u64) -> Option<Epoch> {
+        let index = road.checked_sub(self.0.first_road)? / EPOCH_LENGTH;
+        let epochs = self.0.epochs.read().unwrap_or_else(PoisonError::into_inner);
+        let committee = epochs.get(&index)?.clone();
+        let first_road = self.0.first_road + index * EPOCH_LENGTH;
+        Some(Epoch {
+            index,
+            first_road,
+            next_road: first_road.checked_add(EPOCH_LENGTH)?,
+            committee,
+        })
+    }
+}
+
+fn members(c: &Committee) -> Vec<(&[u8; 32], u64, u64)> {
+    c.members()
+        .iter()
+        .map(|m| (&m.key, m.joined, m.weight))
+        .collect()
+}
+
+/// The first road, then per epoch its index, member count and members.
+fn encode(first_road: u64, epochs: &BTreeMap<u64, Committee>) -> Vec<u8> {
+    let mut out = first_road.to_be_bytes().to_vec();
+    for (index, committee) in epochs {
+        out.extend_from_slice(&index.to_be_bytes());
+        out.extend_from_slice(&(committee.members().len() as u32).to_be_bytes());
+        for m in committee.members() {
+            out.extend_from_slice(&m.key);
+            out.extend_from_slice(&m.joined.to_be_bytes());
+            out.extend_from_slice(&m.weight.to_be_bytes());
+        }
+    }
+    out
+}
+
+fn decode(mut record: &[u8]) -> Result<(u64, BTreeMap<u64, Committee>)> {
+    fn take<'a>(record: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+        if record.len() < n {
+            return Err("truncated epochs".into());
+        }
+        let (head, rest) = record.split_at(n);
+        *record = rest;
+        Ok(head)
+    }
+    let u64_of = |b: &[u8]| u64::from_be_bytes(b.try_into().unwrap());
+    let first_road = u64_of(take(&mut record, 8)?);
+    let mut epochs = BTreeMap::new();
+    while !record.is_empty() {
+        let index = u64_of(take(&mut record, 8)?);
+        let len = u32::from_be_bytes(take(&mut record, 4)?.try_into().unwrap()) as usize;
+        let members = take(
+            &mut record,
+            len.checked_mul(MEMBER).ok_or("too many members")?,
+        )?
+        .chunks(MEMBER)
+        .map(|m| Member {
+            key: m[..32].try_into().unwrap(),
+            joined: u64_of(&m[32..40]),
+            weight: u64_of(&m[40..]),
+        })
+        .collect();
+        epochs.insert(index, Committee::new(members)?);
+    }
+    if !epochs.contains_key(&0) || !epochs.contains_key(&1) {
+        return Err("epochs without the genesis ones".into());
+    }
+    Ok((first_road, epochs))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{env, fs};
+
+    use super::*;
+
+    fn committee(weight: u64) -> Committee {
+        Committee::new(vec![Member {
+            key: [1; 32],
+            joined: 0,
+            weight,
+        }])
+        .unwrap()
+    }
+
+    fn genesis(weight: u64, first_road: u64) -> Genesis {
+        Genesis {
+            committee: committee(weight),
+            first_road,
+        }
+    }
+
+    fn weight(r: &Registry, index: u64) -> Option<u64> {
+        let e = r.epoch(5 + index * EPOCH_LENGTH)?;
+        assert_eq!((e.index, e.first_road), (index, 5 + index * EPOCH_LENGTH));
+        Some(e.committee.members()[0].weight)
+    }
+
+    #[test]
+    fn a_restart_serves_the_epochs_it_registered() {
+        let dir = env::temp_dir().join(format!("seth-epochs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let r = Registry::open(genesis(1, 5), Some(&dir)).unwrap();
+        assert_eq!((weight(&r, 1), weight(&r, 2)), (Some(1), None));
+        assert!(r.epoch(4).is_none());
+        // The road closing epoch 0 registers epoch 2, durably, at once.
+        r.reach(5 + EPOCH_LENGTH - 2).unwrap();
+        assert_eq!(weight(&r, 2), None);
+        r.reach(5 + EPOCH_LENGTH - 1).unwrap();
+        assert_eq!(weight(&r, 2), Some(1));
+        drop(r);
+        let r = Registry::open(genesis(1, 5), Some(&dir)).unwrap();
+        assert_eq!((weight(&r, 2), weight(&r, 3)), (Some(1), None));
+        // Saved epochs are served as saved, not derived again.
+        let mut saved = r.0.epochs.read().unwrap().clone();
+        saved.insert(3, committee(7));
+        r.persist(&saved).unwrap();
+        drop(r);
+        let r = Registry::open(genesis(1, 5), Some(&dir)).unwrap();
+        assert_eq!(weight(&r, 3), Some(7));
+        r.reach(5 + 9 * EPOCH_LENGTH).unwrap();
+        assert_eq!((weight(&r, 10), weight(&r, 11)), (Some(7), None));
+        assert_eq!((weight(&r, 1), weight(&r, 7)), (Some(1), None));
+        drop(r);
+        for other in [genesis(2, 5), genesis(1, 6)] {
+            assert!(Registry::open(other, Some(&dir)).is_err());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

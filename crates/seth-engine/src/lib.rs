@@ -93,6 +93,12 @@ impl Env {
 /// The state before the block. Absent accounts are `None`.
 pub trait PreState: Sync {
     fn account(&self, address: Address) -> Option<AccountInfo>;
+    /// [`account`](Self::account), except that `code` may be `None` where
+    /// [`code_by_hash`](Self::code_by_hash) of its `code_hash` returns it.
+    /// That skips a clone of the shared code when only the rest is needed.
+    fn account_without_code(&self, address: Address) -> Option<AccountInfo> {
+        self.account(address)
+    }
     fn storage(&self, address: Address, slot: U256) -> U256;
     fn code_by_hash(&self, hash: B256) -> Bytecode;
 }

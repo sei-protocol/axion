@@ -9,6 +9,7 @@ use alloy_eips::eip7702::Authorization;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use k256::ecdsa::SigningKey;
 use seth_blockstm::BlockStm;
+use seth_engine::{Engine, EngineOutput, Env, NoNatives, Sequential};
 use seth_executor::{execute_block, execute_block_with, ChainSpec, FlatState, SpecId};
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key};
 use seth_types::{BlockContext, OrderedBlock};
@@ -410,4 +411,66 @@ fn block_stm_runs_code_set_earlier_in_the_block() {
         assert_eq!(parallel.as_ref(), Ok(&sequential));
         assert_eq!(parallel_state.entries(), sequential_state.entries());
     }
+}
+
+#[test]
+fn an_untouched_contract_coinbase_ends_alike_on_both_engines() {
+    let coinbase = [0xcb; 20];
+    let keys = [7u8, 8].map(|i| SigningKey::from_slice(&[i; 32]).expect("key"));
+    let mut writes = account_writes(coinbase, U256::ZERO, &[0x00]);
+    for key in &keys {
+        writes.extend(account_writes(address(key), U256::from(10u64.pow(18)), &[]));
+    }
+    let mut written = FlatState::new();
+    written.apply(0, &writes).expect("pre-state");
+    let state = FlatState::over(Arc::new(written.entries()), written.lattice().clone());
+    let raws = keys.each_ref().map(|key| {
+        sign(
+            key,
+            TxEip1559 {
+                chain_id: CHAIN_ID,
+                nonce: 0,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 8,
+                gas_limit: 21_000,
+                to: TxKind::Call(Address::repeat_byte(0x99)),
+                value: U256::from(1),
+                access_list: Default::default(),
+                input: Bytes::new(),
+            },
+        )
+    });
+    let env = Env {
+        chain_id: CHAIN_ID,
+        spec: SpecId::PRAGUE,
+        number: 5,
+        timestamp: 1_700_000_000,
+        gas_limit: 30_000_000,
+        coinbase: coinbase.into(),
+        base_fee: 7,
+        prevrandao: B256::repeat_byte(1),
+        parent_hash: B256::repeat_byte(2),
+    };
+    let run = |engine: &dyn Engine| {
+        let txs = raws
+            .each_ref()
+            .map(|raw| seth_evm_tx::decode(raw).expect("tx"));
+        engine
+            .execute(&env, &txs, &state, &NoNatives)
+            .expect("block")
+    };
+    let sequential = run(&Sequential);
+    let info = sequential.changes[&Address::from(coinbase)].info.as_ref();
+    assert!(info.and_then(|info| info.code.as_ref()).is_some());
+    // `AccountInfo` equality skips `code`, so compare it too.
+    let codes = |output: &EngineOutput| {
+        output
+            .changes
+            .iter()
+            .map(|(address, change)| (*address, change.info.as_ref().map(|info| info.code.clone())))
+            .collect::<Vec<_>>()
+    };
+    let parallel = run(&engine());
+    assert_eq!(parallel, sequential);
+    assert_eq!(codes(&parallel), codes(&sequential));
 }

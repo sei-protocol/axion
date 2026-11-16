@@ -7,6 +7,7 @@
 //! transactions that read the coinbase account. The result equals the
 //! [`Sequential`] engine's.
 
+mod codes;
 mod memory;
 mod scheduler;
 
@@ -27,7 +28,7 @@ use revm::{
     context_interface::result::HaltReason,
     handler::{EvmTr, EvmTrError, FrameResult, FrameTr, Handler},
     interpreter::interpreter_action::FrameInit,
-    primitives::{StorageKey, StorageValue},
+    primitives::{StorageKey, StorageValue, KECCAK_EMPTY},
     state::{AccountInfo, Bytecode, EvmState},
     Database, ExecuteEvm,
 };
@@ -36,6 +37,7 @@ use seth_engine::{
 };
 use seth_evm_tx::DecodedTx;
 
+use codes::Codes;
 use memory::{seen, Entry, Location, Memory, Read};
 use scheduler::{Scheduler, Task};
 
@@ -236,6 +238,7 @@ impl Block<'_> {
             env: self.env,
             tx: 0,
             reads: Vec::new(),
+            codes: Codes::default(),
         };
         seth_engine::evm(self.env, db, self.natives)
     }
@@ -422,19 +425,29 @@ struct MemoryDb<'a> {
     env: &'a Env,
     tx: usize,
     reads: Vec<Read>,
+    /// This worker's code, for the whole block.
+    codes: Codes,
 }
 
 impl Database for MemoryDb<'_> {
     type Error = Blocked;
 
     fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Blocked> {
-        let info = self.memory.account(address, self.tx).map_err(Blocked)?;
+        let mut info = self.memory.account(address, self.tx).map_err(Blocked)?;
         self.reads.push(Read::Account(address, seen(&info)));
+        if let Some(info) = info.as_mut().filter(|info| info.code_hash != KECCAK_EMPTY) {
+            let (memory, hash, code) = (self.memory, info.code_hash, info.code.take());
+            info.code = Some(
+                self.codes
+                    .get(hash, || code.unwrap_or_else(|| memory.code_by_hash(hash))),
+            );
+        }
         Ok(info)
     }
 
     fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Blocked> {
-        Ok(self.memory.code_by_hash(code_hash))
+        let memory = self.memory;
+        Ok(self.codes.get(code_hash, || memory.code_by_hash(code_hash)))
     }
 
     fn storage(&mut self, address: Address, index: StorageKey) -> Result<StorageValue, Blocked> {

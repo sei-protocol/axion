@@ -766,6 +766,12 @@ impl PreState for WithAbsent<'_> {
             .or_else(|| (self.absent)(address))
     }
 
+    fn account_without_code(&self, address: Address) -> Option<AccountInfo> {
+        self.state
+            .account_without_code(address)
+            .or_else(|| (self.absent)(address))
+    }
+
     fn storage(&self, address: Address, slot: U256) -> U256 {
         PreState::storage(&self.state, address, slot)
     }
@@ -780,6 +786,10 @@ impl PreState for FlatState {
         self.view().account(address)
     }
 
+    fn account_without_code(&self, address: Address) -> Option<AccountInfo> {
+        self.view().account_without_code(address)
+    }
+
     fn code_by_hash(&self, code_hash: B256) -> Bytecode {
         self.view().code_by_hash(code_hash)
     }
@@ -789,15 +799,16 @@ impl PreState for FlatState {
     }
 }
 
-impl PreState for View<'_> {
-    fn account(&self, address: Address) -> Option<AccountInfo> {
+impl View<'_> {
+    /// The account at `address`; without its analyzed code unless `with_code`.
+    fn account_info(&self, address: Address, with_code: bool) -> Option<AccountInfo> {
         let addr = address.into_array();
         let row = self.account_row(&addr);
         let code = match row
             .as_ref()
             .and_then(|row| self.analyzed_code(&row.code_hash))
         {
-            Some(code) => Some(code.clone()),
+            Some(code) => with_code.then(|| code.clone()),
             None => {
                 let code = self.code(&addr);
                 (!code.is_empty()).then(|| analyzed(Bytes::from(code)))
@@ -819,6 +830,16 @@ impl PreState for View<'_> {
             code,
             account_id: None,
         })
+    }
+}
+
+impl PreState for View<'_> {
+    fn account(&self, address: Address) -> Option<AccountInfo> {
+        self.account_info(address, true)
+    }
+
+    fn account_without_code(&self, address: Address) -> Option<AccountInfo> {
+        self.account_info(address, false)
     }
 
     fn code_by_hash(&self, code_hash: B256) -> Bytecode {
@@ -1494,6 +1515,43 @@ mod tests {
         let (first, second) = (read(), read());
         assert_eq!(first.original_byte_slice(), code.as_slice());
         assert_eq!(first.bytecode_ptr(), second.bytecode_ptr());
+    }
+
+    #[test]
+    fn an_account_read_without_code_points_at_its_code() {
+        let (contract, eoa) = ([0x24; 20], [0x25; 20]);
+        let code = vec![0x60, 0x00, 0x00];
+        let mut state = FlatState::new();
+        state
+            .apply(
+                0,
+                &[
+                    flat::Write {
+                        key: code_key(&contract).to_vec(),
+                        value: Some(code.clone()),
+                    },
+                    flat::Write {
+                        key: code_hash_key(&contract).to_vec(),
+                        value: Some(keccak256(&code).to_vec()),
+                    },
+                    flat::Write {
+                        key: balance_key(&eoa).to_vec(),
+                        value: Some(vec![1; 32]),
+                    },
+                ],
+            )
+            .expect("state");
+        let full = PreState::account(&state, Address::from(contract)).expect("contract");
+        let bare = state
+            .account_without_code(Address::from(contract))
+            .expect("contract");
+        assert_eq!(bare.code, None);
+        assert_eq!(full.code, Some(state.code_by_hash(bare.code_hash)));
+        assert_eq!(AccountInfo { code: None, ..full }, bare);
+        assert_eq!(
+            state.account_without_code(Address::from(eoa)),
+            PreState::account(&state, Address::from(eoa))
+        );
     }
 
     #[test]

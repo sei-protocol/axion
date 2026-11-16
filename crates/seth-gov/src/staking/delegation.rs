@@ -30,9 +30,9 @@ const ERR_BAD_REDELEGATION_VALIDATOR: &str = "redelegation validator does not ex
 const ERR_TRANSITIVE_REDELEGATION: &str = "redelegation to this validator already in progress; first redelegation to this validator must complete before next redelegation";
 const ERR_TINY_REDELEGATION_AMOUNT: &str =
     "too few tokens to redelegate (truncates to zero tokens)";
-const ERR_ESCROW_SHORT: &str = "escrow holds less than the transfer";
+pub const ERR_ESCROW_SHORT: &str = "escrow holds less than the transfer";
 const ERR_BALANCE_OVERFLOW: &str = "transfer would overflow the recipient's balance";
-const ERR_INVALID_TRANSITION: &str = "invalid validator status transition";
+pub const ERR_INVALID_TRANSITION: &str = "invalid validator status transition";
 const ERR_INVALID_STATUS: &str = "invalid validator status";
 
 /// The block a staking operation runs in, its time in nanoseconds.
@@ -262,7 +262,11 @@ fn redelegation_begin_info(
 }
 
 /// Deletes `op`, which must be unbonded and hold no tokens.
-fn remove_validator(st: &mut StakingStore<'_>, op: Address, v: &Validator) -> Result<(), String> {
+pub fn remove_validator(
+    st: &mut StakingStore<'_>,
+    op: Address,
+    v: &Validator,
+) -> Result<(), String> {
     if v.status != STATUS_UNBONDED || !v.tokens.is_zero() {
         return Err(format!(
             "{ERR_INVALID_TRANSITION}: removing {op} with status {} and {} tokens",
@@ -291,7 +295,7 @@ fn escrow_of(status: u8) -> Result<Address, String> {
 }
 
 /// Moves `amount` from `from` to `to`, checking both balances first.
-fn transfer(
+pub fn transfer(
     state: &mut dyn NativeState,
     from: Address,
     to: Address,

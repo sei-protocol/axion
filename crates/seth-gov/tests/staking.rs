@@ -7,13 +7,14 @@ use seth_engine::{Env, NativeCall, NativeOutcome, NativeState};
 use seth_gov::abi::{self, Token};
 use seth_gov::params::{self, Staking};
 use seth_gov::solstorage::address_key;
+use seth_gov::staking::endblock::{take, END_BLOCK_BUDGET};
 use seth_gov::staking::storage::{
-    at, Queue, StakingStore, UnbondingEntry, Validator, ValidatorPower, RQ_CREATION_HEIGHT,
+    at, Queue, StakingStore, UnbondingEntry, Validator, QUEUE_COMPLETION_TIME, RQ_CREATION_HEIGHT,
     RQ_DELEGATOR, RQ_DST_VALIDATOR, RQ_INITIAL_BALANCE, RQ_SHARES_DST, RQ_SRC_VALIDATOR,
     STATUS_BONDED, STATUS_UNBONDED, STATUS_UNBONDING,
 };
 use seth_gov::staking::{
-    bonded_escrow, consensus_power, dec, not_bonded_escrow, required_gas, run, ADDRESS,
+    self, bonded_escrow, consensus_power, dec, not_bonded_escrow, required_gas, run, ADDRESS,
     POWER_REDUCTION,
 };
 
@@ -74,24 +75,31 @@ struct Opts {
 
 struct Harness {
     state: MemState,
+    number: u64,
+    timestamp: u64,
 }
 
 impl Harness {
+    fn empty() -> Self {
+        Self {
+            state: MemState::default(),
+            number: NUMBER - 1,
+            timestamp: TIMESTAMP - 1,
+        }
+    }
+
     /// The state sei-chain's harness reaches after genesis and its first
     /// EndBlock: val1 and val2 bonded on 30 and 20 SEI, val3 unbonded on 10.
     fn new(p: Staking) -> Self {
-        let mut state = MemState::default();
-        params::write_staking(&mut state, &p).unwrap();
-        let mut st = StakingStore::new(&mut state);
+        let mut h = Self::empty();
+        let state = &mut h.state;
+        params::write_staking(state, &p).unwrap();
+        let mut st = StakingStore::new(state);
         for (i, op) in [VAL1, VAL2, VAL3].into_iter().enumerate() {
             let tokens = sei(30 - 10 * i as u64);
             let v = Validator {
                 consensus_pubkey: B256::from(address_key(op)),
-                status: if i < 2 {
-                    STATUS_BONDED
-                } else {
-                    STATUS_UNBONDED
-                },
+                status: STATUS_UNBONDED,
                 tokens,
                 delegator_shares: shares(tokens),
                 min_self_delegation: sei(1),
@@ -103,20 +111,50 @@ impl Harness {
             st.set_delegation(op, op, v.delegator_shares);
             st.power_insert(op, consensus_power(tokens));
         }
-        st.set_last_validators(&[
-            ValidatorPower {
-                operator: VAL1,
-                power: 30,
-            },
-            ValidatorPower {
-                operator: VAL2,
-                power: 20,
-            },
-        ]);
-        st.set_last_total_power(U256::from(50));
-        state.add_balance(bonded_escrow(), sei(50));
-        state.add_balance(not_bonded_escrow(), sei(10));
-        Self { state }
+        state.add_balance(not_bonded_escrow(), sei(60));
+        assert_eq!(h.end_block(), Vec::<String>::new());
+        h
+    }
+
+    fn env(&self) -> Env {
+        Env {
+            number: self.number,
+            timestamp: self.timestamp,
+            ..env()
+        }
+    }
+
+    /// Ends the current block and starts the next, one second later.
+    fn end_block(&mut self) -> Vec<String> {
+        let failures = staking::end_block(&mut self.state, self.number, self.timestamp);
+        self.number += 1;
+        self.timestamp += 1;
+        failures
+    }
+
+    /// Ends blocks until it has ended one at least `d` nanoseconds after the
+    /// current block, and returns every block's failures.
+    fn advance(&mut self, d: u64) -> Vec<String> {
+        let end = self.timestamp * SECOND + d;
+        let mut failures = Vec::new();
+        loop {
+            let ended = self.timestamp * SECOND;
+            failures.extend(self.end_block());
+            if ended >= end {
+                return failures;
+            }
+        }
+    }
+
+    fn last_validators(&mut self) -> Vec<(Address, u64)> {
+        let set = self.store().last_validators().unwrap();
+        set.into_iter().map(|v| (v.operator, v.power)).collect()
+    }
+
+    fn queue_len(&mut self, q: Queue) -> u64 {
+        let mut st = self.store();
+        let mut q = st.queue(q);
+        q.tail() - q.head()
     }
 
     fn store(&mut self) -> StakingStore<'_> {
@@ -124,7 +162,8 @@ impl Harness {
     }
 
     fn run(&mut self, caller: Address, opts: Opts, input: &[u8]) -> Outcome {
-        let (outcome, output) = execute(&mut self.state, &env(), caller, opts, input);
+        let env = self.env();
+        let (outcome, output) = execute(&mut self.state, &env, caller, opts, input);
         if outcome == Outcome::Ok {
             assert_eq!(output, U256::from(1).to_be_bytes::<32>());
         }
@@ -403,9 +442,7 @@ fn delegate_rejects_bad_calls() {
 
 #[test]
 fn calls_wait_for_params_and_the_first_bonded_set() {
-    let mut h = Harness {
-        state: MemState::default(),
-    };
+    let mut h = Harness::empty();
     halts(h.delegate(ALICE, VAL1, sei(1)), "staking starts once");
     let mut h = Harness::new(test_params());
     h.store().set_last_total_power(U256::ZERO);
@@ -666,7 +703,7 @@ fn delegate_keeps_the_voting_power_ratio() {
         max_voting_power_enforcement_threshold: U256::from(1),
         ..test_params()
     };
-    let mut h = Harness::new(p);
+    let mut h = Harness::new(p.clone());
     halts(
         h.delegate(ALICE, VAL1, sei(1)),
         "voting power ratio would exceed",
@@ -751,6 +788,299 @@ fn retired_methods_revert_naming_the_replacement() {
     }
 }
 
+fn no_failures(failures: Vec<String>) {
+    assert_eq!(failures, Vec::<String>::new());
+}
+
+#[test]
+fn end_block_does_nothing_until_params_exist() {
+    let mut h = Harness::empty();
+    h.state.add_balance(not_bonded_escrow(), sei(1));
+    h.store().power_insert(VAL1, U256::from(1));
+    let before = h.state.clone();
+    no_failures(h.end_block());
+    assert_eq!(changes(&before, &h.state), (vec![], vec![]));
+}
+
+#[test]
+fn the_first_end_block_bonds_the_top_validators() {
+    let mut h = Harness::new(test_params());
+    assert_eq!(h.last_validators(), [(VAL1, 30), (VAL2, 20)]);
+    assert_eq!(h.store().last_total_power(), U256::from(50));
+    assert_eq!(h.validator(VAL1).status, STATUS_BONDED);
+    assert_eq!(h.validator(VAL2).status, STATUS_BONDED);
+    assert_eq!(h.validator(VAL3).status, STATUS_UNBONDED);
+    assert_eq!(h.state.balance(bonded_escrow()), sei(50));
+    assert_eq!(h.state.balance(not_bonded_escrow()), sei(10));
+    h.require_invariants(&[]);
+}
+
+#[test]
+fn a_validator_outranked_leaves_the_set_and_unbonds() {
+    let p = test_params();
+    let mut h = Harness::new(p.clone());
+    assert_eq!(h.delegate(ALICE, VAL3, sei(15)), Outcome::Ok);
+    no_failures(h.end_block());
+    assert_eq!(h.last_validators(), [(VAL1, 30), (VAL3, 25)]);
+    assert_eq!(h.store().last_total_power(), U256::from(55));
+    assert_eq!(h.validator(VAL3).status, STATUS_BONDED);
+    let v2 = h.validator(VAL2);
+    assert_eq!(v2.status, STATUS_UNBONDING);
+    assert_eq!(
+        v2.unbonding_time,
+        (h.timestamp - 1) * SECOND + p.unbonding_time
+    );
+    assert_eq!(v2.unbonding_height, h.number - 1);
+    h.require_invariants(&[ALICE]);
+
+    no_failures(h.advance(p.unbonding_time - 2 * SECOND));
+    assert_eq!(h.validator(VAL2).status, STATUS_UNBONDING);
+    no_failures(h.end_block());
+    assert_eq!(h.validator(VAL2).status, STATUS_UNBONDED);
+    assert_eq!(h.queue_len(Queue::VALIDATOR), 0);
+    h.require_invariants(&[ALICE]);
+}
+
+#[test]
+fn a_validator_that_bonds_again_skips_its_old_queue_entry() {
+    let p = test_params();
+    let mut h = Harness::new(p.clone());
+    assert_eq!(h.delegate(ALICE, VAL3, sei(15)), Outcome::Ok);
+    no_failures(h.end_block());
+    assert_eq!(h.validator(VAL2).status, STATUS_UNBONDING);
+    assert_eq!(h.delegate(BOB, VAL2, sei(20)), Outcome::Ok);
+    no_failures(h.end_block());
+    assert_eq!(h.validator(VAL2).status, STATUS_BONDED);
+
+    no_failures(h.advance(p.unbonding_time));
+    assert_eq!(h.validator(VAL2).status, STATUS_BONDED);
+    assert_eq!(h.validator(VAL3).status, STATUS_UNBONDED);
+    assert_eq!(h.queue_len(Queue::VALIDATOR), 0);
+    h.require_invariants(&[ALICE, BOB]);
+}
+
+#[test]
+fn an_unbonded_validator_with_no_shares_is_removed() {
+    let p = test_params();
+    let mut h = Harness::new(p.clone());
+    assert_eq!(h.undelegate(VAL3, VAL3, sei(10)), Outcome::Ok);
+    assert!(h.store().validator(VAL3).is_none());
+    assert_eq!(h.power_index(), [VAL1, VAL2]);
+    h.require_invariants(&[]);
+
+    no_failures(h.advance(p.unbonding_time));
+    assert_eq!(h.state.balance(not_bonded_escrow()), U256::ZERO);
+    assert_eq!(h.state.balance(VAL3), sei(10));
+}
+
+#[test]
+fn a_validator_finishing_unbonding_with_no_shares_is_removed() {
+    let p = test_params();
+    let mut h = Harness::new(p.clone());
+    assert_eq!(h.undelegate(VAL2, VAL2, sei(20)), Outcome::Ok);
+    no_failures(h.end_block());
+    assert_eq!(h.validator(VAL2).status, STATUS_UNBONDING);
+    no_failures(h.advance(p.unbonding_time));
+    assert!(h.store().validator(VAL2).is_none());
+    assert_eq!(h.state.balance(VAL2), sei(20));
+    h.require_invariants(&[]);
+}
+
+#[test]
+fn unbonding_pays_out_once_its_time_comes() {
+    let p = test_params();
+    let mut h = Harness::new(p.clone());
+    assert_eq!(h.delegate(ALICE, VAL1, sei(5)), Outcome::Ok);
+    assert_eq!(h.undelegate(ALICE, VAL1, sei(2)), Outcome::Ok);
+    no_failures(h.advance(p.unbonding_time - SECOND));
+    assert_eq!(h.state.balance(ALICE), U256::ZERO);
+    assert_eq!(h.store().unbonding_entries(ALICE, VAL1).unwrap().len(), 1);
+    no_failures(h.end_block());
+    assert_eq!(h.state.balance(ALICE), sei(2));
+    assert!(h.store().unbonding_entries(ALICE, VAL1).unwrap().is_empty());
+    assert_eq!(h.queue_len(Queue::UNBONDING), 0);
+    h.require_invariants(&[ALICE]);
+}
+
+#[test]
+fn one_queue_entry_pays_every_matured_entry_of_its_delegation() {
+    let p = test_params();
+    let mut h = Harness::new(p.clone());
+    assert_eq!(h.delegate(ALICE, VAL1, sei(5)), Outcome::Ok);
+    assert_eq!(h.undelegate(ALICE, VAL1, sei(1)), Outcome::Ok);
+    assert_eq!(h.undelegate(ALICE, VAL1, sei(2)), Outcome::Ok);
+    no_failures(h.end_block());
+    assert_eq!(h.undelegate(ALICE, VAL1, sei(1)), Outcome::Ok);
+    no_failures(h.advance(p.unbonding_time - SECOND));
+    assert_eq!(h.state.balance(ALICE), sei(3));
+    assert_eq!(h.store().unbonding_entries(ALICE, VAL1).unwrap().len(), 1);
+    no_failures(h.end_block());
+    assert_eq!(h.state.balance(ALICE), sei(4));
+    assert!(h.store().unbonding_entries(ALICE, VAL1).unwrap().is_empty());
+    h.require_invariants(&[ALICE]);
+}
+
+#[test]
+fn a_redelegation_completes_without_moving_tokens() {
+    let p = test_params();
+    let mut h = Harness::new(p.clone());
+    assert_eq!(h.delegate(ALICE, VAL1, sei(5)), Outcome::Ok);
+    assert_eq!(h.redelegate(ALICE, VAL1, VAL2, sei(2)), Outcome::Ok);
+    let bonded = h.state.balance(bonded_escrow());
+    no_failures(h.advance(p.unbonding_time));
+    assert_eq!(
+        h.store().redelegation_entry_count(ALICE, VAL1, VAL2),
+        U256::ZERO
+    );
+    assert_eq!(h.store().receiving_redelegations(VAL2, ALICE), U256::ZERO);
+    assert_eq!(h.queue_len(Queue::REDELEGATION), 0);
+    assert_eq!(h.state.balance(bonded_escrow()), bonded);
+    h.require_invariants(&[ALICE]);
+}
+
+#[test]
+fn a_redelegation_from_an_unbonding_validator_ends_with_it() {
+    let mut h = Harness::new(test_params());
+    assert_eq!(h.delegate(ALICE, VAL2, sei(5)), Outcome::Ok);
+    assert_eq!(h.delegate(BOB, VAL3, sei(20)), Outcome::Ok);
+    no_failures(h.end_block());
+    let v2 = h.validator(VAL2);
+    assert_eq!(v2.status, STATUS_UNBONDING);
+    no_failures(h.advance(10 * SECOND));
+
+    assert_eq!(h.redelegate(ALICE, VAL2, VAL1, sei(5)), Outcome::Ok);
+    let mut st = h.store();
+    let e = st.queue(Queue::REDELEGATION).entry(0);
+    assert_eq!(
+        st.s.u64(at(e, QUEUE_COMPLETION_TIME), QUEUE_COMPLETION_TIME.1),
+        v2.unbonding_time
+    );
+    assert_eq!(
+        st.s.u64(at(e, RQ_CREATION_HEIGHT), RQ_CREATION_HEIGHT.1),
+        v2.unbonding_height
+    );
+    h.require_invariants(&[ALICE, BOB]);
+}
+
+#[test]
+fn a_shorter_unbonding_time_queues_behind_the_longer_ones() {
+    let p = test_params();
+    let mut h = Harness::new(p.clone());
+    assert_eq!(h.delegate(ALICE, VAL1, sei(5)), Outcome::Ok);
+    assert_eq!(h.undelegate(ALICE, VAL1, sei(1)), Outcome::Ok);
+    let first = h.timestamp * SECOND + p.unbonding_time;
+    let change = params::Change {
+        subspace: b"staking".to_vec(),
+        key: b"UnbondingTime".to_vec(),
+        value: U256::from(10 * SECOND).to_be_bytes::<32>().to_vec(),
+    };
+    params::apply(&mut h.state, &[change]).unwrap();
+    no_failures(h.end_block());
+    assert_eq!(h.undelegate(ALICE, VAL1, sei(1)), Outcome::Ok);
+    let entries = h.store().unbonding_entries(ALICE, VAL1).unwrap();
+    assert_eq!(entries[1].completion_time, first);
+    h.require_invariants(&[ALICE]);
+}
+
+#[test]
+fn a_short_payout_is_reported_and_its_entries_kept() {
+    let p = test_params();
+    let mut h = Harness::new(p.clone());
+    assert_eq!(h.delegate(ALICE, VAL1, sei(5)), Outcome::Ok);
+    assert_eq!(h.undelegate(ALICE, VAL1, sei(2)), Outcome::Ok);
+    assert_eq!(h.undelegate(ALICE, VAL1, sei(1)), Outcome::Ok);
+    assert_eq!(h.delegate(BOB, VAL1, sei(1)), Outcome::Ok);
+    assert_eq!(h.undelegate(BOB, VAL1, sei(1)), Outcome::Ok);
+    // The escrow holds val3's 10 SEI and the entries' 4. Leave it 2.5: enough
+    // for one of alice's entries but not both, and for bob's after hers.
+    let left = sei(5) / U256::from(2);
+    assert!(h.state.sub_balance(not_bonded_escrow(), sei(14) - left));
+    // Each of alice's undelegations queued an entry that pays both of hers.
+    let failures = h.advance(p.unbonding_time);
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    for (i, f) in failures.iter().enumerate() {
+        let want = format!(
+            "stored data does not add up: unbonding queue entry {i} dropped: \
+             paying {ALICE} from {VAL1}: escrow holds less than the transfer"
+        );
+        assert!(f.starts_with(&want), "{failures:?}");
+    }
+    assert_eq!(h.state.balance(ALICE), U256::ZERO);
+    assert_eq!(h.store().unbonding_entries(ALICE, VAL1).unwrap().len(), 2);
+    assert_eq!(h.state.balance(BOB), sei(1));
+    assert_eq!(h.state.balance(not_bonded_escrow()), left - sei(1));
+    assert_eq!(h.queue_len(Queue::UNBONDING), 0);
+}
+
+#[test]
+fn the_end_block_budget_defers_the_rest() {
+    let p = test_params();
+    let mut h = Harness::new(p.clone());
+    // Each entry costs two units: one for itself, one for the entry it pays.
+    // That is one entry more than a 3000-unit budget pays.
+    let n: u64 = 1_501;
+    let delegators: Vec<Address> = (0..n)
+        .map(|i| Address::left_padding_from(&(0x10000 + i).to_be_bytes()))
+        .collect();
+    for &d in &delegators {
+        assert_eq!(h.delegate(d, VAL1, sei(1)), Outcome::Ok);
+        assert_eq!(h.undelegate(d, VAL1, sei(1)), Outcome::Ok);
+    }
+    no_failures(h.advance(p.unbonding_time - SECOND));
+    no_failures(h.end_block());
+    assert_eq!(h.queue_len(Queue::UNBONDING), 1);
+    let last = delegators[delegators.len() - 1];
+    assert_eq!(h.state.balance(last), U256::ZERO);
+    no_failures(h.end_block());
+    assert_eq!(h.state.balance(last), sei(1));
+    assert_eq!(h.queue_len(Queue::UNBONDING), 0);
+}
+
+#[test]
+fn a_bonded_set_with_no_power_is_kept() {
+    let mut h = Harness::new(Staking {
+        max_validators: 1,
+        ..test_params()
+    });
+    for (op, n) in [(VAL1, 30), (VAL2, 20), (VAL3, 10)] {
+        assert_eq!(h.undelegate(op, op, sei(n)), Outcome::Ok);
+    }
+    assert_eq!(
+        h.end_block(),
+        ["stored data does not add up: bonded set kept as it was: the bonded set would have no power"]
+    );
+    assert_eq!(h.last_validators(), [(VAL1, 30)]);
+    assert_eq!(h.validator(VAL1).status, STATUS_BONDED);
+}
+
+#[test]
+fn take_spends_the_budget() {
+    let mut budget = END_BLOCK_BUDGET;
+    assert!(take(&mut budget, END_BLOCK_BUDGET + 1));
+    assert_eq!(budget, 0);
+    budget = 10;
+    assert!(take(&mut budget, 10));
+    assert!(!take(&mut budget, 1));
+    budget = 10;
+    assert!(!take(&mut budget, 11));
+    assert_eq!(budget, 10);
+}
+
+#[test]
+fn a_corrupt_queue_is_reported() {
+    let mut h = Harness::new(test_params());
+    // redelegationQueueBounds, slot 15, holds the head in its low 8 bytes.
+    h.state.set_storage(ADDRESS, U256::from(15), U256::from(5));
+    let failures = h.end_block();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].starts_with(
+            "stored data does not add up: redelegation queue: queue head is past its tail"
+        ),
+        "{failures:?}"
+    );
+}
+
 type Changes = (Vec<(Address, U256, U256)>, Vec<(Address, U256)>);
 
 fn changes(before: &MemState, after: &MemState) -> Changes {
@@ -806,12 +1136,16 @@ fn expected_changes(v: &serde_json::Value) -> Changes {
     (storage, balances)
 }
 
-/// Replays the calls `parity/sei-chain/stakingcalls` ran against sei-chain and
-/// checks each returns, logs and changes the same.
+/// Replays the calls and EndBlocks `parity/sei-chain/stakingcalls` ran against
+/// sei-chain, or the file `STAKING_CALLS` names, and checks each returns, logs,
+/// fails and changes the same.
 #[test]
 fn calls_match_sei_chain() {
-    let vectors: serde_json::Value =
-        serde_json::from_str(include_str!("testdata/staking_calls.json")).unwrap();
+    let vectors = match std::env::var("STAKING_CALLS") {
+        Ok(path) => std::fs::read_to_string(path).unwrap(),
+        Err(_) => include_str!("testdata/staking_calls.json").into(),
+    };
+    let vectors: serde_json::Value = serde_json::from_str(&vectors).unwrap();
     let mut state = MemState::default();
     let (storage, balances) = expected_changes(&vectors["pre"]);
     for (address, slot, value) in storage {
@@ -868,6 +1202,38 @@ fn calls_match_sei_chain() {
             expected_changes(&c["changed"]),
             "call {i}"
         );
+        let (slots, seized) = expected_changes(&c["tamper"]);
+        let restore: Vec<_> = slots
+            .iter()
+            .map(|&(address, slot, _)| (address, slot, state.storage(address, slot)))
+            .collect();
+        for (address, slot, value) in slots {
+            state.set_storage(address, slot, value);
+        }
+        for &(address, amount) in &seized {
+            assert!(state.sub_balance(address, amount), "end block {i}");
+        }
+        let before = state.clone();
+        let failures = staking::end_block(&mut state, env.number, env.timestamp);
+        let want: Vec<String> = c["endBlockFailures"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|f| f.as_str().unwrap().into())
+            .collect();
+        assert_eq!(failures, want, "end block {i}");
+        assert_eq!(
+            changes(&before, &state),
+            expected_changes(&c["endBlockChanged"]),
+            "end block {i}"
+        );
+        for (address, slot, value) in restore {
+            state.set_storage(address, slot, value);
+        }
+        for (address, amount) in seized {
+            state.add_balance(address, amount);
+        }
     }
 }
 

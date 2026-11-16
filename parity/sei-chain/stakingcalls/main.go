@@ -1,7 +1,8 @@
-// Prints seeded random calls to the evmonly staking precompile with what each
-// one returned, logged and changed, the vectors in
-// crates/seth-gov/tests/testdata/staking_calls.json. Run from a sei-chain
-// checkout as parity/run.sh copies this directory: go run ./_seth_parity/stakingcalls
+// Prints seeded random calls to the evmonly staking precompile, each followed
+// by its block's EndBlock, with what each returned, logged, failed and
+// changed: the vectors in crates/seth-gov/tests/testdata/staking_calls.json.
+// Run from a sei-chain checkout as parity/run.sh copies this directory:
+// go run ./_seth_parity/stakingcalls
 package main
 
 import (
@@ -151,6 +152,14 @@ type call struct {
 	Error        string         `json:"error"`
 	Logs         []log          `json:"logs"`
 	Changed      state          `json:"changed"`
+	// Tamper is done to the state for the block's EndBlock alone, so EndBlock
+	// meets its failure paths: each slot is overwritten and each balance is
+	// taken from its account before EndBlock, and both are put back after it.
+	Tamper state `json:"tamper"`
+	// EndBlockFailures and EndBlockChanged are what the block's EndBlock
+	// reported and changed after the call.
+	EndBlockFailures []string `json:"endBlockFailures"`
+	EndBlockChanged  state    `json:"endBlockChanged"`
 }
 
 type vectors struct {
@@ -260,6 +269,15 @@ func main() {
 		c.ReadOnly, c.DelegateCall = rng.Intn(40) == 0, rng.Intn(40) == 0
 		c.Input = input
 		run(p, block, st, &c)
+		switch rng.Intn(40) {
+		case 0:
+			seize(st, &c, staking.BondedEscrow)
+		case 1, 2:
+			seize(st, &c, staking.NotBondedEscrow)
+		case 3:
+			corrupt(st, &c, rng)
+		}
+		endBlock(p, block, st, &c)
 		out.Calls = append(out.Calls, c)
 	}
 	enc := json.NewEncoder(os.Stdout)
@@ -301,6 +319,51 @@ func run(p staking.Precompile, block precompiles.BlockContext, st *memState, c *
 	st.snaps = nil
 	c.Output = output
 	c.Changed = diff(before, st)
+}
+
+// seize has the call's EndBlock run with escrow empty.
+func seize(st *memState, c *call, escrow common.Address) {
+	if b := st.GetBalance(escrow); b.Sign() > 0 {
+		c.Tamper.Balances = append(c.Tamper.Balances, balance{escrow, (*hexutil.Big)(b)})
+	}
+}
+
+// corrupt has the call's EndBlock run with one queue's head past its tail. A
+// queue's bounds slot holds its head in the low 8 bytes and its tail above it.
+func corrupt(st *memState, c *call, rng *rand.Rand) {
+	bounds := common.BigToHash(big.NewInt(int64(13 + 2*rng.Intn(3))))
+	v := st.GetState(staking.Address, bounds).Big()
+	tail := new(big.Int).Rsh(v, 64)
+	tail.SetUint64(tail.Uint64())
+	v.Rsh(v, 64).Lsh(v, 64).Or(v, tail.Add(tail, big.NewInt(1)))
+	c.Tamper.Storage = append(c.Tamper.Storage, slot{staking.Address, bounds, common.BigToHash(v)})
+}
+
+func endBlock(p staking.Precompile, block precompiles.BlockContext, st *memState, c *call) {
+	restore := make([]common.Hash, len(c.Tamper.Storage))
+	for i, s := range c.Tamper.Storage {
+		restore[i] = st.GetState(s.Address, s.Key)
+	}
+	for _, b := range c.Tamper.Balances {
+		must(st.SubBalance(b.Address, b.Balance.ToInt()))
+	}
+	for _, s := range c.Tamper.Storage {
+		st.SetState(s.Address, s.Key, s.Value)
+	}
+	before := st.copyState()
+	failures, err := p.EndBlock(block, st)
+	must(err)
+	for _, f := range failures {
+		c.EndBlockFailures = append(c.EndBlockFailures, f.Error())
+	}
+	st.snaps = nil
+	c.EndBlockChanged = diff(before, st)
+	for _, b := range c.Tamper.Balances {
+		st.AddBalance(b.Address, b.Balance.ToInt())
+	}
+	for i, s := range c.Tamper.Storage {
+		st.SetState(s.Address, s.Key, restore[i])
+	}
 }
 
 func pack(method string, args ...interface{}) []byte {

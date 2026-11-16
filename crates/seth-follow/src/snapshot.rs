@@ -1,9 +1,9 @@
-//! Restores and writes the state sync snapshots of sei-chain's `seid
+//! Restores the state sync snapshots of sei-chain's `seid
 //! state-sync-snapshot`: a zstd-compressed tar of a manifest, the state sync
 //! proof of the snapshot's road and its FlatKV rows in key order. The proof
 //! must verify against the committee of the road, and its AppQC signs the
-//! app hash the restored state starts from; the next road's AppQC commits to
-//! the rows.
+//! app hash the restored state starts from. That app hash is the previous
+//! app hash of the next road, whose AppQC then commits to the rows.
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;

@@ -1798,6 +1798,7 @@ mod tests {
                 },
                 mempool: 100,
                 tick: Duration::from_millis(20),
+                min_road_block_interval: Duration::ZERO,
             })
             .unwrap(),
         );

@@ -11,7 +11,7 @@ use revm::{
 };
 use seth_engine::{Env, NativeCall, NativeOutcome, NativeState, SpecId};
 use seth_gov::abi::{self, Token};
-use seth_gov::params::{self, Change, Gov};
+use seth_gov::params::{self, Change, Gov, Staking};
 
 const E18: u64 = 1_000_000_000_000_000_000;
 const DAY: u64 = 86_400_000_000_000;
@@ -37,9 +37,23 @@ fn governed() -> MemState {
     state
 }
 
+fn staking() -> Staking {
+    Staking {
+        unbonding_time: 21 * DAY,
+        max_validators: 35,
+        max_entries: 7,
+        max_voting_power_ratio: U256::from(E18 / 5),
+        max_voting_power_enforcement_threshold: U256::from(1_000_000),
+    }
+}
+
 fn change(key: &str, value: U256) -> Change {
+    subspace_change("gov", key, value)
+}
+
+fn subspace_change(subspace: &str, key: &str, value: U256) -> Change {
     Change {
-        subspace: b"gov".to_vec(),
+        subspace: subspace.as_bytes().to_vec(),
         key: key.as_bytes().to_vec(),
         value: value.to_be_bytes::<32>().to_vec(),
     }
@@ -78,6 +92,13 @@ fn reads_compiler_writes() {
             veto_threshold: U256::from(334_000_000_000_000_000u64),
             expedited_quorum: U256::from(667_000_000_000_000_000u64),
             expedited_threshold: U256::from(667_000_000_000_000_000u64),
+        }
+    );
+    assert_eq!(
+        params::read_staking(&mut state),
+        Staking {
+            max_voting_power_enforcement_threshold: U256::from(1_000_001),
+            ..staking()
         }
     );
 }
@@ -186,4 +207,99 @@ fn param_returns_the_stored_word() {
         NativeOutcome::Revert(_)
     ));
     assert_eq!(params::required_gas(&[1, 2, 3, 4]), 3_000);
+}
+
+#[test]
+fn writes_staking_once_and_applies_changes_as_a_whole() {
+    let max_validators = |n: u64| subspace_change("staking", "MaxValidators", U256::from(n));
+    let mut state = governed();
+    assert_eq!(
+        params::check(&mut state, &[max_validators(50)]),
+        Err(
+            "invalid param value: staking: unbonding_time must be in 1000000000..4611686018427387904 nanoseconds"
+                .into()
+        )
+    );
+    assert!(!params::has_staking(&mut state));
+    params::write_staking(&mut state, &staking()).unwrap();
+    assert!(params::has_staking(&mut state));
+    assert_eq!(
+        params::write_staking(&mut state, &staking()),
+        Err("staking's params are already written".into())
+    );
+
+    params::apply(&mut state, &[max_validators(50)]).unwrap();
+    let want = Staking {
+        max_validators: 50,
+        ..staking()
+    };
+    assert_eq!(params::read_staking(&mut state), want);
+    assert_eq!(
+        params::apply(&mut state, &[max_validators(101)]),
+        Err("invalid param value: staking: max_validators must be in 1..100".into())
+    );
+    assert_eq!(
+        params::check_changes(&[max_validators(1 << 32)]),
+        Err("staking/MaxValidators: invalid param value: does not fit uint32".into())
+    );
+    assert_eq!(params::read_staking(&mut state), want);
+}
+
+type Edit = fn(&mut Staking);
+
+#[test]
+fn staking_bounds() {
+    let cases: [(Edit, &str); 6] = [
+        (
+            |s| s.unbonding_time = 0,
+            "unbonding_time must be in 1000000000..4611686018427387904 nanoseconds",
+        ),
+        (|s| s.max_validators = 0, "max_validators must be in 1..100"),
+        (
+            |s| s.max_validators = 101,
+            "max_validators must be in 1..100",
+        ),
+        (|s| s.max_entries = 0, "max_entries must be positive"),
+        (
+            |s| s.max_voting_power_ratio = U256::ZERO,
+            "max_voting_power_ratio must be above 0 and at most 1",
+        ),
+        (
+            |s| s.max_voting_power_ratio = U256::from(E18 + 1),
+            "max_voting_power_ratio must be above 0 and at most 1",
+        ),
+    ];
+    for (edit, error) in cases {
+        let mut s = staking();
+        edit(&mut s);
+        let mut state = MemState::default();
+        assert_eq!(params::write_staking(&mut state, &s), Err(error.into()));
+        assert!(!params::has_staking(&mut state));
+    }
+    let edge = Staking {
+        max_validators: 100,
+        max_voting_power_ratio: U256::from(E18),
+        max_voting_power_enforcement_threshold: U256::ZERO,
+        ..staking()
+    };
+    assert_eq!(edge.validate(), Ok(()));
+}
+
+#[test]
+fn param_reads_staking() {
+    let mut state = governed();
+    params::write_staking(&mut state, &staking()).unwrap();
+    for (key, value) in [
+        ("UnbondingTime", U256::from(21 * DAY)),
+        ("MaxValidators", U256::from(35)),
+        ("MaxEntries", U256::from(7)),
+        ("MaxVotingPower", U256::from(E18 / 5)),
+        ("MaxVotingPowerEnforcementThreshold", U256::from(1_000_000)),
+    ] {
+        let want = abi::encode(&[Token::Bytes(&value.to_be_bytes::<32>())]);
+        assert!(
+            matches!(run(&mut state, &param_call("staking", key), 0), NativeOutcome::Return(out) if out[..] == want[..]),
+            "{key}"
+        );
+    }
 }

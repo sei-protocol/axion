@@ -1,5 +1,5 @@
-//! sei-chain's params contract at `0x1013`: gov's parameters, read by flat
-//! key and changed only by passed proposals.
+//! sei-chain's params contract at `0x1013`: gov's and staking's parameters,
+//! read by flat key and changed only by passed proposals.
 
 use alloy_primitives::{address, Address, U256};
 use seth_engine::{NativeCall, NativeOutcome, NativeState};
@@ -29,20 +29,24 @@ pub enum Kind {
     Dec,
     Duration,
     Coins,
+    Int,
+    Uint32,
 }
 
 impl Kind {
     pub fn sol_type(self) -> &'static str {
         match self {
+            Kind::Uint32 => "uint32",
             Kind::Duration => "uint64",
-            Kind::Dec | Kind::Coins => "uint256",
+            Kind::Dec | Kind::Coins | Kind::Int => "uint256",
         }
     }
 
     fn bits(self) -> usize {
         match self {
+            Kind::Uint32 => 32,
             Kind::Duration => 64,
-            Kind::Dec | Kind::Coins => 256,
+            Kind::Dec | Kind::Coins | Kind::Int => 256,
         }
     }
 }
@@ -61,6 +65,7 @@ pub struct Subspace {
     pub name: &'static str,
     slot: u64,
     pub params: &'static [Param],
+    check: fn(&Values) -> Result<(), String>,
 }
 
 const fn param(key: &'static str, kind: Kind, slot: u64, offset: usize) -> Param {
@@ -102,9 +107,29 @@ pub static GOV: Subspace = Subspace {
         param(EXPEDITED_QUORUM, Kind::Dec, 6, 0),
         param(EXPEDITED_THRESHOLD, Kind::Dec, 7, 0),
     ],
+    check: |v| Gov::from_values(v).validate(),
 };
 
-static SUBSPACES: [&Subspace; 1] = [&GOV];
+const UNBONDING_TIME: &str = "UnbondingTime";
+const MAX_VALIDATORS: &str = "MaxValidators";
+const MAX_ENTRIES: &str = "MaxEntries";
+const MAX_VOTING_POWER: &str = "MaxVotingPower";
+const MAX_VOTING_POWER_ENFORCEMENT_THRESHOLD: &str = "MaxVotingPowerEnforcementThreshold";
+
+pub static STAKING: Subspace = Subspace {
+    name: "staking",
+    slot: 16,
+    params: &[
+        param(UNBONDING_TIME, Kind::Duration, 0, 0),
+        param(MAX_VALIDATORS, Kind::Uint32, 0, 8),
+        param(MAX_ENTRIES, Kind::Uint32, 0, 12),
+        param(MAX_VOTING_POWER, Kind::Dec, 1, 0),
+        param(MAX_VOTING_POWER_ENFORCEMENT_THRESHOLD, Kind::Int, 2, 0),
+    ],
+    check: |v| Staking::from_values(v).validate(),
+};
+
+static SUBSPACES: [&Subspace; 2] = [&GOV, &STAKING];
 
 /// A subspace's values, in its params' order.
 type Values = Vec<U256>;
@@ -148,7 +173,7 @@ impl Subspace {
                 ));
             }
         }
-        Gov::from_values(values).validate()
+        (self.check)(values)
     }
 }
 
@@ -396,6 +421,91 @@ impl Gov {
         }
         Ok(())
     }
+}
+
+/// The most validators staking may bond: the most members an Autobahn
+/// committee holds.
+pub const MAX_BONDED_VALIDATORS: u32 = 100;
+
+/// Staking's params: the unbonding time in nanoseconds, the max voting power
+/// ratio scaled by 1e18, and its enforcement threshold in consensus power.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Staking {
+    pub unbonding_time: u64,
+    pub max_validators: u32,
+    pub max_entries: u32,
+    pub max_voting_power_ratio: U256,
+    pub max_voting_power_enforcement_threshold: U256,
+}
+
+impl Staking {
+    fn from_values(v: &Values) -> Self {
+        let get = |key: &str| v[STAKING.index(key.as_bytes()).expect("declared")];
+        Staking {
+            unbonding_time: get(UNBONDING_TIME).saturating_to(),
+            max_validators: get(MAX_VALIDATORS).saturating_to(),
+            max_entries: get(MAX_ENTRIES).saturating_to(),
+            max_voting_power_ratio: get(MAX_VOTING_POWER),
+            max_voting_power_enforcement_threshold: get(MAX_VOTING_POWER_ENFORCEMENT_THRESHOLD),
+        }
+    }
+
+    fn values(&self) -> Values {
+        STAKING
+            .params
+            .iter()
+            .map(|p| match p.key {
+                UNBONDING_TIME => U256::from(self.unbonding_time),
+                MAX_VALIDATORS => U256::from(self.max_validators),
+                MAX_ENTRIES => U256::from(self.max_entries),
+                MAX_VOTING_POWER => self.max_voting_power_ratio,
+                _ => self.max_voting_power_enforcement_threshold,
+            })
+            .collect()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !(MIN_PERIOD..=MAX_PERIOD).contains(&self.unbonding_time) {
+            return Err(format!(
+                "unbonding_time must be in {MIN_PERIOD}..{MAX_PERIOD} nanoseconds"
+            ));
+        }
+        if !(1..=MAX_BONDED_VALIDATORS).contains(&self.max_validators) {
+            return Err(format!(
+                "max_validators must be in 1..{MAX_BONDED_VALIDATORS}"
+            ));
+        }
+        if self.max_entries == 0 {
+            return Err("max_entries must be positive".into());
+        }
+        let ratio = self.max_voting_power_ratio;
+        if ratio.is_zero() || ratio > DEC_ONE {
+            return Err("max_voting_power_ratio must be above 0 and at most 1".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn read_staking(state: &mut dyn NativeState) -> Staking {
+    Staking::from_values(&STAKING.read(&mut store(state)))
+}
+
+pub fn has_staking(state: &mut dyn NativeState) -> bool {
+    let p = &STAKING.params[STAKING.index(UNBONDING_TIME.as_bytes()).expect("declared")];
+    !STAKING.get(&mut store(state), p).is_zero()
+}
+
+pub fn write_staking(state: &mut dyn NativeState, staking: &Staking) -> Result<(), String> {
+    if has_staking(state) {
+        return Err("staking's params are already written".into());
+    }
+    let values = staking.values();
+    STAKING.validate(&values)?;
+    let mut store = store(state);
+    for (p, value) in STAKING.params.iter().zip(values) {
+        STAKING.set(&mut store, p, value);
+    }
+    Ok(())
 }
 
 pub fn read_gov(state: &mut dyn NativeState) -> Gov {

@@ -365,6 +365,46 @@ fn a_passed_param_change_applies_and_refunds() {
 }
 
 #[test]
+fn a_passed_staking_param_change_applies() {
+    let mut chain = Chain::new();
+    let change = ParamChange {
+        subspace: b"staking".to_vec().into(),
+        key: b"MaxValidators".to_vec().into(),
+        value: U256::from(50).to_be_bytes::<32>().into(),
+    };
+    let input = call(
+        "submitParamChangeProposal(string,string,bool,(string,string,bytes)[])",
+        (b"t".to_vec(), b"d".to_vec(), false, vec![change]).abi_encode_params(),
+    );
+    assert!(matches!(
+        chain.call(voter(0), E18, &input),
+        NativeOutcome::Halt(reason) if reason.contains("staking: unbonding_time must be in")
+    ));
+    let staking = params::Staking {
+        unbonding_time: 21 * DAY * 1_000_000_000,
+        max_validators: 35,
+        max_entries: 7,
+        max_voting_power_ratio: U256::from(E18 / 5),
+        max_voting_power_enforcement_threshold: U256::from(1_000_000),
+    };
+    params::write_staking(&mut chain.state, &staking).unwrap();
+    chain.ok(voter(0), E18, &input);
+    for n in 0..3 {
+        chain.vote(voter(n), 1, OPTION_YES);
+    }
+    chain.time += 3 * DAY;
+    assert!(chain.end_block().is_empty());
+    assert_eq!(chain.proposal(1).unwrap().status, STATUS_PASSED);
+    assert_eq!(
+        params::read_staking(&mut chain.state),
+        params::Staking {
+            max_validators: 50,
+            ..staking
+        }
+    );
+}
+
+#[test]
 fn tally_outcomes() {
     for (votes, status, refunded) in [
         (&[OPTION_YES][..], STATUS_REJECTED, false),

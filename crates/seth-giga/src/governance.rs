@@ -240,7 +240,8 @@ pub fn write_upgrade_info(dir: &Path, plan: &upgrade::Plan, block: u64) -> io::R
         .open(&partial)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
-    fs::rename(&partial, &path)
+    fs::rename(&partial, &path)?;
+    fs::File::open(dir)?.sync_all()
 }
 
 fn wei(name: &str, raw: &RawValue) -> Result<U256, String> {
@@ -438,7 +439,8 @@ mod tests {
         }
         use std::os::unix::fs::PermissionsExt;
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!((mode(&dir), mode(&path)), (0o750, 0o600));
+        assert_eq!(mode(&dir) & !0o750, 0, "the umask may only narrow 0750");
+        assert_eq!(mode(&path), 0o600);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
     }

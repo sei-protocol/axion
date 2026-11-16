@@ -86,14 +86,14 @@ fn parse_address(s: &str) -> Option<Address> {
         .map(Address::from)
 }
 
-/// A balance as a quoted `0x`-prefixed hex number without leading zeros.
-/// A zero balance is refused, since crediting nothing is not a funding.
+/// A balance as a quoted `0x`-prefixed hex number without leading zeros, as
+/// go-ethereum's `hexutil.U256` reads it.
 fn parse_balance(v: &Value) -> Option<U256> {
     let digits = v
         .as_str()?
         .strip_prefix("0x")
         .or_else(|| v.as_str()?.strip_prefix("0X"))?;
-    if digits.is_empty() || digits.len() > 64 || digits.starts_with('0') {
+    if digits.is_empty() || digits.len() > 64 || (digits.len() > 1 && digits.starts_with('0')) {
         return None;
     }
     if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -179,13 +179,15 @@ mod tests {
         let a = "0x00000000000000000000000000000000000000a1";
         let max = format!("0x{}", "f".repeat(64));
         assert!(read(json!({ a: max })).is_ok());
+        let zero = read(json!({ a: "0x0" })).unwrap().unwrap();
+        assert_eq!(zero.balance(zero.balances[0].0), Some(U256::ZERO));
         for balance in [
             json!("-0x1"),
             json!(format!("0x1{}", "0".repeat(64))),
             json!(1),
             json!("0x"),
             json!("0x01"),
-            json!("0x0"),
+            json!("0x00"),
             json!(""),
             json!("1"),
             json!("0xg"),

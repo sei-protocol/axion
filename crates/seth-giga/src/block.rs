@@ -623,6 +623,50 @@ mod tests {
         check(&network, expected);
     }
 
+    #[test]
+    fn matches_sei_chain_with_a_zero_balance_in_the_alloc() {
+        let signer = address!("1a642f0E3c3aF545E7AcBD38b07251B3990914F1");
+        let other = address!("0000000000000000000000000000000000000002");
+        let unfunded = address!("0000000000000000000000000000000000000003");
+        let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        network.missing_account_balance = None;
+        network.alloc = Some(Arc::new(Alloc {
+            height: 1,
+            balances: vec![
+                (other, U256::from(7)),
+                (unfunded, U256::ZERO),
+                (signer, U256::from(1) << 70),
+            ],
+        }));
+        let expected = [
+            (
+                vec![legacy_transfer(0), legacy_transfer_from(2, 0)],
+                "7423759140fb3a2d100c5d7343b9d33f712e514e51374f428caec7fa51e84afa",
+                "5ae88b7e5eed1a8725eb872577f27a95888b386fab4b10a56473832bd7ce5b4b",
+                "5b60d8a7086bf43af663b658eb6634bda765b0852a857ea20d2400090f3e42fd",
+                "2e667308f7c3a7063d7f8efe9865a153aa6b26fe365b1231400ee2390008c29b",
+                "23a705e87f607b7b7f09a8aee576153c6adfbde3af82dbd07fa4a57fffd8e7a0",
+            ),
+            (
+                vec![legacy_transfer(1)],
+                "b811779286f7080ae94a076bb81e726ff01f69e488da932cf73be7428a69d72f",
+                "de0d7693ec79da5cebed666226ca0b5b1e9bf27b91cbae8c6ce5cefa54dad525",
+                "29d81bb33e46cfbf80f4d15acb0a245ccd08f8fae65390c423a91e00118aa93c",
+                "8f34ebea4fb917984345ca55d053d21ce29a07a0f065f57a77b0d7587f78f84a",
+                "a6d2131ad5189e073effbbd827132a9a2fd3a8c2b95cd6c8978df679d4195a59",
+            ),
+            (
+                vec![],
+                "c5b1f7fe71f50dac084afb7e0128625da3a04aae33c740e26ccc222663be012d",
+                "93265b96edb13e9f85a1515bee124648bf99a5d710d9e7019c1efe0f98214cb4",
+                "1b81f1203e3250126227fe0c46ebf12e7adec04b8302f47a1283b8262bedaac6",
+                "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
+                "ae3abd48c39b0803f3734d908899390abbae029e7ea4974be83451b25762884d",
+            ),
+        ];
+        check(&network, expected);
+    }
+
     /// A block's transactions, and its legacy, state, BUD, receipt and app
     /// hashes.
     type Expected<'a> = (Vec<Vec<u8>>, &'a str, &'a str, &'a str, &'a str, &'a str);

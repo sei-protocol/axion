@@ -444,7 +444,7 @@ impl PreState for FlatState {
             Some(code) => Some(code.clone()),
             None => {
                 let code = self.code(&addr);
-                (!code.is_empty()).then(|| Bytecode::new_raw(Bytes::from(code)))
+                (!code.is_empty()).then(|| analyzed(Bytes::from(code)))
             }
         };
         if row.is_none() && code.is_none() {
@@ -989,11 +989,16 @@ fn code_index(entries: &flat::Entries) -> BTreeMap<[u8; 32], Bytecode> {
         .collect()
 }
 
+/// Analyzes `code` as revm runs it. Code with the delegation prefix that is
+/// not a valid delegation runs as legacy bytecode, as in go-ethereum.
+fn analyzed(code: Bytes) -> Bytecode {
+    Bytecode::new_raw_checked(code.clone()).unwrap_or_else(|_| Bytecode::new_legacy(code))
+}
+
 fn code_entry(key: &[u8], value: &[u8]) -> Option<([u8; 32], Bytecode)> {
     if key.len() == 25 && key.starts_with(CODE_PREFIX) {
         let code = value.get(9..)?;
-        let analyzed = Bytecode::new_raw_checked(Bytes::copy_from_slice(code)).ok()?;
-        Some((keccak256(code).0, analyzed))
+        Some((keccak256(code).0, analyzed(Bytes::copy_from_slice(code))))
     } else {
         None
     }
@@ -1083,7 +1088,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_delegation_code_is_left_out_of_the_index() {
+    fn malformed_delegation_code_is_read_as_legacy_code() {
         let addr = [0x23; 20];
         let code = vec![0xef, 0x01, 0x00, 0x01];
         let mut state = FlatState::new();
@@ -1096,8 +1101,11 @@ mod tests {
                 }],
             )
             .expect("malformed code is stored");
-        assert_eq!(state.code(&addr), code);
-        assert!(state.code_by_hash.is_empty());
+        let read = PreState::account(&state, Address::from(addr))
+            .and_then(|info| info.code)
+            .expect("contract code");
+        assert!(read.is_legacy());
+        assert_eq!(read.original_byte_slice(), code.as_slice());
     }
 
     #[test]

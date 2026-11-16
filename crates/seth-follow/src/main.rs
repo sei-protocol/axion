@@ -538,11 +538,11 @@ impl<T> Drop for Aborting<T> {
     }
 }
 
-/// The pool that hashes a road while the next one executes: a quarter as
-/// many threads as execution has.
+/// The pool that hashes a road while the next one executes: as many threads
+/// as execution, which waits on the seal with fewer, up to the 8 measured.
 fn sealer() -> std::result::Result<ThreadPool, String> {
     ThreadPoolBuilder::new()
-        .num_threads((rayon::current_num_threads() / 4).max(1))
+        .num_threads(rayon::current_num_threads().min(8))
         .thread_name(|i| format!("seal-{i}"))
         .build()
         .map_err(|e| format!("sealing threads: {e}"))

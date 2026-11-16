@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Bound::{Included, Unbounded};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::{keccak256, map, Address, Bloom, Bytes, B256, U256};
@@ -117,9 +118,21 @@ pub struct FlatState {
     /// Analyzed once, and content addressed, so the entry of code since
     /// replaced stays valid.
     code_by_hash: BTreeMap<[u8; 32], Bytecode>,
-    /// Blocks applied, so [`Pending`] rows apply only on the state they were
-    /// staged on.
-    version: u64,
+    /// Names these rows, so [`Pending`] rows apply only on the state they
+    /// were staged on.
+    revision: Revision,
+}
+
+/// Names the rows of a [`FlatState`]: new for each state and each applied
+/// block, so only clones that have not changed since share one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Revision(u64);
+
+impl Default for Revision {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Revision(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
 impl fmt::Debug for FlatState {
@@ -259,23 +272,28 @@ impl FlatState {
     }
 
     /// This state as it reads once `pending`, staged on it, applies.
-    pub fn after<'a>(&'a self, pending: &'a Pending) -> View<'a> {
+    pub fn after<'a>(&'a self, pending: &'a Pending) -> Result<View<'a>, String> {
+        self.check_staged(pending)?;
         pending.index();
-        View {
+        Ok(View {
             state: self,
             pending: Some(pending),
+        })
+    }
+
+    /// Fails unless `pending` was staged on this state as it is now.
+    pub fn check_staged(&self, pending: &Pending) -> Result<(), String> {
+        if pending.on == self.revision {
+            Ok(())
+        } else {
+            Err("rows staged on another state".to_owned())
         }
     }
 
     /// Applies `pending`, staged on this state. On error the state is
     /// unchanged.
     pub fn apply_pending(&mut self, pending: Pending) -> Result<(), String> {
-        if pending.version != self.version {
-            return Err(format!(
-                "rows staged on state version {} cannot apply on version {}",
-                pending.version, self.version
-            ));
-        }
+        self.check_staged(&pending)?;
         self.lattice.merge(pending.delta());
         for (key, _, new) in pending.changes {
             if self.base.is_some() {
@@ -293,7 +311,7 @@ impl FlatState {
         for (hash, code) in pending.code {
             self.code_by_hash.entry(hash).or_insert(code);
         }
-        self.version += 1;
+        self.revision = pending.revision;
         Ok(())
     }
 
@@ -380,8 +398,10 @@ pub type RowChange = (Vec<u8>, Option<Row>, Option<Row>);
 /// block's hashes are computed.
 #[derive(Debug)]
 pub struct Pending {
-    /// The [`FlatState`] version they apply on.
-    version: u64,
+    /// The revision of the [`FlatState`] they apply on, and its revision
+    /// once they have.
+    on: Revision,
+    revision: Revision,
     /// One per physical key, in key order.
     changes: Vec<RowChange>,
     code: BTreeMap<[u8; 32], Bytecode>,
@@ -532,9 +552,10 @@ impl<'a> View<'a> {
             .filter_map(|(key, _, new)| new.as_ref().and_then(|(_, value)| code_entry(key, value)))
             .collect();
         Ok(Pending {
-            version: self
+            on: self
                 .pending
-                .map_or(self.state.version, |pending| pending.version + 1),
+                .map_or(self.state.revision, |pending| pending.revision),
+            revision: Revision::default(),
             changes,
             code,
             delta: OnceLock::new(),
@@ -1377,7 +1398,7 @@ mod tests {
         applied.apply(2, &first).expect("first");
 
         let pending = state.view().stage(2, &[("evm", &first)]).expect("stage");
-        let view = state.after(&pending);
+        let view = state.after(&pending).expect("staged on state");
         for seed in [1, 2, PARALLEL_WRITES as u8 * 2] {
             assert_eq!(view.balance(&[seed; 20]), applied.balance(&[seed; 20]));
         }
@@ -1393,11 +1414,14 @@ mod tests {
             .expect("stage on pending");
         applied.apply(3, &second).expect("second");
 
-        let mut out_of_order = state.clone();
-        assert!(out_of_order.apply_pending(next).is_err());
-        assert_eq!(out_of_order.checksum(), state.checksum());
+        let mut other = state.clone();
+        let sibling = state.view().stage(2, &[("evm", &first)]).expect("sibling");
+        other.apply_pending(sibling).expect("sibling");
+        assert!(other.after(&pending).is_err());
+        assert!(other.apply_pending(next).is_err());
         let next = state
             .after(&pending)
+            .expect("staged on state")
             .stage(3, &[("evm", &second)])
             .expect("stage on pending");
         state.apply_pending(pending).expect("first");

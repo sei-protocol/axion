@@ -233,6 +233,9 @@ pub fn seal(
     tip: &Tip,
     plan: &Plan,
 ) -> Result<Seal, ExecuteError> {
+    state
+        .check_staged(&plan.pending)
+        .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
     let mut lattice = state.lattice().clone();
     lattice.merge(plan.pending.delta());
     let state_hash = lattice.checksum();
@@ -327,6 +330,20 @@ pub fn commit(
     apply(state, plan, seal)
 }
 
+/// Executes `next` on the state that `plan`, made on `state`, leaves.
+pub fn plan_next(
+    engine: &dyn Engine,
+    state: &FlatState,
+    network: &Network,
+    plan: &Plan,
+    next: Decoded,
+) -> Result<Plan, ExecuteError> {
+    let after = state
+        .after(&plan.pending)
+        .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
+    plan_on(engine, after, network, (&plan.legacy, &plan.hash), next)
+}
+
 /// Seals a [`plan`] made on `state` and `tip` on `sealer` while `next`
 /// executes on the state the plan leaves, so the next block's execution does
 /// not wait for this one's hashes.
@@ -342,13 +359,7 @@ pub fn seal_and_plan(
     let mut sealed = None;
     let next = sealer.in_place_scope(|scope| {
         scope.spawn(|_| sealed = Some(seal(state, network, tip, plan)));
-        plan_on(
-            engine,
-            state.after(&plan.pending),
-            network,
-            (&plan.legacy, &plan.hash),
-            next,
-        )
+        plan_next(engine, state, network, plan, next)
     });
     (sealed.expect("the seal ran"), next)
 }

@@ -73,7 +73,7 @@ pub type RedbStore = Split<RedbState, RedbHistory>;
 
 impl RedbHistory {
     pub fn open(dir: &Path, keep: Retention) -> Result<Self> {
-        Self::new(redb::Database::create(dir.join(HISTORY))?, keep)
+        Self::new(create_history(&dir.join(HISTORY))?, keep)
     }
 
     fn new(db: redb::Database, keep: Retention) -> Result<Self> {
@@ -83,6 +83,16 @@ impl RedbHistory {
         index_txs(&db, span, INDEX_BATCH)?;
         Ok(Self { db, span })
     }
+}
+
+/// The history's page cache. It serves only RPC lookups of old roads, so it
+/// needs far less than redb's 1 GiB default.
+const HISTORY_CACHE: usize = 256 << 20;
+
+fn create_history(path: &Path) -> Result<redb::Database> {
+    Ok(redb::Builder::new()
+        .set_cache_size(HISTORY_CACHE)
+        .create(path)?)
 }
 
 /// Whether `dir` holds an import that did not finish.
@@ -95,7 +105,7 @@ pub(crate) fn importing(dir: &Path) -> bool {
 impl RedbStore {
     pub fn open(dir: &Path, keep: Retention) -> Result<Self> {
         let state = redb::Database::create(dir.join(FILE))?;
-        let history = redb::Database::create(dir.join(HISTORY))?;
+        let history = create_history(&dir.join(HISTORY))?;
         move_old_history(&state, &history)?;
         Ok(Split(RedbState(state), RedbHistory::new(history, keep)?))
     }
@@ -113,7 +123,7 @@ impl RedbStore {
         }
         let built = Split(
             RedbState(redb::Database::create(&path)?),
-            RedbHistory::new(redb::Database::create(&history)?, Retention::ALL)?,
+            RedbHistory::new(create_history(&history)?, Retention::ALL)?,
         );
         if let Err(e) = build(&built) {
             drop(built);

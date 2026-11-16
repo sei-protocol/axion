@@ -650,7 +650,11 @@ impl Consensus {
                 pqc.vote.as_ref().unwrap().header.clone().unwrap(),
                 Vec::new(),
             ),
-            None => self.build(now, lane_qcs)?,
+            None => match self.build(now, lane_qcs)? {
+                // Only a new chain's first road may advance no lane.
+                (_, qcs) if qcs.is_empty() && self.committed.is_some() => return Ok(None),
+                built => built,
+            },
         };
         let msg = Proposal {
             header: Some(header),
@@ -901,12 +905,11 @@ mod tests {
             assert_eq!((first, next, last), (0, 1, block_header_hash(&h).unwrap()));
         }
         assert!(net.nodes.iter().all(|n| n.view().index == 11));
-        net.propose(&HashMap::new(), &ALL);
-        for c in &net.committed {
-            assert_eq!(c.len(), 2);
-            let range = lane_range(Some(header(&c[1])), (key, 0)).unwrap();
-            assert_eq!(range, (1, 1, Hash::default()));
-        }
+        let l = net.leader();
+        assert!(net.nodes[l]
+            .propose(now(), &HashMap::new())
+            .unwrap()
+            .is_none());
     }
 
     #[test]

@@ -809,6 +809,7 @@ async fn run() -> std::result::Result<(), String> {
             chain.head = store.road(next - 1).map_err(|e| at(&e))?;
         }
         chain.epochs.reach(chain.next - 1).map_err(|e| at(&e))?;
+        chain.epochs.check(chain.next).map_err(|e| at(&e))?;
         let store: Arc<dyn Store> = Arc::from(store);
         chain.recorder = Some(Arc::new(Recorder::spawn(store.clone())));
         chain.store = Some(store);

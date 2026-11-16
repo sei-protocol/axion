@@ -78,12 +78,16 @@ impl Registry {
         else {
             return Ok(());
         };
+        let latest = |e: &BTreeMap<u64, Committee>| *e.keys().next_back().expect("genesis epochs");
+        if latest(&self.0.epochs.read().unwrap_or_else(PoisonError::into_inner)) > index {
+            return Ok(());
+        }
         let mut epochs = self
             .0
             .epochs
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let latest = *epochs.keys().next_back().expect("genesis epochs");
+        let latest = latest(&epochs);
         if latest > index {
             return Ok(());
         }
@@ -98,6 +102,19 @@ impl Registry {
         }
         self.persist(&next)?;
         *epochs = next;
+        Ok(())
+    }
+
+    /// Fails unless the registry holds the committee of `road`, the road the
+    /// node resumes at.
+    pub fn check(&self, road: u64) -> Result<()> {
+        if self.epoch(road).is_none() {
+            return Err(format!(
+                "the epoch registry holds no committee for road {road}; restore the data \
+                 directory, or import the state of a later road into an empty one"
+            )
+            .into());
+        }
         Ok(())
     }
 
@@ -238,6 +255,8 @@ mod tests {
         r.reach(5 + 9 * EPOCH_LENGTH).unwrap();
         assert_eq!((weight(&r, 10), weight(&r, 11)), (Some(7), None));
         assert_eq!((weight(&r, 1), weight(&r, 7)), (Some(1), None));
+        r.check(5 + 8 * EPOCH_LENGTH).unwrap();
+        assert!(r.check(5 + 7 * EPOCH_LENGTH).is_err());
         drop(r);
         for other in [genesis(2, 5), genesis(1, 6)] {
             assert!(Registry::open(other, Some(&dir)).is_err());

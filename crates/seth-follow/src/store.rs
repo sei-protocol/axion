@@ -437,7 +437,7 @@ fn retain(db: &redb::Database, keep: Retention) -> Result<()> {
         if !keep.prune {
             return Err(format!(
                 "the history holds roads {first} to {last}, more than the {} kept by \
-                 default; pass --history to choose how many to keep",
+                 default; pass --history ROADS|all to choose how many to keep",
                 keep.roads
             )
             .into());

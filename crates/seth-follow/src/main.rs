@@ -66,7 +66,8 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer h
                      [--store redb|changelog] [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX] [--upgrades FILE] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
-                     --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS]]\n\n\
+                     --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS] \
+                     [--tick-ms MS] [--mempool-txs N]]\n\n\
                      --upgrades FILE replaces the built-in upgrade names with those in FILE, one per line or \
                      comma-separated. Seth applies each as an upgrade that changes nothing it executes, so list only \
                      such upgrades.";
@@ -89,6 +90,17 @@ const DECODED_AHEAD: usize = 4;
 /// Why the follower refuses transactions sent to it without `--forward`.
 const REFUSAL: &str =
     "this node takes no transactions; start it with --forward or --validator-key to take them";
+
+/// A flag's value, which must be a number above 0.
+fn positive<T: std::str::FromStr + PartialOrd + Default>(
+    value: &str,
+) -> std::result::Result<T, &'static str> {
+    value
+        .parse()
+        .ok()
+        .filter(|n| *n > T::default())
+        .ok_or(USAGE)
+}
 
 fn invalid(e: impl ToString) -> Error {
     Error::new(ErrorKind::InvalidData, e.to_string())
@@ -695,12 +707,6 @@ impl seth_rpc::Chain for Chain {
         // Giga roads execute at a zero base fee.
         let tx = seth_executor::admit(&raw, &self.network.evm, 0).map_err(|e| format!("{e:?}"))?;
         let gas = tx.gas_limit();
-        if gas > self.network.gas_limit {
-            return Err(format!(
-                "gas limit {gas} above the block's {}",
-                self.network.gas_limit
-            ));
-        }
         let pending = Tx {
             raw,
             sender: tx.sender,
@@ -711,6 +717,7 @@ impl seth_rpc::Chain for Chain {
         match node.submit(pending, self.state.nonce(&tx.sender)) {
             Ok(()) => Ok(tx.hash),
             Err(Refused::Full) => Err("the lane's mempool cannot take it".into()),
+            Err(Refused::TooLarge) => Err("no lane block can hold it".into()),
             Err(Refused::Nonce { want }) => {
                 Err(format!("bad nonce: got {}, want {want}", tx.nonce()))
             }
@@ -808,6 +815,7 @@ async fn run() -> std::result::Result<(), String> {
     let (mut v_key, mut v_listen, mut v_addr, mut evm_rpc, mut genesis) =
         (None, None, None, None, None);
     let mut view_timeout = Duration::from_millis(1500);
+    let (mut tick, mut mempool) = (validator::TICK, validator::MEMPOOL);
     let mut node_key = None;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(USAGE);
@@ -851,10 +859,13 @@ async fn run() -> std::result::Result<(), String> {
             "--view-timeout-ms" => {
                 view_timeout = Duration::from_millis(value()?.parse().map_err(|_| USAGE)?)
             }
+            "--tick-ms" => tick = Duration::from_millis(positive(&value()?)?),
+            "--mempool-txs" => mempool = positive(&value()?)?,
             _ => return Err(USAGE.into()),
         }
     }
     let genesis = genesis.ok_or(USAGE)?;
+    let gas = GasLimits::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
     let validator = match (v_key, v_listen, v_addr, evm_rpc) {
         (Some(key), Some(listen), Some(addr), Some(evm_rpc)) if data.is_some() => {
             Some(validator::Options {
@@ -863,7 +874,10 @@ async fn run() -> std::result::Result<(), String> {
                 addr,
                 evm_rpc,
                 genesis: genesis.clone(),
+                gas,
                 view_timeout,
+                tick,
+                mempool,
             })
         }
         (None, None, None, None) => None,
@@ -879,7 +893,6 @@ async fn run() -> std::result::Result<(), String> {
             return Err(format!("{address} is not a validator in {config}"));
         }
     }
-    let gas = GasLimits::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
     let mut network = Network::giga_testnet_0(gas.max_gas);
     if let Some(id) = chain_id {
         network.evm.chain_id = id;
@@ -1550,6 +1563,15 @@ mod tests {
         let mut c = chain();
         c.computed.remove(&7);
         assert!(fatal(c.receive(7, [7; 32])), "hashes no longer kept");
+    }
+
+    #[test]
+    fn takes_only_positive_numbers() {
+        assert_eq!(positive::<u64>("50"), Ok(50));
+        assert_eq!(positive::<usize>("10000"), Ok(10_000));
+        for bad in ["0", "-1", "", "5ms", "18446744073709551616"] {
+            assert_eq!(positive::<u64>(bad), Err(USAGE), "{bad}");
+        }
     }
 
     #[test]

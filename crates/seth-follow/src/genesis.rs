@@ -1,5 +1,5 @@
-//! The block gas limits of a CometBFT genesis file, read as sei-tendermint
-//! reads them.
+//! What seth-follow takes from a CometBFT genesis file, read as
+//! sei-tendermint reads it.
 
 use std::io::Result;
 use std::path::Path;
@@ -13,6 +13,33 @@ const DEFAULT_MAX_GAS: i64 = 100_000_000;
 /// `max_gas_wanted` when the genesis file has no `consensus_params`.
 const DEFAULT_MAX_GAS_WANTED: i64 = 50_000_000;
 
+/// What a network's genesis file fixes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Genesis {
+    pub gas: GasLimits,
+    /// `initial_height`: the height of the first block.
+    pub initial_height: u64,
+}
+
+impl Genesis {
+    pub fn read(path: &Path) -> Result<Self> {
+        let doc = serde_json::from_slice(&std::fs::read(path)?).map_err(invalid)?;
+        Self::parse(&doc)
+    }
+
+    fn parse(doc: &Value) -> Result<Self> {
+        let initial_height = match int(&doc["initial_height"], "initial_height")? {
+            0 => 1,
+            height => u64::try_from(height)
+                .map_err(|_| invalid(format!("initial_height is negative: {height}")))?,
+        };
+        Ok(Self {
+            gas: GasLimits::parse(doc)?,
+            initial_height,
+        })
+    }
+}
+
 /// The `consensus_params.block` gas limits a network fixes at genesis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GasLimits {
@@ -25,11 +52,6 @@ pub struct GasLimits {
 }
 
 impl GasLimits {
-    pub fn read(path: &Path) -> Result<Self> {
-        let doc = serde_json::from_slice(&std::fs::read(path)?).map_err(invalid)?;
-        Self::parse(&doc)
-    }
-
     fn parse(doc: &Value) -> Result<Self> {
         let params = &doc["consensus_params"];
         let (max_gas, max_gas_wanted) = match params {
@@ -73,6 +95,16 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn reads_initial_height_as_sei_tendermint_does() {
+        let parse = |doc: Value| Genesis::parse(&doc).map(|g| g.initial_height).ok();
+        assert_eq!(parse(json!({"initial_height": "5"})), Some(5));
+        assert_eq!(parse(json!({"initial_height": "0"})), Some(1));
+        assert_eq!(parse(json!({})), Some(1));
+        assert_eq!(parse(json!({"initial_height": "-1"})), None);
+        assert_eq!(parse(json!({"initial_height": 5})), None);
+    }
 
     #[test]
     fn reads_max_gas_wanted_as_sei_tendermint_does() {

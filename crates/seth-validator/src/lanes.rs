@@ -209,10 +209,15 @@ impl Lanes {
         Ok(Pushed::Added)
     }
 
+    /// The header hash of `validator`'s block `first - 1`, if it is known.
+    pub fn parent_of_first(&self, validator: &[u8; 32]) -> Option<Hash> {
+        self.lanes.get(validator)?.parent_of_first
+    }
+
     /// Drops `validator`'s blocks below `first`, which a CommitQC has passed.
     /// The lane's parent becomes the dropped block `first - 1`, else `parent`,
-    /// the header hash of that block if the caller knows it and zero if not.
-    pub fn prune(&mut self, validator: &[u8; 32], first: u64, parent: Hash) {
+    /// the header hash of that block if the caller knows it.
+    pub fn prune(&mut self, validator: &[u8; 32], first: u64, parent: Option<Hash>) {
         let Some(lane) = self.lanes.get_mut(validator) else {
             return;
         };
@@ -224,7 +229,7 @@ impl Lanes {
         let last = lane.blocks.drain(..drop as usize).next_back();
         lane.first = first;
         let dropped = last.filter(|_| drop == skip).map(|(h, _)| h);
-        if let Some(h) = dropped.or((parent != Hash::default()).then_some(parent)) {
+        if let Some(h) = dropped.or(parent) {
             lane.parent_of_first = Some(h);
         } else if skip > 0 {
             lane.parent_of_first = None;
@@ -300,7 +305,7 @@ mod tests {
             .lane_id = Some(id(&a));
         assert!(peer.push(theirs).is_err());
 
-        peer.prune(&key, 2, [7; 32]);
+        peer.prune(&key, 2, Some([7; 32]));
         assert_eq!(peer.block(&key, 1), None);
         assert_eq!(peer.push(blocks[2].clone()).unwrap(), Pushed::Added);
 
@@ -329,7 +334,7 @@ mod tests {
             .back()
             .map(|(h, _)| h)
             .unwrap();
-        lanes.prune(&ed25519::public(&a), 1, [0; 32]);
+        lanes.prune(&ed25519::public(&a), 1, None);
         let next = lanes.produce(payload(0)).unwrap();
         let header = next.msg.unwrap().header.unwrap();
         assert_eq!(header.block_number, Some(BLOCKS_PER_LANE));
@@ -340,7 +345,7 @@ mod tests {
     fn a_lane_opened_past_a_commit_chains_to_its_certified_parent() {
         let seed = [1; 32];
         let mut lanes = Lanes::new(seed, [(id(&seed), 5)]).unwrap();
-        lanes.prune(&ed25519::public(&seed), 5, [7; 32]);
+        lanes.prune(&ed25519::public(&seed), 5, Some([7; 32]));
         let b = lanes.produce(payload(1)).unwrap();
         let header = b.msg.unwrap().header.unwrap();
         assert_eq!(header.block_number, Some(5));
@@ -358,9 +363,9 @@ mod tests {
         };
         assert_eq!(parent(&mut lanes).unwrap(), [0; 32]);
         let held = lanes.lanes[&key].blocks[0].0;
-        lanes.prune(&key, 1, [0; 32]);
+        lanes.prune(&key, 1, None);
         assert_eq!(parent(&mut lanes).unwrap(), held);
-        lanes.prune(&key, 5, [0; 32]);
+        lanes.prune(&key, 5, None);
         assert!(!lanes.has_capacity());
         assert!(parent(&mut lanes).is_err());
     }

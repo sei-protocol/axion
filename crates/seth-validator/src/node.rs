@@ -26,7 +26,7 @@ use seth_wal::{Log, Syncer};
 use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::app::{self, AppVotes};
-use crate::blocks::{stored_parent, Blocks};
+use crate::blocks::{hex, Blocks, Stored};
 use crate::consensus::{Consensus, Out, Step, MAX_LANE_RANGE};
 use crate::lanes::{Lanes, Pushed, BLOCKS_PER_LANE};
 use crate::mempool::{Limits, Mempool, Refused, Tx};
@@ -196,16 +196,16 @@ fn lane_of(h: &BlockHeader) -> Option<[u8; 32]> {
         .ok()
 }
 
-/// The header hash of block `next - 1` on `lane`, read back from the lane's
-/// `stored` blocks or else from the last of `qcs` whose range for it ends at
+/// The header hash of block `next - 1` on `lane`, read back from what the
+/// lane `stored` or else from the last of `qcs` whose range for it ends at
 /// `next` with a hash.
 fn restored_parent(
-    stored: &[SignedBlock],
+    stored: &Stored,
     qcs: &VecDeque<CommitQc>,
     lane: ([u8; 32], u64),
     next: u64,
 ) -> Result<Option<Hash>> {
-    if let Some(h) = stored_parent(stored, next)? {
+    if let Some(h) = stored.parent(next)? {
         return Ok(Some(h));
     }
     for qc in qcs.iter().rev() {
@@ -304,20 +304,30 @@ impl Node {
         )
         .map_err(other)?;
         let keys: Vec<_> = members.iter().map(|m| m.key).collect();
-        let (blocks, held) = Blocks::open(&cfg.dir.join("lanes"), &keys)?;
+        let (mut blocks, held) = Blocks::open(&cfg.dir.join("lanes"), &keys)?;
         let mut tally = Tally::default();
         for (m, (_, stored)) in members.iter().zip(&held) {
             let lane = (m.key, m.joined);
             let (_, next, _) = lane_range(header, lane).map_err(other)?;
-            let parent = restored_parent(stored, &qcs, lane, next)?;
-            if parent.is_none() && next > 0 && m.key == key {
-                eprintln!("lane block {} is not stored: not producing", next - 1);
-            }
-            lanes.prune(&m.key, next, parent.unwrap_or_default());
+            // As seid's producer does after a restart, a lane block whose
+            // parent nothing names chains to zero; receivers hold no
+            // predecessor to check it against by then.
+            let parent = restored_parent(stored, &qcs, lane, next)?.unwrap_or_else(|| {
+                if next > 0 && m.key == key {
+                    eprintln!(
+                        "warning: no stored block, CommitQC or saved parent names block {} of lane {}: block {next} chains to a zero parent",
+                        next - 1,
+                        hex(&m.key)
+                    );
+                }
+                Hash::default()
+            });
+            lanes.prune(&m.key, next, Some(parent));
+            blocks.prune(&m.key, next, Some(parent))?;
             tally.prune(m.key, next);
         }
         let mut lane_votes = Vec::new();
-        for b in held.into_iter().flat_map(|(_, l)| l) {
+        for b in held.into_iter().flat_map(|(_, l)| l.blocks) {
             if lanes.push(b.clone()).map_err(other)? == Pushed::Added {
                 let header = b.msg.and_then(|b| b.header).unwrap_or_default();
                 lane_votes.push(lanes.vote(&header));
@@ -495,7 +505,8 @@ impl Node {
         let header = qc.vote.as_ref().and_then(|v| v.header.as_ref());
         for m in st.epoch.committee.members() {
             let (_, next, last) = lane_range(header, (m.key, m.joined)).map_err(other)?;
-            st.lanes.prune(&m.key, next, last);
+            let parent = (last != Hash::default()).then_some(last);
+            st.lanes.prune(&m.key, next, parent);
             if m.key == self.key {
                 while let Some(&(_, made)) = st.produced.front().filter(|(n, _)| *n < next) {
                     st.produced.pop_front();
@@ -504,7 +515,8 @@ impl Node {
                     Stats::add(&self.stats.lane_final_nanos, made.elapsed());
                 }
             }
-            st.blocks.prune(&m.key, next)?;
+            st.blocks
+                .prune(&m.key, next, st.lanes.parent_of_first(&m.key))?;
             st.tally.prune(m.key, next);
             st.lane_votes.retain(|v| {
                 let h = v.msg.as_ref();
@@ -1271,7 +1283,10 @@ mod tests {
             }),
             ..Default::default()
         };
-        let parent = |qcs: &[CommitQc]| {
+        let parent = |qcs: &[CommitQc], fresh: bool| {
+            if fresh {
+                let _ = std::fs::remove_dir_all(net.dirs[0].path().join("lanes"));
+            }
             let dir = net.dirs[0].path().join("commits");
             let _ = std::fs::remove_dir_all(&dir);
             let (mut commits, _) = Log::open(&dir, SEGMENT_SIZE).unwrap();
@@ -1289,12 +1304,18 @@ mod tests {
             block.map(|b| b.header.unwrap().parent_hash.unwrap())
         };
         let (full, empty) = (qc(1, 0, 3, [7; 32]), qc(2, 3, 3, [0; 32]));
-        assert_eq!(parent(&[full, empty.clone()]).unwrap(), [7; 32]);
+        assert_eq!(parent(&[full, empty.clone()], true).unwrap(), [7; 32]);
+        let old_empty = qc(1, 3, 3, [7; 32]);
+        assert_eq!(parent(&[old_empty, empty.clone()], true).unwrap(), [7; 32]);
+        // The QCs naming the parent have aged out; the saved parent remains.
         assert_eq!(
-            parent(&[qc(1, 3, 3, [7; 32]), empty.clone()]).unwrap(),
+            parent(std::slice::from_ref(&empty), false).unwrap(),
             [7; 32]
         );
-        assert!(parent(&[qc(1, 0, 2, [7; 32]), empty]).is_err());
+        assert_eq!(
+            parent(&[qc(1, 0, 2, [7; 32]), empty], true).unwrap(),
+            [0; 32]
+        );
     }
 
     #[test]

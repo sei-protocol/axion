@@ -79,6 +79,20 @@ impl GasLimits {
     }
 }
 
+/// The `chain_id` of the genesis file at `path`.
+pub fn chain_id(path: &Path) -> Result<String> {
+    let doc = serde_json::from_slice(&std::fs::read(path)?).map_err(invalid)?;
+    chain_id_of(&doc)
+}
+
+fn chain_id_of(doc: &Value) -> Result<String> {
+    doc["chain_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("no chain_id"))
+}
+
 /// An int64 encoded as a JSON string, where a missing field reads as 0.
 fn int(v: &Value, name: &str) -> Result<i64> {
     match v {
@@ -139,5 +153,17 @@ mod tests {
             assert_eq!(parse(block(bad.clone())), None, "{bad}");
         }
         assert_eq!(parse(json!({"consensus_params": {}})), None);
+    }
+
+    #[test]
+    fn reads_the_chain_id() {
+        let id = |doc: Value| chain_id_of(&doc).ok();
+        assert_eq!(
+            id(json!({"chain_id": "giga-testnet-0"})).as_deref(),
+            Some("giga-testnet-0")
+        );
+        for bad in [json!({}), json!({"chain_id": ""}), json!({"chain_id": 1})] {
+            assert_eq!(id(bad.clone()), None, "{bad}");
+        }
     }
 }

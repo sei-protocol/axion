@@ -45,7 +45,8 @@ const CONTENTION_SAMPLE: usize = 64;
 /// The Block-STM engine.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockStm {
-    /// Worker threads.
+    /// Worker threads, by default one per thread of the rayon pool
+    /// [`BlockStm::default`] is called on.
     pub workers: NonZeroUsize,
     /// Blocks with fewer transactions run on [`Sequential`].
     pub min_txs: usize,
@@ -58,7 +59,7 @@ pub struct BlockStm {
 impl Default for BlockStm {
     fn default() -> Self {
         Self {
-            workers: thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
+            workers: NonZeroUsize::new(rayon::current_num_threads()).unwrap_or(NonZeroUsize::MIN),
             min_txs: 64,
             min_gas: 4_000_000,
         }

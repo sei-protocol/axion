@@ -396,10 +396,9 @@ impl Block<'_> {
 /// The code `info` holds when it differs from `original`'s, as after a
 /// creation or an EIP-7702 delegation. Other code is already readable.
 fn new_code<'a>(original: &AccountInfo, info: &'a AccountInfo) -> Option<&'a Bytecode> {
-    (info.code_hash != original.code_hash)
-        .then_some(info.code.as_ref())
-        .flatten()
-        .filter(|code| !code.is_empty())
+    info.code
+        .as_ref()
+        .filter(|code| info.code_hash != original.code_hash && !code.is_empty())
 }
 
 #[derive(Debug)]

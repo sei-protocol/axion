@@ -71,7 +71,7 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer h
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
                      --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS] \
-                     [--tick-ms MS] [--mempool-txs N] [--lane-vote-epoch]]\n\n\
+                     [--tick-ms MS] [--mempool-txs N] [--served-mib N] [--lane-vote-epoch]]\n\n\
                      --upgrades FILE replaces the built-in upgrade names with those in FILE, one per line or \
                      comma-separated. Seth applies each as an upgrade that changes nothing it executes, so list only \
                      such upgrades. --lane-vote-epoch casts and accepts lane votes that carry their epoch \
@@ -343,16 +343,15 @@ impl Chain {
         Ok(())
     }
 
-    /// Queues the last executed road to be recorded for the RPC's history.
-    fn record_head(&self) -> std::result::Result<(), Halt> {
+    /// The last executed road to record for the RPC's history, with its
+    /// recorder and the first road to keep. It is queued once the chain is
+    /// released, as the recorder may wait for room.
+    fn head_record(&self) -> Option<(Arc<Recorder>, Road, u64)> {
         let (Some(recorder), Some(road)) = (&self.recorder, &self.head) else {
-            return Ok(());
+            return None;
         };
-        let index = road.number;
-        let keep_from = (index + 1).saturating_sub(self.history);
-        recorder
-            .push(road.clone(), keep_from)
-            .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))
+        let keep_from = (road.number + 1).saturating_sub(self.history);
+        Some((recorder.clone(), road.clone(), keep_from))
     }
 
     /// Checks an AppQC against the computed app hash, or queues it until its
@@ -540,6 +539,9 @@ impl Chain {
         METRICS.saves.fetch_add(1, Relaxed);
         self.saved = saving.road;
         self.saved_checked = saving.checked;
+        // The layer holds every row the save wrote; freeing them would hold
+        // the chain for tens of milliseconds.
+        thread::spawn(move || drop(saving.layer));
         Ok(())
     }
 
@@ -921,6 +923,7 @@ async fn run() -> std::result::Result<(), String> {
     let mut view_timeout = Duration::from_millis(1500);
     let (mut tick, mut mempool) = (validator::TICK, validator::MEMPOOL);
     let mut lane_vote_epoch = false;
+    let mut served_mib = validator::SERVED_MIB;
     let mut node_key = None;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(USAGE);
@@ -966,6 +969,7 @@ async fn run() -> std::result::Result<(), String> {
             "--tick-ms" => tick = Duration::from_millis(positive(&value()?)?),
             "--mempool-txs" => mempool = positive(&value()?)?,
             "--lane-vote-epoch" => lane_vote_epoch = true,
+            "--served-mib" => served_mib = positive(&value()?)?,
             _ => return Err(USAGE.into()),
         }
     }
@@ -987,6 +991,7 @@ async fn run() -> std::result::Result<(), String> {
                 tick,
                 mempool,
                 lane_vote_epoch,
+                served_mib,
             })
         }
         (None, None, None, None) => None,
@@ -1453,10 +1458,16 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 }
                 chain.finish_save(false)?;
             }
-            {
+            let record = {
                 let chain = rpc.chain();
                 chain.hand_off()?;
-                chain.record_head()?;
+                chain.head_record()
+            };
+            if let Some((recorder, road, keep_from)) = record {
+                let index = road.number;
+                recorder
+                    .push(road, keep_from)
+                    .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
             }
             // The save covers the head, so it starts once the head is recorded.
             // A snapshot needs a save of its own road, so it waits for a
@@ -1801,6 +1812,7 @@ mod tests {
                 mempool: 100,
                 tick: Duration::from_millis(20),
                 lane_vote_epoch: false,
+                served_bytes: 1,
             })
             .unwrap(),
         );
@@ -2283,6 +2295,62 @@ mod tests {
         assert_eq!((road.number, index), (5, 1));
         drop(recorder);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_recorded_roads_through_a_crash() {
+        const DIR: &str = "SETH_FOLLOW_CRASH_DIR";
+        const SAVE: &str = "SETH_FOLLOW_CRASH_SAVE";
+        if let Some(dir) = env::var_os(DIR) {
+            let store: Arc<dyn Store> =
+                Arc::new(RedbStore::open(Path::new(&dir), Retention::ALL).unwrap());
+            let recorder = Arc::new(Recorder::spawn(store.clone()));
+            let mut chain = chain();
+            chain.store = Some(store);
+            chain.recorder = Some(recorder.clone());
+            // Sixteen roads, which the recorder makes durable itself.
+            for number in 2..=17 {
+                recorder.push(road(number), 0).unwrap();
+            }
+            recorder.flush().unwrap();
+            if env::var_os(SAVE).is_some() {
+                // Roads only the save makes durable.
+                for number in 18..=20 {
+                    recorder.push(road(number), 0).unwrap();
+                }
+                chain.save().unwrap();
+            }
+            recorder.push(road(21), 0).unwrap();
+            recorder.flush().unwrap();
+            std::process::abort();
+        }
+        for (save, durable) in [(false, 2..=17), (true, 2..=20)] {
+            let dir =
+                env::temp_dir().join(format!("seth-follow-crash-{save}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let mut child = std::process::Command::new(env::current_exe().unwrap());
+            child
+                .args(["--exact", "tests::keeps_recorded_roads_through_a_crash"])
+                .env(DIR, &dir)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if save {
+                child.env(SAVE, "1");
+            }
+            assert!(!child.status().unwrap().success());
+            let store = RedbStore::open(&dir, Retention::ALL).unwrap();
+            assert_eq!(store.load().unwrap().is_some(), save);
+            for number in durable {
+                assert!(
+                    store.road(number).unwrap().is_some(),
+                    "road {number}, save {save}"
+                );
+            }
+            // Recorded after the last sync, so never durable.
+            assert!(store.road(21).unwrap().is_none());
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

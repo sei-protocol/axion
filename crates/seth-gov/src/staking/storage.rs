@@ -71,7 +71,7 @@ const UNBONDING_ENTRY_SLOTS: u64 = 3;
 // QueueBounds, and the completionTime every queue entry begins with.
 const QUEUE_HEAD: Member = Member(0, 0);
 const QUEUE_TAIL: Member = Member(0, 8);
-const QUEUE_COMPLETION_TIME: Member = Member(0, 0);
+pub const QUEUE_COMPLETION_TIME: Member = Member(0, 0);
 
 // UnbondingQueueEntry.
 const UQ_DELEGATOR: Member = Member(0, 8);
@@ -744,6 +744,70 @@ impl StakingStore<'_> {
             self.power_set(i, op);
         }
         Ok(())
+    }
+}
+
+impl StakingStore<'_> {
+    /// Sets `v`'s tokens and shares, moving it in the power index unless jailed.
+    pub fn set_tokens_and_shares(
+        &mut self,
+        op: Address,
+        v: &mut Validator,
+        tokens: U256,
+        shares: U256,
+    ) -> Result<(), String> {
+        if !v.jailed {
+            self.power_move(op, consensus_power(v.tokens), consensus_power(tokens))?;
+        }
+        (v.tokens, v.delegator_shares) = (tokens, shares);
+        self.set_validator(op, v);
+        Ok(())
+    }
+
+    /// Adds `amount` tokens to `v` and returns the shares they issue.
+    pub fn add_tokens_from_delegation(
+        &mut self,
+        op: Address,
+        v: &mut Validator,
+        amount: U256,
+    ) -> Result<U256, String> {
+        let issued = if v.delegator_shares.is_zero() {
+            Wide::from(amount) * Wide::from(dec::ONE)
+        } else {
+            v.shares_from_tokens(amount)?
+        };
+        let tokens = (Wide::from(v.tokens) + Wide::from(amount)).wrapping_to();
+        let shares = (Wide::from(v.delegator_shares) + issued).wrapping_to();
+        self.set_tokens_and_shares(op, v, tokens, shares)?;
+        Ok(issued.wrapping_to())
+    }
+
+    /// Removes `shares` from `v` and returns the tokens they were worth.
+    pub fn remove_delegation_shares(
+        &mut self,
+        op: Address,
+        v: &mut Validator,
+        shares: U256,
+    ) -> Result<U256, String> {
+        let Some(remaining) = v.delegator_shares.checked_sub(shares) else {
+            return Err(format!(
+                "{ERR_INSUFFICIENT_SHARES}: removing {shares} of {}",
+                v.delegator_shares
+            ));
+        };
+        let issued = if remaining.is_zero() {
+            v.tokens
+        } else {
+            (v.tokens_from_shares(shares) / Wide::from(dec::ONE)).wrapping_to()
+        };
+        let Some(tokens) = v.tokens.checked_sub(issued) else {
+            return Err(format!(
+                "{ERR_INSUFFICIENT_SHARES}: removing {issued} tokens of {}",
+                v.tokens
+            ));
+        };
+        self.set_tokens_and_shares(op, v, tokens, remaining)?;
+        Ok(issued)
     }
 }
 

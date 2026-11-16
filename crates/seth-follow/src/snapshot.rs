@@ -120,8 +120,8 @@ impl Producer {
                 .is_some_and(|r| !(r + 1).is_multiple_of(EPOCH_LENGTH))
     }
 
-    /// Keeps the FullCommitQC and lane blocks of `road`, an executed road.
-    pub fn executed(&mut self, road: u64, qc: FullCommitQc, blocks: Vec<Block>) {
+    /// Keeps the FullCommitQC and lane blocks verified for `road`.
+    pub fn verified(&mut self, road: u64, qc: FullCommitQc, blocks: Vec<Block>) {
         if self.wants(road) {
             let proof = &mut self.pending.entry(road).or_default().proof;
             (proof.commit_qc, proof.lane_blocks) = (Some(qc), blocks);

@@ -9,8 +9,10 @@ use alloy_eips::eip7702::Authorization;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use k256::ecdsa::SigningKey;
 use seth_blockstm::BlockStm;
-use seth_engine::{Engine, EngineOutput, Env, NoNatives, Sequential};
-use seth_executor::{execute_block, execute_block_with, ChainSpec, FlatState, SpecId};
+use seth_engine::{AccountChange, Engine, EngineOutput, Env, NoNatives, PreState, Sequential};
+use seth_executor::{
+    decode_block, execute_block, execute_block_with, AccountInfo, ChainSpec, FlatState, SpecId,
+};
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key};
 use seth_types::{BlockContext, OrderedBlock};
 
@@ -279,6 +281,70 @@ fn engine() -> BlockStm {
     }
 }
 
+/// Runs both engines on `block` over `state` and returns the sequential
+/// engine's output. They must give the same outcomes and leave every account
+/// the same, code included: `AccountInfo` equality skips code. An engine may
+/// list an unchanged account or slot the other leaves out, and an account
+/// without code may hold `None` or empty code.
+fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<EngineOutput> {
+    let txs = decode_block(&block.txs, &chain()).ok()?;
+    let context = &block.context;
+    let env = Env {
+        chain_id: CHAIN_ID,
+        spec: chain().spec,
+        number: context.number,
+        timestamp: context.timestamp,
+        gas_limit: context.gas_limit,
+        coinbase: context.coinbase.into(),
+        base_fee: U256::from_be_bytes(context.base_fee).to(),
+        prevrandao: context.prevrandao.into(),
+        parent_hash: context.parent_hash.into(),
+    };
+    // Built from entries, so the state indexes its code as a node's does.
+    let state = FlatState::over(Arc::new(state.entries()), state.lattice().clone());
+    let sequential = Sequential.execute(&env, &txs, &state, &NoNatives);
+    let parallel = engine().execute(&env, &txs, &state, &NoNatives);
+    let (sequential, parallel) = match (sequential, parallel) {
+        (Ok(sequential), Ok(parallel)) => (sequential, parallel),
+        (sequential, parallel) => {
+            assert_eq!(parallel.err(), sequential.err(), "{case}");
+            return None;
+        }
+    };
+    assert_eq!(parallel.outcomes, sequential.outcomes, "{case}");
+    let code = |info: &Option<AccountInfo>| {
+        info.as_ref()
+            .map(|info| info.code.clone().filter(|code| !code.is_empty()))
+    };
+    for address in parallel.changes.keys().chain(sequential.changes.keys()) {
+        let changes = [&parallel, &sequential].map(|output| output.changes.get(address));
+        let [info, expected] = changes.map(|change| {
+            change.map_or_else(|| state.account(*address), |change| change.info.clone())
+        });
+        assert_eq!(info, expected, "{case}: {address}");
+        assert_eq!(code(&info), code(&expected), "{case}: {address}");
+        let reset =
+            |change: Option<&AccountChange>| change.is_some_and(|change| change.storage_reset);
+        assert_eq!(reset(changes[0]), reset(changes[1]), "{case}: {address}");
+        let slot = |change: Option<&AccountChange>, slot: U256| match change
+            .and_then(|change| change.storage.get(&slot))
+        {
+            Some(value) => *value,
+            None if reset(change) => U256::ZERO,
+            None => PreState::storage(&state, *address, slot),
+        };
+        for key in changes
+            .iter()
+            .flatten()
+            .flat_map(|change| change.storage.keys())
+        {
+            let values = changes.map(|change| slot(change, *key));
+            assert_eq!(values[0], values[1], "{case}: {address} slot {key}");
+        }
+    }
+    Some(sequential)
+}
+
 #[test]
 fn block_stm_matches_sequential_execution() {
     let chain = chain();
@@ -286,6 +352,7 @@ fn block_stm_matches_sequential_execution() {
     let mut executed = 0;
     for seed in 0..400 {
         let Case { state, block } = case(seed);
+        engines_agree(&state, &block, &format!("seed {seed}"));
         let mut sequential_state = state.clone();
         let sequential = execute_block(&mut sequential_state, &block, &chain);
         let mut based = FlatState::over(Arc::new(state.entries()), state.lattice().clone());
@@ -399,6 +466,7 @@ fn block_stm_runs_code_set_earlier_in_the_block() {
         ],
     };
 
+    engines_agree(&state, &block, "code set earlier").expect("engines");
     let mut sequential_state = state.clone();
     let sequential = execute_block(&mut sequential_state, &block, &chain()).expect("sequential");
     assert!(sequential.receipts.iter().all(|r| r.status));
@@ -421,56 +489,41 @@ fn an_untouched_contract_coinbase_ends_alike_on_both_engines() {
     for key in &keys {
         writes.extend(account_writes(address(key), U256::from(10u64.pow(18)), &[]));
     }
-    let mut written = FlatState::new();
-    written.apply(0, &writes).expect("pre-state");
-    let state = FlatState::over(Arc::new(written.entries()), written.lattice().clone());
-    let raws = keys.each_ref().map(|key| {
-        sign(
-            key,
-            TxEip1559 {
-                chain_id: CHAIN_ID,
-                nonce: 0,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 8,
-                gas_limit: 21_000,
-                to: TxKind::Call(Address::repeat_byte(0x99)),
-                value: U256::from(1),
-                access_list: Default::default(),
-                input: Bytes::new(),
-            },
-        )
-    });
-    let env = Env {
-        chain_id: CHAIN_ID,
-        spec: SpecId::PRAGUE,
-        number: 5,
-        timestamp: 1_700_000_000,
-        gas_limit: 30_000_000,
-        coinbase: coinbase.into(),
-        base_fee: 7,
-        prevrandao: B256::repeat_byte(1),
-        parent_hash: B256::repeat_byte(2),
+    let mut state = FlatState::new();
+    state.apply(0, &writes).expect("pre-state");
+    let txs = keys
+        .iter()
+        .map(|key| {
+            sign(
+                key,
+                TxEip1559 {
+                    chain_id: CHAIN_ID,
+                    nonce: 0,
+                    max_priority_fee_per_gas: 1,
+                    max_fee_per_gas: 8,
+                    gas_limit: 21_000,
+                    to: TxKind::Call(Address::repeat_byte(0x99)),
+                    value: U256::from(1),
+                    access_list: Default::default(),
+                    input: Bytes::new(),
+                },
+            )
+        })
+        .collect();
+    let block = OrderedBlock {
+        context: BlockContext {
+            number: 5,
+            timestamp: 1_700_000_000,
+            gas_limit: 30_000_000,
+            chain_id: CHAIN_ID,
+            coinbase,
+            base_fee: U256::from(7).to_be_bytes::<32>(),
+            prevrandao: [1; 32],
+            parent_hash: [2; 32],
+        },
+        txs,
     };
-    let run = |engine: &dyn Engine| {
-        let txs = raws
-            .each_ref()
-            .map(|raw| seth_evm_tx::decode(raw).expect("tx"));
-        engine
-            .execute(&env, &txs, &state, &NoNatives)
-            .expect("block")
-    };
-    let sequential = run(&Sequential);
+    let sequential = engines_agree(&state, &block, "contract coinbase").expect("engines");
     let info = sequential.changes[&Address::from(coinbase)].info.as_ref();
     assert!(info.and_then(|info| info.code.as_ref()).is_some());
-    // `AccountInfo` equality skips `code`, so compare it too.
-    let codes = |output: &EngineOutput| {
-        output
-            .changes
-            .iter()
-            .map(|(address, change)| (*address, change.info.as_ref().map(|info| info.code.clone())))
-            .collect::<Vec<_>>()
-    };
-    let parallel = run(&engine());
-    assert_eq!(parallel, sequential);
-    assert_eq!(codes(&parallel), codes(&sequential));
 }

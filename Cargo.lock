@@ -3886,6 +3886,7 @@ dependencies = [
  "alloy-primitives",
  "hex",
  "k256",
+ "rayon",
  "serde",
  "serde_json",
  "seth-blockstm",

@@ -14,7 +14,7 @@ use seth_giga::cursor::{CURSOR_KEY, CURSOR_STORE};
 use seth_lthash::LtHash;
 use seth_state_layout::flat::{self, database_name, AccountRow, Database, Kind};
 
-use crate::storage::{Backend, Result, State};
+use crate::storage::{crash, Backend, Result, Retention, State, Store};
 
 /// Longer than any row's line: a key and a value of contract code, in hex.
 const MAX_LINE: u64 = 1 << 20;
@@ -25,6 +25,43 @@ const DATABASES: [Database; 4] = [
     Database::Storage,
     Database::Misc,
 ];
+
+/// Opens the `backend` store in `data`, first importing the dump in `dump`,
+/// whose AppQC signed its app hash, if `data` is empty. Returns the store and
+/// whether it was empty. A store that holds the state imported with that app
+/// hash resumes, so a node restarts with the options it was started with;
+/// without `dump`, an import that did not finish is refused rather than
+/// followed from an empty state.
+pub fn open(
+    backend: Backend,
+    data: &Path,
+    keep: Retention,
+    dump: Option<(&Path, Hash)>,
+    gas_limit: u64,
+    committee: &[u8],
+) -> Result<(Box<dyn Store>, bool)> {
+    let store = backend.open(data, keep)?;
+    let fresh = !store.has_tip()?;
+    let Some((dump, app_hash)) = dump else {
+        if backend.importing(data) {
+            return Err("an import did not finish; run it again with --import".into());
+        }
+        return Ok((store, fresh));
+    };
+    if !fresh {
+        if store.imported()? != Some(app_hash) {
+            return Err("holds state already; import into an empty directory".into());
+        }
+        return Ok((store, fresh));
+    }
+    // The open store keeps other followers out of `data` until the import
+    // is in place.
+    let road = import(backend, dump, data, app_hash, gas_limit, committee)
+        .map_err(|e| format!("{}: {e}", dump.display()))?;
+    println!("imported the state of road {road}");
+    drop(store);
+    Ok((backend.open(data, keep)?, fresh))
+}
 
 /// Imports the dump in `dump` into a `backend` store in `data`, replacing it, as the
 /// checked state of its road, whose AppQC signed `app_hash`. Returns the
@@ -43,12 +80,14 @@ pub fn import(
         road = import_into(store, dump, app_hash, gas_limit)?;
         store.check_committee(committee, true)
     })?;
+    crash::point("imported");
     Ok(road)
 }
 
 fn import_into(store: &dyn State, dir: &Path, app_hash: Hash, gas_limit: u64) -> Result<u64> {
     let mut dump = Dump::open(dir)?;
     store.import(&mut dump)?;
+    crash::point("rows");
     let road = dump.road;
     let cursor = dump.cursor.ok_or("no cursor row")?;
     let field = |at: usize| u64::from_be_bytes(cursor[at..at + 8].try_into().unwrap());
@@ -350,6 +389,51 @@ mod tests {
             );
             assert_untouched(&dir, name);
             fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn resumes_after_a_crash_at_any_step_of_an_import() {
+        let steps: [(Backend, &[&str]); 2] = [
+            (
+                Backend::Redb,
+                &["rows", "built", "history", "moved", "imported"],
+            ),
+            (
+                Backend::Changelog,
+                &["rows", "built", "removed", "moved", "imported"],
+            ),
+        ];
+        for (backend, steps) in steps {
+            for &step in steps {
+                let dir = dir(&format!("crash-{backend:?}-{step}"));
+                let want = dumped(&dir.join("dump"));
+                let data = dir.join("data");
+                fs::create_dir_all(&data).unwrap();
+                let open = |dump: Option<Hash>| {
+                    let dump = dump.map(|hash| (dir.join("dump"), hash));
+                    let dump = dump.as_ref().map(|(path, hash)| (path.as_path(), *hash));
+                    open(backend, &data, Retention::ALL, dump, GAS, COMMITTEE)
+                };
+                crash::AT.set(Some(step));
+                let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = open(Some([5; 32]));
+                }));
+                crash::AT.set(None);
+                assert!(crashed.is_err(), "{backend:?} {step}: no crash");
+                let finished = matches!(step, "moved" | "imported");
+                assert_eq!(open(None).is_ok(), finished, "{backend:?} {step}");
+                for _ in 0..2 {
+                    let (store, _) = open(Some([5; 32])).unwrap();
+                    store.check_committee(COMMITTEE, false).unwrap();
+                    let (next, checked, tip, _, state) = store.load().unwrap().unwrap();
+                    assert_eq!((next, checked, tip.app_hash), (3, 2, [5; 32]), "{step}");
+                    assert_eq!(state.checksum(), want.checksum(), "{backend:?} {step}");
+                }
+                assert!(open(Some([6; 32])).is_err(), "{backend:?} {step}");
+                assert!(!backend.importing(&data), "{backend:?} {step}");
+                fs::remove_dir_all(&dir).unwrap();
+            }
         }
     }
 

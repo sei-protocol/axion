@@ -10,6 +10,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Error, ErrorKind, Result, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
 
 const HEADER: usize = 4 + 8 + 8;
 const LOCK: &str = "lock";
@@ -24,11 +26,11 @@ pub struct Log {
     _lock: File,
     /// Each segment's first index, oldest first.
     segments: Vec<u64>,
-    file: Option<File>,
+    file: Option<Arc<File>>,
     written: u64,
     next: Option<u64>,
     /// Set once an append or sync fails, as what reached the disk is unknown.
-    failed: bool,
+    failed: Arc<AtomicBool>,
 }
 
 impl Log {
@@ -89,7 +91,9 @@ impl Log {
             written = at as u64;
         }
         let file = match segments.last() {
-            Some(&first) => Some(OpenOptions::new().append(true).open(segment(dir, first))?),
+            Some(&first) => Some(Arc::new(
+                OpenOptions::new().append(true).open(segment(dir, first))?,
+            )),
             None => None,
         };
         let log = Log {
@@ -100,7 +104,7 @@ impl Log {
             file,
             written,
             next,
-            failed: false,
+            failed: Arc::default(),
         };
         Ok((log, records))
     }
@@ -124,18 +128,14 @@ impl Log {
         let len =
             u32::try_from(record.len()).map_err(|_| invalid("record of 4 GiB or more".into()))?;
         let written = self.write(index, len, record);
-        self.failed = written.is_err();
+        if written.is_err() {
+            self.failed.store(true, Relaxed);
+        }
         written
     }
 
     fn usable(&self) -> Result<()> {
-        if self.failed {
-            return Err(Error::other(format!(
-                "{}: a write failed; reopen the log",
-                self.dir.display()
-            )));
-        }
-        Ok(())
+        usable(&self.failed, &self.dir)
     }
 
     fn write(&mut self, index: u64, len: u32, record: &[u8]) -> Result<()> {
@@ -149,7 +149,7 @@ impl Log {
                 .open(segment(&self.dir, index))?;
             File::open(&self.dir)?.sync_all()?;
             self.segments.push(index);
-            self.file = Some(file);
+            self.file = Some(Arc::new(file));
             self.written = 0;
         }
         let mut frame = Vec::with_capacity(HEADER + record.len());
@@ -157,10 +157,8 @@ impl Log {
         frame.extend_from_slice(&index.to_le_bytes());
         frame.extend_from_slice(&check(index, record));
         frame.extend_from_slice(record);
-        self.file
-            .as_mut()
-            .expect("a segment is open")
-            .write_all(&frame)?;
+        let mut file: &File = self.file.as_deref().expect("a segment is open");
+        file.write_all(&frame)?;
         self.written += frame.len() as u64;
         self.next = Some(index + 1);
         Ok(())
@@ -168,13 +166,17 @@ impl Log {
 
     /// Makes every record appended so far durable.
     pub fn sync(&mut self) -> Result<()> {
-        self.usable()?;
-        let synced = match &self.file {
-            Some(file) => file.sync_data(),
-            None => Ok(()),
-        };
-        self.failed = synced.is_err();
-        synced
+        self.syncer().sync()
+    }
+
+    /// A handle that makes every record appended so far durable, without
+    /// holding the log.
+    pub fn syncer(&self) -> Syncer {
+        Syncer {
+            dir: self.dir.clone(),
+            file: self.file.clone(),
+            failed: self.failed.clone(),
+        }
     }
 
     /// Deletes the sealed segments holding only records below `index`.
@@ -200,6 +202,39 @@ impl Log {
         self.next = None;
         Ok(())
     }
+}
+
+/// Syncs the records a log held when the handle was taken. A failed sync
+/// fails the log, as a failed append does.
+pub struct Syncer {
+    dir: PathBuf,
+    file: Option<Arc<File>>,
+    failed: Arc<AtomicBool>,
+}
+
+impl Syncer {
+    /// Makes the records durable.
+    pub fn sync(&self) -> Result<()> {
+        usable(&self.failed, &self.dir)?;
+        let synced = match &self.file {
+            Some(file) => file.sync_data(),
+            None => Ok(()),
+        };
+        if synced.is_err() {
+            self.failed.store(true, Relaxed);
+        }
+        synced
+    }
+}
+
+fn usable(failed: &AtomicBool, dir: &Path) -> Result<()> {
+    if failed.load(Relaxed) {
+        return Err(Error::other(format!(
+            "{}: a write failed; reopen the log",
+            dir.display()
+        )));
+    }
+    Ok(())
 }
 
 fn segment(dir: &Path, first: u64) -> PathBuf {
@@ -281,6 +316,23 @@ mod tests {
         drop(log);
         let (_, records) = Log::open(dir.path(), 64).unwrap();
         assert_eq!(records, [(100, b"anew".to_vec())]);
+    }
+
+    #[test]
+    fn a_syncer_syncs_without_the_log_and_outlives_its_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = Log::open(dir.path(), 64).unwrap();
+        log.append(0, &[0; 30]).unwrap();
+        let first = log.syncer();
+        for i in 1..5 {
+            log.append(i, &[i as u8; 30]).unwrap();
+        }
+        log.prune(4).unwrap();
+        first.sync().unwrap();
+        log.syncer().sync().unwrap();
+        drop(log);
+        let (_, records) = Log::open(dir.path(), 64).unwrap();
+        assert_eq!(indices(&records), [4]);
     }
 
     #[test]

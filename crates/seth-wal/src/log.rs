@@ -114,6 +114,11 @@ impl Log {
         self.next
     }
 
+    /// The index of the oldest record held, if the log holds any.
+    pub fn first(&self) -> Option<u64> {
+        self.next.and(self.segments.first().copied())
+    }
+
     /// Appends the record `index`, the one after the newest, or any index
     /// if the log is empty. It is durable once `sync` returns. Once an append
     /// or sync fails, every later one does too, until the log is reopened.
@@ -309,8 +314,10 @@ mod tests {
         drop(log);
         let (mut log, records) = Log::open(dir.path(), 64).unwrap();
         assert_eq!(indices(&records), (9..15).collect::<Vec<_>>());
+        assert_eq!(log.first(), Some(9));
 
         log.clear().unwrap();
+        assert_eq!(log.first(), None);
         log.append(100, b"anew").unwrap();
         log.sync().unwrap();
         drop(log);

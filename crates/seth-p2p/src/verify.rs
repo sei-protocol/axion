@@ -225,8 +225,8 @@ pub fn road_header(h: &RoadBlockHeader) -> Result<RoadBlockHeader> {
         if first > next {
             bail!("lane range [{first}, {next})");
         }
-        if next == 0 && last != Hash::default() {
-            bail!("non-zero hash for height 0");
+        if first == next && last != Hash::default() {
+            bail!("non-zero hash for an empty lane range");
         }
         ranges.push((lane(r)?, r.clone()));
     }
@@ -739,7 +739,7 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     for m in c.members() {
         let lane = (m.key, m.joined);
         let (first, next, last) = lane_range(Some(header), lane)?;
-        let (_, prev_next, prev_last) = lane_range(vs.committed, lane)?;
+        let (_, prev_next, _) = lane_range(vs.committed, lane)?;
         if first != prev_next {
             bail!("lane range starts at {first}, want {prev_next}");
         }
@@ -747,9 +747,6 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
             bail!("lane range of {} blocks", next - first);
         }
         if first == next {
-            if last != prev_last {
-                bail!("empty lane range with another last hash");
-            }
             continue;
         }
         // sei-tendermint keys the QCs by lane, so the last one for a lane wins.
@@ -857,6 +854,19 @@ pub(crate) mod tests {
             tamper(&mut p);
             assert!(verify_state_sync_proof(&p, &epoch).is_err());
         }
+    }
+
+    #[test]
+    fn rejects_a_hash_on_an_empty_lane_range() {
+        let g = golden();
+        let vote = g.fqc.qc.as_ref().unwrap().vote.as_ref().unwrap();
+        let mut h = vote.header.clone().unwrap();
+        let r = &mut h.lane_ranges[0];
+        assert_ne!(r.last_hash, Some(vec![0; 32]));
+        (r.first, r.next) = (Some(1), Some(1));
+        assert!(road_header(&h).is_err());
+        h.lane_ranges[0].last_hash = Some(vec![0; 32]);
+        road_header(&h).unwrap();
     }
 
     #[test]

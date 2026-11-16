@@ -50,8 +50,9 @@ pub enum Pushed {
 struct Lane {
     id: LaneId,
     first: u64,
-    /// The header hash of the block at `first - 1`, zero before any prune.
-    parent_of_first: Hash,
+    /// The header hash of the block at `first - 1`, zero at block 0, or none
+    /// if it is unknown.
+    parent_of_first: Option<Hash>,
     blocks: VecDeque<(Hash, SignedBlock)>,
 }
 
@@ -60,8 +61,8 @@ impl Lane {
         self.first + self.blocks.len() as u64
     }
 
-    fn parent(&self) -> Hash {
-        self.blocks.back().map_or(self.parent_of_first, |(h, _)| *h)
+    fn parent(&self) -> Option<Hash> {
+        self.blocks.back().map(|(h, _)| *h).or(self.parent_of_first)
     }
 }
 
@@ -87,7 +88,7 @@ impl Lanes {
             let lane = Lane {
                 id,
                 first,
-                parent_of_first: [0; 32],
+                parent_of_first: (first == 0).then_some(Hash::default()),
                 blocks: VecDeque::new(),
             };
             map.insert(lane_key(&lane.id)?, lane);
@@ -110,11 +111,12 @@ impl Lanes {
         lane.blocks.get(usize::try_from(i).ok()?).map(|(_, b)| b)
     }
 
-    /// Whether this member's lane can take another block.
+    /// Whether this member's lane can take another block: it has room, and
+    /// the block's parent is known.
     pub fn has_capacity(&self) -> bool {
         self.lanes
             .get(&self.key)
-            .is_some_and(|l| (l.blocks.len() as u64) < BLOCKS_PER_LANE)
+            .is_some_and(|l| (l.blocks.len() as u64) < BLOCKS_PER_LANE && l.parent().is_some())
     }
 
     /// Signs `payload` as the next block on this member's own lane and holds it.
@@ -126,9 +128,12 @@ impl Lanes {
         if lane.blocks.len() as u64 >= BLOCKS_PER_LANE {
             return err("lane full");
         }
+        let Some(parent) = lane.parent() else {
+            return err("the parent of this lane's next block is unknown");
+        };
         let header = BlockHeader {
             block_number: Some(lane.next()),
-            parent_hash: Some(lane.parent().to_vec()),
+            parent_hash: Some(parent.to_vec()),
             payload_hash: Some(seth_p2p::autobahn::hash(&payload).to_vec()),
             lane_id: Some(lane.id.clone()),
         };
@@ -193,26 +198,42 @@ impl Lanes {
         }
         // As in sei-tendermint, the parent is only checked against a held
         // predecessor; a block right after a prune is taken on its CommitQC.
-        if !lane.blocks.is_empty() && header.parent_hash.as_deref() != Some(&lane.parent()[..]) {
+        if lane
+            .blocks
+            .back()
+            .is_some_and(|(h, _)| header.parent_hash.as_deref() != Some(&h[..]))
+        {
             return Ok(Pushed::Dropped);
         }
         lane.blocks.push_back((hash, signed));
         Ok(Pushed::Added)
     }
 
-    /// Drops `validator`'s blocks below `first`, which a CommitQC has passed,
-    /// with `parent` the header hash it certified at `first - 1`.
-    pub fn prune(&mut self, validator: &[u8; 32], first: u64, parent: Hash) {
+    /// The header hash of `validator`'s block `first - 1`, if it is known.
+    pub fn parent_of_first(&self, validator: &[u8; 32]) -> Option<Hash> {
+        self.lanes.get(validator)?.parent_of_first
+    }
+
+    /// Drops `validator`'s blocks below `first`, which a CommitQC has passed.
+    /// The lane's parent becomes the dropped block `first - 1`, else `parent`,
+    /// the header hash of that block if the caller knows it.
+    pub fn prune(&mut self, validator: &[u8; 32], first: u64, parent: Option<Hash>) {
         let Some(lane) = self.lanes.get_mut(validator) else {
             return;
         };
         if first < lane.first {
             return;
         }
-        let drop = (first - lane.first).min(lane.blocks.len() as u64);
-        lane.blocks.drain(..drop as usize);
+        let skip = first - lane.first;
+        let drop = skip.min(lane.blocks.len() as u64);
+        let last = lane.blocks.drain(..drop as usize).next_back();
         lane.first = first;
-        lane.parent_of_first = parent;
+        let dropped = last.filter(|_| drop == skip).map(|(h, _)| h);
+        if let Some(h) = dropped.or(parent) {
+            lane.parent_of_first = Some(h);
+        } else if skip > 0 {
+            lane.parent_of_first = None;
+        }
     }
 
     /// This member's vote that `header`'s block is available. The caller must
@@ -284,7 +305,7 @@ mod tests {
             .lane_id = Some(id(&a));
         assert!(peer.push(theirs).is_err());
 
-        peer.prune(&key, 2, [7; 32]);
+        peer.prune(&key, 2, Some([7; 32]));
         assert_eq!(peer.block(&key, 1), None);
         assert_eq!(peer.push(blocks[2].clone()).unwrap(), Pushed::Added);
 
@@ -302,7 +323,7 @@ mod tests {
     #[test]
     fn a_lane_holds_at_most_blocks_per_lane() {
         let a = [1; 32];
-        let mut lanes = Lanes::new(a, [(id(&a), 5)]).unwrap();
+        let mut lanes = Lanes::new(a, [(id(&a), 0)]).unwrap();
         for i in 0..BLOCKS_PER_LANE {
             lanes.produce(payload(i as u8)).unwrap();
         }
@@ -313,10 +334,10 @@ mod tests {
             .back()
             .map(|(h, _)| h)
             .unwrap();
-        lanes.prune(&ed25519::public(&a), 6, [0; 32]);
+        lanes.prune(&ed25519::public(&a), 1, None);
         let next = lanes.produce(payload(0)).unwrap();
         let header = next.msg.unwrap().header.unwrap();
-        assert_eq!(header.block_number, Some(5 + BLOCKS_PER_LANE));
+        assert_eq!(header.block_number, Some(BLOCKS_PER_LANE));
         assert_eq!(header.parent_hash, Some(tip.to_vec()));
     }
 
@@ -324,10 +345,28 @@ mod tests {
     fn a_lane_opened_past_a_commit_chains_to_its_certified_parent() {
         let seed = [1; 32];
         let mut lanes = Lanes::new(seed, [(id(&seed), 5)]).unwrap();
-        lanes.prune(&ed25519::public(&seed), 5, [7; 32]);
+        lanes.prune(&ed25519::public(&seed), 5, Some([7; 32]));
         let b = lanes.produce(payload(1)).unwrap();
         let header = b.msg.unwrap().header.unwrap();
         assert_eq!(header.block_number, Some(5));
         assert_eq!(header.parent_hash, Some(vec![7; 32]));
+    }
+
+    #[test]
+    fn a_commit_that_moves_first_without_a_hash_chains_to_the_lane_block_before_it() {
+        let seed = [1; 32];
+        let key = ed25519::public(&seed);
+        let mut lanes = Lanes::new(seed, [(id(&seed), 0)]).unwrap();
+        let parent = |lanes: &mut Lanes| {
+            let b = lanes.produce(payload(1))?.msg.unwrap();
+            Ok::<_, Error>(b.header.unwrap().parent_hash.unwrap())
+        };
+        assert_eq!(parent(&mut lanes).unwrap(), [0; 32]);
+        let held = lanes.lanes[&key].blocks[0].0;
+        lanes.prune(&key, 1, None);
+        assert_eq!(parent(&mut lanes).unwrap(), held);
+        lanes.prune(&key, 5, None);
+        assert!(!lanes.has_capacity());
+        assert!(parent(&mut lanes).is_err());
     }
 }

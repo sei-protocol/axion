@@ -3,9 +3,10 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+use alloy_consensus::{SignableTransaction, TxEip1559, TxEip7702, TxEnvelope};
 use alloy_eips::eip2718::Encodable2718;
-use alloy_primitives::{keccak256, Bytes, Signature, TxKind, U256};
+use alloy_eips::eip7702::Authorization;
+use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use k256::ecdsa::SigningKey;
 use seth_blockstm::BlockStm;
 use seth_executor::{execute_block, execute_block_with, ChainSpec, FlatState, SpecId};
@@ -55,15 +56,19 @@ fn address(key: &SigningKey) -> [u8; 20] {
         .expect("address")
 }
 
-fn sign(key: &SigningKey, tx: TxEip1559) -> Vec<u8> {
+fn ecdsa(key: &SigningKey, hash: B256) -> Signature {
     let (sig, recid) = key
-        .sign_prehash_recoverable(tx.signature_hash().as_slice())
+        .sign_prehash_recoverable(hash.as_slice())
         .expect("signature");
-    let signature = Signature::new(
+    Signature::new(
         U256::from_be_slice(&sig.to_bytes()[..32]),
         U256::from_be_slice(&sig.to_bytes()[32..]),
         recid.is_y_odd(),
-    );
+    )
+}
+
+fn sign(key: &SigningKey, tx: TxEip1559) -> Vec<u8> {
+    let signature = ecdsa(key, tx.signature_hash());
     let mut raw = Vec::new();
     TxEnvelope::Eip1559(tx.into_signed(signature)).encode_2718(&mut raw);
     raw
@@ -257,18 +262,26 @@ fn case(seed: u64) -> Case {
     }
 }
 
-#[test]
-fn block_stm_matches_sequential_execution() {
-    let chain = ChainSpec {
+fn chain() -> ChainSpec {
+    ChainSpec {
         chain_id: CHAIN_ID,
         spec: SpecId::PRAGUE,
         min_gas_price: 0,
-    };
-    let engine = BlockStm {
+    }
+}
+
+fn engine() -> BlockStm {
+    BlockStm {
         workers: NonZeroUsize::new(4).expect("workers"),
         min_txs: 0,
         min_gas: 0,
-    };
+    }
+}
+
+#[test]
+fn block_stm_matches_sequential_execution() {
+    let chain = chain();
+    let engine = engine();
     let mut executed = 0;
     for seed in 0..400 {
         let Case { state, block } = case(seed);
@@ -301,4 +314,97 @@ fn block_stm_matches_sequential_execution() {
         }
     }
     assert!(executed > 2_000, "only {executed} transactions succeeded");
+}
+
+#[test]
+fn block_stm_runs_code_set_earlier_in_the_block() {
+    let keys = (1..=4u8)
+        .map(|i| SigningKey::from_slice(&[i; 32]).expect("key"))
+        .collect::<Vec<_>>();
+    let senders = keys.iter().map(address).collect::<Vec<_>>();
+    let counter = [0xc0; 20];
+    let mut writes = account_writes(counter, U256::ZERO, COUNTER);
+    for sender in &senders {
+        writes.extend(account_writes(
+            *sender,
+            U256::from(10u64).pow(U256::from(17)),
+            &[],
+        ));
+    }
+    let mut state = FlatState::new();
+    state.apply(0, &writes).expect("pre-state");
+
+    let call = |nonce, to: [u8; 20], input: Vec<u8>| TxEip1559 {
+        chain_id: CHAIN_ID,
+        nonce,
+        max_priority_fee_per_gas: 1,
+        max_fee_per_gas: 10,
+        gas_limit: 150_000,
+        to: TxKind::Call(to.into()),
+        value: U256::ZERO,
+        access_list: Default::default(),
+        input: Bytes::from(input),
+    };
+    let created = Address::from(senders[0]).create(0);
+    let authorization = Authorization {
+        chain_id: U256::from(CHAIN_ID),
+        address: counter.into(),
+        nonce: 0,
+    };
+    let authorization = {
+        let signature = ecdsa(&keys[3], authorization.signature_hash());
+        authorization.into_signed(signature)
+    };
+    let delegate = TxEip7702 {
+        chain_id: CHAIN_ID,
+        nonce: 0,
+        gas_limit: 100_000,
+        max_fee_per_gas: 10,
+        max_priority_fee_per_gas: 1,
+        to: senders[2].into(),
+        value: U256::ZERO,
+        access_list: Default::default(),
+        input: Bytes::new(),
+        authorization_list: vec![authorization],
+    };
+    let delegate = {
+        let signature = ecdsa(&keys[2], delegate.signature_hash());
+        let mut raw = Vec::new();
+        TxEnvelope::Eip7702(delegate.into_signed(signature)).encode_2718(&mut raw);
+        raw
+    };
+    let block = OrderedBlock {
+        context: BlockContext {
+            number: 5,
+            timestamp: 1_700_000_000,
+            gas_limit: 30_000_000,
+            chain_id: CHAIN_ID,
+            coinbase: [0xd2; 20],
+            base_fee: U256::from(7).to_be_bytes::<32>(),
+            prevrandao: [1; 32],
+            parent_hash: [2; 32],
+        },
+        txs: vec![
+            sign(
+                &keys[0],
+                TxEip1559 {
+                    to: TxKind::Create,
+                    ..call(0, [0; 20], init_code(COUNTER))
+                },
+            ),
+            sign(&keys[1], call(0, created.into(), Vec::new())),
+            delegate,
+            sign(&keys[1], call(1, senders[3], Vec::new())),
+        ],
+    };
+
+    let mut sequential_state = state.clone();
+    let sequential = execute_block(&mut sequential_state, &block, &chain()).expect("sequential");
+    assert!(sequential.receipts.iter().all(|r| r.status));
+    for _ in 0..20 {
+        let mut parallel_state = state.clone();
+        let parallel = execute_block_with(&engine(), &mut parallel_state, &block, &chain());
+        assert_eq!(parallel.as_ref(), Ok(&sequential));
+        assert_eq!(parallel_state.entries(), sequential_state.entries());
+    }
 }

@@ -201,7 +201,8 @@ impl Lanes {
     }
 
     /// Drops `validator`'s blocks below `first`, which a CommitQC has passed,
-    /// with `parent` the header hash it certified at `first - 1`.
+    /// with `parent` the header hash it certified at `first - 1`, or zero if
+    /// its range for the lane was empty.
     pub fn prune(&mut self, validator: &[u8; 32], first: u64, parent: Hash) {
         let Some(lane) = self.lanes.get_mut(validator) else {
             return;
@@ -212,7 +213,9 @@ impl Lanes {
         let drop = (first - lane.first).min(lane.blocks.len() as u64);
         lane.blocks.drain(..drop as usize);
         lane.first = first;
-        lane.parent_of_first = parent;
+        if parent != Hash::default() {
+            lane.parent_of_first = parent;
+        }
     }
 
     /// This member's vote that `header`'s block is available. The caller must
@@ -328,6 +331,22 @@ mod tests {
         let b = lanes.produce(payload(1)).unwrap();
         let header = b.msg.unwrap().header.unwrap();
         assert_eq!(header.block_number, Some(5));
+        assert_eq!(header.parent_hash, Some(vec![7; 32]));
+    }
+
+    #[test]
+    fn an_empty_commit_keeps_the_certified_parent() {
+        let seed = [1; 32];
+        let mut lanes = Lanes::new(seed, [(id(&seed), 5)]).unwrap();
+        lanes.prune(&ed25519::public(&seed), 5, [7; 32]);
+        lanes.prune(&ed25519::public(&seed), 5, [0; 32]);
+        let header = lanes
+            .produce(payload(1))
+            .unwrap()
+            .msg
+            .unwrap()
+            .header
+            .unwrap();
         assert_eq!(header.parent_hash, Some(vec![7; 32]));
     }
 }

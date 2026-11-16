@@ -585,8 +585,8 @@ impl Consensus {
         let t = now_nanos(now).clamp(*range.start(), *range.end());
         let (mut ranges, mut qcs) = (Vec::new(), Vec::new());
         for m in self.epoch.committee.members() {
-            let (_, first, prev) = lane_range(spec.committed, (m.key, m.joined))?;
-            let (mut next, mut last) = (first, prev);
+            let (_, first, _) = lane_range(spec.committed, (m.key, m.joined))?;
+            let (mut next, mut last) = (first, Hash::default());
             if let Some(qc) = lane_qcs.get(&m.key) {
                 let header = qc.vote.as_ref().unwrap();
                 let end = header.block_number.unwrap() + 1;
@@ -786,7 +786,11 @@ mod tests {
         }
         assert!(net.nodes.iter().all(|n| n.view().index == 11));
         net.propose(&HashMap::new(), &ALL);
-        assert!(net.committed.iter().all(|c| c.len() == 2));
+        for c in &net.committed {
+            assert_eq!(c.len(), 2);
+            let range = lane_range(Some(header(&c[1])), (key, 0)).unwrap();
+            assert_eq!(range, (1, 1, Hash::default()));
+        }
     }
 
     #[test]

@@ -1200,6 +1200,7 @@ mod tests {
         let _one = COMMITTEE.lock().await;
         let net = Net::with_epochs(2);
         let up = start(&net, 0..4).await;
+        let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
         for (n, _) in &up {
             let qc = reach(n, 4).await;
             let header = qc.vote.as_ref().and_then(|v| v.header.as_ref()).unwrap();

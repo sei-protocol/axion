@@ -538,6 +538,9 @@ impl<'a> View<'a> {
         height: u64,
         stores: &[(&str, &[flat::Write])],
     ) -> Result<Pending, String> {
+        if staged.on != self.revision() {
+            return Err("rows staged on another state".into());
+        }
         let more = self.changes(height, stores)?;
         let mut code = staged.code;
         code.extend(code_of(&more));
@@ -591,15 +594,19 @@ impl<'a> View<'a> {
 
     fn pending(&self, changes: Vec<RowChange>, code: BTreeMap<[u8; 32], Bytecode>) -> Pending {
         Pending {
-            on: self
-                .pending
-                .map_or(self.state.revision, |pending| pending.revision),
+            on: self.revision(),
             revision: Revision::default(),
             changes,
             code,
             delta: OnceLock::new(),
             index: OnceLock::new(),
         }
+    }
+
+    /// The revision this view reads.
+    fn revision(&self) -> Revision {
+        self.pending
+            .map_or(self.state.revision, |pending| pending.revision)
     }
 
     fn account_row(&self, addr: &[u8; 20]) -> Option<flat::AccountRow> {
@@ -1508,6 +1515,9 @@ mod tests {
         assert_eq!(onto.delta(), whole.delta());
         let staged = view.stage(2, &[("evm", &evm)]).expect("evm");
         assert!(view.stage_onto(staged, 2, &[("evm", &evm[..1])]).is_err());
+        let other = FlatState::default();
+        let staged = other.view().stage(2, &[("evm", &evm)]).expect("other");
+        assert!(view.stage_onto(staged, 2, &[("misc", &misc)]).is_err());
     }
 
     fn block(txs: Vec<Vec<u8>>) -> OrderedBlock {

@@ -159,12 +159,12 @@ struct State {
     syncing: HashMap<[u8; 32], oneshot::Receiver<()>>,
     /// Peers' messages this epoch's consensus refused, oldest first. Some
     /// may be for the next epoch, which peers can reach first.
-    refused: VecDeque<ConsensusMsg>,
+    refused: VecDeque<([u8; 32], ConsensusMsg)>,
     pace: Pace,
     /// When consensus may take up the road it moved to, if not yet.
     held: Option<Instant>,
     /// Peers' messages that came while consensus was held, oldest first.
-    waiting: VecDeque<ConsensusMsg>,
+    waiting: VecDeque<([u8; 32], ConsensusMsg)>,
 }
 
 /// Paces the roads a member takes part in as sei-chain's consensus does,
@@ -277,12 +277,12 @@ fn same_lanes(from: &Epoch, to: &Epoch) -> Result<()> {
     Ok(())
 }
 
-/// Keeps a peer's message until consensus is no longer held.
-fn keep_waiting(st: &mut State, m: ConsensusMsg) {
-    if st.waiting.len() == KEEP_REFUSED {
-        st.waiting.pop_front();
-    }
-    st.waiting.push_back(m);
+/// Keeps a peer's message until consensus is no longer held, in place of
+/// any message of the same kind it sent before.
+fn keep_waiting(st: &mut State, from: [u8; 32], m: ConsensusMsg) {
+    st.waiting
+        .retain(|(f, w)| *f != from || kind(w) != kind(&m));
+    st.waiting.push_back((from, m));
 }
 
 /// Hands a peer's consensus message to `c`.
@@ -531,9 +531,9 @@ impl Node {
         }
         self.changed.send_modify(|n| *n += 1);
         if entered {
-            for m in std::mem::take(&mut st.refused) {
+            for (from, m) in std::mem::take(&mut st.refused) {
                 if st.held.is_some() {
-                    keep_waiting(st, m);
+                    keep_waiting(st, from, m);
                 } else if let Some(Ok(step)) = take(&mut st.consensus, m) {
                     self.handle(st, step)?;
                 }
@@ -993,8 +993,8 @@ impl Validator for Node {
         }
     }
 
-    async fn push(&self, _from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
-        self.deliver(&mut self.lock(), msg)
+    async fn push(&self, from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
+        self.deliver(&mut self.lock(), from, msg)
     }
 }
 
@@ -1002,17 +1002,17 @@ impl Node {
     /// Lets consensus take up its road and hands it what came meanwhile.
     fn release(&self, st: &mut State) -> Result<()> {
         st.held = None;
-        for m in std::mem::take(&mut st.waiting) {
-            self.deliver(st, m)?;
+        for (from, m) in std::mem::take(&mut st.waiting) {
+            self.deliver(st, from, m)?;
         }
         self.changed.send_modify(|n| *n += 1);
         Ok(())
     }
 
     /// Hands a peer's message to consensus, or keeps it while consensus is held.
-    fn deliver(&self, st: &mut State, msg: ConsensusMsg) -> Result<()> {
+    fn deliver(&self, st: &mut State, from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
         if st.held.is_some() {
-            keep_waiting(st, msg);
+            keep_waiting(st, from, msg);
             return Ok(());
         }
         // A message for a past view, or a bad one, changes nothing.
@@ -1022,7 +1022,7 @@ impl Node {
                 if st.refused.len() == KEEP_REFUSED {
                     st.refused.pop_front();
                 }
-                st.refused.push_back(msg);
+                st.refused.push_back((from, msg));
             }
             None => {}
         }
@@ -1267,8 +1267,16 @@ mod tests {
         }
         n.committed(&mut st, qc(5)).unwrap();
         assert!(st.held.is_some());
-        n.deliver(&mut st, ConsensusMsg::default()).unwrap();
-        assert_eq!(st.waiting.len(), 1);
+        let timeout = || ConsensusMsg {
+            t: Some(Msg::TimeoutVote(Default::default())),
+        };
+        for from in [[1; 32], [1; 32], [2; 32]] {
+            n.deliver(&mut st, from, timeout()).unwrap();
+        }
+        assert_eq!(st.waiting.len(), 2);
+        n.release(&mut st).unwrap();
+        assert!(st.held.is_none() && st.waiting.is_empty());
+        assert_eq!(st.refused.len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

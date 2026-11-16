@@ -635,6 +635,27 @@ async fn decode_roads<E: Epochs + Send + 'static>(
     }
 }
 
+/// A file opened on its first read, so that a restart that does not read it
+/// does not need it.
+struct OpenOnRead {
+    path: PathBuf,
+    file: Option<std::io::BufReader<fs::File>>,
+}
+
+impl Read for OpenOnRead {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => {
+                let file = fs::File::open(&self.path)
+                    .map_err(|e| Error::new(e.kind(), format!("{}: {e}", self.path.display())))?;
+                self.file.insert(std::io::BufReader::new(file))
+            }
+        };
+        file.read(buf)
+    }
+}
+
 /// Aborts a task when dropped.
 struct Aborting<T>(JoinHandle<T>);
 
@@ -1028,15 +1049,14 @@ async fn run() -> std::result::Result<(), String> {
         let dump = dump.as_deref().zip(app_hash);
         let (store, fresh) = match &restore {
             Some(path) => {
-                let source: std::result::Result<Box<dyn Read>, String> = if path.as_os_str() == "-"
-                {
-                    Ok(Box::new(std::io::stdin().lock()))
+                let source: Box<dyn Read> = if path.as_os_str() == "-" {
+                    Box::new(std::io::stdin().lock())
                 } else {
-                    fs::File::open(path)
-                        .map(|file| Box::new(std::io::BufReader::new(file)) as Box<dyn Read>)
-                        .map_err(|e| format!("{}: {e}", path.display()))
+                    Box::new(OpenOnRead {
+                        path: path.clone(),
+                        file: None,
+                    })
                 };
-                let source = source?;
                 let epochs = Ahead(&chain.epochs);
                 snapshot::open(backend, dir, keep, source, &epochs, gas.max_gas, &followed)
             }
@@ -1789,6 +1809,21 @@ mod tests {
         let blocked = halt_for_upgrade(Some(&dir.join("blocked")), &plan, 5);
         assert!(blocked.starts_with(&format!("{needed}\nwriting upgrade-info.json: ")));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opens_a_snapshot_file_only_once_read() {
+        let path = env::temp_dir().join(format!("seth-follow-lazy-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let mut lazy = OpenOnRead {
+            path: path.clone(),
+            file: None,
+        };
+        assert!(lazy.read(&mut [0]).is_err());
+        fs::write(&path, b"x").unwrap();
+        let mut byte = [0];
+        assert_eq!((lazy.read(&mut byte).unwrap(), byte), (1, *b"x"));
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]

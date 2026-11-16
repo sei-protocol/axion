@@ -909,12 +909,7 @@ async fn run() -> std::result::Result<(), String> {
             "--import" => dump = Some(PathBuf::from(value()?)),
             "--restore" => restore = Some(PathBuf::from(value()?)),
             "--snapshots" => snapshots = Some(PathBuf::from(value()?)),
-            "--snapshot-every" => {
-                snapshot_every = value()?.parse().map_err(|_| USAGE)?;
-                if snapshot_every == 0 {
-                    return Err(USAGE.into());
-                }
-            }
+            "--snapshot-every" => snapshot_every = positive(&value()?)?,
             "--app-hash" => {
                 let hash = hex::decode(value()?).ok().and_then(|h| h.try_into().ok());
                 app_hash = Some(hash.ok_or(USAGE)?);

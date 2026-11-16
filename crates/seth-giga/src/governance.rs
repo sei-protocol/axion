@@ -1,10 +1,16 @@
 //! A governed Giga network: autobahn.json's `evm_governance`, run as
 //! sei-chain runs it.
 
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
+
 use alloy_primitives::{Address, U256};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use seth_engine::NativeState;
+use seth_engine::{Env, NativeCall, NativeOutcome, NativeState, Natives, PreState};
 use seth_gov::gov::{Electorate, Genesis};
 use seth_gov::params::{self, Change, Gov};
 use seth_gov::{upgrade, Governance, Upgrades};
@@ -18,6 +24,10 @@ pub const TEST_UPGRADE: &str = "vX.Y-test";
 /// The minor upgrade a `giga_test_upgrade` build ships a handler for.
 pub const TEST_MINOR_UPGRADE: &str = "vX.Y-minor-test";
 const TEST_UPGRADE_MAX_DEPOSIT_PERIOD: u64 = 72 * 3_600 * 1_000_000_000;
+
+/// The file a halt for an upgrade writes into the data directory, as
+/// sei-chain writes it for cosmovisor and sei-k8s-controller.
+pub const UPGRADE_INFO_FILE: &str = "upgrade-info.json";
 
 #[derive(Deserialize)]
 struct File {
@@ -147,6 +157,94 @@ fn apply_test_upgrade(_block: u64, state: &mut dyn NativeState) -> Result<(), St
                 .to_vec(),
         }],
     )
+}
+
+/// The plan `governance` halts block `env.number` for because this binary
+/// has no handler for it, found by running the upgrade contract's
+/// begin-block work over `state` without changing it.
+pub fn needed_upgrade(
+    governance: &Governance,
+    state: &dyn PreState,
+    env: &Env,
+) -> Option<upgrade::Plan> {
+    let probe = NeededProbe {
+        upgrades: &governance.upgrades,
+        needed: Mutex::new(None),
+    };
+    // Any other failure is the block's, reported where it executes.
+    let _ = seth_engine::begin_block(env, state, &probe);
+    probe
+        .needed
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs only the upgrade contract's begin-block work, keeping the plan it
+/// halts for.
+struct NeededProbe<'a> {
+    upgrades: &'a Upgrades,
+    needed: Mutex<Option<upgrade::Plan>>,
+}
+
+impl Natives for NeededProbe<'_> {
+    fn addresses(&self) -> &[Address] {
+        &[]
+    }
+
+    fn required_gas(&self, _address: Address, _input: &[u8]) -> u64 {
+        0
+    }
+
+    fn run(&self, _call: &NativeCall<'_>, _state: &mut dyn NativeState) -> NativeOutcome {
+        NativeOutcome::Halt("no native contracts".into())
+    }
+
+    fn begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), String> {
+        match upgrade::begin_block(self.upgrades, state, env.number, false) {
+            Err(upgrade::Halt::Needed { plan, .. }) => {
+                let halt = format!("upgrade {:?} needed", plan.name);
+                *self.needed.lock().unwrap_or_else(PoisonError::into_inner) = Some(plan);
+                Err(halt)
+            }
+            result => result.map(drop).map_err(|halt| halt.to_string()),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct UpgradeInfo<'a> {
+    name: &'a str,
+    /// The block halted at.
+    height: u64,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    info: &'a str,
+}
+
+/// Writes [`UPGRADE_INFO_FILE`] into `dir` for a halt at `block` for `plan`,
+/// replacing it whole.
+pub fn write_upgrade_info(dir: &Path, plan: &upgrade::Plan, block: u64) -> io::Result<()> {
+    let info = String::from_utf8_lossy(&plan.info);
+    let bytes = serde_json::to_vec(&UpgradeInfo {
+        name: &plan.name,
+        height: block,
+        info: &info,
+    })?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o750)
+        .create(dir)?;
+    let path = dir.join(UPGRADE_INFO_FILE);
+    let partial = path.with_extension("json.partial");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&partial)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    fs::rename(&partial, &path)?;
+    fs::File::open(dir)?.sync_all()
 }
 
 fn wei(name: &str, raw: &RawValue) -> Result<U256, String> {
@@ -346,5 +444,32 @@ mod tests {
         for bad in ["", "5", "h", "1d", ".h", "9999999999999999999h"] {
             assert_eq!(go_duration(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn writes_upgrade_info_as_sei_chain() {
+        let dir = std::env::temp_dir().join(format!("seth-upgrade-info-{}", std::process::id()));
+        let plan = |info: &str| upgrade::Plan {
+            name: "v9.9".into(),
+            height: 5,
+            info: info.into(),
+        };
+        let path = dir.join(UPGRADE_INFO_FILE);
+        for (info, want) in [
+            (
+                r#"{"binaries":{}}"#,
+                r#"{"name":"v9.9","height":6,"info":"{\"binaries\":{}}"}"#,
+            ),
+            ("", r#"{"name":"v9.9","height":6}"#),
+        ] {
+            write_upgrade_info(&dir, &plan(info), 6).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), want);
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir) & !0o750, 0, "the umask may only narrow 0750");
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

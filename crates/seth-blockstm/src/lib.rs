@@ -45,7 +45,8 @@ const CONTENTION_SAMPLE: usize = 64;
 /// The Block-STM engine.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockStm {
-    /// Worker threads, by default one per thread of the rayon pool they run on.
+    /// Worker threads, by default one per thread of the rayon pool
+    /// [`BlockStm::default`] is called on.
     pub workers: NonZeroUsize,
     /// Blocks with fewer transactions run on [`Sequential`].
     pub min_txs: usize,

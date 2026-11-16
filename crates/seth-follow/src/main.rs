@@ -643,8 +643,10 @@ fn fail_read<T>(e: impl std::fmt::Display) -> Option<T> {
     None
 }
 
-/// The most threads roads execute on unless `RAYON_NUM_THREADS` says
-/// otherwise. At the loads measured, more threads only spin waiting for work.
+/// The most threads in the process's rayon pool unless `RAYON_NUM_THREADS`
+/// says otherwise. The pool runs all rayon work, including transaction decoding
+/// and state commits, not just road execution. At the loads measured, more
+/// threads only spin waiting for work.
 const EXEC_THREADS: usize = 8;
 
 #[tokio::main]

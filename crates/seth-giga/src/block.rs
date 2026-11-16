@@ -170,6 +170,13 @@ pub struct Plan {
     pending: Pending,
 }
 
+impl Plan {
+    /// The rows the plan changes.
+    pub fn pending(&self) -> &Pending {
+        &self.pending
+    }
+}
+
 /// The hashes of a [`Plan`] on the state it was made on, for [`apply`].
 #[derive(Debug, Clone)]
 pub struct Seal {

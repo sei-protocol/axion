@@ -3902,10 +3902,13 @@ dependencies = [
 name = "seth-follow"
 version = "0.1.0"
 dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
  "alloy-primitives",
  "blake3",
  "hex",
  "jsonrpsee",
+ "k256",
  "mimalloc",
  "prost",
  "rayon",

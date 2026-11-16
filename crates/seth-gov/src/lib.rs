@@ -6,6 +6,7 @@ mod goprint;
 pub mod gov;
 pub mod params;
 pub mod solstorage;
+pub mod staking;
 pub mod upgrade;
 
 use alloy_primitives::Address;

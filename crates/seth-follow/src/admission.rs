@@ -1,0 +1,504 @@
+//! Admits transactions and reads the head state's nonces and balances from
+//! a view published after each road, so none of them waits for the chain
+//! while it extends or saves.
+
+use std::collections::HashMap;
+use std::iter;
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, PoisonError, RwLock, RwLockWriteGuard};
+use std::thread;
+
+use alloy_primitives::{Address, U256};
+use seth_executor::{ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows};
+use seth_giga::autobahn::Alloc;
+use seth_state_layout::flat::AccountRow;
+use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX};
+use seth_validator::mempool::{Refused, Tx};
+use seth_validator::node::Node;
+
+use crate::{Routes, REFUSAL};
+
+/// Layers past which a view's layers are merged into one.
+const LAYERS: usize = 16;
+
+/// The physical key of an account row, before its address.
+const ACCOUNT: [u8; 5] = [b'e', b'v', b'm', b'/', NONCE_PREFIX];
+/// The physical key of a code row, before its address.
+const CODE: [u8; 5] = [b'e', b'v', b'm', b'/', CODE_PREFIX];
+
+/// The account and code rows some state changes, by address.
+#[derive(Default)]
+pub struct Accounts {
+    /// `None` for a deleted row.
+    rows: HashMap<[u8; 20], Option<AccountRow>>,
+    /// Whether the address has code.
+    code: HashMap<[u8; 20], bool>,
+}
+
+impl Accounts {
+    /// The account and code rows `pending` changes.
+    pub fn of(pending: &Pending) -> Self {
+        let mut accounts = Self::default();
+        for (key, _, row) in pending.changes() {
+            accounts.add(key, row.as_ref().map(|row| &row.1[..]));
+        }
+        accounts
+    }
+
+    fn add(&mut self, key: &[u8], value: Option<&[u8]>) {
+        if let Some(address) = address(key, &ACCOUNT) {
+            self.rows.insert(address, value.and_then(AccountRow::parse));
+        } else if let Some(address) = address(key, &CODE) {
+            self.code.insert(address, value.is_some_and(has_code));
+        }
+    }
+}
+
+fn address(key: &[u8], prefix: &[u8; 5]) -> Option<[u8; 20]> {
+    key.strip_prefix(&prefix[..])?.try_into().ok()
+}
+
+/// Whether a code row's value holds code after its 9-byte header.
+fn has_code(value: &[u8]) -> bool {
+    value.len() > 9
+}
+
+/// The accounts of the executed state, as one road left them.
+#[derive(Default)]
+struct View {
+    /// The roads below this one have executed.
+    next: u64,
+    base: Option<Arc<dyn Rows>>,
+    /// The rows changed since `base`, oldest first.
+    layers: Vec<Arc<Accounts>>,
+}
+
+impl View {
+    fn account(&self, address: &[u8; 20]) -> Option<AccountRow> {
+        if let Some(row) = self.layers.iter().rev().find_map(|l| l.rows.get(address)) {
+            return *row;
+        }
+        AccountRow::parse(&self.base_row(&ACCOUNT, address)?)
+    }
+
+    /// Whether `address` has code, which makes it an account even without
+    /// an account row.
+    fn has_code(&self, address: &[u8; 20]) -> bool {
+        if let Some(code) = self.layers.iter().rev().find_map(|l| l.code.get(address)) {
+            return *code;
+        }
+        self.base_row(&CODE, address)
+            .is_some_and(|row| has_code(&row))
+    }
+
+    fn base_row(&self, prefix: &[u8; 5], address: &[u8; 20]) -> Option<Vec<u8>> {
+        let key = [&prefix[..], address].concat();
+        Some(self.base.as_ref()?.get(&key)?.1)
+    }
+
+    fn nonce(&self, address: &[u8; 20]) -> u64 {
+        self.account(address)
+            .map_or(0, |row| u64::from_be_bytes(row.nonce))
+    }
+
+    fn merged(&self) -> Accounts {
+        let mut merged = Accounts::default();
+        for layer in &self.layers {
+            merged.rows.extend(&layer.rows);
+            merged.code.extend(&layer.code);
+        }
+        merged
+    }
+}
+
+/// The latest [`View`]. The chain publishes each under its write lock, and a
+/// thread merges their layers without it.
+pub struct Published {
+    view: RwLock<Arc<View>>,
+    /// Wakes the thread that merges the view's layers.
+    merge: SyncSender<()>,
+}
+
+impl Published {
+    /// An empty view, with a thread that merges its layers off the chain
+    /// lock until it is dropped.
+    pub fn new() -> Arc<Self> {
+        let (merge, woken) = mpsc::sync_channel(1);
+        let published = Arc::new(Self {
+            view: RwLock::default(),
+            merge,
+        });
+        let weak = Arc::downgrade(&published);
+        thread::Builder::new()
+            .name("seth-admission-merge".into())
+            .spawn(move || {
+                while woken.recv().is_ok() {
+                    let Some(published) = weak.upgrade() else {
+                        return;
+                    };
+                    published.merge();
+                }
+            })
+            .expect("spawn the admission merge thread");
+        published
+    }
+
+    fn load(&self) -> Arc<View> {
+        self.view
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Arc<View>> {
+        self.view.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Publishes `state`, which executed the roads below `next`, copying the
+    /// account and code rows it holds in memory.
+    pub fn reset(&self, state: &FlatState, next: u64) {
+        let mut accounts = Accounts::default();
+        for (key, row) in state.changes() {
+            accounts.add(key, row.map(|row| &row.1[..]));
+        }
+        *self.write() = Arc::new(View {
+            next,
+            base: state.base().cloned(),
+            layers: vec![Arc::new(accounts)],
+        });
+    }
+
+    /// Publishes the state that executed the roads below `next`, the last of
+    /// which changed `accounts`.
+    pub fn road(&self, accounts: Accounts, next: u64) {
+        let mut view = self.write();
+        let layers: Vec<_> = (view.layers.iter().cloned())
+            .chain(iter::once(Arc::new(accounts)))
+            .collect();
+        if layers.len() > LAYERS {
+            // A wake already queued merges these layers too.
+            let _ = self.merge.try_send(());
+        }
+        *view = Arc::new(View {
+            next,
+            base: view.base.clone(),
+            layers,
+        });
+    }
+
+    /// Merges the view's layers into one, while roads keep publishing.
+    fn merge(&self) {
+        let view = self.load();
+        self.replace(&view, view.merged());
+    }
+
+    /// Replaces the layers of `view` with `merged`, if the view published
+    /// since still starts with them.
+    fn replace(&self, view: &View, merged: Accounts) {
+        let mut current = self.write();
+        let n = view.layers.len();
+        let kept = current.layers.get(..n).is_some_and(|layers| {
+            layers
+                .iter()
+                .zip(&view.layers)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        });
+        if !kept {
+            return;
+        }
+        let layers = iter::once(Arc::new(merged))
+            .chain(current.layers[n..].iter().cloned())
+            .collect();
+        *current = Arc::new(View {
+            next: current.next,
+            base: current.base.clone(),
+            layers,
+        });
+    }
+
+    /// Reads through `base`, which holds every row `layer` does, instead of
+    /// `layer`, if the view still does.
+    pub fn unfreeze(&self, layer: &Arc<Layer>, base: Arc<dyn Rows>) {
+        let mut view = self.write();
+        let frozen = Arc::as_ptr(layer).cast::<()>();
+        if view.base.as_ref().map(|b| Arc::as_ptr(b).cast::<()>()) != Some(frozen) {
+            return;
+        }
+        *view = Arc::new(View {
+            next: view.next,
+            base: Some(base),
+            layers: view.layers.clone(),
+        });
+    }
+}
+
+/// The chain's [`seth_rpc::Admission`].
+pub struct Gate {
+    pub evm: ChainSpec,
+    pub missing_account_balance: Option<U256>,
+    pub alloc: Option<Arc<Alloc>>,
+    pub validator: Option<Arc<Node>>,
+    pub routes: Arc<Routes>,
+    pub published: Arc<Published>,
+}
+
+impl seth_rpc::Admission for Gate {
+    fn refusal(&self) -> Option<&'static str> {
+        self.validator.is_none().then_some(REFUSAL)
+    }
+
+    fn owner(&self, sender: &[u8; 20]) -> Option<String> {
+        let owner = self.validator.as_ref()?.evm_shard(sender)?;
+        self.routes.get(&owner).cloned()
+    }
+
+    fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String> {
+        let node = self.validator.as_ref().ok_or(REFUSAL)?;
+        // Giga roads execute at a zero base fee.
+        let tx = seth_executor::admit(&raw, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
+        let gas = tx.gas_limit();
+        let cost = cost(&tx)?;
+        // A view read before a road that the pool has since seen execute is
+        // read again.
+        let refused = loop {
+            let view = self.published.load();
+            self.check_pays(&view, tx.sender.into(), cost)?;
+            let pending = Tx {
+                raw: raw.clone(),
+                sender: tx.sender,
+                nonce: tx.nonce(),
+                gas_wanted: gas,
+                gas_estimated: gas,
+            };
+            match node.submit(pending, view.nonce(&tx.sender), view.next) {
+                Ok(()) => return Ok(tx.hash),
+                Err(Refused::Stale) => {}
+                Err(refused) => break refused,
+            }
+        };
+        Err(match refused {
+            Refused::Full => "the lane's mempool cannot take it".into(),
+            Refused::TooLarge => "no lane block can hold it".into(),
+            Refused::Nonce { want } => format!("bad nonce: got {}, want {want}", tx.nonce()),
+            Refused::Stale => unreachable!("stale views are read again"),
+        })
+    }
+
+    fn nonce(&self, sender: &[u8; 20]) -> u64 {
+        self.published.load().nonce(sender)
+    }
+
+    fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
+        loop {
+            let view = self.published.load();
+            let executed = view.nonce(sender);
+            let Some(node) = &self.validator else {
+                return executed;
+            };
+            if let Some(nonce) = node.pending_nonce(sender, executed, view.next) {
+                return nonce;
+            }
+        }
+    }
+
+    fn balance(&self, address: Address) -> U256 {
+        self.balance_in(&self.published.load(), address)
+    }
+}
+
+impl Gate {
+    /// The balance of `address` in `view`, or what an absent account holds:
+    /// its `evm_alloc` balance until the alloc's road has executed.
+    fn balance_in(&self, view: &View, address: Address) -> U256 {
+        if let Some(row) = view.account(address.as_ref()) {
+            return U256::from_be_bytes(row.balance);
+        }
+        if view.has_code(address.as_ref()) {
+            return U256::ZERO;
+        }
+        let absent = match &self.alloc {
+            Some(alloc) if view.next <= alloc.height => alloc.balance(address),
+            _ => self.missing_account_balance,
+        };
+        absent.unwrap_or(U256::ZERO)
+    }
+
+    /// Refuses a sender whose balance in `view` is below `cost`.
+    fn check_pays(&self, view: &View, sender: Address, cost: U256) -> Result<(), String> {
+        let balance = self.balance_in(view, sender);
+        if balance < cost {
+            return Err(format!(
+                "insufficient funds for gas * price + value: address {} have {balance} want {cost}",
+                sender.to_checksum(None)
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The most `tx` can spend: its gas limit times its fee cap, plus its value.
+fn cost(tx: &DecodedTx) -> Result<U256, String> {
+    (U256::from(tx.gas_limit()) * U256::from(tx.max_fee_per_gas()))
+        .checked_add(tx.value())
+        .ok_or_else(|| "ethereum transaction cost exceeds 256 bits".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+    use alloy_primitives::{Signature, TxKind};
+    use seth_giga::block::Network;
+    use seth_state_layout::flat::Write;
+    use seth_state_layout::nonce_key;
+
+    fn row(nonce: u64) -> Option<AccountRow> {
+        Some(AccountRow {
+            nonce: nonce.to_be_bytes(),
+            ..AccountRow::default()
+        })
+    }
+
+    fn rows(address: [u8; 20], row: Option<AccountRow>) -> Accounts {
+        Accounts {
+            rows: HashMap::from([(address, row)]),
+            ..Accounts::default()
+        }
+    }
+
+    fn with_nonce(nonce: u64) -> FlatState {
+        let mut state = FlatState::new();
+        let write = Write {
+            key: nonce_key(&[1; 20]).to_vec(),
+            value: Some(nonce.to_be_bytes().to_vec()),
+        };
+        state.apply(1, &[write]).unwrap();
+        state
+    }
+
+    #[test]
+    fn reads_the_rows_the_last_road_left() {
+        let published = Published::new();
+        let mut state = with_nonce(1);
+        published.reset(&state, 2);
+        assert_eq!(published.load().nonce(&[1; 20]), 1);
+        for nonce in 2..2 + 2 * LAYERS as u64 {
+            published.road(rows([1; 20], row(nonce)), nonce + 1);
+        }
+        while published.load().layers.len() > 1 {
+            published.merge();
+        }
+        let view = published.load();
+        assert_eq!((view.nonce(&[1; 20]), view.next), (33, 34));
+        published.road(rows([1; 20], None), 35);
+        assert_eq!(published.load().nonce(&[1; 20]), 0);
+
+        // A saved layer is read through until the store holds it.
+        let layer = state.freeze();
+        published.reset(&state, 35);
+        assert_eq!(published.load().nonce(&[1; 20]), 1);
+        let saved: Arc<dyn Rows> = with_nonce(5).freeze();
+        published.unfreeze(&with_nonce(6).freeze(), saved.clone());
+        assert_eq!(published.load().nonce(&[1; 20]), 1);
+        published.unfreeze(&layer, saved);
+        assert_eq!(published.load().nonce(&[1; 20]), 5);
+
+        // Layers a reset dropped are not merged back.
+        published.road(rows([1; 20], row(7)), 36);
+        let view = published.load();
+        published.reset(&state, 36);
+        published.replace(&view, view.merged());
+        assert_eq!(published.load().nonce(&[1; 20]), 1);
+    }
+
+    const SENDER: Address = Address::repeat_byte(0xaa);
+
+    fn admission(alloc: Option<Alloc>, missing_account_balance: Option<U256>) -> Gate {
+        Gate {
+            evm: Network::giga_testnet_0(1).evm,
+            missing_account_balance,
+            alloc: alloc.map(Arc::new),
+            validator: None,
+            routes: Arc::default(),
+            published: Published::new(),
+        }
+    }
+
+    fn view(next: u64, balance: Option<u64>) -> View {
+        let row = balance.map(|balance| AccountRow {
+            balance: U256::from(balance).to_be_bytes(),
+            nonce: [0; 8],
+            code_hash: [0; 32],
+        });
+        View {
+            next,
+            base: None,
+            layers: vec![Arc::new(rows(SENDER.into_array(), row))],
+        }
+    }
+
+    fn tx(gas_limit: u64, max_fee_per_gas: u128, value: U256) -> DecodedTx {
+        let tx = TxEip1559 {
+            gas_limit,
+            max_fee_per_gas,
+            to: TxKind::Call(Address::ZERO),
+            value,
+            ..Default::default()
+        };
+        DecodedTx {
+            hash: [0; 32],
+            sender: SENDER.into_array(),
+            tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+        }
+    }
+
+    #[test]
+    fn costs_gas_times_fee_cap_plus_value() {
+        assert_eq!(cost(&tx(21_000, 3, U256::from(5))), Ok(U256::from(63_005)));
+        assert_eq!(
+            cost(&tx(u64::MAX, u128::MAX, U256::MAX)),
+            Err("ethereum transaction cost exceeds 256 bits".into())
+        );
+    }
+
+    #[test]
+    fn refuses_a_sender_who_cannot_pay() {
+        let gate = admission(None, None);
+        let cost = cost(&tx(21_000, 3, U256::from(5))).unwrap();
+        assert_eq!(
+            gate.check_pays(&view(9, Some(63_005)), SENDER, cost),
+            Ok(())
+        );
+        assert_eq!(
+            gate.check_pays(&view(9, Some(63_004)), SENDER, cost),
+            Err(format!(
+                "insufficient funds for gas * price + value: address {} have 63004 want 63005",
+                SENDER.to_checksum(None)
+            ))
+        );
+        assert!(gate.check_pays(&view(9, None), SENDER, cost).is_err());
+        let funded = admission(None, Some(U256::from(1) << 200));
+        assert_eq!(funded.check_pays(&view(9, None), SENDER, cost), Ok(()));
+    }
+
+    #[test]
+    fn pays_from_the_alloc_until_its_road_executes() {
+        let alloc = Alloc {
+            height: 3,
+            balances: vec![(SENDER, U256::from(100))],
+        };
+        let gate = admission(Some(alloc), Some(U256::from(1) << 200));
+        let absent = |next| view(next, None);
+        assert_eq!(gate.check_pays(&absent(3), SENDER, U256::from(100)), Ok(()));
+        assert!(gate
+            .check_pays(&absent(3), SENDER, U256::from(101))
+            .is_err());
+        assert!(gate
+            .check_pays(&absent(3), Address::ZERO, U256::from(1))
+            .is_err());
+        assert!(gate.check_pays(&absent(4), SENDER, U256::from(1)).is_ok());
+        assert!(gate
+            .check_pays(&view(4, Some(0)), SENDER, U256::from(1))
+            .is_err());
+    }
+}

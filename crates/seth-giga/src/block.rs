@@ -241,12 +241,17 @@ fn plan_on(
         &network.evm,
     )
     .map_err(ExecuteError::Invalid)?;
-    let legacy = legacy_hash(
-        parent_legacy,
-        block.height,
-        &block.hash,
-        planned.gas_used,
-        &planned.writes,
+    let (legacy, staged) = rayon::join(
+        || {
+            legacy_hash(
+                parent_legacy,
+                block.height,
+                &block.hash,
+                planned.gas_used,
+                &planned.writes,
+            )
+        },
+        || state.stage(block.height, &[("evm", &planned.writes)]),
     );
     let mut misc = vec![
         Write {
@@ -266,11 +271,8 @@ fn plan_on(
             value: Some(alloc.digest().to_vec()),
         });
     }
-    let pending = state
-        .stage(
-            block.height,
-            &[("evm", &planned.writes), (CURSOR_STORE, &misc)],
-        )
+    let pending = staged
+        .and_then(|staged| state.stage_onto(staged, block.height, &[(CURSOR_STORE, &misc)]))
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
     Ok(Plan {
         height: block.height,

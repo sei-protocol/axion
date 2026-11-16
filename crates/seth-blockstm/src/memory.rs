@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use alloy_primitives::{Address, B256, U256};
+use rayon::prelude::*;
 use revm::state::{AccountInfo, Bytecode};
 use seth_engine::{AccountChange, PreState};
 
@@ -99,6 +100,14 @@ impl Versions {
             .ok()?;
         Some(&mut self.0[index].1)
     }
+}
+
+/// The last writes in one shard, by kind.
+#[derive(Default)]
+struct Latest {
+    resets: Vec<(Address, usize)>,
+    infos: Vec<(Address, Option<AccountInfo>)>,
+    slots: Vec<(Address, U256, usize, U256)>,
 }
 
 fn with_credit(info: Option<AccountInfo>, credit: U256) -> Option<AccountInfo> {
@@ -321,37 +330,52 @@ impl<'a> Memory<'a> {
 
     /// The state of every written account after the last transaction.
     pub(crate) fn changes(&self) -> Option<BTreeMap<Address, AccountChange>> {
-        let mut changes = BTreeMap::<Address, AccountChange>::new();
+        let latest = self
+            .shards
+            .par_iter()
+            .map(|shard| {
+                let shard = shard.read().unwrap_or_else(|e| e.into_inner());
+                let mut latest = Latest::default();
+                for (location, versions) in shard.iter() {
+                    let Some(&(writer, ref last)) = versions.0.last() else {
+                        continue;
+                    };
+                    match (location, last) {
+                        (_, Entry::Estimate) => return None,
+                        (Location::Reset(address), _) => latest.resets.push((*address, writer)),
+                        (Location::Slot(address, slot), Entry::Slot(value)) => {
+                            latest.slots.push((*address, *slot, writer, *value));
+                        }
+                        (Location::Account(address), Entry::Account(info)) => {
+                            latest.infos.push((*address, info.clone()));
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(latest)
+            })
+            .collect::<Option<Vec<_>>>()?;
         let mut resets = HashMap::<Address, usize, Fx>::default();
         let mut infos = HashMap::<Address, Option<AccountInfo>, Fx>::default();
         let mut slots = Vec::new();
-        for shard in &self.shards {
-            let shard = shard.read().unwrap_or_else(|e| e.into_inner());
-            for (location, versions) in shard.iter() {
-                let Some(&(writer, ref last)) = versions.0.last() else {
-                    continue;
-                };
-                match (location, last) {
-                    (_, Entry::Estimate) => return None,
-                    (Location::Reset(address), _) => {
-                        resets.insert(*address, writer);
-                        changes.entry(*address).or_default().storage_reset = true;
-                    }
-                    (Location::Slot(address, slot), Entry::Slot(value)) => {
-                        slots.push((*address, *slot, writer, *value));
-                    }
-                    (Location::Account(address), Entry::Account(info)) => {
-                        infos.insert(*address, info.clone());
-                    }
-                    _ => return None,
-                }
-            }
+        for latest in latest {
+            resets.extend(latest.resets);
+            infos.extend(latest.infos);
+            slots.extend(latest.slots);
         }
-        for (address, slot, writer, value) in slots {
-            let change = changes.entry(address).or_default();
-            if resets.get(&address).is_none_or(|reset| writer >= *reset) {
-                change.storage.insert(slot, value);
-            }
+        slots.par_sort_unstable_by_key(|&(address, slot, _, _)| (address, slot));
+        let mut changes = BTreeMap::<Address, AccountChange>::new();
+        for address in resets.keys() {
+            changes.entry(*address).or_default().storage_reset = true;
+        }
+        for slots in slots.chunk_by(|left, right| left.0 == right.0) {
+            let address = slots[0].0;
+            let reset = resets.get(&address);
+            changes.entry(address).or_default().storage = slots
+                .iter()
+                .filter(|(_, _, writer, _)| reset.is_none_or(|reset| writer >= reset))
+                .map(|&(_, slot, _, value)| (slot, value))
+                .collect();
         }
         let paid = self
             .fees
@@ -371,5 +395,16 @@ impl<'a> Memory<'a> {
             };
         }
         Some(changes)
+    }
+}
+
+impl Drop for Memory<'_> {
+    fn drop(&mut self) {
+        std::mem::take(&mut self.shards)
+            .into_par_iter()
+            .for_each(drop);
+        std::mem::take(&mut self.written)
+            .into_par_iter()
+            .for_each(drop);
     }
 }

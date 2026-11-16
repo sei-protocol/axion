@@ -10,6 +10,7 @@
 mod memory;
 mod scheduler;
 
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -337,13 +338,13 @@ impl Block<'_> {
     /// that no longer fits are re-run in order on the final prefix.
     fn finish(mut self) -> Result<EngineOutput, EngineError> {
         let mut runs = std::mem::take(&mut self.runs)
-            .into_iter()
-            .map(|run| run.into_inner().unwrap_or_else(|e| e.into_inner()))
+            .into_par_iter()
+            .map(|run| {
+                let run = run.into_inner().unwrap_or_else(|e| e.into_inner());
+                run.map(|run| run.outcome)
+            })
             .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| EngineError("a transaction never ran".to_owned()))?
-            .into_iter()
-            .map(|run| run.outcome)
-            .collect::<Vec<_>>();
+            .ok_or_else(|| EngineError("a transaction never ran".to_owned()))?;
         let mut remaining = self.env.gas_limit;
         let mut cut = None;
         for (index, outcome) in runs.iter().enumerate() {

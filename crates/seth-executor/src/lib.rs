@@ -525,6 +525,45 @@ impl<'a> View<'a> {
     /// into the rows they change, without applying them. Writes to one store
     /// apply in order.
     pub fn stage(&self, height: u64, stores: &[(&str, &[flat::Write])]) -> Result<Pending, String> {
+        let changes = self.changes(height, stores)?;
+        let code = code_of(&changes);
+        Ok(self.pending(changes, code))
+    }
+
+    /// [`View::stage`] of `stores` added to `staged`, which this view staged.
+    /// `stores` must not change a row `staged` changes.
+    pub fn stage_onto(
+        &self,
+        staged: Pending,
+        height: u64,
+        stores: &[(&str, &[flat::Write])],
+    ) -> Result<Pending, String> {
+        if staged.on != self.revision() {
+            return Err("rows staged on another state".into());
+        }
+        let more = self.changes(height, stores)?;
+        let mut code = staged.code;
+        code.extend(code_of(&more));
+        let mut more = more.into_iter().peekable();
+        let mut changes = Vec::with_capacity(staged.changes.len() + more.len());
+        for change in staged.changes {
+            while let Some(next) = more.next_if(|next| next.0 < change.0) {
+                changes.push(next);
+            }
+            if more.peek().is_some_and(|next| next.0 == change.0) {
+                return Err("a row is staged twice".into());
+            }
+            changes.push(change);
+        }
+        changes.extend(more);
+        Ok(self.pending(changes, code))
+    }
+
+    fn changes(
+        &self,
+        height: u64,
+        stores: &[(&str, &[flat::Write])],
+    ) -> Result<Vec<RowChange>, String> {
         let writes = stores
             .iter()
             .flat_map(|(store, writes)| writes.iter().map(move |write| (*store, write)))
@@ -546,31 +585,28 @@ impl<'a> View<'a> {
                 update.into_change(height, old.as_ref().map(|(_, value)| value.as_slice()))?;
             Ok((key, old, new))
         };
-        let changes = if parallel {
-            updates
-                .into_par_iter()
-                .map(change)
-                .collect::<Result<Vec<_>, _>>()?
+        if parallel {
+            updates.into_par_iter().map(change).collect()
         } else {
-            updates
-                .into_iter()
-                .map(change)
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        let code = changes
-            .iter()
-            .filter_map(|(key, _, new)| new.as_ref().and_then(|(_, value)| code_entry(key, value)))
-            .collect();
-        Ok(Pending {
-            on: self
-                .pending
-                .map_or(self.state.revision, |pending| pending.revision),
+            updates.into_iter().map(change).collect()
+        }
+    }
+
+    fn pending(&self, changes: Vec<RowChange>, code: BTreeMap<[u8; 32], Bytecode>) -> Pending {
+        Pending {
+            on: self.revision(),
             revision: Revision::default(),
             changes,
             code,
             delta: OnceLock::new(),
             index: OnceLock::new(),
-        })
+        }
+    }
+
+    /// The revision this view reads.
+    fn revision(&self) -> Revision {
+        self.pending
+            .map_or(self.state.revision, |pending| pending.revision)
     }
 
     fn account_row(&self, addr: &[u8; 20]) -> Option<flat::AccountRow> {
@@ -609,6 +645,14 @@ impl<'a> View<'a> {
         }
         slots
     }
+}
+
+/// The contracts `changes` deploy, by code hash.
+fn code_of(changes: &[RowChange]) -> BTreeMap<[u8; 32], Bytecode> {
+    changes
+        .iter()
+        .filter_map(|(key, _, new)| new.as_ref().and_then(|(_, value)| code_entry(key, value)))
+        .collect()
 }
 
 /// What an account with no state reads as during execution.
@@ -928,6 +972,7 @@ pub fn plan_decoded(
             .collect()
     };
     let writes = diff_writes(state, absent, &output.changes)?;
+    rayon::spawn(move || drop(output));
     Ok(Planned {
         receipts,
         gas_used: cumulative,
@@ -1157,27 +1202,30 @@ fn account_writes(
             },
         });
     }
-    let mut slots = BTreeSet::new();
-    slots.extend(storage.keys().map(|key| key.to_be_bytes()));
+    let mut slots = storage
+        .keys()
+        .map(|key| key.to_be_bytes::<32>())
+        .collect::<Vec<_>>();
     if change.storage_reset {
         slots.extend(original.storage_slots(&addr));
+        slots.sort_unstable();
+        slots.dedup();
     }
-    for slot in slots {
-        let old = original.storage(&addr, &slot);
+    let slot_write = |slot: &[u8; 32]| {
+        let old = original.storage(&addr, slot);
         let new = storage
-            .get(&U256::from_be_slice(&slot))
+            .get(&U256::from_be_slice(slot))
             .map(|value| value.to_be_bytes::<32>())
             .unwrap_or(if change.storage_reset { [0; 32] } else { old });
-        if old != new {
-            writes.push(flat::Write {
-                key: storage_key(&addr, &slot).to_vec(),
-                value: if new == [0; 32] {
-                    None
-                } else {
-                    Some(new.to_vec())
-                },
-            });
-        }
+        (old != new).then(|| flat::Write {
+            key: storage_key(&addr, slot).to_vec(),
+            value: (new != [0; 32]).then(|| new.to_vec()),
+        })
+    };
+    if slots.len() < PARALLEL_WRITES {
+        writes.extend(slots.iter().filter_map(slot_write));
+    } else {
+        writes.par_extend(slots.par_iter().filter_map(slot_write));
     }
     Ok(())
 }
@@ -1438,6 +1486,38 @@ mod tests {
         state.apply_pending(next).expect("second");
         assert_eq!(state.entries(), applied.entries());
         assert_eq!(state.checksum(), applied.checksum());
+    }
+
+    #[test]
+    fn stages_onto_as_in_one_go() {
+        let addr = [7; 20];
+        let state =
+            FlatState::with_account(1, addr, U256::from(5), 1, vec![0x60], []).expect("state");
+        let evm = (1..=PARALLEL_WRITES as u8 * 2)
+            .map(|seed| flat::Write {
+                key: balance_key(&[seed; 20]).to_vec(),
+                value: Some(vec![seed; 32]),
+            })
+            .collect::<Vec<_>>();
+        let misc = vec![flat::Write {
+            key: b"cursor".to_vec(),
+            value: Some(vec![1; 8]),
+        }];
+        let view = state.view();
+        let whole = view
+            .stage(2, &[("evm", &evm), ("misc", &misc)])
+            .expect("whole");
+        let staged = view.stage(2, &[("evm", &evm)]).expect("evm");
+        let onto = view
+            .stage_onto(staged, 2, &[("misc", &misc)])
+            .expect("onto");
+        assert_eq!(onto.changes(), whole.changes());
+        assert_eq!(onto.delta(), whole.delta());
+        let staged = view.stage(2, &[("evm", &evm)]).expect("evm");
+        assert!(view.stage_onto(staged, 2, &[("evm", &evm[..1])]).is_err());
+        let other = FlatState::default();
+        let staged = other.view().stage(2, &[("evm", &evm)]).expect("other");
+        assert!(view.stage_onto(staged, 2, &[("misc", &misc)]).is_err());
     }
 
     fn block(txs: Vec<Vec<u8>>) -> OrderedBlock {

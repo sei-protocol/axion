@@ -23,11 +23,13 @@ use seth_giga::apphash::Hash;
 use seth_giga::block::{commit, decode, plan, Block, Decoded, ExecuteError, Network, Plan, Tip};
 use seth_giga::governance;
 use seth_p2p::autobahn::AppQc;
-use seth_p2p::follow::{Epochs, Follower, Genesis, RoadBlock, EPOCH_LENGTH};
+use seth_p2p::follow::{Epochs, Follower, Genesis, RoadBlock};
+
+use crate::epochs::Registry;
 use seth_p2p::giga::{client_config, stream_app_qcs};
 use seth_p2p::handshake::handshake;
 use seth_p2p::mux::Mux;
-use seth_p2p::verify::{verify_app_qc, Committee, Epoch, Member};
+use seth_p2p::verify::{verify_app_qc, Committee, Member};
 use seth_rpc::{Head, Rpc};
 use seth_validator::mempool::{Refused, Tx};
 use tokio::net::{TcpListener, TcpStream};
@@ -36,6 +38,7 @@ use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
 
 mod changelog;
+mod epochs;
 mod genesis;
 mod history;
 mod import;
@@ -111,32 +114,10 @@ impl From<Error> for Halt {
     }
 }
 
-/// Without EVM governance the validators never change, so every epoch keeps
-/// the genesis committee and its lanes.
-#[derive(Clone)]
-struct Ungoverned(Genesis);
-
-impl Epochs for Ungoverned {
-    fn epoch(&self, road: u64) -> Option<Epoch> {
-        let Genesis {
-            committee,
-            first_road,
-        } = &self.0;
-        let index = road.checked_sub(*first_road)? / EPOCH_LENGTH;
-        let first_road = first_road + index * EPOCH_LENGTH;
-        Some(Epoch {
-            index,
-            first_road,
-            next_road: first_road.checked_add(EPOCH_LENGTH)?,
-            committee: committee.clone(),
-        })
-    }
-}
-
 struct Chain {
     engine: Box<dyn Engine + Send>,
     network: Network,
-    epochs: Ungoverned,
+    epochs: Registry,
     state: FlatState,
     tip: Tip,
     /// Road `next - 1` as the RPC serves it, if it executed or was recorded.
@@ -303,15 +284,23 @@ impl Chain {
         self.unchecked() >= KEEP / 2 && self.signed.range(self.next..).next().is_none()
     }
 
-    /// Hands the executed head to this committee member, which votes for it
-    /// and learns its senders' nonces. It takes only shared access, so reads
-    /// go on while the member waits for its own lock.
-    fn hand_off(&self) {
-        let (Some(v), Some(head)) = (&self.validator, &self.head) else {
-            return;
+    /// Registers the epochs the executed head reaches, then hands the head
+    /// to this committee member, which votes for it and learns its senders'
+    /// nonces. It takes only shared access, so reads go on while the member
+    /// waits for its own lock.
+    fn hand_off(&self) -> std::result::Result<(), Halt> {
+        let Some(head) = &self.head else {
+            return Ok(());
+        };
+        self.epochs
+            .reach(head.number)
+            .map_err(|e| Halt::Fatal(format!("registering epochs: {e}")))?;
+        let Some(v) = &self.validator else {
+            return Ok(());
         };
         v.app_vote(head.number, self.tip.app_hash);
         v.executed(head.number, |sender| self.state.nonce(sender));
+        Ok(())
     }
 
     /// Checks the queued AppQCs whose roads have executed.
@@ -758,6 +747,10 @@ async fn run() -> std::result::Result<(), String> {
         .map_err(|e| format!("{config}: {e}"))?
         .map(Arc::new);
     let followed = fingerprint(&committee, first_road, &network);
+    let genesis = Genesis {
+        committee,
+        first_road,
+    };
     let mut chain = Chain {
         engine: if sequential {
             Box::new(Sequential)
@@ -765,10 +758,7 @@ async fn run() -> std::result::Result<(), String> {
             Box::new(BlockStm::default())
         },
         network,
-        epochs: Ungoverned(Genesis {
-            committee,
-            first_road,
-        }),
+        epochs: Registry::open(genesis.clone(), None).map_err(|e| e.to_string())?,
         state: FlatState::new(),
         tip: Tip::default(),
         head: None,
@@ -793,29 +783,24 @@ async fn run() -> std::result::Result<(), String> {
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
-        let mut store = backend.open(dir, keep).map_err(|e| at(&e))?;
-        let fresh = !store.has_tip().map_err(|e| at(&e))?;
-        if let (Some(dump), Some(app_hash)) = (&dump, app_hash) {
-            if !fresh {
-                return Err(at(&"holds state already; import into an empty directory"));
-            }
-            // The open store keeps other followers out of `dir` until the
-            // import is in place.
-            let road = import::import(backend, dump, dir, app_hash, gas.max_gas, &followed)
-                .map_err(|e| format!("{}: {e}", dump.display()))?;
-            println!("imported the state of road {road}");
-            drop(store);
-            store = backend.open(dir, keep).map_err(|e| at(&e))?;
-        }
+        let dump = dump.as_deref().zip(app_hash);
+        let (store, fresh) =
+            import::open(backend, dir, keep, dump, gas.max_gas, &followed).map_err(|e| at(&e))?;
         store
             .check_committee(&followed, fresh)
             .map_err(|e| at(&e))?;
+        chain.epochs = Registry::open(genesis, Some(dir)).map_err(|e| at(&e))?;
         if let Some((next, checked, tip, computed, state)) = store.load().map_err(|e| at(&e))? {
-            println!("resuming at road {next}, checked up to road {checked}");
+            println!(
+                "resuming at road {next}, checked up to road {checked}, app hash {}",
+                hex::encode(tip.app_hash)
+            );
             (chain.next, chain.checked, chain.tip) = (next, checked, tip);
             (chain.computed, chain.state, chain.saved) = (computed, state, next - 1);
             chain.head = store.road(next - 1).map_err(|e| at(&e))?;
         }
+        chain.epochs.reach(chain.next - 1).map_err(|e| at(&e))?;
+        chain.epochs.check(chain.next).map_err(|e| at(&e))?;
         let store: Arc<dyn Store> = Arc::from(store);
         chain.recorder = Some(Arc::new(Recorder::spawn(store.clone())));
         chain.store = Some(store);
@@ -1115,7 +1100,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             }
             {
                 let chain = rpc.chain();
-                chain.hand_off();
+                chain.hand_off()?;
                 chain.record_head()?;
             }
             // The save covers the head, so it starts once the head is recorded.
@@ -1147,41 +1132,24 @@ mod tests {
     use seth_state_layout::flat::{self, Write};
     use seth_state_layout::{balance_key, nonce_key, storage_key};
 
-    #[test]
-    fn every_epoch_keeps_the_genesis_committee() {
-        let member = Member {
-            key: [1; 32],
-            joined: 0,
-            weight: 1,
-        };
-        let epochs = Ungoverned(Genesis {
-            committee: Committee::new(vec![member]).unwrap(),
-            first_road: 5,
-        });
-        assert!(epochs.epoch(4).is_none());
-        let e = epochs.epoch(5 + 3 * EPOCH_LENGTH + 7).unwrap();
-        assert_eq!(
-            (e.index, e.first_road, e.next_road),
-            (3, 5 + 3 * EPOCH_LENGTH, 5 + 4 * EPOCH_LENGTH)
-        );
-        assert_eq!(e.committee.members()[0].key, [1; 32]);
-        assert!(epochs.epoch(u64::MAX).is_none());
-    }
-
     /// A chain at road 9 that executed roads 6 to 8 and checked up to road 6.
     fn chain() -> Chain {
         Chain {
             engine: Box::new(Sequential),
             network: Network::giga_testnet_0(1),
-            epochs: Ungoverned(Genesis {
-                committee: Committee::new(vec![Member {
-                    key: [1; 32],
-                    joined: 0,
-                    weight: 1,
-                }])
-                .unwrap(),
-                first_road: 1,
-            }),
+            epochs: Registry::open(
+                Genesis {
+                    committee: Committee::new(vec![Member {
+                        key: [1; 32],
+                        joined: 0,
+                        weight: 1,
+                    }])
+                    .unwrap(),
+                    first_road: 1,
+                },
+                None,
+            )
+            .unwrap(),
             state: FlatState::new(),
             tip: Tip {
                 app_hash: [5; 32],

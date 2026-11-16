@@ -52,8 +52,9 @@ fn chunk_name(index: u64) -> String {
 }
 
 /// Opens the `backend` store in `data`, first restoring into it the snapshot
-/// `source` reads if `data` is empty, as [`open_with`] does. The snapshot's
-/// proof is verified against `epochs` before any row is read.
+/// `source` reads if `data` is empty, as [`open_with`] does. A store that
+/// holds a restored or imported state resumes without reading `source`. The
+/// snapshot's proof is verified against `epochs` before any row is read.
 pub fn open(
     backend: Backend,
     data: &Path,
@@ -63,20 +64,25 @@ pub fn open(
     gas_limit: u64,
     committee: &[u8],
 ) -> Result<(Box<dyn Store>, bool)> {
-    let mut decoder = zstd::stream::read::Decoder::new(source)?;
-    decoder.window_log_max(WINDOW_LOG)?;
-    let mut archive = tar::Archive::new(decoder);
-    let mut entries = archive.entries()?;
-    let manifest: Manifest = serde_json::from_slice(&read(&mut entries, MANIFEST, MAX_MANIFEST)?)
-        .map_err(|e| format!("{MANIFEST}: {e}"))?;
-    if manifest.format_version != FORMAT {
-        return Err(format!("format version {}, not {FORMAT}", manifest.format_version).into());
-    }
-    let road = manifest.checkpoint_height;
-    let name = proof_name(road);
-    let proof = read(&mut entries, &name, MAX_PROOF)?;
-    let app_hash = verify_proof(&proof, road, epochs).map_err(|e| format!("{name}: {e}"))?;
+    let mut source = Some(source);
     let mut build = |store: &dyn State| {
+        let source = source.take().ok_or("the snapshot was read already")?;
+        let mut decoder = zstd::stream::read::Decoder::new(source)?;
+        decoder.window_log_max(WINDOW_LOG)?;
+        let mut archive = tar::Archive::new(decoder);
+        // Raw, so that no GNU or PAX extension entry is read into memory.
+        let mut entries = archive.entries()?.raw(true);
+        let manifest: Manifest =
+            serde_json::from_slice(&read(&mut entries, MANIFEST, MAX_MANIFEST)?)
+                .map_err(|e| format!("{MANIFEST}: {e}"))?;
+        if manifest.format_version != FORMAT {
+            return Err(format!("format version {}, not {FORMAT}", manifest.format_version).into());
+        }
+        let road = manifest.checkpoint_height;
+        let name = proof_name(road);
+        let proof = read(&mut entries, &name, MAX_PROOF)?;
+        let (app_hash, road_hash) =
+            verify_proof(&proof, road, epochs).map_err(|e| format!("{name}: {e}"))?;
         let mut rows = Rows {
             entries: &mut entries,
             chunk: None,
@@ -97,14 +103,15 @@ pub fn open(
         {
             return Err("the rows do not match the manifest".into());
         }
-        checker.start(store, app_hash, gas_limit)?;
+        checker.start(store, app_hash, gas_limit, Some(road_hash))?;
         Ok(road)
     };
-    open_with(backend, data, keep, Some((app_hash, &mut build)), committee)
+    open_with(backend, data, keep, Some((None, &mut build)), committee)
 }
 
-/// The app hash the AppQC of a state sync proof file signs after `road`.
-fn verify_proof(file: &[u8], road: u64, epochs: &impl Epochs) -> Result<Hash> {
+/// The app hash the AppQC of a state sync proof file signs after `road`,
+/// and the hash of `road`.
+fn verify_proof(file: &[u8], road: u64, epochs: &impl Epochs) -> Result<(Hash, Hash)> {
     let body = file
         .strip_prefix(PROOF_MAGIC)
         .and_then(|rest| rest.strip_prefix(&[PROOF_VERSION]))
@@ -118,7 +125,7 @@ fn verify_proof(file: &[u8], road: u64, epochs: &impl Epochs) -> Result<Hash> {
     if verified.index() != road {
         return Err(format!("proof of road {}", verified.index()).into());
     }
-    Ok(app_hash)
+    Ok((app_hash, verified.hash))
 }
 
 /// Reads the next entry, which must be the regular file `name` of at most
@@ -204,6 +211,9 @@ fn field(r: &mut impl BufRead, max: u64) -> Result<Vec<u8>> {
     for shift in (0..64).step_by(7) {
         let mut byte = [0];
         r.read_exact(&mut byte).map_err(|_| "truncated row")?;
+        if shift == 63 && byte[0] > 1 {
+            break;
+        }
         len |= u64::from(byte[0] & 0x7f) << shift;
         if byte[0] & 0x80 == 0 {
             if len > max {
@@ -250,6 +260,12 @@ pub(crate) mod tests {
         }
     }
 
+    /// The hash of road 150, which [`golden`] proves.
+    pub(crate) fn golden_road_hash() -> Hash {
+        let (epochs, proof, _) = golden();
+        verify_state_sync_proof(&proof, &epochs.0).unwrap().0.hash
+    }
+
     /// The state sync proof of road 150 from certificates sei-tendermint
     /// signed, the epoch they verify against and the app hash they sign.
     pub(crate) fn golden() -> (Fixed, StateSyncProof, Hash) {
@@ -294,6 +310,8 @@ pub(crate) mod tests {
         extra: Option<Vec<u8>>,
         /// Whether a file other than a chunk follows the chunks.
         trailing: bool,
+        /// Whether a GNU long name entry names the manifest.
+        long_name: bool,
     }
 
     impl Archive {
@@ -315,6 +333,7 @@ pub(crate) mod tests {
                 rows_per_chunk: 2,
                 extra: None,
                 trailing: false,
+                long_name: false,
             };
             archive.sum();
             archive
@@ -357,6 +376,15 @@ pub(crate) mod tests {
                 files.push(("flatkv/extra".to_owned(), vec![0]));
             }
             let mut tar = tar::Builder::new(Vec::new());
+            if self.long_name {
+                let name = format!("{MANIFEST}\0");
+                let mut header = tar::Header::new_gnu();
+                header.set_size(name.len() as u64);
+                header.set_entry_type(tar::EntryType::GNULongName);
+                header.set_path("././@LongLink").unwrap();
+                header.set_cksum();
+                tar.append(&header, name.as_bytes()).unwrap();
+            }
             for (name, data) in files {
                 let mut header = tar::Header::new_ustar();
                 header.set_size(data.len() as u64);
@@ -391,7 +419,7 @@ pub(crate) mod tests {
             write(&storage_key(&a, &[1; 32]), &[2; 32]),
         ];
         state.apply(ROAD - 1, &writes).unwrap();
-        let cursor = cursor_value(ROAD, &[3; 32], &[4; 32], GAS);
+        let cursor = cursor_value(ROAD, &[3; 32], &golden_road_hash(), GAS);
         state
             .apply_store(CURSOR_STORE, ROAD, &[write(CURSOR_KEY, &cursor)])
             .unwrap();
@@ -435,7 +463,9 @@ pub(crate) mod tests {
             archive.rows_per_chunk = rows_per_chunk;
             let archive = archive.pack();
             for fresh in [true, false] {
-                let (store, was) = restore(backend, &dir, &archive).unwrap();
+                // A restart resumes without reading the snapshot again.
+                let source: &[u8] = if fresh { &archive } else { &[] };
+                let (store, was) = restore(backend, &dir, source).unwrap();
                 assert_eq!(was, fresh);
                 store.check_committee(COMMITTEE, false).unwrap();
                 let (next, checked, tip, computed, state) = store.load().unwrap().unwrap();
@@ -443,7 +473,7 @@ pub(crate) mod tests {
                 assert!(computed.is_empty());
                 assert_eq!(
                     (tip.app_hash, tip.legacy_hash, tip.block_hash),
-                    (app_hash, [3; 32], [4; 32])
+                    (app_hash, [3; 32], golden_road_hash())
                 );
                 assert_eq!(state.checksum(), want.checksum());
                 for (key, row) in want.entries() {
@@ -455,9 +485,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn rejects_lengths_that_overflow_64_bits() {
+        let mut row = vec![0x81];
+        row.extend([0x80; 8]);
+        row.extend([0x02, b'k']);
+        assert!(field(&mut &row[..], MAX_KEY).is_err());
+    }
+
+    #[test]
     fn rejects_snapshots_that_do_not_verify() {
         type Tamper = fn(&mut Archive);
-        let cases: [(&str, Tamper); 16] = [
+        let cases: [(&str, Tamper); 18] = [
+            ("long name", |a| a.long_name = true),
+            ("block hash", |a| {
+                let (_, cursor) = flat::physical_key(CURSOR_STORE, CURSOR_KEY);
+                let row = a.rows.iter_mut().find(|(key, _)| *key == cursor).unwrap();
+                row.1[9 + 40] ^= 1;
+                a.sum();
+            }),
             ("format", |a| a.manifest["format_version"] = json!(3)),
             ("unknown field", |a| a.manifest["extra"] = json!(1)),
             ("row count", |a| a.manifest["row_count"] = json!(4)),

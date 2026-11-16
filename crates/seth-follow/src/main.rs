@@ -1600,7 +1600,10 @@ mod tests {
         let block = |height| Block {
             height,
             timestamp: 1_700_000_000 + height,
-            hash: [height as u8; 32],
+            hash: match height {
+                150 => snapshot::tests::golden_road_hash(),
+                _ => [height as u8; 32],
+            },
             txs: Vec::new(),
         };
         let run = |c: &mut Chain, road| {

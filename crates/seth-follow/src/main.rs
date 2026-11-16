@@ -67,7 +67,8 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer h
                      [--store redb|changelog] [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
-                     --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS]]";
+                     --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS] \
+                     [--tick-ms MS] [--mempool-txs N]]";
 /// Roads of history kept without `--history`.
 const HISTORY: u64 = 100_000;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -87,6 +88,17 @@ const DECODED_AHEAD: usize = 4;
 /// Why the follower refuses transactions sent to it without `--forward`.
 const REFUSAL: &str =
     "this node takes no transactions; start it with --forward or --validator-key to take them";
+
+/// A flag's value, which must be a number above 0.
+fn positive<T: std::str::FromStr + PartialOrd + Default>(
+    value: &str,
+) -> std::result::Result<T, &'static str> {
+    value
+        .parse()
+        .ok()
+        .filter(|n| *n > T::default())
+        .ok_or(USAGE)
+}
 
 fn invalid(e: impl ToString) -> Error {
     Error::new(ErrorKind::InvalidData, e.to_string())
@@ -815,6 +827,7 @@ async fn run() -> std::result::Result<(), String> {
     let (mut v_key, mut v_listen, mut v_addr, mut evm_rpc, mut genesis) =
         (None, None, None, None, None);
     let mut view_timeout = Duration::from_millis(1500);
+    let (mut tick, mut mempool) = (validator::TICK, validator::MEMPOOL);
     let mut node_key = None;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(USAGE);
@@ -858,6 +871,8 @@ async fn run() -> std::result::Result<(), String> {
             "--view-timeout-ms" => {
                 view_timeout = Duration::from_millis(value()?.parse().map_err(|_| USAGE)?)
             }
+            "--tick-ms" => tick = Duration::from_millis(positive(&value()?)?),
+            "--mempool-txs" => mempool = positive(&value()?)?,
             _ => return Err(USAGE.into()),
         }
     }
@@ -873,6 +888,8 @@ async fn run() -> std::result::Result<(), String> {
                 genesis: genesis.clone(),
                 gas,
                 view_timeout,
+                tick,
+                mempool,
             })
         }
         (None, None, None, None) => None,
@@ -1620,6 +1637,15 @@ mod tests {
         restored.settle().unwrap();
         assert_eq!(restored.checked, 152);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn takes_only_positive_numbers() {
+        assert_eq!(positive::<u64>("50"), Ok(50));
+        assert_eq!(positive::<usize>("10000"), Ok(10_000));
+        for bad in ["0", "-1", "", "5ms", "18446744073709551616"] {
+            assert_eq!(positive::<u64>(bad), Err(USAGE), "{bad}");
+        }
     }
 
     #[test]

@@ -410,7 +410,7 @@ impl FlatState {
             ..
         } = pending;
         let based = self.base.is_some();
-        // Freeing a big block's index takes about as long as applying it.
+        // A big block's index takes a while to free, so free it alongside.
         rayon::join(|| drop(index), || self.rows.apply(changes, based));
         for (hash, code) in code {
             self.code_by_hash.entry(hash).or_insert(code);

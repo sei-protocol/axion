@@ -17,12 +17,13 @@ use seth_validator::mempool::Limits;
 use seth_validator::node::{Config, Node};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::genesis::GasLimits;
 use crate::{invalid, Peer, DIAL_TIMEOUT, RECONNECT};
 
 /// The most transactions this member's mempool holds.
-const MEMPOOL: usize = 10_000;
+pub const MEMPOOL: usize = 10_000;
 /// How often the member tries to produce a lane block and to propose.
-const TICK: Duration = Duration::from_millis(50);
+pub const TICK: Duration = Duration::from_millis(50);
 
 /// What `--validator-*` options configure.
 pub struct Options {
@@ -33,7 +34,10 @@ pub struct Options {
     pub addr: String,
     pub evm_rpc: String,
     pub genesis: PathBuf,
+    pub gas: GasLimits,
     pub view_timeout: Duration,
+    pub tick: Duration,
+    pub mempool: usize,
 }
 
 /// Opens the member in `dir`, deciding from road `start` on unless it has
@@ -57,6 +61,9 @@ pub async fn start(
     }
     let genesis =
         genesis_time(&opts.genesis).map_err(|e| format!("{}: {e}", opts.genesis.display()))?;
+    if opts.gas.max_gas_wanted == 0 {
+        eprintln!("genesis max_gas_wanted is 0, so this member's lane takes no transactions");
+    }
     let node = Node::open(Config {
         seed: key,
         dir: dir.to_owned(),
@@ -64,13 +71,9 @@ pub async fn start(
         start,
         genesis,
         view_timeout: opts.view_timeout,
-        limits: Limits {
-            txs: seth_p2p::verify::MAX_TXS,
-            gas_wanted: u64::MAX,
-            gas_estimated: u64::MAX,
-        },
-        mempool: MEMPOOL,
-        tick: TICK,
+        limits: limits(opts.gas),
+        mempool: opts.mempool,
+        tick: opts.tick,
     })
     .map_err(|e| format!("{}: {e}", dir.display()))?;
     let listener = TcpListener::bind(&opts.listen)
@@ -186,6 +189,16 @@ impl Me {
     }
 }
 
+/// What this member's lane blocks may hold: a transaction declares its gas
+/// limit as both the gas it wants and the gas it is estimated to use.
+fn limits(gas: GasLimits) -> Limits {
+    Limits {
+        txs: seth_p2p::verify::MAX_TXS,
+        gas_wanted: gas.max_gas_wanted,
+        gas_estimated: gas.max_gas,
+    }
+}
+
 /// The `genesis_time` of a CometBFT genesis file, an RFC 3339 UTC time.
 fn genesis_time(path: &Path) -> Result<Timestamp> {
     let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?).map_err(invalid)?;
@@ -225,7 +238,34 @@ fn parse_time(s: &str) -> Option<Timestamp> {
 
 #[cfg(test)]
 mod tests {
-    use super::{advertised, ed25519, node_id, parse_time};
+    use std::time::SystemTime;
+
+    use seth_validator::mempool::{Mempool, Refused, Tx};
+
+    use super::{advertised, ed25519, limits, node_id, parse_time, GasLimits};
+
+    #[test]
+    fn lane_blocks_keep_to_the_genesis_gas_limits() {
+        let gas = GasLimits {
+            max_gas: 100_000_000,
+            max_gas_wanted: 50_000_000,
+        };
+        let mut pool = Mempool::new(limits(gas), 10);
+        let tx = |nonce, gas| Tx {
+            raw: vec![0],
+            sender: [1; 20],
+            nonce,
+            gas_wanted: gas,
+            gas_estimated: gas,
+        };
+        assert_eq!(pool.insert(tx(0, 50_000_001), 0), Err(Refused::TooLarge));
+        for nonce in 0..3 {
+            assert!(pool.insert(tx(nonce, 20_000_000), 0).is_ok());
+        }
+        let block = pool.seal(SystemTime::UNIX_EPOCH);
+        assert_eq!(block.total_gas_wanted, Some(40_000_000));
+        assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs.len(), 1);
+    }
 
     #[test]
     fn advertises_the_node_id() {

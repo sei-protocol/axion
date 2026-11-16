@@ -1,9 +1,9 @@
 //! Executes one giga-testnet-0 block the way sei-chain's EVM-only app does,
 //! and computes the app hash its validators vote on.
 
-use alloy_primitives::{hex, keccak256, U256};
+use alloy_primitives::{hex, keccak256, Address, B256, U256};
 use rayon::ThreadPool;
-use seth_engine::Engine;
+use seth_engine::{Engine, Env};
 use seth_engine::{Natives, NoNatives};
 use seth_executor::{
     decode_block, plan_decoded, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
@@ -62,6 +62,27 @@ impl Network {
             governance: None,
         }
     }
+}
+
+/// The upgrade plan `network` halts block `height` for over `state` because
+/// this binary has no handler for it, if any.
+pub fn needed_upgrade(
+    state: &FlatState,
+    network: &Network,
+    height: u64,
+) -> Option<seth_gov::upgrade::Plan> {
+    let env = Env {
+        chain_id: network.evm.chain_id,
+        spec: network.evm.spec,
+        number: height,
+        timestamp: 0,
+        gas_limit: network.gas_limit,
+        coinbase: Address::ZERO,
+        base_fee: 0,
+        prevrandao: B256::ZERO,
+        parent_hash: B256::ZERO,
+    };
+    crate::governance::needed_upgrade(network.governance.as_deref()?, state, &env)
 }
 
 /// The hashes a block builds on.
@@ -623,28 +644,40 @@ mod tests {
         }
     }
 
-    /// A proposal submitted, voted on and passed through the governance
-    /// contracts ends with the same state under both engines.
-    #[test]
-    fn governed_blocks_match_across_engines() {
-        use seth_gov::abi::{encode, selector, Token};
-        let call = |signature: &str, args: &[Token<'_>]| {
-            let mut input = selector(signature).to_vec();
-            input.extend(encode(args));
-            hex::encode(input)
-        };
-        let gov = TxKind::Call(seth_gov::gov::ADDRESS);
+    fn gov_call(signature: &str, args: &[seth_gov::abi::Token<'_>]) -> String {
+        let mut input = seth_gov::abi::selector(signature).to_vec();
+        input.extend(seth_gov::abi::encode(args));
+        hex::encode(input)
+    }
+
+    /// A network whose one voter signs [`legacy`]'s transactions, with
+    /// handlers for `upgrades` beside the release names.
+    fn governed(upgrades: &[&'static str]) -> Network {
         let autobahn = r#"{"validators":[{"evm_voter":"0x1a642f0E3c3aF545E7AcBD38b07251B3990914F1"}],
             "evm_governance":{"params":{"voting_period":"48h","expedited_voting_period":"24h",
             "min_deposit":10000000000000000000,"max_deposit_period":"48h",
             "min_expedited_deposit":20000000000000000000,"quorum":334000000000000000,
             "threshold":500000000000000000,"veto_threshold":334000000000000000,
             "expedited_quorum":667000000000000000,"expedited_threshold":667000000000000000}}}"#;
-        let governance = crate::governance::from_autobahn(autobahn.as_bytes(), vec![], false)
+        let mut governance = crate::governance::from_autobahn(autobahn.as_bytes(), vec![], false)
             .expect("config")
             .expect("governed");
+        for name in upgrades {
+            governance.upgrades.handlers.insert(name, None);
+        }
         let mut network = Network::giga_testnet_0(GAS_LIMIT);
         network.governance = Some(Arc::new(governance));
+        network
+    }
+
+    /// A proposal submitted, voted on and passed through the governance
+    /// contracts ends with the same state under both engines.
+    #[test]
+    fn governed_blocks_match_across_engines() {
+        use seth_gov::abi::Token;
+        let call = gov_call;
+        let gov = TxKind::Call(seth_gov::gov::ADDRESS);
+        let network = governed(&[]);
         let submit = call(
             "submitTextProposal(string,string,bool)",
             &[
@@ -695,5 +728,76 @@ mod tests {
         assert_eq!(sequential, run(&BlockStm::default(), &network));
         let ungoverned = Network::giga_testnet_0(GAS_LIMIT);
         assert_ne!(sequential[0].0, run(&Sequential, &ungoverned)[0].0);
+    }
+
+    /// A passed upgrade with no handler halts its block, and the block
+    /// executes once a handler is added.
+    #[test]
+    fn needs_the_upgrade_it_has_no_handler_for() {
+        use seth_gov::abi::Token;
+        let gov = TxKind::Call(seth_gov::gov::ADDRESS);
+        let info = r#"{"binaries":{"linux/amd64":"https://example.com/seth?a=1&b=2"}}"#;
+        let submit = gov_call(
+            "submitSoftwareUpgradeProposal(string,string,bool,(string,uint64,string))",
+            &[
+                Token::String("t"),
+                Token::String("d"),
+                Token::Uint(U256::ZERO),
+                Token::Tuple(vec![
+                    Token::String("v9.9"),
+                    Token::Uint(U256::from(5)),
+                    Token::String(info),
+                ]),
+            ],
+        );
+        let vote = gov_call(
+            "vote(uint64,int32)",
+            &[Token::Uint(U256::from(1)), Token::Uint(U256::from(1))],
+        );
+        let deposit = 10_000_000_000_000_000_000u64;
+        let start = 1_700_000_000;
+        let passed = start + 1 + 48 * 3_600;
+        let block = |height: u64, timestamp, txs| Block {
+            height,
+            timestamp,
+            hash: [height as u8; 32],
+            txs,
+        };
+        let network = governed(&[]);
+        let (mut state, mut tip) = (FlatState::new(), Tip::default());
+        for block in [
+            block(1, start, vec![legacy_transfer(0)]),
+            block(
+                2,
+                start + 1,
+                vec![
+                    legacy(1, gov, 1_000_000, deposit, &submit),
+                    legacy(2, gov, 1_000_000, 0, &vote),
+                ],
+            ),
+            block(3, passed, vec![]),
+            block(4, passed + 1, vec![]),
+        ] {
+            assert_eq!(needed_upgrade(&state, &network, block.height), None);
+            tip = execute(&Sequential, &mut state, &network, &tip, block)
+                .expect("executes")
+                .tip;
+        }
+        let halted = block(5, passed + 2, vec![]);
+        assert!(matches!(
+            execute(&Sequential, &mut state, &network, &tip, halted.clone()),
+            Err(ExecuteError::Invalid(_))
+        ));
+        let needed = needed_upgrade(&state, &network, 5).expect("needed");
+        assert_eq!((needed.name.as_str(), needed.height), ("v9.9", 5));
+        assert_eq!(needed.info, info.as_bytes());
+        assert_eq!(
+            needed_upgrade(&state, &Network::giga_testnet_0(GAS_LIMIT), 5),
+            None
+        );
+
+        let upgraded = governed(&["v9.9"]);
+        assert_eq!(needed_upgrade(&state, &upgraded, 5), None);
+        execute(&Sequential, &mut state, &upgraded, &tip, halted).expect("upgraded");
     }
 }

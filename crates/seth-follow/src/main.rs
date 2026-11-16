@@ -22,10 +22,11 @@ use seth_engine::{Engine, Natives, NoNatives, Sequential};
 use seth_executor::{AccountInfo, ChainSpec, FlatState, Layer, Receipt, Rows};
 use seth_giga::apphash::Hash;
 use seth_giga::block::{
-    apply, decode, plan, seal, seal_and_plan, Block, Decoded, ExecuteError, Network, Plan, Seal,
-    Tip,
+    apply, decode, needed_upgrade, plan, seal, seal_and_plan, Block, Decoded, ExecuteError,
+    Network, Plan, Seal, Tip,
 };
 use seth_giga::governance;
+use seth_gov::upgrade;
 use seth_p2p::autobahn::AppQc;
 use seth_p2p::follow::{Epochs, Follower, Genesis, RoadBlock};
 
@@ -65,7 +66,8 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer h
                      [--store redb|changelog] [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
-                     --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS]]";
+                     --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS] \
+                     [--tick-ms MS] [--mempool-txs N]]";
 /// Roads of history kept without `--history`.
 const HISTORY: u64 = 100_000;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -85,6 +87,17 @@ const DECODED_AHEAD: usize = 4;
 /// Why the follower refuses transactions sent to it without `--forward`.
 const REFUSAL: &str =
     "this node takes no transactions; start it with --forward or --validator-key to take them";
+
+/// A flag's value, which must be a number above 0.
+fn positive<T: std::str::FromStr + PartialOrd + Default>(
+    value: &str,
+) -> std::result::Result<T, &'static str> {
+    value
+        .parse()
+        .ok()
+        .filter(|n| *n > T::default())
+        .ok_or(USAGE)
+}
 
 fn invalid(e: impl ToString) -> Error {
     Error::new(ErrorKind::InvalidData, e.to_string())
@@ -110,6 +123,11 @@ struct Computed {
 enum Halt {
     Fatal(String),
     Peer(Error),
+    /// Road `block` needs an upgrade this binary has no handler for.
+    Upgrade {
+        plan: upgrade::Plan,
+        block: u64,
+    },
 }
 
 impl From<Error> for Halt {
@@ -235,6 +253,9 @@ impl Chain {
                 // A halt such as an upgrade's is resumed by a restart from
                 // here, on a binary that has its handler.
                 self.save()?;
+                if let Some(plan) = needed_upgrade(&self.state, &self.network, index) {
+                    return Err(Halt::Upgrade { plan, block: index });
+                }
                 return Err(Halt::Fatal(format!("road {index} does not execute: {e:?}")));
             }
             Err(ExecuteError::Apply(e)) => {
@@ -483,6 +504,20 @@ struct Saving {
     done: thread::JoinHandle<storage::Result<Arc<dyn Rows>>>,
 }
 
+/// Writes the upgrade-info.json of a halt at road `block` for `plan` into
+/// `data`, if set, and returns the line sei-chain prints for the halt.
+fn halt_for_upgrade(data: Option<&Path>, plan: &upgrade::Plan, block: u64) -> String {
+    let needed = upgrade::Halt::Needed {
+        plan: plan.clone(),
+        block,
+    }
+    .to_string();
+    match data.map(|dir| governance::write_upgrade_info(dir, plan, block)) {
+        Some(Err(e)) => format!("{needed}\nwriting {}: {e}", governance::UPGRADE_INFO_FILE),
+        _ => needed,
+    }
+}
+
 /// The block a road orders, its lanes' transactions in order.
 fn road_block(road: RoadBlock) -> Result<Block> {
     let index = road.road.index();
@@ -669,12 +704,6 @@ impl seth_rpc::Chain for Chain {
         // Giga roads execute at a zero base fee.
         let tx = seth_executor::admit(&raw, &self.network.evm, 0).map_err(|e| format!("{e:?}"))?;
         let gas = tx.gas_limit();
-        if gas > self.network.gas_limit {
-            return Err(format!(
-                "gas limit {gas} above the block's {}",
-                self.network.gas_limit
-            ));
-        }
         let pending = Tx {
             raw,
             sender: tx.sender,
@@ -685,6 +714,7 @@ impl seth_rpc::Chain for Chain {
         match node.submit(pending, self.state.nonce(&tx.sender)) {
             Ok(()) => Ok(tx.hash),
             Err(Refused::Full) => Err("the lane's mempool cannot take it".into()),
+            Err(Refused::TooLarge) => Err("no lane block can hold it".into()),
             Err(Refused::Nonce { want }) => {
                 Err(format!("bad nonce: got {}, want {want}", tx.nonce()))
             }
@@ -781,6 +811,7 @@ async fn run() -> std::result::Result<(), String> {
     let (mut v_key, mut v_listen, mut v_addr, mut evm_rpc, mut genesis) =
         (None, None, None, None, None);
     let mut view_timeout = Duration::from_millis(1500);
+    let (mut tick, mut mempool) = (validator::TICK, validator::MEMPOOL);
     let mut node_key = None;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(USAGE);
@@ -823,10 +854,13 @@ async fn run() -> std::result::Result<(), String> {
             "--view-timeout-ms" => {
                 view_timeout = Duration::from_millis(value()?.parse().map_err(|_| USAGE)?)
             }
+            "--tick-ms" => tick = Duration::from_millis(positive(&value()?)?),
+            "--mempool-txs" => mempool = positive(&value()?)?,
             _ => return Err(USAGE.into()),
         }
     }
     let genesis = genesis.ok_or(USAGE)?;
+    let gas = GasLimits::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
     let validator = match (v_key, v_listen, v_addr, evm_rpc) {
         (Some(key), Some(listen), Some(addr), Some(evm_rpc)) if data.is_some() => {
             Some(validator::Options {
@@ -835,7 +869,10 @@ async fn run() -> std::result::Result<(), String> {
                 addr,
                 evm_rpc,
                 genesis: genesis.clone(),
+                gas,
                 view_timeout,
+                tick,
+                mempool,
             })
         }
         (None, None, None, None) => None,
@@ -851,7 +888,6 @@ async fn run() -> std::result::Result<(), String> {
             return Err(format!("{address} is not a validator in {config}"));
         }
     }
-    let gas = GasLimits::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
     let mut network = Network::giga_testnet_0(gas.max_gas);
     if let Some(id) = chain_id {
         network.evm.chain_id = id;
@@ -963,6 +999,9 @@ async fn run() -> std::result::Result<(), String> {
         for peer in peers.iter().cycle() {
             match follow(&rpc, peer, &peers, &seed).await {
                 Halt::Fatal(why) => return Err(why),
+                Halt::Upgrade { plan, block } => {
+                    return Err(halt_for_upgrade(data.as_deref(), &plan, block))
+                }
                 Halt::Peer(e) => {
                     METRICS.peer_switches.fetch_add(1, Relaxed);
                     eprintln!("{}: {e}; trying the next validator", peer.address)
@@ -1512,6 +1551,36 @@ mod tests {
         let mut c = chain();
         c.computed.remove(&7);
         assert!(fatal(c.receive(7, [7; 32])), "hashes no longer kept");
+    }
+
+    #[test]
+    fn takes_only_positive_numbers() {
+        assert_eq!(positive::<u64>("50"), Ok(50));
+        assert_eq!(positive::<usize>("10000"), Ok(10_000));
+        for bad in ["0", "-1", "", "5ms", "18446744073709551616"] {
+            assert_eq!(positive::<u64>(bad), Err(USAGE), "{bad}");
+        }
+    }
+
+    #[test]
+    fn halts_for_an_upgrade_as_sei_chain() {
+        let dir = std::env::temp_dir().join(format!("seth-follow-upgrade-{}", std::process::id()));
+        let plan = upgrade::Plan {
+            name: "v9.9".into(),
+            height: 5,
+            info: b"binaries".to_vec(),
+        };
+        let needed = "UPGRADE \"v9.9\" NEEDED at height: 5: binaries";
+        assert_eq!(halt_for_upgrade(None, &plan, 5), needed);
+        assert_eq!(halt_for_upgrade(Some(&dir), &plan, 5), needed);
+        assert_eq!(
+            fs::read_to_string(dir.join(governance::UPGRADE_INFO_FILE)).unwrap(),
+            r#"{"name":"v9.9","height":5,"info":"binaries"}"#
+        );
+        fs::write(dir.join("blocked"), "").unwrap();
+        let blocked = halt_for_upgrade(Some(&dir.join("blocked")), &plan, 5);
+        assert!(blocked.starts_with(&format!("{needed}\nwriting upgrade-info.json: ")));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -570,12 +570,6 @@ impl seth_rpc::Chain for Chain {
         // Giga roads execute at a zero base fee.
         let tx = seth_executor::admit(&raw, &self.network.evm, 0).map_err(|e| format!("{e:?}"))?;
         let gas = tx.gas_limit();
-        if gas > self.network.gas_limit {
-            return Err(format!(
-                "gas limit {gas} above the block's {}",
-                self.network.gas_limit
-            ));
-        }
         let pending = Tx {
             raw,
             sender: tx.sender,
@@ -586,6 +580,7 @@ impl seth_rpc::Chain for Chain {
         match node.submit(pending, self.state.nonce(&tx.sender)) {
             Ok(()) => Ok(tx.hash),
             Err(Refused::Full) => Err("the lane's mempool cannot take it".into()),
+            Err(Refused::TooLarge) => Err("no lane block can hold it".into()),
             Err(Refused::Nonce { want }) => {
                 Err(format!("bad nonce: got {}, want {want}", tx.nonce()))
             }
@@ -728,6 +723,7 @@ async fn run() -> std::result::Result<(), String> {
         }
     }
     let genesis = genesis.ok_or(USAGE)?;
+    let gas = GasLimits::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
     let validator = match (v_key, v_listen, v_addr, evm_rpc) {
         (Some(key), Some(listen), Some(addr), Some(evm_rpc)) if data.is_some() => {
             Some(validator::Options {
@@ -736,6 +732,7 @@ async fn run() -> std::result::Result<(), String> {
                 addr,
                 evm_rpc,
                 genesis: genesis.clone(),
+                gas,
                 view_timeout,
             })
         }
@@ -752,7 +749,6 @@ async fn run() -> std::result::Result<(), String> {
             return Err(format!("{address} is not a validator in {config}"));
         }
     }
-    let gas = GasLimits::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
     let mut network = Network::giga_testnet_0(gas.max_gas);
     if let Some(id) = chain_id {
         network.evm.chain_id = id;

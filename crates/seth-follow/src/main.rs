@@ -981,6 +981,9 @@ async fn run() -> std::result::Result<(), String> {
         chain.recorder = Some(Arc::new(Recorder::spawn(store.clone())));
         chain.store = Some(store);
     }
+    if chain.next == first_road && chain.state.entries().is_empty() {
+        check_alloc_start(chain.network.alloc.as_deref(), chain.next)?;
+    }
     let seed = match &node_key {
         Some(path) => seth_validator::key::load_node(path),
         None => seed(data.as_deref()),
@@ -1049,6 +1052,19 @@ async fn run() -> std::result::Result<(), String> {
     let recorded = recorder.map_or(Ok(()), |r| r.flush());
     saved.map_err(|h| format!("{h:?}"))?;
     recorded.map_err(|e| format!("recording roads: {e}"))
+}
+
+/// Refuses to execute from an empty state at road `next` when `alloc` funds
+/// an earlier road, which would then never be credited.
+fn check_alloc_start(alloc: Option<&Alloc>, next: u64) -> std::result::Result<(), String> {
+    match alloc {
+        Some(alloc) if next > alloc.height => Err(format!(
+            "evm_alloc funds road {}, but execution starts from an empty state at road {next}; \
+             start at --first-road {} or --import a state",
+            alloc.height, alloc.height
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The genesis committee, first road, EVM chain ID, gas limit and any alloc
@@ -1336,6 +1352,18 @@ mod tests {
     use crate::store::RedbStore;
     use seth_state_layout::flat::{self, Write};
     use seth_state_layout::{balance_key, nonce_key, storage_key};
+
+    #[test]
+    fn refuses_an_empty_start_past_the_alloc() {
+        let alloc = Alloc {
+            height: 3,
+            balances: vec![(Address::ZERO, alloy_primitives::U256::from(1))],
+        };
+        assert!(check_alloc_start(None, 9).is_ok());
+        assert!(check_alloc_start(Some(&alloc), 2).is_ok());
+        assert!(check_alloc_start(Some(&alloc), 3).is_ok());
+        assert!(check_alloc_start(Some(&alloc), 4).is_err());
+    }
 
     #[test]
     fn roads_executed_ahead_extend_as_sequential_ones() {

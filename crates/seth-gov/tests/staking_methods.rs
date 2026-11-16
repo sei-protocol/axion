@@ -10,7 +10,7 @@ use seth_gov::solstorage::address_key;
 use seth_gov::staking::storage::{
     at, Queue, StakingStore, UnbondingEntry, Validator, ValidatorPower, RQ_CREATION_HEIGHT,
     RQ_DELEGATOR, RQ_DST_VALIDATOR, RQ_INITIAL_BALANCE, RQ_SHARES_DST, RQ_SRC_VALIDATOR,
-    STATUS_BONDED, STATUS_UNBONDED,
+    STATUS_BONDED, STATUS_UNBONDED, STATUS_UNBONDING,
 };
 use seth_gov::staking::{
     bonded_escrow, consensus_power, dec, not_bonded_escrow, required_gas, run, ADDRESS,
@@ -396,7 +396,7 @@ fn delegate_rejects_bad_calls() {
     );
     halts(
         h.run(ALICE, Opts::default(), &abi::selector(signature)),
-        "empty string",
+        "abi: attempting to unmarshal an empty string while arguments are expected",
     );
     h.require_invariants(&[ALICE]);
 }
@@ -567,6 +567,31 @@ fn redelegating_from_an_unbonded_validator_completes_at_once() {
     );
     assert_eq!(h.last_log().1, [sei(5), U256::ZERO]);
     h.require_invariants(&[ALICE]);
+}
+
+#[test]
+fn redelegating_from_an_unbonding_validator_completes_with_its_unbonding() {
+    let mut h = Harness::new(test_params());
+    let (height, time) = (3, TIMESTAMP * SECOND + 5);
+    let mut v = h.validator(VAL3);
+    v.status = STATUS_UNBONDING;
+    v.unbonding_height = height;
+    v.unbonding_time = time;
+    h.store().set_validator(VAL3, &v);
+    assert_eq!(h.redelegate(VAL3, VAL3, VAL1, sei(5)), Outcome::Ok);
+    assert_eq!(h.state.balance(not_bonded_escrow()), sei(5));
+    assert_eq!(h.state.balance(bonded_escrow()), sei(55));
+    let mut st = h.store();
+    let mut q = st.queue(Queue::REDELEGATION);
+    let head = q.head();
+    let e = q.entry(head);
+    assert_eq!(q.due(time), Some(e));
+    let s = &mut st.s;
+    assert_eq!(
+        s.u64(at(e, RQ_CREATION_HEIGHT), RQ_CREATION_HEIGHT.1),
+        height
+    );
+    assert_eq!(h.last_log().1, [sei(5), U256::from(time)]);
 }
 
 #[test]

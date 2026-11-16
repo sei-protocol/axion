@@ -114,8 +114,9 @@ pub struct FlatState {
     deleted: BTreeSet<Vec<u8>>,
     base: Option<Arc<dyn Rows>>,
     lattice: LtHash,
-    /// Content addressed, so the entry of code since replaced stays valid.
-    code_by_hash: BTreeMap<[u8; 32], Vec<u8>>,
+    /// Analyzed once, and content addressed, so the entry of code since
+    /// replaced stays valid.
+    code_by_hash: BTreeMap<[u8; 32], Bytecode>,
 }
 
 impl fmt::Debug for FlatState {
@@ -436,17 +437,21 @@ impl PreState for FlatState {
     fn account(&self, address: Address) -> Option<AccountInfo> {
         let addr = address.into_array();
         let row = self.account_row(&addr);
-        let code = self.code(&addr);
-        if row.is_none() && code.is_empty() {
+        let code = match row
+            .as_ref()
+            .and_then(|row| self.code_by_hash.get(&row.code_hash))
+        {
+            Some(code) => Some(code.clone()),
+            None => {
+                let code = self.code(&addr);
+                (!code.is_empty()).then(|| Bytecode::new_raw(Bytes::from(code)))
+            }
+        };
+        if row.is_none() && code.is_none() {
             return None;
         }
         let row = row.unwrap_or_default();
         let code_hash = B256::from(row.code_hash);
-        let code = if code.is_empty() {
-            None
-        } else {
-            Some(Bytecode::new_raw(Bytes::from(code)))
-        };
         Some(AccountInfo {
             balance: U256::from_be_slice(&row.balance),
             nonce: u64::from_be_bytes(row.nonce),
@@ -465,7 +470,6 @@ impl PreState for FlatState {
         self.code_by_hash
             .get(&code_hash)
             .cloned()
-            .map(|code| Bytecode::new_raw(Bytes::from(code)))
             .unwrap_or_default()
     }
 
@@ -978,17 +982,20 @@ impl FlatState {
     }
 }
 
-fn code_index(entries: &flat::Entries) -> BTreeMap<[u8; 32], Vec<u8>> {
+fn code_index(entries: &flat::Entries) -> BTreeMap<[u8; 32], Bytecode> {
     entries
         .iter()
         .filter_map(|(key, (_, value))| code_entry(key, value))
         .collect()
 }
 
-fn code_entry(key: &[u8], value: &[u8]) -> Option<([u8; 32], Vec<u8>)> {
+fn code_entry(key: &[u8], value: &[u8]) -> Option<([u8; 32], Bytecode)> {
     if key.len() == 25 && key.starts_with(CODE_PREFIX) {
         let code = value.get(9..)?;
-        Some((keccak256(code).0, code.to_vec()))
+        Some((
+            keccak256(code).0,
+            Bytecode::new_raw(Bytes::copy_from_slice(code)),
+        ))
     } else {
         None
     }
@@ -1075,6 +1082,36 @@ mod tests {
         assert!(over.apply(2, &writes).is_err());
         assert_eq!(over.changes().count(), 0);
         assert_eq!(over.checksum(), state.checksum());
+    }
+
+    #[test]
+    fn reads_of_a_contract_share_its_analyzed_code() {
+        let addr = [0x22; 20];
+        let code = vec![0x60, 0x03, 0x56, 0x5b, 0x00];
+        let mut state = FlatState::new();
+        state
+            .apply(
+                0,
+                &[
+                    flat::Write {
+                        key: code_key(&addr).to_vec(),
+                        value: Some(code.clone()),
+                    },
+                    flat::Write {
+                        key: code_hash_key(&addr).to_vec(),
+                        value: Some(keccak256(&code).to_vec()),
+                    },
+                ],
+            )
+            .expect("contract state");
+        let read = || {
+            PreState::account(&state, Address::from(addr))
+                .and_then(|info| info.code)
+                .expect("contract code")
+        };
+        let (first, second) = (read(), read());
+        assert_eq!(first.original_byte_slice(), code.as_slice());
+        assert_eq!(first.bytecode_ptr(), second.bytecode_ptr());
     }
 
     #[test]

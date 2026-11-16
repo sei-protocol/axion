@@ -10,7 +10,7 @@ use jsonrpsee::server::ServerHandle;
 use k256::ecdsa::SigningKey;
 use serde_json::{json, Value};
 use seth_node::Node;
-use seth_rpc::{serve, Rpc};
+use seth_rpc::{serve, Chain, Rpc};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
@@ -544,22 +544,24 @@ async fn pending_nonce(client: &HttpClient, address: String) -> Value {
         .expect("nonce")
 }
 
-/// Starts a 10M-gas `method` call to `code`, which loops until it runs out of
-/// gas, on a node of its own.
+/// Starts a 10M-gas `method` call to `code` on a node of its own, whose
+/// genesis also holds `alloc`.
 async fn spin(
     name: &str,
     code: &str,
     method: &'static str,
+    mut alloc: Vec<Value>,
 ) -> (
     Arc<Rpc<Node>>,
     JoinHandle<Result<Value, ClientError>>,
     ServerHandle,
 ) {
     let spin = [0x5f; 20];
+    alloc.push(json!({"address": hex::encode(spin), "code": code}));
     let genesis = json!({
         "chain_id": CHAIN_ID,
         "gas_limit": 30_000_000,
-        "alloc": [{"address": hex::encode(spin), "code": code}],
+        "alloc": alloc,
     });
     let data = std::env::temp_dir().join(format!("seth-node-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
@@ -628,7 +630,7 @@ async fn refuses_a_request_body_over_the_limit() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn simulations_leave_the_chain_unlocked() {
-    let (rpc, call, _server) = spin("spin", "5b600056", "eth_estimateGas").await;
+    let (rpc, call, _server) = spin("spin", "5b600056", "eth_estimateGas", vec![]).await;
     let (started, mut longest) = (Instant::now(), Duration::ZERO);
     while !call.is_finished() {
         let waiting = Instant::now();
@@ -645,23 +647,35 @@ async fn simulations_leave_the_chain_unlocked() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_simulation_the_head_moved_under_reruns_holding_the_lock() {
-    // Reads the balance of a new account on every loop.
-    let (rpc, call, _server) = spin("moving", "5b5a3150600056", "eth_call").await;
-    let (started, mut longest, mut timestamp) = (Instant::now(), Duration::ZERO, 1);
+async fn a_simulation_sees_one_head_while_blocks_land() {
+    let key = SigningKey::from_slice(&[7; 32]).expect("key");
+    let (a, b) = ([0xa0; 20], [0xb0; 20]);
+    // Returns the balance of `a`, then after 3000 reads of new accounts the
+    // balance of `b`.
+    let code = format!(
+        "73{}31610bb85b80156029575a3150600190036019565b50600052\
+         73{}3160205260406000f3",
+        hex::encode(a),
+        hex::encode(b),
+    );
+    let funded = json!({"address": hex::encode(address(&key)), "balance": "1000000000000000000"});
+    let (rpc, call, _server) = spin("moving", &code, "eth_call", vec![funded]).await;
+    // Every block pays `a` and `b` the same.
+    let (mut nonce, mut timestamp) = (0, 1);
     while !call.is_finished() {
-        let waiting = Instant::now();
+        for to in [a, b] {
+            let raw = hex::decode(&signed(&key, nonce, to, 1)[2..]).expect("raw");
+            rpc.chain().submit(raw).expect("submit");
+            nonce += 1;
+        }
         rpc.chain_mut().produce(timestamp).expect("produce");
-        longest = longest.max(waiting.elapsed());
         timestamp += 1;
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    let ran = started.elapsed();
-    assert!(call.await.expect("join").is_err(), "it runs out of gas");
-    assert!(
-        longest * 4 > ran,
-        "waited at most {longest:?} for the lock during a {ran:?} simulation"
-    );
+    let out = call.await.expect("join").expect("served");
+    let out = out.as_str().expect("hex");
+    assert_eq!(out.len(), 2 + 128, "{out}");
+    assert_eq!(out[2..66], out[66..], "the balances of one head");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -188,6 +188,8 @@ impl<'a> Memory<'a> {
         }
     }
 
+    /// The account `tx` sees. Its `code` may be `None` where
+    /// [`Memory::code_by_hash`] returns it.
     pub(crate) fn account(
         &self,
         address: Address,
@@ -196,7 +198,7 @@ impl<'a> Memory<'a> {
         let (writer, info) = match self.latest(Location::Account(address), tx)? {
             Some((writer, Entry::Account(info))) => (Some(writer), info),
             Some(_) => unreachable!("account location holds accounts"),
-            None => (None, self.pre.account(address)),
+            None => (None, self.pre.account_without_code(address)),
         };
         if address != self.coinbase {
             return Ok(info);

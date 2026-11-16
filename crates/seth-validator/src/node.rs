@@ -744,7 +744,7 @@ impl Node {
 
     /// Takes `peer`'s lane blocks. The peer ends the stream at a block it no
     /// longer holds, so it is reopened once a commit moves the lane past it.
-    async fn take_blocks(&self, mux: &Mux, lane: LaneId, peer: [u8; 32]) -> Result<()> {
+    async fn take_blocks(self: &Arc<Self>, mux: &Mux, lane: LaneId, peer: [u8; 32]) -> Result<()> {
         loop {
             let first = self.lock().lanes.next(&peer).unwrap_or_default();
             let s = giga::stream_lane_proposals(mux, lane.clone(), first).await?;
@@ -764,7 +764,9 @@ impl Node {
     }
 
     /// Holds a peer's lane block once the blocks before it are held.
-    async fn take_block(&self, block: SignedBlock) -> Result<()> {
+    /// Holds a peer's `block`, voting for it once synced. The sync and vote run
+    /// on their own task, so a dropped peer stream cannot lose the vote.
+    async fn take_block(self: &Arc<Self>, block: SignedBlock) -> Result<()> {
         loop {
             let mut changed = self.changed.subscribe();
             let written = {
@@ -776,7 +778,13 @@ impl Node {
                 }
             };
             if let Some(written) = written {
-                return self.hold(written).await;
+                let node = self.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = node.hold(written).await {
+                        eprintln!("lane block not held: {e}");
+                    }
+                });
+                return Ok(());
             }
             changed.changed().await.map_err(other)?;
         }
@@ -1090,6 +1098,32 @@ mod tests {
         assert!(!vote([9; 32], 0));
         assert!(!vote(n.key, 1));
         assert!(vote(n.key, 0));
+    }
+
+    #[tokio::test]
+    async fn a_peer_block_is_voted_for_after_its_stream_is_dropped() {
+        let net = Net::new();
+        let (n, peer) = (net.open(0), net.open(1));
+        let block = {
+            let mut st = peer.lock();
+            let payload = st.mempool.seal(SystemTime::now());
+            st.lanes.produce(payload).unwrap()
+        };
+        let mut changed = n.changed.subscribe();
+        let _ = tokio::time::timeout(Duration::ZERO, n.take_block(block)).await;
+        let voted = |n: &Node| {
+            n.lock()
+                .lane_votes
+                .iter()
+                .any(|v| v.msg.as_ref().and_then(lane_of) == Some(peer.key))
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !voted(&n) {
+                changed.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the block is voted for");
     }
 
     /// Three busy members finalise while the fourth is away, so its views time

@@ -36,13 +36,13 @@ use seth_p2p::giga::{client_config, stream_app_qcs};
 use seth_p2p::handshake::handshake;
 use seth_p2p::mux::Mux;
 use seth_p2p::verify::{verify_app_qc, Committee, Member};
-use seth_rpc::{Head, Rpc};
-use seth_validator::mempool::{Refused, Tx};
+use seth_rpc::{Admission as _, Head, Rpc};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
 
+mod admission;
 mod changelog;
 mod epochs;
 mod genesis;
@@ -54,6 +54,7 @@ mod snapshot;
 mod storage;
 mod store;
 mod validator;
+use admission::{Accounts, Gate, Published};
 use genesis::Genesis as GenesisFile;
 use history::Road;
 use metrics::{Metrics, METRICS};
@@ -175,7 +176,9 @@ struct Chain {
     validator: Option<Arc<seth_validator::node::Node>>,
     /// The EVM RPC of each other member, which takes the transactions of the
     /// senders in its shard.
-    routes: Routes,
+    routes: Arc<Routes>,
+    /// The executed state as transaction admission reads it.
+    published: Arc<Published>,
     /// Writes snapshots of the state, with `--snapshots`.
     snapshots: Option<snapshot::Producer>,
     /// Hashes a road while the next one executes.
@@ -252,6 +255,7 @@ impl Chain {
             );
             (self.next, self.checked, self.tip) = (next, checked, tip);
             (self.computed, self.state, self.saved) = (computed, state, next - 1);
+            self.published.reset(&self.state, next);
             self.head = store.road(next - 1)?;
         }
         Ok(())
@@ -268,8 +272,10 @@ impl Chain {
             started,
         } = sealed;
         let parent_hash = self.tip.block_hash;
+        let mut accounts = Accounts::new();
         let executed = match plan.and_then(|(plan, seal)| {
             let started = Instant::now();
+            accounts = admission::accounts(plan.pending());
             let executed = apply(&mut self.state, plan, seal);
             Metrics::add_nanos(&METRICS.commit_nanos, started.elapsed());
             executed
@@ -331,6 +337,7 @@ impl Chain {
             self.computed.pop_first();
         }
         self.next = index + 1;
+        self.published.road(accounts, self.next);
         METRICS.next_road.store(self.next, Relaxed);
         Ok(())
     }
@@ -483,6 +490,7 @@ impl Chain {
             .collect::<Vec<_>>();
         let lattice = self.state.lattice().clone();
         let layer = self.state.freeze();
+        self.published.reset(&self.state, self.next);
         let frozen = layer.clone();
         let done = thread::spawn(move || {
             let (next, checked, tip) = at;
@@ -525,6 +533,7 @@ impl Chain {
             s.saved(saving.road, &base);
             s.poll(self.checked);
         }
+        self.published.unfreeze(&saving.layer, base.clone());
         self.state.unfreeze(&saving.layer, base);
         Metrics::add_nanos(&METRICS.save_nanos, saving.started.elapsed());
         METRICS.saves.fetch_add(1, Relaxed);
@@ -790,41 +799,24 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn submit(&self, raw: Vec<u8>) -> std::result::Result<[u8; 32], String> {
-        let node = self.validator.as_ref().ok_or(REFUSAL)?;
-        // Giga roads execute at a zero base fee.
-        let tx = seth_executor::admit(&raw, &self.network.evm, 0).map_err(|e| format!("{e:?}"))?;
-        let gas = tx.gas_limit();
-        let pending = Tx {
-            raw,
-            sender: tx.sender,
-            nonce: tx.nonce(),
-            gas_wanted: gas,
-            gas_estimated: gas,
-        };
-        match node.submit(pending, self.state.nonce(&tx.sender)) {
-            Ok(()) => Ok(tx.hash),
-            Err(Refused::Full) => Err("the lane's mempool cannot take it".into()),
-            Err(Refused::TooLarge) => Err("no lane block can hold it".into()),
-            Err(Refused::Nonce { want }) => {
-                Err(format!("bad nonce: got {}, want {want}", tx.nonce()))
-            }
-        }
+        self.gate().submit(raw)
     }
 
     fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
-        let executed = self.state.nonce(sender);
-        self.validator
-            .as_ref()
-            .map_or(executed, |v| v.pending_nonce(sender, executed))
+        self.gate().pending_nonce(sender)
     }
 
     fn refusal(&self) -> Option<&'static str> {
-        self.validator.is_none().then_some(REFUSAL)
+        self.gate().refusal()
     }
 
     fn owner(&self, sender: &[u8; 20]) -> Option<String> {
-        let owner = self.validator.as_ref()?.evm_shard(sender)?;
-        self.routes.get(&owner).cloned()
+        self.gate().owner(sender)
+    }
+
+    fn admission(&self) -> Option<Arc<dyn seth_rpc::Admission>> {
+        self.published.reset(&self.state, self.next);
+        Some(Arc::new(self.gate()))
     }
 
     fn absent(&self, address: Address) -> Option<AccountInfo> {
@@ -844,6 +836,18 @@ impl seth_rpc::Chain for Chain {
 }
 
 impl Chain {
+    /// Admission, reading the state [`Chain::published`] last.
+    fn gate(&self) -> Gate {
+        Gate {
+            evm: self.network.evm,
+            missing_account_balance: self.network.missing_account_balance,
+            alloc: self.network.alloc.clone(),
+            validator: self.validator.clone(),
+            routes: self.routes.clone(),
+            published: self.published.clone(),
+        }
+    }
+
     /// A road up to the head still waiting to be recorded.
     fn recent(&self, find: impl FnOnce(&Recorder) -> Option<Road>) -> Option<Cow<'_, Road>> {
         let road = find(self.recorder.as_deref()?)?;
@@ -1048,7 +1052,8 @@ async fn run() -> std::result::Result<(), String> {
         saving: None,
         history: history.unwrap_or(HISTORY),
         validator: None,
-        routes,
+        routes: Arc::new(routes),
+        published: Arc::default(),
         snapshots: None,
         sealer: sealer()?,
     };
@@ -1573,7 +1578,8 @@ mod tests {
             store: None,
             recorder: None,
             validator: None,
-            routes: HashMap::new(),
+            routes: Arc::default(),
+            published: Arc::default(),
             snapshots: None,
             sealer: sealer().unwrap(),
             saved: 0,

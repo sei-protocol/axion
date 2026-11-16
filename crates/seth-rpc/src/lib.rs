@@ -95,6 +95,23 @@ pub struct Block {
     pub receipts: Vec<Receipt>,
 }
 
+/// Admits transactions and reads the head state's nonces and balances
+/// without the chain, so none of them waits while the chain is extended.
+pub trait Admission: Send + Sync {
+    /// Why every transaction is refused, if it is.
+    fn refusal(&self) -> Option<&'static str>;
+    /// As [`Chain::owner`].
+    fn owner(&self, sender: &[u8; 20]) -> Option<String>;
+    /// As [`Chain::submit`].
+    fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String>;
+    /// The nonce of `sender` in the head state.
+    fn nonce(&self, sender: &[u8; 20]) -> u64;
+    /// As [`Chain::pending_nonce`].
+    fn pending_nonce(&self, sender: &[u8; 20]) -> u64;
+    /// The balance an account reads as, [`Chain::absent`] included.
+    fn balance(&self, address: Address) -> U256;
+}
+
 /// The chain an RPC server reads, and where it sends transactions.
 pub trait Chain: Send + Sync + 'static {
     fn chain(&self) -> &ChainSpec;
@@ -139,6 +156,12 @@ pub trait Chain: Send + Sync + 'static {
         None
     }
 
+    /// What admits transactions and reads the head state's nonces and
+    /// balances in place of the chain, if anything does.
+    fn admission(&self) -> Option<Arc<dyn Admission>> {
+        None
+    }
+
     /// The native contracts calls run with.
     fn natives(&self) -> Arc<dyn Natives + Send> {
         Arc::new(NoNatives)
@@ -148,6 +171,7 @@ pub trait Chain: Send + Sync + 'static {
 /// A chain shared between whatever extends it and the RPC.
 pub struct Rpc<C> {
     chain: RwLock<C>,
+    admission: Option<Arc<dyn Admission>>,
     heads: broadcast::Sender<Value>,
     forward: Option<HttpClient>,
     /// Clients for the owners [`Chain::owner`] names, by URL.
@@ -224,6 +248,7 @@ impl<C: Chain> Rpc<C> {
 
     fn with(chain: C, forward: Option<HttpClient>) -> Arc<Self> {
         Arc::new(Self {
+            admission: chain.admission(),
             chain: RwLock::new(chain),
             heads: broadcast::channel(64).0,
             forward,
@@ -248,7 +273,10 @@ impl<C: Chain> Rpc<C> {
     /// yet connected stays with this node, and the owner is dialled for the
     /// next.
     fn owner(&self, sender: &[u8; 20]) -> Option<(String, Arc<Owner>)> {
-        let url = self.chain().owner(sender)?;
+        let url = match &self.admission {
+            Some(admission) => admission.owner(sender),
+            None => self.chain().owner(sender),
+        }?;
         let mut owners = self.owners.lock().unwrap_or_else(PoisonError::into_inner);
         match owners.get(&url) {
             Some(Slot::Ready(owner)) if owner.connected() => return Some((url, owner.clone())),
@@ -509,7 +537,7 @@ fn balance(chain: &dyn Chain, address: Address) -> U256 {
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 19] = [
+    let methods: [(&'static str, Method); 18] = [
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
@@ -523,11 +551,6 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
         }),
         ("eth_gasPrice", |_, _| Ok(quantity(GAS_PRICE))),
         ("eth_maxPriorityFeePerGas", |_, _| Ok(quantity(GAS_PRICE))),
-        ("eth_getBalance", |node, args| {
-            let address = address(arg(args, 0)?)?;
-            head_state(node, args.get(1))?;
-            Ok(quantity(balance(node, address.into())))
-        }),
         ("eth_getCode", |node, args| {
             let address = address(arg(args, 0)?)?;
             head_state(node, args.get(1))?;
@@ -685,7 +708,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
                     let sender = address(arg(&args, 0)?)?;
                     let asked = rpc.ask_owner(&sender, "eth_getTransactionCount", args.clone());
                     let owner = asked.await.transpose()?;
-                    let local = read(rpc, move |chain| transaction_count(chain, &args)).await?;
+                    let local = transaction_count_of(rpc, args).await?;
                     // This node may hold transactions sent while the owner
                     // was out of reach.
                     Ok(match owner {
@@ -693,7 +716,26 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
                         _ => local,
                     })
                 }
-                _ => read(rpc, move |chain| transaction_count(chain, &args)).await,
+                _ => transaction_count_of(rpc, args).await,
+            }
+        })
+        .expect("method names are unique");
+    module
+        .register_async_method("eth_getBalance", |params, rpc, _| async move {
+            let args = args(&params);
+            match &rpc.admission {
+                Some(admission) if at_head(args.get(1)) => {
+                    let address = address(arg(&args, 0)?)?;
+                    Ok(quantity(admission.balance(address.into())))
+                }
+                _ => {
+                    read(rpc, move |chain| {
+                        let address = address(arg(&args, 0)?)?;
+                        head_state(chain, args.get(1))?;
+                        Ok(quantity(balance(chain, address.into())))
+                    })
+                    .await
+                }
             }
         })
         .expect("method names are unique");
@@ -718,7 +760,11 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
             match &rpc.forward {
                 Some(client) => forward(client, &raw).await,
                 None => {
-                    if let Some(refusal) = rpc.chain().refusal() {
+                    let refusal = match &rpc.admission {
+                        Some(admission) => admission.refusal(),
+                        None => rpc.chain().refusal(),
+                    };
+                    if let Some(refusal) = refusal {
                         return Err(failed(refusal));
                     }
                     // A transaction without a sender is the chain's to refuse.
@@ -728,6 +774,12 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
                         if let Some(answer) = asked.await {
                             return answer;
                         }
+                    }
+                    if let Some(admission) = &rpc.admission {
+                        return admission
+                            .submit(raw)
+                            .map(|hash| data(&hash))
+                            .map_err(failed);
                     }
                     read(rpc, move |chain| match chain.refusal() {
                         Some(refusal) => Err(failed(refusal)),
@@ -789,6 +841,29 @@ fn transaction_count(node: &dyn Chain, args: &[Value]) -> RpcResult {
     }
     head_state(node, args.get(1))?;
     Ok(quantity(node.state().nonce(&address)))
+}
+
+/// [`transaction_count`], read through the chain's [`Admission`] where it
+/// can be.
+async fn transaction_count_of<C: Chain>(rpc: Arc<Rpc<C>>, args: Vec<Value>) -> RpcResult {
+    match &rpc.admission {
+        Some(admission) if at_head(args.get(1)) => {
+            let address = address(arg(&args, 0)?)?;
+            Ok(quantity(
+                if args.get(1).and_then(Value::as_str) == Some("pending") {
+                    admission.pending_nonce(&address)
+                } else {
+                    admission.nonce(&address)
+                },
+            ))
+        }
+        _ => read(rpc, move |chain| transaction_count(chain, &args)).await,
+    }
+}
+
+/// Whether block `tag` reads the head state, as an [`Admission`] does.
+fn at_head(tag: Option<&Value>) -> bool {
+    tag.is_none_or(|tag| tag.is_null() || matches!(tag.as_str(), Some("latest" | "pending")))
 }
 
 fn transaction_by_hash(node: &dyn Chain, args: &[Value]) -> RpcResult {

@@ -43,6 +43,8 @@ pub enum Refused {
     TooLarge,
     /// The sender's next transaction must take nonce `want`.
     Nonce { want: u64 },
+    /// The executed state given is older than the one the pool last saw.
+    Stale,
 }
 
 /// The nonces a sender has in the pool or in lane blocks not yet executed.
@@ -77,6 +79,8 @@ pub struct Mempool {
     /// Finalised transactions not yet executed, oldest first.
     finalised: VecDeque<Finalised>,
     ids: u64,
+    /// The roads below this one have executed.
+    executed_below: u64,
 }
 
 impl Mempool {
@@ -90,7 +94,14 @@ impl Mempool {
             sealed: VecDeque::new(),
             finalised: VecDeque::new(),
             ids: 0,
+            executed_below: 0,
         }
+    }
+
+    /// Whether a state that executed only the roads below `next` is older
+    /// than the one the pool last saw.
+    pub fn stale(&self, next: u64) -> bool {
+        next < self.executed_below
     }
 
     pub fn len(&self) -> usize {
@@ -169,6 +180,7 @@ impl Mempool {
     /// its executed nonce, and its queued transactions, which can no longer
     /// execute, are dropped.
     pub fn executed(&mut self, road: u64, nonce: impl Fn(&[u8; 20]) -> u64) {
+        self.executed_below = self.executed_below.max(road + 1);
         let mut restarted = HashSet::new();
         while let Some(f) = self.finalised.front().filter(|f| f.road <= road) {
             let (sender, id, after) = (f.sender, f.id, f.after);
@@ -337,6 +349,7 @@ mod tests {
         pool.executed(7, executed);
         assert_eq!(pool.next_nonce(&[1; 20], 6), 7);
         pool.executed(8, executed);
+        assert!(pool.stale(8) && !pool.stale(9));
         assert_eq!(pool.next_nonce(&[1; 20], 6), 6);
         assert!(pool.insert(from(1, 6), 6).is_ok());
     }

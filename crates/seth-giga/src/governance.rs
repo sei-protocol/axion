@@ -15,9 +15,9 @@ use seth_gov::gov::{Electorate, Genesis};
 use seth_gov::params::{self, Change, Gov};
 use seth_gov::{upgrade, Governance, Upgrades};
 
-/// The upgrade names sei-chain's binaries ship, none of which changes
-/// EVM-only state.
-const RELEASE_NAMES: &str = include_str!("upgrade_names");
+/// The upgrade names this binary ships, none of which changes EVM-only
+/// state, in the format of sei-chain's `app/upgradenames/tags`.
+pub const RELEASE_NAMES: &str = include_str!("upgrade_names");
 
 /// The upgrade a `giga_test_upgrade` build of sei-chain applies.
 pub const TEST_UPGRADE: &str = "vX.Y-test";
@@ -65,10 +65,12 @@ struct Params {
 }
 
 /// The governance contracts `autobahn` (an autobahn.json) enables, if any.
-/// `skip_heights` are sei-chain's `unsafe_skip_upgrades`; `test_upgrades`
-/// adds the handlers of a `giga_test_upgrade` build.
+/// `release_names` are the upgrades that change nothing Seth executes, as
+/// [`RELEASE_NAMES`]; `skip_heights` are sei-chain's `unsafe_skip_upgrades`;
+/// `test_upgrades` adds the handlers of a `giga_test_upgrade` build.
 pub fn from_autobahn(
     autobahn: &[u8],
+    release_names: &'static str,
     skip_heights: Vec<u64>,
     test_upgrades: bool,
 ) -> Result<Option<Governance>, String> {
@@ -121,14 +123,15 @@ pub fn from_autobahn(
     Ok(Some(Governance::new(
         genesis,
         electorate,
-        upgrades(skip_heights, test_upgrades),
+        upgrades(release_names, skip_heights, test_upgrades),
     )))
 }
 
-fn upgrades(skip_heights: Vec<u64>, test_upgrades: bool) -> Upgrades {
+fn upgrades(release_names: &'static str, skip_heights: Vec<u64>, test_upgrades: bool) -> Upgrades {
     let mut handlers: std::collections::BTreeMap<&'static str, Option<upgrade::Handler>> =
-        RELEASE_NAMES
+        release_names
             .split(['\n', ','])
+            .map(|name| name.strip_suffix('\r').unwrap_or(name))
             .filter(|name| !name.is_empty())
             .map(|name| (name, None))
             .collect();
@@ -351,9 +354,14 @@ mod tests {
 
     #[test]
     fn reads_sei_chain_defaults() {
-        let g = from_autobahn(autobahn(GOVERNANCE, [A, B]).as_bytes(), vec![9], true)
-            .unwrap()
-            .unwrap();
+        let g = from_autobahn(
+            autobahn(GOVERNANCE, [A, B]).as_bytes(),
+            RELEASE_NAMES,
+            vec![9],
+            true,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(g.genesis.params.voting_period, 48 * 3_600_000_000_000);
         assert_eq!(
             g.genesis.params.min_expedited_deposit,
@@ -367,11 +375,31 @@ mod tests {
     }
 
     #[test]
+    fn takes_release_names_from_a_file() {
+        let g = from_autobahn(
+            autobahn(GOVERNANCE, [A, B]).as_bytes(),
+            "v6.7\r\nv6.8,v9.9\n",
+            vec![],
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let names: Vec<_> = g.upgrades.handlers.keys().copied().collect();
+        assert_eq!(
+            names,
+            ["v6.7", "v6.8", "v9.9", TEST_MINOR_UPGRADE, TEST_UPGRADE]
+        );
+        assert!(g.upgrades.handlers["v9.9"].is_none());
+    }
+
+    #[test]
     fn rejects_bad_configs() {
         let plain = autobahn("", ["null", "null"]);
-        assert!(from_autobahn(plain.as_bytes(), vec![], false)
-            .unwrap()
-            .is_none());
+        assert!(
+            from_autobahn(plain.as_bytes(), RELEASE_NAMES, vec![], false)
+                .unwrap()
+                .is_none()
+        );
         for bad in [
             autobahn("", [A, "null"]),
             autobahn(GOVERNANCE, [A, "null"]),
@@ -393,7 +421,7 @@ mod tests {
             autobahn(&GOVERNANCE.replace("\"v6.8\"", "\"v6.7\""), [A, B]),
         ] {
             assert!(
-                from_autobahn(bad.as_bytes(), vec![], false).is_err(),
+                from_autobahn(bad.as_bytes(), RELEASE_NAMES, vec![], false).is_err(),
                 "{bad}"
             );
         }

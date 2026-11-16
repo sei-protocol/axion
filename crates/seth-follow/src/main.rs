@@ -162,7 +162,6 @@ struct Chain {
     saved_checked: u64,
     saving: Option<Saving>,
     /// Roads of history the store keeps for the RPC, `u64::MAX` for `all`.
-    /// Their transactions are indexed in memory, which grows with this count.
     history: u64,
     /// The committee member app-voting for each executed road.
     validator: Option<Arc<seth_validator::node::Node>>,

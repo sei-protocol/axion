@@ -544,8 +544,8 @@ async fn pending_nonce(client: &HttpClient, address: String) -> Value {
         .expect("nonce")
 }
 
-/// Starts a 10M-gas `method` call to `code`, which loops until it runs out of
-/// gas, on a node of its own.
+/// Starts a 10M-gas `method` call to `code` on a node of its own, whose
+/// genesis also holds `alloc`.
 async fn spin(
     name: &str,
     code: &str,

@@ -9,8 +9,10 @@ alloy-primitives.workspace = true
 blake3.workspace = true
 hex.workspace = true
 mimalloc = "=0.1.52"
+prost = "=0.13.5"
 rayon.workspace = true
 redb = "=3.1.3"
+serde.workspace = true
 serde_json.workspace = true
 seth-blockstm = { path = "../seth-blockstm" }
 seth-engine = { path = "../seth-engine" }
@@ -23,7 +25,9 @@ seth-rpc = { path = "../seth-rpc" }
 seth-state-layout = { path = "../seth-state-layout" }
 seth-validator = { path = "../seth-validator" }
 seth-wal = { path = "../seth-wal" }
+tar = "=0.4.44"
 tokio = { version = "=1.52.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+zstd = "=0.13.3"
 
 [lints]
 workspace = true

@@ -31,7 +31,7 @@ use seth_gov::upgrade;
 use seth_p2p::autobahn::AppQc;
 use seth_p2p::follow::{Epochs, Follower, Genesis, RoadBlock};
 
-use crate::epochs::Registry;
+use crate::epochs::{Ahead, Registry};
 use seth_p2p::giga::{client_config, stream_app_qcs};
 use seth_p2p::handshake::handshake;
 use seth_p2p::mux::Mux;
@@ -50,6 +50,7 @@ mod history;
 mod import;
 mod metrics;
 mod recorder;
+mod snapshot;
 mod storage;
 mod store;
 mod validator;
@@ -65,7 +66,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer host:port] [--first-road N] \
                      [--data DIR] [--metrics host:port] \
                      [--store redb|changelog] [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
-                     [--import DUMP --app-hash HEX] [--upgrades FILE] [--unsafe-skip-upgrades H[,H...]] \
+                     [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
                      --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS] \
                      [--tick-ms MS] [--mempool-txs N]]\n\n\
@@ -233,6 +234,20 @@ impl Chain {
             started,
         };
         (sealed, next)
+    }
+
+    /// Resumes the chain from the state `store` saved, if any.
+    fn resume(&mut self, store: &dyn Store) -> storage::Result<()> {
+        if let Some((next, checked, tip, computed, state)) = store.load()? {
+            println!(
+                "resuming at road {next}, checked up to road {checked}, app hash {}",
+                hex::encode(tip.app_hash)
+            );
+            (self.next, self.checked, self.tip) = (next, checked, tip);
+            (self.computed, self.state, self.saved) = (computed, state, next - 1);
+            self.head = store.road(next - 1)?;
+        }
+        Ok(())
     }
 
     /// Extends the chain with a road [`Chain::seal`] hashed on it.
@@ -573,6 +588,27 @@ async fn decode_roads<E: Epochs + Send + 'static>(
     }
 }
 
+/// A file opened on its first read, so that a restart that does not read it
+/// does not need it.
+struct OpenOnRead {
+    path: PathBuf,
+    file: Option<std::io::BufReader<fs::File>>,
+}
+
+impl Read for OpenOnRead {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => {
+                let file = fs::File::open(&self.path)
+                    .map_err(|e| Error::new(e.kind(), format!("{}: {e}", self.path.display())))?;
+                self.file.insert(std::io::BufReader::new(file))
+            }
+        };
+        file.read(buf)
+    }
+}
+
 /// Aborts a task when dropped.
 struct Aborting<T>(JoinHandle<T>);
 
@@ -812,6 +848,7 @@ async fn run() -> std::result::Result<(), String> {
     let (mut rpc_addr, mut forward): (Option<SocketAddr>, Option<String>) = (None, None);
     let mut backend = Backend::Redb;
     let (mut dump, mut app_hash, mut history) = (None, None, None);
+    let mut restore: Option<PathBuf> = None;
     let (mut skip_upgrades, mut test_upgrades) = (Vec::new(), false);
     let mut release_names = None;
     let (mut v_key, mut v_listen, mut v_addr, mut evm_rpc, mut genesis) =
@@ -847,6 +884,7 @@ async fn run() -> std::result::Result<(), String> {
             }
             "--giga-test-upgrades" => test_upgrades = true,
             "--import" => dump = Some(PathBuf::from(value()?)),
+            "--restore" => restore = Some(PathBuf::from(value()?)),
             "--app-hash" => {
                 let hash = hex::decode(value()?).ok().and_then(|h| h.try_into().ok());
                 app_hash = Some(hash.ok_or(USAGE)?);
@@ -887,7 +925,10 @@ async fn run() -> std::result::Result<(), String> {
         (None, None, None, None) => None,
         _ => return Err(USAGE.into()),
     };
-    if dump.is_some() != app_hash.is_some() || (dump.is_some() && data.is_none()) {
+    if dump.is_some() != app_hash.is_some()
+        || (dump.is_some() || restore.is_some()) && data.is_none()
+        || dump.is_some() && restore.is_some()
+    {
         return Err(USAGE.into());
     }
     let (committee, mut peers, routes) = load(&config).map_err(|e| format!("{config}: {e}"))?;
@@ -956,21 +997,27 @@ async fn run() -> std::result::Result<(), String> {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
         let dump = dump.as_deref().zip(app_hash);
-        let (store, fresh) =
-            import::open(backend, dir, keep, dump, gas.max_gas, &followed).map_err(|e| at(&e))?;
+        let (store, fresh) = match &restore {
+            Some(path) => {
+                let source: Box<dyn Read> = if path.as_os_str() == "-" {
+                    Box::new(std::io::stdin().lock())
+                } else {
+                    Box::new(OpenOnRead {
+                        path: path.clone(),
+                        file: None,
+                    })
+                };
+                let epochs = Ahead(&chain.epochs);
+                snapshot::open(backend, dir, keep, source, &epochs, gas.max_gas, &followed)
+            }
+            None => import::open(backend, dir, keep, dump, gas.max_gas, &followed),
+        }
+        .map_err(|e| at(&e))?;
         store
             .check_committee(&followed, fresh)
             .map_err(|e| at(&e))?;
         chain.epochs = Registry::open(genesis, Some(dir)).map_err(|e| at(&e))?;
-        if let Some((next, checked, tip, computed, state)) = store.load().map_err(|e| at(&e))? {
-            println!(
-                "resuming at road {next}, checked up to road {checked}, app hash {}",
-                hex::encode(tip.app_hash)
-            );
-            (chain.next, chain.checked, chain.tip) = (next, checked, tip);
-            (chain.computed, chain.state, chain.saved) = (computed, state, next - 1);
-            chain.head = store.road(next - 1).map_err(|e| at(&e))?;
-        }
+        chain.resume(&*store).map_err(|e| at(&e))?;
         chain.saved_checked = chain.checked;
         chain.epochs.check(chain.checked + 1).map_err(|e| at(&e))?;
         chain
@@ -1605,6 +1652,68 @@ mod tests {
     }
 
     #[test]
+    fn follows_on_from_a_restored_snapshot() {
+        use seth_state_layout::{balance_key, flat::Write};
+
+        let (epochs, proof, app_hash) = snapshot::tests::golden();
+        let block = |height| Block {
+            height,
+            timestamp: 1_700_000_000 + height,
+            hash: match height {
+                150 => snapshot::tests::golden_road_hash(),
+                _ => [height as u8; 32],
+            },
+            txs: Vec::new(),
+        };
+        let run = |c: &mut Chain, road| {
+            let (sealed, _) = c.seal(c.plan(decode(&c.network, block(road))), None);
+            c.extend(sealed).unwrap();
+        };
+        let mut source = chain();
+        source.computed.clear();
+        (source.next, source.checked) = (150, 149);
+        let write = Write {
+            key: balance_key(&[1; 20]).to_vec(),
+            value: Some([1; 32].to_vec()),
+        };
+        source.state.apply(149, &[write]).unwrap();
+        run(&mut source, 150);
+        // The app hash the committee signed for road 150.
+        source.tip.app_hash = app_hash;
+        let archive = snapshot::tests::Archive::new(&source.state, 150, &proof).pack();
+
+        let dir = env::temp_dir().join(format!("seth-follow-restored-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let gas_limit = source.network.gas_limit;
+        let (store, _) = snapshot::open(
+            Backend::Redb,
+            &dir,
+            Retention::ALL,
+            &archive[..],
+            &epochs,
+            gas_limit,
+            b"committee",
+        )
+        .unwrap();
+        let mut restored = chain();
+        restored.resume(&*store).unwrap();
+        assert_eq!((restored.next, restored.checked), (151, 150));
+        for chain in [&mut source, &mut restored] {
+            for road in [151, 152] {
+                run(chain, road);
+            }
+        }
+        assert_eq!(restored.computed[&152], source.computed[&152]);
+        for road in [151, 152] {
+            restored.receive(road, source.computed[&road].app).unwrap();
+        }
+        restored.settle().unwrap();
+        assert_eq!(restored.checked, 152);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn takes_only_positive_numbers() {
         assert_eq!(positive::<u64>("50"), Ok(50));
         assert_eq!(positive::<usize>("10000"), Ok(10_000));
@@ -1632,6 +1741,21 @@ mod tests {
         let blocked = halt_for_upgrade(Some(&dir.join("blocked")), &plan, 5);
         assert!(blocked.starts_with(&format!("{needed}\nwriting upgrade-info.json: ")));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opens_a_snapshot_file_only_once_read() {
+        let path = env::temp_dir().join(format!("seth-follow-lazy-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let mut lazy = OpenOnRead {
+            path: path.clone(),
+            file: None,
+        };
+        assert!(lazy.read(&mut [0]).is_err());
+        fs::write(&path, b"x").unwrap();
+        let mut byte = [0];
+        assert_eq!((lazy.read(&mut byte).unwrap(), byte), (1, *b"x"));
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::autobahn::{
     hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitQc, CommitVote, FullCommitQc,
     FullProposal, FullTimeoutVote, Hash, LaneQc, LaneRange, MsgKind, Payload, PrepareQc,
     PrepareVote, Proposal, PublicKey, RoadBlockHeader, Signature, SignedAppVote, SignedBlockHeader,
-    SignedCommitVote, SignedPrepareVote, SignedTimeoutVote, TimeoutQc, Timestamp,
+    SignedCommitVote, SignedPrepareVote, SignedTimeoutVote, StateSyncProof, TimeoutQc, Timestamp,
 };
 use crate::ed25519;
 
@@ -386,6 +386,28 @@ pub fn verify_app_qc(q: &AppQc, ep: &Epoch) -> Result<AppProposal> {
     ep.committee
         .verify_qc(&msg_hash(MsgKind::AppVote, p), &q.sigs)?;
     Ok(p.clone())
+}
+
+/// Verifies a state sync proof and returns its road and the app hash the
+/// AppQC certifies after it.
+pub fn verify_state_sync_proof(p: &StateSyncProof, ep: &Epoch) -> Result<(Road, Hash)> {
+    let road = verify_full_commit_qc(req(p.commit_qc.as_ref(), "commit_qc")?, ep)?;
+    if p.lane_blocks.len() != road.header_hashes.len() {
+        bail!(
+            "{} lane blocks for {} headers",
+            p.lane_blocks.len(),
+            road.header_hashes.len()
+        );
+    }
+    for (b, want) in p.lane_blocks.iter().zip(&road.header_hashes) {
+        verify_block(b, want)?;
+    }
+    let app = verify_app_qc(req(p.app_qc.as_ref(), "app_qc")?, ep)?;
+    if app.road_index != Some(road.index()) {
+        bail!("AppQC of another road");
+    }
+    let app_hash = bytes::<32>(&app.app_hash, "app_hash")?;
+    Ok((road, app_hash))
 }
 
 /// Verifies a signed app vote; returns its signer and the vote in canonical
@@ -810,6 +832,31 @@ pub(crate) mod tests {
         }
         let p = verify_app_qc(&g.app_qc, &g.epoch).unwrap();
         assert_eq!((p.road_index, p.epoch_index), (Some(150), Some(3)));
+    }
+
+    #[test]
+    fn verifies_state_sync_proofs() {
+        let proof = |g: Golden| StateSyncProof {
+            commit_qc: Some(g.fqc),
+            lane_blocks: g.blocks,
+            app_qc: Some(g.app_qc),
+        };
+        let g = golden();
+        let (epoch, want) = (g.epoch.clone(), g.app_qc.vote.clone().unwrap().app_hash);
+        let (road, app_hash) = verify_state_sync_proof(&proof(g), &epoch).unwrap();
+        assert_eq!((road.index(), Some(app_hash.to_vec())), (150, want));
+
+        let tampers: [fn(&mut StateSyncProof); 4] = [
+            |p| drop(p.lane_blocks.pop()),
+            |p| p.lane_blocks[0].payload.as_mut().unwrap().txs.push(vec![1]),
+            |p| p.app_qc.as_mut().unwrap().vote.as_mut().unwrap().road_index = Some(151),
+            |p| p.app_qc = None,
+        ];
+        for tamper in tampers {
+            let mut p = proof(golden());
+            tamper(&mut p);
+            assert!(verify_state_sync_proof(&p, &epoch).is_err());
+        }
     }
 
     #[test]

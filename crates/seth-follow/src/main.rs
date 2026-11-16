@@ -245,10 +245,6 @@ impl Chain {
         };
         self.tip = executed.tip;
         self.head = Some(road);
-        if let Some(v) = &self.validator {
-            v.app_vote(index, executed.tip.app_hash);
-            v.executed(index, |sender| self.state.nonce(sender));
-        }
         self.computed.insert(
             index,
             Computed {
@@ -303,6 +299,17 @@ impl Chain {
     /// [`KEEP`] roads are unchecked and none queued will check once they run.
     fn awaits_app_qc(&self) -> bool {
         self.unchecked() >= KEEP / 2 && self.signed.range(self.next..).next().is_none()
+    }
+
+    /// Hands the executed head to this committee member, which votes for it
+    /// and learns its senders' nonces. It takes only shared access, so reads
+    /// go on while the member waits for its own lock.
+    fn hand_off(&self) {
+        let (Some(v), Some(head)) = (&self.validator, &self.head) else {
+            return;
+        };
+        v.app_vote(head.number, self.tip.app_hash);
+        v.executed(head.number, |sender| self.state.nonce(sender));
     }
 
     /// Checks the queued AppQCs whose roads have executed.
@@ -1095,7 +1102,11 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 }
                 chain.finish_save(false)?;
             }
-            rpc.chain().record_head()?;
+            {
+                let chain = rpc.chain();
+                chain.hand_off();
+                chain.record_head()?;
+            }
             // The save covers the head, so it starts once the head is recorded.
             {
                 let mut chain = rpc.chain_mut();

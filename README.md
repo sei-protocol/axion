@@ -28,11 +28,11 @@ docker run -v "$PWD/autobahn.json:/etc/seth/autobahn.json:ro" \
   -p 9464:9464 seth-follow /etc/seth/autobahn.json --genesis /etc/seth/genesis.json --data /data --metrics 0.0.0.0:9464
 ```
 
-`--genesis FILE` is the network's genesis file. Every road executes at its `consensus_params.block.max_gas` gas limit, as on sei-chain. The executed chain otherwise defaults to giga-testnet-0's: `--chain-id` sets the EVM chain ID, which sei-chain derives from the Cosmos chain ID (713714 for any chain it does not list).
+`--genesis FILE` is the network's genesis file. Every road executes at its `consensus_params.block.max_gas` gas limit, as on sei-chain. The EVM chain ID is `autobahn.json`'s `evm_chain_id`, which it must set, and its `evm_alloc`, when set, gives the listed accounts their wei at the genesis `initial_height` while every other account starts with no state instead of 2^200 wei, as on sei-chain.
 
 `--metrics` serves Prometheus metrics: the next and last checked road, execution and save time, and peer switches. A committee member also serves `seth_validator_*` series: the last finalised road, proposals and votes it sent, and its lane blocks with their time to finality.
 
-With `--data` the follower refuses to start if its state followed a different genesis committee or first road from `autobahn.json`, or a different `--chain-id` or genesis `max_gas`, or if its state was saved without them. `--history ROADS` keeps the last ROADS roads of block history, 100,000 by default, dropping older ones as it opens and records; their transactions are indexed in memory. Without `--history`, it refuses to open a history holding more roads than the default rather than drop them.
+With `--data` the follower refuses to start if its state followed a different genesis committee or first road from `autobahn.json`, or a different `evm_chain_id`, `evm_alloc` or genesis `max_gas`, or if its state was saved without them. `--history ROADS` keeps the last ROADS roads of block history, 4,320,000 by default (sei-chain's default lookback window), dropping older ones as it opens and records; their transactions are indexed on disk beside them. Without `--history`, it refuses to open a history holding more roads than the default rather than drop them.
 
 `--rpc host:port` serves Ethereum JSON-RPC over HTTP and WebSocket from the executed state. With `--data` it also serves the blocks, transactions, receipts and logs it executed. `--forward URL` sends `eth_sendRawTransaction` on to that JSON-RPC server, typically a validator's EVM RPC, and passes back its answer; without it the follower takes no transactions unless it runs as a committee member.
 

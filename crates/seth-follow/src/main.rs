@@ -643,8 +643,18 @@ fn fail_read<T>(e: impl std::fmt::Display) -> Option<T> {
     None
 }
 
+/// The most threads roads execute on unless `RAYON_NUM_THREADS` says
+/// otherwise. At the loads measured, more threads only spin waiting for work.
+const EXEC_THREADS: usize = 8;
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    if env::var_os("RAYON_NUM_THREADS").is_none() {
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(cores.min(EXEC_THREADS))
+            .build_global();
+    }
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

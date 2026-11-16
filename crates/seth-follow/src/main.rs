@@ -539,6 +539,9 @@ impl Chain {
         METRICS.saves.fetch_add(1, Relaxed);
         self.saved = saving.road;
         self.saved_checked = saving.checked;
+        // The layer holds every row the save wrote; freeing them would hold
+        // the chain for tens of milliseconds.
+        thread::spawn(move || drop(saving.layer));
         Ok(())
     }
 

@@ -71,7 +71,7 @@ const UNBONDING_ENTRY_SLOTS: u64 = 3;
 // QueueBounds, and the completionTime every queue entry begins with.
 const QUEUE_HEAD: Member = Member(0, 0);
 const QUEUE_TAIL: Member = Member(0, 8);
-const QUEUE_COMPLETION_TIME: Member = Member(0, 0);
+pub const QUEUE_COMPLETION_TIME: Member = Member(0, 0);
 
 // UnbondingQueueEntry.
 const UQ_DELEGATOR: Member = Member(0, 8);

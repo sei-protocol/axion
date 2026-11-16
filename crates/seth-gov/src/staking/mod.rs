@@ -2,11 +2,13 @@
 
 pub mod dec;
 mod delegation;
+pub mod endblock;
 mod methods;
 pub mod storage;
 
 use alloy_primitives::{address, keccak256, Address, U256};
 
+pub use endblock::end_block;
 pub use methods::{required_gas, run};
 
 pub const ADDRESS: Address = address!("0000000000000000000000000000000000001005");

@@ -1,7 +1,8 @@
-// Prints seeded random calls to the evmonly staking precompile with what each
-// one returned, logged and changed, the vectors in
-// crates/seth-gov/tests/testdata/staking_calls.json. Run from a sei-chain
-// checkout as parity/run.sh copies this directory: go run ./_seth_parity/stakingcalls
+// Prints seeded random calls to the evmonly staking precompile, each followed
+// by its block's EndBlock, with what each returned, logged, failed and
+// changed: the vectors in crates/seth-gov/tests/testdata/staking_calls.json.
+// Run from a sei-chain checkout as parity/run.sh copies this directory:
+// go run ./_seth_parity/stakingcalls
 package main
 
 import (
@@ -151,6 +152,10 @@ type call struct {
 	Error        string         `json:"error"`
 	Logs         []log          `json:"logs"`
 	Changed      state          `json:"changed"`
+	// EndBlockFailures and EndBlockChanged are what the block's EndBlock
+	// reported and changed after the call.
+	EndBlockFailures []string `json:"endBlockFailures"`
+	EndBlockChanged  state    `json:"endBlockChanged"`
 }
 
 type vectors struct {
@@ -260,6 +265,7 @@ func main() {
 		c.ReadOnly, c.DelegateCall = rng.Intn(40) == 0, rng.Intn(40) == 0
 		c.Input = input
 		run(p, block, st, &c)
+		endBlock(p, block, st, &c)
 		out.Calls = append(out.Calls, c)
 	}
 	enc := json.NewEncoder(os.Stdout)
@@ -301,6 +307,17 @@ func run(p staking.Precompile, block precompiles.BlockContext, st *memState, c *
 	st.snaps = nil
 	c.Output = output
 	c.Changed = diff(before, st)
+}
+
+func endBlock(p staking.Precompile, block precompiles.BlockContext, st *memState, c *call) {
+	before := st.copyState()
+	failures, err := p.EndBlock(block, st)
+	must(err)
+	for _, f := range failures {
+		c.EndBlockFailures = append(c.EndBlockFailures, f.Error())
+	}
+	st.snaps = nil
+	c.EndBlockChanged = diff(before, st)
 }
 
 func pack(method string, args ...interface{}) []byte {

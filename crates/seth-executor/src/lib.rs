@@ -6,9 +6,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Bound::{Included, Unbounded};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use alloy_primitives::{keccak256, Address, Bloom, Bytes, B256, U256};
+use alloy_primitives::{keccak256, map, Address, Bloom, Bytes, B256, U256};
 use rayon::prelude::*;
 use revm::state::Bytecode;
 use seth_engine::{
@@ -117,6 +117,9 @@ pub struct FlatState {
     /// Analyzed once, and content addressed, so the entry of code since
     /// replaced stays valid.
     code_by_hash: BTreeMap<[u8; 32], Bytecode>,
+    /// Blocks applied, so [`Pending`] rows apply only on the state they were
+    /// staged on.
+    version: u64,
 }
 
 impl fmt::Debug for FlatState {
@@ -228,33 +231,70 @@ impl FlatState {
     }
 
     pub fn balance(&self, addr: &[u8; 20]) -> U256 {
-        self.account_row(addr)
-            .map(|row| U256::from_be_slice(&row.balance))
-            .unwrap_or(U256::ZERO)
+        self.view().balance(addr)
     }
 
     pub fn nonce(&self, addr: &[u8; 20]) -> u64 {
-        self.account_row(addr)
-            .map(|row| u64::from_be_bytes(row.nonce))
-            .unwrap_or(0)
+        self.view().nonce(addr)
     }
 
     pub fn code(&self, addr: &[u8; 20]) -> Vec<u8> {
-        self.row(&flat::physical_key("evm", &code_key(addr)).1)
-            .and_then(|row| row.1.get(9..).map(ToOwned::to_owned))
-            .unwrap_or_default()
+        self.view().code(addr)
     }
 
     pub fn code_hash(&self, addr: &[u8; 20]) -> Option<[u8; 32]> {
-        self.account_row(addr)
-            .map(|row| row.code_hash)
-            .filter(|hash| *hash != [0; 32])
+        self.view().code_hash(addr)
     }
 
     pub fn storage(&self, addr: &[u8; 20], slot: &[u8; 32]) -> [u8; 32] {
-        self.row(&flat::physical_key("evm", &storage_key(addr, slot)).1)
-            .and_then(|row| row.1.get(9..).and_then(|value| value.try_into().ok()))
-            .unwrap_or([0; 32])
+        self.view().storage(addr, slot)
+    }
+
+    /// This state as execution reads it.
+    pub fn view(&self) -> View<'_> {
+        View {
+            state: self,
+            pending: None,
+        }
+    }
+
+    /// This state as it reads once `pending`, staged on it, applies.
+    pub fn after<'a>(&'a self, pending: &'a Pending) -> View<'a> {
+        pending.index();
+        View {
+            state: self,
+            pending: Some(pending),
+        }
+    }
+
+    /// Applies `pending`, staged on this state. On error the state is
+    /// unchanged.
+    pub fn apply_pending(&mut self, pending: Pending) -> Result<(), String> {
+        if pending.version != self.version {
+            return Err(format!(
+                "rows staged on state version {} cannot apply on version {}",
+                pending.version, self.version
+            ));
+        }
+        self.lattice.merge(pending.delta());
+        for (key, _, new) in pending.changes {
+            if self.base.is_some() {
+                if new.is_some() {
+                    self.deleted.remove(&key);
+                } else {
+                    self.deleted.insert(key.clone());
+                }
+            }
+            match new {
+                Some(row) => self.entries.insert(key, row),
+                None => self.entries.remove(&key),
+            };
+        }
+        for (hash, code) in pending.code {
+            self.code_by_hash.entry(hash).or_insert(code);
+        }
+        self.version += 1;
+        Ok(())
     }
 
     /// Applies one block of writes. On error the state is unchanged.
@@ -269,78 +309,8 @@ impl FlatState {
         height: u64,
         writes: &[flat::Write],
     ) -> Result<(), String> {
-        let parallel = writes.len() >= PARALLEL_WRITES;
-        let mut parts = if parallel {
-            writes
-                .par_iter()
-                .map(|write| flat::part(store, write))
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            writes
-                .iter()
-                .map(|write| flat::part(store, write))
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        parts.par_sort_by(|left, right| left.key().cmp(right.key()));
-        let updates = flat::group(parts);
-        let with_old = |update: &flat::Update| {
-            let key = update.key().to_vec();
-            let old = self.row(&key).map(Cow::into_owned);
-            (key, old)
-        };
-        let before = if parallel {
-            updates.par_iter().map(with_old).collect()
-        } else {
-            updates.iter().map(with_old).collect::<Vec<_>>()
-        };
-        let change = |(update, (_, old)): (flat::Update, &(Vec<u8>, Option<Row>))| {
-            update.into_change(height, old.as_ref().map(|(_, value)| value.as_slice()))
-        };
-        let changes = if parallel {
-            updates.into_par_iter().zip(&before).map(change).collect()
-        } else {
-            updates
-                .into_iter()
-                .zip(&before)
-                .map(change)
-                .collect::<Result<Vec<_>, _>>()
-        };
-        flat::apply_changes(&mut self.entries, changes?);
-        let entries = &self.entries;
-        let add_delta = |mut delta: LtHash, (key, old): &(Vec<u8>, Option<Row>)| {
-            let old = old.as_ref().map(|(_, value)| value.as_slice());
-            let new = entries.get(key).map(|(_, value)| value.as_slice());
-            if old != new {
-                delta.update(key, old, new);
-            }
-            delta
-        };
-        let delta = if before.len() < PARALLEL_WRITES {
-            before.iter().fold(LtHash::new(), add_delta)
-        } else {
-            before
-                .par_iter()
-                .fold(LtHash::new, add_delta)
-                .reduce(LtHash::new, |mut left, right| {
-                    left.merge(&right);
-                    left
-                })
-        };
-        self.lattice.merge(&delta);
-        for (key, _) in &before {
-            let row = self.entries.get(key);
-            if let Some((hash, code)) = row.and_then(|(_, value)| code_entry(key, value)) {
-                self.code_by_hash.entry(hash).or_insert(code);
-            }
-            if self.base.is_some() {
-                if row.is_some() {
-                    self.deleted.remove(key);
-                } else {
-                    self.deleted.insert(key.clone());
-                }
-            }
-        }
-        Ok(())
+        let pending = self.view().stage(height, &[(store, writes)])?;
+        self.apply_pending(pending)
     }
 
     pub fn with_account(
@@ -399,11 +369,214 @@ impl FlatState {
         state.apply(height, &writes)?;
         Ok(state)
     }
+}
+
+/// A row change one block makes: the physical key, and its row before and
+/// after.
+pub type RowChange = (Vec<u8>, Option<Row>, Option<Row>);
+
+/// One block's row changes, read through a [`View`] but not yet applied, so
+/// the next block can execute on them while their lattice delta and the
+/// block's hashes are computed.
+#[derive(Debug)]
+pub struct Pending {
+    /// The [`FlatState`] version they apply on.
+    version: u64,
+    /// One per physical key, in key order.
+    changes: Vec<RowChange>,
+    code: BTreeMap<[u8; 32], Bytecode>,
+    delta: OnceLock<LtHash>,
+    /// Where each key is in `changes`, built for a block reading through them.
+    index: OnceLock<map::HashMap<Box<[u8]>, usize>>,
+}
+
+impl Pending {
+    /// The changed rows, in physical key order.
+    pub fn changes(&self) -> &[RowChange] {
+        &self.changes
+    }
+
+    /// The row at `key` once these changes apply, if they change it.
+    fn get(&self, key: &[u8]) -> Option<Option<&Row>> {
+        let at = match self.index.get() {
+            Some(index) => *index.get(key)?,
+            None => self
+                .changes
+                .binary_search_by(|(changed, _, _)| changed.as_slice().cmp(key))
+                .ok()?,
+        };
+        Some(self.changes[at].2.as_ref())
+    }
+
+    fn index(&self) {
+        self.index.get_or_init(|| {
+            self.changes
+                .par_iter()
+                .enumerate()
+                .map(|(at, (key, _, _))| (key.clone().into_boxed_slice(), at))
+                .collect()
+        });
+    }
+
+    /// What applying these changes adds to the lattice, computed once.
+    pub fn delta(&self) -> &LtHash {
+        self.delta.get_or_init(|| {
+            let add = |mut delta: LtHash, (key, old, new): &RowChange| {
+                let old = old.as_ref().map(|(_, value)| value.as_slice());
+                let new = new.as_ref().map(|(_, value)| value.as_slice());
+                if old != new {
+                    delta.update(key, old, new);
+                }
+                delta
+            };
+            if self.changes.len() < PARALLEL_WRITES {
+                self.changes.iter().fold(LtHash::new(), add)
+            } else {
+                self.changes.par_iter().fold(LtHash::new, add).reduce(
+                    LtHash::new,
+                    |mut left, right| {
+                        left.merge(&right);
+                        left
+                    },
+                )
+            }
+        })
+    }
+}
+
+/// A [`FlatState`] as execution reads it, optionally with a [`Pending`]
+/// block's changes over it.
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    state: &'a FlatState,
+    pending: Option<&'a Pending>,
+}
+
+impl<'a> View<'a> {
+    /// The row at physical key `key`.
+    pub fn row(&self, key: &[u8]) -> Option<Cow<'a, Row>> {
+        match self.pending.and_then(|pending| pending.get(key)) {
+            Some(row) => row.map(Cow::Borrowed),
+            None => self.state.row(key),
+        }
+    }
+
+    pub fn balance(&self, addr: &[u8; 20]) -> U256 {
+        self.account_row(addr)
+            .map(|row| U256::from_be_slice(&row.balance))
+            .unwrap_or(U256::ZERO)
+    }
+
+    pub fn nonce(&self, addr: &[u8; 20]) -> u64 {
+        self.account_row(addr)
+            .map(|row| u64::from_be_bytes(row.nonce))
+            .unwrap_or(0)
+    }
+
+    pub fn code(&self, addr: &[u8; 20]) -> Vec<u8> {
+        self.row(&flat::physical_key("evm", &code_key(addr)).1)
+            .and_then(|row| row.1.get(9..).map(ToOwned::to_owned))
+            .unwrap_or_default()
+    }
+
+    pub fn code_hash(&self, addr: &[u8; 20]) -> Option<[u8; 32]> {
+        self.account_row(addr)
+            .map(|row| row.code_hash)
+            .filter(|hash| *hash != [0; 32])
+    }
+
+    pub fn storage(&self, addr: &[u8; 20], slot: &[u8; 32]) -> [u8; 32] {
+        self.row(&flat::physical_key("evm", &storage_key(addr, slot)).1)
+            .and_then(|row| row.1.get(9..).and_then(|value| value.try_into().ok()))
+            .unwrap_or([0; 32])
+    }
+
+    /// Reads one block's writes to each store at `height` against this view
+    /// into the rows they change, without applying them. Writes to one store
+    /// apply in order.
+    pub fn stage(&self, height: u64, stores: &[(&str, &[flat::Write])]) -> Result<Pending, String> {
+        let writes = stores
+            .iter()
+            .flat_map(|(store, writes)| writes.iter().map(move |write| (*store, write)))
+            .collect::<Vec<_>>();
+        let parallel = writes.len() >= PARALLEL_WRITES;
+        fn part<'w>(&(store, write): &(&str, &'w flat::Write)) -> Result<flat::Part<'w>, String> {
+            flat::part(store, write)
+        }
+        let mut parts = if parallel {
+            writes.par_iter().map(part).collect::<Result<Vec<_>, _>>()?
+        } else {
+            writes.iter().map(part).collect::<Result<Vec<_>, _>>()?
+        };
+        parts.par_sort_by(|left, right| left.key().cmp(right.key()));
+        let updates = flat::group(parts);
+        let change = |update: flat::Update| -> Result<RowChange, String> {
+            let old = self.row(update.key()).map(Cow::into_owned);
+            let (key, new) =
+                update.into_change(height, old.as_ref().map(|(_, value)| value.as_slice()))?;
+            Ok((key, old, new))
+        };
+        let changes = if parallel {
+            updates
+                .into_par_iter()
+                .map(change)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            updates
+                .into_iter()
+                .map(change)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let code = changes
+            .iter()
+            .filter_map(|(key, _, new)| new.as_ref().and_then(|(_, value)| code_entry(key, value)))
+            .collect();
+        Ok(Pending {
+            version: self
+                .pending
+                .map_or(self.state.version, |pending| pending.version + 1),
+            changes,
+            code,
+            delta: OnceLock::new(),
+            index: OnceLock::new(),
+        })
+    }
 
     fn account_row(&self, addr: &[u8; 20]) -> Option<flat::AccountRow> {
         let key = flat::physical_key("evm", &nonce_key(addr)).1;
         self.row(&key)
             .and_then(|row| flat::AccountRow::parse(&row.1))
+    }
+
+    fn analyzed_code(&self, hash: &[u8; 32]) -> Option<&'a Bytecode> {
+        self.pending
+            .and_then(|pending| pending.code.get(hash))
+            .or_else(|| self.state.code_by_hash.get(hash))
+    }
+
+    fn storage_slots(&self, addr: &[u8; 20]) -> BTreeSet<[u8; 32]> {
+        let mut slots = self.state.storage_slots(addr);
+        let Some(pending) = self.pending else {
+            return slots;
+        };
+        let prefix = [&b"evm/\x03"[..], addr].concat();
+        let from = pending
+            .changes
+            .partition_point(|(key, _, _)| key.as_slice() < prefix.as_slice());
+        for (key, _, new) in pending.changes[from..]
+            .iter()
+            .take_while(|(key, _, _)| key.starts_with(&prefix))
+        {
+            let Some(slot) = key.get(25..).and_then(|slot| slot.try_into().ok()) else {
+                continue;
+            };
+            if new.is_some() {
+                slots.insert(slot);
+            } else {
+                slots.remove(&slot);
+            }
+        }
+        slots
     }
 }
 
@@ -413,7 +586,7 @@ pub type Absent = dyn Fn(Address) -> Option<AccountInfo> + Sync;
 /// FlatState as execution sees it: an account with no row reads as `absent`
 /// says.
 struct WithAbsent<'a> {
-    state: &'a FlatState,
+    state: View<'a>,
     absent: &'a Absent,
 }
 
@@ -425,7 +598,7 @@ impl PreState for WithAbsent<'_> {
     }
 
     fn storage(&self, address: Address, slot: U256) -> U256 {
-        PreState::storage(self.state, address, slot)
+        PreState::storage(&self.state, address, slot)
     }
 
     fn code_by_hash(&self, code_hash: B256) -> Bytecode {
@@ -435,11 +608,25 @@ impl PreState for WithAbsent<'_> {
 
 impl PreState for FlatState {
     fn account(&self, address: Address) -> Option<AccountInfo> {
+        self.view().account(address)
+    }
+
+    fn code_by_hash(&self, code_hash: B256) -> Bytecode {
+        self.view().code_by_hash(code_hash)
+    }
+
+    fn storage(&self, address: Address, slot: U256) -> U256 {
+        PreState::storage(&self.view(), address, slot)
+    }
+}
+
+impl PreState for View<'_> {
+    fn account(&self, address: Address) -> Option<AccountInfo> {
         let addr = address.into_array();
         let row = self.account_row(&addr);
         let code = match row
             .as_ref()
-            .and_then(|row| self.code_by_hash.get(&row.code_hash))
+            .and_then(|row| self.analyzed_code(&row.code_hash))
         {
             Some(code) => Some(code.clone()),
             None => {
@@ -466,15 +653,13 @@ impl PreState for FlatState {
     }
 
     fn code_by_hash(&self, code_hash: B256) -> Bytecode {
-        let code_hash: [u8; 32] = code_hash.into();
-        self.code_by_hash
-            .get(&code_hash)
+        self.analyzed_code(&code_hash.into())
             .cloned()
             .unwrap_or_default()
     }
 
     fn storage(&self, address: Address, slot: U256) -> U256 {
-        U256::from_be_slice(&FlatState::storage(
+        U256::from_be_slice(&View::storage(
             self,
             &address.into_array(),
             &slot.to_be_bytes(),
@@ -593,7 +778,7 @@ pub fn plan_block(
     plan_decoded(
         engine,
         natives,
-        state,
+        state.view(),
         absent,
         &block.context,
         &decoded,
@@ -626,7 +811,7 @@ pub fn admit(raw: &[u8], chain: &ChainSpec, base_fee: u64) -> Result<DecodedTx, 
 pub fn plan_decoded(
     engine: &dyn Engine,
     natives: &dyn Natives,
-    state: &FlatState,
+    state: View<'_>,
     absent: &Absent,
     context: &BlockContext,
     decoded: &[DecodedTx],
@@ -840,7 +1025,7 @@ fn receipt(
 }
 
 fn diff_writes(
-    original: &FlatState,
+    original: View<'_>,
     absent: &Absent,
     changes: &BTreeMap<Address, AccountChange>,
 ) -> Result<Vec<flat::Write>, BlockError> {
@@ -871,7 +1056,7 @@ fn diff_writes(
 }
 
 fn account_writes(
-    original: &FlatState,
+    original: View<'_>,
     absent: &Absent,
     address: &Address,
     change: &AccountChange,
@@ -1164,6 +1349,61 @@ mod tests {
         state.apply(2, &updates).expect("update and delete");
         let recomputed = FlatState::from_entries(state.entries().clone());
         assert_eq!(state.checksum(), recomputed.checksum());
+    }
+
+    #[test]
+    fn pending_rows_read_and_apply_as_applied_ones() {
+        let (addr, slot) = ([7; 20], [1; 32]);
+        let mut state =
+            FlatState::with_account(1, addr, U256::from(5), 1, vec![0x60], [(slot, [2; 32])])
+                .expect("genesis");
+        let balance = |seed: u8, value: Option<Vec<u8>>| flat::Write {
+            key: balance_key(&[seed; 20]).to_vec(),
+            value,
+        };
+        let storage = |slot: [u8; 32], value: Option<[u8; 32]>| flat::Write {
+            key: storage_key(&addr, &slot).to_vec(),
+            value: value.map(|v| v.to_vec()),
+        };
+        let first = (1..=PARALLEL_WRITES as u8 * 2)
+            .map(|seed| balance(seed, Some(vec![seed; 32])))
+            .chain([storage(slot, None), storage([3; 32], Some([4; 32]))])
+            .collect::<Vec<_>>();
+        let second = (1..=PARALLEL_WRITES as u8)
+            .map(|seed| balance(seed, (seed % 2 == 0).then(|| vec![0xee; 32])))
+            .chain([storage([3; 32], Some([5; 32]))])
+            .collect::<Vec<_>>();
+        let mut applied = state.clone();
+        applied.apply(2, &first).expect("first");
+
+        let pending = state.view().stage(2, &[("evm", &first)]).expect("stage");
+        let view = state.after(&pending);
+        for seed in [1, 2, PARALLEL_WRITES as u8 * 2] {
+            assert_eq!(view.balance(&[seed; 20]), applied.balance(&[seed; 20]));
+        }
+        assert_eq!(view.storage(&addr, &slot), [0; 32]);
+        assert_eq!(view.storage(&addr, &[3; 32]), [4; 32]);
+        assert_eq!(view.storage_slots(&addr), applied.storage_slots(&addr));
+        assert_eq!(
+            PreState::account(&view, Address::from(addr)),
+            PreState::account(&applied, Address::from(addr))
+        );
+        let next = view
+            .stage(3, &[("evm", &second)])
+            .expect("stage on pending");
+        applied.apply(3, &second).expect("second");
+
+        let mut out_of_order = state.clone();
+        assert!(out_of_order.apply_pending(next).is_err());
+        assert_eq!(out_of_order.checksum(), state.checksum());
+        let next = state
+            .after(&pending)
+            .stage(3, &[("evm", &second)])
+            .expect("stage on pending");
+        state.apply_pending(pending).expect("first");
+        state.apply_pending(next).expect("second");
+        assert_eq!(state.entries(), applied.entries());
+        assert_eq!(state.checksum(), applied.checksum());
     }
 
     fn block(txs: Vec<Vec<u8>>) -> OrderedBlock {

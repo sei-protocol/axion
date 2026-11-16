@@ -4,6 +4,7 @@
 //! `ceiling <dirs> <road sizes> <threads>`, each a comma-separated list. Each
 //! dir holds `genesis.txt` and `txs.bin` from sei-load's offline generator.
 //! `SEQUENTIAL` runs without Block-STM and `MIN_GAS` overrides the gas floor.
+//! `PIPELINE=n` seals each road on `n` more threads while the next executes.
 
 use std::time::{Duration, Instant};
 use std::{env, fs};
@@ -12,7 +13,7 @@ use alloy_primitives::{hex, keccak256, U256};
 use seth_blockstm::BlockStm;
 use seth_engine::{Engine, Sequential};
 use seth_executor::FlatState;
-use seth_giga::block::{commit, decode, plan, Block, Network, Tip};
+use seth_giga::block::{apply, commit, decode, plan, seal_and_plan, Block, Executed, Network, Tip};
 use seth_state_layout::flat::Write;
 use seth_state_layout::{balance_key, code_hash_key, code_key, storage_key};
 
@@ -98,10 +99,23 @@ fn run(dir: &str, txs: &[Vec<u8>], road: usize, threads: usize, mut state: FlatS
     } else {
         &block_stm
     };
+    let sealer = env::var("PIPELINE").ok().map(|n| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n.parse().expect("PIPELINE"))
+            .build()
+            .expect("sealer")
+    });
     let network = Network::giga_testnet_0(u64::MAX / 4);
     let mut tip = Tip::default();
     let (mut d, mut p, mut c) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     let (mut n, mut failed, mut gas) = (0usize, 0usize, 0u64);
+    let mut done = |out: Executed, tip: &mut Tip| {
+        n += out.output.receipts.len();
+        failed += out.output.receipts.iter().filter(|r| !r.status).count();
+        gas += out.output.gas_used;
+        *tip = out.tip;
+    };
+    let mut ahead = None;
     let all = Instant::now();
     for (i, chunk) in txs.chunks(road).enumerate() {
         let height = i as u64 + 1;
@@ -114,17 +128,37 @@ fn run(dir: &str, txs: &[Vec<u8>], road: usize, threads: usize, mut state: FlatS
         let t0 = Instant::now();
         let decoded = decode(&network, block);
         let t1 = Instant::now();
-        let planned = plan(engine, &state, &network, &tip, decoded).expect("plan");
-        let t2 = Instant::now();
-        let out = commit(&mut state, &network, &tip, planned).expect("commit");
-        let t3 = Instant::now();
         d += t1 - t0;
-        p += t2 - t1;
-        c += t3 - t2;
-        n += chunk.len();
-        failed += out.output.receipts.iter().filter(|r| !r.status).count();
-        gas += out.output.gas_used;
-        tip = out.tip;
+        match (&sealer, ahead.take()) {
+            (Some(sealer), Some(last)) => {
+                let (sealed, next) =
+                    seal_and_plan(engine, sealer, &state, &network, &tip, &last, decoded);
+                let t2 = Instant::now();
+                let out = apply(&mut state, last, sealed.expect("seal")).expect("apply");
+                p += t2 - t1;
+                c += t2.elapsed();
+                done(out, &mut tip);
+                ahead = Some(next.expect("plan"));
+            }
+            (Some(_), None) => {
+                ahead = Some(plan(engine, &state, &network, &tip, decoded).expect("plan"));
+                p += t1.elapsed();
+            }
+            (None, _) => {
+                let planned = plan(engine, &state, &network, &tip, decoded).expect("plan");
+                let t2 = Instant::now();
+                let out = commit(&mut state, &network, &tip, planned).expect("commit");
+                p += t2 - t1;
+                c += t2.elapsed();
+                done(out, &mut tip);
+            }
+        }
+    }
+    if let Some(last) = ahead {
+        let t2 = Instant::now();
+        let out = commit(&mut state, &network, &tip, last).expect("commit");
+        c += t2.elapsed();
+        done(out, &mut tip);
     }
     let secs = all.elapsed().as_secs_f64();
     let per = |x: Duration| x.as_secs_f64() / n as f64 * 1e6;

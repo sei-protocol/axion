@@ -66,7 +66,8 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer host:port] [--first-road N] \
                      [--data DIR] [--metrics host:port] \
                      [--store redb|changelog] [--history ROADS|all] [--rpc host:port] [--forward URL] [--sequential] \
-                     [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] [--unsafe-skip-upgrades H[,H...]] \
+                     [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] \
+                     [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
                      --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS] \
                      [--tick-ms MS] [--mempool-txs N]]\n\n\
@@ -88,6 +89,10 @@ const QUEUED_APP_QCS: usize = 64;
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// Checked roads between saves of the state to `--data`.
 const SAVE_EVERY: u64 = 1000;
+/// How often the follow loop looks whether a save it waits for finished.
+const SAVE_POLL: Duration = Duration::from_millis(10);
+/// Roads between two snapshots without `--snapshot-every`.
+const SNAPSHOT_EVERY: u64 = 10 * SAVE_EVERY;
 /// Roads decoded ahead of the one executing.
 const DECODED_AHEAD: usize = 4;
 /// Why the follower refuses transactions sent to it without `--forward`.
@@ -171,6 +176,8 @@ struct Chain {
     /// The EVM RPC of each other member, which takes the transactions of the
     /// senders in its shard.
     routes: Routes,
+    /// Writes snapshots of the state, with `--snapshots`.
+    snapshots: Option<snapshot::Producer>,
     /// Hashes a road while the next one executes.
     sealer: ThreadPool,
 }
@@ -342,6 +349,13 @@ impl Chain {
 
     /// Checks an AppQC against the computed app hash, or queues it until its
     /// road executes.
+    fn receive_qc(&mut self, road: u64, signed: Hash, qc: &AppQc) -> std::result::Result<(), Halt> {
+        if let Some(s) = &mut self.snapshots {
+            s.signed(road, qc);
+        }
+        self.receive(road, signed)
+    }
+
     fn receive(&mut self, road: u64, signed: Hash) -> std::result::Result<(), Halt> {
         if road < self.next {
             return self.check(road, signed);
@@ -426,6 +440,9 @@ impl Chain {
         }
         self.checked = road;
         METRICS.checked_road.store(road, Relaxed);
+        if let Some(s) = &mut self.snapshots {
+            s.poll(road);
+        }
         Ok(())
     }
 
@@ -441,6 +458,12 @@ impl Chain {
     /// Whether enough roads have executed since the last save to save again.
     fn save_due(&self) -> bool {
         self.store.is_some() && self.next > self.saved + SAVE_EVERY
+    }
+
+    /// Whether the last road executed is to be snapshotted and not saved yet.
+    fn snapshot_due(&self) -> bool {
+        let road = self.next - 1;
+        self.saved < road && self.snapshots.as_ref().is_some_and(|s| s.wants(road))
     }
 
     /// Starts saving the state to `--data`, if set, with the roads not yet
@@ -498,6 +521,10 @@ impl Chain {
             .join()
             .map_err(|_| Halt::Fatal("saving the state panicked".into()))?
             .map_err(|e| Halt::Fatal(format!("saving the state: {e}")))?;
+        if let Some(s) = &mut self.snapshots {
+            s.saved(saving.road, &base);
+            s.poll(self.checked);
+        }
         self.state.unfreeze(&saving.layer, base);
         Metrics::add_nanos(&METRICS.save_nanos, saving.started.elapsed());
         METRICS.saves.fetch_add(1, Relaxed);
@@ -560,24 +587,47 @@ fn road_block(road: RoadBlock) -> Result<Block> {
     })
 }
 
+/// The FullCommitQC and lane blocks of a road, to prove a snapshot with.
+type Proving = (
+    seth_p2p::autobahn::FullCommitQc,
+    Vec<seth_p2p::autobahn::Block>,
+);
+
+/// Hands the producer of snapshots what proves `road`, if it came with it.
+fn keep_proving(rpc: &Rpc<Chain>, (road, proving): (Decoded, Option<Proving>)) -> Decoded {
+    if let Some((qc, blocks)) = proving {
+        if let Some(s) = &mut rpc.chain_mut().snapshots {
+            s.verified(road.block().height, qc, blocks);
+        }
+    }
+    road
+}
+
 /// Fetches roads from `follower` and decodes their transactions ahead of
-/// execution, until `roads` closes or a road fails to arrive.
+/// execution, until `roads` closes or a road fails to arrive. Those of every
+/// `snapshot_every`th road come with what proves them.
 async fn decode_roads<E: Epochs + Send + 'static>(
     mut follower: Follower<E>,
     network: Network,
-    roads: mpsc::Sender<Result<Decoded>>,
+    snapshot_every: Option<u64>,
+    roads: mpsc::Sender<Result<(Decoded, Option<Proving>)>>,
 ) {
     loop {
         let fetched = tokio::time::timeout(STALL, follower.next()).await;
         let block = match fetched {
-            Ok(road) => road.and_then(road_block),
+            Ok(road) => road.and_then(|road| {
+                let snapshotted =
+                    snapshot_every.is_some_and(|e| road.road.index().is_multiple_of(e));
+                let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
+                Ok((road_block(road)?, proving))
+            }),
             Err(_) => Err(Error::new(ErrorKind::TimedOut, "no road for a minute")),
         };
         let decoded = match block {
-            Ok(block) => {
+            Ok((block, proving)) => {
                 let network = network.clone();
                 let decoded = tokio::task::spawn_blocking(move || decode(&network, block));
-                decoded.await.map_err(invalid)
+                decoded.await.map(|d| (d, proving)).map_err(invalid)
             }
             Err(e) => Err(e),
         };
@@ -857,6 +907,8 @@ async fn run() -> std::result::Result<(), String> {
     let mut backend = Backend::Redb;
     let (mut dump, mut app_hash, mut history) = (None, None, None);
     let mut restore: Option<PathBuf> = None;
+    let mut snapshots: Option<PathBuf> = None;
+    let mut snapshot_every = SNAPSHOT_EVERY;
     let (mut skip_upgrades, mut test_upgrades) = (Vec::new(), false);
     let mut release_names = None;
     let (mut v_key, mut v_listen, mut v_addr, mut evm_rpc, mut genesis) =
@@ -890,6 +942,8 @@ async fn run() -> std::result::Result<(), String> {
             "--giga-test-upgrades" => test_upgrades = true,
             "--import" => dump = Some(PathBuf::from(value()?)),
             "--restore" => restore = Some(PathBuf::from(value()?)),
+            "--snapshots" => snapshots = Some(PathBuf::from(value()?)),
+            "--snapshot-every" => snapshot_every = positive(&value()?)?,
             "--app-hash" => {
                 let hash = hex::decode(value()?).ok().and_then(|h| h.try_into().ok());
                 app_hash = Some(hash.ok_or(USAGE)?);
@@ -933,6 +987,7 @@ async fn run() -> std::result::Result<(), String> {
     if dump.is_some() != app_hash.is_some()
         || (dump.is_some() || restore.is_some()) && data.is_none()
         || dump.is_some() && restore.is_some()
+        || snapshots.is_some() && (data.is_none() || matches!(backend, Backend::Changelog))
     {
         return Err(USAGE.into());
     }
@@ -943,6 +998,10 @@ async fn run() -> std::result::Result<(), String> {
             return Err(format!("{address} is not a validator in {config}"));
         }
     }
+    let snapshot_chain_id = snapshots.as_ref().map(|_| genesis::chain_id(&genesis));
+    let snapshot_chain_id = snapshot_chain_id
+        .transpose()
+        .map_err(|e| format!("{}: {e}", genesis.display()))?;
     let mut network = Network::giga_testnet_0(gas.max_gas);
     let autobahn = fs::read(&config).map_err(|e| format!("{config}: {e}"))?;
     network.evm.chain_id = evm_chain_id(&autobahn).map_err(|e| format!("{config}: {e}"))?;
@@ -990,6 +1049,7 @@ async fn run() -> std::result::Result<(), String> {
         history: history.unwrap_or(HISTORY),
         validator: None,
         routes,
+        snapshots: None,
         sealer: sealer()?,
     };
     // Without --history, an older history beyond the default is refused
@@ -1029,6 +1089,11 @@ async fn run() -> std::result::Result<(), String> {
             .epochs
             .reach(chain.next - 1, chain.checked + 1)
             .map_err(|e| at(&e))?;
+        if let Some((dir, chain_id)) = snapshots.zip(snapshot_chain_id) {
+            let producer =
+                snapshot::Producer::new(dir.clone(), chain_id, snapshot_every, first_road);
+            chain.snapshots = Some(producer.map_err(|e| format!("{}: {e}", dir.display()))?);
+        }
         let store: Arc<dyn Store> = Arc::from(store);
         chain.recorder = Some(Arc::new(Recorder::spawn(store.clone())));
         chain.store = Some(store);
@@ -1236,15 +1301,15 @@ async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> 
 /// [`KEEP`] roads of the last checked one.
 async fn await_app_qc(
     rpc: &Rpc<Chain>,
-    rx: &mut mpsc::Receiver<Result<(u64, Hash)>>,
+    rx: &mut mpsc::Receiver<Result<(u64, Hash, AppQc)>>,
 ) -> std::result::Result<(), Halt> {
     let checked = rpc.chain().checked;
     let qc = tokio::time::timeout(STALL, rx.recv())
         .await
         .map_err(|_| invalid(format!("no AppQC since road {checked}")))?;
-    let (road, hash) = qc.ok_or_else(|| invalid("AppQC stream ended"))??;
+    let (road, hash, qc) = qc.ok_or_else(|| invalid("AppQC stream ended"))??;
     let mut chain = rpc.chain_mut();
-    chain.receive(road, hash)?;
+    chain.receive_qc(road, hash, &qc)?;
     chain.settle()
 }
 
@@ -1263,7 +1328,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
     }
     let (others, other_runs): (Vec<_>, Vec<_>) =
         dials.join_all().await.into_iter().flatten().unzip();
-    let (tx, mut rx) = mpsc::channel::<Result<(u64, Hash)>>(QUEUED_APP_QCS);
+    let (tx, mut rx) = mpsc::channel::<Result<(u64, Hash, AppQc)>>(QUEUED_APP_QCS);
     let (epochs, from, next) = {
         let chain = rpc.chain();
         (chain.epochs.clone(), chain.checked + 1, chain.next)
@@ -1284,7 +1349,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                     let vote = verify_app_qc(&qc, &epoch).map_err(invalid)?;
                     let hash = vote.app_hash.unwrap_or_default().try_into();
                     let hash: Hash = hash.map_err(|_| invalid("app hash is not 32 bytes"))?;
-                    if tx.send(Ok((road, hash))).await.is_err() {
+                    if tx.send(Ok((road, hash, qc))).await.is_err() {
                         return Ok::<_, Error>(());
                     }
                 }
@@ -1300,8 +1365,15 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             .map_err(|_| Error::new(ErrorKind::TimedOut, "no FullCommitQC stream"))??;
         let follower = follower.with_others(others);
         let (roads_tx, mut roads) = mpsc::channel(DECODED_AHEAD);
-        let network = rpc.chain().network.clone();
-        let _decoding = Aborting(tokio::spawn(decode_roads(follower, network, roads_tx)));
+        let (network, every) = {
+            let chain = rpc.chain();
+            (
+                chain.network.clone(),
+                chain.snapshots.as_ref().map(|s| s.every()),
+            )
+        };
+        let decoding = decode_roads(follower, network, every, roads_tx);
+        let _decoding = Aborting(tokio::spawn(decoding));
         let (mut logged, mut logged_road) = (Instant::now(), next);
         // The road executed ahead on the state the last one left, and the
         // error that the stream ended with after it.
@@ -1329,13 +1401,14 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                         .recv()
                         .await
                         .ok_or_else(|| invalid("road stream ended"))??;
+                    let road = keep_proving(rpc, road);
                     rpc.chain().plan(road)
                 }
             };
             // A road already decoded executes while this one is hashed; one
             // still to come does not hold this one back.
             let next = match roads.try_recv() {
-                Ok(Ok(road)) => Some(road),
+                Ok(Ok(road)) => Some(keep_proving(rpc, road)),
                 Ok(Err(e)) => {
                     failed = Some(e.into());
                     None
@@ -1351,8 +1424,8 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 while chain.signed.len() < QUEUED_APP_QCS {
                     match rx.try_recv() {
                         Ok(qc) => {
-                            let (road, hash) = qc?;
-                            chain.receive(road, hash)?;
+                            let (road, hash, qc) = qc?;
+                            chain.receive_qc(road, hash, &qc)?;
                         }
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
@@ -1377,9 +1450,20 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 chain.record_head()?;
             }
             // The save covers the head, so it starts once the head is recorded.
+            // A snapshot needs a save of its own road, so it waits for a
+            // running one first, without holding RPC readers up.
+            while {
+                let chain = rpc.chain();
+                chain.snapshot_due() && chain.saving.as_ref().is_some_and(|s| !s.done.is_finished())
+            } {
+                tokio::time::sleep(SAVE_POLL).await;
+            }
             {
                 let mut chain = rpc.chain_mut();
-                if chain.save_due() {
+                if chain.snapshot_due() {
+                    chain.finish_save(true)?;
+                    chain.start_save();
+                } else if chain.save_due() {
                     chain.start_save();
                 }
             }
@@ -1490,6 +1574,7 @@ mod tests {
             recorder: None,
             validator: None,
             routes: HashMap::new(),
+            snapshots: None,
             sealer: sealer().unwrap(),
             saved: 0,
             saved_checked: 0,
@@ -1664,7 +1749,7 @@ mod tests {
     }
 
     #[test]
-    fn follows_on_from_a_restored_snapshot() {
+    fn follows_on_from_the_snapshot_it_wrote() {
         use seth_state_layout::{balance_key, flat::Write};
 
         let (epochs, proof, app_hash) = snapshot::tests::golden();
@@ -1692,10 +1777,43 @@ mod tests {
         run(&mut source, 150);
         // The app hash the committee signed for road 150.
         source.tip.app_hash = app_hash;
-        let archive = snapshot::tests::Archive::new(&source.state, 150, &proof).pack();
+        source.computed.get_mut(&150).unwrap().app = app_hash;
 
         let dir = env::temp_dir().join(format!("seth-follow-restored-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
+        let (data, snapshots) = (dir.join("source"), dir.join("snapshots"));
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&snapshots).unwrap();
+        for stale in [
+            "00000000000000000001.tar.zst",
+            "00000000000000000002.tar.zst",
+            "x.tmp",
+        ] {
+            fs::write(snapshots.join(stale), b"").unwrap();
+        }
+        let store = Backend::Redb.open(&data, Retention::ALL).unwrap();
+        source.store = Some(Arc::from(store));
+        let producer = snapshot::Producer::new(snapshots.clone(), "test".into(), 50, 1).unwrap();
+        source.snapshots = Some(producer);
+        let (qc, blocks) = (proof.commit_qc.clone().unwrap(), proof.lane_blocks.clone());
+        source.snapshots.as_mut().unwrap().verified(150, qc, blocks);
+        assert!(source.snapshot_due());
+        source.save().unwrap();
+        source
+            .receive_qc(150, app_hash, proof.app_qc.as_ref().unwrap())
+            .unwrap();
+        source.snapshots.as_mut().unwrap().wait();
+        let mut held: Vec<_> = fs::read_dir(&snapshots)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        held.sort();
+        assert_eq!(
+            held,
+            ["00000000000000000002.tar.zst", &snapshot::file_name(150)]
+        );
+        let archive = fs::read(snapshots.join(snapshot::file_name(150))).unwrap();
+        let dir = dir.join("restored");
         fs::create_dir_all(&dir).unwrap();
         let gas_limit = source.network.gas_limit;
         let (store, _) = snapshot::open(
@@ -1722,7 +1840,7 @@ mod tests {
         }
         restored.settle().unwrap();
         assert_eq!(restored.checked, 152);
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     #[test]

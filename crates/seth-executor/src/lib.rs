@@ -44,12 +44,22 @@ pub struct ChainSpec {
 /// A stored row: its database and value.
 pub type Row = (flat::Database, Vec<u8>);
 
+/// Called with a row and its key, until it fails.
+pub type Visit<'a> = &'a mut dyn FnMut(&[u8], &Row) -> Result<(), String>;
+
 /// Rows a [`FlatState`] reads when it holds no newer copy of them, such as a
 /// database on disk.
 pub trait Rows: Send + Sync {
     fn get(&self, key: &[u8]) -> Option<Row>;
     /// Every row whose key starts with `prefix`, in key order.
     fn prefixed(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Row)>;
+
+    /// Calls `f` with every row, in key order, until it fails.
+    fn each(&self, f: Visit<'_>) -> Result<(), String> {
+        self.prefixed(&[])
+            .iter()
+            .try_for_each(|(key, row)| f(key, row))
+    }
 }
 
 impl Rows for flat::Entries {

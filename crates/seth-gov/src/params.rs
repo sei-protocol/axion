@@ -131,6 +131,11 @@ pub static STAKING: Subspace = Subspace {
 
 static SUBSPACES: [&Subspace; 2] = [&GOV, &STAKING];
 
+/// The number of params across every subspace.
+pub fn key_count() -> usize {
+    SUBSPACES.iter().map(|s| s.params.len()).sum()
+}
+
 /// A subspace's values, in its params' order.
 type Values = Vec<U256>;
 

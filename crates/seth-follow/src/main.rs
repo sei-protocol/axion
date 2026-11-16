@@ -342,16 +342,15 @@ impl Chain {
         Ok(())
     }
 
-    /// Queues the last executed road to be recorded for the RPC's history.
-    fn record_head(&self) -> std::result::Result<(), Halt> {
+    /// The last executed road to record for the RPC's history, with its
+    /// recorder and the first road to keep. It is queued once the chain is
+    /// released, as the recorder may wait for room.
+    fn head_record(&self) -> Option<(Arc<Recorder>, Road, u64)> {
         let (Some(recorder), Some(road)) = (&self.recorder, &self.head) else {
-            return Ok(());
+            return None;
         };
-        let index = road.number;
-        let keep_from = (index + 1).saturating_sub(self.history);
-        recorder
-            .push(road.clone(), keep_from)
-            .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))
+        let keep_from = (road.number + 1).saturating_sub(self.history);
+        Some((recorder.clone(), road.clone(), keep_from))
     }
 
     /// Checks an AppQC against the computed app hash, or queues it until its
@@ -1449,10 +1448,16 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 }
                 chain.finish_save(false)?;
             }
-            {
+            let record = {
                 let chain = rpc.chain();
                 chain.hand_off()?;
-                chain.record_head()?;
+                chain.head_record()
+            };
+            if let Some((recorder, road, keep_from)) = record {
+                let index = road.number;
+                recorder
+                    .push(road, keep_from)
+                    .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
             }
             // The save covers the head, so it starts once the head is recorded.
             // A snapshot needs a save of its own road, so it waits for a
@@ -2277,6 +2282,54 @@ mod tests {
         let (road, index) = store.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
         assert_eq!((road.number, index), (5, 1));
         drop(recorder);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_the_history_up_to_a_save_through_a_crash() {
+        const DIR: &str = "SETH_FOLLOW_CRASH_DIR";
+        let saved = 2..=20;
+        if let Some(dir) = env::var_os(DIR) {
+            let store: Arc<dyn Store> =
+                Arc::new(RedbStore::open(Path::new(&dir), Retention::ALL).unwrap());
+            let recorder = Arc::new(Recorder::spawn(store.clone()));
+            let mut chain = chain();
+            chain.store = Some(store);
+            chain.recorder = Some(recorder.clone());
+            // The recorder makes roads 2 to 17 durable itself, and only the
+            // save makes 18 to 20 durable.
+            for number in saved.clone() {
+                recorder.push(road(number), 0).unwrap();
+                if number == 17 {
+                    recorder.flush().unwrap();
+                }
+            }
+            chain.save().unwrap();
+            recorder.push(road(21), 0).unwrap();
+            recorder.flush().unwrap();
+            std::process::abort();
+        }
+        let dir = env::temp_dir().join(format!("seth-follow-crash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::keeps_the_history_up_to_a_save_through_a_crash",
+            ])
+            .env(DIR, &dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        let store = RedbStore::open(&dir, Retention::ALL).unwrap();
+        assert!(store.load().unwrap().is_some());
+        for number in saved {
+            assert!(store.road(number).unwrap().is_some(), "road {number}");
+        }
+        // Recorded after the save and never made durable.
+        assert!(store.road(21).unwrap().is_none());
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -13,6 +13,10 @@ use crate::storage::{History, Result};
 /// Roads waiting beyond which recording another waits for the writer.
 const MAX_WAITING: usize = 1024;
 
+/// Roads written beyond which the writer makes them durable. A save makes
+/// every recorded road durable first, so it waits only on the roads since.
+const SYNC_EVERY: u64 = 16;
+
 pub struct Recorder {
     shared: Arc<Shared>,
     writer: Option<thread::JoinHandle<()>>,
@@ -139,6 +143,7 @@ impl Shared {
     /// are left.
     fn write(&self, history: &dyn History) {
         let mut queue = self.lock();
+        let mut unsynced = 0;
         loop {
             while queue.waiting.is_empty() && !queue.stopped {
                 queue = self.wait(queue);
@@ -151,7 +156,12 @@ impl Shared {
             let keep_from = queue.keep_from;
             drop(queue);
             let started = Instant::now();
-            let written = history.record(&roads, keep_from);
+            let mut written = history.record(&roads, keep_from);
+            unsynced += roads.len() as u64;
+            if written.is_ok() && unsynced >= SYNC_EVERY {
+                written = history.sync();
+                unsynced = 0;
+            }
             Metrics::add_nanos(&METRICS.record_nanos, started.elapsed());
             queue = self.lock();
             queue.writing = Arc::default();

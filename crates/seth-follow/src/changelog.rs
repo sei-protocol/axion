@@ -15,10 +15,11 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread;
 
 use seth_executor::{FlatState, Row, Rows};
+use seth_giga::apphash::Hash;
 use seth_giga::block::Tip;
 use seth_lthash::LtHash;
 
-use crate::storage::{self, Result, Retention, Split, State};
+use crate::storage::{self, crash, Result, Retention, Split, State};
 use crate::store::{array, database_byte, database_of, hashes, RedbHistory};
 use crate::Computed;
 
@@ -27,6 +28,7 @@ pub(crate) const DIR: &str = "state";
 const IMPORTING: &str = "importing-state";
 const TIPS: &str = "tips";
 const COMMITTEE: &str = "committee";
+const IMPORTED: &str = "imported";
 const LOG: &str = "log";
 const SNAPSHOT: &str = "snapshot";
 const LOCK: &str = "lock";
@@ -61,9 +63,17 @@ pub fn build(dir: &Path, build: impl FnOnce(&dyn State) -> Result<()>) -> Result
         return Err(e);
     }
     drop(built);
+    crash::point("built");
     remove_dir(&dir.join(DIR))?;
+    crash::point("removed");
     fs::rename(&path, dir.join(DIR))?;
+    crash::point("moved");
     Ok(File::open(dir)?.sync_all()?)
+}
+
+/// Whether `dir` holds an import that did not finish.
+pub(crate) fn importing(dir: &Path) -> bool {
+    dir.join(IMPORTING).exists()
 }
 
 /// The state kept in logs.
@@ -246,11 +256,20 @@ impl State for ChangelogState {
 
     fn start_at(&self, road: u64, tip: &Tip, lattice: &LtHash) -> Result<()> {
         let next = road.checked_add(1).ok_or("road out of range")?;
+        write_file(&self.dir, IMPORTED, &tip.app_hash)?;
         self.commit(encode_tip(
             (next, road, tip),
             lattice,
             &mut std::iter::empty(),
         ))
+    }
+
+    fn imported(&self) -> Result<Option<Hash>> {
+        match fs::read(self.dir.join(IMPORTED)) {
+            Ok(hash) => Ok(Some(hash.try_into().map_err(|_| "bad imported app hash")?)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn write<'a>(

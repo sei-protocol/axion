@@ -137,6 +137,8 @@ struct Chain {
     /// Records executed roads into the store's history.
     recorder: Option<Arc<Recorder>>,
     saved: u64,
+    /// The checked road of the last finished save.
+    saved_checked: u64,
     saving: Option<Saving>,
     /// Roads of history the store keeps for the RPC. Bounded, since their
     /// transactions are indexed in memory.
@@ -334,7 +336,7 @@ impl Chain {
             return Ok(());
         };
         self.epochs
-            .reach(head.number)
+            .reach(head.number, self.keep_from())
             .map_err(|e| Halt::Fatal(format!("registering epochs: {e}")))?;
         let Some(v) = &self.validator else {
             return Ok(());
@@ -387,6 +389,15 @@ impl Chain {
         Ok(())
     }
 
+    /// The oldest road a restart may resume checking at: the one after the
+    /// checked road of the last finished save, or of now without a store.
+    fn keep_from(&self) -> u64 {
+        match self.store {
+            Some(_) => self.saved_checked + 1,
+            None => self.checked + 1,
+        }
+    }
+
     /// Whether enough roads have executed since the last save to save again.
     fn save_due(&self) -> bool {
         self.store.is_some() && self.next > self.saved + SAVE_EVERY
@@ -427,6 +438,7 @@ impl Chain {
         self.saving = Some(Saving {
             layer,
             road: self.next - 1,
+            checked: self.checked,
             started: Instant::now(),
             done,
         });
@@ -450,6 +462,7 @@ impl Chain {
         Metrics::add_nanos(&METRICS.save_nanos, saving.started.elapsed());
         METRICS.saves.fetch_add(1, Relaxed);
         self.saved = saving.road;
+        self.saved_checked = saving.checked;
         Ok(())
     }
 
@@ -465,6 +478,7 @@ impl Chain {
 struct Saving {
     layer: Arc<Layer>,
     road: u64,
+    checked: u64,
     started: Instant,
     done: thread::JoinHandle<storage::Result<Arc<dyn Rows>>>,
 }
@@ -869,6 +883,7 @@ async fn run() -> std::result::Result<(), String> {
         store: None,
         recorder: None,
         saved: first_road - 1,
+        saved_checked: first_road - 1,
         saving: None,
         history: history.unwrap_or(HISTORY),
         validator: None,
@@ -900,8 +915,12 @@ async fn run() -> std::result::Result<(), String> {
             (chain.computed, chain.state, chain.saved) = (computed, state, next - 1);
             chain.head = store.road(next - 1).map_err(|e| at(&e))?;
         }
-        chain.epochs.reach(chain.next - 1).map_err(|e| at(&e))?;
-        chain.epochs.check(chain.next).map_err(|e| at(&e))?;
+        chain.saved_checked = chain.checked;
+        chain.epochs.check(chain.checked + 1).map_err(|e| at(&e))?;
+        chain
+            .epochs
+            .reach(chain.next - 1, chain.checked + 1)
+            .map_err(|e| at(&e))?;
         let store: Arc<dyn Store> = Arc::from(store);
         chain.recorder = Some(Arc::new(Recorder::spawn(store.clone())));
         chain.store = Some(store);
@@ -1324,6 +1343,7 @@ mod tests {
             routes: HashMap::new(),
             sealer: sealer().unwrap(),
             saved: 0,
+            saved_checked: 0,
             saving: None,
             history: HISTORY,
         }
@@ -1584,7 +1604,9 @@ mod tests {
         ];
         let mut want = FlatState::new();
         let mut chain = chain();
+        assert_eq!(chain.keep_from(), 7);
         chain.store = Some(store.clone());
+        assert_eq!(chain.keep_from(), 1);
         for (height, writes) in (1..).zip(&blocks) {
             want.apply(height, writes).unwrap();
             chain.state.apply(height, writes).unwrap();
@@ -1602,6 +1624,8 @@ mod tests {
             chain.save().unwrap();
             assert!(chain.state.entries().is_empty());
         }
+        chain.checked = 8;
+        assert_eq!(chain.keep_from(), 7);
         let (next, checked, tip, computed, state) = store.load().unwrap().unwrap();
         assert_eq!((next, checked), (9, 6));
         assert_eq!(

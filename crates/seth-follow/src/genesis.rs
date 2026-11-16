@@ -30,10 +30,12 @@ impl GasLimits {
             Value::Null => DEFAULT_MAX_GAS,
             _ => int(&params["block"]["max_gas"], "max_gas")?,
         };
+        // CometBFT allows 0 and -1 (no limit), but sei-tendermint's Autobahn
+        // setup refuses any max_gas that is not positive.
         let max_gas = u64::try_from(max_gas)
             .ok()
             .filter(|&gas| gas > 0)
-            .ok_or_else(|| invalid(format!("max_gas must be positive, got {max_gas}")))?;
+            .ok_or_else(|| invalid(format!("Autobahn needs a positive max_gas, got {max_gas}")))?;
         Ok(Self { max_gas })
     }
 }
@@ -56,7 +58,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_max_gas_as_sei_tendermint_does() {
+    fn reads_max_gas_as_autobahn_does() {
         let block = |max_gas: Value| json!({"consensus_params": {"block": {"max_gas": max_gas}}});
         let parse = |doc: Value| GasLimits::parse(&doc).map(|g| g.max_gas).ok();
         assert_eq!(parse(block(json!("35000000"))), Some(35_000_000));

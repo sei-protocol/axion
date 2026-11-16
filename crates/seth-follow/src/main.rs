@@ -23,10 +23,11 @@ use seth_executor::{AccountInfo, ChainSpec, FlatState, Layer, Receipt, Rows};
 use seth_giga::apphash::Hash;
 use seth_giga::autobahn::{evm_chain_id, Alloc};
 use seth_giga::block::{
-    apply, decode, plan, seal, seal_and_plan, Block, Decoded, ExecuteError, Network, Plan, Seal,
-    Tip,
+    apply, decode, needed_upgrade, plan, seal, seal_and_plan, Block, Decoded, ExecuteError,
+    Network, Plan, Seal, Tip,
 };
 use seth_giga::governance;
+use seth_gov::upgrade;
 use seth_p2p::autobahn::AppQc;
 use seth_p2p::follow::{Epochs, Follower, Genesis, RoadBlock};
 
@@ -123,6 +124,11 @@ struct Computed {
 enum Halt {
     Fatal(String),
     Peer(Error),
+    /// Road `block` needs an upgrade this binary has no handler for.
+    Upgrade {
+        plan: upgrade::Plan,
+        block: u64,
+    },
 }
 
 impl From<Error> for Halt {
@@ -248,6 +254,9 @@ impl Chain {
                 // A halt such as an upgrade's is resumed by a restart from
                 // here, on a binary that has its handler.
                 self.save()?;
+                if let Some(plan) = needed_upgrade(&self.state, &self.network, index) {
+                    return Err(Halt::Upgrade { plan, block: index });
+                }
                 return Err(Halt::Fatal(format!("road {index} does not execute: {e:?}")));
             }
             Err(ExecuteError::Apply(e)) => {
@@ -494,6 +503,20 @@ struct Saving {
     checked: u64,
     started: Instant,
     done: thread::JoinHandle<storage::Result<Arc<dyn Rows>>>,
+}
+
+/// Writes the upgrade-info.json of a halt at road `block` for `plan` into
+/// `data`, if set, and returns the line sei-chain prints for the halt.
+fn halt_for_upgrade(data: Option<&Path>, plan: &upgrade::Plan, block: u64) -> String {
+    let needed = upgrade::Halt::Needed {
+        plan: plan.clone(),
+        block,
+    }
+    .to_string();
+    match data.map(|dir| governance::write_upgrade_info(dir, plan, block)) {
+        Some(Err(e)) => format!("{needed}\nwriting {}: {e}", governance::UPGRADE_INFO_FILE),
+        _ => needed,
+    }
 }
 
 /// The block a road orders, its lanes' transactions in order.
@@ -984,6 +1007,9 @@ async fn run() -> std::result::Result<(), String> {
         for peer in peers.iter().cycle() {
             match follow(&rpc, peer, &peers, &seed).await {
                 Halt::Fatal(why) => return Err(why),
+                Halt::Upgrade { plan, block } => {
+                    return Err(halt_for_upgrade(data.as_deref(), &plan, block))
+                }
                 Halt::Peer(e) => {
                     METRICS.peer_switches.fetch_add(1, Relaxed);
                     eprintln!("{}: {e}; trying the next validator", peer.address)
@@ -1545,6 +1571,27 @@ mod tests {
         for bad in ["0", "-1", "", "5ms", "18446744073709551616"] {
             assert_eq!(positive::<u64>(bad), Err(USAGE), "{bad}");
         }
+    }
+
+    #[test]
+    fn halts_for_an_upgrade_as_sei_chain() {
+        let dir = std::env::temp_dir().join(format!("seth-follow-upgrade-{}", std::process::id()));
+        let plan = upgrade::Plan {
+            name: "v9.9".into(),
+            height: 5,
+            info: b"binaries".to_vec(),
+        };
+        let needed = "UPGRADE \"v9.9\" NEEDED at height: 5: binaries";
+        assert_eq!(halt_for_upgrade(None, &plan, 5), needed);
+        assert_eq!(halt_for_upgrade(Some(&dir), &plan, 5), needed);
+        assert_eq!(
+            fs::read_to_string(dir.join(governance::UPGRADE_INFO_FILE)).unwrap(),
+            r#"{"name":"v9.9","height":5,"info":"binaries"}"#
+        );
+        fs::write(dir.join("blocked"), "").unwrap();
+        let blocked = halt_for_upgrade(Some(&dir.join("blocked")), &plan, 5);
+        assert!(blocked.starts_with(&format!("{needed}\nwriting upgrade-info.json: ")));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

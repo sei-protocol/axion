@@ -763,9 +763,8 @@ impl Node {
         }
     }
 
-    /// Holds a peer's lane block once the blocks before it are held.
-    /// Holds a peer's `block`, voting for it once synced. The sync and vote run
-    /// on their own task, so a dropped peer stream cannot lose the vote.
+    /// Holds a peer's lane block once the blocks before it are held. Its sync
+    /// and vote run on their own task, which a dropped peer stream cannot cancel.
     async fn take_block(self: &Arc<Self>, block: SignedBlock) -> Result<()> {
         loop {
             let mut changed = self.changed.subscribe();

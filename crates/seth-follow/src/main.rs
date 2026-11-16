@@ -1800,6 +1800,7 @@ mod tests {
                 },
                 mempool: 100,
                 tick: Duration::from_millis(20),
+                lane_vote_epoch: false,
             })
             .unwrap(),
         );

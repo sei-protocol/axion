@@ -129,7 +129,7 @@ fn resumes_after_a_kill_at_any_step_of_an_import() {
             let _ = fs::remove_dir_all(&dir);
             dump(&dir.join("dump"));
             let key = |prefix: &str| format!("{prefix}{}", hex::encode([1; 32]));
-            let config = serde_json::json!({"validators": [{
+            let config = serde_json::json!({"evm_chain_id": 713_715, "validators": [{
                 "validator_key": key("validator:ed25519:public:"),
                 "node_key": key("node:ed25519:public:"),
                 "address": "127.0.0.1:1",

@@ -251,7 +251,18 @@ pub(crate) mod crash {
     }
 }
 
+/// In a debug build, `SETH_FOLLOW_STOP_AT=<step>` holds the process at that
+/// step of an import until it is killed.
 #[cfg(not(test))]
 pub(crate) mod crash {
-    pub fn point(_: &'static str) {}
+    pub fn point(step: &'static str) {
+        if cfg!(debug_assertions)
+            && std::env::var_os("SETH_FOLLOW_STOP_AT").is_some_and(|at| at == step)
+        {
+            println!("stopped at {step}");
+            loop {
+                std::thread::park();
+            }
+        }
+    }
 }

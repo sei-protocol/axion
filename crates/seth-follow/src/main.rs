@@ -801,7 +801,10 @@ async fn run() -> std::result::Result<(), String> {
             .check_committee(&followed, fresh)
             .map_err(|e| at(&e))?;
         if let Some((next, checked, tip, computed, state)) = store.load().map_err(|e| at(&e))? {
-            println!("resuming at road {next}, checked up to road {checked}");
+            println!(
+                "resuming at road {next}, checked up to road {checked}, app hash {}",
+                hex::encode(tip.app_hash)
+            );
             (chain.next, chain.checked, chain.tip) = (next, checked, tip);
             (chain.computed, chain.state, chain.saved) = (computed, state, next - 1);
             chain.head = store.road(next - 1).map_err(|e| at(&e))?;

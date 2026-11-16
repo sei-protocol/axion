@@ -44,13 +44,19 @@ impl AppHashData {
 
 /// The RFC 6962 Merkle Tree Hash; an odd node is carried up unhashed.
 pub fn merkle_root<T: AsRef<[u8]> + Sync>(leaves: &[T]) -> Hash {
-    let mut level = map(leaves, |leaf| -> Hash {
-        Sha256::new()
-            .chain_update([0])
-            .chain_update(leaf)
-            .finalize()
-            .into()
-    });
+    root_of(map(leaves, |leaf| leaf_hash(leaf.as_ref())))
+}
+
+fn leaf_hash(leaf: &[u8]) -> Hash {
+    Sha256::new()
+        .chain_update([0])
+        .chain_update(leaf)
+        .finalize()
+        .into()
+}
+
+/// The Merkle root over leaf hashes `level`.
+fn root_of(mut level: Vec<Hash>) -> Hash {
     if level.is_empty() {
         return Sha256::digest([]).into();
     }
@@ -100,7 +106,12 @@ pub struct Receipt<'a> {
 
 impl Receipt<'_> {
     fn preimage(&self) -> Vec<u8> {
-        let logs = merkle_root(&self.logs.iter().map(log_leaf).collect::<Vec<_>>());
+        let logs = root_of(
+            self.logs
+                .iter()
+                .map(|log| leaf_hash(&log_leaf(log)))
+                .collect(),
+        );
         let mut out = Vec::with_capacity(95);
         out.push(self.success as u8);
         out.extend_from_slice(&self.tx_hash);
@@ -196,6 +207,36 @@ mod tests {
 
     fn h(s: &str) -> Hash {
         hex::decode(s).unwrap().try_into().unwrap()
+    }
+
+    #[test]
+    fn merkle_root_of_large_trees_matches_rfc_6962() {
+        fn mth(leaves: &[Vec<u8>]) -> Hash {
+            match leaves {
+                [] => Sha256::digest([]).into(),
+                [leaf] => leaf_hash(leaf),
+                _ => {
+                    let k = leaves.len().next_power_of_two() / 2;
+                    Sha256::new()
+                        .chain_update([1])
+                        .chain_update(mth(&leaves[..k]))
+                        .chain_update(mth(&leaves[k..]))
+                        .finalize()
+                        .into()
+                }
+            }
+        }
+        for n in [
+            PARALLEL_LEAVES - 1,
+            PARALLEL_LEAVES,
+            PARALLEL_LEAVES + 1,
+            2048,
+            2049,
+            3001,
+        ] {
+            let leaves: Vec<Vec<u8>> = (0..n as u32).map(|i| i.to_be_bytes().to_vec()).collect();
+            assert_eq!(merkle_root(&leaves), mth(&leaves), "{n} leaves");
+        }
     }
 
     #[test]

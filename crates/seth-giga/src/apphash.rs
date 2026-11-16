@@ -1,12 +1,16 @@
 //! The app hash giga-testnet-0 validators sign in App QCs, as defined by
 //! sei-chain's `giga/apphash` specifications.
 
+use rayon::prelude::*;
 use seth_executor::Log;
 use sha2::{Digest, Sha256};
 
 pub type Hash = [u8; 32];
 
 const VERSION: u8 = 1;
+
+/// Leaves from which a tree is hashed in parallel.
+const PARALLEL_LEAVES: usize = 1024;
 
 /// The inputs of one block's app hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,40 +43,40 @@ impl AppHashData {
 }
 
 /// The RFC 6962 Merkle Tree Hash; an odd node is carried up unhashed.
-pub fn merkle_root<I>(leaves: I) -> Hash
-where
-    I: IntoIterator,
-    I::Item: AsRef<[u8]>,
-{
-    let mut level: Vec<Hash> = leaves
-        .into_iter()
-        .map(|leaf| {
-            Sha256::new()
-                .chain_update([0])
-                .chain_update(leaf)
-                .finalize()
-                .into()
-        })
-        .collect();
+pub fn merkle_root<T: AsRef<[u8]> + Sync>(leaves: &[T]) -> Hash {
+    let mut level = map(leaves, |leaf| -> Hash {
+        Sha256::new()
+            .chain_update([0])
+            .chain_update(leaf)
+            .finalize()
+            .into()
+    });
     if level.is_empty() {
         return Sha256::digest([]).into();
     }
     while level.len() > 1 {
-        level = level
-            .chunks(2)
-            .map(|pair| match pair {
-                [l, r] => Sha256::new()
-                    .chain_update([1])
-                    .chain_update(l)
-                    .chain_update(r)
-                    .finalize()
-                    .into(),
-                [one] => *one,
-                _ => unreachable!(),
-            })
-            .collect();
+        let pairs: Vec<&[Hash]> = level.chunks(2).collect();
+        level = map(&pairs, |pair| match pair {
+            [l, r] => Sha256::new()
+                .chain_update([1])
+                .chain_update(l)
+                .chain_update(r)
+                .finalize()
+                .into(),
+            [one] => *one,
+            _ => unreachable!(),
+        });
     }
     level[0]
+}
+
+/// Maps `items` in order, in parallel once there are enough of them.
+fn map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync + Send) -> Vec<U> {
+    if items.len() < PARALLEL_LEAVES {
+        items.iter().map(f).collect()
+    } else {
+        items.par_iter().map(f).collect()
+    }
 }
 
 fn varint(out: &mut Vec<u8>, mut x: u64) {
@@ -96,7 +100,7 @@ pub struct Receipt<'a> {
 
 impl Receipt<'_> {
     fn preimage(&self) -> Vec<u8> {
-        let logs = merkle_root(self.logs.iter().map(log_leaf));
+        let logs = merkle_root(&self.logs.iter().map(log_leaf).collect::<Vec<_>>());
         let mut out = Vec::with_capacity(95);
         out.push(self.success as u8);
         out.extend_from_slice(&self.tx_hash);
@@ -122,7 +126,7 @@ fn log_leaf(log: &Log) -> Vec<u8> {
 
 /// The receipt hash of a block's receipts, in block order.
 pub fn receipt_hash(receipts: &[Receipt]) -> Hash {
-    let root = merkle_root(receipts.iter().map(Receipt::preimage));
+    let root = merkle_root(&map(receipts, Receipt::preimage));
     Sha256::new()
         .chain_update(b"sei-receipts")
         .chain_update([VERSION])
@@ -173,16 +177,15 @@ pub fn bud_hash(budlets: &[Budlet]) -> Result<Hash, &'static str> {
     if budlets.windows(2).any(|w| w[0].key >= w[1].key) {
         return Err("BUD keys are not strictly increasing");
     }
-    let leaves = budlets
-        .iter()
-        .map(Budlet::serialize)
+    let leaves = map(budlets, Budlet::serialize)
+        .into_iter()
         .collect::<Option<Vec<_>>>()
         .ok_or("BUD field longer than 2^32 - 1 bytes")?;
     Ok(Sha256::new()
         .chain_update(b"sei-bud")
         .chain_update([VERSION])
         .chain_update((budlets.len() as u64).to_be_bytes())
-        .chain_update(merkle_root(leaves))
+        .chain_update(merkle_root(&leaves))
         .finalize()
         .into())
 }
@@ -226,7 +229,7 @@ mod tests {
             b(b"evm/c", &[0, 0xcc], &[], 8),
         ];
         assert_eq!(
-            merkle_root(budlets.iter().map(|b| b.serialize().unwrap())),
+            merkle_root(&budlets.map(|b| b.serialize().unwrap())),
             h("bc19858156c6b699dd78dd68213e06fbf347d30a6c5596cb3686902775148282")
         );
         assert_eq!(
@@ -264,7 +267,7 @@ mod tests {
         let log1 = log(0x33, vec![], &[]);
         let logs = [log0, log1.clone()];
         assert_eq!(
-            merkle_root(logs.iter().map(log_leaf)),
+            merkle_root(&logs.iter().map(log_leaf).collect::<Vec<_>>()),
             h("c6ab01a590f123c121f3dad8fcc5e8a59ef73156492f384931e0158cd6d12e4e")
         );
         let only1 = [log1];

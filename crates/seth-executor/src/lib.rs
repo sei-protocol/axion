@@ -862,7 +862,11 @@ fn diff_writes(
     .into_iter()
     .flatten()
     .collect::<Vec<_>>();
-    writes.sort_by(|left, right| left.key.cmp(&right.key));
+    if writes.len() < PARALLEL_WRITES {
+        writes.sort_by(|left, right| left.key.cmp(&right.key));
+    } else {
+        writes.par_sort_by(|left, right| left.key.cmp(&right.key));
+    }
     Ok(writes)
 }
 

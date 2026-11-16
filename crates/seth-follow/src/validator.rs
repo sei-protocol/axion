@@ -61,6 +61,9 @@ pub async fn start(
     }
     let genesis =
         genesis_time(&opts.genesis).map_err(|e| format!("{}: {e}", opts.genesis.display()))?;
+    if opts.gas.max_gas_wanted == 0 {
+        eprintln!("genesis max_gas_wanted is 0, so this member's lane takes no transactions");
+    }
     let node = Node::open(Config {
         seed: key,
         dir: dir.to_owned(),

@@ -42,6 +42,8 @@ const KEEP_QCS: usize = 256;
 const KEEP_APP_VOTES: usize = 64;
 /// Refused consensus messages kept to retry in the next epoch.
 const KEEP_REFUSED: usize = 256;
+/// Peers' lane votes for the next epoch kept until this member enters it.
+const KEEP_EARLY_VOTES: usize = 4096;
 
 pub struct Config {
     pub seed: [u8; 32],
@@ -165,6 +167,8 @@ struct State {
     /// Peers' messages this epoch's consensus refused, oldest first. Some
     /// may be for the next epoch, which peers can reach first.
     refused: VecDeque<ConsensusMsg>,
+    /// Peers' lane votes for the next epoch, oldest first.
+    early_votes: VecDeque<LaneVote>,
 }
 
 pub struct Node {
@@ -386,6 +390,7 @@ impl Node {
             app_votes: VecDeque::new(),
             last: Default::default(),
             refused: VecDeque::new(),
+            early_votes: VecDeque::new(),
             produced: VecDeque::new(),
             unsynced: None,
             syncing: HashMap::new(),
@@ -596,8 +601,9 @@ impl Node {
         Ok(())
     }
 
-    /// Drops the lane votes counted so far and votes again, in the current
-    /// epoch, for every block this member voted for.
+    /// Drops the lane votes counted so far, votes again, in the current
+    /// epoch, for every block this member voted for, and counts the peers'
+    /// votes kept for this epoch.
     fn revote(&self, st: &mut State) {
         st.tally.clear();
         let index = st.epoch.index;
@@ -606,6 +612,9 @@ impl Node {
                 let v = st.lanes.vote(header, Some(index));
                 self.vote(st, v);
             }
+        }
+        for v in std::mem::take(&mut st.early_votes) {
+            self.count(st, &v);
         }
     }
 
@@ -629,12 +638,20 @@ impl Node {
         let _ = self.lane_votes.send(v);
     }
 
-    /// Counts a lane vote for a committee lane; any other is dropped.
+    /// Counts a lane vote for a committee lane and keeps one for the next
+    /// epoch until this member enters it; any other is dropped.
     fn count(&self, st: &mut State, v: &LaneVote) {
         let c = &st.epoch.committee;
         let (header, sig, v2) = match (self.lane_vote_epoch, &v.lane_vote_v3, &v.lane_vote) {
             (true, Some(s), _) => {
                 let msg = s.msg.as_ref();
+                if msg.and_then(|m| m.epoch_index) == Some(st.epoch.index + 1) {
+                    if st.early_votes.len() == KEEP_EARLY_VOTES {
+                        st.early_votes.pop_front();
+                    }
+                    st.early_votes.push_back(v.clone());
+                    return;
+                }
                 (msg.and_then(|m| m.header.as_ref()), s.sig.as_ref(), msg)
             }
             (false, _, Some(s)) => (s.msg.as_ref(), s.sig.as_ref(), None),
@@ -1063,6 +1080,7 @@ mod tests {
         genesis: Timestamp,
         seeds: Vec<[u8; 32]>,
         dirs: Vec<tempfile::TempDir>,
+        lane_vote_epoch: bool,
     }
 
     impl Net {
@@ -1092,6 +1110,7 @@ mod tests {
                 },
                 dirs: seeds.iter().map(|_| tempfile::tempdir().unwrap()).collect(),
                 seeds,
+                lane_vote_epoch: false,
             }
         }
 
@@ -1115,7 +1134,7 @@ mod tests {
                 },
                 mempool: 1000,
                 tick: Duration::from_millis(20),
-                lane_vote_epoch: false,
+                lane_vote_epoch: self.lane_vote_epoch,
             }
         }
     }
@@ -1182,6 +1201,18 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn epoch_indexed_votes_finalise_lane_blocks_in_later_epochs() {
+        let _one = COMMITTEE.lock().await;
+        let mut net = Net::with_epochs(2);
+        net.lane_vote_epoch = true;
+        let up = start(&net, 0..4).await;
+        let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+        let (n, lane) = (&up[0].0, up[0].0.key);
+        let before = lane_next(&reach(n, 4).await, lane);
+        assert!(lane_next(&reach(n, 8).await, lane) > before);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn four_members_finalise_a_lane_block() {
         let _one = COMMITTEE.lock().await;
         let net = Net::new();
@@ -1237,12 +1268,9 @@ mod tests {
 
     #[tokio::test]
     async fn epoch_indexed_votes_count_in_their_epoch_and_are_recast_in_the_next() {
-        let net = Net::new();
-        let n = Node::open(Config {
-            lane_vote_epoch: true,
-            ..net.config(0)
-        })
-        .unwrap();
+        let mut net = Net::new();
+        net.lane_vote_epoch = true;
+        let (n, peer) = (net.open(0), net.open(1));
         let mut st = n.lock();
         let header = BlockHeader {
             lane_id: Some(lane_id(&n.key, 0)),
@@ -1250,27 +1278,30 @@ mod tests {
             parent_hash: Some(vec![0; 32]),
             payload_hash: Some(vec![0; 32]),
         };
-        let counted = |st: &State| {
+        let counted = |st: &State, signer: &[u8; 32]| {
             st.tally
                 .lanes
                 .get(&n.key)
-                .is_some_and(|(_, votes)| votes.contains_key(&0))
+                .and_then(|(_, votes)| votes.get(&0))
+                .is_some_and(|(signers, _)| signers.contains(signer))
         };
         let index = st.epoch.index;
+        let early = peer.lock().lanes.vote(&header, Some(index + 1));
         for v in [
             st.lanes.vote(&header, None),
-            st.lanes.vote(&header, Some(index + 1)),
+            st.lanes.vote(&header, Some(index + 2)),
+            early,
         ] {
             n.count(&mut st, &v);
-            assert!(!counted(&st));
+            assert!(!counted(&st, &peer.key) && !counted(&st, &n.key));
         }
         let v = st.lanes.vote(&header, Some(index));
         n.vote(&mut st, v);
-        assert!(counted(&st));
+        assert!(counted(&st, &n.key));
 
         st.epoch.index += 1;
         n.revote(&mut st);
-        assert!(counted(&st));
+        assert!(counted(&st, &n.key) && counted(&st, &peer.key));
         let [v] = &st.lane_votes[..] else {
             panic!("{} lane votes", st.lane_votes.len());
         };

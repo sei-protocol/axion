@@ -42,8 +42,6 @@ const SEGMENT_SIZE: u64 = 64 << 20;
 const KEEP_QCS: usize = 256;
 /// Own app votes kept to serve peers that reconnect.
 const KEEP_APP_VOTES: usize = 64;
-/// Finalised roads kept to serve nodes outside the committee.
-const KEEP_SERVED: usize = 2048;
 /// Refused consensus messages kept to retry in the next epoch.
 const KEEP_REFUSED: usize = 256;
 
@@ -63,6 +61,9 @@ pub struct Config {
     pub mempool: usize,
     /// How often the member tries to propose and to produce a lane block.
     pub tick: Duration,
+    /// The most bytes the finalised roads kept to serve nodes outside the
+    /// committee may encode to.
+    pub served_bytes: usize,
 }
 
 /// The votes for one lane's blocks: who voted per block number, and the weight
@@ -148,7 +149,6 @@ struct State {
     /// This member's votes for the lane blocks it holds.
     lane_votes: Vec<SignedBlockHeader>,
     app_votes: VecDeque<SignedAppVote>,
-    served: Served,
     /// The latest message of each kind sent, for peers that reconnect.
     last: [Option<ConsensusMsg>; 5],
     /// Own lane blocks not yet finalised, by number, with when each was made.
@@ -177,6 +177,11 @@ pub struct Node {
     out: broadcast::Sender<ConsensusMsg>,
     lane_votes: broadcast::Sender<SignedBlockHeader>,
     app_votes: broadcast::Sender<SignedAppVote>,
+    /// Apart from `state`, so nodes outside the committee do not contend
+    /// with consensus for it.
+    served: Mutex<Served>,
+    /// Bumped whenever a road or AppQC is added to `served`.
+    served_changed: watch::Sender<u64>,
 }
 
 fn other(e: impl ToString) -> Error {
@@ -304,6 +309,7 @@ impl Node {
         seth_wal::log::create_dir(&consensus_dir)?;
         let (persisted, inner) = Persisted::open(&consensus_dir)?;
         let (commits, records) = Log::open(&cfg.dir.join("commits"), SEGMENT_SIZE)?;
+        let served = Served::open(&cfg.dir.join("served"), cfg.served_bytes)?;
         let mut qcs = VecDeque::new();
         for (_, r) in records.into_iter().rev().take(KEEP_QCS) {
             qcs.push_front(CommitQc::decode(&r[..]).map_err(other)?);
@@ -386,7 +392,6 @@ impl Node {
             app,
             lane_votes: Vec::new(),
             app_votes: VecDeque::new(),
-            served: Served::new(KEEP_SERVED),
             last: Default::default(),
             refused: VecDeque::new(),
             produced: VecDeque::new(),
@@ -406,6 +411,8 @@ impl Node {
             out: broadcast::channel(1024).0,
             lane_votes: broadcast::channel(4096).0,
             app_votes: broadcast::channel(1024).0,
+            served: Mutex::new(served),
+            served_changed: watch::channel(0).0,
         });
         {
             let mut st = node.lock();
@@ -419,21 +426,21 @@ impl Node {
     }
 
     /// Keeps the AppQC an app vote completed, if any, to serve.
-    fn keep_app_qc<E>(&self, st: &mut State, qc: std::result::Result<Option<AppQc>, E>) {
+    fn keep_app_qc<E>(&self, qc: std::result::Result<Option<AppQc>, E>) {
         let Ok(Some(qc)) = qc else {
             return;
         };
         if let Some(road) = qc.vote.as_ref().and_then(|v| v.road_index) {
-            st.served.push_app_qc(road, qc);
-            self.changed.send_modify(|n| *n += 1);
+            self.lock_served().push_app_qc(road, qc);
+            self.served_changed.send_modify(|n| *n += 1);
         }
     }
 
     /// Waits until `get` finds what it looks for among the served roads.
     async fn served<T>(&self, get: impl Fn(&Served) -> Option<T>) -> Result<T> {
         loop {
-            let mut changed = self.changed.subscribe();
-            let found = get(&self.lock().served);
+            let mut changed = self.served_changed.subscribe();
+            let found = get(&self.lock_served());
             if let Some(t) = found {
                 return Ok(t);
             }
@@ -443,6 +450,10 @@ impl Node {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_served(&self) -> MutexGuard<'_, Served> {
+        self.served.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The road being decided.
@@ -499,7 +510,7 @@ impl Node {
         let v = app::vote(&self.seed, epoch.index, road, app_hash);
         let mut st = self.lock();
         let qc = st.app.push(&v);
-        self.keep_app_qc(&mut st, qc);
+        self.keep_app_qc(qc);
         if st.app_votes.len() == KEEP_APP_VOTES {
             st.app_votes.pop_front();
         }
@@ -564,7 +575,12 @@ impl Node {
         st.commits.sync()?;
         st.commits.prune(index.saturating_sub(KEEP_QCS as u64))?;
         match served_road(st, &qc) {
-            Some((full, blocks)) => st.served.push_road(index, full, blocks),
+            Some((full, blocks)) => {
+                if let Err(e) = self.lock_served().push_road(index, full, blocks) {
+                    eprintln!("warning: road {index} is not written to the served log: {e}");
+                }
+                self.served_changed.send_modify(|n| *n += 1);
+            }
             None => {
                 eprintln!("warning: road {index} is not served: a block header in it is unknown")
             }
@@ -834,7 +850,7 @@ impl Node {
             if let Some(v) = s.recv_msg::<AppVote>().await?.app_vote {
                 let mut st = self.lock();
                 let qc = st.app.push(&v);
-                self.keep_app_qc(&mut st, qc);
+                self.keep_app_qc(qc);
             }
         }
     }
@@ -1023,7 +1039,7 @@ impl serve::Data for Node {
                 "lane block position without a road or offset",
             ));
         };
-        Ok(self.lock().served.block(index, offset).cloned())
+        Ok(self.lock_served().block(index, offset).cloned())
     }
 }
 
@@ -1165,6 +1181,7 @@ mod tests {
                 },
                 mempool: 1000,
                 tick: Duration::from_millis(20),
+                served_bytes: usize::MAX,
             }
         }
     }
@@ -1383,10 +1400,17 @@ mod tests {
         // Wake what it still serves, so those tasks see their connections closed.
         while Arc::strong_count(&gone) > 1 {
             gone.changed.send_modify(|n| *n += 1);
+            gone.served_changed.send_modify(|n| *n += 1);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         drop(gone);
         let back = net.open(3);
+        let held = serve::Data::full_commit_qc(&*back, 0);
+        let held = tokio::time::timeout(Duration::from_secs(1), held).await;
+        let held = held
+            .expect("roads held before the restart are served")
+            .unwrap();
+        assert_eq!(held.qc.as_ref().and_then(road_of), Some(0));
         let others: Vec<_> = up.iter().map(|(n, _)| n.clone()).collect();
         let _tasks = join(&back, &others).await;
         reach(&back, up[0].0.index() + 3).await;

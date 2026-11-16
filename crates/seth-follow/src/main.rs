@@ -71,7 +71,7 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer h
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
                      --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS] \
-                     [--tick-ms MS] [--mempool-txs N]]\n\n\
+                     [--tick-ms MS] [--mempool-txs N] [--served-mib N]]\n\n\
                      --upgrades FILE replaces the built-in upgrade names with those in FILE, one per line or \
                      comma-separated. Seth applies each as an upgrade that changes nothing it executes, so list only \
                      such upgrades.";
@@ -919,6 +919,7 @@ async fn run() -> std::result::Result<(), String> {
         (None, None, None, None, None);
     let mut view_timeout = Duration::from_millis(1500);
     let (mut tick, mut mempool) = (validator::TICK, validator::MEMPOOL);
+    let mut served_mib = validator::SERVED_MIB;
     let mut node_key = None;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(USAGE);
@@ -963,6 +964,7 @@ async fn run() -> std::result::Result<(), String> {
             }
             "--tick-ms" => tick = Duration::from_millis(positive(&value()?)?),
             "--mempool-txs" => mempool = positive(&value()?)?,
+            "--served-mib" => served_mib = positive(&value()?)?,
             _ => return Err(USAGE.into()),
         }
     }
@@ -983,6 +985,7 @@ async fn run() -> std::result::Result<(), String> {
                 view_timeout,
                 tick,
                 mempool,
+                served_mib,
             })
         }
         (None, None, None, None) => None,
@@ -1796,6 +1799,7 @@ mod tests {
                 },
                 mempool: 100,
                 tick: Duration::from_millis(20),
+                served_bytes: 1,
             })
             .unwrap(),
         );

@@ -15,7 +15,10 @@ use seth_types::BlockContext;
 use std::sync::Arc;
 
 use crate::apphash::{bud_hash, bud_payload, receipt_hash, AppHashData, Budlet, Hash, Receipt};
-use crate::cursor::{cursor_value, legacy_hash, CURSOR_KEY, CURSOR_STORE};
+use crate::autobahn::{Alloc, Credited};
+use crate::cursor::{
+    cursor_value, legacy_hash, CHAIN_ID_KEY, CURSOR_KEY, CURSOR_STORE, GENESIS_ALLOC_KEY,
+};
 
 /// The minimum gas price giga-testnet-0 accepts, in wei.
 pub const MIN_GAS_PRICE: u128 = 1_000_000_000;
@@ -32,14 +35,17 @@ pub fn missing_account_balance() -> U256 {
 #[derive(Debug, Clone)]
 pub struct Network {
     pub evm: ChainSpec,
-    /// The balance an account with no state reads as.
-    pub missing_account_balance: U256,
+    /// The balance an account with no state reads as, or `None` if it reads
+    /// as no account.
+    pub missing_account_balance: Option<U256>,
     /// The chain ID the app hash commits to, which the live network leaves at 0.
     pub app_chain_id: u64,
     /// The genesis consensus max gas, which every block executes at.
     pub gas_limit: u64,
     /// The contracts a network with `evm_governance` runs.
     pub governance: Option<Arc<Governance>>,
+    /// The balances a network with `evm_alloc` credits at its initial height.
+    pub alloc: Option<Arc<Alloc>>,
 }
 
 impl Network {
@@ -59,10 +65,11 @@ impl Network {
                 spec: SpecId::PRAGUE,
                 min_gas_price: MIN_GAS_PRICE,
             },
-            missing_account_balance: missing_account_balance(),
+            missing_account_balance: Some(missing_account_balance()),
             app_chain_id: 0,
             gas_limit,
             governance: None,
+            alloc: None,
         }
     }
 }
@@ -142,7 +149,9 @@ pub struct Plan {
     hash: Hash,
     planned: Planned,
     legacy: Hash,
-    cursor: Write,
+    /// The chain ID and cursor rows, and the alloc's digest at its height,
+    /// in key order.
+    misc: Vec<Write>,
     prior: Vec<(Vec<u8>, Option<Vec<u8>>)>,
 }
 
@@ -165,12 +174,25 @@ pub fn plan(
         prevrandao: keccak256(block.timestamp.to_be_bytes()).0,
         parent_hash: tip.block_hash,
     };
-    let funded = AccountInfo::from_balance(network.missing_account_balance);
+    let absent = network
+        .missing_account_balance
+        .map(AccountInfo::from_balance);
+    let credited;
+    let natives = match &network.alloc {
+        Some(alloc) if alloc.height == block.height => {
+            credited = Credited {
+                alloc,
+                natives: network.natives(),
+            };
+            &credited as &dyn Natives
+        }
+        _ => network.natives(),
+    };
     let planned = plan_decoded(
         engine,
-        network.natives(),
+        natives,
         state,
-        &move |_| Some(funded.clone()),
+        &move |_| absent.clone(),
         &context,
         &txs,
         &network.evm,
@@ -183,17 +205,31 @@ pub fn plan(
         planned.gas_used,
         &planned.writes,
     );
-    let cursor = Write {
-        key: CURSOR_KEY.to_vec(),
-        value: Some(cursor_value(block.height, &legacy, &block.hash, network.gas_limit).to_vec()),
-    };
+    let mut misc = vec![
+        Write {
+            key: CHAIN_ID_KEY.to_vec(),
+            value: Some(network.evm.chain_id.to_be_bytes().to_vec()),
+        },
+        Write {
+            key: CURSOR_KEY.to_vec(),
+            value: Some(
+                cursor_value(block.height, &legacy, &block.hash, network.gas_limit).to_vec(),
+            ),
+        },
+    ];
+    if let Some(alloc) = network.alloc.as_ref().filter(|a| a.height == block.height) {
+        misc.push(Write {
+            key: GENESIS_ALLOC_KEY.to_vec(),
+            value: Some(alloc.digest().to_vec()),
+        });
+    }
     let mut prior = planned
         .writes
         .par_iter()
         .with_min_len(PARALLEL_KEYS)
         .map(|w| physical_key("evm", &w.key).1)
         .collect::<Vec<_>>();
-    prior.push(physical_key(CURSOR_STORE, &cursor.key).1);
+    prior.extend(misc.iter().map(|w| physical_key(CURSOR_STORE, &w.key).1));
     prior.par_sort_unstable();
     prior.dedup();
     let prior = prior
@@ -209,7 +245,7 @@ pub fn plan(
         hash: block.hash,
         planned,
         legacy,
-        cursor,
+        misc,
         prior,
     })
 }
@@ -226,7 +262,7 @@ pub fn commit(
         hash,
         planned,
         legacy,
-        cursor,
+        misc,
         prior,
     } = plan;
     state
@@ -239,7 +275,7 @@ pub fn commit(
         writes: planned.writes,
     };
     state
-        .apply_store(CURSOR_STORE, height, &[cursor])
+        .apply_store(CURSOR_STORE, height, &misc)
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
 
     let bud_hash = budlets_hash(state, &prior).map_err(ExecuteError::Apply)?;
@@ -329,8 +365,8 @@ mod tests {
 
     const GAS_LIMIT: u64 = 30_000_000;
 
-    fn sign<T: SignableTransaction<Signature>>(tx: &T) -> Signature {
-        let signer = SigningKey::from_slice(&[1; 32]).expect("signer");
+    fn sign<T: SignableTransaction<Signature>>(tx: &T, key: u8) -> Signature {
+        let signer = SigningKey::from_slice(&[key; 32]).expect("signer");
         let (sig, recid) = signer
             .sign_prehash_recoverable(tx.signature_hash().as_slice())
             .expect("signature");
@@ -343,6 +379,17 @@ mod tests {
     }
 
     fn legacy(nonce: u64, to: TxKind, gas_limit: u64, value: u64, input: &str) -> Vec<u8> {
+        legacy_from(1, nonce, to, gas_limit, value, input)
+    }
+
+    fn legacy_from(
+        key: u8,
+        nonce: u64,
+        to: TxKind,
+        gas_limit: u64,
+        value: u64,
+        input: &str,
+    ) -> Vec<u8> {
         let tx = TxLegacy {
             chain_id: Some(713_715),
             nonce,
@@ -352,7 +399,7 @@ mod tests {
             value: U256::from(value),
             input: hex::decode(input).expect("input").into(),
         };
-        let signature = sign(&tx);
+        let signature = sign(&tx, key);
         let mut raw = Vec::new();
         TxEnvelope::Legacy(tx.into_signed(signature)).encode_2718(&mut raw);
         raw
@@ -360,11 +407,27 @@ mod tests {
 
     /// The test transfer of sei-chain's EVM-only app tests.
     fn legacy_transfer(nonce: u64) -> Vec<u8> {
-        let to = address!("1000000000000000000000000000000000000001");
-        legacy(nonce, TxKind::Call(to), 21_000, 1, "")
+        legacy_transfer_from(1, nonce)
     }
 
-    /// Blocks run by sei-chain's EVM-only app (c03430f14) with the default
+    fn legacy_transfer_from(key: u8, nonce: u64) -> Vec<u8> {
+        let to = address!("1000000000000000000000000000000000000001");
+        legacy_from(key, nonce, TxKind::Call(to), 21_000, 1, "")
+    }
+
+    /// The test block of sei-chain's EVM-only app tests at `height`.
+    fn test_block(height: u64, txs: Vec<Vec<u8>>) -> Block {
+        let mut preimage = b"block-".to_vec();
+        preimage.extend_from_slice(&height.to_be_bytes());
+        Block {
+            height,
+            timestamp: 1_700_000_000 + height,
+            hash: keccak256(preimage).0,
+            txs,
+        }
+    }
+
+    /// Blocks run by sei-chain's EVM-only app (2d80ef6a7) with the default
     /// storage config, starting from InitChain at height 1: a transaction
     /// rejected for its header position, a create that writes storage and
     /// logs, a call that fails, and an empty block.
@@ -375,18 +438,18 @@ mod tests {
             (
                 vec![legacy_transfer(1), legacy_transfer(0)],
                 "3204180e53be46d2f532182af8d8aa1d7454cd1bc29f049ae5d33a77f1ee49ff",
-                "a5bde9e17351f2da3313e72d55af9b2cf7e6068195a22089715251aa02d74410",
-                "4aaf54453df1156bb2b6fdbdffe874d15e683a81e4be3b36b4da55c90f2fe7b8",
+                "2e776f57e089bee9aa6854535cb8308ea0744a3f3c763f3bf1c2504555e9834f",
+                "dda30f05ab88306e4a0b5b5b666620a6cce6f6e617fc589243584aac30c488c0",
                 "e4a6981aff8c7d40ba2c8233a68e0a979c5453c6dac467c9d130cb02cc7fcc34",
-                "f5126d5cd677b42258829f41341446200b0aeba3054f198d36d45b798783848c",
+                "1b6b9aa647f2b68b97fc090edd20f0307cf1e6561bcd4309c46acd31af17f26b",
             ),
             (
                 vec![legacy_transfer(1)],
                 "ae6d772dfcb382f44946437082ddf6d0a41a70205ffd3c2523e83b5de3e7c635",
-                "bcaf46c89931435a419cf396ab282d721ba7aaed5682ae31943b98b2ce1f8130",
-                "c0caa74664e5b5bff2f9bfc54097a05b4b3d2eef3c74cdac534866295b8dcea2",
+                "56684f92a3740de812b292f1ec605081f7ca9c6da970c737f580ac7bb17fd0fa",
+                "86cddb1daa0b1bb033333f38d47f18e6a0bc5db36fbf0650a4eb2707c1ace17e",
                 "8f34ebea4fb917984345ca55d053d21ce29a07a0f065f57a77b0d7587f78f84a",
-                "da322c7342ce9ef06dc8b04458f69fe6c421dd7ecd2e43ebbce5ceafffbb8214",
+                "37b7d87f594aa4a78bd02275f4d07d7170b9496b63d8fb26513ca6cd9fd6c2f2",
             ),
             (
                 vec![
@@ -400,20 +463,73 @@ mod tests {
                     legacy(3, TxKind::Call(sender.create(2)), 50_000, 0, ""),
                 ],
                 "74fb35e1e96ac2ca667d46bf4ad1d57a785655c10e3cac2bbb38cf0cffae0141",
-                "39a79af61d2b3d0919c018aee57dd0fd808eb7958ad963633a90e2b076e8f089",
-                "6b728ffe1878f1b3cafde957305bd416e3690cb4691b80ae3466a972ece0b288",
+                "362a05097f884c865b09e8dc1cae6df5885b7d0ff7b472ddaa4a563b59cf7f49",
+                "0adea1b70e27fd43005d5c57d3d581606c7a11fd98d3d4a8dac22fc5cf6be9fd",
                 "4759d2b39d80cf88d2d21e1d80391ffdf06c19761a49a0e242e978e71bf6d285",
-                "81866f243759bccdda8284001dd933793b4ae4f5c217a0233696e1060977cfdd",
+                "4642be57fec3fdb6a15e8d653806f16681cf1ea0c5d18030a681d7f0d87f8bfe",
             ),
             (
                 vec![],
                 "0063f70795ae102f1fbd6967e921f66733a666706090125a0b6aac37e9f49468",
-                "d79305fc617ef84d4562a4471c8e7aa5efc3f8fe0c56367c5e7809fdbbb37402",
-                "392c5cdd67c036f0280c71eeab474fecfee48839a6f61604ca09b4aaf21950d0",
+                "ee75c07ab91b7e03439838f59993aa6740112163318164202583503917305689",
+                "de0c1faa531cf684a671de7a6f51d8976cf273b06073513ca0b007492950000a",
                 "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                "801b5d7181036af752ca1978cb8a8c360621cdad18ec39c7e0bd71c5a1e98ca3",
+                "76280d6b5dc0dd1da03e7ccb6bac6a0e54d7e268659aafc36f2dc2ed441b1fda",
             ),
         ];
+        check(&Network::giga_testnet_0(GAS_LIMIT), expected);
+    }
+
+    /// App hashes of blocks run by sei-chain's EVM-only app (2d80ef6a7) from
+    /// InitChain at height 1, with an `evm_alloc` of 2^70 wei for the test
+    /// signer and 7 wei for 0x…02: a transfer from the signer beside one from
+    /// an account the alloc does not fund, another transfer, and an empty
+    /// block.
+    #[test]
+    fn matches_sei_chain_with_an_alloc() {
+        let signer = address!("1a642f0E3c3aF545E7AcBD38b07251B3990914F1");
+        let other = address!("0000000000000000000000000000000000000002");
+        let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        network.missing_account_balance = None;
+        network.alloc = Some(Arc::new(Alloc {
+            height: 1,
+            balances: vec![(other, U256::from(7)), (signer, U256::from(1) << 70)],
+        }));
+        let expected = [
+            (
+                vec![legacy_transfer(0), legacy_transfer_from(2, 0)],
+                "7423759140fb3a2d100c5d7343b9d33f712e514e51374f428caec7fa51e84afa",
+                "cb48208e694c98e6399c391dd8eec5455a7d3c18cecca46ab3ec78cec4e8ae03",
+                "b3f201449d40f473bb34ac44dd125bd5372f33a93eadb7a1ac3faecea3ef3c63",
+                "2e667308f7c3a7063d7f8efe9865a153aa6b26fe365b1231400ee2390008c29b",
+                "5b04f9e4557b1e9e47c6834422561b790dfdcaaf37e7c6b5fb5e02d50b4354e5",
+            ),
+            (
+                vec![legacy_transfer(1)],
+                "b811779286f7080ae94a076bb81e726ff01f69e488da932cf73be7428a69d72f",
+                "c66195dad1e7b434968af7ee5a36a49b777c01e2faca019422e2b3008d092207",
+                "29d81bb33e46cfbf80f4d15acb0a245ccd08f8fae65390c423a91e00118aa93c",
+                "8f34ebea4fb917984345ca55d053d21ce29a07a0f065f57a77b0d7587f78f84a",
+                "974e5a3930119aacbc4273ff73240f04c3e68fc8fe64741fb436c61d30e8c398",
+            ),
+            (
+                vec![],
+                "c5b1f7fe71f50dac084afb7e0128625da3a04aae33c740e26ccc222663be012d",
+                "5a9b00950779d6c65884ad375fc7d1281139dc715d1fb0f0c82e953bd2002219",
+                "1b81f1203e3250126227fe0c46ebf12e7adec04b8302f47a1283b8262bedaac6",
+                "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
+                "3d949c07515f6bcde6e23669d75e94493c195fcf532f65ee4a842f1e789307e6",
+            ),
+        ];
+        check(&network, expected);
+    }
+
+    /// Runs each block of `expected` under both engines from an empty state
+    /// and checks its legacy, state, BUD, receipt and app hashes.
+    fn check<const N: usize>(
+        network: &Network,
+        expected: [(Vec<Vec<u8>>, &str, &str, &str, &str, &str); N],
+    ) {
         let block_stm = BlockStm {
             min_txs: 0,
             ..BlockStm::default()
@@ -428,47 +544,22 @@ mod tests {
                 expected.iter().cloned().enumerate()
             {
                 let height = i as u64 + 1;
-                let mut preimage = b"block-".to_vec();
-                preimage.extend_from_slice(&height.to_be_bytes());
-                let block = Block {
-                    height,
-                    timestamp: 1_700_000_000 + height,
-                    hash: keccak256(preimage).0,
-                    txs,
-                };
-                let out = execute(
-                    engine,
-                    &mut state,
-                    &Network::giga_testnet_0(GAS_LIMIT),
-                    &tip,
-                    block,
-                )
-                .expect("block");
-                assert_eq!(
-                    hex::encode(out.tip.legacy_hash),
-                    legacy,
-                    "legacy hash {height} on {name}"
-                );
-                assert_eq!(
-                    hex::encode(out.state_hash),
-                    state_hash,
-                    "state hash {height} on {name}"
-                );
-                assert_eq!(
-                    hex::encode(out.bud_hash),
-                    bud,
-                    "BUD hash {height} on {name}"
-                );
-                assert_eq!(
-                    hex::encode(out.receipt_hash),
-                    receipts,
-                    "receipt hash {height} on {name}"
-                );
-                assert_eq!(
-                    hex::encode(out.tip.app_hash),
-                    app,
-                    "app hash {height} on {name}"
-                );
+                let out = execute(engine, &mut state, network, &tip, test_block(height, txs))
+                    .expect("block");
+                let got = [
+                    out.tip.legacy_hash,
+                    out.state_hash,
+                    out.bud_hash,
+                    out.receipt_hash,
+                    out.tip.app_hash,
+                ];
+                let want = [legacy, state_hash, bud, receipts, app];
+                for (part, (got, want)) in ["legacy", "state", "BUD", "receipt", "app"]
+                    .iter()
+                    .zip(got.iter().zip(want))
+                {
+                    assert_eq!(hex::encode(got), want, "{part} hash {height} on {name}");
+                }
                 tip = out.tip;
             }
         }

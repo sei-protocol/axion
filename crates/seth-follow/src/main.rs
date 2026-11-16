@@ -20,6 +20,7 @@ use seth_blockstm::BlockStm;
 use seth_engine::{Engine, Natives, NoNatives, Sequential};
 use seth_executor::{AccountInfo, ChainSpec, FlatState, Layer, Receipt, Rows};
 use seth_giga::apphash::Hash;
+use seth_giga::autobahn::{evm_chain_id, Alloc};
 use seth_giga::block::{commit, decode, plan, Block, Decoded, ExecuteError, Network, Plan, Tip};
 use seth_giga::governance;
 use seth_p2p::autobahn::AppQc;
@@ -44,7 +45,7 @@ mod recorder;
 mod storage;
 mod store;
 mod validator;
-use genesis::GasLimits;
+use genesis::Genesis as GenesisFile;
 use history::Road;
 use metrics::{Metrics, METRICS};
 use recorder::Recorder;
@@ -54,7 +55,7 @@ use storage::{Backend, Retention, Store};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer host:port] [--first-road N] \
-                     [--chain-id ID] [--data DIR] [--metrics host:port] \
+                     [--data DIR] [--metrics host:port] \
                      [--store redb|changelog] [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
@@ -615,10 +616,12 @@ impl seth_rpc::Chain for Chain {
         self.routes.get(&owner).cloned()
     }
 
-    fn absent(&self, _address: Address) -> Option<AccountInfo> {
-        Some(AccountInfo::from_balance(
-            self.network.missing_account_balance,
-        ))
+    fn absent(&self, address: Address) -> Option<AccountInfo> {
+        let balance = match &self.network.alloc {
+            Some(alloc) if self.next <= alloc.height => alloc.balance(address),
+            _ => self.network.missing_account_balance,
+        };
+        balance.map(AccountInfo::from_balance)
     }
 
     fn natives(&self) -> Arc<dyn Natives + Send> {
@@ -682,7 +685,6 @@ async fn run() -> std::result::Result<(), String> {
     let (mut peer, mut first_road, mut data, mut metrics, mut sequential) =
         (None, 1, None, None, false);
     let (mut rpc_addr, mut forward): (Option<SocketAddr>, Option<String>) = (None, None);
-    let mut chain_id = None;
     let mut backend = Backend::Redb;
     let (mut dump, mut app_hash, mut history) = (None, None, None);
     let (mut skip_upgrades, mut test_upgrades) = (Vec::new(), false);
@@ -701,7 +703,6 @@ async fn run() -> std::result::Result<(), String> {
                     return Err(USAGE.into());
                 }
             }
-            "--chain-id" => chain_id = Some(value()?.parse().map_err(|_| USAGE)?),
             "--data" => data = Some(PathBuf::from(value()?)),
             "--metrics" => metrics = Some(value()?),
             "--store" => backend = Backend::parse(&value()?).ok_or(USAGE)?,
@@ -738,7 +739,10 @@ async fn run() -> std::result::Result<(), String> {
         }
     }
     let genesis = genesis.ok_or(USAGE)?;
-    let gas = GasLimits::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
+    let GenesisFile {
+        gas,
+        initial_height,
+    } = GenesisFile::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
     let validator = match (v_key, v_listen, v_addr, evm_rpc) {
         (Some(key), Some(listen), Some(addr), Some(evm_rpc)) if data.is_some() => {
             Some(validator::Options {
@@ -767,10 +771,14 @@ async fn run() -> std::result::Result<(), String> {
         }
     }
     let mut network = Network::giga_testnet_0(gas.max_gas);
-    if let Some(id) = chain_id {
-        network.evm.chain_id = id;
-    }
     let autobahn = fs::read(&config).map_err(|e| format!("{config}: {e}"))?;
+    network.evm.chain_id = evm_chain_id(&autobahn).map_err(|e| format!("{config}: {e}"))?;
+    network.alloc = Alloc::from_autobahn(&autobahn, initial_height)
+        .map_err(|e| format!("{config}: {e}"))?
+        .map(Arc::new);
+    if network.alloc.is_some() {
+        network.missing_account_balance = None;
+    }
     network.governance = governance::from_autobahn(&autobahn, skip_upgrades, test_upgrades)
         .map_err(|e| format!("{config}: {e}"))?
         .map(Arc::new);
@@ -904,8 +912,8 @@ async fn run() -> std::result::Result<(), String> {
     recorded.map_err(|e| format!("recording roads: {e}"))
 }
 
-/// The genesis committee, first road, EVM chain ID and gas limit a state
-/// follows, as its store keeps them.
+/// The genesis committee, first road, EVM chain ID, gas limit and any alloc
+/// a state follows, as its store keeps them.
 fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec<u8> {
     let mut out = first_road.to_be_bytes().to_vec();
     out.extend_from_slice(&network.evm.chain_id.to_be_bytes());
@@ -913,6 +921,9 @@ fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec
     for member in committee.members() {
         out.extend_from_slice(&member.key);
         out.extend_from_slice(&member.weight.to_be_bytes());
+    }
+    if let Some(alloc) = &network.alloc {
+        out.extend_from_slice(&alloc.digest());
     }
     out
 }

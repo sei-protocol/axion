@@ -40,3 +40,20 @@ fn escrow(name: &str) -> Address {
     preimage.extend_from_slice(name.as_bytes());
     Address::from_slice(&keccak256(preimage)[12..])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escrows_are_sei_chains() {
+        assert_eq!(
+            bonded_escrow(),
+            address!("b890ee0fa92d793d65a86d95553261ac67b9c5cb")
+        );
+        assert_eq!(
+            not_bonded_escrow(),
+            address!("65a9a583cd2776cc0460b23539cf858fa1fc32aa")
+        );
+    }
+}

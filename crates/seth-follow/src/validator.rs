@@ -21,9 +21,9 @@ use crate::genesis::GasLimits;
 use crate::{invalid, Peer, DIAL_TIMEOUT, RECONNECT};
 
 /// The most transactions this member's mempool holds.
-const MEMPOOL: usize = 10_000;
+pub const MEMPOOL: usize = 10_000;
 /// How often the member tries to produce a lane block and to propose.
-const TICK: Duration = Duration::from_millis(50);
+pub const TICK: Duration = Duration::from_millis(50);
 
 /// What `--validator-*` options configure.
 pub struct Options {
@@ -36,6 +36,8 @@ pub struct Options {
     pub genesis: PathBuf,
     pub gas: GasLimits,
     pub view_timeout: Duration,
+    pub tick: Duration,
+    pub mempool: usize,
 }
 
 /// Opens the member in `dir`, deciding from road `start` on unless it has
@@ -67,8 +69,8 @@ pub async fn start(
         genesis,
         view_timeout: opts.view_timeout,
         limits: limits(opts.gas),
-        mempool: MEMPOOL,
-        tick: TICK,
+        mempool: opts.mempool,
+        tick: opts.tick,
     })
     .map_err(|e| format!("{}: {e}", dir.display()))?;
     let listener = TcpListener::bind(&opts.listen)

@@ -913,7 +913,7 @@ async fn run() -> std::result::Result<(), String> {
     let mut release_names = None;
     let (mut v_key, mut v_listen, mut v_addr, mut evm_rpc, mut genesis) =
         (None, None, None, None, None);
-    let mut view_timeout = Duration::from_millis(1500);
+    let mut view_timeout = None;
     let (mut tick, mut mempool) = (validator::TICK, validator::MEMPOOL);
     let mut node_key = None;
     while let Some(arg) = args.next() {
@@ -955,7 +955,7 @@ async fn run() -> std::result::Result<(), String> {
             "--evm-rpc" => evm_rpc = Some(value()?),
             "--genesis" => genesis = Some(PathBuf::from(value()?)),
             "--view-timeout-ms" => {
-                view_timeout = Duration::from_millis(value()?.parse().map_err(|_| USAGE)?)
+                view_timeout = Some(Duration::from_millis(value()?.parse().map_err(|_| USAGE)?))
             }
             "--tick-ms" => tick = Duration::from_millis(positive(&value()?)?),
             "--mempool-txs" => mempool = positive(&value()?)?,
@@ -966,7 +966,9 @@ async fn run() -> std::result::Result<(), String> {
     let GenesisFile {
         gas,
         initial_height,
+        autobahn,
     } = GenesisFile::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
+    let view_timeout = view_timeout.unwrap_or(autobahn.view_timeout);
     let validator = match (v_key, v_listen, v_addr, evm_rpc) {
         (Some(key), Some(listen), Some(addr), Some(evm_rpc)) if data.is_some() => {
             Some(validator::Options {
@@ -977,6 +979,7 @@ async fn run() -> std::result::Result<(), String> {
                 genesis: genesis.clone(),
                 gas,
                 view_timeout,
+                min_road_block_interval: autobahn.min_road_block_interval,
                 tick,
                 mempool,
             })

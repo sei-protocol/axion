@@ -36,6 +36,7 @@ pub struct Options {
     pub genesis: PathBuf,
     pub gas: GasLimits,
     pub view_timeout: Duration,
+    pub min_road_block_interval: Duration,
     pub tick: Duration,
     pub mempool: usize,
 }
@@ -71,6 +72,7 @@ pub async fn start(
         start,
         genesis,
         view_timeout: opts.view_timeout,
+        min_road_block_interval: opts.min_road_block_interval,
         limits: limits(opts.gas),
         mempool: opts.mempool,
         tick: opts.tick,

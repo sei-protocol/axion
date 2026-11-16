@@ -21,6 +21,7 @@ use seth_blockstm::BlockStm;
 use seth_engine::{Engine, Natives, NoNatives, Sequential};
 use seth_executor::{AccountInfo, ChainSpec, FlatState, Layer, Receipt, Rows};
 use seth_giga::apphash::Hash;
+use seth_giga::autobahn::{evm_chain_id, Alloc};
 use seth_giga::block::{
     apply, decode, needed_upgrade, plan, seal, seal_and_plan, Block, Decoded, ExecuteError,
     Network, Plan, Seal, Tip,
@@ -53,7 +54,7 @@ mod snapshot;
 mod storage;
 mod store;
 mod validator;
-use genesis::GasLimits;
+use genesis::Genesis as GenesisFile;
 use history::Road;
 use metrics::{Metrics, METRICS};
 use recorder::Recorder;
@@ -63,7 +64,7 @@ use storage::{Backend, Retention, Store};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer host:port] [--first-road N] \
-                     [--chain-id ID] [--data DIR] [--metrics host:port] \
+                     [--data DIR] [--metrics host:port] \
                      [--store redb|changelog] [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] \
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
@@ -824,10 +825,12 @@ impl seth_rpc::Chain for Chain {
         self.routes.get(&owner).cloned()
     }
 
-    fn absent(&self, _address: Address) -> Option<AccountInfo> {
-        Some(AccountInfo::from_balance(
-            self.network.missing_account_balance,
-        ))
+    fn absent(&self, address: Address) -> Option<AccountInfo> {
+        let balance = match &self.network.alloc {
+            Some(alloc) if self.next <= alloc.height => alloc.balance(address),
+            _ => self.network.missing_account_balance,
+        };
+        balance.map(AccountInfo::from_balance)
     }
 
     fn natives(&self) -> Arc<dyn Natives + Send> {
@@ -891,7 +894,6 @@ async fn run() -> std::result::Result<(), String> {
     let (mut peer, mut first_road, mut data, mut metrics, mut sequential) =
         (None, 1, None, None, false);
     let (mut rpc_addr, mut forward): (Option<SocketAddr>, Option<String>) = (None, None);
-    let mut chain_id = None;
     let mut backend = Backend::Redb;
     let (mut dump, mut app_hash, mut history) = (None, None, None);
     let mut restore: Option<PathBuf> = None;
@@ -914,7 +916,6 @@ async fn run() -> std::result::Result<(), String> {
                     return Err(USAGE.into());
                 }
             }
-            "--chain-id" => chain_id = Some(value()?.parse().map_err(|_| USAGE)?),
             "--data" => data = Some(PathBuf::from(value()?)),
             "--metrics" => metrics = Some(value()?),
             "--store" => backend = Backend::parse(&value()?).ok_or(USAGE)?,
@@ -955,7 +956,10 @@ async fn run() -> std::result::Result<(), String> {
         }
     }
     let genesis = genesis.ok_or(USAGE)?;
-    let gas = GasLimits::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
+    let GenesisFile {
+        gas,
+        initial_height,
+    } = GenesisFile::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
     let validator = match (v_key, v_listen, v_addr, evm_rpc) {
         (Some(key), Some(listen), Some(addr), Some(evm_rpc)) if data.is_some() => {
             Some(validator::Options {
@@ -992,10 +996,14 @@ async fn run() -> std::result::Result<(), String> {
         .transpose()
         .map_err(|e| format!("{}: {e}", genesis.display()))?;
     let mut network = Network::giga_testnet_0(gas.max_gas);
-    if let Some(id) = chain_id {
-        network.evm.chain_id = id;
-    }
     let autobahn = fs::read(&config).map_err(|e| format!("{config}: {e}"))?;
+    network.evm.chain_id = evm_chain_id(&autobahn).map_err(|e| format!("{config}: {e}"))?;
+    network.alloc = Alloc::from_autobahn(&autobahn, initial_height)
+        .map_err(|e| format!("{config}: {e}"))?
+        .map(Arc::new);
+    if network.alloc.is_some() {
+        network.missing_account_balance = None;
+    }
     let release_names = match &release_names {
         Some(file) => fs::read_to_string(file)
             .map(|names| &*Box::leak(names.into_boxed_str()))
@@ -1083,6 +1091,9 @@ async fn run() -> std::result::Result<(), String> {
         chain.recorder = Some(Arc::new(Recorder::spawn(store.clone())));
         chain.store = Some(store);
     }
+    if chain.next == first_road && chain.state.entries().is_empty() {
+        check_alloc_start(chain.network.alloc.as_deref(), chain.next)?;
+    }
     let seed = match &node_key {
         Some(path) => seth_validator::key::load_node(path),
         None => seed(data.as_deref()),
@@ -1153,8 +1164,21 @@ async fn run() -> std::result::Result<(), String> {
     recorded.map_err(|e| format!("recording roads: {e}"))
 }
 
-/// The genesis committee, first road, EVM chain ID and gas limit a state
-/// follows, as its store keeps them.
+/// Refuses to execute from an empty state at road `next` when `alloc` funds
+/// an earlier road, which would then never be credited.
+fn check_alloc_start(alloc: Option<&Alloc>, next: u64) -> std::result::Result<(), String> {
+    match alloc {
+        Some(alloc) if next > alloc.height => Err(format!(
+            "evm_alloc funds road {}, but execution starts from an empty state at road {next}; \
+             start at --first-road {} or --import a state",
+            alloc.height, alloc.height
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The genesis committee, first road, EVM chain ID, gas limit and any alloc
+/// a state follows, as its store keeps them.
 fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec<u8> {
     let mut out = first_road.to_be_bytes().to_vec();
     out.extend_from_slice(&network.evm.chain_id.to_be_bytes());
@@ -1162,6 +1186,9 @@ fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec
     for member in committee.members() {
         out.extend_from_slice(&member.key);
         out.extend_from_slice(&member.weight.to_be_bytes());
+    }
+    if let Some(alloc) = &network.alloc {
+        out.extend_from_slice(&alloc.digest());
     }
     out
 }
@@ -1445,6 +1472,18 @@ mod tests {
     use crate::store::RedbStore;
     use seth_state_layout::flat::{self, Write};
     use seth_state_layout::{balance_key, nonce_key, storage_key};
+
+    #[test]
+    fn refuses_an_empty_start_past_the_alloc() {
+        let alloc = Alloc {
+            height: 3,
+            balances: vec![(Address::ZERO, alloy_primitives::U256::from(1))],
+        };
+        assert!(check_alloc_start(None, 9).is_ok());
+        assert!(check_alloc_start(Some(&alloc), 2).is_ok());
+        assert!(check_alloc_start(Some(&alloc), 3).is_ok());
+        assert!(check_alloc_start(Some(&alloc), 4).is_err());
+    }
 
     #[test]
     fn roads_executed_ahead_extend_as_sequential_ones() {
@@ -2051,6 +2090,16 @@ mod tests {
         assert!(check(&store, [1; 32], 2, testnet, false).is_err());
         assert!(check(&store, [1; 32], 1, (1, 30_000_000), false).is_err());
         assert!(check(&store, [1; 32], 1, (713_715, 1), false).is_err());
+        let mut funded = network(713_715, 30_000_000);
+        funded.alloc = Some(Arc::new(Alloc {
+            height: 1,
+            balances: vec![(
+                alloy_primitives::Address::ZERO,
+                alloy_primitives::U256::from(1),
+            )],
+        }));
+        let followed = fingerprint(&committee([1; 32]), 1, &funded);
+        assert!(store.check_committee(&followed, false).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1,0 +1,209 @@
+//! The EVM chain ID and genesis alloc an autobahn.json sets, read as
+//! sei-tendermint reads them.
+
+use alloy_primitives::{hex, Address, U256};
+use serde_json::Value;
+use seth_engine::{Env, NativeCall, NativeOutcome, NativeState, Natives};
+
+/// `evm_chain_id`, which every network sets.
+pub fn evm_chain_id(autobahn: &[u8]) -> Result<u64, String> {
+    let file: Value = serde_json::from_slice(autobahn).map_err(|e| e.to_string())?;
+    match &file["evm_chain_id"] {
+        Value::Null => Err("evm_chain_id must be set".into()),
+        id => id
+            .as_u64()
+            .filter(|&id| id > 0)
+            .ok_or_else(|| format!("evm_chain_id must be a positive integer, got {id}")),
+    }
+}
+
+/// `evm_alloc`: the wei each account holds at the chain's initial height,
+/// where every other account starts with no state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alloc {
+    /// The height whose block credits the balances, before its begin-block
+    /// work runs.
+    pub height: u64,
+    /// In ascending address order.
+    pub balances: Vec<(Address, U256)>,
+}
+
+impl Alloc {
+    /// The `evm_alloc` of `autobahn`, credited at `height`, if it sets one.
+    pub fn from_autobahn(autobahn: &[u8], height: u64) -> Result<Option<Self>, String> {
+        let file: Value = serde_json::from_slice(autobahn).map_err(|e| e.to_string())?;
+        let Some(alloc) = file.get("evm_alloc") else {
+            return Ok(None);
+        };
+        let alloc = alloc
+            .as_object()
+            .filter(|alloc| !alloc.is_empty())
+            .ok_or("evm_alloc must be an object holding at least one account")?;
+        let mut balances = alloc
+            .iter()
+            .map(|(address, balance)| {
+                let parsed = parse_address(address)
+                    .ok_or_else(|| format!("evm_alloc: bad address {address:?}"))?;
+                let balance = parse_balance(balance)
+                    .ok_or_else(|| format!("evm_alloc: bad balance {balance} for {address}"))?;
+                Ok((parsed, balance))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        balances.sort_unstable_by_key(|(address, _)| *address);
+        if let Some(w) = balances.windows(2).find(|w| w[0].0 == w[1].0) {
+            return Err(format!("evm_alloc: {} is repeated", w[0].0));
+        }
+        Ok(Some(Self { height, balances }))
+    }
+
+    /// The balance the alloc gives `address`, if it lists it.
+    pub fn balance(&self, address: Address) -> Option<U256> {
+        let i = self
+            .balances
+            .binary_search_by_key(&address, |(a, _)| *a)
+            .ok()?;
+        Some(self.balances[i].1)
+    }
+
+    /// The digest of the alloc: keccak256 of `be64(height)` and each
+    /// `address || be256(balance)` in order.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut buf = self.height.to_be_bytes().to_vec();
+        for (address, balance) in &self.balances {
+            buf.extend_from_slice(address.as_slice());
+            buf.extend_from_slice(&balance.to_be_bytes::<32>());
+        }
+        alloy_primitives::keccak256(buf).0
+    }
+}
+
+/// A `0x`-prefixed address of 40 hex digits in either case.
+fn parse_address(s: &str) -> Option<Address> {
+    let digits = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+    (digits.len() == 40)
+        .then(|| hex::decode_to_array(digits).ok())
+        .flatten()
+        .map(Address::from)
+}
+
+/// A balance as a quoted `0x`-prefixed hex number without leading zeros, as
+/// go-ethereum's `hexutil.U256` reads it.
+fn parse_balance(v: &Value) -> Option<U256> {
+    let digits = v
+        .as_str()?
+        .strip_prefix("0x")
+        .or_else(|| v.as_str()?.strip_prefix("0X"))?;
+    if digits.is_empty() || digits.len() > 64 || (digits.len() > 1 && digits.starts_with('0')) {
+        return None;
+    }
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    U256::from_str_radix(digits, 16).ok()
+}
+
+/// `natives`, with `alloc` credited before their begin-block work.
+pub struct Credited<'a> {
+    pub alloc: &'a Alloc,
+    pub natives: &'a dyn Natives,
+}
+
+impl Natives for Credited<'_> {
+    fn addresses(&self) -> &[Address] {
+        self.natives.addresses()
+    }
+
+    fn required_gas(&self, address: Address, input: &[u8]) -> u64 {
+        self.natives.required_gas(address, input)
+    }
+
+    fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
+        self.natives.run(call, state)
+    }
+
+    fn begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), String> {
+        for (address, balance) in &self.alloc.balances {
+            state.add_balance(*address, *balance);
+        }
+        self.natives.begin_block(env, state)
+    }
+
+    fn end_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), String> {
+        self.natives.end_block(env, state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::address;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn reads_evm_chain_id_as_sei_tendermint_does() {
+        let read = |file: Value| evm_chain_id(file.to_string().as_bytes()).ok();
+        assert_eq!(read(json!({"evm_chain_id": 713_700})), Some(713_700));
+        for bad in [
+            json!(null),
+            json!(0),
+            json!(-1),
+            json!("713700"),
+            json!(1.5),
+        ] {
+            assert_eq!(read(json!({ "evm_chain_id": bad })), None, "{bad}");
+        }
+        assert_eq!(read(json!({})), None);
+    }
+
+    #[test]
+    fn reads_evm_alloc_as_sei_tendermint_does() {
+        let read = |alloc: Value| {
+            let file = json!({ "evm_alloc": alloc }).to_string();
+            Alloc::from_autobahn(file.as_bytes(), 1)
+        };
+        let a = address!("00000000000000000000000000000000000000a1");
+        let b = address!("00000000000000000000000000000000000000b2");
+        let alloc = read(json!({
+            "0X00000000000000000000000000000000000000B2": "0X7",
+            "0x00000000000000000000000000000000000000a1": "0xde0b6b3a7640000",
+        }))
+        .unwrap()
+        .unwrap();
+        let eth = U256::from(1_000_000_000_000_000_000u64);
+        assert_eq!(alloc.balances, vec![(a, eth), (b, U256::from(7))]);
+        assert_eq!(alloc.balance(b), Some(U256::from(7)));
+        assert_eq!(alloc.balance(Address::ZERO), None);
+        assert_eq!(Alloc::from_autobahn(b"{}", 1), Ok(None));
+
+        let a = "0x00000000000000000000000000000000000000a1";
+        let max = format!("0x{}", "f".repeat(64));
+        assert!(read(json!({ a: max })).is_ok());
+        let zero = read(json!({ a: "0x0" })).unwrap().unwrap();
+        assert_eq!(zero.balance(zero.balances[0].0), Some(U256::ZERO));
+        for balance in [
+            json!("-0x1"),
+            json!(format!("0x1{}", "0".repeat(64))),
+            json!(1),
+            json!("0x"),
+            json!("0x01"),
+            json!("0x00"),
+            json!(""),
+            json!("1"),
+            json!("0xg"),
+        ] {
+            assert!(read(json!({ a: balance })).is_err(), "{balance}");
+        }
+        for address in [
+            "00000000000000000000000000000000000000a1",
+            "0x00000000000000000000000000000000000000a",
+            "0x00000000000000000000000000000000000000g1",
+        ] {
+            assert!(read(json!({ address: "0x1" })).is_err(), "{address}");
+        }
+        let repeated = json!({ a: "0x1", a.to_uppercase().replace("0X", "0x"): "0x2" });
+        assert!(read(repeated).is_err());
+        assert!(read(json!({})).is_err());
+        assert!(read(json!(null)).is_err());
+    }
+}

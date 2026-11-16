@@ -13,8 +13,8 @@ use crate::storage::{History, Result};
 /// Roads waiting beyond which recording another waits for the writer.
 const MAX_WAITING: usize = 1024;
 
-/// Roads written beyond which the writer makes them durable. A save makes
-/// every recorded road durable first, so it waits only on the roads since.
+/// Roads the writer records between making the history durable. A save
+/// makes every recorded road durable first, so it waits on these only.
 const SYNC_EVERY: u64 = 16;
 
 pub struct Recorder {

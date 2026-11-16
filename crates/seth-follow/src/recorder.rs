@@ -157,12 +157,12 @@ impl Shared {
             drop(queue);
             let started = Instant::now();
             let mut written = history.record(&roads, keep_from);
+            Metrics::add_nanos(&METRICS.record_nanos, started.elapsed());
             unsynced += roads.len() as u64;
             if written.is_ok() && unsynced >= SYNC_EVERY {
                 written = history.sync();
                 unsynced = 0;
             }
-            Metrics::add_nanos(&METRICS.record_nanos, started.elapsed());
             queue = self.lock();
             queue.writing = Arc::default();
             queue.recorded += roads.len() as u64;

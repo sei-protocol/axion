@@ -2286,9 +2286,9 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_history_up_to_a_save_through_a_crash() {
+    fn keeps_recorded_roads_through_a_crash() {
         const DIR: &str = "SETH_FOLLOW_CRASH_DIR";
-        let saved = 2..=20;
+        const SAVE: &str = "SETH_FOLLOW_CRASH_SAVE";
         if let Some(dir) = env::var_os(DIR) {
             let store: Arc<dyn Store> =
                 Arc::new(RedbStore::open(Path::new(&dir), Retention::ALL).unwrap());
@@ -2296,41 +2296,49 @@ mod tests {
             let mut chain = chain();
             chain.store = Some(store);
             chain.recorder = Some(recorder.clone());
-            // The recorder makes roads 2 to 17 durable itself, and only the
-            // save makes 18 to 20 durable.
-            for number in saved.clone() {
+            // Sixteen roads, which the recorder makes durable itself.
+            for number in 2..=17 {
                 recorder.push(road(number), 0).unwrap();
-                if number == 17 {
-                    recorder.flush().unwrap();
-                }
             }
-            chain.save().unwrap();
+            recorder.flush().unwrap();
+            if env::var_os(SAVE).is_some() {
+                // Roads only the save makes durable.
+                for number in 18..=20 {
+                    recorder.push(road(number), 0).unwrap();
+                }
+                chain.save().unwrap();
+            }
             recorder.push(road(21), 0).unwrap();
             recorder.flush().unwrap();
             std::process::abort();
         }
-        let dir = env::temp_dir().join(format!("seth-follow-crash-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let status = std::process::Command::new(env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::keeps_the_history_up_to_a_save_through_a_crash",
-            ])
-            .env(DIR, &dir)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(!status.success());
-        let store = RedbStore::open(&dir, Retention::ALL).unwrap();
-        assert!(store.load().unwrap().is_some());
-        for number in saved {
-            assert!(store.road(number).unwrap().is_some(), "road {number}");
+        for (save, durable) in [(false, 2..=17), (true, 2..=20)] {
+            let dir =
+                env::temp_dir().join(format!("seth-follow-crash-{save}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let mut child = std::process::Command::new(env::current_exe().unwrap());
+            child
+                .args(["--exact", "tests::keeps_recorded_roads_through_a_crash"])
+                .env(DIR, &dir)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if save {
+                child.env(SAVE, "1");
+            }
+            assert!(!child.status().unwrap().success());
+            let store = RedbStore::open(&dir, Retention::ALL).unwrap();
+            assert_eq!(store.load().unwrap().is_some(), save);
+            for number in durable {
+                assert!(
+                    store.road(number).unwrap().is_some(),
+                    "road {number}, save {save}"
+                );
+            }
+            // Recorded after the last sync, so never durable.
+            assert!(store.road(21).unwrap().is_none());
+            fs::remove_dir_all(&dir).unwrap();
         }
-        // Recorded after the save and never made durable.
-        assert!(store.road(21).unwrap().is_none());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -2,13 +2,14 @@
 // by its block's EndBlock, with what each returned, logged, failed and
 // changed: the vectors in crates/seth-gov/tests/testdata/staking_calls.json.
 // Run from a sei-chain checkout as parity/run.sh copies this directory:
-// go run ./_seth_parity/stakingcalls
+// go run ./_seth_parity/stakingcalls [-seed 11] [-count 600]
 package main
 
 import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"flag"
 	"maps"
 	"math/big"
 	"math/rand"
@@ -208,7 +209,10 @@ func sortedKeys[K interface {
 }
 
 func main() {
-	rng := rand.New(rand.NewSource(11))
+	seed := flag.Int64("seed", 11, "seed for the generated calls")
+	count := flag.Int("count", 600, "number of calls")
+	flag.Parse()
+	rng := rand.New(rand.NewSource(*seed))
 	pick := func(xs []common.Address) common.Address { return xs[rng.Intn(len(xs))] }
 	amount := func() *big.Int {
 		switch rng.Intn(12) {
@@ -252,7 +256,7 @@ func main() {
 	out := vectors{Params: params, Pre: diff(newMemState(), st)}
 
 	retired := []string{"delegate(string)", "undelegate(string,uint256)", "revokeStakingAuthorization(address)"}
-	for range 600 {
+	for range *count {
 		block.Number++
 		block.UnixNano += uint64(rng.Intn(30)+1) * second
 		c := call{Number: block.Number, UnixNano: block.UnixNano, Caller: pick(callers), Fund: (*hexutil.Big)(new(big.Int)), Value: (*hexutil.Big)(new(big.Int))}

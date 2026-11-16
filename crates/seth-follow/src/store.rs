@@ -121,8 +121,10 @@ impl RedbStore {
         }
         drop(built);
         crash::point("built");
-        // The state goes last: until it is in place, `importing` holds.
+        // The state goes last, and only once the history move is durable:
+        // until it is in place, `importing` holds.
         fs::rename(&history, dir.join(HISTORY))?;
+        File::open(dir)?.sync_all()?;
         crash::point("history");
         fs::rename(&path, dir.join(FILE))?;
         crash::point("moved");

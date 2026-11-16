@@ -36,6 +36,7 @@ use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
 
 mod changelog;
+mod genesis;
 mod history;
 mod import;
 mod metrics;
@@ -43,6 +44,7 @@ mod recorder;
 mod storage;
 mod store;
 mod validator;
+use genesis::GasLimits;
 use history::Road;
 use metrics::{Metrics, METRICS};
 use recorder::Recorder;
@@ -51,12 +53,12 @@ use storage::{Backend, Retention, Store};
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--first-road N] \
-                     [--gas-limit GAS] [--chain-id ID] [--data DIR] [--metrics host:port] \
+const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer host:port] [--first-road N] \
+                     [--chain-id ID] [--data DIR] [--metrics host:port] \
                      [--store redb|changelog] [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
-                     --validator-addr host:port --evm-rpc URL --genesis FILE [--view-timeout-ms MS]]";
+                     --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS]]";
 /// Roads of history kept without `--history`.
 const HISTORY: u64 = 100_000;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -670,8 +672,8 @@ async fn main() -> ExitCode {
 async fn run() -> std::result::Result<(), String> {
     let mut args = env::args().skip(1);
     let config = args.next().ok_or(USAGE)?;
-    let (mut peer, mut first_road, mut gas_limit, mut data, mut metrics, mut sequential) =
-        (None, 1, 30_000_000_000, None, None, false);
+    let (mut peer, mut first_road, mut data, mut metrics, mut sequential) =
+        (None, 1, None, None, false);
     let (mut rpc_addr, mut forward): (Option<SocketAddr>, Option<String>) = (None, None);
     let mut chain_id = None;
     let mut backend = Backend::Redb;
@@ -691,7 +693,6 @@ async fn run() -> std::result::Result<(), String> {
                     return Err(USAGE.into());
                 }
             }
-            "--gas-limit" => gas_limit = value()?.parse().map_err(|_| USAGE)?,
             "--chain-id" => chain_id = Some(value()?.parse().map_err(|_| USAGE)?),
             "--data" => data = Some(PathBuf::from(value()?)),
             "--metrics" => metrics = Some(value()?),
@@ -726,18 +727,19 @@ async fn run() -> std::result::Result<(), String> {
             _ => return Err(USAGE.into()),
         }
     }
-    let validator = match (v_key, v_listen, v_addr, evm_rpc, genesis) {
-        (Some(key), Some(listen), Some(addr), Some(evm_rpc), Some(genesis)) if data.is_some() => {
+    let genesis = genesis.ok_or(USAGE)?;
+    let validator = match (v_key, v_listen, v_addr, evm_rpc) {
+        (Some(key), Some(listen), Some(addr), Some(evm_rpc)) if data.is_some() => {
             Some(validator::Options {
                 key,
                 listen,
                 addr,
                 evm_rpc,
-                genesis,
+                genesis: genesis.clone(),
                 view_timeout,
             })
         }
-        (None, None, None, None, None) => None,
+        (None, None, None, None) => None,
         _ => return Err(USAGE.into()),
     };
     if dump.is_some() != app_hash.is_some() || (dump.is_some() && data.is_none()) {
@@ -750,7 +752,8 @@ async fn run() -> std::result::Result<(), String> {
             return Err(format!("{address} is not a validator in {config}"));
         }
     }
-    let mut network = Network::giga_testnet_0(gas_limit);
+    let gas = GasLimits::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
+    let mut network = Network::giga_testnet_0(gas.max_gas);
     if let Some(id) = chain_id {
         network.evm.chain_id = id;
     }
@@ -802,7 +805,7 @@ async fn run() -> std::result::Result<(), String> {
             }
             // The open store keeps other followers out of `dir` until the
             // import is in place.
-            let road = import::import(backend, dump, dir, app_hash, gas_limit, &followed)
+            let road = import::import(backend, dump, dir, app_hash, gas.max_gas, &followed)
                 .map_err(|e| format!("{}: {e}", dump.display()))?;
             println!("imported the state of road {road}");
             drop(store);

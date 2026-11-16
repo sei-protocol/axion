@@ -8,6 +8,7 @@ use std::sync::{Mutex, RwLock};
 
 use alloy_primitives::{Address, B256, U256};
 use rayon::prelude::*;
+use revm::primitives::KECCAK_EMPTY;
 use revm::state::{AccountInfo, Bytecode};
 use seth_engine::{AccountChange, PreState};
 
@@ -384,7 +385,13 @@ impl<'a> Memory<'a> {
             .iter()
             .any(|fee| matches!(*fee.lock().unwrap_or_else(|e| e.into_inner()), Fee::Paid(_)));
         if paid || infos.contains_key(&self.coinbase) {
-            let info = self.account(self.coinbase, self.fees.len()).ok()?;
+            let mut info = self.account(self.coinbase, self.fees.len()).ok()?;
+            if let Some(info) = info
+                .as_mut()
+                .filter(|info| info.code.is_none() && info.code_hash != KECCAK_EMPTY)
+            {
+                info.code = Some(self.code_by_hash(info.code_hash));
+            }
             infos.insert(self.coinbase, info);
         }
         for address in infos.keys() {

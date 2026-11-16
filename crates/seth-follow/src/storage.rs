@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use seth_executor::{FlatState, Row, Rows};
+use seth_giga::apphash::Hash;
 use seth_giga::block::Tip;
 use seth_lthash::LtHash;
 
@@ -40,8 +41,12 @@ pub trait State: Send + Sync {
     /// [`State::start_at`] saves a tip over them.
     fn import(&self, rows: &mut dyn Iterator<Item = Result<(Vec<u8>, Row)>>) -> Result<()>;
 
-    /// Saves the rows as they are as the checked state of `road`.
+    /// Saves the rows as they are as the checked state of `road`, imported
+    /// with the tip's app hash.
     fn start_at(&self, road: u64, tip: &Tip, lattice: &LtHash) -> Result<()>;
+
+    /// The app hash this state was imported with, if it was imported.
+    fn imported(&self) -> Result<Option<Hash>>;
 
     /// Writes the `changes` to the rows and replaces the tip, its lattice
     /// hash and the unchecked roads. Returns the saved rows, to read the
@@ -115,6 +120,10 @@ impl<S: State, H: Send + Sync> State for Split<S, H> {
 
     fn start_at(&self, road: u64, tip: &Tip, lattice: &LtHash) -> Result<()> {
         self.0.start_at(road, tip, lattice)
+    }
+
+    fn imported(&self) -> Result<Option<Hash>> {
+        self.0.imported()
     }
 
     fn write<'a>(
@@ -201,6 +210,14 @@ impl Backend {
         }
     }
 
+    /// Whether `dir` holds an import that did not finish.
+    pub fn importing(self, dir: &Path) -> bool {
+        match self {
+            Self::Redb => store::importing(dir),
+            Self::Changelog => changelog::importing(dir),
+        }
+    }
+
     /// Refuses `dir` if it holds the state of another backend.
     fn check(self, dir: &Path) -> Result<()> {
         let (other, name) = match self {
@@ -216,4 +233,25 @@ impl Backend {
         }
         Ok(())
     }
+}
+
+/// Where a test stops an import, as a crash would.
+#[cfg(test)]
+pub(crate) mod crash {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub static AT: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    pub fn point(step: &'static str) {
+        if AT.get() == Some(step) {
+            panic!("crashed at {step}");
+        }
+    }
+}
+
+#[cfg(not(test))]
+pub(crate) mod crash {
+    pub fn point(_: &'static str) {}
 }

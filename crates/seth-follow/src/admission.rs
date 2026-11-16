@@ -420,7 +420,7 @@ mod tests {
             alloc: alloc.map(Arc::new),
             validator: None,
             routes: Arc::default(),
-            published: Arc::default(),
+            published: Published::new(),
         }
     }
 
@@ -433,7 +433,7 @@ mod tests {
         View {
             next,
             base: None,
-            layers: vec![Arc::new(Accounts::from([(SENDER.into_array(), row)]))],
+            layers: vec![Arc::new(rows(SENDER.into_array(), row))],
         }
     }
 

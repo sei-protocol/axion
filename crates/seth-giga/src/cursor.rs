@@ -9,6 +9,12 @@ use crate::apphash::Hash;
 
 pub const CURSOR_STORE: &str = "evmonly";
 pub const CURSOR_KEY: &[u8] = b"cursor";
+/// The row holding the chain's EVM chain ID as 8 big-endian bytes, written
+/// with every block.
+pub const CHAIN_ID_KEY: &[u8] = b"chain_id";
+/// The row holding the digest of the alloc a chain started with, written
+/// with its initial height's block.
+pub const GENESIS_ALLOC_KEY: &[u8] = b"genesis_alloc";
 
 const CHANGESET_NAME: &[u8] = b"evmonly-memory";
 

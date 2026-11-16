@@ -2,12 +2,12 @@
 //! and computes the app hash its validators vote on.
 
 use alloy_primitives::{hex, keccak256, U256};
-use rayon::prelude::*;
+use rayon::ThreadPool;
 use seth_engine::Engine;
 use seth_engine::{Natives, NoNatives};
 use seth_executor::{
     decode_block, plan_decoded, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
-    FlatState, Planned, SpecId,
+    FlatState, Pending, Planned, RowChange, SpecId, View,
 };
 use seth_gov::Governance;
 use seth_state_layout::flat::{physical_key, Write};
@@ -22,9 +22,6 @@ use crate::cursor::{
 
 /// The minimum gas price giga-testnet-0 accepts, in wei.
 pub const MIN_GAS_PRICE: u128 = 1_000_000_000;
-
-/// Keys looked up by one task when a plan reads the rows it overwrites.
-const PARALLEL_KEYS: usize = 1024;
 
 /// The balance an account with no state reads as on giga-testnet-0.
 pub fn missing_account_balance() -> U256 {
@@ -107,7 +104,7 @@ pub struct Executed {
 pub enum ExecuteError {
     /// The block does not execute; `state` is unchanged.
     Invalid(BlockError),
-    /// The executed block could not be applied; `state` is part-way through it.
+    /// The executed block could not be applied; `state` is unchanged.
     Apply(BlockError),
 }
 
@@ -142,17 +139,24 @@ pub fn decode(network: &Network, block: Block) -> Decoded {
     Decoded { block, txs }
 }
 
-/// A block executed against a state, with the rows it reads, not yet applied.
+/// A block executed on a state without changing it, and the rows it changes.
 #[derive(Debug)]
 pub struct Plan {
     height: u64,
     hash: Hash,
     planned: Planned,
     legacy: Hash,
-    /// The chain ID and cursor rows, and the alloc's digest at its height,
-    /// in key order.
-    misc: Vec<Write>,
-    prior: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    pending: Pending,
+}
+
+/// The hashes of a [`Plan`] on the state it was made on, for [`apply`].
+#[derive(Debug, Clone)]
+pub struct Seal {
+    evm_lattice: Hash,
+    state_hash: Hash,
+    bud_hash: Hash,
+    receipt_hash: Hash,
+    tip: Tip,
 }
 
 /// Executes `block` on `state` without changing it, for [`commit`] to apply.
@@ -161,6 +165,24 @@ pub fn plan(
     state: &FlatState,
     network: &Network,
     tip: &Tip,
+    decoded: Decoded,
+) -> Result<Plan, ExecuteError> {
+    plan_on(
+        engine,
+        state.view(),
+        network,
+        (&tip.legacy_hash, &tip.block_hash),
+        decoded,
+    )
+}
+
+/// Executes a block on `state` after the block whose legacy and block hashes
+/// are `parent`.
+fn plan_on(
+    engine: &dyn Engine,
+    state: View<'_>,
+    network: &Network,
+    (parent_legacy, parent_hash): (&Hash, &Hash),
     Decoded { block, txs }: Decoded,
 ) -> Result<Plan, ExecuteError> {
     let txs = txs.map_err(ExecuteError::Invalid)?;
@@ -172,7 +194,7 @@ pub fn plan(
         coinbase: [0; 20],
         base_fee: [0; 32],
         prevrandao: keccak256(block.timestamp.to_be_bytes()).0,
-        parent_hash: tip.block_hash,
+        parent_hash: *parent_hash,
     };
     let absent = network
         .missing_account_balance
@@ -199,7 +221,7 @@ pub fn plan(
     )
     .map_err(ExecuteError::Invalid)?;
     let legacy = legacy_hash(
-        &tip.legacy_hash,
+        parent_legacy,
         block.height,
         &block.hash,
         planned.gas_used,
@@ -223,63 +245,49 @@ pub fn plan(
             value: Some(alloc.digest().to_vec()),
         });
     }
-    let mut prior = planned
-        .writes
-        .par_iter()
-        .with_min_len(PARALLEL_KEYS)
-        .map(|w| physical_key("evm", &w.key).1)
-        .collect::<Vec<_>>();
-    prior.extend(misc.iter().map(|w| physical_key(CURSOR_STORE, &w.key).1));
-    prior.par_sort_unstable();
-    prior.dedup();
-    let prior = prior
-        .into_par_iter()
-        .with_min_len(PARALLEL_KEYS)
-        .map(|key| {
-            let old = state.row(&key).map(|row| row.1.clone());
-            (key, old)
-        })
-        .collect::<Vec<_>>();
+    let pending = state
+        .stage(
+            block.height,
+            &[("evm", &planned.writes), (CURSOR_STORE, &misc)],
+        )
+        .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
     Ok(Plan {
         height: block.height,
         hash: block.hash,
         planned,
         legacy,
-        misc,
-        prior,
+        pending,
     })
 }
 
-/// Applies a [`plan`] made on `state` and `tip`, and hashes the result.
-pub fn commit(
-    state: &mut FlatState,
+/// Hashes a [`plan`] made on `state` and `tip` without changing either.
+pub fn seal(
+    state: &FlatState,
     network: &Network,
     tip: &Tip,
-    plan: Plan,
-) -> Result<Executed, ExecuteError> {
-    let Plan {
-        height,
-        hash,
-        planned,
-        legacy,
-        misc,
-        prior,
-    } = plan;
+    plan: &Plan,
+) -> Result<Seal, ExecuteError> {
     state
-        .apply(height, &planned.writes)
+        .check_staged(&plan.pending)
         .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
-    let output = BlockOutput {
-        receipts: planned.receipts,
-        gas_used: planned.gas_used,
-        evm_lattice: state.checksum(),
-        writes: planned.writes,
-    };
-    state
-        .apply_store(CURSOR_STORE, height, &misc)
-        .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
-
-    let bud_hash = budlets_hash(state, &prior).map_err(ExecuteError::Apply)?;
-    let receipts: Vec<Receipt> = output
+    let mut lattice = state.lattice().clone();
+    lattice.merge(plan.pending.delta());
+    let state_hash = lattice.checksum();
+    // The EVM lattice is the state's without the misc rows.
+    let changes = plan.pending.changes();
+    for key in [CHAIN_ID_KEY, CURSOR_KEY, GENESIS_ALLOC_KEY] {
+        let key = physical_key(CURSOR_STORE, key).1;
+        if let Ok(at) = changes.binary_search_by(|(k, _, _)| k.as_slice().cmp(&key)) {
+            let (_, old, new) = &changes[at];
+            let new = new.as_ref().map(|(_, value)| value.as_slice());
+            let old = old.as_ref().map(|(_, value)| value.as_slice());
+            lattice.update(&key, new, old);
+        }
+    }
+    let evm_lattice = lattice.checksum();
+    let bud_hash = budlets_hash(changes).map_err(ExecuteError::Apply)?;
+    let receipts: Vec<Receipt> = plan
+        .planned
         .receipts
         .iter()
         // An executed transaction pays at least its intrinsic gas, so only a
@@ -294,48 +302,118 @@ pub fn commit(
         })
         .collect();
     let receipt_hash = receipt_hash(&receipts);
-    let state_hash = state.checksum();
     let app_hash = AppHashData {
         chain_id: network.app_chain_id,
-        height,
-        block_hash: hash,
+        height: plan.height,
+        block_hash: plan.hash,
         state_hash,
         bud_hash,
         receipt_hash,
         previous: tip.app_hash,
     }
     .hash();
-    Ok(Executed {
-        output,
+    Ok(Seal {
+        evm_lattice,
         state_hash,
         bud_hash,
         receipt_hash,
         tip: Tip {
             app_hash,
-            legacy_hash: legacy,
-            block_hash: hash,
+            legacy_hash: plan.legacy,
+            block_hash: plan.hash,
         },
     })
 }
 
-/// The BUD hash of the physical keys a block wrote, given their previous
-/// stored values sorted by key.
-fn budlets_hash(
+/// Applies a [`plan`] made on `state` with its [`seal`].
+pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, ExecuteError> {
+    let Plan {
+        hash,
+        planned,
+        pending,
+        ..
+    } = plan;
+    if seal.tip.block_hash != hash {
+        return Err(ExecuteError::Apply(BlockError::Internal(
+            "seal of another block".to_owned(),
+        )));
+    }
+    state
+        .apply_pending(pending)
+        .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
+    Ok(Executed {
+        output: BlockOutput {
+            receipts: planned.receipts,
+            gas_used: planned.gas_used,
+            evm_lattice: seal.evm_lattice,
+            writes: planned.writes,
+        },
+        state_hash: seal.state_hash,
+        bud_hash: seal.bud_hash,
+        receipt_hash: seal.receipt_hash,
+        tip: seal.tip,
+    })
+}
+
+/// Applies a [`plan`] made on `state` and `tip`, and hashes the result.
+pub fn commit(
+    state: &mut FlatState,
+    network: &Network,
+    tip: &Tip,
+    plan: Plan,
+) -> Result<Executed, ExecuteError> {
+    let seal = seal(state, network, tip, &plan)?;
+    apply(state, plan, seal)
+}
+
+/// Executes `next` on the state that `plan`, made on `state`, leaves.
+pub fn plan_next(
+    engine: &dyn Engine,
     state: &FlatState,
-    prior: &[(Vec<u8>, Option<Vec<u8>>)],
-) -> Result<Hash, BlockError> {
+    network: &Network,
+    plan: &Plan,
+    next: Decoded,
+) -> Result<Plan, ExecuteError> {
+    let after = state
+        .after(&plan.pending)
+        .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
+    plan_on(engine, after, network, (&plan.legacy, &plan.hash), next)
+}
+
+/// Seals a [`plan`] made on `state` and `tip` on `sealer` while `next`
+/// executes on the state the plan leaves, so the next block's execution does
+/// not wait for this one's hashes.
+pub fn seal_and_plan(
+    engine: &dyn Engine,
+    sealer: &ThreadPool,
+    state: &FlatState,
+    network: &Network,
+    tip: &Tip,
+    plan: &Plan,
+    next: Decoded,
+) -> (Result<Seal, ExecuteError>, Result<Plan, ExecuteError>) {
+    let mut sealed = None;
+    let next = sealer.in_place_scope(|scope| {
+        scope.spawn(|_| sealed = Some(seal(state, network, tip, plan)));
+        plan_next(engine, state, network, plan, next)
+    });
+    (sealed.expect("the seal ran"), next)
+}
+
+/// The BUD hash of the rows a block changes.
+fn budlets_hash(changes: &[RowChange]) -> Result<Hash, BlockError> {
     let malformed = |key: &[u8]| {
         BlockError::Internal(format!("malformed stored value at {}", hex::encode(key)))
     };
-    let payloads = prior
+    let payloads = changes
         .iter()
-        .map(|(key, old)| {
-            let value = match state.row(key) {
+        .map(|(key, old, new)| {
+            let value = match new {
                 Some(row) => bud_payload(&row.1).ok_or_else(|| malformed(key))?.0,
                 None => Vec::new(),
             };
             let (previous, since) = match old {
-                Some(stored) => bud_payload(stored).ok_or_else(|| malformed(key))?,
+                Some(stored) => bud_payload(&stored.1).ok_or_else(|| malformed(key))?,
                 None => (Vec::new(), 0),
             };
             Ok((key, value, previous, since))
@@ -563,6 +641,77 @@ mod tests {
                 }
                 tip = out.tip;
             }
+        }
+    }
+
+    /// Each road spends nonces the one before it leaves, so a road executed
+    /// ahead of the last one's apply rejects them unless it reads its writes.
+    #[test]
+    fn pipelined_roads_commit_as_sequential_ones() {
+        let network = Network::giga_testnet_0(GAS_LIMIT);
+        let roads = [
+            vec![legacy_transfer(0), legacy_transfer(1)],
+            vec![legacy_transfer(2)],
+            vec![],
+            vec![legacy_transfer(3), legacy_transfer(4)],
+        ];
+        let decoded = || {
+            (1..).zip(roads.clone()).map(|(height, txs)| {
+                let block = Block {
+                    height,
+                    timestamp: 1_700_000_000 + height,
+                    hash: [height as u8; 32],
+                    txs,
+                };
+                decode(&network, block)
+            })
+        };
+        let sealer = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("sealer");
+        for engine in [&Sequential as &dyn Engine, &BlockStm::default()] {
+            let (mut state, mut tip) = (FlatState::new(), Tip::default());
+            let mut sequential = Vec::new();
+            for road in decoded() {
+                let planned = plan(engine, &state, &network, &tip, road).expect("plan");
+                let executed = commit(&mut state, &network, &tip, planned).expect("commit");
+                tip = executed.tip;
+                sequential.push(executed);
+            }
+            assert!(sequential
+                .iter()
+                .flat_map(|e| &e.output.receipts)
+                .all(|r| r.status));
+
+            let (mut piped, mut tip, mut pipelined) =
+                (FlatState::new(), Tip::default(), Vec::new());
+            let mut roads = decoded();
+            let mut ahead =
+                plan(engine, &piped, &network, &tip, roads.next().expect("road")).expect("plan");
+            for road in roads {
+                let (sealed, next) =
+                    seal_and_plan(engine, &sealer, &piped, &network, &tip, &ahead, road);
+                let executed = apply(&mut piped, ahead, sealed.expect("seal")).expect("apply");
+                tip = executed.tip;
+                pipelined.push(executed);
+                ahead = next.expect("plan");
+            }
+            pipelined.push(commit(&mut piped, &network, &tip, ahead).expect("commit"));
+            let hashes = |e: &Executed| {
+                (
+                    e.tip,
+                    e.state_hash,
+                    e.bud_hash,
+                    e.receipt_hash,
+                    e.output.evm_lattice,
+                )
+            };
+            assert_eq!(
+                pipelined.iter().map(hashes).collect::<Vec<_>>(),
+                sequential.iter().map(hashes).collect::<Vec<_>>()
+            );
+            assert_eq!(piped.entries(), state.entries());
         }
     }
 

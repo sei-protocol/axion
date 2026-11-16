@@ -15,13 +15,17 @@ use std::time::{Duration, Instant};
 use std::{env, fs, process::ExitCode, thread};
 
 use alloy_primitives::Address;
+use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde_json::Value;
 use seth_blockstm::BlockStm;
 use seth_engine::{Engine, Natives, NoNatives, Sequential};
 use seth_executor::{AccountInfo, ChainSpec, FlatState, Layer, Receipt, Rows};
 use seth_giga::apphash::Hash;
 use seth_giga::autobahn::{evm_chain_id, Alloc};
-use seth_giga::block::{commit, decode, plan, Block, Decoded, ExecuteError, Network, Plan, Tip};
+use seth_giga::block::{
+    apply, decode, plan, seal, seal_and_plan, Block, Decoded, ExecuteError, Network, Plan, Seal,
+    Tip,
+};
 use seth_giga::governance;
 use seth_p2p::autobahn::AppQc;
 use seth_p2p::follow::{Epochs, Follower, Genesis, RoadBlock};
@@ -146,6 +150,8 @@ struct Chain {
     /// Records executed roads into the store's history.
     recorder: Option<Arc<Recorder>>,
     saved: u64,
+    /// The checked road of the last finished save.
+    saved_checked: u64,
     saving: Option<Saving>,
     /// Roads of history the store keeps for the RPC. Bounded, since their
     /// transactions are indexed in memory.
@@ -155,6 +161,8 @@ struct Chain {
     /// The EVM RPC of each other member, which takes the transactions of the
     /// senders in its shard.
     routes: Routes,
+    /// Hashes a road while the next one executes.
+    sealer: ThreadPool,
 }
 
 /// The EVM RPC of each member, by validator key.
@@ -162,29 +170,64 @@ type Routes = HashMap<[u8; 32], String>;
 
 impl Chain {
     /// Executes `road` on the chain without changing it, for
-    /// [`Chain::extend`] to apply.
+    /// [`Chain::seal`].
     fn plan(&self, road: Decoded) -> Planned {
-        let Block {
-            height,
-            timestamp,
-            hash,
-            ref txs,
-        } = *road.block();
-        let txs = txs.clone();
-        let started = Instant::now();
-        let plan = plan(&*self.engine, &self.state, &self.network, &self.tip, road);
-        Planned {
-            index: height,
+        Planned::of(road, |road| {
+            plan(&*self.engine, &self.state, &self.network, &self.tip, road)
+        })
+    }
+
+    /// Hashes a road [`Chain::plan`] executed for [`Chain::extend`] to apply.
+    /// Given `next`, it executes that road meanwhile on the state `planned`
+    /// leaves.
+    fn seal(&self, planned: Planned, next: Option<Decoded>) -> (Sealed, Option<Planned>) {
+        let Planned {
+            index,
             timestamp,
             hash,
             txs,
             plan,
             started,
-        }
+        } = planned;
+        let sealing = Instant::now();
+        let (sealed, next) = match (plan, next) {
+            (Ok(plan), Some(next)) => {
+                let mut sealed = None;
+                let next = Planned::of(next, |next| {
+                    let (seal, next) = seal_and_plan(
+                        &*self.engine,
+                        &self.sealer,
+                        &self.state,
+                        &self.network,
+                        &self.tip,
+                        &plan,
+                        next,
+                    );
+                    sealed = Some(seal);
+                    next
+                });
+                (sealed.expect("sealed").map(|seal| (plan, seal)), Some(next))
+            }
+            (Ok(plan), None) => {
+                let seal = seal(&self.state, &self.network, &self.tip, &plan);
+                Metrics::add_nanos(&METRICS.commit_nanos, sealing.elapsed());
+                (seal.map(|seal| (plan, seal)), None)
+            }
+            (Err(e), _) => (Err(e), None),
+        };
+        let sealed = Planned {
+            index,
+            timestamp,
+            hash,
+            txs,
+            plan: sealed,
+            started,
+        };
+        (sealed, next)
     }
 
-    /// Extends the chain with a road [`Chain::plan`] executed on it.
-    fn extend(&mut self, planned: Planned) -> std::result::Result<(), Halt> {
+    /// Extends the chain with a road [`Chain::seal`] hashed on it.
+    fn extend(&mut self, sealed: Sealed) -> std::result::Result<(), Halt> {
         let Planned {
             index,
             timestamp,
@@ -192,11 +235,11 @@ impl Chain {
             mut txs,
             plan,
             started,
-        } = planned;
+        } = sealed;
         let parent_hash = self.tip.block_hash;
-        let executed = match plan.and_then(|plan| {
+        let executed = match plan.and_then(|(plan, seal)| {
             let started = Instant::now();
-            let executed = commit(&mut self.state, &self.network, &self.tip, plan);
+            let executed = apply(&mut self.state, plan, seal);
             Metrics::add_nanos(&METRICS.commit_nanos, started.elapsed());
             executed
         }) {
@@ -306,7 +349,7 @@ impl Chain {
             return Ok(());
         };
         self.epochs
-            .reach(head.number)
+            .reach(head.number, self.keep_from())
             .map_err(|e| Halt::Fatal(format!("registering epochs: {e}")))?;
         let Some(v) = &self.validator else {
             return Ok(());
@@ -359,6 +402,15 @@ impl Chain {
         Ok(())
     }
 
+    /// The oldest road a restart may resume checking at: the one after the
+    /// checked road of the last finished save, or of now without a store.
+    fn keep_from(&self) -> u64 {
+        match self.store {
+            Some(_) => self.saved_checked + 1,
+            None => self.checked + 1,
+        }
+    }
+
     /// Whether enough roads have executed since the last save to save again.
     fn save_due(&self) -> bool {
         self.store.is_some() && self.next > self.saved + SAVE_EVERY
@@ -399,6 +451,7 @@ impl Chain {
         self.saving = Some(Saving {
             layer,
             road: self.next - 1,
+            checked: self.checked,
             started: Instant::now(),
             done,
         });
@@ -422,6 +475,7 @@ impl Chain {
         Metrics::add_nanos(&METRICS.save_nanos, saving.started.elapsed());
         METRICS.saves.fetch_add(1, Relaxed);
         self.saved = saving.road;
+        self.saved_checked = saving.checked;
         Ok(())
     }
 
@@ -437,6 +491,7 @@ impl Chain {
 struct Saving {
     layer: Arc<Layer>,
     road: u64,
+    checked: u64,
     started: Instant,
     done: thread::JoinHandle<storage::Result<Arc<dyn Rows>>>,
 }
@@ -501,14 +556,52 @@ impl<T> Drop for Aborting<T> {
     }
 }
 
+/// The pool that hashes a road while the next one executes: as many threads
+/// as execution, which waits on the seal with fewer, up to the 8 measured.
+fn sealer() -> std::result::Result<ThreadPool, String> {
+    ThreadPoolBuilder::new()
+        .num_threads(rayon::current_num_threads().min(8))
+        .thread_name(|i| format!("seal-{i}"))
+        .build()
+        .map_err(|e| format!("sealing threads: {e}"))
+}
+
 /// A road executed on the chain, not yet applied to it.
-struct Planned {
+struct Planned<P = Plan> {
     index: u64,
     timestamp: u64,
     hash: Hash,
     txs: Vec<Vec<u8>>,
-    plan: std::result::Result<Plan, ExecuteError>,
+    plan: std::result::Result<P, ExecuteError>,
     started: Instant,
+}
+
+/// A road executed and hashed on the chain, not yet applied to it.
+type Sealed = Planned<(Plan, Seal)>;
+
+impl Planned {
+    /// Times `plan` executing `road`.
+    fn of(
+        road: Decoded,
+        plan: impl FnOnce(Decoded) -> std::result::Result<Plan, ExecuteError>,
+    ) -> Self {
+        let Block {
+            height,
+            timestamp,
+            hash,
+            ref txs,
+        } = *road.block();
+        let txs = txs.clone();
+        let started = Instant::now();
+        Planned {
+            index: height,
+            timestamp,
+            hash,
+            txs,
+            plan: plan(road),
+            started,
+        }
+    }
 }
 
 /// The follower serves what it executed. As a committee member it puts the
@@ -541,6 +634,23 @@ impl seth_rpc::Chain for Chain {
                 .recent(|recorder| recorder.road(number))
                 .or_else(|| self.history(|store| store.road(number))),
         }
+    }
+
+    fn earliest(&self) -> u64 {
+        // Before the store, as a road leaves the queue only once it is stored.
+        let queued = self.recorder.as_ref().and_then(|r| r.first());
+        let recorded = match self.store.as_ref().map(|store| store.first()) {
+            // Claims nothing pruned, so a filter does not skip what it failed to read.
+            Some(Err(e)) => return fail_read(e).unwrap_or(0),
+            Some(Ok(first)) => first,
+            None => None,
+        };
+        let head = self.next - 1;
+        [recorded, queued]
+            .into_iter()
+            .flatten()
+            .min()
+            .map_or(head, |first| first.min(head))
     }
 
     fn block_by_hash(&self, hash: &[u8; 32]) -> Option<Cow<'_, Road>> {
@@ -794,10 +904,12 @@ async fn run() -> std::result::Result<(), String> {
         store: None,
         recorder: None,
         saved: first_road - 1,
+        saved_checked: first_road - 1,
         saving: None,
         history: history.unwrap_or(HISTORY),
         validator: None,
         routes,
+        sealer: sealer()?,
     };
     // Without --history, an older history beyond the default is refused
     // rather than dropped.
@@ -824,8 +936,12 @@ async fn run() -> std::result::Result<(), String> {
             (chain.computed, chain.state, chain.saved) = (computed, state, next - 1);
             chain.head = store.road(next - 1).map_err(|e| at(&e))?;
         }
-        chain.epochs.reach(chain.next - 1).map_err(|e| at(&e))?;
-        chain.epochs.check(chain.next).map_err(|e| at(&e))?;
+        chain.saved_checked = chain.checked;
+        chain.epochs.check(chain.checked + 1).map_err(|e| at(&e))?;
+        chain
+            .epochs
+            .reach(chain.next - 1, chain.checked + 1)
+            .map_err(|e| at(&e))?;
         let store: Arc<dyn Store> = Arc::from(store);
         chain.recorder = Some(Arc::new(Recorder::spawn(store.clone())));
         chain.store = Some(store);
@@ -1081,6 +1197,9 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
         let network = rpc.chain().network.clone();
         let _decoding = Aborting(tokio::spawn(decode_roads(follower, network, roads_tx)));
         let (mut logged, mut logged_road) = (Instant::now(), next);
+        // The road executed ahead on the state the last one left, and the
+        // error that the stream ended with after it.
+        let (mut ahead, mut failed) = (None, None);
         loop {
             let awaits = {
                 let chain = rpc.chain();
@@ -1094,14 +1213,34 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 await_app_qc(rpc, &mut rx).await?;
                 continue;
             }
-            let road = roads
-                .recv()
-                .await
-                .ok_or_else(|| invalid("road stream ended"))??;
-            let planned = rpc.chain().plan(road);
+            let planned = match ahead.take() {
+                Some(planned) => planned,
+                None => {
+                    if let Some(e) = failed.take() {
+                        return Err(e);
+                    }
+                    let road = roads
+                        .recv()
+                        .await
+                        .ok_or_else(|| invalid("road stream ended"))??;
+                    rpc.chain().plan(road)
+                }
+            };
+            // A road already decoded executes while this one is hashed; one
+            // still to come does not hold this one back.
+            let next = match roads.try_recv() {
+                Ok(Ok(road)) => Some(road),
+                Ok(Err(e)) => {
+                    failed = Some(e.into());
+                    None
+                }
+                Err(_) => None,
+            };
+            let (sealed, next) = rpc.chain().seal(planned, next);
+            ahead = next;
             {
                 let mut chain = rpc.chain_mut();
-                chain.extend(planned)?;
+                chain.extend(sealed)?;
                 chain.settle()?;
                 while chain.signed.len() < QUEUED_APP_QCS {
                     match rx.try_recv() {
@@ -1160,6 +1299,39 @@ mod tests {
     use seth_state_layout::flat::{self, Write};
     use seth_state_layout::{balance_key, nonce_key, storage_key};
 
+    #[test]
+    fn roads_executed_ahead_extend_as_sequential_ones() {
+        let road = |chain: &Chain, height: u64| {
+            let block = Block {
+                height,
+                timestamp: 1_700_000_000 + height,
+                hash: [height as u8; 32],
+                txs: vec![],
+            };
+            decode(&chain.network, block)
+        };
+        let mut sequential = chain();
+        for height in 9..12 {
+            let planned = sequential.plan(road(&sequential, height));
+            let (sealed, ahead) = sequential.seal(planned, None);
+            assert!(ahead.is_none());
+            sequential.extend(sealed).unwrap();
+        }
+        let mut pipelined = chain();
+        let mut planned = pipelined.plan(road(&pipelined, 9));
+        for height in 10..12 {
+            let (sealed, ahead) = pipelined.seal(planned, Some(road(&pipelined, height)));
+            pipelined.extend(sealed).unwrap();
+            planned = ahead.unwrap();
+        }
+        let (sealed, _) = pipelined.seal(planned, None);
+        pipelined.extend(sealed).unwrap();
+        assert_eq!(pipelined.tip, sequential.tip);
+        assert_eq!(pipelined.next, 12);
+        assert_eq!(pipelined.state.checksum(), sequential.state.checksum());
+        assert_eq!(pipelined.computed, sequential.computed);
+    }
+
     /// A chain at road 9 that executed roads 6 to 8 and checked up to road 6.
     fn chain() -> Chain {
         Chain {
@@ -1193,7 +1365,9 @@ mod tests {
             recorder: None,
             validator: None,
             routes: HashMap::new(),
+            sealer: sealer().unwrap(),
             saved: 0,
+            saved_checked: 0,
             saving: None,
             history: HISTORY,
         }
@@ -1278,6 +1452,21 @@ mod tests {
         assert_eq!(fees["oldestBlock"], json!("0x7"));
         assert_eq!(fees["baseFeePerGas"].as_array().unwrap().len(), 3);
         assert_eq!(fees["reward"].as_array().unwrap().len(), 2);
+        // Their logs are refused rather than read as none.
+        let logs = |from: &str| get("eth_getLogs", rpc_params![json!({"fromBlock": from})]);
+        let refused = logs("0x6").await.unwrap_err().to_string();
+        assert!(refused.contains("starts at block 7"), "{refused}");
+        let held = logs("0x7").await.unwrap();
+        assert_eq!(held.as_array().map(Vec::len), Some(2));
+        // A filter below them fails once, then reads from road 7 on.
+        let filter = get(
+            "eth_newFilter",
+            rpc_params![json!({"fromBlock": "earliest"})],
+        );
+        let filter = filter.await.unwrap();
+        let changes = || get("eth_getFilterChanges", rpc_params![filter.clone()]);
+        assert!(changes().await.is_err());
+        assert_eq!(changes().await.unwrap(), held);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1448,7 +1637,9 @@ mod tests {
         ];
         let mut want = FlatState::new();
         let mut chain = chain();
+        assert_eq!(chain.keep_from(), 7);
         chain.store = Some(store.clone());
+        assert_eq!(chain.keep_from(), 1);
         for (height, writes) in (1..).zip(&blocks) {
             want.apply(height, writes).unwrap();
             chain.state.apply(height, writes).unwrap();
@@ -1466,6 +1657,8 @@ mod tests {
             chain.save().unwrap();
             assert!(chain.state.entries().is_empty());
         }
+        chain.checked = 8;
+        assert_eq!(chain.keep_from(), 7);
         let (next, checked, tip, computed, state) = store.load().unwrap().unwrap();
         assert_eq!((next, checked), (9, 6));
         assert_eq!(

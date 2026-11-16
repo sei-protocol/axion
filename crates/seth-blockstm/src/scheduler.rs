@@ -57,12 +57,12 @@ impl Scheduler {
     }
 
     fn decrease_execution_idx(&self, tx: usize) {
-        self.execution_idx.fetch_min(tx, SeqCst);
+        lower(&self.execution_idx, tx);
         self.decrease_cnt.fetch_add(1, SeqCst);
     }
 
     fn decrease_validation_idx(&self, tx: usize) {
-        self.validation_idx.fetch_min(tx, SeqCst);
+        lower(&self.validation_idx, tx);
         self.decrease_cnt.fetch_add(1, SeqCst);
     }
 
@@ -204,5 +204,32 @@ impl Scheduler {
         }
         self.num_active.fetch_sub(1, SeqCst);
         None
+    }
+}
+
+/// `fetch_min` that skips the read-modify-write when `index` is already at
+/// most `to`, so finished tasks stop pulling the index's cache line away from
+/// workers claiming tasks with `fetch_add`.
+fn lower(index: &AtomicUsize, to: usize) {
+    let mut current = index.load(SeqCst);
+    while current > to {
+        match index.compare_exchange_weak(current, to, SeqCst, SeqCst) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lower_only_decreases() {
+        let index = AtomicUsize::new(5);
+        lower(&index, 7);
+        assert_eq!(index.load(SeqCst), 5);
+        lower(&index, 2);
+        assert_eq!(index.load(SeqCst), 2);
     }
 }

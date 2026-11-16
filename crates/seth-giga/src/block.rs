@@ -786,21 +786,24 @@ mod tests {
         hex::encode(input)
     }
 
-    /// A network whose one voter signs [`legacy`]'s transactions, with
-    /// handlers for `upgrades` beside the release names.
-    fn governed(upgrades: &[&'static str]) -> Network {
+    /// The release names with `name` added.
+    fn with_name(name: &str) -> &'static str {
+        Box::leak(format!("{}\n{name}\n", crate::governance::RELEASE_NAMES).into_boxed_str())
+    }
+
+    /// A network whose one voter signs [`legacy`]'s transactions, knowing
+    /// the upgrades in `release_names`.
+    fn governed(release_names: &'static str) -> Network {
         let autobahn = r#"{"validators":[{"evm_voter":"0x1a642f0E3c3aF545E7AcBD38b07251B3990914F1"}],
             "evm_governance":{"params":{"voting_period":"48h","expedited_voting_period":"24h",
             "min_deposit":10000000000000000000,"max_deposit_period":"48h",
             "min_expedited_deposit":20000000000000000000,"quorum":334000000000000000,
             "threshold":500000000000000000,"veto_threshold":334000000000000000,
             "expedited_quorum":667000000000000000,"expedited_threshold":667000000000000000}}}"#;
-        let mut governance = crate::governance::from_autobahn(autobahn.as_bytes(), vec![], false)
-            .expect("config")
-            .expect("governed");
-        for name in upgrades {
-            governance.upgrades.handlers.insert(name, None);
-        }
+        let governance =
+            crate::governance::from_autobahn(autobahn.as_bytes(), release_names, vec![], false)
+                .expect("config")
+                .expect("governed");
         let mut network = Network::giga_testnet_0(GAS_LIMIT);
         network.governance = Some(Arc::new(governance));
         network
@@ -813,7 +816,7 @@ mod tests {
         use seth_gov::abi::Token;
         let call = gov_call;
         let gov = TxKind::Call(seth_gov::gov::ADDRESS);
-        let network = governed(&[]);
+        let network = governed(crate::governance::RELEASE_NAMES);
         let submit = call(
             "submitTextProposal(string,string,bool)",
             &[
@@ -866,6 +869,75 @@ mod tests {
         assert_ne!(sequential[0].0, run(&Sequential, &ungoverned)[0].0);
     }
 
+    /// An upgrade the release names lack halts its block; restarting the
+    /// halted state with the name added to them resumes it, and the old
+    /// names then refuse the upgraded state.
+    #[test]
+    fn resumes_an_upgrade_named_in_the_release_names() {
+        use seth_gov::abi::Token;
+        let gov = TxKind::Call(seth_gov::gov::ADDRESS);
+        let submit = gov_call(
+            "submitSoftwareUpgradeProposal(string,string,bool,(string,uint64,string))",
+            &[
+                Token::String("t"),
+                Token::String("d"),
+                Token::Uint(U256::ZERO),
+                Token::Tuple(vec![
+                    Token::String("v9.9"),
+                    Token::Uint(U256::from(4)),
+                    Token::String(""),
+                ]),
+            ],
+        );
+        let vote = gov_call(
+            "vote(uint64,int32)",
+            &[Token::Uint(U256::from(1)), Token::Uint(U256::from(1))],
+        );
+        let deposit = 10_000_000_000_000_000_000u64;
+        let start = 1_700_000_000;
+        let passed = start + 1 + 48 * 3_600;
+        let block = |height: u64, timestamp, txs| Block {
+            height,
+            timestamp,
+            hash: [height as u8; 32],
+            txs,
+        };
+        let old = governed(crate::governance::RELEASE_NAMES);
+        let (mut state, mut tip) = (FlatState::new(), Tip::default());
+        for block in [
+            block(1, start, vec![legacy_transfer(0)]),
+            block(
+                2,
+                start + 1,
+                vec![
+                    legacy(1, gov, 1_000_000, deposit, &submit),
+                    legacy(2, gov, 1_000_000, 0, &vote),
+                ],
+            ),
+            block(3, passed, vec![]),
+        ] {
+            tip = execute(&Sequential, &mut state, &old, &tip, block)
+                .expect("executes")
+                .tip;
+        }
+        let halted = block(4, passed + 1, vec![]);
+        assert!(matches!(
+            execute(&Sequential, &mut state.clone(), &old, &tip, halted.clone()),
+            Err(ExecuteError::Invalid(_))
+        ));
+
+        let new = governed(with_name("v9.9"));
+        tip = execute(&Sequential, &mut state, &new, &tip, halted)
+            .expect("upgraded")
+            .tip;
+        let next = block(5, passed + 2, vec![]);
+        assert!(matches!(
+            execute(&Sequential, &mut state.clone(), &old, &tip, next.clone()),
+            Err(ExecuteError::Invalid(_))
+        ));
+        execute(&Sequential, &mut state, &new, &tip, next).expect("executes");
+    }
+
     /// A passed upgrade with no handler halts its block, and the block
     /// executes once a handler is added.
     #[test]
@@ -899,7 +971,7 @@ mod tests {
             hash: [height as u8; 32],
             txs,
         };
-        let network = governed(&[]);
+        let network = governed(crate::governance::RELEASE_NAMES);
         let (mut state, mut tip) = (FlatState::new(), Tip::default());
         for block in [
             block(1, start, vec![legacy_transfer(0)]),
@@ -932,7 +1004,7 @@ mod tests {
             None
         );
 
-        let upgraded = governed(&["v9.9"]);
+        let upgraded = governed(with_name("v9.9"));
         assert_eq!(needed_upgrade(&state, &upgraded, 5), None);
         execute(&Sequential, &mut state, &upgraded, &tip, halted).expect("upgraded");
     }

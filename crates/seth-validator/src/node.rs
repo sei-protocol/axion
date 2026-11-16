@@ -197,8 +197,8 @@ fn lane_of(h: &BlockHeader) -> Option<[u8; 32]> {
 }
 
 /// The header hash of block `next - 1` on `lane`, read back from the lane's
-/// `stored` blocks or else from the last of `qcs` whose range for it is not
-/// empty.
+/// `stored` blocks or else from the last of `qcs` whose range for it ends at
+/// `next` with a hash.
 fn restored_parent(
     stored: &[SignedBlock],
     qcs: &VecDeque<CommitQc>,
@@ -210,9 +210,12 @@ fn restored_parent(
     }
     for qc in qcs.iter().rev() {
         let header = qc.vote.as_ref().and_then(|v| v.header.as_ref());
-        let (first, n, last) = lane_range(header, lane).map_err(other)?;
-        if first < n {
-            return Ok((n == next).then_some(last));
+        let (_, n, last) = lane_range(header, lane).map_err(other)?;
+        if n != next {
+            break;
+        }
+        if last != Hash::default() {
+            return Ok(Some(last));
         }
     }
     Ok(None)
@@ -1287,7 +1290,11 @@ mod tests {
         };
         let (full, empty) = (qc(1, 0, 3, [7; 32]), qc(2, 3, 3, [0; 32]));
         assert_eq!(parent(&[full, empty.clone()]).unwrap(), [7; 32]);
-        assert!(parent(&[empty]).is_err());
+        assert_eq!(
+            parent(&[qc(1, 3, 3, [7; 32]), empty.clone()]).unwrap(),
+            [7; 32]
+        );
+        assert!(parent(&[qc(1, 0, 2, [7; 32]), empty]).is_err());
     }
 
     #[test]

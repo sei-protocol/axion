@@ -85,8 +85,8 @@ impl RedbHistory {
     }
 }
 
-/// The history's page cache. It serves only RPC lookups of old roads, so it
-/// needs far less than redb's 1 GiB default.
+/// The history's page cache, a quarter of redb's default: only RPC lookups
+/// of old roads read the history.
 const HISTORY_CACHE: usize = 256 << 20;
 
 fn create_history(path: &Path) -> Result<redb::Database> {

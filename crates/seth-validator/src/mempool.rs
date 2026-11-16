@@ -37,8 +37,10 @@ impl Limits {
 /// Why the pool refused a transaction.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// The pool is full, or no block could hold the transaction.
+    /// The pool is full.
     Full,
+    /// No block could hold the transaction.
+    TooLarge,
     /// The sender's next transaction must take nonce `want`.
     Nonce { want: u64 },
 }
@@ -121,10 +123,13 @@ impl Mempool {
         if tx.nonce != want {
             return Err(Refused::Nonce { want });
         }
-        let fits = self
+        if !self
             .limits
-            .fits(1, tx.raw.len(), tx.gas_wanted, tx.gas_estimated);
-        if !fits || self.queue.len() >= self.capacity {
+            .fits(1, tx.raw.len(), tx.gas_wanted, tx.gas_estimated)
+        {
+            return Err(Refused::TooLarge);
+        }
+        if self.queue.len() >= self.capacity {
             return Err(Refused::Full);
         }
         let id = self.ids;
@@ -266,8 +271,9 @@ mod tests {
             gas_estimated: 100_000,
         };
         let mut pool = Mempool::new(limits, 5);
-        assert_eq!(pool.insert(tx(MAX_TXS_BYTES + 1, 1), 0), Err(Refused::Full));
-        assert_eq!(pool.insert(tx(1, 100_001), 0), Err(Refused::Full));
+        let too_large = Err(Refused::TooLarge);
+        assert_eq!(pool.insert(tx(MAX_TXS_BYTES + 1, 1), 0), too_large);
+        assert_eq!(pool.insert(tx(1, 100_001), 0), too_large);
         for gas in [21_000, 21_000, 60_000, 21_000, 21_000] {
             assert!(pool.insert(tx(1, gas), 0).is_ok());
         }

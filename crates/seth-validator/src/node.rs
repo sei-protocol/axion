@@ -200,6 +200,26 @@ fn road_of(qc: &CommitQc) -> Option<u64> {
     qc.vote.as_ref()?.header.as_ref()?.index
 }
 
+/// Refuses to move from `from` to `to` if that changes the lanes, which a
+/// member cannot follow yet. A restart refuses it too.
+fn same_lanes(from: &Epoch, to: &Epoch) -> Result<()> {
+    let lanes = |e: &Epoch| -> Vec<_> {
+        e.committee
+            .members()
+            .iter()
+            .map(|m| (m.key, m.joined))
+            .collect()
+    };
+    if lanes(from) != lanes(to) {
+        return Err(other(format!(
+            "the lanes change in epoch {}, which this member cannot follow yet; \
+             start the node without its validator key to keep following the chain",
+            to.index
+        )));
+    }
+    Ok(())
+}
+
 /// Hands a peer's consensus message to `c`.
 fn take(c: &mut Consensus, m: ConsensusMsg) -> Option<seth_p2p::verify::Result<Step>> {
     Some(match m.t? {
@@ -242,6 +262,13 @@ impl Node {
             .epochs
             .epoch(road)
             .ok_or_else(|| other(format!("no committee for road {road}")))?;
+        if let Some(prev) = road.checked_sub(1).filter(|_| committed.is_some()) {
+            let prev = cfg
+                .epochs
+                .epoch(prev)
+                .ok_or_else(|| other(format!("no committee for road {prev}")))?;
+            same_lanes(&prev, &epoch)?;
+        }
         let header = committed
             .as_ref()
             .and_then(|q| q.vote.as_ref()?.header.as_ref());
@@ -479,19 +506,7 @@ impl Node {
     /// Moves consensus to `epoch`, resuming after `committed`. The caller
     /// persists the record of the road it then decides.
     fn enter(&self, st: &mut State, epoch: Epoch, committed: Option<CommitQc>) -> Result<()> {
-        let lanes = |e: &Epoch| -> Vec<_> {
-            e.committee
-                .members()
-                .iter()
-                .map(|m| (m.key, m.joined))
-                .collect()
-        };
-        if lanes(&epoch) != lanes(&st.epoch) {
-            return Err(other(format!(
-                "the lanes change in epoch {}, which this member cannot follow yet",
-                epoch.index
-            )));
-        }
+        same_lanes(&st.epoch, &epoch)?;
         st.consensus = Consensus::new(
             self.seed,
             epoch.clone(),
@@ -979,7 +994,11 @@ mod tests {
 
         /// Opens member `i` from its directory.
         fn open(&self, i: usize) -> Arc<Node> {
-            Node::open(Config {
+            Node::open(self.config(i)).unwrap()
+        }
+
+        fn config(&self, i: usize) -> Config {
+            Config {
                 seed: self.seeds[i],
                 dir: self.dirs[i].path().to_owned(),
                 epochs: self.epochs.clone(),
@@ -993,8 +1012,7 @@ mod tests {
                 },
                 mempool: 1000,
                 tick: Duration::from_millis(20),
-            })
-            .unwrap()
+            }
         }
     }
 
@@ -1186,5 +1204,51 @@ mod tests {
         let others: Vec<_> = up.iter().map(|(n, _)| n.clone()).collect();
         let _tasks = join(&back, &others).await;
         reach(&back, up[0].0.index() + 3).await;
+    }
+
+    /// Roads 0 and 1 run `.0`, later ones `.1`.
+    struct Changing(Committee, Committee);
+
+    impl Epochs for Changing {
+        fn epoch(&self, road: u64) -> Option<Epoch> {
+            let index = road.min(2) / 2;
+            Some(Epoch {
+                index,
+                first_road: index * 2,
+                next_road: if index == 0 { 2 } else { u64::MAX },
+                committee: [&self.0, &self.1][index as usize].clone(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_member_restarted_past_a_lane_change_refuses_it() {
+        let net = Net::new();
+        let mut members = net.epochs.1.members().to_vec();
+        members[3].joined = 2;
+        let epochs = Changing(net.epochs.1.clone(), Committee::new(members).unwrap());
+        let (mut commits, _) =
+            Log::open(&net.dirs[0].path().join("commits"), SEGMENT_SIZE).unwrap();
+        let qc = CommitQc {
+            vote: Some(seth_p2p::autobahn::CommitVote {
+                header: Some(seth_p2p::autobahn::RoadBlockHeader {
+                    index: Some(1),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        commits.append(1, &qc.encode_to_vec()).unwrap();
+        commits.sync().unwrap();
+        drop(commits);
+        let cfg = Config {
+            epochs: Arc::new(epochs),
+            ..net.config(0)
+        };
+        let Err(e) = Node::open(cfg) else {
+            panic!("opened past a lane change");
+        };
+        assert!(e.to_string().contains("the lanes change in epoch 1"), "{e}");
     }
 }

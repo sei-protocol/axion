@@ -653,7 +653,7 @@ pub(crate) mod tests {
     impl Archive {
         pub(crate) fn new(state: &FlatState, road: u64, proof: &StateSyncProof) -> Self {
             let file = proof_file(proof);
-            let rows = state.entries().iter();
+            let rows = state.entries();
             let mut archive = Self {
                 manifest: json!({
                     "format_version": FORMAT,
@@ -663,7 +663,7 @@ pub(crate) mod tests {
                     "producer_version": "test",
                 }),
                 proof: file,
-                rows: rows.map(|(k, (_, v))| (k.clone(), v.clone())).collect(),
+                rows: rows.into_iter().map(|(k, (_, v))| (k, v)).collect(),
                 rows_per_chunk: 2,
                 extra: None,
                 trailing: false,
@@ -796,7 +796,7 @@ pub(crate) mod tests {
         let mut packed = Archive::new(&want, ROAD, &proof);
         packed.rows_per_chunk = 1;
         let mut written = Vec::new();
-        write(&mut written, "test", ROAD, &proof, want.entries()).unwrap();
+        write(&mut written, "test", ROAD, &proof, &want.entries()).unwrap();
         for (backend, archive) in [
             (Backend::Redb, packed.pack()),
             (Backend::Changelog, written),
@@ -816,7 +816,7 @@ pub(crate) mod tests {
                     (app_hash, [3; 32], golden_road_hash())
                 );
                 assert_eq!(state.checksum(), want.checksum());
-                for (key, row) in want.entries() {
+                for (key, row) in &want.entries() {
                     assert_eq!(state.row(key).as_deref(), Some(row));
                 }
             }

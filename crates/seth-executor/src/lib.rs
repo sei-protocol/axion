@@ -78,28 +78,24 @@ impl Rows for flat::Entries {
 /// The rows a [`FlatState`] changed over its base, frozen by
 /// [`FlatState::freeze`] so they can be saved while the state goes on.
 pub struct Layer {
-    entries: flat::Entries,
-    deleted: BTreeSet<Vec<u8>>,
+    rows: Shards,
     base: Option<Arc<dyn Rows>>,
 }
 
 impl Layer {
     /// The rows that differ from the base, `None` for deleted ones.
     pub fn changes(&self) -> impl Iterator<Item = (&[u8], Option<&Row>)> {
-        let written = self
-            .entries
-            .iter()
-            .map(|(key, row)| (key.as_slice(), Some(row)));
-        written.chain(self.deleted.iter().map(|key| (key.as_slice(), None)))
+        self.rows.changes()
     }
 }
 
 impl Rows for Layer {
     fn get(&self, key: &[u8]) -> Option<Row> {
-        if let Some(row) = self.entries.get(key) {
+        let shard = self.rows.shard(key);
+        if let Some(row) = shard.entries.get(key) {
             return Some(row.clone());
         }
-        if self.deleted.contains(key) {
+        if shard.deleted.contains(key) {
             return None;
         }
         self.base.as_ref()?.get(key)
@@ -108,21 +104,122 @@ impl Rows for Layer {
     fn prefixed(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Row)> {
         let mut rows = self.base.as_ref().map_or_else(BTreeMap::new, |base| {
             let kept = base.prefixed(prefix).into_iter();
-            kept.filter(|(key, _)| !self.deleted.contains(key))
-                .collect()
+            kept.filter(|(key, _)| !self.rows.is_deleted(key)).collect()
         });
-        rows.extend(self.entries.prefixed(prefix));
+        let held = self.rows.prefixed(prefix);
+        rows.extend(held.map(|(key, row)| (key.clone(), row.clone())));
         rows.into_iter().collect()
     }
+}
+
+/// How many [`Shards`] the rows held in memory split into.
+const SHARDS: usize = 64;
+
+/// Rows held in memory, split by key hash so that a block's changes apply
+/// to every shard at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Shards(Vec<Shard>);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Shard {
+    entries: flat::Entries,
+    /// Rows of the base deleted since.
+    deleted: BTreeSet<Vec<u8>>,
+}
+
+impl Default for Shards {
+    fn default() -> Self {
+        Self(vec![Shard::default(); SHARDS])
+    }
+}
+
+impl From<flat::Entries> for Shards {
+    fn from(entries: flat::Entries) -> Self {
+        let mut shards = Self::default();
+        for (key, row) in entries {
+            shards.0[shard(&key)].entries.insert(key, row);
+        }
+        shards
+    }
+}
+
+impl Shards {
+    fn shard(&self, key: &[u8]) -> &Shard {
+        &self.0[shard(key)]
+    }
+
+    fn is_deleted(&self, key: &[u8]) -> bool {
+        self.shard(key).deleted.contains(key)
+    }
+
+    /// The rows, in key order.
+    fn entries(&self) -> flat::Entries {
+        let rows = self.0.iter().flat_map(|shard| shard.entries.iter());
+        rows.map(|(key, row)| (key.clone(), row.clone())).collect()
+    }
+
+    /// The rows, `None` for deleted ones, a shard at a time.
+    fn changes(&self) -> impl Iterator<Item = (&[u8], Option<&Row>)> {
+        self.0.iter().flat_map(|shard| {
+            let written = shard.entries.iter();
+            let written = written.map(|(key, row)| (key.as_slice(), Some(row)));
+            written.chain(shard.deleted.iter().map(|key| (key.as_slice(), None)))
+        })
+    }
+
+    /// The rows whose keys start with `prefix`, a shard at a time.
+    fn prefixed<'a>(&'a self, prefix: &'a [u8]) -> impl Iterator<Item = (&'a Vec<u8>, &'a Row)> {
+        self.0.iter().flat_map(move |shard| {
+            let rows = shard
+                .entries
+                .range::<[u8], _>((Included(prefix), Unbounded));
+            rows.take_while(move |(key, _)| key.starts_with(prefix))
+        })
+    }
+
+    /// Applies `changes`, keeping the deleted keys if `based`.
+    fn apply(&mut self, changes: Vec<RowChange>, based: bool) {
+        let at: Vec<usize> = changes.par_iter().map(|(key, _, _)| shard(key)).collect();
+        let mut parts = vec![Vec::new(); SHARDS];
+        for (change, at) in changes.into_iter().zip(at) {
+            parts[at].push(change);
+        }
+        let shards = self.0.par_iter_mut().zip(parts);
+        shards.for_each(|(shard, changes)| shard.apply(changes, based));
+    }
+}
+
+impl Shard {
+    fn apply(&mut self, changes: Vec<RowChange>, based: bool) {
+        for (key, _, new) in changes {
+            if based {
+                if new.is_some() {
+                    self.deleted.remove(&key);
+                } else {
+                    self.deleted.insert(key.clone());
+                }
+            }
+            match new {
+                Some(row) => self.entries.insert(key, row),
+                None => self.entries.remove(&key),
+            };
+        }
+    }
+}
+
+/// The shard of `key`, by its FNV-1a hash.
+fn shard(key: &[u8]) -> usize {
+    let hash = key.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    (hash % SHARDS as u64) as usize
 }
 
 /// FlatKV state and its incremental lattice commitment. It holds every row
 /// in memory, or, over a base of [`Rows`], only the rows changed since.
 #[derive(Clone, Default)]
 pub struct FlatState {
-    entries: flat::Entries,
-    /// Rows of `base` deleted since.
-    deleted: BTreeSet<Vec<u8>>,
+    rows: Shards,
     base: Option<Arc<dyn Rows>>,
     lattice: LtHash,
     /// Analyzed once, and content addressed, so the entry of code since
@@ -148,8 +245,7 @@ impl Default for Revision {
 impl fmt::Debug for FlatState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FlatState")
-            .field("entries", &self.entries)
-            .field("deleted", &self.deleted)
+            .field("rows", &self.rows)
             .field("base", &self.base.is_some())
             .finish_non_exhaustive()
     }
@@ -167,7 +263,7 @@ impl FlatState {
         }
         let code_by_hash = code_index(&entries);
         Self {
-            entries,
+            rows: Shards::from(entries),
             lattice,
             code_by_hash,
             ..Self::default()
@@ -193,8 +289,7 @@ impl FlatState {
     /// Reads from `base` from now on, which must hold every row as this
     /// state has it, and drops the rows held in memory.
     pub fn rebase(&mut self, base: Arc<dyn Rows>) {
-        self.entries.clear();
-        self.deleted.clear();
+        self.rows = Shards::default();
         self.base = Some(base);
     }
 
@@ -202,8 +297,7 @@ impl FlatState {
     /// through that layer from now on, and returns it to be saved.
     pub fn freeze(&mut self) -> Arc<Layer> {
         let layer = Arc::new(Layer {
-            entries: std::mem::take(&mut self.entries),
-            deleted: std::mem::take(&mut self.deleted),
+            rows: std::mem::take(&mut self.rows),
             base: self.base.take(),
         });
         self.base = Some(layer.clone());
@@ -219,27 +313,30 @@ impl FlatState {
         }
     }
 
-    /// The rows held in memory: all of them unless the state has a base.
-    pub fn entries(&self) -> &flat::Entries {
-        &self.entries
+    /// A copy of the rows held in memory: all of them unless the state has
+    /// a base.
+    pub fn entries(&self) -> flat::Entries {
+        self.rows.entries()
+    }
+
+    /// Whether no rows are held in memory.
+    pub fn is_empty(&self) -> bool {
+        self.rows.0.iter().all(|shard| shard.entries.is_empty())
     }
 
     /// The rows that differ from the base, `None` for deleted ones.
     pub fn changes(&self) -> impl Iterator<Item = (&[u8], Option<&Row>)> {
-        let written = self
-            .entries
-            .iter()
-            .map(|(key, row)| (key.as_slice(), Some(row)));
-        written.chain(self.deleted.iter().map(|key| (key.as_slice(), None)))
+        self.rows.changes()
     }
 
     /// The stored row at physical key `key`.
     pub fn row(&self, key: &[u8]) -> Option<Cow<'_, Row>> {
-        if let Some(row) = self.entries.get(key) {
+        let shard = self.rows.shard(key);
+        if let Some(row) = shard.entries.get(key) {
             return Some(Cow::Borrowed(row));
         }
         let base = self.base.as_ref()?;
-        if self.deleted.contains(key) {
+        if shard.deleted.contains(key) {
             return None;
         }
         base.get(key).map(Cow::Owned)
@@ -305,23 +402,20 @@ impl FlatState {
     pub fn apply_pending(&mut self, pending: Pending) -> Result<(), String> {
         self.check_staged(&pending)?;
         self.lattice.merge(pending.delta());
-        for (key, _, new) in pending.changes {
-            if self.base.is_some() {
-                if new.is_some() {
-                    self.deleted.remove(&key);
-                } else {
-                    self.deleted.insert(key.clone());
-                }
-            }
-            match new {
-                Some(row) => self.entries.insert(key, row),
-                None => self.entries.remove(&key),
-            };
-        }
-        for (hash, code) in pending.code {
+        let Pending {
+            revision,
+            changes,
+            code,
+            index,
+            ..
+        } = pending;
+        let based = self.base.is_some();
+        // Freeing a big block's index takes about as long as applying it.
+        rayon::join(|| drop(index), || self.rows.apply(changes, based));
+        for (hash, code) in code {
             self.code_by_hash.entry(hash).or_insert(code);
         }
-        self.revision = pending.revision;
+        self.revision = revision;
         Ok(())
     }
 
@@ -1234,16 +1328,13 @@ impl FlatState {
     fn storage_slots(&self, addr: &[u8; 20]) -> BTreeSet<[u8; 32]> {
         let prefix = [&b"evm/\x03"[..], addr].concat();
         let slot = |key: &[u8]| key.get(25..).and_then(|slot| slot.try_into().ok());
-        let mut slots = self
-            .entries
-            .range::<[u8], _>((Included(prefix.as_slice()), Unbounded))
-            .map(|(key, _)| key)
-            .take_while(|key| key.starts_with(&prefix))
-            .filter_map(|key| slot(key))
+        let held = self.rows.prefixed(&prefix);
+        let mut slots = held
+            .filter_map(|(key, _)| slot(key))
             .collect::<BTreeSet<_>>();
         if let Some(base) = &self.base {
             let rows = base.prefixed(&prefix);
-            let kept = rows.iter().filter(|(key, _)| !self.deleted.contains(key));
+            let kept = rows.iter().filter(|(key, _)| !self.rows.is_deleted(key));
             slots.extend(kept.filter_map(|(key, _)| slot(key)));
         }
         slots
@@ -1291,7 +1382,7 @@ mod tests {
         state
             .apply(1, &[write(1, Some(1)), write(2, Some(2))])
             .unwrap();
-        let mut disk = state.entries().clone();
+        let mut disk = state.entries();
         let mut state = FlatState::over(Arc::new(disk.clone()), state.lattice().clone());
         state
             .apply(2, &[write(1, None), write(3, Some(3))])
@@ -1320,8 +1411,7 @@ mod tests {
             };
         }
         let stale = Arc::new(Layer {
-            entries: Default::default(),
-            deleted: Default::default(),
+            rows: Default::default(),
             base: None,
         });
         state.unfreeze(&stale, Arc::new(flat::Entries::new()));
@@ -1348,7 +1438,7 @@ mod tests {
         assert_eq!(state.checksum(), FlatState::new().checksum());
 
         state.apply(1, &writes[..1]).unwrap();
-        let base = Arc::new(state.entries().clone());
+        let base = Arc::new(state.entries());
         let mut over = FlatState::over(base, state.lattice().clone());
         assert!(over.apply(2, &writes).is_err());
         assert_eq!(over.changes().count(), 0);
@@ -1426,7 +1516,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         state.apply(2, &updates).expect("update and delete");
-        let recomputed = FlatState::from_entries(state.entries().clone());
+        let recomputed = FlatState::from_entries(state.entries());
         assert_eq!(state.checksum(), recomputed.checksum());
     }
 

@@ -144,7 +144,7 @@ fn check_evm_only(case: &Value) -> Result<(), String> {
         }
     }
     if state.checksum() != result.evm_lattice
-        || FlatState::from_entries(state.entries().clone()).checksum() != result.evm_lattice
+        || FlatState::from_entries(state.entries()).checksum() != result.evm_lattice
     {
         return Err("incremental lattice mismatch".to_owned());
     }

@@ -35,3 +35,20 @@ pub const POWER_REDUCTION: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0
 pub fn consensus_power(tokens: U256) -> U256 {
     tokens / POWER_REDUCTION
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escrows_are_sei_chains() {
+        assert_eq!(
+            bonded_escrow(),
+            address!("b890ee0fa92d793d65a86d95553261ac67b9c5cb")
+        );
+        assert_eq!(
+            not_bonded_escrow(),
+            address!("65a9a583cd2776cc0460b23539cf858fa1fc32aa")
+        );
+    }
+}

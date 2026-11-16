@@ -794,25 +794,17 @@ async fn run() -> std::result::Result<(), String> {
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
-        let mut store = backend.open(dir, keep).map_err(|e| at(&e))?;
-        let fresh = !store.has_tip().map_err(|e| at(&e))?;
-        if let (Some(dump), Some(app_hash)) = (&dump, app_hash) {
-            if !fresh {
-                return Err(at(&"holds state already; import into an empty directory"));
-            }
-            // The open store keeps other followers out of `dir` until the
-            // import is in place.
-            let road = import::import(backend, dump, dir, app_hash, gas_limit, &followed)
-                .map_err(|e| format!("{}: {e}", dump.display()))?;
-            println!("imported the state of road {road}");
-            drop(store);
-            store = backend.open(dir, keep).map_err(|e| at(&e))?;
-        }
+        let dump = dump.as_deref().zip(app_hash);
+        let (store, fresh) =
+            import::open(backend, dir, keep, dump, gas_limit, &followed).map_err(|e| at(&e))?;
         store
             .check_committee(&followed, fresh)
             .map_err(|e| at(&e))?;
         if let Some((next, checked, tip, computed, state)) = store.load().map_err(|e| at(&e))? {
-            println!("resuming at road {next}, checked up to road {checked}");
+            println!(
+                "resuming at road {next}, checked up to road {checked}, app hash {}",
+                hex::encode(tip.app_hash)
+            );
             (chain.next, chain.checked, chain.tip) = (next, checked, tip);
             (chain.computed, chain.state, chain.saved) = (computed, state, next - 1);
             chain.head = store.road(next - 1).map_err(|e| at(&e))?;

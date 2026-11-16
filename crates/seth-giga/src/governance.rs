@@ -121,6 +121,7 @@ fn upgrades(release_names: &'static str, skip_heights: Vec<u64>, test_upgrades: 
     let mut handlers: std::collections::BTreeMap<&'static str, Option<upgrade::Handler>> =
         release_names
             .split(['\n', ','])
+            .map(|name| name.strip_suffix('\r').unwrap_or(name))
             .filter(|name| !name.is_empty())
             .map(|name| (name, None))
             .collect();
@@ -279,7 +280,7 @@ mod tests {
     fn takes_release_names_from_a_file() {
         let g = from_autobahn(
             autobahn(GOVERNANCE, [A, B]).as_bytes(),
-            "v6.7\nv6.8,v9.9\n",
+            "v6.7\r\nv6.8,v9.9\n",
             vec![],
             true,
         )

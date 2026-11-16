@@ -56,7 +56,10 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--fi
                      [--store redb|changelog] [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX] [--upgrades FILE] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
-                     --validator-addr host:port --evm-rpc URL --genesis FILE [--view-timeout-ms MS]]";
+                     --validator-addr host:port --evm-rpc URL --genesis FILE [--view-timeout-ms MS]]\n\n\
+                     --upgrades FILE replaces the built-in upgrade names with those in FILE, one per line or \
+                     comma-separated. Seth applies each as an upgrade that changes nothing it executes, so list only \
+                     such upgrades.";
 /// Roads of history kept without `--history`.
 const HISTORY: u64 = 100_000;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);

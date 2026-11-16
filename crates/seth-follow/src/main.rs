@@ -272,10 +272,10 @@ impl Chain {
             started,
         } = sealed;
         let parent_hash = self.tip.block_hash;
-        let mut accounts = Accounts::new();
+        let mut accounts = Accounts::default();
         let executed = match plan.and_then(|(plan, seal)| {
             let started = Instant::now();
-            accounts = admission::accounts(plan.pending());
+            accounts = Accounts::of(plan.pending());
             let executed = apply(&mut self.state, plan, seal);
             Metrics::add_nanos(&METRICS.commit_nanos, started.elapsed());
             executed
@@ -1053,7 +1053,7 @@ async fn run() -> std::result::Result<(), String> {
         history: history.unwrap_or(HISTORY),
         validator: None,
         routes: Arc::new(routes),
-        published: Arc::default(),
+        published: Published::new(),
         snapshots: None,
         sealer: sealer()?,
     };
@@ -1580,7 +1580,7 @@ mod tests {
             recorder: None,
             validator: None,
             routes: Arc::default(),
-            published: Arc::default(),
+            published: Published::new(),
             snapshots: None,
             sealer: sealer().unwrap(),
             saved: 0,
@@ -1723,22 +1723,32 @@ mod tests {
             key: key.to_vec(),
             value: Some(value.to_vec()),
         };
+        let check = |chain: &Chain| {
+            let gate = chain.admission().unwrap();
+            for address in [[1; 20], [2; 20], [3; 20], [4; 20]] {
+                let address = Address::from(address);
+                let want = chain
+                    .state
+                    .account(address)
+                    .or_else(|| chain.absent(address));
+                let want = want.map_or(U256::ZERO, |info| info.balance);
+                assert_eq!(gate.balance(address), want, "{address}");
+            }
+        };
         let rows = [
             write(&balance_key(&[1; 20]), &[9; 32]),
             write(&code_key(&[2; 20]), &[0x60, 0]),
+            write(&balance_key(&[4; 20]), &[9; 32]),
+            write(&code_key(&[4; 20]), &[0x60, 0]),
         ];
         chain.state.apply(8, &rows).unwrap();
+        check(&chain);
         chain.state.freeze();
-        let gate = chain.admission().unwrap();
-        for address in [[1; 20], [2; 20], [3; 20]] {
-            let address = Address::from(address);
-            let want = chain
-                .state
-                .account(address)
-                .or_else(|| chain.absent(address));
-            let want = want.map_or(U256::ZERO, |info| info.balance);
-            assert_eq!(gate.balance(address), want, "{address}");
-        }
+        check(&chain);
+        // An account row deleted over saved code.
+        let zero = [write(&balance_key(&[4; 20]), &[0; 32])];
+        chain.state.apply(9, &zero).unwrap();
+        check(&chain);
     }
 
     #[tokio::test(flavor = "multi_thread")]

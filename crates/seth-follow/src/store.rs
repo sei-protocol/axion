@@ -49,6 +49,10 @@ const TX_INDEX: &str = "tx_index_";
 /// Index tables a pruned history spans: a lookup probes each, and pruning
 /// drops a table once all its roads are pruned rather than deleting keys.
 const INDEX_TABLES: u64 = 8;
+/// The road below which every recorded road's transactions are indexed.
+const TX_INDEXED: TableDefinition<(), u64> = TableDefinition::new("tx_indexed");
+/// Index keys written per transaction when indexing roads on opening.
+const INDEX_BATCH: usize = 1 << 20;
 
 pub(crate) const FILE: &str = "state.redb";
 const HISTORY: &str = "history.redb";
@@ -75,8 +79,8 @@ impl RedbHistory {
     fn new(db: redb::Database, keep: Retention) -> Result<Self> {
         index_old_roads(&db)?;
         retain(&db, keep)?;
-        index_txs(&db)?;
         let span = keep.roads.div_ceil(INDEX_TABLES);
+        index_txs(&db, span, INDEX_BATCH)?;
         Ok(Self { db, span })
     }
 }
@@ -327,13 +331,11 @@ impl History for RedbHistory {
                         .map(|r| (start, prefix(&r.tx_hash), road.number)),
                 );
             }
-            // In key order, so neighbouring keys share the pages they dirty.
-            keys.sort_unstable();
-            for table in keys.chunk_by(|a, b| a.0 == b.0) {
-                let mut index = txn.open_table(index_table(&index_name(table[0].0)))?;
-                for &(_, prefix, number) in table {
-                    index.insert((prefix, number), ())?;
-                }
+            write_index(&txn, keys)?;
+            if let Some(last) = roads.iter().map(|road| road.number).max() {
+                let mut indexed = txn.open_table(TX_INDEXED)?;
+                let next = indexed.get(())?.map_or(0, |n| n.value()).max(last + 1);
+                indexed.insert((), next)?;
             }
         }
         prune(&txn, keep_from)?;
@@ -475,30 +477,50 @@ fn index_start(starts: &mut Vec<u64>, number: u64, span: u64) -> u64 {
     }
 }
 
-/// Indexes the transactions of roads recorded before the index tables
-/// existed, all in one table.
-fn index_txs(db: &redb::Database) -> Result<()> {
-    let read = db.begin_read()?;
-    if !index_starts(read.list_tables()?).is_empty() {
-        return Ok(());
-    }
-    let Some(road_txs) = open(&read, ROAD_TXS)? else {
-        return Ok(());
-    };
-    let Some(first) = road_txs.first()?.map(|(number, _)| number.value()) else {
-        return Ok(());
-    };
-    let txn = db.begin_write()?;
-    {
-        let mut index = txn.open_table(index_table(&index_name(first)))?;
-        for row in txn.open_table(ROAD_TXS)?.iter()? {
-            let (number, hashes) = row?;
-            for hash in hashes.value().as_chunks::<32>().0 {
-                index.insert((prefix(hash), number.value()), ())?;
-            }
+/// Writes index keys of (table start, prefix, road).
+fn write_index(txn: &redb::WriteTransaction, mut keys: Vec<(u64, u64, u64)>) -> Result<()> {
+    // In key order, so neighbouring keys share the pages they dirty.
+    keys.sort_unstable();
+    for table in keys.chunk_by(|a, b| a.0 == b.0) {
+        let mut index = txn.open_table(index_table(&index_name(table[0].0)))?;
+        for &(_, prefix, number) in table {
+            index.insert((prefix, number), ())?;
         }
     }
-    Ok(txn.commit()?)
+    Ok(())
+}
+
+/// Indexes the transactions of roads recorded without index keys, as by a
+/// follower without the index tables, committing about `batch` keys at a time.
+fn index_txs(db: &redb::Database, span: u64, batch: usize) -> Result<()> {
+    loop {
+        let txn = db.begin_write()?;
+        let from = txn
+            .open_table(TX_INDEXED)?
+            .get(())?
+            .map_or(0, |n| n.value());
+        let mut starts = index_starts(txn.list_tables()?);
+        let mut keys = Vec::new();
+        let mut next = None;
+        for row in txn.open_table(ROAD_TXS)?.range(from..)? {
+            let (number, hashes) = row?;
+            let number = number.value();
+            let start = index_start(&mut starts, number, span);
+            let hashes = hashes.value();
+            let hashes = hashes.as_chunks::<32>().0.iter();
+            keys.extend(hashes.map(|hash| (start, prefix(hash), number)));
+            next = Some(number + 1);
+            if keys.len() >= batch {
+                break;
+            }
+        }
+        let Some(next) = next else {
+            return Ok(());
+        };
+        write_index(&txn, keys)?;
+        txn.open_table(TX_INDEXED)?.insert((), next)?;
+        txn.commit()?;
+    }
 }
 
 /// Drops the roads `keep` doesn't keep, or refuses them unless it prunes.
@@ -741,14 +763,38 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(keys, expected);
         drop((index, txn));
-        // A history recorded without index tables is indexed on opening.
+        // Roads recorded without index keys, as by an older follower, are
+        // indexed on opening, here one road per commit.
+        let record_unindexed = |db: &redb::Database, road: &Road| {
+            let txn = db.begin_write().unwrap();
+            let txs: Vec<u8> = road.receipts.iter().flat_map(|r| r.tx_hash).collect();
+            let encoded = history::encode(road);
+            txn.open_table(ROADS)
+                .unwrap()
+                .insert(road.number, encoded.as_slice())
+                .unwrap();
+            txn.open_table(ROAD_TXS)
+                .unwrap()
+                .insert(road.number, txs.as_slice())
+                .unwrap();
+            txn.commit().unwrap();
+        };
         let txn = history.db.begin_write().unwrap();
         txn.delete_table(index_table(&index_name(4))).unwrap();
+        txn.delete_table(TX_INDEXED).unwrap();
         txn.commit().unwrap();
+        let (later, last) = (road(5), road(6));
+        record_unindexed(&history.db, &later);
+        index_txs(&history.db, keep.roads / INDEX_TABLES, 1).unwrap();
+        for road in [&roads[2], &later] {
+            let (found, _) = history.tx(&road.receipts[0].tx_hash).unwrap().unwrap();
+            assert_eq!(found.number, road.number);
+        }
+        record_unindexed(&history.db, &last);
         drop(history);
         let history = RedbHistory::open(&dir, keep).unwrap();
-        let (found, _) = history.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
-        assert_eq!(found.number, 4);
+        let (found, _) = history.tx(&last.receipts[0].tx_hash).unwrap().unwrap();
+        assert_eq!(found.number, 6);
         drop(history);
         fs::remove_dir_all(&dir).unwrap();
     }

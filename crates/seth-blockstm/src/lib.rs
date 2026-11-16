@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::thread;
 
 use alloy_primitives::{Address, B256, U256};
@@ -89,7 +89,7 @@ impl Engine for BlockStm {
             state,
             memory: Memory::new(state, txs.len(), env.coinbase),
             scheduler: Scheduler::new(txs.len()),
-            runs: txs.iter().map(|_| Mutex::new(None)).collect(),
+            runs: txs.iter().map(|_| RwLock::new(None)).collect(),
             error: Mutex::new(None),
             executions: AtomicUsize::new(0),
             aborts: AtomicUsize::new(0),
@@ -141,7 +141,8 @@ struct Block<'a> {
     state: &'a dyn PreState,
     memory: Memory<'a>,
     scheduler: Scheduler,
-    runs: Vec<Mutex<Option<Run>>>,
+    /// Validations of one transaction read its run side by side.
+    runs: Vec<RwLock<Option<Run>>>,
     error: Mutex<Option<EngineError>>,
     executions: AtomicUsize,
     aborts: AtomicUsize,
@@ -189,7 +190,7 @@ impl Block<'_> {
                 Ok((run, writes)) => {
                     self.executions.fetch_add(1, SeqCst);
                     let wrote_new = self.memory.record(tx, writes);
-                    *self.runs[tx].lock().unwrap_or_else(|e| e.into_inner()) = Some(run);
+                    *self.runs[tx].write().unwrap_or_else(|e| e.into_inner()) = Some(run);
                     return self.scheduler.finish_execution(tx, incarnation, wrote_new);
                 }
                 Err(Stop::Blocked(blocking)) => {
@@ -212,7 +213,7 @@ impl Block<'_> {
 
     fn validate(&self, tx: usize, incarnation: usize) -> Option<Task> {
         let valid = self.runs[tx]
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|run| self.memory.validate(tx, &run.reads));

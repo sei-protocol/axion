@@ -24,6 +24,7 @@ if [[ -n ${SPECS_DIR:-} ]]; then
 	args+=(-vectors "$SPECS_DIR/vectors/03-evm-only-execution.json")
 fi
 (cd "$sei_chain" && go run ./_seth_parity "${args[@]}")
+(cd "$sei_chain" && go run ./_seth_parity/stakingcalls >"$out/staking-calls.json")
 {
 	echo "seed $seed, count $count"
 	status=0
@@ -31,5 +32,7 @@ fi
 		echo "engine $engine"
 		cargo run -q --release -p seth-parity -- "$out/sei-chain.json" "$engine" || status=1
 	done
+	echo "staking calls and EndBlock"
+	STAKING_CALLS=$out/staking-calls.json cargo test -q --release -p seth-gov --test staking calls_match_sei_chain 2>&1 || status=1
 	exit $status
 } | tee "$out/report.txt"

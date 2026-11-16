@@ -57,8 +57,9 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> [--peer host:port] [--fi
                      [--import DUMP --app-hash HEX] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
                      --validator-addr host:port --evm-rpc URL --genesis FILE [--view-timeout-ms MS]]";
-/// Roads of history kept without `--history`.
-const HISTORY: u64 = 100_000;
+/// Roads of history kept without `--history`: sei-chain's default
+/// `LookbackWindow` in `sei-db/config/gc_config.go`, 12 hours at 100 blocks/s.
+const HISTORY: u64 = 12 * 60 * 60 * 100;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT: Duration = Duration::from_secs(1);
 /// How long a peer may go without finalising a road before trying another.
@@ -1508,6 +1509,30 @@ mod tests {
         indexed(&store);
         drop(store);
         indexed(&RedbStore::open(&dir, Retention::ALL).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_sei_chains_lookback_window_by_default() {
+        let dir = env::temp_dir().join(format!("seth-follow-default-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let keep = Retention {
+            roads: HISTORY,
+            prune: false,
+        };
+        let record = |seed, number| {
+            let road = Road {
+                number,
+                ..road(seed)
+            };
+            let store = RedbStore::open(&dir, Retention::ALL).unwrap();
+            store.record(&[road], 0).unwrap();
+        };
+        record(1, 1);
+        record(2, 4_320_000);
+        assert!(RedbStore::open(&dir, keep).is_ok());
+        record(3, 4_320_001);
+        assert!(RedbStore::open(&dir, keep).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

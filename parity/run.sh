@@ -24,7 +24,7 @@ if [[ -n ${SPECS_DIR:-} ]]; then
 	args+=(-vectors "$SPECS_DIR/vectors/03-evm-only-execution.json")
 fi
 (cd "$sei_chain" && go run ./_seth_parity "${args[@]}")
-(cd "$sei_chain" && go run ./_seth_parity/stakingcalls >"$out/staking-calls.json")
+(cd "$sei_chain" && go run ./_seth_parity/stakingcalls -seed "$seed" -count "$count" >"$out/staking-calls.json")
 {
 	echo "seed $seed, count $count"
 	status=0

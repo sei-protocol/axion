@@ -118,6 +118,17 @@ impl Registry {
         Ok(())
     }
 
+    /// Epoch `index`, run by `committee`.
+    fn at(&self, index: u64, committee: Committee) -> Option<Epoch> {
+        let first_road = self.0.first_road + index * EPOCH_LENGTH;
+        Some(Epoch {
+            index,
+            first_road,
+            next_road: first_road.checked_add(EPOCH_LENGTH)?,
+            committee,
+        })
+    }
+
     fn persist(&self, epochs: &BTreeMap<u64, Committee>) -> Result<()> {
         let Some(slot) = &self.0.slot else {
             return Ok(());
@@ -130,18 +141,30 @@ impl Registry {
     }
 }
 
+/// The epochs of a registry, with each epoch after the latest registered
+/// one run by its committee, as [`Registry::reach`] would register them.
+pub struct Ahead<'a>(pub &'a Registry);
+
+impl Epochs for Ahead<'_> {
+    fn epoch(&self, road: u64) -> Option<Epoch> {
+        let r = &self.0 .0;
+        let index = road.checked_sub(r.first_road)? / EPOCH_LENGTH;
+        let epochs = r.epochs.read().unwrap_or_else(PoisonError::into_inner);
+        let (&latest, committee) = epochs.last_key_value()?;
+        let committee = if index > latest {
+            committee
+        } else {
+            epochs.get(&index)?
+        };
+        self.0.at(index, committee.clone())
+    }
+}
+
 impl Epochs for Registry {
     fn epoch(&self, road: u64) -> Option<Epoch> {
         let index = road.checked_sub(self.0.first_road)? / EPOCH_LENGTH;
         let epochs = self.0.epochs.read().unwrap_or_else(PoisonError::into_inner);
-        let committee = epochs.get(&index)?.clone();
-        let first_road = self.0.first_road + index * EPOCH_LENGTH;
-        Some(Epoch {
-            index,
-            first_road,
-            next_road: first_road.checked_add(EPOCH_LENGTH)?,
-            committee,
-        })
+        self.at(index, epochs.get(&index)?.clone())
     }
 }
 
@@ -227,6 +250,17 @@ mod tests {
         let e = r.epoch(5 + index * EPOCH_LENGTH)?;
         assert_eq!((e.index, e.first_road), (index, 5 + index * EPOCH_LENGTH));
         Some(e.committee.members()[0].weight)
+    }
+
+    #[test]
+    fn epochs_ahead_are_run_by_the_latest_committee() {
+        let r = Registry::open(genesis(7, 5), None).unwrap();
+        for index in [4, u64::MAX / EPOCH_LENGTH - 1] {
+            let e = Ahead(&r).epoch(5 + index * EPOCH_LENGTH + 1).unwrap();
+            assert_eq!((e.index, e.committee.members()[0].weight), (index, 7));
+        }
+        assert_eq!(weight(&r, 4), None);
+        assert!(Ahead(&r).epoch(4).is_none());
     }
 
     #[test]

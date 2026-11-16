@@ -401,6 +401,9 @@ fn block_stm_runs_code_set_earlier_in_the_block() {
     let mut sequential_state = state.clone();
     let sequential = execute_block(&mut sequential_state, &block, &chain()).expect("sequential");
     assert!(sequential.receipts.iter().all(|r| r.status));
+    let slot0 = |addr: &[u8; 20]| U256::from_be_bytes(sequential_state.storage(addr, &[0; 32]));
+    assert_eq!(slot0(&created.into()), U256::from(2));
+    assert_eq!(slot0(&senders[3]), U256::from(1));
     for _ in 0..20 {
         let mut parallel_state = state.clone();
         let parallel = execute_block_with(&engine(), &mut parallel_state, &block, &chain());

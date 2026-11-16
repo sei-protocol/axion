@@ -2,6 +2,7 @@
 //! algorithms 4 and 5): workers pull the lowest pending execution or
 //! validation task, so re-executions start at once on any free worker.
 
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
 
@@ -19,12 +20,25 @@ enum Status {
     Aborting,
 }
 
+/// Keeps a counter every worker writes off the lines of the others, as
+/// crossbeam's `CachePadded` does on aarch64 and x86_64.
+#[repr(align(128))]
+struct Padded<T>(T);
+
+impl<T> Deref for Padded<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 pub(crate) struct Scheduler {
     len: usize,
-    execution_idx: AtomicUsize,
-    validation_idx: AtomicUsize,
-    decrease_cnt: AtomicUsize,
-    num_active: AtomicUsize,
+    execution_idx: Padded<AtomicUsize>,
+    validation_idx: Padded<AtomicUsize>,
+    decrease_cnt: Padded<AtomicUsize>,
+    num_active: Padded<AtomicUsize>,
     done: AtomicBool,
     status: Vec<Mutex<(usize, Status)>>,
     dependents: Vec<Mutex<Vec<usize>>>,
@@ -34,10 +48,10 @@ impl Scheduler {
     pub(crate) fn new(len: usize) -> Self {
         Self {
             len,
-            execution_idx: AtomicUsize::new(0),
-            validation_idx: AtomicUsize::new(0),
-            decrease_cnt: AtomicUsize::new(0),
-            num_active: AtomicUsize::new(0),
+            execution_idx: Padded(AtomicUsize::new(0)),
+            validation_idx: Padded(AtomicUsize::new(0)),
+            decrease_cnt: Padded(AtomicUsize::new(0)),
+            num_active: Padded(AtomicUsize::new(0)),
             done: AtomicBool::new(len == 0),
             status: (0..len).map(|_| Mutex::new((0, Status::Ready))).collect(),
             dependents: (0..len).map(|_| Mutex::new(Vec::new())).collect(),

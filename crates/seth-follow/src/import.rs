@@ -28,10 +28,7 @@ const DATABASES: [Database; 4] = [
 
 /// Opens the `backend` store in `data`, first importing the dump in `dump`,
 /// whose AppQC signed its app hash, if `data` is empty. Returns the store and
-/// whether it was empty. A store that holds the state imported with that app
-/// hash resumes, so a node restarts with the options it was started with;
-/// without `dump`, an import that did not finish is refused rather than
-/// followed from an empty state.
+/// whether it was empty. See [`open_with`].
 pub fn open(
     backend: Backend,
     data: &Path,
@@ -40,79 +37,157 @@ pub fn open(
     gas_limit: u64,
     committee: &[u8],
 ) -> Result<(Box<dyn Store>, bool)> {
+    let mut build = dump.map(|(dump, app_hash)| {
+        let build = move |store: &dyn State| {
+            import_into(store, dump, app_hash, gas_limit)
+                .map_err(|e| format!("{}: {e}", dump.display()).into())
+        };
+        (app_hash, build)
+    });
+    let build = build
+        .as_mut()
+        .map(|(app_hash, build)| (Some(*app_hash), build as Build<'_>));
+    open_with(backend, data, keep, build, committee)
+}
+
+/// Builds into a store the state of a road and returns the road.
+pub type Build<'a> = &'a mut dyn FnMut(&dyn State) -> Result<u64>;
+
+/// Opens the `backend` store in `data`, first building in it with `build`
+/// the state of a road whose AppQC signed the app hash it comes with, if
+/// `data` is empty. Returns the store and whether it was empty. A store that
+/// holds the state built with that app hash resumes, so a node restarts with
+/// the options it was started with; without `build`, a build that did not
+/// finish is refused rather than followed from an empty state.
+pub fn open_with(
+    backend: Backend,
+    data: &Path,
+    keep: Retention,
+    build: Option<(Option<Hash>, Build<'_>)>,
+    committee: &[u8],
+) -> Result<(Box<dyn Store>, bool)> {
     let store = backend.open(data, keep)?;
     let fresh = !store.has_tip()?;
-    let Some((dump, app_hash)) = dump else {
+    let Some((app_hash, build)) = build else {
         if backend.importing(data) {
-            return Err("an import did not finish; run it again with --import".into());
+            return Err("an import did not finish; run it again with --import or --restore".into());
         }
         return Ok((store, fresh));
     };
     if !fresh {
-        if store.imported()? != Some(app_hash) {
+        let imported = store.imported()?;
+        if imported.is_none() || app_hash.is_some_and(|want| imported != Some(want)) {
             return Err("holds state already; import into an empty directory".into());
         }
         return Ok((store, fresh));
     }
     // The open store keeps other followers out of `data` until the import
     // is in place.
-    let road = import(backend, dump, data, app_hash, gas_limit, committee)
-        .map_err(|e| format!("{}: {e}", dump.display()))?;
-    println!("imported the state of road {road}");
-    drop(store);
-    Ok((backend.open(data, keep)?, fresh))
-}
-
-/// Imports the dump in `dump` into a `backend` store in `data`, replacing it, as the
-/// checked state of its road, whose AppQC signed `app_hash`. Returns the
-/// road. The store records `committee` with it. A failed import leaves
-/// `data` as it was.
-pub fn import(
-    backend: Backend,
-    dump: &Path,
-    data: &Path,
-    app_hash: Hash,
-    gas_limit: u64,
-    committee: &[u8],
-) -> Result<u64> {
     let mut road = 0;
     backend.build(data, |store| {
-        road = import_into(store, dump, app_hash, gas_limit)?;
+        road = build(store)?;
         store.check_committee(committee, true)
     })?;
     crash::point("imported");
-    Ok(road)
+    println!("imported the state of road {road}");
+    drop(store);
+    Ok((backend.open(data, keep)?, fresh))
 }
 
 fn import_into(store: &dyn State, dir: &Path, app_hash: Hash, gas_limit: u64) -> Result<u64> {
     let mut dump = Dump::open(dir)?;
     store.import(&mut dump)?;
     crash::point("rows");
-    let road = dump.road;
-    let cursor = dump.cursor.ok_or("no cursor row")?;
-    let field = |at: usize| u64::from_be_bytes(cursor[at..at + 8].try_into().unwrap());
-    if field(0) != road {
-        return Err(format!("cursor at height {}, dump at road {road}", field(0)).into());
+    dump.checker.start(store, app_hash, gas_limit, None)?;
+    Ok(dump.checker.road)
+}
+
+/// Checks the rows of the state of a road as they are read, and sums them.
+pub(crate) struct Checker {
+    pub road: u64,
+    pub lattice: LtHash,
+    pub rows: u64,
+    /// The bytes of the keys and values of the rows.
+    pub bytes: u64,
+    cursor: Option<[u8; 80]>,
+}
+
+impl Checker {
+    pub fn new(road: u64) -> Self {
+        Self {
+            road,
+            lattice: LtHash::new(),
+            rows: 0,
+            bytes: 0,
+            cursor: None,
+        }
     }
-    if field(72) != gas_limit {
-        return Err(format!("cursor gas limit {}, not {gas_limit}", field(72)).into());
+
+    /// Checks the row at `key` of `database`.
+    pub fn row(
+        &mut self,
+        database: Database,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<(Vec<u8>, Row)> {
+        if database_of(&key) != Some(database) {
+            return Err("key of another database".into());
+        }
+        let height = value
+            .get(..9)
+            .filter(|header| header[0] == 0)
+            .map(|header| u64::from_be_bytes(header[1..].try_into().unwrap()))
+            .ok_or("no value header")?;
+        if height > self.road {
+            return Err(format!("written at height {height}, after road {}", self.road).into());
+        }
+        if database == Database::Account && AccountRow::parse(&value).is_none() {
+            return Err("malformed account row".into());
+        }
+        if key == flat::physical_key(CURSOR_STORE, CURSOR_KEY).1 {
+            self.cursor = Some(value[9..].try_into().map_err(|_| "malformed cursor row")?);
+        }
+        self.lattice.update(&key, None, Some(&value));
+        self.rows += 1;
+        self.bytes += (key.len() + value.len()) as u64;
+        Ok((key, (database, value)))
     }
-    let tip = Tip {
-        app_hash,
-        legacy_hash: cursor[8..40].try_into().unwrap(),
-        block_hash: cursor[40..72].try_into().unwrap(),
-    };
-    store.start_at(road, &tip, &dump.lattice)?;
-    Ok(road)
+
+    /// Starts `store`, which holds the rows checked, at their road, whose
+    /// AppQC signed `app_hash`.
+    pub fn start(
+        &self,
+        store: &dyn State,
+        app_hash: Hash,
+        gas_limit: u64,
+        block_hash: Option<Hash>,
+    ) -> Result<()> {
+        let road = self.road;
+        let cursor = self.cursor.ok_or("no cursor row")?;
+        let field = |at: usize| u64::from_be_bytes(cursor[at..at + 8].try_into().unwrap());
+        if field(0) != road {
+            return Err(format!("cursor at height {}, state at road {road}", field(0)).into());
+        }
+        if field(72) != gas_limit {
+            return Err(format!("cursor gas limit {}, not {gas_limit}", field(72)).into());
+        }
+        let tip = Tip {
+            app_hash,
+            legacy_hash: cursor[8..40].try_into().unwrap(),
+            block_hash: cursor[40..72].try_into().unwrap(),
+        };
+        if block_hash.is_some_and(|want| want != tip.block_hash) {
+            return Err("cursor block hash is not that of the road the proof commits".into());
+        }
+        store.start_at(road, &tip, &self.lattice)
+    }
 }
 
 /// The rows of a dump, checked one file at a time as they are read.
 struct Dump {
-    road: u64,
     files: Vec<(Database, BufReader<File>)>,
     last: Option<Vec<u8>>,
-    lattice: LtHash,
-    cursor: Option<[u8; 80]>,
+    checker: Checker,
 }
 
 impl Dump {
@@ -135,11 +210,9 @@ impl Dump {
         }
         files.reverse();
         Ok(Self {
-            road: road.unwrap(),
             files,
             last: None,
-            lattice: LtHash::new(),
-            cursor: None,
+            checker: Checker::new(road.unwrap()),
         })
     }
 
@@ -152,26 +225,8 @@ impl Dump {
         if self.last.as_ref().is_some_and(|last| *last >= key) {
             return Err("key out of order".into());
         }
-        if database_of(&key) != Some(database) {
-            return Err("key of another database".into());
-        }
-        let height = value
-            .get(..9)
-            .filter(|header| header[0] == 0)
-            .map(|header| u64::from_be_bytes(header[1..].try_into().unwrap()))
-            .ok_or("no value header")?;
-        if height > self.road {
-            return Err(format!("written at height {height}, after the dump").into());
-        }
-        if database == Database::Account && AccountRow::parse(&value).is_none() {
-            return Err("malformed account row".into());
-        }
-        if key == flat::physical_key(CURSOR_STORE, CURSOR_KEY).1 {
-            self.cursor = Some(value[9..].try_into().map_err(|_| "malformed cursor row")?);
-        }
-        self.lattice.update(&key, None, Some(&value));
         self.last = Some(key.clone());
-        Ok((key, (database, value)))
+        self.checker.row(database, key, value)
     }
 }
 
@@ -212,7 +267,7 @@ fn line(reader: &mut BufReader<File>) -> Result<Option<String>> {
 
 /// The database a physical key belongs to, or `None` for a balance or code
 /// hash key: those fields live in the account row under the nonce key.
-fn database_of(key: &[u8]) -> Option<Database> {
+pub(crate) fn database_of(key: &[u8]) -> Option<Database> {
     match key.strip_prefix(b"evm/").map(flat::kind) {
         Some(Kind::Nonce) => Some(Database::Account),
         Some(Kind::CodeHash | Kind::Balance) => None,
@@ -275,6 +330,27 @@ mod tests {
             fs::write(dir.join(name), text).unwrap();
         }
         state
+    }
+
+    /// Imports the dump in `dump` into a `backend` store in `data`, replacing it, as the
+    /// checked state of its road, whose AppQC signed `app_hash`. Returns the
+    /// road. The store records `committee` with it. A failed import leaves
+    /// `data` as it was.
+    fn import(
+        backend: Backend,
+        dump: &Path,
+        data: &Path,
+        app_hash: Hash,
+        gas_limit: u64,
+        committee: &[u8],
+    ) -> Result<u64> {
+        let mut road = 0;
+        backend.build(data, |store| {
+            road = import_into(store, dump, app_hash, gas_limit)?;
+            store.check_committee(committee, true)
+        })?;
+        crash::point("imported");
+        Ok(road)
     }
 
     fn dir(name: &str) -> std::path::PathBuf {

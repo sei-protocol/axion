@@ -311,7 +311,7 @@ impl Block<'_> {
                 info.balance += fee;
                 credited = true;
             }
-            if let Some(code) = info.code.as_ref().filter(|code| !code.is_empty()) {
+            if let Some(code) = new_code(&original, &info) {
                 self.memory.add_code(info.code_hash, code.clone());
             }
             if created || address == coinbase || seen(&Some(info.clone())) != seen(&Some(original))
@@ -393,6 +393,15 @@ impl Block<'_> {
     }
 }
 
+/// The code `info` holds when it differs from `original`'s, as after a
+/// creation or an EIP-7702 delegation. Other code is already readable.
+fn new_code<'a>(original: &AccountInfo, info: &'a AccountInfo) -> Option<&'a Bytecode> {
+    (info.code_hash != original.code_hash)
+        .then_some(info.code.as_ref())
+        .flatten()
+        .filter(|code| !code.is_empty())
+}
+
 #[derive(Debug)]
 struct Blocked(usize);
 
@@ -469,5 +478,32 @@ where
         _exec_result: &mut FrameResult,
     ) -> Result<(), Self::Error> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::Bytes;
+
+    #[test]
+    fn new_code_only_when_code_hash_changes() {
+        let contract = Bytecode::new_legacy(Bytes::from_static(&[0x60, 0x00, 0x00]));
+        let created = AccountInfo::default().with_code(contract.clone());
+        let eoa = AccountInfo {
+            nonce: 1,
+            ..AccountInfo::default()
+        };
+        let delegation = Bytecode::new_eip7702(Address::repeat_byte(0x11));
+        let delegated = eoa.clone().with_code(delegation.clone());
+        assert_eq!(new_code(&AccountInfo::default(), &created), Some(&contract));
+        assert_eq!(new_code(&eoa, &delegated), Some(&delegation));
+        let called = AccountInfo {
+            balance: U256::from(1),
+            ..created.clone()
+        };
+        assert_eq!(new_code(&created, &called), None);
+        assert_eq!(new_code(&delegated, &delegated), None);
+        assert_eq!(new_code(&eoa, &eoa), None);
     }
 }

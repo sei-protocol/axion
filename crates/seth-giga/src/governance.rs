@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -226,7 +226,10 @@ pub fn write_upgrade_info(dir: &Path, plan: &upgrade::Plan, block: u64) -> io::R
         height: block,
         info: &info,
     })?;
-    fs::create_dir_all(dir)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o750)
+        .create(dir)?;
     let path = dir.join(UPGRADE_INFO_FILE);
     let partial = path.with_extension("json.partial");
     let mut file = fs::OpenOptions::new()
@@ -434,10 +437,8 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), want);
         }
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir), mode(&path)), (0o750, 0o600));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
     }

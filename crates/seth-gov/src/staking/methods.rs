@@ -188,7 +188,7 @@ fn words(args: &[u8], n: usize) -> Result<Vec<U256>, Stop> {
     // go-ethereum's abi errors, which sei-chain's unpacking returns.
     if args.is_empty() {
         return Err(halt(
-            "abi: attempting to unmarshall an empty string while arguments are expected",
+            "abi: attempting to unmarshal an empty string while arguments are expected",
         ));
     }
     if args.len() < 32 * n {

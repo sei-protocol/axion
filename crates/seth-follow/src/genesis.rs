@@ -46,8 +46,6 @@ impl Genesis {
 /// The `autobahn` section of a genesis file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AutobahnParams {
-    /// `view_timeout`: how long a view runs before members vote to end it.
-    pub view_timeout: Duration,
     /// `min_road_block_interval`: the least time between two roads a member
     /// takes part in, after a burst of five. Zero sets no limit.
     pub min_road_block_interval: Duration,
@@ -56,7 +54,6 @@ pub struct AutobahnParams {
 impl AutobahnParams {
     /// The parameters of a genesis file with no `autobahn` section.
     const DEFAULT: Self = Self {
-        view_timeout: Duration::from_millis(1500),
         min_road_block_interval: Duration::ZERO,
     };
 
@@ -87,7 +84,6 @@ impl AutobahnParams {
             ));
         }
         Ok(Self {
-            view_timeout: Duration::from_nanos(view_timeout as u64),
             min_road_block_interval: Duration::from_nanos(interval as u64),
         })
     }
@@ -166,35 +162,23 @@ mod tests {
     #[test]
     fn reads_autobahn_params_as_sei_tendermint_does() {
         let parse = |section: Value| {
-            let p = Genesis::parse(&json!({ "autobahn": section }))
-                .ok()?
-                .autobahn;
-            Some((
-                p.view_timeout.as_millis(),
-                p.min_road_block_interval.as_millis(),
-            ))
+            let p = Genesis::parse(&json!({ "autobahn": section })).ok()?;
+            Some(p.autobahn.min_road_block_interval.as_millis())
         };
-        assert_eq!(parse(Value::Null), Some((1500, 0)));
         let ms = |v: u64, i: u64| {
             json!({"view_timeout": (v * 1_000_000).to_string(),
                    "min_road_block_interval": (i * 1_000_000).to_string()})
         };
-        assert_eq!(parse(ms(2000, 100)), Some((2000, 100)));
-        assert_eq!(
-            parse(json!({"view_timeout": "2000000000"})),
-            Some((2000, 0))
-        );
+        assert_eq!(parse(Value::Null), Some(0));
+        assert_eq!(parse(ms(2000, 100)), Some(100));
+        assert_eq!(parse(json!({"view_timeout": "2000000000"})), Some(0));
         assert_eq!(parse(ms(2000, 2000)), None);
         assert_eq!(parse(ms(0, 0)), None);
         assert_eq!(parse(json!({"min_road_block_interval": "1"})), None);
-        assert_eq!(
-            parse(json!({"view_timeout": "2000000000", "min_road_block_interval": "-1"})),
-            None
-        );
-        assert_eq!(
-            parse(json!({"view_timeout": "2000000000", "min_road_block_interval": 1})),
-            None
-        );
+        let interval =
+            |i: Value| json!({"view_timeout": "2000000000", "min_road_block_interval": i});
+        assert_eq!(parse(interval(json!("-1"))), None);
+        assert_eq!(parse(interval(json!(1))), None);
     }
 
     #[test]

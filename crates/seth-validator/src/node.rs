@@ -23,7 +23,7 @@ use seth_p2p::serve::{self, Votes};
 use seth_p2p::verify::{lane_range, verify_commit_qc, verify_lane_vote, Epoch};
 use seth_p2p::{ed25519, serve::Validator};
 use seth_wal::{Log, Syncer};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::app::{self, AppVotes};
 use crate::blocks::Blocks;
@@ -148,6 +148,9 @@ struct State {
     produced: VecDeque<(u64, Instant)>,
     /// The own lane block written but not yet synced, which is not served.
     unsynced: Option<u64>,
+    /// Per peer lane, ends when the last block written to it is synced. A sync
+    /// waits for the one before it, so a failed sync fails the next.
+    syncing: HashMap<[u8; 32], oneshot::Receiver<()>>,
     /// Peers' messages this epoch's consensus refused, oldest first. Some
     /// may be for the next epoch, which peers can reach first.
     refused: VecDeque<ConsensusMsg>,
@@ -290,6 +293,7 @@ impl Node {
             refused: VecDeque::new(),
             produced: VecDeque::new(),
             unsynced: None,
+            syncing: HashMap::new(),
         };
         let node = Arc::new(Self {
             seed: cfg.seed,
@@ -771,17 +775,26 @@ impl Node {
             let written = {
                 let mut st = self.lock();
                 match st.lanes.push(block.clone()).map_err(other)? {
-                    Pushed::Added => Some(self.write(&mut st, &block)?),
+                    Pushed::Added => {
+                        let written = self.write(&mut st, &block)?;
+                        let lane = lane_of(&written.0).expect("a written block has a lane");
+                        let (done, synced) = oneshot::channel();
+                        Some((written, st.syncing.insert(lane, synced), done))
+                    }
                     Pushed::Dropped => return Ok(()),
                     Pushed::Later => None,
                 }
             };
-            if let Some(written) = written {
+            if let Some((written, before, done)) = written {
                 let node = self.clone();
                 tokio::spawn(async move {
+                    if let Some(before) = before {
+                        let _ = before.await;
+                    }
                     if let Err(e) = node.hold(written).await {
                         eprintln!("lane block not held: {e}");
                     }
+                    drop(done);
                 });
                 return Ok(());
             }

@@ -3,26 +3,65 @@
 //! while it extends or saves.
 
 use std::collections::HashMap;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::iter;
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, PoisonError, RwLock, RwLockWriteGuard};
+use std::thread;
 
 use alloy_primitives::{Address, U256};
 use seth_executor::{ChainSpec, FlatState, Layer, Pending, Rows};
 use seth_giga::autobahn::Alloc;
-use seth_state_layout::flat::{self, AccountRow};
-use seth_state_layout::{code_key, NONCE_PREFIX};
+use seth_state_layout::flat::AccountRow;
+use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX};
 use seth_validator::mempool::{Refused, Tx};
 use seth_validator::node::Node;
 
 use crate::{Routes, REFUSAL};
 
-/// Layers a view keeps before it merges them into one.
+/// Layers past which a view's layers are merged into one.
 const LAYERS: usize = 16;
 
 /// The physical key of an account row, before its address.
 const ACCOUNT: [u8; 5] = [b'e', b'v', b'm', b'/', NONCE_PREFIX];
+/// The physical key of a code row, before its address.
+const CODE: [u8; 5] = [b'e', b'v', b'm', b'/', CODE_PREFIX];
 
-/// Account rows by address, `None` for a deleted one.
-pub type Accounts = HashMap<[u8; 20], Option<AccountRow>>;
+/// The account and code rows some state changes, by address.
+#[derive(Default)]
+pub struct Accounts {
+    /// `None` for a deleted row.
+    rows: HashMap<[u8; 20], Option<AccountRow>>,
+    /// Whether the address has code.
+    code: HashMap<[u8; 20], bool>,
+}
+
+impl Accounts {
+    /// The account and code rows `pending` changes.
+    pub fn of(pending: &Pending) -> Self {
+        let mut accounts = Self::default();
+        for (key, _, row) in pending.changes() {
+            accounts.add(key, row.as_ref().map(|row| &row.1[..]));
+        }
+        accounts
+    }
+
+    fn add(&mut self, key: &[u8], value: Option<&[u8]>) {
+        if let Some(address) = address(key, &ACCOUNT) {
+            self.rows.insert(address, value.and_then(AccountRow::parse));
+        } else if let Some(address) = address(key, &CODE) {
+            self.code.insert(address, value.is_some_and(has_code));
+        }
+    }
+}
+
+fn address(key: &[u8], prefix: &[u8; 5]) -> Option<[u8; 20]> {
+    key.strip_prefix(&prefix[..])?.try_into().ok()
+}
+
+/// Whether a code row's value holds code after its 9-byte header.
+fn has_code(value: &[u8]) -> bool {
+    value.len() > 9
+}
 
 /// The accounts of the executed state, as one road left them.
 #[derive(Default)]
@@ -30,83 +69,149 @@ struct View {
     /// The roads below this one have executed.
     next: u64,
     base: Option<Arc<dyn Rows>>,
-    /// The account rows changed since `base`, oldest first.
+    /// The rows changed since `base`, oldest first.
     layers: Vec<Arc<Accounts>>,
 }
 
 impl View {
     fn account(&self, address: &[u8; 20]) -> Option<AccountRow> {
-        if let Some(row) = self.layers.iter().rev().find_map(|l| l.get(address)) {
+        if let Some(row) = self.layers.iter().rev().find_map(|l| l.rows.get(address)) {
             return *row;
         }
-        let key = [&ACCOUNT[..], address].concat();
-        AccountRow::parse(&self.base.as_ref()?.get(&key)?.1)
+        AccountRow::parse(&self.base_row(&ACCOUNT, address)?)
     }
 
-    /// Whether `address` has code in `base` that no layer has touched, which
-    /// makes it an account even without an account row.
+    /// Whether `address` has code, which makes it an account even without
+    /// an account row.
     fn has_code(&self, address: &[u8; 20]) -> bool {
-        let key = flat::physical_key("evm", &code_key(address)).1;
-        !self.layers.iter().any(|l| l.contains_key(address))
-            && self
-                .base
-                .as_ref()
-                .and_then(|base| base.get(&key))
-                .is_some_and(|row| row.1.len() > 9)
+        if let Some(code) = self.layers.iter().rev().find_map(|l| l.code.get(address)) {
+            return *code;
+        }
+        self.base_row(&CODE, address)
+            .is_some_and(|row| has_code(&row))
+    }
+
+    fn base_row(&self, prefix: &[u8; 5], address: &[u8; 20]) -> Option<Vec<u8>> {
+        let key = [&prefix[..], address].concat();
+        Some(self.base.as_ref()?.get(&key)?.1)
     }
 
     fn nonce(&self, address: &[u8; 20]) -> u64 {
         self.account(address)
             .map_or(0, |row| u64::from_be_bytes(row.nonce))
     }
+
+    fn merged(&self) -> Accounts {
+        let mut merged = Accounts::default();
+        for layer in &self.layers {
+            merged.rows.extend(&layer.rows);
+            merged.code.extend(&layer.code);
+        }
+        merged
+    }
 }
 
-/// The latest [`View`], which the chain replaces under its write lock.
-#[derive(Default)]
-pub struct Published(RwLock<Arc<View>>);
+/// The latest [`View`]. The chain publishes each under its write lock, and a
+/// thread merges their layers without it.
+pub struct Published {
+    view: RwLock<Arc<View>>,
+    /// Wakes the thread that merges the view's layers.
+    merge: SyncSender<()>,
+}
 
 impl Published {
+    /// An empty view, with a thread that merges its layers off the chain
+    /// lock until it is dropped.
+    pub fn new() -> Arc<Self> {
+        let (merge, woken) = mpsc::sync_channel(1);
+        let published = Arc::new(Self {
+            view: RwLock::default(),
+            merge,
+        });
+        let weak = Arc::downgrade(&published);
+        thread::Builder::new()
+            .name("seth-admission-merge".into())
+            .spawn(move || {
+                while woken.recv().is_ok() {
+                    let Some(published) = weak.upgrade() else {
+                        return;
+                    };
+                    published.merge();
+                }
+            })
+            .expect("spawn the admission merge thread");
+        published
+    }
+
     fn load(&self) -> Arc<View> {
-        self.0
+        self.view
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
-    fn store(&self, view: View) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(view);
+    fn write(&self) -> RwLockWriteGuard<'_, Arc<View>> {
+        self.view.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Publishes `state`, which executed the roads below `next`, copying the
-    /// account rows it holds in memory.
+    /// account and code rows it holds in memory.
     pub fn reset(&self, state: &FlatState, next: u64) {
-        let rows = state.changes().filter_map(|(key, row)| {
-            let address = account_address(key)?;
-            Some((address, row.and_then(|row| AccountRow::parse(&row.1))))
-        });
-        self.store(View {
+        let mut accounts = Accounts::default();
+        for (key, row) in state.changes() {
+            accounts.add(key, row.map(|row| &row.1[..]));
+        }
+        *self.write() = Arc::new(View {
             next,
             base: state.base().cloned(),
-            layers: vec![Arc::new(rows.collect())],
+            layers: vec![Arc::new(accounts)],
         });
     }
 
     /// Publishes the state that executed the roads below `next`, the last of
     /// which changed `accounts`.
     pub fn road(&self, accounts: Accounts, next: u64) {
-        let view = self.load();
-        let mut layers = view.layers.clone();
-        layers.push(Arc::new(accounts));
+        let mut view = self.write();
+        let layers: Vec<_> = (view.layers.iter().cloned())
+            .chain(iter::once(Arc::new(accounts)))
+            .collect();
         if layers.len() > LAYERS {
-            let mut merged = Accounts::new();
-            for layer in &layers {
-                merged.extend(layer.iter().map(|(a, row)| (*a, *row)));
-            }
-            layers = vec![Arc::new(merged)];
+            // A wake already queued merges these layers too.
+            let _ = self.merge.try_send(());
         }
-        self.store(View {
+        *view = Arc::new(View {
             next,
             base: view.base.clone(),
+            layers,
+        });
+    }
+
+    /// Merges the view's layers into one, while roads keep publishing.
+    fn merge(&self) {
+        let view = self.load();
+        self.replace(&view, view.merged());
+    }
+
+    /// Replaces the layers of `view` with `merged`, if the view published
+    /// since still starts with them.
+    fn replace(&self, view: &View, merged: Accounts) {
+        let mut current = self.write();
+        let n = view.layers.len();
+        let kept = current.layers.get(..n).is_some_and(|layers| {
+            layers
+                .iter()
+                .zip(&view.layers)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        });
+        if !kept {
+            return;
+        }
+        let layers = iter::once(Arc::new(merged))
+            .chain(current.layers[n..].iter().cloned())
+            .collect();
+        *current = Arc::new(View {
+            next: current.next,
+            base: current.base.clone(),
             layers,
         });
     }
@@ -114,33 +219,17 @@ impl Published {
     /// Reads through `base`, which holds every row `layer` does, instead of
     /// `layer`, if the view still does.
     pub fn unfreeze(&self, layer: &Arc<Layer>, base: Arc<dyn Rows>) {
-        let view = self.load();
+        let mut view = self.write();
         let frozen = Arc::as_ptr(layer).cast::<()>();
         if view.base.as_ref().map(|b| Arc::as_ptr(b).cast::<()>()) != Some(frozen) {
             return;
         }
-        self.store(View {
+        *view = Arc::new(View {
             next: view.next,
             base: Some(base),
             layers: view.layers.clone(),
         });
     }
-}
-
-/// The account rows `pending` changes.
-pub fn accounts(pending: &Pending) -> Accounts {
-    let rows = pending.changes().iter().filter_map(|(key, _, row)| {
-        let address = account_address(key)?;
-        Some((
-            address,
-            row.as_ref().and_then(|row| AccountRow::parse(&row.1)),
-        ))
-    });
-    rows.collect()
-}
-
-fn account_address(key: &[u8]) -> Option<[u8; 20]> {
-    key.strip_prefix(&ACCOUNT[..])?.try_into().ok()
 }
 
 /// The chain's [`seth_rpc::Admission`].
@@ -239,6 +328,13 @@ mod tests {
         })
     }
 
+    fn rows(address: [u8; 20], row: Option<AccountRow>) -> Accounts {
+        Accounts {
+            rows: HashMap::from([(address, row)]),
+            ..Accounts::default()
+        }
+    }
+
     fn with_nonce(nonce: u64) -> FlatState {
         let mut state = FlatState::new();
         let write = Write {
@@ -251,17 +347,19 @@ mod tests {
 
     #[test]
     fn reads_the_rows_the_last_road_left() {
-        let published = Published::default();
+        let published = Published::new();
         let mut state = with_nonce(1);
         published.reset(&state, 2);
         assert_eq!(published.load().nonce(&[1; 20]), 1);
         for nonce in 2..2 + 2 * LAYERS as u64 {
-            published.road(Accounts::from([([1; 20], row(nonce))]), nonce + 1);
+            published.road(rows([1; 20], row(nonce)), nonce + 1);
+        }
+        while published.load().layers.len() > 1 {
+            published.merge();
         }
         let view = published.load();
         assert_eq!((view.nonce(&[1; 20]), view.next), (33, 34));
-        assert!(view.layers.len() <= LAYERS);
-        published.road(Accounts::from([([1; 20], None)]), 35);
+        published.road(rows([1; 20], None), 35);
         assert_eq!(published.load().nonce(&[1; 20]), 0);
 
         // A saved layer is read through until the store holds it.
@@ -273,5 +371,12 @@ mod tests {
         assert_eq!(published.load().nonce(&[1; 20]), 1);
         published.unfreeze(&layer, saved);
         assert_eq!(published.load().nonce(&[1; 20]), 5);
+
+        // Layers a reset dropped are not merged back.
+        published.road(rows([1; 20], row(7)), 36);
+        let view = published.load();
+        published.reset(&state, 36);
+        published.replace(&view, view.merged());
+        assert_eq!(published.load().nonce(&[1; 20]), 1);
     }
 }

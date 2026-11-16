@@ -319,6 +319,11 @@ impl FlatState {
         self.rows.entries()
     }
 
+    /// The rows read through for those not held in memory.
+    pub fn base(&self) -> Option<&Arc<dyn Rows>> {
+        self.base.as_ref()
+    }
+
     /// Whether no rows are held in memory.
     pub fn is_empty(&self) -> bool {
         self.rows.0.iter().all(|shard| shard.entries.is_empty())

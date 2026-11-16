@@ -36,13 +36,13 @@ use seth_p2p::giga::{client_config, stream_app_qcs};
 use seth_p2p::handshake::handshake;
 use seth_p2p::mux::Mux;
 use seth_p2p::verify::{verify_app_qc, Committee, Member};
-use seth_rpc::{Head, Rpc};
-use seth_validator::mempool::{Refused, Tx};
+use seth_rpc::{Admission as _, Head, Rpc};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
 
+mod admission;
 mod changelog;
 mod epochs;
 mod genesis;
@@ -54,6 +54,7 @@ mod snapshot;
 mod storage;
 mod store;
 mod validator;
+use admission::{Accounts, Gate, Published};
 use genesis::Genesis as GenesisFile;
 use history::Road;
 use metrics::{Metrics, METRICS};
@@ -175,7 +176,9 @@ struct Chain {
     validator: Option<Arc<seth_validator::node::Node>>,
     /// The EVM RPC of each other member, which takes the transactions of the
     /// senders in its shard.
-    routes: Routes,
+    routes: Arc<Routes>,
+    /// The executed state as transaction admission reads it.
+    published: Arc<Published>,
     /// Writes snapshots of the state, with `--snapshots`.
     snapshots: Option<snapshot::Producer>,
     /// Hashes a road while the next one executes.
@@ -252,6 +255,7 @@ impl Chain {
             );
             (self.next, self.checked, self.tip) = (next, checked, tip);
             (self.computed, self.state, self.saved) = (computed, state, next - 1);
+            self.published.reset(&self.state, next);
             self.head = store.road(next - 1)?;
         }
         Ok(())
@@ -268,8 +272,10 @@ impl Chain {
             started,
         } = sealed;
         let parent_hash = self.tip.block_hash;
+        let mut accounts = Accounts::default();
         let executed = match plan.and_then(|(plan, seal)| {
             let started = Instant::now();
+            accounts = Accounts::of(plan.pending());
             let executed = apply(&mut self.state, plan, seal);
             Metrics::add_nanos(&METRICS.commit_nanos, started.elapsed());
             executed
@@ -331,6 +337,7 @@ impl Chain {
             self.computed.pop_first();
         }
         self.next = index + 1;
+        self.published.road(accounts, self.next);
         METRICS.next_road.store(self.next, Relaxed);
         Ok(())
     }
@@ -483,6 +490,7 @@ impl Chain {
             .collect::<Vec<_>>();
         let lattice = self.state.lattice().clone();
         let layer = self.state.freeze();
+        self.published.reset(&self.state, self.next);
         let frozen = layer.clone();
         let done = thread::spawn(move || {
             let (next, checked, tip) = at;
@@ -525,6 +533,7 @@ impl Chain {
             s.saved(saving.road, &base);
             s.poll(self.checked);
         }
+        self.published.unfreeze(&saving.layer, base.clone());
         self.state.unfreeze(&saving.layer, base);
         Metrics::add_nanos(&METRICS.save_nanos, saving.started.elapsed());
         METRICS.saves.fetch_add(1, Relaxed);
@@ -790,41 +799,24 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn submit(&self, raw: Vec<u8>) -> std::result::Result<[u8; 32], String> {
-        let node = self.validator.as_ref().ok_or(REFUSAL)?;
-        // Giga roads execute at a zero base fee.
-        let tx = seth_executor::admit(&raw, &self.network.evm, 0).map_err(|e| format!("{e:?}"))?;
-        let gas = tx.gas_limit();
-        let pending = Tx {
-            raw,
-            sender: tx.sender,
-            nonce: tx.nonce(),
-            gas_wanted: gas,
-            gas_estimated: gas,
-        };
-        match node.submit(pending, self.state.nonce(&tx.sender)) {
-            Ok(()) => Ok(tx.hash),
-            Err(Refused::Full) => Err("the lane's mempool cannot take it".into()),
-            Err(Refused::TooLarge) => Err("no lane block can hold it".into()),
-            Err(Refused::Nonce { want }) => {
-                Err(format!("bad nonce: got {}, want {want}", tx.nonce()))
-            }
-        }
+        self.gate().submit(raw)
     }
 
     fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
-        let executed = self.state.nonce(sender);
-        self.validator
-            .as_ref()
-            .map_or(executed, |v| v.pending_nonce(sender, executed))
+        self.gate().pending_nonce(sender)
     }
 
     fn refusal(&self) -> Option<&'static str> {
-        self.validator.is_none().then_some(REFUSAL)
+        self.gate().refusal()
     }
 
     fn owner(&self, sender: &[u8; 20]) -> Option<String> {
-        let owner = self.validator.as_ref()?.evm_shard(sender)?;
-        self.routes.get(&owner).cloned()
+        self.gate().owner(sender)
+    }
+
+    fn admission(&self) -> Option<Arc<dyn seth_rpc::Admission>> {
+        self.published.reset(&self.state, self.next);
+        Some(Arc::new(self.gate()))
     }
 
     fn absent(&self, address: Address) -> Option<AccountInfo> {
@@ -844,6 +836,18 @@ impl seth_rpc::Chain for Chain {
 }
 
 impl Chain {
+    /// Admission, reading the state [`Chain::published`] last.
+    fn gate(&self) -> Gate {
+        Gate {
+            evm: self.network.evm,
+            missing_account_balance: self.network.missing_account_balance,
+            alloc: self.network.alloc.clone(),
+            validator: self.validator.clone(),
+            routes: self.routes.clone(),
+            published: self.published.clone(),
+        }
+    }
+
     /// A road up to the head still waiting to be recorded.
     fn recent(&self, find: impl FnOnce(&Recorder) -> Option<Road>) -> Option<Cow<'_, Road>> {
         let road = find(self.recorder.as_deref()?)?;
@@ -1050,7 +1054,8 @@ async fn run() -> std::result::Result<(), String> {
         saving: None,
         history: history.unwrap_or(HISTORY),
         validator: None,
-        routes,
+        routes: Arc::new(routes),
+        published: Published::new(),
         snapshots: None,
         sealer: sealer()?,
     };
@@ -1490,6 +1495,7 @@ mod tests {
     use crate::store::RedbStore;
     use seth_state_layout::flat::{self, Write};
     use seth_state_layout::{balance_key, nonce_key, storage_key};
+    use seth_validator::mempool::Refused;
 
     #[test]
     fn keeps_every_road_for_history_all() {
@@ -1575,7 +1581,8 @@ mod tests {
             store: None,
             recorder: None,
             validator: None,
-            routes: HashMap::new(),
+            routes: Arc::default(),
+            published: Published::new(),
             snapshots: None,
             sealer: sealer().unwrap(),
             saved: 0,
@@ -1679,6 +1686,176 @@ mod tests {
         let changes = || get("eth_getFilterChanges", rpc_params![filter.clone()]);
         assert!(changes().await.is_err());
         assert_eq!(changes().await.unwrap(), held);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A transfer of nothing to address zero that `key` signs.
+    fn transfer(key: &k256::ecdsa::SigningKey, nonce: u64) -> Vec<u8> {
+        use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+        use alloy_eips::eip2718::Encodable2718;
+
+        let tx = TxEip1559 {
+            chain_id: Network::giga_testnet_0(1).evm.chain_id,
+            nonce,
+            gas_limit: 21_000,
+            max_fee_per_gas: seth_giga::block::MIN_GAS_PRICE,
+            max_priority_fee_per_gas: seth_giga::block::MIN_GAS_PRICE,
+            to: alloy_primitives::TxKind::Call(Address::ZERO),
+            ..Default::default()
+        };
+        let hash = tx.signature_hash();
+        let (sig, recid) = key.sign_prehash_recoverable(hash.as_slice()).unwrap();
+        let signature =
+            alloy_primitives::Signature::from_signature_and_parity(sig, recid.is_y_odd());
+        let mut raw = Vec::new();
+        TxEnvelope::Eip1559(tx.into_signed(signature)).encode_2718(&mut raw);
+        raw
+    }
+
+    #[test]
+    fn admission_reads_balances_as_the_chain_does() {
+        use alloy_primitives::U256;
+        use seth_engine::PreState as _;
+        use seth_rpc::Chain as _;
+        use seth_state_layout::code_key;
+
+        let mut chain = chain();
+        chain.network.missing_account_balance = Some(U256::from(5));
+        let write = |key: &[u8], value: &[u8]| Write {
+            key: key.to_vec(),
+            value: Some(value.to_vec()),
+        };
+        let check = |chain: &Chain| {
+            let gate = chain.admission().unwrap();
+            for address in [[1; 20], [2; 20], [3; 20], [4; 20]] {
+                let address = Address::from(address);
+                let want = chain
+                    .state
+                    .account(address)
+                    .or_else(|| chain.absent(address));
+                let want = want.map_or(U256::ZERO, |info| info.balance);
+                assert_eq!(gate.balance(address), want, "{address}");
+            }
+        };
+        let rows = [
+            write(&balance_key(&[1; 20]), &[9; 32]),
+            write(&code_key(&[2; 20]), &[0x60, 0]),
+            write(&balance_key(&[4; 20]), &[9; 32]),
+            write(&code_key(&[4; 20]), &[0x60, 0]),
+        ];
+        chain.state.apply(8, &rows).unwrap();
+        check(&chain);
+        chain.state.freeze();
+        check(&chain);
+        // An account row deleted over saved code.
+        let zero = [write(&balance_key(&[4; 20]), &[0; 32])];
+        chain.state.apply(9, &zero).unwrap();
+        check(&chain);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admits_transactions_while_a_road_holds_the_chain() {
+        use alloy_primitives::U256;
+        use jsonrpsee::core::client::ClientT;
+        use jsonrpsee::http_client::HttpClientBuilder;
+        use jsonrpsee::rpc_params;
+        use serde_json::json;
+        use seth_validator::mempool::Limits;
+        use seth_validator::node::{Config, Node};
+        use std::sync::mpsc;
+
+        let key = k256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+        let raw = |nonce| alloy_primitives::hex::encode_prefixed(transfer(&key, nonce));
+        let mut chain = chain();
+        let sender = seth_executor::admit(&transfer(&key, 0), &chain.network.evm, 0)
+            .unwrap()
+            .sender;
+        let write = |key: &[u8], value: &[u8]| Write {
+            key: key.to_vec(),
+            value: Some(value.to_vec()),
+        };
+        let account = [
+            write(&nonce_key(&sender), &3u64.to_be_bytes()),
+            write(&balance_key(&sender), &[9; 32]),
+        ];
+        chain.state.apply(8, &account).unwrap();
+        let dir = env::temp_dir().join(format!("seth-follow-admits-{}", std::process::id()));
+        chain.validator = Some(
+            Node::open(Config {
+                seed: [1; 32],
+                dir: dir.clone(),
+                epochs: Arc::new(chain.epochs.clone()),
+                start: chain.next,
+                genesis: seth_p2p::autobahn::Timestamp {
+                    seconds: Some(0),
+                    nanos: Some(0),
+                },
+                view_timeout: Duration::from_secs(2),
+                limits: Limits {
+                    txs: 100,
+                    gas_wanted: u64::MAX,
+                    gas_estimated: u64::MAX,
+                },
+                mempool: 100,
+                tick: Duration::from_millis(20),
+            })
+            .unwrap(),
+        );
+        let (next, node) = (chain.next, chain.validator.clone().unwrap());
+        let rpc = Rpc::new(chain);
+        let (addr, _server) = seth_rpc::serve(rpc.clone(), ([127, 0, 0, 1], 0).into())
+            .await
+            .unwrap();
+        let client = HttpClientBuilder::default()
+            .build(format!("http://{addr}"))
+            .unwrap();
+        let call = |method: &'static str, params| {
+            let answer = client.request::<Value, _>(method, params);
+            async move {
+                tokio::time::timeout(Duration::from_secs(5), answer)
+                    .await
+                    .expect("answered while the chain is held")
+            }
+        };
+
+        let (held, release) = (mpsc::channel(), mpsc::channel::<()>());
+        let holder = {
+            let rpc = rpc.clone();
+            std::thread::spawn(move || {
+                let _chain = rpc.chain_mut();
+                held.0.send(()).unwrap();
+                release.1.recv().unwrap();
+            })
+        };
+        held.1.recv().unwrap();
+        let from = alloy_primitives::hex::encode_prefixed(sender);
+        let count = |tag| call("eth_getTransactionCount", rpc_params![from.clone(), tag]);
+        assert_eq!(count("latest").await.unwrap(), json!("0x3"));
+        let balance = call("eth_getBalance", rpc_params![from.clone(), "latest"]);
+        let nines = U256::from_be_bytes([9; 32]);
+        assert_eq!(balance.await.unwrap(), json!(format!("{nines:#x}")));
+        let sent = call("eth_sendRawTransaction", rpc_params![raw(3)]).await;
+        assert!(sent.is_ok(), "{sent:?}");
+        let again = call("eth_sendRawTransaction", rpc_params![raw(3)]).await;
+        let again = again.unwrap_err().to_string();
+        assert!(again.contains("bad nonce: got 3, want 4"), "{again}");
+        assert_eq!(count("pending").await.unwrap(), json!("0x4"));
+        release.0.send(()).unwrap();
+        holder.join().unwrap();
+
+        // Once the pool has seen a road execute, a view from before it
+        // admits nothing.
+        node.executed(next, |_| 0);
+        let tx = |nonce| seth_validator::mempool::Tx {
+            raw: transfer(&key, nonce),
+            sender: [2; 20],
+            nonce,
+            gas_wanted: 21_000,
+            gas_estimated: 21_000,
+        };
+        assert_eq!(node.submit(tx(0), 0, next), Err(Refused::Stale));
+        assert_eq!(node.pending_nonce(&[2; 20], 0, next), None);
+        assert_eq!(node.submit(tx(0), 0, next + 1), Ok(()));
         fs::remove_dir_all(&dir).unwrap();
     }
 

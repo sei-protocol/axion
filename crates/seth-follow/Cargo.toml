@@ -33,4 +33,7 @@ zstd = "=0.13.3"
 workspace = true
 
 [dev-dependencies]
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
 jsonrpsee = { workspace = true, features = ["http-client"] }
+k256.workspace = true

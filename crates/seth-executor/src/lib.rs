@@ -992,10 +992,8 @@ fn code_index(entries: &flat::Entries) -> BTreeMap<[u8; 32], Bytecode> {
 fn code_entry(key: &[u8], value: &[u8]) -> Option<([u8; 32], Bytecode)> {
     if key.len() == 25 && key.starts_with(CODE_PREFIX) {
         let code = value.get(9..)?;
-        Some((
-            keccak256(code).0,
-            Bytecode::new_raw(Bytes::copy_from_slice(code)),
-        ))
+        let analyzed = Bytecode::new_raw_checked(Bytes::copy_from_slice(code)).ok()?;
+        Some((keccak256(code).0, analyzed))
     } else {
         None
     }
@@ -1082,6 +1080,24 @@ mod tests {
         assert!(over.apply(2, &writes).is_err());
         assert_eq!(over.changes().count(), 0);
         assert_eq!(over.checksum(), state.checksum());
+    }
+
+    #[test]
+    fn malformed_delegation_code_is_left_out_of_the_index() {
+        let addr = [0x23; 20];
+        let code = vec![0xef, 0x01, 0x00, 0x01];
+        let mut state = FlatState::new();
+        state
+            .apply(
+                0,
+                &[flat::Write {
+                    key: code_key(&addr).to_vec(),
+                    value: Some(code.clone()),
+                }],
+            )
+            .expect("malformed code is stored");
+        assert_eq!(state.code(&addr), code);
+        assert!(state.code_by_hash.is_empty());
     }
 
     #[test]

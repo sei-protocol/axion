@@ -38,6 +38,8 @@ pub struct Options {
     pub view_timeout: Duration,
     pub tick: Duration,
     pub mempool: usize,
+    /// Cast and accept lane votes in the epoch-indexed format.
+    pub lane_vote_epoch: bool,
 }
 
 /// Opens the member in `dir`, deciding from road `start` on unless it has
@@ -74,6 +76,7 @@ pub async fn start(
         limits: limits(opts.gas),
         mempool: opts.mempool,
         tick: opts.tick,
+        lane_vote_epoch: opts.lane_vote_epoch,
     })
     .map_err(|e| format!("{}: {e}", dir.display()))?;
     let listener = TcpListener::bind(&opts.listen)

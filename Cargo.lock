@@ -4079,6 +4079,7 @@ name = "seth-validator"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "hex",
  "prost",
  "serde_json",
  "seth-p2p",

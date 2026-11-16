@@ -871,8 +871,12 @@ mod tests {
             .unwrap();
         let h = block.msg.unwrap().header.unwrap();
         let qc = LaneQc {
-            sigs: lanes[..2].iter().filter_map(|l| l.vote(&h).sig).collect(),
+            sigs: lanes[..2]
+                .iter()
+                .filter_map(|l| l.vote(&h, None).lane_vote?.sig)
+                .collect(),
             vote: Some(h.clone()),
+            vote_v2: None,
         };
         let key = ed25519::public(&net.seeds[0]);
         net.propose(&HashMap::from([(key, qc)]), &ALL);

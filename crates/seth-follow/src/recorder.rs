@@ -89,6 +89,17 @@ impl Recorder {
             .map(|(road, ())| road)
     }
 
+    /// The number of the oldest queued road.
+    pub fn first(&self) -> Option<u64> {
+        let queue = self.shared.lock();
+        queue
+            .writing
+            .iter()
+            .chain(&queue.waiting)
+            .map(|road| road.number)
+            .min()
+    }
+
     /// The newest queued road with transaction `hash`, and its index.
     pub fn tx(&self, hash: &[u8; 32]) -> Option<(Road, usize)> {
         self.find(|road| road.receipts.iter().position(|r| r.tx_hash == *hash))

@@ -1,0 +1,135 @@
+//! Executes pre-signed roads offline and reports how many transactions a
+//! second Seth decodes, executes and commits.
+//!
+//! `ceiling <dirs> <road sizes> <threads>`, each a comma-separated list. Each
+//! dir holds `genesis.txt` and `txs.bin` from sei-load's offline generator.
+//! `SEQUENTIAL` runs without Block-STM and `MIN_GAS` overrides the gas floor.
+
+use std::time::{Duration, Instant};
+use std::{env, fs};
+
+use alloy_primitives::{hex, keccak256, U256};
+use seth_blockstm::BlockStm;
+use seth_engine::{Engine, Sequential};
+use seth_executor::FlatState;
+use seth_giga::block::{commit, decode, plan, Block, Network, Tip};
+use seth_state_layout::flat::Write;
+use seth_state_layout::{balance_key, code_hash_key, code_key, storage_key};
+
+fn arr<const N: usize>(s: &str) -> [u8; N] {
+    let mut out = [0; N];
+    let b = hex::decode(s).expect("hex");
+    out[N - b.len()..].copy_from_slice(&b);
+    out
+}
+
+fn genesis(text: &str) -> FlatState {
+    let mut writes = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split(' ').collect();
+        let addr: [u8; 20] = arr(f[1]);
+        match f[0] {
+            "A" => {
+                let bal = U256::from_be_bytes::<32>(arr(f[2]));
+                if !bal.is_zero() {
+                    writes.push(Write {
+                        key: balance_key(&addr).to_vec(),
+                        value: Some(bal.to_be_bytes::<32>().to_vec()),
+                    });
+                }
+                if f.len() > 3 && !f[3].is_empty() {
+                    let code = hex::decode(f[3]).expect("code");
+                    writes.push(Write {
+                        key: code_hash_key(&addr).to_vec(),
+                        value: Some(keccak256(&code).to_vec()),
+                    });
+                    writes.push(Write {
+                        key: code_key(&addr).to_vec(),
+                        value: Some(code),
+                    });
+                }
+            }
+            _ => writes.push(Write {
+                key: storage_key(&addr, &arr(f[2])).to_vec(),
+                value: Some(arr::<32>(f[3]).to_vec()),
+            }),
+        }
+    }
+    let mut state = FlatState::new();
+    state.apply(0, &writes).expect("genesis");
+    state
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let list = |i: usize| args[i].split(',').map(str::to_owned).collect::<Vec<_>>();
+    for dir in list(1) {
+        let raw = fs::read(format!("{dir}/txs.bin")).expect("txs");
+        let mut txs = Vec::new();
+        let mut at = 0;
+        while at < raw.len() {
+            let len = u32::from_be_bytes(raw[at..at + 4].try_into().expect("len")) as usize;
+            txs.push(raw[at + 4..at + 4 + len].to_vec());
+            at += 4 + len;
+        }
+        let text = fs::read_to_string(format!("{dir}/genesis.txt")).expect("genesis");
+        for threads in list(3) {
+            let threads: usize = threads.parse().expect("threads");
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("pool");
+            for road in list(2) {
+                let road: usize = road.parse().expect("road");
+                let state = genesis(&text);
+                pool.install(|| run(&dir, &txs, road, threads, state));
+            }
+        }
+    }
+}
+
+fn run(dir: &str, txs: &[Vec<u8>], road: usize, threads: usize, mut state: FlatState) {
+    let mut block_stm = BlockStm::default();
+    if let Some(g) = env::var("MIN_GAS").ok().and_then(|v| v.parse().ok()) {
+        block_stm.min_gas = g;
+    }
+    let engine: &dyn Engine = if env::var_os("SEQUENTIAL").is_some() {
+        &Sequential
+    } else {
+        &block_stm
+    };
+    let network = Network::giga_testnet_0(u64::MAX / 4);
+    let mut tip = Tip::default();
+    let (mut d, mut p, mut c) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+    let (mut n, mut failed, mut gas) = (0usize, 0usize, 0u64);
+    let all = Instant::now();
+    for (i, chunk) in txs.chunks(road).enumerate() {
+        let height = i as u64 + 1;
+        let block = Block {
+            height,
+            timestamp: 1_700_000_000 + height,
+            hash: keccak256(height.to_be_bytes()).0,
+            txs: chunk.to_vec(),
+        };
+        let t0 = Instant::now();
+        let decoded = decode(&network, block);
+        let t1 = Instant::now();
+        let planned = plan(engine, &state, &network, &tip, decoded).expect("plan");
+        let t2 = Instant::now();
+        let out = commit(&mut state, &network, &tip, planned).expect("commit");
+        let t3 = Instant::now();
+        d += t1 - t0;
+        p += t2 - t1;
+        c += t3 - t2;
+        n += chunk.len();
+        failed += out.output.receipts.iter().filter(|r| !r.status).count();
+        gas += out.output.gas_used;
+        tip = out.tip;
+    }
+    let secs = all.elapsed().as_secs_f64();
+    let per = |x: Duration| x.as_secs_f64() / n as f64 * 1e6;
+    println!(
+        "{dir} threads={threads} road={road} txs={n} failed={failed} gas/tx={} tx/s={:.0} us/tx: decode={:.2} plan={:.2} commit={:.2} app={}",
+        gas / n as u64, n as f64 / secs, per(d), per(p), per(c), &hex::encode(tip.app_hash)[..16]
+    );
+}

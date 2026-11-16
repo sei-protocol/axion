@@ -9,7 +9,7 @@ use alloy_eips::eip7702::Authorization;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use k256::ecdsa::SigningKey;
 use seth_blockstm::BlockStm;
-use seth_engine::{Engine, EngineOutput, Env, NoNatives, Sequential};
+use seth_engine::{AccountChange, Engine, EngineOutput, Env, NoNatives, PreState, Sequential};
 use seth_executor::{
     decode_block, execute_block, execute_block_with, AccountInfo, ChainSpec, FlatState, SpecId,
 };
@@ -282,10 +282,10 @@ fn engine() -> BlockStm {
 }
 
 /// Runs both engines on `block` over `state` and returns the sequential
-/// engine's output. They must give the same outcomes and, for each address
-/// both list, the same account with the same code: `AccountInfo` equality
-/// skips code. An account without code may hold `None` or empty code, and
-/// an engine may list an unchanged account or slot the other leaves out.
+/// engine's output. They must give the same outcomes and leave every account
+/// the same, code included: `AccountInfo` equality skips code. An engine may
+/// list an unchanged account or slot the other leaves out, and an account
+/// without code may hold `None` or empty code.
 fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<EngineOutput> {
     let txs = decode_block(&block.txs, &chain()).ok()?;
     let context = &block.context;
@@ -312,16 +312,35 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
         }
     };
     assert_eq!(parallel.outcomes, sequential.outcomes, "{case}");
-    for (address, change) in &parallel.changes {
-        let Some(expected) = sequential.changes.get(address) else {
-            continue;
-        };
-        let (info, expected) = (change.info.as_ref(), expected.info.as_ref());
+    let code = |info: &Option<AccountInfo>| {
+        info.as_ref()
+            .map(|info| info.code.clone().filter(|code| !code.is_empty()))
+    };
+    for address in parallel.changes.keys().chain(sequential.changes.keys()) {
+        let changes = [&parallel, &sequential].map(|output| output.changes.get(address));
+        let [info, expected] = changes.map(|change| {
+            change.map_or_else(|| state.account(*address), |change| change.info.clone())
+        });
         assert_eq!(info, expected, "{case}: {address}");
-        let code = |info: Option<&AccountInfo>| {
-            info.map(|info| info.code.clone().filter(|code| !code.is_empty()))
+        assert_eq!(code(&info), code(&expected), "{case}: {address}");
+        let reset =
+            |change: Option<&AccountChange>| change.is_some_and(|change| change.storage_reset);
+        assert_eq!(reset(changes[0]), reset(changes[1]), "{case}: {address}");
+        let slot = |change: Option<&AccountChange>, slot: U256| match change
+            .and_then(|change| change.storage.get(&slot))
+        {
+            Some(value) => *value,
+            None if reset(change) => U256::ZERO,
+            None => PreState::storage(&state, *address, slot),
         };
-        assert_eq!(code(info), code(expected), "{case}: {address}");
+        for key in changes
+            .iter()
+            .flatten()
+            .flat_map(|change| change.storage.keys())
+        {
+            let values = changes.map(|change| slot(change, *key));
+            assert_eq!(values[0], values[1], "{case}: {address} slot {key}");
+        }
     }
     Some(sequential)
 }

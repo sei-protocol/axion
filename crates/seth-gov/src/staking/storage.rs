@@ -160,7 +160,6 @@ impl Validator {
     }
 }
 
-/// A bonded validator and the consensus power last sent for it.
 /// A member of an epoch snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BondedValidator {
@@ -170,6 +169,7 @@ pub struct BondedValidator {
     pub power: u64,
 }
 
+/// A bonded validator and the consensus power last sent for it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ValidatorPower {
     pub operator: Address,

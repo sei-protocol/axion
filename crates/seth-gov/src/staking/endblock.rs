@@ -234,9 +234,6 @@ fn begin_unbonding(
     Ok(())
 }
 
-/// Completes each due entry of `q` in order under a budget of its own, until
-/// none is due or the next does not fit what is left. A completion that fails
-/// is reverted and its entry dropped all the same. A queue whose head is past
 /// Copies the bonded set, with each member's consensus key, into `epoch`'s
 /// snapshot and deletes the one no longer among the latest
 /// [`EPOCH_SNAPSHOTS_KEPT`].
@@ -265,6 +262,9 @@ fn snapshot_epoch(st: &mut StakingStore<'_>, epoch: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Completes each due entry of `q` in order under a budget of its own, until
+/// none is due or the next does not fit what is left. A completion that fails
+/// is reverted and its entry dropped all the same. A queue whose head is past
 /// its tail is reported and left alone.
 fn drain(
     block: Block,

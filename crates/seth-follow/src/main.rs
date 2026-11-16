@@ -293,7 +293,7 @@ impl Chain {
             return Ok(());
         };
         self.epochs
-            .reach(head.number, self.saved_checked + 1)
+            .reach(head.number, self.keep_from())
             .map_err(|e| Halt::Fatal(format!("registering epochs: {e}")))?;
         let Some(v) = &self.validator else {
             return Ok(());
@@ -344,6 +344,15 @@ impl Chain {
         self.checked = road;
         METRICS.checked_road.store(road, Relaxed);
         Ok(())
+    }
+
+    /// The oldest road a restart may resume checking at: the one after the
+    /// checked road of the last finished save, or of now without a store.
+    fn keep_from(&self) -> u64 {
+        match self.store {
+            Some(_) => self.saved_checked + 1,
+            None => self.checked + 1,
+        }
     }
 
     /// Whether enough roads have executed since the last save to save again.
@@ -1423,7 +1432,9 @@ mod tests {
         ];
         let mut want = FlatState::new();
         let mut chain = chain();
+        assert_eq!(chain.keep_from(), 7);
         chain.store = Some(store.clone());
+        assert_eq!(chain.keep_from(), 1);
         for (height, writes) in (1..).zip(&blocks) {
             want.apply(height, writes).unwrap();
             chain.state.apply(height, writes).unwrap();
@@ -1441,6 +1452,8 @@ mod tests {
             chain.save().unwrap();
             assert!(chain.state.entries().is_empty());
         }
+        chain.checked = 8;
+        assert_eq!(chain.keep_from(), 7);
         let (next, checked, tip, computed, state) = store.load().unwrap().unwrap();
         assert_eq!((next, checked), (9, 6));
         assert_eq!(

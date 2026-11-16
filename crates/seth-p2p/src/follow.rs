@@ -55,8 +55,13 @@ impl Epochs for Genesis {
 #[derive(Debug, Clone)]
 pub struct RoadBlock {
     pub road: Road,
+    /// The FullCommitQC `road` was verified from.
+    pub qc: FullCommitQc,
     pub blocks: Vec<Block>,
 }
+
+/// The fetch of a road's lane blocks.
+type Fetch = JoinHandle<Result<Vec<Block>>>;
 
 pub struct Follower<E> {
     mux: Mux,
@@ -69,9 +74,9 @@ pub struct Follower<E> {
     /// The road the QC stream delivers next.
     queued: u64,
     /// Verified roads after `next`, in order, with their lane block fetches.
-    ahead: VecDeque<(Road, JoinHandle<Result<Vec<Block>>>)>,
+    ahead: VecDeque<(Road, FullCommitQc, Fetch)>,
     /// A verified road whose lane blocks are not all fetched yet.
-    pending: Option<Road>,
+    pending: Option<(Road, FullCommitQc)>,
     /// Why receiving a road past `ahead` failed, returned once `ahead` is
     /// delivered.
     failed: Option<Error>,
@@ -79,7 +84,7 @@ pub struct Follower<E> {
 
 impl<E> Drop for Follower<E> {
     fn drop(&mut self) {
-        self.ahead.iter().for_each(|(_, fetch)| fetch.abort());
+        self.ahead.iter().for_each(|(_, _, fetch)| fetch.abort());
     }
 }
 
@@ -109,13 +114,13 @@ impl<E: Epochs> Follower<E> {
     /// Returns the next road block once it and all its lane blocks verify,
     /// fetching the lane blocks of up to [`PREFETCH`] later roads meanwhile.
     pub async fn next(&mut self) -> Result<RoadBlock> {
-        if let Some(road) = self.pending.take() {
+        if let Some((road, qc)) = self.pending.take() {
             let fetch = self.fetch(&road);
-            self.ahead.push_front((road, fetch));
+            self.ahead.push_front((road, qc, fetch));
         }
         loop {
             let room = self.ahead.len() < PREFETCH && self.failed.is_none();
-            let Some((_, front)) = self.ahead.front_mut() else {
+            let Some((_, _, front)) = self.ahead.front_mut() else {
                 if let Some(error) = self.failed.take() {
                     return Err(error);
                 }
@@ -126,8 +131,8 @@ impl<E: Epochs> Follower<E> {
             tokio::select! {
                 biased;
                 fetched = front => {
-                    let (road, _) = self.ahead.pop_front().expect("front was fetched");
-                    return self.finish(road, fetched.map_err(Error::other).and_then(|b| b));
+                    let (road, qc, _) = self.ahead.pop_front().expect("front was fetched");
+                    return self.finish(road, qc, fetched.map_err(Error::other).and_then(|b| b));
                 }
                 road = recv_road(&self.qcs, &self.epochs, self.queued), if room => match road {
                     Ok(road) => self.queue(road),
@@ -137,24 +142,29 @@ impl<E: Epochs> Follower<E> {
         }
     }
 
-    async fn recv_road(&self) -> Result<Road> {
+    async fn recv_road(&self) -> Result<(Road, FullCommitQc)> {
         recv_road(&self.qcs, &self.epochs, self.queued).await
     }
 
-    fn queue(&mut self, road: Road) {
+    fn queue(&mut self, (road, qc): (Road, FullCommitQc)) {
         self.queued += 1;
         let fetch = self.fetch(&road);
-        self.ahead.push_back((road, fetch));
+        self.ahead.push_back((road, qc, fetch));
     }
 
-    fn finish(&mut self, road: Road, fetched: Result<Vec<Block>>) -> Result<RoadBlock> {
+    fn finish(
+        &mut self,
+        road: Road,
+        qc: FullCommitQc,
+        fetched: Result<Vec<Block>>,
+    ) -> Result<RoadBlock> {
         match fetched {
             Ok(blocks) => {
                 self.next += 1;
-                Ok(RoadBlock { road, blocks })
+                Ok(RoadBlock { road, qc, blocks })
             }
             Err(error) => {
-                self.pending = Some(road);
+                self.pending = Some((road, qc));
                 Err(error)
             }
         }
@@ -162,7 +172,7 @@ impl<E: Epochs> Follower<E> {
 
     /// Starts fetching and verifying `road`'s lane blocks, asking `others`
     /// for any the peer lacks.
-    fn fetch(&self, road: &Road) -> JoinHandle<Result<Vec<Block>>> {
+    fn fetch(&self, road: &Road) -> Fetch {
         let (mux, others, index) = (self.mux.clone(), self.others.clone(), road.index());
         let wants = road.header_hashes.clone();
         tokio::spawn(async move {
@@ -199,7 +209,7 @@ impl<E: Epochs> Follower<E> {
 
 /// Receives the FullCommitQC for road `want` and verifies it, skipping QCs
 /// for earlier roads.
-async fn recv_road<E: Epochs>(qcs: &Stream, epochs: &E, want: u64) -> Result<Road> {
+async fn recv_road<E: Epochs>(qcs: &Stream, epochs: &E, want: u64) -> Result<(Road, FullCommitQc)> {
     loop {
         let qc = qcs.recv_msg::<FullCommitQc>().await?;
         let index = qc
@@ -216,7 +226,9 @@ async fn recv_road<E: Epochs>(qcs: &Stream, epochs: &E, want: u64) -> Result<Roa
         let epoch = epochs
             .epoch(index)
             .ok_or_else(|| invalid(format!("no committee for road {index}")))?;
-        return verify_full_commit_qc(&qc, &epoch).map_err(invalid);
+        return verify_full_commit_qc(&qc, &epoch)
+            .map(|road| (road, qc))
+            .map_err(invalid);
     }
 }
 

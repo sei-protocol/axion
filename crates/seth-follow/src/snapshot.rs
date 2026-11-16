@@ -1,18 +1,24 @@
-//! Restores the state sync snapshots of sei-chain's `seid
+//! Writes and restores the state sync snapshots of sei-chain's `seid
 //! state-sync-snapshot`: a zstd-compressed tar of a manifest, the state sync
 //! proof of the snapshot's road and its FlatKV rows in key order. The proof
 //! must verify against the committee of the road, and its AppQC signs the
 //! app hash the restored state starts from. That app hash is the previous
 //! app hash of the next road, whose AppQC then commits to the rows.
 
-use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use seth_giga::apphash::Hash;
-use seth_p2p::autobahn::StateSyncProof;
-use seth_p2p::follow::Epochs;
+use seth_lthash::LtHash;
+use seth_p2p::autobahn::{AppQc, Block, FullCommitQc, StateSyncProof};
+use seth_p2p::follow::{Epochs, EPOCH_LENGTH};
 use seth_p2p::verify::verify_state_sync_proof;
 
 use crate::import::{database_of, open_with, Checker};
@@ -29,6 +35,9 @@ const MAX_KEY: u64 = 64 << 10;
 const MAX_VALUE: u64 = 64 << 20;
 /// The largest zstd window, 8 MiB, as a power of two.
 const WINDOW_LOG: u32 = 23;
+/// Snapshots a snapshots directory keeps.
+const KEPT: usize = 2;
+const SUFFIX: &str = ".tar.zst";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +58,277 @@ fn proof_name(road: u64) -> String {
 
 fn chunk_name(index: u64) -> String {
     format!("flatkv/rows/{index:08}")
+}
+
+/// The file a snapshots directory holds the snapshot of `road` in.
+pub fn file_name(road: u64) -> String {
+    format!("{road:020}{SUFFIX}")
+}
+
+/// Writes the snapshot of the state after every `every`th road into a
+/// directory of its own, keeping the latest [`KEPT`]. A snapshot needs the
+/// road's FullCommitQC and lane blocks, the rows of a save at the road and
+/// the road's AppQC, which come in any order.
+pub struct Producer {
+    dir: PathBuf,
+    chain_id: String,
+    every: u64,
+    first_road: u64,
+    pending: BTreeMap<u64, Pending>,
+    writing: Option<thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Pending {
+    proof: StateSyncProof,
+    rows: Option<Arc<dyn seth_executor::Rows>>,
+}
+
+impl Producer {
+    /// A producer writing into `dir` the snapshots of network `chain_id`,
+    /// whose first road is `first_road`. Removes the files a write that did
+    /// not finish left.
+    pub fn new(dir: PathBuf, chain_id: String, every: u64, first_road: u64) -> Result<Self> {
+        fs::create_dir_all(&dir)?;
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "tmp") {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(Self {
+            dir,
+            chain_id,
+            every,
+            first_road,
+            pending: BTreeMap::new(),
+            writing: None,
+        })
+    }
+
+    pub fn every(&self) -> u64 {
+        self.every
+    }
+
+    /// Whether the state after `road` is snapshotted: that of every
+    /// `every`th road but one that closes an epoch, which sei-chain cannot
+    /// restore.
+    pub fn wants(&self, road: u64) -> bool {
+        road.is_multiple_of(self.every)
+            && road
+                .checked_sub(self.first_road)
+                .is_some_and(|r| !(r + 1).is_multiple_of(EPOCH_LENGTH))
+    }
+
+    /// Keeps the FullCommitQC and lane blocks of `road`, an executed road.
+    pub fn executed(&mut self, road: u64, qc: FullCommitQc, blocks: Vec<Block>) {
+        if self.wants(road) {
+            let proof = &mut self.pending.entry(road).or_default().proof;
+            (proof.commit_qc, proof.lane_blocks) = (Some(qc), blocks);
+        }
+    }
+
+    /// Keeps the AppQC of `road`.
+    pub fn signed(&mut self, road: u64, qc: &AppQc) {
+        if self.wants(road) {
+            self.pending.entry(road).or_default().proof.app_qc = Some(qc.clone());
+        }
+    }
+
+    /// Keeps the `rows` a save at `road` wrote, and forgets the earlier
+    /// roads no save wrote.
+    pub fn saved(&mut self, road: u64, rows: &Arc<dyn seth_executor::Rows>) {
+        self.pending.retain(|&r, p| r >= road || p.rows.is_some());
+        if let Some(p) = self.pending.get_mut(&road) {
+            p.rows = Some(rows.clone());
+        }
+    }
+
+    /// Starts writing the latest snapshot whose parts are all kept, if its
+    /// AppQC has checked it and no other is being written, and forgets the
+    /// earlier ones and the checked roads without an AppQC.
+    pub fn poll(&mut self, checked: u64) {
+        self.pending.retain(|&road, p| {
+            road > checked || p.proof.commit_qc.is_some() && p.proof.app_qc.is_some()
+        });
+        if self.writing.as_ref().is_some_and(|w| !w.is_finished()) {
+            return;
+        }
+        let ready = self.pending.range(..=checked).rev();
+        let Some(road) = ready
+            .filter(|(_, p)| p.rows.is_some())
+            .map(|(r, _)| *r)
+            .next()
+        else {
+            return;
+        };
+        let later = self.pending.split_off(&(road + 1));
+        let Pending { proof, rows } = std::mem::replace(&mut self.pending, later)
+            .remove(&road)
+            .expect("a ready road");
+        let rows = rows.expect("a ready road");
+        let (dir, chain_id) = (self.dir.clone(), self.chain_id.clone());
+        self.writing = Some(thread::spawn(move || {
+            match publish(&dir, &chain_id, road, &proof, &*rows) {
+                Ok(()) => println!("wrote the snapshot of road {road}"),
+                Err(e) => eprintln!("writing the snapshot of road {road}: {e}"),
+            }
+        }));
+    }
+
+    /// Waits for the snapshot being written, if any.
+    #[cfg(test)]
+    pub fn wait(&mut self) {
+        if let Some(writing) = self.writing.take() {
+            writing.join().unwrap();
+        }
+    }
+}
+
+/// Writes the snapshot of `road` into `dir` as [`write`] does, in place only
+/// once whole, and removes all but the latest [`KEPT`].
+fn publish(
+    dir: &Path,
+    chain_id: &str,
+    road: u64,
+    proof: &StateSyncProof,
+    rows: &dyn seth_executor::Rows,
+) -> Result<()> {
+    let path = dir.join(file_name(road));
+    let tmp = path.with_extension("tmp");
+    let mut file = BufWriter::new(File::create(&tmp)?);
+    write(&mut file, chain_id, road, proof, rows)?;
+    file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    fs::rename(&tmp, &path)?;
+    File::open(dir)?.sync_all()?;
+    let mut held = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let road = name.to_str().and_then(|n| n.strip_suffix(SUFFIX));
+        if road.is_some_and(|r| r.len() == 20 && r.bytes().all(|b| b.is_ascii_digit())) {
+            held.push(name);
+        }
+    }
+    held.sort();
+    for old in &held[..held.len().saturating_sub(KEPT)] {
+        fs::remove_file(dir.join(old))?;
+    }
+    Ok(())
+}
+
+/// The state sync proof file of `proof`.
+fn proof_file(proof: &StateSyncProof) -> Vec<u8> {
+    let mut file = PROOF_MAGIC.to_vec();
+    file.push(PROOF_VERSION);
+    proof.encode(&mut file).expect("a Vec grows");
+    file
+}
+
+/// Writes to `out` the snapshot of `rows`, the state after the road that
+/// `proof` proves, of the network `chain_id`.
+pub fn write(
+    out: impl Write,
+    chain_id: &str,
+    road: u64,
+    proof: &StateSyncProof,
+    rows: &dyn seth_executor::Rows,
+) -> Result<()> {
+    let (mut lattice, mut row_count, mut state_bytes) = (LtHash::new(), 0u64, 0u64);
+    rows.each(&mut |key, (_, value)| {
+        lattice.update(key, None, Some(value));
+        row_count += 1;
+        state_bytes += (key.len() + value.len()) as u64;
+        Ok(())
+    })?;
+    let manifest = Manifest {
+        format_version: FORMAT,
+        chain_id: chain_id.to_owned(),
+        checkpoint_height: road,
+        created_at: rfc3339(SystemTime::now()),
+        producer_version: concat!("seth-follow ", env!("CARGO_PKG_VERSION")).to_owned(),
+        row_count,
+        state_bytes,
+        state_hash: hex::encode(lattice.checksum()),
+    };
+    let mut encoder = zstd::stream::write::Encoder::new(out, 0)?;
+    encoder.window_log(WINDOW_LOG)?;
+    encoder.include_checksum(true)?;
+    let mut tar = tar::Builder::new(encoder);
+    append(&mut tar, MANIFEST, &serde_json::to_vec(&manifest)?)?;
+    append(&mut tar, &proof_name(road), &proof_file(proof))?;
+    let (mut chunk, mut chunks, mut record) = (Vec::new(), 0, Vec::new());
+    let mut flush = |tar: &mut tar::Builder<_>, chunk: &mut Vec<u8>| {
+        append(tar, &chunk_name(chunks), chunk)?;
+        chunks += 1;
+        chunk.clear();
+        Ok::<_, String>(())
+    };
+    rows.each(&mut |key, (_, value)| {
+        if key.len() as u64 > MAX_KEY || value.len() as u64 > MAX_VALUE {
+            return Err(format!(
+                "a row of {} bytes, more than a restore takes",
+                value.len()
+            ));
+        }
+        record.clear();
+        for bytes in [key, value] {
+            put_uvarint(&mut record, bytes.len() as u64);
+            record.extend_from_slice(bytes);
+        }
+        if chunk.len() + record.len() > MAX_CHUNK as usize {
+            flush(&mut tar, &mut chunk)?;
+        }
+        chunk.extend_from_slice(&record);
+        Ok(())
+    })?;
+    if !chunk.is_empty() {
+        flush(&mut tar, &mut chunk)?;
+    }
+    tar.into_inner()?.finish()?;
+    Ok(())
+}
+
+/// Appends the regular file `name` holding `data`.
+fn append<W: Write>(
+    tar: &mut tar::Builder<W>,
+    name: &str,
+    data: &[u8],
+) -> std::result::Result<(), String> {
+    let mut header = tar::Header::new_ustar();
+    header.set_size(data.len() as u64);
+    header.set_mode(0o600);
+    header.set_entry_type(tar::EntryType::Regular);
+    tar.append_data(&mut header, name, data)
+        .map_err(|e| format!("{name}: {e}"))
+}
+
+fn put_uvarint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// `at` in UTC to the second, as RFC 3339.
+fn rfc3339(at: SystemTime) -> String {
+    let secs = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (days, secs) = (secs / 86_400, secs % 86_400);
+    // Days to the civil date, from Howard Hinnant's `civil_from_days`.
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
 }
 
 /// Opens the `backend` store in `data`, first restoring into it the snapshot
@@ -298,9 +578,7 @@ pub(crate) mod tests {
 
     impl Archive {
         pub(crate) fn new(state: &FlatState, road: u64, proof: &StateSyncProof) -> Self {
-            let mut file = PROOF_MAGIC.to_vec();
-            file.push(PROOF_VERSION);
-            proof.encode(&mut file).unwrap();
+            let file = proof_file(proof);
             let rows = state.entries().iter();
             let mut archive = Self {
                 manifest: json!({
@@ -368,14 +646,6 @@ pub(crate) mod tests {
         }
     }
 
-    fn put_uvarint(out: &mut Vec<u8>, mut v: u64) {
-        while v >= 0x80 {
-            out.push(v as u8 | 0x80);
-            v >>= 7;
-        }
-        out.push(v as u8);
-    }
-
     /// A state at road 150 with rows of every database.
     fn state() -> FlatState {
         let write = |key: &[u8], value: &[u8]| Write {
@@ -426,14 +696,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn snapshots_the_roads_asked_for_but_those_that_close_an_epoch() {
+        let p = Producer::new(dir("every"), "test".into(), 4, 1).unwrap();
+        let wanted: Vec<u64> = (0..=12).filter(|&r| p.wants(r)).collect();
+        assert_eq!(wanted, [4, 8, 12]);
+        assert!(!p.wants(EPOCH_LENGTH) && p.wants(EPOCH_LENGTH + 4));
+        let leap_day = UNIX_EPOCH + std::time::Duration::from_secs(951_782_400);
+        assert_eq!(rfc3339(leap_day), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
     fn restores_a_snapshot_as_the_checked_state_of_its_road() {
         let (_, proof, app_hash) = golden();
         let want = state();
-        for (backend, rows_per_chunk) in [(Backend::Redb, 1), (Backend::Changelog, 10)] {
+        let mut packed = Archive::new(&want, ROAD, &proof);
+        packed.rows_per_chunk = 1;
+        let mut written = Vec::new();
+        write(&mut written, "test", ROAD, &proof, want.entries()).unwrap();
+        for (backend, archive) in [
+            (Backend::Redb, packed.pack()),
+            (Backend::Changelog, written),
+        ] {
             let dir = dir(&format!("ok-{backend:?}"));
-            let mut archive = Archive::new(&want, ROAD, &proof);
-            archive.rows_per_chunk = rows_per_chunk;
-            let archive = archive.pack();
             for fresh in [true, false] {
                 let (store, was) = restore(backend, &dir, &archive).unwrap();
                 assert_eq!(was, fresh);

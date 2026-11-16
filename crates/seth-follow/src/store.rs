@@ -533,6 +533,17 @@ impl Rows for Snapshot {
             .map(|(key, row)| (key.value().to_vec(), decode(row.value()).expect(READ)))
             .collect()
     }
+
+    fn each(&self, f: seth_executor::Visit<'_>) -> std::result::Result<(), String> {
+        for entry in self.0.iter().map_err(|e| e.to_string())? {
+            let (key, row) = entry.map_err(|e| e.to_string())?;
+            f(
+                key.value(),
+                &decode(row.value()).map_err(|e| e.to_string())?,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 fn decode(row: &[u8]) -> Result<Row> {

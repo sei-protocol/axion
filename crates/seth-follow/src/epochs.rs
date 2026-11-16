@@ -75,16 +75,23 @@ impl Registry {
         let Some(index) = self.index(next) else {
             return Ok(());
         };
+        let oldest = self.index(keep_from).unwrap_or(0).max(2);
+        let current = |e: &BTreeMap<u64, Committee>| {
+            *e.keys().next_back().expect("genesis epochs") > index
+                && e.range(2..oldest).next().is_none()
+        };
+        if current(&self.0.epochs.read().unwrap_or_else(PoisonError::into_inner)) {
+            return Ok(());
+        }
         let mut epochs = self
             .0
             .epochs
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let latest = *epochs.keys().next_back().expect("genesis epochs");
-        let oldest = self.index(keep_from).unwrap_or(0).max(2);
-        if latest > index && epochs.range(2..oldest).next().is_none() {
+        if current(&epochs) {
             return Ok(());
         }
+        let latest = *epochs.keys().next_back().expect("genesis epochs");
         let mut next = epochs.clone();
         let committee = next[&latest].clone();
         for i in latest + 1..=index + 1 {

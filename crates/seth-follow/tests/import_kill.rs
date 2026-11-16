@@ -63,7 +63,9 @@ fn follow(
     let mut command = Command::new(env!("CARGO_BIN_EXE_seth-follow"));
     command
         .arg(dir.join("autobahn.json"))
-        .args(["--gas-limit", GAS, "--store", store, "--data"])
+        .arg("--genesis")
+        .arg(dir.join("genesis.json"))
+        .args(["--store", store, "--data"])
         .arg(dir.join("data"))
         .env_remove("SETH_FOLLOW_STOP_AT")
         .stdout(Stdio::piped())
@@ -133,6 +135,8 @@ fn resumes_after_a_kill_at_any_step_of_an_import() {
                 "address": "127.0.0.1:1",
             }]});
             fs::write(dir.join("autobahn.json"), config.to_string()).unwrap();
+            let genesis = serde_json::json!({"consensus_params": {"block": {"max_gas": GAS}}});
+            fs::write(dir.join("genesis.json"), genesis.to_string()).unwrap();
 
             let (child, lines) = follow(&dir, store, Some(5), Some(step));
             assert!(wait_for(&lines, "stopped at").is_some(), "{store} {step}");

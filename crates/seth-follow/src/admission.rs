@@ -8,8 +8,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 use alloy_primitives::{Address, U256};
 use seth_executor::{ChainSpec, FlatState, Layer, Pending, Rows};
 use seth_giga::autobahn::Alloc;
-use seth_state_layout::flat::AccountRow;
-use seth_state_layout::NONCE_PREFIX;
+use seth_state_layout::flat::{self, AccountRow};
+use seth_state_layout::{code_key, NONCE_PREFIX};
 use seth_validator::mempool::{Refused, Tx};
 use seth_validator::node::Node;
 
@@ -41,6 +41,18 @@ impl View {
         }
         let key = [&ACCOUNT[..], address].concat();
         AccountRow::parse(&self.base.as_ref()?.get(&key)?.1)
+    }
+
+    /// Whether `address` has code in `base` that no layer has touched, which
+    /// makes it an account even without an account row.
+    fn has_code(&self, address: &[u8; 20]) -> bool {
+        let key = flat::physical_key("evm", &code_key(address)).1;
+        !self.layers.iter().any(|l| l.contains_key(address))
+            && self
+                .base
+                .as_ref()
+                .and_then(|base| base.get(&key))
+                .is_some_and(|row| row.1.len() > 9)
     }
 
     fn nonce(&self, address: &[u8; 20]) -> u64 {
@@ -203,10 +215,63 @@ impl seth_rpc::Admission for Gate {
         if let Some(row) = view.account(address.as_ref()) {
             return U256::from_be_bytes(row.balance);
         }
+        if view.has_code(address.as_ref()) {
+            return U256::ZERO;
+        }
         let absent = match &self.alloc {
             Some(alloc) if view.next <= alloc.height => alloc.balance(address),
             _ => self.missing_account_balance,
         };
         absent.unwrap_or(U256::ZERO)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seth_state_layout::flat::Write;
+    use seth_state_layout::nonce_key;
+
+    fn row(nonce: u64) -> Option<AccountRow> {
+        Some(AccountRow {
+            nonce: nonce.to_be_bytes(),
+            ..AccountRow::default()
+        })
+    }
+
+    fn with_nonce(nonce: u64) -> FlatState {
+        let mut state = FlatState::new();
+        let write = Write {
+            key: nonce_key(&[1; 20]).to_vec(),
+            value: Some(nonce.to_be_bytes().to_vec()),
+        };
+        state.apply(1, &[write]).unwrap();
+        state
+    }
+
+    #[test]
+    fn reads_the_rows_the_last_road_left() {
+        let published = Published::default();
+        let mut state = with_nonce(1);
+        published.reset(&state, 2);
+        assert_eq!(published.load().nonce(&[1; 20]), 1);
+        for nonce in 2..2 + 2 * LAYERS as u64 {
+            published.road(Accounts::from([([1; 20], row(nonce))]), nonce + 1);
+        }
+        let view = published.load();
+        assert_eq!((view.nonce(&[1; 20]), view.next), (33, 34));
+        assert!(view.layers.len() <= LAYERS);
+        published.road(Accounts::from([([1; 20], None)]), 35);
+        assert_eq!(published.load().nonce(&[1; 20]), 0);
+
+        // A saved layer is read through until the store holds it.
+        let layer = state.freeze();
+        published.reset(&state, 35);
+        assert_eq!(published.load().nonce(&[1; 20]), 1);
+        let saved: Arc<dyn Rows> = with_nonce(5).freeze();
+        published.unfreeze(&with_nonce(6).freeze(), saved.clone());
+        assert_eq!(published.load().nonce(&[1; 20]), 1);
+        published.unfreeze(&layer, saved);
+        assert_eq!(published.load().nonce(&[1; 20]), 5);
     }
 }

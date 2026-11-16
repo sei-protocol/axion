@@ -104,6 +104,7 @@ pub trait Admission: Send + Sync {
     fn owner(&self, sender: &[u8; 20]) -> Option<String>;
     /// As [`Chain::submit`].
     fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String>;
+    /// The nonce of `sender` in the head state.
     fn nonce(&self, sender: &[u8; 20]) -> u64;
     /// As [`Chain::pending_nonce`].
     fn pending_nonce(&self, sender: &[u8; 20]) -> u64;

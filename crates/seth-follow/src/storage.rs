@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use seth_executor::{FlatState, Row, Rows};
+use seth_giga::apphash::Hash;
 use seth_giga::block::Tip;
 use seth_lthash::LtHash;
 
@@ -40,8 +41,12 @@ pub trait State: Send + Sync {
     /// [`State::start_at`] saves a tip over them.
     fn import(&self, rows: &mut dyn Iterator<Item = Result<(Vec<u8>, Row)>>) -> Result<()>;
 
-    /// Saves the rows as they are as the checked state of `road`.
+    /// Saves the rows as they are as the checked state of `road`, imported
+    /// with the tip's app hash.
     fn start_at(&self, road: u64, tip: &Tip, lattice: &LtHash) -> Result<()>;
+
+    /// The app hash this state was imported with, if it was imported.
+    fn imported(&self) -> Result<Option<Hash>>;
 
     /// Writes the `changes` to the rows and replaces the tip, its lattice
     /// hash and the unchecked roads. Returns the saved rows, to read the
@@ -67,6 +72,9 @@ pub trait History: Send + Sync {
 
     /// The recorded road whose block hash is `hash`.
     fn road_by_hash(&self, hash: &[u8; 32]) -> Result<Option<Road>>;
+
+    /// The number of the oldest recorded road.
+    fn first(&self) -> Result<Option<u64>>;
 
     /// The recorded road holding transaction `hash`, and its index there.
     fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>>;
@@ -117,6 +125,10 @@ impl<S: State, H: Send + Sync> State for Split<S, H> {
         self.0.start_at(road, tip, lattice)
     }
 
+    fn imported(&self) -> Result<Option<Hash>> {
+        self.0.imported()
+    }
+
     fn write<'a>(
         &self,
         at: (u64, u64, &Tip),
@@ -139,6 +151,10 @@ impl<S: Send + Sync, H: History> History for Split<S, H> {
 
     fn road_by_hash(&self, hash: &[u8; 32]) -> Result<Option<Road>> {
         self.1.road_by_hash(hash)
+    }
+
+    fn first(&self) -> Result<Option<u64>> {
+        self.1.first()
     }
 
     fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>> {
@@ -201,6 +217,14 @@ impl Backend {
         }
     }
 
+    /// Whether `dir` holds an import that did not finish.
+    pub fn importing(self, dir: &Path) -> bool {
+        match self {
+            Self::Redb => store::importing(dir),
+            Self::Changelog => changelog::importing(dir),
+        }
+    }
+
     /// Refuses `dir` if it holds the state of another backend.
     fn check(self, dir: &Path) -> Result<()> {
         let (other, name) = match self {
@@ -215,5 +239,37 @@ impl Backend {
             .into());
         }
         Ok(())
+    }
+}
+
+/// Where a test stops an import, as a crash would.
+#[cfg(test)]
+pub(crate) mod crash {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub static AT: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    pub fn point(step: &'static str) {
+        if AT.get() == Some(step) {
+            panic!("crashed at {step}");
+        }
+    }
+}
+
+/// In a debug build, `SETH_FOLLOW_STOP_AT=<step>` holds the process at that
+/// step of an import until it is killed.
+#[cfg(not(test))]
+pub(crate) mod crash {
+    pub fn point(step: &'static str) {
+        if cfg!(debug_assertions)
+            && std::env::var_os("SETH_FOLLOW_STOP_AT").is_some_and(|at| at == step)
+        {
+            println!("stopped at {step}");
+            loop {
+                std::thread::park();
+            }
+        }
     }
 }

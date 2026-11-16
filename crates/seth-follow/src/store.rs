@@ -19,12 +19,13 @@ use redb::{
     ReadableTableMetadata, TableDefinition, TableError,
 };
 use seth_executor::{FlatState, Row, Rows};
+use seth_giga::apphash::Hash;
 use seth_giga::block::Tip;
 use seth_lthash::LtHash;
 use seth_state_layout::flat::Database;
 
 use crate::history::{self, Road};
-use crate::storage::{History, Result, Retention, Saved, Split, State};
+use crate::storage::{crash, History, Result, Retention, Saved, Split, State};
 use crate::Computed;
 
 /// Physical key to the database byte followed by the stored value.
@@ -82,6 +83,13 @@ impl RedbHistory {
     }
 }
 
+/// Whether `dir` holds an import that did not finish.
+pub(crate) fn importing(dir: &Path) -> bool {
+    [IMPORTING, IMPORTING_HISTORY]
+        .iter()
+        .any(|name| dir.join(name).exists())
+}
+
 impl RedbStore {
     pub fn open(dir: &Path, keep: Retention) -> Result<Self> {
         let state = redb::Database::create(dir.join(FILE))?;
@@ -112,8 +120,14 @@ impl RedbStore {
             return Err(e);
         }
         drop(built);
+        crash::point("built");
+        // The state goes last, and only once the history move is durable:
+        // until it is in place, `importing` holds.
         fs::rename(&history, dir.join(HISTORY))?;
+        File::open(dir)?.sync_all()?;
+        crash::point("history");
         fs::rename(&path, dir.join(FILE))?;
+        crash::point("moved");
         Ok(File::open(dir)?.sync_all()?)
     }
 }
@@ -229,9 +243,28 @@ impl State for RedbState {
         let txn = self.0.begin_write()?;
         {
             txn.open_table(UNCHECKED)?;
-            put_tip(&mut txn.open_table(META)?, (next, road, tip), lattice)?;
+            let mut meta = txn.open_table(META)?;
+            put_tip(&mut meta, (next, road, tip), lattice)?;
+            meta.insert("imported", &tip.app_hash[..])?;
         }
         Ok(txn.commit()?)
+    }
+
+    fn imported(&self) -> Result<Option<Hash>> {
+        let txn = self.0.begin_read()?;
+        let meta = match txn.open_table(META) {
+            Ok(meta) => meta,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let Some(hash) = meta.get("imported")? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            hash.value()
+                .try_into()
+                .map_err(|_| "bad imported app hash")?,
+        ))
     }
 
     fn write<'a>(
@@ -326,6 +359,15 @@ impl History for RedbHistory {
             return Ok(None);
         };
         self.road(number.value())
+    }
+
+    fn first(&self) -> Result<Option<u64>> {
+        let txn = self.db.begin_read()?;
+        let Some(roads) = open(&txn, ROADS)? else {
+            return Ok(None);
+        };
+        let first = roads.first()?.map(|(number, _)| number.value());
+        Ok(first)
     }
 
     fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>> {

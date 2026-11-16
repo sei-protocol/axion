@@ -3875,6 +3875,7 @@ dependencies = [
  "seth-rpc",
  "seth-state-layout",
  "seth-validator",
+ "seth-wal",
  "tokio",
 ]
 

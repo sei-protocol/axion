@@ -2,6 +2,7 @@
 //! and computes the app hash its validators vote on.
 
 use alloy_primitives::{hex, keccak256, U256};
+use rayon::prelude::*;
 use seth_engine::Engine;
 use seth_engine::{Natives, NoNatives};
 use seth_executor::{
@@ -18,6 +19,9 @@ use crate::cursor::{cursor_value, legacy_hash, CURSOR_KEY, CURSOR_STORE};
 
 /// The minimum gas price giga-testnet-0 accepts, in wei.
 pub const MIN_GAS_PRICE: u128 = 1_000_000_000;
+
+/// Keys looked up by one task when a plan reads the rows it overwrites.
+const PARALLEL_KEYS: usize = 1024;
 
 /// The balance an account with no state reads as on giga-testnet-0.
 pub fn missing_account_balance() -> U256 {
@@ -185,14 +189,16 @@ pub fn plan(
     };
     let mut prior = planned
         .writes
-        .iter()
+        .par_iter()
+        .with_min_len(PARALLEL_KEYS)
         .map(|w| physical_key("evm", &w.key).1)
-        .chain([physical_key(CURSOR_STORE, &cursor.key).1])
         .collect::<Vec<_>>();
-    prior.sort_unstable();
+    prior.push(physical_key(CURSOR_STORE, &cursor.key).1);
+    prior.par_sort_unstable();
     prior.dedup();
     let prior = prior
-        .into_iter()
+        .into_par_iter()
+        .with_min_len(PARALLEL_KEYS)
         .map(|key| {
             let old = state.row(&key).map(|row| row.1.clone());
             (key, old)

@@ -1,6 +1,7 @@
 //! The `evmonly/cursor` misc row, and the internal hash chain sei-chain's
 //! EVM-only app keeps in it. The chain feeds the state hash through that row.
 
+use rayon::prelude::*;
 use seth_state_layout::flat::{kind, Kind, Write};
 use sha2::{Digest, Sha256};
 
@@ -10,6 +11,9 @@ pub const CURSOR_STORE: &str = "evmonly";
 pub const CURSOR_KEY: &[u8] = b"cursor";
 
 const CHANGESET_NAME: &[u8] = b"evmonly-memory";
+
+/// Writes serialized by one task before they are hashed in order.
+const ENCODE_CHUNK: usize = 1024;
 
 /// The cursor row: `be64(height) || hash || block_hash || be64(gas_limit)`.
 pub fn cursor_value(height: u64, hash: &Hash, block_hash: &Hash, gas_limit: u64) -> [u8; 80] {
@@ -42,21 +46,40 @@ pub fn legacy_hash(
         (Kind::Code, 3),
         (Kind::Storage, 4),
     ] {
-        for write in writes.iter().filter(|w| kind(&w.key) == logical) {
-            let (delete, value): (bool, &[u8]) = match (&write.value, logical) {
-                (Some(value), _) => (false, value),
-                (None, Kind::Balance) => (false, &[0; 32]),
-                (None, Kind::Nonce) => (false, &[0; 8]),
-                (None, _) => (true, &[]),
-            };
-            h.update((write.key.len() as u64).to_be_bytes());
-            h.update([memory]);
-            h.update(&write.key[1..]);
-            h.update([delete as u8]);
-            sized(&mut h, value);
+        let of_kind = writes
+            .iter()
+            .filter(|w| kind(&w.key) == logical)
+            .collect::<Vec<_>>();
+        let encoded = of_kind
+            .par_chunks(ENCODE_CHUNK)
+            .map(|chunk| {
+                let mut out = Vec::new();
+                for write in chunk {
+                    encode(&mut out, logical, memory, write);
+                }
+                out
+            })
+            .collect::<Vec<_>>();
+        for bytes in encoded {
+            h.update(bytes);
         }
     }
     h.finalize().into()
+}
+
+fn encode(out: &mut Vec<u8>, logical: Kind, memory: u8, write: &Write) {
+    let (delete, value): (bool, &[u8]) = match (&write.value, logical) {
+        (Some(value), _) => (false, value),
+        (None, Kind::Balance) => (false, &[0; 32]),
+        (None, Kind::Nonce) => (false, &[0; 8]),
+        (None, _) => (true, &[]),
+    };
+    out.extend_from_slice(&(write.key.len() as u64).to_be_bytes());
+    out.push(memory);
+    out.extend_from_slice(&write.key[1..]);
+    out.push(delete as u8);
+    out.extend_from_slice(&(value.len() as u64).to_be_bytes());
+    out.extend_from_slice(value);
 }
 
 fn sized(h: &mut Sha256, bytes: &[u8]) {
@@ -112,6 +135,39 @@ mod tests {
         assert_eq!(
             hex::encode(legacy_hash(&prev, 7, &block, 0, &[])),
             "6ad1116f869e7d8f668981d9b064acebc926ddb1f28ec76fb9f1d18b7d8b43c2"
+        );
+    }
+
+    #[test]
+    fn legacy_hash_of_many_writes_hashes_them_in_order() {
+        let writes = (0..2 * ENCODE_CHUNK as u32 + 1)
+            .flat_map(|i| {
+                let mut addr = [0; 20];
+                addr[..4].copy_from_slice(&i.to_be_bytes());
+                [
+                    write(&storage_key(&addr, &word(1)), Some(&word(i as u8))),
+                    write(&storage_key(&addr, &word(2)), None),
+                    write(&balance_key(&addr), (i % 2 == 0).then_some(&word(3)[..])),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let mut h = Sha256::new();
+        h.update([0xaa; 32]);
+        h.update(7u64.to_be_bytes());
+        h.update([0xbb; 32]);
+        h.update(0u64.to_be_bytes());
+        sized(&mut h, CHANGESET_NAME);
+        for (logical, memory) in [(Kind::Balance, 1), (Kind::Storage, 4)] {
+            for write in writes.iter().filter(|w| kind(&w.key) == logical) {
+                let mut one = Vec::new();
+                encode(&mut one, logical, memory, write);
+                h.update(one);
+            }
+        }
+        let expected: Hash = h.finalize().into();
+        assert_eq!(
+            legacy_hash(&[0xaa; 32], 7, &[0xbb; 32], 0, &writes),
+            expected
         );
     }
 

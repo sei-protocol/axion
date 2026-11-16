@@ -3916,6 +3916,7 @@ dependencies = [
  "seth-engine",
  "seth-executor",
  "seth-giga",
+ "seth-gov",
  "seth-lthash",
  "seth-p2p",
  "seth-rpc",

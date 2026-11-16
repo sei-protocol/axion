@@ -1,4 +1,4 @@
-//! The block gas limit and chain ID of a CometBFT genesis file, read as
+//! The block gas limits and chain ID of a CometBFT genesis file, read as
 //! sei-tendermint reads them.
 
 use std::io::Result;
@@ -10,12 +10,18 @@ use crate::invalid;
 
 /// `max_gas` when the genesis file has no `consensus_params`.
 const DEFAULT_MAX_GAS: i64 = 100_000_000;
+/// `max_gas_wanted` when the genesis file has no `consensus_params`.
+const DEFAULT_MAX_GAS_WANTED: i64 = 50_000_000;
 
 /// The `consensus_params.block` gas limits a network fixes at genesis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GasLimits {
-    /// `max_gas`: the gas limit every road executes at.
+    /// `max_gas`: the gas limit every road executes at, and the most gas a
+    /// lane block's transactions may declare in total.
     pub max_gas: u64,
+    /// `max_gas_wanted`: the most gas a lane block's transactions may want in
+    /// total, where -1 sets no limit.
+    pub max_gas_wanted: u64,
 }
 
 impl GasLimits {
@@ -26,9 +32,12 @@ impl GasLimits {
 
     fn parse(doc: &Value) -> Result<Self> {
         let params = &doc["consensus_params"];
-        let max_gas = match params {
-            Value::Null => DEFAULT_MAX_GAS,
-            _ => int(&params["block"]["max_gas"], "max_gas")?,
+        let (max_gas, max_gas_wanted) = match params {
+            Value::Null => (DEFAULT_MAX_GAS, DEFAULT_MAX_GAS_WANTED),
+            _ => (
+                int(&params["block"]["max_gas"], "max_gas")?,
+                int(&params["block"]["max_gas_wanted"], "max_gas_wanted")?,
+            ),
         };
         // CometBFT allows 0 and -1 (no limit), but sei-tendermint's Autobahn
         // setup refuses any max_gas that is not positive.
@@ -36,7 +45,15 @@ impl GasLimits {
             .ok()
             .filter(|&gas| gas > 0)
             .ok_or_else(|| invalid(format!("Autobahn needs a positive max_gas, got {max_gas}")))?;
-        Ok(Self { max_gas })
+        let max_gas_wanted = match max_gas_wanted {
+            -1 => u64::MAX,
+            wanted => u64::try_from(wanted)
+                .map_err(|_| invalid(format!("max_gas_wanted must be -1 or more, got {wanted}")))?,
+        };
+        Ok(Self {
+            max_gas,
+            max_gas_wanted,
+        })
     }
 }
 
@@ -70,6 +87,22 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn reads_max_gas_wanted_as_sei_tendermint_does() {
+        let parse = |wanted: Value| {
+            let doc =
+                json!({"consensus_params": {"block": {"max_gas": "1", "max_gas_wanted": wanted}}});
+            GasLimits::parse(&doc).map(|g| g.max_gas_wanted).ok()
+        };
+        assert_eq!(parse(json!("70000000")), Some(70_000_000));
+        assert_eq!(parse(json!("-1")), Some(u64::MAX));
+        assert_eq!(parse(json!(null)), Some(0));
+        assert_eq!(parse(json!("-2")), None);
+        assert_eq!(parse(json!(70_000_000)), None);
+        let default = GasLimits::parse(&json!({})).unwrap();
+        assert_eq!(default.max_gas_wanted, 50_000_000);
+    }
 
     #[test]
     fn reads_max_gas_as_autobahn_does() {

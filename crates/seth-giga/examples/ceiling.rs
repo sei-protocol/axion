@@ -21,6 +21,10 @@ use seth_giga::block::{
 use seth_state_layout::flat::Write;
 use seth_state_layout::{balance_key, code_hash_key, code_key, storage_key};
 
+// The allocator seth-follow runs with.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn arr<const N: usize>(s: &str) -> [u8; N] {
     let mut out = [0; N];
     let b = hex::decode(s).expect("hex");

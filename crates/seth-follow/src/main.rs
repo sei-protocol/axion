@@ -131,6 +131,8 @@ struct Chain {
     /// Records executed roads into the store's history.
     recorder: Option<Arc<Recorder>>,
     saved: u64,
+    /// The checked road of the last finished save.
+    saved_checked: u64,
     saving: Option<Saving>,
     /// Roads of history the store keeps for the RPC. Bounded, since their
     /// transactions are indexed in memory.
@@ -291,7 +293,7 @@ impl Chain {
             return Ok(());
         };
         self.epochs
-            .reach(head.number)
+            .reach(head.number, self.saved_checked + 1)
             .map_err(|e| Halt::Fatal(format!("registering epochs: {e}")))?;
         let Some(v) = &self.validator else {
             return Ok(());
@@ -384,6 +386,7 @@ impl Chain {
         self.saving = Some(Saving {
             layer,
             road: self.next - 1,
+            checked: self.checked,
             started: Instant::now(),
             done,
         });
@@ -407,6 +410,7 @@ impl Chain {
         Metrics::add_nanos(&METRICS.save_nanos, saving.started.elapsed());
         METRICS.saves.fetch_add(1, Relaxed);
         self.saved = saving.road;
+        self.saved_checked = saving.checked;
         Ok(())
     }
 
@@ -422,6 +426,7 @@ impl Chain {
 struct Saving {
     layer: Arc<Layer>,
     road: u64,
+    checked: u64,
     started: Instant,
     done: thread::JoinHandle<storage::Result<Arc<dyn Rows>>>,
 }
@@ -770,6 +775,7 @@ async fn run() -> std::result::Result<(), String> {
         store: None,
         recorder: None,
         saved: first_road - 1,
+        saved_checked: first_road - 1,
         saving: None,
         history: history.unwrap_or(HISTORY),
         validator: None,
@@ -808,7 +814,12 @@ async fn run() -> std::result::Result<(), String> {
             (chain.computed, chain.state, chain.saved) = (computed, state, next - 1);
             chain.head = store.road(next - 1).map_err(|e| at(&e))?;
         }
-        chain.epochs.reach(chain.next - 1).map_err(|e| at(&e))?;
+        chain.saved_checked = chain.checked;
+        chain.epochs.check(chain.checked + 1).map_err(|e| at(&e))?;
+        chain
+            .epochs
+            .reach(chain.next - 1, chain.checked + 1)
+            .map_err(|e| at(&e))?;
         let store: Arc<dyn Store> = Arc::from(store);
         chain.recorder = Some(Arc::new(Recorder::spawn(store.clone())));
         chain.store = Some(store);
@@ -1174,6 +1185,7 @@ mod tests {
             validator: None,
             routes: HashMap::new(),
             saved: 0,
+            saved_checked: 0,
             saving: None,
             history: HISTORY,
         }

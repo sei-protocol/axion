@@ -12,8 +12,6 @@ use seth_wal::Slot;
 use crate::storage::Result;
 
 const SLOT: &str = "epochs";
-/// Derived epochs kept besides the genesis ones.
-const KEEP: usize = 3;
 const MEMBER: usize = 32 + 8 + 8;
 
 /// The epochs from the first road on: the first two run by the genesis
@@ -68,14 +66,13 @@ impl Registry {
 
     /// Registers the epochs up to the one after that of the road after
     /// `road`, so a node that executed `road` knows the committee of every
-    /// road it may certify next. A new epoch keeps the latest committee: no
-    /// executed state changes it yet. Persists before the epochs are served.
-    pub fn reach(&self, road: u64) -> Result<()> {
+    /// road it may certify next, and drops the epochs before that of
+    /// `keep_from`, the oldest road the node may still verify or execute.
+    /// A new epoch keeps the latest committee: no executed state changes it
+    /// yet. Persists before the epochs are served.
+    pub fn reach(&self, road: u64, keep_from: u64) -> Result<()> {
         let next = road.checked_add(1).ok_or("road out of range")?;
-        let Some(index) = next
-            .checked_sub(self.0.first_road)
-            .map(|r| r / EPOCH_LENGTH)
-        else {
+        let Some(index) = self.index(next) else {
             return Ok(());
         };
         let mut epochs = self
@@ -84,7 +81,8 @@ impl Registry {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         let latest = *epochs.keys().next_back().expect("genesis epochs");
-        if latest > index {
+        let oldest = self.index(keep_from).unwrap_or(0).max(2);
+        if latest > index && epochs.range(2..oldest).next().is_none() {
             return Ok(());
         }
         let mut next = epochs.clone();
@@ -92,13 +90,33 @@ impl Registry {
         for i in latest + 1..=index + 1 {
             next.insert(i, committee.clone());
         }
-        while next.len() > 2 + KEEP {
-            let oldest = *next.keys().nth(2).expect("more than two epochs");
-            next.remove(&oldest);
-        }
+        next.retain(|&i, _| i < 2 || i >= oldest);
         self.persist(&next)?;
         *epochs = next;
         Ok(())
+    }
+
+    /// Fails unless the registry holds the committee of every epoch from
+    /// that of `from`, the oldest road the node may still verify or execute.
+    pub fn check(&self, from: u64) -> Result<()> {
+        let Some(first) = self.index(from) else {
+            return Ok(());
+        };
+        let epochs = self.0.epochs.read().unwrap_or_else(PoisonError::into_inner);
+        let latest = *epochs.keys().next_back().expect("genesis epochs");
+        if let Some(i) = (first..=latest).find(|i| !epochs.contains_key(i)) {
+            return Err(format!(
+                "the epoch registry holds no committee for epoch {i}, which the state \
+                 resuming at road {from} needs; restore the data directory, or import \
+                 the state of a later road into an empty one"
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn index(&self, road: u64) -> Option<u64> {
+        Some(road.checked_sub(self.0.first_road)? / EPOCH_LENGTH)
     }
 
     fn persist(&self, epochs: &BTreeMap<u64, Committee>) -> Result<()> {
@@ -115,7 +133,7 @@ impl Registry {
 
 impl Epochs for Registry {
     fn epoch(&self, road: u64) -> Option<Epoch> {
-        let index = road.checked_sub(self.0.first_road)? / EPOCH_LENGTH;
+        let index = self.index(road)?;
         let epochs = self.0.epochs.read().unwrap_or_else(PoisonError::into_inner);
         let committee = epochs.get(&index)?.clone();
         let first_road = self.0.first_road + index * EPOCH_LENGTH;
@@ -221,9 +239,9 @@ mod tests {
         assert_eq!((weight(&r, 1), weight(&r, 2)), (Some(1), None));
         assert!(r.epoch(4).is_none());
         // The road closing epoch 0 registers epoch 2, durably, at once.
-        r.reach(5 + EPOCH_LENGTH - 2).unwrap();
+        r.reach(5 + EPOCH_LENGTH - 2, 5).unwrap();
         assert_eq!(weight(&r, 2), None);
-        r.reach(5 + EPOCH_LENGTH - 1).unwrap();
+        r.reach(5 + EPOCH_LENGTH - 1, 5).unwrap();
         assert_eq!(weight(&r, 2), Some(1));
         drop(r);
         let r = Registry::open(genesis(1, 5), Some(&dir)).unwrap();
@@ -235,9 +253,20 @@ mod tests {
         drop(r);
         let r = Registry::open(genesis(1, 5), Some(&dir)).unwrap();
         assert_eq!(weight(&r, 3), Some(7));
-        r.reach(5 + 9 * EPOCH_LENGTH).unwrap();
+        // Every epoch a node still behind its registry needs is kept.
+        r.reach(5 + 9 * EPOCH_LENGTH, 5 + EPOCH_LENGTH).unwrap();
         assert_eq!((weight(&r, 10), weight(&r, 11)), (Some(7), None));
-        assert_eq!((weight(&r, 1), weight(&r, 7)), (Some(1), None));
+        assert_eq!((weight(&r, 2), weight(&r, 3)), (Some(1), Some(7)));
+        r.check(5 + EPOCH_LENGTH).unwrap();
+        r.reach(5 + 9 * EPOCH_LENGTH, 5 + 8 * EPOCH_LENGTH).unwrap();
+        assert_eq!(
+            (weight(&r, 1), weight(&r, 7), weight(&r, 8)),
+            (Some(1), None, Some(7))
+        );
+        r.check(5 + 8 * EPOCH_LENGTH).unwrap();
+        drop(r);
+        let r = Registry::open(genesis(1, 5), Some(&dir)).unwrap();
+        assert!(r.check(5 + 7 * EPOCH_LENGTH).is_err());
         drop(r);
         for other in [genesis(2, 5), genesis(1, 6)] {
             assert!(Registry::open(other, Some(&dir)).is_err());

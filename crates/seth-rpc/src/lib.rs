@@ -103,6 +103,10 @@ pub trait Chain: Send + Sync + 'static {
     /// The state after the head block.
     fn state(&self) -> &FlatState;
     fn block(&self, number: u64) -> Option<Cow<'_, Block>>;
+    /// The oldest block the chain holds; the ones below it are pruned.
+    fn earliest(&self) -> u64 {
+        0
+    }
     fn block_by_hash(&self, hash: &[u8; 32]) -> Option<Cow<'_, Block>>;
     /// The block holding a transaction and its index in that block.
     fn transaction(&self, hash: &[u8; 32]) -> Option<(Cow<'_, Block>, usize)>;
@@ -1123,7 +1127,9 @@ fn get_logs<C: Chain>(rpc: &Rpc<C>, filter: &Value) -> RpcResult {
         field("fromBlock"),
         field("toBlock"),
     )?;
-    let logs = Matcher::new(filter)?.scan(rpc, from, to);
+    let logs = Matcher::new(filter)?
+        .scan(rpc, from, to)
+        .map_err(|(number, _)| not_held(number, rpc.chain().earliest()))?;
     logs.map(Value::Array)
         .ok_or_else(|| invalid(format!("more than {MAX_LOGS} logs match")))
 }
@@ -1181,20 +1187,26 @@ impl Matcher {
     }
 
     /// The matching logs in blocks `from` through `to`, or none when more
-    /// than [`MAX_LOGS`] match.
-    fn scan<C: Chain>(&self, rpc: &Rpc<C>, from: u64, to: u64) -> Option<Vec<Value>> {
+    /// than [`MAX_LOGS`] match. Fails on the first block the chain does not
+    /// hold, with its number and the logs matched before it.
+    fn scan<C: Chain>(
+        &self,
+        rpc: &Rpc<C>,
+        from: u64,
+        to: u64,
+    ) -> Result<Option<Vec<Value>>, (u64, Vec<Value>)> {
         let mut logs = Vec::new();
         for number in from..=to {
             let chain = rpc.chain();
             let Some(block) = chain.block(number) else {
-                continue;
+                return Err((number, logs));
             };
             let mut log_index = 0usize;
             for (tx_index, receipt) in block.receipts.iter().enumerate() {
                 for log in &receipt.logs {
                     if self.matches(log) {
                         if logs.len() == MAX_LOGS {
-                            return None;
+                            return Ok(None);
                         }
                         logs.push(log_json(&block, tx_index, log_index, log));
                     }
@@ -1202,7 +1214,7 @@ impl Matcher {
                 }
             }
         }
-        Some(logs)
+        Ok(Some(logs))
     }
 }
 
@@ -1211,6 +1223,17 @@ fn filter_id(args: &[Value]) -> Result<String, ErrorObjectOwned> {
         .as_str()
         .map(str::to_owned)
         .ok_or_else(|| invalid("filter id must be a string"))
+}
+
+/// Why the chain lacks block `number`, given the oldest block it holds.
+fn not_held(number: u64, earliest: u64) -> ErrorObjectOwned {
+    if number < earliest {
+        failed(format!(
+            "block {number} is not in this node's history, which starts at block {earliest}"
+        ))
+    } else {
+        failed(format!("block {number} could not be read"))
+    }
 }
 
 fn no_filter() -> ErrorObjectOwned {
@@ -1286,7 +1309,8 @@ fn block_changes<C: Chain>(rpc: &Rpc<C>, id: &str, cursor: &mut u64) -> RpcResul
 /// The logs a log filter matches from `cursor` to the head, or to its numeric
 /// `toBlock`, over at most [`MAX_POLL_BLOCKS`] blocks. When more than
 /// [`MAX_LOGS`] match, it scans fewer blocks, and fails on a block that alone
-/// has more, moving past it.
+/// has more, moving past it. It stops before a block it does not hold, and
+/// fails on that block, moving past the blocks pruned from its history.
 fn log_changes<C: Chain>(rpc: &Rpc<C>, criteria: &Value, cursor: &mut u64) -> RpcResult {
     let field = |name: &str| criteria.get(name).filter(|value| !value.is_null());
     let (from, last) = match field("blockHash") {
@@ -1311,7 +1335,19 @@ fn log_changes<C: Chain>(rpc: &Rpc<C>, criteria: &Value, cursor: &mut u64) -> Rp
     let matcher = Matcher::new(criteria)?;
     let mut to = last.min(from + MAX_POLL_BLOCKS - 1);
     loop {
-        if let Some(logs) = matcher.scan(rpc, from, to) {
+        let logs = match matcher.scan(rpc, from, to) {
+            Ok(logs) => logs,
+            Err((number, logs)) if number > from => {
+                *cursor = number;
+                return Ok(Value::Array(logs));
+            }
+            Err(_) => {
+                let earliest = rpc.chain().earliest();
+                *cursor = from.max(earliest);
+                return Err(not_held(from, earliest));
+            }
+        };
+        if let Some(logs) = logs {
             *cursor = to + 1;
             return Ok(Value::Array(logs));
         }

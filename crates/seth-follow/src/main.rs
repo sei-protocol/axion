@@ -539,6 +539,22 @@ impl seth_rpc::Chain for Chain {
         }
     }
 
+    fn earliest(&self) -> u64 {
+        let recorded = match self.store.as_ref().map(|store| store.first()) {
+            // Claims nothing pruned, so a filter does not skip what it failed to read.
+            Some(Err(e)) => return fail_read(e).unwrap_or(0),
+            Some(Ok(first)) => first,
+            None => None,
+        };
+        let queued = self.recorder.as_ref().and_then(|r| r.first());
+        let head = self.next - 1;
+        [recorded, queued]
+            .into_iter()
+            .flatten()
+            .min()
+            .map_or(head, |first| first.min(head))
+    }
+
     fn block_by_hash(&self, hash: &[u8; 32]) -> Option<Cow<'_, Road>> {
         match &self.head {
             Some(head) if head.hash == *hash => Some(Cow::Borrowed(head)),
@@ -1285,10 +1301,15 @@ mod tests {
         assert_eq!(fees["reward"].as_array().unwrap().len(), 2);
         // Their logs are refused rather than read as none.
         let logs = |from: &str| get("eth_getLogs", rpc_params![json!({"fromBlock": from})]);
-        assert!(logs("0x6").await.is_err());
+        let refused = logs("0x6").await.unwrap_err().to_string();
+        assert!(refused.contains("starts at block 7"), "{refused}");
         let held = logs("0x7").await.unwrap();
         assert_eq!(held.as_array().map(Vec::len), Some(2));
-        let filter = get("eth_newFilter", rpc_params![json!({"fromBlock": "0x6"})]);
+        // A filter below them fails once, then reads from road 7 on.
+        let filter = get(
+            "eth_newFilter",
+            rpc_params![json!({"fromBlock": "earliest"})],
+        );
         let filter = filter.await.unwrap();
         let changes = || get("eth_getFilterChanges", rpc_params![filter.clone()]);
         assert!(changes().await.is_err());

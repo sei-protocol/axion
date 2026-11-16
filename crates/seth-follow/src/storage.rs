@@ -68,6 +68,9 @@ pub trait History: Send + Sync {
     /// The recorded road whose block hash is `hash`.
     fn road_by_hash(&self, hash: &[u8; 32]) -> Result<Option<Road>>;
 
+    /// The number of the oldest recorded road.
+    fn first(&self) -> Result<Option<u64>>;
+
     /// The recorded road holding transaction `hash`, and its index there.
     fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>>;
 
@@ -139,6 +142,10 @@ impl<S: Send + Sync, H: History> History for Split<S, H> {
 
     fn road_by_hash(&self, hash: &[u8; 32]) -> Result<Option<Road>> {
         self.1.road_by_hash(hash)
+    }
+
+    fn first(&self) -> Result<Option<u64>> {
+        self.1.first()
     }
 
     fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>> {

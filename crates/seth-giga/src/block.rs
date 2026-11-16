@@ -524,12 +524,13 @@ mod tests {
         check(&network, expected);
     }
 
+    /// A block's transactions, and its legacy, state, BUD, receipt and app
+    /// hashes.
+    type Expected<'a> = (Vec<Vec<u8>>, &'a str, &'a str, &'a str, &'a str, &'a str);
+
     /// Runs each block of `expected` under both engines from an empty state
     /// and checks its legacy, state, BUD, receipt and app hashes.
-    fn check<const N: usize>(
-        network: &Network,
-        expected: [(Vec<Vec<u8>>, &str, &str, &str, &str, &str); N],
-    ) {
+    fn check<const N: usize>(network: &Network, expected: [Expected<'_>; N]) {
         let block_stm = BlockStm {
             min_txs: 0,
             ..BlockStm::default()

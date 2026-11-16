@@ -1579,6 +1579,16 @@ mod tests {
         assert!(check(&store, [1; 32], 2, testnet, false).is_err());
         assert!(check(&store, [1; 32], 1, (1, 30_000_000), false).is_err());
         assert!(check(&store, [1; 32], 1, (713_715, 1), false).is_err());
+        let mut funded = network(713_715, 30_000_000);
+        funded.alloc = Some(Arc::new(Alloc {
+            height: 1,
+            balances: vec![(
+                alloy_primitives::Address::ZERO,
+                alloy_primitives::U256::from(1),
+            )],
+        }));
+        let followed = fingerprint(&committee([1; 32]), 1, &funded);
+        assert!(store.check_committee(&followed, false).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

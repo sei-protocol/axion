@@ -24,9 +24,14 @@ import (
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles"
 	chainparams "github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/params"
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/staking"
+	"github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils"
 )
 
 const second = uint64(1_000_000_000)
+
+// epochBlocks is how many blocks each epoch of the generated calls has, so
+// that EndBlock also snapshots the bonded set.
+const epochBlocks = 25
 
 var (
 	val1  = common.HexToAddress("0x0000000000000000000000000000000000000a01")
@@ -152,6 +157,8 @@ type call struct {
 	Error        string         `json:"error"`
 	Logs         []log          `json:"logs"`
 	Changed      state          `json:"changed"`
+	// ClosingEpoch is the epoch the block closes, if it closes one.
+	ClosingEpoch *uint64 `json:"closingEpoch,omitempty"`
 	// Tamper is done to the state for the block's EndBlock alone, so EndBlock
 	// meets its failure paths: each slot is overwritten and each balance is
 	// taken from its account before EndBlock, and both are put back after it.
@@ -249,6 +256,11 @@ func main() {
 		block.Number++
 		block.UnixNano += uint64(rng.Intn(30)+1) * second
 		c := call{Number: block.Number, UnixNano: block.UnixNano, Caller: pick(callers), Fund: (*hexutil.Big)(new(big.Int)), Value: (*hexutil.Big)(new(big.Int))}
+		block.ClosingEpoch = utils.None[uint64]()
+		if block.Number%epochBlocks == 0 {
+			epoch := block.Number/epochBlocks - 1
+			block.ClosingEpoch, c.ClosingEpoch = utils.Some(epoch), &epoch
+		}
 		var input []byte
 		switch rng.Intn(10) {
 		case 0, 1, 2, 3:
@@ -331,7 +343,7 @@ func seize(st *memState, c *call, escrow common.Address) {
 // corrupt has the call's EndBlock run with one queue's head past its tail. A
 // queue's bounds slot holds its head in the low 8 bytes and its tail above it.
 func corrupt(st *memState, c *call, rng *rand.Rand) {
-	bounds := common.BigToHash(big.NewInt(int64(13 + 2*rng.Intn(3))))
+	bounds := common.BigToHash(big.NewInt(int64(15 + 2*rng.Intn(3))))
 	v := st.GetState(staking.Address, bounds).Big()
 	tail := new(big.Int).Rsh(v, 64)
 	tail.SetUint64(tail.Uint64())

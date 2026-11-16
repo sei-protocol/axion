@@ -9,13 +9,13 @@ use seth_gov::params::{self, Staking};
 use seth_gov::solstorage::address_key;
 use seth_gov::staking::endblock::{take, END_BLOCK_BUDGET};
 use seth_gov::staking::storage::{
-    at, Queue, StakingStore, UnbondingEntry, Validator, QUEUE_COMPLETION_TIME, RQ_CREATION_HEIGHT,
-    RQ_DELEGATOR, RQ_DST_VALIDATOR, RQ_INITIAL_BALANCE, RQ_SHARES_DST, RQ_SRC_VALIDATOR,
-    STATUS_BONDED, STATUS_UNBONDED, STATUS_UNBONDING,
+    at, Queue, StakingStore, UnbondingEntry, Validator, ValidatorPower, QUEUE_COMPLETION_TIME,
+    RQ_CREATION_HEIGHT, RQ_DELEGATOR, RQ_DST_VALIDATOR, RQ_INITIAL_BALANCE, RQ_SHARES_DST,
+    RQ_SRC_VALIDATOR, STATUS_BONDED, STATUS_UNBONDED, STATUS_UNBONDING,
 };
 use seth_gov::staking::{
-    self, bonded_escrow, consensus_power, dec, not_bonded_escrow, required_gas, run, ADDRESS,
-    POWER_REDUCTION,
+    self, bonded_escrow, consensus_power, dec, not_bonded_escrow, required_gas, run,
+    BondedValidator, ADDRESS, POWER_REDUCTION,
 };
 
 const VAL1: Address = address!("0000000000000000000000000000000000000a01");
@@ -126,7 +126,17 @@ impl Harness {
 
     /// Ends the current block and starts the next, one second later.
     fn end_block(&mut self) -> Vec<String> {
-        let failures = staking::end_block(&mut self.state, self.number, self.timestamp);
+        self.end(None)
+    }
+
+    /// Ends the current block as the last of `epoch`.
+    fn end_epoch(&mut self, epoch: u64) -> Vec<String> {
+        self.end(Some(epoch))
+    }
+
+    fn end(&mut self, closing_epoch: Option<u64>) -> Vec<String> {
+        let failures =
+            staking::end_block(&mut self.state, self.number, self.timestamp, closing_epoch);
         self.number += 1;
         self.timestamp += 1;
         failures
@@ -1070,7 +1080,7 @@ fn take_spends_the_budget() {
 fn a_corrupt_queue_is_reported() {
     let mut h = Harness::new(test_params());
     // redelegationQueueBounds, slot 15, holds the head in its low 8 bytes.
-    h.state.set_storage(ADDRESS, U256::from(15), U256::from(5));
+    h.state.set_storage(ADDRESS, U256::from(17), U256::from(5));
     let failures = h.end_block();
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert!(
@@ -1214,7 +1224,8 @@ fn calls_match_sei_chain() {
             assert!(state.sub_balance(address, amount), "end block {i}");
         }
         let before = state.clone();
-        let failures = staking::end_block(&mut state, env.number, env.timestamp);
+        let closing_epoch = c["closingEpoch"].as_u64();
+        let failures = staking::end_block(&mut state, env.number, env.timestamp, closing_epoch);
         let want: Vec<String> = c["endBlockFailures"]
             .as_array()
             .cloned()
@@ -1246,5 +1257,106 @@ fn required_gas_prices_known_methods_by_size() {
     assert_eq!(
         required_gas(&abi::selector("revokeStakingAuthorization(address)")),
         2_000
+    );
+}
+
+fn bonded(op: Address, power: u64) -> BondedValidator {
+    BondedValidator {
+        operator: op,
+        consensus_pubkey: B256::from(address_key(op)),
+        power,
+    }
+}
+
+#[test]
+fn epoch_validators_are_the_set_at_the_latest_epoch_end() {
+    let mut h = Harness::new(test_params());
+    assert_eq!(staking::epoch_validators(&mut h.state).unwrap(), []);
+    no_failures(h.end_epoch(0));
+    let want = [bonded(VAL1, 30), bonded(VAL2, 20)];
+    assert_eq!(staking::epoch_validators(&mut h.state).unwrap(), want);
+
+    assert_eq!(h.delegate(ALICE, VAL3, sei(15)), Outcome::Ok);
+    no_failures(h.end_block());
+    assert_eq!(
+        staking::epoch_validators(&mut h.state).unwrap(),
+        want,
+        "the snapshot moves only at the epoch's end"
+    );
+    no_failures(h.end_epoch(1));
+    assert_eq!(
+        staking::epoch_validators(&mut h.state).unwrap(),
+        [bonded(VAL1, 30), bonded(VAL3, 25)]
+    );
+}
+
+#[test]
+fn epoch_snapshots_keep_the_latest_three() {
+    let mut h = Harness::new(test_params());
+    for epoch in 0..5 {
+        no_failures(h.end_epoch(epoch));
+    }
+    let mut st = h.store();
+    for (epoch, kept) in [false, false, true, true, true].into_iter().enumerate() {
+        let set = st.epoch_validators(epoch as u64).unwrap();
+        assert_eq!(!set.is_empty(), kept, "epoch {epoch}");
+    }
+    assert_eq!(st.latest_snapshot_epoch(), Some(4));
+}
+
+#[test]
+fn no_epoch_validators_before_staking_starts() {
+    let mut h = Harness::empty();
+    assert_eq!(staking::epoch_validators(&mut h.state).unwrap(), []);
+    no_failures(h.end_epoch(0));
+    params::write_staking(&mut h.state, &test_params()).unwrap();
+    assert_eq!(staking::epoch_validators(&mut h.state).unwrap(), []);
+}
+
+#[test]
+fn epoch_validators_outlive_their_validators() {
+    let mut h = Harness::new(test_params());
+    no_failures(h.end_epoch(0));
+    let want = staking::epoch_validators(&mut h.state).unwrap();
+
+    assert_eq!(h.delegate(ALICE, VAL3, sei(15)), Outcome::Ok);
+    no_failures(h.end_block());
+    assert_eq!(h.undelegate(VAL2, VAL2, sei(20)), Outcome::Ok);
+    no_failures(h.advance(test_params().unbonding_time));
+    assert_eq!(
+        h.store().validator(VAL2),
+        None,
+        "val2 unbonded with no shares"
+    );
+    assert_eq!(staking::epoch_validators(&mut h.state).unwrap(), want);
+}
+
+#[test]
+fn an_epoch_whose_set_does_not_add_up_is_not_snapshotted() {
+    let mut h = Harness::new(test_params());
+    no_failures(h.end_epoch(0));
+    let want = staking::epoch_validators(&mut h.state).unwrap();
+    let set = [(VAL1, 30), (ALICE, 20)].map(|(operator, power)| ValidatorPower { operator, power });
+    h.store().set_last_validators(&set);
+    let unknown = format!("validator in the bonded set or power index does not exist: {ALICE}");
+    assert_eq!(
+        h.end_epoch(1),
+        [
+            format!("stored data does not add up: bonded set kept as it was: {unknown}"),
+            format!("stored data does not add up: epoch 1's bonded set not snapshotted: {unknown}"),
+        ]
+    );
+    assert_eq!(staking::epoch_validators(&mut h.state).unwrap(), want);
+}
+
+#[test]
+fn epoch_validators_fail_on_a_stored_set_that_does_not_add_up() {
+    let mut h = Harness::new(test_params());
+    no_failures(h.end_epoch(0));
+    let base = seth_gov::solstorage::map_u64(U256::from(2), 0);
+    h.state.set_storage(ADDRESS, base, U256::from(101));
+    assert_eq!(
+        staking::epoch_validators(&mut h.state).unwrap_err(),
+        "invalid stored bonded set: 101 validators"
     );
 }

@@ -65,11 +65,14 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer host:port] [--first-road N] \
                      [--chain-id ID] [--data DIR] [--metrics host:port] \
                      [--store redb|changelog] [--history ROADS] [--rpc host:port] [--forward URL] [--sequential] \
-                     [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] \
+                     [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] \
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
                      --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS] \
-                     [--tick-ms MS] [--mempool-txs N]]";
+                     [--tick-ms MS] [--mempool-txs N]]\n\n\
+                     --upgrades FILE replaces the built-in upgrade names with those in FILE, one per line or \
+                     comma-separated. Seth applies each as an upgrade that changes nothing it executes, so list only \
+                     such upgrades.";
 /// Roads of history kept without `--history`.
 const HISTORY: u64 = 100_000;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -874,6 +877,7 @@ async fn run() -> std::result::Result<(), String> {
     let mut snapshots: Option<PathBuf> = None;
     let mut snapshot_every = SNAPSHOT_EVERY;
     let (mut skip_upgrades, mut test_upgrades) = (Vec::new(), false);
+    let mut release_names = None;
     let (mut v_key, mut v_listen, mut v_addr, mut evm_rpc, mut genesis) =
         (None, None, None, None, None);
     let mut view_timeout = Duration::from_millis(1500);
@@ -900,6 +904,7 @@ async fn run() -> std::result::Result<(), String> {
             "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| USAGE)?),
             "--forward" => forward = Some(value()?),
             "--sequential" => sequential = true,
+            "--upgrades" => release_names = Some(PathBuf::from(value()?)),
             "--unsafe-skip-upgrades" => {
                 let heights: std::result::Result<Vec<u64>, _> =
                     value()?.split(',').map(str::parse).collect();
@@ -970,9 +975,16 @@ async fn run() -> std::result::Result<(), String> {
         network.evm.chain_id = id;
     }
     let autobahn = fs::read(&config).map_err(|e| format!("{config}: {e}"))?;
-    network.governance = governance::from_autobahn(&autobahn, skip_upgrades, test_upgrades)
-        .map_err(|e| format!("{config}: {e}"))?
-        .map(Arc::new);
+    let release_names = match &release_names {
+        Some(file) => fs::read_to_string(file)
+            .map(|names| &*Box::leak(names.into_boxed_str()))
+            .map_err(|e| format!("{}: {e}", file.display()))?,
+        None => governance::RELEASE_NAMES,
+    };
+    network.governance =
+        governance::from_autobahn(&autobahn, release_names, skip_upgrades, test_upgrades)
+            .map_err(|e| format!("{config}: {e}"))?
+            .map(Arc::new);
     let followed = fingerprint(&committee, first_road, &network);
     let genesis = Genesis {
         committee,

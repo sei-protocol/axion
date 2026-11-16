@@ -88,6 +88,8 @@ const QUEUED_APP_QCS: usize = 64;
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// Checked roads between saves of the state to `--data`.
 const SAVE_EVERY: u64 = 1000;
+/// How often the follow loop looks whether a save it waits for finished.
+const SAVE_POLL: Duration = Duration::from_millis(10);
 /// Roads between two snapshots without `--snapshot-every`.
 const SNAPSHOT_EVERY: u64 = 10 * SAVE_EVERY;
 /// Roads decoded ahead of the one executing.
@@ -1394,7 +1396,8 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                         .recv()
                         .await
                         .ok_or_else(|| invalid("road stream ended"))??;
-                    rpc.chain().plan(keep_proving(rpc, road))
+                    let road = keep_proving(rpc, road);
+                    rpc.chain().plan(road)
                 }
             };
             // A road already decoded executes while this one is hashed; one
@@ -1442,6 +1445,14 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 chain.record_head()?;
             }
             // The save covers the head, so it starts once the head is recorded.
+            // A snapshot needs a save of its own road, so it waits for a
+            // running one first, without holding RPC readers up.
+            while {
+                let chain = rpc.chain();
+                chain.snapshot_due() && chain.saving.as_ref().is_some_and(|s| !s.done.is_finished())
+            } {
+                tokio::time::sleep(SAVE_POLL).await;
+            }
             {
                 let mut chain = rpc.chain_mut();
                 if chain.snapshot_due() {

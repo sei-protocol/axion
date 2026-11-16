@@ -149,11 +149,12 @@ impl Producer {
     /// earlier ones and the checked roads without an AppQC.
     pub fn poll(&mut self, checked: u64) {
         self.pending.retain(|&road, p| {
-            road > checked || p.proof.commit_qc.is_some() && p.proof.app_qc.is_some()
+            let kept = road > checked || p.proof.commit_qc.is_some() && p.proof.app_qc.is_some();
+            if !kept {
+                eprintln!("no snapshot of road {road}: it was checked without its AppQC");
+            }
+            kept
         });
-        if self.writing.as_ref().is_some_and(|w| !w.is_finished()) {
-            return;
-        }
         let ready = self.pending.range(..=checked).rev();
         let Some(road) = ready
             .filter(|(_, p)| p.rows.is_some())
@@ -162,6 +163,10 @@ impl Producer {
         else {
             return;
         };
+        self.pending = self.pending.split_off(&road);
+        if self.writing.as_ref().is_some_and(|w| !w.is_finished()) {
+            return;
+        }
         let later = self.pending.split_off(&(road + 1));
         let Pending { proof, rows } = std::mem::replace(&mut self.pending, later)
             .remove(&road)
@@ -196,10 +201,16 @@ fn publish(
 ) -> Result<()> {
     let path = dir.join(file_name(road));
     let tmp = path.with_extension("tmp");
-    let mut file = BufWriter::new(File::create(&tmp)?);
-    write(&mut file, chain_id, road, proof, rows)?;
-    file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-    fs::rename(&tmp, &path)?;
+    let written = (|| -> Result<()> {
+        let mut file = BufWriter::new(File::create(&tmp)?);
+        write(&mut file, chain_id, road, proof, rows)?;
+        file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        Ok(fs::rename(&tmp, &path)?)
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     File::open(dir)?.sync_all()?;
     let mut held = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -538,6 +549,50 @@ pub(crate) mod tests {
                 .contains(&road)
                 .then(|| self.0.clone())
         }
+    }
+
+    /// Rows that cannot be read.
+    struct Unreadable;
+
+    impl seth_executor::Rows for Unreadable {
+        fn get(&self, _: &[u8]) -> Option<seth_executor::Row> {
+            None
+        }
+        fn prefixed(&self, _: &[u8]) -> Vec<(Vec<u8>, seth_executor::Row)> {
+            Vec::new()
+        }
+        fn each(&self, _: seth_executor::Visit<'_>) -> std::result::Result<(), String> {
+            Err("unreadable".into())
+        }
+    }
+
+    #[test]
+    fn leaves_nothing_behind_when_a_write_fails() {
+        let dir = env::temp_dir().join(format!("seth-follow-unwritten-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (_, proof, _) = golden();
+        assert!(publish(&dir, "test", 150, &proof, &Unreadable).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_only_the_latest_snapshot_while_one_is_written() {
+        let dir = env::temp_dir().join(format!("seth-follow-busy-{}", std::process::id()));
+        let mut producer = Producer::new(dir, "test".into(), 10, 1).unwrap();
+        let rows: Arc<dyn seth_executor::Rows> = Arc::new(Unreadable);
+        for road in [10, 20] {
+            producer.verified(road, FullCommitQc::default(), Vec::new());
+            producer.signed(road, &AppQc::default());
+            producer.saved(road, &rows);
+        }
+        let (done, busy) = std::sync::mpsc::channel::<()>();
+        producer.writing = Some(thread::spawn(move || busy.recv().unwrap_or(())));
+        producer.poll(20);
+        assert_eq!(producer.pending.keys().collect::<Vec<_>>(), [&20]);
+        done.send(()).unwrap();
+        producer.wait();
     }
 
     /// The hash of road 150, which [`golden`] proves.

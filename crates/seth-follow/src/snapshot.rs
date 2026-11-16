@@ -580,7 +580,7 @@ pub(crate) mod tests {
     #[test]
     fn keeps_only_the_latest_snapshot_while_one_is_written() {
         let dir = env::temp_dir().join(format!("seth-follow-busy-{}", std::process::id()));
-        let mut producer = Producer::new(dir, "test".into(), 10, 1).unwrap();
+        let mut producer = Producer::new(dir.clone(), "test".into(), 10, 1).unwrap();
         let rows: Arc<dyn seth_executor::Rows> = Arc::new(Unreadable);
         for road in [10, 20] {
             producer.verified(road, FullCommitQc::default(), Vec::new());
@@ -593,6 +593,7 @@ pub(crate) mod tests {
         assert_eq!(producer.pending.keys().collect::<Vec<_>>(), [&20]);
         done.send(()).unwrap();
         producer.wait();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The hash of road 150, which [`golden`] proves.

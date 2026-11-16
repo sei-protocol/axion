@@ -361,6 +361,15 @@ impl History for RedbHistory {
         self.road(number.value())
     }
 
+    fn first(&self) -> Result<Option<u64>> {
+        let txn = self.db.begin_read()?;
+        let Some(roads) = open(&txn, ROADS)? else {
+            return Ok(None);
+        };
+        let first = roads.first()?.map(|(number, _)| number.value());
+        Ok(first)
+    }
+
     fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>> {
         let txs = self.txs.read().unwrap_or_else(PoisonError::into_inner);
         let Some(&(number, index)) = txs.get(hash) else {

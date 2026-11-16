@@ -874,9 +874,9 @@ fn fail_read<T>(e: impl std::fmt::Display) -> Option<T> {
 
 /// The most threads in the process's rayon pool unless `RAYON_NUM_THREADS`
 /// says otherwise. The pool runs all rayon work, including transaction decoding
-/// and state commits, not just road execution. At the loads measured, more
-/// threads only spin waiting for work.
-const EXEC_THREADS: usize = 8;
+/// and state commits, not just road execution. Roads still execute faster up
+/// to 16 threads, the CPUs a validator's pod requests.
+const EXEC_THREADS: usize = 16;
 
 #[tokio::main]
 async fn main() -> ExitCode {

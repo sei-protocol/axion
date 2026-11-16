@@ -540,7 +540,7 @@ fn check_change_count(args: &[u8]) -> Res<()> {
         let end = at.checked_add(32).filter(|end| *end <= args.len())?;
         Some(U256::from_be_slice(&args[at..end]))
     };
-    let max = params::GOV.params.len();
+    let max = params::key_count();
     match word(U256::from(3 * 32)).and_then(word) {
         Some(n) if n > U256::from(max) => Err(revert(format!("too many param changes: max {max}"))),
         _ => Ok(()),

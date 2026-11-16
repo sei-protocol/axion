@@ -405,6 +405,25 @@ fn a_passed_staking_param_change_applies() {
 }
 
 #[test]
+fn a_proposal_holds_one_change_per_declared_param() {
+    let mut chain = Chain::new();
+    let submit = |n: usize| {
+        let change = ParamChange {
+            subspace: b"staking".to_vec().into(),
+            key: b"MaxValidators".to_vec().into(),
+            value: U256::from(50).to_be_bytes::<32>().into(),
+        };
+        call(
+            "submitParamChangeProposal(string,string,bool,(string,string,bytes)[])",
+            (b"t".to_vec(), b"d".to_vec(), false, vec![change; n]).abi_encode_params(),
+        )
+    };
+    let too_many = |outcome: NativeOutcome| matches!(outcome, NativeOutcome::Revert(ref out) if String::from_utf8_lossy(out).contains("too many param changes: max 15"));
+    assert!(!too_many(chain.call(voter(0), E18, &submit(15))));
+    assert!(too_many(chain.call(voter(0), E18, &submit(16))));
+}
+
+#[test]
 fn tally_outcomes() {
     for (votes, status, refunded) in [
         (&[OPTION_YES][..], STATUS_REJECTED, false),

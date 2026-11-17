@@ -26,6 +26,13 @@ pub fn consensus_power(tokens: U256) -> U256 {
     tokens / POWER_REDUCTION
 }
 
+/// The bonded set the last EndBlock stored, in the order it ranked them, or
+/// none before staking has bonded a set. It fails when the stored set does not
+/// add up.
+pub fn bonded_validators(state: &mut dyn NativeState) -> Result<Vec<BondedValidator>, String> {
+    endblock::bonded_validators(&mut storage::StakingStore::new(state))
+}
+
 /// The bonded set snapshotted at the end of the latest epoch, in the order it
 /// ranked them, or none before the first snapshot. It fails when the stored
 /// set does not add up.

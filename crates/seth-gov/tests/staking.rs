@@ -1269,6 +1269,51 @@ fn bonded(op: Address, power: u64) -> BondedValidator {
 }
 
 #[test]
+fn bonded_validators_are_the_set_the_last_end_block_stored() {
+    let mut h = Harness::new(test_params());
+    let want = [bonded(VAL1, 30), bonded(VAL2, 20)];
+    assert_eq!(staking::bonded_validators(&mut h.state).unwrap(), want);
+
+    assert_eq!(h.delegate(ALICE, VAL3, sei(15)), Outcome::Ok);
+    assert_eq!(
+        staking::bonded_validators(&mut h.state).unwrap(),
+        want,
+        "a delegation moves the set only at EndBlock"
+    );
+    no_failures(h.end_block());
+    assert_eq!(
+        staking::bonded_validators(&mut h.state).unwrap(),
+        [bonded(VAL1, 30), bonded(VAL3, 25)],
+        "the set moves at any EndBlock, not only an epoch's last"
+    );
+}
+
+#[test]
+fn no_validators_are_bonded_before_staking_bonds_a_set() {
+    let mut h = Harness::empty();
+    assert_eq!(staking::bonded_validators(&mut h.state).unwrap(), []);
+    params::write_staking(&mut h.state, &test_params()).unwrap();
+    assert_eq!(staking::bonded_validators(&mut h.state).unwrap(), []);
+}
+
+#[test]
+fn bonded_validators_fail_on_a_stored_set_that_does_not_add_up() {
+    let mut h = Harness::new(test_params());
+    let set = [(VAL1, 30), (ALICE, 20)].map(|(operator, power)| ValidatorPower { operator, power });
+    h.store().set_last_validators(&set);
+    assert_eq!(
+        staking::bonded_validators(&mut h.state).unwrap_err(),
+        format!("validator in the bonded set or power index does not exist: {ALICE}")
+    );
+    let base = seth_gov::solstorage::slot(0);
+    h.state.set_storage(ADDRESS, base, U256::from(101));
+    assert_eq!(
+        staking::bonded_validators(&mut h.state).unwrap_err(),
+        "invalid stored bonded set: 101 validators"
+    );
+}
+
+#[test]
 fn epoch_validators_are_the_set_at_the_latest_epoch_end() {
     let mut h = Harness::new(test_params());
     assert_eq!(staking::epoch_validators(&mut h.state).unwrap(), []);

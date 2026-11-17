@@ -234,15 +234,11 @@ fn begin_unbonding(
     Ok(())
 }
 
-/// Copies the bonded set, with each member's consensus key, into `epoch`'s
-/// snapshot and deletes the one no longer among the latest
-/// [`EPOCH_SNAPSHOTS_KEPT`].
-fn snapshot_epoch(st: &mut StakingStore<'_>, epoch: u64) -> Result<(), String> {
-    let set = st
-        .last_validators()?
+/// The bonded set the last EndBlock stored, with each member's consensus key.
+pub(super) fn bonded_validators(st: &mut StakingStore<'_>) -> Result<Vec<BondedValidator>, String> {
+    st.last_validators()?
         .into_iter()
         .map(|v| {
-            // Copied, as a member can be removed before its snapshot retires.
             let consensus_pubkey = st.consensus_pubkey(v.operator);
             if consensus_pubkey.is_zero() {
                 return Err(format!("{ERR_UNKNOWN_VALIDATOR}: {}", v.operator));
@@ -253,7 +249,15 @@ fn snapshot_epoch(st: &mut StakingStore<'_>, epoch: u64) -> Result<(), String> {
                 power: v.power,
             })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect()
+}
+
+/// Copies the bonded set, with each member's consensus key, into `epoch`'s
+/// snapshot and deletes the one no longer among the latest
+/// [`EPOCH_SNAPSHOTS_KEPT`].
+fn snapshot_epoch(st: &mut StakingStore<'_>, epoch: u64) -> Result<(), String> {
+    // The keys are copied, as a member can be removed before its snapshot retires.
+    let set = bonded_validators(st)?;
     st.set_epoch_validators(epoch, &set);
     if let Some(retired) = epoch.checked_sub(EPOCH_SNAPSHOTS_KEPT) {
         st.set_epoch_validators(retired, &[]);

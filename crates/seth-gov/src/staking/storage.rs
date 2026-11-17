@@ -160,7 +160,7 @@ impl Validator {
     }
 }
 
-/// A member of an epoch snapshot.
+/// A member of the bonded set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BondedValidator {
     pub operator: Address,

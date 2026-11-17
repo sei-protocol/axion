@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
 
 use alloy_primitives::{Address, U256};
-use seth_executor::{ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows};
+use seth_executor::{ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed};
 use seth_giga::autobahn::Alloc;
 use seth_state_layout::flat::AccountRow;
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX};
@@ -309,6 +309,41 @@ impl seth_rpc::Admission for Gate {
         let node = self.validator.as_ref().ok_or(REFUSAL)?;
         // Giga roads execute at a zero base fee.
         let tx = seth_executor::admit(&raw, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
+        self.pool(node, raw, tx)
+    }
+
+    fn submit_signed(&self, tx: Signed) -> Result<[u8; 32], String> {
+        let node = self.validator.as_ref().ok_or(REFUSAL)?;
+        let (raw, tx) = tx.into_parts();
+        let tx = seth_executor::admit_decoded(tx, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
+        self.pool(node, raw, tx)
+    }
+
+    fn nonce(&self, sender: &[u8; 20]) -> u64 {
+        self.published.load().nonce(sender)
+    }
+
+    fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
+        loop {
+            let view = self.published.load();
+            let executed = view.nonce(sender);
+            let Some(node) = &self.validator else {
+                return executed;
+            };
+            if let Some(nonce) = node.pending_nonce(sender, executed, view.next) {
+                return nonce;
+            }
+        }
+    }
+
+    fn balance(&self, address: Address) -> U256 {
+        self.balance_in(&self.published.load(), address)
+    }
+}
+
+impl Gate {
+    /// Puts `tx`, which is `raw` checked for this node's lane, in `node`'s pool.
+    fn pool(&self, node: &Node, raw: Vec<u8>, tx: DecodedTx) -> Result<[u8; 32], String> {
         let gas = tx.gas_limit();
         let cost = cost(&tx)?;
         // A view read before a road that the pool has since seen execute is
@@ -340,29 +375,6 @@ impl seth_rpc::Admission for Gate {
         })
     }
 
-    fn nonce(&self, sender: &[u8; 20]) -> u64 {
-        self.published.load().nonce(sender)
-    }
-
-    fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
-        loop {
-            let view = self.published.load();
-            let executed = view.nonce(sender);
-            let Some(node) = &self.validator else {
-                return executed;
-            };
-            if let Some(nonce) = node.pending_nonce(sender, executed, view.next) {
-                return nonce;
-            }
-        }
-    }
-
-    fn balance(&self, address: Address) -> U256 {
-        self.balance_in(&self.published.load(), address)
-    }
-}
-
-impl Gate {
     /// The balance of `address` in `view`, or what an absent account holds:
     /// its `evm_alloc` balance until the alloc's road has executed.
     fn balance_in(&self, view: &View, address: Address) -> U256 {

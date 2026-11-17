@@ -108,8 +108,8 @@ pub struct Votes<T> {
 }
 
 /// The consensus and availability state a committee member serves to the
-/// other members.
-pub trait Validator: Send + Sync + 'static {
+/// other members, besides the finalised data it serves every node.
+pub trait Validator: Data {
     /// Waits for block `number` of this validator's lane `lane`, or returns
     /// `None` once that lane is closed or is not this validator's.
     fn lane_proposal(
@@ -148,6 +148,8 @@ pub async fn serve_validator<V: Validator>(mux: &Mux, from: [u8; 32], v: Arc<V>)
             feed(s, votes, |v| AppVote { app_vote: Some(v) })
         }),
         each(&STREAM_COMMIT_QCS, mux, &v, commit_qcs),
+        each(&STREAM_FULL_COMMIT_QCS, mux, &v, full_commit_qcs),
+        each(&GET_BLOCK, mux, &v, block),
     )?;
     Ok(())
 }
@@ -271,6 +273,20 @@ mod tests {
         lane_votes: broadcast::Sender<SignedBlockHeader>,
         app_votes: broadcast::Sender<SignedAppVote>,
         pushed: tokio::sync::mpsc::UnboundedSender<([u8; 32], ConsensusMsg)>,
+    }
+
+    impl Data for Member {
+        async fn full_commit_qc(&self, _: u64) -> Result<FullCommitQc> {
+            std::future::pending().await
+        }
+
+        async fn app_qc(&self, _: u64) -> Result<AppQc> {
+            std::future::pending().await
+        }
+
+        fn block(&self, _: &LaneBlockPos) -> Result<Option<Block>> {
+            Ok(None)
+        }
     }
 
     impl Validator for Member {

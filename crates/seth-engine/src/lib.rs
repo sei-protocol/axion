@@ -14,12 +14,15 @@ use alloy_primitives::{Address, Bytes, TxKind, B256, U256};
 use revm::{
     context::{
         result::{EVMError, ExecutionResult},
-        BlockEnv, CfgEnv, Context, JournalTr, TxEnv,
+        BlockEnv, Cfg, CfgEnv, Context, JournalTr, TxEnv,
     },
-    context_interface::block::BlobExcessGasAndPrice,
+    context_interface::{block::BlobExcessGasAndPrice, cfg::gas_params::Eip2780TxInfo},
     database::{AccountState, CacheDB},
-    handler::{instructions::EthInstructions, EthFrame, MainnetContext},
-    interpreter::interpreter::EthInterpreter,
+    handler::{
+        instructions::EthInstructions, validation::validate_initial_tx_gas_with_gas_params,
+        EthFrame, MainnetContext,
+    },
+    interpreter::{interpreter::EthInterpreter, InitialAndFloorGas},
     primitives::{StorageKey, StorageValue},
     state::{AccountInfo, Bytecode},
     Database, DatabaseRef, ExecuteCommitEvm, ExecuteEvm, MainContext,
@@ -34,6 +37,7 @@ pub use hooks::{begin_block, end_block, merge, Overlay};
 pub use natives::{NativeCall, NativeOutcome, NativeState, Natives, NoNatives, MAX_INPUT};
 pub use provider::{JournalState, Provider};
 
+pub use revm::context::result::InvalidTransaction;
 pub use revm::primitives::hardfork::SpecId;
 
 /// The block an engine executes in.
@@ -187,6 +191,26 @@ pub fn tx_env(tx: &DecodedTx) -> TxEnv {
         env.set_signed_authorization(auth.to_vec());
     }
     env
+}
+
+/// The gas `tx` is charged under `spec` before it runs, or why the engine
+/// refuses it for want of that gas or of its EIP-7623 calldata floor.
+pub fn initial_gas(tx: &DecodedTx, spec: SpecId) -> Result<InitialAndFloorGas, InvalidTransaction> {
+    let cfg = CfgEnv::new_with_spec(spec);
+    let tx = tx_env(tx);
+    let eip2780 = cfg.is_amsterdam_eip2780_enabled().then(|| Eip2780TxInfo {
+        value: tx.value,
+        is_self_transfer: tx.kind.to() == Some(&tx.caller),
+    });
+    validate_initial_tx_gas_with_gas_params(
+        tx,
+        spec,
+        cfg.gas_params(),
+        cfg.is_eip7623_disabled(),
+        cfg.is_amsterdam_eip8037_enabled(),
+        cfg.tx_gas_limit_cap(),
+        eip2780,
+    )
 }
 
 /// Runs `tx` on top of `state` in `env` and discards its effects, as `eth_call` does.

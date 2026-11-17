@@ -127,6 +127,11 @@ impl Served {
         }
     }
 
+    /// The index of the road after the last one in the log.
+    pub fn next(&self) -> Option<u64> {
+        self.log.next()
+    }
+
     pub fn push_app_qc(&mut self, road: u64, qc: AppQc) {
         self.app_qcs.insert(road, qc);
         if self.app_qcs.len() > KEEP_APP_QCS {

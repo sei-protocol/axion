@@ -43,9 +43,11 @@ struct Tally {
     sigs: Vec<Signature>,
 }
 
-/// The app votes of one epoch's roads that have no AppQC yet.
+/// The app votes of one epoch's roads that have no AppQC yet, and of the
+/// previous epoch's last roads while they have none.
 pub struct AppVotes {
     epoch: Epoch,
+    prev: Option<Epoch>,
     next: u64,
     /// The first road not finalised here.
     finalised: u64,
@@ -63,6 +65,7 @@ impl AppVotes {
         Self {
             next: next.max(epoch.first_road),
             epoch,
+            prev: None,
             finalised,
             roads: BTreeMap::new(),
             held: HashMap::new(),
@@ -73,6 +76,29 @@ impl AppVotes {
     /// The votes held for the next epoch.
     pub fn into_ahead(self) -> VecDeque<SignedAppVote> {
         self.ahead
+    }
+
+    /// Moves to `epoch`, returning the votes held for it. The current epoch's
+    /// roads without an AppQC keep their votes if `epoch` directly follows it;
+    /// any earlier road's are dropped.
+    pub fn enter(&mut self, epoch: Epoch) -> VecDeque<SignedAppVote> {
+        let old = std::mem::replace(&mut self.epoch, epoch);
+        let follows = old.index + 1 == self.epoch.index && self.next < old.next_road;
+        self.prune(if follows {
+            old.first_road
+        } else {
+            self.epoch.first_road
+        });
+        self.prev = follows.then_some(old);
+        std::mem::take(&mut self.ahead)
+    }
+
+    /// The epoch of `road`.
+    fn epoch_of(&self, road: u64) -> &Epoch {
+        match &self.prev {
+            Some(p) if road < p.next_road => p,
+            _ => &self.epoch,
+        }
     }
 
     /// The first road without an AppQC.
@@ -92,7 +118,12 @@ impl AppVotes {
             }
             return Ok(None);
         }
-        let (signer, vote) = verify_app_vote(v, &self.epoch)?;
+        let ep = match &self.prev {
+            Some(p) if epoch == Some(p.index) => p,
+            _ => &self.epoch,
+        };
+        let (signer, vote) = verify_app_vote(v, ep)?;
+        let weight = ep.committee.member(&signer).unwrap().weight;
         let road = vote.road_index.unwrap();
         let held = self.held.entry(signer).or_default();
         let voted = self
@@ -113,7 +144,7 @@ impl AppVotes {
                 weight: 0,
                 sigs: Vec::new(),
             });
-        t.weight += self.epoch.committee.member(&signer).unwrap().weight;
+        t.weight += weight;
         t.sigs.push(v.sig.clone().unwrap());
         if road >= self.finalised {
             return Ok(None);
@@ -126,19 +157,21 @@ impl AppVotes {
     pub fn finalise(&mut self, finalised: u64) -> Option<AppQc> {
         let from = self.finalised.max(self.next);
         self.finalised = self.finalised.max(finalised);
-        let quorum = self.epoch.committee.quorum();
         let road = self
             .roads
             .range(from..self.finalised)
             .rev()
-            .find(|(_, r)| r.by_hash.values().any(|t| t.weight >= quorum))?
+            .find(|(road, r)| {
+                let quorum = self.epoch_of(**road).committee.quorum();
+                r.by_hash.values().any(|t| t.weight >= quorum)
+            })?
             .0;
         self.app_qc(*road)
     }
 
     /// The AppQC `road`'s votes complete, if any, dropping the votes before it.
     fn app_qc(&mut self, road: u64) -> Option<AppQc> {
-        let quorum = self.epoch.committee.quorum();
+        let quorum = self.epoch_of(road).committee.quorum();
         let r = self.roads.get_mut(&road)?;
         let t = r.by_hash.values_mut().find(|t| t.weight >= quorum)?;
         let qc = AppQc {
@@ -187,6 +220,42 @@ mod tests {
             next_road: 100,
             committee: Committee::new(members.collect()).unwrap(),
         }
+    }
+
+    /// Epoch 2 is followed by epochs of 100 roads each.
+    fn later(seeds: &[[u8; 32]], index: u64) -> Epoch {
+        let first_road = (index - 2) * 100;
+        Epoch {
+            index,
+            first_road,
+            next_road: first_road + 100,
+            ..epoch(seeds)
+        }
+    }
+
+    #[test]
+    fn roads_finalised_by_entering_an_epoch_get_app_qcs() {
+        let seeds: Vec<[u8; 32]> = (1..=4u8).map(|i| [i; 32]).collect();
+        let mut votes = AppVotes::new(epoch(&seeds), 0, 50);
+        for s in &seeds[..3] {
+            assert_eq!(votes.push(&vote(s, 2, 60, [7; 32])).unwrap(), None);
+        }
+        assert!(votes.enter(later(&seeds, 3)).is_empty());
+        let qc = votes.finalise(100).unwrap();
+        assert_eq!(qc.vote.unwrap().road_index, Some(60));
+    }
+
+    #[test]
+    fn entering_two_epochs_on_drops_the_first_s_votes() {
+        let seeds: Vec<[u8; 32]> = (1..=4u8).map(|i| [i; 32]).collect();
+        let mut votes = AppVotes::new(epoch(&seeds), 0, 100);
+        for s in &seeds[..2] {
+            assert_eq!(votes.push(&vote(s, 2, 60, [7; 32])).unwrap(), None);
+        }
+        votes.enter(later(&seeds, 3));
+        assert_eq!(votes.signers(60), 2);
+        votes.enter(later(&seeds, 4));
+        assert_eq!((votes.next(), votes.signers(60)), (100, 0));
     }
 
     #[test]

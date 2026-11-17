@@ -1763,6 +1763,27 @@ mod tests {
         raw
     }
 
+    /// [`transfer`] as a legacy transaction without EIP-155 replay protection.
+    fn unprotected_transfer(key: &k256::ecdsa::SigningKey, nonce: u64) -> Vec<u8> {
+        use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
+        use alloy_eips::eip2718::Encodable2718;
+
+        let tx = TxLegacy {
+            nonce,
+            gas_limit: 21_000,
+            gas_price: seth_giga::block::MIN_GAS_PRICE,
+            to: alloy_primitives::TxKind::Call(Address::ZERO),
+            ..Default::default()
+        };
+        let hash = tx.signature_hash();
+        let (sig, recid) = key.sign_prehash_recoverable(hash.as_slice()).unwrap();
+        let signature =
+            alloy_primitives::Signature::from_signature_and_parity(sig, recid.is_y_odd());
+        let mut raw = Vec::new();
+        TxEnvelope::Legacy(tx.into_signed(signature)).encode_2718(&mut raw);
+        raw
+    }
+
     #[test]
     fn admission_reads_balances_as_the_chain_does() {
         use alloy_primitives::U256;
@@ -1892,6 +1913,10 @@ mod tests {
         let again = call("eth_sendRawTransaction", rpc_params![raw(3)]).await;
         let again = again.unwrap_err().to_string();
         assert!(again.contains("bad nonce: got 3, want 4"), "{again}");
+        let bare = alloy_primitives::hex::encode_prefixed(unprotected_transfer(&key, 4));
+        let bare = call("eth_sendRawTransaction", rpc_params![bare]).await;
+        let bare = bare.unwrap_err().to_string();
+        assert!(bare.contains("unprotected Ethereum transaction"), "{bare}");
         let short = alloy_primitives::hex::encode_prefixed(transfer_with_gas(&key, 4, 20_999));
         let short = call("eth_sendRawTransaction", rpc_params![short]).await;
         let short = short.unwrap_err().to_string();

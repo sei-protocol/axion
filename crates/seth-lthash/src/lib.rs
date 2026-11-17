@@ -3,6 +3,13 @@
 //! little-endian u16 limbs that add and subtract with wraparound, so a store
 //! root is order-independent and supports incremental updates.
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+mod xof;
+
 /// Number of u16 limbs in a [`LtHash`] accumulator or [`EntryHash`]
 /// (chapter 02 §2.5.1).
 pub const LIMBS: usize = 1024;
@@ -40,12 +47,22 @@ pub fn entry_hash(key: &[u8], value: &[u8]) -> Option<EntryHash> {
     framed.extend_from_slice(key);
     framed.extend_from_slice(&(value.len() as u32).to_le_bytes());
     framed.extend_from_slice(value);
+    let mut limbs = [0u16; LIMBS];
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    if framed.len() <= xof::CHUNK_LEN {
+        // SAFETY: this target has NEON.
+        unsafe { xof::fill(&framed, &mut limbs) };
+        return Some(EntryHash(limbs));
+    }
     let mut output = [0u8; 2048];
     blake3::Hasher::new()
         .update(&framed)
         .finalize_xof()
         .fill(&mut output);
-    let mut limbs = [0u16; LIMBS];
     for (limb, pair) in limbs.iter_mut().zip(output.as_chunks::<2>().0) {
         *limb = u16::from_le_bytes(*pair);
     }

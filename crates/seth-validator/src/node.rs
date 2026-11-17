@@ -13,9 +13,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use prost::Message;
 use seth_p2p::autobahn::{
-    AppQc, Block, BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg, FullCommitQc, Hash,
-    LaneBlockPos, LaneId, LaneQc, PublicKey, Signature, SignedAppVote, SignedBlock,
-    SignedBlockHeader, Timestamp,
+    self, AppQc, Block, BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg, FullCommitQc, Hash,
+    LaneBlockPos, LaneId, LaneQc, PublicKey, Signature, SignedAppVote, SignedBlock, Timestamp,
 };
 use seth_p2p::follow::Epochs;
 use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
@@ -23,7 +22,7 @@ use seth_p2p::mux::Mux;
 use seth_p2p::serve::{self, Votes};
 use seth_p2p::verify::{
     block_header_hash, lane_range, verify_app_qc, verify_block, verify_commit_qc,
-    verify_full_commit_qc, verify_lane_vote, Committee, Epoch,
+    verify_full_commit_qc, verify_lane_vote, verify_lane_vote_v2, Committee, Epoch,
 };
 use seth_p2p::{ed25519, serve::Validator};
 use seth_wal::{Log, Syncer};
@@ -55,6 +54,8 @@ const ASK_PEER: Duration = Duration::from_secs(2);
 const ASK_RETRY: Duration = Duration::from_secs(1);
 /// Refused consensus messages kept to retry in the next epoch.
 const KEEP_REFUSED: usize = 256;
+/// Peers' lane votes for the next epoch kept until this member enters it.
+const KEEP_EARLY_VOTES: usize = 4096;
 
 pub struct Config {
     pub seed: [u8; 32],
@@ -72,6 +73,8 @@ pub struct Config {
     pub mempool: usize,
     /// How often the member tries to propose and to produce a lane block.
     pub tick: Duration,
+    /// Cast and accept lane votes in the epoch-indexed format.
+    pub lane_vote_epoch: bool,
     /// The most bytes the finalised roads kept to serve nodes outside the
     /// committee may encode to.
     pub served_bytes: usize,
@@ -101,12 +104,10 @@ impl Tally {
         signer: [u8; 32],
         weight: u64,
         need: u64,
-        v: &SignedBlockHeader,
+        vote: Vote,
         hash: Hash,
     ) {
-        let (Some(header), Some(sig)) = (&v.msg, &v.sig) else {
-            return;
-        };
+        let Vote { header, sig, v2 } = vote;
         let n = header.block_number.unwrap_or_default();
         let (first, votes) = self.lanes.entry(lane).or_default();
         if n < *first || n >= *first + 2 * BLOCKS_PER_LANE {
@@ -124,8 +125,9 @@ impl Tally {
         if *w >= need {
             let qcs = self.qcs.entry(lane).or_default();
             qcs.entry(n).or_insert_with(|| LaneQc {
-                vote: Some(header.clone()),
+                vote: v2.is_none().then(|| header.clone()),
                 sigs: sigs.clone(),
+                vote_v2: v2.cloned(),
             });
         }
     }
@@ -140,6 +142,14 @@ impl Tally {
             }
         }
         out
+    }
+
+    /// Drops every vote and LaneQC, keeping each lane's window.
+    fn clear(&mut self) {
+        for (_, votes) in self.lanes.values_mut() {
+            votes.clear();
+        }
+        self.qcs.clear();
     }
 
     /// Records `header`, with hash `hash`, from a verified LaneQC a proposal
@@ -163,7 +173,7 @@ impl Tally {
         if let Some((.., h)) = votes.get(&n).and_then(|(_, by_hash)| by_hash.get(hash)) {
             return Some(h);
         }
-        let qc = self.qcs.get(lane)?.get(&n)?.vote.as_ref()?;
+        let qc = self.qcs.get(lane)?.get(&n)?.header()?;
         (block_header_hash(qc).ok()? == *hash).then_some(qc)
     }
 
@@ -198,7 +208,7 @@ struct State {
     /// The lane blocks waiting in `unserved` encode to at most this many bytes.
     max_unserved_bytes: usize,
     /// This member's votes for the lane blocks it holds.
-    lane_votes: Vec<SignedBlockHeader>,
+    lane_votes: Vec<LaneVote>,
     /// This member's votes for the roads without an AppQC, to serve peers
     /// that connect.
     app_votes: VecDeque<SignedAppVote>,
@@ -214,6 +224,8 @@ struct State {
     /// Peers' messages this epoch's consensus refused, oldest first. Some
     /// may be for the next epoch, which peers can reach first.
     refused: VecDeque<ConsensusMsg>,
+    /// Peers' lane votes for the next epoch, oldest first.
+    early_votes: VecDeque<LaneVote>,
 }
 
 pub struct Node {
@@ -223,6 +235,7 @@ pub struct Node {
     genesis: Timestamp,
     view_timeout: Duration,
     tick: Duration,
+    lane_vote_epoch: bool,
     state: Mutex<State>,
     /// The committee of the road being decided, apart from `state` so routing
     /// a sender never waits for consensus. Replaced while `state` is held, as
@@ -235,13 +248,29 @@ pub struct Node {
     /// Bumped whenever the state changes, waking whatever waits on it.
     changed: watch::Sender<u64>,
     out: broadcast::Sender<ConsensusMsg>,
-    lane_votes: broadcast::Sender<SignedBlockHeader>,
+    lane_votes: broadcast::Sender<LaneVote>,
     app_votes: broadcast::Sender<SignedAppVote>,
     /// Apart from `state`, so nodes outside the committee do not contend
     /// with consensus for it.
     served: Mutex<Served>,
     /// Bumped whenever a road or AppQC is added to `served`.
     served_changed: watch::Sender<u64>,
+}
+
+/// The parts of a lane vote a LaneQC is built from.
+struct Vote<'a> {
+    header: &'a BlockHeader,
+    sig: &'a Signature,
+    /// The vote, in the epoch-indexed format.
+    v2: Option<&'a autobahn::LaneVote>,
+}
+
+/// The header `v` votes for, in either format.
+fn vote_header(v: &LaneVote) -> Option<&BlockHeader> {
+    match &v.lane_vote_v3 {
+        Some(s) => s.msg.as_ref()?.header.as_ref(),
+        None => v.lane_vote.as_ref()?.msg.as_ref(),
+    }
 }
 
 fn other(e: impl ToString) -> Error {
@@ -511,7 +540,7 @@ impl Node {
         for b in held.into_iter().flat_map(|(_, l)| l.blocks) {
             if lanes.push(b.clone()).map_err(other)? == Pushed::Added {
                 let header = b.msg.and_then(|b| b.header).unwrap_or_default();
-                lane_votes.push(lanes.vote(&header));
+                lane_votes.push(lanes.vote(&header, cfg.lane_vote_epoch.then_some(epoch.index)));
             }
         }
         let consensus = Consensus::new(
@@ -544,6 +573,7 @@ impl Node {
             app_votes: VecDeque::new(),
             last: Default::default(),
             refused: VecDeque::new(),
+            early_votes: VecDeque::new(),
             produced: VecDeque::new(),
             unsynced: None,
             syncing: HashMap::new(),
@@ -554,6 +584,7 @@ impl Node {
             epochs: cfg.epochs,
             genesis: cfg.genesis,
             view_timeout: cfg.view_timeout,
+            lane_vote_epoch: cfg.lane_vote_epoch,
             tick: cfg.tick,
             state: Mutex::new(state),
             committee,
@@ -813,7 +844,7 @@ impl Node {
                 .prune(&m.key, next, st.lanes.parent_of_first(&m.key))?;
             st.tally.prune(m.key, next);
             st.lane_votes.retain(|v| {
-                let h = v.msg.as_ref();
+                let h = vote_header(v);
                 h.and_then(lane_of) != Some(m.key)
                     || h.and_then(|h| h.block_number).is_some_and(|n| n >= next)
             });
@@ -861,12 +892,33 @@ impl Node {
             let qc = st.app.push(&v).ok().flatten();
             self.keep_app_qcs(st, qc);
         }
+        let revote = self.lane_vote_epoch && epoch.index != st.epoch.index;
         *self
             .committee
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(epoch.committee.clone());
         st.epoch = epoch;
+        if revote {
+            self.revote(st);
+        }
         Ok(())
+    }
+
+    /// Drops the lane votes counted so far, votes again, in the current
+    /// epoch, for every block this member voted for, and counts the peers'
+    /// votes kept for this epoch.
+    fn revote(&self, st: &mut State) {
+        st.tally.clear();
+        let index = st.epoch.index;
+        for v in std::mem::take(&mut st.lane_votes) {
+            if let Some(header) = vote_header(&v) {
+                let v = st.lanes.vote(header, Some(index));
+                self.vote(st, v);
+            }
+        }
+        for v in std::mem::take(&mut st.early_votes) {
+            self.count(st, &v);
+        }
     }
 
     /// Takes a CommitQC for `road`, in an epoch after the current one, once
@@ -883,16 +935,32 @@ impl Node {
     }
 
     /// Counts and serves this member's own lane vote.
-    fn vote(&self, st: &mut State, v: SignedBlockHeader) {
+    fn vote(&self, st: &mut State, v: LaneVote) {
         self.count(st, &v);
         st.lane_votes.push(v.clone());
         let _ = self.lane_votes.send(v);
     }
 
-    /// Counts a lane vote for a committee lane; any other is dropped.
-    fn count(&self, st: &mut State, v: &SignedBlockHeader) {
+    /// Counts a lane vote for a committee lane and keeps one for the next
+    /// epoch until this member enters it; any other is dropped.
+    fn count(&self, st: &mut State, v: &LaneVote) {
         let c = &st.epoch.committee;
-        let Some(header) = v.msg.as_ref() else {
+        let (header, sig, v2) = match (self.lane_vote_epoch, &v.lane_vote_v3, &v.lane_vote) {
+            (true, Some(s), _) => {
+                let msg = s.msg.as_ref();
+                if msg.and_then(|m| m.epoch_index) == Some(st.epoch.index + 1) {
+                    if st.early_votes.len() == KEEP_EARLY_VOTES {
+                        st.early_votes.pop_front();
+                    }
+                    st.early_votes.push_back(v.clone());
+                    return;
+                }
+                (msg.and_then(|m| m.header.as_ref()), s.sig.as_ref(), msg)
+            }
+            (false, _, Some(s)) => (s.msg.as_ref(), s.sig.as_ref(), None),
+            _ => return,
+        };
+        let (Some(header), Some(sig)) = (header, sig) else {
             return;
         };
         let Some(lane) = lane_of(header) else {
@@ -902,11 +970,17 @@ impl Node {
         if c.member(&lane).is_none_or(|m| Some(m.joined) != joined) {
             return;
         }
-        let Ok((signer, hash)) = verify_lane_vote(v, c) else {
+        let verified = match &v.lane_vote_v3 {
+            Some(s) if self.lane_vote_epoch => verify_lane_vote_v2(s, &st.epoch),
+            _ => verify_lane_vote(v.lane_vote.as_ref().expect("matched above"), c),
+        };
+        let Ok((signer, hash)) = verified else {
             return;
         };
         let weight = c.member(&signer).map_or(0, |m| m.weight);
-        st.tally.push(lane, signer, weight, c.faulty() + 1, v, hash);
+        let vote = Vote { header, sig, v2 };
+        st.tally
+            .push(lane, signer, weight, c.faulty() + 1, vote, hash);
     }
 
     /// Writes the held `block` to disk, returning its header and what syncs
@@ -943,7 +1017,9 @@ impl Node {
             .block(&lane, n)
             .and_then(|b| b.msg.as_ref()?.header.as_ref());
         if held == Some(header) {
-            let v = st.lanes.vote(header);
+            let v = st
+                .lanes
+                .vote(header, self.lane_vote_epoch.then_some(st.epoch.index));
             self.vote(st, v);
         }
         self.changed.send_modify(|n| *n += 1);
@@ -1211,9 +1287,8 @@ impl Node {
     async fn take_lane_votes(&self, mux: &Mux) -> Result<()> {
         let s = giga::stream_lane_votes(mux).await?;
         loop {
-            if let Some(v) = s.recv_msg::<LaneVote>().await?.lane_vote {
-                self.count(&mut self.lock(), &v);
-            }
+            let v = s.recv_msg::<LaneVote>().await?;
+            self.count(&mut self.lock(), &v);
         }
     }
 
@@ -1374,7 +1449,7 @@ impl Validator for Node {
         }
     }
 
-    fn lane_votes(&self) -> Votes<SignedBlockHeader> {
+    fn lane_votes(&self) -> Votes<LaneVote> {
         let new = self.lane_votes.subscribe();
         Votes {
             held: self.lock().lane_votes.clone(),
@@ -1414,7 +1489,7 @@ impl Validator for Node {
             Some(Ok(step)) => {
                 // A proposal voted for has had its LaneQCs verified.
                 if let (Some(Msg::Proposal(p)), true) = (&msg.t, voted(&step)) {
-                    for h in p.lane_qcs.iter().filter_map(|q| q.vote.as_ref()) {
+                    for h in p.lane_qcs.iter().filter_map(LaneQc::header) {
                         if let (Some(lane), Ok(hash)) = (lane_of(h), block_header_hash(h)) {
                             st.tally.hear(lane, h, hash);
                         }
@@ -1557,6 +1632,7 @@ mod tests {
         genesis: Timestamp,
         seeds: Vec<[u8; 32]>,
         dirs: Vec<tempfile::TempDir>,
+        lane_vote_epoch: bool,
     }
 
     impl Net {
@@ -1586,6 +1662,7 @@ mod tests {
                 },
                 dirs: seeds.iter().map(|_| tempfile::tempdir().unwrap()).collect(),
                 seeds,
+                lane_vote_epoch: false,
             }
         }
 
@@ -1609,6 +1686,7 @@ mod tests {
                 },
                 mempool: 1000,
                 tick: Duration::from_millis(20),
+                lane_vote_epoch: self.lane_vote_epoch,
                 served_bytes: usize::MAX,
             }
         }
@@ -1688,6 +1766,18 @@ mod tests {
             let header = qc.vote.as_ref().and_then(|v| v.header.as_ref()).unwrap();
             assert_eq!(header.epoch_index, Some(header.index.unwrap() / 2));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn epoch_indexed_votes_finalise_lane_blocks_in_later_epochs() {
+        let _one = COMMITTEE.lock().await;
+        let mut net = Net::with_epochs(2);
+        net.lane_vote_epoch = true;
+        let up = start(&net, 0..4).await;
+        let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+        let (n, lane) = (&up[0].0, up[0].0.key);
+        let before = lane_next(&reach(n, 4).await, lane);
+        assert!(lane_next(&reach(n, 8).await, lane) > before);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1942,7 +2032,7 @@ mod tests {
                 parent_hash: Some(vec![0; 32]),
                 payload_hash: Some(vec![0; 32]),
             };
-            let v = st.lanes.vote(&header);
+            let v = st.lanes.vote(&header, None);
             n.count(&mut st, &v);
             st.tally
                 .lanes
@@ -1952,6 +2042,49 @@ mod tests {
         assert!(!vote([9; 32], 0));
         assert!(!vote(n.key, 1));
         assert!(vote(n.key, 0));
+    }
+
+    #[tokio::test]
+    async fn epoch_indexed_votes_count_in_their_epoch_and_are_recast_in_the_next() {
+        let mut net = Net::new();
+        net.lane_vote_epoch = true;
+        let (n, peer) = (net.open(0), net.open(1));
+        let mut st = n.lock();
+        let header = BlockHeader {
+            lane_id: Some(lane_id(&n.key, 0)),
+            block_number: Some(0),
+            parent_hash: Some(vec![0; 32]),
+            payload_hash: Some(vec![0; 32]),
+        };
+        let counted = |st: &State, signer: &[u8; 32]| {
+            st.tally
+                .lanes
+                .get(&n.key)
+                .and_then(|(_, votes)| votes.get(&0))
+                .is_some_and(|(signers, _)| signers.contains(signer))
+        };
+        let index = st.epoch.index;
+        let early = peer.lock().lanes.vote(&header, Some(index + 1));
+        for v in [
+            st.lanes.vote(&header, None),
+            st.lanes.vote(&header, Some(index + 2)),
+            early,
+        ] {
+            n.count(&mut st, &v);
+            assert!(!counted(&st, &peer.key) && !counted(&st, &n.key));
+        }
+        let v = st.lanes.vote(&header, Some(index));
+        n.vote(&mut st, v);
+        assert!(counted(&st, &n.key));
+
+        st.epoch.index += 1;
+        n.revote(&mut st);
+        assert!(counted(&st, &n.key) && counted(&st, &peer.key));
+        let [v] = &st.lane_votes[..] else {
+            panic!("{} lane votes", st.lane_votes.len());
+        };
+        let msg = v.lane_vote_v3.as_ref().and_then(|s| s.msg.as_ref());
+        assert_eq!(msg.and_then(|m| m.epoch_index), Some(index + 1));
     }
 
     #[tokio::test]
@@ -1969,7 +2102,7 @@ mod tests {
             n.lock()
                 .lane_votes
                 .iter()
-                .any(|v| v.msg.as_ref().and_then(lane_of) == Some(peer.key))
+                .any(|v| vote_header(v).and_then(lane_of) == Some(peer.key))
         };
         tokio::time::timeout(Duration::from_secs(10), async {
             while !voted(&n) {

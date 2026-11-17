@@ -194,6 +194,7 @@ macro_rules! signed {
 signed! {
     SignedBlock(Block);
     SignedBlockHeader(BlockHeader);
+    SignedLaneVote(LaneVote);
     SignedProposal(Proposal);
     SignedPrepareVote(PrepareVote);
     SignedCommitVote(CommitVote);
@@ -201,12 +202,35 @@ signed! {
     SignedAppVote(AppProposal);
 }
 
+/// A vote that a lane block is available, cast in epoch `epoch_index`.
+#[derive(Clone, PartialEq, Message)]
+pub struct LaneVote {
+    #[prost(uint64, optional, tag = "1")]
+    pub epoch_index: Option<u64>,
+    #[prost(message, optional, tag = "2")]
+    pub header: Option<BlockHeader>,
+}
+
+/// A LaneQC carries `vote` (a bare header) or, in the epoch-indexed format,
+/// `vote_v2`.
 #[derive(Clone, PartialEq, Message)]
 pub struct LaneQc {
     #[prost(message, optional, tag = "1")]
     pub vote: Option<BlockHeader>,
     #[prost(message, repeated, tag = "2")]
     pub sigs: Vec<Signature>,
+    #[prost(message, optional, tag = "3")]
+    pub vote_v2: Option<LaneVote>,
+}
+
+impl LaneQc {
+    /// The header the QC certifies, in either format.
+    pub fn header(&self) -> Option<&BlockHeader> {
+        match &self.vote_v2 {
+            Some(v) => v.header.as_ref(),
+            None => self.vote.as_ref(),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -310,6 +334,7 @@ pub enum MsgKind {
     AppVote = 7,
     PrepareVote = 8,
     CommitVote = 9,
+    LaneVoteV2 = 10,
 }
 
 /// The hash validators sign: that of `msg` wrapped in the `Msg` oneof.

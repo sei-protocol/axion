@@ -73,10 +73,11 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer h
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
                      --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS] \
-                     [--tick-ms MS] [--mempool-txs N] [--served-mib N]]\n\n\
+                     [--tick-ms MS] [--mempool-txs N] [--served-mib N] [--lane-vote-epoch]]\n\n\
                      --upgrades FILE replaces the built-in upgrade names with those in FILE, one per line or \
                      comma-separated. Seth applies each as an upgrade that changes nothing it executes, so list only \
-                     such upgrades.";
+                     such upgrades. --lane-vote-epoch casts and accepts lane votes that carry their epoch \
+                     index, which every committee member must agree on.";
 /// Roads of history kept without `--history`: sei-chain's default
 /// `LookbackWindow` in `sei-db/config/gc_config.go`, 12 hours at 100 blocks/s.
 const HISTORY: u64 = 12 * 60 * 60 * 100;
@@ -943,6 +944,7 @@ async fn run() -> std::result::Result<(), String> {
         (None, None, None, None, None);
     let mut view_timeout = Duration::from_millis(1500);
     let (mut tick, mut mempool) = (validator::TICK, validator::MEMPOOL);
+    let mut lane_vote_epoch = false;
     let mut served_mib = validator::SERVED_MIB;
     let mut node_key = None;
     while let Some(arg) = args.next() {
@@ -988,6 +990,7 @@ async fn run() -> std::result::Result<(), String> {
             }
             "--tick-ms" => tick = Duration::from_millis(positive(&value()?)?),
             "--mempool-txs" => mempool = positive(&value()?)?,
+            "--lane-vote-epoch" => lane_vote_epoch = true,
             "--served-mib" => served_mib = positive(&value()?)?,
             _ => return Err(USAGE.into()),
         }
@@ -1009,6 +1012,7 @@ async fn run() -> std::result::Result<(), String> {
                 view_timeout,
                 tick,
                 mempool,
+                lane_vote_epoch,
                 served_mib,
             })
         }
@@ -1845,6 +1849,7 @@ mod tests {
                 },
                 mempool: 100,
                 tick: Duration::from_millis(20),
+                lane_vote_epoch: false,
                 served_bytes: 1,
             })
             .unwrap(),

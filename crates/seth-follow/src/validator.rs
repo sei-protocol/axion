@@ -44,6 +44,8 @@ pub struct Options {
     pub view_timeout: Duration,
     pub tick: Duration,
     pub mempool: usize,
+    /// Cast and accept lane votes in the epoch-indexed format.
+    pub lane_vote_epoch: bool,
     pub served_mib: usize,
 }
 
@@ -81,6 +83,7 @@ pub async fn start(
         limits: limits(opts.gas),
         mempool: opts.mempool,
         tick: opts.tick,
+        lane_vote_epoch: opts.lane_vote_epoch,
         served_bytes: opts.served_mib.saturating_mul(1 << 20),
     })
     .map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -309,6 +312,7 @@ mod tests {
             mempool: 1,
             tick: Duration::from_millis(20),
             served_bytes: 1,
+            lane_vote_epoch: false,
         })
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

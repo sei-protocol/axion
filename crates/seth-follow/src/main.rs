@@ -1438,10 +1438,18 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                     if let Some(e) = failed.take() {
                         return Err(e);
                     }
-                    let road = roads
-                        .recv()
-                        .await
-                        .ok_or_else(|| invalid("road stream ended"))??;
+                    let road = match roads.try_recv() {
+                        Ok(road) => Some(road),
+                        Err(_) => {
+                            METRICS
+                                .idle_since
+                                .store(metrics::unix_now().unwrap_or(0), Relaxed);
+                            let road = roads.recv().await;
+                            METRICS.idle_since.store(0, Relaxed);
+                            road
+                        }
+                    };
+                    let road = road.ok_or_else(|| invalid("road stream ended"))??;
                     let road = keep_proving(rpc, road);
                     rpc.chain().plan(road)
                 }

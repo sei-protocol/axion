@@ -6,18 +6,25 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use seth_validator::node::Node;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 /// How far behind wall-clock time the last executed road may be for
 /// `/readyz` to answer that the follower is in sync.
 const READY_LAG: Duration = Duration::from_secs(60);
 
+/// How long the follower must have waited for a road its peer has not sent
+/// for `/readyz` to take it to be at the tip of a chain that has stopped.
+const IDLE_AT_TIP: Duration = Duration::from_secs(10);
+
 pub struct Metrics {
     pub next_road: AtomicU64,
     pub checked_road: AtomicU64,
     /// The timestamp, in Unix seconds, of the last road executed.
     pub head_time: AtomicU64,
+    /// When, in Unix seconds, the follower began waiting for a road its
+    /// peer has not sent, or 0 while it has one.
+    pub idle_since: AtomicU64,
     pub roads: AtomicU64,
     pub execute_nanos: AtomicU64,
     pub saves: AtomicU64,
@@ -37,6 +44,7 @@ impl Metrics {
             next_road: AtomicU64::new(0),
             checked_road: AtomicU64::new(0),
             head_time: AtomicU64::new(0),
+            idle_since: AtomicU64::new(0),
             roads: AtomicU64::new(0),
             execute_nanos: AtomicU64::new(0),
             saves: AtomicU64::new(0),
@@ -52,18 +60,19 @@ impl Metrics {
         counter.fetch_add(d.as_nanos().try_into().unwrap_or(u64::MAX), Relaxed);
     }
 
-    /// Whether the follower is in sync: a road executed within
-    /// [`READY_LAG`] of `now`, in Unix seconds, and AppQCs check its roads
-    /// within `keep` of the next one.
+    /// Whether the follower is in sync at `now`, in Unix seconds: it
+    /// executed a road within [`READY_LAG`], or has waited [`IDLE_AT_TIP`]
+    /// for one its peer has not sent, and AppQCs check its roads within
+    /// `keep` of the next one.
     fn ready(&self, now: u64, keep: u64) -> bool {
-        let head = self.head_time.load(Relaxed);
+        let (head, idle) = (self.head_time.load(Relaxed), self.idle_since.load(Relaxed));
         let (next, checked) = (
             self.next_road.load(Relaxed),
             self.checked_road.load(Relaxed),
         );
-        head != 0
-            && now.saturating_sub(head) <= READY_LAG.as_secs()
-            && next.saturating_sub(checked + 1) < keep
+        let fresh = now.saturating_sub(head) <= READY_LAG.as_secs();
+        let at_tip = idle != 0 && now.saturating_sub(idle) >= IDLE_AT_TIP.as_secs();
+        head != 0 && (fresh || at_tip) && next.saturating_sub(checked + 1) < keep
     }
 
     fn render(&self) -> String {
@@ -207,14 +216,13 @@ pub async fn serve(listener: TcpListener, keep: u64) {
         };
         tokio::spawn(async move {
             let mut request = [0; 1024];
-            let read = tokio::time::timeout(Duration::from_secs(5), conn.read(&mut request));
-            let n = match read.await {
-                Ok(Ok(n)) if n > 0 => n,
+            let read = read_request(&mut conn, &mut request);
+            let n = match tokio::time::timeout(Duration::from_secs(5), read).await {
+                Ok(n) if n > 0 => n,
                 _ => return,
             };
-            let now = SystemTime::now().duration_since(UNIX_EPOCH);
-            let now = now.map_or(u64::MAX, |d| d.as_secs());
-            let (status, body) = respond(&request[..n], || METRICS.ready(now, keep));
+            let ready = || unix_now().is_some_and(|now| METRICS.ready(now, keep));
+            let (status, body) = respond(&request[..n], ready);
             let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4\r\n\
                  Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -224,6 +232,25 @@ pub async fn serve(listener: TcpListener, keep: u64) {
             let _ = conn.shutdown().await;
         });
     }
+}
+
+/// The current time in Unix seconds, unless the clock is before 1970.
+pub fn unix_now() -> Option<u64> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.ok().map(|d| d.as_secs())
+}
+
+/// Reads `conn` into `buf` until the request line ends, `buf` is full or
+/// `conn` stops sending, and returns the bytes read.
+async fn read_request(conn: &mut (impl AsyncRead + Unpin), buf: &mut [u8]) -> usize {
+    let mut n = 0;
+    while n < buf.len() && !buf[..n].contains(&b'\n') {
+        match conn.read(&mut buf[n..]).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => n += read,
+        }
+    }
+    n
 }
 
 /// The status line and body answering `request`, which is in sync if
@@ -266,21 +293,45 @@ mod tests {
         assert_eq!(status("garbage", true), "405 Method Not Allowed");
     }
 
+    #[tokio::test]
+    async fn reads_a_request_line_sent_in_pieces() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        let sending = tokio::spawn(async move {
+            for piece in ["GE", "T /hea", "lthz HTTP/1.1\r\n"] {
+                client.write_all(piece.as_bytes()).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            client
+        });
+        let mut request = [0; 1024];
+        let n = read_request(&mut server, &mut request).await;
+        assert_eq!(respond(&request[..n], || false).0, "200 OK");
+        drop(sending.await.unwrap());
+        assert_eq!(read_request(&mut server, &mut request).await, 0);
+    }
+
     #[test]
     fn is_ready_only_near_the_tip_and_checked() {
-        let at = |head_time, next, checked| {
+        let at = |head_time, idle_since, next, checked| {
             let m = Metrics {
                 next_road: AtomicU64::new(next),
                 checked_road: AtomicU64::new(checked),
                 head_time: AtomicU64::new(head_time),
+                idle_since: AtomicU64::new(idle_since),
                 ..Metrics::new()
             };
             m.ready(1_000, 10)
         };
-        assert!(at(1_000, 101, 99));
-        assert!(at(940, 101, 91));
-        assert!(!at(0, 1, 0), "nothing executed yet");
-        assert!(!at(939, 101, 99), "the last road is too old");
-        assert!(!at(1_000, 101, 90), "AppQCs lag too far");
+        assert!(at(1_000, 0, 101, 99));
+        assert!(at(940, 0, 101, 91));
+        assert!(
+            at(500, 990, 101, 99),
+            "waiting at the tip of a stopped chain"
+        );
+        assert!(!at(0, 0, 1, 0), "nothing executed yet");
+        assert!(!at(0, 900, 1, 0), "nothing executed yet");
+        assert!(!at(939, 0, 101, 99), "the last road is too old");
+        assert!(!at(500, 991, 101, 99), "the last road is too old");
+        assert!(!at(1_000, 0, 101, 90), "AppQCs lag too far");
     }
 }

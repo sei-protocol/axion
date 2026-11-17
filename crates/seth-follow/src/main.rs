@@ -24,7 +24,7 @@ use seth_executor::{AccountInfo, ChainSpec, FlatState, Layer, Receipt, Rows};
 use seth_giga::apphash::Hash;
 use seth_giga::autobahn::{evm_chain_id, Alloc};
 use seth_giga::block::{
-    apply, decode, needed_upgrade, plan, seal, seal_and_plan, Block, Decoded, ExecuteError,
+    apply, decode_with, needed_upgrade, plan, seal, seal_and_plan, Block, Decoded, ExecuteError,
     Network, Plan, Seal, Tip,
 };
 use seth_giga::governance;
@@ -56,7 +56,7 @@ mod snapshot;
 mod storage;
 mod store;
 mod validator;
-use admission::{Accounts, Gate, Published};
+use admission::{Accounts, Gate, Published, Senders};
 use genesis::Genesis as GenesisFile;
 use history::Road;
 use metrics::{Metrics, METRICS};
@@ -181,6 +181,8 @@ struct Chain {
     routes: Arc<Routes>,
     /// The executed state as transaction admission reads it.
     published: Arc<Published>,
+    /// The senders of transactions this node admitted, for decoding roads.
+    senders: Arc<Senders>,
     /// Writes snapshots of the state, with `--snapshots`.
     snapshots: Option<snapshot::Producer>,
     /// Hashes a road while the next one executes.
@@ -623,6 +625,7 @@ async fn decode_roads<E: Epochs + Send + 'static>(
     mut follower: Follower<E>,
     network: Network,
     snapshot_every: Option<u64>,
+    senders: Arc<Senders>,
     roads: mpsc::Sender<Result<(Decoded, Option<Proving>)>>,
 ) {
     loop {
@@ -638,8 +641,10 @@ async fn decode_roads<E: Epochs + Send + 'static>(
         };
         let decoded = match block {
             Ok((block, proving)) => {
-                let network = network.clone();
-                let decoded = tokio::task::spawn_blocking(move || decode(&network, block));
+                let (network, senders) = (network.clone(), senders.clone());
+                let decoded = tokio::task::spawn_blocking(move || {
+                    decode_with(&network, block, &|hash| senders.take(hash))
+                });
                 decoded.await.map(|d| (d, proving)).map_err(invalid)
             }
             Err(e) => Err(e),
@@ -860,6 +865,7 @@ impl Chain {
             validator: self.validator.clone(),
             routes: self.routes.clone(),
             published: self.published.clone(),
+            senders: self.senders.clone(),
         }
     }
 
@@ -1075,6 +1081,7 @@ async fn run() -> std::result::Result<(), String> {
         validator: None,
         routes: Arc::new(routes),
         published: Published::new(),
+        senders: Arc::default(),
         snapshots: None,
         sealer: sealer()?,
     };
@@ -1391,14 +1398,15 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             .map_err(|_| Error::new(ErrorKind::TimedOut, "no FullCommitQC stream"))??;
         let follower = follower.with_others(others);
         let (roads_tx, mut roads) = mpsc::channel(DECODED_AHEAD);
-        let (network, every) = {
+        let (network, every, senders) = {
             let chain = rpc.chain();
             (
                 chain.network.clone(),
                 chain.snapshots.as_ref().map(|s| s.every()),
+                chain.senders.clone(),
             )
         };
-        let decoding = decode_roads(follower, network, every, roads_tx);
+        let decoding = decode_roads(follower, network, every, senders, roads_tx);
         let _decoding = Aborting(tokio::spawn(decoding));
         let (mut logged, mut logged_road) = (Instant::now(), next);
         // The road executed ahead on the state the last one left, and the
@@ -1518,6 +1526,7 @@ mod tests {
     use crate::history::tests::road;
     use crate::storage::{History, Retention, State};
     use crate::store::RedbStore;
+    use seth_giga::block::decode;
     use seth_state_layout::flat::{self, Write};
     use seth_state_layout::{balance_key, nonce_key, storage_key};
     use seth_validator::mempool::Refused;
@@ -1615,6 +1624,7 @@ mod tests {
             validator: None,
             routes: Arc::default(),
             published: Published::new(),
+            senders: Arc::default(),
             snapshots: None,
             sealer: sealer().unwrap(),
             saved: 0,
@@ -1875,6 +1885,8 @@ mod tests {
         assert_eq!(count("pending").await.unwrap(), json!("0x4"));
         release.0.send(()).unwrap();
         holder.join().unwrap();
+        let hash = alloy_primitives::keccak256(transfer(&key, 3)).0;
+        assert_eq!(rpc.chain().senders.take(&hash), Some(sender));
 
         // Once the pool has seen a road execute, a view from before it
         // admits nothing.

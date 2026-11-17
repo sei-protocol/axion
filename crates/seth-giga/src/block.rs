@@ -6,7 +6,7 @@ use rayon::ThreadPool;
 use seth_engine::{Engine, Env};
 use seth_engine::{Natives, NoNatives};
 use seth_executor::{
-    decode_block, plan_decoded, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
+    decode_block_with, plan_decoded, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
     FlatState, Pending, Planned, RowChange, SpecId, View,
 };
 use seth_gov::Governance;
@@ -156,7 +156,17 @@ impl Decoded {
 /// Decodes `block`'s transactions for [`plan`]. It needs no state, so it
 /// can run while earlier blocks execute.
 pub fn decode(network: &Network, block: Block) -> Decoded {
-    let txs = decode_block(&block.txs, &network.evm);
+    decode_with(network, block, &|_| None)
+}
+
+/// [`decode`], taking each sender `known` has for a transaction's hash
+/// instead of recovering it.
+pub fn decode_with(
+    network: &Network,
+    block: Block,
+    known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
+) -> Decoded {
+    let txs = decode_block_with(&block.txs, &network.evm, known);
     Decoded { block, txs }
 }
 

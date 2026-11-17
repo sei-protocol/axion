@@ -35,9 +35,10 @@ use crate::epochs::{Ahead, Registry};
 use seth_p2p::giga::{client_config, stream_app_qcs};
 use seth_p2p::handshake::handshake;
 use seth_p2p::mux::Mux;
+use seth_p2p::tcp;
 use seth_p2p::verify::{verify_app_qc, Committee, Member};
 use seth_rpc::{Admission as _, Head, Rpc};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
@@ -1292,7 +1293,7 @@ fn random() -> Result<[u8; 32]> {
 async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> {
     let timed_out = |_| Error::new(ErrorKind::TimedOut, "handshake timed out");
     let (conn, remote) = tokio::time::timeout(DIAL_TIMEOUT, async {
-        handshake(TcpStream::connect(&peer.address).await?, seed, None).await
+        handshake(tcp::dial(&peer.address).await?, seed, None).await
     })
     .await
     .map_err(timed_out)??;

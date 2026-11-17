@@ -1219,13 +1219,17 @@ impl Node {
     }
 
     /// Takes the AppQCs the member on `mux` serves, so a member that missed
-    /// the votes for a road still moves past it.
+    /// the votes for a road still moves past it. A stream the member ends at a
+    /// road it holds no AppQC for is opened again from the first road then
+    /// without one here.
     async fn take_app_qcs(&self, mux: &Mux) -> Result<()> {
-        let next = self.lock().app.next();
-        let s = giga::stream_app_qcs(mux, next).await?;
         loop {
-            let qc = s.recv_msg::<AppQc>().await?;
-            self.take_app_qc(qc);
+            let next = self.lock().app.next();
+            let s = giga::stream_app_qcs(mux, next).await?;
+            while let Ok(qc) = s.recv_msg::<AppQc>().await {
+                self.take_app_qc(qc);
+            }
+            tokio::time::sleep(ASK_RETRY).await;
         }
     }
 
@@ -1428,7 +1432,8 @@ impl serve::Data for Node {
     }
 
     async fn app_qc(&self, next: u64) -> Result<AppQc> {
-        self.served(|s| s.app_qc(next).cloned()).await
+        self.served(|s| s.app_qc(next).transpose().map(|q| q.cloned()))
+            .await?
     }
 
     fn block(&self, pos: &LaneBlockPos) -> Result<Option<Block>> {
@@ -2109,6 +2114,29 @@ mod tests {
         let others: Vec<_> = up.iter().map(|(n, _)| n.clone()).collect();
         let _tasks = join(&back, &others).await;
         reach(&back, up[0].0.index() + 3).await;
+    }
+
+    /// A member ends its AppQC stream at a road it holds no AppQC for, rather
+    /// than skip to a later road.
+    #[tokio::test]
+    async fn app_qcs_are_served_without_skipping_a_road() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let n = net.open(0);
+        let qc = |road| AppQc {
+            vote: Some(seth_p2p::autobahn::AppProposal {
+                road_index: Some(road),
+                ..Default::default()
+            }),
+            sigs: Vec::new(),
+        };
+        for road in [1, 2, 4] {
+            n.lock_served().push_app_qc(road, qc(road));
+        }
+        for (next, road) in [(0, 1), (2, 2), (4, 4)] {
+            assert_eq!(serve::Data::app_qc(&*n, next).await.unwrap(), qc(road));
+        }
+        assert!(serve::Data::app_qc(&*n, 3).await.is_err());
     }
 
     /// A member restarted with roads in its commits log beyond its served log

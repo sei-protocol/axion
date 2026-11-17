@@ -28,7 +28,8 @@ pub trait Data: Send + Sync + 'static {
     fn full_commit_qc(&self, next: u64) -> impl Future<Output = Result<FullCommitQc>> + Send;
 
     /// Waits for the AppQC of road `next`, or of the first road still held if
-    /// `next` was pruned.
+    /// `next` was pruned. Fails if a later road is held but not `next`, which
+    /// ends the stream there rather than skip the road.
     fn app_qc(&self, next: u64) -> impl Future<Output = Result<AppQc>> + Send;
 
     /// The lane block at `pos`, or `None` if it is not held.

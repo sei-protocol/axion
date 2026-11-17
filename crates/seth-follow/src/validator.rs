@@ -12,7 +12,7 @@ use seth_p2p::follow::Epochs;
 use seth_p2p::giga::{client_config, server_config};
 use seth_p2p::handshake::{handshake_as_validator, node_id, Peer as Remote, Validator};
 use seth_p2p::mux::Mux;
-use seth_p2p::{ed25519, serve};
+use seth_p2p::{ed25519, serve, tcp};
 use seth_validator::mempool::Limits;
 use seth_validator::node::{self, Config, Node};
 use tokio::net::{TcpListener, TcpStream};
@@ -162,7 +162,7 @@ impl Me {
     /// finalised roads to up to `MAX_OUTSIDERS` other nodes.
     async fn accept(self: Arc<Self>, listener: TcpListener) {
         loop {
-            let Ok((io, from)) = listener.accept().await else {
+            let Ok((io, from)) = tcp::accept(&listener).await else {
                 continue;
             };
             let me = self.clone();
@@ -195,7 +195,7 @@ impl Me {
     async fn dial(self: Arc<Self>, peer: Peer) {
         loop {
             let dialled = async {
-                let io = TcpStream::connect(&peer.address).await?;
+                let io = tcp::dial(&peer.address).await?;
                 let (conn, remote) = self.handshake(io).await?;
                 let key = self.member(&remote)?;
                 let mux = Mux::new(client_config());

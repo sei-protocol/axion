@@ -273,7 +273,8 @@ fn has_room(st: &State) -> bool {
         .map(|q| {
             let header = q.vote.as_ref().and_then(|v| v.header.as_ref());
             let ranges = st.epoch.committee.members().iter().map(|m| {
-                lane_range(header, (m.key, m.joined)).map_or(0, |(first, next, _)| next - first)
+                lane_range(header, (m.key, m.joined))
+                    .map_or(0, |(first, next, _)| next.saturating_sub(first))
             });
             ranges.sum::<u64>()
         })

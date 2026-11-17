@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use seth_validator::node::Node;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,6 +18,9 @@ pub struct Metrics {
     pub record_nanos: AtomicU64,
     pub commit_nanos: AtomicU64,
     pub peer_switches: AtomicU64,
+    /// Submitted transactions refused, and the time spent checking them.
+    pub refused: AtomicU64,
+    pub refuse_nanos: AtomicU64,
     /// The committee member, when the follower runs as one.
     pub validator: OnceLock<Arc<Node>>,
 }
@@ -32,6 +35,8 @@ pub static METRICS: Metrics = Metrics {
     record_nanos: AtomicU64::new(0),
     commit_nanos: AtomicU64::new(0),
     peer_switches: AtomicU64::new(0),
+    refused: AtomicU64::new(0),
+    refuse_nanos: AtomicU64::new(0),
     validator: OnceLock::new(),
 };
 
@@ -40,9 +45,15 @@ impl Metrics {
         counter.fetch_add(d.as_nanos().try_into().unwrap_or(u64::MAX), Relaxed);
     }
 
+    /// Counts a transaction submitted at `started` and refused.
+    pub fn refused(&self, started: Instant) {
+        self.refused.fetch_add(1, Relaxed);
+        Self::add_nanos(&self.refuse_nanos, started.elapsed());
+    }
+
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 9] = [
+        let rows: [(&str, &str, &str, f64); 11] = [
             (
                 "next_road",
                 "gauge",
@@ -97,6 +108,18 @@ impl Metrics {
                 "Times the follower left a validator for the next one.",
                 self.peer_switches.load(Relaxed) as f64,
             ),
+            (
+                "refused_total",
+                "counter",
+                "Submitted transactions refused.",
+                self.refused.load(Relaxed) as f64,
+            ),
+            (
+                "refuse_seconds_total",
+                "counter",
+                "Time spent checking submitted transactions that were refused.",
+                seconds(&self.refuse_nanos),
+            ),
         ];
         let mut out = String::new();
         for (name, kind, help, value) in rows {
@@ -115,8 +138,21 @@ impl Metrics {
 fn validator_rows(node: &Node) -> String {
     let s = node.stats();
     let n = |c: &AtomicU64| c.load(Relaxed) as f64;
-    let rows: [(&str, &str, &str, f64); 9] = [
+    let (waiting, admitted) = node.mempool_counts();
+    let rows: [(&str, &str, &str, f64); 11] = [
         ("road", "gauge", "The last road finalised.", n(&s.road)),
+        (
+            "mempool_txs",
+            "gauge",
+            "Transactions waiting in this member's mempool.",
+            waiting as f64,
+        ),
+        (
+            "admitted_total",
+            "counter",
+            "Transactions this member's mempool has taken.",
+            admitted as f64,
+        ),
         ("roads_total", "counter", "Roads finalised.", n(&s.roads)),
         (
             "proposals_total",

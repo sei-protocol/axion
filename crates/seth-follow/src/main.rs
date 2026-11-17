@@ -1911,6 +1911,7 @@ mod tests {
         let balance = call("eth_getBalance", rpc_params![from.clone(), "latest"]);
         let nines = U256::from_be_bytes([9; 32]);
         assert_eq!(balance.await.unwrap(), json!(format!("{nines:#x}")));
+        let refused = METRICS.refused.load(Relaxed);
         let sent = call("eth_sendRawTransaction", rpc_params![raw(3)]).await;
         assert!(sent.is_ok(), "{sent:?}");
         let again = call("eth_sendRawTransaction", rpc_params![raw(3)]).await;
@@ -1928,6 +1929,7 @@ mod tests {
             "{short}"
         );
         assert_eq!(count("pending").await.unwrap(), json!("0x4"));
+        assert!(METRICS.refused.load(Relaxed) >= refused + 3);
         release.0.send(()).unwrap();
         holder.join().unwrap();
         let hash = alloy_primitives::keccak256(transfer(&key, 3)).0;

@@ -22,7 +22,8 @@ use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
 use seth_p2p::mux::Mux;
 use seth_p2p::serve::{self, Votes};
 use seth_p2p::verify::{
-    lane_range, verify_commit_qc, verify_full_commit_qc, verify_lane_vote, Epoch,
+    block_header_hash, lane_range, verify_block, verify_commit_qc, verify_full_commit_qc,
+    verify_lane_qc, verify_lane_vote, Epoch,
 };
 use seth_p2p::{ed25519, serve::Validator};
 use seth_wal::{Log, Syncer};
@@ -42,6 +43,13 @@ const SEGMENT_SIZE: u64 = 64 << 20;
 const KEEP_QCS: usize = 256;
 /// Own app votes kept to serve peers that reconnect.
 const KEEP_APP_VOTES: usize = 64;
+/// The most finalised roads that wait for `served` behind one whose headers
+/// are unknown, before that one is given up.
+const MAX_UNSERVED: usize = 1024;
+/// How long a member waits for a peer to give it a road it could not serve.
+const ASK_PEER: Duration = Duration::from_secs(2);
+/// How long a member waits before asking a peer for that road again.
+const ASK_RETRY: Duration = Duration::from_secs(1);
 /// Refused consensus messages kept to retry in the next epoch.
 const KEEP_REFUSED: usize = 256;
 
@@ -66,9 +74,15 @@ pub struct Config {
     pub served_bytes: usize,
 }
 
-/// The votes for one lane's blocks: who voted per block number, and the weight
-/// and signatures behind each header hash.
-type LaneVotes = BTreeMap<u64, (HashSet<[u8; 32]>, HashMap<Hash, (u64, Vec<Signature>)>)>;
+/// The votes for one lane's blocks: who voted per block number, and the weight,
+/// signatures and header behind each header hash.
+type LaneVotes = BTreeMap<
+    u64,
+    (
+        HashSet<[u8; 32]>,
+        HashMap<Hash, (u64, Vec<Signature>, BlockHeader)>,
+    ),
+>;
 
 #[derive(Default)]
 struct Tally {
@@ -99,7 +113,9 @@ impl Tally {
         if !signers.insert(signer) {
             return;
         }
-        let (w, sigs) = by_hash.entry(hash).or_default();
+        let (w, sigs, _) = by_hash
+            .entry(hash)
+            .or_insert_with(|| (0, Vec::new(), header.clone()));
         *w += weight;
         sigs.push(sig.clone());
         if *w >= need {
@@ -121,6 +137,31 @@ impl Tally {
             }
         }
         out
+    }
+
+    /// Records `header`, with hash `hash`, from a verified LaneQC a proposal
+    /// carries.
+    fn hear(&mut self, lane: [u8; 32], header: &BlockHeader, hash: Hash) {
+        let n = header.block_number.unwrap_or_default();
+        let (first, votes) = self.lanes.entry(lane).or_default();
+        if n < *first || n >= *first + 2 * BLOCKS_PER_LANE {
+            return;
+        }
+        let (_, by_hash) = votes.entry(n).or_default();
+        by_hash
+            .entry(hash)
+            .or_insert_with(|| (0, Vec::new(), header.clone()));
+    }
+
+    /// The header of block `n` on `lane` with hash `hash`, if a vote or a
+    /// LaneQC gave it.
+    fn header(&self, lane: &[u8; 32], n: u64, hash: &Hash) -> Option<&BlockHeader> {
+        let (_, votes) = self.lanes.get(lane)?;
+        if let Some((.., h)) = votes.get(&n).and_then(|(_, by_hash)| by_hash.get(hash)) {
+            return Some(h);
+        }
+        let qc = self.qcs.get(lane)?.get(&n)?.vote.as_ref()?;
+        (block_header_hash(qc).ok()? == *hash).then_some(qc)
     }
 
     fn prune(&mut self, lane: [u8; 32], first: u64) {
@@ -146,6 +187,8 @@ struct State {
     mempool: Mempool,
     tally: Tally,
     app: AppVotes,
+    /// Finalised roads not yet handed to `served`, oldest first.
+    unserved: VecDeque<Unserved>,
     /// This member's votes for the lane blocks it holds.
     lane_votes: Vec<SignedBlockHeader>,
     app_votes: VecDeque<SignedAppVote>,
@@ -233,27 +276,59 @@ fn restored_parent(
     Ok(None)
 }
 
-/// Road `qc`'s FullCommitQC and the lane blocks of it `st` holds, if a held
-/// block or a LaneQC gives every block header in it.
-fn served_road(st: &State, qc: &CommitQc) -> Option<(FullCommitQc, Vec<Option<Block>>)> {
+/// A finalised road on its way to `served`: the lane blocks of it held here,
+/// by header position, and its FullCommitQC once every header in it is known.
+struct Unserved {
+    index: u64,
+    full: Option<FullCommitQc>,
+    blocks: Vec<Option<Block>>,
+}
+
+/// Road `qc` with the headers and lane blocks of it that `st` holds. A header
+/// comes from a held block, a lane vote or a LaneQC, each walked back from the
+/// hash its lane range ends on.
+fn served_road(st: &State, index: u64, qc: &CommitQc) -> Unserved {
     let header = qc.vote.as_ref().and_then(|v| v.header.as_ref());
-    let (mut headers, mut blocks) = (Vec::new(), Vec::new());
+    let (mut headers, mut blocks, mut known) = (Vec::new(), Vec::new(), true);
     for m in st.epoch.committee.members() {
-        let (first, next, _) = lane_range(header, (m.key, m.joined)).ok()?;
-        let qcs = st.tally.qcs.get(&m.key);
-        for n in first..next {
-            let block = st.lanes.block(&m.key, n).and_then(|b| b.msg.clone());
-            let held = block.as_ref().and_then(|b| b.header.clone());
-            headers.push(held.or_else(|| qcs?.get(&n)?.vote.clone())?);
-            blocks.push(block);
+        let Ok((first, next, last)) = lane_range(header, (m.key, m.joined)) else {
+            known = false;
+            continue;
+        };
+        let mut lane = Vec::new();
+        let mut want = Some(last);
+        for n in (first..next).rev() {
+            let hashed = |h: &BlockHeader| block_header_hash(h).ok() == want;
+            let block = st
+                .lanes
+                .block(&m.key, n)
+                .and_then(|b| b.msg.clone())
+                .filter(|b| b.header.as_ref().is_some_and(hashed));
+            let found = block
+                .as_ref()
+                .and_then(|b| b.header.clone())
+                .or_else(|| want.and_then(|w| st.tally.header(&m.key, n, &w).cloned()));
+            want = found
+                .as_ref()
+                .and_then(|h| h.parent_hash.as_deref()?.try_into().ok());
+            lane.push((found, block));
+        }
+        for (h, b) in lane.into_iter().rev() {
+            known &= h.is_some();
+            headers.push(h.unwrap_or_default());
+            blocks.push(b);
         }
     }
     let full = FullCommitQc {
         qc: Some(qc.clone()),
         headers,
     };
-    verify_full_commit_qc(&full, &st.epoch).ok()?;
-    Some((full, blocks))
+    let full = (known && verify_full_commit_qc(&full, &st.epoch).is_ok()).then_some(full);
+    Unserved {
+        index,
+        full,
+        blocks,
+    }
 }
 
 fn road_of(qc: &CommitQc) -> Option<u64> {
@@ -390,6 +465,7 @@ impl Node {
             mempool: Mempool::new(cfg.limits, cfg.mempool),
             tally,
             app,
+            unserved: VecDeque::new(),
             lane_votes: Vec::new(),
             app_votes: VecDeque::new(),
             last: Default::default(),
@@ -445,6 +521,38 @@ impl Node {
                 return Ok(t);
             }
             changed.changed().await.map_err(other)?;
+        }
+    }
+
+    /// Hands `served` the finalised roads whose headers are all known, in
+    /// order. A road with an unknown header holds back the ones after it,
+    /// until more than [`MAX_UNSERVED`] wait and it is given up.
+    fn serve_known(&self, st: &mut State) {
+        let mut added = false;
+        while let Some(u) = st.unserved.front() {
+            if u.full.is_none() {
+                if st.unserved.len() <= MAX_UNSERVED {
+                    break;
+                }
+                eprintln!(
+                    "warning: road {} is not served: a block header in it is unknown",
+                    u.index
+                );
+                st.unserved.pop_front();
+                continue;
+            }
+            let u = st.unserved.pop_front().expect("a road is waiting");
+            let full = u.full.expect("its headers are known");
+            if let Err(e) = self.lock_served().push_road(u.index, full, u.blocks) {
+                eprintln!(
+                    "warning: road {} is not written to the served log: {e}",
+                    u.index
+                );
+            }
+            added = true;
+        }
+        if added {
+            self.served_changed.send_modify(|n| *n += 1);
         }
     }
 
@@ -568,23 +676,26 @@ impl Node {
     /// Records a finalised road and drops the lane blocks and votes it passed.
     fn committed(&self, st: &mut State, qc: CommitQc) -> Result<()> {
         let index = road_of(&qc).ok_or_else(|| other("CommitQC without a road"))?;
+        // Roads the committee finalised while this member caught up.
+        let missed = st.commits.next().filter(|n| *n < index).unwrap_or(index);
         if st.commits.next().is_some_and(|n| n != index) {
             st.commits.clear()?;
         }
         st.commits.append(index, &qc.encode_to_vec())?;
         st.commits.sync()?;
         st.commits.prune(index.saturating_sub(KEEP_QCS as u64))?;
-        match served_road(st, &qc) {
-            Some((full, blocks)) => {
-                if let Err(e) = self.lock_served().push_road(index, full, blocks) {
-                    eprintln!("warning: road {index} is not written to the served log: {e}");
-                }
-                self.served_changed.send_modify(|n| *n += 1);
-            }
-            None => {
-                eprintln!("warning: road {index} is not served: a block header in it is unknown")
-            }
+        let missed = missed.max(index.saturating_sub(MAX_UNSERVED as u64));
+        st.unserved.extend((missed..index).map(|index| Unserved {
+            index,
+            full: None,
+            blocks: Vec::new(),
+        }));
+        let road = served_road(st, index, &qc);
+        if road.full.is_none() {
+            eprintln!("warning: road {index} waits for a block header from another member");
         }
+        st.unserved.push_back(road);
+        self.serve_known(st);
         let header = qc.vote.as_ref().and_then(|v| v.header.as_ref());
         for m in st.epoch.committee.members() {
             let (_, next, last) = lane_range(header, (m.key, m.joined)).map_err(other)?;
@@ -831,8 +942,93 @@ impl Node {
             self.take_lane_votes(&mux),
             self.take_app_votes(&mux),
             self.take_commit_qcs(&mux),
+            self.fill_from(&mux),
         )?;
         Ok(())
+    }
+
+    /// Fills in, from the member on `mux`, the first finalised road with an
+    /// unknown header: its FullCommitQC, and the lane blocks of it missing
+    /// here that the member holds. A peer that cannot is asked again later.
+    async fn fill_from(&self, mux: &Mux) -> Result<()> {
+        loop {
+            let (index, held) = self.unknown_road().await?;
+            let asked = tokio::time::timeout(ASK_PEER, self.ask(mux, index, &held)).await;
+            let Ok(Ok((full, got))) = asked else {
+                tokio::time::sleep(ASK_RETRY).await;
+                continue;
+            };
+            let mut st = self.lock();
+            if let Some(u) = st
+                .unserved
+                .front_mut()
+                .filter(|u| u.index == index && u.full.is_none())
+            {
+                u.blocks.resize(full.headers.len(), None);
+                for (offset, b) in got {
+                    u.blocks[offset] = Some(b);
+                }
+                u.full = Some(full);
+            }
+            self.serve_known(&mut st);
+        }
+    }
+
+    /// Waits for a finalised road with an unknown header to reach the front
+    /// of `unserved`, returning it and which of its blocks are held.
+    async fn unknown_road(&self) -> Result<(u64, Vec<bool>)> {
+        loop {
+            let mut changed = self.changed.subscribe();
+            let found = {
+                let st = self.lock();
+                let u = st.unserved.front().filter(|u| u.full.is_none());
+                u.map(|u| (u.index, u.blocks.iter().map(Option::is_some).collect()))
+            };
+            if let Some(found) = found {
+                return Ok(found);
+            }
+            changed.changed().await.map_err(other)?;
+        }
+    }
+
+    /// Asks the member on `mux` for road `index`'s FullCommitQC and for the
+    /// lane blocks of it not `held` here.
+    async fn ask(
+        &self,
+        mux: &Mux,
+        index: u64,
+        held: &[bool],
+    ) -> Result<(FullCommitQc, Vec<(usize, Block)>)> {
+        let full = giga::stream_full_commit_qcs(mux, index)
+            .await?
+            .recv_msg::<FullCommitQc>()
+            .await?;
+        let epoch = self
+            .epochs
+            .epoch(index)
+            .ok_or_else(|| other(format!("no committee for road {index}")))?;
+        let road = verify_full_commit_qc(&full, &epoch).map_err(other)?;
+        if road.index() != index {
+            return Err(other(format!(
+                "asked for road {index}, got {}",
+                road.index()
+            )));
+        }
+        let mut got = Vec::new();
+        for (offset, h) in full.headers.iter().enumerate() {
+            let Ok(want) = block_header_hash(h) else {
+                continue;
+            };
+            if held.get(offset).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(b) = giga::get_block(mux, index, offset as u64).await? {
+                if verify_block(&b, &want).is_ok() {
+                    got.push((offset, b));
+                }
+            }
+        }
+        Ok((full, got))
     }
 
     async fn take_lane_votes(&self, mux: &Mux) -> Result<()> {
@@ -1008,6 +1204,17 @@ impl Validator for Node {
 
     async fn push(&self, _from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
         let mut st = self.lock();
+        if let Some(Msg::Proposal(p)) = &msg.t {
+            for q in &p.lane_qcs {
+                let c = &st.epoch.committee;
+                let (Some(h), Ok(hash)) = (q.vote.as_ref(), verify_lane_qc(q, c)) else {
+                    continue;
+                };
+                if let Some(lane) = lane_of(h) {
+                    st.tally.hear(lane, h, hash);
+                }
+            }
+        }
         // A message for a past view, or a bad one, changes nothing.
         match take(&mut st.consensus, msg.clone()) {
             Some(Ok(step)) => self.handle(&mut st, step)?,
@@ -1382,6 +1589,36 @@ mod tests {
         let others: Vec<_> = up.iter().map(|(n, _)| n.clone()).collect();
         let _tasks = join(&late, &others).await;
         reach(&late, busy.index() + 3).await;
+    }
+
+    /// A member that missed the lane blocks of earlier roads still serves
+    /// every road, in order, as the others finalised it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_late_member_serves_every_road() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let up = start(&net, 0..3).await;
+        let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+        reach(&up[0].0, 10).await;
+        let late = net.open(3);
+        let others: Vec<_> = up.iter().map(|(n, _)| n.clone()).collect();
+        let _tasks = join(&late, &others).await;
+        let (mux, _outsider) = outsider(late.clone()).await;
+        let mut lacking = Vec::new();
+        let mut _tasks = Vec::new();
+        for n in &others {
+            let (other, tasks) = outsider(n.clone()).await;
+            lacking.push(other);
+            _tasks.extend(tasks);
+        }
+        let epochs = (*net.epochs).clone();
+        let follower = seth_p2p::follow::Follower::new(mux, epochs, 0).await;
+        let mut follower = follower.unwrap().with_others(lacking);
+        for road in 0..10 {
+            let next = tokio::time::timeout(Duration::from_secs(60), follower.next());
+            let b = next.await.expect("road is served").unwrap();
+            assert_eq!(b.road.index(), road);
+        }
     }
 
     /// A member that stops mid-run and reopens from its records rejoins.

@@ -33,8 +33,7 @@ pub struct Served {
     max_bytes: usize,
     /// The encoded size of the roads held.
     bytes: usize,
-    /// By road index, ascending; a road whose headers were not all known is
-    /// missing.
+    /// By road index, ascending and without a gap.
     roads: VecDeque<(u64, FullCommitQc, Vec<Option<Block>>, usize)>,
     app_qcs: BTreeMap<u64, AppQc>,
 }
@@ -107,7 +106,12 @@ impl Served {
             .prune(self.roads.front().map_or(index, |(r, ..)| *r))
     }
 
+    /// Holds road `index`, dropping the roads held unless it follows them.
     fn hold(&mut self, index: u64, qc: FullCommitQc, blocks: Vec<Option<Block>>) {
+        if self.roads.back().is_some_and(|(r, ..)| *r + 1 != index) {
+            self.roads.clear();
+            self.bytes = 0;
+        }
         let size = qc.encoded_len()
             + blocks
                 .iter()
@@ -130,9 +134,11 @@ impl Served {
         }
     }
 
-    /// The FullCommitQC of road `next`, or of the first later road held.
+    /// The FullCommitQC of road `next`, or of the first road held if `next`
+    /// is before it.
     pub fn full_commit_qc(&self, next: u64) -> Option<&FullCommitQc> {
-        let i = self.roads.partition_point(|(r, ..)| *r < next);
+        let first = self.roads.front()?.0;
+        let i = usize::try_from(next.saturating_sub(first)).ok()?;
         self.roads.get(i).map(|(_, qc, ..)| qc)
     }
 
@@ -152,7 +158,7 @@ impl Served {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use seth_p2p::autobahn::{AppProposal, BlockHeader};
+    use seth_p2p::autobahn::{AppProposal, BlockHeader, CommitQc, CommitVote, RoadBlockHeader};
 
     fn block(n: u64) -> Block {
         Block {
@@ -174,41 +180,69 @@ mod tests {
         }
     }
 
+    fn qc(road: u64) -> FullCommitQc {
+        let header = RoadBlockHeader {
+            index: Some(road),
+            ..Default::default()
+        };
+        let vote = CommitVote {
+            header: Some(header),
+            ..Default::default()
+        };
+        FullCommitQc {
+            qc: Some(CommitQc {
+                vote: Some(vote),
+                sigs: Vec::new(),
+            }),
+            headers: Vec::new(),
+        }
+    }
+
     #[test]
-    fn serves_the_latest_roads_and_skips_to_the_next_held() {
+    fn serves_every_road_from_the_first_held_on() {
         let dir = tempfile::tempdir().unwrap();
-        let size = block(0).encoded_len();
-        let mut s = Served::open(dir.path(), 2 * size).unwrap();
-        for (road, blocks) in [(1, vec![Some(block(0))]), (3, vec![None, Some(block(1))])] {
-            s.push_road(road, FullCommitQc::default(), blocks).unwrap();
+        let mut s = Served::open(dir.path(), usize::MAX).unwrap();
+        for (road, blocks) in [(1, vec![Some(block(0))]), (2, vec![None, Some(block(1))])] {
+            s.push_road(road, qc(road), blocks).unwrap();
             s.push_app_qc(road, app_qc(road));
         }
-        assert!(s.full_commit_qc(2).is_some());
+        assert_eq!(s.full_commit_qc(0), Some(&qc(1)));
+        assert_eq!(s.full_commit_qc(2), Some(&qc(2)));
+        assert_eq!(s.full_commit_qc(3), None);
         assert_eq!(s.block(1, 0), Some(&block(0)));
         assert_eq!(s.block(2, 0), None);
-        assert_eq!(s.block(3, 0), None);
-        assert_eq!(s.block(3, 1), Some(&block(1)));
-        assert_eq!(s.app_qc(2), Some(&app_qc(3)));
+        assert_eq!(s.block(2, 1), Some(&block(1)));
+        assert_eq!(s.app_qc(2), Some(&app_qc(2)));
 
-        s.push_road(4, FullCommitQc::default(), vec![Some(block(2))])
-            .unwrap();
+        // Road 3 is missing, so the roads held start again at road 4.
+        s.push_road(4, qc(4), vec![Some(block(2))]).unwrap();
+        assert_eq!(s.full_commit_qc(2), Some(&qc(4)));
         assert_eq!(s.block(1, 0), None);
-        assert_eq!(s.block(3, 1), Some(&block(1)));
-        assert!(s.full_commit_qc(5).is_none());
 
         drop(s);
-        let s = Served::open(dir.path(), 2 * size).unwrap();
-        assert_eq!(s.block(1, 0), None);
-        assert_eq!(s.block(3, 0), None);
-        assert_eq!(s.block(3, 1), Some(&block(1)));
+        let s = Served::open(dir.path(), usize::MAX).unwrap();
+        assert_eq!(s.full_commit_qc(0), Some(&qc(4)));
+        assert_eq!(s.full_commit_qc(5), None);
         assert_eq!(s.block(4, 0), Some(&block(2)));
-        assert!(s.full_commit_qc(2).is_some());
 
         drop(s);
         let (mut log, _) = Log::open(dir.path(), SEGMENT_SIZE).unwrap();
         log.append(5, &[0xff]).unwrap();
         drop(log);
-        let s = Served::open(dir.path(), 2 * size).unwrap();
+        let s = Served::open(dir.path(), usize::MAX).unwrap();
         assert!(s.full_commit_qc(0).is_none());
+    }
+
+    #[test]
+    fn keeps_the_latest_roads_within_its_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Served::open(dir.path(), 1).unwrap();
+        for road in 1..=2 {
+            s.push_road(road, qc(road), vec![Some(block(road))])
+                .unwrap();
+        }
+        assert_eq!(s.full_commit_qc(1), Some(&qc(2)));
+        assert_eq!(s.block(1, 0), None);
+        assert_eq!(s.block(2, 0), Some(&block(2)));
     }
 }

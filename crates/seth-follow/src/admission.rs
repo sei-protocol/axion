@@ -344,6 +344,9 @@ impl seth_rpc::Admission for Gate {
 impl Gate {
     /// Puts `tx`, which is `raw` checked for this node's lane, in `node`'s pool.
     fn pool(&self, node: &Node, raw: Vec<u8>, tx: DecodedTx) -> Result<[u8; 32], String> {
+        if !tx.is_protected() {
+            return Err("unprotected Ethereum transaction".into());
+        }
         let gas = tx.gas_limit();
         let cost = cost(&tx)?;
         // A view read before a road that the pool has since seen execute is

@@ -189,6 +189,8 @@ struct State {
     blocks: Blocks,
     tally: Tally,
     app: AppVotes,
+    /// The last road finalised when the member opened.
+    opened: u64,
     /// Finalised roads not yet handed to `served`, oldest first.
     unserved: VecDeque<Unserved>,
     /// The encoded size of the lane blocks `unserved` holds.
@@ -360,21 +362,22 @@ fn served_road(st: &State, index: u64, qc: &CommitQc) -> Unserved {
 }
 
 /// Whether `st` has room for another finalised road: fewer than
-/// [`MAX_ROAD_BLOCKS`] roads without an AppQC and at most [`MAX_LANE_BLOCKS`]
-/// lane blocks in them, or fewer than two such roads. The count starts again
-/// when a member opens and when it enters an epoch, as neither keeps the votes
-/// for the roads before.
+/// [`MAX_ROAD_BLOCKS`] roads from the first without an AppQC and at most
+/// [`MAX_LANE_BLOCKS`] lane blocks in them, or fewer than two such roads. The
+/// count starts no earlier than the road a member opens at, as it holds no
+/// votes for the roads before.
 fn has_room(st: &State) -> bool {
     room(st, st.consensus.index())
 }
 
 /// Whether `st` has room for road `index`, as in [`has_room`].
 fn room(st: &State, index: u64) -> bool {
-    let unchecked = index.saturating_sub(st.app.next());
+    let from = st.app.next().max(st.opened);
+    let unchecked = index.saturating_sub(from);
     let lane_blocks: u64 = st
         .qcs
         .iter()
-        .filter(|q| road_of(q).is_some_and(|r| r >= st.app.next()))
+        .filter(|q| road_of(q).is_some_and(|r| r >= from))
         .map(|q| {
             let header = q.vote.as_ref().and_then(|v| v.header.as_ref());
             let ranges = st.epoch.committee.members().iter().map(|m| {
@@ -520,11 +523,8 @@ impl Node {
             inner,
         )
         .map_err(other)?;
-        let app = AppVotes::new(
-            epoch.clone(),
-            consensus.index().saturating_sub(1),
-            consensus.index(),
-        );
+        let app = AppVotes::new(epoch.clone(), epoch.first_road, consensus.index());
+        let opened = consensus.index().saturating_sub(1);
         let committee = RwLock::new(Arc::new(epoch.committee.clone()));
         let state = State {
             epoch,
@@ -535,6 +535,7 @@ impl Node {
             lanes,
             blocks,
             tally,
+            opened,
             app,
             unserved: VecDeque::new(),
             unserved_bytes: 0,
@@ -574,16 +575,23 @@ impl Node {
             let step = st.consensus.resume().map_err(other)?;
             node.handle(&mut st, step)?;
         }
+        node.keep_app_qcs(&node.lock(), None);
         Ok(node)
     }
 
-    /// Keeps a new AppQC, if any, to serve.
-    fn keep_app_qc(&self, qc: Option<AppQc>) {
-        let Some(qc) = qc else {
-            return;
-        };
-        if let Some(road) = qc.vote.as_ref().and_then(|v| v.road_index) {
-            self.lock_served().push_app_qc(road, qc);
+    /// Keeps new AppQCs to serve, and serves past the roads `st` has moved
+    /// past without one.
+    fn keep_app_qcs(&self, st: &State, qcs: impl IntoIterator<Item = AppQc>) {
+        let mut served = self.lock_served();
+        let mut changed = served.skip_app_qcs(st.app.next());
+        for qc in qcs {
+            if let Some(road) = qc.vote.as_ref().and_then(|v| v.road_index) {
+                served.push_app_qc(road, qc);
+                changed = true;
+            }
+        }
+        drop(served);
+        if changed {
             self.served_changed.send_modify(|n| *n += 1);
         }
     }
@@ -708,7 +716,7 @@ impl Node {
         let v = app::vote(&self.seed, epoch.index, road, app_hash);
         let mut st = self.lock();
         let qc = st.app.push(&v).ok().flatten();
-        self.keep_app_qc(qc);
+        self.keep_app_qcs(&st, qc);
         let checked = st.app.next();
         while st.app_votes.front().is_some_and(|v| vote_road(v) < checked) {
             st.app_votes.pop_front();
@@ -816,8 +824,8 @@ impl Node {
         st.qcs.push_back(qc);
         Stats::bump(&self.stats.roads);
         self.stats.road.store(index, Relaxed);
-        let app_qc = st.app.finalise(index + 1);
-        self.keep_app_qc(app_qc);
+        let qcs = st.app.finalise(index + 1);
+        self.keep_app_qcs(st, qcs);
         if index + 1 == st.epoch.next_road {
             let road = index + 1;
             let next = self
@@ -846,10 +854,12 @@ impl Node {
             None,
         )
         .map_err(other)?;
-        let app = AppVotes::new(epoch.clone(), st.app.next(), st.consensus.index());
-        for v in std::mem::replace(&mut st.app, app).into_ahead() {
+        let ahead = st.app.enter(epoch.clone());
+        let qcs = st.app.finalise(st.consensus.index());
+        self.keep_app_qcs(st, qcs);
+        for v in ahead {
             let qc = st.app.push(&v).ok().flatten();
-            self.keep_app_qc(qc);
+            self.keep_app_qcs(st, qc);
         }
         *self
             .committee
@@ -1213,7 +1223,7 @@ impl Node {
             if let Some(v) = s.recv_msg::<AppVote>().await?.app_vote {
                 let mut st = self.lock();
                 let qc = st.app.push(&v).ok().flatten();
-                self.keep_app_qc(qc);
+                self.keep_app_qcs(&st, qc);
             }
         }
     }
@@ -1229,19 +1239,21 @@ impl Node {
         }
     }
 
-    /// Drops the app votes up to a peer's AppQC for a road of the current
-    /// epoch, once verified, and keeps the AppQC to serve.
+    /// Drops the app votes for a peer's AppQC's road, once verified against
+    /// its epoch, and keeps the AppQC to serve.
     fn take_app_qc(&self, qc: AppQc) {
         let Some(road) = qc.vote.as_ref().and_then(|v| v.road_index) else {
             return;
         };
+        let Some(epoch) = self.epochs.epoch(road) else {
+            return;
+        };
         let mut st = self.lock();
-        if road < st.app.next() || verify_app_qc(&qc, &st.epoch).is_err() {
+        if road < st.app.next() || verify_app_qc(&qc, &epoch).is_err() {
             return;
         }
-        st.app.prune(road + 1);
-        drop(st);
-        self.keep_app_qc(Some(qc));
+        st.app.settle(road);
+        self.keep_app_qcs(&st, Some(qc));
     }
 
     async fn take_commit_qcs(&self, mux: &Mux) -> Result<()> {
@@ -1635,6 +1647,21 @@ mod tests {
         })
     }
 
+    /// Stops the last member of `up` and waits until nothing holds it.
+    async fn stop_last(up: &mut Vec<(Arc<Node>, Vec<JoinHandle<()>>)>) {
+        let (gone, tasks) = up.pop().unwrap();
+        for t in tasks {
+            t.abort();
+            let _ = t.await;
+        }
+        // Wake what it still serves, so those tasks see their connections closed.
+        while Arc::strong_count(&gone) > 1 {
+            gone.changed.send_modify(|n| *n += 1);
+            gone.served_changed.send_modify(|n| *n += 1);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Opens and runs members `ids`, each linked with the ones before it.
     async fn start(
         net: &Net,
@@ -1706,7 +1733,9 @@ mod tests {
         let held = up.iter().map(|(n, _)| n.index()).max().unwrap();
         assert!(held <= MAX_ROAD_BLOCKS + 1, "finalised up to road {held}");
         for (n, _) in &up[..3] {
-            n.app_vote(50, [5; 32]);
+            for road in 0..=50 {
+                n.app_vote(road, [5; 32]);
+            }
         }
         reach(&up[0].0, MAX_ROAD_BLOCKS + 20).await;
     }
@@ -1764,7 +1793,8 @@ mod tests {
                     .unwrap()
             })
             .unwrap();
-        peer.keep_app_qc(Some(qc));
+        peer.keep_app_qcs(&peer.lock(), Some(qc));
+        n.lock().app.prune(road);
         let _tasks = link(n.clone(), peer).await;
         let moved = async {
             while n.lock().app.next() <= road {
@@ -1774,6 +1804,58 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), moved)
             .await
             .expect("the member moves past the road");
+    }
+
+    /// A peer's AppQC for a road leaves the votes for the roads before it, so
+    /// they still get AppQCs of their own.
+    #[tokio::test]
+    async fn a_peer_s_app_qc_keeps_the_votes_for_earlier_roads() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let n = net.open(0);
+        let road = 50;
+        let epoch = n.epochs.epoch(road).unwrap();
+        let vote = |s: &[u8; 32], road: u64| app::vote(s, epoch.index, road, [5; 32]);
+        let mut votes = AppVotes::new(epoch.clone(), road, u64::MAX);
+        let qc = net.seeds[..3]
+            .iter()
+            .find_map(|s| votes.push(&vote(s, road)).unwrap())
+            .unwrap();
+        for s in &net.seeds[..2] {
+            assert_eq!(n.lock().app.push(&vote(s, road - 1)).unwrap(), None);
+        }
+        n.take_app_qc(qc);
+        assert_eq!(n.lock().app.signers(road - 1), 2);
+        let served = n.lock_served();
+        assert_eq!(served.app_qc(road - 1), None);
+        assert!(served.app_qc(road).is_some());
+    }
+
+    #[tokio::test]
+    async fn an_epoch_s_last_roads_get_app_qcs_after_the_next_begins() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::with_epochs(100);
+        let n = net.open(0);
+        let vote = |s: &[u8; 32], road: u64| app::vote(s, road / 100, road, [5; 32]);
+        let mut st = n.lock();
+        st.app.finalise(100);
+        for s in &net.seeds[..2] {
+            for road in [98, 99] {
+                assert_eq!(st.app.push(&vote(s, road)).unwrap(), None);
+            }
+        }
+        n.enter(&mut st, n.epochs.epoch(100).unwrap(), None)
+            .unwrap();
+        for road in [98, 99] {
+            let qc = st.app.push(&vote(&net.seeds[2], road)).unwrap().unwrap();
+            assert_eq!(qc.vote.unwrap().road_index, Some(road));
+        }
+        st.app.finalise(101);
+        for s in &net.seeds[..2] {
+            assert_eq!(st.app.push(&vote(s, 100)).unwrap(), None);
+        }
+        let qc = st.app.push(&vote(&net.seeds[2], 100)).unwrap().unwrap();
+        assert_eq!(qc.vote.unwrap().road_index, Some(100));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1799,8 +1881,10 @@ mod tests {
             "the votes are held before road {road} is finalised"
         );
         reach(n, road).await;
-        let st = n.lock();
-        assert_eq!((st.app.next(), st.app.signers(road)), (road + 1, 0));
+        assert_eq!(n.lock().app.signers(road), 0);
+        let served = n.lock_served();
+        let qc = served.app_qc(road).unwrap();
+        assert_eq!(qc.vote.as_ref().unwrap().road_index, Some(road));
     }
 
     #[tokio::test]
@@ -1833,9 +1917,11 @@ mod tests {
         assert!(blocks > 0);
 
         for (n, _) in &up {
-            n.app_vote(3, [5; 32]);
+            for road in 0..=3 {
+                n.app_vote(road, [5; 32]);
+            }
         }
-        let qc = serve::Data::app_qc(&*up[0].0, 0);
+        let qc = serve::Data::app_qc(&*up[0].0, 3);
         let qc = tokio::time::timeout(Duration::from_secs(60), qc).await;
         let vote = qc.expect("AppQC is served").unwrap().vote.unwrap();
         assert_eq!(
@@ -2087,18 +2173,7 @@ mod tests {
         let mut up = start(&net, 0..4).await;
         let _feed = feed(up[0].0.clone());
         reach(&up[3].0, 5).await;
-        let (gone, tasks) = up.pop().unwrap();
-        for t in tasks {
-            t.abort();
-            let _ = t.await;
-        }
-        // Wake what it still serves, so those tasks see their connections closed.
-        while Arc::strong_count(&gone) > 1 {
-            gone.changed.send_modify(|n| *n += 1);
-            gone.served_changed.send_modify(|n| *n += 1);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        drop(gone);
+        stop_last(&mut up).await;
         let back = net.open(3);
         let held = serve::Data::full_commit_qc(&*back, 0);
         let held = tokio::time::timeout(Duration::from_secs(1), held).await;
@@ -2111,6 +2186,32 @@ mod tests {
         reach(&back, up[0].0.index() + 3).await;
     }
 
+    /// A restarted member takes the votes for the finalised roads of its epoch
+    /// that it holds no AppQC for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restarted_member_takes_app_votes_for_earlier_roads() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let mut up = start(&net, 0..4).await;
+        let _feed = feed(up[0].0.clone());
+        reach(&up[3].0, 5).await;
+        stop_last(&mut up).await;
+        let back = net.open(3);
+        assert!(back.lock().consensus.index() > 3);
+        for s in &net.seeds[..2] {
+            let qc = back.lock().app.push(&app::vote(s, 0, 2, [5; 32]));
+            assert_eq!(qc.unwrap(), None);
+        }
+        let qc = back
+            .lock()
+            .app
+            .push(&app::vote(&net.seeds[2], 0, 2, [5; 32]));
+        back.keep_app_qcs(&back.lock(), qc.unwrap());
+        let served = serve::Data::app_qc(&*back, 2).await.unwrap();
+        assert_eq!(served.vote.unwrap().road_index, Some(2));
+        assert!(has_room(&back.lock()));
+    }
+
     /// A member restarted with roads in its commits log beyond its served log
     /// serves them once it is back.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2120,17 +2221,7 @@ mod tests {
         let mut up = start(&net, 0..4).await;
         let _feed = feed(up[0].0.clone());
         reach(&up[3].0, 5).await;
-        let (gone, tasks) = up.pop().unwrap();
-        for t in tasks {
-            t.abort();
-            let _ = t.await;
-        }
-        while Arc::strong_count(&gone) > 1 {
-            gone.changed.send_modify(|n| *n += 1);
-            gone.served_changed.send_modify(|n| *n += 1);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        drop(gone);
+        stop_last(&mut up).await;
         std::fs::remove_dir_all(net.config(3).dir.join("served")).unwrap();
         let back = net.open(3);
         let others: Vec<_> = up.iter().map(|(n, _)| n.clone()).collect();

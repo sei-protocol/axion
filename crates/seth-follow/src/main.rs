@@ -1733,13 +1733,18 @@ mod tests {
 
     /// A transfer of nothing to address zero that `key` signs.
     fn transfer(key: &k256::ecdsa::SigningKey, nonce: u64) -> Vec<u8> {
+        transfer_with_gas(key, nonce, 21_000)
+    }
+
+    /// [`transfer`] with a gas limit of `gas_limit`.
+    fn transfer_with_gas(key: &k256::ecdsa::SigningKey, nonce: u64, gas_limit: u64) -> Vec<u8> {
         use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
         use alloy_eips::eip2718::Encodable2718;
 
         let tx = TxEip1559 {
             chain_id: Network::giga_testnet_0(1).evm.chain_id,
             nonce,
-            gas_limit: 21_000,
+            gas_limit,
             max_fee_per_gas: seth_giga::block::MIN_GAS_PRICE,
             max_priority_fee_per_gas: seth_giga::block::MIN_GAS_PRICE,
             to: alloy_primitives::TxKind::Call(Address::ZERO),
@@ -1907,6 +1912,13 @@ mod tests {
         let bare = call("eth_sendRawTransaction", rpc_params![bare]).await;
         let bare = bare.unwrap_err().to_string();
         assert!(bare.contains("unprotected Ethereum transaction"), "{bare}");
+        let short = alloy_primitives::hex::encode_prefixed(transfer_with_gas(&key, 4, 20_999));
+        let short = call("eth_sendRawTransaction", rpc_params![short]).await;
+        let short = short.unwrap_err().to_string();
+        assert!(
+            short.contains("intrinsic gas too low: have 20999, want 21000"),
+            "{short}"
+        );
         assert_eq!(count("pending").await.unwrap(), json!("0x4"));
         release.0.send(()).unwrap();
         holder.join().unwrap();

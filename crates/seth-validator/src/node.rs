@@ -22,8 +22,8 @@ use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
 use seth_p2p::mux::Mux;
 use seth_p2p::serve::{self, Votes};
 use seth_p2p::verify::{
-    block_header_hash, lane_range, verify_block, verify_commit_qc, verify_full_commit_qc,
-    verify_lane_vote, Committee, Epoch,
+    block_header_hash, lane_range, verify_app_qc, verify_block, verify_commit_qc,
+    verify_full_commit_qc, verify_lane_vote, Committee, Epoch,
 };
 use seth_p2p::{ed25519, serve::Validator};
 use seth_wal::{Log, Syncer};
@@ -354,9 +354,16 @@ fn served_road(st: &State, index: u64, qc: &CommitQc) -> Unserved {
 
 /// Whether `st` has room for another finalised road: fewer than
 /// [`MAX_ROAD_BLOCKS`] roads without an AppQC and at most [`MAX_LANE_BLOCKS`]
-/// lane blocks in them, or fewer than two such roads.
+/// lane blocks in them, or fewer than two such roads. The count starts again
+/// when a member opens and when it enters an epoch, as neither keeps the votes
+/// for the roads before.
 fn has_room(st: &State) -> bool {
-    let unchecked = st.consensus.index().saturating_sub(st.app.next());
+    room(st, st.consensus.index())
+}
+
+/// Whether `st` has room for road `index`, as in [`has_room`].
+fn room(st: &State, index: u64) -> bool {
+    let unchecked = index.saturating_sub(st.app.next());
     let lane_blocks: u64 = st
         .qcs
         .iter()
@@ -1015,6 +1022,7 @@ impl Node {
             self.take_blocks(&mux, lane_id(&peer, member.joined), peer),
             self.take_lane_votes(&mux),
             self.take_app_votes(&mux),
+            self.take_app_qcs(&mux),
             self.take_commit_qcs(&mux),
             self.fill_from(&mux),
         )?;
@@ -1158,6 +1166,32 @@ impl Node {
                 self.keep_app_qc(qc);
             }
         }
+    }
+
+    /// Takes the AppQCs the member on `mux` serves, so a member that missed
+    /// the votes for a road still moves past it.
+    async fn take_app_qcs(&self, mux: &Mux) -> Result<()> {
+        let next = self.lock().app.next();
+        let s = giga::stream_app_qcs(mux, next).await?;
+        loop {
+            let qc = s.recv_msg::<AppQc>().await?;
+            self.take_app_qc(qc);
+        }
+    }
+
+    /// Drops the app votes up to a peer's AppQC for a road of the current
+    /// epoch, once verified, and keeps the AppQC to serve.
+    fn take_app_qc(&self, qc: AppQc) {
+        let Some(road) = qc.vote.as_ref().and_then(|v| v.road_index) else {
+            return;
+        };
+        let mut st = self.lock();
+        if road < st.app.next() || verify_app_qc(&qc, &st.epoch).is_err() {
+            return;
+        }
+        st.app.prune(road + 1);
+        drop(st);
+        self.keep_app_qc(Ok::<_, ()>(Some(qc)));
     }
 
     async fn take_commit_qcs(&self, mux: &Mux) -> Result<()> {
@@ -1608,6 +1642,71 @@ mod tests {
             n.app_vote(50, [5; 32]);
         }
         reach(&up[0].0, MAX_ROAD_BLOCKS + 20).await;
+    }
+
+    /// Members also stop once the roads without an AppQC hold more than
+    /// [`MAX_LANE_BLOCKS`] lane blocks.
+    #[test]
+    fn members_wait_for_an_app_qc_past_a_thousand_lane_blocks() {
+        use seth_p2p::autobahn::{CommitVote, LaneRange, RoadBlockHeader};
+        let net = Net::new();
+        let n = net.open(0);
+        let qc = |index, blocks| {
+            let ranges = net.seeds.iter().map(|s| LaneRange {
+                first: Some(0),
+                next: Some(blocks),
+                last_hash: Some(vec![0; 32]),
+                lane_id: Some(lane_id(&ed25519::public(s), 0)),
+            });
+            CommitQc {
+                vote: Some(CommitVote {
+                    header: Some(RoadBlockHeader {
+                        index: Some(index),
+                        lane_ranges: ranges.collect(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        };
+        let mut st = n.lock();
+        st.qcs.extend([qc(0, 125), qc(1, 125)]);
+        assert!(room(&st, 3));
+        st.qcs.push_back(qc(2, 1));
+        assert!(!room(&st, 3));
+        st.app.prune(1);
+        assert!(room(&st, 3));
+    }
+
+    /// A member that missed a road's app votes moves past it once a peer
+    /// serves its AppQC.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_takes_the_app_qcs_its_peers_serve() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let (n, peer) = (net.open(0), net.open(1));
+        let road = 50;
+        let epoch = n.epochs.epoch(road).unwrap();
+        let mut votes = AppVotes::new(epoch.clone(), road);
+        let qc = net.seeds[..3]
+            .iter()
+            .find_map(|s| {
+                votes
+                    .push(&app::vote(s, epoch.index, road, [5; 32]))
+                    .unwrap()
+            })
+            .unwrap();
+        peer.keep_app_qc(Ok::<_, ()>(Some(qc)));
+        let _tasks = link(n.clone(), peer).await;
+        let moved = async {
+            while n.lock().app.next() <= road {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), moved)
+            .await
+            .expect("the member moves past the road");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

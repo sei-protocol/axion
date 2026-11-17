@@ -57,6 +57,16 @@ pub struct DecodedTx {
 /// `recover_signer`). It does not check replay protection or the chain id;
 /// those are admission rules, checked by [`check_admission`].
 pub fn decode(raw: &[u8]) -> Result<DecodedTx, TxError> {
+    decode_with(raw, |_| None)
+}
+
+/// [`decode`], taking the sender from `known` by transaction hash instead
+/// of recovering it when `known` has one. A sender `known` returns must be
+/// the one recovered from the transaction with that hash.
+pub fn decode_with(
+    raw: &[u8],
+    known: impl FnOnce(&[u8; 32]) -> Option<[u8; 20]>,
+) -> Result<DecodedTx, TxError> {
     let mut buf = raw;
     let envelope = TxEnvelope::decode_2718(&mut buf).map_err(|e| TxError::Rlp(e.to_string()))?;
     if !buf.is_empty() {
@@ -65,12 +75,17 @@ pub fn decode(raw: &[u8]) -> Result<DecodedTx, TxError> {
     if let TxEnvelope::Eip4844(_) = envelope {
         return Err(TxError::BlobTransaction);
     }
-    let sender = envelope
-        .recover_signer()
-        .map_err(|e| TxError::Signature(e.to_string()))?;
+    let hash = envelope.tx_hash().0;
+    let sender = match known(&hash) {
+        Some(sender) => sender,
+        None => envelope
+            .recover_signer()
+            .map_err(|e| TxError::Signature(e.to_string()))?
+            .into_array(),
+    };
     Ok(DecodedTx {
-        hash: envelope.tx_hash().0,
-        sender: sender.into_array(),
+        hash,
+        sender,
         tx: envelope,
     })
 }

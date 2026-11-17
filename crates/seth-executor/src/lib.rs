@@ -16,7 +16,7 @@ use seth_engine::{
     effective_gas_price, AccountChange, Engine, Env, Natives, Outcome, Overlay, PreState,
     Sequential,
 };
-use seth_evm_tx::{check_chain_id, decode, TxError};
+use seth_evm_tx::{check_chain_id, decode_with, TxError};
 use seth_lthash::LtHash;
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
 use seth_types::{BlockContext, OrderedBlock};
@@ -984,7 +984,17 @@ pub fn plan_block(
 /// Decodes a block's transactions and recovers their senders, which needs
 /// no state, so it can run before the block's turn to execute.
 pub fn decode_block(txs: &[Vec<u8>], chain: &ChainSpec) -> Result<Vec<DecodedTx>, BlockError> {
-    let decode_one = |(index, raw): (usize, &Vec<u8>)| decode_tx(index, raw, chain);
+    decode_block_with(txs, chain, &|_| None)
+}
+
+/// [`decode_block`], taking each sender `known` has for a transaction's hash
+/// instead of recovering it.
+pub fn decode_block_with(
+    txs: &[Vec<u8>],
+    chain: &ChainSpec,
+    known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
+) -> Result<Vec<DecodedTx>, BlockError> {
+    let decode_one = |(index, raw): (usize, &Vec<u8>)| decode_tx(index, raw, chain, known);
     if txs.len() < PARALLEL_TXS {
         txs.iter().enumerate().map(decode_one).collect()
     } else {
@@ -996,7 +1006,7 @@ pub fn decode_block(txs: &[Vec<u8>], chain: &ChainSpec) -> Result<Vec<DecodedTx>
 /// the rules that make a block holding it invalid, so a transaction it admits
 /// can at worst be rejected when the block executes.
 pub fn admit(raw: &[u8], chain: &ChainSpec, base_fee: u64) -> Result<DecodedTx, BlockError> {
-    let tx = decode_tx(0, raw, chain)?;
+    let tx = decode_tx(0, raw, chain, &|_| None)?;
     check_gas_price(0, &tx, base_fee, chain)?;
     Ok(tx)
 }
@@ -1128,8 +1138,13 @@ fn validate_decoded(
     Ok(tx)
 }
 
-fn decode_tx(index: usize, raw: &[u8], chain: &ChainSpec) -> Result<DecodedTx, BlockError> {
-    let tx = decode(raw).map_err(|error| BlockError::InvalidTx {
+fn decode_tx(
+    index: usize,
+    raw: &[u8],
+    chain: &ChainSpec,
+    known: &dyn Fn(&[u8; 32]) -> Option<[u8; 20]>,
+) -> Result<DecodedTx, BlockError> {
+    let tx = decode_with(raw, known).map_err(|error| BlockError::InvalidTx {
         index,
         tx_hash: None,
         reason: InvalidTx::Decode(error.to_string()),
@@ -1396,6 +1411,7 @@ mod tests {
     use alloy_eips::{eip2718::Encodable2718, eip7702::Authorization};
     use alloy_primitives::{address, Signature, TxKind};
     use k256::ecdsa::SigningKey;
+    use seth_evm_tx::decode;
 
     #[test]
     fn a_frozen_state_reads_through_its_layer_until_saved() {
@@ -1706,6 +1722,24 @@ mod tests {
         assert!(admit(&raw, &chain(713_715, 2), 0).is_err());
         assert!(admit(&raw, &chain(1, 0), 0).is_err());
         assert!(admit(&[0x02], &chain(713_715, 0), 0).is_err());
+    }
+
+    #[test]
+    fn decodes_a_known_sender_without_recovering_it() {
+        let (raw, sender) = signed_transfer();
+        let hash = keccak256(&raw).0;
+        let chain = ChainSpec {
+            chain_id: 713_715,
+            spec: SpecId::PRAGUE,
+            min_gas_price: 0,
+        };
+        let txs = [raw];
+        let known = |h: &[u8; 32]| (*h == hash).then_some([9; 20]);
+        assert_eq!(
+            decode_block_with(&txs, &chain, &known).unwrap()[0].sender,
+            [9; 20]
+        );
+        assert_eq!(decode_block(&txs, &chain).unwrap()[0].sender, sender);
     }
 
     fn signed_transfer() -> (Vec<u8>, [u8; 20]) {

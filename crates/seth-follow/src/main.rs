@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::net::SocketAddr;
+use std::num::NonZero;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -23,7 +24,7 @@ use seth_executor::{AccountInfo, ChainSpec, FlatState, Layer, Receipt, Rows};
 use seth_giga::apphash::Hash;
 use seth_giga::autobahn::{evm_chain_id, Alloc};
 use seth_giga::block::{
-    apply, decode, needed_upgrade, plan, seal, seal_and_plan, Block, Decoded, ExecuteError,
+    apply, decode_with, needed_upgrade, plan, seal, seal_and_plan, Block, Decoded, ExecuteError,
     Network, Plan, Seal, Tip,
 };
 use seth_giga::governance;
@@ -35,9 +36,10 @@ use crate::epochs::{Ahead, Registry};
 use seth_p2p::giga::{client_config, stream_app_qcs};
 use seth_p2p::handshake::handshake;
 use seth_p2p::mux::Mux;
+use seth_p2p::tcp;
 use seth_p2p::verify::{verify_app_qc, Committee, Member};
 use seth_rpc::{Admission as _, Head, Rpc};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
@@ -54,7 +56,7 @@ mod snapshot;
 mod storage;
 mod store;
 mod validator;
-use admission::{Accounts, Gate, Published};
+use admission::{Accounts, Gate, Published, Senders};
 use genesis::Genesis as GenesisFile;
 use history::Road;
 use metrics::{Metrics, METRICS};
@@ -180,6 +182,8 @@ struct Chain {
     routes: Arc<Routes>,
     /// The executed state as transaction admission reads it.
     published: Arc<Published>,
+    /// The senders of transactions this node admitted, for decoding roads.
+    senders: Arc<Senders>,
     /// Writes snapshots of the state, with `--snapshots`.
     snapshots: Option<snapshot::Producer>,
     /// Hashes a road while the next one executes.
@@ -622,6 +626,7 @@ async fn decode_roads<E: Epochs + Send + 'static>(
     mut follower: Follower<E>,
     network: Network,
     snapshot_every: Option<u64>,
+    senders: Arc<Senders>,
     roads: mpsc::Sender<Result<(Decoded, Option<Proving>)>>,
 ) {
     loop {
@@ -637,8 +642,10 @@ async fn decode_roads<E: Epochs + Send + 'static>(
         };
         let decoded = match block {
             Ok((block, proving)) => {
-                let network = network.clone();
-                let decoded = tokio::task::spawn_blocking(move || decode(&network, block));
+                let (network, senders) = (network.clone(), senders.clone());
+                let decoded = tokio::task::spawn_blocking(move || {
+                    decode_with(&network, block, &|hash| senders.take(hash))
+                });
                 decoded.await.map(|d| (d, proving)).map_err(invalid)
             }
             Err(e) => Err(e),
@@ -680,11 +687,22 @@ impl<T> Drop for Aborting<T> {
     }
 }
 
-/// The pool that hashes a road while the next one executes: as many threads
-/// as execution, which waits on the seal with fewer, up to the 8 measured.
+/// The most threads in the pool that hashes a road while the next one
+/// executes, unless `SETH_SEAL_THREADS` says otherwise. On 16 CPUs, 16
+/// execution threads with 8 sealing ones beat 16 inline and 12 with 4: with
+/// fewer, execution waits on the seal.
+const SEAL_THREADS: usize = 8;
+
 fn sealer() -> std::result::Result<ThreadPool, String> {
+    let threads = match env::var("SETH_SEAL_THREADS") {
+        Ok(threads) => threads
+            .parse::<NonZero<usize>>()
+            .map_err(|e| format!("SETH_SEAL_THREADS: {e}"))?
+            .get(),
+        Err(_) => cores().min(SEAL_THREADS),
+    };
     ThreadPoolBuilder::new()
-        .num_threads(rayon::current_num_threads().min(8))
+        .num_threads(threads)
         .thread_name(|i| format!("seal-{i}"))
         .build()
         .map_err(|e| format!("sealing threads: {e}"))
@@ -848,6 +866,7 @@ impl Chain {
             validator: self.validator.clone(),
             routes: self.routes.clone(),
             published: self.published.clone(),
+            senders: self.senders.clone(),
         }
     }
 
@@ -875,16 +894,19 @@ fn fail_read<T>(e: impl std::fmt::Display) -> Option<T> {
 
 /// The most threads in the process's rayon pool unless `RAYON_NUM_THREADS`
 /// says otherwise. The pool runs all rayon work, including transaction decoding
-/// and state commits, not just road execution. At the loads measured, more
-/// threads only spin waiting for work.
-const EXEC_THREADS: usize = 8;
+/// and state commits, not just road execution. Roads still execute faster up
+/// to 16 threads, the CPUs a validator's pod requests.
+const EXEC_THREADS: usize = 16;
+
+fn cores() -> usize {
+    thread::available_parallelism().map_or(1, NonZero::get)
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
     if env::var_os("RAYON_NUM_THREADS").is_none() {
-        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         let _ = rayon::ThreadPoolBuilder::new()
-            .num_threads(cores.min(EXEC_THREADS))
+            .num_threads(cores().min(EXEC_THREADS))
             .build_global();
     }
     match run().await {
@@ -1063,6 +1085,7 @@ async fn run() -> std::result::Result<(), String> {
         validator: None,
         routes: Arc::new(routes),
         published: Published::new(),
+        senders: Arc::default(),
         snapshots: None,
         sealer: sealer()?,
     };
@@ -1296,7 +1319,7 @@ fn random() -> Result<[u8; 32]> {
 async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> {
     let timed_out = |_| Error::new(ErrorKind::TimedOut, "handshake timed out");
     let (conn, remote) = tokio::time::timeout(DIAL_TIMEOUT, async {
-        handshake(TcpStream::connect(&peer.address).await?, seed, None).await
+        handshake(tcp::dial(&peer.address).await?, seed, None).await
     })
     .await
     .map_err(timed_out)??;
@@ -1379,14 +1402,15 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             .map_err(|_| Error::new(ErrorKind::TimedOut, "no FullCommitQC stream"))??;
         let follower = follower.with_others(others);
         let (roads_tx, mut roads) = mpsc::channel(DECODED_AHEAD);
-        let (network, every) = {
+        let (network, every, senders) = {
             let chain = rpc.chain();
             (
                 chain.network.clone(),
                 chain.snapshots.as_ref().map(|s| s.every()),
+                chain.senders.clone(),
             )
         };
-        let decoding = decode_roads(follower, network, every, roads_tx);
+        let decoding = decode_roads(follower, network, every, senders, roads_tx);
         let _decoding = Aborting(tokio::spawn(decoding));
         let (mut logged, mut logged_road) = (Instant::now(), next);
         // The road executed ahead on the state the last one left, and the
@@ -1506,9 +1530,17 @@ mod tests {
     use crate::history::tests::road;
     use crate::storage::{History, Retention, State};
     use crate::store::RedbStore;
+    use seth_giga::block::decode;
     use seth_state_layout::flat::{self, Write};
     use seth_state_layout::{balance_key, nonce_key, storage_key};
     use seth_validator::mempool::Refused;
+
+    #[test]
+    fn sizes_the_sealer_apart_from_execution() {
+        let execution = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let sealer = execution.install(sealer).unwrap();
+        assert_eq!(sealer.current_num_threads(), cores().min(SEAL_THREADS));
+    }
 
     #[test]
     fn keeps_every_road_for_history_all() {
@@ -1596,6 +1628,7 @@ mod tests {
             validator: None,
             routes: Arc::default(),
             published: Published::new(),
+            senders: Arc::default(),
             snapshots: None,
             sealer: sealer().unwrap(),
             saved: 0,
@@ -1857,6 +1890,8 @@ mod tests {
         assert_eq!(count("pending").await.unwrap(), json!("0x4"));
         release.0.send(()).unwrap();
         holder.join().unwrap();
+        let hash = alloy_primitives::keccak256(transfer(&key, 3)).0;
+        assert_eq!(rpc.chain().senders.take(&hash), Some(sender));
 
         // Once the pool has seen a road execute, a view from before it
         // admits nothing.

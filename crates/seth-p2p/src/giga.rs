@@ -9,7 +9,7 @@ use prost::Message;
 
 use crate::autobahn::{
     Block, GetBlockReq, GetBlockResp, LaneBlockPos, LaneId, SignedAppVote, SignedBlock,
-    SignedBlockHeader, StreamQcsReq,
+    SignedBlockHeader, SignedLaneVote, StreamQcsReq,
 };
 use crate::mux::{Config, Kind, KindConfig, Mux, Stream};
 
@@ -128,6 +128,8 @@ pub struct LaneProposal {
 pub struct LaneVote {
     #[prost(message, optional, tag = "2")]
     pub lane_vote: Option<SignedBlockHeader>,
+    #[prost(message, optional, tag = "3")]
+    pub lane_vote_v3: Option<SignedLaneVote>,
 }
 
 #[derive(Clone, PartialEq, Message)]

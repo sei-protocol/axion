@@ -36,6 +36,8 @@ pub struct Served {
     /// By road index, ascending and without a gap.
     roads: VecDeque<(u64, FullCommitQc, Vec<Option<Block>>, usize)>,
     app_qcs: BTreeMap<u64, AppQc>,
+    /// The roads before it that have no AppQC here never get one.
+    app_floor: u64,
 }
 
 impl Served {
@@ -60,6 +62,7 @@ impl Served {
             bytes: 0,
             roads: VecDeque::new(),
             app_qcs: BTreeMap::new(),
+            app_floor: 0,
         };
         for (index, record) in records.into_iter().filter(|(_, r)| !r.is_empty()) {
             let r =
@@ -135,8 +138,18 @@ impl Served {
     pub fn push_app_qc(&mut self, road: u64, qc: AppQc) {
         self.app_qcs.insert(road, qc);
         if self.app_qcs.len() > KEEP_APP_QCS {
-            self.app_qcs.pop_first();
+            if let Some((first, _)) = self.app_qcs.pop_first() {
+                self.skip_app_qcs(first + 1);
+            }
         }
+    }
+
+    /// Records that the roads before `road` that have no AppQC here never
+    /// will, returning whether that moved past any.
+    pub fn skip_app_qcs(&mut self, road: u64) -> bool {
+        let moved = road > self.app_floor;
+        self.app_floor = self.app_floor.max(road);
+        moved
     }
 
     /// The FullCommitQC of road `next`, or of the first road held if `next`
@@ -147,9 +160,13 @@ impl Served {
         self.roads.get(i).map(|(_, qc, ..)| qc)
     }
 
-    /// The AppQC of road `next`, or of the first later road held.
+    /// The AppQC of road `next`, or, if `next` never gets one here, of the
+    /// first later road held.
     pub fn app_qc(&self, next: u64) -> Option<&AppQc> {
-        self.app_qcs.range(next..).next().map(|(_, qc)| qc)
+        if next < self.app_floor {
+            return self.app_qcs.range(next..).next().map(|(_, qc)| qc);
+        }
+        self.app_qcs.get(&next)
     }
 
     /// The lane block at `offset` among road `index`'s headers, if held.
@@ -218,6 +235,12 @@ mod tests {
         assert_eq!(s.block(2, 0), None);
         assert_eq!(s.block(2, 1), Some(&block(1)));
         assert_eq!(s.app_qc(2), Some(&app_qc(2)));
+        s.push_app_qc(4, app_qc(4));
+        assert_eq!(s.app_qc(3), None);
+        assert_eq!(s.app_qc(4), Some(&app_qc(4)));
+        s.skip_app_qcs(4);
+        assert_eq!(s.app_qc(0), Some(&app_qc(1)));
+        assert_eq!(s.app_qc(3), Some(&app_qc(4)));
 
         // Road 3 is missing, so the roads held start again at road 4.
         s.push_road(4, qc(4), vec![Some(block(2))]).unwrap();
@@ -236,6 +259,16 @@ mod tests {
         drop(log);
         let s = Served::open(dir.path(), usize::MAX).unwrap();
         assert!(s.full_commit_qc(0).is_none());
+    }
+
+    #[test]
+    fn waits_for_a_road_from_its_floor_on_rather_than_serve_a_later_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Served::open(dir.path(), usize::MAX).unwrap();
+        s.skip_app_qcs(3);
+        s.push_app_qc(4, app_qc(4));
+        assert_eq!(s.app_qc(2), Some(&app_qc(4)));
+        assert_eq!(s.app_qc(3), None);
     }
 
     #[test]

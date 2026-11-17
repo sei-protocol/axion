@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
 
 use alloy_primitives::{Address, U256};
+use seth_engine::{InvalidTransaction, SpecId};
 use seth_executor::{ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed};
 use seth_giga::autobahn::Alloc;
 use seth_state_layout::flat::AccountRow;
@@ -344,6 +345,7 @@ impl seth_rpc::Admission for Gate {
 impl Gate {
     /// Puts `tx`, which is `raw` checked for this node's lane, in `node`'s pool.
     fn pool(&self, node: &Node, raw: Vec<u8>, tx: DecodedTx) -> Result<[u8; 32], String> {
+        check_intrinsic_gas(&tx, self.evm.spec)?;
         let gas = tx.gas_limit();
         let cost = cost(&tx)?;
         // A view read before a road that the pool has since seen execute is
@@ -401,6 +403,27 @@ impl Gate {
             ));
         }
         Ok(())
+    }
+}
+
+/// Refuses `tx` when its gas limit is below the intrinsic gas, or the
+/// EIP-7623 calldata floor, that `spec` charges it before it runs.
+fn check_intrinsic_gas(tx: &DecodedTx, spec: SpecId) -> Result<(), String> {
+    match seth_engine::initial_gas(tx, spec) {
+        Ok(_) => Ok(()),
+        Err(InvalidTransaction::CallGasCostMoreThanGasLimit {
+            gas_limit,
+            initial_gas,
+        }) => Err(format!(
+            "intrinsic gas too low: have {gas_limit}, want {initial_gas}"
+        )),
+        Err(InvalidTransaction::GasFloorMoreThanGasLimit {
+            gas_floor,
+            gas_limit,
+        }) => Err(format!(
+            "insufficient gas for floor data gas cost: have {gas_limit}, want {gas_floor}"
+        )),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -556,6 +579,54 @@ mod tests {
             hash: [0; 32],
             sender: SENDER.into_array(),
             tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+        }
+    }
+
+    #[test]
+    fn refuses_gas_below_intrinsic_gas_or_the_calldata_floor() {
+        let to = TxKind::Call(Address::ZERO);
+        // 100 non-zero bytes cost 21_000+16*100 intrinsic gas and a
+        // 21_000+10*4*100 calldata floor.
+        let calldata = vec![0xff; 100];
+        for (gas_limit, kind, input, refusal) in [
+            (
+                20_999,
+                to,
+                vec![],
+                Some("intrinsic gas too low: have 20999, want 21000"),
+            ),
+            (21_000, to, vec![], None),
+            (
+                52_999,
+                TxKind::Create,
+                vec![],
+                Some("intrinsic gas too low: have 52999, want 53000"),
+            ),
+            (53_000, TxKind::Create, vec![], None),
+            (
+                24_999,
+                to,
+                calldata.clone(),
+                Some("insufficient gas for floor data gas cost: have 24999, want 25000"),
+            ),
+            (25_000, to, calldata, None),
+        ] {
+            let tx = TxEip1559 {
+                gas_limit,
+                to: kind,
+                input: input.into(),
+                ..Default::default()
+            };
+            let tx = DecodedTx {
+                hash: [0; 32],
+                sender: SENDER.into_array(),
+                tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+            };
+            assert_eq!(
+                check_intrinsic_gas(&tx, SpecId::PRAGUE),
+                refusal.map_or(Ok(()), |r| Err(r.into())),
+                "gas limit {gas_limit}"
+            );
         }
     }
 

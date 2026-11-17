@@ -73,10 +73,11 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer h
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
                      --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS] \
-                     [--tick-ms MS] [--mempool-txs N] [--served-mib N]]\n\n\
+                     [--tick-ms MS] [--mempool-txs N] [--served-mib N] [--lane-vote-epoch]]\n\n\
                      --upgrades FILE replaces the built-in upgrade names with those in FILE, one per line or \
                      comma-separated. Seth applies each as an upgrade that changes nothing it executes, so list only \
-                     such upgrades.";
+                     such upgrades. --lane-vote-epoch casts and accepts lane votes that carry their epoch \
+                     index, which every committee member must agree on.";
 /// Roads of history kept without `--history`: sei-chain's default
 /// `LookbackWindow` in `sei-db/config/gc_config.go`, 12 hours at 100 blocks/s.
 const HISTORY: u64 = 12 * 60 * 60 * 100;
@@ -943,6 +944,7 @@ async fn run() -> std::result::Result<(), String> {
         (None, None, None, None, None);
     let mut view_timeout = Duration::from_millis(1500);
     let (mut tick, mut mempool) = (validator::TICK, validator::MEMPOOL);
+    let mut lane_vote_epoch = false;
     let mut served_mib = validator::SERVED_MIB;
     let mut node_key = None;
     while let Some(arg) = args.next() {
@@ -988,6 +990,7 @@ async fn run() -> std::result::Result<(), String> {
             }
             "--tick-ms" => tick = Duration::from_millis(positive(&value()?)?),
             "--mempool-txs" => mempool = positive(&value()?)?,
+            "--lane-vote-epoch" => lane_vote_epoch = true,
             "--served-mib" => served_mib = positive(&value()?)?,
             _ => return Err(USAGE.into()),
         }
@@ -1011,6 +1014,7 @@ async fn run() -> std::result::Result<(), String> {
                 min_road_block_interval: autobahn.min_road_block_interval,
                 tick,
                 mempool,
+                lane_vote_epoch,
                 served_mib,
             })
         }
@@ -1735,13 +1739,18 @@ mod tests {
 
     /// A transfer of nothing to address zero that `key` signs.
     fn transfer(key: &k256::ecdsa::SigningKey, nonce: u64) -> Vec<u8> {
+        transfer_with_gas(key, nonce, 21_000)
+    }
+
+    /// [`transfer`] with a gas limit of `gas_limit`.
+    fn transfer_with_gas(key: &k256::ecdsa::SigningKey, nonce: u64, gas_limit: u64) -> Vec<u8> {
         use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
         use alloy_eips::eip2718::Encodable2718;
 
         let tx = TxEip1559 {
             chain_id: Network::giga_testnet_0(1).evm.chain_id,
             nonce,
-            gas_limit: 21_000,
+            gas_limit,
             max_fee_per_gas: seth_giga::block::MIN_GAS_PRICE,
             max_priority_fee_per_gas: seth_giga::block::MIN_GAS_PRICE,
             to: alloy_primitives::TxKind::Call(Address::ZERO),
@@ -1843,6 +1852,7 @@ mod tests {
                 mempool: 100,
                 tick: Duration::from_millis(20),
                 min_road_block_interval: Duration::ZERO,
+                lane_vote_epoch: false,
                 served_bytes: 1,
             })
             .unwrap(),
@@ -1885,6 +1895,13 @@ mod tests {
         let again = call("eth_sendRawTransaction", rpc_params![raw(3)]).await;
         let again = again.unwrap_err().to_string();
         assert!(again.contains("bad nonce: got 3, want 4"), "{again}");
+        let short = alloy_primitives::hex::encode_prefixed(transfer_with_gas(&key, 4, 20_999));
+        let short = call("eth_sendRawTransaction", rpc_params![short]).await;
+        let short = short.unwrap_err().to_string();
+        assert!(
+            short.contains("intrinsic gas too low: have 20999, want 21000"),
+            "{short}"
+        );
         assert_eq!(count("pending").await.unwrap(), json!("0x4"));
         release.0.send(()).unwrap();
         holder.join().unwrap();

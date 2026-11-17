@@ -3854,9 +3854,7 @@ name = "seth-crypto"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
- "hex",
  "k256",
- "serde_json",
  "sha2 0.10.9",
  "sha3 0.10.8",
 ]
@@ -3987,7 +3985,6 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "proptest",
- "seth-types",
 ]
 
 [[package]]

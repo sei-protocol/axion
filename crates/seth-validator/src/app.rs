@@ -1,5 +1,8 @@
 //! App votes: each validator signs the app hash it reached executing a
 //! finalised road, and a quorum of matching votes forms the road's AppQC.
+//! As in sei-tendermint, votes are held for every finalised road without an
+//! AppQC, however far past the first such road it is, so validators that
+//! execute at different speeds still meet on one.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -7,9 +10,6 @@ use seth_p2p::autobahn::{msg_hash, AppProposal, AppQc, Hash, MsgKind, Signature,
 use seth_p2p::verify::{verify_app_vote, Epoch, Result};
 
 use crate::signature;
-
-/// How many roads past the first without an AppQC votes are held for.
-const AHEAD: u64 = 64;
 
 /// This validator's vote for the app hash it reached executing `road`. The
 /// caller signs only once the executed road is durable.
@@ -53,13 +53,13 @@ impl AppVotes {
         self.next
     }
 
-    /// Counts a vote, returning the AppQC it completes. Each validator's first
-    /// vote for a road counts; votes for roads with an AppQC or too far ahead
-    /// are dropped.
+    /// Counts a vote for a finalised road, returning the AppQC it completes.
+    /// Each validator's first vote for a road counts; votes for roads with an
+    /// AppQC are dropped.
     pub fn push(&mut self, v: &SignedAppVote) -> Result<Option<AppQc>> {
         let (signer, vote) = verify_app_vote(v, &self.epoch)?;
         let road = vote.road_index.unwrap();
-        if !(self.next..self.next + AHEAD).contains(&road) {
+        if road < self.next {
             return Ok(None);
         }
         let r = self.roads.entry(road).or_default();
@@ -128,5 +128,16 @@ mod tests {
         assert_eq!((p.road_index, p.app_hash), (Some(6), Some(good.to_vec())));
         assert_eq!(votes.next(), 7);
         assert_eq!(votes.push(&vote(&seeds[1], 2, 6, good)).unwrap(), None);
+    }
+
+    #[test]
+    fn votes_count_far_past_the_first_road_without_an_app_qc() {
+        let seeds: Vec<[u8; 32]> = (1..=4u8).map(|i| [i; 32]).collect();
+        let mut votes = AppVotes::new(epoch(&seeds), 0);
+        let hash = [7; 32];
+        assert_eq!(votes.push(&vote(&seeds[0], 2, 95, hash)).unwrap(), None);
+        assert_eq!(votes.push(&vote(&seeds[1], 2, 95, hash)).unwrap(), None);
+        assert!(votes.push(&vote(&seeds[2], 2, 95, hash)).unwrap().is_some());
+        assert_eq!(votes.next(), 96);
     }
 }

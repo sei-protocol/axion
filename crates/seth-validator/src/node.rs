@@ -40,8 +40,6 @@ use crate::stats::Stats;
 const SEGMENT_SIZE: u64 = 64 << 20;
 /// CommitQCs kept to serve peers catching up.
 const KEEP_QCS: usize = 256;
-/// Own app votes kept to serve peers that reconnect.
-const KEEP_APP_VOTES: usize = 64;
 /// Refused consensus messages kept to retry in the next epoch.
 const KEEP_REFUSED: usize = 256;
 
@@ -148,6 +146,8 @@ struct State {
     app: AppVotes,
     /// This member's votes for the lane blocks it holds.
     lane_votes: Vec<SignedBlockHeader>,
+    /// This member's votes for the roads without an AppQC, to serve peers
+    /// that connect.
     app_votes: VecDeque<SignedAppVote>,
     /// The latest message of each kind sent, for peers that reconnect.
     last: [Option<ConsensusMsg>; 5],
@@ -254,6 +254,13 @@ fn served_road(st: &State, qc: &CommitQc) -> Option<(FullCommitQc, Vec<Option<Bl
     };
     verify_full_commit_qc(&full, &st.epoch).ok()?;
     Some((full, blocks))
+}
+
+fn vote_road(v: &SignedAppVote) -> u64 {
+    v.msg
+        .as_ref()
+        .and_then(|m| m.road_index)
+        .unwrap_or_default()
 }
 
 fn road_of(qc: &CommitQc) -> Option<u64> {
@@ -511,7 +518,8 @@ impl Node {
         let mut st = self.lock();
         let qc = st.app.push(&v);
         self.keep_app_qc(qc);
-        if st.app_votes.len() == KEEP_APP_VOTES {
+        let checked = st.app.next();
+        while st.app_votes.front().is_some_and(|v| vote_road(v) < checked) {
             st.app_votes.pop_front();
         }
         st.app_votes.push_back(v.clone());
@@ -848,10 +856,24 @@ impl Node {
         let s = giga::stream_app_votes(mux).await?;
         loop {
             if let Some(v) = s.recv_msg::<AppVote>().await?.app_vote {
+                // As in sei-tendermint, a vote waits for its road's CommitQC,
+                // so that only finalised roads hold votes.
+                self.finalised(vote_road(&v)).await?;
                 let mut st = self.lock();
                 let qc = st.app.push(&v);
                 self.keep_app_qc(qc);
             }
+        }
+    }
+
+    /// Waits until road `index` is finalised.
+    async fn finalised(&self, index: u64) -> Result<()> {
+        loop {
+            let mut changed = self.changed.subscribe();
+            if self.lock().consensus.index() > index {
+                return Ok(());
+            }
+            changed.changed().await.map_err(other)?;
         }
     }
 
@@ -1275,6 +1297,15 @@ mod tests {
         assert_eq!(stats.lane_blocks.load(Relaxed), 1);
         assert_eq!(stats.lane_blocks_final.load(Relaxed), 1);
         assert!(stats.roads.load(Relaxed) > 0);
+    }
+
+    #[tokio::test]
+    async fn a_member_serves_its_votes_for_every_road_without_an_app_qc() {
+        let n = Net::new().open(0);
+        for road in 0..100 {
+            n.app_vote(road, [5; 32]);
+        }
+        assert_eq!(serve::Validator::app_votes(&*n).held.len(), 100);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -189,6 +189,8 @@ struct State {
     blocks: Blocks,
     tally: Tally,
     app: AppVotes,
+    /// The last road finalised when the member opened.
+    opened: u64,
     /// Finalised roads not yet handed to `served`, oldest first.
     unserved: VecDeque<Unserved>,
     /// The encoded size of the lane blocks `unserved` holds.
@@ -362,18 +364,19 @@ fn served_road(st: &State, index: u64, qc: &CommitQc) -> Unserved {
 /// Whether `st` has room for another finalised road: fewer than
 /// [`MAX_ROAD_BLOCKS`] roads without an AppQC and at most [`MAX_LANE_BLOCKS`]
 /// lane blocks in them, or fewer than two such roads. The count starts again
-/// when a member opens, as it keeps no votes for the roads before.
+/// at the road a member opens at, as it holds no votes for the roads before.
 fn has_room(st: &State) -> bool {
     room(st, st.consensus.index())
 }
 
 /// Whether `st` has room for road `index`, as in [`has_room`].
 fn room(st: &State, index: u64) -> bool {
-    let unchecked = index.saturating_sub(st.app.next());
+    let from = st.app.next().max(st.opened);
+    let unchecked = index.saturating_sub(from);
     let lane_blocks: u64 = st
         .qcs
         .iter()
-        .filter(|q| road_of(q).is_some_and(|r| r >= st.app.next()))
+        .filter(|q| road_of(q).is_some_and(|r| r >= from))
         .map(|q| {
             let header = q.vote.as_ref().and_then(|v| v.header.as_ref());
             let ranges = st.epoch.committee.members().iter().map(|m| {
@@ -519,11 +522,8 @@ impl Node {
             inner,
         )
         .map_err(other)?;
-        let app = AppVotes::new(
-            epoch.clone(),
-            consensus.index().saturating_sub(1),
-            consensus.index(),
-        );
+        let app = AppVotes::new(epoch.clone(), epoch.first_road, consensus.index());
+        let opened = consensus.index().saturating_sub(1);
         let committee = RwLock::new(Arc::new(epoch.committee.clone()));
         let state = State {
             epoch,
@@ -534,6 +534,7 @@ impl Node {
             lanes,
             blocks,
             tally,
+            opened,
             app,
             unserved: VecDeque::new(),
             unserved_bytes: 0,
@@ -1642,6 +1643,21 @@ mod tests {
         })
     }
 
+    /// Stops the last member of `up` and waits until nothing holds it.
+    async fn stop_last(up: &mut Vec<(Arc<Node>, Vec<JoinHandle<()>>)>) {
+        let (gone, tasks) = up.pop().unwrap();
+        for t in tasks {
+            t.abort();
+            let _ = t.await;
+        }
+        // Wake what it still serves, so those tasks see their connections closed.
+        while Arc::strong_count(&gone) > 1 {
+            gone.changed.send_modify(|n| *n += 1);
+            gone.served_changed.send_modify(|n| *n += 1);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Opens and runs members `ids`, each linked with the ones before it.
     async fn start(
         net: &Net,
@@ -2123,18 +2139,7 @@ mod tests {
         let mut up = start(&net, 0..4).await;
         let _feed = feed(up[0].0.clone());
         reach(&up[3].0, 5).await;
-        let (gone, tasks) = up.pop().unwrap();
-        for t in tasks {
-            t.abort();
-            let _ = t.await;
-        }
-        // Wake what it still serves, so those tasks see their connections closed.
-        while Arc::strong_count(&gone) > 1 {
-            gone.changed.send_modify(|n| *n += 1);
-            gone.served_changed.send_modify(|n| *n += 1);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        drop(gone);
+        stop_last(&mut up).await;
         let back = net.open(3);
         let held = serve::Data::full_commit_qc(&*back, 0);
         let held = tokio::time::timeout(Duration::from_secs(1), held).await;
@@ -2147,6 +2152,32 @@ mod tests {
         reach(&back, up[0].0.index() + 3).await;
     }
 
+    /// A restarted member takes the votes for the finalised roads of its epoch
+    /// that it holds no AppQC for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restarted_member_takes_app_votes_for_earlier_roads() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let mut up = start(&net, 0..4).await;
+        let _feed = feed(up[0].0.clone());
+        reach(&up[3].0, 5).await;
+        stop_last(&mut up).await;
+        let back = net.open(3);
+        assert!(back.lock().consensus.index() > 3);
+        for s in &net.seeds[..2] {
+            let qc = back.lock().app.push(&app::vote(s, 0, 2, [5; 32]));
+            assert_eq!(qc.unwrap(), None);
+        }
+        let qc = back
+            .lock()
+            .app
+            .push(&app::vote(&net.seeds[2], 0, 2, [5; 32]));
+        back.keep_app_qc(Some(qc.unwrap().unwrap()));
+        let served = serve::Data::app_qc(&*back, 2).await.unwrap();
+        assert_eq!(served.vote.unwrap().road_index, Some(2));
+        assert!(has_room(&back.lock()));
+    }
+
     /// A member restarted with roads in its commits log beyond its served log
     /// serves them once it is back.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2156,17 +2187,7 @@ mod tests {
         let mut up = start(&net, 0..4).await;
         let _feed = feed(up[0].0.clone());
         reach(&up[3].0, 5).await;
-        let (gone, tasks) = up.pop().unwrap();
-        for t in tasks {
-            t.abort();
-            let _ = t.await;
-        }
-        while Arc::strong_count(&gone) > 1 {
-            gone.changed.send_modify(|n| *n += 1);
-            gone.served_changed.send_modify(|n| *n += 1);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        drop(gone);
+        stop_last(&mut up).await;
         std::fs::remove_dir_all(net.config(3).dir.join("served")).unwrap();
         let back = net.open(3);
         let others: Vec<_> = up.iter().map(|(n, _)| n.clone()).collect();

@@ -2637,29 +2637,6 @@ mod tests {
     }
 
     #[test]
-    fn a_lane_change_reports_the_epoch_as_a_typed_cause() {
-        let member = Member {
-            key: [1; 32],
-            joined: 0,
-            weight: 1,
-        };
-        let epochs = Changing(
-            Committee::new(vec![member]).unwrap(),
-            Committee::new(vec![Member {
-                joined: 1,
-                ..member
-            }])
-            .unwrap(),
-        );
-        let before = epochs.epoch(1).unwrap();
-        let after = epochs.epoch(2).unwrap();
-
-        let error = same_lanes(&before, &after).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Other);
-        assert_eq!(error.downcast::<UnsupportedLaneChange>().unwrap().epoch, 1);
-    }
-
-    #[test]
     fn a_member_restarted_past_a_lane_change_refuses_it() {
         let net = Net::new();
         let mut members = net.epochs.1.members().to_vec();
@@ -2688,6 +2665,8 @@ mod tests {
             panic!("opened past a lane change");
         };
         assert!(e.to_string().contains("the lanes change in epoch 1"), "{e}");
+        assert_eq!(e.kind(), ErrorKind::Other);
+        assert_eq!(e.downcast::<UnsupportedLaneChange>().unwrap().epoch, 1);
     }
 
     #[test]

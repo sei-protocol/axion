@@ -24,7 +24,7 @@ use revm::context::TxEnv;
 use revm::state::{AccountInfo, Bytecode};
 use serde_json::{json, Value};
 use seth_engine::{Env, Natives, NoNatives, PreState};
-use seth_evm_tx::{decode, DecodedTx};
+use seth_evm_tx::{decode, DecodedTx, Signed};
 use seth_executor::{ChainSpec, FlatState, Receipt};
 
 use filters::{Filters, MAX_BLOCK_FILTER_HASHES, MAX_POLL_BLOCKS};
@@ -102,8 +102,10 @@ pub trait Admission: Send + Sync {
     fn refusal(&self) -> Option<&'static str>;
     /// As [`Chain::owner`].
     fn owner(&self, sender: &[u8; 20]) -> Option<String>;
-    /// As [`Chain::submit`], where `tx` is `raw` decoded, if it decodes.
-    fn submit(&self, raw: Vec<u8>, tx: Option<DecodedTx>) -> Result<[u8; 32], String>;
+    /// As [`Chain::submit`].
+    fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String>;
+    /// As [`Admission::submit`], for a transaction already decoded.
+    fn submit_signed(&self, tx: Signed) -> Result<[u8; 32], String>;
     /// The nonce of `sender` in the head state.
     fn nonce(&self, sender: &[u8; 20]) -> u64;
     /// As [`Chain::pending_nonce`].
@@ -768,20 +770,28 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
                         return Err(failed(refusal));
                     }
                     // A transaction without a sender is the chain's to refuse.
-                    let tx = decode(&raw).ok();
-                    if let Some(tx) = &tx {
-                        let asked =
-                            rpc.ask_owner(&tx.sender, "eth_sendRawTransaction", vec![data(&raw)]);
-                        if let Some(answer) = asked.await {
-                            return answer;
+                    let raw = match Signed::decode(raw) {
+                        Ok(tx) => {
+                            let args = vec![data(tx.raw())];
+                            let asked =
+                                rpc.ask_owner(&tx.tx().sender, "eth_sendRawTransaction", args);
+                            if let Some(answer) = asked.await {
+                                return answer;
+                            }
+                            if let Some(admission) = &rpc.admission {
+                                let submitted = admission.submit_signed(tx);
+                                return submitted.map(|hash| data(&hash)).map_err(failed);
+                            }
+                            tx.into_parts().0
                         }
-                    }
-                    if let Some(admission) = &rpc.admission {
-                        return admission
-                            .submit(raw, tx)
-                            .map(|hash| data(&hash))
-                            .map_err(failed);
-                    }
+                        Err((raw, _)) => {
+                            if let Some(admission) = &rpc.admission {
+                                let submitted = admission.submit(raw);
+                                return submitted.map(|hash| data(&hash)).map_err(failed);
+                            }
+                            raw
+                        }
+                    };
                     read(rpc, move |chain| match chain.refusal() {
                         Some(refusal) => Err(failed(refusal)),
                         None => chain.submit(raw).map(|hash| data(&hash)).map_err(failed),

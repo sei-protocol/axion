@@ -23,7 +23,7 @@ use seth_types::{BlockContext, OrderedBlock};
 
 pub use revm::state::AccountInfo;
 pub use seth_engine::{NoNatives, SpecId};
-pub use seth_evm_tx::DecodedTx;
+pub use seth_evm_tx::{DecodedTx, Signed};
 
 // Below these sizes, sender recovery and lattice hashing stay on the
 // calling thread, where they cost less than waking the thread pool.

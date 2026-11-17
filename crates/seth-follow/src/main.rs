@@ -801,7 +801,7 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn submit(&self, raw: Vec<u8>) -> std::result::Result<[u8; 32], String> {
-        self.gate().submit(raw, None)
+        self.gate().submit(raw)
     }
 
     fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
@@ -1699,7 +1699,7 @@ mod tests {
     }
 
     /// A transfer of nothing to address zero that `key` signs.
-    pub(crate) fn transfer(key: &k256::ecdsa::SigningKey, nonce: u64) -> Vec<u8> {
+    fn transfer(key: &k256::ecdsa::SigningKey, nonce: u64) -> Vec<u8> {
         use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
         use alloy_eips::eip2718::Encodable2718;
 

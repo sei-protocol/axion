@@ -100,13 +100,21 @@ impl RedbHistory {
         retain(&db, keep)?;
         let largest = keep.roads.div_ceil(INDEX_TABLES);
         let span = largest.clamp(1, TABLE_ROADS);
-        let tiers = std::iter::successors(span.checked_mul(FANOUT), |t| t.checked_mul(FANOUT))
-            .take(2)
-            .filter(|&tier| tier <= largest)
-            .collect();
         index_txs(&db, span, INDEX_BATCH)?;
-        Ok(Self { db, span, tiers })
+        Ok(Self {
+            db,
+            span,
+            tiers: tiers(span, largest),
+        })
     }
+}
+
+/// Roads an index table of each tier merges, `FANOUT` times the last up to
+/// the `largest`, so no tier holds more than about `FANOUT` tables.
+fn tiers(span: u64, largest: u64) -> Vec<u64> {
+    std::iter::successors(span.checked_mul(FANOUT), |t| t.checked_mul(FANOUT))
+        .take_while(|&tier| tier <= largest)
+        .collect()
 }
 
 /// The history's page cache, a quarter of redb's default: only RPC lookups
@@ -597,35 +605,43 @@ fn write_index(txn: &redb::WriteTransaction, mut keys: Vec<(Span, u64, u64)>) ->
 
 /// The tables a merge of `from..to` replaces: those it holds whole.
 fn sources(spans: &[Span], (from, to): (u64, u64)) -> Vec<Span> {
-    spans
+    let first = spans.partition_point(|span| span.start < from);
+    spans[first..]
         .iter()
-        .filter(|span| span.start >= from && span.end.is_some_and(|end| end <= to))
+        .take_while(|span| span.start < to)
+        .filter(|span| span.end.is_some_and(|end| end <= to))
         .copied()
         .collect()
 }
 
-/// Copies up to `budget` keys into each tier's merge in progress, starting
-/// one once a tier's roads are all recorded, and drops the tables a finished
-/// merge holds.
+/// Copies up to `budget` keys into each merge in progress, tiers no longer
+/// kept included, and drops the tables a finished merge holds; then starts a
+/// merge for each idle tier whose roads are all recorded.
 fn merge(txn: &redb::WriteTransaction, tiers: &[u64], budget: u64) -> Result<()> {
-    for &tier in tiers {
-        let job = txn.open_table(TX_MERGES)?.get(tier)?.map(|job| job.value());
-        let Some(job) = job else {
-            // Filled from the next commit on: redb 3.1 can lose the whole
-            // database after a crash if one commit makes a table and drops
-            // it, and the tables merged can be as new as this commit.
-            if let Some(job) = next_merge(txn, tier)? {
-                txn.open_table(TX_MERGES)?.insert(tier, job)?;
-                txn.open_table(index_table(&built(job).name()))?;
-            }
-            continue;
-        };
+    let jobs = txn
+        .open_table(TX_MERGES)?
+        .iter()?
+        .map(|job| job.map(|(tier, job)| (tier.value(), job.value())))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for &(tier, job) in &jobs {
         let spans = sources(&spans(txn)?, job);
         if copy_keys(txn, &built(job).name(), &spans, budget)? {
             for span in &spans {
                 txn.delete_table(index_table(&span.name()))?;
             }
             txn.open_table(TX_MERGES)?.remove(tier)?;
+        }
+    }
+    for &tier in tiers {
+        if jobs.iter().any(|&(busy, _)| busy == tier) {
+            continue;
+        }
+        // Filled from the next commit on: redb 3.1 can lose the whole
+        // database after a crash if one commit makes a table and drops it,
+        // and the tables merged can be as new as this commit.
+        if let Some(job) = next_merge(txn, tier)? {
+            txn.open_table(TX_MERGES)?.insert(tier, job)?;
+            txn.open_table(index_table(&built(job).name()))?;
         }
     }
     Ok(())
@@ -1102,6 +1118,40 @@ mod tests {
             start: 2,
             end: Some(job.1),
         }));
+        drop(history);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tiers_bound_the_tables_of_each() {
+        assert_eq!(tiers(16, 25_000), [1_024]);
+        let all = tiers(TABLE_ROADS, Retention::ALL.roads.div_ceil(INDEX_TABLES));
+        assert_eq!(all.len(), 9);
+        assert!(all.windows(2).all(|pair| pair[1] == pair[0] * FANOUT));
+    }
+
+    #[test]
+    fn finishes_a_merge_of_a_tier_no_longer_kept() {
+        let dir = env::temp_dir().join(format!("seth-tx-untiered-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let history = small_tiers(&dir);
+        let mut number = 1;
+        while merging(&history).is_none_or(|(_, copied)| copied == 0) {
+            number += 1;
+            history.record(&[road(number)], 0).unwrap();
+        }
+        let (job, _) = merging(&history).unwrap();
+        drop(history);
+        let mut history = small_tiers(&dir);
+        history.tiers = vec![4];
+        for number in number + 1..=number + 8 {
+            history.record(&[road(number)], 0).unwrap();
+            finds_latest(&history, 2..=number);
+        }
+        assert_eq!(merging(&history), None);
+        let spans = read_spans(&history.db.begin_read().unwrap()).unwrap();
+        assert!(spans.contains(&built(job)), "{spans:?}");
         drop(history);
         fs::remove_dir_all(&dir).unwrap();
     }

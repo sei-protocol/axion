@@ -46,8 +46,8 @@ const KEEP_QCS: usize = 256;
 /// lane blocks and proposing. It always takes two roads.
 const MAX_ROAD_BLOCKS: u64 = 100;
 const MAX_LANE_BLOCKS: u64 = 1000;
-/// The most finalised roads that wait for `served` behind one whose headers
-/// are unknown, before that one is given up.
+/// The most finalised roads that wait for `served` behind one with an
+/// unknown header or a missing lane block, before that one is given up.
 const MAX_UNSERVED: usize = 1024;
 /// How long a member waits for a peer to give it a road it could not serve.
 const ASK_PEER: Duration = Duration::from_secs(2);
@@ -297,6 +297,13 @@ struct Unserved {
     index: u64,
     full: Option<FullCommitQc>,
     blocks: Vec<Option<Block>>,
+}
+
+impl Unserved {
+    /// Whether every header and lane block of the road is held.
+    fn complete(&self) -> bool {
+        self.full.is_some() && self.blocks.iter().all(Option::is_some)
+    }
 }
 
 /// Road `qc` with the headers and lane blocks of it that `st` holds. A header
@@ -593,24 +600,25 @@ impl Node {
         }
     }
 
-    /// Hands `served` the finalised roads whose headers are all known, in
-    /// order. A road with an unknown header holds back the ones after it,
-    /// until more than [`MAX_UNSERVED`] wait and it is given up.
+    /// Hands `served` the finalised roads whose headers and lane blocks are
+    /// all held, in order. An incomplete road holds back the ones after it,
+    /// until more than [`MAX_UNSERVED`] wait and it is not served at all.
     fn serve_known(&self, st: &mut State) {
         let mut added = false;
         while let Some(u) = st.unserved.front() {
-            if u.full.is_none() {
+            if !u.complete() {
                 if st.unserved.len() <= MAX_UNSERVED && st.unserved_bytes <= st.max_unserved_bytes {
                     break;
                 }
                 eprintln!(
-                    "warning: road {} is not served: a block header in it is unknown",
+                    "warning: road {} is not served: a lane block in it is missing",
                     u.index
                 );
             }
             let u = st.unserved.pop_front().expect("a road is waiting");
             st.unserved_bytes -= u.bytes();
-            let Some(full) = u.full else {
+            let complete = u.complete();
+            let Some(full) = u.full.filter(|_| complete) else {
                 continue;
             };
             if let Err(e) = self.lock_served().push_road(u.index, full, u.blocks) {
@@ -774,8 +782,8 @@ impl Node {
             blocks: Vec::new(),
         }));
         let road = served_road(st, index, &qc);
-        if road.full.is_none() {
-            eprintln!("warning: road {index} waits for a block header from another member");
+        if !road.complete() {
+            eprintln!("warning: road {index} waits for a lane block from another member");
         }
         st.unserved_bytes += road.bytes();
         st.unserved.push_back(road);
@@ -1047,27 +1055,37 @@ impl Node {
         Ok(())
     }
 
-    /// Fills in, from the member on `mux`, the first finalised road with an
-    /// unknown header: its FullCommitQC, and the lane blocks of it missing
-    /// here that the member holds. A peer that cannot is asked again later.
+    /// Fills in, from the member on `mux`, the first incomplete finalised
+    /// road: its FullCommitQC, and the lane blocks of it missing here that
+    /// the member holds. A peer that cannot is asked again later.
     async fn fill_from(&self, mux: &Mux) -> Result<()> {
         loop {
-            let (index, held) = self.unknown_road().await?;
-            if self.ask(mux, index, &held).await.is_err() {
+            let (index, full, held) = self.incomplete_road().await?;
+            let asked = self.ask(mux, index, full, &held).await;
+            if asked.is_err()
+                || self
+                    .lock()
+                    .unserved
+                    .front()
+                    .is_some_and(|u| u.index == index)
+            {
                 tokio::time::sleep(ASK_RETRY).await;
             }
         }
     }
 
-    /// Waits for a finalised road with an unknown header to reach the front
-    /// of `unserved`, returning it and which of its blocks are held.
-    async fn unknown_road(&self) -> Result<(u64, Vec<bool>)> {
+    /// Waits for an incomplete finalised road to reach the front of
+    /// `unserved`, returning it and which of its blocks are held.
+    async fn incomplete_road(&self) -> Result<(u64, Option<FullCommitQc>, Vec<bool>)> {
         loop {
             let mut changed = self.changed.subscribe();
             let found = {
                 let st = self.lock();
-                let u = st.unserved.front().filter(|u| u.full.is_none());
-                u.map(|u| (u.index, u.blocks.iter().map(Option::is_some).collect()))
+                let u = st.unserved.front().filter(|u| !u.complete());
+                u.map(|u| {
+                    let held = u.blocks.iter().map(Option::is_some).collect();
+                    (u.index, u.full.clone(), held)
+                })
             };
             if let Some(found) = found {
                 return Ok(found);
@@ -1076,30 +1094,20 @@ impl Node {
         }
     }
 
-    /// Asks the member on `mux` for road `index`'s FullCommitQC and for the
-    /// lane blocks of it not `held` here.
-    /// Asks the member on `mux` for road `index`'s FullCommitQC and the lane
-    /// blocks of it not `held`, keeping each block as it arrives. Each request
-    /// has [`ASK_PEER`] to be answered.
-    async fn ask(&self, mux: &Mux, index: u64, held: &[bool]) -> Result<()> {
-        let full = tokio::time::timeout(ASK_PEER, async {
-            giga::stream_full_commit_qcs(mux, index)
-                .await?
-                .recv_msg::<FullCommitQc>()
-                .await
-        });
-        let full = full.await.map_err(other)??;
-        let epoch = self
-            .epochs
-            .epoch(index)
-            .ok_or_else(|| other(format!("no committee for road {index}")))?;
-        let road = verify_full_commit_qc(&full, &epoch).map_err(other)?;
-        if road.index() != index {
-            return Err(other(format!(
-                "asked for road {index}, got {}",
-                road.index()
-            )));
-        }
+    /// Asks the member on `mux` for the lane blocks of road `index` not
+    /// `held`, and for its FullCommitQC unless `full` is known here, keeping
+    /// each block as it arrives. Each request has [`ASK_PEER`] to be answered.
+    async fn ask(
+        &self,
+        mux: &Mux,
+        index: u64,
+        full: Option<FullCommitQc>,
+        held: &[bool],
+    ) -> Result<()> {
+        let full = match full {
+            Some(full) => full,
+            None => self.ask_full_commit_qc(mux, index).await?,
+        };
         for (offset, h) in full.headers.iter().enumerate() {
             let Ok(want) = block_header_hash(h) else {
                 continue;
@@ -1123,14 +1131,38 @@ impl Node {
         Ok(())
     }
 
+    /// Asks the member on `mux` for road `index`'s FullCommitQC, from the
+    /// roads it serves.
+    async fn ask_full_commit_qc(&self, mux: &Mux, index: u64) -> Result<FullCommitQc> {
+        let full = tokio::time::timeout(ASK_PEER, async {
+            giga::stream_full_commit_qcs(mux, index)
+                .await?
+                .recv_msg::<FullCommitQc>()
+                .await
+        });
+        let full = full.await.map_err(other)??;
+        let epoch = self
+            .epochs
+            .epoch(index)
+            .ok_or_else(|| other(format!("no committee for road {index}")))?;
+        let road = verify_full_commit_qc(&full, &epoch).map_err(other)?;
+        if road.index() != index {
+            return Err(other(format!(
+                "asked for road {index}, got {}",
+                road.index()
+            )));
+        }
+        Ok(full)
+    }
+
     /// Keeps lane block `b`, at `offset` among the `len` headers of road
-    /// `index`, if that road still waits for its headers.
+    /// `index`, if that road still waits for a header or lane block.
     fn keep_block(&self, index: u64, len: usize, offset: usize, b: Block) {
         let st = &mut *self.lock();
         let Some(u) = st
             .unserved
             .front_mut()
-            .filter(|u| u.index == index && u.full.is_none())
+            .filter(|u| u.index == index && !u.complete())
         else {
             return;
         };
@@ -1406,7 +1438,14 @@ impl serve::Data for Node {
                 "lane block position without a road or offset",
             ));
         };
-        Ok(self.lock_served().block(index, offset).cloned())
+        if let Some(b) = self.lock_served().block(index, offset) {
+            return Ok(Some(b.clone()));
+        }
+        // Peers fill a road from the blocks each holds before any serves it.
+        let st = self.lock();
+        let u = st.unserved.iter().find(|u| u.index == index);
+        let b = u.and_then(|u| u.blocks.get(usize::try_from(offset).ok()?)?.clone());
+        Ok(b)
     }
 }
 
@@ -1428,20 +1467,30 @@ mod tests {
     use seth_p2p::verify::{Committee, Member};
     use tokio::task::JoinHandle;
 
-    /// Connects `a` to `b`, returning the tasks that serve the connection.
-    async fn link(a: Arc<Node>, b: Arc<Node>) -> Vec<JoinHandle<()>> {
+    /// Connects member `from` to `b`, returning its mux and the tasks that
+    /// serve the connection.
+    async fn dial(from: [u8; 32], b: Arc<Node>) -> (Mux, Vec<JoinHandle<()>>) {
         let (x, y) = tokio::io::duplex(1 << 20);
         let (x, y) = tokio::join!(SecretConnection::new(x), SecretConnection::new(y));
         let (x, y) = (x.unwrap(), y.unwrap());
         let (client, server) = (Mux::new(client_config()), Mux::new(server_config()));
         let (c, s) = (client.clone(), server.clone());
-        let (ka, kb) = (a.key, b.key);
-        vec![
+        let tasks = vec![
             tokio::spawn(async move { drop(c.run(x.reader, x.writer).await) }),
             tokio::spawn(async move { drop(s.run(y.reader, y.writer).await) }),
-            tokio::spawn(async move { drop(serve(&server, ka, b).await) }),
-            tokio::spawn(async move { drop(a.run_peer(client, kb).await) }),
-        ]
+            tokio::spawn(async move { drop(serve(&server, from, b).await) }),
+        ];
+        (client, tasks)
+    }
+
+    /// Connects `a` to `b`, returning the tasks that serve the connection.
+    async fn link(a: Arc<Node>, b: Arc<Node>) -> Vec<JoinHandle<()>> {
+        let kb = b.key;
+        let (client, mut tasks) = dial(a.key, b).await;
+        tasks.push(tokio::spawn(
+            async move { drop(a.run_peer(client, kb).await) },
+        ));
+        tasks
     }
 
     /// Connects a node outside the committee to `member`, returning its mux
@@ -1898,6 +1947,136 @@ mod tests {
             let b = next.await.expect("road is served").unwrap();
             assert_eq!(b.road.index(), road);
         }
+    }
+
+    /// The first road `node` serves with at least `min` lane blocks, its
+    /// FullCommitQC and those blocks.
+    async fn served_road_of(node: &Node, min: usize) -> (u64, FullCommitQc, Vec<Option<Block>>) {
+        let mut next = 0;
+        loop {
+            let full = serve::Data::full_commit_qc(node, next).await.unwrap();
+            let index = full.qc.as_ref().and_then(road_of).unwrap();
+            if full.headers.len() >= min {
+                let s = node.lock_served();
+                let blocks = (0..full.headers.len() as u64)
+                    .map(|o| s.block(index, o).cloned())
+                    .collect::<Vec<_>>();
+                assert!(blocks.iter().all(Option::is_some));
+                return (index, full, blocks);
+            }
+            next = index + 1;
+        }
+    }
+
+    /// Queues road `index` in `node`'s `unserved`, holding the lane blocks of
+    /// `blocks` whose offset `keep` accepts.
+    fn wait_with(
+        node: &Node,
+        index: u64,
+        full: &FullCommitQc,
+        blocks: &[Option<Block>],
+        keep: impl Fn(usize) -> bool,
+    ) {
+        let u = Unserved {
+            index,
+            full: Some(full.clone()),
+            blocks: blocks
+                .iter()
+                .enumerate()
+                .map(|(o, b)| b.clone().filter(|_| keep(o)))
+                .collect(),
+        };
+        let mut st = node.lock();
+        st.unserved_bytes += u.bytes();
+        st.unserved.push_back(u);
+        node.serve_known(&mut st);
+    }
+
+    /// Waits until `member` serves road `index` with lane blocks `want`.
+    async fn until_served(member: &Node, index: u64, want: &[Option<Block>]) {
+        let served = || -> Vec<_> {
+            let s = member.lock_served();
+            (0..want.len() as u64)
+                .map(|o| s.block(index, o).cloned())
+                .collect()
+        };
+        let filled = async {
+            while served() != want {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), filled)
+            .await
+            .expect("the member serves every lane block of the road");
+    }
+
+    /// A member that holds a road's headers but none of its lane blocks
+    /// serves the road only once a peer has supplied every block.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_serves_the_lane_blocks_it_missed() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let up = start(&net, 0..3).await;
+        let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+        let peer = up[0].0.clone();
+        let (index, full, want) = served_road_of(&peer, 1).await;
+        let member = net.open(3);
+        wait_with(&member, index, &full, &want, |_| false);
+        let (mux, _tasks) = dial(member.key, peer).await;
+        let m = member.clone();
+        let _fill = tokio::spawn(async move { drop(m.fill_from(&mux).await) });
+        until_served(&member, index, &want).await;
+    }
+
+    /// A member that gives up a road with a missing lane block does not
+    /// serve it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_does_not_serve_a_road_it_gives_up_incomplete() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let up = start(&net, 0..3).await;
+        let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+        let (index, full, want) = served_road_of(&up[0].0, 1).await;
+        let member = net.open(3);
+        let mut st = member.lock();
+        st.unserved
+            .extend((index..=index + MAX_UNSERVED as u64).map(|i| Unserved {
+                index: i,
+                full: (i == index).then(|| full.clone()),
+                blocks: vec![None; want.len()],
+            }));
+        member.serve_known(&mut st);
+        assert_eq!(st.unserved.front().map(|u| u.index), Some(index + 1));
+        assert_eq!(member.lock_served().next(), None);
+    }
+
+    /// A member fills a road from peers that each hold some of its lane
+    /// blocks and serve none of it yet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_fills_a_road_from_peers_holding_parts_of_it() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let up = start(&net, 0..3).await;
+        let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+        let (index, full, want) = served_road_of(&up[0].0, 2).await;
+        let member = net.open(3);
+        wait_with(&member, index, &full, &want, |_| false);
+        let (mut _dirs, mut _tasks) = (Vec::new(), Vec::new());
+        for part in 0..2 {
+            let dir = tempfile::tempdir().unwrap();
+            let peer = Node::open(Config {
+                dir: dir.path().to_path_buf(),
+                ..net.config(3)
+            })
+            .unwrap();
+            wait_with(&peer, index, &full, &want, |o| o % 2 == part);
+            let (mux, tasks) = dial(member.key, peer).await;
+            let m = member.clone();
+            _tasks.extend(tasks);
+            _tasks.push(tokio::spawn(async move { drop(m.fill_from(&mux).await) }));
+            _dirs.push(dir);
+        }
+        until_served(&member, index, &want).await;
     }
 
     /// A member that stops mid-run and reopens from its records rejoins.

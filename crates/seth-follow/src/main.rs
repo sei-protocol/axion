@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::net::SocketAddr;
+use std::num::NonZero;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -679,11 +680,22 @@ impl<T> Drop for Aborting<T> {
     }
 }
 
-/// The pool that hashes a road while the next one executes: as many threads
-/// as execution, which waits on the seal with fewer, up to the 8 measured.
+/// The most threads in the pool that hashes a road while the next one
+/// executes, unless `SETH_SEAL_THREADS` says otherwise. On 16 CPUs, 16
+/// execution threads with 8 sealing ones beat 16 inline and 12 with 4: with
+/// fewer, execution waits on the seal.
+const SEAL_THREADS: usize = 8;
+
 fn sealer() -> std::result::Result<ThreadPool, String> {
+    let threads = match env::var("SETH_SEAL_THREADS") {
+        Ok(threads) => threads
+            .parse::<NonZero<usize>>()
+            .map_err(|e| format!("SETH_SEAL_THREADS: {e}"))?
+            .get(),
+        Err(_) => cores().min(SEAL_THREADS),
+    };
     ThreadPoolBuilder::new()
-        .num_threads(rayon::current_num_threads().min(8))
+        .num_threads(threads)
         .thread_name(|i| format!("seal-{i}"))
         .build()
         .map_err(|e| format!("sealing threads: {e}"))
@@ -878,12 +890,15 @@ fn fail_read<T>(e: impl std::fmt::Display) -> Option<T> {
 /// to 16 threads, the CPUs a validator's pod requests.
 const EXEC_THREADS: usize = 16;
 
+fn cores() -> usize {
+    thread::available_parallelism().map_or(1, NonZero::get)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     if env::var_os("RAYON_NUM_THREADS").is_none() {
-        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         let _ = rayon::ThreadPoolBuilder::new()
-            .num_threads(cores.min(EXEC_THREADS))
+            .num_threads(cores().min(EXEC_THREADS))
             .build_global();
     }
     match run().await {
@@ -1505,6 +1520,13 @@ mod tests {
     use seth_state_layout::flat::{self, Write};
     use seth_state_layout::{balance_key, nonce_key, storage_key};
     use seth_validator::mempool::Refused;
+
+    #[test]
+    fn sizes_the_sealer_apart_from_execution() {
+        let execution = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let sealer = execution.install(sealer).unwrap();
+        assert_eq!(sealer.current_num_threads(), cores().min(SEAL_THREADS));
+    }
 
     #[test]
     fn keeps_every_road_for_history_all() {

@@ -1074,7 +1074,7 @@ impl Node {
     }
 
     /// Keeps lane block `b`, at `offset` among the `len` headers of road
-    /// `index`, if that road still waits for its headers.
+    /// `index`, if that road still waits for a header or lane block.
     fn keep_block(&self, index: u64, len: usize, offset: usize, b: Block) {
         let st = &mut *self.lock();
         let Some(u) = st
@@ -1722,47 +1722,54 @@ mod tests {
         }
     }
 
-    /// A member that holds a road's headers but none of its lane blocks
-    /// serves the road only once a peer has supplied every block.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_member_serves_the_lane_blocks_it_missed() {
-        let _one = COMMITTEE.lock().await;
-        let net = Net::new();
-        let up = start(&net, 0..3).await;
-        let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
-        let peer = up[0].0.clone();
+    /// The first road `node` serves with at least `min` lane blocks, its
+    /// FullCommitQC and those blocks.
+    async fn served_road_of(node: &Node, min: usize) -> (u64, FullCommitQc, Vec<Option<Block>>) {
         let mut next = 0;
-        let (index, full) = loop {
-            let full = serve::Data::full_commit_qc(&*peer, next).await.unwrap();
+        loop {
+            let full = serve::Data::full_commit_qc(node, next).await.unwrap();
             let index = full.qc.as_ref().and_then(road_of).unwrap();
-            if !full.headers.is_empty() {
-                break (index, full);
+            if full.headers.len() >= min {
+                let s = node.lock_served();
+                let blocks = (0..full.headers.len() as u64)
+                    .map(|o| s.block(index, o).cloned())
+                    .collect::<Vec<_>>();
+                assert!(blocks.iter().all(Option::is_some));
+                return (index, full, blocks);
             }
             next = index + 1;
-        };
-        let offsets = 0..full.headers.len() as u64;
-        let want: Vec<_> = offsets
-            .clone()
-            .map(|o| peer.lock_served().block(index, o).cloned())
-            .collect();
-        assert!(want.iter().all(Option::is_some));
-        let member = net.open(3);
-        {
-            let mut st = member.lock();
-            st.unserved.push_back(Unserved {
-                index,
-                blocks: vec![None; full.headers.len()],
-                full: Some(full),
-            });
-            member.serve_known(&mut st);
         }
-        let (mux, _tasks) = dial(member.key, peer).await;
-        let m = member.clone();
-        let _fill = tokio::spawn(async move { drop(m.fill_from(&mux).await) });
+    }
+
+    /// Queues road `index` in `node`'s `unserved`, holding the lane blocks of
+    /// `blocks` whose offset `keep` accepts.
+    fn wait_with(
+        node: &Node,
+        index: u64,
+        full: &FullCommitQc,
+        blocks: &[Option<Block>],
+        keep: impl Fn(usize) -> bool,
+    ) {
+        let u = Unserved {
+            index,
+            full: Some(full.clone()),
+            blocks: blocks
+                .iter()
+                .enumerate()
+                .map(|(o, b)| b.clone().filter(|_| keep(o)))
+                .collect(),
+        };
+        let mut st = node.lock();
+        st.unserved_bytes += u.bytes();
+        st.unserved.push_back(u);
+        node.serve_known(&mut st);
+    }
+
+    /// Waits until `member` serves road `index` with lane blocks `want`.
+    async fn until_served(member: &Node, index: u64, want: &[Option<Block>]) {
         let served = || -> Vec<_> {
             let s = member.lock_served();
-            offsets
-                .clone()
+            (0..want.len() as u64)
                 .map(|o| s.block(index, o).cloned())
                 .collect()
         };
@@ -1776,6 +1783,24 @@ mod tests {
             .expect("the member serves every lane block of the road");
     }
 
+    /// A member that holds a road's headers but none of its lane blocks
+    /// serves the road only once a peer has supplied every block.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_serves_the_lane_blocks_it_missed() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let up = start(&net, 0..3).await;
+        let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+        let peer = up[0].0.clone();
+        let (index, full, want) = served_road_of(&peer, 1).await;
+        let member = net.open(3);
+        wait_with(&member, index, &full, &want, |_| false);
+        let (mux, _tasks) = dial(member.key, peer).await;
+        let m = member.clone();
+        let _fill = tokio::spawn(async move { drop(m.fill_from(&mux).await) });
+        until_served(&member, index, &want).await;
+    }
+
     /// A member fills a road from peers that each hold some of its lane
     /// blocks and serve none of it yet.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1784,36 +1809,10 @@ mod tests {
         let net = Net::new();
         let up = start(&net, 0..3).await;
         let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
-        let source = up[0].0.clone();
-        let mut next = 0;
-        let (index, full) = loop {
-            let full = serve::Data::full_commit_qc(&*source, next).await.unwrap();
-            let index = full.qc.as_ref().and_then(road_of).unwrap();
-            if full.headers.len() >= 2 {
-                break (index, full);
-            }
-            next = index + 1;
-        };
-        let offsets = 0..full.headers.len() as u64;
-        let want: Vec<_> = offsets
-            .clone()
-            .map(|o| source.lock_served().block(index, o).cloned())
-            .collect();
-        assert!(want.iter().all(Option::is_some));
-        let wait = |node: &Node, keep: &dyn Fn(usize) -> bool| {
-            let blocks = want.iter().enumerate();
-            let u = Unserved {
-                index,
-                full: Some(full.clone()),
-                blocks: blocks.map(|(o, b)| b.clone().filter(|_| keep(o))).collect(),
-            };
-            let mut st = node.lock();
-            st.unserved_bytes += u.bytes();
-            st.unserved.push_back(u);
-        };
+        let (index, full, want) = served_road_of(&up[0].0, 2).await;
         let member = net.open(3);
-        wait(&member, &|_| false);
-        let (mut dirs, mut _tasks) = (Vec::new(), Vec::new());
+        wait_with(&member, index, &full, &want, |_| false);
+        let (mut _dirs, mut _tasks) = (Vec::new(), Vec::new());
         for part in 0..2 {
             let dir = tempfile::tempdir().unwrap();
             let peer = Node::open(Config {
@@ -1821,28 +1820,14 @@ mod tests {
                 ..net.config(3)
             })
             .unwrap();
-            wait(&peer, &|o| o % 2 == part);
+            wait_with(&peer, index, &full, &want, |o| o % 2 == part);
             let (mux, tasks) = dial(member.key, peer).await;
             let m = member.clone();
             _tasks.extend(tasks);
             _tasks.push(tokio::spawn(async move { drop(m.fill_from(&mux).await) }));
-            dirs.push(dir);
+            _dirs.push(dir);
         }
-        let served = || -> Vec<_> {
-            let s = member.lock_served();
-            offsets
-                .clone()
-                .map(|o| s.block(index, o).cloned())
-                .collect()
-        };
-        let filled = async {
-            while served() != want {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(10), filled)
-            .await
-            .expect("the member serves every lane block of the road");
+        until_served(&member, index, &want).await;
     }
 
     /// A member that stops mid-run and reopens from its records rejoins.

@@ -42,6 +42,11 @@ const SEGMENT_SIZE: u64 = 64 << 20;
 const KEEP_QCS: usize = 256;
 /// Own app votes kept to serve peers that reconnect.
 const KEEP_APP_VOTES: usize = 64;
+/// As in sei-tendermint's data state: the most finalised roads without an
+/// AppQC, and lane blocks in them, a member holds before it stops producing
+/// lane blocks and proposing. It always takes two roads.
+const MAX_ROAD_BLOCKS: u64 = 100;
+const MAX_LANE_BLOCKS: u64 = 1000;
 /// Refused consensus messages kept to retry in the next epoch.
 const KEEP_REFUSED: usize = 256;
 
@@ -254,6 +259,26 @@ fn served_road(st: &State, qc: &CommitQc) -> Option<(FullCommitQc, Vec<Option<Bl
     };
     verify_full_commit_qc(&full, &st.epoch).ok()?;
     Some((full, blocks))
+}
+
+/// Whether `st` has room for another finalised road: fewer than
+/// [`MAX_ROAD_BLOCKS`] roads without an AppQC and at most [`MAX_LANE_BLOCKS`]
+/// lane blocks in them, or fewer than two such roads.
+fn has_room(st: &State) -> bool {
+    let unchecked = st.consensus.index().saturating_sub(st.app.next());
+    let lane_blocks: u64 = st
+        .qcs
+        .iter()
+        .filter(|q| road_of(q).is_some_and(|r| r >= st.app.next()))
+        .map(|q| {
+            let header = q.vote.as_ref().and_then(|v| v.header.as_ref());
+            let ranges = st.epoch.committee.members().iter().map(|m| {
+                lane_range(header, (m.key, m.joined)).map_or(0, |(first, next, _)| next - first)
+            });
+            ranges.sum::<u64>()
+        })
+        .sum();
+    unchecked < 2 || (unchecked < MAX_ROAD_BLOCKS && lane_blocks <= MAX_LANE_BLOCKS)
 }
 
 fn road_of(qc: &CommitQc) -> Option<u64> {
@@ -751,7 +776,7 @@ impl Node {
             let written = {
                 let mut st = self.lock();
                 let st = &mut *st;
-                if !st.mempool.is_empty() && st.lanes.has_capacity() {
+                if !st.mempool.is_empty() && st.lanes.has_capacity() && has_room(st) {
                     let payload = st.mempool.seal(SystemTime::now());
                     let block = st.lanes.produce(payload).map_err(other)?;
                     let written = self.write(st, &block)?;
@@ -769,6 +794,9 @@ impl Node {
             }
             let mut st = self.lock();
             let st = &mut *st;
+            if !has_room(st) {
+                continue;
+            }
             let qcs = st.tally.usable();
             if let Some(p) = st
                 .consensus
@@ -1275,6 +1303,24 @@ mod tests {
         assert_eq!(stats.lane_blocks.load(Relaxed), 1);
         assert_eq!(stats.lane_blocks_final.load(Relaxed), 1);
         assert!(stats.roads.load(Relaxed) > 0);
+    }
+
+    /// With no AppQC, members stop at the roads sei-tendermint's data state
+    /// holds, and go on once one forms.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn members_wait_for_an_app_qc_after_a_hundred_roads() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let up = start(&net, 0..4).await;
+        let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+        reach(&up[0].0, MAX_ROAD_BLOCKS - 2).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let held = up.iter().map(|(n, _)| n.index()).max().unwrap();
+        assert!(held <= MAX_ROAD_BLOCKS + 1, "finalised up to road {held}");
+        for (n, _) in &up[..3] {
+            n.app_vote(50, [5; 32]);
+        }
+        reach(&up[0].0, MAX_ROAD_BLOCKS + 20).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

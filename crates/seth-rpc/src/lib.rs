@@ -336,6 +336,7 @@ pub async fn serve<C: Chain>(
     rpc: Arc<Rpc<C>>,
     addr: SocketAddr,
 ) -> std::io::Result<(SocketAddr, ServerHandle)> {
+    let module = module(rpc).map_err(std::io::Error::other)?;
     let config = ServerConfig::builder()
         .set_id_provider(RandomStringIdProvider::new(16))
         .max_connections(MAX_CONNECTIONS)
@@ -343,7 +344,6 @@ pub async fn serve<C: Chain>(
         .build();
     let server = Server::builder().set_config(config).build(addr).await?;
     let addr = server.local_addr()?;
-    let module = module(rpc).map_err(std::io::Error::other)?;
     Ok((addr, server.start(module)))
 }
 

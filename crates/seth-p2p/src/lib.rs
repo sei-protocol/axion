@@ -10,4 +10,5 @@ pub mod handshake;
 pub mod mux;
 pub mod secret;
 pub mod serve;
+pub mod tcp;
 pub mod verify;

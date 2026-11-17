@@ -54,8 +54,11 @@ pub fn entry_hash(key: &[u8], value: &[u8]) -> Option<EntryHash> {
         target_endian = "little"
     ))]
     if framed.len() <= xof::CHUNK_LEN {
+        #[expect(unsafe_code, reason = "this build enables NEON")]
         // SAFETY: this target has NEON.
-        unsafe { xof::fill(&framed, &mut limbs) };
+        unsafe {
+            xof::fill(&framed, &mut limbs)
+        };
         return Some(EntryHash(limbs));
     }
     let mut output = [0u8; 2048];

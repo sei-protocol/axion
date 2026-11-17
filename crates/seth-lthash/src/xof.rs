@@ -135,8 +135,11 @@ fn store(v: &[uint32x4_t; 16], out: &mut [u16; 128]) {
         ];
         for (lane, words) in blocks.into_iter().enumerate() {
             let out: &mut [u16; 8] = (&mut out[32 * lane + 2 * w..][..8]).try_into().unwrap();
+            #[expect(unsafe_code, reason = "NEON stores eight limbs into the output slice")]
             // SAFETY: `out` is 8 writable u16s, the 16 bytes stored.
-            unsafe { vst1q_u16(out.as_mut_ptr(), vreinterpretq_u16_u64(words)) };
+            unsafe {
+                vst1q_u16(out.as_mut_ptr(), vreinterpretq_u16_u64(words))
+            };
         }
     }
 }
@@ -182,8 +185,11 @@ mod tests {
                 .finalize_xof()
                 .fill(&mut want);
             let mut got = [0u16; 1024];
+            #[expect(unsafe_code, reason = "this build enables NEON")]
             // SAFETY: this target has NEON.
-            unsafe { fill(&input[..len], &mut got) };
+            unsafe {
+                fill(&input[..len], &mut got)
+            };
             let got: Vec<u8> = got.iter().flat_map(|l| l.to_le_bytes()).collect();
             assert_eq!(got, want, "input of {len} bytes");
         }

@@ -387,7 +387,7 @@ async fn request(
     client.request(method, params).await
 }
 
-/// Runs `tx` on the head state as if in the next block, without keeping its
+/// Runs `tx` on the head state in the head block's context, without keeping its
 /// effects. `balances` replace the balances of the given accounts.
 ///
 /// A run takes the chain lock only for each state read, so it does not hold

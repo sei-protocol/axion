@@ -978,6 +978,8 @@ impl Node {
         }
     }
 
+    /// Waits for a finalised road with an unknown header to reach the front
+    /// of `unserved`, returning it and which of its blocks are held.
     async fn unknown_road(&self) -> Result<(u64, Vec<bool>)> {
         loop {
             let mut changed = self.changed.subscribe();

@@ -1887,6 +1887,10 @@ mod tests {
         holder.join().unwrap();
         let hash = alloy_primitives::keccak256(transfer(&key, 3)).0;
         assert_eq!(rpc.chain().senders.take(&hash), Some(sender));
+        // A transaction the RPC did not decode has its sender recovered here.
+        let submitted = seth_rpc::Chain::submit(&*rpc.chain(), transfer(&key, 4));
+        assert!(submitted.is_ok(), "{submitted:?}");
+        assert_eq!(count("pending").await.unwrap(), json!("0x5"));
 
         // Once the pool has seen a road execute, a view from before it
         // admits nothing.

@@ -90,6 +90,41 @@ pub fn decode_with(
     })
 }
 
+/// Raw EIP-2718 bytes and their decoding, which only [`Signed::decode`] builds.
+///
+/// ```compile_fail
+/// fn forge(raw: Vec<u8>, tx: seth_evm_tx::DecodedTx) -> seth_evm_tx::Signed {
+///     seth_evm_tx::Signed { raw, tx }
+/// }
+/// ```
+#[derive(Debug)]
+pub struct Signed {
+    raw: Vec<u8>,
+    tx: DecodedTx,
+}
+
+impl Signed {
+    /// [`decode`]s `raw`, or gives it back with why it does not decode.
+    pub fn decode(raw: Vec<u8>) -> Result<Self, (Vec<u8>, TxError)> {
+        match decode(&raw) {
+            Ok(tx) => Ok(Self { raw, tx }),
+            Err(e) => Err((raw, e)),
+        }
+    }
+
+    pub fn raw(&self) -> &[u8] {
+        &self.raw
+    }
+
+    pub fn tx(&self) -> &DecodedTx {
+        &self.tx
+    }
+
+    pub fn into_parts(self) -> (Vec<u8>, DecodedTx) {
+        (self.raw, self.tx)
+    }
+}
+
 /// Admission rule of the reference test application (chapter 03 §3.1):
 /// a legacy transaction MUST be protected and every chain ID
 /// MUST be the network's.
@@ -509,6 +544,26 @@ mod tests {
         TxEnvelope::Eip1559(signed).encode_2718(&mut raw);
         raw.push(0);
         assert!(matches!(decode(&raw), Err(TxError::Rlp(_))));
+    }
+
+    #[test]
+    fn signed_keeps_the_bytes_it_decoded() {
+        let signer = key(0x01);
+        let tx = TxLegacy {
+            chain_id: Some(CHAIN_ID),
+            gas_limit: 21_000,
+            ..TxLegacy::default()
+        };
+        let hash = tx.signature_hash();
+        let (raw, decoded) = roundtrip(TxEnvelope::Legacy(tx.into_signed(ecdsa(&signer, hash))));
+        let signed = crate::Signed::decode(raw.clone()).expect("decode");
+        assert_eq!(signed.raw(), &raw[..]);
+        assert_eq!(signed.tx().hash, decoded.hash);
+        assert_eq!(signed.tx().sender, sender_of(&signer));
+        assert_eq!(signed.into_parts().0, raw);
+        let (back, e) = crate::Signed::decode(vec![0xc0]).unwrap_err();
+        assert_eq!(back, [0xc0]);
+        assert!(matches!(e, TxError::Rlp(_)));
     }
 
     #[test]

@@ -41,8 +41,6 @@ use crate::stats::Stats;
 const SEGMENT_SIZE: u64 = 64 << 20;
 /// CommitQCs kept to serve peers catching up.
 const KEEP_QCS: usize = 256;
-/// Own app votes kept to serve peers that reconnect.
-const KEEP_APP_VOTES: usize = 64;
 /// As in sei-tendermint's data state: the most finalised roads without an
 /// AppQC, and lane blocks in them, a member holds before it stops producing
 /// lane blocks and proposing. It always takes two roads.
@@ -199,6 +197,8 @@ struct State {
     max_unserved_bytes: usize,
     /// This member's votes for the lane blocks it holds.
     lane_votes: Vec<SignedBlockHeader>,
+    /// This member's votes for the roads without an AppQC, to serve peers
+    /// that connect.
     app_votes: VecDeque<SignedAppVote>,
     /// The latest message of each kind sent, for peers that reconnect.
     last: [Option<ConsensusMsg>; 5],
@@ -380,6 +380,13 @@ fn room(st: &State, index: u64) -> bool {
     unchecked < 2 || (unchecked < MAX_ROAD_BLOCKS && lane_blocks <= MAX_LANE_BLOCKS)
 }
 
+fn vote_road(v: &SignedAppVote) -> u64 {
+    v.msg
+        .as_ref()
+        .and_then(|m| m.road_index)
+        .unwrap_or_default()
+}
+
 fn road_of(qc: &CommitQc) -> Option<u64> {
     qc.vote.as_ref()?.header.as_ref()?.index
 }
@@ -506,7 +513,11 @@ impl Node {
             inner,
         )
         .map_err(other)?;
-        let app = AppVotes::new(epoch.clone(), consensus.index().saturating_sub(1));
+        let app = AppVotes::new(
+            epoch.clone(),
+            consensus.index().saturating_sub(1),
+            consensus.index(),
+        );
         let committee = RwLock::new(Arc::new(epoch.committee.clone()));
         let state = State {
             epoch,
@@ -559,9 +570,9 @@ impl Node {
         Ok(node)
     }
 
-    /// Keeps the AppQC an app vote completed, if any, to serve.
-    fn keep_app_qc<E>(&self, qc: std::result::Result<Option<AppQc>, E>) {
-        let Ok(Some(qc)) = qc else {
+    /// Keeps a new AppQC, if any, to serve.
+    fn keep_app_qc(&self, qc: Option<AppQc>) {
+        let Some(qc) = qc else {
             return;
         };
         if let Some(road) = qc.vote.as_ref().and_then(|v| v.road_index) {
@@ -688,9 +699,10 @@ impl Node {
         };
         let v = app::vote(&self.seed, epoch.index, road, app_hash);
         let mut st = self.lock();
-        let qc = st.app.push(&v);
+        let qc = st.app.push(&v).ok().flatten();
         self.keep_app_qc(qc);
-        if st.app_votes.len() == KEEP_APP_VOTES {
+        let checked = st.app.next();
+        while st.app_votes.front().is_some_and(|v| vote_road(v) < checked) {
             st.app_votes.pop_front();
         }
         st.app_votes.push_back(v.clone());
@@ -796,6 +808,8 @@ impl Node {
         st.qcs.push_back(qc);
         Stats::bump(&self.stats.roads);
         self.stats.road.store(index, Relaxed);
+        let app_qc = st.app.finalise(index + 1);
+        self.keep_app_qc(app_qc);
         if index + 1 == st.epoch.next_road {
             let road = index + 1;
             let next = self
@@ -824,7 +838,11 @@ impl Node {
             None,
         )
         .map_err(other)?;
-        st.app = AppVotes::new(epoch.clone(), st.app.next());
+        let app = AppVotes::new(epoch.clone(), st.app.next(), st.consensus.index());
+        for v in std::mem::replace(&mut st.app, app).into_ahead() {
+            let qc = st.app.push(&v).ok().flatten();
+            self.keep_app_qc(qc);
+        }
         *self
             .committee
             .write()
@@ -1162,7 +1180,7 @@ impl Node {
         loop {
             if let Some(v) = s.recv_msg::<AppVote>().await?.app_vote {
                 let mut st = self.lock();
-                let qc = st.app.push(&v);
+                let qc = st.app.push(&v).ok().flatten();
                 self.keep_app_qc(qc);
             }
         }
@@ -1191,7 +1209,7 @@ impl Node {
         }
         st.app.prune(road + 1);
         drop(st);
-        self.keep_app_qc(Ok::<_, ()>(Some(qc)));
+        self.keep_app_qc(Some(qc));
     }
 
     async fn take_commit_qcs(&self, mux: &Mux) -> Result<()> {
@@ -1688,7 +1706,7 @@ mod tests {
         let (n, peer) = (net.open(0), net.open(1));
         let road = 50;
         let epoch = n.epochs.epoch(road).unwrap();
-        let mut votes = AppVotes::new(epoch.clone(), road);
+        let mut votes = AppVotes::new(epoch.clone(), road, u64::MAX);
         let qc = net.seeds[..3]
             .iter()
             .find_map(|s| {
@@ -1697,7 +1715,7 @@ mod tests {
                     .unwrap()
             })
             .unwrap();
-        peer.keep_app_qc(Ok::<_, ()>(Some(qc)));
+        peer.keep_app_qc(Some(qc));
         let _tasks = link(n.clone(), peer).await;
         let moved = async {
             while n.lock().app.next() <= road {
@@ -1707,6 +1725,42 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), moved)
             .await
             .expect("the member moves past the road");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_vote_for_a_road_not_finalised_counts_at_its_commit_qc() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let up = start(&net, 0..4).await;
+        let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+        let n = &up[0].0;
+        let road = road_of(&reach(n, 1).await).unwrap() + 30;
+        for (m, _) in &up[1..] {
+            m.app_vote(road, [5; 32]);
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while n.lock().app.signers(road) < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the peers' votes are held");
+        assert!(
+            n.index() <= road,
+            "the votes are held before road {road} is finalised"
+        );
+        reach(n, road).await;
+        let st = n.lock();
+        assert_eq!((st.app.next(), st.app.signers(road)), (road + 1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_member_serves_its_votes_for_every_road_without_an_app_qc() {
+        let n = Net::new().open(0);
+        for road in 0..100 {
+            n.app_vote(road, [5; 32]);
+        }
+        assert_eq!(serve::Validator::app_votes(&*n).held.len(), 100);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -102,8 +102,8 @@ pub trait Admission: Send + Sync {
     fn refusal(&self) -> Option<&'static str>;
     /// As [`Chain::owner`].
     fn owner(&self, sender: &[u8; 20]) -> Option<String>;
-    /// As [`Chain::submit`].
-    fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String>;
+    /// As [`Chain::submit`], where `tx` is `raw` decoded, if it decodes.
+    fn submit(&self, raw: Vec<u8>, tx: Option<DecodedTx>) -> Result<[u8; 32], String>;
     /// The nonce of `sender` in the head state.
     fn nonce(&self, sender: &[u8; 20]) -> u64;
     /// As [`Chain::pending_nonce`].
@@ -768,7 +768,8 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
                         return Err(failed(refusal));
                     }
                     // A transaction without a sender is the chain's to refuse.
-                    if let Ok(tx) = decode(&raw) {
+                    let tx = decode(&raw).ok();
+                    if let Some(tx) = &tx {
                         let asked =
                             rpc.ask_owner(&tx.sender, "eth_sendRawTransaction", vec![data(&raw)]);
                         if let Some(answer) = asked.await {
@@ -777,7 +778,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
                     }
                     if let Some(admission) = &rpc.admission {
                         return admission
-                            .submit(raw)
+                            .submit(raw, tx)
                             .map(|hash| data(&hash))
                             .map_err(failed);
                     }

@@ -252,10 +252,9 @@ impl seth_rpc::Admission for Gate {
         self.routes.get(&owner).cloned()
     }
 
-    fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String> {
+    fn submit(&self, raw: Vec<u8>, tx: Option<DecodedTx>) -> Result<[u8; 32], String> {
         let node = self.validator.as_ref().ok_or(REFUSAL)?;
-        // Giga roads execute at a zero base fee.
-        let tx = seth_executor::admit(&raw, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
+        let tx = self.admit(&raw, tx)?;
         let gas = tx.gas_limit();
         let cost = cost(&tx)?;
         // A view read before a road that the pool has since seen execute is
@@ -307,6 +306,16 @@ impl seth_rpc::Admission for Gate {
 }
 
 impl Gate {
+    /// Checks `raw`, decoded as `tx` if it was, for this node's lane.
+    fn admit(&self, raw: &[u8], tx: Option<DecodedTx>) -> Result<DecodedTx, String> {
+        // Giga roads execute at a zero base fee.
+        match tx {
+            Some(tx) => seth_executor::admit_decoded(tx, &self.evm, 0),
+            None => seth_executor::admit(raw, &self.evm, 0),
+        }
+        .map_err(|e| format!("{e:?}"))
+    }
+
     /// The balance of `address` in `view`, or what an absent account holds:
     /// its `evm_alloc` balance until the alloc's road has executed.
     fn balance_in(&self, view: &View, address: Address) -> U256 {
@@ -450,6 +459,21 @@ mod tests {
             sender: SENDER.into_array(),
             tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
         }
+    }
+
+    #[test]
+    fn admits_a_decoded_transaction_without_decoding_it_again() {
+        let key = k256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+        let raw = crate::tests::transfer(&key, 0);
+        let gate = admission(None, None);
+        let tx = seth_executor::admit(&raw, &gate.evm, 0).unwrap();
+        assert_eq!(gate.admit(&raw, None).unwrap().sender, tx.sender);
+        let known = DecodedTx {
+            sender: [9; 20],
+            ..tx
+        };
+        assert_eq!(gate.admit(&raw, Some(known)).unwrap().sender, [9; 20]);
+        assert!(gate.admit(&[0x02], None).is_err());
     }
 
     #[test]

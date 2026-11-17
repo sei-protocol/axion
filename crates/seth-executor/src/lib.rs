@@ -1001,6 +1001,18 @@ pub fn admit(raw: &[u8], chain: &ChainSpec, base_fee: u64) -> Result<DecodedTx, 
     Ok(tx)
 }
 
+/// [`admit`] for a transaction already decoded, so its sender is not
+/// recovered again.
+pub fn admit_decoded(
+    tx: DecodedTx,
+    chain: &ChainSpec,
+    base_fee: u64,
+) -> Result<DecodedTx, BlockError> {
+    let tx = validate_decoded(0, tx, chain)?;
+    check_gas_price(0, &tx, base_fee, chain)?;
+    Ok(tx)
+}
+
 /// Executes a block of transactions [`decode_block`] decoded on `state`
 /// without changing it.
 pub fn plan_decoded(
@@ -1706,6 +1718,14 @@ mod tests {
         assert!(admit(&raw, &chain(713_715, 2), 0).is_err());
         assert!(admit(&raw, &chain(1, 0), 0).is_err());
         assert!(admit(&[0x02], &chain(713_715, 0), 0).is_err());
+        let decoded = || DecodedTx {
+            sender: [9; 20],
+            ..seth_evm_tx::decode(&raw).unwrap()
+        };
+        let admitted = admit_decoded(decoded(), &chain(713_715, 0), 0).unwrap();
+        assert_eq!(admitted.sender, [9; 20]);
+        assert!(admit_decoded(decoded(), &chain(713_715, 2), 0).is_err());
+        assert!(admit_decoded(decoded(), &chain(1, 0), 0).is_err());
     }
 
     fn signed_transfer() -> (Vec<u8>, [u8; 20]) {

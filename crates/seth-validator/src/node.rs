@@ -1219,9 +1219,8 @@ impl Node {
     }
 
     /// Takes the AppQCs the member on `mux` serves, so a member that missed
-    /// the votes for a road still moves past it. A stream the member ends at a
-    /// road it holds no AppQC for is opened again from the first road then
-    /// without one here.
+    /// the votes for a road still moves past it. A stream the member ends, at a
+    /// road it holds no AppQC for, is opened again after `ASK_RETRY`.
     async fn take_app_qcs(&self, mux: &Mux) -> Result<()> {
         loop {
             let next = self.lock().app.next();

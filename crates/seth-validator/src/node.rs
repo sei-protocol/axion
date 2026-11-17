@@ -362,8 +362,7 @@ fn served_road(st: &State, index: u64, qc: &CommitQc) -> Unserved {
 /// Whether `st` has room for another finalised road: fewer than
 /// [`MAX_ROAD_BLOCKS`] roads without an AppQC and at most [`MAX_LANE_BLOCKS`]
 /// lane blocks in them, or fewer than two such roads. The count starts again
-/// when a member opens and when it enters an epoch, as neither keeps the votes
-/// for the roads before.
+/// when a member opens, as it keeps no votes for the roads before.
 fn has_room(st: &State) -> bool {
     room(st, st.consensus.index())
 }

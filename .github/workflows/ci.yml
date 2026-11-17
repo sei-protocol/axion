@@ -80,9 +80,14 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy on the lattice crate
+        run: cargo clippy -p seth-lthash --all-targets --all-features -- -D warnings
 
       - name: Run lattice tests and spec vectors
         run: cargo test -p seth-lthash -p seth-conformance

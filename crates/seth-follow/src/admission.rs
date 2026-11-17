@@ -2,10 +2,10 @@
 //! a view published after each road, so none of them waits for the chain
 //! while it extends or saves.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::iter;
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, PoisonError, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
 
 use alloy_primitives::{Address, U256};
@@ -25,6 +25,58 @@ const LAYERS: usize = 16;
 const ACCOUNT: [u8; 5] = [b'e', b'v', b'm', b'/', NONCE_PREFIX];
 /// The physical key of a code row, before its address.
 const CODE: [u8; 5] = [b'e', b'v', b'm', b'/', CODE_PREFIX];
+
+/// How many senders [`Senders`] keeps before it forgets the oldest: about
+/// four seconds of admissions at 60k transactions a second.
+const KEPT_SENDERS: usize = 1 << 18;
+/// How many locks [`Senders`] spreads its senders across.
+const SENDER_SHARDS: usize = 16;
+
+/// The senders of transactions this node admitted, by transaction hash, so
+/// decoding a road that holds them need not recover them again.
+pub struct Senders {
+    shards: [Mutex<KeptSenders>; SENDER_SHARDS],
+}
+
+#[derive(Default)]
+struct KeptSenders {
+    senders: HashMap<[u8; 32], [u8; 20]>,
+    /// The hashes kept, oldest first; a taken one stays until it is the oldest.
+    order: VecDeque<[u8; 32]>,
+}
+
+impl Default for Senders {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::default()),
+        }
+    }
+}
+
+impl Senders {
+    pub fn keep(&self, hash: [u8; 32], sender: [u8; 20]) {
+        let mut kept = self.shard(&hash);
+        if kept.senders.insert(hash, sender).is_some() {
+            return;
+        }
+        if kept.order.len() == KEPT_SENDERS / SENDER_SHARDS {
+            if let Some(oldest) = kept.order.pop_front() {
+                kept.senders.remove(&oldest);
+            }
+        }
+        kept.order.push_back(hash);
+    }
+
+    /// The sender kept for `hash`, which it forgets.
+    pub fn take(&self, hash: &[u8; 32]) -> Option<[u8; 20]> {
+        self.shard(hash).senders.remove(hash)
+    }
+
+    fn shard(&self, hash: &[u8; 32]) -> std::sync::MutexGuard<'_, KeptSenders> {
+        let shard = &self.shards[usize::from(hash[0]) % SENDER_SHARDS];
+        shard.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 /// The account and code rows some state changes, by address.
 #[derive(Default)]
@@ -240,6 +292,7 @@ pub struct Gate {
     pub validator: Option<Arc<Node>>,
     pub routes: Arc<Routes>,
     pub published: Arc<Published>,
+    pub senders: Arc<Senders>,
 }
 
 impl seth_rpc::Admission for Gate {
@@ -306,7 +359,10 @@ impl Gate {
                 gas_estimated: gas,
             };
             match node.submit(pending, view.nonce(&tx.sender), view.next) {
-                Ok(()) => return Ok(tx.hash),
+                Ok(()) => {
+                    self.senders.keep(tx.hash, tx.sender);
+                    return Ok(tx.hash);
+                }
                 Err(Refused::Stale) => {}
                 Err(refused) => break refused,
             }
@@ -423,6 +479,44 @@ mod tests {
         assert_eq!(published.load().nonce(&[1; 20]), 1);
     }
 
+    #[test]
+    fn keeps_the_newest_senders() {
+        let senders = Senders::default();
+        let per_shard = KEPT_SENDERS / SENDER_SHARDS;
+        let hash = |i: usize| {
+            let mut hash = [0; 32];
+            hash[1..9].copy_from_slice(&i.to_be_bytes());
+            hash
+        };
+        for i in 0..=per_shard {
+            senders.keep(hash(i), [1; 20]);
+        }
+        assert_eq!(senders.take(&hash(0)), None);
+        assert_eq!(senders.take(&hash(1)), Some([1; 20]));
+        assert_eq!(senders.take(&hash(1)), None);
+        let kept = senders.shard(&hash(0));
+        assert_eq!(
+            (kept.senders.len(), kept.order.len()),
+            (per_shard - 1, per_shard)
+        );
+    }
+
+    #[test]
+    fn keeps_a_hash_kept_twice_once() {
+        let senders = Senders::default();
+        let hash = |i: usize| {
+            let mut hash = [0; 32];
+            hash[1..9].copy_from_slice(&i.to_be_bytes());
+            hash
+        };
+        senders.keep(hash(0), [1; 20]);
+        senders.keep(hash(0), [1; 20]);
+        for i in 1..KEPT_SENDERS / SENDER_SHARDS {
+            senders.keep(hash(i), [2; 20]);
+        }
+        assert_eq!(senders.take(&hash(0)), Some([1; 20]));
+    }
+
     const SENDER: Address = Address::repeat_byte(0xaa);
 
     fn admission(alloc: Option<Alloc>, missing_account_balance: Option<U256>) -> Gate {
@@ -433,6 +527,7 @@ mod tests {
             validator: None,
             routes: Arc::default(),
             published: Published::new(),
+            senders: Arc::default(),
         }
     }
 

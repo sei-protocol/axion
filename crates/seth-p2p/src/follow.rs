@@ -4,6 +4,8 @@
 
 use std::collections::VecDeque;
 use std::io::{Error, ErrorKind, Result};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::task::{JoinHandle, JoinSet};
@@ -67,8 +69,11 @@ pub struct Follower<E> {
     mux: Mux,
     epochs: E,
     qcs: Stream,
-    /// Peers asked for a lane block `mux` does not have.
+    /// Peers asked for lane blocks alongside `mux`.
     others: Vec<Mux>,
+    /// Which of `others` last failed to answer in time, so are asked first
+    /// for no block until they answer again.
+    stalled: Arc<[AtomicBool]>,
     /// The road [`Follower::next`] returns next.
     next: u64,
     /// The road the QC stream delivers next.
@@ -97,6 +102,7 @@ impl<E: Epochs> Follower<E> {
             epochs,
             qcs,
             others: Vec::new(),
+            stalled: Arc::new([]),
             next,
             queued: next,
             ahead: VecDeque::new(),
@@ -107,6 +113,7 @@ impl<E: Epochs> Follower<E> {
 
     /// Also fetches lane blocks from `others`, for blocks the peer lacks.
     pub fn with_others(mut self, others: Vec<Mux>) -> Self {
+        self.stalled = others.iter().map(|_| AtomicBool::new(false)).collect();
         self.others = others;
         self
     }
@@ -174,33 +181,47 @@ impl<E: Epochs> Follower<E> {
     /// for any the peer lacks.
     fn fetch(&self, road: &Road) -> Fetch {
         let (mux, others, index) = (self.mux.clone(), self.others.clone(), road.index());
+        let stalled = self.stalled.clone();
         let wants = road.header_hashes.clone();
         tokio::spawn(async move {
             let mut tasks = JoinSet::new();
             for (offset, want) in wants.iter().copied().enumerate() {
-                // Each block is asked of a different peer first, so that a
-                // road's blocks come from every peer at once, within each
-                // peer's limit of GET_BLOCK calls in flight.
-                let mut peers: Vec<_> = std::iter::once((mux.clone(), true))
-                    .chain(others.iter().map(|o| (o.clone(), false)))
+                // Each block is asked of a different answering peer first, so
+                // a road's blocks come from every peer at once, within each
+                // peer's limit of GET_BLOCK calls in flight. `None` is `mux`.
+                let n = others.len();
+                let ready: Vec<_> = (0..n).filter(|&i| !stalled[i].load(Relaxed)).collect();
+                let first = (offset % (ready.len() + 1))
+                    .checked_sub(1)
+                    .map(|i| ready[i]);
+                let rest = (0..n)
+                    .map(|k| (k + offset) % n)
+                    .filter(|&i| Some(i) != first);
+                let order: Vec<_> = first
+                    .map(Some)
+                    .into_iter()
+                    .chain([None])
+                    .chain(rest.map(Some))
                     .collect();
-                let first = offset % peers.len();
-                peers.rotate_left(first);
+                let (mux, others, stalled) = (mux.clone(), others.clone(), stalled.clone());
                 tasks.spawn(async move {
                     loop {
-                        for (peer, followed) in &peers {
-                            let ask = get_block(peer, index, offset as u64);
-                            if *followed {
-                                if let Some(b) = ask.await? {
+                        for peer in &order {
+                            let Some(i) = *peer else {
+                                if let Some(b) = get_block(&mux, index, offset as u64).await? {
                                     verify_block(&b, &want).map_err(invalid)?;
                                     return Ok::<_, Error>((offset, b));
                                 }
-                            } else if let Ok(Ok(Some(b))) =
-                                tokio::time::timeout(ASK_OTHER, ask).await
-                            {
-                                if verify_block(&b, &want).is_ok() {
+                                continue;
+                            };
+                            let ask = get_block(&others[i], index, offset as u64);
+                            match tokio::time::timeout(ASK_OTHER, ask).await {
+                                Ok(Ok(None)) => {}
+                                Ok(Ok(Some(b))) if verify_block(&b, &want).is_ok() => {
+                                    stalled[i].store(false, Relaxed);
                                     return Ok((offset, b));
                                 }
+                                _ => stalled[i].store(true, Relaxed),
                             }
                         }
                         tokio::time::sleep(RETRY).await;
@@ -361,13 +382,13 @@ mod tests {
     #[tokio::test]
     async fn fetches_a_roads_blocks_from_every_peer() {
         let counted = |server: Mux| {
-            let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let counter = asked.clone();
             tokio::spawn(async move {
                 loop {
                     let s = GET_BLOCK.serve(&server).await.unwrap();
                     let pos = s.recv_msg::<GetBlockReq>().await.unwrap().pos.unwrap();
-                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    counter.fetch_add(1, Relaxed);
                     let block = golden().blocks.get(pos.offset.unwrap() as usize).cloned();
                     s.send_msg(&GetBlockResp { block }).await.unwrap();
                 }
@@ -387,15 +408,31 @@ mod tests {
         let mut follower = follower.with_others(others);
         let b = tokio::time::timeout(Duration::from_secs(5), follower.next()).await;
         assert_eq!(b.unwrap().unwrap().blocks, golden().blocks);
-        let asked: Vec<_> = asked
-            .iter()
-            .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
-            .collect();
+        let asked: Vec<_> = asked.iter().map(|a| a.load(Relaxed)).collect();
         assert!(golden().blocks.len() >= asked.len());
         assert!(
             asked.iter().all(|n| *n > 0),
             "blocks asked of each peer: {asked:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn asks_a_peer_that_does_not_answer_for_no_block_first() {
+        let (server, client) = pair().await;
+        serve_qc(server.clone());
+        serve_blocks(server, golden().blocks);
+        let (silent, other) = pair().await;
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                held.push(GET_BLOCK.serve(&silent).await.unwrap());
+            }
+        });
+        let follower = Follower::new(client, golden().epoch, 150).await.unwrap();
+        let mut follower = follower.with_others(vec![other]);
+        let b = tokio::time::timeout(Duration::from_secs(10), follower.next()).await;
+        assert_eq!(b.unwrap().unwrap().blocks, golden().blocks);
+        assert!(follower.stalled[0].load(Relaxed));
     }
 
     #[test]

@@ -78,16 +78,18 @@ impl AppVotes {
         self.ahead
     }
 
-    /// Moves to `epoch`, where the roads before `finalised` are finalised,
-    /// returning the votes held for it. The current epoch's roads without an
-    /// AppQC keep their votes if `epoch` directly follows it.
-    pub fn enter(&mut self, epoch: Epoch, finalised: u64) -> VecDeque<SignedAppVote> {
+    /// Moves to `epoch`, returning the votes held for it. The current epoch's
+    /// roads without an AppQC keep their votes if `epoch` directly follows it;
+    /// any earlier road's are dropped.
+    pub fn enter(&mut self, epoch: Epoch) -> VecDeque<SignedAppVote> {
         let old = std::mem::replace(&mut self.epoch, epoch);
-        self.prev = (old.index + 1 == self.epoch.index && self.next < old.next_road).then_some(old);
-        if self.prev.is_none() {
-            self.prune(self.epoch.first_road);
-        }
-        self.finalised = self.finalised.max(finalised);
+        let follows = old.index + 1 == self.epoch.index && self.next < old.next_road;
+        self.prune(if follows {
+            old.first_road
+        } else {
+            self.epoch.first_road
+        });
+        self.prev = follows.then_some(old);
         std::mem::take(&mut self.ahead)
     }
 
@@ -218,6 +220,42 @@ mod tests {
             next_road: 100,
             committee: Committee::new(members.collect()).unwrap(),
         }
+    }
+
+    /// Epoch 2 is followed by epochs of 100 roads each.
+    fn later(seeds: &[[u8; 32]], index: u64) -> Epoch {
+        let first_road = (index - 2) * 100;
+        Epoch {
+            index,
+            first_road,
+            next_road: first_road + 100,
+            ..epoch(seeds)
+        }
+    }
+
+    #[test]
+    fn roads_finalised_by_entering_an_epoch_get_app_qcs() {
+        let seeds: Vec<[u8; 32]> = (1..=4u8).map(|i| [i; 32]).collect();
+        let mut votes = AppVotes::new(epoch(&seeds), 0, 50);
+        for s in &seeds[..3] {
+            assert_eq!(votes.push(&vote(s, 2, 60, [7; 32])).unwrap(), None);
+        }
+        assert!(votes.enter(later(&seeds, 3)).is_empty());
+        let qc = votes.finalise(100).unwrap();
+        assert_eq!(qc.vote.unwrap().road_index, Some(60));
+    }
+
+    #[test]
+    fn entering_two_epochs_on_drops_the_first_s_votes() {
+        let seeds: Vec<[u8; 32]> = (1..=4u8).map(|i| [i; 32]).collect();
+        let mut votes = AppVotes::new(epoch(&seeds), 0, 100);
+        for s in &seeds[..2] {
+            assert_eq!(votes.push(&vote(s, 2, 60, [7; 32])).unwrap(), None);
+        }
+        votes.enter(later(&seeds, 3));
+        assert_eq!(votes.signers(60), 2);
+        votes.enter(later(&seeds, 4));
+        assert_eq!((votes.next(), votes.signers(60)), (100, 0));
     }
 
     #[test]

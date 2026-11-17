@@ -845,8 +845,10 @@ impl Node {
             None,
         )
         .map_err(other)?;
-        let finalised = st.consensus.index();
-        for v in st.app.enter(epoch.clone(), finalised) {
+        let ahead = st.app.enter(epoch.clone());
+        let qc = st.app.finalise(st.consensus.index());
+        self.keep_app_qc(qc);
+        for v in ahead {
             let qc = st.app.push(&v).ok().flatten();
             self.keep_app_qc(qc);
         }

@@ -51,3 +51,38 @@ jobs:
 
       - name: Run conformance
         run: scripts/conformance.sh
+
+  # Runs the NEON lattice entry hash on aarch64, which `check` cannot reach.
+  aarch64:
+    runs-on: ubuntu-24.04-arm
+    env:
+      SPECS_DIR: ${{ github.workspace }}/specs
+    steps:
+      - name: Checkout seth
+        uses: actions/checkout@v4
+
+      - name: Create specs read token
+        id: specs-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.PLATFORM_CODE_AGENT_APP_ID }}
+          private-key: ${{ secrets.PLATFORM_CODE_AGENT_APP_PK }}
+          owner: ${{ github.repository_owner }}
+          repositories: specs
+          permission-contents: read
+
+      - name: Checkout specs
+        uses: actions/checkout@v4
+        with:
+          repository: sei-protocol/specs
+          path: specs
+          token: ${{ steps.specs-token.outputs.token }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run lattice tests and spec vectors
+        run: cargo test -p seth-lthash -p seth-conformance

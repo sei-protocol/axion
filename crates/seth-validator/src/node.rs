@@ -2127,14 +2127,19 @@ mod tests {
         reach(&up[3].0, 5).await;
         stop_last(&mut up).await;
         let back = net.open(3);
-        let mut st = back.lock();
-        assert!(st.consensus.index() > 3);
+        assert!(back.lock().consensus.index() > 3);
         for s in &net.seeds[..2] {
-            assert_eq!(st.app.push(&app::vote(s, 0, 2, [5; 32])).unwrap(), None);
+            let qc = back.lock().app.push(&app::vote(s, 0, 2, [5; 32]));
+            assert_eq!(qc.unwrap(), None);
         }
-        let qc = st.app.push(&app::vote(&net.seeds[2], 0, 2, [5; 32]));
-        assert_eq!(qc.unwrap().unwrap().vote.unwrap().road_index, Some(2));
-        assert!(has_room(&st));
+        let qc = back
+            .lock()
+            .app
+            .push(&app::vote(&net.seeds[2], 0, 2, [5; 32]));
+        back.keep_app_qc(Some(qc.unwrap().unwrap()));
+        let served = serve::Data::app_qc(&*back, 2).await.unwrap();
+        assert_eq!(served.vote.unwrap().road_index, Some(2));
+        assert!(has_room(&back.lock()));
     }
 
     /// A member restarted with roads in its commits log beyond its served log

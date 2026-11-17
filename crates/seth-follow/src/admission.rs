@@ -56,13 +56,15 @@ impl Default for Senders {
 impl Senders {
     pub fn keep(&self, hash: [u8; 32], sender: [u8; 20]) {
         let mut kept = self.shard(&hash);
+        if kept.senders.insert(hash, sender).is_some() {
+            return;
+        }
         if kept.order.len() == KEPT_SENDERS / SENDER_SHARDS {
             if let Some(oldest) = kept.order.pop_front() {
                 kept.senders.remove(&oldest);
             }
         }
         kept.order.push_back(hash);
-        kept.senders.insert(hash, sender);
     }
 
     /// The sender kept for `hash`, which it forgets.
@@ -485,6 +487,22 @@ mod tests {
             (kept.senders.len(), kept.order.len()),
             (per_shard - 1, per_shard)
         );
+    }
+
+    #[test]
+    fn keeps_a_hash_kept_twice_once() {
+        let senders = Senders::default();
+        let hash = |i: usize| {
+            let mut hash = [0; 32];
+            hash[1..9].copy_from_slice(&i.to_be_bytes());
+            hash
+        };
+        senders.keep(hash(0), [1; 20]);
+        senders.keep(hash(0), [1; 20]);
+        for i in 1..KEPT_SENDERS / SENDER_SHARDS {
+            senders.keep(hash(i), [2; 20]);
+        }
+        assert_eq!(senders.take(&hash(0)), Some([1; 20]));
     }
 
     const SENDER: Address = Address::repeat_byte(0xaa);

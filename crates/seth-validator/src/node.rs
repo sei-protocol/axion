@@ -385,7 +385,11 @@ impl Node {
             inner,
         )
         .map_err(other)?;
-        let app = AppVotes::new(epoch.clone(), consensus.index().saturating_sub(1));
+        let app = AppVotes::new(
+            epoch.clone(),
+            consensus.index().saturating_sub(1),
+            consensus.index(),
+        );
         let state = State {
             epoch,
             consensus,
@@ -432,9 +436,9 @@ impl Node {
         Ok(node)
     }
 
-    /// Keeps the AppQC an app vote completed, if any, to serve.
-    fn keep_app_qc<E>(&self, qc: std::result::Result<Option<AppQc>, E>) {
-        let Ok(Some(qc)) = qc else {
+    /// Keeps a new AppQC, if any, to serve.
+    fn keep_app_qc(&self, qc: Option<AppQc>) {
+        let Some(qc) = qc else {
             return;
         };
         if let Some(road) = qc.vote.as_ref().and_then(|v| v.road_index) {
@@ -516,7 +520,7 @@ impl Node {
         };
         let v = app::vote(&self.seed, epoch.index, road, app_hash);
         let mut st = self.lock();
-        let qc = st.app.push(&v);
+        let qc = st.app.push(&v).ok().flatten();
         self.keep_app_qc(qc);
         let checked = st.app.next();
         while st.app_votes.front().is_some_and(|v| vote_road(v) < checked) {
@@ -621,6 +625,8 @@ impl Node {
         st.qcs.push_back(qc);
         Stats::bump(&self.stats.roads);
         self.stats.road.store(index, Relaxed);
+        let app_qc = st.app.finalise(index + 1);
+        self.keep_app_qc(app_qc);
         if index + 1 == st.epoch.next_road {
             let road = index + 1;
             let next = self
@@ -649,7 +655,11 @@ impl Node {
             None,
         )
         .map_err(other)?;
-        st.app = AppVotes::new(epoch.clone(), st.app.next());
+        let app = AppVotes::new(epoch.clone(), st.app.next(), st.consensus.index());
+        for v in std::mem::replace(&mut st.app, app).into_ahead() {
+            let qc = st.app.push(&v).ok().flatten();
+            self.keep_app_qc(qc);
+        }
         st.epoch = epoch;
         Ok(())
     }
@@ -856,24 +866,10 @@ impl Node {
         let s = giga::stream_app_votes(mux).await?;
         loop {
             if let Some(v) = s.recv_msg::<AppVote>().await?.app_vote {
-                // As in sei-tendermint, a vote waits for its road's CommitQC,
-                // so that only finalised roads hold votes.
-                self.finalised(vote_road(&v)).await?;
                 let mut st = self.lock();
-                let qc = st.app.push(&v);
+                let qc = st.app.push(&v).ok().flatten();
                 self.keep_app_qc(qc);
             }
-        }
-    }
-
-    /// Waits until road `index` is finalised.
-    async fn finalised(&self, index: u64) -> Result<()> {
-        loop {
-            let mut changed = self.changed.subscribe();
-            if self.lock().consensus.index() > index {
-                return Ok(());
-            }
-            changed.changed().await.map_err(other)?;
         }
     }
 
@@ -1297,6 +1293,33 @@ mod tests {
         assert_eq!(stats.lane_blocks.load(Relaxed), 1);
         assert_eq!(stats.lane_blocks_final.load(Relaxed), 1);
         assert!(stats.roads.load(Relaxed) > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_vote_for_a_road_not_finalised_counts_at_its_commit_qc() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let up = start(&net, 0..4).await;
+        let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+        let n = &up[0].0;
+        let road = road_of(&reach(n, 1).await).unwrap() + 30;
+        for (m, _) in &up[1..] {
+            m.app_vote(road, [5; 32]);
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while n.lock().app.signers(road) < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the peers' votes are held");
+        assert!(
+            n.index() <= road,
+            "the votes are held before road {road} is finalised"
+        );
+        reach(n, road).await;
+        let st = n.lock();
+        assert_eq!((st.app.next(), st.app.signers(road)), (road + 1, 0));
     }
 
     #[tokio::test]

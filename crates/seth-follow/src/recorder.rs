@@ -2,6 +2,7 @@
 //! waiting road in one write, and serves the roads not written yet.
 
 use std::mem;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Instant;
@@ -58,8 +59,12 @@ impl Recorder {
     /// Queues `road` to be recorded, keeping the roads from `keep_from` on.
     pub fn push(&self, road: Road, keep_from: u64) -> Result<()> {
         let mut queue = self.shared.lock();
-        while queue.waiting.len() >= MAX_WAITING && queue.failed.is_none() {
-            queue = self.shared.wait(queue);
+        if queue.waiting.len() >= MAX_WAITING {
+            let started = Instant::now();
+            while queue.waiting.len() >= MAX_WAITING && queue.failed.is_none() {
+                queue = self.shared.wait(queue);
+            }
+            Metrics::add_nanos(&METRICS.record_wait_nanos, started.elapsed());
         }
         if let Some(e) = &queue.failed {
             return Err(e.clone().into());
@@ -79,6 +84,12 @@ impl Recorder {
             queue = self.shared.wait(queue);
         }
         queue.failed.clone().map_or(Ok(()), |e| Err(e.into()))
+    }
+
+    /// The roads waiting to be written, and whether recording failed.
+    pub fn status(&self) -> (usize, bool) {
+        let queue = self.shared.lock();
+        (queue.waiting.len(), queue.failed.is_some())
     }
 
     /// The newest queued road numbered `number`.
@@ -159,8 +170,14 @@ impl Shared {
             let mut written = history.record(&roads, keep_from);
             Metrics::add_nanos(&METRICS.record_nanos, started.elapsed());
             unsynced += roads.len() as u64;
+            if written.is_ok() {
+                METRICS.record_roads.fetch_add(roads.len() as u64, Relaxed);
+            }
             if written.is_ok() && unsynced >= SYNC_EVERY {
+                let started = Instant::now();
                 written = history.sync();
+                Metrics::add_nanos(&METRICS.record_sync_nanos, started.elapsed());
+                METRICS.record_syncs.fetch_add(1, Relaxed);
                 unsynced = 0;
             }
             queue = self.lock();

@@ -4,12 +4,15 @@
 
 use std::collections::VecDeque;
 use std::io::{Error, ErrorKind, Result};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
 
-use crate::autobahn::{Block, FullCommitQc};
-use crate::giga::{get_block, stream_full_commit_qcs};
+use crate::autobahn::{Block, FullCommitQc, Hash};
+use crate::giga::{get_block, stream_full_commit_qcs, GET_BLOCK};
 use crate::mux::{Mux, Stream};
 use crate::verify::{verify_block, verify_full_commit_qc, Committee, Epoch, Road};
 
@@ -20,6 +23,9 @@ const RETRY: Duration = Duration::from_millis(20);
 const PREFETCH: usize = 16;
 /// How long another peer gets to answer for a lane block.
 const ASK_OTHER: Duration = Duration::from_secs(2);
+/// How long a peer that failed to answer in time is asked first for no
+/// block, before it is asked first for one again.
+const STALL_COOLDOWN: Duration = Duration::from_secs(10);
 
 fn invalid(e: impl ToString) -> Error {
     Error::new(ErrorKind::InvalidData, e.to_string())
@@ -67,8 +73,8 @@ pub struct Follower<E> {
     mux: Mux,
     epochs: E,
     qcs: Stream,
-    /// Peers asked for a lane block `mux` does not have.
-    others: Vec<Mux>,
+    /// Peers asked for lane blocks alongside `mux`.
+    others: Arc<[Other]>,
     /// The road [`Follower::next`] returns next.
     next: u64,
     /// The road the QC stream delivers next.
@@ -96,7 +102,7 @@ impl<E: Epochs> Follower<E> {
             mux,
             epochs,
             qcs,
-            others: Vec::new(),
+            others: Arc::new([]),
             next,
             queued: next,
             ahead: VecDeque::new(),
@@ -107,7 +113,7 @@ impl<E: Epochs> Follower<E> {
 
     /// Also fetches lane blocks from `others`, for blocks the peer lacks.
     pub fn with_others(mut self, others: Vec<Mux>) -> Self {
-        self.others = others;
+        self.others = others.into_iter().map(Other::new).collect();
         self
     }
 
@@ -178,19 +184,37 @@ impl<E: Epochs> Follower<E> {
         tokio::spawn(async move {
             let mut tasks = JoinSet::new();
             for (offset, want) in wants.iter().copied().enumerate() {
+                // Each block is asked of a different answering peer first, so
+                // a road's blocks come from every peer at once, within each
+                // peer's limit of GET_BLOCK calls in flight. `None` is `mux`.
+                let n = others.len();
+                let ready: Vec<_> = (0..n).filter(|&i| others[i].ready()).collect();
+                let first = (offset % (ready.len() + 1))
+                    .checked_sub(1)
+                    .map(|i| ready[i])
+                    .filter(|&i| others[i].go_first());
+                let rest = (0..n)
+                    .map(|k| (k + offset) % n)
+                    .filter(|&i| Some(i) != first);
+                let order: Vec<_> = first
+                    .map(Some)
+                    .into_iter()
+                    .chain([None])
+                    .chain(rest.map(Some))
+                    .collect();
                 let (mux, others) = (mux.clone(), others.clone());
                 tasks.spawn(async move {
                     loop {
-                        if let Some(b) = get_block(&mux, index, offset as u64).await? {
-                            verify_block(&b, &want).map_err(invalid)?;
-                            return Ok::<_, Error>((offset, b));
-                        }
-                        for other in &others {
-                            let ask = get_block(other, index, offset as u64);
-                            if let Ok(Ok(Some(b))) = tokio::time::timeout(ASK_OTHER, ask).await {
-                                if verify_block(&b, &want).is_ok() {
-                                    return Ok((offset, b));
+                        for peer in &order {
+                            let Some(i) = *peer else {
+                                if let Some(b) = get_block(&mux, index, offset as u64).await? {
+                                    verify_block(&b, &want).map_err(invalid)?;
+                                    return Ok::<_, Error>((offset, b));
                                 }
+                                continue;
+                            };
+                            if let Some(b) = others[i].ask(index, offset as u64, &want).await {
+                                return Ok((offset, b));
                             }
                         }
                         tokio::time::sleep(RETRY).await;
@@ -204,6 +228,70 @@ impl<E: Epochs> Follower<E> {
             }
             Ok(blocks)
         })
+    }
+}
+
+/// One of the peers a [`Follower`] asks for lane blocks alongside the one it
+/// follows.
+struct Other {
+    mux: Mux,
+    /// The peer's GET_BLOCK stream slots this follower may take.
+    slots: Semaphore,
+    /// When the peer, having failed to answer in time, is next asked first
+    /// for a block.
+    stalled_until: Mutex<Option<Instant>>,
+}
+
+impl Other {
+    fn new(mux: Mux) -> Self {
+        Self {
+            mux,
+            slots: Semaphore::new(GET_BLOCK.concurrent as usize),
+            stalled_until: Mutex::new(None),
+        }
+    }
+
+    fn stalled_until(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.stalled_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the peer may be asked first for a block: it is not stalled, or
+    /// its cooldown has passed.
+    fn ready(&self) -> bool {
+        self.stalled_until().is_none_or(|t| t <= Instant::now())
+    }
+
+    /// Takes the peer's turn to be asked first for a block. A stalled peer
+    /// past its cooldown gets one such turn per [`STALL_COOLDOWN`].
+    fn go_first(&self) -> bool {
+        let mut until = self.stalled_until();
+        let now = Instant::now();
+        match *until {
+            None => true,
+            Some(t) if t <= now => {
+                *until = Some(now + STALL_COOLDOWN);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    /// Asks the peer for lane block `offset` of road `index` if one of its
+    /// stream slots is free. A peer that does not answer within [`ASK_OTHER`]
+    /// of taking the slot, or sends a bad block, is set aside for
+    /// [`STALL_COOLDOWN`].
+    async fn ask(&self, index: u64, offset: u64, want: &Hash) -> Option<Block> {
+        let _slot = self.slots.try_acquire().ok()?;
+        let asked = tokio::time::timeout(ASK_OTHER, get_block(&self.mux, index, offset)).await;
+        let block = match asked {
+            Ok(Ok(None)) => Ok(None),
+            Ok(Ok(Some(b))) if verify_block(&b, want).is_ok() => Ok(Some(b)),
+            _ => Err(()),
+        };
+        *self.stalled_until() = block.is_err().then(|| Instant::now() + STALL_COOLDOWN);
+        block.ok().flatten()
     }
 }
 
@@ -234,10 +322,12 @@ async fn recv_road<E: Epochs>(qcs: &Stream, epochs: &E, want: u64) -> Result<(Ro
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
     use super::*;
     use crate::autobahn::{GetBlockReq, GetBlockResp, StreamQcsReq};
     use crate::giga::{tests::pair, GET_BLOCK, STREAM_FULL_COMMIT_QCS};
-    use crate::verify::tests::golden;
+    use crate::verify::{block_header_hash, tests::golden};
 
     impl Epochs for Epoch {
         fn epoch(&self, road: u64) -> Option<Epoch> {
@@ -281,6 +371,26 @@ mod tests {
                 s.send_msg(&GetBlockResp { block }).await.unwrap();
             }
         });
+    }
+
+    /// Serves every golden block after `delay`, counting the requests.
+    fn serve_counted(server: Mux, delay: Duration) -> Arc<AtomicUsize> {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let s = GET_BLOCK.serve(&server).await.unwrap();
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let pos = s.recv_msg::<GetBlockReq>().await.unwrap().pos.unwrap();
+                    counter.fetch_add(1, Relaxed);
+                    tokio::time::sleep(delay).await;
+                    let block = golden().blocks.get(pos.offset.unwrap() as usize).cloned();
+                    s.send_msg(&GetBlockResp { block }).await.unwrap();
+                });
+            }
+        });
+        asked
     }
 
     /// Follows the golden road 150 from a peer serving `tamper`ed blocks.
@@ -346,6 +456,84 @@ mod tests {
         let mut follower = follower.with_others(others);
         let b = tokio::time::timeout(Duration::from_secs(5), follower.next()).await;
         assert_eq!(b.unwrap().unwrap().blocks, golden().blocks);
+    }
+
+    #[tokio::test]
+    async fn fetches_a_roads_blocks_from_every_peer() {
+        let (server, client) = pair().await;
+        serve_qc(server.clone());
+        let mut asked = vec![serve_counted(server, Duration::ZERO)];
+        let mut others = Vec::new();
+        for _ in 0..2 {
+            let (server, client) = pair().await;
+            asked.push(serve_counted(server, Duration::ZERO));
+            others.push(client);
+        }
+        let follower = Follower::new(client, golden().epoch, 150).await.unwrap();
+        let mut follower = follower.with_others(others);
+        let b = tokio::time::timeout(Duration::from_secs(5), follower.next()).await;
+        assert_eq!(b.unwrap().unwrap().blocks, golden().blocks);
+        let asked: Vec<_> = asked.iter().map(|a| a.load(Relaxed)).collect();
+        assert!(golden().blocks.len() >= asked.len());
+        assert!(
+            asked.iter().all(|n| *n > 0),
+            "blocks asked of each peer: {asked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn asks_a_peer_that_does_not_answer_for_no_block_first() {
+        let (server, client) = pair().await;
+        serve_qc(server.clone());
+        serve_blocks(server, golden().blocks);
+        let (silent, other) = pair().await;
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                held.push(GET_BLOCK.serve(&silent).await.unwrap());
+            }
+        });
+        let follower = Follower::new(client, golden().epoch, 150).await.unwrap();
+        let mut follower = follower.with_others(vec![other]);
+        let b = tokio::time::timeout(Duration::from_secs(10), follower.next()).await;
+        assert_eq!(b.unwrap().unwrap().blocks, golden().blocks);
+        assert!(!follower.others[0].ready());
+    }
+
+    #[tokio::test]
+    async fn asks_a_stalled_peer_first_again_after_its_cooldown() {
+        let (server, client) = pair().await;
+        serve_qc(server.clone());
+        serve_counted(server, Duration::ZERO);
+        let (server, other) = pair().await;
+        let asked = serve_counted(server, Duration::ZERO);
+        let follower = Follower::new(client, golden().epoch, 150).await.unwrap();
+        let mut follower = follower.with_others(vec![other]);
+        *follower.others[0].stalled_until() = Some(Instant::now());
+        let b = tokio::time::timeout(Duration::from_secs(5), follower.next()).await;
+        assert_eq!(b.unwrap().unwrap().blocks, golden().blocks);
+        assert!(asked.load(Relaxed) > 0);
+        assert_eq!(*follower.others[0].stalled_until(), None);
+    }
+
+    #[tokio::test]
+    async fn a_peer_with_every_stream_slot_busy_is_not_stalled() {
+        let (server, client) = pair().await;
+        serve_counted(server, ASK_OTHER * 3 / 4);
+        let other = Arc::new(Other::new(client));
+        let want = block_header_hash(golden().blocks[0].header.as_ref().unwrap()).unwrap();
+        let asks: Vec<_> = (0..=GET_BLOCK.concurrent)
+            .map(|_| {
+                let other = other.clone();
+                tokio::spawn(async move { other.ask(150, 0, &want).await })
+            })
+            .collect();
+        let mut answered = 0;
+        for ask in asks {
+            answered += usize::from(ask.await.unwrap().is_some());
+        }
+        assert_eq!(answered, GET_BLOCK.concurrent as usize);
+        assert!(other.ready());
     }
 
     #[test]

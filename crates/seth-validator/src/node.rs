@@ -364,8 +364,7 @@ fn served_road(st: &State, index: u64, qc: &CommitQc) -> Unserved {
 /// Whether `st` has room for another finalised road: fewer than
 /// [`MAX_ROAD_BLOCKS`] roads without an AppQC and at most [`MAX_LANE_BLOCKS`]
 /// lane blocks in them, or fewer than two such roads. The count starts again
-/// at the road a member opens at and when it enters an epoch, as neither holds
-/// the votes for the roads before.
+/// at the road a member opens at, as it holds no votes for the roads before.
 fn has_room(st: &State) -> bool {
     room(st, st.consensus.index())
 }
@@ -847,8 +846,10 @@ impl Node {
             None,
         )
         .map_err(other)?;
-        let app = AppVotes::new(epoch.clone(), st.app.next(), st.consensus.index());
-        for v in std::mem::replace(&mut st.app, app).into_ahead() {
+        let ahead = st.app.enter(epoch.clone());
+        let qc = st.app.finalise(st.consensus.index());
+        self.keep_app_qc(qc);
+        for v in ahead {
             let qc = st.app.push(&v).ok().flatten();
             self.keep_app_qc(qc);
         }
@@ -1230,14 +1231,17 @@ impl Node {
         }
     }
 
-    /// Drops the app votes up to a peer's AppQC for a road of the current
-    /// epoch, once verified, and keeps the AppQC to serve.
+    /// Drops the app votes up to a peer's AppQC, once verified against its
+    /// road's epoch, and keeps the AppQC to serve.
     fn take_app_qc(&self, qc: AppQc) {
         let Some(road) = qc.vote.as_ref().and_then(|v| v.road_index) else {
             return;
         };
+        let Some(epoch) = self.epochs.epoch(road) else {
+            return;
+        };
         let mut st = self.lock();
-        if road < st.app.next() || verify_app_qc(&qc, &st.epoch).is_err() {
+        if road < st.app.next() || verify_app_qc(&qc, &epoch).is_err() {
             return;
         }
         st.app.prune(road + 1);
@@ -1790,6 +1794,33 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), moved)
             .await
             .expect("the member moves past the road");
+    }
+
+    #[tokio::test]
+    async fn an_epoch_s_last_roads_get_app_qcs_after_the_next_begins() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::with_epochs(100);
+        let n = net.open(0);
+        let vote = |s: &[u8; 32], road: u64| app::vote(s, road / 100, road, [5; 32]);
+        let mut st = n.lock();
+        st.app.finalise(100);
+        for s in &net.seeds[..2] {
+            for road in [98, 99] {
+                assert_eq!(st.app.push(&vote(s, road)).unwrap(), None);
+            }
+        }
+        n.enter(&mut st, n.epochs.epoch(100).unwrap(), None)
+            .unwrap();
+        for road in [98, 99] {
+            let qc = st.app.push(&vote(&net.seeds[2], road)).unwrap().unwrap();
+            assert_eq!(qc.vote.unwrap().road_index, Some(road));
+        }
+        st.app.finalise(101);
+        for s in &net.seeds[..2] {
+            assert_eq!(st.app.push(&vote(s, 100)).unwrap(), None);
+        }
+        let qc = st.app.push(&vote(&net.seeds[2], 100)).unwrap().unwrap();
+        assert_eq!(qc.vote.unwrap().road_index, Some(100));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

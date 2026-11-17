@@ -565,7 +565,8 @@ impl Node {
             }
             let u = st.unserved.pop_front().expect("a road is waiting");
             st.unserved_bytes -= u.bytes();
-            let Some(full) = u.full else {
+            let complete = u.complete();
+            let Some(full) = u.full.filter(|_| complete) else {
                 continue;
             };
             if let Err(e) = self.lock_served().push_road(u.index, full, u.blocks) {
@@ -1799,6 +1800,28 @@ mod tests {
         let m = member.clone();
         let _fill = tokio::spawn(async move { drop(m.fill_from(&mux).await) });
         until_served(&member, index, &want).await;
+    }
+
+    /// A member that gives up a road with a missing lane block does not
+    /// serve it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_does_not_serve_a_road_it_gives_up_incomplete() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let up = start(&net, 0..3).await;
+        let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+        let (index, full, want) = served_road_of(&up[0].0, 1).await;
+        let member = net.open(3);
+        let mut st = member.lock();
+        st.unserved
+            .extend((index..=index + MAX_UNSERVED as u64).map(|i| Unserved {
+                index: i,
+                full: (i == index).then(|| full.clone()),
+                blocks: vec![None; want.len()],
+            }));
+        member.serve_known(&mut st);
+        assert_eq!(st.unserved.front().map(|u| u.index), Some(index + 1));
+        assert_eq!(member.lock_served().next(), None);
     }
 
     /// A member fills a road from peers that each hold some of its lane

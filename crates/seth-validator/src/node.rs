@@ -54,6 +54,9 @@ const ASK_PEER: Duration = Duration::from_secs(2);
 const ASK_RETRY: Duration = Duration::from_secs(1);
 /// Refused consensus messages kept to retry in the next epoch.
 const KEEP_REFUSED: usize = 256;
+/// The roads a member may take part in back to back before
+/// `min_road_block_interval` paces it.
+const PACE_BURST: u32 = 5;
 /// Peers' lane votes for the next epoch kept until this member enters it.
 const KEEP_EARLY_VOTES: usize = 4096;
 
@@ -68,6 +71,9 @@ pub struct Config {
     /// The timestamp the first road may carry.
     pub genesis: Timestamp,
     pub view_timeout: Duration,
+    /// The least time between two roads this member takes part in, after a
+    /// burst of [`PACE_BURST`]. Zero sets no limit.
+    pub min_road_block_interval: Duration,
     pub limits: Limits,
     /// The most transactions the mempool holds.
     pub mempool: usize,
@@ -223,9 +229,35 @@ struct State {
     syncing: HashMap<[u8; 32], oneshot::Receiver<()>>,
     /// Peers' messages this epoch's consensus refused, oldest first. Some
     /// may be for the next epoch, which peers can reach first.
-    refused: VecDeque<ConsensusMsg>,
+    refused: VecDeque<([u8; 32], ConsensusMsg)>,
+    pace: Pace,
+    /// When consensus may take up the road it moved to, if not yet.
+    held: Option<Instant>,
+    /// Peers' messages that came while consensus was held, oldest first.
+    waiting: VecDeque<([u8; 32], ConsensusMsg)>,
     /// Peers' lane votes for the next epoch, oldest first.
     early_votes: VecDeque<LaneVote>,
+}
+
+/// Paces the roads a member takes part in as sei-chain's consensus does,
+/// with `rate.NewLimiter(rate.Every(interval), PACE_BURST)`.
+struct Pace {
+    interval: Duration,
+    /// When the next turn is due once the burst is spent.
+    due: Option<Instant>,
+}
+
+impl Pace {
+    /// Takes a turn asked for at `now`, returning when it may start.
+    fn reserve(&mut self, now: Instant) -> Instant {
+        if self.interval.is_zero() {
+            return now;
+        }
+        let due = self.due.map_or(now, |d| d.max(now));
+        self.due = Some(due + self.interval);
+        due.checked_sub(self.interval * (PACE_BURST - 1))
+            .map_or(now, |at| at.max(now))
+    }
 }
 
 pub struct Node {
@@ -450,6 +482,14 @@ fn same_lanes(from: &Epoch, to: &Epoch) -> Result<()> {
     Ok(())
 }
 
+/// Keeps a peer's message until consensus is no longer held, in place of
+/// any message of the same kind it sent before.
+fn keep_waiting(st: &mut State, from: [u8; 32], m: ConsensusMsg) {
+    st.waiting
+        .retain(|(f, w)| *f != from || kind(w) != kind(&m));
+    st.waiting.push_back((from, m));
+}
+
 /// Hands a peer's consensus message to `c`.
 fn take(c: &mut Consensus, m: ConsensusMsg) -> Option<seth_p2p::verify::Result<Step>> {
     Some(match m.t? {
@@ -573,6 +613,12 @@ impl Node {
             app_votes: VecDeque::new(),
             last: Default::default(),
             refused: VecDeque::new(),
+            pace: Pace {
+                interval: cfg.min_road_block_interval,
+                due: None,
+            },
+            held: None,
+            waiting: VecDeque::new(),
             early_votes: VecDeque::new(),
             produced: VecDeque::new(),
             unsynced: None,
@@ -789,8 +835,10 @@ impl Node {
         }
         self.changed.send_modify(|n| *n += 1);
         if entered {
-            for m in std::mem::take(&mut st.refused) {
-                if let Some(Ok(step)) = take(&mut st.consensus, m) {
+            for (from, m) in std::mem::take(&mut st.refused) {
+                if st.held.is_some() {
+                    keep_waiting(st, from, m);
+                } else if let Some(Ok(step)) = take(&mut st.consensus, m) {
                     self.handle(st, step)?;
                 }
             }
@@ -806,6 +854,10 @@ impl Node {
     /// Records a finalised road and drops the lane blocks and votes it passed.
     fn committed(&self, st: &mut State, qc: CommitQc) -> Result<()> {
         let index = road_of(&qc).ok_or_else(|| other("CommitQC without a road"))?;
+        if st.held.is_none() {
+            let now = Instant::now();
+            st.held = Some(st.pace.reserve(now)).filter(|&at| at > now);
+        }
         // Roads the committee finalised while this member caught up.
         let missed = st.commits.next().filter(|n| *n < index).unwrap_or(index);
         if st.commits.next().is_some_and(|n| n != index) {
@@ -1070,6 +1122,12 @@ impl Node {
             }
             let mut st = self.lock();
             let st = &mut *st;
+            if st.held.is_some_and(|at| at <= Instant::now()) {
+                self.release(st)?;
+            }
+            if st.held.is_some() {
+                continue;
+            }
             if !has_room(st) {
                 continue;
             }
@@ -1095,7 +1153,15 @@ impl Node {
     async fn timer(self: Arc<Self>) -> Result<()> {
         loop {
             let mut changed = self.changed.subscribe();
-            let view = self.lock().consensus.view();
+            let (view, held) = {
+                let st = self.lock();
+                (st.consensus.view(), st.held.is_some())
+            };
+            // A view's timer starts once consensus takes up its road.
+            if held {
+                changed.changed().await.map_err(other)?;
+                continue;
+            }
             let deadline = tokio::time::sleep(self.view_timeout);
             tokio::pin!(deadline);
             loop {
@@ -1482,8 +1548,28 @@ impl Validator for Node {
         }
     }
 
-    async fn push(&self, _from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
-        let mut st = self.lock();
+    async fn push(&self, from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
+        self.deliver(&mut self.lock(), from, msg)
+    }
+}
+
+impl Node {
+    /// Lets consensus take up its road and hands it what came meanwhile.
+    fn release(&self, st: &mut State) -> Result<()> {
+        st.held = None;
+        for (from, m) in std::mem::take(&mut st.waiting) {
+            self.deliver(st, from, m)?;
+        }
+        self.changed.send_modify(|n| *n += 1);
+        Ok(())
+    }
+
+    /// Hands a peer's message to consensus, or keeps it while consensus is held.
+    fn deliver(&self, st: &mut State, from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
+        if st.held.is_some() {
+            keep_waiting(st, from, msg);
+            return Ok(());
+        }
         // A message for a past view, or a bad one, changes nothing.
         match take(&mut st.consensus, msg.clone()) {
             Some(Ok(step)) => {
@@ -1495,13 +1581,13 @@ impl Validator for Node {
                         }
                     }
                 }
-                self.handle(&mut st, step)?
+                self.handle(st, step)?
             }
             Some(Err(_)) => {
                 if st.refused.len() == KEEP_REFUSED {
                     st.refused.pop_front();
                 }
-                st.refused.push_back(msg);
+                st.refused.push_back((from, msg));
             }
             None => {}
         }
@@ -1632,6 +1718,7 @@ mod tests {
         genesis: Timestamp,
         seeds: Vec<[u8; 32]>,
         dirs: Vec<tempfile::TempDir>,
+        pace: Duration,
         lane_vote_epoch: bool,
     }
 
@@ -1662,6 +1749,7 @@ mod tests {
                 },
                 dirs: seeds.iter().map(|_| tempfile::tempdir().unwrap()).collect(),
                 seeds,
+                pace: Duration::ZERO,
                 lane_vote_epoch: false,
             }
         }
@@ -1679,6 +1767,7 @@ mod tests {
                 start: 0,
                 genesis: self.genesis.clone(),
                 view_timeout: Duration::from_secs(2),
+                min_road_block_interval: self.pace,
                 limits: Limits {
                     txs: 100,
                     gas_wanted: u64::MAX,
@@ -1766,6 +1855,71 @@ mod tests {
             let header = qc.vote.as_ref().and_then(|v| v.header.as_ref()).unwrap();
             assert_eq!(header.epoch_index, Some(header.index.unwrap() / 2));
         }
+    }
+
+    #[test]
+    fn paces_turns_after_a_burst() {
+        let interval = Duration::from_millis(100);
+        let mut pace = Pace {
+            interval,
+            due: None,
+        };
+        let t = Instant::now();
+        let waits: Vec<_> = (0..7).map(|_| pace.reserve(t) - t).collect();
+        let burst = vec![Duration::ZERO; PACE_BURST as usize];
+        assert_eq!(waits, [burst, vec![interval, interval * 2]].concat());
+        let later = t + interval * 20;
+        assert_eq!(pace.reserve(later), later);
+        let mut free = Pace {
+            interval: Duration::ZERO,
+            due: None,
+        };
+        assert!((0..10).all(|_| free.reserve(t) == t));
+    }
+
+    #[test]
+    fn consensus_waits_out_the_min_road_block_interval() {
+        let mut net = Net::new();
+        net.pace = Duration::from_secs(3600);
+        let n = net.open(0);
+        let mut st = n.lock();
+        let lane_ranges: Vec<_> = net
+            .seeds
+            .iter()
+            .map(|s| seth_p2p::autobahn::LaneRange {
+                first: Some(0),
+                next: Some(0),
+                last_hash: Some(Hash::default().to_vec()),
+                lane_id: Some(lane_id(&ed25519::public(s), 0)),
+            })
+            .collect();
+        let qc = |index| CommitQc {
+            vote: Some(seth_p2p::autobahn::CommitVote {
+                header: Some(seth_p2p::autobahn::RoadBlockHeader {
+                    index: Some(index),
+                    lane_ranges: lane_ranges.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for i in 0..u64::from(PACE_BURST) {
+            n.committed(&mut st, qc(i)).unwrap();
+            assert!(st.held.is_none());
+        }
+        n.committed(&mut st, qc(5)).unwrap();
+        assert!(st.held.is_some());
+        let timeout = || ConsensusMsg {
+            t: Some(Msg::TimeoutVote(Default::default())),
+        };
+        for from in [[1; 32], [1; 32], [2; 32]] {
+            n.deliver(&mut st, from, timeout()).unwrap();
+        }
+        assert_eq!(st.waiting.len(), 2);
+        n.release(&mut st).unwrap();
+        assert!(st.held.is_none() && st.waiting.is_empty());
+        assert_eq!(st.refused.len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

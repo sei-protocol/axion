@@ -999,6 +999,7 @@ async fn run() -> std::result::Result<(), String> {
     let GenesisFile {
         gas,
         initial_height,
+        autobahn,
     } = GenesisFile::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
     let validator = match (v_key, v_listen, v_addr, evm_rpc) {
         (Some(key), Some(listen), Some(addr), Some(evm_rpc)) if data.is_some() => {
@@ -1010,6 +1011,7 @@ async fn run() -> std::result::Result<(), String> {
                 genesis: genesis.clone(),
                 gas,
                 view_timeout,
+                min_road_block_interval: autobahn.min_road_block_interval,
                 tick,
                 mempool,
                 lane_vote_epoch,
@@ -1870,6 +1872,7 @@ mod tests {
                 },
                 mempool: 100,
                 tick: Duration::from_millis(20),
+                min_road_block_interval: Duration::ZERO,
                 lane_vote_epoch: false,
                 served_bytes: 1,
             })

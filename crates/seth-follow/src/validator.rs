@@ -42,6 +42,7 @@ pub struct Options {
     pub genesis: PathBuf,
     pub gas: GasLimits,
     pub view_timeout: Duration,
+    pub min_road_block_interval: Duration,
     pub tick: Duration,
     pub mempool: usize,
     /// Cast and accept lane votes in the epoch-indexed format.
@@ -80,6 +81,7 @@ pub async fn start(
         start,
         genesis,
         view_timeout: opts.view_timeout,
+        min_road_block_interval: opts.min_road_block_interval,
         limits: limits(opts.gas),
         mempool: opts.mempool,
         tick: opts.tick,
@@ -312,6 +314,7 @@ mod tests {
             mempool: 1,
             tick: Duration::from_millis(20),
             served_bytes: 1,
+            min_road_block_interval: Duration::ZERO,
             lane_vote_epoch: false,
         })
         .unwrap();

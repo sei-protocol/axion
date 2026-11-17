@@ -3,6 +3,7 @@
 
 use std::io::Result;
 use std::path::Path;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -19,6 +20,7 @@ pub struct Genesis {
     pub gas: GasLimits,
     /// `initial_height`: the height of the first block.
     pub initial_height: u64,
+    pub autobahn: AutobahnParams,
 }
 
 impl Genesis {
@@ -36,6 +38,53 @@ impl Genesis {
         Ok(Self {
             gas: GasLimits::parse(doc)?,
             initial_height,
+            autobahn: AutobahnParams::parse(&doc["autobahn"])?,
+        })
+    }
+}
+
+/// The `autobahn` section of a genesis file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutobahnParams {
+    /// `min_road_block_interval`: the least time between two roads a member
+    /// takes part in, after a burst of five. Zero sets no limit.
+    pub min_road_block_interval: Duration,
+}
+
+impl AutobahnParams {
+    /// The parameters of a genesis file with no `autobahn` section.
+    const DEFAULT: Self = Self {
+        min_road_block_interval: Duration::ZERO,
+    };
+
+    /// Reads the section as sei-tendermint does, with each duration a quoted
+    /// count of nanoseconds.
+    fn parse(section: &Value) -> Result<Self> {
+        if section.is_null() {
+            return Ok(Self::DEFAULT);
+        }
+        let view_timeout = int(&section["view_timeout"], "view_timeout")?;
+        let interval = int(
+            &section["min_road_block_interval"],
+            "min_road_block_interval",
+        )?;
+        if view_timeout <= 0 {
+            return Err(invalid(format!(
+                "autobahn: view_timeout must be greater than 0, got {view_timeout}ns"
+            )));
+        }
+        if interval < 0 {
+            return Err(invalid(
+                "autobahn: min_road_block_interval must not be negative",
+            ));
+        }
+        if interval >= view_timeout {
+            return Err(invalid(
+                "autobahn: min_road_block_interval must be shorter than view_timeout",
+            ));
+        }
+        Ok(Self {
+            min_road_block_interval: Duration::from_nanos(interval as u64),
         })
     }
 }
@@ -109,6 +158,28 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn reads_autobahn_params_as_sei_tendermint_does() {
+        let parse = |section: Value| {
+            let p = Genesis::parse(&json!({ "autobahn": section })).ok()?;
+            Some(p.autobahn.min_road_block_interval.as_millis())
+        };
+        let ms = |v: u64, i: u64| {
+            json!({"view_timeout": (v * 1_000_000).to_string(),
+                   "min_road_block_interval": (i * 1_000_000).to_string()})
+        };
+        assert_eq!(parse(Value::Null), Some(0));
+        assert_eq!(parse(ms(2000, 100)), Some(100));
+        assert_eq!(parse(json!({"view_timeout": "2000000000"})), Some(0));
+        assert_eq!(parse(ms(2000, 2000)), None);
+        assert_eq!(parse(ms(0, 0)), None);
+        assert_eq!(parse(json!({"min_road_block_interval": "1"})), None);
+        let interval =
+            |i: Value| json!({"view_timeout": "2000000000", "min_road_block_interval": i});
+        assert_eq!(parse(interval(json!("-1"))), None);
+        assert_eq!(parse(interval(json!(1))), None);
+    }
 
     #[test]
     fn reads_initial_height_as_sei_tendermint_does() {

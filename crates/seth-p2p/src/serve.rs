@@ -149,6 +149,7 @@ pub async fn serve_validator<V: Validator>(mux: &Mux, from: [u8; 32], v: Arc<V>)
         }),
         each(&STREAM_COMMIT_QCS, mux, &v, commit_qcs),
         each(&STREAM_FULL_COMMIT_QCS, mux, &v, full_commit_qcs),
+        each(&STREAM_APP_QCS, mux, &v, app_qcs),
         each(&GET_BLOCK, mux, &v, block),
     )?;
     Ok(())

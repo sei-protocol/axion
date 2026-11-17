@@ -180,10 +180,19 @@ impl AppVotes {
         Some(qc)
     }
 
-    /// Records that `road` has an AppQC, dropping its votes.
+    /// Records that `road` has an AppQC, dropping its votes. A road
+    /// [`MAX_HELD`] or more roads before it that has none is given up on.
     pub fn settle(&mut self, road: u64) {
         if road < self.next {
             return;
+        }
+        let floor = (road + 1).saturating_sub(MAX_HELD as u64);
+        if floor > self.next {
+            eprintln!(
+                "warning: moving past roads {}..{floor} without an AppQC",
+                self.next
+            );
+            self.prune(floor);
         }
         let done = Road {
             formed: true,
@@ -323,6 +332,18 @@ mod tests {
             }
         }
         assert_eq!((formed, votes.next()), (vec![5, 7, 8, 6], 9));
+    }
+
+    #[test]
+    fn a_road_is_given_up_on_once_max_held_later_roads_have_app_qcs() {
+        let seeds: Vec<[u8; 32]> = (1..=4u8).map(|i| [i; 32]).collect();
+        let mut votes = AppVotes::new(epoch(&seeds), 5, 5);
+        assert_eq!(votes.push(&vote(&seeds[0], 2, 5, [7; 32])).unwrap(), None);
+        let last = 5 + MAX_HELD as u64;
+        votes.settle(last - 1);
+        assert_eq!((votes.next(), votes.signers(5)), (5, 1));
+        votes.settle(last);
+        assert_eq!((votes.next(), votes.signers(5)), (6, 0));
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! App votes: each validator signs the app hash it reached executing a
 //! finalised road, and a quorum of matching votes forms the road's AppQC.
-//! As in sei-tendermint, votes are held for every road without an AppQC,
-//! however far past the first such road it is, so validators that execute at
-//! different speeds still meet on one, and only a finalised road's votes form
-//! its AppQC.
+//! As in sei-tendermint, every finalised road gets an AppQC of its own, and
+//! votes are held for every road without one, however far past the first such
+//! road it is, so validators that execute at different speeds still meet on
+//! each.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -34,6 +34,8 @@ pub fn vote(seed: &[u8; 32], epoch: u64, road: u64, app_hash: Hash) -> SignedApp
 struct Road {
     signers: HashSet<[u8; 32]>,
     by_hash: HashMap<Hash, Tally>,
+    /// Whether the road has an AppQC, after which it holds no votes.
+    formed: bool,
 }
 
 /// The votes for one app hash of a road.
@@ -129,7 +131,7 @@ impl AppVotes {
         let voted = self
             .roads
             .get(&road)
-            .is_some_and(|r| r.signers.contains(&signer));
+            .is_some_and(|r| r.formed || r.signers.contains(&signer));
         if road < self.next || voted || *held >= MAX_HELD {
             return Ok(None);
         }
@@ -152,24 +154,20 @@ impl AppVotes {
         Ok(self.app_qc(road))
     }
 
-    /// Records that the roads before `finalised` are finalised, returning the
-    /// AppQC of the last one their held votes complete.
-    pub fn finalise(&mut self, finalised: u64) -> Option<AppQc> {
+    /// Records that the roads before `finalised` are finalised, returning in
+    /// road order the AppQCs their held votes complete.
+    pub fn finalise(&mut self, finalised: u64) -> Vec<AppQc> {
         let from = self.finalised.max(self.next);
         self.finalised = self.finalised.max(finalised);
-        let road = self
+        let roads: Vec<u64> = self
             .roads
             .range(from..self.finalised)
-            .rev()
-            .find(|(road, r)| {
-                let quorum = self.epoch_of(**road).committee.quorum();
-                r.by_hash.values().any(|t| t.weight >= quorum)
-            })?
-            .0;
-        self.app_qc(*road)
+            .map(|(r, _)| *r)
+            .collect();
+        roads.into_iter().filter_map(|r| self.app_qc(r)).collect()
     }
 
-    /// The AppQC `road`'s votes complete, if any, dropping the votes before it.
+    /// The AppQC `road`'s votes complete, if any.
     fn app_qc(&mut self, road: u64) -> Option<AppQc> {
         let quorum = self.epoch_of(road).committee.quorum();
         let r = self.roads.get_mut(&road)?;
@@ -178,8 +176,28 @@ impl AppVotes {
             vote: Some(t.vote.clone()),
             sigs: std::mem::take(&mut t.sigs),
         };
-        self.prune(road + 1);
+        self.settle(road);
         Some(qc)
+    }
+
+    /// Records that `road` has an AppQC, dropping its votes.
+    pub fn settle(&mut self, road: u64) {
+        if road < self.next {
+            return;
+        }
+        let done = Road {
+            formed: true,
+            ..Road::default()
+        };
+        let r = std::mem::replace(self.roads.entry(road).or_default(), done);
+        self.release(r);
+        while let Some(e) = self.roads.first_entry() {
+            if *e.key() != self.next || !e.get().formed {
+                break;
+            }
+            e.remove();
+            self.next += 1;
+        }
     }
 
     /// Drops the votes for roads before `next`, which have an AppQC.
@@ -187,10 +205,15 @@ impl AppVotes {
         self.next = self.next.max(next);
         let kept = self.roads.split_off(&self.next);
         for r in std::mem::replace(&mut self.roads, kept).into_values() {
-            for s in r.signers {
-                if let Some(h) = self.held.get_mut(&s) {
-                    *h -= 1;
-                }
+            self.release(r);
+        }
+    }
+
+    /// Frees the vote counts `r` holds against its signers.
+    fn release(&mut self, r: Road) {
+        for s in r.signers {
+            if let Some(h) = self.held.get_mut(&s) {
+                *h -= 1;
             }
         }
     }
@@ -241,8 +264,9 @@ mod tests {
             assert_eq!(votes.push(&vote(s, 2, 60, [7; 32])).unwrap(), None);
         }
         assert!(votes.enter(later(&seeds, 3)).is_empty());
-        let qc = votes.finalise(100).unwrap();
-        assert_eq!(qc.vote.unwrap().road_index, Some(60));
+        let qcs = votes.finalise(100);
+        assert_eq!(qcs.len(), 1);
+        assert_eq!(qcs[0].vote.as_ref().unwrap().road_index, Some(60));
     }
 
     #[test]
@@ -272,7 +296,7 @@ mod tests {
         let qc = votes.push(&vote(&seeds[3], 2, 6, good)).unwrap().unwrap();
         let p = verify_app_qc(&qc, &epoch(&seeds)).unwrap();
         assert_eq!((p.road_index, p.app_hash), (Some(6), Some(good.to_vec())));
-        assert_eq!(votes.next(), 7);
+        assert_eq!(votes.signers(6), 0);
         assert_eq!(votes.push(&vote(&seeds[1], 2, 6, good)).unwrap(), None);
     }
 
@@ -284,7 +308,35 @@ mod tests {
         assert_eq!(votes.push(&vote(&seeds[0], 2, 95, hash)).unwrap(), None);
         assert_eq!(votes.push(&vote(&seeds[1], 2, 95, hash)).unwrap(), None);
         assert!(votes.push(&vote(&seeds[2], 2, 95, hash)).unwrap().is_some());
-        assert_eq!(votes.next(), 96);
+        assert_eq!(votes.next(), 5);
+    }
+
+    #[test]
+    fn every_finalised_road_gets_its_own_app_qc() {
+        let seeds: Vec<[u8; 32]> = (1..=4u8).map(|i| [i; 32]).collect();
+        let mut votes = AppVotes::new(epoch(&seeds), 5, 9);
+        let road = |qc: AppQc| qc.vote.unwrap().road_index.unwrap();
+        let mut formed = Vec::new();
+        for r in [5, 7, 8, 6] {
+            for s in &seeds[..3] {
+                formed.extend(votes.push(&vote(s, 2, r, [7; 32])).unwrap().map(road));
+            }
+        }
+        assert_eq!((formed, votes.next()), (vec![5, 7, 8, 6], 9));
+    }
+
+    #[test]
+    fn finalising_roads_forms_the_app_qc_of_each_in_order() {
+        let seeds: Vec<[u8; 32]> = (1..=4u8).map(|i| [i; 32]).collect();
+        let mut votes = AppVotes::new(epoch(&seeds), 5, 5);
+        for r in [5, 7, 8] {
+            for s in &seeds[..3] {
+                assert_eq!(votes.push(&vote(s, 2, r, [7; 32])).unwrap(), None);
+            }
+        }
+        let road = |qc: AppQc| qc.vote.unwrap().road_index.unwrap();
+        let formed: Vec<u64> = votes.finalise(9).into_iter().map(road).collect();
+        assert_eq!((formed, votes.next()), (vec![5, 7, 8], 6));
     }
 
     #[test]
@@ -296,10 +348,11 @@ mod tests {
             assert_eq!(votes.push(&vote(s, 2, 9, hash)).unwrap(), None);
         }
         assert_eq!(votes.signers(9), 3);
-        assert_eq!(votes.finalise(9), None);
-        let qc = votes.finalise(10).unwrap();
-        assert_eq!(qc.vote.unwrap().road_index, Some(9));
-        assert_eq!((votes.next(), votes.signers(9)), (10, 0));
+        assert!(votes.finalise(9).is_empty());
+        let qcs = votes.finalise(10);
+        assert_eq!(qcs.len(), 1);
+        assert_eq!(qcs[0].vote.as_ref().unwrap().road_index, Some(9));
+        assert_eq!(votes.signers(9), 0);
     }
 
     #[test]

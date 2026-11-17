@@ -815,8 +815,9 @@ impl Node {
         st.qcs.push_back(qc);
         Stats::bump(&self.stats.roads);
         self.stats.road.store(index, Relaxed);
-        let app_qc = st.app.finalise(index + 1);
-        self.keep_app_qc(app_qc);
+        for qc in st.app.finalise(index + 1) {
+            self.keep_app_qc(Some(qc));
+        }
         if index + 1 == st.epoch.next_road {
             let road = index + 1;
             let next = self
@@ -846,8 +847,9 @@ impl Node {
         )
         .map_err(other)?;
         let ahead = st.app.enter(epoch.clone());
-        let qc = st.app.finalise(st.consensus.index());
-        self.keep_app_qc(qc);
+        for qc in st.app.finalise(st.consensus.index()) {
+            self.keep_app_qc(Some(qc));
+        }
         for v in ahead {
             let qc = st.app.push(&v).ok().flatten();
             self.keep_app_qc(qc);
@@ -1243,7 +1245,8 @@ impl Node {
         if road < st.app.next() || verify_app_qc(&qc, &epoch).is_err() {
             return;
         }
-        st.app.prune(road + 1);
+        st.app.prune(road);
+        st.app.settle(road);
         drop(st);
         self.keep_app_qc(Some(qc));
     }
@@ -1830,8 +1833,10 @@ mod tests {
             "the votes are held before road {road} is finalised"
         );
         reach(n, road).await;
-        let st = n.lock();
-        assert_eq!((st.app.next(), st.app.signers(road)), (road + 1, 0));
+        assert_eq!(n.lock().app.signers(road), 0);
+        let served = n.lock_served();
+        let qc = served.app_qc(road).unwrap();
+        assert_eq!(qc.vote.as_ref().unwrap().road_index, Some(road));
     }
 
     #[tokio::test]

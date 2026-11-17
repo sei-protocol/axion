@@ -147,9 +147,14 @@ impl Served {
         self.roads.get(i).map(|(_, qc, ..)| qc)
     }
 
-    /// The AppQC of road `next`, or of the first later road held.
+    /// The AppQC of road `next`, or of the first road held if `next` is
+    /// before it.
     pub fn app_qc(&self, next: u64) -> Option<&AppQc> {
-        self.app_qcs.range(next..).next().map(|(_, qc)| qc)
+        let (first, qc) = self.app_qcs.first_key_value()?;
+        if next <= *first {
+            return Some(qc);
+        }
+        self.app_qcs.get(&next)
     }
 
     /// The lane block at `offset` among road `index`'s headers, if held.
@@ -218,6 +223,9 @@ mod tests {
         assert_eq!(s.block(2, 0), None);
         assert_eq!(s.block(2, 1), Some(&block(1)));
         assert_eq!(s.app_qc(2), Some(&app_qc(2)));
+        s.push_app_qc(4, app_qc(4));
+        assert_eq!(s.app_qc(3), None);
+        assert_eq!(s.app_qc(4), Some(&app_qc(4)));
 
         // Road 3 is missing, so the roads held start again at road 4.
         s.push_road(4, qc(4), vec![Some(block(2))]).unwrap();

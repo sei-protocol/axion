@@ -197,8 +197,8 @@ fn validator_rows(node: &Node) -> String {
 }
 
 /// Answers HTTP requests on `listener`: `/metrics` with the metrics,
-/// `/healthz` while the process runs and `/readyz` while it is in sync.
-/// AppQCs must check roads within `keep` of the next for it to be in sync.
+/// `/healthz` while the process runs and `/readyz` while it is in sync,
+/// with AppQCs checking roads within `keep` of the next.
 pub async fn serve(listener: TcpListener, keep: u64) {
     loop {
         let Ok((mut conn, _)) = listener.accept().await else {
@@ -213,7 +213,7 @@ pub async fn serve(listener: TcpListener, keep: u64) {
                 _ => return,
             };
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
-            let now = now.map_or(0, |d| d.as_secs());
+            let now = now.map_or(u64::MAX, |d| d.as_secs());
             let (status, body) = respond(&request[..n], || METRICS.ready(now, keep));
             let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4\r\n\

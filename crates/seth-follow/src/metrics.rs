@@ -1,16 +1,23 @@
-//! Prometheus metrics in the text format, served on `--metrics ADDR`.
+//! Prometheus metrics in the text format, served on `--metrics ADDR` at
+//! `/metrics`, beside `/healthz` and `/readyz` probes.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use seth_validator::node::Node;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+/// How far behind wall-clock time the last executed road may be for
+/// `/readyz` to answer that the follower is in sync.
+const READY_LAG: Duration = Duration::from_secs(60);
+
 pub struct Metrics {
     pub next_road: AtomicU64,
     pub checked_road: AtomicU64,
+    /// The timestamp, in Unix seconds, of the last road executed.
+    pub head_time: AtomicU64,
     pub roads: AtomicU64,
     pub execute_nanos: AtomicU64,
     pub saves: AtomicU64,
@@ -22,22 +29,41 @@ pub struct Metrics {
     pub validator: OnceLock<Arc<Node>>,
 }
 
-pub static METRICS: Metrics = Metrics {
-    next_road: AtomicU64::new(0),
-    checked_road: AtomicU64::new(0),
-    roads: AtomicU64::new(0),
-    execute_nanos: AtomicU64::new(0),
-    saves: AtomicU64::new(0),
-    save_nanos: AtomicU64::new(0),
-    record_nanos: AtomicU64::new(0),
-    commit_nanos: AtomicU64::new(0),
-    peer_switches: AtomicU64::new(0),
-    validator: OnceLock::new(),
-};
+pub static METRICS: Metrics = Metrics::new();
 
 impl Metrics {
+    const fn new() -> Self {
+        Self {
+            next_road: AtomicU64::new(0),
+            checked_road: AtomicU64::new(0),
+            head_time: AtomicU64::new(0),
+            roads: AtomicU64::new(0),
+            execute_nanos: AtomicU64::new(0),
+            saves: AtomicU64::new(0),
+            save_nanos: AtomicU64::new(0),
+            record_nanos: AtomicU64::new(0),
+            commit_nanos: AtomicU64::new(0),
+            peer_switches: AtomicU64::new(0),
+            validator: OnceLock::new(),
+        }
+    }
+
     pub fn add_nanos(counter: &AtomicU64, d: Duration) {
         counter.fetch_add(d.as_nanos().try_into().unwrap_or(u64::MAX), Relaxed);
+    }
+
+    /// Whether the follower is in sync: a road executed within
+    /// [`READY_LAG`] of `now`, in Unix seconds, and AppQCs check its roads
+    /// within `keep` of the next one.
+    fn ready(&self, now: u64, keep: u64) -> bool {
+        let head = self.head_time.load(Relaxed);
+        let (next, checked) = (
+            self.next_road.load(Relaxed),
+            self.checked_road.load(Relaxed),
+        );
+        head != 0
+            && now.saturating_sub(head) <= READY_LAG.as_secs()
+            && next.saturating_sub(checked + 1) < keep
     }
 
     fn render(&self) -> String {
@@ -170,8 +196,10 @@ fn validator_rows(node: &Node) -> String {
     out
 }
 
-/// Answers every HTTP request on `listener` with the metrics.
-pub async fn serve(listener: TcpListener) {
+/// Answers HTTP requests on `listener`: `/metrics` with the metrics,
+/// `/healthz` while the process runs and `/readyz` while it is in sync.
+/// AppQCs must check roads within `keep` of the next for it to be in sync.
+pub async fn serve(listener: TcpListener, keep: u64) {
     loop {
         let Ok((mut conn, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -180,17 +208,79 @@ pub async fn serve(listener: TcpListener) {
         tokio::spawn(async move {
             let mut request = [0; 1024];
             let read = tokio::time::timeout(Duration::from_secs(5), conn.read(&mut request));
-            if !matches!(read.await, Ok(Ok(n)) if n > 0) {
-                return;
-            }
-            let body = METRICS.render();
+            let n = match read.await {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => return,
+            };
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            let now = now.map_or(0, |d| d.as_secs());
+            let (status, body) = respond(&request[..n], || METRICS.ready(now, keep));
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\n\
+                "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4\r\n\
                  Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = conn.write_all(response.as_bytes()).await;
             let _ = conn.shutdown().await;
         });
+    }
+}
+
+/// The status line and body answering `request`, which is in sync if
+/// `ready` says so.
+fn respond(request: &[u8], ready: impl FnOnce() -> bool) -> (&'static str, String) {
+    let line = request.split(|&b| b == b'\n').next().unwrap_or_default();
+    let mut words = line.split(|&b| b == b' ');
+    let (method, path) = (words.next(), words.next().unwrap_or_default());
+    let path = path.split(|&b| b == b'?').next().unwrap_or_default();
+    if method != Some(b"GET") {
+        return ("405 Method Not Allowed", String::new());
+    }
+    match path {
+        b"/" | b"/metrics" => ("200 OK", METRICS.render()),
+        b"/healthz" => ("200 OK", "ok\n".into()),
+        b"/readyz" if ready() => ("200 OK", "ready\n".into()),
+        b"/readyz" => ("503 Service Unavailable", "syncing\n".into()),
+        _ => ("404 Not Found", String::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_requests_by_path() {
+        let status = |request: &str, ready| respond(request.as_bytes(), || ready).0;
+        assert_eq!(status("GET /metrics HTTP/1.1\r\n\r\n", false), "200 OK");
+        assert_eq!(status("GET / HTTP/1.1\r\n", false), "200 OK");
+        assert_eq!(status("GET /healthz HTTP/1.1\r\n", false), "200 OK");
+        assert_eq!(status("GET /readyz?verbose HTTP/1.1\r\n", true), "200 OK");
+        let syncing = "503 Service Unavailable";
+        assert_eq!(status("GET /readyz HTTP/1.1\r\n", false), syncing);
+        assert_eq!(status("GET /other HTTP/1.1\r\n", true), "404 Not Found");
+        assert_eq!(
+            status("POST /metrics HTTP/1.1\r\n", true),
+            "405 Method Not Allowed"
+        );
+        assert_eq!(status("garbage", true), "405 Method Not Allowed");
+    }
+
+    #[test]
+    fn is_ready_only_near_the_tip_and_checked() {
+        let at = |head_time, next, checked| {
+            let m = Metrics {
+                next_road: AtomicU64::new(next),
+                checked_road: AtomicU64::new(checked),
+                head_time: AtomicU64::new(head_time),
+                ..Metrics::new()
+            };
+            m.ready(1_000, 10)
+        };
+        assert!(at(1_000, 101, 99));
+        assert!(at(940, 101, 91));
+        assert!(!at(0, 1, 0), "nothing executed yet");
+        assert!(!at(939, 101, 99), "the last road is too old");
+        assert!(!at(1_000, 101, 90), "AppQCs lag too far");
     }
 }

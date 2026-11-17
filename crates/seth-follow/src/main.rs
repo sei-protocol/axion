@@ -344,6 +344,7 @@ impl Chain {
         self.next = index + 1;
         self.published.road(accounts, self.next);
         METRICS.next_road.store(self.next, Relaxed);
+        METRICS.head_time.store(timestamp, Relaxed);
         Ok(())
     }
 
@@ -1157,7 +1158,7 @@ async fn run() -> std::result::Result<(), String> {
     if let Some(addr) = metrics {
         let listener = TcpListener::bind(&addr).await;
         let listener = listener.map_err(|e| format!("metrics on {addr}: {e}"))?;
-        tokio::spawn(metrics::serve(listener));
+        tokio::spawn(metrics::serve(listener, KEEP / 2));
     }
     let rpc = match forward {
         Some(url) => Rpc::forwarding(chain, &url)?,

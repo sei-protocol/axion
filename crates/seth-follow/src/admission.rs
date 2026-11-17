@@ -2,14 +2,14 @@
 //! a view published after each road, so none of them waits for the chain
 //! while it extends or saves.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::iter;
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, PoisonError, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
 
 use alloy_primitives::{Address, U256};
-use seth_executor::{ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows};
+use seth_executor::{ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed};
 use seth_giga::autobahn::Alloc;
 use seth_state_layout::flat::AccountRow;
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX};
@@ -25,6 +25,58 @@ const LAYERS: usize = 16;
 const ACCOUNT: [u8; 5] = [b'e', b'v', b'm', b'/', NONCE_PREFIX];
 /// The physical key of a code row, before its address.
 const CODE: [u8; 5] = [b'e', b'v', b'm', b'/', CODE_PREFIX];
+
+/// How many senders [`Senders`] keeps before it forgets the oldest: about
+/// four seconds of admissions at 60k transactions a second.
+const KEPT_SENDERS: usize = 1 << 18;
+/// How many locks [`Senders`] spreads its senders across.
+const SENDER_SHARDS: usize = 16;
+
+/// The senders of transactions this node admitted, by transaction hash, so
+/// decoding a road that holds them need not recover them again.
+pub struct Senders {
+    shards: [Mutex<KeptSenders>; SENDER_SHARDS],
+}
+
+#[derive(Default)]
+struct KeptSenders {
+    senders: HashMap<[u8; 32], [u8; 20]>,
+    /// The hashes kept, oldest first; a taken one stays until it is the oldest.
+    order: VecDeque<[u8; 32]>,
+}
+
+impl Default for Senders {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::default()),
+        }
+    }
+}
+
+impl Senders {
+    pub fn keep(&self, hash: [u8; 32], sender: [u8; 20]) {
+        let mut kept = self.shard(&hash);
+        if kept.senders.insert(hash, sender).is_some() {
+            return;
+        }
+        if kept.order.len() == KEPT_SENDERS / SENDER_SHARDS {
+            if let Some(oldest) = kept.order.pop_front() {
+                kept.senders.remove(&oldest);
+            }
+        }
+        kept.order.push_back(hash);
+    }
+
+    /// The sender kept for `hash`, which it forgets.
+    pub fn take(&self, hash: &[u8; 32]) -> Option<[u8; 20]> {
+        self.shard(hash).senders.remove(hash)
+    }
+
+    fn shard(&self, hash: &[u8; 32]) -> std::sync::MutexGuard<'_, KeptSenders> {
+        let shard = &self.shards[usize::from(hash[0]) % SENDER_SHARDS];
+        shard.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 /// The account and code rows some state changes, by address.
 #[derive(Default)]
@@ -240,6 +292,7 @@ pub struct Gate {
     pub validator: Option<Arc<Node>>,
     pub routes: Arc<Routes>,
     pub published: Arc<Published>,
+    pub senders: Arc<Senders>,
 }
 
 impl seth_rpc::Admission for Gate {
@@ -256,32 +309,14 @@ impl seth_rpc::Admission for Gate {
         let node = self.validator.as_ref().ok_or(REFUSAL)?;
         // Giga roads execute at a zero base fee.
         let tx = seth_executor::admit(&raw, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
-        let gas = tx.gas_limit();
-        let cost = cost(&tx)?;
-        // A view read before a road that the pool has since seen execute is
-        // read again.
-        let refused = loop {
-            let view = self.published.load();
-            self.check_pays(&view, tx.sender.into(), cost)?;
-            let pending = Tx {
-                raw: raw.clone(),
-                sender: tx.sender,
-                nonce: tx.nonce(),
-                gas_wanted: gas,
-                gas_estimated: gas,
-            };
-            match node.submit(pending, view.nonce(&tx.sender), view.next) {
-                Ok(()) => return Ok(tx.hash),
-                Err(Refused::Stale) => {}
-                Err(refused) => break refused,
-            }
-        };
-        Err(match refused {
-            Refused::Full => "the lane's mempool cannot take it".into(),
-            Refused::TooLarge => "no lane block can hold it".into(),
-            Refused::Nonce { want } => format!("bad nonce: got {}, want {want}", tx.nonce()),
-            Refused::Stale => unreachable!("stale views are read again"),
-        })
+        self.pool(node, raw, tx)
+    }
+
+    fn submit_signed(&self, tx: Signed) -> Result<[u8; 32], String> {
+        let node = self.validator.as_ref().ok_or(REFUSAL)?;
+        let (raw, tx) = tx.into_parts();
+        let tx = seth_executor::admit_decoded(tx, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
+        self.pool(node, raw, tx)
     }
 
     fn nonce(&self, sender: &[u8; 20]) -> u64 {
@@ -307,6 +342,39 @@ impl seth_rpc::Admission for Gate {
 }
 
 impl Gate {
+    /// Puts `tx`, which is `raw` checked for this node's lane, in `node`'s pool.
+    fn pool(&self, node: &Node, raw: Vec<u8>, tx: DecodedTx) -> Result<[u8; 32], String> {
+        let gas = tx.gas_limit();
+        let cost = cost(&tx)?;
+        // A view read before a road that the pool has since seen execute is
+        // read again.
+        let refused = loop {
+            let view = self.published.load();
+            self.check_pays(&view, tx.sender.into(), cost)?;
+            let pending = Tx {
+                raw: raw.clone(),
+                sender: tx.sender,
+                nonce: tx.nonce(),
+                gas_wanted: gas,
+                gas_estimated: gas,
+            };
+            match node.submit(pending, view.nonce(&tx.sender), view.next) {
+                Ok(()) => {
+                    self.senders.keep(tx.hash, tx.sender);
+                    return Ok(tx.hash);
+                }
+                Err(Refused::Stale) => {}
+                Err(refused) => break refused,
+            }
+        };
+        Err(match refused {
+            Refused::Full => "the lane's mempool cannot take it".into(),
+            Refused::TooLarge => "no lane block can hold it".into(),
+            Refused::Nonce { want } => format!("bad nonce: got {}, want {want}", tx.nonce()),
+            Refused::Stale => unreachable!("stale views are read again"),
+        })
+    }
+
     /// The balance of `address` in `view`, or what an absent account holds:
     /// its `evm_alloc` balance until the alloc's road has executed.
     fn balance_in(&self, view: &View, address: Address) -> U256 {
@@ -411,6 +479,44 @@ mod tests {
         assert_eq!(published.load().nonce(&[1; 20]), 1);
     }
 
+    #[test]
+    fn keeps_the_newest_senders() {
+        let senders = Senders::default();
+        let per_shard = KEPT_SENDERS / SENDER_SHARDS;
+        let hash = |i: usize| {
+            let mut hash = [0; 32];
+            hash[1..9].copy_from_slice(&i.to_be_bytes());
+            hash
+        };
+        for i in 0..=per_shard {
+            senders.keep(hash(i), [1; 20]);
+        }
+        assert_eq!(senders.take(&hash(0)), None);
+        assert_eq!(senders.take(&hash(1)), Some([1; 20]));
+        assert_eq!(senders.take(&hash(1)), None);
+        let kept = senders.shard(&hash(0));
+        assert_eq!(
+            (kept.senders.len(), kept.order.len()),
+            (per_shard - 1, per_shard)
+        );
+    }
+
+    #[test]
+    fn keeps_a_hash_kept_twice_once() {
+        let senders = Senders::default();
+        let hash = |i: usize| {
+            let mut hash = [0; 32];
+            hash[1..9].copy_from_slice(&i.to_be_bytes());
+            hash
+        };
+        senders.keep(hash(0), [1; 20]);
+        senders.keep(hash(0), [1; 20]);
+        for i in 1..KEPT_SENDERS / SENDER_SHARDS {
+            senders.keep(hash(i), [2; 20]);
+        }
+        assert_eq!(senders.take(&hash(0)), Some([1; 20]));
+    }
+
     const SENDER: Address = Address::repeat_byte(0xaa);
 
     fn admission(alloc: Option<Alloc>, missing_account_balance: Option<U256>) -> Gate {
@@ -421,6 +527,7 @@ mod tests {
             validator: None,
             routes: Arc::default(),
             published: Published::new(),
+            senders: Arc::default(),
         }
     }
 

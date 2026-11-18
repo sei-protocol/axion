@@ -2073,6 +2073,39 @@ mod tests {
         assert!(lane_next(&reach(n, 8).await, lane) > before);
     }
 
+    /// A peer waiting for a member's next lane block gets it once the member
+    /// produces and syncs it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lane_proposal_waiter_wakes_for_the_next_block() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let up = start(&net, 0..4).await;
+        let n = up[0].0.clone();
+        let lane = lane_id(&n.key, 0);
+        let waiting = tokio::spawn({
+            let n = n.clone();
+            async move { n.lane_proposal(&lane, 0).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+        let tx = Tx {
+            raw: vec![7],
+            sender: [7; 20],
+            nonce: 0,
+            gas_wanted: 21_000,
+            gas_estimated: 21_000,
+        };
+        assert!(n.submit(tx, 0, 0).is_ok());
+        let block = tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("the waiter wakes")
+            .unwrap()
+            .unwrap()
+            .expect("the block is served");
+        let header = block.msg.and_then(|b| b.header).unwrap();
+        assert_eq!(header.block_number, Some(0));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn four_members_finalise_a_lane_block() {
         let _one = COMMITTEE.lock().await;

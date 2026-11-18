@@ -15,7 +15,9 @@ use alloy_primitives::{b256, keccak256, Address, Bytes, TxKind, B256, U256};
 use jsonrpsee::core::client::{ClientT, Error as ClientError};
 use jsonrpsee::core::params::ArrayParams;
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
-use jsonrpsee::server::{RandomStringIdProvider, RpcModule, Server, ServerConfig, ServerHandle};
+use jsonrpsee::server::{
+    BatchRequestConfig, RandomStringIdProvider, RpcModule, Server, ServerConfig, ServerHandle,
+};
 use jsonrpsee::types::{ErrorObjectOwned, Params};
 use jsonrpsee::ws_client::{WsClient, WsClientBuilder};
 use revm::context::result::ExecutionResult;
@@ -62,6 +64,8 @@ pub const MAX_PERCENTILES: usize = 100;
 pub const MAX_CONNECTIONS: u32 = 2_000;
 /// The largest request body the server reads, geth's and sei-chain's default.
 pub const MAX_REQUEST_BODY: u32 = 5 * 1024 * 1024;
+/// The most calls one batch request carries, geth's default.
+pub const MAX_BATCH: u32 = 1_000;
 
 /// How long a forwarded transaction may wait for the server it goes to.
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -339,6 +343,7 @@ pub async fn serve<C: Chain>(
         .set_id_provider(RandomStringIdProvider::new(16))
         .max_connections(MAX_CONNECTIONS)
         .max_request_body_size(MAX_REQUEST_BODY)
+        .set_batch_request_config(BatchRequestConfig::Limit(MAX_BATCH))
         .build();
     let server = Server::builder().set_config(config).build(addr).await?;
     let addr = server.local_addr()?;

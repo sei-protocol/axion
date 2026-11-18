@@ -17,7 +17,7 @@ fn parse(set: Option<&str>) -> usize {
     match set.map(str::parse::<NonZero<usize>>) {
         Some(Ok(n)) => n.get(),
         Some(Err(e)) => {
-            eprintln!("warning: SETH_CPUS is not a positive integer ({e}), so it is ignored");
+            tracing::warn!(error = %e, "SETH_CPUS is not a positive integer, so it is ignored");
             thread::available_parallelism().map_or(1, NonZero::get)
         }
         None => thread::available_parallelism().map_or(1, NonZero::get),

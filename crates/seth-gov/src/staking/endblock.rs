@@ -11,9 +11,9 @@ use super::delegation::{
     remove_validator, transfer, Block, ERR_ESCROW_SHORT, ERR_INVALID_TRANSITION,
 };
 use super::storage::{
-    at, Queue, StakingStore, Validator, ValidatorPower, QUEUE_COMPLETION_TIME, RQ_DELEGATOR,
-    RQ_DST_VALIDATOR, RQ_SRC_VALIDATOR, STATUS_BONDED, STATUS_UNBONDED, STATUS_UNBONDING,
-    VQ_OPERATOR, VQ_UNBONDING_HEIGHT,
+    at, BondedValidator, Queue, StakingStore, Validator, ValidatorPower, QUEUE_COMPLETION_TIME,
+    RQ_DELEGATOR, RQ_DST_VALIDATOR, RQ_SRC_VALIDATOR, STATUS_BONDED, STATUS_UNBONDED,
+    STATUS_UNBONDING, VQ_OPERATOR, VQ_UNBONDING_HEIGHT,
 };
 use super::{bonded_escrow, consensus_power, not_bonded_escrow};
 use crate::params;
@@ -30,10 +30,20 @@ const ERR_UNKNOWN_VALIDATOR: &str = "validator in the bonded set or power index 
 const ERR_POWER_OVERFLOW: &str = "consensus power does not fit 64 bits";
 const ERR_REDELEGATION_COUNTED: &str = "redelegation entry was not counted";
 
-/// Updates the bonded set, then completes the validators, unbonding entries
-/// and redelegation entries whose time has come, in that order, and returns
-/// what failed. Before staking's params are written it does nothing.
-pub fn end_block(state: &mut dyn NativeState, number: u64, timestamp: u64) -> Vec<String> {
+/// The epoch snapshots kept: an epoch's committee comes from the snapshot two
+/// epochs before it.
+pub const EPOCH_SNAPSHOTS_KEPT: u64 = 3;
+
+/// Updates the bonded set, snapshots it when the block closes an epoch, then
+/// completes the validators, unbonding entries and redelegation entries whose
+/// time has come, in that order, and returns what failed. Before staking's
+/// params are written it does nothing.
+pub fn end_block(
+    state: &mut dyn NativeState,
+    number: u64,
+    timestamp: u64,
+    closing_epoch: Option<u64>,
+) -> Vec<String> {
     if !params::has_staking(state) {
         return Vec::new();
     }
@@ -48,6 +58,13 @@ pub fn end_block(state: &mut dyn NativeState, number: u64, timestamp: u64) -> Ve
     if let Err(e) = apply_bonded_set(block, &mut st, &params) {
         st.s.state.revert_to(snap);
         failures.push(format!("{DEGRADED}: bonded set kept as it was: {e}"));
+    }
+    if let Some(epoch) = closing_epoch {
+        if let Err(e) = snapshot_epoch(&mut st, epoch) {
+            failures.push(format!(
+                "{DEGRADED}: epoch {epoch}'s bonded set not snapshotted: {e}"
+            ));
+        }
     }
     drain(
         block,
@@ -214,6 +231,38 @@ fn begin_unbonding(
         v.unbonding_height,
     );
     st.s.set_address_at(at(e, VQ_OPERATOR), VQ_OPERATOR.1, op);
+    Ok(())
+}
+
+/// The bonded set the last EndBlock stored, with each member's consensus key.
+pub(super) fn bonded_validators(st: &mut StakingStore<'_>) -> Result<Vec<BondedValidator>, String> {
+    st.last_validators()?
+        .into_iter()
+        .map(|v| {
+            let consensus_pubkey = st.consensus_pubkey(v.operator);
+            if consensus_pubkey.is_zero() {
+                return Err(format!("{ERR_UNKNOWN_VALIDATOR}: {}", v.operator));
+            }
+            Ok(BondedValidator {
+                operator: v.operator,
+                consensus_pubkey,
+                power: v.power,
+            })
+        })
+        .collect()
+}
+
+/// Copies the bonded set, with each member's consensus key, into `epoch`'s
+/// snapshot and deletes the one no longer among the latest
+/// [`EPOCH_SNAPSHOTS_KEPT`].
+fn snapshot_epoch(st: &mut StakingStore<'_>, epoch: u64) -> Result<(), String> {
+    // The keys are copied, as a member can be removed before its snapshot retires.
+    let set = bonded_validators(st)?;
+    st.set_epoch_validators(epoch, &set);
+    if let Some(retired) = epoch.checked_sub(EPOCH_SNAPSHOTS_KEPT) {
+        st.set_epoch_validators(retired, &[]);
+    }
+    st.set_latest_snapshot_epoch(epoch);
     Ok(())
 }
 

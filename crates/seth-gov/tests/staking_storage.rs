@@ -24,7 +24,7 @@ fn addr(n: u8) -> Address {
 }
 
 fn validator_base(op: Address) -> U256 {
-    seth_gov::solstorage::map_address(U256::from(2), op)
+    seth_gov::solstorage::map_address(U256::from(4), op)
 }
 
 #[test]
@@ -72,6 +72,15 @@ fn reads_compiler_writes() {
         ]
     );
     assert_eq!(s.last_total_power(), U256::from(50));
+    assert_eq!(
+        s.epoch_validators(7).unwrap(),
+        [staking::BondedValidator {
+            operator: other,
+            consensus_pubkey: pubkey,
+            power: 21
+        }]
+    );
+    assert_eq!(s.latest_snapshot_epoch(), Some(7));
     assert_eq!(
         s.validator(op),
         Some(Validator {
@@ -188,7 +197,7 @@ fn unbonding_entries_reject_an_impossible_length() {
     let mut state = MemState::default();
     let (alice, val) = (addr(1), addr(2));
     let base = seth_gov::solstorage::map_address(
-        seth_gov::solstorage::map_address(U256::from(10), alice),
+        seth_gov::solstorage::map_address(U256::from(12), alice),
         val,
     );
     state.set_storage(staking::ADDRESS, base, U256::from(1u64 << 32));

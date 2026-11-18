@@ -15,22 +15,24 @@ use crate::solstorage::{
 // Top-level slots.
 const LAST_VALIDATORS: u64 = 0;
 const LAST_TOTAL_POWER: u64 = 1;
-const VALIDATORS: u64 = 2;
-const VALIDATOR_SET: u64 = 3;
-const VALIDATORS_BY_CONSENSUS_PUBKEY: u64 = 5;
-pub const VALIDATORS_BY_POWER: u64 = 6;
-const DELEGATIONS: u64 = 7;
-const DELEGATIONS_BY_DELEGATOR: u64 = 8;
-const DELEGATIONS_BY_VALIDATOR: u64 = 9;
-const UNBONDING_DELEGATIONS: u64 = 10;
-const REDELEGATION_ENTRY_COUNTS: u64 = 11;
-const REDELEGATIONS_BY_VAL_DST: u64 = 12;
-const UNBONDING_QUEUE_BOUNDS: u64 = 13;
-const UNBONDING_QUEUE: u64 = 14;
-const REDELEGATION_QUEUE_BOUNDS: u64 = 15;
-const REDELEGATION_QUEUE: u64 = 16;
-const VALIDATOR_QUEUE_BOUNDS: u64 = 17;
-const VALIDATOR_QUEUE: u64 = 18;
+const EPOCH_VALIDATORS: u64 = 2;
+const NEXT_SNAPSHOT_EPOCH: u64 = 3;
+const VALIDATORS: u64 = 4;
+const VALIDATOR_SET: u64 = 5;
+const VALIDATORS_BY_CONSENSUS_PUBKEY: u64 = 7;
+pub const VALIDATORS_BY_POWER: u64 = 8;
+const DELEGATIONS: u64 = 9;
+const DELEGATIONS_BY_DELEGATOR: u64 = 10;
+const DELEGATIONS_BY_VALIDATOR: u64 = 11;
+const UNBONDING_DELEGATIONS: u64 = 12;
+const REDELEGATION_ENTRY_COUNTS: u64 = 13;
+const REDELEGATIONS_BY_VAL_DST: u64 = 14;
+const UNBONDING_QUEUE_BOUNDS: u64 = 15;
+const UNBONDING_QUEUE: u64 = 16;
+const REDELEGATION_QUEUE_BOUNDS: u64 = 17;
+const REDELEGATION_QUEUE: u64 = 18;
+const VALIDATOR_QUEUE_BOUNDS: u64 = 19;
+const VALIDATOR_QUEUE: u64 = 20;
 
 /// A struct member: its slot from the struct's base, and its byte offset in
 /// that slot.
@@ -60,6 +62,12 @@ const VALIDATOR_SLOTS: u64 = 15;
 // ValidatorPower.
 const VP_OPERATOR: Member = Member(0, 0);
 const VP_POWER: Member = Member(0, 20);
+
+// StakingStorage.EpochValidator.
+const EV_OPERATOR: Member = Member(0, 0);
+const EV_POWER: Member = Member(0, 20);
+const EV_CONSENSUS_PUBKEY: Member = Member(1, 0);
+const EPOCH_VALIDATOR_SLOTS: u64 = 2;
 
 // UnbondingDelegationEntry.
 const UE_CREATION_HEIGHT: Member = Member(0, 0);
@@ -152,6 +160,15 @@ impl Validator {
     }
 }
 
+/// A member of the bonded set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BondedValidator {
+    pub operator: Address,
+    /// ed25519.
+    pub consensus_pubkey: B256,
+    pub power: u64,
+}
+
 /// A bonded validator and the consensus power last sent for it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ValidatorPower {
@@ -216,6 +233,13 @@ impl<'s> StakingStore<'s> {
 
     pub fn failed(&self) -> bool {
         self.s.state.failed()
+    }
+
+    /// `op`'s consensus key, zero when `op` is no validator.
+    pub fn consensus_pubkey(&mut self, op: Address) -> B256 {
+        self.s
+            .word(at(validator_base(op), V_CONSENSUS_PUBKEY))
+            .into()
     }
 
     pub fn validator(&mut self, op: Address) -> Option<Validator> {
@@ -330,6 +354,59 @@ impl<'s> StakingStore<'s> {
             self.s.set_word(offset(data, i), [0; 32]);
         }
         self.s.set_u256(base, U256::from(len));
+    }
+
+    /// The bonded set snapshotted at the end of `epoch`, or none when that
+    /// epoch has no snapshot.
+    pub fn epoch_validators(&mut self, epoch: u64) -> Result<Vec<BondedValidator>, String> {
+        let base = map_u64(slot(EPOCH_VALIDATORS), epoch);
+        let n = self.s.u64(base, 0);
+        if n > u64::from(MAX_BONDED_VALIDATORS) {
+            return Err(format!("{ERR_INVALID_STORED_SET}: {n} validators"));
+        }
+        let data = array_data(base);
+        Ok((0..n)
+            .map(|i| {
+                let e = offset(data, i * EPOCH_VALIDATOR_SLOTS);
+                BondedValidator {
+                    operator: self.s.address_at(at(e, EV_OPERATOR), EV_OPERATOR.1),
+                    consensus_pubkey: self.s.word(at(e, EV_CONSENSUS_PUBKEY)).into(),
+                    power: self.s.u64(at(e, EV_POWER), EV_POWER.1),
+                }
+            })
+            .collect())
+    }
+
+    /// Replaces `epoch`'s snapshot, zeroing the slots the new one no longer
+    /// covers.
+    pub fn set_epoch_validators(&mut self, epoch: u64, set: &[BondedValidator]) {
+        let base = map_u64(slot(EPOCH_VALIDATORS), epoch);
+        let old = self.s.u64(base, 0).min(u64::from(MAX_BONDED_VALIDATORS));
+        let data = array_data(base);
+        for (i, v) in (0..).zip(set) {
+            let e = offset(data, i * EPOCH_VALIDATOR_SLOTS);
+            self.s.set_word(at(e, EV_OPERATOR), [0; 32]);
+            self.s
+                .set_address_at(at(e, EV_OPERATOR), EV_OPERATOR.1, v.operator);
+            self.s.set_u64(at(e, EV_POWER), EV_POWER.1, v.power);
+            self.s
+                .set_word(at(e, EV_CONSENSUS_PUBKEY), v.consensus_pubkey.0);
+        }
+        let len = set.len() as u64;
+        for i in len * EPOCH_VALIDATOR_SLOTS..old * EPOCH_VALIDATOR_SLOTS {
+            self.s.set_word(offset(data, i), [0; 32]);
+        }
+        self.s.set_u256(base, U256::from(len));
+    }
+
+    /// The latest epoch with a snapshot, or none before any.
+    pub fn latest_snapshot_epoch(&mut self) -> Option<u64> {
+        self.s.u64(slot(NEXT_SNAPSHOT_EPOCH), 0).checked_sub(1)
+    }
+
+    pub fn set_latest_snapshot_epoch(&mut self, epoch: u64) {
+        self.s
+            .set_u64(slot(NEXT_SNAPSHOT_EPOCH), 0, epoch.wrapping_add(1));
     }
 
     pub fn last_total_power(&mut self) -> U256 {
@@ -841,6 +918,8 @@ mod tests {
         let want = BTreeMap::from([
             ("lastValidators", LAST_VALIDATORS),
             ("lastTotalPower", LAST_TOTAL_POWER),
+            ("epochValidators", EPOCH_VALIDATORS),
+            ("nextSnapshotEpoch", NEXT_SNAPSHOT_EPOCH),
             ("validators", VALIDATORS),
             ("validatorSet", VALIDATOR_SET),
             (
@@ -860,9 +939,9 @@ mod tests {
             ("redelegationQueue", REDELEGATION_QUEUE),
             ("validatorQueueBounds", VALIDATOR_QUEUE_BOUNDS),
             ("validatorQueue", VALIDATOR_QUEUE),
-            ("migrating", 19),
-            ("migrationCursor", 20),
-            ("migrationFailures", 21),
+            ("migrating", 21),
+            ("migrationCursor", 22),
+            ("migrationFailures", 23),
         ]);
         assert_eq!(got, want);
 
@@ -928,6 +1007,17 @@ mod tests {
             (
                 "struct StakingStorage.ValidatorPower",
                 (vec![("operator", VP_OPERATOR), ("power", VP_POWER)], 1),
+            ),
+            (
+                "struct StakingStorage.EpochValidator",
+                (
+                    vec![
+                        ("operator", EV_OPERATOR),
+                        ("power", EV_POWER),
+                        ("consensusPubkey", EV_CONSENSUS_PUBKEY),
+                    ],
+                    EPOCH_VALIDATOR_SLOTS,
+                ),
             ),
             (
                 "struct StakingStorage.Delegation",

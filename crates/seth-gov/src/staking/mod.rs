@@ -7,9 +7,11 @@ mod methods;
 pub mod storage;
 
 use alloy_primitives::{address, keccak256, Address, U256};
+use seth_engine::NativeState;
 
 pub use endblock::end_block;
 pub use methods::{required_gas, run};
+pub use storage::BondedValidator;
 
 pub const ADDRESS: Address = address!("0000000000000000000000000000000000001005");
 
@@ -22,6 +24,24 @@ pub const POWER_REDUCTION: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0
 /// The consensus power `tokens` wei carry.
 pub fn consensus_power(tokens: U256) -> U256 {
     tokens / POWER_REDUCTION
+}
+
+/// The bonded set the last EndBlock stored, in the order it ranked them, or
+/// none before staking has bonded a set. It fails when the stored set does not
+/// add up.
+pub fn bonded_validators(state: &mut dyn NativeState) -> Result<Vec<BondedValidator>, String> {
+    endblock::bonded_validators(&mut storage::StakingStore::new(state))
+}
+
+/// The bonded set snapshotted at the end of the latest epoch, in the order it
+/// ranked them, or none before the first snapshot. It fails when the stored
+/// set does not add up.
+pub fn epoch_validators(state: &mut dyn NativeState) -> Result<Vec<BondedValidator>, String> {
+    let mut s = storage::StakingStore::new(state);
+    match s.latest_snapshot_epoch() {
+        Some(epoch) => s.epoch_validators(epoch),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// The account holding the tokens of bonded validators.

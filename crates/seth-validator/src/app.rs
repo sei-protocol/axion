@@ -330,7 +330,12 @@ mod tests {
         }
         assert_eq!(votes.next(), 8);
         assert!(votes.finalise(7).is_empty());
-        assert!(votes.finalise(9).is_empty());
+        for s in &seeds[..3] {
+            assert_eq!(votes.push(&vote(s, 2, 8, [7; 32])).unwrap(), None);
+        }
+        let qcs = votes.finalise(9);
+        assert_eq!(qcs.len(), 1);
+        assert_eq!(qcs[0].vote.as_ref().unwrap().road_index, Some(8));
     }
 
     #[test]

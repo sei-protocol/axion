@@ -7,6 +7,7 @@ use std::iter;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
+use std::time::Instant;
 
 use alloy_primitives::{Address, U256};
 use seth_engine::{InvalidTransaction, SpecId};
@@ -17,6 +18,7 @@ use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX};
 use seth_validator::mempool::{Refused, Tx};
 use seth_validator::node::Node;
 
+use crate::metrics::METRICS;
 use crate::{Routes, REFUSAL};
 
 /// Layers past which a view's layers are merged into one.
@@ -296,6 +298,19 @@ pub struct Gate {
     pub senders: Arc<Senders>,
 }
 
+/// Runs `admit` on a transaction taken at `started`, counting it and the time
+/// since if it refuses the transaction.
+fn counted(
+    started: Instant,
+    admit: impl FnOnce() -> Result<[u8; 32], String>,
+) -> Result<[u8; 32], String> {
+    let admitted = admit();
+    if admitted.is_err() {
+        METRICS.refused(started);
+    }
+    admitted
+}
+
 impl seth_rpc::Admission for Gate {
     fn refusal(&self) -> Option<&'static str> {
         self.validator.is_none().then_some(REFUSAL)
@@ -306,18 +321,23 @@ impl seth_rpc::Admission for Gate {
         self.routes.get(&owner).cloned()
     }
 
-    fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String> {
-        let node = self.validator.as_ref().ok_or(REFUSAL)?;
-        // Giga roads execute at a zero base fee.
-        let tx = seth_executor::admit(&raw, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
-        self.pool(node, raw, tx)
+    fn submit(&self, raw: Vec<u8>, started: Instant) -> Result<[u8; 32], String> {
+        counted(started, || {
+            let node = self.validator.as_ref().ok_or(REFUSAL)?;
+            // Giga roads execute at a zero base fee.
+            let tx = seth_executor::admit(&raw, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
+            self.pool(node, raw, tx)
+        })
     }
 
-    fn submit_signed(&self, tx: Signed) -> Result<[u8; 32], String> {
-        let node = self.validator.as_ref().ok_or(REFUSAL)?;
-        let (raw, tx) = tx.into_parts();
-        let tx = seth_executor::admit_decoded(tx, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
-        self.pool(node, raw, tx)
+    fn submit_signed(&self, tx: Signed, started: Instant) -> Result<[u8; 32], String> {
+        counted(started, || {
+            let node = self.validator.as_ref().ok_or(REFUSAL)?;
+            let (raw, tx) = tx.into_parts();
+            let tx =
+                seth_executor::admit_decoded(tx, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
+            self.pool(node, raw, tx)
+        })
     }
 
     fn nonce(&self, sender: &[u8; 20]) -> u64 {

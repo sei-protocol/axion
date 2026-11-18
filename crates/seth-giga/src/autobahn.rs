@@ -1,19 +1,51 @@
 //! The EVM chain ID and genesis alloc an autobahn.json sets, read as
 //! sei-tendermint reads them.
 
+use std::{error::Error, fmt};
+
 use alloy_primitives::{hex, Address, U256};
 use serde_json::Value;
 use seth_engine::{Env, NativeCall, NativeOutcome, NativeState, Natives};
 
-/// `evm_chain_id`, which every network sets.
-pub fn evm_chain_id(autobahn: &[u8]) -> Result<u64, String> {
-    let file: Value = serde_json::from_slice(autobahn).map_err(|e| e.to_string())?;
-    match &file["evm_chain_id"] {
-        Value::Null => Err("evm_chain_id must be set".into()),
-        id => id
+/// The reason an `autobahn.json` did not yield a valid EVM chain ID.
+#[derive(Debug)]
+pub enum ChainIdError {
+    /// The file did not decode as JSON.
+    Json(serde_json::Error),
+    /// The chain ID was absent or null.
+    Missing,
+    /// The chain ID was present but was not a positive integer.
+    Invalid(Value),
+}
+
+impl fmt::Display for ChainIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Json(error) => write!(f, "{error}"),
+            Self::Missing => f.write_str("evm_chain_id must be set"),
+            Self::Invalid(id) => write!(f, "evm_chain_id must be a positive integer, got {id}"),
+        }
+    }
+}
+
+impl Error for ChainIdError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Json(error) => Some(error),
+            Self::Missing | Self::Invalid(_) => None,
+        }
+    }
+}
+
+/// Reads the positive integer `evm_chain_id` required by every network.
+pub fn evm_chain_id(autobahn: &[u8]) -> Result<u64, ChainIdError> {
+    let mut file: Value = serde_json::from_slice(autobahn).map_err(ChainIdError::Json)?;
+    match file.get_mut("evm_chain_id") {
+        None | Some(Value::Null) => Err(ChainIdError::Missing),
+        Some(id) => id
             .as_u64()
             .filter(|&id| id > 0)
-            .ok_or_else(|| format!("evm_chain_id must be a positive integer, got {id}")),
+            .ok_or_else(|| ChainIdError::Invalid(id.take())),
     }
 }
 
@@ -154,6 +186,23 @@ mod tests {
             assert_eq!(read(json!({ "evm_chain_id": bad })), None, "{bad}");
         }
         assert_eq!(read(json!({})), None);
+    }
+
+    #[test]
+    fn reports_typed_evm_chain_id_errors() {
+        let malformed = evm_chain_id(b"{").unwrap_err();
+        assert!(malformed
+            .source()
+            .is_some_and(|source| source.is::<serde_json::Error>()));
+        let missing = evm_chain_id(b"{}").unwrap_err();
+        assert!(matches!(missing, ChainIdError::Missing));
+        assert_eq!(missing.to_string(), "evm_chain_id must be set");
+        let invalid = evm_chain_id(br#"{"evm_chain_id":0}"#).unwrap_err();
+        assert!(matches!(&invalid, ChainIdError::Invalid(id) if *id == json!(0)));
+        assert_eq!(
+            invalid.to_string(),
+            "evm_chain_id must be a positive integer, got 0"
+        );
     }
 
     #[test]

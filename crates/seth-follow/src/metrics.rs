@@ -1,15 +1,18 @@
 //! Prometheus metrics in the text format, served on `--metrics ADDR` at
 //! `/metrics`, beside `/healthz` and `/readyz` probes.
 
+use std::num::NonZero;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use seth_validator::node::Node;
 
 use crate::recorder::Recorder;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::runtime::Handle;
 
 /// How far behind wall-clock time the last executed road may be for
 /// `/readyz` to answer that the follower is in sync.
@@ -40,6 +43,11 @@ pub struct Metrics {
     pub record_wait_nanos: AtomicU64,
     pub commit_nanos: AtomicU64,
     pub peer_switches: AtomicU64,
+    /// The threads in the pool that seals roads.
+    pub seal_threads: AtomicU64,
+    /// Submitted transactions refused, and the time spent checking them.
+    pub refused: AtomicU64,
+    pub refuse_nanos: AtomicU64,
     /// The committee member, when the follower runs as one.
     pub validator: OnceLock<Arc<Node>>,
     /// The history recorder, when the follower keeps one.
@@ -67,6 +75,9 @@ impl Metrics {
             record_wait_nanos: AtomicU64::new(0),
             commit_nanos: AtomicU64::new(0),
             peer_switches: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+            refuse_nanos: AtomicU64::new(0),
+            seal_threads: AtomicU64::new(0),
             validator: OnceLock::new(),
             recorder: OnceLock::new(),
         }
@@ -91,9 +102,15 @@ impl Metrics {
         head != 0 && (fresh || at_tip) && next.saturating_sub(checked + 1) < keep
     }
 
+    /// Counts a transaction submitted at `started` and refused.
+    pub fn refused(&self, started: Instant) {
+        self.refused.fetch_add(1, Relaxed);
+        Self::add_nanos(&self.refuse_nanos, started.elapsed());
+    }
+
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 14] = [
+        let rows: [(&str, &str, &str, f64); 16] = [
             (
                 "next_road",
                 "gauge",
@@ -178,6 +195,18 @@ impl Metrics {
                 "Times the follower left a validator for the next one.",
                 self.peer_switches.load(Relaxed) as f64,
             ),
+            (
+                "refused_total",
+                "counter",
+                "Submitted transactions refused.",
+                self.refused.load(Relaxed) as f64,
+            ),
+            (
+                "refuse_seconds_total",
+                "counter",
+                "Time from taking a submitted transaction, decoding included, to refusing it.",
+                seconds(&self.refuse_nanos),
+            ),
         ];
         let mut out = String::new();
         for (name, kind, help, value) in rows {
@@ -185,6 +214,7 @@ impl Metrics {
                 "# HELP seth_follow_{name} {help}\n# TYPE seth_follow_{name} {kind}\nseth_follow_{name} {value}\n"
             );
         }
+        out += &self.thread_rows();
         if let Some(recorder) = self.recorder.get().and_then(Weak::upgrade) {
             out += &recorder_rows(&recorder);
         }
@@ -193,6 +223,40 @@ impl Metrics {
         }
         out
     }
+
+    /// The CPUs the process may use against the threads that compete for them.
+    fn thread_rows(&self) -> String {
+        let cpus = thread::available_parallelism().map_or(0, NonZero::get);
+        let tokio = Handle::try_current().map_or(0, |h| h.metrics().num_workers());
+        let mut out = format!(
+            "# HELP seth_follow_cpus CPUs the process may use, the fewer of its \
+             affinity and its cgroup's CPU quota.\n\
+             # TYPE seth_follow_cpus gauge\nseth_follow_cpus {cpus}\n\
+             # HELP seth_follow_threads Threads in each pool.\n\
+             # TYPE seth_follow_threads gauge\n"
+        );
+        for (pool, threads) in [
+            ("exec", rayon::current_num_threads()),
+            ("seal", self.seal_threads.load(Relaxed) as usize),
+            ("tokio", tokio),
+        ] {
+            out += &format!("seth_follow_threads{{pool=\"{pool}\"}} {threads}\n");
+        }
+        if let Some(threads) = process_threads() {
+            out += &format!(
+                "# HELP seth_follow_process_threads Threads in the process.\n\
+                 # TYPE seth_follow_process_threads gauge\nseth_follow_process_threads {threads}\n"
+            );
+        }
+        out
+    }
+}
+
+/// The threads in this process, where `/proc` says.
+fn process_threads() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find_map(|l| l.strip_prefix("Threads:"))?;
+    line.trim().parse().ok()
 }
 
 fn recorder_rows(recorder: &Recorder) -> String {
@@ -209,11 +273,24 @@ fn recorder_rows(recorder: &Recorder) -> String {
 }
 
 /// The committee member's own work, as `seth_validator_*` series.
-fn validator_rows(node: &Node) -> String {
+pub(crate) fn validator_rows(node: &Node) -> String {
     let s = node.stats();
     let n = |c: &AtomicU64| c.load(Relaxed) as f64;
-    let rows: [(&str, &str, &str, f64); 9] = [
+    let (waiting, admitted) = node.mempool_counts();
+    let rows: [(&str, &str, &str, f64); 11] = [
         ("road", "gauge", "The last road finalised.", n(&s.road)),
+        (
+            "mempool_txs",
+            "gauge",
+            "Transactions waiting in this member's mempool.",
+            waiting as f64,
+        ),
+        (
+            "admitted_total",
+            "counter",
+            "Transactions this member's mempool has taken.",
+            admitted as f64,
+        ),
         ("roads_total", "counter", "Roads finalised.", n(&s.roads)),
         (
             "proposals_total",
@@ -395,5 +472,22 @@ mod tests {
         assert!(!at(939, 0, 101, 99), "the last road is too old");
         assert!(!at(500, 991, 101, 99), "the last road is too old");
         assert!(!at(1_000, 0, 101, 90), "AppQCs lag too far");
+    }
+
+    #[test]
+    fn exports_threads_against_cpus() {
+        let rows = METRICS.thread_rows();
+        let cpus = thread::available_parallelism().unwrap();
+        let exec = rayon::current_num_threads();
+        for row in [
+            format!("seth_follow_cpus {cpus}\n"),
+            format!("seth_follow_threads{{pool=\"exec\"}} {exec}\n"),
+            // Outside a runtime there are no tokio workers.
+            "seth_follow_threads{pool=\"tokio\"} 0\n".into(),
+        ] {
+            assert!(rows.contains(&row), "{row} in {rows}");
+        }
+        let process = rows.contains("seth_follow_process_threads ");
+        assert_eq!(process, process_threads().is_some(), "{rows}");
     }
 }

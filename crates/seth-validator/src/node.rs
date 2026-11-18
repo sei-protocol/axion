@@ -765,6 +765,13 @@ impl Node {
         &self.stats
     }
 
+    /// The transactions waiting in this member's mempool, and those it has
+    /// taken since it opened.
+    pub fn mempool_counts(&self) -> (usize, u64) {
+        let mempool = self.lock_mempool();
+        (mempool.len(), mempool.admitted())
+    }
+
     /// Whether `key` is in the committee of the road being decided.
     pub fn is_member(&self, key: &[u8; 32]) -> bool {
         self.committee().member(key).is_some()

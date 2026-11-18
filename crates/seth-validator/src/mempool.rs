@@ -112,6 +112,11 @@ impl Mempool {
         self.queue.is_empty()
     }
 
+    /// The transactions the pool has taken since it opened.
+    pub fn admitted(&self) -> u64 {
+        self.ids
+    }
+
     /// The next nonce of `sender`, whose executed state has nonce `executed`.
     /// As in sei-tendermint, pending nonces that executed state has passed, or
     /// left a gap below, are forgotten.
@@ -291,6 +296,7 @@ mod tests {
         }
         assert_eq!(pool.insert(tx(1, 1), 0), Err(Refused::Full));
         assert!(pool.is_full());
+        assert_eq!(pool.admitted(), 5);
 
         let first = pool.seal(SystemTime::UNIX_EPOCH);
         assert_eq!(first.txs.len(), 2);

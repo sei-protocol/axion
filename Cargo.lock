@@ -3911,6 +3911,7 @@ dependencies = [
  "prost",
  "rayon",
  "redb",
+ "rustix",
  "serde",
  "serde_json",
  "seth-blockstm",

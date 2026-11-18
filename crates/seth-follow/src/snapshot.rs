@@ -158,7 +158,7 @@ impl Producer {
             .expect("a ready road");
         let rows = rows.expect("a ready road");
         let (dir, chain_id) = (self.dir.clone(), self.chain_id.clone());
-        self.writing = Some(thread::spawn(move || {
+        self.writing = Some(crate::priority::spawn("snapshot", move || {
             match publish(&dir, &chain_id, road, &proof, &*rows) {
                 Ok(()) => tracing::info!(road, "wrote the snapshot"),
                 Err(e) => tracing::error!(road, error = %e, "writing the snapshot"),

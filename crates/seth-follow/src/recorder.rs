@@ -48,7 +48,7 @@ impl Recorder {
         });
         let writer = {
             let shared = shared.clone();
-            thread::spawn(move || shared.write(&*history))
+            crate::priority::spawn("recorder", move || shared.write(&*history))
         };
         Self {
             shared,

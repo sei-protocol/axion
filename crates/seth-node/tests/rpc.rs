@@ -241,10 +241,33 @@ async fn serves_the_ethereum_api() {
         get("eth_getFilterChanges", rpc_params![blocks.clone()]).await,
         json!([])
     );
-    assert!(client
-        .request::<Value, _>("eth_newPendingTransactionFilter", rpc_params![])
-        .await
-        .is_err());
+    for (params, code, message) in [
+        (
+            rpc_params![],
+            -32000,
+            "eth_newPendingTransactionFilter is not supported on Sei EVM RPC",
+        ),
+        (
+            rpc_params![true],
+            -32000,
+            "eth_newPendingTransactionFilter is not supported on Sei EVM RPC",
+        ),
+        (
+            rpc_params![false, Value::Null],
+            -32602,
+            "too many arguments, want at most 1",
+        ),
+    ] {
+        let Err(ClientError::Call(error)) = client
+            .request::<Value, _>("eth_newPendingTransactionFilter", params)
+            .await
+        else {
+            panic!("pending transaction filter should return a JSON-RPC error");
+        };
+        assert_eq!(error.code(), code);
+        assert_eq!(error.message(), message);
+        assert!(error.data().is_none());
+    }
 
     rpc.chain_mut().produce(1).expect("block 1");
     rpc.announce();

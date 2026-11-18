@@ -60,10 +60,7 @@ impl Served {
     /// to at most `max_bytes`. A log that cannot be read is started again.
     pub fn open(dir: &Path, max_bytes: usize) -> Result<Self> {
         let (mut served, log) = Self::reopen(dir, max_bytes).or_else(|e| {
-            eprintln!(
-                "warning: dropping the served roads in {}: {e}",
-                dir.display()
-            );
+            tracing::warn!(dir = %dir.display(), error = %e, "dropping the served roads");
             fs::remove_dir_all(dir)?;
             Self::reopen(dir, max_bytes)
         })?;
@@ -210,10 +207,7 @@ impl Drop for Served {
 fn write_roads(mut log: Log, writes: &Receiver<Write>) {
     for w in writes {
         if let Err(e) = append(&mut log, &w) {
-            eprintln!(
-                "warning: road {} is not written to the served log: {e}",
-                w.index
-            );
+            tracing::warn!(road = w.index, error = %e, "not written to the served log");
         }
     }
 }

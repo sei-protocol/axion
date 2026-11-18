@@ -1373,7 +1373,7 @@ mod tests {
             road.receipts = (0..256)
                 .map(|i| {
                     let mut receipt = template.clone();
-                    receipt.tx_hash = hash(number, i).into();
+                    receipt.tx_hash = hash(number, i);
                     receipt.tx_index = i as _;
                     receipt
                 })

@@ -111,7 +111,12 @@ fn positive<T: std::str::FromStr + PartialOrd + Default>(
         .parse()
         .ok()
         .filter(|n| *n > T::default())
-        .ok_or(USAGE)
+        .ok_or("takes a number above 0")
+}
+
+/// What is wrong with the command line, then how to use it.
+fn usage(why: impl std::fmt::Display) -> String {
+    format!("{why}\n{USAGE}")
 }
 
 fn invalid(e: impl ToString) -> Error {
@@ -947,7 +952,9 @@ fn history_roads(value: &str) -> Option<u64> {
 /// Follows the network until it halts or the process is told to stop.
 async fn run() -> std::result::Result<(), String> {
     let mut args = env::args().skip(1);
-    let config = args.next().ok_or(USAGE)?;
+    let config = args
+        .next()
+        .ok_or_else(|| usage("missing <autobahn.json>"))?;
     let (mut peer, mut first_road, mut data, mut metrics, mut sequential) =
         (None, 1, None, None, false);
     let (mut rpc_addr, mut forward): (Option<SocketAddr>, Option<String>) = (None, None);
@@ -966,36 +973,43 @@ async fn run() -> std::result::Result<(), String> {
     let mut served_mib = validator::SERVED_MIB;
     let mut node_key = None;
     while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or(USAGE);
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| usage(format!("{arg} takes a value")))
+        };
+        let bad = |why: &str| usage(format!("{arg} {why}"));
         match arg.as_str() {
             "--peer" => peer = Some(value()?),
             "--first-road" => {
-                first_road = value()?.parse().map_err(|_| USAGE)?;
-                if first_road == 0 {
-                    return Err(USAGE.into());
-                }
+                first_road = positive(&value()?).map_err(bad)?;
             }
             "--data" => data = Some(PathBuf::from(value()?)),
             "--metrics" => metrics = Some(value()?),
-            "--store" => backend = Backend::parse(&value()?).ok_or(USAGE)?,
-            "--history" => history = Some(history_roads(&value()?).ok_or(USAGE)?),
-            "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| USAGE)?),
+            "--store" => {
+                backend = Backend::parse(&value()?).ok_or_else(|| bad("takes redb or changelog"))?
+            }
+            "--history" => {
+                history = Some(
+                    history_roads(&value()?).ok_or_else(|| bad("takes a number above 0 or all"))?,
+                )
+            }
+            "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| bad("takes host:port"))?),
             "--forward" => forward = Some(value()?),
             "--sequential" => sequential = true,
             "--upgrades" => release_names = Some(PathBuf::from(value()?)),
             "--unsafe-skip-upgrades" => {
                 let heights: std::result::Result<Vec<u64>, _> =
                     value()?.split(',').map(str::parse).collect();
-                skip_upgrades = heights.map_err(|_| USAGE)?;
+                skip_upgrades = heights.map_err(|_| bad("takes heights separated by commas"))?;
             }
             "--giga-test-upgrades" => test_upgrades = true,
             "--import" => dump = Some(PathBuf::from(value()?)),
             "--restore" => restore = Some(PathBuf::from(value()?)),
             "--snapshots" => snapshots = Some(PathBuf::from(value()?)),
-            "--snapshot-every" => snapshot_every = positive(&value()?)?,
+            "--snapshot-every" => snapshot_every = positive(&value()?).map_err(bad)?,
             "--app-hash" => {
                 let hash = hex::decode(value()?).ok().and_then(|h| h.try_into().ok());
-                app_hash = Some(hash.ok_or(USAGE)?);
+                app_hash = Some(hash.ok_or_else(|| bad("takes 32 bytes in hex"))?);
             }
             "--node-key" => node_key = Some(PathBuf::from(value()?)),
             "--validator-key" => v_key = Some(PathBuf::from(value()?)),
@@ -1004,16 +1018,17 @@ async fn run() -> std::result::Result<(), String> {
             "--evm-rpc" => evm_rpc = Some(value()?),
             "--genesis" => genesis = Some(PathBuf::from(value()?)),
             "--view-timeout-ms" => {
-                view_timeout = Duration::from_millis(value()?.parse().map_err(|_| USAGE)?)
+                let ms = value()?.parse().map_err(|_| bad("takes milliseconds"))?;
+                view_timeout = Duration::from_millis(ms)
             }
-            "--tick-ms" => tick = Duration::from_millis(positive(&value()?)?),
-            "--mempool-txs" => mempool = positive(&value()?)?,
+            "--tick-ms" => tick = Duration::from_millis(positive(&value()?).map_err(bad)?),
+            "--mempool-txs" => mempool = positive(&value()?).map_err(bad)?,
             "--lane-vote-epoch" => lane_vote_epoch = true,
-            "--served-mib" => served_mib = positive(&value()?)?,
-            _ => return Err(USAGE.into()),
+            "--served-mib" => served_mib = positive(&value()?).map_err(bad)?,
+            _ => return Err(usage(format!("unknown flag {arg}"))),
         }
     }
-    let genesis = genesis.ok_or(USAGE)?;
+    let genesis = genesis.ok_or_else(|| usage("--genesis is required"))?;
     let GenesisFile {
         gas,
         initial_height,
@@ -1037,14 +1052,28 @@ async fn run() -> std::result::Result<(), String> {
             })
         }
         (None, None, None, None) => None,
-        _ => return Err(USAGE.into()),
+        _ => {
+            return Err(usage(
+                "--validator-key, --validator-listen, --validator-addr and --evm-rpc \
+                 go together, with --data",
+            ))
+        }
     };
-    if dump.is_some() != app_hash.is_some()
-        || (dump.is_some() || restore.is_some()) && data.is_none()
-        || dump.is_some() && restore.is_some()
-        || snapshots.is_some() && (data.is_none() || matches!(backend, Backend::Changelog))
-    {
-        return Err(USAGE.into());
+    let conflict = if dump.is_some() != app_hash.is_some() {
+        Some("--import and --app-hash go together")
+    } else if (dump.is_some() || restore.is_some()) && data.is_none() {
+        Some("--import and --restore need --data")
+    } else if dump.is_some() && restore.is_some() {
+        Some("--import and --restore exclude each other")
+    } else if snapshots.is_some() && data.is_none() {
+        Some("--snapshots needs --data")
+    } else if snapshots.is_some() && matches!(backend, Backend::Changelog) {
+        Some("--snapshots needs --store redb")
+    } else {
+        None
+    };
+    if let Some(conflict) = conflict {
+        return Err(usage(conflict));
     }
     let (committee, mut peers, routes) = load(&config).map_err(|e| format!("{config}: {e}"))?;
     if let Some(address) = peer {
@@ -1066,16 +1095,19 @@ async fn run() -> std::result::Result<(), String> {
     if network.alloc.is_some() {
         network.missing_account_balance = None;
     }
-    let release_names = match &release_names {
-        Some(file) => fs::read_to_string(file)
-            .map(|names| &*Box::leak(names.into_boxed_str()))
-            .map_err(|e| format!("{}: {e}", file.display()))?,
-        None => governance::RELEASE_NAMES,
+    network.governance = {
+        let names = release_names
+            .map(|file| fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display())))
+            .transpose()?;
+        governance::from_autobahn(
+            &autobahn,
+            names.as_deref().unwrap_or(governance::RELEASE_NAMES),
+            skip_upgrades,
+            test_upgrades,
+        )
+        .map_err(|e| format!("{config}: {e}"))?
+        .map(Arc::new)
     };
-    network.governance =
-        governance::from_autobahn(&autobahn, release_names, skip_upgrades, test_upgrades)
-            .map_err(|e| format!("{config}: {e}"))?
-            .map(Arc::new);
     let followed = fingerprint(&committee, first_road, &network);
     let genesis = Genesis {
         committee,
@@ -1165,12 +1197,15 @@ async fn run() -> std::result::Result<(), String> {
         None => seed(data.as_deref()),
     };
     let seed = seed.map_err(|e| format!("node key: {e}"))?;
+    let mut member = None;
     if let (Some(opts), Some(dir)) = (&validator, &data) {
         let epochs = Arc::new(chain.epochs.clone());
         let dir = dir.join("validator");
-        let node = validator::start(opts, &dir, seed, epochs, chain.next, &peers).await?;
+        let (node, running) =
+            validator::start(opts, &dir, seed, epochs, chain.next, &peers).await?;
         let _ = METRICS.validator.set(node.clone());
         chain.validator = Some(node);
+        member = Some(running);
     }
     METRICS.next_road.store(chain.next, Relaxed);
     METRICS.checked_road.store(chain.checked, Relaxed);
@@ -1212,22 +1247,43 @@ async fn run() -> std::result::Result<(), String> {
     };
     // Stopping between roads, once a running save is done, closes the
     // databases cleanly, so the next start need not check them.
-    tokio::select! {
+    let member_stopped = async {
+        match member {
+            Some(running) => running.await.unwrap_or_else(|e| format!("validator: {e}")),
+            None => std::future::pending().await,
+        }
+    };
+    let stopped = tokio::select! {
         halted = following => {
             if let Err(saving) = rpc.chain_mut().finish_save(true) {
                 eprintln!("saving: {saving:?}");
             }
             return halted;
         }
-        _ = terminate.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
-    }
+        why = member_stopped => Err(why),
+        _ = terminate.recv() => Ok(()),
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    };
     println!("stopping at road {}", rpc.chain().next);
     let saved = rpc.chain_mut().finish_save(true);
     let recorder = rpc.chain().recorder.clone();
     let recorded = recorder.map_or(Ok(()), |r| r.flush());
-    saved.map_err(|h| format!("{h:?}"))?;
-    recorded.map_err(|e| format!("recording roads: {e}"))
+    let done = saved
+        .map_err(|h| format!("{h:?}"))
+        .and(recorded.map_err(|e| format!("recording roads: {e}")));
+    stop_outcome(stopped, done)
+}
+
+/// Why the follower stopped, given why it began to and how its stop went,
+/// keeping both reasons when both failed.
+fn stop_outcome(
+    stopped: std::result::Result<(), String>,
+    done: std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    match (stopped, done) {
+        (Err(why), Err(e)) => Err(format!("{why}; then {e}")),
+        (stopped, done) => done.and(stopped),
+    }
 }
 
 /// Refuses to execute from an empty state at road `next` when `alloc` funds
@@ -2002,6 +2058,14 @@ mod tests {
         let rows = metrics::validator_rows(&node);
         let row = format!("seth_validator_admitted_total {}\n", admitted + 1);
         assert!(rows.contains(&row), "{rows}");
+        let (epoch, road, view) = node.view();
+        for row in [
+            format!("seth_validator_epoch {epoch}\n"),
+            format!("seth_validator_view_road {road}\n"),
+            format!("seth_validator_view {view}\n"),
+        ] {
+            assert!(rows.contains(&row), "{row} in {rows}");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2025,6 +2089,27 @@ mod tests {
             state: h,
             bud: h,
             receipts: h,
+        }
+    }
+
+    #[test]
+    fn a_stop_reports_why_it_began_and_how_it_went() {
+        let (ok, err) = (Ok(()), |e: &str| Err(e.to_string()));
+        for (stopped, done, want) in [
+            (ok.clone(), ok.clone(), ok.clone()),
+            (
+                err("validator stopped"),
+                ok.clone(),
+                err("validator stopped"),
+            ),
+            (ok.clone(), err("saving"), err("saving")),
+            (
+                err("validator stopped"),
+                err("saving"),
+                err("validator stopped; then saving"),
+            ),
+        ] {
+            assert_eq!(stop_outcome(stopped, done), want);
         }
     }
 
@@ -2173,7 +2258,7 @@ mod tests {
         assert_eq!(positive::<u64>("50"), Ok(50));
         assert_eq!(positive::<usize>("10000"), Ok(10_000));
         for bad in ["0", "-1", "", "5ms", "18446744073709551616"] {
-            assert_eq!(positive::<u64>(bad), Err(USAGE), "{bad}");
+            assert_eq!(positive::<u64>(bad), Err("takes a number above 0"), "{bad}");
         }
     }
 

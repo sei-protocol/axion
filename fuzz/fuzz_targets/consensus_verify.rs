@@ -8,17 +8,23 @@ use prost::Message;
 use seth_p2p::autobahn::*;
 use seth_p2p::ed25519;
 use seth_p2p::verify::*;
+use seth_validator::app;
+
+/// The seeds of the committee members, as `EPOCH` keys them.
+const SEEDS: [[u8; 32]; 4] = [[1; 32], [2; 32], [3; 32], [4; 32]];
 
 static EPOCH: LazyLock<Epoch> = LazyLock::new(|| Epoch {
     index: 1,
     first_road: 100,
     next_road: 200,
     committee: Committee::new(
-        (1..=4)
-            .map(|i| Member {
-                key: ed25519::public(&[i; 32]),
+        SEEDS
+            .iter()
+            .zip(1..)
+            .map(|(seed, weight)| Member {
+                key: ed25519::public(seed),
                 joined: 0,
-                weight: u64::from(i),
+                weight,
             })
             .collect(),
     )
@@ -36,7 +42,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let ep = &*EPOCH;
-    match which % 13 {
+    match which % 14 {
         0 => check(data, |m: &CommitQc| drop(verify_commit_qc(m, ep))),
         1 => check(data, |m: &FullCommitQc| drop(verify_full_commit_qc(m, ep))),
         2 => check(data, |m: &AppQc| drop(verify_app_qc(m, ep))),
@@ -57,6 +63,14 @@ fuzz_target!(|data: &[u8]| {
         11 => check(data, |m: &FullTimeoutVote| {
             drop(verify_full_timeout_vote(m, ep))
         }),
+        12 => {
+            let Some((&signers, data)) = data.split_first() else {
+                return;
+            };
+            check(data, |p: &AppProposal| {
+                signed_app_votes(p, signers, ep);
+            });
+        }
         _ => check(data, |m: &ConsensusMsg| match &m.t {
             Some(Consensus::Proposal(p)) => {
                 let genesis = Timestamp {
@@ -83,3 +97,23 @@ fuzz_target!(|data: &[u8]| {
         }),
     }
 });
+
+/// Has the members `signers` picks (bit `i` is member `i % 4`) vote for `p`
+/// as validators do, and checks each vote and the AppQC they form.
+fn signed_app_votes(p: &AppProposal, signers: u8, ep: &Epoch) {
+    let Ok(app_hash) = p.app_hash.as_deref().unwrap_or_default().try_into() else {
+        return;
+    };
+    let (epoch, road) = (
+        p.epoch_index.unwrap_or_default(),
+        p.road_index.unwrap_or_default(),
+    );
+    let mut qc = AppQc::default();
+    for i in (0..8).filter(|i| signers >> i & 1 == 1) {
+        let vote = app::vote(&SEEDS[i % 4], epoch, road, app_hash);
+        drop(verify_app_vote(&vote, ep));
+        qc.vote = vote.msg;
+        qc.sigs.extend(vote.sig);
+    }
+    drop(verify_app_qc(&qc, ep));
+}

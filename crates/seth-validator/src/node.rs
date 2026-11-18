@@ -772,6 +772,12 @@ impl Node {
         (mempool.len(), mempool.admitted())
     }
 
+    /// The epoch, road and number of the view consensus is in.
+    pub fn view(&self) -> (u64, u64, u64) {
+        let view = self.lock().consensus.view();
+        (view.epoch, view.index, view.number)
+    }
+
     /// The finalised roads waiting for their lane blocks before this member
     /// serves them, and the encoded size of the blocks they hold.
     pub fn unserved(&self) -> (usize, usize) {

@@ -22,6 +22,13 @@ const READY_LAG: Duration = Duration::from_secs(60);
 /// for `/readyz` to take it to be at the tip of a chain that has stopped.
 const IDLE_AT_TIP: Duration = Duration::from_secs(10);
 
+/// The commit this binary was built from, which image builds pass in
+/// `GIT_SHA`.
+const COMMIT: &str = match option_env!("GIT_SHA") {
+    Some(sha) => sha,
+    None => "unknown",
+};
+
 pub struct Metrics {
     pub next_road: AtomicU64,
     pub checked_road: AtomicU64,
@@ -248,6 +255,12 @@ impl Metrics {
                 "# HELP seth_follow_{name} {help}\n# TYPE seth_follow_{name} {kind}\nseth_follow_{name} {value}\n"
             );
         }
+        out += &format!(
+            "# HELP seth_follow_build_info The build of this binary, in its labels.\n\
+             # TYPE seth_follow_build_info gauge\n\
+             seth_follow_build_info{{version=\"{}\",commit=\"{COMMIT}\"}} 1\n",
+            env!("CARGO_PKG_VERSION"),
+        );
         out += &self.thread_rows();
         if let Some(recorder) = self.recorder.get().and_then(Weak::upgrade) {
             out += &recorder_rows(&recorder);
@@ -312,8 +325,22 @@ pub(crate) fn validator_rows(node: &Node) -> String {
     let n = |c: &AtomicU64| c.load(Relaxed) as f64;
     let (waiting, admitted) = node.mempool_counts();
     let (unserved, unserved_bytes) = node.unserved();
-    let rows: [(&str, &str, &str, f64); 17] = [
+    let (epoch, view_road, view) = node.view();
+    let rows: [(&str, &str, &str, f64); 20] = [
         ("road", "gauge", "The last road finalised.", n(&s.road)),
+        ("epoch", "gauge", "The epoch consensus is in.", epoch as f64),
+        (
+            "view_road",
+            "gauge",
+            "The road consensus is deciding.",
+            view_road as f64,
+        ),
+        (
+            "view",
+            "gauge",
+            "The view number consensus is in for its road, 0 until a timeout.",
+            view as f64,
+        ),
         (
             "mempool_txs",
             "gauge",
@@ -543,6 +570,16 @@ mod tests {
         assert!(!at(939, 0, 101, 99), "the last road is too old");
         assert!(!at(500, 991, 101, 99), "the last road is too old");
         assert!(!at(1_000, 0, 101, 90), "AppQCs lag too far");
+    }
+
+    #[test]
+    fn exports_the_build() {
+        let row = format!(
+            "seth_follow_build_info{{version=\"{}\",commit=\"{}\"}} 1\n",
+            env!("CARGO_PKG_VERSION"),
+            option_env!("GIT_SHA").unwrap_or("unknown"),
+        );
+        assert!(METRICS.render().contains(&row), "{row}");
     }
 
     #[test]

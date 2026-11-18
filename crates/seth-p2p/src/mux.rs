@@ -94,6 +94,18 @@ struct StreamState {
     dropped: bool,
 }
 
+impl StreamState {
+    /// The buffer of the message being received.
+    fn receiving(&mut self) -> Result<&mut Vec<u8>> {
+        let window = self.recv_msgs.len() as u64;
+        let i = self
+            .recv_used
+            .checked_rem(window)
+            .ok_or_else(|| invalid("stream not open"))?;
+        Ok(&mut self.recv_msgs[i as usize])
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     streams: HashMap<u64, StreamState>,
@@ -314,8 +326,7 @@ impl Mux {
                     .streams
                     .get_mut(&id)
                     .ok_or_else(|| invalid("stream pruned mid-frame"))?;
-                let i = (s.recv_used % s.recv_msgs.len() as u64) as usize;
-                s.recv_msgs[i].extend_from_slice(&payload);
+                s.receiving()?.extend_from_slice(&payload);
             }
             let mut inner = self.lock();
             let s = inner
@@ -343,7 +354,7 @@ impl Mux {
         let inner = &mut *guard;
         let kind = h.kind.unwrap_or_default();
         if !inner.streams.contains_key(&id) {
-            if is_connect(id) || h.kind.is_none() {
+            if is_connect(id) || h.kind.is_none() || inner.draining.contains_key(&id) {
                 return Err(invalid(format!("frame for unknown stream {id}")));
             }
             let left = inner
@@ -384,8 +395,7 @@ impl Mux {
             if s.recv_used == s.recv_end {
                 return Err(invalid("too many messages"));
             }
-            let current =
-                s.recv_msgs[(s.recv_used % s.recv_msgs.len() as u64) as usize].len() as u64;
+            let current = s.receiving()?.len() as u64;
             if s.recv_max - current < payload_size {
                 return Err(invalid("message too large"));
             }
@@ -719,5 +729,35 @@ mod tests {
         assert_eq!(s.recv().await.unwrap(), b"one");
         assert_eq!(s.recv().await.unwrap(), b"two");
         assert!(s.recv().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn refuses_a_new_stream_reusing_a_draining_id() {
+        let (server, client) = pair().await;
+        let (s, c) = tokio::join!(server.connect(7, 10, 2), client.accept(7, 10, 2));
+        let (s, c) = (s.unwrap(), c.unwrap());
+        s.send(b"unread").await.unwrap();
+        s.close();
+        c.close();
+        let drained = async {
+            while !client.lock().draining.contains_key(&c.id) {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), drained)
+            .await
+            .expect("stream drains");
+        let open = Header {
+            id: c.id ^ 1,
+            kind: Some(7),
+            ..Default::default()
+        };
+        assert!(client.recv_header(c.id, &open, 0).is_err());
+        assert_eq!(c.recv().await.unwrap(), b"unread");
+    }
+
+    #[test]
+    fn a_stream_not_yet_open_has_no_receive_buffer() {
+        assert!(StreamState::default().receiving().is_err());
     }
 }

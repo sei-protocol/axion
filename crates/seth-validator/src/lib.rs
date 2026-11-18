@@ -9,6 +9,7 @@ pub mod lanes;
 pub mod mempool;
 pub mod node;
 pub mod persisted;
+pub mod persister;
 pub mod served;
 pub mod stats;
 

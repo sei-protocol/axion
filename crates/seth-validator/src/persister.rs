@@ -1,0 +1,226 @@
+//! Makes the consensus record and the CommitQC log durable on a thread of
+//! their own, and sends each consensus message only once everything queued
+//! before it is durable. Records queued while the thread syncs share its next
+//! sync, and only the newest one is written.
+
+use std::collections::VecDeque;
+use std::io::{Error, ErrorKind, Result};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+
+use seth_p2p::autobahn::ConsensusMsg;
+use seth_wal::Syncer;
+use tokio::sync::{broadcast, watch};
+
+use crate::node::kind;
+use crate::persisted::{Inner, Persisted};
+
+/// The most messages waiting for a sync; past that the oldest is dropped, as
+/// a lagging peer's stream drops it, and the peer later gets the newest of
+/// each kind.
+const MAX_QUEUED: usize = 1024;
+
+/// Where a test hook runs: before the CommitQC sync, the record write, or the
+/// sends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Point {
+    Sync,
+    Store,
+    Send,
+}
+
+#[cfg(test)]
+pub(crate) type Hook = Box<dyn FnMut(Point) -> Result<()> + Send>;
+
+pub struct Persister {
+    shared: Arc<Shared>,
+    synced: watch::Receiver<u64>,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct Shared {
+    queue: Mutex<Queue>,
+    queued: Condvar,
+    /// The newest message of each kind sent.
+    last: Mutex<[Option<ConsensusMsg>; 5]>,
+    #[cfg(test)]
+    hook: Mutex<Option<Hook>>,
+}
+
+#[derive(Default)]
+struct Queue {
+    /// The road after the newest CommitQC appended, and its log's syncer.
+    commits: Option<(u64, Syncer)>,
+    record: Option<Inner>,
+    send: VecDeque<ConsensusMsg>,
+    closed: bool,
+    failed: Option<(ErrorKind, String)>,
+}
+
+impl Queue {
+    fn is_empty(&self) -> bool {
+        self.commits.is_none() && self.record.is_none() && self.send.is_empty()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Persister {
+    /// Starts the thread that writes `persisted` and sends on `out`, with
+    /// every CommitQC before road `synced` already on disk.
+    pub fn start(
+        persisted: Persisted,
+        synced: u64,
+        out: broadcast::Sender<ConsensusMsg>,
+    ) -> Result<Self> {
+        let shared = Arc::new(Shared {
+            queue: Mutex::default(),
+            queued: Condvar::new(),
+            last: Mutex::default(),
+            #[cfg(test)]
+            hook: Mutex::new(None),
+        });
+        let (tx, rx) = watch::channel(synced);
+        let s = shared.clone();
+        let thread = thread::Builder::new()
+            .name("seth-persist".into())
+            .spawn(move || run(&s, persisted, &out, &tx))?;
+        Ok(Self {
+            shared,
+            synced: rx,
+            thread: Some(thread),
+        })
+    }
+
+    fn push(&self, f: impl FnOnce(&mut Queue)) -> Result<()> {
+        let mut q = lock(&self.shared.queue);
+        if let Some((kind, e)) = &q.failed {
+            return Err(Error::new(*kind, e.clone()));
+        }
+        f(&mut q);
+        drop(q);
+        self.shared.queued.notify_one();
+        Ok(())
+    }
+
+    /// Syncs the CommitQC log through road `next - 1`, then reports `next`.
+    pub fn sync_commits(&self, next: u64, syncer: Syncer) -> Result<()> {
+        self.push(|q| q.commits = Some((next, syncer)))
+    }
+
+    /// Replaces the record, durably before any message queued after it is
+    /// sent.
+    pub fn store(&self, inner: Inner) -> Result<()> {
+        self.push(|q| q.record = Some(inner))
+    }
+
+    /// Sends `m` once everything queued before it is durable.
+    pub fn send(&self, m: ConsensusMsg) -> Result<()> {
+        self.push(|q| {
+            if q.send.len() == MAX_QUEUED {
+                q.send.pop_front();
+            }
+            q.send.push_back(m);
+        })
+    }
+
+    /// The newest message of each kind sent.
+    pub fn last(&self) -> Vec<ConsensusMsg> {
+        lock(&self.shared.last).iter().flatten().cloned().collect()
+    }
+
+    /// The road before which every CommitQC is on disk. It closes once a
+    /// write fails.
+    pub fn synced(&self) -> watch::Receiver<u64> {
+        self.synced.clone()
+    }
+
+    /// Why the thread stopped.
+    pub fn error(&self) -> Error {
+        match &lock(&self.shared.queue).failed {
+            Some((kind, e)) => Error::new(*kind, e.clone()),
+            None => Error::other("the persister stopped"),
+        }
+    }
+
+    /// Writes and sends what is queued, then stops the thread.
+    pub fn close(&mut self) {
+        lock(&self.shared.queue).closed = true;
+        self.shared.queued.notify_one();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_hook(&self, hook: Hook) {
+        *lock(&self.shared.hook) = Some(hook);
+    }
+}
+
+impl Drop for Persister {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[cfg(test)]
+fn at(shared: &Shared, point: Point) -> Result<()> {
+    lock(&shared.hook).as_mut().map_or(Ok(()), |h| h(point))
+}
+
+#[cfg(not(test))]
+fn at(_: &Shared, _: Point) -> Result<()> {
+    Ok(())
+}
+
+fn run(
+    shared: &Shared,
+    mut persisted: Persisted,
+    out: &broadcast::Sender<ConsensusMsg>,
+    synced: &watch::Sender<u64>,
+) {
+    let mut send = VecDeque::new();
+    loop {
+        let (commits, record) = {
+            let mut q = lock(&shared.queue);
+            while q.is_empty() && !q.closed {
+                q = shared
+                    .queued
+                    .wait(q)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if q.is_empty() {
+                return;
+            }
+            std::mem::swap(&mut send, &mut q.send);
+            (q.commits.take(), q.record.take())
+        };
+        let written = (|| {
+            if let Some((next, syncer)) = commits {
+                at(shared, Point::Sync)?;
+                syncer.sync()?;
+                synced.send_modify(|n| *n = next.max(*n));
+            }
+            if let Some(inner) = record {
+                at(shared, Point::Store)?;
+                persisted.store(&inner)?;
+            }
+            at(shared, Point::Send)
+        })();
+        if let Err(e) = written {
+            eprintln!("error: consensus state is not written, so nothing more is sent: {e}");
+            *lock(&shared.queue) = Queue {
+                failed: Some((e.kind(), e.to_string())),
+                ..Queue::default()
+            };
+            return;
+        }
+        for m in send.drain(..) {
+            lock(&shared.last)[kind(&m)] = Some(m.clone());
+            let _ = out.send(m);
+        }
+    }
+}

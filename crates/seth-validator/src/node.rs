@@ -35,6 +35,7 @@ use crate::consensus::{Consensus, Out, Step, MAX_LANE_RANGE};
 use crate::lanes::{Lanes, Pushed, BLOCKS_PER_LANE};
 use crate::mempool::{Limits, Mempool, Refused, Tx};
 use crate::persisted::{Inner, Persisted};
+use crate::persister::Persister;
 use crate::served::Served;
 use crate::stats::Stats;
 
@@ -60,6 +61,13 @@ const KEEP_REFUSED: usize = 256;
 const PACE_BURST: u32 = 5;
 /// Peers' lane votes for the next epoch kept until this member enters it.
 const KEEP_EARLY_VOTES: usize = 4096;
+/// The most roads committed ahead of the CommitQC log's sync before one is
+/// synced in place.
+const MAX_UNSYNCED_ROADS: u64 = 64;
+
+/// What a CommitQC prunes from a lane: its member, the first block kept
+/// and that block's parent.
+type Prune = ([u8; 32], u64, Option<Hash>);
 
 pub struct Config {
     pub seed: [u8; 32],
@@ -198,8 +206,11 @@ struct State {
     /// The epoch of the road being decided.
     epoch: Epoch,
     consensus: Consensus,
-    persisted: Persisted,
     commits: Log,
+    /// The road before which every CommitQC is on disk.
+    synced: u64,
+    /// What each CommitQC not yet on disk prunes, by road, applied once it is.
+    unpruned: VecDeque<(u64, Vec<Prune>)>,
     /// The latest CommitQCs, oldest first.
     qcs: VecDeque<CommitQc>,
     lanes: Lanes,
@@ -219,8 +230,6 @@ struct State {
     /// This member's votes for the roads without an AppQC, to serve peers
     /// that connect.
     app_votes: VecDeque<SignedAppVote>,
-    /// The latest message of each kind sent, for peers that reconnect.
-    last: [Option<ConsensusMsg>; 5],
     /// Own lane blocks not yet finalised, by number, with when each was made.
     produced: VecDeque<(u64, Instant)>,
     /// The own lane block written but not yet synced, which is not served.
@@ -281,6 +290,9 @@ pub struct Node {
     /// Bumped whenever the state changes, waking whatever waits on it.
     changed: watch::Sender<u64>,
     out: broadcast::Sender<ConsensusMsg>,
+    /// Writes the consensus record and CommitQCs and sends consensus
+    /// messages, apart from `state` so that no disk sync holds it.
+    persister: Persister,
     lane_votes: broadcast::Sender<LaneVote>,
     app_votes: broadcast::Sender<SignedAppVote>,
     /// Apart from `state`, so nodes outside the committee do not contend
@@ -521,7 +533,7 @@ fn voted(step: &Step) -> bool {
     step.send.iter().any(|o| matches!(o, Out::Prepare(_)))
 }
 
-fn kind(m: &ConsensusMsg) -> usize {
+pub(crate) fn kind(m: &ConsensusMsg) -> usize {
     match m.t {
         Some(Msg::Proposal(_)) => 0,
         Some(Msg::PrepareVote(_)) => 1,
@@ -609,14 +621,18 @@ impl Node {
             inner,
         )
         .map_err(other)?;
+        let synced = commits.next().unwrap_or(0);
+        let out = broadcast::channel(1024).0;
+        let persister = Persister::start(persisted, synced, out.clone())?;
         let app = AppVotes::new(epoch.clone(), epoch.first_road, consensus.index());
         let opened = consensus.index().saturating_sub(1);
         let committee = RwLock::new(Arc::new(epoch.committee.clone()));
         let state = State {
             epoch,
             consensus,
-            persisted,
             commits,
+            synced,
+            unpruned: VecDeque::new(),
             qcs,
             lanes,
             blocks,
@@ -628,7 +644,6 @@ impl Node {
             max_unserved_bytes: cfg.served_bytes,
             lane_votes: Vec::new(),
             app_votes: VecDeque::new(),
-            last: Default::default(),
             refused: VecDeque::new(),
             pace: Pace {
                 interval: cfg.min_road_block_interval,
@@ -654,7 +669,8 @@ impl Node {
             mempool: Mutex::new(Mempool::new(cfg.limits, cfg.mempool)),
             stats: Stats::default(),
             changed: watch::channel(0).0,
-            out: broadcast::channel(1024).0,
+            out,
+            persister,
             lane_votes: broadcast::channel(4096).0,
             app_votes: broadcast::channel(1024).0,
             served: Mutex::new(served),
@@ -707,7 +723,10 @@ impl Node {
     /// until more than [`MAX_UNSERVED`] wait and it is not served at all.
     fn serve_known(&self, st: &mut State) {
         let mut added = false;
-        while let Some(u) = st.unserved.front() {
+        // A road waits for its CommitQC to be on disk, so that the served
+        // log never runs ahead of the commits log a restart resumes from.
+        let unsynced = st.synced..st.commits.next().unwrap_or(0);
+        while let Some(u) = st.unserved.front().filter(|u| !unsynced.contains(&u.index)) {
             if !u.complete() {
                 if st.unserved.len() <= MAX_UNSERVED && st.unserved_bytes <= st.max_unserved_bytes {
                     break;
@@ -842,9 +861,9 @@ impl Node {
         let _ = self.app_votes.send(v);
     }
 
-    /// Persists what `step` changed, then sends its messages. A CommitQC is
-    /// synced before the record for the road after it, which a restart keeps
-    /// only once that CommitQC is on disk.
+    /// Queues what `step` changed to persist, then its messages to send once
+    /// it is durable. A CommitQC is synced before the record for the road
+    /// after it, which a restart keeps only once that CommitQC is on disk.
     fn handle(&self, st: &mut State, step: Step) -> Result<()> {
         let epoch = st.epoch.index;
         if let Some(qc) = step.committed {
@@ -852,8 +871,8 @@ impl Node {
         }
         // Entering an epoch stores its own record; the old epoch's is stale.
         let entered = st.epoch.index != epoch;
-        if let Some(inner) = step.persist.as_ref().filter(|_| !entered) {
-            st.persisted.store(inner)?;
+        if let Some(inner) = step.persist.filter(|_| !entered) {
+            self.persister.store(inner)?;
         }
         for o in step.send {
             let t = match o {
@@ -871,7 +890,7 @@ impl Node {
                 }
                 Out::TimeoutQc(q) => Msg::TimeoutQc(q),
             };
-            self.send(st, ConsensusMsg { t: Some(t) });
+            self.persister.send(ConsensusMsg { t: Some(t) })?;
         }
         self.changed.send_modify(|n| *n += 1);
         if entered {
@@ -886,11 +905,6 @@ impl Node {
         Ok(())
     }
 
-    fn send(&self, st: &mut State, m: ConsensusMsg) {
-        st.last[kind(&m)] = Some(m.clone());
-        let _ = self.out.send(m);
-    }
-
     /// Records a finalised road and drops the lane blocks and votes it passed.
     fn committed(&self, st: &mut State, qc: CommitQc) -> Result<()> {
         let index = road_of(&qc).ok_or_else(|| other("CommitQC without a road"))?;
@@ -900,11 +914,20 @@ impl Node {
         }
         // Roads the committee finalised while this member caught up.
         let missed = st.commits.next().filter(|n| *n < index).unwrap_or(index);
-        if st.commits.next().is_some_and(|n| n != index) {
+        let cleared = st.commits.next().is_some_and(|n| n != index);
+        if cleared {
             st.commits.clear()?;
         }
         st.commits.append(index, &qc.encode_to_vec())?;
-        st.commits.sync()?;
+        // A cleared log keeps nothing on disk until this CommitQC is synced.
+        let synced = if cleared || index >= st.synced.saturating_add(MAX_UNSYNCED_ROADS) {
+            st.commits.sync()?;
+            index + 1
+        } else {
+            self.persister
+                .sync_commits(index + 1, st.commits.syncer())?;
+            st.synced
+        };
         st.commits.prune(index.saturating_sub(KEEP_QCS as u64))?;
         let missed = missed.max(index.saturating_sub(MAX_UNSERVED as u64));
         st.unserved.extend((missed..index).map(|index| Unserved {
@@ -918,8 +941,8 @@ impl Node {
         }
         st.unserved_bytes += road.bytes();
         st.unserved.push_back(road);
-        self.serve_known(st);
         let header = qc.vote.as_ref().and_then(|v| v.header.as_ref());
+        let mut prunes = Vec::with_capacity(st.epoch.committee.members().len());
         for m in st.epoch.committee.members() {
             let (_, next, last) = lane_range(header, (m.key, m.joined)).map_err(other)?;
             let parent = (last != Hash::default()).then_some(last);
@@ -932,8 +955,7 @@ impl Node {
                     Stats::add(&self.stats.lane_final_nanos, made.elapsed());
                 }
             }
-            st.blocks
-                .prune(&m.key, next, st.lanes.parent_of_first(&m.key))?;
+            prunes.push((m.key, next, st.lanes.parent_of_first(&m.key)));
             st.tally.prune(m.key, next);
             st.lane_votes.retain(|v| {
                 let h = vote_header(v);
@@ -941,6 +963,8 @@ impl Node {
                     || h.and_then(|h| h.block_number).is_some_and(|n| n >= next)
             });
         }
+        st.unpruned.push_back((index, prunes));
+        self.synced(st, synced)?;
         if st.qcs.len() == KEEP_QCS {
             st.qcs.pop_front();
         }
@@ -956,11 +980,31 @@ impl Node {
                 .epoch(road)
                 .ok_or_else(|| other(format!("no committee for road {road}")))?;
             self.enter(st, next, st.qcs.back().cloned())?;
-            st.persisted.store(&Inner {
+            self.persister.store(Inner {
                 index: Some(road),
                 ..Inner::default()
             })?;
         }
+        Ok(())
+    }
+
+    /// Serves the roads, and drops the lane blocks, of the CommitQCs before
+    /// road `next`, now on disk. A restart resumes after the newest CommitQC
+    /// on disk, so it needs the blocks the newer ones passed.
+    fn synced(&self, st: &mut State, next: u64) -> Result<()> {
+        st.synced = st.synced.max(next);
+        let mut newest = None;
+        while st
+            .unpruned
+            .front()
+            .is_some_and(|(road, _)| *road < st.synced)
+        {
+            newest = st.unpruned.pop_front();
+        }
+        for (key, first, parent) in newest.map(|(_, p)| p).unwrap_or_default() {
+            st.blocks.prune(&key, first, parent)?;
+        }
+        self.serve_known(st);
         Ok(())
     }
 
@@ -1130,8 +1174,23 @@ impl Node {
 
     /// Proposes, produces lane blocks and times views out until an error.
     pub async fn run(self: Arc<Self>) -> Result<()> {
-        tokio::try_join!(self.clone().tick_loop(), self.clone().timer())?;
+        tokio::try_join!(
+            self.clone().tick_loop(),
+            self.clone().timer(),
+            self.clone().serve_synced()
+        )?;
         Ok(())
+    }
+
+    /// Serves each road once its CommitQC is on disk, and fails once the
+    /// persister does.
+    async fn serve_synced(self: Arc<Self>) -> Result<()> {
+        let mut synced = self.persister.synced();
+        loop {
+            synced.changed().await.map_err(|_| self.persister.error())?;
+            let next = *synced.borrow_and_update();
+            self.synced(&mut self.lock(), next)?;
+        }
     }
 
     async fn tick_loop(self: Arc<Self>) -> Result<()> {
@@ -1180,12 +1239,9 @@ impl Node {
                 Stats::bump(&self.stats.proposals);
                 let step = st.consensus.on_proposal(p.clone()).map_err(other)?;
                 self.handle(st, step)?;
-                self.send(
-                    st,
-                    ConsensusMsg {
-                        t: Some(Msg::Proposal(p)),
-                    },
-                );
+                self.persister.send(ConsensusMsg {
+                    t: Some(Msg::Proposal(p)),
+                })?;
             }
         }
     }
@@ -1465,8 +1521,7 @@ impl Node {
         let mut out = self.out.subscribe();
         let s = giga::consensus(mux).await?;
         loop {
-            let last: Vec<_> = self.lock().last.iter().flatten().cloned().collect();
-            for m in last {
+            for m in self.persister.last() {
                 s.send_msg(&m).await?;
             }
             loop {
@@ -1532,6 +1587,17 @@ impl Node {
                 return Ok(());
             }
             changed.changed().await.map_err(other)?;
+        }
+    }
+}
+
+impl Drop for Node {
+    /// Serves the roads whose CommitQCs the persister syncs as it stops.
+    fn drop(&mut self) {
+        self.persister.close();
+        let next = *self.persister.synced().borrow();
+        if let Err(e) = self.synced(&mut self.lock(), next) {
+            eprintln!("error: synced roads are not served: {e}");
         }
     }
 }
@@ -1684,6 +1750,8 @@ pub async fn serve(mux: &Mux, from: [u8; 32], node: Arc<Node>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::persister::Point;
+    use seth_p2p::autobahn::FullTimeoutVote;
     use seth_p2p::giga::{client_config, server_config};
     use seth_p2p::secret::SecretConnection;
     use seth_p2p::verify::{Committee, Member};
@@ -2766,6 +2834,227 @@ mod tests {
             reach(n, 1).await;
             assert!(n.index() >= 2);
             assert_eq!(n.evm_shard(&sender), route(&new, n));
+        }
+    }
+
+    /// Has `n` vote to end its current view, returning the vote it queues.
+    fn time_out(n: &Node) -> FullTimeoutVote {
+        let mut st = n.lock();
+        let view = st.consensus.view();
+        let step = st.consensus.on_view_timeout(view).unwrap();
+        let vote = step.send.iter().find_map(|o| match o {
+            Out::Timeout(v) => Some(v.clone()),
+            _ => None,
+        });
+        n.handle(&mut st, step).unwrap();
+        vote.expect("a timeout vote")
+    }
+
+    /// The timeout vote `n` has sent, if any.
+    fn sent_timeout_vote(n: &Node) -> Option<FullTimeoutVote> {
+        n.persister.last().into_iter().find_map(|m| match m.t {
+            Some(Msg::TimeoutVote(v)) => Some(v),
+            _ => None,
+        })
+    }
+
+    /// Waits until `n` has sent `vote`.
+    async fn until_sent(n: &Node, vote: &FullTimeoutVote) {
+        let sent = async {
+            while sent_timeout_vote(n).as_ref() != Some(vote) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), sent)
+            .await
+            .expect("the vote is sent");
+    }
+
+    /// The consensus record on disk in `dir`.
+    fn stored(dir: &std::path::Path) -> Option<Inner> {
+        Persisted::open(&dir.join("consensus")).unwrap().1
+    }
+
+    /// While its record is written, a vote waits and the state is free.
+    #[tokio::test]
+    async fn a_vote_waits_for_its_record_but_not_the_state() {
+        let net = Net::new();
+        let n = net.open(0);
+        let (at_store, stopped) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        n.persister.set_hook(Box::new(move |p| {
+            if p == Point::Store {
+                let _ = at_store.send(());
+                let _ = released.recv();
+            }
+            Ok(())
+        }));
+        let vote = time_out(&n);
+        stopped.recv().unwrap();
+        assert!(n.state.try_lock().is_ok());
+        assert_eq!(sent_timeout_vote(&n), None);
+        drop(release);
+        until_sent(&n, &vote).await;
+    }
+
+    /// A failed CommitQC sync or record write sends nothing queued behind it,
+    /// refuses what is queued later and stops the member, with no vote on disk.
+    #[tokio::test]
+    async fn a_failed_write_sends_nothing_after_it() {
+        for failed in [Point::Sync, Point::Store] {
+            let net = Net::new();
+            let n = net.open(0);
+            n.persister.set_hook(Box::new(move |p| match p == failed {
+                true => Err(Error::other("injected")),
+                false => Ok(()),
+            }));
+            {
+                let mut st = n.lock();
+                n.persister.sync_commits(1, st.commits.syncer()).unwrap();
+                let view = st.consensus.view();
+                let step = st.consensus.on_view_timeout(view).unwrap();
+                let _ = n.handle(&mut st, step);
+            }
+            let ran = tokio::time::timeout(Duration::from_secs(10), n.clone().run()).await;
+            assert!(ran.expect("the member stops").is_err(), "{failed:?}");
+            assert_eq!(sent_timeout_vote(&n), None, "{failed:?}");
+            assert!(n.persister.send(ConsensusMsg::default()).is_err());
+            drop(n);
+            let kept = stored(&net.config(0).dir).and_then(|i| i.timeout_vote);
+            assert_eq!(kept, None, "{failed:?}");
+        }
+    }
+
+    /// A road waits to be served, and keeps the lane blocks it passed,
+    /// until its CommitQC is on disk, which a member that stops still serves.
+    #[tokio::test]
+    async fn a_road_is_served_once_its_commit_qc_is_on_disk() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let mut up = start(&net, 0..4).await;
+        let _feed = feed(up[0].0.clone());
+        reach(&up[3].0, 2).await;
+        let (at_sync, stopped) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let mut pause = Some((at_sync, released));
+        up[3].0.persister.set_hook(Box::new(move |p| {
+            if let Some((at_sync, released)) = pause.take_if(|_| p == Point::Sync) {
+                let _ = at_sync.send(());
+                let _ = released.recv();
+            }
+            Ok(())
+        }));
+        let paused = async {
+            while stopped.try_recv().is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), paused)
+            .await
+            .expect("a CommitQC sync starts");
+        let index = {
+            let st = up[3].0.lock();
+            let index = st.commits.next().unwrap() - 1;
+            assert!(st.synced <= index);
+            assert!(st.unpruned.iter().any(|(road, _)| *road == index));
+            index
+        };
+        assert!(up[3].0.lock_served().next() <= Some(index));
+        let (gone, tasks) = up.pop().unwrap();
+        for t in tasks {
+            t.abort();
+            let _ = t.await;
+        }
+        while Arc::strong_count(&gone) > 1 {
+            gone.changed.send_modify(|n| *n += 1);
+            gone.served_changed.send_modify(|n| *n += 1);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(release);
+        drop(gone);
+        let cfg = net.config(3);
+        let served = Served::open(&cfg.dir.join("served"), cfg.served_bytes).unwrap();
+        assert!(served.next() > Some(index));
+    }
+
+    /// With SETH_CRASH_DIR set, the half of
+    /// `a_member_killed_mid_write_never_equivocates` that is killed: it votes
+    /// to end its view, writes the vote to `vote`, and stops for good at the
+    /// persister point SETH_CRASH_AT names, after touching `stopped`.
+    #[test]
+    fn crash_child() {
+        let Ok(dir) = std::env::var("SETH_CRASH_DIR") else {
+            return;
+        };
+        let at = match std::env::var("SETH_CRASH_AT").as_deref() {
+            Ok("store") => Point::Store,
+            _ => Point::Send,
+        };
+        let dir = PathBuf::from(dir);
+        let genesis = std::env::var("SETH_CRASH_GENESIS").unwrap();
+        let n = Node::open(crash_config(&dir, genesis.parse().unwrap())).unwrap();
+        let stopped = dir.join("stopped");
+        n.persister.set_hook(Box::new(move |p| {
+            if p == at {
+                std::fs::write(&stopped, []).unwrap();
+                loop {
+                    std::thread::park();
+                }
+            }
+            Ok(())
+        }));
+        let vote = time_out(&n);
+        std::fs::write(dir.join("vote"), vote.encode_to_vec()).unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+
+    /// Member 0's config in `dir`, with genesis at `seconds`.
+    fn crash_config(dir: &std::path::Path, seconds: i64) -> Config {
+        let mut cfg = Net::new().config(0);
+        cfg.dir = dir.to_owned();
+        cfg.genesis.seconds = Some(seconds);
+        cfg
+    }
+
+    /// A member killed before its record is written has neither sent nor
+    /// kept its vote; one killed after, but before the vote is sent, sends
+    /// that same vote once restarted and signs no other in the view.
+    #[tokio::test]
+    async fn a_member_killed_mid_write_never_equivocates() {
+        let genesis = Net::new().genesis.seconds.unwrap();
+        for (at, kept) in [("store", false), ("send", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["node::tests::crash_child", "--exact", "--nocapture"])
+                .env("SETH_CRASH_DIR", dir.path())
+                .env("SETH_CRASH_AT", at)
+                .env("SETH_CRASH_GENESIS", genesis.to_string())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let (stopped, vote) = (dir.path().join("stopped"), dir.path().join("vote"));
+            let written = async {
+                while !stopped.exists() || !vote.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), written)
+                .await
+                .expect("the child stops mid-write");
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let vote = FullTimeoutVote::decode(&std::fs::read(vote).unwrap()[..]).unwrap();
+            let kept_vote = stored(dir.path()).and_then(|i| i.timeout_vote);
+            assert_eq!(kept_vote, kept.then(|| vote.clone()), "killed at {at}");
+            let n = Node::open(crash_config(dir.path(), genesis)).unwrap();
+            if kept {
+                until_sent(&n, &vote).await;
+                let mut st = n.lock();
+                let view = st.consensus.view();
+                assert!(st.consensus.on_view_timeout(view).unwrap().send.is_empty());
+            }
         }
     }
 }

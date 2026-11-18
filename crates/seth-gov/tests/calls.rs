@@ -10,7 +10,7 @@ use revm::{
     primitives::TxKind,
     state::{AccountInfo, Bytecode},
 };
-use seth_engine::{Env, PreState, SpecId};
+use seth_engine::{Env, PreState, SpecId, StateReadError};
 use seth_gov::{abi, upgrade, Governance, Upgrades};
 
 const COLD_SLOAD: u64 = 2_100;
@@ -22,21 +22,22 @@ struct Pre {
 }
 
 impl PreState for Pre {
-    fn account(&self, address: Address) -> Option<AccountInfo> {
-        match address {
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+        Ok(match address {
             CALLER => Some(AccountInfo::from_balance(U256::from(10u64.pow(18)))),
             upgrade::ADDRESS => Some(AccountInfo::default().with_nonce(1)),
             _ => None,
-        }
+        })
     }
-    fn storage(&self, address: Address, slot: U256) -> U256 {
-        self.storage
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
+        Ok(self
+            .storage
             .get(&(address, slot))
             .copied()
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
-    fn code_by_hash(&self, _: B256) -> Bytecode {
-        Bytecode::default()
+    fn code_by_hash(&self, _: B256) -> Result<Bytecode, StateReadError> {
+        Ok(Bytecode::default())
     }
 }
 

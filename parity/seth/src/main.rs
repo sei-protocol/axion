@@ -73,7 +73,7 @@ fn run(engine: &dyn Engine, input: &Value) -> Result<Value, String> {
             Ok(output) => json!({
                 "valid": true,
                 "gas_used": output.gas_used,
-                "post_state": post_state(&state),
+                "post_state": post_state(&state).map_err(|e| e.to_string())?,
                 "receipts": output.receipts.iter().map(receipt).collect::<Vec<_>>(),
             }),
             Err(error) => json!({ "valid": false, "error": format!("{error:?}") }),
@@ -136,7 +136,7 @@ fn receipt(receipt: &Receipt) -> Value {
 }
 
 /// Every non-empty account in `state`, by address, with its non-zero slots.
-fn post_state(state: &FlatState) -> Vec<Value> {
+fn post_state(state: &FlatState) -> Result<Vec<Value>, seth_executor::StateReadError> {
     let mut accounts = BTreeMap::<[u8; 20], Vec<Value>>::new();
     for key in state.entries().keys() {
         let Some(key) = key.strip_prefix(b"evm/") else {
@@ -151,30 +151,27 @@ fn post_state(state: &FlatState) -> Vec<Value> {
         let slots = accounts.entry(address).or_default();
         if key[0] == STORAGE_PREFIX {
             if let Some(slot) = key.get(21..53).and_then(|s| <[u8; 32]>::try_from(s).ok()) {
-                let value = state.storage(&address, &slot);
+                let value = state.storage(&address, &slot)?;
                 if value != [0; 32] {
                     slots.push(json!({ "slot": hex0x(slot), "value": hex0x(value) }));
                 }
             }
         }
     }
-    accounts
-        .into_iter()
-        .filter_map(|(address, storage)| {
-            let balance = state.balance(&address);
-            let nonce = state.nonce(&address);
-            let code = state.code(&address);
-            (!balance.is_zero() || nonce != 0 || !code.is_empty() || !storage.is_empty()).then(
-                || {
-                    json!({
-                        "address": hex0x(address),
-                        "balance": balance.to_string(),
-                        "nonce": nonce,
-                        "code": hex0x(code),
-                        "storage": storage,
-                    })
-                },
-            )
-        })
-        .collect()
+    let mut output = Vec::new();
+    for (address, storage) in accounts {
+        let balance = state.balance(&address)?;
+        let nonce = state.nonce(&address)?;
+        let code = state.code(&address)?;
+        if !balance.is_zero() || nonce != 0 || !code.is_empty() || !storage.is_empty() {
+            output.push(json!({
+                "address": hex0x(address),
+                "balance": balance.to_string(),
+                "nonce": nonce,
+                "code": hex0x(code),
+                "storage": storage,
+            }));
+        }
+    }
+    Ok(output)
 }

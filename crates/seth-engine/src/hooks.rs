@@ -4,12 +4,19 @@ use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, B256, U256};
 use revm::{
-    context::JournalTr, database::CacheDB, state::AccountInfo, state::Bytecode, DatabaseCommit,
+    context::{ContextTr, JournalTr},
+    context_interface::context::take_error,
+    database::CacheDB,
+    state::{AccountInfo, Bytecode},
+    DatabaseCommit,
 };
 
 use crate::natives::{NativeState, Natives};
 use crate::provider::JournalState;
-use crate::{cache_changes, evm, AccountChange, EngineError, Env, PreState, StateDb};
+use crate::{
+    cache_changes, evm, AccountChange, EngineError, Env, HookError, PreState, StateDb,
+    StateReadError,
+};
 
 type Changes = BTreeMap<Address, AccountChange>;
 
@@ -39,15 +46,17 @@ fn hook(
     env: &Env,
     state: &dyn PreState,
     natives: &dyn Natives,
-    run: impl FnOnce(&dyn Natives, &mut dyn NativeState) -> Result<(), String>,
+    run: impl FnOnce(&dyn Natives, &mut dyn NativeState) -> Result<(), HookError>,
 ) -> Result<Changes, EngineError> {
     let mut evm = evm(env, CacheDB::new(StateDb { state, env }), natives);
     let mut journal = JournalState::new(&mut evm.ctx, false, None);
-    run(natives, &mut journal).map_err(EngineError)?;
-    if let Some(failure) = journal.failure() {
-        return Err(EngineError(format!("block hook failed: {failure}")));
+    let result = run(natives, &mut journal);
+    let failure = journal.failure();
+    take_error::<revm::context::result::EVMError<StateReadError>, _>(evm.ctx.error())?;
+    result.map_err(EngineError::Hook)?;
+    if let Some(failure) = failure {
+        return Err(EngineError::Hook(Box::new(failure)));
     }
-    drop(journal);
     let written = evm.ctx.journaled_state.finalize();
     let db = evm.ctx.journaled_state.db_mut();
     db.commit(written);
@@ -85,30 +94,30 @@ pub struct Overlay<'a> {
 }
 
 impl PreState for Overlay<'_> {
-    fn account(&self, address: Address) -> Option<AccountInfo> {
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
         match self.changes.get(&address) {
-            Some(change) => change.info.clone(),
+            Some(change) => Ok(change.info.clone()),
             None => self.base.account(address),
         }
     }
 
-    fn storage(&self, address: Address, slot: U256) -> U256 {
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
         match self.changes.get(&address) {
             Some(change) => match change.storage.get(&slot) {
-                Some(value) => *value,
-                None if change.storage_reset => U256::ZERO,
+                Some(value) => Ok(*value),
+                None if change.storage_reset => Ok(U256::ZERO),
                 None => self.base.storage(address, slot),
             },
             None => self.base.storage(address, slot),
         }
     }
 
-    fn code_by_hash(&self, hash: B256) -> Bytecode {
+    fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
         self.changes
             .values()
             .filter_map(|change| change.info.as_ref())
             .find(|info| info.code_hash == hash)
             .and_then(|info| info.code.clone())
-            .unwrap_or_else(|| self.base.code_by_hash(hash))
+            .map_or_else(|| self.base.code_by_hash(hash), Ok)
     }
 }

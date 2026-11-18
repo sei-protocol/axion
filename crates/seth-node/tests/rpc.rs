@@ -577,7 +577,7 @@ impl seth_rpc::Chain for Routed {
     fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String> {
         self.node.submit(raw)
     }
-    fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
+    fn pending_nonce(&self, sender: &[u8; 20]) -> Result<u64, seth_executor::StateReadError> {
         self.node.pending_nonce(sender)
     }
     fn owner(&self, _sender: &[u8; 20]) -> Option<String> {

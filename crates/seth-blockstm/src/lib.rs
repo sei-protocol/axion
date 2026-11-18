@@ -34,6 +34,7 @@ use revm::{
 };
 use seth_engine::{
     tx_env, Engine, EngineError, EngineOutput, Env, Natives, Outcome, PreState, Sequential,
+    StateReadError,
 };
 use seth_evm_tx::DecodedTx;
 
@@ -217,7 +218,14 @@ impl Block<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|run| self.memory.validate(tx, &run.reads));
+            .map_or(Ok(false), |run| self.memory.validate(tx, &run.reads));
+        let valid = match valid {
+            Ok(valid) => valid,
+            Err(error) => {
+                self.fail(EngineError::State(error));
+                return None;
+            }
+        };
         let aborted = !valid && self.scheduler.try_validation_abort(tx, incarnation);
         if aborted {
             self.memory.estimate(tx);
@@ -260,7 +268,8 @@ impl Block<'_> {
         db.tx = tx;
         db.reads.clear();
         evm.ctx.set_tx(tx_env(decoded));
-        let result = NoReward::<_, EVMError<Blocked, InvalidTransaction>, _>::default().run(evm);
+        let result =
+            NoReward::<_, EVMError<MemoryError, InvalidTransaction>, _>::default().run(evm);
         let state = evm.finalize();
         let reads = std::mem::take(&mut evm.ctx.journaled_state.db_mut().reads);
         match result {
@@ -273,7 +282,10 @@ impl Block<'_> {
                 };
                 Ok((run, writes))
             }
-            Err(EVMError::Database(Blocked(blocking))) => Err(Stop::Blocked(blocking)),
+            Err(EVMError::Database(MemoryError::Blocked(blocking))) => Err(Stop::Blocked(blocking)),
+            Err(EVMError::Database(MemoryError::State(error))) => {
+                Err(Stop::Fatal(EngineError::State(error)))
+            }
             Err(EVMError::Transaction(_)) => {
                 let run = Run {
                     outcome: Outcome::Rejected,
@@ -281,7 +293,9 @@ impl Block<'_> {
                 };
                 Ok((run, Vec::new()))
             }
-            Err(other) => Err(Stop::Fatal(EngineError(format!("{other:?}")))),
+            Err(EVMError::Header(error)) => Err(Stop::Fatal(EVMError::Header(error).into())),
+            Err(EVMError::Custom(error)) => Err(Stop::Fatal(EVMError::Custom(error).into())),
+            Err(EVMError::CustomAny(error)) => Err(Stop::Fatal(EVMError::CustomAny(error).into())),
         }
     }
 
@@ -347,7 +361,7 @@ impl Block<'_> {
                 run.map(|run| run.outcome)
             })
             .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| EngineError("a transaction never ran".to_owned()))?;
+            .ok_or(EngineError::Invariant("a transaction never ran"))?;
         let mut remaining = self.env.gas_limit;
         let mut cut = None;
         for (index, outcome) in runs.iter().enumerate() {
@@ -374,7 +388,7 @@ impl Block<'_> {
                             return Sequential.execute(self.env, self.txs, self.state, self.natives)
                         }
                         Err(Stop::Blocked(_)) => {
-                            return Err(EngineError("blocked after scheduling".to_owned()))
+                            return Err(EngineError::Invariant("blocked after scheduling"))
                         }
                         Err(Stop::Fatal(error)) => return Err(error),
                     };
@@ -388,10 +402,7 @@ impl Block<'_> {
         }
         Ok(EngineOutput {
             outcomes: runs,
-            changes: self
-                .memory
-                .changes()
-                .ok_or_else(|| EngineError("estimate left after scheduling".to_owned()))?,
+            changes: self.memory.changes()?,
         })
     }
 }
@@ -405,17 +416,23 @@ fn new_code<'a>(original: &AccountInfo, info: &'a AccountInfo) -> Option<&'a Byt
 }
 
 #[derive(Debug)]
-struct Blocked(usize);
+enum MemoryError {
+    Blocked(usize),
+    State(StateReadError),
+}
 
-impl fmt::Display for Blocked {
+impl fmt::Display for MemoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "blocked on transaction {}", self.0)
+        match self {
+            Self::Blocked(tx) => write!(f, "blocked on transaction {tx}"),
+            Self::State(error) => error.fmt(f),
+        }
     }
 }
 
-impl std::error::Error for Blocked {}
+impl std::error::Error for MemoryError {}
 
-impl revm::database_interface::DBErrorMarker for Blocked {}
+impl revm::database_interface::DBErrorMarker for MemoryError {}
 
 type WorkerEvm<'a> = seth_engine::NativeEvm<'a, MemoryDb<'a>>;
 
@@ -430,36 +447,40 @@ struct MemoryDb<'a> {
 }
 
 impl Database for MemoryDb<'_> {
-    type Error = Blocked;
+    type Error = MemoryError;
 
-    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Blocked> {
-        let mut info = self.memory.account(address, self.tx).map_err(Blocked)?;
+    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, MemoryError> {
+        let mut info = self.memory.account(address, self.tx)?;
         self.reads.push(Read::Account(address, seen(&info)));
         if let Some(info) = info.as_mut().filter(|info| info.code_hash != KECCAK_EMPTY) {
             let (memory, hash, code) = (self.memory, info.code_hash, info.code.take());
             info.code = Some(
                 self.codes
-                    .get(hash, || code.unwrap_or_else(|| memory.code_by_hash(hash))),
+                    .get(hash, || code.map_or_else(|| memory.code_by_hash(hash), Ok))
+                    .map_err(MemoryError::State)?,
             );
         }
         Ok(info)
     }
 
-    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Blocked> {
+    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, MemoryError> {
         let memory = self.memory;
-        Ok(self.codes.get(code_hash, || memory.code_by_hash(code_hash)))
+        self.codes
+            .get(code_hash, || memory.code_by_hash(code_hash))
+            .map_err(MemoryError::State)
     }
 
-    fn storage(&mut self, address: Address, index: StorageKey) -> Result<StorageValue, Blocked> {
-        let value = self
-            .memory
-            .storage(address, index, self.tx)
-            .map_err(Blocked)?;
+    fn storage(
+        &mut self,
+        address: Address,
+        index: StorageKey,
+    ) -> Result<StorageValue, MemoryError> {
+        let value = self.memory.storage(address, index, self.tx)?;
         self.reads.push(Read::Slot(address, index, value));
         Ok(value)
     }
 
-    fn block_hash(&mut self, number: u64) -> Result<B256, Blocked> {
+    fn block_hash(&mut self, number: u64) -> Result<B256, MemoryError> {
         Ok(self.env.block_hash(number))
     }
 }

@@ -26,7 +26,7 @@ use revm::context::transaction::{AccessList, AccessListItem};
 use revm::context::TxEnv;
 use revm::state::{AccountInfo, Bytecode};
 use serde_json::{json, value::RawValue, Value};
-use seth_engine::{Env, Natives, NoNatives, PreState};
+use seth_engine::{EngineError, Env, Natives, NoNatives, PreState, StateReadError};
 use seth_evm_tx::{decode, DecodedTx, Signed};
 use seth_executor::{ChainSpec, FlatState, Receipt};
 
@@ -114,11 +114,11 @@ pub trait Admission: Send + Sync {
     /// As [`Admission::submit`], for a transaction already decoded.
     fn submit_signed(&self, tx: Signed, started: Instant) -> Result<[u8; 32], String>;
     /// The nonce of `sender` in the head state.
-    fn nonce(&self, sender: &[u8; 20]) -> u64;
+    fn nonce(&self, sender: &[u8; 20]) -> Result<u64, StateReadError>;
     /// As [`Chain::pending_nonce`].
-    fn pending_nonce(&self, sender: &[u8; 20]) -> u64;
+    fn pending_nonce(&self, sender: &[u8; 20]) -> Result<u64, StateReadError>;
     /// The balance an account reads as, [`Chain::absent`] included.
-    fn balance(&self, address: Address) -> U256;
+    fn balance(&self, address: Address) -> Result<U256, StateReadError>;
 }
 
 /// The chain an RPC server reads, and where it sends transactions.
@@ -145,7 +145,7 @@ pub trait Chain: Send + Sync + 'static {
     }
 
     /// The sender's next nonce, counting transactions not yet in a block.
-    fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
+    fn pending_nonce(&self, sender: &[u8; 20]) -> Result<u64, StateReadError> {
         self.state().nonce(sender)
     }
 
@@ -406,7 +406,7 @@ fn call<C: Chain>(
     rpc: &Rpc<C>,
     tx: &TxEnv,
     balances: &HashMap<Address, U256>,
-) -> Result<ExecutionResult, String> {
+) -> Result<ExecutionResult, EngineError> {
     let natives = rpc.chain().natives();
     for _ in 0..UNLOCKED_RUNS {
         let (env, head) = {
@@ -439,9 +439,9 @@ fn run(
     natives: &dyn Natives,
     tx: &TxEnv,
     balances: &HashMap<Address, U256>,
-) -> Result<ExecutionResult, String> {
+) -> Result<ExecutionResult, EngineError> {
     let state = Overridden { state, balances };
-    seth_engine::call(env, &state, natives, tx.clone()).map_err(|error| error.0)
+    seth_engine::call(env, &state, natives, tx.clone())
 }
 
 /// The context the head block executed in, which a call against the head
@@ -468,15 +468,15 @@ fn head_env(chain: &dyn Chain) -> Env {
 struct AsExecuted<'a>(&'a dyn Chain);
 
 impl PreState for AsExecuted<'_> {
-    fn account(&self, address: Address) -> Option<AccountInfo> {
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
         account(self.0, address)
     }
 
-    fn storage(&self, address: Address, slot: U256) -> U256 {
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
         PreState::storage(self.0.state(), address, slot)
     }
 
-    fn code_by_hash(&self, hash: B256) -> Bytecode {
+    fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
         self.0.state().code_by_hash(hash)
     }
 }
@@ -500,15 +500,15 @@ impl<C: Chain> Live<'_, C> {
 }
 
 impl<C: Chain> PreState for Live<'_, C> {
-    fn account(&self, address: Address) -> Option<AccountInfo> {
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
         self.read(|state| state.account(address))
     }
 
-    fn storage(&self, address: Address, slot: U256) -> U256 {
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
         self.read(|state| state.storage(address, slot))
     }
 
-    fn code_by_hash(&self, hash: B256) -> Bytecode {
+    fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
         self.read(|state| state.code_by_hash(hash))
     }
 }
@@ -519,36 +519,36 @@ struct Overridden<'a> {
 }
 
 impl PreState for Overridden<'_> {
-    fn account(&self, address: Address) -> Option<AccountInfo> {
-        let info = self.state.account(address);
-        match self.balances.get(&address) {
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+        let info = self.state.account(address)?;
+        Ok(match self.balances.get(&address) {
             Some(&balance) => Some(AccountInfo {
                 balance,
                 ..info.unwrap_or_default()
             }),
             None => info,
-        }
+        })
     }
 
-    fn storage(&self, address: Address, slot: U256) -> U256 {
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
         self.state.storage(address, slot)
     }
 
-    fn code_by_hash(&self, hash: B256) -> Bytecode {
+    fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
         self.state.code_by_hash(hash)
     }
 }
 
 /// The head state's account at `address`, as the chain executes it.
-fn account(chain: &dyn Chain, address: Address) -> Option<AccountInfo> {
-    chain
+fn account(chain: &dyn Chain, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+    Ok(chain
         .state()
-        .account(address)
-        .or_else(|| chain.absent(address))
+        .account(address)?
+        .or_else(|| chain.absent(address)))
 }
 
-fn balance(chain: &dyn Chain, address: Address) -> U256 {
-    account(chain, address).map_or(U256::ZERO, |info| info.balance)
+fn balance(chain: &dyn Chain, address: Address) -> Result<U256, StateReadError> {
+    Ok(account(chain, address)?.map_or(U256::ZERO, |info| info.balance))
 }
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMethodError> {
@@ -569,13 +569,18 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         ("eth_getCode", |node, args| {
             let address = address(arg(args, 0)?)?;
             head_state(node, args.get(1))?;
-            Ok(data(&node.state().code(&address)))
+            Ok(data(&node.state().code(&address).map_err(state_failed)?))
         }),
         ("eth_getStorageAt", |node, args| {
             let address = address(arg(args, 0)?)?;
             let slot = u256(arg(args, 1)?)?.to_be_bytes::<32>();
             head_state(node, args.get(2))?;
-            Ok(data(&node.state().storage(&address, &slot)))
+            Ok(data(
+                &node
+                    .state()
+                    .storage(&address, &slot)
+                    .map_err(state_failed)?,
+            ))
         }),
         ("eth_getBlockByNumber", |node, args| {
             let number = block_number(node, arg(args, 0)?)?;
@@ -728,13 +733,17 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         match &rpc.admission {
             Some(admission) if at_head(args.get(1)) => {
                 let address = address(arg(&args, 0)?)?;
-                Ok(quantity(admission.balance(address.into())))
+                Ok(quantity(
+                    admission.balance(address.into()).map_err(state_failed)?,
+                ))
             }
             _ => {
                 read(rpc, move |chain| {
                     let address = address(arg(&args, 0)?)?;
                     head_state(chain, args.get(1))?;
-                    Ok(quantity(balance(chain, address.into())))
+                    Ok(quantity(
+                        balance(chain, address.into()).map_err(state_failed)?,
+                    ))
                 })
                 .await
             }
@@ -848,10 +857,14 @@ async fn read<C: Chain>(
 fn transaction_count(node: &dyn Chain, args: &[Value]) -> RpcResult {
     let address = address(arg(args, 0)?)?;
     if args.get(1).and_then(Value::as_str) == Some("pending") {
-        return Ok(quantity(node.pending_nonce(&address)));
+        return Ok(quantity(
+            node.pending_nonce(&address).map_err(state_failed)?,
+        ));
     }
     head_state(node, args.get(1))?;
-    Ok(quantity(node.state().nonce(&address)))
+    Ok(quantity(
+        node.state().nonce(&address).map_err(state_failed)?,
+    ))
 }
 
 /// [`transaction_count`], read through the chain's [`Admission`] where it
@@ -860,13 +873,12 @@ async fn transaction_count_of<C: Chain>(rpc: Arc<Rpc<C>>, args: Vec<Value>) -> R
     match &rpc.admission {
         Some(admission) if at_head(args.get(1)) => {
             let address = address(arg(&args, 0)?)?;
-            Ok(quantity(
-                if args.get(1).and_then(Value::as_str) == Some("pending") {
-                    admission.pending_nonce(&address)
-                } else {
-                    admission.nonce(&address)
-                },
-            ))
+            let nonce = if args.get(1).and_then(Value::as_str) == Some("pending") {
+                admission.pending_nonce(&address)
+            } else {
+                admission.nonce(&address)
+            };
+            Ok(quantity(nonce.map_err(state_failed)?))
         }
         _ => read(rpc, move |chain| transaction_count(chain, &args)).await,
     }
@@ -1014,6 +1026,19 @@ fn failed(message: impl Into<String>) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(-32000, message, None::<()>)
 }
 
+fn state_failed(_error: StateReadError) -> ErrorObjectOwned {
+    failed("reading the state database")
+}
+
+fn execution_failed(error: EngineError) -> ErrorObjectOwned {
+    match error {
+        EngineError::State(error) => state_failed(error),
+        // Retain the existing RPC message for revm failures.
+        EngineError::Execution(error) => failed(format!("{error:?}")),
+        error => failed(error.to_string()),
+    }
+}
+
 fn reverted(result: &ExecutionResult) -> ErrorObjectOwned {
     match result {
         ExecutionResult::Halt { reason, .. } => failed(format!("execution halted: {reason:?}")),
@@ -1142,7 +1167,7 @@ fn call_tx(node: &dyn Chain, call: &Value) -> Result<TxEnv, ErrorObjectOwned> {
                 .transpose()?
                 .unwrap_or_default(),
         ),
-        nonce: node.state().nonce(&caller),
+        nonce: node.state().nonce(&caller).map_err(state_failed)?,
         ..TxEnv::default()
     })
 }
@@ -1208,7 +1233,7 @@ fn eth_call<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> RpcResult {
         head_state(&*chain, args.get(1))?;
         call_tx(&*chain, arg(args, 0)?)?
     };
-    let result = call(rpc, &tx, &balances).map_err(failed)?;
+    let result = call(rpc, &tx, &balances).map_err(execution_failed)?;
     match result {
         ExecutionResult::Success { .. } => Ok(data(result.output().map_or(&[][..], |out| out))),
         other => Err(reverted(&other)),
@@ -1223,10 +1248,10 @@ fn estimate_gas<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Result<u64, ErrorObje
         let chain = rpc.chain();
         head_state(&*chain, args.get(1))?;
         let base = call_tx(&*chain, arg(args, 0)?)?;
-        let balance = balances
-            .get(&base.caller)
-            .copied()
-            .unwrap_or_else(|| balance(&*chain, base.caller));
+        let balance = match balances.get(&base.caller) {
+            Some(&balance) => balance,
+            None => balance(&*chain, base.caller).map_err(state_failed)?,
+        };
         (base, balance)
     };
     if base.gas_price > 0 {
@@ -1239,9 +1264,13 @@ fn estimate_gas<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Result<u64, ErrorObje
             gas_limit,
             ..base.clone()
         };
-        call(rpc, &tx, &balances).is_ok_and(|result| result.is_success())
+        match call(rpc, &tx, &balances) {
+            Ok(result) => Ok(result.is_success()),
+            Err(EngineError::State(error)) => Err(state_failed(error)),
+            Err(_) => Ok(false),
+        }
     };
-    let full = call(rpc, &base, &balances).map_err(failed)?;
+    let full = call(rpc, &base, &balances).map_err(execution_failed)?;
     if !full.is_success() {
         return Err(reverted(&full));
     }
@@ -1249,7 +1278,7 @@ fn estimate_gas<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Result<u64, ErrorObje
     let mut high = base.gas_limit;
     let guess = (full.tx_gas_used().saturating_mul(64) / 63).saturating_add(2_300);
     if guess < high {
-        if succeeds(guess) {
+        if succeeds(guess)? {
             high = guess;
         } else {
             low = guess;
@@ -1257,7 +1286,7 @@ fn estimate_gas<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Result<u64, ErrorObje
     }
     while low + 1 < high {
         let mid = low + (high - low) / 2;
-        if succeeds(mid) {
+        if succeeds(mid)? {
             high = mid;
         } else {
             low = mid;
@@ -1265,7 +1294,7 @@ fn estimate_gas<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Result<u64, ErrorObje
     }
     if high == base.gas_limit {
         // No probe succeeded, and each may have run on a later head than `full`.
-        let last = call(rpc, &base, &balances).map_err(failed)?;
+        let last = call(rpc, &base, &balances).map_err(execution_failed)?;
         if !last.is_success() {
             return Err(reverted(&last));
         }

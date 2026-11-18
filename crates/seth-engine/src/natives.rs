@@ -57,14 +57,17 @@ pub trait Natives: Sync {
     fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome;
     /// Runs before the block's transactions, which see its writes, free of
     /// gas. An error fails the block.
-    fn begin_block(&self, _env: &Env, _state: &mut dyn NativeState) -> Result<(), String> {
+    fn begin_block(&self, _env: &Env, _state: &mut dyn NativeState) -> Result<(), HookError> {
         Ok(())
     }
     /// Runs after the block's transactions, free of gas.
-    fn end_block(&self, _env: &Env, _state: &mut dyn NativeState) -> Result<(), String> {
+    fn end_block(&self, _env: &Env, _state: &mut dyn NativeState) -> Result<(), HookError> {
         Ok(())
     }
 }
+
+/// An error returned by a native block hook.
+pub type HookError = Box<dyn std::error::Error + Send + Sync>;
 
 /// No native contracts, as the specification defines.
 #[derive(Debug, Clone, Copy, Default)]

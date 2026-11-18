@@ -19,13 +19,15 @@ use alloy_primitives::Address;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde_json::Value;
 use seth_blockstm::BlockStm;
-use seth_engine::{Engine, Natives, NoNatives, Sequential};
-use seth_executor::{AccountInfo, ChainSpec, FlatState, Layer, Receipt, Rows};
+use seth_engine::{Engine, EngineError, Natives, NoNatives, Sequential};
+use seth_executor::{
+    AccountInfo, BlockError, ChainSpec, FlatState, Layer, Receipt, Rows, StateReadError,
+};
 use seth_giga::apphash::Hash;
 use seth_giga::autobahn::{evm_genesis, Alloc};
 use seth_giga::block::{
-    apply, decode_with, needed_upgrade, plan, seal, seal_and_plan, Block, Decoded, ExecuteError,
-    Network, Plan, Seal, Tip,
+    apply, decode_with, plan, seal, seal_and_plan, Block, Decoded, ExecuteError, Network, Plan,
+    Seal, Tip,
 };
 use seth_giga::governance;
 use seth_gov::upgrade;
@@ -304,8 +306,13 @@ impl Chain {
                 // A halt such as an upgrade's is resumed by a restart from
                 // here, on a binary that has its handler.
                 self.save()?;
-                if let Some(plan) = needed_upgrade(&self.state, &self.network, index) {
-                    return Err(Halt::Upgrade { plan, block: index });
+                if let BlockError::Engine(EngineError::Hook(error)) = &e {
+                    if let Some(upgrade::Halt::Needed { plan, block }) = error.downcast_ref() {
+                        return Err(Halt::Upgrade {
+                            plan: plan.clone(),
+                            block: *block,
+                        });
+                    }
                 }
                 return Err(Halt::Fatal(format!("road {index} does not execute: {e:?}")));
             }
@@ -425,7 +432,10 @@ impl Chain {
             return Ok(());
         };
         v.app_vote(head.number, self.tip.app_hash);
-        v.executed(head.number, |sender| self.state.nonce(sender));
+        v.try_executed(head.number, |sender| self.state.nonce(sender))
+            .map_err(|error| {
+                Halt::Fatal(format!("reading nonces for road {}: {error}", head.number))
+            })?;
         Ok(())
     }
 
@@ -846,7 +856,7 @@ impl seth_rpc::Chain for Chain {
         self.gate().submit(raw, Instant::now())
     }
 
-    fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
+    fn pending_nonce(&self, sender: &[u8; 20]) -> std::result::Result<u64, StateReadError> {
         self.gate().pending_nonce(sender)
     }
 
@@ -1920,9 +1930,10 @@ mod tests {
                 let want = chain
                     .state
                     .account(address)
+                    .unwrap()
                     .or_else(|| chain.absent(address));
                 let want = want.map_or(U256::ZERO, |info| info.balance);
-                assert_eq!(gate.balance(address), want, "{address}");
+                assert_eq!(gate.balance(address).unwrap(), want, "{address}");
             }
         };
         let rows = [
@@ -2413,7 +2424,7 @@ mod tests {
             assert_eq!(chain.state.checksum(), want.checksum());
             for write in blocks.iter().flatten() {
                 let key = flat::physical_key("evm", &write.key).1;
-                assert_eq!(chain.state.row(&key), want.row(&key));
+                assert_eq!(chain.state.row(&key).unwrap(), want.row(&key).unwrap());
             }
             let changed = chain.state.changes().count();
             assert_eq!(
@@ -2440,10 +2451,10 @@ mod tests {
         assert_eq!(state.checksum(), want.checksum());
         assert_eq!(state.changes().count(), 0);
         for (key, row) in &want.entries() {
-            assert_eq!(state.row(key).as_deref(), Some(row));
+            assert_eq!(state.row(key).unwrap().as_deref(), Some(row));
         }
-        assert_eq!(state.storage(&account, &[1; 32]), [0; 32]);
-        assert_eq!(state.storage(&account, &[2; 32]), [3; 32]);
+        assert_eq!(state.storage(&account, &[1; 32]).unwrap(), [0; 32]);
+        assert_eq!(state.storage(&account, &[2; 32]).unwrap(), [3; 32]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

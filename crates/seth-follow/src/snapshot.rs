@@ -261,10 +261,9 @@ pub fn write(
     };
     rows.each(&mut |key, (_, value)| {
         if key.len() as u64 > MAX_KEY || value.len() as u64 > MAX_VALUE {
-            return Err(format!(
-                "a row of {} bytes, more than a restore takes",
-                value.len()
-            ));
+            return Err(
+                format!("a row of {} bytes, more than a restore takes", value.len()).into(),
+            );
         }
         record.clear();
         for bytes in [key, value] {
@@ -498,14 +497,27 @@ pub(crate) mod tests {
     struct Unreadable;
 
     impl seth_executor::Rows for Unreadable {
-        fn get(&self, _: &[u8]) -> Option<seth_executor::Row> {
-            None
+        fn get(
+            &self,
+            _: &[u8],
+        ) -> std::result::Result<Option<seth_executor::Row>, seth_executor::StateReadError>
+        {
+            Ok(None)
         }
-        fn prefixed(&self, _: &[u8]) -> Vec<(Vec<u8>, seth_executor::Row)> {
-            Vec::new()
+        fn prefixed(
+            &self,
+            _: &[u8],
+        ) -> std::result::Result<Vec<(Vec<u8>, seth_executor::Row)>, seth_executor::StateReadError>
+        {
+            Ok(Vec::new())
         }
-        fn each(&self, _: seth_executor::Visit<'_>) -> std::result::Result<(), String> {
-            Err("unreadable".into())
+        fn each(
+            &self,
+            _: seth_executor::Visit<'_>,
+        ) -> std::result::Result<(), seth_executor::VisitError> {
+            Err(seth_executor::VisitError::Read(
+                seth_executor::StateReadError::new(std::io::Error::other("unreadable")),
+            ))
         }
     }
 
@@ -760,7 +772,7 @@ pub(crate) mod tests {
                 );
                 assert_eq!(state.checksum(), want.checksum());
                 for (key, row) in &want.entries() {
-                    assert_eq!(state.row(key).as_deref(), Some(row));
+                    assert_eq!(state.row(key).unwrap().as_deref(), Some(row));
                 }
             }
             fs::remove_dir_all(&dir).unwrap();

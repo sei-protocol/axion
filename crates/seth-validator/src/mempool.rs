@@ -185,15 +185,35 @@ impl Mempool {
     /// its executed nonce, and its queued transactions, which can no longer
     /// execute, are dropped.
     pub fn executed(&mut self, road: u64, nonce: impl Fn(&[u8; 20]) -> u64) {
-        self.executed_below = self.executed_below.max(road + 1);
+        let Ok(()) = self.try_executed(road, |sender| {
+            Ok::<_, std::convert::Infallible>(nonce(sender))
+        });
+    }
+
+    /// Reconciles a road with fallible nonce reads. A failed read leaves that
+    /// sender queued for reconciliation on retry.
+    pub fn try_executed<E>(
+        &mut self,
+        road: u64,
+        nonce: impl Fn(&[u8; 20]) -> Result<u64, E>,
+    ) -> Result<(), E> {
         let mut restarted = HashSet::new();
+        let mut result = Ok(());
         while let Some(f) = self.finalised.front().filter(|f| f.road <= road) {
             let (sender, id, after) = (f.sender, f.id, f.after);
-            self.finalised.pop_front();
             let Some(p) = self.pending.get(&sender).filter(|p| p.id == id) else {
+                self.finalised.pop_front();
                 continue;
             };
-            if nonce(&sender) < after {
+            let executed = match nonce(&sender) {
+                Ok(executed) => executed,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            };
+            self.finalised.pop_front();
+            if executed < after {
                 self.pending.remove(&sender);
                 restarted.insert(sender);
             } else if p.first == p.next && p.road <= road {
@@ -203,6 +223,9 @@ impl Mempool {
         if !restarted.is_empty() {
             self.queue.retain(|tx| !restarted.contains(&tx.sender));
         }
+        result?;
+        self.executed_below = self.executed_below.max(road + 1);
+        Ok(())
     }
 
     /// Whether the queued transactions already fill a block.
@@ -358,6 +381,43 @@ mod tests {
         assert!(pool.stale(8) && !pool.stale(9));
         assert_eq!(pool.next_nonce(&[1; 20], 6), 6);
         assert!(pool.insert(from(1, 6), 6).is_ok());
+    }
+
+    #[test]
+    fn a_failed_nonce_read_leaves_the_sender_for_retry() {
+        let limits = Limits {
+            txs: 10,
+            gas_wanted: u64::MAX,
+            gas_estimated: u64::MAX,
+        };
+        let mut pool = Mempool::new(limits, 10);
+        for sender in [1, 2] {
+            pool.insert(from(sender, 0), 0).unwrap();
+        }
+        pool.seal(SystemTime::UNIX_EPOCH);
+        pool.finalise(8);
+        for sender in [1, 2] {
+            pool.insert(from(sender, 1), 0).unwrap();
+        }
+
+        let result = pool.try_executed(8, |sender| match sender[0] {
+            1 => Ok(0),
+            _ => Err("nonce unavailable"),
+        });
+        assert_eq!(result, Err("nonce unavailable"));
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.next_nonce(&[1; 20], 0), 0);
+        assert_eq!(pool.next_nonce(&[2; 20], 0), 2);
+        assert!(!pool.stale(8));
+
+        pool.try_executed(8, |sender| {
+            assert_eq!(*sender, [2; 20]);
+            Ok::<_, std::convert::Infallible>(0)
+        })
+        .unwrap();
+        assert!(pool.is_empty());
+        assert_eq!(pool.next_nonce(&[2; 20], 0), 0);
+        assert!(pool.stale(8));
     }
 
     #[test]

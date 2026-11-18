@@ -123,21 +123,26 @@ fn check_evm_only(case: &Value) -> Result<(), String> {
             .ok_or("post-state balance missing")?
             .parse::<u128>()
             .map_err(|e| e.to_string())?;
-        if state.balance(&address) != alloy_primitives::U256::from(expected_balance)
-            || state.nonce(&address) != account["nonce"].as_u64().ok_or("post-state nonce")?
-            || state.code(&address) != hex_value(&account["code"])?
+        if state.balance(&address).map_err(|e| e.to_string())?
+            != alloy_primitives::U256::from(expected_balance)
+            || state.nonce(&address).map_err(|e| e.to_string())?
+                != account["nonce"].as_u64().ok_or("post-state nonce")?
+            || state.code(&address).map_err(|e| e.to_string())? != hex_value(&account["code"])?
         {
             return Err(format!(
                 "post-state account mismatch at {}: balance={} nonce={} code=0x{}",
                 account["address"],
-                state.balance(&address),
-                state.nonce(&address),
-                hex::encode(state.code(&address))
+                state.balance(&address).map_err(|e| e.to_string())?,
+                state.nonce(&address).map_err(|e| e.to_string())?,
+                hex::encode(state.code(&address).map_err(|e| e.to_string())?)
             ));
         }
         for slot in account["storage"].as_array().into_iter().flatten() {
             let slot_key = fixed_hex(&slot["slot"], "post-state slot")?;
-            if state.storage(&address, &slot_key) != fixed_hex(&slot["value"], "post-state value")?
+            if state
+                .storage(&address, &slot_key)
+                .map_err(|e| e.to_string())?
+                != fixed_hex(&slot["value"], "post-state value")?
             {
                 return Err("post-state storage mismatch".to_owned());
             }

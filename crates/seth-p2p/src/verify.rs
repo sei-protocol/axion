@@ -769,6 +769,11 @@ fn check_proposal(p: &FullProposal, c: &Committee, view: View) -> Result<()> {
     };
     check(sig, &msg_hash(MsgKind::Proposal, &proposal), c)?;
     let members = c.members().len();
+    // Checking more than the cache keeps would evict the first signatures
+    // before consensus looks them up.
+    if members * members > ed25519::REMEMBERED / 2 {
+        bail!("{members} validators are too many to check ahead");
+    }
     if p.lane_qcs.len() > members {
         bail!("{} lane QCs from {members} validators", p.lane_qcs.len());
     }

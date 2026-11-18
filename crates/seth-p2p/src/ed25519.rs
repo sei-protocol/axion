@@ -11,7 +11,7 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 const DOM2: &[u8] = b"SigEd25519 no Ed25519 collisions";
 
 /// How many valid signatures `verify` remembers.
-const REMEMBERED: usize = 4096;
+pub const REMEMBERED: usize = 4096;
 
 /// Digests of the newest valid signatures, oldest first, so that a message
 /// checked before it reaches consensus is not checked again under its lock.

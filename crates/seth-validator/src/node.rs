@@ -1700,7 +1700,8 @@ impl Validator for Node {
     }
 
     async fn push(&self, from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
-        if let (Some(m), Some(view)) = (&msg.t, *self.view.borrow()) {
+        let view = *self.view.borrow();
+        if let (Some(m), Some(view)) = (&msg.t, view) {
             seth_p2p::verify::check_signatures(m, &self.committee(), view);
         }
         self.deliver(&mut self.lock(), from, msg)

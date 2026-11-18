@@ -380,7 +380,11 @@ impl Chain {
         if road < self.next {
             return self.check(road, signed);
         }
-        match self.signed.insert(road, signed) {
+        let replaced = self.signed.insert(road, signed);
+        METRICS
+            .app_qcs_queued
+            .store(self.signed.len() as u64, Relaxed);
+        match replaced {
             Some(other) if other != signed => Err(Halt::Fatal(format!(
                 "road {road}: the committee signed both app hash {} and {}",
                 hex::encode(other),
@@ -429,6 +433,9 @@ impl Chain {
             }
             self.check(road, signed)?;
         }
+        METRICS
+            .app_qcs_queued
+            .store(self.signed.len() as u64, Relaxed);
         Ok(())
     }
 

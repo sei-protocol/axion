@@ -47,6 +47,8 @@ pub struct Metrics {
     pub seal_nanos: AtomicU64,
     pub apply_nanos: AtomicU64,
     pub peer_switches: AtomicU64,
+    /// AppQCs received for roads not executed yet.
+    pub app_qcs_queued: AtomicU64,
     /// The threads in the pool that seals roads.
     pub seal_threads: AtomicU64,
     /// Submitted transactions refused, and the time spent checking them.
@@ -82,6 +84,7 @@ impl Metrics {
             seal_nanos: AtomicU64::new(0),
             apply_nanos: AtomicU64::new(0),
             peer_switches: AtomicU64::new(0),
+            app_qcs_queued: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             refuse_nanos: AtomicU64::new(0),
             seal_threads: AtomicU64::new(0),
@@ -117,7 +120,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 19] = [
+        let rows: [(&str, &str, &str, f64); 20] = [
             (
                 "next_road",
                 "gauge",
@@ -215,6 +218,12 @@ impl Metrics {
                 seconds(&self.apply_nanos),
             ),
             (
+                "app_qcs_queued",
+                "gauge",
+                "AppQCs received for roads not executed yet.",
+                self.app_qcs_queued.load(Relaxed) as f64,
+            ),
+            (
                 "peer_switches_total",
                 "counter",
                 "Times the follower left a validator for the next one.",
@@ -302,7 +311,8 @@ pub(crate) fn validator_rows(node: &Node) -> String {
     let s = node.stats();
     let n = |c: &AtomicU64| c.load(Relaxed) as f64;
     let (waiting, admitted) = node.mempool_counts();
-    let rows: [(&str, &str, &str, f64); 15] = [
+    let (unserved, unserved_bytes) = node.unserved();
+    let rows: [(&str, &str, &str, f64); 17] = [
         ("road", "gauge", "The last road finalised.", n(&s.road)),
         (
             "mempool_txs",
@@ -352,6 +362,18 @@ pub(crate) fn validator_rows(node: &Node) -> String {
             "counter",
             "Blocks of this member's lane that a CommitQC finalised.",
             n(&s.lane_blocks_final),
+        ),
+        (
+            "unserved_roads",
+            "gauge",
+            "Finalised roads waiting for their lane blocks to be served.",
+            unserved as f64,
+        ),
+        (
+            "unserved_bytes",
+            "gauge",
+            "Encoded size of the lane blocks unserved roads hold.",
+            unserved_bytes as f64,
         ),
         (
             "block_fetches_total",

@@ -100,3 +100,57 @@ pub fn field(r: &mut impl BufRead, max: u64) -> Result<Vec<u8>, String> {
     }
     Err("field length overflows".into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(key: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for bytes in [key, value] {
+            put_uvarint(&mut out, bytes.len() as u64);
+            out.extend_from_slice(bytes);
+        }
+        out
+    }
+
+    #[test]
+    fn reads_rows_in_key_order() {
+        let chunk = [record(b"a", b"1"), record(b"b", &[7; 300])].concat();
+        let (mut chunk, mut rows) = (&chunk[..], RowReader::default());
+        assert_eq!(
+            rows.row(&mut chunk).unwrap(),
+            (b"a".to_vec(), b"1".to_vec())
+        );
+        assert_eq!(rows.row(&mut chunk).unwrap(), (b"b".to_vec(), vec![7; 300]));
+        assert!(chunk.is_empty());
+    }
+
+    #[test]
+    fn rejects_malformed_rows() {
+        let mut long = Vec::new();
+        put_uvarint(&mut long, MAX_KEY + 1);
+        let cases = [
+            (
+                [record(b"b", b""), record(b"a", b"")].concat(),
+                "key out of order",
+            ),
+            (
+                [record(b"a", b""), record(b"a", b"")].concat(),
+                "key out of order",
+            ),
+            (long, "more than"),
+            ([0xff; 10].to_vec(), "overflows"),
+            (vec![3, b'a'], "truncated row"),
+        ];
+        for (chunk, error) in cases {
+            let (mut chunk, mut rows) = (&chunk[..], RowReader::default());
+            let got = loop {
+                if let Err(e) = rows.row(&mut chunk) {
+                    break e;
+                }
+            };
+            assert!(got.contains(error), "{got}");
+        }
+    }
+}

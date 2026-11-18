@@ -136,7 +136,7 @@ impl Producer {
         self.pending.retain(|&road, p| {
             let kept = road > checked || p.proof.commit_qc.is_some() && p.proof.app_qc.is_some();
             if !kept {
-                eprintln!("no snapshot of road {road}: it was checked without its AppQC");
+                tracing::warn!(road, "no snapshot: the road was checked without its AppQC");
             }
             kept
         });
@@ -160,8 +160,8 @@ impl Producer {
         let (dir, chain_id) = (self.dir.clone(), self.chain_id.clone());
         self.writing = Some(thread::spawn(move || {
             match publish(&dir, &chain_id, road, &proof, &*rows) {
-                Ok(()) => println!("wrote the snapshot of road {road}"),
-                Err(e) => eprintln!("writing the snapshot of road {road}: {e}"),
+                Ok(()) => tracing::info!(road, "wrote the snapshot"),
+                Err(e) => tracing::error!(road, error = %e, "writing the snapshot"),
             }
         }));
     }

@@ -89,7 +89,7 @@ pub fn open_with(
         store.check_committee(committee, true)
     })?;
     crash::point("imported");
-    println!("imported the state of road {road}");
+    tracing::info!(road, "imported the state");
     drop(store);
     Ok((backend.open(data, keep)?, fresh))
 }

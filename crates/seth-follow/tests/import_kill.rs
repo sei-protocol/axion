@@ -68,6 +68,7 @@ fn follow(
         .args(["--store", store, "--data"])
         .arg(dir.join("data"))
         .env_remove("SETH_FOLLOW_STOP_AT")
+        .env_remove("RUST_LOG")
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     if let Some(byte) = app_hash {

@@ -277,8 +277,22 @@ pub(crate) fn validator_rows(node: &Node) -> String {
     let n = |c: &AtomicU64| c.load(Relaxed) as f64;
     let (waiting, admitted) = node.mempool_counts();
     let (unserved, unserved_bytes) = node.unserved();
-    let rows: [(&str, &str, &str, f64); 17] = [
+    let (epoch, view_road, view) = node.view();
+    let rows: [(&str, &str, &str, f64); 20] = [
         ("road", "gauge", "The last road finalised.", n(&s.road)),
+        ("epoch", "gauge", "The epoch consensus is in.", epoch as f64),
+        (
+            "view_road",
+            "gauge",
+            "The road consensus is deciding.",
+            view_road as f64,
+        ),
+        (
+            "view",
+            "gauge",
+            "The view number consensus is in for its road, 0 until a timeout.",
+            view as f64,
+        ),
         (
             "mempool_txs",
             "gauge",

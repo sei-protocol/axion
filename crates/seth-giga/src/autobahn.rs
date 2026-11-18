@@ -49,6 +49,46 @@ pub fn evm_chain_id(autobahn: &[u8]) -> Result<u64, ChainIdError> {
     }
 }
 
+/// Why an `evm_alloc` could not be read.
+#[derive(Debug)]
+pub enum AllocError {
+    /// The file did not decode as JSON.
+    Json(serde_json::Error),
+    /// The allocation was present without a nonempty account map.
+    InvalidMap,
+    /// An allocation key was not a hex-encoded EVM address.
+    Address(String),
+    /// An account balance was not a hex quantity that fits in 256 bits.
+    Balance { address: String, value: Value },
+    /// Two allocation keys decoded to the same address.
+    Repeated(Address),
+}
+
+impl fmt::Display for AllocError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Json(error) => write!(f, "{error}"),
+            Self::InvalidMap => {
+                f.write_str("evm_alloc must be an object holding at least one account")
+            }
+            Self::Address(address) => write!(f, "evm_alloc: bad address {address:?}"),
+            Self::Balance { address, value } => {
+                write!(f, "evm_alloc: bad balance {value} for {address}")
+            }
+            Self::Repeated(address) => write!(f, "evm_alloc: {address} is repeated"),
+        }
+    }
+}
+
+impl Error for AllocError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Json(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 /// `evm_alloc`: the wei each account holds at the chain's initial height,
 /// where every other account starts with no state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,28 +102,33 @@ pub struct Alloc {
 
 impl Alloc {
     /// The `evm_alloc` of `autobahn`, credited at `height`, if it sets one.
-    pub fn from_autobahn(autobahn: &[u8], height: u64) -> Result<Option<Self>, String> {
-        let file: Value = serde_json::from_slice(autobahn).map_err(|e| e.to_string())?;
-        let Some(alloc) = file.get("evm_alloc") else {
+    pub fn from_autobahn(autobahn: &[u8], height: u64) -> Result<Option<Self>, AllocError> {
+        let mut file: Value = serde_json::from_slice(autobahn).map_err(AllocError::Json)?;
+        let Some(alloc) = file.get_mut("evm_alloc") else {
             return Ok(None);
         };
-        let alloc = alloc
-            .as_object()
-            .filter(|alloc| !alloc.is_empty())
-            .ok_or("evm_alloc must be an object holding at least one account")?;
-        let mut balances = alloc
-            .iter()
-            .map(|(address, balance)| {
-                let parsed = parse_address(address)
-                    .ok_or_else(|| format!("evm_alloc: bad address {address:?}"))?;
-                let balance = parse_balance(balance)
-                    .ok_or_else(|| format!("evm_alloc: bad balance {balance} for {address}"))?;
-                Ok((parsed, balance))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        let Value::Object(alloc) = alloc.take() else {
+            return Err(AllocError::InvalidMap);
+        };
+        if alloc.is_empty() {
+            return Err(AllocError::InvalidMap);
+        }
+        let mut balances = Vec::with_capacity(alloc.len());
+        for (address, balance) in alloc {
+            let Some(parsed) = parse_address(&address) else {
+                return Err(AllocError::Address(address));
+            };
+            let Some(amount) = parse_balance(&balance) else {
+                return Err(AllocError::Balance {
+                    address,
+                    value: balance,
+                });
+            };
+            balances.push((parsed, amount));
+        }
         balances.sort_unstable_by_key(|(address, _)| *address);
         if let Some(w) = balances.windows(2).find(|w| w[0].0 == w[1].0) {
-            return Err(format!("evm_alloc: {} is repeated", w[0].0));
+            return Err(AllocError::Repeated(w[0].0));
         }
         Ok(Some(Self { height, balances }))
     }
@@ -223,7 +268,7 @@ mod tests {
         assert_eq!(alloc.balances, vec![(a, eth), (b, U256::from(7))]);
         assert_eq!(alloc.balance(b), Some(U256::from(7)));
         assert_eq!(alloc.balance(Address::ZERO), None);
-        assert_eq!(Alloc::from_autobahn(b"{}", 1), Ok(None));
+        assert_eq!(Alloc::from_autobahn(b"{}", 1).unwrap(), None);
 
         let a = "0x00000000000000000000000000000000000000a1";
         let max = format!("0x{}", "f".repeat(64));
@@ -254,5 +299,20 @@ mod tests {
         assert!(read(repeated).is_err());
         assert!(read(json!({})).is_err());
         assert!(read(json!(null)).is_err());
+    }
+
+    #[test]
+    fn reports_typed_evm_alloc_errors() {
+        let malformed = Alloc::from_autobahn(b"{", 1).unwrap_err();
+        assert!(malformed
+            .source()
+            .is_some_and(|source| source.is::<serde_json::Error>()));
+
+        let invalid = Alloc::from_autobahn(br#"{"evm_alloc":null}"#, 1).unwrap_err();
+        assert!(matches!(invalid, AllocError::InvalidMap));
+        assert_eq!(
+            invalid.to_string(),
+            "evm_alloc must be an object holding at least one account"
+        );
     }
 }

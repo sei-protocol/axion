@@ -712,14 +712,13 @@ impl ViewSpec<'_> {
     }
 }
 
-/// Verifies the leader's proposal for `vs.view` and returns the proposal to
-/// prepare-vote for.
 /// Checks the signatures by members of `c` that `m` carries, but nothing
 /// they sign, so that verifying `m` again as consensus does finds them
-/// already checked.
-pub fn check_signatures(m: &Consensus, c: &Committee) {
+/// already checked. Only a proposal for `view` is checked, as consensus
+/// verifies no other.
+pub fn check_signatures(m: &Consensus, c: &Committee, view: View) {
     let _ = match m {
-        Consensus::Proposal(p) => check_proposal(p, c),
+        Consensus::Proposal(p) => check_proposal(p, c, view),
         Consensus::PrepareVote(v) => (|| {
             let m = req(v.msg.as_ref(), "msg")?;
             let vote = PrepareVote {
@@ -748,20 +747,27 @@ pub fn check_signatures(m: &Consensus, c: &Committee) {
     };
 }
 
-/// Checks the leader's signature, then at most one LaneQC per member with
-/// at most one signature per member.
-fn check_proposal(p: &FullProposal, c: &Committee) -> Result<()> {
+/// Checks the signature of `view`'s leader, then at most one LaneQC per
+/// member with at most one signature per member.
+fn check_proposal(p: &FullProposal, c: &Committee, view: View) -> Result<()> {
     let signed = req(p.proposal.as_ref(), "proposal")?;
     let msg = req(signed.msg.as_ref(), "msg")?;
+    let header = road_header(req(msg.header.as_ref(), "header")?)?;
+    let number = req(msg.view_number, "view_number")?;
+    if (header.epoch_index, header.index, number)
+        != (Some(view.epoch), Some(view.index), view.number)
+    {
+        bail!("proposal for another view than {view:?}");
+    }
+    let sig = req(signed.sig.as_ref(), "sig")?;
+    if key(&sig.key)? != c.leader(view.index, view.number) {
+        bail!("proposal not from the view's leader");
+    }
     let proposal = Proposal {
-        header: Some(road_header(req(msg.header.as_ref(), "header")?)?),
-        view_number: msg.view_number,
+        header: Some(header),
+        view_number: Some(number),
     };
-    check(
-        req(signed.sig.as_ref(), "sig")?,
-        &msg_hash(MsgKind::Proposal, &proposal),
-        c,
-    )?;
+    check(sig, &msg_hash(MsgKind::Proposal, &proposal), c)?;
     let members = c.members().len();
     if p.lane_qcs.len() > members {
         bail!("{} lane QCs from {members} validators", p.lane_qcs.len());
@@ -774,7 +780,13 @@ fn check_proposal(p: &FullProposal, c: &Committee) -> Result<()> {
             Some(v) => lane_vote_hash(v),
             None => msg_hash(MsgKind::LaneVote, req(q.vote.as_ref(), "vote")?),
         };
+        let mut signers = Vec::with_capacity(q.sigs.len());
         for s in &q.sigs {
+            let signer = key(&s.key)?;
+            if signers.contains(&signer) {
+                bail!("duplicate signature");
+            }
+            signers.push(signer);
             check(s, &hash, c)?;
         }
     }
@@ -793,6 +805,8 @@ fn check(sig: &Signature, hash: &Hash, c: &Committee) -> Result<()> {
     Ok(())
 }
 
+/// Verifies the leader's proposal for `vs.view` and returns the proposal to
+/// prepare-vote for.
 pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal> {
     let (ep, c) = (vs.epoch, &vs.epoch.committee);
     let signed = req(p.proposal.as_ref(), "proposal")?;
@@ -1234,17 +1248,23 @@ pub(crate) mod tests {
             panic!()
         };
         verify_full_proposal(&p, &vs).unwrap();
-        check_proposal(&p, &ep.committee).unwrap();
+        check_proposal(&p, &ep.committee, view).unwrap();
+        let later = View { number: 1, ..view };
+        assert!(check_proposal(&p, &ep.committee, later).is_err());
+        let mut repeated = p.clone();
+        let q = repeated.lane_qcs.first_mut().expect("a lane QC");
+        q.sigs = vec![q.sigs[0].clone(), q.sigs[0].clone()];
+        assert!(check_proposal(&repeated, &ep.committee, view).is_err());
         let outsider = Committee::new(vec![Member {
             key: [9; 32],
             joined: 0,
             weight: 1,
         }])
         .unwrap();
-        assert!(check_proposal(&p, &outsider).is_err());
+        assert!(check_proposal(&p, &outsider, view).is_err());
         let mut many = p.clone();
         many.lane_qcs = vec![LaneQc::default(); ep.committee.members().len() + 1];
-        assert!(check_proposal(&many, &ep.committee).is_err());
+        assert!(check_proposal(&many, &ep.committee, view).is_err());
         vs.view_timeout = std::time::Duration::ZERO;
         assert!(verify_full_proposal(&p, &vs).is_err());
 

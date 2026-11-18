@@ -648,7 +648,8 @@ async fn serves_batches_up_to_the_limit() {
         Some(seth_rpc::MAX_BATCH as usize)
     );
     let over = batch(seth_rpc::MAX_BATCH + 1).await;
-    assert_eq!(over["error"]["code"], json!(-32010), "{over}");
+    let code = jsonrpsee::types::error::TOO_BIG_BATCH_REQUEST_CODE;
+    assert_eq!(over["error"]["code"], json!(code), "{over}");
 }
 
 /// Posts `body` and returns the decoded answer.

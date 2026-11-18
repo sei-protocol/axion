@@ -111,7 +111,12 @@ fn positive<T: std::str::FromStr + PartialOrd + Default>(
         .parse()
         .ok()
         .filter(|n| *n > T::default())
-        .ok_or(USAGE)
+        .ok_or("takes a number above 0")
+}
+
+/// What is wrong with the command line, then how to use it.
+fn usage(why: impl std::fmt::Display) -> String {
+    format!("{why}\n{USAGE}")
 }
 
 fn invalid(e: impl ToString) -> Error {
@@ -965,36 +970,43 @@ async fn run() -> std::result::Result<(), String> {
     let mut served_mib = validator::SERVED_MIB;
     let mut node_key = None;
     while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or(USAGE);
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| usage(format!("{arg} takes a value")))
+        };
+        let bad = |why: &str| usage(format!("{arg} {why}"));
         match arg.as_str() {
             "--peer" => peer = Some(value()?),
             "--first-road" => {
-                first_road = value()?.parse().map_err(|_| USAGE)?;
-                if first_road == 0 {
-                    return Err(USAGE.into());
-                }
+                first_road = positive(&value()?).map_err(bad)?;
             }
             "--data" => data = Some(PathBuf::from(value()?)),
             "--metrics" => metrics = Some(value()?),
-            "--store" => backend = Backend::parse(&value()?).ok_or(USAGE)?,
-            "--history" => history = Some(history_roads(&value()?).ok_or(USAGE)?),
-            "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| USAGE)?),
+            "--store" => {
+                backend = Backend::parse(&value()?).ok_or_else(|| bad("takes redb or changelog"))?
+            }
+            "--history" => {
+                history = Some(
+                    history_roads(&value()?).ok_or_else(|| bad("takes a number above 0 or all"))?,
+                )
+            }
+            "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| bad("takes host:port"))?),
             "--forward" => forward = Some(value()?),
             "--sequential" => sequential = true,
             "--upgrades" => release_names = Some(PathBuf::from(value()?)),
             "--unsafe-skip-upgrades" => {
                 let heights: std::result::Result<Vec<u64>, _> =
                     value()?.split(',').map(str::parse).collect();
-                skip_upgrades = heights.map_err(|_| USAGE)?;
+                skip_upgrades = heights.map_err(|_| bad("takes heights separated by commas"))?;
             }
             "--giga-test-upgrades" => test_upgrades = true,
             "--import" => dump = Some(PathBuf::from(value()?)),
             "--restore" => restore = Some(PathBuf::from(value()?)),
             "--snapshots" => snapshots = Some(PathBuf::from(value()?)),
-            "--snapshot-every" => snapshot_every = positive(&value()?)?,
+            "--snapshot-every" => snapshot_every = positive(&value()?).map_err(bad)?,
             "--app-hash" => {
                 let hash = hex::decode(value()?).ok().and_then(|h| h.try_into().ok());
-                app_hash = Some(hash.ok_or(USAGE)?);
+                app_hash = Some(hash.ok_or_else(|| bad("takes 32 bytes in hex"))?);
             }
             "--node-key" => node_key = Some(PathBuf::from(value()?)),
             "--validator-key" => v_key = Some(PathBuf::from(value()?)),
@@ -1003,16 +1015,17 @@ async fn run() -> std::result::Result<(), String> {
             "--evm-rpc" => evm_rpc = Some(value()?),
             "--genesis" => genesis = Some(PathBuf::from(value()?)),
             "--view-timeout-ms" => {
-                view_timeout = Duration::from_millis(value()?.parse().map_err(|_| USAGE)?)
+                let ms = value()?.parse().map_err(|_| bad("takes milliseconds"))?;
+                view_timeout = Duration::from_millis(ms)
             }
-            "--tick-ms" => tick = Duration::from_millis(positive(&value()?)?),
-            "--mempool-txs" => mempool = positive(&value()?)?,
+            "--tick-ms" => tick = Duration::from_millis(positive(&value()?).map_err(bad)?),
+            "--mempool-txs" => mempool = positive(&value()?).map_err(bad)?,
             "--lane-vote-epoch" => lane_vote_epoch = true,
-            "--served-mib" => served_mib = positive(&value()?)?,
-            _ => return Err(USAGE.into()),
+            "--served-mib" => served_mib = positive(&value()?).map_err(bad)?,
+            _ => return Err(usage(format!("unknown flag {arg}"))),
         }
     }
-    let genesis = genesis.ok_or(USAGE)?;
+    let genesis = genesis.ok_or_else(|| usage("--genesis is required"))?;
     let GenesisFile {
         gas,
         initial_height,
@@ -1036,14 +1049,28 @@ async fn run() -> std::result::Result<(), String> {
             })
         }
         (None, None, None, None) => None,
-        _ => return Err(USAGE.into()),
+        _ => {
+            return Err(usage(
+                "--validator-key, --validator-listen, --validator-addr and --evm-rpc \
+                 go together, with --data",
+            ))
+        }
     };
-    if dump.is_some() != app_hash.is_some()
-        || (dump.is_some() || restore.is_some()) && data.is_none()
-        || dump.is_some() && restore.is_some()
-        || snapshots.is_some() && (data.is_none() || matches!(backend, Backend::Changelog))
-    {
-        return Err(USAGE.into());
+    let conflict = if dump.is_some() != app_hash.is_some() {
+        Some("--import and --app-hash go together")
+    } else if (dump.is_some() || restore.is_some()) && data.is_none() {
+        Some("--import and --restore need --data")
+    } else if dump.is_some() && restore.is_some() {
+        Some("--import and --restore exclude each other")
+    } else if snapshots.is_some() && data.is_none() {
+        Some("--snapshots needs --data")
+    } else if snapshots.is_some() && matches!(backend, Backend::Changelog) {
+        Some("--snapshots needs --store redb")
+    } else {
+        None
+    };
+    if let Some(conflict) = conflict {
+        return Err(usage(conflict));
     }
     let (committee, mut peers, routes) = load(&config).map_err(|e| format!("{config}: {e}"))?;
     if let Some(address) = peer {
@@ -2210,7 +2237,7 @@ mod tests {
         assert_eq!(positive::<u64>("50"), Ok(50));
         assert_eq!(positive::<usize>("10000"), Ok(10_000));
         for bad in ["0", "-1", "", "5ms", "18446744073709551616"] {
-            assert_eq!(positive::<u64>(bad), Err(USAGE), "{bad}");
+            assert_eq!(positive::<u64>(bad), Err("takes a number above 0"), "{bad}");
         }
     }
 

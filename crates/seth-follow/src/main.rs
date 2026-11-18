@@ -56,6 +56,7 @@ mod genesis;
 mod history;
 mod import;
 mod metrics;
+mod priority;
 mod recorder;
 mod snapshot;
 mod storage;
@@ -528,7 +529,7 @@ impl Chain {
         let layer = self.state.freeze();
         self.published.reset(&self.state, self.next);
         let frozen = layer.clone();
-        let done = thread::spawn(move || {
+        let done = priority::spawn("save", move || {
             let (next, checked, tip) = at;
             if let Some(recorder) = recorder {
                 recorder.flush()?;
@@ -577,7 +578,7 @@ impl Chain {
         self.saved_checked = saving.checked;
         // The layer holds every row the save wrote; freeing them would hold
         // the chain for tens of milliseconds.
-        thread::spawn(move || drop(saving.layer));
+        priority::spawn("drop-layer", move || drop(saving.layer));
         Ok(())
     }
 
@@ -737,6 +738,7 @@ fn sealer() -> std::result::Result<ThreadPool, String> {
     ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|i| format!("seal-{i}"))
+        .start_handler(|_| priority::bulk())
         .build()
         .map_err(|e| format!("sealing threads: {e}"))
 }
@@ -960,11 +962,13 @@ async fn main() -> ExitCode {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
+    let mut exec = rayon::ThreadPoolBuilder::new()
+        .thread_name(|i| format!("exec-{i}"))
+        .start_handler(|_| priority::bulk());
     if env::var_os("RAYON_NUM_THREADS").is_none() {
-        let _ = rayon::ThreadPoolBuilder::new()
-            .num_threads(cores().min(EXEC_THREADS))
-            .build_global();
+        exec = exec.num_threads(cores().min(EXEC_THREADS));
     }
+    let _ = exec.build_global();
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

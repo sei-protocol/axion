@@ -4,7 +4,6 @@ all-features = true
 [advisories]
 ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained but sound; alloy-primitives and syn-solidity still depend on it" },
-    { id = "RUSTSEC-2026-0386", reason = "seth does not construct tokio::io::unix::AsyncFd" },
     { id = "RUSTSEC-2026-0387", reason = "the fix is only in crypto-bigint 0.7, which k256 0.13 cannot use" },
 ]
 

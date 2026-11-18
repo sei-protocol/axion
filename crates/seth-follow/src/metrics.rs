@@ -302,7 +302,7 @@ pub(crate) fn validator_rows(node: &Node) -> String {
     let s = node.stats();
     let n = |c: &AtomicU64| c.load(Relaxed) as f64;
     let (waiting, admitted) = node.mempool_counts();
-    let rows: [(&str, &str, &str, f64); 11] = [
+    let rows: [(&str, &str, &str, f64); 15] = [
         ("road", "gauge", "The last road finalised.", n(&s.road)),
         (
             "mempool_txs",
@@ -352,6 +352,30 @@ pub(crate) fn validator_rows(node: &Node) -> String {
             "counter",
             "Blocks of this member's lane that a CommitQC finalised.",
             n(&s.lane_blocks_final),
+        ),
+        (
+            "block_fetches_total",
+            "counter",
+            "Lane blocks asked of peers.",
+            n(&s.fetches),
+        ),
+        (
+            "block_fetch_seconds_total",
+            "counter",
+            "Time waiting for peers to answer for lane blocks.",
+            n(&s.fetch_nanos) / 1e9,
+        ),
+        (
+            "block_fetch_misses_total",
+            "counter",
+            "Asked lane blocks a peer did not have, or sent unlike their headers.",
+            n(&s.fetch_misses),
+        ),
+        (
+            "block_fetch_failures_total",
+            "counter",
+            "Asked lane blocks that timed out or failed on the connection.",
+            n(&s.fetch_failures),
         ),
         (
             "lane_final_seconds_total",

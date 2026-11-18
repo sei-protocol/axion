@@ -1290,10 +1290,19 @@ impl Node {
             if held.get(offset).copied().unwrap_or(false) {
                 continue;
             }
+            let started = Instant::now();
             let got = tokio::time::timeout(ASK_PEER, giga::get_block(mux, index, offset as u64));
-            if let Some(b) = got.await.map_err(other)?? {
-                if verify_block(&b, &want).is_ok() {
+            let got = got.await.map_err(other).and_then(|got| got);
+            Stats::bump(&self.stats.fetches);
+            Stats::add(&self.stats.fetch_nanos, started.elapsed());
+            match got {
+                Ok(Some(b)) if verify_block(&b, &want).is_ok() => {
                     self.keep_block(index, full.headers.len(), offset, b);
+                }
+                Ok(_) => Stats::bump(&self.stats.fetch_misses),
+                Err(e) => {
+                    Stats::bump(&self.stats.fetch_failures);
+                    return Err(e);
                 }
             }
         }
@@ -2422,6 +2431,10 @@ mod tests {
         let m = member.clone();
         let _fill = tokio::spawn(async move { drop(m.fill_from(&mux).await) });
         until_served(&member, index, &want).await;
+        let fetches = member.stats.fetches.load(Relaxed);
+        assert!(fetches >= want.len() as u64, "{fetches}");
+        assert!(member.stats.fetch_nanos.load(Relaxed) > 0);
+        assert_eq!(member.stats.fetch_failures.load(Relaxed), 0);
     }
 
     /// A member that gives up a road with a missing lane block does not

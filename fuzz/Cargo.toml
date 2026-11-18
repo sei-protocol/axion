@@ -12,7 +12,7 @@ libfuzzer-sys = "=0.4.10"
 prost = "=0.13.5"
 seth-evm-tx = { path = "../crates/seth-evm-tx" }
 seth-p2p = { path = "../crates/seth-p2p" }
-tokio = { version = "=1.52.1", features = ["io-util", "rt"] }
+tokio = { version = "=1.53.3", features = ["io-util", "rt"] }
 
 [[bin]]
 name = "evm_tx_decode"

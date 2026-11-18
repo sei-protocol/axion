@@ -78,7 +78,7 @@ pub async fn start(
     let genesis =
         genesis_time(&opts.genesis).map_err(|e| format!("{}: {e}", opts.genesis.display()))?;
     if opts.gas.max_gas_wanted == 0 {
-        eprintln!("genesis max_gas_wanted is 0, so this member's lane takes no transactions");
+        tracing::warn!("genesis max_gas_wanted is 0, so this member's lane takes no transactions");
     }
     let node = Node::open(Config {
         seed: key,
@@ -202,7 +202,7 @@ impl Me {
                     }
                 };
                 if let Err(e) = served.await {
-                    eprintln!("validator connection from {from}: {e}");
+                    tracing::warn!(%from, error = %e, "validator connection");
                 }
             });
         }
@@ -223,7 +223,7 @@ impl Me {
                 r
             };
             if let Err(e) = dialled.await {
-                eprintln!("validator {}: {e}", peer.address);
+                tracing::warn!(peer = %peer.address, error = %e, "validator connection");
             }
             tokio::time::sleep(RECONNECT).await;
         }

@@ -3926,6 +3926,8 @@ dependencies = [
  "seth-wal",
  "tar",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "zstd",
 ]
 

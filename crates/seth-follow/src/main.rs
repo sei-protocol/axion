@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{Error, ErrorKind, Read, Result, Write};
+use std::io::{Error, ErrorKind, IsTerminal, Read, Result, Write};
 use std::net::SocketAddr;
 use std::num::NonZero;
 use std::os::unix::fs::OpenOptionsExt;
@@ -43,6 +43,9 @@ use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
+use tracing::{error, info, warn, Level};
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::prelude::*;
 
 mod admission;
 mod changelog;
@@ -265,10 +268,8 @@ impl Chain {
     /// Resumes the chain from the state `store` saved, if any.
     fn resume(&mut self, store: &dyn Store) -> storage::Result<()> {
         if let Some((next, checked, tip, computed, state)) = store.load()? {
-            println!(
-                "resuming at road {next}, checked up to road {checked}, app hash {}",
-                hex::encode(tip.app_hash)
-            );
+            let app_hash = hex::encode(tip.app_hash);
+            info!(road = next, checked, %app_hash, "resuming");
             (self.next, self.checked, self.tip) = (next, checked, tip);
             (self.computed, self.state, self.saved) = (computed, state, next - 1);
             self.published.reset(&self.state, next);
@@ -910,7 +911,7 @@ impl Chain {
 }
 
 fn fail_read<T>(e: impl std::fmt::Display) -> Option<T> {
-    eprintln!("reading the road history: {e}");
+    error!(error = %e, "reading the road history");
     None
 }
 
@@ -924,8 +925,30 @@ fn cores() -> usize {
     thread::available_parallelism().map_or(1, NonZero::get)
 }
 
+/// Logs to stdout at the levels `RUST_LOG` names, by default Seth's own at
+/// info and other crates' at warn.
+fn init_logs() -> std::result::Result<(), String> {
+    let filter = match env::var("RUST_LOG") {
+        Ok(spec) if !spec.is_empty() => spec
+            .parse::<Targets>()
+            .map_err(|e| format!("RUST_LOG={spec}: {e}"))?,
+        _ => Targets::new()
+            .with_default(Level::WARN)
+            .with_target("seth", Level::INFO),
+    };
+    let logs = tracing_subscriber::fmt::layer().with_ansi(std::io::stdout().is_terminal());
+    tracing_subscriber::registry()
+        .with(logs.with_filter(filter))
+        .init();
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    if let Err(e) = init_logs() {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
     if env::var_os("RAYON_NUM_THREADS").is_none() {
         let _ = rayon::ThreadPoolBuilder::new()
             .num_threads(cores().min(EXEC_THREADS))
@@ -1222,7 +1245,7 @@ async fn run() -> std::result::Result<(), String> {
             let (addr, server) = seth_rpc::serve(rpc.clone(), addr)
                 .await
                 .map_err(|e| format!("rpc on {addr}: {e}"))?;
-            println!("rpc on http://{addr} and ws://{addr}");
+            info!(%addr, "serving rpc over http and ws");
             Some(server)
         }
         None => None,
@@ -1237,7 +1260,7 @@ async fn run() -> std::result::Result<(), String> {
                 }
                 Halt::Peer(e) => {
                     METRICS.peer_switches.fetch_add(1, Relaxed);
-                    eprintln!("{}: {e}; trying the next validator", peer.address)
+                    warn!(peer = %peer.address, error = %e, "trying the next validator")
                 }
             }
             tokio::time::sleep(RECONNECT).await;
@@ -1255,7 +1278,7 @@ async fn run() -> std::result::Result<(), String> {
     let stopped = tokio::select! {
         halted = following => {
             if let Err(saving) = rpc.chain_mut().finish_save(true) {
-                eprintln!("saving: {saving:?}");
+                error!(error = ?saving, "saving");
             }
             return halted;
         }
@@ -1263,7 +1286,7 @@ async fn run() -> std::result::Result<(), String> {
         _ = terminate.recv() => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
     };
-    println!("stopping at road {}", rpc.chain().next);
+    info!(road = rpc.chain().next, "stopping");
     let saved = rpc.chain_mut().finish_save(true);
     let recorder = rpc.chain().recorder.clone();
     let recorded = recorder.map_or(Ok(()), |r| r.flush());
@@ -1550,10 +1573,11 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 }
                 if logged.elapsed() >= LOG_INTERVAL {
                     let rate = (chain.next - logged_road) as f64 / logged.elapsed().as_secs_f64();
-                    println!(
-                        "road {}: app hash matches the committee up to road {} ({rate:.0} roads/s)",
-                        chain.next - 1,
-                        chain.checked
+                    info!(
+                        road = chain.next - 1,
+                        checked = chain.checked,
+                        roads_per_sec = rate.round(),
+                        "app hash matches the committee"
                     );
                     (logged, logged_road) = (Instant::now(), chain.next);
                 }

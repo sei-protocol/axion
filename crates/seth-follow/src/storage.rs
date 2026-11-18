@@ -10,12 +10,23 @@ use seth_executor::{FlatState, Row, Rows};
 use seth_giga::apphash::Hash;
 use seth_giga::block::Tip;
 use seth_lthash::LtHash;
+use seth_state_layout::flat::Database;
 
 use crate::history::Road;
 use crate::store::{self, RedbStore};
 use crate::{changelog, Computed};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Whether a FlatKV value has a valid length for its database, including its header.
+pub(crate) fn valid_row_length(database: Database, len: usize) -> bool {
+    match database {
+        Database::Account => matches!(len, 49 | 81),
+        Database::Code => len > 9,
+        Database::Storage => len == 41,
+        Database::Misc => len >= 9,
+    }
+}
 
 /// A saved follower: the next road, the last checked road, the tip, the
 /// unchecked roads' hashes and the state.

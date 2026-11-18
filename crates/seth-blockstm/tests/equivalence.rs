@@ -301,13 +301,17 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
         parent_hash: context.parent_hash.into(),
     };
     // Built from entries, so the state indexes its code as a node's does.
-    let state = FlatState::over(Arc::new(state.entries()), state.lattice().clone());
+    let state = FlatState::over(Arc::new(state.entries()), state.lattice().clone()).unwrap();
     let sequential = Sequential.execute(&env, &txs, &state, &NoNatives);
     let parallel = engine().execute(&env, &txs, &state, &NoNatives);
     let (sequential, parallel) = match (sequential, parallel) {
         (Ok(sequential), Ok(parallel)) => (sequential, parallel),
         (sequential, parallel) => {
-            assert_eq!(parallel.err(), sequential.err(), "{case}");
+            assert_eq!(
+                parallel.err().map(|e| e.to_string()),
+                sequential.err().map(|e| e.to_string()),
+                "{case}"
+            );
             return None;
         }
     };
@@ -319,7 +323,10 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
     for address in parallel.changes.keys().chain(sequential.changes.keys()) {
         let changes = [&parallel, &sequential].map(|output| output.changes.get(address));
         let [info, expected] = changes.map(|change| {
-            change.map_or_else(|| state.account(*address), |change| change.info.clone())
+            change.map_or_else(
+                || state.account(*address).unwrap(),
+                |change| change.info.clone(),
+            )
         });
         assert_eq!(info, expected, "{case}: {address}");
         assert_eq!(code(&info), code(&expected), "{case}: {address}");
@@ -331,7 +338,7 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
         {
             Some(value) => *value,
             None if reset(change) => U256::ZERO,
-            None => PreState::storage(&state, *address, slot),
+            None => PreState::storage(&state, *address, slot).unwrap(),
         };
         for key in changes
             .iter()
@@ -354,10 +361,12 @@ fn block_stm_matches_sequential_execution() {
         let Case { state, block } = case(seed);
         engines_agree(&state, &block, &format!("seed {seed}"));
         let mut sequential_state = state.clone();
-        let sequential = execute_block(&mut sequential_state, &block, &chain);
-        let mut based = FlatState::over(Arc::new(state.entries()), state.lattice().clone());
+        let sequential =
+            execute_block(&mut sequential_state, &block, &chain).map_err(|e| format!("{e:?}"));
+        let mut based =
+            FlatState::over(Arc::new(state.entries()), state.lattice().clone()).unwrap();
         assert_eq!(
-            execute_block_with(&engine, &mut based, &block, &chain),
+            execute_block_with(&engine, &mut based, &block, &chain).map_err(|e| format!("{e:?}")),
             sequential,
             "seed {seed}"
         );
@@ -365,11 +374,12 @@ fn block_stm_matches_sequential_execution() {
         let sequential_rows = sequential_state.entries();
         for key in state.entries().keys().chain(sequential_rows.keys()) {
             let row = sequential_rows.get(key);
-            assert_eq!(based.row(key).as_deref(), row, "seed {seed}");
+            assert_eq!(based.row(key).unwrap().as_deref(), row, "seed {seed}");
         }
         for _ in 0..3 {
             let mut parallel_state = state.clone();
-            let parallel = execute_block_with(&engine, &mut parallel_state, &block, &chain);
+            let parallel = execute_block_with(&engine, &mut parallel_state, &block, &chain)
+                .map_err(|e| format!("{e:?}"));
             assert_eq!(parallel, sequential, "seed {seed}");
             assert_eq!(
                 parallel_state.entries(),
@@ -470,13 +480,14 @@ fn block_stm_runs_code_set_earlier_in_the_block() {
     let mut sequential_state = state.clone();
     let sequential = execute_block(&mut sequential_state, &block, &chain()).expect("sequential");
     assert!(sequential.receipts.iter().all(|r| r.status));
-    let slot0 = |addr: &[u8; 20]| U256::from_be_bytes(sequential_state.storage(addr, &[0; 32]));
+    let slot0 =
+        |addr: &[u8; 20]| U256::from_be_bytes(sequential_state.storage(addr, &[0; 32]).unwrap());
     assert_eq!(slot0(&created.into()), U256::from(2));
     assert_eq!(slot0(&senders[3]), U256::from(1));
     for _ in 0..20 {
         let mut parallel_state = state.clone();
         let parallel = execute_block_with(&engine(), &mut parallel_state, &block, &chain());
-        assert_eq!(parallel.as_ref(), Ok(&sequential));
+        assert_eq!(parallel.expect("parallel"), sequential);
         assert_eq!(parallel_state.entries(), sequential_state.entries());
     }
 }

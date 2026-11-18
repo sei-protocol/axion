@@ -30,7 +30,7 @@ pub enum OrderError {
 /// `next_nonce` gives the parent-state next executable nonce of a sender.
 pub fn order(
     txs: &[TxMeta],
-    next_nonce: impl Fn(&Address) -> Option<u64>,
+    mut next_nonce: impl FnMut(&Address) -> Option<u64>,
 ) -> Result<Vec<usize>, OrderError> {
     let mut by_hash = BTreeMap::new();
     for (index, tx) in txs.iter().enumerate() {

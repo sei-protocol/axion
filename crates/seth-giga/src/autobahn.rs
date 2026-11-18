@@ -5,7 +5,7 @@ use std::{error::Error, fmt};
 
 use alloy_primitives::{hex, Address, U256};
 use serde_json::Value;
-use seth_engine::{Env, NativeCall, NativeOutcome, NativeState, Natives};
+use seth_engine::{Env, HookError, NativeCall, NativeOutcome, NativeState, Natives};
 
 /// The reason an `autobahn.json` did not yield a valid EVM chain ID.
 #[derive(Debug)]
@@ -242,14 +242,14 @@ impl Natives for Credited<'_> {
         self.natives.run(call, state)
     }
 
-    fn begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), String> {
+    fn begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
         for (address, balance) in &self.alloc.balances {
             state.add_balance(*address, *balance);
         }
         self.natives.begin_block(env, state)
     }
 
-    fn end_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), String> {
+    fn end_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
         self.natives.end_block(env, state)
     }
 }

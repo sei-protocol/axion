@@ -816,6 +816,15 @@ impl Node {
         self.lock_mempool().executed(road, nonce);
     }
 
+    /// Records an executed road using fallible reads from its state.
+    pub fn try_executed<E>(
+        &self,
+        road: u64,
+        nonce: impl Fn(&[u8; 20]) -> std::result::Result<u64, E>,
+    ) -> std::result::Result<(), E> {
+        self.lock_mempool().try_executed(road, nonce)
+    }
+
     /// Signs and sends this member's app vote for the executed, durable `road`.
     pub fn app_vote(&self, road: u64, app_hash: Hash) {
         let Some(epoch) = self.epochs.epoch(road) else {

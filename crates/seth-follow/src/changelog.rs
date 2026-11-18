@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread;
 
-use seth_executor::{FlatState, Row, Rows};
+use seth_executor::{FlatState, Row, Rows, StateReadError};
 use seth_giga::apphash::Hash;
 use seth_giga::block::Tip;
 use seth_lthash::LtHash;
@@ -217,7 +217,7 @@ impl State for ChangelogState {
             return Err(format!("unchecked road {road} out of range").into());
         }
         let rows: Arc<dyn Rows> = self.rows.clone();
-        let state = FlatState::over(rows, lattice);
+        let state = FlatState::over(rows, lattice)?;
         Ok(Some((next, checked, tip, computed, state)))
     }
 
@@ -289,14 +289,14 @@ impl State for ChangelogState {
 }
 
 impl Rows for Shards {
-    fn get(&self, key: &[u8]) -> Option<Row> {
+    fn get(&self, key: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
         let rows = self.0[shard(key)]
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        rows.get(key).cloned()
+        Ok(rows.get(key).cloned())
     }
 
-    fn prefixed(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Row)> {
+    fn prefixed(&self, prefix: &[u8]) -> std::result::Result<Vec<(Vec<u8>, Row)>, StateReadError> {
         let mut found = Vec::new();
         for rows in &self.0 {
             let rows = rows.read().unwrap_or_else(PoisonError::into_inner);
@@ -308,7 +308,7 @@ impl Rows for Shards {
             );
         }
         found.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        found
+        Ok(found)
     }
 }
 
@@ -718,10 +718,10 @@ mod tests {
         let (next, checked, tip, computed, _) = state.load().unwrap().unwrap();
         assert_eq!((next, checked, tip.block_hash), (8, 6, [10; 32]));
         assert_eq!(computed.keys().collect::<Vec<_>>(), [&7]);
-        assert_eq!(state.rows.get(&keys[0]), None);
-        assert_eq!(state.rows.get(&keys[20]), Some(row(2)));
-        assert_eq!(state.rows.get(&keys[30]), Some(row(1)));
-        let prefixed = state.rows.prefixed(b"evm/\x03");
+        assert_eq!(state.rows.get(&keys[0]).unwrap(), None);
+        assert_eq!(state.rows.get(&keys[20]).unwrap(), Some(row(2)));
+        assert_eq!(state.rows.get(&keys[30]).unwrap(), Some(row(1)));
+        let prefixed = state.rows.prefixed(b"evm/\x03").unwrap();
         assert_eq!(prefixed.len(), 30);
         assert!(prefixed.windows(2).all(|w| w[0].0 < w[1].0));
         fs::remove_dir_all(&dir).unwrap();
@@ -747,12 +747,14 @@ mod tests {
         file.write_all(&frame(2, b"torn")[..10]).unwrap();
         let state = ChangelogState::open(&dir).unwrap();
         assert_eq!(state.load().unwrap().unwrap().0, 7);
-        assert_eq!(state.rows.get(&keys[0]), Some(row(1)));
-        assert!(keys[1..].iter().all(|k| state.rows.get(k).is_none()));
+        assert_eq!(state.rows.get(&keys[0]).unwrap(), Some(row(1)));
+        assert!(keys[1..]
+            .iter()
+            .all(|k| state.rows.get(k).unwrap().is_none()));
         save(&state, 8, &[(keys[1].clone(), Some(row(3)))]);
         drop(state);
         let state = ChangelogState::open(&dir).unwrap();
-        assert_eq!(state.rows.get(&keys[1]), Some(row(3)));
+        assert_eq!(state.rows.get(&keys[1]).unwrap(), Some(row(3)));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -788,7 +790,7 @@ mod tests {
         let mut file = OpenOptions::new().append(true).open(&log).unwrap();
         file.write_all(&[0; 4096]).unwrap();
         let state = ChangelogState::open(&dir).unwrap();
-        assert_eq!(state.rows.get(&keys[0]), Some(row(1)));
+        assert_eq!(state.rows.get(&keys[0]).unwrap(), Some(row(1)));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -818,9 +820,9 @@ mod tests {
             );
         }
         let state = ChangelogState::open(&dir).unwrap();
-        assert_eq!(state.rows.get(&keys[0]), None);
-        assert_eq!(state.rows.get(&keys[1]), Some(row(2)));
-        assert_eq!(state.rows.get(&keys[2]), Some(row(1)));
+        assert_eq!(state.rows.get(&keys[0]).unwrap(), None);
+        assert_eq!(state.rows.get(&keys[1]).unwrap(), Some(row(2)));
+        assert_eq!(state.rows.get(&keys[2]).unwrap(), Some(row(1)));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -854,7 +856,7 @@ mod tests {
         state.check_committee(b"committee", false).unwrap();
         assert!(state.check_committee(b"other", false).is_err());
         assert_eq!(state.load().unwrap().unwrap().0, 6);
-        assert_eq!(state.rows.get(&keys[3]), Some(row(1)));
+        assert_eq!(state.rows.get(&keys[3]).unwrap(), Some(row(1)));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

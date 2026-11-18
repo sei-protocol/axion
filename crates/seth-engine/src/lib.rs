@@ -7,8 +7,7 @@
 //! are interchangeable as long as they reproduce [`Sequential`].
 
 use std::collections::BTreeMap;
-use std::convert::Infallible;
-use std::fmt;
+use std::{error::Error, fmt, io};
 
 use alloy_primitives::{Address, Bytes, TxKind, B256, U256};
 use revm::{
@@ -34,7 +33,9 @@ mod natives;
 mod provider;
 
 pub use hooks::{begin_block, end_block, merge, Overlay};
-pub use natives::{NativeCall, NativeOutcome, NativeState, Natives, NoNatives, MAX_INPUT};
+pub use natives::{
+    HookError, NativeCall, NativeOutcome, NativeState, Natives, NoNatives, MAX_INPUT,
+};
 pub use provider::{JournalState, Provider};
 
 pub use revm::context::result::InvalidTransaction;
@@ -94,17 +95,46 @@ impl Env {
     }
 }
 
-/// The state before the block. Absent accounts are `None`.
+/// A failed read from the backing state.
+#[derive(Debug)]
+pub struct StateReadError(io::Error);
+
+impl StateReadError {
+    /// Preserves the backend error as the source of the read failure.
+    #[cold]
+    pub fn new(error: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
+        Self(io::Error::other(error))
+    }
+}
+
+impl fmt::Display for StateReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Error for StateReadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.0.get_ref().map(|source| source as _)
+    }
+}
+
+impl revm::database_interface::DBErrorMarker for StateReadError {}
+
+/// Reads the state before the block. An absent account is `Ok(None)`.
 pub trait PreState: Sync {
-    fn account(&self, address: Address) -> Option<AccountInfo>;
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError>;
     /// [`account`](Self::account), except that `code` may be `None` where
     /// [`code_by_hash`](Self::code_by_hash) of its `code_hash` returns it.
     /// That skips a clone of the shared code when only the rest is needed.
-    fn account_without_code(&self, address: Address) -> Option<AccountInfo> {
+    fn account_without_code(
+        &self,
+        address: Address,
+    ) -> Result<Option<AccountInfo>, StateReadError> {
         self.account(address)
     }
-    fn storage(&self, address: Address, slot: U256) -> U256;
-    fn code_by_hash(&self, hash: B256) -> Bytecode;
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError>;
+    fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError>;
 }
 
 /// What happened to one transaction.
@@ -133,16 +163,48 @@ pub struct EngineOutput {
     pub changes: BTreeMap<Address, AccountChange>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EngineError(pub String);
+#[derive(Debug)]
+pub enum EngineError {
+    /// The backing state could not be read.
+    State(StateReadError),
+    /// Transaction execution failed.
+    Execution(Box<dyn Error + Send + Sync>),
+    /// A begin-block or end-block hook could not complete.
+    Hook(HookError),
+    /// The engine could not assemble a consistent block result.
+    Invariant(&'static str),
+}
 
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::State(error) => error.fmt(f),
+            Self::Execution(error) => fmt::Display::fmt(error, f),
+            Self::Hook(error) => error.fmt(f),
+            Self::Invariant(message) => f.write_str(message),
+        }
     }
 }
 
-impl std::error::Error for EngineError {}
+impl Error for EngineError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::State(error) => Some(error),
+            Self::Execution(error) => Some(error.as_ref()),
+            Self::Hook(error) => Some(error.as_ref()),
+            Self::Invariant(_) => None,
+        }
+    }
+}
+
+impl From<EVMError<StateReadError>> for EngineError {
+    fn from(error: EVMError<StateReadError>) -> Self {
+        match error {
+            EVMError::Database(error) => Self::State(error),
+            error => Self::Execution(Box::new(error)),
+        }
+    }
+}
 
 /// Executes the transactions of one block in order. Every engine MUST return
 /// the outcomes and the state after the block that [`Sequential`] returns;
@@ -223,7 +285,7 @@ pub fn call(
     evm(env, CacheDB::new(StateDb { state, env }), natives)
         .transact(tx)
         .map(|outcome| outcome.result)
-        .map_err(|error| EngineError(format!("{error:?}")))
+        .map_err(EngineError::from)
 }
 
 /// The mainnet EVM of a context, with `natives` beside Ethereum's precompiles.
@@ -275,7 +337,7 @@ impl Engine for Sequential {
                     outcomes.push(Outcome::Rejected);
                     continue;
                 }
-                Err(other) => return Err(EngineError(format!("{other:?}"))),
+                Err(other) => return Err(other.into()),
             };
             let gas_used = outcome.result.tx_gas_used();
             remaining = remaining.saturating_sub(gas_used);
@@ -286,7 +348,7 @@ impl Engine for Sequential {
                 let db = evm.ctx.journaled_state.db_mut();
                 let mut info = db
                     .basic(env.coinbase)
-                    .map_err(|error| EngineError(format!("{error:?}")))?
+                    .map_err(EngineError::State)?
                     .unwrap_or_default();
                 info.balance += base_fee_reward;
                 db.insert_account_info(env.coinbase, info);
@@ -329,14 +391,14 @@ struct StateDb<'a> {
 }
 
 impl DatabaseRef for StateDb<'_> {
-    type Error = Infallible;
+    type Error = StateReadError;
 
     fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        Ok(self.state.account(address))
+        self.state.account(address)
     }
 
     fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, Self::Error> {
-        Ok(self.state.code_by_hash(code_hash))
+        self.state.code_by_hash(code_hash)
     }
 
     fn storage_ref(
@@ -344,7 +406,7 @@ impl DatabaseRef for StateDb<'_> {
         address: Address,
         index: StorageKey,
     ) -> Result<StorageValue, Self::Error> {
-        Ok(self.state.storage(address, index))
+        self.state.storage(address, index)
     }
 
     fn block_hash_ref(&self, number: u64) -> Result<B256, Self::Error> {

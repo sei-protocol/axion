@@ -2,14 +2,21 @@
 //! like any contract's and returns what the sequential engine returns.
 
 use std::num::NonZeroUsize;
+use std::{error::Error, io, sync::Arc};
 
 use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{keccak256, Address, Bytes, Log, LogData, Signature, TxKind, U256};
 use k256::ecdsa::SigningKey;
 use seth_blockstm::BlockStm;
-use seth_engine::{Engine, Env, NativeCall, NativeOutcome, NativeState, Natives, Sequential};
-use seth_executor::{execute_block_over, BlockOutput, ChainSpec, FlatState, SpecId};
+use seth_engine::{
+    Engine, EngineError, Env, HookError, NativeCall, NativeOutcome, NativeState, Natives,
+    NoNatives, Sequential,
+};
+use seth_executor::{
+    execute_block_over, BlockError, BlockOutput, ChainSpec, FlatState, Row, Rows, SpecId,
+    StateReadError,
+};
 use seth_state_layout::{balance_key, flat, storage_key};
 use seth_types::{BlockContext, OrderedBlock};
 
@@ -47,13 +54,13 @@ impl Natives for Counter {
         NativeOutcome::Return(Bytes::from(count.to_be_bytes_vec()))
     }
 
-    fn begin_block(&self, _: &Env, state: &mut dyn NativeState) -> Result<(), String> {
+    fn begin_block(&self, _: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
         let count = state.storage(COUNTER, U256::ZERO);
         state.set_storage(COUNTER, U256::ZERO, count + U256::from(100));
         Ok(())
     }
 
-    fn end_block(&self, _: &Env, state: &mut dyn NativeState) -> Result<(), String> {
+    fn end_block(&self, _: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
         let count = state.storage(COUNTER, U256::ZERO);
         state.set_storage(COUNTER, U256::from(1), count);
         Ok(())
@@ -143,6 +150,51 @@ fn run(engine: &dyn Engine) -> (BlockOutput, FlatState) {
     (output, state)
 }
 
+struct Unreadable;
+
+impl Rows for Unreadable {
+    fn get(&self, _: &[u8]) -> Result<Option<Row>, StateReadError> {
+        Err(StateReadError::new(io::Error::other("reading test state")))
+    }
+
+    fn prefixed(&self, _: &[u8]) -> Result<Vec<(Vec<u8>, Row)>, StateReadError> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn a_failed_state_read_cannot_apply_a_block() {
+    let (_, block) = case();
+    let chain = ChainSpec {
+        chain_id: CHAIN_ID,
+        spec: SpecId::PRAGUE,
+        min_gas_price: 0,
+    };
+    let stm = BlockStm {
+        workers: NonZeroUsize::new(4).unwrap(),
+        min_txs: 0,
+        min_gas: 0,
+    };
+    let mut state = FlatState::over(Arc::new(Unreadable), Default::default()).unwrap();
+    let checksum = state.checksum();
+    for (engine, natives) in [
+        (&Sequential as &dyn Engine, &NoNatives as &dyn Natives),
+        (&stm, &NoNatives),
+        (&Sequential, &Counter),
+    ] {
+        let error = execute_block_over(engine, natives, &mut state, &|_| None, &block, &chain)
+            .expect_err("block must fail");
+        let BlockError::Engine(EngineError::State(error)) = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert!(error
+            .source()
+            .is_some_and(|source| source.is::<io::Error>()));
+        assert_eq!(state.checksum(), checksum);
+        assert_eq!(state.changes().count(), 0);
+    }
+}
+
 #[test]
 fn native_contracts_run_alike_on_both_engines() {
     let (sequential, sequential_state) = run(&Sequential);
@@ -158,7 +210,9 @@ fn native_contracts_run_alike_on_both_engines() {
     assert_eq!(sequential.receipts[11].gas_used, 21_000 + REQUIRED + 2_100);
     let slot = |slot: u8| {
         let key = storage_key(&COUNTER.0 .0, &U256::from(slot).to_be_bytes());
-        let row = sequential_state.row(&flat::physical_key("evm", &key).1);
+        let row = sequential_state
+            .row(&flat::physical_key("evm", &key).1)
+            .unwrap();
         row.map(|row| U256::from_be_slice(&row.1[row.1.len() - 32..]))
     };
     assert_eq!(slot(0), Some(U256::from(116)));
@@ -205,7 +259,7 @@ impl Natives for Undo {
         NativeOutcome::Return(Bytes::new())
     }
 
-    fn begin_block(&self, _: &Env, state: &mut dyn NativeState) -> Result<(), String> {
+    fn begin_block(&self, _: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
         state.set_storage(COUNTER, U256::ZERO, U256::from(5));
         Ok(())
     }
@@ -263,6 +317,7 @@ fn block_hooks_run_without_native_addresses() {
     let key = storage_key(&COUNTER.0 .0, &U256::ZERO.to_be_bytes::<32>());
     let row = state
         .row(&flat::physical_key("evm", &key).1)
+        .unwrap()
         .expect("slot 0");
     assert_eq!(
         U256::from_be_slice(&row.1[row.1.len() - 32..]),

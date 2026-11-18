@@ -125,12 +125,20 @@ impl<CTX: ContextTr> PrecompileProvider<CTX> for Provider<'_> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Failure {
+pub(crate) enum Failure {
     /// The database failed; the context holds its error.
     Database,
     OutOfGas,
     Other,
 }
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "block hook failed: {self:?}")
+    }
+}
+
+impl std::error::Error for Failure {}
 
 /// [`NativeState`] over a revm journal. A read-only state, as in a static
 /// call, refuses writes. With `gas`, access is paid
@@ -166,8 +174,8 @@ impl<'c, CTX: ContextTr> JournalState<'c, CTX> {
     }
 
     /// Whether the access failed, which [`finish`] reports.
-    pub fn failure(&self) -> Option<String> {
-        self.failure.map(|failure| format!("{failure:?}"))
+    pub(crate) fn failure(&self) -> Option<Failure> {
+        self.failure
     }
 
     fn fail(&mut self, failure: Failure) {
@@ -195,6 +203,9 @@ impl<'c, CTX: ContextTr> JournalState<'c, CTX> {
         address: Address,
         f: impl FnOnce(&mut <CTX::Journal as JournalTr>::JournaledAccount<'_>) -> R,
     ) -> Option<R> {
+        if self.failure.is_some() {
+            return None;
+        }
         let result = match self
             .context
             .journal_mut()

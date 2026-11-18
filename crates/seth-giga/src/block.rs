@@ -291,7 +291,7 @@ fn plan_on(
     }
     let pending = staged
         .and_then(|staged| state.stage_onto(staged, block.height, &[(CURSOR_STORE, &misc)]))
-        .map_err(|e| ExecuteError::Apply(BlockError::Internal(e)))?;
+        .map_err(ExecuteError::Apply)?;
     Ok(Plan {
         height: block.height,
         hash: block.hash,

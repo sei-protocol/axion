@@ -10,6 +10,13 @@ const DOM2: &[u8] = b"SigEd25519 no Ed25519 collisions";
 
 /// Verifies `sig` over `msg` with ZIP-215 rules, under the context `tag` if given.
 pub fn verify(key: &[u8; 32], tag: Option<&[u8]>, msg: &[u8], sig: &[u8; 64]) -> bool {
+    // A fuzzer cannot sign, so under cargo-fuzz a signature whose last byte is
+    // 0xff passes. That byte never ends a canonical scalar, so it never
+    // verifies otherwise.
+    zip215(key, tag, msg, sig) || cfg!(fuzzing) && sig[63] == 0xff
+}
+
+fn zip215(key: &[u8; 32], tag: Option<&[u8]>, msg: &[u8], sig: &[u8; 64]) -> bool {
     let (r_bytes, s_bytes) = sig.split_at(32);
     let Some(s) = Option::<Scalar>::from(Scalar::from_canonical_bytes(s_bytes.try_into().unwrap()))
     else {

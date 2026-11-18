@@ -94,7 +94,9 @@ jobs:
           targets=$(cargo fuzz list)
           test -n "$targets"
           for target in $targets; do
-            cargo fuzz run "$target" -- -max_total_time=30
+            dict=()
+            if [ -f "$target.dict" ]; then dict=(-dict="$target.dict"); fi
+            cargo fuzz run "$target" -- -max_total_time=30 "${dict[@]}"
           done
 
       - name: Upload crash inputs

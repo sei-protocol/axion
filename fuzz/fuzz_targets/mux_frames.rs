@@ -25,6 +25,7 @@ fuzz_target!(|frames: &[u8]| {
             }
         };
         tokio::select! {
+            biased;
             _ = mux.run(ours.reader, ours.writer) => {}
             _ = send => {}
         }

@@ -628,13 +628,15 @@ fn sources(spans: &[Span], (from, to): (u64, u64)) -> Vec<Span> {
 /// Copies up to `budget` keys into each merge in progress, tiers no longer
 /// kept included, and drops the tables a finished merge holds; then starts a
 /// merge for each idle tier whose roads are all recorded, and tells whether
-/// any merge is in progress.
+/// any merge is in progress or may be due: a tier whose merge finished here
+/// starts its next one in the next call.
 fn merge(txn: &redb::WriteTransaction, tiers: &[u64], budget: u64) -> Result<bool> {
     let jobs = txn
         .open_table(TX_MERGES)?
         .iter()?
         .map(|job| job.map(|(tier, job)| (tier.value(), job.value())))
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut finished = false;
     for &(tier, job) in &jobs {
         let spans = sources(&spans(txn)?, job);
         if copy_keys(txn, &built(job).name(), &spans, budget)? {
@@ -642,6 +644,7 @@ fn merge(txn: &redb::WriteTransaction, tiers: &[u64], budget: u64) -> Result<boo
                 txn.delete_table(index_table(&span.name()))?;
             }
             txn.open_table(TX_MERGES)?.remove(tier)?;
+            finished = true;
         }
     }
     for &tier in tiers {
@@ -656,7 +659,7 @@ fn merge(txn: &redb::WriteTransaction, tiers: &[u64], budget: u64) -> Result<boo
             txn.open_table(index_table(&built(job).name()))?;
         }
     }
-    Ok(!txn.open_table(TX_MERGES)?.is_empty()?)
+    Ok(finished || !txn.open_table(TX_MERGES)?.is_empty()?)
 }
 
 /// The next roads for a `tier` merge, from the first table it merges: roads

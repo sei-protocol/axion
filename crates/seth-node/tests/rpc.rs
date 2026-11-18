@@ -124,6 +124,11 @@ async fn raw_transaction_errors_match_seid() {
             "invalid argument 0: json: cannot unmarshal non-string into Go value of type common.Hash",
         ),
         (
+            rpc_params![""],
+            -32602,
+            "invalid argument 0: hex string has length 0, want 64 for common.Hash",
+        ),
+        (
             rpc_params!["0x00"],
             -32602,
             "invalid argument 0: hex string has length 2, want 64 for common.Hash",

@@ -951,7 +951,9 @@ fn history_roads(value: &str) -> Option<u64> {
 /// Follows the network until it halts or the process is told to stop.
 async fn run() -> std::result::Result<(), String> {
     let mut args = env::args().skip(1);
-    let config = args.next().ok_or(USAGE)?;
+    let config = args
+        .next()
+        .ok_or_else(|| usage("missing <autobahn.json>"))?;
     let (mut peer, mut first_road, mut data, mut metrics, mut sequential) =
         (None, 1, None, None, false);
     let (mut rpc_addr, mut forward): (Option<SocketAddr>, Option<String>) = (None, None);

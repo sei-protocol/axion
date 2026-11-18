@@ -16,6 +16,7 @@ fn bad_flags_say_what_is_wrong() {
         (&["c.json", "--rpc"], "--rpc takes a value"),
         (&["c.json", "--nope"], "unknown flag --nope"),
         (&["c.json"], "--genesis is required"),
+        (&[], "missing <autobahn.json>"),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_seth-follow"))
             .args(args)

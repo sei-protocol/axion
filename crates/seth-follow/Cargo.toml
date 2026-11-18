@@ -26,7 +26,7 @@ seth-state-layout = { path = "../seth-state-layout" }
 seth-validator = { path = "../seth-validator" }
 seth-wal = { path = "../seth-wal" }
 tar = "=0.4.45"
-tokio = { version = "=1.52.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "=1.53.3", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 zstd = "=0.13.4"
 
 [lints]

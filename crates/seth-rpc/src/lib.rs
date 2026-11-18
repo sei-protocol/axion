@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use alloy_primitives::{b256, keccak256, Address, Bytes, TxKind, B256, U256};
 use jsonrpsee::core::client::{ClientT, Error as ClientError};
 use jsonrpsee::core::params::ArrayParams;
+use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use jsonrpsee::server::{RandomStringIdProvider, RpcModule, Server, ServerConfig, ServerHandle};
 use jsonrpsee::types::{ErrorObjectOwned, Params};
@@ -335,6 +336,7 @@ pub async fn serve<C: Chain>(
     rpc: Arc<Rpc<C>>,
     addr: SocketAddr,
 ) -> std::io::Result<(SocketAddr, ServerHandle)> {
+    let module = module(rpc).map_err(std::io::Error::other)?;
     let config = ServerConfig::builder()
         .set_id_provider(RandomStringIdProvider::new(16))
         .max_connections(MAX_CONNECTIONS)
@@ -342,7 +344,7 @@ pub async fn serve<C: Chain>(
         .build();
     let server = Server::builder().set_config(config).build(addr).await?;
     let addr = server.local_addr()?;
-    Ok((addr, server.start(module(rpc))))
+    Ok((addr, server.start(module)))
 }
 
 /// Sends `raw` on if it decodes, passing back the server's answer and errors.
@@ -387,7 +389,7 @@ async fn request(
     client.request(method, params).await
 }
 
-/// Runs `tx` on the head state as if in the next block, without keeping its
+/// Runs `tx` on the head state in the head block's context, without keeping its
 /// effects. `balances` replace the balances of the given accounts.
 ///
 /// A run takes the chain lock only for each state read, so it does not hold
@@ -402,7 +404,7 @@ fn call<C: Chain>(
     for _ in 0..UNLOCKED_RUNS {
         let (env, head) = {
             let chain = rpc.chain();
-            (next_env(&*chain), chain.head())
+            (head_env(&*chain), chain.head())
         };
         let live = Live {
             rpc,
@@ -416,7 +418,7 @@ fn call<C: Chain>(
     }
     let chain = rpc.chain();
     run(
-        &next_env(&*chain),
+        &head_env(&*chain),
         &AsExecuted(&*chain),
         &*natives,
         tx,
@@ -435,18 +437,23 @@ fn run(
     seth_engine::call(env, &state, natives, tx.clone()).map_err(|error| error.0)
 }
 
-fn next_env(chain: &dyn Chain) -> Env {
+/// The context the head block executed in, which a call against the head
+/// state runs in.
+fn head_env(chain: &dyn Chain) -> Env {
     let head = chain.head();
+    let parent_hash = chain
+        .block(head.number)
+        .map_or(B256::ZERO, |block| B256::from(block.parent_hash));
     Env {
         chain_id: chain.chain().chain_id,
         spec: chain.chain().spec,
-        number: head.number + 1,
-        timestamp: head.timestamp + 1,
+        number: head.number,
+        timestamp: head.timestamp,
         gas_limit: chain.gas_limit(),
         coinbase: Address::ZERO,
         base_fee: 0,
-        prevrandao: keccak256((head.timestamp + 1).to_be_bytes()),
-        parent_hash: B256::from(head.hash),
+        prevrandao: keccak256(head.timestamp.to_be_bytes()),
+        parent_hash,
     }
 }
 
@@ -537,7 +544,7 @@ fn balance(chain: &dyn Chain, address: Address) -> U256 {
     account(chain, address).map_or(U256::ZERO, |info| info.balance)
 }
 
-fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
+fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMethodError> {
     let mut module = RpcModule::from_arc(rpc);
     let methods: [(&'static str, Method); 18] = [
         ("web3_clientVersion", |_, _| {
@@ -628,206 +635,173 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
         ("eth_accounts", |_, _| Ok(json!([]))),
     ];
     for (name, method) in methods {
-        module
-            .register_async_method(name, move |params: Params, rpc, _| {
-                let args = args(&params);
-                read(rpc, move |chain| method(chain, &args))
-            })
-            .expect("method names are unique");
+        module.register_async_method(name, move |params: Params, rpc, _| {
+            let args = args(&params);
+            read(rpc, move |chain| method(chain, &args))
+        })?;
     }
-    module
-        .register_async_method("eth_call", |params, rpc, _| simulate(rpc, params, eth_call))
-        .expect("method names are unique");
-    module
-        .register_async_method("eth_estimateGas", |params, rpc, _| {
-            simulate(rpc, params, |rpc, args| {
-                estimate_gas(rpc, args).map(quantity)
-            })
+    module.register_async_method("eth_call", |params, rpc, _| simulate(rpc, params, eth_call))?;
+    module.register_async_method("eth_estimateGas", |params, rpc, _| {
+        simulate(rpc, params, |rpc, args| {
+            estimate_gas(rpc, args).map(quantity)
         })
-        .expect("method names are unique");
-    module
-        .register_blocking_method("eth_feeHistory", |params, rpc, _| {
-            fee_history(&rpc, &args(&params))
-        })
-        .expect("method names are unique");
-    module
-        .register_blocking_method("eth_getLogs", |params, rpc, _| {
-            get_logs(&rpc, arg(&args(&params), 0)?)
-        })
-        .expect("method names are unique");
-    module
-        .register_blocking_method("eth_newFilter", |params, rpc, _| {
-            let criteria = arg(&args(&params), 0)?.clone();
-            Matcher::new(&criteria)?;
-            if let Some(block) = criteria.get("blockHash").filter(|value| !value.is_null()) {
-                hash(block)?;
+    })?;
+    module.register_blocking_method("eth_feeHistory", |params, rpc, _| {
+        fee_history(&rpc, &args(&params))
+    })?;
+    module.register_blocking_method("eth_getLogs", |params, rpc, _| {
+        get_logs(&rpc, arg(&args(&params), 0)?)
+    })?;
+    module.register_blocking_method("eth_newFilter", |params, rpc, _| {
+        let criteria = arg(&args(&params), 0)?.clone();
+        Matcher::new(&criteria)?;
+        if let Some(block) = criteria.get("blockHash").filter(|value| !value.is_null()) {
+            hash(block)?;
+        }
+        let start = poll_start(&*rpc.chain(), &criteria)?;
+        let id = rpc.filters.add(Some(criteria), start).map_err(failed)?;
+        Ok::<_, ErrorObjectOwned>(json!(id))
+    })?;
+    module.register_blocking_method("eth_newBlockFilter", |_, rpc, _| {
+        let start = rpc.chain().head().number + 1;
+        let id = rpc.filters.add(None, start).map_err(failed)?;
+        Ok::<_, ErrorObjectOwned>(json!(id))
+    })?;
+    module.register_method("eth_newPendingTransactionFilter", |_, _, _| {
+        Err::<Value, _>(failed(
+            "eth_newPendingTransactionFilter is not supported on Sei EVM RPC",
+        ))
+    })?;
+    module.register_blocking_method("eth_getFilterChanges", |params, rpc, _| {
+        filter_changes(&rpc, &filter_id(&args(&params))?)
+    })?;
+    module.register_blocking_method("eth_getFilterLogs", |params, rpc, _| {
+        let id = filter_id(&args(&params))?;
+        match rpc.filters.get(&id).and_then(|filter| filter.logs.clone()) {
+            Some(criteria) => get_logs(&rpc, &criteria),
+            None => Err(no_filter()),
+        }
+    })?;
+    module.register_method("eth_uninstallFilter", |params, rpc, _| {
+        Ok::<_, ErrorObjectOwned>(json!(rpc.filters.remove(&filter_id(&args(&params))?)))
+    })?;
+    module.register_async_method("eth_getTransactionCount", |params, rpc, _| async move {
+        let args = args(&params);
+        let pending = args.get(1).and_then(Value::as_str) == Some("pending");
+        match &rpc.forward {
+            Some(client) if pending => relay(client, "eth_getTransactionCount", args).await,
+            None if pending => {
+                let sender = address(arg(&args, 0)?)?;
+                let asked = rpc.ask_owner(&sender, "eth_getTransactionCount", args.clone());
+                let owner = asked.await.transpose()?;
+                let local = transaction_count_of(rpc, args).await?;
+                // This node may hold transactions sent while the owner
+                // was out of reach.
+                Ok(match owner {
+                    Some(owner) if count(&owner)? > count(&local)? => owner,
+                    _ => local,
+                })
             }
-            let start = poll_start(&*rpc.chain(), &criteria)?;
-            let id = rpc.filters.add(Some(criteria), start).map_err(failed)?;
-            Ok::<_, ErrorObjectOwned>(json!(id))
-        })
-        .expect("method names are unique");
-    module
-        .register_blocking_method("eth_newBlockFilter", |_, rpc, _| {
-            let start = rpc.chain().head().number + 1;
-            let id = rpc.filters.add(None, start).map_err(failed)?;
-            Ok::<_, ErrorObjectOwned>(json!(id))
-        })
-        .expect("method names are unique");
-    module
-        .register_method("eth_newPendingTransactionFilter", |_, _, _| {
-            Err::<Value, _>(failed(
-                "eth_newPendingTransactionFilter is not supported on Sei EVM RPC",
-            ))
-        })
-        .expect("method names are unique");
-    module
-        .register_blocking_method("eth_getFilterChanges", |params, rpc, _| {
-            filter_changes(&rpc, &filter_id(&args(&params))?)
-        })
-        .expect("method names are unique");
-    module
-        .register_blocking_method("eth_getFilterLogs", |params, rpc, _| {
-            let id = filter_id(&args(&params))?;
-            match rpc.filters.get(&id).and_then(|filter| filter.logs.clone()) {
-                Some(criteria) => get_logs(&rpc, &criteria),
-                None => Err(no_filter()),
+            _ => transaction_count_of(rpc, args).await,
+        }
+    })?;
+    module.register_async_method("eth_getBalance", |params, rpc, _| async move {
+        let args = args(&params);
+        match &rpc.admission {
+            Some(admission) if at_head(args.get(1)) => {
+                let address = address(arg(&args, 0)?)?;
+                Ok(quantity(admission.balance(address.into())))
             }
-        })
-        .expect("method names are unique");
-    module
-        .register_method("eth_uninstallFilter", |params, rpc, _| {
-            Ok::<_, ErrorObjectOwned>(json!(rpc.filters.remove(&filter_id(&args(&params))?)))
-        })
-        .expect("method names are unique");
-    module
-        .register_async_method("eth_getTransactionCount", |params, rpc, _| async move {
-            let args = args(&params);
-            let pending = args.get(1).and_then(Value::as_str) == Some("pending");
-            match &rpc.forward {
-                Some(client) if pending => relay(client, "eth_getTransactionCount", args).await,
-                None if pending => {
-                    let sender = address(arg(&args, 0)?)?;
-                    let asked = rpc.ask_owner(&sender, "eth_getTransactionCount", args.clone());
-                    let owner = asked.await.transpose()?;
-                    let local = transaction_count_of(rpc, args).await?;
-                    // This node may hold transactions sent while the owner
-                    // was out of reach.
-                    Ok(match owner {
-                        Some(owner) if count(&owner)? > count(&local)? => owner,
-                        _ => local,
-                    })
-                }
-                _ => transaction_count_of(rpc, args).await,
-            }
-        })
-        .expect("method names are unique");
-    module
-        .register_async_method("eth_getBalance", |params, rpc, _| async move {
-            let args = args(&params);
-            match &rpc.admission {
-                Some(admission) if at_head(args.get(1)) => {
+            _ => {
+                read(rpc, move |chain| {
                     let address = address(arg(&args, 0)?)?;
-                    Ok(quantity(admission.balance(address.into())))
-                }
-                _ => {
-                    read(rpc, move |chain| {
-                        let address = address(arg(&args, 0)?)?;
-                        head_state(chain, args.get(1))?;
-                        Ok(quantity(balance(chain, address.into())))
-                    })
-                    .await
-                }
+                    head_state(chain, args.get(1))?;
+                    Ok(quantity(balance(chain, address.into())))
+                })
+                .await
             }
-        })
-        .expect("method names are unique");
-    module
-        .register_async_method("eth_getTransactionByHash", |params, rpc, _| async move {
-            let args = args(&params);
-            let local = {
-                let args = args.clone();
-                read(rpc.clone(), move |chain| transaction_by_hash(chain, &args)).await?
-            };
-            match &rpc.forward {
-                Some(client) if local.is_null() => {
-                    relay(client, "eth_getTransactionByHash", args).await
-                }
-                _ => Ok(local),
+        }
+    })?;
+    module.register_async_method("eth_getTransactionByHash", |params, rpc, _| async move {
+        let args = args(&params);
+        let local = {
+            let args = args.clone();
+            read(rpc.clone(), move |chain| transaction_by_hash(chain, &args)).await?
+        };
+        match &rpc.forward {
+            Some(client) if local.is_null() => {
+                relay(client, "eth_getTransactionByHash", args).await
             }
-        })
-        .expect("method names are unique");
-    module
-        .register_async_method("eth_sendRawTransaction", |params, rpc, _| async move {
-            let raw = bytes(arg(&args(&params), 0)?)?;
-            match &rpc.forward {
-                Some(client) => forward(client, &raw).await,
-                None => {
-                    let refusal = match &rpc.admission {
-                        Some(admission) => admission.refusal(),
-                        None => rpc.chain().refusal(),
-                    };
-                    if let Some(refusal) = refusal {
-                        return Err(failed(refusal));
-                    }
-                    // A transaction without a sender is the chain's to refuse.
-                    let started = Instant::now();
-                    let raw = match Signed::decode(raw) {
-                        Ok(tx) => {
-                            let args = vec![data(tx.raw())];
-                            let asked =
-                                rpc.ask_owner(&tx.tx().sender, "eth_sendRawTransaction", args);
-                            if let Some(answer) = asked.await {
-                                return answer;
-                            }
-                            if let Some(admission) = &rpc.admission {
-                                let submitted = admission.submit_signed(tx, started);
-                                return submitted.map(|hash| data(&hash)).map_err(failed);
-                            }
-                            tx.into_parts().0
+            _ => Ok(local),
+        }
+    })?;
+    module.register_async_method("eth_sendRawTransaction", |params, rpc, _| async move {
+        let raw = bytes(arg(&args(&params), 0)?)?;
+        match &rpc.forward {
+            Some(client) => forward(client, &raw).await,
+            None => {
+                let refusal = match &rpc.admission {
+                    Some(admission) => admission.refusal(),
+                    None => rpc.chain().refusal(),
+                };
+                if let Some(refusal) = refusal {
+                    return Err(failed(refusal));
+                }
+                // A transaction without a sender is the chain's to refuse.
+                let started = Instant::now();
+                let raw = match Signed::decode(raw) {
+                    Ok(tx) => {
+                        let args = vec![data(tx.raw())];
+                        let asked = rpc.ask_owner(&tx.tx().sender, "eth_sendRawTransaction", args);
+                        if let Some(answer) = asked.await {
+                            return answer;
                         }
-                        Err((raw, _)) => {
-                            if let Some(admission) = &rpc.admission {
-                                let submitted = admission.submit(raw, started);
-                                return submitted.map(|hash| data(&hash)).map_err(failed);
-                            }
-                            raw
+                        if let Some(admission) = &rpc.admission {
+                            let submitted = admission.submit_signed(tx, started);
+                            return submitted.map(|hash| data(&hash)).map_err(failed);
                         }
-                    };
-                    read(rpc, move |chain| match chain.refusal() {
-                        Some(refusal) => Err(failed(refusal)),
-                        None => chain.submit(raw).map(|hash| data(&hash)).map_err(failed),
-                    })
-                    .await
+                        tx.into_parts().0
+                    }
+                    Err((raw, _)) => {
+                        if let Some(admission) = &rpc.admission {
+                            let submitted = admission.submit(raw, started);
+                            return submitted.map(|hash| data(&hash)).map_err(failed);
+                        }
+                        raw
+                    }
+                };
+                read(rpc, move |chain| match chain.refusal() {
+                    Some(refusal) => Err(failed(refusal)),
+                    None => chain.submit(raw).map(|hash| data(&hash)).map_err(failed),
+                })
+                .await
+            }
+        }
+    })?;
+    module.register_subscription(
+        "eth_subscribe",
+        "eth_subscription",
+        "eth_unsubscribe",
+        |params, pending, rpc, _| async move {
+            if params.sequence().next::<String>().ok().as_deref() != Some("newHeads") {
+                pending.reject(invalid("only newHeads is supported")).await;
+                return Ok(());
+            }
+            let mut heads = rpc.heads.subscribe();
+            let sink = pending.accept().await?;
+            loop {
+                tokio::select! {
+                    () = sink.closed() => return Ok(()),
+                    head = heads.recv() => match head {
+                        Ok(head) => sink.send(serde_json::value::to_raw_value(&head)?).await?,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                    },
                 }
             }
-        })
-        .expect("method names are unique");
-    module
-        .register_subscription(
-            "eth_subscribe",
-            "eth_subscription",
-            "eth_unsubscribe",
-            |params, pending, rpc, _| async move {
-                if params.sequence().next::<String>().ok().as_deref() != Some("newHeads") {
-                    pending.reject(invalid("only newHeads is supported")).await;
-                    return Ok(());
-                }
-                let mut heads = rpc.heads.subscribe();
-                let sink = pending.accept().await?;
-                loop {
-                    tokio::select! {
-                        () = sink.closed() => return Ok(()),
-                        head = heads.recv() => match head {
-                            Ok(head) => sink.send(serde_json::value::to_raw_value(&head)?).await?,
-                            Err(broadcast::error::RecvError::Lagged(_)) => {}
-                            Err(broadcast::error::RecvError::Closed) => return Ok(()),
-                        },
-                    }
-                }
-            },
-        )
-        .expect("method names are unique");
-    module
+        },
+    )?;
+    Ok(module)
 }
 
 /// Runs `method` on the chain, on a blocking thread if the chain is being

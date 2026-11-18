@@ -1134,7 +1134,9 @@ async fn run() -> std::result::Result<(), String> {
             chain.snapshots = Some(producer.map_err(|e| format!("{}: {e}", dir.display()))?);
         }
         let store: Arc<dyn Store> = Arc::from(store);
-        chain.recorder = Some(Arc::new(Recorder::spawn(store.clone())));
+        let recorder = Arc::new(Recorder::spawn(store.clone()));
+        let _ = METRICS.recorder.set(Arc::downgrade(&recorder));
+        chain.recorder = Some(recorder);
         chain.store = Some(store);
     }
     if chain.next == first_road && chain.state.is_empty() {
@@ -2362,6 +2364,11 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir, Retention::ALL).unwrap());
         let recorder = Recorder::spawn(store.clone());
+        let recorded = || {
+            let m = &METRICS;
+            (m.record_roads.load(Relaxed), m.record_bytes.load(Relaxed))
+        };
+        let before = recorded();
         let roads: Vec<_> = (2..=5).map(road).collect();
         for road in &roads {
             recorder.push(road.clone(), 4).unwrap();
@@ -2374,6 +2381,9 @@ mod tests {
             }
         }
         recorder.flush().unwrap();
+        assert_eq!(recorder.status(), (0, false));
+        let after = recorded();
+        assert!(after.0 >= before.0 + 4 && after.1 > before.1);
         assert!(recorder.road(5).is_none());
         for road in &roads {
             let kept = road.number >= 4;

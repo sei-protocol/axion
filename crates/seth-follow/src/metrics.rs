@@ -13,6 +13,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 
+/// The release this binary was built from, as a constant 1 labelled with it.
+const BUILD_INFO: &str = concat!(
+    "# HELP seth_follow_build_info The release of this binary, in its labels.\n",
+    "# TYPE seth_follow_build_info gauge\n",
+    "seth_follow_build_info{version=\"",
+    env!("CARGO_PKG_VERSION"),
+    "\"} 1\n",
+);
+
 pub struct Metrics {
     pub next_road: AtomicU64,
     pub checked_road: AtomicU64,
@@ -213,6 +222,7 @@ impl Metrics {
                 "# HELP seth_follow_{name} {help}\n# TYPE seth_follow_{name} {kind}\nseth_follow_{name} {value}\n"
             );
         }
+        out += BUILD_INFO;
         out += &self.thread_rows();
         if let Some(recorder) = self.recorder.get().and_then(Weak::upgrade) {
             out += &recorder_rows(&recorder);
@@ -422,6 +432,15 @@ pub async fn serve(listener: TcpListener) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exports_the_release() {
+        let row = format!(
+            "seth_follow_build_info{{version=\"{}\"}} 1\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(METRICS.render().contains(&row), "{row}");
+    }
 
     #[test]
     fn exports_threads_against_cpus() {

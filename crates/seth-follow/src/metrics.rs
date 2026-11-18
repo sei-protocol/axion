@@ -13,6 +13,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 
+/// The commit this binary was built from, which image builds pass in
+/// `GIT_SHA`.
+const COMMIT: &str = match option_env!("GIT_SHA") {
+    Some(sha) => sha,
+    None => "unknown",
+};
+
 pub struct Metrics {
     pub next_road: AtomicU64,
     pub checked_road: AtomicU64,
@@ -213,6 +220,12 @@ impl Metrics {
                 "# HELP seth_follow_{name} {help}\n# TYPE seth_follow_{name} {kind}\nseth_follow_{name} {value}\n"
             );
         }
+        out += &format!(
+            "# HELP seth_follow_build_info The build of this binary, in its labels.\n\
+             # TYPE seth_follow_build_info gauge\n\
+             seth_follow_build_info{{version=\"{}\",commit=\"{COMMIT}\"}} 1\n",
+            env!("CARGO_PKG_VERSION"),
+        );
         out += &self.thread_rows();
         if let Some(recorder) = self.recorder.get().and_then(Weak::upgrade) {
             out += &recorder_rows(&recorder);
@@ -422,6 +435,16 @@ pub async fn serve(listener: TcpListener) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exports_the_build() {
+        let row = format!(
+            "seth_follow_build_info{{version=\"{}\",commit=\"{}\"}} 1\n",
+            env!("CARGO_PKG_VERSION"),
+            option_env!("GIT_SHA").unwrap_or("unknown"),
+        );
+        assert!(METRICS.render().contains(&row), "{row}");
+    }
 
     #[test]
     fn exports_threads_against_cpus() {

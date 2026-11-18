@@ -27,5 +27,12 @@ jobs:
       shadow: false
       approve-on-success: true
       allowed-bots: seidroid[bot]
-      # The review builds and tests offline, so fetch the crates first.
-      prepare: cargo fetch --locked
+      # The review's sandbox hides the runner's Rust toolchain and has no network,
+      # so install one into the sandbox's home and fetch the crates first.
+      prepare: >-
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+        sh -s -- -y --profile minimal -c clippy,rustfmt --no-modify-path &&
+        ~/.cargo/bin/cargo fetch --locked
+      extra-instructions: >-
+        Rust's toolchain is in ~/.cargo/bin, which is not on PATH; run
+        `export PATH="$HOME/.cargo/bin:$PATH"` before using cargo.

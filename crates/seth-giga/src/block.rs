@@ -1,10 +1,9 @@
 //! Executes one giga-testnet-0 block the way sei-chain's EVM-only app does,
 //! and computes the app hash its validators vote on.
 
-use alloy_primitives::{hex, keccak256, Address, B256, U256};
+use alloy_primitives::{hex, keccak256, U256};
 use rayon::ThreadPool;
-use seth_engine::{Engine, Env};
-use seth_engine::{Natives, NoNatives};
+use seth_engine::{Engine, Natives, NoNatives};
 use seth_executor::{
     decode_block_with, plan_decoded, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
     FlatState, Pending, Planned, RowChange, SpecId, View,
@@ -70,27 +69,6 @@ impl Network {
             alloc: None,
         }
     }
-}
-
-/// The upgrade plan `network` halts block `height` for over `state` because
-/// this binary has no handler for it, if any.
-pub fn needed_upgrade(
-    state: &FlatState,
-    network: &Network,
-    height: u64,
-) -> Option<seth_gov::upgrade::Plan> {
-    let env = Env {
-        chain_id: network.evm.chain_id,
-        spec: network.evm.spec,
-        number: height,
-        timestamp: 0,
-        gas_limit: network.gas_limit,
-        coinbase: Address::ZERO,
-        base_fee: 0,
-        prevrandao: B256::ZERO,
-        parent_hash: B256::ZERO,
-    };
-    crate::governance::needed_upgrade(network.governance.as_deref()?, state, &env)
 }
 
 /// The hashes a block builds on.
@@ -973,7 +951,9 @@ mod tests {
     /// executes once a handler is added.
     #[test]
     fn needs_the_upgrade_it_has_no_handler_for() {
+        use seth_engine::EngineError;
         use seth_gov::abi::Token;
+        use seth_gov::upgrade;
         let gov = TxKind::Call(seth_gov::gov::ADDRESS);
         let info = r#"{"binaries":{"linux/amd64":"https://example.com/seth?a=1&b=2"}}"#;
         let submit = gov_call(
@@ -1017,26 +997,38 @@ mod tests {
             block(3, passed, vec![]),
             block(4, passed + 1, vec![]),
         ] {
-            assert_eq!(needed_upgrade(&state, &network, block.height), None);
             tip = execute(&Sequential, &mut state, &network, &tip, block)
                 .expect("executes")
                 .tip;
         }
         let halted = block(5, passed + 2, vec![]);
-        assert!(matches!(
-            execute(&Sequential, &mut state, &network, &tip, halted.clone()),
-            Err(ExecuteError::Invalid(_))
-        ));
-        let needed = needed_upgrade(&state, &network, 5).expect("needed");
-        assert_eq!((needed.name.as_str(), needed.height), ("v9.9", 5));
-        assert_eq!(needed.info, info.as_bytes());
+        let error = execute(&Sequential, &mut state, &network, &tip, halted.clone())
+            .expect_err("needs the upgrade");
+        let ExecuteError::Invalid(BlockError::Engine(EngineError::Hook(error))) = error else {
+            panic!("expected a hook error, got {error:?}");
+        };
         assert_eq!(
-            needed_upgrade(&state, &Network::giga_testnet_0(GAS_LIMIT), 5),
-            None
+            error.downcast_ref::<upgrade::Halt>(),
+            Some(&upgrade::Halt::Needed {
+                plan: upgrade::Plan {
+                    name: "v9.9".into(),
+                    height: 5,
+                    info: info.as_bytes().to_vec(),
+                },
+                block: 5,
+            })
         );
 
+        let ungoverned = Network::giga_testnet_0(GAS_LIMIT);
+        plan(
+            &Sequential,
+            &state,
+            &ungoverned,
+            &tip,
+            decode(&ungoverned, halted.clone()),
+        )
+        .expect("ungoverned");
         let upgraded = governed(&with_name("v9.9"));
-        assert_eq!(needed_upgrade(&state, &upgraded, 5), None);
         execute(&Sequential, &mut state, &upgraded, &tip, halted).expect("upgraded");
     }
 }

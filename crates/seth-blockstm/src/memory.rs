@@ -48,7 +48,7 @@ pub(crate) enum Location {
     Reset(Address),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) enum Entry {
     /// The writer is re-executing; readers wait for it.
     Estimate,
@@ -174,9 +174,13 @@ impl<'a> Memory<'a> {
             .insert(location);
     }
 
-    /// The highest entry of `location` below `tx`, or `Err` with the
-    /// transaction to wait for.
-    fn latest(&self, location: Location, tx: usize) -> Result<Option<(usize, Entry)>, usize> {
+    /// Reads the highest entry of `location` below `tx` while it is locked.
+    fn latest<T>(
+        &self,
+        location: Location,
+        tx: usize,
+        read: impl FnOnce(&Entry) -> T,
+    ) -> Result<Option<(usize, T)>, MemoryError> {
         let shard = self
             .shard(&location)
             .read()
@@ -185,8 +189,8 @@ impl<'a> Memory<'a> {
             .get(&location)
             .and_then(|versions| versions.below(tx).last())
         {
-            Some((writer, Entry::Estimate)) => Err(*writer),
-            Some((writer, entry)) => Ok(Some((*writer, entry.clone()))),
+            Some((writer, Entry::Estimate)) => Err(MemoryError::Blocked(*writer)),
+            Some((writer, entry)) => Ok(Some((*writer, read(entry)))),
             None => Ok(None),
         }
     }
@@ -198,12 +202,12 @@ impl<'a> Memory<'a> {
         address: Address,
         tx: usize,
     ) -> Result<Option<AccountInfo>, MemoryError> {
-        let (writer, info) = match self
-            .latest(Location::Account(address), tx)
-            .map_err(MemoryError::Blocked)?
-        {
-            Some((writer, Entry::Account(info))) => (Some(writer), info),
-            Some(_) => unreachable!("account location holds accounts"),
+        let latest = self.latest(Location::Account(address), tx, |entry| match entry {
+            Entry::Account(info) => info.clone(),
+            _ => unreachable!("account location holds accounts"),
+        })?;
+        let (writer, info) = match latest {
+            Some((writer, info)) => (Some(writer), info),
             None => (
                 None,
                 self.pre
@@ -232,20 +236,18 @@ impl<'a> Memory<'a> {
         slot: U256,
         tx: usize,
     ) -> Result<U256, MemoryError> {
-        let written = self
-            .latest(Location::Slot(address, slot), tx)
-            .map_err(MemoryError::Blocked)?;
+        let written = self.latest(Location::Slot(address, slot), tx, |entry| match entry {
+            Entry::Slot(value) => Some(*value),
+            _ => None,
+        })?;
         let reset = if self.resets.load(Ordering::SeqCst) {
-            self.latest(Location::Reset(address), tx)
-                .map_err(MemoryError::Blocked)?
+            self.latest(Location::Reset(address), tx, |_| ())?
                 .map(|(writer, _)| writer)
         } else {
             None
         };
         match (written, reset) {
-            (Some((writer, Entry::Slot(value))), reset) if reset.is_none_or(|r| writer >= r) => {
-                Ok(value)
-            }
+            (Some((writer, Some(value))), reset) if reset.is_none_or(|r| writer >= r) => Ok(value),
             (_, Some(_)) => Ok(U256::ZERO),
             (_, None) => self.pre.storage(address, slot).map_err(MemoryError::State),
         }

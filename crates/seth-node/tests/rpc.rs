@@ -97,6 +97,73 @@ async fn explicitly_unsupported_info_methods_match_seid() {
     std::fs::remove_dir_all(data).unwrap();
 }
 
+#[tokio::test]
+async fn raw_transaction_errors_match_seid() {
+    let genesis = json!({"chain_id": CHAIN_ID, "gas_limit": 30_000_000, "alloc": []});
+    let data = std::env::temp_dir().join(format!("seth-node-rpc-raw-tx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    let (addr, server) = serve(rpc, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .unwrap();
+    let hash = format!("0X{}", "aB".repeat(32));
+    let bad_hash = format!("0x{}g", "a".repeat(63));
+    let missing = "missing value for required argument 0";
+    for (params, code, message) in [
+        (
+            rpc_params![&hash],
+            -32000,
+            "debug_getRawTransaction is not supported on Sei EVM RPC",
+        ),
+        (rpc_params![], -32602, missing),
+        (rpc_params![Value::Null], -32602, missing),
+        (
+            rpc_params![true],
+            -32602,
+            "invalid argument 0: json: cannot unmarshal non-string into Go value of type common.Hash",
+        ),
+        (
+            rpc_params!["0x00"],
+            -32602,
+            "invalid argument 0: hex string has length 2, want 64 for common.Hash",
+        ),
+        (
+            rpc_params!["0x1"],
+            -32602,
+            "invalid argument 0: json: cannot unmarshal hex string of odd length into Go value of type common.Hash",
+        ),
+        (
+            rpc_params!["aa"],
+            -32602,
+            "invalid argument 0: json: cannot unmarshal hex string without 0x prefix into Go value of type common.Hash",
+        ),
+        (
+            rpc_params![bad_hash, true],
+            -32602,
+            "invalid argument 0: json: cannot unmarshal invalid hex string into Go value of type common.Hash",
+        ),
+        (
+            rpc_params![&hash, Value::Null],
+            -32602,
+            "too many arguments, want at most 1",
+        ),
+    ] {
+        let Err(ClientError::Call(error)) = client
+            .request::<Value, _>("debug_getRawTransaction", params)
+            .await
+        else {
+            panic!("debug_getRawTransaction should return a JSON-RPC error");
+        };
+        assert_eq!(error.code(), code);
+        assert_eq!(error.message(), message);
+        assert!(error.data().is_none());
+    }
+    server.stop().unwrap();
+    server.stopped().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn serves_the_ethereum_api() {
     let alice = SigningKey::from_slice(&[1; 32]).expect("key");

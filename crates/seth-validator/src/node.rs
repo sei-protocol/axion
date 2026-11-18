@@ -292,6 +292,9 @@ pub struct Node {
     /// The road after the newest CommitQC in `State::qcs`, so that peers
     /// waiting for a later one take the lock only once it is kept.
     kept_qcs: watch::Sender<u64>,
+    /// This member's next lane block and the one not yet synced, so that
+    /// peers waiting for one of its blocks take the lock only once they move.
+    own_lane: watch::Sender<(Option<u64>, Option<u64>)>,
     out: broadcast::Sender<ConsensusMsg>,
     /// Writes the consensus record and CommitQCs and sends consensus
     /// messages, apart from `state` so that no disk sync holds it.
@@ -674,6 +677,7 @@ impl Node {
             stats: Stats::default(),
             changed: watch::channel(0).0,
             kept_qcs: watch::channel(kept_qcs).0,
+            own_lane: watch::channel((None, None)).0,
             out,
             persister,
             lane_votes: broadcast::channel(4096).0,
@@ -897,7 +901,7 @@ impl Node {
             };
             self.persister.send(ConsensusMsg { t: Some(t) })?;
         }
-        self.changed.send_modify(|n| *n += 1);
+        self.bump(st);
         if entered {
             for (from, m) in std::mem::take(&mut st.refused) {
                 if st.held.is_some() {
@@ -1164,7 +1168,16 @@ impl Node {
                 .vote(header, self.lane_vote_epoch.then_some(st.epoch.index));
             self.vote(st, v);
         }
+        self.bump(st);
+    }
+
+    /// Wakes what waits on the state, and what waits on this member's lane
+    /// only once it moved.
+    fn bump(&self, st: &State) {
         self.changed.send_modify(|n| *n += 1);
+        let own = (st.lanes.next(&self.key), st.unsynced);
+        self.own_lane
+            .send_if_modified(|was| std::mem::replace(was, own) != own);
     }
 
     /// Votes for a written block once it is synced to disk.
@@ -1619,9 +1632,10 @@ impl Validator for Node {
         if *lane != lane_id(&self.key, joined) {
             return Ok(None);
         }
+        let mut own = self.own_lane.subscribe();
         loop {
-            let mut changed = self.changed.subscribe();
             {
+                own.borrow_and_update();
                 let st = self.lock();
                 if st.unsynced != Some(number) {
                     if let Some(b) = st.lanes.block(&self.key, number) {
@@ -1632,7 +1646,7 @@ impl Validator for Node {
                     }
                 }
             }
-            changed.changed().await.map_err(other)?;
+            own.changed().await.map_err(other)?;
         }
     }
 
@@ -1681,7 +1695,7 @@ impl Node {
         for (from, m) in std::mem::take(&mut st.waiting) {
             self.deliver(st, from, m)?;
         }
-        self.changed.send_modify(|n| *n += 1);
+        self.bump(st);
         Ok(())
     }
 
@@ -1948,6 +1962,7 @@ mod tests {
         while Arc::strong_count(&gone) > 1 {
             gone.changed.send_modify(|n| *n += 1);
             gone.kept_qcs.send_modify(|_| ());
+            gone.own_lane.send_modify(|_| ());
             gone.served_changed.send_modify(|n| *n += 1);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2975,6 +2990,7 @@ mod tests {
         while Arc::strong_count(&gone) > 1 {
             gone.changed.send_modify(|n| *n += 1);
             gone.kept_qcs.send_modify(|_| ());
+            gone.own_lane.send_modify(|_| ());
             gone.served_changed.send_modify(|n| *n += 1);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

@@ -7,10 +7,12 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
 use seth_p2p::autobahn::{
-    msg_hash, Block, BlockHeader, Hash, LaneId, MsgKind, Payload, SignedBlock, SignedBlockHeader,
+    msg_hash, Block, BlockHeader, Hash, LaneId, LaneVote, MsgKind, Payload, SignedBlock,
+    SignedBlockHeader, SignedLaneVote,
 };
 use seth_p2p::ed25519;
-use seth_p2p::verify::{block_header_hash, verify_block, TAG};
+use seth_p2p::giga;
+use seth_p2p::verify::{block_header_hash, lane_vote_hash, verify_block, TAG};
 
 use crate::signature;
 
@@ -236,12 +238,29 @@ impl Lanes {
         }
     }
 
-    /// This member's vote that `header`'s block is available. The caller must
-    /// persist the block before sending the vote.
-    pub fn vote(&self, header: &BlockHeader) -> SignedBlockHeader {
-        SignedBlockHeader {
-            msg: Some(header.clone()),
-            sig: signature(&self.seed, &msg_hash(MsgKind::LaneVote, header)),
+    /// This member's vote that `header`'s block is available, cast in epoch
+    /// `epoch` in the epoch-indexed format and as a bare header otherwise.
+    /// The caller must persist the block before sending the vote.
+    pub fn vote(&self, header: &BlockHeader, epoch: Option<u64>) -> giga::LaneVote {
+        let Some(index) = epoch else {
+            return giga::LaneVote {
+                lane_vote: Some(SignedBlockHeader {
+                    msg: Some(header.clone()),
+                    sig: signature(&self.seed, &msg_hash(MsgKind::LaneVote, header)),
+                }),
+                ..Default::default()
+            };
+        };
+        let vote = LaneVote {
+            epoch_index: Some(index),
+            header: Some(header.clone()),
+        };
+        giga::LaneVote {
+            lane_vote_v3: Some(SignedLaneVote {
+                sig: signature(&self.seed, &lane_vote_hash(&vote)),
+                msg: Some(vote),
+            }),
+            ..Default::default()
         }
     }
 }
@@ -309,7 +328,8 @@ mod tests {
         assert_eq!(peer.block(&key, 1), None);
         assert_eq!(peer.push(blocks[2].clone()).unwrap(), Pushed::Added);
 
-        let vote = peer.vote(blocks[2].msg.as_ref().unwrap().header.as_ref().unwrap());
+        let header = blocks[2].msg.as_ref().unwrap().header.as_ref().unwrap();
+        let vote = peer.vote(header, None).lane_vote.unwrap();
         let sig: [u8; 64] = vote.sig.unwrap().sig.unwrap().try_into().unwrap();
         let hash = msg_hash(MsgKind::LaneVote, vote.msg.as_ref().unwrap());
         assert!(ed25519::verify(
@@ -368,5 +388,31 @@ mod tests {
         lanes.prune(&key, 5, None);
         assert!(!lanes.has_capacity());
         assert!(parent(&mut lanes).is_err());
+    }
+
+    /// Signs sei-chain's epoch-indexed lane vote vector byte for byte.
+    #[test]
+    fn signs_epoch_indexed_votes_as_sei_chain() {
+        use prost::Message;
+
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../seth-p2p/testdata/lane_vote_epoch.json"))
+                .unwrap();
+        let raw = |v: &serde_json::Value| hex::decode(v.as_str().unwrap()).unwrap();
+        let header = BlockHeader::decode(&raw(&v["header"])[..]).unwrap();
+        let epoch = v["epoch_index"].as_u64();
+        let members = v["members"].as_array().unwrap();
+        for (m, signed) in members
+            .iter()
+            .zip(v["signed_lane_vote"].as_array().unwrap())
+        {
+            let seed = raw(&m["seed"]).try_into().unwrap();
+            let lanes = Lanes::new(seed, [(header.lane_id.clone().unwrap(), 0)]).unwrap();
+            let vote = lanes.vote(&header, epoch);
+            assert_eq!(vote.lane_vote_v3.unwrap().encode_to_vec(), raw(signed));
+        }
+        let lanes = Lanes::new(raw(&members[0]["seed"]).try_into().unwrap(), []).unwrap();
+        let vote = lanes.vote(&header, epoch);
+        assert_eq!(vote.encode_to_vec(), raw(&v["giga_lane_vote"]));
     }
 }

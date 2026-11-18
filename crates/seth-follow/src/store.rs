@@ -11,21 +11,24 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::io::{Error, ErrorKind};
 use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
 use redb::{
     Durability, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
     ReadableTableMetadata, TableDefinition, TableError, TableHandle, UntypedTableHandle,
 };
-use seth_executor::{FlatState, Row, Rows};
+use seth_executor::{FlatState, Row, Rows, StateReadError, Visit, VisitError};
 use seth_giga::apphash::Hash;
 use seth_giga::block::Tip;
 use seth_lthash::LtHash;
 use seth_state_layout::flat::Database;
 
 use crate::history::{self, Road};
-use crate::storage::{crash, History, Result, Retention, Saved, Split, State};
+use crate::metrics::METRICS;
+use crate::storage::{crash, valid_row_length, History, Result, Retention, Saved, Split, State};
 use crate::Computed;
 
 /// Physical key to the database byte followed by the stored value.
@@ -42,13 +45,30 @@ const BLOCK_HASHES: TableDefinition<&[u8], u64> = TableDefinition::new("block_ha
 const TXS: TableDefinition<&[u8], (u64, u32)> = TableDefinition::new("txs");
 /// Road number to the hashes of its transactions, in order.
 const ROAD_TXS: TableDefinition<u64, &[u8]> = TableDefinition::new("road_txs");
-/// Index tables are named this and the first road they hold. Each maps the
-/// first 8 bytes of a transaction hash and a road holding a transaction
-/// with that prefix; `ROAD_TXS` tells which of the road's transactions it is.
+/// Index tables are named this, the first road they hold and, unless an
+/// older follower made them, the road they end before. Each maps the first
+/// 8 bytes of a transaction hash and a road holding a transaction with that
+/// prefix; `ROAD_TXS` tells which of the road's transactions it is.
 const TX_INDEX: &str = "tx_index_";
-/// Index tables a pruned history spans: a lookup probes each, and pruning
-/// drops a table once all its roads are pruned rather than deleting keys.
+/// Index tables a pruned history spans at least: pruning drops a table once
+/// all its roads are pruned rather than deleting keys, so no table holds more
+/// than this share of the kept roads.
 const INDEX_TABLES: u64 = 8;
+/// Roads a new index table holds at most. A commit's keys land at random in
+/// its table, so a small table keeps the pages a commit rewrites few.
+const TABLE_ROADS: u64 = 16;
+/// Index tables of one tier merged into one table of the next, in key order,
+/// once all their roads are recorded: two tiers keep the tables a lookup
+/// probes few.
+const FANOUT: u64 = 64;
+/// Keys each merge in progress copies per key a commit indexes, so a merge
+/// finishes long before the next one of its tier is due.
+const MERGE_RATE: u64 = 4;
+/// Tier to the first and end road of the index table its merge in progress
+/// builds. The merge fills that table in key order across commits, so its
+/// last key is how far it got; lookups skip it and read the tables it merges
+/// until it is done.
+const TX_MERGES: TableDefinition<u64, (u64, u64)> = TableDefinition::new("tx_merges");
 /// The road below which every recorded road's transactions are indexed.
 const TX_INDEXED: TableDefinition<(), u64> = TableDefinition::new("tx_indexed");
 /// Index keys written per transaction when indexing roads on opening.
@@ -65,24 +85,49 @@ pub struct RedbState(redb::Database);
 /// The roads recorded for the RPC, with their transactions indexed by hash.
 pub struct RedbHistory {
     db: redb::Database,
-    /// Roads an index table holds.
+    /// Roads a new index table holds.
     span: u64,
+    /// Roads an index table of each tier merges.
+    tiers: Vec<u64>,
 }
 
 pub type RedbStore = Split<RedbState, RedbHistory>;
 
 impl RedbHistory {
     pub fn open(dir: &Path, keep: Retention) -> Result<Self> {
-        Self::new(redb::Database::create(dir.join(HISTORY))?, keep)
+        Self::new(create_history(&dir.join(HISTORY))?, keep)
     }
 
     fn new(db: redb::Database, keep: Retention) -> Result<Self> {
         index_old_roads(&db)?;
         retain(&db, keep)?;
-        let span = keep.roads.div_ceil(INDEX_TABLES);
+        let largest = keep.roads.div_ceil(INDEX_TABLES);
+        let span = largest.clamp(1, TABLE_ROADS);
         index_txs(&db, span, INDEX_BATCH)?;
-        Ok(Self { db, span })
+        Ok(Self {
+            db,
+            span,
+            tiers: tiers(span, largest),
+        })
     }
+}
+
+/// Roads an index table of each tier merges, `FANOUT` times the last up to
+/// the `largest`, so no tier holds more than about `FANOUT` tables.
+fn tiers(span: u64, largest: u64) -> Vec<u64> {
+    std::iter::successors(span.checked_mul(FANOUT), |t| t.checked_mul(FANOUT))
+        .take_while(|&tier| tier <= largest)
+        .collect()
+}
+
+/// The history's page cache, a quarter of redb's default: only RPC lookups
+/// of old roads read the history.
+const HISTORY_CACHE: usize = 256 << 20;
+
+fn create_history(path: &Path) -> Result<redb::Database> {
+    Ok(redb::Builder::new()
+        .set_cache_size(HISTORY_CACHE)
+        .create(path)?)
 }
 
 /// Whether `dir` holds an import that did not finish.
@@ -95,7 +140,7 @@ pub(crate) fn importing(dir: &Path) -> bool {
 impl RedbStore {
     pub fn open(dir: &Path, keep: Retention) -> Result<Self> {
         let state = redb::Database::create(dir.join(FILE))?;
-        let history = redb::Database::create(dir.join(HISTORY))?;
+        let history = create_history(&dir.join(HISTORY))?;
         move_old_history(&state, &history)?;
         Ok(Split(RedbState(state), RedbHistory::new(history, keep)?))
     }
@@ -113,7 +158,7 @@ impl RedbStore {
         }
         let built = Split(
             RedbState(redb::Database::create(&path)?),
-            RedbHistory::new(redb::Database::create(&history)?, Retention::ALL)?,
+            RedbHistory::new(create_history(&history)?, Retention::ALL)?,
         );
         if let Err(e) = build(&built) {
             drop(built);
@@ -184,7 +229,7 @@ impl State for RedbState {
             );
         }
         let lattice = LtHash::from_bytes(&array(&get("lattice")?)?);
-        let state = FlatState::over(snapshot(&txn)?, lattice);
+        let state = FlatState::over(snapshot(&txn)?, lattice)?;
         Ok(Some((next, checked, tip, computed, state)))
     }
 
@@ -313,25 +358,30 @@ impl History for RedbHistory {
     fn record(&self, roads: &[Road], keep_from: u64) -> Result<()> {
         let mut txn = self.db.begin_write()?;
         txn.set_durability(Durability::None)?;
+        let mut bytes = 0;
         {
             let mut table = txn.open_table(ROADS)?;
             let mut hashes = txn.open_table(BLOCK_HASHES)?;
             let mut road_txs = txn.open_table(ROAD_TXS)?;
-            let mut starts = index_starts(txn.list_tables()?);
+            let mut spans = spans(&txn)?;
             let mut keys = Vec::new();
             for road in roads {
-                table.insert(road.number, history::encode(road).as_slice())?;
+                let encoded = history::encode(road);
+                bytes += encoded.len() as u64;
+                table.insert(road.number, encoded.as_slice())?;
                 hashes.insert(road.hash.as_slice(), road.number)?;
                 let txs: Vec<u8> = road.receipts.iter().flat_map(|r| r.tx_hash).collect();
                 road_txs.insert(road.number, txs.as_slice())?;
-                let start = index_start(&mut starts, road.number, self.span);
+                let span = span_for(&mut spans, road.number, self.span);
                 keys.extend(
                     road.receipts
                         .iter()
-                        .map(|r| (start, prefix(&r.tx_hash), road.number)),
+                        .map(|r| (span, prefix(&r.tx_hash), road.number)),
                 );
             }
+            let budget = MERGE_RATE * keys.len() as u64;
             write_index(&txn, keys)?;
+            merge(&txn, &self.tiers, budget)?;
             if let Some(last) = roads.iter().map(|road| road.number).max() {
                 let mut indexed = txn.open_table(TX_INDEXED)?;
                 let next = indexed.get(())?.map_or(0, |n| n.value()).max(last + 1);
@@ -339,7 +389,9 @@ impl History for RedbHistory {
             }
         }
         prune(&txn, keep_from)?;
-        Ok(txn.commit()?)
+        txn.commit()?;
+        METRICS.record_bytes.fetch_add(bytes, Relaxed);
+        Ok(())
     }
 
     fn road(&self, number: u64) -> Result<Option<Road>> {
@@ -378,8 +430,8 @@ impl History for RedbHistory {
         };
         let prefix = prefix(hash);
         // The latest road holding the transaction, as a later one replaces it.
-        for start in index_starts(txn.list_tables()?).into_iter().rev() {
-            let Some(index) = open(&txn, index_table(&index_name(start)))? else {
+        for span in read_spans(&txn)?.into_iter().rev() {
+            let Some(index) = open(&txn, index_table(&span.name()))? else {
                 continue;
             };
             for key in index.range((prefix, 0)..=(prefix, u64::MAX))?.rev() {
@@ -433,9 +485,9 @@ fn prune(txn: &redb::WriteTransaction, from: u64) -> Result<()> {
         road_txs.remove(number)?;
     }
     // A table goes once the next one starts at or below `from`.
-    for pair in index_starts(txn.list_tables()?).windows(2) {
-        if pair[1] <= from {
-            txn.delete_table(index_table(&index_name(pair[0])))?;
+    for pair in spans(txn)?.windows(2) {
+        if pair[1].start <= from {
+            txn.delete_table(index_table(&pair[0].name()))?;
         }
     }
     Ok(())
@@ -446,48 +498,220 @@ fn prefix(hash: &[u8; 32]) -> u64 {
     u64::from_be_bytes(*hash.first_chunk().expect("a hash has 8 bytes"))
 }
 
-fn index_name(start: u64) -> String {
-    format!("{TX_INDEX}{start}")
-}
-
 fn index_table(name: &str) -> TableDefinition<'_, (u64, u64), ()> {
     TableDefinition::new(name)
 }
 
-/// The first roads of the index tables, in order.
-fn index_starts(tables: impl IntoIterator<Item = UntypedTableHandle>) -> Vec<u64> {
-    let mut starts: Vec<u64> = tables
-        .into_iter()
-        .filter_map(|table| table.name().strip_prefix(TX_INDEX)?.parse().ok())
-        .collect();
-    starts.sort_unstable();
-    starts
+/// An index table: its first road and the road it ends before, which an
+/// older follower's tables don't name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Span {
+    start: u64,
+    end: Option<u64>,
 }
 
-/// The first road of the index table for road `number`, adding a table once
-/// the latest holds `span` roads.
-fn index_start(starts: &mut Vec<u64>, number: u64, span: u64) -> u64 {
-    let at = starts.partition_point(|&start| start <= number);
-    match at.checked_sub(1).map(|i| starts[i]) {
-        Some(start) if at < starts.len() || number - start < span => start,
-        _ => {
-            starts.insert(at, number);
-            number
+impl Span {
+    fn name(self) -> String {
+        match self.end {
+            Some(end) => format!("{TX_INDEX}{}_{end}", self.start),
+            None => format!("{TX_INDEX}{}", self.start),
         }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        let name = name.strip_prefix(TX_INDEX)?;
+        Some(match name.split_once('_') {
+            Some((start, end)) => Self {
+                start: start.parse().ok()?,
+                end: Some(end.parse().ok()?),
+            },
+            None => Self {
+                start: name.parse().ok()?,
+                end: None,
+            },
+        })
     }
 }
 
-/// Writes index keys of (table start, prefix, road).
-fn write_index(txn: &redb::WriteTransaction, mut keys: Vec<(u64, u64, u64)>) -> Result<()> {
+/// The index tables, in order of their first road, but for those a merge is
+/// `building`.
+fn index_spans(
+    tables: impl IntoIterator<Item = UntypedTableHandle>,
+    building: &[Span],
+) -> Vec<Span> {
+    let mut spans: Vec<Span> = tables
+        .into_iter()
+        .filter_map(|table| Span::parse(table.name()))
+        .filter(|span| !building.contains(span))
+        .collect();
+    spans.sort_unstable();
+    spans
+}
+
+/// The index tables a lookup reads, in order of their first road.
+fn spans(txn: &redb::WriteTransaction) -> Result<Vec<Span>> {
+    let building = building(Some(txn.open_table(TX_MERGES)?))?;
+    Ok(index_spans(txn.list_tables()?, &building))
+}
+
+fn read_spans(txn: &ReadTransaction) -> Result<Vec<Span>> {
+    let building = building(open(txn, TX_MERGES)?)?;
+    Ok(index_spans(txn.list_tables()?, &building))
+}
+
+/// The tables the merges in progress are building.
+fn building(merges: Option<impl ReadableTable<u64, (u64, u64)>>) -> Result<Vec<Span>> {
+    let Some(merges) = merges else {
+        return Ok(Vec::new());
+    };
+    merges
+        .iter()?
+        .map(|job| Ok(built(job?.1.value())))
+        .collect()
+}
+
+/// The table a merge of `start..end` builds.
+fn built((start, end): (u64, u64)) -> Span {
+    Span {
+        start,
+        end: Some(end),
+    }
+}
+
+/// The index table for road `number`, adding one that ends at the next
+/// multiple of `size` unless a table holds the road.
+fn span_for(spans: &mut Vec<Span>, number: u64, size: u64) -> Span {
+    let at = spans.partition_point(|span| span.start <= number);
+    let next = spans.get(at).map(|span| span.start);
+    if let Some(&span) = at.checked_sub(1).map(|i| &spans[i]) {
+        // An older follower's table holds the roads up to the next table.
+        if span.end.map_or(next.is_some(), |end| number < end) {
+            return span;
+        }
+    }
+    let end = (number - number % size).saturating_add(size);
+    let span = Span {
+        start: number,
+        end: Some(next.map_or(end, |next| next.min(end))),
+    };
+    spans.insert(at, span);
+    span
+}
+
+/// Writes index keys of (table, prefix, road).
+fn write_index(txn: &redb::WriteTransaction, mut keys: Vec<(Span, u64, u64)>) -> Result<()> {
     // In key order, so neighbouring keys share the pages they dirty.
     keys.sort_unstable();
     for table in keys.chunk_by(|a, b| a.0 == b.0) {
-        let mut index = txn.open_table(index_table(&index_name(table[0].0)))?;
+        let mut index = txn.open_table(index_table(&table[0].0.name()))?;
         for &(_, prefix, number) in table {
             index.insert((prefix, number), ())?;
         }
     }
     Ok(())
+}
+
+/// The tables a merge of `from..to` replaces: those it holds whole.
+fn sources(spans: &[Span], (from, to): (u64, u64)) -> Vec<Span> {
+    let first = spans.partition_point(|span| span.start < from);
+    spans[first..]
+        .iter()
+        .take_while(|span| span.start < to)
+        .filter(|span| span.end.is_some_and(|end| end <= to))
+        .copied()
+        .collect()
+}
+
+/// Copies up to `budget` keys into each merge in progress, tiers no longer
+/// kept included, and drops the tables a finished merge holds; then starts a
+/// merge for each idle tier whose roads are all recorded.
+fn merge(txn: &redb::WriteTransaction, tiers: &[u64], budget: u64) -> Result<()> {
+    let jobs = txn
+        .open_table(TX_MERGES)?
+        .iter()?
+        .map(|job| job.map(|(tier, job)| (tier.value(), job.value())))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for &(tier, job) in &jobs {
+        let spans = sources(&spans(txn)?, job);
+        if copy_keys(txn, &built(job).name(), &spans, budget)? {
+            for span in &spans {
+                txn.delete_table(index_table(&span.name()))?;
+            }
+            txn.open_table(TX_MERGES)?.remove(tier)?;
+        }
+    }
+    for &tier in tiers {
+        if jobs.iter().any(|&(busy, _)| busy == tier) {
+            continue;
+        }
+        // Filled from the next commit on: redb 3.1 can lose the whole
+        // database after a crash if one commit makes a table and drops it,
+        // and the tables merged can be as new as this commit.
+        if let Some(job) = next_merge(txn, tier)? {
+            txn.open_table(TX_MERGES)?.insert(tier, job)?;
+            txn.open_table(index_table(&built(job).name()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The next roads for a `tier` merge, from the first table it merges: roads
+/// all recorded, held by more than one table and by no merge in progress.
+fn next_merge(txn: &redb::WriteTransaction, tier: u64) -> Result<Option<(u64, u64)>> {
+    let jobs = txn
+        .open_table(TX_MERGES)?
+        .iter()?
+        .map(|job| job.map(|(_, job)| job.value()))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let spans = spans(txn)?;
+    let Some(last) = spans.last().map(|span| span.start) else {
+        return Ok(None);
+    };
+    Ok(spans.iter().find_map(|span| {
+        let from = span.start - span.start % tier;
+        let to = from.checked_add(tier)?;
+        let merged = sources(&spans, (from, to));
+        let ready = span.end.is_some_and(|end| end <= to)
+            && last >= to
+            && merged.len() > 1
+            && !jobs.iter().any(|&(f, t)| f < to && from < t);
+        ready.then(|| (merged[0].start, to))
+    }))
+}
+
+/// Copies the next `budget` keys of `spans`, in key order, to the end of
+/// table `to`, and tells whether none are left.
+fn copy_keys(txn: &redb::WriteTransaction, to: &str, spans: &[Span], budget: u64) -> Result<bool> {
+    use std::cmp::Reverse;
+    use std::ops::Bound;
+    let mut out = txn.open_table(index_table(to))?;
+    let after = out.last()?.map(|(key, _)| key.value());
+    let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+    let names: Vec<String> = spans.iter().map(|span| span.name()).collect();
+    let tables = names
+        .iter()
+        .map(|name| txn.open_table(index_table(name)))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut keys = tables
+        .iter()
+        .map(|table| table.range::<(u64, u64)>((from, Bound::Unbounded)))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut heap = std::collections::BinaryHeap::new();
+    for (i, keys) in keys.iter_mut().enumerate() {
+        if let Some(key) = keys.next() {
+            heap.push(Reverse((key?.0.value(), i)));
+        }
+    }
+    for _ in 0..budget {
+        let Some(Reverse((key, i))) = heap.pop() else {
+            break;
+        };
+        out.insert(key, ())?;
+        if let Some(key) = keys[i].next() {
+            heap.push(Reverse((key?.0.value(), i)));
+        }
+    }
+    Ok(heap.is_empty())
 }
 
 /// Indexes the transactions of roads recorded without index keys, as by a
@@ -499,16 +723,16 @@ fn index_txs(db: &redb::Database, span: u64, batch: usize) -> Result<()> {
             .open_table(TX_INDEXED)?
             .get(())?
             .map_or(0, |n| n.value());
-        let mut starts = index_starts(txn.list_tables()?);
+        let mut spans = spans(&txn)?;
         let mut keys = Vec::new();
         let mut next = None;
         for row in txn.open_table(ROAD_TXS)?.range(from..)? {
             let (number, hashes) = row?;
             let number = number.value();
-            let start = index_start(&mut starts, number, span);
+            let span = span_for(&mut spans, number, span);
             let hashes = hashes.value();
             let hashes = hashes.as_chunks::<32>().0.iter();
-            keys.extend(hashes.map(|hash| (start, prefix(hash), number)));
+            keys.extend(hashes.map(|hash| (span, prefix(hash), number)));
             next = Some(number + 1);
             if keys.len() >= batch {
                 break;
@@ -623,10 +847,7 @@ fn put_tip(
     Ok(())
 }
 
-const READ: &str = "reading the state database";
-
-/// The rows as of one save. A read that fails panics: execution cannot go
-/// on without the row, and the save it would build on stays whole.
+/// The rows as of one save.
 struct Snapshot(ReadOnlyTable<&'static [u8], &'static [u8]>);
 
 fn snapshot(txn: &ReadTransaction) -> Result<Arc<dyn Rows>> {
@@ -634,42 +855,62 @@ fn snapshot(txn: &ReadTransaction) -> Result<Arc<dyn Rows>> {
 }
 
 impl Rows for Snapshot {
-    fn get(&self, key: &[u8]) -> Option<Row> {
-        let row = self.0.get(key).expect(READ)?;
-        Some(decode(row.value()).expect(READ))
+    fn get(&self, key: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
+        self.0
+            .get(key)
+            .map_err(StateReadError::new)?
+            .map(|row| decode(key, row.value()).map_err(StateReadError::new))
+            .transpose()
     }
 
-    fn prefixed(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Row)> {
-        let rows = self.0.range(prefix..).expect(READ).map(|r| r.expect(READ));
-        rows.take_while(|(key, _)| key.value().starts_with(prefix))
-            .map(|(key, row)| (key.value().to_vec(), decode(row.value()).expect(READ)))
-            .collect()
+    fn prefixed(&self, prefix: &[u8]) -> std::result::Result<Vec<(Vec<u8>, Row)>, StateReadError> {
+        let mut rows = Vec::new();
+        for entry in self.0.range(prefix..).map_err(StateReadError::new)? {
+            let (key, row) = entry.map_err(StateReadError::new)?;
+            if !key.value().starts_with(prefix) {
+                break;
+            }
+            rows.push((
+                key.value().to_vec(),
+                decode(key.value(), row.value()).map_err(StateReadError::new)?,
+            ));
+        }
+        Ok(rows)
     }
 
-    fn each(&self, f: seth_executor::Visit<'_>) -> std::result::Result<(), String> {
-        for entry in self.0.iter().map_err(|e| e.to_string())? {
-            let (key, row) = entry.map_err(|e| e.to_string())?;
-            f(
-                key.value(),
-                &decode(row.value()).map_err(|e| e.to_string())?,
-            )?;
+    fn each(&self, f: Visit<'_>) -> std::result::Result<(), VisitError> {
+        let read_error = |error| VisitError::Read(StateReadError::new(error));
+        for entry in self.0.iter().map_err(read_error)? {
+            let (key, row) = entry.map_err(read_error)?;
+            let row = decode(key.value(), row.value())
+                .map_err(|error| VisitError::Read(StateReadError::new(error)))?;
+            f(key.value(), &row).map_err(VisitError::Visitor)?;
         }
         Ok(())
     }
 }
 
-fn decode(row: &[u8]) -> Result<Row> {
-    let (&database, value) = row.split_first().ok_or("empty row")?;
-    Ok((database_of(database)?, value.to_vec()))
+fn decode(key: &[u8], row: &[u8]) -> std::result::Result<Row, Error> {
+    let (&database, value) = row
+        .split_first()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "empty row"))?;
+    let database = database_of(database)?;
+    if !valid_row_length(database, value.len())
+        || value.first() != Some(&0)
+        || crate::import::database_of(key) != Some(database)
+    {
+        return Err(Error::new(ErrorKind::InvalidData, "malformed stored row"));
+    }
+    Ok((database, value.to_vec()))
 }
 
-pub(crate) fn database_of(byte: u8) -> Result<Database> {
+pub(crate) fn database_of(byte: u8) -> std::result::Result<Database, Error> {
     Ok(match byte {
         0 => Database::Account,
         1 => Database::Code,
         2 => Database::Storage,
         3 => Database::Misc,
-        _ => return Err("unknown database".into()),
+        _ => return Err(Error::new(ErrorKind::InvalidData, "unknown database")),
     })
 }
 
@@ -699,8 +940,39 @@ pub(crate) fn hashes<const N: usize>(bytes: &[u8]) -> Result<[[u8; 32]; N]> {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+
     use super::*;
     use crate::history::tests::road;
+
+    #[test]
+    fn snapshot_reads_report_a_malformed_row() {
+        let dir = env::temp_dir().join(format!("seth-malformed-row-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = redb::Database::create(dir.join("state.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut rows = txn.open_table(ROWS).unwrap();
+            rows.insert(b"evm/short".as_slice(), &[0; 12][..]).unwrap();
+        }
+        txn.commit().unwrap();
+
+        let read = db.begin_read().unwrap();
+        let snapshot = snapshot(&read).unwrap();
+        assert!(snapshot.get(b"evm/absent").unwrap().is_none());
+        assert!(snapshot.get(b"evm/short").is_err());
+        assert!(snapshot.prefixed(b"evm/").is_err());
+        assert!(matches!(
+            snapshot.each(&mut |_, _| panic!("invalid row visited")),
+            Err(VisitError::Read(_))
+        ));
+
+        drop(snapshot);
+        drop(read);
+        drop(db);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn keeps_only_the_retained_roads_on_opening() {
@@ -751,7 +1023,10 @@ mod tests {
             let (found, index) = history.tx(&road.receipts[0].tx_hash).unwrap().unwrap();
             assert_eq!((found.number, index), (road.number, 0));
         }
-        let starts = || index_starts(history.db.begin_read().unwrap().list_tables().unwrap());
+        let starts = || {
+            let spans = read_spans(&history.db.begin_read().unwrap()).unwrap();
+            spans.iter().map(|span| span.start).collect::<Vec<_>>()
+        };
         assert_eq!(starts(), [2, 4]);
         // Road 2's keys stay in its table with road 3's, but no longer match.
         history.record(&[], 3).unwrap();
@@ -763,7 +1038,12 @@ mod tests {
         assert_eq!(found.number, 4);
         assert_eq!(starts(), [4]);
         let txn = history.db.begin_read().unwrap();
-        let index = txn.open_table(index_table(&index_name(4))).unwrap();
+        let table = Span {
+            start: 4,
+            end: Some(6),
+        }
+        .name();
+        let index = txn.open_table(index_table(&table)).unwrap();
         let keys: Vec<_> = index
             .iter()
             .unwrap()
@@ -791,7 +1071,7 @@ mod tests {
             txn.commit().unwrap();
         };
         let txn = history.db.begin_write().unwrap();
-        txn.delete_table(index_table(&index_name(4))).unwrap();
+        txn.delete_table(index_table(&table)).unwrap();
         txn.delete_table(TX_INDEXED).unwrap();
         txn.commit().unwrap();
         let (later, last) = (road(5), road(6));
@@ -806,6 +1086,198 @@ mod tests {
         let history = RedbHistory::open(&dir, keep).unwrap();
         let (found, _) = history.tx(&last.receipts[0].tx_hash).unwrap().unwrap();
         assert_eq!(found.number, 6);
+        drop(history);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A history of two-road index tables, merged four and then sixteen
+    /// roads at a time.
+    fn small_tiers(dir: &Path) -> RedbHistory {
+        let mut history = RedbHistory::open(dir, Retention::ALL).unwrap();
+        history.span = 2;
+        history.tiers = vec![4, 16];
+        history
+    }
+
+    /// Checks that each hash of `roads` finds its latest road, as each
+    /// road's first hash is the next road's second.
+    fn finds_latest(history: &RedbHistory, roads: std::ops::RangeInclusive<u64>) {
+        let mut latest = BTreeMap::new();
+        for number in roads {
+            for (index, receipt) in road(number).receipts.iter().enumerate() {
+                latest.insert(receipt.tx_hash, (number, index));
+            }
+        }
+        for (hash, want) in latest {
+            let (found, index) = history.tx(&hash).unwrap().unwrap();
+            assert_eq!((found.number, index), want);
+        }
+    }
+
+    /// The roads tier 16's merge covers and the keys it has copied.
+    fn merging(history: &RedbHistory) -> Option<((u64, u64), u64)> {
+        let txn = history.db.begin_read().unwrap();
+        let job = open(&txn, TX_MERGES).unwrap()?.get(16).unwrap()?.value();
+        let copied = txn.open_table(index_table(&built(job).name())).unwrap();
+        Some((job, copied.len().unwrap()))
+    }
+
+    #[test]
+    fn resumes_a_merge_after_a_crash() {
+        const DIR: &str = "SETH_FOLLOW_MERGE_CRASH_DIR";
+        if let Some(dir) = env::var_os(DIR) {
+            let history = small_tiers(Path::new(&dir));
+            let mut number = 1;
+            while merging(&history).is_none_or(|(_, copied)| copied == 0) {
+                number += 1;
+                history.record(&[road(number)], 0).unwrap();
+            }
+            history.sync().unwrap();
+            // Roads and merged keys after the last sync, so never durable.
+            history.record(&[road(number + 1)], 0).unwrap();
+            std::process::abort();
+        }
+        let dir = env::temp_dir().join(format!("seth-merge-crash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", "store::tests::resumes_a_merge_after_a_crash"])
+            .env(DIR, &dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        let history = small_tiers(&dir);
+        let txn = history.db.begin_read().unwrap();
+        let last = txn
+            .open_table(ROADS)
+            .unwrap()
+            .last()
+            .unwrap()
+            .unwrap()
+            .0
+            .value();
+        drop(txn);
+        let (job, copied) = merging(&history).unwrap();
+        assert!(copied > 0 && job.1 <= last, "{job:?} {copied} {last}");
+        finds_latest(&history, 2..=last);
+        for number in last + 1..=last + 8 {
+            history.record(&[road(number)], 0).unwrap();
+            finds_latest(&history, 2..=number);
+        }
+        assert!(merging(&history).is_none_or(|(next, _)| next != job));
+        let spans = read_spans(&history.db.begin_read().unwrap()).unwrap();
+        assert!(spans.contains(&Span {
+            start: 2,
+            end: Some(job.1),
+        }));
+        drop(history);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tiers_bound_the_tables_of_each() {
+        assert_eq!(tiers(16, 25_000), [1_024]);
+        let all = tiers(TABLE_ROADS, Retention::ALL.roads.div_ceil(INDEX_TABLES));
+        assert_eq!(all.len(), 9);
+        assert!(all.windows(2).all(|pair| pair[1] == pair[0] * FANOUT));
+    }
+
+    #[test]
+    fn finishes_a_merge_of_a_tier_no_longer_kept() {
+        let dir = env::temp_dir().join(format!("seth-tx-untiered-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let history = small_tiers(&dir);
+        let mut number = 1;
+        while merging(&history).is_none_or(|(_, copied)| copied == 0) {
+            number += 1;
+            history.record(&[road(number)], 0).unwrap();
+        }
+        let (job, _) = merging(&history).unwrap();
+        drop(history);
+        let mut history = small_tiers(&dir);
+        history.tiers = vec![4];
+        for number in number + 1..=number + 8 {
+            history.record(&[road(number)], 0).unwrap();
+            finds_latest(&history, 2..=number);
+        }
+        assert_eq!(merging(&history), None);
+        let spans = read_spans(&history.db.begin_read().unwrap()).unwrap();
+        assert!(spans.contains(&built(job)), "{spans:?}");
+        drop(history);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn merges_index_tables_and_finds_what_they_found() {
+        let dir = env::temp_dir().join(format!("seth-tx-merge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut history = small_tiers(&dir);
+        // An older follower's table, which stays as it is.
+        history.record(&[road(1)], 0).unwrap();
+        let txn = history.db.begin_write().unwrap();
+        let new = Span {
+            start: 1,
+            end: Some(2),
+        };
+        let old = Span {
+            start: 1,
+            end: None,
+        };
+        txn.rename_table(index_table(&new.name()), index_table(&old.name()))
+            .unwrap();
+        txn.commit().unwrap();
+        let spans = |history: &RedbHistory| read_spans(&history.db.begin_read().unwrap()).unwrap();
+        for number in 2..=60 {
+            history.record(&[road(number)], 0).unwrap();
+            finds_latest(&history, 1..=number);
+            if number == 30 {
+                drop(history);
+                history = small_tiers(&dir);
+            }
+        }
+        let starts: Vec<_> = spans(&history).iter().map(|s| (s.start, s.end)).collect();
+        assert_eq!(
+            starts,
+            [
+                (1, None),
+                (2, Some(16)),
+                (16, Some(32)),
+                (32, Some(48)),
+                (48, Some(52)),
+                (52, Some(56)),
+                // Merging into 56..60, which lookups skip until it is done.
+                (56, Some(58)),
+                (58, Some(60)),
+                (60, Some(62)),
+            ]
+        );
+        let txn = history.db.begin_read().unwrap();
+        let index = txn.open_table(index_table("tx_index_16_32")).unwrap();
+        let keys: Vec<_> = index
+            .iter()
+            .unwrap()
+            .map(|r| r.unwrap().0.value())
+            .collect();
+        let mut want: Vec<_> = (16..32)
+            .flat_map(|n| {
+                road(n)
+                    .receipts
+                    .into_iter()
+                    .map(move |r| (prefix(&r.tx_hash), n))
+            })
+            .collect();
+        want.sort_unstable();
+        assert_eq!(keys, want);
+        drop((index, txn));
+        // Pruning drops a table, merged or not, once the next starts at or
+        // below the first road kept.
+        history.record(&[], 40).unwrap();
+        finds_latest(&history, 40..=60);
+        assert_eq!(spans(&history)[0], built((32, 48)));
         drop(history);
         fs::remove_dir_all(&dir).unwrap();
     }

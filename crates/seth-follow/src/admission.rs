@@ -2,20 +2,25 @@
 //! a view published after each road, so none of them waits for the chain
 //! while it extends or saves.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::iter;
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, PoisonError, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
+use std::time::Instant;
 
 use alloy_primitives::{Address, U256};
-use seth_executor::{ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows};
+use seth_engine::{InvalidTransaction, SpecId};
+use seth_executor::{
+    ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
+};
 use seth_giga::autobahn::Alloc;
-use seth_state_layout::flat::AccountRow;
+use seth_state_layout::flat::{self, AccountRow};
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX};
 use seth_validator::mempool::{Refused, Tx};
 use seth_validator::node::Node;
 
+use crate::metrics::METRICS;
 use crate::{Routes, REFUSAL};
 
 /// Layers past which a view's layers are merged into one.
@@ -25,6 +30,58 @@ const LAYERS: usize = 16;
 const ACCOUNT: [u8; 5] = [b'e', b'v', b'm', b'/', NONCE_PREFIX];
 /// The physical key of a code row, before its address.
 const CODE: [u8; 5] = [b'e', b'v', b'm', b'/', CODE_PREFIX];
+
+/// How many senders [`Senders`] keeps before it forgets the oldest: about
+/// four seconds of admissions at 60k transactions a second.
+const KEPT_SENDERS: usize = 1 << 18;
+/// How many locks [`Senders`] spreads its senders across.
+const SENDER_SHARDS: usize = 16;
+
+/// The senders of transactions this node admitted, by transaction hash, so
+/// decoding a road that holds them need not recover them again.
+pub struct Senders {
+    shards: [Mutex<KeptSenders>; SENDER_SHARDS],
+}
+
+#[derive(Default)]
+struct KeptSenders {
+    senders: HashMap<[u8; 32], [u8; 20]>,
+    /// The hashes kept, oldest first; a taken one stays until it is the oldest.
+    order: VecDeque<[u8; 32]>,
+}
+
+impl Default for Senders {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::default()),
+        }
+    }
+}
+
+impl Senders {
+    pub fn keep(&self, hash: [u8; 32], sender: [u8; 20]) {
+        let mut kept = self.shard(&hash);
+        if kept.senders.insert(hash, sender).is_some() {
+            return;
+        }
+        if kept.order.len() == KEPT_SENDERS / SENDER_SHARDS {
+            if let Some(oldest) = kept.order.pop_front() {
+                kept.senders.remove(&oldest);
+            }
+        }
+        kept.order.push_back(hash);
+    }
+
+    /// The sender kept for `hash`, which it forgets.
+    pub fn take(&self, hash: &[u8; 32]) -> Option<[u8; 20]> {
+        self.shard(hash).senders.remove(hash)
+    }
+
+    fn shard(&self, hash: &[u8; 32]) -> std::sync::MutexGuard<'_, KeptSenders> {
+        let shard = &self.shards[usize::from(hash[0]) % SENDER_SHARDS];
+        shard.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 /// The account and code rows some state changes, by address.
 #[derive(Default)]
@@ -74,31 +131,38 @@ struct View {
 }
 
 impl View {
-    fn account(&self, address: &[u8; 20]) -> Option<AccountRow> {
+    fn account(&self, address: &[u8; 20]) -> Result<Option<AccountRow>, StateReadError> {
         if let Some(row) = self.layers.iter().rev().find_map(|l| l.rows.get(address)) {
-            return *row;
+            return Ok(*row);
         }
-        AccountRow::parse(&self.base_row(&ACCOUNT, address)?)
+        Ok(self
+            .base_row(&flat::account_row_key(address))?
+            .as_deref()
+            .and_then(AccountRow::parse))
     }
 
     /// Whether `address` has code, which makes it an account even without
     /// an account row.
-    fn has_code(&self, address: &[u8; 20]) -> bool {
+    fn has_code(&self, address: &[u8; 20]) -> Result<bool, StateReadError> {
         if let Some(code) = self.layers.iter().rev().find_map(|l| l.code.get(address)) {
-            return *code;
+            return Ok(*code);
         }
-        self.base_row(&CODE, address)
-            .is_some_and(|row| has_code(&row))
+        Ok(self
+            .base_row(&flat::code_row_key(address))?
+            .is_some_and(|row| has_code(&row)))
     }
 
-    fn base_row(&self, prefix: &[u8; 5], address: &[u8; 20]) -> Option<Vec<u8>> {
-        let key = [&prefix[..], address].concat();
-        Some(self.base.as_ref()?.get(&key)?.1)
+    fn base_row(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateReadError> {
+        let Some(base) = &self.base else {
+            return Ok(None);
+        };
+        Ok(base.get(key)?.map(|(_, value)| value))
     }
 
-    fn nonce(&self, address: &[u8; 20]) -> u64 {
-        self.account(address)
-            .map_or(0, |row| u64::from_be_bytes(row.nonce))
+    fn nonce(&self, address: &[u8; 20]) -> Result<u64, StateReadError> {
+        Ok(self
+            .account(address)?
+            .map_or(0, |row| u64::from_be_bytes(row.nonce)))
     }
 
     fn merged(&self) -> Accounts {
@@ -240,6 +304,20 @@ pub struct Gate {
     pub validator: Option<Arc<Node>>,
     pub routes: Arc<Routes>,
     pub published: Arc<Published>,
+    pub senders: Arc<Senders>,
+}
+
+/// Runs `admit` on a transaction taken at `started`, counting it and the time
+/// since if it refuses the transaction.
+fn counted(
+    started: Instant,
+    admit: impl FnOnce() -> Result<[u8; 32], String>,
+) -> Result<[u8; 32], String> {
+    let admitted = admit();
+    if admitted.is_err() {
+        METRICS.refused(started);
+    }
+    admitted
 }
 
 impl seth_rpc::Admission for Gate {
@@ -252,10 +330,54 @@ impl seth_rpc::Admission for Gate {
         self.routes.get(&owner).cloned()
     }
 
-    fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String> {
-        let node = self.validator.as_ref().ok_or(REFUSAL)?;
-        // Giga roads execute at a zero base fee.
-        let tx = seth_executor::admit(&raw, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
+    fn submit(&self, raw: Vec<u8>, started: Instant) -> Result<[u8; 32], String> {
+        counted(started, || {
+            let node = self.validator.as_ref().ok_or(REFUSAL)?;
+            // Giga roads execute at a zero base fee.
+            let tx = seth_executor::admit(&raw, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
+            self.pool(node, raw, tx)
+        })
+    }
+
+    fn submit_signed(&self, tx: Signed, started: Instant) -> Result<[u8; 32], String> {
+        counted(started, || {
+            let node = self.validator.as_ref().ok_or(REFUSAL)?;
+            let (raw, tx) = tx.into_parts();
+            let tx =
+                seth_executor::admit_decoded(tx, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
+            self.pool(node, raw, tx)
+        })
+    }
+
+    fn nonce(&self, sender: &[u8; 20]) -> Result<u64, StateReadError> {
+        self.published.load().nonce(sender)
+    }
+
+    fn pending_nonce(&self, sender: &[u8; 20]) -> Result<u64, StateReadError> {
+        loop {
+            let view = self.published.load();
+            let executed = view.nonce(sender)?;
+            let Some(node) = &self.validator else {
+                return Ok(executed);
+            };
+            if let Some(nonce) = node.pending_nonce(sender, executed, view.next) {
+                return Ok(nonce);
+            }
+        }
+    }
+
+    fn balance(&self, address: Address) -> Result<U256, StateReadError> {
+        self.balance_in(&self.published.load(), address)
+    }
+}
+
+impl Gate {
+    /// Puts `tx`, which is `raw` checked for this node's lane, in `node`'s pool.
+    fn pool(&self, node: &Node, raw: Vec<u8>, tx: DecodedTx) -> Result<[u8; 32], String> {
+        if !tx.is_protected() {
+            return Err("unprotected Ethereum transaction".into());
+        }
+        check_intrinsic_gas(&tx, self.evm.spec)?;
         let gas = tx.gas_limit();
         let cost = cost(&tx)?;
         // A view read before a road that the pool has since seen execute is
@@ -270,8 +392,14 @@ impl seth_rpc::Admission for Gate {
                 gas_wanted: gas,
                 gas_estimated: gas,
             };
-            match node.submit(pending, view.nonce(&tx.sender), view.next) {
-                Ok(()) => return Ok(tx.hash),
+            let nonce = view
+                .nonce(&tx.sender)
+                .map_err(|_| "reading the state database")?;
+            match node.submit(pending, nonce, view.next) {
+                Ok(()) => {
+                    self.senders.keep(tx.hash, tx.sender);
+                    return Ok(tx.hash);
+                }
                 Err(Refused::Stale) => {}
                 Err(refused) => break refused,
             }
@@ -284,48 +412,27 @@ impl seth_rpc::Admission for Gate {
         })
     }
 
-    fn nonce(&self, sender: &[u8; 20]) -> u64 {
-        self.published.load().nonce(sender)
-    }
-
-    fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
-        loop {
-            let view = self.published.load();
-            let executed = view.nonce(sender);
-            let Some(node) = &self.validator else {
-                return executed;
-            };
-            if let Some(nonce) = node.pending_nonce(sender, executed, view.next) {
-                return nonce;
-            }
-        }
-    }
-
-    fn balance(&self, address: Address) -> U256 {
-        self.balance_in(&self.published.load(), address)
-    }
-}
-
-impl Gate {
     /// The balance of `address` in `view`, or what an absent account holds:
     /// its `evm_alloc` balance until the alloc's road has executed.
-    fn balance_in(&self, view: &View, address: Address) -> U256 {
-        if let Some(row) = view.account(address.as_ref()) {
-            return U256::from_be_bytes(row.balance);
+    fn balance_in(&self, view: &View, address: Address) -> Result<U256, StateReadError> {
+        if let Some(row) = view.account(address.as_ref())? {
+            return Ok(U256::from_be_bytes(row.balance));
         }
-        if view.has_code(address.as_ref()) {
-            return U256::ZERO;
+        if view.has_code(address.as_ref())? {
+            return Ok(U256::ZERO);
         }
         let absent = match &self.alloc {
             Some(alloc) if view.next <= alloc.height => alloc.balance(address),
             _ => self.missing_account_balance,
         };
-        absent.unwrap_or(U256::ZERO)
+        Ok(absent.unwrap_or(U256::ZERO))
     }
 
     /// Refuses a sender whose balance in `view` is below `cost`.
     fn check_pays(&self, view: &View, sender: Address, cost: U256) -> Result<(), String> {
-        let balance = self.balance_in(view, sender);
+        let balance = self
+            .balance_in(view, sender)
+            .map_err(|_| "reading the state database")?;
         if balance < cost {
             return Err(format!(
                 "insufficient funds for gas * price + value: address {} have {balance} want {cost}",
@@ -333,6 +440,27 @@ impl Gate {
             ));
         }
         Ok(())
+    }
+}
+
+/// Refuses `tx` when its gas limit is below the intrinsic gas, or the
+/// EIP-7623 calldata floor, that `spec` charges it before it runs.
+fn check_intrinsic_gas(tx: &DecodedTx, spec: SpecId) -> Result<(), String> {
+    match seth_engine::initial_gas(tx, spec) {
+        Ok(_) => Ok(()),
+        Err(InvalidTransaction::CallGasCostMoreThanGasLimit {
+            gas_limit,
+            initial_gas,
+        }) => Err(format!(
+            "intrinsic gas too low: have {gas_limit}, want {initial_gas}"
+        )),
+        Err(InvalidTransaction::GasFloorMoreThanGasLimit {
+            gas_floor,
+            gas_limit,
+        }) => Err(format!(
+            "insufficient gas for floor data gas cost: have {gas_limit}, want {gas_floor}"
+        )),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -381,7 +509,7 @@ mod tests {
         let published = Published::new();
         let mut state = with_nonce(1);
         published.reset(&state, 2);
-        assert_eq!(published.load().nonce(&[1; 20]), 1);
+        assert_eq!(published.load().nonce(&[1; 20]).unwrap(), 1);
         for nonce in 2..2 + 2 * LAYERS as u64 {
             published.road(rows([1; 20], row(nonce)), nonce + 1);
         }
@@ -389,26 +517,64 @@ mod tests {
             published.merge();
         }
         let view = published.load();
-        assert_eq!((view.nonce(&[1; 20]), view.next), (33, 34));
+        assert_eq!((view.nonce(&[1; 20]).unwrap(), view.next), (33, 34));
         published.road(rows([1; 20], None), 35);
-        assert_eq!(published.load().nonce(&[1; 20]), 0);
+        assert_eq!(published.load().nonce(&[1; 20]).unwrap(), 0);
 
         // A saved layer is read through until the store holds it.
         let layer = state.freeze();
         published.reset(&state, 35);
-        assert_eq!(published.load().nonce(&[1; 20]), 1);
+        assert_eq!(published.load().nonce(&[1; 20]).unwrap(), 1);
         let saved: Arc<dyn Rows> = with_nonce(5).freeze();
         published.unfreeze(&with_nonce(6).freeze(), saved.clone());
-        assert_eq!(published.load().nonce(&[1; 20]), 1);
+        assert_eq!(published.load().nonce(&[1; 20]).unwrap(), 1);
         published.unfreeze(&layer, saved);
-        assert_eq!(published.load().nonce(&[1; 20]), 5);
+        assert_eq!(published.load().nonce(&[1; 20]).unwrap(), 5);
 
         // Layers a reset dropped are not merged back.
         published.road(rows([1; 20], row(7)), 36);
         let view = published.load();
         published.reset(&state, 36);
         published.replace(&view, view.merged());
-        assert_eq!(published.load().nonce(&[1; 20]), 1);
+        assert_eq!(published.load().nonce(&[1; 20]).unwrap(), 1);
+    }
+
+    #[test]
+    fn keeps_the_newest_senders() {
+        let senders = Senders::default();
+        let per_shard = KEPT_SENDERS / SENDER_SHARDS;
+        let hash = |i: usize| {
+            let mut hash = [0; 32];
+            hash[1..9].copy_from_slice(&i.to_be_bytes());
+            hash
+        };
+        for i in 0..=per_shard {
+            senders.keep(hash(i), [1; 20]);
+        }
+        assert_eq!(senders.take(&hash(0)), None);
+        assert_eq!(senders.take(&hash(1)), Some([1; 20]));
+        assert_eq!(senders.take(&hash(1)), None);
+        let kept = senders.shard(&hash(0));
+        assert_eq!(
+            (kept.senders.len(), kept.order.len()),
+            (per_shard - 1, per_shard)
+        );
+    }
+
+    #[test]
+    fn keeps_a_hash_kept_twice_once() {
+        let senders = Senders::default();
+        let hash = |i: usize| {
+            let mut hash = [0; 32];
+            hash[1..9].copy_from_slice(&i.to_be_bytes());
+            hash
+        };
+        senders.keep(hash(0), [1; 20]);
+        senders.keep(hash(0), [1; 20]);
+        for i in 1..KEPT_SENDERS / SENDER_SHARDS {
+            senders.keep(hash(i), [2; 20]);
+        }
+        assert_eq!(senders.take(&hash(0)), Some([1; 20]));
     }
 
     const SENDER: Address = Address::repeat_byte(0xaa);
@@ -421,6 +587,7 @@ mod tests {
             validator: None,
             routes: Arc::default(),
             published: Published::new(),
+            senders: Arc::default(),
         }
     }
 
@@ -449,6 +616,54 @@ mod tests {
             hash: [0; 32],
             sender: SENDER.into_array(),
             tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+        }
+    }
+
+    #[test]
+    fn refuses_gas_below_intrinsic_gas_or_the_calldata_floor() {
+        let to = TxKind::Call(Address::ZERO);
+        // 100 non-zero bytes cost 21_000+16*100 intrinsic gas and a
+        // 21_000+10*4*100 calldata floor.
+        let calldata = vec![0xff; 100];
+        for (gas_limit, kind, input, refusal) in [
+            (
+                20_999,
+                to,
+                vec![],
+                Some("intrinsic gas too low: have 20999, want 21000"),
+            ),
+            (21_000, to, vec![], None),
+            (
+                52_999,
+                TxKind::Create,
+                vec![],
+                Some("intrinsic gas too low: have 52999, want 53000"),
+            ),
+            (53_000, TxKind::Create, vec![], None),
+            (
+                24_999,
+                to,
+                calldata.clone(),
+                Some("insufficient gas for floor data gas cost: have 24999, want 25000"),
+            ),
+            (25_000, to, calldata, None),
+        ] {
+            let tx = TxEip1559 {
+                gas_limit,
+                to: kind,
+                input: input.into(),
+                ..Default::default()
+            };
+            let tx = DecodedTx {
+                hash: [0; 32],
+                sender: SENDER.into_array(),
+                tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+            };
+            assert_eq!(
+                check_intrinsic_gas(&tx, SpecId::PRAGUE),
+                refusal.map_or(Ok(()), |r| Err(r.into())),
+                "gas limit {gas_limit}"
+            );
         }
     }
 

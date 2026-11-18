@@ -10,7 +10,7 @@ pub mod staking;
 pub mod upgrade;
 
 use alloy_primitives::Address;
-use seth_engine::{Env, NativeCall, NativeOutcome, NativeState, Natives};
+use seth_engine::{Env, HookError, NativeCall, NativeOutcome, NativeState, Natives};
 
 pub use upgrade::Upgrades;
 
@@ -63,16 +63,15 @@ impl Natives for Governance {
         }
     }
 
-    fn begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), String> {
-        let notices = upgrade::begin_block(&self.upgrades, state, env.number, false)
-            .map_err(|halt| halt.to_string())?;
+    fn begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
+        let notices = upgrade::begin_block(&self.upgrades, state, env.number, false)?;
         for notice in notices {
             eprintln!("block {}: upgrade: {notice}", env.number);
         }
         Ok(())
     }
 
-    fn end_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), String> {
+    fn end_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
         gov::write_genesis(state, &self.genesis, env.number)?;
         for failure in gov::end_block(&self.electorate, state, env.number, env.timestamp) {
             let mut message = failure.message;

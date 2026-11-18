@@ -10,7 +10,9 @@ use alloy_primitives::{Address, B256, U256};
 use rayon::prelude::*;
 use revm::primitives::KECCAK_EMPTY;
 use revm::state::{AccountInfo, Bytecode};
-use seth_engine::{AccountChange, PreState};
+use seth_engine::{AccountChange, EngineError, PreState, StateReadError};
+
+use crate::MemoryError;
 
 const SHARDS: usize = 64;
 
@@ -46,7 +48,7 @@ pub(crate) enum Location {
     Reset(Address),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) enum Entry {
     /// The writer is re-executing; readers wait for it.
     Estimate,
@@ -172,9 +174,13 @@ impl<'a> Memory<'a> {
             .insert(location);
     }
 
-    /// The highest entry of `location` below `tx`, or `Err` with the
-    /// transaction to wait for.
-    fn latest(&self, location: Location, tx: usize) -> Result<Option<(usize, Entry)>, usize> {
+    /// Reads the highest entry of `location` below `tx` while it is locked.
+    fn latest<T>(
+        &self,
+        location: Location,
+        tx: usize,
+        read: impl FnOnce(&Entry) -> T,
+    ) -> Result<Option<(usize, T)>, MemoryError> {
         let shard = self
             .shard(&location)
             .read()
@@ -183,8 +189,8 @@ impl<'a> Memory<'a> {
             .get(&location)
             .and_then(|versions| versions.below(tx).last())
         {
-            Some((writer, Entry::Estimate)) => Err(*writer),
-            Some((writer, entry)) => Ok(Some((*writer, entry.clone()))),
+            Some((writer, Entry::Estimate)) => Err(MemoryError::Blocked(*writer)),
+            Some((writer, entry)) => Ok(Some((*writer, read(entry)))),
             None => Ok(None),
         }
     }
@@ -195,11 +201,19 @@ impl<'a> Memory<'a> {
         &self,
         address: Address,
         tx: usize,
-    ) -> Result<Option<AccountInfo>, usize> {
-        let (writer, info) = match self.latest(Location::Account(address), tx)? {
-            Some((writer, Entry::Account(info))) => (Some(writer), info),
-            Some(_) => unreachable!("account location holds accounts"),
-            None => (None, self.pre.account_without_code(address)),
+    ) -> Result<Option<AccountInfo>, MemoryError> {
+        let latest = self.latest(Location::Account(address), tx, |entry| match entry {
+            Entry::Account(info) => info.clone(),
+            _ => unreachable!("account location holds accounts"),
+        })?;
+        let (writer, info) = match latest {
+            Some((writer, info)) => (Some(writer), info),
+            None => (
+                None,
+                self.pre
+                    .account_without_code(address)
+                    .map_err(MemoryError::State)?,
+            ),
         };
         if address != self.coinbase {
             return Ok(info);
@@ -209,38 +223,44 @@ impl<'a> Memory<'a> {
         for (index, fee) in self.fees[from..tx.min(self.fees.len())].iter().enumerate() {
             match *fee.lock().unwrap_or_else(|e| e.into_inner()) {
                 Fee::None => {}
-                Fee::Estimate => return Err(from + index),
+                Fee::Estimate => return Err(MemoryError::Blocked(from + index)),
                 Fee::Paid(amount) => credit += amount,
             }
         }
         Ok(with_credit(info, credit))
     }
 
-    pub(crate) fn storage(&self, address: Address, slot: U256, tx: usize) -> Result<U256, usize> {
-        let written = self.latest(Location::Slot(address, slot), tx)?;
+    pub(crate) fn storage(
+        &self,
+        address: Address,
+        slot: U256,
+        tx: usize,
+    ) -> Result<U256, MemoryError> {
+        let written = self.latest(Location::Slot(address, slot), tx, |entry| match entry {
+            Entry::Slot(value) => Some(*value),
+            _ => None,
+        })?;
         let reset = if self.resets.load(Ordering::SeqCst) {
-            self.latest(Location::Reset(address), tx)?
+            self.latest(Location::Reset(address), tx, |_| ())?
                 .map(|(writer, _)| writer)
         } else {
             None
         };
-        Ok(match (written, reset) {
-            (Some((writer, Entry::Slot(value))), reset) if reset.is_none_or(|r| writer >= r) => {
-                value
-            }
-            (_, Some(_)) => U256::ZERO,
-            (_, None) => self.pre.storage(address, slot),
-        })
+        match (written, reset) {
+            (Some((writer, Some(value))), reset) if reset.is_none_or(|r| writer >= r) => Ok(value),
+            (_, Some(_)) => Ok(U256::ZERO),
+            (_, None) => self.pre.storage(address, slot).map_err(MemoryError::State),
+        }
     }
 
-    pub(crate) fn code_by_hash(&self, hash: B256) -> Bytecode {
+    pub(crate) fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
         let created = self
             .code
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&hash)
             .cloned();
-        created.unwrap_or_else(|| self.pre.code_by_hash(hash))
+        created.map_or_else(|| self.pre.code_by_hash(hash), Ok)
     }
 
     pub(crate) fn add_code(&self, hash: B256, code: Bytecode) {
@@ -252,15 +272,23 @@ impl<'a> Memory<'a> {
     }
 
     /// Whether every read of `tx` still sees the same value.
-    pub(crate) fn validate(&self, tx: usize, reads: &[Read]) -> bool {
-        reads.iter().all(|read| match read {
-            Read::Account(address, observed) => self
-                .account(*address, tx)
-                .is_ok_and(|info| seen(&info) == *observed),
-            Read::Slot(address, slot, observed) => {
-                self.storage(*address, *slot, tx) == Ok(*observed)
+    pub(crate) fn validate(&self, tx: usize, reads: &[Read]) -> Result<bool, StateReadError> {
+        for read in reads {
+            let same = match read {
+                Read::Account(address, observed) => self
+                    .account(*address, tx)
+                    .map(|info| seen(&info) == *observed),
+                Read::Slot(address, slot, observed) => self
+                    .storage(*address, *slot, tx)
+                    .map(|value| value == *observed),
+            };
+            match same {
+                Ok(true) => {}
+                Ok(false) | Err(MemoryError::Blocked(_)) => return Ok(false),
+                Err(MemoryError::State(error)) => return Err(error),
             }
-        })
+        }
+        Ok(true)
     }
 
     /// Replaces the writes of `tx`. Returns whether it wrote a location its
@@ -332,7 +360,7 @@ impl<'a> Memory<'a> {
     }
 
     /// The state of every written account after the last transaction.
-    pub(crate) fn changes(&self) -> Option<BTreeMap<Address, AccountChange>> {
+    pub(crate) fn changes(&self) -> Result<BTreeMap<Address, AccountChange>, EngineError> {
         let latest = self
             .shards
             .par_iter()
@@ -357,7 +385,8 @@ impl<'a> Memory<'a> {
                 }
                 Some(latest)
             })
-            .collect::<Option<Vec<_>>>()?;
+            .collect::<Option<Vec<_>>>()
+            .ok_or(EngineError::Invariant("estimate left after scheduling"))?;
         let mut resets = HashMap::<Address, usize, Fx>::default();
         let mut infos = HashMap::<Address, Option<AccountInfo>, Fx>::default();
         let mut slots = Vec::new();
@@ -385,12 +414,22 @@ impl<'a> Memory<'a> {
             .iter()
             .any(|fee| matches!(*fee.lock().unwrap_or_else(|e| e.into_inner()), Fee::Paid(_)));
         if paid || infos.contains_key(&self.coinbase) {
-            let mut info = self.account(self.coinbase, self.fees.len()).ok()?;
+            let mut info =
+                self.account(self.coinbase, self.fees.len())
+                    .map_err(|error| match error {
+                        MemoryError::State(error) => EngineError::State(error),
+                        MemoryError::Blocked(_) => {
+                            EngineError::Invariant("estimate left after scheduling")
+                        }
+                    })?;
             if let Some(info) = info
                 .as_mut()
                 .filter(|info| info.code.is_none() && info.code_hash != KECCAK_EMPTY)
             {
-                info.code = Some(self.code_by_hash(info.code_hash));
+                info.code = Some(
+                    self.code_by_hash(info.code_hash)
+                        .map_err(EngineError::State)?,
+                );
             }
             infos.insert(self.coinbase, info);
         }
@@ -400,10 +439,10 @@ impl<'a> Memory<'a> {
         for (address, change) in &mut changes {
             change.info = match infos.remove(address) {
                 Some(info) => info,
-                None => self.pre.account(*address),
+                None => self.pre.account(*address).map_err(EngineError::State)?,
             };
         }
-        Some(changes)
+        Ok(changes)
     }
 }
 

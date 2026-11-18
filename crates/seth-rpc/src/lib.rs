@@ -9,22 +9,25 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alloy_primitives::{b256, keccak256, Address, Bytes, TxKind, B256, U256};
 use jsonrpsee::core::client::{ClientT, Error as ClientError};
 use jsonrpsee::core::params::ArrayParams;
+use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
-use jsonrpsee::server::{RandomStringIdProvider, RpcModule, Server, ServerConfig, ServerHandle};
+use jsonrpsee::server::{
+    BatchRequestConfig, RandomStringIdProvider, RpcModule, Server, ServerConfig, ServerHandle,
+};
 use jsonrpsee::types::{ErrorObjectOwned, Params};
 use jsonrpsee::ws_client::{WsClient, WsClientBuilder};
 use revm::context::result::ExecutionResult;
 use revm::context::transaction::{AccessList, AccessListItem};
 use revm::context::TxEnv;
 use revm::state::{AccountInfo, Bytecode};
-use serde_json::{json, Value};
-use seth_engine::{Env, Natives, NoNatives, PreState};
-use seth_evm_tx::{decode, DecodedTx};
+use serde_json::{json, value::RawValue, Value};
+use seth_engine::{EngineError, Env, Natives, NoNatives, PreState, StateReadError};
+use seth_evm_tx::{decode, DecodedTx, Signed};
 use seth_executor::{ChainSpec, FlatState, Receipt};
 
 use filters::{Filters, MAX_BLOCK_FILTER_HASHES, MAX_POLL_BLOCKS};
@@ -62,6 +65,10 @@ pub const MAX_PERCENTILES: usize = 100;
 pub const MAX_CONNECTIONS: u32 = 2_000;
 /// The largest request body the server reads, geth's and sei-chain's default.
 pub const MAX_REQUEST_BODY: u32 = 5 * 1024 * 1024;
+/// The most calls one batch request carries, geth's default.
+pub const MAX_BATCH: u32 = 1_000;
+/// The largest raw transaction `eth_sendRawTransaction` takes, geth's limit.
+pub const MAX_RAW_TX: usize = 128 * 1024;
 
 /// How long a forwarded transaction may wait for the server it goes to.
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -102,14 +109,16 @@ pub trait Admission: Send + Sync {
     fn refusal(&self) -> Option<&'static str>;
     /// As [`Chain::owner`].
     fn owner(&self, sender: &[u8; 20]) -> Option<String>;
-    /// As [`Chain::submit`].
-    fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String>;
+    /// As [`Chain::submit`], for a transaction the RPC took at `started`.
+    fn submit(&self, raw: Vec<u8>, started: Instant) -> Result<[u8; 32], String>;
+    /// As [`Admission::submit`], for a transaction already decoded.
+    fn submit_signed(&self, tx: Signed, started: Instant) -> Result<[u8; 32], String>;
     /// The nonce of `sender` in the head state.
-    fn nonce(&self, sender: &[u8; 20]) -> u64;
+    fn nonce(&self, sender: &[u8; 20]) -> Result<u64, StateReadError>;
     /// As [`Chain::pending_nonce`].
-    fn pending_nonce(&self, sender: &[u8; 20]) -> u64;
+    fn pending_nonce(&self, sender: &[u8; 20]) -> Result<u64, StateReadError>;
     /// The balance an account reads as, [`Chain::absent`] included.
-    fn balance(&self, address: Address) -> U256;
+    fn balance(&self, address: Address) -> Result<U256, StateReadError>;
 }
 
 /// The chain an RPC server reads, and where it sends transactions.
@@ -136,7 +145,7 @@ pub trait Chain: Send + Sync + 'static {
     }
 
     /// The sender's next nonce, counting transactions not yet in a block.
-    fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
+    fn pending_nonce(&self, sender: &[u8; 20]) -> Result<u64, StateReadError> {
         self.state().nonce(sender)
     }
 
@@ -333,14 +342,16 @@ pub async fn serve<C: Chain>(
     rpc: Arc<Rpc<C>>,
     addr: SocketAddr,
 ) -> std::io::Result<(SocketAddr, ServerHandle)> {
+    let module = module(rpc).map_err(std::io::Error::other)?;
     let config = ServerConfig::builder()
         .set_id_provider(RandomStringIdProvider::new(16))
         .max_connections(MAX_CONNECTIONS)
         .max_request_body_size(MAX_REQUEST_BODY)
+        .set_batch_request_config(BatchRequestConfig::Limit(MAX_BATCH))
         .build();
     let server = Server::builder().set_config(config).build(addr).await?;
     let addr = server.local_addr()?;
-    Ok((addr, server.start(module(rpc))))
+    Ok((addr, server.start(module)))
 }
 
 /// Sends `raw` on if it decodes, passing back the server's answer and errors.
@@ -385,7 +396,7 @@ async fn request(
     client.request(method, params).await
 }
 
-/// Runs `tx` on the head state as if in the next block, without keeping its
+/// Runs `tx` on the head state in the head block's context, without keeping its
 /// effects. `balances` replace the balances of the given accounts.
 ///
 /// A run takes the chain lock only for each state read, so it does not hold
@@ -395,12 +406,12 @@ fn call<C: Chain>(
     rpc: &Rpc<C>,
     tx: &TxEnv,
     balances: &HashMap<Address, U256>,
-) -> Result<ExecutionResult, String> {
+) -> Result<ExecutionResult, EngineError> {
     let natives = rpc.chain().natives();
     for _ in 0..UNLOCKED_RUNS {
         let (env, head) = {
             let chain = rpc.chain();
-            (next_env(&*chain), chain.head())
+            (head_env(&*chain), chain.head())
         };
         let live = Live {
             rpc,
@@ -414,7 +425,7 @@ fn call<C: Chain>(
     }
     let chain = rpc.chain();
     run(
-        &next_env(&*chain),
+        &head_env(&*chain),
         &AsExecuted(&*chain),
         &*natives,
         tx,
@@ -428,23 +439,28 @@ fn run(
     natives: &dyn Natives,
     tx: &TxEnv,
     balances: &HashMap<Address, U256>,
-) -> Result<ExecutionResult, String> {
+) -> Result<ExecutionResult, EngineError> {
     let state = Overridden { state, balances };
-    seth_engine::call(env, &state, natives, tx.clone()).map_err(|error| error.0)
+    seth_engine::call(env, &state, natives, tx.clone())
 }
 
-fn next_env(chain: &dyn Chain) -> Env {
+/// The context the head block executed in, which a call against the head
+/// state runs in.
+fn head_env(chain: &dyn Chain) -> Env {
     let head = chain.head();
+    let parent_hash = chain
+        .block(head.number)
+        .map_or(B256::ZERO, |block| B256::from(block.parent_hash));
     Env {
         chain_id: chain.chain().chain_id,
         spec: chain.chain().spec,
-        number: head.number + 1,
-        timestamp: head.timestamp + 1,
+        number: head.number,
+        timestamp: head.timestamp,
         gas_limit: chain.gas_limit(),
         coinbase: Address::ZERO,
         base_fee: 0,
-        prevrandao: keccak256((head.timestamp + 1).to_be_bytes()),
-        parent_hash: B256::from(head.hash),
+        prevrandao: keccak256(head.timestamp.to_be_bytes()),
+        parent_hash,
     }
 }
 
@@ -452,15 +468,15 @@ fn next_env(chain: &dyn Chain) -> Env {
 struct AsExecuted<'a>(&'a dyn Chain);
 
 impl PreState for AsExecuted<'_> {
-    fn account(&self, address: Address) -> Option<AccountInfo> {
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
         account(self.0, address)
     }
 
-    fn storage(&self, address: Address, slot: U256) -> U256 {
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
         PreState::storage(self.0.state(), address, slot)
     }
 
-    fn code_by_hash(&self, hash: B256) -> Bytecode {
+    fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
         self.0.state().code_by_hash(hash)
     }
 }
@@ -484,15 +500,15 @@ impl<C: Chain> Live<'_, C> {
 }
 
 impl<C: Chain> PreState for Live<'_, C> {
-    fn account(&self, address: Address) -> Option<AccountInfo> {
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
         self.read(|state| state.account(address))
     }
 
-    fn storage(&self, address: Address, slot: U256) -> U256 {
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
         self.read(|state| state.storage(address, slot))
     }
 
-    fn code_by_hash(&self, hash: B256) -> Bytecode {
+    fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
         self.read(|state| state.code_by_hash(hash))
     }
 }
@@ -503,41 +519,41 @@ struct Overridden<'a> {
 }
 
 impl PreState for Overridden<'_> {
-    fn account(&self, address: Address) -> Option<AccountInfo> {
-        let info = self.state.account(address);
-        match self.balances.get(&address) {
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+        let info = self.state.account(address)?;
+        Ok(match self.balances.get(&address) {
             Some(&balance) => Some(AccountInfo {
                 balance,
                 ..info.unwrap_or_default()
             }),
             None => info,
-        }
+        })
     }
 
-    fn storage(&self, address: Address, slot: U256) -> U256 {
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
         self.state.storage(address, slot)
     }
 
-    fn code_by_hash(&self, hash: B256) -> Bytecode {
+    fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
         self.state.code_by_hash(hash)
     }
 }
 
 /// The head state's account at `address`, as the chain executes it.
-fn account(chain: &dyn Chain, address: Address) -> Option<AccountInfo> {
-    chain
+fn account(chain: &dyn Chain, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+    Ok(chain
         .state()
-        .account(address)
-        .or_else(|| chain.absent(address))
+        .account(address)?
+        .or_else(|| chain.absent(address)))
 }
 
-fn balance(chain: &dyn Chain, address: Address) -> U256 {
-    account(chain, address).map_or(U256::ZERO, |info| info.balance)
+fn balance(chain: &dyn Chain, address: Address) -> Result<U256, StateReadError> {
+    Ok(account(chain, address)?.map_or(U256::ZERO, |info| info.balance))
 }
 
-fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
+fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMethodError> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 18] = [
+    let methods: [(&'static str, Method); 17] = [
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
@@ -545,7 +561,6 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
             Ok(json!(node.chain().chain_id.to_string()))
         }),
         ("eth_chainId", |node, _| Ok(quantity(node.chain().chain_id))),
-        ("eth_syncing", |_, _| Ok(json!(false))),
         ("eth_blockNumber", |node, _| {
             Ok(quantity(node.head().number))
         }),
@@ -554,13 +569,18 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
         ("eth_getCode", |node, args| {
             let address = address(arg(args, 0)?)?;
             head_state(node, args.get(1))?;
-            Ok(data(&node.state().code(&address)))
+            Ok(data(&node.state().code(&address).map_err(state_failed)?))
         }),
         ("eth_getStorageAt", |node, args| {
             let address = address(arg(args, 0)?)?;
             let slot = u256(arg(args, 1)?)?.to_be_bytes::<32>();
             head_state(node, args.get(2))?;
-            Ok(data(&node.state().storage(&address, &slot)))
+            Ok(data(
+                &node
+                    .state()
+                    .storage(&address, &slot)
+                    .map_err(state_failed)?,
+            ))
         }),
         ("eth_getBlockByNumber", |node, args| {
             let number = block_number(node, arg(args, 0)?)?;
@@ -625,197 +645,197 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
         }),
         ("eth_accounts", |_, _| Ok(json!([]))),
     ];
-    for (name, method) in methods {
-        module
-            .register_async_method(name, move |params: Params, rpc, _| {
-                let args = args(&params);
-                read(rpc, move |chain| method(chain, &args))
-            })
-            .expect("method names are unique");
+    for (method, message) in [
+        ("eth_syncing", "eth_syncing is not supported on Sei EVM RPC"),
+        ("eth_blobBaseFee", "blobs not supported on this chain"),
+    ] {
+        module.register_method(method, move |params, _, _| {
+            unsupported_without_args(&params, message)
+        })?;
     }
-    module
-        .register_async_method("eth_call", |params, rpc, _| simulate(rpc, params, eth_call))
-        .expect("method names are unique");
-    module
-        .register_async_method("eth_estimateGas", |params, rpc, _| {
-            simulate(rpc, params, |rpc, args| {
-                estimate_gas(rpc, args).map(quantity)
-            })
-        })
-        .expect("method names are unique");
-    module
-        .register_blocking_method("eth_feeHistory", |params, rpc, _| {
-            fee_history(&rpc, &args(&params))
-        })
-        .expect("method names are unique");
-    module
-        .register_blocking_method("eth_getLogs", |params, rpc, _| {
-            get_logs(&rpc, arg(&args(&params), 0)?)
-        })
-        .expect("method names are unique");
-    module
-        .register_blocking_method("eth_newFilter", |params, rpc, _| {
-            let criteria = arg(&args(&params), 0)?.clone();
-            Matcher::new(&criteria)?;
-            if let Some(block) = criteria.get("blockHash").filter(|value| !value.is_null()) {
-                hash(block)?;
-            }
-            let start = poll_start(&*rpc.chain(), &criteria)?;
-            let id = rpc.filters.add(Some(criteria), start).map_err(failed)?;
-            Ok::<_, ErrorObjectOwned>(json!(id))
-        })
-        .expect("method names are unique");
-    module
-        .register_blocking_method("eth_newBlockFilter", |_, rpc, _| {
-            let start = rpc.chain().head().number + 1;
-            let id = rpc.filters.add(None, start).map_err(failed)?;
-            Ok::<_, ErrorObjectOwned>(json!(id))
-        })
-        .expect("method names are unique");
-    module
-        .register_method("eth_newPendingTransactionFilter", |_, _, _| {
-            Err::<Value, _>(failed(
-                "eth_newPendingTransactionFilter is not supported on Sei EVM RPC",
-            ))
-        })
-        .expect("method names are unique");
-    module
-        .register_blocking_method("eth_getFilterChanges", |params, rpc, _| {
-            filter_changes(&rpc, &filter_id(&args(&params))?)
-        })
-        .expect("method names are unique");
-    module
-        .register_blocking_method("eth_getFilterLogs", |params, rpc, _| {
-            let id = filter_id(&args(&params))?;
-            match rpc.filters.get(&id).and_then(|filter| filter.logs.clone()) {
-                Some(criteria) => get_logs(&rpc, &criteria),
-                None => Err(no_filter()),
-            }
-        })
-        .expect("method names are unique");
-    module
-        .register_method("eth_uninstallFilter", |params, rpc, _| {
-            Ok::<_, ErrorObjectOwned>(json!(rpc.filters.remove(&filter_id(&args(&params))?)))
-        })
-        .expect("method names are unique");
-    module
-        .register_async_method("eth_getTransactionCount", |params, rpc, _| async move {
+    module.register_method("debug_getRawTransaction", |params, _, _| {
+        unsupported_raw_transaction(&params)
+    })?;
+    for (name, method) in methods {
+        module.register_async_method(name, move |params: Params, rpc, _| {
             let args = args(&params);
-            let pending = args.get(1).and_then(Value::as_str) == Some("pending");
-            match &rpc.forward {
-                Some(client) if pending => relay(client, "eth_getTransactionCount", args).await,
-                None if pending => {
-                    let sender = address(arg(&args, 0)?)?;
-                    let asked = rpc.ask_owner(&sender, "eth_getTransactionCount", args.clone());
-                    let owner = asked.await.transpose()?;
-                    let local = transaction_count_of(rpc, args).await?;
-                    // This node may hold transactions sent while the owner
-                    // was out of reach.
-                    Ok(match owner {
-                        Some(owner) if count(&owner)? > count(&local)? => owner,
-                        _ => local,
-                    })
-                }
-                _ => transaction_count_of(rpc, args).await,
-            }
+            read(rpc, move |chain| method(chain, &args))
+        })?;
+    }
+    module.register_async_method("eth_call", |params, rpc, _| simulate(rpc, params, eth_call))?;
+    module.register_async_method("eth_estimateGas", |params, rpc, _| {
+        simulate(rpc, params, |rpc, args| {
+            estimate_gas(rpc, args).map(quantity)
         })
-        .expect("method names are unique");
-    module
-        .register_async_method("eth_getBalance", |params, rpc, _| async move {
-            let args = args(&params);
-            match &rpc.admission {
-                Some(admission) if at_head(args.get(1)) => {
+    })?;
+    module.register_blocking_method("eth_feeHistory", |params, rpc, _| {
+        fee_history(&rpc, &args(&params))
+    })?;
+    module.register_blocking_method("eth_getLogs", |params, rpc, _| {
+        get_logs(&rpc, arg(&args(&params), 0)?)
+    })?;
+    module.register_blocking_method("eth_newFilter", |params, rpc, _| {
+        let criteria = arg(&args(&params), 0)?.clone();
+        Matcher::new(&criteria)?;
+        if let Some(block) = criteria.get("blockHash").filter(|value| !value.is_null()) {
+            hash(block)?;
+        }
+        let start = poll_start(&*rpc.chain(), &criteria)?;
+        let id = rpc.filters.add(Some(criteria), start).map_err(failed)?;
+        Ok::<_, ErrorObjectOwned>(json!(id))
+    })?;
+    module.register_blocking_method("eth_newBlockFilter", |_, rpc, _| {
+        let start = rpc.chain().head().number + 1;
+        let id = rpc.filters.add(None, start).map_err(failed)?;
+        Ok::<_, ErrorObjectOwned>(json!(id))
+    })?;
+    module.register_method("eth_newPendingTransactionFilter", |params, _, _| {
+        pending_filter_args(&params)?;
+        Err::<Value, _>(failed(
+            "eth_newPendingTransactionFilter is not supported on Sei EVM RPC",
+        ))
+    })?;
+    module.register_blocking_method("eth_getFilterChanges", |params, rpc, _| {
+        filter_changes(&rpc, &filter_id(&args(&params))?)
+    })?;
+    module.register_blocking_method("eth_getFilterLogs", |params, rpc, _| {
+        let id = filter_id(&args(&params))?;
+        match rpc.filters.get(&id).and_then(|filter| filter.logs.clone()) {
+            Some(criteria) => get_logs(&rpc, &criteria),
+            None => Err(no_filter()),
+        }
+    })?;
+    module.register_method("eth_uninstallFilter", |params, rpc, _| {
+        Ok::<_, ErrorObjectOwned>(json!(rpc.filters.remove(&filter_id(&args(&params))?)))
+    })?;
+    module.register_async_method("eth_getTransactionCount", |params, rpc, _| async move {
+        let args = args(&params);
+        let pending = args.get(1).and_then(Value::as_str) == Some("pending");
+        match &rpc.forward {
+            Some(client) if pending => relay(client, "eth_getTransactionCount", args).await,
+            None if pending => {
+                let sender = address(arg(&args, 0)?)?;
+                let asked = rpc.ask_owner(&sender, "eth_getTransactionCount", args.clone());
+                let owner = asked.await.transpose()?;
+                let local = transaction_count_of(rpc, args).await?;
+                // This node may hold transactions sent while the owner
+                // was out of reach.
+                Ok(match owner {
+                    Some(owner) if count(&owner)? > count(&local)? => owner,
+                    _ => local,
+                })
+            }
+            _ => transaction_count_of(rpc, args).await,
+        }
+    })?;
+    module.register_async_method("eth_getBalance", |params, rpc, _| async move {
+        let args = args(&params);
+        match &rpc.admission {
+            Some(admission) if at_head(args.get(1)) => {
+                let address = address(arg(&args, 0)?)?;
+                Ok(quantity(
+                    admission.balance(address.into()).map_err(state_failed)?,
+                ))
+            }
+            _ => {
+                read(rpc, move |chain| {
                     let address = address(arg(&args, 0)?)?;
-                    Ok(quantity(admission.balance(address.into())))
-                }
-                _ => {
-                    read(rpc, move |chain| {
-                        let address = address(arg(&args, 0)?)?;
-                        head_state(chain, args.get(1))?;
-                        Ok(quantity(balance(chain, address.into())))
-                    })
-                    .await
-                }
+                    head_state(chain, args.get(1))?;
+                    Ok(quantity(
+                        balance(chain, address.into()).map_err(state_failed)?,
+                    ))
+                })
+                .await
             }
-        })
-        .expect("method names are unique");
-    module
-        .register_async_method("eth_getTransactionByHash", |params, rpc, _| async move {
-            let args = args(&params);
-            let local = {
-                let args = args.clone();
-                read(rpc.clone(), move |chain| transaction_by_hash(chain, &args)).await?
-            };
-            match &rpc.forward {
-                Some(client) if local.is_null() => {
-                    relay(client, "eth_getTransactionByHash", args).await
-                }
-                _ => Ok(local),
+        }
+    })?;
+    module.register_async_method("eth_getTransactionByHash", |params, rpc, _| async move {
+        let args = args(&params);
+        let local = {
+            let args = args.clone();
+            read(rpc.clone(), move |chain| transaction_by_hash(chain, &args)).await?
+        };
+        match &rpc.forward {
+            Some(client) if local.is_null() => {
+                relay(client, "eth_getTransactionByHash", args).await
             }
-        })
-        .expect("method names are unique");
-    module
-        .register_async_method("eth_sendRawTransaction", |params, rpc, _| async move {
-            let raw = bytes(arg(&args(&params), 0)?)?;
-            match &rpc.forward {
-                Some(client) => forward(client, &raw).await,
-                None => {
-                    let refusal = match &rpc.admission {
-                        Some(admission) => admission.refusal(),
-                        None => rpc.chain().refusal(),
-                    };
-                    if let Some(refusal) = refusal {
-                        return Err(failed(refusal));
-                    }
-                    // A transaction without a sender is the chain's to refuse.
-                    if let Ok(tx) = decode(&raw) {
-                        let asked =
-                            rpc.ask_owner(&tx.sender, "eth_sendRawTransaction", vec![data(&raw)]);
+            _ => Ok(local),
+        }
+    })?;
+    module.register_async_method("eth_sendRawTransaction", |params, rpc, _| async move {
+        let given = args(&params);
+        let raw = arg(&given, 0)?;
+        let size = text(raw)?.len() / 2;
+        if size > MAX_RAW_TX {
+            let refusal = format!("oversized data: transaction size {size}, limit {MAX_RAW_TX}");
+            return Err(failed(refusal));
+        }
+        let raw = bytes(raw)?;
+        match &rpc.forward {
+            Some(client) => forward(client, &raw).await,
+            None => {
+                let refusal = match &rpc.admission {
+                    Some(admission) => admission.refusal(),
+                    None => rpc.chain().refusal(),
+                };
+                if let Some(refusal) = refusal {
+                    return Err(failed(refusal));
+                }
+                // A transaction without a sender is the chain's to refuse.
+                let started = Instant::now();
+                let raw = match Signed::decode(raw) {
+                    Ok(tx) => {
+                        let args = vec![data(tx.raw())];
+                        let asked = rpc.ask_owner(&tx.tx().sender, "eth_sendRawTransaction", args);
                         if let Some(answer) = asked.await {
                             return answer;
                         }
+                        if let Some(admission) = &rpc.admission {
+                            let submitted = admission.submit_signed(tx, started);
+                            return submitted.map(|hash| data(&hash)).map_err(failed);
+                        }
+                        tx.into_parts().0
                     }
-                    if let Some(admission) = &rpc.admission {
-                        return admission
-                            .submit(raw)
-                            .map(|hash| data(&hash))
-                            .map_err(failed);
+                    Err((raw, _)) => {
+                        if let Some(admission) = &rpc.admission {
+                            let submitted = admission.submit(raw, started);
+                            return submitted.map(|hash| data(&hash)).map_err(failed);
+                        }
+                        raw
                     }
-                    read(rpc, move |chain| match chain.refusal() {
-                        Some(refusal) => Err(failed(refusal)),
-                        None => chain.submit(raw).map(|hash| data(&hash)).map_err(failed),
-                    })
-                    .await
+                };
+                read(rpc, move |chain| match chain.refusal() {
+                    Some(refusal) => Err(failed(refusal)),
+                    None => chain.submit(raw).map(|hash| data(&hash)).map_err(failed),
+                })
+                .await
+            }
+        }
+    })?;
+    module.register_subscription(
+        "eth_subscribe",
+        "eth_subscription",
+        "eth_unsubscribe",
+        |params, pending, rpc, _| async move {
+            if params.sequence().next::<String>().ok().as_deref() != Some("newHeads") {
+                pending.reject(invalid("only newHeads is supported")).await;
+                return Ok(());
+            }
+            let mut heads = rpc.heads.subscribe();
+            let sink = pending.accept().await?;
+            loop {
+                tokio::select! {
+                    () = sink.closed() => return Ok(()),
+                    head = heads.recv() => match head {
+                        Ok(head) => sink.send(serde_json::value::to_raw_value(&head)?).await?,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                    },
                 }
             }
-        })
-        .expect("method names are unique");
-    module
-        .register_subscription(
-            "eth_subscribe",
-            "eth_subscription",
-            "eth_unsubscribe",
-            |params, pending, rpc, _| async move {
-                if params.sequence().next::<String>().ok().as_deref() != Some("newHeads") {
-                    pending.reject(invalid("only newHeads is supported")).await;
-                    return Ok(());
-                }
-                let mut heads = rpc.heads.subscribe();
-                let sink = pending.accept().await?;
-                loop {
-                    tokio::select! {
-                        () = sink.closed() => return Ok(()),
-                        head = heads.recv() => match head {
-                            Ok(head) => sink.send(serde_json::value::to_raw_value(&head)?).await?,
-                            Err(broadcast::error::RecvError::Lagged(_)) => {}
-                            Err(broadcast::error::RecvError::Closed) => return Ok(()),
-                        },
-                    }
-                }
-            },
-        )
-        .expect("method names are unique");
-    module
+        },
+    )?;
+    Ok(module)
 }
 
 /// Runs `method` on the chain, on a blocking thread if the chain is being
@@ -837,10 +857,14 @@ async fn read<C: Chain>(
 fn transaction_count(node: &dyn Chain, args: &[Value]) -> RpcResult {
     let address = address(arg(args, 0)?)?;
     if args.get(1).and_then(Value::as_str) == Some("pending") {
-        return Ok(quantity(node.pending_nonce(&address)));
+        return Ok(quantity(
+            node.pending_nonce(&address).map_err(state_failed)?,
+        ));
     }
     head_state(node, args.get(1))?;
-    Ok(quantity(node.state().nonce(&address)))
+    Ok(quantity(
+        node.state().nonce(&address).map_err(state_failed)?,
+    ))
 }
 
 /// [`transaction_count`], read through the chain's [`Admission`] where it
@@ -849,13 +873,12 @@ async fn transaction_count_of<C: Chain>(rpc: Arc<Rpc<C>>, args: Vec<Value>) -> R
     match &rpc.admission {
         Some(admission) if at_head(args.get(1)) => {
             let address = address(arg(&args, 0)?)?;
-            Ok(quantity(
-                if args.get(1).and_then(Value::as_str) == Some("pending") {
-                    admission.pending_nonce(&address)
-                } else {
-                    admission.nonce(&address)
-                },
-            ))
+            let nonce = if args.get(1).and_then(Value::as_str) == Some("pending") {
+                admission.pending_nonce(&address)
+            } else {
+                admission.nonce(&address)
+            };
+            Ok(quantity(nonce.map_err(state_failed)?))
         }
         _ => read(rpc, move |chain| transaction_count(chain, &args)).await,
     }
@@ -892,8 +915,128 @@ fn invalid(message: impl Into<String>) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(-32602, message, None::<()>)
 }
 
+/// Rejects a parameterless method with the same argument and endpoint errors as seid.
+fn unsupported_without_args(params: &Params, message: &str) -> RpcResult {
+    let raw = params.as_str().unwrap_or("null");
+    if raw != "null" {
+        let rest = raw
+            .strip_prefix('[')
+            .ok_or_else(|| invalid("non-array args"))?;
+        if !rest.trim_start().starts_with(']') {
+            return Err(invalid("too many arguments, want at most 0"));
+        }
+    }
+    Err(failed(message))
+}
+
+fn unsupported_raw_transaction(params: &Params) -> RpcResult {
+    let raw = params.as_str().unwrap_or("null");
+    let missing = || invalid("missing value for required argument 0");
+    if raw == "null" {
+        return Err(missing());
+    }
+    let args = raw
+        .strip_prefix('[')
+        .ok_or_else(|| invalid("non-array args"))?
+        .trim_start();
+    if args.starts_with(']') || args.starts_with("null") {
+        return Err(missing());
+    }
+    if !args.starts_with('"') {
+        return Err(invalid_hash("non-string"));
+    }
+    // Read only the hash argument. Its quoted hex is validated without unescaping it, as in seid.
+    let mut values = serde_json::Deserializer::from_str(args).into_iter::<&RawValue>();
+    let hash = values
+        .next()
+        .ok_or_else(missing)?
+        .map_err(|error| invalid(error.to_string()))?
+        .get();
+    let hex = hash
+        .strip_prefix('"')
+        .and_then(|hash| hash.strip_suffix('"'))
+        .ok_or_else(|| invalid_hash("non-string"))?;
+    let digits = if hex.is_empty() {
+        hex
+    } else {
+        hex.strip_prefix("0x")
+            .or_else(|| hex.strip_prefix("0X"))
+            .ok_or_else(|| invalid_hash("hex string without 0x prefix"))?
+    };
+    if !digits.len().is_multiple_of(2) {
+        return Err(invalid_hash("hex string of odd length"));
+    }
+    if digits.len() != 64 {
+        return Err(invalid(format!(
+            "invalid argument 0: hex string has length {}, want 64 for common.Hash",
+            digits.len()
+        )));
+    }
+    if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid_hash("invalid hex string"));
+    }
+    if !args[values.byte_offset()..].trim_start().starts_with(']') {
+        return Err(invalid("too many arguments, want at most 1"));
+    }
+    Err(failed(
+        "debug_getRawTransaction is not supported on Sei EVM RPC",
+    ))
+}
+
+fn invalid_hash(kind: &str) -> ErrorObjectOwned {
+    invalid(format!(
+        "invalid argument 0: json: cannot unmarshal {kind} into Go value of type common.Hash"
+    ))
+}
+
+/// Checks seid's optional boolean against the request's validated JSON.
+fn pending_filter_args(params: &Params) -> Result<(), ErrorObjectOwned> {
+    let raw = params.as_str().unwrap_or("null");
+    if raw == "null" {
+        return Ok(());
+    }
+    let args = raw
+        .strip_prefix('[')
+        .ok_or_else(|| invalid("non-array args"))?
+        .trim_start();
+    if args.starts_with(']') {
+        return Ok(());
+    }
+    for value in ["true", "false", "null"] {
+        if let Some(rest) = args.strip_prefix(value) {
+            return if rest.trim_start().starts_with(']') {
+                Ok(())
+            } else {
+                Err(invalid("too many arguments, want at most 1"))
+            };
+        }
+    }
+    let kind = match args.as_bytes().first() {
+        Some(b'"') => "string",
+        Some(b'[') => "array",
+        Some(b'{') => "object",
+        _ => "number",
+    };
+    Err(invalid(format!(
+        "invalid argument 0: json: cannot unmarshal {kind} into Go value of type bool"
+    )))
+}
+
 fn failed(message: impl Into<String>) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(-32000, message, None::<()>)
+}
+
+fn state_failed(_error: StateReadError) -> ErrorObjectOwned {
+    failed("reading the state database")
+}
+
+fn execution_failed(error: EngineError) -> ErrorObjectOwned {
+    match error {
+        EngineError::State(error) => state_failed(error),
+        // Retain the existing RPC message for revm failures.
+        EngineError::Execution(error) => failed(format!("{error:?}")),
+        error => failed(error.to_string()),
+    }
 }
 
 fn reverted(result: &ExecutionResult) -> ErrorObjectOwned {
@@ -1024,7 +1167,7 @@ fn call_tx(node: &dyn Chain, call: &Value) -> Result<TxEnv, ErrorObjectOwned> {
                 .transpose()?
                 .unwrap_or_default(),
         ),
-        nonce: node.state().nonce(&caller),
+        nonce: node.state().nonce(&caller).map_err(state_failed)?,
         ..TxEnv::default()
     })
 }
@@ -1090,7 +1233,7 @@ fn eth_call<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> RpcResult {
         head_state(&*chain, args.get(1))?;
         call_tx(&*chain, arg(args, 0)?)?
     };
-    let result = call(rpc, &tx, &balances).map_err(failed)?;
+    let result = call(rpc, &tx, &balances).map_err(execution_failed)?;
     match result {
         ExecutionResult::Success { .. } => Ok(data(result.output().map_or(&[][..], |out| out))),
         other => Err(reverted(&other)),
@@ -1105,10 +1248,10 @@ fn estimate_gas<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Result<u64, ErrorObje
         let chain = rpc.chain();
         head_state(&*chain, args.get(1))?;
         let base = call_tx(&*chain, arg(args, 0)?)?;
-        let balance = balances
-            .get(&base.caller)
-            .copied()
-            .unwrap_or_else(|| balance(&*chain, base.caller));
+        let balance = match balances.get(&base.caller) {
+            Some(&balance) => balance,
+            None => balance(&*chain, base.caller).map_err(state_failed)?,
+        };
         (base, balance)
     };
     if base.gas_price > 0 {
@@ -1121,9 +1264,13 @@ fn estimate_gas<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Result<u64, ErrorObje
             gas_limit,
             ..base.clone()
         };
-        call(rpc, &tx, &balances).is_ok_and(|result| result.is_success())
+        match call(rpc, &tx, &balances) {
+            Ok(result) => Ok(result.is_success()),
+            Err(EngineError::State(error)) => Err(state_failed(error)),
+            Err(_) => Ok(false),
+        }
     };
-    let full = call(rpc, &base, &balances).map_err(failed)?;
+    let full = call(rpc, &base, &balances).map_err(execution_failed)?;
     if !full.is_success() {
         return Err(reverted(&full));
     }
@@ -1131,7 +1278,7 @@ fn estimate_gas<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Result<u64, ErrorObje
     let mut high = base.gas_limit;
     let guess = (full.tx_gas_used().saturating_mul(64) / 63).saturating_add(2_300);
     if guess < high {
-        if succeeds(guess) {
+        if succeeds(guess)? {
             high = guess;
         } else {
             low = guess;
@@ -1139,7 +1286,7 @@ fn estimate_gas<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Result<u64, ErrorObje
     }
     while low + 1 < high {
         let mid = low + (high - low) / 2;
-        if succeeds(mid) {
+        if succeeds(mid)? {
             high = mid;
         } else {
             low = mid;
@@ -1147,7 +1294,7 @@ fn estimate_gas<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Result<u64, ErrorObje
     }
     if high == base.gas_limit {
         // No probe succeeded, and each may have run on a later head than `full`.
-        let last = call(rpc, &base, &balances).map_err(failed)?;
+        let last = call(rpc, &base, &balances).map_err(execution_failed)?;
         if !last.is_success() {
             return Err(reverted(&last));
         }
@@ -1592,6 +1739,45 @@ fn tx_json(tx: &DecodedTx, gas_price: Value, included: Option<(&Block, usize)>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_filter_arguments_match_seid() {
+        for raw in [
+            None,
+            Some("null"),
+            Some("[ ]"),
+            Some("[null]"),
+            Some("[true]"),
+            Some("[false]"),
+        ] {
+            pending_filter_args(&Params::new(raw)).unwrap();
+        }
+        for (raw, message) in [
+            ("{}", "non-array args"),
+            ("[ true ,null]", "too many arguments, want at most 1"),
+            (
+                "[\"true\",false]",
+                "invalid argument 0: json: cannot unmarshal string into Go value of type bool",
+            ),
+            (
+                "[1]",
+                "invalid argument 0: json: cannot unmarshal number into Go value of type bool",
+            ),
+            (
+                "[{}]",
+                "invalid argument 0: json: cannot unmarshal object into Go value of type bool",
+            ),
+            (
+                "[[]]",
+                "invalid argument 0: json: cannot unmarshal array into Go value of type bool",
+            ),
+        ] {
+            let error = pending_filter_args(&Params::new(Some(raw))).unwrap_err();
+            assert_eq!(error.code(), -32602, "{raw}");
+            assert_eq!(error.message(), message, "{raw}");
+            assert!(error.data().is_none(), "{raw}");
+        }
+    }
 
     #[test]
     fn the_simulation_limit_falls_back_to_one_per_core() {

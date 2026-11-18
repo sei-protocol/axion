@@ -42,6 +42,8 @@ impl std::fmt::Display for Halt {
     }
 }
 
+impl std::error::Error for Halt {}
+
 /// Runs the upgrade contract's begin-block work at `block`. `replay` is set
 /// while re-executing blocks a newer binary already applied, which skips the
 /// binary checks. Returns the degraded-state notices sei-chain logs.

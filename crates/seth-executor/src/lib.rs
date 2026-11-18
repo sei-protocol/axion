@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
 use std::fmt;
 use std::ops::Bound::{Included, Unbounded};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,14 +17,14 @@ use seth_engine::{
     effective_gas_price, AccountChange, Engine, Env, Natives, Outcome, Overlay, PreState,
     Sequential,
 };
-use seth_evm_tx::{check_chain_id, decode, TxError};
+use seth_evm_tx::{check_chain_id, decode_with, TxError};
 use seth_lthash::LtHash;
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
 use seth_types::{BlockContext, OrderedBlock};
 
 pub use revm::state::AccountInfo;
-pub use seth_engine::{NoNatives, SpecId};
-pub use seth_evm_tx::DecodedTx;
+pub use seth_engine::{NoNatives, SpecId, StateReadError};
+pub use seth_evm_tx::{DecodedTx, Signed};
 
 // Below these sizes, sender recovery and lattice hashing stay on the
 // calling thread, where they cost less than waking the thread pool.
@@ -45,33 +46,63 @@ pub struct ChainSpec {
 pub type Row = (flat::Database, Vec<u8>);
 
 /// Called with a row and its key, until it fails.
-pub type Visit<'a> = &'a mut dyn FnMut(&[u8], &Row) -> Result<(), String>;
+pub type Visit<'a> = &'a mut dyn FnMut(&[u8], &Row) -> Result<(), Box<dyn Error + Send + Sync>>;
+
+/// Why row traversal stopped.
+#[derive(Debug)]
+pub enum VisitError {
+    /// The backend could not read a row.
+    Read(StateReadError),
+    /// The visitor could not process a row.
+    Visitor(Box<dyn Error + Send + Sync>),
+}
+
+impl fmt::Display for VisitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read(error) => fmt::Display::fmt(error, f),
+            Self::Visitor(error) => fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl Error for VisitError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Read(error) => Some(error),
+            Self::Visitor(error) => Some(error.as_ref()),
+        }
+    }
+}
 
 /// Rows a [`FlatState`] reads when it holds no newer copy of them, such as a
-/// database on disk.
+/// database on disk. Implementations return only well-formed rows.
 pub trait Rows: Send + Sync {
-    fn get(&self, key: &[u8]) -> Option<Row>;
+    /// The stored row, or `Ok(None)` if the key is absent.
+    fn get(&self, key: &[u8]) -> Result<Option<Row>, StateReadError>;
     /// Every row whose key starts with `prefix`, in key order.
-    fn prefixed(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Row)>;
+    fn prefixed(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Row)>, StateReadError>;
 
     /// Calls `f` with every row, in key order, until it fails.
-    fn each(&self, f: Visit<'_>) -> Result<(), String> {
+    fn each(&self, f: Visit<'_>) -> Result<(), VisitError> {
         self.prefixed(&[])
+            .map_err(VisitError::Read)?
             .iter()
-            .try_for_each(|(key, row)| f(key, row))
+            .try_for_each(|(key, row)| f(key, row).map_err(VisitError::Visitor))
     }
 }
 
 impl Rows for flat::Entries {
-    fn get(&self, key: &[u8]) -> Option<Row> {
-        BTreeMap::get(self, key).cloned()
+    fn get(&self, key: &[u8]) -> Result<Option<Row>, StateReadError> {
+        Ok(BTreeMap::get(self, key).cloned())
     }
 
-    fn prefixed(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Row)> {
-        self.range::<[u8], _>((Included(prefix), Unbounded))
+    fn prefixed(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Row)>, StateReadError> {
+        Ok(self
+            .range::<[u8], _>((Included(prefix), Unbounded))
             .take_while(|(key, _)| key.starts_with(prefix))
             .map(|(key, row)| (key.clone(), row.clone()))
-            .collect()
+            .collect())
     }
 }
 
@@ -90,25 +121,29 @@ impl Layer {
 }
 
 impl Rows for Layer {
-    fn get(&self, key: &[u8]) -> Option<Row> {
+    fn get(&self, key: &[u8]) -> Result<Option<Row>, StateReadError> {
         let shard = self.rows.shard(key);
         if let Some(row) = shard.entries.get(key) {
-            return Some(row.clone());
+            return Ok(Some(row.clone()));
         }
         if shard.deleted.contains(key) {
-            return None;
+            return Ok(None);
         }
-        self.base.as_ref()?.get(key)
+        self.base.as_ref().map_or(Ok(None), |base| base.get(key))
     }
 
-    fn prefixed(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Row)> {
-        let mut rows = self.base.as_ref().map_or_else(BTreeMap::new, |base| {
-            let kept = base.prefixed(prefix).into_iter();
-            kept.filter(|(key, _)| !self.rows.is_deleted(key)).collect()
-        });
+    fn prefixed(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Row)>, StateReadError> {
+        let mut rows: BTreeMap<_, _> = match &self.base {
+            Some(base) => base
+                .prefixed(prefix)?
+                .into_iter()
+                .filter(|(key, _)| !self.rows.is_deleted(key))
+                .collect(),
+            None => BTreeMap::new(),
+        };
         let held = self.rows.prefixed(prefix);
         rows.extend(held.map(|(key, row)| (key.clone(), row.clone())));
-        rows.into_iter().collect()
+        Ok(rows.into_iter().collect())
     }
 }
 
@@ -272,18 +307,18 @@ impl FlatState {
 
     /// The state whose rows are `base`, committed to by `lattice`. The code
     /// of every contract in `base` is kept in memory.
-    pub fn over(base: Arc<dyn Rows>, lattice: LtHash) -> Self {
+    pub fn over(base: Arc<dyn Rows>, lattice: LtHash) -> Result<Self, StateReadError> {
         let code_by_hash = base
-            .prefixed(CODE_PREFIX)
+            .prefixed(CODE_PREFIX)?
             .iter()
             .filter_map(|(key, (_, value))| code_entry(key, value))
             .collect();
-        Self {
+        Ok(Self {
             base: Some(base),
             lattice,
             code_by_hash,
             ..Self::default()
-        }
+        })
     }
 
     /// Reads from `base` from now on, which must hold every row as this
@@ -335,16 +370,18 @@ impl FlatState {
     }
 
     /// The stored row at physical key `key`.
-    pub fn row(&self, key: &[u8]) -> Option<Cow<'_, Row>> {
+    pub fn row(&self, key: &[u8]) -> Result<Option<Cow<'_, Row>>, StateReadError> {
         let shard = self.rows.shard(key);
         if let Some(row) = shard.entries.get(key) {
-            return Some(Cow::Borrowed(row));
+            return Ok(Some(Cow::Borrowed(row)));
         }
-        let base = self.base.as_ref()?;
+        let Some(base) = &self.base else {
+            return Ok(None);
+        };
         if shard.deleted.contains(key) {
-            return None;
+            return Ok(None);
         }
-        base.get(key).map(Cow::Owned)
+        Ok(base.get(key)?.map(Cow::Owned))
     }
 
     pub fn lattice(&self) -> &LtHash {
@@ -355,23 +392,23 @@ impl FlatState {
         self.lattice.checksum()
     }
 
-    pub fn balance(&self, addr: &[u8; 20]) -> U256 {
+    pub fn balance(&self, addr: &[u8; 20]) -> Result<U256, StateReadError> {
         self.view().balance(addr)
     }
 
-    pub fn nonce(&self, addr: &[u8; 20]) -> u64 {
+    pub fn nonce(&self, addr: &[u8; 20]) -> Result<u64, StateReadError> {
         self.view().nonce(addr)
     }
 
-    pub fn code(&self, addr: &[u8; 20]) -> Vec<u8> {
+    pub fn code(&self, addr: &[u8; 20]) -> Result<Vec<u8>, StateReadError> {
         self.view().code(addr)
     }
 
-    pub fn code_hash(&self, addr: &[u8; 20]) -> Option<[u8; 32]> {
+    pub fn code_hash(&self, addr: &[u8; 20]) -> Result<Option<[u8; 32]>, StateReadError> {
         self.view().code_hash(addr)
     }
 
-    pub fn storage(&self, addr: &[u8; 20], slot: &[u8; 32]) -> [u8; 32] {
+    pub fn storage(&self, addr: &[u8; 20], slot: &[u8; 32]) -> Result<[u8; 32], StateReadError> {
         self.view().storage(addr, slot)
     }
 
@@ -425,7 +462,7 @@ impl FlatState {
     }
 
     /// Applies one block of writes. On error the state is unchanged.
-    pub fn apply(&mut self, height: u64, writes: &[flat::Write]) -> Result<(), String> {
+    pub fn apply(&mut self, height: u64, writes: &[flat::Write]) -> Result<(), BlockError> {
         self.apply_store("evm", height, writes)
     }
 
@@ -435,9 +472,9 @@ impl FlatState {
         store: &str,
         height: u64,
         writes: &[flat::Write],
-    ) -> Result<(), String> {
+    ) -> Result<(), BlockError> {
         let pending = self.view().stage(height, &[(store, writes)])?;
-        self.apply_pending(pending)
+        self.apply_pending(pending).map_err(BlockError::Internal)
     }
 
     pub fn with_account(
@@ -447,7 +484,7 @@ impl FlatState {
         nonce: u64,
         code: Vec<u8>,
         storage: impl IntoIterator<Item = ([u8; 32], [u8; 32])>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, BlockError> {
         let mut state = Self::new();
         let mut balance_bytes = [0u8; 32];
         balance.to_be_bytes::<32>().clone_into(&mut balance_bytes);
@@ -583,47 +620,56 @@ pub struct View<'a> {
 
 impl<'a> View<'a> {
     /// The row at physical key `key`.
-    pub fn row(&self, key: &[u8]) -> Option<Cow<'a, Row>> {
+    pub fn row(&self, key: &[u8]) -> Result<Option<Cow<'a, Row>>, StateReadError> {
         match self.pending.and_then(|pending| pending.get(key)) {
-            Some(row) => row.map(Cow::Borrowed),
+            Some(row) => Ok(row.map(Cow::Borrowed)),
             None => self.state.row(key),
         }
     }
 
-    pub fn balance(&self, addr: &[u8; 20]) -> U256 {
-        self.account_row(addr)
+    pub fn balance(&self, addr: &[u8; 20]) -> Result<U256, StateReadError> {
+        Ok(self
+            .account_row(addr)?
             .map(|row| U256::from_be_slice(&row.balance))
-            .unwrap_or(U256::ZERO)
+            .unwrap_or(U256::ZERO))
     }
 
-    pub fn nonce(&self, addr: &[u8; 20]) -> u64 {
-        self.account_row(addr)
+    pub fn nonce(&self, addr: &[u8; 20]) -> Result<u64, StateReadError> {
+        Ok(self
+            .account_row(addr)?
             .map(|row| u64::from_be_bytes(row.nonce))
-            .unwrap_or(0)
+            .unwrap_or(0))
     }
 
-    pub fn code(&self, addr: &[u8; 20]) -> Vec<u8> {
-        self.row(&flat::physical_key("evm", &code_key(addr)).1)
+    pub fn code(&self, addr: &[u8; 20]) -> Result<Vec<u8>, StateReadError> {
+        Ok(self
+            .row(&flat::code_row_key(addr))?
             .and_then(|row| row.1.get(9..).map(ToOwned::to_owned))
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
-    pub fn code_hash(&self, addr: &[u8; 20]) -> Option<[u8; 32]> {
-        self.account_row(addr)
+    pub fn code_hash(&self, addr: &[u8; 20]) -> Result<Option<[u8; 32]>, StateReadError> {
+        Ok(self
+            .account_row(addr)?
             .map(|row| row.code_hash)
-            .filter(|hash| *hash != [0; 32])
+            .filter(|hash| *hash != [0; 32]))
     }
 
-    pub fn storage(&self, addr: &[u8; 20], slot: &[u8; 32]) -> [u8; 32] {
-        self.row(&flat::physical_key("evm", &storage_key(addr, slot)).1)
+    pub fn storage(&self, addr: &[u8; 20], slot: &[u8; 32]) -> Result<[u8; 32], StateReadError> {
+        Ok(self
+            .row(&flat::storage_row_key(addr, slot))?
             .and_then(|row| row.1.get(9..).and_then(|value| value.try_into().ok()))
-            .unwrap_or([0; 32])
+            .unwrap_or([0; 32]))
     }
 
     /// Reads one block's writes to each store at `height` against this view
     /// into the rows they change, without applying them. Writes to one store
     /// apply in order.
-    pub fn stage(&self, height: u64, stores: &[(&str, &[flat::Write])]) -> Result<Pending, String> {
+    pub fn stage(
+        &self,
+        height: u64,
+        stores: &[(&str, &[flat::Write])],
+    ) -> Result<Pending, BlockError> {
         let changes = self.changes(height, stores)?;
         let code = code_of(&changes);
         Ok(self.pending(changes, code))
@@ -636,9 +682,9 @@ impl<'a> View<'a> {
         staged: Pending,
         height: u64,
         stores: &[(&str, &[flat::Write])],
-    ) -> Result<Pending, String> {
+    ) -> Result<Pending, BlockError> {
         if staged.on != self.revision() {
-            return Err("rows staged on another state".into());
+            return Err(BlockError::Internal("rows staged on another state".into()));
         }
         let more = self.changes(height, stores)?;
         let mut code = staged.code;
@@ -650,7 +696,7 @@ impl<'a> View<'a> {
                 changes.push(next);
             }
             if more.peek().is_some_and(|next| next.0 == change.0) {
-                return Err("a row is staged twice".into());
+                return Err(BlockError::Internal("a row is staged twice".into()));
             }
             changes.push(change);
         }
@@ -662,7 +708,7 @@ impl<'a> View<'a> {
         &self,
         height: u64,
         stores: &[(&str, &[flat::Write])],
-    ) -> Result<Vec<RowChange>, String> {
+    ) -> Result<Vec<RowChange>, BlockError> {
         let writes = stores
             .iter()
             .flat_map(|(store, writes)| writes.iter().map(move |write| (*store, write)))
@@ -672,16 +718,18 @@ impl<'a> View<'a> {
             flat::part(store, write)
         }
         let mut parts = if parallel {
-            writes.par_iter().map(part).collect::<Result<Vec<_>, _>>()?
+            writes.par_iter().map(part).collect::<Result<Vec<_>, _>>()
         } else {
-            writes.iter().map(part).collect::<Result<Vec<_>, _>>()?
-        };
+            writes.iter().map(part).collect::<Result<Vec<_>, _>>()
+        }
+        .map_err(BlockError::Internal)?;
         parts.par_sort_by(|left, right| left.key().cmp(right.key()));
         let updates = flat::group(parts);
-        let change = |update: flat::Update| -> Result<RowChange, String> {
-            let old = self.row(update.key()).map(Cow::into_owned);
-            let (key, new) =
-                update.into_change(height, old.as_ref().map(|(_, value)| value.as_slice()))?;
+        let change = |update: flat::Update| -> Result<RowChange, BlockError> {
+            let old = self.row(update.key())?.map(Cow::into_owned);
+            let (key, new) = update
+                .into_change(height, old.as_ref().map(|(_, value)| value.as_slice()))
+                .map_err(BlockError::Internal)?;
             Ok((key, old, new))
         };
         if parallel {
@@ -708,10 +756,10 @@ impl<'a> View<'a> {
             .map_or(self.state.revision, |pending| pending.revision)
     }
 
-    fn account_row(&self, addr: &[u8; 20]) -> Option<flat::AccountRow> {
-        let key = flat::physical_key("evm", &nonce_key(addr)).1;
-        self.row(&key)
-            .and_then(|row| flat::AccountRow::parse(&row.1))
+    fn account_row(&self, addr: &[u8; 20]) -> Result<Option<flat::AccountRow>, StateReadError> {
+        Ok(self
+            .row(&flat::account_row_key(addr))?
+            .and_then(|row| flat::AccountRow::parse(&row.1)))
     }
 
     fn analyzed_code(&self, hash: &[u8; 32]) -> Option<&'a Bytecode> {
@@ -720,10 +768,10 @@ impl<'a> View<'a> {
             .or_else(|| self.state.code_by_hash.get(hash))
     }
 
-    fn storage_slots(&self, addr: &[u8; 20]) -> BTreeSet<[u8; 32]> {
-        let mut slots = self.state.storage_slots(addr);
+    fn storage_slots(&self, addr: &[u8; 20]) -> Result<BTreeSet<[u8; 32]>, StateReadError> {
+        let mut slots = self.state.storage_slots(addr)?;
         let Some(pending) = self.pending else {
-            return slots;
+            return Ok(slots);
         };
         let prefix = [&b"evm/\x03"[..], addr].concat();
         let from = pending
@@ -742,7 +790,7 @@ impl<'a> View<'a> {
                 slots.remove(&slot);
             }
         }
-        slots
+        Ok(slots)
     }
 }
 
@@ -765,102 +813,142 @@ struct WithAbsent<'a> {
 }
 
 impl PreState for WithAbsent<'_> {
-    fn account(&self, address: Address) -> Option<AccountInfo> {
-        self.state
-            .account(address)
-            .or_else(|| (self.absent)(address))
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+        Ok(self
+            .state
+            .account(address)?
+            .or_else(|| (self.absent)(address)))
     }
 
-    fn account_without_code(&self, address: Address) -> Option<AccountInfo> {
-        self.state
-            .account_without_code(address)
-            .or_else(|| (self.absent)(address))
+    fn account_without_code(
+        &self,
+        address: Address,
+    ) -> Result<Option<AccountInfo>, StateReadError> {
+        Ok(self
+            .state
+            .account_without_code(address)?
+            .or_else(|| (self.absent)(address)))
     }
 
-    fn storage(&self, address: Address, slot: U256) -> U256 {
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
         PreState::storage(&self.state, address, slot)
     }
 
-    fn code_by_hash(&self, code_hash: B256) -> Bytecode {
+    fn code_by_hash(&self, code_hash: B256) -> Result<Bytecode, StateReadError> {
         self.state.code_by_hash(code_hash)
     }
 }
 
 impl PreState for FlatState {
-    fn account(&self, address: Address) -> Option<AccountInfo> {
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
         self.view().account(address)
     }
 
-    fn account_without_code(&self, address: Address) -> Option<AccountInfo> {
+    fn account_without_code(
+        &self,
+        address: Address,
+    ) -> Result<Option<AccountInfo>, StateReadError> {
         self.view().account_without_code(address)
     }
 
-    fn code_by_hash(&self, code_hash: B256) -> Bytecode {
+    fn code_by_hash(&self, code_hash: B256) -> Result<Bytecode, StateReadError> {
         self.view().code_by_hash(code_hash)
     }
 
-    fn storage(&self, address: Address, slot: U256) -> U256 {
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
         PreState::storage(&self.view(), address, slot)
     }
 }
 
 impl View<'_> {
     /// The account at `address`; without its analyzed code unless `with_code`.
-    fn account_info(&self, address: Address, with_code: bool) -> Option<AccountInfo> {
+    fn account_info(
+        &self,
+        address: Address,
+        with_code: bool,
+    ) -> Result<Option<AccountInfo>, StateReadError> {
         let addr = address.into_array();
-        let row = self.account_row(&addr);
-        let code = match row
-            .as_ref()
-            .and_then(|row| self.analyzed_code(&row.code_hash))
-        {
+        let row = self.account_row(&addr)?;
+        let code_hash = row.map_or(B256::ZERO, |row| B256::from(row.code_hash));
+        let hash_absent = code_hash.is_zero();
+        let cached = if hash_absent {
+            None
+        } else {
+            self.analyzed_code(&code_hash.0)
+        };
+        let code = match cached {
             Some(code) => with_code.then(|| code.clone()),
             None => {
-                let code = self.code(&addr);
+                let code = self.code(&addr)?;
+                if code.is_empty() && !hash_absent && code_hash != revm::primitives::KECCAK_EMPTY {
+                    return Err(StateReadError::new(MissingCode(code_hash)));
+                }
                 (!code.is_empty()).then(|| analyzed(Bytes::from(code)))
             }
         };
         if row.is_none() && code.is_none() {
-            return None;
+            return Ok(None);
         }
         let row = row.unwrap_or_default();
-        let code_hash = B256::from(row.code_hash);
-        Some(AccountInfo {
+        Ok(Some(AccountInfo {
             balance: U256::from_be_slice(&row.balance),
             nonce: u64::from_be_bytes(row.nonce),
-            code_hash: if code_hash.is_zero() {
+            code_hash: if hash_absent {
                 revm::primitives::KECCAK_EMPTY
             } else {
                 code_hash
             },
             code,
             account_id: None,
-        })
+        }))
     }
 }
 
 impl PreState for View<'_> {
-    fn account(&self, address: Address) -> Option<AccountInfo> {
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
         self.account_info(address, true)
     }
 
-    fn account_without_code(&self, address: Address) -> Option<AccountInfo> {
+    fn account_without_code(
+        &self,
+        address: Address,
+    ) -> Result<Option<AccountInfo>, StateReadError> {
         self.account_info(address, false)
     }
 
-    fn code_by_hash(&self, code_hash: B256) -> Bytecode {
-        self.analyzed_code(&code_hash.into())
-            .cloned()
-            .unwrap_or_default()
+    fn code_by_hash(&self, code_hash: B256) -> Result<Bytecode, StateReadError> {
+        if let Some(code) = self.analyzed_code(&code_hash.0) {
+            Ok(code.clone())
+        } else if empty_code_hash(code_hash) {
+            Ok(Bytecode::default())
+        } else {
+            Err(StateReadError::new(MissingCode(code_hash)))
+        }
     }
 
-    fn storage(&self, address: Address, slot: U256) -> U256 {
-        U256::from_be_slice(&View::storage(
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
+        Ok(U256::from_be_slice(&View::storage(
             self,
             &address.into_array(),
             &slot.to_be_bytes(),
-        ))
+        )?))
     }
 }
+
+fn empty_code_hash(hash: B256) -> bool {
+    hash.is_zero() || hash == revm::primitives::KECCAK_EMPTY
+}
+
+#[derive(Debug)]
+struct MissingCode(B256);
+
+impl fmt::Display for MissingCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "missing bytecode for {}", self.0)
+    }
+}
+
+impl std::error::Error for MissingCode {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Log {
@@ -900,7 +988,7 @@ pub enum InvalidTx {
     Ethereum(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum BlockError {
     ZeroGasLimit,
     InvalidTx {
@@ -909,6 +997,35 @@ pub enum BlockError {
         reason: InvalidTx,
     },
     Internal(String),
+    State(StateReadError),
+    Engine(seth_engine::EngineError),
+}
+
+impl From<StateReadError> for BlockError {
+    fn from(error: StateReadError) -> Self {
+        Self::State(error)
+    }
+}
+
+impl fmt::Display for BlockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::State(error) => error.fmt(f),
+            Self::Engine(error) => error.fmt(f),
+            Self::Internal(message) => f.write_str(message),
+            _ => write!(f, "{self:?}"),
+        }
+    }
+}
+
+impl std::error::Error for BlockError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::State(error) => Some(error),
+            Self::Engine(error) => Some(error),
+            _ => None,
+        }
+    }
 }
 
 /// Executes `block` with the [`Sequential`] reference engine.
@@ -941,9 +1058,7 @@ pub fn execute_block_over(
     chain: &ChainSpec,
 ) -> Result<BlockOutput, BlockError> {
     let planned = plan_block(engine, natives, state, absent, block, chain)?;
-    state
-        .apply(block.context.number, &planned.writes)
-        .map_err(BlockError::Internal)?;
+    state.apply(block.context.number, &planned.writes)?;
     Ok(BlockOutput {
         receipts: planned.receipts,
         gas_used: planned.gas_used,
@@ -984,7 +1099,17 @@ pub fn plan_block(
 /// Decodes a block's transactions and recovers their senders, which needs
 /// no state, so it can run before the block's turn to execute.
 pub fn decode_block(txs: &[Vec<u8>], chain: &ChainSpec) -> Result<Vec<DecodedTx>, BlockError> {
-    let decode_one = |(index, raw): (usize, &Vec<u8>)| decode_tx(index, raw, chain);
+    decode_block_with(txs, chain, &|_| None)
+}
+
+/// [`decode_block`], taking each sender `known` has for a transaction's hash
+/// instead of recovering it.
+pub fn decode_block_with(
+    txs: &[Vec<u8>],
+    chain: &ChainSpec,
+    known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
+) -> Result<Vec<DecodedTx>, BlockError> {
+    let decode_one = |(index, raw): (usize, &Vec<u8>)| decode_tx(index, raw, chain, known);
     if txs.len() < PARALLEL_TXS {
         txs.iter().enumerate().map(decode_one).collect()
     } else {
@@ -996,7 +1121,19 @@ pub fn decode_block(txs: &[Vec<u8>], chain: &ChainSpec) -> Result<Vec<DecodedTx>
 /// the rules that make a block holding it invalid, so a transaction it admits
 /// can at worst be rejected when the block executes.
 pub fn admit(raw: &[u8], chain: &ChainSpec, base_fee: u64) -> Result<DecodedTx, BlockError> {
-    let tx = decode_tx(0, raw, chain)?;
+    let tx = decode_tx(0, raw, chain, &|_| None)?;
+    check_gas_price(0, &tx, base_fee, chain)?;
+    Ok(tx)
+}
+
+/// [`admit`] for a transaction already decoded, so its sender is not
+/// recovered again.
+pub fn admit_decoded(
+    tx: DecodedTx,
+    chain: &ChainSpec,
+    base_fee: u64,
+) -> Result<DecodedTx, BlockError> {
+    let tx = validate_decoded(0, tx, chain)?;
     check_gas_price(0, &tx, base_fee, chain)?;
     Ok(tx)
 }
@@ -1031,8 +1168,7 @@ pub fn plan_decoded(
         check_gas_price(index, tx, env.base_fee, chain)?;
     }
     let pre = WithAbsent { state, absent };
-    let internal = |error: seth_engine::EngineError| BlockError::Internal(error.0);
-    let begun = seth_engine::begin_block(&env, &pre, natives).map_err(internal)?;
+    let begun = seth_engine::begin_block(&env, &pre, natives).map_err(BlockError::Engine)?;
     let over = Overlay {
         base: &pre,
         changes: &begun,
@@ -1040,13 +1176,13 @@ pub fn plan_decoded(
     let start: &dyn PreState = if begun.is_empty() { &pre } else { &over };
     let mut output = engine
         .execute(&env, decoded, start, natives)
-        .map_err(internal)?;
+        .map_err(BlockError::Engine)?;
     let changes = seth_engine::merge(begun, std::mem::take(&mut output.changes));
     let over = Overlay {
         base: &pre,
         changes: &changes,
     };
-    let ended = seth_engine::end_block(&env, &over, natives).map_err(internal)?;
+    let ended = seth_engine::end_block(&env, &over, natives).map_err(BlockError::Engine)?;
     output.changes = seth_engine::merge(changes, ended);
     if output.outcomes.len() != decoded.len() {
         return Err(BlockError::Internal(
@@ -1128,8 +1264,13 @@ fn validate_decoded(
     Ok(tx)
 }
 
-fn decode_tx(index: usize, raw: &[u8], chain: &ChainSpec) -> Result<DecodedTx, BlockError> {
-    let tx = decode(raw).map_err(|error| BlockError::InvalidTx {
+fn decode_tx(
+    index: usize,
+    raw: &[u8],
+    chain: &ChainSpec,
+    known: &dyn Fn(&[u8; 32]) -> Option<[u8; 20]>,
+) -> Result<DecodedTx, BlockError> {
+    let tx = decode_with(raw, known).map_err(|error| BlockError::InvalidTx {
         index,
         tx_hash: None,
         reason: InvalidTx::Decode(error.to_string()),
@@ -1261,12 +1402,14 @@ fn account_writes(
     let addr = address.into_array();
     // Like FlatKV, only changed fields are merged into the stored row, so an
     // absent account's balance is stored only once it changes.
-    let old_balance = original.account_row(&addr).map_or_else(
-        || absent(*address).map_or(U256::ZERO, |info| info.balance),
-        |row| U256::from_be_slice(&row.balance),
-    );
-    let old_nonce = original.nonce(&addr);
-    let old_code = original.code(&addr);
+    let (old_balance, old_nonce) = match original.account_row(&addr)? {
+        Some(row) => (
+            U256::from_be_bytes(row.balance),
+            u64::from_be_bytes(row.nonce),
+        ),
+        None => (absent(*address).map_or(U256::ZERO, |info| info.balance), 0),
+    };
+    let old_code = original.code(&addr)?;
     let info = change.info.clone().unwrap_or_default();
     let new_code =
         if info.code_hash == revm::primitives::KECCAK_EMPTY || info.code_hash == B256::ZERO {
@@ -1327,31 +1470,37 @@ fn account_writes(
         .map(|key| key.to_be_bytes::<32>())
         .collect::<Vec<_>>();
     if change.storage_reset {
-        slots.extend(original.storage_slots(&addr));
+        slots.extend(original.storage_slots(&addr)?);
         slots.sort_unstable();
         slots.dedup();
     }
-    let slot_write = |slot: &[u8; 32]| {
-        let old = original.storage(&addr, slot);
+    let slot_write = |slot: &[u8; 32]| -> Result<Option<flat::Write>, StateReadError> {
+        let old = original.storage(&addr, slot)?;
         let new = storage
             .get(&U256::from_be_slice(slot))
             .map(|value| value.to_be_bytes::<32>())
             .unwrap_or(if change.storage_reset { [0; 32] } else { old });
-        (old != new).then(|| flat::Write {
+        Ok((old != new).then(|| flat::Write {
             key: storage_key(&addr, slot).to_vec(),
             value: (new != [0; 32]).then(|| new.to_vec()),
-        })
+        }))
     };
     if slots.len() < PARALLEL_WRITES {
-        writes.extend(slots.iter().filter_map(slot_write));
+        for slot in &slots {
+            writes.extend(slot_write(slot)?);
+        }
     } else {
-        writes.par_extend(slots.par_iter().filter_map(slot_write));
+        let more = slots
+            .par_iter()
+            .filter_map(|slot| slot_write(slot).transpose())
+            .collect::<Result<Vec<_>, _>>()?;
+        writes.extend(more);
     }
     Ok(())
 }
 
 impl FlatState {
-    fn storage_slots(&self, addr: &[u8; 20]) -> BTreeSet<[u8; 32]> {
+    fn storage_slots(&self, addr: &[u8; 20]) -> Result<BTreeSet<[u8; 32]>, StateReadError> {
         let prefix = [&b"evm/\x03"[..], addr].concat();
         let slot = |key: &[u8]| key.get(25..).and_then(|slot| slot.try_into().ok());
         let held = self.rows.prefixed(&prefix);
@@ -1359,11 +1508,11 @@ impl FlatState {
             .filter_map(|(key, _)| slot(key))
             .collect::<BTreeSet<_>>();
         if let Some(base) = &self.base {
-            let rows = base.prefixed(&prefix);
+            let rows = base.prefixed(&prefix)?;
             let kept = rows.iter().filter(|(key, _)| !self.rows.is_deleted(key));
             slots.extend(kept.filter_map(|(key, _)| slot(key)));
         }
-        slots
+        Ok(slots)
     }
 }
 
@@ -1396,6 +1545,7 @@ mod tests {
     use alloy_eips::{eip2718::Encodable2718, eip7702::Authorization};
     use alloy_primitives::{address, Signature, TxKind};
     use k256::ecdsa::SigningKey;
+    use seth_evm_tx::decode;
 
     #[test]
     fn a_frozen_state_reads_through_its_layer_until_saved() {
@@ -1409,7 +1559,7 @@ mod tests {
             .apply(1, &[write(1, Some(1)), write(2, Some(2))])
             .unwrap();
         let mut disk = state.entries();
-        let mut state = FlatState::over(Arc::new(disk.clone()), state.lattice().clone());
+        let mut state = FlatState::over(Arc::new(disk.clone()), state.lattice().clone()).unwrap();
         state
             .apply(2, &[write(1, None), write(3, Some(3))])
             .unwrap();
@@ -1424,11 +1574,15 @@ mod tests {
         let check = |state: &FlatState| {
             assert_eq!(state.checksum(), want.checksum());
             for addr in 1..=3 {
-                assert_eq!(state.row(&key(addr)), want.row(&key(addr)), "row {addr}");
+                assert_eq!(
+                    state.row(&key(addr)).unwrap(),
+                    want.row(&key(addr)).unwrap(),
+                    "row {addr}"
+                );
             }
         };
         check(&state);
-        assert_eq!(layer.prefixed(b"evm/").len(), 2);
+        assert_eq!(layer.prefixed(b"evm/").unwrap().len(), 2);
 
         for (key, row) in layer.changes() {
             match row {
@@ -1465,7 +1619,7 @@ mod tests {
 
         state.apply(1, &writes[..1]).unwrap();
         let base = Arc::new(state.entries());
-        let mut over = FlatState::over(base, state.lattice().clone());
+        let mut over = FlatState::over(base, state.lattice().clone()).unwrap();
         assert!(over.apply(2, &writes).is_err());
         assert_eq!(over.changes().count(), 0);
         assert_eq!(over.checksum(), state.checksum());
@@ -1486,10 +1640,37 @@ mod tests {
             )
             .expect("malformed code is stored");
         let read = PreState::account(&state, Address::from(addr))
+            .unwrap()
             .and_then(|info| info.code)
             .expect("contract code");
         assert!(read.is_legacy());
         assert_eq!(read.original_byte_slice(), code.as_slice());
+    }
+
+    #[test]
+    fn a_missing_contract_code_row_is_a_state_error() {
+        use std::error::Error;
+
+        let addr = [0x23; 20];
+        let hash = keccak256([0x60, 0, 0]);
+        let mut state = FlatState::new();
+        state
+            .apply(
+                0,
+                &[flat::Write {
+                    key: code_hash_key(&addr).to_vec(),
+                    value: Some(hash.to_vec()),
+                }],
+            )
+            .unwrap();
+
+        for error in [
+            state.account(addr.into()).unwrap_err(),
+            state.account_without_code(addr.into()).unwrap_err(),
+            state.code_by_hash(hash).unwrap_err(),
+        ] {
+            assert!(error.source().unwrap().is::<MissingCode>());
+        }
     }
 
     #[test]
@@ -1514,6 +1695,7 @@ mod tests {
             .expect("contract state");
         let read = || {
             PreState::account(&state, Address::from(addr))
+                .unwrap()
                 .and_then(|info| info.code)
                 .expect("contract code")
         };
@@ -1546,16 +1728,19 @@ mod tests {
                 ],
             )
             .expect("state");
-        let full = PreState::account(&state, Address::from(contract)).expect("contract");
+        let full = PreState::account(&state, Address::from(contract))
+            .unwrap()
+            .expect("contract");
         let bare = state
             .account_without_code(Address::from(contract))
+            .unwrap()
             .expect("contract");
         assert_eq!(bare.code, None);
-        assert_eq!(full.code, Some(state.code_by_hash(bare.code_hash)));
+        assert_eq!(full.code, Some(state.code_by_hash(bare.code_hash).unwrap()));
         assert_eq!(AccountInfo { code: None, ..full }, bare);
         assert_eq!(
-            state.account_without_code(Address::from(eoa)),
-            PreState::account(&state, Address::from(eoa))
+            state.account_without_code(Address::from(eoa)).unwrap(),
+            PreState::account(&state, Address::from(eoa)).unwrap()
         );
     }
 
@@ -1611,14 +1796,20 @@ mod tests {
         let pending = state.view().stage(2, &[("evm", &first)]).expect("stage");
         let view = state.after(&pending).expect("staged on state");
         for seed in [1, 2, PARALLEL_WRITES as u8 * 2] {
-            assert_eq!(view.balance(&[seed; 20]), applied.balance(&[seed; 20]));
+            assert_eq!(
+                view.balance(&[seed; 20]).unwrap(),
+                applied.balance(&[seed; 20]).unwrap()
+            );
         }
-        assert_eq!(view.storage(&addr, &slot), [0; 32]);
-        assert_eq!(view.storage(&addr, &[3; 32]), [4; 32]);
-        assert_eq!(view.storage_slots(&addr), applied.storage_slots(&addr));
+        assert_eq!(view.storage(&addr, &slot).unwrap(), [0; 32]);
+        assert_eq!(view.storage(&addr, &[3; 32]).unwrap(), [4; 32]);
         assert_eq!(
-            PreState::account(&view, Address::from(addr)),
-            PreState::account(&applied, Address::from(addr))
+            view.storage_slots(&addr).unwrap(),
+            applied.storage_slots(&addr).unwrap()
+        );
+        assert_eq!(
+            PreState::account(&view, Address::from(addr)).unwrap(),
+            PreState::account(&applied, Address::from(addr)).unwrap()
         );
         let next = view
             .stage(3, &[("evm", &second)])
@@ -1706,6 +1897,32 @@ mod tests {
         assert!(admit(&raw, &chain(713_715, 2), 0).is_err());
         assert!(admit(&raw, &chain(1, 0), 0).is_err());
         assert!(admit(&[0x02], &chain(713_715, 0), 0).is_err());
+        let decoded = || DecodedTx {
+            sender: [9; 20],
+            ..seth_evm_tx::decode(&raw).unwrap()
+        };
+        let admitted = admit_decoded(decoded(), &chain(713_715, 0), 0).unwrap();
+        assert_eq!(admitted.sender, [9; 20]);
+        assert!(admit_decoded(decoded(), &chain(713_715, 2), 0).is_err());
+        assert!(admit_decoded(decoded(), &chain(1, 0), 0).is_err());
+    }
+
+    #[test]
+    fn decodes_a_known_sender_without_recovering_it() {
+        let (raw, sender) = signed_transfer();
+        let hash = keccak256(&raw).0;
+        let chain = ChainSpec {
+            chain_id: 713_715,
+            spec: SpecId::PRAGUE,
+            min_gas_price: 0,
+        };
+        let txs = [raw];
+        let known = |h: &[u8; 32]| (*h == hash).then_some([9; 20]);
+        assert_eq!(
+            decode_block_with(&txs, &chain, &known).unwrap()[0].sender,
+            [9; 20]
+        );
+        assert_eq!(decode_block(&txs, &chain).unwrap()[0].sender, sender);
     }
 
     fn signed_transfer() -> (Vec<u8>, [u8; 20]) {
@@ -1832,8 +2049,8 @@ mod tests {
             },
         )
         .expect("clear delegation");
-        assert!(state.code(&authority_address).is_empty());
-        assert_eq!(state.code_hash(&authority_address), None);
+        assert!(state.code(&authority_address).unwrap().is_empty());
+        assert_eq!(state.code_hash(&authority_address).unwrap(), None);
         assert!(output
             .writes
             .iter()
@@ -1899,13 +2116,15 @@ mod tests {
             .writes
             .iter()
             .all(|write| !matches!(write.value.as_deref(), Some(value) if value.is_empty())));
-        assert_eq!(state.nonce(&sender), 1);
+        assert_eq!(state.nonce(&sender).unwrap(), 1);
         assert_eq!(
-            state.balance(&address!("1111111111111111111111111111111111111111").into_array()),
+            state
+                .balance(&address!("1111111111111111111111111111111111111111").into_array())
+                .unwrap(),
             U256::from(100)
         );
         assert_eq!(
-            state.balance(&[0xd2; 20]),
+            state.balance(&[0xd2; 20]).unwrap(),
             U256::from(output.receipts[0].gas_used as u128 * 8)
         );
     }
@@ -1972,12 +2191,17 @@ mod tests {
         .expect("transfer");
         assert!(output.receipts[0].status);
         let fee = U256::from(output.receipts[0].gas_used * 8);
-        assert_eq!(state.balance(&sender), funded - fee - U256::from(100));
         assert_eq!(
-            state.balance(&address!("1111111111111111111111111111111111111111").into_array()),
+            state.balance(&sender).unwrap(),
+            funded - fee - U256::from(100)
+        );
+        assert_eq!(
+            state
+                .balance(&address!("1111111111111111111111111111111111111111").into_array())
+                .unwrap(),
             funded + U256::from(100)
         );
-        assert_eq!(state.balance(&[0xd2; 20]), funded + fee);
+        assert_eq!(state.balance(&[0xd2; 20]).unwrap(), funded + fee);
     }
 
     #[test]

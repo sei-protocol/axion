@@ -5,12 +5,11 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
 
 use alloy_primitives::{Address, U256};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use seth_engine::{Env, NativeCall, NativeOutcome, NativeState, Natives, PreState};
+use seth_engine::NativeState;
 use seth_gov::gov::{Electorate, Genesis};
 use seth_gov::params::{self, Change, Gov};
 use seth_gov::{upgrade, Governance, Upgrades};
@@ -70,7 +69,7 @@ struct Params {
 /// `test_upgrades` adds the handlers of a `giga_test_upgrade` build.
 pub fn from_autobahn(
     autobahn: &[u8],
-    release_names: &'static str,
+    release_names: &str,
     skip_heights: Vec<u64>,
     test_upgrades: bool,
 ) -> Result<Option<Governance>, String> {
@@ -127,17 +126,17 @@ pub fn from_autobahn(
     )))
 }
 
-fn upgrades(release_names: &'static str, skip_heights: Vec<u64>, test_upgrades: bool) -> Upgrades {
-    let mut handlers: std::collections::BTreeMap<&'static str, Option<upgrade::Handler>> =
+fn upgrades(release_names: &str, skip_heights: Vec<u64>, test_upgrades: bool) -> Upgrades {
+    let mut handlers: std::collections::BTreeMap<Box<str>, Option<upgrade::Handler>> =
         release_names
             .split(['\n', ','])
             .map(|name| name.strip_suffix('\r').unwrap_or(name))
             .filter(|name| !name.is_empty())
-            .map(|name| (name, None))
+            .map(|name| (name.into(), None))
             .collect();
     if test_upgrades {
-        handlers.insert(TEST_UPGRADE, Some(apply_test_upgrade));
-        handlers.insert(TEST_MINOR_UPGRADE, None);
+        handlers.insert(TEST_UPGRADE.into(), Some(apply_test_upgrade));
+        handlers.insert(TEST_MINOR_UPGRADE.into(), None);
     }
     Upgrades {
         handlers,
@@ -157,58 +156,6 @@ fn apply_test_upgrade(_block: u64, state: &mut dyn NativeState) -> Result<(), St
                 .to_vec(),
         }],
     )
-}
-
-/// The plan `governance` halts block `env.number` for because this binary
-/// has no handler for it, found by running the upgrade contract's
-/// begin-block work over `state` without changing it.
-pub fn needed_upgrade(
-    governance: &Governance,
-    state: &dyn PreState,
-    env: &Env,
-) -> Option<upgrade::Plan> {
-    let probe = NeededProbe {
-        upgrades: &governance.upgrades,
-        needed: Mutex::new(None),
-    };
-    // Any other failure is the block's, reported where it executes.
-    let _ = seth_engine::begin_block(env, state, &probe);
-    probe
-        .needed
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Runs only the upgrade contract's begin-block work, keeping the plan it
-/// halts for.
-struct NeededProbe<'a> {
-    upgrades: &'a Upgrades,
-    needed: Mutex<Option<upgrade::Plan>>,
-}
-
-impl Natives for NeededProbe<'_> {
-    fn addresses(&self) -> &[Address] {
-        &[]
-    }
-
-    fn required_gas(&self, _address: Address, _input: &[u8]) -> u64 {
-        0
-    }
-
-    fn run(&self, _call: &NativeCall<'_>, _state: &mut dyn NativeState) -> NativeOutcome {
-        NativeOutcome::Halt("no native contracts".into())
-    }
-
-    fn begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), String> {
-        match upgrade::begin_block(self.upgrades, state, env.number, false) {
-            Err(upgrade::Halt::Needed { plan, .. }) => {
-                let halt = format!("upgrade {:?} needed", plan.name);
-                *self.needed.lock().unwrap_or_else(PoisonError::into_inner) = Some(plan);
-                Err(halt)
-            }
-            result => result.map(drop).map_err(|halt| halt.to_string()),
-        }
-    }
 }
 
 #[derive(Serialize)]
@@ -376,15 +323,18 @@ mod tests {
 
     #[test]
     fn takes_release_names_from_a_file() {
-        let g = from_autobahn(
-            autobahn(GOVERNANCE, [A, B]).as_bytes(),
-            "v6.7\r\nv6.8,v9.9\n",
-            vec![],
-            true,
-        )
-        .unwrap()
-        .unwrap();
-        let names: Vec<_> = g.upgrades.handlers.keys().copied().collect();
+        let g = {
+            let release_names = String::from("v6.7\r\nv6.8,v9.9\n");
+            from_autobahn(
+                autobahn(GOVERNANCE, [A, B]).as_bytes(),
+                &release_names,
+                vec![],
+                true,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let names: Vec<_> = g.upgrades.handlers.keys().map(Box::as_ref).collect();
         assert_eq!(
             names,
             ["v6.7", "v6.8", "v9.9", TEST_MINOR_UPGRADE, TEST_UPGRADE]

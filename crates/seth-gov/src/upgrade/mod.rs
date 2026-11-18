@@ -24,8 +24,8 @@ const QUERY_BYTE_GAS: u64 = 3;
 /// The upgrades this binary knows, and the heights an operator skips.
 #[derive(Debug, Clone, Default)]
 pub struct Upgrades {
-    /// `None` for an upgrade with no work beyond the record.
-    pub handlers: BTreeMap<&'static str, Option<Handler>>,
+    /// Each known release name, with `None` for an upgrade that only records its height.
+    pub handlers: BTreeMap<Box<str>, Option<Handler>>,
     pub skip_heights: Vec<u64>,
 }
 

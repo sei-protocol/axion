@@ -60,6 +60,115 @@ fn hex20(address: [u8; 20]) -> String {
     format!("0x{}", hex::encode(address))
 }
 
+#[tokio::test]
+async fn explicitly_unsupported_info_methods_match_seid() {
+    let genesis = json!({"chain_id": CHAIN_ID, "gas_limit": 30_000_000, "alloc": []});
+    let data = std::env::temp_dir().join(format!("seth-node-rpc-info-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    let (addr, server) = serve(rpc, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .unwrap();
+
+    for (method, message) in [
+        ("eth_syncing", "eth_syncing is not supported on Sei EVM RPC"),
+        ("eth_blobBaseFee", "blobs not supported on this chain"),
+    ] {
+        for (params, code, message) in [
+            (rpc_params![], -32000, message),
+            (
+                rpc_params![true],
+                -32602,
+                "too many arguments, want at most 0",
+            ),
+        ] {
+            let Err(ClientError::Call(error)) = client.request::<Value, _>(method, params).await
+            else {
+                panic!("{method} should return a JSON-RPC error");
+            };
+            assert_eq!(error.code(), code, "{method}");
+            assert_eq!(error.message(), message, "{method}");
+            assert!(error.data().is_none(), "{method}");
+        }
+    }
+    server.stop().unwrap();
+    server.stopped().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn raw_transaction_errors_match_seid() {
+    let genesis = json!({"chain_id": CHAIN_ID, "gas_limit": 30_000_000, "alloc": []});
+    let data = std::env::temp_dir().join(format!("seth-node-rpc-raw-tx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    let (addr, server) = serve(rpc, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .unwrap();
+    let hash = format!("0X{}", "aB".repeat(32));
+    let bad_hash = format!("0x{}g", "a".repeat(63));
+    let missing = "missing value for required argument 0";
+    for (params, code, message) in [
+        (
+            rpc_params![&hash],
+            -32000,
+            "debug_getRawTransaction is not supported on Sei EVM RPC",
+        ),
+        (rpc_params![], -32602, missing),
+        (rpc_params![Value::Null], -32602, missing),
+        (
+            rpc_params![true],
+            -32602,
+            "invalid argument 0: json: cannot unmarshal non-string into Go value of type common.Hash",
+        ),
+        (
+            rpc_params![""],
+            -32602,
+            "invalid argument 0: hex string has length 0, want 64 for common.Hash",
+        ),
+        (
+            rpc_params!["0x00"],
+            -32602,
+            "invalid argument 0: hex string has length 2, want 64 for common.Hash",
+        ),
+        (
+            rpc_params!["0x1"],
+            -32602,
+            "invalid argument 0: json: cannot unmarshal hex string of odd length into Go value of type common.Hash",
+        ),
+        (
+            rpc_params!["aa"],
+            -32602,
+            "invalid argument 0: json: cannot unmarshal hex string without 0x prefix into Go value of type common.Hash",
+        ),
+        (
+            rpc_params![bad_hash, true],
+            -32602,
+            "invalid argument 0: json: cannot unmarshal invalid hex string into Go value of type common.Hash",
+        ),
+        (
+            rpc_params![&hash, Value::Null],
+            -32602,
+            "too many arguments, want at most 1",
+        ),
+    ] {
+        let Err(ClientError::Call(error)) = client
+            .request::<Value, _>("debug_getRawTransaction", params)
+            .await
+        else {
+            panic!("debug_getRawTransaction should return a JSON-RPC error");
+        };
+        assert_eq!(error.code(), code);
+        assert_eq!(error.message(), message);
+        assert!(error.data().is_none());
+    }
+    server.stop().unwrap();
+    server.stopped().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn serves_the_ethereum_api() {
     let alice = SigningKey::from_slice(&[1; 32]).expect("key");
@@ -204,10 +313,33 @@ async fn serves_the_ethereum_api() {
         get("eth_getFilterChanges", rpc_params![blocks.clone()]).await,
         json!([])
     );
-    assert!(client
-        .request::<Value, _>("eth_newPendingTransactionFilter", rpc_params![])
-        .await
-        .is_err());
+    for (params, code, message) in [
+        (
+            rpc_params![],
+            -32000,
+            "eth_newPendingTransactionFilter is not supported on Sei EVM RPC",
+        ),
+        (
+            rpc_params![true],
+            -32000,
+            "eth_newPendingTransactionFilter is not supported on Sei EVM RPC",
+        ),
+        (
+            rpc_params![false, Value::Null],
+            -32602,
+            "too many arguments, want at most 1",
+        ),
+    ] {
+        let Err(ClientError::Call(error)) = client
+            .request::<Value, _>("eth_newPendingTransactionFilter", params)
+            .await
+        else {
+            panic!("pending transaction filter should return a JSON-RPC error");
+        };
+        assert_eq!(error.code(), code);
+        assert_eq!(error.message(), message);
+        assert!(error.data().is_none());
+    }
 
     rpc.chain_mut().produce(1).expect("block 1");
     rpc.announce();
@@ -445,7 +577,7 @@ impl seth_rpc::Chain for Routed {
     fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String> {
         self.node.submit(raw)
     }
-    fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
+    fn pending_nonce(&self, sender: &[u8; 20]) -> Result<u64, seth_executor::StateReadError> {
         self.node.pending_nonce(sender)
     }
     fn owner(&self, _sender: &[u8; 20]) -> Option<String> {
@@ -629,6 +761,72 @@ async fn refuses_a_request_body_over_the_limit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn serves_batches_up_to_the_limit() {
+    let genesis = json!({"chain_id": CHAIN_ID, "gas_limit": 30_000_000, "alloc": []});
+    let data = std::env::temp_dir().join(format!("seth-node-batch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    let local = "127.0.0.1:0".parse().expect("addr");
+    let (addr, _server) = serve(rpc, local).await.expect("serve");
+    let batch = |len: u32| {
+        let calls = (0..len)
+            .map(|id| json!({"jsonrpc": "2.0", "id": id, "method": "eth_blockNumber"}))
+            .collect();
+        post(addr, Value::Array(calls))
+    };
+    let full = batch(seth_rpc::MAX_BATCH).await;
+    assert_eq!(
+        full.as_array().map(Vec::len),
+        Some(seth_rpc::MAX_BATCH as usize)
+    );
+    let over = batch(seth_rpc::MAX_BATCH + 1).await;
+    let code = jsonrpsee::types::error::TOO_BIG_BATCH_REQUEST_CODE;
+    assert_eq!(over["error"]["code"], json!(code), "{over}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refuses_raw_transactions_over_the_limit() {
+    let genesis = json!({"chain_id": CHAIN_ID, "gas_limit": 30_000_000, "alloc": []});
+    let data = std::env::temp_dir().join(format!("seth-node-raw-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    let local = "127.0.0.1:0".parse().expect("addr");
+    let (addr, _server) = serve(rpc, local).await.expect("serve");
+    let send = |size: usize| {
+        let raw = format!("0x{}", "00".repeat(size));
+        let call =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "eth_sendRawTransaction", "params": [raw]});
+        post(addr, call)
+    };
+    let max = seth_rpc::MAX_RAW_TX;
+    let full = send(max).await;
+    let refusal = full["error"]["message"].as_str().expect("refused");
+    assert!(!refusal.contains("oversized"), "{full}");
+    let over = send(max + 1).await;
+    let refusal = format!("oversized data: transaction size {}, limit {max}", max + 1);
+    assert_eq!(over["error"]["message"], json!(refusal), "{over}");
+    std::fs::remove_dir_all(&data).expect("cleanup");
+}
+
+/// Posts `body` and returns the decoded answer.
+async fn post(addr: std::net::SocketAddr, body: Value) -> Value {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = body.to_string();
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let head = format!(
+        "POST / HTTP/1.1\r\nhost: seth\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.expect("write");
+    stream.write_all(body.as_bytes()).await.expect("write");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.expect("read");
+    let (_, body) = answer.split_once("\r\n\r\n").expect("http answer");
+    serde_json::from_str(body).expect("json")
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn simulations_leave_the_chain_unlocked() {
     let (rpc, call, _server) = spin("spin", "5b600056", "eth_estimateGas", vec![]).await;
     let (started, mut longest) = (Instant::now(), Duration::ZERO);
@@ -709,4 +907,49 @@ async fn takes_a_transaction_while_a_reader_holds_the_chain() {
     reader.join().expect("reader");
     sent.expect("taken beside the reader").expect("taken");
     assert_eq!(rpc.chain().pending(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_runs_in_the_head_block() {
+    let key = SigningKey::from_slice(&[7; 32]).expect("key");
+    let context = [0xc0; 20];
+    let genesis = json!({
+        "chain_id": CHAIN_ID,
+        "gas_limit": 30_000_000,
+        "alloc": [
+            {"address": hex::encode(address(&key)), "balance": "1000000000000000000"},
+            // Returns NUMBER, TIMESTAMP and BLOCKHASH(NUMBER - 1).
+            {"address": hex::encode(context), "code": "435f524260205243600190034060405260605ff3"},
+        ],
+    });
+    let data = std::env::temp_dir().join(format!("seth-node-context-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    for (nonce, timestamp) in [(0, 5), (1, 9)] {
+        let raw = hex::decode(&signed(&key, nonce, [0xb0; 20], 1)[2..]).expect("raw");
+        rpc.chain().submit(raw).expect("submit");
+        rpc.chain_mut().produce(timestamp).expect("produce");
+    }
+    let (addr, _server) = serve(rpc.clone(), "127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("serve");
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .expect("client");
+    let call = json!({"to": hex20(context)});
+    let out: Value = client
+        .request("eth_call", rpc_params![call, "latest"])
+        .await
+        .expect("call");
+    let head: Value = client
+        .request("eth_getBlockByNumber", rpc_params!["latest", false])
+        .await
+        .expect("head");
+    let parent = head["parentHash"].as_str().expect("parent");
+    assert_ne!(parent, format!("0x{}", "0".repeat(64)));
+    assert_eq!(
+        out,
+        json!(format!("0x{:064x}{:064x}{}", 2, 9, &parent[2..])),
+        "{head}"
+    );
 }

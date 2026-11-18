@@ -2,6 +2,8 @@
 //! and the physical flat-store mapping of chapter 02 §2.5, whose entries
 //! are the domain of the lattice commitment of chapter 02 §2.5.1.
 
+pub mod snapshot;
+
 /// Key prefix for account balances in the FlatKV `evm` store (chapter 02
 /// §2.5.2).
 pub const BALANCE_PREFIX: u8 = 0x21;
@@ -82,8 +84,13 @@ pub fn storage_value(value: &[u8; 32]) -> Option<[u8; 32]> {
 /// databases, the physical keys and stored values they hold, and the
 /// per-block application of logical writes.
 pub mod flat {
-    use super::{BALANCE_PREFIX, CODE_HASH_PREFIX, CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX};
+    use super::{
+        code_key, nonce_key, storage_key, BALANCE_PREFIX, CODE_HASH_PREFIX, CODE_PREFIX,
+        NONCE_PREFIX, STORAGE_PREFIX,
+    };
     use std::collections::BTreeMap;
+
+    const EVM_PREFIX: &[u8; 4] = b"evm/";
 
     /// One of the flat store's four databases (chapter 02 §2.5).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -146,26 +153,45 @@ pub mod flat {
         if store != "evm" {
             return (Database::Misc, [store.as_bytes(), b"/", key].concat());
         }
-        let mut physical = b"evm/".to_vec();
-        match kind(key) {
+        let mut physical = Vec::with_capacity(EVM_PREFIX.len() + key.len());
+        physical.extend_from_slice(EVM_PREFIX);
+        physical.extend_from_slice(key);
+        let database = match kind(key) {
             Kind::Nonce | Kind::CodeHash | Kind::Balance => {
-                physical.push(NONCE_PREFIX);
-                physical.extend_from_slice(&key[1..]);
-                (Database::Account, physical)
+                physical[EVM_PREFIX.len()] = NONCE_PREFIX;
+                Database::Account
             }
-            Kind::Code => {
-                physical.extend_from_slice(key);
-                (Database::Code, physical)
-            }
-            Kind::Storage => {
-                physical.extend_from_slice(key);
-                (Database::Storage, physical)
-            }
-            Kind::Misc => {
-                physical.extend_from_slice(key);
-                (Database::Misc, physical)
-            }
-        }
+            Kind::Code => Database::Code,
+            Kind::Storage => Database::Storage,
+            Kind::Misc => Database::Misc,
+        };
+        (database, physical)
+    }
+
+    /// The physical account row key for `addr`.
+    #[inline]
+    pub fn account_row_key(addr: &[u8; 20]) -> [u8; 25] {
+        evm_row_key(&nonce_key(addr))
+    }
+
+    /// The physical bytecode row key for `addr`.
+    #[inline]
+    pub fn code_row_key(addr: &[u8; 20]) -> [u8; 25] {
+        evm_row_key(&code_key(addr))
+    }
+
+    /// The physical storage row key for `slot` at `addr`.
+    #[inline]
+    pub fn storage_row_key(addr: &[u8; 20], slot: &[u8; 32]) -> [u8; 57] {
+        evm_row_key(&storage_key(addr, slot))
+    }
+
+    fn evm_row_key<const N: usize>(logical: &[u8]) -> [u8; N] {
+        let mut key = [0; N];
+        let (prefix, suffix) = key.split_at_mut(EVM_PREFIX.len());
+        prefix.copy_from_slice(EVM_PREFIX);
+        suffix.copy_from_slice(logical);
+        key
     }
 
     /// The value header `0x00 || h` of a block at `height`, `h` as 8 bytes
@@ -201,10 +227,12 @@ pub mod flat {
             if self.is_zero() {
                 return None;
             }
-            let mut row = value_header(height).to_vec();
+            let has_code = self.code_hash != [0; 32];
+            let mut row = Vec::with_capacity(if has_code { 81 } else { 49 });
+            row.extend_from_slice(&value_header(height));
             row.extend_from_slice(&self.balance);
             row.extend_from_slice(&self.nonce);
-            if self.code_hash != [0; 32] {
+            if has_code {
                 row.extend_from_slice(&self.code_hash);
             }
             Some(row)
@@ -212,6 +240,7 @@ pub mod flat {
 
         /// Reads the fields of a stored row; `None` unless `row` is exactly
         /// 49 or 81 bytes (header included).
+        #[inline]
         pub fn parse(row: &[u8]) -> Option<AccountRow> {
             if row.len() != 49 && row.len() != 81 {
                 return None;
@@ -608,6 +637,7 @@ mod tests {
             let mut account = b"evm/".to_vec();
             account.push(0x0a);
             account.extend_from_slice(&ADDR);
+            assert_eq!(account, account_row_key(&ADDR));
             for key in [nonce_key(&ADDR), code_hash_key(&ADDR), balance_key(&ADDR)] {
                 assert_eq!(
                     physical_key("evm", &key),
@@ -616,12 +646,14 @@ mod tests {
             }
             let mut code = b"evm/".to_vec();
             code.extend_from_slice(&code_key(&ADDR));
+            assert_eq!(code, code_row_key(&ADDR));
             assert_eq!(
                 physical_key("evm", &code_key(&ADDR)),
                 (Database::Code, code)
             );
             let mut storage = b"evm/".to_vec();
             storage.extend_from_slice(&storage_key(&ADDR, &SLOT));
+            assert_eq!(storage, storage_row_key(&ADDR, &SLOT));
             assert_eq!(
                 physical_key("evm", &storage_key(&ADDR, &SLOT)),
                 (Database::Storage, storage)

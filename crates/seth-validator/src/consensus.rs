@@ -147,7 +147,7 @@ fn restored<T>(what: &str, then: &str, check: impl Fn() -> Result<T>) -> Result<
     let Ok(t) = allowing_hashed_empty_ranges(&check) else {
         return Err(e);
     };
-    eprintln!("warning: persisted {what} has a non-zero hash for an empty lane range: {then}");
+    tracing::warn!(%what, %then, "persisted record has a non-zero hash for an empty lane range");
     Ok((t, true))
 }
 
@@ -687,7 +687,7 @@ impl Consensus {
             let (_, first, _) = lane_range(spec.committed, (m.key, m.joined))?;
             let (mut next, mut last) = (first, Hash::default());
             if let Some(qc) = lane_qcs.get(&m.key) {
-                let header = qc.vote.as_ref().unwrap();
+                let header = qc.header().unwrap();
                 let end = header.block_number.unwrap() + 1;
                 if end > first && end - first <= MAX_LANE_RANGE {
                     (next, last) = (end, block_header_hash(header)?);
@@ -845,6 +845,11 @@ mod tests {
 
     #[test]
     fn commits_a_road_with_a_lane_block() {
+        commit_a_road_with_a_lane_block(false);
+        commit_a_road_with_a_lane_block(true);
+    }
+
+    fn commit_a_road_with_a_lane_block(epoch_indexed: bool) {
         let mut net = Net::new();
         let mut lanes: Vec<_> = net
             .seeds
@@ -874,9 +879,22 @@ mod tests {
             })
             .unwrap();
         let h = block.msg.unwrap().header.unwrap();
-        let qc = LaneQc {
-            sigs: lanes[..2].iter().filter_map(|l| l.vote(&h).sig).collect(),
-            vote: Some(h.clone()),
+        let index = epoch_indexed.then_some(net.nodes[0].epoch.index);
+        let votes = lanes[..2].iter().map(|l| l.vote(&h, index));
+        let qc = match index {
+            None => LaneQc {
+                sigs: votes.filter_map(|v| v.lane_vote?.sig).collect(),
+                vote: Some(h.clone()),
+                vote_v2: None,
+            },
+            Some(i) => LaneQc {
+                sigs: votes.filter_map(|v| v.lane_vote_v3?.sig).collect(),
+                vote: None,
+                vote_v2: Some(seth_p2p::autobahn::LaneVote {
+                    epoch_index: Some(i),
+                    header: Some(h.clone()),
+                }),
+            },
         };
         let key = ed25519::public(&net.seeds[0]);
         net.propose(&HashMap::from([(key, qc)]), &ALL);

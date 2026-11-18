@@ -68,6 +68,7 @@ fn follow(
         .args(["--store", store, "--data"])
         .arg(dir.join("data"))
         .env_remove("SETH_FOLLOW_STOP_AT")
+        .env_remove("RUST_LOG")
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     if let Some(byte) = app_hash {
@@ -90,16 +91,20 @@ fn follow(
     (child, lines)
 }
 
-/// The first line starting with `prefix`, or `None` once the follower exits.
+/// The first line holding `prefix`, or `None` once the follower exits.
 fn wait_for(lines: &mpsc::Receiver<String>, prefix: &str) -> Option<String> {
     loop {
         match lines.recv_timeout(Duration::from_secs(60)) {
-            Ok(line) if line.starts_with(prefix) => return Some(line),
+            Ok(line) if line.contains(prefix) => return Some(line),
             Ok(_) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             Err(e) => panic!("no {prefix:?}: {e}"),
         }
     }
+}
+
+fn resumed_at(line: Option<String>, resumed: &str) -> bool {
+    line.is_some_and(|l| l.ends_with(resumed))
 }
 
 fn killed(mut child: Child) {
@@ -112,7 +117,7 @@ fn killed(mut child: Child) {
 #[cfg_attr(not(debug_assertions), ignore)]
 fn resumes_after_a_kill_at_any_step_of_an_import() {
     let resumed = format!(
-        "resuming at road 3, checked up to road 2, app hash {}",
+        "resuming road=3 checked=2 app_hash={}",
         hex::encode([5; 32])
     );
     let steps: [(&str, &[&str]); 2] = [
@@ -145,7 +150,7 @@ fn resumes_after_a_kill_at_any_step_of_an_import() {
             let (child, lines) = follow(&dir, store, None, None);
             let line = wait_for(&lines, "resuming");
             if matches!(step, "moved" | "imported") {
-                assert_eq!(line.as_deref(), Some(resumed.as_str()), "{store} {step}");
+                assert!(resumed_at(line, &resumed), "{store} {step}");
                 killed(child);
             } else {
                 assert_eq!(line, None, "{store} {step}: followed an unfinished import");
@@ -155,7 +160,7 @@ fn resumes_after_a_kill_at_any_step_of_an_import() {
             for _ in 0..2 {
                 let (child, lines) = follow(&dir, store, Some(5), None);
                 let line = wait_for(&lines, "resuming");
-                assert_eq!(line.as_deref(), Some(resumed.as_str()), "{store} {step}");
+                assert!(resumed_at(line, &resumed), "{store} {step}");
                 killed(child);
             }
             let (child, lines) = follow(&dir, store, Some(6), None);

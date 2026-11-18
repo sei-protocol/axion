@@ -12,9 +12,9 @@ use revm::{
 use seth_engine::NativeState;
 use seth_gov::upgrade::{self, Halt, Plan, Upgrades};
 
-fn upgrades(names: &[&'static str]) -> Upgrades {
+fn upgrades(names: &[&str]) -> Upgrades {
     Upgrades {
-        handlers: names.iter().map(|name| (*name, None)).collect(),
+        handlers: names.iter().map(|&name| (name.into(), None)).collect(),
         skip_heights: Vec::new(),
     }
 }

@@ -400,9 +400,16 @@ impl History for RedbHistory {
     }
 
     fn merge(&self, roads: u64) -> Result<bool> {
+        // Started in a commit of their own, before the one that fills them,
+        // so no commit makes a table and drops it: redb 3.1 can lose the
+        // whole database after a crash if one does.
         let mut txn = self.db.begin_write()?;
         txn.set_durability(Durability::None)?;
-        let merging = merge(&txn, &self.tiers, self.step, roads)?;
+        start_merges(&txn, &self.tiers)?;
+        txn.commit()?;
+        let mut txn = self.db.begin_write()?;
+        txn.set_durability(Durability::None)?;
+        let merging = copy_merges(&txn, self.step, roads)?;
         txn.commit()?;
         Ok(merging)
     }
@@ -635,21 +642,33 @@ fn sources(spans: &[Span], (from, to): (u64, u64)) -> Vec<Span> {
         .collect()
 }
 
+/// Starts a merge for each idle tier whose roads are all recorded.
+fn start_merges(txn: &redb::WriteTransaction, tiers: &[u64]) -> Result<()> {
+    for &tier in tiers {
+        if txn.open_table(TX_MERGES)?.get(tier)?.is_some() {
+            continue;
+        }
+        if let Some(job) = next_merge(txn, tier)? {
+            txn.open_table(TX_MERGES)?.insert(tier, job)?;
+            txn.open_table(index_table(&built(job).name()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Copies into each merge in progress, tiers no longer kept included,
 /// [`MERGE_PACE`] times its keys over the roads of its tier for each of
-/// `roads` new roads, or `step` keys if more; drops
-/// the tables a finished merge holds; then starts a merge for each idle tier
-/// whose roads are all recorded, and tells whether any merge is in progress
-/// or may be due: a tier whose merge finished here starts its next one in
-/// the next call.
-fn merge(txn: &redb::WriteTransaction, tiers: &[u64], step: u64, roads: u64) -> Result<bool> {
+/// `roads` new roads, or `step` keys if more, and drops the tables a
+/// finished merge holds. Tells whether any merge is in progress or may be
+/// due: the tier of one finished here.
+fn copy_merges(txn: &redb::WriteTransaction, step: u64, roads: u64) -> Result<bool> {
     let jobs = txn
         .open_table(TX_MERGES)?
         .iter()?
         .map(|job| job.map(|(tier, job)| (tier.value(), job.value())))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut finished = false;
-    for &(tier, job) in &jobs {
+    for (tier, job) in jobs {
         let spans = sources(&spans(txn)?, job);
         let mut keys = 0;
         for span in &spans {
@@ -662,18 +681,6 @@ fn merge(txn: &redb::WriteTransaction, tiers: &[u64], step: u64, roads: u64) -> 
             }
             txn.open_table(TX_MERGES)?.remove(tier)?;
             finished = true;
-        }
-    }
-    for &tier in tiers {
-        if jobs.iter().any(|&(busy, _)| busy == tier) {
-            continue;
-        }
-        // Filled from the next commit on, so no commit makes a table and
-        // drops it: redb 3.1 can lose the whole database after a crash if
-        // one does.
-        if let Some(job) = next_merge(txn, tier)? {
-            txn.open_table(TX_MERGES)?.insert(tier, job)?;
-            txn.open_table(index_table(&built(job).name()))?;
         }
     }
     Ok(finished || !txn.open_table(TX_MERGES)?.is_empty()?)

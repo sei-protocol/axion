@@ -2050,6 +2050,14 @@ mod tests {
         let rows = metrics::validator_rows(&node);
         let row = format!("seth_validator_admitted_total {}\n", admitted + 1);
         assert!(rows.contains(&row), "{rows}");
+        let (epoch, road, view) = node.view();
+        for row in [
+            format!("seth_validator_epoch {epoch}\n"),
+            format!("seth_validator_view_road {road}\n"),
+            format!("seth_validator_view {view}\n"),
+        ] {
+            assert!(rows.contains(&row), "{row} in {rows}");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

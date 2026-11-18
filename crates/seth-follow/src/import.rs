@@ -12,9 +12,9 @@ use seth_giga::apphash::Hash;
 use seth_giga::block::Tip;
 use seth_giga::cursor::{CURSOR_KEY, CURSOR_STORE};
 use seth_lthash::LtHash;
-use seth_state_layout::flat::{self, database_name, AccountRow, Database, Kind};
+use seth_state_layout::flat::{self, database_name, Database, Kind};
 
-use crate::storage::{crash, Backend, Result, Retention, State, Store};
+use crate::storage::{crash, valid_row_length, Backend, Result, Retention, State, Store};
 
 /// Longer than any row's line: a key and a value of contract code, in hex.
 const MAX_LINE: u64 = 1 << 20;
@@ -141,8 +141,8 @@ impl Checker {
         if height > self.road {
             return Err(format!("written at height {height}, after road {}", self.road).into());
         }
-        if database == Database::Account && AccountRow::parse(&value).is_none() {
-            return Err("malformed account row".into());
+        if !valid_row_length(database, value.len()) {
+            return Err(format!("malformed {} row", database_name(database)).into());
         }
         if key == flat::physical_key(CURSOR_STORE, CURSOR_KEY).1 {
             self.cursor = Some(value[9..].try_into().map_err(|_| "malformed cursor row")?);
@@ -407,7 +407,7 @@ mod tests {
         const CODE: usize = 1;
         const STORAGE: usize = 2;
         const MISC: usize = 3;
-        let cases: [(&str, Edit); 13] = [
+        let cases: [(&str, Edit); 15] = [
             ("header", |f| f[CODE][0] = "Bucket code at height 2".into()),
             ("version", |f| {
                 f[CODE][0] = "Bucket code at version 3".into()
@@ -440,6 +440,18 @@ mod tests {
             ("value", |f| {
                 let (key, value) = f[STORAGE][1].split_once(", Value: ").unwrap();
                 f[STORAGE][1] = format!("{key}, Value: 01{}", &value[2..]);
+            }),
+            ("empty code", |f| {
+                let key = flat::code_row_key(&[9; 20]);
+                f[CODE].push(format!(
+                    "Key: {}, Value: {}",
+                    hex::encode(key),
+                    "00".repeat(9)
+                ));
+            }),
+            ("short storage", |f| {
+                let line = &mut f[STORAGE][1];
+                line.truncate(line.len() - 2);
             }),
             ("missing", |f| f[MISC].clear()),
         ];

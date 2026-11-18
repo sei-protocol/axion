@@ -2290,6 +2290,85 @@ mod tests {
     }
 
     #[test]
+    fn a_due_upgrade_halts_before_extending_the_chain() {
+        use seth_engine::{Env, HookError, NativeCall, NativeOutcome, NativeState};
+        use seth_gov::{gov::Electorate, Governance};
+
+        struct Schedule<'a>(&'a upgrade::Plan);
+
+        impl Natives for Schedule<'_> {
+            fn addresses(&self) -> &[Address] {
+                NoNatives.addresses()
+            }
+            fn required_gas(&self, address: Address, input: &[u8]) -> u64 {
+                NoNatives.required_gas(address, input)
+            }
+            fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
+                NoNatives.run(call, state)
+            }
+            fn begin_block(
+                &self,
+                env: &Env,
+                state: &mut dyn NativeState,
+            ) -> std::result::Result<(), HookError> {
+                upgrade::schedule(state, env.number, self.0)?;
+                Ok(())
+            }
+        }
+
+        let mut chain = chain();
+        let due = upgrade::Plan {
+            name: "v9.9".into(),
+            height: chain.next,
+            info: b"binaries".to_vec(),
+        };
+        let env = Env {
+            chain_id: chain.network.evm.chain_id,
+            spec: chain.network.evm.spec,
+            number: due.height - 1,
+            timestamp: 1_700_000_000,
+            gas_limit: chain.network.gas_limit,
+            coinbase: Address::ZERO,
+            base_fee: 0,
+            prevrandao: Default::default(),
+            parent_hash: Default::default(),
+        };
+        let seeded = seth_engine::begin_block(&env, &chain.state.view(), &Schedule(&due)).unwrap();
+        let writes: Vec<_> = seeded[&upgrade::ADDRESS]
+            .storage
+            .iter()
+            .map(|(key, value)| Write {
+                key: storage_key(&upgrade::ADDRESS.into_array(), &key.to_be_bytes()).to_vec(),
+                value: Some(value.to_be_bytes::<32>().to_vec()),
+            })
+            .collect();
+        chain.state.apply(env.number, &writes).unwrap();
+        chain.network.governance = Some(Arc::new(Governance::new(
+            Default::default(),
+            Electorate::new([]),
+            Default::default(),
+        )));
+
+        let before = (chain.tip, chain.state.checksum());
+        let decoded = decode(
+            &chain.network,
+            Block {
+                height: due.height,
+                timestamp: env.timestamp + 1,
+                hash: [9; 32],
+                txs: vec![],
+            },
+        );
+        let (sealed, _) = chain.seal(chain.plan(decoded), None);
+        assert!(matches!(
+            chain.extend(sealed),
+            Err(Halt::Upgrade { plan, block }) if plan == due && block == due.height
+        ));
+        assert_eq!(chain.next, due.height);
+        assert_eq!((chain.tip, chain.state.checksum()), before);
+    }
+
+    #[test]
     fn halts_for_an_upgrade_as_sei_chain() {
         let dir = std::env::temp_dir().join(format!("seth-follow-upgrade-{}", std::process::id()));
         let plan = upgrade::Plan {

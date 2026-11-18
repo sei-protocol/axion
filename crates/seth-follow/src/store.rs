@@ -28,7 +28,7 @@ use seth_state_layout::flat::Database;
 
 use crate::history::{self, Road};
 use crate::metrics::METRICS;
-use crate::storage::{crash, History, Result, Retention, Saved, Split, State};
+use crate::storage::{crash, valid_row_length, History, Result, Retention, Saved, Split, State};
 use crate::Computed;
 
 /// Physical key to the database byte followed by the stored value.
@@ -895,13 +895,7 @@ fn decode(key: &[u8], row: &[u8]) -> std::result::Result<Row, Error> {
         .split_first()
         .ok_or_else(|| Error::new(ErrorKind::InvalidData, "empty row"))?;
     let database = database_of(database)?;
-    let valid_length = match database {
-        Database::Account => matches!(value.len(), 49 | 81),
-        Database::Code => value.len() > 9,
-        Database::Storage => value.len() == 41,
-        Database::Misc => value.len() >= 9,
-    };
-    if !valid_length
+    if !valid_row_length(database, value.len())
         || value.first() != Some(&0)
         || crate::import::database_of(key) != Some(database)
     {

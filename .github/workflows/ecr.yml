@@ -53,6 +53,7 @@ jobs:
         run: |
           set -euo pipefail
           sha=$(git rev-parse --short=7 HEAD)
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           if [ "$GITHUB_EVENT_NAME" = push ]; then
             ts=$(TZ=UTC0 git show -s --format=%cd --date=format-local:%Y%m%d%H%M%S HEAD)
             echo "tag=main-${ts}-${sha}" >> "$GITHUB_OUTPUT"
@@ -71,7 +72,7 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: type=gha,scope=${{ matrix.arch }},mode=max
           platforms: linux/${{ matrix.arch }}
-          build-args: GIT_SHA=${{ github.sha }}
+          build-args: GIT_SHA=${{ steps.tag.outputs.commit }}
           push: true
           tags: ${{ steps.login-ecr.outputs.registry }}/sei/seth:${{ matrix.arch }}-${{ steps.tag.outputs.tag }}
 

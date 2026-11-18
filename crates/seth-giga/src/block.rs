@@ -818,13 +818,13 @@ mod tests {
     }
 
     /// The release names with `name` added.
-    fn with_name(name: &str) -> &'static str {
-        Box::leak(format!("{}\n{name}\n", crate::governance::RELEASE_NAMES).into_boxed_str())
+    fn with_name(name: &str) -> String {
+        format!("{}\n{name}\n", crate::governance::RELEASE_NAMES)
     }
 
     /// A network whose one voter signs [`legacy`]'s transactions, knowing
     /// the upgrades in `release_names`.
-    fn governed(release_names: &'static str) -> Network {
+    fn governed(release_names: &str) -> Network {
         let autobahn = r#"{"validators":[{"evm_voter":"0x1a642f0E3c3aF545E7AcBD38b07251B3990914F1"}],
             "evm_governance":{"params":{"voting_period":"48h","expedited_voting_period":"24h",
             "min_deposit":10000000000000000000,"max_deposit_period":"48h",
@@ -957,7 +957,7 @@ mod tests {
             Err(ExecuteError::Invalid(_))
         ));
 
-        let new = governed(with_name("v9.9"));
+        let new = governed(&with_name("v9.9"));
         tip = execute(&Sequential, &mut state, &new, &tip, halted)
             .expect("upgraded")
             .tip;
@@ -1035,7 +1035,7 @@ mod tests {
             None
         );
 
-        let upgraded = governed(with_name("v9.9"));
+        let upgraded = governed(&with_name("v9.9"));
         assert_eq!(needed_upgrade(&state, &upgraded, 5), None);
         execute(&Sequential, &mut state, &upgraded, &tip, halted).expect("upgraded");
     }

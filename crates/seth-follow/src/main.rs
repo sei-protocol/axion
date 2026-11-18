@@ -44,7 +44,7 @@ use seth_rpc::{Admission as _, Head, Rpc};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc::{self, error::TryRecvError};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{self, JoinHandle, JoinSet};
 use tracing::{error, info, warn, Level};
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::prelude::*;
@@ -1538,6 +1538,9 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
         // The road executed ahead on the state the last one left, and the
         // error that the stream ended with after it.
         let (mut ahead, mut failed) = (None, None);
+        // Execution, sealing and applying a road block for milliseconds, so
+        // they run in place of a runtime worker, which hands its other tasks
+        // (the validator's consensus among them) to another.
         loop {
             let awaits = {
                 let chain = rpc.chain();
@@ -1574,7 +1577,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                     }
                     let road = road.ok_or_else(|| invalid("road stream ended"))??;
                     let road = keep_proving(rpc, road);
-                    rpc.chain().plan(road)
+                    task::block_in_place(|| rpc.chain().plan(road))
                 }
             };
             // A road already decoded executes while this one is hashed; one
@@ -1587,9 +1590,9 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 }
                 Err(_) => None,
             };
-            let (sealed, next) = rpc.chain().seal(planned, next);
+            let (sealed, next) = task::block_in_place(|| rpc.chain().seal(planned, next));
             ahead = next;
-            {
+            task::block_in_place(|| {
                 let mut chain = rpc.chain_mut();
                 chain.extend(sealed)?;
                 chain.settle()?;
@@ -1615,8 +1618,8 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                     );
                     (logged, logged_road) = (Instant::now(), chain.next);
                 }
-                chain.finish_save(false)?;
-            }
+                chain.finish_save(false)
+            })?;
             let record = {
                 let chain = rpc.chain();
                 chain.hand_off()?;

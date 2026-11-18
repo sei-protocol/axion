@@ -227,10 +227,12 @@ pub mod flat {
             if self.is_zero() {
                 return None;
             }
-            let mut row = value_header(height).to_vec();
+            let has_code = self.code_hash != [0; 32];
+            let mut row = Vec::with_capacity(if has_code { 81 } else { 49 });
+            row.extend_from_slice(&value_header(height));
             row.extend_from_slice(&self.balance);
             row.extend_from_slice(&self.nonce);
-            if self.code_hash != [0; 32] {
+            if has_code {
                 row.extend_from_slice(&self.code_hash);
             }
             Some(row)

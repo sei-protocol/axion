@@ -1235,9 +1235,22 @@ async fn run() -> std::result::Result<(), String> {
     let saved = rpc.chain_mut().finish_save(true);
     let recorder = rpc.chain().recorder.clone();
     let recorded = recorder.map_or(Ok(()), |r| r.flush());
-    saved.map_err(|h| format!("{h:?}"))?;
-    recorded.map_err(|e| format!("recording roads: {e}"))?;
-    stopped
+    let done = saved
+        .map_err(|h| format!("{h:?}"))
+        .and(recorded.map_err(|e| format!("recording roads: {e}")));
+    stop_outcome(stopped, done)
+}
+
+/// Why the follower stopped, given why it began to and how its stop went,
+/// keeping both reasons when both failed.
+fn stop_outcome(
+    stopped: std::result::Result<(), String>,
+    done: std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    match (stopped, done) {
+        (Err(why), Err(e)) => Err(format!("{why}; then {e}")),
+        (stopped, done) => done.and(stopped),
+    }
 }
 
 /// Refuses to execute from an empty state at road `next` when `alloc` funds
@@ -2028,6 +2041,27 @@ mod tests {
             state: h,
             bud: h,
             receipts: h,
+        }
+    }
+
+    #[test]
+    fn a_stop_reports_why_it_began_and_how_it_went() {
+        let (ok, err) = (Ok(()), |e: &str| Err(e.to_string()));
+        for (stopped, done, want) in [
+            (ok.clone(), ok.clone(), ok.clone()),
+            (
+                err("validator stopped"),
+                ok.clone(),
+                err("validator stopped"),
+            ),
+            (ok.clone(), err("saving"), err("saving")),
+            (
+                err("validator stopped"),
+                err("saving"),
+                err("validator stopped; then saving"),
+            ),
+        ] {
+            assert_eq!(stop_outcome(stopped, done), want);
         }
     }
 

@@ -295,6 +295,10 @@ pub struct Node {
     /// This member's next lane block and the one not yet synced, so that
     /// peers waiting for one of its blocks take the lock only once they move.
     own_lane: watch::Sender<(Option<u64>, Option<u64>)>,
+    /// The road at the front of `State::unserved` and whether it is complete,
+    /// so that tasks fetching its missing blocks take the lock only once it
+    /// moves.
+    unserved_front: watch::Sender<Option<(u64, bool)>>,
     out: broadcast::Sender<ConsensusMsg>,
     /// Writes the consensus record and CommitQCs and sends consensus
     /// messages, apart from `state` so that no disk sync holds it.
@@ -678,6 +682,7 @@ impl Node {
             changed: watch::channel(0).0,
             kept_qcs: watch::channel(kept_qcs).0,
             own_lane: watch::channel((None, None)).0,
+            unserved_front: watch::channel(None).0,
             out,
             persister,
             lane_votes: broadcast::channel(4096).0,
@@ -1178,6 +1183,9 @@ impl Node {
         let own = (st.lanes.next(&self.key), st.unsynced);
         self.own_lane
             .send_if_modified(|was| std::mem::replace(was, own) != own);
+        let front = st.unserved.front().map(|u| (u.index, u.complete()));
+        self.unserved_front
+            .send_if_modified(|was| std::mem::replace(was, front) != front);
     }
 
     /// Votes for a written block once it is synced to disk.
@@ -1344,8 +1352,9 @@ impl Node {
     /// Waits for an incomplete finalised road to reach the front of
     /// `unserved`, returning it and which of its blocks are held.
     async fn incomplete_road(&self) -> Result<(u64, Option<FullCommitQc>, Vec<bool>)> {
+        let mut front = self.unserved_front.subscribe();
         loop {
-            let mut changed = self.changed.subscribe();
+            front.borrow_and_update();
             let found = {
                 let st = self.lock();
                 let u = st.unserved.front().filter(|u| !u.complete());
@@ -1357,7 +1366,7 @@ impl Node {
             if let Some(found) = found {
                 return Ok(found);
             }
-            changed.changed().await.map_err(other)?;
+            front.changed().await.map_err(other)?;
         }
     }
 
@@ -1963,6 +1972,7 @@ mod tests {
             gone.changed.send_modify(|n| *n += 1);
             gone.kept_qcs.send_modify(|_| ());
             gone.own_lane.send_modify(|_| ());
+            gone.unserved_front.send_modify(|_| ());
             gone.served_changed.send_modify(|n| *n += 1);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -3024,6 +3034,7 @@ mod tests {
             gone.changed.send_modify(|n| *n += 1);
             gone.kept_qcs.send_modify(|_| ());
             gone.own_lane.send_modify(|_| ());
+            gone.unserved_front.send_modify(|_| ());
             gone.served_changed.send_modify(|n| *n += 1);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

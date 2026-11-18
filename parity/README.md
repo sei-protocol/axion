@@ -16,6 +16,9 @@ Before some EndBlocks it empties an escrow or corrupts a queue, and puts the
 state back after, so the vectors also cover EndBlock's failures.
 Seth's `seth-gov` staking test replays them and compares each call's result,
 logs, storage and balance changes, and each EndBlock's failures and changes.
+`run.sh` skips them, and says so in its report, when the sei-chain checkout
+does not have the staking API they use yet (`BlockContext.ClosingEpoch`); every
+other case still runs.
 
 ```sh
 SPECS_DIR=../specs parity/run.sh ../sei-chain [seed] [count]

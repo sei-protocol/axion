@@ -710,3 +710,48 @@ async fn takes_a_transaction_while_a_reader_holds_the_chain() {
     sent.expect("taken beside the reader").expect("taken");
     assert_eq!(rpc.chain().pending(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_runs_in_the_head_block() {
+    let key = SigningKey::from_slice(&[7; 32]).expect("key");
+    let context = [0xc0; 20];
+    let genesis = json!({
+        "chain_id": CHAIN_ID,
+        "gas_limit": 30_000_000,
+        "alloc": [
+            {"address": hex::encode(address(&key)), "balance": "1000000000000000000"},
+            // Returns NUMBER, TIMESTAMP and BLOCKHASH(NUMBER - 1).
+            {"address": hex::encode(context), "code": "435f524260205243600190034060405260605ff3"},
+        ],
+    });
+    let data = std::env::temp_dir().join(format!("seth-node-context-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    for (nonce, timestamp) in [(0, 5), (1, 9)] {
+        let raw = hex::decode(&signed(&key, nonce, [0xb0; 20], 1)[2..]).expect("raw");
+        rpc.chain().submit(raw).expect("submit");
+        rpc.chain_mut().produce(timestamp).expect("produce");
+    }
+    let (addr, _server) = serve(rpc.clone(), "127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("serve");
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .expect("client");
+    let call = json!({"to": hex20(context)});
+    let out: Value = client
+        .request("eth_call", rpc_params![call, "latest"])
+        .await
+        .expect("call");
+    let head: Value = client
+        .request("eth_getBlockByNumber", rpc_params!["latest", false])
+        .await
+        .expect("head");
+    let parent = head["parentHash"].as_str().expect("parent");
+    assert_ne!(parent, format!("0x{}", "0".repeat(64)));
+    assert_eq!(
+        out,
+        json!(format!("0x{:064x}{:064x}{}", 2, 9, &parent[2..])),
+        "{head}"
+    );
+}

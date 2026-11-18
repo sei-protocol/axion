@@ -2,10 +2,12 @@
 //! `/metrics`, beside `/healthz` and `/readyz` probes.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use seth_validator::node::Node;
+
+use crate::recorder::Recorder;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -30,10 +32,18 @@ pub struct Metrics {
     pub saves: AtomicU64,
     pub save_nanos: AtomicU64,
     pub record_nanos: AtomicU64,
+    pub record_roads: AtomicU64,
+    pub record_bytes: AtomicU64,
+    pub record_syncs: AtomicU64,
+    pub record_sync_nanos: AtomicU64,
+    /// Time pushing roads waited for room in the recorder's queue.
+    pub record_wait_nanos: AtomicU64,
     pub commit_nanos: AtomicU64,
     pub peer_switches: AtomicU64,
     /// The committee member, when the follower runs as one.
     pub validator: OnceLock<Arc<Node>>,
+    /// The history recorder, when the follower keeps one.
+    pub recorder: OnceLock<Weak<Recorder>>,
 }
 
 pub static METRICS: Metrics = Metrics::new();
@@ -50,9 +60,15 @@ impl Metrics {
             saves: AtomicU64::new(0),
             save_nanos: AtomicU64::new(0),
             record_nanos: AtomicU64::new(0),
+            record_roads: AtomicU64::new(0),
+            record_bytes: AtomicU64::new(0),
+            record_syncs: AtomicU64::new(0),
+            record_sync_nanos: AtomicU64::new(0),
+            record_wait_nanos: AtomicU64::new(0),
             commit_nanos: AtomicU64::new(0),
             peer_switches: AtomicU64::new(0),
             validator: OnceLock::new(),
+            recorder: OnceLock::new(),
         }
     }
 
@@ -77,7 +93,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 9] = [
+        let rows: [(&str, &str, &str, f64); 14] = [
             (
                 "next_road",
                 "gauge",
@@ -121,6 +137,36 @@ impl Metrics {
                 seconds(&self.record_nanos),
             ),
             (
+                "record_roads_total",
+                "counter",
+                "Roads recorded into the history.",
+                self.record_roads.load(Relaxed) as f64,
+            ),
+            (
+                "record_bytes_total",
+                "counter",
+                "Encoded bytes of the roads recorded into the history.",
+                self.record_bytes.load(Relaxed) as f64,
+            ),
+            (
+                "record_syncs_total",
+                "counter",
+                "Times the recorder made the history durable.",
+                self.record_syncs.load(Relaxed) as f64,
+            ),
+            (
+                "record_sync_seconds_total",
+                "counter",
+                "Time spent making recorded roads durable.",
+                seconds(&self.record_sync_nanos),
+            ),
+            (
+                "record_wait_seconds_total",
+                "counter",
+                "Time execution waited for room in the recorder's queue.",
+                seconds(&self.record_wait_nanos),
+            ),
+            (
                 "commit_seconds_total",
                 "counter",
                 "Time spent applying executed roads to the state and hashing it.",
@@ -139,11 +185,27 @@ impl Metrics {
                 "# HELP seth_follow_{name} {help}\n# TYPE seth_follow_{name} {kind}\nseth_follow_{name} {value}\n"
             );
         }
+        if let Some(recorder) = self.recorder.get().and_then(Weak::upgrade) {
+            out += &recorder_rows(&recorder);
+        }
         if let Some(node) = self.validator.get() {
             out += &validator_rows(node);
         }
         out
     }
+}
+
+fn recorder_rows(recorder: &Recorder) -> String {
+    let (waiting, failed) = recorder.status();
+    format!(
+        "# HELP seth_follow_record_queue Roads waiting for the recorder to write them.\n\
+         # TYPE seth_follow_record_queue gauge\n\
+         seth_follow_record_queue {waiting}\n\
+         # HELP seth_follow_record_failed Whether recording into the history failed.\n\
+         # TYPE seth_follow_record_failed gauge\n\
+         seth_follow_record_failed {}\n",
+        u8::from(failed)
+    )
 }
 
 /// The committee member's own work, as `seth_validator_*` series.

@@ -421,9 +421,12 @@ pub fn plan_next(
     plan_on(engine, after, network, (&plan.legacy, &plan.hash), next)
 }
 
+/// A stage's result and how long it took.
+pub type Timed<T> = (Result<T, ExecuteError>, Duration);
+
 /// Seals a [`plan`] made on `state` and `tip` on `sealer` while `next`
 /// executes on the state the plan leaves, so the next block's execution does
-/// not wait for this one's hashes. Also returns how long the seal took.
+/// not wait for this one's hashes. Also returns how long each of the two took.
 pub fn seal_and_plan(
     engine: &dyn Engine,
     sealer: &ThreadPool,
@@ -432,11 +435,7 @@ pub fn seal_and_plan(
     tip: &Tip,
     plan: &Plan,
     next: Decoded,
-) -> (
-    Result<Seal, ExecuteError>,
-    Duration,
-    Result<Plan, ExecuteError>,
-) {
+) -> (Timed<Seal>, Timed<Plan>) {
     let mut sealed = None;
     let next = sealer.in_place_scope(|scope| {
         scope.spawn(|_| {
@@ -444,10 +443,13 @@ pub fn seal_and_plan(
             let seal = seal(state, network, tip, plan);
             sealed = Some((seal, started.elapsed()));
         });
-        plan_next(engine, state, network, plan, next)
+        let started = Instant::now();
+        (
+            plan_next(engine, state, network, plan, next),
+            started.elapsed(),
+        )
     });
-    let (seal, sealing) = sealed.expect("the seal ran");
-    (seal, sealing, next)
+    (sealed.expect("the seal ran"), next)
 }
 
 /// The BUD hash of the rows a block changes.
@@ -784,7 +786,7 @@ mod tests {
             let mut ahead =
                 plan(engine, &piped, &network, &tip, roads.next().expect("road")).expect("plan");
             for road in roads {
-                let (sealed, _, next) =
+                let ((sealed, _), (next, _)) =
                     seal_and_plan(engine, &sealer, &piped, &network, &tip, &ahead, road);
                 let executed = apply(&mut piped, ahead, sealed.expect("seal")).expect("apply");
                 tip = executed.tip;

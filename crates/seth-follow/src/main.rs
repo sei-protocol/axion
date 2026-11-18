@@ -198,7 +198,10 @@ impl Chain {
     /// [`Chain::seal`].
     fn plan(&self, road: Decoded) -> Planned {
         Planned::of(road, |road| {
-            plan(&*self.engine, &self.state, &self.network, &self.tip, road)
+            let started = Instant::now();
+            let plan = plan(&*self.engine, &self.state, &self.network, &self.tip, road);
+            Metrics::add_nanos(&METRICS.plan_nanos, started.elapsed());
+            plan
         })
     }
 
@@ -219,7 +222,7 @@ impl Chain {
             (Ok(plan), Some(next)) => {
                 let mut sealed = None;
                 let next = Planned::of(next, |next| {
-                    let (seal, sealing, next) = seal_and_plan(
+                    let ((seal, sealing), (next, planning)) = seal_and_plan(
                         &*self.engine,
                         &self.sealer,
                         &self.state,
@@ -229,6 +232,7 @@ impl Chain {
                         next,
                     );
                     Metrics::add_nanos(&METRICS.seal_nanos, sealing);
+                    Metrics::add_nanos(&METRICS.plan_nanos, planning);
                     sealed = Some(seal);
                     next
                 });
@@ -741,7 +745,6 @@ impl Planned {
         let txs = txs.clone();
         let started = Instant::now();
         let plan = plan(road);
-        Metrics::add_nanos(&METRICS.plan_nanos, started.elapsed());
         Planned {
             index: height,
             timestamp,

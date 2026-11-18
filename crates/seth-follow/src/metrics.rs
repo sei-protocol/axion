@@ -1,7 +1,9 @@
 //! Prometheus metrics in the text format, served on `--metrics ADDR`.
 
+use std::num::NonZero;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use seth_validator::node::Node;
@@ -9,6 +11,7 @@ use seth_validator::node::Node;
 use crate::recorder::Recorder;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::runtime::Handle;
 
 pub struct Metrics {
     pub next_road: AtomicU64,
@@ -26,6 +29,8 @@ pub struct Metrics {
     pub record_wait_nanos: AtomicU64,
     pub commit_nanos: AtomicU64,
     pub peer_switches: AtomicU64,
+    /// The threads in the pool that seals roads.
+    pub seal_threads: AtomicU64,
     /// Submitted transactions refused, and the time spent checking them.
     pub refused: AtomicU64,
     pub refuse_nanos: AtomicU64,
@@ -50,6 +55,7 @@ pub static METRICS: Metrics = Metrics {
     record_wait_nanos: AtomicU64::new(0),
     commit_nanos: AtomicU64::new(0),
     peer_switches: AtomicU64::new(0),
+    seal_threads: AtomicU64::new(0),
     refused: AtomicU64::new(0),
     refuse_nanos: AtomicU64::new(0),
     validator: OnceLock::new(),
@@ -173,6 +179,7 @@ impl Metrics {
                 "# HELP seth_follow_{name} {help}\n# TYPE seth_follow_{name} {kind}\nseth_follow_{name} {value}\n"
             );
         }
+        out += &self.thread_rows();
         if let Some(recorder) = self.recorder.get().and_then(Weak::upgrade) {
             out += &recorder_rows(&recorder);
         }
@@ -181,6 +188,40 @@ impl Metrics {
         }
         out
     }
+
+    /// The CPUs the process may use against the threads that compete for them.
+    fn thread_rows(&self) -> String {
+        let cpus = thread::available_parallelism().map_or(0, NonZero::get);
+        let tokio = Handle::try_current().map_or(0, |h| h.metrics().num_workers());
+        let mut out = format!(
+            "# HELP seth_follow_cpus CPUs the process may use, the fewer of its \
+             affinity and its cgroup's CPU quota.\n\
+             # TYPE seth_follow_cpus gauge\nseth_follow_cpus {cpus}\n\
+             # HELP seth_follow_threads Threads in each pool.\n\
+             # TYPE seth_follow_threads gauge\n"
+        );
+        for (pool, threads) in [
+            ("exec", rayon::current_num_threads()),
+            ("seal", self.seal_threads.load(Relaxed) as usize),
+            ("tokio", tokio),
+        ] {
+            out += &format!("seth_follow_threads{{pool=\"{pool}\"}} {threads}\n");
+        }
+        if let Some(threads) = process_threads() {
+            out += &format!(
+                "# HELP seth_follow_process_threads Threads in the process.\n\
+                 # TYPE seth_follow_process_threads gauge\nseth_follow_process_threads {threads}\n"
+            );
+        }
+        out
+    }
+}
+
+/// The threads in this process, where `/proc` says.
+fn process_threads() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find_map(|l| l.strip_prefix("Threads:"))?;
+    line.trim().parse().ok()
 }
 
 fn recorder_rows(recorder: &Recorder) -> String {
@@ -290,5 +331,27 @@ pub async fn serve(listener: TcpListener) {
             let _ = conn.write_all(response.as_bytes()).await;
             let _ = conn.shutdown().await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_threads_against_cpus() {
+        let rows = METRICS.thread_rows();
+        let cpus = thread::available_parallelism().unwrap();
+        let exec = rayon::current_num_threads();
+        for row in [
+            format!("seth_follow_cpus {cpus}\n"),
+            format!("seth_follow_threads{{pool=\"exec\"}} {exec}\n"),
+            // Outside a runtime there are no tokio workers.
+            "seth_follow_threads{pool=\"tokio\"} 0\n".into(),
+        ] {
+            assert!(rows.contains(&row), "{row} in {rows}");
+        }
+        let process = rows.contains("seth_follow_process_threads ");
+        assert_eq!(process, process_threads().is_some(), "{rows}");
     }
 }

@@ -145,6 +145,15 @@ impl Persister {
         }
     }
 
+    /// Writes and sends what is queued, then stops the thread.
+    pub fn close(&mut self) {
+        lock(&self.shared.queue).closed = true;
+        self.shared.queued.notify_one();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn set_hook(&self, hook: Hook) {
         *lock(&self.shared.hook) = Some(hook);
@@ -152,13 +161,8 @@ impl Persister {
 }
 
 impl Drop for Persister {
-    /// Writes and sends what is queued, then stops the thread.
     fn drop(&mut self) {
-        lock(&self.shared.queue).closed = true;
-        self.shared.queued.notify_one();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.close();
     }
 }
 

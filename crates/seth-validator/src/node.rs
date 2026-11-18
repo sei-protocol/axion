@@ -1542,6 +1542,17 @@ impl Node {
     }
 }
 
+impl Drop for Node {
+    /// Serves the roads whose CommitQCs the persister syncs as it stops.
+    fn drop(&mut self) {
+        self.persister.close();
+        let next = *self.persister.synced().borrow();
+        if let Err(e) = self.synced(&mut self.lock(), next) {
+            eprintln!("error: synced roads are not served: {e}");
+        }
+    }
+}
+
 impl Validator for Node {
     async fn lane_proposal(&self, lane: &LaneId, number: u64) -> Result<Option<SignedBlock>> {
         let joined = self
@@ -2855,6 +2866,58 @@ mod tests {
             let kept = stored(&net.config(0).dir).and_then(|i| i.timeout_vote);
             assert_eq!(kept, None, "{failed:?}");
         }
+    }
+
+    /// A road waits to be served, and keeps the lane blocks it passed,
+    /// until its CommitQC is on disk, which a member that stops still serves.
+    #[tokio::test]
+    async fn a_road_is_served_once_its_commit_qc_is_on_disk() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let mut up = start(&net, 0..4).await;
+        let _feed = feed(up[0].0.clone());
+        reach(&up[3].0, 2).await;
+        let (at_sync, stopped) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let mut pause = Some((at_sync, released));
+        up[3].0.persister.set_hook(Box::new(move |p| {
+            if let Some((at_sync, released)) = pause.take_if(|_| p == Point::Sync) {
+                let _ = at_sync.send(());
+                let _ = released.recv();
+            }
+            Ok(())
+        }));
+        let paused = async {
+            while stopped.try_recv().is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), paused)
+            .await
+            .expect("a CommitQC sync starts");
+        let index = {
+            let st = up[3].0.lock();
+            let index = st.commits.next().unwrap() - 1;
+            assert!(st.synced <= index);
+            assert!(st.unpruned.iter().any(|(road, _)| *road == index));
+            index
+        };
+        assert!(up[3].0.lock_served().next() <= Some(index));
+        let (gone, tasks) = up.pop().unwrap();
+        for t in tasks {
+            t.abort();
+            let _ = t.await;
+        }
+        while Arc::strong_count(&gone) > 1 {
+            gone.changed.send_modify(|n| *n += 1);
+            gone.served_changed.send_modify(|n| *n += 1);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(release);
+        drop(gone);
+        let cfg = net.config(3);
+        let served = Served::open(&cfg.dir.join("served"), cfg.served_bytes).unwrap();
+        assert!(served.next() > Some(index));
     }
 
     /// With SETH_CRASH_DIR set, the half of

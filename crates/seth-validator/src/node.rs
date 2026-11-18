@@ -772,6 +772,13 @@ impl Node {
         (mempool.len(), mempool.admitted())
     }
 
+    /// The finalised roads waiting for their lane blocks before this member
+    /// serves them, and the encoded size of the blocks they hold.
+    pub fn unserved(&self) -> (usize, usize) {
+        let st = self.lock();
+        (st.unserved.len(), st.unserved_bytes)
+    }
+
     /// Whether `key` is in the committee of the road being decided.
     pub fn is_member(&self, key: &[u8; 32]) -> bool {
         self.committee().member(key).is_some()
@@ -2456,6 +2463,8 @@ mod tests {
             }));
         member.serve_known(&mut st);
         assert_eq!(st.unserved.front().map(|u| u.index), Some(index + 1));
+        drop(st);
+        assert_eq!(member.unserved(), (MAX_UNSERVED, 0));
         assert_eq!(member.lock_served().next(), None);
     }
 

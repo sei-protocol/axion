@@ -358,6 +358,7 @@ impl Chain {
         self.next = index + 1;
         self.published.road(accounts, self.next);
         METRICS.next_road.store(self.next, Relaxed);
+        METRICS.head_time.store(timestamp, Relaxed);
         Ok(())
     }
 
@@ -1234,7 +1235,7 @@ async fn run() -> std::result::Result<(), String> {
     if let Some(addr) = metrics {
         let listener = TcpListener::bind(&addr).await;
         let listener = listener.map_err(|e| format!("metrics on {addr}: {e}"))?;
-        tokio::spawn(metrics::serve(listener));
+        tokio::spawn(metrics::serve(listener, KEEP / 2));
     }
     let rpc = match forward {
         Some(url) => Rpc::forwarding(chain, &url)?,
@@ -1535,10 +1536,22 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                     if let Some(e) = failed.take() {
                         return Err(e);
                     }
-                    let road = roads
-                        .recv()
-                        .await
-                        .ok_or_else(|| invalid("road stream ended"))??;
+                    let road = match roads.try_recv() {
+                        Ok(road) => Some(road),
+                        Err(_) => {
+                            METRICS
+                                .idle_since
+                                .store(metrics::unix_now().unwrap_or(0), Relaxed);
+                            roads.recv().await
+                        }
+                    };
+                    // A stall ends the stream with an error; the idle mark
+                    // stays, so a stopped chain keeps the follower ready
+                    // while it moves to the next peer.
+                    if matches!(road, Some(Ok(_))) {
+                        METRICS.idle_since.store(0, Relaxed);
+                    }
+                    let road = road.ok_or_else(|| invalid("road stream ended"))??;
                     let road = keep_proving(rpc, road);
                     rpc.chain().plan(road)
                 }

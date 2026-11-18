@@ -223,7 +223,7 @@ impl Me {
                 r
             };
             if let Err(e) = dialled.await {
-                tracing::warn!(peer = peer.address, error = %e, "validator connection");
+                tracing::warn!(peer = %peer.address, error = %e, "validator connection");
             }
             tokio::time::sleep(RECONNECT).await;
         }

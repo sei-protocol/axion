@@ -1260,7 +1260,7 @@ async fn run() -> std::result::Result<(), String> {
                 }
                 Halt::Peer(e) => {
                     METRICS.peer_switches.fetch_add(1, Relaxed);
-                    warn!(peer = peer.address, error = %e, "trying the next validator")
+                    warn!(peer = %peer.address, error = %e, "trying the next validator")
                 }
             }
             tokio::time::sleep(RECONNECT).await;

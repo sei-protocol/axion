@@ -714,18 +714,23 @@ impl ViewSpec<'_> {
 
 /// Verifies the leader's proposal for `vs.view` and returns the proposal to
 /// prepare-vote for.
-/// Checks the signatures `m` carries, but nothing they sign, so that
-/// verifying `m` again as consensus does finds them already checked.
-pub fn check_signatures(m: &Consensus) {
+/// Checks the signatures by members of `c` that `m` carries, but nothing
+/// they sign, so that verifying `m` again as consensus does finds them
+/// already checked.
+pub fn check_signatures(m: &Consensus, c: &Committee) {
     let _ = match m {
-        Consensus::Proposal(p) => check_proposal(p),
+        Consensus::Proposal(p) => check_proposal(p, c),
         Consensus::PrepareVote(v) => (|| {
             let m = req(v.msg.as_ref(), "msg")?;
             let vote = PrepareVote {
                 header: Some(road_header(req(m.header.as_ref(), "header")?)?),
                 view_number: m.view_number,
             };
-            check(&v.sig, &msg_hash(MsgKind::PrepareVote, &vote))
+            check(
+                req(v.sig.as_ref(), "sig")?,
+                &msg_hash(MsgKind::PrepareVote, &vote),
+                c,
+            )
         })(),
         Consensus::CommitVote(v) => (|| {
             let m = req(v.msg.as_ref(), "msg")?;
@@ -733,35 +738,58 @@ pub fn check_signatures(m: &Consensus) {
                 header: Some(road_header(req(m.header.as_ref(), "header")?)?),
                 view_number: m.view_number,
             };
-            check(&v.sig, &msg_hash(MsgKind::CommitVote, &vote))
+            check(
+                req(v.sig.as_ref(), "sig")?,
+                &msg_hash(MsgKind::CommitVote, &vote),
+                c,
+            )
         })(),
         Consensus::TimeoutVote(_) | Consensus::TimeoutQc(_) => Ok(()),
     };
 }
 
-fn check_proposal(p: &FullProposal) -> Result<()> {
+/// Checks the leader's signature, then at most one LaneQC per member with
+/// at most one signature per member.
+fn check_proposal(p: &FullProposal, c: &Committee) -> Result<()> {
     let signed = req(p.proposal.as_ref(), "proposal")?;
     let msg = req(signed.msg.as_ref(), "msg")?;
     let proposal = Proposal {
         header: Some(road_header(req(msg.header.as_ref(), "header")?)?),
         view_number: msg.view_number,
     };
-    check(&signed.sig, &msg_hash(MsgKind::Proposal, &proposal))?;
+    check(
+        req(signed.sig.as_ref(), "sig")?,
+        &msg_hash(MsgKind::Proposal, &proposal),
+        c,
+    )?;
+    let members = c.members().len();
+    if p.lane_qcs.len() > members {
+        bail!("{} lane QCs from {members} validators", p.lane_qcs.len());
+    }
     for q in &p.lane_qcs {
-        let signed = match &q.vote_v2 {
+        if q.sigs.len() > members {
+            bail!("{} signatures from {members} validators", q.sigs.len());
+        }
+        let hash = match &q.vote_v2 {
             Some(v) => lane_vote_hash(v),
             None => msg_hash(MsgKind::LaneVote, req(q.vote.as_ref(), "vote")?),
         };
         for s in &q.sigs {
-            ed25519::verify(&key(&s.key)?, Some(TAG), &signed, &bytes(&s.sig, "sig")?);
+            check(s, &hash, c)?;
         }
     }
     Ok(())
 }
 
-fn check(sig: &Option<Signature>, hash: &Hash) -> Result<()> {
-    let sig = req(sig.as_ref(), "sig")?;
-    ed25519::verify(&key(&sig.key)?, Some(TAG), hash, &bytes(&sig.sig, "sig")?);
+/// Checks `sig` over `hash` if a member of `c` made it.
+fn check(sig: &Signature, hash: &Hash, c: &Committee) -> Result<()> {
+    let signer = key(&sig.key)?;
+    if c.member(&signer).is_none() {
+        bail!("signer is not a validator");
+    }
+    if !ed25519::verify(&signer, Some(TAG), hash, &bytes(&sig.sig, "sig")?) {
+        bail!("bad signature");
+    }
     Ok(())
 }
 

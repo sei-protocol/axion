@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
 use redb::{
@@ -25,6 +26,7 @@ use seth_lthash::LtHash;
 use seth_state_layout::flat::Database;
 
 use crate::history::{self, Road};
+use crate::metrics::METRICS;
 use crate::storage::{crash, History, Result, Retention, Saved, Split, State};
 use crate::Computed;
 
@@ -355,6 +357,7 @@ impl History for RedbHistory {
     fn record(&self, roads: &[Road], keep_from: u64) -> Result<()> {
         let mut txn = self.db.begin_write()?;
         txn.set_durability(Durability::None)?;
+        let mut bytes = 0;
         {
             let mut table = txn.open_table(ROADS)?;
             let mut hashes = txn.open_table(BLOCK_HASHES)?;
@@ -362,7 +365,9 @@ impl History for RedbHistory {
             let mut spans = spans(&txn)?;
             let mut keys = Vec::new();
             for road in roads {
-                table.insert(road.number, history::encode(road).as_slice())?;
+                let encoded = history::encode(road);
+                bytes += encoded.len() as u64;
+                table.insert(road.number, encoded.as_slice())?;
                 hashes.insert(road.hash.as_slice(), road.number)?;
                 let txs: Vec<u8> = road.receipts.iter().flat_map(|r| r.tx_hash).collect();
                 road_txs.insert(road.number, txs.as_slice())?;
@@ -383,7 +388,9 @@ impl History for RedbHistory {
             }
         }
         prune(&txn, keep_from)?;
-        Ok(txn.commit()?)
+        txn.commit()?;
+        METRICS.record_bytes.fetch_add(bytes, Relaxed);
+        Ok(())
     }
 
     fn road(&self, number: u64) -> Result<Option<Road>> {

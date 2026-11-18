@@ -312,9 +312,10 @@ mod tests {
             format!("seth_follow_threads{{pool=\"exec\"}} {exec}\n"),
             // Outside a runtime there are no tokio workers.
             "seth_follow_threads{pool=\"tokio\"} 0\n".into(),
-            "seth_follow_process_threads ".into(),
         ] {
             assert!(rows.contains(&row), "{row} in {rows}");
         }
+        let process = rows.contains("seth_follow_process_threads ");
+        assert_eq!(process, process_threads().is_some(), "{rows}");
     }
 }

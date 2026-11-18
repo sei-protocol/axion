@@ -1,12 +1,14 @@
 //! The finalised roads a committee member serves to nodes outside the
 //! committee: for each recent road, its FullCommitQC, the lane blocks of it
-//! the member holds, and its AppQC. Roads are also written to a log, so a
-//! restarted member serves the roads it held before.
+//! the member holds, and its AppQC. Roads are also written to a log, on a
+//! thread of its own, so a restarted member serves the roads it held before.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::thread::{self, JoinHandle};
 
 use prost::Message;
 use seth_p2p::autobahn::{AppQc, Block, FullCommitQc};
@@ -18,6 +20,8 @@ const KEEP_APP_QCS: usize = 8192;
 /// The most roads not served written as empty records before the log is
 /// started again instead.
 const MAX_SKIPPED: u64 = 1024;
+/// The most roads waiting for the log thread, past which adding a road waits.
+const WRITES_AHEAD: usize = 8;
 
 /// A road as the log holds it, with a default block for each one not held.
 #[derive(Clone, PartialEq, Message)]
@@ -28,8 +32,19 @@ struct Record {
     blocks: Vec<Block>,
 }
 
+/// A road for the log thread to write.
+struct Write {
+    index: u64,
+    record: Vec<u8>,
+    /// The first road still held, before which the log is pruned.
+    first: u64,
+}
+
 pub struct Served {
-    log: Log,
+    /// Hands roads to the log thread, which ends once this is dropped.
+    writes: Option<(SyncSender<Write>, JoinHandle<()>)>,
+    /// The index of the road after the last one handed to the log.
+    next: Option<u64>,
     max_bytes: usize,
     /// The encoded size of the roads held.
     bytes: usize,
@@ -44,20 +59,27 @@ impl Served {
     /// Opens the log in `dir` and holds the latest roads it has that encode
     /// to at most `max_bytes`. A log that cannot be read is started again.
     pub fn open(dir: &Path, max_bytes: usize) -> Result<Self> {
-        Self::reopen(dir, max_bytes).or_else(|e| {
+        let (mut served, log) = Self::reopen(dir, max_bytes).or_else(|e| {
             eprintln!(
                 "warning: dropping the served roads in {}: {e}",
                 dir.display()
             );
             fs::remove_dir_all(dir)?;
             Self::reopen(dir, max_bytes)
-        })
+        })?;
+        let (tx, rx) = sync_channel(WRITES_AHEAD);
+        let thread = thread::Builder::new()
+            .name("served-log".into())
+            .spawn(move || write_roads(log, &rx))?;
+        served.writes = Some((tx, thread));
+        Ok(served)
     }
 
-    fn reopen(dir: &Path, max_bytes: usize) -> Result<Self> {
+    fn reopen(dir: &Path, max_bytes: usize) -> Result<(Self, Log)> {
         let (log, records) = Log::open(dir, SEGMENT_SIZE)?;
         let mut served = Self {
-            log,
+            writes: None,
+            next: log.next(),
             max_bytes,
             bytes: 0,
             roads: VecDeque::new(),
@@ -73,11 +95,11 @@ impl Served {
                 .map(|b| b.header.is_some().then_some(b));
             served.hold(index, r.qc.unwrap_or_default(), blocks.collect());
         }
-        Ok(served)
+        Ok((served, log))
     }
 
     /// Adds road `index`, finalised after every road held, with its lane
-    /// blocks in the order of `qc`'s headers, and writes it to the log.
+    /// blocks in the order of `qc`'s headers, and hands it to the log thread.
     pub fn push_road(
         &mut self,
         index: u64,
@@ -94,19 +116,16 @@ impl Served {
             .into_iter()
             .map(|b| b.header.is_some().then_some(b));
         self.hold(index, record.qc.unwrap_or_default(), blocks.collect());
-        match self.log.next() {
-            // Roads not served are empty records, as the log's indices run on.
-            Some(next) if next <= index && index - next <= MAX_SKIPPED => {
-                for skipped in next..index {
-                    self.log.append(skipped, &[])?;
-                }
-            }
-            Some(_) => self.log.clear()?,
-            None => {}
+        self.next = Some(index + 1);
+        let write = Write {
+            index,
+            record: encoded,
+            first: self.roads.front().map_or(index, |(r, ..)| *r),
+        };
+        match &self.writes {
+            Some((tx, _)) if tx.send(write).is_ok() => Ok(()),
+            _ => Err(Error::other("the served log thread stopped")),
         }
-        self.log.append(index, &encoded)?;
-        self.log
-            .prune(self.roads.front().map_or(index, |(r, ..)| *r))
     }
 
     /// Holds road `index`, dropping the roads held unless it follows them.
@@ -130,9 +149,9 @@ impl Served {
         }
     }
 
-    /// The index of the road after the last one in the log.
+    /// The index of the road after the last one handed to the log.
     pub fn next(&self) -> Option<u64> {
-        self.log.next()
+        self.next
     }
 
     pub fn push_app_qc(&mut self, road: u64, qc: AppQc) {
@@ -175,6 +194,43 @@ impl Served {
         let (_, _, blocks, _) = self.roads.get(i).filter(|(r, ..)| *r == index)?;
         blocks.get(usize::try_from(offset).ok()?)?.as_ref()
     }
+}
+
+impl Drop for Served {
+    /// Waits for the log thread to write the roads handed to it.
+    fn drop(&mut self) {
+        if let Some((tx, thread)) = self.writes.take() {
+            drop(tx);
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Writes each road handed over to `log`, until the sender is dropped.
+fn write_roads(mut log: Log, writes: &Receiver<Write>) {
+    for w in writes {
+        if let Err(e) = append(&mut log, &w) {
+            eprintln!(
+                "warning: road {} is not written to the served log: {e}",
+                w.index
+            );
+        }
+    }
+}
+
+fn append(log: &mut Log, w: &Write) -> Result<()> {
+    match log.next() {
+        // Roads not served are empty records, as the log's indices run on.
+        Some(next) if next <= w.index && w.index - next <= MAX_SKIPPED => {
+            for skipped in next..w.index {
+                log.append(skipped, &[])?;
+            }
+        }
+        Some(_) => log.clear()?,
+        None => {}
+    }
+    log.append(w.index, &w.record)?;
+    log.prune(w.first)
 }
 
 #[cfg(test)]

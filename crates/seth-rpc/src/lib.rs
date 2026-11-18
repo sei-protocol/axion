@@ -67,6 +67,8 @@ pub const MAX_CONNECTIONS: u32 = 2_000;
 pub const MAX_REQUEST_BODY: u32 = 5 * 1024 * 1024;
 /// The most calls one batch request carries, geth's default.
 pub const MAX_BATCH: u32 = 1_000;
+/// The largest raw transaction `eth_sendRawTransaction` takes, geth's limit.
+pub const MAX_RAW_TX: usize = 128 * 1024;
 
 /// How long a forwarded transaction may wait for the server it goes to.
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -679,7 +681,8 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         let id = rpc.filters.add(None, start).map_err(failed)?;
         Ok::<_, ErrorObjectOwned>(json!(id))
     })?;
-    module.register_method("eth_newPendingTransactionFilter", |_, _, _| {
+    module.register_method("eth_newPendingTransactionFilter", |params, _, _| {
+        pending_filter_args(&params)?;
         Err::<Value, _>(failed(
             "eth_newPendingTransactionFilter is not supported on Sei EVM RPC",
         ))
@@ -748,7 +751,14 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         }
     })?;
     module.register_async_method("eth_sendRawTransaction", |params, rpc, _| async move {
-        let raw = bytes(arg(&args(&params), 0)?)?;
+        let given = args(&params);
+        let raw = arg(&given, 0)?;
+        let size = text(raw)?.len() / 2;
+        if size > MAX_RAW_TX {
+            let refusal = format!("oversized data: transaction size {size}, limit {MAX_RAW_TX}");
+            return Err(failed(refusal));
+        }
+        let raw = bytes(raw)?;
         match &rpc.forward {
             Some(client) => forward(client, &raw).await,
             None => {
@@ -902,6 +912,39 @@ fn unsupported_without_args(params: &Params, message: &str) -> RpcResult {
         }
     }
     Err(failed(message))
+}
+
+/// Checks seid's optional boolean against the request's validated JSON.
+fn pending_filter_args(params: &Params) -> Result<(), ErrorObjectOwned> {
+    let raw = params.as_str().unwrap_or("null");
+    if raw == "null" {
+        return Ok(());
+    }
+    let args = raw
+        .strip_prefix('[')
+        .ok_or_else(|| invalid("non-array args"))?
+        .trim_start();
+    if args.starts_with(']') {
+        return Ok(());
+    }
+    for value in ["true", "false", "null"] {
+        if let Some(rest) = args.strip_prefix(value) {
+            return if rest.trim_start().starts_with(']') {
+                Ok(())
+            } else {
+                Err(invalid("too many arguments, want at most 1"))
+            };
+        }
+    }
+    let kind = match args.as_bytes().first() {
+        Some(b'"') => "string",
+        Some(b'[') => "array",
+        Some(b'{') => "object",
+        _ => "number",
+    };
+    Err(invalid(format!(
+        "invalid argument 0: json: cannot unmarshal {kind} into Go value of type bool"
+    )))
 }
 
 fn failed(message: impl Into<String>) -> ErrorObjectOwned {
@@ -1604,6 +1647,45 @@ fn tx_json(tx: &DecodedTx, gas_price: Value, included: Option<(&Block, usize)>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_filter_arguments_match_seid() {
+        for raw in [
+            None,
+            Some("null"),
+            Some("[ ]"),
+            Some("[null]"),
+            Some("[true]"),
+            Some("[false]"),
+        ] {
+            pending_filter_args(&Params::new(raw)).unwrap();
+        }
+        for (raw, message) in [
+            ("{}", "non-array args"),
+            ("[ true ,null]", "too many arguments, want at most 1"),
+            (
+                "[\"true\",false]",
+                "invalid argument 0: json: cannot unmarshal string into Go value of type bool",
+            ),
+            (
+                "[1]",
+                "invalid argument 0: json: cannot unmarshal number into Go value of type bool",
+            ),
+            (
+                "[{}]",
+                "invalid argument 0: json: cannot unmarshal object into Go value of type bool",
+            ),
+            (
+                "[[]]",
+                "invalid argument 0: json: cannot unmarshal array into Go value of type bool",
+            ),
+        ] {
+            let error = pending_filter_args(&Params::new(Some(raw))).unwrap_err();
+            assert_eq!(error.code(), -32602, "{raw}");
+            assert_eq!(error.message(), message, "{raw}");
+            assert!(error.data().is_none(), "{raw}");
+        }
+    }
 
     #[test]
     fn the_simulation_limit_falls_back_to_one_per_core() {

@@ -241,10 +241,33 @@ async fn serves_the_ethereum_api() {
         get("eth_getFilterChanges", rpc_params![blocks.clone()]).await,
         json!([])
     );
-    assert!(client
-        .request::<Value, _>("eth_newPendingTransactionFilter", rpc_params![])
-        .await
-        .is_err());
+    for (params, code, message) in [
+        (
+            rpc_params![],
+            -32000,
+            "eth_newPendingTransactionFilter is not supported on Sei EVM RPC",
+        ),
+        (
+            rpc_params![true],
+            -32000,
+            "eth_newPendingTransactionFilter is not supported on Sei EVM RPC",
+        ),
+        (
+            rpc_params![false, Value::Null],
+            -32602,
+            "too many arguments, want at most 1",
+        ),
+    ] {
+        let Err(ClientError::Call(error)) = client
+            .request::<Value, _>("eth_newPendingTransactionFilter", params)
+            .await
+        else {
+            panic!("pending transaction filter should return a JSON-RPC error");
+        };
+        assert_eq!(error.code(), code);
+        assert_eq!(error.message(), message);
+        assert!(error.data().is_none());
+    }
 
     rpc.chain_mut().produce(1).expect("block 1");
     rpc.announce();
@@ -687,6 +710,30 @@ async fn serves_batches_up_to_the_limit() {
     let over = batch(seth_rpc::MAX_BATCH + 1).await;
     let code = jsonrpsee::types::error::TOO_BIG_BATCH_REQUEST_CODE;
     assert_eq!(over["error"]["code"], json!(code), "{over}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refuses_raw_transactions_over_the_limit() {
+    let genesis = json!({"chain_id": CHAIN_ID, "gas_limit": 30_000_000, "alloc": []});
+    let data = std::env::temp_dir().join(format!("seth-node-raw-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    let local = "127.0.0.1:0".parse().expect("addr");
+    let (addr, _server) = serve(rpc, local).await.expect("serve");
+    let send = |size: usize| {
+        let raw = format!("0x{}", "00".repeat(size));
+        let call =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "eth_sendRawTransaction", "params": [raw]});
+        post(addr, call)
+    };
+    let max = seth_rpc::MAX_RAW_TX;
+    let full = send(max).await;
+    let refusal = full["error"]["message"].as_str().expect("refused");
+    assert!(!refusal.contains("oversized"), "{full}");
+    let over = send(max + 1).await;
+    let refusal = format!("oversized data: transaction size {}, limit {max}", max + 1);
+    assert_eq!(over["error"]["message"], json!(refusal), "{over}");
+    std::fs::remove_dir_all(&data).expect("cleanup");
 }
 
 /// Posts `body` and returns the decoded answer.

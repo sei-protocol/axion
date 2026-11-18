@@ -1234,6 +1234,17 @@ pub(crate) mod tests {
             panic!()
         };
         verify_full_proposal(&p, &vs).unwrap();
+        check_proposal(&p, &ep.committee).unwrap();
+        let outsider = Committee::new(vec![Member {
+            key: [9; 32],
+            joined: 0,
+            weight: 1,
+        }])
+        .unwrap();
+        assert!(check_proposal(&p, &outsider).is_err());
+        let mut many = p.clone();
+        many.lane_qcs = vec![LaneQc::default(); ep.committee.members().len() + 1];
+        assert!(check_proposal(&many, &ep.committee).is_err());
         vs.view_timeout = std::time::Duration::ZERO;
         assert!(verify_full_proposal(&p, &vs).is_err());
 

@@ -1881,10 +1881,7 @@ mod tests {
 
     /// [`transfer`] with a gas limit of `gas_limit`.
     fn transfer_with_gas(key: &k256::ecdsa::SigningKey, nonce: u64, gas_limit: u64) -> Vec<u8> {
-        use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
-        use alloy_eips::eip2718::Encodable2718;
-
-        let tx = TxEip1559 {
+        let tx = alloy_consensus::TxEip1559 {
             chain_id: Network::giga_testnet_0(1).evm.chain_id,
             nonce,
             gas_limit,
@@ -1893,6 +1890,13 @@ mod tests {
             to: alloy_primitives::TxKind::Call(Address::ZERO),
             ..Default::default()
         };
+        sign_eip1559(key, tx)
+    }
+
+    fn sign_eip1559(key: &k256::ecdsa::SigningKey, tx: alloy_consensus::TxEip1559) -> Vec<u8> {
+        use alloy_consensus::{SignableTransaction, TxEnvelope};
+        use alloy_eips::eip2718::Encodable2718;
+
         let hash = tx.signature_hash();
         let (sig, recid) = key.sign_prehash_recoverable(hash.as_slice()).unwrap();
         let signature =
@@ -2379,6 +2383,66 @@ mod tests {
         ));
         assert_eq!(chain.next, due.height);
         assert_eq!((chain.tip, chain.state.checksum()), before);
+    }
+
+    #[test]
+    fn follows_a_road_calling_the_inactive_staking_address() {
+        use alloy_primitives::{hex, TxKind, U256};
+        use seth_gov::{abi, staking};
+
+        let autobahn = br#"{
+            "validators":[{"evm_voter":"0x1a642f0E3c3aF545E7AcBD38b07251B3990914F1"}],
+            "evm_governance":{"params":{"voting_period":"48h","expedited_voting_period":"24h",
+                "min_deposit":10000000000000000000,"max_deposit_period":"48h",
+                "min_expedited_deposit":20000000000000000000,"quorum":334000000000000000,
+                "threshold":500000000000000000,"veto_threshold":334000000000000000,
+                "expedited_quorum":667000000000000000,"expedited_threshold":667000000000000000}}
+        }"#;
+        let mut chain = chain();
+        chain.network.gas_limit = 30_000_000;
+        chain.network.governance = Some(Arc::new(
+            governance::from_autobahn(autobahn, governance::RELEASE_NAMES, vec![], false)
+                .unwrap()
+                .expect("governance enabled"),
+        ));
+        let gas_price = chain.network.evm.min_gas_price;
+        let mut input = abi::selector("delegate(address)").to_vec();
+        input.extend(abi::encode(&[abi::Token::Uint(U256::from(1))]));
+        let key = k256::ecdsa::SigningKey::from_slice(&[1; 32]).unwrap();
+        let tx = sign_eip1559(
+            &key,
+            alloy_consensus::TxEip1559 {
+                chain_id: chain.network.evm.chain_id,
+                gas_limit: 100_000,
+                max_fee_per_gas: gas_price,
+                max_priority_fee_per_gas: gas_price,
+                to: TxKind::Call(staking::ADDRESS),
+                input: input.into(),
+                ..Default::default()
+            },
+        );
+
+        let number = chain.next;
+        let block = Block {
+            height: number,
+            timestamp: 1_700_000_000,
+            hash: [9; 32],
+            txs: vec![tx],
+        };
+        let planned = chain.plan(decode(&chain.network, block));
+        let (sealed, _) = chain.seal(planned, None);
+        chain.extend(sealed).unwrap();
+        chain.hand_off().unwrap();
+
+        let [receipt] = chain.head.as_ref().unwrap().receipts.as_slice() else {
+            panic!("expected one receipt");
+        };
+        assert!(receipt.status);
+        assert!(receipt.logs.is_empty());
+        assert_eq!(chain.next, number + 1);
+        let app_hash = hex!("65e5c9935f790c56b374804d0914fd979047e9ed7f4b7bcfe472f232f222c353");
+        chain.receive(number, app_hash).unwrap();
+        assert_eq!(chain.checked, number);
     }
 
     #[test]

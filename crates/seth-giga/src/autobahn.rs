@@ -40,6 +40,10 @@ impl Error for ChainIdError {
 /// Reads the positive integer `evm_chain_id` required by every network.
 pub fn evm_chain_id(autobahn: &[u8]) -> Result<u64, ChainIdError> {
     let mut file: Value = serde_json::from_slice(autobahn).map_err(ChainIdError::Json)?;
+    take_chain_id(&mut file)
+}
+
+fn take_chain_id(file: &mut Value) -> Result<u64, ChainIdError> {
     match file.get_mut("evm_chain_id") {
         None | Some(Value::Null) => Err(ChainIdError::Missing),
         Some(id) => id
@@ -89,6 +93,42 @@ impl Error for AllocError {
     }
 }
 
+/// The reason an `autobahn.json` did not yield EVM genesis settings.
+#[derive(Debug)]
+pub enum EvmGenesisError {
+    /// The chain ID or the JSON containing it was invalid.
+    ChainId(ChainIdError),
+    /// The optional account allocation was invalid.
+    Alloc(AllocError),
+}
+
+impl fmt::Display for EvmGenesisError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ChainId(error) => error.fmt(f),
+            Self::Alloc(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Error for EvmGenesisError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ChainId(error) => Some(error),
+            Self::Alloc(error) => Some(error),
+        }
+    }
+}
+
+/// Reads the required EVM chain ID and optional account allocation from the same JSON document.
+pub fn evm_genesis(autobahn: &[u8], height: u64) -> Result<(u64, Option<Alloc>), EvmGenesisError> {
+    let mut file: Value = serde_json::from_slice(autobahn)
+        .map_err(|error| EvmGenesisError::ChainId(ChainIdError::Json(error)))?;
+    let chain_id = take_chain_id(&mut file).map_err(EvmGenesisError::ChainId)?;
+    let alloc = Alloc::take_from(&mut file, height).map_err(EvmGenesisError::Alloc)?;
+    Ok((chain_id, alloc))
+}
+
 /// `evm_alloc`: the wei each account holds at the chain's initial height,
 /// where every other account starts with no state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +144,10 @@ impl Alloc {
     /// The `evm_alloc` of `autobahn`, credited at `height`, if it sets one.
     pub fn from_autobahn(autobahn: &[u8], height: u64) -> Result<Option<Self>, AllocError> {
         let mut file: Value = serde_json::from_slice(autobahn).map_err(AllocError::Json)?;
+        Self::take_from(&mut file, height)
+    }
+
+    fn take_from(file: &mut Value, height: u64) -> Result<Option<Self>, AllocError> {
         let Some(alloc) = file.get_mut("evm_alloc") else {
             return Ok(None);
         };
@@ -216,6 +260,26 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn reads_evm_genesis_with_chain_id_validation_first() {
+        let file = br#"{"evm_chain_id":713700,"evm_alloc":{"0x00000000000000000000000000000000000000a1":"0x7"}}"#;
+        assert_eq!(
+            evm_genesis(file, 9).unwrap(),
+            (
+                evm_chain_id(file).unwrap(),
+                Alloc::from_autobahn(file, 9).unwrap()
+            )
+        );
+        assert!(matches!(
+            evm_genesis(br#"{"evm_chain_id":0,"evm_alloc":null}"#, 9),
+            Err(EvmGenesisError::ChainId(ChainIdError::Invalid(_)))
+        ));
+        assert!(matches!(
+            evm_genesis(br#"{"evm_chain_id":1,"evm_alloc":null}"#, 9),
+            Err(EvmGenesisError::Alloc(AllocError::InvalidMap))
+        ));
+    }
 
     #[test]
     fn reads_evm_chain_id_as_sei_tendermint_does() {

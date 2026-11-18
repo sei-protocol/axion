@@ -22,7 +22,7 @@ use seth_blockstm::BlockStm;
 use seth_engine::{Engine, Natives, NoNatives, Sequential};
 use seth_executor::{AccountInfo, ChainSpec, FlatState, Layer, Receipt, Rows};
 use seth_giga::apphash::Hash;
-use seth_giga::autobahn::{evm_chain_id, Alloc};
+use seth_giga::autobahn::{evm_genesis, Alloc};
 use seth_giga::block::{
     apply, decode_with, needed_upgrade, plan, seal, seal_and_plan, Block, Decoded, ExecuteError,
     Network, Plan, Seal, Tip,
@@ -1110,10 +1110,10 @@ async fn run() -> std::result::Result<(), String> {
         .map_err(|e| format!("{}: {e}", genesis.display()))?;
     let mut network = Network::giga_testnet_0(gas.max_gas);
     let autobahn = fs::read(&config).map_err(|e| format!("{config}: {e}"))?;
-    network.evm.chain_id = evm_chain_id(&autobahn).map_err(|e| format!("{config}: {e}"))?;
-    network.alloc = Alloc::from_autobahn(&autobahn, initial_height)
-        .map_err(|e| format!("{config}: {e}"))?
-        .map(Arc::new);
+    let (chain_id, alloc) =
+        evm_genesis(&autobahn, initial_height).map_err(|e| format!("{config}: {e}"))?;
+    network.evm.chain_id = chain_id;
+    network.alloc = alloc.map(Arc::new);
     if network.alloc.is_some() {
         network.missing_account_balance = None;
     }

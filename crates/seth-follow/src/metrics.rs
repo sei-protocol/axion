@@ -44,6 +44,8 @@ pub struct Metrics {
     pub record_bytes: AtomicU64,
     pub record_syncs: AtomicU64,
     pub record_sync_nanos: AtomicU64,
+    /// Time merging the history's index tables, beside recording.
+    pub record_merge_nanos: AtomicU64,
     /// Time pushing roads waited for room in the recorder's queue.
     pub record_wait_nanos: AtomicU64,
     pub commit_nanos: AtomicU64,
@@ -83,6 +85,7 @@ impl Metrics {
             record_bytes: AtomicU64::new(0),
             record_syncs: AtomicU64::new(0),
             record_sync_nanos: AtomicU64::new(0),
+            record_merge_nanos: AtomicU64::new(0),
             record_wait_nanos: AtomicU64::new(0),
             commit_nanos: AtomicU64::new(0),
             plan_nanos: AtomicU64::new(0),
@@ -125,7 +128,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 20] = [
+        let rows: [(&str, &str, &str, f64); 21] = [
             (
                 "next_road",
                 "gauge",
@@ -191,6 +194,12 @@ impl Metrics {
                 "counter",
                 "Time spent making recorded roads durable.",
                 seconds(&self.record_sync_nanos),
+            ),
+            (
+                "record_merge_seconds_total",
+                "counter",
+                "Time spent merging the history's index tables.",
+                seconds(&self.record_merge_nanos),
             ),
             (
                 "record_wait_seconds_total",

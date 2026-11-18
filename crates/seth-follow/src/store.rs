@@ -61,9 +61,6 @@ const TABLE_ROADS: u64 = 16;
 /// once all their roads are recorded: two tiers keep the tables a lookup
 /// probes few.
 const FANOUT: u64 = 64;
-/// Keys each merge in progress copies per key a commit indexes, so a merge
-/// finishes long before the next one of its tier is due.
-const MERGE_RATE: u64 = 4;
 /// Tier to the first and end road of the index table its merge in progress
 /// builds. The merge fills that table in key order across commits, so its
 /// last key is how far it got; lookups skip it and read the tables it merges
@@ -379,9 +376,7 @@ impl History for RedbHistory {
                         .map(|r| (span, prefix(&r.tx_hash), road.number)),
                 );
             }
-            let budget = MERGE_RATE * keys.len() as u64;
             write_index(&txn, keys)?;
-            merge(&txn, &self.tiers, budget)?;
             if let Some(last) = roads.iter().map(|road| road.number).max() {
                 let mut indexed = txn.open_table(TX_INDEXED)?;
                 let next = indexed.get(())?.map_or(0, |n| n.value()).max(last + 1);
@@ -392,6 +387,14 @@ impl History for RedbHistory {
         txn.commit()?;
         METRICS.record_bytes.fetch_add(bytes, Relaxed);
         Ok(())
+    }
+
+    fn merge(&self, keys: u64) -> Result<bool> {
+        let mut txn = self.db.begin_write()?;
+        txn.set_durability(Durability::None)?;
+        let merging = merge(&txn, &self.tiers, keys)?;
+        txn.commit()?;
+        Ok(merging)
     }
 
     fn road(&self, number: u64) -> Result<Option<Road>> {
@@ -624,8 +627,9 @@ fn sources(spans: &[Span], (from, to): (u64, u64)) -> Vec<Span> {
 
 /// Copies up to `budget` keys into each merge in progress, tiers no longer
 /// kept included, and drops the tables a finished merge holds; then starts a
-/// merge for each idle tier whose roads are all recorded.
-fn merge(txn: &redb::WriteTransaction, tiers: &[u64], budget: u64) -> Result<()> {
+/// merge for each idle tier whose roads are all recorded, and tells whether
+/// any merge is in progress.
+fn merge(txn: &redb::WriteTransaction, tiers: &[u64], budget: u64) -> Result<bool> {
     let jobs = txn
         .open_table(TX_MERGES)?
         .iter()?
@@ -644,15 +648,15 @@ fn merge(txn: &redb::WriteTransaction, tiers: &[u64], budget: u64) -> Result<()>
         if jobs.iter().any(|&(busy, _)| busy == tier) {
             continue;
         }
-        // Filled from the next commit on: redb 3.1 can lose the whole
-        // database after a crash if one commit makes a table and drops it,
-        // and the tables merged can be as new as this commit.
+        // Filled from the next commit on, so no commit makes a table and
+        // drops it: redb 3.1 can lose the whole database after a crash if
+        // one does.
         if let Some(job) = next_merge(txn, tier)? {
             txn.open_table(TX_MERGES)?.insert(tier, job)?;
             txn.open_table(index_table(&built(job).name()))?;
         }
     }
-    Ok(())
+    Ok(!txn.open_table(TX_MERGES)?.is_empty()?)
 }
 
 /// The next roads for a `tier` merge, from the first table it merges: roads
@@ -944,6 +948,7 @@ mod tests {
 
     use super::*;
     use crate::history::tests::road;
+    use crate::recorder::Recorder;
 
     #[test]
     fn snapshot_reads_report_a_malformed_row() {
@@ -1099,6 +1104,13 @@ mod tests {
         history
     }
 
+    /// Records `roads`, then merges four keys per key they index.
+    fn record(history: &RedbHistory, roads: &[Road], keep_from: u64) {
+        history.record(roads, keep_from).unwrap();
+        let keys: u64 = roads.iter().map(|road| road.receipts.len() as u64).sum();
+        history.merge(4 * keys).unwrap();
+    }
+
     /// Checks that each hash of `roads` finds its latest road, as each
     /// road's first hash is the next road's second.
     fn finds_latest(history: &RedbHistory, roads: std::ops::RangeInclusive<u64>) {
@@ -1130,11 +1142,11 @@ mod tests {
             let mut number = 1;
             while merging(&history).is_none_or(|(_, copied)| copied == 0) {
                 number += 1;
-                history.record(&[road(number)], 0).unwrap();
+                record(&history, &[road(number)], 0);
             }
             history.sync().unwrap();
             // Roads and merged keys after the last sync, so never durable.
-            history.record(&[road(number + 1)], 0).unwrap();
+            record(&history, &[road(number + 1)], 0);
             std::process::abort();
         }
         let dir = env::temp_dir().join(format!("seth-merge-crash-{}", std::process::id()));
@@ -1163,7 +1175,7 @@ mod tests {
         assert!(copied > 0 && job.1 <= last, "{job:?} {copied} {last}");
         finds_latest(&history, 2..=last);
         for number in last + 1..=last + 8 {
-            history.record(&[road(number)], 0).unwrap();
+            record(&history, &[road(number)], 0);
             finds_latest(&history, 2..=number);
         }
         assert!(merging(&history).is_none_or(|(next, _)| next != job));
@@ -1193,14 +1205,14 @@ mod tests {
         let mut number = 1;
         while merging(&history).is_none_or(|(_, copied)| copied == 0) {
             number += 1;
-            history.record(&[road(number)], 0).unwrap();
+            record(&history, &[road(number)], 0);
         }
         let (job, _) = merging(&history).unwrap();
         drop(history);
         let mut history = small_tiers(&dir);
         history.tiers = vec![4];
         for number in number + 1..=number + 8 {
-            history.record(&[road(number)], 0).unwrap();
+            record(&history, &[road(number)], 0);
             finds_latest(&history, 2..=number);
         }
         assert_eq!(merging(&history), None);
@@ -1217,7 +1229,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let mut history = small_tiers(&dir);
         // An older follower's table, which stays as it is.
-        history.record(&[road(1)], 0).unwrap();
+        record(&history, &[road(1)], 0);
         let txn = history.db.begin_write().unwrap();
         let new = Span {
             start: 1,
@@ -1232,7 +1244,7 @@ mod tests {
         txn.commit().unwrap();
         let spans = |history: &RedbHistory| read_spans(&history.db.begin_read().unwrap()).unwrap();
         for number in 2..=60 {
-            history.record(&[road(number)], 0).unwrap();
+            record(&history, &[road(number)], 0);
             finds_latest(&history, 1..=number);
             if number == 30 {
                 drop(history);
@@ -1275,9 +1287,49 @@ mod tests {
         drop((index, txn));
         // Pruning drops a table, merged or not, once the next starts at or
         // below the first road kept.
-        history.record(&[], 40).unwrap();
+        record(&history, &[], 40);
         finds_latest(&history, 40..=60);
         assert_eq!(spans(&history)[0], built((32, 48)));
+        drop(history);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn merges_apart_from_recording() {
+        let dir = env::temp_dir().join(format!("seth-tx-merge-apart-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let history = small_tiers(&dir);
+        let mut number = 1;
+        while merging(&history).is_none_or(|(_, copied)| copied == 0) {
+            number += 1;
+            record(&history, &[road(number)], 0);
+        }
+        let (job, copied) = merging(&history).unwrap();
+        number += 1;
+        history.record(&[road(number)], 0).unwrap();
+        assert_eq!(merging(&history), Some((job, copied)));
+        assert!(history.merge(1).unwrap());
+        assert_eq!(merging(&history), Some((job, copied + 1)));
+        // Left alone, the recorder finishes every merge while idle.
+        let history = Arc::new(history);
+        let recorder = Recorder::spawn(history.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let idle = |history: &RedbHistory| {
+            let txn = history.db.begin_read().unwrap();
+            open(&txn, TX_MERGES)
+                .unwrap()
+                .is_none_or(|jobs| jobs.is_empty().unwrap())
+        };
+        while !idle(&history) {
+            assert!(std::time::Instant::now() < deadline, "merges left");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(recorder);
+        finds_latest(&history, 2..=number);
+        assert!(read_spans(&history.db.begin_read().unwrap())
+            .unwrap()
+            .contains(&built(job)));
         drop(history);
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -18,6 +18,10 @@ const MAX_WAITING: usize = 1024;
 /// makes every recorded road durable first, so it waits on these only.
 const SYNC_EVERY: u64 = 16;
 
+/// Index keys each merge in progress copies per write of the writer's, a
+/// few milliseconds' work, so roads never wait on more than that.
+const MERGE_STEP: u64 = 1 << 12;
+
 pub struct Recorder {
     shared: Arc<Shared>,
     writer: Option<thread::JoinHandle<()>>,
@@ -151,37 +155,24 @@ impl Shared {
     }
 
     /// Records the waiting roads into `history` until stopped, once none
-    /// are left.
+    /// are left, merging its index tables while none are waiting.
     fn write(&self, history: &dyn History) {
         let mut queue = self.lock();
         let mut unsynced = 0;
+        // A merge may be left from before a restart.
+        let mut merging = true;
         loop {
-            while queue.waiting.is_empty() && !queue.stopped {
+            while queue.waiting.is_empty() && !queue.stopped && !merging {
                 queue = self.wait(queue);
             }
-            if queue.waiting.is_empty() {
+            if queue.waiting.is_empty() && queue.stopped {
                 return;
             }
             let roads: Arc<[Road]> = mem::take(&mut queue.waiting).into();
             queue.writing = roads.clone();
             let keep_from = queue.keep_from;
             drop(queue);
-            let started = Instant::now();
-            let mut written = history.record(&roads, keep_from);
-            Metrics::add_nanos(&METRICS.record_nanos, started.elapsed());
-            unsynced += roads.len() as u64;
-            if written.is_ok() {
-                METRICS.record_roads.fetch_add(roads.len() as u64, Relaxed);
-            }
-            if written.is_ok() && unsynced >= SYNC_EVERY {
-                let started = Instant::now();
-                written = history.sync();
-                if written.is_ok() {
-                    Metrics::add_nanos(&METRICS.record_sync_nanos, started.elapsed());
-                    METRICS.record_syncs.fetch_add(1, Relaxed);
-                }
-                unsynced = 0;
-            }
+            let written = Self::step(history, &roads, keep_from, &mut merging, &mut unsynced);
             queue = self.lock();
             queue.writing = Arc::default();
             queue.recorded += roads.len() as u64;
@@ -193,5 +184,41 @@ impl Shared {
             }
             self.changed.notify_all();
         }
+    }
+
+    /// Records `roads`, then merges for a step while merges are in progress:
+    /// after each write of roads, and on and on while none are waiting.
+    fn step(
+        history: &dyn History,
+        roads: &[Road],
+        keep_from: u64,
+        merging: &mut bool,
+        unsynced: &mut u64,
+    ) -> Result<()> {
+        if !roads.is_empty() {
+            let started = Instant::now();
+            history.record(roads, keep_from)?;
+            Metrics::add_nanos(&METRICS.record_nanos, started.elapsed());
+            METRICS.record_roads.fetch_add(roads.len() as u64, Relaxed);
+            *unsynced += roads.len() as u64;
+            // The roads may make a merge due.
+            *merging = true;
+        }
+        if *merging {
+            let started = Instant::now();
+            *merging = history.merge(MERGE_STEP)?;
+            Metrics::add_nanos(&METRICS.record_merge_nanos, started.elapsed());
+            // A step alone counts as a road toward a sync, so its writes
+            // don't pile up unsynced.
+            *unsynced += u64::from(roads.is_empty());
+        }
+        if *unsynced >= SYNC_EVERY {
+            let started = Instant::now();
+            history.sync()?;
+            Metrics::add_nanos(&METRICS.record_sync_nanos, started.elapsed());
+            METRICS.record_syncs.fetch_add(1, Relaxed);
+            *unsynced = 0;
+        }
+        Ok(())
     }
 }

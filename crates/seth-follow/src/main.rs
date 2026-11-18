@@ -701,6 +701,7 @@ fn sealer() -> std::result::Result<ThreadPool, String> {
             .get(),
         Err(_) => cores().min(SEAL_THREADS),
     };
+    METRICS.seal_threads.store(threads as u64, Relaxed);
     ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|i| format!("seal-{i}"))

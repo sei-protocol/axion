@@ -289,6 +289,9 @@ pub struct Node {
     stats: Stats,
     /// Bumped whenever the state changes, waking whatever waits on it.
     changed: watch::Sender<u64>,
+    /// The road after the newest CommitQC in `State::qcs`, so that peers
+    /// waiting for a later one take the lock only once it is kept.
+    kept_qcs: watch::Sender<u64>,
     out: broadcast::Sender<ConsensusMsg>,
     /// Writes the consensus record and CommitQCs and sends consensus
     /// messages, apart from `state` so that no disk sync holds it.
@@ -557,6 +560,7 @@ impl Node {
             qcs.push_front(CommitQc::decode(&r[..]).map_err(other)?);
         }
         let committed = qcs.back().cloned();
+        let kept_qcs = committed.as_ref().and_then(road_of).map_or(0, |r| r + 1);
         let road = committed
             .as_ref()
             .and_then(road_of)
@@ -669,6 +673,7 @@ impl Node {
             mempool: Mutex::new(Mempool::new(cfg.limits, cfg.mempool)),
             stats: Stats::default(),
             changed: watch::channel(0).0,
+            kept_qcs: watch::channel(kept_qcs).0,
             out,
             persister,
             lane_votes: broadcast::channel(4096).0,
@@ -969,6 +974,7 @@ impl Node {
             st.qcs.pop_front();
         }
         st.qcs.push_back(qc);
+        self.kept_qcs.send_replace(index + 1);
         Stats::bump(&self.stats.roads);
         self.stats.road.store(index, Relaxed);
         let qcs = st.app.finalise(index + 1);
@@ -1647,9 +1653,9 @@ impl Validator for Node {
     }
 
     async fn commit_qc(&self, next: u64) -> Result<CommitQc> {
+        let mut kept = self.kept_qcs.subscribe();
         loop {
-            let mut changed = self.changed.subscribe();
-            {
+            if *kept.borrow_and_update() > next {
                 let st = self.lock();
                 if let Some(q) = st
                     .qcs
@@ -1659,7 +1665,7 @@ impl Validator for Node {
                     return Ok(q.clone());
                 }
             }
-            changed.changed().await.map_err(other)?;
+            kept.changed().await.map_err(other)?;
         }
     }
 
@@ -1941,6 +1947,7 @@ mod tests {
         // Wake what it still serves, so those tasks see their connections closed.
         while Arc::strong_count(&gone) > 1 {
             gone.changed.send_modify(|n| *n += 1);
+            gone.kept_qcs.send_modify(|_| ());
             gone.served_changed.send_modify(|n| *n += 1);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2967,6 +2974,7 @@ mod tests {
         }
         while Arc::strong_count(&gone) > 1 {
             gone.changed.send_modify(|n| *n += 1);
+            gone.kept_qcs.send_modify(|_| ());
             gone.served_changed.send_modify(|n| *n += 1);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

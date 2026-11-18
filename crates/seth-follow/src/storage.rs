@@ -78,11 +78,12 @@ pub trait History: Send + Sync {
     /// crash is recorded again when its road executes again.
     fn record(&self, roads: &[Road], keep_from: u64) -> Result<()>;
 
-    /// Copies up to `keys` index keys into each merge of index tables in
-    /// progress, starting those due, and tells whether any is left. A merge
+    /// Copies into each merge of index tables in progress its share of keys
+    /// for `roads` newly recorded roads, or a short step's when that is
+    /// less, starting merges due, and tells whether any is left. A merge
     /// runs in writes of its own, so recording never waits on more of it
     /// than one call's.
-    fn merge(&self, keys: u64) -> Result<bool>;
+    fn merge(&self, roads: u64) -> Result<bool>;
 
     /// The recorded road `number`.
     fn road(&self, number: u64) -> Result<Option<Road>>;
@@ -162,8 +163,8 @@ impl<S: Send + Sync, H: History> History for Split<S, H> {
         self.1.record(roads, keep_from)
     }
 
-    fn merge(&self, keys: u64) -> Result<bool> {
-        self.1.merge(keys)
+    fn merge(&self, roads: u64) -> Result<bool> {
+        self.1.merge(roads)
     }
 
     fn road(&self, number: u64) -> Result<Option<Road>> {

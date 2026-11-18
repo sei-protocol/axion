@@ -18,10 +18,6 @@ const MAX_WAITING: usize = 1024;
 /// makes every recorded road durable first, so it waits on these only.
 const SYNC_EVERY: u64 = 16;
 
-/// Index keys each merge in progress copies per write of the writer's, a
-/// few milliseconds' work, so roads never wait on more than that.
-const MERGE_STEP: u64 = 1 << 12;
-
 pub struct Recorder {
     shared: Arc<Shared>,
     writer: Option<thread::JoinHandle<()>>,
@@ -206,7 +202,7 @@ impl Shared {
         }
         if *merging {
             let started = Instant::now();
-            *merging = history.merge(MERGE_STEP)?;
+            *merging = history.merge(roads.len() as u64)?;
             Metrics::add_nanos(&METRICS.record_merge_nanos, started.elapsed());
             // A step alone counts as a road toward a sync, so its writes
             // don't pile up unsynced.

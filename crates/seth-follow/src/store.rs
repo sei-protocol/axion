@@ -61,6 +61,13 @@ const TABLE_ROADS: u64 = 16;
 /// once all their roads are recorded: two tiers keep the tables a lookup
 /// probes few.
 const FANOUT: u64 = 64;
+/// Index keys each merge in progress copies at least per step, a few
+/// milliseconds' work.
+const MERGE_STEP: u64 = 1 << 12;
+/// Times its keys over the roads of its tier a merge copies per road, so
+/// it finishes within half its tier's roads, before the next is due even
+/// if it started late.
+const MERGE_PACE: u64 = 2;
 /// Tier to the first and end road of the index table its merge in progress
 /// builds. The merge fills that table in key order across commits, so its
 /// last key is how far it got; lookups skip it and read the tables it merges
@@ -86,6 +93,8 @@ pub struct RedbHistory {
     span: u64,
     /// Roads an index table of each tier merges.
     tiers: Vec<u64>,
+    /// Index keys each merge in progress copies at least per step.
+    step: u64,
 }
 
 pub type RedbStore = Split<RedbState, RedbHistory>;
@@ -105,6 +114,7 @@ impl RedbHistory {
             db,
             span,
             tiers: tiers(span, largest),
+            step: MERGE_STEP,
         })
     }
 }
@@ -389,10 +399,10 @@ impl History for RedbHistory {
         Ok(())
     }
 
-    fn merge(&self, keys: u64) -> Result<bool> {
+    fn merge(&self, roads: u64) -> Result<bool> {
         let mut txn = self.db.begin_write()?;
         txn.set_durability(Durability::None)?;
-        let merging = merge(&txn, &self.tiers, keys)?;
+        let merging = merge(&txn, &self.tiers, self.step, roads)?;
         txn.commit()?;
         Ok(merging)
     }
@@ -625,12 +635,14 @@ fn sources(spans: &[Span], (from, to): (u64, u64)) -> Vec<Span> {
         .collect()
 }
 
-/// Copies up to `budget` keys into each merge in progress, tiers no longer
-/// kept included, and drops the tables a finished merge holds; then starts a
-/// merge for each idle tier whose roads are all recorded, and tells whether
-/// any merge is in progress or may be due: a tier whose merge finished here
-/// starts its next one in the next call.
-fn merge(txn: &redb::WriteTransaction, tiers: &[u64], budget: u64) -> Result<bool> {
+/// Copies into each merge in progress, tiers no longer kept included,
+/// [`MERGE_PACE`] times its keys over the roads of its tier for each of
+/// `roads` new roads, or `step` keys if more; drops
+/// the tables a finished merge holds; then starts a merge for each idle tier
+/// whose roads are all recorded, and tells whether any merge is in progress
+/// or may be due: a tier whose merge finished here starts its next one in
+/// the next call.
+fn merge(txn: &redb::WriteTransaction, tiers: &[u64], step: u64, roads: u64) -> Result<bool> {
     let jobs = txn
         .open_table(TX_MERGES)?
         .iter()?
@@ -639,6 +651,11 @@ fn merge(txn: &redb::WriteTransaction, tiers: &[u64], budget: u64) -> Result<boo
     let mut finished = false;
     for &(tier, job) in &jobs {
         let spans = sources(&spans(txn)?, job);
+        let mut keys = 0;
+        for span in &spans {
+            keys += txn.open_table(index_table(&span.name()))?.len()?;
+        }
+        let budget = step.max(roads.saturating_mul(MERGE_PACE * keys.div_ceil(tier)));
         if copy_keys(txn, &built(job).name(), &spans, budget)? {
             for span in &spans {
                 txn.delete_table(index_table(&span.name()))?;
@@ -1104,14 +1121,14 @@ mod tests {
         let mut history = RedbHistory::open(dir, Retention::ALL).unwrap();
         history.span = 2;
         history.tiers = vec![4, 16];
+        history.step = 1;
         history
     }
 
-    /// Records `roads`, then merges four keys per key they index.
+    /// Records `roads`, then merges as the recorder does.
     fn record(history: &RedbHistory, roads: &[Road], keep_from: u64) {
         history.record(roads, keep_from).unwrap();
-        let keys: u64 = roads.iter().map(|road| road.receipts.len() as u64).sum();
-        history.merge(4 * keys).unwrap();
+        history.merge(roads.len() as u64).unwrap();
     }
 
     /// Checks that each hash of `roads` finds its latest road, as each
@@ -1312,7 +1329,7 @@ mod tests {
         number += 1;
         history.record(&[road(number)], 0).unwrap();
         assert_eq!(merging(&history), Some((job, copied)));
-        assert!(history.merge(1).unwrap());
+        assert!(history.merge(0).unwrap());
         assert_eq!(merging(&history), Some((job, copied + 1)));
         // Left alone, the recorder finishes every merge while idle.
         let history = Arc::new(history);
@@ -1333,6 +1350,52 @@ mod tests {
         assert!(read_spans(&history.db.begin_read().unwrap())
             .unwrap()
             .contains(&built(job)));
+        drop(history);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_merges_up_with_recording_that_never_idles() {
+        let dir = env::temp_dir().join(format!("seth-tx-merge-pace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut history = small_tiers(&dir);
+        history.step = 64;
+        let template = road(1).receipts[1].clone();
+        let hash = |number: u64, i: u64| {
+            let mut hash = [0; 32];
+            hash[..8].copy_from_slice(&(number << 32 | i).to_be_bytes());
+            hash
+        };
+        let big = |number| {
+            let mut road = road(number);
+            road.txs = Vec::new();
+            road.receipts = (0..256)
+                .map(|i| {
+                    let mut receipt = template.clone();
+                    receipt.tx_hash = hash(number, i).into();
+                    receipt.tx_index = i as _;
+                    receipt
+                })
+                .collect();
+            road
+        };
+        // Two roads a write, each with more keys than a step copies, and
+        // one step after it, as when roads are always waiting.
+        for first in (2..200).step_by(2) {
+            let last = first + 1;
+            record(&history, &[big(first), big(last)], 0);
+            let txn = history.db.begin_read().unwrap();
+            for job in open(&txn, TX_MERGES).unwrap().unwrap().iter().unwrap() {
+                let (tier, job) = job.unwrap();
+                let (tier, to) = (tier.value(), job.value().1);
+                assert!(last < to + tier, "tier {tier} to {to} at {last}");
+            }
+        }
+        for number in [2, 100, 199] {
+            let (road, at) = history.tx(&hash(number, 7)).unwrap().unwrap();
+            assert_eq!((road.number, at), (number, 7));
+        }
         drop(history);
         fs::remove_dir_all(&dir).unwrap();
     }

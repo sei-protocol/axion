@@ -297,3 +297,24 @@ pub async fn serve(listener: TcpListener) {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_threads_against_cpus() {
+        let rows = METRICS.thread_rows();
+        let cpus = thread::available_parallelism().unwrap();
+        let exec = rayon::current_num_threads();
+        for row in [
+            format!("seth_follow_cpus {cpus}\n"),
+            format!("seth_follow_threads{{pool=\"exec\"}} {exec}\n"),
+            // Outside a runtime there are no tokio workers.
+            "seth_follow_threads{pool=\"tokio\"} 0\n".into(),
+            "seth_follow_process_threads ".into(),
+        ] {
+            assert!(rows.contains(&row), "{row} in {rows}");
+        }
+    }
+}

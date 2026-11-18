@@ -113,7 +113,7 @@ impl Alloc {
         if alloc.is_empty() {
             return Err(AllocError::InvalidMap);
         }
-        let mut balances = Vec::with_capacity(alloc.len());
+        let mut balances = Vec::new();
         for (address, balance) in alloc {
             let Some(parsed) = parse_address(&address) else {
                 return Err(AllocError::Address(address));

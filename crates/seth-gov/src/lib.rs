@@ -1,5 +1,7 @@
 //! sei-chain's governance contracts for Giga networks that set
 //! `evm_governance`: gov, params and upgrade.
+//!
+//! Staking is inactive. Calls to its address use ordinary EVM execution.
 
 pub mod abi;
 mod goprint;

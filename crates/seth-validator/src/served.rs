@@ -70,7 +70,7 @@ impl Served {
         let (tx, rx) = sync_channel(WRITES_AHEAD);
         let thread = thread::Builder::new()
             .name("served-log".into())
-            .spawn(move || write(log, &rx))?;
+            .spawn(move || write_roads(log, &rx))?;
         served.writes = Some((tx, thread));
         Ok(served)
     }
@@ -149,7 +149,7 @@ impl Served {
         }
     }
 
-    /// The index of the road after the last one in the log.
+    /// The index of the road after the last one handed to the log.
     pub fn next(&self) -> Option<u64> {
         self.next
     }
@@ -207,7 +207,7 @@ impl Drop for Served {
 }
 
 /// Writes each road handed over to `log`, until the sender is dropped.
-fn write(mut log: Log, writes: &Receiver<Write>) {
+fn write_roads(mut log: Log, writes: &Receiver<Write>) {
     for w in writes {
         if let Err(e) = append(&mut log, &w) {
             eprintln!(

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alloy_primitives::{b256, keccak256, Address, Bytes, TxKind, B256, U256};
 use jsonrpsee::core::client::{ClientT, Error as ClientError};
@@ -102,10 +102,10 @@ pub trait Admission: Send + Sync {
     fn refusal(&self) -> Option<&'static str>;
     /// As [`Chain::owner`].
     fn owner(&self, sender: &[u8; 20]) -> Option<String>;
-    /// As [`Chain::submit`].
-    fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String>;
+    /// As [`Chain::submit`], for a transaction the RPC took at `started`.
+    fn submit(&self, raw: Vec<u8>, started: Instant) -> Result<[u8; 32], String>;
     /// As [`Admission::submit`], for a transaction already decoded.
-    fn submit_signed(&self, tx: Signed) -> Result<[u8; 32], String>;
+    fn submit_signed(&self, tx: Signed, started: Instant) -> Result<[u8; 32], String>;
     /// The nonce of `sender` in the head state.
     fn nonce(&self, sender: &[u8; 20]) -> u64;
     /// As [`Chain::pending_nonce`].
@@ -770,6 +770,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
                         return Err(failed(refusal));
                     }
                     // A transaction without a sender is the chain's to refuse.
+                    let started = Instant::now();
                     let raw = match Signed::decode(raw) {
                         Ok(tx) => {
                             let args = vec![data(tx.raw())];
@@ -779,14 +780,14 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> RpcModule<Rpc<C>> {
                                 return answer;
                             }
                             if let Some(admission) = &rpc.admission {
-                                let submitted = admission.submit_signed(tx);
+                                let submitted = admission.submit_signed(tx, started);
                                 return submitted.map(|hash| data(&hash)).map_err(failed);
                             }
                             tx.into_parts().0
                         }
                         Err((raw, _)) => {
                             if let Some(admission) = &rpc.admission {
-                                let submitted = admission.submit(raw);
+                                let submitted = admission.submit(raw, started);
                                 return submitted.map(|hash| data(&hash)).map_err(failed);
                             }
                             raw

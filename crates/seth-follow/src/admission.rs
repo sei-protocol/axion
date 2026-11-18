@@ -298,9 +298,12 @@ pub struct Gate {
     pub senders: Arc<Senders>,
 }
 
-/// Runs `admit`, counting it and its time if it refuses the transaction.
-fn counted(admit: impl FnOnce() -> Result<[u8; 32], String>) -> Result<[u8; 32], String> {
-    let started = Instant::now();
+/// Runs `admit` on a transaction taken at `started`, counting it and the time
+/// since if it refuses the transaction.
+fn counted(
+    started: Instant,
+    admit: impl FnOnce() -> Result<[u8; 32], String>,
+) -> Result<[u8; 32], String> {
     let admitted = admit();
     if admitted.is_err() {
         METRICS.refused(started);
@@ -318,8 +321,8 @@ impl seth_rpc::Admission for Gate {
         self.routes.get(&owner).cloned()
     }
 
-    fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String> {
-        counted(|| {
+    fn submit(&self, raw: Vec<u8>, started: Instant) -> Result<[u8; 32], String> {
+        counted(started, || {
             let node = self.validator.as_ref().ok_or(REFUSAL)?;
             // Giga roads execute at a zero base fee.
             let tx = seth_executor::admit(&raw, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
@@ -327,8 +330,8 @@ impl seth_rpc::Admission for Gate {
         })
     }
 
-    fn submit_signed(&self, tx: Signed) -> Result<[u8; 32], String> {
-        counted(|| {
+    fn submit_signed(&self, tx: Signed, started: Instant) -> Result<[u8; 32], String> {
+        counted(started, || {
             let node = self.validator.as_ref().ok_or(REFUSAL)?;
             let (raw, tx) = tx.into_parts();
             let tx =

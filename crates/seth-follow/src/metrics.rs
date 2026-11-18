@@ -117,7 +117,7 @@ impl Metrics {
             (
                 "refuse_seconds_total",
                 "counter",
-                "Time spent checking submitted transactions that were refused.",
+                "Time from taking a submitted transaction, decoding included, to refusing it.",
                 seconds(&self.refuse_nanos),
             ),
         ];
@@ -135,7 +135,7 @@ impl Metrics {
 }
 
 /// The committee member's own work, as `seth_validator_*` series.
-fn validator_rows(node: &Node) -> String {
+pub(crate) fn validator_rows(node: &Node) -> String {
     let s = node.stats();
     let n = |c: &AtomicU64| c.load(Relaxed) as f64;
     let (waiting, admitted) = node.mempool_counts();

@@ -820,7 +820,7 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn submit(&self, raw: Vec<u8>) -> std::result::Result<[u8; 32], String> {
-        self.gate().submit(raw)
+        self.gate().submit(raw, Instant::now())
     }
 
     fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
@@ -1911,7 +1911,9 @@ mod tests {
         let balance = call("eth_getBalance", rpc_params![from.clone(), "latest"]);
         let nines = U256::from_be_bytes([9; 32]);
         assert_eq!(balance.await.unwrap(), json!(format!("{nines:#x}")));
+        // Other tests refuse transactions too, so this one sees its own as a floor.
         let refused = METRICS.refused.load(Relaxed);
+        let refuse_nanos = METRICS.refuse_nanos.load(Relaxed);
         let sent = call("eth_sendRawTransaction", rpc_params![raw(3)]).await;
         assert!(sent.is_ok(), "{sent:?}");
         let again = call("eth_sendRawTransaction", rpc_params![raw(3)]).await;
@@ -1930,6 +1932,7 @@ mod tests {
         );
         assert_eq!(count("pending").await.unwrap(), json!("0x4"));
         assert!(METRICS.refused.load(Relaxed) >= refused + 3);
+        assert!(METRICS.refuse_nanos.load(Relaxed) > refuse_nanos);
         release.0.send(()).unwrap();
         holder.join().unwrap();
         let hash = alloy_primitives::keccak256(transfer(&key, 3)).0;
@@ -1951,7 +1954,12 @@ mod tests {
         };
         assert_eq!(node.submit(tx(0), 0, next), Err(Refused::Stale));
         assert_eq!(node.pending_nonce(&[2; 20], 0, next), None);
+        let (waiting, admitted) = node.mempool_counts();
         assert_eq!(node.submit(tx(0), 0, next + 1), Ok(()));
+        assert_eq!(node.mempool_counts(), (waiting + 1, admitted + 1));
+        let rows = metrics::validator_rows(&node);
+        let row = format!("seth_validator_admitted_total {}\n", admitted + 1);
+        assert!(rows.contains(&row), "{rows}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

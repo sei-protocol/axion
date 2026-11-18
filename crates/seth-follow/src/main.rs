@@ -1065,16 +1065,19 @@ async fn run() -> std::result::Result<(), String> {
     if network.alloc.is_some() {
         network.missing_account_balance = None;
     }
-    let release_names = match &release_names {
-        Some(file) => fs::read_to_string(file)
-            .map(|names| &*Box::leak(names.into_boxed_str()))
-            .map_err(|e| format!("{}: {e}", file.display()))?,
-        None => governance::RELEASE_NAMES,
+    network.governance = {
+        let names = release_names
+            .map(|file| fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display())))
+            .transpose()?;
+        governance::from_autobahn(
+            &autobahn,
+            names.as_deref().unwrap_or(governance::RELEASE_NAMES),
+            skip_upgrades,
+            test_upgrades,
+        )
+        .map_err(|e| format!("{config}: {e}"))?
+        .map(Arc::new)
     };
-    network.governance =
-        governance::from_autobahn(&autobahn, release_names, skip_upgrades, test_upgrades)
-            .map_err(|e| format!("{config}: {e}"))?
-            .map(Arc::new);
     let followed = fingerprint(&committee, first_road, &network);
     let genesis = Genesis {
         committee,

@@ -70,7 +70,7 @@ struct Params {
 /// `test_upgrades` adds the handlers of a `giga_test_upgrade` build.
 pub fn from_autobahn(
     autobahn: &[u8],
-    release_names: &'static str,
+    release_names: &str,
     skip_heights: Vec<u64>,
     test_upgrades: bool,
 ) -> Result<Option<Governance>, String> {
@@ -127,17 +127,17 @@ pub fn from_autobahn(
     )))
 }
 
-fn upgrades(release_names: &'static str, skip_heights: Vec<u64>, test_upgrades: bool) -> Upgrades {
-    let mut handlers: std::collections::BTreeMap<&'static str, Option<upgrade::Handler>> =
+fn upgrades(release_names: &str, skip_heights: Vec<u64>, test_upgrades: bool) -> Upgrades {
+    let mut handlers: std::collections::BTreeMap<Box<str>, Option<upgrade::Handler>> =
         release_names
             .split(['\n', ','])
             .map(|name| name.strip_suffix('\r').unwrap_or(name))
             .filter(|name| !name.is_empty())
-            .map(|name| (name, None))
+            .map(|name| (name.into(), None))
             .collect();
     if test_upgrades {
-        handlers.insert(TEST_UPGRADE, Some(apply_test_upgrade));
-        handlers.insert(TEST_MINOR_UPGRADE, None);
+        handlers.insert(TEST_UPGRADE.into(), Some(apply_test_upgrade));
+        handlers.insert(TEST_MINOR_UPGRADE.into(), None);
     }
     Upgrades {
         handlers,
@@ -376,15 +376,18 @@ mod tests {
 
     #[test]
     fn takes_release_names_from_a_file() {
-        let g = from_autobahn(
-            autobahn(GOVERNANCE, [A, B]).as_bytes(),
-            "v6.7\r\nv6.8,v9.9\n",
-            vec![],
-            true,
-        )
-        .unwrap()
-        .unwrap();
-        let names: Vec<_> = g.upgrades.handlers.keys().copied().collect();
+        let g = {
+            let release_names = String::from("v6.7\r\nv6.8,v9.9\n");
+            from_autobahn(
+                autobahn(GOVERNANCE, [A, B]).as_bytes(),
+                &release_names,
+                vec![],
+                true,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let names: Vec<_> = g.upgrades.handlers.keys().map(Box::as_ref).collect();
         assert_eq!(
             names,
             ["v6.7", "v6.8", "v9.9", TEST_MINOR_UPGRADE, TEST_UPGRADE]

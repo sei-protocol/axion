@@ -1591,7 +1591,7 @@ mod tests {
             sequential.extend(sealed).unwrap();
         }
         let stages = || {
-            let n = |c: &AtomicU64| c.load(Relaxed);
+            let n = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed);
             [
                 &METRICS.plan_nanos,
                 &METRICS.seal_nanos,

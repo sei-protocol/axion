@@ -322,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn finalising_roads_behind_peer_app_qcs_forms_none() {
+    fn finalising_past_roads_peer_app_qcs_settled() {
         let seeds: Vec<[u8; 32]> = (1..=4u8).map(|i| [i; 32]).collect();
         let mut votes = AppVotes::new(epoch(&seeds), 5, 6);
         for road in 5..8 {

@@ -1,10 +1,8 @@
 //! Prometheus metrics in the text format, served on `--metrics ADDR` at
 //! `/metrics`, beside `/healthz` and `/readyz` probes.
 
-use std::num::NonZero;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use seth_validator::node::Node;
@@ -273,11 +271,11 @@ impl Metrics {
 
     /// The CPUs the process may use against the threads that compete for them.
     fn thread_rows(&self) -> String {
-        let cpus = thread::available_parallelism().map_or(0, NonZero::get);
+        let cpus = crate::cpus::budget();
         let tokio = Handle::try_current().map_or(0, |h| h.metrics().num_workers());
         let mut out = format!(
-            "# HELP seth_follow_cpus CPUs the process may use, the fewer of its \
-             affinity and its cgroup's CPU quota.\n\
+            "# HELP seth_follow_cpus CPUs the process sizes its pools from: \
+             SETH_CPUS, else the fewer of its affinity and its cgroup's CPU quota.\n\
              # TYPE seth_follow_cpus gauge\nseth_follow_cpus {cpus}\n\
              # HELP seth_follow_threads Threads in each pool.\n\
              # TYPE seth_follow_threads gauge\n"
@@ -585,7 +583,7 @@ mod tests {
     #[test]
     fn exports_threads_against_cpus() {
         let rows = METRICS.thread_rows();
-        let cpus = thread::available_parallelism().unwrap();
+        let cpus = crate::cpus::budget();
         let exec = rayon::current_num_threads();
         for row in [
             format!("seth_follow_cpus {cpus}\n"),

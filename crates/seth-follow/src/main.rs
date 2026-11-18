@@ -51,6 +51,7 @@ use tracing_subscriber::prelude::*;
 
 mod admission;
 mod changelog;
+mod cpus;
 mod epochs;
 mod genesis;
 mod history;
@@ -732,7 +733,7 @@ fn sealer() -> std::result::Result<ThreadPool, String> {
             .parse::<NonZero<usize>>()
             .map_err(|e| format!("SETH_SEAL_THREADS: {e}"))?
             .get(),
-        Err(_) => cores().min(SEAL_THREADS),
+        Err(_) => cpus::budget().min(SEAL_THREADS),
     };
     METRICS.seal_threads.store(threads as u64, Relaxed);
     ThreadPoolBuilder::new()
@@ -934,10 +935,6 @@ fn fail_read<T>(e: impl std::fmt::Display) -> Option<T> {
 /// to 16 threads, the CPUs a validator's pod requests.
 const EXEC_THREADS: usize = 16;
 
-fn cores() -> usize {
-    thread::available_parallelism().map_or(1, NonZero::get)
-}
-
 /// Logs to stdout at the levels `RUST_LOG` names, by default Seth's own at
 /// info and other crates' at warn.
 fn init_logs() -> std::result::Result<(), String> {
@@ -956,20 +953,30 @@ fn init_logs() -> std::result::Result<(), String> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     if let Err(e) = init_logs() {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    if env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        runtime.worker_threads(cpus::budget());
+    }
+    let runtime = match runtime.enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("starting the runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut exec = rayon::ThreadPoolBuilder::new()
         .thread_name(|i| format!("exec-{i}"))
         .start_handler(|_| priority::bulk());
     if env::var_os("RAYON_NUM_THREADS").is_none() {
-        exec = exec.num_threads(cores().min(EXEC_THREADS));
+        exec = exec.num_threads(cpus::budget().min(EXEC_THREADS));
     }
     let _ = exec.build_global();
-    match run().await {
+    match runtime.block_on(run()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
@@ -1667,7 +1674,10 @@ mod tests {
     fn sizes_the_sealer_apart_from_execution() {
         let execution = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         let sealer = execution.install(sealer).unwrap();
-        assert_eq!(sealer.current_num_threads(), cores().min(SEAL_THREADS));
+        assert_eq!(
+            sealer.current_num_threads(),
+            cpus::budget().min(SEAL_THREADS)
+        );
     }
 
     #[test]

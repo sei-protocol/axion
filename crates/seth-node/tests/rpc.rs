@@ -710,6 +710,7 @@ async fn refuses_raw_transactions_over_the_limit() {
     let over = send(max + 1).await;
     let refusal = format!("oversized data: transaction size {}, limit {max}", max + 1);
     assert_eq!(over["error"]["message"], json!(refusal), "{over}");
+    std::fs::remove_dir_all(&data).expect("cleanup");
 }
 
 /// Posts `body` and returns the decoded answer.

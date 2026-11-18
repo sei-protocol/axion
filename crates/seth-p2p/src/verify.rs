@@ -6,11 +6,11 @@ use std::cell::Cell;
 use std::fmt;
 
 use crate::autobahn::{
-    hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitQc, CommitVote, FullCommitQc,
-    FullProposal, FullTimeoutVote, Hash, LaneQc, LaneRange, LaneVote, MsgKind, Payload, PrepareQc,
-    PrepareVote, Proposal, PublicKey, RoadBlockHeader, Signature, SignedAppVote, SignedBlockHeader,
-    SignedCommitVote, SignedLaneVote, SignedPrepareVote, SignedTimeoutVote, StateSyncProof,
-    TimeoutQc, Timestamp,
+    hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitQc, CommitVote, Consensus,
+    FullCommitQc, FullProposal, FullTimeoutVote, Hash, LaneQc, LaneRange, LaneVote, MsgKind,
+    Payload, PrepareQc, PrepareVote, Proposal, PublicKey, RoadBlockHeader, Signature,
+    SignedAppVote, SignedBlockHeader, SignedCommitVote, SignedLaneVote, SignedPrepareVote,
+    SignedTimeoutVote, StateSyncProof, TimeoutQc, Timestamp,
 };
 use crate::ed25519;
 
@@ -714,6 +714,57 @@ impl ViewSpec<'_> {
 
 /// Verifies the leader's proposal for `vs.view` and returns the proposal to
 /// prepare-vote for.
+/// Checks the signatures `m` carries, but nothing they sign, so that
+/// verifying `m` again as consensus does finds them already checked.
+pub fn check_signatures(m: &Consensus) {
+    let _ = match m {
+        Consensus::Proposal(p) => check_proposal(p),
+        Consensus::PrepareVote(v) => (|| {
+            let m = req(v.msg.as_ref(), "msg")?;
+            let vote = PrepareVote {
+                header: Some(road_header(req(m.header.as_ref(), "header")?)?),
+                view_number: m.view_number,
+            };
+            check(&v.sig, &msg_hash(MsgKind::PrepareVote, &vote))
+        })(),
+        Consensus::CommitVote(v) => (|| {
+            let m = req(v.msg.as_ref(), "msg")?;
+            let vote = CommitVote {
+                header: Some(road_header(req(m.header.as_ref(), "header")?)?),
+                view_number: m.view_number,
+            };
+            check(&v.sig, &msg_hash(MsgKind::CommitVote, &vote))
+        })(),
+        Consensus::TimeoutVote(_) | Consensus::TimeoutQc(_) => Ok(()),
+    };
+}
+
+fn check_proposal(p: &FullProposal) -> Result<()> {
+    let signed = req(p.proposal.as_ref(), "proposal")?;
+    let msg = req(signed.msg.as_ref(), "msg")?;
+    let proposal = Proposal {
+        header: Some(road_header(req(msg.header.as_ref(), "header")?)?),
+        view_number: msg.view_number,
+    };
+    check(&signed.sig, &msg_hash(MsgKind::Proposal, &proposal))?;
+    for q in &p.lane_qcs {
+        let signed = match &q.vote_v2 {
+            Some(v) => lane_vote_hash(v),
+            None => msg_hash(MsgKind::LaneVote, req(q.vote.as_ref(), "vote")?),
+        };
+        for s in &q.sigs {
+            ed25519::verify(&key(&s.key)?, Some(TAG), &signed, &bytes(&s.sig, "sig")?);
+        }
+    }
+    Ok(())
+}
+
+fn check(sig: &Option<Signature>, hash: &Hash) -> Result<()> {
+    let sig = req(sig.as_ref(), "sig")?;
+    ed25519::verify(&key(&sig.key)?, Some(TAG), hash, &bytes(&sig.sig, "sig")?);
+    Ok(())
+}
+
 pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal> {
     let (ep, c) = (vs.epoch, &vs.epoch.committee);
     let signed = req(p.proposal.as_ref(), "proposal")?;

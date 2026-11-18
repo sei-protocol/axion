@@ -4,12 +4,58 @@
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::{clamp_integer, Scalar};
 use curve25519_dalek::traits::IsIdentity;
-use sha2::{Digest, Sha512};
+use sha2::{Digest, Sha256, Sha512};
+use std::collections::{HashSet, VecDeque};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 const DOM2: &[u8] = b"SigEd25519 no Ed25519 collisions";
 
-/// Verifies `sig` over `msg` with ZIP-215 rules, under the context `tag` if given.
+/// How many valid signatures `verify` remembers.
+const REMEMBERED: usize = 4096;
+
+/// Digests of the newest valid signatures, oldest first, so that a message
+/// checked before it reaches consensus is not checked again under its lock.
+static VERIFIED: LazyLock<Mutex<Remembered>> = LazyLock::new(Mutex::default);
+
+#[derive(Default)]
+struct Remembered {
+    set: HashSet<[u8; 32]>,
+    order: VecDeque<[u8; 32]>,
+}
+
+/// Verifies `sig` over `msg` with ZIP-215 rules, under the context `tag` if
+/// given, remembering the newest valid signatures.
 pub fn verify(key: &[u8; 32], tag: Option<&[u8]>, msg: &[u8], sig: &[u8; 64]) -> bool {
+    let mut digest = Sha256::new().chain_update(key).chain_update(sig);
+    match tag {
+        Some(tag) => {
+            digest.update([1]);
+            digest.update((tag.len() as u64).to_be_bytes());
+            digest.update(tag);
+        }
+        None => digest.update([0]),
+    }
+    let digest: [u8; 32] = digest.chain_update(msg).finalize().into();
+    let remembered = || VERIFIED.lock().unwrap_or_else(PoisonError::into_inner);
+    if remembered().set.contains(&digest) {
+        return true;
+    }
+    if !check(key, tag, msg, sig) {
+        return false;
+    }
+    let mut r = remembered();
+    if r.set.insert(digest) {
+        if r.order.len() == REMEMBERED {
+            if let Some(old) = r.order.pop_front() {
+                r.set.remove(&old);
+            }
+        }
+        r.order.push_back(digest);
+    }
+    true
+}
+
+fn check(key: &[u8; 32], tag: Option<&[u8]>, msg: &[u8], sig: &[u8; 64]) -> bool {
     let (r_bytes, s_bytes) = sig.split_at(32);
     let Some(s) = Option::<Scalar>::from(Scalar::from_canonical_bytes(s_bytes.try_into().unwrap()))
     else {
@@ -102,5 +148,29 @@ mod tests {
         let mut bad = dalek;
         bad[63] ^= 0x10;
         assert!(!verify(&public(&seed), None, b"msg", &bad));
+    }
+
+    #[test]
+    fn remembered_signatures_still_hold_only_in_their_context() {
+        let seed = [3; 32];
+        let key = public(&seed);
+        let sig = sign(&seed, Some(b"foo"), b"msg");
+        assert!(verify(&key, Some(b"foo"), b"msg", &sig));
+        assert!(verify(&key, Some(b"foo"), b"msg", &sig));
+        let untagged = [&[1][..], &3u64.to_be_bytes(), b"foo", b"msg"].concat();
+        assert!(!verify(&key, None, &untagged, &sig));
+        assert!(!verify(&key, Some(b"foo"), b"other", &sig));
+    }
+
+    #[test]
+    fn at_most_a_bounded_number_of_signatures_are_remembered() {
+        let seed = [4; 32];
+        let key = public(&seed);
+        for i in 0..=REMEMBERED as u32 {
+            let msg = i.to_be_bytes();
+            assert!(verify(&key, None, &msg, &sign(&seed, None, &msg)));
+        }
+        let r = VERIFIED.lock().unwrap();
+        assert!(r.set.len() <= REMEMBERED && r.order.len() == r.set.len());
     }
 }

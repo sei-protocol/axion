@@ -1693,6 +1693,9 @@ impl Validator for Node {
     }
 
     async fn push(&self, from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
+        if let Some(m) = &msg.t {
+            seth_p2p::verify::check_signatures(m);
+        }
         self.deliver(&mut self.lock(), from, msg)
     }
 }

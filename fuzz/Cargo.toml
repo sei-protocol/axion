@@ -12,6 +12,7 @@ libfuzzer-sys = "=0.4.10"
 prost = "=0.13.5"
 seth-evm-tx = { path = "../crates/seth-evm-tx" }
 seth-p2p = { path = "../crates/seth-p2p" }
+seth-validator = { path = "../crates/seth-validator" }
 tokio = { version = "=1.53.3", features = ["io-util", "rt"] }
 
 [[bin]]

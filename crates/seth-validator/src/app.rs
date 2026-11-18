@@ -161,7 +161,7 @@ impl AppVotes {
         self.finalised = self.finalised.max(finalised);
         let roads: Vec<u64> = self
             .roads
-            .range(from..self.finalised)
+            .range(from..self.finalised.max(from))
             .map(|(r, _)| *r)
             .collect();
         roads.into_iter().filter_map(|r| self.app_qc(r)).collect()
@@ -319,6 +319,23 @@ mod tests {
         assert_eq!(votes.push(&vote(&seeds[1], 2, 95, hash)).unwrap(), None);
         assert!(votes.push(&vote(&seeds[2], 2, 95, hash)).unwrap().is_some());
         assert_eq!(votes.next(), 5);
+    }
+
+    #[test]
+    fn finalising_past_roads_peer_app_qcs_settled() {
+        let seeds: Vec<[u8; 32]> = (1..=4u8).map(|i| [i; 32]).collect();
+        let mut votes = AppVotes::new(epoch(&seeds), 5, 6);
+        for road in 5..8 {
+            votes.settle(road);
+        }
+        assert_eq!(votes.next(), 8);
+        assert!(votes.finalise(7).is_empty());
+        for s in &seeds[..3] {
+            assert_eq!(votes.push(&vote(s, 2, 8, [7; 32])).unwrap(), None);
+        }
+        let qcs = votes.finalise(9);
+        assert_eq!(qcs.len(), 1);
+        assert_eq!(qcs[0].vote.as_ref().unwrap().road_index, Some(8));
     }
 
     #[test]

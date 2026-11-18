@@ -28,6 +28,10 @@ pub struct Metrics {
     /// Time pushing roads waited for room in the recorder's queue.
     pub record_wait_nanos: AtomicU64,
     pub commit_nanos: AtomicU64,
+    /// Time executing, sealing and applying roads, each stage on its own.
+    pub plan_nanos: AtomicU64,
+    pub seal_nanos: AtomicU64,
+    pub apply_nanos: AtomicU64,
     pub peer_switches: AtomicU64,
     /// The threads in the pool that seals roads.
     pub seal_threads: AtomicU64,
@@ -54,6 +58,9 @@ pub static METRICS: Metrics = Metrics {
     record_sync_nanos: AtomicU64::new(0),
     record_wait_nanos: AtomicU64::new(0),
     commit_nanos: AtomicU64::new(0),
+    plan_nanos: AtomicU64::new(0),
+    seal_nanos: AtomicU64::new(0),
+    apply_nanos: AtomicU64::new(0),
     peer_switches: AtomicU64::new(0),
     seal_threads: AtomicU64::new(0),
     refused: AtomicU64::new(0),
@@ -75,7 +82,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 16] = [
+        let rows: [(&str, &str, &str, f64); 19] = [
             (
                 "next_road",
                 "gauge",
@@ -153,6 +160,24 @@ impl Metrics {
                 "counter",
                 "Time spent applying executed roads to the state and hashing it.",
                 seconds(&self.commit_nanos),
+            ),
+            (
+                "plan_seconds_total",
+                "counter",
+                "Time executing roads' transactions, before sealing.",
+                seconds(&self.plan_nanos),
+            ),
+            (
+                "seal_seconds_total",
+                "counter",
+                "Time hashing executed roads, which overlaps the next road's execution.",
+                seconds(&self.seal_nanos),
+            ),
+            (
+                "apply_seconds_total",
+                "counter",
+                "Time applying sealed roads to the state.",
+                seconds(&self.apply_nanos),
             ),
             (
                 "peer_switches_total",

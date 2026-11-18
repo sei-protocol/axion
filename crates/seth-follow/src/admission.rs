@@ -15,7 +15,7 @@ use seth_executor::{
     ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
 };
 use seth_giga::autobahn::Alloc;
-use seth_state_layout::flat::AccountRow;
+use seth_state_layout::flat::{self, AccountRow};
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX};
 use seth_validator::mempool::{Refused, Tx};
 use seth_validator::node::Node;
@@ -136,7 +136,7 @@ impl View {
             return Ok(*row);
         }
         Ok(self
-            .base_row(&ACCOUNT, address)?
+            .base_row(&flat::account_row_key(address))?
             .as_deref()
             .and_then(AccountRow::parse))
     }
@@ -148,20 +148,15 @@ impl View {
             return Ok(*code);
         }
         Ok(self
-            .base_row(&CODE, address)?
+            .base_row(&flat::code_row_key(address))?
             .is_some_and(|row| has_code(&row)))
     }
 
-    fn base_row(
-        &self,
-        prefix: &[u8; 5],
-        address: &[u8; 20],
-    ) -> Result<Option<Vec<u8>>, StateReadError> {
+    fn base_row(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateReadError> {
         let Some(base) = &self.base else {
             return Ok(None);
         };
-        let key = [&prefix[..], address].concat();
-        Ok(base.get(&key)?.map(|(_, value)| value))
+        Ok(base.get(key)?.map(|(_, value)| value))
     }
 
     fn nonce(&self, address: &[u8; 20]) -> Result<u64, StateReadError> {

@@ -1,0 +1,38 @@
+[package]
+name = "seth-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.10"
+prost = "=0.13.5"
+seth-evm-tx = { path = "../crates/seth-evm-tx" }
+seth-p2p = { path = "../crates/seth-p2p" }
+tokio = { version = "=1.52.1", features = ["io-util", "rt"] }
+
+[[bin]]
+name = "evm_tx_decode"
+path = "fuzz_targets/evm_tx_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "consensus_verify"
+path = "fuzz_targets/consensus_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mux_frames"
+path = "fuzz_targets/mux_frames.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

@@ -9,14 +9,16 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alloy_primitives::{b256, keccak256, Address, Bytes, TxKind, B256, U256};
 use jsonrpsee::core::client::{ClientT, Error as ClientError};
 use jsonrpsee::core::params::ArrayParams;
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
-use jsonrpsee::server::{RandomStringIdProvider, RpcModule, Server, ServerConfig, ServerHandle};
+use jsonrpsee::server::{
+    BatchRequestConfig, RandomStringIdProvider, RpcModule, Server, ServerConfig, ServerHandle,
+};
 use jsonrpsee::types::{ErrorObjectOwned, Params};
 use jsonrpsee::ws_client::{WsClient, WsClientBuilder};
 use revm::context::result::ExecutionResult;
@@ -63,6 +65,8 @@ pub const MAX_PERCENTILES: usize = 100;
 pub const MAX_CONNECTIONS: u32 = 2_000;
 /// The largest request body the server reads, geth's and sei-chain's default.
 pub const MAX_REQUEST_BODY: u32 = 5 * 1024 * 1024;
+/// The most calls one batch request carries, geth's default.
+pub const MAX_BATCH: u32 = 1_000;
 
 /// How long a forwarded transaction may wait for the server it goes to.
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -103,10 +107,10 @@ pub trait Admission: Send + Sync {
     fn refusal(&self) -> Option<&'static str>;
     /// As [`Chain::owner`].
     fn owner(&self, sender: &[u8; 20]) -> Option<String>;
-    /// As [`Chain::submit`].
-    fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String>;
+    /// As [`Chain::submit`], for a transaction the RPC took at `started`.
+    fn submit(&self, raw: Vec<u8>, started: Instant) -> Result<[u8; 32], String>;
     /// As [`Admission::submit`], for a transaction already decoded.
-    fn submit_signed(&self, tx: Signed) -> Result<[u8; 32], String>;
+    fn submit_signed(&self, tx: Signed, started: Instant) -> Result<[u8; 32], String>;
     /// The nonce of `sender` in the head state.
     fn nonce(&self, sender: &[u8; 20]) -> u64;
     /// As [`Chain::pending_nonce`].
@@ -341,6 +345,7 @@ pub async fn serve<C: Chain>(
         .set_id_provider(RandomStringIdProvider::new(16))
         .max_connections(MAX_CONNECTIONS)
         .max_request_body_size(MAX_REQUEST_BODY)
+        .set_batch_request_config(BatchRequestConfig::Limit(MAX_BATCH))
         .build();
     let server = Server::builder().set_config(config).build(addr).await?;
     let addr = server.local_addr()?;
@@ -546,7 +551,7 @@ fn balance(chain: &dyn Chain, address: Address) -> U256 {
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMethodError> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 18] = [
+    let methods: [(&'static str, Method); 17] = [
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
@@ -554,7 +559,6 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
             Ok(json!(node.chain().chain_id.to_string()))
         }),
         ("eth_chainId", |node, _| Ok(quantity(node.chain().chain_id))),
-        ("eth_syncing", |_, _| Ok(json!(false))),
         ("eth_blockNumber", |node, _| {
             Ok(quantity(node.head().number))
         }),
@@ -634,6 +638,14 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         }),
         ("eth_accounts", |_, _| Ok(json!([]))),
     ];
+    for (method, message) in [
+        ("eth_syncing", "eth_syncing is not supported on Sei EVM RPC"),
+        ("eth_blobBaseFee", "blobs not supported on this chain"),
+    ] {
+        module.register_method(method, move |params, _, _| {
+            unsupported_without_args(&params, message)
+        })?;
+    }
     for (name, method) in methods {
         module.register_async_method(name, move |params: Params, rpc, _| {
             let args = args(&params);
@@ -748,6 +760,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
                     return Err(failed(refusal));
                 }
                 // A transaction without a sender is the chain's to refuse.
+                let started = Instant::now();
                 let raw = match Signed::decode(raw) {
                     Ok(tx) => {
                         let args = vec![data(tx.raw())];
@@ -756,14 +769,14 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
                             return answer;
                         }
                         if let Some(admission) = &rpc.admission {
-                            let submitted = admission.submit_signed(tx);
+                            let submitted = admission.submit_signed(tx, started);
                             return submitted.map(|hash| data(&hash)).map_err(failed);
                         }
                         tx.into_parts().0
                     }
                     Err((raw, _)) => {
                         if let Some(admission) = &rpc.admission {
-                            let submitted = admission.submit(raw);
+                            let submitted = admission.submit(raw, started);
                             return submitted.map(|hash| data(&hash)).map_err(failed);
                         }
                         raw
@@ -875,6 +888,20 @@ fn arg(args: &[Value], index: usize) -> Result<&Value, ErrorObjectOwned> {
 
 fn invalid(message: impl Into<String>) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(-32602, message, None::<()>)
+}
+
+/// Rejects a parameterless method with the same argument and endpoint errors as seid.
+fn unsupported_without_args(params: &Params, message: &str) -> RpcResult {
+    let raw = params.as_str().unwrap_or("null");
+    if raw != "null" {
+        let rest = raw
+            .strip_prefix('[')
+            .ok_or_else(|| invalid("non-array args"))?;
+        if !rest.trim_start().starts_with(']') {
+            return Err(invalid("too many arguments, want at most 0"));
+        }
+    }
+    Err(failed(message))
 }
 
 fn failed(message: impl Into<String>) -> ErrorObjectOwned {

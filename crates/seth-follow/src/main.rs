@@ -1164,12 +1164,15 @@ async fn run() -> std::result::Result<(), String> {
         None => seed(data.as_deref()),
     };
     let seed = seed.map_err(|e| format!("node key: {e}"))?;
+    let mut member = None;
     if let (Some(opts), Some(dir)) = (&validator, &data) {
         let epochs = Arc::new(chain.epochs.clone());
         let dir = dir.join("validator");
-        let node = validator::start(opts, &dir, seed, epochs, chain.next, &peers).await?;
+        let (node, running) =
+            validator::start(opts, &dir, seed, epochs, chain.next, &peers).await?;
         let _ = METRICS.validator.set(node.clone());
         chain.validator = Some(node);
+        member = Some(running);
     }
     METRICS.next_road.store(chain.next, Relaxed);
     METRICS.checked_road.store(chain.checked, Relaxed);
@@ -1211,22 +1214,43 @@ async fn run() -> std::result::Result<(), String> {
     };
     // Stopping between roads, once a running save is done, closes the
     // databases cleanly, so the next start need not check them.
-    tokio::select! {
+    let member_stopped = async {
+        match member {
+            Some(running) => running.await.unwrap_or_else(|e| format!("validator: {e}")),
+            None => std::future::pending().await,
+        }
+    };
+    let stopped = tokio::select! {
         halted = following => {
             if let Err(saving) = rpc.chain_mut().finish_save(true) {
                 eprintln!("saving: {saving:?}");
             }
             return halted;
         }
-        _ = terminate.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
-    }
+        why = member_stopped => Err(why),
+        _ = terminate.recv() => Ok(()),
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    };
     println!("stopping at road {}", rpc.chain().next);
     let saved = rpc.chain_mut().finish_save(true);
     let recorder = rpc.chain().recorder.clone();
     let recorded = recorder.map_or(Ok(()), |r| r.flush());
-    saved.map_err(|h| format!("{h:?}"))?;
-    recorded.map_err(|e| format!("recording roads: {e}"))
+    let done = saved
+        .map_err(|h| format!("{h:?}"))
+        .and(recorded.map_err(|e| format!("recording roads: {e}")));
+    stop_outcome(stopped, done)
+}
+
+/// Why the follower stopped, given why it began to and how its stop went,
+/// keeping both reasons when both failed.
+fn stop_outcome(
+    stopped: std::result::Result<(), String>,
+    done: std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    match (stopped, done) {
+        (Err(why), Err(e)) => Err(format!("{why}; then {e}")),
+        (stopped, done) => done.and(stopped),
+    }
 }
 
 /// Refuses to execute from an empty state at road `next` when `alloc` funds
@@ -2017,6 +2041,27 @@ mod tests {
             state: h,
             bud: h,
             receipts: h,
+        }
+    }
+
+    #[test]
+    fn a_stop_reports_why_it_began_and_how_it_went() {
+        let (ok, err) = (Ok(()), |e: &str| Err(e.to_string()));
+        for (stopped, done, want) in [
+            (ok.clone(), ok.clone(), ok.clone()),
+            (
+                err("validator stopped"),
+                ok.clone(),
+                err("validator stopped"),
+            ),
+            (ok.clone(), err("saving"), err("saving")),
+            (
+                err("validator stopped"),
+                err("saving"),
+                err("validator stopped; then saving"),
+            ),
+        ] {
+            assert_eq!(stop_outcome(stopped, done), want);
         }
     }
 

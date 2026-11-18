@@ -739,8 +739,14 @@ mod tests {
         s.send(b"unread").await.unwrap();
         s.close();
         c.close();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(client.lock().draining.contains_key(&c.id));
+        let drained = async {
+            while !client.lock().draining.contains_key(&c.id) {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), drained)
+            .await
+            .expect("stream drains");
         let open = Header {
             id: c.id ^ 1,
             kind: Some(7),

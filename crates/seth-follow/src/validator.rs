@@ -19,6 +19,7 @@ use seth_validator::mempool::Limits;
 use seth_validator::node::{self, Config, Node};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 
 use crate::genesis::GasLimits;
 use crate::{invalid, Peer, DIAL_TIMEOUT, RECONNECT};
@@ -56,7 +57,8 @@ pub struct Options {
 
 /// Opens the member in `dir`, deciding from road `start` on unless it has
 /// committed past it, and starts it, its listener and a connection to every
-/// other member in `peers`.
+/// other member in `peers`. The task it returns ends with why the member
+/// stopped.
 pub async fn start(
     opts: &Options,
     dir: &Path,
@@ -64,7 +66,7 @@ pub async fn start(
     epochs: Arc<dyn Epochs + Send + Sync>,
     start: u64,
     peers: &[Peer],
-) -> std::result::Result<Arc<Node>, String> {
+) -> std::result::Result<(Arc<Node>, JoinHandle<String>), String> {
     let key =
         seth_validator::key::load(&opts.key).map_err(|e| format!("{}: {e}", opts.key.display()))?;
     let epoch = epochs
@@ -106,12 +108,12 @@ pub async fn start(
         handshaking: Arc::default(),
     };
     let me = Arc::new(me);
-    tokio::spawn({
+    let running = tokio::spawn({
         let node = node.clone();
         async move {
-            if let Err(e) = node.run().await {
-                eprintln!("validator stopped: {e}");
-                std::process::exit(1);
+            match node.run().await {
+                Ok(()) => "validator stopped".to_string(),
+                Err(e) => format!("validator stopped: {e}"),
             }
         }
     });
@@ -120,7 +122,7 @@ pub async fn start(
     for peer in peers.iter().filter(|p| p.node_key != own) {
         tokio::spawn(me.clone().dial(peer.clone()));
     }
-    Ok(node)
+    Ok((node, running))
 }
 
 /// The address in sei-tendermint's `mconn://<node id>@host:port` form, which

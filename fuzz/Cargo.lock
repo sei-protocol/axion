@@ -2322,6 +2322,7 @@ dependencies = [
  "prost",
  "seth-evm-tx",
  "seth-p2p",
+ "seth-state-layout",
  "seth-validator",
  "tokio",
 ]
@@ -2340,6 +2341,14 @@ dependencies = [
  "sha2",
  "tokio",
  "x25519-dalek",
+]
+
+[[package]]
+name = "seth-state-layout"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

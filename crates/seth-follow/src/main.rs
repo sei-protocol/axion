@@ -1135,7 +1135,7 @@ async fn run() -> std::result::Result<(), String> {
         }
         let store: Arc<dyn Store> = Arc::from(store);
         let recorder = Arc::new(Recorder::spawn(store.clone()));
-        let _ = METRICS.recorder.set(recorder.clone());
+        let _ = METRICS.recorder.set(Arc::downgrade(&recorder));
         chain.recorder = Some(recorder);
         chain.store = Some(store);
     }

@@ -1,7 +1,7 @@
 //! Prometheus metrics in the text format, served on `--metrics ADDR`.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use seth_validator::node::Node;
@@ -29,7 +29,7 @@ pub struct Metrics {
     /// The committee member, when the follower runs as one.
     pub validator: OnceLock<Arc<Node>>,
     /// The history recorder, when the follower keeps one.
-    pub recorder: OnceLock<Arc<Recorder>>,
+    pub recorder: OnceLock<Weak<Recorder>>,
 }
 
 pub static METRICS: Metrics = Metrics {
@@ -150,8 +150,8 @@ impl Metrics {
                 "# HELP seth_follow_{name} {help}\n# TYPE seth_follow_{name} {kind}\nseth_follow_{name} {value}\n"
             );
         }
-        if let Some(recorder) = self.recorder.get() {
-            out += &recorder_rows(recorder);
+        if let Some(recorder) = self.recorder.get().and_then(Weak::upgrade) {
+            out += &recorder_rows(&recorder);
         }
         if let Some(node) = self.validator.get() {
             out += &validator_rows(node);
@@ -160,7 +160,6 @@ impl Metrics {
     }
 }
 
-/// The committee member's own work, as `seth_validator_*` series.
 fn recorder_rows(recorder: &Recorder) -> String {
     let (waiting, failed) = recorder.status();
     format!(
@@ -174,6 +173,7 @@ fn recorder_rows(recorder: &Recorder) -> String {
     )
 }
 
+/// The committee member's own work, as `seth_validator_*` series.
 fn validator_rows(node: &Node) -> String {
     let s = node.stats();
     let n = |c: &AtomicU64| c.load(Relaxed) as f64;

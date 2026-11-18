@@ -176,8 +176,10 @@ impl Shared {
             if written.is_ok() && unsynced >= SYNC_EVERY {
                 let started = Instant::now();
                 written = history.sync();
-                Metrics::add_nanos(&METRICS.record_sync_nanos, started.elapsed());
-                METRICS.record_syncs.fetch_add(1, Relaxed);
+                if written.is_ok() {
+                    Metrics::add_nanos(&METRICS.record_sync_nanos, started.elapsed());
+                    METRICS.record_syncs.fetch_add(1, Relaxed);
+                }
                 unsynced = 0;
             }
             queue = self.lock();

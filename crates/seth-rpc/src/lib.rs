@@ -39,17 +39,25 @@ pub const GAS_PRICE: u64 = 1_000_000_000;
 /// The most gas an `eth_call` or `eth_estimateGas` runs with, as in sei-chain.
 pub const CALL_GAS_CAP: u64 = 10_000_000;
 /// The most `eth_call` and `eth_estimateGas` requests that run at once:
-/// `SETH_MAX_SIMULATIONS` when set, otherwise one per core.
+/// `SETH_MAX_SIMULATIONS` when set, otherwise one per CPU in `SETH_CPUS`, or
+/// per core.
 pub fn max_simulations() -> usize {
-    simulations(std::env::var("SETH_MAX_SIMULATIONS").ok().as_deref())
+    let var = |name| std::env::var(name).ok();
+    simulations(
+        var("SETH_MAX_SIMULATIONS").as_deref(),
+        var("SETH_CPUS").as_deref(),
+    )
 }
 
 /// The simulation limit `set` names, if it is a positive integer, otherwise
-/// one per core, at most what a semaphore can hold.
-fn simulations(set: Option<&str>) -> usize {
-    let set = set.and_then(|n| n.parse().ok()).filter(|&n| n > 0);
+/// one per CPU `cpus` names, or per core, at most what a semaphore can hold.
+fn simulations(set: Option<&str>, cpus: Option<&str>) -> usize {
+    let positive = |n: Option<&str>| n.and_then(|n| n.parse().ok()).filter(|&n| n > 0);
     let cores = || std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-    set.unwrap_or_else(cores).min(Semaphore::MAX_PERMITS)
+    positive(set)
+        .or_else(|| positive(cpus))
+        .unwrap_or_else(cores)
+        .min(Semaphore::MAX_PERMITS)
 }
 /// How many times a simulation runs off the chain lock before it holds it.
 const UNLOCKED_RUNS: usize = 1;
@@ -1780,14 +1788,17 @@ mod tests {
     }
 
     #[test]
-    fn the_simulation_limit_falls_back_to_one_per_core() {
-        let cores = simulations(None);
+    fn the_simulation_limit_falls_back_to_one_per_cpu() {
+        let cores = simulations(None, None);
         assert!(cores > 0);
-        assert_eq!(simulations(Some("8")), 8);
+        assert_eq!(simulations(Some("8"), Some("3")), 8);
+        assert_eq!(simulations(None, Some("3")), 3);
         for bad in ["0", "-1", "eight", "8 ", ""] {
-            assert_eq!(simulations(Some(bad)), cores, "{bad:?}");
+            assert_eq!(simulations(Some(bad), None), cores, "{bad:?}");
+            assert_eq!(simulations(Some(bad), Some("3")), 3, "{bad:?}");
+            assert_eq!(simulations(None, Some(bad)), cores, "{bad:?}");
         }
         let huge = usize::MAX.to_string();
-        assert_eq!(simulations(Some(&huge)), Semaphore::MAX_PERMITS);
+        assert_eq!(simulations(Some(&huge), None), Semaphore::MAX_PERMITS);
     }
 }

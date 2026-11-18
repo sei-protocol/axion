@@ -5,6 +5,7 @@
 //! epoch to the next as consensus finalises the last road of each.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::io::{Error, ErrorKind, Result};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -462,8 +463,27 @@ fn road_of(qc: &CommitQc) -> Option<u64> {
     qc.vote.as_ref()?.header.as_ref()?.index
 }
 
-/// Refuses to move from `from` to `to` if that changes the lanes, which a
-/// member cannot follow yet. A restart refuses it too.
+/// The validator cannot continue signing because the epoch changes its lanes.
+#[derive(Debug)]
+pub struct UnsupportedLaneChange {
+    /// The epoch the validator tried to enter.
+    pub epoch: u64,
+}
+
+impl fmt::Display for UnsupportedLaneChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the lanes change in epoch {}, which this member cannot follow yet; \
+             start the node without its validator key to keep following the chain",
+            self.epoch
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedLaneChange {}
+
+/// Checks that the validator can continue using its existing lanes.
 fn same_lanes(from: &Epoch, to: &Epoch) -> Result<()> {
     let lanes = |e: &Epoch| -> Vec<_> {
         e.committee
@@ -473,11 +493,7 @@ fn same_lanes(from: &Epoch, to: &Epoch) -> Result<()> {
             .collect()
     };
     if lanes(from) != lanes(to) {
-        return Err(other(format!(
-            "the lanes change in epoch {}, which this member cannot follow yet; \
-             start the node without its validator key to keep following the chain",
-            to.index
-        )));
+        return Err(Error::other(UnsupportedLaneChange { epoch: to.index }));
     }
     Ok(())
 }
@@ -2649,6 +2665,8 @@ mod tests {
             panic!("opened past a lane change");
         };
         assert!(e.to_string().contains("the lanes change in epoch 1"), "{e}");
+        assert_eq!(e.kind(), ErrorKind::Other);
+        assert_eq!(e.downcast::<UnsupportedLaneChange>().unwrap().epoch, 1);
     }
 
     #[test]

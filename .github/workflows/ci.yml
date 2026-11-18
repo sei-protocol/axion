@@ -52,6 +52,16 @@ jobs:
       - name: Run conformance
         run: scripts/conformance.sh
 
+  # Checks dependencies against RustSec advisories, licenses and sources.
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout seth
+        uses: actions/checkout@v4
+
+      - name: Run cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@c3bbe7e4e3f7baeee1a3dd9aec0a3b2aded580fb # v2.1.1
+
   # Runs each wire decoder fuzz target briefly.
   fuzz:
     runs-on: ubuntu-latest

@@ -387,7 +387,7 @@ async fn request(
     client.request(method, params).await
 }
 
-/// Runs `tx` on the head state as if in the next block, without keeping its
+/// Runs `tx` on the head state in the head block's context, without keeping its
 /// effects. `balances` replace the balances of the given accounts.
 ///
 /// A run takes the chain lock only for each state read, so it does not hold
@@ -402,7 +402,7 @@ fn call<C: Chain>(
     for _ in 0..UNLOCKED_RUNS {
         let (env, head) = {
             let chain = rpc.chain();
-            (next_env(&*chain), chain.head())
+            (head_env(&*chain), chain.head())
         };
         let live = Live {
             rpc,
@@ -416,7 +416,7 @@ fn call<C: Chain>(
     }
     let chain = rpc.chain();
     run(
-        &next_env(&*chain),
+        &head_env(&*chain),
         &AsExecuted(&*chain),
         &*natives,
         tx,
@@ -435,18 +435,23 @@ fn run(
     seth_engine::call(env, &state, natives, tx.clone()).map_err(|error| error.0)
 }
 
-fn next_env(chain: &dyn Chain) -> Env {
+/// The context the head block executed in, which a call against the head
+/// state runs in.
+fn head_env(chain: &dyn Chain) -> Env {
     let head = chain.head();
+    let parent_hash = chain
+        .block(head.number)
+        .map_or(B256::ZERO, |block| B256::from(block.parent_hash));
     Env {
         chain_id: chain.chain().chain_id,
         spec: chain.chain().spec,
-        number: head.number + 1,
-        timestamp: head.timestamp + 1,
+        number: head.number,
+        timestamp: head.timestamp,
         gas_limit: chain.gas_limit(),
         coinbase: Address::ZERO,
         base_fee: 0,
-        prevrandao: keccak256((head.timestamp + 1).to_be_bytes()),
-        parent_hash: B256::from(head.hash),
+        prevrandao: keccak256(head.timestamp.to_be_bytes()),
+        parent_hash,
     }
 }
 

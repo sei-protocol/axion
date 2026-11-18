@@ -198,7 +198,10 @@ impl Chain {
     /// [`Chain::seal`].
     fn plan(&self, road: Decoded) -> Planned {
         Planned::of(road, |road| {
-            plan(&*self.engine, &self.state, &self.network, &self.tip, road)
+            let started = Instant::now();
+            let plan = plan(&*self.engine, &self.state, &self.network, &self.tip, road);
+            Metrics::add_nanos(&METRICS.plan_nanos, started.elapsed());
+            plan
         })
     }
 
@@ -219,7 +222,7 @@ impl Chain {
             (Ok(plan), Some(next)) => {
                 let mut sealed = None;
                 let next = Planned::of(next, |next| {
-                    let (seal, next) = seal_and_plan(
+                    let ((seal, sealing), (next, planning)) = seal_and_plan(
                         &*self.engine,
                         &self.sealer,
                         &self.state,
@@ -228,6 +231,8 @@ impl Chain {
                         &plan,
                         next,
                     );
+                    Metrics::add_nanos(&METRICS.seal_nanos, sealing);
+                    Metrics::add_nanos(&METRICS.plan_nanos, planning);
                     sealed = Some(seal);
                     next
                 });
@@ -236,6 +241,7 @@ impl Chain {
             (Ok(plan), None) => {
                 let seal = seal(&self.state, &self.network, &self.tip, &plan);
                 Metrics::add_nanos(&METRICS.commit_nanos, sealing.elapsed());
+                Metrics::add_nanos(&METRICS.seal_nanos, sealing.elapsed());
                 (seal.map(|seal| (plan, seal)), None)
             }
             (Err(e), _) => (Err(e), None),
@@ -281,7 +287,9 @@ impl Chain {
         let executed = match plan.and_then(|(plan, seal)| {
             let started = Instant::now();
             accounts = Accounts::of(plan.pending());
+            let applying = Instant::now();
             let executed = apply(&mut self.state, plan, seal);
+            Metrics::add_nanos(&METRICS.apply_nanos, applying.elapsed());
             Metrics::add_nanos(&METRICS.commit_nanos, started.elapsed());
             executed
         }) {
@@ -736,12 +744,13 @@ impl Planned {
         } = *road.block();
         let txs = txs.clone();
         let started = Instant::now();
+        let plan = plan(road);
         Planned {
             index: height,
             timestamp,
             hash,
             txs,
-            plan: plan(road),
+            plan,
             started,
         }
     }
@@ -1584,6 +1593,16 @@ mod tests {
             assert!(ahead.is_none());
             sequential.extend(sealed).unwrap();
         }
+        let stages = || {
+            let n = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed);
+            [
+                &METRICS.plan_nanos,
+                &METRICS.seal_nanos,
+                &METRICS.apply_nanos,
+            ]
+            .map(n)
+        };
+        let before = stages();
         let mut pipelined = chain();
         let mut planned = pipelined.plan(road(&pipelined, 9));
         for height in 10..12 {
@@ -1593,6 +1612,11 @@ mod tests {
         }
         let (sealed, _) = pipelined.seal(planned, None);
         pipelined.extend(sealed).unwrap();
+        let after = stages();
+        assert!(
+            before.iter().zip(&after).all(|(b, a)| a > b),
+            "{before:?} {after:?}"
+        );
         assert_eq!(pipelined.tip, sequential.tip);
         assert_eq!(pipelined.next, 12);
         assert_eq!(pipelined.state.checksum(), sequential.state.checksum());

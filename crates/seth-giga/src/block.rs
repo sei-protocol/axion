@@ -13,6 +13,7 @@ use seth_gov::Governance;
 use seth_state_layout::flat::{physical_key, Write};
 use seth_types::BlockContext;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::apphash::{bud_hash, bud_payload, receipt_hash, AppHashData, Budlet, Hash, Receipt};
 use crate::autobahn::{Alloc, Credited};
@@ -420,9 +421,12 @@ pub fn plan_next(
     plan_on(engine, after, network, (&plan.legacy, &plan.hash), next)
 }
 
+/// A stage's result and how long it took.
+pub type Timed<T> = (Result<T, ExecuteError>, Duration);
+
 /// Seals a [`plan`] made on `state` and `tip` on `sealer` while `next`
 /// executes on the state the plan leaves, so the next block's execution does
-/// not wait for this one's hashes.
+/// not wait for this one's hashes. Also returns how long each of the two took.
 pub fn seal_and_plan(
     engine: &dyn Engine,
     sealer: &ThreadPool,
@@ -431,11 +435,19 @@ pub fn seal_and_plan(
     tip: &Tip,
     plan: &Plan,
     next: Decoded,
-) -> (Result<Seal, ExecuteError>, Result<Plan, ExecuteError>) {
+) -> (Timed<Seal>, Timed<Plan>) {
     let mut sealed = None;
     let next = sealer.in_place_scope(|scope| {
-        scope.spawn(|_| sealed = Some(seal(state, network, tip, plan)));
-        plan_next(engine, state, network, plan, next)
+        scope.spawn(|_| {
+            let started = Instant::now();
+            let seal = seal(state, network, tip, plan);
+            sealed = Some((seal, started.elapsed()));
+        });
+        let started = Instant::now();
+        (
+            plan_next(engine, state, network, plan, next),
+            started.elapsed(),
+        )
     });
     (sealed.expect("the seal ran"), next)
 }
@@ -774,7 +786,7 @@ mod tests {
             let mut ahead =
                 plan(engine, &piped, &network, &tip, roads.next().expect("road")).expect("plan");
             for road in roads {
-                let (sealed, next) =
+                let ((sealed, _), (next, _)) =
                     seal_and_plan(engine, &sealer, &piped, &network, &tip, &ahead, road);
                 let executed = apply(&mut piped, ahead, sealed.expect("seal")).expect("apply");
                 tip = executed.tip;

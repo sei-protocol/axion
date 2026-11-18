@@ -1,25 +1,22 @@
 //! Bulk work (execution, sealing, saving, history) runs below the default
 //! priority, so the validator's consensus and networking threads get a CPU
 //! first when the process has fewer than it has busy threads. Lowering a
-//! thread's own priority needs no privilege.
+//! thread's own priority needs no privilege, and it only matters while
+//! threads wait for a CPU.
 
 use std::thread::{self, JoinHandle};
 
-/// How many nice levels bulk threads run below the thread that starts them.
-const BULK_NICE: i32 = 10;
-/// The lowest priority Linux has.
-const MAX_NICE: i32 = 19;
+/// The nice level bulk threads run at, the lowest Linux has: with fewer, a
+/// busy executor still delays consensus by milliseconds.
+const BULK_NICE: i32 = 19;
 
 /// Lowers the calling thread to bulk priority. A thread it cannot lower runs
 /// on as it was.
 pub fn bulk() {
     #[cfg(target_os = "linux")]
     {
-        use rustix::process::{getpriority_process, setpriority_process};
-        // On Linux these act on the calling thread, not the whole process.
-        if let Ok(nice) = getpriority_process(None) {
-            let _ = setpriority_process(None, (nice + BULK_NICE).min(MAX_NICE));
-        }
+        // On Linux this acts on the calling thread, not the whole process.
+        let _ = rustix::process::setpriority_process(None, BULK_NICE);
     }
 }
 
@@ -56,7 +53,7 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(name.as_deref(), Some("bulk-test"));
-        assert_eq!(nice, (before + BULK_NICE).min(MAX_NICE));
+        assert_eq!(nice, BULK_NICE);
         assert_eq!(getpriority_process(None).unwrap(), before);
     }
 }

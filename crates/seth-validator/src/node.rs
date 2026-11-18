@@ -581,9 +581,10 @@ impl Node {
             let parent = restored_parent(stored, &qcs, lane, next)?.unwrap_or_else(|| {
                 if next > 0 && m.key == key {
                     tracing::warn!(
-                        block = next - 1,
+                        missing = next - 1,
+                        block = next,
                         lane = hex(&m.key),
-                        "no stored block, CommitQC or saved parent names the block, so the next chains to a zero parent"
+                        "no stored block, CommitQC or saved parent names the missing block, so the block chains to a zero parent"
                     );
                 }
                 Hash::default()

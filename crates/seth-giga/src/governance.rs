@@ -9,9 +9,7 @@ use std::path::Path;
 use alloy_primitives::{Address, U256};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use seth_engine::{
-    EngineError, Env, HookError, NativeCall, NativeOutcome, NativeState, Natives, PreState,
-};
+use seth_engine::NativeState;
 use seth_gov::gov::{Electorate, Genesis};
 use seth_gov::params::{self, Change, Gov};
 use seth_gov::{upgrade, Governance, Upgrades};
@@ -158,46 +156,6 @@ fn apply_test_upgrade(_block: u64, state: &mut dyn NativeState) -> Result<(), St
                 .to_vec(),
         }],
     )
-}
-
-/// The plan `governance` halts block `env.number` for because this binary
-/// has no handler for it, found by running the upgrade contract's
-/// begin-block work over `state` without changing it.
-pub fn needed_upgrade(
-    governance: &Governance,
-    state: &dyn PreState,
-    env: &Env,
-) -> Option<upgrade::Plan> {
-    let probe = NeededProbe(&governance.upgrades);
-    let Err(EngineError::Hook(error)) = seth_engine::begin_block(env, state, &probe) else {
-        return None;
-    };
-    match *error.downcast::<upgrade::Halt>().ok()? {
-        upgrade::Halt::Needed { plan, .. } => Some(plan),
-        _ => None,
-    }
-}
-
-/// Runs only the upgrade contract's begin-block work.
-struct NeededProbe<'a>(&'a Upgrades);
-
-impl Natives for NeededProbe<'_> {
-    fn addresses(&self) -> &[Address] {
-        &[]
-    }
-
-    fn required_gas(&self, _address: Address, _input: &[u8]) -> u64 {
-        0
-    }
-
-    fn run(&self, _call: &NativeCall<'_>, _state: &mut dyn NativeState) -> NativeOutcome {
-        NativeOutcome::Halt("no native contracts".into())
-    }
-
-    fn begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
-        upgrade::begin_block(self.0, state, env.number, false)?;
-        Ok(())
-    }
 }
 
 #[derive(Serialize)]

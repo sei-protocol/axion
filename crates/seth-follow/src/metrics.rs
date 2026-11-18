@@ -48,6 +48,8 @@ pub struct Metrics {
     pub record_merge_nanos: AtomicU64,
     /// Time pushing roads waited for room in the recorder's queue.
     pub record_wait_nanos: AtomicU64,
+    pub history_index_tables: AtomicU64,
+    pub history_merge_keys: AtomicU64,
     pub commit_nanos: AtomicU64,
     /// Time executing, sealing and applying roads, each stage on its own.
     pub plan_nanos: AtomicU64,
@@ -87,6 +89,8 @@ impl Metrics {
             record_sync_nanos: AtomicU64::new(0),
             record_merge_nanos: AtomicU64::new(0),
             record_wait_nanos: AtomicU64::new(0),
+            history_index_tables: AtomicU64::new(0),
+            history_merge_keys: AtomicU64::new(0),
             commit_nanos: AtomicU64::new(0),
             plan_nanos: AtomicU64::new(0),
             seal_nanos: AtomicU64::new(0),
@@ -128,7 +132,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 21] = [
+        let rows: [(&str, &str, &str, f64); 23] = [
             (
                 "next_road",
                 "gauge",
@@ -206,6 +210,18 @@ impl Metrics {
                 "counter",
                 "Time execution waited for room in the recorder's queue.",
                 seconds(&self.record_wait_nanos),
+            ),
+            (
+                "history_index_tables",
+                "gauge",
+                "Index tables a lookup of a transaction reads.",
+                self.history_index_tables.load(Relaxed) as f64,
+            ),
+            (
+                "history_merge_keys",
+                "gauge",
+                "Index keys the merges of index tables in progress have left to copy.",
+                self.history_merge_keys.load(Relaxed) as f64,
             ),
             (
                 "commit_seconds_total",

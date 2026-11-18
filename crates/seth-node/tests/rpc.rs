@@ -60,6 +60,43 @@ fn hex20(address: [u8; 20]) -> String {
     format!("0x{}", hex::encode(address))
 }
 
+#[tokio::test]
+async fn explicitly_unsupported_info_methods_match_seid() {
+    let genesis = json!({"chain_id": CHAIN_ID, "gas_limit": 30_000_000, "alloc": []});
+    let data = std::env::temp_dir().join(format!("seth-node-rpc-info-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    let (addr, server) = serve(rpc, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .unwrap();
+
+    for (method, message) in [
+        ("eth_syncing", "eth_syncing is not supported on Sei EVM RPC"),
+        ("eth_blobBaseFee", "blobs not supported on this chain"),
+    ] {
+        for (params, code, message) in [
+            (rpc_params![], -32000, message),
+            (
+                rpc_params![true],
+                -32602,
+                "too many arguments, want at most 0",
+            ),
+        ] {
+            let Err(ClientError::Call(error)) = client.request::<Value, _>(method, params).await
+            else {
+                panic!("{method} should return a JSON-RPC error");
+            };
+            assert_eq!(error.code(), code, "{method}");
+            assert_eq!(error.message(), message, "{method}");
+            assert!(error.data().is_none(), "{method}");
+        }
+    }
+    server.stop().unwrap();
+    server.stopped().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn serves_the_ethereum_api() {
     let alice = SigningKey::from_slice(&[1; 32]).expect("key");

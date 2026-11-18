@@ -1522,7 +1522,12 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                             roads.recv().await
                         }
                     };
-                    METRICS.idle_since.store(0, Relaxed);
+                    // A stall ends the stream with an error; the idle mark
+                    // stays, so a stopped chain keeps the follower ready
+                    // while it moves to the next peer.
+                    if matches!(road, Some(Ok(_))) {
+                        METRICS.idle_since.store(0, Relaxed);
+                    }
                     let road = road.ok_or_else(|| invalid("road stream ended"))??;
                     let road = keep_proving(rpc, road);
                     rpc.chain().plan(road)

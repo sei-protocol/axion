@@ -298,6 +298,16 @@ pub struct Gate {
     pub senders: Arc<Senders>,
 }
 
+/// Runs `admit`, counting it and its time if it refuses the transaction.
+fn counted(admit: impl FnOnce() -> Result<[u8; 32], String>) -> Result<[u8; 32], String> {
+    let started = Instant::now();
+    let admitted = admit();
+    if admitted.is_err() {
+        METRICS.refused(started);
+    }
+    admitted
+}
+
 impl seth_rpc::Admission for Gate {
     fn refusal(&self) -> Option<&'static str> {
         self.validator.is_none().then_some(REFUSAL)
@@ -309,37 +319,22 @@ impl seth_rpc::Admission for Gate {
     }
 
     fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String> {
-        let started = Instant::now();
-        let submitted = self
-            .validator
-            .as_ref()
-            .ok_or(REFUSAL.into())
-            .and_then(|node| {
-                // Giga roads execute at a zero base fee.
-                let tx = seth_executor::admit(&raw, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
-                self.pool(node, raw, tx)
-            });
-        if submitted.is_err() {
-            METRICS.refused(started);
-        }
-        submitted
+        counted(|| {
+            let node = self.validator.as_ref().ok_or(REFUSAL)?;
+            // Giga roads execute at a zero base fee.
+            let tx = seth_executor::admit(&raw, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
+            self.pool(node, raw, tx)
+        })
     }
 
     fn submit_signed(&self, tx: Signed) -> Result<[u8; 32], String> {
-        let started = Instant::now();
-        let submitted = self
-            .validator
-            .as_ref()
-            .ok_or(REFUSAL.into())
-            .and_then(|node| {
-                let (raw, tx) = tx.into_parts();
-                let tx = seth_executor::admit_decoded(tx, &self.evm, 0);
-                self.pool(node, raw, tx.map_err(|e| format!("{e:?}"))?)
-            });
-        if submitted.is_err() {
-            METRICS.refused(started);
-        }
-        submitted
+        counted(|| {
+            let node = self.validator.as_ref().ok_or(REFUSAL)?;
+            let (raw, tx) = tx.into_parts();
+            let tx =
+                seth_executor::admit_decoded(tx, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
+            self.pool(node, raw, tx)
+        })
     }
 
     fn nonce(&self, sender: &[u8; 20]) -> u64 {

@@ -45,9 +45,10 @@ serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.140"
 sha2 = "=0.10.9"
 sha3 = "=0.10.8"
-tokio = { version = "=1.52.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "sync", "time"] }
 
 [workspace.lints.rust]
+unsafe_code = "deny"
 warnings = "deny"
 
 # Signature checks and the secret connection run in every consensus test, and

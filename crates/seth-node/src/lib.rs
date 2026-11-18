@@ -13,7 +13,9 @@ use alloy_primitives::{keccak256, U256};
 use serde_json::{json, Value};
 use seth_blockstm::BlockStm;
 use seth_evm_tx::{check_admission, decode, DecodedTx};
-use seth_executor::{execute_block_with, BlockOutput, ChainSpec, FlatState, SpecId};
+use seth_executor::{
+    execute_block_with, BlockOutput, ChainSpec, FlatState, SpecId, StateReadError,
+};
 use seth_ordering::{order, TxMeta};
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key};
 use seth_types::{BlockContext, OrderedBlock};
@@ -62,7 +64,7 @@ impl Node {
             writes.extend(alloc_writes(account)?);
         }
         let mut state = FlatState::new();
-        state.apply(0, &writes)?;
+        state.apply(0, &writes).map_err(|e| e.to_string())?;
         fs::create_dir_all(data).map_err(|e| e.to_string())?;
         let path = data.join("blocks.jsonl");
         let checksum = state.checksum();
@@ -169,8 +171,15 @@ impl Node {
             })
             .collect::<Vec<_>>();
         let state = &self.state;
-        let mut picked =
-            order(&metas, |sender| Some(state.nonce(sender))).map_err(|e| format!("{e:?}"))?;
+        let mut read_error = None;
+        let mut picked = order(&metas, |sender| match state.nonce(sender) {
+            Ok(nonce) => Some(nonce),
+            Err(error) => {
+                read_error = Some(error);
+                None
+            }
+        })
+        .map_err(|error| read_error.map_or_else(|| format!("{error:?}"), |e| e.to_string()))?;
         let mut gas = 0u64;
         let fits = picked
             .iter()
@@ -199,10 +208,15 @@ impl Node {
             included[index] = true;
         }
         let state = &self.state;
-        let mut included = included.into_iter();
+        for ((_, tx), remove) in pool.txs.iter().zip(&mut included) {
+            if !*remove {
+                *remove = tx.nonce() < state.nonce(&tx.sender).map_err(|e| e.to_string())?;
+            }
+        }
+        let mut remove = included.into_iter();
         let hashes = &mut pool.hashes;
         pool.txs.retain(|(_, tx)| {
-            let keep = !included.next().unwrap_or(false) && tx.nonce() >= state.nonce(&tx.sender);
+            let keep = !remove.next().unwrap_or(false);
             if !keep {
                 hashes.remove(&tx.hash);
             }
@@ -278,7 +292,12 @@ impl Chain for Node {
     fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String> {
         let tx = decode(&raw).map_err(|e| e.to_string())?;
         check_admission(&tx, self.chain.chain_id).map_err(|e| e.to_string())?;
-        if tx.nonce() < self.state.nonce(&tx.sender) {
+        if tx.nonce()
+            < self
+                .state
+                .nonce(&tx.sender)
+                .map_err(|_| "reading the state database")?
+        {
             return Err("nonce too low".to_owned());
         }
         if tx.gas_limit() > self.gas_limit {
@@ -298,7 +317,7 @@ impl Chain for Node {
     }
 
     /// The nonce after the sender's mempool transactions that follow its state nonce.
-    fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
+    fn pending_nonce(&self, sender: &[u8; 20]) -> Result<u64, StateReadError> {
         let pooled = self
             .pool()
             .txs
@@ -306,11 +325,11 @@ impl Chain for Node {
             .filter(|(_, tx)| tx.sender == *sender)
             .map(|(_, tx)| tx.nonce())
             .collect::<HashSet<_>>();
-        let mut nonce = self.state.nonce(sender);
+        let mut nonce = self.state.nonce(sender)?;
         while pooled.contains(&nonce) {
             nonce += 1;
         }
-        nonce
+        Ok(nonce)
     }
 
     fn gas_limit(&self) -> u64 {

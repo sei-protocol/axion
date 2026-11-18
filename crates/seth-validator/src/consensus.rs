@@ -147,7 +147,7 @@ fn restored<T>(what: &str, then: &str, check: impl Fn() -> Result<T>) -> Result<
     let Ok(t) = allowing_hashed_empty_ranges(&check) else {
         return Err(e);
     };
-    eprintln!("warning: persisted {what} has a non-zero hash for an empty lane range: {then}");
+    tracing::warn!(%what, %then, "persisted record has a non-zero hash for an empty lane range");
     Ok((t, true))
 }
 

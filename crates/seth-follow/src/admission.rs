@@ -7,16 +7,20 @@ use std::iter;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
+use std::time::Instant;
 
 use alloy_primitives::{Address, U256};
 use seth_engine::{InvalidTransaction, SpecId};
-use seth_executor::{ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed};
+use seth_executor::{
+    ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
+};
 use seth_giga::autobahn::Alloc;
-use seth_state_layout::flat::AccountRow;
+use seth_state_layout::flat::{self, AccountRow};
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX};
 use seth_validator::mempool::{Refused, Tx};
 use seth_validator::node::Node;
 
+use crate::metrics::METRICS;
 use crate::{Routes, REFUSAL};
 
 /// Layers past which a view's layers are merged into one.
@@ -127,31 +131,38 @@ struct View {
 }
 
 impl View {
-    fn account(&self, address: &[u8; 20]) -> Option<AccountRow> {
+    fn account(&self, address: &[u8; 20]) -> Result<Option<AccountRow>, StateReadError> {
         if let Some(row) = self.layers.iter().rev().find_map(|l| l.rows.get(address)) {
-            return *row;
+            return Ok(*row);
         }
-        AccountRow::parse(&self.base_row(&ACCOUNT, address)?)
+        Ok(self
+            .base_row(&flat::account_row_key(address))?
+            .as_deref()
+            .and_then(AccountRow::parse))
     }
 
     /// Whether `address` has code, which makes it an account even without
     /// an account row.
-    fn has_code(&self, address: &[u8; 20]) -> bool {
+    fn has_code(&self, address: &[u8; 20]) -> Result<bool, StateReadError> {
         if let Some(code) = self.layers.iter().rev().find_map(|l| l.code.get(address)) {
-            return *code;
+            return Ok(*code);
         }
-        self.base_row(&CODE, address)
-            .is_some_and(|row| has_code(&row))
+        Ok(self
+            .base_row(&flat::code_row_key(address))?
+            .is_some_and(|row| has_code(&row)))
     }
 
-    fn base_row(&self, prefix: &[u8; 5], address: &[u8; 20]) -> Option<Vec<u8>> {
-        let key = [&prefix[..], address].concat();
-        Some(self.base.as_ref()?.get(&key)?.1)
+    fn base_row(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateReadError> {
+        let Some(base) = &self.base else {
+            return Ok(None);
+        };
+        Ok(base.get(key)?.map(|(_, value)| value))
     }
 
-    fn nonce(&self, address: &[u8; 20]) -> u64 {
-        self.account(address)
-            .map_or(0, |row| u64::from_be_bytes(row.nonce))
+    fn nonce(&self, address: &[u8; 20]) -> Result<u64, StateReadError> {
+        Ok(self
+            .account(address)?
+            .map_or(0, |row| u64::from_be_bytes(row.nonce)))
     }
 
     fn merged(&self) -> Accounts {
@@ -296,6 +307,19 @@ pub struct Gate {
     pub senders: Arc<Senders>,
 }
 
+/// Runs `admit` on a transaction taken at `started`, counting it and the time
+/// since if it refuses the transaction.
+fn counted(
+    started: Instant,
+    admit: impl FnOnce() -> Result<[u8; 32], String>,
+) -> Result<[u8; 32], String> {
+    let admitted = admit();
+    if admitted.is_err() {
+        METRICS.refused(started);
+    }
+    admitted
+}
+
 impl seth_rpc::Admission for Gate {
     fn refusal(&self) -> Option<&'static str> {
         self.validator.is_none().then_some(REFUSAL)
@@ -306,38 +330,43 @@ impl seth_rpc::Admission for Gate {
         self.routes.get(&owner).cloned()
     }
 
-    fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String> {
-        let node = self.validator.as_ref().ok_or(REFUSAL)?;
-        // Giga roads execute at a zero base fee.
-        let tx = seth_executor::admit(&raw, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
-        self.pool(node, raw, tx)
+    fn submit(&self, raw: Vec<u8>, started: Instant) -> Result<[u8; 32], String> {
+        counted(started, || {
+            let node = self.validator.as_ref().ok_or(REFUSAL)?;
+            // Giga roads execute at a zero base fee.
+            let tx = seth_executor::admit(&raw, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
+            self.pool(node, raw, tx)
+        })
     }
 
-    fn submit_signed(&self, tx: Signed) -> Result<[u8; 32], String> {
-        let node = self.validator.as_ref().ok_or(REFUSAL)?;
-        let (raw, tx) = tx.into_parts();
-        let tx = seth_executor::admit_decoded(tx, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
-        self.pool(node, raw, tx)
+    fn submit_signed(&self, tx: Signed, started: Instant) -> Result<[u8; 32], String> {
+        counted(started, || {
+            let node = self.validator.as_ref().ok_or(REFUSAL)?;
+            let (raw, tx) = tx.into_parts();
+            let tx =
+                seth_executor::admit_decoded(tx, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
+            self.pool(node, raw, tx)
+        })
     }
 
-    fn nonce(&self, sender: &[u8; 20]) -> u64 {
+    fn nonce(&self, sender: &[u8; 20]) -> Result<u64, StateReadError> {
         self.published.load().nonce(sender)
     }
 
-    fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
+    fn pending_nonce(&self, sender: &[u8; 20]) -> Result<u64, StateReadError> {
         loop {
             let view = self.published.load();
-            let executed = view.nonce(sender);
+            let executed = view.nonce(sender)?;
             let Some(node) = &self.validator else {
-                return executed;
+                return Ok(executed);
             };
             if let Some(nonce) = node.pending_nonce(sender, executed, view.next) {
-                return nonce;
+                return Ok(nonce);
             }
         }
     }
 
-    fn balance(&self, address: Address) -> U256 {
+    fn balance(&self, address: Address) -> Result<U256, StateReadError> {
         self.balance_in(&self.published.load(), address)
     }
 }
@@ -363,7 +392,10 @@ impl Gate {
                 gas_wanted: gas,
                 gas_estimated: gas,
             };
-            match node.submit(pending, view.nonce(&tx.sender), view.next) {
+            let nonce = view
+                .nonce(&tx.sender)
+                .map_err(|_| "reading the state database")?;
+            match node.submit(pending, nonce, view.next) {
                 Ok(()) => {
                     self.senders.keep(tx.hash, tx.sender);
                     return Ok(tx.hash);
@@ -382,23 +414,25 @@ impl Gate {
 
     /// The balance of `address` in `view`, or what an absent account holds:
     /// its `evm_alloc` balance until the alloc's road has executed.
-    fn balance_in(&self, view: &View, address: Address) -> U256 {
-        if let Some(row) = view.account(address.as_ref()) {
-            return U256::from_be_bytes(row.balance);
+    fn balance_in(&self, view: &View, address: Address) -> Result<U256, StateReadError> {
+        if let Some(row) = view.account(address.as_ref())? {
+            return Ok(U256::from_be_bytes(row.balance));
         }
-        if view.has_code(address.as_ref()) {
-            return U256::ZERO;
+        if view.has_code(address.as_ref())? {
+            return Ok(U256::ZERO);
         }
         let absent = match &self.alloc {
             Some(alloc) if view.next <= alloc.height => alloc.balance(address),
             _ => self.missing_account_balance,
         };
-        absent.unwrap_or(U256::ZERO)
+        Ok(absent.unwrap_or(U256::ZERO))
     }
 
     /// Refuses a sender whose balance in `view` is below `cost`.
     fn check_pays(&self, view: &View, sender: Address, cost: U256) -> Result<(), String> {
-        let balance = self.balance_in(view, sender);
+        let balance = self
+            .balance_in(view, sender)
+            .map_err(|_| "reading the state database")?;
         if balance < cost {
             return Err(format!(
                 "insufficient funds for gas * price + value: address {} have {balance} want {cost}",
@@ -475,7 +509,7 @@ mod tests {
         let published = Published::new();
         let mut state = with_nonce(1);
         published.reset(&state, 2);
-        assert_eq!(published.load().nonce(&[1; 20]), 1);
+        assert_eq!(published.load().nonce(&[1; 20]).unwrap(), 1);
         for nonce in 2..2 + 2 * LAYERS as u64 {
             published.road(rows([1; 20], row(nonce)), nonce + 1);
         }
@@ -483,26 +517,26 @@ mod tests {
             published.merge();
         }
         let view = published.load();
-        assert_eq!((view.nonce(&[1; 20]), view.next), (33, 34));
+        assert_eq!((view.nonce(&[1; 20]).unwrap(), view.next), (33, 34));
         published.road(rows([1; 20], None), 35);
-        assert_eq!(published.load().nonce(&[1; 20]), 0);
+        assert_eq!(published.load().nonce(&[1; 20]).unwrap(), 0);
 
         // A saved layer is read through until the store holds it.
         let layer = state.freeze();
         published.reset(&state, 35);
-        assert_eq!(published.load().nonce(&[1; 20]), 1);
+        assert_eq!(published.load().nonce(&[1; 20]).unwrap(), 1);
         let saved: Arc<dyn Rows> = with_nonce(5).freeze();
         published.unfreeze(&with_nonce(6).freeze(), saved.clone());
-        assert_eq!(published.load().nonce(&[1; 20]), 1);
+        assert_eq!(published.load().nonce(&[1; 20]).unwrap(), 1);
         published.unfreeze(&layer, saved);
-        assert_eq!(published.load().nonce(&[1; 20]), 5);
+        assert_eq!(published.load().nonce(&[1; 20]).unwrap(), 5);
 
         // Layers a reset dropped are not merged back.
         published.road(rows([1; 20], row(7)), 36);
         let view = published.load();
         published.reset(&state, 36);
         published.replace(&view, view.merged());
-        assert_eq!(published.load().nonce(&[1; 20]), 1);
+        assert_eq!(published.load().nonce(&[1; 20]).unwrap(), 1);
     }
 
     #[test]

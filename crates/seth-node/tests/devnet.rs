@@ -72,9 +72,9 @@ fn produces_and_replays_blocks() {
     let output = node.produce(10).expect("block 1");
     assert_eq!(output.receipts.len(), 3, "the gapped transaction waits");
     assert!(output.receipts.iter().all(|receipt| receipt.status));
-    assert_eq!(node.state().nonce(&address(&alice)), 2);
-    assert_eq!(node.state().nonce(&address(&bob)), 1);
-    assert_eq!(node.state().balance(&carol), U256::from(3_000));
+    assert_eq!(node.state().nonce(&address(&alice)).unwrap(), 2);
+    assert_eq!(node.state().nonce(&address(&bob)).unwrap(), 1);
+    assert_eq!(node.state().balance(&carol).unwrap(), U256::from(3_000));
     assert_eq!(node.pending(), 1);
     assert!(
         node.submit(transfer(&alice, 1, 1, carol)).is_err(),
@@ -89,7 +89,7 @@ fn produces_and_replays_blocks() {
     assert_eq!(output.receipts.len(), 3);
     assert_eq!(output.receipts.iter().filter(|r| !r.status).count(), 1);
     assert_eq!(node.pending(), 0);
-    assert_eq!(node.state().nonce(&address(&alice)), 4);
+    assert_eq!(node.state().nonce(&address(&alice)).unwrap(), 4);
     let head = node.head();
     let checksum = node.state().checksum();
     drop(node);
@@ -128,6 +128,6 @@ fn defers_what_does_not_fit_the_block() {
     assert_eq!(node.produce(1).expect("block 1").receipts.len(), 2);
     assert_eq!(node.pending(), 1);
     assert_eq!(node.produce(2).expect("block 2").receipts.len(), 1);
-    assert_eq!(node.state().nonce(&address(&alice)), 3);
+    assert_eq!(node.state().nonce(&address(&alice)).unwrap(), 3);
     std::fs::remove_dir_all(&data).expect("cleanup");
 }

@@ -71,7 +71,9 @@ fn replay(engine: &dyn Engine, doc: &Value) -> Result<Vec<String>> {
     let height = quantity(&block["number"])?.to::<u64>();
     let pre = pre_state(&doc["prestate"])?;
     let mut state = FlatState::new();
-    state.apply(height.checked_sub(1).ok_or("block 0")?, &writes(&pre))?;
+    state
+        .apply(height.checked_sub(1).ok_or("block 0")?, &writes(&pre))
+        .map_err(|e| e.to_string())?;
     let txs = block["transactions"]
         .as_array()
         .ok_or("transactions missing")?
@@ -126,14 +128,19 @@ fn replay(engine: &dyn Engine, doc: &Value) -> Result<Vec<String>> {
     let post = post_state(pre, &doc["diff"])?;
     for (address, live) in &post {
         let seth = Account {
-            balance: state.balance(&address.0 .0),
-            nonce: state.nonce(&address.0 .0),
-            code: state.code(&address.0 .0),
+            balance: state.balance(&address.0 .0).map_err(|e| e.to_string())?,
+            nonce: state.nonce(&address.0 .0).map_err(|e| e.to_string())?,
+            code: state.code(&address.0 .0).map_err(|e| e.to_string())?,
             storage: live
                 .storage
                 .keys()
-                .map(|slot| (*slot, B256::from(state.storage(&address.0 .0, &slot.0))))
-                .collect(),
+                .map(|slot| {
+                    state
+                        .storage(&address.0 .0, &slot.0)
+                        .map(|value| (*slot, B256::from(value)))
+                })
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|e| e.to_string())?,
         };
         check(
             format!("{address}"),

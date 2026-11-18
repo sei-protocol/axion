@@ -188,9 +188,10 @@ impl AppVotes {
         }
         let floor = (road + 1).saturating_sub(MAX_HELD as u64);
         if floor > self.next {
-            eprintln!(
-                "warning: moving past roads {}..{floor} without an AppQC",
-                self.next
+            tracing::warn!(
+                from = self.next,
+                to = floor,
+                "moving past roads without an AppQC"
             );
             self.prune(floor);
         }

@@ -14,50 +14,35 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use prost::Message;
-use serde::{Deserialize, Serialize};
 use seth_giga::apphash::Hash;
 use seth_lthash::LtHash;
 use seth_p2p::autobahn::{AppQc, Block, FullCommitQc, StateSyncProof};
 use seth_p2p::follow::{Epochs, EPOCH_LENGTH};
 use seth_p2p::verify::verify_state_sync_proof;
+use seth_state_layout::snapshot::{
+    chunk_name, put_uvarint, Manifest, RowReader, FORMAT, MAX_KEY, MAX_VALUE,
+};
+
+#[cfg(test)]
+use seth_state_layout::snapshot::field;
 
 use crate::import::{database_of, open_with, Checker};
 use crate::storage::{crash, Backend, Result, Retention, State, Store};
 
-const FORMAT: u64 = 2;
 const MANIFEST: &str = "manifest.json";
 const PROOF_MAGIC: &[u8] = b"SEISSP";
 const PROOF_VERSION: u8 = 1;
 const MAX_MANIFEST: u64 = 16 << 20;
 const MAX_PROOF: u64 = 16 << 20;
 const MAX_CHUNK: u64 = 128 << 20;
-const MAX_KEY: u64 = 64 << 10;
-const MAX_VALUE: u64 = 64 << 20;
 /// The largest zstd window, 8 MiB, as a power of two.
 const WINDOW_LOG: u32 = 23;
 /// Snapshots a snapshots directory keeps.
 const KEPT: usize = 2;
 const SUFFIX: &str = ".tar.zst";
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Manifest {
-    format_version: u64,
-    chain_id: String,
-    checkpoint_height: u64,
-    created_at: String,
-    producer_version: String,
-    row_count: u64,
-    state_bytes: u64,
-    state_hash: String,
-}
-
 fn proof_name(road: u64) -> String {
     format!("proof/{road:020}.bin")
-}
-
-fn chunk_name(index: u64) -> String {
-    format!("flatkv/rows/{index:08}")
 }
 
 /// The file a snapshots directory holds the snapshot of `road` in.
@@ -151,7 +136,7 @@ impl Producer {
         self.pending.retain(|&road, p| {
             let kept = road > checked || p.proof.commit_qc.is_some() && p.proof.app_qc.is_some();
             if !kept {
-                eprintln!("no snapshot of road {road}: it was checked without its AppQC");
+                tracing::warn!(road, "no snapshot: the road was checked without its AppQC");
             }
             kept
         });
@@ -175,8 +160,8 @@ impl Producer {
         let (dir, chain_id) = (self.dir.clone(), self.chain_id.clone());
         self.writing = Some(thread::spawn(move || {
             match publish(&dir, &chain_id, road, &proof, &*rows) {
-                Ok(()) => println!("wrote the snapshot of road {road}"),
-                Err(e) => eprintln!("writing the snapshot of road {road}: {e}"),
+                Ok(()) => tracing::info!(road, "wrote the snapshot"),
+                Err(e) => tracing::error!(road, error = %e, "writing the snapshot"),
             }
         }));
     }
@@ -276,10 +261,9 @@ pub fn write(
     };
     rows.each(&mut |key, (_, value)| {
         if key.len() as u64 > MAX_KEY || value.len() as u64 > MAX_VALUE {
-            return Err(format!(
-                "a row of {} bytes, more than a restore takes",
-                value.len()
-            ));
+            return Err(
+                format!("a row of {} bytes, more than a restore takes", value.len()).into(),
+            );
         }
         record.clear();
         for bytes in [key, value] {
@@ -311,14 +295,6 @@ fn append<W: Write>(
     header.set_entry_type(tar::EntryType::Regular);
     tar.append_data(&mut header, name, data)
         .map_err(|e| format!("{name}: {e}"))
-}
-
-fn put_uvarint(out: &mut Vec<u8>, mut v: u64) {
-    while v >= 0x80 {
-        out.push(v as u8 | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
 }
 
 /// `at` in UTC to the second, as RFC 3339.
@@ -363,12 +339,8 @@ pub fn open(
         let mut archive = tar::Archive::new(decoder);
         // Raw, so that no GNU or PAX extension entry is read into memory.
         let mut entries = archive.entries()?.raw(true);
-        let manifest: Manifest =
-            serde_json::from_slice(&read(&mut entries, MANIFEST, MAX_MANIFEST)?)
-                .map_err(|e| format!("{MANIFEST}: {e}"))?;
-        if manifest.format_version != FORMAT {
-            return Err(format!("format version {}, not {FORMAT}", manifest.format_version).into());
-        }
+        let manifest = Manifest::parse(&read(&mut entries, MANIFEST, MAX_MANIFEST)?)
+            .map_err(|e| format!("{MANIFEST}: {e}"))?;
         let road = manifest.checkpoint_height;
         let name = proof_name(road);
         let proof = read(&mut entries, &name, MAX_PROOF)?;
@@ -378,7 +350,7 @@ pub fn open(
             entries: &mut entries,
             chunk: None,
             chunks: 0,
-            last: None,
+            order: RowReader::default(),
             checker: Checker::new(road),
         };
         store.import(&mut rows)?;
@@ -455,7 +427,7 @@ struct Rows<'e, 'a, R: Read> {
     entries: &'e mut tar::Entries<'a, R>,
     chunk: Option<BufReader<tar::Entry<'a, R>>>,
     chunks: u64,
-    last: Option<Vec<u8>>,
+    order: RowReader,
     checker: Checker,
 }
 
@@ -464,12 +436,7 @@ impl<R: Read> Rows<'_, '_, R> {
         loop {
             if let Some(chunk) = &mut self.chunk {
                 if !chunk.fill_buf()?.is_empty() {
-                    let key = field(chunk, MAX_KEY)?;
-                    let value = field(chunk, MAX_VALUE)?;
-                    if self.last.as_ref().is_some_and(|last| *last >= key) {
-                        return Err("key out of order".into());
-                    }
-                    self.last = Some(key.clone());
+                    let (key, value) = self.order.row(chunk)?;
                     let database = database_of(&key).ok_or("key of no database")?;
                     return self.checker.row(database, key, value).map(Some);
                 }
@@ -494,31 +461,6 @@ impl<R: Read> Iterator for Rows<'_, '_, R> {
             .map_err(|e| format!("{name}: {e}").into())
             .transpose()
     }
-}
-
-/// A field of a row: its length as a uvarint, then its bytes.
-fn field(r: &mut impl BufRead, max: u64) -> Result<Vec<u8>> {
-    let mut len = 0u64;
-    for shift in (0..64).step_by(7) {
-        let mut byte = [0];
-        r.read_exact(&mut byte).map_err(|_| "truncated row")?;
-        if shift == 63 && byte[0] > 1 {
-            break;
-        }
-        len |= u64::from(byte[0] & 0x7f) << shift;
-        if byte[0] & 0x80 == 0 {
-            if len > max {
-                return Err(format!("field of {len} bytes, more than {max}").into());
-            }
-            let mut out = Vec::new();
-            r.take(len).read_to_end(&mut out)?;
-            if out.len() as u64 != len {
-                return Err("truncated row".into());
-            }
-            return Ok(out);
-        }
-    }
-    Err("field length overflows".into())
 }
 
 #[cfg(test)]
@@ -555,14 +497,27 @@ pub(crate) mod tests {
     struct Unreadable;
 
     impl seth_executor::Rows for Unreadable {
-        fn get(&self, _: &[u8]) -> Option<seth_executor::Row> {
-            None
+        fn get(
+            &self,
+            _: &[u8],
+        ) -> std::result::Result<Option<seth_executor::Row>, seth_executor::StateReadError>
+        {
+            Ok(None)
         }
-        fn prefixed(&self, _: &[u8]) -> Vec<(Vec<u8>, seth_executor::Row)> {
-            Vec::new()
+        fn prefixed(
+            &self,
+            _: &[u8],
+        ) -> std::result::Result<Vec<(Vec<u8>, seth_executor::Row)>, seth_executor::StateReadError>
+        {
+            Ok(Vec::new())
         }
-        fn each(&self, _: seth_executor::Visit<'_>) -> std::result::Result<(), String> {
-            Err("unreadable".into())
+        fn each(
+            &self,
+            _: seth_executor::Visit<'_>,
+        ) -> std::result::Result<(), seth_executor::VisitError> {
+            Err(seth_executor::VisitError::Read(
+                seth_executor::StateReadError::new(std::io::Error::other("unreadable")),
+            ))
         }
     }
 
@@ -817,7 +772,7 @@ pub(crate) mod tests {
                 );
                 assert_eq!(state.checksum(), want.checksum());
                 for (key, row) in &want.entries() {
-                    assert_eq!(state.row(key).as_deref(), Some(row));
+                    assert_eq!(state.row(key).unwrap().as_deref(), Some(row));
                 }
             }
             fs::remove_dir_all(&dir).unwrap();

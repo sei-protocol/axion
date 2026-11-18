@@ -11,21 +11,24 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::io::{Error, ErrorKind};
 use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
 use redb::{
     Durability, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
     ReadableTableMetadata, TableDefinition, TableError, TableHandle, UntypedTableHandle,
 };
-use seth_executor::{FlatState, Row, Rows};
+use seth_executor::{FlatState, Row, Rows, StateReadError, Visit, VisitError};
 use seth_giga::apphash::Hash;
 use seth_giga::block::Tip;
 use seth_lthash::LtHash;
 use seth_state_layout::flat::Database;
 
 use crate::history::{self, Road};
-use crate::storage::{crash, History, Result, Retention, Saved, Split, State};
+use crate::metrics::METRICS;
+use crate::storage::{crash, valid_row_length, History, Result, Retention, Saved, Split, State};
 use crate::Computed;
 
 /// Physical key to the database byte followed by the stored value.
@@ -226,7 +229,7 @@ impl State for RedbState {
             );
         }
         let lattice = LtHash::from_bytes(&array(&get("lattice")?)?);
-        let state = FlatState::over(snapshot(&txn)?, lattice);
+        let state = FlatState::over(snapshot(&txn)?, lattice)?;
         Ok(Some((next, checked, tip, computed, state)))
     }
 
@@ -355,6 +358,7 @@ impl History for RedbHistory {
     fn record(&self, roads: &[Road], keep_from: u64) -> Result<()> {
         let mut txn = self.db.begin_write()?;
         txn.set_durability(Durability::None)?;
+        let mut bytes = 0;
         {
             let mut table = txn.open_table(ROADS)?;
             let mut hashes = txn.open_table(BLOCK_HASHES)?;
@@ -362,7 +366,9 @@ impl History for RedbHistory {
             let mut spans = spans(&txn)?;
             let mut keys = Vec::new();
             for road in roads {
-                table.insert(road.number, history::encode(road).as_slice())?;
+                let encoded = history::encode(road);
+                bytes += encoded.len() as u64;
+                table.insert(road.number, encoded.as_slice())?;
                 hashes.insert(road.hash.as_slice(), road.number)?;
                 let txs: Vec<u8> = road.receipts.iter().flat_map(|r| r.tx_hash).collect();
                 road_txs.insert(road.number, txs.as_slice())?;
@@ -383,7 +389,9 @@ impl History for RedbHistory {
             }
         }
         prune(&txn, keep_from)?;
-        Ok(txn.commit()?)
+        txn.commit()?;
+        METRICS.record_bytes.fetch_add(bytes, Relaxed);
+        Ok(())
     }
 
     fn road(&self, number: u64) -> Result<Option<Road>> {
@@ -839,10 +847,7 @@ fn put_tip(
     Ok(())
 }
 
-const READ: &str = "reading the state database";
-
-/// The rows as of one save. A read that fails panics: execution cannot go
-/// on without the row, and the save it would build on stays whole.
+/// The rows as of one save.
 struct Snapshot(ReadOnlyTable<&'static [u8], &'static [u8]>);
 
 fn snapshot(txn: &ReadTransaction) -> Result<Arc<dyn Rows>> {
@@ -850,42 +855,62 @@ fn snapshot(txn: &ReadTransaction) -> Result<Arc<dyn Rows>> {
 }
 
 impl Rows for Snapshot {
-    fn get(&self, key: &[u8]) -> Option<Row> {
-        let row = self.0.get(key).expect(READ)?;
-        Some(decode(row.value()).expect(READ))
+    fn get(&self, key: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
+        self.0
+            .get(key)
+            .map_err(StateReadError::new)?
+            .map(|row| decode(key, row.value()).map_err(StateReadError::new))
+            .transpose()
     }
 
-    fn prefixed(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Row)> {
-        let rows = self.0.range(prefix..).expect(READ).map(|r| r.expect(READ));
-        rows.take_while(|(key, _)| key.value().starts_with(prefix))
-            .map(|(key, row)| (key.value().to_vec(), decode(row.value()).expect(READ)))
-            .collect()
+    fn prefixed(&self, prefix: &[u8]) -> std::result::Result<Vec<(Vec<u8>, Row)>, StateReadError> {
+        let mut rows = Vec::new();
+        for entry in self.0.range(prefix..).map_err(StateReadError::new)? {
+            let (key, row) = entry.map_err(StateReadError::new)?;
+            if !key.value().starts_with(prefix) {
+                break;
+            }
+            rows.push((
+                key.value().to_vec(),
+                decode(key.value(), row.value()).map_err(StateReadError::new)?,
+            ));
+        }
+        Ok(rows)
     }
 
-    fn each(&self, f: seth_executor::Visit<'_>) -> std::result::Result<(), String> {
-        for entry in self.0.iter().map_err(|e| e.to_string())? {
-            let (key, row) = entry.map_err(|e| e.to_string())?;
-            f(
-                key.value(),
-                &decode(row.value()).map_err(|e| e.to_string())?,
-            )?;
+    fn each(&self, f: Visit<'_>) -> std::result::Result<(), VisitError> {
+        let read_error = |error| VisitError::Read(StateReadError::new(error));
+        for entry in self.0.iter().map_err(read_error)? {
+            let (key, row) = entry.map_err(read_error)?;
+            let row = decode(key.value(), row.value())
+                .map_err(|error| VisitError::Read(StateReadError::new(error)))?;
+            f(key.value(), &row).map_err(VisitError::Visitor)?;
         }
         Ok(())
     }
 }
 
-fn decode(row: &[u8]) -> Result<Row> {
-    let (&database, value) = row.split_first().ok_or("empty row")?;
-    Ok((database_of(database)?, value.to_vec()))
+fn decode(key: &[u8], row: &[u8]) -> std::result::Result<Row, Error> {
+    let (&database, value) = row
+        .split_first()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "empty row"))?;
+    let database = database_of(database)?;
+    if !valid_row_length(database, value.len())
+        || value.first() != Some(&0)
+        || crate::import::database_of(key) != Some(database)
+    {
+        return Err(Error::new(ErrorKind::InvalidData, "malformed stored row"));
+    }
+    Ok((database, value.to_vec()))
 }
 
-pub(crate) fn database_of(byte: u8) -> Result<Database> {
+pub(crate) fn database_of(byte: u8) -> std::result::Result<Database, Error> {
     Ok(match byte {
         0 => Database::Account,
         1 => Database::Code,
         2 => Database::Storage,
         3 => Database::Misc,
-        _ => return Err("unknown database".into()),
+        _ => return Err(Error::new(ErrorKind::InvalidData, "unknown database")),
     })
 }
 
@@ -919,6 +944,35 @@ mod tests {
 
     use super::*;
     use crate::history::tests::road;
+
+    #[test]
+    fn snapshot_reads_report_a_malformed_row() {
+        let dir = env::temp_dir().join(format!("seth-malformed-row-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = redb::Database::create(dir.join("state.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut rows = txn.open_table(ROWS).unwrap();
+            rows.insert(b"evm/short".as_slice(), &[0; 12][..]).unwrap();
+        }
+        txn.commit().unwrap();
+
+        let read = db.begin_read().unwrap();
+        let snapshot = snapshot(&read).unwrap();
+        assert!(snapshot.get(b"evm/absent").unwrap().is_none());
+        assert!(snapshot.get(b"evm/short").is_err());
+        assert!(snapshot.prefixed(b"evm/").is_err());
+        assert!(matches!(
+            snapshot.each(&mut |_, _| panic!("invalid row visited")),
+            Err(VisitError::Read(_))
+        ));
+
+        drop(snapshot);
+        drop(read);
+        drop(db);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn keeps_only_the_retained_roads_on_opening() {

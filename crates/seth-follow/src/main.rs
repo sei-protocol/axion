@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{Error, ErrorKind, Read, Result, Write};
+use std::io::{Error, ErrorKind, IsTerminal, Read, Result, Write};
 use std::net::SocketAddr;
 use std::num::NonZero;
 use std::os::unix::fs::OpenOptionsExt;
@@ -19,13 +19,15 @@ use alloy_primitives::Address;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde_json::Value;
 use seth_blockstm::BlockStm;
-use seth_engine::{Engine, Natives, NoNatives, Sequential};
-use seth_executor::{AccountInfo, ChainSpec, FlatState, Layer, Receipt, Rows};
+use seth_engine::{Engine, EngineError, Natives, NoNatives, Sequential};
+use seth_executor::{
+    AccountInfo, BlockError, ChainSpec, FlatState, Layer, Receipt, Rows, StateReadError,
+};
 use seth_giga::apphash::Hash;
-use seth_giga::autobahn::{evm_chain_id, Alloc};
+use seth_giga::autobahn::{evm_genesis, Alloc};
 use seth_giga::block::{
-    apply, decode_with, needed_upgrade, plan, seal, seal_and_plan, Block, Decoded, ExecuteError,
-    Network, Plan, Seal, Tip,
+    apply, decode_with, plan, seal, seal_and_plan, Block, Decoded, ExecuteError, Network, Plan,
+    Seal, Tip,
 };
 use seth_giga::governance;
 use seth_gov::upgrade;
@@ -43,6 +45,9 @@ use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
+use tracing::{error, info, warn, Level};
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::prelude::*;
 
 mod admission;
 mod changelog;
@@ -111,7 +116,12 @@ fn positive<T: std::str::FromStr + PartialOrd + Default>(
         .parse()
         .ok()
         .filter(|n| *n > T::default())
-        .ok_or(USAGE)
+        .ok_or("takes a number above 0")
+}
+
+/// What is wrong with the command line, then how to use it.
+fn usage(why: impl std::fmt::Display) -> String {
+    format!("{why}\n{USAGE}")
 }
 
 fn invalid(e: impl ToString) -> Error {
@@ -198,7 +208,10 @@ impl Chain {
     /// [`Chain::seal`].
     fn plan(&self, road: Decoded) -> Planned {
         Planned::of(road, |road| {
-            plan(&*self.engine, &self.state, &self.network, &self.tip, road)
+            let started = Instant::now();
+            let plan = plan(&*self.engine, &self.state, &self.network, &self.tip, road);
+            Metrics::add_nanos(&METRICS.plan_nanos, started.elapsed());
+            plan
         })
     }
 
@@ -219,7 +232,7 @@ impl Chain {
             (Ok(plan), Some(next)) => {
                 let mut sealed = None;
                 let next = Planned::of(next, |next| {
-                    let (seal, next) = seal_and_plan(
+                    let ((seal, sealing), (next, planning)) = seal_and_plan(
                         &*self.engine,
                         &self.sealer,
                         &self.state,
@@ -228,6 +241,8 @@ impl Chain {
                         &plan,
                         next,
                     );
+                    Metrics::add_nanos(&METRICS.seal_nanos, sealing);
+                    Metrics::add_nanos(&METRICS.plan_nanos, planning);
                     sealed = Some(seal);
                     next
                 });
@@ -236,6 +251,7 @@ impl Chain {
             (Ok(plan), None) => {
                 let seal = seal(&self.state, &self.network, &self.tip, &plan);
                 Metrics::add_nanos(&METRICS.commit_nanos, sealing.elapsed());
+                Metrics::add_nanos(&METRICS.seal_nanos, sealing.elapsed());
                 (seal.map(|seal| (plan, seal)), None)
             }
             (Err(e), _) => (Err(e), None),
@@ -254,10 +270,8 @@ impl Chain {
     /// Resumes the chain from the state `store` saved, if any.
     fn resume(&mut self, store: &dyn Store) -> storage::Result<()> {
         if let Some((next, checked, tip, computed, state)) = store.load()? {
-            println!(
-                "resuming at road {next}, checked up to road {checked}, app hash {}",
-                hex::encode(tip.app_hash)
-            );
+            let app_hash = hex::encode(tip.app_hash);
+            info!(road = next, checked, %app_hash, "resuming");
             (self.next, self.checked, self.tip) = (next, checked, tip);
             (self.computed, self.state, self.saved) = (computed, state, next - 1);
             self.published.reset(&self.state, next);
@@ -281,7 +295,9 @@ impl Chain {
         let executed = match plan.and_then(|(plan, seal)| {
             let started = Instant::now();
             accounts = Accounts::of(plan.pending());
+            let applying = Instant::now();
             let executed = apply(&mut self.state, plan, seal);
+            Metrics::add_nanos(&METRICS.apply_nanos, applying.elapsed());
             Metrics::add_nanos(&METRICS.commit_nanos, started.elapsed());
             executed
         }) {
@@ -290,8 +306,13 @@ impl Chain {
                 // A halt such as an upgrade's is resumed by a restart from
                 // here, on a binary that has its handler.
                 self.save()?;
-                if let Some(plan) = needed_upgrade(&self.state, &self.network, index) {
-                    return Err(Halt::Upgrade { plan, block: index });
+                if let BlockError::Engine(EngineError::Hook(error)) = &e {
+                    if let Some(upgrade::Halt::Needed { plan, block }) = error.downcast_ref() {
+                        return Err(Halt::Upgrade {
+                            plan: plan.clone(),
+                            block: *block,
+                        });
+                    }
                 }
                 return Err(Halt::Fatal(format!("road {index} does not execute: {e:?}")));
             }
@@ -344,6 +365,7 @@ impl Chain {
         self.next = index + 1;
         self.published.road(accounts, self.next);
         METRICS.next_road.store(self.next, Relaxed);
+        METRICS.head_time.store(timestamp, Relaxed);
         Ok(())
     }
 
@@ -371,7 +393,11 @@ impl Chain {
         if road < self.next {
             return self.check(road, signed);
         }
-        match self.signed.insert(road, signed) {
+        let replaced = self.signed.insert(road, signed);
+        METRICS
+            .app_qcs_queued
+            .store(self.signed.len() as u64, Relaxed);
+        match replaced {
             Some(other) if other != signed => Err(Halt::Fatal(format!(
                 "road {road}: the committee signed both app hash {} and {}",
                 hex::encode(other),
@@ -407,7 +433,10 @@ impl Chain {
             return Ok(());
         };
         v.app_vote(head.number, self.tip.app_hash);
-        v.executed(head.number, |sender| self.state.nonce(sender));
+        v.try_executed(head.number, |sender| self.state.nonce(sender))
+            .map_err(|error| {
+                Halt::Fatal(format!("reading nonces for road {}: {error}", head.number))
+            })?;
         Ok(())
     }
 
@@ -420,6 +449,9 @@ impl Chain {
             }
             self.check(road, signed)?;
         }
+        METRICS
+            .app_qcs_queued
+            .store(self.signed.len() as u64, Relaxed);
         Ok(())
     }
 
@@ -701,6 +733,7 @@ fn sealer() -> std::result::Result<ThreadPool, String> {
             .get(),
         Err(_) => cores().min(SEAL_THREADS),
     };
+    METRICS.seal_threads.store(threads as u64, Relaxed);
     ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|i| format!("seal-{i}"))
@@ -735,12 +768,13 @@ impl Planned {
         } = *road.block();
         let txs = txs.clone();
         let started = Instant::now();
+        let plan = plan(road);
         Planned {
             index: height,
             timestamp,
             hash,
             txs,
-            plan: plan(road),
+            plan,
             started,
         }
     }
@@ -820,10 +854,10 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn submit(&self, raw: Vec<u8>) -> std::result::Result<[u8; 32], String> {
-        self.gate().submit(raw)
+        self.gate().submit(raw, Instant::now())
     }
 
-    fn pending_nonce(&self, sender: &[u8; 20]) -> u64 {
+    fn pending_nonce(&self, sender: &[u8; 20]) -> std::result::Result<u64, StateReadError> {
         self.gate().pending_nonce(sender)
     }
 
@@ -888,7 +922,7 @@ impl Chain {
 }
 
 fn fail_read<T>(e: impl std::fmt::Display) -> Option<T> {
-    eprintln!("reading the road history: {e}");
+    error!(error = %e, "reading the road history");
     None
 }
 
@@ -902,8 +936,30 @@ fn cores() -> usize {
     thread::available_parallelism().map_or(1, NonZero::get)
 }
 
+/// Logs to stdout at the levels `RUST_LOG` names, by default Seth's own at
+/// info and other crates' at warn.
+fn init_logs() -> std::result::Result<(), String> {
+    let filter = match env::var("RUST_LOG") {
+        Ok(spec) if !spec.is_empty() => spec
+            .parse::<Targets>()
+            .map_err(|e| format!("RUST_LOG={spec}: {e}"))?,
+        _ => Targets::new()
+            .with_default(Level::WARN)
+            .with_target("seth", Level::INFO),
+    };
+    let logs = tracing_subscriber::fmt::layer().with_ansi(std::io::stdout().is_terminal());
+    tracing_subscriber::registry()
+        .with(logs.with_filter(filter))
+        .init();
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    if let Err(e) = init_logs() {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
     if env::var_os("RAYON_NUM_THREADS").is_none() {
         let _ = rayon::ThreadPoolBuilder::new()
             .num_threads(cores().min(EXEC_THREADS))
@@ -929,7 +985,9 @@ fn history_roads(value: &str) -> Option<u64> {
 /// Follows the network until it halts or the process is told to stop.
 async fn run() -> std::result::Result<(), String> {
     let mut args = env::args().skip(1);
-    let config = args.next().ok_or(USAGE)?;
+    let config = args
+        .next()
+        .ok_or_else(|| usage("missing <autobahn.json>"))?;
     let (mut peer, mut first_road, mut data, mut metrics, mut sequential) =
         (None, 1, None, None, false);
     let (mut rpc_addr, mut forward): (Option<SocketAddr>, Option<String>) = (None, None);
@@ -948,36 +1006,43 @@ async fn run() -> std::result::Result<(), String> {
     let mut served_mib = validator::SERVED_MIB;
     let mut node_key = None;
     while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or(USAGE);
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| usage(format!("{arg} takes a value")))
+        };
+        let bad = |why: &str| usage(format!("{arg} {why}"));
         match arg.as_str() {
             "--peer" => peer = Some(value()?),
             "--first-road" => {
-                first_road = value()?.parse().map_err(|_| USAGE)?;
-                if first_road == 0 {
-                    return Err(USAGE.into());
-                }
+                first_road = positive(&value()?).map_err(bad)?;
             }
             "--data" => data = Some(PathBuf::from(value()?)),
             "--metrics" => metrics = Some(value()?),
-            "--store" => backend = Backend::parse(&value()?).ok_or(USAGE)?,
-            "--history" => history = Some(history_roads(&value()?).ok_or(USAGE)?),
-            "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| USAGE)?),
+            "--store" => {
+                backend = Backend::parse(&value()?).ok_or_else(|| bad("takes redb or changelog"))?
+            }
+            "--history" => {
+                history = Some(
+                    history_roads(&value()?).ok_or_else(|| bad("takes a number above 0 or all"))?,
+                )
+            }
+            "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| bad("takes host:port"))?),
             "--forward" => forward = Some(value()?),
             "--sequential" => sequential = true,
             "--upgrades" => release_names = Some(PathBuf::from(value()?)),
             "--unsafe-skip-upgrades" => {
                 let heights: std::result::Result<Vec<u64>, _> =
                     value()?.split(',').map(str::parse).collect();
-                skip_upgrades = heights.map_err(|_| USAGE)?;
+                skip_upgrades = heights.map_err(|_| bad("takes heights separated by commas"))?;
             }
             "--giga-test-upgrades" => test_upgrades = true,
             "--import" => dump = Some(PathBuf::from(value()?)),
             "--restore" => restore = Some(PathBuf::from(value()?)),
             "--snapshots" => snapshots = Some(PathBuf::from(value()?)),
-            "--snapshot-every" => snapshot_every = positive(&value()?)?,
+            "--snapshot-every" => snapshot_every = positive(&value()?).map_err(bad)?,
             "--app-hash" => {
                 let hash = hex::decode(value()?).ok().and_then(|h| h.try_into().ok());
-                app_hash = Some(hash.ok_or(USAGE)?);
+                app_hash = Some(hash.ok_or_else(|| bad("takes 32 bytes in hex"))?);
             }
             "--node-key" => node_key = Some(PathBuf::from(value()?)),
             "--validator-key" => v_key = Some(PathBuf::from(value()?)),
@@ -986,16 +1051,17 @@ async fn run() -> std::result::Result<(), String> {
             "--evm-rpc" => evm_rpc = Some(value()?),
             "--genesis" => genesis = Some(PathBuf::from(value()?)),
             "--view-timeout-ms" => {
-                view_timeout = Duration::from_millis(value()?.parse().map_err(|_| USAGE)?)
+                let ms = value()?.parse().map_err(|_| bad("takes milliseconds"))?;
+                view_timeout = Duration::from_millis(ms)
             }
-            "--tick-ms" => tick = Duration::from_millis(positive(&value()?)?),
-            "--mempool-txs" => mempool = positive(&value()?)?,
+            "--tick-ms" => tick = Duration::from_millis(positive(&value()?).map_err(bad)?),
+            "--mempool-txs" => mempool = positive(&value()?).map_err(bad)?,
             "--lane-vote-epoch" => lane_vote_epoch = true,
-            "--served-mib" => served_mib = positive(&value()?)?,
-            _ => return Err(USAGE.into()),
+            "--served-mib" => served_mib = positive(&value()?).map_err(bad)?,
+            _ => return Err(usage(format!("unknown flag {arg}"))),
         }
     }
-    let genesis = genesis.ok_or(USAGE)?;
+    let genesis = genesis.ok_or_else(|| usage("--genesis is required"))?;
     let GenesisFile {
         gas,
         initial_height,
@@ -1019,14 +1085,28 @@ async fn run() -> std::result::Result<(), String> {
             })
         }
         (None, None, None, None) => None,
-        _ => return Err(USAGE.into()),
+        _ => {
+            return Err(usage(
+                "--validator-key, --validator-listen, --validator-addr and --evm-rpc \
+                 go together, with --data",
+            ))
+        }
     };
-    if dump.is_some() != app_hash.is_some()
-        || (dump.is_some() || restore.is_some()) && data.is_none()
-        || dump.is_some() && restore.is_some()
-        || snapshots.is_some() && (data.is_none() || matches!(backend, Backend::Changelog))
-    {
-        return Err(USAGE.into());
+    let conflict = if dump.is_some() != app_hash.is_some() {
+        Some("--import and --app-hash go together")
+    } else if (dump.is_some() || restore.is_some()) && data.is_none() {
+        Some("--import and --restore need --data")
+    } else if dump.is_some() && restore.is_some() {
+        Some("--import and --restore exclude each other")
+    } else if snapshots.is_some() && data.is_none() {
+        Some("--snapshots needs --data")
+    } else if snapshots.is_some() && matches!(backend, Backend::Changelog) {
+        Some("--snapshots needs --store redb")
+    } else {
+        None
+    };
+    if let Some(conflict) = conflict {
+        return Err(usage(conflict));
     }
     let (committee, mut peers, routes) = load(&config).map_err(|e| format!("{config}: {e}"))?;
     if let Some(address) = peer {
@@ -1041,23 +1121,26 @@ async fn run() -> std::result::Result<(), String> {
         .map_err(|e| format!("{}: {e}", genesis.display()))?;
     let mut network = Network::giga_testnet_0(gas.max_gas);
     let autobahn = fs::read(&config).map_err(|e| format!("{config}: {e}"))?;
-    network.evm.chain_id = evm_chain_id(&autobahn).map_err(|e| format!("{config}: {e}"))?;
-    network.alloc = Alloc::from_autobahn(&autobahn, initial_height)
-        .map_err(|e| format!("{config}: {e}"))?
-        .map(Arc::new);
+    let (chain_id, alloc) =
+        evm_genesis(&autobahn, initial_height).map_err(|e| format!("{config}: {e}"))?;
+    network.evm.chain_id = chain_id;
+    network.alloc = alloc.map(Arc::new);
     if network.alloc.is_some() {
         network.missing_account_balance = None;
     }
-    let release_names = match &release_names {
-        Some(file) => fs::read_to_string(file)
-            .map(|names| &*Box::leak(names.into_boxed_str()))
-            .map_err(|e| format!("{}: {e}", file.display()))?,
-        None => governance::RELEASE_NAMES,
+    network.governance = {
+        let names = release_names
+            .map(|file| fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display())))
+            .transpose()?;
+        governance::from_autobahn(
+            &autobahn,
+            names.as_deref().unwrap_or(governance::RELEASE_NAMES),
+            skip_upgrades,
+            test_upgrades,
+        )
+        .map_err(|e| format!("{config}: {e}"))?
+        .map(Arc::new)
     };
-    network.governance =
-        governance::from_autobahn(&autobahn, release_names, skip_upgrades, test_upgrades)
-            .map_err(|e| format!("{config}: {e}"))?
-            .map(Arc::new);
     let followed = fingerprint(&committee, first_road, &network);
     let genesis = Genesis {
         committee,
@@ -1134,7 +1217,9 @@ async fn run() -> std::result::Result<(), String> {
             chain.snapshots = Some(producer.map_err(|e| format!("{}: {e}", dir.display()))?);
         }
         let store: Arc<dyn Store> = Arc::from(store);
-        chain.recorder = Some(Arc::new(Recorder::spawn(store.clone())));
+        let recorder = Arc::new(Recorder::spawn(store.clone()));
+        let _ = METRICS.recorder.set(Arc::downgrade(&recorder));
+        chain.recorder = Some(recorder);
         chain.store = Some(store);
     }
     if chain.next == first_road && chain.state.is_empty() {
@@ -1145,19 +1230,22 @@ async fn run() -> std::result::Result<(), String> {
         None => seed(data.as_deref()),
     };
     let seed = seed.map_err(|e| format!("node key: {e}"))?;
+    let mut member = None;
     if let (Some(opts), Some(dir)) = (&validator, &data) {
         let epochs = Arc::new(chain.epochs.clone());
         let dir = dir.join("validator");
-        let node = validator::start(opts, &dir, seed, epochs, chain.next, &peers).await?;
+        let (node, running) =
+            validator::start(opts, &dir, seed, epochs, chain.next, &peers).await?;
         let _ = METRICS.validator.set(node.clone());
         chain.validator = Some(node);
+        member = Some(running);
     }
     METRICS.next_road.store(chain.next, Relaxed);
     METRICS.checked_road.store(chain.checked, Relaxed);
     if let Some(addr) = metrics {
         let listener = TcpListener::bind(&addr).await;
         let listener = listener.map_err(|e| format!("metrics on {addr}: {e}"))?;
-        tokio::spawn(metrics::serve(listener));
+        tokio::spawn(metrics::serve(listener, KEEP / 2));
     }
     let rpc = match forward {
         Some(url) => Rpc::forwarding(chain, &url)?,
@@ -1168,7 +1256,7 @@ async fn run() -> std::result::Result<(), String> {
             let (addr, server) = seth_rpc::serve(rpc.clone(), addr)
                 .await
                 .map_err(|e| format!("rpc on {addr}: {e}"))?;
-            println!("rpc on http://{addr} and ws://{addr}");
+            info!(%addr, "serving rpc over http and ws");
             Some(server)
         }
         None => None,
@@ -1183,7 +1271,7 @@ async fn run() -> std::result::Result<(), String> {
                 }
                 Halt::Peer(e) => {
                     METRICS.peer_switches.fetch_add(1, Relaxed);
-                    eprintln!("{}: {e}; trying the next validator", peer.address)
+                    warn!(peer = %peer.address, error = %e, "trying the next validator")
                 }
             }
             tokio::time::sleep(RECONNECT).await;
@@ -1192,22 +1280,43 @@ async fn run() -> std::result::Result<(), String> {
     };
     // Stopping between roads, once a running save is done, closes the
     // databases cleanly, so the next start need not check them.
-    tokio::select! {
+    let member_stopped = async {
+        match member {
+            Some(running) => running.await.unwrap_or_else(|e| format!("validator: {e}")),
+            None => std::future::pending().await,
+        }
+    };
+    let stopped = tokio::select! {
         halted = following => {
             if let Err(saving) = rpc.chain_mut().finish_save(true) {
-                eprintln!("saving: {saving:?}");
+                error!(error = ?saving, "saving");
             }
             return halted;
         }
-        _ = terminate.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
-    }
-    println!("stopping at road {}", rpc.chain().next);
+        why = member_stopped => Err(why),
+        _ = terminate.recv() => Ok(()),
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    };
+    info!(road = rpc.chain().next, "stopping");
     let saved = rpc.chain_mut().finish_save(true);
     let recorder = rpc.chain().recorder.clone();
     let recorded = recorder.map_or(Ok(()), |r| r.flush());
-    saved.map_err(|h| format!("{h:?}"))?;
-    recorded.map_err(|e| format!("recording roads: {e}"))
+    let done = saved
+        .map_err(|h| format!("{h:?}"))
+        .and(recorded.map_err(|e| format!("recording roads: {e}")));
+    stop_outcome(stopped, done)
+}
+
+/// Why the follower stopped, given why it began to and how its stop went,
+/// keeping both reasons when both failed.
+fn stop_outcome(
+    stopped: std::result::Result<(), String>,
+    done: std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    match (stopped, done) {
+        (Err(why), Err(e)) => Err(format!("{why}; then {e}")),
+        (stopped, done) => done.and(stopped),
+    }
 }
 
 /// Refuses to execute from an empty state at road `next` when `alloc` funds
@@ -1437,10 +1546,22 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                     if let Some(e) = failed.take() {
                         return Err(e);
                     }
-                    let road = roads
-                        .recv()
-                        .await
-                        .ok_or_else(|| invalid("road stream ended"))??;
+                    let road = match roads.try_recv() {
+                        Ok(road) => Some(road),
+                        Err(_) => {
+                            METRICS
+                                .idle_since
+                                .store(metrics::unix_now().unwrap_or(0), Relaxed);
+                            roads.recv().await
+                        }
+                    };
+                    // A stall ends the stream with an error; the idle mark
+                    // stays, so a stopped chain keeps the follower ready
+                    // while it moves to the next peer.
+                    if matches!(road, Some(Ok(_))) {
+                        METRICS.idle_since.store(0, Relaxed);
+                    }
+                    let road = road.ok_or_else(|| invalid("road stream ended"))??;
                     let road = keep_proving(rpc, road);
                     rpc.chain().plan(road)
                 }
@@ -1475,10 +1596,11 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 }
                 if logged.elapsed() >= LOG_INTERVAL {
                     let rate = (chain.next - logged_road) as f64 / logged.elapsed().as_secs_f64();
-                    println!(
-                        "road {}: app hash matches the committee up to road {} ({rate:.0} roads/s)",
-                        chain.next - 1,
-                        chain.checked
+                    info!(
+                        road = chain.next - 1,
+                        checked = chain.checked,
+                        roads_per_sec = rate.round(),
+                        "app hash matches the committee"
                     );
                     (logged, logged_road) = (Instant::now(), chain.next);
                 }
@@ -1581,6 +1703,16 @@ mod tests {
             assert!(ahead.is_none());
             sequential.extend(sealed).unwrap();
         }
+        let stages = || {
+            let n = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed);
+            [
+                &METRICS.plan_nanos,
+                &METRICS.seal_nanos,
+                &METRICS.apply_nanos,
+            ]
+            .map(n)
+        };
+        let before = stages();
         let mut pipelined = chain();
         let mut planned = pipelined.plan(road(&pipelined, 9));
         for height in 10..12 {
@@ -1590,6 +1722,11 @@ mod tests {
         }
         let (sealed, _) = pipelined.seal(planned, None);
         pipelined.extend(sealed).unwrap();
+        let after = stages();
+        assert!(
+            before.iter().zip(&after).all(|(b, a)| a > b),
+            "{before:?} {after:?}"
+        );
         assert_eq!(pipelined.tip, sequential.tip);
         assert_eq!(pipelined.next, 12);
         assert_eq!(pipelined.state.checksum(), sequential.state.checksum());
@@ -1806,9 +1943,10 @@ mod tests {
                 let want = chain
                     .state
                     .account(address)
+                    .unwrap()
                     .or_else(|| chain.absent(address));
                 let want = want.map_or(U256::ZERO, |info| info.balance);
-                assert_eq!(gate.balance(address), want, "{address}");
+                assert_eq!(gate.balance(address).unwrap(), want, "{address}");
             }
         };
         let rows = [
@@ -1911,6 +2049,9 @@ mod tests {
         let balance = call("eth_getBalance", rpc_params![from.clone(), "latest"]);
         let nines = U256::from_be_bytes([9; 32]);
         assert_eq!(balance.await.unwrap(), json!(format!("{nines:#x}")));
+        // Other tests refuse transactions too, so this one sees its own as a floor.
+        let refused = METRICS.refused.load(Relaxed);
+        let refuse_nanos = METRICS.refuse_nanos.load(Relaxed);
         let sent = call("eth_sendRawTransaction", rpc_params![raw(3)]).await;
         assert!(sent.is_ok(), "{sent:?}");
         let again = call("eth_sendRawTransaction", rpc_params![raw(3)]).await;
@@ -1928,6 +2069,8 @@ mod tests {
             "{short}"
         );
         assert_eq!(count("pending").await.unwrap(), json!("0x4"));
+        assert!(METRICS.refused.load(Relaxed) >= refused + 3);
+        assert!(METRICS.refuse_nanos.load(Relaxed) > refuse_nanos);
         release.0.send(()).unwrap();
         holder.join().unwrap();
         let hash = alloy_primitives::keccak256(transfer(&key, 3)).0;
@@ -1949,7 +2092,20 @@ mod tests {
         };
         assert_eq!(node.submit(tx(0), 0, next), Err(Refused::Stale));
         assert_eq!(node.pending_nonce(&[2; 20], 0, next), None);
+        let (waiting, admitted) = node.mempool_counts();
         assert_eq!(node.submit(tx(0), 0, next + 1), Ok(()));
+        assert_eq!(node.mempool_counts(), (waiting + 1, admitted + 1));
+        let rows = metrics::validator_rows(&node);
+        let row = format!("seth_validator_admitted_total {}\n", admitted + 1);
+        assert!(rows.contains(&row), "{rows}");
+        let (epoch, road, view) = node.view();
+        for row in [
+            format!("seth_validator_epoch {epoch}\n"),
+            format!("seth_validator_view_road {road}\n"),
+            format!("seth_validator_view {view}\n"),
+        ] {
+            assert!(rows.contains(&row), "{row} in {rows}");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1973,6 +2129,27 @@ mod tests {
             state: h,
             bud: h,
             receipts: h,
+        }
+    }
+
+    #[test]
+    fn a_stop_reports_why_it_began_and_how_it_went() {
+        let (ok, err) = (Ok(()), |e: &str| Err(e.to_string()));
+        for (stopped, done, want) in [
+            (ok.clone(), ok.clone(), ok.clone()),
+            (
+                err("validator stopped"),
+                ok.clone(),
+                err("validator stopped"),
+            ),
+            (ok.clone(), err("saving"), err("saving")),
+            (
+                err("validator stopped"),
+                err("saving"),
+                err("validator stopped; then saving"),
+            ),
+        ] {
+            assert_eq!(stop_outcome(stopped, done), want);
         }
     }
 
@@ -2121,8 +2298,87 @@ mod tests {
         assert_eq!(positive::<u64>("50"), Ok(50));
         assert_eq!(positive::<usize>("10000"), Ok(10_000));
         for bad in ["0", "-1", "", "5ms", "18446744073709551616"] {
-            assert_eq!(positive::<u64>(bad), Err(USAGE), "{bad}");
+            assert_eq!(positive::<u64>(bad), Err("takes a number above 0"), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_due_upgrade_halts_before_extending_the_chain() {
+        use seth_engine::{Env, HookError, NativeCall, NativeOutcome, NativeState};
+        use seth_gov::{gov::Electorate, Governance};
+
+        struct Schedule<'a>(&'a upgrade::Plan);
+
+        impl Natives for Schedule<'_> {
+            fn addresses(&self) -> &[Address] {
+                NoNatives.addresses()
+            }
+            fn required_gas(&self, address: Address, input: &[u8]) -> u64 {
+                NoNatives.required_gas(address, input)
+            }
+            fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
+                NoNatives.run(call, state)
+            }
+            fn begin_block(
+                &self,
+                env: &Env,
+                state: &mut dyn NativeState,
+            ) -> std::result::Result<(), HookError> {
+                upgrade::schedule(state, env.number, self.0)?;
+                Ok(())
+            }
+        }
+
+        let mut chain = chain();
+        let due = upgrade::Plan {
+            name: "v9.9".into(),
+            height: chain.next,
+            info: b"binaries".to_vec(),
+        };
+        let env = Env {
+            chain_id: chain.network.evm.chain_id,
+            spec: chain.network.evm.spec,
+            number: due.height - 1,
+            timestamp: 1_700_000_000,
+            gas_limit: chain.network.gas_limit,
+            coinbase: Address::ZERO,
+            base_fee: 0,
+            prevrandao: Default::default(),
+            parent_hash: Default::default(),
+        };
+        let seeded = seth_engine::begin_block(&env, &chain.state.view(), &Schedule(&due)).unwrap();
+        let writes: Vec<_> = seeded[&upgrade::ADDRESS]
+            .storage
+            .iter()
+            .map(|(key, value)| Write {
+                key: storage_key(&upgrade::ADDRESS.into_array(), &key.to_be_bytes()).to_vec(),
+                value: Some(value.to_be_bytes::<32>().to_vec()),
+            })
+            .collect();
+        chain.state.apply(env.number, &writes).unwrap();
+        chain.network.governance = Some(Arc::new(Governance::new(
+            Default::default(),
+            Electorate::new([]),
+            Default::default(),
+        )));
+
+        let before = (chain.tip, chain.state.checksum());
+        let decoded = decode(
+            &chain.network,
+            Block {
+                height: due.height,
+                timestamp: env.timestamp + 1,
+                hash: [9; 32],
+                txs: vec![],
+            },
+        );
+        let (sealed, _) = chain.seal(chain.plan(decoded), None);
+        assert!(matches!(
+            chain.extend(sealed),
+            Err(Halt::Upgrade { plan, block }) if plan == due && block == due.height
+        ));
+        assert_eq!(chain.next, due.height);
+        assert_eq!((chain.tip, chain.state.checksum()), before);
     }
 
     #[test]
@@ -2260,7 +2516,7 @@ mod tests {
             assert_eq!(chain.state.checksum(), want.checksum());
             for write in blocks.iter().flatten() {
                 let key = flat::physical_key("evm", &write.key).1;
-                assert_eq!(chain.state.row(&key), want.row(&key));
+                assert_eq!(chain.state.row(&key).unwrap(), want.row(&key).unwrap());
             }
             let changed = chain.state.changes().count();
             assert_eq!(
@@ -2287,10 +2543,10 @@ mod tests {
         assert_eq!(state.checksum(), want.checksum());
         assert_eq!(state.changes().count(), 0);
         for (key, row) in &want.entries() {
-            assert_eq!(state.row(key).as_deref(), Some(row));
+            assert_eq!(state.row(key).unwrap().as_deref(), Some(row));
         }
-        assert_eq!(state.storage(&account, &[1; 32]), [0; 32]);
-        assert_eq!(state.storage(&account, &[2; 32]), [3; 32]);
+        assert_eq!(state.storage(&account, &[1; 32]).unwrap(), [0; 32]);
+        assert_eq!(state.storage(&account, &[2; 32]).unwrap(), [3; 32]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2352,6 +2608,11 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir, Retention::ALL).unwrap());
         let recorder = Recorder::spawn(store.clone());
+        let recorded = || {
+            let m = &METRICS;
+            (m.record_roads.load(Relaxed), m.record_bytes.load(Relaxed))
+        };
+        let before = recorded();
         let roads: Vec<_> = (2..=5).map(road).collect();
         for road in &roads {
             recorder.push(road.clone(), 4).unwrap();
@@ -2364,6 +2625,9 @@ mod tests {
             }
         }
         recorder.flush().unwrap();
+        assert_eq!(recorder.status(), (0, false));
+        let after = recorded();
+        assert!(after.0 >= before.0 + 4 && after.1 > before.1);
         assert!(recorder.road(5).is_none());
         for road in &roads {
             let kept = road.number >= 4;

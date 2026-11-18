@@ -52,6 +52,58 @@ jobs:
       - name: Run conformance
         run: scripts/conformance.sh
 
+  # Checks dependencies against RustSec advisories, licenses and sources.
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout seth
+        uses: actions/checkout@v4
+
+      - name: Run cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@c3bbe7e4e3f7baeee1a3dd9aec0a3b2aded580fb # v2.1.1
+
+      - name: Run cargo-deny on the fuzz lockfile
+        uses: EmbarkStudios/cargo-deny-action@c3bbe7e4e3f7baeee1a3dd9aec0a3b2aded580fb # v2.1.1
+        with:
+          manifest-path: fuzz/Cargo.toml
+          command: check advisories sources
+
+  # Runs each wire decoder fuzz target briefly.
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout seth
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-17
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz@0.13.2
+
+      - name: Run fuzz targets
+        working-directory: fuzz
+        run: |
+          targets=$(cargo fuzz list)
+          test -n "$targets"
+          for target in $targets; do
+            cargo fuzz run "$target" -- -max_total_time=30
+          done
+
+      - name: Upload crash inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+
   # Runs the NEON lattice entry hash on aarch64, which `check` cannot reach.
   aarch64:
     runs-on: ubuntu-24.04-arm

@@ -15,6 +15,13 @@ pub struct Stats {
     pub prepare_votes: AtomicU64,
     pub commit_votes: AtomicU64,
     pub timeout_votes: AtomicU64,
+    /// Lane blocks asked of peers, and the time their answers took.
+    pub fetches: AtomicU64,
+    pub fetch_nanos: AtomicU64,
+    /// Asked lane blocks a peer did not have, or sent unlike their headers.
+    pub fetch_misses: AtomicU64,
+    /// Asked lane blocks that timed out or failed on the connection.
+    pub fetch_failures: AtomicU64,
     /// Roads finalised.
     pub roads: AtomicU64,
     /// The last road finalised.

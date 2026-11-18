@@ -5,6 +5,7 @@
 //! epoch to the next as consensus finalises the last road of each.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::io::{Error, ErrorKind, Result};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -474,8 +475,27 @@ fn road_of(qc: &CommitQc) -> Option<u64> {
     qc.vote.as_ref()?.header.as_ref()?.index
 }
 
-/// Refuses to move from `from` to `to` if that changes the lanes, which a
-/// member cannot follow yet. A restart refuses it too.
+/// The validator cannot continue signing because the epoch changes its lanes.
+#[derive(Debug)]
+pub struct UnsupportedLaneChange {
+    /// The epoch the validator tried to enter.
+    pub epoch: u64,
+}
+
+impl fmt::Display for UnsupportedLaneChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the lanes change in epoch {}, which this member cannot follow yet; \
+             start the node without its validator key to keep following the chain",
+            self.epoch
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedLaneChange {}
+
+/// Checks that the validator can continue using its existing lanes.
 fn same_lanes(from: &Epoch, to: &Epoch) -> Result<()> {
     let lanes = |e: &Epoch| -> Vec<_> {
         e.committee
@@ -485,11 +505,7 @@ fn same_lanes(from: &Epoch, to: &Epoch) -> Result<()> {
             .collect()
     };
     if lanes(from) != lanes(to) {
-        return Err(other(format!(
-            "the lanes change in epoch {}, which this member cannot follow yet; \
-             start the node without its validator key to keep following the chain",
-            to.index
-        )));
+        return Err(Error::other(UnsupportedLaneChange { epoch: to.index }));
     }
     Ok(())
 }
@@ -576,10 +592,11 @@ impl Node {
             // predecessor to check it against by then.
             let parent = restored_parent(stored, &qcs, lane, next)?.unwrap_or_else(|| {
                 if next > 0 && m.key == key {
-                    eprintln!(
-                        "warning: no stored block, CommitQC or saved parent names block {} of lane {}: block {next} chains to a zero parent",
-                        next - 1,
-                        hex(&m.key)
+                    tracing::warn!(
+                        missing = next - 1,
+                        block = next,
+                        lane = hex(&m.key),
+                        "no stored block, CommitQC or saved parent names the missing block, so the block chains to a zero parent"
                     );
                 }
                 Hash::default()
@@ -714,10 +731,7 @@ impl Node {
                 if st.unserved.len() <= MAX_UNSERVED && st.unserved_bytes <= st.max_unserved_bytes {
                     break;
                 }
-                eprintln!(
-                    "warning: road {} is not served: a lane block in it is missing",
-                    u.index
-                );
+                tracing::warn!(road = u.index, "not served: a lane block in it is missing");
             }
             let u = st.unserved.pop_front().expect("a road is waiting");
             st.unserved_bytes -= u.bytes();
@@ -726,10 +740,7 @@ impl Node {
                 continue;
             };
             if let Err(e) = self.lock_served().push_road(u.index, full, u.blocks) {
-                eprintln!(
-                    "warning: road {} is not written to the served log: {e}",
-                    u.index
-                );
+                tracing::warn!(road = u.index, error = %e, "not written to the served log");
             }
             added = true;
         }
@@ -768,6 +779,26 @@ impl Node {
         &self.stats
     }
 
+    /// The transactions waiting in this member's mempool, and those it has
+    /// taken since it opened.
+    pub fn mempool_counts(&self) -> (usize, u64) {
+        let mempool = self.lock_mempool();
+        (mempool.len(), mempool.admitted())
+    }
+
+    /// The epoch, road and number of the view consensus is in.
+    pub fn view(&self) -> (u64, u64, u64) {
+        let view = self.lock().consensus.view();
+        (view.epoch, view.index, view.number)
+    }
+
+    /// The finalised roads waiting for their lane blocks before this member
+    /// serves them, and the encoded size of the blocks they hold.
+    pub fn unserved(&self) -> (usize, usize) {
+        let st = self.lock();
+        (st.unserved.len(), st.unserved_bytes)
+    }
+
     /// Whether `key` is in the committee of the road being decided.
     pub fn is_member(&self, key: &[u8; 32]) -> bool {
         self.committee().member(key).is_some()
@@ -802,6 +833,15 @@ impl Node {
     /// executed state.
     pub fn executed(&self, road: u64, nonce: impl Fn(&[u8; 20]) -> u64) {
         self.lock_mempool().executed(road, nonce);
+    }
+
+    /// Records an executed road using fallible reads from its state.
+    pub fn try_executed<E>(
+        &self,
+        road: u64,
+        nonce: impl Fn(&[u8; 20]) -> std::result::Result<u64, E>,
+    ) -> std::result::Result<(), E> {
+        self.lock_mempool().try_executed(road, nonce)
     }
 
     /// Signs and sends this member's app vote for the executed, durable `road`.
@@ -897,7 +937,7 @@ impl Node {
         }));
         let road = served_road(st, index, &qc);
         if !road.complete() {
-            eprintln!("warning: road {index} waits for a lane block from another member");
+            tracing::debug!(road = index, "waits for a lane block from another member");
         }
         st.unserved_bytes += road.bytes();
         st.unserved.push_back(road);
@@ -1323,10 +1363,19 @@ impl Node {
             if held.get(offset).copied().unwrap_or(false) {
                 continue;
             }
+            let started = Instant::now();
             let got = tokio::time::timeout(ASK_PEER, giga::get_block(mux, index, offset as u64));
-            if let Some(b) = got.await.map_err(other)?? {
-                if verify_block(&b, &want).is_ok() {
+            let got = got.await.map_err(other).and_then(|got| got);
+            Stats::bump(&self.stats.fetches);
+            Stats::add(&self.stats.fetch_nanos, started.elapsed());
+            match got {
+                Ok(Some(b)) if verify_block(&b, &want).is_ok() => {
                     self.keep_block(index, full.headers.len(), offset, b);
+                }
+                Ok(_) => Stats::bump(&self.stats.fetch_misses),
+                Err(e) => {
+                    Stats::bump(&self.stats.fetch_failures);
+                    return Err(e);
                 }
             }
         }
@@ -1531,7 +1580,7 @@ impl Node {
                         let _ = before.await;
                     }
                     if let Err(e) = node.hold(written).await {
-                        eprintln!("lane block not held: {e}");
+                        tracing::warn!(error = %e, "lane block not held");
                     }
                     drop(done);
                 });
@@ -2467,6 +2516,10 @@ mod tests {
         let m = member.clone();
         let _fill = tokio::spawn(async move { drop(m.fill_from(&mux).await) });
         until_served(&member, index, &want).await;
+        let fetches = member.stats.fetches.load(Relaxed);
+        assert!(fetches >= want.len() as u64, "{fetches}");
+        assert!(member.stats.fetch_nanos.load(Relaxed) > 0);
+        assert_eq!(member.stats.fetch_failures.load(Relaxed), 0);
     }
 
     /// A member that gives up a road with a missing lane block does not
@@ -2488,6 +2541,8 @@ mod tests {
             }));
         member.serve_known(&mut st);
         assert_eq!(st.unserved.front().map(|u| u.index), Some(index + 1));
+        drop(st);
+        assert_eq!(member.unserved(), (MAX_UNSERVED, 0));
         assert_eq!(member.lock_served().next(), None);
     }
 
@@ -2717,6 +2772,8 @@ mod tests {
             panic!("opened past a lane change");
         };
         assert!(e.to_string().contains("the lanes change in epoch 1"), "{e}");
+        assert_eq!(e.kind(), ErrorKind::Other);
+        assert_eq!(e.downcast::<UnsupportedLaneChange>().unwrap().epoch, 1);
     }
 
     #[test]

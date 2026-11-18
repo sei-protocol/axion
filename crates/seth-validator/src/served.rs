@@ -122,9 +122,10 @@ impl Served {
             record: encoded,
             first: self.roads.front().map_or(index, |(r, ..)| *r),
         };
-        let (tx, _) = self.writes.as_ref().expect("the log thread runs");
-        tx.send(write)
-            .map_err(|_| Error::other("the served log thread stopped"))
+        match &self.writes {
+            Some((tx, _)) if tx.send(write).is_ok() => Ok(()),
+            _ => Err(Error::other("the served log thread stopped")),
+        }
     }
 
     /// Holds road `index`, dropping the roads held unless it follows them.

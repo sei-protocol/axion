@@ -67,6 +67,8 @@ pub const MAX_CONNECTIONS: u32 = 2_000;
 pub const MAX_REQUEST_BODY: u32 = 5 * 1024 * 1024;
 /// The most calls one batch request carries, geth's default.
 pub const MAX_BATCH: u32 = 1_000;
+/// The largest raw transaction `eth_sendRawTransaction` takes, geth's limit.
+pub const MAX_RAW_TX: usize = 128 * 1024;
 
 /// How long a forwarded transaction may wait for the server it goes to.
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -748,7 +750,14 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         }
     })?;
     module.register_async_method("eth_sendRawTransaction", |params, rpc, _| async move {
-        let raw = bytes(arg(&args(&params), 0)?)?;
+        let given = args(&params);
+        let raw = arg(&given, 0)?;
+        let size = text(raw)?.len() / 2;
+        if size > MAX_RAW_TX {
+            let refusal = format!("oversized data: transaction size {size}, limit {MAX_RAW_TX}");
+            return Err(failed(refusal));
+        }
+        let raw = bytes(raw)?;
         match &rpc.forward {
             Some(client) => forward(client, &raw).await,
             None => {

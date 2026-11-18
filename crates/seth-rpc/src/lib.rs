@@ -551,7 +551,7 @@ fn balance(chain: &dyn Chain, address: Address) -> U256 {
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMethodError> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 18] = [
+    let methods: [(&'static str, Method); 17] = [
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
@@ -559,7 +559,6 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
             Ok(json!(node.chain().chain_id.to_string()))
         }),
         ("eth_chainId", |node, _| Ok(quantity(node.chain().chain_id))),
-        ("eth_syncing", |_, _| Ok(json!(false))),
         ("eth_blockNumber", |node, _| {
             Ok(quantity(node.head().number))
         }),
@@ -639,6 +638,14 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         }),
         ("eth_accounts", |_, _| Ok(json!([]))),
     ];
+    for (method, message) in [
+        ("eth_syncing", "eth_syncing is not supported on Sei EVM RPC"),
+        ("eth_blobBaseFee", "blobs not supported on this chain"),
+    ] {
+        module.register_method(method, move |params, _, _| {
+            unsupported_without_args(&params, message)
+        })?;
+    }
     for (name, method) in methods {
         module.register_async_method(name, move |params: Params, rpc, _| {
             let args = args(&params);
@@ -880,6 +887,20 @@ fn arg(args: &[Value], index: usize) -> Result<&Value, ErrorObjectOwned> {
 
 fn invalid(message: impl Into<String>) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(-32602, message, None::<()>)
+}
+
+/// Rejects a parameterless method with the same argument and endpoint errors as seid.
+fn unsupported_without_args(params: &Params, message: &str) -> RpcResult {
+    let raw = params.as_str().unwrap_or("null");
+    if raw != "null" {
+        let rest = raw
+            .strip_prefix('[')
+            .ok_or_else(|| invalid("non-array args"))?;
+        if !rest.trim_start().starts_with(']') {
+            return Err(invalid("too many arguments, want at most 0"));
+        }
+    }
+    Err(failed(message))
 }
 
 fn failed(message: impl Into<String>) -> ErrorObjectOwned {

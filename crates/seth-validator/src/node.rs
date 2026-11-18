@@ -580,10 +580,10 @@ impl Node {
             // predecessor to check it against by then.
             let parent = restored_parent(stored, &qcs, lane, next)?.unwrap_or_else(|| {
                 if next > 0 && m.key == key {
-                    eprintln!(
-                        "warning: no stored block, CommitQC or saved parent names block {} of lane {}: block {next} chains to a zero parent",
-                        next - 1,
-                        hex(&m.key)
+                    tracing::warn!(
+                        block = next - 1,
+                        lane = hex(&m.key),
+                        "no stored block, CommitQC or saved parent names the block, so the next chains to a zero parent"
                     );
                 }
                 Hash::default()
@@ -711,10 +711,7 @@ impl Node {
                 if st.unserved.len() <= MAX_UNSERVED && st.unserved_bytes <= st.max_unserved_bytes {
                     break;
                 }
-                eprintln!(
-                    "warning: road {} is not served: a lane block in it is missing",
-                    u.index
-                );
+                tracing::warn!(road = u.index, "not served: a lane block in it is missing");
             }
             let u = st.unserved.pop_front().expect("a road is waiting");
             st.unserved_bytes -= u.bytes();
@@ -723,10 +720,7 @@ impl Node {
                 continue;
             };
             if let Err(e) = self.lock_served().push_road(u.index, full, u.blocks) {
-                eprintln!(
-                    "warning: road {} is not written to the served log: {e}",
-                    u.index
-                );
+                tracing::warn!(road = u.index, error = %e, "not written to the served log");
             }
             added = true;
         }
@@ -910,7 +904,7 @@ impl Node {
         }));
         let road = served_road(st, index, &qc);
         if !road.complete() {
-            eprintln!("warning: road {index} waits for a lane block from another member");
+            tracing::debug!(road = index, "waits for a lane block from another member");
         }
         st.unserved_bytes += road.bytes();
         st.unserved.push_back(road);
@@ -1521,7 +1515,7 @@ impl Node {
                         let _ = before.await;
                     }
                     if let Err(e) = node.hold(written).await {
-                        eprintln!("lane block not held: {e}");
+                        tracing::warn!(error = %e, "lane block not held");
                     }
                     drop(done);
                 });

@@ -6,7 +6,9 @@ mod filters;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
@@ -113,8 +115,9 @@ pub struct Block {
 /// Admits transactions and reads the head state's nonces and balances
 /// without the chain, so none of them waits while the chain is extended.
 pub trait Admission: Send + Sync {
-    /// Why a transaction sent now is refused before it is decoded, if it is.
-    fn refusal(&self) -> Option<&'static str>;
+    /// Waits until a transaction sent now may be decoded, or says why it is
+    /// refused.
+    fn refusal(&self) -> Pin<Box<dyn Future<Output = Option<&'static str>> + Send + '_>>;
     /// As [`Chain::owner`].
     fn owner(&self, sender: &[u8; 20]) -> Option<String>;
     /// As [`Chain::submit`], for a transaction the RPC took at `started`.
@@ -783,7 +786,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
             Some(client) => forward(client, &raw).await,
             None => {
                 let refusal = match &rpc.admission {
-                    Some(admission) => admission.refusal(),
+                    Some(admission) => admission.refusal().await,
                     None => rpc.chain().refusal(),
                 };
                 if let Some(refusal) = refusal {

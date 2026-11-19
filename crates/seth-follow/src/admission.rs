@@ -3,11 +3,13 @@
 //! while it extends or saves.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::iter;
+use std::pin::Pin;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, U256};
 use seth_engine::{InvalidTransaction, SpecId};
@@ -321,18 +323,29 @@ fn counted(
 }
 
 /// Why a transaction is refused while this member's mempool is full.
-pub const FULL: &str = "the lane's mempool cannot take it";
+pub const FULL: &str = "mempool is full";
+
+/// The longest a transaction waits for room in a full mempool, short of the
+/// time clients and forwarding members give a request.
+const ROOM_WAIT: Duration = Duration::from_secs(5);
 
 impl seth_rpc::Admission for Gate {
-    fn refusal(&self) -> Option<&'static str> {
-        let Some(node) = &self.validator else {
-            return Some(REFUSAL);
-        };
-        // Refusing before decoding saves recovering the sender, which costs
-        // more than the rest of admission, of every transaction offered again.
-        node.mempool_at_capacity().then(|| {
-            METRICS.refused(Instant::now());
-            FULL
+    fn refusal(&self) -> Pin<Box<dyn Future<Output = Option<&'static str>> + Send + '_>> {
+        Box::pin(async move {
+            let Some(node) = &self.validator else {
+                return Some(REFUSAL);
+            };
+            // Waiting before decoding costs no recovery of the sender.
+            match node.room(ROOM_WAIT).await {
+                Ok(waited) => {
+                    METRICS.waited_for_room(waited);
+                    None
+                }
+                Err(why) => {
+                    METRICS.no_room(why);
+                    Some(FULL)
+                }
+            }
         })
     }
 

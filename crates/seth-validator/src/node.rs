@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{Error, ErrorKind, Result};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -27,7 +27,7 @@ use seth_p2p::verify::{
 };
 use seth_p2p::{ed25519, serve::Validator};
 use seth_wal::{Log, Syncer};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, oneshot, watch, Notify};
 
 use crate::app::{self, AppVotes};
 use crate::blocks::{hex, Blocks, Stored};
@@ -341,6 +341,8 @@ pub struct Node {
     /// Apart from `state`, so admission does not wait for consensus. Taken
     /// after `state` when both are held.
     mempool: Mutex<Mempool>,
+    /// Transactions waiting for room in `mempool` while it is full.
+    room: Room,
     /// Each lane's blocks on disk. Taken only under the state lock, and kept
     /// past it to append, so blocks are appended in the order the state took
     /// them. Lock order: the state lock, then this one. Nothing takes the
@@ -752,6 +754,7 @@ impl Node {
             state: Mutex::new(state),
             committee,
             mempool: Mutex::new(Mempool::new(cfg.limits, cfg.mempool)),
+            room: Room::new(cfg.mempool),
             blocks: Mutex::new(blocks),
             stats: Stats::default(),
             changed: watch::channel(0).0,
@@ -940,8 +943,49 @@ impl Node {
     }
 
     /// Whether this member's mempool holds as many transactions as it can.
-    pub fn mempool_at_capacity(&self) -> bool {
+    fn mempool_at_capacity(&self) -> bool {
         self.lock_mempool().at_capacity()
+    }
+
+    /// Waits, behind the transactions already waiting and for at most
+    /// `limit`, until this member's mempool has room, and returns how long
+    /// that took. Only the mempool lock is taken, a moment at a time.
+    pub async fn room(&self, limit: Duration) -> std::result::Result<Duration, NoRoom> {
+        let room = &self.room;
+        if room.waiting.load(Relaxed) == 0 && !self.mempool_at_capacity() {
+            return Ok(Duration::ZERO);
+        }
+        let _waiting = Waiting(&room.waiting);
+        if room.waiting.fetch_add(1, Relaxed) >= room.cap {
+            return Err(NoRoom::Waiters);
+        }
+        let started = Instant::now();
+        let wait = async {
+            let _turn = room.turn.lock().await;
+            loop {
+                let drained = room.drained.notified();
+                tokio::pin!(drained);
+                drained.as_mut().enable();
+                if !self.mempool_at_capacity() {
+                    return;
+                }
+                drained.await;
+            }
+        };
+        tokio::time::timeout(limit, wait)
+            .await
+            .map_err(|_| NoRoom::Timeout)?;
+        Ok(started.elapsed())
+    }
+
+    /// Transactions waiting for room in this member's full mempool.
+    pub fn room_waiting(&self) -> usize {
+        self.room.waiting.load(Relaxed)
+    }
+
+    /// Wakes the transaction waiting for room, once the mempool has drained.
+    fn mempool_drained(&self) {
+        self.room.drained.notify_waiters();
     }
 
     /// Queues a transaction for this member's lane. `executed` is its
@@ -966,6 +1010,7 @@ impl Node {
     /// executed state.
     pub fn executed(&self, road: u64, nonce: impl Fn(&[u8; 20]) -> u64) {
         self.lock_mempool().executed(road, nonce);
+        self.mempool_drained();
     }
 
     /// Records an executed road using fallible reads from its state.
@@ -974,7 +1019,9 @@ impl Node {
         road: u64,
         nonce: impl Fn(&[u8; 20]) -> std::result::Result<u64, E>,
     ) -> std::result::Result<(), E> {
-        self.lock_mempool().try_executed(road, nonce)
+        let executed = self.lock_mempool().try_executed(road, nonce);
+        self.mempool_drained();
+        executed
     }
 
     /// Signs and sends this member's app vote for the executed, durable `road`.
@@ -1358,6 +1405,7 @@ impl Node {
                 if !mempool.is_empty() && st.lanes.has_capacity() && has_room(st) {
                     let payload = mempool.seal(SystemTime::now());
                     drop(mempool);
+                    self.mempool_drained();
                     let block = st.lanes.produce(payload).map_err(other)?;
                     let header = block.msg.as_ref().and_then(|b| b.header.as_ref());
                     let n = header.and_then(|h| h.block_number).unwrap_or_default();
@@ -1992,6 +2040,46 @@ pub async fn serve(mux: &Mux, from: [u8; 32], node: Arc<Node>) -> Result<()> {
     serve::serve_validator(mux, from, node.clone()).await
 }
 
+/// Why a transaction found no room in a full mempool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoRoom {
+    /// As many transactions as the mempool holds were already waiting.
+    Waiters,
+    /// The mempool stayed full for as long as the transaction could wait.
+    Timeout,
+}
+
+/// Transactions waiting for room in a full mempool, let in in arrival order.
+struct Room {
+    /// Notified whenever the mempool drains.
+    drained: Notify,
+    /// Held by the first waiter, so the others queue for it in arrival order.
+    turn: tokio::sync::Mutex<()>,
+    waiting: AtomicUsize,
+    /// The most transactions that may wait.
+    cap: usize,
+}
+
+impl Room {
+    fn new(cap: usize) -> Self {
+        Self {
+            drained: Notify::new(),
+            turn: tokio::sync::Mutex::new(()),
+            waiting: AtomicUsize::new(0),
+            cap,
+        }
+    }
+}
+
+/// Counts a transaction as waiting until dropped, as when its request is.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     mod crash_matrix;
@@ -2232,6 +2320,71 @@ mod tests {
             up.push((n, tasks));
         }
         up
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_for_room_in_a_full_mempool() {
+        let net = Net::new();
+        let n = Node::open(Config {
+            mempool: 2,
+            ..net.config(0)
+        })
+        .unwrap();
+        let fill = |senders: std::ops::Range<u8>| {
+            for s in senders {
+                let tx = Tx {
+                    raw: vec![s],
+                    sender: [s; 20],
+                    nonce: 0,
+                    gas_wanted: 21_000,
+                    gas_estimated: 21_000,
+                };
+                n.submit(tx, 0, 0).unwrap();
+            }
+        };
+        let (order, mut let_in) = tokio::sync::mpsc::unbounded_channel();
+        let wait = |i: u8| {
+            let (n, order) = (n.clone(), order.clone());
+            tokio::spawn(async move {
+                let room = n.room(Duration::from_secs(5)).await;
+                order.send(i).unwrap();
+                room
+            })
+        };
+        let waiting = |count: usize| {
+            let n = n.clone();
+            async move {
+                while n.room_waiting() != count {
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+        assert_eq!(n.room(Duration::from_secs(5)).await, Ok(Duration::ZERO));
+
+        // Waiters are let in in arrival order once the pool drains.
+        fill(1..3);
+        let first = wait(1);
+        waiting(1).await;
+        // Once one waits, a request queues behind it even with room.
+        n.lock_mempool().seal(SystemTime::now());
+        let second = wait(2);
+        waiting(2).await;
+        // No more may wait than the pool holds.
+        assert_eq!(n.room(Duration::from_secs(5)).await, Err(NoRoom::Waiters));
+        n.mempool_drained();
+        assert_eq!(let_in.recv().await, Some(1));
+        assert_eq!(let_in.recv().await, Some(2));
+        assert!(first.await.unwrap().is_ok() && second.await.unwrap().is_ok());
+        assert_eq!(n.room_waiting(), 0);
+
+        // A waiter gives up once its wait runs out, and one dropped while
+        // waiting no longer counts.
+        fill(3..5);
+        assert_eq!(n.room(Duration::from_secs(5)).await, Err(NoRoom::Timeout));
+        let dropped = wait(3);
+        waiting(1).await;
+        dropped.abort();
+        waiting(0).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

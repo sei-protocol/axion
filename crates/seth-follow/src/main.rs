@@ -895,7 +895,7 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn refusal(&self) -> Option<&'static str> {
-        self.gate().refusal()
+        self.validator.is_none().then_some(REFUSAL)
     }
 
     fn owner(&self, sender: &[u8; 20]) -> Option<String> {
@@ -2310,7 +2310,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_before_decoding_while_the_lane_mempool_is_full() {
+    async fn refuses_as_full_when_no_room_comes_in_time() {
         use seth_rpc::Admission;
         use seth_validator::mempool::{Limits, Tx};
         use seth_validator::node::{Config, Node};
@@ -2341,7 +2341,7 @@ mod tests {
         .unwrap();
         chain.validator = Some(node.clone());
         let gate = chain.gate();
-        assert_eq!(gate.refusal(), None);
+        assert_eq!(gate.refusal().await, None);
         let tx = Tx {
             raw: vec![1],
             sender: [2; 20],
@@ -2350,7 +2350,10 @@ mod tests {
             gas_estimated: 21_000,
         };
         node.submit(tx, 0, chain.next).unwrap();
-        assert_eq!(gate.refusal(), Some(crate::admission::FULL));
+        tokio::time::pause();
+        let timed_out = METRICS.no_room_timeout.load(Relaxed);
+        assert_eq!(gate.refusal().await, Some(crate::admission::FULL));
+        assert_eq!(METRICS.no_room_timeout.load(Relaxed), timed_out + 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

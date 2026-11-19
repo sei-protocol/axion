@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use seth_validator::node::{Heard, Node};
+use seth_validator::node::{Heard, NoRoom, Node};
 use seth_validator::stats::LockTimes;
 
 use crate::recorder::Recorder;
@@ -70,6 +70,11 @@ pub struct Metrics {
     /// Submitted transactions refused, and the time spent checking them.
     pub refused: AtomicU64,
     pub refuse_nanos: AtomicU64,
+    /// Time submitted transactions waited for room in a full mempool, and
+    /// those refused for finding none, as too many waited or for too long.
+    pub room_wait_nanos: AtomicU64,
+    pub no_room_waiters: AtomicU64,
+    pub no_room_timeout: AtomicU64,
     /// Bytes on disk by store, and free and in all on the `--data` volume,
     /// as last sampled.
     pub disk: Mutex<Vec<(&'static str, u64)>>,
@@ -115,6 +120,9 @@ impl Metrics {
             app_qcs_queued: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             refuse_nanos: AtomicU64::new(0),
+            room_wait_nanos: AtomicU64::new(0),
+            no_room_waiters: AtomicU64::new(0),
+            no_room_timeout: AtomicU64::new(0),
             seal_threads: AtomicU64::new(0),
             disk: Mutex::new(Vec::new()),
             disk_free: AtomicU64::new(0),
@@ -149,9 +157,22 @@ impl Metrics {
         Self::add_nanos(&self.refuse_nanos, started.elapsed());
     }
 
+    pub fn waited_for_room(&self, waited: Duration) {
+        Self::add_nanos(&self.room_wait_nanos, waited);
+    }
+
+    pub fn no_room(&self, why: NoRoom) {
+        self.refused(Instant::now());
+        let refused = match why {
+            NoRoom::Waiters => &self.no_room_waiters,
+            NoRoom::Timeout => &self.no_room_timeout,
+        };
+        refused.fetch_add(1, Relaxed);
+    }
+
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 27] = [
+        let rows: [(&str, &str, &str, f64); 28] = [
             (
                 "next_road",
                 "gauge",
@@ -314,6 +335,12 @@ impl Metrics {
                 "Time from taking a submitted transaction, decoding included, to refusing it.",
                 seconds(&self.refuse_nanos),
             ),
+            (
+                "room_wait_seconds_total",
+                "counter",
+                "Time submitted transactions waited for room in a full mempool.",
+                seconds(&self.room_wait_nanos),
+            ),
         ];
         let mut out = String::new();
         for (name, kind, help, value) in rows {
@@ -384,6 +411,16 @@ impl Metrics {
         ] {
             out += &format!("seth_follow_threads{{pool=\"{pool}\"}} {threads}\n");
         }
+        out += "# HELP seth_follow_no_room_total Submitted transactions refused for \
+                finding no room in a full mempool, by why.\n\
+                # TYPE seth_follow_no_room_total counter\n";
+        for (why, refused) in [
+            ("waiters", &self.no_room_waiters),
+            ("timeout", &self.no_room_timeout),
+        ] {
+            let refused = refused.load(Relaxed);
+            out += &format!("seth_follow_no_room_total{{reason=\"{why}\"}} {refused}\n");
+        }
         for (name, help, value) in process() {
             out += &format!(
                 "# HELP seth_follow_process_{name} {help}\n\
@@ -449,7 +486,7 @@ pub(crate) fn validator_rows(node: &Node) -> String {
     let (unserved, unserved_bytes) = node.unserved();
     let (epoch, view_road, view) = node.view();
     let (app_road, room) = node.app_progress();
-    let rows: [(&str, &str, &str, f64); 25] = [
+    let rows: [(&str, &str, &str, f64); 26] = [
         ("road", "gauge", "The last road finalised.", n(&s.road)),
         ("epoch", "gauge", "The epoch consensus is in.", epoch as f64),
         (
@@ -469,6 +506,12 @@ pub(crate) fn validator_rows(node: &Node) -> String {
             "gauge",
             "Transactions waiting in this member's mempool.",
             waiting as f64,
+        ),
+        (
+            "mempool_room_waiting",
+            "gauge",
+            "Transactions waiting for room in this member's full mempool.",
+            node.room_waiting() as f64,
         ),
         (
             "admitted_total",

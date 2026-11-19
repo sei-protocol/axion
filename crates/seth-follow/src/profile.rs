@@ -1,0 +1,84 @@
+//! CPU profiles taken on request: every thread sampled for a while, and
+//! returned as folded stacks, one `thread;outer;..;inner count` line per
+//! stack, which flamegraph.pl, inferno and speedscope read.
+
+use std::fmt::Write;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::time::Duration;
+
+/// The longest profile one request may take.
+pub const MAX_SECONDS: u64 = 60;
+
+/// Samples per second, off the beat of anything that runs on a timer.
+const FREQUENCY: i32 = 99;
+
+/// Whether a profile is being taken.
+static TAKING: AtomicBool = AtomicBool::new(false);
+
+/// Why a profile was not taken.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused {
+    Busy,
+    Failed(String),
+}
+
+/// Samples every thread for `seconds`, capped at [`MAX_SECONDS`], unless
+/// another profile is being taken.
+pub async fn cpu(seconds: u64) -> Result<String, Refused> {
+    if TAKING.swap(true, SeqCst) {
+        return Err(Refused::Busy);
+    }
+    let _taking = Taking;
+    let guard = pprof::ProfilerGuardBuilder::default()
+        .frequency(FREQUENCY)
+        .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+        .build()
+        .map_err(|e| Refused::Failed(e.to_string()))?;
+    tokio::time::sleep(Duration::from_secs(seconds.min(MAX_SECONDS))).await;
+    let report = tokio::task::spawn_blocking(move || guard.report().build());
+    let report = report.await.map_err(|e| Refused::Failed(e.to_string()))?;
+    let report = report.map_err(|e| Refused::Failed(e.to_string()))?;
+    Ok(folded(&report))
+}
+
+struct Taking;
+
+impl Drop for Taking {
+    fn drop(&mut self) {
+        TAKING.store(false, SeqCst);
+    }
+}
+
+fn folded(report: &pprof::Report) -> String {
+    let mut out = String::new();
+    for (frames, count) in &report.data {
+        out += &frames.thread_name_or_id();
+        for symbol in frames.frames.iter().rev().flat_map(|f| f.iter().rev()) {
+            let _ = write!(out, ";{}", symbol.name());
+        }
+        let _ = writeln!(out, " {count}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn takes_one_profile_at_a_time() {
+        let first = tokio::spawn(cpu(1));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(cpu(1).await, Err(Refused::Busy));
+        let busy = std::thread::spawn(|| (0..50_000_000u64).fold(0, |a, b| a ^ b.wrapping_mul(31)));
+        let stacks = first.await.unwrap().unwrap();
+        busy.join().unwrap();
+        assert!(stacks.lines().all(|l| l
+            .rsplit_once(' ')
+            .is_some_and(|(_, n)| n.parse::<u64>().is_ok())));
+        assert!(
+            cpu(0).await.is_ok(),
+            "the next profile is taken once one ends"
+        );
+    }
+}

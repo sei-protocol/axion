@@ -59,6 +59,8 @@ mod history;
 mod import;
 mod metrics;
 mod priority;
+#[cfg(target_os = "linux")]
+mod profile;
 mod recorder;
 mod snapshot;
 mod storage;
@@ -75,7 +77,7 @@ use storage::{Backend, Retention, Store};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer host:port] [--first-road N] \
-                     [--data DIR [--min-free-gib N]] [--metrics host:port] \
+                     [--data DIR [--min-free-gib N]] [--metrics host:port [--cpu-profile]] \
                      [--store redb|changelog] [--history ROADS|all] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] \
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
@@ -1018,6 +1020,7 @@ async fn run() -> std::result::Result<(), String> {
         (None, None, None, None, None);
     let mut view_timeout = Duration::from_millis(1500);
     let (mut tick, mut mempool) = (validator::TICK, validator::MEMPOOL);
+    let mut cpu_profile = false;
     let mut lane_vote_epoch = false;
     let mut served_mib = validator::SERVED_MIB;
     let mut node_key = None;
@@ -1045,6 +1048,8 @@ async fn run() -> std::result::Result<(), String> {
             "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| bad("takes host:port"))?),
             "--forward" => forward = Some(value()?),
             "--sequential" => sequential = true,
+            #[cfg(target_os = "linux")]
+            "--cpu-profile" => cpu_profile = true,
             "--upgrades" => release_names = Some(PathBuf::from(value()?)),
             "--unsafe-skip-upgrades" => {
                 let heights: std::result::Result<Vec<u64>, _> =
@@ -1277,7 +1282,7 @@ async fn run() -> std::result::Result<(), String> {
     if let Some(addr) = metrics {
         let listener = TcpListener::bind(&addr).await;
         let listener = listener.map_err(|e| format!("metrics on {addr}: {e}"))?;
-        let serving = tokio::spawn(metrics::serve(listener, KEEP / 2));
+        let serving = tokio::spawn(metrics::serve(listener, KEEP / 2, cpu_profile));
         actors.spawn(ended("the metrics server", serving));
     }
     let rpc = match forward {

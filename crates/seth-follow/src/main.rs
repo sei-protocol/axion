@@ -998,8 +998,49 @@ fn history_roads(value: &str) -> Option<u64> {
 }
 
 /// Follows the network until it halts or the process is told to stop.
-async fn run() -> std::result::Result<(), String> {
-    let mut args = env::args().skip(1);
+/// The follower's command line, checked, before reading any file it names.
+struct Flags {
+    config: String,
+    peer: Option<String>,
+    first_road: u64,
+    data: Option<PathBuf>,
+    metrics: Option<String>,
+    sequential: bool,
+    rpc_addr: Option<SocketAddr>,
+    forward: Option<String>,
+    backend: Backend,
+    dump: Option<PathBuf>,
+    app_hash: Option<[u8; 32]>,
+    history: Option<u64>,
+    restore: Option<PathBuf>,
+    snapshots: Option<PathBuf>,
+    snapshot_every: u64,
+    min_free_gib: Option<u64>,
+    skip_upgrades: Vec<u64>,
+    test_upgrades: bool,
+    release_names: Option<PathBuf>,
+    validator: Option<ValidatorFlags>,
+    genesis: PathBuf,
+    view_timeout: Duration,
+    tick: Duration,
+    mempool: usize,
+    lane_vote_epoch: bool,
+    served_mib: usize,
+    node_key: Option<PathBuf>,
+}
+
+/// The flags that make the follower a committee member.
+struct ValidatorFlags {
+    key: PathBuf,
+    listen: String,
+    addr: String,
+    evm_rpc: String,
+}
+
+/// Parses the command line after the program name, refusing unknown flags,
+/// bad values and flags that need or exclude others.
+fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, String> {
+    let mut args = args.into_iter();
     let config = args
         .next()
         .ok_or_else(|| usage("missing <autobahn.json>"))?;
@@ -1083,26 +1124,13 @@ async fn run() -> std::result::Result<(), String> {
         }
     }
     let genesis = genesis.ok_or_else(|| usage("--genesis is required"))?;
-    let GenesisFile {
-        gas,
-        initial_height,
-        autobahn,
-    } = GenesisFile::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
     let validator = match (v_key, v_listen, v_addr, evm_rpc) {
         (Some(key), Some(listen), Some(addr), Some(evm_rpc)) if data.is_some() => {
-            Some(validator::Options {
+            Some(ValidatorFlags {
                 key,
                 listen,
                 addr,
                 evm_rpc,
-                genesis: genesis.clone(),
-                gas,
-                view_timeout,
-                min_road_block_interval: autobahn.min_road_block_interval,
-                tick,
-                mempool,
-                lane_vote_epoch,
-                served_mib,
             })
         }
         (None, None, None, None) => None,
@@ -1131,6 +1159,86 @@ async fn run() -> std::result::Result<(), String> {
     if let Some(conflict) = conflict {
         return Err(usage(conflict));
     }
+    Ok(Flags {
+        config,
+        peer,
+        first_road,
+        data,
+        metrics,
+        sequential,
+        rpc_addr,
+        forward,
+        backend,
+        dump,
+        app_hash,
+        history,
+        restore,
+        snapshots,
+        snapshot_every,
+        min_free_gib,
+        skip_upgrades,
+        test_upgrades,
+        release_names,
+        validator,
+        genesis,
+        view_timeout,
+        tick,
+        mempool,
+        lane_vote_epoch,
+        served_mib,
+        node_key,
+    })
+}
+
+async fn run() -> std::result::Result<(), String> {
+    let Flags {
+        config,
+        peer,
+        first_road,
+        data,
+        metrics,
+        sequential,
+        rpc_addr,
+        forward,
+        backend,
+        dump,
+        app_hash,
+        history,
+        restore,
+        snapshots,
+        snapshot_every,
+        min_free_gib,
+        skip_upgrades,
+        test_upgrades,
+        release_names,
+        validator,
+        genesis,
+        view_timeout,
+        tick,
+        mempool,
+        lane_vote_epoch,
+        served_mib,
+        node_key,
+    } = flags(env::args().skip(1))?;
+    let GenesisFile {
+        gas,
+        initial_height,
+        autobahn,
+    } = GenesisFile::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
+    let validator = validator.map(|v| validator::Options {
+        key: v.key,
+        listen: v.listen,
+        addr: v.addr,
+        evm_rpc: v.evm_rpc,
+        genesis: genesis.clone(),
+        gas,
+        view_timeout,
+        min_road_block_interval: autobahn.min_road_block_interval,
+        tick,
+        mempool,
+        lane_vote_epoch,
+        served_mib,
+    });
     let (committee, mut peers, routes) = load(&config).map_err(|e| format!("{config}: {e}"))?;
     if let Some(address) = peer {
         peers.retain(|p| p.address == address);
@@ -1703,6 +1811,129 @@ mod tests {
     use seth_state_layout::flat::{self, Write};
     use seth_state_layout::{balance_key, nonce_key, storage_key};
     use seth_validator::mempool::Refused;
+
+    fn parse(args: &[&str]) -> std::result::Result<Flags, String> {
+        flags(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn refuses_bad_flags_with_what_is_wrong() {
+        let hash = "00".repeat(32);
+        let member = [
+            "--validator-key",
+            "k",
+            "--validator-listen",
+            "l:1",
+            "--validator-addr",
+            "a:1",
+            "--evm-rpc",
+            "e",
+        ];
+        let cases: [(&[&str], &str); 19] = [
+            (&[], "missing <autobahn.json>"),
+            (&[], "--genesis is required"),
+            (&["--peer"], "--peer takes a value"),
+            (&["--bogus"], "unknown flag --bogus"),
+            (
+                &["--first-road", "0"],
+                "--first-road takes a number above 0",
+            ),
+            (
+                &["--view-timeout-ms", "0"],
+                "--view-timeout-ms takes a number above 0",
+            ),
+            (&["--tick-ms", "0"], "--tick-ms takes a number above 0"),
+            (
+                &["--mempool-txs", "0"],
+                "--mempool-txs takes a number above 0",
+            ),
+            (&["--store", "lmdb"], "--store takes redb or changelog"),
+            (&["--rpc", "nowhere"], "--rpc takes host:port"),
+            (&["--app-hash", "00"], "--app-hash takes 32 bytes in hex"),
+            (
+                &["--min-free-gib", "-1"],
+                "--min-free-gib takes a whole number of GiB",
+            ),
+            (&["--min-free-gib", "1"], "--min-free-gib needs --data"),
+            (&["--snapshots", "s"], "--snapshots needs --data"),
+            (
+                &["--snapshots", "s", "--data", "d", "--store", "changelog"],
+                "--snapshots needs --store redb",
+            ),
+            (&["--import", "i"], "--import and --app-hash go together"),
+            (&["--restore", "r"], "--import and --restore need --data"),
+            (
+                &[
+                    "--import",
+                    "i",
+                    "--app-hash",
+                    &hash,
+                    "--restore",
+                    "r",
+                    "--data",
+                    "d",
+                ],
+                "--import and --restore exclude each other",
+            ),
+            (
+                &member,
+                "--validator-key, --validator-listen, --validator-addr and --evm-rpc \
+                 go together, with --data",
+            ),
+        ];
+        for (i, (extra, why)) in cases.into_iter().enumerate() {
+            let mut args = match i {
+                0 => vec![],
+                1 => vec!["autobahn.json"],
+                _ => vec!["autobahn.json", "--genesis", "genesis.json"],
+            };
+            args.extend_from_slice(extra);
+            match parse(&args) {
+                Ok(_) => panic!("{args:?} parsed"),
+                Err(e) => assert_eq!(e.lines().next(), Some(why), "{args:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn takes_flags_that_go_together() {
+        let base = ["autobahn.json", "--genesis", "genesis.json"];
+        let Ok(plain) = parse(&base) else {
+            panic!("the bare command line")
+        };
+        assert_eq!(plain.view_timeout, Duration::from_millis(1500));
+        assert!(plain.validator.is_none() && plain.min_free_gib.is_none());
+        let off = [&base[..], &["--data", "d", "--min-free-gib", "0"]].concat();
+        let Ok(off) = parse(&off) else {
+            panic!("--min-free-gib 0")
+        };
+        assert_eq!(off.min_free_gib, Some(0));
+        let member = [
+            &base[..],
+            &[
+                "--data",
+                "d",
+                "--validator-key",
+                "k",
+                "--validator-listen",
+                "l:1",
+            ],
+            &[
+                "--validator-addr",
+                "a:1",
+                "--evm-rpc",
+                "e",
+                "--view-timeout-ms",
+                "900",
+            ],
+        ]
+        .concat();
+        let Ok(member) = parse(&member) else {
+            panic!("a member's flags")
+        };
+        assert!(member.validator.is_some_and(|v| v.listen == "l:1"));
+        assert_eq!(member.view_timeout, Duration::from_millis(900));
+    }
 
     #[test]
     fn sizes_the_sealer_apart_from_execution() {

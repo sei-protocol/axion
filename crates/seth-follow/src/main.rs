@@ -79,7 +79,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer host:port] [--first-road N] \
                      [--data DIR [--min-free-gib N]] [--metrics host:port [--cpu-profile]] \
-                     [--store redb|changelog] [--history ROADS|all] [--rpc host:port] [--forward URL] [--sequential] \
+                     [--store redb|changelog] [--history ROADS|all|none] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] \
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
@@ -189,7 +189,8 @@ struct Chain {
     /// The checked road of the last finished save.
     saved_checked: u64,
     saving: Option<Saving>,
-    /// Roads of history the store keeps for the RPC, `u64::MAX` for `all`.
+    /// Roads of history the store keeps for the RPC, `u64::MAX` for `all` and 0
+    /// for `none`.
     history: u64,
     /// The committee member app-voting for each executed road.
     validator: Option<Arc<seth_validator::node::Node>>,
@@ -1019,10 +1020,12 @@ fn main() -> ExitCode {
     }
 }
 
-/// The roads `--history` keeps: a positive count, or every road for `all`.
+/// The roads `--history` keeps: a positive count, every road for `all`, or 0
+/// for `none`, which starts no recorder.
 fn history_roads(value: &str) -> Option<u64> {
     match value {
         "all" => Some(u64::MAX),
+        "none" => Some(0),
         roads => roads.parse().ok().filter(|&n| n > 0),
     }
 }
@@ -1111,7 +1114,8 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
             }
             "--history" => {
                 history = Some(
-                    history_roads(&value()?).ok_or_else(|| bad("takes a number above 0 or all"))?,
+                    history_roads(&value()?)
+                        .ok_or_else(|| bad("takes a number above 0, all or none"))?,
                 )
             }
             "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| bad("takes host:port"))?),
@@ -1183,6 +1187,8 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
         Some("--snapshots needs --data")
     } else if min_free_gib.is_some() && data.is_none() {
         Some("--min-free-gib needs --data")
+    } else if history.is_some() && data.is_none() {
+        Some("--history needs --data")
     } else if cpu_profile && metrics.is_none() {
         Some("--cpu-profile needs --metrics")
     } else if snapshots.is_some() && matches!(backend, Backend::Changelog) {
@@ -1396,9 +1402,11 @@ async fn run() -> std::result::Result<(), String> {
             chain.snapshots = Some(producer.map_err(|e| format!("{}: {e}", dir.display()))?);
         }
         let store: Arc<dyn Store> = Arc::from(store);
-        let recorder = Arc::new(Recorder::spawn(store.clone()));
-        let _ = METRICS.recorder.set(Arc::downgrade(&recorder));
-        chain.recorder = Some(recorder);
+        if chain.history > 0 {
+            let recorder = Arc::new(Recorder::spawn(store.clone()));
+            let _ = METRICS.recorder.set(Arc::downgrade(&recorder));
+            chain.recorder = Some(recorder);
+        }
         chain.store = Some(store);
     }
     if chain.next == first_road && chain.state.is_empty() {
@@ -1870,7 +1878,7 @@ mod tests {
             "--evm-rpc",
             "e",
         ];
-        let cases: [(&[&str], &str); 24] = [
+        let cases: [(&[&str], &str); 25] = [
             (&[], "missing <autobahn.json>"),
             (&[], "--genesis is required"),
             (&["--peer"], "--peer takes a value"),
@@ -1890,8 +1898,9 @@ mod tests {
             ),
             (
                 &["--history", "0"],
-                "--history takes a number above 0 or all",
+                "--history takes a number above 0, all or none",
             ),
+            (&["--history", "none"], "--history needs --data"),
             (
                 &["--unsafe-skip-upgrades", "5,x"],
                 "--unsafe-skip-upgrades takes heights separated by commas",
@@ -1969,6 +1978,12 @@ mod tests {
             panic!("--min-free-gib 0")
         };
         assert_eq!(off.min_free_gib, Some(0));
+        assert_eq!(plain.history, None);
+        let none = [&base[..], &["--data", "d", "--history", "none"]].concat();
+        let Ok(none) = parse(&none) else {
+            panic!("--history none")
+        };
+        assert_eq!(none.history, Some(0));
         let member = [
             &base[..],
             &[

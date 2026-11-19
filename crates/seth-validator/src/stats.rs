@@ -59,17 +59,18 @@ impl LockTimes {
             .is_multiple_of(LOCK_SAMPLE)
     }
 
-    pub(crate) fn waited(&self, d: Duration) {
+    pub fn waited(&self, d: Duration) {
         Self::observe(&self.wait, &self.wait_nanos, d);
     }
 
-    pub(crate) fn held(&self, d: Duration) {
+    pub fn held(&self, d: Duration) {
         Self::observe(&self.hold, &self.hold_nanos, d);
     }
 
     fn observe(buckets: &[AtomicU64; LOCK_BUCKETS], nanos: &AtomicU64, d: Duration) {
-        let micros = u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
-        let bucket = (u64::BITS - micros.leading_zeros()) as usize;
+        // The first bucket whose bound is at least `d`, in whole µs up.
+        let micros = u64::try_from(d.as_nanos().div_ceil(1000)).unwrap_or(u64::MAX);
+        let bucket = (u64::BITS - micros.saturating_sub(1).leading_zeros()) as usize;
         buckets[bucket.min(LOCK_BUCKETS - 1)].fetch_add(1, Relaxed);
         Stats::add(nanos, d);
     }
@@ -91,5 +92,34 @@ impl Stats {
 
     pub(crate) fn add(counter: &AtomicU64, d: Duration) {
         counter.fetch_add(d.as_nanos().try_into().unwrap_or(u64::MAX), Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_each_time_in_the_first_bucket_bounding_it() {
+        for (nanos, bucket) in [
+            (0, 0),
+            (1_000, 0),
+            (1_001, 1),
+            (2_000, 1),
+            (2_001, 2),
+            (1_000_000, 10),
+            (u64::MAX, LOCK_BUCKETS - 1),
+        ] {
+            let times = LockTimes::default();
+            times.held(Duration::from_nanos(nanos));
+            let counts: Vec<u64> = times.hold.iter().map(|n| n.load(Relaxed)).collect();
+            assert_eq!(
+                counts.iter().position(|&n| n == 1),
+                Some(bucket),
+                "{nanos} ns"
+            );
+            let bound = LockTimes::bound(bucket);
+            assert!(nanos as f64 / 1e9 <= bound, "{nanos} ns over {bound} s");
+        }
     }
 }

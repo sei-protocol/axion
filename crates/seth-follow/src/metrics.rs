@@ -717,6 +717,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exports_lock_times_as_cumulative_histograms() {
+        let times = LockTimes::default();
+        times.waited(Duration::from_micros(3));
+        times.held(Duration::from_micros(1));
+        times.held(Duration::from_micros(3));
+        let rows = lock_rows("state_lock", "the state lock", &times);
+        for row in [
+            "seth_validator_state_lock_wait_seconds_bucket{le=\"0.000002\"} 0\n",
+            "seth_validator_state_lock_wait_seconds_bucket{le=\"0.000004\"} 1\n",
+            "seth_validator_state_lock_hold_seconds_bucket{le=\"0.000001\"} 1\n",
+            "seth_validator_state_lock_hold_seconds_bucket{le=\"0.000004\"} 2\n",
+            "seth_validator_state_lock_hold_seconds_bucket{le=\"+Inf\"} 2\n",
+            "seth_validator_state_lock_hold_seconds_sum 0.000004\n",
+            "seth_validator_state_lock_hold_seconds_count 2\n",
+        ] {
+            assert!(rows.contains(row), "{row} in {rows}");
+        }
+    }
+
+    #[test]
     fn routes_requests_by_path() {
         let status = |request: &str, ready| respond(request.as_bytes(), || ready).0;
         assert_eq!(status("GET /metrics HTTP/1.1\r\n\r\n", false), "200 OK");

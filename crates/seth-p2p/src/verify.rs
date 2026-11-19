@@ -755,8 +755,8 @@ pub fn check_signatures(m: &Consensus, c: &Committee, view: View) {
     };
 }
 
-/// Checks the signature of `view`'s leader, then at most one LaneQC per
-/// member with at most one signature per member.
+/// Checks the signature of `view`'s leader, then the LaneQCs consensus
+/// verifies, with at most one signature per member.
 fn check_proposal(p: &FullProposal, c: &Committee, view: View) -> Result<()> {
     let signed = req(p.proposal.as_ref(), "proposal")?;
     let msg = req(signed.msg.as_ref(), "msg")?;
@@ -782,10 +782,17 @@ fn check_proposal(p: &FullProposal, c: &Committee, view: View) -> Result<()> {
     if members * members > ed25519::REMEMBERED / 2 {
         bail!("{members} validators are too many to check ahead");
     }
-    if p.lane_qcs.len() > members {
-        bail!("{} lane QCs from {members} validators", p.lane_qcs.len());
+    if p.timeout_qc
+        .as_ref()
+        .is_some_and(|q| q.latest_prepare_qc.is_some())
+    {
+        return Ok(());
     }
-    for q in &p.lane_qcs {
+    for m in c.members() {
+        let (first, next, _) = lane_range(proposal.header.as_ref(), (m.key, m.joined))?;
+        let Some(q) = (first != next).then(|| last_lane_qc(p, m)).flatten() else {
+            continue;
+        };
         if q.sigs.len() > members {
             bail!("{} signatures from {members} validators", q.sigs.len());
         }
@@ -901,25 +908,25 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
         if first == next {
             continue;
         }
-        // sei-tendermint keys the QCs by lane, so the last one for a lane wins.
-        let qc = p
-            .lane_qcs
-            .iter()
-            .rev()
-            .find(|q| {
-                q.header()
-                    .and_then(|h| h.lane_id.as_ref())
-                    .is_some_and(|l| {
-                        l.validator.as_ref().and_then(|k| k.ed25519.as_deref()) == Some(&m.key[..])
-                            && l.joined == Some(m.joined)
-                    })
-            })
-            .ok_or(Error("missing lane QC".into()))?;
+        let qc = last_lane_qc(p, m).ok_or(Error("missing lane QC".into()))?;
         if qc.header().unwrap().block_number != Some(next - 1) || verify_lane_qc(qc, ep)? != last {
             bail!("lane QC for another block than the range ends at");
         }
     }
     Ok(proposal)
+}
+
+/// The LaneQC `p` carries for `m`'s lane. sei-tendermint keys the QCs by
+/// lane, so the last one for a lane wins.
+fn last_lane_qc<'a>(p: &'a FullProposal, m: &Member) -> Option<&'a LaneQc> {
+    p.lane_qcs.iter().rev().find(|q| {
+        q.header()
+            .and_then(|h| h.lane_id.as_ref())
+            .is_some_and(|l| {
+                l.validator.as_ref().and_then(|k| k.ed25519.as_deref()) == Some(&m.key[..])
+                    && l.joined == Some(m.joined)
+            })
+    })
 }
 
 #[cfg(test)]
@@ -1275,9 +1282,17 @@ pub(crate) mod tests {
         }])
         .unwrap();
         assert!(check_proposal(&p, &outsider, view).is_err());
-        let mut many = p.clone();
-        many.lane_qcs = vec![LaneQc::default(); ep.committee.members().len() + 1];
-        assert!(check_proposal(&many, &ep.committee, view).is_err());
+        // Only the last LaneQC for a lane counts, so neither checks a forged
+        // one before it.
+        let mut padded = p.clone();
+        let mut forged = padded.lane_qcs[0].clone();
+        forged.sigs[0].sig.as_mut().unwrap()[0] ^= 1;
+        padded.lane_qcs.insert(0, forged);
+        check_proposal(&padded, &ep.committee, view).unwrap();
+        verify_full_proposal(&padded, &vs).unwrap();
+        let mut last = padded.clone();
+        last.lane_qcs.swap(0, 1);
+        assert!(check_proposal(&last, &ep.committee, view).is_err());
         vs.view_timeout = std::time::Duration::ZERO;
         assert!(verify_full_proposal(&p, &vs).is_err());
 

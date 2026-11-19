@@ -855,6 +855,13 @@ impl Node {
         (mempool.len(), mempool.admitted())
     }
 
+    /// The first road without an AppQC, and whether there is room to
+    /// finalise another road before more AppQCs form.
+    pub fn app_progress(&self) -> (u64, bool) {
+        let st = self.lock();
+        (st.app.next(), has_room(&st))
+    }
+
     /// The epoch, road and number of the view consensus is in.
     pub fn view(&self) -> (u64, u64, u64) {
         let view = self.lock().consensus.view();
@@ -925,6 +932,7 @@ impl Node {
             return;
         };
         let v = app::vote(&self.seed, epoch.index, road, app_hash);
+        Stats::bump(&self.stats.app_votes);
         let mut st = self.lock();
         let qc = st.app.push(&v).ok().flatten();
         self.keep_app_qcs(&st, qc);

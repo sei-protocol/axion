@@ -51,8 +51,10 @@ pub struct Metrics {
     pub history_index_tables: AtomicU64,
     pub history_merge_keys: AtomicU64,
     pub commit_nanos: AtomicU64,
-    /// Time decoding roads' transactions and recovering their senders.
+    /// Time decoding roads' transactions, and waiting for an AppQC before
+    /// executing further.
     pub decode_nanos: AtomicU64,
+    pub app_qc_wait_nanos: AtomicU64,
     /// Time executing, sealing and applying roads, each stage on its own.
     pub plan_nanos: AtomicU64,
     pub seal_nanos: AtomicU64,
@@ -102,6 +104,7 @@ impl Metrics {
             history_merge_keys: AtomicU64::new(0),
             commit_nanos: AtomicU64::new(0),
             decode_nanos: AtomicU64::new(0),
+            app_qc_wait_nanos: AtomicU64::new(0),
             plan_nanos: AtomicU64::new(0),
             seal_nanos: AtomicU64::new(0),
             apply_nanos: AtomicU64::new(0),
@@ -146,7 +149,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 24] = [
+        let rows: [(&str, &str, &str, f64); 25] = [
             (
                 "next_road",
                 "gauge",
@@ -246,8 +249,14 @@ impl Metrics {
             (
                 "decode_seconds_total",
                 "counter",
-                "Time decoding roads' transactions and recovering their senders, ahead of execution.",
+                "Time decoding roads' transactions and recovering their senders.",
                 seconds(&self.decode_nanos),
+            ),
+            (
+                "app_qc_wait_seconds_total",
+                "counter",
+                "Time execution waited for an AppQC to check roads against.",
+                seconds(&self.app_qc_wait_nanos),
             ),
             (
                 "plan_seconds_total",
@@ -362,21 +371,48 @@ impl Metrics {
         ] {
             out += &format!("seth_follow_threads{{pool=\"{pool}\"}} {threads}\n");
         }
-        if let Some(threads) = process_threads() {
+        for (name, help, value) in process() {
             out += &format!(
-                "# HELP seth_follow_process_threads Threads in the process.\n\
-                 # TYPE seth_follow_process_threads gauge\nseth_follow_process_threads {threads}\n"
+                "# HELP seth_follow_process_{name} {help}\n\
+                 # TYPE seth_follow_process_{name} gauge\nseth_follow_process_{name} {value}\n"
             );
         }
         out
     }
 }
 
-/// The threads in this process, where `/proc` says.
-fn process_threads() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = status.lines().find_map(|l| l.strip_prefix("Threads:"))?;
-    line.trim().parse().ok()
+/// The process's threads, resident memory and open files, as far as `/proc`
+/// says, read at scrape time.
+fn process() -> Vec<(&'static str, &'static str, u64)> {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        let line = status.lines().find_map(|l| l.strip_prefix(name))?;
+        line.split_whitespace().next()?.parse::<u64>().ok()
+    };
+    let limits = std::fs::read_to_string("/proc/self/limits").unwrap_or_default();
+    let max_fds = limits
+        .lines()
+        .find_map(|l| l.strip_prefix("Max open files"))
+        .and_then(|l| l.split_whitespace().next()?.parse().ok());
+    // Reading the directory holds one more open, which isn't counted.
+    let fds = std::fs::read_dir("/proc/self/fd").map(|d| d.count().saturating_sub(1) as u64);
+    [
+        ("threads", "Threads in the process.", field("Threads:")),
+        (
+            "resident_bytes",
+            "Memory the process holds resident.",
+            field("VmRSS:").map(|kib| kib << 10),
+        ),
+        ("open_fds", "Files the process holds open.", fds.ok()),
+        (
+            "max_fds",
+            "The most files the process may hold open.",
+            max_fds,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, help, value)| Some((name, help, value?)))
+    .collect()
 }
 
 fn recorder_rows(recorder: &Recorder) -> String {
@@ -399,7 +435,8 @@ pub(crate) fn validator_rows(node: &Node) -> String {
     let (waiting, admitted) = node.mempool_counts();
     let (unserved, unserved_bytes) = node.unserved();
     let (epoch, view_road, view) = node.view();
-    let rows: [(&str, &str, &str, f64); 21] = [
+    let (app_road, room) = node.app_progress();
+    let rows: [(&str, &str, &str, f64); 24] = [
         ("road", "gauge", "The last road finalised.", n(&s.road)),
         ("epoch", "gauge", "The epoch consensus is in.", epoch as f64),
         (
@@ -427,6 +464,24 @@ pub(crate) fn validator_rows(node: &Node) -> String {
             admitted as f64,
         ),
         ("roads_total", "counter", "Roads finalised.", n(&s.roads)),
+        (
+            "app_road",
+            "gauge",
+            "The first road without an AppQC.",
+            app_road as f64,
+        ),
+        (
+            "room",
+            "gauge",
+            "1 while there is room to finalise another road, 0 while finalising waits for AppQCs.",
+            f64::from(u8::from(room)),
+        ),
+        (
+            "app_votes_total",
+            "counter",
+            "App votes signed for roads this member executed.",
+            n(&s.app_votes),
+        ),
         (
             "proposals_total",
             "counter",
@@ -717,7 +772,13 @@ mod tests {
         ] {
             assert!(rows.contains(&row), "{row} in {rows}");
         }
-        let process = rows.contains("seth_follow_process_threads ");
-        assert_eq!(process, process_threads().is_some(), "{rows}");
+        for (name, _, _) in process() {
+            assert!(
+                rows.contains(&format!("seth_follow_process_{name} ")),
+                "{rows}"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(process().len(), 4);
     }
 }

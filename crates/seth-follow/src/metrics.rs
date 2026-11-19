@@ -618,8 +618,9 @@ fn peer_rows(heard: Vec<([u8; 32], Heard)>) -> String {
 /// Answers HTTP requests on `listener`: `/metrics` with the metrics,
 /// `/healthz` while the process runs and `/readyz` while it is in sync,
 /// with AppQCs checking roads within `keep` of the next. If `profiling`,
-/// `/debug/pprof/profile?seconds=N` also answers a local caller with a CPU
-/// profile.
+/// `/debug/pprof/profile?seconds=N` also answers a CPU profile to a caller
+/// on a loopback address that connected to one, which a proxy forwarding
+/// from loopback, such as a mesh sidecar, does not.
 pub async fn serve(listener: TcpListener, keep: u64, profiling: bool) {
     loop {
         let Ok((mut conn, peer)) = listener.accept().await else {
@@ -633,7 +634,11 @@ pub async fn serve(listener: TcpListener, keep: u64, profiling: bool) {
                 Ok(n) if n > 0 => n,
                 _ => return,
             };
-            let local = profiling && peer.ip().is_loopback();
+            let local = profiling
+                && peer.ip().to_canonical().is_loopback()
+                && conn
+                    .local_addr()
+                    .is_ok_and(|addr| addr.ip().to_canonical().is_loopback());
             let (status, body) = match local.then(|| profile_seconds(&request[..n])).flatten() {
                 Some(seconds) => profile(seconds).await,
                 None => {

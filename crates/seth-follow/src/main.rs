@@ -1127,6 +1127,8 @@ async fn run() -> std::result::Result<(), String> {
         Some("--snapshots needs --data")
     } else if min_free_gib.is_some() && data.is_none() {
         Some("--min-free-gib needs --data")
+    } else if cpu_profile && metrics.is_none() {
+        Some("--cpu-profile needs --metrics")
     } else if snapshots.is_some() && matches!(backend, Backend::Changelog) {
         Some("--snapshots needs --store redb")
     } else {

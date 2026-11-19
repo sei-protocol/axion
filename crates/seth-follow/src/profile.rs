@@ -52,9 +52,10 @@ impl Drop for Taking {
 fn folded(report: &pprof::Report) -> String {
     let mut out = String::new();
     for (frames, count) in &report.data {
-        out += &frames.thread_name_or_id();
+        // `;` separates frames, and names such as `<[u8; 32]>::f` hold one.
+        out += &frames.thread_name_or_id().replace(';', ",");
         for symbol in frames.frames.iter().rev().flat_map(|f| f.iter().rev()) {
-            let _ = write!(out, ";{}", symbol.name());
+            let _ = write!(out, ";{}", symbol.name().replace(';', ","));
         }
         let _ = writeln!(out, " {count}");
     }

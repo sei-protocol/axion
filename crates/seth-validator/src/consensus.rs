@@ -106,7 +106,7 @@ impl<V> Tally<V> {
     /// The weight of the most-voted bucket in `view`, or `quorum` once one
     /// formed for it.
     fn held(&self, view: View, quorum: u64) -> u64 {
-        if self.formed.is_some_and(|f| f >= view) {
+        if self.formed == Some(view) {
             return quorum;
         }
         self.views

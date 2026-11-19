@@ -1319,9 +1319,14 @@ impl Node {
                     _ = &mut deadline => {
                         let mut st = self.lock();
                         if st.consensus.view() == view {
-                            Stats::bump(&self.stats.views_timed_out);
-                            unlogged += 1;
-                            if logged.is_none_or(|t| t.elapsed() >= TIMEOUT_LOG_EVERY) {
+                            let step = st.consensus.on_view_timeout(view).map_err(other)?;
+                            // Its timer runs again while the view lasts, but
+                            // only the first run votes.
+                            if step.persist.is_some() {
+                                Stats::bump(&self.stats.views_timed_out);
+                                unlogged += 1;
+                            }
+                            if unlogged > 0 && logged.is_none_or(|t| t.elapsed() >= TIMEOUT_LOG_EVERY) {
                                 let v = st.consensus.summary();
                                 tracing::warn!(
                                     road = v.view.index,
@@ -1338,7 +1343,6 @@ impl Node {
                                 logged = Some(Instant::now());
                                 unlogged = 0;
                             }
-                            let step = st.consensus.on_view_timeout(view).map_err(other)?;
                             self.handle(&mut st, step)?;
                         }
                         break;

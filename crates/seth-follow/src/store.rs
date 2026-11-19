@@ -1191,7 +1191,10 @@ mod tests {
         Some((job, copied.len().unwrap()))
     }
 
+    // Run alone in CI: a child forked mid-spawn holds other tests' file
+    // locks until it execs, so their reopen fails.
     #[test]
+    #[ignore = "forks; CI runs it alone"]
     fn resumes_a_merge_after_a_crash() {
         const DIR: &str = "SETH_FOLLOW_MERGE_CRASH_DIR";
         if let Some(dir) = env::var_os(DIR) {
@@ -1210,7 +1213,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let status = std::process::Command::new(env::current_exe().unwrap())
-            .args(["--exact", "store::tests::resumes_a_merge_after_a_crash"])
+            .args([
+                "--ignored",
+                "--exact",
+                "store::tests::resumes_a_merge_after_a_crash",
+            ])
             .env(DIR, &dir)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

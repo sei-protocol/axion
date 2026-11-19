@@ -211,24 +211,27 @@ impl<E: Epochs> Follower<E> {
                     .chain(rest.map(Some))
                     .collect();
                 let (mux, others) = (mux.clone(), others.clone());
-                tasks.spawn(async move {
-                    loop {
-                        for peer in &order {
-                            let Some(i) = *peer else {
-                                if let Some(b) = get_block(&mux, index, offset as u64).await? {
-                                    verify_block(&b, &want).map_err(invalid)?;
-                                    return Ok::<_, Error>((offset, b));
+                tasks.spawn(
+                    async move {
+                        loop {
+                            for peer in &order {
+                                let Some(i) = *peer else {
+                                    if let Some(b) = get_block(&mux, index, offset as u64).await? {
+                                        verify_block(&b, &want).map_err(invalid)?;
+                                        return Ok::<_, Error>((offset, b));
+                                    }
+                                    continue;
+                                };
+                                if let Some(b) = others[i].ask(index, offset as u64, &want).await {
+                                    return Ok((offset, b));
                                 }
-                                continue;
-                            };
-                            if let Some(b) = others[i].ask(index, offset as u64, &want).await {
-                                return Ok((offset, b));
                             }
+                            tracing::debug!(offset, "no peer answered for a lane block");
+                            tokio::time::sleep(RETRY).await;
                         }
-                        tracing::debug!(road = index, offset, "no peer answered for a lane block");
-                        tokio::time::sleep(RETRY).await;
                     }
-                });
+                    .in_current_span(),
+                );
             }
             let mut blocks = vec![Block::default(); wants.len()];
             while let Some(r) = tasks.join_next().await {

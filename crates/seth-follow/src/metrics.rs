@@ -372,7 +372,8 @@ fn process() -> Vec<(&'static str, &'static str, u64)> {
         .lines()
         .find_map(|l| l.strip_prefix("Max open files"))
         .and_then(|l| l.split_whitespace().next()?.parse().ok());
-    let fds = std::fs::read_dir("/proc/self/fd").map(|d| d.count() as u64);
+    // Reading the directory holds one more open, which isn't counted.
+    let fds = std::fs::read_dir("/proc/self/fd").map(|d| d.count().saturating_sub(1) as u64);
     [
         ("threads", "Threads in the process.", field("Threads:")),
         (

@@ -47,6 +47,7 @@ use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{error, info, warn, Level};
 use tracing_subscriber::filter::Targets;
+use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::prelude::*;
 
 mod admission;
@@ -970,7 +971,11 @@ fn init_logs() -> std::result::Result<(), String> {
             .with_default(Level::WARN)
             .with_target("seth", Level::INFO),
     };
-    let logs = tracing_subscriber::fmt::layer().with_ansi(std::io::stdout().is_terminal());
+    // A span is logged as it closes, with its time, so a road's stages show
+    // even where nothing inside them logs.
+    let logs = tracing_subscriber::fmt::layer()
+        .with_ansi(std::io::stdout().is_terminal())
+        .with_span_events(FmtSpan::CLOSE);
     tracing_subscriber::registry()
         .with(logs.with_filter(filter))
         .init();

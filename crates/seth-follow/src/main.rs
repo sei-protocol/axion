@@ -1048,7 +1048,6 @@ async fn run() -> std::result::Result<(), String> {
             "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| bad("takes host:port"))?),
             "--forward" => forward = Some(value()?),
             "--sequential" => sequential = true,
-            #[cfg(target_os = "linux")]
             "--cpu-profile" => cpu_profile = true,
             "--upgrades" => release_names = Some(PathBuf::from(value()?)),
             "--unsafe-skip-upgrades" => {

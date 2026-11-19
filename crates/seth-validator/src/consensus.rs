@@ -723,8 +723,6 @@ impl Consensus {
         }))
     }
 
-    /// A new road header extending each lane to its LaneQC, as far as a
-    /// proposal may.
     /// Whether the current view has a road to decide: the first road, a
     /// prepared one to propose again, or a LaneQC in `lane_qcs` that advances
     /// a lane.
@@ -742,6 +740,8 @@ impl Consensus {
             })
     }
 
+    /// A new road header extending each lane to its LaneQC, as far as a
+    /// proposal may.
     fn build(
         &self,
         now: SystemTime,

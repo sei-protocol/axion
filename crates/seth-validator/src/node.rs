@@ -31,7 +31,7 @@ use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::app::{self, AppVotes};
 use crate::blocks::{hex, Blocks, Stored};
-use crate::consensus::{Consensus, Out, Step, MAX_LANE_RANGE};
+use crate::consensus::{Consensus, Out, Step, ViewSummary, MAX_LANE_RANGE};
 use crate::lanes::{Lanes, Pushed, BLOCKS_PER_LANE};
 use crate::mempool::{Limits, Mempool, Refused, Tx};
 use crate::persisted::{Inner, Persisted};
@@ -1329,6 +1329,33 @@ impl Node {
         }
     }
 
+    /// Whether a timed out view had nothing to decide. A member cut off from
+    /// its peers sees no work either, so idle also needs a quorum heard lately.
+    fn idle(&self, st: &State, v: &ViewSummary) -> bool {
+        let lately = 2 * self.view_timeout;
+        let recent = |key| {
+            st.heard
+                .get(key)
+                .and_then(|h| h.last)
+                .is_some_and(|t| t.elapsed() < lately)
+        };
+        let heard: u64 = st
+            .epoch
+            .committee
+            .members()
+            .iter()
+            .filter(|m| m.key == self.key || recent(&m.key))
+            .map(|m| m.weight)
+            .sum();
+        !v.proposal
+            && v.prepares == 0
+            && v.commits == 0
+            && heard >= v.quorum
+            && st.produced.is_empty()
+            && self.lock_mempool().is_empty()
+            && !st.consensus.has_work(&st.tally.usable())
+    }
+
     async fn timer(self: Arc<Self>) -> Result<()> {
         // Views can time out every few seconds while consensus is stuck, so
         // one line stands for those since the last. Idle views are not logged.
@@ -1359,11 +1386,7 @@ impl Node {
                             // only the first run votes.
                             if step.persist.is_some() {
                                 Stats::bump(&self.stats.views_timed_out);
-                                let idle = !v.proposal
-                                    && st.produced.is_empty()
-                                    && self.lock_mempool().is_empty()
-                                    && !st.consensus.has_work(&st.tally.usable());
-                                if idle {
+                                if self.idle(&st, &v) {
                                     Stats::bump(&self.stats.views_idle);
                                 } else {
                                     unlogged += 1;
@@ -2246,6 +2269,28 @@ mod tests {
         assert_eq!(stats.lane_blocks.load(Relaxed), 1);
         assert_eq!(stats.lane_blocks_final.load(Relaxed), 1);
         assert!(stats.roads.load(Relaxed) > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_committee_with_nothing_to_do_times_out_idle() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let up = start(&net, 0..4).await;
+        reach(&up[0].0, 0).await;
+        let stats = up[0].0.stats();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while stats.views_idle.load(Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("views time out idle");
+        // Both are counted under the state lock.
+        let _st = up[0].0.lock();
+        assert_eq!(
+            stats.views_timed_out.load(Relaxed),
+            stats.views_idle.load(Relaxed)
+        );
     }
 
     /// With no AppQC, members stop at the roads sei-tendermint's data state

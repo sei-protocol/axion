@@ -665,8 +665,8 @@ fn peer_rows(heard: Vec<([u8; 32], Heard)>) -> String {
 /// `/healthz` while the process runs and `/readyz` while it is in sync,
 /// with AppQCs checking roads within `keep` of the next. If `profiling`,
 /// `/debug/pprof/profile?seconds=N` also answers a CPU profile to a caller
-/// on a loopback address that connected to one, which a proxy forwarding
-/// from loopback, such as a mesh sidecar, does not.
+/// on a loopback address that connected to one. A local proxy that forwards
+/// to the pod address does not pass, but one that forwards to 127.0.0.1 does.
 pub async fn serve(listener: TcpListener, keep: u64, profiling: bool) {
     loop {
         let Ok((mut conn, peer)) = listener.accept().await else {

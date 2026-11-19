@@ -14,7 +14,7 @@ use seth_p2p::follow::Epochs;
 use seth_p2p::giga::{client_config, server_config};
 use seth_p2p::handshake::{handshake_as_validator, node_id, Peer as Remote, Validator};
 use seth_p2p::mux::Mux;
-use seth_p2p::{ed25519, serve, tcp};
+use seth_p2p::{ed25519, tcp};
 use seth_validator::mempool::Limits;
 use seth_validator::node::{self, Config, Node};
 use tokio::net::{TcpListener, TcpStream};
@@ -197,7 +197,7 @@ impl Me {
                     let run = mux.clone();
                     tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
                     match member {
-                        Some(key) => serve::serve_validator(&mux, key, me.node.clone()).await,
+                        Some(key) => node::serve(&mux, key, me.node.clone()).await,
                         None => node::serve_node(&mux, me.node.clone()).await,
                     }
                 };

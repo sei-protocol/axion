@@ -1100,7 +1100,8 @@ impl Node {
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(epoch.committee.clone());
         log_entered(&epoch);
-        st.heard.retain(|k, _| epoch.committee.member(k).is_some());
+        st.heard
+            .retain(|k, h| h.connections > 0 || epoch.committee.member(k).is_some());
         st.epoch = epoch;
         if revote {
             self.revote(st);

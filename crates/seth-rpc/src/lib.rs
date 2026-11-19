@@ -27,7 +27,7 @@ use revm::context::TxEnv;
 use revm::state::{AccountInfo, Bytecode};
 use serde_json::{json, value::RawValue, Value};
 use seth_engine::{EngineError, Env, Natives, NoNatives, PreState, StateReadError};
-use seth_evm_tx::{decode, DecodedTx, Signed};
+use seth_evm_tx::{decode, decode_with, DecodedTx, Signed};
 use seth_executor::{ChainSpec, FlatState, Receipt};
 
 use filters::{Filters, MAX_BLOCK_FILTER_HASHES, MAX_POLL_BLOCKS};
@@ -1686,7 +1686,7 @@ fn receipt_json(block: &Block, index: usize) -> Value {
         .iter()
         .map(|r| r.logs.len())
         .sum::<usize>();
-    let to = decode(&block.txs[index]).ok().and_then(|tx| tx.to());
+    let to = stored(block, index).ok().and_then(|tx| tx.to());
     json!({
         "transactionHash": data(&receipt.tx_hash),
         "transactionIndex": quantity(index),
@@ -1715,9 +1715,14 @@ fn transaction_at(block: &Block, index: u64) -> Value {
         .map_or(Value::Null, |index| transaction_json(block, index))
 }
 
+/// The transaction at `index` in `block`, with the sender its receipt records.
+fn stored(block: &Block, index: usize) -> Result<DecodedTx, seth_evm_tx::TxError> {
+    decode_with(&block.txs[index], |_| Some(block.receipts[index].sender))
+}
+
 /// The transaction without its signature fields.
 fn transaction_json(block: &Block, index: usize) -> Value {
-    decode(&block.txs[index]).map_or(Value::Null, |tx| {
+    stored(block, index).map_or(Value::Null, |tx| {
         let price = quantity(block.receipts[index].effective_gas_price);
         tx_json(&tx, price, Some((block, index)))
     })
@@ -1800,5 +1805,41 @@ mod tests {
         }
         let huge = usize::MAX.to_string();
         assert_eq!(simulations(Some(&huge), None), Semaphore::MAX_PERMITS);
+    }
+
+    #[test]
+    fn serves_the_sender_its_receipt_records() {
+        let mut raw = vec![0xdf, 0x80, 0x01, 0x82, 0x52, 0x08, 0x94];
+        raw.extend([0x11; 20]);
+        raw.extend([0x80, 0x80, 0x25, 0x01, 0x01]);
+        let receipt = seth_executor::Receipt {
+            tx_type: 0,
+            status: true,
+            gas_used: 21_000,
+            cumulative_gas_used: 21_000,
+            effective_gas_price: 1,
+            logs: Vec::new(),
+            bloom: [0; 256],
+            tx_hash: [0; 32],
+            tx_index: 0,
+            sender: [0x22; 20],
+            contract_address: None,
+        };
+        let block = Block {
+            number: 1,
+            hash: [1; 32],
+            parent_hash: [0; 32],
+            timestamp: 0,
+            gas_limit: 30_000_000,
+            gas_used: 21_000,
+            state_root: [0; 32],
+            txs: vec![raw],
+            receipts: vec![receipt],
+        };
+        let sender = Value::String(format!("0x{}", "22".repeat(20)));
+        let to = Value::String(format!("0x{}", "11".repeat(20)));
+        assert_eq!(transaction_json(&block, 0)["from"], sender);
+        assert_eq!(transaction_json(&block, 0)["to"], to);
+        assert_eq!(receipt_json(&block, 0)["to"], to);
     }
 }

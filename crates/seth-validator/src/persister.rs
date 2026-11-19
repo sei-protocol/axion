@@ -21,14 +21,15 @@ use crate::persisted::{Inner, Persisted};
 const MAX_QUEUED: usize = 1024;
 
 /// Where a test hook runs: before the CommitQC sync, the record write or the
-/// sends, or, on the node, before a lane block or CommitQC is appended or a
-/// proposal is taken.
+/// sends, or, on the node, before a lane block is appended or rolls its log
+/// to a new segment, before a CommitQC is appended, or as a proposal is taken.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Point {
     Sync,
     Store,
     Send,
     LaneAppend,
+    LaneRoll,
     CommitAppend,
     Proposal,
 }

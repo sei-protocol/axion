@@ -75,7 +75,7 @@ use storage::{Backend, Retention, Store};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer host:port] [--first-road N] \
-                     [--data DIR] [--metrics host:port] \
+                     [--data DIR [--min-free-gib N]] [--metrics host:port] \
                      [--store redb|changelog] [--history ROADS|all] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] \
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
@@ -1008,6 +1008,7 @@ async fn run() -> std::result::Result<(), String> {
     let mut restore: Option<PathBuf> = None;
     let mut snapshots: Option<PathBuf> = None;
     let mut snapshot_every = SNAPSHOT_EVERY;
+    let mut min_free_gib = disk::MIN_FREE_GIB;
     let (mut skip_upgrades, mut test_upgrades) = (Vec::new(), false);
     let mut release_names = None;
     let (mut v_key, mut v_listen, mut v_addr, mut evm_rpc, mut genesis) =
@@ -1052,6 +1053,7 @@ async fn run() -> std::result::Result<(), String> {
             "--restore" => restore = Some(PathBuf::from(value()?)),
             "--snapshots" => snapshots = Some(PathBuf::from(value()?)),
             "--snapshot-every" => snapshot_every = positive(&value()?).map_err(bad)?,
+            "--min-free-gib" => min_free_gib = positive(&value()?).map_err(bad)?,
             "--app-hash" => {
                 let hash = hex::decode(value()?).ok().and_then(|h| h.try_into().ok());
                 app_hash = Some(hash.ok_or_else(|| bad("takes 32 bytes in hex"))?);
@@ -1195,7 +1197,11 @@ async fn run() -> std::result::Result<(), String> {
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
-        disk::watch(dir.clone(), snapshots.clone());
+        disk::watch(
+            dir.clone(),
+            snapshots.clone(),
+            min_free_gib.saturating_mul(1 << 30),
+        );
         let dump = dump.as_deref().zip(app_hash);
         let (store, fresh) = match &restore {
             Some(path) => {

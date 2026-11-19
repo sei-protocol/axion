@@ -47,6 +47,7 @@ use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{error, info, warn, Level};
 use tracing_subscriber::filter::Targets;
+use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::prelude::*;
 
 mod admission;
@@ -207,9 +208,22 @@ struct Chain {
 type Routes = HashMap<[u8; 32], String>;
 
 impl Chain {
+    /// The span of one stage of `road`, at debug so that it is off unless
+    /// `RUST_LOG` turns it on; while off, its fields are not computed.
+    fn span(&self, stage: &'static str, road: u64, next: Option<u64>) -> tracing::Span {
+        tracing::debug_span!(
+            "road",
+            stage,
+            road,
+            epoch = self.epochs.epoch(road).map(|e| e.index),
+            next
+        )
+    }
+
     /// Executes `road` on the chain without changing it, for
     /// [`Chain::seal`].
     fn plan(&self, road: Decoded) -> Planned {
+        let _span = self.span("execute", road.block().height, None).entered();
         Planned::of(road, |road| {
             let started = Instant::now();
             let plan = plan(&*self.engine, &self.state, &self.network, &self.tip, road);
@@ -230,6 +244,8 @@ impl Chain {
             plan,
             started,
         } = planned;
+        let executing = next.as_ref().map(|next| next.block().height);
+        let _span = self.span("seal", index, executing).entered();
         let sealing = Instant::now();
         let (sealed, next) = match (plan, next) {
             (Ok(plan), Some(next)) => {
@@ -293,6 +309,7 @@ impl Chain {
             plan,
             started,
         } = sealed;
+        let _span = self.span("commit", index, None).entered();
         let parent_hash = self.tip.block_hash;
         let mut accounts = Accounts::default();
         let executed = match plan.and_then(|(plan, seal)| {
@@ -668,17 +685,24 @@ async fn decode_roads<E: Epochs + Send + 'static>(
         let fetched = tokio::time::timeout(STALL, follower.next()).await;
         let block = match fetched {
             Ok(road) => road.and_then(|road| {
-                let snapshotted =
-                    snapshot_every.is_some_and(|e| road.road.index().is_multiple_of(e));
+                let index = road.road.index();
+                let span = tracing::debug_span!(
+                    "road",
+                    stage = "decode",
+                    road = index,
+                    epoch = road.road.header.epoch_index
+                );
+                let snapshotted = snapshot_every.is_some_and(|e| index.is_multiple_of(e));
                 let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
-                Ok((road_block(road)?, proving))
+                Ok((road_block(road)?, proving, span))
             }),
             Err(_) => Err(Error::new(ErrorKind::TimedOut, "no road for a minute")),
         };
         let decoded = match block {
-            Ok((block, proving)) => {
+            Ok((block, proving, span)) => {
                 let (network, senders) = (network.clone(), senders.clone());
                 let decoded = tokio::task::spawn_blocking(move || {
+                    let _span = span.entered();
                     let started = Instant::now();
                     let decoded = decode_with(&network, block, &|hash| senders.take(hash));
                     Metrics::add_nanos(&METRICS.decode_nanos, started.elapsed());
@@ -950,7 +974,11 @@ fn init_logs() -> std::result::Result<(), String> {
             .with_default(Level::WARN)
             .with_target("seth", Level::INFO),
     };
-    let logs = tracing_subscriber::fmt::layer().with_ansi(std::io::stdout().is_terminal());
+    // A span is logged as it closes, with its time, so a road's stages show
+    // even where nothing inside them logs.
+    let logs = tracing_subscriber::fmt::layer()
+        .with_ansi(std::io::stdout().is_terminal())
+        .with_span_events(FmtSpan::CLOSE);
     tracing_subscriber::registry()
         .with(logs.with_filter(filter))
         .init();

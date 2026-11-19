@@ -14,7 +14,8 @@ use std::fs::{self, File};
 use std::io::{Error, ErrorKind};
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use redb::{
     Durability, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
@@ -72,9 +73,12 @@ const MERGED_DROP: u64 = 1 << 21;
 /// next of its tier is due, copying no more per road than that needs, so
 /// idle steps' copying is not done again on busy ones.
 const MERGE_SLACK: u64 = 4;
-/// However late, a merge spreads the keys it has left over at least this
-/// part of its tier's roads, so no step copies most of a tier.
-const MERGE_RUSH: u64 = 8;
+/// Times its keys over the roads of its tier a merge copies per road at most,
+/// however late, so a step's work has a ceiling: what a merge started on
+/// time needs to finish within half its tier.
+const MERGE_PACE: u64 = 2;
+/// How often a merge finishing late is warned of at most.
+const LATE_WARN_EVERY: Duration = Duration::from_secs(60);
 /// Tier to the first and end road of the index table its merge in progress
 /// builds. The merge fills that table in key order across commits, so its
 /// last key is how far it got; lookups skip it and read the tables it merges
@@ -694,12 +698,31 @@ fn start_merges(txn: &redb::WriteTransaction, tiers: &[u64]) -> Result<bool> {
 }
 
 /// The keys per road a merge of `tier` ending at road `to` copies at road
-/// `next` with `left` keys to go: the next merge of its tier is due once
-/// `tier` more roads end, and it aims to finish [`MERGE_SLACK`] before.
-fn merge_pace(tier: u64, to: u64, next: u64, left: u64) -> u64 {
+/// `next`, with `keys` in all and `left` to go: the next merge of its tier is
+/// due once `tier` more roads end, and it aims to finish [`MERGE_SLACK`]
+/// before, at no more than [`MERGE_PACE`] times its average.
+fn merge_pace(tier: u64, to: u64, next: u64, keys: u64, left: u64) -> u64 {
     let by = to + tier - tier / MERGE_SLACK;
-    let over = by.saturating_sub(next).max(tier / MERGE_RUSH).max(1);
-    left.div_ceil(over)
+    let over = by.saturating_sub(next).max(1);
+    left.div_ceil(over).min(MERGE_PACE * keys.div_ceil(tier))
+}
+
+/// Warns of a merge that finished after the next of its tier was due, at
+/// most every [`LATE_WARN_EVERY`], with how many did since the last line.
+fn warn_late(tier: u64, roads_late: u64) {
+    static LAST: Mutex<(Option<Instant>, u64)> = Mutex::new((None, 0));
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    last.1 += 1;
+    if last.0.is_some_and(|at| at.elapsed() < LATE_WARN_EVERY) {
+        return;
+    }
+    tracing::warn!(
+        tier,
+        roads_late,
+        late_merges = last.1,
+        "a history merge finished after the next of its tier was due, so index tables piled up"
+    );
+    *last = (Some(Instant::now()), 0);
 }
 
 /// Copies into each merge in progress, tiers no longer kept included,
@@ -723,6 +746,7 @@ fn copy_merges(
         .last()?
         .map_or(0, |(n, _)| n.value() + 1);
     let mut finished = false;
+    let mut late = 0;
     for (tier, job) in jobs {
         let spans = sources(&spans(txn)?, job);
         let mut keys = 0;
@@ -730,13 +754,22 @@ fn copy_merges(
             keys += txn.open_table(index_table(&span.name()))?.len()?;
         }
         let left = keys.saturating_sub(txn.open_table(index_table(&built(job).name()))?.len()?);
-        let budget = step.max(roads.saturating_mul(merge_pace(tier, job.1, next, left)));
+        let pace = merge_pace(tier, job.1, next, keys, left);
+        let budget = step.max(roads.saturating_mul(pace));
+        let past = next.saturating_sub(job.1 + tier);
         if copy_keys(txn, &built(job).name(), &spans, budget)? {
             // Lookups read the merged table from now on, in place of these.
             txn.open_table(TX_MERGES)?.remove(tier)?;
             finished = true;
+            if past > 0 {
+                METRICS.history_merges_late.fetch_add(1, Relaxed);
+                warn_late(tier, past);
+            }
+        } else {
+            late = late.max(past);
         }
     }
+    METRICS.history_merge_late_roads.store(late, Relaxed);
     let mut merged = merged_spans(txn)?.into_iter();
     let mut dropped = 0;
     let left = loop {
@@ -1494,16 +1527,30 @@ mod tests {
 
     #[test]
     fn paces_a_merge_by_its_keys_left_and_its_deadline() {
-        // Started on time, a merge spreads its keys over 3/4 of its tier.
-        assert_eq!(merge_pace(1024, 2048, 2048, 768_000), 1000);
-        // Copying done ahead, as while idle, lowers the pace.
-        assert_eq!(merge_pace(1024, 2048, 2048, 76_800), 100);
-        assert_eq!(merge_pace(1024, 2048, 2560, 256_000), 1000);
-        // However late, it spreads what is left over 1/8 of its tier.
-        assert_eq!(merge_pace(1024, 2048, 2816, 128_000), 1000);
-        assert_eq!(merge_pace(1024, 2048, 9000, 128_000), 1000);
-        assert_eq!(merge_pace(4, 4, 9, 3), 3);
-        assert_eq!(merge_pace(1024, 2048, 2048, 0), 0);
+        let keys = 768_000;
+        for (next, left, pace) in [
+            // Started on time, a merge spreads its keys over 3/4 of its tier.
+            (2048, keys, 1000),
+            // Copying done ahead, as while idle, lowers the pace.
+            (2048, keys / 10, 100),
+            (2560, keys / 3, 1000),
+            // Late, it copies no more than twice its average per road.
+            (2600, keys, 1500),
+            (2816, keys / 10, 1500),
+            (9000, keys, 1500),
+            (2048, 0, 0),
+        ] {
+            assert_eq!(
+                merge_pace(1024, 2048, next, keys, left),
+                pace,
+                "{next} {left}"
+            );
+        }
+        // So a late merge's step for a full batch copies no more than 2x
+        // its average for those roads.
+        let batch = 1024 * merge_pace(1024, 2048, 9000, keys, keys);
+        assert_eq!(batch, 2 * keys / 1024 * 1024);
+        assert_eq!(merge_pace(4, 4, 9, 3, 3), 2);
     }
 
     #[test]

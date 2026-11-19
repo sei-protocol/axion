@@ -103,6 +103,18 @@ impl<V> Tally<V> {
         Some(votes)
     }
 
+    /// The weight of the most-voted bucket in `view`, or `quorum` once one
+    /// formed for it.
+    fn held(&self, view: View, quorum: u64) -> u64 {
+        if self.formed == Some(view) {
+            return quorum;
+        }
+        self.views
+            .get(&view)
+            .and_then(|(_, buckets)| buckets.values().map(|(w, _)| *w).max())
+            .unwrap_or(0)
+    }
+
     fn prune(&mut self, current: View) {
         self.views.retain(|v, _| *v >= current);
     }
@@ -151,6 +163,20 @@ fn restored<T>(what: &str, then: &str, check: impl Fn() -> Result<T>) -> Result<
     Ok((t, true))
 }
 
+/// Where the current view stands: what a timed out view is logged with.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ViewSummary {
+    pub view: View,
+    pub leader: [u8; 32],
+    /// Whether the leader's proposal for the view arrived and verified.
+    pub proposal: bool,
+    /// Weight of the votes held per phase, against `quorum`.
+    pub prepares: u64,
+    pub commits: u64,
+    pub timeouts: u64,
+    pub quorum: u64,
+}
+
 /// A validator's consensus state for one epoch.
 pub struct Consensus {
     seed: [u8; 32],
@@ -166,6 +192,8 @@ pub struct Consensus {
     /// PrepareQCs formed for later views, held until this validator reaches them.
     prepared: BTreeMap<View, PrepareQc>,
     proposed: Option<View>,
+    /// The last view whose proposal arrived and verified.
+    proposal: Option<View>,
     prepares: Tally<SignedPrepareVote>,
     commits: Tally<SignedCommitVote>,
     timeouts: Tally<FullTimeoutVote>,
@@ -207,6 +235,7 @@ impl Consensus {
             proposals: BTreeMap::new(),
             prepared: BTreeMap::new(),
             proposed: None,
+            proposal: None,
             prepares: Tally::default(),
             commits: Tally::default(),
             timeouts: Tally::default(),
@@ -267,6 +296,21 @@ impl Consensus {
             },
             View::next,
         )
+    }
+
+    /// Where the current view stands.
+    pub fn summary(&self) -> ViewSummary {
+        let view = self.view();
+        let quorum = self.epoch.committee.quorum();
+        ViewSummary {
+            view,
+            leader: self.leader(),
+            proposal: self.proposal == Some(view),
+            prepares: self.prepares.held(view, quorum),
+            commits: self.commits.held(view, quorum),
+            timeouts: self.timeouts.held(view, quorum),
+            quorum,
+        }
     }
 
     /// The leader of the current view.
@@ -471,6 +515,7 @@ impl Consensus {
             return Ok(Step::default());
         }
         let proposal = verify_full_proposal(&p, &self.spec())?;
+        self.proposal = Some(view);
         if self.inner.timeout_vote.is_some() || self.inner.prepare_vote.is_some() {
             return Ok(Step::default());
         }
@@ -842,6 +887,30 @@ mod tests {
     }
 
     const ALL: [usize; 4] = [0, 1, 2, 3];
+
+    #[test]
+    fn sums_up_a_view_short_of_a_quorum() {
+        let mut net = Net::new();
+        let view = net.nodes[0].view();
+        let leader = net.nodes[0].leader();
+        let want = |proposal, prepares, timeouts| ViewSummary {
+            view,
+            leader,
+            proposal,
+            prepares,
+            commits: 0,
+            timeouts,
+            quorum: 3,
+        };
+        assert_eq!(net.nodes[0].summary(), want(false, 0, 0));
+        let l = net.leader();
+        let up = [l, (l + 1) % 4];
+        net.propose(&HashMap::new(), &up);
+        net.time_out(&up);
+        assert_eq!(net.nodes[l].summary(), want(true, 2, 2));
+        let down = (l + 2) % 4;
+        assert_eq!(net.nodes[down].summary(), want(false, 0, 0));
+    }
 
     #[test]
     fn commits_a_road_with_a_lane_block() {

@@ -61,6 +61,8 @@ const KEEP_REFUSED: usize = 256;
 const PACE_BURST: u32 = 5;
 /// Peers' lane votes for the next epoch kept until this member enters it.
 const KEEP_EARLY_VOTES: usize = 4096;
+/// How often at most a timed out view is logged.
+const TIMEOUT_LOG_EVERY: Duration = Duration::from_secs(30);
 /// The most roads committed ahead of the CommitQC log's sync before one is
 /// synced in place.
 const MAX_UNSYNCED_ROADS: u64 = 64;
@@ -202,6 +204,28 @@ impl Tally {
     }
 }
 
+/// What this member has heard from a peer.
+#[derive(Clone, Debug, Default)]
+pub struct Heard {
+    /// Consensus messages received, by `kind`.
+    pub messages: [u64; 5],
+    /// When the last consensus message came.
+    pub last: Option<Instant>,
+    /// Connections open with the peer, dialled by either side.
+    pub connections: u32,
+}
+
+/// Closes a peer's connection in `Heard` when dropped.
+struct Connected<'a>(&'a Node, [u8; 32]);
+
+impl Drop for Connected<'_> {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.lock().heard.get_mut(&self.1) {
+            h.connections -= 1;
+        }
+    }
+}
+
 struct State {
     /// The epoch of the road being decided.
     epoch: Epoch,
@@ -240,6 +264,8 @@ struct State {
     /// Peers' messages this epoch's consensus refused, oldest first. Some
     /// may be for the next epoch, which peers can reach first.
     refused: VecDeque<([u8; 32], ConsensusMsg)>,
+    /// By peer, the consensus messages heard and connections open.
+    heard: HashMap<[u8; 32], Heard>,
     pace: Pace,
     /// When consensus may take up the road it moved to, if not yet.
     held: Option<Instant>,
@@ -508,6 +534,16 @@ impl fmt::Display for UnsupportedLaneChange {
 
 impl std::error::Error for UnsupportedLaneChange {}
 
+/// Logs that the node is in `epoch`, at startup or on entering it.
+fn log_entered(epoch: &Epoch) {
+    tracing::info!(
+        epoch = epoch.index,
+        first_road = epoch.first_road,
+        members = epoch.committee.members().len(),
+        "entered the epoch"
+    );
+}
+
 /// Checks that the validator can continue using its existing lanes.
 fn same_lanes(from: &Epoch, to: &Epoch) -> Result<()> {
     let lanes = |e: &Epoch| -> Vec<_> {
@@ -586,6 +622,7 @@ impl Node {
                 .ok_or_else(|| other(format!("no committee for road {prev}")))?;
             same_lanes(&prev, &epoch)?;
         }
+        log_entered(&epoch);
         let header = committed
             .as_ref()
             .and_then(|q| q.vote.as_ref()?.header.as_ref());
@@ -659,6 +696,7 @@ impl Node {
             lane_votes: Vec::new(),
             app_votes: VecDeque::new(),
             refused: VecDeque::new(),
+            heard: HashMap::new(),
             pace: Pace {
                 interval: cfg.min_road_block_interval,
                 due: None,
@@ -749,7 +787,11 @@ impl Node {
                 if st.unserved.len() <= MAX_UNSERVED && st.unserved_bytes <= st.max_unserved_bytes {
                     break;
                 }
-                tracing::warn!(road = u.index, "not served: a lane block in it is missing");
+                tracing::warn!(
+                    road = u.index,
+                    epoch = ?self.epochs.epoch(u.index).map(|e| e.index),
+                    "not served: a lane block in it is missing"
+                );
             }
             let u = st.unserved.pop_front().expect("a road is waiting");
             st.unserved_bytes -= u.bytes();
@@ -758,7 +800,12 @@ impl Node {
                 continue;
             };
             if let Err(e) = self.lock_served().push_road(u.index, full, u.blocks) {
-                tracing::warn!(road = u.index, error = %e, "not written to the served log");
+                tracing::warn!(
+                    road = u.index,
+                    epoch = ?self.epochs.epoch(u.index).map(|e| e.index),
+                    error = %e,
+                    "not written to the served log"
+                );
             }
             added = true;
         }
@@ -808,6 +855,12 @@ impl Node {
     pub fn view(&self) -> (u64, u64, u64) {
         let view = self.lock().consensus.view();
         (view.epoch, view.index, view.number)
+    }
+
+    /// By peer, the consensus messages heard and connections open.
+    pub fn heard(&self) -> Vec<([u8; 32], Heard)> {
+        let st = self.lock();
+        st.heard.iter().map(|(k, h)| (*k, h.clone())).collect()
     }
 
     /// The finalised roads waiting for their lane blocks before this member
@@ -1052,6 +1105,9 @@ impl Node {
             .committee
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(epoch.committee.clone());
+        log_entered(&epoch);
+        st.heard
+            .retain(|k, h| h.connections > 0 || epoch.committee.member(k).is_some());
         st.epoch = epoch;
         if revote {
             self.revote(st);
@@ -1281,6 +1337,10 @@ impl Node {
     }
 
     async fn timer(self: Arc<Self>) -> Result<()> {
+        // Views can time out every few seconds while consensus is stuck, so
+        // one line stands for those since the last.
+        let mut logged: Option<Instant> = None;
+        let mut unlogged = 0u64;
         loop {
             let mut changed = self.changed.subscribe();
             let (view, held) = {
@@ -1299,7 +1359,31 @@ impl Node {
                     _ = &mut deadline => {
                         let mut st = self.lock();
                         if st.consensus.view() == view {
+                            // Taken first: this member's vote may end the view.
+                            let v = st.consensus.summary();
                             let step = st.consensus.on_view_timeout(view).map_err(other)?;
+                            // Its timer runs again while the view lasts, but
+                            // only the first run votes.
+                            if step.persist.is_some() {
+                                Stats::bump(&self.stats.views_timed_out);
+                                unlogged += 1;
+                            }
+                            if unlogged > 0 && logged.is_none_or(|t| t.elapsed() >= TIMEOUT_LOG_EVERY) {
+                                tracing::warn!(
+                                    road = v.view.index,
+                                    view = v.view.number,
+                                    leader = hex(&v.leader),
+                                    proposal = v.proposal,
+                                    prepares = v.prepares,
+                                    commits = v.commits,
+                                    timeouts = v.timeouts,
+                                    quorum = v.quorum,
+                                    timed_out = unlogged,
+                                    "view timed out"
+                                );
+                                logged = Some(Instant::now());
+                                unlogged = 0;
+                            }
                             self.handle(&mut st, step)?;
                         }
                         break;
@@ -1325,6 +1409,8 @@ impl Node {
             .committee
             .member(&peer)
             .ok_or_else(|| other("peer is not in the committee"))?;
+        self.lock().heard.entry(peer).or_default().connections += 1;
+        let _connected = Connected(&self, peer);
         tokio::try_join!(
             self.send_to(&mux),
             self.take_blocks(&mux, lane_id(&peer, member.joined), peer),
@@ -1704,7 +1790,11 @@ impl Validator for Node {
         if let (Some(m), Some(view)) = (&msg.t, view) {
             seth_p2p::verify::check_signatures(m, &self.committee(), view);
         }
-        self.deliver(&mut self.lock(), from, msg)
+        let mut st = self.lock();
+        let heard = st.heard.entry(from).or_default();
+        heard.messages[kind(&msg)] += 1;
+        heard.last = Some(Instant::now());
+        self.deliver(&mut st, from, msg)
     }
 }
 
@@ -1784,7 +1874,9 @@ pub async fn serve_node(mux: &Mux, node: Arc<Node>) -> Result<()> {
 
 /// Serves the committee member `from` on a server mux.
 pub async fn serve(mux: &Mux, from: [u8; 32], node: Arc<Node>) -> Result<()> {
-    serve::serve_validator(mux, from, node).await
+    node.lock().heard.entry(from).or_default().connections += 1;
+    let _connected = Connected(&node, from);
+    serve::serve_validator(mux, from, node.clone()).await
 }
 
 #[cfg(test)]
@@ -2078,6 +2170,8 @@ mod tests {
         }
         assert_eq!(st.waiting.len(), 2);
         n.release(&mut st).unwrap();
+        // Counted where they arrive, so not again when held ones are released.
+        assert!(st.heard.is_empty());
         assert!(st.held.is_none() && st.waiting.is_empty());
         assert_eq!(st.refused.len(), 2);
     }
@@ -2852,6 +2946,25 @@ mod tests {
         assert_eq!(e.downcast::<UnsupportedLaneChange>().unwrap().epoch, 1);
     }
 
+    #[tokio::test]
+    async fn counts_what_each_peer_sends_as_it_arrives() {
+        let net = Net::new();
+        let n = net.open(0);
+        let timeout = || ConsensusMsg {
+            t: Some(Msg::TimeoutVote(Default::default())),
+        };
+        for from in [[1; 32], [1; 32], [2; 32]] {
+            Validator::push(&*n, from, timeout()).await.unwrap();
+        }
+        let heard: HashMap<_, _> = n
+            .heard()
+            .into_iter()
+            .map(|(k, h)| (k, h.messages))
+            .collect();
+        assert_eq!(heard[&[1; 32]], [0, 0, 0, 2, 0]);
+        assert_eq!(heard[&[2; 32]], [0, 0, 0, 1, 0]);
+    }
+
     #[test]
     fn admits_while_consensus_holds_its_state() {
         let net = Net::new();
@@ -3100,7 +3213,10 @@ mod tests {
     /// A member killed before its record is written has neither sent nor
     /// kept its vote; one killed after, but before the vote is sent, sends
     /// that same vote once restarted and signs no other in the view.
+    // Run alone in CI: a child forked mid-spawn holds other tests' log locks
+    // until it execs, so their reopen fails.
     #[tokio::test]
+    #[ignore = "forks; CI runs it alone"]
     async fn a_member_killed_mid_write_never_equivocates() {
         let genesis = Net::new().genesis.seconds.unwrap();
         for (at, kept) in [("store", false), ("send", true)] {

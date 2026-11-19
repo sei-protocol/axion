@@ -2718,7 +2718,10 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    // Run alone in CI: a child forked mid-spawn holds other tests' file
+    // locks until it execs, so their reopen fails.
     #[test]
+    #[ignore = "forks; CI runs it alone"]
     fn keeps_recorded_roads_through_a_crash() {
         const DIR: &str = "SETH_FOLLOW_CRASH_DIR";
         const SAVE: &str = "SETH_FOLLOW_CRASH_SAVE";
@@ -2752,7 +2755,11 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             let mut child = std::process::Command::new(env::current_exe().unwrap());
             child
-                .args(["--exact", "tests::keeps_recorded_roads_through_a_crash"])
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "tests::keeps_recorded_roads_through_a_crash",
+                ])
                 .env(DIR, &dir)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());

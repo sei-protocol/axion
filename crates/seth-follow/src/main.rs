@@ -2152,10 +2152,13 @@ mod tests {
         let row = format!("seth_validator_admitted_total {}\n", admitted + 1);
         assert!(rows.contains(&row), "{rows}");
         let (epoch, road, view) = node.view();
+        let (app_road, room) = node.app_progress();
         for row in [
             format!("seth_validator_epoch {epoch}\n"),
             format!("seth_validator_view_road {road}\n"),
             format!("seth_validator_view {view}\n"),
+            format!("seth_validator_app_road {app_road}\n"),
+            format!("seth_validator_room {}\n", u8::from(room)),
         ] {
             assert!(rows.contains(&row), "{row} in {rows}");
         }

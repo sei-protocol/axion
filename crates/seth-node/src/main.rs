@@ -73,7 +73,7 @@ fn main() -> ExitCode {
         match runtime.block_on(rpc::serve(rpc.clone(), addr)) {
             Ok((addr, server)) => {
                 println!("rpc on {scheme}://{addr}");
-                servers.push(server);
+                servers.push((scheme, server));
             }
             Err(error) => {
                 eprintln!("rpc {addr}: {error}");
@@ -83,6 +83,10 @@ fn main() -> ExitCode {
     }
     loop {
         std::thread::sleep(Duration::from_millis(block_time));
+        if let Some((scheme, _)) = servers.iter().find(|(_, s)| s.is_stopped()) {
+            eprintln!("the {scheme} rpc server stopped");
+            return ExitCode::FAILURE;
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());

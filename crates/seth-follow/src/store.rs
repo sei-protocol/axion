@@ -1355,6 +1355,18 @@ mod tests {
     }
 
     #[test]
+    fn merges_no_tier_in_a_history_of_up_to_8_184_roads() {
+        let dir = env::temp_dir().join(format!("seth-short-history-{}", std::process::id()));
+        for (roads, merges) in [(1, false), (1_024, false), (8_184, false), (8_185, true)] {
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let history = RedbHistory::open(&dir, Retention { roads, prune: true }).unwrap();
+            assert_eq!(!history.tiers.is_empty(), merges, "{roads} roads");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn tiers_bound_the_tables_of_each() {
         assert_eq!(tiers(16, 25_000), [1_024]);
         let all = tiers(TABLE_ROADS, Retention::ALL.roads.div_ceil(INDEX_TABLES));

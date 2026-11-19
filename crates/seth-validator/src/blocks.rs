@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use prost::Message;
 use seth_p2p::autobahn::{Hash, SignedBlock};
@@ -19,10 +20,11 @@ const PARENT: &str = "parent";
 
 pub struct Blocks {
     dir: PathBuf,
-    lanes: HashMap<[u8; 32], Lane>,
+    lanes: HashMap<[u8; 32], Mutex<Lane>>,
 }
 
-struct Lane {
+/// One lane's log of blocks.
+pub struct Lane {
     log: Log,
     parent: Slot,
     /// The `first` and parent hash the slot holds.
@@ -73,21 +75,41 @@ impl Blocks {
             };
             held.push((*key, stored));
             let lane = Lane { log, parent, saved };
-            blocks.lanes.insert(*key, lane);
+            blocks.lanes.insert(*key, Mutex::new(lane));
         }
         Ok((blocks, held))
     }
 
-    fn lane(&mut self, key: &[u8; 32]) -> Result<&mut Lane> {
+    /// Locks the lane's log. Lanes lock apart, so one lane's write never
+    /// waits for another's.
+    pub fn lane(&self, key: &[u8; 32]) -> Result<MutexGuard<'_, Lane>> {
         self.lanes
-            .get_mut(key)
+            .get(key)
+            .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner))
             .ok_or_else(|| Error::new(ErrorKind::NotFound, "lane not in the committee"))
     }
 
     /// Appends `block`, numbered `number`, to its lane's log. It is durable
     /// once [`Blocks::sync`] returns.
-    pub fn append(&mut self, key: &[u8; 32], number: u64, block: &SignedBlock) -> Result<()> {
-        let log = &mut self.lane(key)?.log;
+    pub fn append(&self, key: &[u8; 32], number: u64, block: &SignedBlock) -> Result<()> {
+        self.lane(key)?.append(number, block)
+    }
+
+    pub fn sync(&self, key: &[u8; 32]) -> Result<()> {
+        self.lane(key).map_or(Ok(()), |mut l| l.log.sync())
+    }
+
+    /// Drops the lane's blocks below `first`, as [`Lane::prune`] does.
+    pub fn prune(&self, key: &[u8; 32], first: u64, parent: Option<Hash>) -> Result<()> {
+        self.lane(key)?.prune(first, parent)
+    }
+}
+
+impl Lane {
+    /// Appends `block`, numbered `number`. It is durable once the lane's
+    /// [`Syncer`] has synced.
+    pub fn append(&mut self, number: u64, block: &SignedBlock) -> Result<()> {
+        let log = &mut self.log;
         match log.next() {
             Some(n) if number < n => {
                 return Err(Error::new(
@@ -101,31 +123,26 @@ impl Blocks {
         log.append(number, &block.encode_to_vec())
     }
 
-    pub fn sync(&mut self, key: &[u8; 32]) -> Result<()> {
-        self.lanes.get_mut(key).map_or(Ok(()), |l| l.log.sync())
+    /// A handle that syncs the blocks appended so far, without holding the
+    /// lane.
+    pub fn syncer(&self) -> Syncer {
+        self.log.syncer()
     }
 
-    /// A handle that syncs the lane's blocks appended so far, without holding
-    /// the blocks.
-    pub fn syncer(&self, key: &[u8; 32]) -> Option<Syncer> {
-        self.lanes.get(key).map(|l| l.log.syncer())
-    }
-
-    /// Drops the lane's blocks below `first` that whole segments hold, keeping
+    /// Drops the blocks below `first` that whole segments hold, keeping
     /// the block at `first - 1` so a restart can chain to it. If the log does
     /// not hold that block, `parent`, its header hash, is saved first, so no
     /// crash leaves the lane without it.
-    pub fn prune(&mut self, key: &[u8; 32], first: u64, parent: Option<Hash>) -> Result<()> {
-        let lane = self.lane(key)?;
-        let log = &lane.log;
+    fn prune(&mut self, first: u64, parent: Option<Hash>) -> Result<()> {
+        let log = &self.log;
         let holds_parent = log.first().is_some_and(|f| f < first) && log.next() >= Some(first);
         let save = parent.filter(|h| !holds_parent && *h != Hash::default());
-        if let Some(h) = save.filter(|h| lane.saved != Some((first, *h))) {
-            lane.parent
+        if let Some(h) = save.filter(|h| self.saved != Some((first, *h))) {
+            self.parent
                 .write(&[&first.to_le_bytes()[..], &h].concat())?;
-            lane.saved = Some((first, h));
+            self.saved = Some((first, h));
         }
-        let log = &mut lane.log;
+        let log = &mut self.log;
         if log.next().is_some_and(|n| n < first) {
             log.clear()
         } else {
@@ -185,7 +202,7 @@ mod tests {
         };
         let mut pool = Mempool::new(limits, 10);
         let mut lanes = Lanes::new(seed, [(id.clone(), 0)]).unwrap();
-        let (mut store, held) = Blocks::open(dir.path(), &[key]).unwrap();
+        let (store, held) = Blocks::open(dir.path(), &[key]).unwrap();
         assert!(held[0].1.blocks.is_empty());
         let mut produced = Vec::new();
         for i in 0..3 {
@@ -204,7 +221,7 @@ mod tests {
         store.sync(&key).unwrap();
         drop(store);
 
-        let (mut store, held) = Blocks::open(dir.path(), &[key]).unwrap();
+        let (store, held) = Blocks::open(dir.path(), &[key]).unwrap();
         assert_eq!(held[0].1.blocks, produced);
         let mut restored = Lanes::new(seed, [(id, 0)]).unwrap();
         for b in held.into_iter().flat_map(|(_, l)| l.blocks) {
@@ -216,7 +233,7 @@ mod tests {
         let tip = block_header_hash(tip).unwrap();
         store.prune(&key, 3, Some(tip)).unwrap();
         drop(store);
-        let (mut store, held) = Blocks::open(dir.path(), &[key]).unwrap();
+        let (store, held) = Blocks::open(dir.path(), &[key]).unwrap();
         assert_eq!(held[0].1.parent, None);
         assert_eq!(held[0].1.parent(3).unwrap(), Some(tip));
         assert_eq!(held[0].1.parent(9).unwrap(), None);
@@ -226,7 +243,7 @@ mod tests {
         assert!(store.append(&key, 7, &produced[1]).is_err());
         store.sync(&key).unwrap();
         drop(store);
-        let (mut store, held) = Blocks::open(dir.path(), &[key]).unwrap();
+        let (store, held) = Blocks::open(dir.path(), &[key]).unwrap();
         assert_eq!(held[0].1.blocks.len(), 1);
         assert_eq!(held[0].1.parent(7).unwrap(), Some([7; 32]));
 

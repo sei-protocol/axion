@@ -14,7 +14,11 @@ use seth_p2p::autobahn::{Hash, SignedBlock};
 use seth_p2p::verify::block_header_hash;
 use seth_wal::{Log, Slot, Syncer};
 
+#[cfg(not(test))]
 const SEGMENT_SIZE: u64 = 64 << 20;
+/// Small enough that lane appends in tests roll segments.
+#[cfg(test)]
+const SEGMENT_SIZE: u64 = 64 << 10;
 const PARENT: &str = "parent";
 
 pub struct Blocks {

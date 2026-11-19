@@ -349,7 +349,7 @@ pub(crate) fn validator_rows(node: &Node) -> String {
     let (waiting, admitted) = node.mempool_counts();
     let (unserved, unserved_bytes) = node.unserved();
     let (epoch, view_road, view) = node.view();
-    let rows: [(&str, &str, &str, f64); 21] = [
+    let rows: [(&str, &str, &str, f64); 22] = [
         ("road", "gauge", "The last road finalised.", n(&s.road)),
         ("epoch", "gauge", "The epoch consensus is in.", epoch as f64),
         (
@@ -406,6 +406,12 @@ pub(crate) fn validator_rows(node: &Node) -> String {
             "counter",
             "Views that ran out their timeout; each finalised road ended one view too.",
             n(&s.views_timed_out),
+        ),
+        (
+            "views_idle_total",
+            "counter",
+            "Timed out views with nothing to decide, which are not logged.",
+            n(&s.views_idle),
         ),
         (
             "lane_blocks_total",

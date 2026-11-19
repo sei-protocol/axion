@@ -1331,7 +1331,7 @@ impl Node {
 
     async fn timer(self: Arc<Self>) -> Result<()> {
         // Views can time out every few seconds while consensus is stuck, so
-        // one line stands for those since the last.
+        // one line stands for those since the last. Idle views are not logged.
         let mut logged: Option<Instant> = None;
         let mut unlogged = 0u64;
         loop {
@@ -1359,7 +1359,15 @@ impl Node {
                             // only the first run votes.
                             if step.persist.is_some() {
                                 Stats::bump(&self.stats.views_timed_out);
-                                unlogged += 1;
+                                let idle = !v.proposal
+                                    && st.produced.is_empty()
+                                    && self.lock_mempool().is_empty()
+                                    && !st.consensus.has_work(&st.tally.usable());
+                                if idle {
+                                    Stats::bump(&self.stats.views_idle);
+                                } else {
+                                    unlogged += 1;
+                                }
                             }
                             if unlogged > 0 && logged.is_none_or(|t| t.elapsed() >= TIMEOUT_LOG_EVERY) {
                                 tracing::warn!(

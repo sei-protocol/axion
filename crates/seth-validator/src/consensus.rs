@@ -24,6 +24,12 @@ use crate::signature;
 
 /// The most blocks of one lane a proposal may certify.
 pub(crate) const MAX_LANE_RANGE: u64 = 10;
+
+/// Whether a road whose lane starts at `first` may take `qc`'s block.
+fn advances(first: u64, qc: &LaneQc) -> bool {
+    let end = qc.header().and_then(|h| h.block_number).map(|n| n + 1);
+    end.is_some_and(|end| end > first && end - first <= MAX_LANE_RANGE)
+}
 /// How many view numbers past the current one votes and proposals are held for.
 const AHEAD: u64 = 4;
 
@@ -719,6 +725,23 @@ impl Consensus {
 
     /// A new road header extending each lane to its LaneQC, as far as a
     /// proposal may.
+    /// Whether the current view has a road to decide: the first road, a
+    /// prepared one to propose again, or a LaneQC in `lane_qcs` that advances
+    /// a lane.
+    pub fn has_work(&self, lane_qcs: &HashMap<[u8; 32], LaneQc>) -> bool {
+        let Some(committed) = self.committed_header() else {
+            return true;
+        };
+        let prepared = self.inner.timeout_qc.as_ref();
+        prepared.is_some_and(|q| q.latest_prepare_qc.is_some())
+            || self.epoch.committee.members().iter().any(|m| {
+                let first = lane_range(Some(committed), (m.key, m.joined)).map(|(_, f, _)| f);
+                lane_qcs
+                    .get(&m.key)
+                    .is_some_and(|qc| first.is_ok_and(|f| advances(f, qc)))
+            })
+    }
+
     fn build(
         &self,
         now: SystemTime,
@@ -731,13 +754,10 @@ impl Consensus {
         for m in self.epoch.committee.members() {
             let (_, first, _) = lane_range(spec.committed, (m.key, m.joined))?;
             let (mut next, mut last) = (first, Hash::default());
-            if let Some(qc) = lane_qcs.get(&m.key) {
+            if let Some(qc) = lane_qcs.get(&m.key).filter(|qc| advances(first, qc)) {
                 let header = qc.header().unwrap();
-                let end = header.block_number.unwrap() + 1;
-                if end > first && end - first <= MAX_LANE_RANGE {
-                    (next, last) = (end, block_header_hash(header)?);
-                    qcs.push(qc.clone());
-                }
+                (next, last) = (header.block_number.unwrap() + 1, block_header_hash(header)?);
+                qcs.push(qc.clone());
             }
             ranges.push(LaneRange {
                 first: Some(first),
@@ -996,6 +1016,16 @@ mod tests {
         assert_eq!(net.nodes[leader].view().number, 1);
         net.propose(&HashMap::new(), &ALL);
         assert!(net.committed.iter().all(|c| c.len() == 1));
+    }
+
+    #[test]
+    fn has_work_while_a_road_has_something_to_decide() {
+        let mut net = Net::new();
+        assert!(net.nodes[0].has_work(&HashMap::new()), "the first road");
+        net.propose(&HashMap::new(), &ALL);
+        assert!(!net.nodes[0].has_work(&HashMap::new()));
+        net.time_out(&ALL);
+        assert!(!net.nodes[0].has_work(&HashMap::new()), "nothing prepared");
     }
 
     #[test]

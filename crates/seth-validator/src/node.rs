@@ -285,8 +285,10 @@ pub struct Node {
     /// Apart from `state`, so admission does not wait for consensus. Taken
     /// after `state` when both are held.
     mempool: Mutex<Mempool>,
-    /// Each lane's blocks on disk. Taken alone, or under the state lock and
-    /// kept past it, so blocks are appended in the order the state took them.
+    /// Each lane's blocks on disk. Taken only under the state lock, and kept
+    /// past it to append, so blocks are appended in the order the state took
+    /// them. Lock order: the state lock, then this one. Nothing takes the
+    /// state lock while holding it.
     blocks: Mutex<Blocks>,
     stats: Stats,
     /// Bumped whenever the state changes, waking whatever waits on it.

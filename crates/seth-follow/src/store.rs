@@ -393,7 +393,10 @@ impl History for RedbHistory {
         let mut txn = self.db.begin_write()?;
         txn.set_durability(Durability::None)?;
         let merging = merge(&txn, &self.tiers, keys)?;
+        let (tables, left) = backlog(&txn)?;
         txn.commit()?;
+        METRICS.history_index_tables.store(tables, Relaxed);
+        METRICS.history_merge_keys.store(left, Relaxed);
         Ok(merging)
     }
 
@@ -660,6 +663,27 @@ fn merge(txn: &redb::WriteTransaction, tiers: &[u64], budget: u64) -> Result<boo
         }
     }
     Ok(finished || !txn.open_table(TX_MERGES)?.is_empty()?)
+}
+
+/// The index tables a lookup reads, and the keys the merges in progress
+/// have left to copy.
+fn backlog(txn: &redb::WriteTransaction) -> Result<(u64, u64)> {
+    let spans = spans(txn)?;
+    let jobs = txn
+        .open_table(TX_MERGES)?
+        .iter()?
+        .map(|job| job.map(|(_, job)| job.value()))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut left = 0;
+    for job in jobs {
+        let mut keys = 0;
+        for span in sources(&spans, job) {
+            keys += txn.open_table(index_table(&span.name()))?.len()?;
+        }
+        let copied = txn.open_table(index_table(&built(job).name()))?.len()?;
+        left += keys.saturating_sub(copied);
+    }
+    Ok((spans.len() as u64, left))
 }
 
 /// The next roads for a `tier` merge, from the first table it merges: roads
@@ -1333,6 +1357,43 @@ mod tests {
         assert!(read_spans(&history.db.begin_read().unwrap())
             .unwrap()
             .contains(&built(job)));
+        drop(history);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn counts_the_keys_merges_have_left() {
+        let dir = env::temp_dir().join(format!("seth-tx-merge-backlog-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let history = small_tiers(&dir);
+        let backlog = |history: &RedbHistory| {
+            let txn = history.db.begin_write().unwrap();
+            let backlog = super::backlog(&txn).unwrap();
+            txn.abort().unwrap();
+            backlog
+        };
+        let mut number = 1;
+        while merging(&history).is_none() {
+            number += 1;
+            history.record(&[road(number)], 0).unwrap();
+            history.merge(0).unwrap();
+        }
+        let (_, left) = backlog(&history);
+        assert!(left > 0);
+        let jobs = history
+            .db
+            .begin_read()
+            .unwrap()
+            .open_table(TX_MERGES)
+            .unwrap()
+            .len()
+            .unwrap();
+        history.merge(1).unwrap();
+        assert_eq!(backlog(&history).1, left - jobs);
+        while history.merge(u64::MAX).unwrap() {}
+        let spans = read_spans(&history.db.begin_read().unwrap()).unwrap();
+        assert_eq!(backlog(&history), (spans.len() as u64, 0));
         drop(history);
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -63,6 +63,16 @@ async fn connect(nodes: &[Arc<Node>], addr: &Path, k0: [u8; 32]) -> Vec<JoinHand
         .collect()
 }
 
+/// Kills the child process when dropped, so a failing test leaves none behind.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 async fn wait_for(path: &Path) {
     tokio::time::timeout(Duration::from_secs(60), async {
         while !path.exists() {
@@ -143,14 +153,21 @@ fn one_child() {
             }
             reach(&n, target.parse().unwrap()).await;
             assert_eq!(conflicts.load(Relaxed), 0, "a vote differs from one sent");
-            assert!(votes.load(Relaxed) > 0, "member 0 votes again");
+            tokio::time::timeout(CATCH_UP, async {
+                while votes.load(Relaxed) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("member 0 votes again");
             std::process::exit(0);
         });
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "forks; CI runs it alone"]
 async fn a_member_killed_while_the_others_finalise_catches_up() {
+    let _one = COMMITTEE.lock().await;
     let genesis = Net::new().genesis.seconds.unwrap();
     for at in POINTS {
         let base = tempfile::tempdir().unwrap();
@@ -172,27 +189,28 @@ async fn a_member_killed_while_the_others_finalise_catches_up() {
         }
         let addr = base.path().join("addr");
         let start = |mode: (&str, String)| {
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "node::tests::crash_one::one_child",
-                    "--exact",
-                    "--nocapture",
-                ])
-                .env("SETH_ONE_DIR", base.path())
-                .env("SETH_ONE_GENESIS", genesis.to_string())
-                .env("SETH_ONE_PEERS", addrs.join(","))
-                .env(mode.0, mode.1)
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .unwrap()
+            Killed(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "node::tests::crash_one::one_child",
+                        "--exact",
+                        "--nocapture",
+                    ])
+                    .env("SETH_ONE_DIR", base.path())
+                    .env("SETH_ONE_GENESIS", genesis.to_string())
+                    .env("SETH_ONE_PEERS", addrs.join(","))
+                    .env(mode.0, mode.1)
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            )
         };
         let k0 = ed25519::public(&net.seeds[0]);
 
-        let mut killed = start(("SETH_ONE_AT", at.to_string()));
+        let killed = start(("SETH_ONE_AT", at.to_string()));
         let dialling = connect(&nodes, &addr, k0).await;
         wait_for(&base.path().join("stopped")).await;
-        killed.kill().unwrap();
-        killed.wait().unwrap();
+        drop(killed);
         for d in dialling {
             d.abort();
         }
@@ -216,11 +234,10 @@ async fn a_member_killed_while_the_others_finalise_catches_up() {
             let mut resumed = resumed;
             let deadline = std::time::Instant::now() + CATCH_UP;
             loop {
-                if let Some(status) = resumed.try_wait().unwrap() {
+                if let Some(status) = resumed.0.try_wait().unwrap() {
                     return Some(status);
                 }
                 if std::time::Instant::now() > deadline {
-                    resumed.kill().unwrap();
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(20));

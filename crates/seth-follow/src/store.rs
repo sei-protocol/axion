@@ -68,10 +68,13 @@ const MERGE_STEP: u64 = 1 << 12;
 /// its first table: dropping a table frees all its pages, so dropping a large
 /// tier's at once stalls recording for seconds.
 const MERGED_DROP: u64 = 1 << 21;
-/// Times its keys over the roads of its tier a merge copies per road, so
-/// it finishes within half its tier's roads, before the next is due even
-/// if it started late.
-const MERGE_PACE: u64 = 2;
+/// A merge paces itself to finish this part of its tier's roads before the
+/// next of its tier is due, copying no more per road than that needs, so
+/// idle steps' copying is not done again on busy ones.
+const MERGE_SLACK: u64 = 4;
+/// However late, a merge spreads the keys it has left over at least this
+/// part of its tier's roads, so no step copies most of a tier.
+const MERGE_RUSH: u64 = 8;
 /// Tier to the first and end road of the index table its merge in progress
 /// builds. The merge fills that table in key order across commits, so its
 /// last key is how far it got; lookups skip it and read the tables it merges
@@ -690,12 +693,20 @@ fn start_merges(txn: &redb::WriteTransaction, tiers: &[u64]) -> Result<bool> {
     Ok(started)
 }
 
+/// The keys per road a merge of `tier` ending at road `to` copies at road
+/// `next` with `left` keys to go: the next merge of its tier is due once
+/// `tier` more roads end, and it aims to finish [`MERGE_SLACK`] before.
+fn merge_pace(tier: u64, to: u64, next: u64, left: u64) -> u64 {
+    let by = to + tier - tier / MERGE_SLACK;
+    let over = by.saturating_sub(next).max(tier / MERGE_RUSH).max(1);
+    left.div_ceil(over)
+}
+
 /// Copies into each merge in progress, tiers no longer kept included,
-/// [`MERGE_PACE`] times its keys over the roads of its tier for each of
-/// `roads` new roads, or `step` keys if more, and drops tables finished
-/// merges hold, one and then more up to `drop_keys` keys. Tells whether any
-/// merge is in progress, has tables left to drop or may be due: the tier of
-/// one finished here.
+/// [`merge_pace`] keys for each of `roads` new roads, or `step` keys if more,
+/// and drops tables finished merges hold, one and then more up to
+/// `drop_keys` keys. Tells whether any merge is in progress, has tables left
+/// to drop or may be due: the tier of one finished here.
 fn copy_merges(
     txn: &redb::WriteTransaction,
     step: u64,
@@ -707,6 +718,10 @@ fn copy_merges(
         .iter()?
         .map(|job| job.map(|(tier, job)| (tier.value(), job.value())))
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    let next = txn
+        .open_table(ROADS)?
+        .last()?
+        .map_or(0, |(n, _)| n.value() + 1);
     let mut finished = false;
     for (tier, job) in jobs {
         let spans = sources(&spans(txn)?, job);
@@ -714,7 +729,8 @@ fn copy_merges(
         for span in &spans {
             keys += txn.open_table(index_table(&span.name()))?.len()?;
         }
-        let budget = step.max(roads.saturating_mul(MERGE_PACE * keys.div_ceil(tier)));
+        let left = keys.saturating_sub(txn.open_table(index_table(&built(job).name()))?.len()?);
+        let budget = step.max(roads.saturating_mul(merge_pace(tier, job.1, next, left)));
         if copy_keys(txn, &built(job).name(), &spans, budget)? {
             // Lookups read the merged table from now on, in place of these.
             txn.open_table(TX_MERGES)?.remove(tier)?;
@@ -1280,7 +1296,8 @@ mod tests {
         let (job, copied) = merging(&history).unwrap();
         assert!(copied > 0 && job.1 <= last, "{job:?} {copied} {last}");
         finds_latest(&history, 2..=last);
-        for number in last + 1..=last + 8 {
+        // A merge of 16 roads finishes within 12 of being due.
+        for number in last + 1..=last + 16 - 16 / MERGE_SLACK {
             record(&history, &[road(number)], 0);
             finds_latest(&history, 2..=number);
         }
@@ -1317,7 +1334,7 @@ mod tests {
         drop(history);
         let mut history = small_tiers(&dir);
         history.tiers = vec![4];
-        for number in number + 1..=number + 8 {
+        for number in number + 1..=number + 16 - 16 / MERGE_SLACK {
             record(&history, &[road(number)], 0);
             finds_latest(&history, 2..=number);
         }
@@ -1473,6 +1490,20 @@ mod tests {
         finds_latest(&history, 2..=number);
         drop(history);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn paces_a_merge_by_its_keys_left_and_its_deadline() {
+        // Started on time, a merge spreads its keys over 3/4 of its tier.
+        assert_eq!(merge_pace(1024, 2048, 2048, 768_000), 1000);
+        // Copying done ahead, as while idle, lowers the pace.
+        assert_eq!(merge_pace(1024, 2048, 2048, 76_800), 100);
+        assert_eq!(merge_pace(1024, 2048, 2560, 256_000), 1000);
+        // However late, it spreads what is left over 1/8 of its tier.
+        assert_eq!(merge_pace(1024, 2048, 2816, 128_000), 1000);
+        assert_eq!(merge_pace(1024, 2048, 9000, 128_000), 1000);
+        assert_eq!(merge_pace(4, 4, 9, 3), 3);
+        assert_eq!(merge_pace(1024, 2048, 2048, 0), 0);
     }
 
     #[test]

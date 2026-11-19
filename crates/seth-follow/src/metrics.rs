@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use seth_executor::{Path, RECOVERED};
 use seth_validator::node::{Heard, Node};
 use seth_validator::stats::LockTimes;
 
@@ -328,6 +329,7 @@ impl Metrics {
             env!("CARGO_PKG_VERSION"),
         );
         out += &self.thread_rows();
+        out += &recovery_rows();
         out += &self.disk_rows();
         if let Some(recorder) = self.recorder.get().and_then(Weak::upgrade) {
             out += &recorder_rows(&recorder);
@@ -426,6 +428,31 @@ fn process() -> Vec<(&'static str, &'static str, u64)> {
     .into_iter()
     .filter_map(|(name, help, value)| Some((name, help, value?)))
     .collect()
+}
+
+/// Transaction senders recovered on each path, and the time recovering them took.
+fn recovery_rows() -> String {
+    const PATHS: [(Path, &str); 3] = [
+        (Path::Admission, "admission"),
+        (Path::Follow, "follow"),
+        (Path::Block, "block"),
+    ];
+    let mut out = String::from(
+        "# HELP seth_follow_recoveries_total Transaction senders recovered, by path.\n\
+         # TYPE seth_follow_recoveries_total counter\n",
+    );
+    for (path, label) in PATHS {
+        let count = RECOVERED[path as usize].count.load(Relaxed);
+        out += &format!("seth_follow_recoveries_total{{path=\"{label}\"}} {count}\n");
+    }
+    out +=
+        "# HELP seth_follow_recover_seconds_total Time recovering transaction senders, by path.\n\
+            # TYPE seth_follow_recover_seconds_total counter\n";
+    for (path, label) in PATHS {
+        let seconds = RECOVERED[path as usize].nanos.load(Relaxed) as f64 / 1e9;
+        out += &format!("seth_follow_recover_seconds_total{{path=\"{label}\"}} {seconds}\n");
+    }
+    out
 }
 
 fn recorder_rows(recorder: &Recorder) -> String {
@@ -894,6 +921,19 @@ mod tests {
             option_env!("GIT_SHA").unwrap_or("unknown"),
         );
         assert!(METRICS.render().contains(&row), "{row}");
+    }
+
+    #[test]
+    fn exports_recoveries_by_path() {
+        let rendered = METRICS.render();
+        for row in [
+            "seth_follow_recoveries_total{path=\"admission\"} ",
+            "seth_follow_recoveries_total{path=\"follow\"} ",
+            "seth_follow_recoveries_total{path=\"block\"} ",
+            "seth_follow_recover_seconds_total{path=\"follow\"} ",
+        ] {
+            assert!(rendered.contains(row), "{row}");
+        }
     }
 
     #[test]

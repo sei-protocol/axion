@@ -36,6 +36,10 @@ pub(crate) enum Point {
 #[cfg(test)]
 pub(crate) type Hook = Box<dyn FnMut(Point) -> Result<()> + Send>;
 
+/// Sees each message just before it is sent, in tests.
+#[cfg(test)]
+pub(crate) type OnSend = Box<dyn FnMut(&ConsensusMsg) + Send>;
+
 pub struct Persister {
     shared: Arc<Shared>,
     synced: watch::Receiver<u64>,
@@ -49,6 +53,8 @@ struct Shared {
     last: Mutex<[Option<ConsensusMsg>; 5]>,
     #[cfg(test)]
     hook: Mutex<Option<Hook>>,
+    #[cfg(test)]
+    on_send: Mutex<Option<OnSend>>,
 }
 
 #[derive(Default)]
@@ -85,6 +91,8 @@ impl Persister {
             last: Mutex::default(),
             #[cfg(test)]
             hook: Mutex::new(None),
+            #[cfg(test)]
+            on_send: Mutex::new(None),
         });
         let (tx, rx) = watch::channel(synced);
         let s = shared.clone();
@@ -167,6 +175,11 @@ impl Persister {
     pub(crate) fn set_hook(&self, hook: Hook) {
         *lock(&self.shared.hook) = Some(hook);
     }
+
+    #[cfg(test)]
+    pub(crate) fn on_send(&self, f: OnSend) {
+        *lock(&self.shared.on_send) = Some(f);
+    }
 }
 
 impl Drop for Persister {
@@ -228,6 +241,10 @@ fn run(
             return;
         }
         for m in send.drain(..) {
+            #[cfg(test)]
+            if let Some(f) = lock(&shared.on_send).as_mut() {
+                f(&m);
+            }
             lock(&shared.last)[kind(&m)] = Some(m.clone());
             let _ = out.send(m);
         }

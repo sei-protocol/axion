@@ -64,11 +64,17 @@ fn records(path: &Path) -> Vec<Vec<u8>> {
 
 /// Runs the committee in `base` and stops member 0 for good at its persister
 /// point `at`, once passed `hit` times after road 3. Logs to `sent` each
-/// vote member 0 sends, and to `acked` each CommitQC it has synced.
+/// vote member 0 sends, before it leaves, and to `acked` each CommitQC it
+/// has synced.
 async fn run_until_killed(base: &Path, genesis: i64, at: Point, hit: u32) {
     let net = Net::at(1 << 20, base, genesis);
     let nodes: Vec<_> = (0..4).map(|i| net.open(i)).collect();
-    let mut sent = nodes[0].out.subscribe();
+    let mut log = std::fs::File::create(base.join("sent")).unwrap();
+    nodes[0].persister.on_send(Box::new(move |m| {
+        if vote(m).is_some() {
+            append(&mut log, &m.encode_to_vec());
+        }
+    }));
     let mut tasks = Vec::new();
     for n in &nodes {
         tasks.extend(join(n, &[]).await);
@@ -79,14 +85,6 @@ async fn run_until_killed(base: &Path, genesis: i64, at: Point, hit: u32) {
             tasks.extend(link(nodes[a].clone(), nodes[b].clone()).await);
         }
     }
-    let mut log = std::fs::File::create(base.join("sent")).unwrap();
-    tokio::spawn(async move {
-        while let Ok(m) = sent.recv().await {
-            if vote(&m).is_some() {
-                append(&mut log, &m.encode_to_vec());
-            }
-        }
-    });
     reach(&nodes[0], 3).await;
     let stopped = base.join("stopped");
     let mut left = hit;
@@ -197,7 +195,12 @@ async fn members_killed_at_each_write_keep_their_votes() {
 
             let net = Net::at(1 << 20, base.path(), genesis);
             let nodes: Vec<_> = (0..4).map(|i| net.open(i)).collect();
-            let mut sent = nodes[0].out.subscribe();
+            let top = nodes.iter().map(|n| n.index()).max().unwrap() + 3;
+            let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = sent.clone();
+            nodes[0]
+                .persister
+                .on_send(Box::new(move |m| log.lock().unwrap().push(m.clone())));
             let mut tasks = Vec::new();
             for n in &nodes {
                 tasks.extend(join(n, &[]).await);
@@ -212,12 +215,11 @@ async fn members_killed_at_each_write_keep_their_votes() {
                 let kept = nodes[0].commit_qc(road as u64).await.unwrap();
                 assert_eq!(&kept.encode_to_vec(), qc, "{at} {hit}: CommitQC {road}");
             }
-            let top = acked.len() as u64 + 3;
             for n in &nodes {
                 reach(n, top).await;
             }
             let mut after = 0;
-            while let Ok(m) = sent.try_recv() {
+            for m in std::mem::take(&mut *sent.lock().unwrap()) {
                 if let Some((key, signed)) = vote(&m) {
                     after += 1;
                     let was = before.get(&key);
@@ -227,6 +229,7 @@ async fn members_killed_at_each_write_keep_their_votes() {
                     );
                 }
             }
+            assert!(after > 0, "{at} {hit}: member 0 votes again");
             eprintln!(
                 "killed at {at} #{hit}: {} votes and {} CommitQCs before, {after} votes after, past road {top}",
                 before.len(),

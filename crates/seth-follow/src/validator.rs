@@ -117,7 +117,13 @@ pub async fn start(
             }
         }
     });
-    tokio::spawn(me.clone().accept(listener));
+    let accepting = tokio::spawn(me.clone().accept(listener));
+    let running = tokio::spawn(async move {
+        tokio::select! {
+            why = running => why.unwrap_or_else(|e| format!("validator: {e}")),
+            why = crate::ended("accepting validator peers", accepting) => why,
+        }
+    });
     let own = ed25519::public(&node_seed);
     for peer in peers.iter().filter(|p| p.node_key != own) {
         tokio::spawn(me.clone().dial(peer.clone()));

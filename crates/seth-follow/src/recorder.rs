@@ -139,6 +139,20 @@ impl Drop for Recorder {
     }
 }
 
+/// Fails recording when the writer ends without being stopped, as on a
+/// panic, so `push` and `flush` return an error instead of waiting on it.
+struct Ended<'a>(&'a Shared);
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        let mut queue = self.0.lock();
+        if !queue.stopped && queue.failed.is_none() {
+            queue.failed = Some("the recorder stopped".into());
+        }
+        self.0.changed.notify_all();
+    }
+}
+
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
@@ -153,6 +167,7 @@ impl Shared {
     /// Records the waiting roads into `history` until stopped, once none
     /// are left, merging its index tables while none are waiting.
     fn write(&self, history: &dyn History) {
+        let _ended = Ended(self);
         let mut queue = self.lock();
         let mut unsynced = 0;
         // A merge may be left from before a restart.
@@ -216,5 +231,46 @@ impl Shared {
             *unsynced = 0;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Panicking;
+
+    impl History for Panicking {
+        fn record(&self, _: &[Road], _: u64) -> Result<()> {
+            panic!("recording");
+        }
+        fn merge(&self, _: u64) -> Result<bool> {
+            Ok(false)
+        }
+        fn road(&self, _: u64) -> Result<Option<Road>> {
+            Ok(None)
+        }
+        fn road_by_hash(&self, _: &[u8; 32]) -> Result<Option<Road>> {
+            Ok(None)
+        }
+        fn first(&self) -> Result<Option<u64>> {
+            Ok(None)
+        }
+        fn tx(&self, _: &[u8; 32]) -> Result<Option<(Road, usize)>> {
+            Ok(None)
+        }
+        fn sync(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A writer that panics fails recording, so nothing waits on it.
+    #[test]
+    fn a_panicked_writer_fails_recording() {
+        let recorder = Recorder::spawn(Arc::new(Panicking));
+        recorder.push(crate::history::tests::road(1), 0).unwrap();
+        let flushed = recorder.flush().unwrap_err();
+        assert_eq!(flushed.to_string(), "the recorder stopped");
+        assert!(recorder.push(crate::history::tests::road(1), 0).is_err());
     }
 }

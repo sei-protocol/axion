@@ -1215,6 +1215,91 @@ pub(crate) mod tests {
 
     /// Leaders sei-tendermint picks for a committee of unequal weights.
     #[test]
+    fn checks_a_lane_range_before_its_lane_qc_signatures() {
+        use crate::autobahn::{LaneId, SignedProposal};
+        let seed = [7; 32];
+        let me = ed25519::public(&seed);
+        let c = Committee::new(vec![Member {
+            key: me,
+            joined: 0,
+            weight: 1,
+        }])
+        .unwrap();
+        let view = View {
+            epoch: 0,
+            index: 0,
+            number: 0,
+        };
+        let pk = || {
+            Some(PublicKey {
+                ed25519: Some(me.to_vec()),
+            })
+        };
+        let lane_id = || {
+            Some(LaneId {
+                validator: pk(),
+                joined: Some(0),
+            })
+        };
+        // A proposal signed by the leader whose range of its lane ends at
+        // `next`, with a LaneQC for `block` that carries a bad signature.
+        let why = |next: u64, block: u64| {
+            let proposal = Proposal {
+                header: Some(RoadBlockHeader {
+                    timestamp: Some(Timestamp {
+                        seconds: Some(0),
+                        nanos: Some(0),
+                    }),
+                    lane_ranges: vec![LaneRange {
+                        first: Some(0),
+                        next: Some(next),
+                        last_hash: Some(vec![1; 32]),
+                        lane_id: lane_id(),
+                    }],
+                    epoch_index: Some(0),
+                    index: Some(0),
+                }),
+                view_number: Some(0),
+            };
+            let sig = ed25519::sign(&seed, Some(TAG), &msg_hash(MsgKind::Proposal, &proposal));
+            let qc = LaneQc {
+                vote: Some(BlockHeader {
+                    block_number: Some(block),
+                    parent_hash: Some(vec![0; 32]),
+                    payload_hash: Some(vec![0; 32]),
+                    lane_id: lane_id(),
+                }),
+                sigs: vec![Signature {
+                    key: pk(),
+                    sig: Some(vec![0; 64]),
+                }],
+                vote_v2: None,
+            };
+            let p = FullProposal {
+                lane_qcs: vec![qc],
+                proposal: Some(SignedProposal {
+                    msg: Some(proposal),
+                    sig: Some(Signature {
+                        key: pk(),
+                        sig: Some(sig.to_vec()),
+                    }),
+                }),
+                ..Default::default()
+            };
+            check_proposal(&p, &c, view).unwrap_err().to_string()
+        };
+        assert_eq!(why(MAX_LANE_RANGE, MAX_LANE_RANGE - 1), "bad signature");
+        assert_eq!(
+            why(MAX_LANE_RANGE + 1, MAX_LANE_RANGE),
+            format!("lane range of {} blocks", MAX_LANE_RANGE + 1)
+        );
+        assert_eq!(
+            why(MAX_LANE_RANGE, MAX_LANE_RANGE - 2),
+            "lane QC for another block than the range ends at"
+        );
+    }
+
+    #[test]
     fn leader_matches_sei_tendermint() {
         let v: serde_json::Value =
             serde_json::from_str(include_str!("../testdata/leader.json")).unwrap();

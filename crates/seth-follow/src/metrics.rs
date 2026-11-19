@@ -78,7 +78,7 @@ pub struct Metrics {
     pub disk_free: AtomicU64,
     pub disk_size: AtomicU64,
     /// CPU time of the process's threads by pool, as last sampled.
-    thread_cpu: ThreadCpu,
+    pub thread_cpu: ThreadCpu,
     /// The committee member, when the follower runs as one.
     pub validator: OnceLock<Arc<Node>>,
     /// The history recorder, when the follower keeps one.

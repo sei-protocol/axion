@@ -52,6 +52,7 @@ use tracing_subscriber::prelude::*;
 mod admission;
 mod changelog;
 mod cpus;
+mod disk;
 mod epochs;
 mod genesis;
 mod history;
@@ -1194,6 +1195,7 @@ async fn run() -> std::result::Result<(), String> {
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
+        disk::watch(dir.clone(), snapshots.clone());
         let dump = dump.as_deref().zip(app_hash);
         let (store, fresh) = match &restore {
             Some(path) => {

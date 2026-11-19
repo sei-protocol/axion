@@ -11,7 +11,7 @@ use std::num::NonZero;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use std::{env, fs, process::ExitCode, thread};
 
@@ -679,7 +679,11 @@ async fn decode_roads<E: Epochs + Send + 'static>(
             Ok((block, proving)) => {
                 let (network, senders) = (network.clone(), senders.clone());
                 let decoded = tokio::task::spawn_blocking(move || {
-                    decode_with(&network, block, &|hash| senders.take(hash))
+                    let decode = || decode_with(&network, block, &|hash| senders.take(hash));
+                    match DECODER.get() {
+                        Some(pool) => pool.install(decode),
+                        None => decode(),
+                    }
                 });
                 decoded.await.map(|d| (d, proving)).map_err(invalid)
             }
@@ -727,6 +731,28 @@ impl<T> Drop for Aborting<T> {
 /// execution threads with 8 sealing ones beat 16 inline and 12 with 4: with
 /// fewer, execution waits on the seal.
 const SEAL_THREADS: usize = 8;
+
+/// The pool that recovers a road's senders while another executes, so that
+/// recovery does not take the execution threads while a member catches up.
+static DECODER: OnceLock<ThreadPool> = OnceLock::new();
+
+/// Half the CPUs, unless `SETH_DECODE_THREADS` says otherwise: fewer leaves
+/// decoding behind execution when every sender has to be recovered.
+fn decoder() -> std::result::Result<ThreadPool, String> {
+    let threads = match env::var("SETH_DECODE_THREADS") {
+        Ok(threads) => threads
+            .parse::<NonZero<usize>>()
+            .map_err(|e| format!("SETH_DECODE_THREADS: {e}"))?
+            .get(),
+        Err(_) => (cpus::budget() / 2).max(1),
+    };
+    ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("decode-{i}"))
+        .start_handler(|_| priority::bulk())
+        .build()
+        .map_err(|e| format!("decoding threads: {e}"))
+}
 
 fn sealer() -> std::result::Result<ThreadPool, String> {
     let threads = match env::var("SETH_SEAL_THREADS") {
@@ -996,6 +1022,7 @@ fn history_roads(value: &str) -> Option<u64> {
 
 /// Follows the network until it halts or the process is told to stop.
 async fn run() -> std::result::Result<(), String> {
+    let _ = DECODER.set(decoder()?);
     let mut args = env::args().skip(1);
     let config = args
         .next()

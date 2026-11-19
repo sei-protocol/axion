@@ -18,7 +18,7 @@ use seth_p2p::{ed25519, serve, tcp};
 use seth_validator::mempool::Limits;
 use seth_validator::node::{self, Config, Node};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{oneshot, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::genesis::GasLimits;
@@ -108,21 +108,40 @@ pub async fn start(
         handshaking: Arc::default(),
     };
     let me = Arc::new(me);
-    let running = tokio::spawn({
-        let node = node.clone();
-        async move {
-            match node.run().await {
-                Ok(()) => "validator stopped".to_string(),
-                Err(e) => format!("validator stopped: {e}"),
-            }
-        }
-    });
+    let running = run_consensus(node.clone())?;
     tokio::spawn(me.clone().accept(listener));
     let own = ed25519::public(&node_seed);
     for peer in peers.iter().filter(|p| p.node_key != own) {
         tokio::spawn(me.clone().dial(peer.clone()));
     }
     Ok((node, running))
+}
+
+/// Runs consensus on its own thread and runtime, so that no other task
+/// delays its ticks and timeouts. The handle ends with why it stopped,
+/// including a panic on that thread.
+fn run_consensus(node: Arc<Node>) -> std::result::Result<JoinHandle<String>, String> {
+    let (stopped, why) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("seth-consensus".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            let why = match runtime {
+                Ok(runtime) => match runtime.block_on(node.run()) {
+                    Ok(()) => "validator stopped".to_string(),
+                    Err(e) => format!("validator stopped: {e}"),
+                },
+                Err(e) => format!("starting the consensus runtime: {e}"),
+            };
+            let _ = stopped.send(why);
+        })
+        .map_err(|e| format!("starting the consensus thread: {e}"))?;
+    Ok(tokio::spawn(async move {
+        why.await
+            .unwrap_or_else(|_| "validator stopped: the consensus thread panicked".to_string())
+    }))
 }
 
 /// The address in sei-tendermint's `mconn://<node id>@host:port` form, which

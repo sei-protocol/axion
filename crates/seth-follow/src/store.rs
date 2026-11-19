@@ -64,6 +64,10 @@ const FANOUT: u64 = 64;
 /// Index keys each merge in progress copies at least per step, a few
 /// milliseconds' work.
 const MERGE_STEP: u64 = 1 << 12;
+/// Index keys of the tables finished merges hold that each step drops, past
+/// its first table: dropping a table frees all its pages, so dropping a large
+/// tier's at once stalls recording for seconds.
+const MERGED_DROP: u64 = 1 << 21;
 /// Times its keys over the roads of its tier a merge copies per road, so
 /// it finishes within half its tier's roads, before the next is due even
 /// if it started late.
@@ -95,6 +99,8 @@ pub struct RedbHistory {
     tiers: Vec<u64>,
     /// Index keys each merge in progress copies at least per step.
     step: u64,
+    /// Index keys of finished merges' tables each step drops past its first.
+    drop_keys: u64,
 }
 
 pub type RedbStore = Split<RedbState, RedbHistory>;
@@ -115,6 +121,7 @@ impl RedbHistory {
             span,
             tiers: tiers(span, largest),
             step: MERGE_STEP,
+            drop_keys: MERGED_DROP,
         })
     }
 }
@@ -412,7 +419,7 @@ impl History for RedbHistory {
         }
         let mut txn = self.db.begin_write()?;
         txn.set_durability(Durability::None)?;
-        let merging = copy_merges(&txn, self.step, roads)?;
+        let merging = copy_merges(&txn, self.step, self.drop_keys, roads)?;
         let (tables, left) = backlog(&txn)?;
         txn.commit()?;
         METRICS.history_index_tables.store(tables, Relaxed);
@@ -559,30 +566,48 @@ impl Span {
     }
 }
 
-/// The index tables, in order of their first road, but for those a merge is
-/// `building`.
+/// The index tables, but for those a merge is `building`, split into those a
+/// lookup reads and those a finished merge's table holds whole, left to
+/// drop. Each is in order of first road.
 fn index_spans(
     tables: impl IntoIterator<Item = UntypedTableHandle>,
     building: &[Span],
-) -> Vec<Span> {
+) -> (Vec<Span>, Vec<Span>) {
     let mut spans: Vec<Span> = tables
         .into_iter()
         .filter_map(|table| Span::parse(table.name()))
         .filter(|span| !building.contains(span))
         .collect();
-    spans.sort_unstable();
-    spans
+    // A merged table sorts before the tables it holds.
+    spans.sort_unstable_by_key(|span| (span.start, std::cmp::Reverse(span.end)));
+    let mut held_to = 0;
+    let (merged, mut read): (Vec<Span>, Vec<Span>) = spans.into_iter().partition(|span| {
+        let Some(end) = span.end else {
+            return false;
+        };
+        let held = end <= held_to;
+        held_to = held_to.max(end);
+        held
+    });
+    read.sort_unstable();
+    (read, merged)
 }
 
 /// The index tables a lookup reads, in order of their first road.
 fn spans(txn: &redb::WriteTransaction) -> Result<Vec<Span>> {
     let building = building(Some(txn.open_table(TX_MERGES)?))?;
-    Ok(index_spans(txn.list_tables()?, &building))
+    Ok(index_spans(txn.list_tables()?, &building).0)
 }
 
 fn read_spans(txn: &ReadTransaction) -> Result<Vec<Span>> {
     let building = building(open(txn, TX_MERGES)?)?;
-    Ok(index_spans(txn.list_tables()?, &building))
+    Ok(index_spans(txn.list_tables()?, &building).0)
+}
+
+/// The index tables finished merges hold, left to drop.
+fn merged_spans(txn: &redb::WriteTransaction) -> Result<Vec<Span>> {
+    let building = building(Some(txn.open_table(TX_MERGES)?))?;
+    Ok(index_spans(txn.list_tables()?, &building).1)
 }
 
 /// The tables the merges in progress are building.
@@ -667,10 +692,16 @@ fn start_merges(txn: &redb::WriteTransaction, tiers: &[u64]) -> Result<bool> {
 
 /// Copies into each merge in progress, tiers no longer kept included,
 /// [`MERGE_PACE`] times its keys over the roads of its tier for each of
-/// `roads` new roads, or `step` keys if more, and drops the tables a
-/// finished merge holds. Tells whether any merge is in progress or may be
-/// due: the tier of one finished here.
-fn copy_merges(txn: &redb::WriteTransaction, step: u64, roads: u64) -> Result<bool> {
+/// `roads` new roads, or `step` keys if more, and drops tables finished
+/// merges hold, one and then more up to `drop_keys` keys. Tells whether any
+/// merge is in progress, has tables left to drop or may be due: the tier of
+/// one finished here.
+fn copy_merges(
+    txn: &redb::WriteTransaction,
+    step: u64,
+    drop_keys: u64,
+    roads: u64,
+) -> Result<bool> {
     let jobs = txn
         .open_table(TX_MERGES)?
         .iter()?
@@ -685,14 +716,25 @@ fn copy_merges(txn: &redb::WriteTransaction, step: u64, roads: u64) -> Result<bo
         }
         let budget = step.max(roads.saturating_mul(MERGE_PACE * keys.div_ceil(tier)));
         if copy_keys(txn, &built(job).name(), &spans, budget)? {
-            for span in &spans {
-                txn.delete_table(index_table(&span.name()))?;
-            }
+            // Lookups read the merged table from now on, in place of these.
             txn.open_table(TX_MERGES)?.remove(tier)?;
             finished = true;
         }
     }
-    Ok(finished || !txn.open_table(TX_MERGES)?.is_empty()?)
+    let mut merged = merged_spans(txn)?.into_iter();
+    let mut dropped = 0;
+    let left = loop {
+        let Some(span) = merged.next() else {
+            break false;
+        };
+        if dropped >= drop_keys {
+            break true;
+        }
+        let name = span.name();
+        dropped += txn.open_table(index_table(&name))?.len()?;
+        txn.delete_table(index_table(&name))?;
+    };
+    Ok(finished || left || !txn.open_table(TX_MERGES)?.is_empty()?)
 }
 
 /// The index tables a lookup reads, and the keys the merges in progress
@@ -1394,6 +1436,41 @@ mod tests {
         assert!(read_spans(&history.db.begin_read().unwrap())
             .unwrap()
             .contains(&built(job)));
+        drop(history);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn drops_a_finished_merges_tables_a_step_at_a_time() {
+        let dir = env::temp_dir().join(format!("seth-tx-merge-drop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut history = small_tiers(&dir);
+        history.drop_keys = 1;
+        let mut number = 1;
+        while merging(&history).is_none() {
+            number += 1;
+            record(&history, &[road(number)], 0);
+        }
+        while merging(&history).is_some() {
+            history.merge(0).unwrap();
+        }
+        let on_disk = |history: &RedbHistory| {
+            let txn = history.db.begin_read().unwrap();
+            let tables = txn.list_tables().unwrap();
+            tables.filter(|t| t.name().starts_with(TX_INDEX)).count()
+        };
+        let read = read_spans(&history.db.begin_read().unwrap()).unwrap().len();
+        let mut left = on_disk(&history) - read;
+        assert!(left > 1, "{left} tables left to drop");
+        while left > 0 {
+            finds_latest(&history, 2..=number);
+            assert_eq!(history.merge(0).unwrap(), left > 1);
+            left -= 1;
+            assert_eq!(on_disk(&history), read + left);
+        }
+        assert!(!history.merge(0).unwrap());
+        finds_latest(&history, 2..=number);
         drop(history);
         fs::remove_dir_all(&dir).unwrap();
     }

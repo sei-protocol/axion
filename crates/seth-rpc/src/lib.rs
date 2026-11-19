@@ -1691,7 +1691,7 @@ fn receipt_json(block: &Block, index: usize) -> Value {
         .iter()
         .map(|r| r.logs.len())
         .sum::<usize>();
-    let to = served(&block.txs[index]).ok().and_then(|tx| tx.to());
+    let to = stored(block, index).ok().and_then(|tx| tx.to());
     json!({
         "transactionHash": data(&receipt.tx_hash),
         "transactionIndex": quantity(index),
@@ -1720,9 +1720,17 @@ fn transaction_at(block: &Block, index: u64) -> Value {
         .map_or(Value::Null, |index| transaction_json(block, index))
 }
 
+/// The transaction at `index` in `block`, with the sender its receipt records.
+fn stored(block: &Block, index: usize) -> Result<DecodedTx, TxError> {
+    let receipt = &block.receipts[index];
+    decode_with(&block.txs[index], Path::Rpc, |hash| {
+        (*hash == receipt.tx_hash).then_some(receipt.sender)
+    })
+}
+
 /// The transaction without its signature fields.
 fn transaction_json(block: &Block, index: usize) -> Value {
-    served(&block.txs[index]).map_or(Value::Null, |tx| {
+    stored(block, index).map_or(Value::Null, |tx| {
         let price = quantity(block.receipts[index].effective_gas_price);
         tx_json(&tx, price, Some((block, index)))
     })
@@ -1805,5 +1813,46 @@ mod tests {
         }
         let huge = usize::MAX.to_string();
         assert_eq!(simulations(Some(&huge), None), Semaphore::MAX_PERMITS);
+    }
+
+    #[test]
+    fn serves_the_sender_its_receipt_records() {
+        // A legacy transfer to 0x11.., whose signature (r = s = 1) does not
+        // recover to the receipt's sender.
+        let mut raw = vec![0xdf, 0x80, 0x01, 0x82, 0x52, 0x08, 0x94];
+        raw.extend([0x11; 20]);
+        raw.extend([0x80, 0x80, 0x25, 0x01, 0x01]);
+        let receipt = seth_executor::Receipt {
+            tx_type: 0,
+            status: true,
+            gas_used: 21_000,
+            cumulative_gas_used: 21_000,
+            effective_gas_price: 1,
+            logs: Vec::new(),
+            bloom: [0; 256],
+            tx_hash: decode(&raw).unwrap().hash,
+            tx_index: 0,
+            sender: [0x22; 20],
+            contract_address: None,
+        };
+        let mut block = Block {
+            number: 1,
+            hash: [1; 32],
+            parent_hash: [0; 32],
+            timestamp: 0,
+            gas_limit: 30_000_000,
+            gas_used: 21_000,
+            state_root: [0; 32],
+            txs: vec![raw],
+            receipts: vec![receipt],
+        };
+        let sender = Value::String(format!("0x{}", "22".repeat(20)));
+        let to = Value::String(format!("0x{}", "11".repeat(20)));
+        assert_eq!(transaction_json(&block, 0)["from"], sender);
+        assert_eq!(transaction_json(&block, 0)["to"], to);
+        assert_eq!(receipt_json(&block, 0)["to"], to);
+
+        block.receipts[0].tx_hash = [0; 32];
+        assert_ne!(transaction_json(&block, 0)["from"], sender);
     }
 }

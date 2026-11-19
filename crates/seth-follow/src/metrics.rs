@@ -349,21 +349,47 @@ impl Metrics {
         ] {
             out += &format!("seth_follow_threads{{pool=\"{pool}\"}} {threads}\n");
         }
-        if let Some(threads) = process_threads() {
+        for (name, help, value) in process() {
             out += &format!(
-                "# HELP seth_follow_process_threads Threads in the process.\n\
-                 # TYPE seth_follow_process_threads gauge\nseth_follow_process_threads {threads}\n"
+                "# HELP seth_follow_process_{name} {help}\n\
+                 # TYPE seth_follow_process_{name} gauge\nseth_follow_process_{name} {value}\n"
             );
         }
         out
     }
 }
 
-/// The threads in this process, where `/proc` says.
-fn process_threads() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = status.lines().find_map(|l| l.strip_prefix("Threads:"))?;
-    line.trim().parse().ok()
+/// The process's threads, resident memory and open files, as far as `/proc`
+/// says, read at scrape time.
+fn process() -> Vec<(&'static str, &'static str, u64)> {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        let line = status.lines().find_map(|l| l.strip_prefix(name))?;
+        line.split_whitespace().next()?.parse::<u64>().ok()
+    };
+    let limits = std::fs::read_to_string("/proc/self/limits").unwrap_or_default();
+    let max_fds = limits
+        .lines()
+        .find_map(|l| l.strip_prefix("Max open files"))
+        .and_then(|l| l.split_whitespace().next()?.parse().ok());
+    let fds = std::fs::read_dir("/proc/self/fd").map(|d| d.count() as u64);
+    [
+        ("threads", "Threads in the process.", field("Threads:")),
+        (
+            "resident_bytes",
+            "Memory the process holds resident.",
+            field("VmRSS:").map(|kib| kib << 10),
+        ),
+        ("open_fds", "Files the process holds open.", fds.ok()),
+        (
+            "max_fds",
+            "The most files the process may hold open.",
+            max_fds,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, help, value)| Some((name, help, value?)))
+    .collect()
 }
 
 fn recorder_rows(recorder: &Recorder) -> String {
@@ -704,7 +730,13 @@ mod tests {
         ] {
             assert!(rows.contains(&row), "{row} in {rows}");
         }
-        let process = rows.contains("seth_follow_process_threads ");
-        assert_eq!(process, process_threads().is_some(), "{rows}");
+        for (name, _, _) in process() {
+            assert!(
+                rows.contains(&format!("seth_follow_process_{name} ")),
+                "{rows}"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(process().len(), 4);
     }
 }

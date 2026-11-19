@@ -62,6 +62,11 @@ const TABLE_ROADS: u64 = 16;
 /// once all their roads are recorded: two tiers keep the tables a lookup
 /// probes few.
 const FANOUT: u64 = 64;
+
+/// The most roads a history keeps without merging: its largest tier,
+/// `INDEX_TABLES` times smaller, stays below the first merged one.
+pub const UNMERGED_ROADS: u64 = (TABLE_ROADS * FANOUT - 1) * INDEX_TABLES;
+
 /// Index keys each merge in progress copies at least per step, a few
 /// milliseconds' work.
 const MERGE_STEP: u64 = 1 << 12;
@@ -1355,9 +1360,16 @@ mod tests {
     }
 
     #[test]
-    fn merges_no_tier_in_a_history_of_up_to_8_184_roads() {
+    fn merges_no_tier_in_a_history_of_up_to_unmerged_roads() {
         let dir = env::temp_dir().join(format!("seth-short-history-{}", std::process::id()));
-        for (roads, merges) in [(1, false), (1_024, false), (8_184, false), (8_185, true)] {
+        assert_eq!(UNMERGED_ROADS, 8_184);
+        let cases = [
+            (1, false),
+            (1_024, false),
+            (UNMERGED_ROADS, false),
+            (UNMERGED_ROADS + 1, true),
+        ];
+        for (roads, merges) in cases {
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             let history = RedbHistory::open(&dir, Retention { roads, prune: true }).unwrap();

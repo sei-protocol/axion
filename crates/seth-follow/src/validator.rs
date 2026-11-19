@@ -124,9 +124,20 @@ pub async fn start(
 }
 
 /// Runs consensus on its own thread and runtime, so that no other task
-/// delays its ticks and timeouts. The handle ends with why it stopped,
-/// including a panic on that thread.
+/// delays its ticks and timeouts.
 fn run_consensus(node: Arc<Node>) -> std::result::Result<JoinHandle<String>, String> {
+    on_consensus_thread(move || node.run())
+}
+
+/// Runs `run` on the consensus thread. The handle ends with why it stopped,
+/// including a panic on that thread.
+fn on_consensus_thread<F, E>(
+    run: impl FnOnce() -> F + Send + 'static,
+) -> std::result::Result<JoinHandle<String>, String>
+where
+    F: std::future::Future<Output = std::result::Result<(), E>>,
+    E: std::fmt::Display,
+{
     let (stopped, why) = oneshot::channel();
     std::thread::Builder::new()
         .name("seth-consensus".into())
@@ -135,7 +146,7 @@ fn run_consensus(node: Arc<Node>) -> std::result::Result<JoinHandle<String>, Str
                 .enable_all()
                 .build();
             let why = match runtime {
-                Ok(runtime) => match runtime.block_on(node.run()) {
+                Ok(runtime) => match runtime.block_on(run()) {
                     Ok(()) => "validator stopped".to_string(),
                     Err(e) => format!("validator stopped: {e}"),
                 },
@@ -361,6 +372,23 @@ mod tests {
     use seth_p2p::verify::{Committee, Epoch, Member};
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_consensus_thread_that_ends_says_why() {
+        let thread = || std::thread::current().name().map(str::to_string);
+        let failed = on_consensus_thread(move || async move { Err(thread().unwrap()) });
+        let why = failed.unwrap().await.unwrap();
+        assert_eq!(why, "validator stopped: seth-consensus");
+
+        let panicked = on_consensus_thread(move || async move {
+            if thread().is_some() {
+                panic!("consensus failed");
+            }
+            Ok::<(), String>(())
+        });
+        let why = panicked.unwrap().await.unwrap();
+        assert_eq!(why, "validator stopped: the consensus thread panicked");
+    }
 
     struct One(Committee);
 

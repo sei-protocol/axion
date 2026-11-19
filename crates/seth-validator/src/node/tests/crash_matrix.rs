@@ -9,11 +9,11 @@ use super::*;
 
 /// The points a member is killed at, and how many times each is passed
 /// first, so the kills land on different records.
-const POINTS: [&str; 6] = ["sync", "store", "send", "lane", "commit", "proposal"];
+pub(super) const POINTS: [&str; 6] = ["sync", "store", "send", "lane", "commit", "proposal"];
 const HITS: u32 = 3;
 
 /// A vote's phase and view, and the signed part that must not change.
-fn vote(m: &ConsensusMsg) -> Option<((usize, u64, u64), Vec<u8>)> {
+pub(super) fn vote(m: &ConsensusMsg) -> Option<((usize, u64, u64), Vec<u8>)> {
     let (view, signed) = match m.t.as_ref()? {
         Msg::PrepareVote(v) => {
             let v = v.msg.as_ref()?;
@@ -40,7 +40,7 @@ fn vote(m: &ConsensusMsg) -> Option<((usize, u64, u64), Vec<u8>)> {
 }
 
 /// Appends `record` to `file`, length first, and syncs it.
-fn append(file: &mut std::fs::File, record: &[u8]) {
+pub(super) fn append(file: &mut std::fs::File, record: &[u8]) {
     file.write_all(&(record.len() as u32).to_le_bytes())
         .unwrap();
     file.write_all(record).unwrap();
@@ -48,7 +48,7 @@ fn append(file: &mut std::fs::File, record: &[u8]) {
 }
 
 /// The records `append` wrote to `path`, ignoring a torn last one.
-fn records(path: &Path) -> Vec<Vec<u8>> {
+pub(super) fn records(path: &Path) -> Vec<Vec<u8>> {
     let bytes = std::fs::read(path).unwrap_or_default();
     let (mut out, mut at) = (Vec::new(), 0);
     while let Some(len) = bytes.get(at..at + 4) {
@@ -69,12 +69,7 @@ fn records(path: &Path) -> Vec<Vec<u8>> {
 async fn run_until_killed(base: &Path, genesis: i64, at: Point, hit: u32) {
     let net = Net::at(1 << 20, base, genesis);
     let nodes: Vec<_> = (0..4).map(|i| net.open(i)).collect();
-    let mut log = std::fs::File::create(base.join("sent")).unwrap();
-    nodes[0].persister.on_send(Box::new(move |m| {
-        if vote(m).is_some() {
-            append(&mut log, &m.encode_to_vec());
-        }
-    }));
+    log_sent(&nodes[0], base);
     let mut tasks = Vec::new();
     for n in &nodes {
         tasks.extend(join(n, &[]).await);
@@ -86,9 +81,25 @@ async fn run_until_killed(base: &Path, genesis: i64, at: Point, hit: u32) {
         }
     }
     reach(&nodes[0], 3).await;
+    kill_at(&nodes[0], base, at, hit).await;
+}
+
+/// Logs to `sent` each vote `n` sends, before it leaves.
+pub(super) fn log_sent(n: &Node, base: &Path) {
+    let mut log = std::fs::File::create(base.join("sent")).unwrap();
+    n.persister.on_send(Box::new(move |m| {
+        if vote(m).is_some() {
+            append(&mut log, &m.encode_to_vec());
+        }
+    }));
+}
+
+/// Stops `n` for good at point `at` once passed `hit` times, logging to
+/// `acked` each CommitQC it has synced until then. Never returns.
+pub(super) async fn kill_at(n: &Node, base: &Path, at: Point, hit: u32) {
     let stopped = base.join("stopped");
     let mut left = hit;
-    nodes[0].persister.set_hook(Box::new(move |p| {
+    n.persister.set_hook(Box::new(move |p| {
         if p == at {
             left -= 1;
             if left == 0 {
@@ -101,12 +112,12 @@ async fn run_until_killed(base: &Path, genesis: i64, at: Point, hit: u32) {
         Ok(())
     }));
     let mut acked = std::fs::File::create(base.join("acked")).unwrap();
-    let mut synced = nodes[0].persister.synced();
+    let mut synced = n.persister.synced();
     let mut road = 0;
     loop {
         let upto = *synced.borrow_and_update();
         while road < upto {
-            let qc = nodes[0].commit_qc(road).await.unwrap();
+            let qc = n.commit_qc(road).await.unwrap();
             append(&mut acked, &qc.encode_to_vec());
             road += 1;
         }
@@ -123,14 +134,7 @@ fn matrix_child() {
     let Ok(base) = std::env::var("SETH_MATRIX_DIR") else {
         return;
     };
-    let at = match std::env::var("SETH_MATRIX_AT").unwrap().as_str() {
-        "sync" => Point::Sync,
-        "store" => Point::Store,
-        "send" => Point::Send,
-        "lane" => Point::LaneAppend,
-        "commit" => Point::CommitAppend,
-        _ => Point::Proposal,
-    };
+    let at = point(&std::env::var("SETH_MATRIX_AT").unwrap());
     let hit = std::env::var("SETH_MATRIX_HIT").unwrap().parse().unwrap();
     let genesis = std::env::var("SETH_MATRIX_GENESIS")
         .unwrap()
@@ -241,5 +245,17 @@ async fn members_killed_at_each_write_keep_their_votes() {
             }
             drop(nodes);
         }
+    }
+}
+
+/// The point a name in `POINTS` stands for.
+pub(super) fn point(name: &str) -> Point {
+    match name {
+        "sync" => Point::Sync,
+        "store" => Point::Store,
+        "send" => Point::Send,
+        "lane" => Point::LaneAppend,
+        "commit" => Point::CommitAppend,
+        _ => Point::Proposal,
     }
 }

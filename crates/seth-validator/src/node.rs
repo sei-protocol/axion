@@ -2803,10 +2803,6 @@ mod tests {
             for (n, _) in members.iter().flatten() {
                 reach(n, newest.unwrap() + 3).await;
             }
-            eprintln!(
-                "round {round}: member {id} restarted, all past road {}",
-                newest.unwrap() + 3
-            );
         }
     }
 

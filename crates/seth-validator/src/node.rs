@@ -1244,8 +1244,9 @@ impl Node {
                     st.produced.push_back((n, Instant::now()));
                     let mut blocks = self.lock_blocks();
                     drop(guard);
+                    let written = Self::write(&mut blocks, &block)?;
                     Stats::bump(&self.stats.lane_blocks);
-                    Some(Self::write(&mut blocks, &block)?)
+                    Some(written)
                 } else {
                     None
                 }

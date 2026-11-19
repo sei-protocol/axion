@@ -23,7 +23,7 @@ use seth_p2p::mux::Mux;
 use seth_p2p::serve::{self, Votes};
 use seth_p2p::verify::{
     block_header_hash, lane_range, verify_app_qc, verify_block, verify_commit_qc,
-    verify_full_commit_qc, verify_lane_vote, verify_lane_vote_v2, Committee, Epoch,
+    verify_full_commit_qc, verify_lane_vote, verify_lane_vote_v2, Committee, Epoch, View,
 };
 use seth_p2p::{ed25519, serve::Validator};
 use seth_wal::{Log, Syncer};
@@ -359,6 +359,9 @@ pub struct Node {
     /// so that tasks fetching its missing blocks take the lock only once it
     /// moves.
     unserved_front: watch::Sender<Option<(u64, bool)>>,
+    /// Consensus's current view, so that a peer's proposal for it has its
+    /// signatures checked before the lock is taken.
+    view: watch::Sender<Option<View>>,
     out: broadcast::Sender<ConsensusMsg>,
     /// Writes the consensus record and CommitQCs and sends consensus
     /// messages, apart from `state` so that no disk sync holds it.
@@ -755,6 +758,7 @@ impl Node {
             kept_qcs: watch::channel(kept_qcs).0,
             own_lane: watch::channel((None, None)).0,
             unserved_front: watch::channel(None).0,
+            view: watch::channel(None).0,
             out,
             persister,
             lane_votes: broadcast::channel(4096).0,
@@ -1300,6 +1304,9 @@ impl Node {
         let front = st.unserved.front().map(|u| (u.index, u.complete()));
         self.unserved_front
             .send_if_modified(|was| std::mem::replace(was, front) != front);
+        let view = Some(st.consensus.view());
+        self.view
+            .send_if_modified(|was| std::mem::replace(was, view) != view);
     }
 
     /// Votes for a written block once it is synced to disk.
@@ -1886,6 +1893,10 @@ impl Validator for Node {
     async fn push(&self, from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
         if let Some(Msg::Proposal(_)) = msg.t {
             self.persister.at(Point::Proposal)?;
+        }
+        let view = *self.view.borrow();
+        if let (Some(m), Some(view)) = (&msg.t, view) {
+            seth_p2p::verify::check_signatures(m, &self.committee(), view);
         }
         let mut st = self.lock();
         let heard = st.heard.entry(from).or_default();

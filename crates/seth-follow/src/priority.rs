@@ -30,9 +30,19 @@ pub fn spawn<T: Send + 'static>(
         .name(name.into())
         .spawn(move || {
             bulk();
+            let _ending = Ending;
             f()
         })
         .expect("a thread starts")
+}
+
+/// Counts its thread's CPU time when dropped, as the thread ends.
+struct Ending;
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        crate::metrics::METRICS.thread_cpu.ending();
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

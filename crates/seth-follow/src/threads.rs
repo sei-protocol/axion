@@ -1,6 +1,6 @@
 //! CPU time of the process's threads, by pool.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
@@ -73,7 +73,8 @@ fn stat(task: &Path) -> Option<(u64, usize, u64)> {
 }
 
 /// CPU seconds the process's threads have run, by pool, counting each thread
-/// up to the last sample that read it.
+/// up to the last sample that read it, or to its end for a thread started by
+/// [`crate::priority::spawn`].
 pub struct ThreadCpu {
     counted: Mutex<Counted>,
 }
@@ -101,28 +102,45 @@ impl ThreadCpu {
         // A thread keeps what was counted for it while it is listed, read or
         // not, so it is never counted twice.
         if let Some(tids) = listed(tasks) {
-            let mut seen = BTreeMap::new();
-            for (i, tid) in tids.into_iter().enumerate() {
-                let before = counted.seen.get(&tid).copied();
-                let read = (i < MAX_THREADS)
-                    .then(|| stat(&tasks.join(tid.to_string())))
-                    .flatten();
-                match (read, before) {
-                    (Some((start, pool, ticks)), before) => {
-                        // An id the kernel reused names a new thread.
-                        let base = before.filter(|b| b.0 == start).map_or(0, |b| b.1);
-                        counted.ticks[pool] += ticks.saturating_sub(base);
-                        seen.insert(tid, (start, ticks));
-                    }
-                    (None, Some(before)) => {
-                        seen.insert(tid, before);
-                    }
-                    (None, None) => {}
+            for &tid in tids.iter().take(MAX_THREADS) {
+                if let Some((start, pool, ticks)) = stat(&tasks.join(tid.to_string())) {
+                    counted.count(tid, start, pool, ticks);
                 }
             }
-            counted.seen = seen;
+            let tids: BTreeSet<u32> = tids.into_iter().collect();
+            counted.seen.retain(|tid, _| tids.contains(tid));
         }
         counted.ticks.map(|ticks| ticks as f64 / TICKS)
+    }
+
+    /// Counts the calling thread up to now, as it ends.
+    pub fn ending(&self) {
+        self.ended(Path::new("/proc/thread-self"));
+    }
+
+    /// Counts the thread whose task directory `task` links to.
+    fn ended(&self, task: &Path) {
+        let tid = fs::read_link(task)
+            .ok()
+            .and_then(|link| link.file_name()?.to_str()?.parse().ok());
+        if let (Some(tid), Some((start, pool, ticks))) = (tid, stat(task)) {
+            let mut counted = self.counted.lock().unwrap_or_else(PoisonError::into_inner);
+            counted.count(tid, start, pool, ticks);
+        }
+    }
+}
+
+impl Counted {
+    /// Adds what thread `tid` has run since it was last counted.
+    fn count(&mut self, tid: u32, start: u64, pool: usize, ticks: u64) {
+        // An id the kernel reused names a new thread.
+        let before = self
+            .seen
+            .get(&tid)
+            .filter(|b| b.0 == start)
+            .map_or(0, |b| b.1);
+        self.ticks[pool] += ticks.saturating_sub(before);
+        self.seen.insert(tid, (start, ticks.max(before)));
     }
 }
 
@@ -190,6 +208,30 @@ mod tests {
         fs::rename(dir.path().join("stat"), &stat).unwrap();
         task(&tasks, 10, "exec-0", 150, 0);
         assert_eq!(seconds(cpu.sample(&tasks), "exec"), 1.5);
+    }
+
+    #[test]
+    fn counts_a_thread_up_to_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = dir.path().join("task");
+        let link = dir.path().join("thread-self");
+        task(&tasks, 20, "save", 100, 0);
+        let cpu = ThreadCpu::new();
+        assert_eq!(seconds(cpu.sample(&tasks), "save"), 1.0);
+        task(&tasks, 20, "save", 250, 50);
+        std::os::unix::fs::symlink(tasks.join("20"), &link).unwrap();
+        cpu.ended(&link);
+        assert_eq!(seconds(cpu.sample(&tasks), "save"), 3.0);
+        fs::remove_dir_all(tasks.join("20")).unwrap();
+        assert_eq!(seconds(cpu.sample(&tasks), "save"), 3.0);
+
+        // A thread no sample saw.
+        task(&tasks, 21, "snapshot", 40, 0);
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(tasks.join("21"), &link).unwrap();
+        cpu.ended(&link);
+        fs::remove_dir_all(tasks.join("21")).unwrap();
+        assert_eq!(seconds(cpu.sample(&tasks), "snapshot"), 0.4);
     }
 
     #[test]

@@ -24,7 +24,7 @@ use seth_types::{BlockContext, OrderedBlock};
 
 pub use revm::state::AccountInfo;
 pub use seth_engine::{NoNatives, SpecId, StateReadError};
-pub use seth_evm_tx::{DecodedTx, Signed};
+pub use seth_evm_tx::{DecodedTx, Path, Signed, RECOVERED};
 
 // Below these sizes, sender recovery and lattice hashing stay on the
 // calling thread, where they cost less than waking the thread pool.
@@ -1099,7 +1099,7 @@ pub fn plan_block(
 /// Decodes a block's transactions and recovers their senders, which needs
 /// no state, so it can run before the block's turn to execute.
 pub fn decode_block(txs: &[Vec<u8>], chain: &ChainSpec) -> Result<Vec<DecodedTx>, BlockError> {
-    decode_block_with(txs, chain, &|_| None)
+    decode_block_with(txs, chain, Path::Block, &|_| None)
 }
 
 /// [`decode_block`], taking each sender `known` has for a transaction's hash
@@ -1107,9 +1107,10 @@ pub fn decode_block(txs: &[Vec<u8>], chain: &ChainSpec) -> Result<Vec<DecodedTx>
 pub fn decode_block_with(
     txs: &[Vec<u8>],
     chain: &ChainSpec,
+    path: Path,
     known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
 ) -> Result<Vec<DecodedTx>, BlockError> {
-    let decode_one = |(index, raw): (usize, &Vec<u8>)| decode_tx(index, raw, chain, known);
+    let decode_one = |(index, raw): (usize, &Vec<u8>)| decode_tx(index, raw, chain, path, known);
     if txs.len() < PARALLEL_TXS {
         txs.iter().enumerate().map(decode_one).collect()
     } else {
@@ -1121,7 +1122,7 @@ pub fn decode_block_with(
 /// the rules that make a block holding it invalid, so a transaction it admits
 /// can at worst be rejected when the block executes.
 pub fn admit(raw: &[u8], chain: &ChainSpec, base_fee: u64) -> Result<DecodedTx, BlockError> {
-    let tx = decode_tx(0, raw, chain, &|_| None)?;
+    let tx = decode_tx(0, raw, chain, Path::Admission, &|_| None)?;
     check_gas_price(0, &tx, base_fee, chain)?;
     Ok(tx)
 }
@@ -1268,9 +1269,10 @@ fn decode_tx(
     index: usize,
     raw: &[u8],
     chain: &ChainSpec,
+    path: Path,
     known: &dyn Fn(&[u8; 32]) -> Option<[u8; 20]>,
 ) -> Result<DecodedTx, BlockError> {
-    let tx = decode_with(raw, known).map_err(|error| BlockError::InvalidTx {
+    let tx = decode_with(raw, path, known).map_err(|error| BlockError::InvalidTx {
         index,
         tx_hash: None,
         reason: InvalidTx::Decode(error.to_string()),
@@ -1919,7 +1921,7 @@ mod tests {
         let txs = [raw];
         let known = |h: &[u8; 32]| (*h == hash).then_some([9; 20]);
         assert_eq!(
-            decode_block_with(&txs, &chain, &known).unwrap()[0].sender,
+            decode_block_with(&txs, &chain, Path::Block, &known).unwrap()[0].sender,
             [9; 20]
         );
         assert_eq!(decode_block(&txs, &chain).unwrap()[0].sender, sender);

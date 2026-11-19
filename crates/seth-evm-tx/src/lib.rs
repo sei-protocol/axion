@@ -2,6 +2,9 @@
 //! the Giga node executor (chapter 03 §3.1); the admission checks of
 //! §3.3 are separate, so no admission rule is baked into the block path.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
+
 use alloy_consensus::{transaction::SignerRecoverable, Transaction, TxEnvelope};
 use alloy_eips::{eip2718::Decodable2718, eip2930::AccessList, eip7702::SignedAuthorization};
 use alloy_primitives::U256;
@@ -57,14 +60,52 @@ pub struct DecodedTx {
 /// `recover_signer`). It does not check replay protection or the chain id;
 /// those are admission rules, checked by [`check_admission`].
 pub fn decode(raw: &[u8]) -> Result<DecodedTx, TxError> {
-    decode_with(raw, |_| None)
+    decode_with(raw, Path::Admission, |_| None)
 }
+
+/// Where a transaction's sender is recovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Path {
+    /// Taking a submitted transaction.
+    Admission,
+    /// Decoding a road the follower executes.
+    Follow,
+    /// Decoding a block executed on its own.
+    Block,
+    /// Serving a stored transaction over RPC.
+    Rpc,
+}
+
+/// Sender recoveries on a [`Path`], failed ones included, and the time they took.
+#[derive(Debug)]
+pub struct Recovered {
+    pub count: AtomicU64,
+    pub nanos: AtomicU64,
+}
+
+impl Recovered {
+    const fn new() -> Self {
+        Self {
+            count: AtomicU64::new(0),
+            nanos: AtomicU64::new(0),
+        }
+    }
+}
+
+/// [`Recovered`] for each [`Path`], in declaration order.
+pub static RECOVERED: [Recovered; 4] = [
+    Recovered::new(),
+    Recovered::new(),
+    Recovered::new(),
+    Recovered::new(),
+];
 
 /// [`decode`], taking the sender from `known` by transaction hash instead
 /// of recovering it when `known` has one. A sender `known` returns must be
 /// the one recovered from the transaction with that hash.
 pub fn decode_with(
     raw: &[u8],
+    path: Path,
     known: impl FnOnce(&[u8; 32]) -> Option<[u8; 20]>,
 ) -> Result<DecodedTx, TxError> {
     let mut buf = raw;
@@ -78,10 +119,17 @@ pub fn decode_with(
     let hash = envelope.tx_hash().0;
     let sender = match known(&hash) {
         Some(sender) => sender,
-        None => envelope
-            .recover_signer()
-            .map_err(|e| TxError::Signature(e.to_string()))?
-            .into_array(),
+        None => {
+            let started = Instant::now();
+            let sender = envelope.recover_signer();
+            let recovered = &RECOVERED[path as usize];
+            recovered.count.fetch_add(1, Relaxed);
+            let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            recovered.nanos.fetch_add(nanos, Relaxed);
+            sender
+                .map_err(|e| TxError::Signature(e.to_string()))?
+                .into_array()
+        }
     };
     Ok(DecodedTx {
         hash,
@@ -570,5 +618,25 @@ mod tests {
     fn malformed_rejected() {
         assert!(matches!(decode(&[0x06, 0x01]), Err(TxError::Rlp(_))));
         assert!(matches!(decode(&[0xc0]), Err(TxError::Rlp(_))));
+    }
+
+    #[test]
+    fn counts_recoveries_on_their_path() {
+        let signer = key(0x09);
+        let tx = TxLegacy {
+            chain_id: Some(CHAIN_ID),
+            gas_price: 1,
+            gas_limit: 21_000,
+            ..TxLegacy::default()
+        };
+        let hash = tx.signature_hash();
+        let (raw, decoded) = roundtrip(TxEnvelope::Legacy(tx.into_signed(ecdsa(&signer, hash))));
+        let block = &RECOVERED[Path::Block as usize];
+        let (count, nanos) = (block.count.load(Relaxed), block.nanos.load(Relaxed));
+        decode_with(&raw, Path::Block, |_| None).expect("decode");
+        assert_eq!(block.count.load(Relaxed), count + 1);
+        assert!(block.nanos.load(Relaxed) > nanos);
+        decode_with(&raw, Path::Block, |_| Some(decoded.sender)).expect("decode");
+        assert_eq!(block.count.load(Relaxed), count + 1);
     }
 }

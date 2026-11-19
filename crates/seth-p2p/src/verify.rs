@@ -721,8 +721,12 @@ pub fn check_signatures(m: &Consensus, c: &Committee, view: View) {
         Consensus::Proposal(p) => check_proposal(p, c, view),
         Consensus::PrepareVote(v) => (|| {
             let m = req(v.msg.as_ref(), "msg")?;
+            let header = road_header(req(m.header.as_ref(), "header")?)?;
+            if header.epoch_index != Some(view.epoch) {
+                bail!("vote for another epoch than {view:?}");
+            }
             let vote = PrepareVote {
-                header: Some(road_header(req(m.header.as_ref(), "header")?)?),
+                header: Some(header),
                 view_number: m.view_number,
             };
             check(
@@ -733,8 +737,12 @@ pub fn check_signatures(m: &Consensus, c: &Committee, view: View) {
         })(),
         Consensus::CommitVote(v) => (|| {
             let m = req(v.msg.as_ref(), "msg")?;
+            let header = road_header(req(m.header.as_ref(), "header")?)?;
+            if header.epoch_index != Some(view.epoch) {
+                bail!("vote for another epoch than {view:?}");
+            }
             let vote = CommitVote {
-                header: Some(road_header(req(m.header.as_ref(), "header")?)?),
+                header: Some(header),
                 view_number: m.view_number,
             };
             check(

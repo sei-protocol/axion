@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 /// Free space on the `--data` volume below which the follower warns at
-/// startup, unless `--min-free-gib` sets another.
+/// startup, unless `--min-free-gib` sets another; 0 turns the warning off.
 pub const MIN_FREE_GIB: u64 = 10;
 
 /// How often the stores are measured.

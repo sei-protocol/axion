@@ -1885,6 +1885,7 @@ pub async fn serve(mux: &Mux, from: [u8; 32], node: Arc<Node>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    mod crash_matrix;
     use super::*;
     use crate::persister::Point;
     use seth_p2p::autobahn::FullTimeoutVote;
@@ -1970,7 +1971,8 @@ mod tests {
         epochs: Arc<Every>,
         genesis: Timestamp,
         seeds: Vec<[u8; 32]>,
-        dirs: Vec<tempfile::TempDir>,
+        dirs: Vec<PathBuf>,
+        _temp: Option<tempfile::TempDir>,
         pace: Duration,
         lane_vote_epoch: bool,
     }
@@ -2000,11 +2002,34 @@ mod tests {
                     seconds: Some(now.as_secs() as i64),
                     nanos: Some(0),
                 },
-                dirs: seeds.iter().map(|_| tempfile::tempdir().unwrap()).collect(),
+                dirs: Vec::new(),
+                _temp: None,
                 seeds,
                 pace: Duration::ZERO,
                 lane_vote_epoch: false,
             }
+            .in_temp()
+        }
+
+        fn in_temp(mut self) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            self.dirs = (0..self.seeds.len())
+                .map(|i| temp.path().join(i.to_string()))
+                .collect();
+            self._temp = Some(temp);
+            self
+        }
+
+        /// The committee of `with_epochs(len)`, its members' directories
+        /// under `base` and its genesis at `seconds`.
+        fn at(len: u64, base: &std::path::Path, seconds: i64) -> Self {
+            let mut net = Self::with_epochs(len);
+            net.dirs = (0..net.seeds.len())
+                .map(|i| base.join(i.to_string()))
+                .collect();
+            net.genesis.seconds = Some(seconds);
+            net._temp = None;
+            net
         }
 
         /// Opens member `i` from its directory.
@@ -2015,7 +2040,7 @@ mod tests {
         fn config(&self, i: usize) -> Config {
             Config {
                 seed: self.seeds[i],
-                dir: self.dirs[i].path().to_owned(),
+                dir: self.dirs[i].clone(),
                 epochs: self.epochs.clone(),
                 start: 0,
                 genesis: self.genesis.clone(),
@@ -2935,9 +2960,9 @@ mod tests {
         };
         let parent = |qcs: &[CommitQc], fresh: bool| {
             if fresh {
-                let _ = std::fs::remove_dir_all(net.dirs[0].path().join("lanes"));
+                let _ = std::fs::remove_dir_all(net.dirs[0].join("lanes"));
             }
-            let dir = net.dirs[0].path().join("commits");
+            let dir = net.dirs[0].join("commits");
             let _ = std::fs::remove_dir_all(&dir);
             let (mut commits, _) = Log::open(&dir, SEGMENT_SIZE).unwrap();
             for q in qcs {
@@ -2974,8 +2999,7 @@ mod tests {
         let mut members = net.epochs.1.members().to_vec();
         members[3].joined = 2;
         let epochs = Changing(net.epochs.1.clone(), Committee::new(members).unwrap());
-        let (mut commits, _) =
-            Log::open(&net.dirs[0].path().join("commits"), SEGMENT_SIZE).unwrap();
+        let (mut commits, _) = Log::open(&net.dirs[0].join("commits"), SEGMENT_SIZE).unwrap();
         let qc = CommitQc {
             vote: Some(seth_p2p::autobahn::CommitVote {
                 header: Some(seth_p2p::autobahn::RoadBlockHeader {

@@ -79,7 +79,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer host:port] [--first-road N] \
                      [--data DIR [--min-free-gib N]] [--metrics host:port [--cpu-profile]] \
-                     [--store redb|changelog] [--history ROADS|all|none] [--rpc host:port] [--forward URL] [--sequential] \
+                     [--store redb|changelog] [--role validator|rpc|archive] [--history ROADS|all|none] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] \
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
@@ -1020,6 +1020,56 @@ fn main() -> ExitCode {
     }
 }
 
+/// The responsibility `--role` gives a node, which sets and checks its flags.
+#[derive(Clone, Copy)]
+enum Role {
+    Validator,
+    Rpc,
+    Archive,
+}
+
+/// The roads of history a validator keeps without `--history`.
+const VALIDATOR_HISTORY: u64 = 1_024;
+
+/// The most roads a history keeps without merging its index tables.
+const UNMERGED_HISTORY: u64 = 8_184;
+
+impl Role {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "validator" => Some(Self::Validator),
+            "rpc" => Some(Self::Rpc),
+            "archive" => Some(Self::Archive),
+            _ => None,
+        }
+    }
+
+    /// The roads of history the role keeps given `--history`, or why the
+    /// other flags do not fit it.
+    fn history(
+        self,
+        history: Option<u64>,
+        member: bool,
+        forward: bool,
+    ) -> std::result::Result<Option<u64>, &'static str> {
+        match self {
+            Self::Validator if !member => Err("--role validator needs the validator flags"),
+            Self::Validator if forward => Err("--role validator takes no --forward"),
+            Self::Validator => match history.unwrap_or(VALIDATOR_HISTORY) {
+                roads if roads <= UNMERGED_HISTORY => Ok(Some(roads)),
+                _ => Err("--role validator keeps at most 8184 roads of --history"),
+            },
+            _ if member => Err("--role rpc and archive take no validator flags"),
+            Self::Rpc if history == Some(0) => Err("--role rpc keeps history"),
+            Self::Rpc => Ok(history),
+            Self::Archive => match history {
+                None | Some(u64::MAX) => Ok(Some(u64::MAX)),
+                Some(_) => Err("--role archive keeps --history all"),
+            },
+        }
+    }
+}
+
 /// The roads `--history` keeps: a positive count, every road for `all`, or 0
 /// for `none`, which starts no recorder.
 fn history_roads(value: &str) -> Option<u64> {
@@ -1081,7 +1131,7 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
         (None, 1, None, None, false);
     let (mut rpc_addr, mut forward): (Option<SocketAddr>, Option<String>) = (None, None);
     let mut backend = Backend::Redb;
-    let (mut dump, mut app_hash, mut history) = (None, None, None);
+    let (mut dump, mut app_hash, mut history, mut role) = (None, None, None, None);
     let mut restore: Option<PathBuf> = None;
     let mut snapshots: Option<PathBuf> = None;
     let mut snapshot_every = SNAPSHOT_EVERY;
@@ -1116,6 +1166,11 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
                 history = Some(
                     history_roads(&value()?)
                         .ok_or_else(|| bad("takes a number above 0, all or none"))?,
+                )
+            }
+            "--role" => {
+                role = Some(
+                    Role::parse(&value()?).ok_or_else(|| bad("takes validator, rpc or archive"))?,
                 )
             }
             "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| bad("takes host:port"))?),
@@ -1177,6 +1232,14 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
             ))
         }
     };
+    if let Some(role) = role {
+        if data.is_none() {
+            return Err(usage("--role needs --data"));
+        }
+        history = role
+            .history(history, validator.is_some(), forward.is_some())
+            .map_err(usage)?;
+    }
     let conflict = if dump.is_some() != app_hash.is_some() {
         Some("--import and --app-hash go together")
     } else if (dump.is_some() || restore.is_some()) && data.is_none() {
@@ -1878,7 +1941,7 @@ mod tests {
             "--evm-rpc",
             "e",
         ];
-        let cases: [(&[&str], &str); 25] = [
+        let cases: [(&[&str], &str); 33] = [
             (&[], "missing <autobahn.json>"),
             (&[], "--genesis is required"),
             (&["--peer"], "--peer takes a value"),
@@ -1901,6 +1964,43 @@ mod tests {
                 "--history takes a number above 0, all or none",
             ),
             (&["--history", "none"], "--history needs --data"),
+            (
+                &["--role", "seed"],
+                "--role takes validator, rpc or archive",
+            ),
+            (&["--role", "rpc"], "--role needs --data"),
+            (
+                &["--role", "validator", "--data", "d"],
+                "--role validator needs the validator flags",
+            ),
+            (
+                &[
+                    &member[..],
+                    &["--data", "d", "--role", "validator", "--history", "all"],
+                ]
+                .concat(),
+                "--role validator keeps at most 8184 roads of --history",
+            ),
+            (
+                &[
+                    &member[..],
+                    &["--data", "d", "--role", "validator", "--forward", "f"],
+                ]
+                .concat(),
+                "--role validator takes no --forward",
+            ),
+            (
+                &[&member[..], &["--data", "d", "--role", "archive"]].concat(),
+                "--role rpc and archive take no validator flags",
+            ),
+            (
+                &["--role", "rpc", "--data", "d", "--history", "none"],
+                "--role rpc keeps history",
+            ),
+            (
+                &["--role", "archive", "--data", "d", "--history", "5"],
+                "--role archive keeps --history all",
+            ),
             (
                 &["--unsafe-skip-upgrades", "5,x"],
                 "--unsafe-skip-upgrades takes heights separated by commas",
@@ -1984,7 +2084,11 @@ mod tests {
             panic!("--history none")
         };
         assert_eq!(none.history, Some(0));
-        let member = [
+        for (role, history) in [("rpc", None), ("archive", Some(u64::MAX))] {
+            let args = [&base[..], &["--data", "d", "--role", role]].concat();
+            assert_eq!(parse(&args).map(|f| f.history), Ok(history), "{role}");
+        }
+        let member_args = [
             &base[..],
             &[
                 "--data",
@@ -2004,10 +2108,16 @@ mod tests {
             ],
         ]
         .concat();
-        let Ok(member) = parse(&member) else {
+        let Ok(member) = parse(&member_args) else {
             panic!("a member's flags")
         };
         assert!(member.validator.is_some_and(|v| v.listen == "l:1"));
+        assert_eq!(member.history, None);
+        let validator = [&member_args[..], &["--role", "validator"]].concat();
+        assert_eq!(
+            parse(&validator).map(|f| f.history),
+            Ok(Some(VALIDATOR_HISTORY))
+        );
         assert_eq!(member.view_timeout, Duration::from_millis(900));
     }
 

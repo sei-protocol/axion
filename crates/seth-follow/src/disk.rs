@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
+/// Free space on the `--data` volume below which the follower warns at
+/// startup, unless `--min-free-gib` sets another.
+pub const MIN_FREE_GIB: u64 = 10;
+
 /// How often the stores are measured.
 const EVERY: Duration = Duration::from_secs(30);
 
@@ -26,9 +30,18 @@ const STORES: [(&str, &str); 10] = [
     ("validator_served", "validator/served"),
 ];
 
-/// Measures the stores under `data`, and `snapshots` if set, every
-/// [`EVERY`] until the process ends.
-pub fn watch(data: PathBuf, snapshots: Option<PathBuf>) {
+/// Warns if the `--data` volume has less than `min_free` bytes free, then
+/// measures the stores under `data`, and `snapshots` if set, every [`EVERY`]
+/// until the process ends.
+pub fn watch(data: PathBuf, snapshots: Option<PathBuf>, min_free: u64) {
+    if let Some((free, _)) = space(&data).filter(|(free, _)| *free < min_free) {
+        tracing::warn!(
+            dir = %data.display(),
+            free_gib = free >> 30,
+            min_free_gib = min_free >> 30,
+            "the data volume is low on space"
+        );
+    }
     crate::priority::spawn("disk", move || loop {
         sample(&data, snapshots.as_deref());
         std::thread::sleep(EVERY);

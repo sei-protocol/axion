@@ -202,6 +202,28 @@ impl Tally {
     }
 }
 
+/// What this member has heard from a peer.
+#[derive(Clone, Debug, Default)]
+pub struct Heard {
+    /// Consensus messages received, by `kind`.
+    pub messages: [u64; 5],
+    /// When the last consensus message came.
+    pub last: Option<Instant>,
+    /// Connections this member has open to the peer.
+    pub connections: u32,
+}
+
+/// Closes a peer's connection in `Heard` when dropped.
+struct Connected<'a>(&'a Node, [u8; 32]);
+
+impl Drop for Connected<'_> {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.lock().heard.get_mut(&self.1) {
+            h.connections -= 1;
+        }
+    }
+}
+
 struct State {
     /// The epoch of the road being decided.
     epoch: Epoch,
@@ -240,6 +262,8 @@ struct State {
     /// Peers' messages this epoch's consensus refused, oldest first. Some
     /// may be for the next epoch, which peers can reach first.
     refused: VecDeque<([u8; 32], ConsensusMsg)>,
+    /// By peer, the consensus messages heard and connections open.
+    heard: HashMap<[u8; 32], Heard>,
     pace: Pace,
     /// When consensus may take up the road it moved to, if not yet.
     held: Option<Instant>,
@@ -667,6 +691,7 @@ impl Node {
             lane_votes: Vec::new(),
             app_votes: VecDeque::new(),
             refused: VecDeque::new(),
+            heard: HashMap::new(),
             pace: Pace {
                 interval: cfg.min_road_block_interval,
                 due: None,
@@ -828,6 +853,12 @@ impl Node {
 
     /// The finalised roads waiting for their lane blocks before this member
     /// serves them, and the encoded size of the blocks they hold.
+    /// By peer, the consensus messages heard and connections open.
+    pub fn heard(&self) -> Vec<([u8; 32], Heard)> {
+        let st = self.lock();
+        st.heard.iter().map(|(k, h)| (*k, h.clone())).collect()
+    }
+
     pub fn unserved(&self) -> (usize, usize) {
         let st = self.lock();
         (st.unserved.len(), st.unserved_bytes)
@@ -1339,6 +1370,8 @@ impl Node {
             .committee
             .member(&peer)
             .ok_or_else(|| other("peer is not in the committee"))?;
+        self.lock().heard.entry(peer).or_default().connections += 1;
+        let _connected = Connected(&self, peer);
         tokio::try_join!(
             self.send_to(&mux),
             self.take_blocks(&mux, lane_id(&peer, member.joined), peer),
@@ -1731,6 +1764,9 @@ impl Node {
 
     /// Hands a peer's message to consensus, or keeps it while consensus is held.
     fn deliver(&self, st: &mut State, from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
+        let heard = st.heard.entry(from).or_default();
+        heard.messages[kind(&msg)] += 1;
+        heard.last = Some(Instant::now());
         if st.held.is_some() {
             keep_waiting(st, from, msg);
             return Ok(());
@@ -2086,6 +2122,9 @@ mod tests {
         for from in [[1; 32], [1; 32], [2; 32]] {
             n.deliver(&mut st, from, timeout()).unwrap();
         }
+        let messages = |from| st.heard.get(&from).map(|h| h.messages);
+        assert_eq!(messages([1; 32]), Some([0, 0, 0, 2, 0]));
+        assert_eq!(messages([2; 32]), Some([0, 0, 0, 1, 0]));
         assert_eq!(st.waiting.len(), 2);
         n.release(&mut st).unwrap();
         assert!(st.held.is_none() && st.waiting.is_empty());

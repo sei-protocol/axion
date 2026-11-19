@@ -52,12 +52,8 @@ pub async fn cpu(seconds: u64) -> Result<String, Refused> {
 /// profiler makes it in the temp directory when the first profile is taken,
 /// and fails every profile after if it cannot.
 pub fn check_temp_dir(dir: &Path) -> Result<(), String> {
-    let path = dir.join(format!(".seth-profile-{}", std::process::id()));
-    match std::fs::File::create(&path) {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&path);
-            Ok(())
-        }
+    match tempfile::NamedTempFile::new_in(dir) {
+        Ok(_) => Ok(()),
         Err(e) => Err(format!(
             "--cpu-profile needs a writable temp directory, {} from TMPDIR: {e}",
             dir.display()

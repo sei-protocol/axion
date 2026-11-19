@@ -1257,6 +1257,10 @@ async fn run() -> std::result::Result<(), String> {
         served_mib,
         node_key,
     } = flags(env::args().skip(1))?;
+    #[cfg(target_os = "linux")]
+    if cpu_profile {
+        profile::check_temp_dir(&std::env::temp_dir())?;
+    }
     let GenesisFile {
         gas,
         initial_height,

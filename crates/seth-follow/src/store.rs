@@ -80,8 +80,8 @@ const INDEX_BATCH: usize = 1 << 20;
 
 pub(crate) const FILE: &str = "state.redb";
 pub(crate) const HISTORY: &str = "history.redb";
-const IMPORTING: &str = "importing.redb";
-const IMPORTING_HISTORY: &str = "importing-history.redb";
+pub(crate) const IMPORTING: &str = "importing.redb";
+pub(crate) const IMPORTING_HISTORY: &str = "importing-history.redb";
 
 /// The rows, tip and unchecked roads.
 pub struct RedbState(redb::Database);

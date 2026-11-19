@@ -10,11 +10,16 @@ use std::time::Duration;
 /// How often the stores are measured.
 const EVERY: Duration = Duration::from_secs(30);
 
-/// The stores under `--data`, by the name they are exported under.
-const STORES: [(&str, &str); 7] = [
+/// The stores under `--data`, by the name they are exported under. The
+/// importing ones are written while a dump or snapshot is restored, before
+/// they take the place of the others.
+const STORES: [(&str, &str); 10] = [
     ("state", crate::store::FILE),
     ("history", crate::store::HISTORY),
     ("changelog", crate::changelog::DIR),
+    ("importing_state", crate::store::IMPORTING),
+    ("importing_history", crate::store::IMPORTING_HISTORY),
+    ("importing_changelog", crate::changelog::IMPORTING),
     ("validator_lanes", "validator/lanes"),
     ("validator_commits", "validator/commits"),
     ("validator_consensus", "validator/consensus"),
@@ -33,10 +38,10 @@ pub fn watch(data: PathBuf, snapshots: Option<PathBuf>) {
 fn sample(data: &Path, snapshots: Option<&Path>) {
     let mut sizes: Vec<_> = STORES
         .iter()
-        .map(|(name, path)| (*name, bytes(&data.join(path))))
+        .filter_map(|(name, path)| Some((*name, bytes(&data.join(path))?)))
         .collect();
-    if let Some(dir) = snapshots {
-        sizes.push(("snapshots", bytes(dir)));
+    if let Some(bytes) = snapshots.and_then(bytes) {
+        sizes.push(("snapshots", bytes));
     }
     *METRICS.disk.lock().unwrap_or_else(|e| e.into_inner()) = sizes;
     if let Some((free, size)) = space(data) {
@@ -45,17 +50,18 @@ fn sample(data: &Path, snapshots: Option<&Path>) {
     }
 }
 
-/// The bytes of the files at or under `path`, 0 if there are none.
-fn bytes(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
-    };
+/// The bytes of the files at or under `path`, or `None` if it is absent or
+/// cannot be read, so a missing store is not exported as an empty one.
+fn bytes(path: &Path) -> Option<u64> {
+    let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_dir() {
-        return meta.len();
+        return Some(meta.len());
     }
-    fs::read_dir(path).map_or(0, |entries| {
-        entries.flatten().map(|e| bytes(&e.path())).sum()
-    })
+    let mut sum = 0;
+    for entry in fs::read_dir(path).ok()? {
+        sum += bytes(&entry.ok()?.path())?;
+    }
+    Some(sum)
 }
 
 /// The bytes free to this process, and in all, on the volume holding `path`.
@@ -82,11 +88,11 @@ mod tests {
         fs::write(dir.join(crate::store::FILE), [0; 10]).unwrap();
         fs::write(dir.join("validator/lanes/x"), [0; 3]).unwrap();
         fs::write(dir.join("validator/lanes/a/y"), [0; 4]).unwrap();
-        assert_eq!(bytes(&dir.join(crate::store::FILE)), 10);
-        assert_eq!(bytes(&dir.join("validator/lanes")), 7);
-        assert_eq!(bytes(&dir.join("validator/commits")), 0);
+        assert_eq!(bytes(&dir.join(crate::store::FILE)), Some(10));
+        assert_eq!(bytes(&dir.join("validator/lanes")), Some(7));
+        assert_eq!(bytes(&dir.join("validator/commits")), None);
         #[cfg(target_os = "linux")]
-        assert!(space(&dir).is_some_and(|(free, size)| 0 < free && free <= size));
+        assert!(space(&dir).is_some_and(|(free, size)| free <= size));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

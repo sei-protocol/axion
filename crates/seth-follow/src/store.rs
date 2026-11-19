@@ -405,8 +405,11 @@ impl History for RedbHistory {
         // whole database after a crash if one does.
         let mut txn = self.db.begin_write()?;
         txn.set_durability(Durability::None)?;
-        start_merges(&txn, &self.tiers)?;
-        txn.commit()?;
+        if start_merges(&txn, &self.tiers)? {
+            txn.commit()?;
+        } else {
+            txn.abort()?;
+        }
         let mut txn = self.db.begin_write()?;
         txn.set_durability(Durability::None)?;
         let merging = copy_merges(&txn, self.step, roads)?;
@@ -645,8 +648,10 @@ fn sources(spans: &[Span], (from, to): (u64, u64)) -> Vec<Span> {
         .collect()
 }
 
-/// Starts a merge for each idle tier whose roads are all recorded.
-fn start_merges(txn: &redb::WriteTransaction, tiers: &[u64]) -> Result<()> {
+/// Starts a merge for each idle tier whose roads are all recorded, and tells
+/// whether it started any.
+fn start_merges(txn: &redb::WriteTransaction, tiers: &[u64]) -> Result<bool> {
+    let mut started = false;
     for &tier in tiers {
         if txn.open_table(TX_MERGES)?.get(tier)?.is_some() {
             continue;
@@ -654,9 +659,10 @@ fn start_merges(txn: &redb::WriteTransaction, tiers: &[u64]) -> Result<()> {
         if let Some(job) = next_merge(txn, tier)? {
             txn.open_table(TX_MERGES)?.insert(tier, job)?;
             txn.open_table(index_table(&built(job).name()))?;
+            started = true;
         }
     }
-    Ok(())
+    Ok(started)
 }
 
 /// Copies into each merge in progress, tiers no longer kept included,

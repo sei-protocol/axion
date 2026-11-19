@@ -81,8 +81,8 @@ pub trait History: Send + Sync {
     /// Copies into each merge of index tables in progress its share of keys
     /// for `roads` newly recorded roads, or a short step's when that is
     /// less, starting merges due, and tells whether any is left. A merge
-    /// runs in writes of its own, so recording never waits on more of it
-    /// than one call's.
+    /// runs in writes of its own, so recording waits on one call's work at
+    /// most, which grows with `roads`.
     fn merge(&self, roads: u64) -> Result<bool>;
 
     /// The recorded road `number`.

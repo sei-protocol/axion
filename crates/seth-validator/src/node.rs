@@ -2770,6 +2770,57 @@ mod tests {
         reach(&back, up[0].0.index() + 3).await;
     }
 
+    /// Members restarted one after another, under load, keep finalising.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn members_restarted_in_turn_keep_finalising() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let mut members = Vec::new();
+        for id in 0..4 {
+            let n = net.open(id);
+            let mut tasks = join(&n, &[]).await;
+            tasks.push(feed(n.clone()));
+            members.push(Some((n, tasks)));
+        }
+        let mut links = Vec::new();
+        for a in 0..4 {
+            for b in (0..4).filter(|&b| b != a) {
+                let (from, to) = (&members[a], &members[b]);
+                let (from, to) = (from.as_ref().unwrap(), to.as_ref().unwrap());
+                links.push(((a, b), link(from.0.clone(), to.0.clone()).await));
+            }
+        }
+        reach(&members[0].as_ref().unwrap().0, 5).await;
+        for round in 0..8 {
+            let id = 3 - round % 4;
+            let (gone, mut tasks) = members[id].take().unwrap();
+            links.retain_mut(|((a, b), t)| {
+                let held = *a == id || *b == id;
+                if held {
+                    tasks.append(t);
+                }
+                !held
+            });
+            stop_last(&mut vec![(gone, tasks)]).await;
+            let back = net.open(id);
+            let mut tasks = join(&back, &[]).await;
+            tasks.push(feed(back.clone()));
+            for (o, (n, _)) in members
+                .iter()
+                .enumerate()
+                .filter_map(|(o, m)| Some((o, m.as_ref()?)))
+            {
+                links.push(((id, o), link(back.clone(), n.clone()).await));
+                links.push(((o, id), link(n.clone(), back.clone()).await));
+            }
+            let newest = members.iter().flatten().map(|(n, _)| n.index()).max();
+            members[id] = Some((back, tasks));
+            for (n, _) in members.iter().flatten() {
+                reach(n, newest.unwrap() + 3).await;
+            }
+        }
+    }
+
     /// A restarted member takes the votes for the finalised roads of its epoch
     /// that it holds no AppQC for.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

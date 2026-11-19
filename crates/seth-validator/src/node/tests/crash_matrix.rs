@@ -9,7 +9,9 @@ use super::*;
 
 /// The points a member is killed at, and how many times each is passed
 /// first, so the kills land on different records.
-const POINTS: [&str; 6] = ["sync", "store", "send", "lane", "commit", "proposal"];
+const POINTS: [&str; 7] = [
+    "sync", "store", "send", "lane", "roll", "commit", "proposal",
+];
 const HITS: u32 = 3;
 
 /// A vote's phase and view, and the signed part that must not change.
@@ -128,6 +130,7 @@ fn matrix_child() {
         "store" => Point::Store,
         "send" => Point::Send,
         "lane" => Point::LaneAppend,
+        "roll" => Point::LaneRoll,
         "commit" => Point::CommitAppend,
         _ => Point::Proposal,
     };

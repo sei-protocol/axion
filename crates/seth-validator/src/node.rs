@@ -1303,6 +1303,9 @@ impl Node {
                     st.produced.push_back((n, Instant::now()));
                     let mut blocks = self.lock_blocks();
                     drop(guard);
+                    if blocks.rolls_next(&self.key) {
+                        self.persister.at(Point::LaneRoll)?;
+                    }
                     self.persister.at(Point::LaneAppend)?;
                     let written = Self::write(&mut blocks, &block)?;
                     Stats::bump(&self.stats.lane_blocks);
@@ -1698,6 +1701,9 @@ impl Node {
                         let before = st.syncing.insert(lane, synced);
                         let mut blocks = self.lock_blocks();
                         drop(st);
+                        if blocks.rolls_next(&lane) {
+                            self.persister.at(Point::LaneRoll)?;
+                        }
                         self.persister.at(Point::LaneAppend)?;
                         Some((Self::write(&mut blocks, &block)?, before, done))
                     }

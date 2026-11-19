@@ -1898,6 +1898,7 @@ pub async fn serve(mux: &Mux, from: [u8; 32], node: Arc<Node>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     mod crash_matrix;
+    mod crash_one;
     use super::*;
     use seth_p2p::autobahn::FullTimeoutVote;
     use seth_p2p::giga::{client_config, server_config};

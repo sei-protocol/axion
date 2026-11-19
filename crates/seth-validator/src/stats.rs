@@ -28,6 +28,8 @@ pub struct Stats {
     pub roads: AtomicU64,
     /// The last road finalised.
     pub road: AtomicU64,
+    /// App votes this member signed for roads it executed.
+    pub app_votes: AtomicU64,
 }
 
 impl Stats {

@@ -431,7 +431,8 @@ pub(crate) fn validator_rows(node: &Node) -> String {
     let (waiting, admitted) = node.mempool_counts();
     let (unserved, unserved_bytes) = node.unserved();
     let (epoch, view_road, view) = node.view();
-    let rows: [(&str, &str, &str, f64); 21] = [
+    let (app_road, room) = node.app_progress();
+    let rows: [(&str, &str, &str, f64); 24] = [
         ("road", "gauge", "The last road finalised.", n(&s.road)),
         ("epoch", "gauge", "The epoch consensus is in.", epoch as f64),
         (
@@ -459,6 +460,24 @@ pub(crate) fn validator_rows(node: &Node) -> String {
             admitted as f64,
         ),
         ("roads_total", "counter", "Roads finalised.", n(&s.roads)),
+        (
+            "app_road",
+            "gauge",
+            "The first road without an AppQC.",
+            app_road as f64,
+        ),
+        (
+            "room",
+            "gauge",
+            "1 while there is room to finalise another road, 0 while finalising waits for AppQCs.",
+            f64::from(u8::from(room)),
+        ),
+        (
+            "app_votes_total",
+            "counter",
+            "App votes signed for roads this member executed.",
+            n(&s.app_votes),
+        ),
         (
             "proposals_total",
             "counter",

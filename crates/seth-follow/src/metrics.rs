@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use seth_validator::node::Node;
+use seth_validator::node::{Heard, Node};
 
 use crate::recorder::Recorder;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -468,7 +468,50 @@ pub(crate) fn validator_rows(node: &Node) -> String {
             "# HELP seth_validator_{name} {help}\n# TYPE seth_validator_{name} {kind}\nseth_validator_{name} {value}\n"
         );
     }
-    out
+    out + &peer_rows(node.heard())
+}
+
+/// What the member has heard from each peer, as `seth_validator_peer_*`
+/// series labelled by the peer's key.
+fn peer_rows(heard: Vec<([u8; 32], Heard)>) -> String {
+    const KINDS: [&str; 5] = [
+        "proposal",
+        "prepare_vote",
+        "commit_vote",
+        "timeout_vote",
+        "timeout_qc",
+    ];
+    let mut messages = String::from(
+        "# HELP seth_validator_peer_messages_total Consensus messages received from a peer, by kind.\n\
+         # TYPE seth_validator_peer_messages_total counter\n",
+    );
+    let mut connected = String::from(
+        "# HELP seth_validator_peer_connected Whether a connection is open with a peer, dialled by either side.\n\
+         # TYPE seth_validator_peer_connected gauge\n",
+    );
+    let mut quiet = String::from(
+        "# HELP seth_validator_peer_quiet_seconds Time since a peer's last consensus message.\n\
+         # TYPE seth_validator_peer_quiet_seconds gauge\n",
+    );
+    for (key, h) in heard {
+        let peer: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        for (kind, n) in KINDS.iter().zip(h.messages) {
+            messages += &format!(
+                "seth_validator_peer_messages_total{{peer=\"{peer}\",kind=\"{kind}\"}} {n}\n"
+            );
+        }
+        connected += &format!(
+            "seth_validator_peer_connected{{peer=\"{peer}\"}} {}\n",
+            u8::from(h.connections > 0)
+        );
+        if let Some(last) = h.last {
+            quiet += &format!(
+                "seth_validator_peer_quiet_seconds{{peer=\"{peer}\"}} {}\n",
+                last.elapsed().as_secs_f64()
+            );
+        }
+    }
+    messages + &connected + &quiet
 }
 
 /// Answers HTTP requests on `listener`: `/metrics` with the metrics,

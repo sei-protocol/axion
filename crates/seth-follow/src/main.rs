@@ -997,7 +997,6 @@ fn history_roads(value: &str) -> Option<u64> {
     }
 }
 
-/// Follows the network until it halts or the process is told to stop.
 /// The follower's command line, checked, before reading any file it names.
 struct Flags {
     config: String,
@@ -1190,6 +1189,7 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
     })
 }
 
+/// Follows the network until it halts or the process is told to stop.
 async fn run() -> std::result::Result<(), String> {
     let Flags {
         config,
@@ -1829,7 +1829,7 @@ mod tests {
             "--evm-rpc",
             "e",
         ];
-        let cases: [(&[&str], &str); 19] = [
+        let cases: [(&[&str], &str); 24] = [
             (&[], "missing <autobahn.json>"),
             (&[], "--genesis is required"),
             (&["--peer"], "--peer takes a value"),
@@ -1843,6 +1843,26 @@ mod tests {
                 "--view-timeout-ms takes a number above 0",
             ),
             (&["--tick-ms", "0"], "--tick-ms takes a number above 0"),
+            (
+                &["--first-road", "one"],
+                "--first-road takes a number above 0",
+            ),
+            (
+                &["--history", "0"],
+                "--history takes a number above 0 or all",
+            ),
+            (
+                &["--unsafe-skip-upgrades", "5,x"],
+                "--unsafe-skip-upgrades takes heights separated by commas",
+            ),
+            (
+                &["--snapshot-every", "0"],
+                "--snapshot-every takes a number above 0",
+            ),
+            (
+                &["--served-mib", "0"],
+                "--served-mib takes a number above 0",
+            ),
             (
                 &["--mempool-txs", "0"],
                 "--mempool-txs takes a number above 0",

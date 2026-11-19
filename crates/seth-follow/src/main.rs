@@ -1253,25 +1253,28 @@ async fn run() -> std::result::Result<(), String> {
     }
     METRICS.next_road.store(chain.next, Relaxed);
     METRICS.checked_road.store(chain.checked, Relaxed);
+    // Tasks that run until the process stops; any of them ending stops it.
+    let mut actors = JoinSet::new();
     if let Some(addr) = metrics {
         let listener = TcpListener::bind(&addr).await;
         let listener = listener.map_err(|e| format!("metrics on {addr}: {e}"))?;
-        tokio::spawn(metrics::serve(listener, KEEP / 2));
+        let serving = tokio::spawn(metrics::serve(listener, KEEP / 2));
+        actors.spawn(ended("the metrics server", serving));
     }
     let rpc = match forward {
         Some(url) => Rpc::forwarding(chain, &url)?,
         None => Rpc::new(chain),
     };
-    let _server = match rpc_addr {
-        Some(addr) => {
-            let (addr, server) = seth_rpc::serve(rpc.clone(), addr)
-                .await
-                .map_err(|e| format!("rpc on {addr}: {e}"))?;
-            info!(%addr, "serving rpc over http and ws");
-            Some(server)
-        }
-        None => None,
-    };
+    if let Some(addr) = rpc_addr {
+        let (addr, server) = seth_rpc::serve(rpc.clone(), addr)
+            .await
+            .map_err(|e| format!("rpc on {addr}: {e}"))?;
+        info!(%addr, "serving rpc over http and ws");
+        actors.spawn(async move {
+            server.stopped().await;
+            "the rpc server stopped".to_string()
+        });
+    }
     let mut terminate = signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM: {e}"))?;
     let following = async {
         for peer in peers.iter().cycle() {
@@ -1305,6 +1308,7 @@ async fn run() -> std::result::Result<(), String> {
             return halted;
         }
         why = member_stopped => Err(why),
+        Some(why) = actors.join_next() => Err(why.unwrap_or_else(|e| e.to_string())),
         _ = terminate.recv() => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
     };
@@ -1316,6 +1320,16 @@ async fn run() -> std::result::Result<(), String> {
         .map_err(|h| format!("{h:?}"))
         .and(recorded.map_err(|e| format!("recording roads: {e}")));
     stop_outcome(stopped, done)
+}
+
+/// Why `task`, named `name`, ended, when it should run until the process
+/// stops.
+async fn ended(name: &str, task: JoinHandle<()>) -> String {
+    match task.await {
+        Ok(()) => format!("{name} stopped"),
+        Err(e) if e.is_panic() => format!("{name} panicked"),
+        Err(e) => format!("{name}: {e}"),
+    }
 }
 
 /// Why the follower stopped, given why it began to and how its stop went,
@@ -2838,5 +2852,17 @@ mod tests {
             "node:ed25519:public:"
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod ended_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_ended_task_says_why() {
+        assert_eq!(ended("x", tokio::spawn(async {})).await, "x stopped");
+        let panicked = tokio::spawn(async { panic!("p") });
+        assert_eq!(ended("x", panicked).await, "x panicked");
     }
 }

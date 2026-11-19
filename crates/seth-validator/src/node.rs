@@ -505,6 +505,16 @@ impl fmt::Display for UnsupportedLaneChange {
 
 impl std::error::Error for UnsupportedLaneChange {}
 
+/// Logs that the node is in `epoch`, at startup or on entering it.
+fn log_entered(epoch: &Epoch) {
+    tracing::info!(
+        epoch = epoch.index,
+        first_road = epoch.first_road,
+        members = epoch.committee.members().len(),
+        "entered the epoch"
+    );
+}
+
 /// Checks that the validator can continue using its existing lanes.
 fn same_lanes(from: &Epoch, to: &Epoch) -> Result<()> {
     let lanes = |e: &Epoch| -> Vec<_> {
@@ -583,6 +593,7 @@ impl Node {
                 .ok_or_else(|| other(format!("no committee for road {prev}")))?;
             same_lanes(&prev, &epoch)?;
         }
+        log_entered(&epoch);
         let header = committed
             .as_ref()
             .and_then(|q| q.vote.as_ref()?.header.as_ref());
@@ -745,7 +756,11 @@ impl Node {
                 if st.unserved.len() <= MAX_UNSERVED && st.unserved_bytes <= st.max_unserved_bytes {
                     break;
                 }
-                tracing::warn!(road = u.index, "not served: a lane block in it is missing");
+                tracing::warn!(
+                    road = u.index,
+                    epoch = ?self.epochs.epoch(u.index).map(|e| e.index),
+                    "not served: a lane block in it is missing"
+                );
             }
             let u = st.unserved.pop_front().expect("a road is waiting");
             st.unserved_bytes -= u.bytes();
@@ -754,7 +769,12 @@ impl Node {
                 continue;
             };
             if let Err(e) = self.lock_served().push_road(u.index, full, u.blocks) {
-                tracing::warn!(road = u.index, error = %e, "not written to the served log");
+                tracing::warn!(
+                    road = u.index,
+                    epoch = ?self.epochs.epoch(u.index).map(|e| e.index),
+                    error = %e,
+                    "not written to the served log"
+                );
             }
             added = true;
         }
@@ -1048,6 +1068,7 @@ impl Node {
             .committee
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(epoch.committee.clone());
+        log_entered(&epoch);
         st.epoch = epoch;
         if revote {
             self.revote(st);

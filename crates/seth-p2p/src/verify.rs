@@ -788,11 +788,22 @@ fn check_proposal(p: &FullProposal, c: &Committee, view: View) -> Result<()> {
     {
         return Ok(());
     }
+    // Consensus verifies no LaneQC once any of these checks fails.
+    let header = proposal.header.as_ref().unwrap();
+    check_lane_qc_headers(p)?;
+    check_range_lanes(header, c)?;
     for m in c.members() {
-        let (first, next, _) = lane_range(proposal.header.as_ref(), (m.key, m.joined))?;
-        let Some(q) = (first != next).then(|| last_lane_qc(p, m)).flatten() else {
+        let (first, next, _) = lane_range(Some(header), (m.key, m.joined))?;
+        if next - first > MAX_LANE_RANGE {
+            bail!("lane range of {} blocks", next - first);
+        }
+        if first == next {
             continue;
-        };
+        }
+        let q = last_lane_qc(p, m).ok_or(Error("missing lane QC".into()))?;
+        if q.header().and_then(|h| h.block_number) != Some(next - 1) {
+            bail!("lane QC for another block than the range ends at");
+        }
         if q.sigs.len() > members {
             bail!("{} signatures from {members} validators", q.sigs.len());
         }
@@ -863,13 +874,7 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     ) {
         bail!("bad proposal signature");
     }
-    for q in &p.lane_qcs {
-        let h = req(q.header(), "lane QC vote")?;
-        req(h.block_number, "block_number")?;
-        let l = req(h.lane_id.as_ref(), "lane_id")?;
-        key(&l.validator)?;
-        req(l.joined, "joined")?;
-    }
+    check_lane_qc_headers(p)?;
     let timeout = match &p.timeout_qc {
         Some(q) => Some((q, verify_timeout_qc(q, ep, view.index)?)),
         None => None,
@@ -889,12 +894,7 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
         return Ok(proposal);
     }
     ep.check(view.epoch, view.index)?;
-    for r in &header.lane_ranges {
-        let (k, joined) = lane(r)?;
-        if c.member(&k).is_none_or(|m| m.joined != joined) {
-            bail!("lane range for a lane outside the committee");
-        }
-    }
+    check_range_lanes(header, c)?;
     for m in c.members() {
         let lane = (m.key, m.joined);
         let (first, next, last) = lane_range(Some(header), lane)?;
@@ -914,6 +914,29 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
         }
     }
     Ok(proposal)
+}
+
+/// Checks that each of `p`'s LaneQCs names its block and lane.
+fn check_lane_qc_headers(p: &FullProposal) -> Result<()> {
+    for q in &p.lane_qcs {
+        let h = req(q.header(), "lane QC vote")?;
+        req(h.block_number, "block_number")?;
+        let l = req(h.lane_id.as_ref(), "lane_id")?;
+        key(&l.validator)?;
+        req(l.joined, "joined")?;
+    }
+    Ok(())
+}
+
+/// Checks that every lane `header` takes blocks from is a lane of `c`.
+fn check_range_lanes(header: &RoadBlockHeader, c: &Committee) -> Result<()> {
+    for r in &header.lane_ranges {
+        let (k, joined) = lane(r)?;
+        if c.member(&k).is_none_or(|m| m.joined != joined) {
+            bail!("lane range for a lane outside the committee");
+        }
+    }
+    Ok(())
 }
 
 /// The LaneQC `p` carries for `m`'s lane. sei-tendermint keys the QCs by
@@ -1290,6 +1313,15 @@ pub(crate) mod tests {
         padded.lane_qcs.insert(0, forged);
         check_proposal(&padded, &ep.committee, view).unwrap();
         verify_full_proposal(&padded, &vs).unwrap();
+        // Neither verifies a LaneQC of a proposal it rejects without one.
+        let mut malformed = p.clone();
+        malformed.lane_qcs.push(LaneQc::default());
+        let mut missing = p.clone();
+        missing.lane_qcs.clear();
+        for rejected in [malformed, missing] {
+            assert!(verify_full_proposal(&rejected, &vs).is_err());
+            assert!(check_proposal(&rejected, &ep.committee, view).is_err());
+        }
         let mut last = padded.clone();
         last.lane_qcs.swap(0, 1);
         assert!(check_proposal(&last, &ep.committee, view).is_err());

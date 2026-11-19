@@ -66,6 +66,7 @@ mod recorder;
 mod snapshot;
 mod storage;
 mod store;
+mod threads;
 mod validator;
 use admission::{Accounts, Gate, Published, Senders};
 use genesis::Genesis as GenesisFile;

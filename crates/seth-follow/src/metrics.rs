@@ -1,6 +1,7 @@
 //! Prometheus metrics in the text format, served on `--metrics ADDR` at
 //! `/metrics`, beside `/healthz` and `/readyz` probes.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,6 +11,7 @@ use seth_validator::node::{Heard, Node};
 use seth_validator::stats::LockTimes;
 
 use crate::recorder::Recorder;
+use crate::threads::{ThreadCpu, POOLS};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
@@ -76,6 +78,8 @@ pub struct Metrics {
     pub disk: Mutex<Vec<(&'static str, u64)>>,
     pub disk_free: AtomicU64,
     pub disk_size: AtomicU64,
+    /// CPU time of the process's threads by pool, as last sampled.
+    thread_cpu: ThreadCpu,
     /// The committee member, when the follower runs as one.
     pub validator: OnceLock<Arc<Node>>,
     /// The history recorder, when the follower keeps one.
@@ -120,6 +124,7 @@ impl Metrics {
             disk: Mutex::new(Vec::new()),
             disk_free: AtomicU64::new(0),
             disk_size: AtomicU64::new(0),
+            thread_cpu: ThreadCpu::new(),
             validator: OnceLock::new(),
             recorder: OnceLock::new(),
         }
@@ -385,6 +390,13 @@ impl Metrics {
             ("tokio", tokio),
         ] {
             out += &format!("seth_follow_threads{{pool=\"{pool}\"}} {threads}\n");
+        }
+        out += "# HELP seth_follow_thread_cpu_seconds_total CPU time the process's threads \
+                 have run, by pool.\n\
+                 # TYPE seth_follow_thread_cpu_seconds_total counter\n";
+        let seconds = self.thread_cpu.sample(Path::new("/proc/self/task"));
+        for (pool, seconds) in POOLS.iter().zip(seconds) {
+            out += &format!("seth_follow_thread_cpu_seconds_total{{pool=\"{pool}\"}} {seconds}\n");
         }
         for (name, help, value) in process() {
             out += &format!(

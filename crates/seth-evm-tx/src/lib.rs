@@ -72,6 +72,8 @@ pub enum Path {
     Follow,
     /// Decoding a block executed on its own.
     Block,
+    /// Serving a stored transaction over RPC.
+    Rpc,
 }
 
 /// Sender recoveries on a [`Path`], failed ones included, and the time they took.
@@ -91,7 +93,12 @@ impl Recovered {
 }
 
 /// [`Recovered`] for each [`Path`], in declaration order.
-pub static RECOVERED: [Recovered; 3] = [Recovered::new(), Recovered::new(), Recovered::new()];
+pub static RECOVERED: [Recovered; 4] = [
+    Recovered::new(),
+    Recovered::new(),
+    Recovered::new(),
+    Recovered::new(),
+];
 
 /// [`decode`], taking the sender from `known` by transaction hash instead
 /// of recovering it when `known` has one. A sender `known` returns must be

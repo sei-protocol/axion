@@ -432,10 +432,11 @@ fn process() -> Vec<(&'static str, &'static str, u64)> {
 
 /// Transaction senders recovered on each path, and the time recovering them took.
 fn recovery_rows() -> String {
-    const PATHS: [(Path, &str); 3] = [
+    const PATHS: [(Path, &str); 4] = [
         (Path::Admission, "admission"),
         (Path::Follow, "follow"),
         (Path::Block, "block"),
+        (Path::Rpc, "rpc"),
     ];
     let mut out = String::from(
         "# HELP seth_follow_recoveries_total Transaction senders recovered, by path.\n\
@@ -930,6 +931,7 @@ mod tests {
             "seth_follow_recoveries_total{path=\"admission\"} ",
             "seth_follow_recoveries_total{path=\"follow\"} ",
             "seth_follow_recoveries_total{path=\"block\"} ",
+            "seth_follow_recoveries_total{path=\"rpc\"} ",
             "seth_follow_recover_seconds_total{path=\"follow\"} ",
         ] {
             assert!(rendered.contains(row), "{row}");

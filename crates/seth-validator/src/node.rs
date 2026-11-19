@@ -1319,6 +1319,8 @@ impl Node {
                     _ = &mut deadline => {
                         let mut st = self.lock();
                         if st.consensus.view() == view {
+                            // Taken first: this member's vote may end the view.
+                            let v = st.consensus.summary();
                             let step = st.consensus.on_view_timeout(view).map_err(other)?;
                             // Its timer runs again while the view lasts, but
                             // only the first run votes.
@@ -1327,7 +1329,6 @@ impl Node {
                                 unlogged += 1;
                             }
                             if unlogged > 0 && logged.is_none_or(|t| t.elapsed() >= TIMEOUT_LOG_EVERY) {
-                                let v = st.consensus.summary();
                                 tracing::warn!(
                                     road = v.view.index,
                                     view = v.view.number,

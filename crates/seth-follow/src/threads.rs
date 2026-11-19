@@ -107,25 +107,31 @@ impl ThreadCpu {
                     counted.count(tid, start, pool, ticks);
                 }
             }
-            let tids: BTreeSet<u32> = tids.into_iter().collect();
-            counted.seen.retain(|tid, _| tids.contains(tid));
+            counted.keep(tids);
         }
         counted.ticks.map(|ticks| ticks as f64 / TICKS)
     }
 
     /// Counts the calling thread up to now, as it ends.
     pub fn ending(&self) {
-        self.ended(Path::new("/proc/thread-self"));
+        self.ended(Path::new("/proc/thread-self"), Path::new("/proc/self/task"));
     }
 
-    /// Counts the thread whose task directory `task` links to.
-    fn ended(&self, task: &Path) {
+    /// Counts the thread whose task directory `task` links to, one of those in
+    /// `tasks`.
+    fn ended(&self, task: &Path, tasks: &Path) {
         let tid = fs::read_link(task)
             .ok()
             .and_then(|link| link.file_name()?.to_str()?.parse().ok());
         if let (Some(tid), Some((start, pool, ticks))) = (tid, stat(task)) {
             let mut counted = self.counted.lock().unwrap_or_else(PoisonError::into_inner);
             counted.count(tid, start, pool, ticks);
+            // Without scrapes, nothing else forgets threads that have ended.
+            if counted.seen.len() > MAX_THREADS {
+                if let Some(tids) = listed(tasks) {
+                    counted.keep(tids);
+                }
+            }
         }
     }
 }
@@ -141,6 +147,12 @@ impl Counted {
             .map_or(0, |b| b.1);
         self.ticks[pool] += ticks.saturating_sub(before);
         self.seen.insert(tid, (start, ticks.max(before)));
+    }
+
+    /// Forgets the threads not in `tids`.
+    fn keep(&mut self, tids: Vec<u32>) {
+        let tids: BTreeSet<u32> = tids.into_iter().collect();
+        self.seen.retain(|tid, _| tids.contains(tid));
     }
 }
 
@@ -220,7 +232,7 @@ mod tests {
         assert_eq!(seconds(cpu.sample(&tasks), "save"), 1.0);
         task(&tasks, 20, "save", 250, 50);
         std::os::unix::fs::symlink(tasks.join("20"), &link).unwrap();
-        cpu.ended(&link);
+        cpu.ended(&link, &tasks);
         assert_eq!(seconds(cpu.sample(&tasks), "save"), 3.0);
         fs::remove_dir_all(tasks.join("20")).unwrap();
         assert_eq!(seconds(cpu.sample(&tasks), "save"), 3.0);
@@ -229,9 +241,27 @@ mod tests {
         task(&tasks, 21, "snapshot", 40, 0);
         fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(tasks.join("21"), &link).unwrap();
-        cpu.ended(&link);
+        cpu.ended(&link, &tasks);
         fs::remove_dir_all(tasks.join("21")).unwrap();
         assert_eq!(seconds(cpu.sample(&tasks), "snapshot"), 0.4);
+    }
+
+    #[test]
+    fn forgets_ended_threads_without_scrapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = dir.path().join("task");
+        let ended = dir.path().join("ended");
+        fs::create_dir_all(&tasks).unwrap();
+        let link = dir.path().join("thread-self");
+        let cpu = ThreadCpu::new();
+        for tid in 1..=MAX_THREADS as u32 + 1 {
+            task(&ended, tid, "save", 1, 0);
+            let _ = fs::remove_file(&link);
+            std::os::unix::fs::symlink(ended.join(tid.to_string()), &link).unwrap();
+            cpu.ended(&link, &tasks);
+        }
+        assert!(cpu.counted.lock().unwrap().seen.is_empty());
+        assert_eq!(seconds(cpu.sample(&tasks), "save"), 40.97);
     }
 
     #[test]

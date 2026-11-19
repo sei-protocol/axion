@@ -9,7 +9,7 @@ use std::sync::{Mutex, PoisonError};
 /// fixes at 100.
 const TICKS: f64 = 100.0;
 
-/// The most threads one sample reads.
+/// The most threads whose `stat` one sample reads.
 const MAX_THREADS: usize = 4096;
 
 /// The pools threads' CPU time is counted under.
@@ -51,35 +51,36 @@ fn pool(name: &str) -> usize {
         .unwrap_or(POOLS.len() - 1)
 }
 
-/// Each thread's id, pool and CPU ticks in the task directory `tasks`, for
-/// at most [`MAX_THREADS`] threads.
-fn read(tasks: &Path) -> Vec<(u32, usize, u64)> {
-    let Ok(dir) = fs::read_dir(tasks) else {
-        return Vec::new();
-    };
-    dir.flatten()
-        .take(MAX_THREADS)
-        .filter_map(|task| {
-            let tid = task.file_name().to_str()?.parse().ok()?;
-            let stat = fs::read_to_string(task.path().join("stat")).ok()?;
-            // The name sits in parentheses and may hold any byte, ")" included.
-            let (name, rest) = stat.split_once(" (")?.1.rsplit_once(") ")?;
-            let mut times = rest.split_whitespace().skip(11);
-            let user: u64 = times.next()?.parse().ok()?;
-            let system: u64 = times.next()?.parse().ok()?;
-            Some((tid, pool(name), user + system))
-        })
-        .collect()
+/// The ids of the threads in the task directory `tasks`, or `None` when it
+/// cannot be listed.
+fn listed(tasks: &Path) -> Option<Vec<u32>> {
+    let dir = fs::read_dir(tasks).ok()?;
+    Some(
+        dir.flatten()
+            .filter_map(|task| task.file_name().to_str()?.parse().ok())
+            .collect(),
+    )
+}
+
+/// When a thread started, its pool, and its CPU ticks, from its `stat` file.
+fn stat(task: &Path) -> Option<(u64, usize, u64)> {
+    let stat = fs::read_to_string(task.join("stat")).ok()?;
+    // The name sits in parentheses and may hold any byte, ")" included.
+    let (name, rest) = stat.split_once(" (")?.1.rsplit_once(") ")?;
+    let fields: Vec<&str> = rest.split_whitespace().take(20).collect();
+    let field = |i: usize| fields.get(i)?.parse::<u64>().ok();
+    Some((field(19)?, pool(name), field(11)? + field(12)?))
 }
 
 /// CPU seconds the process's threads have run, by pool, counting each thread
-/// up to the last sample that saw it.
+/// up to the last sample that read it.
 pub struct ThreadCpu {
     counted: Mutex<Counted>,
 }
 
 struct Counted {
-    seen: BTreeMap<u32, u64>,
+    /// Each listed thread's start and the ticks counted for it, by id.
+    seen: BTreeMap<u32, (u64, u64)>,
     ticks: [u64; POOLS.len()],
 }
 
@@ -97,13 +98,30 @@ impl ThreadCpu {
     /// pool in [`POOLS`].
     pub fn sample(&self, tasks: &Path) -> [f64; POOLS.len()] {
         let mut counted = self.counted.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut seen = BTreeMap::new();
-        for (tid, pool, ticks) in read(tasks) {
-            let before = counted.seen.get(&tid).copied().unwrap_or(0);
-            counted.ticks[pool] += ticks.saturating_sub(before);
-            seen.insert(tid, ticks);
+        // A thread keeps what was counted for it while it is listed, read or
+        // not, so it is never counted twice.
+        if let Some(tids) = listed(tasks) {
+            let mut seen = BTreeMap::new();
+            for (i, tid) in tids.into_iter().enumerate() {
+                let before = counted.seen.get(&tid).copied();
+                let read = (i < MAX_THREADS)
+                    .then(|| stat(&tasks.join(tid.to_string())))
+                    .flatten();
+                match (read, before) {
+                    (Some((start, pool, ticks)), before) => {
+                        // An id the kernel reused names a new thread.
+                        let base = before.filter(|b| b.0 == start).map_or(0, |b| b.1);
+                        counted.ticks[pool] += ticks.saturating_sub(base);
+                        seen.insert(tid, (start, ticks));
+                    }
+                    (None, Some(before)) => {
+                        seen.insert(tid, before);
+                    }
+                    (None, None) => {}
+                }
+            }
+            counted.seen = seen;
         }
-        counted.seen = seen;
         counted.ticks.map(|ticks| ticks as f64 / TICKS)
     }
 }
@@ -113,9 +131,14 @@ mod tests {
     use super::*;
 
     fn task(dir: &Path, tid: u32, name: &str, user: u64, system: u64) {
+        started(dir, tid, name, user, system, 1);
+    }
+
+    fn started(dir: &Path, tid: u32, name: &str, user: u64, system: u64, start: u64) {
         let task = dir.join(tid.to_string());
         fs::create_dir_all(&task).unwrap();
-        let stat = format!("{tid} ({name}) R 1 1 1 0 -1 0 0 0 0 0 {user} {system} 0 0 20 0 1 0");
+        let stat =
+            format!("{tid} ({name}) R 1 1 1 0 -1 0 0 0 0 0 {user} {system} 0 0 20 0 1 0 {start} 0");
         fs::write(task.join("stat"), stat).unwrap();
     }
 
@@ -146,5 +169,38 @@ mod tests {
         let second = cpu.sample(dir.path());
         assert_eq!(seconds(second, "exec"), 4.0);
         assert_eq!(seconds(second, "main"), 1.0);
+    }
+
+    #[test]
+    fn counts_a_thread_once_across_failed_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = dir.path().join("task");
+        task(&tasks, 10, "exec-0", 100, 0);
+        let cpu = ThreadCpu::new();
+        assert_eq!(seconds(cpu.sample(&tasks), "exec"), 1.0);
+
+        // Neither an unlisted directory nor an unread stat drops what was counted.
+        let away = dir.path().join("away");
+        fs::rename(&tasks, &away).unwrap();
+        assert_eq!(seconds(cpu.sample(&tasks), "exec"), 1.0);
+        fs::rename(&away, &tasks).unwrap();
+        let stat = tasks.join("10/stat");
+        fs::rename(&stat, dir.path().join("stat")).unwrap();
+        assert_eq!(seconds(cpu.sample(&tasks), "exec"), 1.0);
+        fs::rename(dir.path().join("stat"), &stat).unwrap();
+        task(&tasks, 10, "exec-0", 150, 0);
+        assert_eq!(seconds(cpu.sample(&tasks), "exec"), 1.5);
+    }
+
+    #[test]
+    fn counts_a_reused_id_as_a_new_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        task(dir.path(), 10, "exec-0", 500, 0);
+        let cpu = ThreadCpu::new();
+        cpu.sample(dir.path());
+        started(dir.path(), 10, "seal-0", 30, 0, 2);
+        let sampled = cpu.sample(dir.path());
+        assert_eq!(seconds(sampled, "exec"), 5.0);
+        assert_eq!(seconds(sampled, "seal"), 0.3);
     }
 }

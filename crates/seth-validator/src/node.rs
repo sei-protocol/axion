@@ -238,7 +238,6 @@ struct State {
     /// The latest CommitQCs, oldest first.
     qcs: VecDeque<CommitQc>,
     lanes: Lanes,
-    blocks: Blocks,
     tally: Tally,
     app: AppVotes,
     /// The last road finalised when the member opened.
@@ -312,6 +311,11 @@ pub struct Node {
     /// Apart from `state`, so admission does not wait for consensus. Taken
     /// after `state` when both are held.
     mempool: Mutex<Mempool>,
+    /// Each lane's blocks on disk. Taken only under the state lock, and kept
+    /// past it to append, so blocks are appended in the order the state took
+    /// them. Lock order: the state lock, then this one. Nothing takes the
+    /// state lock while holding it.
+    blocks: Mutex<Blocks>,
     stats: Stats,
     /// Bumped whenever the state changes, waking whatever waits on it.
     changed: watch::Sender<u64>,
@@ -683,7 +687,6 @@ impl Node {
             unpruned: VecDeque::new(),
             qcs,
             lanes,
-            blocks,
             tally,
             opened,
             app,
@@ -716,6 +719,7 @@ impl Node {
             state: Mutex::new(state),
             committee,
             mempool: Mutex::new(Mempool::new(cfg.limits, cfg.mempool)),
+            blocks: Mutex::new(blocks),
             stats: Stats::default(),
             changed: watch::channel(0).0,
             kept_qcs: watch::channel(kept_qcs).0,
@@ -820,6 +824,10 @@ impl Node {
 
     fn lock_mempool(&self) -> MutexGuard<'_, Mempool> {
         self.mempool.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_blocks(&self) -> MutexGuard<'_, Blocks> {
+        self.blocks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The committee of the road being decided.
@@ -1070,7 +1078,7 @@ impl Node {
             newest = st.unpruned.pop_front();
         }
         for (key, first, parent) in newest.map(|(_, p)| p).unwrap_or_default() {
-            st.blocks.prune(&key, first, parent)?;
+            self.lock_blocks().prune(&key, first, parent)?;
         }
         self.serve_known(st);
         Ok(())
@@ -1191,8 +1199,8 @@ impl Node {
     }
 
     /// Writes the held `block` to disk, returning its header and what syncs
-    /// it. The sync runs without the state lock, before `voted` is called.
-    fn write(&self, st: &mut State, block: &SignedBlock) -> Result<(BlockHeader, Syncer)> {
+    /// it. Both run without the state lock, before `voted` is called.
+    fn write(blocks: &mut Blocks, block: &SignedBlock) -> Result<(BlockHeader, Syncer)> {
         let header = block
             .msg
             .as_ref()
@@ -1200,9 +1208,8 @@ impl Node {
             .unwrap_or_default();
         let lane = lane_of(&header).ok_or_else(|| other("block without a lane"))?;
         let n = header.block_number.unwrap_or_default();
-        st.blocks.append(&lane, n, block)?;
-        let sync = st
-            .blocks
+        blocks.append(&lane, n, block)?;
+        let sync = blocks
             .syncer(&lane)
             .expect("the lane's log was appended to");
         Ok((header, sync))
@@ -1282,17 +1289,20 @@ impl Node {
         loop {
             tick.tick().await;
             let written = {
-                let mut st = self.lock();
-                let st = &mut *st;
+                let mut guard = self.lock();
+                let st = &mut *guard;
                 let mut mempool = self.lock_mempool();
                 if !mempool.is_empty() && st.lanes.has_capacity() && has_room(st) {
                     let payload = mempool.seal(SystemTime::now());
                     drop(mempool);
                     let block = st.lanes.produce(payload).map_err(other)?;
-                    let written = self.write(st, &block)?;
-                    let n = written.0.block_number.unwrap_or_default();
+                    let header = block.msg.as_ref().and_then(|b| b.header.as_ref());
+                    let n = header.and_then(|h| h.block_number).unwrap_or_default();
                     st.unsynced = Some(n);
                     st.produced.push_back((n, Instant::now()));
+                    let mut blocks = self.lock_blocks();
+                    drop(guard);
+                    let written = Self::write(&mut blocks, &block)?;
                     Stats::bump(&self.stats.lane_blocks);
                     Some(written)
                 } else {
@@ -1678,10 +1688,15 @@ impl Node {
                 let mut st = self.lock();
                 match st.lanes.push(block.clone()).map_err(other)? {
                     Pushed::Added => {
-                        let written = self.write(&mut st, &block)?;
-                        let lane = lane_of(&written.0).expect("a written block has a lane");
+                        let header = block.msg.as_ref().and_then(|b| b.header.as_ref());
+                        let lane = header
+                            .and_then(lane_of)
+                            .ok_or_else(|| other("block without a lane"))?;
                         let (done, synced) = oneshot::channel();
-                        Some((written, st.syncing.insert(lane, synced), done))
+                        let before = st.syncing.insert(lane, synced);
+                        let mut blocks = self.lock_blocks();
+                        drop(st);
+                        Some((Self::write(&mut blocks, &block)?, before, done))
                     }
                     Pushed::Dropped => return Ok(()),
                     Pushed::Later => None,

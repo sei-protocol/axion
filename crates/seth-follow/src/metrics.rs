@@ -70,6 +70,12 @@ pub struct Metrics {
     /// Submitted transactions refused, and the time spent checking them.
     pub refused: AtomicU64,
     pub refuse_nanos: AtomicU64,
+    /// Transactions executed and the gas they used.
+    pub txs: AtomicU64,
+    pub gas: AtomicU64,
+    /// State rows held in memory, and base rows deleted, after the last road.
+    pub held_rows: AtomicU64,
+    pub held_deleted: AtomicU64,
     /// Bytes on disk by store, and free and in all on the `--data` volume,
     /// as last sampled.
     pub disk: Mutex<Vec<(&'static str, u64)>>,
@@ -115,6 +121,10 @@ impl Metrics {
             app_qcs_queued: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             refuse_nanos: AtomicU64::new(0),
+            txs: AtomicU64::new(0),
+            gas: AtomicU64::new(0),
+            held_rows: AtomicU64::new(0),
+            held_deleted: AtomicU64::new(0),
             seal_threads: AtomicU64::new(0),
             disk: Mutex::new(Vec::new()),
             disk_free: AtomicU64::new(0),
@@ -151,7 +161,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 27] = [
+        let rows: [(&str, &str, &str, f64); 31] = [
             (
                 "next_road",
                 "gauge",
@@ -175,6 +185,30 @@ impl Metrics {
                 "counter",
                 "Time spent executing roads.",
                 seconds(&self.execute_nanos),
+            ),
+            (
+                "txs_total",
+                "counter",
+                "Transactions executed.",
+                self.txs.load(Relaxed) as f64,
+            ),
+            (
+                "gas_total",
+                "counter",
+                "Gas used by the transactions executed.",
+                self.gas.load(Relaxed) as f64,
+            ),
+            (
+                "held_rows",
+                "gauge",
+                "State rows held in memory, not saved yet.",
+                self.held_rows.load(Relaxed) as f64,
+            ),
+            (
+                "held_deleted_rows",
+                "gauge",
+                "Saved state rows deleted, not saved yet.",
+                self.held_deleted.load(Relaxed) as f64,
             ),
             (
                 "saves_total",
@@ -446,10 +480,11 @@ pub(crate) fn validator_rows(node: &Node) -> String {
     let s = node.stats();
     let n = |c: &AtomicU64| c.load(Relaxed) as f64;
     let (waiting, admitted) = node.mempool_counts();
+    let (senders, sealed, finalised) = node.mempool_depths();
     let (unserved, unserved_bytes) = node.unserved();
     let (epoch, view_road, view) = node.view();
     let (app_road, room) = node.app_progress();
-    let rows: [(&str, &str, &str, f64); 24] = [
+    let rows: [(&str, &str, &str, f64); 27] = [
         ("road", "gauge", "The last road finalised.", n(&s.road)),
         ("epoch", "gauge", "The epoch consensus is in.", epoch as f64),
         (
@@ -475,6 +510,24 @@ pub(crate) fn validator_rows(node: &Node) -> String {
             "counter",
             "Transactions this member's mempool has taken.",
             admitted as f64,
+        ),
+        (
+            "mempool_senders",
+            "gauge",
+            "Senders with transactions in this member's mempool.",
+            senders as f64,
+        ),
+        (
+            "mempool_sealed_blocks",
+            "gauge",
+            "This member's lane blocks sealed and not finalised.",
+            sealed as f64,
+        ),
+        (
+            "mempool_finalised_txs",
+            "gauge",
+            "Finalised transactions this member's mempool waits to see executed.",
+            finalised as f64,
         ),
         ("roads_total", "counter", "Roads finalised.", n(&s.roads)),
         (

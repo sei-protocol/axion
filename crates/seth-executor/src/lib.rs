@@ -364,6 +364,14 @@ impl FlatState {
         self.rows.0.iter().all(|shard| shard.entries.is_empty())
     }
 
+    /// How many rows are held in memory, and how many base rows are deleted.
+    pub fn held(&self) -> (usize, usize) {
+        let shards = self.rows.0.iter();
+        shards.fold((0, 0), |(rows, deleted), shard| {
+            (rows + shard.entries.len(), deleted + shard.deleted.len())
+        })
+    }
+
     /// The rows that differ from the base, `None` for deleted ones.
     pub fn changes(&self) -> impl Iterator<Item = (&[u8], Option<&Row>)> {
         self.rows.changes()
@@ -1563,13 +1571,16 @@ mod tests {
         state
             .apply(2, &[write(1, None), write(3, Some(3))])
             .unwrap();
+        assert_eq!(state.held(), (1, 1));
         let mut want = state.clone();
 
         let layer = state.freeze();
         assert!(state.entries().is_empty());
+        assert_eq!(state.held(), (0, 0));
         state
             .apply(3, &[write(2, Some(4)), write(3, None)])
             .unwrap();
+        assert_eq!(state.held(), (1, 1));
         want.apply(3, &[write(2, Some(4)), write(3, None)]).unwrap();
         let check = |state: &FlatState| {
             assert_eq!(state.checksum(), want.checksum());

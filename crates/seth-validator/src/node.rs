@@ -3089,7 +3089,10 @@ mod tests {
     /// A member killed before its record is written has neither sent nor
     /// kept its vote; one killed after, but before the vote is sent, sends
     /// that same vote once restarted and signs no other in the view.
+    // Run alone in CI: a child forked mid-spawn holds other tests' log locks
+    // until it execs, so their reopen fails.
     #[tokio::test]
+    #[ignore = "forks; CI runs it alone"]
     async fn a_member_killed_mid_write_never_equivocates() {
         let genesis = Net::new().genesis.seconds.unwrap();
         for (at, kept) in [("store", false), ("send", true)] {

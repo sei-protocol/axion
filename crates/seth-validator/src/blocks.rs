@@ -18,7 +18,7 @@ use seth_wal::{Log, Slot, Syncer};
 const SEGMENT_SIZE: u64 = 64 << 20;
 /// Small enough that lane appends in tests roll segments.
 #[cfg(test)]
-const SEGMENT_SIZE: u64 = 16 << 10;
+const SEGMENT_SIZE: u64 = 4 << 10;
 const PARENT: &str = "parent";
 
 pub struct Blocks {

@@ -1031,9 +1031,6 @@ enum Role {
 /// The roads of history a validator keeps without `--history`.
 const VALIDATOR_HISTORY: u64 = 1_024;
 
-/// The most roads a history keeps without merging its index tables.
-const UNMERGED_HISTORY: u64 = 8_184;
-
 impl Role {
     fn parse(value: &str) -> Option<Self> {
         match value {
@@ -1051,20 +1048,23 @@ impl Role {
         history: Option<u64>,
         member: bool,
         forward: bool,
-    ) -> std::result::Result<Option<u64>, &'static str> {
+    ) -> std::result::Result<Option<u64>, String> {
         match self {
-            Self::Validator if !member => Err("--role validator needs the validator flags"),
-            Self::Validator if forward => Err("--role validator takes no --forward"),
+            Self::Validator if !member => Err("--role validator needs the validator flags".into()),
+            Self::Validator if forward => Err("--role validator takes no --forward".into()),
             Self::Validator => match history.unwrap_or(VALIDATOR_HISTORY) {
-                roads if roads <= UNMERGED_HISTORY => Ok(Some(roads)),
-                _ => Err("--role validator keeps at most 8184 roads of --history"),
+                roads if roads <= store::UNMERGED_ROADS => Ok(Some(roads)),
+                _ => Err(format!(
+                    "--role validator keeps at most {} roads of --history",
+                    store::UNMERGED_ROADS
+                )),
             },
-            _ if member => Err("--role rpc and archive take no validator flags"),
-            Self::Rpc if history == Some(0) => Err("--role rpc keeps history"),
+            _ if member => Err("--role rpc and archive take no validator flags".into()),
+            Self::Rpc if history == Some(0) => Err("--role rpc keeps history".into()),
             Self::Rpc => Ok(history),
             Self::Archive => match history {
                 None | Some(u64::MAX) => Ok(Some(u64::MAX)),
-                Some(_) => Err("--role archive keeps --history all"),
+                Some(_) => Err("--role archive keeps --history all".into()),
             },
         }
     }
@@ -1094,7 +1094,9 @@ struct Flags {
     backend: Backend,
     dump: Option<PathBuf>,
     app_hash: Option<[u8; 32]>,
-    history: Option<u64>,
+    /// The history to keep. Only an explicit `--history` drops older roads
+    /// found on opening; any default, including a role's, refuses them.
+    retention: Retention,
     restore: Option<PathBuf>,
     snapshots: Option<PathBuf>,
     snapshot_every: u64,
@@ -1232,6 +1234,7 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
             ))
         }
     };
+    let explicit_history = history.is_some();
     if let Some(role) = role {
         if data.is_none() {
             return Err(usage("--role needs --data"));
@@ -1275,7 +1278,10 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
         backend,
         dump,
         app_hash,
-        history,
+        retention: Retention {
+            roads: history.unwrap_or(HISTORY),
+            prune: explicit_history,
+        },
         restore,
         snapshots,
         snapshot_every,
@@ -1309,7 +1315,7 @@ async fn run() -> std::result::Result<(), String> {
         backend,
         dump,
         app_hash,
-        history,
+        retention,
         restore,
         snapshots,
         snapshot_every,
@@ -1407,19 +1413,13 @@ async fn run() -> std::result::Result<(), String> {
         saved: first_road - 1,
         saved_checked: first_road - 1,
         saving: None,
-        history: history.unwrap_or(HISTORY),
+        history: retention.roads,
         validator: None,
         routes: Arc::new(routes),
         published: Published::new(),
         senders: Arc::default(),
         snapshots: None,
         sealer: sealer()?,
-    };
-    // Without --history, an older history beyond the default is refused
-    // rather than dropped.
-    let keep = Retention {
-        roads: chain.history,
-        prune: history.is_some(),
     };
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
@@ -1443,9 +1443,17 @@ async fn run() -> std::result::Result<(), String> {
                     })
                 };
                 let epochs = Ahead(&chain.epochs);
-                snapshot::open(backend, dir, keep, source, &epochs, gas.max_gas, &followed)
+                snapshot::open(
+                    backend,
+                    dir,
+                    retention,
+                    source,
+                    &epochs,
+                    gas.max_gas,
+                    &followed,
+                )
             }
-            None => import::open(backend, dir, keep, dump, gas.max_gas, &followed),
+            None => import::open(backend, dir, retention, dump, gas.max_gas, &followed),
         }
         .map_err(|e| at(&e))?;
         store
@@ -2078,15 +2086,17 @@ mod tests {
             panic!("--min-free-gib 0")
         };
         assert_eq!(off.min_free_gib, Some(0));
-        assert_eq!(plain.history, None);
+        assert_eq!(plain.retention.roads, HISTORY);
+        assert!(!plain.retention.prune);
         let none = [&base[..], &["--data", "d", "--history", "none"]].concat();
         let Ok(none) = parse(&none) else {
             panic!("--history none")
         };
-        assert_eq!(none.history, Some(0));
-        for (role, history) in [("rpc", None), ("archive", Some(u64::MAX))] {
+        assert_eq!((none.retention.roads, none.retention.prune), (0, true));
+        for (role, roads) in [("rpc", HISTORY), ("archive", u64::MAX)] {
             let args = [&base[..], &["--data", "d", "--role", role]].concat();
-            assert_eq!(parse(&args).map(|f| f.history), Ok(history), "{role}");
+            let keep = parse(&args).map(|f| (f.retention.roads, f.retention.prune));
+            assert_eq!(keep, Ok((roads, false)), "{role}");
         }
         let member_args = [
             &base[..],
@@ -2112,12 +2122,14 @@ mod tests {
             panic!("a member's flags")
         };
         assert!(member.validator.is_some_and(|v| v.listen == "l:1"));
-        assert_eq!(member.history, None);
+        assert_eq!(member.retention.roads, HISTORY);
+        // A role's default history never drops roads already on disk.
         let validator = [&member_args[..], &["--role", "validator"]].concat();
-        assert_eq!(
-            parse(&validator).map(|f| f.history),
-            Ok(Some(VALIDATOR_HISTORY))
-        );
+        let keep = parse(&validator).map(|f| (f.retention.roads, f.retention.prune));
+        assert_eq!(keep, Ok((VALIDATOR_HISTORY, false)));
+        let short = [&validator[..], &["--history", "100"]].concat();
+        let keep = parse(&short).map(|f| (f.retention.roads, f.retention.prune));
+        assert_eq!(keep, Ok((100, true)));
         assert_eq!(member.view_timeout, Duration::from_millis(900));
     }
 

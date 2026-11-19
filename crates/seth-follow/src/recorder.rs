@@ -183,6 +183,13 @@ impl Shared {
             queue.writing = roads.clone();
             let keep_from = queue.keep_from;
             drop(queue);
+            let _span = tracing::debug_span!(
+                "roads",
+                stage = "record",
+                first = roads.first().map(|r| r.number),
+                last = roads.last().map(|r| r.number)
+            )
+            .entered();
             let written = Self::step(history, &roads, keep_from, &mut merging, &mut unsynced);
             queue = self.lock();
             queue.writing = Arc::default();

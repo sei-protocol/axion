@@ -2,7 +2,7 @@
 //! `/metrics`, beside `/healthz` and `/readyz` probes.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use seth_validator::node::{Heard, Node};
@@ -63,6 +63,11 @@ pub struct Metrics {
     /// Submitted transactions refused, and the time spent checking them.
     pub refused: AtomicU64,
     pub refuse_nanos: AtomicU64,
+    /// Bytes on disk by store, and free and in all on the `--data` volume,
+    /// as last sampled.
+    pub disk: Mutex<Vec<(&'static str, u64)>>,
+    pub disk_free: AtomicU64,
+    pub disk_size: AtomicU64,
     /// The committee member, when the follower runs as one.
     pub validator: OnceLock<Arc<Node>>,
     /// The history recorder, when the follower keeps one.
@@ -100,6 +105,9 @@ impl Metrics {
             refused: AtomicU64::new(0),
             refuse_nanos: AtomicU64::new(0),
             seal_threads: AtomicU64::new(0),
+            disk: Mutex::new(Vec::new()),
+            disk_free: AtomicU64::new(0),
+            disk_size: AtomicU64::new(0),
             validator: OnceLock::new(),
             recorder: OnceLock::new(),
         }
@@ -285,11 +293,40 @@ impl Metrics {
             env!("CARGO_PKG_VERSION"),
         );
         out += &self.thread_rows();
+        out += &self.disk_rows();
         if let Some(recorder) = self.recorder.get().and_then(Weak::upgrade) {
             out += &recorder_rows(&recorder);
         }
         if let Some(node) = self.validator.get() {
             out += &validator_rows(node);
+        }
+        out
+    }
+
+    /// The stores' bytes on disk and the `--data` volume's space, once sampled.
+    fn disk_rows(&self) -> String {
+        let disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        if disk.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from(
+            "# HELP seth_follow_disk_bytes Bytes a store holds on disk.\n\
+             # TYPE seth_follow_disk_bytes gauge\n",
+        );
+        for (store, bytes) in disk.iter() {
+            out += &format!("seth_follow_disk_bytes{{store=\"{store}\"}} {bytes}\n");
+        }
+        let size = self.disk_size.load(Relaxed);
+        if size > 0 {
+            out += &format!(
+                "# HELP seth_follow_disk_free_bytes Bytes free to the follower on the --data volume.\n\
+                 # TYPE seth_follow_disk_free_bytes gauge\n\
+                 seth_follow_disk_free_bytes {}\n\
+                 # HELP seth_follow_disk_size_bytes Bytes in all on the --data volume.\n\
+                 # TYPE seth_follow_disk_size_bytes gauge\n\
+                 seth_follow_disk_size_bytes {size}\n",
+                self.disk_free.load(Relaxed),
+            );
         }
         out
     }

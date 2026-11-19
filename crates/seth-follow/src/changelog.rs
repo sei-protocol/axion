@@ -25,7 +25,7 @@ use crate::Computed;
 
 const SHARDS: usize = 8;
 pub(crate) const DIR: &str = "state";
-const IMPORTING: &str = "importing-state";
+pub(crate) const IMPORTING: &str = "importing-state";
 const TIPS: &str = "tips";
 const COMMITTEE: &str = "committee";
 const IMPORTED: &str = "imported";

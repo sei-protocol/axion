@@ -1073,8 +1073,7 @@ async fn run() -> std::result::Result<(), String> {
             "--evm-rpc" => evm_rpc = Some(value()?),
             "--genesis" => genesis = Some(PathBuf::from(value()?)),
             "--view-timeout-ms" => {
-                let ms = value()?.parse().map_err(|_| bad("takes milliseconds"))?;
-                view_timeout = Duration::from_millis(ms)
+                view_timeout = Duration::from_millis(positive(&value()?).map_err(bad)?)
             }
             "--tick-ms" => tick = Duration::from_millis(positive(&value()?).map_err(bad)?),
             "--mempool-txs" => mempool = positive(&value()?).map_err(bad)?,

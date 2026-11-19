@@ -745,7 +745,11 @@ impl Node {
                 if st.unserved.len() <= MAX_UNSERVED && st.unserved_bytes <= st.max_unserved_bytes {
                     break;
                 }
-                tracing::warn!(road = u.index, "not served: a lane block in it is missing");
+                tracing::warn!(
+                    road = u.index,
+                    epoch = st.epoch.index,
+                    "not served: a lane block in it is missing"
+                );
             }
             let u = st.unserved.pop_front().expect("a road is waiting");
             st.unserved_bytes -= u.bytes();
@@ -754,7 +758,7 @@ impl Node {
                 continue;
             };
             if let Err(e) = self.lock_served().push_road(u.index, full, u.blocks) {
-                tracing::warn!(road = u.index, error = %e, "not written to the served log");
+                tracing::warn!(road = u.index, epoch = st.epoch.index, error = %e, "not written to the served log");
             }
             added = true;
         }
@@ -1048,6 +1052,12 @@ impl Node {
             .committee
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(epoch.committee.clone());
+        tracing::info!(
+            epoch = epoch.index,
+            first_road = epoch.first_road,
+            members = epoch.committee.members().len(),
+            "entered the epoch"
+        );
         st.epoch = epoch;
         if revote {
             self.revote(st);

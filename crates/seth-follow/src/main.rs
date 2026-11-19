@@ -52,6 +52,7 @@ use tracing_subscriber::prelude::*;
 mod admission;
 mod changelog;
 mod cpus;
+mod disk;
 mod epochs;
 mod genesis;
 mod history;
@@ -74,7 +75,7 @@ use storage::{Backend, Retention, Store};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer host:port] [--first-road N] \
-                     [--data DIR] [--metrics host:port] \
+                     [--data DIR [--min-free-gib N]] [--metrics host:port] \
                      [--store redb|changelog] [--history ROADS|all] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] \
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
@@ -1007,6 +1008,7 @@ async fn run() -> std::result::Result<(), String> {
     let mut restore: Option<PathBuf> = None;
     let mut snapshots: Option<PathBuf> = None;
     let mut snapshot_every = SNAPSHOT_EVERY;
+    let mut min_free_gib = None;
     let (mut skip_upgrades, mut test_upgrades) = (Vec::new(), false);
     let mut release_names = None;
     let (mut v_key, mut v_listen, mut v_addr, mut evm_rpc, mut genesis) =
@@ -1051,6 +1053,12 @@ async fn run() -> std::result::Result<(), String> {
             "--restore" => restore = Some(PathBuf::from(value()?)),
             "--snapshots" => snapshots = Some(PathBuf::from(value()?)),
             "--snapshot-every" => snapshot_every = positive(&value()?).map_err(bad)?,
+            "--min-free-gib" => {
+                let gib = value()?
+                    .parse()
+                    .map_err(|_| bad("takes a whole number of GiB"))?;
+                min_free_gib = Some(gib)
+            }
             "--app-hash" => {
                 let hash = hex::decode(value()?).ok().and_then(|h| h.try_into().ok());
                 app_hash = Some(hash.ok_or_else(|| bad("takes 32 bytes in hex"))?);
@@ -1111,6 +1119,8 @@ async fn run() -> std::result::Result<(), String> {
         Some("--import and --restore exclude each other")
     } else if snapshots.is_some() && data.is_none() {
         Some("--snapshots needs --data")
+    } else if min_free_gib.is_some() && data.is_none() {
+        Some("--min-free-gib needs --data")
     } else if snapshots.is_some() && matches!(backend, Backend::Changelog) {
         Some("--snapshots needs --store redb")
     } else {
@@ -1194,6 +1204,13 @@ async fn run() -> std::result::Result<(), String> {
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
+        disk::watch(
+            dir.clone(),
+            snapshots.clone(),
+            min_free_gib
+                .unwrap_or(disk::MIN_FREE_GIB)
+                .saturating_mul(1 << 30),
+        );
         let dump = dump.as_deref().zip(app_hash);
         let (store, fresh) = match &restore {
             Some(path) => {

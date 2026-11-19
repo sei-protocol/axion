@@ -10,6 +10,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
+use tracing::Instrument;
 
 use crate::autobahn::{Block, FullCommitQc, Hash};
 use crate::giga::{get_block, stream_full_commit_qcs, GET_BLOCK};
@@ -181,7 +182,14 @@ impl<E: Epochs> Follower<E> {
     fn fetch(&self, road: &Road) -> Fetch {
         let (mux, others, index) = (self.mux.clone(), self.others.clone(), road.index());
         let wants = road.header_hashes.clone();
-        tokio::spawn(async move {
+        let span = tracing::debug_span!(
+            "road",
+            stage = "fetch",
+            road = index,
+            epoch = road.header.epoch_index,
+            blocks = wants.len()
+        );
+        let fetch = async move {
             let mut tasks = JoinSet::new();
             for (offset, want) in wants.iter().copied().enumerate() {
                 // Each block is asked of a different answering peer first, so
@@ -217,6 +225,7 @@ impl<E: Epochs> Follower<E> {
                                 return Ok((offset, b));
                             }
                         }
+                        tracing::debug!(road = index, offset, "no peer answered for a lane block");
                         tokio::time::sleep(RETRY).await;
                     }
                 });
@@ -227,7 +236,8 @@ impl<E: Epochs> Follower<E> {
                 blocks[offset] = b;
             }
             Ok(blocks)
-        })
+        };
+        tokio::spawn(fetch.instrument(span))
     }
 }
 

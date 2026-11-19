@@ -8,7 +8,8 @@ on:
     inputs:
       ref:
         # The push role trusts only runs from main, so dispatch it on main. The
-        # ref must be on main too.
+        # ref may be any commit on a branch of this repository, and is pushed
+        # as sha-<sha7>, which no Flux image policy selects.
         description: '`seth` git ref'
         required: true
         type: string
@@ -34,9 +35,10 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
-      - name: Check the ref is on main
+      - name: Check the ref is on a branch of this repository
+        # Fork pull request heads and stray commits are on none of its branches.
         if: github.event_name == 'workflow_dispatch'
-        run: git merge-base --is-ancestor HEAD origin/main
+        run: test -n "$(git branch --remotes --contains HEAD)"
       - name: AWS Login
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
@@ -70,7 +72,8 @@ jobs:
         with:
           context: '.'
           cache-from: type=gha,scope=${{ matrix.arch }}
-          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+          # A dispatched branch reads main's cache but never writes it.
+          cache-to: type=gha,scope=${{ matrix.arch }}${{ github.event_name == 'workflow_dispatch' && '-dispatch' || '' }},mode=max
           platforms: linux/${{ matrix.arch }}
           build-args: GIT_SHA=${{ steps.tag.outputs.commit }}
           push: true

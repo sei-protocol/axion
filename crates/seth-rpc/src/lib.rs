@@ -27,7 +27,7 @@ use revm::context::TxEnv;
 use revm::state::{AccountInfo, Bytecode};
 use serde_json::{json, value::RawValue, Value};
 use seth_engine::{EngineError, Env, Natives, NoNatives, PreState, StateReadError};
-use seth_evm_tx::{decode, decode_with, DecodedTx, Signed, TxError};
+use seth_evm_tx::{decode, decode_with, DecodedTx, Path, Signed, TxError};
 use seth_executor::{ChainSpec, FlatState, Receipt};
 
 use filters::{Filters, MAX_BLOCK_FILTER_HASHES, MAX_POLL_BLOCKS};
@@ -343,6 +343,11 @@ impl<C: Chain> Rpc<C> {
             let _ = self.heads.send(head);
         }
     }
+}
+
+/// Decodes a stored transaction to serve it.
+fn served(raw: &[u8]) -> Result<DecodedTx, TxError> {
+    decode_with(raw, Path::Rpc, |_| None)
 }
 
 /// Serves `rpc` on `addr` and returns the bound address.
@@ -903,7 +908,7 @@ fn transaction_by_hash(node: &dyn Chain, args: &[Value]) -> RpcResult {
         return Ok(transaction_json(&block, index));
     }
     Ok(node.pending_tx(&hash).map_or(Value::Null, |raw| {
-        decode(&raw).map_or(Value::Null, |tx| {
+        served(&raw).map_or(Value::Null, |tx| {
             tx_json(&tx, quantity(tx.max_fee_per_gas()), None)
         })
     }))
@@ -1718,7 +1723,7 @@ fn transaction_at(block: &Block, index: u64) -> Value {
 /// The transaction at `index` in `block`, with the sender its receipt records.
 fn stored(block: &Block, index: usize) -> Result<DecodedTx, TxError> {
     let receipt = &block.receipts[index];
-    decode_with(&block.txs[index], |hash| {
+    decode_with(&block.txs[index], Path::Rpc, |hash| {
         (*hash == receipt.tx_hash).then_some(receipt.sender)
     })
 }

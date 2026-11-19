@@ -703,7 +703,10 @@ async fn decode_roads<E: Epochs + Send + 'static>(
                 let (network, senders) = (network.clone(), senders.clone());
                 let decoded = tokio::task::spawn_blocking(move || {
                     let _span = span.entered();
-                    decode_with(&network, block, &|hash| senders.take(hash))
+                    let started = Instant::now();
+                    let decoded = decode_with(&network, block, &|hash| senders.take(hash));
+                    Metrics::add_nanos(&METRICS.decode_nanos, started.elapsed());
+                    decoded
                 });
                 decoded.await.map(|d| (d, proving)).map_err(invalid)
             }
@@ -1036,7 +1039,7 @@ async fn run() -> std::result::Result<(), String> {
     let mut restore: Option<PathBuf> = None;
     let mut snapshots: Option<PathBuf> = None;
     let mut snapshot_every = SNAPSHOT_EVERY;
-    let mut min_free_gib = disk::MIN_FREE_GIB;
+    let mut min_free_gib = None;
     let (mut skip_upgrades, mut test_upgrades) = (Vec::new(), false);
     let mut release_names = None;
     let (mut v_key, mut v_listen, mut v_addr, mut evm_rpc, mut genesis) =
@@ -1081,7 +1084,12 @@ async fn run() -> std::result::Result<(), String> {
             "--restore" => restore = Some(PathBuf::from(value()?)),
             "--snapshots" => snapshots = Some(PathBuf::from(value()?)),
             "--snapshot-every" => snapshot_every = positive(&value()?).map_err(bad)?,
-            "--min-free-gib" => min_free_gib = positive(&value()?).map_err(bad)?,
+            "--min-free-gib" => {
+                let gib = value()?
+                    .parse()
+                    .map_err(|_| bad("takes a whole number of GiB"))?;
+                min_free_gib = Some(gib)
+            }
             "--app-hash" => {
                 let hash = hex::decode(value()?).ok().and_then(|h| h.try_into().ok());
                 app_hash = Some(hash.ok_or_else(|| bad("takes 32 bytes in hex"))?);
@@ -1142,6 +1150,8 @@ async fn run() -> std::result::Result<(), String> {
         Some("--import and --restore exclude each other")
     } else if snapshots.is_some() && data.is_none() {
         Some("--snapshots needs --data")
+    } else if min_free_gib.is_some() && data.is_none() {
+        Some("--min-free-gib needs --data")
     } else if snapshots.is_some() && matches!(backend, Backend::Changelog) {
         Some("--snapshots needs --store redb")
     } else {
@@ -1228,7 +1238,9 @@ async fn run() -> std::result::Result<(), String> {
         disk::watch(
             dir.clone(),
             snapshots.clone(),
-            min_free_gib.saturating_mul(1 << 30),
+            min_free_gib
+                .unwrap_or(disk::MIN_FREE_GIB)
+                .saturating_mul(1 << 30),
         );
         let dump = dump.as_deref().zip(app_hash);
         let (store, fresh) = match &restore {
@@ -1513,9 +1525,10 @@ async fn await_app_qc(
     rx: &mut mpsc::Receiver<Result<(u64, Hash, AppQc)>>,
 ) -> std::result::Result<(), Halt> {
     let checked = rpc.chain().checked;
-    let qc = tokio::time::timeout(STALL, rx.recv())
-        .await
-        .map_err(|_| invalid(format!("no AppQC since road {checked}")))?;
+    let started = Instant::now();
+    let qc = tokio::time::timeout(STALL, rx.recv()).await;
+    Metrics::add_nanos(&METRICS.app_qc_wait_nanos, started.elapsed());
+    let qc = qc.map_err(|_| invalid(format!("no AppQC since road {checked}")))?;
     let (road, hash, qc) = qc.ok_or_else(|| invalid("AppQC stream ended"))??;
     let mut chain = rpc.chain_mut();
     chain.receive_qc(road, hash, &qc)?;

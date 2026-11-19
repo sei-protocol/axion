@@ -18,7 +18,7 @@ use seth_wal::{Log, Slot, Syncer};
 const SEGMENT_SIZE: u64 = 64 << 20;
 /// Small enough that lane appends in tests roll segments.
 #[cfg(test)]
-const SEGMENT_SIZE: u64 = 64 << 10;
+const SEGMENT_SIZE: u64 = 4 << 10;
 const PARENT: &str = "parent";
 
 pub struct Blocks {
@@ -103,6 +103,11 @@ impl Blocks {
             _ => {}
         }
         log.append(number, &block.encode_to_vec())
+    }
+
+    /// Whether the lane's next append rolls its log to a new segment.
+    pub fn rolls_next(&self, key: &[u8; 32]) -> bool {
+        self.lanes.get(key).is_some_and(|l| l.log.rolls_next())
     }
 
     pub fn sync(&mut self, key: &[u8; 32]) -> Result<()> {

@@ -209,7 +209,7 @@ pub struct Heard {
     pub messages: [u64; 5],
     /// When the last consensus message came.
     pub last: Option<Instant>,
-    /// Connections this member has open to the peer.
+    /// Connections open with the peer, dialled by either side.
     pub connections: u32,
 }
 
@@ -851,14 +851,14 @@ impl Node {
         (view.epoch, view.index, view.number)
     }
 
-    /// The finalised roads waiting for their lane blocks before this member
-    /// serves them, and the encoded size of the blocks they hold.
     /// By peer, the consensus messages heard and connections open.
     pub fn heard(&self) -> Vec<([u8; 32], Heard)> {
         let st = self.lock();
         st.heard.iter().map(|(k, h)| (*k, h.clone())).collect()
     }
 
+    /// The finalised roads waiting for their lane blocks before this member
+    /// serves them, and the encoded size of the blocks they hold.
     pub fn unserved(&self) -> (usize, usize) {
         let st = self.lock();
         (st.unserved.len(), st.unserved_bytes)
@@ -1100,6 +1100,7 @@ impl Node {
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(epoch.committee.clone());
         log_entered(&epoch);
+        st.heard.retain(|k, _| epoch.committee.member(k).is_some());
         st.epoch = epoch;
         if revote {
             self.revote(st);
@@ -1747,7 +1748,11 @@ impl Validator for Node {
     }
 
     async fn push(&self, from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
-        self.deliver(&mut self.lock(), from, msg)
+        let mut st = self.lock();
+        let heard = st.heard.entry(from).or_default();
+        heard.messages[kind(&msg)] += 1;
+        heard.last = Some(Instant::now());
+        self.deliver(&mut st, from, msg)
     }
 }
 
@@ -1764,9 +1769,6 @@ impl Node {
 
     /// Hands a peer's message to consensus, or keeps it while consensus is held.
     fn deliver(&self, st: &mut State, from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
-        let heard = st.heard.entry(from).or_default();
-        heard.messages[kind(&msg)] += 1;
-        heard.last = Some(Instant::now());
         if st.held.is_some() {
             keep_waiting(st, from, msg);
             return Ok(());
@@ -1830,7 +1832,9 @@ pub async fn serve_node(mux: &Mux, node: Arc<Node>) -> Result<()> {
 
 /// Serves the committee member `from` on a server mux.
 pub async fn serve(mux: &Mux, from: [u8; 32], node: Arc<Node>) -> Result<()> {
-    serve::serve_validator(mux, from, node).await
+    node.lock().heard.entry(from).or_default().connections += 1;
+    let _connected = Connected(&node, from);
+    serve::serve_validator(mux, from, node.clone()).await
 }
 
 #[cfg(test)]
@@ -2122,11 +2126,10 @@ mod tests {
         for from in [[1; 32], [1; 32], [2; 32]] {
             n.deliver(&mut st, from, timeout()).unwrap();
         }
-        let messages = |from| st.heard.get(&from).map(|h| h.messages);
-        assert_eq!(messages([1; 32]), Some([0, 0, 0, 2, 0]));
-        assert_eq!(messages([2; 32]), Some([0, 0, 0, 1, 0]));
         assert_eq!(st.waiting.len(), 2);
         n.release(&mut st).unwrap();
+        // Counted where they arrive, so not again when held ones are released.
+        assert!(st.heard.is_empty());
         assert!(st.held.is_none() && st.waiting.is_empty());
         assert_eq!(st.refused.len(), 2);
     }
@@ -2899,6 +2902,25 @@ mod tests {
         assert!(e.to_string().contains("the lanes change in epoch 1"), "{e}");
         assert_eq!(e.kind(), ErrorKind::Other);
         assert_eq!(e.downcast::<UnsupportedLaneChange>().unwrap().epoch, 1);
+    }
+
+    #[tokio::test]
+    async fn counts_what_each_peer_sends_as_it_arrives() {
+        let net = Net::new();
+        let n = net.open(0);
+        let timeout = || ConsensusMsg {
+            t: Some(Msg::TimeoutVote(Default::default())),
+        };
+        for from in [[1; 32], [1; 32], [2; 32]] {
+            Validator::push(&*n, from, timeout()).await.unwrap();
+        }
+        let heard: HashMap<_, _> = n
+            .heard()
+            .into_iter()
+            .map(|(k, h)| (k, h.messages))
+            .collect();
+        assert_eq!(heard[&[1; 32]], [0, 0, 0, 2, 0]);
+        assert_eq!(heard[&[2; 32]], [0, 0, 0, 1, 0]);
     }
 
     #[test]

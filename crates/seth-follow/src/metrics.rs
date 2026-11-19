@@ -480,7 +480,7 @@ fn peer_rows(heard: Vec<([u8; 32], Heard)>) -> String {
          # TYPE seth_validator_peer_messages_total counter\n",
     );
     let mut connected = String::from(
-        "# HELP seth_validator_peer_connected Whether this member has a connection open to a peer.\n\
+        "# HELP seth_validator_peer_connected Whether a connection is open with a peer, dialled by either side.\n\
          # TYPE seth_validator_peer_connected gauge\n",
     );
     let mut quiet = String::from(

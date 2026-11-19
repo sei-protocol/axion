@@ -1717,7 +1717,10 @@ fn transaction_at(block: &Block, index: u64) -> Value {
 
 /// The transaction at `index` in `block`, with the sender its receipt records.
 fn stored(block: &Block, index: usize) -> Result<DecodedTx, TxError> {
-    decode_with(&block.txs[index], |_| Some(block.receipts[index].sender))
+    let receipt = &block.receipts[index];
+    decode_with(&block.txs[index], |hash| {
+        (*hash == receipt.tx_hash).then_some(receipt.sender)
+    })
 }
 
 /// The transaction without its signature fields.
@@ -1822,12 +1825,12 @@ mod tests {
             effective_gas_price: 1,
             logs: Vec::new(),
             bloom: [0; 256],
-            tx_hash: [0; 32],
+            tx_hash: decode(&raw).unwrap().hash,
             tx_index: 0,
             sender: [0x22; 20],
             contract_address: None,
         };
-        let block = Block {
+        let mut block = Block {
             number: 1,
             hash: [1; 32],
             parent_hash: [0; 32],
@@ -1843,5 +1846,8 @@ mod tests {
         assert_eq!(transaction_json(&block, 0)["from"], sender);
         assert_eq!(transaction_json(&block, 0)["to"], to);
         assert_eq!(receipt_json(&block, 0)["to"], to);
+
+        block.receipts[0].tx_hash = [0; 32];
+        assert_ne!(transaction_json(&block, 0)["from"], sender);
     }
 }

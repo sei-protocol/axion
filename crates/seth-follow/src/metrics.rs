@@ -51,6 +51,10 @@ pub struct Metrics {
     pub history_index_tables: AtomicU64,
     pub history_merge_keys: AtomicU64,
     pub commit_nanos: AtomicU64,
+    /// Time decoding roads' transactions, and waiting for an AppQC before
+    /// executing further.
+    pub decode_nanos: AtomicU64,
+    pub app_qc_wait_nanos: AtomicU64,
     /// Time executing, sealing and applying roads, each stage on its own.
     pub plan_nanos: AtomicU64,
     pub seal_nanos: AtomicU64,
@@ -97,6 +101,8 @@ impl Metrics {
             history_index_tables: AtomicU64::new(0),
             history_merge_keys: AtomicU64::new(0),
             commit_nanos: AtomicU64::new(0),
+            decode_nanos: AtomicU64::new(0),
+            app_qc_wait_nanos: AtomicU64::new(0),
             plan_nanos: AtomicU64::new(0),
             seal_nanos: AtomicU64::new(0),
             apply_nanos: AtomicU64::new(0),
@@ -140,7 +146,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 23] = [
+        let rows: [(&str, &str, &str, f64); 25] = [
             (
                 "next_road",
                 "gauge",
@@ -236,6 +242,18 @@ impl Metrics {
                 "counter",
                 "Time spent applying executed roads to the state and hashing it.",
                 seconds(&self.commit_nanos),
+            ),
+            (
+                "decode_seconds_total",
+                "counter",
+                "Time decoding roads' transactions and recovering their senders.",
+                seconds(&self.decode_nanos),
+            ),
+            (
+                "app_qc_wait_seconds_total",
+                "counter",
+                "Time execution waited for an AppQC to check roads against.",
+                seconds(&self.app_qc_wait_nanos),
             ),
             (
                 "plan_seconds_total",

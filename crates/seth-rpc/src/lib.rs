@@ -27,7 +27,7 @@ use revm::context::TxEnv;
 use revm::state::{AccountInfo, Bytecode};
 use serde_json::{json, value::RawValue, Value};
 use seth_engine::{EngineError, Env, Natives, NoNatives, PreState, StateReadError};
-use seth_evm_tx::{decode, decode_with, DecodedTx, Signed};
+use seth_evm_tx::{decode, decode_with, DecodedTx, Signed, TxError};
 use seth_executor::{ChainSpec, FlatState, Receipt};
 
 use filters::{Filters, MAX_BLOCK_FILTER_HASHES, MAX_POLL_BLOCKS};
@@ -1716,7 +1716,7 @@ fn transaction_at(block: &Block, index: u64) -> Value {
 }
 
 /// The transaction at `index` in `block`, with the sender its receipt records.
-fn stored(block: &Block, index: usize) -> Result<DecodedTx, seth_evm_tx::TxError> {
+fn stored(block: &Block, index: usize) -> Result<DecodedTx, TxError> {
     decode_with(&block.txs[index], |_| Some(block.receipts[index].sender))
 }
 
@@ -1809,6 +1809,8 @@ mod tests {
 
     #[test]
     fn serves_the_sender_its_receipt_records() {
+        // A legacy transfer to 0x11.., whose signature (r = s = 1) does not
+        // recover to the receipt's sender.
         let mut raw = vec![0xdf, 0x80, 0x01, 0x82, 0x52, 0x08, 0x94];
         raw.extend([0x11; 20]);
         raw.extend([0x80, 0x80, 0x25, 0x01, 0x01]);

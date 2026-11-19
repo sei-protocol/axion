@@ -54,7 +54,7 @@ jobs:
           cargo test -p seth-validator --lib -- --ignored --exact \
             node::tests::a_member_killed_mid_write_never_equivocates | tee crash.log
           grep -q '^test result: ok. 1 passed' crash.log
-          cargo test -p seth-follow --bin seth-follow -- --ignored --exact \
+          cargo test -p seth-follow --bin seth-follow -- --ignored --exact --test-threads=1 \
             store::tests::resumes_a_merge_after_a_crash \
             tests::keeps_recorded_roads_through_a_crash | tee crash.log
           grep -q '^test result: ok. 2 passed' crash.log

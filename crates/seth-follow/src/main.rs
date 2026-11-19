@@ -47,6 +47,7 @@ use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{error, info, warn, Level};
 use tracing_subscriber::filter::Targets;
+use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::prelude::*;
 
 mod admission;
@@ -209,9 +210,22 @@ struct Chain {
 type Routes = HashMap<[u8; 32], String>;
 
 impl Chain {
+    /// The span of one stage of `road`, at debug so that it is off unless
+    /// `RUST_LOG` turns it on; while off, its fields are not computed.
+    fn span(&self, stage: &'static str, road: u64, next: Option<u64>) -> tracing::Span {
+        tracing::debug_span!(
+            "road",
+            stage,
+            road,
+            epoch = self.epochs.epoch(road).map(|e| e.index),
+            next
+        )
+    }
+
     /// Executes `road` on the chain without changing it, for
     /// [`Chain::seal`].
     fn plan(&self, road: Decoded) -> Planned {
+        let _span = self.span("execute", road.block().height, None).entered();
         Planned::of(road, |road| {
             let started = Instant::now();
             let plan = plan(&*self.engine, &self.state, &self.network, &self.tip, road);
@@ -232,6 +246,8 @@ impl Chain {
             plan,
             started,
         } = planned;
+        let executing = next.as_ref().map(|next| next.block().height);
+        let _span = self.span("seal", index, executing).entered();
         let sealing = Instant::now();
         let (sealed, next) = match (plan, next) {
             (Ok(plan), Some(next)) => {
@@ -295,6 +311,7 @@ impl Chain {
             plan,
             started,
         } = sealed;
+        let _span = self.span("commit", index, None).entered();
         let parent_hash = self.tip.block_hash;
         let mut accounts = Accounts::default();
         let executed = match plan.and_then(|(plan, seal)| {
@@ -670,17 +687,24 @@ async fn decode_roads<E: Epochs + Send + 'static>(
         let fetched = tokio::time::timeout(STALL, follower.next()).await;
         let block = match fetched {
             Ok(road) => road.and_then(|road| {
-                let snapshotted =
-                    snapshot_every.is_some_and(|e| road.road.index().is_multiple_of(e));
+                let index = road.road.index();
+                let span = tracing::debug_span!(
+                    "road",
+                    stage = "decode",
+                    road = index,
+                    epoch = road.road.header.epoch_index
+                );
+                let snapshotted = snapshot_every.is_some_and(|e| index.is_multiple_of(e));
                 let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
-                Ok((road_block(road)?, proving))
+                Ok((road_block(road)?, proving, span))
             }),
             Err(_) => Err(Error::new(ErrorKind::TimedOut, "no road for a minute")),
         };
         let decoded = match block {
-            Ok((block, proving)) => {
+            Ok((block, proving, span)) => {
                 let (network, senders) = (network.clone(), senders.clone());
                 let decoded = tokio::task::spawn_blocking(move || {
+                    let _span = span.entered();
                     let started = Instant::now();
                     let decoded = decode_with(&network, block, &|hash| senders.take(hash));
                     Metrics::add_nanos(&METRICS.decode_nanos, started.elapsed());
@@ -952,7 +976,11 @@ fn init_logs() -> std::result::Result<(), String> {
             .with_default(Level::WARN)
             .with_target("seth", Level::INFO),
     };
-    let logs = tracing_subscriber::fmt::layer().with_ansi(std::io::stdout().is_terminal());
+    // A span is logged as it closes, with its time, so a road's stages show
+    // even where nothing inside them logs.
+    let logs = tracing_subscriber::fmt::layer()
+        .with_ansi(std::io::stdout().is_terminal())
+        .with_span_events(FmtSpan::CLOSE);
     tracing_subscriber::registry()
         .with(logs.with_filter(filter))
         .init();
@@ -999,9 +1027,49 @@ fn history_roads(value: &str) -> Option<u64> {
     }
 }
 
-/// Follows the network until it halts or the process is told to stop.
-async fn run() -> std::result::Result<(), String> {
-    let mut args = env::args().skip(1);
+/// The follower's command line, checked, before reading any file it names.
+struct Flags {
+    config: String,
+    peer: Option<String>,
+    first_road: u64,
+    data: Option<PathBuf>,
+    metrics: Option<String>,
+    sequential: bool,
+    rpc_addr: Option<SocketAddr>,
+    forward: Option<String>,
+    backend: Backend,
+    dump: Option<PathBuf>,
+    app_hash: Option<[u8; 32]>,
+    history: Option<u64>,
+    restore: Option<PathBuf>,
+    snapshots: Option<PathBuf>,
+    snapshot_every: u64,
+    min_free_gib: Option<u64>,
+    skip_upgrades: Vec<u64>,
+    test_upgrades: bool,
+    release_names: Option<PathBuf>,
+    validator: Option<ValidatorFlags>,
+    genesis: PathBuf,
+    view_timeout: Duration,
+    tick: Duration,
+    mempool: usize,
+    lane_vote_epoch: bool,
+    served_mib: usize,
+    node_key: Option<PathBuf>,
+}
+
+/// The flags that make the follower a committee member.
+struct ValidatorFlags {
+    key: PathBuf,
+    listen: String,
+    addr: String,
+    evm_rpc: String,
+}
+
+/// Parses the command line after the program name, refusing unknown flags,
+/// bad values and flags that need or exclude others.
+fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, String> {
+    let mut args = args.into_iter();
     let config = args
         .next()
         .ok_or_else(|| usage("missing <autobahn.json>"))?;
@@ -1087,26 +1155,13 @@ async fn run() -> std::result::Result<(), String> {
         }
     }
     let genesis = genesis.ok_or_else(|| usage("--genesis is required"))?;
-    let GenesisFile {
-        gas,
-        initial_height,
-        autobahn,
-    } = GenesisFile::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
     let validator = match (v_key, v_listen, v_addr, evm_rpc) {
         (Some(key), Some(listen), Some(addr), Some(evm_rpc)) if data.is_some() => {
-            Some(validator::Options {
+            Some(ValidatorFlags {
                 key,
                 listen,
                 addr,
                 evm_rpc,
-                genesis: genesis.clone(),
-                gas,
-                view_timeout,
-                min_road_block_interval: autobahn.min_road_block_interval,
-                tick,
-                mempool,
-                lane_vote_epoch,
-                served_mib,
             })
         }
         (None, None, None, None) => None,
@@ -1137,6 +1192,87 @@ async fn run() -> std::result::Result<(), String> {
     if let Some(conflict) = conflict {
         return Err(usage(conflict));
     }
+    Ok(Flags {
+        config,
+        peer,
+        first_road,
+        data,
+        metrics,
+        sequential,
+        rpc_addr,
+        forward,
+        backend,
+        dump,
+        app_hash,
+        history,
+        restore,
+        snapshots,
+        snapshot_every,
+        min_free_gib,
+        skip_upgrades,
+        test_upgrades,
+        release_names,
+        validator,
+        genesis,
+        view_timeout,
+        tick,
+        mempool,
+        lane_vote_epoch,
+        served_mib,
+        node_key,
+    })
+}
+
+/// Follows the network until it halts or the process is told to stop.
+async fn run() -> std::result::Result<(), String> {
+    let Flags {
+        config,
+        peer,
+        first_road,
+        data,
+        metrics,
+        sequential,
+        rpc_addr,
+        forward,
+        backend,
+        dump,
+        app_hash,
+        history,
+        restore,
+        snapshots,
+        snapshot_every,
+        min_free_gib,
+        skip_upgrades,
+        test_upgrades,
+        release_names,
+        validator,
+        genesis,
+        view_timeout,
+        tick,
+        mempool,
+        lane_vote_epoch,
+        served_mib,
+        node_key,
+    } = flags(env::args().skip(1))?;
+    let GenesisFile {
+        gas,
+        initial_height,
+        autobahn,
+    } = GenesisFile::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
+    let validator = validator.map(|v| validator::Options {
+        key: v.key,
+        listen: v.listen,
+        addr: v.addr,
+        evm_rpc: v.evm_rpc,
+        genesis: genesis.clone(),
+        gas,
+        view_timeout,
+        min_road_block_interval: autobahn.min_road_block_interval,
+        tick,
+        mempool,
+        lane_vote_epoch,
+        served_mib,
+    });
     let (committee, mut peers, routes) = load(&config).map_err(|e| format!("{config}: {e}"))?;
     if let Some(address) = peer {
         peers.retain(|p| p.address == address);
@@ -1709,6 +1845,149 @@ mod tests {
     use seth_state_layout::flat::{self, Write};
     use seth_state_layout::{balance_key, nonce_key, storage_key};
     use seth_validator::mempool::Refused;
+
+    fn parse(args: &[&str]) -> std::result::Result<Flags, String> {
+        flags(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn refuses_bad_flags_with_what_is_wrong() {
+        let hash = "00".repeat(32);
+        let member = [
+            "--validator-key",
+            "k",
+            "--validator-listen",
+            "l:1",
+            "--validator-addr",
+            "a:1",
+            "--evm-rpc",
+            "e",
+        ];
+        let cases: [(&[&str], &str); 24] = [
+            (&[], "missing <autobahn.json>"),
+            (&[], "--genesis is required"),
+            (&["--peer"], "--peer takes a value"),
+            (&["--bogus"], "unknown flag --bogus"),
+            (
+                &["--first-road", "0"],
+                "--first-road takes a number above 0",
+            ),
+            (
+                &["--view-timeout-ms", "0"],
+                "--view-timeout-ms takes a number above 0",
+            ),
+            (&["--tick-ms", "0"], "--tick-ms takes a number above 0"),
+            (
+                &["--first-road", "one"],
+                "--first-road takes a number above 0",
+            ),
+            (
+                &["--history", "0"],
+                "--history takes a number above 0 or all",
+            ),
+            (
+                &["--unsafe-skip-upgrades", "5,x"],
+                "--unsafe-skip-upgrades takes heights separated by commas",
+            ),
+            (
+                &["--snapshot-every", "0"],
+                "--snapshot-every takes a number above 0",
+            ),
+            (
+                &["--served-mib", "0"],
+                "--served-mib takes a number above 0",
+            ),
+            (
+                &["--mempool-txs", "0"],
+                "--mempool-txs takes a number above 0",
+            ),
+            (&["--store", "lmdb"], "--store takes redb or changelog"),
+            (&["--rpc", "nowhere"], "--rpc takes host:port"),
+            (&["--app-hash", "00"], "--app-hash takes 32 bytes in hex"),
+            (
+                &["--min-free-gib", "-1"],
+                "--min-free-gib takes a whole number of GiB",
+            ),
+            (&["--min-free-gib", "1"], "--min-free-gib needs --data"),
+            (&["--snapshots", "s"], "--snapshots needs --data"),
+            (
+                &["--snapshots", "s", "--data", "d", "--store", "changelog"],
+                "--snapshots needs --store redb",
+            ),
+            (&["--import", "i"], "--import and --app-hash go together"),
+            (&["--restore", "r"], "--import and --restore need --data"),
+            (
+                &[
+                    "--import",
+                    "i",
+                    "--app-hash",
+                    &hash,
+                    "--restore",
+                    "r",
+                    "--data",
+                    "d",
+                ],
+                "--import and --restore exclude each other",
+            ),
+            (
+                &member,
+                "--validator-key, --validator-listen, --validator-addr and --evm-rpc \
+                 go together, with --data",
+            ),
+        ];
+        for (i, (extra, why)) in cases.into_iter().enumerate() {
+            let mut args = match i {
+                0 => vec![],
+                1 => vec!["autobahn.json"],
+                _ => vec!["autobahn.json", "--genesis", "genesis.json"],
+            };
+            args.extend_from_slice(extra);
+            match parse(&args) {
+                Ok(_) => panic!("{args:?} parsed"),
+                Err(e) => assert_eq!(e.lines().next(), Some(why), "{args:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn takes_flags_that_go_together() {
+        let base = ["autobahn.json", "--genesis", "genesis.json"];
+        let Ok(plain) = parse(&base) else {
+            panic!("the bare command line")
+        };
+        assert_eq!(plain.view_timeout, Duration::from_millis(1500));
+        assert!(plain.validator.is_none() && plain.min_free_gib.is_none());
+        let off = [&base[..], &["--data", "d", "--min-free-gib", "0"]].concat();
+        let Ok(off) = parse(&off) else {
+            panic!("--min-free-gib 0")
+        };
+        assert_eq!(off.min_free_gib, Some(0));
+        let member = [
+            &base[..],
+            &[
+                "--data",
+                "d",
+                "--validator-key",
+                "k",
+                "--validator-listen",
+                "l:1",
+            ],
+            &[
+                "--validator-addr",
+                "a:1",
+                "--evm-rpc",
+                "e",
+                "--view-timeout-ms",
+                "900",
+            ],
+        ]
+        .concat();
+        let Ok(member) = parse(&member) else {
+            panic!("a member's flags")
+        };
+        assert!(member.validator.is_some_and(|v| v.listen == "l:1"));
+        assert_eq!(member.view_timeout, Duration::from_millis(900));
+    }
 
     #[test]
     fn sizes_the_sealer_apart_from_execution() {

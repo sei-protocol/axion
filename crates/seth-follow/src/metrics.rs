@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use seth_validator::node::{Heard, Node};
+use seth_validator::stats::LockTimes;
 
 use crate::recorder::Recorder;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -50,6 +51,8 @@ pub struct Metrics {
     pub record_wait_nanos: AtomicU64,
     pub history_index_tables: AtomicU64,
     pub history_merge_keys: AtomicU64,
+    pub history_merge_late_roads: AtomicU64,
+    pub history_merges_late: AtomicU64,
     pub commit_nanos: AtomicU64,
     /// Time decoding roads' transactions, and waiting for an AppQC before
     /// executing further.
@@ -100,6 +103,8 @@ impl Metrics {
             record_wait_nanos: AtomicU64::new(0),
             history_index_tables: AtomicU64::new(0),
             history_merge_keys: AtomicU64::new(0),
+            history_merge_late_roads: AtomicU64::new(0),
+            history_merges_late: AtomicU64::new(0),
             commit_nanos: AtomicU64::new(0),
             decode_nanos: AtomicU64::new(0),
             app_qc_wait_nanos: AtomicU64::new(0),
@@ -146,7 +151,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 25] = [
+        let rows: [(&str, &str, &str, f64); 27] = [
             (
                 "next_road",
                 "gauge",
@@ -236,6 +241,18 @@ impl Metrics {
                 "gauge",
                 "Index keys the merges of index tables in progress have left to copy.",
                 self.history_merge_keys.load(Relaxed) as f64,
+            ),
+            (
+                "history_merge_late_roads",
+                "gauge",
+                "Roads the latest merge in progress is past the next of its tier being due.",
+                self.history_merge_late_roads.load(Relaxed) as f64,
+            ),
+            (
+                "history_merges_late_total",
+                "counter",
+                "Merges of index tables that finished after the next of their tier was due.",
+                self.history_merges_late.load(Relaxed) as f64,
             ),
             (
                 "commit_seconds_total",
@@ -569,7 +586,36 @@ pub(crate) fn validator_rows(node: &Node) -> String {
             "# HELP seth_validator_{name} {help}\n# TYPE seth_validator_{name} {kind}\nseth_validator_{name} {value}\n"
         );
     }
+    out += &lock_rows("state_lock", "the consensus state lock", &s.state_lock);
     out + &peer_rows(node.heard())
+}
+
+/// Histograms of a lock's sampled wait and hold times.
+fn lock_rows(lock: &str, what: &str, times: &LockTimes) -> String {
+    let mut out = String::new();
+    for (stage, buckets, nanos) in [
+        ("wait", &times.wait, &times.wait_nanos),
+        ("hold", &times.hold, &times.hold_nanos),
+    ] {
+        let name = format!("seth_validator_{lock}_{stage}_seconds");
+        out += &format!(
+            "# HELP {name} Time to {stage} {what}, for one acquisition in 64.\n# TYPE {name} histogram\n"
+        );
+        let mut count = 0;
+        for (bucket, n) in buckets.iter().enumerate() {
+            count += n.load(Relaxed);
+            let le = LockTimes::bound(bucket);
+            let le = if le.is_finite() {
+                le.to_string()
+            } else {
+                "+Inf".into()
+            };
+            out += &format!("{name}_bucket{{le=\"{le}\"}} {count}\n");
+        }
+        let sum = nanos.load(Relaxed) as f64 / 1e9;
+        out += &format!("{name}_sum {sum}\n{name}_count {count}\n");
+    }
+    out
 }
 
 /// What the member has heard from each peer, as `seth_validator_peer_*`
@@ -753,6 +799,26 @@ mod tests {
         assert_eq!(seconds("GET /debug/pprof/profiles HTTP/1.1\r\n"), None);
         assert_eq!(seconds("POST /debug/pprof/profile HTTP/1.1\r\n"), None);
         assert_eq!(seconds("GET /metrics HTTP/1.1\r\n"), None);
+    }
+
+    #[test]
+    fn exports_lock_times_as_cumulative_histograms() {
+        let times = LockTimes::default();
+        times.waited(Duration::from_micros(3));
+        times.held(Duration::from_micros(1));
+        times.held(Duration::from_micros(3));
+        let rows = lock_rows("state_lock", "the state lock", &times);
+        for row in [
+            "seth_validator_state_lock_wait_seconds_bucket{le=\"0.000002\"} 0\n",
+            "seth_validator_state_lock_wait_seconds_bucket{le=\"0.000004\"} 1\n",
+            "seth_validator_state_lock_hold_seconds_bucket{le=\"0.000001\"} 1\n",
+            "seth_validator_state_lock_hold_seconds_bucket{le=\"0.000004\"} 2\n",
+            "seth_validator_state_lock_hold_seconds_bucket{le=\"+Inf\"} 2\n",
+            "seth_validator_state_lock_hold_seconds_sum 0.000004\n",
+            "seth_validator_state_lock_hold_seconds_count 2\n",
+        ] {
+            assert!(rows.contains(row), "{row} in {rows}");
+        }
     }
 
     #[test]

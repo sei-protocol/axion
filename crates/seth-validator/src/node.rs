@@ -2338,19 +2338,25 @@ mod tests {
         let up = start(&net, 0..4).await;
         reach(&up[0].0, 0).await;
         let stats = up[0].0.stats();
+        // Views may time out with work left before road 0 finalises, so only
+        // those after it count. Both counters move under the state lock.
+        let counts = || {
+            let _st = up[0].0.lock();
+            (
+                stats.views_timed_out.load(Relaxed),
+                stats.views_idle.load(Relaxed),
+            )
+        };
+        let (timed_out, idle) = counts();
         tokio::time::timeout(Duration::from_secs(30), async {
-            while stats.views_idle.load(Relaxed) < 2 {
+            while stats.views_idle.load(Relaxed) < idle + 2 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
         .expect("views time out idle");
-        // Both are counted under the state lock.
-        let _st = up[0].0.lock();
-        assert_eq!(
-            stats.views_timed_out.load(Relaxed),
-            stats.views_idle.load(Relaxed)
-        );
+        let (now_timed_out, now_idle) = counts();
+        assert_eq!(now_timed_out - timed_out, now_idle - idle);
     }
 
     /// With no AppQC, members stop at the roads sei-tendermint's data state

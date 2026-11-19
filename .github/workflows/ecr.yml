@@ -36,9 +36,10 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
       - name: Check the ref is on a branch of this repository
-        # Fork pull request heads and stray commits are on none of its branches.
+        # Checkout fetches a pull request ref outside refs/remotes/origin, so
+        # fork heads and stray commits are on none of the branches counted here.
         if: github.event_name == 'workflow_dispatch'
-        run: test -n "$(git branch --remotes --contains HEAD)"
+        run: test -n "$(git for-each-ref --contains HEAD refs/remotes/origin/)"
       - name: AWS Login
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
@@ -73,7 +74,7 @@ jobs:
           context: '.'
           cache-from: type=gha,scope=${{ matrix.arch }}
           # A dispatched branch reads main's cache but never writes it.
-          cache-to: type=gha,scope=${{ matrix.arch }}${{ github.event_name == 'workflow_dispatch' && '-dispatch' || '' }},mode=max
+          cache-to: ${{ github.event_name != 'workflow_dispatch' && format('type=gha,scope={0},mode=max', matrix.arch) || '' }}
           platforms: linux/${{ matrix.arch }}
           build-args: GIT_SHA=${{ steps.tag.outputs.commit }}
           push: true

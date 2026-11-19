@@ -20,17 +20,26 @@ use crate::persisted::{Inner, Persisted};
 /// each kind.
 const MAX_QUEUED: usize = 1024;
 
-/// Where a test hook runs: before the CommitQC sync, the record write, or the
-/// sends.
+/// Where a test hook runs: before the CommitQC sync, the record write or the
+/// sends, or, on the node, before a lane block is appended or rolls its log
+/// to a new segment, before a CommitQC is appended, or as a proposal is taken.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Point {
     Sync,
     Store,
     Send,
+    LaneAppend,
+    LaneRoll,
+    CommitAppend,
+    Proposal,
 }
 
 #[cfg(test)]
 pub(crate) type Hook = Box<dyn FnMut(Point) -> Result<()> + Send>;
+
+/// Sees each message just before it is sent, in tests.
+#[cfg(test)]
+pub(crate) type OnSend = Box<dyn FnMut(&ConsensusMsg) + Send>;
 
 pub struct Persister {
     shared: Arc<Shared>,
@@ -45,6 +54,8 @@ struct Shared {
     last: Mutex<[Option<ConsensusMsg>; 5]>,
     #[cfg(test)]
     hook: Mutex<Option<Hook>>,
+    #[cfg(test)]
+    on_send: Mutex<Option<OnSend>>,
 }
 
 #[derive(Default)]
@@ -81,6 +92,8 @@ impl Persister {
             last: Mutex::default(),
             #[cfg(test)]
             hook: Mutex::new(None),
+            #[cfg(test)]
+            on_send: Mutex::new(None),
         });
         let (tx, rx) = watch::channel(synced);
         let s = shared.clone();
@@ -154,9 +167,19 @@ impl Persister {
         }
     }
 
+    /// Runs the test hook at `point`, on the caller's thread.
+    pub(crate) fn at(&self, point: Point) -> Result<()> {
+        at(&self.shared, point)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_hook(&self, hook: Hook) {
         *lock(&self.shared.hook) = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_send(&self, f: OnSend) {
+        *lock(&self.shared.on_send) = Some(f);
     }
 }
 
@@ -219,6 +242,10 @@ fn run(
             return;
         }
         for m in send.drain(..) {
+            #[cfg(test)]
+            if let Some(f) = lock(&shared.on_send).as_mut() {
+                f(&m);
+            }
             lock(&shared.last)[kind(&m)] = Some(m.clone());
             let _ = out.send(m);
         }

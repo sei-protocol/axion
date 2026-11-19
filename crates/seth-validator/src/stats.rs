@@ -15,6 +15,8 @@ pub struct Stats {
     pub prepare_votes: AtomicU64,
     pub commit_votes: AtomicU64,
     pub timeout_votes: AtomicU64,
+    /// Views that ran out their timeout here.
+    pub views_timed_out: AtomicU64,
     /// Lane blocks asked of peers, and the time their answers took.
     pub fetches: AtomicU64,
     pub fetch_nanos: AtomicU64,
@@ -26,6 +28,61 @@ pub struct Stats {
     pub roads: AtomicU64,
     /// The last road finalised.
     pub road: AtomicU64,
+    /// App votes this member signed for roads it executed.
+    pub app_votes: AtomicU64,
+    /// Time waiting for and holding the consensus state lock, sampled.
+    pub state_lock: LockTimes,
+}
+
+/// Buckets of a lock's sampled wait and hold times: 1 µs doubling to about
+/// 0.5 s, then the rest.
+pub const LOCK_BUCKETS: usize = 21;
+
+/// One in this many acquisitions of a lock is timed, so the clock reads cost
+/// nothing measurable on the hot path.
+const LOCK_SAMPLE: u64 = 64;
+
+#[derive(Default)]
+pub struct LockTimes {
+    acquired: AtomicU64,
+    pub wait: [AtomicU64; LOCK_BUCKETS],
+    pub hold: [AtomicU64; LOCK_BUCKETS],
+    pub wait_nanos: AtomicU64,
+    pub hold_nanos: AtomicU64,
+}
+
+impl LockTimes {
+    /// Whether to time this acquisition.
+    pub(crate) fn sample(&self) -> bool {
+        self.acquired
+            .fetch_add(1, Relaxed)
+            .is_multiple_of(LOCK_SAMPLE)
+    }
+
+    pub fn waited(&self, d: Duration) {
+        Self::observe(&self.wait, &self.wait_nanos, d);
+    }
+
+    pub fn held(&self, d: Duration) {
+        Self::observe(&self.hold, &self.hold_nanos, d);
+    }
+
+    fn observe(buckets: &[AtomicU64; LOCK_BUCKETS], nanos: &AtomicU64, d: Duration) {
+        // The first bucket whose bound is at least `d`, in whole µs up.
+        let micros = u64::try_from(d.as_nanos().div_ceil(1000)).unwrap_or(u64::MAX);
+        let bucket = (u64::BITS - micros.saturating_sub(1).leading_zeros()) as usize;
+        buckets[bucket.min(LOCK_BUCKETS - 1)].fetch_add(1, Relaxed);
+        Stats::add(nanos, d);
+    }
+
+    /// The upper bound of `bucket` in seconds, infinite for the last.
+    pub fn bound(bucket: usize) -> f64 {
+        if bucket + 1 == LOCK_BUCKETS {
+            f64::INFINITY
+        } else {
+            (1u64 << bucket) as f64 / 1e6
+        }
+    }
 }
 
 impl Stats {
@@ -35,5 +92,34 @@ impl Stats {
 
     pub(crate) fn add(counter: &AtomicU64, d: Duration) {
         counter.fetch_add(d.as_nanos().try_into().unwrap_or(u64::MAX), Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_each_time_in_the_first_bucket_bounding_it() {
+        for (nanos, bucket) in [
+            (0, 0),
+            (1_000, 0),
+            (1_001, 1),
+            (2_000, 1),
+            (2_001, 2),
+            (1_000_000, 10),
+            (u64::MAX, LOCK_BUCKETS - 1),
+        ] {
+            let times = LockTimes::default();
+            times.held(Duration::from_nanos(nanos));
+            let counts: Vec<u64> = times.hold.iter().map(|n| n.load(Relaxed)).collect();
+            assert_eq!(
+                counts.iter().position(|&n| n == 1),
+                Some(bucket),
+                "{nanos} ns"
+            );
+            let bound = LockTimes::bound(bucket);
+            assert!(nanos as f64 / 1e9 <= bound, "{nanos} ns over {bound} s");
+        }
     }
 }

@@ -47,17 +47,21 @@ use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{error, info, warn, Level};
 use tracing_subscriber::filter::Targets;
+use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::prelude::*;
 
 mod admission;
 mod changelog;
 mod cpus;
+mod disk;
 mod epochs;
 mod genesis;
 mod history;
 mod import;
 mod metrics;
 mod priority;
+#[cfg(target_os = "linux")]
+mod profile;
 mod recorder;
 mod snapshot;
 mod storage;
@@ -74,7 +78,7 @@ use storage::{Backend, Retention, Store};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer host:port] [--first-road N] \
-                     [--data DIR] [--metrics host:port] \
+                     [--data DIR [--min-free-gib N]] [--metrics host:port [--cpu-profile]] \
                      [--store redb|changelog] [--history ROADS|all] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] \
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
@@ -206,9 +210,22 @@ struct Chain {
 type Routes = HashMap<[u8; 32], String>;
 
 impl Chain {
+    /// The span of one stage of `road`, at debug so that it is off unless
+    /// `RUST_LOG` turns it on; while off, its fields are not computed.
+    fn span(&self, stage: &'static str, road: u64, next: Option<u64>) -> tracing::Span {
+        tracing::debug_span!(
+            "road",
+            stage,
+            road,
+            epoch = self.epochs.epoch(road).map(|e| e.index),
+            next
+        )
+    }
+
     /// Executes `road` on the chain without changing it, for
     /// [`Chain::seal`].
     fn plan(&self, road: Decoded) -> Planned {
+        let _span = self.span("execute", road.block().height, None).entered();
         Planned::of(road, |road| {
             let started = Instant::now();
             let plan = plan(&*self.engine, &self.state, &self.network, &self.tip, road);
@@ -229,6 +246,8 @@ impl Chain {
             plan,
             started,
         } = planned;
+        let executing = next.as_ref().map(|next| next.block().height);
+        let _span = self.span("seal", index, executing).entered();
         let sealing = Instant::now();
         let (sealed, next) = match (plan, next) {
             (Ok(plan), Some(next)) => {
@@ -292,6 +311,7 @@ impl Chain {
             plan,
             started,
         } = sealed;
+        let _span = self.span("commit", index, None).entered();
         let parent_hash = self.tip.block_hash;
         let mut accounts = Accounts::default();
         let executed = match plan.and_then(|(plan, seal)| {
@@ -667,18 +687,28 @@ async fn decode_roads<E: Epochs + Send + 'static>(
         let fetched = tokio::time::timeout(STALL, follower.next()).await;
         let block = match fetched {
             Ok(road) => road.and_then(|road| {
-                let snapshotted =
-                    snapshot_every.is_some_and(|e| road.road.index().is_multiple_of(e));
+                let index = road.road.index();
+                let span = tracing::debug_span!(
+                    "road",
+                    stage = "decode",
+                    road = index,
+                    epoch = road.road.header.epoch_index
+                );
+                let snapshotted = snapshot_every.is_some_and(|e| index.is_multiple_of(e));
                 let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
-                Ok((road_block(road)?, proving))
+                Ok((road_block(road)?, proving, span))
             }),
             Err(_) => Err(Error::new(ErrorKind::TimedOut, "no road for a minute")),
         };
         let decoded = match block {
-            Ok((block, proving)) => {
+            Ok((block, proving, span)) => {
                 let (network, senders) = (network.clone(), senders.clone());
                 let decoded = tokio::task::spawn_blocking(move || {
-                    decode_with(&network, block, &|hash| senders.take(hash))
+                    let _span = span.entered();
+                    let started = Instant::now();
+                    let decoded = decode_with(&network, block, &|hash| senders.take(hash));
+                    Metrics::add_nanos(&METRICS.decode_nanos, started.elapsed());
+                    decoded
                 });
                 decoded.await.map(|d| (d, proving)).map_err(invalid)
             }
@@ -946,7 +976,11 @@ fn init_logs() -> std::result::Result<(), String> {
             .with_default(Level::WARN)
             .with_target("seth", Level::INFO),
     };
-    let logs = tracing_subscriber::fmt::layer().with_ansi(std::io::stdout().is_terminal());
+    // A span is logged as it closes, with its time, so a road's stages show
+    // even where nothing inside them logs.
+    let logs = tracing_subscriber::fmt::layer()
+        .with_ansi(std::io::stdout().is_terminal())
+        .with_span_events(FmtSpan::CLOSE);
     tracing_subscriber::registry()
         .with(logs.with_filter(filter))
         .init();
@@ -993,9 +1027,50 @@ fn history_roads(value: &str) -> Option<u64> {
     }
 }
 
-/// Follows the network until it halts or the process is told to stop.
-async fn run() -> std::result::Result<(), String> {
-    let mut args = env::args().skip(1);
+/// The follower's command line, checked, before reading any file it names.
+struct Flags {
+    config: String,
+    peer: Option<String>,
+    first_road: u64,
+    data: Option<PathBuf>,
+    metrics: Option<String>,
+    cpu_profile: bool,
+    sequential: bool,
+    rpc_addr: Option<SocketAddr>,
+    forward: Option<String>,
+    backend: Backend,
+    dump: Option<PathBuf>,
+    app_hash: Option<[u8; 32]>,
+    history: Option<u64>,
+    restore: Option<PathBuf>,
+    snapshots: Option<PathBuf>,
+    snapshot_every: u64,
+    min_free_gib: Option<u64>,
+    skip_upgrades: Vec<u64>,
+    test_upgrades: bool,
+    release_names: Option<PathBuf>,
+    validator: Option<ValidatorFlags>,
+    genesis: PathBuf,
+    view_timeout: Duration,
+    tick: Duration,
+    mempool: usize,
+    lane_vote_epoch: bool,
+    served_mib: usize,
+    node_key: Option<PathBuf>,
+}
+
+/// The flags that make the follower a committee member.
+struct ValidatorFlags {
+    key: PathBuf,
+    listen: String,
+    addr: String,
+    evm_rpc: String,
+}
+
+/// Parses the command line after the program name, refusing unknown flags,
+/// bad values and flags that need or exclude others.
+fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, String> {
+    let mut args = args.into_iter();
     let config = args
         .next()
         .ok_or_else(|| usage("missing <autobahn.json>"))?;
@@ -1007,12 +1082,14 @@ async fn run() -> std::result::Result<(), String> {
     let mut restore: Option<PathBuf> = None;
     let mut snapshots: Option<PathBuf> = None;
     let mut snapshot_every = SNAPSHOT_EVERY;
+    let mut min_free_gib = None;
     let (mut skip_upgrades, mut test_upgrades) = (Vec::new(), false);
     let mut release_names = None;
     let (mut v_key, mut v_listen, mut v_addr, mut evm_rpc, mut genesis) =
         (None, None, None, None, None);
     let mut view_timeout = Duration::from_millis(1500);
     let (mut tick, mut mempool) = (validator::TICK, validator::MEMPOOL);
+    let mut cpu_profile = false;
     let mut lane_vote_epoch = false;
     let mut served_mib = validator::SERVED_MIB;
     let mut node_key = None;
@@ -1040,6 +1117,7 @@ async fn run() -> std::result::Result<(), String> {
             "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| bad("takes host:port"))?),
             "--forward" => forward = Some(value()?),
             "--sequential" => sequential = true,
+            "--cpu-profile" => cpu_profile = true,
             "--upgrades" => release_names = Some(PathBuf::from(value()?)),
             "--unsafe-skip-upgrades" => {
                 let heights: std::result::Result<Vec<u64>, _> =
@@ -1051,6 +1129,12 @@ async fn run() -> std::result::Result<(), String> {
             "--restore" => restore = Some(PathBuf::from(value()?)),
             "--snapshots" => snapshots = Some(PathBuf::from(value()?)),
             "--snapshot-every" => snapshot_every = positive(&value()?).map_err(bad)?,
+            "--min-free-gib" => {
+                let gib = value()?
+                    .parse()
+                    .map_err(|_| bad("takes a whole number of GiB"))?;
+                min_free_gib = Some(gib)
+            }
             "--app-hash" => {
                 let hash = hex::decode(value()?).ok().and_then(|h| h.try_into().ok());
                 app_hash = Some(hash.ok_or_else(|| bad("takes 32 bytes in hex"))?);
@@ -1062,8 +1146,7 @@ async fn run() -> std::result::Result<(), String> {
             "--evm-rpc" => evm_rpc = Some(value()?),
             "--genesis" => genesis = Some(PathBuf::from(value()?)),
             "--view-timeout-ms" => {
-                let ms = value()?.parse().map_err(|_| bad("takes milliseconds"))?;
-                view_timeout = Duration::from_millis(ms)
+                view_timeout = Duration::from_millis(positive(&value()?).map_err(bad)?)
             }
             "--tick-ms" => tick = Duration::from_millis(positive(&value()?).map_err(bad)?),
             "--mempool-txs" => mempool = positive(&value()?).map_err(bad)?,
@@ -1073,26 +1156,13 @@ async fn run() -> std::result::Result<(), String> {
         }
     }
     let genesis = genesis.ok_or_else(|| usage("--genesis is required"))?;
-    let GenesisFile {
-        gas,
-        initial_height,
-        autobahn,
-    } = GenesisFile::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
     let validator = match (v_key, v_listen, v_addr, evm_rpc) {
         (Some(key), Some(listen), Some(addr), Some(evm_rpc)) if data.is_some() => {
-            Some(validator::Options {
+            Some(ValidatorFlags {
                 key,
                 listen,
                 addr,
                 evm_rpc,
-                genesis: genesis.clone(),
-                gas,
-                view_timeout,
-                min_road_block_interval: autobahn.min_road_block_interval,
-                tick,
-                mempool,
-                lane_vote_epoch,
-                served_mib,
             })
         }
         (None, None, None, None) => None,
@@ -1111,6 +1181,10 @@ async fn run() -> std::result::Result<(), String> {
         Some("--import and --restore exclude each other")
     } else if snapshots.is_some() && data.is_none() {
         Some("--snapshots needs --data")
+    } else if min_free_gib.is_some() && data.is_none() {
+        Some("--min-free-gib needs --data")
+    } else if cpu_profile && metrics.is_none() {
+        Some("--cpu-profile needs --metrics")
     } else if snapshots.is_some() && matches!(backend, Backend::Changelog) {
         Some("--snapshots needs --store redb")
     } else {
@@ -1119,6 +1193,89 @@ async fn run() -> std::result::Result<(), String> {
     if let Some(conflict) = conflict {
         return Err(usage(conflict));
     }
+    Ok(Flags {
+        config,
+        peer,
+        first_road,
+        data,
+        metrics,
+        cpu_profile,
+        sequential,
+        rpc_addr,
+        forward,
+        backend,
+        dump,
+        app_hash,
+        history,
+        restore,
+        snapshots,
+        snapshot_every,
+        min_free_gib,
+        skip_upgrades,
+        test_upgrades,
+        release_names,
+        validator,
+        genesis,
+        view_timeout,
+        tick,
+        mempool,
+        lane_vote_epoch,
+        served_mib,
+        node_key,
+    })
+}
+
+/// Follows the network until it halts or the process is told to stop.
+async fn run() -> std::result::Result<(), String> {
+    let Flags {
+        config,
+        peer,
+        first_road,
+        data,
+        metrics,
+        cpu_profile,
+        sequential,
+        rpc_addr,
+        forward,
+        backend,
+        dump,
+        app_hash,
+        history,
+        restore,
+        snapshots,
+        snapshot_every,
+        min_free_gib,
+        skip_upgrades,
+        test_upgrades,
+        release_names,
+        validator,
+        genesis,
+        view_timeout,
+        tick,
+        mempool,
+        lane_vote_epoch,
+        served_mib,
+        node_key,
+    } = flags(env::args().skip(1))?;
+    let GenesisFile {
+        gas,
+        initial_height,
+        autobahn,
+    } = GenesisFile::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
+    let validator = validator.map(|v| validator::Options {
+        key: v.key,
+        listen: v.listen,
+        addr: v.addr,
+        evm_rpc: v.evm_rpc,
+        genesis: genesis.clone(),
+        gas,
+        view_timeout,
+        min_road_block_interval: autobahn.min_road_block_interval,
+        tick,
+        mempool,
+        lane_vote_epoch,
+        served_mib,
+    });
     let (committee, mut peers, routes) = load(&config).map_err(|e| format!("{config}: {e}"))?;
     if let Some(address) = peer {
         peers.retain(|p| p.address == address);
@@ -1194,6 +1351,13 @@ async fn run() -> std::result::Result<(), String> {
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
+        disk::watch(
+            dir.clone(),
+            snapshots.clone(),
+            min_free_gib
+                .unwrap_or(disk::MIN_FREE_GIB)
+                .saturating_mul(1 << 30),
+        );
         let dump = dump.as_deref().zip(app_hash);
         let (store, fresh) = match &restore {
             Some(path) => {
@@ -1253,25 +1417,28 @@ async fn run() -> std::result::Result<(), String> {
     }
     METRICS.next_road.store(chain.next, Relaxed);
     METRICS.checked_road.store(chain.checked, Relaxed);
+    // Tasks that run until the process stops; any of them ending stops it.
+    let mut actors = JoinSet::new();
     if let Some(addr) = metrics {
         let listener = TcpListener::bind(&addr).await;
         let listener = listener.map_err(|e| format!("metrics on {addr}: {e}"))?;
-        tokio::spawn(metrics::serve(listener, KEEP / 2));
+        let serving = tokio::spawn(metrics::serve(listener, KEEP / 2, cpu_profile));
+        actors.spawn(ended("the metrics server", serving));
     }
     let rpc = match forward {
         Some(url) => Rpc::forwarding(chain, &url)?,
         None => Rpc::new(chain),
     };
-    let _server = match rpc_addr {
-        Some(addr) => {
-            let (addr, server) = seth_rpc::serve(rpc.clone(), addr)
-                .await
-                .map_err(|e| format!("rpc on {addr}: {e}"))?;
-            info!(%addr, "serving rpc over http and ws");
-            Some(server)
-        }
-        None => None,
-    };
+    if let Some(addr) = rpc_addr {
+        let (addr, server) = seth_rpc::serve(rpc.clone(), addr)
+            .await
+            .map_err(|e| format!("rpc on {addr}: {e}"))?;
+        info!(%addr, "serving rpc over http and ws");
+        actors.spawn(async move {
+            server.stopped().await;
+            "the rpc server stopped".to_string()
+        });
+    }
     let mut terminate = signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM: {e}"))?;
     let following = async {
         for peer in peers.iter().cycle() {
@@ -1305,6 +1472,7 @@ async fn run() -> std::result::Result<(), String> {
             return halted;
         }
         why = member_stopped => Err(why),
+        Some(why) = actors.join_next() => Err(why.unwrap_or_else(|e| e.to_string())),
         _ = terminate.recv() => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
     };
@@ -1316,6 +1484,16 @@ async fn run() -> std::result::Result<(), String> {
         .map_err(|h| format!("{h:?}"))
         .and(recorded.map_err(|e| format!("recording roads: {e}")));
     stop_outcome(stopped, done)
+}
+
+/// Why `task`, named `name`, ended, when it should run until the process
+/// stops.
+async fn ended(name: &str, task: JoinHandle<()>) -> String {
+    match task.await {
+        Ok(()) => format!("{name} stopped"),
+        Err(e) if e.is_panic() => format!("{name} panicked"),
+        Err(e) => format!("{name}: {e}"),
+    }
 }
 
 /// Why the follower stopped, given why it began to and how its stop went,
@@ -1463,9 +1641,10 @@ async fn await_app_qc(
     rx: &mut mpsc::Receiver<Result<(u64, Hash, AppQc)>>,
 ) -> std::result::Result<(), Halt> {
     let checked = rpc.chain().checked;
-    let qc = tokio::time::timeout(STALL, rx.recv())
-        .await
-        .map_err(|_| invalid(format!("no AppQC since road {checked}")))?;
+    let started = Instant::now();
+    let qc = tokio::time::timeout(STALL, rx.recv()).await;
+    Metrics::add_nanos(&METRICS.app_qc_wait_nanos, started.elapsed());
+    let qc = qc.map_err(|_| invalid(format!("no AppQC since road {checked}")))?;
     let (road, hash, qc) = qc.ok_or_else(|| invalid("AppQC stream ended"))??;
     let mut chain = rpc.chain_mut();
     chain.receive_qc(road, hash, &qc)?;
@@ -1669,6 +1848,149 @@ mod tests {
     use seth_state_layout::flat::{self, Write};
     use seth_state_layout::{balance_key, nonce_key, storage_key};
     use seth_validator::mempool::Refused;
+
+    fn parse(args: &[&str]) -> std::result::Result<Flags, String> {
+        flags(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn refuses_bad_flags_with_what_is_wrong() {
+        let hash = "00".repeat(32);
+        let member = [
+            "--validator-key",
+            "k",
+            "--validator-listen",
+            "l:1",
+            "--validator-addr",
+            "a:1",
+            "--evm-rpc",
+            "e",
+        ];
+        let cases: [(&[&str], &str); 24] = [
+            (&[], "missing <autobahn.json>"),
+            (&[], "--genesis is required"),
+            (&["--peer"], "--peer takes a value"),
+            (&["--bogus"], "unknown flag --bogus"),
+            (
+                &["--first-road", "0"],
+                "--first-road takes a number above 0",
+            ),
+            (
+                &["--view-timeout-ms", "0"],
+                "--view-timeout-ms takes a number above 0",
+            ),
+            (&["--tick-ms", "0"], "--tick-ms takes a number above 0"),
+            (
+                &["--first-road", "one"],
+                "--first-road takes a number above 0",
+            ),
+            (
+                &["--history", "0"],
+                "--history takes a number above 0 or all",
+            ),
+            (
+                &["--unsafe-skip-upgrades", "5,x"],
+                "--unsafe-skip-upgrades takes heights separated by commas",
+            ),
+            (
+                &["--snapshot-every", "0"],
+                "--snapshot-every takes a number above 0",
+            ),
+            (
+                &["--served-mib", "0"],
+                "--served-mib takes a number above 0",
+            ),
+            (
+                &["--mempool-txs", "0"],
+                "--mempool-txs takes a number above 0",
+            ),
+            (&["--store", "lmdb"], "--store takes redb or changelog"),
+            (&["--rpc", "nowhere"], "--rpc takes host:port"),
+            (&["--app-hash", "00"], "--app-hash takes 32 bytes in hex"),
+            (
+                &["--min-free-gib", "-1"],
+                "--min-free-gib takes a whole number of GiB",
+            ),
+            (&["--min-free-gib", "1"], "--min-free-gib needs --data"),
+            (&["--snapshots", "s"], "--snapshots needs --data"),
+            (
+                &["--snapshots", "s", "--data", "d", "--store", "changelog"],
+                "--snapshots needs --store redb",
+            ),
+            (&["--import", "i"], "--import and --app-hash go together"),
+            (&["--restore", "r"], "--import and --restore need --data"),
+            (
+                &[
+                    "--import",
+                    "i",
+                    "--app-hash",
+                    &hash,
+                    "--restore",
+                    "r",
+                    "--data",
+                    "d",
+                ],
+                "--import and --restore exclude each other",
+            ),
+            (
+                &member,
+                "--validator-key, --validator-listen, --validator-addr and --evm-rpc \
+                 go together, with --data",
+            ),
+        ];
+        for (i, (extra, why)) in cases.into_iter().enumerate() {
+            let mut args = match i {
+                0 => vec![],
+                1 => vec!["autobahn.json"],
+                _ => vec!["autobahn.json", "--genesis", "genesis.json"],
+            };
+            args.extend_from_slice(extra);
+            match parse(&args) {
+                Ok(_) => panic!("{args:?} parsed"),
+                Err(e) => assert_eq!(e.lines().next(), Some(why), "{args:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn takes_flags_that_go_together() {
+        let base = ["autobahn.json", "--genesis", "genesis.json"];
+        let Ok(plain) = parse(&base) else {
+            panic!("the bare command line")
+        };
+        assert_eq!(plain.view_timeout, Duration::from_millis(1500));
+        assert!(plain.validator.is_none() && plain.min_free_gib.is_none());
+        let off = [&base[..], &["--data", "d", "--min-free-gib", "0"]].concat();
+        let Ok(off) = parse(&off) else {
+            panic!("--min-free-gib 0")
+        };
+        assert_eq!(off.min_free_gib, Some(0));
+        let member = [
+            &base[..],
+            &[
+                "--data",
+                "d",
+                "--validator-key",
+                "k",
+                "--validator-listen",
+                "l:1",
+            ],
+            &[
+                "--validator-addr",
+                "a:1",
+                "--evm-rpc",
+                "e",
+                "--view-timeout-ms",
+                "900",
+            ],
+        ]
+        .concat();
+        let Ok(member) = parse(&member) else {
+            panic!("a member's flags")
+        };
+        assert!(member.validator.is_some_and(|v| v.listen == "l:1"));
+        assert_eq!(member.view_timeout, Duration::from_millis(900));
+    }
 
     #[test]
     fn sizes_the_sealer_apart_from_execution() {
@@ -2117,10 +2439,13 @@ mod tests {
         let row = format!("seth_validator_admitted_total {}\n", admitted + 1);
         assert!(rows.contains(&row), "{rows}");
         let (epoch, road, view) = node.view();
+        let (app_road, room) = node.app_progress();
         for row in [
             format!("seth_validator_epoch {epoch}\n"),
             format!("seth_validator_view_road {road}\n"),
             format!("seth_validator_view {view}\n"),
+            format!("seth_validator_app_road {app_road}\n"),
+            format!("seth_validator_room {}\n", u8::from(room)),
         ] {
             assert!(rows.contains(&row), "{row} in {rows}");
         }
@@ -2718,7 +3043,10 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    // Run alone in CI: a child forked mid-spawn holds other tests' file
+    // locks until it execs, so their reopen fails.
     #[test]
+    #[ignore = "forks; CI runs it alone"]
     fn keeps_recorded_roads_through_a_crash() {
         const DIR: &str = "SETH_FOLLOW_CRASH_DIR";
         const SAVE: &str = "SETH_FOLLOW_CRASH_SAVE";
@@ -2752,7 +3080,11 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             let mut child = std::process::Command::new(env::current_exe().unwrap());
             child
-                .args(["--exact", "tests::keeps_recorded_roads_through_a_crash"])
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "tests::keeps_recorded_roads_through_a_crash",
+                ])
                 .env(DIR, &dir)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
@@ -2831,5 +3163,17 @@ mod tests {
             "node:ed25519:public:"
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod ended_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_ended_task_says_why() {
+        assert_eq!(ended("x", tokio::spawn(async {})).await, "x stopped");
+        let panicked = tokio::spawn(async { panic!("p") });
+        assert_eq!(ended("x", panicked).await, "x panicked");
     }
 }

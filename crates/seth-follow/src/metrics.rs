@@ -2,10 +2,11 @@
 //! `/metrics`, beside `/healthz` and `/readyz` probes.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use seth_validator::node::Node;
+use seth_validator::node::{Heard, Node};
+use seth_validator::stats::LockTimes;
 
 use crate::recorder::Recorder;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -48,7 +49,15 @@ pub struct Metrics {
     pub record_merge_nanos: AtomicU64,
     /// Time pushing roads waited for room in the recorder's queue.
     pub record_wait_nanos: AtomicU64,
+    pub history_index_tables: AtomicU64,
+    pub history_merge_keys: AtomicU64,
+    pub history_merge_late_roads: AtomicU64,
+    pub history_merges_late: AtomicU64,
     pub commit_nanos: AtomicU64,
+    /// Time decoding roads' transactions, and waiting for an AppQC before
+    /// executing further.
+    pub decode_nanos: AtomicU64,
+    pub app_qc_wait_nanos: AtomicU64,
     /// Time executing, sealing and applying roads, each stage on its own.
     pub plan_nanos: AtomicU64,
     pub seal_nanos: AtomicU64,
@@ -61,6 +70,11 @@ pub struct Metrics {
     /// Submitted transactions refused, and the time spent checking them.
     pub refused: AtomicU64,
     pub refuse_nanos: AtomicU64,
+    /// Bytes on disk by store, and free and in all on the `--data` volume,
+    /// as last sampled.
+    pub disk: Mutex<Vec<(&'static str, u64)>>,
+    pub disk_free: AtomicU64,
+    pub disk_size: AtomicU64,
     /// The committee member, when the follower runs as one.
     pub validator: OnceLock<Arc<Node>>,
     /// The history recorder, when the follower keeps one.
@@ -87,7 +101,13 @@ impl Metrics {
             record_sync_nanos: AtomicU64::new(0),
             record_merge_nanos: AtomicU64::new(0),
             record_wait_nanos: AtomicU64::new(0),
+            history_index_tables: AtomicU64::new(0),
+            history_merge_keys: AtomicU64::new(0),
+            history_merge_late_roads: AtomicU64::new(0),
+            history_merges_late: AtomicU64::new(0),
             commit_nanos: AtomicU64::new(0),
+            decode_nanos: AtomicU64::new(0),
+            app_qc_wait_nanos: AtomicU64::new(0),
             plan_nanos: AtomicU64::new(0),
             seal_nanos: AtomicU64::new(0),
             apply_nanos: AtomicU64::new(0),
@@ -96,6 +116,9 @@ impl Metrics {
             refused: AtomicU64::new(0),
             refuse_nanos: AtomicU64::new(0),
             seal_threads: AtomicU64::new(0),
+            disk: Mutex::new(Vec::new()),
+            disk_free: AtomicU64::new(0),
+            disk_size: AtomicU64::new(0),
             validator: OnceLock::new(),
             recorder: OnceLock::new(),
         }
@@ -128,7 +151,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 21] = [
+        let rows: [(&str, &str, &str, f64); 27] = [
             (
                 "next_road",
                 "gauge",
@@ -208,10 +231,46 @@ impl Metrics {
                 seconds(&self.record_wait_nanos),
             ),
             (
+                "history_index_tables",
+                "gauge",
+                "Index tables a lookup of a transaction reads.",
+                self.history_index_tables.load(Relaxed) as f64,
+            ),
+            (
+                "history_merge_keys",
+                "gauge",
+                "Index keys the merges of index tables in progress have left to copy.",
+                self.history_merge_keys.load(Relaxed) as f64,
+            ),
+            (
+                "history_merge_late_roads",
+                "gauge",
+                "Roads the latest merge in progress is past the next of its tier being due.",
+                self.history_merge_late_roads.load(Relaxed) as f64,
+            ),
+            (
+                "history_merges_late_total",
+                "counter",
+                "Merges of index tables that finished after the next of their tier was due.",
+                self.history_merges_late.load(Relaxed) as f64,
+            ),
+            (
                 "commit_seconds_total",
                 "counter",
                 "Time spent applying executed roads to the state and hashing it.",
                 seconds(&self.commit_nanos),
+            ),
+            (
+                "decode_seconds_total",
+                "counter",
+                "Time decoding roads' transactions and recovering their senders.",
+                seconds(&self.decode_nanos),
+            ),
+            (
+                "app_qc_wait_seconds_total",
+                "counter",
+                "Time execution waited for an AppQC to check roads against.",
+                seconds(&self.app_qc_wait_nanos),
             ),
             (
                 "plan_seconds_total",
@@ -269,11 +328,40 @@ impl Metrics {
             env!("CARGO_PKG_VERSION"),
         );
         out += &self.thread_rows();
+        out += &self.disk_rows();
         if let Some(recorder) = self.recorder.get().and_then(Weak::upgrade) {
             out += &recorder_rows(&recorder);
         }
         if let Some(node) = self.validator.get() {
             out += &validator_rows(node);
+        }
+        out
+    }
+
+    /// The stores' bytes on disk and the `--data` volume's space, once sampled.
+    fn disk_rows(&self) -> String {
+        let disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        if disk.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from(
+            "# HELP seth_follow_disk_bytes Bytes a store holds on disk.\n\
+             # TYPE seth_follow_disk_bytes gauge\n",
+        );
+        for (store, bytes) in disk.iter() {
+            out += &format!("seth_follow_disk_bytes{{store=\"{store}\"}} {bytes}\n");
+        }
+        let size = self.disk_size.load(Relaxed);
+        if size > 0 {
+            out += &format!(
+                "# HELP seth_follow_disk_free_bytes Bytes free to the follower on the --data volume.\n\
+                 # TYPE seth_follow_disk_free_bytes gauge\n\
+                 seth_follow_disk_free_bytes {}\n\
+                 # HELP seth_follow_disk_size_bytes Bytes in all on the --data volume.\n\
+                 # TYPE seth_follow_disk_size_bytes gauge\n\
+                 seth_follow_disk_size_bytes {size}\n",
+                self.disk_free.load(Relaxed),
+            );
         }
         out
     }
@@ -296,21 +384,48 @@ impl Metrics {
         ] {
             out += &format!("seth_follow_threads{{pool=\"{pool}\"}} {threads}\n");
         }
-        if let Some(threads) = process_threads() {
+        for (name, help, value) in process() {
             out += &format!(
-                "# HELP seth_follow_process_threads Threads in the process.\n\
-                 # TYPE seth_follow_process_threads gauge\nseth_follow_process_threads {threads}\n"
+                "# HELP seth_follow_process_{name} {help}\n\
+                 # TYPE seth_follow_process_{name} gauge\nseth_follow_process_{name} {value}\n"
             );
         }
         out
     }
 }
 
-/// The threads in this process, where `/proc` says.
-fn process_threads() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = status.lines().find_map(|l| l.strip_prefix("Threads:"))?;
-    line.trim().parse().ok()
+/// The process's threads, resident memory and open files, as far as `/proc`
+/// says, read at scrape time.
+fn process() -> Vec<(&'static str, &'static str, u64)> {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        let line = status.lines().find_map(|l| l.strip_prefix(name))?;
+        line.split_whitespace().next()?.parse::<u64>().ok()
+    };
+    let limits = std::fs::read_to_string("/proc/self/limits").unwrap_or_default();
+    let max_fds = limits
+        .lines()
+        .find_map(|l| l.strip_prefix("Max open files"))
+        .and_then(|l| l.split_whitespace().next()?.parse().ok());
+    // Reading the directory holds one more open, which isn't counted.
+    let fds = std::fs::read_dir("/proc/self/fd").map(|d| d.count().saturating_sub(1) as u64);
+    [
+        ("threads", "Threads in the process.", field("Threads:")),
+        (
+            "resident_bytes",
+            "Memory the process holds resident.",
+            field("VmRSS:").map(|kib| kib << 10),
+        ),
+        ("open_fds", "Files the process holds open.", fds.ok()),
+        (
+            "max_fds",
+            "The most files the process may hold open.",
+            max_fds,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, help, value)| Some((name, help, value?)))
+    .collect()
 }
 
 fn recorder_rows(recorder: &Recorder) -> String {
@@ -333,7 +448,8 @@ pub(crate) fn validator_rows(node: &Node) -> String {
     let (waiting, admitted) = node.mempool_counts();
     let (unserved, unserved_bytes) = node.unserved();
     let (epoch, view_road, view) = node.view();
-    let rows: [(&str, &str, &str, f64); 20] = [
+    let (app_road, room) = node.app_progress();
+    let rows: [(&str, &str, &str, f64); 24] = [
         ("road", "gauge", "The last road finalised.", n(&s.road)),
         ("epoch", "gauge", "The epoch consensus is in.", epoch as f64),
         (
@@ -362,6 +478,24 @@ pub(crate) fn validator_rows(node: &Node) -> String {
         ),
         ("roads_total", "counter", "Roads finalised.", n(&s.roads)),
         (
+            "app_road",
+            "gauge",
+            "The first road without an AppQC.",
+            app_road as f64,
+        ),
+        (
+            "room",
+            "gauge",
+            "1 while there is room to finalise another road, 0 while finalising waits for AppQCs.",
+            f64::from(u8::from(room)),
+        ),
+        (
+            "app_votes_total",
+            "counter",
+            "App votes signed for roads this member executed.",
+            n(&s.app_votes),
+        ),
+        (
             "proposals_total",
             "counter",
             "Proposals made as a view's leader.",
@@ -384,6 +518,12 @@ pub(crate) fn validator_rows(node: &Node) -> String {
             "counter",
             "Timeout votes sent.",
             n(&s.timeout_votes),
+        ),
+        (
+            "views_timed_out_total",
+            "counter",
+            "Views that ran out their timeout; each finalised road ended one view too.",
+            n(&s.views_timed_out),
         ),
         (
             "lane_blocks_total",
@@ -446,15 +586,90 @@ pub(crate) fn validator_rows(node: &Node) -> String {
             "# HELP seth_validator_{name} {help}\n# TYPE seth_validator_{name} {kind}\nseth_validator_{name} {value}\n"
         );
     }
+    out += &lock_rows("state_lock", "the consensus state lock", &s.state_lock);
+    out + &peer_rows(node.heard())
+}
+
+/// Histograms of a lock's sampled wait and hold times.
+fn lock_rows(lock: &str, what: &str, times: &LockTimes) -> String {
+    let mut out = String::new();
+    for (stage, buckets, nanos) in [
+        ("wait", &times.wait, &times.wait_nanos),
+        ("hold", &times.hold, &times.hold_nanos),
+    ] {
+        let name = format!("seth_validator_{lock}_{stage}_seconds");
+        out += &format!(
+            "# HELP {name} Time to {stage} {what}, for one acquisition in 64.\n# TYPE {name} histogram\n"
+        );
+        let mut count = 0;
+        for (bucket, n) in buckets.iter().enumerate() {
+            count += n.load(Relaxed);
+            let le = LockTimes::bound(bucket);
+            let le = if le.is_finite() {
+                le.to_string()
+            } else {
+                "+Inf".into()
+            };
+            out += &format!("{name}_bucket{{le=\"{le}\"}} {count}\n");
+        }
+        let sum = nanos.load(Relaxed) as f64 / 1e9;
+        out += &format!("{name}_sum {sum}\n{name}_count {count}\n");
+    }
     out
+}
+
+/// What the member has heard from each peer, as `seth_validator_peer_*`
+/// series labelled by the peer's key.
+fn peer_rows(heard: Vec<([u8; 32], Heard)>) -> String {
+    const KINDS: [&str; 5] = [
+        "proposal",
+        "prepare_vote",
+        "commit_vote",
+        "timeout_vote",
+        "timeout_qc",
+    ];
+    let mut messages = String::from(
+        "# HELP seth_validator_peer_messages_total Consensus messages received from a peer, by kind.\n\
+         # TYPE seth_validator_peer_messages_total counter\n",
+    );
+    let mut connected = String::from(
+        "# HELP seth_validator_peer_connected Whether a connection is open with a peer, dialled by either side.\n\
+         # TYPE seth_validator_peer_connected gauge\n",
+    );
+    let mut quiet = String::from(
+        "# HELP seth_validator_peer_quiet_seconds Time since a peer's last consensus message.\n\
+         # TYPE seth_validator_peer_quiet_seconds gauge\n",
+    );
+    for (key, h) in heard {
+        let peer: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        for (kind, n) in KINDS.iter().zip(h.messages) {
+            messages += &format!(
+                "seth_validator_peer_messages_total{{peer=\"{peer}\",kind=\"{kind}\"}} {n}\n"
+            );
+        }
+        connected += &format!(
+            "seth_validator_peer_connected{{peer=\"{peer}\"}} {}\n",
+            u8::from(h.connections > 0)
+        );
+        if let Some(last) = h.last {
+            quiet += &format!(
+                "seth_validator_peer_quiet_seconds{{peer=\"{peer}\"}} {}\n",
+                last.elapsed().as_secs_f64()
+            );
+        }
+    }
+    messages + &connected + &quiet
 }
 
 /// Answers HTTP requests on `listener`: `/metrics` with the metrics,
 /// `/healthz` while the process runs and `/readyz` while it is in sync,
-/// with AppQCs checking roads within `keep` of the next.
-pub async fn serve(listener: TcpListener, keep: u64) {
+/// with AppQCs checking roads within `keep` of the next. If `profiling`,
+/// `/debug/pprof/profile?seconds=N` also answers a CPU profile to a caller
+/// on a loopback address that connected to one. A local proxy that forwards
+/// to the pod address does not pass, but one that forwards to 127.0.0.1 does.
+pub async fn serve(listener: TcpListener, keep: u64, profiling: bool) {
     loop {
-        let Ok((mut conn, _)) = listener.accept().await else {
+        let Ok((mut conn, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
@@ -465,8 +680,18 @@ pub async fn serve(listener: TcpListener, keep: u64) {
                 Ok(n) if n > 0 => n,
                 _ => return,
             };
-            let ready = || unix_now().is_some_and(|now| METRICS.ready(now, keep));
-            let (status, body) = respond(&request[..n], ready);
+            let local = profiling
+                && peer.ip().to_canonical().is_loopback()
+                && conn
+                    .local_addr()
+                    .is_ok_and(|addr| addr.ip().to_canonical().is_loopback());
+            let (status, body) = match local.then(|| profile_seconds(&request[..n])).flatten() {
+                Some(seconds) => profile(seconds).await,
+                None => {
+                    let ready = || unix_now().is_some_and(|now| METRICS.ready(now, keep));
+                    respond(&request[..n], ready)
+                }
+            };
             let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4\r\n\
                  Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -476,6 +701,41 @@ pub async fn serve(listener: TcpListener, keep: u64) {
             let _ = conn.shutdown().await;
         });
     }
+}
+
+/// The seconds a `GET /debug/pprof/profile` request asks to profile for,
+/// 30 unless its `seconds` says otherwise.
+fn profile_seconds(request: &[u8]) -> Option<u64> {
+    let line = request.split(|&b| b == b'\n').next()?;
+    let target = line.strip_prefix(b"GET /debug/pprof/profile")?;
+    let target = target.split(|&b| b == b' ').next()?;
+    let query = match target {
+        [] => return Some(30),
+        [b'?', query @ ..] => query,
+        _ => return None,
+    };
+    let seconds = query
+        .split(|&b| b == b'&')
+        .find_map(|p| p.strip_prefix(b"seconds="));
+    std::str::from_utf8(seconds.unwrap_or(b"30"))
+        .ok()?
+        .parse()
+        .ok()
+}
+
+#[cfg(target_os = "linux")]
+async fn profile(seconds: u64) -> (&'static str, String) {
+    use crate::profile::{cpu, Refused};
+    match cpu(seconds).await {
+        Ok(stacks) => ("200 OK", stacks),
+        Err(Refused::Busy) => ("409 Conflict", "a profile is being taken\n".into()),
+        Err(Refused::Failed(e)) => ("500 Internal Server Error", format!("{e}\n")),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn profile(_: u64) -> (&'static str, String) {
+    ("404 Not Found", String::new())
 }
 
 /// The current time in Unix seconds, unless the clock is before 1970.
@@ -519,6 +779,47 @@ fn respond(request: &[u8], ready: impl FnOnce() -> bool) -> (&'static str, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_seconds_to_profile_for() {
+        let seconds = |r: &str| profile_seconds(r.as_bytes());
+        assert_eq!(seconds("GET /debug/pprof/profile HTTP/1.1\r\n"), Some(30));
+        assert_eq!(
+            seconds("GET /debug/pprof/profile?seconds=5 HTTP/1.1\r\n"),
+            Some(5)
+        );
+        assert_eq!(
+            seconds("GET /debug/pprof/profile?x=1&seconds=7 HTTP/1.1\r\n"),
+            Some(7)
+        );
+        assert_eq!(
+            seconds("GET /debug/pprof/profile?seconds=-1 HTTP/1.1\r\n"),
+            None
+        );
+        assert_eq!(seconds("GET /debug/pprof/profiles HTTP/1.1\r\n"), None);
+        assert_eq!(seconds("POST /debug/pprof/profile HTTP/1.1\r\n"), None);
+        assert_eq!(seconds("GET /metrics HTTP/1.1\r\n"), None);
+    }
+
+    #[test]
+    fn exports_lock_times_as_cumulative_histograms() {
+        let times = LockTimes::default();
+        times.waited(Duration::from_micros(3));
+        times.held(Duration::from_micros(1));
+        times.held(Duration::from_micros(3));
+        let rows = lock_rows("state_lock", "the state lock", &times);
+        for row in [
+            "seth_validator_state_lock_wait_seconds_bucket{le=\"0.000002\"} 0\n",
+            "seth_validator_state_lock_wait_seconds_bucket{le=\"0.000004\"} 1\n",
+            "seth_validator_state_lock_hold_seconds_bucket{le=\"0.000001\"} 1\n",
+            "seth_validator_state_lock_hold_seconds_bucket{le=\"0.000004\"} 2\n",
+            "seth_validator_state_lock_hold_seconds_bucket{le=\"+Inf\"} 2\n",
+            "seth_validator_state_lock_hold_seconds_sum 0.000004\n",
+            "seth_validator_state_lock_hold_seconds_count 2\n",
+        ] {
+            assert!(rows.contains(row), "{row} in {rows}");
+        }
+    }
 
     #[test]
     fn routes_requests_by_path() {
@@ -602,7 +903,13 @@ mod tests {
         ] {
             assert!(rows.contains(&row), "{row} in {rows}");
         }
-        let process = rows.contains("seth_follow_process_threads ");
-        assert_eq!(process, process_threads().is_some(), "{rows}");
+        for (name, _, _) in process() {
+            assert!(
+                rows.contains(&format!("seth_follow_process_{name} ")),
+                "{rows}"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(process().len(), 4);
     }
 }

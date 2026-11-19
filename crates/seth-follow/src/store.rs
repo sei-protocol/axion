@@ -1152,6 +1152,16 @@ mod tests {
         assert_eq!((road.number, index), (5, 1));
         drop(history);
         RedbHistory::open(&dir, keep(false)).unwrap();
+        let history = RedbHistory::open(
+            &dir,
+            Retention {
+                roads: 0,
+                prune: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(history.first().unwrap(), None);
+        assert!(history.tx(&roads[3].receipts[0].tx_hash).unwrap().is_none());
         fs::remove_dir_all(&dir).unwrap();
     }
 

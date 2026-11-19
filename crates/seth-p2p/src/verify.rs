@@ -1213,7 +1213,6 @@ pub(crate) mod tests {
         Committee::new(members.collect()).unwrap()
     }
 
-    /// Leaders sei-tendermint picks for a committee of unequal weights.
     #[test]
     fn checks_a_lane_range_before_its_lane_qc_signatures() {
         use crate::autobahn::{LaneId, SignedProposal};
@@ -1299,6 +1298,7 @@ pub(crate) mod tests {
         );
     }
 
+    /// Leaders sei-tendermint picks for a committee of unequal weights.
     #[test]
     fn leader_matches_sei_tendermint() {
         let v: serde_json::Value =

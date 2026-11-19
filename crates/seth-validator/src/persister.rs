@@ -20,13 +20,17 @@ use crate::persisted::{Inner, Persisted};
 /// each kind.
 const MAX_QUEUED: usize = 1024;
 
-/// Where a test hook runs: before the CommitQC sync, the record write, or the
-/// sends.
+/// Where a test hook runs: before the CommitQC sync, the record write or the
+/// sends, or, on the node, before a lane block or CommitQC is appended or a
+/// proposal is taken.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Point {
     Sync,
     Store,
     Send,
+    LaneAppend,
+    CommitAppend,
+    Proposal,
 }
 
 #[cfg(test)]
@@ -152,6 +156,11 @@ impl Persister {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+
+    /// Runs the test hook at `point`, on the caller's thread.
+    pub(crate) fn at(&self, point: Point) -> Result<()> {
+        at(&self.shared, point)
     }
 
     #[cfg(test)]

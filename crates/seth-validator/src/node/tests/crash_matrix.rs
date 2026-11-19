@@ -7,9 +7,9 @@ use std::path::Path;
 
 use super::*;
 
-/// The persister points a member is killed at, and how many times each is
-/// passed first, so the kills land on different records.
-const POINTS: [&str; 3] = ["sync", "store", "send"];
+/// The points a member is killed at, and how many times each is passed
+/// first, so the kills land on different records.
+const POINTS: [&str; 6] = ["sync", "store", "send", "lane", "commit", "proposal"];
 const HITS: u32 = 3;
 
 /// A vote's phase and view, and the signed part that must not change.
@@ -128,7 +128,10 @@ fn matrix_child() {
     let at = match std::env::var("SETH_MATRIX_AT").unwrap().as_str() {
         "sync" => Point::Sync,
         "store" => Point::Store,
-        _ => Point::Send,
+        "send" => Point::Send,
+        "lane" => Point::LaneAppend,
+        "commit" => Point::CommitAppend,
+        _ => Point::Proposal,
     };
     let hit = std::env::var("SETH_MATRIX_HIT").unwrap().parse().unwrap();
     let genesis = std::env::var("SETH_MATRIX_GENESIS")

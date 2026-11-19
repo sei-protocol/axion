@@ -35,7 +35,7 @@ use crate::consensus::{Consensus, Out, Step, MAX_LANE_RANGE};
 use crate::lanes::{Lanes, Pushed, BLOCKS_PER_LANE};
 use crate::mempool::{Limits, Mempool, Refused, Tx};
 use crate::persisted::{Inner, Persisted};
-use crate::persister::Persister;
+use crate::persister::{Persister, Point};
 use crate::served::Served;
 use crate::stats::Stats;
 
@@ -993,6 +993,7 @@ impl Node {
         if cleared {
             st.commits.clear()?;
         }
+        self.persister.at(Point::CommitAppend)?;
         st.commits.append(index, &qc.encode_to_vec())?;
         // A cleared log keeps nothing on disk until this CommitQC is synced.
         let synced = if cleared || index >= st.synced.saturating_add(MAX_UNSYNCED_ROADS) {
@@ -1302,6 +1303,7 @@ impl Node {
                     st.produced.push_back((n, Instant::now()));
                     let mut blocks = self.lock_blocks();
                     drop(guard);
+                    self.persister.at(Point::LaneAppend)?;
                     let written = Self::write(&mut blocks, &block)?;
                     Stats::bump(&self.stats.lane_blocks);
                     Some(written)
@@ -1696,6 +1698,7 @@ impl Node {
                         let before = st.syncing.insert(lane, synced);
                         let mut blocks = self.lock_blocks();
                         drop(st);
+                        self.persister.at(Point::LaneAppend)?;
                         Some((Self::write(&mut blocks, &block)?, before, done))
                     }
                     Pushed::Dropped => return Ok(()),
@@ -1794,6 +1797,9 @@ impl Validator for Node {
     }
 
     async fn push(&self, from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
+        if let Some(Msg::Proposal(_)) = msg.t {
+            self.persister.at(Point::Proposal)?;
+        }
         let mut st = self.lock();
         let heard = st.heard.entry(from).or_default();
         heard.messages[kind(&msg)] += 1;
@@ -1887,7 +1893,6 @@ pub async fn serve(mux: &Mux, from: [u8; 32], node: Arc<Node>) -> Result<()> {
 mod tests {
     mod crash_matrix;
     use super::*;
-    use crate::persister::Point;
     use seth_p2p::autobahn::FullTimeoutVote;
     use seth_p2p::giga::{client_config, server_config};
     use seth_p2p::secret::SecretConnection;

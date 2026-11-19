@@ -350,7 +350,9 @@ impl Chain {
         METRICS.held_deleted.store(deleted as u64, Relaxed);
         // A rejected transaction used no gas; it is not in the block.
         let receipts = executed.output.receipts.iter().filter(|r| r.gas_used != 0);
-        METRICS.txs.fetch_add(receipts.clone().count() as u64, Relaxed);
+        METRICS
+            .txs
+            .fetch_add(receipts.clone().count() as u64, Relaxed);
         let (txs, receipts) = receipts
             .enumerate()
             .map(|(i, r)| {

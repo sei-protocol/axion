@@ -113,7 +113,7 @@ pub struct Block {
 /// Admits transactions and reads the head state's nonces and balances
 /// without the chain, so none of them waits while the chain is extended.
 pub trait Admission: Send + Sync {
-    /// Why every transaction is refused, if it is.
+    /// Why a transaction sent now is refused before it is decoded, if it is.
     fn refusal(&self) -> Option<&'static str>;
     /// As [`Chain::owner`].
     fn owner(&self, sender: &[u8; 20]) -> Option<String>;

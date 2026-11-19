@@ -320,9 +320,20 @@ fn counted(
     admitted
 }
 
+/// Why a transaction is refused while this member's mempool is full.
+pub const FULL: &str = "the lane's mempool cannot take it";
+
 impl seth_rpc::Admission for Gate {
     fn refusal(&self) -> Option<&'static str> {
-        self.validator.is_none().then_some(REFUSAL)
+        let Some(node) = &self.validator else {
+            return Some(REFUSAL);
+        };
+        // Refusing before decoding saves recovering the sender, which costs
+        // more than the rest of admission, of every transaction offered again.
+        node.mempool_at_capacity().then(|| {
+            METRICS.refused(Instant::now());
+            FULL
+        })
     }
 
     fn owner(&self, sender: &[u8; 20]) -> Option<String> {
@@ -405,7 +416,7 @@ impl Gate {
             }
         };
         Err(match refused {
-            Refused::Full => "the lane's mempool cannot take it".into(),
+            Refused::Full => FULL.into(),
             Refused::TooLarge => "no lane block can hold it".into(),
             Refused::Nonce { want } => format!("bad nonce: got {}, want {want}", tx.nonce()),
             Refused::Stale => unreachable!("stale views are read again"),

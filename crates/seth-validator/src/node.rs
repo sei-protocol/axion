@@ -939,6 +939,11 @@ impl Node {
         (owner != self.key).then_some(owner)
     }
 
+    /// Whether this member's mempool holds as many transactions as it can.
+    pub fn mempool_at_capacity(&self) -> bool {
+        self.lock_mempool().at_capacity()
+    }
+
     /// Queues a transaction for this member's lane. `executed` is its
     /// sender's nonce in the state that executed the roads below `next`.
     pub fn submit(&self, tx: Tx, executed: u64, next: u64) -> std::result::Result<(), Refused> {

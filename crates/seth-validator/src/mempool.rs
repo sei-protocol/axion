@@ -112,6 +112,11 @@ impl Mempool {
         self.queue.is_empty()
     }
 
+    /// Whether the pool holds as many transactions as it can.
+    pub fn at_capacity(&self) -> bool {
+        self.queue.len() >= self.capacity
+    }
+
     /// The transactions the pool has taken since it opened.
     pub fn admitted(&self) -> u64 {
         self.ids
@@ -145,7 +150,7 @@ impl Mempool {
         {
             return Err(Refused::TooLarge);
         }
-        if self.queue.len() >= self.capacity {
+        if self.at_capacity() {
             return Err(Refused::Full);
         }
         let id = self.ids;
@@ -318,7 +323,7 @@ mod tests {
             assert!(pool.insert(tx(1, gas), 0).is_ok());
         }
         assert_eq!(pool.insert(tx(1, 1), 0), Err(Refused::Full));
-        assert!(pool.is_full());
+        assert!(pool.is_full() && pool.at_capacity());
         assert_eq!(pool.admitted(), 5);
 
         let first = pool.seal(SystemTime::UNIX_EPOCH);

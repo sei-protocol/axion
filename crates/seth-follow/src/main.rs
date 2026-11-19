@@ -2309,6 +2309,51 @@ mod tests {
         check(&chain);
     }
 
+    #[tokio::test]
+    async fn refuses_before_decoding_while_the_lane_mempool_is_full() {
+        use seth_rpc::Admission;
+        use seth_validator::mempool::{Limits, Tx};
+        use seth_validator::node::{Config, Node};
+
+        let mut chain = chain();
+        let dir = env::temp_dir().join(format!("seth-follow-full-{}", std::process::id()));
+        let node = Node::open(Config {
+            seed: [1; 32],
+            dir: dir.clone(),
+            epochs: Arc::new(chain.epochs.clone()),
+            start: chain.next,
+            genesis: seth_p2p::autobahn::Timestamp {
+                seconds: Some(0),
+                nanos: Some(0),
+            },
+            view_timeout: Duration::from_secs(2),
+            limits: Limits {
+                txs: 100,
+                gas_wanted: u64::MAX,
+                gas_estimated: u64::MAX,
+            },
+            mempool: 1,
+            tick: Duration::from_millis(20),
+            min_road_block_interval: Duration::ZERO,
+            lane_vote_epoch: false,
+            served_bytes: 1,
+        })
+        .unwrap();
+        chain.validator = Some(node.clone());
+        let gate = chain.gate();
+        assert_eq!(gate.refusal(), None);
+        let tx = Tx {
+            raw: vec![1],
+            sender: [2; 20],
+            nonce: 0,
+            gas_wanted: 21_000,
+            gas_estimated: 21_000,
+        };
+        node.submit(tx, 0, chain.next).unwrap();
+        assert_eq!(gate.refusal(), Some(crate::admission::FULL));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn admits_transactions_while_a_road_holds_the_chain() {
         use alloy_primitives::U256;

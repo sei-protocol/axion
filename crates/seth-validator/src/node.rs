@@ -37,7 +37,7 @@ use crate::mempool::{Limits, Mempool, Refused, Tx};
 use crate::persisted::{Inner, Persisted};
 use crate::persister::{Persister, Point};
 use crate::served::Served;
-use crate::stats::Stats;
+use crate::stats::{LockTimes, Stats};
 
 const SEGMENT_SIZE: u64 = 64 << 20;
 /// CommitQCs kept to serve peers catching up.
@@ -222,6 +222,36 @@ impl Drop for Connected<'_> {
     fn drop(&mut self) {
         if let Some(h) = self.0.lock().heard.get_mut(&self.1) {
             h.connections -= 1;
+        }
+    }
+}
+
+/// The consensus state, locked, timing how long it is held when its
+/// acquisition was sampled.
+struct Locked<'a> {
+    state: MutexGuard<'a, State>,
+    since: Option<Instant>,
+    times: &'a LockTimes,
+}
+
+impl std::ops::Deref for Locked<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        if let Some(since) = self.since {
+            self.times.held(since.elapsed());
         }
     }
 }
@@ -814,8 +844,20 @@ impl Node {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> Locked<'_> {
+        let times = &self.stats.state_lock;
+        let asked = times.sample().then(Instant::now);
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let since = asked.map(|asked| {
+            let now = Instant::now();
+            times.waited(now - asked);
+            now
+        });
+        Locked {
+            state,
+            since,
+            times,
+        }
     }
 
     fn lock_served(&self) -> MutexGuard<'_, Served> {

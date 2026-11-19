@@ -61,6 +61,8 @@ const KEEP_REFUSED: usize = 256;
 const PACE_BURST: u32 = 5;
 /// Peers' lane votes for the next epoch kept until this member enters it.
 const KEEP_EARLY_VOTES: usize = 4096;
+/// How often at most a timed out view is logged.
+const TIMEOUT_LOG_EVERY: Duration = Duration::from_secs(30);
 /// The most roads committed ahead of the CommitQC log's sync before one is
 /// synced in place.
 const MAX_UNSYNCED_ROADS: u64 = 64;
@@ -1295,6 +1297,10 @@ impl Node {
     }
 
     async fn timer(self: Arc<Self>) -> Result<()> {
+        // Views can time out every few seconds while consensus is stuck, so
+        // one line stands for those since the last.
+        let mut logged: Option<Instant> = None;
+        let mut unlogged = 0u64;
         loop {
             let mut changed = self.changed.subscribe();
             let (view, held) = {
@@ -1313,7 +1319,31 @@ impl Node {
                     _ = &mut deadline => {
                         let mut st = self.lock();
                         if st.consensus.view() == view {
+                            // Taken first: this member's vote may end the view.
+                            let v = st.consensus.summary();
                             let step = st.consensus.on_view_timeout(view).map_err(other)?;
+                            // Its timer runs again while the view lasts, but
+                            // only the first run votes.
+                            if step.persist.is_some() {
+                                Stats::bump(&self.stats.views_timed_out);
+                                unlogged += 1;
+                            }
+                            if unlogged > 0 && logged.is_none_or(|t| t.elapsed() >= TIMEOUT_LOG_EVERY) {
+                                tracing::warn!(
+                                    road = v.view.index,
+                                    view = v.view.number,
+                                    leader = hex(&v.leader),
+                                    proposal = v.proposal,
+                                    prepares = v.prepares,
+                                    commits = v.commits,
+                                    timeouts = v.timeouts,
+                                    quorum = v.quorum,
+                                    timed_out = unlogged,
+                                    "view timed out"
+                                );
+                                logged = Some(Instant::now());
+                                unlogged = 0;
+                            }
                             self.handle(&mut st, step)?;
                         }
                         break;

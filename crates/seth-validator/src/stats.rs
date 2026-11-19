@@ -15,6 +15,8 @@ pub struct Stats {
     pub prepare_votes: AtomicU64,
     pub commit_votes: AtomicU64,
     pub timeout_votes: AtomicU64,
+    /// Views that ran out their timeout here.
+    pub views_timed_out: AtomicU64,
     /// Lane blocks asked of peers, and the time their answers took.
     pub fetches: AtomicU64,
     pub fetch_nanos: AtomicU64,

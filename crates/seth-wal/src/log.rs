@@ -139,6 +139,11 @@ impl Log {
         written
     }
 
+    /// Whether the next append starts a new segment, syncing the full one.
+    pub fn rolls_next(&self) -> bool {
+        self.file.is_some() && self.written >= self.segment_size
+    }
+
     fn usable(&self) -> Result<()> {
         usable(&self.failed, &self.dir)
     }

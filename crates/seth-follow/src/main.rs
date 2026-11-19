@@ -52,6 +52,7 @@ use tracing_subscriber::prelude::*;
 mod admission;
 mod changelog;
 mod cpus;
+mod disk;
 mod epochs;
 mod genesis;
 mod history;
@@ -74,7 +75,7 @@ use storage::{Backend, Retention, Store};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer host:port] [--first-road N] \
-                     [--data DIR] [--metrics host:port] \
+                     [--data DIR [--min-free-gib N]] [--metrics host:port] \
                      [--store redb|changelog] [--history ROADS|all] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] \
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
@@ -678,7 +679,10 @@ async fn decode_roads<E: Epochs + Send + 'static>(
             Ok((block, proving)) => {
                 let (network, senders) = (network.clone(), senders.clone());
                 let decoded = tokio::task::spawn_blocking(move || {
-                    decode_with(&network, block, &|hash| senders.take(hash))
+                    let started = Instant::now();
+                    let decoded = decode_with(&network, block, &|hash| senders.take(hash));
+                    Metrics::add_nanos(&METRICS.decode_nanos, started.elapsed());
+                    decoded
                 });
                 decoded.await.map(|d| (d, proving)).map_err(invalid)
             }
@@ -1007,6 +1011,7 @@ async fn run() -> std::result::Result<(), String> {
     let mut restore: Option<PathBuf> = None;
     let mut snapshots: Option<PathBuf> = None;
     let mut snapshot_every = SNAPSHOT_EVERY;
+    let mut min_free_gib = None;
     let (mut skip_upgrades, mut test_upgrades) = (Vec::new(), false);
     let mut release_names = None;
     let (mut v_key, mut v_listen, mut v_addr, mut evm_rpc, mut genesis) =
@@ -1051,6 +1056,12 @@ async fn run() -> std::result::Result<(), String> {
             "--restore" => restore = Some(PathBuf::from(value()?)),
             "--snapshots" => snapshots = Some(PathBuf::from(value()?)),
             "--snapshot-every" => snapshot_every = positive(&value()?).map_err(bad)?,
+            "--min-free-gib" => {
+                let gib = value()?
+                    .parse()
+                    .map_err(|_| bad("takes a whole number of GiB"))?;
+                min_free_gib = Some(gib)
+            }
             "--app-hash" => {
                 let hash = hex::decode(value()?).ok().and_then(|h| h.try_into().ok());
                 app_hash = Some(hash.ok_or_else(|| bad("takes 32 bytes in hex"))?);
@@ -1062,8 +1073,7 @@ async fn run() -> std::result::Result<(), String> {
             "--evm-rpc" => evm_rpc = Some(value()?),
             "--genesis" => genesis = Some(PathBuf::from(value()?)),
             "--view-timeout-ms" => {
-                let ms = value()?.parse().map_err(|_| bad("takes milliseconds"))?;
-                view_timeout = Duration::from_millis(ms)
+                view_timeout = Duration::from_millis(positive(&value()?).map_err(bad)?)
             }
             "--tick-ms" => tick = Duration::from_millis(positive(&value()?).map_err(bad)?),
             "--mempool-txs" => mempool = positive(&value()?).map_err(bad)?,
@@ -1111,6 +1121,8 @@ async fn run() -> std::result::Result<(), String> {
         Some("--import and --restore exclude each other")
     } else if snapshots.is_some() && data.is_none() {
         Some("--snapshots needs --data")
+    } else if min_free_gib.is_some() && data.is_none() {
+        Some("--min-free-gib needs --data")
     } else if snapshots.is_some() && matches!(backend, Backend::Changelog) {
         Some("--snapshots needs --store redb")
     } else {
@@ -1194,6 +1206,13 @@ async fn run() -> std::result::Result<(), String> {
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
+        disk::watch(
+            dir.clone(),
+            snapshots.clone(),
+            min_free_gib
+                .unwrap_or(disk::MIN_FREE_GIB)
+                .saturating_mul(1 << 30),
+        );
         let dump = dump.as_deref().zip(app_hash);
         let (store, fresh) = match &restore {
             Some(path) => {
@@ -1253,25 +1272,28 @@ async fn run() -> std::result::Result<(), String> {
     }
     METRICS.next_road.store(chain.next, Relaxed);
     METRICS.checked_road.store(chain.checked, Relaxed);
+    // Tasks that run until the process stops; any of them ending stops it.
+    let mut actors = JoinSet::new();
     if let Some(addr) = metrics {
         let listener = TcpListener::bind(&addr).await;
         let listener = listener.map_err(|e| format!("metrics on {addr}: {e}"))?;
-        tokio::spawn(metrics::serve(listener, KEEP / 2));
+        let serving = tokio::spawn(metrics::serve(listener, KEEP / 2));
+        actors.spawn(ended("the metrics server", serving));
     }
     let rpc = match forward {
         Some(url) => Rpc::forwarding(chain, &url)?,
         None => Rpc::new(chain),
     };
-    let _server = match rpc_addr {
-        Some(addr) => {
-            let (addr, server) = seth_rpc::serve(rpc.clone(), addr)
-                .await
-                .map_err(|e| format!("rpc on {addr}: {e}"))?;
-            info!(%addr, "serving rpc over http and ws");
-            Some(server)
-        }
-        None => None,
-    };
+    if let Some(addr) = rpc_addr {
+        let (addr, server) = seth_rpc::serve(rpc.clone(), addr)
+            .await
+            .map_err(|e| format!("rpc on {addr}: {e}"))?;
+        info!(%addr, "serving rpc over http and ws");
+        actors.spawn(async move {
+            server.stopped().await;
+            "the rpc server stopped".to_string()
+        });
+    }
     let mut terminate = signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM: {e}"))?;
     let following = async {
         for peer in peers.iter().cycle() {
@@ -1305,6 +1327,7 @@ async fn run() -> std::result::Result<(), String> {
             return halted;
         }
         why = member_stopped => Err(why),
+        Some(why) = actors.join_next() => Err(why.unwrap_or_else(|e| e.to_string())),
         _ = terminate.recv() => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
     };
@@ -1316,6 +1339,16 @@ async fn run() -> std::result::Result<(), String> {
         .map_err(|h| format!("{h:?}"))
         .and(recorded.map_err(|e| format!("recording roads: {e}")));
     stop_outcome(stopped, done)
+}
+
+/// Why `task`, named `name`, ended, when it should run until the process
+/// stops.
+async fn ended(name: &str, task: JoinHandle<()>) -> String {
+    match task.await {
+        Ok(()) => format!("{name} stopped"),
+        Err(e) if e.is_panic() => format!("{name} panicked"),
+        Err(e) => format!("{name}: {e}"),
+    }
 }
 
 /// Why the follower stopped, given why it began to and how its stop went,
@@ -1463,9 +1496,10 @@ async fn await_app_qc(
     rx: &mut mpsc::Receiver<Result<(u64, Hash, AppQc)>>,
 ) -> std::result::Result<(), Halt> {
     let checked = rpc.chain().checked;
-    let qc = tokio::time::timeout(STALL, rx.recv())
-        .await
-        .map_err(|_| invalid(format!("no AppQC since road {checked}")))?;
+    let started = Instant::now();
+    let qc = tokio::time::timeout(STALL, rx.recv()).await;
+    Metrics::add_nanos(&METRICS.app_qc_wait_nanos, started.elapsed());
+    let qc = qc.map_err(|_| invalid(format!("no AppQC since road {checked}")))?;
     let (road, hash, qc) = qc.ok_or_else(|| invalid("AppQC stream ended"))??;
     let mut chain = rpc.chain_mut();
     chain.receive_qc(road, hash, &qc)?;
@@ -2117,10 +2151,13 @@ mod tests {
         let row = format!("seth_validator_admitted_total {}\n", admitted + 1);
         assert!(rows.contains(&row), "{rows}");
         let (epoch, road, view) = node.view();
+        let (app_road, room) = node.app_progress();
         for row in [
             format!("seth_validator_epoch {epoch}\n"),
             format!("seth_validator_view_road {road}\n"),
             format!("seth_validator_view {view}\n"),
+            format!("seth_validator_app_road {app_road}\n"),
+            format!("seth_validator_room {}\n", u8::from(room)),
         ] {
             assert!(rows.contains(&row), "{row} in {rows}");
         }
@@ -2838,5 +2875,17 @@ mod tests {
             "node:ed25519:public:"
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod ended_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_ended_task_says_why() {
+        assert_eq!(ended("x", tokio::spawn(async {})).await, "x stopped");
+        let panicked = tokio::spawn(async { panic!("p") });
+        assert_eq!(ended("x", panicked).await, "x panicked");
     }
 }

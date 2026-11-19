@@ -1,7 +1,6 @@
 //! Prometheus metrics in the text format, served on `--metrics ADDR` at
 //! `/metrics`, beside `/healthz` and `/readyz` probes.
 
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -394,7 +393,9 @@ impl Metrics {
         out += "# HELP seth_follow_thread_cpu_seconds_total CPU time the process's threads \
                  have run, by pool.\n\
                  # TYPE seth_follow_thread_cpu_seconds_total counter\n";
-        let seconds = self.thread_cpu.sample(Path::new("/proc/self/task"));
+        let seconds = self
+            .thread_cpu
+            .sample(std::path::Path::new("/proc/self/task"));
         for (pool, seconds) in POOLS.iter().zip(seconds) {
             out += &format!("seth_follow_thread_cpu_seconds_total{{pool=\"{pool}\"}} {seconds}\n");
         }

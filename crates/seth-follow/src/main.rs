@@ -679,7 +679,10 @@ async fn decode_roads<E: Epochs + Send + 'static>(
             Ok((block, proving)) => {
                 let (network, senders) = (network.clone(), senders.clone());
                 let decoded = tokio::task::spawn_blocking(move || {
-                    decode_with(&network, block, &|hash| senders.take(hash))
+                    let started = Instant::now();
+                    let decoded = decode_with(&network, block, &|hash| senders.take(hash));
+                    Metrics::add_nanos(&METRICS.decode_nanos, started.elapsed());
+                    decoded
                 });
                 decoded.await.map(|d| (d, proving)).map_err(invalid)
             }
@@ -1494,9 +1497,10 @@ async fn await_app_qc(
     rx: &mut mpsc::Receiver<Result<(u64, Hash, AppQc)>>,
 ) -> std::result::Result<(), Halt> {
     let checked = rpc.chain().checked;
-    let qc = tokio::time::timeout(STALL, rx.recv())
-        .await
-        .map_err(|_| invalid(format!("no AppQC since road {checked}")))?;
+    let started = Instant::now();
+    let qc = tokio::time::timeout(STALL, rx.recv()).await;
+    Metrics::add_nanos(&METRICS.app_qc_wait_nanos, started.elapsed());
+    let qc = qc.map_err(|_| invalid(format!("no AppQC since road {checked}")))?;
     let (road, hash, qc) = qc.ok_or_else(|| invalid("AppQC stream ended"))??;
     let mut chain = rpc.chain_mut();
     chain.receive_qc(road, hash, &qc)?;

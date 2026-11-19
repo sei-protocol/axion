@@ -663,10 +663,13 @@ fn peer_rows(heard: Vec<([u8; 32], Heard)>) -> String {
 
 /// Answers HTTP requests on `listener`: `/metrics` with the metrics,
 /// `/healthz` while the process runs and `/readyz` while it is in sync,
-/// with AppQCs checking roads within `keep` of the next.
-pub async fn serve(listener: TcpListener, keep: u64) {
+/// with AppQCs checking roads within `keep` of the next. If `profiling`,
+/// `/debug/pprof/profile?seconds=N` also answers a CPU profile to a caller
+/// on a loopback address that connected to one. A local proxy that forwards
+/// to the pod address does not pass, but one that forwards to 127.0.0.1 does.
+pub async fn serve(listener: TcpListener, keep: u64, profiling: bool) {
     loop {
-        let Ok((mut conn, _)) = listener.accept().await else {
+        let Ok((mut conn, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
@@ -677,8 +680,18 @@ pub async fn serve(listener: TcpListener, keep: u64) {
                 Ok(n) if n > 0 => n,
                 _ => return,
             };
-            let ready = || unix_now().is_some_and(|now| METRICS.ready(now, keep));
-            let (status, body) = respond(&request[..n], ready);
+            let local = profiling
+                && peer.ip().to_canonical().is_loopback()
+                && conn
+                    .local_addr()
+                    .is_ok_and(|addr| addr.ip().to_canonical().is_loopback());
+            let (status, body) = match local.then(|| profile_seconds(&request[..n])).flatten() {
+                Some(seconds) => profile(seconds).await,
+                None => {
+                    let ready = || unix_now().is_some_and(|now| METRICS.ready(now, keep));
+                    respond(&request[..n], ready)
+                }
+            };
             let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4\r\n\
                  Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -688,6 +701,41 @@ pub async fn serve(listener: TcpListener, keep: u64) {
             let _ = conn.shutdown().await;
         });
     }
+}
+
+/// The seconds a `GET /debug/pprof/profile` request asks to profile for,
+/// 30 unless its `seconds` says otherwise.
+fn profile_seconds(request: &[u8]) -> Option<u64> {
+    let line = request.split(|&b| b == b'\n').next()?;
+    let target = line.strip_prefix(b"GET /debug/pprof/profile")?;
+    let target = target.split(|&b| b == b' ').next()?;
+    let query = match target {
+        [] => return Some(30),
+        [b'?', query @ ..] => query,
+        _ => return None,
+    };
+    let seconds = query
+        .split(|&b| b == b'&')
+        .find_map(|p| p.strip_prefix(b"seconds="));
+    std::str::from_utf8(seconds.unwrap_or(b"30"))
+        .ok()?
+        .parse()
+        .ok()
+}
+
+#[cfg(target_os = "linux")]
+async fn profile(seconds: u64) -> (&'static str, String) {
+    use crate::profile::{cpu, Refused};
+    match cpu(seconds).await {
+        Ok(stacks) => ("200 OK", stacks),
+        Err(Refused::Busy) => ("409 Conflict", "a profile is being taken\n".into()),
+        Err(Refused::Failed(e)) => ("500 Internal Server Error", format!("{e}\n")),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn profile(_: u64) -> (&'static str, String) {
+    ("404 Not Found", String::new())
 }
 
 /// The current time in Unix seconds, unless the clock is before 1970.
@@ -731,6 +779,27 @@ fn respond(request: &[u8], ready: impl FnOnce() -> bool) -> (&'static str, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_seconds_to_profile_for() {
+        let seconds = |r: &str| profile_seconds(r.as_bytes());
+        assert_eq!(seconds("GET /debug/pprof/profile HTTP/1.1\r\n"), Some(30));
+        assert_eq!(
+            seconds("GET /debug/pprof/profile?seconds=5 HTTP/1.1\r\n"),
+            Some(5)
+        );
+        assert_eq!(
+            seconds("GET /debug/pprof/profile?x=1&seconds=7 HTTP/1.1\r\n"),
+            Some(7)
+        );
+        assert_eq!(
+            seconds("GET /debug/pprof/profile?seconds=-1 HTTP/1.1\r\n"),
+            None
+        );
+        assert_eq!(seconds("GET /debug/pprof/profiles HTTP/1.1\r\n"), None);
+        assert_eq!(seconds("POST /debug/pprof/profile HTTP/1.1\r\n"), None);
+        assert_eq!(seconds("GET /metrics HTTP/1.1\r\n"), None);
+    }
 
     #[test]
     fn exports_lock_times_as_cumulative_histograms() {

@@ -679,11 +679,14 @@ async fn decode_roads<E: Epochs + Send + 'static>(
             Ok((block, proving)) => {
                 let (network, senders) = (network.clone(), senders.clone());
                 let decoded = tokio::task::spawn_blocking(move || {
+                    let started = Instant::now();
                     let decode = || decode_with(&network, block, &|hash| senders.take(hash));
-                    match DECODER.get() {
+                    let decoded = match DECODER.get() {
                         Some(pool) => pool.install(decode),
                         None => decode(),
-                    }
+                    };
+                    Metrics::add_nanos(&METRICS.decode_nanos, started.elapsed());
+                    decoded
                 });
                 decoded.await.map(|d| (d, proving)).map_err(invalid)
             }
@@ -746,6 +749,7 @@ fn decoder() -> std::result::Result<ThreadPool, String> {
             .get(),
         Err(_) => (cpus::budget() / 2).max(1),
     };
+    METRICS.decode_threads.store(threads as u64, Relaxed);
     ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|i| format!("decode-{i}"))
@@ -1735,6 +1739,17 @@ mod tests {
         assert_eq!(
             sealer.current_num_threads(),
             cpus::budget().min(SEAL_THREADS)
+        );
+    }
+
+    #[test]
+    fn decodes_on_half_the_cpus_at_bulk_priority() {
+        let decoder = decoder().unwrap();
+        assert_eq!(decoder.current_num_threads(), (cpus::budget() / 2).max(1));
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            decoder.install(|| rustix::process::getpriority_process(None).unwrap()),
+            priority::BULK_NICE
         );
     }
 

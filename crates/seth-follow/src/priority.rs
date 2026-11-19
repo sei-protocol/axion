@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 
 /// The nice level bulk threads run at, the lowest Linux has: with fewer, a
 /// busy executor still delays consensus by milliseconds.
-const BULK_NICE: i32 = 19;
+pub const BULK_NICE: i32 = 19;
 
 /// Lowers the calling thread to bulk priority. A thread it cannot lower runs
 /// on as it was.

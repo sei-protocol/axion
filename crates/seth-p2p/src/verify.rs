@@ -1313,7 +1313,8 @@ pub(crate) mod tests {
         padded.lane_qcs.insert(0, forged);
         check_proposal(&padded, &ep.committee, view).unwrap();
         verify_full_proposal(&padded, &vs).unwrap();
-        // Neither verifies a LaneQC of a proposal it rejects without one.
+        // Both reject a malformed LaneQC, or a range without its LaneQC,
+        // before verifying any LaneQC.
         let mut malformed = p.clone();
         malformed.lane_qcs.push(LaneQc::default());
         let mut missing = p.clone();

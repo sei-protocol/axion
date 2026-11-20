@@ -369,7 +369,7 @@ impl Metrics {
         out
     }
 
-    /// The stores' bytes on disk and the `--data` volume's space, once sampled.
+    /// The admitted senders a road's decode took, and those dropped first.
     fn sender_rows(&self) -> String {
         format!(
             "# HELP seth_follow_admitted_senders_total Senders of admitted transactions, \
@@ -382,6 +382,7 @@ impl Metrics {
         )
     }
 
+    /// The stores' bytes on disk and the `--data` volume's space, once sampled.
     fn disk_rows(&self) -> String {
         let disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
         if disk.is_empty() {

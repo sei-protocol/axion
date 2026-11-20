@@ -91,6 +91,11 @@ const LATE_WARN_EVERY: Duration = Duration::from_secs(60);
 const TX_MERGES: TableDefinition<u64, (u64, u64)> = TableDefinition::new("tx_merges");
 /// The road below which every recorded road's transactions are indexed.
 const TX_INDEXED: TableDefinition<(), u64> = TableDefinition::new("tx_indexed");
+/// The layout of the history's tables, under the key `layout`.
+const HISTORY_META: TableDefinition<&str, u64> = TableDefinition::new("history_meta");
+/// The history layout this follower writes and reads. A follower refuses a
+/// history of a layout it does not know rather than misread it.
+const LAYOUT: u64 = 1;
 /// Index keys written per transaction when indexing roads on opening.
 const INDEX_BATCH: usize = 1 << 20;
 /// Roads before the kept ones each recorded road drops at most, so a history
@@ -168,7 +173,10 @@ fn create_history(path: &Path, keep: Retention) -> Result<redb::Database> {
             Err(e) => return Err(e.into()),
         }
     }
-    create_db(path, Some(HISTORY_CACHE))
+    let db = create_db(path, Some(HISTORY_CACHE))?;
+    // Before anything writes to it, so a refusal changes nothing.
+    check_layout(&db)?;
+    Ok(db)
 }
 
 /// Opens or creates the database at `path`, with a page cache of `cache`
@@ -965,6 +973,30 @@ fn index_txs(db: &redb::Database, span: u64, batch: usize) -> Result<()> {
     }
 }
 
+/// Records the history's layout if it has none, and refuses one this
+/// follower does not know.
+fn check_layout(db: &redb::Database) -> Result<()> {
+    let txn = db.begin_write()?;
+    {
+        let mut meta = txn.open_table(HISTORY_META)?;
+        let layout = meta.get("layout")?.map(|v| v.value());
+        match layout {
+            None => {
+                meta.insert("layout", LAYOUT)?;
+            }
+            Some(LAYOUT) => {}
+            Some(other) => {
+                return Err(format!(
+                    "the history has layout {other}, which this follower does not know; \
+                     run a follower that does, or move history.redb away"
+                )
+                .into())
+            }
+        }
+    }
+    Ok(txn.commit()?)
+}
+
 /// Refuses the roads `keep` doesn't keep unless it prunes them, which
 /// recording then does a few at a time.
 fn retain(db: &redb::Database, keep: Retention) -> Result<()> {
@@ -1657,6 +1689,28 @@ mod tests {
             peak_mib()
         );
         drop(history);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_history_layout_it_does_not_know() {
+        let dir = env::temp_dir().join(format!("seth-layout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let history = RedbHistory::open(&dir, Retention::ALL).unwrap();
+        let txn = history.db.begin_read().unwrap();
+        let meta = txn.open_table(HISTORY_META).unwrap();
+        assert_eq!(meta.get("layout").unwrap().unwrap().value(), LAYOUT);
+        drop((meta, txn));
+        let txn = history.db.begin_write().unwrap();
+        txn.open_table(HISTORY_META)
+            .unwrap()
+            .insert("layout", LAYOUT + 1)
+            .unwrap();
+        txn.commit().unwrap();
+        drop(history);
+        let err = RedbHistory::open(&dir, Retention::ALL).err().unwrap();
+        assert!(err.to_string().contains("layout 2"), "{err}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

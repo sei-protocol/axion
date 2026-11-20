@@ -134,7 +134,6 @@ impl RedbHistory {
     }
 
     fn new(db: redb::Database, keep: Retention) -> Result<Self> {
-        check_layout(&db)?;
         index_old_roads(&db)?;
         retain(&db, keep)?;
         let largest = keep.roads.div_ceil(INDEX_TABLES);
@@ -174,7 +173,10 @@ fn create_history(path: &Path, keep: Retention) -> Result<redb::Database> {
             Err(e) => return Err(e.into()),
         }
     }
-    create_db(path, Some(HISTORY_CACHE))
+    let db = create_db(path, Some(HISTORY_CACHE))?;
+    // Before anything writes to it, so a refusal changes nothing.
+    check_layout(&db)?;
+    Ok(db)
 }
 
 /// Opens or creates the database at `path`, with a page cache of `cache`

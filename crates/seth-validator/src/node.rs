@@ -23,7 +23,7 @@ use seth_p2p::mux::Mux;
 use seth_p2p::serve::{self, Votes};
 use seth_p2p::verify::{
     block_header_hash, lane_range, verify_app_qc, verify_block, verify_commit_qc,
-    verify_full_commit_qc, verify_lane_vote, verify_lane_vote_v2, Committee, Epoch,
+    verify_full_commit_qc, verify_lane_vote, verify_lane_vote_v2, Committee, Epoch, View,
 };
 use seth_p2p::{ed25519, serve::Validator};
 use seth_wal::{Log, Syncer};
@@ -31,7 +31,7 @@ use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::app::{self, AppVotes};
 use crate::blocks::{hex, Blocks, Stored};
-use crate::consensus::{Consensus, Out, Step, MAX_LANE_RANGE};
+use crate::consensus::{Consensus, Out, Step, ViewSummary, MAX_LANE_RANGE};
 use crate::lanes::{Lanes, Pushed, BLOCKS_PER_LANE};
 use crate::mempool::{Limits, Mempool, Refused, Tx};
 use crate::persisted::{Inner, Persisted};
@@ -359,6 +359,9 @@ pub struct Node {
     /// so that tasks fetching its missing blocks take the lock only once it
     /// moves.
     unserved_front: watch::Sender<Option<(u64, bool)>>,
+    /// Consensus's current view, so that a peer's proposal for it has its
+    /// signatures checked before the lock is taken.
+    view: watch::Sender<Option<View>>,
     out: broadcast::Sender<ConsensusMsg>,
     /// Writes the consensus record and CommitQCs and sends consensus
     /// messages, apart from `state` so that no disk sync holds it.
@@ -755,6 +758,7 @@ impl Node {
             kept_qcs: watch::channel(kept_qcs).0,
             own_lane: watch::channel((None, None)).0,
             unserved_front: watch::channel(None).0,
+            view: watch::channel(None).0,
             out,
             persister,
             lane_votes: broadcast::channel(4096).0,
@@ -1300,6 +1304,9 @@ impl Node {
         let front = st.unserved.front().map(|u| (u.index, u.complete()));
         self.unserved_front
             .send_if_modified(|was| std::mem::replace(was, front) != front);
+        let view = Some(st.consensus.view());
+        self.view
+            .send_if_modified(|was| std::mem::replace(was, view) != view);
     }
 
     /// Votes for a written block once it is synced to disk.
@@ -1394,9 +1401,36 @@ impl Node {
         }
     }
 
+    /// Whether a timed out view had nothing to decide. A member cut off from
+    /// its peers sees no work either, so idle also needs a quorum heard lately.
+    fn idle(&self, st: &State, v: &ViewSummary) -> bool {
+        let lately = 2 * self.view_timeout;
+        let recent = |key| {
+            st.heard
+                .get(key)
+                .and_then(|h| h.last)
+                .is_some_and(|t| t.elapsed() < lately)
+        };
+        let heard: u64 = st
+            .epoch
+            .committee
+            .members()
+            .iter()
+            .filter(|m| m.key == self.key || recent(&m.key))
+            .map(|m| m.weight)
+            .sum();
+        !v.proposal
+            && v.prepares == 0
+            && v.commits == 0
+            && heard >= v.quorum
+            && st.produced.is_empty()
+            && self.lock_mempool().is_empty()
+            && !st.consensus.has_work(&st.tally.usable())
+    }
+
     async fn timer(self: Arc<Self>) -> Result<()> {
         // Views can time out every few seconds while consensus is stuck, so
-        // one line stands for those since the last.
+        // one line stands for those since the last. Idle views are not logged.
         let mut logged: Option<Instant> = None;
         let mut unlogged = 0u64;
         loop {
@@ -1424,7 +1458,11 @@ impl Node {
                             // only the first run votes.
                             if step.persist.is_some() {
                                 Stats::bump(&self.stats.views_timed_out);
-                                unlogged += 1;
+                                if self.idle(&st, &v) {
+                                    Stats::bump(&self.stats.views_idle);
+                                } else {
+                                    unlogged += 1;
+                                }
                             }
                             if unlogged > 0 && logged.is_none_or(|t| t.elapsed() >= TIMEOUT_LOG_EVERY) {
                                 tracing::warn!(
@@ -1855,6 +1893,10 @@ impl Validator for Node {
     async fn push(&self, from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
         if let Some(Msg::Proposal(_)) = msg.t {
             self.persister.at(Point::Proposal)?;
+        }
+        let view = *self.view.borrow();
+        if let (Some(m), Some(view)) = (&msg.t, view) {
+            seth_p2p::verify::check_signatures(m, &self.committee(), view);
         }
         let mut st = self.lock();
         let heard = st.heard.entry(from).or_default();
@@ -2340,6 +2382,34 @@ mod tests {
         assert_eq!(stats.lane_blocks.load(Relaxed), 1);
         assert_eq!(stats.lane_blocks_final.load(Relaxed), 1);
         assert!(stats.roads.load(Relaxed) > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_committee_with_nothing_to_do_times_out_idle() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let up = start(&net, 0..4).await;
+        reach(&up[0].0, 0).await;
+        let stats = up[0].0.stats();
+        // Views may time out with work left before road 0 finalises, so only
+        // those after it count. Both counters move under the state lock.
+        let counts = || {
+            let _st = up[0].0.lock();
+            (
+                stats.views_timed_out.load(Relaxed),
+                stats.views_idle.load(Relaxed),
+            )
+        };
+        let (timed_out, idle) = counts();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while stats.views_idle.load(Relaxed) < idle + 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("views time out idle");
+        let (now_timed_out, now_idle) = counts();
+        assert_eq!(now_timed_out - timed_out, now_idle - idle);
     }
 
     /// With no AppQC, members stop at the roads sei-tendermint's data state

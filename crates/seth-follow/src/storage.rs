@@ -210,6 +210,11 @@ impl Retention {
         roads: u64::MAX,
         prune: false,
     };
+
+    /// Whether no road is kept, as with `--history none`.
+    pub fn keeps_none(self) -> bool {
+        self.roads == 0 && self.prune
+    }
 }
 
 impl Backend {

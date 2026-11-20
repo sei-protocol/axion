@@ -66,6 +66,7 @@ mod recorder;
 mod snapshot;
 mod storage;
 mod store;
+mod threads;
 mod validator;
 use admission::{Accounts, Gate, Published, Senders};
 use genesis::Genesis as GenesisFile;
@@ -79,7 +80,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer host:port] [--first-road N] \
                      [--data DIR [--min-free-gib N]] [--metrics host:port [--cpu-profile]] \
-                     [--store redb|changelog] [--history ROADS|all] [--rpc host:port] [--forward URL] [--sequential] \
+                     [--store redb|changelog] [--role validator|rpc|archive] [--history ROADS|all|none] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] \
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
@@ -189,7 +190,8 @@ struct Chain {
     /// The checked road of the last finished save.
     saved_checked: u64,
     saving: Option<Saving>,
-    /// Roads of history the store keeps for the RPC, `u64::MAX` for `all`.
+    /// Roads of history the store keeps for the RPC, `u64::MAX` for `all` and 0
+    /// for `none`.
     history: u64,
     /// The committee member app-voting for each executed road.
     validator: Option<Arc<seth_validator::node::Node>>,
@@ -1019,10 +1021,62 @@ fn main() -> ExitCode {
     }
 }
 
-/// The roads `--history` keeps: a positive count, or every road for `all`.
+/// The responsibility `--role` gives a node, which sets and checks its flags.
+#[derive(Clone, Copy)]
+enum Role {
+    Validator,
+    Rpc,
+    Archive,
+}
+
+/// The roads of history a validator keeps without `--history`.
+const VALIDATOR_HISTORY: u64 = 1_024;
+
+impl Role {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "validator" => Some(Self::Validator),
+            "rpc" => Some(Self::Rpc),
+            "archive" => Some(Self::Archive),
+            _ => None,
+        }
+    }
+
+    /// The roads of history the role keeps given `--history`, or why the
+    /// other flags do not fit it.
+    fn history(
+        self,
+        history: Option<u64>,
+        member: bool,
+        forward: bool,
+    ) -> std::result::Result<Option<u64>, String> {
+        match self {
+            Self::Validator if !member => Err("--role validator needs the validator flags".into()),
+            Self::Validator if forward => Err("--role validator takes no --forward".into()),
+            Self::Validator => match history.unwrap_or(VALIDATOR_HISTORY) {
+                roads if roads <= store::UNMERGED_ROADS => Ok(Some(roads)),
+                _ => Err(format!(
+                    "--role validator keeps at most {} roads of --history",
+                    store::UNMERGED_ROADS
+                )),
+            },
+            _ if member => Err("--role rpc and archive take no validator flags".into()),
+            Self::Rpc if history == Some(0) => Err("--role rpc keeps history".into()),
+            Self::Rpc => Ok(history),
+            Self::Archive => match history {
+                None | Some(u64::MAX) => Ok(Some(u64::MAX)),
+                Some(_) => Err("--role archive keeps --history all".into()),
+            },
+        }
+    }
+}
+
+/// The roads `--history` keeps: a positive count, every road for `all`, or 0
+/// for `none`, which starts no recorder.
 fn history_roads(value: &str) -> Option<u64> {
     match value {
         "all" => Some(u64::MAX),
+        "none" => Some(0),
         roads => roads.parse().ok().filter(|&n| n > 0),
     }
 }
@@ -1041,7 +1095,12 @@ struct Flags {
     backend: Backend,
     dump: Option<PathBuf>,
     app_hash: Option<[u8; 32]>,
-    history: Option<u64>,
+    /// The history to keep. Only an explicit `--history` drops older roads
+    /// found on opening; any default, including a role's, refuses them.
+    retention: Retention,
+    /// Whether `--role` makes the node serve only the RPC, with no
+    /// consensus for its recorder to keep below.
+    serving: bool,
     restore: Option<PathBuf>,
     snapshots: Option<PathBuf>,
     snapshot_every: u64,
@@ -1078,7 +1137,7 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
         (None, 1, None, None, false);
     let (mut rpc_addr, mut forward): (Option<SocketAddr>, Option<String>) = (None, None);
     let mut backend = Backend::Redb;
-    let (mut dump, mut app_hash, mut history) = (None, None, None);
+    let (mut dump, mut app_hash, mut history, mut role) = (None, None, None, None);
     let mut restore: Option<PathBuf> = None;
     let mut snapshots: Option<PathBuf> = None;
     let mut snapshot_every = SNAPSHOT_EVERY;
@@ -1111,7 +1170,13 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
             }
             "--history" => {
                 history = Some(
-                    history_roads(&value()?).ok_or_else(|| bad("takes a number above 0 or all"))?,
+                    history_roads(&value()?)
+                        .ok_or_else(|| bad("takes a number above 0, all or none"))?,
+                )
+            }
+            "--role" => {
+                role = Some(
+                    Role::parse(&value()?).ok_or_else(|| bad("takes validator, rpc or archive"))?,
                 )
             }
             "--rpc" => rpc_addr = Some(value()?.parse().map_err(|_| bad("takes host:port"))?),
@@ -1173,6 +1238,15 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
             ))
         }
     };
+    let explicit_history = history.is_some();
+    if let Some(role) = role {
+        if data.is_none() {
+            return Err(usage("--role needs --data"));
+        }
+        history = role
+            .history(history, validator.is_some(), forward.is_some())
+            .map_err(usage)?;
+    }
     let conflict = if dump.is_some() != app_hash.is_some() {
         Some("--import and --app-hash go together")
     } else if (dump.is_some() || restore.is_some()) && data.is_none() {
@@ -1183,6 +1257,8 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
         Some("--snapshots needs --data")
     } else if min_free_gib.is_some() && data.is_none() {
         Some("--min-free-gib needs --data")
+    } else if history.is_some() && data.is_none() {
+        Some("--history needs --data")
     } else if cpu_profile && metrics.is_none() {
         Some("--cpu-profile needs --metrics")
     } else if snapshots.is_some() && matches!(backend, Backend::Changelog) {
@@ -1206,7 +1282,11 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
         backend,
         dump,
         app_hash,
-        history,
+        serving: matches!(role, Some(Role::Rpc | Role::Archive)),
+        retention: Retention {
+            roads: history.unwrap_or(HISTORY),
+            prune: explicit_history,
+        },
         restore,
         snapshots,
         snapshot_every,
@@ -1240,7 +1320,8 @@ async fn run() -> std::result::Result<(), String> {
         backend,
         dump,
         app_hash,
-        history,
+        retention,
+        serving,
         restore,
         snapshots,
         snapshot_every,
@@ -1257,6 +1338,10 @@ async fn run() -> std::result::Result<(), String> {
         served_mib,
         node_key,
     } = flags(env::args().skip(1))?;
+    #[cfg(target_os = "linux")]
+    if cpu_profile {
+        profile::check_temp_dir(&std::env::temp_dir())?;
+    }
     let GenesisFile {
         gas,
         initial_height,
@@ -1334,19 +1419,13 @@ async fn run() -> std::result::Result<(), String> {
         saved: first_road - 1,
         saved_checked: first_road - 1,
         saving: None,
-        history: history.unwrap_or(HISTORY),
+        history: retention.roads,
         validator: None,
         routes: Arc::new(routes),
         published: Published::new(),
         senders: Arc::default(),
         snapshots: None,
         sealer: sealer()?,
-    };
-    // Without --history, an older history beyond the default is refused
-    // rather than dropped.
-    let keep = Retention {
-        roads: chain.history,
-        prune: history.is_some(),
     };
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
@@ -1370,9 +1449,17 @@ async fn run() -> std::result::Result<(), String> {
                     })
                 };
                 let epochs = Ahead(&chain.epochs);
-                snapshot::open(backend, dir, keep, source, &epochs, gas.max_gas, &followed)
+                snapshot::open(
+                    backend,
+                    dir,
+                    retention,
+                    source,
+                    &epochs,
+                    gas.max_gas,
+                    &followed,
+                )
             }
-            None => import::open(backend, dir, keep, dump, gas.max_gas, &followed),
+            None => import::open(backend, dir, retention, dump, gas.max_gas, &followed),
         }
         .map_err(|e| at(&e))?;
         store
@@ -1392,9 +1479,11 @@ async fn run() -> std::result::Result<(), String> {
             chain.snapshots = Some(producer.map_err(|e| format!("{}: {e}", dir.display()))?);
         }
         let store: Arc<dyn Store> = Arc::from(store);
-        let recorder = Arc::new(Recorder::spawn(store.clone()));
-        let _ = METRICS.recorder.set(Arc::downgrade(&recorder));
-        chain.recorder = Some(recorder);
+        if chain.history > 0 {
+            let recorder = Arc::new(Recorder::spawn(store.clone(), !serving));
+            let _ = METRICS.recorder.set(Arc::downgrade(&recorder));
+            chain.recorder = Some(recorder);
+        }
         chain.store = Some(store);
     }
     if chain.next == first_road && chain.state.is_empty() {
@@ -1866,7 +1955,7 @@ mod tests {
             "--evm-rpc",
             "e",
         ];
-        let cases: [(&[&str], &str); 24] = [
+        let cases: [(&[&str], &str); 33] = [
             (&[], "missing <autobahn.json>"),
             (&[], "--genesis is required"),
             (&["--peer"], "--peer takes a value"),
@@ -1886,7 +1975,45 @@ mod tests {
             ),
             (
                 &["--history", "0"],
-                "--history takes a number above 0 or all",
+                "--history takes a number above 0, all or none",
+            ),
+            (&["--history", "none"], "--history needs --data"),
+            (
+                &["--role", "seed"],
+                "--role takes validator, rpc or archive",
+            ),
+            (&["--role", "rpc"], "--role needs --data"),
+            (
+                &["--role", "validator", "--data", "d"],
+                "--role validator needs the validator flags",
+            ),
+            (
+                &[
+                    &member[..],
+                    &["--data", "d", "--role", "validator", "--history", "all"],
+                ]
+                .concat(),
+                "--role validator keeps at most 8184 roads of --history",
+            ),
+            (
+                &[
+                    &member[..],
+                    &["--data", "d", "--role", "validator", "--forward", "f"],
+                ]
+                .concat(),
+                "--role validator takes no --forward",
+            ),
+            (
+                &[&member[..], &["--data", "d", "--role", "archive"]].concat(),
+                "--role rpc and archive take no validator flags",
+            ),
+            (
+                &["--role", "rpc", "--data", "d", "--history", "none"],
+                "--role rpc keeps history",
+            ),
+            (
+                &["--role", "archive", "--data", "d", "--history", "5"],
+                "--role archive keeps --history all",
             ),
             (
                 &["--unsafe-skip-upgrades", "5,x"],
@@ -1965,7 +2092,19 @@ mod tests {
             panic!("--min-free-gib 0")
         };
         assert_eq!(off.min_free_gib, Some(0));
-        let member = [
+        assert_eq!(plain.retention.roads, HISTORY);
+        assert!(!plain.retention.prune);
+        let none = [&base[..], &["--data", "d", "--history", "none"]].concat();
+        let Ok(none) = parse(&none) else {
+            panic!("--history none")
+        };
+        assert_eq!((none.retention.roads, none.retention.prune), (0, true));
+        for (role, roads) in [("rpc", HISTORY), ("archive", u64::MAX)] {
+            let args = [&base[..], &["--data", "d", "--role", role]].concat();
+            let keep = parse(&args).map(|f| (f.retention.roads, f.retention.prune, f.serving));
+            assert_eq!(keep, Ok((roads, false, true)), "{role}");
+        }
+        let member_args = [
             &base[..],
             &[
                 "--data",
@@ -1985,10 +2124,19 @@ mod tests {
             ],
         ]
         .concat();
-        let Ok(member) = parse(&member) else {
+        let Ok(member) = parse(&member_args) else {
             panic!("a member's flags")
         };
         assert!(member.validator.is_some_and(|v| v.listen == "l:1"));
+        assert_eq!(member.retention.roads, HISTORY);
+        // A role's default history never drops roads already on disk.
+        let validator = [&member_args[..], &["--role", "validator"]].concat();
+        assert!(!member.serving && !parse(&validator).unwrap().serving);
+        let keep = parse(&validator).map(|f| (f.retention.roads, f.retention.prune));
+        assert_eq!(keep, Ok((VALIDATOR_HISTORY, false)));
+        let short = [&validator[..], &["--history", "100"]].concat();
+        let keep = parse(&short).map(|f| (f.retention.roads, f.retention.prune));
+        assert_eq!(keep, Ok((100, true)));
         assert_eq!(member.view_timeout, Duration::from_millis(900));
     }
 
@@ -3010,7 +3158,7 @@ mod tests {
         let dir = env::temp_dir().join(format!("seth-follow-recorder-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir, Retention::ALL).unwrap());
-        let recorder = Recorder::spawn(store.clone());
+        let recorder = Recorder::spawn(store.clone(), true);
         let recorded = || {
             let m = &METRICS;
             (m.record_roads.load(Relaxed), m.record_bytes.load(Relaxed))
@@ -3053,7 +3201,7 @@ mod tests {
         if let Some(dir) = env::var_os(DIR) {
             let store: Arc<dyn Store> =
                 Arc::new(RedbStore::open(Path::new(&dir), Retention::ALL).unwrap());
-            let recorder = Arc::new(Recorder::spawn(store.clone()));
+            let recorder = Arc::new(Recorder::spawn(store.clone(), true));
             let mut chain = chain();
             chain.store = Some(store);
             chain.recorder = Some(recorder.clone());

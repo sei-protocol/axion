@@ -6,7 +6,7 @@ use rayon::ThreadPool;
 use seth_engine::{Engine, Natives, NoNatives};
 use seth_executor::{
     decode_block_with, plan_decoded, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
-    FlatState, Pending, Planned, RowChange, SpecId, View,
+    FlatState, Path, Pending, Planned, RowChange, SpecId, View,
 };
 use seth_gov::Governance;
 use seth_state_layout::flat::{physical_key, Write};
@@ -145,7 +145,7 @@ pub fn decode_with(
     block: Block,
     known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
 ) -> Decoded {
-    let txs = decode_block_with(&block.txs, &network.evm, known);
+    let txs = decode_block_with(&block.txs, &network.evm, Path::Follow, known);
     Decoded { block, txs }
 }
 

@@ -5,10 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use seth_executor::{Path, RECOVERED};
 use seth_validator::node::{Heard, Node};
 use seth_validator::stats::LockTimes;
 
 use crate::recorder::Recorder;
+use crate::threads::{ThreadCpu, POOLS};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
@@ -53,6 +55,7 @@ pub struct Metrics {
     pub history_merge_keys: AtomicU64,
     pub history_merge_late_roads: AtomicU64,
     pub history_merges_late: AtomicU64,
+    pub history_prune_roads: AtomicU64,
     pub commit_nanos: AtomicU64,
     /// Time decoding roads' transactions, and waiting for an AppQC before
     /// executing further.
@@ -70,11 +73,17 @@ pub struct Metrics {
     /// Submitted transactions refused, and the time spent checking them.
     pub refused: AtomicU64,
     pub refuse_nanos: AtomicU64,
+    /// Senders of admitted transactions a road's decode took, and those
+    /// dropped before any did.
+    pub senders_taken: AtomicU64,
+    pub senders_dropped: AtomicU64,
     /// Bytes on disk by store, and free and in all on the `--data` volume,
     /// as last sampled.
     pub disk: Mutex<Vec<(&'static str, u64)>>,
     pub disk_free: AtomicU64,
     pub disk_size: AtomicU64,
+    /// CPU time of the process's threads by pool, as last sampled.
+    pub thread_cpu: ThreadCpu,
     /// The committee member, when the follower runs as one.
     pub validator: OnceLock<Arc<Node>>,
     /// The history recorder, when the follower keeps one.
@@ -105,6 +114,7 @@ impl Metrics {
             history_merge_keys: AtomicU64::new(0),
             history_merge_late_roads: AtomicU64::new(0),
             history_merges_late: AtomicU64::new(0),
+            history_prune_roads: AtomicU64::new(0),
             commit_nanos: AtomicU64::new(0),
             decode_nanos: AtomicU64::new(0),
             app_qc_wait_nanos: AtomicU64::new(0),
@@ -115,10 +125,13 @@ impl Metrics {
             app_qcs_queued: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             refuse_nanos: AtomicU64::new(0),
+            senders_taken: AtomicU64::new(0),
+            senders_dropped: AtomicU64::new(0),
             seal_threads: AtomicU64::new(0),
             disk: Mutex::new(Vec::new()),
             disk_free: AtomicU64::new(0),
             disk_size: AtomicU64::new(0),
+            thread_cpu: ThreadCpu::new(),
             validator: OnceLock::new(),
             recorder: OnceLock::new(),
         }
@@ -143,6 +156,16 @@ impl Metrics {
         head != 0 && (fresh || at_tip) && next.saturating_sub(checked + 1) < keep
     }
 
+    /// Counts an admitted sender a road's decode took.
+    pub fn sender_taken(&self) {
+        self.senders_taken.fetch_add(1, Relaxed);
+    }
+
+    /// Counts an admitted sender dropped before a road's decode took it.
+    pub fn sender_dropped(&self) {
+        self.senders_dropped.fetch_add(1, Relaxed);
+    }
+
     /// Counts a transaction submitted at `started` and refused.
     pub fn refused(&self, started: Instant) {
         self.refused.fetch_add(1, Relaxed);
@@ -151,7 +174,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 27] = [
+        let rows: [(&str, &str, &str, f64); 28] = [
             (
                 "next_road",
                 "gauge",
@@ -255,6 +278,12 @@ impl Metrics {
                 self.history_merges_late.load(Relaxed) as f64,
             ),
             (
+                "history_prune_roads",
+                "gauge",
+                "Roads before the kept ones the history still holds, dropped a few per road recorded.",
+                self.history_prune_roads.load(Relaxed) as f64,
+            ),
+            (
                 "commit_seconds_total",
                 "counter",
                 "Time spent applying executed roads to the state and hashing it.",
@@ -328,6 +357,8 @@ impl Metrics {
             env!("CARGO_PKG_VERSION"),
         );
         out += &self.thread_rows();
+        out += &recovery_rows();
+        out += &self.sender_rows();
         out += &self.disk_rows();
         if let Some(recorder) = self.recorder.get().and_then(Weak::upgrade) {
             out += &recorder_rows(&recorder);
@@ -336,6 +367,19 @@ impl Metrics {
             out += &validator_rows(node);
         }
         out
+    }
+
+    /// The admitted senders a road's decode took, and those dropped first.
+    fn sender_rows(&self) -> String {
+        format!(
+            "# HELP seth_follow_admitted_senders_total Senders of admitted transactions, \
+             by whether a road's decode took them or they were dropped first.\n\
+             # TYPE seth_follow_admitted_senders_total counter\n\
+             seth_follow_admitted_senders_total{{outcome=\"taken\"}} {}\n\
+             seth_follow_admitted_senders_total{{outcome=\"dropped\"}} {}\n",
+            self.senders_taken.load(Relaxed),
+            self.senders_dropped.load(Relaxed),
+        )
     }
 
     /// The stores' bytes on disk and the `--data` volume's space, once sampled.
@@ -384,6 +428,15 @@ impl Metrics {
         ] {
             out += &format!("seth_follow_threads{{pool=\"{pool}\"}} {threads}\n");
         }
+        out += "# HELP seth_follow_thread_cpu_seconds_total CPU time the process's threads \
+                 have run, by pool.\n\
+                 # TYPE seth_follow_thread_cpu_seconds_total counter\n";
+        let seconds = self
+            .thread_cpu
+            .sample(std::path::Path::new("/proc/self/task"));
+        for (pool, seconds) in POOLS.iter().zip(seconds) {
+            out += &format!("seth_follow_thread_cpu_seconds_total{{pool=\"{pool}\"}} {seconds}\n");
+        }
         for (name, help, value) in process() {
             out += &format!(
                 "# HELP seth_follow_process_{name} {help}\n\
@@ -428,6 +481,32 @@ fn process() -> Vec<(&'static str, &'static str, u64)> {
     .collect()
 }
 
+/// Transaction senders recovered on each path, and the time recovering them took.
+fn recovery_rows() -> String {
+    const PATHS: [(Path, &str); 4] = [
+        (Path::Admission, "admission"),
+        (Path::Follow, "follow"),
+        (Path::Block, "block"),
+        (Path::Rpc, "rpc"),
+    ];
+    let mut out = String::from(
+        "# HELP seth_follow_recoveries_total Transaction senders recovered, by path.\n\
+         # TYPE seth_follow_recoveries_total counter\n",
+    );
+    for (path, label) in PATHS {
+        let count = RECOVERED[path as usize].count.load(Relaxed);
+        out += &format!("seth_follow_recoveries_total{{path=\"{label}\"}} {count}\n");
+    }
+    out +=
+        "# HELP seth_follow_recover_seconds_total Time recovering transaction senders, by path.\n\
+            # TYPE seth_follow_recover_seconds_total counter\n";
+    for (path, label) in PATHS {
+        let seconds = RECOVERED[path as usize].nanos.load(Relaxed) as f64 / 1e9;
+        out += &format!("seth_follow_recover_seconds_total{{path=\"{label}\"}} {seconds}\n");
+    }
+    out
+}
+
 fn recorder_rows(recorder: &Recorder) -> String {
     let (waiting, failed) = recorder.status();
     format!(
@@ -449,7 +528,7 @@ pub(crate) fn validator_rows(node: &Node) -> String {
     let (unserved, unserved_bytes) = node.unserved();
     let (epoch, view_road, view) = node.view();
     let (app_road, room) = node.app_progress();
-    let rows: [(&str, &str, &str, f64); 24] = [
+    let rows: [(&str, &str, &str, f64); 25] = [
         ("road", "gauge", "The last road finalised.", n(&s.road)),
         ("epoch", "gauge", "The epoch consensus is in.", epoch as f64),
         (
@@ -524,6 +603,12 @@ pub(crate) fn validator_rows(node: &Node) -> String {
             "counter",
             "Views that ran out their timeout; each finalised road ended one view too.",
             n(&s.views_timed_out),
+        ),
+        (
+            "views_idle_total",
+            "counter",
+            "Timed out views with nothing to decide, which are not logged.",
+            n(&s.views_idle),
         ),
         (
             "lane_blocks_total",
@@ -888,6 +973,31 @@ mod tests {
             option_env!("GIT_SHA").unwrap_or("unknown"),
         );
         assert!(METRICS.render().contains(&row), "{row}");
+    }
+
+    #[test]
+    fn exports_recoveries_by_path() {
+        let rendered = METRICS.render();
+        for row in [
+            "seth_follow_recoveries_total{path=\"admission\"} ",
+            "seth_follow_recoveries_total{path=\"follow\"} ",
+            "seth_follow_recoveries_total{path=\"block\"} ",
+            "seth_follow_recoveries_total{path=\"rpc\"} ",
+            "seth_follow_recover_seconds_total{path=\"follow\"} ",
+        ] {
+            assert!(rendered.contains(row), "{row}");
+        }
+    }
+
+    #[test]
+    fn exports_admitted_senders_by_outcome() {
+        let rendered = METRICS.render();
+        for row in [
+            "seth_follow_admitted_senders_total{outcome=\"taken\"} ",
+            "seth_follow_admitted_senders_total{outcome=\"dropped\"} ",
+        ] {
+            assert!(rendered.contains(row), "{row}");
+        }
     }
 
     #[test]

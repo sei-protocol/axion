@@ -176,24 +176,36 @@ fn create_history(path: &Path, keep: Retention) -> Result<redb::Database> {
 /// after a crash has got.
 fn create_db(path: &Path, cache: Option<usize>) -> Result<redb::Database> {
     let started = Instant::now();
-    let shown = path.display().to_string();
-    let logged = Mutex::new(None::<Instant>);
     let mut builder = redb::Builder::new();
     if let Some(bytes) = cache {
         builder.set_cache_size(bytes);
     }
-    builder.set_repair_callback(move |session| {
+    if let Some(log) = repair_log(path) {
+        builder.set_repair_callback(log);
+    }
+    let db = builder.create(path)?;
+    let took = started.elapsed();
+    tracing::info!(path = %path.display(), ?took, "opened the database");
+    Ok(db)
+}
+
+/// Logs how far a repair of the database at `path` has got, if it holds
+/// one. redb also runs its repair over a file it has just created, which
+/// is no repair worth logging.
+fn repair_log(path: &Path) -> Option<impl Fn(&mut redb::RepairSession) + 'static> {
+    if !fs::metadata(path).is_ok_and(|file| file.len() > 0) {
+        return None;
+    }
+    let shown = path.display().to_string();
+    let logged = Mutex::new(None::<Instant>);
+    Some(move |session: &mut redb::RepairSession| {
         let mut logged = logged.lock().unwrap_or_else(PoisonError::into_inner);
         if logged.is_none_or(|at| at.elapsed() >= REPAIR_LOG_EVERY) {
             let done = format!("{:.0}%", session.progress() * 100.0);
             tracing::info!(path = %shown, done, "repairing the database after a crash");
             *logged = Some(Instant::now());
         }
-    });
-    let db = builder.create(path)?;
-    let took = started.elapsed();
-    tracing::info!(path = %path.display(), ?took, "opened the database");
-    Ok(db)
+    })
 }
 
 /// Whether `dir` holds an import that did not finish.
@@ -1645,6 +1657,18 @@ mod tests {
             peak_mib()
         );
         drop(history);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn logs_no_repair_of_a_new_database() {
+        let dir = env::temp_dir().join(format!("seth-repair-log-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(HISTORY);
+        assert!(repair_log(&path).is_none());
+        drop(create_db(&path, None).unwrap());
+        assert!(repair_log(&path).is_some());
         fs::remove_dir_all(&dir).unwrap();
     }
 

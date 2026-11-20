@@ -3,6 +3,7 @@
 //! stack, which flamegraph.pl, inferno and speedscope read.
 
 use std::fmt::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
@@ -33,12 +34,31 @@ pub async fn cpu(seconds: u64) -> Result<String, Refused> {
         .frequency(FREQUENCY)
         .blocklist(&["libc", "libgcc", "pthread", "vdso"])
         .build()
-        .map_err(|e| Refused::Failed(e.to_string()))?;
+        .map_err(|e| {
+            Refused::Failed(
+                check_temp_dir(&std::env::temp_dir())
+                    .err()
+                    .unwrap_or(e.to_string()),
+            )
+        })?;
     tokio::time::sleep(Duration::from_secs(seconds.min(MAX_SECONDS))).await;
     let report = tokio::task::spawn_blocking(move || guard.report().build());
     let report = report.await.map_err(|e| Refused::Failed(e.to_string()))?;
     let report = report.map_err(|e| Refused::Failed(e.to_string()))?;
     Ok(folded(&report))
+}
+
+/// Checks that `dir` takes the file the profiler keeps samples in. The
+/// profiler makes it in the temp directory when the first profile is taken,
+/// and fails every profile after if it cannot.
+pub fn check_temp_dir(dir: &Path) -> Result<(), String> {
+    match tempfile::NamedTempFile::new_in(dir) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!(
+            "--cpu-profile needs a writable temp directory, {} from TMPDIR: {e}",
+            dir.display()
+        )),
+    }
 }
 
 struct Taking;
@@ -65,6 +85,14 @@ fn folded(report: &pprof::Report) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn needs_a_writable_temp_dir() {
+        check_temp_dir(&std::env::temp_dir()).unwrap();
+        let missing = std::env::temp_dir().join("seth-no-such-dir");
+        let why = check_temp_dir(&missing).unwrap_err();
+        assert!(why.contains("seth-no-such-dir from TMPDIR"), "{why}");
+    }
 
     #[tokio::test]
     async fn takes_one_profile_at_a_time() {

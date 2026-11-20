@@ -6,11 +6,11 @@ use std::cell::Cell;
 use std::fmt;
 
 use crate::autobahn::{
-    hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitQc, CommitVote, FullCommitQc,
-    FullProposal, FullTimeoutVote, Hash, LaneQc, LaneRange, LaneVote, MsgKind, Payload, PrepareQc,
-    PrepareVote, Proposal, PublicKey, RoadBlockHeader, Signature, SignedAppVote, SignedBlockHeader,
-    SignedCommitVote, SignedLaneVote, SignedPrepareVote, SignedTimeoutVote, StateSyncProof,
-    TimeoutQc, Timestamp,
+    hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitQc, CommitVote, Consensus,
+    FullCommitQc, FullProposal, FullTimeoutVote, Hash, LaneQc, LaneRange, LaneVote, MsgKind,
+    Payload, PrepareQc, PrepareVote, Proposal, PublicKey, RoadBlockHeader, Signature,
+    SignedAppVote, SignedBlockHeader, SignedCommitVote, SignedLaneVote, SignedPrepareVote,
+    SignedTimeoutVote, StateSyncProof, TimeoutQc, Timestamp,
 };
 use crate::ed25519;
 
@@ -712,6 +712,130 @@ impl ViewSpec<'_> {
     }
 }
 
+/// Checks the signatures by members of `c` that `m` carries, but nothing
+/// they sign, so that verifying `m` again as consensus does finds them
+/// already checked. Only a proposal for `view` is checked, as consensus
+/// verifies no other.
+pub fn check_signatures(m: &Consensus, c: &Committee, view: View) {
+    let _ = match m {
+        Consensus::Proposal(p) => check_proposal(p, c, view),
+        Consensus::PrepareVote(v) => (|| {
+            let m = req(v.msg.as_ref(), "msg")?;
+            let header = road_header(req(m.header.as_ref(), "header")?)?;
+            if header.epoch_index != Some(view.epoch) {
+                bail!("vote for another epoch than {view:?}");
+            }
+            let vote = PrepareVote {
+                header: Some(header),
+                view_number: m.view_number,
+            };
+            check(
+                req(v.sig.as_ref(), "sig")?,
+                &msg_hash(MsgKind::PrepareVote, &vote),
+                c,
+            )
+        })(),
+        Consensus::CommitVote(v) => (|| {
+            let m = req(v.msg.as_ref(), "msg")?;
+            let header = road_header(req(m.header.as_ref(), "header")?)?;
+            if header.epoch_index != Some(view.epoch) {
+                bail!("vote for another epoch than {view:?}");
+            }
+            let vote = CommitVote {
+                header: Some(header),
+                view_number: m.view_number,
+            };
+            check(
+                req(v.sig.as_ref(), "sig")?,
+                &msg_hash(MsgKind::CommitVote, &vote),
+                c,
+            )
+        })(),
+        Consensus::TimeoutVote(_) | Consensus::TimeoutQc(_) => Ok(()),
+    };
+}
+
+/// Checks the signature of `view`'s leader, then the LaneQCs consensus
+/// verifies, with at most one signature per member.
+fn check_proposal(p: &FullProposal, c: &Committee, view: View) -> Result<()> {
+    let signed = req(p.proposal.as_ref(), "proposal")?;
+    let msg = req(signed.msg.as_ref(), "msg")?;
+    let header = road_header(req(msg.header.as_ref(), "header")?)?;
+    let number = req(msg.view_number, "view_number")?;
+    if (header.epoch_index, header.index, number)
+        != (Some(view.epoch), Some(view.index), view.number)
+    {
+        bail!("proposal for another view than {view:?}");
+    }
+    let sig = req(signed.sig.as_ref(), "sig")?;
+    if key(&sig.key)? != c.leader(view.index, view.number) {
+        bail!("proposal not from the view's leader");
+    }
+    let proposal = Proposal {
+        header: Some(header),
+        view_number: Some(number),
+    };
+    check(sig, &msg_hash(MsgKind::Proposal, &proposal), c)?;
+    let members = c.members().len();
+    // Checking more than the cache keeps would evict the first signatures
+    // before consensus looks them up.
+    if members * members > ed25519::REMEMBERED / 2 {
+        bail!("{members} validators are too many to check ahead");
+    }
+    if p.timeout_qc
+        .as_ref()
+        .is_some_and(|q| q.latest_prepare_qc.is_some())
+    {
+        return Ok(());
+    }
+    // Consensus verifies no LaneQC once any of these checks fails.
+    let header = proposal.header.as_ref().unwrap();
+    check_lane_qc_headers(p)?;
+    check_range_lanes(header, c)?;
+    for m in c.members() {
+        let (first, next, _) = lane_range(Some(header), (m.key, m.joined))?;
+        if next - first > MAX_LANE_RANGE {
+            bail!("lane range of {} blocks", next - first);
+        }
+        if first == next {
+            continue;
+        }
+        let q = last_lane_qc(p, m).ok_or(Error("missing lane QC".into()))?;
+        if q.header().and_then(|h| h.block_number) != Some(next - 1) {
+            bail!("lane QC for another block than the range ends at");
+        }
+        if q.sigs.len() > members {
+            bail!("{} signatures from {members} validators", q.sigs.len());
+        }
+        let hash = match &q.vote_v2 {
+            Some(v) => lane_vote_hash(v),
+            None => msg_hash(MsgKind::LaneVote, req(q.vote.as_ref(), "vote")?),
+        };
+        let mut signers = Vec::with_capacity(q.sigs.len());
+        for s in &q.sigs {
+            let signer = key(&s.key)?;
+            if signers.contains(&signer) {
+                bail!("duplicate signature");
+            }
+            signers.push(signer);
+            check(s, &hash, c)?;
+        }
+    }
+    Ok(())
+}
+
+/// Checks `sig` over `hash` if a member of `c` made it.
+fn check(sig: &Signature, hash: &Hash, c: &Committee) -> Result<()> {
+    let signer = key(&sig.key)?;
+    if c.member(&signer).is_none() {
+        bail!("signer is not a validator");
+    }
+    if !ed25519::verify(&signer, Some(TAG), hash, &bytes(&sig.sig, "sig")?) {
+        bail!("bad signature");
+    }
+    Ok(())
+}
+
 /// Verifies the leader's proposal for `vs.view` and returns the proposal to
 /// prepare-vote for.
 pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal> {
@@ -750,13 +874,7 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     ) {
         bail!("bad proposal signature");
     }
-    for q in &p.lane_qcs {
-        let h = req(q.header(), "lane QC vote")?;
-        req(h.block_number, "block_number")?;
-        let l = req(h.lane_id.as_ref(), "lane_id")?;
-        key(&l.validator)?;
-        req(l.joined, "joined")?;
-    }
+    check_lane_qc_headers(p)?;
     let timeout = match &p.timeout_qc {
         Some(q) => Some((q, verify_timeout_qc(q, ep, view.index)?)),
         None => None,
@@ -776,12 +894,7 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
         return Ok(proposal);
     }
     ep.check(view.epoch, view.index)?;
-    for r in &header.lane_ranges {
-        let (k, joined) = lane(r)?;
-        if c.member(&k).is_none_or(|m| m.joined != joined) {
-            bail!("lane range for a lane outside the committee");
-        }
-    }
+    check_range_lanes(header, c)?;
     for m in c.members() {
         let lane = (m.key, m.joined);
         let (first, next, last) = lane_range(Some(header), lane)?;
@@ -795,25 +908,48 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
         if first == next {
             continue;
         }
-        // sei-tendermint keys the QCs by lane, so the last one for a lane wins.
-        let qc = p
-            .lane_qcs
-            .iter()
-            .rev()
-            .find(|q| {
-                q.header()
-                    .and_then(|h| h.lane_id.as_ref())
-                    .is_some_and(|l| {
-                        l.validator.as_ref().and_then(|k| k.ed25519.as_deref()) == Some(&m.key[..])
-                            && l.joined == Some(m.joined)
-                    })
-            })
-            .ok_or(Error("missing lane QC".into()))?;
+        let qc = last_lane_qc(p, m).ok_or(Error("missing lane QC".into()))?;
         if qc.header().unwrap().block_number != Some(next - 1) || verify_lane_qc(qc, ep)? != last {
             bail!("lane QC for another block than the range ends at");
         }
     }
     Ok(proposal)
+}
+
+/// Checks that each of `p`'s LaneQCs names its block and lane.
+fn check_lane_qc_headers(p: &FullProposal) -> Result<()> {
+    for q in &p.lane_qcs {
+        let h = req(q.header(), "lane QC vote")?;
+        req(h.block_number, "block_number")?;
+        let l = req(h.lane_id.as_ref(), "lane_id")?;
+        key(&l.validator)?;
+        req(l.joined, "joined")?;
+    }
+    Ok(())
+}
+
+/// Checks that every lane `header` takes blocks from is a lane of `c`.
+fn check_range_lanes(header: &RoadBlockHeader, c: &Committee) -> Result<()> {
+    for r in &header.lane_ranges {
+        let (k, joined) = lane(r)?;
+        if c.member(&k).is_none_or(|m| m.joined != joined) {
+            bail!("lane range for a lane outside the committee");
+        }
+    }
+    Ok(())
+}
+
+/// The LaneQC `p` carries for `m`'s lane. sei-tendermint keys the QCs by
+/// lane, so the last one for a lane wins.
+fn last_lane_qc<'a>(p: &'a FullProposal, m: &Member) -> Option<&'a LaneQc> {
+    p.lane_qcs.iter().rev().find(|q| {
+        q.header()
+            .and_then(|h| h.lane_id.as_ref())
+            .is_some_and(|l| {
+                l.validator.as_ref().and_then(|k| k.ed25519.as_deref()) == Some(&m.key[..])
+                    && l.joined == Some(m.joined)
+            })
+    })
 }
 
 #[cfg(test)]
@@ -1077,6 +1213,91 @@ pub(crate) mod tests {
         Committee::new(members.collect()).unwrap()
     }
 
+    #[test]
+    fn checks_a_lane_range_before_its_lane_qc_signatures() {
+        use crate::autobahn::{LaneId, SignedProposal};
+        let seed = [7; 32];
+        let me = ed25519::public(&seed);
+        let c = Committee::new(vec![Member {
+            key: me,
+            joined: 0,
+            weight: 1,
+        }])
+        .unwrap();
+        let view = View {
+            epoch: 0,
+            index: 0,
+            number: 0,
+        };
+        let pk = || {
+            Some(PublicKey {
+                ed25519: Some(me.to_vec()),
+            })
+        };
+        let lane_id = || {
+            Some(LaneId {
+                validator: pk(),
+                joined: Some(0),
+            })
+        };
+        // A proposal signed by the leader whose range of its lane ends at
+        // `next`, with a LaneQC for `block` that carries a bad signature.
+        let why = |next: u64, block: u64| {
+            let proposal = Proposal {
+                header: Some(RoadBlockHeader {
+                    timestamp: Some(Timestamp {
+                        seconds: Some(0),
+                        nanos: Some(0),
+                    }),
+                    lane_ranges: vec![LaneRange {
+                        first: Some(0),
+                        next: Some(next),
+                        last_hash: Some(vec![1; 32]),
+                        lane_id: lane_id(),
+                    }],
+                    epoch_index: Some(0),
+                    index: Some(0),
+                }),
+                view_number: Some(0),
+            };
+            let sig = ed25519::sign(&seed, Some(TAG), &msg_hash(MsgKind::Proposal, &proposal));
+            let qc = LaneQc {
+                vote: Some(BlockHeader {
+                    block_number: Some(block),
+                    parent_hash: Some(vec![0; 32]),
+                    payload_hash: Some(vec![0; 32]),
+                    lane_id: lane_id(),
+                }),
+                sigs: vec![Signature {
+                    key: pk(),
+                    sig: Some(vec![0; 64]),
+                }],
+                vote_v2: None,
+            };
+            let p = FullProposal {
+                lane_qcs: vec![qc],
+                proposal: Some(SignedProposal {
+                    msg: Some(proposal),
+                    sig: Some(Signature {
+                        key: pk(),
+                        sig: Some(sig.to_vec()),
+                    }),
+                }),
+                ..Default::default()
+            };
+            check_proposal(&p, &c, view).unwrap_err().to_string()
+        };
+        assert_eq!(why(MAX_LANE_RANGE, MAX_LANE_RANGE - 1), "bad signature");
+        assert_eq!(
+            why(MAX_LANE_RANGE + 1, MAX_LANE_RANGE),
+            format!("lane range of {} blocks", MAX_LANE_RANGE + 1)
+        );
+        assert_eq!(
+            why(MAX_LANE_RANGE, MAX_LANE_RANGE - 2),
+            "lane QC for another block than the range ends at"
+        );
+    }
+
     /// Leaders sei-tendermint picks for a committee of unequal weights.
     #[test]
     fn leader_matches_sei_tendermint() {
@@ -1155,6 +1376,41 @@ pub(crate) mod tests {
             panic!()
         };
         verify_full_proposal(&p, &vs).unwrap();
+        check_proposal(&p, &ep.committee, view).unwrap();
+        let later = View { number: 1, ..view };
+        assert!(check_proposal(&p, &ep.committee, later).is_err());
+        let mut repeated = p.clone();
+        let q = repeated.lane_qcs.first_mut().expect("a lane QC");
+        q.sigs = vec![q.sigs[0].clone(), q.sigs[0].clone()];
+        assert!(check_proposal(&repeated, &ep.committee, view).is_err());
+        let outsider = Committee::new(vec![Member {
+            key: [9; 32],
+            joined: 0,
+            weight: 1,
+        }])
+        .unwrap();
+        assert!(check_proposal(&p, &outsider, view).is_err());
+        // Only the last LaneQC for a lane counts, so neither checks a forged
+        // one before it.
+        let mut padded = p.clone();
+        let mut forged = padded.lane_qcs[0].clone();
+        forged.sigs[0].sig.as_mut().unwrap()[0] ^= 1;
+        padded.lane_qcs.insert(0, forged);
+        check_proposal(&padded, &ep.committee, view).unwrap();
+        verify_full_proposal(&padded, &vs).unwrap();
+        // Both reject a malformed LaneQC, or a range without its LaneQC,
+        // before verifying any LaneQC.
+        let mut malformed = p.clone();
+        malformed.lane_qcs.push(LaneQc::default());
+        let mut missing = p.clone();
+        missing.lane_qcs.clear();
+        for rejected in [malformed, missing] {
+            assert!(verify_full_proposal(&rejected, &vs).is_err());
+            assert!(check_proposal(&rejected, &ep.committee, view).is_err());
+        }
+        let mut last = padded.clone();
+        last.lane_qcs.swap(0, 1);
+        assert!(check_proposal(&last, &ep.committee, view).is_err());
         vs.view_timeout = std::time::Duration::ZERO;
         assert!(verify_full_proposal(&p, &vs).is_err());
 

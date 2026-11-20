@@ -26,13 +26,34 @@ pub fn spawn<T: Send + 'static>(
     name: &str,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> JoinHandle<T> {
+    spawn_at(name, true, f)
+}
+
+/// Starts a thread named `name` that runs `f`, at bulk priority if `bulk`.
+pub fn spawn_at<T: Send + 'static>(
+    name: &str,
+    bulk: bool,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> JoinHandle<T> {
     thread::Builder::new()
         .name(name.into())
         .spawn(move || {
-            bulk();
+            if bulk {
+                self::bulk();
+            }
+            let _ending = Ending;
             f()
         })
         .expect("a thread starts")
+}
+
+/// Counts its thread's CPU time when dropped, as the thread ends.
+struct Ending;
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        crate::metrics::METRICS.thread_cpu.ending();
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -55,5 +76,14 @@ mod tests {
         assert_eq!(name.as_deref(), Some("bulk-test"));
         assert_eq!(nice, BULK_NICE);
         assert_eq!(getpriority_process(None).unwrap(), before);
+    }
+
+    #[test]
+    fn leaves_a_thread_not_bulk_as_it_was() {
+        let before = getpriority_process(None).unwrap();
+        let nice = spawn_at("normal-test", false, || getpriority_process(None).unwrap())
+            .join()
+            .unwrap();
+        assert_eq!(nice, before);
     }
 }

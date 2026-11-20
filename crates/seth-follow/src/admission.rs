@@ -48,7 +48,8 @@ pub struct Senders {
 
 #[derive(Default)]
 struct KeptSenders {
-    senders: HashMap<[u8; 32], [u8; 20]>,
+    /// The senders kept, by hash, with the road each was kept at.
+    senders: HashMap<[u8; 32], ([u8; 20], u64)>,
     /// The hashes kept with the road this node had reached when it kept each,
     /// oldest first; a taken one stays until it is dropped.
     order: VecDeque<([u8; 32], u64)>,
@@ -68,7 +69,7 @@ impl Senders {
     /// oldest once the shard holds its share of [`KEPT_SENDERS`].
     pub fn keep(&self, hash: [u8; 32], sender: [u8; 20], road: u64) {
         let mut kept = self.shard(&hash);
-        if kept.senders.insert(hash, sender).is_some() {
+        if kept.senders.contains_key(&hash) {
             return;
         }
         while let Some(&(oldest, kept_at)) = kept.order.front() {
@@ -77,16 +78,27 @@ impl Senders {
                 break;
             }
             kept.order.pop_front();
-            if kept.senders.remove(&oldest).is_some() {
+            // A hash taken and kept again has a newer entry behind this one.
+            if kept
+                .senders
+                .get(&oldest)
+                .is_some_and(|&(_, at)| at == kept_at)
+            {
+                kept.senders.remove(&oldest);
                 METRICS.sender_dropped();
             }
         }
+        kept.senders.insert(hash, (sender, road));
         kept.order.push_back((hash, road));
     }
 
     /// The sender kept for `hash`, which it forgets.
     pub fn take(&self, hash: &[u8; 32]) -> Option<[u8; 20]> {
-        let sender = self.shard(hash).senders.remove(hash);
+        let sender = self
+            .shard(hash)
+            .senders
+            .remove(hash)
+            .map(|(sender, _)| sender);
         if sender.is_some() {
             METRICS.sender_taken();
         }
@@ -623,6 +635,21 @@ mod tests {
         assert_eq!(senders.take(&hash(0)), None);
         assert_eq!(senders.take(&hash(1)), Some([2; 20]));
         assert_eq!(senders.take(&hash(2)), Some([3; 20]));
+    }
+
+    #[test]
+    fn keeps_a_sender_kept_again_after_it_was_taken() {
+        let senders = Senders::default();
+        let hash = |i: u8| {
+            let mut hash = [0; 32];
+            hash[1] = i;
+            hash
+        };
+        senders.keep(hash(0), [1; 20], 0);
+        assert_eq!(senders.take(&hash(0)), Some([1; 20]));
+        senders.keep(hash(0), [2; 20], KEPT_ROADS);
+        senders.keep(hash(1), [3; 20], KEPT_ROADS);
+        assert_eq!(senders.take(&hash(0)), Some([2; 20]));
     }
 
     #[test]

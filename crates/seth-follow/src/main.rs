@@ -3,7 +3,7 @@
 //! the committee signs in AppQCs.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Error, ErrorKind, IsTerminal, Read, Result, Write};
 use std::net::SocketAddr;
@@ -11,7 +11,7 @@ use std::num::NonZero;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use std::{env, fs, process::ExitCode, thread};
 
@@ -186,6 +186,8 @@ struct Chain {
     store: Option<Arc<dyn Store>>,
     /// Records executed roads into the store's history.
     recorder: Option<Arc<Recorder>>,
+    /// The recorded roads the RPC read last.
+    recent_roads: RecentRoads,
     saved: u64,
     /// The checked road of the last finished save.
     saved_checked: u64,
@@ -843,7 +845,7 @@ impl seth_rpc::Chain for Chain {
             Some(head) if head.number == number => Some(Cow::Borrowed(head)),
             _ => self
                 .recent(|recorder| recorder.road(number))
-                .or_else(|| self.history(|store| store.road(number))),
+                .or_else(|| self.history(|road| road.number == number, |store| store.road(number))),
         }
     }
 
@@ -869,7 +871,9 @@ impl seth_rpc::Chain for Chain {
             Some(head) if head.hash == *hash => Some(Cow::Borrowed(head)),
             _ => self
                 .recent(|recorder| recorder.road_by_hash(hash))
-                .or_else(|| self.history(|store| store.road_by_hash(hash))),
+                .or_else(|| {
+                    self.history(|road| road.hash == *hash, |store| store.road_by_hash(hash))
+                }),
         }
     }
 
@@ -945,14 +949,52 @@ impl Chain {
         (road.number < self.next).then_some(Cow::Owned(road))
     }
 
-    /// A recorded road up to the head. Roads past it were recorded before a
-    /// restart that resumed from an earlier save.
+    /// A recorded road up to the head, the recent one `find` picks or else
+    /// the one `read` finds in the store. Roads past the head were recorded
+    /// before a restart that resumed from an earlier save.
     fn history(
         &self,
+        find: impl Fn(&Road) -> bool,
         read: impl FnOnce(&dyn Store) -> storage::Result<Option<Road>>,
     ) -> Option<Cow<'_, Road>> {
+        // A kept road the store has pruned since is served no longer.
+        let kept = self.recent_roads.find(find);
+        if let Some(road) = kept.filter(|road| road.number >= seth_rpc::Chain::earliest(self)) {
+            return Some(Cow::Owned(Road::clone(&road)));
+        }
         let road = read(self.store.as_deref()?).unwrap_or_else(fail_read)?;
-        (road.number < self.next).then_some(Cow::Owned(road))
+        if road.number >= self.next {
+            return None;
+        }
+        self.recent_roads.keep(Arc::new(road.clone()));
+        Some(Cow::Owned(road))
+    }
+}
+
+/// Recorded roads the RPC read last, so polling the same few roads decodes
+/// each once. Only RPC reads take its lock, and only to clone an `Arc`: the
+/// validator and execution never read the history through the chain.
+#[derive(Default)]
+struct RecentRoads(Mutex<VecDeque<Arc<Road>>>);
+
+/// The recorded roads [`RecentRoads`] keeps, the newest read.
+const RECENT_ROADS: usize = 16;
+
+impl RecentRoads {
+    fn find(&self, find: impl Fn(&Road) -> bool) -> Option<Arc<Road>> {
+        let roads = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        roads.iter().find(|road| find(road)).cloned()
+    }
+
+    fn keep(&self, road: Arc<Road>) {
+        let mut roads = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if roads.iter().any(|kept| kept.number == road.number) {
+            return;
+        }
+        if roads.len() == RECENT_ROADS {
+            roads.pop_front();
+        }
+        roads.push_back(road);
     }
 }
 
@@ -1416,6 +1458,7 @@ async fn run() -> std::result::Result<(), String> {
         signed: BTreeMap::new(),
         store: None,
         recorder: None,
+        recent_roads: RecentRoads::default(),
         saved: first_road - 1,
         saved_checked: first_road - 1,
         saving: None,
@@ -2141,6 +2184,18 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_recent_roads_read_last() {
+        let recent = RecentRoads::default();
+        for number in 1..=RECENT_ROADS as u64 + 1 {
+            recent.keep(Arc::new(road(number)));
+        }
+        recent.keep(Arc::new(road(5)));
+        assert!(recent.find(|r| r.number == 1).is_none());
+        assert_eq!(recent.find(|r| r.number == 2).map(|r| r.number), Some(2));
+        assert_eq!(recent.0.lock().unwrap().len(), RECENT_ROADS);
+    }
+
+    #[test]
     fn sizes_the_sealer_apart_from_execution() {
         let execution = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         let sealer = execution.install(sealer).unwrap();
@@ -2248,6 +2303,7 @@ mod tests {
             signed: BTreeMap::new(),
             store: None,
             recorder: None,
+            recent_roads: RecentRoads::default(),
             validator: None,
             routes: Arc::default(),
             published: Published::new(),

@@ -2,7 +2,6 @@
 //! validator, executes it in the compatibility mode and checks the app hashes
 //! the committee signs in AppQCs.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Error, ErrorKind, IsTerminal, Read, Result, Write};
@@ -40,7 +39,7 @@ use seth_p2p::handshake::handshake;
 use seth_p2p::mux::Mux;
 use seth_p2p::tcp;
 use seth_p2p::verify::{verify_app_qc, Committee, Member};
-use seth_rpc::{Admission as _, Head, Rpc};
+use seth_rpc::{Admission as _, BlockRef, Head, Rpc};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc::{self, error::TryRecvError};
@@ -840,9 +839,9 @@ impl seth_rpc::Chain for Chain {
         &self.state
     }
 
-    fn block(&self, number: u64) -> Option<Cow<'_, Road>> {
+    fn block(&self, number: u64) -> Option<BlockRef<'_>> {
         match &self.head {
-            Some(head) if head.number == number => Some(Cow::Borrowed(head)),
+            Some(head) if head.number == number => Some(BlockRef::Borrowed(head)),
             _ => self
                 .recent(|recorder| recorder.road(number))
                 .or_else(|| self.history(|road| road.number == number, |store| store.road(number))),
@@ -866,9 +865,9 @@ impl seth_rpc::Chain for Chain {
             .map_or(head, |first| first.min(head))
     }
 
-    fn block_by_hash(&self, hash: &[u8; 32]) -> Option<Cow<'_, Road>> {
+    fn block_by_hash(&self, hash: &[u8; 32]) -> Option<BlockRef<'_>> {
         match &self.head {
-            Some(head) if head.hash == *hash => Some(Cow::Borrowed(head)),
+            Some(head) if head.hash == *hash => Some(BlockRef::Borrowed(head)),
             _ => self
                 .recent(|recorder| recorder.road_by_hash(hash))
                 .or_else(|| {
@@ -877,19 +876,19 @@ impl seth_rpc::Chain for Chain {
         }
     }
 
-    fn transaction(&self, hash: &[u8; 32]) -> Option<(Cow<'_, Road>, usize)> {
+    fn transaction(&self, hash: &[u8; 32]) -> Option<(BlockRef<'_>, usize)> {
         if let Some(head) = &self.head {
             if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
-                return Some((Cow::Borrowed(head), index));
+                return Some((BlockRef::Borrowed(head), index));
             }
         }
         let recent = self.recorder.as_ref().and_then(|r| r.tx(hash));
         if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
-            return Some((Cow::Owned(road), index));
+            return Some((BlockRef::from(road), index));
         }
         let found = self.store.as_ref()?.tx(hash);
         let (road, index) = found.unwrap_or_else(fail_read)?;
-        (road.number < self.next).then_some((Cow::Owned(road), index))
+        (road.number < self.next).then_some((BlockRef::from(road), index))
     }
 
     fn submit(&self, raw: Vec<u8>) -> std::result::Result<[u8; 32], String> {
@@ -944,9 +943,9 @@ impl Chain {
     }
 
     /// A road up to the head still waiting to be recorded.
-    fn recent(&self, find: impl FnOnce(&Recorder) -> Option<Road>) -> Option<Cow<'_, Road>> {
+    fn recent(&self, find: impl FnOnce(&Recorder) -> Option<Road>) -> Option<BlockRef<'_>> {
         let road = find(self.recorder.as_deref()?)?;
-        (road.number < self.next).then_some(Cow::Owned(road))
+        (road.number < self.next).then_some(BlockRef::from(road))
     }
 
     /// A recorded road up to the head, the recent one `find` picks or else
@@ -956,18 +955,19 @@ impl Chain {
         &self,
         find: impl Fn(&Road) -> bool,
         read: impl FnOnce(&dyn Store) -> storage::Result<Option<Road>>,
-    ) -> Option<Cow<'_, Road>> {
+    ) -> Option<BlockRef<'_>> {
         // A kept road the store has pruned since is served no longer.
         let kept = self.recent_roads.find(find);
         if let Some(road) = kept.filter(|road| road.number >= seth_rpc::Chain::earliest(self)) {
-            return Some(Cow::Owned(Road::clone(&road)));
+            return Some(BlockRef::Shared(road));
         }
         let road = read(self.store.as_deref()?).unwrap_or_else(fail_read)?;
         if road.number >= self.next {
             return None;
         }
-        self.recent_roads.keep(Arc::new(road.clone()));
-        Some(Cow::Owned(road))
+        let road = Arc::new(road);
+        self.recent_roads.keep(road.clone());
+        Some(BlockRef::Shared(road))
     }
 }
 
@@ -2666,7 +2666,7 @@ mod tests {
         assert_eq!(chain.head().timestamp, head.timestamp);
         assert_eq!(chain.block(8).as_deref(), Some(&head));
         assert_eq!(chain.block_by_hash(&head.hash).as_deref(), Some(&head));
-        assert_eq!(chain.block(7), None);
+        assert!(chain.block(7).is_none());
     }
 
     fn computed(road: u64) -> Computed {

@@ -2,7 +2,6 @@
 //! in SIP-6 canonical order and executed with Block-STM. Blocks are appended
 //! to a log in the data directory and replayed on restart.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write as _};
@@ -336,17 +335,17 @@ impl Chain for Node {
         self.gas_limit
     }
 
-    fn block(&self, number: u64) -> Option<Cow<'_, Block>> {
+    fn block(&self, number: u64) -> Option<seth_rpc::BlockRef<'_>> {
         let block = self.blocks.get(usize::try_from(number).ok()?)?;
-        Some(Cow::Borrowed(block))
+        Some(seth_rpc::BlockRef::Borrowed(block))
     }
 
-    fn block_by_hash(&self, hash: &[u8; 32]) -> Option<Cow<'_, Block>> {
+    fn block_by_hash(&self, hash: &[u8; 32]) -> Option<seth_rpc::BlockRef<'_>> {
         self.block(*self.block_index.get(hash)?)
     }
 
     /// The block holding a transaction and its index in that block.
-    fn transaction(&self, hash: &[u8; 32]) -> Option<(Cow<'_, Block>, usize)> {
+    fn transaction(&self, hash: &[u8; 32]) -> Option<(seth_rpc::BlockRef<'_>, usize)> {
         let &(number, index) = self.tx_index.get(hash)?;
         Some((self.block(number)?, index))
     }

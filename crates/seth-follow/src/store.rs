@@ -159,7 +159,7 @@ const HISTORY_CACHE: usize = 256 << 20;
 /// Opens the history at `path`, first deleting it for `--history none`,
 /// which keeps none of it: that takes no time however long it is.
 fn create_history(path: &Path, keep: Retention) -> Result<redb::Database> {
-    if keep.roads == 0 && keep.prune {
+    if keep.keeps_none() {
         match fs::remove_file(path) {
             Ok(()) => {
                 tracing::info!(path = %path.display(), "deleted the history, as --history none keeps none")
@@ -207,7 +207,7 @@ impl RedbStore {
     pub fn open(dir: &Path, keep: Retention) -> Result<Self> {
         let state = create_db(&dir.join(FILE), None)?;
         let history = create_history(&dir.join(HISTORY), keep)?;
-        move_old_history(&state, &history)?;
+        move_old_history(&state, &history, keep)?;
         Ok(Split(RedbState(state), RedbHistory::new(history, keep)?))
     }
 
@@ -1012,17 +1012,24 @@ fn index_old_roads(db: &redb::Database) -> Result<()> {
 /// Drops the roads that saves before the history had its own database
 /// recorded beside the state.
 /// Moves the roads an older follower recorded beside the state into
-/// `history`. A crash partway leaves them in the state, to move again.
-fn move_old_history(state: &redb::Database, history: &redb::Database) -> Result<()> {
+/// `history`, or drops them if `keep` keeps none. A crash partway leaves
+/// them in the state, to move again.
+fn move_old_history(
+    state: &redb::Database,
+    history: &redb::Database,
+    keep: Retention,
+) -> Result<()> {
     let read = state.begin_read()?;
     if open(&read, ROADS)?.is_none() {
         return Ok(());
     }
-    let txn = history.begin_write()?;
-    copy(&read, &txn, ROADS)?;
-    copy(&read, &txn, BLOCK_HASHES)?;
-    copy(&read, &txn, TXS)?;
-    txn.commit()?;
+    if !keep.keeps_none() {
+        let txn = history.begin_write()?;
+        copy(&read, &txn, ROADS)?;
+        copy(&read, &txn, BLOCK_HASHES)?;
+        copy(&read, &txn, TXS)?;
+        txn.commit()?;
+    }
     drop(read);
     let txn = state.begin_write()?;
     txn.delete_table(ROADS)?;
@@ -1828,6 +1835,37 @@ mod tests {
     }
 
     #[test]
+    fn keeps_no_road_for_history_none() {
+        let dir = std::env::temp_dir().join(format!("seth-no-history-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = RedbStore::open(&dir, Retention::ALL).unwrap();
+        store.record(&[road(2), road(3)], 0).unwrap();
+        // A road an older follower recorded beside the state.
+        let txn = store.0 .0.begin_write().unwrap();
+        txn.open_table(ROADS)
+            .unwrap()
+            .insert(1, history::encode(&road(1)).as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+        drop(store);
+        let none = Retention {
+            roads: 0,
+            prune: true,
+        };
+        let store = RedbStore::open(&dir, none).unwrap();
+        assert_eq!(store.first().unwrap(), None);
+        for number in 1..=3 {
+            assert!(store.road(number).unwrap().is_none(), "road {number}");
+        }
+        assert!(open(&store.0 .0.begin_read().unwrap(), ROADS)
+            .unwrap()
+            .is_none());
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn moves_roads_recorded_beside_the_state() {
         let dir = std::env::temp_dir().join(format!("seth-old-history-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1853,7 +1891,7 @@ mod tests {
                 .unwrap();
             txn.commit().unwrap();
         }
-        move_old_history(&state, &history).unwrap();
+        move_old_history(&state, &history, Retention::ALL).unwrap();
         let (state, history) = (state.begin_read().unwrap(), history.begin_read().unwrap());
         assert!(open(&state, ROADS).unwrap().is_none());
         let roads = open(&history, ROADS).unwrap().unwrap();

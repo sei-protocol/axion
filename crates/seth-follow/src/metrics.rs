@@ -73,6 +73,10 @@ pub struct Metrics {
     /// Submitted transactions refused, and the time spent checking them.
     pub refused: AtomicU64,
     pub refuse_nanos: AtomicU64,
+    /// Senders of admitted transactions a road's decode took, and those
+    /// dropped before any did.
+    pub senders_taken: AtomicU64,
+    pub senders_dropped: AtomicU64,
     /// Bytes on disk by store, and free and in all on the `--data` volume,
     /// as last sampled.
     pub disk: Mutex<Vec<(&'static str, u64)>>,
@@ -121,6 +125,8 @@ impl Metrics {
             app_qcs_queued: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             refuse_nanos: AtomicU64::new(0),
+            senders_taken: AtomicU64::new(0),
+            senders_dropped: AtomicU64::new(0),
             seal_threads: AtomicU64::new(0),
             disk: Mutex::new(Vec::new()),
             disk_free: AtomicU64::new(0),
@@ -148,6 +154,16 @@ impl Metrics {
         let fresh = now.saturating_sub(head) <= READY_LAG.as_secs();
         let at_tip = idle != 0 && now.saturating_sub(idle) >= IDLE_AT_TIP.as_secs();
         head != 0 && (fresh || at_tip) && next.saturating_sub(checked + 1) < keep
+    }
+
+    /// Counts an admitted sender a road's decode took.
+    pub fn sender_taken(&self) {
+        self.senders_taken.fetch_add(1, Relaxed);
+    }
+
+    /// Counts an admitted sender dropped before a road's decode took it.
+    pub fn sender_dropped(&self) {
+        self.senders_dropped.fetch_add(1, Relaxed);
     }
 
     /// Counts a transaction submitted at `started` and refused.
@@ -342,6 +358,7 @@ impl Metrics {
         );
         out += &self.thread_rows();
         out += &recovery_rows();
+        out += &self.sender_rows();
         out += &self.disk_rows();
         if let Some(recorder) = self.recorder.get().and_then(Weak::upgrade) {
             out += &recorder_rows(&recorder);
@@ -353,6 +370,18 @@ impl Metrics {
     }
 
     /// The stores' bytes on disk and the `--data` volume's space, once sampled.
+    fn sender_rows(&self) -> String {
+        format!(
+            "# HELP seth_follow_admitted_senders_total Senders of admitted transactions, \
+             by whether a road's decode took them or they were dropped first.\n\
+             # TYPE seth_follow_admitted_senders_total counter\n\
+             seth_follow_admitted_senders_total{{outcome=\"taken\"}} {}\n\
+             seth_follow_admitted_senders_total{{outcome=\"dropped\"}} {}\n",
+            self.senders_taken.load(Relaxed),
+            self.senders_dropped.load(Relaxed),
+        )
+    }
+
     fn disk_rows(&self) -> String {
         let disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
         if disk.is_empty() {
@@ -954,6 +983,17 @@ mod tests {
             "seth_follow_recoveries_total{path=\"block\"} ",
             "seth_follow_recoveries_total{path=\"rpc\"} ",
             "seth_follow_recover_seconds_total{path=\"follow\"} ",
+        ] {
+            assert!(rendered.contains(row), "{row}");
+        }
+    }
+
+    #[test]
+    fn exports_admitted_senders_by_outcome() {
+        let rendered = METRICS.render();
+        for row in [
+            "seth_follow_admitted_senders_total{outcome=\"taken\"} ",
+            "seth_follow_admitted_senders_total{outcome=\"dropped\"} ",
         ] {
             assert!(rendered.contains(row), "{row}");
         }

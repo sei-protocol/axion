@@ -1667,7 +1667,7 @@ mod tests {
         assert_eq!(merging(&history), Some((job, copied + 1)));
         // Left alone, the recorder finishes every merge while idle.
         let history = Arc::new(history);
-        let recorder = Recorder::spawn(history.clone());
+        let recorder = Recorder::spawn(history.clone(), true);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let idle = |history: &RedbHistory| {
             let txn = history.db.begin_read().unwrap();

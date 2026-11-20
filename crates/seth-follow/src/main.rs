@@ -957,15 +957,17 @@ impl Chain {
         find: impl Fn(&Road) -> bool,
         read: impl FnOnce(&dyn Store) -> storage::Result<Option<Road>>,
     ) -> Option<Cow<'_, Road>> {
-        let road = match self.recent_roads.find(find) {
-            Some(road) => Road::clone(&road),
-            None => {
-                let road = read(self.store.as_deref()?).unwrap_or_else(fail_read)?;
-                self.recent_roads.keep(Arc::new(road.clone()));
-                road
-            }
-        };
-        (road.number < self.next).then_some(Cow::Owned(road))
+        // A kept road the store has pruned since is served no longer.
+        let kept = self.recent_roads.find(find);
+        if let Some(road) = kept.filter(|road| road.number >= seth_rpc::Chain::earliest(self)) {
+            return Some(Cow::Owned(Road::clone(&road)));
+        }
+        let road = read(self.store.as_deref()?).unwrap_or_else(fail_read)?;
+        if road.number >= self.next {
+            return None;
+        }
+        self.recent_roads.keep(Arc::new(road.clone()));
+        Some(Cow::Owned(road))
     }
 }
 

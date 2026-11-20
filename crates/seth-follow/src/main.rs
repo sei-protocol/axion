@@ -1098,6 +1098,9 @@ struct Flags {
     /// The history to keep. Only an explicit `--history` drops older roads
     /// found on opening; any default, including a role's, refuses them.
     retention: Retention,
+    /// Whether `--role` makes the node serve only the RPC, with no
+    /// consensus for its recorder to keep below.
+    serving: bool,
     restore: Option<PathBuf>,
     snapshots: Option<PathBuf>,
     snapshot_every: u64,
@@ -1279,6 +1282,7 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
         backend,
         dump,
         app_hash,
+        serving: matches!(role, Some(Role::Rpc | Role::Archive)),
         retention: Retention {
             roads: history.unwrap_or(HISTORY),
             prune: explicit_history,
@@ -1317,6 +1321,7 @@ async fn run() -> std::result::Result<(), String> {
         dump,
         app_hash,
         retention,
+        serving,
         restore,
         snapshots,
         snapshot_every,
@@ -1475,7 +1480,7 @@ async fn run() -> std::result::Result<(), String> {
         }
         let store: Arc<dyn Store> = Arc::from(store);
         if chain.history > 0 {
-            let recorder = Arc::new(Recorder::spawn(store.clone()));
+            let recorder = Arc::new(Recorder::spawn(store.clone(), !serving));
             let _ = METRICS.recorder.set(Arc::downgrade(&recorder));
             chain.recorder = Some(recorder);
         }
@@ -2096,8 +2101,8 @@ mod tests {
         assert_eq!((none.retention.roads, none.retention.prune), (0, true));
         for (role, roads) in [("rpc", HISTORY), ("archive", u64::MAX)] {
             let args = [&base[..], &["--data", "d", "--role", role]].concat();
-            let keep = parse(&args).map(|f| (f.retention.roads, f.retention.prune));
-            assert_eq!(keep, Ok((roads, false)), "{role}");
+            let keep = parse(&args).map(|f| (f.retention.roads, f.retention.prune, f.serving));
+            assert_eq!(keep, Ok((roads, false, true)), "{role}");
         }
         let member_args = [
             &base[..],
@@ -2126,6 +2131,7 @@ mod tests {
         assert_eq!(member.retention.roads, HISTORY);
         // A role's default history never drops roads already on disk.
         let validator = [&member_args[..], &["--role", "validator"]].concat();
+        assert!(!member.serving && !parse(&validator).unwrap().serving);
         let keep = parse(&validator).map(|f| (f.retention.roads, f.retention.prune));
         assert_eq!(keep, Ok((VALIDATOR_HISTORY, false)));
         let short = [&validator[..], &["--history", "100"]].concat();
@@ -3152,7 +3158,7 @@ mod tests {
         let dir = env::temp_dir().join(format!("seth-follow-recorder-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir, Retention::ALL).unwrap());
-        let recorder = Recorder::spawn(store.clone());
+        let recorder = Recorder::spawn(store.clone(), true);
         let recorded = || {
             let m = &METRICS;
             (m.record_roads.load(Relaxed), m.record_bytes.load(Relaxed))
@@ -3195,7 +3201,7 @@ mod tests {
         if let Some(dir) = env::var_os(DIR) {
             let store: Arc<dyn Store> =
                 Arc::new(RedbStore::open(Path::new(&dir), Retention::ALL).unwrap());
-            let recorder = Arc::new(Recorder::spawn(store.clone()));
+            let recorder = Arc::new(Recorder::spawn(store.clone(), true));
             let mut chain = chain();
             chain.store = Some(store);
             chain.recorder = Some(recorder.clone());

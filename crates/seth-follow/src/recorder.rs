@@ -41,14 +41,17 @@ struct Queue {
 }
 
 impl Recorder {
-    pub fn spawn(history: Arc<dyn History>) -> Self {
+    /// Starts recording into `history` on a thread at bulk priority if
+    /// `bulk`; a node with no consensus to keep ahead of it records at the
+    /// RPC's priority.
+    pub fn spawn(history: Arc<dyn History>, bulk: bool) -> Self {
         let shared = Arc::new(Shared {
             queue: Mutex::default(),
             changed: Condvar::new(),
         });
         let writer = {
             let shared = shared.clone();
-            crate::priority::spawn("recorder", move || shared.write(&*history))
+            crate::priority::spawn_at("recorder", bulk, move || shared.write(&*history))
         };
         Self {
             shared,
@@ -274,7 +277,7 @@ mod tests {
     /// A writer that panics fails recording, so nothing waits on it.
     #[test]
     fn a_panicked_writer_fails_recording() {
-        let recorder = Recorder::spawn(Arc::new(Panicking));
+        let recorder = Recorder::spawn(Arc::new(Panicking), true);
         recorder.push(crate::history::tests::road(1), 0).unwrap();
         let flushed = recorder.flush().unwrap_err();
         assert_eq!(flushed.to_string(), "the recorder stopped");

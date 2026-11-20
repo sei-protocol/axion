@@ -17,6 +17,9 @@ pub struct Stats {
     pub timeout_votes: AtomicU64,
     /// Views that ran out their timeout here.
     pub views_timed_out: AtomicU64,
+    /// Of those, views with nothing to decide: no proposal came, and neither
+    /// this member's mempool nor any LaneQC held work for a road.
+    pub views_idle: AtomicU64,
     /// Lane blocks asked of peers, and the time their answers took.
     pub fetches: AtomicU64,
     pub fetch_nanos: AtomicU64,

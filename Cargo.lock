@@ -4084,6 +4084,7 @@ dependencies = [
  "seth-validator",
  "seth-wal",
  "tar",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

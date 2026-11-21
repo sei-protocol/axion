@@ -562,14 +562,33 @@ fn recovery_rows() -> String {
     out
 }
 
-/// The RPC calls answered on each method called so far, the errors among
-/// them and the time they took.
+/// The load on the RPC server, then the calls answered on each method
+/// called so far, the errors among them and the time they took.
 fn rpc_rows(calls: &seth_rpc::Calls) -> String {
     let called: Vec<_> = calls
         .iter()
         .filter(|(_, c)| c.calls.load(Relaxed) > 0)
         .collect();
-    let mut out = String::new();
+    let mut out = format!(
+        "# HELP seth_follow_rpc_in_flight RPC calls started and not yet answered.\n\
+         # TYPE seth_follow_rpc_in_flight gauge\n\
+         seth_follow_rpc_in_flight {}\n\
+         # HELP seth_follow_rpc_subscriptions RPC subscriptions open.\n\
+         # TYPE seth_follow_rpc_subscriptions gauge\n\
+         seth_follow_rpc_subscriptions {}\n\
+         # HELP seth_follow_rpc_connections_limit HTTP requests and WebSocket connections the RPC serves at once.\n\
+         # TYPE seth_follow_rpc_connections_limit gauge\n\
+         seth_follow_rpc_connections_limit {}\n\
+         # HELP seth_follow_rpc_connections HTTP requests and WebSocket connections the RPC is serving, against its limit.\n\
+         # TYPE seth_follow_rpc_connections gauge\n",
+        calls.in_flight(),
+        calls.subscriptions(),
+        seth_rpc::MAX_CONNECTIONS,
+    );
+    // Unknown until the first call, rather than read as none.
+    if let Some(connections) = calls.connections() {
+        out += &format!("seth_follow_rpc_connections {connections}\n");
+    }
     let mut series = |name: &str, help: &str, value: &dyn Fn(&seth_rpc::Count) -> f64| {
         out += &format!("# HELP seth_follow_{name} {help}\n# TYPE seth_follow_{name} counter\n");
         for (method, count) in &called {
@@ -1115,6 +1134,17 @@ mod tests {
             assert!(rows.contains(row), "{row} in {rows}");
         }
         assert!(!rows.contains("eth_chainId"), "{rows}");
+        assert!(!rows.contains("\nseth_follow_rpc_connections "), "{rows}");
+        for row in [
+            "seth_follow_rpc_in_flight 0\n",
+            "seth_follow_rpc_subscriptions 0\n",
+            &format!(
+                "seth_follow_rpc_connections_limit {}\n",
+                seth_rpc::MAX_CONNECTIONS
+            ),
+        ] {
+            assert!(rows.contains(row), "{row} in {rows}");
+        }
     }
 
     #[test]

@@ -872,6 +872,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
             }
             let mut heads = rpc.heads.subscribe();
             let sink = pending.accept().await?;
+            let _live = CALLS.get().map(Calls::subscribed);
             loop {
                 tokio::select! {
                     () = sink.closed() => return Ok(()),

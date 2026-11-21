@@ -74,6 +74,8 @@ pub struct Metrics {
     pub app_qcs_queued: AtomicU64,
     /// The threads in the pool that seals roads.
     pub seal_threads: AtomicU64,
+    /// The threads in the pool that recovers the senders of roads ahead.
+    pub recover_threads: AtomicU64,
     /// Submitted transactions refused, and the time spent checking them.
     pub refused: AtomicU64,
     pub refuse_nanos: AtomicU64,
@@ -144,6 +146,7 @@ impl Metrics {
             senders_taken: AtomicU64::new(0),
             senders_dropped: AtomicU64::new(0),
             seal_threads: AtomicU64::new(0),
+            recover_threads: AtomicU64::new(0),
             disk: Mutex::new(Vec::new()),
             disk_free: AtomicU64::new(0),
             disk_size: AtomicU64::new(0),
@@ -479,6 +482,7 @@ impl Metrics {
         for (pool, threads) in [
             ("exec", rayon::current_num_threads()),
             ("seal", self.seal_threads.load(Relaxed) as usize),
+            ("recover", self.recover_threads.load(Relaxed) as usize),
             ("tokio", tokio),
         ] {
             out += &format!("seth_follow_threads{{pool=\"{pool}\"}} {threads}\n");

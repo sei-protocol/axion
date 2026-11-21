@@ -207,6 +207,8 @@ struct Chain {
     snapshots: Option<snapshot::Producer>,
     /// Hashes a road while the next one executes.
     sealer: ThreadPool,
+    /// Decodes roads ahead of execution and recovers their senders.
+    recoverer: Arc<ThreadPool>,
 }
 
 /// The EVM RPC of each member, by validator key.
@@ -691,6 +693,7 @@ async fn decode_roads<E: Epochs + Send + 'static>(
     network: Network,
     snapshot_every: Option<u64>,
     senders: Arc<Senders>,
+    recoverer: Arc<ThreadPool>,
     roads: mpsc::Sender<Result<(Decoded, Option<Proving>)>>,
 ) {
     loop {
@@ -713,10 +716,12 @@ async fn decode_roads<E: Epochs + Send + 'static>(
         let decoded = match block {
             Ok((block, proving, span)) => {
                 let (network, senders) = (network.clone(), senders.clone());
+                let recoverer = recoverer.clone();
                 let decoded = tokio::task::spawn_blocking(move || {
                     let _span = span.entered();
                     let started = Instant::now();
-                    let decoded = decode_with(&network, block, &|hash| senders.take(hash));
+                    let take = |hash: &[u8; 32]| senders.take(hash);
+                    let decoded = decode_apart(&recoverer, &network, block, &take);
                     Metrics::add_nanos(&METRICS.decode_nanos, started.elapsed());
                     decoded
                 });
@@ -782,6 +787,40 @@ fn sealer() -> std::result::Result<ThreadPool, String> {
         .start_handler(|_| priority::bulk())
         .build()
         .map_err(|e| format!("sealing threads: {e}"))
+}
+
+/// The most threads in the pool that recovers the senders of roads ahead of
+/// execution, unless `SETH_RECOVER_THREADS` says otherwise. Recovering on the
+/// execution pool slows the road executing beside it.
+const RECOVER_THREADS: usize = 8;
+
+fn recoverer() -> std::result::Result<Arc<ThreadPool>, String> {
+    let threads = match env::var("SETH_RECOVER_THREADS") {
+        Ok(threads) => threads
+            .parse::<NonZero<usize>>()
+            .map_err(|e| format!("SETH_RECOVER_THREADS: {e}"))?
+            .get(),
+        Err(_) => cpus::budget().min(RECOVER_THREADS),
+    };
+    METRICS.recover_threads.store(threads as u64, Relaxed);
+    ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("recover-{i}"))
+        .start_handler(|_| priority::bulk())
+        .build()
+        .map(Arc::new)
+        .map_err(|e| format!("recovering threads: {e}"))
+}
+
+/// Decodes `block` on `recoverer`, so recovering the senders `known` lacks
+/// leaves the pool that executes the road before it alone.
+fn decode_apart(
+    recoverer: &ThreadPool,
+    network: &Network,
+    block: Block,
+    known: &(dyn Fn(&[u8; 32]) -> Option<[u8; 20]> + Sync),
+) -> Decoded {
+    recoverer.install(|| decode_with(network, block, known))
 }
 
 /// A road executed on the chain, not yet applied to it.
@@ -1478,6 +1517,7 @@ async fn run() -> std::result::Result<(), String> {
         senders: Arc::default(),
         snapshots: None,
         sealer: sealer()?,
+        recoverer: recoverer()?,
     };
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
@@ -1844,15 +1884,16 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             .map_err(|_| Error::new(ErrorKind::TimedOut, "no FullCommitQC stream"))??;
         let follower = follower.with_others(others);
         let (roads_tx, mut roads) = mpsc::channel(DECODED_AHEAD);
-        let (network, every, senders) = {
+        let (network, every, senders, recoverer) = {
             let chain = rpc.chain();
             (
                 chain.network.clone(),
                 chain.snapshots.as_ref().map(|s| s.every()),
                 chain.senders.clone(),
+                chain.recoverer.clone(),
             )
         };
-        let decoding = decode_roads(follower, network, every, senders, roads_tx);
+        let decoding = decode_roads(follower, network, every, senders, recoverer, roads_tx);
         let _decoding = Aborting(tokio::spawn(decoding));
         let (mut logged, mut logged_road) = (Instant::now(), next);
         // The road executed ahead on the state the last one left, and the
@@ -2241,6 +2282,33 @@ mod tests {
     }
 
     #[test]
+    fn recovers_senders_apart_from_execution() {
+        let key = k256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+        let txs = (0..64).map(|nonce| transfer(&key, nonce)).collect();
+        let block = Block {
+            height: 1,
+            timestamp: 1,
+            hash: [1; 32],
+            txs,
+        };
+        let threads = Mutex::new(std::collections::HashSet::new());
+        let known = |_: &[u8; 32]| {
+            let name = std::thread::current().name().map(str::to_owned);
+            threads.lock().unwrap().insert(name);
+            None
+        };
+        let network = Network::giga_testnet_0(1);
+        decode_apart(&recoverer().unwrap(), &network, block, &known);
+        let threads = threads.into_inner().unwrap();
+        let apart =
+            |name: &Option<String>| name.as_deref().is_some_and(|n| n.starts_with("recover-"));
+        assert!(
+            !threads.is_empty() && threads.iter().all(apart),
+            "{threads:?}"
+        );
+    }
+
+    #[test]
     fn keeps_every_road_for_history_all() {
         assert_eq!(history_roads("all"), Some(u64::MAX));
         assert_eq!(history_roads("5"), Some(5));
@@ -2345,6 +2413,7 @@ mod tests {
             senders: Arc::default(),
             snapshots: None,
             sealer: sealer().unwrap(),
+            recoverer: recoverer().unwrap(),
             saved: 0,
             saved_checked: 0,
             saving: None,
@@ -3402,6 +3471,87 @@ mod tests {
             "node:ed25519:public:"
         )
         .is_err());
+    }
+
+    /// Planning a road while the next road's senders are recovered beside it,
+    /// on the pool that plans or on one apart from it.
+    #[test]
+    #[ignore = "measures; run with --release --ignored --nocapture"]
+    fn measures_planning_beside_recovery() {
+        use seth_giga::block::commit;
+        const ROAD: usize = 3_700;
+        const ROADS: usize = 24;
+        const ROUNDS: usize = 7;
+        let network = Network::giga_testnet_0(u64::MAX / 4);
+        let key = |i: usize| {
+            let mut bytes = [0; 32];
+            bytes[24..].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+            k256::ecdsa::SigningKey::from_slice(&bytes).unwrap()
+        };
+        let roads: Vec<Vec<Vec<u8>>> = (0..ROADS)
+            .map(|r| (0..ROAD).map(|i| transfer(&key(r * ROAD + i), 0)).collect())
+            .collect();
+        let block = |r: usize| Block {
+            height: r as u64 + 1,
+            timestamp: 1_700_000_000 + r as u64,
+            hash: [r as u8 + 1; 32],
+            txs: roads[r].clone(),
+        };
+        let pool = |n| ThreadPoolBuilder::new().num_threads(n).build().unwrap();
+        let (exec, apart) = (pool(6), pool(2));
+        let engine = BlockStm::default();
+        let modes = [
+            ("alone", None),
+            ("shared", Some(&exec)),
+            ("apart", Some(&apart)),
+        ];
+        let mut took = [(); 3].map(|_| (Vec::new(), Vec::new()));
+        for _ in 0..ROUNDS {
+            for ((_, beside), (plans, recoveries)) in modes.iter().zip(&mut took) {
+                let (mut state, mut tip) = (FlatState::new(), Tip::default());
+                let (mut planning, mut recovering) = (Duration::ZERO, Duration::ZERO);
+                let mut decoded = Some(decode(&network, block(0)));
+                for r in 0..ROADS {
+                    let road = decoded.take().unwrap();
+                    let following = r + 1 < ROADS;
+                    let (planned, next) = std::thread::scope(|s| {
+                        let next = beside.filter(|_| following).map(|pool| {
+                            s.spawn(|| {
+                                let started = Instant::now();
+                                let next = pool.install(|| decode(&network, block(r + 1)));
+                                (next, started.elapsed())
+                            })
+                        });
+                        let started = Instant::now();
+                        let planned = exec.install(|| plan(&engine, &state, &network, &tip, road));
+                        planning += started.elapsed();
+                        (planned.unwrap(), next.map(|n| n.join().unwrap()))
+                    });
+                    decoded = match next {
+                        Some((next, took)) => {
+                            recovering += took;
+                            Some(next)
+                        }
+                        None => following.then(|| decode(&network, block(r + 1))),
+                    };
+                    tip = commit(&mut state, &network, &tip, planned).unwrap().tip;
+                }
+                let per = |d: Duration| d.as_secs_f64() * 1e3 / ROADS as f64;
+                plans.push(per(planning));
+                recoveries.push(per(recovering));
+            }
+        }
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        for ((name, _), (plans, recoveries)) in modes.iter().zip(took) {
+            println!(
+                "{name}: plan {:.1} ms/road, recovery beside it {:.1} ms/road",
+                median(plans),
+                median(recoveries)
+            );
+        }
     }
 }
 

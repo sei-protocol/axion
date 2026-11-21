@@ -35,6 +35,24 @@ pub struct Stats {
     pub app_votes: AtomicU64,
     /// Time waiting for and holding the consensus state lock, sampled.
     pub state_lock: LockTimes,
+    /// Signatures by committee members that failed, in messages peers sent,
+    /// by `Signed`.
+    pub bad_signatures: [AtomicU64; Signed::NAMES.len()],
+    /// Peer connections closed for too many of those.
+    pub closed_bad_signatures: AtomicU64,
+}
+
+/// The messages peers sign whose signatures are checked as they come.
+#[derive(Clone, Copy, Debug)]
+pub enum Signed {
+    LaneVote,
+    AppVote,
+    Consensus,
+}
+
+impl Signed {
+    /// Each one's name, in order.
+    pub const NAMES: [&str; 3] = ["lane_vote", "app_vote", "consensus"];
 }
 
 /// Buckets of a lock's sampled wait and hold times: 1 µs doubling to about

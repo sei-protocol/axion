@@ -39,7 +39,7 @@ use crate::mempool::{Limits, Mempool, Refused, Tx};
 use crate::persisted::{Inner, Persisted};
 use crate::persister::{Persister, Point};
 use crate::served::Served;
-use crate::stats::{LockTimes, Stats};
+use crate::stats::{LockTimes, Signed, Stats};
 
 const SEGMENT_SIZE: u64 = 64 << 20;
 /// CommitQCs kept to serve peers catching up.
@@ -223,6 +223,32 @@ pub struct Heard {
     pub last: Option<Instant>,
     /// Connections open with the peer, dialled by either side.
     pub connections: u32,
+    /// Its signatures that failed lately.
+    pub bad_signatures: BadSignatures,
+}
+
+/// More signatures by members than this failing within a second, from one
+/// peer, close the connection the last came on.
+const BAD_SIGNATURES: f64 = 8.0;
+
+/// A peer's failed signatures, in a bucket draining `BAD_SIGNATURES` a
+/// second.
+#[derive(Clone, Debug, Default)]
+pub struct BadSignatures {
+    held: f64,
+    last: Option<Instant>,
+}
+
+impl BadSignatures {
+    /// Adds one that failed at `now`; false once the bucket overflows.
+    fn add(&mut self, now: Instant) -> bool {
+        let drained = self.last.map_or(0.0, |t| {
+            now.saturating_duration_since(t).as_secs_f64() * BAD_SIGNATURES
+        });
+        self.held = (self.held - drained).max(0.0) + 1.0;
+        self.last = Some(now);
+        self.held <= BAD_SIGNATURES
+    }
 }
 
 /// Closes a peer's connection in `Heard` when dropped.
@@ -1530,16 +1556,28 @@ impl Node {
             .ok_or_else(|| other("peer is not in the committee"))?;
         self.lock().heard.entry(peer).or_default().connections += 1;
         let _connected = Connected(&self, peer);
-        tokio::try_join!(
+        let r = tokio::try_join!(
             self.send_to(&mux),
             self.take_blocks(&mux, lane_id(&peer, member.joined), peer),
-            self.take_lane_votes(&mux),
-            self.take_app_votes(&mux),
+            self.take_lane_votes(&mux, peer),
+            self.take_app_votes(&mux, peer),
             self.take_app_qcs(&mux),
             self.take_commit_qcs(&mux),
             self.fill_from(&mux),
-        )?;
-        Ok(())
+        )
+        .map(drop);
+        self.ended(r)
+    }
+
+    /// Passes on how a connection to a peer ended, counting it if this
+    /// member refused the peer.
+    fn ended(&self, r: Result<()>) -> Result<()> {
+        if r.as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied)
+        {
+            Stats::bump(&self.stats.closed_bad_signatures);
+        }
+        r
     }
 
     /// Fills in, from the member on `mux`, the first incomplete finalised
@@ -1695,13 +1733,21 @@ impl Node {
         self.serve_known(st);
     }
 
-    async fn take_lane_votes(&self, mux: &Mux) -> Result<()> {
+    async fn take_lane_votes(&self, mux: &Mux, peer: [u8; 32]) -> Result<()> {
         let s = giga::stream_lane_votes(mux).await?;
         loop {
-            let v = s.recv_msg::<LaneVote>().await?;
-            let checked = self.check_lane_vote(&v);
-            self.count(&mut self.lock(), &v, checked);
+            self.take_lane_vote(peer, &s.recv_msg::<LaneVote>().await?)?;
         }
+    }
+
+    fn take_lane_vote(&self, peer: [u8; 32], v: &LaneVote) -> Result<()> {
+        let checked = self.check_lane_vote(v);
+        let mut st = self.lock();
+        if self.bad_signature(&checked) {
+            self.refuse(&mut st, peer, Signed::LaneVote)?;
+        }
+        self.count(&mut st, v, checked);
+        Ok(())
     }
 
     /// Verifies a peer's lane vote for the current epoch before the state
@@ -1722,14 +1768,23 @@ impl Node {
         Some(Checked { committee, signed })
     }
 
-    async fn take_app_votes(&self, mux: &Mux) -> Result<()> {
+    async fn take_app_votes(&self, mux: &Mux, peer: [u8; 32]) -> Result<()> {
         let s = giga::stream_app_votes(mux).await?;
         loop {
             if let Some(v) = s.recv_msg::<AppVote>().await?.app_vote {
-                let checked = self.check_app_vote(&v);
-                self.count_app_vote(&mut self.lock(), &v, checked);
+                self.take_app_vote(peer, &v)?;
             }
         }
+    }
+
+    fn take_app_vote(&self, peer: [u8; 32], v: &SignedAppVote) -> Result<()> {
+        let checked = self.check_app_vote(v);
+        let mut st = self.lock();
+        if self.bad_signature(&checked) {
+            self.refuse(&mut st, peer, Signed::AppVote)?;
+        }
+        self.count_app_vote(&mut st, v, checked);
+        Ok(())
     }
 
     fn count_app_vote(
@@ -1758,13 +1813,44 @@ impl Node {
     /// current. Called under the state lock, which entering an epoch holds
     /// while it replaces the committee.
     fn current<T>(&self, checked: Option<Checked<T>>) -> Option<seth_p2p::verify::Result<T>> {
-        let c = self
-            .committee
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
         checked
-            .filter(|k| Arc::ptr_eq(&k.committee, &c))
+            .filter(|k| self.is_current(&k.committee))
             .map(|k| k.signed)
+    }
+
+    fn is_current(&self, c: &Arc<Committee>) -> bool {
+        Arc::ptr_eq(
+            c,
+            &self
+                .committee
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Whether `checked` found a member's signature that failed, against the
+    /// committee still current. Called under the state lock.
+    fn bad_signature<T>(&self, checked: &Option<Checked<T>>) -> bool {
+        checked.as_ref().is_some_and(|k| {
+            k.signed
+                .as_ref()
+                .is_err_and(seth_p2p::verify::Error::is_bad_signature)
+                && self.is_current(&k.committee)
+        })
+    }
+
+    /// Counts a failed signature `peer` sent in a `what`, failing once more
+    /// than `BAD_SIGNATURES` have within a second so that the connection it
+    /// came on closes. The peer may connect again.
+    fn refuse(&self, st: &mut State, peer: [u8; 32], what: Signed) -> Result<()> {
+        Stats::bump(&self.stats.bad_signatures[what as usize]);
+        let heard = st.heard.entry(peer).or_default();
+        if heard.bad_signatures.add(Instant::now()) {
+            return Ok(());
+        }
+        Err(seth_p2p::serve::refused(format!(
+            "more than {BAD_SIGNATURES} bad signatures within a second"
+        )))
     }
 
     /// Takes the AppQCs the member on `mux` serves, so a member that missed
@@ -1971,10 +2057,15 @@ impl Validator for Node {
             self.persister.at(Point::Proposal)?;
         }
         let view = *self.view.borrow();
-        if let (Some(m), Some(view)) = (&msg.t, view) {
-            seth_p2p::verify::check_signatures(m, &self.committee(), view);
-        }
+        let checked = msg.t.as_ref().zip(view).map(|(m, view)| {
+            let committee = self.committee();
+            let signed = seth_p2p::verify::check_signatures(m, &committee, view);
+            Checked { committee, signed }
+        });
         let mut st = self.lock();
+        if self.bad_signature(&checked) {
+            self.refuse(&mut st, from, Signed::Consensus)?;
+        }
         let heard = st.heard.entry(from).or_default();
         heard.messages[kind(&msg)] += 1;
         heard.last = Some(Instant::now());
@@ -2060,7 +2151,8 @@ pub async fn serve_node(mux: &Mux, node: Arc<Node>) -> Result<()> {
 pub async fn serve(mux: &Mux, from: [u8; 32], node: Arc<Node>) -> Result<()> {
     node.lock().heard.entry(from).or_default().connections += 1;
     let _connected = Connected(&node, from);
-    serve::serve_validator(mux, from, node.clone()).await
+    let r = serve::serve_validator(mux, from, node.clone()).await;
+    node.ended(r)
 }
 
 #[cfg(test)]
@@ -2786,6 +2878,152 @@ mod tests {
         n.count_app_vote(&mut st, &bad(&a), checked(&n.committee(), signer(&a)));
         n.count_app_vote(&mut st, &good(&b), checked(&stale, refused()));
         assert_eq!(st.app.signers(road), 2);
+    }
+
+    #[test]
+    fn bad_signatures_drain_at_their_rate() {
+        let (mut b, t) = (BadSignatures::default(), Instant::now());
+        for _ in 0..BAD_SIGNATURES as usize {
+            assert!(b.add(t));
+        }
+        assert!(!b.add(t));
+        assert!(b.add(t + Duration::from_millis(250)));
+        assert!(!b.add(t + Duration::from_millis(250)));
+        assert!(b.add(t + Duration::from_secs(2)));
+    }
+
+    fn lane_header(n: &Node) -> BlockHeader {
+        BlockHeader {
+            lane_id: Some(lane_id(&n.key, 0)),
+            block_number: Some(0),
+            parent_hash: Some(vec![0; 32]),
+            payload_hash: Some(vec![0; 32]),
+        }
+    }
+
+    fn bad_signatures(n: &Node) -> ([u64; 3], u64) {
+        let s = n.stats();
+        (
+            s.bad_signatures.each_ref().map(|a| a.load(Relaxed)),
+            s.closed_bad_signatures.load(Relaxed),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_peer_whose_signatures_fail_is_closed() {
+        use seth_p2p::autobahn::{
+            PrepareVote, PublicKey, RoadBlockHeader, Signature, SignedPrepareVote, Timestamp,
+        };
+        let mut net = Net::new();
+        net.lane_vote_epoch = true;
+        let (n, peer) = (net.open(0), net.open(1));
+        let index = n.lock().epoch.index;
+        n.view.send_replace(Some(seth_p2p::verify::View {
+            epoch: index,
+            index: 0,
+            number: 0,
+        }));
+        let bad = Some(vec![0; 64]);
+        let mut lane = peer.lock().lanes.vote(&lane_header(&n), Some(index));
+        lane.lane_vote_v3
+            .as_mut()
+            .and_then(|s| s.sig.as_mut())
+            .unwrap()
+            .sig = bad.clone();
+        let refused = |r: Result<()>| r.is_err_and(|e| e.kind() == ErrorKind::PermissionDenied);
+        let taken = (0..64)
+            .take_while(|_| !refused(n.take_lane_vote(peer.key, &lane)))
+            .count();
+        assert!((BAD_SIGNATURES as usize..64).contains(&taken));
+
+        let mut app = app::vote(&net.seeds[1], index, 1, [5; 32]);
+        app.sig.as_mut().unwrap().sig = bad.clone();
+        assert!((0..64).any(|_| refused(n.take_app_vote(peer.key, &app))));
+
+        let prepare = SignedPrepareVote {
+            msg: Some(PrepareVote {
+                header: Some(RoadBlockHeader {
+                    timestamp: Some(Timestamp {
+                        seconds: Some(0),
+                        nanos: Some(0),
+                    }),
+                    lane_ranges: Vec::new(),
+                    epoch_index: Some(index),
+                    index: Some(0),
+                }),
+                view_number: Some(0),
+            }),
+            sig: Some(Signature {
+                key: Some(PublicKey {
+                    ed25519: Some(peer.key.to_vec()),
+                }),
+                sig: bad,
+            }),
+        };
+        let msg = ConsensusMsg {
+            t: Some(Msg::PrepareVote(prepare)),
+        };
+        let (client, tasks) = dial(peer.key, n.clone()).await;
+        let s = seth_p2p::giga::consensus(&client).await.unwrap();
+        for _ in 0..64 {
+            if s.send_msg(&msg).await.is_err() {
+                break;
+            }
+        }
+        let served = tasks.into_iter().nth(2).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), served)
+            .await
+            .unwrap()
+            .unwrap();
+        let (classes, closed) = bad_signatures(&n);
+        assert!(classes.iter().all(|&c| c > 0));
+        assert_eq!(closed, 1);
+    }
+
+    /// Votes for other epochs, from signers outside the committee, or found
+    /// failing against a committee since replaced count for nothing.
+    #[tokio::test]
+    async fn a_peer_is_not_closed_for_votes_around_an_epoch_change() {
+        let _one = COMMITTEE.lock().await;
+        let mut net = Net::with_epochs(100);
+        net.lane_vote_epoch = true;
+        let (n, peer) = (net.open(0), net.open(1));
+        let header = lane_header(&n);
+        let outsider = [9; 32];
+        for epoch in [0, 1] {
+            if epoch == 1 {
+                let old = n.committee();
+                n.enter(&mut n.lock(), n.epochs.epoch(100).unwrap(), None)
+                    .unwrap();
+                let mut bad = app::vote(&net.seeds[1], 0, 1, [5; 32]);
+                bad.sig.as_mut().unwrap().sig = Some(vec![0; 64]);
+                let signed = app_vote_signer(&bad, &old);
+                assert!(signed.as_ref().is_err_and(|e| e.is_bad_signature()));
+                let _st = n.lock();
+                assert!(!n.bad_signature(&Some(Checked {
+                    committee: old,
+                    signed,
+                })));
+            }
+            n.view.send_replace(Some(seth_p2p::verify::View {
+                epoch,
+                index: epoch * 100,
+                number: 0,
+            }));
+            for _ in 0..2 * BAD_SIGNATURES as usize {
+                for e in epoch.saturating_sub(1)..=epoch + 2 {
+                    let v = peer.lock().lanes.vote(&header, Some(e));
+                    n.take_lane_vote(peer.key, &v).unwrap();
+                }
+                for road in [epoch * 100, epoch * 100 + 99, epoch * 100 + 100] {
+                    for seed in [&net.seeds[1], &outsider] {
+                        let v = app::vote(seed, road / 100, road, [5; 32]);
+                        n.take_app_vote(peer.key, &v).unwrap();
+                    }
+                }
+            }
+        }
+        assert_eq!(bad_signatures(&n), ([0; 3], 0));
     }
 
     #[tokio::test]

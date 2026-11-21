@@ -13,9 +13,10 @@ const TICKS: f64 = 100.0;
 const MAX_THREADS: usize = 4096;
 
 /// The pools threads' CPU time is counted under.
-pub const POOLS: [&str; 12] = [
+pub const POOLS: [&str; 13] = [
     "exec",
     "seal",
+    "recover",
     "tokio",
     "persist",
     "served",
@@ -34,6 +35,7 @@ fn pool(name: &str) -> usize {
     let pool = match name {
         n if n.starts_with("exec-") => "exec",
         n if n.starts_with("seal-") => "seal",
+        n if n.starts_with("recover-") => "recover",
         n if n.starts_with("tokio-") => "tokio",
         "seth-persist" => "persist",
         "served-log" => "served",

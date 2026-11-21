@@ -7,7 +7,7 @@ mod filters;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -1401,8 +1401,48 @@ fn get_logs<C: Chain>(rpc: &Rpc<C>, filter: &Value) -> RpcResult {
     let logs = Matcher::new(filter)?
         .scan(rpc, from, to)
         .map_err(|(number, _)| not_held(number, rpc.chain().earliest()))?;
-    logs.map(Value::Array)
-        .ok_or_else(|| invalid(format!("more than {MAX_LOGS} logs match")))
+    logs.map(Value::Array).ok_or_else(|| {
+        LOGS.over_logs.fetch_add(1, Relaxed);
+        invalid(format!("more than {MAX_LOGS} logs match"))
+    })
+}
+
+/// What log queries have cost since the process started.
+pub static LOGS: Logs = Logs {
+    blocks: AtomicU64::new(0),
+    examined: AtomicU64::new(0),
+    matched: AtomicU64::new(0),
+    over_blocks: AtomicU64::new(0),
+    over_logs: AtomicU64::new(0),
+};
+
+pub struct Logs {
+    /// Blocks scanned for logs.
+    pub blocks: AtomicU64,
+    /// Logs in them checked against a filter.
+    pub examined: AtomicU64,
+    /// Logs that matched.
+    pub matched: AtomicU64,
+    /// Queries refused for spanning more than [`MAX_LOG_BLOCKS`].
+    pub over_blocks: AtomicU64,
+    /// Queries refused for matching more than [`MAX_LOGS`].
+    pub over_logs: AtomicU64,
+}
+
+/// What one scan has cost, added to [`LOGS`] once it ends.
+#[derive(Default)]
+struct Scanned {
+    blocks: u64,
+    examined: u64,
+    matched: u64,
+}
+
+impl Drop for Scanned {
+    fn drop(&mut self) {
+        LOGS.blocks.fetch_add(self.blocks, Relaxed);
+        LOGS.examined.fetch_add(self.examined, Relaxed);
+        LOGS.matched.fetch_add(self.matched, Relaxed);
+    }
 }
 
 /// The logs a filter's `address` and `topics` select.
@@ -1467,11 +1507,13 @@ impl Matcher {
         to: u64,
     ) -> Result<Option<Vec<Value>>, (u64, Vec<Value>)> {
         let mut logs = Vec::new();
+        let mut scanned = Scanned::default();
         for number in from..=to {
             let chain = rpc.chain();
             let Some(block) = chain.block(number) else {
                 return Err((number, logs));
             };
+            scanned.blocks += 1;
             let mut log_index = 0usize;
             for (tx_index, receipt) in block.receipts.iter().enumerate() {
                 for log in &receipt.logs {
@@ -1479,8 +1521,10 @@ impl Matcher {
                         if logs.len() == MAX_LOGS {
                             return Ok(None);
                         }
+                        scanned.matched += 1;
                         logs.push(log_json(&block, tx_index, log_index, log));
                     }
+                    scanned.examined += 1;
                     log_index += 1;
                 }
             }
@@ -1624,6 +1668,7 @@ fn log_changes<C: Chain>(rpc: &Rpc<C>, criteria: &Value, cursor: &mut u64) -> Rp
         }
         if from == to {
             *cursor = to + 1;
+            LOGS.over_logs.fetch_add(1, Relaxed);
             return Err(invalid(format!(
                 "block {from} has more than {MAX_LOGS} matching logs"
             )));
@@ -1650,6 +1695,7 @@ fn log_range(
     };
     let to = to.min(node.head().number);
     if to.saturating_sub(from) >= MAX_LOG_BLOCKS {
+        LOGS.over_blocks.fetch_add(1, Relaxed);
         return Err(invalid(format!(
             "block range must be at most {MAX_LOG_BLOCKS} blocks"
         )));

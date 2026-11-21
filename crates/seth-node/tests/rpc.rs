@@ -421,12 +421,28 @@ async fn serves_the_ethereum_api() {
         assert_eq!(get(method, params).await, Value::Null, "{method}");
     }
     let topic = format!("0x{:064x}", 7);
+    let scans = |logs: &seth_rpc::Logs| {
+        [&logs.blocks, &logs.examined, &logs.matched].map(|count| count.load(Relaxed))
+    };
+    let before = scans(&seth_rpc::LOGS);
     let logs = get(
         "eth_getLogs",
         rpc_params![json!({"fromBlock": "0x0", "address": hex20(emitter), "topics": [topic]})],
     )
     .await;
     assert_eq!(logs.as_array().map(Vec::len), Some(1));
+    // Other tests scan too, so the counts grow by at least these.
+    let after = scans(&seth_rpc::LOGS);
+    let head = get("eth_blockNumber", rpc_params![]).await;
+    let head = u64::from_str_radix(head.as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+    for (grown, least) in after
+        .iter()
+        .zip(&before)
+        .map(|(a, b)| a - b)
+        .zip([head + 1, 1, 1])
+    {
+        assert!(grown >= least, "{before:?} {after:?}");
+    }
     let changes = rpc_params![blocks.clone()];
     assert_eq!(
         get("eth_getFilterChanges", changes).await,

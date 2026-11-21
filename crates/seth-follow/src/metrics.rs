@@ -412,6 +412,7 @@ impl Metrics {
         out += &recovery_rows();
         if let Some(calls) = seth_rpc::CALLS.get() {
             out += &rpc_rows(calls);
+            out += &log_rows(&seth_rpc::LOGS);
         }
         out += &self.sender_rows();
         out += &self.disk_rows();
@@ -593,6 +594,30 @@ fn rpc_rows(calls: &seth_rpc::Calls) -> String {
         &|c| c.nanos.load(Relaxed) as f64 / 1e9,
     );
     out
+}
+
+/// What the RPC's log queries have scanned, and those it refused.
+fn log_rows(logs: &seth_rpc::Logs) -> String {
+    format!(
+        "# HELP seth_follow_rpc_log_blocks_total Blocks the RPC scanned for logs.\n\
+         # TYPE seth_follow_rpc_log_blocks_total counter\n\
+         seth_follow_rpc_log_blocks_total {}\n\
+         # HELP seth_follow_rpc_logs_examined_total Logs the RPC checked against a filter.\n\
+         # TYPE seth_follow_rpc_logs_examined_total counter\n\
+         seth_follow_rpc_logs_examined_total {}\n\
+         # HELP seth_follow_rpc_logs_matched_total Logs that matched a filter.\n\
+         # TYPE seth_follow_rpc_logs_matched_total counter\n\
+         seth_follow_rpc_logs_matched_total {}\n\
+         # HELP seth_follow_rpc_log_refusals_total Log queries refused, by the limit they passed.\n\
+         # TYPE seth_follow_rpc_log_refusals_total counter\n\
+         seth_follow_rpc_log_refusals_total{{limit=\"blocks\"}} {}\n\
+         seth_follow_rpc_log_refusals_total{{limit=\"logs\"}} {}\n",
+        logs.blocks.load(Relaxed),
+        logs.examined.load(Relaxed),
+        logs.matched.load(Relaxed),
+        logs.over_blocks.load(Relaxed),
+        logs.over_logs.load(Relaxed),
+    )
 }
 
 fn recorder_rows(recorder: &Recorder) -> String {
@@ -1115,6 +1140,20 @@ mod tests {
             assert!(rows.contains(row), "{row} in {rows}");
         }
         assert!(!rows.contains("eth_chainId"), "{rows}");
+    }
+
+    #[test]
+    fn exports_log_scans_and_refusals() {
+        let rows = log_rows(&seth_rpc::LOGS);
+        for row in [
+            "seth_follow_rpc_log_blocks_total ",
+            "seth_follow_rpc_logs_examined_total ",
+            "seth_follow_rpc_logs_matched_total ",
+            "seth_follow_rpc_log_refusals_total{limit=\"blocks\"} ",
+            "seth_follow_rpc_log_refusals_total{limit=\"logs\"} ",
+        ] {
+            assert!(rows.contains(row), "{row} in {rows}");
+        }
     }
 
     #[test]

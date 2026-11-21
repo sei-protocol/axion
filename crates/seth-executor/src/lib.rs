@@ -160,6 +160,9 @@ struct Shard {
     entries: flat::Entries,
     /// Rows of the base deleted since.
     deleted: BTreeSet<Vec<u8>>,
+    /// Rows written since that the base does not hold, so deleting one
+    /// leaves nothing to delete from the base.
+    fresh: BTreeSet<Vec<u8>>,
 }
 
 impl Default for Shards {
@@ -212,7 +215,7 @@ impl Shards {
         })
     }
 
-    /// Applies `changes`, keeping the deleted keys if `based`.
+    /// Applies `changes`, keeping the deleted keys of base rows if `based`.
     fn apply(&mut self, changes: Vec<RowChange>, based: bool) {
         let at: Vec<usize> = changes.par_iter().map(|(key, _, _)| shard(key)).collect();
         let mut parts = vec![Vec::new(); SHARDS];
@@ -226,12 +229,14 @@ impl Shards {
 
 impl Shard {
     fn apply(&mut self, changes: Vec<RowChange>, based: bool) {
-        for (key, _, new) in changes {
+        for (key, old, new) in changes {
             if based {
-                if new.is_some() {
-                    self.deleted.remove(&key);
-                } else {
-                    self.deleted.insert(key.clone());
+                if new.is_none() {
+                    if !self.fresh.remove(&key) {
+                        self.deleted.insert(key.clone());
+                    }
+                } else if !self.deleted.remove(&key) && old.is_none() {
+                    self.fresh.insert(key.clone());
                 }
             }
             match new {
@@ -1600,6 +1605,120 @@ mod tests {
         check(&state);
         state.unfreeze(&layer, Arc::new(disk));
         check(&state);
+    }
+
+    #[test]
+    fn deletes_only_the_base_rows_it_must() {
+        let key = |addr: u8| flat::physical_key("evm", &balance_key(&[addr; 20])).1;
+        let write = |addr: u8, value: Option<u8>| flat::Write {
+            key: balance_key(&[addr; 20]).to_vec(),
+            value: value.map(|v| vec![v; 32]),
+        };
+        let mut want = FlatState::new();
+        want.apply(1, &[write(1, Some(1))]).unwrap();
+        let base = Arc::new(want.entries());
+        let mut state = FlatState::over(base, want.lattice().clone()).unwrap();
+        let mut block = 1;
+        let mut apply = |state: &mut FlatState, want: &mut FlatState, addr, value| {
+            block += 1;
+            state.apply(block, &[write(addr, value)]).unwrap();
+            want.apply(block, &[write(addr, value)]).unwrap();
+        };
+        let check = |state: &FlatState, want: &FlatState, deleted: u8| {
+            let deletes = state.changes().filter(|(_, row)| row.is_none());
+            let deletes: Vec<_> = deletes.map(|(key, _)| key.to_vec()).collect();
+            assert_eq!(deletes, [key(deleted)]);
+            assert_eq!(state.checksum(), want.checksum());
+            for addr in 1..=3 {
+                let (got, wanted) = (state.row(&key(addr)), want.row(&key(addr)));
+                assert_eq!(got.unwrap(), wanted.unwrap(), "row {addr}");
+            }
+        };
+
+        for i in 0..2_000 {
+            apply(&mut state, &mut want, 2 + (i % 200) as u8, Some(1));
+            apply(&mut state, &mut want, 2 + (i % 200) as u8, None);
+        }
+        assert_eq!(state.changes().count(), 0, "churn holds no rows");
+        // A base row deleted, written again and deleted again stays deleted.
+        for value in [None, Some(2), None] {
+            apply(&mut state, &mut want, 1, value);
+        }
+        // A new row deleted and written again reads as written.
+        for value in [Some(3), None, Some(4)] {
+            apply(&mut state, &mut want, 2, value);
+        }
+        check(&state, &want, 1);
+
+        // Rows held before a save are in the base after it.
+        let _saving = state.freeze();
+        apply(&mut state, &mut want, 2, None);
+        apply(&mut state, &mut want, 3, Some(5));
+        apply(&mut state, &mut want, 3, None);
+        check(&state, &want, 2);
+    }
+
+    #[test]
+    fn rows_over_a_base_match_rows_without_one() {
+        let key = |addr: u8| flat::physical_key("evm", &balance_key(&[addr; 20])).1;
+        let write = |addr: u8, value: Option<u8>| flat::Write {
+            key: balance_key(&[addr; 20]).to_vec(),
+            value: value.map(|v| vec![v; 32]),
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let check = |state: &FlatState, want: &FlatState, block: u64| {
+            assert_eq!(state.checksum(), want.checksum(), "checksum at {block}");
+            for addr in 0..6 {
+                let (got, wanted) = (state.row(&key(addr)), want.row(&key(addr)));
+                assert_eq!(got.unwrap(), wanted.unwrap(), "row {addr} at {block}");
+            }
+        };
+        let mut want = FlatState::new();
+        let mut disk = flat::Entries::new();
+        let mut saved = want.lattice().clone();
+        let mut state = FlatState::over(Arc::new(disk.clone()), saved.clone()).unwrap();
+        let mut since = Vec::new();
+        for block in 1..=3_000u64 {
+            let mut writes = Vec::new();
+            for addr in 0..6 {
+                if next(3) == 0 {
+                    let value = next(3) as u8;
+                    writes.push(write(addr, (value != 0).then_some(value)));
+                }
+            }
+            want.apply(block, &writes).unwrap();
+            state.apply(block, &writes).unwrap();
+            since.push((block, writes));
+            if block % 50 == 0 {
+                let layer = state.freeze();
+                check(&state, &want, block);
+                if block % 150 == 0 {
+                    // The save fails, and a restart executes again from the
+                    // last save.
+                    state = FlatState::over(Arc::new(disk.clone()), saved.clone()).unwrap();
+                    for (block, writes) in &since {
+                        state.apply(*block, writes).unwrap();
+                    }
+                } else {
+                    for (key, row) in layer.changes() {
+                        match row {
+                            Some(row) => disk.insert(key.to_vec(), row.clone()),
+                            None => disk.remove(key),
+                        };
+                    }
+                    assert_eq!(disk, want.entries(), "saved rows at {block}");
+                    state.unfreeze(&layer, Arc::new(disk.clone()));
+                    (saved, since) = (want.lattice().clone(), Vec::new());
+                }
+            }
+            check(&state, &want, block);
+        }
     }
 
     #[test]

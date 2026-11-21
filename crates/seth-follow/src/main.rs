@@ -1441,7 +1441,7 @@ async fn run() -> std::result::Result<(), String> {
     } = flags(env::args().skip(1))?;
     let _ = METRICS.duty.set(metrics::Duty {
         role: role.map_or("none", Role::name),
-        history: retention.roads,
+        history: if data.is_some() { retention.roads } else { 0 },
     });
     #[cfg(target_os = "linux")]
     if cpu_profile {

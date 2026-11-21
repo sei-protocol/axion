@@ -231,11 +231,13 @@ impl Me {
                     };
                     let mux = Mux::new(server_config());
                     let run = mux.clone();
-                    tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
-                    match member {
+                    let run = tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
+                    let r = match member {
                         Some(key) => node::serve(&mux, key, me.node.clone()).await,
                         None => node::serve_node(&mux, me.node.clone()).await,
-                    }
+                    };
+                    run.abort();
+                    r
                 };
                 if let Err(e) = served.await {
                     tracing::warn!(%from, error = %e, "validator connection");

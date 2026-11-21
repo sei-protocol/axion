@@ -22,11 +22,37 @@ pub const MAX_TXS_BYTES: usize = MAX_TXS * 1024;
 const NANOS: i64 = 1_000_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Error(String);
+pub struct Error {
+    msg: String,
+    bad_signature: bool,
+}
+
+impl Error {
+    fn new(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            bad_signature: false,
+        }
+    }
+
+    fn bad_signature(msg: &str) -> Self {
+        Self {
+            bad_signature: true,
+            ..Self::new(msg)
+        }
+    }
+
+    /// Whether a committee member's signature failed to verify: something
+    /// no member following the protocol sends, unlike a vote from another
+    /// epoch or a signer outside this committee.
+    pub fn is_bad_signature(&self) -> bool {
+        self.bad_signature
+    }
+}
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.msg)
     }
 }
 
@@ -35,17 +61,17 @@ impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
 macro_rules! bail {
-    ($($arg:tt)*) => { return Err(Error(format!($($arg)*))) };
+    ($($arg:tt)*) => { return Err(Error::new(format!($($arg)*))) };
 }
 
 fn req<T>(v: Option<T>, what: &str) -> Result<T> {
-    v.ok_or_else(|| Error(format!("{what}: missing")))
+    v.ok_or_else(|| Error::new(format!("{what}: missing")))
 }
 
 fn bytes<const N: usize>(v: &Option<Vec<u8>>, what: &str) -> Result<[u8; N]> {
     req(v.as_deref(), what)?
         .try_into()
-        .map_err(|_| Error(format!("{what}: want {N} bytes")))
+        .map_err(|_| Error::new(format!("{what}: want {N} bytes")))
 }
 
 fn key(k: &Option<PublicKey>) -> Result<[u8; 32]> {
@@ -83,7 +109,7 @@ impl Committee {
             }
             total = total
                 .checked_add(m.weight)
-                .ok_or(Error("total weight overflow".into()))?;
+                .ok_or(Error::new("total weight overflow"))?;
         }
         Ok(Self { members, total })
     }
@@ -206,7 +232,7 @@ fn timestamp(t: &Option<Timestamp>) -> Result<Timestamp> {
     );
     let seconds = s
         .checked_add(n.div_euclid(NANOS))
-        .ok_or(Error("timestamp overflow".into()))?;
+        .ok_or(Error::new("timestamp overflow"))?;
     Ok(Timestamp {
         seconds: Some(seconds),
         nanos: Some(n.rem_euclid(NANOS) as i32),
@@ -551,7 +577,7 @@ fn signer(sig: &Option<Signature>, hash: &Hash, c: &Committee) -> Result<[u8; 32
         bail!("vote from a non-validator");
     }
     if !ed25519::verify(&signer, Some(TAG), hash, &bytes(&sig.sig, "sig")?) {
-        bail!("bad vote signature");
+        return Err(Error::bad_signature("bad vote signature"));
     }
     Ok(signer)
 }
@@ -736,9 +762,9 @@ impl ViewSpec<'_> {
 /// Checks the signatures by members of `c` that `m` carries, but nothing
 /// they sign, so that verifying `m` again as consensus does finds them
 /// already checked. Only a proposal for `view` is checked, as consensus
-/// verifies no other.
-pub fn check_signatures(m: &Consensus, c: &Committee, view: View) {
-    let _ = match m {
+/// verifies no other. Returns the first check that failed.
+pub fn check_signatures(m: &Consensus, c: &Committee, view: View) -> Result<()> {
+    match m {
         Consensus::Proposal(p) => check_proposal(p, c, view),
         Consensus::PrepareVote(v) => (|| {
             let m = req(v.msg.as_ref(), "msg")?;
@@ -773,7 +799,7 @@ pub fn check_signatures(m: &Consensus, c: &Committee, view: View) {
             )
         })(),
         Consensus::TimeoutVote(_) | Consensus::TimeoutQc(_) => Ok(()),
-    };
+    }
 }
 
 /// Checks the signature of `view`'s leader, then the LaneQCs consensus
@@ -821,7 +847,7 @@ fn check_proposal(p: &FullProposal, c: &Committee, view: View) -> Result<()> {
         if first == next {
             continue;
         }
-        let q = last_lane_qc(p, m).ok_or(Error("missing lane QC".into()))?;
+        let q = last_lane_qc(p, m).ok_or(Error::new("missing lane QC"))?;
         if q.header().and_then(|h| h.block_number) != Some(next - 1) {
             bail!("lane QC for another block than the range ends at");
         }
@@ -852,7 +878,7 @@ fn check(sig: &Signature, hash: &Hash, c: &Committee) -> Result<()> {
         bail!("signer is not a validator");
     }
     if !ed25519::verify(&signer, Some(TAG), hash, &bytes(&sig.sig, "sig")?) {
-        bail!("bad signature");
+        return Err(Error::bad_signature("bad signature"));
     }
     Ok(())
 }
@@ -929,7 +955,7 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
         if first == next {
             continue;
         }
-        let qc = last_lane_qc(p, m).ok_or(Error("missing lane QC".into()))?;
+        let qc = last_lane_qc(p, m).ok_or(Error::new("missing lane QC"))?;
         if qc.header().unwrap().block_number != Some(next - 1) || verify_lane_qc(qc, ep)? != last {
             bail!("lane QC for another block than the range ends at");
         }
@@ -1273,10 +1299,12 @@ pub(crate) mod tests {
             msg: Some(vote.clone()),
         };
         assert_eq!(lane_vote_signer(&lane(&seed), &c).unwrap(), (key, hash));
-        assert!(lane_vote_signer(&lane(&[8; 32]), &c).is_err());
+        assert!(!lane_vote_signer(&lane(&[8; 32]), &c)
+            .unwrap_err()
+            .is_bad_signature());
         let mut other = lane(&seed);
         other.msg.as_mut().unwrap().epoch_index = Some(1);
-        assert!(lane_vote_signer(&other, &c).is_err());
+        assert!(lane_vote_signer(&other, &c).unwrap_err().is_bad_signature());
 
         let vote = AppProposal {
             road_index: Some(3),
@@ -1291,10 +1319,12 @@ pub(crate) mod tests {
             app_vote_signer(&app(&seed), &c).unwrap(),
             (key, vote.clone())
         );
-        assert!(app_vote_signer(&app(&[8; 32]), &c).is_err());
+        assert!(!app_vote_signer(&app(&[8; 32]), &c)
+            .unwrap_err()
+            .is_bad_signature());
         let mut other = app(&seed);
         other.msg.as_mut().unwrap().road_index = Some(4);
-        assert!(app_vote_signer(&other, &c).is_err());
+        assert!(app_vote_signer(&other, &c).unwrap_err().is_bad_signature());
     }
 
     #[test]

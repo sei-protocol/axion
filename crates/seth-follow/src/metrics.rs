@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use seth_executor::{Path, RECOVERED};
 use seth_validator::node::{Heard, Node};
-use seth_validator::stats::LockTimes;
+use seth_validator::stats::{LockTimes, Signed, Stats};
 
 use crate::recorder::Recorder;
 use crate::threads::{ThreadCpu, POOLS};
@@ -827,6 +827,7 @@ pub(crate) fn validator_rows(node: &Node) -> String {
         );
     }
     out += &lock_rows("state_lock", "the consensus state lock", &s.state_lock);
+    out += &bad_signature_rows(s);
     out + &peer_rows(node.heard())
 }
 
@@ -860,6 +861,25 @@ fn lock_rows(lock: &str, what: &str, times: &LockTimes) -> String {
 
 /// What the member has heard from each peer, as `seth_validator_peer_*`
 /// series labelled by the peer's key.
+fn bad_signature_rows(s: &Stats) -> String {
+    let mut out = String::from(
+        "# HELP seth_validator_bad_signatures_total Signatures by committee members that failed, in messages peers sent, by class.\n\
+         # TYPE seth_validator_bad_signatures_total counter\n",
+    );
+    for (class, n) in Signed::NAMES.iter().zip(&s.bad_signatures) {
+        out += &format!(
+            "seth_validator_bad_signatures_total{{class=\"{class}\"}} {}\n",
+            n.load(Relaxed)
+        );
+    }
+    out + &format!(
+        "# HELP seth_validator_peer_closed_total Peer connections this member closed, by reason.\n\
+         # TYPE seth_validator_peer_closed_total counter\n\
+         seth_validator_peer_closed_total{{reason=\"bad_signatures\"}} {}\n",
+        s.closed_bad_signatures.load(Relaxed)
+    )
+}
+
 fn peer_rows(heard: Vec<([u8; 32], Heard)>) -> String {
     const KINDS: [&str; 5] = [
         "proposal",

@@ -4,10 +4,10 @@
 //! blocks, its lane and app votes, CommitQCs).
 
 use std::future::Future;
-use std::io::{Error, Result};
+use std::io::{Error, ErrorKind, Result};
 use std::sync::Arc;
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
 
 use crate::autobahn::{
@@ -48,17 +48,38 @@ pub async fn serve<D: Data>(mux: &Mux, data: Arc<D>) -> Result<()> {
 
 /// Offers `rpc` to the client again and again, handling each call on a task
 /// of its own. The tasks are aborted once this returns or is dropped.
+/// The error a handler fails with to close the connection it serves, for
+/// a peer it no longer takes messages from. Other failures end only their
+/// stream.
+pub fn refused(why: String) -> Error {
+    Error::new(ErrorKind::PermissionDenied, why)
+}
+
 async fn each<D, F, Fut>(rpc: &Rpc, mux: &Mux, data: &Arc<D>, handle: F) -> Result<()>
 where
     D: Send + Sync + 'static,
     F: Fn(Stream, Arc<D>) -> Fut,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    let mut tasks = JoinSet::new();
-    loop {
-        let stream = rpc.serve(mux).await?;
-        while tasks.try_join_next().is_some() {}
-        tasks.spawn(handle(stream, data.clone()));
+    let (refuse, mut refused) = mpsc::channel(1);
+    let accept = async {
+        let mut tasks = JoinSet::new();
+        loop {
+            let stream = rpc.serve(mux).await?;
+            while tasks.try_join_next().is_some() {}
+            let (handled, refuse) = (handle(stream, data.clone()), refuse.clone());
+            tasks.spawn(async move {
+                if let Err(e) = handled.await {
+                    if e.kind() == ErrorKind::PermissionDenied {
+                        let _ = refuse.try_send(e);
+                    }
+                }
+            });
+        }
+    };
+    tokio::select! {
+        r = accept => r,
+        Some(e) = refused.recv() => Err(e),
     }
 }
 
@@ -221,7 +242,7 @@ fn invalid(msg: &str) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::autobahn::{AppProposal, CommitQc, CommitVote, Payload, RoadBlockHeader};
+    use crate::autobahn::{AppProposal, CommitQc, CommitVote, Consensus, Payload, RoadBlockHeader};
     use crate::giga::{
         client_config, get_block, server_config, stream_app_qcs, stream_full_commit_qcs,
         tests::pair,
@@ -327,7 +348,11 @@ mod tests {
         }
 
         async fn push(&self, from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
+            let refuse = msg.t.is_some();
             self.pushed.send((from, msg)).unwrap();
+            if refuse {
+                return Err(refused("refused".into()));
+            }
             Ok(())
         }
     }
@@ -394,6 +419,30 @@ mod tests {
             let qc = s.recv_msg::<CommitQc>().await.unwrap();
             assert_eq!(qc.vote.unwrap().header.unwrap().index, Some(want));
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_message_ends_serving_the_connection() {
+        let (server, client) = pair().await;
+        let (pushed, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let member = Arc::new(Member {
+            lane_votes: broadcast::channel(8).0,
+            app_votes: broadcast::channel(8).0,
+            pushed,
+        });
+        let served = tokio::spawn(async move { serve_validator(&server, [9; 32], member).await });
+        let s = CONSENSUS.call(&client).await.unwrap();
+        s.send_msg(&ConsensusMsg::default()).await.unwrap();
+        received.recv().await.unwrap();
+        assert!(!served.is_finished());
+        s.send_msg(&ConsensusMsg {
+            t: Some(Consensus::TimeoutQc(Default::default())),
+        })
+        .await
+        .unwrap();
+        let served = tokio::time::timeout(std::time::Duration::from_secs(10), served);
+        let e = served.await.unwrap().unwrap().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied);
     }
 
     #[tokio::test]

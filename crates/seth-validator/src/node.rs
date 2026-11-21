@@ -14,16 +14,18 @@ use std::time::{Duration, Instant, SystemTime};
 
 use prost::Message;
 use seth_p2p::autobahn::{
-    self, AppQc, Block, BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg, FullCommitQc, Hash,
-    LaneBlockPos, LaneId, LaneQc, PublicKey, Signature, SignedAppVote, SignedBlock, Timestamp,
+    self, AppProposal, AppQc, Block, BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg,
+    FullCommitQc, Hash, LaneBlockPos, LaneId, LaneQc, PublicKey, Signature, SignedAppVote,
+    SignedBlock, Timestamp,
 };
 use seth_p2p::follow::Epochs;
 use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
 use seth_p2p::mux::Mux;
 use seth_p2p::serve::{self, Votes};
 use seth_p2p::verify::{
-    block_header_hash, lane_range, verify_app_qc, verify_block, verify_commit_qc,
-    verify_full_commit_qc, verify_lane_vote, verify_lane_vote_v2, Committee, Epoch, View,
+    app_vote_signer, block_header_hash, lane_range, lane_vote_signer, verify_app_qc, verify_block,
+    verify_commit_qc, verify_full_commit_qc, verify_lane_vote, verify_lane_vote_v2, Committee,
+    Epoch, View,
 };
 use seth_p2p::{ed25519, serve::Validator};
 use seth_wal::{Log, Syncer};
@@ -95,6 +97,13 @@ pub struct Config {
     /// The most bytes the finalised roads kept to serve nodes outside the
     /// committee may encode to.
     pub served_bytes: usize,
+}
+
+/// What a peer's vote was verified to be before the state lock, against
+/// `committee`; it stands only while that is still the current committee.
+struct Checked<T> {
+    committee: Arc<Committee>,
+    value: T,
 }
 
 /// The votes for one lane's blocks: who voted per block number, and the weight,
@@ -1192,7 +1201,7 @@ impl Node {
             }
         }
         for v in std::mem::take(&mut st.early_votes) {
-            self.count(st, &v);
+            self.count(st, &v, None);
         }
     }
 
@@ -1211,14 +1220,14 @@ impl Node {
 
     /// Counts and serves this member's own lane vote.
     fn vote(&self, st: &mut State, v: LaneVote) {
-        self.count(st, &v);
+        self.count(st, &v, None);
         st.lane_votes.push(v.clone());
         let _ = self.lane_votes.send(v);
     }
 
     /// Counts a lane vote for a committee lane and keeps one for the next
     /// epoch until this member enters it; any other is dropped.
-    fn count(&self, st: &mut State, v: &LaneVote) {
+    fn count(&self, st: &mut State, v: &LaneVote, checked: Option<Checked<([u8; 32], Hash)>>) {
         let c = &st.epoch.committee;
         let (header, sig, v2) = match (self.lane_vote_epoch, &v.lane_vote_v3, &v.lane_vote) {
             (true, Some(s), _) => {
@@ -1245,8 +1254,16 @@ impl Node {
         if c.member(&lane).is_none_or(|m| Some(m.joined) != joined) {
             return;
         }
-        let verified = match &v.lane_vote_v3 {
-            Some(s) if self.lane_vote_epoch => verify_lane_vote_v2(s, &st.epoch),
+        let checked = self.current(checked);
+        let verified = match (&v.lane_vote_v3, checked) {
+            (Some(s), Some(k))
+                if self.lane_vote_epoch
+                    && s.msg.as_ref().and_then(|m| m.epoch_index) == Some(st.epoch.index) =>
+            {
+                Ok(k)
+            }
+            (Some(s), _) if self.lane_vote_epoch => verify_lane_vote_v2(s, &st.epoch),
+            (_, Some(k)) => Ok(k),
             _ => verify_lane_vote(v.lane_vote.as_ref().expect("matched above"), c),
         };
         let Ok((signer, hash)) = verified else {
@@ -1681,40 +1698,68 @@ impl Node {
         let s = giga::stream_lane_votes(mux).await?;
         loop {
             let v = s.recv_msg::<LaneVote>().await?;
-            self.check_lane_vote(&v);
-            self.count(&mut self.lock(), &v);
+            let checked = self.check_lane_vote(&v);
+            self.count(&mut self.lock(), &v, checked);
         }
     }
 
-    /// Checks a peer's lane vote for the current epoch before the state lock
-    /// is taken, so `count` finds its signature already verified.
-    fn check_lane_vote(&self, v: &LaneVote) {
-        let c = self.committee();
-        let _ = match (&v.lane_vote_v3, &v.lane_vote) {
-            (Some(s), _) if self.lane_vote_epoch => {
-                let epoch = self.view.borrow().map(|view| view.epoch);
-                if s.msg.as_ref().and_then(|m| m.epoch_index) != epoch {
-                    return;
+    /// Verifies a peer's lane vote for the current epoch before the state
+    /// lock is taken, so that `count` need not.
+    fn check_lane_vote(&self, v: &LaneVote) -> Option<Checked<([u8; 32], Hash)>> {
+        let committee = self.committee();
+        let value = match (self.lane_vote_epoch, &v.lane_vote_v3, &v.lane_vote) {
+            (true, Some(s), _) => {
+                let epoch = (*self.view.borrow())?.epoch;
+                if s.msg.as_ref().and_then(|m| m.epoch_index) != Some(epoch) {
+                    return None;
                 }
-                seth_p2p::verify::check_lane_vote_v2(s, &c)
+                lane_vote_signer(s, &committee)
             }
-            (_, Some(s)) => seth_p2p::verify::check_lane_vote(s, &c),
-            _ => Ok(()),
+            (false, _, Some(s)) => verify_lane_vote(s, &committee),
+            _ => return None,
         };
+        Some(Checked {
+            committee,
+            value: value.ok()?,
+        })
     }
 
     async fn take_app_votes(&self, mux: &Mux) -> Result<()> {
         let s = giga::stream_app_votes(mux).await?;
         loop {
             if let Some(v) = s.recv_msg::<AppVote>().await?.app_vote {
-                if let Some(view) = *self.view.borrow() {
-                    let _ = seth_p2p::verify::check_app_vote(&v, &self.committee(), view.epoch);
-                }
+                let checked = self.check_app_vote(&v);
                 let mut st = self.lock();
-                let qc = st.app.push(&v).ok().flatten();
+                let signed = self.current(checked);
+                let qc = st.app.push_signed(&v, signed).ok().flatten();
                 self.keep_app_qcs(&st, qc);
             }
         }
+    }
+
+    /// Verifies a peer's app vote for the current epoch before the state lock
+    /// is taken, so that `AppVotes` need not.
+    fn check_app_vote(&self, v: &SignedAppVote) -> Option<Checked<([u8; 32], AppProposal)>> {
+        let epoch = (*self.view.borrow())?.epoch;
+        if v.msg.as_ref().and_then(|m| m.epoch_index) != Some(epoch) {
+            return None;
+        }
+        let committee = self.committee();
+        let value = app_vote_signer(v, &committee).ok()?;
+        Some(Checked { committee, value })
+    }
+
+    /// The value `checked` holds, if it was verified against the committee
+    /// still current. Called under the state lock, which entering an epoch
+    /// holds while it replaces the committee.
+    fn current<T>(&self, checked: Option<Checked<T>>) -> Option<T> {
+        let c = self
+            .committee
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        checked
+            .filter(|k| Arc::ptr_eq(&k.committee, &c))
+            .map(|k| k.value)
     }
 
     /// Takes the AppQCs the member on `mux` serves, so a member that missed
@@ -2661,7 +2706,7 @@ mod tests {
                 payload_hash: Some(vec![0; 32]),
             };
             let v = st.lanes.vote(&header, None);
-            n.count(&mut st, &v);
+            n.count(&mut st, &v, None);
             st.tally
                 .lanes
                 .get(&key)
@@ -2670,6 +2715,55 @@ mod tests {
         assert!(!vote([9; 32], 0));
         assert!(!vote(n.key, 1));
         assert!(vote(n.key, 0));
+    }
+
+    #[tokio::test]
+    async fn lane_votes_checked_before_the_lock_count_while_their_committee_is_current() {
+        let mut net = Net::new();
+        net.lane_vote_epoch = true;
+        let (n, peer) = (net.open(0), net.open(1));
+        let header = BlockHeader {
+            lane_id: Some(lane_id(&n.key, 0)),
+            block_number: Some(0),
+            parent_hash: Some(vec![0; 32]),
+            payload_hash: Some(vec![0; 32]),
+        };
+        let index = n.lock().epoch.index;
+        let mut v = peer.lock().lanes.vote(&header, Some(index));
+        let sig = v
+            .lane_vote_v3
+            .as_mut()
+            .and_then(|s| s.sig.as_mut())
+            .unwrap();
+        sig.sig = Some(vec![0; 64]);
+        let value = (peer.key, block_header_hash(&header).unwrap());
+        let mut st = n.lock();
+        let counted = |st: &State| {
+            st.tally
+                .lanes
+                .get(&n.key)
+                .and_then(|(_, votes)| votes.get(&0))
+                .is_some_and(|(signers, _)| signers.contains(&peer.key))
+        };
+        let stale = Arc::new((*n.committee()).clone());
+        n.count(
+            &mut st,
+            &v,
+            Some(Checked {
+                committee: stale,
+                value,
+            }),
+        );
+        assert!(!counted(&st));
+        n.count(
+            &mut st,
+            &v,
+            Some(Checked {
+                committee: n.committee(),
+                value,
+            }),
+        );
+        assert!(counted(&st));
     }
 
     #[tokio::test]
@@ -2698,7 +2792,7 @@ mod tests {
             st.lanes.vote(&header, Some(index + 2)),
             early,
         ] {
-            n.count(&mut st, &v);
+            n.count(&mut st, &v, None);
             assert!(!counted(&st, &peer.key) && !counted(&st, &n.key));
         }
         let v = st.lanes.vote(&header, Some(index));

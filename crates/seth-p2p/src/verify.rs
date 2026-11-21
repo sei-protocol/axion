@@ -186,7 +186,8 @@ pub struct Epoch {
 }
 
 impl Epoch {
-    fn check(&self, epoch: u64, road: u64) -> Result<()> {
+    /// Checks that `road` of `epoch` is in this epoch.
+    pub fn check(&self, epoch: u64, road: u64) -> Result<()> {
         if epoch != self.index {
             bail!("epoch {epoch}, want {}", self.index);
         }
@@ -432,15 +433,27 @@ pub fn verify_state_sync_proof(p: &StateSyncProof, ep: &Epoch) -> Result<(Road, 
 /// Verifies a signed app vote; returns its signer and the vote in canonical
 /// form.
 pub fn verify_app_vote(v: &SignedAppVote, ep: &Epoch) -> Result<([u8; 32], AppProposal)> {
-    let p = req(v.msg.as_ref(), "msg")?;
-    let vote = AppProposal {
-        road_index: Some(req(p.road_index, "road_index")?),
-        app_hash: Some(bytes::<32>(&p.app_hash, "app_hash")?.to_vec()),
-        epoch_index: Some(req(p.epoch_index, "epoch_index")?),
-    };
+    let vote = app_vote(v)?;
     ep.check(vote.epoch_index.unwrap(), vote.road_index.unwrap())?;
     let signer = signer(&v.sig, &msg_hash(MsgKind::AppVote, &vote), &ep.committee)?;
     Ok((signer, vote))
+}
+
+/// Verifies an app vote's signature by a member of `c`, leaving its epoch
+/// and road to the caller; returns its signer and the vote it signs.
+pub fn app_vote_signer(v: &SignedAppVote, c: &Committee) -> Result<([u8; 32], AppProposal)> {
+    let vote = app_vote(v)?;
+    let signer = signer(&v.sig, &msg_hash(MsgKind::AppVote, &vote), c)?;
+    Ok((signer, vote))
+}
+
+fn app_vote(v: &SignedAppVote) -> Result<AppProposal> {
+    let p = req(v.msg.as_ref(), "msg")?;
+    Ok(AppProposal {
+        road_index: Some(req(p.road_index, "road_index")?),
+        app_hash: Some(bytes::<32>(&p.app_hash, "app_hash")?.to_vec()),
+        epoch_index: Some(req(p.epoch_index, "epoch_index")?),
+    })
 }
 
 /// A consensus view: the road it decides and the attempt at it.
@@ -488,9 +501,17 @@ pub fn verify_lane_vote(v: &SignedBlockHeader, c: &Committee) -> Result<([u8; 32
 /// Verifies an epoch-indexed lane vote from a member of `ep`'s committee;
 /// returns its signer and the hash of the header it votes for.
 pub fn verify_lane_vote_v2(v: &SignedLaneVote, ep: &Epoch) -> Result<([u8; 32], Hash)> {
+    lane_vote_in(req(v.msg.as_ref(), "msg")?, ep)?;
+    lane_vote_signer(v, &ep.committee)
+}
+
+/// Verifies an epoch-indexed lane vote's signature by a member of `c`,
+/// leaving its epoch to the caller; returns its signer and the hash of the
+/// header it votes for.
+pub fn lane_vote_signer(v: &SignedLaneVote, c: &Committee) -> Result<([u8; 32], Hash)> {
     let vote = req(v.msg.as_ref(), "msg")?;
-    let hash = block_header_hash(lane_vote_in(vote, ep)?)?;
-    let signer = signer(&v.sig, &lane_vote_hash(vote), &ep.committee)?;
+    let hash = block_header_hash(req(vote.header.as_ref(), "header")?)?;
+    let signer = signer(&v.sig, &lane_vote_hash(vote), c)?;
     Ok((signer, hash))
 }
 
@@ -753,42 +774,6 @@ pub fn check_signatures(m: &Consensus, c: &Committee, view: View) {
         })(),
         Consensus::TimeoutVote(_) | Consensus::TimeoutQc(_) => Ok(()),
     };
-}
-
-/// Checks the signature on a lane vote by a member of `c`, and nothing else.
-pub fn check_lane_vote(v: &SignedBlockHeader, c: &Committee) -> Result<()> {
-    let header = req(v.msg.as_ref(), "msg")?;
-    check(
-        req(v.sig.as_ref(), "sig")?,
-        &msg_hash(MsgKind::LaneVote, header),
-        c,
-    )
-}
-
-/// Checks the signature on an epoch-indexed lane vote by a member of `c`,
-/// and nothing else.
-pub fn check_lane_vote_v2(v: &SignedLaneVote, c: &Committee) -> Result<()> {
-    let vote = req(v.msg.as_ref(), "msg")?;
-    check(req(v.sig.as_ref(), "sig")?, &lane_vote_hash(vote), c)
-}
-
-/// Checks the signature on an app vote for `epoch` by a member of `c`, and
-/// nothing else.
-pub fn check_app_vote(v: &SignedAppVote, c: &Committee, epoch: u64) -> Result<()> {
-    let p = req(v.msg.as_ref(), "msg")?;
-    if p.epoch_index != Some(epoch) {
-        bail!("app vote for another epoch than {epoch}");
-    }
-    let vote = AppProposal {
-        road_index: Some(req(p.road_index, "road_index")?),
-        app_hash: Some(bytes::<32>(&p.app_hash, "app_hash")?.to_vec()),
-        epoch_index: p.epoch_index,
-    };
-    check(
-        req(v.sig.as_ref(), "sig")?,
-        &msg_hash(MsgKind::AppVote, &vote),
-        c,
-    )
 }
 
 /// Checks the signature of `view`'s leader, then the LaneQCs consensus
@@ -1250,10 +1235,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn checks_vote_signatures_by_members_only() {
+    fn verifies_vote_signers_by_members_only() {
         let seed = [7; 32];
+        let key = ed25519::public(&seed);
         let c = Committee::new(vec![Member {
-            key: ed25519::public(&seed),
+            key,
             joined: 0,
             weight: 1,
         }])
@@ -1266,46 +1252,49 @@ pub(crate) mod tests {
                 sig: Some(ed25519::sign(seed, Some(TAG), hash).to_vec()),
             })
         };
-        let header = BlockHeader::default();
-        let lane = |seed| SignedBlockHeader {
-            sig: sig(seed, &msg_hash(MsgKind::LaneVote, &header)),
-            msg: Some(header.clone()),
+        let header = BlockHeader {
+            lane_id: Some(crate::autobahn::LaneId {
+                validator: Some(PublicKey {
+                    ed25519: Some(key.to_vec()),
+                }),
+                joined: Some(0),
+            }),
+            block_number: Some(0),
+            parent_hash: Some(vec![0; 32]),
+            payload_hash: Some(vec![0; 32]),
         };
-        assert!(check_lane_vote(&lane(&seed), &c).is_ok());
-        assert!(check_lane_vote(&lane(&[8; 32]), &c).is_err());
-        let mut other = lane(&seed);
-        other.msg = Some(BlockHeader {
-            block_number: Some(1),
-            ..header.clone()
-        });
-        assert!(check_lane_vote(&other, &c).is_err());
-
+        let hash = block_header_hash(&header).unwrap();
         let vote = LaneVote {
             epoch_index: Some(0),
             header: Some(header.clone()),
         };
-        let mut lane = SignedLaneVote {
-            sig: sig(&seed, &lane_vote_hash(&vote)),
-            msg: Some(vote),
+        let lane = |seed| SignedLaneVote {
+            sig: sig(seed, &lane_vote_hash(&vote)),
+            msg: Some(vote.clone()),
         };
-        assert!(check_lane_vote_v2(&lane, &c).is_ok());
-        lane.msg.as_mut().unwrap().epoch_index = Some(1);
-        assert!(check_lane_vote_v2(&lane, &c).is_err());
+        assert_eq!(lane_vote_signer(&lane(&seed), &c).unwrap(), (key, hash));
+        assert!(lane_vote_signer(&lane(&[8; 32]), &c).is_err());
+        let mut other = lane(&seed);
+        other.msg.as_mut().unwrap().epoch_index = Some(1);
+        assert!(lane_vote_signer(&other, &c).is_err());
 
         let vote = AppProposal {
             road_index: Some(3),
             app_hash: Some(vec![1; 32]),
             epoch_index: Some(0),
         };
-        let app = SignedAppVote {
-            sig: sig(&seed, &msg_hash(MsgKind::AppVote, &vote)),
-            msg: Some(vote),
+        let app = |seed| SignedAppVote {
+            sig: sig(seed, &msg_hash(MsgKind::AppVote, &vote)),
+            msg: Some(vote.clone()),
         };
-        assert!(check_app_vote(&app, &c, 0).is_ok());
-        assert!(check_app_vote(&app, &c, 1).is_err());
-        let mut bad = app.clone();
-        bad.msg.as_mut().unwrap().road_index = Some(4);
-        assert!(check_app_vote(&bad, &c, 0).is_err());
+        assert_eq!(
+            app_vote_signer(&app(&seed), &c).unwrap(),
+            (key, vote.clone())
+        );
+        assert!(app_vote_signer(&app(&[8; 32]), &c).is_err());
+        let mut other = app(&seed);
+        other.msg.as_mut().unwrap().road_index = Some(4);
+        assert!(app_vote_signer(&other, &c).is_err());
     }
 
     #[test]

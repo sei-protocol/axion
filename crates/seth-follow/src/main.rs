@@ -969,12 +969,11 @@ impl Chain {
             METRICS.history_reads_kept.fetch_add(1, Relaxed);
             return Some(BlockRef::Shared(road));
         }
-        let store = self.store.as_deref()?;
-        METRICS.history_reads_stored.fetch_add(1, Relaxed);
-        let road = read(store).unwrap_or_else(fail_read)?;
+        let road = read(self.store.as_deref()?).unwrap_or_else(fail_read)?;
         if road.number >= self.next {
             return None;
         }
+        METRICS.history_reads_stored.fetch_add(1, Relaxed);
         let road = Arc::new(road);
         self.recent_roads.keep(road.clone());
         Some(BlockRef::Shared(road))

@@ -116,12 +116,12 @@ impl AppVotes {
         self.push_signed(v, None)
     }
 
-    /// Counts a vote as [`Self::push`] does. `signed`, when given, is `v`'s
-    /// signer and vote, verified against the current epoch's committee.
+    /// Counts a vote as [`Self::push`] does. `checked`, when given, is what
+    /// verifying `v`'s signature against the current epoch's committee found.
     pub fn push_signed(
         &mut self,
         v: &SignedAppVote,
-        signed: Option<([u8; 32], AppProposal)>,
+        checked: Option<Result<([u8; 32], AppProposal)>>,
     ) -> Result<Option<AppQc>> {
         let epoch = v.msg.as_ref().and_then(|m| m.epoch_index);
         if epoch == Some(self.epoch.index + 1) {
@@ -130,16 +130,17 @@ impl AppVotes {
             }
             return Ok(None);
         }
-        let (ep, signed) = match &self.prev {
+        let (ep, checked) = match &self.prev {
             Some(p) if epoch == Some(p.index) => (p, None),
-            _ => (&self.epoch, signed),
+            _ => (&self.epoch, checked),
         };
-        let (signer, vote) = match signed.filter(|(s, _)| ep.committee.member(s).is_some()) {
-            Some((signer, vote)) => {
+        let (signer, vote) = match checked {
+            Some(Ok((signer, vote))) if ep.committee.member(&signer).is_some() => {
                 ep.check(vote.epoch_index.unwrap(), vote.road_index.unwrap())?;
                 (signer, vote)
             }
-            None => verify_app_vote(v, ep)?,
+            Some(Err(e)) => return Err(e),
+            _ => verify_app_vote(v, ep)?,
         };
         let weight = ep.committee.member(&signer).unwrap().weight;
         let road = vote.road_index.unwrap();
@@ -319,7 +320,7 @@ mod tests {
         };
         let signed = |seed: &[u8; 32], road| {
             let v = vote(seed, 2, road, [7; 32]);
-            Some((ed25519::public(seed), v.msg.unwrap()))
+            Some(Ok((ed25519::public(seed), v.msg.unwrap())))
         };
         let v = unsigned(&seeds[0], 6);
         assert_eq!(votes.push_signed(&v, signed(&seeds[0], 6)).unwrap(), None);
@@ -328,6 +329,11 @@ mod tests {
         assert!(votes.push_signed(&v, signed(&seeds[1], 4)).is_err());
         let v = unsigned(&[9; 32], 6);
         assert!(votes.push_signed(&v, signed(&[9; 32], 6)).is_err());
+        let refused = Some(verify_app_vote(&unsigned(&seeds[2], 6), &epoch(&seeds)));
+        assert!(votes
+            .push_signed(&vote(&seeds[2], 2, 6, [7; 32]), refused)
+            .is_err());
+        assert_eq!(votes.signers(6), 1);
     }
 
     #[test]

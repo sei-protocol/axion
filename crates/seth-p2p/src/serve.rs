@@ -46,8 +46,6 @@ pub async fn serve<D: Data>(mux: &Mux, data: Arc<D>) -> Result<()> {
     Ok(())
 }
 
-/// Offers `rpc` to the client again and again, handling each call on a task
-/// of its own. The tasks are aborted once this returns or is dropped.
 /// The error a handler fails with to close the connection it serves, for
 /// a peer it no longer takes messages from. Other failures end only their
 /// stream.
@@ -55,6 +53,8 @@ pub fn refused(why: String) -> Error {
     Error::new(ErrorKind::PermissionDenied, why)
 }
 
+/// Offers `rpc` to the client again and again, handling each call on a task
+/// of its own. The tasks are aborted once this returns or is dropped.
 async fn each<D, F, Fut>(rpc: &Rpc, mux: &Mux, data: &Arc<D>, handle: F) -> Result<()>
 where
     D: Send + Sync + 'static,

@@ -859,8 +859,7 @@ fn lock_rows(lock: &str, what: &str, times: &LockTimes) -> String {
     out
 }
 
-/// What the member has heard from each peer, as `seth_validator_peer_*`
-/// series labelled by the peer's key.
+/// Peers' failed signatures by class, and the connections closed for them.
 fn bad_signature_rows(s: &Stats) -> String {
     let mut out = String::from(
         "# HELP seth_validator_bad_signatures_total Signatures by committee members that failed, in messages peers sent, by class.\n\
@@ -880,6 +879,8 @@ fn bad_signature_rows(s: &Stats) -> String {
     )
 }
 
+/// What the member has heard from each peer, as `seth_validator_peer_*`
+/// series labelled by the peer's key.
 fn peer_rows(heard: Vec<([u8; 32], Heard)>) -> String {
     const KINDS: [&str; 5] = [
         "proposal",

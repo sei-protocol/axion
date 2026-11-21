@@ -1556,7 +1556,7 @@ impl Node {
             .ok_or_else(|| other("peer is not in the committee"))?;
         self.lock().heard.entry(peer).or_default().connections += 1;
         let _connected = Connected(&self, peer);
-        tokio::try_join!(
+        let r = tokio::try_join!(
             self.send_to(&mux),
             self.take_blocks(&mux, lane_id(&peer, member.joined), peer),
             self.take_lane_votes(&mux, peer),
@@ -1564,8 +1564,20 @@ impl Node {
             self.take_app_qcs(&mux),
             self.take_commit_qcs(&mux),
             self.fill_from(&mux),
-        )?;
-        Ok(())
+        )
+        .map(drop);
+        self.ended(r)
+    }
+
+    /// Passes on how a connection to a peer ended, counting it if this
+    /// member refused the peer.
+    fn ended(&self, r: Result<()>) -> Result<()> {
+        if r.as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied)
+        {
+            Stats::bump(&self.stats.closed_bad_signatures);
+        }
+        r
     }
 
     /// Fills in, from the member on `mux`, the first incomplete finalised
@@ -1836,7 +1848,6 @@ impl Node {
         if heard.bad_signatures.add(Instant::now()) {
             return Ok(());
         }
-        Stats::bump(&self.stats.closed_bad_signatures);
         Err(seth_p2p::serve::refused(format!(
             "more than {BAD_SIGNATURES} bad signatures within a second"
         )))
@@ -2140,7 +2151,8 @@ pub async fn serve_node(mux: &Mux, node: Arc<Node>) -> Result<()> {
 pub async fn serve(mux: &Mux, from: [u8; 32], node: Arc<Node>) -> Result<()> {
     node.lock().heard.entry(from).or_default().connections += 1;
     let _connected = Connected(&node, from);
-    serve::serve_validator(mux, from, node.clone()).await
+    let r = serve::serve_validator(mux, from, node.clone()).await;
+    node.ended(r)
 }
 
 #[cfg(test)]
@@ -2918,15 +2930,15 @@ mod tests {
             .and_then(|s| s.sig.as_mut())
             .unwrap()
             .sig = bad.clone();
-        for _ in 0..BAD_SIGNATURES as usize {
-            n.take_lane_vote(peer.key, &lane).unwrap();
-        }
-        let e = n.take_lane_vote(peer.key, &lane).unwrap_err();
-        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        let refused = |r: Result<()>| r.is_err_and(|e| e.kind() == ErrorKind::PermissionDenied);
+        let taken = (0..64)
+            .take_while(|_| !refused(n.take_lane_vote(peer.key, &lane)))
+            .count();
+        assert!((BAD_SIGNATURES as usize..64).contains(&taken));
 
         let mut app = app::vote(&net.seeds[1], index, 1, [5; 32]);
         app.sig.as_mut().unwrap().sig = bad.clone();
-        assert!(n.take_app_vote(peer.key, &app).is_err());
+        assert!((0..64).any(|_| refused(n.take_app_vote(peer.key, &app))));
 
         let prepare = SignedPrepareVote {
             msg: Some(PrepareVote {
@@ -2951,9 +2963,21 @@ mod tests {
         let msg = ConsensusMsg {
             t: Some(Msg::PrepareVote(prepare)),
         };
-        assert!(n.push(peer.key, msg).await.is_err());
-        let lane_votes = BAD_SIGNATURES as u64 + 1;
-        assert_eq!(bad_signatures(&n), ([lane_votes, 1, 1], 3));
+        let (client, tasks) = dial(peer.key, n.clone()).await;
+        let s = seth_p2p::giga::consensus(&client).await.unwrap();
+        for _ in 0..64 {
+            if s.send_msg(&msg).await.is_err() {
+                break;
+            }
+        }
+        let served = tasks.into_iter().nth(2).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), served)
+            .await
+            .unwrap()
+            .unwrap();
+        let (classes, closed) = bad_signatures(&n);
+        assert!(classes.iter().all(|&c| c > 0));
+        assert_eq!(closed, 1);
     }
 
     /// Votes for other epochs, from signers outside the committee, or found

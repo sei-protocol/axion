@@ -959,9 +959,12 @@ impl Chain {
         // A kept road the store has pruned since is served no longer.
         let kept = self.recent_roads.find(find);
         if let Some(road) = kept.filter(|road| road.number >= seth_rpc::Chain::earliest(self)) {
+            METRICS.history_reads_kept.fetch_add(1, Relaxed);
             return Some(BlockRef::Shared(road));
         }
-        let road = read(self.store.as_deref()?).unwrap_or_else(fail_read)?;
+        let store = self.store.as_deref()?;
+        METRICS.history_reads_stored.fetch_add(1, Relaxed);
+        let road = read(store).unwrap_or_else(fail_read)?;
         if road.number >= self.next {
             return None;
         }
@@ -2181,6 +2184,32 @@ mod tests {
         let keep = parse(&short).map(|f| (f.retention.roads, f.retention.prune));
         assert_eq!(keep, Ok((100, true)));
         assert_eq!(member.view_timeout, Duration::from_millis(900));
+    }
+
+    #[test]
+    fn counts_reads_of_kept_and_stored_roads() {
+        use seth_rpc::Chain as _;
+
+        let dir = env::temp_dir().join(format!("seth-follow-reads-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = RedbStore::open(&dir, Retention::ALL).unwrap();
+        store.record(&[road(7)], 0).unwrap();
+        let mut chain = chain();
+        chain.store = Some(Arc::new(store));
+        let reads = || {
+            let (kept, stored) = (&METRICS.history_reads_kept, &METRICS.history_reads_stored);
+            (kept.load(Relaxed), stored.load(Relaxed))
+        };
+        let before = reads();
+        assert_eq!(chain.block(7).map(|r| r.number), Some(7));
+        let read = reads();
+        assert!(read.1 > before.1, "{before:?} {read:?}");
+        assert_eq!(chain.block(7).map(|r| r.number), Some(7));
+        let kept = reads();
+        assert!(kept.0 > read.0, "{read:?} {kept:?}");
+        drop(chain);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

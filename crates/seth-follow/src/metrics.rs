@@ -56,6 +56,10 @@ pub struct Metrics {
     pub history_merge_late_roads: AtomicU64,
     pub history_merges_late: AtomicU64,
     pub history_prune_roads: AtomicU64,
+    /// RPC reads of recorded roads served from the recent ones kept decoded,
+    /// and those read from the history instead.
+    pub history_reads_kept: AtomicU64,
+    pub history_reads_stored: AtomicU64,
     pub commit_nanos: AtomicU64,
     /// Time decoding roads' transactions, and waiting for an AppQC before
     /// executing further.
@@ -115,6 +119,8 @@ impl Metrics {
             history_merge_late_roads: AtomicU64::new(0),
             history_merges_late: AtomicU64::new(0),
             history_prune_roads: AtomicU64::new(0),
+            history_reads_kept: AtomicU64::new(0),
+            history_reads_stored: AtomicU64::new(0),
             commit_nanos: AtomicU64::new(0),
             decode_nanos: AtomicU64::new(0),
             app_qc_wait_nanos: AtomicU64::new(0),
@@ -174,7 +180,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 28] = [
+        let rows: [(&str, &str, &str, f64); 30] = [
             (
                 "next_road",
                 "gauge",
@@ -282,6 +288,18 @@ impl Metrics {
                 "gauge",
                 "Roads before the kept ones the history still holds, dropped a few per road recorded.",
                 self.history_prune_roads.load(Relaxed) as f64,
+            ),
+            (
+                "history_reads_kept_total",
+                "counter",
+                "RPC reads of recorded roads served from the recent roads kept decoded.",
+                self.history_reads_kept.load(Relaxed) as f64,
+            ),
+            (
+                "history_reads_stored_total",
+                "counter",
+                "RPC reads of recorded roads that read the history.",
+                self.history_reads_stored.load(Relaxed) as f64,
             ),
             (
                 "commit_seconds_total",

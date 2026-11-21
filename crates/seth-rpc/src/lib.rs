@@ -2,6 +2,7 @@
 //!
 //! State queries only see the head block: there is no historical state.
 
+mod calls;
 mod filters;
 
 use std::collections::{HashMap, HashSet};
@@ -15,6 +16,7 @@ use jsonrpsee::core::client::{ClientT, Error as ClientError};
 use jsonrpsee::core::params::ArrayParams;
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
+use jsonrpsee::server::middleware::rpc::RpcServiceBuilder;
 use jsonrpsee::server::{
     BatchRequestConfig, RandomStringIdProvider, RpcModule, Server, ServerConfig, ServerHandle,
 };
@@ -29,6 +31,8 @@ use seth_engine::{EngineError, Env, Natives, NoNatives, PreState, StateReadError
 use seth_evm_tx::{decode, decode_with, DecodedTx, Path, Signed, TxError};
 use seth_executor::{ChainSpec, FlatState, Receipt};
 
+use calls::Counted;
+pub use calls::{Calls, Count, CALLS};
 use filters::{Filters, MAX_BLOCK_FILTER_HASHES, MAX_POLL_BLOCKS};
 pub use filters::{FILTER_TIMEOUT, MAX_FILTERS};
 use tokio::sync::{broadcast, Semaphore};
@@ -74,6 +78,8 @@ pub const MAX_CONNECTIONS: u32 = 2_000;
 pub const MAX_REQUEST_BODY: u32 = 5 * 1024 * 1024;
 /// The most calls one batch request carries, geth's default.
 pub const MAX_BATCH: u32 = 1_000;
+/// The largest response, jsonrpsee's default, which a batch's responses share.
+pub const MAX_RESPONSE_BODY: u32 = 10 * 1024 * 1024;
 /// The largest raw transaction `eth_sendRawTransaction` takes, geth's limit.
 pub const MAX_RAW_TX: usize = 128 * 1024;
 
@@ -383,9 +389,16 @@ pub async fn serve<C: Chain>(
         .set_id_provider(RandomStringIdProvider::new(16))
         .max_connections(MAX_CONNECTIONS)
         .max_request_body_size(MAX_REQUEST_BODY)
+        .max_response_body_size(MAX_RESPONSE_BODY)
         .set_batch_request_config(BatchRequestConfig::Limit(MAX_BATCH))
         .build();
-    let server = Server::builder().set_config(config).build(addr).await?;
+    let calls = CALLS.get_or_init(|| Calls::new(module.method_names()));
+    let counted = RpcServiceBuilder::new().layer_fn(move |service| Counted { service, calls });
+    let server = Server::builder()
+        .set_config(config)
+        .set_rpc_middleware(counted)
+        .build(addr)
+        .await?;
     let addr = server.local_addr()?;
     Ok((addr, server.start(module)))
 }

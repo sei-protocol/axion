@@ -392,6 +392,9 @@ impl Metrics {
         );
         out += &self.thread_rows();
         out += &recovery_rows();
+        if let Some(calls) = seth_rpc::CALLS.get() {
+            out += &rpc_rows(calls);
+        }
         out += &self.sender_rows();
         out += &self.disk_rows();
         if let Some(recorder) = self.recorder.get().and_then(Weak::upgrade) {
@@ -538,6 +541,39 @@ fn recovery_rows() -> String {
         let seconds = RECOVERED[path as usize].nanos.load(Relaxed) as f64 / 1e9;
         out += &format!("seth_follow_recover_seconds_total{{path=\"{label}\"}} {seconds}\n");
     }
+    out
+}
+
+/// The RPC calls answered on each method called so far, the errors among
+/// them and the time they took.
+fn rpc_rows(calls: &seth_rpc::Calls) -> String {
+    let called: Vec<_> = calls
+        .iter()
+        .filter(|(_, c)| c.calls.load(Relaxed) > 0)
+        .collect();
+    let mut out = String::new();
+    let mut series = |name: &str, help: &str, value: &dyn Fn(&seth_rpc::Count) -> f64| {
+        out += &format!("# HELP seth_follow_{name} {help}\n# TYPE seth_follow_{name} counter\n");
+        for (method, count) in &called {
+            out += &format!(
+                "seth_follow_{name}{{method=\"{method}\"}} {}\n",
+                value(count)
+            );
+        }
+    };
+    series("rpc_calls_total", "RPC calls answered, by method.", &|c| {
+        c.calls.load(Relaxed) as f64
+    });
+    series(
+        "rpc_errors_total",
+        "RPC calls answered with an error, by method.",
+        &|c| c.errors.load(Relaxed) as f64,
+    );
+    series(
+        "rpc_seconds_total",
+        "Time answering RPC calls, by method.",
+        &|c| c.nanos.load(Relaxed) as f64 / 1e9,
+    );
     out
 }
 

@@ -1,0 +1,132 @@
+//! The calls the server answers on each method, and the time they take.
+
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use jsonrpsee::server::middleware::rpc::{
+    Batch, BatchEntry, MethodResponse, Notification, Request, RpcServiceT,
+};
+use jsonrpsee::server::BatchResponseBuilder;
+
+use crate::MAX_RESPONSE_BODY;
+
+/// The calls of the methods served, from when the first server starts.
+pub static CALLS: OnceLock<Calls> = OnceLock::new();
+
+#[derive(Default)]
+pub struct Count {
+    pub calls: AtomicU64,
+    pub errors: AtomicU64,
+    pub nanos: AtomicU64,
+}
+
+pub struct Calls {
+    /// Sorted by method name.
+    methods: Box<[(&'static str, Count)]>,
+    /// Calls of methods not served, kept apart from their names because
+    /// clients choose those freely.
+    other: Count,
+}
+
+impl Calls {
+    pub(crate) fn new(names: impl Iterator<Item = &'static str>) -> Self {
+        let mut methods: Vec<_> = names.map(|name| (name, Count::default())).collect();
+        methods.sort_unstable_by_key(|(name, _)| *name);
+        Self {
+            methods: methods.into(),
+            other: Count::default(),
+        }
+    }
+
+    fn count(&self, method: &str) -> &Count {
+        match self.methods.binary_search_by_key(&method, |(name, _)| name) {
+            Ok(i) => &self.methods[i].1,
+            Err(_) => &self.other,
+        }
+    }
+
+    /// Each method's calls, then those of methods not served, as `other`.
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, &Count)> {
+        let methods = self.methods.iter().map(|(name, count)| (*name, count));
+        methods.chain([("other", &self.other)])
+    }
+}
+
+/// Counts each call `service` answers, including each call in a batch.
+#[derive(Clone)]
+pub(crate) struct Counted<S> {
+    pub service: S,
+    pub calls: &'static Calls,
+}
+
+impl<S> RpcServiceT for Counted<S>
+where
+    S: RpcServiceT<
+            MethodResponse = MethodResponse,
+            BatchResponse = MethodResponse,
+            NotificationResponse = MethodResponse,
+        > + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    type MethodResponse = MethodResponse;
+    type BatchResponse = MethodResponse;
+    type NotificationResponse = MethodResponse;
+
+    fn call<'a>(&self, request: Request<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
+        let count = self.calls.count(request.method_name());
+        let start = Instant::now();
+        let response = self.service.call(request);
+        async move {
+            let response = response.await;
+            count.calls.fetch_add(1, Relaxed);
+            count.errors.fetch_add(response.is_error().into(), Relaxed);
+            count
+                .nanos
+                .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+            response
+        }
+    }
+
+    /// Answers the calls in `batch` one by one, as the server does, so that
+    /// each is counted.
+    fn batch<'a>(&self, batch: Batch<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
+        let this = self.clone();
+        async move {
+            let mut responses = BatchResponseBuilder::new_with_limit(MAX_RESPONSE_BODY as usize);
+            let mut notified = false;
+            for entry in batch {
+                let response = match entry {
+                    Ok(BatchEntry::Call(request)) => this.call(request).await,
+                    Ok(BatchEntry::Notification(n)) => {
+                        notified = true;
+                        this.notification(n).await;
+                        continue;
+                    }
+                    Err(err) => {
+                        let (err, id) = err.into_parts();
+                        MethodResponse::error(id, err)
+                    }
+                };
+                if let Err(too_big) = responses.append(response) {
+                    return too_big;
+                }
+            }
+            if responses.is_empty() && notified {
+                MethodResponse::notification()
+            } else {
+                MethodResponse::from_batch(responses.finish())
+            }
+        }
+    }
+
+    fn notification<'a>(
+        &self,
+        n: Notification<'a>,
+    ) -> impl Future<Output = MethodResponse> + Send + 'a {
+        self.service.notification(n)
+    }
+}

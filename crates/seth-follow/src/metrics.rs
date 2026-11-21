@@ -1097,6 +1097,27 @@ mod tests {
     }
 
     #[test]
+    fn exports_called_methods_only() {
+        let calls = seth_rpc::Calls::new(["eth_call", "eth_chainId"].into_iter());
+        for method in ["eth_call", "other"] {
+            let (_, count) = calls.iter().find(|(m, _)| *m == method).unwrap();
+            count.calls.fetch_add(2, Relaxed);
+            count.errors.fetch_add(1, Relaxed);
+            count.nanos.fetch_add(1_500_000_000, Relaxed);
+        }
+        let rows = rpc_rows(&calls);
+        for row in [
+            "seth_follow_rpc_calls_total{method=\"eth_call\"} 2\n",
+            "seth_follow_rpc_errors_total{method=\"eth_call\"} 1\n",
+            "seth_follow_rpc_seconds_total{method=\"eth_call\"} 1.5\n",
+            "seth_follow_rpc_calls_total{method=\"other\"} 2\n",
+        ] {
+            assert!(rows.contains(row), "{row} in {rows}");
+        }
+        assert!(!rows.contains("eth_chainId"), "{rows}");
+    }
+
+    #[test]
     fn exports_admitted_senders_by_outcome() {
         let rendered = METRICS.render();
         for row in [

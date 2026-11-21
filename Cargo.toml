@@ -36,6 +36,7 @@ alloy-sol-types = "=1.7.1"
 blake3 = "=1.8.7"
 ed25519-dalek = { version = "=2.1.1", features = ["default"] }
 hex = "=0.4.3"
+# On an upgrade, re-check the batch handling copied into seth-rpc's calls.rs.
 jsonrpsee = "=0.25.1"
 k256 = { version = "=0.13.4", features = ["ecdsa"] }
 proptest = "=1.10.0"

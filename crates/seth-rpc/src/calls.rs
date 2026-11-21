@@ -31,7 +31,7 @@ pub struct Calls {
 }
 
 impl Calls {
-    pub(crate) fn new(names: impl Iterator<Item = &'static str>) -> Self {
+    pub fn new(names: impl Iterator<Item = &'static str>) -> Self {
         let mut methods: Vec<_> = names.map(|name| (name, Count::default())).collect();
         methods.sort_unstable_by_key(|(name, _)| *name);
         Self {

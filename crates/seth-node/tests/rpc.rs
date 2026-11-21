@@ -11,6 +11,7 @@ use k256::ecdsa::SigningKey;
 use serde_json::{json, Value};
 use seth_node::Node;
 use seth_rpc::{serve, Chain, Rpc};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
@@ -949,4 +950,42 @@ async fn a_call_runs_in_the_head_block() {
         json!(format!("0x{:064x}{:064x}{}", 2, 9, &parent[2..])),
         "{head}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_calls_by_method() {
+    let genesis = json!({"chain_id": CHAIN_ID, "gas_limit": 30_000_000, "alloc": []});
+    let data = std::env::temp_dir().join(format!("seth-node-calls-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    let local = "127.0.0.1:0".parse().expect("addr");
+    let (addr, _server) = serve(rpc, local).await.expect("serve");
+    let calls = seth_rpc::CALLS.get().expect("counted");
+    let counts = |method: &str| {
+        let (_, c) = calls.iter().find(|(m, _)| *m == method).expect(method);
+        (c.calls.load(Relaxed), c.errors.load(Relaxed))
+    };
+    let before = [
+        counts("eth_chainId"),
+        counts("eth_syncing"),
+        counts("other"),
+    ];
+    let call = |id: u32, method: &str| json!({"jsonrpc": "2.0", "id": id, "method": method});
+    post(addr, call(1, "eth_chainId")).await;
+    post(addr, call(2, "eth_syncing")).await;
+    post(addr, call(3, "no_suchMethod")).await;
+    let batch = vec![call(4, "eth_chainId"), call(5, "no_suchMethod")];
+    post(addr, Value::Array(batch)).await;
+    let after = [
+        counts("eth_chainId"),
+        counts("eth_syncing"),
+        counts("other"),
+    ];
+    // Other tests serve too, so each count only grows by at least this.
+    for ((before, after), (calls, errors)) in before.iter().zip(after).zip([(2, 0), (1, 1), (2, 2)])
+    {
+        assert!(after.0 >= before.0 + calls, "{before:?} {after:?}");
+        assert!(after.1 >= before.1 + errors, "{before:?} {after:?}");
+    }
+    std::fs::remove_dir_all(data).unwrap();
 }

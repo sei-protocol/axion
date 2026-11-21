@@ -112,6 +112,12 @@ impl Mempool {
         self.queue.is_empty()
     }
 
+    /// The senders with pending transactions, the sealed lane blocks not yet
+    /// finalised, and the finalised transactions not yet executed.
+    pub fn depths(&self) -> (usize, usize, usize) {
+        (self.pending.len(), self.sealed.len(), self.finalised.len())
+    }
+
     /// The transactions the pool has taken since it opened.
     pub fn admitted(&self) -> u64 {
         self.ids

@@ -901,6 +901,11 @@ impl Node {
         (mempool.len(), mempool.admitted())
     }
 
+    /// The mempool's [`Mempool::depths`].
+    pub fn mempool_depths(&self) -> (usize, usize, usize) {
+        self.lock_mempool().depths()
+    }
+
     /// The first road without an AppQC, and whether there is room to
     /// finalise another road before more AppQCs form.
     pub fn app_progress(&self) -> (u64, bool) {

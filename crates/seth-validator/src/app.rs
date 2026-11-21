@@ -113,6 +113,16 @@ impl AppVotes {
     /// [`MAX_HELD`] roads at once; votes for roads with an AppQC are dropped,
     /// and votes for the next epoch are held until it begins.
     pub fn push(&mut self, v: &SignedAppVote) -> Result<Option<AppQc>> {
+        self.push_signed(v, None)
+    }
+
+    /// Counts a vote as [`Self::push`] does. `signed`, when given, is `v`'s
+    /// signer and vote, verified against the current epoch's committee.
+    pub fn push_signed(
+        &mut self,
+        v: &SignedAppVote,
+        signed: Option<([u8; 32], AppProposal)>,
+    ) -> Result<Option<AppQc>> {
         let epoch = v.msg.as_ref().and_then(|m| m.epoch_index);
         if epoch == Some(self.epoch.index + 1) {
             if self.ahead.len() < MAX_HELD {
@@ -120,11 +130,17 @@ impl AppVotes {
             }
             return Ok(None);
         }
-        let ep = match &self.prev {
-            Some(p) if epoch == Some(p.index) => p,
-            _ => &self.epoch,
+        let (ep, signed) = match &self.prev {
+            Some(p) if epoch == Some(p.index) => (p, None),
+            _ => (&self.epoch, signed),
         };
-        let (signer, vote) = verify_app_vote(v, ep)?;
+        let (signer, vote) = match signed.filter(|(s, _)| ep.committee.member(s).is_some()) {
+            Some((signer, vote)) => {
+                ep.check(vote.epoch_index.unwrap(), vote.road_index.unwrap())?;
+                (signer, vote)
+            }
+            None => verify_app_vote(v, ep)?,
+        };
         let weight = ep.committee.member(&signer).unwrap().weight;
         let road = vote.road_index.unwrap();
         let held = self.held.entry(signer).or_default();
@@ -290,6 +306,28 @@ mod tests {
         assert_eq!(votes.signers(60), 2);
         votes.enter(later(&seeds, 4));
         assert_eq!((votes.next(), votes.signers(60)), (100, 0));
+    }
+
+    #[test]
+    fn signed_votes_are_still_checked_against_the_epoch() {
+        let seeds: Vec<[u8; 32]> = (1..=4u8).map(|i| [i; 32]).collect();
+        let mut votes = AppVotes::new(epoch(&seeds), 0, u64::MAX);
+        let unsigned = |seed: &[u8; 32], road| {
+            let mut v = vote(seed, 2, road, [7; 32]);
+            v.sig.as_mut().unwrap().sig = Some(vec![0; 64]);
+            v
+        };
+        let signed = |seed: &[u8; 32], road| {
+            let v = vote(seed, 2, road, [7; 32]);
+            Some((ed25519::public(seed), v.msg.unwrap()))
+        };
+        let v = unsigned(&seeds[0], 6);
+        assert_eq!(votes.push_signed(&v, signed(&seeds[0], 6)).unwrap(), None);
+        assert_eq!(votes.signers(6), 1);
+        let v = unsigned(&seeds[1], 4);
+        assert!(votes.push_signed(&v, signed(&seeds[1], 4)).is_err());
+        let v = unsigned(&[9; 32], 6);
+        assert!(votes.push_signed(&v, signed(&[9; 32], 6)).is_err());
     }
 
     #[test]

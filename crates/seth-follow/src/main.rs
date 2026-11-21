@@ -1132,6 +1132,14 @@ impl Role {
         }
     }
 
+    fn name(self) -> &'static str {
+        match self {
+            Self::Validator => "validator",
+            Self::Rpc => "rpc",
+            Self::Archive => "archive",
+        }
+    }
+
     /// The roads of history the role keeps given `--history`, or why the
     /// other flags do not fit it.
     fn history(
@@ -1188,6 +1196,7 @@ struct Flags {
     /// The history to keep. Only an explicit `--history` drops older roads
     /// found on opening; any default, including a role's, refuses them.
     retention: Retention,
+    role: Option<Role>,
     /// Whether `--role` makes the node serve only the RPC, with no
     /// consensus for its recorder to keep below.
     serving: bool,
@@ -1372,6 +1381,7 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
         backend,
         dump,
         app_hash,
+        role,
         serving: matches!(role, Some(Role::Rpc | Role::Archive)),
         retention: Retention {
             roads: history.unwrap_or(HISTORY),
@@ -1411,6 +1421,7 @@ async fn run() -> std::result::Result<(), String> {
         dump,
         app_hash,
         retention,
+        role,
         serving,
         restore,
         snapshots,
@@ -1428,6 +1439,10 @@ async fn run() -> std::result::Result<(), String> {
         served_mib,
         node_key,
     } = flags(env::args().skip(1))?;
+    let _ = METRICS.duty.set(metrics::Duty {
+        role: role.map_or("none", Role::name),
+        history: if data.is_some() { retention.roads } else { 0 },
+    });
     #[cfg(target_os = "linux")]
     if cpu_profile {
         profile::check_temp_dir(&std::env::temp_dir())?;

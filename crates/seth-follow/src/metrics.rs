@@ -100,6 +100,14 @@ pub struct Metrics {
     pub validator: OnceLock<Arc<Node>>,
     /// The history recorder, when the follower keeps one.
     pub recorder: OnceLock<Weak<Recorder>>,
+    /// What the node's flags give it to do, once they are read.
+    pub duty: OnceLock<Duty>,
+}
+
+/// A node's `--role`, or `none`, and the latest roads of history it keeps.
+pub struct Duty {
+    pub role: &'static str,
+    pub history: u64,
 }
 
 pub static METRICS: Metrics = Metrics::new();
@@ -153,6 +161,7 @@ impl Metrics {
             thread_cpu: ThreadCpu::new(),
             validator: OnceLock::new(),
             recorder: OnceLock::new(),
+            duty: OnceLock::new(),
         }
     }
 
@@ -405,12 +414,7 @@ impl Metrics {
                 "# HELP seth_follow_{name} {help}\n# TYPE seth_follow_{name} {kind}\nseth_follow_{name} {value}\n"
             );
         }
-        out += &format!(
-            "# HELP seth_follow_build_info The build of this binary, in its labels.\n\
-             # TYPE seth_follow_build_info gauge\n\
-             seth_follow_build_info{{version=\"{}\",commit=\"{COMMIT}\"}} 1\n",
-            env!("CARGO_PKG_VERSION"),
-        );
+        out += &build_rows(self.duty.get());
         out += &self.thread_rows();
         out += &recovery_rows();
         if let Some(calls) = seth_rpc::CALLS.get() {
@@ -616,6 +620,29 @@ fn rpc_rows(calls: &seth_rpc::Calls) -> String {
         "Time answering RPC calls, by method.",
         &|c| c.nanos.load(Relaxed) as f64 / 1e9,
     );
+    out
+}
+
+/// The build and, once the flags are read, the node's role and history.
+fn build_rows(duty: Option<&Duty>) -> String {
+    let mut out = format!(
+        "# HELP seth_follow_build_info The build of this binary and the node's role, in its labels.\n\
+         # TYPE seth_follow_build_info gauge\n\
+         seth_follow_build_info{{version=\"{}\",commit=\"{COMMIT}\",role=\"{}\"}} 1\n",
+        env!("CARGO_PKG_VERSION"),
+        duty.map_or("none", |duty| duty.role),
+    );
+    if let Some(duty) = duty {
+        let roads = match duty.history {
+            u64::MAX => "+Inf".to_string(),
+            roads => roads.to_string(),
+        };
+        out += &format!(
+            "# HELP seth_follow_history_roads The latest roads the history keeps, +Inf for all.\n\
+             # TYPE seth_follow_history_roads gauge\n\
+             seth_follow_history_roads {roads}\n"
+        );
+    }
     out
 }
 
@@ -1122,12 +1149,27 @@ mod tests {
 
     #[test]
     fn exports_the_build() {
-        let row = format!(
-            "seth_follow_build_info{{version=\"{}\",commit=\"{}\"}} 1\n",
-            env!("CARGO_PKG_VERSION"),
-            option_env!("GIT_SHA").unwrap_or("unknown"),
+        let row = |role: &str| {
+            format!(
+                "seth_follow_build_info{{version=\"{}\",commit=\"{}\",role=\"{role}\"}} 1\n",
+                env!("CARGO_PKG_VERSION"),
+                option_env!("GIT_SHA").unwrap_or("unknown"),
+            )
+        };
+        let rendered = METRICS.render();
+        assert!(rendered.contains(&row("none")), "{rendered}");
+        assert!(
+            !rendered.contains("seth_follow_history_roads"),
+            "{rendered}"
         );
-        assert!(METRICS.render().contains(&row), "{row}");
+        for (role, history, roads) in [("rpc", 1_024, "1024"), ("archive", u64::MAX, "+Inf")] {
+            let rows = build_rows(Some(&Duty { role, history }));
+            assert!(rows.contains(&row(role)), "{rows}");
+            assert!(
+                rows.ends_with(&format!("seth_follow_history_roads {roads}\n")),
+                "{rows}"
+            );
+        }
     }
 
     #[test]

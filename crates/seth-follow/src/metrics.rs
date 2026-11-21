@@ -76,7 +76,7 @@ pub struct Metrics {
     /// Transactions executed and the gas they used.
     pub txs: AtomicU64,
     pub gas: AtomicU64,
-    /// State rows held in memory, and base rows deleted, after the last road.
+    /// State rows written, and base rows deleted, since the last save started.
     pub held_rows: AtomicU64,
     pub held_deleted: AtomicU64,
     /// Senders of admitted transactions a road's decode took, and those
@@ -224,13 +224,13 @@ impl Metrics {
             (
                 "held_rows",
                 "gauge",
-                "State rows held in memory, not saved yet.",
+                "State rows written since the last save started.",
                 self.held_rows.load(Relaxed) as f64,
             ),
             (
                 "held_deleted_rows",
                 "gauge",
-                "Saved state rows deleted, not saved yet.",
+                "Saved state rows deleted since the last save started.",
                 self.held_deleted.load(Relaxed) as f64,
             ),
             (

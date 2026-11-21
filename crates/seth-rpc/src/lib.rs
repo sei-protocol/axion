@@ -1518,14 +1518,14 @@ impl Matcher {
             let mut log_index = 0usize;
             for (tx_index, receipt) in block.receipts.iter().enumerate() {
                 for log in &receipt.logs {
+                    scanned.examined += 1;
                     if self.matches(log) {
+                        scanned.matched += 1;
                         if logs.len() == MAX_LOGS {
                             return Ok(None);
                         }
-                        scanned.matched += 1;
                         logs.push(log_json(&block, tx_index, log_index, log));
                     }
-                    scanned.examined += 1;
                     log_index += 1;
                 }
             }

@@ -83,7 +83,9 @@ where
         async move {
             let response = response.await;
             count.calls.fetch_add(1, Relaxed);
-            count.errors.fetch_add(response.is_error().into(), Relaxed);
+            if response.is_error() {
+                count.errors.fetch_add(1, Relaxed);
+            }
             count
                 .nanos
                 .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);

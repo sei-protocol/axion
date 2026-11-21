@@ -99,11 +99,12 @@ pub struct Config {
     pub served_bytes: usize,
 }
 
-/// What a peer's vote was verified to be before the state lock, against
-/// `committee`; it stands only while that is still the current committee.
+/// What verifying a peer's vote before the state lock against `committee`
+/// found; it stands, either way, only while that is still the current
+/// committee.
 struct Checked<T> {
     committee: Arc<Committee>,
-    value: T,
+    signed: seth_p2p::verify::Result<T>,
 }
 
 /// The votes for one lane's blocks: who voted per block number, and the weight,
@@ -1254,16 +1255,16 @@ impl Node {
         if c.member(&lane).is_none_or(|m| Some(m.joined) != joined) {
             return;
         }
-        let checked = self.current(checked);
-        let verified = match (&v.lane_vote_v3, checked) {
-            (Some(s), Some(k))
+        let verified = match (&v.lane_vote_v3, self.current(checked)) {
+            (_, Some(Err(_))) => return,
+            (Some(s), Some(Ok(k)))
                 if self.lane_vote_epoch
                     && s.msg.as_ref().and_then(|m| m.epoch_index) == Some(st.epoch.index) =>
             {
                 Ok(k)
             }
             (Some(s), _) if self.lane_vote_epoch => verify_lane_vote_v2(s, &st.epoch),
-            (_, Some(k)) => Ok(k),
+            (_, Some(Ok(k))) => Ok(k),
             _ => verify_lane_vote(v.lane_vote.as_ref().expect("matched above"), c),
         };
         let Ok((signer, hash)) = verified else {
@@ -1707,7 +1708,7 @@ impl Node {
     /// lock is taken, so that `count` need not.
     fn check_lane_vote(&self, v: &LaneVote) -> Option<Checked<([u8; 32], Hash)>> {
         let committee = self.committee();
-        let value = match (self.lane_vote_epoch, &v.lane_vote_v3, &v.lane_vote) {
+        let signed = match (self.lane_vote_epoch, &v.lane_vote_v3, &v.lane_vote) {
             (true, Some(s), _) => {
                 let epoch = (*self.view.borrow())?.epoch;
                 if s.msg.as_ref().and_then(|m| m.epoch_index) != Some(epoch) {
@@ -1718,10 +1719,7 @@ impl Node {
             (false, _, Some(s)) => verify_lane_vote(s, &committee),
             _ => return None,
         };
-        Some(Checked {
-            committee,
-            value: value.ok()?,
-        })
+        Some(Checked { committee, signed })
     }
 
     async fn take_app_votes(&self, mux: &Mux) -> Result<()> {
@@ -1729,12 +1727,19 @@ impl Node {
         loop {
             if let Some(v) = s.recv_msg::<AppVote>().await?.app_vote {
                 let checked = self.check_app_vote(&v);
-                let mut st = self.lock();
-                let signed = self.current(checked);
-                let qc = st.app.push_signed(&v, signed).ok().flatten();
-                self.keep_app_qcs(&st, qc);
+                self.count_app_vote(&mut self.lock(), &v, checked);
             }
         }
+    }
+
+    fn count_app_vote(
+        &self,
+        st: &mut State,
+        v: &SignedAppVote,
+        checked: Option<Checked<([u8; 32], AppProposal)>>,
+    ) {
+        let qc = st.app.push_signed(v, self.current(checked)).ok().flatten();
+        self.keep_app_qcs(st, qc);
     }
 
     /// Verifies a peer's app vote for the current epoch before the state lock
@@ -1745,21 +1750,21 @@ impl Node {
             return None;
         }
         let committee = self.committee();
-        let value = app_vote_signer(v, &committee).ok()?;
-        Some(Checked { committee, value })
+        let signed = app_vote_signer(v, &committee);
+        Some(Checked { committee, signed })
     }
 
-    /// The value `checked` holds, if it was verified against the committee
-    /// still current. Called under the state lock, which entering an epoch
-    /// holds while it replaces the committee.
-    fn current<T>(&self, checked: Option<Checked<T>>) -> Option<T> {
+    /// What `checked` found, if it was verified against the committee still
+    /// current. Called under the state lock, which entering an epoch holds
+    /// while it replaces the committee.
+    fn current<T>(&self, checked: Option<Checked<T>>) -> Option<seth_p2p::verify::Result<T>> {
         let c = self
             .committee
             .read()
             .unwrap_or_else(PoisonError::into_inner);
         checked
             .filter(|k| Arc::ptr_eq(&k.committee, &c))
-            .map(|k| k.value)
+            .map(|k| k.signed)
     }
 
     /// Takes the AppQCs the member on `mux` serves, so a member that missed
@@ -2718,7 +2723,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lane_votes_checked_before_the_lock_count_while_their_committee_is_current() {
+    async fn votes_checked_before_the_lock_stand_while_their_committee_is_current() {
         let mut net = Net::new();
         net.lane_vote_epoch = true;
         let (n, peer) = (net.open(0), net.open(1));
@@ -2729,14 +2734,27 @@ mod tests {
             payload_hash: Some(vec![0; 32]),
         };
         let index = n.lock().epoch.index;
-        let mut v = peer.lock().lanes.vote(&header, Some(index));
-        let sig = v
+        let good = peer.lock().lanes.vote(&header, Some(index));
+        let mut bad = good.clone();
+        let sig = bad
             .lane_vote_v3
             .as_mut()
             .and_then(|s| s.sig.as_mut())
             .unwrap();
         sig.sig = Some(vec![0; 64]);
-        let value = (peer.key, block_header_hash(&header).unwrap());
+        let signer = (peer.key, block_header_hash(&header).unwrap());
+        let stale = Arc::new((*n.committee()).clone());
+        fn checked<T>(
+            committee: &Arc<Committee>,
+            signed: seth_p2p::verify::Result<T>,
+        ) -> Option<Checked<T>> {
+            Some(Checked {
+                committee: committee.clone(),
+                signed,
+            })
+        }
+        let v3 = |v: &LaneVote| v.lane_vote_v3.clone().unwrap();
+        let refused = || lane_vote_signer(&v3(&bad), &n.committee());
         let mut st = n.lock();
         let counted = |st: &State| {
             st.tally
@@ -2745,25 +2763,29 @@ mod tests {
                 .and_then(|(_, votes)| votes.get(&0))
                 .is_some_and(|(signers, _)| signers.contains(&peer.key))
         };
-        let stale = Arc::new((*n.committee()).clone());
-        n.count(
-            &mut st,
-            &v,
-            Some(Checked {
-                committee: stale,
-                value,
-            }),
-        );
+        n.count(&mut st, &bad, checked(&stale, Ok(signer)));
         assert!(!counted(&st));
-        n.count(
-            &mut st,
-            &v,
-            Some(Checked {
-                committee: n.committee(),
-                value,
-            }),
-        );
+        n.count(&mut st, &good, checked(&n.committee(), refused()));
+        assert!(!counted(&st));
+        n.count(&mut st, &bad, checked(&n.committee(), Ok(signer)));
         assert!(counted(&st));
+
+        let road = 1;
+        let good = |seed: &[u8; 32]| app::vote(seed, index, road, [5; 32]);
+        let bad = |seed: &[u8; 32]| {
+            let mut v = good(seed);
+            v.sig.as_mut().unwrap().sig = Some(vec![0; 64]);
+            v
+        };
+        let signer = |seed: &[u8; 32]| Ok((ed25519::public(seed), good(seed).msg.unwrap()));
+        let [_, a, b] = [0, 1, 2].map(|i| net.seeds[i]);
+        let refused = || app_vote_signer(&bad(&b), &n.committee());
+        n.count_app_vote(&mut st, &bad(&a), checked(&stale, signer(&a)));
+        n.count_app_vote(&mut st, &good(&b), checked(&n.committee(), refused()));
+        assert_eq!(st.app.signers(road), 0);
+        n.count_app_vote(&mut st, &bad(&a), checked(&n.committee(), signer(&a)));
+        n.count_app_vote(&mut st, &good(&b), checked(&stale, refused()));
+        assert_eq!(st.app.signers(road), 2);
     }
 
     #[tokio::test]

@@ -62,6 +62,11 @@ const TABLE_ROADS: u64 = 16;
 /// once all their roads are recorded: two tiers keep the tables a lookup
 /// probes few.
 const FANOUT: u64 = 64;
+
+/// The most roads a history keeps without merging: its largest tier,
+/// `INDEX_TABLES` times smaller, stays below the first merged one.
+pub const UNMERGED_ROADS: u64 = (TABLE_ROADS * FANOUT - 1) * INDEX_TABLES;
+
 /// Index keys each merge in progress copies at least per step, a few
 /// milliseconds' work.
 const MERGE_STEP: u64 = 1 << 12;
@@ -86,8 +91,19 @@ const LATE_WARN_EVERY: Duration = Duration::from_secs(60);
 const TX_MERGES: TableDefinition<u64, (u64, u64)> = TableDefinition::new("tx_merges");
 /// The road below which every recorded road's transactions are indexed.
 const TX_INDEXED: TableDefinition<(), u64> = TableDefinition::new("tx_indexed");
+/// The layout of the history's tables, under the key `layout`.
+const HISTORY_META: TableDefinition<&str, u64> = TableDefinition::new("history_meta");
+/// The history layout this follower writes and reads. A follower refuses a
+/// history of a layout it does not know rather than misread it.
+const LAYOUT: u64 = 1;
 /// Index keys written per transaction when indexing roads on opening.
 const INDEX_BATCH: usize = 1 << 20;
+/// Roads before the kept ones each recorded road drops at most, so a history
+/// found holding more roads than kept shrinks over the next roads rather than
+/// in one long commit when it opens.
+const PRUNE_PER_ROAD: u64 = 4;
+/// How often a repair of a database left open by a crash is logged at most.
+const REPAIR_LOG_EVERY: Duration = Duration::from_secs(10);
 
 pub(crate) const FILE: &str = "state.redb";
 pub(crate) const HISTORY: &str = "history.redb";
@@ -114,7 +130,7 @@ pub type RedbStore = Split<RedbState, RedbHistory>;
 
 impl RedbHistory {
     pub fn open(dir: &Path, keep: Retention) -> Result<Self> {
-        Self::new(create_history(&dir.join(HISTORY))?, keep)
+        Self::new(create_history(&dir.join(HISTORY), keep)?, keep)
     }
 
     fn new(db: redb::Database, keep: Retention) -> Result<Self> {
@@ -145,10 +161,59 @@ fn tiers(span: u64, largest: u64) -> Vec<u64> {
 /// of old roads read the history.
 const HISTORY_CACHE: usize = 256 << 20;
 
-fn create_history(path: &Path) -> Result<redb::Database> {
-    Ok(redb::Builder::new()
-        .set_cache_size(HISTORY_CACHE)
-        .create(path)?)
+/// Opens the history at `path`, first deleting it for `--history none`,
+/// which keeps none of it: that takes no time however long it is.
+fn create_history(path: &Path, keep: Retention) -> Result<redb::Database> {
+    if keep.keeps_none() {
+        match fs::remove_file(path) {
+            Ok(()) => {
+                tracing::info!(path = %path.display(), "deleted the history, as --history none keeps none")
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let db = create_db(path, Some(HISTORY_CACHE))?;
+    // Before anything writes to it, so a refusal changes nothing.
+    check_layout(&db)?;
+    Ok(db)
+}
+
+/// Opens or creates the database at `path`, with a page cache of `cache`
+/// bytes or redb's default, logging how long that took and how far a repair
+/// after a crash has got.
+fn create_db(path: &Path, cache: Option<usize>) -> Result<redb::Database> {
+    let started = Instant::now();
+    let mut builder = redb::Builder::new();
+    if let Some(bytes) = cache {
+        builder.set_cache_size(bytes);
+    }
+    if let Some(log) = repair_log(path) {
+        builder.set_repair_callback(log);
+    }
+    let db = builder.create(path)?;
+    let took = started.elapsed();
+    tracing::info!(path = %path.display(), ?took, "opened the database");
+    Ok(db)
+}
+
+/// Logs how far a repair of the database at `path` has got, if it holds
+/// one. redb also runs its repair over a file it has just created, which
+/// is no repair worth logging.
+fn repair_log(path: &Path) -> Option<impl Fn(&mut redb::RepairSession) + 'static> {
+    if !fs::metadata(path).is_ok_and(|file| file.len() > 0) {
+        return None;
+    }
+    let shown = path.display().to_string();
+    let logged = Mutex::new(None::<Instant>);
+    Some(move |session: &mut redb::RepairSession| {
+        let mut logged = logged.lock().unwrap_or_else(PoisonError::into_inner);
+        if logged.is_none_or(|at| at.elapsed() >= REPAIR_LOG_EVERY) {
+            let done = format!("{:.0}%", session.progress() * 100.0);
+            tracing::info!(path = %shown, done, "repairing the database after a crash");
+            *logged = Some(Instant::now());
+        }
+    })
 }
 
 /// Whether `dir` holds an import that did not finish.
@@ -160,9 +225,9 @@ pub(crate) fn importing(dir: &Path) -> bool {
 
 impl RedbStore {
     pub fn open(dir: &Path, keep: Retention) -> Result<Self> {
-        let state = redb::Database::create(dir.join(FILE))?;
-        let history = create_history(&dir.join(HISTORY))?;
-        move_old_history(&state, &history)?;
+        let state = create_db(&dir.join(FILE), None)?;
+        let history = create_history(&dir.join(HISTORY), keep)?;
+        move_old_history(&state, &history, keep)?;
         Ok(Split(RedbState(state), RedbHistory::new(history, keep)?))
     }
 
@@ -179,7 +244,7 @@ impl RedbStore {
         }
         let built = Split(
             RedbState(redb::Database::create(&path)?),
-            RedbHistory::new(create_history(&history)?, Retention::ALL)?,
+            RedbHistory::new(create_history(&history, Retention::ALL)?, Retention::ALL)?,
         );
         if let Err(e) = build(&built) {
             drop(built);
@@ -407,9 +472,11 @@ impl History for RedbHistory {
                 indexed.insert((), next)?;
             }
         }
-        prune(&txn, keep_from)?;
+        let budget = PRUNE_PER_ROAD * roads.len().max(1) as u64;
+        let left = prune(&txn, keep_from, budget)?;
         txn.commit()?;
         METRICS.record_bytes.fetch_add(bytes, Relaxed);
+        METRICS.history_prune_roads.store(left, Relaxed);
         Ok(())
     }
 
@@ -512,25 +579,32 @@ fn open<K: redb::Key + 'static, V: redb::Value + 'static>(
 
 /// Drops the recorded roads below `from`, their block hashes and their
 /// transactions' index.
-fn prune(txn: &redb::WriteTransaction, from: u64) -> Result<()> {
+/// Drops at most `limit` of the roads before `from`, oldest first, and the
+/// index tables all of whose roads are gone. Returns how many roads before
+/// `from` are left.
+fn prune(txn: &redb::WriteTransaction, from: u64, limit: u64) -> Result<u64> {
     let mut roads = txn.open_table(ROADS)?;
     let mut hashes = txn.open_table(BLOCK_HASHES)?;
     let mut road_txs = txn.open_table(ROAD_TXS)?;
     let old = roads
         .range(..from)?
+        .take(usize::try_from(limit).unwrap_or(usize::MAX))
         .map(|r| r.map(|(number, _)| number.value()));
     for number in old.collect::<std::result::Result<Vec<_>, _>>()? {
         let road = roads.remove(number)?.ok_or("road vanished while pruning")?;
         hashes.remove(history::hash_of(road.value())?.as_slice())?;
         road_txs.remove(number)?;
     }
-    // A table goes once the next one starts at or below `from`.
+    let kept = roads
+        .first()?
+        .map_or(from, |(number, _)| number.value().min(from));
+    // A table goes once the next one starts at or below the first road kept.
     for pair in spans(txn)?.windows(2) {
-        if pair[1].start <= from {
+        if pair[1].start <= kept {
             txn.delete_table(index_table(&pair[0].name()))?;
         }
     }
-    Ok(())
+    Ok(from - kept)
 }
 
 /// The key of a transaction hash in an index table.
@@ -899,14 +973,41 @@ fn index_txs(db: &redb::Database, span: u64, batch: usize) -> Result<()> {
     }
 }
 
-/// Drops the roads `keep` doesn't keep, or refuses them unless it prunes.
-fn retain(db: &redb::Database, keep: Retention) -> Result<()> {
+/// Records the history's layout if it has none, and refuses one this
+/// follower does not know.
+fn check_layout(db: &redb::Database) -> Result<()> {
     let txn = db.begin_write()?;
-    let span = {
-        let roads = txn.open_table(ROADS)?;
-        let first = roads.first()?.map(|(n, _)| n.value());
-        let last = roads.last()?.map(|(n, _)| n.value());
-        first.zip(last)
+    {
+        let mut meta = txn.open_table(HISTORY_META)?;
+        let layout = meta.get("layout")?.map(|v| v.value());
+        match layout {
+            None => {
+                meta.insert("layout", LAYOUT)?;
+            }
+            Some(LAYOUT) => {}
+            Some(other) => {
+                return Err(format!(
+                    "the history has layout {other}, which this follower does not know; \
+                     run a follower that does, or move history.redb away"
+                )
+                .into())
+            }
+        }
+    }
+    Ok(txn.commit()?)
+}
+
+/// Refuses the roads `keep` doesn't keep unless it prunes them, which
+/// recording then does a few at a time.
+fn retain(db: &redb::Database, keep: Retention) -> Result<()> {
+    let txn = db.begin_read()?;
+    let span = match open(&txn, ROADS)? {
+        Some(roads) => {
+            let first = roads.first()?.map(|(n, _)| n.value());
+            let last = roads.last()?.map(|(n, _)| n.value());
+            first.zip(last)
+        }
+        None => None,
     };
     let Some((first, last)) = span else {
         return Ok(());
@@ -916,14 +1017,21 @@ fn retain(db: &redb::Database, keep: Retention) -> Result<()> {
         if !keep.prune {
             return Err(format!(
                 "the history holds roads {first} to {last}, more than the {} kept by \
-                 default; pass --history ROADS|all to choose how many to keep",
+                 default; pass --history ROADS|all|none to choose how many to keep",
                 keep.roads
             )
             .into());
         }
-        prune(&txn, from)?;
+        tracing::info!(
+            first,
+            last,
+            kept_from = from,
+            per_road = PRUNE_PER_ROAD,
+            "dropping the roads of history before the kept ones as roads are recorded"
+        );
+        METRICS.history_prune_roads.store(from - first, Relaxed);
     }
-    Ok(txn.commit()?)
+    Ok(())
 }
 
 /// Indexes the transactions of roads recorded with an index on disk by
@@ -948,17 +1056,24 @@ fn index_old_roads(db: &redb::Database) -> Result<()> {
 /// Drops the roads that saves before the history had its own database
 /// recorded beside the state.
 /// Moves the roads an older follower recorded beside the state into
-/// `history`. A crash partway leaves them in the state, to move again.
-fn move_old_history(state: &redb::Database, history: &redb::Database) -> Result<()> {
+/// `history`, or drops them if `keep` keeps none. A crash partway leaves
+/// them in the state, to move again.
+fn move_old_history(
+    state: &redb::Database,
+    history: &redb::Database,
+    keep: Retention,
+) -> Result<()> {
     let read = state.begin_read()?;
     if open(&read, ROADS)?.is_none() {
         return Ok(());
     }
-    let txn = history.begin_write()?;
-    copy(&read, &txn, ROADS)?;
-    copy(&read, &txn, BLOCK_HASHES)?;
-    copy(&read, &txn, TXS)?;
-    txn.commit()?;
+    if !keep.keeps_none() {
+        let txn = history.begin_write()?;
+        copy(&read, &txn, ROADS)?;
+        copy(&read, &txn, BLOCK_HASHES)?;
+        copy(&read, &txn, TXS)?;
+        txn.commit()?;
+    }
     drop(read);
     let txn = state.begin_write()?;
     txn.delete_table(ROADS)?;
@@ -1128,7 +1243,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_only_the_retained_roads_on_opening() {
+    fn drops_roads_past_the_retained_ones_as_it_records() {
         let dir = std::env::temp_dir().join(format!("seth-retain-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1140,6 +1255,8 @@ mod tests {
         let err = RedbHistory::open(&dir, keep(false)).err().unwrap();
         assert!(err.to_string().contains("roads 2 to 5"), "{err}");
         let history = RedbHistory::open(&dir, keep(true)).unwrap();
+        assert_eq!(history.first().unwrap(), Some(2));
+        history.record(&[], 4).unwrap();
         for road in &roads {
             assert_eq!(
                 history.road(road.number).unwrap().is_some(),
@@ -1152,6 +1269,24 @@ mod tests {
         assert_eq!((road.number, index), (5, 1));
         drop(history);
         RedbHistory::open(&dir, keep(false)).unwrap();
+        let many: Vec<_> = (6..=40).map(crate::history::tests::road).collect();
+        let history = RedbHistory::open(&dir, Retention::ALL).unwrap();
+        history.record(&many, 0).unwrap();
+        drop(history);
+        let history = RedbHistory::open(&dir, keep(true)).unwrap();
+        history.record(&[], 39).unwrap();
+        assert_eq!(history.first().unwrap(), Some(4 + PRUNE_PER_ROAD));
+        drop(history);
+        let history = RedbHistory::open(
+            &dir,
+            Retention {
+                roads: 0,
+                prune: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(history.first().unwrap(), None);
+        assert!(history.tx(&roads[3].receipts[0].tx_hash).unwrap().is_none());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1345,6 +1480,25 @@ mod tests {
     }
 
     #[test]
+    fn merges_no_tier_in_a_history_of_up_to_unmerged_roads() {
+        let dir = env::temp_dir().join(format!("seth-short-history-{}", std::process::id()));
+        assert_eq!(UNMERGED_ROADS, 8_184);
+        let cases = [
+            (1, false),
+            (1_024, false),
+            (UNMERGED_ROADS, false),
+            (UNMERGED_ROADS + 1, true),
+        ];
+        for (roads, merges) in cases {
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let history = RedbHistory::open(&dir, Retention { roads, prune: true }).unwrap();
+            assert_eq!(!history.tiers.is_empty(), merges, "{roads} roads");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn tiers_bound_the_tables_of_each() {
         assert_eq!(tiers(16, 25_000), [1_024]);
         let all = tiers(TABLE_ROADS, Retention::ALL.roads.div_ceil(INDEX_TABLES));
@@ -1442,11 +1596,133 @@ mod tests {
         assert_eq!(keys, want);
         drop((index, txn));
         // Pruning drops a table, merged or not, once the next starts at or
-        // below the first road kept.
-        record(&history, &[], 40);
+        // below the first road kept, a few roads per record.
+        while history.first().unwrap() < Some(40) {
+            record(&history, &[], 40);
+        }
         finds_latest(&history, 40..=60);
         assert_eq!(spans(&history)[0], built((32, 48)));
         drop(history);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A road of `txs` transactions, each with a hash of its own.
+    fn wide_road(number: u64, txs: u64) -> Road {
+        let mut wide = road(1);
+        let receipt = wide.receipts[1].clone();
+        wide.number = number;
+        wide.hash = *blake3::hash(&number.to_le_bytes()).as_bytes();
+        wide.txs = vec![vec![7; 120]; txs as usize];
+        wide.receipts = (0..txs)
+            .map(|index| {
+                let mut receipt = receipt.clone();
+                let key = [number.to_le_bytes(), index.to_le_bytes()].concat();
+                receipt.tx_hash = *blake3::hash(&key).as_bytes();
+                receipt.tx_index = index;
+                receipt
+            })
+            .collect();
+        wide
+    }
+
+    /// The process's peak resident memory since it was last reset, in MiB.
+    fn peak_mib() -> u64 {
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let line = status.lines().find(|l| l.starts_with("VmHWM:"));
+        let kib = line.and_then(|l| l.split_whitespace().nth(1)?.parse().ok());
+        kib.unwrap_or(0) / 1024
+    }
+
+    /// How long opening takes, and each record after it, when the history
+    /// holds far more roads than kept: `cargo test --release -p seth-follow
+    /// prunes_a_long_history -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn prunes_a_long_history_in_bounded_steps() {
+        const ROADS: u64 = 20_000;
+        const TXS: u64 = 200;
+        const KEEP: u64 = 1_024;
+        let dir = env::temp_dir().join(format!("seth-long-history-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let history = RedbHistory::open(&dir, Retention::ALL).unwrap();
+        for first in (1..=ROADS).step_by(100) {
+            let batch: Vec<_> = (first..first + 100).map(|n| wide_road(n, TXS)).collect();
+            history.record(&batch, 0).unwrap();
+        }
+        history.sync().unwrap();
+        drop(history);
+        let bytes = fs::metadata(dir.join(HISTORY)).unwrap().len();
+        // Resets the peak resident memory.
+        let _ = fs::write("/proc/self/clear_refs", "5");
+        let started = Instant::now();
+        let keep = Retention {
+            roads: KEEP,
+            prune: true,
+        };
+        let history = RedbHistory::open(&dir, keep).unwrap();
+        let opened = started.elapsed();
+        let opened_mib = peak_mib();
+        let (mut number, mut slowest) = (ROADS + 1, Duration::ZERO);
+        loop {
+            let keep_from = number + 1 - KEEP;
+            let step = Instant::now();
+            history
+                .record(&[wide_road(number, TXS)], keep_from)
+                .unwrap();
+            slowest = slowest.max(step.elapsed());
+            number += 1;
+            // As often as the recorder makes the history durable.
+            if number % 16 == 0 {
+                history.sync().unwrap();
+            }
+            if history.first().unwrap() >= Some(keep_from) {
+                break;
+            }
+        }
+        println!(
+            "{ROADS} roads of {TXS} txs, {} MiB: opened in {opened:?} at a peak of {opened_mib} \
+             MiB, then caught up over {} roads, the slowest record taking {slowest:?}, at a \
+             peak of {} MiB",
+            bytes >> 20,
+            number - ROADS - 1,
+            peak_mib()
+        );
+        drop(history);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_history_layout_it_does_not_know() {
+        let dir = env::temp_dir().join(format!("seth-layout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let history = RedbHistory::open(&dir, Retention::ALL).unwrap();
+        let txn = history.db.begin_read().unwrap();
+        let meta = txn.open_table(HISTORY_META).unwrap();
+        assert_eq!(meta.get("layout").unwrap().unwrap().value(), LAYOUT);
+        drop((meta, txn));
+        let txn = history.db.begin_write().unwrap();
+        txn.open_table(HISTORY_META)
+            .unwrap()
+            .insert("layout", LAYOUT + 1)
+            .unwrap();
+        txn.commit().unwrap();
+        drop(history);
+        let err = RedbHistory::open(&dir, Retention::ALL).err().unwrap();
+        assert!(err.to_string().contains("layout 2"), "{err}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn logs_no_repair_of_a_new_database() {
+        let dir = env::temp_dir().join(format!("seth-repair-log-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(HISTORY);
+        assert!(repair_log(&path).is_none());
+        drop(create_db(&path, None).unwrap());
+        assert!(repair_log(&path).is_some());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1469,7 +1745,7 @@ mod tests {
         assert_eq!(merging(&history), Some((job, copied + 1)));
         // Left alone, the recorder finishes every merge while idle.
         let history = Arc::new(history);
-        let recorder = Recorder::spawn(history.clone());
+        let recorder = Recorder::spawn(history.clone(), true);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let idle = |history: &RedbHistory| {
             let txn = history.db.begin_read().unwrap();
@@ -1637,6 +1913,37 @@ mod tests {
     }
 
     #[test]
+    fn keeps_no_road_for_history_none() {
+        let dir = std::env::temp_dir().join(format!("seth-no-history-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = RedbStore::open(&dir, Retention::ALL).unwrap();
+        store.record(&[road(2), road(3)], 0).unwrap();
+        // A road an older follower recorded beside the state.
+        let txn = store.0 .0.begin_write().unwrap();
+        txn.open_table(ROADS)
+            .unwrap()
+            .insert(1, history::encode(&road(1)).as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+        drop(store);
+        let none = Retention {
+            roads: 0,
+            prune: true,
+        };
+        let store = RedbStore::open(&dir, none).unwrap();
+        assert_eq!(store.first().unwrap(), None);
+        for number in 1..=3 {
+            assert!(store.road(number).unwrap().is_none(), "road {number}");
+        }
+        assert!(open(&store.0 .0.begin_read().unwrap(), ROADS)
+            .unwrap()
+            .is_none());
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn moves_roads_recorded_beside_the_state() {
         let dir = std::env::temp_dir().join(format!("seth-old-history-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1662,7 +1969,7 @@ mod tests {
                 .unwrap();
             txn.commit().unwrap();
         }
-        move_old_history(&state, &history).unwrap();
+        move_old_history(&state, &history, Retention::ALL).unwrap();
         let (state, history) = (state.begin_read().unwrap(), history.begin_read().unwrap());
         assert!(open(&state, ROADS).unwrap().is_none());
         let roads = open(&history, ROADS).unwrap().unwrap();

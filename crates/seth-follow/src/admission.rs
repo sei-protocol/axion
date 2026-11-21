@@ -33,9 +33,12 @@ const ACCOUNT: [u8; 5] = [b'e', b'v', b'm', b'/', NONCE_PREFIX];
 /// The physical key of a code row, before its address.
 const CODE: [u8; 5] = [b'e', b'v', b'm', b'/', CODE_PREFIX];
 
-/// How many senders [`Senders`] keeps before it forgets the oldest: about
-/// four seconds of admissions at 60k transactions a second.
-const KEPT_SENDERS: usize = 1 << 18;
+/// How many roads of this node's own progress [`Senders`] keeps an admitted
+/// sender for, so a node that falls behind keeps them until it catches up.
+const KEPT_ROADS: u64 = 1 << 12;
+/// How many senders [`Senders`] keeps at most, however recent: about 70 s of
+/// one validator's admissions at 15k transactions a second.
+const KEPT_SENDERS: usize = 1 << 20;
 /// How many locks [`Senders`] spreads its senders across.
 const SENDER_SHARDS: usize = 16;
 
@@ -47,9 +50,11 @@ pub struct Senders {
 
 #[derive(Default)]
 struct KeptSenders {
-    senders: HashMap<[u8; 32], [u8; 20]>,
-    /// The hashes kept, oldest first; a taken one stays until it is the oldest.
-    order: VecDeque<[u8; 32]>,
+    /// The senders kept, by hash, with the road each was kept at.
+    senders: HashMap<[u8; 32], ([u8; 20], u64)>,
+    /// The hashes kept with the road this node had reached when it kept each,
+    /// oldest first; a taken one stays until it is dropped.
+    order: VecDeque<([u8; 32], u64)>,
 }
 
 impl Default for Senders {
@@ -61,22 +66,45 @@ impl Default for Senders {
 }
 
 impl Senders {
-    pub fn keep(&self, hash: [u8; 32], sender: [u8; 20]) {
+    /// Keeps `sender` for `hash`, admitted when this node had reached `road`,
+    /// and drops the senders kept [`KEPT_ROADS`] roads before it, or the
+    /// oldest once the shard holds its share of [`KEPT_SENDERS`].
+    pub fn keep(&self, hash: [u8; 32], sender: [u8; 20], road: u64) {
         let mut kept = self.shard(&hash);
-        if kept.senders.insert(hash, sender).is_some() {
+        if kept.senders.contains_key(&hash) {
             return;
         }
-        if kept.order.len() == KEPT_SENDERS / SENDER_SHARDS {
-            if let Some(oldest) = kept.order.pop_front() {
+        while let Some(&(oldest, kept_at)) = kept.order.front() {
+            let full = kept.order.len() >= KEPT_SENDERS / SENDER_SHARDS;
+            if !full && kept_at.saturating_add(KEPT_ROADS) > road {
+                break;
+            }
+            kept.order.pop_front();
+            // A hash taken and kept again has a newer entry behind this one.
+            if kept
+                .senders
+                .get(&oldest)
+                .is_some_and(|&(_, at)| at == kept_at)
+            {
                 kept.senders.remove(&oldest);
+                METRICS.sender_dropped();
             }
         }
-        kept.order.push_back(hash);
+        kept.senders.insert(hash, (sender, road));
+        kept.order.push_back((hash, road));
     }
 
     /// The sender kept for `hash`, which it forgets.
     pub fn take(&self, hash: &[u8; 32]) -> Option<[u8; 20]> {
-        self.shard(hash).senders.remove(hash)
+        let sender = self
+            .shard(hash)
+            .senders
+            .remove(hash)
+            .map(|(sender, _)| sender);
+        if sender.is_some() {
+            METRICS.sender_taken();
+        }
+        sender
     }
 
     fn shard(&self, hash: &[u8; 32]) -> std::sync::MutexGuard<'_, KeptSenders> {
@@ -421,7 +449,7 @@ impl Gate {
                 .map_err(|_| "reading the state database")?;
             match node.submit(pending, nonce, view.next) {
                 Ok(()) => {
-                    self.senders.keep(tx.hash, tx.sender);
+                    self.senders.keep(tx.hash, tx.sender, view.next);
                     return Ok(tx.hash);
                 }
                 Err(Refused::Stale) => {}
@@ -573,7 +601,7 @@ mod tests {
             hash
         };
         for i in 0..=per_shard {
-            senders.keep(hash(i), [1; 20]);
+            senders.keep(hash(i), [1; 20], 0);
         }
         assert_eq!(senders.take(&hash(0)), None);
         assert_eq!(senders.take(&hash(1)), Some([1; 20]));
@@ -593,12 +621,103 @@ mod tests {
             hash[1..9].copy_from_slice(&i.to_be_bytes());
             hash
         };
-        senders.keep(hash(0), [1; 20]);
-        senders.keep(hash(0), [1; 20]);
+        senders.keep(hash(0), [1; 20], 0);
+        senders.keep(hash(0), [1; 20], 0);
         for i in 1..KEPT_SENDERS / SENDER_SHARDS {
-            senders.keep(hash(i), [2; 20]);
+            senders.keep(hash(i), [2; 20], 0);
         }
         assert_eq!(senders.take(&hash(0)), Some([1; 20]));
+    }
+
+    #[test]
+    fn keeps_every_sender_admitted_within_the_kept_roads() {
+        let senders = Senders::default();
+        let hash = |i: usize| {
+            let mut hash = [0; 32];
+            hash[..8].copy_from_slice(&i.to_le_bytes());
+            hash
+        };
+        // 1 << 19 senders over 32 roads, all well within KEPT_ROADS.
+        for i in 0..1 << 19 {
+            senders.keep(hash(i), [1; 20], (i >> 14) as u64);
+        }
+        assert_eq!(senders.take(&hash(0)), Some([1; 20]));
+    }
+
+    #[test]
+    fn drops_senders_kept_roads_before() {
+        let senders = Senders::default();
+        let hash = |i: u8| {
+            let mut hash = [0; 32];
+            hash[1] = i;
+            hash
+        };
+        senders.keep(hash(0), [1; 20], 10);
+        senders.keep(hash(1), [2; 20], 10 + KEPT_ROADS - 1);
+        assert_eq!(senders.shard(&hash(0)).senders.len(), 2);
+        senders.keep(hash(2), [3; 20], 10 + KEPT_ROADS);
+        assert_eq!(senders.take(&hash(0)), None);
+        assert_eq!(senders.take(&hash(1)), Some([2; 20]));
+        assert_eq!(senders.take(&hash(2)), Some([3; 20]));
+    }
+
+    #[test]
+    fn keeps_a_sender_kept_again_after_it_was_taken() {
+        let senders = Senders::default();
+        let hash = |i: u8| {
+            let mut hash = [0; 32];
+            hash[1] = i;
+            hash
+        };
+        senders.keep(hash(0), [1; 20], 0);
+        assert_eq!(senders.take(&hash(0)), Some([1; 20]));
+        senders.keep(hash(0), [2; 20], KEPT_ROADS);
+        senders.keep(hash(1), [3; 20], KEPT_ROADS);
+        assert_eq!(senders.take(&hash(0)), Some([2; 20]));
+    }
+
+    #[test]
+    #[ignore = "measures a full cache; run with --ignored --nocapture"]
+    fn measures_a_full_cache() {
+        let resident_kib = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status
+                .lines()
+                .find_map(|l| l.strip_prefix("VmRSS:"))
+                .unwrap();
+            line.trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse::<u64>()
+                .unwrap()
+        };
+        let hash = |i: usize| {
+            let mut hash = [0; 32];
+            hash[..8].copy_from_slice(&i.to_le_bytes());
+            hash
+        };
+        let before = resident_kib();
+        let senders = Senders::default();
+        let started = Instant::now();
+        for i in 0..2 * KEPT_SENDERS {
+            senders.keep(hash(i), [1; 20], 0);
+        }
+        let kept = started.elapsed();
+        let full = resident_kib();
+        let started = Instant::now();
+        let taken = (KEPT_SENDERS..2 * KEPT_SENDERS)
+            .filter(|&i| senders.take(&hash(i)).is_some())
+            .count();
+        let took = started.elapsed();
+        println!(
+            "kept {} senders, the first {KEPT_SENDERS} dropped at the cap, at {:.0} ns each; \
+             {} MiB more resident; took {taken} at {:.0} ns each",
+            2 * KEPT_SENDERS,
+            kept.as_nanos() as f64 / (2 * KEPT_SENDERS) as f64,
+            (full - before) / 1024,
+            took.as_nanos() as f64 / KEPT_SENDERS as f64,
+        );
+        assert_eq!(taken, KEPT_SENDERS);
     }
 
     const SENDER: Address = Address::repeat_byte(0xaa);

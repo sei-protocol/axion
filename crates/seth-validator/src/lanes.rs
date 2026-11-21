@@ -36,6 +36,15 @@ fn err<T>(msg: impl Into<String>) -> Result<T> {
     Err(Error(msg.into()))
 }
 
+const BAD_SIGNATURE: &str = "bad lane proposal signature";
+
+impl Error {
+    /// Whether the block's signature by its lane's validator failed.
+    pub fn is_bad_signature(&self) -> bool {
+        self.0 == BAD_SIGNATURE
+    }
+}
+
 /// What became of a block a peer sent.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Pushed {
@@ -157,6 +166,13 @@ impl Lanes {
     /// Takes a block a lane's validator sent. An invalid block, or one signed by
     /// anyone but its lane's validator, is an error and its sender misbehaved.
     pub fn push(&mut self, signed: SignedBlock) -> Result<Pushed> {
+        let hash = Self::check(&signed)?;
+        self.push_checked(signed, hash)
+    }
+
+    /// Checks a block a lane's validator sent, as `push` does, and returns
+    /// its header hash for `push_checked`.
+    pub fn check(signed: &SignedBlock) -> Result<Hash> {
         let (Some(block), Some(sig)) = (&signed.msg, &signed.sig) else {
             return err("lane proposal without a block or signature");
         };
@@ -183,8 +199,18 @@ impl Lanes {
             &msg_hash(MsgKind::LaneProposal, block),
             &sig,
         ) {
-            return err("bad lane proposal signature");
+            return err(BAD_SIGNATURE);
         }
+        Ok(hash)
+    }
+
+    /// Takes a block `check` found valid, with the header hash it returned.
+    pub fn push_checked(&mut self, signed: SignedBlock, hash: Hash) -> Result<Pushed> {
+        let header = signed.msg.as_ref().and_then(|b| b.header.as_ref());
+        let Some((header, id)) = header.and_then(|h| Some((h, h.lane_id.as_ref()?))) else {
+            return err("block without a lane");
+        };
+        let validator = lane_key(id)?;
         let Some(lane) = self.lanes.get_mut(&validator) else {
             return Ok(Pushed::Dropped);
         };

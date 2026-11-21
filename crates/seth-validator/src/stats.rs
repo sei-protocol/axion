@@ -48,11 +48,19 @@ pub enum Signed {
     LaneVote,
     AppVote,
     Consensus,
+    LaneBlock,
+    CommitQc,
 }
 
 impl Signed {
     /// Each one's name, in order.
-    pub const NAMES: [&str; 3] = ["lane_vote", "app_vote", "consensus"];
+    pub const NAMES: [&str; 5] = [
+        "lane_vote",
+        "app_vote",
+        "consensus",
+        "lane_block",
+        "commit_qc",
+    ];
 }
 
 /// Buckets of a lock's sampled wait and hold times: 1 µs doubling to about

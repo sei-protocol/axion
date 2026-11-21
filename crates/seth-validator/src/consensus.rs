@@ -12,9 +12,9 @@ use seth_p2p::autobahn::{
     View as WireView,
 };
 use seth_p2p::verify::{
-    allowing_hashed_empty_ranges, block_header_hash, lane_range, road_header, verify_commit_qc,
-    verify_commit_vote, verify_full_proposal, verify_full_timeout_vote, verify_prepare_qc,
-    verify_prepare_vote, verify_timeout_qc, Epoch, Result, View, ViewSpec,
+    allowing_hashed_empty_ranges, block_header_hash, commit_qc_road, lane_range, road_header,
+    verify_commit_qc, verify_commit_vote, verify_full_proposal, verify_full_timeout_vote,
+    verify_prepare_qc, verify_prepare_vote, verify_timeout_qc, Epoch, Result, View, ViewSpec,
 };
 
 use seth_p2p::{ed25519, verify::TAG};
@@ -404,8 +404,13 @@ impl Consensus {
     }
 
     /// Verifies a CommitQC a peer sent and moves to the road after its own.
-    pub fn on_commit_qc(&mut self, qc: CommitQc) -> Result<Step> {
-        verify_commit_qc(&qc, &self.epoch)?;
+    /// `checked` is what checking its signatures against this epoch's
+    /// committee already found, if it was.
+    pub fn on_commit_qc(&mut self, qc: CommitQc, checked: Option<Result<()>>) -> Result<Step> {
+        match checked {
+            Some(signed) => signed.and_then(|()| commit_qc_road(&qc, &self.epoch).map(drop))?,
+            None => drop(verify_commit_qc(&qc, &self.epoch)?),
+        }
         self.commit(qc)
     }
 

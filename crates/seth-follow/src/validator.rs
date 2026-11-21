@@ -2,11 +2,9 @@
 //! consensus with the other members while the follower executes the roads
 //! they finalise and app-votes for each.
 
-use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Result};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use seth_p2p::autobahn::Timestamp;
@@ -22,6 +20,7 @@ use tokio::sync::{oneshot, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::genesis::GasLimits;
+use crate::hosts::Hosts;
 use crate::{invalid, Peer, DIAL_TIMEOUT, RECONNECT};
 
 /// The most transactions this member's mempool holds.
@@ -105,7 +104,7 @@ pub async fn start(
         addr: advertised(&opts.addr, &node_seed),
         evm_rpc: opts.evm_rpc.clone(),
         outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
-        handshaking: Arc::default(),
+        handshaking: Hosts::new(MAX_HANDSHAKES_PER_HOST),
     };
     let me = Arc::new(me);
     let running = run_consensus(node.clone())?;
@@ -180,7 +179,7 @@ struct Me {
     /// Permits for the nodes outside the committee being served.
     outsiders: Arc<Semaphore>,
     /// The inbound connections still handshaking.
-    handshaking: Arc<Handshaking>,
+    handshaking: Arc<Hosts>,
 }
 
 impl Me {
@@ -263,54 +262,6 @@ impl Me {
             }
             tokio::time::sleep(RECONNECT).await;
         }
-    }
-}
-
-/// The inbound connections still handshaking, counted by host.
-#[derive(Default)]
-struct Handshaking(Mutex<HashMap<IpAddr, usize>>);
-
-/// One inbound connection's place among those handshaking from its host.
-struct Place {
-    host: IpAddr,
-    of: Arc<Handshaking>,
-}
-
-impl Handshaking {
-    /// A place for a connection from `from`, unless its host already holds
-    /// `MAX_HANDSHAKES_PER_HOST`.
-    fn admit(self: &Arc<Self>, from: SocketAddr) -> Option<Place> {
-        let host = host(from.ip());
-        let mut counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = counts.entry(host).or_default();
-        if *count == MAX_HANDSHAKES_PER_HOST {
-            return None;
-        }
-        *count += 1;
-        Some(Place {
-            host,
-            of: self.clone(),
-        })
-    }
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        let mut counts = self.of.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(count) = counts.get_mut(&self.host) {
-            *count -= 1;
-            if *count == 0 {
-                counts.remove(&self.host);
-            }
-        }
-    }
-}
-
-/// The host behind `ip`; an IPv6 address stands for its /64.
-fn host(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() & !u128::from(u64::MAX)).into(),
-        ip => ip,
     }
 }
 
@@ -441,7 +392,7 @@ mod tests {
             addr: advertised(&listener.local_addr().unwrap().to_string(), &node_seed),
             evm_rpc: String::new(),
             outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
-            handshaking: Arc::default(),
+            handshaking: Hosts::new(MAX_HANDSHAKES_PER_HOST),
         };
         (me, listener, dir)
     }
@@ -507,7 +458,7 @@ mod tests {
 
         drop(silent);
         let freed = async {
-            while !handshaking.0.lock().unwrap().is_empty() {
+            while !handshaking.is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
@@ -518,14 +469,6 @@ mod tests {
             .await
             .unwrap();
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn hosts_group_ipv6_by_64() {
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        assert_eq!(host(ip("1.2.3.4")), ip("1.2.3.4"));
-        assert_eq!(host(ip("::ffff:1.2.3.4")), ip("1.2.3.4"));
-        assert_eq!(host(ip("2001:db8:0:1:aa::1")), ip("2001:db8:0:1::"));
     }
 
     #[test]

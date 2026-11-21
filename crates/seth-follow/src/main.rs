@@ -56,6 +56,7 @@ mod disk;
 mod epochs;
 mod genesis;
 mod history;
+mod hosts;
 mod import;
 mod metrics;
 mod priority;

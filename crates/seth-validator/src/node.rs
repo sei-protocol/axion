@@ -1572,9 +1572,7 @@ impl Node {
     /// Passes on how a connection to a peer ended, counting it if this
     /// member refused the peer.
     fn ended(&self, r: Result<()>) -> Result<()> {
-        if r.as_ref()
-            .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied)
-        {
+        if r.as_ref().is_err_and(seth_p2p::serve::is_refused) {
             Stats::bump(&self.stats.closed_bad_signatures);
         }
         r
@@ -2930,7 +2928,7 @@ mod tests {
             .and_then(|s| s.sig.as_mut())
             .unwrap()
             .sig = bad.clone();
-        let refused = |r: Result<()>| r.is_err_and(|e| e.kind() == ErrorKind::PermissionDenied);
+        let refused = |r: Result<()>| r.as_ref().is_err_and(seth_p2p::serve::is_refused);
         let taken = (0..64)
             .take_while(|_| !refused(n.take_lane_vote(peer.key, &lane)))
             .count();

@@ -3,8 +3,9 @@
 //! committee member offers the other members (consensus messages, its lane's
 //! blocks, its lane and app votes, CommitQCs).
 
+use std::fmt;
 use std::future::Future;
-use std::io::{Error, ErrorKind, Result};
+use std::io::{Error, Result};
 use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc};
@@ -46,11 +47,28 @@ pub async fn serve<D: Data>(mux: &Mux, data: Arc<D>) -> Result<()> {
     Ok(())
 }
 
+/// Why a handler stopped taking a peer's messages.
+#[derive(Debug)]
+struct Refused(String);
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// The error a handler fails with to close the connection it serves, for
 /// a peer it no longer takes messages from. Other failures end only their
 /// stream.
 pub fn refused(why: String) -> Error {
-    Error::new(ErrorKind::PermissionDenied, why)
+    Error::other(Refused(why))
+}
+
+/// Whether `e` came from `refused`.
+pub fn is_refused(e: &Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<Refused>())
 }
 
 /// Offers `rpc` to the client again and again, handling each call on a task
@@ -70,7 +88,7 @@ where
             let (handled, refuse) = (handle(stream, data.clone()), refuse.clone());
             tasks.spawn(async move {
                 if let Err(e) = handled.await {
-                    if e.kind() == ErrorKind::PermissionDenied {
+                    if is_refused(&e) {
                         let _ = refuse.try_send(e);
                     }
                 }
@@ -442,7 +460,10 @@ mod tests {
         .unwrap();
         let served = tokio::time::timeout(std::time::Duration::from_secs(10), served);
         let e = served.await.unwrap().unwrap().unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+        assert!(is_refused(&e));
+        assert!(!is_refused(&Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
     }
 
     #[tokio::test]

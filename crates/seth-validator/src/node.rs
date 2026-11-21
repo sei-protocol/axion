@@ -1676,14 +1676,35 @@ impl Node {
         let s = giga::stream_lane_votes(mux).await?;
         loop {
             let v = s.recv_msg::<LaneVote>().await?;
+            self.check_lane_vote(&v);
             self.count(&mut self.lock(), &v);
         }
+    }
+
+    /// Checks a peer's lane vote for the current epoch before the state lock
+    /// is taken, so `count` finds its signature already verified.
+    fn check_lane_vote(&self, v: &LaneVote) {
+        let c = self.committee();
+        let _ = match (&v.lane_vote_v3, &v.lane_vote) {
+            (Some(s), _) if self.lane_vote_epoch => {
+                let epoch = self.view.borrow().map(|view| view.epoch);
+                if s.msg.as_ref().and_then(|m| m.epoch_index) != epoch {
+                    return;
+                }
+                seth_p2p::verify::check_lane_vote_v2(s, &c)
+            }
+            (_, Some(s)) => seth_p2p::verify::check_lane_vote(s, &c),
+            _ => Ok(()),
+        };
     }
 
     async fn take_app_votes(&self, mux: &Mux) -> Result<()> {
         let s = giga::stream_app_votes(mux).await?;
         loop {
             if let Some(v) = s.recv_msg::<AppVote>().await?.app_vote {
+                if let Some(view) = *self.view.borrow() {
+                    let _ = seth_p2p::verify::check_app_vote(&v, &self.committee(), view.epoch);
+                }
                 let mut st = self.lock();
                 let qc = st.app.push(&v).ok().flatten();
                 self.keep_app_qcs(&st, qc);

@@ -576,17 +576,19 @@ fn rpc_rows(calls: &seth_rpc::Calls) -> String {
          # HELP seth_follow_rpc_subscriptions RPC subscriptions open.\n\
          # TYPE seth_follow_rpc_subscriptions gauge\n\
          seth_follow_rpc_subscriptions {}\n\
-         # HELP seth_follow_rpc_connections RPC connections open.\n\
-         # TYPE seth_follow_rpc_connections gauge\n\
-         seth_follow_rpc_connections {}\n\
-         # HELP seth_follow_rpc_connections_limit RPC connections the server accepts.\n\
+         # HELP seth_follow_rpc_connections_limit HTTP requests and WebSocket connections the RPC serves at once.\n\
          # TYPE seth_follow_rpc_connections_limit gauge\n\
-         seth_follow_rpc_connections_limit {}\n",
+         seth_follow_rpc_connections_limit {}\n\
+         # HELP seth_follow_rpc_connections HTTP requests and WebSocket connections the RPC is serving, against its limit.\n\
+         # TYPE seth_follow_rpc_connections gauge\n",
         calls.in_flight(),
         calls.subscriptions(),
-        calls.connections().unwrap_or(0),
         seth_rpc::MAX_CONNECTIONS,
     );
+    // Unknown until the first call, rather than read as none.
+    if let Some(connections) = calls.connections() {
+        out += &format!("seth_follow_rpc_connections {connections}\n");
+    }
     let mut series = |name: &str, help: &str, value: &dyn Fn(&seth_rpc::Count) -> f64| {
         out += &format!("# HELP seth_follow_{name} {help}\n# TYPE seth_follow_{name} counter\n");
         for (method, count) in &called {
@@ -1132,10 +1134,10 @@ mod tests {
             assert!(rows.contains(row), "{row} in {rows}");
         }
         assert!(!rows.contains("eth_chainId"), "{rows}");
+        assert!(!rows.contains("\nseth_follow_rpc_connections "), "{rows}");
         for row in [
             "seth_follow_rpc_in_flight 0\n",
             "seth_follow_rpc_subscriptions 0\n",
-            "seth_follow_rpc_connections 0\n",
             &format!(
                 "seth_follow_rpc_connections_limit {}\n",
                 seth_rpc::MAX_CONNECTIONS

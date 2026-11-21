@@ -87,7 +87,8 @@ impl Calls {
         self.subscriptions.load(Relaxed)
     }
 
-    /// Connections open, once a call has been served.
+    /// HTTP requests and WebSocket connections being served, which the
+    /// connection limit caps, once a call has been served.
     pub fn connections(&self) -> Option<usize> {
         let guard = self.connections.get()?;
         Some(guard.max_connections() - guard.available_connections())

@@ -4,7 +4,6 @@
 
 mod filters;
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -129,6 +128,30 @@ pub trait Admission: Send + Sync {
     fn balance(&self, address: Address) -> Result<U256, StateReadError>;
 }
 
+/// A block a chain lends for a read: borrowed from it, or shared with a
+/// cache of decoded blocks so that serving it copies nothing.
+pub enum BlockRef<'a> {
+    Borrowed(&'a Block),
+    Shared(Arc<Block>),
+}
+
+impl std::ops::Deref for BlockRef<'_> {
+    type Target = Block;
+
+    fn deref(&self) -> &Block {
+        match self {
+            Self::Borrowed(block) => block,
+            Self::Shared(block) => block,
+        }
+    }
+}
+
+impl From<Block> for BlockRef<'_> {
+    fn from(block: Block) -> Self {
+        Self::Shared(Arc::new(block))
+    }
+}
+
 /// The chain an RPC server reads, and where it sends transactions.
 pub trait Chain: Send + Sync + 'static {
     fn chain(&self) -> &ChainSpec;
@@ -136,14 +159,14 @@ pub trait Chain: Send + Sync + 'static {
     fn head(&self) -> Head;
     /// The state after the head block.
     fn state(&self) -> &FlatState;
-    fn block(&self, number: u64) -> Option<Cow<'_, Block>>;
+    fn block(&self, number: u64) -> Option<BlockRef<'_>>;
     /// The oldest block the chain holds; the ones below it are pruned.
     fn earliest(&self) -> u64 {
         0
     }
-    fn block_by_hash(&self, hash: &[u8; 32]) -> Option<Cow<'_, Block>>;
+    fn block_by_hash(&self, hash: &[u8; 32]) -> Option<BlockRef<'_>>;
     /// The block holding a transaction and its index in that block.
-    fn transaction(&self, hash: &[u8; 32]) -> Option<(Cow<'_, Block>, usize)>;
+    fn transaction(&self, hash: &[u8; 32]) -> Option<(BlockRef<'_>, usize)>;
     /// Takes a raw transaction for inclusion and returns its hash.
     fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String>;
 

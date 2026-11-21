@@ -23,6 +23,6 @@ workspace = true
 [dev-dependencies]
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
-jsonrpsee = { workspace = true, features = ["http-client"] }
+jsonrpsee = { workspace = true, features = ["http-client", "ws-client"] }
 k256.workspace = true
 tokio.workspace = true

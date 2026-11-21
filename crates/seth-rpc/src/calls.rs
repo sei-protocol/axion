@@ -1,4 +1,5 @@
-//! The calls the server answers on each method, and the time they take.
+//! The calls the server answers on each method, the time they take, and
+//! the load on it: calls in flight, connections and subscriptions.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -8,7 +9,7 @@ use std::time::Instant;
 use jsonrpsee::server::middleware::rpc::{
     Batch, BatchEntry, MethodResponse, Notification, Request, RpcServiceT,
 };
-use jsonrpsee::server::BatchResponseBuilder;
+use jsonrpsee::server::{BatchResponseBuilder, ConnectionGuard};
 
 use crate::MAX_RESPONSE_BODY;
 
@@ -28,6 +29,26 @@ pub struct Calls {
     /// Calls of methods not served, kept apart from their names because
     /// clients choose those freely.
     other: Count,
+    in_flight: AtomicU64,
+    subscriptions: AtomicU64,
+    /// The first server's connection limit, taken from its first call.
+    connections: OnceLock<ConnectionGuard>,
+}
+
+/// Adds one to its counter until dropped.
+pub(crate) struct Live<'a>(&'a AtomicU64);
+
+impl<'a> Live<'a> {
+    fn new(n: &'a AtomicU64) -> Self {
+        n.fetch_add(1, Relaxed);
+        Self(n)
+    }
+}
+
+impl Drop for Live<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
 }
 
 impl Calls {
@@ -37,6 +58,9 @@ impl Calls {
         Self {
             methods: methods.into(),
             other: Count::default(),
+            in_flight: AtomicU64::new(0),
+            subscriptions: AtomicU64::new(0),
+            connections: OnceLock::new(),
         }
     }
 
@@ -51,6 +75,26 @@ impl Calls {
     pub fn iter(&self) -> impl Iterator<Item = (&'static str, &Count)> {
         let methods = self.methods.iter().map(|(name, count)| (*name, count));
         methods.chain([("other", &self.other)])
+    }
+
+    /// Calls started and not yet answered.
+    pub fn in_flight(&self) -> u64 {
+        self.in_flight.load(Relaxed)
+    }
+
+    /// Subscriptions open.
+    pub fn subscriptions(&self) -> u64 {
+        self.subscriptions.load(Relaxed)
+    }
+
+    /// Connections open, once a call has been served.
+    pub fn connections(&self) -> Option<usize> {
+        let guard = self.connections.get()?;
+        Some(guard.max_connections() - guard.available_connections())
+    }
+
+    pub(crate) fn subscribed(&self) -> Live<'_> {
+        Live::new(&self.subscriptions)
     }
 }
 
@@ -77,11 +121,18 @@ where
     type NotificationResponse = MethodResponse;
 
     fn call<'a>(&self, request: Request<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
+        if self.calls.connections.get().is_none() {
+            if let Some(guard) = request.extensions().get::<ConnectionGuard>() {
+                let _ = self.calls.connections.set(guard.clone());
+            }
+        }
         let count = self.calls.count(request.method_name());
+        let live = Live::new(&self.calls.in_flight);
         let start = Instant::now();
         let response = self.service.call(request);
         async move {
             let response = response.await;
+            drop(live);
             count.calls.fetch_add(1, Relaxed);
             if response.is_error() {
                 count.errors.fetch_add(1, Relaxed);

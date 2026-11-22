@@ -28,9 +28,15 @@ use crate::{invalid, Peer, DIAL_TIMEOUT, RECONNECT};
 pub const MEMPOOL: usize = 10_000;
 /// How often the member tries to produce a lane block and to propose.
 pub const TICK: Duration = Duration::from_millis(50);
-/// The most MiB the finalised roads the member keeps to serve nodes outside
-/// the committee may encode to.
+/// The most MiB the finalised roads the member keeps in memory to serve nodes
+/// outside the committee may encode to.
 pub const SERVED_MIB: usize = 4096;
+/// The most finalised roads the member keeps on disk to serve nodes outside
+/// the committee: about 25 minutes of roads at 42 roads/s.
+pub const SERVED_ROADS: u64 = 65_536;
+/// The most GiB the finalised roads the member keeps on disk may take: about
+/// 10 minutes of roads at 50 MB/s.
+pub const SERVED_DISK_GIB: u64 = 32;
 /// The most nodes outside the committee served at once.
 const MAX_OUTSIDERS: usize = 64;
 /// The most inbound connections handshaking at once from one host.
@@ -53,6 +59,8 @@ pub struct Options {
     /// Cast and accept lane votes in the epoch-indexed format.
     pub lane_vote_epoch: bool,
     pub served_mib: usize,
+    pub served_roads: u64,
+    pub served_disk_gib: u64,
 }
 
 /// Opens the member in `dir`, deciding from road `start` on unless it has
@@ -93,6 +101,8 @@ pub async fn start(
         tick: opts.tick,
         lane_vote_epoch: opts.lane_vote_epoch,
         served_bytes: opts.served_mib.saturating_mul(1 << 20),
+        served_disk_roads: opts.served_roads,
+        served_disk_bytes: opts.served_disk_gib.saturating_mul(1 << 30),
     })
     .map_err(|e| format!("{}: {e}", dir.display()))?;
     let listener = TcpListener::bind(&opts.listen)
@@ -431,6 +441,8 @@ mod tests {
             mempool: 1,
             tick: Duration::from_millis(20),
             served_bytes: 1,
+            served_disk_roads: 1,
+            served_disk_bytes: 1,
             min_road_block_interval: Duration::ZERO,
             lane_vote_epoch: false,
         })

@@ -279,7 +279,8 @@ pub fn create_dir(dir: &Path) -> Result<()> {
     File::open(parent)?.sync_all()
 }
 
-fn check(index: u64, record: &[u8]) -> [u8; 8] {
+/// The 8-byte blake3 of `index` and `record` a frame carries.
+pub fn check(index: u64, record: &[u8]) -> [u8; 8] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&index.to_le_bytes());
     hasher.update(record);

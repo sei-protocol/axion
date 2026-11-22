@@ -11,7 +11,7 @@ use jsonrpsee::server::middleware::rpc::{
 };
 use jsonrpsee::server::{BatchResponseBuilder, ConnectionGuard};
 
-use crate::MAX_RESPONSE_BODY;
+use crate::MAX_BATCH_RESPONSE;
 
 /// The calls of the methods served, from when the first server starts.
 pub static CALLS: OnceLock<Calls> = OnceLock::new();
@@ -150,7 +150,7 @@ where
     fn batch<'a>(&self, batch: Batch<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
         let this = self.clone();
         async move {
-            let mut responses = BatchResponseBuilder::new_with_limit(MAX_RESPONSE_BODY as usize);
+            let mut responses = BatchResponseBuilder::new_with_limit(MAX_BATCH_RESPONSE as usize);
             let mut notified = false;
             for entry in batch {
                 let response = match entry {

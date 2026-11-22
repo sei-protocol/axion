@@ -799,6 +799,35 @@ async fn serves_batches_up_to_the_limit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn caps_only_the_responses_of_a_batch() {
+    let big = [0xb1; 20];
+    let code = "00".repeat(6 * 1024 * 1024);
+    let genesis = json!({
+        "chain_id": CHAIN_ID,
+        "gas_limit": 30_000_000,
+        "alloc": [{"address": hex::encode(big), "code": code}],
+    });
+    let data = std::env::temp_dir().join(format!("seth-node-response-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    let local = "127.0.0.1:0".parse().expect("addr");
+    let (addr, _server) = serve(rpc, local).await.expect("serve");
+    let call = |id: u32| {
+        let params = json!([format!("0x{}", hex::encode(big)), "latest"]);
+        json!({"jsonrpc": "2.0", "id": id, "method": "eth_getCode", "params": params})
+    };
+    let one = post(addr, call(1)).await;
+    let result = one["result"].as_str().expect("code");
+    assert!(
+        result.len() > 10 * 1024 * 1024 && result.len() * 2 > seth_rpc::MAX_BATCH_RESPONSE as usize
+    );
+    let two = post(addr, json!([call(1), call(2)])).await;
+    let code = jsonrpsee::types::error::TOO_BIG_BATCH_RESPONSE_CODE;
+    assert_eq!(two["error"]["code"], json!(code));
+    std::fs::remove_dir_all(&data).expect("cleanup");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn refuses_raw_transactions_over_the_limit() {
     let genesis = json!({"chain_id": CHAIN_ID, "gas_limit": 30_000_000, "alloc": []});
     let data = std::env::temp_dir().join(format!("seth-node-raw-{}", std::process::id()));

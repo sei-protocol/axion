@@ -1949,7 +1949,7 @@ impl Node {
     /// Holds a peer's lane block once the blocks before it are held. Its sync
     /// and vote run on their own task, which a dropped peer stream cannot cancel.
     async fn take_block(self: &Arc<Self>, block: SignedBlock) -> Result<()> {
-        let hash = Lanes::check(&block).map_err(|e| {
+        let checked = Lanes::check(block).map_err(|e| {
             if !e.is_bad_signature() {
                 return other(e);
             }
@@ -1960,9 +1960,9 @@ impl Node {
             let mut changed = self.changed.subscribe();
             let written = {
                 let mut st = self.lock();
-                match st.lanes.push_checked(block.clone(), hash).map_err(other)? {
+                match st.lanes.push_checked(&checked).map_err(other)? {
                     Pushed::Added => {
-                        let header = block.msg.as_ref().and_then(|b| b.header.as_ref());
+                        let header = checked.block().msg.as_ref().and_then(|b| b.header.as_ref());
                         let lane = header
                             .and_then(lane_of)
                             .ok_or_else(|| other("block without a lane"))?;
@@ -1974,7 +1974,7 @@ impl Node {
                             self.persister.at(Point::LaneRoll)?;
                         }
                         self.persister.at(Point::LaneAppend)?;
-                        Some((Self::write(&mut blocks, &block)?, before, done))
+                        Some((Self::write(&mut blocks, checked.block())?, before, done))
                     }
                     Pushed::Dropped => return Ok(()),
                     Pushed::Later => None,

@@ -3034,8 +3034,8 @@ mod tests {
                 signed,
             })
         }
-        let v3 = |v: &LaneVote| v.lane_vote.clone().unwrap();
-        let refused = || lane_vote_signer(&v3(&bad), &n.committee());
+        let signed = |v: &LaneVote| v.lane_vote.clone().unwrap();
+        let refused = || lane_vote_signer(&signed(&bad), &n.committee());
         let mut st = n.lock();
         let counted = |st: &State| {
             st.tally

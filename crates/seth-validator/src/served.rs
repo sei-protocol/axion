@@ -282,10 +282,9 @@ impl Served {
                 continue;
             }
             if let Ok(qc) = AppQc::decode(&record[..]) {
-                served.push_app_qc(road, qc);
+                served.hold_app_qc(road, qc);
             }
         }
-        served.unwritten.clear();
         Ok((served, writer))
     }
 
@@ -356,6 +355,11 @@ impl Served {
                 self.unwritten.clear();
             }
         }
+        self.hold_app_qc(road, qc);
+    }
+
+    /// Holds the AppQC of `road`, already in the log or about to be.
+    fn hold_app_qc(&mut self, road: u64, qc: AppQc) {
         self.app_bytes += qc.encoded_len();
         if let Some(old) = self.app_qcs.insert(road, qc) {
             self.app_bytes -= old.encoded_len();
@@ -863,6 +867,48 @@ mod tests {
         }
         assert_eq!(s.app_qcs.len(), KEEP_APP_QCS + 1);
         assert_eq!(s.app_qc(1), Some(&app_qc(1)));
+    }
+
+    /// Collects what is logged while `f` runs.
+    fn logged(f: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let out = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || out.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let logged = buf.0.lock().unwrap().clone();
+        String::from_utf8(logged).unwrap()
+    }
+
+    #[test]
+    fn reopens_more_app_qcs_than_it_writes_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let last = KEEP_APP_QCS as u64 + 1;
+        {
+            let mut s = Served::open(dir.path(), limits(usize::MAX, 1)).unwrap();
+            s.push_road(1, qc(1), Vec::new()).unwrap();
+            for road in 1..=last {
+                s.push_app_qc(road, app_qc(road));
+            }
+            written(&s);
+        }
+        let mut s = None;
+        let logged = logged(|| s = Some(Served::open(dir.path(), limits(usize::MAX, 1)).unwrap()));
+        assert_eq!(logged, "");
+        assert_eq!(s.unwrap().app_qc(1), Some(&app_qc(1)));
     }
 
     #[test]

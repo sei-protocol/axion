@@ -31,7 +31,7 @@ use seth_giga::block::{
 use seth_giga::governance;
 use seth_gov::upgrade;
 use seth_p2p::autobahn::AppQc;
-use seth_p2p::follow::{Epochs, Follower, Genesis, RoadBlock};
+use seth_p2p::follow::{skipped_road, Epochs, Follower, Genesis, RoadBlock};
 
 use crate::epochs::{Ahead, Registry};
 use seth_p2p::giga::{client_config, stream_app_qcs};
@@ -152,11 +152,46 @@ struct Computed {
     receipts: Hash,
 }
 
+/// How following each validator last ended, to tell when none of them
+/// serves the follower's next road any more.
+struct Skips(Vec<Ended>);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Ended {
+    Otherwise,
+    Unreachable,
+    Skipped(u64),
+}
+
+impl Skips {
+    fn new(validators: usize) -> Self {
+        Skips(vec![Ended::Otherwise; validators])
+    }
+
+    /// Notes how following validator `peer` ended, and returns the road it
+    /// skipped once every validator either skipped that road on its latest
+    /// stream or could not be reached since.
+    fn note(&mut self, peer: usize, halt: &Halt) -> Option<u64> {
+        self.0[peer] = match halt {
+            Halt::Unreachable(_) => Ended::Unreachable,
+            Halt::Peer(e) => skipped_road(e).map_or(Ended::Otherwise, Ended::Skipped),
+            _ => Ended::Otherwise,
+        };
+        let Ended::Skipped(road) = self.0[peer] else {
+            return None;
+        };
+        let unserved = |e: &Ended| matches!(e, Ended::Unreachable) || *e == Ended::Skipped(road);
+        self.0.iter().all(unserved).then_some(road)
+    }
+}
+
 /// Why following stopped for good, as opposed to a peer failing.
 #[derive(Debug)]
 enum Halt {
     Fatal(String),
     Peer(Error),
+    /// The peer could not be connected to.
+    Unreachable(Error),
     /// Road `block` needs an upgrade this binary has no handler for.
     Upgrade {
         plan: upgrade::Plan,
@@ -1640,15 +1675,22 @@ async fn run() -> std::result::Result<(), String> {
     }
     let mut terminate = signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM: {e}"))?;
     let following = async {
-        for peer in peers.iter().cycle() {
-            match follow(&rpc, peer, &peers, &seed).await {
+        let mut skips = Skips::new(peers.len());
+        for (i, peer) in peers.iter().enumerate().cycle() {
+            let halt = follow(&rpc, peer, &peers, &seed).await;
+            if let Some(road) = skips.note(i, &halt) {
+                if METRICS.unserved_road.swap(road, Relaxed) != road {
+                    error!(road, "no validator serves the next road any more");
+                }
+            }
+            match halt {
                 Halt::Fatal(why) => return Err(why),
                 Halt::Upgrade { plan, block } => {
                     return Err(halt_for_upgrade(data.as_deref(), &plan, block))
                 }
-                Halt::Peer(e) => {
+                Halt::Peer(e) | Halt::Unreachable(e) => {
                     METRICS.peer_switches.fetch_add(1, Relaxed);
-                    warn!(peer = %peer.address, error = %e, "trying the next validator")
+                    warn!(peer = %peer.address, error = %e, "trying the next validator");
                 }
             }
             tokio::time::sleep(RECONNECT).await;
@@ -1856,7 +1898,7 @@ async fn await_app_qc(
 async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) -> Halt {
     let (mux, run) = match connect(peer, seed).await {
         Ok(c) => c,
-        Err(e) => return e.into(),
+        Err(e) => return Halt::Unreachable(e),
     };
     let mut dials = JoinSet::new();
     for other in peers.iter().filter(|p| p.address != peer.address) {
@@ -1950,6 +1992,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                     // while it moves to the next peer.
                     if matches!(road, Some(Ok(_))) {
                         METRICS.idle_since.store(0, Relaxed);
+                        METRICS.unserved_road.store(0, Relaxed);
                     }
                     let road = road.ok_or_else(|| invalid("road stream ended"))??;
                     let road = keep_proving(rpc, road);
@@ -2051,6 +2094,24 @@ mod tests {
 
     fn parse(args: &[&str]) -> std::result::Result<Flags, String> {
         flags(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn marks_a_road_unserved_once_every_validator_skips_it() {
+        let mut skips = Skips::new(3);
+        let skip = |road| Halt::Peer(seth_p2p::follow::skipped(road, road + 2_000));
+        let dropped = || Halt::Peer(invalid("no road for a minute"));
+        let down = || Halt::Unreachable(invalid("connection refused"));
+        assert_eq!(skips.note(0, &skip(7)), None);
+        assert_eq!(skips.note(0, &skip(7)), None, "the same validator again");
+        assert_eq!(skips.note(1, &skip(7)), None);
+        assert_eq!(skips.note(2, &dropped()), None);
+        assert_eq!(skips.note(2, &skip(7)), Some(7));
+        assert_eq!(skips.note(0, &skip(8)), None, "a new road starts over");
+        assert_eq!(skips.note(1, &down()), None);
+        assert_eq!(skips.note(2, &skip(8)), Some(8), "one validator is down");
+        assert_eq!(skips.note(0, &skip(8)), Some(8));
+        assert_eq!(skips.note(1, &dropped()), None);
     }
 
     #[test]

@@ -40,6 +40,8 @@ pub struct Metrics {
     /// When, in Unix seconds, the follower began waiting for a road its
     /// peer has not sent, or 0 while it has one.
     pub idle_since: AtomicU64,
+    /// The next road, once every validator has skipped over it, or 0.
+    pub unserved_road: AtomicU64,
     pub roads: AtomicU64,
     pub execute_nanos: AtomicU64,
     pub saves: AtomicU64,
@@ -121,6 +123,7 @@ impl Metrics {
             checked_road: AtomicU64::new(0),
             head_time: AtomicU64::new(0),
             idle_since: AtomicU64::new(0),
+            unserved_road: AtomicU64::new(0),
             roads: AtomicU64::new(0),
             execute_nanos: AtomicU64::new(0),
             saves: AtomicU64::new(0),
@@ -173,8 +176,8 @@ impl Metrics {
 
     /// Whether the follower is in sync at `now`, in Unix seconds: it
     /// executed a road within [`READY_LAG`], or has waited [`IDLE_AT_TIP`]
-    /// for one its peer has not sent, and AppQCs check its roads within
-    /// `keep` of the next one.
+    /// for one its peer has not sent, some validator still serves its next
+    /// road, and AppQCs check its roads within `keep` of the next one.
     fn ready(&self, now: u64, keep: u64) -> bool {
         let (head, idle) = (self.head_time.load(Relaxed), self.idle_since.load(Relaxed));
         let (next, checked) = (
@@ -183,7 +186,8 @@ impl Metrics {
         );
         let fresh = now.saturating_sub(head) <= READY_LAG.as_secs();
         let at_tip = idle != 0 && now.saturating_sub(idle) >= IDLE_AT_TIP.as_secs();
-        head != 0 && (fresh || at_tip) && next.saturating_sub(checked + 1) < keep
+        let served = self.unserved_road.load(Relaxed) == 0;
+        head != 0 && (fresh || at_tip) && served && next.saturating_sub(checked + 1) < keep
     }
 
     /// Counts an admitted sender a road's decode took.
@@ -204,7 +208,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 34] = [
+        let rows: [(&str, &str, &str, f64); 35] = [
             (
                 "next_road",
                 "gauge",
@@ -216,6 +220,12 @@ impl Metrics {
                 "gauge",
                 "The last road whose app hash an AppQC confirmed.",
                 self.checked_road.load(Relaxed) as f64,
+            ),
+            (
+                "unserved_road",
+                "gauge",
+                "The next road, once every validator has skipped over it; 0 otherwise.",
+                self.unserved_road.load(Relaxed) as f64,
             ),
             (
                 "roads_total",
@@ -1242,6 +1252,16 @@ mod tests {
         assert!(!at(939, 0, 101, 99), "the last road is too old");
         assert!(!at(500, 991, 101, 99), "the last road is too old");
         assert!(!at(1_000, 0, 101, 90), "AppQCs lag too far");
+        let unserved = Metrics {
+            head_time: AtomicU64::new(500),
+            idle_since: AtomicU64::new(990),
+            unserved_road: AtomicU64::new(101),
+            ..Metrics::new()
+        };
+        assert!(
+            !unserved.ready(1_000, 10),
+            "waiting for a road no validator serves"
+        );
     }
 
     #[test]

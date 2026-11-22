@@ -65,8 +65,9 @@ jobs:
           grep -q '^test result: ok. 1 passed' crash.log
           cargo test -p seth-follow --bin seth-follow -- --ignored --exact --test-threads=1 \
             store::tests::resumes_a_merge_after_a_crash \
-            tests::keeps_recorded_roads_through_a_crash | tee crash.log
-          grep -q '^test result: ok. 2 passed' crash.log
+            tests::keeps_recorded_roads_through_a_crash \
+            tests::reopens_without_a_repair_after_a_kill_mid_save | tee crash.log
+          grep -q '^test result: ok. 3 passed' crash.log
 
       - name: Run conformance
         run: scripts/conformance.sh

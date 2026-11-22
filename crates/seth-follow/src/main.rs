@@ -3561,6 +3561,112 @@ mod tests {
         }
     }
 
+    // Run alone in CI, as the test above.
+    #[test]
+    #[ignore = "forks; CI runs it alone"]
+    fn reopens_without_a_repair_after_a_kill_mid_save() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        const DIR: &str = "SETH_FOLLOW_KILL_DIR";
+        const SLOTS: u32 = 50_000;
+        const ADDRESS: [u8; 20] = [7; 20];
+        let slot = |i: u32| {
+            let mut slot = [0; 32];
+            slot[28..].copy_from_slice(&i.to_be_bytes());
+            slot
+        };
+        let word = |n: u64| {
+            let mut word = [0; 32];
+            word[24..].copy_from_slice(&n.to_be_bytes());
+            word
+        };
+        if let Some(dir) = env::var_os(DIR) {
+            let store = RedbStore::open(Path::new(&dir), Retention::ALL).unwrap();
+            let mut chain = chain();
+            if let Some((next, checked, tip, computed, state)) = store.load().unwrap() {
+                (chain.next, chain.checked, chain.tip) = (next, checked, tip);
+                (chain.computed, chain.state) = (computed, state);
+            }
+            chain.store = Some(Arc::new(store));
+            // Saves until killed, each rewriting every slot with its road.
+            loop {
+                let writes: Vec<_> = (0..SLOTS)
+                    .map(|i| Write {
+                        key: storage_key(&ADDRESS, &slot(i)).to_vec(),
+                        value: Some(word(chain.next).to_vec()),
+                    })
+                    .collect();
+                chain.state.apply(chain.next, &writes).unwrap();
+                chain.next += 1;
+                println!(
+                    "saving {} {}",
+                    chain.next,
+                    hex::encode(chain.state.checksum())
+                );
+                chain.save().unwrap();
+                println!("saved {}", chain.next);
+            }
+        }
+        let dir = env::temp_dir().join(format!("seth-follow-kill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut checksums = HashMap::new();
+        let mut saved = 0;
+        for round in 0..4 {
+            let mut child = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "--nocapture",
+                    "tests::reopens_without_a_repair_after_a_kill_mid_save",
+                ])
+                .env(DIR, &dir)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            let mut read = |line: &str| {
+                let words: Vec<_> = line.split(' ').collect();
+                match words[..] {
+                    ["saving", next, checksum] => {
+                        checksums.insert(next.parse::<u64>().unwrap(), checksum.to_owned());
+                    }
+                    ["saved", next] => saved = next.parse().unwrap(),
+                    _ => {}
+                }
+            };
+            // Kills it a few saves in, at a point that varies by round
+            // within the next save.
+            let mut started = 0;
+            while started < 3 {
+                let line = lines.next().unwrap().unwrap();
+                started += usize::from(line.starts_with("saving"));
+                read(&line);
+            }
+            thread::sleep(Duration::from_millis(40 * round));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            lines.map_while(Result::ok).for_each(|line| read(&line));
+
+            let repairs = METRICS.repairs.load(Relaxed);
+            let started = Instant::now();
+            let store = RedbStore::open(&dir, Retention::ALL).unwrap();
+            let took = started.elapsed();
+            assert_eq!(METRICS.repairs.load(Relaxed), repairs, "round {round}");
+            assert!(took < Duration::from_secs(2), "round {round} took {took:?}");
+            let (next, _, _, _, state) = store.load().unwrap().unwrap();
+            assert!(next >= saved, "round {round} lost saved road {saved}");
+            let checksum = hex::encode(state.checksum());
+            assert_eq!(Some(&checksum), checksums.get(&next), "round {round}");
+            for i in [0, SLOTS / 2, SLOTS - 1] {
+                assert_eq!(state.storage(&ADDRESS, &slot(i)).unwrap(), word(next - 1));
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn keeps_the_committee_its_state_followed() {
         let dir = env::temp_dir().join(format!("seth-follow-committee-{}", std::process::id()));

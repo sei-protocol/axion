@@ -29,7 +29,9 @@ use seth_state_layout::flat::Database;
 
 use crate::history::{self, Road};
 use crate::metrics::METRICS;
-use crate::storage::{crash, valid_row_length, History, Result, Retention, Saved, Split, State};
+use crate::storage::{
+    crash, valid_row_length, History, Result, Retention, Saved, Split, State, OTHER_NETWORK,
+};
 use crate::Computed;
 
 /// Physical key to the database byte followed by the stored value.
@@ -333,11 +335,7 @@ impl State for RedbState {
             let mut meta = txn.open_table(META)?;
             if let Some(saved) = meta.get("committee")? {
                 if saved.value() != committee {
-                    return Err(
-                        "the network's committee, first road, chain ID, gas limit, --seid-main or \
-                         --epoch-registry-from differs from the one this state followed"
-                            .into(),
-                    );
+                    return Err(OTHER_NETWORK.into());
                 }
                 return Ok(());
             }

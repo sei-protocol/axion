@@ -56,8 +56,6 @@ pub struct Options {
     pub min_road_block_interval: Duration,
     pub tick: Duration,
     pub mempool: usize,
-    /// Cast and accept lane votes in the epoch-indexed format.
-    pub lane_vote_epoch: bool,
     pub served_mib: usize,
     pub served_roads: u64,
     pub served_disk_gib: u64,
@@ -99,7 +97,6 @@ pub async fn start(
         limits: limits(opts.gas),
         mempool: opts.mempool,
         tick: opts.tick,
-        lane_vote_epoch: opts.lane_vote_epoch,
         served_bytes: opts.served_mib.saturating_mul(1 << 20),
         served_disk_roads: opts.served_roads,
         served_disk_bytes: opts.served_disk_gib.saturating_mul(1 << 30),
@@ -397,7 +394,6 @@ mod tests {
             served_disk_roads: 1,
             served_disk_bytes: 1,
             min_road_block_interval: Duration::ZERO,
-            lane_vote_epoch: false,
         })
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

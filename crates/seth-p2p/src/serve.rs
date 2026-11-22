@@ -423,8 +423,7 @@ mod tests {
         member
             .lane_votes
             .send(LaneVote {
-                lane_vote: Some(crate::autobahn::SignedBlockHeader::default()),
-                ..Default::default()
+                lane_vote: Some(crate::autobahn::SignedLaneVote::default()),
             })
             .unwrap();
         member.app_votes.send(SignedAppVote::default()).unwrap();

@@ -1,11 +1,10 @@
-//! seid main's numbering, checked against the messages that sei-chain encodes,
-//! hashes and signs (specs 02 §2.1, §2.2 and §2.7).
+//! Autobahn messages, checked against the ones that sei-chain encodes, hashes
+//! and signs (specs 02 §2.1, §2.2 and §2.7).
 
 use prost::Message;
 use serde_json::{json, Value};
 use seth_p2p::autobahn::{self as ab, msg_hash, MsgKind};
 use seth_p2p::giga;
-use seth_p2p::wire::{self, Wire};
 
 /// Decodes `bytes` as `M` and returns its encoding again.
 fn reencode<M: Message + Default>(bytes: &[u8]) -> Vec<u8> {
@@ -48,7 +47,7 @@ fn digest(field: &str, inner: &[u8]) -> Hash32 {
     }
     match field {
         "lane_proposal_v2" => of::<ab::Block>(MsgKind::LaneProposal, inner),
-        "lane_vote_v3" => of::<ab::LaneVote>(MsgKind::LaneVoteV2, inner),
+        "lane_vote_v3" => of::<ab::LaneVote>(MsgKind::LaneVote, inner),
         "proposal" => of::<ab::Proposal>(MsgKind::Proposal, inner),
         "prepare_vote_v2" => of::<ab::PrepareVote>(MsgKind::PrepareVote, inner),
         "commit_vote_v2" => of::<ab::CommitVote>(MsgKind::CommitVote, inner),
@@ -65,11 +64,9 @@ fn bytes(v: &Value) -> Vec<u8> {
 }
 
 #[test]
-fn encodes_hashes_and_signs_like_seid_main() {
-    wire::set(Wire::SeidMain).unwrap();
-    let file: Value =
-        serde_json::from_str(include_str!("../testdata/seid_main_messages.json")).unwrap();
-    let (mut unchecked, mut unrenumbered) = (Vec::new(), Vec::new());
+fn encodes_hashes_and_signs_like_sei_chain() {
+    let file: Value = serde_json::from_str(include_str!("../testdata/messages.json")).unwrap();
+    let (mut unchecked, mut uncompared) = (Vec::new(), Vec::new());
     for case in file["cases"].as_array().unwrap() {
         let (name, input) = (&case["name"], &case["input"]);
         let message = input["message"].as_str().unwrap();
@@ -102,7 +99,7 @@ fn encodes_hashes_and_signs_like_seid_main() {
         };
         match decoded {
             Some(decoded) => within(&decoded, Some(&input["value"]), &name.to_string()),
-            None => unrenumbered.push(message),
+            None => uncompared.push(message),
         }
     }
     assert_eq!(
@@ -110,10 +107,10 @@ fn encodes_hashes_and_signs_like_seid_main() {
         ["autobahn.Epoch"],
         "messages Seth does not decode"
     );
-    unrenumbered.sort_unstable();
-    unrenumbered.dedup();
+    uncompared.sort_unstable();
+    uncompared.dedup();
     assert_eq!(
-        unrenumbered,
+        uncompared,
         [
             "autobahn.ConsensusMsg",
             "autobahn.Payload",
@@ -145,8 +142,8 @@ fn within(decoded: &Value, want: Option<&Value>, path: &str) {
     }
 }
 
-/// The renumbered fields of `bytes` decoded as `message`, named as seid main
-/// names them, or `None` when no field of `message` moved.
+/// The fields of `bytes` decoded as `message`, named as sei-chain names them,
+/// or `None` for a message whose fields are not compared.
 fn fields(message: &str, bytes: &[u8]) -> Option<Value> {
     fn de<M: Message + Default>(bytes: &[u8]) -> M {
         M::decode(bytes).unwrap()
@@ -160,7 +157,7 @@ fn fields(message: &str, bytes: &[u8]) -> Option<Value> {
         "autobahn.AppProposal" => app(&de(bytes)),
         "autobahn.LaneQC" => {
             let q: ab::LaneQc = de(bytes);
-            json!({"vote_v3": each(&q.vote_v2, lane_vote)})
+            json!({"vote_v3": each(&q.vote, lane_vote)})
         }
         "autobahn.FullCommitQC" => full_commit_qc(&de(bytes)),
         "autobahn.AppQC" => app_qc(&de(bytes)),
@@ -175,7 +172,7 @@ fn fields(message: &str, bytes: &[u8]) -> Option<Value> {
         "autobahn.LaneBlockPos" => pos(&de(bytes)),
         "p2p.giga.LaneVote" => {
             let v: giga::LaneVote = de(bytes);
-            json!({"lane_vote_v4": each(&v.lane_vote_v3, |s| json!({"msg": each(&s.msg, lane_vote)}))})
+            json!({"lane_vote_v4": each(&v.lane_vote, |s| json!({"msg": each(&s.msg, lane_vote)}))})
         }
         "p2p.giga.LaneProposal" => {
             let p: giga::LaneProposal = de(bytes);

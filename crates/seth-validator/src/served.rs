@@ -46,8 +46,10 @@ pub struct Served {
     /// The index of the road after the last one handed to the log.
     next: Option<u64>,
     max_bytes: usize,
-    /// The encoded size of the roads and AppQCs held.
+    /// The encoded size of the roads held.
     bytes: usize,
+    /// The encoded size of the AppQCs held.
+    app_bytes: usize,
     /// By road index, ascending and without a gap.
     roads: VecDeque<(u64, FullCommitQc, Vec<Option<Block>>, usize)>,
     app_qcs: BTreeMap<u64, AppQc>,
@@ -80,6 +82,7 @@ impl Served {
             next: log.next(),
             max_bytes,
             bytes: 0,
+            app_bytes: 0,
             roads: VecDeque::new(),
             app_qcs: BTreeMap::new(),
             app_floor: 0,
@@ -140,7 +143,7 @@ impl Served {
                 .sum::<usize>();
         self.bytes += size;
         self.roads.push_back((index, qc, blocks, size));
-        while self.bytes > self.max_bytes && self.roads.len() > 1 {
+        while self.bytes + self.app_bytes > self.max_bytes && self.roads.len() > 1 {
             if let Some((.., size)) = self.roads.pop_front() {
                 self.bytes -= size;
             }
@@ -155,29 +158,30 @@ impl Served {
 
     /// Adds the AppQC of `road`, held for as long as the road is.
     pub fn push_app_qc(&mut self, road: u64, qc: AppQc) {
-        self.bytes += qc.encoded_len();
+        self.app_bytes += qc.encoded_len();
         if let Some(old) = self.app_qcs.insert(road, qc) {
-            self.bytes -= old.encoded_len();
+            self.app_bytes -= old.encoded_len();
         }
         self.drop_app_qcs();
     }
 
-    /// Drops the oldest AppQCs of roads no longer held past
-    /// [`KEEP_APP_QCS`], and any past that many more than the roads held.
+    /// Drops the oldest AppQCs of roads before those held past
+    /// [`KEEP_APP_QCS`], then the newest past that many more than the roads
+    /// held.
     fn drop_app_qcs(&mut self) {
         let first = self.roads.front().map_or(u64::MAX, |(r, ..)| *r);
-        let most = KEEP_APP_QCS + self.roads.len();
-        loop {
-            let n = self.app_qcs.len();
-            let Some(e) = self.app_qcs.first_entry() else {
+        while self.app_qcs.len() > KEEP_APP_QCS {
+            let Some(e) = self.app_qcs.first_entry().filter(|e| *e.key() < first) else {
                 break;
             };
-            if n <= KEEP_APP_QCS || (*e.key() >= first && n <= most) {
-                break;
-            }
             let (road, qc) = e.remove_entry();
-            self.bytes -= qc.encoded_len();
+            self.app_bytes -= qc.encoded_len();
             self.skip_app_qcs(road + 1);
+        }
+        while self.app_qcs.len() > KEEP_APP_QCS + self.roads.len() {
+            if let Some((_, qc)) = self.app_qcs.pop_last() {
+                self.app_bytes -= qc.encoded_len();
+            }
         }
     }
 
@@ -344,6 +348,8 @@ mod tests {
             }
             assert_eq!(s.app_qc(1), Some(&app_qc(oldest)));
             assert_eq!(s.app_qc(last), Some(&app_qc(last)));
+            s.push_road(last + 2, qc(last + 2), Vec::new()).unwrap();
+            assert_eq!(s.app_qc(1), Some(&app_qc(3)));
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -353,6 +359,7 @@ mod tests {
             s.push_app_qc(road, app_qc(road));
         }
         assert_eq!(s.app_qcs.len(), KEEP_APP_QCS + 1);
+        assert_eq!(s.app_qc(1), Some(&app_qc(1)));
     }
 
     #[test]

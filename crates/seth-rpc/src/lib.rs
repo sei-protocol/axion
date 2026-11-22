@@ -708,12 +708,16 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
     }
     module.register_async_method("eth_getBlockReceipts", |params, rpc, _| async move {
         let args = args(&params);
-        let block = read(rpc, move |chain| receipts_block(chain, &args)).await?;
-        RpcResult::Ok(block.map_or(Value::Null, |block| {
+        let Some(block) = read(rpc, move |chain| receipts_block(chain, &args)).await? else {
+            return RpcResult::Ok(Value::Null);
+        };
+        tokio::task::spawn_blocking(move || {
             (0..block.receipts.len())
                 .map(|index| receipt_json(&block, index))
                 .collect()
-        }))
+        })
+        .await
+        .map_err(|e| failed(e.to_string()))
     })?;
     module.register_async_method("eth_call", |params, rpc, _| simulate(rpc, params, eth_call))?;
     module.register_async_method("eth_estimateGas", |params, rpc, _| {

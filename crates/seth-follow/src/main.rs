@@ -40,6 +40,7 @@ use seth_p2p::handshake::handshake;
 use seth_p2p::mux::Mux;
 use seth_p2p::tcp;
 use seth_p2p::verify::{verify_app_qc, Committee, Member};
+use seth_p2p::wire::{self, Wire};
 use seth_rpc::{Admission as _, BlockRef, Head, Rpc};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
@@ -84,13 +85,16 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer h
                      [--store redb|changelog] [--role validator|rpc|archive] [--history ROADS|all|none] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] \
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
-                     [--giga-test-upgrades] [--epoch-registry-from ROAD] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
+                     [--giga-test-upgrades] [--seid-main] [--epoch-registry-from ROAD] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
                      --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS] \
                      [--tick-ms MS] [--mempool-txs N] [--served-mib N] [--served-roads N] [--served-disk-gib N] \
                      [--lane-vote-epoch]]\n\n\
                      --upgrades FILE replaces the built-in upgrade names with those in FILE, one per line or \
                      comma-separated. Seth applies each as an upgrade that changes nothing it executes, so list only \
-                     such upgrades. --epoch-registry-from ROAD writes the epoch registry row into the state from \
+                     such upgrades. --seid-main speaks the Autobahn field numbering of seid main, where lane votes \
+                     carry their epoch index, and implies --lane-vote-epoch and --epoch-registry-from the first \
+                     road; without it, Seth speaks the numbering of the running Giga networks. \
+                     --epoch-registry-from ROAD writes the epoch registry row into the state from \
                      ROAD, a road of epoch 0, on and takes the roads per epoch from the genesis \
                      autobahn.epoch_length, as a seid that writes the row does; without it, epochs have 108,000 \
                      roads and live only in the data directory. --lane-vote-epoch casts and accepts lane votes that carry their epoch \
@@ -1279,6 +1283,7 @@ struct Flags {
     mempool: usize,
     lane_vote_epoch: bool,
     epoch_registry_from: Option<u64>,
+    seid_main: bool,
     served_mib: usize,
     served_roads: u64,
     served_disk_gib: u64,
@@ -1318,6 +1323,7 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
     let mut cpu_profile = false;
     let mut lane_vote_epoch = false;
     let mut epoch_registry_from = None;
+    let mut seid_main = false;
     let mut served_mib = validator::SERVED_MIB;
     let mut served_roads = validator::SERVED_ROADS;
     let mut served_disk_gib = validator::SERVED_DISK_GIB;
@@ -1386,6 +1392,7 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
             "--tick-ms" => tick = Duration::from_millis(positive(&value()?).map_err(bad)?),
             "--mempool-txs" => mempool = positive(&value()?).map_err(bad)?,
             "--lane-vote-epoch" => lane_vote_epoch = true,
+            "--seid-main" => seid_main = true,
             "--epoch-registry-from" => {
                 epoch_registry_from =
                     Some(value()?.parse().map_err(|_| bad("takes a road number"))?)
@@ -1476,8 +1483,9 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
         view_timeout,
         tick,
         mempool,
-        lane_vote_epoch,
-        epoch_registry_from,
+        lane_vote_epoch: lane_vote_epoch || seid_main,
+        epoch_registry_from: epoch_registry_from.or(seid_main.then_some(first_road)),
+        seid_main,
         served_mib,
         served_roads,
         served_disk_gib,
@@ -1517,11 +1525,16 @@ async fn run() -> std::result::Result<(), String> {
         mempool,
         lane_vote_epoch,
         epoch_registry_from,
+        seid_main,
         served_mib,
         served_roads,
         served_disk_gib,
         node_key,
     } = flags(env::args().skip(1))?;
+    if seid_main {
+        wire::set(Wire::SeidMain)
+            .map_err(|w| format!("the Autobahn numbering is already {w:?}"))?;
+    }
     let _ = METRICS.duty.set(metrics::Duty {
         role: role.map_or("none", Role::name),
         history: if data.is_some() { retention.roads } else { 0 },
@@ -1873,10 +1886,13 @@ fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec
     if let Some(alloc) = &network.alloc {
         out.extend_from_slice(&alloc.digest());
     }
-    // The default length leaves the fingerprints of earlier data directories.
-    let length = network.epochs.as_ref().map(|p| p.length);
-    if let Some(length) = length.filter(|&l| l != DEFAULT_EPOCH_LENGTH) {
-        out.extend_from_slice(&length.to_be_bytes());
+    if wire::get() == Wire::SeidMain {
+        out.extend_from_slice(b"seid-main");
+    }
+    if let Some(epochs) = &network.epochs {
+        out.extend_from_slice(b"epoch-registry");
+        out.extend_from_slice(&epochs.from.to_be_bytes());
+        out.extend_from_slice(&epochs.length.to_be_bytes());
     }
     out
 }
@@ -2403,6 +2419,20 @@ mod tests {
             panic!("--history none")
         };
         assert_eq!((none.retention.roads, none.retention.prune), (0, true));
+        assert!(!plain.seid_main && !plain.lane_vote_epoch && plain.epoch_registry_from.is_none());
+        let seid_main = |args: &[&str]| {
+            let f = parse(&[&base[..], args].concat()).unwrap();
+            (f.seid_main, f.lane_vote_epoch, f.epoch_registry_from)
+        };
+        assert_eq!(seid_main(&["--seid-main"]), (true, true, Some(1)));
+        let later = [
+            "--first-road",
+            "5",
+            "--seid-main",
+            "--epoch-registry-from",
+            "7",
+        ];
+        assert_eq!(seid_main(&later), (true, true, Some(7)));
         for (role, roads) in [("rpc", HISTORY), ("archive", u64::MAX)] {
             let args = [&base[..], &["--data", "d", "--role", role]].concat();
             let keep = parse(&args).map(|f| (f.retention.roads, f.retention.prune, f.serving));
@@ -3678,6 +3708,15 @@ mod tests {
         }));
         let followed = fingerprint(&committee([1; 32]), 1, &funded);
         assert!(store.check_committee(&followed, false).is_err());
+        let registry = |from| {
+            let mut n = network(713_715, 30_000_000);
+            let (_, epochs) =
+                epoch_params(Some(from), 1, DEFAULT_EPOCH_LENGTH, &committee([1; 32])).unwrap();
+            n.epochs = epochs.map(Arc::new);
+            fingerprint(&committee([1; 32]), 1, &n)
+        };
+        assert!(store.check_committee(&registry(1), false).is_err());
+        assert_ne!(registry(1), registry(2));
         fs::remove_dir_all(&dir).unwrap();
     }
 

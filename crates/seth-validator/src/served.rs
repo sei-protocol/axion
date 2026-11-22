@@ -542,11 +542,10 @@ impl Writer {
             let Some(&(index, _)) = self.files.front().filter(|(i, _)| *i < first) else {
                 break;
             };
-            self.files.pop_front();
             match fs::remove_file(road_path(&self.disk.dir, index)) {
                 Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-                _ => {}
-            }
+                _ => self.files.pop_front(),
+            };
         }
         Ok(())
     }

@@ -46,7 +46,6 @@ struct HandshakeMsg {
 pub struct Peer {
     pub node_key: [u8; 32],
     pub self_addr: Option<String>,
-    pub giga: bool,
     pub validator: Option<ValidatorClaim>,
     pub pex_addrs: Vec<String>,
 }
@@ -141,6 +140,9 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
 
 fn verify(challenge: &Challenge, raw: &[u8]) -> Result<Peer> {
     let msg = HandshakeMsg::decode(raw).map_err(invalid)?;
+    if !msg.sei_giga_connection {
+        return Err(invalid("not a sei giga connection"));
+    }
     let node_key: [u8; 32] = msg
         .node_auth_key
         .and_then(|k| k.ed25519.try_into().ok())
@@ -175,9 +177,6 @@ fn verify(challenge: &Challenge, raw: &[u8]) -> Result<Peer> {
                 .self_addr
                 .as_deref()
                 .ok_or_else(|| invalid("validator claim requires self_addr"))?;
-            if !msg.sei_giga_connection {
-                return Err(invalid("validator claim on a non-giga connection"));
-            }
             let key: [u8; 32] = key
                 .try_into()
                 .map_err(|_| invalid("validator_auth_key is not 32 bytes"))?;
@@ -199,7 +198,6 @@ fn verify(challenge: &Challenge, raw: &[u8]) -> Result<Peer> {
     Ok(Peer {
         node_key,
         self_addr: msg.self_addr,
-        giga: msg.sei_giga_connection,
         validator,
         pex_addrs: msg.pex_addrs,
     })
@@ -261,7 +259,16 @@ mod tests {
         assert_eq!(a.node_key, ed25519::public(&[2; 32]));
         assert_eq!(a.self_addr.as_deref(), Some(addr.as_str()));
         assert_eq!(b.node_key, ed25519::public(&[1; 32]));
-        assert!(a.giga && a.validator.is_none());
+        assert!(a.validator.is_none());
+    }
+
+    #[test]
+    fn refuses_a_connection_not_marked_giga() {
+        let challenge = [5; 32];
+        let mut msg = node_msg(&challenge, &[1; 32], None);
+        msg.sei_giga_connection = false;
+        let e = verify(&challenge, &msg.encode_to_vec()).unwrap_err();
+        assert_eq!(e.to_string(), "not a sei giga connection");
     }
 
     #[tokio::test]

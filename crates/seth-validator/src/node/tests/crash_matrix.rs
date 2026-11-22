@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
 
@@ -100,19 +101,16 @@ pub(super) fn log_sent(n: &Node, base: &Path) {
 /// `acked` each CommitQC it has synced until then. Never returns.
 pub(super) async fn kill_at(n: &Node, base: &Path, at: Point, hit: u32) {
     let stopped = base.join("stopped");
-    let mut left = hit;
-    n.persister.set_hook(Box::new(move |p| {
-        if p == at {
-            left -= 1;
-            if left == 0 {
-                std::fs::write(&stopped, []).unwrap();
-                loop {
-                    std::thread::park();
-                }
-            }
+    let left = AtomicU32::new(hit);
+    let gate = n.persister.gate();
+    n.persister.set_hook(move |p| {
+        if p == at && left.fetch_sub(1, Ordering::SeqCst) == 1 {
+            gate.close();
+            std::fs::write(&stopped, []).unwrap();
+            park_forever();
         }
         Ok(())
-    }));
+    });
     let mut acked = std::fs::File::create(base.join("acked")).unwrap();
     let mut synced = n.persister.synced();
     let mut road = 0;

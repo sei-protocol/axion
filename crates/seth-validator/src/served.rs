@@ -21,8 +21,11 @@ use seth_wal::log::{check, create_dir, Log};
 use crate::stats::Actor;
 
 const APP_SEGMENT_SIZE: u64 = 4 << 20;
-/// The most AppQCs held of roads no longer held.
-const KEEP_APP_QCS: usize = 8192;
+/// The most AppQCs held of roads no longer held. At least [`MAX_HELD`], so a
+/// member back from an outage they no longer cover skips its gap at once.
+///
+/// [`MAX_HELD`]: crate::app::MAX_HELD
+pub(crate) const KEEP_APP_QCS: usize = 2 * crate::app::MAX_HELD;
 /// The most roads without an AppQC written as empty records before the AppQC
 /// log is started again instead.
 const MAX_SKIPPED: u64 = 1024;

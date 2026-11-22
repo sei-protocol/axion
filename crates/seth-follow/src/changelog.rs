@@ -230,8 +230,8 @@ impl State for ChangelogState {
         match fs::read(&path) {
             Ok(saved) if saved == committee => Ok(()),
             Ok(_) => Err(
-                "the network's committee, first road, chain ID or gas limit \
-                          differs from the one this state followed"
+                "the network's committee, first road, chain ID, gas limit, --seid-main or \
+                          --epoch-registry-from differs from the one this state followed"
                     .into(),
             ),
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),

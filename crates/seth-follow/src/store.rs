@@ -334,8 +334,8 @@ impl State for RedbState {
             if let Some(saved) = meta.get("committee")? {
                 if saved.value() != committee {
                     return Err(
-                        "the network's committee, first road, chain ID or gas limit \
-                         differs from the one this state followed"
+                        "the network's committee, first road, chain ID, gas limit, --seid-main or \
+                         --epoch-registry-from differs from the one this state followed"
                             .into(),
                     );
                 }

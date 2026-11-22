@@ -15,7 +15,7 @@ use seth_p2p::autobahn::{AppQc, Block, FullCommitQc};
 use seth_wal::log::Log;
 
 const SEGMENT_SIZE: u64 = 64 << 20;
-/// The most AppQCs held.
+/// The most AppQCs held of roads no longer held.
 const KEEP_APP_QCS: usize = 8192;
 /// The most roads not served written as empty records before the log is
 /// started again instead.
@@ -46,7 +46,7 @@ pub struct Served {
     /// The index of the road after the last one handed to the log.
     next: Option<u64>,
     max_bytes: usize,
-    /// The encoded size of the roads held.
+    /// The encoded size of the roads and AppQCs held.
     bytes: usize,
     /// By road index, ascending and without a gap.
     roads: VecDeque<(u64, FullCommitQc, Vec<Option<Block>>, usize)>,
@@ -56,8 +56,8 @@ pub struct Served {
 }
 
 impl Served {
-    /// Opens the log in `dir` and holds the latest roads it has that encode
-    /// to at most `max_bytes`. A log that cannot be read is started again.
+    /// Opens the log in `dir` and holds the latest roads it has that, with
+    /// their AppQCs, encode to at most `max_bytes`. A log that cannot be read is started again.
     pub fn open(dir: &Path, max_bytes: usize) -> Result<Self> {
         let (mut served, log) = Self::reopen(dir, max_bytes).or_else(|e| {
             tracing::warn!(dir = %dir.display(), error = %e, "dropping the served roads");
@@ -144,6 +144,7 @@ impl Served {
                 self.bytes -= size;
             }
         }
+        self.drop_app_qcs();
     }
 
     /// The index of the road after the last one handed to the log.
@@ -151,11 +152,26 @@ impl Served {
         self.next
     }
 
+    /// Adds the AppQC of `road`, held for as long as the road is.
     pub fn push_app_qc(&mut self, road: u64, qc: AppQc) {
-        self.app_qcs.insert(road, qc);
-        if self.app_qcs.len() > KEEP_APP_QCS {
-            if let Some((first, _)) = self.app_qcs.pop_first() {
-                self.skip_app_qcs(first + 1);
+        self.bytes += qc.encoded_len();
+        if let Some(old) = self.app_qcs.insert(road, qc) {
+            self.bytes -= old.encoded_len();
+        }
+        self.drop_app_qcs();
+    }
+
+    /// Drops the oldest AppQCs of roads no longer held, past [`KEEP_APP_QCS`].
+    fn drop_app_qcs(&mut self) {
+        let first = self.roads.front().map_or(u64::MAX, |(r, ..)| *r);
+        while self.app_qcs.len() > KEEP_APP_QCS {
+            match self.app_qcs.first_entry() {
+                Some(e) if *e.key() < first => {
+                    let (road, qc) = e.remove_entry();
+                    self.bytes -= qc.encoded_len();
+                    self.skip_app_qcs(road + 1);
+                }
+                _ => break,
             }
         }
     }
@@ -309,6 +325,21 @@ mod tests {
         drop(log);
         let s = Served::open(dir.path(), usize::MAX).unwrap();
         assert!(s.full_commit_qc(0).is_none());
+    }
+
+    #[test]
+    fn keeps_the_app_qc_of_every_road_held() {
+        let last = KEEP_APP_QCS as u64 + 2;
+        for (max_bytes, oldest) in [(usize::MAX, 1), (1, 3)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = Served::open(dir.path(), max_bytes).unwrap();
+            for road in 1..=last {
+                s.push_road(road, qc(road), Vec::new()).unwrap();
+                s.push_app_qc(road, app_qc(road));
+            }
+            assert_eq!(s.app_qc(1), Some(&app_qc(oldest)));
+            assert_eq!(s.app_qc(last), Some(&app_qc(last)));
+        }
     }
 
     #[test]

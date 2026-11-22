@@ -404,6 +404,11 @@ impl Served {
         }
     }
 
+    /// The roads whose AppQCs are held, ascending.
+    pub fn app_qc_roads(&self) -> Vec<u64> {
+        self.app_qcs.keys().copied().collect()
+    }
+
     /// Records that the roads before `road` that have no AppQC here never
     /// will, returning whether that moved past any.
     pub fn skip_app_qcs(&mut self, road: u64) -> bool {

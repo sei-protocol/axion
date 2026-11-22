@@ -2130,14 +2130,18 @@ impl Node {
 
 impl serve::Data for Node {
     async fn full_commit_qc(&self, next: u64) -> Result<FullCommitQc> {
-        match self.served(|s| s.full_commit_qc(next)).await? {
-            Found::Held(qc) => Ok(qc),
-            Found::OnDisk(disk, index) => match read_served(disk, index).await {
-                Some(road) => Ok(road.qc.clone()),
-                // The road is no longer on disk, so the first one held follows.
-                None => self.served(|s| s.held_full_commit_qc(next).cloned()).await,
-            },
+        // A road pruned while it is read moves the window on, so look again.
+        for _ in 0..3 {
+            match self.served(|s| s.full_commit_qc(next)).await? {
+                Found::Held(qc) => return Ok(qc),
+                Found::OnDisk(disk, index) => {
+                    if let Some(road) = read_served(disk, index).await {
+                        return Ok(road.qc.clone());
+                    }
+                }
+            }
         }
+        self.served(|s| s.held_full_commit_qc(next).cloned()).await
     }
 
     async fn app_qc(&self, next: u64) -> Result<AppQc> {

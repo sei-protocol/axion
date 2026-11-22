@@ -137,6 +137,8 @@ struct Write {
     app_qcs: Vec<(u64, Vec<u8>)>,
     /// The first road held in memory, whose AppQCs are kept on disk.
     first: u64,
+    /// Told once the write is done.
+    done: Option<SyncSender<()>>,
 }
 
 pub struct Served {
@@ -309,6 +311,7 @@ impl Served {
             road,
             app_qcs: std::mem::take(&mut self.unwritten),
             first: self.roads.front().map_or(u64::MAX, |(r, ..)| *r),
+            done: None,
         };
         match &self.writes {
             Some((tx, _)) if tx.send(write).is_ok() => Ok(()),
@@ -341,8 +344,12 @@ impl Served {
     /// Adds the AppQC of `road`, held and written for as long as the road
     /// is served.
     pub fn push_app_qc(&mut self, road: u64, qc: AppQc) {
-        if self.unwritten.len() < KEEP_APP_QCS {
-            self.unwritten.push((road, qc.encode_to_vec()));
+        self.unwritten.push((road, qc.encode_to_vec()));
+        if self.unwritten.len() >= KEEP_APP_QCS {
+            if let Err(e) = self.write(None) {
+                tracing::warn!(error = %e, "AppQCs not handed to the served log");
+                self.unwritten.clear();
+            }
         }
         self.app_bytes += qc.encoded_len();
         if let Some(old) = self.app_qcs.insert(road, qc) {
@@ -495,10 +502,18 @@ impl Writer {
             if let Err(e) = self.write_app_qcs(&w) {
                 tracing::warn!(error = %e, "AppQCs not written to the served log");
             }
+            if let Some(done) = &w.done {
+                let _ = done.send(());
+            }
         }
     }
 
     fn write_road(&mut self, index: u64, record: &[u8]) -> Result<()> {
+        let (_, next) = self.disk.window();
+        // A finalised road already on disk is the same road again.
+        if index < next {
+            return Ok(());
+        }
         let dir = &self.disk.dir;
         let tmp = dir.join(format!("{index:020}.tmp"));
         let mut file = File::create(&tmp)?;
@@ -507,7 +522,6 @@ impl Writer {
         drop(file);
         fs::rename(&tmp, road_path(dir, index))?;
         let size = 8 + record.len() as u64;
-        let (_, next) = self.disk.window();
         if index != next {
             self.disk.first.store(index, Ordering::Release);
             self.bytes = 0;
@@ -681,11 +695,17 @@ mod tests {
         }
     }
 
-    /// Waits for the log thread to write every road handed to it.
+    /// Waits for the log thread to finish every write handed to it.
     fn written(s: &Served) {
-        while s.disk.window().1 != s.next.unwrap_or(0) {
-            thread::sleep(std::time::Duration::from_millis(1));
-        }
+        let (done, wait) = sync_channel(1);
+        let write = Write {
+            road: None,
+            app_qcs: Vec::new(),
+            first: s.roads.front().map_or(u64::MAX, |(r, ..)| *r),
+            done: Some(done),
+        };
+        s.writes.as_ref().unwrap().0.send(write).unwrap();
+        wait.recv().unwrap();
     }
 
     fn road_files_in(dir: &Path) -> Vec<u64> {

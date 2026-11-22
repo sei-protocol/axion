@@ -316,25 +316,10 @@ impl Road {
 /// Verifies a CommitQC and returns the road header it commits in canonical
 /// form.
 pub fn verify_commit_qc(qc: &CommitQc, ep: &Epoch) -> Result<RoadBlockHeader> {
-    let header = commit_qc_road(qc, ep)?;
-    check_commit_qc(qc, &ep.committee)?;
-    Ok(header)
-}
-
-/// The road header a CommitQC commits, in canonical form, if it is a road of
-/// `ep`. Nothing it carries is checked.
-pub fn commit_qc_road(qc: &CommitQc, ep: &Epoch) -> Result<RoadBlockHeader> {
     let vote = req(qc.vote.as_ref(), "vote")?;
     let header = road_header(req(vote.header.as_ref(), "header")?)?;
     ep.check(header.epoch_index.unwrap(), header.index.unwrap())?;
-    Ok(header)
-}
-
-/// Checks a CommitQC's lane ranges and signatures against `c`, but not its
-/// epoch or road.
-pub fn check_commit_qc(qc: &CommitQc, c: &Committee) -> Result<()> {
-    let vote = req(qc.vote.as_ref(), "vote")?;
-    let header = road_header(req(vote.header.as_ref(), "header")?)?;
+    let c = &ep.committee;
     for r in &header.lane_ranges {
         let (k, joined) = lane(r)?;
         if c.member(&k).is_none_or(|m| m.joined != joined) {
@@ -349,7 +334,8 @@ pub fn check_commit_qc(qc: &CommitQc, c: &Committee) -> Result<()> {
         header: Some(header),
         view_number: Some(req(vote.view_number, "view_number")?),
     };
-    c.verify_qc(&msg_hash(MsgKind::CommitVote, &signed), &qc.sigs)
+    c.verify_qc(&msg_hash(MsgKind::CommitVote, &signed), &qc.sigs)?;
+    Ok(signed.header.unwrap())
 }
 
 /// Verifies a FullCommitQC and that its headers are the lane blocks it finalises.

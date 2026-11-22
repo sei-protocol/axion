@@ -23,9 +23,9 @@ use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
 use seth_p2p::mux::Mux;
 use seth_p2p::serve::{self, Votes};
 use seth_p2p::verify::{
-    app_vote_signer, block_header_hash, check_commit_qc, lane_range, lane_vote_signer,
-    verify_app_qc, verify_block, verify_commit_qc, verify_full_commit_qc, verify_lane_vote,
-    verify_lane_vote_v2, Committee, Epoch, View,
+    app_vote_signer, block_header_hash, lane_range, lane_vote_signer, verify_app_qc, verify_block,
+    verify_commit_qc, verify_full_commit_qc, verify_lane_vote, verify_lane_vote_v2, Committee,
+    Epoch, View,
 };
 use seth_p2p::{ed25519, serve::Validator};
 use seth_wal::{Log, Syncer};
@@ -1242,7 +1242,7 @@ impl Node {
             return Ok(None);
         }
         self.enter(st, epoch, None)?;
-        Ok(st.consensus.on_commit_qc(qc, Some(Ok(()))).ok())
+        Ok(st.consensus.on_commit_qc(qc).ok())
     }
 
     /// Counts and serves this member's own lane vote.
@@ -1886,33 +1886,26 @@ impl Node {
         }
     }
 
+    /// Takes a peer's CommitQC. Unlike votes, it is verified under the state
+    /// lock: every peer sends the same one, and the first to verify it
+    /// leaves its signatures remembered for the rest.
     fn take_commit_qc(&self, peer: [u8; 32], qc: CommitQc) -> Result<()> {
-        let checked = self.check_commit_qc(&qc);
         let mut st = self.lock();
-        if self.bad_signature(&checked) {
-            self.refuse(&mut st, peer, Signed::CommitQc)?;
-        }
         let step = match road_of(&qc) {
             Some(road) if road >= st.epoch.next_road => self.leap(&mut st, road, qc)?,
-            _ => st.consensus.on_commit_qc(qc, self.current(checked)).ok(),
+            _ => match st.consensus.on_commit_qc(qc) {
+                Ok(step) => Some(step),
+                Err(e) if e.is_bad_signature() => {
+                    self.refuse(&mut st, peer, Signed::CommitQc)?;
+                    None
+                }
+                Err(_) => None,
+            },
         };
         if let Some(step) = step {
             self.handle(&mut st, step)?;
         }
         Ok(())
-    }
-
-    /// Checks the signatures of a peer's CommitQC for the current epoch
-    /// before the state lock is taken, so that consensus need not.
-    fn check_commit_qc(&self, qc: &CommitQc) -> Option<Checked<()>> {
-        let epoch = (*self.view.borrow())?.epoch;
-        let header = qc.vote.as_ref()?.header.as_ref()?;
-        if header.epoch_index != Some(epoch) {
-            return None;
-        }
-        let committee = self.committee();
-        let signed = check_commit_qc(qc, &committee);
-        Some(Checked { committee, signed })
     }
 
     async fn send_to(&self, mux: &Mux) -> Result<()> {
@@ -3002,7 +2995,9 @@ mod tests {
             .unwrap()
             .unwrap();
         let (classes, closed) = bad_signatures(&n);
-        assert!(classes[..3].iter().all(|&c| c > 0));
+        assert!(classes[..=Signed::Consensus as usize]
+            .iter()
+            .all(|&c| c > 0));
         assert_eq!(closed, 1);
     }
 
@@ -3012,11 +3007,6 @@ mod tests {
         let net = Net::new();
         let (n, peer) = (net.open(0), net.open(1));
         let index = n.lock().epoch.index;
-        n.view.send_replace(Some(seth_p2p::verify::View {
-            epoch: index,
-            index: 0,
-            number: 0,
-        }));
         let qc = CommitQc {
             vote: Some(CommitVote {
                 header: Some(RoadBlockHeader {

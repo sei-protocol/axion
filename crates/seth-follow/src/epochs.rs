@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use seth_p2p::follow::{Epochs, Genesis, EPOCH_LENGTH};
+use seth_giga::epochs::Registry as Row;
+use seth_p2p::follow::{Epochs, Genesis};
 use seth_p2p::verify::{Committee, Epoch, Member};
 use seth_wal::Slot;
 
@@ -22,6 +23,7 @@ pub struct Registry(Arc<Inner>);
 
 struct Inner {
     first_road: u64,
+    length: u64,
     epochs: RwLock<BTreeMap<u64, Committee>>,
     slot: Option<Mutex<Slot>>,
 }
@@ -51,6 +53,7 @@ impl Registry {
         };
         let registry = Self(Arc::new(Inner {
             first_road: genesis.first_road,
+            length: genesis.length,
             epochs: RwLock::new(epochs),
             slot,
         }));
@@ -103,6 +106,43 @@ impl Registry {
         Ok(())
     }
 
+    /// Takes the committees of the epochs in a state's registry row, which
+    /// override those the registry held for them.
+    pub fn record(&self, row: &Row) -> Result<()> {
+        let mut epochs = self
+            .0
+            .epochs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut next = epochs.clone();
+        for e in row.epochs() {
+            if self.roads(e.index) != Some((e.first_road, e.next_road)) {
+                return Err(format!(
+                    "the state's epoch {} runs from road {} to {}, which the network's \
+                     first road and epoch length do not give",
+                    e.index, e.first_road, e.next_road
+                )
+                .into());
+            }
+            let members = e.members.iter().map(|m| Member {
+                key: m.key,
+                joined: m.joined,
+                weight: m.weight,
+            });
+            next.insert(e.index, Committee::new(members.collect())?);
+        }
+        if next
+            .iter()
+            .map(|(i, c)| (*i, members(c)))
+            .eq(epochs.iter().map(|(i, c)| (*i, members(c))))
+        {
+            return Ok(());
+        }
+        self.persist(&next)?;
+        *epochs = next;
+        Ok(())
+    }
+
     /// Fails unless the registry holds the committee of every epoch from
     /// that of `from`, the oldest road the node may still verify or execute.
     pub fn check(&self, from: u64) -> Result<()> {
@@ -122,19 +162,28 @@ impl Registry {
         Ok(())
     }
 
+    /// The roads `first_road..next_road` of epoch `index`.
+    fn roads(&self, index: u64) -> Option<(u64, u64)> {
+        let first_road = self
+            .0
+            .first_road
+            .checked_add(index.checked_mul(self.0.length)?)?;
+        Some((first_road, first_road.checked_add(self.0.length)?))
+    }
+
     /// Epoch `index`, run by `committee`.
     fn at(&self, index: u64, committee: Committee) -> Option<Epoch> {
-        let first_road = self.0.first_road + index * EPOCH_LENGTH;
+        let (first_road, next_road) = self.roads(index)?;
         Some(Epoch {
             index,
             first_road,
-            next_road: first_road.checked_add(EPOCH_LENGTH)?,
+            next_road,
             committee,
         })
     }
 
     fn index(&self, road: u64) -> Option<u64> {
-        Some(road.checked_sub(self.0.first_road)? / EPOCH_LENGTH)
+        Some(road.checked_sub(self.0.first_road)? / self.0.length)
     }
 
     fn persist(&self, epochs: &BTreeMap<u64, Committee>) -> Result<()> {
@@ -242,6 +291,8 @@ mod tests {
 
     use super::*;
 
+    const LENGTH: u64 = 108_000;
+
     fn committee(weight: u64) -> Committee {
         Committee::new(vec![Member {
             key: [1; 32],
@@ -255,20 +306,39 @@ mod tests {
         Genesis {
             committee: committee(weight),
             first_road,
+            length: LENGTH,
         }
     }
 
     fn weight(r: &Registry, index: u64) -> Option<u64> {
-        let e = r.epoch(5 + index * EPOCH_LENGTH)?;
-        assert_eq!((e.index, e.first_road), (index, 5 + index * EPOCH_LENGTH));
+        let e = r.epoch(5 + index * LENGTH)?;
+        assert_eq!((e.index, e.first_road), (index, 5 + index * LENGTH));
         Some(e.committee.members()[0].weight)
+    }
+
+    #[test]
+    fn the_state_row_sets_the_committees() {
+        let r = Registry::open(genesis(1, 5), None).unwrap();
+        let params = seth_giga::epochs::EpochParams {
+            first_road: 5,
+            length: LENGTH,
+            weights: vec![([1; 32], 4)],
+        };
+        let row = params.after(None, 5 + LENGTH - 1).unwrap().unwrap();
+        r.record(&row).unwrap();
+        assert_eq!((weight(&r, 1), weight(&r, 2)), (Some(4), Some(4)));
+        let other = seth_giga::epochs::EpochParams {
+            first_road: 6,
+            ..params
+        };
+        assert!(r.record(&other.genesis().unwrap()).is_err());
     }
 
     #[test]
     fn epochs_ahead_are_run_by_the_latest_committee() {
         let r = Registry::open(genesis(7, 5), None).unwrap();
-        for index in [4, u64::MAX / EPOCH_LENGTH - 1] {
-            let e = Ahead(&r).epoch(5 + index * EPOCH_LENGTH + 1).unwrap();
+        for index in [4, u64::MAX / LENGTH - 1] {
+            let e = Ahead(&r).epoch(5 + index * LENGTH + 1).unwrap();
             assert_eq!((e.index, e.committee.members()[0].weight), (index, 7));
         }
         assert_eq!(weight(&r, 4), None);
@@ -284,9 +354,9 @@ mod tests {
         assert_eq!((weight(&r, 1), weight(&r, 2)), (Some(1), None));
         assert!(r.epoch(4).is_none());
         // The road closing epoch 0 registers epoch 2, durably, at once.
-        r.reach(5 + EPOCH_LENGTH - 2, 5).unwrap();
+        r.reach(5 + LENGTH - 2, 5).unwrap();
         assert_eq!(weight(&r, 2), None);
-        r.reach(5 + EPOCH_LENGTH - 1, 5).unwrap();
+        r.reach(5 + LENGTH - 1, 5).unwrap();
         assert_eq!(weight(&r, 2), Some(1));
         drop(r);
         let r = Registry::open(genesis(1, 5), Some(&dir)).unwrap();
@@ -299,19 +369,19 @@ mod tests {
         let r = Registry::open(genesis(1, 5), Some(&dir)).unwrap();
         assert_eq!(weight(&r, 3), Some(7));
         // Every epoch a node still behind its registry needs is kept.
-        r.reach(5 + 9 * EPOCH_LENGTH, 5 + EPOCH_LENGTH).unwrap();
+        r.reach(5 + 9 * LENGTH, 5 + LENGTH).unwrap();
         assert_eq!((weight(&r, 10), weight(&r, 11)), (Some(7), None));
         assert_eq!((weight(&r, 2), weight(&r, 3)), (Some(1), Some(7)));
-        r.check(5 + EPOCH_LENGTH).unwrap();
-        r.reach(5 + 9 * EPOCH_LENGTH, 5 + 8 * EPOCH_LENGTH).unwrap();
+        r.check(5 + LENGTH).unwrap();
+        r.reach(5 + 9 * LENGTH, 5 + 8 * LENGTH).unwrap();
         assert_eq!(
             (weight(&r, 1), weight(&r, 7), weight(&r, 8)),
             (Some(1), None, Some(7))
         );
-        r.check(5 + 8 * EPOCH_LENGTH).unwrap();
+        r.check(5 + 8 * LENGTH).unwrap();
         drop(r);
         let r = Registry::open(genesis(1, 5), Some(&dir)).unwrap();
-        assert!(r.check(5 + 7 * EPOCH_LENGTH).is_err());
+        assert!(r.check(5 + 7 * LENGTH).is_err());
         drop(r);
         for other in [genesis(2, 5), genesis(1, 6)] {
             assert!(Registry::open(other, Some(&dir)).is_err());

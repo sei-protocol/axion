@@ -28,6 +28,7 @@ use seth_giga::block::{
     apply, decode_with, plan, seal, seal_and_plan, Block, Decoded, ExecuteError, Network, Plan,
     Seal, Tip,
 };
+use seth_giga::epochs::{EpochParams, DEFAULT_EPOCH_LENGTH};
 use seth_giga::governance;
 use seth_gov::upgrade;
 use seth_p2p::autobahn::AppQc;
@@ -499,6 +500,15 @@ impl Chain {
         let Some(head) = &self.head else {
             return Ok(());
         };
+        let wrote = self
+            .network
+            .epochs
+            .as_ref()
+            .is_some_and(|p| p.may_write(head.number));
+        if wrote {
+            self.record_epochs()
+                .map_err(|e| Halt::Fatal(format!("registering epochs: {e}")))?;
+        }
         self.epochs
             .reach(head.number, self.keep_from())
             .map_err(|e| Halt::Fatal(format!("registering epochs: {e}")))?;
@@ -560,6 +570,19 @@ impl Chain {
             s.poll(road);
         }
         Ok(())
+    }
+
+    /// Takes the committees of the state's epoch registry row into the
+    /// registry. A state without the row keeps the registry as it is, as
+    /// sei-chain starts from the genesis registry then.
+    fn record_epochs(&self) -> storage::Result<()> {
+        if self.network.epochs.is_none() {
+            return Ok(());
+        }
+        match seth_giga::epochs::read(self.state.view())? {
+            Some(row) => self.epochs.record(&row),
+            None => Ok(()),
+        }
     }
 
     /// The oldest road a restart may resume checking at: the one after the
@@ -1501,6 +1524,7 @@ async fn run() -> std::result::Result<(), String> {
         initial_height,
         autobahn,
     } = GenesisFile::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
+    let epoch_length = autobahn.epoch_length;
     let validator = validator.map(|v| validator::Options {
         key: v.key,
         listen: v.listen,
@@ -1550,10 +1574,20 @@ async fn run() -> std::result::Result<(), String> {
         .map_err(|e| format!("{config}: {e}"))?
         .map(Arc::new)
     };
+    network.epochs = Some(Arc::new(EpochParams {
+        first_road,
+        length: epoch_length,
+        weights: committee
+            .members()
+            .iter()
+            .map(|m| (m.key, m.weight))
+            .collect(),
+    }));
     let followed = fingerprint(&committee, first_road, &network);
     let genesis = Genesis {
         committee,
         first_road,
+        length: epoch_length,
     };
     let mut chain = Chain {
         engine: if sequential {
@@ -1625,6 +1659,7 @@ async fn run() -> std::result::Result<(), String> {
             .map_err(|e| at(&e))?;
         chain.epochs = Registry::open(genesis, Some(dir)).map_err(|e| at(&e))?;
         chain.resume(&*store).map_err(|e| at(&e))?;
+        chain.record_epochs().map_err(|e| at(&e))?;
         chain.saved_checked = chain.checked;
         chain.epochs.check(chain.checked + 1).map_err(|e| at(&e))?;
         chain
@@ -1632,8 +1667,12 @@ async fn run() -> std::result::Result<(), String> {
             .reach(chain.next - 1, chain.checked + 1)
             .map_err(|e| at(&e))?;
         if let Some((dir, chain_id)) = snapshots.zip(snapshot_chain_id) {
-            let producer =
-                snapshot::Producer::new(dir.clone(), chain_id, snapshot_every, first_road);
+            let producer = snapshot::Producer::new(
+                dir.clone(),
+                chain_id,
+                snapshot_every,
+                (first_road, epoch_length),
+            );
             chain.snapshots = Some(producer.map_err(|e| format!("{}: {e}", dir.display()))?);
         }
         let store: Arc<dyn Store> = Arc::from(store);
@@ -1787,6 +1826,11 @@ fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec
     }
     if let Some(alloc) = &network.alloc {
         out.extend_from_slice(&alloc.digest());
+    }
+    // The default length leaves the fingerprints of earlier data directories.
+    let length = network.epochs.as_ref().map(|p| p.length);
+    if let Some(length) = length.filter(|&l| l != DEFAULT_EPOCH_LENGTH) {
+        out.extend_from_slice(&length.to_be_bytes());
     }
     out
 }
@@ -2489,6 +2533,7 @@ mod tests {
                     }])
                     .unwrap(),
                     first_road: 1,
+                    length: DEFAULT_EPOCH_LENGTH,
                 },
                 None,
             )
@@ -2996,7 +3041,13 @@ mod tests {
         }
         let store = Backend::Redb.open(&data, Retention::ALL).unwrap();
         source.store = Some(Arc::from(store));
-        let producer = snapshot::Producer::new(snapshots.clone(), "test".into(), 50, 1).unwrap();
+        let producer = snapshot::Producer::new(
+            snapshots.clone(),
+            "test".into(),
+            50,
+            (1, DEFAULT_EPOCH_LENGTH),
+        )
+        .unwrap();
         source.snapshots = Some(producer);
         let (qc, blocks) = (proof.commit_qc.clone().unwrap(), proof.lane_blocks.clone());
         source.snapshots.as_mut().unwrap().verified(150, qc, blocks);

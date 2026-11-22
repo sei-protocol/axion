@@ -19,6 +19,7 @@ use crate::autobahn::{Alloc, Credited};
 use crate::cursor::{
     cursor_value, legacy_hash, CHAIN_ID_KEY, CURSOR_KEY, CURSOR_STORE, GENESIS_ALLOC_KEY,
 };
+use crate::epochs::{EpochParams, EPOCH_KEY, EPOCH_STORE};
 
 /// The minimum gas price giga-testnet-0 accepts, in wei.
 pub const MIN_GAS_PRICE: u128 = 1_000_000_000;
@@ -43,6 +44,9 @@ pub struct Network {
     pub governance: Option<Arc<Governance>>,
     /// The balances a network with `evm_alloc` credits at its initial height.
     pub alloc: Option<Arc<Alloc>>,
+    /// The epochs of an Autobahn network, whose registry row its roads
+    /// write, or `None` for a chain that writes none.
+    pub epochs: Option<Arc<EpochParams>>,
 }
 
 impl Network {
@@ -67,6 +71,7 @@ impl Network {
             gas_limit,
             governance: None,
             alloc: None,
+            epochs: None,
         }
     }
 }
@@ -267,8 +272,26 @@ fn plan_on(
             value: Some(alloc.digest().to_vec()),
         });
     }
+    let epochs: Vec<Write> = match &network.epochs {
+        Some(params) => params
+            .row_on(state, block.height)
+            .map_err(|e| ExecuteError::Apply(BlockError::Internal(e.to_string())))?
+            .map(|row| Write {
+                key: EPOCH_KEY.to_vec(),
+                value: Some(row),
+            })
+            .into_iter()
+            .collect(),
+        None => Vec::new(),
+    };
     let pending = staged
-        .and_then(|staged| state.stage_onto(staged, block.height, &[(CURSOR_STORE, &misc)]))
+        .and_then(|staged| {
+            state.stage_onto(
+                staged,
+                block.height,
+                &[(CURSOR_STORE, &misc), (EPOCH_STORE, &epochs)],
+            )
+        })
         .map_err(ExecuteError::Apply)?;
     Ok(Plan {
         height: block.height,
@@ -294,8 +317,12 @@ pub fn seal(
     let state_hash = lattice.checksum();
     // The EVM lattice is the state's without the misc rows.
     let changes = plan.pending.changes();
-    for key in [CHAIN_ID_KEY, CURSOR_KEY, GENESIS_ALLOC_KEY] {
-        let key = physical_key(CURSOR_STORE, key).1;
+    let misc = [CHAIN_ID_KEY, CURSOR_KEY, GENESIS_ALLOC_KEY]
+        .map(|key| (CURSOR_STORE, key))
+        .into_iter()
+        .chain([(EPOCH_STORE, EPOCH_KEY)]);
+    for (store, key) in misc {
+        let key = physical_key(store, key).1;
         if let Ok(at) = changes.binary_search_by(|(k, _, _)| k.as_slice().cmp(&key)) {
             let (_, old, new) = &changes[at];
             let new = new.as_ref().map(|(_, value)| value.as_slice());
@@ -466,7 +493,7 @@ mod tests {
     use super::*;
     use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
     use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::{address, Signature, TxKind};
+    use alloy_primitives::{address, hex, Signature, TxKind};
     use k256::ecdsa::SigningKey;
     use seth_blockstm::BlockStm;
     use seth_engine::{Engine, Sequential};
@@ -679,6 +706,85 @@ mod tests {
     /// A block's transactions, and its legacy, state, BUD, receipt and app
     /// hashes.
     type Expected<'a> = (Vec<Vec<u8>>, &'a str, &'a str, &'a str, &'a str, &'a str);
+
+    /// Empty blocks run by sei-chain's EVM-only app (1d3b80212) from
+    /// InitChain at height 1, with two validators of weight 1 and epochs of
+    /// 3 roads: roads 1, 3 and 6 write the epoch registry row.
+    #[test]
+    fn matches_sei_chain_with_the_epoch_registry() {
+        let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        let weights = [
+            hex!("e0e9f8e88a68d78726d9789517121a4c168a416a95baf6cfca951c725a86f96c"),
+            hex!("d3bfb03c5ea8aa2884363bf4d68ebd5e38059b03b8a1519b0e0f5abb627e3bd2"),
+        ]
+        .map(|key| (key, 1));
+        network.epochs = Some(Arc::new(EpochParams {
+            first_road: 1,
+            length: 3,
+            weights: weights.to_vec(),
+        }));
+        check(
+            &network,
+            [
+                (
+                    Vec::new(),
+                    "c33ecc148d847ed1c3fdddcb218772be21a6d682520d40e45ac9f6c4419985f9",
+                    "4d00e29d1e036fbb72ceee604ff50ae0ac682b28c9d31e5ceb4db80c871b652c",
+                    "212e28cef266362d973eac8911357d6aa698f0f445a8512d489c2917c81ed6f0",
+                    "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
+                    "b3e69e5206249332eb27a75d0576850ac1e5488aff7be0c4f8e549d03da7c378",
+                ),
+                (
+                    Vec::new(),
+                    "66d58dc20d181101469c02d6b2d80b51a35de58ff6647120b1b2e8af3efdd1fe",
+                    "bcb8cd2162d085be5b2791d23a22378043d2a96719d0543061d19642c9e048c4",
+                    "a4974ea9979db2e67bc3cddcee84a4c602f06acfa641d114f8f8a2370871edf9",
+                    "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
+                    "4458c111df8345f2765db5da5152f2b3d4519ec05a17ad52527b612b1bbbfc90",
+                ),
+                (
+                    Vec::new(),
+                    "e072fa82a984da694f4999d311ce5ebbb27f49d3a0b23ffb678c8ecc4eaab84e",
+                    "adda21c8f486eabc9db9a22471c66dfdd35e6a163d3bdb8bb4d1679d8002245c",
+                    "cf7242759bb1c905300f3474fd29fbebc3e523e779931e8e0036a52c273f0018",
+                    "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
+                    "3b180640d4dcfac2ad18602fc47f2cedd2fabb2c67aea6fa065d4417526bd8ae",
+                ),
+                (
+                    Vec::new(),
+                    "c85f2cfe2ddc5640733055e7b6e88800ef1434152dc437e218a3edd6565ed404",
+                    "f63a4443653b28db939f3d8dfbbf0e923b4153d90a3fe389193a2a275997bf0a",
+                    "8b0e58cb3a2c75a485a0b1fb70b31eba6dcc466b9b2d146702a459a3cb8104ec",
+                    "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
+                    "43431997a36bb4b73c32f9bf5538ecdfeac48b81adf1e4df841a855f7584d5de",
+                ),
+                (
+                    Vec::new(),
+                    "682cc0da940370929fc9efc9273c70a29711e2f1b90669e9927d2669417e4a85",
+                    "71481ca7546099ab1659637606391a4e0fdcd6cd2a4cc777babac37c6ccbb729",
+                    "76495df7661fb42edd8f9998de4bf803ccd3c40dbeaa1a0e59712d5f721096ca",
+                    "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
+                    "67317568b9164bd285dd42cc6bbdad9da4bcf489b8e811e18a67d0358ad29b28",
+                ),
+                (
+                    Vec::new(),
+                    "ab6375566d5289b04718be4b2a7d8eabff9f90be3fa8ac472b5ba3a80dc6572a",
+                    "1a57e5c5ea74793a287aefb3e530d9f7118d70d1e40980c142ba2f50d08b7156",
+                    "8c35b02f5276ddb23b1dd8839beffc0c6f741fd4385babe60180fabed85053b9",
+                    "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
+                    "4c0b21c14dd0602f15092f19d234964b5c7a433ff7a1164d1397ee297dea87f4",
+                ),
+                (
+                    Vec::new(),
+                    "5b4d3b7d48ed954490c58d4a3dec6ef5c90df4f54bd65d34a650ea4b7a1b3cc3",
+                    "57d3731b450f51e3284370d6876691799b983e4a2ebc3c1b3fc4c8ae6104fd4a",
+                    "49d19dfae8a0606c0fd0647f62b0a74b62d7a7933a00dc5f8cccf7e7acd339d6",
+                    "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
+                    "4befe06be638b5a6dd243bd1427dca25a741847237fefab7afd1038837a5a4af",
+                ),
+            ],
+        );
+    }
 
     /// Runs each block of `expected` under both engines from an empty state
     /// and checks its legacy, state, BUD, receipt and app hashes.

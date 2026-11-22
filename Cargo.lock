@@ -4000,6 +4000,7 @@ dependencies = [
  "serde_json",
  "seth-crypto",
  "seth-executor",
+ "seth-giga",
  "seth-lthash",
  "seth-ordering",
  "seth-state-layout",

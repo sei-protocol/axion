@@ -18,8 +18,6 @@ use crate::giga::{get_block, stream_full_commit_qcs, GET_BLOCK};
 use crate::mux::{Mux, Stream};
 use crate::verify::{verify_block, verify_full_commit_qc, Committee, Epoch, Road};
 
-/// Road indices per epoch on the live network.
-pub const EPOCH_LENGTH: u64 = 108_000;
 const RETRY: Duration = Duration::from_millis(20);
 /// Roads whose lane blocks are fetched ahead of the one being returned.
 const PREFETCH: usize = 16;
@@ -71,16 +69,18 @@ pub trait Epochs {
 pub struct Genesis {
     pub committee: Committee,
     pub first_road: u64,
+    /// The roads in each epoch.
+    pub length: u64,
 }
 
 impl Epochs for Genesis {
     fn epoch(&self, road: u64) -> Option<Epoch> {
-        let index = road.checked_sub(self.first_road)? / EPOCH_LENGTH;
-        let first_road = self.first_road + index * EPOCH_LENGTH;
+        let index = road.checked_sub(self.first_road)? / self.length;
+        let first_road = self.first_road + index * self.length;
         (index < 2).then(|| Epoch {
             index,
             first_road,
-            next_road: first_road + EPOCH_LENGTH,
+            next_road: first_road + self.length,
             committee: self.committee.clone(),
         })
     }
@@ -587,13 +587,11 @@ mod tests {
         let g = Genesis {
             committee: golden().epoch.committee,
             first_road: 1,
+            length: 7,
         };
         assert!(g.epoch(0).is_none());
-        let e = g.epoch(EPOCH_LENGTH + 1).unwrap();
-        assert_eq!(
-            (e.index, e.first_road, e.next_road),
-            (1, EPOCH_LENGTH + 1, 2 * EPOCH_LENGTH + 1)
-        );
-        assert!(g.epoch(2 * EPOCH_LENGTH + 1).is_none());
+        let e = g.epoch(8).unwrap();
+        assert_eq!((e.index, e.first_road, e.next_road), (1, 8, 15));
+        assert!(g.epoch(15).is_none());
     }
 }

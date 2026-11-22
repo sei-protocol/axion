@@ -26,4 +26,5 @@ pub mod apphash;
 pub mod autobahn;
 pub mod block;
 pub mod cursor;
+pub mod epochs;
 pub mod governance;

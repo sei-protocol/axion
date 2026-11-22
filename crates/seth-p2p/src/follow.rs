@@ -3,6 +3,7 @@
 //! verifies both before handing them on.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::io::{Error, ErrorKind, Result};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -30,6 +31,33 @@ const STALL_COOLDOWN: Duration = Duration::from_secs(10);
 
 fn invalid(e: impl ToString) -> Error {
     Error::new(ErrorKind::InvalidData, e.to_string())
+}
+
+/// A peer's FullCommitQC stream passed over the road it was asked for, as a
+/// peer does once that road has left what it serves.
+#[derive(Debug)]
+struct Skipped {
+    want: u64,
+    got: u64,
+}
+
+impl fmt::Display for Skipped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "peer skipped from road {} to {}", self.want, self.got)
+    }
+}
+
+impl std::error::Error for Skipped {}
+
+/// The error of a peer's stream passing over road `want` to road `got`.
+pub fn skipped(want: u64, got: u64) -> Error {
+    Error::new(ErrorKind::InvalidData, Skipped { want, got })
+}
+
+/// The road a peer skipped over, if `e` is a peer skipping one.
+pub fn skipped_road(e: &Error) -> Option<u64> {
+    let skipped = e.get_ref()?.downcast_ref::<Skipped>()?;
+    Some(skipped.want)
 }
 
 /// Finds the epoch, and so the committee, that certifies a road index.
@@ -322,7 +350,7 @@ async fn recv_road<E: Epochs>(qcs: &Stream, epochs: &E, want: u64) -> Result<(Ro
             continue;
         }
         if index > want {
-            return Err(invalid(format!("peer skipped from road {want} to {index}")));
+            return Err(skipped(want, index));
         }
         let epoch = epochs
             .epoch(index)
@@ -450,6 +478,11 @@ mod tests {
         let err = follower.next().await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(err.to_string().contains("from road 151 to 152"), "{err}");
+        assert_eq!(skipped_road(&err), Some(151));
+        assert_eq!(
+            skipped_road(&invalid("peer skipped from road 1 to 2")),
+            None
+        );
     }
 
     #[tokio::test]

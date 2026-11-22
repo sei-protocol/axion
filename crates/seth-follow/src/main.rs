@@ -2,7 +2,7 @@
 //! validator, executes it in the compatibility mode and checks the app hashes
 //! the committee signs in AppQCs.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Error, ErrorKind, IsTerminal, Read, Result, Write};
 use std::net::SocketAddr;
@@ -31,7 +31,7 @@ use seth_giga::block::{
 use seth_giga::governance;
 use seth_gov::upgrade;
 use seth_p2p::autobahn::AppQc;
-use seth_p2p::follow::{Epochs, Follower, Genesis, RoadBlock};
+use seth_p2p::follow::{skipped_road, Epochs, Follower, Genesis, RoadBlock};
 
 use crate::epochs::{Ahead, Registry};
 use seth_p2p::giga::{client_config, stream_app_qcs};
@@ -147,6 +147,29 @@ struct Computed {
     state: Hash,
     bud: Hash,
     receipts: Hash,
+}
+
+/// The validators that skipped over the follower's next road.
+#[derive(Default)]
+struct Skips {
+    road: u64,
+    peers: BTreeSet<usize>,
+}
+
+impl Skips {
+    /// Notes how following validator `peer` ended, and returns the road it
+    /// skipped once each of `of` validators has skipped over that road.
+    fn note(&mut self, e: &Error, peer: usize, of: usize) -> Option<u64> {
+        let road = skipped_road(e)?;
+        if road != self.road {
+            *self = Skips {
+                road,
+                peers: BTreeSet::new(),
+            };
+        }
+        self.peers.insert(peer);
+        (self.peers.len() >= of).then_some(road)
+    }
 }
 
 /// Why following stopped for good, as opposed to a peer failing.
@@ -1637,7 +1660,8 @@ async fn run() -> std::result::Result<(), String> {
     }
     let mut terminate = signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM: {e}"))?;
     let following = async {
-        for peer in peers.iter().cycle() {
+        let mut skips = Skips::default();
+        for (i, peer) in peers.iter().enumerate().cycle() {
             match follow(&rpc, peer, &peers, &seed).await {
                 Halt::Fatal(why) => return Err(why),
                 Halt::Upgrade { plan, block } => {
@@ -1645,7 +1669,12 @@ async fn run() -> std::result::Result<(), String> {
                 }
                 Halt::Peer(e) => {
                     METRICS.peer_switches.fetch_add(1, Relaxed);
-                    warn!(peer = %peer.address, error = %e, "trying the next validator")
+                    warn!(peer = %peer.address, error = %e, "trying the next validator");
+                    if let Some(road) = skips.note(&e, i, peers.len()) {
+                        if METRICS.unserved_road.swap(road, Relaxed) != road {
+                            error!(road, "no validator serves the next road any more");
+                        }
+                    }
                 }
             }
             tokio::time::sleep(RECONNECT).await;
@@ -1947,6 +1976,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                     // while it moves to the next peer.
                     if matches!(road, Some(Ok(_))) {
                         METRICS.idle_since.store(0, Relaxed);
+                        METRICS.unserved_road.store(0, Relaxed);
                     }
                     let road = road.ok_or_else(|| invalid("road stream ended"))??;
                     let road = keep_proving(rpc, road);
@@ -2048,6 +2078,22 @@ mod tests {
 
     fn parse(args: &[&str]) -> std::result::Result<Flags, String> {
         flags(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn marks_a_road_unserved_once_every_validator_skips_it() {
+        let mut skips = Skips::default();
+        let skip = |road| seth_p2p::follow::skipped(road, road + 2_000);
+        let dropped = invalid("no road for a minute");
+        assert_eq!(skips.note(&skip(7), 0, 3), None);
+        assert_eq!(skips.note(&skip(7), 0, 3), None, "the same validator again");
+        assert_eq!(skips.note(&dropped, 1, 3), None);
+        assert_eq!(skips.note(&skip(7), 2, 3), None);
+        assert_eq!(skips.note(&skip(8), 0, 3), None, "a new road starts over");
+        assert_eq!(skips.note(&skip(8), 1, 3), None);
+        assert_eq!(skips.note(&dropped, 2, 3), None);
+        assert_eq!(skips.note(&skip(8), 2, 3), Some(8));
+        assert_eq!(skips.note(&skip(8), 0, 3), Some(8));
     }
 
     #[test]

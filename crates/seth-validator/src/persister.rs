@@ -14,6 +14,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::node::kind;
 use crate::persisted::{Inner, Persisted};
+use crate::stats::Actor;
 
 /// The most messages waiting for a sync; past that the oldest is dropped, as
 /// a lagging peer's stream drops it, and the peer later gets the newest of
@@ -99,7 +100,10 @@ impl Persister {
         let s = shared.clone();
         let thread = thread::Builder::new()
             .name("seth-persist".into())
-            .spawn(move || run(&s, persisted, &out, &tx))?;
+            .spawn(move || {
+                let _up = Actor::Persister.up();
+                run(&s, persisted, &out, &tx)
+            })?;
         Ok(Self {
             shared,
             synced: rx,

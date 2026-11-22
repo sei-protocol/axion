@@ -19,6 +19,7 @@ use seth_state_layout::flat::{self, AccountRow};
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX};
 use seth_validator::mempool::{Refused, Tx};
 use seth_validator::node::Node;
+use seth_validator::stats::Actor;
 
 use crate::metrics::METRICS;
 use crate::{Routes, REFUSAL};
@@ -224,6 +225,7 @@ impl Published {
         thread::Builder::new()
             .name("seth-admission-merge".into())
             .spawn(move || {
+                let _up = Actor::AdmissionMerge.up();
                 while woken.recv().is_ok() {
                     let Some(published) = weak.upgrade() else {
                         return;

@@ -1,7 +1,59 @@
 //! Counters a committee member keeps about its own work.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
+
+/// A long-lived thread whose running is exported as `seth_actor_up`.
+#[derive(Clone, Copy)]
+pub enum Actor {
+    Consensus,
+    Persister,
+    ServedLog,
+    Recorder,
+    AdmissionMerge,
+}
+
+static STARTED: [AtomicBool; Actor::NAMES.len()] =
+    [const { AtomicBool::new(false) }; Actor::NAMES.len()];
+static RUNNING: [AtomicU64; Actor::NAMES.len()] = [const { AtomicU64::new(0) }; Actor::NAMES.len()];
+
+impl Actor {
+    /// Each one's name, in order.
+    pub const NAMES: [&str; 5] = [
+        "consensus",
+        "persister",
+        "served_log",
+        "recorder",
+        "admission_merge",
+    ];
+
+    /// Marks this actor's thread as running until the guard drops, which it
+    /// also does as the thread unwinds.
+    #[must_use]
+    pub fn up(self) -> Up {
+        STARTED[self as usize].store(true, Relaxed);
+        RUNNING[self as usize].fetch_add(1, Relaxed);
+        Up(self)
+    }
+
+    /// Each actor started in this process, and whether its thread still runs.
+    pub fn all_up() -> impl Iterator<Item = (&'static str, bool)> {
+        Self::NAMES
+            .into_iter()
+            .enumerate()
+            .filter(|&(i, _)| STARTED[i].load(Relaxed))
+            .map(|(i, name)| (name, RUNNING[i].load(Relaxed) > 0))
+    }
+}
+
+/// Holds an actor up; see [`Actor::up`].
+pub struct Up(Actor);
+
+impl Drop for Up {
+    fn drop(&mut self) {
+        RUNNING[self.0 as usize].fetch_sub(1, Relaxed);
+    }
+}
 
 #[derive(Default)]
 pub struct Stats {
@@ -119,6 +171,29 @@ impl Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_actor_is_down_once_its_thread_unwinds() {
+        use std::sync::mpsc::channel;
+        let up = || {
+            Actor::all_up()
+                .find(|&(a, _)| a == "recorder")
+                .map(|(_, up)| up)
+        };
+        assert_eq!(up(), None);
+        let ((started, on_start), (go, on_go)) = (channel(), channel::<()>());
+        let thread = std::thread::spawn(move || {
+            let _up = Actor::Recorder.up();
+            started.send(()).unwrap();
+            on_go.recv().unwrap();
+            panic!("the recorder stopped");
+        });
+        on_start.recv().unwrap();
+        assert_eq!(up(), Some(true));
+        go.send(()).unwrap();
+        assert!(thread.join().is_err());
+        assert_eq!(up(), Some(false));
+    }
 
     #[test]
     fn counts_each_time_in_the_first_bucket_bounding_it() {

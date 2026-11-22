@@ -12,6 +12,7 @@ use crate::autobahn::{
     SignedBlockHeader, SignedLaneVote, StreamQcsReq,
 };
 use crate::mux::{Config, Kind, KindConfig, Mux, Stream};
+use crate::wire::renumbered;
 
 const KB: u64 = 1024;
 const MB: u64 = 1024 * KB;
@@ -108,28 +109,49 @@ impl Rpc {
     }
 }
 
-/// Asks a validator for the blocks of its lane `lane_id` from
-/// `first_block_number` on.
-#[derive(Clone, PartialEq, Message)]
-pub struct StreamLaneProposalsReq {
-    #[prost(uint64, tag = "1")]
-    pub first_block_number: u64,
-    #[prost(message, optional, tag = "2")]
-    pub lane_id: Option<LaneId>,
+renumbered! {
+    /// Asks a validator for the blocks of its lane `lane_id` from
+    /// `first_block_number` on.
+    pub struct StreamLaneProposalsReq {
+        pub first_block_number: u64,
+        pub lane_id: Option<LaneId>,
+    }
+    giga0 {
+        first_block_number: implicit = 1,
+        lane_id: message = 2,
+    }
+    seid_main {
+        lane_id: message = 2,
+        first_block_number: implicit = 3,
+    }
 }
 
-#[derive(Clone, PartialEq, Message)]
-pub struct LaneProposal {
-    #[prost(message, optional, tag = "2")]
-    pub lane_proposal: Option<SignedBlock>,
+renumbered! {
+    pub struct LaneProposal {
+        pub lane_proposal: Option<SignedBlock>,
+    }
+    giga0 {
+        lane_proposal: message = 2,
+    }
+    seid_main {
+        lane_proposal: message = 3,
+    }
 }
 
-#[derive(Clone, PartialEq, Message)]
-pub struct LaneVote {
-    #[prost(message, optional, tag = "2")]
-    pub lane_vote: Option<SignedBlockHeader>,
-    #[prost(message, optional, tag = "3")]
-    pub lane_vote_v3: Option<SignedLaneVote>,
+renumbered! {
+    /// A lane vote: `lane_vote` for a bare header or, in the epoch-indexed
+    /// format, `lane_vote_v3`, the only one seid main has.
+    pub struct LaneVote {
+        pub lane_vote: Option<SignedBlockHeader>,
+        pub lane_vote_v3: Option<SignedLaneVote>,
+    }
+    giga0 {
+        lane_vote: message = 2,
+        lane_vote_v3: message = 3,
+    }
+    seid_main {
+        lane_vote_v3: message = 4,
+    }
 }
 
 #[derive(Clone, PartialEq, Message)]

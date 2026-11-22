@@ -152,6 +152,16 @@ impl std::ops::Deref for BlockRef<'_> {
     }
 }
 
+impl BlockRef<'_> {
+    /// The block shared, copied only if it is borrowed.
+    fn into_shared(self) -> Arc<Block> {
+        match self {
+            Self::Borrowed(block) => Arc::new(block.clone()),
+            Self::Shared(block) => block,
+        }
+    }
+}
+
 impl From<Block> for BlockRef<'_> {
     fn from(block: Block) -> Self {
         Self::Shared(Arc::new(block))
@@ -602,7 +612,7 @@ fn balance(chain: &dyn Chain, address: Address) -> Result<U256, StateReadError> 
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMethodError> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 17] = [
+    let methods: [(&'static str, Method); 16] = [
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
@@ -671,21 +681,6 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
                 .block_by_hash(&hash)
                 .map_or(Value::Null, |block| transaction_at(&block, index)))
         }),
-        ("eth_getBlockReceipts", |node, args| {
-            let tag = arg(args, 0)?;
-            let block = match tag.as_str().filter(|tag| tag.len() == 66) {
-                Some(_) => node.block_by_hash(&hash(tag)?),
-                None => match tag.get("blockHash") {
-                    Some(hash_value) => node.block_by_hash(&hash(hash_value)?),
-                    None => node.block(block_number(node, tag)?),
-                },
-            };
-            Ok(block.map_or(Value::Null, |block| {
-                (0..block.receipts.len())
-                    .map(|index| receipt_json(&block, index))
-                    .collect()
-            }))
-        }),
         ("eth_getTransactionReceipt", |node, args| {
             let hash = hash(arg(args, 0)?)?;
             Ok(node
@@ -711,6 +706,15 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
             read(rpc, move |chain| method(chain, &args))
         })?;
     }
+    module.register_async_method("eth_getBlockReceipts", |params, rpc, _| async move {
+        let args = args(&params);
+        let block = read(rpc, move |chain| receipts_block(chain, &args)).await?;
+        RpcResult::Ok(block.map_or(Value::Null, |block| {
+            (0..block.receipts.len())
+                .map(|index| receipt_json(&block, index))
+                .collect()
+        }))
+    })?;
     module.register_async_method("eth_call", |params, rpc, _| simulate(rpc, params, eth_call))?;
     module.register_async_method("eth_estimateGas", |params, rpc, _| {
         simulate(rpc, params, |rpc, args| {
@@ -890,16 +894,33 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
 
 /// Runs `method` on the chain, on a blocking thread if the chain is being
 /// extended, so waiting for it holds up no other request.
-async fn read<C: Chain>(
+async fn read<C: Chain, T: Send + 'static>(
     rpc: Arc<Rpc<C>>,
-    method: impl FnOnce(&C) -> RpcResult + Send + 'static,
-) -> RpcResult {
+    method: impl FnOnce(&C) -> Result<T, ErrorObjectOwned> + Send + 'static,
+) -> Result<T, ErrorObjectOwned> {
     if let Ok(chain) = rpc.chain.try_read() {
         return method(&chain);
     }
     tokio::task::spawn_blocking(move || method(&rpc.chain()))
         .await
         .map_err(|e| failed(e.to_string()))?
+}
+
+/// The block `eth_getBlockReceipts` asks for, shared so that its receipts
+/// are encoded once the chain is released.
+fn receipts_block(
+    node: &dyn Chain,
+    args: &[Value],
+) -> Result<Option<Arc<Block>>, ErrorObjectOwned> {
+    let tag = arg(args, 0)?;
+    let block = match tag.as_str().filter(|tag| tag.len() == 66) {
+        Some(_) => node.block_by_hash(&hash(tag)?),
+        None => match tag.get("blockHash") {
+            Some(hash_value) => node.block_by_hash(&hash(hash_value)?),
+            None => node.block(block_number(node, tag)?),
+        },
+    };
+    Ok(block.map(BlockRef::into_shared))
 }
 
 /// A follower that forwards transactions asks where it sent them for the

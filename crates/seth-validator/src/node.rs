@@ -2332,6 +2332,7 @@ mod tests {
         _temp: Option<tempfile::TempDir>,
         pace: Duration,
         served_bytes: usize,
+        served_disk_roads: u64,
     }
 
     impl Net {
@@ -2364,6 +2365,7 @@ mod tests {
                 seeds,
                 pace: Duration::ZERO,
                 served_bytes: usize::MAX,
+                served_disk_roads: u64::MAX,
             }
             .in_temp()
         }
@@ -2411,7 +2413,7 @@ mod tests {
                 mempool: 1000,
                 tick: Duration::from_millis(20),
                 served_bytes: self.served_bytes,
-                served_disk_roads: u64::MAX,
+                served_disk_roads: self.served_disk_roads,
                 served_disk_bytes: u64::MAX,
             }
         }
@@ -2559,6 +2561,61 @@ mod tests {
             execute(back.clone()),
         ];
         reach(&back, up[0].0.index() + 3).await;
+        stop_last(&mut up).await;
+        let head = up[0].0.index();
+        reach(&up[0].0, head + 20).await;
+        let checked = tokio::time::timeout(Duration::from_secs(30), async {
+            while up[0].0.lock().app.next() <= head {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        checked
+            .await
+            .expect("roads finalised with the member back get AppQCs");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_back_after_its_peers_dropped_its_app_qcs_votes_at_once() {
+        let _one = COMMITTEE.lock().await;
+        let mut net = Net::new();
+        net.served_bytes = 1;
+        net.served_disk_roads = 64;
+        let mut up = start_loaded(&net, 0..4).await;
+        reach(&up[0].0, 20).await;
+        stop_last(&mut up).await;
+        let gone = up[0].0.index();
+        while up[0].0.index() < gone + crate::served::KEEP_APP_QCS as u64 + 64 {
+            reach(&up[0].0, up[0].0.index() + 100).await;
+        }
+        let first = up[0].0.lock_served().app_qc(gone).cloned();
+        let first = first.and_then(|q| q.vote?.road_index).unwrap();
+        assert!(
+            first > gone + 1,
+            "peers still hold AppQCs from road {first}"
+        );
+        let back = net.open(3);
+        let head = up[0].0.index();
+        for (o, tasks) in &mut up {
+            tasks.extend(link(back.clone(), o.clone()).await);
+            tasks.extend(link(o.clone(), back.clone()).await);
+        }
+        let n = back.clone();
+        let _back = [
+            tokio::spawn(async move { drop(n.run().await) }),
+            feed(back.clone()),
+            execute(back.clone()),
+        ];
+        let caught_up = tokio::time::timeout(Duration::from_secs(30), async {
+            while back.lock().app.next() <= head {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        caught_up
+            .await
+            .expect("the member's roads without an AppQC reach the head");
+        let behind = up[0].0.index() - head;
+        let max = crate::app::MAX_HELD as u64 / 2;
+        assert!(behind < max, "caught up {behind} roads after the head");
         stop_last(&mut up).await;
         let head = up[0].0.index();
         reach(&up[0].0, head + 20).await;

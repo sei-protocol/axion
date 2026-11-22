@@ -14,7 +14,8 @@ use crate::signature;
 
 /// Roads one validator's votes are held for: twice as many as an executor
 /// runs past its last AppQC, so an honest validator never reaches it.
-const MAX_HELD: usize = 4096;
+/// Tests scale it down so an outage past it fits in one.
+pub(crate) const MAX_HELD: usize = if cfg!(test) { 128 } else { 4096 };
 
 /// This validator's vote for the app hash it reached executing `road`. The
 /// caller signs only once the executed road is durable.

@@ -56,6 +56,7 @@ mod disk;
 mod epochs;
 mod genesis;
 mod history;
+mod hosts;
 mod import;
 mod metrics;
 mod priority;
@@ -88,7 +89,9 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer h
                      --upgrades FILE replaces the built-in upgrade names with those in FILE, one per line or \
                      comma-separated. Seth applies each as an upgrade that changes nothing it executes, so list only \
                      such upgrades. --lane-vote-epoch casts and accepts lane votes that carry their epoch \
-                     index, which every committee member must agree on.";
+                     index, which every committee member must agree on. --cpu-profile answers CPU profiles to \
+                     callers on a loopback address, so a proxy on the same host that forwards to 127.0.0.1 must \
+                     not forward /debug/pprof/profile.";
 /// Roads of history kept without `--history`: sei-chain's default
 /// `LookbackWindow` in `sei-db/config/gc_config.go`, 12 hours at 100 blocks/s.
 const HISTORY: u64 = 12 * 60 * 60 * 100;

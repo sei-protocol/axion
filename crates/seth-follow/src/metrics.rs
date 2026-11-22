@@ -9,11 +9,13 @@ use seth_executor::{Path, RECOVERED};
 use seth_validator::node::{Heard, Node};
 use seth_validator::stats::{Actor, LockTimes, Signed, Stats};
 
+use crate::hosts::Hosts;
 use crate::recorder::Recorder;
 use crate::threads::{ThreadCpu, POOLS};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
 
 /// How far behind wall-clock time the last executed road may be for
 /// `/readyz` to answer that the follower is in sync.
@@ -962,22 +964,41 @@ fn peer_rows(heard: Vec<([u8; 32], Heard)>) -> String {
     messages + &connected + &quiet
 }
 
+/// Connections [`serve`] answers at once.
+const CONNECTIONS: usize = 64;
+/// Connections [`serve`] answers at once from one host.
+const CONNECTIONS_PER_HOST: usize = 8;
+/// How long a connection to [`serve`] has to send its request, and then to
+/// take the answer.
+const EXCHANGE: Duration = Duration::from_secs(5);
+
 /// Answers HTTP requests on `listener`: `/metrics` with the metrics,
 /// `/healthz` while the process runs and `/readyz` while it is in sync,
 /// with AppQCs checking roads within `keep` of the next. If `profiling`,
 /// `/debug/pprof/profile?seconds=N` also answers a CPU profile to a caller
 /// on a loopback address that connected to one. A local proxy that forwards
 /// to the pod address does not pass, but one that forwards to 127.0.0.1 does.
+/// It answers at most [`CONNECTIONS`] at once, [`CONNECTIONS_PER_HOST`] of
+/// them from one host, and closes any more on accept.
 pub async fn serve(listener: TcpListener, keep: u64, profiling: bool) {
+    let open = Arc::new(Semaphore::new(CONNECTIONS));
+    let hosts = Hosts::new(CONNECTIONS_PER_HOST);
     loop {
         let Ok((mut conn, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
+        let Some(place) = hosts.admit(peer) else {
+            continue;
+        };
+        let Ok(permit) = open.clone().try_acquire_owned() else {
+            continue;
+        };
         tokio::spawn(async move {
+            let _held = (place, permit);
             let mut request = [0; 1024];
             let read = read_request(&mut conn, &mut request);
-            let n = match tokio::time::timeout(Duration::from_secs(5), read).await {
+            let n = match tokio::time::timeout(EXCHANGE, read).await {
                 Ok(n) if n > 0 => n,
                 _ => return,
             };
@@ -998,8 +1019,11 @@ pub async fn serve(listener: TcpListener, keep: u64, profiling: bool) {
                  Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            let _ = conn.write_all(response.as_bytes()).await;
-            let _ = conn.shutdown().await;
+            let answer = async {
+                let _ = conn.write_all(response.as_bytes()).await;
+                let _ = conn.shutdown().await;
+            };
+            let _ = tokio::time::timeout(EXCHANGE, answer).await;
         });
     }
 }
@@ -1137,6 +1161,45 @@ mod tests {
             "405 Method Not Allowed"
         );
         assert_eq!(status("garbage", true), "405 Method Not Allowed");
+    }
+
+    #[tokio::test]
+    async fn answers_at_most_its_connections_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, 10, false));
+        let connect = |host: u8| async move {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind(([127, 0, 0, host], 0).into()).unwrap();
+            socket.connect(addr).await.unwrap()
+        };
+        let healthz = |host| async move {
+            let mut conn = connect(host).await;
+            conn.write_all(b"GET /healthz HTTP/1.1\r\n").await.unwrap();
+            let mut answer = Vec::new();
+            let _ = conn.read_to_end(&mut answer).await;
+            answer.starts_with(b"HTTP/1.1 200 OK")
+        };
+        let mut idle = Vec::new();
+        for _ in 0..CONNECTIONS_PER_HOST {
+            idle.push(connect(1).await);
+        }
+        assert!(!healthz(1).await);
+        for host in 2..=CONNECTIONS / CONNECTIONS_PER_HOST {
+            for _ in 0..CONNECTIONS_PER_HOST {
+                idle.push(connect(host as u8).await);
+            }
+        }
+        assert!(!healthz(100).await);
+        drop(idle.pop());
+        let answered = async {
+            while !healthz(100).await {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), answered)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

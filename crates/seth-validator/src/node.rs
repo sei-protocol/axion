@@ -3038,6 +3038,13 @@ mod tests {
             }],
         };
         let refused = |r: &Result<()>| r.as_ref().is_err_and(seth_p2p::serve::is_refused);
+        let mut later = qc.clone();
+        let header = later.vote.as_mut().and_then(|v| v.header.as_mut()).unwrap();
+        header.epoch_index = Some(index + 1);
+        for _ in 0..64 {
+            n.take_commit_qc(peer.key, later.clone()).unwrap();
+        }
+        assert_eq!(bad_signatures(&n).0[Signed::CommitQc as usize], 0);
         let taken = (0..64)
             .take_while(|_| !refused(&n.take_commit_qc(peer.key, qc.clone())))
             .count();

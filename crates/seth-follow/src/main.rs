@@ -93,7 +93,8 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer h
                      comma-separated. Seth applies each as an upgrade that changes nothing it executes, so list only \
                      such upgrades. --seid-main speaks the Autobahn field numbering of seid main, where lane votes \
                      carry their epoch index, and implies --lane-vote-epoch and --epoch-registry-from the first \
-                     road; without it, Seth speaks the numbering of the running Giga networks. --epoch-registry-from ROAD writes the epoch registry row into the state from \
+                     road; without it, Seth speaks the numbering of the running Giga networks. \
+                     --epoch-registry-from ROAD writes the epoch registry row into the state from \
                      ROAD, a road of epoch 0, on and takes the roads per epoch from the genesis \
                      autobahn.epoch_length, as a seid that writes the row does; without it, epochs have 108,000 \
                      roads and live only in the data directory. --lane-vote-epoch casts and accepts lane votes that carry their epoch \

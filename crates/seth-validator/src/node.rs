@@ -2557,7 +2557,8 @@ mod tests {
     }
 
     /// A member back after the others finalised hundreds of roads without it
-    /// catches up, and its app votes count again.
+    /// catches up, and then makes up a quorum with two of them: its consensus
+    /// and app votes count again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_member_back_from_an_outage_rejoins_cleanly() {
         let _one = COMMITTEE.lock().await;
@@ -2567,19 +2568,29 @@ mod tests {
         stop_last(&mut up).await;
         reach(&up[0].0, up[0].0.index() + 300).await;
         let back = net.open(3);
-        let others: Vec<_> = up.iter().map(|(n, _)| n.clone()).collect();
-        let mut tasks = join(&back, &others).await;
-        tasks.extend([feed(back.clone()), execute(back.clone())]);
+        // Its links are each other member's tasks, so stopping one ends them.
+        for (o, tasks) in &mut up {
+            tasks.extend(link(back.clone(), o.clone()).await);
+            tasks.extend(link(o.clone(), back.clone()).await);
+        }
+        let n = back.clone();
+        let _back = [
+            tokio::spawn(async move { drop(n.run().await) }),
+            feed(back.clone()),
+            execute(back.clone()),
+        ];
+        reach(&back, up[0].0.index() + 3).await;
+        stop_last(&mut up).await;
         let head = up[0].0.index();
-        reach(&back, head + 3).await;
+        reach(&up[0].0, head + 20).await;
         let checked = tokio::time::timeout(Duration::from_secs(30), async {
-            while back.lock().app.next() <= head {
+            while up[0].0.lock().app.next() <= head {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         });
         checked
             .await
-            .expect("roads finalised after the rejoin get AppQCs");
+            .expect("roads finalised with the member back get AppQCs");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

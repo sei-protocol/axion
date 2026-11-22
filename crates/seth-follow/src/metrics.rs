@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use seth_executor::{Path, RECOVERED};
 use seth_validator::node::{Heard, Node};
-use seth_validator::stats::{LockTimes, Signed, Stats};
+use seth_validator::stats::{Actor, LockTimes, Signed, Stats};
 
 use crate::recorder::Recorder;
 use crate::threads::{ThreadCpu, POOLS};
@@ -416,6 +416,7 @@ impl Metrics {
         }
         out += &build_rows(self.duty.get());
         out += &self.thread_rows();
+        out += &actor_rows();
         out += &recovery_rows();
         if let Some(calls) = seth_rpc::CALLS.get() {
             out += &rpc_rows(calls);
@@ -882,6 +883,18 @@ fn lock_rows(lock: &str, what: &str, times: &LockTimes) -> String {
         }
         let sum = nanos.load(Relaxed) as f64 / 1e9;
         out += &format!("{name}_sum {sum}\n{name}_count {count}\n");
+    }
+    out
+}
+
+/// Whether the thread of each actor started in this process still runs.
+fn actor_rows() -> String {
+    let mut out = String::from(
+        "# HELP seth_actor_up Whether the thread of each actor started in this process still runs.\n\
+         # TYPE seth_actor_up gauge\n",
+    );
+    for (actor, up) in Actor::all_up() {
+        out += &format!("seth_actor_up{{actor=\"{actor}\"}} {}\n", u8::from(up));
     }
     out
 }

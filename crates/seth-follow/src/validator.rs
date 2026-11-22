@@ -17,6 +17,7 @@ use seth_p2p::mux::Mux;
 use seth_p2p::{ed25519, tcp};
 use seth_validator::mempool::Limits;
 use seth_validator::node::{self, Config, Node};
+use seth_validator::stats::Actor;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Semaphore};
 use tokio::task::JoinHandle;
@@ -152,6 +153,7 @@ where
     std::thread::Builder::new()
         .name("seth-consensus".into())
         .spawn(move || {
+            let _up = Actor::Consensus.up();
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build();

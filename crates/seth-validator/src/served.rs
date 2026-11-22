@@ -18,6 +18,8 @@ use prost::Message;
 use seth_p2p::autobahn::{AppQc, Block, FullCommitQc};
 use seth_wal::log::{check, create_dir, Log};
 
+use crate::stats::Actor;
+
 const APP_SEGMENT_SIZE: u64 = 4 << 20;
 /// The most AppQCs held of roads no longer held.
 const KEEP_APP_QCS: usize = 8192;
@@ -185,7 +187,10 @@ impl Served {
         let (tx, rx) = sync_channel(WRITES_AHEAD);
         let thread = thread::Builder::new()
             .name("served-log".into())
-            .spawn(move || writer.run(&rx))?;
+            .spawn(move || {
+                let _up = Actor::ServedLog.up();
+                writer.run(&rx)
+            })?;
         served.writes = Some((tx, thread));
         Ok(served)
     }

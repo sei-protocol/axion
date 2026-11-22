@@ -1,0 +1,3 @@
+[profile.default]
+# Fails a hung test after 5 minutes instead of holding the job until it times out.
+slow-timeout = { period = "60s", terminate-after = 5 }

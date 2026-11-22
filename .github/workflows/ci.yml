@@ -11,6 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       SPECS_DIR: ${{ github.workspace }}/specs
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - name: Checkout seth
         uses: actions/checkout@v4
@@ -39,6 +40,14 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -47,30 +56,59 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo nextest run --workspace
 
-      - name: Run the crash tests alone
-        run: |
-          cargo test -p seth-validator --lib -- --ignored --exact \
-            node::tests::a_member_killed_mid_write_never_equivocates | tee crash.log
-          grep -q '^test result: ok. 1 passed' crash.log
-          cargo test -p seth-validator --lib -- --ignored --exact \
-            node::tests::crash_matrix::members_killed_at_each_write_keep_their_votes | tee crash.log
-          grep -q '^test result: ok. 1 passed' crash.log
-          cargo test -p seth-validator --lib -- --ignored --exact \
-            node::tests::crash_one::a_member_killed_while_the_others_finalise_catches_up | tee crash.log
-          grep -q '^test result: ok. 1 passed' crash.log
-          cargo test -p seth-validator --lib -- --ignored --exact \
-            node::tests::three_of_four_members_keep_the_full_rate | tee crash.log
-          grep -q '^test result: ok. 1 passed' crash.log
-          cargo test -p seth-follow --bin seth-follow -- --ignored --exact --test-threads=1 \
-            store::tests::resumes_a_merge_after_a_crash \
-            tests::keeps_recorded_roads_through_a_crash \
-            tests::reopens_without_a_repair_after_a_kill_mid_save | tee crash.log
-          grep -q '^test result: ok. 3 passed' crash.log
+      - name: Run doctests
+        run: cargo test --workspace --doc
 
       - name: Run conformance
         run: scripts/conformance.sh
+
+  # Runs the ignored crash tests, each in its own process as nextest runs every
+  # test, so a child forked by one never holds another's file locks.
+  crash:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - name: Checkout seth
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: false
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest
+
+      # Timed, so it runs first with nothing beside it.
+      - name: Run the full-rate test alone
+        run: |
+          set -o pipefail
+          cargo nextest run -p seth-validator -p seth-follow --run-ignored only --color never \
+            -E 'package(seth-validator) & test(=node::tests::three_of_four_members_keep_the_full_rate)' 2>&1 | tee rate.log
+          grep -Eq 'Summary .* 1 test run: 1 passed' rate.log
+
+      - name: Run the crash tests
+        run: |
+          set -o pipefail
+          cargo nextest run -p seth-validator -p seth-follow --run-ignored only --no-fail-fast --color never -E '
+            (package(seth-validator) & kind(lib) & (
+              test(=node::tests::a_member_killed_mid_write_never_equivocates)
+              | test(=node::tests::crash_matrix::members_killed_at_each_write_keep_their_votes)
+              | test(=node::tests::crash_one::a_member_killed_while_the_others_finalise_catches_up)))
+            | (package(seth-follow) & binary(seth-follow) & (
+              test(=store::tests::resumes_a_merge_after_a_crash)
+              | test(=tests::keeps_recorded_roads_through_a_crash)
+              | test(=tests::reopens_without_a_repair_after_a_kill_mid_save)))' 2>&1 | tee crash.log
+          grep -Eq 'Summary .* 6 tests run: 6 passed' crash.log
 
   # Checks dependencies against RustSec advisories, licenses and sources.
   deny:
@@ -104,6 +142,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-fuzz
         run: cargo install --locked cargo-fuzz@0.13.2
@@ -157,6 +196,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run Clippy on the lattice crate
         run: cargo clippy -p seth-lthash --all-targets --all-features -- -D warnings

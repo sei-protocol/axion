@@ -20,11 +20,14 @@ use crate::signature;
 pub const BLOCKS_PER_LANE: u64 = 60;
 
 #[derive(Debug)]
-pub struct Error(String);
+pub struct Error {
+    msg: String,
+    bad_signature: bool,
+}
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.msg)
     }
 }
 
@@ -33,7 +36,33 @@ impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
-    Err(Error(msg.into()))
+    Err(Error::new(msg))
+}
+
+impl Error {
+    fn new(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            bad_signature: false,
+        }
+    }
+
+    /// Whether the block's signature by its lane's validator failed.
+    pub fn is_bad_signature(&self) -> bool {
+        self.bad_signature
+    }
+}
+
+/// A block that `Lanes::check` passed, with its header hash.
+pub struct Checked {
+    block: SignedBlock,
+    hash: Hash,
+}
+
+impl Checked {
+    pub fn block(&self) -> &SignedBlock {
+        &self.block
+    }
 }
 
 /// What became of a block a peer sent.
@@ -139,12 +168,12 @@ impl Lanes {
             payload_hash: Some(seth_p2p::autobahn::hash(&payload).to_vec()),
             lane_id: Some(lane.id.clone()),
         };
-        let hash = block_header_hash(&header).map_err(|e| Error(e.to_string()))?;
+        let hash = block_header_hash(&header).map_err(|e| Error::new(e.to_string()))?;
         let block = Block {
             header: Some(header),
             payload: Some(payload),
         };
-        verify_block(&block, &hash).map_err(|e| Error(e.to_string()))?;
+        verify_block(&block, &hash).map_err(|e| Error::new(e.to_string()))?;
         let sig = signature(&self.seed, &msg_hash(MsgKind::LaneProposal, &block));
         let signed = SignedBlock {
             msg: Some(block),
@@ -157,6 +186,12 @@ impl Lanes {
     /// Takes a block a lane's validator sent. An invalid block, or one signed by
     /// anyone but its lane's validator, is an error and its sender misbehaved.
     pub fn push(&mut self, signed: SignedBlock) -> Result<Pushed> {
+        self.push_checked(&Self::check(signed)?)
+    }
+
+    /// Checks a block a lane's validator sent, as `push` does, for
+    /// `push_checked`.
+    pub fn check(signed: SignedBlock) -> Result<Checked> {
         let (Some(block), Some(sig)) = (&signed.msg, &signed.sig) else {
             return err("lane proposal without a block or signature");
         };
@@ -171,8 +206,8 @@ impl Lanes {
         if sig.key.as_ref().and_then(|k| k.ed25519.as_deref()) != Some(&validator[..]) {
             return err("lane proposal not signed by its lane's validator");
         }
-        let hash = block_header_hash(header).map_err(|e| Error(e.to_string()))?;
-        verify_block(block, &hash).map_err(|e| Error(e.to_string()))?;
+        let hash = block_header_hash(header).map_err(|e| Error::new(e.to_string()))?;
+        verify_block(block, &hash).map_err(|e| Error::new(e.to_string()))?;
         let sig: [u8; 64] = match sig.sig.as_deref().map(TryInto::try_into) {
             Some(Ok(s)) => s,
             _ => return err("malformed lane proposal signature"),
@@ -183,8 +218,24 @@ impl Lanes {
             &msg_hash(MsgKind::LaneProposal, block),
             &sig,
         ) {
-            return err("bad lane proposal signature");
+            return Err(Error {
+                msg: "bad lane proposal signature".into(),
+                bad_signature: true,
+            });
         }
+        Ok(Checked {
+            block: signed,
+            hash,
+        })
+    }
+
+    /// Takes a block that `check` passed.
+    pub fn push_checked(&mut self, checked: &Checked) -> Result<Pushed> {
+        let header = checked.block.msg.as_ref().and_then(|b| b.header.as_ref());
+        let Some((header, id)) = header.and_then(|h| Some((h, h.lane_id.as_ref()?))) else {
+            return err("block without a lane");
+        };
+        let validator = lane_key(id)?;
         let Some(lane) = self.lanes.get_mut(&validator) else {
             return Ok(Pushed::Dropped);
         };
@@ -207,7 +258,7 @@ impl Lanes {
         {
             return Ok(Pushed::Dropped);
         }
-        lane.blocks.push_back((hash, signed));
+        lane.blocks.push_back((checked.hash, checked.block.clone()));
         Ok(Pushed::Added)
     }
 

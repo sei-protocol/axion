@@ -190,7 +190,7 @@ impl Committee {
                 bail!("duplicate signature");
             }
             if !ed25519::verify(&k, Some(TAG), hash, &bytes(&s.sig, "sig")?) {
-                bail!("bad signature");
+                return Err(Error::bad_signature("bad signature"));
             }
             signers.push(k);
             weight += m.weight;

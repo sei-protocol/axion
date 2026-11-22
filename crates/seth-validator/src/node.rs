@@ -1577,7 +1577,7 @@ impl Node {
             self.take_lane_votes(&mux, peer),
             self.take_app_votes(&mux, peer),
             self.take_app_qcs(&mux),
-            self.take_commit_qcs(&mux),
+            self.take_commit_qcs(&mux, peer),
             self.fill_from(&mux),
         )
         .map(drop);
@@ -1894,19 +1894,33 @@ impl Node {
         self.keep_app_qcs(&st, Some(qc));
     }
 
-    async fn take_commit_qcs(&self, mux: &Mux) -> Result<()> {
+    async fn take_commit_qcs(&self, mux: &Mux, peer: [u8; 32]) -> Result<()> {
         let s = giga::stream_commit_qcs(mux).await?;
         loop {
-            let qc = s.recv_msg::<CommitQc>().await?;
-            let mut st = self.lock();
-            let step = match road_of(&qc) {
-                Some(road) if road >= st.epoch.next_road => self.leap(&mut st, road, qc)?,
-                _ => st.consensus.on_commit_qc(qc).ok(),
-            };
-            if let Some(step) = step {
-                self.handle(&mut st, step)?;
-            }
+            self.take_commit_qc(peer, s.recv_msg::<CommitQc>().await?)?;
         }
+    }
+
+    /// Takes a peer's CommitQC. Unlike votes, it is verified under the state
+    /// lock: every peer sends the same one, and the first to verify it
+    /// leaves its signatures remembered for the rest.
+    fn take_commit_qc(&self, peer: [u8; 32], qc: CommitQc) -> Result<()> {
+        let mut st = self.lock();
+        let step = match road_of(&qc) {
+            Some(road) if road >= st.epoch.next_road => self.leap(&mut st, road, qc)?,
+            _ => match st.consensus.on_commit_qc(qc) {
+                Ok(step) => Some(step),
+                Err(e) if e.is_bad_signature() => {
+                    self.refuse(&mut st, peer, Signed::CommitQc)?;
+                    None
+                }
+                Err(_) => None,
+            },
+        };
+        if let Some(step) = step {
+            self.handle(&mut st, step)?;
+        }
+        Ok(())
     }
 
     async fn send_to(&self, mux: &Mux) -> Result<()> {
@@ -1950,13 +1964,20 @@ impl Node {
     /// Holds a peer's lane block once the blocks before it are held. Its sync
     /// and vote run on their own task, which a dropped peer stream cannot cancel.
     async fn take_block(self: &Arc<Self>, block: SignedBlock) -> Result<()> {
+        let checked = Lanes::check(block).map_err(|e| {
+            if !e.is_bad_signature() {
+                return other(e);
+            }
+            Stats::bump(&self.stats.bad_signatures[Signed::LaneBlock as usize]);
+            seth_p2p::serve::refused(e.to_string())
+        })?;
         loop {
             let mut changed = self.changed.subscribe();
             let written = {
                 let mut st = self.lock();
-                match st.lanes.push(block.clone()).map_err(other)? {
+                match st.lanes.push_checked(&checked).map_err(other)? {
                     Pushed::Added => {
-                        let header = block.msg.as_ref().and_then(|b| b.header.as_ref());
+                        let header = checked.block().msg.as_ref().and_then(|b| b.header.as_ref());
                         let lane = header
                             .and_then(lane_of)
                             .ok_or_else(|| other("block without a lane"))?;
@@ -1968,7 +1989,7 @@ impl Node {
                             self.persister.at(Point::LaneRoll)?;
                         }
                         self.persister.at(Point::LaneAppend)?;
-                        Some((Self::write(&mut blocks, &block)?, before, done))
+                        Some((Self::write(&mut blocks, checked.block())?, before, done))
                     }
                     Pushed::Dropped => return Ok(()),
                     Pushed::Later => None,
@@ -2971,7 +2992,7 @@ mod tests {
         }
     }
 
-    fn bad_signatures(n: &Node) -> ([u64; 3], u64) {
+    fn bad_signatures(n: &Node) -> ([u64; Signed::NAMES.len()], u64) {
         let s = n.stats();
         (
             s.bad_signatures.each_ref().map(|a| a.load(Relaxed)),
@@ -3046,8 +3067,67 @@ mod tests {
             .unwrap()
             .unwrap();
         let (classes, closed) = bad_signatures(&n);
-        assert!(classes.iter().all(|&c| c > 0));
+        assert!(classes[..=Signed::Consensus as usize]
+            .iter()
+            .all(|&c| c > 0));
         assert_eq!(closed, 1);
+    }
+
+    #[tokio::test]
+    async fn commit_qcs_and_blocks_whose_signatures_fail_are_refused() {
+        use seth_p2p::autobahn::{CommitVote, PublicKey, RoadBlockHeader, Signature, Timestamp};
+        let net = Net::new();
+        let (n, peer) = (net.open(0), net.open(1));
+        let index = n.lock().epoch.index;
+        let qc = CommitQc {
+            vote: Some(CommitVote {
+                header: Some(RoadBlockHeader {
+                    timestamp: Some(Timestamp {
+                        seconds: Some(0),
+                        nanos: Some(0),
+                    }),
+                    lane_ranges: Vec::new(),
+                    epoch_index: Some(index),
+                    index: Some(0),
+                }),
+                view_number: Some(0),
+            }),
+            sigs: vec![Signature {
+                key: Some(PublicKey {
+                    ed25519: Some(peer.key.to_vec()),
+                }),
+                sig: Some(vec![0; 64]),
+            }],
+        };
+        let refused = |r: &Result<()>| r.as_ref().is_err_and(seth_p2p::serve::is_refused);
+        let mut later = qc.clone();
+        let header = later.vote.as_mut().and_then(|v| v.header.as_mut()).unwrap();
+        header.epoch_index = Some(index + 1);
+        for _ in 0..64 {
+            n.take_commit_qc(peer.key, later.clone()).unwrap();
+        }
+        assert_eq!(bad_signatures(&n).0[Signed::CommitQc as usize], 0);
+        let taken = (0..64)
+            .take_while(|_| !refused(&n.take_commit_qc(peer.key, qc.clone())))
+            .count();
+        assert!((BAD_SIGNATURES as usize..64).contains(&taken));
+
+        let block = {
+            let mut st = peer.lock();
+            let payload = peer.lock_mempool().seal(SystemTime::now());
+            st.lanes.produce(payload).unwrap()
+        };
+        let mut unsigned = block.clone();
+        unsigned.sig = None;
+        let r = n.take_block(unsigned).await;
+        assert!(r.is_err() && !refused(&r));
+        let mut forged = block;
+        forged.sig.as_mut().unwrap().sig = Some(vec![0; 64]);
+        assert!(refused(&n.take_block(forged).await));
+
+        let (classes, _) = bad_signatures(&n);
+        assert_eq!(classes[Signed::LaneBlock as usize], 1);
+        assert!(classes[Signed::CommitQc as usize] > BAD_SIGNATURES as u64);
     }
 
     /// Votes for other epochs, from signers outside the committee, or found
@@ -3093,7 +3173,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(bad_signatures(&n), ([0; 3], 0));
+        assert_eq!(bad_signatures(&n), ([0; Signed::NAMES.len()], 0));
     }
 
     #[tokio::test]

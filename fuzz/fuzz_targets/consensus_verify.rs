@@ -51,10 +51,10 @@ fuzz_target!(|data: &[u8]| {
         }),
         4 => check(data, |m: &SignedAppVote| drop(verify_app_vote(m, ep))),
         5 => check(data, |m: &LaneQc| drop(verify_lane_qc(m, ep))),
-        6 => check(data, |m: &SignedBlockHeader| {
-            drop(verify_lane_vote(m, &ep.committee))
+        6 => check(data, |m: &SignedLaneVote| drop(verify_lane_vote(m, ep))),
+        7 => check(data, |m: &SignedLaneVote| {
+            drop(lane_vote_signer(m, &ep.committee))
         }),
-        7 => check(data, |m: &SignedLaneVote| drop(verify_lane_vote_v2(m, ep))),
         8 => check(data, |m: &SignedPrepareVote| {
             drop(verify_prepare_vote(m, ep))
         }),

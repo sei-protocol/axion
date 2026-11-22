@@ -1,12 +1,9 @@
 //! Autobahn messages as the live network encodes them. Fields are encoded in
 //! tag order, so prost's encoding of a decoded message is the canonical
-//! encoding Autobahn hashes and signs. The messages that seid main renumbered
-//! take their field numbers from the process's [`Wire`].
+//! encoding Autobahn hashes and signs.
 
 use prost::Message;
 use sha2::{Digest, Sha256};
-
-use crate::wire::{self, renumbered, Wire};
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Timestamp {
@@ -38,25 +35,16 @@ pub struct Signature {
     pub sig: Option<Vec<u8>>,
 }
 
-renumbered! {
-    pub struct BlockHeader {
-        pub lane_id: Option<LaneId>,
-        pub block_number: Option<u64>,
-        pub parent_hash: Option<Vec<u8>>,
-        pub payload_hash: Option<Vec<u8>>,
-    }
-    giga0 {
-        block_number: uint64 = 2,
-        parent_hash: bytes = 3,
-        payload_hash: bytes = 4,
-        lane_id: message = 5,
-    }
-    seid_main {
-        lane_id: message = 1,
-        block_number: uint64 = 2,
-        parent_hash: bytes = 3,
-        payload_hash: bytes = 4,
-    }
+#[derive(Clone, PartialEq, Message)]
+pub struct BlockHeader {
+    #[prost(message, optional, tag = "1")]
+    pub lane_id: Option<LaneId>,
+    #[prost(uint64, optional, tag = "2")]
+    pub block_number: Option<u64>,
+    #[prost(bytes = "vec", optional, tag = "3")]
+    pub parent_hash: Option<Vec<u8>>,
+    #[prost(bytes = "vec", optional, tag = "4")]
+    pub payload_hash: Option<Vec<u8>>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -91,25 +79,16 @@ pub struct LaneRange {
     pub lane_id: Option<LaneId>,
 }
 
-renumbered! {
-    pub struct RoadBlockHeader {
-        pub timestamp: Option<Timestamp>,
-        pub lane_ranges: Vec<LaneRange>,
-        pub epoch_index: Option<u64>,
-        pub index: Option<u64>,
-    }
-    giga0 {
-        timestamp: message = 1,
-        lane_ranges: messages = 2,
-        epoch_index: uint64 = 3,
-        index: uint64 = 4,
-    }
-    seid_main {
-        timestamp: message = 1,
-        lane_ranges: messages = 2,
-        epoch_index: uint64 = 3,
-        index: uint64 = 5,
-    }
+#[derive(Clone, PartialEq, Message)]
+pub struct RoadBlockHeader {
+    #[prost(message, optional, tag = "1")]
+    pub timestamp: Option<Timestamp>,
+    #[prost(message, repeated, tag = "2")]
+    pub lane_ranges: Vec<LaneRange>,
+    #[prost(uint64, optional, tag = "3")]
+    pub epoch_index: Option<u64>,
+    #[prost(uint64, optional, tag = "5")]
+    pub index: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -128,37 +107,22 @@ pub struct CommitQc {
     pub vote: Option<CommitVote>,
 }
 
-renumbered! {
-    pub struct FullCommitQc {
-        pub qc: Option<CommitQc>,
-        pub headers: Vec<BlockHeader>,
-    }
-    giga0 {
-        qc: message = 1,
-        headers: messages = 2,
-    }
-    seid_main {
-        qc: message = 1,
-        headers: messages = 3,
-    }
+#[derive(Clone, PartialEq, Message)]
+pub struct FullCommitQc {
+    #[prost(message, optional, tag = "1")]
+    pub qc: Option<CommitQc>,
+    #[prost(message, repeated, tag = "3")]
+    pub headers: Vec<BlockHeader>,
 }
 
-renumbered! {
-    pub struct AppProposal {
-        pub road_index: Option<u64>,
-        pub app_hash: Option<Vec<u8>>,
-        pub epoch_index: Option<u64>,
-    }
-    giga0 {
-        road_index: uint64 = 2,
-        app_hash: bytes = 3,
-        epoch_index: uint64 = 4,
-    }
-    seid_main {
-        app_hash: bytes = 3,
-        epoch_index: uint64 = 4,
-        road_index: uint64 = 7,
-    }
+#[derive(Clone, PartialEq, Message)]
+pub struct AppProposal {
+    #[prost(bytes = "vec", optional, tag = "3")]
+    pub app_hash: Option<Vec<u8>>,
+    #[prost(uint64, optional, tag = "4")]
+    pub epoch_index: Option<u64>,
+    #[prost(uint64, optional, tag = "7")]
+    pub road_index: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -169,42 +133,26 @@ pub struct AppQc {
     pub sigs: Vec<Signature>,
 }
 
-renumbered! {
-    /// A road block and the AppQC of the state after it, as sei-chain writes it
-    /// beside a FlatKV snapshot.
-    pub struct StateSyncProof {
-        pub commit_qc: Option<FullCommitQc>,
-        pub lane_blocks: Vec<Block>,
-        pub app_qc: Option<AppQc>,
-    }
-    giga0 {
-        commit_qc: message = 1,
-        lane_blocks: messages = 2,
-        app_qc: message = 3,
-    }
-    seid_main {
-        commit_qc: message = 1,
-        app_qc: message = 3,
-        lane_blocks: messages = 4,
-    }
+/// A road block and the AppQC of the state after it, as sei-chain writes it
+/// beside a FlatKV snapshot.
+#[derive(Clone, PartialEq, Message)]
+pub struct StateSyncProof {
+    #[prost(message, optional, tag = "1")]
+    pub commit_qc: Option<FullCommitQc>,
+    #[prost(message, optional, tag = "3")]
+    pub app_qc: Option<AppQc>,
+    #[prost(message, repeated, tag = "4")]
+    pub lane_blocks: Vec<Block>,
 }
 
-renumbered! {
-    pub struct View {
-        pub index: Option<u64>,
-        pub number: Option<u64>,
-        pub epoch_index: Option<u64>,
-    }
-    giga0 {
-        index: uint64 = 1,
-        number: uint64 = 2,
-        epoch_index: uint64 = 3,
-    }
-    seid_main {
-        number: uint64 = 2,
-        epoch_index: uint64 = 3,
-        index: uint64 = 4,
-    }
+#[derive(Clone, PartialEq, Message)]
+pub struct View {
+    #[prost(uint64, optional, tag = "2")]
+    pub number: Option<u64>,
+    #[prost(uint64, optional, tag = "3")]
+    pub epoch_index: Option<u64>,
+    #[prost(uint64, optional, tag = "4")]
+    pub index: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -245,7 +193,6 @@ macro_rules! signed {
 
 signed! {
     SignedBlock(Block);
-    SignedBlockHeader(BlockHeader);
     SignedLaneVote(LaneVote);
     SignedProposal(Proposal);
     SignedPrepareVote(PrepareVote);
@@ -263,32 +210,19 @@ pub struct LaneVote {
     pub header: Option<BlockHeader>,
 }
 
-renumbered! {
-    /// A LaneQC carries `vote` (a bare header) or, in the epoch-indexed format,
-    /// `vote_v2`, the only one seid main has.
-    pub struct LaneQc {
-        pub vote: Option<BlockHeader>,
-        pub sigs: Vec<Signature>,
-        pub vote_v2: Option<LaneVote>,
-    }
-    giga0 {
-        vote: message = 1,
-        sigs: messages = 2,
-        vote_v2: message = 3,
-    }
-    seid_main {
-        sigs: messages = 2,
-        vote_v2: message = 4,
-    }
+/// A lane quorum's votes for one lane block.
+#[derive(Clone, PartialEq, Message)]
+pub struct LaneQc {
+    #[prost(message, repeated, tag = "2")]
+    pub sigs: Vec<Signature>,
+    #[prost(message, optional, tag = "4")]
+    pub vote: Option<LaneVote>,
 }
 
 impl LaneQc {
-    /// The header the QC certifies, in either format.
+    /// The header the QC certifies.
     pub fn header(&self) -> Option<&BlockHeader> {
-        match &self.vote_v2 {
-            Some(v) => v.header.as_ref(),
-            None => self.vote.as_ref(),
-        }
+        self.vote.as_ref()?.header.as_ref()
     }
 }
 
@@ -349,20 +283,12 @@ pub enum Consensus {
     CommitVote(SignedCommitVote),
 }
 
-renumbered! {
-    #[derive(Copy)]
-    pub struct LaneBlockPos {
-        pub index: Option<u64>,
-        pub offset: Option<u64>,
-    }
-    giga0 {
-        index: uint64 = 1,
-        offset: uint64 = 2,
-    }
-    seid_main {
-        offset: uint64 = 2,
-        index: uint64 = 3,
-    }
+#[derive(Clone, Copy, PartialEq, Message)]
+pub struct LaneBlockPos {
+    #[prost(uint64, optional, tag = "2")]
+    pub offset: Option<u64>,
+    #[prost(uint64, optional, tag = "3")]
+    pub index: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -371,16 +297,10 @@ pub struct GetBlockReq {
     pub pos: Option<LaneBlockPos>,
 }
 
-renumbered! {
-    pub struct GetBlockResp {
-        pub block: Option<Block>,
-    }
-    giga0 {
-        block: message = 1,
-    }
-    seid_main {
-        block: message = 2,
-    }
+#[derive(Clone, PartialEq, Message)]
+pub struct GetBlockResp {
+    #[prost(message, optional, tag = "2")]
+    pub block: Option<Block>,
 }
 
 /// Asks for every QC from road index `next_block` on.
@@ -400,32 +320,20 @@ pub fn hash(msg: &impl Message) -> Hash {
 /// The kinds of signed message, each a field of the `Msg` oneof.
 #[derive(Clone, Copy)]
 pub enum MsgKind {
-    LaneProposal = 1,
-    LaneVote = 2,
     Proposal = 3,
     TimeoutVote = 6,
     AppVote = 7,
     PrepareVote = 8,
     CommitVote = 9,
-    LaneVoteV2 = 10,
-}
-
-impl MsgKind {
-    /// The field of the `Msg` oneof that holds this kind.
-    fn tag(self) -> u32 {
-        match (wire::get(), self) {
-            (Wire::SeidMain, MsgKind::LaneProposal) => 10,
-            (Wire::SeidMain, MsgKind::LaneVoteV2) => 12,
-            (_, kind) => kind as u32,
-        }
-    }
+    LaneProposal = 10,
+    LaneVote = 12,
 }
 
 /// The hash validators sign: that of `msg` wrapped in the `Msg` oneof.
 pub fn msg_hash(kind: MsgKind, msg: &impl Message) -> Hash {
     let mut buf = Vec::with_capacity(msg.encoded_len() + 11);
     prost::encoding::encode_key(
-        kind.tag(),
+        kind as u32,
         prost::encoding::WireType::LengthDelimited,
         &mut buf,
     );

@@ -12,4 +12,3 @@ pub mod secret;
 pub mod serve;
 pub mod tcp;
 pub mod verify;
-pub mod wire;

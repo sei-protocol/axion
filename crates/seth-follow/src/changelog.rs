@@ -19,7 +19,7 @@ use seth_giga::apphash::Hash;
 use seth_giga::block::Tip;
 use seth_lthash::LtHash;
 
-use crate::storage::{self, crash, Result, Retention, Split, State};
+use crate::storage::{self, crash, Result, Retention, Split, State, OTHER_NETWORK};
 use crate::store::{array, database_byte, database_of, hashes, RedbHistory};
 use crate::Computed;
 
@@ -229,11 +229,7 @@ impl State for ChangelogState {
         let path = self.dir.join(COMMITTEE);
         match fs::read(&path) {
             Ok(saved) if saved == committee => Ok(()),
-            Ok(_) => Err(
-                "the network's committee, first road, chain ID, gas limit, --seid-main or \
-                          --epoch-registry-from differs from the one this state followed"
-                    .into(),
-            ),
+            Ok(_) => Err(OTHER_NETWORK.into()),
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
             Err(_) if !fresh => Err("the state was saved without the committee it followed; \
                                      import it again or start from an empty directory"

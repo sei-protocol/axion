@@ -24,8 +24,7 @@ use seth_p2p::mux::Mux;
 use seth_p2p::serve::{self, Votes};
 use seth_p2p::verify::{
     app_vote_signer, block_header_hash, lane_range, lane_vote_signer, verify_app_qc, verify_block,
-    verify_commit_qc, verify_full_commit_qc, verify_lane_vote, verify_lane_vote_v2, Committee,
-    Epoch, View,
+    verify_commit_qc, verify_full_commit_qc, verify_lane_vote, Committee, Epoch, View,
 };
 use seth_p2p::{ed25519, serve::Validator};
 use seth_wal::{Log, Syncer};
@@ -92,8 +91,6 @@ pub struct Config {
     pub mempool: usize,
     /// How often the member tries to propose and to produce a lane block.
     pub tick: Duration,
-    /// Cast and accept lane votes in the epoch-indexed format.
-    pub lane_vote_epoch: bool,
     /// The most bytes the finalised roads kept in memory to serve nodes
     /// outside the committee may encode to.
     pub served_bytes: usize,
@@ -149,7 +146,7 @@ impl Tally {
         vote: Vote,
         hash: Hash,
     ) {
-        let Vote { header, sig, v2 } = vote;
+        let Vote { header, sig, vote } = vote;
         let n = header.block_number.unwrap_or_default();
         let (first, votes) = self.lanes.entry(lane).or_default();
         if n < *first || n >= *first + 2 * BLOCKS_PER_LANE {
@@ -167,9 +164,8 @@ impl Tally {
         if *w >= need {
             let qcs = self.qcs.entry(lane).or_default();
             qcs.entry(n).or_insert_with(|| LaneQc {
-                vote: v2.is_none().then(|| header.clone()),
                 sigs: sigs.clone(),
-                vote_v2: v2.cloned(),
+                vote: Some(vote.clone()),
             });
         }
     }
@@ -384,7 +380,6 @@ pub struct Node {
     genesis: Timestamp,
     view_timeout: Duration,
     tick: Duration,
-    lane_vote_epoch: bool,
     state: Mutex<State>,
     /// The committee of the road being decided, apart from `state` so routing
     /// a sender never waits for consensus. Replaced while `state` is held, as
@@ -431,16 +426,12 @@ pub struct Node {
 struct Vote<'a> {
     header: &'a BlockHeader,
     sig: &'a Signature,
-    /// The vote, in the epoch-indexed format.
-    v2: Option<&'a autobahn::LaneVote>,
+    vote: &'a autobahn::LaneVote,
 }
 
-/// The header `v` votes for, in either format.
+/// The header `v` votes for.
 fn vote_header(v: &LaneVote) -> Option<&BlockHeader> {
-    match &v.lane_vote_v3 {
-        Some(s) => s.msg.as_ref()?.header.as_ref(),
-        None => v.lane_vote.as_ref()?.msg.as_ref(),
-    }
+    v.lane_vote.as_ref()?.msg.as_ref()?.header.as_ref()
 }
 
 fn other(e: impl ToString) -> Error {
@@ -746,7 +737,7 @@ impl Node {
         for b in held.into_iter().flat_map(|(_, l)| l.blocks) {
             if lanes.push(b.clone()).map_err(other)? == Pushed::Added {
                 let header = b.msg.and_then(|b| b.header).unwrap_or_default();
-                lane_votes.push(lanes.vote(&header, cfg.lane_vote_epoch.then_some(epoch.index)));
+                lane_votes.push(lanes.vote(&header, epoch.index));
             }
         }
         let consensus = Consensus::new(
@@ -799,7 +790,6 @@ impl Node {
             epochs: cfg.epochs,
             genesis: cfg.genesis,
             view_timeout: cfg.view_timeout,
-            lane_vote_epoch: cfg.lane_vote_epoch,
             tick: cfg.tick,
             state: Mutex::new(state),
             committee,
@@ -1216,7 +1206,7 @@ impl Node {
             let qc = st.app.push(&v).ok().flatten();
             self.keep_app_qcs(st, qc);
         }
-        let revote = self.lane_vote_epoch && epoch.index != st.epoch.index;
+        let revote = epoch.index != st.epoch.index;
         *self
             .committee
             .write()
@@ -1239,7 +1229,7 @@ impl Node {
         let index = st.epoch.index;
         for v in std::mem::take(&mut st.lane_votes) {
             if let Some(header) = vote_header(&v) {
-                let v = st.lanes.vote(header, Some(index));
+                let v = st.lanes.vote(header, index);
                 self.vote(st, v);
             }
         }
@@ -1272,22 +1262,20 @@ impl Node {
     /// epoch until this member enters it; any other is dropped.
     fn count(&self, st: &mut State, v: &LaneVote, checked: Option<Checked<([u8; 32], Hash)>>) {
         let c = &st.epoch.committee;
-        let (header, sig, v2) = match (self.lane_vote_epoch, &v.lane_vote_v3, &v.lane_vote) {
-            (true, Some(s), _) => {
-                let msg = s.msg.as_ref();
-                if msg.and_then(|m| m.epoch_index) == Some(st.epoch.index + 1) {
-                    if st.early_votes.len() == KEEP_EARLY_VOTES {
-                        st.early_votes.pop_front();
-                    }
-                    st.early_votes.push_back(v.clone());
-                    return;
-                }
-                (msg.and_then(|m| m.header.as_ref()), s.sig.as_ref(), msg)
-            }
-            (false, _, Some(s)) => (s.msg.as_ref(), s.sig.as_ref(), None),
-            _ => return,
+        let Some(s) = &v.lane_vote else {
+            return;
         };
-        let (Some(header), Some(sig)) = (header, sig) else {
+        let Some(vote) = &s.msg else {
+            return;
+        };
+        if vote.epoch_index == Some(st.epoch.index + 1) {
+            if st.early_votes.len() == KEEP_EARLY_VOTES {
+                st.early_votes.pop_front();
+            }
+            st.early_votes.push_back(v.clone());
+            return;
+        }
+        let (Some(header), Some(sig)) = (&vote.header, &s.sig) else {
             return;
         };
         let Some(lane) = lane_of(header) else {
@@ -1297,23 +1285,16 @@ impl Node {
         if c.member(&lane).is_none_or(|m| Some(m.joined) != joined) {
             return;
         }
-        let verified = match (&v.lane_vote_v3, self.current(checked)) {
-            (_, Some(Err(_))) => return,
-            (Some(s), Some(Ok(k)))
-                if self.lane_vote_epoch
-                    && s.msg.as_ref().and_then(|m| m.epoch_index) == Some(st.epoch.index) =>
-            {
-                Ok(k)
-            }
-            (Some(s), _) if self.lane_vote_epoch => verify_lane_vote_v2(s, &st.epoch),
-            (_, Some(Ok(k))) => Ok(k),
-            _ => verify_lane_vote(v.lane_vote.as_ref().expect("matched above"), c),
+        let verified = match self.current(checked) {
+            Some(Err(_)) => return,
+            Some(Ok(k)) if vote.epoch_index == Some(st.epoch.index) => Ok(k),
+            _ => verify_lane_vote(s, &st.epoch),
         };
         let Ok((signer, hash)) = verified else {
             return;
         };
         let weight = c.member(&signer).map_or(0, |m| m.weight);
-        let vote = Vote { header, sig, v2 };
+        let vote = Vote { header, sig, vote };
         st.tally
             .push(lane, signer, weight, c.faulty() + 1, vote, hash);
     }
@@ -1351,9 +1332,7 @@ impl Node {
             .block(&lane, n)
             .and_then(|b| b.msg.as_ref()?.header.as_ref());
         if held == Some(header) {
-            let v = st
-                .lanes
-                .vote(header, self.lane_vote_epoch.then_some(st.epoch.index));
+            let v = st.lanes.vote(header, st.epoch.index);
             self.vote(st, v);
         }
         self.bump(st);
@@ -1811,17 +1790,12 @@ impl Node {
     /// lock is taken, so that `count` need not.
     fn check_lane_vote(&self, v: &LaneVote) -> Option<Checked<([u8; 32], Hash)>> {
         let committee = self.committee();
-        let signed = match (self.lane_vote_epoch, &v.lane_vote_v3, &v.lane_vote) {
-            (true, Some(s), _) => {
-                let epoch = (*self.view.borrow())?.epoch;
-                if s.msg.as_ref().and_then(|m| m.epoch_index) != Some(epoch) {
-                    return None;
-                }
-                lane_vote_signer(s, &committee)
-            }
-            (false, _, Some(s)) => verify_lane_vote(s, &committee),
-            _ => return None,
-        };
+        let s = v.lane_vote.as_ref()?;
+        let epoch = (*self.view.borrow())?.epoch;
+        if s.msg.as_ref().and_then(|m| m.epoch_index) != Some(epoch) {
+            return None;
+        }
+        let signed = lane_vote_signer(s, &committee);
         Some(Checked { committee, signed })
     }
 
@@ -2349,7 +2323,6 @@ mod tests {
         dirs: Vec<PathBuf>,
         _temp: Option<tempfile::TempDir>,
         pace: Duration,
-        lane_vote_epoch: bool,
         served_bytes: usize,
     }
 
@@ -2382,7 +2355,6 @@ mod tests {
                 _temp: None,
                 seeds,
                 pace: Duration::ZERO,
-                lane_vote_epoch: false,
                 served_bytes: usize::MAX,
             }
             .in_temp()
@@ -2430,7 +2402,6 @@ mod tests {
                 },
                 mempool: 1000,
                 tick: Duration::from_millis(20),
-                lane_vote_epoch: self.lane_vote_epoch,
                 served_bytes: self.served_bytes,
                 served_disk_roads: u64::MAX,
                 served_disk_bytes: u64::MAX,
@@ -2674,10 +2645,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn epoch_indexed_votes_finalise_lane_blocks_in_later_epochs() {
+    async fn votes_finalise_lane_blocks_in_later_epochs() {
         let _one = COMMITTEE.lock().await;
-        let mut net = Net::with_epochs(2);
-        net.lane_vote_epoch = true;
+        let net = Net::with_epochs(2);
         let up = start(&net, 0..4).await;
         let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
         let (n, lane) = (&up[0].0, up[0].0.key);
@@ -3026,7 +2996,7 @@ mod tests {
                 parent_hash: Some(vec![0; 32]),
                 payload_hash: Some(vec![0; 32]),
             };
-            let v = st.lanes.vote(&header, None);
+            let v = st.lanes.vote(&header, st.epoch.index);
             n.count(&mut st, &v, None);
             st.tally
                 .lanes
@@ -3040,8 +3010,7 @@ mod tests {
 
     #[tokio::test]
     async fn votes_checked_before_the_lock_stand_while_their_committee_is_current() {
-        let mut net = Net::new();
-        net.lane_vote_epoch = true;
+        let net = Net::new();
         let (n, peer) = (net.open(0), net.open(1));
         let header = BlockHeader {
             lane_id: Some(lane_id(&n.key, 0)),
@@ -3050,13 +3019,9 @@ mod tests {
             payload_hash: Some(vec![0; 32]),
         };
         let index = n.lock().epoch.index;
-        let good = peer.lock().lanes.vote(&header, Some(index));
+        let good = peer.lock().lanes.vote(&header, index);
         let mut bad = good.clone();
-        let sig = bad
-            .lane_vote_v3
-            .as_mut()
-            .and_then(|s| s.sig.as_mut())
-            .unwrap();
+        let sig = bad.lane_vote.as_mut().and_then(|s| s.sig.as_mut()).unwrap();
         sig.sig = Some(vec![0; 64]);
         let signer = (peer.key, block_header_hash(&header).unwrap());
         let stale = Arc::new((*n.committee()).clone());
@@ -3069,7 +3034,7 @@ mod tests {
                 signed,
             })
         }
-        let v3 = |v: &LaneVote| v.lane_vote_v3.clone().unwrap();
+        let v3 = |v: &LaneVote| v.lane_vote.clone().unwrap();
         let refused = || lane_vote_signer(&v3(&bad), &n.committee());
         let mut st = n.lock();
         let counted = |st: &State| {
@@ -3138,8 +3103,7 @@ mod tests {
         use seth_p2p::autobahn::{
             PrepareVote, PublicKey, RoadBlockHeader, Signature, SignedPrepareVote, Timestamp,
         };
-        let mut net = Net::new();
-        net.lane_vote_epoch = true;
+        let net = Net::new();
         let (n, peer) = (net.open(0), net.open(1));
         let index = n.lock().epoch.index;
         n.view.send_replace(Some(seth_p2p::verify::View {
@@ -3148,8 +3112,8 @@ mod tests {
             number: 0,
         }));
         let bad = Some(vec![0; 64]);
-        let mut lane = peer.lock().lanes.vote(&lane_header(&n), Some(index));
-        lane.lane_vote_v3
+        let mut lane = peer.lock().lanes.vote(&lane_header(&n), index);
+        lane.lane_vote
             .as_mut()
             .and_then(|s| s.sig.as_mut())
             .unwrap()
@@ -3268,8 +3232,7 @@ mod tests {
     #[tokio::test]
     async fn a_peer_is_not_closed_for_votes_around_an_epoch_change() {
         let _one = COMMITTEE.lock().await;
-        let mut net = Net::with_epochs(100);
-        net.lane_vote_epoch = true;
+        let net = Net::with_epochs(100);
         let (n, peer) = (net.open(0), net.open(1));
         let header = lane_header(&n);
         let outsider = [9; 32];
@@ -3295,7 +3258,7 @@ mod tests {
             }));
             for _ in 0..2 * BAD_SIGNATURES as usize {
                 for e in epoch.saturating_sub(1)..=epoch + 2 {
-                    let v = peer.lock().lanes.vote(&header, Some(e));
+                    let v = peer.lock().lanes.vote(&header, e);
                     n.take_lane_vote(peer.key, &v).unwrap();
                 }
                 for road in [epoch * 100, epoch * 100 + 99, epoch * 100 + 100] {
@@ -3310,9 +3273,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn epoch_indexed_votes_count_in_their_epoch_and_are_recast_in_the_next() {
-        let mut net = Net::new();
-        net.lane_vote_epoch = true;
+    async fn votes_count_in_their_epoch_and_are_recast_in_the_next() {
+        let net = Net::new();
         let (n, peer) = (net.open(0), net.open(1));
         let mut st = n.lock();
         let header = BlockHeader {
@@ -3329,16 +3291,12 @@ mod tests {
                 .is_some_and(|(signers, _)| signers.contains(signer))
         };
         let index = st.epoch.index;
-        let early = peer.lock().lanes.vote(&header, Some(index + 1));
-        for v in [
-            st.lanes.vote(&header, None),
-            st.lanes.vote(&header, Some(index + 2)),
-            early,
-        ] {
+        let early = peer.lock().lanes.vote(&header, index + 1);
+        for v in [st.lanes.vote(&header, index + 2), early] {
             n.count(&mut st, &v, None);
             assert!(!counted(&st, &peer.key) && !counted(&st, &n.key));
         }
-        let v = st.lanes.vote(&header, Some(index));
+        let v = st.lanes.vote(&header, index);
         n.vote(&mut st, v);
         assert!(counted(&st, &n.key));
 
@@ -3348,7 +3306,7 @@ mod tests {
         let [v] = &st.lane_votes[..] else {
             panic!("{} lane votes", st.lane_votes.len());
         };
-        let msg = v.lane_vote_v3.as_ref().and_then(|s| s.msg.as_ref());
+        let msg = v.lane_vote.as_ref().and_then(|s| s.msg.as_ref());
         assert_eq!(msg.and_then(|m| m.epoch_index), Some(index + 1));
     }
 

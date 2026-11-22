@@ -9,8 +9,8 @@ use crate::autobahn::{
     hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitQc, CommitVote, Consensus,
     FullCommitQc, FullProposal, FullTimeoutVote, Hash, LaneQc, LaneRange, LaneVote, MsgKind,
     Payload, PrepareQc, PrepareVote, Proposal, PublicKey, RoadBlockHeader, Signature,
-    SignedAppVote, SignedBlockHeader, SignedCommitVote, SignedLaneVote, SignedPrepareVote,
-    SignedTimeoutVote, StateSyncProof, TimeoutQc, Timestamp,
+    SignedAppVote, SignedCommitVote, SignedLaneVote, SignedPrepareVote, SignedTimeoutVote,
+    StateSyncProof, TimeoutQc, Timestamp,
 };
 use crate::ed25519;
 
@@ -500,38 +500,23 @@ impl View {
 }
 
 /// Verifies a LaneQC against `ep` and returns the hash of the header it
-/// certifies. An epoch-indexed QC must be for `ep`.
+/// certifies. The QC must be for `ep`.
 pub fn verify_lane_qc(q: &LaneQc, ep: &Epoch) -> Result<Hash> {
     let c = &ep.committee;
-    let (header, signed) = match &q.vote_v2 {
-        Some(v) => (lane_vote_in(v, ep)?, lane_vote_hash(v)),
-        None => {
-            let header = req(q.vote.as_ref(), "vote")?;
-            (header, msg_hash(MsgKind::LaneVote, header))
-        }
-    };
-    let hash = block_header_hash(header)?;
-    c.verify_qc_at(&signed, &q.sigs, c.faulty() + 1)?;
+    let vote = req(q.vote.as_ref(), "vote")?;
+    let hash = block_header_hash(lane_vote_in(vote, ep)?)?;
+    c.verify_qc_at(&lane_vote_hash(vote), &q.sigs, c.faulty() + 1)?;
     Ok(hash)
 }
 
-/// Verifies a lane vote from a member of `c`; returns its signer and the
-/// hash of the header it votes for.
-pub fn verify_lane_vote(v: &SignedBlockHeader, c: &Committee) -> Result<([u8; 32], Hash)> {
-    let header = req(v.msg.as_ref(), "msg")?;
-    let hash = block_header_hash(header)?;
-    let signer = signer(&v.sig, &msg_hash(MsgKind::LaneVote, header), c)?;
-    Ok((signer, hash))
-}
-
-/// Verifies an epoch-indexed lane vote from a member of `ep`'s committee;
-/// returns its signer and the hash of the header it votes for.
-pub fn verify_lane_vote_v2(v: &SignedLaneVote, ep: &Epoch) -> Result<([u8; 32], Hash)> {
+/// Verifies a lane vote from a member of `ep`'s committee; returns its
+/// signer and the hash of the header it votes for.
+pub fn verify_lane_vote(v: &SignedLaneVote, ep: &Epoch) -> Result<([u8; 32], Hash)> {
     lane_vote_in(req(v.msg.as_ref(), "msg")?, ep)?;
     lane_vote_signer(v, &ep.committee)
 }
 
-/// Verifies an epoch-indexed lane vote's signature by a member of `c`,
+/// Verifies a lane vote's signature by a member of `c`,
 /// leaving its epoch to the caller; returns its signer and the hash of the
 /// header it votes for.
 pub fn lane_vote_signer(v: &SignedLaneVote, c: &Committee) -> Result<([u8; 32], Hash)> {
@@ -543,7 +528,7 @@ pub fn lane_vote_signer(v: &SignedLaneVote, c: &Committee) -> Result<([u8; 32], 
 
 /// The hash a member signs to vote `v`.
 pub fn lane_vote_hash(v: &LaneVote) -> Hash {
-    msg_hash(MsgKind::LaneVoteV2, v)
+    msg_hash(MsgKind::LaneVote, v)
 }
 
 /// The header of `v`, once `v` is checked to be a vote in `ep`.
@@ -854,10 +839,7 @@ fn check_proposal(p: &FullProposal, c: &Committee, view: View) -> Result<()> {
         if q.sigs.len() > members {
             bail!("{} signatures from {members} validators", q.sigs.len());
         }
-        let hash = match &q.vote_v2 {
-            Some(v) => lane_vote_hash(v),
-            None => msg_hash(MsgKind::LaneVote, req(q.vote.as_ref(), "vote")?),
-        };
+        let hash = lane_vote_hash(req(q.vote.as_ref(), "vote")?);
         let mut signers = Vec::with_capacity(q.sigs.len());
         for s in &q.sigs {
             let signer = key(&s.key)?;
@@ -1013,12 +995,12 @@ pub(crate) mod tests {
         pub app_qc: AppQc,
     }
 
-    /// sei-chain's epoch-indexed lane vote, its wire forms and a LaneQC of 3
-    /// of its 4 members, from `testdata/lane_vote_epoch.json`.
+    /// sei-chain's lane vote, its wire forms and a LaneQC of 3
+    /// of its 4 members, from `testdata/lane_vote.json`.
     #[test]
-    fn lane_vote_epoch_vectors() {
+    fn lane_vote_vectors() {
         let v: serde_json::Value =
-            serde_json::from_str(include_str!("../testdata/lane_vote_epoch.json")).unwrap();
+            serde_json::from_str(include_str!("../testdata/lane_vote.json")).unwrap();
         let raw = |v: &serde_json::Value| hex::decode(v.as_str().unwrap()).unwrap();
         let keys: Vec<[u8; 32]> = v["members"]
             .as_array()
@@ -1047,21 +1029,19 @@ pub(crate) mod tests {
             let s = raw(s);
             let vote = SignedLaneVote::decode(&s[..]).unwrap();
             assert_eq!(vote.encode_to_vec(), s);
-            assert_eq!(verify_lane_vote_v2(&vote, &ep).unwrap().0, *key);
+            assert_eq!(verify_lane_vote(&vote, &ep).unwrap().0, *key);
         }
         let wire = raw(&v["giga_lane_vote"]);
         let msg = crate::giga::LaneVote::decode(&wire[..]).unwrap();
         assert_eq!(msg.encode_to_vec(), wire);
-        assert!(msg.lane_vote.is_none());
-        let vote = msg.lane_vote_v3.unwrap();
+        let vote = msg.lane_vote.unwrap();
         let qc = LaneQc::decode(&raw(&v["lane_qc"])[..]).unwrap();
         assert_eq!(qc.encode_to_vec(), raw(&v["lane_qc"]));
-        assert!(qc.vote.is_none());
         let hash = block_header_hash(header).unwrap();
-        assert_eq!(verify_lane_vote_v2(&vote, &ep).unwrap().1, hash);
+        assert_eq!(verify_lane_vote(&vote, &ep).unwrap().1, hash);
         assert_eq!(verify_lane_qc(&qc, &ep).unwrap(), hash);
         ep.index += 1;
-        assert!(verify_lane_vote_v2(&vote, &ep).is_err());
+        assert!(verify_lane_vote(&vote, &ep).is_err());
         assert!(verify_lane_qc(&qc, &ep).is_err());
     }
 
@@ -1376,17 +1356,19 @@ pub(crate) mod tests {
             };
             let sig = ed25519::sign(&seed, Some(TAG), &msg_hash(MsgKind::Proposal, &proposal));
             let qc = LaneQc {
-                vote: Some(BlockHeader {
-                    block_number: Some(block),
-                    parent_hash: Some(vec![0; 32]),
-                    payload_hash: Some(vec![0; 32]),
-                    lane_id: lane_id(),
+                vote: Some(LaneVote {
+                    epoch_index: Some(0),
+                    header: Some(BlockHeader {
+                        block_number: Some(block),
+                        parent_hash: Some(vec![0; 32]),
+                        payload_hash: Some(vec![0; 32]),
+                        lane_id: lane_id(),
+                    }),
                 }),
                 sigs: vec![Signature {
                     key: pk(),
                     sig: Some(vec![0; 64]),
                 }],
-                vote_v2: None,
             };
             let p = FullProposal {
                 lane_qcs: vec![qc],

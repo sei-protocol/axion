@@ -37,12 +37,10 @@ pub struct Epoch {
 }
 
 /// The epochs a network fixes at genesis: the road epoch 0 begins at, the
-/// roads per epoch, and the validators' weights, with the first road that
-/// writes the row.
+/// roads per epoch, and the validators' weights.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochParams {
     pub first_road: u64,
-    pub from: u64,
     pub length: u64,
     pub weights: Vec<([u8; 32], u64)>,
 }
@@ -102,13 +100,10 @@ impl EpochParams {
     }
 
     /// Whether `road` can write the row: the genesis road, or a road
-    /// before an epoch boundary, from road `from` on. Every other road
-    /// leaves the row as it is.
+    /// before an epoch boundary. Every other road leaves the row as it is.
     pub fn may_write(&self, road: u64) -> bool {
-        road >= self.from
-            && road
-                .checked_sub(self.first_road)
-                .is_some_and(|r| r == 0 || (r + 1).is_multiple_of(self.length))
+        road.checked_sub(self.first_road)
+            .is_some_and(|r| r == 0 || (r + 1).is_multiple_of(self.length))
     }
 
     /// The registry `road` writes to the state, given the registry before
@@ -436,7 +431,6 @@ mod tests {
     fn params() -> EpochParams {
         EpochParams {
             first_road: 1,
-            from: 0,
             length: 3,
             weights: vec![([1; 32], 1)],
         }

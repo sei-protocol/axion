@@ -341,7 +341,6 @@ fn check_epoch_registry(case: &Value) -> Result<(), String> {
     };
     let mut params = EpochParams {
         first_road: json_u64(&input["first_road"])?,
-        from: 0,
         length: json_u64(&input["epoch_length"])?,
         weights: weights(&input["validators"], &input["weights"])?,
     };

@@ -78,8 +78,8 @@ pub const MAX_CONNECTIONS: u32 = 2_000;
 pub const MAX_REQUEST_BODY: u32 = 5 * 1024 * 1024;
 /// The most calls one batch request carries, geth's default.
 pub const MAX_BATCH: u32 = 1_000;
-/// The most bytes a batch's responses take together, geth's and sei-chain's
-/// default. A single response is not capped, as in geth.
+/// The most bytes a batch's responses take together, geth's default. A
+/// single response is not capped, as in geth.
 pub const MAX_BATCH_RESPONSE: u32 = 25_000_000;
 /// The largest raw transaction `eth_sendRawTransaction` takes, geth's limit.
 pub const MAX_RAW_TX: usize = 128 * 1024;

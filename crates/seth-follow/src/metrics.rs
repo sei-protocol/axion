@@ -46,6 +46,7 @@ pub struct Metrics {
     pub execute_nanos: AtomicU64,
     pub saves: AtomicU64,
     pub save_nanos: AtomicU64,
+    pub repairs: AtomicU64,
     pub record_nanos: AtomicU64,
     pub record_roads: AtomicU64,
     pub record_bytes: AtomicU64,
@@ -128,6 +129,7 @@ impl Metrics {
             execute_nanos: AtomicU64::new(0),
             saves: AtomicU64::new(0),
             save_nanos: AtomicU64::new(0),
+            repairs: AtomicU64::new(0),
             record_nanos: AtomicU64::new(0),
             record_roads: AtomicU64::new(0),
             record_bytes: AtomicU64::new(0),
@@ -208,7 +210,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 35] = [
+        let rows: [(&str, &str, &str, f64); 36] = [
             (
                 "next_road",
                 "gauge",
@@ -274,6 +276,12 @@ impl Metrics {
                 "counter",
                 "Time spent saving the state, beside execution.",
                 seconds(&self.save_nanos),
+            ),
+            (
+                "repairs_total",
+                "counter",
+                "Full repairs of a database on opening, after a crash without its saved allocator state.",
+                self.repairs.load(Relaxed) as f64,
             ),
             (
                 "record_seconds_total",

@@ -192,9 +192,21 @@ fn create_db(path: &Path, cache: Option<usize>) -> Result<redb::Database> {
         builder.set_repair_callback(log);
     }
     let db = builder.create(path)?;
+    // Saves the allocator state at once, so a crash before the next durable
+    // commit, or after one by an older binary, needs no full repair either.
+    begin_write(&db)?.commit()?;
     let took = started.elapsed();
     tracing::info!(path = %path.display(), ?took, "opened the database");
     Ok(db)
+}
+
+/// Begins a write whose commit, when durable, also saves redb's allocator
+/// state, so reopening after a crash loads it rather than walking the whole
+/// file to rebuild it. A durable commit without it drops the saved state.
+fn begin_write(db: &redb::Database) -> Result<redb::WriteTransaction> {
+    let mut txn = db.begin_write()?;
+    txn.set_quick_repair(true);
+    Ok(txn)
 }
 
 /// Logs how far a repair of the database at `path` has got, if it holds
@@ -208,6 +220,9 @@ fn repair_log(path: &Path) -> Option<impl Fn(&mut redb::RepairSession) + 'static
     let logged = Mutex::new(None::<Instant>);
     Some(move |session: &mut redb::RepairSession| {
         let mut logged = logged.lock().unwrap_or_else(PoisonError::into_inner);
+        if logged.is_none() {
+            METRICS.repairs.fetch_add(1, Relaxed);
+        }
         if logged.is_none_or(|at| at.elapsed() >= REPAIR_LOG_EVERY) {
             let done = format!("{:.0}%", session.progress() * 100.0);
             tracing::info!(path = %shown, done, "repairing the database after a crash");
@@ -328,7 +343,7 @@ impl State for RedbState {
     }
 
     fn check_committee(&self, committee: &[u8], fresh: bool) -> Result<()> {
-        let txn = self.0.begin_write()?;
+        let txn = begin_write(&self.0)?;
         {
             let mut meta = txn.open_table(META)?;
             if let Some(saved) = meta.get("committee")? {
@@ -354,7 +369,7 @@ impl State for RedbState {
     fn import(&self, rows: &mut dyn Iterator<Item = Result<(Vec<u8>, Row)>>) -> Result<()> {
         let mut rows = rows.peekable();
         while rows.peek().is_some() {
-            let txn = self.0.begin_write()?;
+            let txn = begin_write(&self.0)?;
             {
                 let mut table = txn.open_table(ROWS)?;
                 let mut row = Vec::new();
@@ -373,7 +388,7 @@ impl State for RedbState {
 
     fn start_at(&self, road: u64, tip: &Tip, lattice: &LtHash) -> Result<()> {
         let next = road.checked_add(1).ok_or("road out of range")?;
-        let txn = self.0.begin_write()?;
+        let txn = begin_write(&self.0)?;
         {
             txn.open_table(UNCHECKED)?;
             let mut meta = txn.open_table(META)?;
@@ -407,7 +422,7 @@ impl State for RedbState {
         changes: &mut dyn Iterator<Item = (&'a [u8], Option<&'a Row>)>,
         lattice: &LtHash,
     ) -> Result<Arc<dyn Rows>> {
-        let txn = self.0.begin_write()?;
+        let txn = begin_write(&self.0)?;
         {
             let mut rows = txn.open_table(ROWS)?;
             let mut row = Vec::new();
@@ -442,7 +457,7 @@ impl State for RedbState {
 
 impl History for RedbHistory {
     fn record(&self, roads: &[Road], keep_from: u64) -> Result<()> {
-        let mut txn = self.db.begin_write()?;
+        let mut txn = begin_write(&self.db)?;
         txn.set_durability(Durability::None)?;
         let mut bytes = 0;
         {
@@ -484,14 +499,14 @@ impl History for RedbHistory {
         // Started in a commit of their own, before the one that fills them,
         // so no commit makes a table and drops it: redb 3.1 can lose the
         // whole database after a crash if one does.
-        let mut txn = self.db.begin_write()?;
+        let mut txn = begin_write(&self.db)?;
         txn.set_durability(Durability::None)?;
         if start_merges(&txn, &self.tiers)? {
             txn.commit()?;
         } else {
             txn.abort()?;
         }
-        let mut txn = self.db.begin_write()?;
+        let mut txn = begin_write(&self.db)?;
         txn.set_durability(Durability::None)?;
         let merging = copy_merges(&txn, self.step, self.drop_keys, roads)?;
         let (tables, left) = backlog(&txn)?;
@@ -562,7 +577,7 @@ impl History for RedbHistory {
     }
 
     fn sync(&self) -> Result<()> {
-        Ok(self.db.begin_write()?.commit()?)
+        Ok(begin_write(&self.db)?.commit()?)
     }
 }
 
@@ -944,7 +959,7 @@ fn copy_keys(txn: &redb::WriteTransaction, to: &str, spans: &[Span], budget: u64
 /// follower without the index tables, committing about `batch` keys at a time.
 fn index_txs(db: &redb::Database, span: u64, batch: usize) -> Result<()> {
     loop {
-        let txn = db.begin_write()?;
+        let txn = begin_write(db)?;
         let from = txn
             .open_table(TX_INDEXED)?
             .get(())?
@@ -976,7 +991,7 @@ fn index_txs(db: &redb::Database, span: u64, batch: usize) -> Result<()> {
 /// Records the history's layout if it has none, and refuses one this
 /// follower does not know.
 fn check_layout(db: &redb::Database) -> Result<()> {
-    let txn = db.begin_write()?;
+    let txn = begin_write(db)?;
     {
         let mut meta = txn.open_table(HISTORY_META)?;
         let layout = meta.get("layout")?.map(|v| v.value());
@@ -1037,7 +1052,7 @@ fn retain(db: &redb::Database, keep: Retention) -> Result<()> {
 /// Indexes the transactions of roads recorded with an index on disk by
 /// road, and drops that index.
 fn index_old_roads(db: &redb::Database) -> Result<()> {
-    let txn = db.begin_write()?;
+    let txn = begin_write(db)?;
     let indexed_on_disk = txn.delete_table(TXS)?;
     if indexed_on_disk {
         txn.delete_table(ROAD_TXS)?;
@@ -1068,14 +1083,14 @@ fn move_old_history(
         return Ok(());
     }
     if !keep.keeps_none() {
-        let txn = history.begin_write()?;
+        let txn = begin_write(history)?;
         copy(&read, &txn, ROADS)?;
         copy(&read, &txn, BLOCK_HASHES)?;
         copy(&read, &txn, TXS)?;
         txn.commit()?;
     }
     drop(read);
-    let txn = state.begin_write()?;
+    let txn = begin_write(state)?;
     txn.delete_table(ROADS)?;
     txn.delete_table(BLOCK_HASHES)?;
     txn.delete_table(TXS)?;

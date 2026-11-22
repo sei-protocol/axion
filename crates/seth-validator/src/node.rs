@@ -1018,13 +1018,15 @@ impl Node {
         self.lock_mempool().executed(road, nonce);
     }
 
-    /// Records an executed road using fallible reads from its state.
+    /// Records an executed road using fallible reads from its state, where
+    /// `pays` tells whether a sender's balance covers a cost.
     pub fn try_executed<E>(
         &self,
         road: u64,
         nonce: impl Fn(&[u8; 20]) -> std::result::Result<u64, E>,
+        pays: impl Fn(&[u8; 20], &[u8; 32]) -> std::result::Result<bool, E>,
     ) -> std::result::Result<(), E> {
-        self.lock_mempool().try_executed(road, nonce)
+        self.lock_mempool().try_executed(road, nonce, pays)
     }
 
     /// Signs and sends this member's app vote for the executed, durable `road`.
@@ -2445,6 +2447,7 @@ mod tests {
                     nonce: 0,
                     gas_wanted: 21_000,
                     gas_estimated: 21_000,
+                    cost: [0; 32],
                 };
                 let _ = node.submit(tx, 0, 0);
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2741,6 +2744,7 @@ mod tests {
             nonce: 0,
             gas_wanted: 21_000,
             gas_estimated: 21_000,
+            cost: [0; 32],
         };
         assert!(n.submit(tx, 0, 0).is_ok());
         let block = tokio::time::timeout(Duration::from_secs(10), waiting)
@@ -2764,6 +2768,7 @@ mod tests {
             nonce: 0,
             gas_wanted: 21_000,
             gas_estimated: 21_000,
+            cost: [0; 32],
         };
         assert!(up[0].0.submit(tx, 0, 0).is_ok());
         let lane = up[0].0.key;
@@ -3895,6 +3900,7 @@ mod tests {
                 nonce: 0,
                 gas_wanted: 21_000,
                 gas_estimated: 21_000,
+                cost: [0; 32],
             };
             node.evm_shard(&[1; 20]);
             let submitted = node.submit(tx, 0, 0);

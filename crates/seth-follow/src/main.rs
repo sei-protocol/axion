@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use std::{env, fs, process::ExitCode, thread};
 
-use alloy_primitives::Address;
+use alloy_primitives::{Address, U256};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde_json::Value;
 use seth_blockstm::BlockStm;
@@ -514,9 +514,12 @@ impl Chain {
             return Ok(());
         };
         v.app_vote(head.number, self.tip.app_hash);
-        v.try_executed(head.number, |sender| self.state.nonce(sender))
+        let pays = |sender: &[u8; 20], cost: &[u8; 32]| {
+            Ok(self.state.balance(sender)? >= U256::from_be_bytes(*cost))
+        };
+        v.try_executed(head.number, |sender| self.state.nonce(sender), pays)
             .map_err(|error| {
-                Halt::Fatal(format!("reading nonces for road {}: {error}", head.number))
+                Halt::Fatal(format!("reading state for road {}: {error}", head.number))
             })?;
         Ok(())
     }
@@ -2713,7 +2716,6 @@ mod tests {
 
     #[test]
     fn admission_reads_balances_as_the_chain_does() {
-        use alloy_primitives::U256;
         use seth_engine::PreState as _;
         use seth_rpc::Chain as _;
         use seth_state_layout::code_key;
@@ -2878,6 +2880,7 @@ mod tests {
             nonce,
             gas_wanted: 21_000,
             gas_estimated: 21_000,
+            cost: [0; 32],
         };
         assert_eq!(node.submit(tx(0), 0, next), Err(Refused::Stale));
         assert_eq!(node.pending_nonce(&[2; 20], 0, next), None);

@@ -421,6 +421,7 @@ impl Gate {
                 nonce: tx.nonce(),
                 gas_wanted: gas,
                 gas_estimated: gas,
+                cost: cost.to_be_bytes(),
             };
             let nonce = view
                 .nonce(&tx.sender)

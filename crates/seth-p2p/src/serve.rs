@@ -33,7 +33,7 @@ pub trait Data: Send + Sync + 'static {
     fn app_qc(&self, next: u64) -> impl Future<Output = Result<AppQc>> + Send;
 
     /// The lane block at `pos`, or `None` if it is not held.
-    fn block(&self, pos: &LaneBlockPos) -> Result<Option<Block>>;
+    fn block(&self, pos: &LaneBlockPos) -> impl Future<Output = Result<Option<Block>>> + Send;
 }
 
 /// Serves `data` on a server mux until the connection closes.
@@ -134,7 +134,7 @@ async fn block<D: Data>(s: Stream, data: Arc<D>) -> Result<()> {
         .pos
         .ok_or_else(|| invalid("GetBlockReq without a position"))?;
     s.send_msg(&GetBlockResp {
-        block: data.block(&pos)?,
+        block: data.block(&pos).await?,
     })
     .await
 }
@@ -301,7 +301,7 @@ mod tests {
             })
         }
 
-        fn block(&self, pos: &LaneBlockPos) -> Result<Option<Block>> {
+        async fn block(&self, pos: &LaneBlockPos) -> Result<Option<Block>> {
             Ok((pos.offset == Some(0)).then(|| Block {
                 payload: Some(Payload::default()),
                 ..Default::default()
@@ -324,7 +324,7 @@ mod tests {
             std::future::pending().await
         }
 
-        fn block(&self, _: &LaneBlockPos) -> Result<Option<Block>> {
+        async fn block(&self, _: &LaneBlockPos) -> Result<Option<Block>> {
             Ok(None)
         }
     }

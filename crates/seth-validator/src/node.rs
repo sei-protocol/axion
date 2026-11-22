@@ -38,7 +38,7 @@ use crate::lanes::{Lanes, Pushed, BLOCKS_PER_LANE};
 use crate::mempool::{Limits, Mempool, Refused, Tx};
 use crate::persisted::{Inner, Persisted};
 use crate::persister::{Persister, Point};
-use crate::served::Served;
+use crate::served::{self, Found, Served};
 use crate::stats::{LockTimes, Signed, Stats};
 
 const SEGMENT_SIZE: u64 = 64 << 20;
@@ -94,9 +94,24 @@ pub struct Config {
     pub tick: Duration,
     /// Cast and accept lane votes in the epoch-indexed format.
     pub lane_vote_epoch: bool,
-    /// The most bytes the finalised roads kept to serve nodes outside the
-    /// committee may encode to.
+    /// The most bytes the finalised roads kept in memory to serve nodes
+    /// outside the committee may encode to.
     pub served_bytes: usize,
+    /// The most finalised roads kept on disk to serve nodes outside the
+    /// committee.
+    pub served_disk_roads: u64,
+    /// The most bytes the finalised roads kept on disk may take.
+    pub served_disk_bytes: u64,
+}
+
+impl Config {
+    fn served_limits(&self) -> served::Limits {
+        served::Limits {
+            memory_bytes: self.served_bytes,
+            disk_roads: self.served_disk_roads,
+            disk_bytes: self.served_disk_bytes,
+        }
+    }
 }
 
 /// What verifying a peer's vote before the state lock against `committee`
@@ -670,7 +685,7 @@ impl Node {
         seth_wal::log::create_dir(&consensus_dir)?;
         let (persisted, inner) = Persisted::open(&consensus_dir)?;
         let (commits, records) = Log::open(&cfg.dir.join("commits"), SEGMENT_SIZE)?;
-        let served = Served::open(&cfg.dir.join("served"), cfg.served_bytes)?;
+        let served = Served::open(&cfg.dir.join("served"), cfg.served_limits())?;
         let mut qcs = VecDeque::new();
         for (_, r) in records.into_iter().rev().take(KEEP_QCS) {
             qcs.push_front(CommitQc::decode(&r[..]).map_err(other)?);
@@ -2115,22 +2130,39 @@ impl Node {
 
 impl serve::Data for Node {
     async fn full_commit_qc(&self, next: u64) -> Result<FullCommitQc> {
-        self.served(|s| s.full_commit_qc(next).cloned()).await
+        // A road pruned while it is read moves the window on, so look again.
+        for _ in 0..3 {
+            match self.served(|s| s.full_commit_qc(next)).await? {
+                Found::Held(qc) => return Ok(qc),
+                Found::OnDisk(disk, index) => {
+                    if let Some(road) = read_served(disk, index).await {
+                        return Ok(road.qc.clone());
+                    }
+                }
+            }
+        }
+        self.served(|s| s.held_full_commit_qc(next).cloned()).await
     }
 
     async fn app_qc(&self, next: u64) -> Result<AppQc> {
         self.served(|s| s.app_qc(next).cloned()).await
     }
 
-    fn block(&self, pos: &LaneBlockPos) -> Result<Option<Block>> {
+    async fn block(&self, pos: &LaneBlockPos) -> Result<Option<Block>> {
         let (Some(index), Some(offset)) = (pos.index, pos.offset) else {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 "lane block position without a road or offset",
             ));
         };
-        if let Some(b) = self.lock_served().block(index, offset) {
-            return Ok(Some(b.clone()));
+        let found = self.lock_served().block(index, offset);
+        match found {
+            Some(Found::Held(b)) => return Ok(Some(b)),
+            Some(Found::OnDisk(disk, index)) => {
+                let road = read_served(disk, index).await;
+                return Ok(road.and_then(|r| r.block(offset).cloned()));
+            }
+            None => {}
         }
         // Peers fill a road from the blocks each holds before any serves it.
         let st = self.lock();
@@ -2138,6 +2170,14 @@ impl serve::Data for Node {
         let b = u.and_then(|u| u.blocks.get(usize::try_from(offset).ok()?)?.clone());
         Ok(b)
     }
+}
+
+/// Reads served road `index` from `disk` on a blocking thread.
+async fn read_served(disk: Arc<served::Disk>, index: u64) -> Option<Arc<served::Road>> {
+    tokio::task::spawn_blocking(move || disk.road(index))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Serves a node outside the committee on a server mux.
@@ -2245,6 +2285,7 @@ mod tests {
         _temp: Option<tempfile::TempDir>,
         pace: Duration,
         lane_vote_epoch: bool,
+        served_bytes: usize,
     }
 
     impl Net {
@@ -2277,6 +2318,7 @@ mod tests {
                 seeds,
                 pace: Duration::ZERO,
                 lane_vote_epoch: false,
+                served_bytes: usize::MAX,
             }
             .in_temp()
         }
@@ -2324,7 +2366,9 @@ mod tests {
                 mempool: 1000,
                 tick: Duration::from_millis(20),
                 lane_vote_epoch: self.lane_vote_epoch,
-                served_bytes: usize::MAX,
+                served_bytes: self.served_bytes,
+                served_disk_roads: u64::MAX,
+                served_disk_bytes: u64::MAX,
             }
         }
     }
@@ -2755,6 +2799,34 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_far_behind_follows_a_member_from_its_roads_on_disk() {
+        let _one = COMMITTEE.lock().await;
+        let mut net = Net::new();
+        net.served_bytes = 1;
+        let up = start(&net, 0..4).await;
+        for (n, _) in &up {
+            n.lock().max_unserved_bytes = usize::MAX;
+        }
+        let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
+        reach(&up[0].0, 30).await;
+        let held = up[0].0.lock_served().held_full_commit_qc(0).cloned();
+        let first_held = held.and_then(|f| f.qc.as_ref().and_then(road_of));
+        assert!(first_held > Some(0), "road 0 is held in memory");
+        let (mux, _tasks) = outsider(up[0].0.clone()).await;
+        let mut follower = seth_p2p::follow::Follower::new(mux, (*net.epochs).clone(), 0)
+            .await
+            .unwrap();
+        let mut blocks = 0;
+        for road in 0..30 {
+            let next = tokio::time::timeout(Duration::from_secs(60), follower.next());
+            let b = next.await.expect("road is served").unwrap();
+            assert_eq!(b.road.index(), road);
+            blocks += b.blocks.len();
+        }
+        assert!(blocks > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_node_outside_the_committee_follows_a_member() {
         let _one = COMMITTEE.lock().await;
         let net = Net::new();
@@ -3158,7 +3230,7 @@ mod tests {
             if full.headers.len() >= min {
                 let s = node.lock_served();
                 let blocks = (0..full.headers.len() as u64)
-                    .map(|o| s.block(index, o).cloned())
+                    .map(|o| s.block_now(index, o))
                     .collect::<Vec<_>>();
                 assert!(blocks.iter().all(Option::is_some));
                 return (index, full, blocks);
@@ -3196,7 +3268,7 @@ mod tests {
         let served = || -> Vec<_> {
             let s = member.lock_served();
             (0..want.len() as u64)
-                .map(|o| s.block(index, o).cloned())
+                .map(|o| s.block_now(index, o))
                 .collect()
         };
         let filled = async {
@@ -3754,7 +3826,7 @@ mod tests {
         drop(release);
         drop(gone);
         let cfg = net.config(3);
-        let served = Served::open(&cfg.dir.join("served"), cfg.served_bytes).unwrap();
+        let served = Served::open(&cfg.dir.join("served"), cfg.served_limits()).unwrap();
         assert!(served.next() > Some(index));
     }
 

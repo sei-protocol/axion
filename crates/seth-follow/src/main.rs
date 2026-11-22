@@ -85,7 +85,8 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer h
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
                      --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS] \
-                     [--tick-ms MS] [--mempool-txs N] [--served-mib N] [--lane-vote-epoch]]\n\n\
+                     [--tick-ms MS] [--mempool-txs N] [--served-mib N] [--served-roads N] [--served-disk-gib N] \
+                     [--lane-vote-epoch]]\n\n\
                      --upgrades FILE replaces the built-in upgrade names with those in FILE, one per line or \
                      comma-separated. Seth applies each as an upgrade that changes nothing it executes, so list only \
                      such upgrades. --lane-vote-epoch casts and accepts lane votes that carry their epoch \
@@ -1252,6 +1253,8 @@ struct Flags {
     mempool: usize,
     lane_vote_epoch: bool,
     served_mib: usize,
+    served_roads: u64,
+    served_disk_gib: u64,
     node_key: Option<PathBuf>,
 }
 
@@ -1288,6 +1291,8 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
     let mut cpu_profile = false;
     let mut lane_vote_epoch = false;
     let mut served_mib = validator::SERVED_MIB;
+    let mut served_roads = validator::SERVED_ROADS;
+    let mut served_disk_gib = validator::SERVED_DISK_GIB;
     let mut node_key = None;
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -1354,6 +1359,8 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
             "--mempool-txs" => mempool = positive(&value()?).map_err(bad)?,
             "--lane-vote-epoch" => lane_vote_epoch = true,
             "--served-mib" => served_mib = positive(&value()?).map_err(bad)?,
+            "--served-roads" => served_roads = positive(&value()?).map_err(bad)?,
+            "--served-disk-gib" => served_disk_gib = positive(&value()?).map_err(bad)?,
             _ => return Err(usage(format!("unknown flag {arg}"))),
         }
     }
@@ -1439,6 +1446,8 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
         mempool,
         lane_vote_epoch,
         served_mib,
+        served_roads,
+        served_disk_gib,
         node_key,
     })
 }
@@ -1475,6 +1484,8 @@ async fn run() -> std::result::Result<(), String> {
         mempool,
         lane_vote_epoch,
         served_mib,
+        served_roads,
+        served_disk_gib,
         node_key,
     } = flags(env::args().skip(1))?;
     let _ = METRICS.duty.set(metrics::Duty {
@@ -1503,6 +1514,8 @@ async fn run() -> std::result::Result<(), String> {
         mempool,
         lane_vote_epoch,
         served_mib,
+        served_roads,
+        served_disk_gib,
     });
     let (committee, mut peers, routes) = load(&config).map_err(|e| format!("{config}: {e}"))?;
     if let Some(address) = peer {
@@ -2127,7 +2140,7 @@ mod tests {
             "--evm-rpc",
             "e",
         ];
-        let cases: [(&[&str], &str); 33] = [
+        let cases: [(&[&str], &str); 35] = [
             (&[], "missing <autobahn.json>"),
             (&[], "--genesis is required"),
             (&["--peer"], "--peer takes a value"),
@@ -2198,6 +2211,14 @@ mod tests {
             (
                 &["--served-mib", "0"],
                 "--served-mib takes a number above 0",
+            ),
+            (
+                &["--served-roads", "0"],
+                "--served-roads takes a number above 0",
+            ),
+            (
+                &["--served-disk-gib", "0"],
+                "--served-disk-gib takes a number above 0",
             ),
             (
                 &["--mempool-txs", "0"],
@@ -2740,6 +2761,8 @@ mod tests {
                 min_road_block_interval: Duration::ZERO,
                 lane_vote_epoch: false,
                 served_bytes: 1,
+                served_disk_roads: 1,
+                served_disk_bytes: 1,
             })
             .unwrap(),
         );

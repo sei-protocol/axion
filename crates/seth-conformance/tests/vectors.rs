@@ -3,6 +3,7 @@ use serde_json::Value;
 use seth_conformance::{evm_only_input, fixed_hex, hex_value};
 use seth_crypto::{evm_address, public_keys};
 use seth_executor::{execute_block, FlatState};
+use seth_giga::epochs::{EpochParams, Registry};
 use seth_state_layout::flat::{self, Entries, Write};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -326,6 +327,69 @@ fn json_u64(value: &Value) -> Result<u64, String> {
     }
 }
 
+/// Executes the case's roads in order, each on the registry the roads before
+/// it left, and compares the row the last road writes.
+fn check_epoch_registry(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let weights = |keys: &Value, weights: &Value| -> Result<Vec<([u8; 32], u64)>, String> {
+        let keys = keys.as_array().ok_or("validators missing")?;
+        let weights = weights.as_array().ok_or("weights missing")?;
+        keys.iter()
+            .zip(weights)
+            .map(|(key, weight)| Ok((fixed_hex(key, "validator")?, json_u64(weight)?)))
+            .collect()
+    };
+    let mut params = EpochParams {
+        first_road: json_u64(&input["first_road"])?,
+        from: 0,
+        length: json_u64(&input["epoch_length"])?,
+        weights: weights(&input["validators"], &input["weights"])?,
+    };
+    let changes = input["weight_changes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut registry: Option<Registry> = None;
+    let mut row = Ok(Vec::new());
+    for road in input["roads"].as_array().ok_or("roads missing")? {
+        let road = json_u64(road)?;
+        let applies = |c: &&Value| json_u64(&c["road"]).is_ok_and(|r| r <= road);
+        if let Some(change) = changes
+            .iter()
+            .filter(applies)
+            .max_by_key(|c| json_u64(&c["road"]).ok())
+        {
+            params.weights = weights(&change["validators"], &change["weights"])?;
+        }
+        let written = params
+            .after(registry.clone(), road)
+            .map_err(|e| e.to_string());
+        row = written
+            .clone()
+            .map(|w| w.map(|r| r.encode()).unwrap_or_default());
+        match written {
+            Ok(Some(next)) if !params.may_write(road) => {
+                return Err(format!("road {road} writes {next:?} but may not write"))
+            }
+            Ok(written) => registry = written.or(registry),
+            Err(_) => break,
+        }
+    }
+    match (case["computes"].as_str(), row) {
+        (Some("error"), Err(_)) => Ok(()),
+        (Some("row"), Ok(row)) => {
+            if !row.is_empty() && Registry::decode(&row).map(|r| r.encode()).as_ref() != Ok(&row) {
+                return Err("row does not decode to itself".into());
+            }
+            let row = hex::encode(row);
+            (row == case["output"].as_str().unwrap_or_default())
+                .then_some(())
+                .ok_or(format!("row {row}"))
+        }
+        (computes, row) => Err(format!("{computes:?} case gave {row:?}")),
+    }
+}
+
 fn check_ordering(case: &Value) -> Result<(), String> {
     let input = &case["input"];
     let mut txs = Vec::new();
@@ -395,6 +459,7 @@ fn vectors() {
                 "02" if stem == "02-lthash-evm-state" => {
                     check_lthash_evm_state(case, &mut evm_states)
                 }
+                "02" if stem == "02-epoch-registry" => check_epoch_registry(case),
                 "03" if stem == "03-evm-only-execution" => check_evm_only(case),
                 "03" if stem == "03-ordering" => check_ordering(case),
                 _ => Err(format!("unsupported chapter {prefix}")),

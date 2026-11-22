@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::invalid;
+use seth_giga::epochs::DEFAULT_EPOCH_LENGTH;
 
 /// `max_gas` when the genesis file has no `consensus_params`.
 const DEFAULT_MAX_GAS: i64 = 100_000_000;
@@ -49,12 +50,16 @@ pub struct AutobahnParams {
     /// `min_road_block_interval`: the least time between two roads a member
     /// takes part in, after a burst of five. Zero sets no limit.
     pub min_road_block_interval: Duration,
+    /// `epoch_length`: the roads in each epoch, a quoted count where 0
+    /// selects the default.
+    pub epoch_length: u64,
 }
 
 impl AutobahnParams {
     /// The parameters of a genesis file with no `autobahn` section.
     const DEFAULT: Self = Self {
         min_road_block_interval: Duration::ZERO,
+        epoch_length: DEFAULT_EPOCH_LENGTH,
     };
 
     /// Reads the section as sei-tendermint does, with each duration a quoted
@@ -83,8 +88,23 @@ impl AutobahnParams {
                 "autobahn: min_road_block_interval must be shorter than view_timeout",
             ));
         }
+        let epoch_length = match &section["epoch_length"] {
+            Value::Null => 0,
+            Value::String(s) => s
+                .parse()
+                .map_err(|_| invalid(format!("autobahn: epoch_length is not a uint64: {s}")))?,
+            v => {
+                return Err(invalid(format!(
+                    "autobahn: epoch_length must be a quoted uint64, got {v}"
+                )))
+            }
+        };
         Ok(Self {
             min_road_block_interval: Duration::from_nanos(interval as u64),
+            epoch_length: match epoch_length {
+                0 => DEFAULT_EPOCH_LENGTH,
+                n => n,
+            },
         })
     }
 }
@@ -158,6 +178,22 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn reads_epoch_length_as_sei_tendermint_does() {
+        let parse = |length: Value| {
+            let section = json!({"view_timeout": "2000000000", "epoch_length": length});
+            let p = Genesis::parse(&json!({ "autobahn": section })).ok()?;
+            Some(p.autobahn.epoch_length)
+        };
+        let default = Genesis::parse(&json!({})).unwrap().autobahn.epoch_length;
+        assert_eq!(default, DEFAULT_EPOCH_LENGTH);
+        assert_eq!(parse(Value::Null), Some(DEFAULT_EPOCH_LENGTH));
+        assert_eq!(parse(json!("0")), Some(DEFAULT_EPOCH_LENGTH));
+        assert_eq!(parse(json!("300")), Some(300));
+        assert_eq!(parse(json!(300)), None);
+        assert_eq!(parse(json!("-1")), None);
+    }
 
     #[test]
     fn reads_autobahn_params_as_sei_tendermint_does() {

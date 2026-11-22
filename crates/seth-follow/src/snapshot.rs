@@ -17,7 +17,7 @@ use prost::Message;
 use seth_giga::apphash::Hash;
 use seth_lthash::LtHash;
 use seth_p2p::autobahn::{AppQc, Block, FullCommitQc, StateSyncProof};
-use seth_p2p::follow::{Epochs, EPOCH_LENGTH};
+use seth_p2p::follow::Epochs;
 use seth_p2p::verify::verify_state_sync_proof;
 use seth_state_layout::snapshot::{
     chunk_name, put_uvarint, Manifest, RowReader, FORMAT, MAX_KEY, MAX_VALUE,
@@ -58,7 +58,8 @@ pub struct Producer {
     dir: PathBuf,
     chain_id: String,
     every: u64,
-    first_road: u64,
+    /// The first road of epoch 0 and the roads in each epoch.
+    epochs: (u64, u64),
     pending: BTreeMap<u64, Pending>,
     writing: Option<thread::JoinHandle<()>>,
 }
@@ -71,9 +72,10 @@ struct Pending {
 
 impl Producer {
     /// A producer writing into `dir` the snapshots of network `chain_id`,
-    /// whose first road is `first_road`. Removes the files a write that did
-    /// not finish left.
-    pub fn new(dir: PathBuf, chain_id: String, every: u64, first_road: u64) -> Result<Self> {
+    /// whose epoch 0 begins at road `epochs.0` and whose epochs have
+    /// `epochs.1` roads each. Removes the files a write that did not finish
+    /// left.
+    pub fn new(dir: PathBuf, chain_id: String, every: u64, epochs: (u64, u64)) -> Result<Self> {
         fs::create_dir_all(&dir)?;
         for entry in fs::read_dir(&dir)? {
             let path = entry?.path();
@@ -85,7 +87,7 @@ impl Producer {
             dir,
             chain_id,
             every,
-            first_road,
+            epochs,
             pending: BTreeMap::new(),
             writing: None,
         })
@@ -101,8 +103,8 @@ impl Producer {
     pub fn wants(&self, road: u64) -> bool {
         road.is_multiple_of(self.every)
             && road
-                .checked_sub(self.first_road)
-                .is_some_and(|r| !(r + 1).is_multiple_of(EPOCH_LENGTH))
+                .checked_sub(self.epochs.0)
+                .is_some_and(|r| !(r + 1).is_multiple_of(self.epochs.1))
     }
 
     /// Keeps the FullCommitQC and lane blocks verified for `road`.
@@ -535,7 +537,7 @@ pub(crate) mod tests {
     #[test]
     fn keeps_only_the_latest_snapshot_while_one_is_written() {
         let dir = env::temp_dir().join(format!("seth-follow-busy-{}", std::process::id()));
-        let mut producer = Producer::new(dir.clone(), "test".into(), 10, 1).unwrap();
+        let mut producer = Producer::new(dir.clone(), "test".into(), 10, (1, 108_000)).unwrap();
         let rows: Arc<dyn seth_executor::Rows> = Arc::new(Unreadable);
         for road in [10, 20] {
             producer.verified(road, FullCommitQc::default(), Vec::new());
@@ -736,10 +738,12 @@ pub(crate) mod tests {
 
     #[test]
     fn snapshots_the_roads_asked_for_but_those_that_close_an_epoch() {
-        let p = Producer::new(dir("every"), "test".into(), 4, 1).unwrap();
+        let p = Producer::new(dir("every"), "test".into(), 4, (1, 108_000)).unwrap();
         let wanted: Vec<u64> = (0..=12).filter(|&r| p.wants(r)).collect();
         assert_eq!(wanted, [4, 8, 12]);
-        assert!(!p.wants(EPOCH_LENGTH) && p.wants(EPOCH_LENGTH + 4));
+        assert!(!p.wants(108_000) && p.wants(108_004));
+        let p = Producer::new(dir("short"), "test".into(), 4, (1, 8)).unwrap();
+        assert!(!p.wants(8) && !p.wants(16) && p.wants(12));
         let leap_day = UNIX_EPOCH + std::time::Duration::from_secs(951_782_400);
         assert_eq!(rfc3339(leap_day), "2000-02-29T00:00:00Z");
     }

@@ -752,7 +752,15 @@ impl Node {
         let synced = commits.next().unwrap_or(0);
         let out = broadcast::channel(1024).0;
         let persister = Persister::start(persisted, synced, out.clone())?;
-        let app = AppVotes::new(epoch.clone(), epoch.first_road, consensus.index());
+        let mut app = AppVotes::new(epoch.clone(), epoch.first_road, consensus.index());
+        // The votes for the roads before the restart are gone, so count from
+        // the AppQCs served: a road before the first never gets one here, and
+        // without them the first road without one would trail the tip.
+        let served_app_qcs = served.app_qc_roads();
+        if let Some(&first) = served_app_qcs.first() {
+            app.prune(first);
+            served_app_qcs.into_iter().for_each(|r| app.settle(r));
+        }
         let opened = consensus.index().saturating_sub(1);
         let committee = RwLock::new(Arc::new(epoch.committee.clone()));
         let state = State {
@@ -2799,6 +2807,25 @@ mod tests {
         assert!(!room(&st, 3));
         st.app.prune(1);
         assert!(room(&st, 3));
+    }
+
+    /// A reopened member counts the roads without an AppQC from the AppQCs
+    /// it served, not from the first road, which no vote would come for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reopened_member_counts_from_the_app_qcs_it_served() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let mut up = start_loaded(&net, 0..4).await;
+        let checked = tokio::time::timeout(Duration::from_secs(60), async {
+            while up[3].0.lock().app.next() <= MAX_ROAD_BLOCKS {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        checked.await.expect("roads get AppQCs");
+        stop_last(&mut up).await;
+        let back = net.open(3);
+        let next = back.lock().app.next();
+        assert!(next > MAX_ROAD_BLOCKS, "counts from road {next}");
     }
 
     /// A member that missed a road's app votes moves past it once a peer

@@ -3613,7 +3613,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let mut checksums = HashMap::new();
         let mut saved = 0;
-        for round in 0..4 {
+        for round in 0..4u32 {
             let mut child = Command::new(env::current_exe().unwrap())
                 .args([
                     "--ignored",
@@ -3638,14 +3638,18 @@ mod tests {
                 }
             };
             // Kills it a few saves in, at a point that varies by round
-            // within the next save.
-            let mut started = 0;
+            // within the next save, timed by how long the last one took.
+            let (mut started, mut at, mut save) = (0, Instant::now(), Duration::ZERO);
             while started < 3 {
                 let line = lines.next().unwrap().unwrap();
-                started += usize::from(line.starts_with("saving"));
+                if line.starts_with("saving") {
+                    (started, at) = (started + 1, Instant::now());
+                } else if line.starts_with("saved") {
+                    save = at.elapsed();
+                }
                 read(&line);
             }
-            thread::sleep(Duration::from_millis(40 * round));
+            thread::sleep(save * round / 4);
             child.kill().unwrap();
             child.wait().unwrap();
             lines.map_while(Result::ok).for_each(|line| read(&line));

@@ -47,6 +47,13 @@ pub struct Limits {
     pub disk_bytes: u64,
 }
 
+static UNREADABLE: AtomicU64 = AtomicU64::new(0);
+
+/// The served road files that could not be read, or were torn, since start.
+pub fn unreadable_roads() -> u64 {
+    UNREADABLE.load(Ordering::Relaxed)
+}
+
 /// A road as its file holds it, with a default block for each one not held.
 #[derive(Clone, PartialEq, Message)]
 struct Record {
@@ -66,10 +73,6 @@ impl Road {
     /// The lane block at `offset` among the road's headers, if held.
     pub fn block(&self, offset: u64) -> Option<&Block> {
         self.blocks.get(usize::try_from(offset).ok()?)?.as_ref()
-    }
-
-    fn size(&self) -> usize {
-        size(&self.qc, &self.blocks)
     }
 }
 
@@ -105,6 +108,7 @@ impl Disk {
             Ok(r) => Arc::new(r),
             Err(e) => {
                 if index >= self.first.load(Ordering::Acquire) {
+                    UNREADABLE.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(road = index, error = %e, "served road not read");
                 }
                 return None;
@@ -164,9 +168,10 @@ pub struct Served {
 }
 
 impl Served {
-    /// Opens the roads in `dir`, holding in memory the latest that, with
-    /// their AppQCs, encode to at most `limits.memory_bytes`. What cannot be
-    /// read is started again.
+    /// Opens the roads in `dir`, read from disk as they are asked for; the
+    /// roads pushed from now on are held in memory while they, with their
+    /// AppQCs, encode to at most `limits.memory_bytes`. What cannot be read
+    /// is started again.
     pub fn open(dir: &Path, limits: Limits) -> Result<Self> {
         create_dir(dir)?;
         let lock = File::create(dir.join(LOCK))?;
@@ -204,34 +209,18 @@ impl Served {
             .zip(files.iter().rev().skip(1))
             .take_while(|((later, _), (earlier, _))| *earlier + 1 == *later)
             .count();
-        let mut first = files.len().checked_sub(run + 1).map_or(0, |i| files[i].0);
-        let mut held = Vec::new();
-        let mut bytes = 0;
-        // Hold the latest roads in memory, newest first, which also checks
-        // the files a crash may have left torn.
-        let mut k = files.len();
-        while k > 0 && files[k - 1].0 >= first {
-            k -= 1;
-            let index = files[k].0;
-            match read_road(dir, index) {
-                Ok(road) => {
-                    bytes += road.size();
-                    held.push((index, road));
-                    if bytes > limits.memory_bytes {
-                        break;
-                    }
-                }
-                Err(e) if held.is_empty() => {
-                    tracing::warn!(road = index, error = %e, "dropping a torn served road");
-                    fs::remove_file(road_path(dir, index))?;
-                    files.truncate(k);
-                }
-                Err(e) => {
-                    tracing::warn!(road = index, error = %e, "served road not read");
-                    first = index + 1;
-                    break;
-                }
-            }
+        let first = files.len().checked_sub(run + 1).map_or(0, |i| files[i].0);
+        // A crash can only have torn the latest roads written. The rest are
+        // read from disk as they are asked for, so reopening takes as long
+        // whatever the roads served hold.
+        while let Some(&(index, _)) = files.last().filter(|(i, _)| *i >= first) {
+            let Err(e) = read_road(dir, index) else {
+                break;
+            };
+            UNREADABLE.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(road = index, error = %e, "dropping a torn served road");
+            fs::remove_file(road_path(dir, index))?;
+            files.pop();
         }
         let next = files.last().map(|(i, _)| *i + 1);
         let first = first.min(next.unwrap_or(first));
@@ -253,9 +242,6 @@ impl Served {
             app_floor: 0,
             unwritten: Vec::new(),
         };
-        for (index, road) in held.into_iter().rev() {
-            served.hold(index, road.qc, road.blocks);
-        }
         let app_dir = dir.join(APP_DIR);
         let (app_log, records) = Log::open(&app_dir, APP_SEGMENT_SIZE).or_else(|e| {
             tracing::warn!(dir = %app_dir.display(), error = %e, "dropping the served AppQCs");
@@ -661,7 +647,11 @@ fn invalid(msg: String) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use seth_p2p::autobahn::{AppProposal, BlockHeader, CommitQc, CommitVote, RoadBlockHeader};
+    use std::time::Instant;
+
+    use seth_p2p::autobahn::{
+        AppProposal, BlockHeader, CommitQc, CommitVote, Payload, RoadBlockHeader,
+    };
 
     fn block(n: u64) -> Block {
         Block {
@@ -779,9 +769,7 @@ mod tests {
         }
         written(&s);
         let check = |s: &Served| {
-            assert_eq!(s.roads.len(), 1);
             assert!(matches!(s.full_commit_qc(0), Some(Found::OnDisk(_, 1))));
-            assert!(matches!(s.block(5, 0), Some(Found::Held(_))));
             for road in 1..=5 {
                 assert_eq!(s.full_commit_qc_now(road), Some(qc(road)));
                 assert_eq!(s.block_now(road, 0), Some(block(road)));
@@ -789,9 +777,57 @@ mod tests {
             }
             assert_eq!(s.next(), Some(6));
         };
+        assert!(matches!(s.block(5, 0), Some(Found::Held(_))));
         check(&s);
         drop(s);
         check(&Served::open(dir.path(), limits(1, u64::MAX)).unwrap());
+    }
+
+    #[test]
+    fn reopens_without_reading_the_roads_before_the_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut big = block(1);
+        big.payload = Some(Payload {
+            txs: vec![vec![7; 32 << 20]],
+            ..Default::default()
+        });
+        let mut s = Served::open(dir.path(), limits(usize::MAX, u64::MAX)).unwrap();
+        s.push_road(1, qc(1), vec![Some(big)]).unwrap();
+        for road in 2..=3 {
+            s.push_road(road, qc(road), Vec::new()).unwrap();
+        }
+        drop(s);
+        let started = Instant::now();
+        let s = Served::open(dir.path(), limits(usize::MAX, u64::MAX)).unwrap();
+        let reopened = started.elapsed();
+        let started = Instant::now();
+        assert!(s.block_now(1, 0).is_some());
+        let read = started.elapsed();
+        assert!(
+            reopened * 4 < read,
+            "reopened in {reopened:?}, read in {read:?}"
+        );
+    }
+
+    #[test]
+    fn warns_of_a_bad_road_file_once_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Served::open(dir.path(), limits(usize::MAX, u64::MAX)).unwrap();
+        for road in 1..=3 {
+            s.push_road(road, qc(road), Vec::new()).unwrap();
+        }
+        drop(s);
+        fs::write(road_path(dir.path(), 2), b"bad").unwrap();
+        let mut s = None;
+        let opened = logged(|| s = Some(Served::open(dir.path(), limits(1, u64::MAX)).unwrap()));
+        assert_eq!(opened, "");
+        let s = s.unwrap();
+        let unreadable = unreadable_roads();
+        let read = logged(|| assert_eq!(s.full_commit_qc_now(2), None));
+        assert!(read.contains("served road not read"), "{read}");
+        assert!(unreadable_roads() > unreadable);
+        assert_eq!(s.full_commit_qc_now(1), Some(qc(1)));
+        assert_eq!(s.full_commit_qc_now(3), Some(qc(3)));
     }
 
     #[test]

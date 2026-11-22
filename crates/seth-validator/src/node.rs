@@ -274,6 +274,7 @@ impl Drop for Connected<'_> {
         if let Some(h) = self.0.lock().heard.get_mut(&self.1) {
             h.connections -= 1;
         }
+        self.0.changed.send_modify(|n| *n += 1);
     }
 }
 
@@ -1408,13 +1409,25 @@ impl Node {
     async fn tick_loop(self: Arc<Self>) -> Result<()> {
         let mut tick = tokio::time::interval(self.tick);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut views = self.view.subscribe();
         loop {
-            tick.tick().await;
+            // A view entered on a TimeoutQC is proposed in at once, as its
+            // road has already waited out a view.
+            let ticked = tokio::select! {
+                _ = tick.tick() => true,
+                r = views.changed() => {
+                    r.map_err(other)?;
+                    if views.borrow_and_update().is_none_or(|v| v.number == 0) {
+                        continue;
+                    }
+                    false
+                }
+            };
             let written = {
                 let mut guard = self.lock();
                 let st = &mut *guard;
                 let mut mempool = self.lock_mempool();
-                if !mempool.is_empty() && st.lanes.has_capacity() && has_room(st) {
+                if ticked && !mempool.is_empty() && st.lanes.has_capacity() && has_room(st) {
                     let payload = mempool.seal(SystemTime::now());
                     drop(mempool);
                     let block = st.lanes.produce(payload).map_err(other)?;
@@ -1465,6 +1478,25 @@ impl Node {
         }
     }
 
+    /// Whether this member, connected to a quorum, has no connection to the
+    /// leader of a view it has not yet timed out. Waiting out the view timeout
+    /// for a leader it cannot hear from only stalls the road.
+    fn leader_unreachable(&self, st: &State) -> bool {
+        let leader = st.consensus.leader();
+        let connected = |key: &[u8; 32]| st.heard.get(key).is_some_and(|h| h.connections > 0);
+        let committee = &st.epoch.committee;
+        let reached: u64 = committee
+            .members()
+            .iter()
+            .filter(|m| m.key == self.key || connected(&m.key))
+            .map(|m| m.weight)
+            .sum();
+        leader != self.key
+            && !st.consensus.timed_out()
+            && !connected(&leader)
+            && reached >= committee.quorum()
+    }
+
     /// Whether a timed out view had nothing to decide. A member cut off from
     /// its peers sees no work either, so idle also needs a quorum heard lately.
     fn idle(&self, st: &State, v: &ViewSummary) -> bool {
@@ -1499,16 +1531,24 @@ impl Node {
         let mut unlogged = 0u64;
         loop {
             let mut changed = self.changed.subscribe();
-            let (view, held) = {
+            let (view, held, unreachable) = {
                 let st = self.lock();
-                (st.consensus.view(), st.held.is_some())
+                (
+                    st.consensus.view(),
+                    st.held.is_some(),
+                    self.leader_unreachable(&st),
+                )
             };
             // A view's timer starts once consensus takes up its road.
             if held {
                 changed.changed().await.map_err(other)?;
                 continue;
             }
-            let deadline = tokio::time::sleep(self.view_timeout);
+            let deadline = tokio::time::sleep(if unreachable {
+                Duration::ZERO
+            } else {
+                self.view_timeout
+            });
             tokio::pin!(deadline);
             loop {
                 tokio::select! {
@@ -1550,8 +1590,12 @@ impl Node {
                     }
                     r = changed.changed() => {
                         r.map_err(other)?;
-                        if self.lock().consensus.view() != view {
+                        let st = self.lock();
+                        if st.consensus.view() != view {
                             break;
+                        }
+                        if self.leader_unreachable(&st) {
+                            deadline.as_mut().reset(tokio::time::Instant::now());
                         }
                     }
                 }
@@ -2458,6 +2502,84 @@ mod tests {
             up.push((n, tasks));
         }
         up
+    }
+
+    /// Votes for each road `n` finalises, as an executor would.
+    fn execute(n: Arc<Node>) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut next = 0;
+            while let Ok(q) = n.commit_qc(next).await {
+                let road = road_of(&q).unwrap();
+                for r in next..=road {
+                    n.app_vote(r, [5; 32]);
+                }
+                next = road + 1;
+            }
+        })
+    }
+
+    /// Runs members `ids` under load, each executing what it finalises.
+    async fn start_loaded(
+        net: &Net,
+        ids: std::ops::Range<usize>,
+    ) -> Vec<(Arc<Node>, Vec<JoinHandle<()>>)> {
+        let mut up = start(net, ids).await;
+        for (n, tasks) in &mut up {
+            tasks.extend([feed(n.clone()), execute(n.clone())]);
+        }
+        up
+    }
+
+    /// The roads `n` finalises in ten seconds.
+    async fn rate(n: &Node) -> u64 {
+        let from = n.index();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        n.index() - from
+    }
+
+    /// With one of four members down, a view it leads ends as soon as the
+    /// others time it out, so they keep finalising at close to the full rate.
+    /// Timed, so run alone.
+    #[ignore]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn three_of_four_members_keep_the_full_rate() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let mut up = start_loaded(&net, 0..4).await;
+        reach(&up[0].0, 20).await;
+        let all = rate(&up[0].0).await;
+        stop_last(&mut up).await;
+        let three = rate(&up[0].0).await;
+        assert!(
+            three * 5 >= all * 4,
+            "{three} roads with one member down, {all} with all up"
+        );
+    }
+
+    /// A member back after the others finalised hundreds of roads without it
+    /// catches up, and its app votes count again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_back_from_an_outage_rejoins_cleanly() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let mut up = start_loaded(&net, 0..4).await;
+        reach(&up[0].0, 20).await;
+        stop_last(&mut up).await;
+        reach(&up[0].0, up[0].0.index() + 300).await;
+        let back = net.open(3);
+        let others: Vec<_> = up.iter().map(|(n, _)| n.clone()).collect();
+        let mut tasks = join(&back, &others).await;
+        tasks.extend([feed(back.clone()), execute(back.clone())]);
+        let head = up[0].0.index();
+        reach(&back, head + 3).await;
+        let checked = tokio::time::timeout(Duration::from_secs(30), async {
+            while back.lock().app.next() <= head {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        checked
+            .await
+            .expect("roads finalised after the rejoin get AppQCs");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

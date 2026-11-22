@@ -319,6 +319,11 @@ impl Consensus {
         }
     }
 
+    /// Whether this validator has voted to time out the current view.
+    pub fn timed_out(&self) -> bool {
+        self.inner.timeout_vote.is_some()
+    }
+
     /// The leader of the current view.
     pub fn leader(&self) -> [u8; 32] {
         let v = self.view();

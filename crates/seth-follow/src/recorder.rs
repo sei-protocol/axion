@@ -7,6 +7,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Instant;
 
+use seth_validator::stats::Actor;
+
 use crate::history::Road;
 use crate::metrics::{Metrics, METRICS};
 use crate::storage::{History, Result};
@@ -51,7 +53,10 @@ impl Recorder {
         });
         let writer = {
             let shared = shared.clone();
-            crate::priority::spawn_at("recorder", bulk, move || shared.write(&*history))
+            crate::priority::spawn_at("recorder", bulk, move || {
+                let _up = Actor::Recorder.up();
+                shared.write(&*history)
+            })
         };
         Self {
             shared,

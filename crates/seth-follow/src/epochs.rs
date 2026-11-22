@@ -321,6 +321,7 @@ mod tests {
         let r = Registry::open(genesis(1, 5), None).unwrap();
         let params = seth_giga::epochs::EpochParams {
             first_road: 5,
+            from: 0,
             length: LENGTH,
             weights: vec![([1; 32], 4)],
         };

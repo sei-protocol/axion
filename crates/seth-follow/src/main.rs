@@ -84,13 +84,16 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer h
                      [--store redb|changelog] [--role validator|rpc|archive] [--history ROADS|all|none] [--rpc host:port] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] \
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
-                     [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
+                     [--giga-test-upgrades] [--epoch-registry-from ROAD] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
                      --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS] \
                      [--tick-ms MS] [--mempool-txs N] [--served-mib N] [--served-roads N] [--served-disk-gib N] \
                      [--lane-vote-epoch]]\n\n\
                      --upgrades FILE replaces the built-in upgrade names with those in FILE, one per line or \
                      comma-separated. Seth applies each as an upgrade that changes nothing it executes, so list only \
-                     such upgrades. --lane-vote-epoch casts and accepts lane votes that carry their epoch \
+                     such upgrades. --epoch-registry-from ROAD writes the epoch registry row into the state from \
+                     ROAD, a road of epoch 0, on and takes the roads per epoch from the genesis \
+                     autobahn.epoch_length, as a seid that writes the row does; without it, epochs have 108,000 \
+                     roads and live only in the data directory. --lane-vote-epoch casts and accepts lane votes that carry their epoch \
                      index, which every committee member must agree on. --cpu-profile answers CPU profiles to \
                      callers on a loopback address, so a proxy on the same host that forwards to 127.0.0.1 must \
                      not forward /debug/pprof/profile.";
@@ -1275,6 +1278,7 @@ struct Flags {
     tick: Duration,
     mempool: usize,
     lane_vote_epoch: bool,
+    epoch_registry_from: Option<u64>,
     served_mib: usize,
     served_roads: u64,
     served_disk_gib: u64,
@@ -1313,6 +1317,7 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
     let (mut tick, mut mempool) = (validator::TICK, validator::MEMPOOL);
     let mut cpu_profile = false;
     let mut lane_vote_epoch = false;
+    let mut epoch_registry_from = None;
     let mut served_mib = validator::SERVED_MIB;
     let mut served_roads = validator::SERVED_ROADS;
     let mut served_disk_gib = validator::SERVED_DISK_GIB;
@@ -1381,6 +1386,10 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
             "--tick-ms" => tick = Duration::from_millis(positive(&value()?).map_err(bad)?),
             "--mempool-txs" => mempool = positive(&value()?).map_err(bad)?,
             "--lane-vote-epoch" => lane_vote_epoch = true,
+            "--epoch-registry-from" => {
+                epoch_registry_from =
+                    Some(value()?.parse().map_err(|_| bad("takes a road number"))?)
+            }
             "--served-mib" => served_mib = positive(&value()?).map_err(bad)?,
             "--served-roads" => served_roads = positive(&value()?).map_err(bad)?,
             "--served-disk-gib" => served_disk_gib = positive(&value()?).map_err(bad)?,
@@ -1468,6 +1477,7 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
         tick,
         mempool,
         lane_vote_epoch,
+        epoch_registry_from,
         served_mib,
         served_roads,
         served_disk_gib,
@@ -1506,6 +1516,7 @@ async fn run() -> std::result::Result<(), String> {
         tick,
         mempool,
         lane_vote_epoch,
+        epoch_registry_from,
         served_mib,
         served_roads,
         served_disk_gib,
@@ -1524,7 +1535,7 @@ async fn run() -> std::result::Result<(), String> {
         initial_height,
         autobahn,
     } = GenesisFile::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
-    let epoch_length = autobahn.epoch_length;
+    let genesis_epoch_length = autobahn.epoch_length;
     let validator = validator.map(|v| validator::Options {
         key: v.key,
         listen: v.listen,
@@ -1574,15 +1585,13 @@ async fn run() -> std::result::Result<(), String> {
         .map_err(|e| format!("{config}: {e}"))?
         .map(Arc::new)
     };
-    network.epochs = Some(Arc::new(EpochParams {
+    let (epoch_length, epochs) = epoch_params(
+        epoch_registry_from,
         first_road,
-        length: epoch_length,
-        weights: committee
-            .members()
-            .iter()
-            .map(|m| (m.key, m.weight))
-            .collect(),
-    }));
+        genesis_epoch_length,
+        &committee,
+    )?;
+    network.epochs = epochs.map(Arc::new);
     let followed = fingerprint(&committee, first_road, &network);
     let genesis = Genesis {
         committee,
@@ -1812,6 +1821,43 @@ fn check_alloc_start(alloc: Option<&Alloc>, next: u64) -> std::result::Result<()
         )),
         _ => Ok(()),
     }
+}
+
+/// The roads per epoch and, with `--epoch-registry-from`, the epoch registry
+/// row the network writes from that road on. Without it, epochs have the
+/// default length and live only in the data directory, as on a seid that
+/// predates the row.
+fn epoch_params(
+    from: Option<u64>,
+    first_road: u64,
+    length: u64,
+    committee: &Committee,
+) -> std::result::Result<(u64, Option<EpochParams>), String> {
+    let Some(from) = from else {
+        return Ok((DEFAULT_EPOCH_LENGTH, None));
+    };
+    // A state without the row starts from the genesis registry, which can
+    // derive no epoch after epoch 2.
+    let epoch_1 = first_road.saturating_add(length);
+    if from >= epoch_1 {
+        return Err(format!(
+            "--epoch-registry-from {from} is not a road of epoch 0, which ends before road {epoch_1}"
+        ));
+    }
+    let weights = committee
+        .members()
+        .iter()
+        .map(|m| (m.key, m.weight))
+        .collect();
+    Ok((
+        length,
+        Some(EpochParams {
+            first_road,
+            from,
+            length,
+            weights,
+        }),
+    ))
 }
 
 /// The genesis committee, first road, EVM chain ID, gas limit and any alloc
@@ -2154,6 +2200,23 @@ mod tests {
     }
 
     #[test]
+    fn writes_the_epoch_registry_only_from_its_road() {
+        let committee = Committee::new(vec![seth_p2p::verify::Member {
+            key: [1; 32],
+            joined: 0,
+            weight: 1,
+        }])
+        .unwrap();
+        let params = |from| epoch_params(from, 1, 20, &committee);
+        assert_eq!(params(None), Ok((DEFAULT_EPOCH_LENGTH, None)));
+        let (length, on) = params(Some(20)).unwrap();
+        let on = on.unwrap();
+        assert_eq!((length, on.from, on.length), (20, 20, 20));
+        assert_eq!(on.weights, [([1; 32], 1)]);
+        assert!(params(Some(21)).is_err());
+    }
+
+    #[test]
     fn marks_a_road_unserved_once_every_validator_skips_it() {
         let mut skips = Skips::new(3);
         let skip = |road| Halt::Peer(seth_p2p::follow::skipped(road, road + 2_000));
@@ -2184,7 +2247,7 @@ mod tests {
             "--evm-rpc",
             "e",
         ];
-        let cases: [(&[&str], &str); 35] = [
+        let cases: [(&[&str], &str); 36] = [
             (&[], "missing <autobahn.json>"),
             (&[], "--genesis is required"),
             (&["--peer"], "--peer takes a value"),
@@ -2192,6 +2255,10 @@ mod tests {
             (
                 &["--first-road", "0"],
                 "--first-road takes a number above 0",
+            ),
+            (
+                &["--epoch-registry-from", "x"],
+                "--epoch-registry-from takes a road number",
             ),
             (
                 &["--view-timeout-ms", "0"],

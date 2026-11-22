@@ -720,6 +720,7 @@ mod tests {
         .map(|key| (key, 1));
         network.epochs = Some(Arc::new(EpochParams {
             first_road: 1,
+            from: 0,
             length: 3,
             weights: weights.to_vec(),
         }));

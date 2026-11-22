@@ -57,7 +57,8 @@ pub struct Served {
 
 impl Served {
     /// Opens the log in `dir` and holds the latest roads it has that, with
-    /// their AppQCs, encode to at most `max_bytes`. A log that cannot be read is started again.
+    /// their AppQCs, encode to at most `max_bytes`. A log that cannot be
+    /// read is started again.
     pub fn open(dir: &Path, max_bytes: usize) -> Result<Self> {
         let (mut served, log) = Self::reopen(dir, max_bytes).or_else(|e| {
             tracing::warn!(dir = %dir.display(), error = %e, "dropping the served roads");
@@ -161,18 +162,22 @@ impl Served {
         self.drop_app_qcs();
     }
 
-    /// Drops the oldest AppQCs of roads no longer held, past [`KEEP_APP_QCS`].
+    /// Drops the oldest AppQCs of roads no longer held past
+    /// [`KEEP_APP_QCS`], and any past that many more than the roads held.
     fn drop_app_qcs(&mut self) {
         let first = self.roads.front().map_or(u64::MAX, |(r, ..)| *r);
-        while self.app_qcs.len() > KEEP_APP_QCS {
-            match self.app_qcs.first_entry() {
-                Some(e) if *e.key() < first => {
-                    let (road, qc) = e.remove_entry();
-                    self.bytes -= qc.encoded_len();
-                    self.skip_app_qcs(road + 1);
-                }
-                _ => break,
+        let most = KEEP_APP_QCS + self.roads.len();
+        loop {
+            let n = self.app_qcs.len();
+            let Some(e) = self.app_qcs.first_entry() else {
+                break;
+            };
+            if n <= KEEP_APP_QCS || (*e.key() >= first && n <= most) {
+                break;
             }
+            let (road, qc) = e.remove_entry();
+            self.bytes -= qc.encoded_len();
+            self.skip_app_qcs(road + 1);
         }
     }
 
@@ -340,6 +345,14 @@ mod tests {
             assert_eq!(s.app_qc(1), Some(&app_qc(oldest)));
             assert_eq!(s.app_qc(last), Some(&app_qc(last)));
         }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Served::open(dir.path(), usize::MAX).unwrap();
+        s.push_road(1, qc(1), Vec::new()).unwrap();
+        for road in 1..=last {
+            s.push_app_qc(road, app_qc(road));
+        }
+        assert_eq!(s.app_qcs.len(), KEEP_APP_QCS + 1);
     }
 
     #[test]

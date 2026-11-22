@@ -840,7 +840,7 @@ pub(crate) fn validator_rows(node: &Node) -> String {
         (
             "served_unreadable_total",
             "counter",
-            "Served road files that could not be read, or a crash left torn.",
+            "Served road reads that failed, and torn roads dropped at reopen.",
             seth_validator::served::unreadable_roads() as f64,
         ),
         (

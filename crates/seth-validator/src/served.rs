@@ -49,7 +49,7 @@ pub struct Limits {
 
 static UNREADABLE: AtomicU64 = AtomicU64::new(0);
 
-/// The served road files that could not be read, or were torn, since start.
+/// The served road reads that failed, and torn roads dropped, since start.
 pub fn unreadable_roads() -> u64 {
     UNREADABLE.load(Ordering::Relaxed)
 }
@@ -647,11 +647,8 @@ fn invalid(msg: String) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
-    use seth_p2p::autobahn::{
-        AppProposal, BlockHeader, CommitQc, CommitVote, Payload, RoadBlockHeader,
-    };
+    use seth_p2p::autobahn::{AppProposal, BlockHeader, CommitQc, CommitVote, RoadBlockHeader};
 
     fn block(n: u64) -> Block {
         Block {
@@ -786,27 +783,23 @@ mod tests {
     #[test]
     fn reopens_without_reading_the_roads_before_the_last() {
         let dir = tempfile::tempdir().unwrap();
-        let mut big = block(1);
-        big.payload = Some(Payload {
-            txs: vec![vec![7; 32 << 20]],
-            ..Default::default()
-        });
         let mut s = Served::open(dir.path(), limits(usize::MAX, u64::MAX)).unwrap();
-        s.push_road(1, qc(1), vec![Some(big)]).unwrap();
-        for road in 2..=3 {
-            s.push_road(road, qc(road), Vec::new()).unwrap();
+        for road in 1..=3 {
+            s.push_road(road, qc(road), vec![Some(block(road))])
+                .unwrap();
         }
         drop(s);
-        let started = Instant::now();
         let s = Served::open(dir.path(), limits(usize::MAX, u64::MAX)).unwrap();
-        let reopened = started.elapsed();
-        let started = Instant::now();
+        let read = |s: &Served| {
+            let recent = s.disk.recent.lock().unwrap();
+            let held = s.roads.iter().map(|r| r.0);
+            held.chain(recent.iter().map(|r| r.0))
+                .filter(|&r| r < 3)
+                .count()
+        };
+        assert_eq!(read(&s), 0);
         assert!(s.block_now(1, 0).is_some());
-        let read = started.elapsed();
-        assert!(
-            reopened * 4 < read,
-            "reopened in {reopened:?}, read in {read:?}"
-        );
+        assert_eq!(read(&s), 1);
     }
 
     #[test]

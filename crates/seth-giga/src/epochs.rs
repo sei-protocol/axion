@@ -428,3 +428,52 @@ fn field_bytes(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
     put_varint(out, bytes.len() as u64);
     out.extend_from_slice(bytes);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params() -> EpochParams {
+        EpochParams {
+            first_road: 1,
+            from: 0,
+            length: 3,
+            weights: vec![([1; 32], 1)],
+        }
+    }
+
+    #[test]
+    fn derives_a_closing_road_seen_again_the_same() {
+        let p = params();
+        let genesis = p.after(None, 1).unwrap().unwrap();
+        assert_eq!(genesis, p.genesis().unwrap());
+        assert_eq!(p.after(Some(genesis.clone()), 2).unwrap(), None);
+        let third = p.after(Some(genesis), 3).unwrap().unwrap();
+        let fourth = p.after(Some(third.clone()), 6).unwrap().unwrap();
+        let indices = |r: &Registry| r.epochs().iter().map(|e| e.index).collect::<Vec<_>>();
+        assert_eq!(
+            (indices(&third), indices(&fourth)),
+            (vec![0, 1, 2], vec![1, 2, 3])
+        );
+        assert_eq!(p.after(Some(fourth.clone()), 6).unwrap(), Some(fourth));
+        assert_eq!(
+            p.after(Some(third.clone()), 1).unwrap(),
+            Some(third.clone())
+        );
+        assert!(p.after(Some(third), 9).is_err());
+    }
+
+    #[test]
+    fn decodes_only_canonical_rows() {
+        let row = params().genesis().unwrap().encode();
+        assert_eq!(Registry::decode(&row).unwrap().encode(), row);
+        // Epoch 0 without its zero index decodes to the same registry.
+        assert_eq!(row[2..4], [0x08, 0x00]);
+        let mut short = [&row[..2], &row[4..]].concat();
+        short[1] -= 2;
+        let err = Registry::decode(&short).unwrap_err();
+        assert_eq!(err.to_string(), "epoch registry row is not canonical");
+        assert!(Registry::decode(&[row.as_slice(), &[0x10, 0x00]].concat()).is_err());
+        assert!(Registry::decode(&row[..row.len() - 1]).is_err());
+    }
+}

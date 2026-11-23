@@ -197,11 +197,15 @@ impl Mempool {
         {
             return Err(Refused::TooLarge);
         }
-        let cost = U256::from_be_bytes(tx.cost);
-        let want = owed.saturating_add(cost);
-        if balance < want {
-            return Err(Refused::Funds { want });
-        }
+        let want = owed.checked_add(U256::from_be_bytes(tx.cost));
+        let want = match want {
+            Some(want) if want <= balance => want,
+            want => {
+                return Err(Refused::Funds {
+                    want: want.unwrap_or(U256::MAX),
+                })
+            }
+        };
         if self.queue.len() >= self.capacity {
             return Err(Refused::Full);
         }
@@ -344,7 +348,9 @@ impl Mempool {
                 if tx.nonce != next {
                     break;
                 }
-                let with = owed.saturating_add(U256::from_be_bytes(tx.cost));
+                let Some(with) = owed.checked_add(U256::from_be_bytes(tx.cost)) else {
+                    break;
+                };
                 if result.is_ok() {
                     match pays(&sender, &with.to_be_bytes()) {
                         Ok(true) => {}
@@ -572,6 +578,15 @@ mod tests {
         pool.try_executed(6, |_| Ok(1), pays).unwrap();
         assert_eq!(pool.next_nonce(&[1; 20], 1), 2);
         assert_eq!(pool.insert(costing(2, 1), 1, U256::from(40)), funds(41));
+
+        // A total past U256::MAX is refused even at the largest balance.
+        let rich = |nonce, cost: U256| Tx {
+            cost: cost.to_be_bytes(),
+            ..from(2, nonce)
+        };
+        assert!(pool.insert(rich(0, U256::MAX), 0, U256::MAX).is_ok());
+        let over = Err(Refused::Funds { want: U256::MAX });
+        assert_eq!(pool.insert(rich(1, U256::from(1)), 0, U256::MAX), over);
     }
 
     #[test]

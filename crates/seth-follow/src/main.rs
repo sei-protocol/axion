@@ -2714,7 +2714,25 @@ mod tests {
         );
         for t in tasks.into_iter().chain([voter]) {
             t.abort();
+            let _ = t.await;
         }
+        drop((chain, node));
+        let served = seth_validator::served::Served::open(
+            &dir.join("served"),
+            seth_validator::served::Limits {
+                memory_bytes: usize::MAX,
+                disk_roads: u64::MAX,
+                disk_bytes: u64::MAX,
+            },
+        )
+        .unwrap();
+        let qc = served.app_qc(head).expect("no AppQC for the old head");
+        let voted = qc.vote.as_ref().and_then(|v| v.app_hash.as_deref());
+        assert_eq!(
+            voted,
+            Some(&app[..]),
+            "the old head's AppQC is for another hash"
+        );
     }
 
     /// A chain at road 9 that executed roads 6 to 8 and checked up to road 6.

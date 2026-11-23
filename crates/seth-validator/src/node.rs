@@ -3210,6 +3210,34 @@ mod tests {
         )
     }
 
+    /// A member back from a restart votes for a road again with the vote it
+    /// signed before, which its peers count once and take without refusing.
+    #[tokio::test]
+    async fn a_vote_again_after_a_restart_counts_once() {
+        let net = Net::new();
+        let (n, voter) = (net.open(0), net.open(1));
+        let index = n.lock().epoch.index;
+        n.view.send_replace(Some(seth_p2p::verify::View {
+            epoch: index,
+            index: 0,
+            number: 0,
+        }));
+        let signed = app::vote(&net.seeds[1], index, 1, [5; 32]);
+        voter.app_vote(1, [5; 32]);
+        assert_eq!(voter.app_votes().held, std::slice::from_ref(&signed));
+        drop(voter);
+        let back = net.open(1);
+        back.app_vote(1, [5; 32]);
+        let again = back.app_votes().held;
+        assert_eq!(again, [signed]);
+        let before = bad_signatures(&n);
+        for v in [&again[0], &again[0]] {
+            n.take_app_vote(back.key, v).unwrap();
+        }
+        assert_eq!(n.lock().app.signers(1), 1);
+        assert_eq!(bad_signatures(&n), before);
+    }
+
     #[tokio::test]
     async fn a_peer_whose_signatures_fail_is_closed() {
         use seth_p2p::autobahn::{

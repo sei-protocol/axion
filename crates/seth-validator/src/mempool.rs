@@ -3,7 +3,7 @@
 //! policy; its blocks need only stay within the limits every member enforces.
 
 use std::collections::hash_map::Entry;
-use std::collections::{btree_map, BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::SystemTime;
 
 use alloy_primitives::U256;
@@ -269,6 +269,15 @@ impl Mempool {
     #[cold]
     #[inline(never)]
     fn hold(&mut self, tx: Tx, executed: u64, want: u64, balance: U256) -> Result<(), Refused> {
+        let held = self.held.get(&tx.sender);
+        if let Some(same) = held.and_then(|held| held.get(&tx.nonce)) {
+            // Sending a held transaction again is not an error.
+            return if same.tx.raw == tx.raw {
+                Ok(())
+            } else {
+                Err(Refused::Nonce { want })
+            };
+        }
         if self.held_len >= self.capacity / 10 && self.expired_below < self.executed_below {
             self.expire();
         }
@@ -285,21 +294,32 @@ impl Mempool {
         {
             return Err(Refused::TooLarge);
         }
-        let cost = U256::from_be_bytes(tx.cost);
-        if cost > balance {
-            return Err(Refused::Funds { want: cost });
-        }
-        let until = self.executed_below + HELD_ROADS;
-        match self.held.entry(tx.sender).or_default().entry(tx.nonce) {
-            // Sending a held transaction again is not an error.
-            btree_map::Entry::Occupied(held) if held.get().tx.raw == tx.raw => Ok(()),
-            btree_map::Entry::Occupied(_) => Err(Refused::Nonce { want }),
-            btree_map::Entry::Vacant(slot) => {
-                slot.insert(Held { tx, until });
-                self.held_len += 1;
-                Ok(())
+        // The balance pays for the sender's queued and held transactions too.
+        let owed = self.pending.get(&tx.sender).map_or(U256::ZERO, |p| p.owed);
+        let funds = self
+            .held
+            .get(&tx.sender)
+            .into_iter()
+            .flat_map(|held| held.values());
+        let want = funds
+            .map(|held| U256::from_be_bytes(held.tx.cost))
+            .chain([U256::from_be_bytes(tx.cost)])
+            .try_fold(owed, U256::checked_add);
+        match want {
+            Some(want) if want <= balance => {}
+            want => {
+                return Err(Refused::Funds {
+                    want: want.unwrap_or(U256::MAX),
+                })
             }
         }
+        let until = self.executed_below + HELD_ROADS;
+        self.held
+            .entry(tx.sender)
+            .or_default()
+            .insert(tx.nonce, Held { tx, until });
+        self.held_len += 1;
+        Ok(())
     }
 
     /// Queues the transactions held for `sender` that now follow its queued
@@ -689,10 +709,15 @@ mod tests {
             ..from(10, nonce)
         };
         assert!(pool.insert(costing(1), 0, U256::from(100)).is_ok());
+        let funds = Err(Refused::Funds {
+            want: U256::from(120),
+        });
+        assert_eq!(pool.insert(costing(2), 0, U256::from(100)), funds);
         for sender in 11..20 {
             assert!(pool.insert(from(sender, 1), 0, rich).is_ok());
         }
         assert_eq!(pool.insert(from(20, 1), 0, rich), want(0));
+        assert!(pool.insert(from(11, 1), 0, rich).is_ok());
 
         // Once the gap fills, the balance must still pay for all of them, and
         // a nonce executed state has passed is dropped.

@@ -182,11 +182,14 @@ impl Mempool {
             Entry::Occupied(p) => (p.get().next, p.get().owed),
             Entry::Vacant(_) => (executed, U256::ZERO),
         };
-        if tx.nonce != want {
-            return Err(Refused::Nonce { want });
-        }
-        if want - executed >= MAX_SENDER_TXS {
-            return Err(Refused::Sender);
+        // One branch for both refusals keeps the accepted path as fast as
+        // with the nonce check alone.
+        if tx.nonce != want || want - executed >= MAX_SENDER_TXS {
+            return Err(if tx.nonce == want {
+                Refused::Sender
+            } else {
+                Refused::Nonce { want }
+            });
         }
         if !self
             .limits

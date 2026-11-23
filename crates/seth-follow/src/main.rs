@@ -525,6 +525,18 @@ impl Chain {
         Ok(())
     }
 
+    /// Votes again for the roads executed but not yet checked. A save can
+    /// hold them before the member wrote their AppQCs, and nothing else
+    /// votes for them after a restart, so their AppQCs would never form.
+    fn vote_unchecked(&self) {
+        let Some(v) = &self.validator else {
+            return;
+        };
+        for (&road, computed) in self.computed.range(self.checked + 1..) {
+            v.app_vote(road, computed.app);
+        }
+    }
+
     /// Checks the queued AppQCs whose roads have executed.
     fn settle(&mut self) -> std::result::Result<(), Halt> {
         while let Some((road, signed)) = self.signed.pop_first() {
@@ -1703,6 +1715,7 @@ async fn run() -> std::result::Result<(), String> {
             validator::start(opts, &dir, seed, epochs, chain.next, &peers).await?;
         let _ = METRICS.validator.set(node.clone());
         chain.validator = Some(node);
+        chain.vote_unchecked();
         member = Some(running);
     }
     METRICS.next_road.store(chain.next, Relaxed);
@@ -2568,6 +2581,44 @@ mod tests {
         assert_eq!(pipelined.next, 12);
         assert_eq!(pipelined.state.checksum(), sequential.state.checksum());
         assert_eq!(pipelined.computed, sequential.computed);
+    }
+
+    #[tokio::test]
+    async fn votes_again_for_the_unchecked_roads_on_resume() {
+        use seth_validator::mempool::Limits;
+        use seth_validator::node::{Config, Node};
+
+        let dir = env::temp_dir().join(format!("seth-follow-revote-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut chain = chain();
+        let node = Node::open(Config {
+            seed: [1; 32],
+            dir: dir.clone(),
+            epochs: Arc::new(chain.epochs.clone()),
+            start: chain.next,
+            genesis: seth_p2p::autobahn::Timestamp {
+                seconds: Some(0),
+                nanos: Some(0),
+            },
+            view_timeout: Duration::from_secs(2),
+            limits: Limits {
+                txs: 100,
+                gas_wanted: u64::MAX,
+                gas_estimated: u64::MAX,
+            },
+            mempool: 100,
+            tick: Duration::from_millis(20),
+            min_road_block_interval: Duration::ZERO,
+            served_bytes: 1,
+            served_disk_roads: 1,
+            served_disk_bytes: 1,
+        })
+        .unwrap();
+        chain.validator = Some(node.clone());
+        chain.vote_unchecked();
+        assert_eq!(node.stats().app_votes.load(Relaxed), 2);
+        drop((chain, node));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A chain at road 9 that executed roads 6 to 8 and checked up to road 6.

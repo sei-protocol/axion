@@ -349,6 +349,18 @@ async fn serves_the_ethereum_api() {
         get("eth_getBalance", rpc_params![hex20(bob), "latest"]).await,
         json!("0x7")
     );
+    let again = client
+        .request::<Value, _>(
+            "eth_sendRawTransaction",
+            rpc_params![signed(&alice, 0, bob, 7)],
+        )
+        .await;
+    assert!(
+        again
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("already known")),
+        "{again:?}"
+    );
     let receipt = get("eth_getTransactionReceipt", rpc_params![pay.clone()]).await;
     assert_eq!(receipt["status"], json!("0x1"));
     assert_eq!(receipt["gasUsed"], json!("0x5208"));

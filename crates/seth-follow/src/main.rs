@@ -1788,13 +1788,18 @@ async fn run() -> std::result::Result<(), String> {
 
 /// Saves the head once a running save is done, so a restart resumes from
 /// it. A save of the head still running at `deadline` is left for the exit
-/// to cut short, as a kill would, and the restart resumes from the save
-/// before it.
+/// to cut short, as a kill would, and none starts past `deadline`; the
+/// restart then resumes from the save before.
 async fn save_head(rpc: &Rpc<Chain>, deadline: Instant) -> std::result::Result<(), Halt> {
     {
         let mut chain = rpc.chain_mut();
         chain.finish_save(true)?;
         if chain.store.is_none() || chain.next <= chain.saved + 1 {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let road = chain.next - 1;
+            warn!(road, "stopping without saving the head, out of time");
             return Ok(());
         }
         chain.start_save();
@@ -3438,6 +3443,68 @@ mod tests {
         assert_eq!(next, head + 1);
         assert_eq!(saved.app_hash, tip.app_hash);
         assert_eq!(state.checksum(), checksum);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Records nothing until its sender drops, so a save waits.
+    struct Held(Mutex<std::sync::mpsc::Receiver<()>>);
+
+    impl History for Held {
+        fn record(&self, _: &[Road], _: u64) -> storage::Result<()> {
+            let _ = self.0.lock().unwrap().recv();
+            Ok(())
+        }
+        fn merge(&self, _: u64) -> storage::Result<bool> {
+            Ok(false)
+        }
+        fn road(&self, _: u64) -> storage::Result<Option<Road>> {
+            Ok(None)
+        }
+        fn road_by_hash(&self, _: &[u8; 32]) -> storage::Result<Option<Road>> {
+            Ok(None)
+        }
+        fn first(&self) -> storage::Result<Option<u64>> {
+            Ok(None)
+        }
+        fn tx(&self, _: &[u8; 32]) -> storage::Result<Option<(Road, usize)>> {
+            Ok(None)
+        }
+        fn sync(&self) -> storage::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn leaves_a_late_save_of_the_head_to_the_exit() {
+        let dir = env::temp_dir().join(format!("seth-follow-late-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir, Retention::ALL).unwrap());
+        let (release, held) = std::sync::mpsc::channel();
+        let held = Arc::new(Held(Mutex::new(held)));
+        let recorder = Arc::new(Recorder::spawn(held.clone(), true));
+        let mut chain = chain();
+        chain.store = Some(store.clone());
+        chain.recorder = Some(recorder.clone());
+        let saved = chain.saved;
+        recorder.push(road(chain.next - 1), 0).unwrap();
+        let rpc = Rpc::new(chain);
+        save_head(&rpc, Instant::now()).await.unwrap();
+        assert!(
+            rpc.chain().saving.is_none(),
+            "a save started past the deadline"
+        );
+        save_head(&rpc, Instant::now() + Duration::from_millis(50))
+            .await
+            .unwrap();
+        let chain = rpc.chain();
+        assert!(chain.saving.as_ref().is_some_and(|s| !s.done.is_finished()));
+        assert_eq!(chain.saved, saved);
+        let head = chain.next;
+        drop((chain, release));
+        rpc.chain_mut().finish_save(true).unwrap();
+        assert_eq!(store.load().unwrap().unwrap().0, head);
+        drop(rpc);
         fs::remove_dir_all(&dir).unwrap();
     }
 

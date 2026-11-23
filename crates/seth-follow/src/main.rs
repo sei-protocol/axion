@@ -1014,6 +1014,15 @@ impl seth_rpc::Chain for Chain {
         self.gate().owner(sender)
     }
 
+    /// The committee members a member is connected with, or the one peer a
+    /// follower reads roads from.
+    fn peer_count(&self) -> u64 {
+        self.validator.as_ref().map_or(1, |node| {
+            let heard = node.heard().into_iter();
+            heard.filter(|(_, heard)| heard.connections > 0).count() as u64
+        })
+    }
+
     fn admission(&self) -> Option<Arc<dyn seth_rpc::Admission>> {
         self.published.reset(&self.state, self.next);
         Some(Arc::new(self.gate()))
@@ -2845,6 +2854,12 @@ mod tests {
         assert!(chain.pays(&[7; 20], &cost).unwrap());
         chain.network.missing_account_balance = None;
         assert!(!chain.pays(&[7; 20], &cost).unwrap());
+    }
+
+    #[test]
+    fn a_follower_counts_the_peer_it_reads_roads_from() {
+        use seth_rpc::Chain as _;
+        assert_eq!(chain().peer_count(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

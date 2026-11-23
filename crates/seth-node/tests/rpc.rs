@@ -261,11 +261,8 @@ async fn serves_the_ethereum_api() {
         json!(format!("0x{:x}", 21_000 + 2_400 + 1_900))
     );
 
-    let pay = get(
-        "eth_sendRawTransaction",
-        rpc_params![signed(&alice, 0, bob, 7)],
-    )
-    .await;
+    let pay_raw = signed(&alice, 0, bob, 7);
+    let pay = get("eth_sendRawTransaction", rpc_params![pay_raw.clone()]).await;
     let emit = get(
         "eth_sendRawTransaction",
         rpc_params![signed(&alice, 1, emitter, 0)],
@@ -295,6 +292,10 @@ async fn serves_the_ethereum_api() {
     let pending = get("eth_getTransactionByHash", rpc_params![pay.clone()]).await;
     assert_eq!(pending["hash"], json!(pay));
     assert_eq!(pending["blockHash"], Value::Null);
+    let raw = |hash| get("eth_getRawTransactionByHash", rpc_params![hash]);
+    assert_eq!(raw(pay.clone()).await, json!(pay_raw));
+    assert_eq!(raw(json!(format!("0x{:064x}", 1))).await, Value::Null);
+    assert_eq!(get("net_peerCount", rpc_params![]).await, json!("0x0"));
 
     let blocks = get("eth_newBlockFilter", rpc_params![]).await;
     let topic = format!("0x{:064x}", 7);
@@ -350,6 +351,7 @@ async fn serves_the_ethereum_api() {
         json!("0x7")
     );
     let receipt = get("eth_getTransactionReceipt", rpc_params![pay.clone()]).await;
+    assert_eq!(raw(pay.clone()).await, json!(pay_raw));
     assert_eq!(receipt["status"], json!("0x1"));
     assert_eq!(receipt["gasUsed"], json!("0x5208"));
     assert_eq!(receipt["to"], json!(hex20(bob)));

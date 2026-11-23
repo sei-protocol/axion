@@ -644,8 +644,8 @@ fn stream_qcs_req(v: &Value) -> Built<ab::StreamQcsReq> {
     })
 }
 
-/// Seth's canonical bytes and hash of the hashed message `name` built from
-/// `v`.
+/// Seth's canonical bytes and hash of the message `name` built from `v`,
+/// one of the messages of 2.1, which are the only ones hashed.
 fn hashed(name: &str, v: &Value) -> Built<(Vec<u8>, ab::Hash)> {
     fn of(m: impl Message) -> (Vec<u8>, ab::Hash) {
         (m.encode_to_vec(), ab::hash(&m))
@@ -658,11 +658,11 @@ fn hashed(name: &str, v: &Value) -> Built<(Vec<u8>, ab::Hash)> {
         "autobahn.RoadBlockHeader" => of(road_header(v)?),
         "autobahn.TimeoutVote" => of(timeout_vote(v)?),
         "autobahn.AppProposal" => of(app_proposal(v)?),
-        _ => return Err(format!("no hashed Seth message {name}")),
+        _ => return Err(format!("no Seth message {name}")),
     })
 }
 
-/// Seth's encoding of the wire message `name` built from `v`.
+/// Seth's encoding of the message `name` built from `v`.
 fn encode(name: &str, v: &Value) -> Built<Vec<u8>> {
     Ok(match name {
         "autobahn.LaneQC" => lane_qc(v)?.encode_to_vec(),
@@ -699,7 +699,7 @@ fn encode(name: &str, v: &Value) -> Built<Vec<u8>> {
         "p2p.giga.StreamFullCommitQCsReq" | "p2p.giga.StreamAppQCsReq" => {
             stream_qcs_req(v)?.encode_to_vec()
         }
-        _ => return Err(format!("no Seth message {name}")),
+        _ => hashed(name, v)?.0,
     })
 }
 

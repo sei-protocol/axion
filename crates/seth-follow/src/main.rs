@@ -217,6 +217,8 @@ struct Chain {
     /// Road `next - 1` as the RPC serves it, if it executed or was recorded.
     head: Option<Road>,
     next: u64,
+    /// The road this run started executing from.
+    started: u64,
     computed: BTreeMap<u64, Computed>,
     checked: u64,
     /// AppQCs for roads not executed yet. They outlive the peer that sent
@@ -1010,6 +1012,25 @@ impl seth_rpc::Chain for Chain {
         self.gate().refusal()
     }
 
+    /// Behind while `/readyz` would refuse, up to the last road an AppQC
+    /// checks.
+    fn syncing(&self) -> Option<seth_rpc::Syncing> {
+        let now = metrics::unix_now()?;
+        if METRICS.ready(now, KEEP / 2) {
+            return None;
+        }
+        let current = self.next - 1;
+        let highest = self
+            .signed
+            .last_key_value()
+            .map_or(current, |(road, _)| *road);
+        Some(seth_rpc::Syncing {
+            starting: self.started.saturating_sub(1),
+            current,
+            highest: highest.max(current),
+        })
+    }
+
     fn owner(&self, sender: &[u8; 20]) -> Option<String> {
         self.gate().owner(sender)
     }
@@ -1605,6 +1626,7 @@ async fn run() -> std::result::Result<(), String> {
         tip: Tip::default(),
         head: None,
         next: first_road,
+        started: first_road,
         computed: BTreeMap::new(),
         checked: first_road - 1,
         signed: BTreeMap::new(),
@@ -2626,6 +2648,7 @@ mod tests {
             },
             head: None,
             next: 9,
+            started: 9,
             computed: (6..9).map(|road| (road, computed(road))).collect(),
             checked: 6,
             signed: BTreeMap::new(),
@@ -2845,6 +2868,23 @@ mod tests {
         assert!(chain.pays(&[7; 20], &cost).unwrap());
         chain.network.missing_account_balance = None;
         assert!(!chain.pays(&[7; 20], &cost).unwrap());
+    }
+
+    #[test]
+    fn reports_syncing_up_to_the_last_road_an_app_qc_checks() {
+        use seth_rpc::{Chain as _, Syncing};
+        let mut chain = chain();
+        // Nothing has executed, so the follower is not ready.
+        let behind = |highest| {
+            Some(Syncing {
+                starting: 8,
+                current: 8,
+                highest,
+            })
+        };
+        assert_eq!(chain.syncing(), behind(8));
+        chain.signed.insert(20, [0; 32]);
+        assert_eq!(chain.syncing(), behind(20));
     }
 
     #[tokio::test(flavor = "multi_thread")]

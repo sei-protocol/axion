@@ -409,9 +409,12 @@ impl Gate {
         let cost = cost(&tx)?;
         // A view read before a road that the pool has since seen execute is
         // read again.
-        let refused = loop {
+        let sender = Address::from(tx.sender);
+        let (refused, balance) = loop {
             let view = self.published.load();
-            self.check_pays(&view, tx.sender.into(), cost)?;
+            let balance = self
+                .balance_in(&view, sender)
+                .map_err(|_| "reading the state database")?;
             let pending = Tx {
                 raw: raw.clone(),
                 sender: tx.sender,
@@ -423,19 +426,20 @@ impl Gate {
             let nonce = view
                 .nonce(&tx.sender)
                 .map_err(|_| "reading the state database")?;
-            match node.submit(pending, nonce, view.next) {
+            match node.submit(pending, nonce, balance, view.next) {
                 Ok(()) => {
                     self.senders.keep(tx.hash, tx.sender, view.next);
                     return Ok(tx.hash);
                 }
                 Err(Refused::Stale) => {}
-                Err(refused) => break refused,
+                Err(refused) => break (refused, balance),
             }
         };
         Err(match refused {
             Refused::Full => "the lane's mempool cannot take it".into(),
             Refused::TooLarge => "no lane block can hold it".into(),
             Refused::Nonce { want } => format!("bad nonce: got {}, want {want}", tx.nonce()),
+            Refused::Funds { want } => insufficient_funds(sender, balance, want),
             Refused::Stale => unreachable!("stale views are read again"),
         })
     }
@@ -455,20 +459,14 @@ impl Gate {
         };
         Ok(absent.unwrap_or(U256::ZERO))
     }
+}
 
-    /// Refuses a sender whose balance in `view` is below `cost`.
-    fn check_pays(&self, view: &View, sender: Address, cost: U256) -> Result<(), String> {
-        let balance = self
-            .balance_in(view, sender)
-            .map_err(|_| "reading the state database")?;
-        if balance < cost {
-            return Err(format!(
-                "insufficient funds for gas * price + value: address {} have {balance} want {cost}",
-                sender.to_checksum(None)
-            ));
-        }
-        Ok(())
-    }
+/// The refusal of `sender`, whose balance `have` is below `want`.
+fn insufficient_funds(sender: Address, have: U256, want: U256) -> String {
+    format!(
+        "insufficient funds for gas * price + value: address {} have {have} want {want}",
+        sender.to_checksum(None)
+    )
 }
 
 /// Refuses `tx` when its gas limit is below the intrinsic gas, or the
@@ -796,23 +794,21 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_sender_who_cannot_pay() {
+    fn reads_the_balance_a_sender_pays_from() {
         let gate = admission(None, None);
-        let cost = cost(&tx(21_000, 3, U256::from(5))).unwrap();
+        let balance = |view: &View, address| gate.balance_in(view, address).unwrap();
+        assert_eq!(balance(&view(9, Some(63_005)), SENDER), U256::from(63_005));
+        assert_eq!(balance(&view(9, None), SENDER), U256::ZERO);
+        let funded = admission(None, Some(U256::from(1) << 200));
+        let funded = funded.balance_in(&view(9, None), SENDER).unwrap();
+        assert_eq!(funded, U256::from(1) << 200);
         assert_eq!(
-            gate.check_pays(&view(9, Some(63_005)), SENDER, cost),
-            Ok(())
-        );
-        assert_eq!(
-            gate.check_pays(&view(9, Some(63_004)), SENDER, cost),
-            Err(format!(
+            insufficient_funds(SENDER, U256::from(63_004), U256::from(63_005)),
+            format!(
                 "insufficient funds for gas * price + value: address {} have 63004 want 63005",
                 SENDER.to_checksum(None)
-            ))
+            )
         );
-        assert!(gate.check_pays(&view(9, None), SENDER, cost).is_err());
-        let funded = admission(None, Some(U256::from(1) << 200));
-        assert_eq!(funded.check_pays(&view(9, None), SENDER, cost), Ok(()));
     }
 
     #[test]
@@ -822,17 +818,11 @@ mod tests {
             balances: vec![(SENDER, U256::from(100))],
         };
         let gate = admission(Some(alloc), Some(U256::from(1) << 200));
+        let balance = |view: &View, address| gate.balance_in(view, address).unwrap();
         let absent = |next| view(next, None);
-        assert_eq!(gate.check_pays(&absent(3), SENDER, U256::from(100)), Ok(()));
-        assert!(gate
-            .check_pays(&absent(3), SENDER, U256::from(101))
-            .is_err());
-        assert!(gate
-            .check_pays(&absent(3), Address::ZERO, U256::from(1))
-            .is_err());
-        assert!(gate.check_pays(&absent(4), SENDER, U256::from(1)).is_ok());
-        assert!(gate
-            .check_pays(&view(4, Some(0)), SENDER, U256::from(1))
-            .is_err());
+        assert_eq!(balance(&absent(3), SENDER), U256::from(100));
+        assert_eq!(balance(&absent(3), Address::ZERO), U256::ZERO);
+        assert_eq!(balance(&absent(4), SENDER), U256::from(1) << 200);
+        assert_eq!(balance(&view(4, Some(0)), SENDER), U256::ZERO);
     }
 }

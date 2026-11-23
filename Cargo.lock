@@ -4248,6 +4248,7 @@ dependencies = [
 name = "seth-validator"
 version = "0.1.0"
 dependencies = [
+ "alloy-primitives",
  "base64",
  "hex",
  "prost",

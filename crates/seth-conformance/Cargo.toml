@@ -17,6 +17,9 @@ seth-ordering = { path = "../seth-ordering" }
 seth-crypto = { path = "../seth-crypto" }
 seth-giga = { path = "../seth-giga" }
 seth-lthash = { path = "../seth-lthash" }
+seth-p2p = { path = "../seth-p2p" }
+prost = "=0.13.5"
+sha2.workspace = true
 
 [lints]
 workspace = true

@@ -2437,6 +2437,11 @@ mod tests {
 
     /// Keeps `node`'s mempool fed with distinct transactions.
     fn feed(node: Arc<Node>) -> JoinHandle<()> {
+        feed_every(node, Duration::from_millis(100))
+    }
+
+    /// Keeps `node`'s mempool fed with a distinct transaction every `every`.
+    fn feed_every(node: Arc<Node>, every: Duration) -> JoinHandle<()> {
         tokio::spawn(async move {
             for i in 0u64..=u64::MAX {
                 let mut sender = [0; 20];
@@ -2450,7 +2455,7 @@ mod tests {
                     cost: [0; 32],
                 };
                 let _ = node.submit(tx, 0, 0);
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(every).await;
             }
         })
     }
@@ -2507,9 +2512,19 @@ mod tests {
         net: &Net,
         ids: std::ops::Range<usize>,
     ) -> Vec<(Arc<Node>, Vec<JoinHandle<()>>)> {
+        start_fed(net, ids, Duration::from_millis(100)).await
+    }
+
+    /// Runs members `ids`, each fed a transaction every `every` and executing
+    /// what it finalises.
+    async fn start_fed(
+        net: &Net,
+        ids: std::ops::Range<usize>,
+        every: Duration,
+    ) -> Vec<(Arc<Node>, Vec<JoinHandle<()>>)> {
         let mut up = start(net, ids).await;
         for (n, tasks) in &mut up {
-            tasks.extend([feed(n.clone()), execute(n.clone())]);
+            tasks.extend([feed_every(n.clone(), every), execute(n.clone())]);
         }
         up
     }
@@ -2523,13 +2538,15 @@ mod tests {
 
     /// With one of four members down, a view it leads ends as soon as the
     /// others time it out, so they keep finalising at close to the full rate.
-    /// Timed, so run alone.
+    /// Timed, so run alone. Fed fast enough that leaders always have lane
+    /// blocks to propose, so the rate counts what the members can finalise
+    /// rather than how often transactions arrive.
     #[ignore]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn three_of_four_members_keep_the_full_rate() {
         let _one = COMMITTEE.lock().await;
         let net = Net::new();
-        let mut up = start_loaded(&net, 0..4).await;
+        let mut up = start_fed(&net, 0..4, Duration::from_millis(10)).await;
         reach(&up[0].0, 20).await;
         let all = rate(&up[0].0).await;
         stop_last(&mut up).await;

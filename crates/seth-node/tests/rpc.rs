@@ -91,6 +91,14 @@ async fn info_methods_answer_as_geth_or_seid() {
     // A node that executes its own blocks is never behind, as in geth.
     let syncing: Value = client.request("eth_syncing", rpc_params![]).await.unwrap();
     assert_eq!(syncing, json!(false));
+    let Err(ClientError::Call(error)) = client
+        .request::<Value, _>("eth_syncing", rpc_params![true])
+        .await
+    else {
+        panic!("eth_syncing should refuse arguments");
+    };
+    assert_eq!(error.code(), -32602);
+    assert_eq!(error.message(), "too many arguments, want at most 0");
     server.stop().unwrap();
     server.stopped().await;
     std::fs::remove_dir_all(data).unwrap();

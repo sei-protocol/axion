@@ -703,7 +703,10 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
                 .map_or(Value::Null, |(block, index)| receipt_json(&block, index)))
         }),
         ("eth_accounts", |_, _| Ok(json!([]))),
-        ("eth_syncing", |node, _| {
+        ("eth_syncing", |node, args| {
+            if !args.is_empty() {
+                return Err(invalid("too many arguments, want at most 0"));
+            }
             Ok(node.syncing().map_or(json!(false), |syncing| {
                 json!({
                     "startingBlock": quantity(syncing.starting),

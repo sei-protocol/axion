@@ -232,6 +232,9 @@ struct Chain {
     /// The checked road of the last finished save.
     saved_checked: u64,
     saving: Option<Saving>,
+    /// Set when road `next` does not execute, for the follow loop to save
+    /// the chain before it halts.
+    save_before_halt: bool,
     /// Roads of history the store keeps for the RPC, `u64::MAX` for `all` and 0
     /// for `none`.
     history: u64,
@@ -373,7 +376,7 @@ impl Chain {
             Err(ExecuteError::Invalid(e)) => {
                 // A halt such as an upgrade's is resumed by a restart from
                 // here, on a binary that has its handler.
-                self.save()?;
+                self.save_before_halt = true;
                 if let BlockError::Engine(EngineError::Hook(error)) = &e {
                     if let Some(upgrade::Halt::Needed { plan, block }) = error.downcast_ref() {
                         return Err(Halt::Upgrade {
@@ -677,6 +680,7 @@ impl Chain {
     }
 
     /// Saves the state and waits for the save.
+    #[cfg(test)]
     fn save(&mut self) -> std::result::Result<(), Halt> {
         self.finish_save(true)?;
         self.start_save();
@@ -1614,6 +1618,7 @@ async fn run() -> std::result::Result<(), String> {
         saved: first_road - 1,
         saved_checked: first_road - 1,
         saving: None,
+        save_before_halt: false,
         history: retention.roads,
         validator: None,
         routes: Arc::new(routes),
@@ -1776,7 +1781,7 @@ async fn run() -> std::result::Result<(), String> {
     info!(road = rpc.chain().next, "stopping");
     let deadline = Instant::now() + STOP_SAVE_WITHIN;
     let saved = match stopped {
-        Ok(()) => save_head(&rpc, deadline).await,
+        Ok(()) => save_head(&rpc, Some(deadline)).await,
         Err(_) => finish_saving(&rpc).await,
     };
     let recorder = rpc.chain().recorder.clone();
@@ -1792,11 +1797,11 @@ async fn run() -> std::result::Result<(), String> {
 }
 
 /// Saves the head once a running save is done, so a restart resumes from
-/// it. A save still running at `deadline` is left for the exit to cut
-/// short, as a kill would, and none starts past `deadline`; the restart
-/// then resumes from the last save that finished.
-async fn save_head(rpc: &Rpc<Chain>, deadline: Instant) -> std::result::Result<(), Halt> {
-    if !save_done(rpc, Some(deadline)).await {
+/// it. A save still running at `deadline`, if any, is left for the exit to
+/// cut short, as a kill would, and none starts past it; the restart then
+/// resumes from the last save that finished.
+async fn save_head(rpc: &Rpc<Chain>, deadline: Option<Instant>) -> std::result::Result<(), Halt> {
+    if !save_done(rpc, deadline).await {
         let road = rpc.chain().next - 1;
         warn!(road, "stopping before the running save finished");
         return Ok(());
@@ -1807,19 +1812,29 @@ async fn save_head(rpc: &Rpc<Chain>, deadline: Instant) -> std::result::Result<(
         if chain.store.is_none() || chain.next <= chain.saved + 1 {
             return Ok(());
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             let road = chain.next - 1;
             warn!(road, "stopping without saving the head, out of time");
             return Ok(());
         }
         chain.start_save();
     }
-    if !save_done(rpc, Some(deadline)).await {
+    if !save_done(rpc, deadline).await {
         let road = rpc.chain().next - 1;
         warn!(road, "stopping before the save of the head finished");
         return Ok(());
     }
     rpc.chain_mut().finish_save(true)
+}
+
+/// Saves the chain before a halt at a road that does not execute, so a
+/// restart resumes from that road, without holding the chain from RPC
+/// readers while the save runs.
+async fn save_and_halt(rpc: &Rpc<Chain>, halt: Halt) -> Halt {
+    if !std::mem::take(&mut rpc.chain_mut().save_before_halt) {
+        return halt;
+    }
+    save_head(rpc, None).await.err().unwrap_or(halt)
 }
 
 /// Waits for a running save, then moves the state onto the rows it wrote.
@@ -2147,9 +2162,11 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             };
             let (sealed, next) = rpc.chain().seal(planned, next);
             ahead = next;
-            {
+            let halted = 'extend: {
                 let mut chain = rpc.chain_mut();
-                chain.extend(sealed)?;
+                if let Err(halt) = chain.extend(sealed) {
+                    break 'extend Some(halt);
+                }
                 chain.settle()?;
                 while chain.signed.len() < QUEUED_APP_QCS {
                     match rx.try_recv() {
@@ -2174,6 +2191,10 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                     (logged, logged_road) = (Instant::now(), chain.next);
                 }
                 chain.finish_save(false)?;
+                None
+            };
+            if let Some(halt) = halted {
+                return Err(save_and_halt(rpc, halt).await);
             }
             let record = {
                 let chain = rpc.chain();
@@ -2642,6 +2663,7 @@ mod tests {
             saved: 0,
             saved_checked: 0,
             saving: None,
+            save_before_halt: false,
             history: HISTORY,
         }
     }
@@ -3195,8 +3217,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_due_upgrade_halts_before_extending_the_chain() {
+    /// Schedules an upgrade at road `chain.next` and seals that road.
+    fn upgrade_due(chain: &mut Chain) -> (upgrade::Plan, Sealed) {
         use seth_engine::{Env, HookError, NativeCall, NativeOutcome, NativeState};
         use seth_gov::{gov::Electorate, Governance};
 
@@ -3222,7 +3244,6 @@ mod tests {
             }
         }
 
-        let mut chain = chain();
         let due = upgrade::Plan {
             name: "v9.9".into(),
             height: chain.next,
@@ -3255,7 +3276,6 @@ mod tests {
             Default::default(),
         )));
 
-        let before = (chain.tip, chain.state.checksum());
         let decoded = decode(
             &chain.network,
             Block {
@@ -3266,6 +3286,14 @@ mod tests {
             },
         );
         let (sealed, _) = chain.seal(chain.plan(decoded), None);
+        (due, sealed)
+    }
+
+    #[test]
+    fn a_due_upgrade_halts_before_extending_the_chain() {
+        let mut chain = chain();
+        let (due, sealed) = upgrade_due(&mut chain);
+        let before = (chain.tip, chain.state.checksum());
         assert!(matches!(
             chain.extend(sealed),
             Err(Halt::Upgrade { plan, block }) if plan == due && block == due.height
@@ -3459,7 +3487,7 @@ mod tests {
         }
         let (tip, checksum) = (chain.tip, chain.state.checksum());
         let rpc = Rpc::new(chain);
-        save_head(&rpc, Instant::now() + STOP_SAVE_WITHIN)
+        save_head(&rpc, Some(Instant::now() + STOP_SAVE_WITHIN))
             .await
             .unwrap();
         drop(rpc);
@@ -3513,17 +3541,17 @@ mod tests {
         let saved = chain.saved;
         recorder.push(road(chain.next - 1), 0).unwrap();
         let rpc = Rpc::new(chain);
-        save_head(&rpc, Instant::now()).await.unwrap();
+        save_head(&rpc, Some(Instant::now())).await.unwrap();
         assert!(
             rpc.chain().saving.is_none(),
             "a save started past the deadline"
         );
-        save_head(&rpc, Instant::now() + Duration::from_secs(1))
+        save_head(&rpc, Some(Instant::now() + Duration::from_secs(1)))
             .await
             .unwrap();
         let late = tokio::spawn({
             let rpc = rpc.clone();
-            async move { save_head(&rpc, Instant::now() + Duration::from_millis(50)).await }
+            async move { save_head(&rpc, Some(Instant::now() + Duration::from_millis(50))).await }
         });
         let late = tokio::time::timeout(Duration::from_secs(5), late).await;
         late.expect("waited past the deadline for the running save")
@@ -3560,7 +3588,7 @@ mod tests {
         let rpc = Rpc::new(chain);
         let stop = tokio::spawn({
             let rpc = rpc.clone();
-            async move { save_head(&rpc, Instant::now() + STOP_SAVE_WITHIN).await }
+            async move { save_head(&rpc, Some(Instant::now() + STOP_SAVE_WITHIN)).await }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         let read = tokio::task::spawn_blocking({
@@ -3572,6 +3600,54 @@ mod tests {
         assert_eq!(read.expect("a reader waited for the save").unwrap(), head);
         stop.await.unwrap().unwrap();
         assert_eq!(store.load().unwrap().unwrap().0, head);
+        drop(rpc);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn serves_readers_while_a_halt_saves_the_chain() {
+        let dir = env::temp_dir().join(format!("seth-follow-halt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir, Retention::ALL).unwrap());
+        let (release, held) = std::sync::mpsc::channel();
+        let recorder = Arc::new(Recorder::spawn(Arc::new(Held(Mutex::new(held))), true));
+        let mut chain = chain();
+        let (due, sealed) = upgrade_due(&mut chain);
+        chain.store = Some(store.clone());
+        chain.recorder = Some(recorder.clone());
+        recorder.push(road(chain.next - 1), 0).unwrap();
+        let (head, tip) = (chain.next, chain.tip);
+        let rpc = Rpc::new(chain);
+        let halted = tokio::spawn({
+            let rpc = rpc.clone();
+            async move {
+                let halt = rpc.chain_mut().extend(sealed).unwrap_err();
+                save_and_halt(&rpc, halt).await
+            }
+        });
+        let read = tokio::task::spawn_blocking({
+            let rpc = rpc.clone();
+            move || {
+                let until = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let chain = rpc.chain();
+                    if chain.saving.is_some() || Instant::now() >= until {
+                        return chain.saving.is_some().then_some(chain.next);
+                    }
+                    drop(chain);
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        let read = tokio::time::timeout(Duration::from_secs(5), read).await;
+        drop(release);
+        let read = read.expect("a reader waited for the save").unwrap();
+        assert_eq!(read, Some(head), "no save ran before the halt");
+        let halt = halted.await.unwrap();
+        assert!(matches!(halt, Halt::Upgrade { plan, .. } if plan == due));
+        let (next, _, saved, ..) = store.load().unwrap().unwrap();
+        assert_eq!((next, saved), (head, tip));
         drop(rpc);
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -1763,6 +1763,7 @@ async fn run() -> std::result::Result<(), String> {
     };
     let stopped = tokio::select! {
         halted = following => {
+            save_done(&rpc, None).await;
             if let Err(saving) = rpc.chain_mut().finish_save(true) {
                 error!(error = ?saving, "saving");
             }
@@ -1776,7 +1777,10 @@ async fn run() -> std::result::Result<(), String> {
     info!(road = rpc.chain().next, "stopping");
     let saved = match stopped {
         Ok(()) => save_head(&rpc, Instant::now() + STOP_SAVE_WITHIN).await,
-        Err(_) => rpc.chain_mut().finish_save(true),
+        Err(_) => {
+            save_done(&rpc, None).await;
+            rpc.chain_mut().finish_save(true)
+        }
     };
     let recorder = rpc.chain().recorder.clone();
     let recorded = recorder.map_or(Ok(()), |r| r.flush());
@@ -1791,6 +1795,7 @@ async fn run() -> std::result::Result<(), String> {
 /// to cut short, as a kill would, and none starts past `deadline`; the
 /// restart then resumes from the save before.
 async fn save_head(rpc: &Rpc<Chain>, deadline: Instant) -> std::result::Result<(), Halt> {
+    save_done(rpc, None).await;
     {
         let mut chain = rpc.chain_mut();
         chain.finish_save(true)?;
@@ -1804,21 +1809,29 @@ async fn save_head(rpc: &Rpc<Chain>, deadline: Instant) -> std::result::Result<(
         }
         chain.start_save();
     }
-    let finished = || {
-        rpc.chain()
-            .saving
-            .as_ref()
-            .is_some_and(|s| s.done.is_finished())
-    };
-    while !finished() {
-        if Instant::now() >= deadline {
-            let road = rpc.chain().next - 1;
-            warn!(road, "stopping before the save of the head finished");
-            return Ok(());
+    if !save_done(rpc, Some(deadline)).await {
+        let road = rpc.chain().next - 1;
+        warn!(road, "stopping before the save of the head finished");
+        return Ok(());
+    }
+    rpc.chain_mut().finish_save(true)
+}
+
+/// Waits for a running save to finish, or until `deadline`, without holding
+/// the chain from RPC readers, so that joining it then takes no time.
+async fn save_done(rpc: &Rpc<Chain>, deadline: Option<Instant>) -> bool {
+    while rpc
+        .chain()
+        .saving
+        .as_ref()
+        .is_some_and(|s| !s.done.is_finished())
+    {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return false;
         }
         tokio::time::sleep(SAVE_POLL).await;
     }
-    rpc.chain_mut().finish_save(true)
+    true
 }
 
 /// Why `task`, named `name`, ended, when it should run until the process
@@ -3503,6 +3516,39 @@ mod tests {
         let head = chain.next;
         drop((chain, release));
         rpc.chain_mut().finish_save(true).unwrap();
+        assert_eq!(store.load().unwrap().unwrap().0, head);
+        drop(rpc);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn serves_readers_while_a_stop_waits_for_a_save() {
+        let dir = env::temp_dir().join(format!("seth-follow-wait-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir, Retention::ALL).unwrap());
+        let (release, held) = std::sync::mpsc::channel();
+        let recorder = Arc::new(Recorder::spawn(Arc::new(Held(Mutex::new(held))), true));
+        let mut chain = chain();
+        chain.store = Some(store.clone());
+        chain.recorder = Some(recorder.clone());
+        recorder.push(road(chain.next - 1), 0).unwrap();
+        chain.start_save();
+        let head = chain.next;
+        let rpc = Rpc::new(chain);
+        let stop = tokio::spawn({
+            let rpc = rpc.clone();
+            async move { save_head(&rpc, Instant::now() + STOP_SAVE_WITHIN).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let read = tokio::task::spawn_blocking({
+            let rpc = rpc.clone();
+            move || rpc.chain().next
+        });
+        let read = tokio::time::timeout(Duration::from_secs(5), read).await;
+        drop(release);
+        assert_eq!(read.expect("a reader waited for the save").unwrap(), head);
+        stop.await.unwrap().unwrap();
         assert_eq!(store.load().unwrap().unwrap().0, head);
         drop(rpc);
         fs::remove_dir_all(&dir).unwrap();

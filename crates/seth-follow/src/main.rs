@@ -514,9 +514,7 @@ impl Chain {
             return Ok(());
         };
         v.app_vote(head.number, self.tip.app_hash);
-        let pays = |sender: &[u8; 20], cost: &[u8; 32]| {
-            Ok(self.state.balance(sender)? >= U256::from_be_bytes(*cost))
-        };
+        let pays = |sender: &[u8; 20], cost: &[u8; 32]| self.pays(sender, cost);
         v.try_executed(head.number, |sender| self.state.nonce(sender), pays)
             .map_err(|error| {
                 Halt::Fatal(format!("reading state for road {}: {error}", head.number))
@@ -1035,6 +1033,25 @@ impl seth_rpc::Chain for Chain {
 }
 
 impl Chain {
+    /// Whether `sender`'s balance after the executed roads covers `cost`,
+    /// read as execution and admission read it.
+    fn pays(
+        &self,
+        sender: &[u8; 20],
+        cost: &[u8; 32],
+    ) -> std::result::Result<bool, StateReadError> {
+        use seth_engine::PreState as _;
+        use seth_rpc::Chain as _;
+
+        let address = Address::from(*sender);
+        let account = self
+            .state
+            .account(address)?
+            .or_else(|| self.absent(address));
+        let balance = account.map_or(U256::ZERO, |account| account.balance);
+        Ok(balance >= U256::from_be_bytes(*cost))
+    }
+
     /// Admission, reading the state [`Chain::published`] last.
     fn gate(&self) -> Gate {
         Gate {
@@ -2753,6 +2770,16 @@ mod tests {
         let zero = [write(&balance_key(&[4; 20]), &[0; 32])];
         chain.state.apply(9, &zero).unwrap();
         check(&chain);
+    }
+
+    #[test]
+    fn a_fresh_sender_pays_with_the_missing_account_balance() {
+        let mut chain = chain();
+        chain.network.missing_account_balance = Some(seth_giga::block::missing_account_balance());
+        let cost = U256::from(1).to_be_bytes();
+        assert!(chain.pays(&[7; 20], &cost).unwrap());
+        chain.network.missing_account_balance = None;
+        assert!(!chain.pays(&[7; 20], &cost).unwrap());
     }
 
     #[tokio::test(flavor = "multi_thread")]

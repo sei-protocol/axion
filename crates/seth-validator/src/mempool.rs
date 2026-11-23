@@ -212,7 +212,8 @@ impl Mempool {
 
     /// Reconciles a road with fallible reads of executed state, where `pays`
     /// tells whether a sender's balance covers a cost. A failed nonce read
-    /// leaves that sender queued for reconciliation on retry.
+    /// leaves that sender queued for reconciliation on retry; a failed balance
+    /// read keeps every restarted sender's transactions queued.
     pub fn try_executed<E>(
         &mut self,
         road: u64,
@@ -265,7 +266,13 @@ impl Mempool {
     /// transactions that can still execute: the run of nonces from its
     /// executed one that its balance pays for, one transaction at a time.
     /// Copies left in lane blocks not yet executed can no longer execute, as
-    /// each follows the transaction that did not.
+    /// each follows the transaction that did not. Once `pays` fails, the
+    /// remaining runs are kept unchecked rather than lost, and execution
+    /// rejects any that their balance cannot pay for.
+    ///
+    /// The queue can grow past its capacity by the transactions in flight:
+    /// they were accepted, and dropping them would strand their senders
+    /// silently. Admission refuses new transactions as full until it drains.
     fn requeue<E>(
         &mut self,
         mut restarted: BTreeMap<[u8; 20], Restart>,
@@ -293,15 +300,14 @@ impl Mempool {
             txs.sort_unstable_by_key(|tx| tx.nonce);
             let mut next = executed;
             for tx in txs.into_iter().skip_while(|tx| tx.nonce < executed) {
-                if tx.nonce != next || result.is_err() {
+                if tx.nonce != next {
                     break;
                 }
-                match pays(&sender, &tx.cost) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(error) => {
-                        result = Err(error);
-                        break;
+                if result.is_ok() {
+                    match pays(&sender, &tx.cost) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(error) => result = Err(error),
                     }
                 }
                 next += 1;
@@ -578,6 +584,31 @@ mod tests {
         assert_eq!(pool.next_nonce(&sender, 0), 0);
         assert!(pool.is_empty());
         assert!(pool.insert(from(1, 0), 0).is_ok());
+    }
+
+    #[test]
+    fn a_failed_balance_read_keeps_every_restarted_sender() {
+        let limits = Limits {
+            txs: 10,
+            gas_wanted: u64::MAX,
+            gas_estimated: u64::MAX,
+        };
+        let mut pool = Mempool::new(limits, 10);
+        for sender in [1, 2] {
+            assert!(pool.insert(from(sender, 0), 0).is_ok());
+        }
+        pool.seal(SystemTime::UNIX_EPOCH);
+        for sender in [1, 2] {
+            assert!(pool.insert(from(sender, 1), 0).is_ok());
+        }
+        pool.finalise(5);
+
+        let nonce = |_: &[u8; 20]| Ok(0);
+        assert!(pool.try_executed(5, nonce, |_, _| Err(())).is_err());
+        assert_eq!(pool.next_nonce(&[1; 20], 0), 2);
+        assert_eq!(pool.next_nonce(&[2; 20], 0), 2);
+        let block = pool.seal(SystemTime::UNIX_EPOCH);
+        assert_eq!(block.txs.len(), 4);
     }
 
     #[test]

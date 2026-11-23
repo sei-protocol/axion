@@ -10,6 +10,10 @@ use alloy_primitives::U256;
 use seth_p2p::autobahn::{Payload, Timestamp};
 use seth_p2p::verify::{MAX_TXS, MAX_TXS_BYTES};
 
+/// The most transactions one sender may have not yet executed, a tenth of
+/// the default pool, so that no sender fills a lane alone.
+pub const MAX_SENDER_TXS: u64 = 1_000;
+
 #[derive(Clone)]
 pub struct Tx {
     pub raw: Vec<u8>,
@@ -52,6 +56,8 @@ pub enum Refused {
     /// The sender's balance must cover `want`: the cost of this transaction
     /// and of its transactions not yet executed.
     Funds { want: U256 },
+    /// The sender has [`MAX_SENDER_TXS`] transactions not yet executed.
+    Sender,
     /// The executed state given is older than the one the pool last saw.
     Stale,
 }
@@ -178,6 +184,9 @@ impl Mempool {
         };
         if tx.nonce != want {
             return Err(Refused::Nonce { want });
+        }
+        if want - executed >= MAX_SENDER_TXS {
+            return Err(Refused::Sender);
         }
         if !self
             .limits
@@ -560,6 +569,26 @@ mod tests {
         pool.try_executed(6, |_| Ok(1), pays).unwrap();
         assert_eq!(pool.next_nonce(&[1; 20], 1), 2);
         assert_eq!(pool.insert(costing(2, 1), 1, U256::from(40)), funds(41));
+    }
+
+    #[test]
+    fn a_sender_has_at_most_its_share_not_yet_executed() {
+        let limits = Limits {
+            txs: MAX_TXS,
+            gas_wanted: u64::MAX,
+            gas_estimated: u64::MAX,
+        };
+        let mut pool = Mempool::new(limits, 2 * MAX_SENDER_TXS as usize);
+        for nonce in 0..MAX_SENDER_TXS {
+            assert!(pool.insert(from(1, nonce), 0, U256::ZERO).is_ok());
+        }
+        let next = from(1, MAX_SENDER_TXS);
+        assert_eq!(
+            pool.insert(next.clone(), 0, U256::ZERO),
+            Err(Refused::Sender)
+        );
+        assert!(pool.insert(from(2, 0), 0, U256::ZERO).is_ok());
+        assert!(pool.insert(next, 1, U256::ZERO).is_ok());
     }
 
     #[test]

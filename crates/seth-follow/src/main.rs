@@ -1763,8 +1763,7 @@ async fn run() -> std::result::Result<(), String> {
     };
     let stopped = tokio::select! {
         halted = following => {
-            save_done(&rpc, None).await;
-            if let Err(saving) = rpc.chain_mut().finish_save(true) {
+            if let Err(saving) = finish_saving(&rpc).await {
                 error!(error = ?saving, "saving");
             }
             return halted;
@@ -1777,10 +1776,7 @@ async fn run() -> std::result::Result<(), String> {
     info!(road = rpc.chain().next, "stopping");
     let saved = match stopped {
         Ok(()) => save_head(&rpc, Instant::now() + STOP_SAVE_WITHIN).await,
-        Err(_) => {
-            save_done(&rpc, None).await;
-            rpc.chain_mut().finish_save(true)
-        }
+        Err(_) => finish_saving(&rpc).await,
     };
     let recorder = rpc.chain().recorder.clone();
     let recorded = recorder.map_or(Ok(()), |r| r.flush());
@@ -1795,10 +1791,9 @@ async fn run() -> std::result::Result<(), String> {
 /// to cut short, as a kill would, and none starts past `deadline`; the
 /// restart then resumes from the save before.
 async fn save_head(rpc: &Rpc<Chain>, deadline: Instant) -> std::result::Result<(), Halt> {
-    save_done(rpc, None).await;
+    finish_saving(rpc).await?;
     {
         let mut chain = rpc.chain_mut();
-        chain.finish_save(true)?;
         if chain.store.is_none() || chain.next <= chain.saved + 1 {
             return Ok(());
         }
@@ -1814,6 +1809,12 @@ async fn save_head(rpc: &Rpc<Chain>, deadline: Instant) -> std::result::Result<(
         warn!(road, "stopping before the save of the head finished");
         return Ok(());
     }
+    rpc.chain_mut().finish_save(true)
+}
+
+/// Waits for a running save, then moves the state onto the rows it wrote.
+async fn finish_saving(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
+    save_done(rpc, None).await;
     rpc.chain_mut().finish_save(true)
 }
 

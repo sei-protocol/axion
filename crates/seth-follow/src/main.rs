@@ -109,6 +109,9 @@ const LOG_INTERVAL: Duration = Duration::from_secs(10);
 const SAVE_EVERY: u64 = 1000;
 /// How often the follow loop looks whether a save it waits for finished.
 const SAVE_POLL: Duration = Duration::from_millis(10);
+/// How long after a graceful stop begins the save of the head may run,
+/// under the 30 s Kubernetes gives a pod to stop by default.
+const STOP_SAVE_WITHIN: Duration = Duration::from_secs(25);
 /// Roads between two snapshots without `--snapshot-every`.
 const SNAPSHOT_EVERY: u64 = 10 * SAVE_EVERY;
 /// Roads decoded ahead of the one executing.
@@ -1771,13 +1774,46 @@ async fn run() -> std::result::Result<(), String> {
         _ = tokio::signal::ctrl_c() => Ok(()),
     };
     info!(road = rpc.chain().next, "stopping");
-    let saved = rpc.chain_mut().finish_save(true);
+    let saved = match stopped {
+        Ok(()) => save_head(&rpc, Instant::now() + STOP_SAVE_WITHIN).await,
+        Err(_) => rpc.chain_mut().finish_save(true),
+    };
     let recorder = rpc.chain().recorder.clone();
     let recorded = recorder.map_or(Ok(()), |r| r.flush());
     let done = saved
         .map_err(|h| format!("{h:?}"))
         .and(recorded.map_err(|e| format!("recording roads: {e}")));
     stop_outcome(stopped, done)
+}
+
+/// Saves the head once a running save is done, so a restart resumes from
+/// it. A save of the head still running at `deadline` is left for the exit
+/// to cut short, as a kill would, and the restart resumes from the save
+/// before it.
+async fn save_head(rpc: &Rpc<Chain>, deadline: Instant) -> std::result::Result<(), Halt> {
+    {
+        let mut chain = rpc.chain_mut();
+        chain.finish_save(true)?;
+        if chain.store.is_none() || chain.next <= chain.saved + 1 {
+            return Ok(());
+        }
+        chain.start_save();
+    }
+    let finished = || {
+        rpc.chain()
+            .saving
+            .as_ref()
+            .is_some_and(|s| s.done.is_finished())
+    };
+    while !finished() {
+        if Instant::now() >= deadline {
+            let road = rpc.chain().next - 1;
+            warn!(road, "stopping before the save of the head finished");
+            return Ok(());
+        }
+        tokio::time::sleep(SAVE_POLL).await;
+    }
+    rpc.chain_mut().finish_save(true)
 }
 
 /// Why `task`, named `name`, ended, when it should run until the process
@@ -3368,6 +3404,40 @@ mod tests {
         assert!(Backend::Redb.open(&dir, Retention::ALL).is_err());
         assert!(Backend::Redb.build(&dir, |_| Ok(())).is_err());
         Backend::Changelog.open(&dir, Retention::ALL).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saves_the_head_on_a_graceful_stop() {
+        let dir = env::temp_dir().join(format!("seth-follow-stop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir, Retention::ALL).unwrap());
+        let mut chain = chain();
+        chain.store = Some(store.clone());
+        let head = 1234;
+        for road in chain.next..=head {
+            let write = Write {
+                key: balance_key(&[(road % 7) as u8; 20]).to_vec(),
+                value: Some(road.to_be_bytes().repeat(4)),
+            };
+            chain.state.apply(road, &[write]).unwrap();
+            chain.tip.app_hash = [(road % 251) as u8; 32];
+            chain.next = road + 1;
+            if chain.save_due() {
+                chain.start_save();
+            }
+        }
+        let (tip, checksum) = (chain.tip, chain.state.checksum());
+        let rpc = Rpc::new(chain);
+        save_head(&rpc, Instant::now() + STOP_SAVE_WITHIN)
+            .await
+            .unwrap();
+        drop(rpc);
+        let (next, _, saved, _, state) = store.load().unwrap().unwrap();
+        assert_eq!(next, head + 1);
+        assert_eq!(saved.app_hash, tip.app_hash);
+        assert_eq!(state.checksum(), checksum);
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -937,7 +937,12 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn max_tx_gas(&self) -> u64 {
-        self.network.gas_limit.min(self.max_gas_wanted)
+        // A lane block that may want no gas takes no transactions, but calls
+        // still run.
+        match self.max_gas_wanted {
+            0 => self.network.gas_limit,
+            wanted => self.network.gas_limit.min(wanted),
+        }
     }
 
     fn head(&self) -> Head {
@@ -2611,8 +2616,10 @@ mod tests {
         let mut chain = chain();
         (chain.network.gas_limit, chain.max_gas_wanted) = (100_000_000, 50_000_000);
         assert_eq!(seth_rpc::Chain::max_tx_gas(&chain), 50_000_000);
-        chain.max_gas_wanted = u64::MAX;
-        assert_eq!(seth_rpc::Chain::max_tx_gas(&chain), 100_000_000);
+        for wanted in [0, u64::MAX] {
+            chain.max_gas_wanted = wanted;
+            assert_eq!(seth_rpc::Chain::max_tx_gas(&chain), 100_000_000);
+        }
     }
 
     /// A chain at road 9 that executed roads 6 to 8 and checked up to road 6.

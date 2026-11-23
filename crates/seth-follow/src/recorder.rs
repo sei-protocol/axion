@@ -94,6 +94,25 @@ impl Recorder {
         queue.failed.clone().map_or(Ok(()), |e| Err(e.into()))
     }
 
+    /// Waits as `flush` does, but only until `deadline`, and says whether
+    /// every road queued so far was recorded by then.
+    pub fn flush_until(&self, deadline: Instant) -> Result<bool> {
+        let mut queue = self.shared.lock();
+        let queued = queue.queued;
+        while queue.failed.is_none() && queue.recorded < queued {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(false);
+            };
+            queue = self
+                .shared
+                .changed
+                .wait_timeout(queue, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        queue.failed.clone().map_or(Ok(true), |e| Err(e.into()))
+    }
+
     /// The roads waiting to be written, and whether recording failed.
     pub fn status(&self) -> (usize, bool) {
         let queue = self.shared.lock();

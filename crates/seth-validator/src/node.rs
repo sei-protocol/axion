@@ -2373,8 +2373,13 @@ mod tests {
             .in_temp()
         }
 
+        /// Puts the members' directories on tmpfs where there is one: the
+        /// members share one disk here, so syncing it for every vote of each
+        /// would pace the roads at the disk's rate rather than consensus's.
         fn in_temp(mut self) -> Self {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = tempfile::tempdir_in("/dev/shm")
+                .or_else(|_| tempfile::tempdir())
+                .unwrap();
             self.dirs = (0..self.seeds.len())
                 .map(|i| temp.path().join(i.to_string()))
                 .collect();

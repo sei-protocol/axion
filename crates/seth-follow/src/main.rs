@@ -3641,6 +3641,7 @@ mod tests {
         let dir = env::temp_dir().join(format!("seth-follow-kill-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        let stderr = dir.with_extension("stderr");
         let mut checksums = HashMap::new();
         let mut saved = 0;
         for round in 0..4u32 {
@@ -3653,7 +3654,7 @@ mod tests {
                 ])
                 .env(DIR, &dir)
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(fs::File::create(&stderr).unwrap())
                 .spawn()
                 .unwrap();
             let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -3671,7 +3672,12 @@ mod tests {
             // within the next save, timed by how long the last one took.
             let (mut started, mut at, mut save) = (0, Instant::now(), Duration::ZERO);
             while started < 3 {
-                let line = lines.next().unwrap().unwrap();
+                let Some(line) = lines.next() else {
+                    let status = child.wait().unwrap();
+                    let stderr = fs::read_to_string(&stderr).unwrap_or_default();
+                    panic!("round {round}: the child ended with {status} after {started} saves\n{stderr}");
+                };
+                let line = line.unwrap();
                 if line.starts_with("saving") {
                     (started, at) = (started + 1, Instant::now());
                 } else if line.starts_with("saved") {
@@ -3699,6 +3705,7 @@ mod tests {
             }
         }
         fs::remove_dir_all(&dir).unwrap();
+        fs::remove_file(&stderr).unwrap();
     }
 
     #[test]

@@ -204,6 +204,7 @@ mod tests {
                 nonce: 0,
                 gas_wanted: 21_000,
                 gas_estimated: 21_000,
+                cost: [0; 32],
             };
             assert!(pool.insert(tx, 0).is_ok());
             let b = lanes.produce(pool.seal(SystemTime::now())).unwrap();

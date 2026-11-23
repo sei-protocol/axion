@@ -496,6 +496,7 @@ mod tests {
             nonce,
             gas_wanted: gas,
             gas_estimated: gas,
+            cost: [0; 32],
         };
         assert_eq!(pool.insert(tx(0, 50_000_001), 0), Err(Refused::TooLarge));
         for nonce in 0..3 {

@@ -2,12 +2,13 @@
 //! block is available, so what a member admits and in what order is its own
 //! policy; its blocks need only stay within the limits every member enforces.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::SystemTime;
 
 use seth_p2p::autobahn::{Payload, Timestamp};
 use seth_p2p::verify::{MAX_TXS, MAX_TXS_BYTES};
 
+#[derive(Clone)]
 pub struct Tx {
     pub raw: Vec<u8>,
     pub sender: [u8; 20],
@@ -15,6 +16,9 @@ pub struct Tx {
     /// The gas limit the transaction declares.
     pub gas_wanted: u64,
     pub gas_estimated: u64,
+    /// The most the transaction can take from its sender's balance, as a
+    /// big-endian 256-bit integer.
+    pub cost: [u8; 32],
 }
 
 /// The most a block may hold, below the limits every member enforces.
@@ -52,16 +56,22 @@ struct Pending {
     /// The lowest nonce not yet in a finalised lane block.
     first: u64,
     next: u64,
-    /// The road that finalised the lane block holding nonce `first - 1`.
-    road: u64,
     /// Tells this record apart from the sender's earlier ones.
     id: u64,
+}
+
+/// A sender that starts again from its executed nonce, with the transactions
+/// of its pending record `id` not yet executed.
+struct Restart {
+    id: u64,
+    executed: u64,
+    txs: Vec<Tx>,
 }
 
 /// A sender's transaction that a road finalised.
 struct Finalised {
     road: u64,
-    sender: [u8; 20],
+    tx: Tx,
     /// The sender's pending record when it was finalised.
     id: u64,
     /// The sender's nonce once the transaction executes.
@@ -73,12 +83,14 @@ pub struct Mempool {
     capacity: usize,
     queue: VecDeque<Tx>,
     pending: HashMap<[u8; 20], Pending>,
-    /// The sender, nonce and pending record of each transaction in each
-    /// sealed lane block not yet finalised, oldest first.
-    sealed: VecDeque<Vec<([u8; 20], u64, u64)>>,
+    /// Each transaction, with its sender's pending record, in each sealed
+    /// lane block not yet finalised, oldest first.
+    sealed: VecDeque<Vec<(Tx, u64)>>,
     /// Finalised transactions not yet executed, oldest first.
     finalised: VecDeque<Finalised>,
     ids: u64,
+    /// The pending records created since the pool opened.
+    runs: u64,
     /// The roads below this one have executed.
     executed_below: u64,
 }
@@ -94,6 +106,7 @@ impl Mempool {
             sealed: VecDeque::new(),
             finalised: VecDeque::new(),
             ids: 0,
+            runs: 0,
             executed_below: 0,
         }
     }
@@ -154,12 +167,13 @@ impl Mempool {
         if self.queue.len() >= self.capacity {
             return Err(Refused::Full);
         }
-        let id = self.ids;
-        let p = self.pending.entry(tx.sender).or_insert(Pending {
-            first: tx.nonce,
-            next: tx.nonce,
-            road: 0,
-            id,
+        let p = self.pending.entry(tx.sender).or_insert_with(|| {
+            self.runs += 1;
+            Pending {
+                first: tx.nonce,
+                next: tx.nonce,
+                id: self.runs,
+            }
         });
         self.ids += 1;
         p.next += 1;
@@ -169,17 +183,16 @@ impl Mempool {
 
     /// Records that `road` finalised the oldest sealed lane block.
     pub fn finalise(&mut self, road: u64) {
-        for (sender, nonce, id) in self.sealed.pop_front().unwrap_or_default() {
-            let p = self.pending.get_mut(&sender);
-            let Some(p) = p.filter(|p| p.id == id && p.first == nonce) else {
+        for (tx, id) in self.sealed.pop_front().unwrap_or_default() {
+            let p = self.pending.get_mut(&tx.sender);
+            let Some(p) = p.filter(|p| p.id == id && p.first == tx.nonce) else {
                 continue;
             };
             p.first += 1;
-            p.road = road;
             self.finalised.push_back(Finalised {
                 road,
-                sender,
-                id: p.id,
+                tx,
+                id,
                 after: p.first,
             });
         }
@@ -188,29 +201,41 @@ impl Mempool {
     /// Records that `road` executed, where `nonce` gives a sender's nonce in
     /// executed state. Senders whose transactions all executed are forgotten.
     /// A sender whose finalised transaction did not execute starts again from
-    /// its executed nonce, and its queued transactions, which can no longer
-    /// execute, are dropped.
+    /// its executed nonce, with its transactions not yet executed queued again.
     pub fn executed(&mut self, road: u64, nonce: impl Fn(&[u8; 20]) -> u64) {
-        let Ok(()) = self.try_executed(road, |sender| {
-            Ok::<_, std::convert::Infallible>(nonce(sender))
-        });
+        let Ok(()) = self.try_executed(
+            road,
+            |sender| Ok::<_, std::convert::Infallible>(nonce(sender)),
+            |_, _| Ok(true),
+        );
     }
 
-    /// Reconciles a road with fallible nonce reads. A failed read leaves that
-    /// sender queued for reconciliation on retry.
+    /// Reconciles a road with fallible reads of executed state, where `pays`
+    /// tells whether a sender's balance covers a cost. A failed nonce read
+    /// leaves that sender queued for reconciliation on retry; a failed balance
+    /// read keeps every restarted sender's transactions queued.
     pub fn try_executed<E>(
         &mut self,
         road: u64,
         nonce: impl Fn(&[u8; 20]) -> Result<u64, E>,
+        pays: impl Fn(&[u8; 20], &[u8; 32]) -> Result<bool, E>,
     ) -> Result<(), E> {
-        let mut restarted = HashSet::new();
+        let mut restarted: BTreeMap<_, Restart> = BTreeMap::new();
         let mut result = Ok(());
         while let Some(f) = self.finalised.front().filter(|f| f.road <= road) {
-            let (sender, id, after) = (f.sender, f.id, f.after);
+            let (sender, id, after) = (f.tx.sender, f.id, f.after);
+            if let Some(r) = restarted.get_mut(&sender) {
+                let tx = self.finalised.pop_front().unwrap().tx;
+                if r.id == id {
+                    r.txs.push(tx);
+                }
+                continue;
+            }
             let Some(p) = self.pending.get(&sender).filter(|p| p.id == id) else {
                 self.finalised.pop_front();
                 continue;
             };
+            let next = p.next;
             let executed = match nonce(&sender) {
                 Ok(executed) => executed,
                 Err(error) => {
@@ -218,20 +243,90 @@ impl Mempool {
                     break;
                 }
             };
-            self.finalised.pop_front();
+            let f = self.finalised.pop_front().unwrap();
             if executed < after {
-                self.pending.remove(&sender);
-                restarted.insert(sender);
-            } else if p.first == p.next && p.road <= road {
+                let id = self.pending.remove(&sender).unwrap().id;
+                let txs = vec![f.tx];
+                restarted.insert(sender, Restart { id, executed, txs });
+            } else if executed >= next {
                 self.pending.remove(&sender);
             }
         }
         if !restarted.is_empty() {
-            self.queue.retain(|tx| !restarted.contains(&tx.sender));
+            if let Err(error) = self.requeue(restarted, pays) {
+                result = result.and(Err(error));
+            }
         }
         result?;
         self.executed_below = self.executed_below.max(road + 1);
         Ok(())
+    }
+
+    /// Queues again, ahead of every other sender, each restarted sender's
+    /// transactions that can still execute: the run of nonces from its
+    /// executed one that its balance pays for, one transaction at a time.
+    /// Copies left in lane blocks not yet executed can no longer execute, as
+    /// each follows the transaction that did not. Once `pays` fails, the
+    /// remaining runs are kept unchecked rather than lost, and execution
+    /// rejects any that their balance cannot pay for.
+    ///
+    /// The queue can grow past its capacity by the transactions in flight:
+    /// they were accepted, and dropping them would strand their senders
+    /// silently. Admission refuses new transactions as full until it drains.
+    fn requeue<E>(
+        &mut self,
+        mut restarted: BTreeMap<[u8; 20], Restart>,
+        pays: impl Fn(&[u8; 20], &[u8; 32]) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        let blocks = self.sealed.iter_mut().flatten();
+        let finalised = self.finalised.iter_mut().map(|f| (&mut f.tx, f.id));
+        for (tx, id) in finalised.chain(blocks.map(|(tx, id)| (tx, *id))) {
+            if let Some(r) = restarted.get_mut(&tx.sender).filter(|r| r.id == id) {
+                let raw = std::mem::take(&mut tx.raw);
+                r.txs.push(Tx { raw, ..tx.clone() });
+            }
+        }
+        for tx in self.queue.iter_mut() {
+            if let Some(r) = restarted.get_mut(&tx.sender) {
+                let raw = std::mem::take(&mut tx.raw);
+                r.txs.push(Tx { raw, ..tx.clone() });
+            }
+        }
+        self.queue.retain(|tx| !restarted.contains_key(&tx.sender));
+        let mut result = Ok(());
+        let mut front = Vec::new();
+        for (sender, Restart { executed, txs, .. }) in restarted {
+            let mut txs = txs;
+            txs.sort_unstable_by_key(|tx| tx.nonce);
+            let mut next = executed;
+            for tx in txs.into_iter().skip_while(|tx| tx.nonce < executed) {
+                if tx.nonce != next {
+                    break;
+                }
+                if result.is_ok() {
+                    match pays(&sender, &tx.cost) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(error) => result = Err(error),
+                    }
+                }
+                next += 1;
+                front.push(tx);
+            }
+            if next > executed {
+                self.runs += 1;
+                let p = Pending {
+                    first: executed,
+                    next,
+                    id: self.runs,
+                };
+                self.pending.insert(sender, p);
+            }
+        }
+        for tx in front.into_iter().rev() {
+            self.queue.push_front(tx);
+        }
+        result
     }
 
     /// Whether the queued transactions already fill a block.
@@ -261,11 +356,11 @@ impl Mempool {
     /// Takes the next block's worth of transactions, in arrival order.
     pub fn seal(&mut self, now: SystemTime) -> Payload {
         let txs: Vec<Tx> = self.queue.drain(..self.count()).collect();
-        let ids = txs.iter().map(|t| {
-            let id = self.pending.get(&t.sender).map_or(u64::MAX, |p| p.id);
-            (t.sender, t.nonce, id)
+        let held = txs.iter().map(|t| {
+            let id = self.pending.get(&t.sender).map_or(0, |p| p.id);
+            (t.clone(), id)
         });
-        self.sealed.push_back(ids.collect());
+        self.sealed.push_back(held.collect());
         let since = now
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default();
@@ -283,6 +378,7 @@ impl Mempool {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     use super::*;
@@ -298,6 +394,7 @@ mod tests {
             nonce: 0,
             gas_wanted: gas,
             gas_estimated: gas,
+            cost: [0; 32],
         }
     }
 
@@ -377,7 +474,7 @@ mod tests {
         assert!(pool.insert(from(2, 1), 1).is_ok());
 
         // Sender 1's transactions are finalised at road 8, but road 8 skips
-        // nonce 6, so the sender's next nonce is 6 again once it executes.
+        // nonce 6, so it is queued again once the road executes.
         assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs.len(), 4);
         pool.finalise(8);
         let executed = |sender: &[u8; 20]| [0, 6, 2][usize::from(sender[0])];
@@ -385,8 +482,9 @@ mod tests {
         assert_eq!(pool.next_nonce(&[1; 20], 6), 7);
         pool.executed(8, executed);
         assert!(pool.stale(8) && !pool.stale(9));
-        assert_eq!(pool.next_nonce(&[1; 20], 6), 6);
-        assert!(pool.insert(from(1, 6), 6).is_ok());
+        assert_eq!(pool.next_nonce(&[1; 20], 6), 7);
+        assert_eq!(pool.insert(from(1, 6), 6), want(7));
+        assert_eq!(pool.len(), 1);
     }
 
     #[test]
@@ -406,28 +504,69 @@ mod tests {
             pool.insert(from(sender, 1), 0).unwrap();
         }
 
-        let result = pool.try_executed(8, |sender| match sender[0] {
+        let nonce = |sender: &[u8; 20]| match sender[0] {
             1 => Ok(0),
             _ => Err("nonce unavailable"),
-        });
+        };
+        let result = pool.try_executed(8, nonce, |_, _| Ok(true));
         assert_eq!(result, Err("nonce unavailable"));
-        assert_eq!(pool.len(), 1);
-        assert_eq!(pool.next_nonce(&[1; 20], 0), 0);
+        assert_eq!(pool.len(), 3);
+        assert_eq!(pool.next_nonce(&[1; 20], 0), 2);
         assert_eq!(pool.next_nonce(&[2; 20], 0), 2);
         assert!(!pool.stale(8));
 
-        pool.try_executed(8, |sender| {
+        let nonce = |sender: &[u8; 20]| {
             assert_eq!(*sender, [2; 20]);
-            Ok::<_, std::convert::Infallible>(0)
-        })
-        .unwrap();
-        assert!(pool.is_empty());
-        assert_eq!(pool.next_nonce(&[2; 20], 0), 0);
+            Ok::<_, Infallible>(0)
+        };
+        pool.try_executed(8, nonce, |_, _| Ok(true)).unwrap();
+        assert_eq!(pool.len(), 4);
+        assert_eq!(pool.next_nonce(&[2; 20], 0), 2);
         assert!(pool.stale(8));
     }
 
     #[test]
-    fn a_skipped_nonce_restarts_a_sender_with_later_ones_pending() {
+    fn a_skipped_nonce_queues_the_sender_again_ahead_of_others() {
+        let limits = Limits {
+            txs: 10,
+            gas_wanted: u64::MAX,
+            gas_estimated: u64::MAX,
+        };
+        let mut pool = Mempool::new(limits, 10);
+        let sender = [1; 20];
+        let tx = |nonce: u64| Tx {
+            raw: vec![nonce as u8; 3],
+            ..from(1, nonce)
+        };
+        assert!(pool.insert(tx(0), 0).is_ok());
+        pool.seal(SystemTime::UNIX_EPOCH);
+        assert!(pool.insert(tx(1), 0).is_ok());
+        pool.seal(SystemTime::UNIX_EPOCH);
+        assert!(pool.insert(from(2, 0), 0).is_ok());
+        assert!(pool.insert(tx(2), 0).is_ok());
+        pool.finalise(5);
+        pool.finalise(6);
+
+        // Road 5 skips nonce 0, so nonces 1 and 2 cannot execute either; all
+        // three are queued again, in nonce order and ahead of sender 2.
+        pool.executed(5, |_| 0);
+        assert_eq!(pool.next_nonce(&sender, 0), 3);
+        assert_eq!(pool.insert(tx(0), 0), Err(Refused::Nonce { want: 3 }));
+        let queued: Vec<_> = pool.queue.iter().map(|t| (t.sender[0], t.nonce)).collect();
+        assert_eq!(queued, [(1, 0), (1, 1), (1, 2), (2, 0)]);
+
+        // Road 6's copy of nonce 1 belongs to the sender's earlier run.
+        pool.executed(6, |_| 0);
+        assert_eq!(pool.next_nonce(&sender, 0), 3);
+        let block = pool.seal(SystemTime::UNIX_EPOCH);
+        assert_eq!(block.txs[..3], [vec![0; 3], vec![1; 3], vec![2; 3]]);
+        pool.finalise(7);
+        pool.executed(7, |s| if *s == sender { 3 } else { 1 });
+        assert_eq!(pool.depths(), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_sender_that_cannot_pay_starts_again_from_its_executed_nonce() {
         let limits = Limits {
             txs: 10,
             gas_wanted: u64::MAX,
@@ -438,20 +577,38 @@ mod tests {
         assert!(pool.insert(from(1, 0), 0).is_ok());
         pool.seal(SystemTime::UNIX_EPOCH);
         assert!(pool.insert(from(1, 1), 0).is_ok());
-        pool.seal(SystemTime::UNIX_EPOCH);
-        assert!(pool.insert(from(1, 2), 0).is_ok());
         pool.finalise(5);
-        pool.finalise(6);
 
-        // Road 5 skips nonce 0, so nonces 1 and 2 can never execute.
-        pool.executed(5, |_| 0);
+        let nonce = |_: &[u8; 20]| Ok::<_, Infallible>(0);
+        pool.try_executed(5, nonce, |_, _| Ok(false)).unwrap();
         assert_eq!(pool.next_nonce(&sender, 0), 0);
         assert!(pool.is_empty());
         assert!(pool.insert(from(1, 0), 0).is_ok());
+    }
 
-        // Road 6's record of nonce 1 belongs to the sender's earlier run.
-        pool.executed(6, |_| 0);
-        assert_eq!(pool.next_nonce(&sender, 0), 1);
+    #[test]
+    fn a_failed_balance_read_keeps_every_restarted_sender() {
+        let limits = Limits {
+            txs: 10,
+            gas_wanted: u64::MAX,
+            gas_estimated: u64::MAX,
+        };
+        let mut pool = Mempool::new(limits, 10);
+        for sender in [1, 2] {
+            assert!(pool.insert(from(sender, 0), 0).is_ok());
+        }
+        pool.seal(SystemTime::UNIX_EPOCH);
+        for sender in [1, 2] {
+            assert!(pool.insert(from(sender, 1), 0).is_ok());
+        }
+        pool.finalise(5);
+
+        let nonce = |_: &[u8; 20]| Ok(0);
+        assert!(pool.try_executed(5, nonce, |_, _| Err(())).is_err());
+        assert_eq!(pool.next_nonce(&[1; 20], 0), 2);
+        assert_eq!(pool.next_nonce(&[2; 20], 0), 2);
+        let block = pool.seal(SystemTime::UNIX_EPOCH);
+        assert_eq!(block.txs.len(), 4);
     }
 
     #[test]
@@ -468,7 +625,9 @@ mod tests {
         assert!(pool.insert(from(1, 1), 0).is_ok());
         pool.seal(SystemTime::UNIX_EPOCH);
         pool.finalise(5);
-        pool.executed(5, |_| 0);
+        // Nonce 0 does not execute, and the sender cannot pay for it again.
+        let nonce = |_: &[u8; 20]| Ok::<_, Infallible>(0);
+        pool.try_executed(5, nonce, |_, _| Ok(false)).unwrap();
 
         // Another lane executed nonce 0, and the sender sends nonces 1 and 2
         // again here.

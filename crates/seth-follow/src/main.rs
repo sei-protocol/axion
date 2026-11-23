@@ -1014,10 +1014,11 @@ impl seth_rpc::Chain for Chain {
         self.gate().owner(sender)
     }
 
-    /// The committee members a member is connected with, or the one peer a
-    /// follower reads roads from.
+    /// The committee members a member is connected with, or the validators a
+    /// follower connected with to read roads.
     fn peer_count(&self) -> u64 {
-        self.validator.as_ref().map_or(1, |node| {
+        let follower = || METRICS.peers.load(Relaxed);
+        self.validator.as_ref().map_or_else(follower, |node| {
             let heard = node.heard().into_iter();
             heard.filter(|(_, heard)| heard.connections > 0).count() as u64
         })
@@ -1743,6 +1744,7 @@ async fn run() -> std::result::Result<(), String> {
         let mut skips = Skips::new(peers.len());
         for (i, peer) in peers.iter().enumerate().cycle() {
             let halt = follow(&rpc, peer, &peers, &seed).await;
+            METRICS.peers.store(0, Relaxed);
             if let Some(road) = skips.note(i, &halt) {
                 if METRICS.unserved_road.swap(road, Relaxed) != road {
                     error!(road, "no validator serves the next road any more");
@@ -2052,6 +2054,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
     }
     let (others, other_runs): (Vec<_>, Vec<_>) =
         dials.join_all().await.into_iter().flatten().unzip();
+    METRICS.peers.store(1 + others.len() as u64, Relaxed);
     let (tx, mut rx) = mpsc::channel::<Result<(u64, Hash, AppQc)>>(QUEUED_APP_QCS);
     let (epochs, from, next) = {
         let chain = rpc.chain();
@@ -2857,9 +2860,13 @@ mod tests {
     }
 
     #[test]
-    fn a_follower_counts_the_peer_it_reads_roads_from() {
+    fn a_follower_counts_the_validators_it_is_connected_with() {
         use seth_rpc::Chain as _;
-        assert_eq!(chain().peer_count(), 1);
+        let chain = chain();
+        assert_eq!(chain.peer_count(), 0);
+        METRICS.peers.store(3, Relaxed);
+        assert_eq!(chain.peer_count(), 3);
+        METRICS.peers.store(0, Relaxed);
     }
 
     #[tokio::test(flavor = "multi_thread")]

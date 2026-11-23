@@ -11,7 +11,7 @@ use std::sync::{Mutex, PoisonError};
 use alloy_primitives::{keccak256, U256};
 use serde_json::{json, Value};
 use seth_blockstm::BlockStm;
-use seth_evm_tx::{check_admission, decode, DecodedTx};
+use seth_evm_tx::{check_chain_id, decode, DecodedTx};
 use seth_executor::{
     execute_block_with, BlockOutput, ChainSpec, FlatState, SpecId, StateReadError,
 };
@@ -290,7 +290,7 @@ impl Chain for Node {
     /// Admits a raw transaction to the mempool and returns its hash.
     fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String> {
         let tx = decode(&raw).map_err(|e| e.to_string())?;
-        check_admission(&tx, self.chain.chain_id).map_err(|e| e.to_string())?;
+        check_chain_id(&tx, self.chain.chain_id).map_err(|e| e.to_string())?;
         if tx.nonce()
             < self
                 .state

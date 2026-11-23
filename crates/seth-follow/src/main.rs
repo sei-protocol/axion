@@ -1774,12 +1774,17 @@ async fn run() -> std::result::Result<(), String> {
         _ = tokio::signal::ctrl_c() => Ok(()),
     };
     info!(road = rpc.chain().next, "stopping");
+    let deadline = Instant::now() + STOP_SAVE_WITHIN;
     let saved = match stopped {
-        Ok(()) => save_head(&rpc, Instant::now() + STOP_SAVE_WITHIN).await,
+        Ok(()) => save_head(&rpc, deadline).await,
         Err(_) => finish_saving(&rpc).await,
     };
     let recorder = rpc.chain().recorder.clone();
-    let recorded = recorder.map_or(Ok(()), |r| r.flush());
+    let recorded = recorder.map_or(Ok(true), |r| r.flush_until(deadline));
+    if recorded.as_ref().is_ok_and(|done| !done) {
+        warn!("stopping before the roads queued were recorded, out of time");
+    }
+    let recorded = recorded.map(drop);
     let done = saved
         .map_err(|h| format!("{h:?}"))
         .and(recorded.map_err(|e| format!("recording roads: {e}")));
@@ -1787,13 +1792,18 @@ async fn run() -> std::result::Result<(), String> {
 }
 
 /// Saves the head once a running save is done, so a restart resumes from
-/// it. A save of the head still running at `deadline` is left for the exit
-/// to cut short, as a kill would, and none starts past `deadline`; the
-/// restart then resumes from the save before.
+/// it. A save still running at `deadline` is left for the exit to cut
+/// short, as a kill would, and none starts past `deadline`; the restart
+/// then resumes from the last save that finished.
 async fn save_head(rpc: &Rpc<Chain>, deadline: Instant) -> std::result::Result<(), Halt> {
-    finish_saving(rpc).await?;
+    if !save_done(rpc, Some(deadline)).await {
+        let road = rpc.chain().next - 1;
+        warn!(road, "stopping before the running save finished");
+        return Ok(());
+    }
     {
         let mut chain = rpc.chain_mut();
+        chain.finish_save(true)?;
         if chain.store.is_none() || chain.next <= chain.saved + 1 {
             return Ok(());
         }
@@ -3489,7 +3499,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn leaves_a_late_save_of_the_head_to_the_exit() {
+    async fn leaves_late_saves_and_records_to_the_exit() {
         let dir = env::temp_dir().join(format!("seth-follow-late-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -3511,6 +3521,17 @@ mod tests {
         save_head(&rpc, Instant::now() + Duration::from_secs(1))
             .await
             .unwrap();
+        let late = tokio::spawn({
+            let rpc = rpc.clone();
+            async move { save_head(&rpc, Instant::now() + Duration::from_millis(50)).await }
+        });
+        let late = tokio::time::timeout(Duration::from_secs(5), late).await;
+        late.expect("waited past the deadline for the running save")
+            .unwrap()
+            .unwrap();
+        assert!(!recorder
+            .flush_until(Instant::now() + Duration::from_millis(50))
+            .unwrap());
         let chain = rpc.chain();
         assert!(chain.saving.as_ref().is_some_and(|s| !s.done.is_finished()));
         assert_eq!(chain.saved, saved);

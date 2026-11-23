@@ -232,8 +232,8 @@ struct Chain {
     /// The checked road of the last finished save.
     saved_checked: u64,
     saving: Option<Saving>,
-    /// Set when road `next` does not execute, for the follow loop to save
-    /// the chain before it halts.
+    /// Set from when road `next` does not execute until the follow loop has
+    /// saved the chain before it halts.
     save_before_halt: bool,
     /// Roads of history the store keeps for the RPC, `u64::MAX` for `all` and 0
     /// for `none`.
@@ -1758,6 +1758,7 @@ async fn run() -> std::result::Result<(), String> {
         }
         unreachable!("peers is not empty")
     };
+    tokio::pin!(following);
     // Stopping between roads, once a running save is done, closes the
     // databases cleanly, so the next start need not check them.
     let member_stopped = async {
@@ -1767,17 +1768,18 @@ async fn run() -> std::result::Result<(), String> {
         }
     };
     let stopped = tokio::select! {
-        halted = following => {
-            if let Err(saving) = finish_saving(&rpc).await {
-                error!(error = ?saving, "saving");
-            }
-            return halted;
-        }
+        halted = &mut following => return after_saving(&rpc, halted).await,
         why = member_stopped => Err(why),
         Some(why) = actors.join_next() => Err(why.unwrap_or_else(|e| e.to_string())),
         _ = terminate.recv() => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
     };
+    // A stop during the save before a halt lets the halt end the run, so
+    // that it is still reported.
+    if rpc.chain().save_before_halt {
+        info!("stopping once the save before the halt is done");
+        return after_saving(&rpc, following.await).await;
+    }
     info!(road = rpc.chain().next, "stopping");
     let deadline = Instant::now() + STOP_SAVE_WITHIN;
     let saved = match stopped {
@@ -1831,10 +1833,20 @@ async fn save_head(rpc: &Rpc<Chain>, deadline: Option<Instant>) -> std::result::
 /// restart resumes from that road, without holding the chain from RPC
 /// readers while the save runs.
 async fn save_and_halt(rpc: &Rpc<Chain>, halt: Halt) -> Halt {
-    if !std::mem::take(&mut rpc.chain_mut().save_before_halt) {
+    if !rpc.chain().save_before_halt {
         return halt;
     }
-    save_head(rpc, None).await.err().unwrap_or(halt)
+    let saved = save_head(rpc, None).await;
+    rpc.chain_mut().save_before_halt = false;
+    saved.err().unwrap_or(halt)
+}
+
+/// Returns `halted` once a running save is done.
+async fn after_saving<T>(rpc: &Rpc<Chain>, halted: T) -> T {
+    if let Err(saving) = finish_saving(rpc).await {
+        error!(error = ?saving, "saving");
+    }
+    halted
 }
 
 /// Waits for a running save, then moves the state onto the rows it wrote.

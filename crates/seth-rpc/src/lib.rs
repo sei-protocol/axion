@@ -39,8 +39,6 @@ use tokio::sync::{broadcast, Semaphore};
 
 /// The gas price the node quotes. Blocks have no base fee, so this only sets tips.
 pub const GAS_PRICE: u64 = 1_000_000_000;
-/// The most gas an `eth_call` or `eth_estimateGas` runs with, as in sei-chain.
-pub const CALL_GAS_CAP: u64 = 10_000_000;
 /// The most `eth_call` and `eth_estimateGas` requests that run at once:
 /// `SETH_MAX_SIMULATIONS` when set, otherwise one per CPU in `SETH_CPUS`, or
 /// per core.
@@ -173,6 +171,11 @@ impl From<Block> for BlockRef<'_> {
 pub trait Chain: Send + Sync + 'static {
     fn chain(&self) -> &ChainSpec;
     fn gas_limit(&self) -> u64;
+    /// The most gas a transaction may declare, and so the most an
+    /// `eth_call` or `eth_estimateGas` runs with.
+    fn max_tx_gas(&self) -> u64 {
+        self.gas_limit()
+    }
     fn head(&self) -> Head;
     /// The state after the head block.
     fn state(&self) -> &FlatState;
@@ -1217,7 +1220,7 @@ fn overrides(value: Option<&Value>) -> Result<HashMap<Address, U256>, ErrorObjec
 fn call_tx(node: &dyn Chain, call: &Value) -> Result<TxEnv, ErrorObjectOwned> {
     let field = |name: &str| call.get(name).filter(|value| !value.is_null());
     let caller = field("from").map(address).transpose()?.unwrap_or_default();
-    let cap = node.gas_limit().min(CALL_GAS_CAP);
+    let cap = node.max_tx_gas();
     let gas_limit = field("gas")
         .map(u64_quantity)
         .transpose()?

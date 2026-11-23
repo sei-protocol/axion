@@ -36,7 +36,34 @@ pub(crate) enum Point {
 }
 
 #[cfg(test)]
-pub(crate) type Hook = Box<dyn FnMut(Point) -> Result<()> + Send>;
+type Hook = Arc<dyn Fn(Point) -> Result<()> + Send + Sync>;
+
+/// Once closed, parks every thread that reaches a hook point, in tests.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct Gate(Arc<std::sync::atomic::AtomicBool>);
+
+#[cfg(test)]
+impl Gate {
+    pub(crate) fn close(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Parks the calling thread for good if the gate is closed.
+    fn pass(&self) {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            park_forever();
+        }
+    }
+}
+
+/// Parks the calling thread for good, in tests.
+#[cfg(test)]
+pub(crate) fn park_forever() -> ! {
+    loop {
+        thread::park();
+    }
+}
 
 /// Sees each message just before it is sent, in tests.
 #[cfg(test)]
@@ -55,6 +82,8 @@ struct Shared {
     last: Mutex<[Option<ConsensusMsg>; 5]>,
     #[cfg(test)]
     hook: Mutex<Option<Hook>>,
+    #[cfg(test)]
+    gate: Gate,
     #[cfg(test)]
     on_send: Mutex<Option<OnSend>>,
 }
@@ -93,6 +122,8 @@ impl Persister {
             last: Mutex::default(),
             #[cfg(test)]
             hook: Mutex::new(None),
+            #[cfg(test)]
+            gate: Gate::default(),
             #[cfg(test)]
             on_send: Mutex::new(None),
         });
@@ -177,8 +208,13 @@ impl Persister {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_hook(&self, hook: Hook) {
-        *lock(&self.shared.hook) = Some(hook);
+    pub(crate) fn set_hook(&self, hook: impl Fn(Point) -> Result<()> + Send + Sync + 'static) {
+        *lock(&self.shared.hook) = Some(Arc::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gate(&self) -> Gate {
+        self.shared.gate.clone()
     }
 
     #[cfg(test)]
@@ -195,7 +231,13 @@ impl Drop for Persister {
 
 #[cfg(test)]
 fn at(shared: &Shared, point: Point) -> Result<()> {
-    lock(&shared.hook).as_mut().map_or(Ok(()), |h| h(point))
+    shared.gate.pass();
+    // Called unlocked, so a hook that blocks holds up only its own thread.
+    let hook = lock(&shared.hook).clone();
+    let done = hook.map_or(Ok(()), |h| h(point));
+    // Checked again, as the gate may have closed while the hook ran.
+    shared.gate.pass();
+    done
 }
 
 #[cfg(not(test))]

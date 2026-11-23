@@ -2247,6 +2247,7 @@ mod tests {
     mod crash_matrix;
     mod crash_one;
     use super::*;
+    use crate::persister::park_forever;
     use seth_p2p::autobahn::FullTimeoutVote;
     use seth_p2p::giga::{client_config, server_config};
     use seth_p2p::secret::SecretConnection;
@@ -4003,6 +4004,58 @@ mod tests {
         Persisted::open(&dir.join("consensus")).unwrap().1
     }
 
+    /// A hook that blocks holds up only the thread it runs on.
+    #[tokio::test]
+    async fn a_blocked_hook_holds_up_only_its_own_thread() {
+        let n = Net::new().open(0);
+        let (at_append, blocked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        n.persister.set_hook(move |p| {
+            if p == Point::LaneAppend {
+                let _ = at_append.send(());
+                let _ = released.lock().unwrap().recv();
+            }
+            Ok(())
+        });
+        let m = n.clone();
+        let appending = std::thread::spawn(move || m.persister.at(Point::LaneAppend));
+        blocked.recv().unwrap();
+        let (passed, past) = std::sync::mpsc::channel();
+        let m = n.clone();
+        std::thread::spawn(move || passed.send(m.persister.at(Point::Proposal).is_ok()));
+        assert_eq!(past.recv_timeout(Duration::from_secs(10)), Ok(true));
+        drop(release);
+        appending.join().unwrap().unwrap();
+    }
+
+    /// Once the gate is closed, a thread stops at its next hook point without
+    /// running the hook, and a thread whose hook was running stops after it.
+    #[tokio::test]
+    async fn a_closed_gate_stops_threads_at_their_next_hook_point() {
+        let n = Net::new().open(0);
+        let (in_hook, running) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        n.persister.set_hook(move |_| {
+            counted.fetch_add(1, Relaxed);
+            let _ = in_hook.send(());
+            let _ = released.lock().unwrap().recv();
+            Ok(())
+        });
+        let (passed, past) = std::sync::mpsc::channel();
+        let (m, during) = (n.clone(), passed.clone());
+        std::thread::spawn(move || during.send(m.persister.at(Point::Proposal).is_ok()));
+        running.recv().unwrap();
+        n.persister.gate().close();
+        drop(release);
+        std::thread::spawn(move || passed.send(n.persister.at(Point::LaneAppend).is_ok()));
+        assert!(past.recv_timeout(Duration::from_millis(500)).is_err());
+        assert_eq!(calls.load(Relaxed), 1);
+    }
+
     /// While its record is written, a vote waits and the state is free.
     #[tokio::test]
     async fn a_vote_waits_for_its_record_but_not_the_state() {
@@ -4010,13 +4063,14 @@ mod tests {
         let n = net.open(0);
         let (at_store, stopped) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
-        n.persister.set_hook(Box::new(move |p| {
+        let released = Mutex::new(released);
+        n.persister.set_hook(move |p| {
             if p == Point::Store {
                 let _ = at_store.send(());
-                let _ = released.recv();
+                let _ = released.lock().unwrap().recv();
             }
             Ok(())
-        }));
+        });
         let vote = time_out(&n);
         stopped.recv().unwrap();
         assert!(n.state.try_lock().is_ok());
@@ -4032,10 +4086,10 @@ mod tests {
         for failed in [Point::Sync, Point::Store] {
             let net = Net::new();
             let n = net.open(0);
-            n.persister.set_hook(Box::new(move |p| match p == failed {
+            n.persister.set_hook(move |p| match p == failed {
                 true => Err(Error::other("injected")),
                 false => Ok(()),
-            }));
+            });
             {
                 let mut st = n.lock();
                 n.persister.sync_commits(1, st.commits.syncer()).unwrap();
@@ -4064,14 +4118,15 @@ mod tests {
         reach(&up[3].0, 2).await;
         let (at_sync, stopped) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
-        let mut pause = Some((at_sync, released));
-        up[3].0.persister.set_hook(Box::new(move |p| {
-            if let Some((at_sync, released)) = pause.take_if(|_| p == Point::Sync) {
+        let pause = Mutex::new(Some((at_sync, released)));
+        up[3].0.persister.set_hook(move |p| {
+            let paused = pause.lock().unwrap().take_if(|_| p == Point::Sync);
+            if let Some((at_sync, released)) = paused {
                 let _ = at_sync.send(());
                 let _ = released.recv();
             }
             Ok(())
-        }));
+        });
         let paused = async {
             while stopped.try_recv().is_err() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -4125,15 +4180,15 @@ mod tests {
         let genesis = std::env::var("SETH_CRASH_GENESIS").unwrap();
         let n = Node::open(crash_config(&dir, genesis.parse().unwrap())).unwrap();
         let stopped = dir.join("stopped");
-        n.persister.set_hook(Box::new(move |p| {
+        let gate = n.persister.gate();
+        n.persister.set_hook(move |p| {
             if p == at {
+                gate.close();
                 std::fs::write(&stopped, []).unwrap();
-                loop {
-                    std::thread::park();
-                }
+                park_forever();
             }
             Ok(())
-        }));
+        });
         let vote = time_out(&n);
         std::fs::write(dir.join("vote"), vote.encode_to_vec()).unwrap();
         loop {

@@ -8,14 +8,6 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 committee = { max-threads = 1 }
 
 [[profile.default.overrides]]
-# Hangs if member 3 reaches a persister hook point while the test's hook is
-# paused at Sync, which load from other tests makes likely, so it runs first
-# and alone.
-filter = 'package(seth-validator) & test(=node::tests::a_road_is_served_once_its_commit_qc_is_on_disk)'
-threads-required = "num-test-threads"
-priority = 100
-
-[[profile.default.overrides]]
 # The committee tests are the longest run, so they start first.
 filter = 'package(seth-validator) & kind(lib) & test(/^node::tests::/)'
 test-group = "committee"

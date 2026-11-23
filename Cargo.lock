@@ -4007,7 +4007,6 @@ dependencies = [
  "seth-p2p",
  "seth-state-layout",
  "seth-types",
- "sha2 0.10.9",
 ]
 
 [[package]]

@@ -8,7 +8,6 @@ use seth_giga::epochs::{EpochParams, Registry};
 use seth_p2p::autobahn::{self as ab, msg_hash, Consensus, MsgKind};
 use seth_p2p::giga;
 use seth_state_layout::flat::{self, Entries, Write};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap},
     env, fs,
@@ -645,16 +644,27 @@ fn stream_qcs_req(v: &Value) -> Built<ab::StreamQcsReq> {
     })
 }
 
-/// Seth's encoding of the message `name` built from `v`.
+/// Seth's canonical bytes and hash of the hashed message `name` built from
+/// `v`.
+fn hashed(name: &str, v: &Value) -> Built<(Vec<u8>, ab::Hash)> {
+    fn of(m: impl Message) -> (Vec<u8>, ab::Hash) {
+        (m.encode_to_vec(), ab::hash(&m))
+    }
+    Ok(match name {
+        "autobahn.Payload" => of(payload(v)?),
+        "autobahn.LaneBlockHeader" => of(lane_header(v)?),
+        "autobahn.LaneVote" => of(lane_vote(v)?),
+        "autobahn.View" => of(view(v)?),
+        "autobahn.RoadBlockHeader" => of(road_header(v)?),
+        "autobahn.TimeoutVote" => of(timeout_vote(v)?),
+        "autobahn.AppProposal" => of(app_proposal(v)?),
+        _ => return Err(format!("no hashed Seth message {name}")),
+    })
+}
+
+/// Seth's encoding of the wire message `name` built from `v`.
 fn encode(name: &str, v: &Value) -> Built<Vec<u8>> {
     Ok(match name {
-        "autobahn.Payload" => payload(v)?.encode_to_vec(),
-        "autobahn.LaneBlockHeader" => lane_header(v)?.encode_to_vec(),
-        "autobahn.LaneVote" => lane_vote(v)?.encode_to_vec(),
-        "autobahn.View" => view(v)?.encode_to_vec(),
-        "autobahn.RoadBlockHeader" => road_header(v)?.encode_to_vec(),
-        "autobahn.TimeoutVote" => timeout_vote(v)?.encode_to_vec(),
-        "autobahn.AppProposal" => app_proposal(v)?.encode_to_vec(),
         "autobahn.LaneQC" => lane_qc(v)?.encode_to_vec(),
         "autobahn.FullCommitQC" => full_commit_qc(v)?.encode_to_vec(),
         "autobahn.AppQC" => app_qc(v)?.encode_to_vec(),
@@ -713,19 +723,14 @@ fn check_message(case: &Value) -> Result<(), String> {
     let input = &case["input"];
     let name = input["message"].as_str().ok_or("message missing")?;
     let value = &input["value"];
-    // Seth writes an Epoch only inside the epoch registry row, which
-    // `02-epoch-registry` checks.
-    if name == "autobahn.Epoch" {
-        return Ok(());
-    }
     let got = match case["computes"].as_str() {
         Some("encoding") => encode(name, value)?,
         Some("hash") => {
-            let canonical = encode(name, value)?;
+            let (canonical, hash) = hashed(name, value)?;
             if canonical != hex_value(&case["canonical"])? {
                 return Err(format!("canonical bytes {}", hex::encode(canonical)));
             }
-            Sha256::digest(canonical).to_vec()
+            hash.to_vec()
         }
         Some("signing_digest") => {
             let field = input["field"].as_str().ok_or("field missing")?;
@@ -785,6 +790,7 @@ fn check_ordering(case: &Value) -> Result<(), String> {
 fn vectors() {
     let vectors = specs_dir().join("vectors");
     let mut cases = 0usize;
+    let mut skipped = Vec::new();
     let mut failures = Vec::new();
     let mut evm_states: HashMap<String, Entries> = HashMap::new();
     let mut files = fs::read_dir(&vectors)
@@ -799,8 +805,14 @@ fn vectors() {
             serde_json::from_slice(&fs::read(&path).expect("read vector")).expect("parse vector");
         let prefix = stem.get(..2).unwrap_or_default();
         for case in doc["cases"].as_array().expect("cases array") {
-            cases += 1;
             let name = case["name"].as_str().unwrap_or("unnamed");
+            // Seth writes an Epoch only inside the epoch registry row, which
+            // `02-epoch-registry` checks.
+            if stem == "02-messages" && case["input"]["message"] == "autobahn.Epoch" {
+                skipped.push(format!("{stem}/{name}"));
+                continue;
+            }
+            cases += 1;
             let result = match prefix {
                 "01" => check_chapter_01(&stem, &case["input"], &case["output"]),
                 "02" if stem == "02-lthash" => check_lthash(case),
@@ -818,6 +830,11 @@ fn vectors() {
             }
         }
     }
-    println!("{cases} cases, {} failures", failures.len());
+    println!(
+        "{cases} cases, {} failures, {} skipped: {}",
+        failures.len(),
+        skipped.len(),
+        skipped.join(", ")
+    );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

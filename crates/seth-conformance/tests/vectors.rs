@@ -1,10 +1,14 @@
 use alloy_primitives::U256;
+use prost::Message;
 use serde_json::Value;
 use seth_conformance::{evm_only_input, fixed_hex, hex_value};
 use seth_crypto::{evm_address, public_keys};
 use seth_executor::{execute_block, FlatState};
 use seth_giga::epochs::{EpochParams, Registry};
+use seth_p2p::autobahn::{self as ab, msg_hash, Consensus, MsgKind};
+use seth_p2p::giga;
 use seth_state_layout::flat::{self, Entries, Write};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap},
     env, fs,
@@ -389,6 +393,351 @@ fn check_epoch_registry(case: &Value) -> Result<(), String> {
     }
 }
 
+type Built<T> = Result<T, String>;
+
+fn opt<T>(v: &Value, key: &str, build: impl Fn(&Value) -> Built<T>) -> Built<Option<T>> {
+    v.get(key).map(build).transpose()
+}
+
+fn many<T>(v: &Value, key: &str, build: impl Fn(&Value) -> Built<T>) -> Built<Vec<T>> {
+    let Some(items) = v.get(key) else {
+        return Ok(Vec::new());
+    };
+    let items = items.as_array().ok_or(format!("{key} is not a list"))?;
+    items.iter().map(build).collect()
+}
+
+fn int<T: TryFrom<i64>>(v: &Value) -> Built<T> {
+    let n = v.as_i64().ok_or("integer missing")?;
+    T::try_from(n).map_err(|_| format!("{n} out of range"))
+}
+
+fn timestamp(v: &Value) -> Built<ab::Timestamp> {
+    Ok(ab::Timestamp {
+        seconds: opt(v, "seconds", int)?,
+        nanos: opt(v, "nanos", int)?,
+    })
+}
+
+fn key(v: &Value) -> Built<ab::PublicKey> {
+    Ok(ab::PublicKey {
+        ed25519: opt(v, "ed25519", hex_value)?,
+    })
+}
+
+fn lane_id(v: &Value) -> Built<ab::LaneId> {
+    Ok(ab::LaneId {
+        validator: opt(v, "validator", key)?,
+        joined: opt(v, "joined", json_u64)?,
+    })
+}
+
+fn signature(v: &Value) -> Built<ab::Signature> {
+    Ok(ab::Signature {
+        key: opt(v, "key", key)?,
+        sig: opt(v, "sig", hex_value)?,
+    })
+}
+
+fn lane_header(v: &Value) -> Built<ab::BlockHeader> {
+    Ok(ab::BlockHeader {
+        lane_id: opt(v, "lane_id", lane_id)?,
+        block_number: opt(v, "height", json_u64)?,
+        parent_hash: opt(v, "parent_hash", hex_value)?,
+        payload_hash: opt(v, "payload_hash", hex_value)?,
+    })
+}
+
+fn payload(v: &Value) -> Built<ab::Payload> {
+    Ok(ab::Payload {
+        created_at: opt(v, "created_at", timestamp)?,
+        txs: many(v, "txs", hex_value)?,
+        total_gas_wanted: opt(v, "total_gas_wanted", json_u64)?,
+        total_gas_estimated: opt(v, "total_gas_estimated", json_u64)?,
+    })
+}
+
+fn lane_block(v: &Value) -> Built<ab::Block> {
+    Ok(ab::Block {
+        header: opt(v, "header", lane_header)?,
+        payload: opt(v, "payload", payload)?,
+    })
+}
+
+fn lane_vote(v: &Value) -> Built<ab::LaneVote> {
+    Ok(ab::LaneVote {
+        epoch_index: opt(v, "epoch_index", json_u64)?,
+        header: opt(v, "header", lane_header)?,
+    })
+}
+
+fn lane_qc(v: &Value) -> Built<ab::LaneQc> {
+    Ok(ab::LaneQc {
+        sigs: many(v, "sigs", signature)?,
+        vote: opt(v, "vote_v3", lane_vote)?,
+    })
+}
+
+fn lane_range(v: &Value) -> Built<ab::LaneRange> {
+    Ok(ab::LaneRange {
+        first: opt(v, "first", json_u64)?,
+        next: opt(v, "next", json_u64)?,
+        last_hash: opt(v, "last_hash", hex_value)?,
+        lane_id: opt(v, "lane_id", lane_id)?,
+    })
+}
+
+fn road_header(v: &Value) -> Built<ab::RoadBlockHeader> {
+    Ok(ab::RoadBlockHeader {
+        timestamp: opt(v, "timestamp", timestamp)?,
+        lane_ranges: many(v, "lane_ranges", lane_range)?,
+        epoch_index: opt(v, "epoch_index", json_u64)?,
+        index: opt(v, "height", json_u64)?,
+    })
+}
+
+fn view(v: &Value) -> Built<ab::View> {
+    Ok(ab::View {
+        number: opt(v, "number", json_u64)?,
+        epoch_index: opt(v, "epoch_index", json_u64)?,
+        index: opt(v, "height", json_u64)?,
+    })
+}
+
+macro_rules! road_votes {
+    ($($build:ident: $ty:ident;)*) => {$(
+        fn $build(v: &Value) -> Built<ab::$ty> {
+            Ok(ab::$ty {
+                header: opt(v, "header", road_header)?,
+                view_number: opt(v, "view_number", json_u64)?,
+            })
+        }
+    )*};
+}
+
+road_votes! {
+    proposal: Proposal;
+    prepare_vote: PrepareVote;
+    commit_vote: CommitVote;
+}
+
+fn timeout_vote(v: &Value) -> Built<ab::TimeoutVote> {
+    Ok(ab::TimeoutVote {
+        view: opt(v, "view", view)?,
+        latest_prepare_qc_view_number: opt(v, "latest_prepare_qc_view_number", json_u64)?,
+    })
+}
+
+fn app_proposal(v: &Value) -> Built<ab::AppProposal> {
+    Ok(ab::AppProposal {
+        app_hash: opt(v, "app_hash", hex_value)?,
+        epoch_index: opt(v, "epoch_index", json_u64)?,
+        road_index: opt(v, "height", json_u64)?,
+    })
+}
+
+macro_rules! signed {
+    ($($build:ident: $ty:ident($msg:ident);)*) => {$(
+        fn $build(v: &Value) -> Built<ab::$ty> {
+            Ok(ab::$ty {
+                msg: opt(v, "msg", $msg)?,
+                sig: opt(v, "sig", signature)?,
+            })
+        }
+    )*};
+}
+
+signed! {
+    signed_block: SignedBlock(lane_block);
+    signed_lane_vote: SignedLaneVote(lane_vote);
+    signed_proposal: SignedProposal(proposal);
+    signed_prepare_vote: SignedPrepareVote(prepare_vote);
+    signed_commit_vote: SignedCommitVote(commit_vote);
+    signed_timeout_vote: SignedTimeoutVote(timeout_vote);
+    signed_app_vote: SignedAppVote(app_proposal);
+}
+
+fn prepare_qc(v: &Value) -> Built<ab::PrepareQc> {
+    Ok(ab::PrepareQc {
+        sigs: many(v, "sigs", signature)?,
+        vote: opt(v, "vote_v2", prepare_vote)?,
+    })
+}
+
+fn commit_qc(v: &Value) -> Built<ab::CommitQc> {
+    Ok(ab::CommitQc {
+        sigs: many(v, "sigs", signature)?,
+        vote: opt(v, "vote_v2", commit_vote)?,
+    })
+}
+
+fn full_commit_qc(v: &Value) -> Built<ab::FullCommitQc> {
+    Ok(ab::FullCommitQc {
+        qc: opt(v, "qc", commit_qc)?,
+        headers: many(v, "headers_v2", lane_header)?,
+    })
+}
+
+fn app_qc(v: &Value) -> Built<ab::AppQc> {
+    Ok(ab::AppQc {
+        vote: opt(v, "vote", app_proposal)?,
+        sigs: many(v, "sigs", signature)?,
+    })
+}
+
+fn timeout_qc(v: &Value) -> Built<ab::TimeoutQc> {
+    Ok(ab::TimeoutQc {
+        latest_prepare_qc: opt(v, "latest_prepare_qc", prepare_qc)?,
+        votes: many(v, "votes_v2", signed_timeout_vote)?,
+    })
+}
+
+fn full_timeout_vote(v: &Value) -> Built<ab::FullTimeoutVote> {
+    Ok(ab::FullTimeoutVote {
+        latest_prepare_qc: opt(v, "latest_prepare_qc", prepare_qc)?,
+        vote: opt(v, "vote_v2", signed_timeout_vote)?,
+    })
+}
+
+fn full_proposal(v: &Value) -> Built<ab::FullProposal> {
+    Ok(ab::FullProposal {
+        lane_qcs: many(v, "lane_qcs", lane_qc)?,
+        app_qc: opt(v, "app_qc", app_qc)?,
+        timeout_qc: opt(v, "timeout_qc", timeout_qc)?,
+        proposal: opt(v, "proposal_v2", signed_proposal)?,
+    })
+}
+
+fn consensus_msg(v: &Value) -> Built<ab::ConsensusMsg> {
+    let fields = v.as_object().ok_or("ConsensusMsg is not an object")?;
+    let [(field, m)] = fields.iter().collect::<Vec<_>>()[..] else {
+        return Err(format!("ConsensusMsg with {} fields", fields.len()));
+    };
+    let t = match field.as_str() {
+        "proposal" => Consensus::Proposal(full_proposal(m)?),
+        "timeout_vote" => Consensus::TimeoutVote(full_timeout_vote(m)?),
+        "timeout_qc" => Consensus::TimeoutQc(timeout_qc(m)?),
+        "prepare_vote_v3" => Consensus::PrepareVote(signed_prepare_vote(m)?),
+        "commit_vote_v3" => Consensus::CommitVote(signed_commit_vote(m)?),
+        _ => return Err(format!("ConsensusMsg field {field}")),
+    };
+    Ok(ab::ConsensusMsg { t: Some(t) })
+}
+
+fn state_sync_proof(v: &Value) -> Built<ab::StateSyncProof> {
+    Ok(ab::StateSyncProof {
+        commit_qc: opt(v, "commit_qc", full_commit_qc)?,
+        app_qc: opt(v, "app_qc", app_qc)?,
+        lane_blocks: many(v, "blocks", lane_block)?,
+    })
+}
+
+fn lane_block_pos(v: &Value) -> Built<ab::LaneBlockPos> {
+    Ok(ab::LaneBlockPos {
+        offset: opt(v, "offset", json_u64)?,
+        index: opt(v, "height", json_u64)?,
+    })
+}
+
+fn stream_qcs_req(v: &Value) -> Built<ab::StreamQcsReq> {
+    Ok(ab::StreamQcsReq {
+        next_block: opt(v, "next_block", json_u64)?.unwrap_or_default(),
+    })
+}
+
+/// Seth's encoding of the message `name` built from `v`.
+fn encode(name: &str, v: &Value) -> Built<Vec<u8>> {
+    Ok(match name {
+        "autobahn.Payload" => payload(v)?.encode_to_vec(),
+        "autobahn.LaneBlockHeader" => lane_header(v)?.encode_to_vec(),
+        "autobahn.LaneVote" => lane_vote(v)?.encode_to_vec(),
+        "autobahn.View" => view(v)?.encode_to_vec(),
+        "autobahn.RoadBlockHeader" => road_header(v)?.encode_to_vec(),
+        "autobahn.TimeoutVote" => timeout_vote(v)?.encode_to_vec(),
+        "autobahn.AppProposal" => app_proposal(v)?.encode_to_vec(),
+        "autobahn.LaneQC" => lane_qc(v)?.encode_to_vec(),
+        "autobahn.FullCommitQC" => full_commit_qc(v)?.encode_to_vec(),
+        "autobahn.AppQC" => app_qc(v)?.encode_to_vec(),
+        "autobahn.StateSyncProof" => state_sync_proof(v)?.encode_to_vec(),
+        "autobahn.LaneBlockPos" => lane_block_pos(v)?.encode_to_vec(),
+        "autobahn.ConsensusMsg" => consensus_msg(v)?.encode_to_vec(),
+        "p2p.giga.LaneVote" => giga::LaneVote {
+            lane_vote: opt(v, "lane_vote_v4", signed_lane_vote)?,
+        }
+        .encode_to_vec(),
+        "p2p.giga.LaneProposal" => giga::LaneProposal {
+            lane_proposal: opt(v, "lane_proposal_v3", signed_block)?,
+        }
+        .encode_to_vec(),
+        "p2p.giga.AppVote" => giga::AppVote {
+            app_vote: opt(v, "app_vote_v2", signed_app_vote)?,
+        }
+        .encode_to_vec(),
+        "p2p.giga.StreamLaneProposalsReq" => giga::StreamLaneProposalsReq {
+            lane_id: opt(v, "lane_id", lane_id)?,
+            first_block_number: opt(v, "first_height", json_u64)?.unwrap_or_default(),
+        }
+        .encode_to_vec(),
+        "p2p.giga.GetBlockReq" => ab::GetBlockReq {
+            pos: opt(v, "pos", lane_block_pos)?,
+        }
+        .encode_to_vec(),
+        "p2p.giga.GetBlockResp" => ab::GetBlockResp {
+            block: opt(v, "block_v2", lane_block)?,
+        }
+        .encode_to_vec(),
+        "p2p.giga.StreamFullCommitQCsReq" | "p2p.giga.StreamAppQCsReq" => {
+            stream_qcs_req(v)?.encode_to_vec()
+        }
+        _ => return Err(format!("no Seth message {name}")),
+    })
+}
+
+/// Seth's signing digest of the message at `field` of `Msg`.
+fn signing_digest(field: &str, v: &Value) -> Built<ab::Hash> {
+    Ok(match field {
+        "proposal" => msg_hash(MsgKind::Proposal, &proposal(v)?),
+        "timeout_vote" => msg_hash(MsgKind::TimeoutVote, &timeout_vote(v)?),
+        "app_vote" => msg_hash(MsgKind::AppVote, &app_proposal(v)?),
+        "prepare_vote_v2" => msg_hash(MsgKind::PrepareVote, &prepare_vote(v)?),
+        "commit_vote_v2" => msg_hash(MsgKind::CommitVote, &commit_vote(v)?),
+        "lane_proposal_v2" => msg_hash(MsgKind::LaneProposal, &lane_block(v)?),
+        "lane_vote_v3" => msg_hash(MsgKind::LaneVote, &lane_vote(v)?),
+        _ => return Err(format!("no Msg field {field}")),
+    })
+}
+
+/// Builds the case's message from Seth's own types and compares what Seth
+/// encodes, hashes or signs.
+fn check_message(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let name = input["message"].as_str().ok_or("message missing")?;
+    let value = &input["value"];
+    // Seth writes an Epoch only inside the epoch registry row, which
+    // `02-epoch-registry` checks.
+    if name == "autobahn.Epoch" {
+        return Ok(());
+    }
+    let got = match case["computes"].as_str() {
+        Some("encoding") => encode(name, value)?,
+        Some("hash") => {
+            let canonical = encode(name, value)?;
+            if canonical != hex_value(&case["canonical"])? {
+                return Err(format!("canonical bytes {}", hex::encode(canonical)));
+            }
+            Sha256::digest(canonical).to_vec()
+        }
+        Some("signing_digest") => {
+            let field = input["field"].as_str().ok_or("field missing")?;
+            signing_digest(field, value)?.to_vec()
+        }
+        computes => return Err(format!("computes {computes:?}")),
+    };
+    (got == hex_value(&case["output"])?)
+        .then_some(())
+        .ok_or_else(|| format!("output {}", hex::encode(got)))
+}
+
 fn check_ordering(case: &Value) -> Result<(), String> {
     let input = &case["input"];
     let mut txs = Vec::new();
@@ -459,6 +808,7 @@ fn vectors() {
                     check_lthash_evm_state(case, &mut evm_states)
                 }
                 "02" if stem == "02-epoch-registry" => check_epoch_registry(case),
+                "02" if stem == "02-messages" => check_message(case),
                 "03" if stem == "03-evm-only-execution" => check_evm_only(case),
                 "03" if stem == "03-ordering" => check_ordering(case),
                 _ => Err(format!("unsupported chapter {prefix}")),

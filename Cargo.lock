@@ -3997,14 +3997,17 @@ version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "hex",
+ "prost",
  "serde_json",
  "seth-crypto",
  "seth-executor",
  "seth-giga",
  "seth-lthash",
  "seth-ordering",
+ "seth-p2p",
  "seth-state-layout",
  "seth-types",
+ "sha2 0.10.9",
 ]
 
 [[package]]

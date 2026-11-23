@@ -49,8 +49,11 @@ impl Gate {
         self.0.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn closed(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    /// Parks the calling thread for good if the gate is closed.
+    fn pass(&self) {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            park_forever();
+        }
     }
 }
 
@@ -228,12 +231,13 @@ impl Drop for Persister {
 
 #[cfg(test)]
 fn at(shared: &Shared, point: Point) -> Result<()> {
-    if shared.gate.closed() {
-        park_forever();
-    }
+    shared.gate.pass();
     // Called unlocked, so a hook that blocks holds up only its own thread.
     let hook = lock(&shared.hook).clone();
-    hook.map_or(Ok(()), |h| h(point))
+    let done = hook.map_or(Ok(()), |h| h(point));
+    // Checked again, as the gate may have closed while the hook ran.
+    shared.gate.pass();
+    done
 }
 
 #[cfg(not(test))]

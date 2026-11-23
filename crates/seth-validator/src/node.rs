@@ -4012,14 +4012,31 @@ mod tests {
         appending.join().unwrap().unwrap();
     }
 
-    /// Once the gate is closed, a thread stops at its next hook point.
+    /// Once the gate is closed, a thread stops at its next hook point without
+    /// running the hook, and a thread whose hook was running stops after it.
     #[tokio::test]
     async fn a_closed_gate_stops_threads_at_their_next_hook_point() {
         let n = Net::new().open(0);
-        n.persister.gate().close();
+        let (in_hook, running) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        n.persister.set_hook(move |_| {
+            counted.fetch_add(1, Relaxed);
+            let _ = in_hook.send(());
+            let _ = released.lock().unwrap().recv();
+            Ok(())
+        });
         let (passed, past) = std::sync::mpsc::channel();
-        std::thread::spawn(move || passed.send(n.persister.at(Point::Proposal).is_ok()));
+        let (m, during) = (n.clone(), passed.clone());
+        std::thread::spawn(move || during.send(m.persister.at(Point::Proposal).is_ok()));
+        running.recv().unwrap();
+        n.persister.gate().close();
+        drop(release);
+        std::thread::spawn(move || passed.send(n.persister.at(Point::LaneAppend).is_ok()));
         assert!(past.recv_timeout(Duration::from_millis(500)).is_err());
+        assert_eq!(calls.load(Relaxed), 1);
     }
 
     /// While its record is written, a vote waits and the state is free.

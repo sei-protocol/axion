@@ -78,8 +78,10 @@ jobs:
           tags: ${{ steps.login-ecr.outputs.registry }}/sei/seth:${{ matrix.arch }}-${{ steps.tag.outputs.tag }}
           # IAM can't limit ECR access by tag, so this writes only the seth-<arch>
           # tags in the shared sei/build-cache and never another repository's.
+          # Only pushes to main write it, so a dispatched branch build can't
+          # replace main's dependency layer.
           cache-from: type=registry,ref=${{ steps.login-ecr.outputs.registry }}/sei/build-cache:seth-${{ matrix.arch }}
-          cache-to: type=registry,ref=${{ steps.login-ecr.outputs.registry }}/sei/build-cache:seth-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true
+          cache-to: ${{ github.event_name == 'push' && format('type=registry,ref={0}/sei/build-cache:seth-{1},mode=max,image-manifest=true,oci-mediatypes=true', steps.login-ecr.outputs.registry, matrix.arch) || '' }}
 
   publisher:
     name: Publish Container

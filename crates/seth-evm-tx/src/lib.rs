@@ -1,6 +1,5 @@
 //! Decodes raw EIP-2718 Ethereum transactions and recovers their senders for
-//! the Giga node executor (chapter 03 §3.1); the admission checks of
-//! §3.3 are separate, so no admission rule is baked into the block path.
+//! the Giga node executor (chapter 03 §3.1).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
@@ -29,9 +28,7 @@ impl std::fmt::Display for TxError {
         match self {
             Self::Rlp(e) => write!(f, "malformed transaction: {e}"),
             Self::BlobTransaction => write!(f, "blob transactions are invalid at every height"),
-            Self::UnprotectedLegacy => {
-                write!(f, "legacy transaction without EIP-155 replay protection")
-            }
+            Self::UnprotectedLegacy => write!(f, "unprotected Ethereum transaction"),
             Self::ChainIdMismatch { expected, actual } => {
                 write!(f, "chain id {actual} does not match expected {expected}")
             }
@@ -58,7 +55,7 @@ pub struct DecodedTx {
 /// Rejects trailing bytes, blob transactions, and signatures that fail
 /// recovery (including EIP-2 high-s, which `alloy` enforces inside
 /// `recover_signer`). It does not check replay protection or the chain id;
-/// those are admission rules, checked by [`check_admission`].
+/// [`check_chain_id`] does.
 pub fn decode(raw: &[u8]) -> Result<DecodedTx, TxError> {
     decode_with(raw, Path::Admission, |_| None)
 }
@@ -173,20 +170,13 @@ impl Signed {
     }
 }
 
-/// Admission rule of the reference test application (chapter 03 §3.1):
-/// a legacy transaction MUST be protected and every chain ID
-/// MUST be the network's.
-pub fn check_admission(tx: &DecodedTx, evm_chain_id: u64) -> Result<(), TxError> {
+/// Checks the chain ID rule of a block (chapter 03 §3.1): a legacy
+/// transaction MUST have EIP-155 replay protection and every chain ID MUST be
+/// the network's.
+pub fn check_chain_id(tx: &DecodedTx, evm_chain_id: u64) -> Result<(), TxError> {
     if !tx.is_protected() {
         return Err(TxError::UnprotectedLegacy);
     }
-    check_chain_id(tx, evm_chain_id)
-}
-
-/// Checks the chain ID rule used during block execution.
-///
-/// An unprotected legacy transaction has no chain ID and is accepted here.
-pub fn check_chain_id(tx: &DecodedTx, evm_chain_id: u64) -> Result<(), TxError> {
     if let Some(actual) = tx.chain_id() {
         if actual != evm_chain_id {
             return Err(TxError::ChainIdMismatch {
@@ -401,7 +391,7 @@ mod tests {
         assert_eq!(decoded.access_list().map(|l| l.len()), Some(0));
         assert_eq!(decoded.chain_id(), Some(CHAIN_ID));
         assert!(decoded.is_protected());
-        assert_eq!(check_admission(&decoded, CHAIN_ID), Ok(()));
+        assert_eq!(check_chain_id(&decoded, CHAIN_ID), Ok(()));
     }
 
     #[test]
@@ -483,10 +473,9 @@ mod tests {
         assert!(!decoded.is_protected());
         assert_eq!(decoded.sender, sender_of(&signer));
         assert_eq!(
-            check_admission(&decoded, CHAIN_ID),
+            check_chain_id(&decoded, CHAIN_ID),
             Err(TxError::UnprotectedLegacy)
         );
-        assert_eq!(check_chain_id(&decoded, CHAIN_ID), Ok(()));
     }
 
     #[test]
@@ -508,7 +497,7 @@ mod tests {
         let decoded = decode(&raw).expect("decode");
         assert!(decoded.is_protected());
         assert_eq!(
-            check_admission(&decoded, CHAIN_ID),
+            check_chain_id(&decoded, CHAIN_ID),
             Err(TxError::ChainIdMismatch {
                 expected: CHAIN_ID,
                 actual: 1
@@ -536,7 +525,7 @@ mod tests {
         TxEnvelope::Eip1559(signed).encode_2718(&mut raw);
         let decoded = decode(&raw).expect("decode");
         assert_eq!(
-            check_admission(&decoded, CHAIN_ID),
+            check_chain_id(&decoded, CHAIN_ID),
             Err(TxError::ChainIdMismatch {
                 expected: CHAIN_ID,
                 actual: 1

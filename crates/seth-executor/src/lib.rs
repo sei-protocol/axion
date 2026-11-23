@@ -1556,7 +1556,9 @@ fn code_entry(key: &[u8], value: &[u8]) -> Option<([u8; 32], Bytecode)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{SignableTransaction, TxEip1559, TxEip7702, TxEnvelope};
+    use alloy_consensus::{
+        SignableTransaction, Signed, TxEip1559, TxEip7702, TxEnvelope, TxLegacy,
+    };
     use alloy_eips::{eip2718::Encodable2718, eip7702::Authorization};
     use alloy_primitives::{address, Signature, TxKind};
     use k256::ecdsa::SigningKey;
@@ -2071,7 +2073,10 @@ mod tests {
         })
     }
 
-    fn sign(tx: TxEip1559) -> (Vec<u8>, [u8; 20]) {
+    fn sign<T: SignableTransaction<Signature>>(tx: T) -> (Vec<u8>, [u8; 20])
+    where
+        TxEnvelope: From<Signed<T>>,
+    {
         let signer = SigningKey::from_slice(&[1; 32]).expect("signer");
         let hash = tx.signature_hash();
         let (sig, recid) = signer
@@ -2083,7 +2088,7 @@ mod tests {
             recid.is_y_odd(),
         );
         let mut raw = Vec::new();
-        TxEnvelope::Eip1559(tx.into_signed(signature)).encode_2718(&mut raw);
+        TxEnvelope::from(tx.into_signed(signature)).encode_2718(&mut raw);
         let sender = decode(&raw).expect("decode").sender;
         (raw, sender)
     }
@@ -2216,6 +2221,39 @@ mod tests {
         assert!(output.writes.is_empty());
         assert_eq!(state.entries(), before.entries());
         assert_eq!(state.checksum(), before.checksum());
+    }
+
+    #[test]
+    fn unprotected_legacy_transaction_invalidates_the_block() {
+        let (raw, sender) = sign(TxLegacy {
+            chain_id: None,
+            nonce: 0,
+            gas_price: 10,
+            gas_limit: 21_000,
+            to: TxKind::Call(address!("1111111111111111111111111111111111111111")),
+            value: U256::from(100u64),
+            input: Bytes::new(),
+        });
+        let mut state =
+            FlatState::with_account(0, sender, U256::from(1_000_000u64), 0, Vec::new(), [])
+                .expect("state");
+        let before = state.clone();
+        let chain = ChainSpec {
+            chain_id: 713_715,
+            spec: SpecId::PRAGUE,
+            min_gas_price: 0,
+        };
+        let error = execute_block(&mut state, &block(vec![raw.clone()]), &chain).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                BlockError::InvalidTx { index: 0, reason: InvalidTx::Decode(reason), .. }
+                    if reason == "unprotected Ethereum transaction"
+            ),
+            "{error:?}"
+        );
+        assert_eq!(state.checksum(), before.checksum());
+        assert!(admit(&raw, &chain, 0).is_err());
     }
 
     #[test]

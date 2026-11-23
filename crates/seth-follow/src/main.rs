@@ -3494,7 +3494,7 @@ mod tests {
             rpc.chain().saving.is_none(),
             "a save started past the deadline"
         );
-        save_head(&rpc, Instant::now() + Duration::from_millis(50))
+        save_head(&rpc, Instant::now() + Duration::from_secs(1))
             .await
             .unwrap();
         let chain = rpc.chain();

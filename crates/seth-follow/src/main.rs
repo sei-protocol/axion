@@ -530,6 +530,18 @@ impl Chain {
         Ok(())
     }
 
+    /// Votes again for the roads executed but not yet checked. A save can
+    /// hold them before the member wrote their AppQCs, and nothing else
+    /// votes for them after a restart, so their AppQCs would never form.
+    fn vote_unchecked(&self) {
+        let Some(v) = &self.validator else {
+            return;
+        };
+        for (&road, computed) in self.computed.range(self.checked + 1..) {
+            v.app_vote(road, computed.app);
+        }
+    }
+
     /// Checks the queued AppQCs whose roads have executed.
     fn settle(&mut self) -> std::result::Result<(), Halt> {
         while let Some((road, signed)) = self.signed.pop_first() {
@@ -1730,6 +1742,7 @@ async fn run() -> std::result::Result<(), String> {
             validator::start(opts, &dir, seed, epochs, chain.next, &peers).await?;
         let _ = METRICS.validator.set(node.clone());
         chain.validator = Some(node);
+        chain.vote_unchecked();
         member = Some(running);
     }
     METRICS.next_road.store(chain.next, Relaxed);
@@ -2654,6 +2667,158 @@ mod tests {
         assert_eq!(pipelined.next, 12);
         assert_eq!(pipelined.state.checksum(), sequential.state.checksum());
         assert_eq!(pipelined.computed, sequential.computed);
+    }
+
+    /// A single member stopped while idle, with its head executed but not
+    /// checked, makes AppQCs past that head once it is back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_stopped_while_idle_makes_app_qcs_again() {
+        use seth_validator::mempool::{Limits, Tx};
+        use seth_validator::node::{Config, Node};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        let seed = [1; 32];
+        let mut chain = chain();
+        chain.epochs = Registry::open(
+            Genesis {
+                committee: Committee::new(vec![Member {
+                    key: seth_p2p::ed25519::public(&seed),
+                    joined: 0,
+                    weight: 1,
+                }])
+                .unwrap(),
+                first_road: 1,
+                length: DEFAULT_EPOCH_LENGTH,
+            },
+            None,
+        )
+        .unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let now = now.unwrap().as_secs() as i64;
+        let epochs = Arc::new(chain.epochs.clone());
+        let config = |start| Config {
+            seed,
+            dir: dir.clone(),
+            epochs: epochs.clone(),
+            start,
+            genesis: seth_p2p::autobahn::Timestamp {
+                seconds: Some(now),
+                nanos: Some(0),
+            },
+            view_timeout: Duration::from_secs(2),
+            limits: Limits {
+                txs: 100,
+                gas_wanted: u64::MAX,
+                gas_estimated: u64::MAX,
+            },
+            mempool: 1_000,
+            tick: Duration::from_millis(5),
+            min_road_block_interval: Duration::ZERO,
+            served_bytes: usize::MAX,
+            served_disk_roads: u64::MAX,
+            served_disk_bytes: u64::MAX,
+        };
+        // Runs `node`, feeding it a transaction a millisecond and voting for
+        // each road it finalises once it finalises the next.
+        let run = |node: Arc<Node>, mut voted: u64| {
+            let tasks = [
+                tokio::spawn({
+                    let node = node.clone();
+                    async move { drop(node.run().await) }
+                }),
+                tokio::spawn({
+                    let node = node.clone();
+                    async move {
+                        for i in 0u64..=u64::MAX {
+                            let mut sender = [0; 20];
+                            sender[..8].copy_from_slice(&i.to_be_bytes());
+                            let tx = Tx {
+                                raw: i.to_be_bytes().to_vec(),
+                                sender,
+                                nonce: 0,
+                                gas_wanted: 21_000,
+                                gas_estimated: 21_000,
+                                cost: [0; 32],
+                            };
+                            let _ = node.submit(tx, 0, U256::ZERO, 0);
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    }
+                }),
+            ];
+            let voter = tokio::spawn(async move {
+                loop {
+                    while voted + 2 < node.index() {
+                        voted += 1;
+                        node.app_vote(voted, [5; 32]);
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            (tasks, voter)
+        };
+        async fn until(done: impl Fn() -> bool) -> bool {
+            let reached = tokio::time::timeout(Duration::from_secs(30), async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            reached.await.is_ok()
+        }
+
+        let node = Node::open(config(1)).unwrap();
+        let ([consensus, feed], voter) = run(node.clone(), 0);
+        assert!(until(|| node.app_progress().0 > 20).await);
+        feed.abort();
+        assert!(until(|| node.stats().views_idle.load(Relaxed) > 0).await);
+        let head = node.index() - 1;
+        assert!(until(|| node.app_progress().0 == head).await);
+        voter.abort();
+        consensus.abort();
+        let _ = (consensus.await, voter.await, feed.await);
+        drop(node);
+
+        let node = Node::open(config(head + 1)).unwrap();
+        assert_eq!(node.app_progress().0, head);
+        (chain.next, chain.checked) = (head + 1, head - 1);
+        let app = [5; 32];
+        chain.computed = BTreeMap::from([(
+            head,
+            Computed {
+                app,
+                ..computed(head)
+            },
+        )]);
+        chain.validator = Some(node.clone());
+        chain.vote_unchecked();
+        let (tasks, voter) = run(node.clone(), head);
+        assert!(
+            until(|| node.app_progress().0 > head + 200).await,
+            "AppQCs stopped at road {}",
+            node.app_progress().0
+        );
+        for t in tasks.into_iter().chain([voter]) {
+            t.abort();
+            let _ = t.await;
+        }
+        drop((chain, node));
+        let served = seth_validator::served::Served::open(
+            &dir.join("served"),
+            seth_validator::served::Limits {
+                memory_bytes: usize::MAX,
+                disk_roads: u64::MAX,
+                disk_bytes: u64::MAX,
+            },
+        )
+        .unwrap();
+        let qc = served.app_qc(head).expect("no AppQC for the old head");
+        let voted = qc.vote.as_ref().and_then(|v| v.app_hash.as_deref());
+        assert_eq!(
+            voted,
+            Some(&app[..]),
+            "the old head's AppQC is for another hash"
+        );
     }
 
     #[test]

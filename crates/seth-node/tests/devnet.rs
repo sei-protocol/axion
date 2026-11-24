@@ -86,8 +86,12 @@ fn produces_and_replays_blocks() {
     node.submit(transfer(&alice, 2, 1, carol)).expect("submit");
     node.submit(transfer(&dave, 0, 1, carol)).expect("submit");
     let output = node.produce(11).expect("block 2");
-    assert_eq!(output.receipts.len(), 3);
-    assert_eq!(output.receipts.iter().filter(|r| !r.status).count(), 1);
+    assert_eq!(
+        output.receipts.len(),
+        2,
+        "the unfunded transaction has no receipt"
+    );
+    assert!(output.receipts.iter().all(|receipt| receipt.status));
     assert_eq!(node.pending(), 0);
     assert_eq!(node.state().nonce(&address(&alice)).unwrap(), 4);
     let head = node.head();

@@ -10,6 +10,15 @@ use alloy_primitives::U256;
 use seth_p2p::autobahn::{Payload, Timestamp};
 use seth_p2p::verify::{MAX_TXS, MAX_TXS_BYTES};
 
+/// The most transactions one sender may have not yet executed, a tenth of
+/// the default pool, so that no sender fills a lane alone.
+pub const MAX_SENDER_TXS: u64 = 1_000;
+/// How far past a sender's next nonce the pool holds a transaction until the
+/// nonces below it arrive.
+pub const MAX_HELD_AHEAD: u64 = 64;
+/// The roads a held transaction waits for the nonces below it.
+pub const HELD_ROADS: u64 = 1_000;
+
 #[derive(Clone)]
 pub struct Tx {
     pub raw: Vec<u8>,
@@ -52,6 +61,8 @@ pub enum Refused {
     /// The sender's balance must cover `want`: the cost of this transaction
     /// and of its transactions not yet executed.
     Funds { want: U256 },
+    /// The sender has [`MAX_SENDER_TXS`] transactions not yet executed.
+    Sender,
     /// The executed state given is older than the one the pool last saw.
     Stale,
 }
@@ -66,6 +77,13 @@ struct Pending {
     /// The cost of the transactions from `first`, and of those finalised
     /// but not yet seen executed.
     owed: U256,
+}
+
+/// A transaction held until its sender's nonces below it arrive.
+struct Held {
+    tx: Tx,
+    /// The road whose execution drops it.
+    until: u64,
 }
 
 /// A sender that starts again from its executed nonce, with the transactions
@@ -96,6 +114,13 @@ pub struct Mempool {
     sealed: VecDeque<Vec<(Tx, u64)>>,
     /// Finalised transactions not yet executed, oldest first.
     finalised: VecDeque<Finalised>,
+    /// Transactions past a gap in their sender's nonces, by sender and nonce.
+    held: HashMap<[u8; 20], BTreeMap<u64, Held>>,
+    /// The transactions in `held`, at most a tenth of the capacity.
+    held_len: usize,
+    /// The `executed_below` when `held` last dropped what had waited long
+    /// enough.
+    expired_below: u64,
     ids: u64,
     /// The pending records created since the pool opened.
     runs: u64,
@@ -113,6 +138,9 @@ impl Mempool {
             pending: HashMap::new(),
             sealed: VecDeque::new(),
             finalised: VecDeque::new(),
+            held: HashMap::new(),
+            held_len: 0,
+            expired_below: 0,
             ids: 0,
             runs: 0,
             executed_below: 0,
@@ -159,11 +187,26 @@ impl Mempool {
     }
 
     /// Queues `tx`, whose sender's executed state has nonce `executed` and
-    /// `balance`. A sender's transactions are taken one nonce at a time, so a
-    /// duplicate or a nonce past a gap is refused, and only while the balance
-    /// covers them all. Until the pool sees a road execute, the balance pays
-    /// for that road's transactions twice.
+    /// `balance`. A sender's transactions are queued one nonce at a time, and
+    /// only while the balance covers them all. Until the pool sees a road
+    /// execute, the balance pays for that road's transactions twice.
+    ///
+    /// A nonce up to [`MAX_HELD_AHEAD`] past a gap is held, and queued once
+    /// the gap fills, for [`HELD_ROADS`] roads. A held transaction that the
+    /// pool no longer takes when the gap fills is dropped, as in geth.
     pub fn insert(&mut self, tx: Tx, executed: u64, balance: U256) -> Result<(), Refused> {
+        let sender = tx.sender;
+        self.queue_tx(tx, executed, balance)?;
+        if !self.held.is_empty() {
+            self.release(sender, executed, balance);
+        }
+        Ok(())
+    }
+
+    /// Queues `tx` as [`Mempool::insert`] does, holding it past a gap, but
+    /// queues none of the held transactions it lets follow.
+    #[inline(always)]
+    fn queue_tx(&mut self, tx: Tx, executed: u64, balance: U256) -> Result<(), Refused> {
         // The sender is looked up once, with the rule of `next_nonce`.
         let entry = match self.pending.entry(tx.sender) {
             Entry::Occupied(p) if p.get().next <= executed => {
@@ -176,8 +219,16 @@ impl Mempool {
             Entry::Occupied(p) => (p.get().next, p.get().owed),
             Entry::Vacant(_) => (executed, U256::ZERO),
         };
-        if tx.nonce != want {
-            return Err(Refused::Nonce { want });
+        // One branch for both refusals keeps the accepted path as fast as
+        // with the nonce check alone.
+        if tx.nonce != want || want - executed >= MAX_SENDER_TXS {
+            return if tx.nonce == want {
+                Err(Refused::Sender)
+            } else if tx.nonce > want {
+                self.hold(tx, executed, want, balance)
+            } else {
+                Err(Refused::Nonce { want })
+            };
         }
         if !self
             .limits
@@ -211,6 +262,104 @@ impl Mempool {
         p.owed = want;
         self.queue.push_back(tx);
         Ok(())
+    }
+
+    /// Holds `tx`, whose sender's next nonce is `want`, until the nonces below
+    /// it arrive. Until the pool sees a road execute, it holds none.
+    #[cold]
+    #[inline(never)]
+    fn hold(&mut self, tx: Tx, executed: u64, want: u64, balance: U256) -> Result<(), Refused> {
+        let held = self.held.get(&tx.sender);
+        if let Some(same) = held.and_then(|held| held.get(&tx.nonce)) {
+            // Sending a held transaction again is not an error.
+            return if same.tx.raw == tx.raw {
+                Ok(())
+            } else {
+                Err(Refused::Nonce { want })
+            };
+        }
+        if self.held_len >= self.capacity / 10 && self.expired_below < self.executed_below {
+            self.expire();
+        }
+        if tx.nonce - want > MAX_HELD_AHEAD
+            || tx.nonce - executed >= MAX_SENDER_TXS
+            || self.held_len >= self.capacity / 10
+            || self.executed_below == 0
+        {
+            return Err(Refused::Nonce { want });
+        }
+        if !self
+            .limits
+            .fits(1, tx.raw.len(), tx.gas_wanted, tx.gas_estimated)
+        {
+            return Err(Refused::TooLarge);
+        }
+        // The balance pays for the sender's queued and held transactions too.
+        let owed = self.pending.get(&tx.sender).map_or(U256::ZERO, |p| p.owed);
+        let funds = self
+            .held
+            .get(&tx.sender)
+            .into_iter()
+            .flat_map(|held| held.values());
+        let want = funds
+            .map(|held| U256::from_be_bytes(held.tx.cost))
+            .chain([U256::from_be_bytes(tx.cost)])
+            .try_fold(owed, U256::checked_add);
+        match want {
+            Some(want) if want <= balance => {}
+            want => {
+                return Err(Refused::Funds {
+                    want: want.unwrap_or(U256::MAX),
+                })
+            }
+        }
+        let until = self.executed_below + HELD_ROADS;
+        self.held
+            .entry(tx.sender)
+            .or_default()
+            .insert(tx.nonce, Held { tx, until });
+        self.held_len += 1;
+        Ok(())
+    }
+
+    /// Queues the transactions held for `sender` that now follow its queued
+    /// ones, dropping those its nonces have passed and the first one the pool
+    /// refuses.
+    #[cold]
+    #[inline(never)]
+    fn release(&mut self, sender: [u8; 20], executed: u64, balance: U256) {
+        let Some(mut held) = self.held.remove(&sender) else {
+            return;
+        };
+        self.held_len -= held.len();
+        let below = self.executed_below;
+        held.retain(|_, h| h.until >= below);
+        loop {
+            let next = self.pending.get(&sender).map_or(executed, |p| p.next);
+            held = held.split_off(&next);
+            let Some(entry) = held.first_entry().filter(|e| *e.key() == next) else {
+                break;
+            };
+            if self.queue_tx(entry.remove().tx, executed, balance).is_err() {
+                break;
+            }
+        }
+        if !held.is_empty() {
+            self.held_len += held.len();
+            self.held.insert(sender, held);
+        }
+    }
+
+    /// Drops the held transactions whose road has executed.
+    fn expire(&mut self) {
+        let (below, mut len) = (self.executed_below, 0);
+        self.expired_below = below;
+        self.held.retain(|_, held| {
+            held.retain(|_, h| h.until >= below);
+            len += held.len();
+            !held.is_empty()
+        });
+        self.held_len = len;
     }
 
     /// Records that `road` finalised the oldest sealed lane block.
@@ -528,6 +677,57 @@ mod tests {
     }
 
     #[test]
+    fn a_nonce_past_a_gap_is_held_until_the_gap_fills() {
+        let limits = Limits {
+            txs: 100,
+            gas_wanted: u64::MAX,
+            gas_estimated: u64::MAX,
+        };
+        let mut pool = Mempool::new(limits, 100);
+        let want = |want| Err(Refused::Nonce { want });
+        let (rich, ahead) = (U256::MAX, MAX_HELD_AHEAD);
+        assert_eq!(pool.insert(from(1, 1), 0, rich), want(0));
+        pool.executed(0, |_| 0);
+        assert!(pool.insert(from(1, 2), 0, rich).is_ok());
+        assert!(pool.insert(from(1, 2), 0, rich).is_ok());
+        assert!(pool.insert(from(1, 1), 0, rich).is_ok());
+        assert_eq!(pool.insert(from(1, 1 + ahead), 0, rich), want(0));
+        assert!(pool.insert(from(1, ahead), 0, rich).is_ok());
+        assert_eq!((pool.len(), pool.next_nonce(&[1; 20], 0)), (0, 0));
+        assert!(pool.insert(from(1, 0), 0, rich).is_ok());
+        let nonces: Vec<u64> = pool.queue.iter().map(|tx| tx.nonce).collect();
+        assert_eq!((nonces, pool.held_len), (vec![0, 1, 2], 1));
+
+        // A held transaction waits HELD_ROADS roads, and is dropped once the
+        // pool needs its room.
+        pool.executed(HELD_ROADS + 1, |_| 0);
+        assert_eq!(pool.held_len, 1);
+
+        // The pool holds at most a tenth of its capacity.
+        let costing = |nonce| Tx {
+            cost: U256::from(60).to_be_bytes(),
+            ..from(10, nonce)
+        };
+        assert!(pool.insert(costing(1), 0, U256::from(100)).is_ok());
+        let funds = Err(Refused::Funds {
+            want: U256::from(120),
+        });
+        assert_eq!(pool.insert(costing(2), 0, U256::from(100)), funds);
+        for sender in 11..20 {
+            assert!(pool.insert(from(sender, 1), 0, rich).is_ok());
+        }
+        assert_eq!(pool.insert(from(20, 1), 0, rich), want(0));
+        assert!(pool.insert(from(11, 1), 0, rich).is_ok());
+
+        // Once the gap fills, the balance must still pay for all of them, and
+        // a nonce executed state has passed is dropped.
+        assert!(pool.insert(costing(0), 0, U256::from(100)).is_ok());
+        assert_eq!((pool.next_nonce(&[10; 20], 0), pool.held_len), (1, 9));
+        assert!(pool.insert(from(11, 1), 1, rich).is_ok());
+        assert_eq!((pool.next_nonce(&[11; 20], 1), pool.held_len), (2, 8));
+    }
+
+    #[test]
     fn a_sender_pays_for_every_transaction_not_yet_executed() {
         let limits = Limits {
             txs: 10,
@@ -575,6 +775,26 @@ mod tests {
         assert!(pool.insert(rich(0, U256::MAX), 0, U256::MAX).is_ok());
         let over = Err(Refused::Funds { want: U256::MAX });
         assert_eq!(pool.insert(rich(1, U256::from(1)), 0, U256::MAX), over);
+    }
+
+    #[test]
+    fn a_sender_has_at_most_its_share_not_yet_executed() {
+        let limits = Limits {
+            txs: MAX_TXS,
+            gas_wanted: u64::MAX,
+            gas_estimated: u64::MAX,
+        };
+        let mut pool = Mempool::new(limits, 2 * MAX_SENDER_TXS as usize);
+        for nonce in 0..MAX_SENDER_TXS {
+            assert!(pool.insert(from(1, nonce), 0, U256::ZERO).is_ok());
+        }
+        let next = from(1, MAX_SENDER_TXS);
+        assert_eq!(
+            pool.insert(next.clone(), 0, U256::ZERO),
+            Err(Refused::Sender)
+        );
+        assert!(pool.insert(from(2, 0), 0, U256::ZERO).is_ok());
+        assert!(pool.insert(next, 1, U256::ZERO).is_ok());
     }
 
     #[test]

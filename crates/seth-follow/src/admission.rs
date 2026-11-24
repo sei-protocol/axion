@@ -17,7 +17,7 @@ use seth_executor::{
 use seth_giga::autobahn::Alloc;
 use seth_state_layout::flat::{self, AccountRow};
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX};
-use seth_validator::mempool::{Refused, Tx};
+use seth_validator::mempool::{Refused, Tx, MAX_SENDER_TXS};
 use seth_validator::node::Node;
 use seth_validator::stats::Actor;
 
@@ -452,6 +452,9 @@ impl Gate {
             Refused::TooLarge => "no lane block can hold it".into(),
             Refused::Nonce { want } => format!("bad nonce: got {}, want {want}", tx.nonce()),
             Refused::Funds { want } => insufficient_funds(sender, balance, want),
+            Refused::Sender => {
+                format!("account limit exceeded: {MAX_SENDER_TXS} transactions not yet executed")
+            }
             Refused::Stale => unreachable!("stale views are read again"),
         })
     }

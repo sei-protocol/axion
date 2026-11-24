@@ -327,6 +327,7 @@ fn parse_time(s: &str) -> Option<Timestamp> {
 mod tests {
     use std::time::SystemTime;
 
+    use alloy_primitives::U256;
     use seth_validator::mempool::{Mempool, Refused, Tx};
 
     use seth_p2p::giga::{client_config, get_block};
@@ -498,9 +499,12 @@ mod tests {
             gas_estimated: gas,
             cost: [0; 32],
         };
-        assert_eq!(pool.insert(tx(0, 50_000_001), 0), Err(Refused::TooLarge));
+        assert_eq!(
+            pool.insert(tx(0, 50_000_001), 0, U256::ZERO),
+            Err(Refused::TooLarge)
+        );
         for nonce in 0..3 {
-            assert!(pool.insert(tx(nonce, 20_000_000), 0).is_ok());
+            assert!(pool.insert(tx(nonce, 20_000_000), 0, U256::ZERO).is_ok());
         }
         let block = pool.seal(SystemTime::UNIX_EPOCH);
         assert_eq!(block.total_gas_wanted, Some(40_000_000));

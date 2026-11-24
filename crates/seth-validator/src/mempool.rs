@@ -2,9 +2,11 @@
 //! block is available, so what a member admits and in what order is its own
 //! policy; its blocks need only stay within the limits every member enforces.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::SystemTime;
 
+use alloy_primitives::U256;
 use seth_p2p::autobahn::{Payload, Timestamp};
 use seth_p2p::verify::{MAX_TXS, MAX_TXS_BYTES};
 
@@ -47,6 +49,9 @@ pub enum Refused {
     TooLarge,
     /// The sender's next transaction must take nonce `want`.
     Nonce { want: u64 },
+    /// The sender's balance must cover `want`: the cost of this transaction
+    /// and of its transactions not yet executed.
+    Funds { want: U256 },
     /// The executed state given is older than the one the pool last saw.
     Stale,
 }
@@ -58,6 +63,9 @@ struct Pending {
     next: u64,
     /// Tells this record apart from the sender's earlier ones.
     id: u64,
+    /// The cost of the transactions from `first`, and of those finalised
+    /// but not yet seen executed.
+    owed: U256,
 }
 
 /// A sender that starts again from its executed nonce, with the transactions
@@ -150,11 +158,24 @@ impl Mempool {
         }
     }
 
-    /// Queues `tx`, whose sender's executed state has nonce `executed`. A
-    /// sender's transactions are taken one nonce at a time, so a duplicate or
-    /// a nonce past a gap is refused.
-    pub fn insert(&mut self, tx: Tx, executed: u64) -> Result<(), Refused> {
-        let want = self.next_nonce(&tx.sender, executed);
+    /// Queues `tx`, whose sender's executed state has nonce `executed` and
+    /// `balance`. A sender's transactions are taken one nonce at a time, so a
+    /// duplicate or a nonce past a gap is refused, and only while the balance
+    /// covers them all. Until the pool sees a road execute, the balance pays
+    /// for that road's transactions twice.
+    pub fn insert(&mut self, tx: Tx, executed: u64, balance: U256) -> Result<(), Refused> {
+        // The sender is looked up once, with the rule of `next_nonce`.
+        let entry = match self.pending.entry(tx.sender) {
+            Entry::Occupied(p) if p.get().next <= executed => {
+                p.remove();
+                self.pending.entry(tx.sender)
+            }
+            entry => entry,
+        };
+        let (want, owed) = match &entry {
+            Entry::Occupied(p) => (p.get().next, p.get().owed),
+            Entry::Vacant(_) => (executed, U256::ZERO),
+        };
         if tx.nonce != want {
             return Err(Refused::Nonce { want });
         }
@@ -164,19 +185,30 @@ impl Mempool {
         {
             return Err(Refused::TooLarge);
         }
+        let want = owed.checked_add(U256::from_be_bytes(tx.cost));
+        let want = match want {
+            Some(want) if want <= balance => want,
+            want => {
+                return Err(Refused::Funds {
+                    want: want.unwrap_or(U256::MAX),
+                })
+            }
+        };
         if self.queue.len() >= self.capacity {
             return Err(Refused::Full);
         }
-        let p = self.pending.entry(tx.sender).or_insert_with(|| {
+        let p = entry.or_insert_with(|| {
             self.runs += 1;
             Pending {
                 first: tx.nonce,
                 next: tx.nonce,
                 id: self.runs,
+                owed: U256::ZERO,
             }
         });
         self.ids += 1;
         p.next += 1;
+        p.owed = want;
         self.queue.push_back(tx);
         Ok(())
     }
@@ -231,11 +263,10 @@ impl Mempool {
                 }
                 continue;
             }
-            let Some(p) = self.pending.get(&sender).filter(|p| p.id == id) else {
+            let Some(p) = self.pending.get_mut(&sender).filter(|p| p.id == id) else {
                 self.finalised.pop_front();
                 continue;
             };
-            let next = p.next;
             let executed = match nonce(&sender) {
                 Ok(executed) => executed,
                 Err(error) => {
@@ -248,8 +279,10 @@ impl Mempool {
                 let id = self.pending.remove(&sender).unwrap().id;
                 let txs = vec![f.tx];
                 restarted.insert(sender, Restart { id, executed, txs });
-            } else if executed >= next {
+            } else if executed >= p.next {
                 self.pending.remove(&sender);
+            } else {
+                p.owed = p.owed.saturating_sub(U256::from_be_bytes(f.tx.cost));
             }
         }
         if !restarted.is_empty() {
@@ -264,7 +297,7 @@ impl Mempool {
 
     /// Queues again, ahead of every other sender, each restarted sender's
     /// transactions that can still execute: the run of nonces from its
-    /// executed one that its balance pays for, one transaction at a time.
+    /// executed one that its balance pays for together.
     /// Copies left in lane blocks not yet executed can no longer execute, as
     /// each follows the transaction that did not. Once `pays` fails, the
     /// remaining runs are kept unchecked rather than lost, and execution
@@ -298,19 +331,22 @@ impl Mempool {
         for (sender, Restart { executed, txs, .. }) in restarted {
             let mut txs = txs;
             txs.sort_unstable_by_key(|tx| tx.nonce);
-            let mut next = executed;
+            let (mut next, mut owed) = (executed, U256::ZERO);
             for tx in txs.into_iter().skip_while(|tx| tx.nonce < executed) {
                 if tx.nonce != next {
                     break;
                 }
+                let Some(with) = owed.checked_add(U256::from_be_bytes(tx.cost)) else {
+                    break;
+                };
                 if result.is_ok() {
-                    match pays(&sender, &tx.cost) {
+                    match pays(&sender, &with.to_be_bytes()) {
                         Ok(true) => {}
                         Ok(false) => break,
                         Err(error) => result = Err(error),
                     }
                 }
-                next += 1;
+                (next, owed) = (next + 1, with);
                 front.push(tx);
             }
             if next > executed {
@@ -319,6 +355,7 @@ impl Mempool {
                     first: executed,
                     next,
                     id: self.runs,
+                    owed,
                 };
                 self.pending.insert(sender, p);
             }
@@ -415,12 +452,15 @@ mod tests {
         };
         let mut pool = Mempool::new(limits, 5);
         let too_large = Err(Refused::TooLarge);
-        assert_eq!(pool.insert(tx(MAX_TXS_BYTES + 1, 1), 0), too_large);
-        assert_eq!(pool.insert(tx(1, 100_001), 0), too_large);
+        assert_eq!(
+            pool.insert(tx(MAX_TXS_BYTES + 1, 1), 0, U256::ZERO),
+            too_large
+        );
+        assert_eq!(pool.insert(tx(1, 100_001), 0, U256::ZERO), too_large);
         for gas in [21_000, 21_000, 60_000, 21_000, 21_000] {
-            assert!(pool.insert(tx(1, gas), 0).is_ok());
+            assert!(pool.insert(tx(1, gas), 0, U256::ZERO).is_ok());
         }
-        assert_eq!(pool.insert(tx(1, 1), 0), Err(Refused::Full));
+        assert_eq!(pool.insert(tx(1, 1), 0, U256::ZERO), Err(Refused::Full));
         assert!(pool.is_full());
         assert_eq!(pool.admitted(), 5);
 
@@ -441,8 +481,8 @@ mod tests {
             gas_estimated: u64::MAX,
         };
         let mut pool = Mempool::new(limits, 5);
-        assert!(pool.insert(tx(1, u64::MAX), 0).is_ok());
-        assert!(pool.insert(tx(1, 1), 0).is_ok());
+        assert!(pool.insert(tx(1, u64::MAX), 0, U256::ZERO).is_ok());
+        assert!(pool.insert(tx(1, 1), 0, U256::ZERO).is_ok());
         assert!(pool.is_full());
         assert_eq!(
             pool.seal(SystemTime::UNIX_EPOCH).total_gas_wanted,
@@ -460,18 +500,18 @@ mod tests {
         };
         let mut pool = Mempool::new(limits, 10);
         let want = |want| Err(Refused::Nonce { want });
-        assert_eq!(pool.insert(from(1, 4), 5), want(5));
-        assert_eq!(pool.insert(from(1, 6), 5), want(5));
-        assert!(pool.insert(from(1, 5), 5).is_ok());
-        assert_eq!(pool.insert(from(1, 5), 5), want(6));
-        assert!(pool.insert(from(1, 6), 5).is_ok());
-        assert!(pool.insert(from(2, 0), 0).is_ok());
+        assert_eq!(pool.insert(from(1, 4), 5, U256::ZERO), want(5));
+        assert_eq!(pool.insert(from(1, 6), 5, U256::ZERO), want(5));
+        assert!(pool.insert(from(1, 5), 5, U256::ZERO).is_ok());
+        assert_eq!(pool.insert(from(1, 5), 5, U256::ZERO), want(6));
+        assert!(pool.insert(from(1, 6), 5, U256::ZERO).is_ok());
+        assert!(pool.insert(from(2, 0), 0, U256::ZERO).is_ok());
         assert_eq!(pool.next_nonce(&[1; 20], 5), 7);
         assert_eq!(pool.next_nonce(&[3; 20], 9), 9);
 
         // Executed state passing the pool's nonces makes them stale.
         assert_eq!(pool.next_nonce(&[2; 20], 1), 1);
-        assert!(pool.insert(from(2, 1), 1).is_ok());
+        assert!(pool.insert(from(2, 1), 1, U256::ZERO).is_ok());
 
         // Sender 1's transactions are finalised at road 8, but road 8 skips
         // nonce 6, so it is queued again once the road executes.
@@ -483,8 +523,58 @@ mod tests {
         pool.executed(8, executed);
         assert!(pool.stale(8) && !pool.stale(9));
         assert_eq!(pool.next_nonce(&[1; 20], 6), 7);
-        assert_eq!(pool.insert(from(1, 6), 6), want(7));
+        assert_eq!(pool.insert(from(1, 6), 6, U256::ZERO), want(7));
         assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn a_sender_pays_for_every_transaction_not_yet_executed() {
+        let limits = Limits {
+            txs: 10,
+            gas_wanted: u64::MAX,
+            gas_estimated: u64::MAX,
+        };
+        let mut pool = Mempool::new(limits, 10);
+        let costing = |nonce, cost: u64| Tx {
+            cost: U256::from(cost).to_be_bytes(),
+            ..from(1, nonce)
+        };
+        let funds = |want: u64| {
+            Err(Refused::Funds {
+                want: U256::from(want),
+            })
+        };
+        let balance = U256::from(100);
+        assert!(pool.insert(costing(0, 60), 0, balance).is_ok());
+        assert_eq!(pool.insert(costing(1, 60), 0, balance), funds(120));
+        assert!(pool.insert(costing(1, 40), 0, balance).is_ok());
+        pool.seal(SystemTime::UNIX_EPOCH);
+        assert_eq!(pool.insert(costing(2, 1), 0, balance), funds(101));
+
+        // Once the pool sees nonce 0 execute, its cost is in the balance.
+        pool.finalise(5);
+        pool.executed(5, |_| 1);
+        assert!(pool.insert(costing(2, 1), 1, U256::from(41)).is_ok());
+        assert_eq!(pool.insert(costing(3, 1), 1, U256::from(41)), funds(42));
+
+        // A sender queued again pays for its run together.
+        pool.seal(SystemTime::UNIX_EPOCH);
+        pool.finalise(6);
+        let pays = |_: &[u8; 20], owed: &[u8; 32]| {
+            Ok::<_, Infallible>(U256::from_be_bytes(*owed) <= U256::from(40))
+        };
+        pool.try_executed(6, |_| Ok(1), pays).unwrap();
+        assert_eq!(pool.next_nonce(&[1; 20], 1), 2);
+        assert_eq!(pool.insert(costing(2, 1), 1, U256::from(40)), funds(41));
+
+        // A total past U256::MAX is refused even at the largest balance.
+        let rich = |nonce, cost: U256| Tx {
+            cost: cost.to_be_bytes(),
+            ..from(2, nonce)
+        };
+        assert!(pool.insert(rich(0, U256::MAX), 0, U256::MAX).is_ok());
+        let over = Err(Refused::Funds { want: U256::MAX });
+        assert_eq!(pool.insert(rich(1, U256::from(1)), 0, U256::MAX), over);
     }
 
     #[test]
@@ -496,12 +586,12 @@ mod tests {
         };
         let mut pool = Mempool::new(limits, 10);
         for sender in [1, 2] {
-            pool.insert(from(sender, 0), 0).unwrap();
+            pool.insert(from(sender, 0), 0, U256::ZERO).unwrap();
         }
         pool.seal(SystemTime::UNIX_EPOCH);
         pool.finalise(8);
         for sender in [1, 2] {
-            pool.insert(from(sender, 1), 0).unwrap();
+            pool.insert(from(sender, 1), 0, U256::ZERO).unwrap();
         }
 
         let nonce = |sender: &[u8; 20]| match sender[0] {
@@ -538,12 +628,12 @@ mod tests {
             raw: vec![nonce as u8; 3],
             ..from(1, nonce)
         };
-        assert!(pool.insert(tx(0), 0).is_ok());
+        assert!(pool.insert(tx(0), 0, U256::ZERO).is_ok());
         pool.seal(SystemTime::UNIX_EPOCH);
-        assert!(pool.insert(tx(1), 0).is_ok());
+        assert!(pool.insert(tx(1), 0, U256::ZERO).is_ok());
         pool.seal(SystemTime::UNIX_EPOCH);
-        assert!(pool.insert(from(2, 0), 0).is_ok());
-        assert!(pool.insert(tx(2), 0).is_ok());
+        assert!(pool.insert(from(2, 0), 0, U256::ZERO).is_ok());
+        assert!(pool.insert(tx(2), 0, U256::ZERO).is_ok());
         pool.finalise(5);
         pool.finalise(6);
 
@@ -551,7 +641,10 @@ mod tests {
         // three are queued again, in nonce order and ahead of sender 2.
         pool.executed(5, |_| 0);
         assert_eq!(pool.next_nonce(&sender, 0), 3);
-        assert_eq!(pool.insert(tx(0), 0), Err(Refused::Nonce { want: 3 }));
+        assert_eq!(
+            pool.insert(tx(0), 0, U256::ZERO),
+            Err(Refused::Nonce { want: 3 })
+        );
         let queued: Vec<_> = pool.queue.iter().map(|t| (t.sender[0], t.nonce)).collect();
         assert_eq!(queued, [(1, 0), (1, 1), (1, 2), (2, 0)]);
 
@@ -574,16 +667,16 @@ mod tests {
         };
         let mut pool = Mempool::new(limits, 10);
         let sender = [1; 20];
-        assert!(pool.insert(from(1, 0), 0).is_ok());
+        assert!(pool.insert(from(1, 0), 0, U256::ZERO).is_ok());
         pool.seal(SystemTime::UNIX_EPOCH);
-        assert!(pool.insert(from(1, 1), 0).is_ok());
+        assert!(pool.insert(from(1, 1), 0, U256::ZERO).is_ok());
         pool.finalise(5);
 
         let nonce = |_: &[u8; 20]| Ok::<_, Infallible>(0);
         pool.try_executed(5, nonce, |_, _| Ok(false)).unwrap();
         assert_eq!(pool.next_nonce(&sender, 0), 0);
         assert!(pool.is_empty());
-        assert!(pool.insert(from(1, 0), 0).is_ok());
+        assert!(pool.insert(from(1, 0), 0, U256::ZERO).is_ok());
     }
 
     #[test]
@@ -595,11 +688,11 @@ mod tests {
         };
         let mut pool = Mempool::new(limits, 10);
         for sender in [1, 2] {
-            assert!(pool.insert(from(sender, 0), 0).is_ok());
+            assert!(pool.insert(from(sender, 0), 0, U256::ZERO).is_ok());
         }
         pool.seal(SystemTime::UNIX_EPOCH);
         for sender in [1, 2] {
-            assert!(pool.insert(from(sender, 1), 0).is_ok());
+            assert!(pool.insert(from(sender, 1), 0, U256::ZERO).is_ok());
         }
         pool.finalise(5);
 
@@ -620,9 +713,9 @@ mod tests {
         };
         let mut pool = Mempool::new(limits, 10);
         let sender = [1; 20];
-        assert!(pool.insert(from(1, 0), 0).is_ok());
+        assert!(pool.insert(from(1, 0), 0, U256::ZERO).is_ok());
         pool.seal(SystemTime::UNIX_EPOCH);
-        assert!(pool.insert(from(1, 1), 0).is_ok());
+        assert!(pool.insert(from(1, 1), 0, U256::ZERO).is_ok());
         pool.seal(SystemTime::UNIX_EPOCH);
         pool.finalise(5);
         // Nonce 0 does not execute, and the sender cannot pay for it again.
@@ -631,8 +724,8 @@ mod tests {
 
         // Another lane executed nonce 0, and the sender sends nonces 1 and 2
         // again here.
-        assert!(pool.insert(from(1, 1), 1).is_ok());
-        assert!(pool.insert(from(1, 2), 1).is_ok());
+        assert!(pool.insert(from(1, 1), 1, U256::ZERO).is_ok());
+        assert!(pool.insert(from(1, 2), 1, U256::ZERO).is_ok());
         // The earlier run's nonce 1 is finalised, and does not execute.
         pool.finalise(6);
         pool.executed(6, |_| 1);

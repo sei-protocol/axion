@@ -2948,9 +2948,17 @@ mod tests {
             key: key.to_vec(),
             value: Some(value.to_vec()),
         };
+        // `poor` pays for one transfer, not two.
+        let poor = k256::ecdsa::SigningKey::from_slice(&[8; 32]).unwrap();
+        let cost = U256::from(21_000 * seth_giga::block::MIN_GAS_PRICE);
+        let little = cost * U256::from(3) / U256::from(2);
+        let poor_sender = seth_executor::admit(&transfer(&poor, 0), &chain.network.evm, 0)
+            .unwrap()
+            .sender;
         let account = [
             write(&nonce_key(&sender), &3u64.to_be_bytes()),
             write(&balance_key(&sender), &[9; 32]),
+            write(&balance_key(&poor_sender), &little.to_be_bytes::<32>()),
         ];
         chain.state.apply(8, &account).unwrap();
         let dir = env::temp_dir().join(format!("seth-follow-admits-{}", std::process::id()));
@@ -3020,6 +3028,13 @@ mod tests {
         let again = call("eth_sendRawTransaction", rpc_params![raw(3)]).await;
         let again = again.unwrap_err().to_string();
         assert!(again.contains("bad nonce: got 3, want 4"), "{again}");
+        let poor = |nonce| alloy_primitives::hex::encode_prefixed(transfer(&poor, nonce));
+        let paid = call("eth_sendRawTransaction", rpc_params![poor(0)]).await;
+        assert!(paid.is_ok(), "{paid:?}");
+        let unpaid = call("eth_sendRawTransaction", rpc_params![poor(1)]).await;
+        let unpaid = unpaid.unwrap_err().to_string();
+        let want = format!("have {little} want {}", cost * U256::from(2));
+        assert!(unpaid.contains(&want), "{unpaid}");
         let bare = alloy_primitives::hex::encode_prefixed(unprotected_transfer(&key, 4));
         let bare = call("eth_sendRawTransaction", rpc_params![bare]).await;
         let bare = bare.unwrap_err().to_string();
@@ -3032,7 +3047,7 @@ mod tests {
             "{short}"
         );
         assert_eq!(count("pending").await.unwrap(), json!("0x4"));
-        assert!(METRICS.refused.load(Relaxed) >= refused + 3);
+        assert!(METRICS.refused.load(Relaxed) >= refused + 4);
         assert!(METRICS.refuse_nanos.load(Relaxed) > refuse_nanos);
         release.0.send(()).unwrap();
         holder.join().unwrap();
@@ -3054,10 +3069,10 @@ mod tests {
             gas_estimated: 21_000,
             cost: [0; 32],
         };
-        assert_eq!(node.submit(tx(0), 0, next), Err(Refused::Stale));
+        assert_eq!(node.submit(tx(0), 0, U256::ZERO, next), Err(Refused::Stale));
         assert_eq!(node.pending_nonce(&[2; 20], 0, next), None);
         let (waiting, admitted) = node.mempool_counts();
-        assert_eq!(node.submit(tx(0), 0, next + 1), Ok(()));
+        assert_eq!(node.submit(tx(0), 0, U256::ZERO, next + 1), Ok(()));
         assert_eq!(node.mempool_counts(), (waiting + 1, admitted + 1));
         let rows = metrics::validator_rows(&node);
         let row = format!("seth_validator_admitted_total {}\n", admitted + 1);

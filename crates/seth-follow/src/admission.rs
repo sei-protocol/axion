@@ -106,6 +106,11 @@ impl Senders {
         sender
     }
 
+    /// Whether a sender is kept for `hash`.
+    fn knows(&self, hash: &[u8; 32]) -> bool {
+        self.shard(hash).senders.contains_key(hash)
+    }
+
     fn shard(&self, hash: &[u8; 32]) -> std::sync::MutexGuard<'_, KeptSenders> {
         let shard = &self.shards[usize::from(hash[0]) % SENDER_SHARDS];
         shard.lock().unwrap_or_else(PoisonError::into_inner)
@@ -432,6 +437,13 @@ impl Gate {
                     return Ok(tx.hash);
                 }
                 Err(Refused::Stale) => {}
+                // A sender is kept until a road's decode takes it, which
+                // covers the pool and the lane blocks not yet executed.
+                Err(Refused::Nonce { want })
+                    if tx.nonce() < want && self.senders.knows(&tx.hash) =>
+                {
+                    return Err("already known".into());
+                }
                 Err(refused) => break (refused, balance),
             }
         };

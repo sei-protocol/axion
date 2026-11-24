@@ -3232,7 +3232,7 @@ mod tests {
         assert!(sent.is_ok(), "{sent:?}");
         let again = call("eth_sendRawTransaction", rpc_params![raw(3)]).await;
         let again = again.unwrap_err().to_string();
-        assert!(again.contains("bad nonce: got 3, want 4"), "{again}");
+        assert!(again.contains("already known"), "{again}");
         let poor = |nonce| alloy_primitives::hex::encode_prefixed(transfer(&poor, nonce));
         let paid = call("eth_sendRawTransaction", rpc_params![poor(0)]).await;
         assert!(paid.is_ok(), "{paid:?}");

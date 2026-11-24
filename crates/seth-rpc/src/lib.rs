@@ -887,32 +887,46 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
                 }
                 // A transaction without a sender is the chain's to refuse.
                 let started = Instant::now();
-                let raw = match Signed::decode(raw) {
+                let (raw, hash) = match Signed::decode(raw) {
                     Ok(tx) => {
                         let args = vec![data(tx.raw())];
                         let asked = rpc.ask_owner(&tx.tx().sender, "eth_sendRawTransaction", args);
                         if let Some(answer) = asked.await {
                             return answer;
                         }
+                        let (hash, sender, nonce) = (tx.tx().hash, tx.tx().sender, tx.tx().nonce());
                         if let Some(admission) = &rpc.admission {
-                            let submitted = admission.submit_signed(tx, started);
-                            return submitted.map(|hash| data(&hash)).map_err(failed);
+                            return match admission.submit_signed(tx, started) {
+                                Ok(hash) => Ok(data(&hash)),
+                                // Only a nonce the sender has used can be in a block.
+                                Err(refusal)
+                                    if admission.nonce(&sender).is_ok_and(|n| nonce < n) =>
+                                {
+                                    refused(rpc, hash, refusal).await
+                                }
+                                Err(refusal) => Err(failed(refusal)),
+                            };
                         }
-                        tx.into_parts().0
+                        (tx.into_parts().0, Some(hash))
                     }
                     Err((raw, _)) => {
                         if let Some(admission) = &rpc.admission {
                             let submitted = admission.submit(raw, started);
                             return submitted.map(|hash| data(&hash)).map_err(failed);
                         }
-                        raw
+                        (raw, None)
                     }
                 };
-                read(rpc, move |chain| match chain.refusal() {
+                let submitted = read(rpc.clone(), move |chain| match chain.refusal() {
                     Some(refusal) => Err(failed(refusal)),
-                    None => chain.submit(raw).map(|hash| data(&hash)).map_err(failed),
+                    None => Ok(chain.submit(raw)),
                 })
-                .await
+                .await?;
+                match (submitted, hash) {
+                    (Ok(hash), _) => Ok(data(&hash)),
+                    (Err(refusal), Some(hash)) => refused(rpc, hash, refusal).await,
+                    (Err(refusal), None) => Err(failed(refusal)),
+                }
             }
         }
     })?;
@@ -941,6 +955,17 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         },
     )?;
     Ok(module)
+}
+
+/// Refuses transaction `hash` with `refusal`, or as already known if a
+/// block holds it.
+async fn refused<C: Chain>(rpc: Arc<Rpc<C>>, hash: [u8; 32], refusal: String) -> RpcResult {
+    let included = read(rpc, move |chain| Ok(chain.transaction(&hash).is_some())).await?;
+    Err(failed(if included {
+        "already known".into()
+    } else {
+        refusal
+    }))
 }
 
 /// Runs `method` on the chain, on a blocking thread if the chain is being

@@ -401,11 +401,12 @@ impl Chain {
         let (rows, deleted) = self.state.held();
         METRICS.held_rows.store(rows as u64, Relaxed);
         METRICS.held_deleted.store(deleted as u64, Relaxed);
-        // A rejected transaction used no gas; it is not in the block.
-        let receipts = executed.output.receipts.iter().filter(|r| r.gas_used != 0);
-        METRICS
-            .txs
-            .fetch_add(receipts.clone().count() as u64, Relaxed);
+        let mut output = executed.output;
+        output.drop_receipted(|hash| seth_rpc::Chain::transaction(self, hash).is_some());
+        // Only the executed and stale transactions are in the block.
+        let receipts = output.receipts.iter();
+        let executed_txs = receipts.clone().filter(|r| r.gas_used != 0).count();
+        METRICS.txs.fetch_add(executed_txs as u64, Relaxed);
         let (txs, receipts) = receipts
             .enumerate()
             .map(|(i, r)| {
@@ -425,7 +426,7 @@ impl Chain {
             parent_hash,
             timestamp,
             gas_limit: self.network.gas_limit,
-            gas_used: executed.output.gas_used,
+            gas_used: output.gas_used,
             state_root: executed.state_hash,
             txs,
             receipts,

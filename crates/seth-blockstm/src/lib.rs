@@ -33,8 +33,8 @@ use revm::{
     Database, ExecuteEvm,
 };
 use seth_engine::{
-    tx_env, Engine, EngineError, EngineOutput, Env, Natives, Outcome, PreState, Sequential,
-    StateReadError,
+    rejection, tx_env, Engine, EngineError, EngineOutput, Env, Natives, Outcome, PreState,
+    Sequential, StateReadError,
 };
 use seth_evm_tx::DecodedTx;
 
@@ -258,11 +258,7 @@ impl Block<'_> {
     ) -> Result<(Run, Vec<(Location, Entry)>), Stop> {
         let decoded = &self.txs[tx];
         if decoded.gas_limit() > self.env.gas_limit {
-            let run = Run {
-                outcome: Outcome::Rejected,
-                reads: Vec::new(),
-            };
-            return Ok((run, Vec::new()));
+            return Ok((self.reject(evm, tx)?, Vec::new()));
         }
         let db = evm.ctx.journaled_state.db_mut();
         db.tx = tx;
@@ -287,10 +283,8 @@ impl Block<'_> {
                 Err(Stop::Fatal(EngineError::State(error)))
             }
             Err(EVMError::Transaction(_)) => {
-                let run = Run {
-                    outcome: Outcome::Rejected,
-                    reads,
-                };
+                let mut run = self.reject(evm, tx)?;
+                run.reads.extend(reads);
                 Ok((run, Vec::new()))
             }
             Err(EVMError::Header(error)) => Err(Stop::Fatal(EVMError::Header(error).into())),
@@ -351,6 +345,19 @@ impl Block<'_> {
         Ok(writes)
     }
 
+    /// Runs `tx` as rejected, reading its sender's nonce to tell whether it is stale.
+    fn reject(&self, evm: &mut WorkerEvm<'_>, tx: usize) -> Result<Run, Stop> {
+        let db = evm.ctx.journaled_state.db_mut();
+        db.tx = tx;
+        db.reads.clear();
+        let outcome = rejection(db, &self.txs[tx]).map_err(|error| match error {
+            MemoryError::Blocked(blocking) => Stop::Blocked(blocking),
+            MemoryError::State(error) => Stop::Fatal(EngineError::State(error)),
+        })?;
+        let reads = std::mem::take(&mut db.reads);
+        Ok(Run { outcome, reads })
+    }
+
     /// Applies the block gas pool in order. Transactions from the first one
     /// that no longer fits are re-run in order on the final prefix.
     fn finish(mut self) -> Result<EngineOutput, EngineError> {
@@ -379,10 +386,13 @@ impl Block<'_> {
                 self.memory.record(tx, Vec::new());
             }
             for (tx, outcome) in runs.iter_mut().enumerate().skip(cut) {
-                *outcome = if self.txs[tx].gas_limit() > remaining {
-                    Outcome::Rejected
-                } else {
-                    let (run, writes) = match self.execute(&mut evm, tx) {
+                *outcome = {
+                    let run = if self.txs[tx].gas_limit() > remaining {
+                        self.reject(&mut evm, tx).map(|run| (run, Vec::new()))
+                    } else {
+                        self.execute(&mut evm, tx)
+                    };
+                    let (run, writes) = match run {
                         Ok(executed) => executed,
                         Err(Stop::Sequential) => {
                             return Sequential.execute(self.env, self.txs, self.state, self.natives)

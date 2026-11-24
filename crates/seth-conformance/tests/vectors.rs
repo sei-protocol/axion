@@ -1,7 +1,7 @@
 use alloy_primitives::U256;
 use prost::Message;
 use serde_json::Value;
-use seth_conformance::{evm_only_input, fixed_hex, hex_value};
+use seth_conformance::{evm_only_input, fixed_hex, hex_value, receipted_tx_hashes};
 use seth_crypto::{evm_address, public_keys};
 use seth_executor::{execute_block, FlatState};
 use seth_giga::epochs::{EpochParams, Registry};
@@ -28,7 +28,9 @@ fn check_evm_only(case: &Value) -> Result<(), String> {
     if !valid {
         return Ok(());
     }
-    let result = result.map_err(|e| format!("execution failed: {e:?}"))?;
+    let mut result = result.map_err(|e| format!("execution failed: {e:?}"))?;
+    let receipted = receipted_tx_hashes(&case["input"])?;
+    result.drop_receipted(|hash| receipted.contains(hash));
     let expected_gas = output["gas_used"].as_u64().ok_or("gas_used missing")?;
     if result.gas_used != expected_gas {
         return Err(format!(
@@ -37,10 +39,16 @@ fn check_evm_only(case: &Value) -> Result<(), String> {
         ));
     }
     let receipts = output["receipts"].as_array().ok_or("receipts missing")?;
-    if receipts.len() != result.receipts.len() {
-        return Err("receipt length mismatch".to_owned());
+    if receipts.iter().filter(|r| !r.is_null()).count() != result.receipts.len() {
+        return Err("receipt count mismatch".to_owned());
     }
-    for (actual, expected) in result.receipts.iter().zip(receipts) {
+    let expected_receipts = receipts.iter().enumerate().filter(|(_, r)| !r.is_null());
+    for (actual, (index, expected)) in result.receipts.iter().zip(expected_receipts) {
+        if actual.tx_index != index as u64
+            || expected["transaction_index"].as_u64() != Some(actual.tx_index)
+        {
+            return Err(format!("receipt index mismatch at {index}"));
+        }
         let expected_type = expected["type"].as_u64().ok_or("receipt type missing")?;
         if actual.tx_type as u64 != expected_type
             || actual.status != (expected["status"].as_u64().ok_or("status missing")? == 1)

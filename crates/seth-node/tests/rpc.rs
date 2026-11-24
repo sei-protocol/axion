@@ -64,7 +64,7 @@ fn hex20(address: [u8; 20]) -> String {
 }
 
 #[tokio::test]
-async fn explicitly_unsupported_info_methods_match_seid() {
+async fn info_methods_answer_as_geth_or_seid() {
     let genesis = json!({"chain_id": CHAIN_ID, "gas_limit": 30_000_000, "alloc": []});
     let data = std::env::temp_dir().join(format!("seth-node-rpc-info-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
@@ -74,27 +74,33 @@ async fn explicitly_unsupported_info_methods_match_seid() {
         .build(format!("http://{addr}"))
         .unwrap();
 
-    for (method, message) in [
-        ("eth_syncing", "eth_syncing is not supported on Sei EVM RPC"),
-        ("eth_blobBaseFee", "blobs not supported on this chain"),
+    let method = "eth_blobBaseFee";
+    for (params, code, message) in [
+        (rpc_params![], -32000, "blobs not supported on this chain"),
+        (
+            rpc_params![true],
+            -32602,
+            "too many arguments, want at most 0",
+        ),
     ] {
-        for (params, code, message) in [
-            (rpc_params![], -32000, message),
-            (
-                rpc_params![true],
-                -32602,
-                "too many arguments, want at most 0",
-            ),
-        ] {
-            let Err(ClientError::Call(error)) = client.request::<Value, _>(method, params).await
-            else {
-                panic!("{method} should return a JSON-RPC error");
-            };
-            assert_eq!(error.code(), code, "{method}");
-            assert_eq!(error.message(), message, "{method}");
-            assert!(error.data().is_none(), "{method}");
-        }
+        let Err(ClientError::Call(error)) = client.request::<Value, _>(method, params).await else {
+            panic!("{method} should return a JSON-RPC error");
+        };
+        assert_eq!(error.code(), code, "{method}");
+        assert_eq!(error.message(), message, "{method}");
+        assert!(error.data().is_none(), "{method}");
     }
+    // A node that executes its own blocks is never behind, as in geth.
+    let syncing: Value = client.request("eth_syncing", rpc_params![]).await.unwrap();
+    assert_eq!(syncing, json!(false));
+    let Err(ClientError::Call(error)) = client
+        .request::<Value, _>("eth_syncing", rpc_params![true])
+        .await
+    else {
+        panic!("eth_syncing should refuse arguments");
+    };
+    assert_eq!(error.code(), -32602);
+    assert_eq!(error.message(), "too many arguments, want at most 0");
     server.stop().unwrap();
     server.stopped().await;
     std::fs::remove_dir_all(data).unwrap();
@@ -1056,7 +1062,7 @@ async fn counts_calls_by_method() {
         counts("other"),
     ];
     // Other tests serve too, so each count only grows by at least this.
-    for ((before, after), (calls, errors)) in before.iter().zip(after).zip([(2, 0), (1, 1), (2, 2)])
+    for ((before, after), (calls, errors)) in before.iter().zip(after).zip([(2, 0), (1, 0), (2, 2)])
     {
         assert!(after.0 >= before.0 + calls, "{before:?} {after:?}");
         assert!(after.1 >= before.1 + errors, "{before:?} {after:?}");

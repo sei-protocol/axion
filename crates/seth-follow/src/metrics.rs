@@ -184,7 +184,7 @@ impl Metrics {
     /// executed a road within [`READY_LAG`], or has waited [`IDLE_AT_TIP`]
     /// for one its peer has not sent, some validator still serves its next
     /// road, and AppQCs check its roads within `keep` of the next one.
-    fn ready(&self, now: u64, keep: u64) -> bool {
+    pub fn ready(&self, now: u64, keep: u64) -> bool {
         let (head, idle) = (self.head_time.load(Relaxed), self.idle_since.load(Relaxed));
         let (next, checked) = (
             self.next_road.load(Relaxed),

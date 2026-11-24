@@ -100,6 +100,14 @@ pub struct Head {
     pub timestamp: u64,
 }
 
+/// How far a chain that is catching up has come, as `eth_syncing` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Syncing {
+    pub starting: u64,
+    pub current: u64,
+    pub highest: u64,
+}
+
 /// A block as the RPC serves it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
@@ -192,6 +200,12 @@ pub trait Chain: Send + Sync + 'static {
 
     /// Why the chain refuses every transaction, if it does.
     fn refusal(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// How far the chain has caught up, while it is behind the chain it
+    /// follows.
+    fn syncing(&self) -> Option<Syncing> {
         None
     }
 
@@ -621,7 +635,7 @@ fn balance(chain: &dyn Chain, address: Address) -> Result<U256, StateReadError> 
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMethodError> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 17] = [
+    let methods: [(&'static str, Method); 18] = [
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
@@ -697,16 +711,23 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
                 .map_or(Value::Null, |(block, index)| receipt_json(&block, index)))
         }),
         ("eth_accounts", |_, _| Ok(json!([]))),
+        ("eth_syncing", |node, args| {
+            if !args.is_empty() {
+                return Err(invalid("too many arguments, want at most 0"));
+            }
+            Ok(node.syncing().map_or(json!(false), |syncing| {
+                json!({
+                    "startingBlock": quantity(syncing.starting),
+                    "currentBlock": quantity(syncing.current),
+                    "highestBlock": quantity(syncing.highest),
+                })
+            }))
+        }),
         ("net_peerCount", |node, _| Ok(quantity(node.peer_count()))),
     ];
-    for (method, message) in [
-        ("eth_syncing", "eth_syncing is not supported on Sei EVM RPC"),
-        ("eth_blobBaseFee", "blobs not supported on this chain"),
-    ] {
-        module.register_method(method, move |params, _, _| {
-            unsupported_without_args(&params, message)
-        })?;
-    }
+    module.register_method("eth_blobBaseFee", |params, _, _| {
+        unsupported_without_args(&params, "blobs not supported on this chain")
+    })?;
     module.register_method("debug_getRawTransaction", |params, _, _| {
         unsupported_raw_transaction(&params)
     })?;

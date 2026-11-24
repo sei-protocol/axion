@@ -211,6 +211,8 @@ impl From<Error> for Halt {
 struct Chain {
     engine: Box<dyn Engine + Send>,
     network: Network,
+    /// The most gas a lane block's transactions may want in total.
+    max_gas_wanted: u64,
     epochs: Registry,
     state: FlatState,
     tip: Tip,
@@ -232,6 +234,9 @@ struct Chain {
     /// The checked road of the last finished save.
     saved_checked: u64,
     saving: Option<Saving>,
+    /// Set from when road `next` does not execute until the follow loop has
+    /// saved the chain before it halts.
+    save_before_halt: bool,
     /// Roads of history the store keeps for the RPC, `u64::MAX` for `all` and 0
     /// for `none`.
     history: u64,
@@ -373,7 +378,7 @@ impl Chain {
             Err(ExecuteError::Invalid(e)) => {
                 // A halt such as an upgrade's is resumed by a restart from
                 // here, on a binary that has its handler.
-                self.save()?;
+                self.save_before_halt = true;
                 if let BlockError::Engine(EngineError::Hook(error)) = &e {
                     if let Some(upgrade::Halt::Needed { plan, block }) = error.downcast_ref() {
                         return Err(Halt::Upgrade {
@@ -677,6 +682,7 @@ impl Chain {
     }
 
     /// Saves the state and waits for the save.
+    #[cfg(test)]
     fn save(&mut self) -> std::result::Result<(), Halt> {
         self.finish_save(true)?;
         self.start_save();
@@ -934,6 +940,15 @@ impl seth_rpc::Chain for Chain {
         self.network.gas_limit
     }
 
+    fn max_tx_gas(&self) -> u64 {
+        // A lane block that may want no gas takes no transactions, but calls
+        // still run.
+        match self.max_gas_wanted {
+            0 => self.network.gas_limit,
+            wanted => self.network.gas_limit.min(wanted),
+        }
+    }
+
     fn head(&self) -> Head {
         Head {
             number: self.next - 1,
@@ -1012,6 +1027,16 @@ impl seth_rpc::Chain for Chain {
 
     fn owner(&self, sender: &[u8; 20]) -> Option<String> {
         self.gate().owner(sender)
+    }
+
+    /// The committee members a member is connected with, or the validators a
+    /// follower connected with to read roads.
+    fn peer_count(&self) -> u64 {
+        let follower = || METRICS.peers.load(Relaxed);
+        self.validator.as_ref().map_or_else(follower, |node| {
+            let heard = node.heard().into_iter();
+            heard.filter(|(_, heard)| heard.connections > 0).count() as u64
+        })
     }
 
     fn admission(&self) -> Option<Arc<dyn seth_rpc::Admission>> {
@@ -1600,6 +1625,7 @@ async fn run() -> std::result::Result<(), String> {
             Box::new(BlockStm::default())
         },
         network,
+        max_gas_wanted: gas.max_gas_wanted,
         epochs: Registry::open(genesis.clone(), None).map_err(|e| e.to_string())?,
         state: FlatState::new(),
         tip: Tip::default(),
@@ -1614,6 +1640,7 @@ async fn run() -> std::result::Result<(), String> {
         saved: first_road - 1,
         saved_checked: first_road - 1,
         saving: None,
+        save_before_halt: false,
         history: retention.roads,
         validator: None,
         routes: Arc::new(routes),
@@ -1734,6 +1761,7 @@ async fn run() -> std::result::Result<(), String> {
         let mut skips = Skips::new(peers.len());
         for (i, peer) in peers.iter().enumerate().cycle() {
             let halt = follow(&rpc, peer, &peers, &seed).await;
+            METRICS.peers.store(0, Relaxed);
             if let Some(road) = skips.note(i, &halt) {
                 if METRICS.unserved_road.swap(road, Relaxed) != road {
                     error!(road, "no validator serves the next road any more");
@@ -1753,6 +1781,7 @@ async fn run() -> std::result::Result<(), String> {
         }
         unreachable!("peers is not empty")
     };
+    tokio::pin!(following);
     // Stopping between roads, once a running save is done, closes the
     // databases cleanly, so the next start need not check them.
     let member_stopped = async {
@@ -1762,21 +1791,22 @@ async fn run() -> std::result::Result<(), String> {
         }
     };
     let stopped = tokio::select! {
-        halted = following => {
-            if let Err(saving) = finish_saving(&rpc).await {
-                error!(error = ?saving, "saving");
-            }
-            return halted;
-        }
+        halted = &mut following => return after_saving(&rpc, halted).await,
         why = member_stopped => Err(why),
         Some(why) = actors.join_next() => Err(why.unwrap_or_else(|e| e.to_string())),
         _ = terminate.recv() => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
     };
+    // A stop during the save before a halt lets the halt end the run, so
+    // that it is still reported.
+    if rpc.chain().save_before_halt {
+        info!("stopping once the save before the halt is done");
+        return after_saving(&rpc, following.await).await;
+    }
     info!(road = rpc.chain().next, "stopping");
     let deadline = Instant::now() + STOP_SAVE_WITHIN;
     let saved = match stopped {
-        Ok(()) => save_head(&rpc, deadline).await,
+        Ok(()) => save_head(&rpc, Some(deadline)).await,
         Err(_) => finish_saving(&rpc).await,
     };
     let recorder = rpc.chain().recorder.clone();
@@ -1792,11 +1822,11 @@ async fn run() -> std::result::Result<(), String> {
 }
 
 /// Saves the head once a running save is done, so a restart resumes from
-/// it. A save still running at `deadline` is left for the exit to cut
-/// short, as a kill would, and none starts past `deadline`; the restart
-/// then resumes from the last save that finished.
-async fn save_head(rpc: &Rpc<Chain>, deadline: Instant) -> std::result::Result<(), Halt> {
-    if !save_done(rpc, Some(deadline)).await {
+/// it. A save still running at `deadline`, if any, is left for the exit to
+/// cut short, as a kill would, and none starts past it; the restart then
+/// resumes from the last save that finished.
+async fn save_head(rpc: &Rpc<Chain>, deadline: Option<Instant>) -> std::result::Result<(), Halt> {
+    if !save_done(rpc, deadline).await {
         let road = rpc.chain().next - 1;
         warn!(road, "stopping before the running save finished");
         return Ok(());
@@ -1807,19 +1837,39 @@ async fn save_head(rpc: &Rpc<Chain>, deadline: Instant) -> std::result::Result<(
         if chain.store.is_none() || chain.next <= chain.saved + 1 {
             return Ok(());
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             let road = chain.next - 1;
             warn!(road, "stopping without saving the head, out of time");
             return Ok(());
         }
         chain.start_save();
     }
-    if !save_done(rpc, Some(deadline)).await {
+    if !save_done(rpc, deadline).await {
         let road = rpc.chain().next - 1;
         warn!(road, "stopping before the save of the head finished");
         return Ok(());
     }
     rpc.chain_mut().finish_save(true)
+}
+
+/// Saves the chain before a halt at a road that does not execute, so a
+/// restart resumes from that road, without holding the chain from RPC
+/// readers while the save runs.
+async fn save_and_halt(rpc: &Rpc<Chain>, halt: Halt) -> Halt {
+    if !rpc.chain().save_before_halt {
+        return halt;
+    }
+    let saved = save_head(rpc, None).await;
+    rpc.chain_mut().save_before_halt = false;
+    saved.err().unwrap_or(halt)
+}
+
+/// Returns `halted` once a running save is done.
+async fn after_saving<T>(rpc: &Rpc<Chain>, halted: T) -> T {
+    if let Err(saving) = finish_saving(rpc).await {
+        error!(error = ?saving, "saving");
+    }
+    halted
 }
 
 /// Waits for a running save, then moves the state onto the rows it wrote.
@@ -2043,6 +2093,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
     }
     let (others, other_runs): (Vec<_>, Vec<_>) =
         dials.join_all().await.into_iter().flatten().unzip();
+    METRICS.peers.store(1 + others.len() as u64, Relaxed);
     let (tx, mut rx) = mpsc::channel::<Result<(u64, Hash, AppQc)>>(QUEUED_APP_QCS);
     let (epochs, from, next) = {
         let chain = rpc.chain();
@@ -2147,9 +2198,11 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             };
             let (sealed, next) = rpc.chain().seal(planned, next);
             ahead = next;
-            {
+            let halted = 'extend: {
                 let mut chain = rpc.chain_mut();
-                chain.extend(sealed)?;
+                if let Err(halt) = chain.extend(sealed) {
+                    break 'extend Some(halt);
+                }
                 chain.settle()?;
                 while chain.signed.len() < QUEUED_APP_QCS {
                     match rx.try_recv() {
@@ -2174,6 +2227,10 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                     (logged, logged_road) = (Instant::now(), chain.next);
                 }
                 chain.finish_save(false)?;
+                None
+            };
+            if let Some(halt) = halted {
+                return Err(save_and_halt(rpc, halt).await);
             }
             let record = {
                 let chain = rpc.chain();
@@ -2599,11 +2656,23 @@ mod tests {
         assert_eq!(pipelined.computed, sequential.computed);
     }
 
+    #[test]
+    fn simulates_with_the_most_gas_a_lane_block_takes() {
+        let mut chain = chain();
+        (chain.network.gas_limit, chain.max_gas_wanted) = (100_000_000, 50_000_000);
+        assert_eq!(seth_rpc::Chain::max_tx_gas(&chain), 50_000_000);
+        for wanted in [0, u64::MAX] {
+            chain.max_gas_wanted = wanted;
+            assert_eq!(seth_rpc::Chain::max_tx_gas(&chain), 100_000_000);
+        }
+    }
+
     /// A chain at road 9 that executed roads 6 to 8 and checked up to road 6.
     fn chain() -> Chain {
         Chain {
             engine: Box::new(Sequential),
             network: Network::giga_testnet_0(1),
+            max_gas_wanted: u64::MAX,
             epochs: Registry::open(
                 Genesis {
                     committee: Committee::new(vec![Member {
@@ -2642,6 +2711,7 @@ mod tests {
             saved: 0,
             saved_checked: 0,
             saving: None,
+            save_before_halt: false,
             history: HISTORY,
         }
     }
@@ -2847,6 +2917,16 @@ mod tests {
         assert!(!chain.pays(&[7; 20], &cost).unwrap());
     }
 
+    #[test]
+    fn a_follower_counts_the_validators_it_is_connected_with() {
+        use seth_rpc::Chain as _;
+        let chain = chain();
+        assert_eq!(chain.peer_count(), 0);
+        METRICS.peers.store(3, Relaxed);
+        assert_eq!(chain.peer_count(), 3);
+        METRICS.peers.store(0, Relaxed);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn admits_transactions_while_a_road_holds_the_chain() {
         use alloy_primitives::U256;
@@ -2868,9 +2948,17 @@ mod tests {
             key: key.to_vec(),
             value: Some(value.to_vec()),
         };
+        // `poor` pays for one transfer, not two.
+        let poor = k256::ecdsa::SigningKey::from_slice(&[8; 32]).unwrap();
+        let cost = U256::from(21_000 * seth_giga::block::MIN_GAS_PRICE);
+        let little = cost * U256::from(3) / U256::from(2);
+        let poor_sender = seth_executor::admit(&transfer(&poor, 0), &chain.network.evm, 0)
+            .unwrap()
+            .sender;
         let account = [
             write(&nonce_key(&sender), &3u64.to_be_bytes()),
             write(&balance_key(&sender), &[9; 32]),
+            write(&balance_key(&poor_sender), &little.to_be_bytes::<32>()),
         ];
         chain.state.apply(8, &account).unwrap();
         let dir = env::temp_dir().join(format!("seth-follow-admits-{}", std::process::id()));
@@ -2940,6 +3028,13 @@ mod tests {
         let again = call("eth_sendRawTransaction", rpc_params![raw(3)]).await;
         let again = again.unwrap_err().to_string();
         assert!(again.contains("already known"), "{again}");
+        let poor = |nonce| alloy_primitives::hex::encode_prefixed(transfer(&poor, nonce));
+        let paid = call("eth_sendRawTransaction", rpc_params![poor(0)]).await;
+        assert!(paid.is_ok(), "{paid:?}");
+        let unpaid = call("eth_sendRawTransaction", rpc_params![poor(1)]).await;
+        let unpaid = unpaid.unwrap_err().to_string();
+        let want = format!("have {little} want {}", cost * U256::from(2));
+        assert!(unpaid.contains(&want), "{unpaid}");
         let bare = alloy_primitives::hex::encode_prefixed(unprotected_transfer(&key, 4));
         let bare = call("eth_sendRawTransaction", rpc_params![bare]).await;
         let bare = bare.unwrap_err().to_string();
@@ -2952,7 +3047,7 @@ mod tests {
             "{short}"
         );
         assert_eq!(count("pending").await.unwrap(), json!("0x4"));
-        assert!(METRICS.refused.load(Relaxed) >= refused + 3);
+        assert!(METRICS.refused.load(Relaxed) >= refused + 4);
         assert!(METRICS.refuse_nanos.load(Relaxed) > refuse_nanos);
         release.0.send(()).unwrap();
         holder.join().unwrap();
@@ -2974,10 +3069,10 @@ mod tests {
             gas_estimated: 21_000,
             cost: [0; 32],
         };
-        assert_eq!(node.submit(tx(0), 0, next), Err(Refused::Stale));
+        assert_eq!(node.submit(tx(0), 0, U256::ZERO, next), Err(Refused::Stale));
         assert_eq!(node.pending_nonce(&[2; 20], 0, next), None);
         let (waiting, admitted) = node.mempool_counts();
-        assert_eq!(node.submit(tx(0), 0, next + 1), Ok(()));
+        assert_eq!(node.submit(tx(0), 0, U256::ZERO, next + 1), Ok(()));
         assert_eq!(node.mempool_counts(), (waiting + 1, admitted + 1));
         let rows = metrics::validator_rows(&node);
         let row = format!("seth_validator_admitted_total {}\n", admitted + 1);
@@ -3195,8 +3290,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_due_upgrade_halts_before_extending_the_chain() {
+    /// Schedules an upgrade at road `chain.next` and seals that road.
+    fn upgrade_due(chain: &mut Chain) -> (upgrade::Plan, Sealed) {
         use seth_engine::{Env, HookError, NativeCall, NativeOutcome, NativeState};
         use seth_gov::{gov::Electorate, Governance};
 
@@ -3222,7 +3317,6 @@ mod tests {
             }
         }
 
-        let mut chain = chain();
         let due = upgrade::Plan {
             name: "v9.9".into(),
             height: chain.next,
@@ -3255,7 +3349,6 @@ mod tests {
             Default::default(),
         )));
 
-        let before = (chain.tip, chain.state.checksum());
         let decoded = decode(
             &chain.network,
             Block {
@@ -3266,6 +3359,14 @@ mod tests {
             },
         );
         let (sealed, _) = chain.seal(chain.plan(decoded), None);
+        (due, sealed)
+    }
+
+    #[test]
+    fn a_due_upgrade_halts_before_extending_the_chain() {
+        let mut chain = chain();
+        let (due, sealed) = upgrade_due(&mut chain);
+        let before = (chain.tip, chain.state.checksum());
         assert!(matches!(
             chain.extend(sealed),
             Err(Halt::Upgrade { plan, block }) if plan == due && block == due.height
@@ -3459,7 +3560,7 @@ mod tests {
         }
         let (tip, checksum) = (chain.tip, chain.state.checksum());
         let rpc = Rpc::new(chain);
-        save_head(&rpc, Instant::now() + STOP_SAVE_WITHIN)
+        save_head(&rpc, Some(Instant::now() + STOP_SAVE_WITHIN))
             .await
             .unwrap();
         drop(rpc);
@@ -3513,17 +3614,17 @@ mod tests {
         let saved = chain.saved;
         recorder.push(road(chain.next - 1), 0).unwrap();
         let rpc = Rpc::new(chain);
-        save_head(&rpc, Instant::now()).await.unwrap();
+        save_head(&rpc, Some(Instant::now())).await.unwrap();
         assert!(
             rpc.chain().saving.is_none(),
             "a save started past the deadline"
         );
-        save_head(&rpc, Instant::now() + Duration::from_secs(1))
+        save_head(&rpc, Some(Instant::now() + Duration::from_secs(1)))
             .await
             .unwrap();
         let late = tokio::spawn({
             let rpc = rpc.clone();
-            async move { save_head(&rpc, Instant::now() + Duration::from_millis(50)).await }
+            async move { save_head(&rpc, Some(Instant::now() + Duration::from_millis(50))).await }
         });
         let late = tokio::time::timeout(Duration::from_secs(5), late).await;
         late.expect("waited past the deadline for the running save")
@@ -3560,7 +3661,7 @@ mod tests {
         let rpc = Rpc::new(chain);
         let stop = tokio::spawn({
             let rpc = rpc.clone();
-            async move { save_head(&rpc, Instant::now() + STOP_SAVE_WITHIN).await }
+            async move { save_head(&rpc, Some(Instant::now() + STOP_SAVE_WITHIN)).await }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         let read = tokio::task::spawn_blocking({
@@ -3572,6 +3673,54 @@ mod tests {
         assert_eq!(read.expect("a reader waited for the save").unwrap(), head);
         stop.await.unwrap().unwrap();
         assert_eq!(store.load().unwrap().unwrap().0, head);
+        drop(rpc);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn serves_readers_while_a_halt_saves_the_chain() {
+        let dir = env::temp_dir().join(format!("seth-follow-halt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir, Retention::ALL).unwrap());
+        let (release, held) = std::sync::mpsc::channel();
+        let recorder = Arc::new(Recorder::spawn(Arc::new(Held(Mutex::new(held))), true));
+        let mut chain = chain();
+        let (due, sealed) = upgrade_due(&mut chain);
+        chain.store = Some(store.clone());
+        chain.recorder = Some(recorder.clone());
+        recorder.push(road(chain.next - 1), 0).unwrap();
+        let (head, tip) = (chain.next, chain.tip);
+        let rpc = Rpc::new(chain);
+        let halted = tokio::spawn({
+            let rpc = rpc.clone();
+            async move {
+                let halt = rpc.chain_mut().extend(sealed).unwrap_err();
+                save_and_halt(&rpc, halt).await
+            }
+        });
+        let read = tokio::task::spawn_blocking({
+            let rpc = rpc.clone();
+            move || {
+                let until = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let chain = rpc.chain();
+                    if chain.saving.is_some() || Instant::now() >= until {
+                        return chain.saving.is_some().then_some(chain.next);
+                    }
+                    drop(chain);
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        let read = tokio::time::timeout(Duration::from_secs(5), read).await;
+        drop(release);
+        let read = read.expect("a reader waited for the save").unwrap();
+        assert_eq!(read, Some(head), "no save ran before the halt");
+        let halt = halted.await.unwrap();
+        assert!(matches!(halt, Halt::Upgrade { plan, .. } if plan == due));
+        let (next, _, saved, ..) = store.load().unwrap().unwrap();
+        assert_eq!((next, saved), (head, tip));
         drop(rpc);
         fs::remove_dir_all(&dir).unwrap();
     }

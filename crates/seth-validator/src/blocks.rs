@@ -206,7 +206,7 @@ mod tests {
                 gas_estimated: 21_000,
                 cost: [0; 32],
             };
-            assert!(pool.insert(tx, 0).is_ok());
+            assert!(pool.insert(tx, 0, Default::default()).is_ok());
             let b = lanes.produce(pool.seal(SystemTime::now())).unwrap();
             store.append(&key, i.into(), &b).unwrap();
             produced.push(b);

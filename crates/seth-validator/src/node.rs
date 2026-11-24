@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use alloy_primitives::U256;
 use prost::Message;
 use seth_p2p::autobahn::{
     self, AppProposal, AppQc, Block, BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg,
@@ -994,14 +995,21 @@ impl Node {
         (owner != self.key).then_some(owner)
     }
 
-    /// Queues a transaction for this member's lane. `executed` is its
-    /// sender's nonce in the state that executed the roads below `next`.
-    pub fn submit(&self, tx: Tx, executed: u64, next: u64) -> std::result::Result<(), Refused> {
+    /// Queues a transaction for this member's lane. `executed` and `balance`
+    /// are its sender's nonce and balance in the state that executed the
+    /// roads below `next`.
+    pub fn submit(
+        &self,
+        tx: Tx,
+        executed: u64,
+        balance: U256,
+        next: u64,
+    ) -> std::result::Result<(), Refused> {
         let mut mempool = self.lock_mempool();
         if mempool.stale(next) {
             return Err(Refused::Stale);
         }
-        mempool.insert(tx, executed)
+        mempool.insert(tx, executed, balance)
     }
 
     /// The next nonce of `sender`, whose nonce is `executed` in the state that
@@ -2460,7 +2468,7 @@ mod tests {
                     gas_estimated: 21_000,
                     cost: [0; 32],
                 };
-                let _ = node.submit(tx, 0, 0);
+                let _ = node.submit(tx, 0, U256::ZERO, 0);
                 tokio::time::sleep(every).await;
             }
         })
@@ -2769,7 +2777,7 @@ mod tests {
             gas_estimated: 21_000,
             cost: [0; 32],
         };
-        assert!(n.submit(tx, 0, 0).is_ok());
+        assert!(n.submit(tx, 0, U256::ZERO, 0).is_ok());
         let block = tokio::time::timeout(Duration::from_secs(10), waiting)
             .await
             .expect("the waiter wakes")
@@ -2793,7 +2801,7 @@ mod tests {
             gas_estimated: 21_000,
             cost: [0; 32],
         };
-        assert!(up[0].0.submit(tx, 0, 0).is_ok());
+        assert!(up[0].0.submit(tx, 0, U256::ZERO, 0).is_ok());
         let lane = up[0].0.key;
         let stats = up[0].0.stats();
         for (n, _) in &up {
@@ -3954,7 +3962,7 @@ mod tests {
                 cost: [0; 32],
             };
             node.evm_shard(&[1; 20]);
-            let submitted = node.submit(tx, 0, 0);
+            let submitted = node.submit(tx, 0, U256::ZERO, 0);
             let _ = done.send((submitted, node.pending_nonce(&[1; 20], 0, 0)));
         });
         let admitted = admitted.recv_timeout(Duration::from_secs(10));

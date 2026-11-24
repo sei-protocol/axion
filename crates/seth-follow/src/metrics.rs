@@ -42,6 +42,9 @@ pub struct Metrics {
     pub idle_since: AtomicU64,
     /// The next road, once every validator has skipped over it, or 0.
     pub unserved_road: AtomicU64,
+    /// The validators a follower has a connection open with, or 0 while it
+    /// has none.
+    pub peers: AtomicU64,
     pub roads: AtomicU64,
     pub execute_nanos: AtomicU64,
     pub saves: AtomicU64,
@@ -125,6 +128,7 @@ impl Metrics {
             head_time: AtomicU64::new(0),
             idle_since: AtomicU64::new(0),
             unserved_road: AtomicU64::new(0),
+            peers: AtomicU64::new(0),
             roads: AtomicU64::new(0),
             execute_nanos: AtomicU64::new(0),
             saves: AtomicU64::new(0),

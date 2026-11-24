@@ -21,6 +21,8 @@ const CHAIN_ID: u64 = 713_714;
 const ANSWER: &str = "602a60005260206000f3";
 /// Emits `LOG1(topic 7)` with no data.
 const EMITTER: &str = "600760006000a100";
+/// Counts down from 600,000, so that a call to it uses 15,621,003 gas.
+const BURNER: &str = "620927c05b600190038060045700";
 
 fn address(key: &SigningKey) -> [u8; 20] {
     let point = key.verifying_key().to_encoded_point(false);
@@ -867,6 +869,31 @@ async fn post(addr: std::net::SocketAddr, body: Value) -> Value {
     stream.read_to_string(&mut answer).await.expect("read");
     let (_, body) = answer.split_once("\r\n\r\n").expect("http answer");
     serde_json::from_str(body).expect("json")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn estimates_gas_up_to_the_most_a_transaction_may_declare() {
+    let burner = [0xbe; 20];
+    let genesis = json!({
+        "chain_id": CHAIN_ID,
+        "gas_limit": 30_000_000,
+        "alloc": [{"address": hex::encode(burner), "code": BURNER}],
+    });
+    let data = std::env::temp_dir().join(format!("seth-node-burner-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    let (addr, _server) = serve(rpc, "127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("serve");
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .expect("client");
+    let call = json!({"to": hex20(burner)});
+    let gas = client
+        .request::<Value, _>("eth_estimateGas", rpc_params![call])
+        .await;
+    assert_eq!(gas.expect("estimate"), json!(format!("0x{:x}", 15_621_003)));
+    std::fs::remove_dir_all(&data).expect("cleanup");
 }
 
 #[tokio::test(flavor = "multi_thread")]

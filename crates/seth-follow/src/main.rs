@@ -211,6 +211,8 @@ impl From<Error> for Halt {
 struct Chain {
     engine: Box<dyn Engine + Send>,
     network: Network,
+    /// The most gas a lane block's transactions may want in total.
+    max_gas_wanted: u64,
     epochs: Registry,
     state: FlatState,
     tip: Tip,
@@ -934,6 +936,15 @@ impl seth_rpc::Chain for Chain {
         self.network.gas_limit
     }
 
+    fn max_tx_gas(&self) -> u64 {
+        // A lane block that may want no gas takes no transactions, but calls
+        // still run.
+        match self.max_gas_wanted {
+            0 => self.network.gas_limit,
+            wanted => self.network.gas_limit.min(wanted),
+        }
+    }
+
     fn head(&self) -> Head {
         Head {
             number: self.next - 1,
@@ -1600,6 +1611,7 @@ async fn run() -> std::result::Result<(), String> {
             Box::new(BlockStm::default())
         },
         network,
+        max_gas_wanted: gas.max_gas_wanted,
         epochs: Registry::open(genesis.clone(), None).map_err(|e| e.to_string())?,
         state: FlatState::new(),
         tip: Tip::default(),
@@ -2599,11 +2611,23 @@ mod tests {
         assert_eq!(pipelined.computed, sequential.computed);
     }
 
+    #[test]
+    fn simulates_with_the_most_gas_a_lane_block_takes() {
+        let mut chain = chain();
+        (chain.network.gas_limit, chain.max_gas_wanted) = (100_000_000, 50_000_000);
+        assert_eq!(seth_rpc::Chain::max_tx_gas(&chain), 50_000_000);
+        for wanted in [0, u64::MAX] {
+            chain.max_gas_wanted = wanted;
+            assert_eq!(seth_rpc::Chain::max_tx_gas(&chain), 100_000_000);
+        }
+    }
+
     /// A chain at road 9 that executed roads 6 to 8 and checked up to road 6.
     fn chain() -> Chain {
         Chain {
             engine: Box::new(Sequential),
             network: Network::giga_testnet_0(1),
+            max_gas_wanted: u64::MAX,
             epochs: Registry::open(
                 Genesis {
                     committee: Committee::new(vec![Member {

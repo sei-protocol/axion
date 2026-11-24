@@ -195,6 +195,11 @@ pub trait Chain: Send + Sync + 'static {
         None
     }
 
+    /// The peers this node has a connection open with.
+    fn peer_count(&self) -> u64 {
+        0
+    }
+
     /// The sender's next nonce, counting transactions not yet in a block.
     fn pending_nonce(&self, sender: &[u8; 20]) -> Result<u64, StateReadError> {
         self.state().nonce(sender)
@@ -616,7 +621,7 @@ fn balance(chain: &dyn Chain, address: Address) -> Result<U256, StateReadError> 
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMethodError> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 16] = [
+    let methods: [(&'static str, Method); 17] = [
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
@@ -692,6 +697,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
                 .map_or(Value::Null, |(block, index)| receipt_json(&block, index)))
         }),
         ("eth_accounts", |_, _| Ok(json!([]))),
+        ("net_peerCount", |node, _| Ok(quantity(node.peer_count()))),
     ];
     for (method, message) in [
         ("eth_syncing", "eth_syncing is not supported on Sei EVM RPC"),
@@ -819,6 +825,22 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         match &rpc.forward {
             Some(client) if local.is_null() => {
                 relay(client, "eth_getTransactionByHash", args).await
+            }
+            _ => Ok(local),
+        }
+    })?;
+    module.register_async_method("eth_getRawTransactionByHash", |params, rpc, _| async move {
+        let args = args(&params);
+        let local = {
+            let args = args.clone();
+            read(rpc.clone(), move |chain| {
+                raw_transaction_by_hash(chain, &args)
+            })
+            .await?
+        };
+        match &rpc.forward {
+            Some(client) if local.is_null() => {
+                relay(client, "eth_getRawTransactionByHash", args).await
             }
             _ => Ok(local),
         }
@@ -978,6 +1000,14 @@ fn transaction_by_hash(node: &dyn Chain, args: &[Value]) -> RpcResult {
             tx_json(&tx, quantity(tx.max_fee_per_gas()), None)
         })
     }))
+}
+
+fn raw_transaction_by_hash(node: &dyn Chain, args: &[Value]) -> RpcResult {
+    let hash = hash(arg(args, 0)?)?;
+    if let Some((block, index)) = node.transaction(&hash) {
+        return Ok(block.txs.get(index).map_or(Value::Null, |raw| data(raw)));
+    }
+    Ok(node.pending_tx(&hash).map_or(Value::Null, |raw| data(&raw)))
 }
 
 fn args(params: &Params) -> Vec<Value> {

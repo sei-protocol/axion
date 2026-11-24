@@ -211,6 +211,8 @@ impl From<Error> for Halt {
 struct Chain {
     engine: Box<dyn Engine + Send>,
     network: Network,
+    /// The most gas a lane block's transactions may want in total.
+    max_gas_wanted: u64,
     epochs: Registry,
     state: FlatState,
     tip: Tip,
@@ -936,6 +938,15 @@ impl seth_rpc::Chain for Chain {
         self.network.gas_limit
     }
 
+    fn max_tx_gas(&self) -> u64 {
+        // A lane block that may want no gas takes no transactions, but calls
+        // still run.
+        match self.max_gas_wanted {
+            0 => self.network.gas_limit,
+            wanted => self.network.gas_limit.min(wanted),
+        }
+    }
+
     fn head(&self) -> Head {
         Head {
             number: self.next - 1,
@@ -1033,6 +1044,16 @@ impl seth_rpc::Chain for Chain {
 
     fn owner(&self, sender: &[u8; 20]) -> Option<String> {
         self.gate().owner(sender)
+    }
+
+    /// The committee members a member is connected with, or the validators a
+    /// follower connected with to read roads.
+    fn peer_count(&self) -> u64 {
+        let follower = || METRICS.peers.load(Relaxed);
+        self.validator.as_ref().map_or_else(follower, |node| {
+            let heard = node.heard().into_iter();
+            heard.filter(|(_, heard)| heard.connections > 0).count() as u64
+        })
     }
 
     fn admission(&self) -> Option<Arc<dyn seth_rpc::Admission>> {
@@ -1621,6 +1642,7 @@ async fn run() -> std::result::Result<(), String> {
             Box::new(BlockStm::default())
         },
         network,
+        max_gas_wanted: gas.max_gas_wanted,
         epochs: Registry::open(genesis.clone(), None).map_err(|e| e.to_string())?,
         state: FlatState::new(),
         tip: Tip::default(),
@@ -1756,6 +1778,7 @@ async fn run() -> std::result::Result<(), String> {
         let mut skips = Skips::new(peers.len());
         for (i, peer) in peers.iter().enumerate().cycle() {
             let halt = follow(&rpc, peer, &peers, &seed).await;
+            METRICS.peers.store(0, Relaxed);
             if let Some(road) = skips.note(i, &halt) {
                 if METRICS.unserved_road.swap(road, Relaxed) != road {
                     error!(road, "no validator serves the next road any more");
@@ -2065,6 +2088,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
     }
     let (others, other_runs): (Vec<_>, Vec<_>) =
         dials.join_all().await.into_iter().flatten().unzip();
+    METRICS.peers.store(1 + others.len() as u64, Relaxed);
     let (tx, mut rx) = mpsc::channel::<Result<(u64, Hash, AppQc)>>(QUEUED_APP_QCS);
     let (epochs, from, next) = {
         let chain = rpc.chain();
@@ -2621,11 +2645,23 @@ mod tests {
         assert_eq!(pipelined.computed, sequential.computed);
     }
 
+    #[test]
+    fn simulates_with_the_most_gas_a_lane_block_takes() {
+        let mut chain = chain();
+        (chain.network.gas_limit, chain.max_gas_wanted) = (100_000_000, 50_000_000);
+        assert_eq!(seth_rpc::Chain::max_tx_gas(&chain), 50_000_000);
+        for wanted in [0, u64::MAX] {
+            chain.max_gas_wanted = wanted;
+            assert_eq!(seth_rpc::Chain::max_tx_gas(&chain), 100_000_000);
+        }
+    }
+
     /// A chain at road 9 that executed roads 6 to 8 and checked up to road 6.
     fn chain() -> Chain {
         Chain {
             engine: Box::new(Sequential),
             network: Network::giga_testnet_0(1),
+            max_gas_wanted: u64::MAX,
             epochs: Registry::open(
                 Genesis {
                     committee: Committee::new(vec![Member {
@@ -2885,6 +2921,16 @@ mod tests {
         assert_eq!(chain.syncing(), behind(8));
         chain.signed.insert(20, [0; 32]);
         assert_eq!(chain.syncing(), behind(20));
+    }
+
+    #[test]
+    fn a_follower_counts_the_validators_it_is_connected_with() {
+        use seth_rpc::Chain as _;
+        let chain = chain();
+        assert_eq!(chain.peer_count(), 0);
+        METRICS.peers.store(3, Relaxed);
+        assert_eq!(chain.peer_count(), 3);
+        METRICS.peers.store(0, Relaxed);
     }
 
     #[tokio::test(flavor = "multi_thread")]

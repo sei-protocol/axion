@@ -39,8 +39,6 @@ use tokio::sync::{broadcast, Semaphore};
 
 /// The gas price the node quotes. Blocks have no base fee, so this only sets tips.
 pub const GAS_PRICE: u64 = 1_000_000_000;
-/// The most gas an `eth_call` or `eth_estimateGas` runs with, as in sei-chain.
-pub const CALL_GAS_CAP: u64 = 10_000_000;
 /// The most `eth_call` and `eth_estimateGas` requests that run at once:
 /// `SETH_MAX_SIMULATIONS` when set, otherwise one per CPU in `SETH_CPUS`, or
 /// per core.
@@ -181,6 +179,11 @@ impl From<Block> for BlockRef<'_> {
 pub trait Chain: Send + Sync + 'static {
     fn chain(&self) -> &ChainSpec;
     fn gas_limit(&self) -> u64;
+    /// The most gas a transaction may declare, and so the most an
+    /// `eth_call` or `eth_estimateGas` runs with.
+    fn max_tx_gas(&self) -> u64 {
+        self.gas_limit()
+    }
     fn head(&self) -> Head;
     /// The state after the head block.
     fn state(&self) -> &FlatState;
@@ -204,6 +207,11 @@ pub trait Chain: Send + Sync + 'static {
     /// follows.
     fn syncing(&self) -> Option<Syncing> {
         None
+    }
+
+    /// The peers this node has a connection open with.
+    fn peer_count(&self) -> u64 {
+        0
     }
 
     /// The sender's next nonce, counting transactions not yet in a block.
@@ -627,7 +635,7 @@ fn balance(chain: &dyn Chain, address: Address) -> Result<U256, StateReadError> 
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMethodError> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 17] = [
+    let methods: [(&'static str, Method); 18] = [
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
@@ -715,6 +723,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
                 })
             }))
         }),
+        ("net_peerCount", |node, _| Ok(quantity(node.peer_count()))),
     ];
     module.register_method("eth_blobBaseFee", |params, _, _| {
         unsupported_without_args(&params, "blobs not supported on this chain")
@@ -837,6 +846,22 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         match &rpc.forward {
             Some(client) if local.is_null() => {
                 relay(client, "eth_getTransactionByHash", args).await
+            }
+            _ => Ok(local),
+        }
+    })?;
+    module.register_async_method("eth_getRawTransactionByHash", |params, rpc, _| async move {
+        let args = args(&params);
+        let local = {
+            let args = args.clone();
+            read(rpc.clone(), move |chain| {
+                raw_transaction_by_hash(chain, &args)
+            })
+            .await?
+        };
+        match &rpc.forward {
+            Some(client) if local.is_null() => {
+                relay(client, "eth_getRawTransactionByHash", args).await
             }
             _ => Ok(local),
         }
@@ -996,6 +1021,14 @@ fn transaction_by_hash(node: &dyn Chain, args: &[Value]) -> RpcResult {
             tx_json(&tx, quantity(tx.max_fee_per_gas()), None)
         })
     }))
+}
+
+fn raw_transaction_by_hash(node: &dyn Chain, args: &[Value]) -> RpcResult {
+    let hash = hash(arg(args, 0)?)?;
+    if let Some((block, index)) = node.transaction(&hash) {
+        return Ok(block.txs.get(index).map_or(Value::Null, |raw| data(raw)));
+    }
+    Ok(node.pending_tx(&hash).map_or(Value::Null, |raw| data(&raw)))
 }
 
 fn args(params: &Params) -> Vec<Value> {
@@ -1238,7 +1271,7 @@ fn overrides(value: Option<&Value>) -> Result<HashMap<Address, U256>, ErrorObjec
 fn call_tx(node: &dyn Chain, call: &Value) -> Result<TxEnv, ErrorObjectOwned> {
     let field = |name: &str| call.get(name).filter(|value| !value.is_null());
     let caller = field("from").map(address).transpose()?.unwrap_or_default();
-    let cap = node.gas_limit().min(CALL_GAS_CAP);
+    let cap = node.max_tx_gas();
     let gas_limit = field("gas")
         .map(u64_quantity)
         .transpose()?

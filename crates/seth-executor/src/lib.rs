@@ -997,7 +997,7 @@ pub struct BlockOutput {
 impl BlockOutput {
     /// Drops the receipt of each stale transaction whose hash `has_receipt`
     /// says already has one from an earlier block.
-    pub fn drop_receipted(&mut self, has_receipt: impl Fn(&[u8; 32]) -> bool) {
+    pub fn drop_receipted(&mut self, mut has_receipt: impl FnMut(&[u8; 32]) -> bool) {
         self.receipts
             .retain(|r| r.gas_used != 0 || !has_receipt(&r.tx_hash));
     }

@@ -402,7 +402,19 @@ impl Chain {
         METRICS.held_rows.store(rows as u64, Relaxed);
         METRICS.held_deleted.store(deleted as u64, Relaxed);
         let mut output = executed.output;
-        output.drop_receipted(|hash| seth_rpc::Chain::transaction(self, hash).is_some());
+        let mut unread = None;
+        output.drop_receipted(|hash| match self.find_transaction(hash) {
+            Ok(found) => found.is_some(),
+            Err(e) => {
+                unread.get_or_insert(e);
+                true
+            }
+        });
+        if let Some(e) = unread {
+            return Err(Halt::Fatal(format!(
+                "reading receipts for road {index}: {e}"
+            )));
+        }
         // Only the executed and stale transactions are in the block.
         let receipts = output.receipts.iter();
         let executed_txs = receipts.clone().filter(|r| r.gas_used != 0).count();
@@ -1014,18 +1026,7 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn transaction(&self, hash: &[u8; 32]) -> Option<(BlockRef<'_>, usize)> {
-        if let Some(head) = &self.head {
-            if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
-                return Some((BlockRef::Borrowed(head), index));
-            }
-        }
-        let recent = self.recorder.as_ref().and_then(|r| r.tx(hash));
-        if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
-            return Some((BlockRef::from(road), index));
-        }
-        let found = self.store.as_ref()?.tx(hash);
-        let (road, index) = found.unwrap_or_else(fail_read)?;
-        (road.number < self.next).then_some((BlockRef::from(road), index))
+        self.find_transaction(hash).unwrap_or_else(fail_read)
     }
 
     fn submit(&self, raw: Vec<u8>) -> std::result::Result<[u8; 32], String> {
@@ -1095,6 +1096,27 @@ impl seth_rpc::Chain for Chain {
 }
 
 impl Chain {
+    /// The road and index of the receipt for `hash`, failing when the history
+    /// cannot be read rather than claiming there is none.
+    fn find_transaction(&self, hash: &[u8; 32]) -> storage::Result<Option<(BlockRef<'_>, usize)>> {
+        if let Some(head) = &self.head {
+            if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
+                return Ok(Some((BlockRef::Borrowed(head), index)));
+            }
+        }
+        let recent = self.recorder.as_ref().and_then(|r| r.tx(hash));
+        if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
+            return Ok(Some((BlockRef::from(road), index)));
+        }
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        let found = store.tx(hash)?;
+        Ok(found
+            .filter(|(road, _)| road.number < self.next)
+            .map(|(road, index)| (BlockRef::from(road), index)))
+    }
+
     /// Whether `sender`'s balance after the executed roads covers `cost`,
     /// read as execution and admission read it.
     fn pays(
@@ -3803,6 +3825,45 @@ mod tests {
         fn sync(&self) -> storage::Result<()> {
             Ok(())
         }
+    }
+
+    /// A history whose every read fails.
+    struct Unreadable;
+
+    impl History for Unreadable {
+        fn record(&self, _: &[Road], _: u64) -> storage::Result<()> {
+            Ok(())
+        }
+        fn merge(&self, _: u64) -> storage::Result<bool> {
+            Ok(false)
+        }
+        fn road(&self, _: u64) -> storage::Result<Option<Road>> {
+            Err("unreadable".into())
+        }
+        fn road_by_hash(&self, _: &[u8; 32]) -> storage::Result<Option<Road>> {
+            Err("unreadable".into())
+        }
+        fn first(&self) -> storage::Result<Option<u64>> {
+            Err("unreadable".into())
+        }
+        fn tx(&self, _: &[u8; 32]) -> storage::Result<Option<(Road, usize)>> {
+            Err("unreadable".into())
+        }
+        fn sync(&self) -> storage::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A failed history read is not taken as a hash without a receipt, so a
+    /// repeated stale transaction cannot replace its earlier receipt.
+    #[test]
+    fn a_failed_history_read_is_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = RedbStore::open(temp.path(), Retention::ALL).unwrap().0;
+        let mut chain = chain();
+        chain.store = Some(Arc::new(storage::Split(state, Unreadable)));
+        assert!(chain.find_transaction(&[1; 32]).is_err());
+        assert!(seth_rpc::Chain::transaction(&chain, &[1; 32]).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]

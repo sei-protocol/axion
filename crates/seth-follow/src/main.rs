@@ -2,7 +2,7 @@
 //! validator, executes it in the compatibility mode and checks the app hashes
 //! the committee signs in AppQCs.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Error, ErrorKind, IsTerminal, Read, Result, Write};
 use std::net::SocketAddr;
@@ -20,7 +20,8 @@ use serde_json::Value;
 use seth_blockstm::BlockStm;
 use seth_engine::{Engine, EngineError, Natives, NoNatives, Sequential};
 use seth_executor::{
-    AccountInfo, BlockError, ChainSpec, FlatState, Layer, Receipt, Rows, StateReadError,
+    AccountInfo, BlockError, BlockOutput, ChainSpec, FlatState, Layer, Receipt, Rows,
+    StateReadError,
 };
 use seth_giga::apphash::Hash;
 use seth_giga::autobahn::{evm_genesis, Alloc};
@@ -402,15 +403,7 @@ impl Chain {
         METRICS.held_rows.store(rows as u64, Relaxed);
         METRICS.held_deleted.store(deleted as u64, Relaxed);
         let mut output = executed.output;
-        let mut unread = None;
-        output.drop_receipted(|hash| match self.find_transaction(hash) {
-            Ok(found) => found.is_some(),
-            Err(e) => {
-                unread.get_or_insert(e);
-                true
-            }
-        });
-        if let Some(e) = unread {
+        if let Err(e) = self.drop_receipted(&mut output) {
             return Err(Halt::Fatal(format!(
                 "reading receipts for road {index}: {e}"
             )));
@@ -1026,7 +1019,18 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn transaction(&self, hash: &[u8; 32]) -> Option<(BlockRef<'_>, usize)> {
-        self.find_transaction(hash).unwrap_or_else(fail_read)
+        if let Some(head) = &self.head {
+            if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
+                return Some((BlockRef::Borrowed(head), index));
+            }
+        }
+        let recent = self.recorder.as_ref().and_then(|r| r.tx(hash));
+        if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
+            return Some((BlockRef::from(road), index));
+        }
+        let found = self.store.as_ref()?.tx(hash);
+        let (road, index) = found.unwrap_or_else(fail_read)?;
+        (road.number < self.next).then_some((BlockRef::from(road), index))
     }
 
     fn submit(&self, raw: Vec<u8>) -> std::result::Result<[u8; 32], String> {
@@ -1096,25 +1100,32 @@ impl seth_rpc::Chain for Chain {
 }
 
 impl Chain {
-    /// The road and index of the receipt for `hash`, failing when the history
-    /// cannot be read rather than claiming there is none.
-    fn find_transaction(&self, hash: &[u8; 32]) -> storage::Result<Option<(BlockRef<'_>, usize)>> {
+    /// Drops the receipt of each stale transaction in `output` whose hash has
+    /// one from an earlier road. Fails when the history cannot be read rather
+    /// than claiming there is none.
+    fn drop_receipted(&self, output: &mut BlockOutput) -> storage::Result<()> {
+        let stale = output.receipts.iter().filter(|r| r.gas_used == 0);
+        let mut stale = stale.map(|r| r.tx_hash).peekable();
+        if stale.peek().is_none() {
+            return Ok(());
+        }
+        let mut receipted = HashSet::new();
         if let Some(head) = &self.head {
-            if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
-                return Ok(Some((BlockRef::Borrowed(head), index)));
-            }
+            receipted.extend(head.receipts.iter().map(|r| r.tx_hash));
         }
-        let recent = self.recorder.as_ref().and_then(|r| r.tx(hash));
-        if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
-            return Ok(Some((BlockRef::from(road), index)));
+        if let Some(recorder) = &self.recorder {
+            recorder.tx_hashes(self.next, &mut receipted);
         }
-        let Some(store) = &self.store else {
-            return Ok(None);
-        };
-        let found = store.tx(hash)?;
-        Ok(found
-            .filter(|(road, _)| road.number < self.next)
-            .map(|(road, index)| (BlockRef::from(road), index)))
+        let unseen: Vec<_> = stale.filter(|hash| !receipted.contains(hash)).collect();
+        if let (Some(store), false) = (&self.store, unseen.is_empty()) {
+            let roads = store.tx_roads(&unseen)?;
+            let stored = unseen.iter().zip(roads);
+            receipted.extend(stored.filter_map(|(hash, road)| {
+                road.is_some_and(|road| road < self.next).then_some(*hash)
+            }));
+        }
+        output.drop_receipted(|hash| receipted.contains(hash));
+        Ok(())
     }
 
     /// Whether `sender`'s balance after the executed roads covers `cost`,
@@ -3899,8 +3910,6 @@ mod tests {
         let mut chain = chain();
         chain.network.gas_limit = 30_000_000;
         chain.store = Some(Arc::new(storage::Split(state, Unreadable)));
-        assert!(chain.find_transaction(&[1; 32]).is_err());
-        assert!(seth_rpc::Chain::transaction(&chain, &[1; 32]).is_none());
         let next = chain.next;
         assert!(matches!(chain.extend(sealed(&chain)), Err(Halt::Fatal(_))));
         assert!(chain.head.is_none());

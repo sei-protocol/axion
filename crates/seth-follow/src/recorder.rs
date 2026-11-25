@@ -1,6 +1,7 @@
 //! Records executed roads into the history on a thread of its own, every
 //! waiting road in one write, and serves the roads not written yet.
 
+use std::collections::HashSet;
 use std::mem;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -145,6 +146,16 @@ impl Recorder {
     /// The newest queued road with transaction `hash`, and its index.
     pub fn tx(&self, hash: &[u8; 32]) -> Option<(Road, usize)> {
         self.find(|road| road.receipts.iter().position(|r| r.tx_hash == *hash))
+    }
+
+    /// Adds the transaction hashes of the queued roads below `below`.
+    pub fn tx_hashes(&self, below: u64, hashes: &mut HashSet<[u8; 32]>) {
+        let queue = self.shared.lock();
+        let queued = queue.writing.iter().chain(&queue.waiting);
+        let receipts = queued
+            .filter(|road| road.number < below)
+            .flat_map(|road| &road.receipts);
+        hashes.extend(receipts.map(|r| r.tx_hash));
     }
 
     fn find<T>(&self, matches: impl Fn(&Road) -> Option<T>) -> Option<(Road, T)> {

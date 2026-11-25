@@ -18,7 +18,10 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/sei-protocol/sei-chain/giga/evmonly"
+	sdk "github.com/sei-protocol/sei-chain/sei-cosmos/types"
+	receipttypes "github.com/sei-protocol/sei-chain/sei-db/receipt_db/types"
 	gigatypes "github.com/sei-protocol/sei-chain/sei-db/state_db/giga/types"
+	evmtypes "github.com/sei-protocol/sei-chain/x/evm/types"
 )
 
 type file struct {
@@ -39,6 +42,7 @@ type input struct {
 	Context     blockCtx  `json:"context"`
 	PreState    []account `json:"pre_state"`
 	Txs         []string  `json:"txs"`
+	Receipted   []string  `json:"receipted_tx_hashes,omitempty"`
 }
 
 type blockCtx struct {
@@ -65,15 +69,16 @@ type slot struct {
 }
 
 type output struct {
-	Valid     bool      `json:"valid"`
-	Error     string    `json:"error,omitempty"`
-	GasUsed   uint64    `json:"gas_used"`
-	PostState []account `json:"post_state"`
-	Receipts  []receipt `json:"receipts"`
+	Valid     bool       `json:"valid"`
+	Error     string     `json:"error,omitempty"`
+	GasUsed   uint64     `json:"gas_used"`
+	PostState []account  `json:"post_state"`
+	Receipts  []*receipt `json:"receipts"`
 }
 
 type receipt struct {
 	Type              uint8      `json:"type"`
+	TransactionIndex  uint       `json:"transaction_index"`
 	Status            uint64     `json:"status"`
 	GasUsed           uint64     `json:"gas_used"`
 	CumulativeGasUsed uint64     `json:"cumulative_gas_used"`
@@ -174,10 +179,17 @@ func run(in input) (*output, error) {
 		}
 		txs[i] = raw
 	}
+	receipts := evmonly.NewMemoryReceiptStore()
+	for _, h := range in.Receipted {
+		r := &evmtypes.Receipt{TxHashHex: common.HexToHash(h).Hex(), BlockNumber: in.Context.Number - 1, Status: 1, GasUsed: 21000}
+		if err := receipts.SetReceipts(sdk.Context{}, []receipttypes.ReceiptRecord{{TxHash: common.HexToHash(h), Receipt: r}}); err != nil {
+			return nil, err
+		}
+	}
 	executor := evmonly.NewExecutor(
 		evmonly.Config{MinGasPrice: minGasPrice, RejectUnappliableTxs: true},
 		evmonly.WithStore(readOnlyStore{evmonly.NewMemoryStore(state)}),
-		evmonly.WithReceiptStore(evmonly.NewMemoryReceiptStore()),
+		evmonly.WithReceiptStore(receipts),
 	)
 	defer executor.Close()
 	result, err := executor.ExecuteBlock(context.Background(), evmonly.BlockRequest{
@@ -195,7 +207,7 @@ func run(in input) (*output, error) {
 		Txs: txs,
 	})
 	if err != nil {
-		return &output{Error: err.Error(), PostState: []account{}, Receipts: []receipt{}}, nil
+		return &output{Error: err.Error(), PostState: []account{}, Receipts: []*receipt{}}, nil
 	}
 	defer result.Release()
 	state.ApplyChangeSet(result.ChangeSet)
@@ -211,7 +223,7 @@ func run(in input) (*output, error) {
 		}
 		addresses[addr][common.Hash(change.Key)] = struct{}{}
 	}
-	o := &output{Valid: true, GasUsed: result.GasUsed, PostState: []account{}, Receipts: []receipt{}}
+	o := &output{Valid: true, GasUsed: result.GasUsed, PostState: []account{}, Receipts: []*receipt{}}
 	for addr, keys := range addresses {
 		a := account{
 			Address: strings.ToLower(addr.Hex()),
@@ -232,7 +244,16 @@ func run(in input) (*output, error) {
 	}
 	slices.SortFunc(o.PostState, func(x, y account) int { return strings.Compare(x.Address, y.Address) })
 	for i, r := range result.Receipts {
-		o.Receipts = append(o.Receipts, toReceipt(r, result.Txs[i]))
+		stored, err := receipts.GetReceipt(sdk.Context{}, r.TxHash)
+		if err != nil || stored.BlockNumber != in.Context.Number || uint(stored.TransactionIndex) != r.TransactionIndex {
+			o.Receipts = append(o.Receipts, nil)
+			continue
+		}
+		if stored.Status != uint32(r.Status) || stored.GasUsed != r.GasUsed || stored.CumulativeGasUsed != r.CumulativeGasUsed {
+			return nil, fmt.Errorf("tx %d: stored receipt differs from result", i)
+		}
+		rec := toReceipt(r, result.Txs[i])
+		o.Receipts = append(o.Receipts, &rec)
 	}
 	return o, nil
 }
@@ -240,6 +261,7 @@ func run(in input) (*output, error) {
 func toReceipt(r *ethtypes.Receipt, tx evmonly.TxResult) receipt {
 	out := receipt{
 		Type:              r.Type,
+		TransactionIndex:  r.TransactionIndex,
 		Status:            r.Status,
 		GasUsed:           r.GasUsed,
 		CumulativeGasUsed: r.CumulativeGasUsed,

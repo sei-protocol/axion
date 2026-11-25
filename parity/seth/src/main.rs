@@ -3,9 +3,9 @@
 
 use serde_json::{json, Value};
 use seth_blockstm::BlockStm;
-use seth_conformance::evm_only_input;
+use seth_conformance::{evm_only_input, receipted_tx_hashes};
 use seth_engine::{Engine, Sequential};
-use seth_executor::{execute_block_with, FlatState, Receipt};
+use seth_executor::{execute_block_with, BlockOutput, FlatState, Receipt};
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX};
 use std::{collections::BTreeMap, env, fs, process::ExitCode};
 
@@ -68,13 +68,14 @@ fn main() -> ExitCode {
 
 fn run(engine: &dyn Engine, input: &Value) -> Result<Value, String> {
     let (mut state, block, chain) = evm_only_input(input)?;
+    let receipted = receipted_tx_hashes(input)?;
     Ok(
         match execute_block_with(engine, &mut state, &block, &chain) {
-            Ok(output) => json!({
+            Ok(mut output) => json!({
                 "valid": true,
                 "gas_used": output.gas_used,
                 "post_state": post_state(&state).map_err(|e| e.to_string())?,
-                "receipts": output.receipts.iter().map(receipt).collect::<Vec<_>>(),
+                "receipts": receipts(&mut output, block.txs.len(), &receipted),
             }),
             Err(error) => json!({ "valid": false, "error": format!("{error:?}") }),
         },
@@ -118,9 +119,20 @@ fn hex0x(bytes: impl AsRef<[u8]>) -> String {
     format!("0x{}", hex::encode(bytes))
 }
 
+/// One entry per transaction: its receipt, or null when it has none.
+fn receipts(output: &mut BlockOutput, txs: usize, receipted: &[[u8; 32]]) -> Vec<Value> {
+    output.drop_receipted(|hash| receipted.contains(hash));
+    let mut receipts = vec![Value::Null; txs];
+    for r in &output.receipts {
+        receipts[r.tx_index as usize] = receipt(r);
+    }
+    receipts
+}
+
 fn receipt(receipt: &Receipt) -> Value {
     json!({
         "type": receipt.tx_type,
+        "transaction_index": receipt.tx_index,
         "status": u64::from(receipt.status),
         "gas_used": receipt.gas_used,
         "cumulative_gas_used": receipt.cumulative_gas_used,

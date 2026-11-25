@@ -9,7 +9,7 @@
 //! The roads recorded for the RPC live in a second database, so recording
 //! one never waits for a save to finish.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Error, ErrorKind};
 use std::path::Path;
@@ -545,38 +545,67 @@ impl History for RedbHistory {
 
     fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>> {
         let txn = self.db.begin_read()?;
-        let Some(road_txs) = open(&txn, ROAD_TXS)? else {
+        let found = locate(&txn, hash, |_, txs| txs.iter().rposition(|h| h == hash))?;
+        let Some((number, at)) = found else {
             return Ok(None);
         };
-        let prefix = prefix(hash);
-        // The latest road holding the transaction, as a later one replaces it.
-        for span in read_spans(&txn)?.into_iter().rev() {
-            let Some(index) = open(&txn, index_table(&span.name()))? else {
-                continue;
-            };
-            for key in index.range((prefix, 0)..=(prefix, u64::MAX))?.rev() {
-                let number = key?.0.value().1;
-                // A pruned road keeps its keys until its whole table goes.
-                let Some(hashes) = road_txs.get(number)? else {
-                    continue;
-                };
-                let hashes = hashes.value();
-                let Some(at) = hashes.as_chunks::<32>().0.iter().rposition(|h| h == hash) else {
-                    continue;
-                };
-                let road = open(&txn, ROADS)?
-                    .and_then(|roads| roads.get(number).transpose())
-                    .transpose()?
-                    .ok_or("indexed transaction without its road")?;
-                return Ok(Some((history::decode(road.value())?, at)));
-            }
-        }
-        Ok(None)
+        let road = open(&txn, ROADS)?
+            .and_then(|roads| roads.get(number).transpose())
+            .transpose()?
+            .ok_or("indexed transaction without its road")?;
+        Ok(Some((history::decode(road.value())?, at)))
+    }
+
+    fn tx_roads(&self, hashes: &[[u8; 32]]) -> Result<Vec<Option<u64>>> {
+        let txn = self.db.begin_read()?;
+        let mut roads = HashMap::<u64, HashSet<[u8; 32]>>::new();
+        hashes
+            .iter()
+            .map(|hash| {
+                let found = locate(&txn, hash, |number, txs| {
+                    let txs = roads
+                        .entry(number)
+                        .or_insert_with(|| txs.iter().copied().collect());
+                    txs.contains(hash).then_some(())
+                })?;
+                Ok(found.map(|(number, ())| number))
+            })
+            .collect()
     }
 
     fn sync(&self) -> Result<()> {
         Ok(begin_write(&self.db)?.commit()?)
     }
+}
+
+/// The latest road whose transaction hashes `find` finds `hash` in, and
+/// what it found.
+fn locate<T>(
+    txn: &ReadTransaction,
+    hash: &[u8; 32],
+    mut find: impl FnMut(u64, &[[u8; 32]]) -> Option<T>,
+) -> Result<Option<(u64, T)>> {
+    let Some(road_txs) = open(txn, ROAD_TXS)? else {
+        return Ok(None);
+    };
+    let prefix = prefix(hash);
+    // The latest road holding the transaction, as a later one replaces it.
+    for span in read_spans(txn)?.into_iter().rev() {
+        let Some(index) = open(txn, index_table(&span.name()))? else {
+            continue;
+        };
+        for key in index.range((prefix, 0)..=(prefix, u64::MAX))?.rev() {
+            let number = key?.0.value().1;
+            // A pruned road keeps its keys until its whole table goes.
+            let Some(txs) = road_txs.get(number)? else {
+                continue;
+            };
+            if let Some(found) = find(number, txs.value().as_chunks::<32>().0) {
+                return Ok(Some((number, found)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn open<K: redb::Key + 'static, V: redb::Value + 'static>(
@@ -1280,6 +1309,8 @@ mod tests {
         // Road 4's first transaction hash is road 5's second one.
         let (road, index) = history.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
         assert_eq!((road.number, index), (5, 1));
+        let hashes = [1, 2].map(|i| roads[i].receipts[0].tx_hash);
+        assert_eq!(history.tx_roads(&hashes).unwrap(), [None, Some(5)]);
         drop(history);
         RedbHistory::open(&dir, keep(false)).unwrap();
         let many: Vec<_> = (6..=40).map(crate::history::tests::road).collect();

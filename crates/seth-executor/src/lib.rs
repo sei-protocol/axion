@@ -987,10 +987,20 @@ pub struct Receipt {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockOutput {
+    /// The receipts of the executed and the stale transactions, in block order.
     pub receipts: Vec<Receipt>,
     pub gas_used: u64,
     pub writes: Vec<flat::Write>,
     pub evm_lattice: [u8; 32],
+}
+
+impl BlockOutput {
+    /// Drops the receipt of each stale transaction whose hash `has_receipt`
+    /// says already has one from an earlier block.
+    pub fn drop_receipted(&mut self, has_receipt: impl Fn(&[u8; 32]) -> bool) {
+        self.receipts
+            .retain(|r| r.gas_used != 0 || !has_receipt(&r.tx_hash));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1214,17 +1224,20 @@ pub fn plan_decoded(
         })
         .collect::<Vec<_>>();
     let cumulative = cumulative_gas.last().copied().unwrap_or(0);
+    drop_repeated_stale(decoded, &mut output.outcomes);
     let to_receipt =
         |(index, ((tx, outcome), cumulative)): (usize, ((&DecodedTx, &Outcome), &u64))| {
             let effective = effective_gas_price(tx, env.base_fee);
             match outcome {
-                Outcome::Rejected => rejected(tx, index as u64, *cumulative, effective),
+                Outcome::Rejected | Outcome::Stale => {
+                    stale(tx, index as u64, *cumulative, effective)
+                }
                 Outcome::Executed(result) => {
                     receipt(tx, index as u64, *cumulative, effective, result)
                 }
             }
         };
-    let receipts = if decoded.len() < PARALLEL_TXS {
+    let mut receipts: Vec<_> = if decoded.len() < PARALLEL_TXS {
         decoded
             .iter()
             .zip(&output.outcomes)
@@ -1241,6 +1254,9 @@ pub fn plan_decoded(
             .map(to_receipt)
             .collect()
     };
+    // Only a rejected transaction that is not stale has no receipt.
+    let mut outcomes = output.outcomes.iter();
+    receipts.retain(|_| !matches!(outcomes.next(), Some(Outcome::Rejected)));
     let writes = diff_writes(state, absent, &output.changes)?;
     rayon::spawn(move || drop(output));
     Ok(Planned {
@@ -1321,8 +1337,30 @@ fn invalid(index: usize, tx: &DecodedTx, reason: InvalidTx) -> BlockError {
     }
 }
 
-/// The receipt of a transaction that cannot be applied: status 0, no gas, no state change.
-fn rejected(tx: &DecodedTx, index: u64, cumulative: u64, effective: u128) -> Receipt {
+/// Leaves a stale transaction without a receipt when its hash already has
+/// one earlier in the block.
+fn drop_repeated_stale(decoded: &[DecodedTx], outcomes: &mut [Outcome]) {
+    if !outcomes.iter().any(|o| matches!(o, Outcome::Stale)) {
+        return;
+    }
+    let mut receipted = map::HashSet::<[u8; 32]>::default();
+    for (tx, outcome) in decoded.iter().zip(outcomes) {
+        match outcome {
+            Outcome::Rejected => {}
+            Outcome::Stale => {
+                if !receipted.insert(tx.hash) {
+                    *outcome = Outcome::Rejected;
+                }
+            }
+            Outcome::Executed(_) => {
+                receipted.insert(tx.hash);
+            }
+        }
+    }
+}
+
+/// The receipt of a stale transaction: status 0, no gas, no state change.
+fn stale(tx: &DecodedTx, index: u64, cumulative: u64, effective: u128) -> Receipt {
     Receipt {
         tx_type: tx.tx_type(),
         status: false,
@@ -2257,6 +2295,29 @@ mod tests {
     }
 
     #[test]
+    fn only_a_stale_rejection_gets_a_receipt() {
+        let (raw, sender) = signed_transfer();
+        let chain = ChainSpec {
+            chain_id: 713_715,
+            spec: SpecId::PRAGUE,
+            min_gas_price: 0,
+        };
+        for (nonce, receipts) in [(1, 1), (0, 0)] {
+            let balance = if nonce == 0 { 1 } else { 1_000_000 };
+            let mut state =
+                FlatState::with_account(0, sender, U256::from(balance), nonce, Vec::new(), [])
+                    .expect("state");
+            let output =
+                execute_block(&mut state, &block(vec![raw.clone()]), &chain).expect("rejection");
+            assert_eq!(output.receipts.len(), receipts, "nonce {nonce}");
+            if let [receipt] = output.receipts.as_slice() {
+                assert!(!receipt.status);
+                assert_eq!((receipt.gas_used, receipt.tx_index), (0, 0));
+            }
+        }
+    }
+
+    #[test]
     fn replayed_transaction_is_rejected_without_gas() {
         let (raw, sender) = signed_transfer();
         let mut state =
@@ -2273,10 +2334,8 @@ mod tests {
             },
         )
         .expect("transfer");
-        assert_eq!(output.receipts.len(), 2);
+        assert_eq!(output.receipts.len(), 1);
         assert!(output.receipts[0].status);
-        assert!(!output.receipts[1].status);
-        assert_eq!(output.receipts[1].gas_used, 0);
         assert_eq!(output.gas_used, output.receipts[0].gas_used);
         assert!(output
             .writes

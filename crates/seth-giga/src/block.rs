@@ -337,7 +337,7 @@ pub fn seal(
         .receipts
         .iter()
         // An executed transaction pays at least its intrinsic gas, so only a
-        // rejected one uses none; it consumed no nonce and has no receipt.
+        // stale one uses none; it consumed no nonce and is not hashed.
         .filter(|r| r.gas_used != 0)
         .map(|r| Receipt {
             success: r.status,

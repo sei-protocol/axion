@@ -6,8 +6,8 @@ use seth_executor::{Log, Receipt};
 
 use crate::storage::Result;
 
-/// An executed road. Rejected transactions are left out: they changed no
-/// state and have no receipt.
+/// An executed road. Rejected transactions are left out, except a stale one
+/// that has no earlier receipt: only it has a receipt.
 pub use seth_rpc::Block as Road;
 
 pub fn encode(road: &Road) -> Vec<u8> {

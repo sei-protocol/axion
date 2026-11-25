@@ -3858,12 +3858,53 @@ mod tests {
     /// repeated stale transaction cannot replace its earlier receipt.
     #[test]
     fn a_failed_history_read_is_an_error() {
+        use alloy_primitives::TxKind;
+
+        // The second transaction reuses the first one's nonce, so it is stale.
+        let sealed = |chain: &Chain| {
+            let gas_price = chain.network.evm.min_gas_price;
+            let key = k256::ecdsa::SigningKey::from_slice(&[1; 32]).unwrap();
+            let tx = |gas_limit| {
+                let tx = alloy_consensus::TxEip1559 {
+                    chain_id: chain.network.evm.chain_id,
+                    gas_limit,
+                    max_fee_per_gas: gas_price,
+                    max_priority_fee_per_gas: gas_price,
+                    to: TxKind::Call(Address::ZERO),
+                    ..Default::default()
+                };
+                sign_eip1559(&key, tx)
+            };
+            let block = Block {
+                height: chain.next,
+                timestamp: 1_700_000_000,
+                hash: [9; 32],
+                txs: vec![tx(21_000), tx(22_000)],
+            };
+            chain
+                .seal(chain.plan(decode(&chain.network, block)), None)
+                .0
+        };
+        let mut readable = chain();
+        readable.network.gas_limit = 30_000_000;
+        readable.extend(sealed(&readable)).unwrap();
+        let receipts = &readable.head.as_ref().unwrap().receipts;
+        assert_eq!(
+            receipts.iter().map(|r| r.gas_used == 0).collect::<Vec<_>>(),
+            [false, true]
+        );
+
         let temp = tempfile::tempdir().unwrap();
         let state = RedbStore::open(temp.path(), Retention::ALL).unwrap().0;
         let mut chain = chain();
+        chain.network.gas_limit = 30_000_000;
         chain.store = Some(Arc::new(storage::Split(state, Unreadable)));
         assert!(chain.find_transaction(&[1; 32]).is_err());
         assert!(seth_rpc::Chain::transaction(&chain, &[1; 32]).is_none());
+        let next = chain.next;
+        assert!(matches!(chain.extend(sealed(&chain)), Err(Halt::Fatal(_))));
+        assert!(chain.head.is_none());
+        assert_eq!(chain.next, next);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -1232,7 +1232,8 @@ fn gas_price(chain: &dyn Chain) -> u128 {
         .block(chain.head().number)
         .and_then(|head| head.base_fees.get(1..)?.iter().copied().max())
         .unwrap_or_default();
-    scheduled.max(u128::from(GAS_PRICE)).saturating_mul(110) / 100
+    let fee = scheduled.max(u128::from(GAS_PRICE));
+    fee.saturating_add(fee / 10)
 }
 
 fn quantity(value: impl std::fmt::LowerHex) -> Value {

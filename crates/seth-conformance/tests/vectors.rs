@@ -751,6 +751,18 @@ fn check_message(case: &Value) -> Result<(), String> {
         .ok_or_else(|| format!("output {}", hex::encode(got)))
 }
 
+fn check_prevrandao(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let field = |name: &str| input[name].as_u64().ok_or(format!("{name} missing"));
+    let nanos = u32::try_from(field("nanos")?).map_err(|e| e.to_string())?;
+    let actual = hex::encode(seth_giga::block::prevrandao(field("seconds")?, nanos));
+    let expected = case["output"].as_str().ok_or("output")?;
+    if actual != expected {
+        return Err(format!("{actual} != {expected}"));
+    }
+    Ok(())
+}
+
 fn check_ordering(case: &Value) -> Result<(), String> {
     let input = &case["input"];
     let mut txs = Vec::new();
@@ -831,6 +843,7 @@ fn vectors() {
                 "02" if stem == "02-messages" => check_message(case),
                 "03" if stem == "03-evm-only-execution" => check_evm_only(case),
                 "03" if stem == "03-ordering" => check_ordering(case),
+                "03" if stem == "03-prevrandao" => check_prevrandao(case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };
             if let Err(error) = result {

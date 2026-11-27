@@ -47,7 +47,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: sei-protocol/specs
-          ref: 2c28054c73d278a50c4ca247d615a934a37cf72d
+          ref: cd237eef2fa3bad1104db9a67daed9a58e515472
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
 

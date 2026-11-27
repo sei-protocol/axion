@@ -93,6 +93,7 @@ impl Node {
             hash: node.head.hash,
             parent_hash: [0; 32],
             timestamp: node.head.timestamp,
+            mix_hash: [0; 32],
             gas_limit,
             gas_used: 0,
             state_root: checksum,
@@ -251,6 +252,7 @@ impl Node {
             header.extend_from_slice(&receipt.tx_hash);
         }
         let parent_hash = self.head.hash;
+        let mix_hash = block.context.prevrandao;
         self.head = Head {
             number,
             hash: keccak256(&header).0,
@@ -278,6 +280,7 @@ impl Node {
             hash: self.head.hash,
             parent_hash,
             timestamp,
+            mix_hash,
             gas_limit: self.gas_limit,
             gas_used: output.gas_used,
             state_root: output.evm_lattice,

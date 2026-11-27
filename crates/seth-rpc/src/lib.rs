@@ -115,6 +115,8 @@ pub struct Block {
     pub hash: [u8; 32],
     pub parent_hash: [u8; 32],
     pub timestamp: u64,
+    /// `PREVRANDAO` of the block.
+    pub mix_hash: [u8; 32],
     pub gas_limit: u64,
     pub gas_used: u64,
     pub state_root: [u8; 32],
@@ -530,9 +532,11 @@ fn run(
 /// state runs in.
 fn head_env(chain: &dyn Chain) -> Env {
     let head = chain.head();
-    let parent_hash = chain
+    let (parent_hash, prevrandao) = chain
         .block(head.number)
-        .map_or(B256::ZERO, |block| B256::from(block.parent_hash));
+        .map_or((B256::ZERO, B256::ZERO), |block| {
+            (B256::from(block.parent_hash), B256::from(block.mix_hash))
+        });
     Env {
         chain_id: chain.chain().chain_id,
         spec: chain.chain().spec,
@@ -541,7 +545,7 @@ fn head_env(chain: &dyn Chain) -> Env {
         gas_limit: chain.gas_limit(),
         coinbase: Address::ZERO,
         base_fee: 0,
-        prevrandao: keccak256(head.timestamp.to_be_bytes()),
+        prevrandao,
         parent_hash,
     }
 }
@@ -1859,7 +1863,7 @@ fn block_json(block: &Block, full: bool) -> Value {
         "gasUsed": quantity(block.gas_used),
         "timestamp": quantity(block.timestamp),
         "baseFeePerGas": "0x0",
-        "mixHash": data(&[0; 32]),
+        "mixHash": data(&block.mix_hash),
         "transactions": (0..block.receipts.len())
             .map(|index| {
                 if full {
@@ -2028,6 +2032,7 @@ mod tests {
             hash: [1; 32],
             parent_hash: [0; 32],
             timestamp: 0,
+            mix_hash: [0; 32],
             gas_limit: 30_000_000,
             gas_used: 21_000,
             state_root: [0; 32],

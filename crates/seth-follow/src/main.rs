@@ -26,8 +26,8 @@ use seth_executor::{
 use seth_giga::apphash::Hash;
 use seth_giga::autobahn::{evm_genesis, Alloc};
 use seth_giga::block::{
-    apply, decode_with, plan, seal, seal_and_plan, Block, Decoded, ExecuteError, Network, Plan,
-    Seal, Tip,
+    apply, decode_with, plan, prevrandao, seal, seal_and_plan, Block, Decoded, ExecuteError,
+    Network, Plan, Seal, Tip,
 };
 use seth_giga::epochs::EpochParams;
 use seth_giga::governance;
@@ -295,6 +295,7 @@ impl Chain {
         let Planned {
             index,
             timestamp,
+            prevrandao,
             hash,
             txs,
             plan,
@@ -334,6 +335,7 @@ impl Chain {
         let sealed = Planned {
             index,
             timestamp,
+            prevrandao,
             hash,
             txs,
             plan: sealed,
@@ -360,6 +362,7 @@ impl Chain {
         let Planned {
             index,
             timestamp,
+            prevrandao,
             hash: block_hash,
             mut txs,
             plan,
@@ -430,6 +433,7 @@ impl Chain {
             hash: block_hash,
             parent_hash,
             timestamp,
+            mix_hash: prevrandao,
             gas_limit: self.network.gas_limit,
             gas_used: output.gas_used,
             state_root: executed.state_hash,
@@ -736,12 +740,17 @@ fn halt_for_upgrade(data: Option<&Path>, plan: &upgrade::Plan, block: u64) -> St
 /// The block a road orders, its lanes' transactions in order.
 fn road_block(road: RoadBlock) -> Result<Block> {
     let index = road.road.index();
-    let timestamp = road
+    let (timestamp, nanos) = road
         .road
         .header
         .timestamp
         .as_ref()
-        .and_then(|t| u64::try_from(t.seconds?).ok())
+        .and_then(|t| {
+            let nanos = u32::try_from(t.nanos?)
+                .ok()
+                .filter(|&n| n < 1_000_000_000)?;
+            Some((u64::try_from(t.seconds?).ok()?, nanos))
+        })
         .ok_or_else(|| invalid(format!("road {index} has no timestamp")))?;
     let txs = road
         .blocks
@@ -751,6 +760,7 @@ fn road_block(road: RoadBlock) -> Result<Block> {
     Ok(Block {
         height: index,
         timestamp,
+        prevrandao: prevrandao(timestamp, nanos),
         hash: road.road.hash,
         txs,
     })
@@ -914,6 +924,7 @@ fn decode_apart(
 struct Planned<P = Plan> {
     index: u64,
     timestamp: u64,
+    prevrandao: Hash,
     hash: Hash,
     txs: Vec<Vec<u8>>,
     plan: std::result::Result<P, ExecuteError>,
@@ -932,6 +943,7 @@ impl Planned {
         let Block {
             height,
             timestamp,
+            prevrandao,
             hash,
             ref txs,
         } = *road.block();
@@ -941,6 +953,7 @@ impl Planned {
         Planned {
             index: height,
             timestamp,
+            prevrandao,
             hash,
             txs,
             plan,
@@ -2638,6 +2651,7 @@ mod tests {
         let block = Block {
             height: 1,
             timestamp: 1,
+            prevrandao: [0; 32],
             hash: [1; 32],
             txs,
         };
@@ -2683,6 +2697,7 @@ mod tests {
             let block = Block {
                 height,
                 timestamp: 1_700_000_000 + height,
+                prevrandao: [0; 32],
                 hash: [height as u8; 32],
                 txs: vec![],
             };
@@ -3427,6 +3442,7 @@ mod tests {
         let block = |height| Block {
             height,
             timestamp: 1_700_000_000 + height,
+            prevrandao: [0; 32],
             hash: match height {
                 150 => snapshot::tests::golden_road_hash(),
                 _ => [height as u8; 32],
@@ -3593,6 +3609,7 @@ mod tests {
             Block {
                 height: due.height,
                 timestamp: env.timestamp + 1,
+                prevrandao: [0; 32],
                 hash: [9; 32],
                 txs: vec![],
             },
@@ -3655,6 +3672,7 @@ mod tests {
         let block = Block {
             height: number,
             timestamp: 1_700_000_000,
+            prevrandao: [0; 32],
             hash: [9; 32],
             txs: vec![tx],
         };
@@ -3889,6 +3907,7 @@ mod tests {
             let block = Block {
                 height: chain.next,
                 timestamp: 1_700_000_000,
+                prevrandao: [0; 32],
                 hash: [9; 32],
                 txs: vec![tx(21_000), tx(22_000)],
             };
@@ -4467,6 +4486,7 @@ mod tests {
         let block = |r: usize| Block {
             height: r as u64 + 1,
             timestamp: 1_700_000_000 + r as u64,
+            prevrandao: [0; 32],
             hash: [r as u8 + 1; 32],
             txs: roads[r].clone(),
         };

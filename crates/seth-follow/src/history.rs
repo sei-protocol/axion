@@ -204,7 +204,7 @@ pub(crate) mod tests {
             gas_limit: 30_000_000,
             gas_used: 42_000,
             state_root: [8; 32],
-            base_fees: Vec::new(),
+            base_fees: vec![1_000_000_000, u128::MAX],
             txs: vec![vec![1, 2, 3], vec![]],
             receipts: vec![receipt(0, vec![log]), receipt(1, vec![])],
         }

@@ -262,7 +262,7 @@ impl Published {
     /// Publishes `state`, which executed the roads below `next`, copying the
     /// account and code rows it holds in memory.
     pub fn reset(&self, state: &FlatState, next: u64) {
-        // A cursor that cannot be read admits nothing until the next road.
+        // A cursor that cannot be read refuses fee caps below u64::MAX until the next road.
         let base_fee = scheduled_base_fees(state.view())
             .map_or(u64::MAX, |fees| admission_base_fee(&fees).saturating_to());
         self.set_base_fee(base_fee);

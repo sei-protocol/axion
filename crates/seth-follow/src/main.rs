@@ -26,8 +26,8 @@ use seth_executor::{
 use seth_giga::apphash::Hash;
 use seth_giga::autobahn::{evm_genesis, Alloc};
 use seth_giga::block::{
-    apply, decode_with, plan, prevrandao, seal, seal_and_plan, Block, Decoded, ExecuteError,
-    Network, Plan, Seal, Tip,
+    admission_base_fee, apply, decode_with, plan, prevrandao, seal, seal_and_plan, Block, Decoded,
+    ExecuteError, Network, Plan, Seal, Tip,
 };
 use seth_giga::epochs::EpochParams;
 use seth_giga::governance;
@@ -437,6 +437,11 @@ impl Chain {
             gas_limit: self.network.gas_limit,
             gas_used: output.gas_used,
             state_root: executed.state_hash,
+            base_fees: executed
+                .base_fees
+                .iter()
+                .map(|f| f.saturating_to())
+                .collect(),
             txs,
             receipts,
         };
@@ -456,6 +461,8 @@ impl Chain {
         }
         self.next = index + 1;
         self.published.road(accounts, self.next);
+        self.published
+            .set_base_fee(admission_base_fee(&executed.base_fees).saturating_to());
         METRICS.next_road.store(self.next, Relaxed);
         METRICS.head_time.store(timestamp, Relaxed);
         Ok(())
@@ -3061,8 +3068,8 @@ mod tests {
             chain_id: Network::giga_testnet_0(1).evm.chain_id,
             nonce,
             gas_limit,
-            max_fee_per_gas: seth_giga::block::MIN_GAS_PRICE,
-            max_priority_fee_per_gas: seth_giga::block::MIN_GAS_PRICE,
+            max_fee_per_gas: u128::from(seth_rpc::GAS_PRICE),
+            max_priority_fee_per_gas: u128::from(seth_rpc::GAS_PRICE),
             to: alloy_primitives::TxKind::Call(Address::ZERO),
             ..Default::default()
         };
@@ -3090,7 +3097,7 @@ mod tests {
         let tx = TxLegacy {
             nonce,
             gas_limit: 21_000,
-            gas_price: seth_giga::block::MIN_GAS_PRICE,
+            gas_price: u128::from(seth_rpc::GAS_PRICE),
             to: alloy_primitives::TxKind::Call(Address::ZERO),
             ..Default::default()
         };
@@ -3204,7 +3211,7 @@ mod tests {
         };
         // `poor` pays for one transfer, not two.
         let poor = k256::ecdsa::SigningKey::from_slice(&[8; 32]).unwrap();
-        let cost = U256::from(21_000 * seth_giga::block::MIN_GAS_PRICE);
+        let cost = U256::from(21_000 * u128::from(seth_rpc::GAS_PRICE));
         let little = cost * U256::from(3) / U256::from(2);
         let poor_sender = seth_executor::admit(&transfer(&poor, 0), &chain.network.evm, 0)
             .unwrap()
@@ -3651,7 +3658,7 @@ mod tests {
                 .unwrap()
                 .expect("governance enabled"),
         ));
-        let gas_price = chain.network.evm.min_gas_price;
+        let gas_price = u128::from(seth_rpc::GAS_PRICE);
         let mut input = abi::selector("delegate(address)").to_vec();
         input.extend(abi::encode(&[abi::Token::Uint(U256::from(1))]));
         let key = k256::ecdsa::SigningKey::from_slice(&[1; 32]).unwrap();
@@ -3687,7 +3694,7 @@ mod tests {
         assert!(receipt.status);
         assert!(receipt.logs.is_empty());
         assert_eq!(chain.next, number + 1);
-        let app_hash = hex!("65e5c9935f790c56b374804d0914fd979047e9ed7f4b7bcfe472f232f222c353");
+        let app_hash = hex!("f0d80ed34dfcdc26c6eb07ec26257fbc09eaeb13e2a7621b41f27c2e69105526");
         chain.receive(number, app_hash).unwrap();
         assert_eq!(chain.checked, number);
     }
@@ -3891,7 +3898,7 @@ mod tests {
 
         // The second transaction reuses the first one's nonce, so it is stale.
         let sealed = |chain: &Chain| {
-            let gas_price = chain.network.evm.min_gas_price;
+            let gas_price = u128::from(seth_rpc::GAS_PRICE);
             let key = k256::ecdsa::SigningKey::from_slice(&[1; 32]).unwrap();
             let tx = |gas_limit| {
                 let tx = alloy_consensus::TxEip1559 {

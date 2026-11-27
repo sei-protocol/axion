@@ -702,7 +702,13 @@ pub(crate) mod tests {
             write(&storage_key(&a, &[1; 32]), &[2; 32]),
         ];
         state.apply(ROAD - 1, &writes).unwrap();
-        let cursor = cursor_value(ROAD, &[3; 32], &golden_road_hash(), GAS);
+        let cursor = cursor_value(
+            ROAD,
+            &[3; 32],
+            &golden_road_hash(),
+            GAS,
+            &seth_giga::base_fee::Rules::genesis_schedule(),
+        );
         state
             .apply_store(CURSOR_STORE, ROAD, &[write(CURSOR_KEY, &cursor)])
             .unwrap();

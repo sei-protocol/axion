@@ -55,7 +55,6 @@ impl Node {
         let chain = ChainSpec {
             chain_id: field("chain_id")?,
             spec: SpecId::PRAGUE,
-            min_gas_price: 0,
         };
         let gas_limit = field("gas_limit")?;
         let mut writes = Vec::new();
@@ -97,6 +96,7 @@ impl Node {
             gas_limit,
             gas_used: 0,
             state_root: checksum,
+            base_fees: Vec::new(),
             txs: Vec::new(),
             receipts: Vec::new(),
         });
@@ -284,6 +284,7 @@ impl Node {
             gas_limit: self.gas_limit,
             gas_used: output.gas_used,
             state_root: output.evm_lattice,
+            base_fees: Vec::new(),
             txs,
             receipts,
         });

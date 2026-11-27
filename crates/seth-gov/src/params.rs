@@ -1,4 +1,4 @@
-//! sei-chain's params contract at `0x1013`: gov's and staking's parameters,
+//! sei-chain's params contract at `0x1013`: gov's, staking's and the EVM's parameters,
 //! read by flat key and changed only by passed proposals.
 
 use alloy_primitives::{address, Address, U256};
@@ -68,6 +68,13 @@ pub struct Subspace {
     check: fn(&Values) -> Result<(), String>,
 }
 
+impl Param {
+    fn value_in(&self, word: &[u8; 32]) -> U256 {
+        let end = 32 - self.offset;
+        U256::from_be_slice(&word[end - self.kind.bits() / 8..end])
+    }
+}
+
 const fn param(key: &'static str, kind: Kind, slot: u64, offset: usize) -> Param {
     Param {
         key,
@@ -129,7 +136,31 @@ pub static STAKING: Subspace = Subspace {
     check: |v| Staking::from_values(v).validate(),
 };
 
-static SUBSPACES: [&Subspace; 2] = [&GOV, &STAKING];
+const MAX_INCREASE: &str = "KeyMaxDynamicBaseFeeUpwardAdjustment";
+const MAX_DECREASE: &str = "KeyMaxDynamicBaseFeeDownwardAdjustment";
+const MIN_FEE_PER_GAS: &str = "KeyMinFeePerGas";
+const BASE_FEE_LAG: &str = "KeyBaseFeeLag";
+
+/// The least downward base fee adjustment, 0.0001.
+const MIN_DECREASE: u64 = 100_000_000_000_000;
+pub const MAX_BASE_FEE_LAG: u32 = 16;
+
+pub static EVM: Subspace = Subspace {
+    name: "evm",
+    slot: 27,
+    params: &[
+        param(MAX_INCREASE, Kind::Dec, 0, 0),
+        Param {
+            least: MIN_DECREASE,
+            ..param(MAX_DECREASE, Kind::Dec, 1, 0)
+        },
+        param(MIN_FEE_PER_GAS, Kind::Dec, 2, 0),
+        param(BASE_FEE_LAG, Kind::Uint32, 3, 0),
+    ],
+    check: |v| Evm::from_values(v).validate(),
+};
+
+static SUBSPACES: [&Subspace; 3] = [&GOV, &STAKING, &EVM];
 
 /// The number of params across every subspace.
 pub fn key_count() -> usize {
@@ -149,9 +180,7 @@ impl Subspace {
     }
 
     fn get(&self, store: &mut Store<'_>, p: &Param) -> U256 {
-        let word = store.word(self.slot_of(p));
-        let end = 32 - p.offset;
-        U256::from_be_slice(&word[end - p.kind.bits() / 8..end])
+        p.value_in(&store.word(self.slot_of(p)))
     }
 
     fn set(&self, store: &mut Store<'_>, p: &Param, value: U256) {
@@ -531,6 +560,92 @@ pub fn write_gov(state: &mut dyn NativeState, gov: &Gov) -> Result<(), String> {
     let mut store = store(state);
     for (p, value) in GOV.params.iter().zip(values) {
         GOV.set(&mut store, p, value);
+    }
+    Ok(())
+}
+
+/// The base fee parameters, each adjustment and the minimum fee per gas
+/// scaled by 1e18.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Evm {
+    pub max_increase: U256,
+    pub max_decrease: U256,
+    pub min_fee_per_gas: U256,
+    pub base_fee_lag: u32,
+}
+
+impl Evm {
+    /// The params a network's first block writes: 0.6% each way, 1 gwei and
+    /// a lag of 2 blocks.
+    pub fn genesis() -> Self {
+        let adjustment = U256::from(6_000_000_000_000_000u64);
+        Evm {
+            max_increase: adjustment,
+            max_decrease: adjustment,
+            min_fee_per_gas: U256::from(1_000_000_000u64) * DEC_ONE,
+            base_fee_lag: 2,
+        }
+    }
+
+    fn from_values(v: &Values) -> Self {
+        let get = |key: &str| v[EVM.index(key.as_bytes()).expect("declared")];
+        Evm {
+            max_increase: get(MAX_INCREASE),
+            max_decrease: get(MAX_DECREASE),
+            min_fee_per_gas: get(MIN_FEE_PER_GAS),
+            base_fee_lag: get(BASE_FEE_LAG).saturating_to(),
+        }
+    }
+
+    fn values(&self) -> Values {
+        vec![
+            self.max_increase,
+            self.max_decrease,
+            self.min_fee_per_gas,
+            U256::from(self.base_fee_lag),
+        ]
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_increase.is_zero() || self.max_increase > DEC_ONE {
+            return Err(format!("{MAX_INCREASE} must be above 0 and at most 1"));
+        }
+        if self.max_decrease < U256::from(MIN_DECREASE) || self.max_decrease > DEC_ONE {
+            return Err(format!("{MAX_DECREASE} must be between 0.0001 and 1"));
+        }
+        if !(self.min_fee_per_gas % DEC_ONE).is_zero() {
+            return Err(format!("{MIN_FEE_PER_GAS} must be a whole number of wei"));
+        }
+        if !(1..=MAX_BASE_FEE_LAG).contains(&self.base_fee_lag) {
+            return Err(format!(
+                "{BASE_FEE_LAG} must be in 1..{MAX_BASE_FEE_LAG} blocks"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The evm params in the storage words `word` reads, or `None` before they
+/// are written.
+pub fn read_evm(mut word: impl FnMut(U256) -> [u8; 32]) -> Option<Evm> {
+    let values: Values = EVM
+        .params
+        .iter()
+        .map(|p| p.value_in(&word(EVM.slot_of(p))))
+        .collect();
+    let evm = Evm::from_values(&values);
+    (!evm.max_increase.is_zero()).then_some(evm)
+}
+
+pub fn write_evm(state: &mut dyn NativeState, evm: &Evm) -> Result<(), String> {
+    let mut store = store(state);
+    if read_evm(|slot| store.word(slot)).is_some() {
+        return Err("evm's params are already written".into());
+    }
+    let values = evm.values();
+    EVM.validate(&values)?;
+    for (p, value) in EVM.params.iter().zip(values) {
+        EVM.set(&mut store, p, value);
     }
     Ok(())
 }

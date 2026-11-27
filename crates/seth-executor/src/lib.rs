@@ -38,8 +38,6 @@ const CODE_PREFIX: &[u8] = b"evm/\x07";
 pub struct ChainSpec {
     pub chain_id: u64,
     pub spec: SpecId,
-    /// Minimum effective gas price in wei; a transaction below it invalidates the block.
-    pub min_gas_price: u128,
 }
 
 /// A stored row: its database and value.
@@ -1007,7 +1005,7 @@ impl BlockOutput {
 pub enum InvalidTx {
     Decode(String),
     WrongChainId { have: u64, want: u64 },
-    GasPriceBelowMinimum { effective: u128, minimum: u128 },
+    FeeCapBelowBaseFee { fee_cap: u128, base_fee: u64 },
     Ethereum(String),
 }
 
@@ -1141,12 +1139,11 @@ pub fn decode_block_with(
     }
 }
 
-/// Decodes a transaction offered for a block at `base_fee` and checks it by
-/// the rules that make a block holding it invalid, so a transaction it admits
-/// can at worst be rejected when the block executes.
+/// Decodes a transaction offered for blocks at up to `base_fee`, refusing
+/// one that would make a block invalid or whose fee cap is below `base_fee`.
 pub fn admit(raw: &[u8], chain: &ChainSpec, base_fee: u64) -> Result<DecodedTx, BlockError> {
     let tx = decode_tx(0, raw, chain, Path::Admission, &|_| None)?;
-    check_gas_price(0, &tx, base_fee, chain)?;
+    check_fee_cap(&tx, base_fee)?;
     Ok(tx)
 }
 
@@ -1158,7 +1155,7 @@ pub fn admit_decoded(
     base_fee: u64,
 ) -> Result<DecodedTx, BlockError> {
     let tx = validate_decoded(0, tx, chain)?;
-    check_gas_price(0, &tx, base_fee, chain)?;
+    check_fee_cap(&tx, base_fee)?;
     Ok(tx)
 }
 
@@ -1188,9 +1185,6 @@ pub fn plan_decoded(
         prevrandao: B256::from(context.prevrandao),
         parent_hash: B256::from(context.parent_hash),
     };
-    for (index, tx) in decoded.iter().enumerate() {
-        check_gas_price(index, tx, env.base_fee, chain)?;
-    }
     let pre = WithAbsent { state, absent };
     let begun = seth_engine::begin_block(&env, &pre, natives).map_err(BlockError::Engine)?;
     let over = Overlay {
@@ -1309,21 +1303,13 @@ fn decode_tx(
     validate_decoded(index, tx, chain)
 }
 
-fn check_gas_price(
-    index: usize,
-    tx: &DecodedTx,
-    base_fee: u64,
-    chain: &ChainSpec,
-) -> Result<(), BlockError> {
-    let effective = effective_gas_price(tx, base_fee);
-    if effective < chain.min_gas_price {
+fn check_fee_cap(tx: &DecodedTx, base_fee: u64) -> Result<(), BlockError> {
+    let fee_cap = tx.max_fee_per_gas();
+    if fee_cap < u128::from(base_fee) {
         return Err(invalid(
-            index,
+            0,
             tx,
-            InvalidTx::GasPriceBelowMinimum {
-                effective,
-                minimum: chain.min_gas_price,
-            },
+            InvalidTx::FeeCapBelowBaseFee { fee_cap, base_fee },
         ));
     }
     Ok(())
@@ -2059,24 +2045,24 @@ mod tests {
     #[test]
     fn admits_what_a_block_may_hold() {
         let (raw, _) = signed_transfer();
-        let chain = |chain_id, min_gas_price| ChainSpec {
+        let chain = |chain_id| ChainSpec {
             chain_id,
             spec: SpecId::PRAGUE,
-            min_gas_price,
         };
-        assert!(admit(&raw, &chain(713_715, 0), 0).is_ok());
-        assert!(admit(&raw, &chain(713_715, 6), 5).is_ok());
-        assert!(admit(&raw, &chain(713_715, 2), 0).is_err());
-        assert!(admit(&raw, &chain(1, 0), 0).is_err());
-        assert!(admit(&[0x02], &chain(713_715, 0), 0).is_err());
+        let cap = seth_evm_tx::decode(&raw).unwrap().max_fee_per_gas() as u64;
+        assert!(admit(&raw, &chain(713_715), 0).is_ok());
+        assert!(admit(&raw, &chain(713_715), cap).is_ok());
+        assert!(admit(&raw, &chain(713_715), cap + 1).is_err());
+        assert!(admit(&raw, &chain(1), 0).is_err());
+        assert!(admit(&[0x02], &chain(713_715), 0).is_err());
         let decoded = || DecodedTx {
             sender: [9; 20],
             ..seth_evm_tx::decode(&raw).unwrap()
         };
-        let admitted = admit_decoded(decoded(), &chain(713_715, 0), 0).unwrap();
+        let admitted = admit_decoded(decoded(), &chain(713_715), 0).unwrap();
         assert_eq!(admitted.sender, [9; 20]);
-        assert!(admit_decoded(decoded(), &chain(713_715, 2), 0).is_err());
-        assert!(admit_decoded(decoded(), &chain(1, 0), 0).is_err());
+        assert!(admit_decoded(decoded(), &chain(713_715), cap + 1).is_err());
+        assert!(admit_decoded(decoded(), &chain(1), 0).is_err());
     }
 
     #[test]
@@ -2086,7 +2072,6 @@ mod tests {
         let chain = ChainSpec {
             chain_id: 713_715,
             spec: SpecId::PRAGUE,
-            min_gas_price: 0,
         };
         let txs = [raw];
         let known = |h: &[u8; 32]| (*h == hash).then_some([9; 20]);
@@ -2220,7 +2205,6 @@ mod tests {
             &ChainSpec {
                 chain_id: 713_715,
                 spec: SpecId::PRAGUE,
-                min_gas_price: 0,
             },
         )
         .expect("clear delegation");
@@ -2250,7 +2234,6 @@ mod tests {
             &ChainSpec {
                 chain_id: 713_715,
                 spec: SpecId::PRAGUE,
-                min_gas_price: 0,
             },
         )
         .expect("empty block");
@@ -2279,7 +2262,6 @@ mod tests {
         let chain = ChainSpec {
             chain_id: 713_715,
             spec: SpecId::PRAGUE,
-            min_gas_price: 0,
         };
         let error = execute_block(&mut state, &block(vec![raw.clone()]), &chain).unwrap_err();
         assert!(
@@ -2300,7 +2282,6 @@ mod tests {
         let chain = ChainSpec {
             chain_id: 713_715,
             spec: SpecId::PRAGUE,
-            min_gas_price: 0,
         };
         for (nonce, receipts) in [(1, 1), (0, 0)] {
             let balance = if nonce == 0 { 1 } else { 1_000_000 };
@@ -2330,7 +2311,6 @@ mod tests {
             &ChainSpec {
                 chain_id: 713_715,
                 spec: SpecId::PRAGUE,
-                min_gas_price: 0,
             },
         )
         .expect("transfer");
@@ -2389,7 +2369,6 @@ mod tests {
             &ChainSpec {
                 chain_id: 713_715,
                 spec: SpecId::PRAGUE,
-                min_gas_price: 0,
             },
         )
         .expect("creation");
@@ -2414,7 +2393,6 @@ mod tests {
             &ChainSpec {
                 chain_id: 713_715,
                 spec: SpecId::PRAGUE,
-                min_gas_price: 0,
             },
         )
         .expect("transfer");
@@ -2443,7 +2421,6 @@ mod tests {
         let chain = ChainSpec {
             chain_id: 713_715,
             spec: SpecId::PRAGUE,
-            min_gas_price: 0,
         };
         let mut first_state = initial.clone();
         let mut second_state = initial;

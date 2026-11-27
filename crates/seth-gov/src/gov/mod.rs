@@ -100,6 +100,7 @@ pub fn write_genesis(
         return Ok(());
     }
     params::write_gov(state, &genesis.params)?;
+    params::write_evm(state, &params::Evm::genesis())?;
     if genesis.starting_proposal_id != 0 {
         let mut g = GovStore::new(state);
         if g.last_proposal_id() != 0 {

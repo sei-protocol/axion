@@ -7,7 +7,8 @@
 //!
 //! - App hash in sei-chain's `apphash_spec.md` format with app chain ID 0, a
 //!   BUD hash and a receipt hash without rejected transactions (spec 2.6 OPEN).
-//! - The `evmonly/cursor` row and its SHA-256 hash chain, written every block.
+//! - The `evmonly/cursor` row with its SHA-256 hash chain and base fee
+//!   schedule, written every block.
 //! - Accounts with no state read as 2^200 wei unless autobahn.json sets
 //!   `evm_alloc` ([`block::Network`], [`autobahn`]).
 //! - Lane-header order with every occurrence kept instead of SIP-6 ordering
@@ -24,6 +25,7 @@
 
 pub mod apphash;
 pub mod autobahn;
+pub mod base_fee;
 pub mod block;
 pub mod cursor;
 pub mod epochs;

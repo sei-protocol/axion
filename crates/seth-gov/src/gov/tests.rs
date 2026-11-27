@@ -418,9 +418,9 @@ fn a_proposal_holds_one_change_per_declared_param() {
             (b"t".to_vec(), b"d".to_vec(), false, vec![change; n]).abi_encode_params(),
         )
     };
-    let too_many = |outcome: NativeOutcome| matches!(outcome, NativeOutcome::Revert(ref out) if String::from_utf8_lossy(out).contains("too many param changes: max 15"));
-    assert!(!too_many(chain.call(voter(0), E18, &submit(15))));
-    assert!(too_many(chain.call(voter(0), E18, &submit(16))));
+    let too_many = |outcome: NativeOutcome| matches!(outcome, NativeOutcome::Revert(ref out) if String::from_utf8_lossy(out).contains("too many param changes: max 19"));
+    assert!(!too_many(chain.call(voter(0), E18, &submit(19))));
+    assert!(too_many(chain.call(voter(0), E18, &submit(20))));
 }
 
 #[test]

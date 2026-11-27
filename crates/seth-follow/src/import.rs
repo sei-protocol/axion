@@ -10,7 +10,7 @@ use std::path::Path;
 use seth_executor::Row;
 use seth_giga::apphash::Hash;
 use seth_giga::block::Tip;
-use seth_giga::cursor::{CURSOR_KEY, CURSOR_STORE};
+use seth_giga::cursor::{cursor_base_fees, CURSOR_KEY, CURSOR_STORE};
 use seth_lthash::LtHash;
 use seth_state_layout::flat::{self, database_name, Database, Kind};
 
@@ -109,7 +109,7 @@ pub(crate) struct Checker {
     pub rows: u64,
     /// The bytes of the keys and values of the rows.
     pub bytes: u64,
-    cursor: Option<[u8; 80]>,
+    cursor: Option<Vec<u8>>,
 }
 
 impl Checker {
@@ -145,7 +145,8 @@ impl Checker {
             return Err(format!("malformed {} row", database_name(database)).into());
         }
         if key == flat::physical_key(CURSOR_STORE, CURSOR_KEY).1 {
-            self.cursor = Some(value[9..].try_into().map_err(|_| "malformed cursor row")?);
+            cursor_base_fees(&value[9..]).ok_or("malformed cursor row")?;
+            self.cursor = Some(value[9..].to_vec());
         }
         self.lattice.update(&key, None, Some(&value));
         self.rows += 1;
@@ -163,7 +164,7 @@ impl Checker {
         block_hash: Option<Hash>,
     ) -> Result<()> {
         let road = self.road;
-        let cursor = self.cursor.ok_or("no cursor row")?;
+        let cursor = self.cursor.as_deref().ok_or("no cursor row")?;
         let field = |at: usize| u64::from_be_bytes(cursor[at..at + 8].try_into().unwrap());
         if field(0) != road {
             return Err(format!("cursor at height {}, state at road {road}", field(0)).into());
@@ -312,7 +313,13 @@ mod tests {
         state
             .apply(2, &[write(&storage_key(&a, &[1; 32]), &[2; 32])])
             .unwrap();
-        let cursor = cursor_value(2, &[3; 32], &[4; 32], GAS);
+        let cursor = cursor_value(
+            2,
+            &[3; 32],
+            &[4; 32],
+            GAS,
+            &seth_giga::base_fee::Rules::genesis_schedule(),
+        );
         state
             .apply_store(CURSOR_STORE, 2, &[write(CURSOR_KEY, &cursor)])
             .unwrap();

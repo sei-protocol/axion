@@ -1,6 +1,7 @@
 //! The `evmonly/cursor` misc row, and the internal hash chain sei-chain's
 //! EVM-only app keeps in it. The chain feeds the state hash through that row.
 
+use alloy_primitives::U256;
 use rayon::prelude::*;
 use seth_state_layout::flat::{kind, Kind, Write};
 use sha2::{Digest, Sha256};
@@ -21,14 +22,36 @@ const CHANGESET_NAME: &[u8] = b"evmonly-memory";
 /// Writes serialized by one task before they are hashed in order.
 const ENCODE_CHUNK: usize = 1024;
 
-/// The cursor row: `be64(height) || hash || block_hash || be64(gas_limit)`.
-pub fn cursor_value(height: u64, hash: &Hash, block_hash: &Hash, gas_limit: u64) -> [u8; 80] {
-    let mut out = [0; 80];
-    out[..8].copy_from_slice(&height.to_be_bytes());
-    out[8..40].copy_from_slice(hash);
-    out[40..72].copy_from_slice(block_hash);
-    out[72..].copy_from_slice(&gas_limit.to_be_bytes());
+const CURSOR_HEADER: usize = 80;
+
+/// The cursor row: `be64(height) || hash || block_hash || be64(gas_limit)`,
+/// then each of `base_fees` as 32 big-endian bytes.
+pub fn cursor_value(
+    height: u64,
+    hash: &Hash,
+    block_hash: &Hash,
+    gas_limit: u64,
+    base_fees: &[U256],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(CURSOR_HEADER + 32 * base_fees.len());
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(hash);
+    out.extend_from_slice(block_hash);
+    out.extend_from_slice(&gas_limit.to_be_bytes());
+    for fee in base_fees {
+        out.extend_from_slice(&fee.to_be_bytes::<32>());
+    }
     out
+}
+
+/// The base fee schedule of a cursor row, or `None` if the row does not hold
+/// 2 to 17 base fees.
+pub fn cursor_base_fees(value: &[u8]) -> Option<Vec<U256>> {
+    let fees = value.get(CURSOR_HEADER..)?;
+    if fees.len() % 32 != 0 || !(2..=17).contains(&(fees.len() / 32)) {
+        return None;
+    }
+    Some(fees.chunks(32).map(U256::from_be_slice).collect())
 }
 
 /// sei-chain's `hashEVMOnlyResult` over a block's logical `evm` writes, which
@@ -37,6 +60,7 @@ pub fn legacy_hash(
     previous: &Hash,
     height: u64,
     block_hash: &Hash,
+    base_fee: &U256,
     gas_used: u64,
     writes: &[Write],
 ) -> Hash {
@@ -44,6 +68,7 @@ pub fn legacy_hash(
     h.update(previous);
     h.update(height.to_be_bytes());
     h.update(block_hash);
+    h.update(base_fee.to_be_bytes::<32>());
     h.update(gas_used.to_be_bytes());
     sized(&mut h, CHANGESET_NAME);
     for (logical, memory) in [
@@ -96,7 +121,7 @@ fn sized(h: &mut Sha256, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use seth_state_layout::{balance_key, code_hash_key, code_key, nonce_key, storage_key};
+    use seth_state_layout::{balance_key, storage_key};
 
     fn write(key: &[u8], value: Option<&[u8]>) -> Write {
         Write {
@@ -111,36 +136,14 @@ mod tests {
         out
     }
 
-    /// Vectors from sei-chain's `hashEVMOnlyResult`: a balance change, a
-    /// balance drained to zero, code set with a nonce bump, code removed, a
-    /// storage set and a storage delete.
+    /// The specs' `no writes` vector, from sei-chain's `hashEVMOnlyResult`;
+    /// `seth-conformance` checks the others.
     #[test]
     fn legacy_hash_matches_sei_chain() {
-        let addr = |b: u8| {
-            let mut a = [0; 20];
-            a[0] = b;
-            a
-        };
-        let (a, b, c, d) = (addr(0x11), addr(0x22), addr(0x33), addr(0x44));
-        let writes = [
-            write(&storage_key(&c, &word(1)), Some(&word(7))),
-            write(&storage_key(&c, &word(2)), None),
-            write(&code_key(&c), Some(&[0x60, 0x00])),
-            write(&code_key(&d), None),
-            write(&code_hash_key(&c), Some(&[0xcc; 32])),
-            write(&nonce_key(&a), Some(&1u64.to_be_bytes())),
-            write(&nonce_key(&c), Some(&1u64.to_be_bytes())),
-            write(&balance_key(&a), Some(&word(5))),
-            write(&balance_key(&b), None),
-        ];
-        let (prev, block) = ([0xaa; 32], [0xbb; 32]);
+        let gwei = U256::from(1_000_000_000u64);
         assert_eq!(
-            hex::encode(legacy_hash(&prev, 7, &block, 21000, &writes)),
-            "356d5aca93a5f6a54f7be15140c760101147e10f7046a83c4f6826055df9c016"
-        );
-        assert_eq!(
-            hex::encode(legacy_hash(&prev, 7, &block, 0, &[])),
-            "6ad1116f869e7d8f668981d9b064acebc926ddb1f28ec76fb9f1d18b7d8b43c2"
+            hex::encode(legacy_hash(&[0xaa; 32], 7, &[0xbb; 32], &gwei, 0, &[])),
+            "4f35071abe06f8f2d4df20d66257f1169c97230708bef8dd98a7e0ae1149baef"
         );
     }
 
@@ -161,6 +164,7 @@ mod tests {
         h.update([0xaa; 32]);
         h.update(7u64.to_be_bytes());
         h.update([0xbb; 32]);
+        h.update([0xcc; 32]);
         h.update(0u64.to_be_bytes());
         sized(&mut h, CHANGESET_NAME);
         for (logical, memory) in [(Kind::Balance, 1), (Kind::Storage, 4)] {
@@ -172,17 +176,28 @@ mod tests {
         }
         let expected: Hash = h.finalize().into();
         assert_eq!(
-            legacy_hash(&[0xaa; 32], 7, &[0xbb; 32], 0, &writes),
+            legacy_hash(
+                &[0xaa; 32],
+                7,
+                &[0xbb; 32],
+                &U256::from_be_bytes([0xcc; 32]),
+                0,
+                &writes
+            ),
             expected
         );
     }
 
     #[test]
     fn cursor_layout() {
-        let row = cursor_value(0x0102, &[0xaa; 32], &[0xbb; 32], 30_000_000);
+        let fees = [U256::from(7), U256::MAX];
+        let row = cursor_value(0x0102, &[0xaa; 32], &[0xbb; 32], 30_000_000, &fees);
         assert_eq!(row[..8], 0x0102u64.to_be_bytes());
         assert_eq!(row[8..40], [0xaa; 32]);
         assert_eq!(row[40..72], [0xbb; 32]);
-        assert_eq!(row[72..], 30_000_000u64.to_be_bytes());
+        assert_eq!(row[72..80], 30_000_000u64.to_be_bytes());
+        assert_eq!(cursor_base_fees(&row), Some(fees.to_vec()));
+        assert_eq!(cursor_base_fees(&row[..row.len() - 32]), None);
+        assert_eq!(cursor_base_fees(&row[..row.len() - 1]), None);
     }
 }

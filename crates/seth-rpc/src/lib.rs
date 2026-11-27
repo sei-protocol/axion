@@ -118,8 +118,21 @@ pub struct Block {
     pub gas_limit: u64,
     pub gas_used: u64,
     pub state_root: [u8; 32],
+    /// The base fee schedule after the block: its own base fee, then those
+    /// of the blocks after it.
+    pub base_fees: Vec<u128>,
     pub txs: Vec<Vec<u8>>,
     pub receipts: Vec<Receipt>,
+}
+
+impl Block {
+    pub fn base_fee(&self) -> u128 {
+        self.base_fees.first().copied().unwrap_or_default()
+    }
+
+    pub fn next_base_fee(&self) -> u128 {
+        self.base_fees.get(1).copied().unwrap_or_default()
+    }
 }
 
 /// Admits transactions and reads the head state's nonces and balances
@@ -646,7 +659,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         ("eth_blockNumber", |node, _| {
             Ok(quantity(node.head().number))
         }),
-        ("eth_gasPrice", |_, _| Ok(quantity(GAS_PRICE))),
+        ("eth_gasPrice", |node, _| Ok(quantity(gas_price(node)))),
         ("eth_maxPriorityFeePerGas", |_, _| Ok(quantity(GAS_PRICE))),
         ("eth_getCode", |node, args| {
             let address = address(arg(args, 0)?)?;
@@ -1212,6 +1225,16 @@ fn count(value: &Value) -> Result<u64, ErrorObjectOwned> {
         .ok_or_else(|| failed(format!("bad transaction count {value}")))
 }
 
+/// 110% of the least gas price a transaction admitted now pays: the highest
+/// base fee the head schedules, and at least [`GAS_PRICE`].
+fn gas_price(chain: &dyn Chain) -> u128 {
+    let scheduled = chain
+        .block(chain.head().number)
+        .and_then(|head| head.base_fees.get(1..)?.iter().copied().max())
+        .unwrap_or_default();
+    scheduled.max(u128::from(GAS_PRICE)).saturating_mul(110) / 100
+}
+
 fn quantity(value: impl std::fmt::LowerHex) -> Value {
     json!(format!("{value:#x}"))
 }
@@ -1477,7 +1500,7 @@ fn fee_history<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> RpcResult {
     };
     let count = count.clamp(1, 1_024).min(newest + 1);
     let mut oldest = None;
-    let mut ratios = Vec::new();
+    let (mut ratios, mut base_fees, mut next) = (Vec::new(), Vec::new(), 0);
     for number in newest + 1 - count..=newest {
         let chain = rpc.chain();
         let Some(block) = chain.block(number) else {
@@ -1485,10 +1508,13 @@ fn fee_history<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> RpcResult {
         };
         oldest.get_or_insert(block.number);
         ratios.push(block.gas_used as f64 / block.gas_limit as f64);
+        base_fees.push(quantity(block.base_fee()));
+        next = block.next_base_fee();
     }
+    base_fees.push(quantity(next));
     Ok(json!({
         "oldestBlock": quantity(oldest.unwrap_or(newest + 1)),
-        "baseFeePerGas": vec!["0x0"; ratios.len() + 1],
+        "baseFeePerGas": base_fees,
         "gasUsedRatio": ratios,
         "reward": vec![vec![quantity(GAS_PRICE); percentiles]; ratios.len()],
     }))
@@ -1858,7 +1884,7 @@ fn block_json(block: &Block, full: bool) -> Value {
         "gasLimit": quantity(block.gas_limit),
         "gasUsed": quantity(block.gas_used),
         "timestamp": quantity(block.timestamp),
-        "baseFeePerGas": "0x0",
+        "baseFeePerGas": quantity(block.base_fee()),
         "mixHash": data(&[0; 32]),
         "transactions": (0..block.receipts.len())
             .map(|index| {
@@ -2031,6 +2057,7 @@ mod tests {
             gas_limit: 30_000_000,
             gas_used: 21_000,
             state_root: [0; 32],
+            base_fees: Vec::new(),
             txs: vec![raw],
             receipts: vec![receipt],
         };

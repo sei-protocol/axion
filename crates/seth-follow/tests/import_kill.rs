@@ -34,7 +34,13 @@ fn dump(dir: &Path) {
     state
         .apply(2, &[write(&storage_key(&a, &[1; 32]), &[2; 32])])
         .unwrap();
-    let cursor = cursor_value(2, &[3; 32], &[4; 32], GAS.parse().unwrap());
+    let cursor = cursor_value(
+        2,
+        &[3; 32],
+        &[4; 32],
+        GAS.parse().unwrap(),
+        &seth_giga::base_fee::Rules::genesis_schedule(),
+    );
     state
         .apply_store(CURSOR_STORE, 2, &[write(CURSOR_KEY, &cursor)])
         .unwrap();

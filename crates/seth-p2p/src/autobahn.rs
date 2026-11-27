@@ -89,6 +89,9 @@ pub struct RoadBlockHeader {
     pub epoch_index: Option<u64>,
     #[prost(uint64, optional, tag = "5")]
     pub index: Option<u64>,
+    /// The hash of the previous road's header; absent on the first road.
+    #[prost(bytes = "vec", optional, tag = "6")]
+    pub parent_hash: Option<Vec<u8>>,
 }
 
 #[derive(Clone, PartialEq, Message)]

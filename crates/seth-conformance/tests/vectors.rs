@@ -4,7 +4,10 @@ use serde_json::Value;
 use seth_conformance::{evm_only_input, fixed_hex, hex_value, receipted_tx_hashes};
 use seth_crypto::{evm_address, public_keys};
 use seth_executor::{execute_block, FlatState};
+use seth_giga::base_fee::Rules;
+use seth_giga::cursor::{cursor_value, legacy_hash};
 use seth_giga::epochs::{EpochParams, Registry};
+use seth_gov::params::Evm;
 use seth_p2p::autobahn::{self as ab, msg_hash, Consensus, MsgKind};
 use seth_p2p::giga;
 use seth_state_layout::flat::{self, Entries, Write};
@@ -13,6 +16,103 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
 };
+
+fn decimal(value: &Value) -> Result<U256, String> {
+    value
+        .as_str()
+        .ok_or("decimal missing")?
+        .parse()
+        .map_err(|e| format!("{e:?}"))
+}
+
+fn u64_of(value: &Value) -> Result<u64, String> {
+    value.as_u64().ok_or_else(|| "integer missing".to_owned())
+}
+
+fn check_execution_hash(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let block_hash = fixed_hex(&input["block_hash"], "block_hash")?;
+    let height = u64_of(&input["height"])?;
+    let got = if case["computes"] == "cursor" {
+        let base_fees = input["base_fees"]
+            .as_array()
+            .ok_or("base_fees missing")?
+            .iter()
+            .map(decimal)
+            .collect::<Result<Vec<_>, _>>()?;
+        let hash = fixed_hex(&input["execution_hash"], "execution_hash")?;
+        let gas_limit = u64_of(&input["gas_limit"])?;
+        cursor_value(height, &hash, &block_hash, gas_limit, &base_fees)
+    } else {
+        let mut writes = Vec::new();
+        for w in input["writes"].as_array().ok_or("writes missing")? {
+            let address = fixed_hex(&w["address"], "address")?;
+            let key = match w["kind"].as_str() {
+                Some("balance") => seth_state_layout::balance_key(&address).to_vec(),
+                Some("nonce") => seth_state_layout::nonce_key(&address).to_vec(),
+                Some("code") => seth_state_layout::code_key(&address).to_vec(),
+                Some("storage") => {
+                    seth_state_layout::storage_key(&address, &fixed_hex(&w["slot"], "slot")?)
+                        .to_vec()
+                }
+                other => return Err(format!("unknown write kind {other:?}")),
+            };
+            let value = match &w["value"] {
+                Value::Null => None,
+                value => Some(hex_value(value)?),
+            };
+            writes.push(Write { key, value });
+        }
+        legacy_hash(
+            &fixed_hex(&input["previous"], "previous")?,
+            height,
+            &block_hash,
+            &U256::from_be_bytes(fixed_hex::<32>(&input["base_fee"], "base_fee")?),
+            u64_of(&input["gas_used"])?,
+            &writes,
+        )
+        .to_vec()
+    };
+    let want = hex_value(&case["output"])?;
+    (got == want)
+        .then_some(())
+        .ok_or_else(|| format!("got {}", hex::encode(got)))
+}
+
+fn check_base_fee(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let rules = Rules::of(&Evm {
+        max_increase: decimal(&input["max_increase"])?,
+        max_decrease: decimal(&input["max_decrease"])?,
+        min_fee_per_gas: decimal(&input["min_base_fee"])? * U256::from(10u64).pow(U256::from(18)),
+        base_fee_lag: input["lag"].as_u64().unwrap_or(1) as u32,
+    });
+    let (used, limit) = (u64_of(&input["gas_used"])?, u64_of(&input["gas_limit"])?);
+    let got = if case["computes"] == "base_fee_schedule" {
+        let scheduled = input["base_fees"]
+            .as_array()
+            .ok_or("base_fees missing")?
+            .iter()
+            .map(decimal)
+            .collect::<Result<Vec<_>, _>>()?;
+        Value::from(
+            rules
+                .schedule(&scheduled, used, limit)
+                .iter()
+                .map(U256::to_string)
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        Value::from(
+            rules
+                .next(decimal(&input["base_fee"])?, used, limit)
+                .to_string(),
+        )
+    };
+    (got == case["output"])
+        .then_some(())
+        .ok_or_else(|| format!("got {got}"))
+}
 
 fn check_evm_only(case: &Value) -> Result<(), String> {
     let output = &case["output"];
@@ -500,6 +600,7 @@ fn road_header(v: &Value) -> Built<ab::RoadBlockHeader> {
         lane_ranges: many(v, "lane_ranges", lane_range)?,
         epoch_index: opt(v, "epoch_index", json_u64)?,
         index: opt(v, "height", json_u64)?,
+        parent_hash: opt(v, "parent_hash", hex_value)?,
     })
 }
 
@@ -828,9 +929,11 @@ fn vectors() {
                     check_lthash_evm_state(case, &mut evm_states)
                 }
                 "02" if stem == "02-epoch-registry" => check_epoch_registry(case),
+                "02" if stem == "02-execution-hash" => check_execution_hash(case),
                 "02" if stem == "02-messages" => check_message(case),
                 "03" if stem == "03-evm-only-execution" => check_evm_only(case),
                 "03" if stem == "03-ordering" => check_ordering(case),
+                "03" if stem == "03-base-fee" => check_base_fee(case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };
             if let Err(error) = result {

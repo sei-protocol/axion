@@ -269,7 +269,6 @@ fn chain() -> ChainSpec {
     ChainSpec {
         chain_id: CHAIN_ID,
         spec: SpecId::PRAGUE,
-        min_gas_price: 0,
     }
 }
 

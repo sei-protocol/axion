@@ -324,7 +324,7 @@ mod tests {
             length: LENGTH,
             weights: vec![([1; 32], 4)],
         };
-        let row = params.after(None, 5 + LENGTH - 1).unwrap().unwrap();
+        let row = params.after(None, 5 + LENGTH - 1, || Ok(Vec::new())).unwrap().unwrap();
         r.record(&row).unwrap();
         assert_eq!((weight(&r, 1), weight(&r, 2)), (Some(4), Some(4)));
         let other = seth_giga::epochs::EpochParams {

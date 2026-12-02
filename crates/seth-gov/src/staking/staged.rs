@@ -58,7 +58,7 @@ impl StagedOperation {
 }
 
 /// Charges the call the staging gas of `op`'s work, queues `op` to take effect
-/// at the end of the current epoch, and returns that epoch.
+/// at the end of the next epoch, and returns that epoch.
 pub fn stage(
     block: Block,
     st: &mut StakingStore<'_>,

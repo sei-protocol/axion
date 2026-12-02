@@ -488,6 +488,98 @@ fn field_bytes(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
 mod tests {
     use super::*;
 
+    use std::collections::HashMap;
+
+    use alloy_primitives::{Address, Bytes, Log, B256};
+    use seth_engine::NativeState;
+    use seth_gov::staking::storage::StakingStore;
+    use seth_gov::staking::BondedValidator;
+
+    /// Storage alone, as staking's epoch snapshot needs.
+    #[derive(Default)]
+    struct Slots(HashMap<U256, U256>);
+
+    impl NativeState for Slots {
+        fn balance(&mut self, _: Address) -> U256 {
+            unimplemented!()
+        }
+        fn add_balance(&mut self, _: Address, _: U256) {
+            unimplemented!()
+        }
+        fn sub_balance(&mut self, _: Address, _: U256) -> bool {
+            unimplemented!()
+        }
+        fn nonce(&mut self, _: Address) -> u64 {
+            unimplemented!()
+        }
+        fn set_nonce(&mut self, _: Address, _: u64) {
+            unimplemented!()
+        }
+        fn set_code(&mut self, _: Address, _: Bytes) {
+            unimplemented!()
+        }
+        fn code(&mut self, _: Address) -> Bytes {
+            unimplemented!()
+        }
+        fn storage(&mut self, _: Address, slot: U256) -> U256 {
+            self.0.get(&slot).copied().unwrap_or_default()
+        }
+        fn set_storage(&mut self, _: Address, slot: U256, value: U256) {
+            self.0.insert(slot, value);
+        }
+        fn log(&mut self, _: Log) {
+            unimplemented!()
+        }
+        fn failed(&self) -> bool {
+            false
+        }
+        fn snapshot(&mut self) -> usize {
+            unimplemented!()
+        }
+        fn revert_to(&mut self, _: usize) {
+            unimplemented!()
+        }
+    }
+
+    /// The weights `staking_weights` reads from the snapshot staking writes
+    /// for `set` over `slots`.
+    fn snapshot_weights(
+        slots: &mut Slots,
+        set: &[([u8; 32], u64)],
+    ) -> Result<Vec<([u8; 32], u64)>, EpochError> {
+        let set: Vec<BondedValidator> = (0u8..)
+            .zip(set)
+            .map(|(i, &(key, power))| BondedValidator {
+                operator: Address::repeat_byte(i.wrapping_add(1)),
+                consensus_pubkey: B256::from(key),
+                power,
+            })
+            .collect();
+        StakingStore::new(slots).set_epoch_validators(&set);
+        staking_weights(|slot| Ok(slots.0.get(&slot).copied().unwrap_or_default()))
+    }
+
+    #[test]
+    fn reads_the_staking_snapshot_staking_writes() {
+        let mut slots = Slots::default();
+        let set = [([1; 32], u64::MAX), ([2; 32], 7), ([3; 32], 1)];
+        assert_eq!(snapshot_weights(&mut slots, &set).unwrap(), set);
+        assert_eq!(
+            snapshot_weights(&mut slots, &set[1..2]).unwrap(),
+            &set[1..2]
+        );
+        assert!(snapshot_weights(&mut slots, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn refuses_a_staking_snapshot_with_a_repeated_key_or_too_many_members() {
+        let mut slots = Slots::default();
+        assert!(snapshot_weights(&mut slots, &[([1; 32], 1), ([1; 32], 2)]).is_err());
+        let set: Vec<([u8; 32], u64)> = (0..=MAX_VALIDATORS as u8).map(|i| ([i; 32], 1)).collect();
+        assert!(snapshot_weights(&mut slots, &set[..MAX_VALIDATORS]).is_ok());
+        assert!(snapshot_weights(&mut slots, &set).is_err());
+    }
+
     fn params() -> EpochParams {
         EpochParams {
             first_road: 1,

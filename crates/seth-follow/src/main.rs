@@ -736,18 +736,18 @@ fn halt_for_upgrade(data: Option<&Path>, plan: &upgrade::Plan, block: u64) -> St
 /// The block a road orders, its lanes' transactions in order.
 fn road_block(road: RoadBlock) -> Result<Block> {
     let index = road.road.index();
-    let (timestamp, nanos) = road
-        .road
-        .header
-        .timestamp
-        .as_ref()
-        .and_then(|t| {
-            let nanos = u32::try_from(t.nanos?)
-                .ok()
-                .filter(|&n| n < 1_000_000_000)?;
-            Some((u64::try_from(t.seconds?).ok()?, nanos))
-        })
+    let t = road.road.header.timestamp.as_ref();
+    let (seconds, nanos) = t
+        .and_then(|t| t.seconds.zip(t.nanos))
         .ok_or_else(|| invalid(format!("road {index} has no timestamp")))?;
+    let (timestamp, nanos) = u64::try_from(seconds)
+        .ok()
+        .zip(u32::try_from(nanos).ok().filter(|&n| n < 1_000_000_000))
+        .ok_or_else(|| {
+            invalid(format!(
+                "road {index} timestamp {seconds}s {nanos}ns out of range"
+            ))
+        })?;
     let txs = road
         .blocks
         .into_iter()
@@ -2382,6 +2382,33 @@ mod tests {
 
     fn parse(args: &[&str]) -> std::result::Result<Flags, String> {
         flags(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn names_an_out_of_range_road_timestamp() {
+        let road = |seconds, nanos| RoadBlock {
+            road: seth_p2p::verify::Road {
+                header: seth_p2p::autobahn::RoadBlockHeader {
+                    timestamp: Some(seth_p2p::autobahn::Timestamp {
+                        seconds: Some(seconds),
+                        nanos: Some(nanos),
+                    }),
+                    index: Some(7),
+                    ..Default::default()
+                },
+                hash: [0; 32],
+                header_hashes: Vec::new(),
+            },
+            qc: Default::default(),
+            blocks: Vec::new(),
+        };
+        assert_eq!(road_block(road(1, 999_999_999)).unwrap().timestamp, 1);
+        for (seconds, nanos) in [(1, 1_000_000_000), (1, -1), (-1, 0)] {
+            assert_eq!(
+                road_block(road(seconds, nanos)).unwrap_err().to_string(),
+                format!("road 7 timestamp {seconds}s {nanos}ns out of range")
+            );
+        }
     }
 
     #[test]

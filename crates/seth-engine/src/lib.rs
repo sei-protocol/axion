@@ -7,18 +7,23 @@
 //! are interchangeable as long as they reproduce [`Sequential`].
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use std::{error::Error, fmt, io};
 
-use alloy_primitives::{Address, Bytes, TxKind, B256, U256};
+use alloy_primitives::{address, hex, Address, Bytes, TxKind, B256, U256};
 use revm::{
     context::{
         result::{EVMError, ExecutionResult},
         BlockEnv, Cfg, CfgEnv, Context, JournalTr, TxEnv,
     },
-    context_interface::{block::BlobExcessGasAndPrice, cfg::gas_params::Eip2780TxInfo},
+    context_interface::{
+        block::BlobExcessGasAndPrice,
+        cfg::gas_params::{Eip2780TxInfo, GasId, GasParams},
+    },
     database::{AccountState, CacheDB},
     handler::{
-        instructions::EthInstructions, validation::validate_initial_tx_gas_with_gas_params,
+        instructions::EthInstructions,
+        validation::{validate_initial_tx_gas_with_gas_params, validate_tx_env},
         EthFrame, MainnetContext,
     },
     interpreter::{interpreter::EthInterpreter, InitialAndFloorGas},
@@ -41,6 +46,38 @@ pub use provider::{JournalState, Provider};
 pub use revm::context::result::InvalidTransaction;
 pub use revm::primitives::hardfork::SpecId;
 
+/// The EIP-2935 history storage contract every chain holds from its initial
+/// height.
+pub const HISTORY_STORAGE_ADDRESS: Address = address!("0x0000F90827F1C53a10cb7A02335B175320002935");
+
+/// The code of [`HISTORY_STORAGE_ADDRESS`].
+pub const HISTORY_STORAGE_CODE: &[u8] = &hex!("3373fffffffffffffffffffffffffffffffffffffffe14604657602036036042575f35600143038111604257611fff81430311604257611fff9006545f5260205ff35b5f5ffd5b5f35611fff60014303065500");
+
+/// The blocks [`HISTORY_STORAGE_ADDRESS`] keeps a hash for, one slot each.
+const HISTORY_SERVE_WINDOW: u64 = 8191;
+
+/// The most recent blocks `BLOCKHASH` answers for.
+const BLOCKHASH_WINDOW: u64 = 256;
+
+/// The gas an `SSTORE` costs to set a slot from zero, in place of EIP-2200's 20,000.
+pub const SSTORE_SET: u64 = 72_000;
+
+/// `spec`'s gas table with Sei's [`SSTORE_SET`].
+fn gas_params(spec: SpecId) -> GasParams {
+    static TABLES: [OnceLock<GasParams>; 256] = [const { OnceLock::new() }; 256];
+    TABLES[spec as usize]
+        .get_or_init(|| {
+            let mut params = GasParams::new_spec(spec);
+            let set = SSTORE_SET - params.sstore_static_gas();
+            params.override_gas([
+                (GasId::sstore_set_without_load_cost(), set),
+                (GasId::sstore_set_refund(), set),
+            ]);
+            params
+        })
+        .clone()
+}
+
 /// The block an engine executes in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Env {
@@ -56,17 +93,24 @@ pub struct Env {
 }
 
 impl Env {
-    /// `BLOCKHASH`: only the parent block is visible.
-    pub fn block_hash(&self, number: u64) -> B256 {
-        if number + 1 == self.number {
-            self.parent_hash
-        } else {
-            B256::ZERO
+    /// `BLOCKHASH(number)`: the parent's hash, or the word `history` reads
+    /// from the EIP-2935 slot of `number`, for the last 256 blocks.
+    pub fn block_hash<E>(
+        &self,
+        number: u64,
+        history: impl FnOnce(U256) -> Result<U256, E>,
+    ) -> Result<B256, E> {
+        if number >= self.number || self.number - number > BLOCKHASH_WINDOW {
+            return Ok(B256::ZERO);
         }
+        if number + 1 == self.number && self.parent_hash != B256::ZERO {
+            return Ok(self.parent_hash);
+        }
+        history(U256::from(number % HISTORY_SERVE_WINDOW)).map(B256::from)
     }
 
     pub fn cfg(&self) -> CfgEnv {
-        let mut cfg = CfgEnv::new_with_spec(self.spec);
+        let mut cfg = CfgEnv::new_with_spec_and_gas_params(self.spec, gas_params(self.spec));
         cfg.chain_id = self.chain_id;
         cfg.tx_chain_id_check = false;
         cfg
@@ -142,8 +186,48 @@ pub trait PreState: Sync {
 pub enum Outcome {
     /// It cannot be applied: it does not fit the remaining block gas, or its
     /// nonce or balance is wrong. It uses no gas and changes no state.
-    Rejected,
+    Rejected(Rejection),
     Executed(ExecutionResult),
+}
+
+/// Why a block rejects a transaction without running it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Rejection {
+    GasLimitReached,
+    NonceTooHigh,
+    NonceTooLow,
+    InsufficientFunds,
+    Other,
+}
+
+impl Rejection {
+    pub const ALL: [Self; 5] = [
+        Self::GasLimitReached,
+        Self::NonceTooHigh,
+        Self::NonceTooLow,
+        Self::InsufficientFunds,
+        Self::Other,
+    ];
+
+    /// The reason the engine gives for refusing a transaction with `error`.
+    pub fn of(error: &InvalidTransaction) -> Self {
+        match error {
+            InvalidTransaction::NonceTooHigh { .. } => Self::NonceTooHigh,
+            InvalidTransaction::NonceTooLow { .. } => Self::NonceTooLow,
+            InvalidTransaction::LackOfFundForMaxFee { .. } => Self::InsufficientFunds,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GasLimitReached => "gas_limit_reached",
+            Self::NonceTooHigh => "nonce_too_high",
+            Self::NonceTooLow => "nonce_too_low",
+            Self::InsufficientFunds => "insufficient_funds",
+            Self::Other => "other",
+        }
+    }
 }
 
 /// The state of one account after the block.
@@ -275,6 +359,17 @@ pub fn initial_gas(tx: &DecodedTx, spec: SpecId) -> Result<InitialAndFloorGas, I
     )
 }
 
+/// Why a block at `env` rejects `tx` before charging it gas, apart from its
+/// nonce, its sender's code and the gas earlier transactions use.
+pub fn check_tx(env: &Env, tx: &DecodedTx) -> Result<(), InvalidTransaction> {
+    let context = Context::mainnet()
+        .with_cfg(env.cfg())
+        .with_block(env.block())
+        .with_tx(tx_env(tx));
+    validate_tx_env(context, env.spec)?;
+    initial_gas(tx, env.spec).map(|_| ())
+}
+
 /// Runs `tx` on top of `state` in `env` and discards its effects, as `eth_call` does.
 pub fn call(
     env: &Env,
@@ -328,13 +423,13 @@ impl Engine for Sequential {
         let mut outcomes = Vec::with_capacity(txs.len());
         for tx in txs {
             if tx.gas_limit() > remaining {
-                outcomes.push(Outcome::Rejected);
+                outcomes.push(Outcome::Rejected(Rejection::GasLimitReached));
                 continue;
             }
             let outcome = match evm.transact(tx_env(tx)) {
                 Ok(outcome) => outcome,
-                Err(EVMError::Transaction(_)) => {
-                    outcomes.push(Outcome::Rejected);
+                Err(EVMError::Transaction(error)) => {
+                    outcomes.push(Outcome::Rejected(Rejection::of(&error)));
                     continue;
                 }
                 Err(other) => return Err(other.into()),
@@ -410,7 +505,9 @@ impl DatabaseRef for StateDb<'_> {
     }
 
     fn block_hash_ref(&self, number: u64) -> Result<B256, Self::Error> {
-        Ok(self.env.block_hash(number))
+        self.env.block_hash(number, |slot| {
+            self.state.storage(HISTORY_STORAGE_ADDRESS, slot)
+        })
     }
 }
 
@@ -419,11 +516,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_parent_block_hash_is_visible() {
+    fn block_hash_reads_the_parent_then_history_for_256_blocks() {
         let env = Env {
             chain_id: 1,
             spec: SpecId::PRAGUE,
-            number: 5,
+            number: 300,
             timestamp: 0,
             gas_limit: 1,
             coinbase: Address::ZERO,
@@ -431,8 +528,20 @@ mod tests {
             prevrandao: B256::ZERO,
             parent_hash: B256::from([9; 32]),
         };
-        assert_eq!(env.block_hash(4), B256::from([9; 32]));
-        assert_eq!(env.block_hash(3), B256::ZERO);
-        assert_eq!(env.block_hash(5), B256::ZERO);
+        let history = |slot: U256| Ok::<_, ()>(slot + U256::from(1));
+        let hash = |number| env.block_hash(number, history).unwrap();
+        assert_eq!(hash(299), B256::from([9; 32]));
+        assert_eq!(hash(298), B256::from(U256::from(299)));
+        assert_eq!(hash(44), B256::from(U256::from(45)));
+        assert_eq!(hash(43), B256::ZERO);
+        assert_eq!(hash(300), B256::ZERO);
+        let first = Env {
+            parent_hash: B256::ZERO,
+            ..env
+        };
+        assert_eq!(
+            first.block_hash(299, history),
+            Ok(B256::from(U256::from(300)))
+        );
     }
 }

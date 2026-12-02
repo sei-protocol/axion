@@ -144,8 +144,23 @@ Same hardware and topology for both clients, run on 2026-12-02 by a separate ses
 | Workloads | `EVMTransferNoop`, `EVMTransfer`, `ERC20`, `CLOB` zipfian (theta 0.99, 64 records) and `CLOB` uniform (1,271 records). CLOB operations: rest 2651, cancel 2651, cancel_missing 2802, post_only_reject 1859, take 36 |
 | Steps | 10k, 25k, 50k, 75k, 100k, 125k tx/s offered (625 to 7,812.5 per shard), 240 s each, 60 s between workloads |
 | Included tx/s, CPU, RSS | Prometheus, 15 s scrape, mean of the last 180 s of each step. Included: rate of `seth_follow_txs_total` or `sei_chain_giga_evmonly_txs_executed_total` per pod. CPU: `container_cpu_usage_seconds_total`. RSS: `max_over_time(container_memory_rss)` |
-| Follower lag | Seth: validator `next_road` minus follower `checked_road`, read in parallel every 2 s. seid: highest validator height minus follower height, every 5 s. The roads and blocks have different rates, so the units differ |
-| AppHash | Seth's follower checks every road against its AppQC; no mismatch. seid: state roots compared at a common height; 1,439 of 1,439 samples agreed |
+| Follower lag | Seth: highest validator `next_road` minus follower `next_road`, read in parallel every 2 s. seid: highest validator height minus follower height, every 5 s. The roads and blocks have different rates, so the units differ |
+| AppHash | Seth's follower checks every road against its AppQC; no mismatch. seid: every 5 s, block hash and state root compared across the nodes at the RPC node's head and across the validators at the lowest validator head; 1,487 of 1,487 samples agreed |
 | Latency | sei-load inclusion tracker. It falls behind at 25k to 50k on both clients, so latency is given only at 10k |
+| RPC availability | seid: the same 1,487 samples of `eth_getBlockByNumber("latest")` to the follower, 10 s timeout, all answered. Seth: `eth_blockNumber` to the follower every 5 s, 10 s timeout, from CLOB zipfian 25k to the end; 536 of 536 answered |
 
 These are the rates each client reached on this ladder, not absolute limits: the top step was 125k, and on transfer-noop Seth included all of it and seid 123.6k.
+
+### Giga SLO
+
+The ladder scored against the platform's Giga SLOs (`clusters/prod/monitoring/alerts/giga/slo.yaml` in platform `20f0f1f`). seid's execution finality SLO needs 99% of lane blocks executed within 250 ms of creation, from the `tendermint_internal_autobahn_data_latency` histogram. Seth has no such histogram. Its proxy is the mean time from lane block to CommitQC (`seth_validator_lane_final_seconds_total`) plus the mean execute time per road (`seth_follow_execute_seconds_total`). A mean leaves out the queue before execution, so the proxy can show only a clear pass or a clear fail. The Seth proxy comes from the main ladder (`5a35e191`); on transfer-noop, transfer and ERC20 the `dd80706b` pass differs by at most 0.006 s.
+
+| Workload | seid: lane blocks within 250 ms | Seth proxy mean |
+| --- | --- | --- |
+| Transfer-noop | at least 99.99% at every step to 125k | 0.035 s at 10k to 0.049 s at 125k |
+| Transfer | at least 99.89% at every step to 125k | 0.056 s at 100k, 0.23 s at 125k |
+| ERC20 | at least 99.76% at every step to 125k | 0.053 s at 100k, 0.064 s at 125k |
+| CLOB zipfian | 98.74% at 10k, 0% from 25k | 0.053 s at 25k, 0.41 s at 50k |
+| CLOB uniform | 99.62% at 25k, 0% from 50k | 0.10 s at 25k, 0.55 s at 50k |
+
+Liveness and quorum (the execute cursor advanced over 2 minutes, sampled every 30 s) held for both clients at every step: all 4 validators advanced. Seth's quorum counts advancing only, because its readiness probe fails on the 2026-11-16 genesis time.

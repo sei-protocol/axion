@@ -6,7 +6,7 @@ use seth_crypto::{evm_address, public_keys};
 use seth_executor::{execute_block, FlatState};
 use seth_giga::base_fee::Rules;
 use seth_giga::cursor::{cursor_value, legacy_hash};
-use seth_giga::epochs::{EpochParams, Registry};
+use seth_giga::epochs::{staking_weights, EpochError, EpochParams, Registry};
 use seth_gov::params::Evm;
 use seth_p2p::autobahn::{self as ab, msg_hash, Consensus, MsgKind};
 use seth_p2p::giga;
@@ -450,12 +450,12 @@ fn check_epoch_registry(case: &Value) -> Result<(), String> {
             .map(|(key, weight)| Ok((fixed_hex(key, "validator")?, json_u64(weight)?)))
             .collect()
     };
-    let mut params = EpochParams {
+    let params = EpochParams {
         first_road: json_u64(&input["first_road"])?,
         length: json_u64(&input["epoch_length"])?,
         weights: weights(&input["validators"], &input["weights"])?,
     };
-    let changes = input["weight_changes"]
+    let storage = input["staking_storage"]
         .as_array()
         .cloned()
         .unwrap_or_default();
@@ -464,15 +464,23 @@ fn check_epoch_registry(case: &Value) -> Result<(), String> {
     for road in input["roads"].as_array().ok_or("roads missing")? {
         let road = json_u64(road)?;
         let applies = |c: &&Value| json_u64(&c["road"]).is_ok_and(|r| r <= road);
-        if let Some(change) = changes
+        let slots = storage
             .iter()
             .filter(applies)
             .max_by_key(|c| json_u64(&c["road"]).ok())
-        {
-            params.weights = weights(&change["validators"], &change["weights"])?;
-        }
+            .map(|c| c["slots"].clone())
+            .unwrap_or_default();
+        let read = |slot: U256| -> Result<U256, EpochError> {
+            let key = format!("{:064x}", slot);
+            Ok(match slots.get(&key).and_then(Value::as_str) {
+                Some(word) => {
+                    U256::from_str_radix(word, 16).map_err(|e| EpochError::from(e.to_string()))?
+                }
+                None => U256::ZERO,
+            })
+        };
         let written = params
-            .after(registry.clone(), road)
+            .after(registry.clone(), road, || staking_weights(read))
             .map_err(|e| e.to_string());
         row = written
             .clone()

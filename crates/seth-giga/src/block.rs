@@ -10,6 +10,7 @@ use seth_executor::{
 };
 use seth_gov::Governance;
 use seth_state_layout::flat::{physical_key, value_header, Write};
+use seth_state_layout::storage_key;
 use seth_types::BlockContext;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,7 +22,7 @@ use crate::cursor::{
     cursor_base_fees, cursor_value, legacy_hash, CHAIN_ID_KEY, CURSOR_KEY, CURSOR_STORE,
     GENESIS_ALLOC_KEY,
 };
-use crate::epochs::{EpochParams, EPOCH_KEY, EPOCH_STORE};
+use crate::epochs::{EpochError, EpochParams, EPOCH_KEY, EPOCH_STORE};
 
 /// The balance an account with no state reads as on giga-testnet-0.
 pub fn missing_account_balance() -> U256 {
@@ -296,7 +297,9 @@ fn plan_on(
     }
     let epochs: Vec<Write> = match &network.epochs {
         Some(params) => params
-            .row_on(state, block.height)
+            .row_on(state, block.height, |slot| {
+                staking_storage_after(state, &planned.writes, slot)
+            })
             .map_err(|e| internal(e.to_string()))?
             .map(|row| Write {
                 key: EPOCH_KEY.to_vec(),
@@ -323,6 +326,29 @@ fn plan_on(
         base_fees,
         pending,
     })
+}
+
+/// The staking address's storage `slot` once the block whose EVM writes are
+/// `writes` has executed on `state`.
+fn staking_storage_after(
+    state: View<'_>,
+    writes: &[Write],
+    slot: U256,
+) -> Result<U256, EpochError> {
+    let address = seth_gov::staking::ADDRESS.into_array();
+    let slot = slot.to_be_bytes::<32>();
+    let key = storage_key(&address, &slot);
+    let value = match writes.iter().rev().find(|w| w.key[..] == key[..]) {
+        Some(write) => write.value.as_deref().map_or([0; 32], |v| {
+            let mut word = [0; 32];
+            word[32 - v.len().min(32)..].copy_from_slice(&v[v.len().saturating_sub(32)..]);
+            word
+        }),
+        None => state
+            .storage(&address, &slot)
+            .map_err(|e| EpochError::from(e.to_string()))?,
+    };
+    Ok(U256::from_be_bytes(value))
 }
 
 /// The highest base fee `base_fees`, a block's schedule, sets for the blocks

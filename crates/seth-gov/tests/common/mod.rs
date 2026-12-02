@@ -21,8 +21,8 @@ pub struct MemState {
 }
 
 impl MemState {
-    #[allow(dead_code)]
     /// A state whose calls have unlimited gas.
+    #[allow(dead_code)]
     pub fn metered() -> Self {
         Self {
             gas: Some(u64::MAX),

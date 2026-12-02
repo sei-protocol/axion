@@ -45,7 +45,8 @@ pub trait NativeState {
     fn log(&mut self, log: Log);
     fn failed(&self) -> bool;
     /// Spends `gas` of the call's gas, or returns none when the state has no
-    /// gas meter, as outside a call. Running out fails the state.
+    /// gas meter, as outside a call. Running out fails the state, and a
+    /// failed state pays nothing more.
     fn use_gas(&mut self, gas: u64) -> Option<bool> {
         let _ = gas;
         None

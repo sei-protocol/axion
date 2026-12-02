@@ -386,7 +386,9 @@ impl<CTX: ContextTr> NativeState for JournalState<'_, CTX> {
     }
 
     fn use_gas(&mut self, gas: u64) -> Option<bool> {
-        self.gas.is_some().then(|| self.charge(gas))
+        self.gas
+            .is_some()
+            .then(|| self.failure.is_none() && self.charge(gas))
     }
 
     fn snapshot(&mut self) -> usize {

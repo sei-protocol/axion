@@ -192,7 +192,7 @@ pub trait PreState: Sync {
 pub enum Outcome {
     /// It cannot be applied: it does not fit the remaining block gas, or its
     /// nonce or balance is wrong. It uses no gas and changes no state.
-    Rejected(Rejection),
+    Rejected(Refusal),
     Executed(ExecutionResult),
 }
 
@@ -232,6 +232,32 @@ impl Rejection {
             Self::NonceTooLow => "nonce_too_low",
             Self::InsufficientFunds => "insufficient_funds",
             Self::Other => "other",
+        }
+    }
+}
+
+/// The error a block rejects a transaction with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// It does not fit the gas the block has left.
+    GasLimitReached,
+    Invalid(InvalidTransaction),
+}
+
+impl Refusal {
+    pub fn reason(&self) -> Rejection {
+        match self {
+            Self::GasLimitReached => Rejection::GasLimitReached,
+            Self::Invalid(error) => Rejection::of(error),
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::GasLimitReached => f.write_str("gas limit reached"),
+            Self::Invalid(error) => fmt::Display::fmt(error, f),
         }
     }
 }
@@ -456,13 +482,13 @@ impl Engine for Sequential {
         let mut outcomes = Vec::with_capacity(txs.len());
         for tx in txs {
             if tx.gas_limit() > remaining {
-                outcomes.push(Outcome::Rejected(Rejection::GasLimitReached));
+                outcomes.push(Outcome::Rejected(Refusal::GasLimitReached));
                 continue;
             }
             let outcome = match evm.transact(tx_env(tx)) {
                 Ok(outcome) => outcome,
                 Err(EVMError::Transaction(error)) => {
-                    outcomes.push(Outcome::Rejected(Rejection::of(&error)));
+                    outcomes.push(Outcome::Rejected(Refusal::Invalid(error)));
                     continue;
                 }
                 Err(other) => return Err(other.into()),
@@ -547,6 +573,20 @@ impl DatabaseRef for StateDb<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_gives_its_reason_and_error() {
+        let gas = Refusal::GasLimitReached;
+        assert_eq!(
+            (gas.reason(), gas.to_string()),
+            (Rejection::GasLimitReached, "gas limit reached".into())
+        );
+        let stale = Refusal::Invalid(InvalidTransaction::NonceTooLow { tx: 3, state: 5 });
+        assert_eq!(
+            (stale.reason(), stale.to_string()),
+            (Rejection::NonceTooLow, "nonce 3 too low, expected 5".into())
+        );
+    }
 
     #[test]
     fn block_hash_reads_the_parent_then_history_for_256_blocks() {

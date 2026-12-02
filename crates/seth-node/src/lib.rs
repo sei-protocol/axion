@@ -171,8 +171,9 @@ impl Node {
             })
             .collect::<Vec<_>>();
         let state = &self.state;
-        let mut picked =
-            order(&metas, |i| state.nonce(&metas[i].sender)).map_err(|error| error.to_string())?;
+        let mut picked = order(&metas, |i| state.nonce(&metas[i].sender))
+            .map_err(|error| error.to_string())?
+            .txs;
         let mut gas = 0u64;
         let fits = picked
             .iter()

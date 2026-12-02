@@ -33,7 +33,54 @@ fn key(tip: U256, hash: &TxHash) -> Key {
     key
 }
 
-/// Returns the indices into `txs` of the canonical sequence.
+/// Why the ordering leaves an occurrence out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// Its fee cap is below the base fee.
+    InvalidFee,
+    /// An earlier occurrence has its hash.
+    Duplicate,
+    /// It lost a nonce conflict.
+    NonceConflict,
+    /// Its nonce is below its sender's parent-state nonce.
+    NonceTooLow,
+    /// A nonce of its sender before it is missing.
+    NonceGap,
+}
+
+impl Removal {
+    pub const ALL: [Self; 5] = [
+        Self::InvalidFee,
+        Self::Duplicate,
+        Self::NonceConflict,
+        Self::NonceTooLow,
+        Self::NonceGap,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::InvalidFee => "invalid_fee",
+            Self::Duplicate => "duplicate",
+            Self::NonceConflict => "nonce_conflict",
+            Self::NonceTooLow => "nonce_too_low",
+            Self::NonceGap => "nonce_gap",
+        }
+    }
+}
+
+/// How many occurrences the ordering left out, by [`Removal`] as index.
+pub type Removed = [u64; Removal::ALL.len()];
+
+/// The canonical sequence of a cut.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ordered {
+    /// The indices into the ordered `txs`, in canonical order.
+    pub txs: Vec<usize>,
+    /// How many occurrences it left out, by reason.
+    pub removed: Removed,
+}
+
+/// Orders `txs` canonically.
 ///
 /// `next_nonce(i)` gives the parent-state nonce of the sender of `txs[i]`, 0
 /// for one with no account. An occurrence whose fee cap is below the base
@@ -42,7 +89,7 @@ fn key(tip: U256, hash: &TxHash) -> Key {
 pub fn order<E>(
     txs: &[TxMeta],
     mut next_nonce: impl FnMut(usize) -> Result<u64, E>,
-) -> Result<Vec<usize>, E> {
+) -> Result<Ordered, E> {
     // By nonce, then by key: each sender's nonces come in order, the winner of
     // a nonce conflict first, and occurrences of one hash next to each other.
     let mut candidates: Vec<(u64, Key, usize)> = txs
@@ -50,6 +97,8 @@ pub fn order<E>(
         .enumerate()
         .filter_map(|(i, tx)| Some((tx.nonce, key(tx.tip?, &tx.hash), i)))
         .collect();
+    let mut removed = Removed::default();
+    removed[Removal::InvalidFee as usize] = (txs.len() - candidates.len()) as u64;
     candidates.sort_unstable();
     let mut last: HashMap<Address, (u64, Key)> =
         HashMap::with_capacity_and_hasher(candidates.len(), Default::default());
@@ -58,18 +107,32 @@ pub fn order<E>(
     for (nonce, mut key, i) in candidates {
         let tx = &txs[i];
         if previous.replace(tx.hash) == Some(tx.hash) {
+            removed[Removal::Duplicate as usize] += 1;
             continue;
         }
         match last.get(&tx.sender) {
             Some(&(before, before_key)) => {
                 if before.wrapping_add(1) != nonce {
+                    let removal = if before == nonce {
+                        Removal::NonceConflict
+                    } else {
+                        Removal::NonceGap
+                    };
+                    removed[removal as usize] += 1;
                     continue;
                 }
                 // A transaction never goes before the one it follows.
                 key = key.max(before_key);
             }
             None => {
-                if next_nonce(i)? != nonce {
+                let next = next_nonce(i)?;
+                if next != nonce {
+                    let removal = if nonce < next {
+                        Removal::NonceTooLow
+                    } else {
+                        Removal::NonceGap
+                    };
+                    removed[removal as usize] += 1;
                     continue;
                 }
             }
@@ -78,7 +141,10 @@ pub fn order<E>(
         kept.push((key, nonce, i));
     }
     kept.sort_unstable();
-    Ok(kept.into_iter().map(|(_, _, i)| i).collect())
+    Ok(Ordered {
+        txs: kept.into_iter().map(|(_, _, i)| i).collect(),
+        removed,
+    })
 }
 
 #[cfg(test)]
@@ -99,7 +165,7 @@ mod tests {
     }
 
     fn at(txs: &[TxMeta], next: u64) -> Vec<usize> {
-        order(txs, |_| Ok::<_, Infallible>(next)).unwrap()
+        order(txs, |_| Ok::<_, Infallible>(next)).unwrap().txs
     }
 
     fn tips(txs: &[TxMeta], next: u64) -> Vec<U256> {
@@ -166,6 +232,9 @@ mod tests {
         assert_eq!(at(&txs, 0), [5, 0, 2]);
         // Next nonce 1: nonce 0 is stale.
         assert_eq!(tips(&txs, 1), [U256::from(7)]);
+        let removed = |next| order(&txs, |_| Ok::<_, Infallible>(next)).unwrap().removed;
+        assert_eq!(removed(0), [0, 1, 1, 0, 1]);
+        assert_eq!(removed(1), [0, 1, 1, 2, 1]);
     }
 
     #[test]
@@ -175,6 +244,8 @@ mod tests {
         // The failed occurrence neither wins nonce 0 nor fills it for nonce 1.
         assert_eq!(at(&[failed, tx(1, 0, 1, 2)], 0), [1]);
         assert!(at(&[failed, tx(1, 1, 9, 2)], 0).is_empty());
+        let ordered = order(&[failed, tx(1, 1, 9, 2)], |_| Ok::<_, Infallible>(0)).unwrap();
+        assert_eq!(ordered.removed, [1, 0, 0, 0, 1]);
     }
 
     #[test]

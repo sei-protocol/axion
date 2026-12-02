@@ -23,7 +23,7 @@ use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, s
 use seth_types::{BlockContext, OrderedBlock};
 
 pub use revm::state::AccountInfo;
-pub use seth_engine::{NoNatives, Rejection, SpecId, StateReadError};
+pub use seth_engine::{NoNatives, Refusal, Rejection, SpecId, StateReadError};
 pub use seth_evm_tx::{DecodedTx, Path, Signed, RECOVERED};
 
 // Below these sizes, sender recovery and lattice hashing stay on the
@@ -1104,7 +1104,7 @@ pub struct Rejected {
     pub sender: [u8; 20],
     pub nonce: u64,
     pub gas_limit: u64,
-    pub reason: Rejection,
+    pub refusal: Refusal,
 }
 
 /// Executes `block` on `state` without changing it.
@@ -1338,12 +1338,12 @@ fn rejected(decoded: &[DecodedTx], outcomes: &[Outcome]) -> Vec<Rejected> {
         .iter()
         .zip(outcomes)
         .filter_map(|(tx, outcome)| match outcome {
-            Outcome::Rejected(reason) => Some(Rejected {
+            Outcome::Rejected(refusal) => Some(Rejected {
                 hash: tx.hash,
                 sender: tx.sender,
                 nonce: tx.nonce(),
                 gas_limit: tx.gas_limit(),
-                reason: *reason,
+                refusal: refusal.clone(),
             }),
             Outcome::Executed(_) => None,
         })

@@ -3088,6 +3088,13 @@ mod tests {
         let logs = |from: &str| get("eth_getLogs", rpc_params![json!({"fromBlock": from})]);
         let refused = logs("0x6").await.unwrap_err().to_string();
         assert!(refused.contains("starts at block 7"), "{refused}");
+        // So are their blocks, while block 0 and earliest name road 7.
+        let block = |tag: &str| get("eth_getBlockByNumber", rpc_params![tag, false]);
+        let refused = block("0x6").await.unwrap_err().to_string();
+        assert!(refused.contains("starts at block 7"), "{refused}");
+        for tag in ["0x0", "earliest"] {
+            assert_eq!(block(tag).await.unwrap()["number"], json!("0x7"), "{tag}");
+        }
         let held = logs("0x7").await.unwrap();
         assert_eq!(held.as_array().map(Vec::len), Some(2));
         // A filter below them fails once, then reads from road 7 on.

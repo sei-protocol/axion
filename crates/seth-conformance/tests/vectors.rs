@@ -852,6 +852,30 @@ fn check_message(case: &Value) -> Result<(), String> {
         .ok_or_else(|| format!("output {}", hex::encode(got)))
 }
 
+fn check_road_timestamp(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let seconds = &input["seconds"];
+    let seconds = seconds
+        .as_i64()
+        .or_else(|| seconds.as_str()?.parse().ok())
+        .ok_or("seconds missing")?;
+    let header = ab::RoadBlockHeader {
+        timestamp: Some(ab::Timestamp {
+            seconds: Some(seconds),
+            nanos: Some(int(&input["nanos"])?),
+        }),
+        epoch_index: Some(0),
+        index: Some(1),
+        ..Default::default()
+    };
+    let valid = case["output"]["valid"].as_bool().ok_or("valid missing")?;
+    match seth_p2p::verify::road_header(&header) {
+        Ok(_) if valid => Ok(()),
+        Err(_) if !valid => Ok(()),
+        got => Err(format!("got {got:?}")),
+    }
+}
+
 fn check_prevrandao(case: &Value) -> Result<(), String> {
     let input = &case["input"];
     let field = |name: &str| input[name].as_u64().ok_or(format!("{name} missing"));
@@ -943,6 +967,7 @@ fn vectors() {
                 "02" if stem == "02-epoch-registry" => check_epoch_registry(case),
                 "02" if stem == "02-execution-hash" => check_execution_hash(case),
                 "02" if stem == "02-messages" => check_message(case),
+                "02" if stem == "02-road-timestamp" => check_road_timestamp(case),
                 "03" if stem == "03-evm-only-execution" => check_evm_only(case),
                 "03" if stem == "03-ordering" => check_ordering(case),
                 "03" if stem == "03-prevrandao" => check_prevrandao(case),

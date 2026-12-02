@@ -237,16 +237,18 @@ Source: *National Security Agency Cybersecurity Advisory — Immediate Actions t
 5. **Update software/firmware to enable PQC** and *"configure the product to exclusively use the approved cryptography profile. Do not leave non-PQC defaults in place."*
 6. **Triage non-upgradable systems** with mitigation plans (POA&M), network isolation, and live traffic detection of residual weak crypto.
 
-**CNSA 2.0 general-purpose algorithms (CSA Appendix Table I, CNSS Policy 15):**
-- **Symmetric encryption:** AES-256 (FIPS 197) — in TLS 1.3: `TLS_AES_256_GCM_SHA384` (not AES-128-GCM, not ChaCha20-Poly1305).
-- **Key establishment:** **ML-KEM-1024** (FIPS 203) for all classification levels (not ML-KEM-768).
-- **Digital signatures:** **ML-DSA-87** (FIPS 204) for all classification levels (not ML-DSA-44/65, not Ed25519).
-- **Hashing:** SHA-384 or SHA-512 (FIPS 180-4) (not SHA-256).
-- **Specific-application algorithms:** LMS / XMSS (NIST SP 800-208) for software/firmware signing; SHA3-384/512 for internal hardware functions only.
+**CNSA 2.0 & CNSA 1.0 algorithms (CSA Appendix):**
+- **Table I — CNSA 2.0 general-purpose (CNSS Policy 15, March 2025):**
+  - **Symmetric encryption:** AES-256 (FIPS 197) — in TLS 1.3: `TLS_AES_256_GCM_SHA384` (not AES-128-GCM, not ChaCha20-Poly1305).
+  - **Key establishment:** **ML-KEM-1024** (FIPS 203) for all classification levels (not ML-KEM-768).
+  - **Digital signatures:** **ML-DSA-87** (FIPS 204) for all classification levels (not ML-DSA-44/65, not Ed25519).
+  - **Hashing:** SHA-384 or SHA-512 (FIPS 180-4) (not SHA-256).
+  - **Specific-application algorithms:** LMS / XMSS (NIST SP 800-208) for software/firmware signing; SHA3-384/512 for internal hardware functions only.
+- **Table II — CNSA 1.0 interim classical algorithms (where PQC is not yet available):** P-384 ECDH/ECDSA, RSA >= 3072, AES-256, SHA-384.
 
-**Deadlines referenced (the CSA itself introduces no new dates):**
-- **CNSS Policy 15 (National Security Systems — CNSA 2.0):** Jan 1, 2027 (CNSA 2.0 required in new products/services), Dec 31, 2030 (phase out non-upgradable equipment), Dec 31, 2031 (CNSA 2.0 mandatory for NSS; earlier 2022 NSA advisory had 2030/2033 category targets).
-- **Executive Order 14412 (Federal civilian HVAs / high-impact systems):** Dec 31, 2030 for post-quantum **key establishment**; Dec 31, 2031 for post-quantum **digital signatures**.
+**External deadlines (NOT printed in the Dec 2026 CSA PDF — sourced from secondary CNSS Policy 15 / EO 14412 references):**
+- **CNSS Policy 15 (National Security Systems — CNSA 2.0, secondary source):** Jan 1, 2027 (CNSA 2.0 required in new products/services), Dec 31, 2030 (phase out non-upgradable equipment), Dec 31, 2031 (CNSA 2.0 mandatory for NSS; earlier 2022 NSA advisory had 2030/2033 category targets).
+- **Executive Order 14412 (Federal civilian HVAs / high-impact systems, secondary source):** Dec 31, 2030 for post-quantum **key establishment**; Dec 31, 2031 for post-quantum **digital signatures**.
 - **Scope note:** CNSA 2.0 legally binds US National Security Systems (NSS), not public blockchains — however, Seth can reach **full CNSA 2.0 transport compliance today** with `rustls` + `aws-lc-rs`.
 
 ### 8.2 PQC Architecture Assessment for Seth P2P
@@ -254,11 +256,11 @@ Source: *National Security Agency Cybersecurity Advisory — Immediate Actions t
 1. **Key Exchange (`X25519MLKEM768` vs. `ML-KEM-1024`):**
    - **Verified library support (`rustls 0.23.47` + `aws-lc-rs 1.19.0`):** Ships `X25519MLKEM768` (RFC 10024 hybrid: 1,216 B client share / 1,120 B server share), `SECP256R1MLKEM768`, `MLKEM768`, and **pure `MLKEM1024`** (CNSA 2.0 Category 5: 1,568 B client / 1,568 B server). Does **not yet** ship `SecP384r1MLKEM1024` (RFC 10024 CNSA-level hybrid).
    - **Harvest-Now-Decrypt-Later (HNDL) relevance:** Validator lane blocks, votes, QCs, and roads are **public blockchain data** once committed — HNDL exposure for P2P wire payloads is **low** (limited to pre-commit mempool/MEV orderflow or private peer-topology metadata). Even so, PoC measurements below show `X25519MLKEM768` and `ML-KEM-1024` add **0 extra RTTs** and **< 0.15 ms CPU/handshake** — effectively free.
-   - **Recommendation:** Use **`ML-KEM-1024`** if targeting strict CNSA 2.0 parity (or **`X25519MLKEM768`** if preferring classical+PQ defense-in-depth until `SecP384r1MLKEM1024` lands in `rustls`).
+   - **Recommendation:** Per CSA Action 5 (*"exclusively use the approved cryptography profile. Do not leave non-PQC defaults in place"*), configure TLS 1.3 to negotiate **`ML-KEM-1024` exclusively** with **no classical fallback** (`kx_groups = [MLKEM1024]`). Note that `X25519MLKEM768` is an **RFC 10024 hybrid**, **not CNSA 2.0** (uses ML-KEM-768 + non-CNSA X25519).
 
 2. **Peer & Validator Identity Authentication (`ML-DSA-87`, X.509 vs. RFC 7250 RPK):**
    - **Verified library support (`rustls 0.23.47` + `aws-lc-rs 1.19.0`):** `ML_DSA_44`, `ML_DSA_65`, and **`ML_DSA_87`** are **already stabilized** in `aws-lc-rs` (`PqdsaKeyPair`, `ML_DSA_87_SIGNING`) and wired end-to-end into `rustls` TLS 1.3 signing and verification (`SignatureScheme::ML_DSA_87`).
-   - **Hybrid Ed25519 + ML-DSA-87 certificates:** Composite X.509/TLS signatures are not yet shipped in `rustls`/`aws-lc-rs`. For Seth, pairing **ML-DSA-87 RFC 7250 Raw Public Keys** for TLS 1.3 mTLS with the existing **Ed25519 validator handshake claim** (`SEI_GIGA_VALIDATOR_HANDSHAKE_V1`) gives practical hybrid authentication today (an attacker must break both ML-DSA-87 and Ed25519 to impersonate a validator).
+   - **Hybrid Ed25519 + ML-DSA-87 certificates:** Composite X.509/TLS signatures are not yet shipped in `rustls`/`aws-lc-rs`. For Seth, TLS 1.3 mTLS itself must be **exclusively `ML-DSA-87`** (RFC 7250 Raw Public Keys, no classical TLS auth fallback). The existing **Ed25519 validator handshake claim** (`SEI_GIGA_VALIDATOR_HANDSHAKE_V1`) sits strictly as an **additional application-layer binding** above TLS — never as a TLS fallback or substitute for `ML-DSA-87`.
    - **Certificate size & wire impact (verified live in PoC):**
      - `ML-DSA-87` raw public key = **2,592 B**; signature = **4,627 B**.
      - **Self-signed X.509 (`cnsa2-x509`):** **7,362 B/cert** -> **27,838 B** total mTLS handshake on TCP, **35,669 B** on QUIC.
@@ -320,5 +322,5 @@ All 5 profiles enforce `TLS_AES_256_GCM_SHA384`, mTLS, 0-RTT disabled, and **TLS
 | **FIPS 140-3 Module** | Requires building `rustls` + `aws-lc-rs` with `fips` feature (supported upstream). | Same (`features = ["fips"]`). |
 | **App-Layer Consensus & Code Signing** | **Out of transport scope:** Ed25519 consensus votes/QCs, secp256k1 tx sigs, and binary/release code signing remain classical unless upgraded separately. | Same. |
 
-**PQC Recommendation for Seth:** On our recommended **Dual-Plane TCP + TLS 1.3 + BBR** transport, adopt **`cnsa2-rpk` (`ML-KEM-1024` + `ML-DSA-87` RFC 7250 Raw Public Key + `TLS_AES_256_GCM_SHA384`)** as the target PQC profile (paired with the existing Ed25519 validator claim for classical+PQ defense-in-depth). It delivers **full CNSA 2.0 transport parity**, **0 extra handshake RTTs**, **1.18 ms CPU/peer in a 100-peer reconnect storm**, **zero steady-state throughput/CPU impact**, and **9.5 KiB smaller handshakes** than X.509 — and if QUIC is ever selected instead, RPK is essential to avoid QUIC's 3x amplification +2 RTT stall.
+**PQC Recommendation for Seth:** Per CSA Action 5 (*"exclusively use the approved cryptography profile"*), configure our recommended **Dual-Plane TCP + TLS 1.3 + BBR** transport with a **CNSA-2.0-only profile (`cnsa2-rpk`)**: **`ML-KEM-1024`** key exchange + **`ML-DSA-87`** RFC 7250 Raw Public Key mTLS + **`TLS_AES_256_GCM_SHA384`**, with **no classical fallback negotiation** (`X25519MLKEM768` is RFC 10024 hybrid, not CNSA 2.0). Keep the classical Ed25519 validator claim (`SEI_GIGA_VALIDATOR_HANDSHAKE_V1`) **only as an additional application-layer binding** above the CNSA 2.0 TLS session. This profile delivers **full CNSA 2.0 transport compliance**, **0 extra handshake RTTs**, **1.18 ms CPU/peer in a 100-peer reconnect storm**, **zero steady-state throughput/CPU impact**, and **9.5 KiB smaller handshakes** than X.509 — and if QUIC is ever selected instead, RPK is essential to avoid QUIC's 3x amplification +2 RTT stall.
 

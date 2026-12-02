@@ -14,12 +14,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use std::{env, fs, process::ExitCode, thread};
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, U256};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde_json::Value;
 use seth_blockstm::BlockStm;
 use seth_engine::{Engine, EngineError, Natives, NoNatives, Sequential};
-use seth_executor::{AccountInfo, BlockError, ChainSpec, FlatState, Layer, Rows, StateReadError};
+use seth_executor::{
+    AccountInfo, BlockError, BlockOutput, ChainSpec, FlatState, Layer, Rejection, Rows,
+    StateReadError,
+};
 use seth_giga::apphash::Hash;
 use seth_giga::autobahn::{evm_genesis, Alloc};
 use seth_giga::block::{
@@ -399,6 +402,8 @@ impl Chain {
         Metrics::add_nanos(&METRICS.execute_nanos, started.elapsed());
         METRICS.roads.fetch_add(1, Relaxed);
         METRICS.gas.fetch_add(executed.output.gas_used, Relaxed);
+        METRICS.rejected(&executed.output.rejected);
+        log_rejected(index, txs.len(), &executed.output, self.network.gas_limit);
         let (rows, deleted) = self.state.held();
         METRICS.held_rows.store(rows as u64, Relaxed);
         METRICS.held_deleted.store(deleted as u64, Relaxed);
@@ -1126,6 +1131,7 @@ impl Chain {
     fn gate(&self) -> Gate {
         Gate {
             evm: self.network.evm,
+            gas_limit: self.network.gas_limit,
             missing_account_balance: self.network.missing_account_balance,
             alloc: self.network.alloc.clone(),
             validator: self.validator.clone(),
@@ -1636,6 +1642,7 @@ async fn run() -> std::result::Result<(), String> {
     let (chain_id, alloc) =
         evm_genesis(&autobahn, initial_height).map_err(|e| format!("{config}: {e}"))?;
     network.evm.chain_id = chain_id;
+    network.initial_height = Some(initial_height);
     network.alloc = alloc.map(Arc::new);
     if network.alloc.is_some() {
         network.missing_account_balance = None;
@@ -2318,6 +2325,47 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
     }
 }
 
+/// Logs a road of `txs` transactions that rejected some without running them,
+/// and each of those at debug level.
+fn log_rejected(road: u64, txs: usize, output: &BlockOutput, gas_limit: u64) {
+    if output.rejected.is_empty() {
+        return;
+    }
+    for tx in &output.rejected {
+        tracing::debug!(
+            target: "seth::rejected",
+            road,
+            hash = %B256::from(tx.hash),
+            sender = %Address::from(tx.sender),
+            nonce = tx.nonce,
+            gas_limit = tx.gas_limit,
+            reason = tx.reason.label(),
+            "road rejected transaction"
+        );
+    }
+    let count = |reason| {
+        output
+            .rejected
+            .iter()
+            .filter(|tx| tx.reason == reason)
+            .count()
+    };
+    info!(
+        target: "seth::rejected",
+        road,
+        txs,
+        rejected = output.rejected.len(),
+        gas_used = output.gas_used,
+        gas_limit,
+        gas_limit_reached = count(Rejection::GasLimitReached),
+        nonce_too_high = count(Rejection::NonceTooHigh),
+        nonce_too_low = count(Rejection::NonceTooLow),
+        insufficient_funds = count(Rejection::InsufficientFunds),
+        other = count(Rejection::Other),
+        "road rejected transactions"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2998,6 +3046,13 @@ mod tests {
         let logs = |from: &str| get("eth_getLogs", rpc_params![json!({"fromBlock": from})]);
         let refused = logs("0x6").await.unwrap_err().to_string();
         assert!(refused.contains("starts at block 7"), "{refused}");
+        // So are their blocks, while block 0 and earliest name road 7.
+        let block = |tag: &str| get("eth_getBlockByNumber", rpc_params![tag, false]);
+        let refused = block("0x6").await.unwrap_err().to_string();
+        assert!(refused.contains("starts at block 7"), "{refused}");
+        for tag in ["0x0", "earliest"] {
+            assert_eq!(block(tag).await.unwrap()["number"], json!("0x7"), "{tag}");
+        }
         let held = logs("0x7").await.unwrap();
         assert_eq!(held.as_array().map(Vec::len), Some(2));
         // A filter below them fails once, then reads from road 7 on.
@@ -3157,6 +3212,7 @@ mod tests {
         let key = k256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
         let raw = |nonce| alloy_primitives::hex::encode_prefixed(transfer(&key, nonce));
         let mut chain = chain();
+        chain.network.gas_limit = 21_000;
         let sender = seth_executor::admit(&transfer(&key, 0), &chain.network.evm, 0)
             .unwrap()
             .sender;

@@ -33,8 +33,8 @@ use revm::{
     Database, ExecuteEvm,
 };
 use seth_engine::{
-    tx_env, Engine, EngineError, EngineOutput, Env, Natives, Outcome, PreState, Sequential,
-    StateReadError,
+    tx_env, Engine, EngineError, EngineOutput, Env, Natives, Outcome, PreState, Rejection,
+    Sequential, StateReadError,
 };
 use seth_evm_tx::DecodedTx;
 
@@ -130,9 +130,9 @@ struct Run {
 }
 
 impl Run {
-    fn rejected() -> Self {
+    fn rejected(reason: Rejection) -> Self {
         Run {
-            outcome: Outcome::Rejected,
+            outcome: Outcome::Rejected(reason),
             reads: Vec::new(),
         }
     }
@@ -267,7 +267,7 @@ impl Block<'_> {
     ) -> Result<(Run, Vec<(Location, Entry)>), Stop> {
         let decoded = &self.txs[tx];
         if decoded.gas_limit() > self.env.gas_limit {
-            return Ok((Run::rejected(), Vec::new()));
+            return Ok((Run::rejected(Rejection::GasLimitReached), Vec::new()));
         }
         let db = evm.ctx.journaled_state.db_mut();
         db.tx = tx;
@@ -291,9 +291,9 @@ impl Block<'_> {
             Err(EVMError::Database(MemoryError::State(error))) => {
                 Err(Stop::Fatal(EngineError::State(error)))
             }
-            Err(EVMError::Transaction(_)) => {
+            Err(EVMError::Transaction(error)) => {
                 let run = Run {
-                    outcome: Outcome::Rejected,
+                    outcome: Outcome::Rejected(Rejection::of(&error)),
                     reads,
                 };
                 Ok((run, Vec::new()))
@@ -369,13 +369,20 @@ impl Block<'_> {
             .ok_or(EngineError::Invariant("a transaction never ran"))?;
         let mut remaining = self.env.gas_limit;
         let mut cut = None;
-        for (index, outcome) in runs.iter().enumerate() {
-            if let Outcome::Executed(result) = outcome {
-                if self.txs[index].gas_limit() > remaining {
+        for (index, outcome) in runs.iter_mut().enumerate() {
+            let fits = self.txs[index].gas_limit() <= remaining;
+            match outcome {
+                Outcome::Executed(_) if !fits => {
                     cut = Some(index);
                     break;
                 }
-                remaining = remaining.saturating_sub(result.tx_gas_used());
+                Outcome::Executed(result) => {
+                    remaining = remaining.saturating_sub(result.tx_gas_used());
+                }
+                // The sequential engine checks the block gas before the nonce
+                // and the balance.
+                Outcome::Rejected(reason) if !fits => *reason = Rejection::GasLimitReached,
+                Outcome::Rejected(_) => {}
             }
         }
         if let Some(cut) = cut {
@@ -386,7 +393,7 @@ impl Block<'_> {
             for (tx, outcome) in runs.iter_mut().enumerate().skip(cut) {
                 *outcome = {
                     let run = if self.txs[tx].gas_limit() > remaining {
-                        Ok((Run::rejected(), Vec::new()))
+                        Ok((Run::rejected(Rejection::GasLimitReached), Vec::new()))
                     } else {
                         self.execute(&mut evm, tx)
                     };
@@ -489,7 +496,10 @@ impl Database for MemoryDb<'_> {
     }
 
     fn block_hash(&mut self, number: u64) -> Result<B256, MemoryError> {
-        Ok(self.env.block_hash(number))
+        let env = self.env;
+        env.block_hash(number, |slot| {
+            self.storage(seth_engine::HISTORY_STORAGE_ADDRESS, slot)
+        })
     }
 }
 

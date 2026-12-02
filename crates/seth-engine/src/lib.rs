@@ -235,10 +235,12 @@ impl Rejection {
 pub enum Refusal {
     /// It does not fit the gas the block has left.
     GasLimitReached,
+    /// Execution refuses it before charging gas.
     Invalid(InvalidTransaction),
 }
 
 impl Refusal {
+    /// The metric reason of the refusal.
     pub fn reason(&self) -> Rejection {
         match self {
             Self::GasLimitReached => Rejection::GasLimitReached,

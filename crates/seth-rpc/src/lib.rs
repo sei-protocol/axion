@@ -1671,7 +1671,6 @@ fn filter_id(args: &[Value]) -> Result<String, ErrorObjectOwned> {
         .ok_or_else(|| invalid("filter id must be a string"))
 }
 
-/// Why the chain lacks block `number`, given the oldest block it holds.
 /// The block at `number`, with block 0 naming the earliest one held, refusing
 /// one pruned from this node's history and `None` for one above the head.
 fn held(node: &dyn Chain, number: u64) -> Result<Option<BlockRef<'_>>, ErrorObjectOwned> {
@@ -1683,6 +1682,7 @@ fn held(node: &dyn Chain, number: u64) -> Result<Option<BlockRef<'_>>, ErrorObje
     }
 }
 
+/// Why the chain lacks block `number`, given the oldest block it holds.
 fn not_held(number: u64, earliest: u64) -> ErrorObjectOwned {
     if number < earliest {
         failed(format!(

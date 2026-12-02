@@ -33,8 +33,8 @@ use revm::{
     Database, ExecuteEvm,
 };
 use seth_engine::{
-    rejection, tx_env, Engine, EngineError, EngineOutput, Env, Natives, Outcome, PreState,
-    Rejection, Sequential, StateReadError,
+    rejection, tx_env, Engine, EngineError, EngineOutput, Env, Natives, Outcome, PreState, Refusal,
+    Sequential, StateReadError,
 };
 use seth_evm_tx::DecodedTx;
 
@@ -258,10 +258,7 @@ impl Block<'_> {
     ) -> Result<(Run, Vec<(Location, Entry)>), Stop> {
         let decoded = &self.txs[tx];
         if decoded.gas_limit() > self.env.gas_limit {
-            return Ok((
-                self.reject(evm, tx, Rejection::GasLimitReached)?,
-                Vec::new(),
-            ));
+            return Ok((self.reject(evm, tx, Refusal::GasLimitReached)?, Vec::new()));
         }
         let db = evm.ctx.journaled_state.db_mut();
         db.tx = tx;
@@ -286,7 +283,7 @@ impl Block<'_> {
                 Err(Stop::Fatal(EngineError::State(error)))
             }
             Err(EVMError::Transaction(error)) => {
-                let mut run = self.reject(evm, tx, Rejection::of(&error))?;
+                let mut run = self.reject(evm, tx, Refusal::Invalid(error))?;
                 run.reads.extend(reads);
                 Ok((run, Vec::new()))
             }
@@ -350,11 +347,11 @@ impl Block<'_> {
 
     /// Runs `tx` as rejected for `reason`, reading its sender's nonce to tell
     /// whether it is stale.
-    fn reject(&self, evm: &mut WorkerEvm<'_>, tx: usize, reason: Rejection) -> Result<Run, Stop> {
+    fn reject(&self, evm: &mut WorkerEvm<'_>, tx: usize, refusal: Refusal) -> Result<Run, Stop> {
         let db = evm.ctx.journaled_state.db_mut();
         db.tx = tx;
         db.reads.clear();
-        let outcome = rejection(db, &self.txs[tx], reason).map_err(|error| match error {
+        let outcome = rejection(db, &self.txs[tx], refusal).map_err(|error| match error {
             MemoryError::Blocked(blocking) => Stop::Blocked(blocking),
             MemoryError::State(error) => Stop::Fatal(EngineError::State(error)),
         })?;
@@ -387,8 +384,8 @@ impl Block<'_> {
                 }
                 // The sequential engine checks the block gas before the nonce
                 // and the balance.
-                Outcome::Rejected(reason) if !fits => *reason = Rejection::GasLimitReached,
-                Outcome::Rejected(_) | Outcome::Stale => {}
+                Outcome::Rejected(refusal) if !fits => *refusal = Refusal::GasLimitReached,
+                Outcome::Rejected(_) | Outcome::Stale(_) => {}
             }
         }
         if let Some(cut) = cut {
@@ -399,7 +396,7 @@ impl Block<'_> {
             for (tx, outcome) in runs.iter_mut().enumerate().skip(cut) {
                 *outcome = {
                     let run = if self.txs[tx].gas_limit() > remaining {
-                        self.reject(&mut evm, tx, Rejection::GasLimitReached)
+                        self.reject(&mut evm, tx, Refusal::GasLimitReached)
                             .map(|run| (run, Vec::new()))
                     } else {
                         self.execute(&mut evm, tx)

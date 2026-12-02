@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use seth_executor::{Path, Rejected, Rejection, RECOVERED};
+use seth_ordering::{Removal, Removed};
 use seth_validator::node::{Heard, Node};
 use seth_validator::stats::{Actor, LockTimes, Signed, Stats};
 
@@ -100,6 +101,9 @@ pub struct Metrics {
     /// Transactions roads rejected without running them, by reason, in the
     /// order of [`Rejection::ALL`].
     pub rejected: [AtomicU64; Rejection::ALL.len()],
+    /// Transactions the canonical order left out of roads, by reason, in the
+    /// order of [`Removal::ALL`].
+    pub removed: [AtomicU64; Removal::ALL.len()],
     /// Bytes on disk by store, and free and in all on the `--data` volume,
     /// as last sampled.
     pub disk: Mutex<Vec<(&'static str, u64)>>,
@@ -168,6 +172,7 @@ impl Metrics {
             senders_taken: AtomicU64::new(0),
             senders_dropped: AtomicU64::new(0),
             rejected: [const { AtomicU64::new(0) }; Rejection::ALL.len()],
+            removed: [const { AtomicU64::new(0) }; Removal::ALL.len()],
             seal_threads: AtomicU64::new(0),
             recover_threads: AtomicU64::new(0),
             disk: Mutex::new(Vec::new()),
@@ -209,6 +214,15 @@ impl Metrics {
     pub fn rejected(&self, rejected: &[Rejected]) {
         for tx in rejected {
             self.rejected[tx.reason as usize].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Counts the transactions the canonical order left out of a road.
+    pub fn removed(&self, removed: &Removed) {
+        for (counter, &count) in self.removed.iter().zip(removed) {
+            if count != 0 {
+                counter.fetch_add(count, Relaxed);
+            }
         }
     }
 
@@ -482,18 +496,25 @@ impl Metrics {
         )
     }
 
-    /// The transactions roads rejected without running them, by reason.
+    /// The transactions roads rejected or the canonical order left out, by
+    /// reason. A reason both give is one row.
     fn rejected_rows(&self) -> String {
+        let rejected = Rejection::ALL.iter().map(|r| r.label()).zip(&self.rejected);
+        let removed = Removal::ALL.iter().map(|r| r.label()).zip(&self.removed);
+        let mut rows: Vec<(&str, u64)> = Vec::new();
+        for (label, count) in rejected.chain(removed) {
+            let count = count.load(Relaxed);
+            match rows.iter_mut().find(|(l, _)| *l == label) {
+                Some(row) => row.1 += count,
+                None => rows.push((label, count)),
+            }
+        }
         let mut out = "# HELP seth_follow_txs_rejected_total Transactions roads rejected \
-                       without running them, by reason.\n\
+                       without running them or left out by the canonical order, by reason.\n\
                        # TYPE seth_follow_txs_rejected_total counter\n"
             .to_owned();
-        for (reason, count) in Rejection::ALL.iter().zip(&self.rejected) {
-            out += &format!(
-                "seth_follow_txs_rejected_total{{reason=\"{}\"}} {}\n",
-                reason.label(),
-                count.load(Relaxed)
-            );
+        for (label, count) in rows {
+            out += &format!("seth_follow_txs_rejected_total{{reason=\"{label}\"}} {count}\n");
         }
         out
     }
@@ -1333,6 +1354,25 @@ mod tests {
                 "{rows}"
             );
         }
+    }
+
+    #[test]
+    fn exports_rejections_and_removals_by_reason() {
+        let m = Metrics::new();
+        m.removed(&[1, 2, 3, 4, 5]);
+        m.rejected[Rejection::NonceTooLow as usize].fetch_add(10, Relaxed);
+        let rows = m.rejected_rows();
+        for row in [
+            "{reason=\"nonce_too_high\"} 0\n",
+            "{reason=\"nonce_too_low\"} 14\n",
+            "{reason=\"invalid_fee\"} 1\n",
+            "{reason=\"duplicate\"} 2\n",
+            "{reason=\"nonce_conflict\"} 3\n",
+            "{reason=\"nonce_gap\"} 5\n",
+        ] {
+            assert!(rows.contains(row), "{row}");
+        }
+        assert_eq!(rows.matches("nonce_too_low").count(), 1);
     }
 
     #[test]

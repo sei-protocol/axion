@@ -10,7 +10,7 @@ use seth_executor::{
     FlatState, Path, Pending, Planned, RowChange, SpecId, View,
 };
 use seth_gov::Governance;
-use seth_ordering::{order, TxMeta};
+use seth_ordering::{order, Ordered, Removed, TxMeta};
 use seth_state_layout::flat::{physical_key, value_header, Write};
 use seth_types::BlockContext;
 use std::convert::Infallible;
@@ -123,6 +123,8 @@ pub struct Executed {
     /// The base fee schedule the block's cursor row holds: its own base fee,
     /// then those of the blocks after it.
     pub base_fees: Vec<U256>,
+    /// The transactions the canonical order left out, by reason.
+    pub removed: Removed,
 }
 
 /// Why [`execute`] failed, and so what `state` holds afterwards.
@@ -184,6 +186,7 @@ pub struct Plan {
     legacy: Hash,
     base_fees: Vec<U256>,
     pending: Pending,
+    removed: Removed,
 }
 
 impl Plan {
@@ -243,7 +246,10 @@ fn plan_on(
         prevrandao: block.prevrandao,
         parent_hash: *parent_hash,
     };
-    let order = canonical_order(&txs, base_fee, state)?;
+    let Ordered {
+        txs: order,
+        removed,
+    } = canonical_order(&txs, base_fee, state)?;
     arrange(&mut txs, &order);
     let absent = network
         .missing_account_balance
@@ -338,6 +344,7 @@ fn plan_on(
         legacy,
         base_fees,
         pending,
+        removed,
     })
 }
 
@@ -361,14 +368,13 @@ fn arrange(txs: &mut Vec<DecodedTx>, order: &[usize]) {
     txs.truncate(order.len());
 }
 
-/// The positions of `txs` in SIP-6 canonical order at `base_fee` on the
-/// parent state `state`. A transaction whose fee cap is below `base_fee` is
-/// left out.
+/// The SIP-6 canonical order of `txs` at `base_fee` on the parent state
+/// `state`. A transaction whose fee cap is below `base_fee` is left out.
 fn canonical_order(
     txs: &[DecodedTx],
     base_fee: U256,
     state: View<'_>,
-) -> Result<Vec<usize>, ExecuteError> {
+) -> Result<Ordered, ExecuteError> {
     let metas: Vec<TxMeta> = txs
         .iter()
         .map(|tx| {
@@ -490,6 +496,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
         planned,
         base_fees,
         pending,
+        removed,
         ..
     } = plan;
     if seal.tip.block_hash != hash {
@@ -514,6 +521,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
         receipt_hash: seal.receipt_hash,
         tip: seal.tip,
         base_fees,
+        removed,
     })
 }
 

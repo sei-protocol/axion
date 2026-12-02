@@ -925,7 +925,7 @@ fn recoverer() -> std::result::Result<Arc<ThreadPool>, String> {
         .map_err(|e| format!("recovering threads: {e}"))
 }
 
-/// Roads' leftovers queued to drop apart before dropping them in place.
+/// Roads' leftovers the drop thread may fall behind by.
 const DROPS_AHEAD: usize = 4;
 
 /// Drops `value` on a bulk thread, so freeing a road's outputs does not hold

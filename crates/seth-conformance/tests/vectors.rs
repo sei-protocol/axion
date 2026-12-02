@@ -900,7 +900,7 @@ fn check_ordering(case: &Value) -> Result<(), String> {
     let got = seth_ordering::order(&txs, |i| {
         Ok::<_, Infallible>(nonces.get(&txs[i].sender).copied().unwrap_or(0))
     });
-    let got: Vec<[u8; 32]> = got.unwrap().into_iter().map(|i| txs[i].hash).collect();
+    let got: Vec<[u8; 32]> = got.unwrap().txs.into_iter().map(|i| txs[i].hash).collect();
     let want = case["output"]["order"]
         .as_array()
         .ok_or("order missing")?

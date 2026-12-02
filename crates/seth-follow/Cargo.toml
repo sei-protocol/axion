@@ -20,6 +20,7 @@ seth-executor = { path = "../seth-executor" }
 seth-giga = { path = "../seth-giga" }
 seth-gov = { path = "../seth-gov" }
 seth-lthash = { path = "../seth-lthash" }
+seth-ordering = { path = "../seth-ordering" }
 seth-p2p = { path = "../seth-p2p" }
 seth-rpc = { path = "../seth-rpc" }
 seth-state-layout = { path = "../seth-state-layout" }

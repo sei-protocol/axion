@@ -403,6 +403,7 @@ impl Chain {
         METRICS.roads.fetch_add(1, Relaxed);
         METRICS.gas.fetch_add(executed.output.gas_used, Relaxed);
         METRICS.rejected(&executed.output.rejected);
+        METRICS.removed(&executed.removed);
         log_rejected(index, txs.len(), &executed.output, self.network.gas_limit);
         let (rows, deleted) = self.state.held();
         METRICS.held_rows.store(rows as u64, Relaxed);

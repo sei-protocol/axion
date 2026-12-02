@@ -4085,6 +4085,7 @@ dependencies = [
  "seth-giga",
  "seth-gov",
  "seth-lthash",
+ "seth-ordering",
  "seth-p2p",
  "seth-rpc",
  "seth-state-layout",

@@ -213,7 +213,7 @@ impl Metrics {
     /// Counts the transactions a road rejected without running them.
     pub fn rejected(&self, rejected: &[Rejected]) {
         for tx in rejected {
-            self.rejected[tx.reason as usize].fetch_add(1, Relaxed);
+            self.rejected[tx.refusal.reason() as usize].fetch_add(1, Relaxed);
         }
     }
 

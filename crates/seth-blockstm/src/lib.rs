@@ -33,7 +33,7 @@ use revm::{
     Database, ExecuteEvm,
 };
 use seth_engine::{
-    tx_env, Engine, EngineError, EngineOutput, Env, Natives, Outcome, PreState, Rejection,
+    tx_env, Engine, EngineError, EngineOutput, Env, Natives, Outcome, PreState, Refusal,
     Sequential, StateReadError,
 };
 use seth_evm_tx::DecodedTx;
@@ -130,9 +130,9 @@ struct Run {
 }
 
 impl Run {
-    fn rejected(reason: Rejection) -> Self {
+    fn rejected(refusal: Refusal) -> Self {
         Run {
-            outcome: Outcome::Rejected(reason),
+            outcome: Outcome::Rejected(refusal),
             reads: Vec::new(),
         }
     }
@@ -267,7 +267,7 @@ impl Block<'_> {
     ) -> Result<(Run, Vec<(Location, Entry)>), Stop> {
         let decoded = &self.txs[tx];
         if decoded.gas_limit() > self.env.gas_limit {
-            return Ok((Run::rejected(Rejection::GasLimitReached), Vec::new()));
+            return Ok((Run::rejected(Refusal::GasLimitReached), Vec::new()));
         }
         let db = evm.ctx.journaled_state.db_mut();
         db.tx = tx;
@@ -293,7 +293,7 @@ impl Block<'_> {
             }
             Err(EVMError::Transaction(error)) => {
                 let run = Run {
-                    outcome: Outcome::Rejected(Rejection::of(&error)),
+                    outcome: Outcome::Rejected(Refusal::Invalid(error)),
                     reads,
                 };
                 Ok((run, Vec::new()))
@@ -381,7 +381,7 @@ impl Block<'_> {
                 }
                 // The sequential engine checks the block gas before the nonce
                 // and the balance.
-                Outcome::Rejected(reason) if !fits => *reason = Rejection::GasLimitReached,
+                Outcome::Rejected(refusal) if !fits => *refusal = Refusal::GasLimitReached,
                 Outcome::Rejected(_) => {}
             }
         }
@@ -393,7 +393,7 @@ impl Block<'_> {
             for (tx, outcome) in runs.iter_mut().enumerate().skip(cut) {
                 *outcome = {
                     let run = if self.txs[tx].gas_limit() > remaining {
-                        Ok((Run::rejected(Rejection::GasLimitReached), Vec::new()))
+                        Ok((Run::rejected(Refusal::GasLimitReached), Vec::new()))
                     } else {
                         self.execute(&mut evm, tx)
                     };

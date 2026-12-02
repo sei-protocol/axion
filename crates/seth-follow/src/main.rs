@@ -2340,7 +2340,8 @@ fn log_rejected(road: u64, txs: usize, output: &BlockOutput, gas_limit: u64) {
             sender = %Address::from(tx.sender),
             nonce = tx.nonce,
             gas_limit = tx.gas_limit,
-            reason = tx.reason.label(),
+            reason = tx.refusal.reason().label(),
+            error = %tx.refusal,
             "road rejected transaction"
         );
     }
@@ -2348,7 +2349,7 @@ fn log_rejected(road: u64, txs: usize, output: &BlockOutput, gas_limit: u64) {
         output
             .rejected
             .iter()
-            .filter(|tx| tx.reason == reason)
+            .filter(|tx| tx.refusal.reason() == reason)
             .count()
     };
     info!(

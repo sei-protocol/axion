@@ -713,7 +713,7 @@ mod tests {
         }
     }
 
-    /// Blocks run by sei-chain's EVM-only app (e57194e36) with the default
+    /// Blocks run by sei-chain's EVM-only app (c81203dc7) with the default
     /// storage config and epochs of 1000 roads, starting from InitChain at
     /// height 1: two transfers in reverse nonce order, a transfer whose nonce
     /// is stale, a create that writes storage and logs, a call that fails, and
@@ -770,7 +770,7 @@ mod tests {
         check(&network, expected);
     }
 
-    /// App hashes of blocks run by sei-chain's EVM-only app (e57194e36) from
+    /// App hashes of blocks run by sei-chain's EVM-only app (c81203dc7) from
     /// InitChain at height 1, with epochs of 1000 roads and an `evm_alloc` of 2^70 wei for the test
     /// signer and 7 wei for 0x…02: a transfer from the signer beside one from
     /// an account the alloc does not fund, another transfer, and an empty
@@ -881,7 +881,7 @@ mod tests {
     /// hashes.
     type Expected<'a> = (Vec<Vec<u8>>, &'a str, &'a str, &'a str, &'a str, &'a str);
 
-    /// Empty blocks run by sei-chain's EVM-only app (e57194e36) from
+    /// Empty blocks run by sei-chain's EVM-only app (c81203dc7) from
     /// InitChain at height 1, with two validators of weight 1 and epochs of
     /// 3 roads: roads 1, 3 and 6 write the epoch registry row.
     #[test]

@@ -40,6 +40,16 @@ fn transfer(key: &SigningKey, nonce: u64, tip: u128, to: [u8; 20]) -> Vec<u8> {
     raw
 }
 
+/// Checks that every block holds the transaction of each of its receipts.
+fn assert_blocks_match_receipts(node: &Node) {
+    for number in 1..=node.head().number {
+        let block = node.block(number).expect("block");
+        let hashes: Vec<[u8; 32]> = block.txs.iter().map(|raw| keccak256(raw).0).collect();
+        let receipts: Vec<[u8; 32]> = block.receipts.iter().map(|r| r.tx_hash).collect();
+        assert_eq!(hashes, receipts, "block {number}");
+    }
+}
+
 #[test]
 fn produces_and_replays_blocks() {
     let alice = SigningKey::from_slice(&[1; 32]).expect("key");
@@ -81,10 +91,11 @@ fn produces_and_replays_blocks() {
         "stale nonce"
     );
 
-    // An unfunded sender is rejected in the block and leaves the mempool.
+    // An unfunded sender with the higher tip runs first, is rejected in the
+    // block and leaves the mempool.
     let dave = SigningKey::from_slice(&[4; 32]).expect("key");
     node.submit(transfer(&alice, 2, 1, carol)).expect("submit");
-    node.submit(transfer(&dave, 0, 1, carol)).expect("submit");
+    node.submit(transfer(&dave, 0, 9, carol)).expect("submit");
     let output = node.produce(11).expect("block 2");
     assert_eq!(
         output.receipts.len(),
@@ -94,6 +105,7 @@ fn produces_and_replays_blocks() {
     assert!(output.receipts.iter().all(|receipt| receipt.status));
     assert_eq!(node.pending(), 0);
     assert_eq!(node.state().nonce(&address(&alice)).unwrap(), 4);
+    assert_blocks_match_receipts(&node);
     let head = node.head();
     let checksum = node.state().checksum();
     drop(node);
@@ -133,5 +145,6 @@ fn defers_what_does_not_fit_the_block() {
     assert_eq!(node.pending(), 1);
     assert_eq!(node.produce(2).expect("block 2").receipts.len(), 1);
     assert_eq!(node.state().nonce(&address(&alice)).unwrap(), 3);
+    assert_blocks_match_receipts(&node);
     std::fs::remove_dir_all(&data).expect("cleanup");
 }

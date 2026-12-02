@@ -2,6 +2,7 @@
 //! and computes the app hash its validators vote on.
 
 use alloy_primitives::{hex, keccak256, U256};
+use rayon::prelude::*;
 use rayon::ThreadPool;
 use seth_engine::{Engine, Natives, NoNatives};
 use seth_executor::{
@@ -12,6 +13,7 @@ use seth_gov::Governance;
 use seth_ordering::{order, TxMeta};
 use seth_state_layout::flat::{physical_key, value_header, Write};
 use seth_types::BlockContext;
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -358,7 +360,13 @@ fn canonical_order(
             }
         })
         .collect();
-    order(&metas, |sender| state.nonce(sender)).map_err(|e| internal(e.to_string()))
+    // The lookups are independent, so read them in parallel up front.
+    let nonces: Vec<u64> = metas
+        .par_iter()
+        .map(|meta| state.nonce(&meta.sender))
+        .collect::<Result<_, _>>()
+        .map_err(|e| internal(e.to_string()))?;
+    order(&metas, |i| Ok::<_, Infallible>(nonces[i])).map_err(|e| match e {})
 }
 
 /// The highest base fee `base_fees`, a block's schedule, sets for the blocks

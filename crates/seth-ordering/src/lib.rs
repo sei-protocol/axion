@@ -1,8 +1,7 @@
 //! SIP-6 canonical transaction ordering of one cut.
 
+use alloy_primitives::map::HashMap;
 use alloy_primitives::U256;
-use std::cmp::Reverse;
-use std::collections::HashMap;
 
 pub type Address = [u8; 20];
 pub type TxHash = [u8; 32];
@@ -18,63 +17,75 @@ pub struct TxMeta {
     pub tip: Option<U256>,
 }
 
-/// Greater tip first, then lower hash: the smaller key goes first.
-type Key = (Reverse<U256>, TxHash);
+/// Greater tip first, then lower hash: the smaller key goes first. It holds
+/// the inverted tip and then the hash as big-endian words, which compare
+/// faster than a `(Reverse<U256>, TxHash)`.
+type Key = [u64; 8];
+
+fn key(tip: U256, hash: &TxHash) -> Key {
+    let mut key = [0; 8];
+    for (k, limb) in key.iter_mut().zip(tip.as_limbs().iter().rev()) {
+        *k = !limb;
+    }
+    for (k, word) in key[4..].iter_mut().zip(hash.as_chunks::<8>().0) {
+        *k = u64::from_be_bytes(*word);
+    }
+    key
+}
 
 /// Returns the indices into `txs` of the canonical sequence.
 ///
-/// `next_nonce` gives the parent-state nonce of a sender, 0 for one with no
-/// account. An occurrence whose fee cap is below the base fee, a repeated
-/// hash, the loser of a nonce conflict, a stale nonce and every nonce after a
-/// gap are left out.
+/// `next_nonce(i)` gives the parent-state nonce of the sender of `txs[i]`, 0
+/// for one with no account. An occurrence whose fee cap is below the base
+/// fee, a repeated hash, the loser of a nonce conflict, a stale nonce and
+/// every nonce after a gap are left out.
 pub fn order<E>(
     txs: &[TxMeta],
-    mut next_nonce: impl FnMut(&Address) -> Result<u64, E>,
+    mut next_nonce: impl FnMut(usize) -> Result<u64, E>,
 ) -> Result<Vec<usize>, E> {
-    let mut keys: Vec<Key> = txs
-        .iter()
-        .map(|tx| (Reverse(tx.tip.unwrap_or_default()), tx.hash))
-        .collect();
-    let mut order: Vec<usize> = (0..txs.len()).filter(|&i| txs[i].tip.is_some()).collect();
     // By nonce, then by key: each sender's nonces come in order, the winner of
     // a nonce conflict first, and occurrences of one hash next to each other.
-    order.sort_unstable_by(|&a, &b| (txs[a].nonce, keys[a]).cmp(&(txs[b].nonce, keys[b])));
-    let mut last: HashMap<Address, usize> = HashMap::new();
+    let mut candidates: Vec<(u64, Key, usize)> = txs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, tx)| Some((tx.nonce, key(tx.tip?, &tx.hash), i)))
+        .collect();
+    candidates.sort_unstable();
+    let mut last: HashMap<Address, (u64, Key)> =
+        HashMap::with_capacity_and_hasher(candidates.len(), Default::default());
     let mut previous = None;
-    let mut kept = 0;
-    for at in 0..order.len() {
-        let i = order[at];
+    let mut kept: Vec<(Key, u64, usize)> = Vec::with_capacity(candidates.len());
+    for (nonce, mut key, i) in candidates {
         let tx = &txs[i];
         if previous.replace(tx.hash) == Some(tx.hash) {
             continue;
         }
         match last.get(&tx.sender) {
-            Some(&j) => {
-                if txs[j].nonce.wrapping_add(1) != tx.nonce {
+            Some(&(before, before_key)) => {
+                if before.wrapping_add(1) != nonce {
                     continue;
                 }
                 // A transaction never goes before the one it follows.
-                keys[i] = keys[i].max(keys[j]);
+                key = key.max(before_key);
             }
             None => {
-                if next_nonce(&tx.sender)? != tx.nonce {
+                if next_nonce(i)? != nonce {
                     continue;
                 }
             }
         }
-        last.insert(tx.sender, i);
-        order[kept] = i;
-        kept += 1;
+        last.insert(tx.sender, (nonce, key));
+        kept.push((key, nonce, i));
     }
-    order.truncate(kept);
-    order.sort_unstable_by(|&a, &b| (keys[a], txs[a].nonce).cmp(&(keys[b], txs[b].nonce)));
-    Ok(order)
+    kept.sort_unstable();
+    Ok(kept.into_iter().map(|(_, _, i)| i).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use std::cmp::Reverse;
     use std::collections::{BTreeMap, BinaryHeap};
     use std::convert::Infallible;
 

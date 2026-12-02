@@ -14,9 +14,9 @@ use seth_gov::gov::{Electorate, Genesis};
 use seth_gov::params::{self, Change, Gov};
 use seth_gov::{upgrade, Governance, Upgrades};
 
-/// The upgrade names this binary ships, none of which changes EVM-only
-/// state, in the format of sei-chain's `app/upgradenames/tags`.
-pub const RELEASE_NAMES: &str = include_str!("upgrade_names");
+/// The Giga upgrade names this binary ships, none of which changes EVM-only
+/// state, one per line as in sei-chain's `app/upgradenames/giga_tags`.
+pub const RELEASE_NAMES: &str = include_str!("giga_upgrade_names");
 
 /// The upgrade a `giga_test_upgrade` build of sei-chain applies.
 pub const TEST_UPGRADE: &str = "vX.Y-test";
@@ -129,8 +129,8 @@ pub fn from_autobahn(
 fn upgrades(release_names: &str, skip_heights: Vec<u64>, test_upgrades: bool) -> Upgrades {
     let mut handlers: std::collections::BTreeMap<Box<str>, Option<upgrade::Handler>> =
         release_names
-            .split(['\n', ','])
-            .map(|name| name.strip_suffix('\r').unwrap_or(name))
+            .lines()
+            .map(str::trim)
             .filter(|name| !name.is_empty())
             .map(|name| (name.into(), None))
             .collect();
@@ -317,14 +317,17 @@ mod tests {
         assert_eq!(g.genesis.starting_proposal_id, 7);
         assert_eq!(g.genesis.applied_upgrades, ["v6.7", "v6.8"]);
         assert_eq!(g.upgrades.skip_heights, [9]);
-        assert!(g.upgrades.handlers.contains_key("v6.8"));
+        assert!(
+            !g.upgrades.handlers.contains_key("v6.8"),
+            "a mainnet release name is not a Giga upgrade"
+        );
         assert!(g.upgrades.handlers[TEST_UPGRADE].is_some());
     }
 
     #[test]
     fn takes_release_names_from_a_file() {
         let g = {
-            let release_names = String::from("v6.7\r\nv6.8,v9.9\n");
+            let release_names = String::from("v6.7\r\n v6.8 \n\nv9.9\n");
             from_autobahn(
                 autobahn(GOVERNANCE, [A, B]).as_bytes(),
                 &release_names,

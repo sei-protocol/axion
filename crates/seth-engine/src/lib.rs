@@ -239,11 +239,6 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    /// The refusal of a transaction with nonce `tx` from a sender at `state`.
-    pub fn nonce_too_low(tx: u64, state: u64) -> Self {
-        Self::Invalid(InvalidTransaction::NonceTooLow { tx, state })
-    }
-
     pub fn reason(&self) -> Rejection {
         match self {
             Self::GasLimitReached => Rejection::GasLimitReached,
@@ -553,7 +548,7 @@ mod tests {
             (gas.reason(), gas.to_string()),
             (Rejection::GasLimitReached, "gas limit reached".into())
         );
-        let stale = Refusal::nonce_too_low(3, 5);
+        let stale = Refusal::Invalid(InvalidTransaction::NonceTooLow { tx: 3, state: 5 });
         assert_eq!(
             (stale.reason(), stale.to_string()),
             (Rejection::NonceTooLow, "nonce 3 too low, expected 5".into())

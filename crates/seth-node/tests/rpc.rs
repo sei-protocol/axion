@@ -23,6 +23,8 @@ const ANSWER: &str = "602a60005260206000f3";
 const EMITTER: &str = "600760006000a100";
 /// Counts down from 600,000, so that a call to it uses 15,621,003 gas.
 const BURNER: &str = "620927c05b600190038060045700";
+/// Reverts unless more than the EIP-7825 cap of 16,777,216 gas is left.
+const GREEDY: &str = "5a630100000010600d575f5ffd5b00";
 
 fn address(key: &SigningKey) -> [u8; 20] {
     let point = key.verifying_key().to_encoded_point(false);
@@ -898,7 +900,10 @@ async fn estimates_gas_up_to_the_most_a_transaction_may_declare() {
     let genesis = json!({
         "chain_id": CHAIN_ID,
         "gas_limit": 30_000_000,
-        "alloc": [{"address": hex::encode(burner), "code": BURNER}],
+        "alloc": [
+            {"address": hex::encode(burner), "code": BURNER},
+            {"address": hex::encode([0x9e; 20]), "code": GREEDY},
+        ],
     });
     let data = std::env::temp_dir().join(format!("seth-node-burner-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
@@ -914,6 +919,15 @@ async fn estimates_gas_up_to_the_most_a_transaction_may_declare() {
         .request::<Value, _>("eth_estimateGas", rpc_params![call])
         .await;
     assert_eq!(gas.expect("estimate"), json!(format!("0x{:x}", 15_621_003)));
+    let greedy = json!({"to": hex20([0x9e; 20]), "gas": format!("0x{:x}", 30_000_000)});
+    let called = client
+        .request::<Value, _>("eth_call", rpc_params![greedy.clone()])
+        .await;
+    assert_eq!(called.expect("call"), json!("0x"));
+    let estimated = client
+        .request::<Value, _>("eth_estimateGas", rpc_params![greedy])
+        .await;
+    assert!(estimated.is_err(), "estimated {estimated:?} above the cap");
     std::fs::remove_dir_all(&data).expect("cleanup");
 }
 

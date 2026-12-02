@@ -418,6 +418,11 @@ pub fn initial_gas(tx: &DecodedTx, spec: SpecId) -> Result<InitialAndFloorGas, I
     )
 }
 
+/// The EIP-7825 cap on the gas a transaction under `spec` may declare.
+pub fn tx_gas_cap(spec: SpecId) -> u64 {
+    cfg(spec).tx_gas_limit_cap()
+}
+
 /// Why a block at `env` rejects `tx` before charging it gas, apart from its
 /// nonce, its sender's code and the gas earlier transactions use.
 pub fn check_tx(env: &Env, tx: &DecodedTx) -> Result<(), InvalidTransaction> {
@@ -618,5 +623,50 @@ mod tests {
             first.block_hash(299, history),
             Ok(B256::from(U256::from(300)))
         );
+    }
+
+    #[test]
+    fn sei_amsterdam_prices_and_defines_opcodes_as_osaka() {
+        struct Code(Bytecode);
+        impl PreState for Code {
+            fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+                Ok((address == Address::repeat_byte(0xc0))
+                    .then(|| AccountInfo::default().with_code(self.0.clone())))
+            }
+            fn storage(&self, _: Address, _: U256) -> Result<U256, StateReadError> {
+                Ok(U256::ZERO)
+            }
+            fn code_by_hash(&self, _: B256) -> Result<Bytecode, StateReadError> {
+                Ok(self.0.clone())
+            }
+        }
+        let env = Env {
+            chain_id: 1,
+            spec: SpecId::AMSTERDAM,
+            number: 1,
+            timestamp: 0,
+            gas_limit: 30_000_000,
+            coinbase: Address::ZERO,
+            base_fee: 0,
+            prevrandao: B256::ZERO,
+            parent_hash: B256::ZERO,
+        };
+        // SLOTNUM; a cold EXTCODESIZE; an SSTORE that sets a cold slot.
+        for (code, gas) in [
+            ("4b00", None),
+            ("61dead3b00", Some(21_000 + 3 + 2_600)),
+            ("600160005500", Some(21_000 + 6 + 2_100 + SSTORE_SET)),
+        ] {
+            let state = Code(Bytecode::new_raw(hex::decode(code).unwrap().into()));
+            let tx = TxEnv {
+                kind: TxKind::Call(Address::repeat_byte(0xc0)),
+                gas_limit: 1_000_000,
+                gas_price: 0,
+                ..TxEnv::default()
+            };
+            let result = call(&env, &state, &NoNatives, tx).unwrap();
+            let used = result.is_success().then(|| result.tx_gas_used());
+            assert_eq!(used, gas, "code {code}");
+        }
     }
 }

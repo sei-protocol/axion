@@ -985,20 +985,13 @@ pub struct Receipt {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockOutput {
-    /// The receipts of the executed and the stale transactions, in block order.
+    /// The receipts of the executed transactions, in block order.
     pub receipts: Vec<Receipt>,
+    /// The position in the block of the transaction of each receipt.
+    pub txs: Vec<usize>,
     pub gas_used: u64,
     pub writes: Vec<flat::Write>,
     pub evm_lattice: [u8; 32],
-}
-
-impl BlockOutput {
-    /// Drops the receipt of each stale transaction whose hash `has_receipt`
-    /// says already has one from an earlier block.
-    pub fn drop_receipted(&mut self, has_receipt: impl Fn(&[u8; 32]) -> bool) {
-        self.receipts
-            .retain(|r| r.gas_used != 0 || !has_receipt(&r.tx_hash));
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1082,6 +1075,7 @@ pub fn execute_block_over(
     state.apply(block.context.number, &planned.writes)?;
     Ok(BlockOutput {
         receipts: planned.receipts,
+        txs: planned.txs,
         gas_used: planned.gas_used,
         evm_lattice: state.checksum(),
         writes: planned.writes,
@@ -1092,6 +1086,8 @@ pub fn execute_block_over(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Planned {
     pub receipts: Vec<Receipt>,
+    /// The position in the block of the transaction of each receipt.
+    pub txs: Vec<usize>,
     pub gas_used: u64,
     pub writes: Vec<flat::Write>,
 }
@@ -1218,43 +1214,39 @@ pub fn plan_decoded(
         })
         .collect::<Vec<_>>();
     let cumulative = cumulative_gas.last().copied().unwrap_or(0);
-    drop_repeated_stale(decoded, &mut output.outcomes);
-    let to_receipt =
-        |(index, ((tx, outcome), cumulative)): (usize, ((&DecodedTx, &Outcome), &u64))| {
-            let effective = effective_gas_price(tx, env.base_fee);
-            match outcome {
-                Outcome::Rejected | Outcome::Stale => {
-                    stale(tx, index as u64, *cumulative, effective)
-                }
-                Outcome::Executed(result) => {
-                    receipt(tx, index as u64, *cumulative, effective, result)
-                }
-            }
-        };
-    let mut receipts: Vec<_> = if decoded.len() < PARALLEL_TXS {
-        decoded
-            .iter()
-            .zip(&output.outcomes)
-            .zip(&cumulative_gas)
-            .enumerate()
-            .map(to_receipt)
-            .collect()
-    } else {
-        decoded
-            .par_iter()
-            .zip(&output.outcomes)
-            .zip(&cumulative_gas)
-            .enumerate()
-            .map(to_receipt)
-            .collect()
+    let executed: Vec<_> = output
+        .outcomes
+        .iter()
+        .enumerate()
+        .filter_map(|(position, outcome)| match outcome {
+            Outcome::Executed(result) => Some((position, result)),
+            Outcome::Rejected => None,
+        })
+        .collect();
+    // A rejected transaction is left out of the block, so the transaction
+    // index counts only the executed ones.
+    let to_receipt = |(index, &(position, result)): (usize, &(usize, _))| {
+        let tx = &decoded[position];
+        let effective = effective_gas_price(tx, env.base_fee);
+        receipt(
+            tx,
+            index as u64,
+            cumulative_gas[position],
+            effective,
+            result,
+        )
     };
-    // Only a rejected transaction that is not stale has no receipt.
-    let mut outcomes = output.outcomes.iter();
-    receipts.retain(|_| !matches!(outcomes.next(), Some(Outcome::Rejected)));
+    let receipts: Vec<_> = if executed.len() < PARALLEL_TXS {
+        executed.iter().enumerate().map(to_receipt).collect()
+    } else {
+        executed.par_iter().enumerate().map(to_receipt).collect()
+    };
+    let txs = executed.iter().map(|&(position, _)| position).collect();
     let writes = diff_writes(state, absent, &output.changes)?;
     rayon::spawn(move || drop(output));
     Ok(Planned {
         receipts,
+        txs,
         gas_used: cumulative,
         writes,
     })
@@ -1320,45 +1312,6 @@ fn invalid(index: usize, tx: &DecodedTx, reason: InvalidTx) -> BlockError {
         index,
         tx_hash: Some(tx.hash),
         reason,
-    }
-}
-
-/// Leaves a stale transaction without a receipt when its hash already has
-/// one earlier in the block.
-fn drop_repeated_stale(decoded: &[DecodedTx], outcomes: &mut [Outcome]) {
-    if !outcomes.iter().any(|o| matches!(o, Outcome::Stale)) {
-        return;
-    }
-    let mut receipted = map::HashSet::<[u8; 32]>::default();
-    for (tx, outcome) in decoded.iter().zip(outcomes) {
-        match outcome {
-            Outcome::Rejected => {}
-            Outcome::Stale => {
-                if !receipted.insert(tx.hash) {
-                    *outcome = Outcome::Rejected;
-                }
-            }
-            Outcome::Executed(_) => {
-                receipted.insert(tx.hash);
-            }
-        }
-    }
-}
-
-/// The receipt of a stale transaction: status 0, no gas, no state change.
-fn stale(tx: &DecodedTx, index: u64, cumulative: u64, effective: u128) -> Receipt {
-    Receipt {
-        tx_type: tx.tx_type(),
-        status: false,
-        gas_used: 0,
-        cumulative_gas_used: cumulative,
-        effective_gas_price: effective,
-        logs: Vec::new(),
-        bloom: [0; 256],
-        tx_hash: tx.hash,
-        tx_index: index,
-        sender: tx.sender,
-        contract_address: None,
     }
 }
 
@@ -2277,24 +2230,23 @@ mod tests {
     }
 
     #[test]
-    fn only_a_stale_rejection_gets_a_receipt() {
+    fn a_rejected_transaction_has_no_receipt() {
         let (raw, sender) = signed_transfer();
         let chain = ChainSpec {
             chain_id: 713_715,
             spec: SpecId::PRAGUE,
         };
-        for (nonce, receipts) in [(1, 1), (0, 0)] {
-            let balance = if nonce == 0 { 1 } else { 1_000_000 };
+        // Stale, then with too low a balance.
+        for (nonce, balance) in [(1, 1_000_000u64), (0, 1)] {
             let mut state =
                 FlatState::with_account(0, sender, U256::from(balance), nonce, Vec::new(), [])
                     .expect("state");
             let output =
                 execute_block(&mut state, &block(vec![raw.clone()]), &chain).expect("rejection");
-            assert_eq!(output.receipts.len(), receipts, "nonce {nonce}");
-            if let [receipt] = output.receipts.as_slice() {
-                assert!(!receipt.status);
-                assert_eq!((receipt.gas_used, receipt.tx_index), (0, 0));
-            }
+            assert!(
+                output.receipts.is_empty() && output.txs.is_empty(),
+                "nonce {nonce}"
+            );
         }
     }
 

@@ -19,9 +19,8 @@ import (
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/sei-protocol/sei-chain/giga/evmonly"
 	sdk "github.com/sei-protocol/sei-chain/sei-cosmos/types"
-	receipttypes "github.com/sei-protocol/sei-chain/sei-db/receipt_db/types"
 	gigatypes "github.com/sei-protocol/sei-chain/sei-db/state_db/giga/types"
-	evmtypes "github.com/sei-protocol/sei-chain/x/evm/types"
+	abevm "github.com/sei-protocol/sei-chain/sei-tendermint/autobahn/evm"
 )
 
 type file struct {
@@ -36,12 +35,11 @@ type tcase struct {
 }
 
 type input struct {
-	ChainID   uint64    `json:"chain_id"`
-	Fork      string    `json:"fork"`
-	Context   blockCtx  `json:"context"`
-	PreState  []account `json:"pre_state"`
-	Txs       []string  `json:"txs"`
-	Receipted []string  `json:"receipted_tx_hashes,omitempty"`
+	ChainID  uint64    `json:"chain_id"`
+	Fork     string    `json:"fork"`
+	Context  blockCtx  `json:"context"`
+	PreState []account `json:"pre_state"`
+	Txs      []string  `json:"txs"`
 }
 
 type blockCtx struct {
@@ -166,7 +164,7 @@ func run(in input) (*output, error) {
 			addresses[addr][key] = struct{}{}
 		}
 	}
-	txs := make([][]byte, len(in.Txs))
+	txs := make([]abevm.RawTx, len(in.Txs))
 	for i, tx := range in.Txs {
 		raw, err := hexutil.Decode(tx)
 		if err != nil {
@@ -175,14 +173,8 @@ func run(in input) (*output, error) {
 		txs[i] = raw
 	}
 	receipts := evmonly.NewMemoryReceiptStore()
-	for _, h := range in.Receipted {
-		r := &evmtypes.Receipt{TxHashHex: common.HexToHash(h).Hex(), BlockNumber: in.Context.Number - 1, Status: 1, GasUsed: 21000}
-		if err := receipts.SetReceipts(sdk.Context{}.WithContext(context.Background()), []receipttypes.ReceiptRecord{{TxHash: common.HexToHash(h), Receipt: r}}); err != nil {
-			return nil, err
-		}
-	}
 	executor := evmonly.NewExecutor(
-		evmonly.Config{DisableGasPriceCheck: true, RejectUnappliableTxs: true},
+		evmonly.Config{DisableGasPriceCheck: true},
 		evmonly.WithStore(readOnlyStore{evmonly.NewMemoryStore(state)}),
 		evmonly.WithReceiptStore(receipts),
 	)
@@ -199,7 +191,8 @@ func run(in input) (*output, error) {
 			ParentHash:  common.HexToHash(in.Context.ParentHash),
 			PrevRandao:  common.HexToHash(in.Context.Prevrandao),
 		},
-		Txs: txs,
+		Txs:        txs,
+		TxsOrdered: true,
 	})
 	if err != nil {
 		return &output{Error: err.Error(), PostState: []account{}, Receipts: []*receipt{}}, nil
@@ -238,16 +231,22 @@ func run(in input) (*output, error) {
 		}
 	}
 	slices.SortFunc(o.PostState, func(x, y account) int { return strings.Compare(x.Address, y.Address) })
+	// A rejected transaction is left out of the block: it has no stored
+	// receipt, and the stored index counts only the executed transactions.
 	for i, r := range result.Receipts {
-		stored, err := receipts.GetReceipt(sdk.Context{}, r.TxHash)
-		if err != nil || stored.BlockNumber != in.Context.Number || uint(stored.TransactionIndex) != r.TransactionIndex {
+		if result.Txs[i].Rejected {
 			o.Receipts = append(o.Receipts, nil)
 			continue
 		}
-		if stored.Status != uint32(r.Status) || stored.GasUsed != r.GasUsed || stored.CumulativeGasUsed != r.CumulativeGasUsed {
+		stored, err := receipts.GetReceipt(sdk.Context{}, r.TxHash)
+		if err != nil {
+			return nil, fmt.Errorf("tx %d: no stored receipt: %w", i, err)
+		}
+		if stored.BlockNumber != in.Context.Number || stored.Status != uint32(r.Status) || stored.GasUsed != r.GasUsed || stored.CumulativeGasUsed != r.CumulativeGasUsed {
 			return nil, fmt.Errorf("tx %d: stored receipt differs from result", i)
 		}
 		rec := toReceipt(r, result.Txs[i])
+		rec.TransactionIndex = uint(stored.TransactionIndex)
 		o.Receipts = append(o.Receipts, &rec)
 	}
 	return o, nil

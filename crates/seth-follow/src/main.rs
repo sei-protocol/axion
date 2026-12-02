@@ -2,7 +2,7 @@
 //! validator, executes it in the compatibility mode and checks the app hashes
 //! the committee signs in AppQCs.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Error, ErrorKind, IsTerminal, Read, Result, Write};
 use std::net::SocketAddr;
@@ -19,10 +19,7 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde_json::Value;
 use seth_blockstm::BlockStm;
 use seth_engine::{Engine, EngineError, Natives, NoNatives, Sequential};
-use seth_executor::{
-    AccountInfo, BlockError, BlockOutput, ChainSpec, FlatState, Layer, Receipt, Rows,
-    StateReadError,
-};
+use seth_executor::{AccountInfo, BlockError, ChainSpec, FlatState, Layer, Rows, StateReadError};
 use seth_giga::apphash::Hash;
 use seth_giga::autobahn::{evm_genesis, Alloc};
 use seth_giga::block::{
@@ -405,29 +402,15 @@ impl Chain {
         let (rows, deleted) = self.state.held();
         METRICS.held_rows.store(rows as u64, Relaxed);
         METRICS.held_deleted.store(deleted as u64, Relaxed);
-        let mut output = executed.output;
-        if let Err(e) = self.drop_receipted(&mut output) {
-            return Err(Halt::Fatal(format!(
-                "reading receipts for road {index}: {e}"
-            )));
-        }
-        // Only the executed and stale transactions are in the block.
-        let receipts = output.receipts.iter();
-        let executed_txs = receipts.clone().filter(|r| r.gas_used != 0).count();
-        METRICS.txs.fetch_add(executed_txs as u64, Relaxed);
-        let (txs, receipts) = receipts
-            .enumerate()
-            .map(|(i, r)| {
-                let tx = std::mem::take(&mut txs[r.tx_index as usize]);
-                (
-                    tx,
-                    Receipt {
-                        tx_index: i as u64,
-                        ..r.clone()
-                    },
-                )
-            })
-            .unzip();
+        let output = executed.output;
+        // Only the executed transactions are in the block.
+        METRICS.txs.fetch_add(output.receipts.len() as u64, Relaxed);
+        let txs = output
+            .txs
+            .iter()
+            .map(|&position| std::mem::take(&mut txs[position]))
+            .collect();
+        let receipts = output.receipts;
         let road = Road {
             number: index,
             hash: block_hash,
@@ -1120,34 +1103,6 @@ impl seth_rpc::Chain for Chain {
 }
 
 impl Chain {
-    /// Drops the receipt of each stale transaction in `output` whose hash has
-    /// one from an earlier road. Fails when the history cannot be read rather
-    /// than claiming there is none.
-    fn drop_receipted(&self, output: &mut BlockOutput) -> storage::Result<()> {
-        let stale = output.receipts.iter().filter(|r| r.gas_used == 0);
-        let mut stale = stale.map(|r| r.tx_hash).peekable();
-        if stale.peek().is_none() {
-            return Ok(());
-        }
-        let mut receipted = HashSet::new();
-        if let Some(head) = &self.head {
-            receipted.extend(head.receipts.iter().map(|r| r.tx_hash));
-        }
-        if let Some(recorder) = &self.recorder {
-            recorder.tx_hashes(self.next, &mut receipted);
-        }
-        let unseen: Vec<_> = stale.filter(|hash| !receipted.contains(hash)).collect();
-        if let (Some(store), false) = (&self.store, unseen.is_empty()) {
-            let roads = store.tx_roads(&unseen)?;
-            let stored = unseen.iter().zip(roads);
-            receipted.extend(stored.filter_map(|(hash, road)| {
-                road.is_some_and(|road| road < self.next).then_some(*hash)
-            }));
-        }
-        output.drop_receipted(|hash| receipted.contains(hash));
-        Ok(())
-    }
-
     /// Whether `sender`'s balance after the executed roads covers `cost`,
     /// read as execution and admission read it.
     fn pays(
@@ -3861,85 +3816,6 @@ mod tests {
         fn sync(&self) -> storage::Result<()> {
             Ok(())
         }
-    }
-
-    /// A history whose every read fails.
-    struct Unreadable;
-
-    impl History for Unreadable {
-        fn record(&self, _: &[Road], _: u64) -> storage::Result<()> {
-            Ok(())
-        }
-        fn merge(&self, _: u64) -> storage::Result<bool> {
-            Ok(false)
-        }
-        fn road(&self, _: u64) -> storage::Result<Option<Road>> {
-            Err("unreadable".into())
-        }
-        fn road_by_hash(&self, _: &[u8; 32]) -> storage::Result<Option<Road>> {
-            Err("unreadable".into())
-        }
-        fn first(&self) -> storage::Result<Option<u64>> {
-            Err("unreadable".into())
-        }
-        fn tx(&self, _: &[u8; 32]) -> storage::Result<Option<(Road, usize)>> {
-            Err("unreadable".into())
-        }
-        fn sync(&self) -> storage::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// A failed history read is not taken as a hash without a receipt, so a
-    /// repeated stale transaction cannot replace its earlier receipt.
-    #[test]
-    fn a_failed_history_read_is_an_error() {
-        use alloy_primitives::TxKind;
-
-        // The second transaction reuses the first one's nonce, so it is stale.
-        let sealed = |chain: &Chain| {
-            let gas_price = u128::from(seth_rpc::GAS_PRICE);
-            let key = k256::ecdsa::SigningKey::from_slice(&[1; 32]).unwrap();
-            let tx = |gas_limit| {
-                let tx = alloy_consensus::TxEip1559 {
-                    chain_id: chain.network.evm.chain_id,
-                    gas_limit,
-                    max_fee_per_gas: gas_price,
-                    max_priority_fee_per_gas: gas_price,
-                    to: TxKind::Call(Address::ZERO),
-                    ..Default::default()
-                };
-                sign_eip1559(&key, tx)
-            };
-            let block = Block {
-                height: chain.next,
-                timestamp: 1_700_000_000,
-                prevrandao: [0; 32],
-                hash: [9; 32],
-                txs: vec![tx(21_000), tx(22_000)],
-            };
-            chain
-                .seal(chain.plan(decode(&chain.network, block)), None)
-                .0
-        };
-        let mut readable = chain();
-        readable.network.gas_limit = 30_000_000;
-        readable.extend(sealed(&readable)).unwrap();
-        let receipts = &readable.head.as_ref().unwrap().receipts;
-        assert_eq!(
-            receipts.iter().map(|r| r.gas_used == 0).collect::<Vec<_>>(),
-            [false, true]
-        );
-
-        let temp = tempfile::tempdir().unwrap();
-        let state = RedbStore::open(temp.path(), Retention::ALL).unwrap().0;
-        let mut chain = chain();
-        chain.network.gas_limit = 30_000_000;
-        chain.store = Some(Arc::new(storage::Split(state, Unreadable)));
-        let next = chain.next;
-        assert!(matches!(chain.extend(sealed(&chain)), Err(Halt::Fatal(_))));
-        assert!(chain.head.is_none());
-        assert_eq!(chain.next, next);
     }
 
     #[tokio::test(flavor = "multi_thread")]

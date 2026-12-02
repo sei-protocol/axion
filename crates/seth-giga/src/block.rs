@@ -9,6 +9,7 @@ use seth_executor::{
     FlatState, Path, Pending, Planned, RowChange, SpecId, View,
 };
 use seth_gov::Governance;
+use seth_ordering::{order, TxMeta};
 use seth_state_layout::flat::{physical_key, value_header, Write};
 use seth_types::BlockContext;
 use std::sync::Arc;
@@ -84,6 +85,8 @@ pub struct Tip {
 }
 
 /// A finalized road block, its transactions in lane-header order.
+///
+/// [`plan`] executes them in SIP-6 canonical order.
 #[derive(Debug, Clone)]
 pub struct Block {
     pub height: u64,
@@ -234,6 +237,10 @@ fn plan_on(
         prevrandao: block.prevrandao,
         parent_hash: *parent_hash,
     };
+    let order = canonical_order(&txs, base_fee, state)?;
+    let mut slots: Vec<_> = txs.into_iter().map(Some).collect();
+    // `order` names each position at most once.
+    let txs: Vec<DecodedTx> = order.iter().filter_map(|&i| slots[i].take()).collect();
     let absent = network
         .missing_account_balance
         .map(AccountInfo::from_balance);
@@ -248,7 +255,7 @@ fn plan_on(
         }
         _ => network.natives(),
     };
-    let planned = plan_decoded(
+    let mut planned = plan_decoded(
         engine,
         natives,
         state,
@@ -258,6 +265,9 @@ fn plan_on(
         &network.evm,
     )
     .map_err(ExecuteError::Invalid)?;
+    for position in &mut planned.txs {
+        *position = order[*position];
+    }
     let base_fees = rules.schedule(&scheduled, planned.gas_used, network.gas_limit);
     let (legacy, staged) = rayon::join(
         || {
@@ -325,6 +335,32 @@ fn plan_on(
     })
 }
 
+/// The positions of `txs` in SIP-6 canonical order at `base_fee` on the
+/// parent state `state`. A transaction whose fee cap is below `base_fee` is
+/// left out.
+fn canonical_order(
+    txs: &[DecodedTx],
+    base_fee: U256,
+    state: View<'_>,
+) -> Result<Vec<usize>, ExecuteError> {
+    let metas: Vec<TxMeta> = txs
+        .iter()
+        .map(|tx| {
+            let fee_cap = U256::from(tx.max_fee_per_gas());
+            let tip_cap = tx.max_priority_fee_per_gas().map_or(fee_cap, U256::from);
+            TxMeta {
+                hash: tx.hash,
+                sender: tx.sender,
+                nonce: tx.nonce(),
+                tip: fee_cap
+                    .checked_sub(base_fee)
+                    .map(|headroom| headroom.min(tip_cap)),
+            }
+        })
+        .collect();
+    order(&metas, |sender| state.nonce(sender)).map_err(|e| internal(e.to_string()))
+}
+
 /// The highest base fee `base_fees`, a block's schedule, sets for the blocks
 /// after it: what a transaction must pay to be eligible at each of them.
 pub fn admission_base_fee(base_fees: &[U256]) -> U256 {
@@ -383,9 +419,6 @@ pub fn seal(
         .planned
         .receipts
         .iter()
-        // An executed transaction pays at least its intrinsic gas, so only a
-        // stale one uses none; it consumed no nonce and is not hashed.
-        .filter(|r| r.gas_used != 0)
         .map(|r| Receipt {
             success: r.status,
             tx_hash: r.tx_hash,
@@ -438,6 +471,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
     Ok(Executed {
         output: BlockOutput {
             receipts: planned.receipts,
+            txs: planned.txs,
             gas_used: planned.gas_used,
             evm_lattice: seal.evm_lattice,
             writes: planned.writes,
@@ -612,30 +646,31 @@ mod tests {
         }
     }
 
-    /// Blocks run by sei-chain's EVM-only app (9fbee8c5d) with the default
-    /// storage config and epochs of 1000 roads, starting from InitChain at
-    /// height 1: a transaction
-    /// rejected for its header position, a create that writes storage and
-    /// logs, a call that fails, and an empty block.
+    /// Blocks run by sei-chain's EVM-only app (0ab0828bd, without the 72000
+    /// gas new storage slot and the block hash history it adds after the
+    /// base this branch follows) with the default storage config and epochs
+    /// of 1000 roads, starting from InitChain at height 1: two transfers in
+    /// reverse nonce order, a transfer whose nonce is stale, a create that
+    /// writes storage and logs, a call that fails, and an empty block.
     #[test]
     fn matches_sei_chain() {
         let sender = address!("1a642f0E3c3aF545E7AcBD38b07251B3990914F1");
         let expected = [
             (
                 vec![legacy_transfer(1), legacy_transfer(0)],
-                "daac0dceaf7e358ca686f87a2434864805e2bd470dedb8b2b08c686905760f61",
-                "cdedd36802e3631058060a79f50ad2e7685b5a6f4e0f99f815e96a43802cf03f",
-                "98f2225d51118b2a5361f34a078ff8629ec523c49250113497e054bd99e4f5af",
-                "e4a6981aff8c7d40ba2c8233a68e0a979c5453c6dac467c9d130cb02cc7fcc34",
-                "b66196426df94e784e8a2eb6e39b9a140923b2e5842dec61bb619a01947b921a",
+                "0534971fa53951dac97f179d080cc23423a5c7b942d644b96fd38816412d571d",
+                "bf57349b4d57ed4b94e85da8cb5b4904523a3c7bdf676462568b457e496d5cb9",
+                "7c7455a7b3139b8604062066b787d0abed088d6296f426cb7305a0aff2363c45",
+                "59d3d0a9903fdc29d882ea957b1a3318e61cf7bfd9e871f93f3270a7fa3da880",
+                "5a3b08d828b791523438e2f50b5d38a4b23591c74ad190c27690ff723db17788",
             ),
             (
                 vec![legacy_transfer(1)],
-                "fad71133f166a88b93eb7684218b86675a774732611fe7892747c8d1c708f85f",
-                "a4ea3b9de266763495af35a9148dc3922d15884a5ebb575aeca97047a15667f5",
-                "be5bce044da2b3dd6c18fc813d75fbeb98e20d707cc29d78c1d3446e06721f47",
-                "8f34ebea4fb917984345ca55d053d21ce29a07a0f065f57a77b0d7587f78f84a",
-                "86c32ae4c82e8b2e8abe2993a57151c4490f1462f0285eeb2422aa68919f29ee",
+                "09ad224670fd93bce934782083b708301443532ccf39f72b1b2e539655e228e3",
+                "a99f64eb41d99e21bb2ef66b3ba46635702bd2b1ec88390d25d47090a11daf72",
+                "1bb615f91d2bafdc2e9a2787079597c85b1ed2bf6a5998cf70302e1514cfc4b8",
+                "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
+                "73835b71d493ea9e1d3a93b6615c963be3a4d5287c17a7e0bfc3aa52d4f6e181",
             ),
             (
                 vec![
@@ -648,19 +683,19 @@ mod tests {
                     ),
                     legacy(3, TxKind::Call(sender.create(2)), 50_000, 0, ""),
                 ],
-                "6466ab4aa79f5788b1271527915bf96159d61a47729b6ad1846605c6bec3cb62",
-                "0358b4b10e729a40e2f8d9933474acf82dc21a345f42985c8cde0dca85944c0e",
-                "69c89e6e102240094f63a9a18d61d64029389422130fdda2a4478dc83d71343f",
+                "72abfa8a05965af672fa717ccd36b15062bb5169136b1cd5f0c8ea0ba6a1643b",
+                "3ceba47d1d78e8acf860912faec272570c4bbbd72700e10500a6f64354ef267c",
+                "f7a644c2c42c4295bf8c5f5de039c690e6b24131f37cc1d04fde620c6920b76f",
                 "4759d2b39d80cf88d2d21e1d80391ffdf06c19761a49a0e242e978e71bf6d285",
-                "fe7c8b7b74a6989a89cc5caf462a088103f2d0eaae996005546a32fc403f439b",
+                "86d7961c2575aa54156d52a8ec2c190f61675291ddbb4f3f14a1bd76c273ea03",
             ),
             (
                 vec![],
-                "670d32f4d693c80daff129e6ab761ed769265df87fa2a09e2b701afb85aca4e2",
-                "4fcfa41eab861c3758aab99e562572fe5d67cc936b06700bd901d068e1b0078a",
-                "f1458ac3ad5d0ccccfb6ab9b6c241e002644bafd3ea945125c3ac41d492af5cb",
+                "7e10e8b6b8da14e5ebc9ad3cb744ae0087568c5247ea9819043aba2fda6f9f0d",
+                "ebe59380ff7b29d2706a4a339ee758945592aba0e11a8a67db561677c13bc003",
+                "5ef45a265c1de09bd9fe9fb26f795c4dd87f31e25fed3f51ab9e14b9f84c91b6",
                 "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                "7d65b71c6a6360d9eff28e85b3cd27105669a99c30b907a89ec081d44ba44ea3",
+                "a131c4e9f22f4847e05fe8c76896f54d7ae7f18aae8c0c02fcfd17aca86d4d64",
             ),
         ];
         let mut network = Network::giga_testnet_0(GAS_LIMIT);

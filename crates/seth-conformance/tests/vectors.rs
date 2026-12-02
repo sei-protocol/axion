@@ -1,7 +1,7 @@
 use alloy_primitives::U256;
 use prost::Message;
 use serde_json::Value;
-use seth_conformance::{evm_only_input, fixed_hex, hex_value, receipted_tx_hashes};
+use seth_conformance::{evm_only_input, fixed_hex, hex_value};
 use seth_crypto::{evm_address, public_keys};
 use seth_executor::{execute_block, FlatState};
 use seth_giga::base_fee::Rules;
@@ -11,6 +11,7 @@ use seth_gov::params::Evm;
 use seth_p2p::autobahn::{self as ab, msg_hash, Consensus, MsgKind};
 use seth_p2p::giga;
 use seth_state_layout::flat::{self, Entries, Write};
+use std::convert::Infallible;
 use std::{
     collections::{BTreeSet, HashMap},
     env, fs,
@@ -128,9 +129,7 @@ fn check_evm_only(case: &Value) -> Result<(), String> {
     if !valid {
         return Ok(());
     }
-    let mut result = result.map_err(|e| format!("execution failed: {e:?}"))?;
-    let receipted = receipted_tx_hashes(&case["input"])?;
-    result.drop_receipted(|hash| receipted.contains(hash));
+    let result = result.map_err(|e| format!("execution failed: {e:?}"))?;
     let expected_gas = output["gas_used"].as_u64().ok_or("gas_used missing")?;
     if result.gas_used != expected_gas {
         return Err(format!(
@@ -143,8 +142,15 @@ fn check_evm_only(case: &Value) -> Result<(), String> {
         return Err("receipt count mismatch".to_owned());
     }
     let expected_receipts = receipts.iter().enumerate().filter(|(_, r)| !r.is_null());
-    for (actual, (index, expected)) in result.receipts.iter().zip(expected_receipts) {
-        if actual.tx_index != index as u64
+    for (rank, ((actual, &position), (index, expected))) in result
+        .receipts
+        .iter()
+        .zip(&result.txs)
+        .zip(expected_receipts)
+        .enumerate()
+    {
+        if position != index
+            || actual.tx_index != rank as u64
             || expected["transaction_index"].as_u64() != Some(actual.tx_index)
         {
             return Err(format!("receipt index mismatch at {index}"));
@@ -872,11 +878,15 @@ fn check_ordering(case: &Value) -> Result<(), String> {
             hash: fixed_hex(&tx["hash"], "hash")?,
             sender: fixed_hex(&tx["sender"], "sender")?,
             nonce: json_u64(&tx["nonce"])?,
-            tip: tx["tip"]
-                .as_str()
-                .ok_or("tip missing")?
-                .parse::<U256>()
-                .map_err(|e| e.to_string())?,
+            tip: match &tx["tip"] {
+                Value::Null => None,
+                tip => Some(
+                    tip.as_str()
+                        .ok_or("tip missing")?
+                        .parse::<U256>()
+                        .map_err(|e| e.to_string())?,
+                ),
+            },
         });
     }
     let mut nonces = HashMap::new();
@@ -887,19 +897,16 @@ fn check_ordering(case: &Value) -> Result<(), String> {
         let sender: [u8; 20] = fixed_hex(&entry["sender"], "sender")?;
         nonces.insert(sender, json_u64(&entry["nonce"])?);
     }
-    let got = seth_ordering::order(&txs, |sender| nonces.get(sender).copied()).ok();
-    let want = match case["output"]["valid"].as_bool() {
-        Some(true) => Some(
-            case["output"]["order"]
-                .as_array()
-                .ok_or("order missing")?
-                .iter()
-                .map(|hash| fixed_hex(hash, "order"))
-                .collect::<Result<Vec<[u8; 32]>, _>>()?,
-        ),
-        _ => None,
-    };
-    let got = got.map(|order| order.into_iter().map(|i| txs[i].hash).collect());
+    let got = seth_ordering::order(&txs, |sender| {
+        Ok::<_, Infallible>(nonces.get(sender).copied().unwrap_or(0))
+    });
+    let got: Vec<[u8; 32]> = got.unwrap().into_iter().map(|i| txs[i].hash).collect();
+    let want = case["output"]["order"]
+        .as_array()
+        .ok_or("order missing")?
+        .iter()
+        .map(|hash| fixed_hex(hash, "order"))
+        .collect::<Result<Vec<[u8; 32]>, _>>()?;
     if got == want {
         Ok(())
     } else {

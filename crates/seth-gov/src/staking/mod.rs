@@ -11,6 +11,8 @@ pub mod storage;
 use alloy_primitives::{address, keccak256, Address, U256};
 use seth_engine::NativeState;
 
+use crate::params;
+
 pub use delegation::Block;
 pub use endblock::end_block;
 pub use methods::{required_gas, run};
@@ -43,6 +45,19 @@ pub fn bonded_validators(state: &mut dyn NativeState) -> Result<Vec<BondedValida
 pub fn epoch_validators(state: &mut dyn NativeState) -> Result<Vec<BondedValidator>, String> {
     storage::StakingStore::new(state).epoch_validators()
 }
+
+/// Writes `p` as the params precompile's staking params and as the params
+/// staking applies, for genesis. It fails once staking has bonded a set.
+pub fn set_params(state: &mut dyn NativeState, p: &params::Staking) -> Result<(), String> {
+    if storage::StakingStore::new(state).started() {
+        return Err(ERR_STAKING_STARTED.into());
+    }
+    params::write_staking(state, p)?;
+    storage::StakingStore::new(state).adopt_params();
+    Ok(())
+}
+
+const ERR_STAKING_STARTED: &str = "staking has bonded a set";
 
 /// The account holding the tokens of bonded validators.
 pub fn bonded_escrow() -> Address {

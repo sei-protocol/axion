@@ -20,6 +20,16 @@ pub struct MemState {
     snapshots: Vec<Saved>,
 }
 
+impl MemState {
+    /// A state whose calls have unlimited gas.
+    pub fn metered() -> Self {
+        Self {
+            gas: Some(u64::MAX),
+            ..Self::default()
+        }
+    }
+}
+
 impl NativeState for MemState {
     fn balance(&mut self, address: Address) -> U256 {
         self.balances.get(&address).copied().unwrap_or_default()

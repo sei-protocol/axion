@@ -83,7 +83,7 @@ struct Harness {
 impl Harness {
     fn empty() -> Self {
         Self {
-            state: MemState::default(),
+            state: MemState::metered(),
             number: NUMBER - 1,
             timestamp: TIMESTAMP - 1,
         }
@@ -94,7 +94,7 @@ impl Harness {
     fn new(p: Staking) -> Self {
         let mut h = Self::empty();
         let state = &mut h.state;
-        params::write_staking(state, &p).unwrap();
+        staking::set_params(state, &p).unwrap();
         let mut st = StakingStore::new(state);
         for (i, op) in [VAL1, VAL2, VAL3].into_iter().enumerate() {
             let tokens = sei(30 - 10 * i as u64);
@@ -1186,7 +1186,11 @@ fn calls_match_sei_chain() {
             delegate_call: c["delegateCall"].as_bool().unwrap(),
         };
         let logs = state.logs.len();
+        const GAS: u64 = 1 << 40;
+        state.gas = (!c["unmetered"].as_bool().unwrap_or(false)).then_some(GAS);
         let (outcome, output) = execute(&mut state, &env, caller, opts, &bytes(&c["input"]));
+        let staging_gas = GAS - state.gas.take().unwrap_or(GAS);
+        assert_eq!(staging_gas, c["stagingGas"].as_u64().unwrap_or(0), "call {i}");
         let want = match c["outcome"].as_str().unwrap() {
             "return" => Outcome::Ok,
             "revert" => Outcome::Revert(reason(&bytes(&c["output"]))),
@@ -1306,7 +1310,7 @@ fn bonded_validators_are_the_set_the_last_end_block_stored() {
 fn no_validators_are_bonded_before_staking_bonds_a_set() {
     let mut h = Harness::empty();
     assert_eq!(staking::bonded_validators(&mut h.state).unwrap(), []);
-    params::write_staking(&mut h.state, &test_params()).unwrap();
+    staking::set_params(&mut h.state, &test_params()).unwrap();
     assert_eq!(staking::bonded_validators(&mut h.state).unwrap(), []);
 }
 
@@ -1354,7 +1358,7 @@ fn no_epoch_validators_before_staking_starts() {
     let mut h = Harness::empty();
     assert_eq!(staking::epoch_validators(&mut h.state).unwrap(), []);
     no_failures(h.end_epoch(0));
-    params::write_staking(&mut h.state, &test_params()).unwrap();
+    staking::set_params(&mut h.state, &test_params()).unwrap();
     assert_eq!(staking::epoch_validators(&mut h.state).unwrap(), []);
 }
 

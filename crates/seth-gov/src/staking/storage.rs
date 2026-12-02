@@ -1114,9 +1114,9 @@ mod tests {
             ("stagedInbound", STAGED_INBOUND),
             ("stagedWork", STAGED_WORK),
             ("params", PARAMS),
-            ("migrating", 27),
-            ("migrationCursor", 28),
-            ("migrationFailures", 29),
+            ("migrating", 29),
+            ("migrationCursor", 30),
+            ("migrationFailures", 31),
         ]);
         assert_eq!(got, want);
 

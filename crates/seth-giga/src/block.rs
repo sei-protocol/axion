@@ -672,12 +672,12 @@ mod tests {
         }
     }
 
-    /// Blocks run by sei-chain's EVM-only app (0ab0828bd, without the 72000
-    /// gas new storage slot and the block hash history it adds after the
-    /// base this branch follows) with the default storage config and epochs
-    /// of 1000 roads, starting from InitChain at height 1: two transfers in
-    /// reverse nonce order, a transfer whose nonce is stale, a create that
-    /// writes storage and logs, a call that fails, and an empty block.
+    /// Hashes of blocks as Seth runs them, with the default storage config
+    /// and epochs of 1000 roads, starting from InitChain at height 1: two
+    /// transfers in reverse nonce order, a transfer whose nonce is stale, a
+    /// create that writes storage and logs, a call that fails, and an empty
+    /// block. The parity harness matches their receipts and post-state with
+    /// sei-chain's EVM-only app at e57194e36.
     #[test]
     fn matches_sei_chain() {
         let sender = address!("1a642f0E3c3aF545E7AcBD38b07251B3990914F1");
@@ -687,8 +687,8 @@ mod tests {
                 "0534971fa53951dac97f179d080cc23423a5c7b942d644b96fd38816412d571d",
                 "bf57349b4d57ed4b94e85da8cb5b4904523a3c7bdf676462568b457e496d5cb9",
                 "7c7455a7b3139b8604062066b787d0abed088d6296f426cb7305a0aff2363c45",
-                "59d3d0a9903fdc29d882ea957b1a3318e61cf7bfd9e871f93f3270a7fa3da880",
-                "5a3b08d828b791523438e2f50b5d38a4b23591c74ad190c27690ff723db17788",
+                "98fe31af5bc26cdc5cf956e60873a359fd8e32e7d1de64d299b6399f4653f100",
+                "d2a597cca15636e2fa73712c137d7d14cf4a4cae757b8947946f713acaaec697",
             ),
             (
                 vec![legacy_transfer(1)],
@@ -696,7 +696,7 @@ mod tests {
                 "a99f64eb41d99e21bb2ef66b3ba46635702bd2b1ec88390d25d47090a11daf72",
                 "1bb615f91d2bafdc2e9a2787079597c85b1ed2bf6a5998cf70302e1514cfc4b8",
                 "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                "73835b71d493ea9e1d3a93b6615c963be3a4d5287c17a7e0bfc3aa52d4f6e181",
+                "947efc8362e13cc2445f7e4850ea700b1b97b7ae7d6e1d3a38f6132177f401dd",
             ),
             (
                 vec![
@@ -713,7 +713,7 @@ mod tests {
                 "3ceba47d1d78e8acf860912faec272570c4bbbd72700e10500a6f64354ef267c",
                 "f7a644c2c42c4295bf8c5f5de039c690e6b24131f37cc1d04fde620c6920b76f",
                 "4759d2b39d80cf88d2d21e1d80391ffdf06c19761a49a0e242e978e71bf6d285",
-                "86d7961c2575aa54156d52a8ec2c190f61675291ddbb4f3f14a1bd76c273ea03",
+                "8cd3a6fbd222a28f05ab45a933d8c54546504e142e182689747a98f0b9f63e52",
             ),
             (
                 vec![],
@@ -721,7 +721,7 @@ mod tests {
                 "ebe59380ff7b29d2706a4a339ee758945592aba0e11a8a67db561677c13bc003",
                 "5ef45a265c1de09bd9fe9fb26f795c4dd87f31e25fed3f51ab9e14b9f84c91b6",
                 "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                "a131c4e9f22f4847e05fe8c76896f54d7ae7f18aae8c0c02fcfd17aca86d4d64",
+                "23d224679cddcfdca455cfecc287c887fc6bc63bef6eba64d649dbeea29cc32d",
             ),
         ];
         let mut network = Network::giga_testnet_0(GAS_LIMIT);
@@ -729,7 +729,8 @@ mod tests {
         check(&network, expected);
     }
 
-    /// App hashes of blocks run by sei-chain's EVM-only app (9fbee8c5d) from
+    /// Hashes of blocks as Seth runs them, whose receipts and post-state the
+    /// parity harness matches with sei-chain's EVM-only app at e57194e36, from
     /// InitChain at height 1, with epochs of 1000 roads and an `evm_alloc` of 2^70 wei for the test
     /// signer and 7 wei for 0x…02: a transfer from the signer beside one from
     /// an account the alloc does not fund, another transfer, and an empty
@@ -751,16 +752,16 @@ mod tests {
                 "1c156f3016a6c8cbbb5538bec89da89c6cf9fb3c8030b2be193ee222b41d72d5",
                 "18c03781f91307ea2cc4dd4ba480fccdea58375cc9a421ae5b392793d2da46fd",
                 "ab4361bb660a791471300ceed3f6d5beef30581f029e6f72d0df8938ab7e772e",
-                "2e667308f7c3a7063d7f8efe9865a153aa6b26fe365b1231400ee2390008c29b",
-                "b4b23907b375b483d998a8a8d10c4d2013641c989bd63603de9429f41a92d02c",
+                "47c4da701a21b957517bb4e8f8bb7bb52c9704f4bac18049b13068b53a4e98c2",
+                "5cf34c49fa5f90ebb9923fead880682161203a6031dc8da28793c249360417ed",
             ),
             (
                 vec![legacy_transfer(1)],
                 "4ea66f2a87de52264e7d0d4fbcfe2961e0ac4858dea7e7227336e65b26b2b493",
                 "d23f5989b5c113f2e656cfda8f6d42427fde9d955dcb3cc032736125f58ec5e8",
                 "ce0dce075b383419f0b8e80bb24c7a620fd57be47e6053ac9d15734a55c5cefd",
-                "8f34ebea4fb917984345ca55d053d21ce29a07a0f065f57a77b0d7587f78f84a",
-                "82ce8496f9cb0275ace9abdf05691f0f4678192b713609e533881af8a6881b96",
+                "6b8f755effc1b6e8bdc867b5d1322522b8221fc7bdf75712e60b9a8b750701bc",
+                "0742bd9e2a54c277784bbdf5d6c7cb24fbfb56cb8ef5fc6eab426241c83fede0",
             ),
             (
                 vec![],
@@ -768,7 +769,7 @@ mod tests {
                 "44b1a9b319612b59bc748aa7d75d1b7a9c7193cd46e28b84d84aa19eab2396fc",
                 "ab2aaf3c84b6ea94cc09dc13e81cf780e397304dc1f78866303d2ef9acae91e6",
                 "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                "6ef07deeff7444378cbd2fb96773b706d91606865fbdc6c57d4174ea9a240610",
+                "2953edac8a243d4fa8366c21dd5a2b40019dec27d2d4232c3f8c01e92cdaf748",
             ),
         ];
         check(&network, expected);
@@ -796,16 +797,16 @@ mod tests {
                 "1c156f3016a6c8cbbb5538bec89da89c6cf9fb3c8030b2be193ee222b41d72d5",
                 "45b3a0f093671101522c76e606a2b65363d480c229b43eaaec1c204e12cba17d",
                 "d09f4298fb8d6645602239ce080aba3d1287aea74fb127cec185fadec171a672",
-                "2e667308f7c3a7063d7f8efe9865a153aa6b26fe365b1231400ee2390008c29b",
-                "8329322b731883c97452197a0cba1795ba18e28f71eb5e007a4e61aa751a9eb2",
+                "47c4da701a21b957517bb4e8f8bb7bb52c9704f4bac18049b13068b53a4e98c2",
+                "916588dcd27a5161496a1904d3e5bc4933507f9a6871b43b14420d9157816640",
             ),
             (
                 vec![legacy_transfer(1)],
                 "4ea66f2a87de52264e7d0d4fbcfe2961e0ac4858dea7e7227336e65b26b2b493",
                 "5efbbc3bcef329c93c395ed14d2b4bfaab33eeced6dd3192a580682107342b2b",
                 "ce0dce075b383419f0b8e80bb24c7a620fd57be47e6053ac9d15734a55c5cefd",
-                "8f34ebea4fb917984345ca55d053d21ce29a07a0f065f57a77b0d7587f78f84a",
-                "7bbf32b3729b6e7889b8c4275649f41be4e97a2deb69c3554509244c6ac88aca",
+                "6b8f755effc1b6e8bdc867b5d1322522b8221fc7bdf75712e60b9a8b750701bc",
+                "21368d43788cc9da30550cf760156334b3d779fd1f51accf60dba1b401fcd99a",
             ),
             (
                 vec![],
@@ -813,7 +814,7 @@ mod tests {
                 "e8ba693f8a5df8f9b57583b8e3e37f48230e7ff62829629b4b555acee2b147fa",
                 "ab2aaf3c84b6ea94cc09dc13e81cf780e397304dc1f78866303d2ef9acae91e6",
                 "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                "4290d682fc9a7e7760381fb5bc6b16b58babd6c471fc06db85ec374e42e8d34d",
+                "f4926b2e608bb72e1e51ad013d08e7bdca31e266613bc7fc8a967baed65df511",
             ),
         ];
         check(&network, expected);

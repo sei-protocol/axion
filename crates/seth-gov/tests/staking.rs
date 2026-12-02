@@ -1181,6 +1181,9 @@ fn expected_changes(v: &serde_json::Value) -> Changes {
     (storage, balances)
 }
 
+/// The slot of staking's staged work.
+const STAGED_WORK_SLOT: u64 = 25;
+
 /// Replays the calls and EndBlocks `parity/sei-chain/stakingcalls` ran against
 /// sei-chain, or the file `STAKING_CALLS` names, and checks each returns, logs,
 /// fails and changes the same.
@@ -1200,6 +1203,9 @@ fn calls_match_sei_chain() {
         state.add_balance(address, balance);
     }
     for (i, c) in vectors["calls"].as_array().unwrap().iter().enumerate() {
+        if let Some(work) = c["stagedWork"].as_u64() {
+            state.set_storage(ADDRESS, U256::from(STAGED_WORK_SLOT), U256::from(work));
+        }
         let before = state.clone();
         let caller = parse(&c["caller"]);
         state.add_balance(caller, parse(&c["fund"]));

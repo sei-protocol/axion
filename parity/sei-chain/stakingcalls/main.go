@@ -38,6 +38,13 @@ const epochBlocks = 25
 // gasLimit is the block gas limit of every generated block.
 const gasLimit = 30_000_000
 
+// stagedWorkSlot is the slot of staking's staged work, and stagedWorkPresets
+// the values a call may find there: either side of the free work, of its
+// first doubling, and of the quarter-block ceiling.
+const stagedWorkSlot = 25
+
+var stagedWorkPresets = []uint64{9_999, 10_000, 11_999, 12_000, 30_000, 1 << 32}
+
 // queueBounds are the bounds slots of the unbonding, redelegation, validator
 // and staged queues.
 var queueBounds = []int64{14, 16, 18, 21}
@@ -170,6 +177,9 @@ type call struct {
 	Unmetered bool `json:"unmetered,omitempty"`
 	// StagingGas is the gas the call charged through its meter.
 	StagingGas uint64 `json:"stagingGas,omitempty"`
+	// StagedWork, when set, is written to staking's staged work before the
+	// call, so the call meets the surcharge past the free work.
+	StagedWork *uint64 `json:"stagedWork,omitempty"`
 	// Epoch is the epoch the block is in, which only EndBlock is given.
 	Epoch uint64 `json:"epoch"`
 	// ClosingEpoch is the epoch the block closes, if it closes one.
@@ -304,6 +314,11 @@ func main() {
 		}
 		c.ReadOnly, c.DelegateCall, c.Unmetered = rng.Intn(40) == 0, rng.Intn(40) == 0, rng.Intn(40) == 0
 		c.Input = input
+		if rng.Intn(8) == 0 {
+			work := stagedWorkPresets[rng.Intn(len(stagedWorkPresets))]
+			c.StagedWork = &work
+			st.SetState(staking.Address, common.BigToHash(big.NewInt(stagedWorkSlot)), common.BigToHash(new(big.Int).SetUint64(work)))
+		}
 		run(p, block, st, &c)
 		switch rng.Intn(40) {
 		case 0:

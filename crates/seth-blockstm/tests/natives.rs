@@ -126,6 +126,7 @@ fn case() -> (FlatState, OrderedBlock) {
         context: BlockContext {
             number: 5,
             timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
             gas_limit: 30_000_000,
             chain_id: CHAIN_ID,
             coinbase: [9; 20],

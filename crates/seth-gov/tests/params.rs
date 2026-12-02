@@ -160,6 +160,7 @@ fn run(state: &mut MemState, input: &[u8], value: u64) -> NativeOutcome {
         spec: SpecId::AMSTERDAM,
         number: 1,
         timestamp: 1,
+        time_nanos: 1_000_000_000,
         gas_limit: 30_000_000,
         coinbase: Address::ZERO,
         base_fee: 0,

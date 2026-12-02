@@ -1012,6 +1012,22 @@ fn check_prevrandao(case: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn check_block_time(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let field = |name: &str| input[name].as_u64().ok_or(format!("{name} missing"));
+    let (seconds, nanos) = (field("seconds")?, field("nanos")?);
+    let nanos = u32::try_from(nanos).map_err(|e| e.to_string())?;
+    let actual = hex::encode(seth_giga::block::unix_nanos(seconds, nanos).to_be_bytes());
+    let output = &case["output"];
+    if actual != output["time"].as_str().ok_or("time missing")? {
+        return Err(format!("time {actual}"));
+    }
+    if output["timestamp"].as_u64() != Some(seconds) {
+        return Err(format!("timestamp {seconds}"));
+    }
+    Ok(())
+}
+
 fn check_ordering(case: &Value) -> Result<(), String> {
     let input = &case["input"];
     let mut txs = Vec::new();
@@ -1098,6 +1114,7 @@ fn vectors() {
                 "03" if stem == "03-ordering" => check_ordering(case),
                 "03" if stem == "03-prevrandao" => check_prevrandao(case),
                 "03" if stem == "03-base-fee" => check_base_fee(case),
+                "03" if stem == "03-block-time" => check_block_time(case),
                 "03" if stem == "03-genesis-history" => check_genesis_history(case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };

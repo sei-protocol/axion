@@ -38,7 +38,10 @@ pub mod json {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockContext {
     pub number: u64,
+    /// Unix seconds: `TIMESTAMP`.
     pub timestamp: u64,
+    /// Unix nanoseconds mod 2^64, which Sei precompiles read as the time.
+    pub time_nanos: u64,
     pub gas_limit: u64,
     pub chain_id: u64,
     pub coinbase: [u8; 20],

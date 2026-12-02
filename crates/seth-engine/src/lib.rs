@@ -90,7 +90,10 @@ pub struct Env {
     /// The fork. `SpecId::AMSTERDAM` is Sei's Amsterdam, which [`Env::cfg`] narrows.
     pub spec: SpecId,
     pub number: u64,
+    /// Unix seconds: `TIMESTAMP`.
     pub timestamp: u64,
+    /// Unix nanoseconds mod 2^64, which Sei precompiles read as the time.
+    pub time_nanos: u64,
     pub gas_limit: u64,
     pub coinbase: Address,
     pub base_fee: u64,
@@ -602,6 +605,7 @@ mod tests {
             spec: SpecId::AMSTERDAM,
             number: 300,
             timestamp: 0,
+            time_nanos: 0,
             gas_limit: 1,
             coinbase: Address::ZERO,
             base_fee: 0,
@@ -645,6 +649,7 @@ mod tests {
             spec: SpecId::AMSTERDAM,
             number: 1,
             timestamp: 0,
+            time_nanos: 0,
             gas_limit: 30_000_000,
             coinbase: Address::ZERO,
             base_fee: 0,

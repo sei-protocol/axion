@@ -26,8 +26,8 @@ use seth_executor::{
 use seth_giga::apphash::Hash;
 use seth_giga::autobahn::{evm_genesis, Alloc};
 use seth_giga::block::{
-    admission_base_fee, apply, decode_with, plan, prevrandao, seal, seal_and_plan, Block, Decoded,
-    ExecuteError, Network, Plan, Seal, Tip,
+    admission_base_fee, apply, decode_with, plan, prevrandao, seal, seal_and_plan, unix_nanos,
+    Block, Decoded, ExecuteError, Network, Plan, Seal, Tip,
 };
 use seth_giga::epochs::EpochParams;
 use seth_giga::governance;
@@ -219,6 +219,9 @@ struct Chain {
     tip: Tip,
     /// Road `next - 1` as the RPC serves it, if it executed or was recorded.
     head: Option<Road>,
+    /// The time of `head` in Unix nanoseconds. Only whole seconds after a
+    /// restart, until the next road executes: the store keeps no more.
+    head_nanos: u64,
     next: u64,
     /// The road this run started executing from.
     started: u64,
@@ -295,6 +298,7 @@ impl Chain {
         let Planned {
             index,
             timestamp,
+            time_nanos,
             prevrandao,
             hash,
             txs,
@@ -335,6 +339,7 @@ impl Chain {
         let sealed = Planned {
             index,
             timestamp,
+            time_nanos,
             prevrandao,
             hash,
             txs,
@@ -353,6 +358,10 @@ impl Chain {
             (self.computed, self.state, self.saved) = (computed, state, next - 1);
             self.published.reset(&self.state, next);
             self.head = store.road(next - 1)?;
+            self.head_nanos = self
+                .head
+                .as_ref()
+                .map_or(0, |road| road.timestamp.wrapping_mul(1_000_000_000));
         }
         Ok(())
     }
@@ -362,6 +371,7 @@ impl Chain {
         let Planned {
             index,
             timestamp,
+            time_nanos,
             prevrandao,
             hash: block_hash,
             mut txs,
@@ -432,6 +442,7 @@ impl Chain {
         };
         self.tip = executed.tip;
         self.head = Some(road);
+        self.head_nanos = time_nanos;
         self.computed.insert(
             index,
             Computed {
@@ -752,6 +763,7 @@ fn road_block(road: RoadBlock) -> Result<Block> {
     Ok(Block {
         height: index,
         timestamp,
+        time_nanos: unix_nanos(timestamp, nanos),
         prevrandao: prevrandao(timestamp, nanos),
         hash: road.road.hash,
         txs,
@@ -916,6 +928,7 @@ fn decode_apart(
 struct Planned<P = Plan> {
     index: u64,
     timestamp: u64,
+    time_nanos: u64,
     prevrandao: Hash,
     hash: Hash,
     txs: Vec<Vec<u8>>,
@@ -935,6 +948,7 @@ impl Planned {
         let Block {
             height,
             timestamp,
+            time_nanos,
             prevrandao,
             hash,
             ref txs,
@@ -945,6 +959,7 @@ impl Planned {
         Planned {
             index: height,
             timestamp,
+            time_nanos,
             prevrandao,
             hash,
             txs,
@@ -979,6 +994,7 @@ impl seth_rpc::Chain for Chain {
             number: self.next - 1,
             hash: self.tip.block_hash,
             timestamp: self.head.as_ref().map_or(0, |road| road.timestamp),
+            time_nanos: self.head_nanos,
         }
     }
 
@@ -1676,6 +1692,7 @@ async fn run() -> std::result::Result<(), String> {
         state: FlatState::new(),
         tip: Tip::default(),
         head: None,
+        head_nanos: 0,
         next: first_road,
         started: first_road,
         computed: BTreeMap::new(),
@@ -2398,7 +2415,8 @@ mod tests {
             qc: Default::default(),
             blocks: Vec::new(),
         };
-        assert_eq!(road_block(road(1, 999_999_999)).unwrap().timestamp, 1);
+        let block = road_block(road(1, 999_999_999)).unwrap();
+        assert_eq!((block.timestamp, block.time_nanos), (1, 1_999_999_999));
         for (seconds, nanos) in [(1, 1_000_000_000), (1, -1), (-1, 0)] {
             assert_eq!(
                 road_block(road(seconds, nanos)).unwrap_err().to_string(),
@@ -2686,6 +2704,7 @@ mod tests {
         let block = Block {
             height: 1,
             timestamp: 1,
+            time_nanos: 1_000_000_000,
             prevrandao: [0; 32],
             hash: [1; 32],
             txs,
@@ -2732,6 +2751,7 @@ mod tests {
             let block = Block {
                 height,
                 timestamp: 1_700_000_000 + height,
+                time_nanos: (1_700_000_000 + height) * 1_000_000_000,
                 prevrandao: [0; 32],
                 hash: [height as u8; 32],
                 txs: vec![],
@@ -2965,6 +2985,7 @@ mod tests {
                 block_hash: [7; 32],
             },
             head: None,
+            head_nanos: 0,
             next: 9,
             started: 9,
             computed: (6..9).map(|road| (road, computed(road))).collect(),
@@ -3485,6 +3506,7 @@ mod tests {
         let block = |height| Block {
             height,
             timestamp: 1_700_000_000 + height,
+            time_nanos: (1_700_000_000 + height) * 1_000_000_000,
             prevrandao: [0; 32],
             hash: match height {
                 150 => snapshot::tests::golden_road_hash(),
@@ -3625,6 +3647,7 @@ mod tests {
             spec: chain.network.evm.spec,
             number: due.height - 1,
             timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
             gas_limit: chain.network.gas_limit,
             coinbase: Address::ZERO,
             base_fee: 0,
@@ -3652,6 +3675,7 @@ mod tests {
             Block {
                 height: due.height,
                 timestamp: env.timestamp + 1,
+                time_nanos: (env.timestamp + 1) * 1_000_000_000,
                 prevrandao: [0; 32],
                 hash: [9; 32],
                 txs: vec![],
@@ -3715,6 +3739,7 @@ mod tests {
         let block = Block {
             height: number,
             timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
             prevrandao: [0; 32],
             hash: [9; 32],
             txs: vec![tx],
@@ -4450,6 +4475,7 @@ mod tests {
         let block = |r: usize| Block {
             height: r as u64 + 1,
             timestamp: 1_700_000_000 + r as u64,
+            time_nanos: (1_700_000_000 + r as u64) * 1_000_000_000,
             prevrandao: [0; 32],
             hash: [r as u8 + 1; 32],
             txs: roads[r].clone(),

@@ -99,19 +99,26 @@ pub struct Block {
     pub height: u64,
     /// Unix seconds.
     pub timestamp: u64,
+    /// [`unix_nanos`] of the block's time.
+    pub time_nanos: u64,
     /// [`prevrandao`] of the block's time.
     pub prevrandao: Hash,
     pub hash: Hash,
     pub txs: Vec<Vec<u8>>,
 }
 
-/// `PREVRANDAO` of a block at `nanos` past Unix second `seconds`: Keccak-256
-/// of the time in Unix nanoseconds as 8 big-endian bytes.
-pub fn prevrandao(seconds: u64, nanos: u32) -> Hash {
-    let time = seconds
+/// The time `nanos` past Unix second `seconds` in Unix nanoseconds, modulo
+/// 2^64.
+pub fn unix_nanos(seconds: u64, nanos: u32) -> u64 {
+    seconds
         .wrapping_mul(1_000_000_000)
-        .wrapping_add(nanos.into());
-    keccak256(time.to_be_bytes()).0
+        .wrapping_add(nanos.into())
+}
+
+/// `PREVRANDAO` of a block at `nanos` past Unix second `seconds`: Keccak-256
+/// of [`unix_nanos`] as 8 big-endian bytes.
+pub fn prevrandao(seconds: u64, nanos: u32) -> Hash {
+    keccak256(unix_nanos(seconds, nanos).to_be_bytes()).0
 }
 
 #[derive(Debug, Clone)]
@@ -240,6 +247,7 @@ fn plan_on(
     let context = BlockContext {
         number: block.height,
         timestamp: block.timestamp,
+        time_nanos: block.time_nanos,
         gas_limit: network.gas_limit,
         chain_id: network.evm.chain_id,
         coinbase: FEE_COLLECTOR,
@@ -707,6 +715,7 @@ mod tests {
         Block {
             height,
             timestamp: 1_700_000_000 + height,
+            time_nanos: (1_700_000_000 + height) * 1_000_000_000,
             prevrandao: [0; 32],
             hash: keccak256(preimage).0,
             txs,
@@ -1006,6 +1015,7 @@ mod tests {
                 let block = Block {
                     height,
                     timestamp: 1_700_000_000 + height,
+                    time_nanos: (1_700_000_000 + height) * 1_000_000_000,
                     prevrandao: [0; 32],
                     hash: [height as u8; 32],
                     txs,
@@ -1131,6 +1141,7 @@ mod tests {
                 let block = Block {
                     height,
                     timestamp,
+                    time_nanos: timestamp * 1_000_000_000,
                     prevrandao: [0; 32],
                     hash: [height as u8; 32],
                     txs,
@@ -1182,6 +1193,7 @@ mod tests {
         let block = |height: u64, timestamp, txs| Block {
             height,
             timestamp,
+            time_nanos: timestamp * 1_000_000_000,
             prevrandao: [0; 32],
             hash: [height as u8; 32],
             txs,
@@ -1254,6 +1266,7 @@ mod tests {
         let block = |height: u64, timestamp, txs| Block {
             height,
             timestamp,
+            time_nanos: timestamp * 1_000_000_000,
             prevrandao: [0; 32],
             hash: [height as u8; 32],
             txs,

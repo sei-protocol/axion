@@ -148,4 +148,4 @@ Same hardware and topology for both clients, run on 2026-12-02 by a separate ses
 | AppHash | Seth's follower checks every road against its AppQC; no mismatch. seid: state roots compared at a common height; 1,439 of 1,439 samples agreed |
 | Latency | sei-load inclusion tracker. It falls behind at 25k to 50k on both clients, so latency is given only at 10k |
 
-The ceilings are what each client reached on this ladder, not absolute limits: on transfer-noop both clients included the 125k top step.
+These are the rates each client reached on this ladder, not absolute limits: the top step was 125k, and on transfer-noop Seth included all of it and seid 123.6k.

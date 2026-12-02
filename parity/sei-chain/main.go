@@ -36,13 +36,12 @@ type tcase struct {
 }
 
 type input struct {
-	ChainID     uint64    `json:"chain_id"`
-	Fork        string    `json:"fork"`
-	MinGasPrice string    `json:"min_gas_price"`
-	Context     blockCtx  `json:"context"`
-	PreState    []account `json:"pre_state"`
-	Txs         []string  `json:"txs"`
-	Receipted   []string  `json:"receipted_tx_hashes,omitempty"`
+	ChainID   uint64    `json:"chain_id"`
+	Fork      string    `json:"fork"`
+	Context   blockCtx  `json:"context"`
+	PreState  []account `json:"pre_state"`
+	Txs       []string  `json:"txs"`
+	Receipted []string  `json:"receipted_tx_hashes,omitempty"`
 }
 
 type blockCtx struct {
@@ -145,10 +144,6 @@ func run(in input) (*output, error) {
 	if in.Fork != "prague" {
 		return nil, fmt.Errorf("unsupported fork %q", in.Fork)
 	}
-	minGasPrice, ok := new(big.Int).SetString(in.MinGasPrice, 10)
-	if !ok {
-		return nil, fmt.Errorf("bad min_gas_price %q", in.MinGasPrice)
-	}
 	state := evmonly.NewMemoryState()
 	addresses := map[common.Address]map[common.Hash]struct{}{}
 	for _, a := range in.PreState {
@@ -182,12 +177,12 @@ func run(in input) (*output, error) {
 	receipts := evmonly.NewMemoryReceiptStore()
 	for _, h := range in.Receipted {
 		r := &evmtypes.Receipt{TxHashHex: common.HexToHash(h).Hex(), BlockNumber: in.Context.Number - 1, Status: 1, GasUsed: 21000}
-		if err := receipts.SetReceipts(sdk.Context{}, []receipttypes.ReceiptRecord{{TxHash: common.HexToHash(h), Receipt: r}}); err != nil {
+		if err := receipts.SetReceipts(sdk.Context{}.WithContext(context.Background()), []receipttypes.ReceiptRecord{{TxHash: common.HexToHash(h), Receipt: r}}); err != nil {
 			return nil, err
 		}
 	}
 	executor := evmonly.NewExecutor(
-		evmonly.Config{MinGasPrice: minGasPrice, RejectUnappliableTxs: true},
+		evmonly.Config{DisableGasPriceCheck: true, RejectUnappliableTxs: true},
 		evmonly.WithStore(readOnlyStore{evmonly.NewMemoryStore(state)}),
 		evmonly.WithReceiptStore(receipts),
 	)

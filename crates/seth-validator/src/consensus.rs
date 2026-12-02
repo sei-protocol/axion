@@ -6,15 +6,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use seth_p2p::autobahn::{
-    msg_hash, CommitQc, CommitVote, FullProposal, FullTimeoutVote, Hash, LaneId, LaneQc, LaneRange,
-    MsgKind, PrepareQc, PrepareVote, Proposal, PublicKey, RoadBlockHeader, SignedCommitVote,
-    SignedPrepareVote, SignedProposal, SignedTimeoutVote, TimeoutQc, TimeoutVote, Timestamp,
-    View as WireView,
+    hash, msg_hash, CommitQc, CommitVote, FullProposal, FullTimeoutVote, Hash, LaneId, LaneQc,
+    LaneRange, MsgKind, PrepareQc, PrepareVote, Proposal, PublicKey, RoadBlockHeader,
+    SignedCommitVote, SignedPrepareVote, SignedProposal, SignedTimeoutVote, TimeoutQc, TimeoutVote,
+    Timestamp, View as WireView,
 };
 use seth_p2p::verify::{
     allowing_hashed_empty_ranges, block_header_hash, lane_range, road_header, verify_commit_qc,
     verify_commit_vote, verify_full_proposal, verify_full_timeout_vote, verify_prepare_qc,
-    verify_prepare_vote, verify_timeout_qc, Epoch, Result, View, ViewSpec,
+    verify_prepare_vote, verify_timeout_qc, Epoch, Error, Result, View, ViewSpec,
 };
 
 use seth_p2p::{ed25519, verify::TAG};
@@ -410,7 +410,14 @@ impl Consensus {
 
     /// Verifies a CommitQC a peer sent and moves to the road after its own.
     pub fn on_commit_qc(&mut self, qc: CommitQc) -> Result<Step> {
-        verify_commit_qc(&qc, &self.epoch)?;
+        let header = verify_commit_qc(&qc, &self.epoch)?;
+        if header.index == Some(self.index())
+            && header.parent_hash != self.committed_header().map(|h| hash(h).to_vec())
+        {
+            return Err(Error::new(
+                "CommitQC does not name the committed road as its parent",
+            ));
+        }
         self.commit(qc)
     }
 
@@ -784,6 +791,7 @@ impl Consensus {
             lane_ranges: ranges,
             epoch_index: Some(self.epoch.index),
             index: Some(self.index()),
+            parent_hash: spec.committed.map(|h| hash(h).to_vec()),
         })?;
         Ok((header, qcs))
     }

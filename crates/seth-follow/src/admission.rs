@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::iter;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
@@ -15,6 +16,7 @@ use seth_executor::{
     ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
 };
 use seth_giga::autobahn::Alloc;
+use seth_giga::block::{admission_base_fee, scheduled_base_fees};
 use seth_state_layout::flat::{self, AccountRow};
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX};
 use seth_validator::mempool::{Refused, Tx, MAX_SENDER_TXS};
@@ -215,6 +217,9 @@ pub struct Published {
     view: RwLock<Arc<View>>,
     /// Wakes the thread that merges the view's layers.
     merge: SyncSender<()>,
+    /// The base fee a transaction must pay to be eligible at every road the
+    /// head schedules one for.
+    base_fee: AtomicU64,
 }
 
 impl Published {
@@ -225,6 +230,7 @@ impl Published {
         let published = Arc::new(Self {
             view: RwLock::default(),
             merge,
+            base_fee: AtomicU64::new(0),
         });
         let weak = Arc::downgrade(&published);
         thread::Builder::new()
@@ -256,6 +262,10 @@ impl Published {
     /// Publishes `state`, which executed the roads below `next`, copying the
     /// account and code rows it holds in memory.
     pub fn reset(&self, state: &FlatState, next: u64) {
+        // A cursor that cannot be read refuses fee caps below u64::MAX until the next road.
+        let base_fee = scheduled_base_fees(state.view())
+            .map_or(u64::MAX, |fees| admission_base_fee(&fees).saturating_to());
+        self.set_base_fee(base_fee);
         let mut accounts = Accounts::default();
         for (key, row) in state.changes() {
             accounts.add(key, row.map(|row| &row.1[..]));
@@ -283,6 +293,14 @@ impl Published {
             base: view.base.clone(),
             layers,
         });
+    }
+
+    pub fn set_base_fee(&self, base_fee: u64) {
+        self.base_fee.store(base_fee, Relaxed);
+    }
+
+    fn base_fee(&self) -> u64 {
+        self.base_fee.load(Relaxed)
     }
 
     /// Merges the view's layers into one, while roads keep publishing.
@@ -368,8 +386,9 @@ impl seth_rpc::Admission for Gate {
     fn submit(&self, raw: Vec<u8>, started: Instant) -> Result<[u8; 32], String> {
         counted(started, || {
             let node = self.validator.as_ref().ok_or(REFUSAL)?;
-            // Giga roads execute at a zero base fee.
-            let tx = seth_executor::admit(&raw, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
+            let base_fee = self.published.base_fee();
+            let tx =
+                seth_executor::admit(&raw, &self.evm, base_fee).map_err(|e| format!("{e:?}"))?;
             self.pool(node, raw, tx)
         })
     }
@@ -378,8 +397,9 @@ impl seth_rpc::Admission for Gate {
         counted(started, || {
             let node = self.validator.as_ref().ok_or(REFUSAL)?;
             let (raw, tx) = tx.into_parts();
-            let tx =
-                seth_executor::admit_decoded(tx, &self.evm, 0).map_err(|e| format!("{e:?}"))?;
+            let base_fee = self.published.base_fee();
+            let tx = seth_executor::admit_decoded(tx, &self.evm, base_fee)
+                .map_err(|e| format!("{e:?}"))?;
             self.pool(node, raw, tx)
         })
     }

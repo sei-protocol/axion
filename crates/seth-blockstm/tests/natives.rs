@@ -143,7 +143,6 @@ fn run(engine: &dyn Engine) -> (BlockOutput, FlatState) {
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
         spec: SpecId::PRAGUE,
-        min_gas_price: 0,
     };
     let output =
         execute_block_over(engine, &Counter, &mut state, &|_| None, &block, &chain).expect("block");
@@ -168,7 +167,6 @@ fn a_failed_state_read_cannot_apply_a_block() {
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
         spec: SpecId::PRAGUE,
-        min_gas_price: 0,
     };
     let stm = BlockStm {
         workers: NonZeroUsize::new(4).unwrap(),
@@ -289,7 +287,6 @@ fn run_undo(engine: &dyn Engine, natives: &Undo) -> (BlockOutput, FlatState) {
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
         spec: SpecId::PRAGUE,
-        min_gas_price: 0,
     };
     let output =
         execute_block_over(engine, natives, &mut state, &|_| None, &block, &chain).expect("block");

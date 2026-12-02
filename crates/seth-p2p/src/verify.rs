@@ -28,7 +28,7 @@ pub struct Error {
 }
 
 impl Error {
-    fn new(msg: impl Into<String>) -> Self {
+    pub fn new(msg: impl Into<String>) -> Self {
         Self {
             msg: msg.into(),
             bad_signature: false,
@@ -280,11 +280,15 @@ pub fn road_header(h: &RoadBlockHeader) -> Result<RoadBlockHeader> {
     if ranges.windows(2).any(|w| w[0].0 == w[1].0) {
         bail!("duplicate lane range");
     }
+    if h.parent_hash.is_some() {
+        bytes::<32>(&h.parent_hash, "parent_hash")?;
+    }
     Ok(RoadBlockHeader {
         timestamp: Some(timestamp(&h.timestamp)?),
         lane_ranges: ranges.into_iter().map(|(_, r)| r).collect(),
         epoch_index: Some(req(h.epoch_index, "epoch_index")?),
         index: Some(req(h.index, "index")?),
+        parent_hash: h.parent_hash.clone(),
     })
 }
 
@@ -890,6 +894,9 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     {
         bail!("proposal timestamp outside the view's range");
     }
+    if header.parent_hash != vs.committed.map(|h| hash(h).to_vec()) {
+        bail!("proposal does not name the committed road as its parent");
+    }
     let sig = req(signed.sig.as_ref(), "sig")?;
     let signer = key(&sig.key)?;
     if signer != c.leader(view.index, view.number) {
@@ -1351,6 +1358,7 @@ pub(crate) mod tests {
                     }],
                     epoch_index: Some(0),
                     index: Some(0),
+                    parent_hash: None,
                 }),
                 view_number: Some(0),
             };

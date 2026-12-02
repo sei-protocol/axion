@@ -18,6 +18,10 @@ pub fn encode(road: &Road) -> Vec<u8> {
     out.extend_from_slice(&road.hash);
     out.extend_from_slice(&road.parent_hash);
     out.extend_from_slice(&road.state_root);
+    out.push(road.base_fees.len() as u8);
+    for fee in &road.base_fees {
+        out.extend_from_slice(&fee.to_be_bytes());
+    }
     put_len(&mut out, road.txs.len());
     for (tx, r) in road.txs.iter().zip(&road.receipts) {
         put_bytes(&mut out, tx);
@@ -66,9 +70,13 @@ pub fn decode(bytes: &[u8]) -> Result<Road> {
         hash: r.array()?,
         parent_hash: r.array()?,
         state_root: r.array()?,
+        base_fees: Vec::new(),
         txs: Vec::new(),
         receipts: Vec::new(),
     };
+    for _ in 0..r.u8()? {
+        road.base_fees.push(u128::from_be_bytes(r.array()?));
+    }
     for _ in 0..r.len()? {
         road.txs.push(r.bytes()?.to_vec());
         let tx_type = r.u8()?;
@@ -196,6 +204,7 @@ pub(crate) mod tests {
             gas_limit: 30_000_000,
             gas_used: 42_000,
             state_root: [8; 32],
+            base_fees: vec![1_000_000_000, u128::MAX],
             txs: vec![vec![1, 2, 3], vec![]],
             receipts: vec![receipt(0, vec![log]), receipt(1, vec![])],
         }

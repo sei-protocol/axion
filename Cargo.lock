@@ -4002,6 +4002,7 @@ dependencies = [
  "seth-crypto",
  "seth-executor",
  "seth-giga",
+ "seth-gov",
  "seth-lthash",
  "seth-ordering",
  "seth-p2p",

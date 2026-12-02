@@ -1198,13 +1198,12 @@ pub fn plan_decoded(
     };
     let pre = WithAbsent { state, absent };
     let begun = seth_engine::begin_block(&env, &pre, natives).map_err(BlockError::Engine)?;
-    let over = Overlay {
+    let start = Overlay {
         base: &pre,
         changes: &begun,
     };
-    let start: &dyn PreState = if begun.is_empty() { &pre } else { &over };
     let mut output = engine
-        .execute(&env, decoded, start, natives)
+        .execute(&env, decoded, &start, natives)
         .map_err(BlockError::Engine)?;
     let changes = seth_engine::merge(begun, std::mem::take(&mut output.changes));
     let over = Overlay {

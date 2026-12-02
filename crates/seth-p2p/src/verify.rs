@@ -342,6 +342,16 @@ pub fn verify_commit_qc(qc: &CommitQc, ep: &Epoch) -> Result<RoadBlockHeader> {
     Ok(signed.header.unwrap())
 }
 
+/// The index of the road after `parent`, or `ep`'s first road for none.
+fn next_road(ep: &Epoch, parent: Option<&RoadBlockHeader>) -> Result<u64> {
+    match parent {
+        None => Ok(ep.first_road),
+        Some(h) => req(h.index, "index")?
+            .checked_add(1)
+            .ok_or_else(|| Error::new("road index overflows")),
+    }
+}
+
 /// Checks that `header` follows `parent`, the header of the previous road's
 /// CommitQC, or `None` for the first road of the chain: it names `parent`'s
 /// hash, sits at the road after it, and starts each lane of `ep` where
@@ -354,7 +364,7 @@ pub fn check_parent(
     if header.parent_hash != parent.map(|h| hash(h).to_vec()) {
         bail!("road block does not name the previous road as its parent");
     }
-    let index = parent.map_or(ep.first_road, |h| h.index.unwrap() + 1);
+    let index = next_road(ep, parent)?;
     if header.index != Some(index) {
         bail!("road block at {:?}, want {index}", header.index);
     }
@@ -723,7 +733,7 @@ pub fn verify_timeout_qc(
     ep: &Epoch,
     parent: Option<&RoadBlockHeader>,
 ) -> Result<View> {
-    let index = parent.map_or(ep.first_road, |h| h.index.unwrap() + 1);
+    let index = next_road(ep, parent)?;
     let c = &ep.committee;
     if q.votes.is_empty() || q.votes.len() > c.members().len() {
         bail!("timeout QC of {} votes", q.votes.len());

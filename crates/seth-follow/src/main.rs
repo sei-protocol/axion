@@ -26,7 +26,7 @@ use seth_executor::{
 use seth_giga::apphash::Hash;
 use seth_giga::autobahn::{evm_genesis, Alloc};
 use seth_giga::block::{
-    admission_base_fee, apply, decode_with, plan, seal, seal_and_plan, Block, Decoded,
+    admission_base_fee, apply, decode_with, plan, prevrandao, seal, seal_and_plan, Block, Decoded,
     ExecuteError, Network, Plan, Seal, Tip,
 };
 use seth_giga::epochs::EpochParams;
@@ -295,6 +295,7 @@ impl Chain {
         let Planned {
             index,
             timestamp,
+            prevrandao,
             hash,
             txs,
             plan,
@@ -334,6 +335,7 @@ impl Chain {
         let sealed = Planned {
             index,
             timestamp,
+            prevrandao,
             hash,
             txs,
             plan: sealed,
@@ -360,6 +362,7 @@ impl Chain {
         let Planned {
             index,
             timestamp,
+            prevrandao,
             hash: block_hash,
             mut txs,
             plan,
@@ -430,6 +433,7 @@ impl Chain {
             hash: block_hash,
             parent_hash,
             timestamp,
+            mix_hash: prevrandao,
             gas_limit: self.network.gas_limit,
             gas_used: output.gas_used,
             state_root: executed.state_hash,
@@ -743,13 +747,18 @@ fn halt_for_upgrade(data: Option<&Path>, plan: &upgrade::Plan, block: u64) -> St
 /// The block a road orders, its lanes' transactions in order.
 fn road_block(road: RoadBlock) -> Result<Block> {
     let index = road.road.index();
-    let timestamp = road
-        .road
-        .header
-        .timestamp
-        .as_ref()
-        .and_then(|t| u64::try_from(t.seconds?).ok())
+    let t = road.road.header.timestamp.as_ref();
+    let (seconds, nanos) = t
+        .and_then(|t| t.seconds.zip(t.nanos))
         .ok_or_else(|| invalid(format!("road {index} has no timestamp")))?;
+    let (timestamp, nanos) = u64::try_from(seconds)
+        .ok()
+        .zip(u32::try_from(nanos).ok().filter(|&n| n < 1_000_000_000))
+        .ok_or_else(|| {
+            invalid(format!(
+                "road {index} timestamp {seconds}s {nanos}ns out of range"
+            ))
+        })?;
     let txs = road
         .blocks
         .into_iter()
@@ -758,6 +767,7 @@ fn road_block(road: RoadBlock) -> Result<Block> {
     Ok(Block {
         height: index,
         timestamp,
+        prevrandao: prevrandao(timestamp, nanos),
         hash: road.road.hash,
         txs,
     })
@@ -921,6 +931,7 @@ fn decode_apart(
 struct Planned<P = Plan> {
     index: u64,
     timestamp: u64,
+    prevrandao: Hash,
     hash: Hash,
     txs: Vec<Vec<u8>>,
     plan: std::result::Result<P, ExecuteError>,
@@ -939,6 +950,7 @@ impl Planned {
         let Block {
             height,
             timestamp,
+            prevrandao,
             hash,
             ref txs,
         } = *road.block();
@@ -948,6 +960,7 @@ impl Planned {
         Planned {
             index: height,
             timestamp,
+            prevrandao,
             hash,
             txs,
             plan,
@@ -2367,6 +2380,33 @@ mod tests {
     }
 
     #[test]
+    fn names_an_out_of_range_road_timestamp() {
+        let road = |seconds, nanos| RoadBlock {
+            road: seth_p2p::verify::Road {
+                header: seth_p2p::autobahn::RoadBlockHeader {
+                    timestamp: Some(seth_p2p::autobahn::Timestamp {
+                        seconds: Some(seconds),
+                        nanos: Some(nanos),
+                    }),
+                    index: Some(7),
+                    ..Default::default()
+                },
+                hash: [0; 32],
+                header_hashes: Vec::new(),
+            },
+            qc: Default::default(),
+            blocks: Vec::new(),
+        };
+        assert_eq!(road_block(road(1, 999_999_999)).unwrap().timestamp, 1);
+        for (seconds, nanos) in [(1, 1_000_000_000), (1, -1), (-1, 0)] {
+            assert_eq!(
+                road_block(road(seconds, nanos)).unwrap_err().to_string(),
+                format!("road 7 timestamp {seconds}s {nanos}ns out of range")
+            );
+        }
+    }
+
+    #[test]
     fn marks_a_road_unserved_once_every_validator_skips_it() {
         let mut skips = Skips::new(3);
         let skip = |road| Halt::Peer(seth_p2p::follow::skipped(road, road + 2_000));
@@ -2645,6 +2685,7 @@ mod tests {
         let block = Block {
             height: 1,
             timestamp: 1,
+            prevrandao: [0; 32],
             hash: [1; 32],
             txs,
         };
@@ -2690,6 +2731,7 @@ mod tests {
             let block = Block {
                 height,
                 timestamp: 1_700_000_000 + height,
+                prevrandao: [0; 32],
                 hash: [height as u8; 32],
                 txs: vec![],
             };
@@ -3434,6 +3476,7 @@ mod tests {
         let block = |height| Block {
             height,
             timestamp: 1_700_000_000 + height,
+            prevrandao: [0; 32],
             hash: match height {
                 150 => snapshot::tests::golden_road_hash(),
                 _ => [height as u8; 32],
@@ -3600,6 +3643,7 @@ mod tests {
             Block {
                 height: due.height,
                 timestamp: env.timestamp + 1,
+                prevrandao: [0; 32],
                 hash: [9; 32],
                 txs: vec![],
             },
@@ -3662,6 +3706,7 @@ mod tests {
         let block = Block {
             height: number,
             timestamp: 1_700_000_000,
+            prevrandao: [0; 32],
             hash: [9; 32],
             txs: vec![tx],
         };
@@ -3896,6 +3941,7 @@ mod tests {
             let block = Block {
                 height: chain.next,
                 timestamp: 1_700_000_000,
+                prevrandao: [0; 32],
                 hash: [9; 32],
                 txs: vec![tx(21_000), tx(22_000)],
             };
@@ -4474,6 +4520,7 @@ mod tests {
         let block = |r: usize| Block {
             height: r as u64 + 1,
             timestamp: 1_700_000_000 + r as u64,
+            prevrandao: [0; 32],
             hash: [r as u8 + 1; 32],
             txs: roads[r].clone(),
         };

@@ -131,6 +131,7 @@ fn run(dir: &str, txs: &[Vec<u8>], road: usize, threads: usize, mut state: FlatS
         let block = Block {
             height,
             timestamp: 1_700_000_000 + height,
+            prevrandao: [0; 32],
             hash: keccak256(height.to_be_bytes()).0,
             txs: chunk.to_vec(),
         };

@@ -18,6 +18,7 @@ pub fn encode(road: &Road) -> Vec<u8> {
     out.extend_from_slice(&road.hash);
     out.extend_from_slice(&road.parent_hash);
     out.extend_from_slice(&road.state_root);
+    out.extend_from_slice(&road.mix_hash);
     out.push(road.base_fees.len() as u8);
     for fee in &road.base_fees {
         out.extend_from_slice(&fee.to_be_bytes());
@@ -70,6 +71,7 @@ pub fn decode(bytes: &[u8]) -> Result<Road> {
         hash: r.array()?,
         parent_hash: r.array()?,
         state_root: r.array()?,
+        mix_hash: r.array()?,
         base_fees: Vec::new(),
         txs: Vec::new(),
         receipts: Vec::new(),
@@ -201,6 +203,7 @@ pub(crate) mod tests {
             hash: [number as u8; 32],
             parent_hash: [number as u8 - 1; 32],
             timestamp: 1_700_000_000 + number,
+            mix_hash: [9; 32],
             gas_limit: 30_000_000,
             gas_used: 42_000,
             state_root: [8; 32],

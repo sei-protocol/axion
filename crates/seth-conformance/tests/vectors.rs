@@ -852,6 +852,65 @@ fn check_message(case: &Value) -> Result<(), String> {
         .ok_or_else(|| format!("output {}", hex::encode(got)))
 }
 
+fn check_timestamp(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let seconds = &input["seconds"];
+    let seconds = seconds
+        .as_i64()
+        .or_else(|| seconds.as_str()?.parse().ok())
+        .ok_or("seconds missing")?;
+    let t = Some(ab::Timestamp {
+        seconds: Some(seconds),
+        nanos: Some(int(&input["nanos"])?),
+    });
+    let road = ab::RoadBlockHeader {
+        timestamp: t.clone(),
+        epoch_index: Some(0),
+        index: Some(1),
+        ..Default::default()
+    };
+    let payload = ab::Payload {
+        created_at: t,
+        total_gas_wanted: Some(0),
+        total_gas_estimated: Some(0),
+        ..Default::default()
+    };
+    let header = ab::BlockHeader {
+        lane_id: Some(ab::LaneId {
+            validator: Some(ab::PublicKey {
+                ed25519: Some(vec![0; 32]),
+            }),
+            joined: Some(0),
+        }),
+        block_number: Some(0),
+        parent_hash: Some(vec![0; 32]),
+        payload_hash: Some(ab::hash(&payload).to_vec()),
+    };
+    let want = seth_p2p::verify::block_header_hash(&header).map_err(|e| e.to_string())?;
+    let block = ab::Block {
+        header: Some(header),
+        payload: Some(payload),
+    };
+    let valid = case["output"]["valid"].as_bool().ok_or("valid missing")?;
+    let road = seth_p2p::verify::road_header(&road).is_ok();
+    let lane = seth_p2p::verify::verify_block(&block, &want).is_ok();
+    (road == valid && lane == valid)
+        .then_some(())
+        .ok_or_else(|| format!("road header {road}, lane block {lane}"))
+}
+
+fn check_prevrandao(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let field = |name: &str| input[name].as_u64().ok_or(format!("{name} missing"));
+    let nanos = u32::try_from(field("nanos")?).map_err(|e| e.to_string())?;
+    let actual = hex::encode(seth_giga::block::prevrandao(field("seconds")?, nanos));
+    let expected = case["output"].as_str().ok_or("output")?;
+    if actual != expected {
+        return Err(format!("{actual} != {expected}"));
+    }
+    Ok(())
+}
+
 fn check_ordering(case: &Value) -> Result<(), String> {
     let input = &case["input"];
     let mut txs = Vec::new();
@@ -931,8 +990,10 @@ fn vectors() {
                 "02" if stem == "02-epoch-registry" => check_epoch_registry(case),
                 "02" if stem == "02-execution-hash" => check_execution_hash(case),
                 "02" if stem == "02-messages" => check_message(case),
+                "02" if stem == "02-timestamp" => check_timestamp(case),
                 "03" if stem == "03-evm-only-execution" => check_evm_only(case),
                 "03" if stem == "03-ordering" => check_ordering(case),
+                "03" if stem == "03-prevrandao" => check_prevrandao(case),
                 "03" if stem == "03-base-fee" => check_base_fee(case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };

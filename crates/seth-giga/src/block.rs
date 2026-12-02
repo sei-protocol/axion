@@ -89,8 +89,19 @@ pub struct Block {
     pub height: u64,
     /// Unix seconds.
     pub timestamp: u64,
+    /// [`prevrandao`] of the block's time.
+    pub prevrandao: Hash,
     pub hash: Hash,
     pub txs: Vec<Vec<u8>>,
+}
+
+/// `PREVRANDAO` of a block at `nanos` past Unix second `seconds`: Keccak-256
+/// of the time in Unix nanoseconds as 8 big-endian bytes.
+pub fn prevrandao(seconds: u64, nanos: u32) -> Hash {
+    let time = seconds
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(nanos.into());
+    keccak256(time.to_be_bytes()).0
 }
 
 #[derive(Debug, Clone)]
@@ -220,7 +231,7 @@ fn plan_on(
         chain_id: network.evm.chain_id,
         coinbase: FEE_COLLECTOR,
         base_fee: base_fee.to_be_bytes(),
-        prevrandao: keccak256(block.timestamp.to_be_bytes()).0,
+        prevrandao: block.prevrandao,
         parent_hash: *parent_hash,
     };
     let absent = network
@@ -595,6 +606,7 @@ mod tests {
         Block {
             height,
             timestamp: 1_700_000_000 + height,
+            prevrandao: [0; 32],
             hash: keccak256(preimage).0,
             txs,
         }
@@ -889,6 +901,7 @@ mod tests {
                 let block = Block {
                     height,
                     timestamp: 1_700_000_000 + height,
+                    prevrandao: [0; 32],
                     hash: [height as u8; 32],
                     txs,
                 };
@@ -1013,6 +1026,7 @@ mod tests {
                 let block = Block {
                     height,
                     timestamp,
+                    prevrandao: [0; 32],
                     hash: [height as u8; 32],
                     txs,
                 };
@@ -1063,6 +1077,7 @@ mod tests {
         let block = |height: u64, timestamp, txs| Block {
             height,
             timestamp,
+            prevrandao: [0; 32],
             hash: [height as u8; 32],
             txs,
         };
@@ -1134,6 +1149,7 @@ mod tests {
         let block = |height: u64, timestamp, txs| Block {
             height,
             timestamp,
+            prevrandao: [0; 32],
             hash: [height as u8; 32],
             txs,
         };

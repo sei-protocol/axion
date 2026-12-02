@@ -93,6 +93,7 @@ fn replay(engine: &dyn Engine, doc: &Value) -> Result<Vec<String>> {
         Block {
             height,
             timestamp: quantity(&block["timestamp"])?.to(),
+            prevrandao: fixed_hex(&block["mixHash"], "mixHash")?,
             hash: fixed_hex(&block["hash"], "hash")?,
             txs,
         },

@@ -14,7 +14,7 @@ use seth_gov::staking::storage::{
     RQ_SRC_VALIDATOR, STATUS_BONDED, STATUS_UNBONDED, STATUS_UNBONDING,
 };
 use seth_gov::staking::{
-    self, bonded_escrow, consensus_power, dec, not_bonded_escrow, required_gas, run,
+    self, staged, bonded_escrow, consensus_power, dec, not_bonded_escrow, required_gas, run,
     BondedValidator, ADDRESS, POWER_REDUCTION,
 };
 
@@ -136,13 +136,7 @@ impl Harness {
     }
 
     fn end(&mut self, closing_epoch: Option<u64>) -> Vec<String> {
-        let block = staking::Block {
-            number: self.number,
-            now: self.timestamp * SECOND,
-            gas_limit: GAS_LIMIT,
-            epoch: None,
-            closing_epoch,
-        };
+        let block = self.block(closing_epoch);
         let failures = staking::end_block(&mut self.state, block);
         self.number += 1;
         self.timestamp += 1;
@@ -199,16 +193,45 @@ impl Harness {
             value: amount,
             ..Default::default()
         };
-        self.call(delegator, opts, "delegate(address)", &[word(op)])
+        let outcome = self.call(delegator, opts, "delegate(address)", &[word(op)]);
+        self.in_effect(outcome)
+    }
+
+    /// Returns `outcome`, or when the call staged its operations applies every
+    /// staged operation at the current block, as its epoch's end would.
+    fn in_effect(&mut self, outcome: Outcome) -> Outcome {
+        if outcome != Outcome::Ok {
+            return outcome;
+        }
+        let block = self.block(None);
+        let mut st = self.store();
+        let params = st.params();
+        let mut failures = Vec::new();
+        staged::apply_staged(block, &mut st, &params, u64::MAX, &mut failures);
+        match failures.is_empty() {
+            true => Outcome::Ok,
+            false => Outcome::Halt(failures.join("\n")),
+        }
+    }
+
+    fn block(&self, closing_epoch: Option<u64>) -> staking::Block {
+        staking::Block {
+            number: self.number,
+            now: self.timestamp * SECOND,
+            gas_limit: GAS_LIMIT,
+            epoch: None,
+            closing_epoch,
+        }
     }
 
     fn undelegate(&mut self, delegator: Address, op: Address, amount: U256) -> Outcome {
-        self.call(
+        let outcome = self.call(
             delegator,
             Opts::default(),
             "undelegate(address,uint256)",
             &[word(op), amount],
-        )
+        );
+        self.in_effect(outcome)
     }
 
     fn redelegate(
@@ -219,12 +242,13 @@ impl Harness {
         amount: U256,
     ) -> Outcome {
         let signature = "redelegate(address,address,uint256)";
-        self.call(
+        let outcome = self.call(
             delegator,
             Opts::default(),
             signature,
             &[word(src), word(dst), amount],
-        )
+        );
+        self.in_effect(outcome)
     }
 
     fn validator(&mut self, op: Address) -> Validator {
@@ -1086,8 +1110,8 @@ fn take_spends_the_budget() {
 #[test]
 fn a_corrupt_queue_is_reported() {
     let mut h = Harness::new(test_params());
-    // redelegationQueueBounds, slot 15, holds the head in its low 8 bytes.
-    h.state.set_storage(ADDRESS, U256::from(17), U256::from(5));
+    // redelegationQueueBounds, slot 16, holds the head in its low 8 bytes.
+    h.state.set_storage(ADDRESS, U256::from(16), U256::from(5));
     let failures = h.end_block();
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert!(
@@ -1402,8 +1426,7 @@ fn an_epoch_whose_set_does_not_add_up_is_not_snapshotted() {
 fn epoch_validators_fail_on_a_stored_set_that_does_not_add_up() {
     let mut h = Harness::new(test_params());
     no_failures(h.end_epoch(0));
-    let base = seth_gov::solstorage::map_u64(U256::from(2), 0);
-    h.state.set_storage(ADDRESS, base, U256::from(101));
+    h.state.set_storage(ADDRESS, U256::from(2), U256::from(101));
     assert_eq!(
         staking::epoch_validators(&mut h.state).unwrap_err(),
         "invalid stored bonded set: 101 validators"

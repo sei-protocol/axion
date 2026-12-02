@@ -3,7 +3,7 @@
 pub mod dec;
 pub mod delegation;
 pub mod endblock;
-mod staged;
+pub mod staged;
 mod methods;
 mod query;
 pub mod storage;

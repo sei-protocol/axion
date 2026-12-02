@@ -996,6 +996,16 @@ pub struct BlockOutput {
     pub rejected: Vec<Rejected>,
 }
 
+impl BlockOutput {
+    /// Takes the executed transactions out of the block's `txs`, in receipt order.
+    pub fn take_executed<T: Default>(&self, txs: &mut [T]) -> Vec<T> {
+        self.txs
+            .iter()
+            .map(|&position| std::mem::take(&mut txs[position]))
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvalidTx {
     Decode(String),

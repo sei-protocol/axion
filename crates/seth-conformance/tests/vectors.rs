@@ -897,8 +897,8 @@ fn check_ordering(case: &Value) -> Result<(), String> {
         let sender: [u8; 20] = fixed_hex(&entry["sender"], "sender")?;
         nonces.insert(sender, json_u64(&entry["nonce"])?);
     }
-    let got = seth_ordering::order(&txs, |sender| {
-        Ok::<_, Infallible>(nonces.get(sender).copied().unwrap_or(0))
+    let got = seth_ordering::order(&txs, |i| {
+        Ok::<_, Infallible>(nonces.get(&txs[i].sender).copied().unwrap_or(0))
     });
     let got: Vec<[u8; 32]> = got.unwrap().into_iter().map(|i| txs[i].hash).collect();
     let want = case["output"]["order"]

@@ -108,6 +108,16 @@ impl PreState for Overlay<'_> {
         }
     }
 
+    fn account_without_code(
+        &self,
+        address: Address,
+    ) -> Result<Option<AccountInfo>, StateReadError> {
+        match self.changes.get(&address) {
+            Some(change) => Ok(change.info.clone()),
+            None => self.base.account_without_code(address),
+        }
+    }
+
     fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
         match self.changes.get(&address) {
             Some(change) => match change.storage.get(&slot) {

@@ -2286,6 +2286,23 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_transaction_over_the_block_gas_is_refused_for_gas() {
+        let (raw, sender) = signed_transfer();
+        let mut state =
+            FlatState::with_account(0, sender, U256::from(1_000_000u64), 1, Vec::new(), [])
+                .expect("state");
+        let mut block = block(vec![raw]);
+        block.context.gas_limit = 20_999;
+        let chain = ChainSpec {
+            chain_id: 713_715,
+            spec: SpecId::PRAGUE,
+        };
+        let output = execute_block(&mut state, &block, &chain).expect("rejection");
+        assert!(output.receipts.is_empty());
+        assert_eq!(output.rejected[0].refusal, Refusal::GasLimitReached);
+    }
+
+    #[test]
     fn replayed_transaction_is_rejected_without_gas() {
         let (raw, sender) = signed_transfer();
         let mut state =

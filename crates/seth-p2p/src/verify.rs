@@ -661,13 +661,16 @@ pub fn verify_prepare_qc_with_parent(
     parent: Option<&RoadBlockHeader>,
 ) -> Result<View> {
     let view = verify_prepare_qc(q, ep)?;
-    let vote = req(q.vote.as_ref(), "vote")?;
-    check_parent(
-        &road_header(req(vote.header.as_ref(), "header")?)?,
-        ep,
-        parent,
-    )?;
+    check_parent(&prepared_header(q)?, ep, parent)?;
     Ok(view)
+}
+
+/// The road block header `q` prepares, in canonical form.
+fn prepared_header(q: &PrepareQc) -> Result<RoadBlockHeader> {
+    road_header(req(
+        req(q.vote.as_ref(), "vote")?.header.as_ref(),
+        "header",
+    )?)
 }
 
 /// Verifies a signed timeout vote and returns its signer, view and the view
@@ -761,7 +764,7 @@ pub fn verify_timeout_qc(
     }
     latest_prepare_qc(&q.latest_prepare_qc, latest, view, ep)?;
     if let Some(qc) = &q.latest_prepare_qc {
-        verify_prepare_qc_with_parent(qc, ep, parent)?;
+        check_parent(&prepared_header(qc)?, ep, parent)?;
     }
     Ok(view)
 }

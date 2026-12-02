@@ -186,10 +186,10 @@ pub trait PreState: Sync {
 pub enum Outcome {
     /// It cannot be applied: it does not fit the remaining block gas, or its
     /// nonce or balance is wrong. It uses no gas and changes no state.
-    Rejected(Rejection),
-    /// Rejected, and its nonce is below its sender's nonce, so it can never
-    /// be applied.
-    Stale,
+    Rejected(Refusal),
+    /// Rejected, and its nonce is below its sender's nonce, the field, so it
+    /// can never be applied.
+    Stale(u64),
     Executed(ExecutionResult),
 }
 
@@ -229,6 +229,37 @@ impl Rejection {
             Self::NonceTooLow => "nonce_too_low",
             Self::InsufficientFunds => "insufficient_funds",
             Self::Other => "other",
+        }
+    }
+}
+
+/// The error a block rejects a transaction with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// It does not fit the gas the block has left.
+    GasLimitReached,
+    Invalid(InvalidTransaction),
+}
+
+impl Refusal {
+    /// The refusal of a transaction with nonce `tx` from a sender at `state`.
+    pub fn nonce_too_low(tx: u64, state: u64) -> Self {
+        Self::Invalid(InvalidTransaction::NonceTooLow { tx, state })
+    }
+
+    pub fn reason(&self) -> Rejection {
+        match self {
+            Self::GasLimitReached => Rejection::GasLimitReached,
+            Self::Invalid(error) => Rejection::of(error),
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::GasLimitReached => f.write_str("gas limit reached"),
+            Self::Invalid(error) => fmt::Display::fmt(error, f),
         }
     }
 }
@@ -395,19 +426,19 @@ pub type NativeEvm<'a, DB> = revm::context::Evm<
     EthFrame<EthInterpreter>,
 >;
 
-/// The outcome of `tx` when it cannot be applied on `db` for `reason`.
+/// The outcome of `tx` when it cannot be applied on `db` for `refusal`.
 pub fn rejection<DB: Database>(
     db: &mut DB,
     tx: &DecodedTx,
-    reason: Rejection,
+    refusal: Refusal,
 ) -> Result<Outcome, DB::Error> {
     let nonce = db
         .basic(Address::from(tx.sender))?
         .map_or(0, |info| info.nonce);
     Ok(if tx.nonce() < nonce {
-        Outcome::Stale
+        Outcome::Stale(nonce)
     } else {
-        Outcome::Rejected(reason)
+        Outcome::Rejected(refusal)
     })
 }
 
@@ -443,7 +474,7 @@ impl Engine for Sequential {
         for tx in txs {
             if tx.gas_limit() > remaining {
                 let db = evm.ctx.journaled_state.db_mut();
-                let outcome = rejection(db, tx, Rejection::GasLimitReached);
+                let outcome = rejection(db, tx, Refusal::GasLimitReached);
                 outcomes.push(outcome.map_err(EngineError::State)?);
                 continue;
             }
@@ -451,7 +482,7 @@ impl Engine for Sequential {
                 Ok(outcome) => outcome,
                 Err(EVMError::Transaction(error)) => {
                     let db = evm.ctx.journaled_state.db_mut();
-                    let outcome = rejection(db, tx, Rejection::of(&error));
+                    let outcome = rejection(db, tx, Refusal::Invalid(error));
                     outcomes.push(outcome.map_err(EngineError::State)?);
                     continue;
                 }
@@ -537,6 +568,20 @@ impl DatabaseRef for StateDb<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_gives_its_reason_and_error() {
+        let gas = Refusal::GasLimitReached;
+        assert_eq!(
+            (gas.reason(), gas.to_string()),
+            (Rejection::GasLimitReached, "gas limit reached".into())
+        );
+        let stale = Refusal::nonce_too_low(3, 5);
+        assert_eq!(
+            (stale.reason(), stale.to_string()),
+            (Rejection::NonceTooLow, "nonce 3 too low, expected 5".into())
+        );
+    }
 
     #[test]
     fn block_hash_reads_the_parent_then_history_for_256_blocks() {

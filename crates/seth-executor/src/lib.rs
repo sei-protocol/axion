@@ -23,7 +23,7 @@ use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, s
 use seth_types::{BlockContext, OrderedBlock};
 
 pub use revm::state::AccountInfo;
-pub use seth_engine::{NoNatives, Rejection, SpecId, StateReadError};
+pub use seth_engine::{NoNatives, Refusal, Rejection, SpecId, StateReadError};
 pub use seth_evm_tx::{DecodedTx, Path, Signed, RECOVERED};
 
 // Below these sizes, sender recovery and lattice hashing stay on the
@@ -1108,7 +1108,7 @@ pub struct Rejected {
     pub sender: [u8; 20],
     pub nonce: u64,
     pub gas_limit: u64,
-    pub reason: Rejection,
+    pub refusal: Refusal,
 }
 
 /// Executes `block` on `state` without changing it.
@@ -1238,7 +1238,7 @@ pub fn plan_decoded(
         |(index, ((tx, outcome), cumulative)): (usize, ((&DecodedTx, &Outcome), &u64))| {
             let effective = effective_gas_price(tx, env.base_fee);
             match outcome {
-                Outcome::Rejected(_) | Outcome::Stale => {
+                Outcome::Rejected(_) | Outcome::Stale(_) => {
                     stale(tx, index as u64, *cumulative, effective)
                 }
                 Outcome::Executed(result) => {
@@ -1347,9 +1347,9 @@ fn rejected(decoded: &[DecodedTx], outcomes: &[Outcome]) -> Vec<Rejected> {
         .iter()
         .zip(outcomes)
         .filter_map(|(tx, outcome)| {
-            let reason = match outcome {
-                Outcome::Rejected(reason) => *reason,
-                Outcome::Stale => Rejection::NonceTooLow,
+            let refusal = match outcome {
+                Outcome::Rejected(refusal) => refusal.clone(),
+                Outcome::Stale(state) => Refusal::nonce_too_low(tx.nonce(), *state),
                 Outcome::Executed(_) => return None,
             };
             Some(Rejected {
@@ -1357,7 +1357,7 @@ fn rejected(decoded: &[DecodedTx], outcomes: &[Outcome]) -> Vec<Rejected> {
                 sender: tx.sender,
                 nonce: tx.nonce(),
                 gas_limit: tx.gas_limit(),
-                reason,
+                refusal,
             })
         })
         .collect()
@@ -1366,16 +1366,16 @@ fn rejected(decoded: &[DecodedTx], outcomes: &[Outcome]) -> Vec<Rejected> {
 /// Leaves a stale transaction without a receipt when its hash already has
 /// one earlier in the block.
 fn drop_repeated_stale(decoded: &[DecodedTx], outcomes: &mut [Outcome]) {
-    if !outcomes.iter().any(|o| matches!(o, Outcome::Stale)) {
+    if !outcomes.iter().any(|o| matches!(o, Outcome::Stale(_))) {
         return;
     }
     let mut receipted = map::HashSet::<[u8; 32]>::default();
     for (tx, outcome) in decoded.iter().zip(outcomes) {
         match outcome {
             Outcome::Rejected(_) => {}
-            Outcome::Stale => {
+            &mut Outcome::Stale(state) => {
                 if !receipted.insert(tx.hash) {
-                    *outcome = Outcome::Rejected(Rejection::NonceTooLow);
+                    *outcome = Outcome::Rejected(Refusal::nonce_too_low(tx.nonce(), state));
                 }
             }
             Outcome::Executed(_) => {

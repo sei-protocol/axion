@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::apphash::{bud_hash, bud_payload, receipt_hash, AppHashData, Budlet, Hash, Receipt};
-use crate::autobahn::{Alloc, Credited};
+use crate::autobahn::{Alloc, Genesis};
 use crate::base_fee::{Rules, FEE_COLLECTOR};
 use crate::cursor::{
     cursor_base_fees, cursor_value, legacy_hash, CHAIN_ID_KEY, CURSOR_KEY, CURSOR_STORE,
@@ -41,6 +41,9 @@ pub struct Network {
     pub gas_limit: u64,
     /// The contracts a network with `evm_governance` runs.
     pub governance: Option<Arc<Governance>>,
+    /// The height whose block sets up the protocol accounts, or `None` for a
+    /// chain this node did not see start.
+    pub initial_height: Option<u64>,
     /// The balances a network with `evm_alloc` credits at its initial height.
     pub alloc: Option<Arc<Alloc>>,
     /// The epochs of an Autobahn network, whose registry row its roads
@@ -68,6 +71,7 @@ impl Network {
             app_chain_id: 0,
             gas_limit,
             governance: None,
+            initial_height: None,
             alloc: None,
             epochs: None,
         }
@@ -237,16 +241,18 @@ fn plan_on(
     let absent = network
         .missing_account_balance
         .map(AccountInfo::from_balance);
-    let credited;
-    let natives = match &network.alloc {
-        Some(alloc) if alloc.height == block.height => {
-            credited = Credited {
-                alloc,
-                natives: network.natives(),
-            };
-            &credited as &dyn Natives
-        }
-        _ => network.natives(),
+    let genesis = Genesis {
+        protocol_accounts: network.initial_height == Some(block.height),
+        alloc: network
+            .alloc
+            .as_deref()
+            .filter(|a| a.height == block.height),
+        natives: network.natives(),
+    };
+    let natives = if genesis.protocol_accounts || genesis.alloc.is_some() {
+        &genesis as &dyn Natives
+    } else {
+        network.natives()
     };
     let planned = plan_decoded(
         engine,

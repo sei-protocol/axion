@@ -1681,6 +1681,7 @@ async fn run() -> std::result::Result<(), String> {
     let (chain_id, alloc) =
         evm_genesis(&autobahn, initial_height).map_err(|e| format!("{config}: {e}"))?;
     network.evm.chain_id = chain_id;
+    network.initial_height = Some(initial_height);
     network.alloc = alloc.map(Arc::new);
     if network.alloc.is_some() {
         network.missing_account_balance = None;

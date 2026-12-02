@@ -491,7 +491,10 @@ impl Database for MemoryDb<'_> {
     }
 
     fn block_hash(&mut self, number: u64) -> Result<B256, MemoryError> {
-        Ok(self.env.block_hash(number))
+        let env = self.env;
+        env.block_hash(number, |slot| {
+            self.storage(seth_engine::HISTORY_STORAGE_ADDRESS, slot)
+        })
     }
 }
 

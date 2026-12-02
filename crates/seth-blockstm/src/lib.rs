@@ -384,7 +384,9 @@ impl Block<'_> {
                 }
                 // The sequential engine checks the block gas before the nonce
                 // and the balance.
-                Outcome::Rejected(refusal) if !fits => *refusal = Refusal::GasLimitReached,
+                Outcome::Rejected(refusal) | Outcome::Stale(refusal) if !fits => {
+                    *refusal = Refusal::GasLimitReached
+                }
                 Outcome::Rejected(_) | Outcome::Stale(_) => {}
             }
         }

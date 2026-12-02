@@ -1340,16 +1340,14 @@ fn invalid(index: usize, tx: &DecodedTx, reason: InvalidTx) -> BlockError {
     }
 }
 
-/// The transactions of `decoded` that `outcomes` rejected, a stale one for its
-/// nonce.
+/// The transactions of `decoded` that `outcomes` rejected.
 fn rejected(decoded: &[DecodedTx], outcomes: &[Outcome]) -> Vec<Rejected> {
     decoded
         .iter()
         .zip(outcomes)
         .filter_map(|(tx, outcome)| {
             let refusal = match outcome {
-                Outcome::Rejected(refusal) => refusal.clone(),
-                Outcome::Stale(state) => Refusal::nonce_too_low(tx.nonce(), *state),
+                Outcome::Rejected(refusal) | Outcome::Stale(refusal) => refusal.clone(),
                 Outcome::Executed(_) => return None,
             };
             Some(Rejected {
@@ -1373,9 +1371,9 @@ fn drop_repeated_stale(decoded: &[DecodedTx], outcomes: &mut [Outcome]) {
     for (tx, outcome) in decoded.iter().zip(outcomes) {
         match outcome {
             Outcome::Rejected(_) => {}
-            &mut Outcome::Stale(state) => {
+            Outcome::Stale(refusal) => {
                 if !receipted.insert(tx.hash) {
-                    *outcome = Outcome::Rejected(Refusal::nonce_too_low(tx.nonce(), state));
+                    *outcome = Outcome::Rejected(refusal.clone());
                 }
             }
             Outcome::Executed(_) => {
@@ -2336,6 +2334,23 @@ mod tests {
                 assert_eq!((receipt.gas_used, receipt.tx_index), (0, 0));
             }
         }
+    }
+
+    #[test]
+    fn a_stale_transaction_over_the_block_gas_is_refused_for_gas() {
+        let (raw, sender) = signed_transfer();
+        let mut state =
+            FlatState::with_account(0, sender, U256::from(1_000_000u64), 1, Vec::new(), [])
+                .expect("state");
+        let mut block = block(vec![raw]);
+        block.context.gas_limit = 20_999;
+        let chain = ChainSpec {
+            chain_id: 713_715,
+            spec: SpecId::PRAGUE,
+        };
+        let output = execute_block(&mut state, &block, &chain).expect("rejection");
+        assert_eq!(output.receipts.len(), 1);
+        assert_eq!(output.rejected[0].refusal, Refusal::GasLimitReached);
     }
 
     #[test]

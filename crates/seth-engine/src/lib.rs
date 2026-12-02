@@ -187,9 +187,9 @@ pub enum Outcome {
     /// It cannot be applied: it does not fit the remaining block gas, or its
     /// nonce or balance is wrong. It uses no gas and changes no state.
     Rejected(Refusal),
-    /// Rejected, and its nonce is below its sender's nonce, the field, so it
-    /// can never be applied.
-    Stale(u64),
+    /// Rejected, and its nonce is below its sender's nonce, so it can never
+    /// be applied.
+    Stale(Refusal),
     Executed(ExecutionResult),
 }
 
@@ -238,15 +238,12 @@ impl Rejection {
 pub enum Refusal {
     /// It does not fit the gas the block has left.
     GasLimitReached,
+    /// Execution refuses it before charging gas.
     Invalid(InvalidTransaction),
 }
 
 impl Refusal {
-    /// The refusal of a transaction with nonce `tx` from a sender at `state`.
-    pub fn nonce_too_low(tx: u64, state: u64) -> Self {
-        Self::Invalid(InvalidTransaction::NonceTooLow { tx, state })
-    }
-
+    /// The metric reason of the refusal.
     pub fn reason(&self) -> Rejection {
         match self {
             Self::GasLimitReached => Rejection::GasLimitReached,
@@ -436,7 +433,7 @@ pub fn rejection<DB: Database>(
         .basic(Address::from(tx.sender))?
         .map_or(0, |info| info.nonce);
     Ok(if tx.nonce() < nonce {
-        Outcome::Stale(nonce)
+        Outcome::Stale(refusal)
     } else {
         Outcome::Rejected(refusal)
     })
@@ -576,7 +573,7 @@ mod tests {
             (gas.reason(), gas.to_string()),
             (Rejection::GasLimitReached, "gas limit reached".into())
         );
-        let stale = Refusal::nonce_too_low(3, 5);
+        let stale = Refusal::Invalid(InvalidTransaction::NonceTooLow { tx: 3, state: 5 });
         assert_eq!(
             (stale.reason(), stale.to_string()),
             (Rejection::NonceTooLow, "nonce 3 too low, expected 5".into())

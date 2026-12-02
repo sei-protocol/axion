@@ -858,28 +858,138 @@ fn check_message(case: &Value) -> Result<(), String> {
         .ok_or_else(|| format!("output {}", hex::encode(got)))
 }
 
-fn check_road_timestamp(case: &Value) -> Result<(), String> {
+fn check_timestamp(case: &Value) -> Result<(), String> {
     let input = &case["input"];
     let seconds = &input["seconds"];
     let seconds = seconds
         .as_i64()
         .or_else(|| seconds.as_str()?.parse().ok())
         .ok_or("seconds missing")?;
-    let header = ab::RoadBlockHeader {
-        timestamp: Some(ab::Timestamp {
-            seconds: Some(seconds),
-            nanos: Some(int(&input["nanos"])?),
-        }),
+    let t = Some(ab::Timestamp {
+        seconds: Some(seconds),
+        nanos: Some(int(&input["nanos"])?),
+    });
+    let road = ab::RoadBlockHeader {
+        timestamp: t.clone(),
         epoch_index: Some(0),
         index: Some(1),
         ..Default::default()
     };
+    let payload = ab::Payload {
+        created_at: t,
+        total_gas_wanted: Some(0),
+        total_gas_estimated: Some(0),
+        ..Default::default()
+    };
+    let header = ab::BlockHeader {
+        lane_id: Some(ab::LaneId {
+            validator: Some(ab::PublicKey {
+                ed25519: Some(vec![0; 32]),
+            }),
+            joined: Some(0),
+        }),
+        block_number: Some(0),
+        parent_hash: Some(vec![0; 32]),
+        payload_hash: Some(ab::hash(&payload).to_vec()),
+    };
+    let want = seth_p2p::verify::block_header_hash(&header).map_err(|e| e.to_string())?;
+    let block = ab::Block {
+        header: Some(header),
+        payload: Some(payload),
+    };
     let valid = case["output"]["valid"].as_bool().ok_or("valid missing")?;
-    match seth_p2p::verify::road_header(&header) {
-        Ok(_) if valid => Ok(()),
+    let road = seth_p2p::verify::road_header(&road).is_ok();
+    let lane = seth_p2p::verify::verify_block(&block, &want).is_ok();
+    (road == valid && lane == valid)
+        .then_some(())
+        .ok_or_else(|| format!("road header {road}, lane block {lane}"))
+}
+
+fn check_road_parent(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let members = input["lanes"]
+        .as_array()
+        .ok_or("lanes missing")?
+        .iter()
+        .map(|lane| {
+            let key = hex_value(&lane["validator"]["ed25519"])?;
+            Ok(seth_p2p::verify::Member {
+                key: key.try_into().map_err(|_| "key is not 32 bytes")?,
+                joined: json_u64(&lane["joined"])?,
+                weight: 1,
+            })
+        })
+        .collect::<Built<Vec<_>>>()?;
+    let ep = seth_p2p::verify::Epoch {
+        index: json_u64(&input["epoch_index"])?,
+        first_road: json_u64(&input["first_road"])?,
+        next_road: u64::MAX,
+        committee: seth_p2p::verify::Committee::new(members).map_err(|e| e.to_string())?,
+    };
+    let parent = match &input["parent"] {
+        Value::Null => None,
+        parent => Some(road_header(parent)?),
+    };
+    let header = road_header(&input["header"])?;
+    let valid = case["output"]["valid"].as_bool().ok_or("valid missing")?;
+    match seth_p2p::verify::check_parent(&header, &ep, parent.as_ref()) {
+        Ok(()) if valid => Ok(()),
         Err(_) if !valid => Ok(()),
         got => Err(format!("got {got:?}")),
     }
+}
+
+fn check_genesis_history(case: &Value) -> Result<(), String> {
+    let alloc = case["input"]["alloc"].as_object().ok_or("alloc missing")?;
+    let alloc = alloc
+        .iter()
+        .map(|(address, balance)| {
+            let balance = balance.as_str().ok_or("balance missing")?;
+            let wei =
+                U256::from_str_radix(balance, 10).map_err(|_| format!("balance {balance}"))?;
+            Ok((address.clone(), Value::String(format!("{wei:#x}"))))
+        })
+        .collect::<Built<serde_json::Map<_, _>>>()?;
+    let file = if alloc.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::json!({ "evm_alloc": alloc })
+    };
+    let parsed = seth_giga::autobahn::Alloc::from_autobahn(file.to_string().as_bytes(), 1);
+    let output = &case["output"];
+    let valid = output["valid"].as_bool().ok_or("valid missing")?;
+    let balances = match parsed {
+        Ok(alloc) if valid => alloc.map(|a| a.balances).unwrap_or_default(),
+        Err(_) if !valid => return Ok(()),
+        got => return Err(format!("got {got:?}")),
+    };
+    let history = seth_engine::HISTORY_STORAGE_ADDRESS;
+    let mut want = vec![(
+        history,
+        U256::ZERO,
+        1,
+        seth_engine::HISTORY_STORAGE_CODE.to_vec(),
+    )];
+    want.extend(balances.into_iter().map(|(a, b)| (a, b, 0, Vec::new())));
+    want.sort_unstable_by_key(|(a, ..)| *a);
+    let got = output["accounts"]
+        .as_array()
+        .ok_or("accounts missing")?
+        .iter()
+        .map(|a| {
+            let address = a["address"].as_str().ok_or("address missing")?;
+            let balance = a["balance"].as_str().ok_or("balance missing")?;
+            Ok((
+                address.parse().map_err(|_| format!("address {address}"))?,
+                U256::from_str_radix(balance, 10).map_err(|_| format!("balance {balance}"))?,
+                json_u64(&a["nonce"])?,
+                hex_value(&a["code"])?,
+            ))
+        })
+        .collect::<Built<Vec<_>>>()?;
+    (got == want)
+        .then_some(())
+        .ok_or_else(|| format!("accounts {want:?}"))
 }
 
 fn check_prevrandao(case: &Value) -> Result<(), String> {
@@ -974,11 +1084,13 @@ fn vectors() {
                 "02" if stem == "02-epoch-registry" => check_epoch_registry(case),
                 "02" if stem == "02-execution-hash" => check_execution_hash(case),
                 "02" if stem == "02-messages" => check_message(case),
-                "02" if stem == "02-road-timestamp" => check_road_timestamp(case),
+                "02" if stem == "02-road-parent" => check_road_parent(case),
+                "02" if stem == "02-timestamp" => check_timestamp(case),
                 "03" if stem == "03-evm-only-execution" => check_evm_only(case),
                 "03" if stem == "03-ordering" => check_ordering(case),
                 "03" if stem == "03-prevrandao" => check_prevrandao(case),
                 "03" if stem == "03-base-fee" => check_base_fee(case),
+                "03" if stem == "03-genesis-history" => check_genesis_history(case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };
             if let Err(error) = result {

@@ -15,6 +15,7 @@ seth-types = { path = "../seth-types" }
 [dev-dependencies]
 seth-ordering = { path = "../seth-ordering" }
 seth-crypto = { path = "../seth-crypto" }
+seth-engine = { path = "../seth-engine" }
 seth-giga = { path = "../seth-giga" }
 seth-gov = { path = "../seth-gov" }
 seth-lthash = { path = "../seth-lthash" }

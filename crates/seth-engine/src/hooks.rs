@@ -95,12 +95,12 @@ pub fn merge(mut earlier: Changes, later: Changes) -> Changes {
 }
 
 /// `base` with `changes` written over it.
-pub struct Overlay<'a> {
-    pub base: &'a dyn PreState,
+pub struct Overlay<'a, B: ?Sized = dyn PreState> {
+    pub base: &'a B,
     pub changes: &'a Changes,
 }
 
-impl PreState for Overlay<'_> {
+impl<B: PreState + ?Sized> PreState for Overlay<'_, B> {
     fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
         match self.changes.get(&address) {
             Some(change) => Ok(change.info.clone()),

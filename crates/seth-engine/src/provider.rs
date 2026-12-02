@@ -385,6 +385,10 @@ impl<CTX: ContextTr> NativeState for JournalState<'_, CTX> {
         self.failure.is_some()
     }
 
+    fn use_gas(&mut self, gas: u64) -> Option<bool> {
+        self.gas.is_some().then(|| self.charge(gas))
+    }
+
     fn snapshot(&mut self) -> usize {
         let checkpoint = self.context.journal_mut().checkpoint();
         self.checkpoints.push((checkpoint, self.refund));

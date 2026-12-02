@@ -44,6 +44,12 @@ pub trait NativeState {
     fn set_storage(&mut self, address: Address, slot: U256, value: U256);
     fn log(&mut self, log: Log);
     fn failed(&self) -> bool;
+    /// Spends `gas` of the call's gas, or returns none when the state has no
+    /// gas meter, as outside a call. Running out fails the state.
+    fn use_gas(&mut self, gas: u64) -> Option<bool> {
+        let _ = gas;
+        None
+    }
     fn snapshot(&mut self) -> usize;
     fn revert_to(&mut self, snapshot: usize);
 }

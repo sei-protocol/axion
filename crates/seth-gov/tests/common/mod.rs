@@ -15,6 +15,8 @@ pub struct MemState {
     pub storage: HashMap<(Address, U256), U256>,
     pub balances: HashMap<Address, U256>,
     pub logs: Vec<Log>,
+    /// The call's gas meter, none for an unmetered state.
+    pub gas: Option<u64>,
     snapshots: Vec<Saved>,
 }
 
@@ -56,6 +58,12 @@ impl NativeState for MemState {
     }
     fn failed(&self) -> bool {
         false
+    }
+    fn use_gas(&mut self, gas: u64) -> Option<bool> {
+        let left = self.gas.as_mut()?;
+        let ok = *left >= gas;
+        *left = left.saturating_sub(gas);
+        Some(ok)
     }
     fn snapshot(&mut self) -> usize {
         let at = Saved {

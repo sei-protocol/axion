@@ -26,6 +26,7 @@ const BOB: Address = address!("0000000000000000000000000000000000000b0b");
 const NUMBER: u64 = 7;
 const TIMESTAMP: u64 = 1_000;
 const SECOND: u64 = 1_000_000_000;
+const GAS_LIMIT: u64 = 30_000_000;
 
 fn sei(n: u64) -> U256 {
     U256::from(n) * POWER_REDUCTION
@@ -135,8 +136,14 @@ impl Harness {
     }
 
     fn end(&mut self, closing_epoch: Option<u64>) -> Vec<String> {
-        let failures =
-            staking::end_block(&mut self.state, self.number, self.timestamp, closing_epoch);
+        let block = staking::Block {
+            number: self.number,
+            now: self.timestamp * SECOND,
+            gas_limit: GAS_LIMIT,
+            epoch: None,
+            closing_epoch,
+        };
+        let failures = staking::end_block(&mut self.state, block);
         self.number += 1;
         self.timestamp += 1;
         failures
@@ -1225,7 +1232,14 @@ fn calls_match_sei_chain() {
         }
         let before = state.clone();
         let closing_epoch = c["closingEpoch"].as_u64();
-        let failures = staking::end_block(&mut state, env.number, env.timestamp, closing_epoch);
+        let block = staking::Block {
+            number: env.number,
+            now: env.timestamp * SECOND,
+            gas_limit: env.gas_limit,
+            epoch: c["epoch"].as_u64(),
+            closing_epoch,
+        };
+        let failures = staking::end_block(&mut state, block);
         let want: Vec<String> = c["endBlockFailures"]
             .as_array()
             .cloned()
@@ -1333,20 +1347,6 @@ fn epoch_validators_are_the_set_at_the_latest_epoch_end() {
         staking::epoch_validators(&mut h.state).unwrap(),
         [bonded(VAL1, 30), bonded(VAL3, 25)]
     );
-}
-
-#[test]
-fn epoch_snapshots_keep_the_latest_three() {
-    let mut h = Harness::new(test_params());
-    for epoch in 0..5 {
-        no_failures(h.end_epoch(epoch));
-    }
-    let mut st = h.store();
-    for (epoch, kept) in [false, false, true, true, true].into_iter().enumerate() {
-        let set = st.epoch_validators(epoch as u64).unwrap();
-        assert_eq!(!set.is_empty(), kept, "epoch {epoch}");
-    }
-    assert_eq!(st.latest_snapshot_epoch(), Some(4));
 }
 
 #[test]

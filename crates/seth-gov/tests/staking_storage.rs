@@ -13,7 +13,8 @@ use seth_engine::NativeState;
 use seth_gov::abi::{self, Token};
 use seth_gov::solstorage::{address_key, offset};
 use seth_gov::staking::storage::{
-    self, at, Queue, StakingStore, UnbondingEntry, Validator, ValidatorPower,
+    self, at, Queue, StagedDelegation, StagedOperation, StakingStore, UnbondingEntry, Validator,
+    ValidatorPower,
 };
 use seth_gov::staking::{self as staking, dec::Wide};
 
@@ -24,7 +25,7 @@ fn addr(n: u8) -> Address {
 }
 
 fn validator_base(op: Address) -> U256 {
-    seth_gov::solstorage::map_address(U256::from(4), op)
+    seth_gov::solstorage::map_address(U256::from(3), op)
 }
 
 #[test]
@@ -73,14 +74,36 @@ fn reads_compiler_writes() {
     );
     assert_eq!(s.last_total_power(), U256::from(50));
     assert_eq!(
-        s.epoch_validators(7).unwrap(),
+        s.epoch_validators().unwrap(),
         [staking::BondedValidator {
             operator: other,
             consensus_pubkey: pubkey,
             power: 21
         }]
     );
-    assert_eq!(s.latest_snapshot_epoch(), Some(7));
+    assert_eq!(s.current_epoch(), 9);
+    let e = s.queue(Queue::STAGED).due(10).expect("due");
+    assert_eq!(
+        s.staged_operation(e),
+        StagedOperation {
+            epoch: 10,
+            kind: 3,
+            delegator,
+            validator: op,
+            dst_validator: other,
+            amount: U256::from(91),
+        }
+    );
+    assert_eq!(
+        s.staged_delegation(delegator, op),
+        StagedDelegation {
+            shares_out: U256::from(92),
+            undelegations: 93,
+            redelegations_out: 94,
+            redelegations_in: 95,
+        }
+    );
+    assert_eq!(s.staged_inbound(other), 96);
     assert_eq!(
         s.validator(op),
         Some(Validator {

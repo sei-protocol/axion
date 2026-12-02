@@ -3,10 +3,16 @@ use std::collections::HashMap;
 use alloy_primitives::{Address, Bytes, Log, U256};
 use seth_engine::NativeState;
 
-#[derive(Default, Clone)]
+/// A write's previous value, kept so a snapshot can undo it.
+#[derive(Clone)]
+enum Undo {
+    Storage((Address, U256), Option<U256>),
+    Balance(Address, Option<U256>),
+}
+
+#[derive(Clone)]
 struct Saved {
-    storage: HashMap<(Address, U256), U256>,
-    balances: HashMap<Address, U256>,
+    undo: usize,
     logs: usize,
 }
 
@@ -18,9 +24,17 @@ pub struct MemState {
     /// The call's gas meter, none for an unmetered state.
     pub gas: Option<u64>,
     snapshots: Vec<Saved>,
+    undo: Vec<Undo>,
 }
 
 impl MemState {
+    fn save_balance(&mut self, address: Address) {
+        if !self.snapshots.is_empty() {
+            let old = self.balances.get(&address).copied();
+            self.undo.push(Undo::Balance(address, old));
+        }
+    }
+
     /// A state whose calls have unlimited gas.
     #[allow(dead_code)]
     pub fn metered() -> Self {
@@ -36,9 +50,11 @@ impl NativeState for MemState {
         self.balances.get(&address).copied().unwrap_or_default()
     }
     fn add_balance(&mut self, address: Address, amount: U256) {
+        self.save_balance(address);
         *self.balances.entry(address).or_default() += amount;
     }
     fn sub_balance(&mut self, address: Address, amount: U256) -> bool {
+        self.save_balance(address);
         let balance = self.balances.entry(address).or_default();
         match balance.checked_sub(amount) {
             Some(left) => {
@@ -63,7 +79,10 @@ impl NativeState for MemState {
             .unwrap_or_default()
     }
     fn set_storage(&mut self, address: Address, slot: U256, value: U256) {
-        self.storage.insert((address, slot), value);
+        let old = self.storage.insert((address, slot), value);
+        if !self.snapshots.is_empty() {
+            self.undo.push(Undo::Storage((address, slot), old));
+        }
     }
     fn log(&mut self, log: Log) {
         self.logs.push(log);
@@ -79,8 +98,7 @@ impl NativeState for MemState {
     }
     fn snapshot(&mut self) -> usize {
         let at = Saved {
-            storage: self.storage.clone(),
-            balances: self.balances.clone(),
+            undo: self.undo.len(),
             logs: self.logs.len(),
         };
         self.snapshots.push(at);
@@ -90,8 +108,14 @@ impl NativeState for MemState {
         if snapshot < self.snapshots.len() {
             let saved = self.snapshots[snapshot].clone();
             self.snapshots.truncate(snapshot);
-            self.storage = saved.storage;
-            self.balances = saved.balances;
+            for undo in self.undo.drain(saved.undo..).rev() {
+                match undo {
+                    Undo::Storage(key, Some(v)) => self.storage.insert(key, v),
+                    Undo::Storage(key, None) => self.storage.remove(&key),
+                    Undo::Balance(a, Some(v)) => self.balances.insert(a, v),
+                    Undo::Balance(a, None) => self.balances.remove(&a),
+                };
+            }
             self.logs.truncate(saved.logs);
         }
     }

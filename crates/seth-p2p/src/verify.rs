@@ -239,6 +239,17 @@ fn timestamp(t: &Option<Timestamp>) -> Result<Timestamp> {
     })
 }
 
+/// Checks a road header timestamp: `seconds` not negative and `nanos` below
+/// one second.
+fn road_timestamp(t: &Option<Timestamp>) -> Result<Timestamp> {
+    let t = req(t.as_ref(), "timestamp")?;
+    let (seconds, nanos) = (req(t.seconds, "seconds")?, req(t.nanos, "nanos")?);
+    if seconds < 0 || !(0..NANOS).contains(&i64::from(nanos)) {
+        bail!("road timestamp {seconds}s {nanos}ns out of range");
+    }
+    Ok(t.clone())
+}
+
 fn lane(r: &LaneRange) -> Result<([u8; 32], u64)> {
     let l = req(r.lane_id.as_ref(), "lane_id")?;
     Ok((key(&l.validator)?, req(l.joined, "joined")?))
@@ -284,7 +295,7 @@ pub fn road_header(h: &RoadBlockHeader) -> Result<RoadBlockHeader> {
         bytes::<32>(&h.parent_hash, "parent_hash")?;
     }
     Ok(RoadBlockHeader {
-        timestamp: Some(timestamp(&h.timestamp)?),
+        timestamp: Some(road_timestamp(&h.timestamp)?),
         lane_ranges: ranges.into_iter().map(|(_, r)| r).collect(),
         epoch_index: Some(req(h.epoch_index, "epoch_index")?),
         index: Some(req(h.index, "index")?),
@@ -1194,6 +1205,28 @@ pub(crate) mod tests {
         assert!(road_header(&h).is_err());
         h.lane_ranges[0].last_hash = Some(vec![0; 32]);
         road_header(&h).unwrap();
+    }
+
+    #[test]
+    fn rejects_road_timestamps_out_of_range() {
+        let g = golden();
+        let vote = g.fqc.qc.as_ref().unwrap().vote.as_ref().unwrap();
+        let mut h = vote.header.clone().unwrap();
+        let cases = [
+            (0, 0, true),
+            (i64::MAX, 999_999_999, true),
+            (1, 1_000_000_000, false),
+            (1, -1, false),
+            (-1, 999_999_999, false),
+            (i64::MIN, 0, false),
+        ];
+        for (seconds, nanos, valid) in cases {
+            h.timestamp = Some(Timestamp {
+                seconds: Some(seconds),
+                nanos: Some(nanos),
+            });
+            assert_eq!(road_header(&h).is_ok(), valid, "{seconds}s {nanos}ns");
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! validator, executes it in the compatibility mode and checks the app hashes
 //! the committee signs in AppQCs.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Error, ErrorKind, IsTerminal, Read, Result, Write};
 use std::net::SocketAddr;
@@ -14,13 +14,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use std::{env, fs, process::ExitCode, thread};
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, U256};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde_json::Value;
 use seth_blockstm::BlockStm;
 use seth_engine::{Engine, EngineError, Natives, NoNatives, Sequential};
 use seth_executor::{
-    AccountInfo, BlockError, BlockOutput, ChainSpec, FlatState, Layer, Receipt, Rows,
+    AccountInfo, BlockError, BlockOutput, ChainSpec, FlatState, Layer, Rejection, Rows,
     StateReadError,
 };
 use seth_giga::apphash::Hash;
@@ -402,32 +402,21 @@ impl Chain {
         Metrics::add_nanos(&METRICS.execute_nanos, started.elapsed());
         METRICS.roads.fetch_add(1, Relaxed);
         METRICS.gas.fetch_add(executed.output.gas_used, Relaxed);
+        METRICS.rejected(&executed.output.rejected);
+        METRICS.removed(&executed.removed);
+        log_rejected(index, txs.len(), &executed.output, self.network.gas_limit);
         let (rows, deleted) = self.state.held();
         METRICS.held_rows.store(rows as u64, Relaxed);
         METRICS.held_deleted.store(deleted as u64, Relaxed);
-        let mut output = executed.output;
-        if let Err(e) = self.drop_receipted(&mut output) {
-            return Err(Halt::Fatal(format!(
-                "reading receipts for road {index}: {e}"
-            )));
-        }
-        // Only the executed and stale transactions are in the block.
-        let receipts = output.receipts.iter();
-        let executed_txs = receipts.clone().filter(|r| r.gas_used != 0).count();
-        METRICS.txs.fetch_add(executed_txs as u64, Relaxed);
-        let (txs, receipts) = receipts
-            .enumerate()
-            .map(|(i, r)| {
-                let tx = std::mem::take(&mut txs[r.tx_index as usize]);
-                (
-                    tx,
-                    Receipt {
-                        tx_index: i as u64,
-                        ..r.clone()
-                    },
-                )
-            })
-            .unzip();
+        let output = executed.output;
+        // Only the executed transactions are in the block.
+        METRICS.txs.fetch_add(output.receipts.len() as u64, Relaxed);
+        let txs = output
+            .txs
+            .iter()
+            .map(|&position| std::mem::take(&mut txs[position]))
+            .collect();
+        let receipts = output.receipts;
         let road = Road {
             number: index,
             hash: block_hash,
@@ -1120,34 +1109,6 @@ impl seth_rpc::Chain for Chain {
 }
 
 impl Chain {
-    /// Drops the receipt of each stale transaction in `output` whose hash has
-    /// one from an earlier road. Fails when the history cannot be read rather
-    /// than claiming there is none.
-    fn drop_receipted(&self, output: &mut BlockOutput) -> storage::Result<()> {
-        let stale = output.receipts.iter().filter(|r| r.gas_used == 0);
-        let mut stale = stale.map(|r| r.tx_hash).peekable();
-        if stale.peek().is_none() {
-            return Ok(());
-        }
-        let mut receipted = HashSet::new();
-        if let Some(head) = &self.head {
-            receipted.extend(head.receipts.iter().map(|r| r.tx_hash));
-        }
-        if let Some(recorder) = &self.recorder {
-            recorder.tx_hashes(self.next, &mut receipted);
-        }
-        let unseen: Vec<_> = stale.filter(|hash| !receipted.contains(hash)).collect();
-        if let (Some(store), false) = (&self.store, unseen.is_empty()) {
-            let roads = store.tx_roads(&unseen)?;
-            let stored = unseen.iter().zip(roads);
-            receipted.extend(stored.filter_map(|(hash, road)| {
-                road.is_some_and(|road| road < self.next).then_some(*hash)
-            }));
-        }
-        output.drop_receipted(|hash| receipted.contains(hash));
-        Ok(())
-    }
-
     /// Whether `sender`'s balance after the executed roads covers `cost`,
     /// read as execution and admission read it.
     fn pays(
@@ -1171,6 +1132,7 @@ impl Chain {
     fn gate(&self) -> Gate {
         Gate {
             evm: self.network.evm,
+            gas_limit: self.network.gas_limit,
             missing_account_balance: self.network.missing_account_balance,
             alloc: self.network.alloc.clone(),
             validator: self.validator.clone(),
@@ -1681,6 +1643,7 @@ async fn run() -> std::result::Result<(), String> {
     let (chain_id, alloc) =
         evm_genesis(&autobahn, initial_height).map_err(|e| format!("{config}: {e}"))?;
     network.evm.chain_id = chain_id;
+    network.initial_height = Some(initial_height);
     network.alloc = alloc.map(Arc::new);
     if network.alloc.is_some() {
         network.missing_account_balance = None;
@@ -2363,6 +2326,48 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
     }
 }
 
+/// Logs a road of `txs` transactions that rejected some without running them,
+/// and each of those at debug level.
+fn log_rejected(road: u64, txs: usize, output: &BlockOutput, gas_limit: u64) {
+    if output.rejected.is_empty() {
+        return;
+    }
+    for tx in &output.rejected {
+        tracing::debug!(
+            target: "seth::rejected",
+            road,
+            hash = %B256::from(tx.hash),
+            sender = %Address::from(tx.sender),
+            nonce = tx.nonce,
+            gas_limit = tx.gas_limit,
+            reason = tx.refusal.reason().label(),
+            error = %tx.refusal,
+            "road rejected transaction"
+        );
+    }
+    let count = |reason| {
+        output
+            .rejected
+            .iter()
+            .filter(|tx| tx.refusal.reason() == reason)
+            .count()
+    };
+    info!(
+        target: "seth::rejected",
+        road,
+        txs,
+        rejected = output.rejected.len(),
+        gas_used = output.gas_used,
+        gas_limit,
+        gas_limit_reached = count(Rejection::GasLimitReached),
+        nonce_too_high = count(Rejection::NonceTooHigh),
+        nonce_too_low = count(Rejection::NonceTooLow),
+        insufficient_funds = count(Rejection::InsufficientFunds),
+        other = count(Rejection::Other),
+        "road rejected transactions"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3043,6 +3048,13 @@ mod tests {
         let logs = |from: &str| get("eth_getLogs", rpc_params![json!({"fromBlock": from})]);
         let refused = logs("0x6").await.unwrap_err().to_string();
         assert!(refused.contains("starts at block 7"), "{refused}");
+        // So are their blocks, while block 0 and earliest name road 7.
+        let block = |tag: &str| get("eth_getBlockByNumber", rpc_params![tag, false]);
+        let refused = block("0x6").await.unwrap_err().to_string();
+        assert!(refused.contains("starts at block 7"), "{refused}");
+        for tag in ["0x0", "earliest"] {
+            assert_eq!(block(tag).await.unwrap()["number"], json!("0x7"), "{tag}");
+        }
         let held = logs("0x7").await.unwrap();
         assert_eq!(held.as_array().map(Vec::len), Some(2));
         // A filter below them fails once, then reads from road 7 on.
@@ -3202,6 +3214,7 @@ mod tests {
         let key = k256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
         let raw = |nonce| alloy_primitives::hex::encode_prefixed(transfer(&key, nonce));
         let mut chain = chain();
+        chain.network.gas_limit = 21_000;
         let sender = seth_executor::admit(&transfer(&key, 0), &chain.network.evm, 0)
             .unwrap()
             .sender;
@@ -3861,85 +3874,6 @@ mod tests {
         fn sync(&self) -> storage::Result<()> {
             Ok(())
         }
-    }
-
-    /// A history whose every read fails.
-    struct Unreadable;
-
-    impl History for Unreadable {
-        fn record(&self, _: &[Road], _: u64) -> storage::Result<()> {
-            Ok(())
-        }
-        fn merge(&self, _: u64) -> storage::Result<bool> {
-            Ok(false)
-        }
-        fn road(&self, _: u64) -> storage::Result<Option<Road>> {
-            Err("unreadable".into())
-        }
-        fn road_by_hash(&self, _: &[u8; 32]) -> storage::Result<Option<Road>> {
-            Err("unreadable".into())
-        }
-        fn first(&self) -> storage::Result<Option<u64>> {
-            Err("unreadable".into())
-        }
-        fn tx(&self, _: &[u8; 32]) -> storage::Result<Option<(Road, usize)>> {
-            Err("unreadable".into())
-        }
-        fn sync(&self) -> storage::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// A failed history read is not taken as a hash without a receipt, so a
-    /// repeated stale transaction cannot replace its earlier receipt.
-    #[test]
-    fn a_failed_history_read_is_an_error() {
-        use alloy_primitives::TxKind;
-
-        // The second transaction reuses the first one's nonce, so it is stale.
-        let sealed = |chain: &Chain| {
-            let gas_price = u128::from(seth_rpc::GAS_PRICE);
-            let key = k256::ecdsa::SigningKey::from_slice(&[1; 32]).unwrap();
-            let tx = |gas_limit| {
-                let tx = alloy_consensus::TxEip1559 {
-                    chain_id: chain.network.evm.chain_id,
-                    gas_limit,
-                    max_fee_per_gas: gas_price,
-                    max_priority_fee_per_gas: gas_price,
-                    to: TxKind::Call(Address::ZERO),
-                    ..Default::default()
-                };
-                sign_eip1559(&key, tx)
-            };
-            let block = Block {
-                height: chain.next,
-                timestamp: 1_700_000_000,
-                prevrandao: [0; 32],
-                hash: [9; 32],
-                txs: vec![tx(21_000), tx(22_000)],
-            };
-            chain
-                .seal(chain.plan(decode(&chain.network, block)), None)
-                .0
-        };
-        let mut readable = chain();
-        readable.network.gas_limit = 30_000_000;
-        readable.extend(sealed(&readable)).unwrap();
-        let receipts = &readable.head.as_ref().unwrap().receipts;
-        assert_eq!(
-            receipts.iter().map(|r| r.gas_used == 0).collect::<Vec<_>>(),
-            [false, true]
-        );
-
-        let temp = tempfile::tempdir().unwrap();
-        let state = RedbStore::open(temp.path(), Retention::ALL).unwrap().0;
-        let mut chain = chain();
-        chain.network.gas_limit = 30_000_000;
-        chain.store = Some(Arc::new(storage::Split(state, Unreadable)));
-        let next = chain.next;
-        assert!(matches!(chain.extend(sealed(&chain)), Err(Halt::Fatal(_))));
-        assert!(chain.head.is_none());
-        assert_eq!(chain.next, next);
     }
 
     #[tokio::test(flavor = "multi_thread")]

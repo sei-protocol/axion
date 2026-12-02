@@ -9,7 +9,7 @@
 //! The roads recorded for the RPC live in a second database, so recording
 //! one never waits for a save to finish.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Error, ErrorKind};
 use std::path::Path;
@@ -554,23 +554,6 @@ impl History for RedbHistory {
             .transpose()?
             .ok_or("indexed transaction without its road")?;
         Ok(Some((history::decode(road.value())?, at)))
-    }
-
-    fn tx_roads(&self, hashes: &[[u8; 32]]) -> Result<Vec<Option<u64>>> {
-        let txn = self.db.begin_read()?;
-        let mut roads = HashMap::<u64, HashSet<[u8; 32]>>::new();
-        hashes
-            .iter()
-            .map(|hash| {
-                let found = locate(&txn, hash, |number, txs| {
-                    let txs = roads
-                        .entry(number)
-                        .or_insert_with(|| txs.iter().copied().collect());
-                    txs.contains(hash).then_some(())
-                })?;
-                Ok(found.map(|(number, ())| number))
-            })
-            .collect()
     }
 
     fn sync(&self) -> Result<()> {
@@ -1309,8 +1292,6 @@ mod tests {
         // Road 4's first transaction hash is road 5's second one.
         let (road, index) = history.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
         assert_eq!((road.number, index), (5, 1));
-        let hashes = [1, 2].map(|i| roads[i].receipts[0].tx_hash);
-        assert_eq!(history.tx_roads(&hashes).unwrap(), [None, Some(5)]);
         drop(history);
         RedbHistory::open(&dir, keep(false)).unwrap();
         let many: Vec<_> = (6..=40).map(crate::history::tests::road).collect();

@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
 use std::time::Instant;
 
-use alloy_primitives::{Address, U256};
-use seth_engine::{InvalidTransaction, SpecId};
+use alloy_primitives::{Address, B256, U256};
+use seth_engine::{Cfg, Env, InvalidTransaction};
 use seth_executor::{
     ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
 };
@@ -124,8 +124,8 @@ impl Senders {
 pub struct Accounts {
     /// `None` for a deleted row.
     rows: HashMap<[u8; 20], Option<AccountRow>>,
-    /// Whether the address has code.
-    code: HashMap<[u8; 20], bool>,
+    /// The code each address holds.
+    code: HashMap<[u8; 20], Code>,
 }
 
 impl Accounts {
@@ -142,7 +142,8 @@ impl Accounts {
         if let Some(address) = address(key, &ACCOUNT) {
             self.rows.insert(address, value.and_then(AccountRow::parse));
         } else if let Some(address) = address(key, &CODE) {
-            self.code.insert(address, value.is_some_and(has_code));
+            self.code
+                .insert(address, value.map_or(Code::None, Code::of));
         }
     }
 }
@@ -151,9 +152,25 @@ fn address(key: &[u8], prefix: &[u8; 5]) -> Option<[u8; 20]> {
     key.strip_prefix(&prefix[..])?.try_into().ok()
 }
 
-/// Whether a code row's value holds code after its 9-byte header.
-fn has_code(value: &[u8]) -> bool {
-    value.len() > 9
+/// What a code row holds after its 9-byte header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Code {
+    None,
+    /// An EIP-7702 delegation, which still lets the account send transactions.
+    Delegation,
+    Contract,
+}
+
+impl Code {
+    fn of(value: &[u8]) -> Self {
+        match value.get(9..) {
+            None | Some([]) => Self::None,
+            Some(code) if code.len() == 23 && code.starts_with(&[0xef, 0x01, 0x00]) => {
+                Self::Delegation
+            }
+            Some(_) => Self::Contract,
+        }
+    }
 }
 
 /// The accounts of the executed state, as one road left them.
@@ -179,13 +196,13 @@ impl View {
 
     /// Whether `address` has code, which makes it an account even without
     /// an account row.
-    fn has_code(&self, address: &[u8; 20]) -> Result<bool, StateReadError> {
+    fn code(&self, address: &[u8; 20]) -> Result<Code, StateReadError> {
         if let Some(code) = self.layers.iter().rev().find_map(|l| l.code.get(address)) {
             return Ok(*code);
         }
         Ok(self
             .base_row(&flat::code_row_key(address))?
-            .is_some_and(|row| has_code(&row)))
+            .map_or(Code::None, |row| Code::of(&row)))
     }
 
     fn base_row(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateReadError> {
@@ -352,6 +369,8 @@ impl Published {
 /// The chain's [`seth_rpc::Admission`].
 pub struct Gate {
     pub evm: ChainSpec,
+    /// The gas limit of every block.
+    pub gas_limit: u64,
     pub missing_account_balance: Option<U256>,
     pub alloc: Option<Arc<Alloc>>,
     pub validator: Option<Arc<Node>>,
@@ -427,9 +446,25 @@ impl seth_rpc::Admission for Gate {
 }
 
 impl Gate {
+    /// The context of the next block, as far as admission checks a
+    /// transaction against it.
+    fn env(&self) -> Env {
+        Env {
+            chain_id: self.evm.chain_id,
+            spec: self.evm.spec,
+            number: 0,
+            timestamp: 0,
+            gas_limit: self.gas_limit,
+            coinbase: Address::ZERO,
+            base_fee: self.published.base_fee(),
+            prevrandao: B256::ZERO,
+            parent_hash: B256::ZERO,
+        }
+    }
+
     /// Puts `tx`, which is `raw` checked for this node's lane, in `node`'s pool.
     fn pool(&self, node: &Node, raw: Vec<u8>, tx: DecodedTx) -> Result<[u8; 32], String> {
-        check_intrinsic_gas(&tx, self.evm.spec)?;
+        check_tx(&tx, &self.env())?;
         let gas = tx.gas_limit();
         let cost = cost(&tx)?;
         // A view read before a road that the pool has since seen execute is
@@ -437,6 +472,12 @@ impl Gate {
         let sender = Address::from(tx.sender);
         let (refused, balance) = loop {
             let view = self.published.load();
+            let code = view
+                .code(&tx.sender)
+                .map_err(|_| "reading the state database")?;
+            if code == Code::Contract {
+                return Err(format!("sender not an eoa: address {sender}"));
+            }
             let balance = self
                 .balance_in(&view, sender)
                 .map_err(|_| "reading the state database")?;
@@ -485,7 +526,7 @@ impl Gate {
         if let Some(row) = view.account(address.as_ref())? {
             return Ok(U256::from_be_bytes(row.balance));
         }
-        if view.has_code(address.as_ref())? {
+        if view.code(address.as_ref())? != Code::None {
             return Ok(U256::ZERO);
         }
         let absent = match &self.alloc {
@@ -504,16 +545,24 @@ fn insufficient_funds(sender: Address, have: U256, want: U256) -> String {
     )
 }
 
-/// Refuses `tx` when its gas limit is below the intrinsic gas, or the
-/// EIP-7623 calldata floor, that `spec` charges it before it runs.
-fn check_intrinsic_gas(tx: &DecodedTx, spec: SpecId) -> Result<(), String> {
-    match seth_engine::initial_gas(tx, spec) {
+/// Refuses `tx` when a block at `env` would reject it before charging it gas,
+/// apart from its nonce and its sender's code.
+fn check_tx(tx: &DecodedTx, env: &Env) -> Result<(), String> {
+    match seth_engine::check_tx(env, tx) {
         Ok(_) => Ok(()),
         Err(InvalidTransaction::CallGasCostMoreThanGasLimit {
             gas_limit,
             initial_gas,
         }) => Err(format!(
             "intrinsic gas too low: have {gas_limit}, want {initial_gas}"
+        )),
+        Err(InvalidTransaction::TxGasLimitGreaterThanCap { gas_limit, cap }) => Err(format!(
+            "transaction gas limit too high (cap: {cap}, tx: {gas_limit})"
+        )),
+        Err(InvalidTransaction::CreateInitCodeSizeLimit) => Err(format!(
+            "max initcode size exceeded: code size {} limit {}",
+            tx.input().len(),
+            env.cfg().max_initcode_size()
         )),
         Err(InvalidTransaction::GasFloorMoreThanGasLimit {
             gas_floor,
@@ -535,8 +584,9 @@ fn cost(tx: &DecodedTx) -> Result<U256, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+    use alloy_consensus::{SignableTransaction, TxEip1559, TxEip7702, TxEnvelope};
     use alloy_primitives::{Signature, TxKind};
+    use seth_engine::SpecId;
     use seth_giga::block::Network;
     use seth_state_layout::flat::Write;
     use seth_state_layout::nonce_key;
@@ -734,6 +784,7 @@ mod tests {
     fn admission(alloc: Option<Alloc>, missing_account_balance: Option<U256>) -> Gate {
         Gate {
             evm: Network::giga_testnet_0(1).evm,
+            gas_limit: u64::MAX,
             missing_account_balance,
             alloc: alloc.map(Arc::new),
             validator: None,
@@ -812,9 +863,123 @@ mod tests {
                 tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
             };
             assert_eq!(
-                check_intrinsic_gas(&tx, SpecId::PRAGUE),
+                check_tx(&tx, &env(SpecId::AMSTERDAM)),
                 refusal.map_or(Ok(()), |r| Err(r.into())),
                 "gas limit {gas_limit}"
+            );
+        }
+    }
+
+    fn env(spec: SpecId) -> Env {
+        Env {
+            chain_id: 713_715,
+            spec,
+            number: 0,
+            timestamp: 0,
+            gas_limit: 30_000_000,
+            coinbase: Address::ZERO,
+            base_fee: 0,
+            prevrandao: B256::ZERO,
+            parent_hash: B256::ZERO,
+        }
+    }
+
+    #[test]
+    fn refuses_what_execution_rejects_before_charging_gas() {
+        let decoded = |tx: TxEnvelope| DecodedTx {
+            hash: [0; 32],
+            sender: SENDER.into_array(),
+            tx,
+        };
+        let eip1559 = |tx: TxEip1559| decoded(tx.into_signed(Signature::test_signature()).into());
+        let base = TxEip1559 {
+            gas_limit: 21_000,
+            max_fee_per_gas: 2,
+            max_priority_fee_per_gas: 1,
+            to: TxKind::Call(Address::ZERO),
+            ..Default::default()
+        };
+        let env = env(SpecId::AMSTERDAM);
+        assert_eq!(check_tx(&eip1559(base.clone()), &env), Ok(()));
+        let tip_above_cap = TxEip1559 {
+            max_priority_fee_per_gas: 3,
+            ..base.clone()
+        };
+        let above_block = TxEip1559 {
+            gas_limit: env.gas_limit + 1,
+            ..base.clone()
+        };
+        let large_initcode = TxEip1559 {
+            gas_limit: env.gas_limit,
+            to: TxKind::Create,
+            input: vec![0; 49_153].into(),
+            ..base.clone()
+        };
+        let no_authorizations = TxEip7702 {
+            gas_limit: 100_000,
+            max_fee_per_gas: 2,
+            to: Address::ZERO,
+            ..Default::default()
+        };
+        for tx in [
+            eip1559(tip_above_cap),
+            eip1559(above_block),
+            eip1559(large_initcode),
+            decoded(
+                no_authorizations
+                    .into_signed(Signature::test_signature())
+                    .into(),
+            ),
+        ] {
+            assert!(check_tx(&tx, &env).is_err(), "{:?}", tx.tx);
+        }
+    }
+
+    #[test]
+    fn tells_a_delegation_from_contract_code() {
+        let row = |code: &[u8]| [&[0; 9][..], code].concat();
+        assert_eq!(Code::of(&row(&[])), Code::None);
+        let delegation = [&[0xef, 0x01, 0x00][..], &[7; 20]].concat();
+        assert_eq!(Code::of(&row(&delegation)), Code::Delegation);
+        assert_eq!(Code::of(&row(&[0x60])), Code::Contract);
+        assert_eq!(Code::of(&row(&delegation[..22])), Code::Contract);
+    }
+
+    #[test]
+    fn refuses_gas_above_the_cap_or_initcode_above_the_limit() {
+        let to = TxKind::Call(Address::ZERO);
+        for (gas_limit, kind, len, refusal) in [
+            (16_777_216, to, 0, None),
+            (
+                16_777_217,
+                to,
+                0,
+                Some("transaction gas limit too high (cap: 16777216, tx: 16777217)"),
+            ),
+            (16_000_000, TxKind::Create, 131_072, None),
+            (
+                16_000_000,
+                TxKind::Create,
+                131_073,
+                Some("max initcode size exceeded: code size 131073 limit 131072"),
+            ),
+            (16_000_000, to, 131_073, None),
+        ] {
+            let tx = TxEip1559 {
+                gas_limit,
+                to: kind,
+                input: vec![0; len].into(),
+                ..Default::default()
+            };
+            let tx = DecodedTx {
+                hash: [0; 32],
+                sender: SENDER.into_array(),
+                tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+            };
+            assert_eq!(
+                check_tx(&tx, &env(SpecId::AMSTERDAM)),
+                refusal.map_or(Ok(()), |r| Err(r.into())),
+                "gas limit {gas_limit}, input {len}"
             );
         }
     }

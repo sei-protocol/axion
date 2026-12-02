@@ -54,7 +54,7 @@ impl Node {
         };
         let chain = ChainSpec {
             chain_id: field("chain_id")?,
-            spec: SpecId::PRAGUE,
+            spec: SpecId::AMSTERDAM,
         };
         let gas_limit = field("gas_limit")?;
         let mut writes = Vec::new();
@@ -164,22 +164,16 @@ impl Node {
                 hash: tx.hash,
                 sender: tx.sender,
                 nonce: tx.nonce(),
-                tip: U256::from(
+                tip: Some(U256::from(
                     tx.max_priority_fee_per_gas()
                         .map_or(tx.max_fee_per_gas(), |tip| tip.min(tx.max_fee_per_gas())),
-                ),
+                )),
             })
             .collect::<Vec<_>>();
         let state = &self.state;
-        let mut read_error = None;
-        let mut picked = order(&metas, |sender| match state.nonce(sender) {
-            Ok(nonce) => Some(nonce),
-            Err(error) => {
-                read_error = Some(error);
-                None
-            }
-        })
-        .map_err(|error| read_error.map_or_else(|| format!("{error:?}"), |e| e.to_string()))?;
+        let mut picked = order(&metas, |i| state.nonce(&metas[i].sender))
+            .map_err(|error| error.to_string())?
+            .txs;
         let mut gas = 0u64;
         let fits = picked
             .iter()
@@ -240,9 +234,8 @@ impl Node {
             },
             txs,
         };
-        let mut output = execute_block_with(&self.engine, &mut self.state, &block, &self.chain)
+        let output = execute_block_with(&self.engine, &mut self.state, &block, &self.chain)
             .map_err(|e| format!("block {number}: {e:?}"))?;
-        output.drop_receipted(|hash| self.tx_index.contains_key(hash));
         let mut header = Vec::new();
         header.extend_from_slice(&self.head.hash);
         header.extend_from_slice(&number.to_be_bytes());

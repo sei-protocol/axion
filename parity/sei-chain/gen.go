@@ -44,7 +44,7 @@ func generate(seed int64, count int) []tcase {
 		gasLimit := []uint64{30_000_000, 100_000}[r.Intn(2)]
 		in := input{
 			ChainID: chainID,
-			Fork:    "prague",
+			Fork:    "sei-amsterdam",
 			Context: blockCtx{
 				Number:     1 + uint64(r.Intn(1000)),
 				Timestamp:  1_700_000_000 + uint64(r.Intn(1000)),

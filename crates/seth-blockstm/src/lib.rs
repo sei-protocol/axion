@@ -33,7 +33,7 @@ use revm::{
     Database, ExecuteEvm,
 };
 use seth_engine::{
-    rejection, tx_env, Engine, EngineError, EngineOutput, Env, Natives, Outcome, PreState,
+    tx_env, Engine, EngineError, EngineOutput, Env, Natives, Outcome, PreState, Refusal,
     Sequential, StateReadError,
 };
 use seth_evm_tx::DecodedTx;
@@ -127,6 +127,15 @@ impl Engine for BlockStm {
 struct Run {
     outcome: Outcome,
     reads: Vec<Read>,
+}
+
+impl Run {
+    fn rejected(refusal: Refusal) -> Self {
+        Run {
+            outcome: Outcome::Rejected(refusal),
+            reads: Vec::new(),
+        }
+    }
 }
 
 enum Stop {
@@ -258,7 +267,7 @@ impl Block<'_> {
     ) -> Result<(Run, Vec<(Location, Entry)>), Stop> {
         let decoded = &self.txs[tx];
         if decoded.gas_limit() > self.env.gas_limit {
-            return Ok((self.reject(evm, tx)?, Vec::new()));
+            return Ok((Run::rejected(Refusal::GasLimitReached), Vec::new()));
         }
         let db = evm.ctx.journaled_state.db_mut();
         db.tx = tx;
@@ -282,9 +291,11 @@ impl Block<'_> {
             Err(EVMError::Database(MemoryError::State(error))) => {
                 Err(Stop::Fatal(EngineError::State(error)))
             }
-            Err(EVMError::Transaction(_)) => {
-                let mut run = self.reject(evm, tx)?;
-                run.reads.extend(reads);
+            Err(EVMError::Transaction(error)) => {
+                let run = Run {
+                    outcome: Outcome::Rejected(Refusal::Invalid(error)),
+                    reads,
+                };
                 Ok((run, Vec::new()))
             }
             Err(EVMError::Header(error)) => Err(Stop::Fatal(EVMError::Header(error).into())),
@@ -345,19 +356,6 @@ impl Block<'_> {
         Ok(writes)
     }
 
-    /// Runs `tx` as rejected, reading its sender's nonce to tell whether it is stale.
-    fn reject(&self, evm: &mut WorkerEvm<'_>, tx: usize) -> Result<Run, Stop> {
-        let db = evm.ctx.journaled_state.db_mut();
-        db.tx = tx;
-        db.reads.clear();
-        let outcome = rejection(db, &self.txs[tx]).map_err(|error| match error {
-            MemoryError::Blocked(blocking) => Stop::Blocked(blocking),
-            MemoryError::State(error) => Stop::Fatal(EngineError::State(error)),
-        })?;
-        let reads = std::mem::take(&mut db.reads);
-        Ok(Run { outcome, reads })
-    }
-
     /// Applies the block gas pool in order. Transactions from the first one
     /// that no longer fits are re-run in order on the final prefix.
     fn finish(mut self) -> Result<EngineOutput, EngineError> {
@@ -371,13 +369,20 @@ impl Block<'_> {
             .ok_or(EngineError::Invariant("a transaction never ran"))?;
         let mut remaining = self.env.gas_limit;
         let mut cut = None;
-        for (index, outcome) in runs.iter().enumerate() {
-            if let Outcome::Executed(result) = outcome {
-                if self.txs[index].gas_limit() > remaining {
+        for (index, outcome) in runs.iter_mut().enumerate() {
+            let fits = self.txs[index].gas_limit() <= remaining;
+            match outcome {
+                Outcome::Executed(_) if !fits => {
                     cut = Some(index);
                     break;
                 }
-                remaining = remaining.saturating_sub(result.tx_gas_used());
+                Outcome::Executed(result) => {
+                    remaining = remaining.saturating_sub(result.tx_gas_used());
+                }
+                // The sequential engine checks the block gas before the nonce
+                // and the balance.
+                Outcome::Rejected(refusal) if !fits => *refusal = Refusal::GasLimitReached,
+                Outcome::Rejected(_) => {}
             }
         }
         if let Some(cut) = cut {
@@ -388,7 +393,7 @@ impl Block<'_> {
             for (tx, outcome) in runs.iter_mut().enumerate().skip(cut) {
                 *outcome = {
                     let run = if self.txs[tx].gas_limit() > remaining {
-                        self.reject(&mut evm, tx).map(|run| (run, Vec::new()))
+                        Ok((Run::rejected(Refusal::GasLimitReached), Vec::new()))
                     } else {
                         self.execute(&mut evm, tx)
                     };
@@ -491,7 +496,10 @@ impl Database for MemoryDb<'_> {
     }
 
     fn block_hash(&mut self, number: u64) -> Result<B256, MemoryError> {
-        Ok(self.env.block_hash(number))
+        let env = self.env;
+        env.block_hash(number, |slot| {
+            self.storage(seth_engine::HISTORY_STORAGE_ADDRESS, slot)
+        })
     }
 }
 

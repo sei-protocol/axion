@@ -49,7 +49,7 @@ fn test_params() -> Staking {
 fn env() -> Env {
     Env {
         chain_id: 713_715,
-        spec: SpecId::PRAGUE,
+        spec: SpecId::AMSTERDAM,
         number: NUMBER,
         timestamp: TIMESTAMP,
         gas_limit: 30_000_000,

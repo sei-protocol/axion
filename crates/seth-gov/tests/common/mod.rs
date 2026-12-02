@@ -52,6 +52,7 @@ impl NativeState for MemState {
         0
     }
     fn set_nonce(&mut self, _: Address, _: u64) {}
+    fn set_code(&mut self, _: Address, _: Bytes) {}
     fn code(&mut self, _: Address) -> Bytes {
         Bytes::new()
     }

@@ -11,17 +11,25 @@ use std::{error::Error, fmt, io};
 
 use alloy_primitives::{Address, Bytes, TxKind, B256, U256};
 use revm::{
+    bytecode::opcode::SLOTNUM,
     context::{
         result::{EVMError, ExecutionResult},
         BlockEnv, Cfg, CfgEnv, Context, JournalTr, TxEnv,
     },
-    context_interface::{block::BlobExcessGasAndPrice, cfg::gas_params::Eip2780TxInfo},
+    context_interface::{
+        block::BlobExcessGasAndPrice,
+        cfg::{gas_params::Eip2780TxInfo, GasParams},
+    },
     database::{AccountState, CacheDB},
     handler::{
         instructions::EthInstructions, validation::validate_initial_tx_gas_with_gas_params,
         EthFrame, MainnetContext,
     },
-    interpreter::{interpreter::EthInterpreter, InitialAndFloorGas},
+    interpreter::{
+        instructions::{gas_table_spec, instruction_table},
+        interpreter::EthInterpreter,
+        InitialAndFloorGas, Instruction,
+    },
     primitives::{StorageKey, StorageValue},
     state::{AccountInfo, Bytecode},
     Database, DatabaseRef, ExecuteCommitEvm, ExecuteEvm, MainContext,
@@ -45,6 +53,7 @@ pub use revm::primitives::hardfork::SpecId;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Env {
     pub chain_id: u64,
+    /// The fork. `SpecId::AMSTERDAM` is Sei's Amsterdam, which [`Env::cfg`] narrows.
     pub spec: SpecId,
     pub number: u64,
     pub timestamp: u64,
@@ -66,7 +75,7 @@ impl Env {
     }
 
     pub fn cfg(&self) -> CfgEnv {
-        let mut cfg = CfgEnv::new_with_spec(self.spec);
+        let mut cfg = cfg(self.spec);
         cfg.chain_id = self.chain_id;
         cfg.tx_chain_id_check = false;
         cfg
@@ -255,10 +264,41 @@ pub fn tx_env(tx: &DecodedTx) -> TxEnv {
     env
 }
 
+/// The spec revm gas-prices `spec` with. Sei's Amsterdam keeps Osaka's gas
+/// schedule: it adopts none of Amsterdam's repricings.
+fn gas_spec(spec: SpecId) -> SpecId {
+    spec.min(SpecId::OSAKA)
+}
+
+/// The revm configuration of `spec`. `SpecId::AMSTERDAM` stands for Sei's
+/// Amsterdam: Osaka with EIP-7708, EIP-7954, EIP-8024 and EIP-8246, without
+/// EIP-8037 state gas or EIP-2780 intrinsic gas.
+fn cfg(spec: SpecId) -> CfgEnv {
+    let mut cfg = CfgEnv::new_with_spec_and_gas_params(spec, GasParams::new_spec(gas_spec(spec)));
+    cfg.enable_amsterdam_eip8037 = false;
+    cfg.enable_amsterdam_eip2780 = false;
+    cfg
+}
+
+/// The opcodes of `spec` at Osaka's static gas. Sei's Amsterdam leaves
+/// SLOTNUM undefined.
+fn instructions<DB: Database>(spec: SpecId) -> EthInstructions<EthInterpreter, MainnetContext<DB>> {
+    let mut instructions =
+        EthInstructions::new(instruction_table(), gas_table_spec(gas_spec(spec)), spec);
+    instructions.insert_instruction(SLOTNUM, Instruction::unknown(), 0);
+    instructions
+}
+
+/// The EIP-7825 gas cap and the initcode size limit of `spec`.
+pub fn tx_limits(spec: SpecId) -> (u64, usize) {
+    let cfg = cfg(spec);
+    (cfg.tx_gas_limit_cap(), cfg.max_initcode_size())
+}
+
 /// The gas `tx` is charged under `spec` before it runs, or why the engine
 /// refuses it for want of that gas or of its EIP-7623 calldata floor.
 pub fn initial_gas(tx: &DecodedTx, spec: SpecId) -> Result<InitialAndFloorGas, InvalidTransaction> {
-    let cfg = CfgEnv::new_with_spec(spec);
+    let cfg = cfg(spec);
     let tx = tx_env(tx);
     let eip2780 = cfg.is_amsterdam_eip2780_enabled().then(|| Eip2780TxInfo {
         value: tx.value,
@@ -282,8 +322,10 @@ pub fn call(
     natives: &dyn Natives,
     tx: TxEnv,
 ) -> Result<ExecutionResult, EngineError> {
-    evm(env, CacheDB::new(StateDb { state, env }), natives)
-        .transact(tx)
+    let mut evm = evm(env, CacheDB::new(StateDb { state, env }), natives);
+    // A call is not a transaction, so the EIP-7825 cap does not bound its gas.
+    evm.ctx.cfg.tx_gas_limit_cap = Some(u64::MAX);
+    evm.transact(tx)
         .map(|outcome| outcome.result)
         .map_err(EngineError::from)
 }
@@ -305,7 +347,7 @@ pub fn evm<'a, DB: Database>(env: &'a Env, db: DB, natives: &'a dyn Natives) -> 
             .with_cfg(env.cfg())
             .with_block(env.block()),
         inspector: (),
-        instruction: EthInstructions::new_mainnet_with_spec(env.spec),
+        instruction: instructions(env.spec),
         precompiles: Provider::new(env.spec, natives, env),
         frame_stack: revm::context::FrameStack::new_prealloc(8),
     }
@@ -422,7 +464,7 @@ mod tests {
     fn only_the_parent_block_hash_is_visible() {
         let env = Env {
             chain_id: 1,
-            spec: SpecId::PRAGUE,
+            spec: SpecId::AMSTERDAM,
             number: 5,
             timestamp: 0,
             gas_limit: 1,

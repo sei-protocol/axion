@@ -429,6 +429,7 @@ impl seth_rpc::Admission for Gate {
 impl Gate {
     /// Puts `tx`, which is `raw` checked for this node's lane, in `node`'s pool.
     fn pool(&self, node: &Node, raw: Vec<u8>, tx: DecodedTx) -> Result<[u8; 32], String> {
+        check_tx_limits(&tx, self.evm.spec)?;
         check_intrinsic_gas(&tx, self.evm.spec)?;
         let gas = tx.gas_limit();
         let cost = cost(&tx)?;
@@ -502,6 +503,25 @@ fn insufficient_funds(sender: Address, have: U256, want: U256) -> String {
         "insufficient funds for gas * price + value: address {} have {have} want {want}",
         sender.to_checksum(None)
     )
+}
+
+/// Refuses `tx` when its gas limit is above the EIP-7825 cap of `spec`, or
+/// it creates a contract from initcode above the size limit of `spec`.
+fn check_tx_limits(tx: &DecodedTx, spec: SpecId) -> Result<(), String> {
+    let (gas_cap, initcode_limit) = seth_engine::tx_limits(spec);
+    if tx.gas_limit() > gas_cap {
+        return Err(format!(
+            "transaction gas limit too high (cap: {gas_cap}, tx: {})",
+            tx.gas_limit()
+        ));
+    }
+    if tx.to().is_none() && tx.input().len() > initcode_limit {
+        return Err(format!(
+            "max initcode size exceeded: code size {} limit {initcode_limit}",
+            tx.input().len()
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses `tx` when its gas limit is below the intrinsic gas, or the
@@ -812,9 +832,48 @@ mod tests {
                 tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
             };
             assert_eq!(
-                check_intrinsic_gas(&tx, SpecId::PRAGUE),
+                check_intrinsic_gas(&tx, SpecId::AMSTERDAM),
                 refusal.map_or(Ok(()), |r| Err(r.into())),
                 "gas limit {gas_limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_gas_above_the_cap_or_initcode_above_the_limit() {
+        let to = TxKind::Call(Address::ZERO);
+        for (gas_limit, kind, len, refusal) in [
+            (16_777_216, to, 0, None),
+            (
+                16_777_217,
+                to,
+                0,
+                Some("transaction gas limit too high (cap: 16777216, tx: 16777217)"),
+            ),
+            (1_000_000, TxKind::Create, 131_072, None),
+            (
+                1_000_000,
+                TxKind::Create,
+                131_073,
+                Some("max initcode size exceeded: code size 131073 limit 131072"),
+            ),
+            (1_000_000, to, 131_073, None),
+        ] {
+            let tx = TxEip1559 {
+                gas_limit,
+                to: kind,
+                input: vec![0; len].into(),
+                ..Default::default()
+            };
+            let tx = DecodedTx {
+                hash: [0; 32],
+                sender: SENDER.into_array(),
+                tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+            };
+            assert_eq!(
+                check_tx_limits(&tx, SpecId::AMSTERDAM),
+                refusal.map_or(Ok(()), |r| Err(r.into())),
+                "gas limit {gas_limit}, input {len}"
             );
         }
     }

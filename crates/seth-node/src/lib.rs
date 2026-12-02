@@ -54,7 +54,7 @@ impl Node {
         };
         let chain = ChainSpec {
             chain_id: field("chain_id")?,
-            spec: SpecId::PRAGUE,
+            spec: SpecId::AMSTERDAM,
         };
         let gas_limit = field("gas_limit")?;
         let mut writes = Vec::new();

@@ -139,7 +139,7 @@ type readOnlyStore struct{ *evmonly.MemoryStore }
 func (readOnlyStore) CommitStateChanges(int64, *gigatypes.StateChangeSet) error { return nil }
 
 func run(in input) (*output, error) {
-	if in.Fork != "prague" {
+	if in.Fork != "sei-amsterdam" {
 		return nil, fmt.Errorf("unsupported fork %q", in.Fork)
 	}
 	state := evmonly.NewMemoryState()

@@ -65,7 +65,7 @@ impl Network {
         Self {
             evm: ChainSpec {
                 chain_id: 713_715,
-                spec: SpecId::PRAGUE,
+                spec: SpecId::AMSTERDAM,
             },
             missing_account_balance: Some(missing_account_balance()),
             app_chain_id: 0,

@@ -376,7 +376,8 @@ async fn serves_the_ethereum_api() {
     assert_eq!(receipt["gasUsed"], json!("0x5208"));
     assert_eq!(receipt["to"], json!(hex20(bob)));
     let receipt = get("eth_getTransactionReceipt", rpc_params![emit.clone()]).await;
-    assert_eq!(receipt["logs"][0]["logIndex"], json!("0x0"));
+    // The payment before it in the block emits the EIP-7708 transfer log 0.
+    assert_eq!(receipt["logs"][0]["logIndex"], json!("0x1"));
     assert_eq!(receipt["logs"][0]["transactionIndex"], json!("0x1"));
 
     let block = get("eth_getBlockByNumber", rpc_params!["latest", false]).await;

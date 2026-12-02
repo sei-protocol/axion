@@ -8,9 +8,9 @@ use std::fmt;
 use crate::autobahn::{
     hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitQc, CommitVote, Consensus,
     FullCommitQc, FullProposal, FullTimeoutVote, Hash, LaneQc, LaneRange, LaneVote, MsgKind,
-    Payload, PrepareQc, PrepareVote, Proposal, PublicKey, RoadBlockHeader, Signature,
-    SignedAppVote, SignedCommitVote, SignedLaneVote, SignedPrepareVote, SignedTimeoutVote,
-    StateSyncProof, TimeoutQc, Timestamp,
+    PrepareQc, PrepareVote, Proposal, PublicKey, RoadBlockHeader, Signature, SignedAppVote,
+    SignedCommitVote, SignedLaneVote, SignedPrepareVote, SignedTimeoutVote, StateSyncProof,
+    TimeoutQc, Timestamp,
 };
 use crate::ed25519;
 
@@ -224,28 +224,12 @@ impl Epoch {
     }
 }
 
+/// Checks a timestamp: `seconds` not negative and `nanos` below one second.
 fn timestamp(t: &Option<Timestamp>) -> Result<Timestamp> {
-    let t = req(t.as_ref(), "timestamp")?;
-    let (s, n) = (
-        req(t.seconds, "seconds")?,
-        i64::from(req(t.nanos, "nanos")?),
-    );
-    let seconds = s
-        .checked_add(n.div_euclid(NANOS))
-        .ok_or(Error::new("timestamp overflow"))?;
-    Ok(Timestamp {
-        seconds: Some(seconds),
-        nanos: Some(n.rem_euclid(NANOS) as i32),
-    })
-}
-
-/// Checks a road header timestamp: `seconds` not negative and `nanos` below
-/// one second.
-fn road_timestamp(t: &Option<Timestamp>) -> Result<Timestamp> {
     let t = req(t.as_ref(), "timestamp")?;
     let (seconds, nanos) = (req(t.seconds, "seconds")?, req(t.nanos, "nanos")?);
     if seconds < 0 || !(0..NANOS).contains(&i64::from(nanos)) {
-        bail!("road timestamp {seconds}s {nanos}ns out of range");
+        bail!("timestamp {seconds}s {nanos}ns out of range");
     }
     Ok(t.clone())
 }
@@ -295,7 +279,7 @@ pub fn road_header(h: &RoadBlockHeader) -> Result<RoadBlockHeader> {
         bytes::<32>(&h.parent_hash, "parent_hash")?;
     }
     Ok(RoadBlockHeader {
-        timestamp: Some(road_timestamp(&h.timestamp)?),
+        timestamp: Some(timestamp(&h.timestamp)?),
         lane_ranges: ranges.into_iter().map(|(_, r)| r).collect(),
         epoch_index: Some(req(h.epoch_index, "epoch_index")?),
         index: Some(req(h.index, "index")?),
@@ -421,16 +405,8 @@ pub fn verify_block(b: &Block, want: &Hash) -> Result<()> {
     }
     req(payload.total_gas_wanted, "total_gas_wanted")?;
     req(payload.total_gas_estimated, "total_gas_estimated")?;
-    let created_at = timestamp(&payload.created_at)?;
-    let got = if payload.created_at.as_ref() == Some(&created_at) {
-        hash(payload)
-    } else {
-        hash(&Payload {
-            created_at: Some(created_at),
-            ..payload.clone()
-        })
-    };
-    if got != bytes::<32>(&header.payload_hash, "payload_hash")? {
+    timestamp(&payload.created_at)?;
+    if hash(payload) != bytes::<32>(&header.payload_hash, "payload_hash")? {
         bail!("payload does not match its header");
     }
     Ok(())
@@ -1148,10 +1124,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rejects_road_timestamps_out_of_range() {
+    fn rejects_timestamps_out_of_range() {
         let g = golden();
         let vote = g.fqc.qc.as_ref().unwrap().vote.as_ref().unwrap();
         let mut h = vote.header.clone().unwrap();
+        let mut b = g.blocks[0].clone();
         let cases = [
             (0, 0, true),
             (i64::MAX, 999_999_999, true),
@@ -1166,7 +1143,24 @@ pub(crate) mod tests {
                 nanos: Some(nanos),
             });
             assert_eq!(road_header(&h).is_ok(), valid, "{seconds}s {nanos}ns");
+            let payload = b.payload.as_mut().unwrap();
+            payload.created_at = h.timestamp.clone();
+            let payload_hash = hash(payload).to_vec();
+            let header = b.header.as_mut().unwrap();
+            header.payload_hash = Some(payload_hash);
+            let want = block_header_hash(header).unwrap();
+            assert_eq!(
+                verify_block(&b, &want).is_ok(),
+                valid,
+                "{seconds}s {nanos}ns"
+            );
         }
+        let road = verify_full_commit_qc(&g.fqc, &g.epoch).unwrap();
+        let mut b = g.blocks[0].clone();
+        let t = b.payload.as_mut().unwrap().created_at.as_mut().unwrap();
+        t.seconds = t.seconds.map(|s| s - 1);
+        t.nanos = t.nanos.map(|n| n + 1_000_000_000);
+        assert!(verify_block(&b, &road.header_hashes[0]).is_err());
     }
 
     #[test]

@@ -21,6 +21,7 @@ import (
 	sdk "github.com/sei-protocol/sei-chain/sei-cosmos/types"
 	receipttypes "github.com/sei-protocol/sei-chain/sei-db/receipt_db/types"
 	gigatypes "github.com/sei-protocol/sei-chain/sei-db/state_db/giga/types"
+	abevm "github.com/sei-protocol/sei-chain/sei-tendermint/autobahn/evm"
 	evmtypes "github.com/sei-protocol/sei-chain/x/evm/types"
 )
 
@@ -166,7 +167,7 @@ func run(in input) (*output, error) {
 			addresses[addr][key] = struct{}{}
 		}
 	}
-	txs := make([][]byte, len(in.Txs))
+	txs := make([]abevm.RawTx, len(in.Txs))
 	for i, tx := range in.Txs {
 		raw, err := hexutil.Decode(tx)
 		if err != nil {
@@ -182,7 +183,7 @@ func run(in input) (*output, error) {
 		}
 	}
 	executor := evmonly.NewExecutor(
-		evmonly.Config{DisableGasPriceCheck: true, RejectUnappliableTxs: true},
+		evmonly.Config{DisableGasPriceCheck: true},
 		evmonly.WithStore(readOnlyStore{evmonly.NewMemoryStore(state)}),
 		evmonly.WithReceiptStore(receipts),
 	)

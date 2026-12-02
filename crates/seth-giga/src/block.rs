@@ -225,7 +225,7 @@ fn plan_on(
     (parent_legacy, parent_hash): (&Hash, &Hash),
     Decoded { block, txs }: Decoded,
 ) -> Result<Plan, ExecuteError> {
-    let txs = txs.map_err(ExecuteError::Invalid)?;
+    let mut txs = txs.map_err(ExecuteError::Invalid)?;
     let scheduled = scheduled_base_fees(state)?;
     let rules = Rules::on(state).map_err(|e| internal(e.to_string()))?;
     let base_fee = scheduled[1];
@@ -240,9 +240,7 @@ fn plan_on(
         parent_hash: *parent_hash,
     };
     let order = canonical_order(&txs, base_fee, state)?;
-    let mut slots: Vec<_> = txs.into_iter().map(Some).collect();
-    // `order` names each position at most once.
-    let txs: Vec<DecodedTx> = order.iter().filter_map(|&i| slots[i].take()).collect();
+    arrange(&mut txs, &order);
     let absent = network
         .missing_account_balance
         .map(AccountInfo::from_balance);
@@ -335,6 +333,26 @@ fn plan_on(
         base_fees,
         pending,
     })
+}
+
+/// Moves `txs[order[k]]` to position `k` in place and drops every position
+/// `order` does not name. `order` names each position at most once.
+fn arrange(txs: &mut Vec<DecodedTx>, order: &[usize]) {
+    let mut to = vec![usize::MAX; txs.len()];
+    for (k, &i) in order.iter().enumerate() {
+        to[i] = k;
+    }
+    for (k, slot) in (order.len()..).zip(to.iter_mut().filter(|slot| **slot == usize::MAX)) {
+        *slot = k;
+    }
+    for i in 0..txs.len() {
+        while to[i] != i {
+            let j = to[i];
+            txs.swap(i, j);
+            to.swap(i, j);
+        }
+    }
+    txs.truncate(order.len());
 }
 
 /// The positions of `txs` in SIP-6 canonical order at `base_fee` on the

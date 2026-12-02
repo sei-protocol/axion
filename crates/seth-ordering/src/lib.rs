@@ -76,6 +76,7 @@ pub type Removed = [u64; Removal::ALL.len()];
 pub struct Ordered {
     /// The indices into the ordered `txs`, in canonical order.
     pub txs: Vec<usize>,
+    /// How many occurrences it left out, by reason.
     pub removed: Removed,
 }
 

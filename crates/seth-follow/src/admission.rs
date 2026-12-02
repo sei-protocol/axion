@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Instant;
 
 use alloy_primitives::{Address, B256, U256};
-use seth_engine::{Env, InvalidTransaction, SpecId};
+use seth_engine::{Env, InvalidTransaction};
 use seth_executor::{
     ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
 };
@@ -578,6 +578,7 @@ mod tests {
     use super::*;
     use alloy_consensus::{SignableTransaction, TxEip1559, TxEip7702, TxEnvelope};
     use alloy_primitives::{Signature, TxKind};
+    use seth_engine::SpecId;
     use seth_giga::block::Network;
     use seth_state_layout::flat::Write;
     use seth_state_layout::nonce_key;

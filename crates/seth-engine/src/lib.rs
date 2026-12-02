@@ -186,11 +186,51 @@ pub trait PreState: Sync {
 pub enum Outcome {
     /// It cannot be applied: it does not fit the remaining block gas, or its
     /// nonce or balance is wrong. It uses no gas and changes no state.
-    Rejected,
+    Rejected(Rejection),
     /// Rejected, and its nonce is below its sender's nonce, so it can never
     /// be applied.
     Stale,
     Executed(ExecutionResult),
+}
+
+/// Why a block rejects a transaction without running it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Rejection {
+    GasLimitReached,
+    NonceTooHigh,
+    NonceTooLow,
+    InsufficientFunds,
+    Other,
+}
+
+impl Rejection {
+    pub const ALL: [Self; 5] = [
+        Self::GasLimitReached,
+        Self::NonceTooHigh,
+        Self::NonceTooLow,
+        Self::InsufficientFunds,
+        Self::Other,
+    ];
+
+    /// The reason the engine gives for refusing a transaction with `error`.
+    pub fn of(error: &InvalidTransaction) -> Self {
+        match error {
+            InvalidTransaction::NonceTooHigh { .. } => Self::NonceTooHigh,
+            InvalidTransaction::NonceTooLow { .. } => Self::NonceTooLow,
+            InvalidTransaction::LackOfFundForMaxFee { .. } => Self::InsufficientFunds,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GasLimitReached => "gas_limit_reached",
+            Self::NonceTooHigh => "nonce_too_high",
+            Self::NonceTooLow => "nonce_too_low",
+            Self::InsufficientFunds => "insufficient_funds",
+            Self::Other => "other",
+        }
+    }
 }
 
 /// The state of one account after the block.
@@ -355,15 +395,19 @@ pub type NativeEvm<'a, DB> = revm::context::Evm<
     EthFrame<EthInterpreter>,
 >;
 
-/// The outcome of `tx` when it cannot be applied on `db`.
-pub fn rejection<DB: Database>(db: &mut DB, tx: &DecodedTx) -> Result<Outcome, DB::Error> {
+/// The outcome of `tx` when it cannot be applied on `db` for `reason`.
+pub fn rejection<DB: Database>(
+    db: &mut DB,
+    tx: &DecodedTx,
+    reason: Rejection,
+) -> Result<Outcome, DB::Error> {
     let nonce = db
         .basic(Address::from(tx.sender))?
         .map_or(0, |info| info.nonce);
     Ok(if tx.nonce() < nonce {
         Outcome::Stale
     } else {
-        Outcome::Rejected
+        Outcome::Rejected(reason)
     })
 }
 
@@ -399,14 +443,16 @@ impl Engine for Sequential {
         for tx in txs {
             if tx.gas_limit() > remaining {
                 let db = evm.ctx.journaled_state.db_mut();
-                outcomes.push(rejection(db, tx).map_err(EngineError::State)?);
+                let outcome = rejection(db, tx, Rejection::GasLimitReached);
+                outcomes.push(outcome.map_err(EngineError::State)?);
                 continue;
             }
             let outcome = match evm.transact(tx_env(tx)) {
                 Ok(outcome) => outcome,
-                Err(EVMError::Transaction(_)) => {
+                Err(EVMError::Transaction(error)) => {
                     let db = evm.ctx.journaled_state.db_mut();
-                    outcomes.push(rejection(db, tx).map_err(EngineError::State)?);
+                    let outcome = rejection(db, tx, Rejection::of(&error));
+                    outcomes.push(outcome.map_err(EngineError::State)?);
                     continue;
                 }
                 Err(other) => return Err(other.into()),

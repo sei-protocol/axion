@@ -23,7 +23,7 @@ use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, s
 use seth_types::{BlockContext, OrderedBlock};
 
 pub use revm::state::AccountInfo;
-pub use seth_engine::{NoNatives, SpecId, StateReadError};
+pub use seth_engine::{NoNatives, Rejection, SpecId, StateReadError};
 pub use seth_evm_tx::{DecodedTx, Path, Signed, RECOVERED};
 
 // Below these sizes, sender recovery and lattice hashing stay on the
@@ -992,6 +992,8 @@ pub struct BlockOutput {
     pub gas_used: u64,
     pub writes: Vec<flat::Write>,
     pub evm_lattice: [u8; 32],
+    /// The transactions the block rejected without running them, in order.
+    pub rejected: Vec<Rejected>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1079,6 +1081,7 @@ pub fn execute_block_over(
         gas_used: planned.gas_used,
         evm_lattice: state.checksum(),
         writes: planned.writes,
+        rejected: planned.rejected,
     })
 }
 
@@ -1090,6 +1093,18 @@ pub struct Planned {
     pub txs: Vec<usize>,
     pub gas_used: u64,
     pub writes: Vec<flat::Write>,
+    /// The transactions the block rejected without running them, in order.
+    pub rejected: Vec<Rejected>,
+}
+
+/// A transaction a block rejected without running it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejected {
+    pub hash: [u8; 32],
+    pub sender: [u8; 20],
+    pub nonce: u64,
+    pub gas_limit: u64,
+    pub reason: Rejection,
 }
 
 /// Executes `block` on `state` without changing it.
@@ -1220,7 +1235,7 @@ pub fn plan_decoded(
         .enumerate()
         .filter_map(|(position, outcome)| match outcome {
             Outcome::Executed(result) => Some((position, result)),
-            Outcome::Rejected => None,
+            Outcome::Rejected(_) => None,
         })
         .collect();
     // A rejected transaction is left out of the block, so the transaction
@@ -1242,6 +1257,7 @@ pub fn plan_decoded(
         executed.par_iter().enumerate().map(to_receipt).collect()
     };
     let txs = executed.iter().map(|&(position, _)| position).collect();
+    let rejected = rejected(decoded, &output.outcomes);
     let writes = diff_writes(state, absent, &output.changes)?;
     rayon::spawn(move || drop(output));
     Ok(Planned {
@@ -1249,6 +1265,7 @@ pub fn plan_decoded(
         txs,
         gas_used: cumulative,
         writes,
+        rejected,
     })
 }
 
@@ -1313,6 +1330,24 @@ fn invalid(index: usize, tx: &DecodedTx, reason: InvalidTx) -> BlockError {
         tx_hash: Some(tx.hash),
         reason,
     }
+}
+
+/// The transactions of `decoded` that `outcomes` rejected.
+fn rejected(decoded: &[DecodedTx], outcomes: &[Outcome]) -> Vec<Rejected> {
+    decoded
+        .iter()
+        .zip(outcomes)
+        .filter_map(|(tx, outcome)| match outcome {
+            Outcome::Rejected(reason) => Some(Rejected {
+                hash: tx.hash,
+                sender: tx.sender,
+                nonce: tx.nonce(),
+                gas_limit: tx.gas_limit(),
+                reason: *reason,
+            }),
+            Outcome::Executed(_) => None,
+        })
+        .collect()
 }
 
 fn receipt(

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::apphash::{bud_hash, bud_payload, receipt_hash, AppHashData, Budlet, Hash, Receipt};
-use crate::autobahn::{Alloc, Credited};
+use crate::autobahn::{Alloc, Genesis};
 use crate::base_fee::{Rules, FEE_COLLECTOR};
 use crate::cursor::{
     cursor_base_fees, cursor_value, legacy_hash, CHAIN_ID_KEY, CURSOR_KEY, CURSOR_STORE,
@@ -44,6 +44,9 @@ pub struct Network {
     pub gas_limit: u64,
     /// The contracts a network with `evm_governance` runs.
     pub governance: Option<Arc<Governance>>,
+    /// The height whose block sets up the protocol accounts, or `None` for a
+    /// chain this node did not see start.
+    pub initial_height: Option<u64>,
     /// The balances a network with `evm_alloc` credits at its initial height.
     pub alloc: Option<Arc<Alloc>>,
     /// The epochs of an Autobahn network, whose registry row its roads
@@ -71,6 +74,7 @@ impl Network {
             app_chain_id: 0,
             gas_limit,
             governance: None,
+            initial_height: None,
             alloc: None,
             epochs: None,
         }
@@ -244,16 +248,18 @@ fn plan_on(
     let absent = network
         .missing_account_balance
         .map(AccountInfo::from_balance);
-    let credited;
-    let natives = match &network.alloc {
-        Some(alloc) if alloc.height == block.height => {
-            credited = Credited {
-                alloc,
-                natives: network.natives(),
-            };
-            &credited as &dyn Natives
-        }
-        _ => network.natives(),
+    let genesis = Genesis {
+        protocol_accounts: network.initial_height == Some(block.height),
+        alloc: network
+            .alloc
+            .as_deref()
+            .filter(|a| a.height == block.height),
+        natives: network.natives(),
+    };
+    let natives = if genesis.protocol_accounts || genesis.alloc.is_some() {
+        &genesis as &dyn Natives
+    } else {
+        network.natives()
     };
     let mut planned = plan_decoded(
         engine,
@@ -501,6 +507,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
             gas_used: planned.gas_used,
             evm_lattice: seal.evm_lattice,
             writes: planned.writes,
+            rejected: planned.rejected,
         },
         state_hash: seal.state_hash,
         bud_hash: seal.bud_hash,
@@ -672,31 +679,30 @@ mod tests {
         }
     }
 
-    /// Hashes of blocks as Seth runs them, with the default storage config
-    /// and epochs of 1000 roads, starting from InitChain at height 1: two
-    /// transfers in reverse nonce order, a transfer whose nonce is stale, a
-    /// create that writes storage and logs, a call that fails, and an empty
-    /// block. The parity harness matches their receipts and post-state with
-    /// sei-chain's EVM-only app at e57194e36.
+    /// Blocks run by sei-chain's EVM-only app (e57194e36) with the default
+    /// storage config and epochs of 1000 roads, starting from InitChain at
+    /// height 1: two transfers in reverse nonce order, a transfer whose nonce
+    /// is stale, a create that writes storage and logs, a call that fails, and
+    /// an empty block.
     #[test]
     fn matches_sei_chain() {
         let sender = address!("1a642f0E3c3aF545E7AcBD38b07251B3990914F1");
         let expected = [
             (
                 vec![legacy_transfer(1), legacy_transfer(0)],
-                "0534971fa53951dac97f179d080cc23423a5c7b942d644b96fd38816412d571d",
-                "bf57349b4d57ed4b94e85da8cb5b4904523a3c7bdf676462568b457e496d5cb9",
-                "7c7455a7b3139b8604062066b787d0abed088d6296f426cb7305a0aff2363c45",
+                "0a5d898d948bc6f8fb931e6c421035cc88ac03a4479b3fbfcc915414ecdd3c3d",
+                "1293ed1c6de150c5e51dd30ee5969f07ffbce0fbdc0c8f223d5e8394f2ab0ff0",
+                "81951044cbcbf3a8abd7f790cb8ffbca9f4365daad1c1cc183d43d4433b75b6c",
                 "98fe31af5bc26cdc5cf956e60873a359fd8e32e7d1de64d299b6399f4653f100",
-                "d2a597cca15636e2fa73712c137d7d14cf4a4cae757b8947946f713acaaec697",
+                "466284d19bd1932663a68c053008f9226d793ec371f507146198b7a5e1a3f405",
             ),
             (
                 vec![legacy_transfer(1)],
-                "09ad224670fd93bce934782083b708301443532ccf39f72b1b2e539655e228e3",
-                "a99f64eb41d99e21bb2ef66b3ba46635702bd2b1ec88390d25d47090a11daf72",
-                "1bb615f91d2bafdc2e9a2787079597c85b1ed2bf6a5998cf70302e1514cfc4b8",
+                "d147a2fa8a883ccd7632bc0e092530c7268137f5aa372f7e8f956e82bf5b04c2",
+                "beb14118a007408e8504f838a29f2d0cb711af9c36e73c3924546bd290258091",
+                "7e2d2003f1744f035927f1c393026b7bb28bcabfc2c544d330973dbe99a58da7",
                 "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                "947efc8362e13cc2445f7e4850ea700b1b97b7ae7d6e1d3a38f6132177f401dd",
+                "8e729922bedd667c29587a988527b3695eac95df70ac0707cd3c64e5331dc9f6",
             ),
             (
                 vec![
@@ -709,28 +715,28 @@ mod tests {
                     ),
                     legacy(3, TxKind::Call(sender.create(2)), 50_000, 0, ""),
                 ],
-                "72abfa8a05965af672fa717ccd36b15062bb5169136b1cd5f0c8ea0ba6a1643b",
-                "3ceba47d1d78e8acf860912faec272570c4bbbd72700e10500a6f64354ef267c",
-                "f7a644c2c42c4295bf8c5f5de039c690e6b24131f37cc1d04fde620c6920b76f",
-                "4759d2b39d80cf88d2d21e1d80391ffdf06c19761a49a0e242e978e71bf6d285",
-                "8cd3a6fbd222a28f05ab45a933d8c54546504e142e182689747a98f0b9f63e52",
+                "a7c0563d9a89a66c336340ba60949b10252aa920a84db116324c16875aa86c9a",
+                "94513bfaea05cdb035220ea9ca056c9e22211164581ade423605073cffddad44",
+                "95989206f9b918078ebd59551d15d37ad1ce4a0726fb04ad81265d247169f024",
+                "3fa33fe81cf04de1be4c41d41da98b3fdef9d5077f504566236f2b8803d6110b",
+                "c24bc9278fb61e600a8b8cc0cb0e707c7c372d4a946e155f42dbf9b587688eec",
             ),
             (
                 vec![],
-                "7e10e8b6b8da14e5ebc9ad3cb744ae0087568c5247ea9819043aba2fda6f9f0d",
-                "ebe59380ff7b29d2706a4a339ee758945592aba0e11a8a67db561677c13bc003",
-                "5ef45a265c1de09bd9fe9fb26f795c4dd87f31e25fed3f51ab9e14b9f84c91b6",
+                "8f8769b10a3b28ab44ff79cb867492bf8d59a857b6488cfb4954aab0f7932bb8",
+                "3fe97da9ac605f4bb635db45d5219dfd8e705026e5cbd92c753bbc342e5b6d2c",
+                "63ab178800c875a72ae1c32102bb76b43baa7aa581dc375ccde15009a6d95b5b",
                 "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                "23d224679cddcfdca455cfecc287c887fc6bc63bef6eba64d649dbeea29cc32d",
+                "8067105418acaf2e40de223731a9e49e33f515e9d7df619f51424aa6ddd38801",
             ),
         ];
         let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        network.initial_height = Some(1);
         network.epochs = two_validator_epochs(1_000);
         check(&network, expected);
     }
 
-    /// Hashes of blocks as Seth runs them, whose receipts and post-state the
-    /// parity harness matches with sei-chain's EVM-only app at e57194e36, from
+    /// App hashes of blocks run by sei-chain's EVM-only app (e57194e36) from
     /// InitChain at height 1, with epochs of 1000 roads and an `evm_alloc` of 2^70 wei for the test
     /// signer and 7 wei for 0x…02: a transfer from the signer beside one from
     /// an account the alloc does not fund, another transfer, and an empty
@@ -740,6 +746,7 @@ mod tests {
         let signer = address!("1a642f0E3c3aF545E7AcBD38b07251B3990914F1");
         let other = address!("0000000000000000000000000000000000000002");
         let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        network.initial_height = Some(1);
         network.epochs = two_validator_epochs(1_000);
         network.missing_account_balance = None;
         network.alloc = Some(Arc::new(Alloc {
@@ -749,27 +756,27 @@ mod tests {
         let expected = [
             (
                 vec![legacy_transfer(0), legacy_transfer_from(2, 0)],
-                "1c156f3016a6c8cbbb5538bec89da89c6cf9fb3c8030b2be193ee222b41d72d5",
-                "18c03781f91307ea2cc4dd4ba480fccdea58375cc9a421ae5b392793d2da46fd",
-                "ab4361bb660a791471300ceed3f6d5beef30581f029e6f72d0df8938ab7e772e",
+                "b80600c32c1009aa35efbdbddd19b715560f6cbc6901af6f6dd308808d6b78b5",
+                "429fe570b9258a9282d5f49d277e95afed0804953fe906f83211895d1cf65314",
+                "3d569c0076006b62e245061faebbd6ff7b90e962d4d43be12c1501a5a471024a",
                 "47c4da701a21b957517bb4e8f8bb7bb52c9704f4bac18049b13068b53a4e98c2",
-                "5cf34c49fa5f90ebb9923fead880682161203a6031dc8da28793c249360417ed",
+                "331ce29e700dc3a8f95a413130f67fc06ee506090f821b80ea04bce0636479b7",
             ),
             (
                 vec![legacy_transfer(1)],
-                "4ea66f2a87de52264e7d0d4fbcfe2961e0ac4858dea7e7227336e65b26b2b493",
-                "d23f5989b5c113f2e656cfda8f6d42427fde9d955dcb3cc032736125f58ec5e8",
-                "ce0dce075b383419f0b8e80bb24c7a620fd57be47e6053ac9d15734a55c5cefd",
+                "ec2fb38063d7e42e6e991518a671274598cf1b1a4559850a7bbbd29697423afa",
+                "55fa7b27427e8b95c53cc2aea9c42c1e9dad4c698e7734edff1e8e811f54c254",
+                "6bc38578984023270726d76ac06617687faf696249bce4ace8660c359a8ad144",
                 "6b8f755effc1b6e8bdc867b5d1322522b8221fc7bdf75712e60b9a8b750701bc",
-                "0742bd9e2a54c277784bbdf5d6c7cb24fbfb56cb8ef5fc6eab426241c83fede0",
+                "456d277e7520722a21be8b8d8a794ccc690db799d9901867d7214c65ef420f96",
             ),
             (
                 vec![],
-                "bd2f76c289ffd25347a5b03c7ae839bcda20ca0164df081e0730ebdcf708fa80",
-                "44b1a9b319612b59bc748aa7d75d1b7a9c7193cd46e28b84d84aa19eab2396fc",
-                "ab2aaf3c84b6ea94cc09dc13e81cf780e397304dc1f78866303d2ef9acae91e6",
+                "acbfd9ea369e1950ba0f56e05c2951ee16cefc68e056f0560d6e9d06f8a5a813",
+                "92bd31bb3fbc3063701de4cec98d5fa93fc84957c4b0eca1bce8fca9ceb312ab",
+                "eafa6758f9a9ea80a32d71e6576859c676ecb5ab6d41aff8d7da3276f10a45db",
                 "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                "2953edac8a243d4fa8366c21dd5a2b40019dec27d2d4232c3f8c01e92cdaf748",
+                "09799fa86993ccc8f81ecc13cf4bfa352ba3021cb54060744899d1a4826b8218",
             ),
         ];
         check(&network, expected);
@@ -781,6 +788,7 @@ mod tests {
         let other = address!("0000000000000000000000000000000000000002");
         let unfunded = address!("0000000000000000000000000000000000000003");
         let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        network.initial_height = Some(1);
         network.epochs = two_validator_epochs(1_000);
         network.missing_account_balance = None;
         network.alloc = Some(Arc::new(Alloc {
@@ -794,27 +802,27 @@ mod tests {
         let expected = [
             (
                 vec![legacy_transfer(0), legacy_transfer_from(2, 0)],
-                "1c156f3016a6c8cbbb5538bec89da89c6cf9fb3c8030b2be193ee222b41d72d5",
-                "45b3a0f093671101522c76e606a2b65363d480c229b43eaaec1c204e12cba17d",
-                "d09f4298fb8d6645602239ce080aba3d1287aea74fb127cec185fadec171a672",
+                "b80600c32c1009aa35efbdbddd19b715560f6cbc6901af6f6dd308808d6b78b5",
+                "e6648620460e592ef43dca4203ea9e64f4cb24ede67699f4a9bdaf2c2b923daf",
+                "a6af9031dee8f5474e10540a30a677a1429c7aca5651b40388e814aea9852530",
                 "47c4da701a21b957517bb4e8f8bb7bb52c9704f4bac18049b13068b53a4e98c2",
-                "916588dcd27a5161496a1904d3e5bc4933507f9a6871b43b14420d9157816640",
+                "db1fd183ae3d0bce9534d9317e30ac6fdde2cbe7ffd5ff8bf5f932a27f2e8630",
             ),
             (
                 vec![legacy_transfer(1)],
-                "4ea66f2a87de52264e7d0d4fbcfe2961e0ac4858dea7e7227336e65b26b2b493",
-                "5efbbc3bcef329c93c395ed14d2b4bfaab33eeced6dd3192a580682107342b2b",
-                "ce0dce075b383419f0b8e80bb24c7a620fd57be47e6053ac9d15734a55c5cefd",
+                "ec2fb38063d7e42e6e991518a671274598cf1b1a4559850a7bbbd29697423afa",
+                "0ed5f87ef96ee6e441f3ce560de7f0b5651459bfead26835b52d43e1bb7f00f0",
+                "6bc38578984023270726d76ac06617687faf696249bce4ace8660c359a8ad144",
                 "6b8f755effc1b6e8bdc867b5d1322522b8221fc7bdf75712e60b9a8b750701bc",
-                "21368d43788cc9da30550cf760156334b3d779fd1f51accf60dba1b401fcd99a",
+                "40d191349b5d7aa277b947bbf23672fb4c36278cf03cac0c336ad7176ff10743",
             ),
             (
                 vec![],
-                "bd2f76c289ffd25347a5b03c7ae839bcda20ca0164df081e0730ebdcf708fa80",
-                "e8ba693f8a5df8f9b57583b8e3e37f48230e7ff62829629b4b555acee2b147fa",
-                "ab2aaf3c84b6ea94cc09dc13e81cf780e397304dc1f78866303d2ef9acae91e6",
+                "acbfd9ea369e1950ba0f56e05c2951ee16cefc68e056f0560d6e9d06f8a5a813",
+                "bd421767b0b576a4c99696051814dcd09d414dfe0cf3f864ce211b4150ce995e",
+                "eafa6758f9a9ea80a32d71e6576859c676ecb5ab6d41aff8d7da3276f10a45db",
                 "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                "f4926b2e608bb72e1e51ad013d08e7bdca31e266613bc7fc8a967baed65df511",
+                "1abb24ebba9ad0708ddde9b389759e02243b0c533b890bf7bcb4d73f57995427",
             ),
         ];
         check(&network, expected);
@@ -839,71 +847,72 @@ mod tests {
     /// hashes.
     type Expected<'a> = (Vec<Vec<u8>>, &'a str, &'a str, &'a str, &'a str, &'a str);
 
-    /// Empty blocks run by sei-chain's EVM-only app (9fbee8c5d) from
+    /// Empty blocks run by sei-chain's EVM-only app (e57194e36) from
     /// InitChain at height 1, with two validators of weight 1 and epochs of
     /// 3 roads: roads 1, 3 and 6 write the epoch registry row.
     #[test]
     fn matches_sei_chain_with_the_epoch_registry() {
         let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        network.initial_height = Some(1);
         network.epochs = two_validator_epochs(3);
         check(
             &network,
             [
                 (
                     Vec::new(),
-                    "a1e3054e9365d27845543e9e9f89f98eb6b259c82b0807bedf8407a3e01582ac",
-                    "dc31019523e0cda586c9cd1ec777d028ae9c321f43b3b0a1163f922d240b8186",
-                    "d7cff00902cab5221eec3ae1b4cc7938e36ad04045796a914ac066243724b64d",
+                    "89e6383fb43a0e8847f6f82693675c5d47bbe859c235c0cfe8cf870207345e2b",
+                    "e4e1f98231056f442c9a8cad1ad1bdd7b4115db2db78a6e2f1f044c6ed2ec42e",
+                    "42ef8b2f6e91c866a7e4e0290ed5a9819e5d755ff03ea4e07853648893f84718",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "047062d9d7b9c8f2339d64d8c34a9aa1df8e11ba926706ffeabcf489aa7b9d90",
+                    "bf1002a775f92a2fbb070e1a30077011abddb16cee7ba6b389af67ff05add1de",
                 ),
                 (
                     Vec::new(),
-                    "e77849839d7fea2f81009b8628fa4f1769b4bbe917b9018aba6fc90181a95282",
-                    "cba49ddb4fbf00451ff9337f278c48a74e0dd9b3407612b34e62b85154c67a8e",
-                    "7990e742488242db0e67db06852c6e7966e375619c272aeafbd34d2fb943eb42",
+                    "4a3722b416f11edded99250d9a668fc814aa4f4e0b703e4f177d5ef3ff3ec7f5",
+                    "a3077ad0f7ac10d13bc010b3e2d0cce616be0a91e4a5a34a336b9f0268a416b4",
+                    "31ef5de0827daa670b30f6635ad7c76d33aa430e38a35092cab9515ae3d8035e",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "e982c8d84c6064743c4cbdf09a7d4b71114c3dc36e2b5d56b637d33002514bef",
+                    "677155f36b095b9c82aded0d3b854b12c0dbbf2549b7a21037e3178ae7a10633",
                 ),
                 (
                     Vec::new(),
-                    "b6fedb318feec9475c2d83eb09024e75201f05b342ec41b1f7a940795a88f5b2",
-                    "2562752d81316b86aa6249dddba8c8abe2d73712784a93de5e315139503ee6cb",
-                    "d49142b61f805ec42e40e53f716e16ca3f8038a4a18c943ed376f8887b7c537e",
+                    "3f06e3e3b85b50e080e73bf70963fcb07943bf77ccc597884f29c01d592e183f",
+                    "88e4e7257147c26e136b1f8b9b2220c36bdd43541d412d62c60b29dcca77cb7a",
+                    "c51a6025913f820190a1ce13a3bf9fd9d9bd3cb131f95b8610bf6cdbb1f3a23b",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "6a3e297ef02cfa8faeb81b242e111375686aa2073d33a2396ae458b1802127e1",
+                    "293cf7cfb08259bd7fb111efa152522b1ab7ca4121c7878222fb3d47102dac1f",
                 ),
                 (
                     Vec::new(),
-                    "7cd025b3df4ceb993dcc44eb6b987f07b95d5c692cae716aed8a8c3ab6d45fcf",
-                    "a36d6051aea82e68ed1c3147ea437abb270a9c24e1e721c92a95e8bcc5b2c2c6",
-                    "16d00795b0b6c5f7d0aed96eeaf9774e949f8283149068ebd82803f1cc2f860a",
+                    "7b04ec8d8e32d2fcf514ec52d3fc58d543b2aee65b3d5aa843f42166d7dbcf53",
+                    "26ab6d133f3733eb8438a73db3e8d84353710fb05fada535b2e3094f16b76f62",
+                    "3730f50f4c057c6adb39440dc7141937ce8e2d0f0b886365a6a958fed79340ad",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "eaa79cf81849310a9fbe28cafbb0ed2cc00ab59da985da282655e2614694a446",
+                    "836ff48a427e68055f4b8053e6c1207f627bf5a8fcbd451e58c57d056243bbaa",
                 ),
                 (
                     Vec::new(),
-                    "05cda2bfadd4a08d3b0843c8d4e344401ef88324dcd2f17642e446ff3ae7a69a",
-                    "e249e2324f3d9a6d2195f3bf00b6f871ad1ed461e083df05ff25b2be22242ec5",
-                    "9e650c2ee1ca36fb3a5198dcbd31373578d32d094afe0ef1dadc428178925608",
+                    "7fd5d5e796aa1c5b898342bffcea5207d861a1f602d484c8314138af3220392a",
+                    "80774fcb2c09b6824c426d9507d10c1157c47c016e61607fdc525760e068ee74",
+                    "35abfd036fdcab84bc662582e2e84cba4df97f541628e8134f5a753192f419fa",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "2e7ffc7ee9fb2d25dab6536a042dc8e8895eb898c5c9ff150dca428031062b85",
+                    "fdd66e4abfde1280c5252af658b231d107ffb7a087f2fc6427d0650bddb8ac8f",
                 ),
                 (
                     Vec::new(),
-                    "6ea66d1f2729e7239e714bfc93dec383747acef531a26259609f44c38c72343e",
-                    "48d1cead342c4ccbb71c4a59b688fb94defbce7f7fb81414f597f4a03a7d1f30",
-                    "fdb2980f59fb5b508b4679668a30c9df3f58a87f065b4b5b1a166bd97c1c7350",
+                    "8f4b418f7e8f106c4d39ddc316912c555130723a967760c7801831921182db94",
+                    "b14f61c3945c16be215ad83194c06345cb6221a6179a3f3d2513894301ecb9d3",
+                    "eb3181eed3b1eb37a331ad35b04e07ac8a4f039b409a49e155ef9185373a146e",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "ba9cec39b9fdc864573493530acacfdab31dee72128f68380650a88dfcd73032",
+                    "20b51110f9ac62bbd41da9ac536030f9fd0b700d0cf34d272dfe679bb24428e2",
                 ),
                 (
                     Vec::new(),
-                    "07cc9f018f10acbe2c978b9df7e8b90d3bd2782d9347c5dd3dc55d91697f4219",
-                    "aa1c886743d06bd59a1f7d59c95cb0379e85da0d1c662933d211bb4eee3c8988",
-                    "bf6dcb867c6b2ff84704e1fd0a0288d74d0514221a284c2559ed8358e63111ac",
+                    "d417b57127b6dfd94d67c377da88f775876ba3ac56bb537202ae4d37d4aed168",
+                    "312e185ea3c56fcd1080fe217295bdb13e3ab87282fb1a209cf46b1feafadf3d",
+                    "0caf4b5740103113f5a130bf42c358340df12ea739615c531fbb6fb4c1549592",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "66dce54d550a4a3fa7c65fd72c735a0e0de6d11b2f8a9785789ae0e4e096d7b6",
+                    "59ce4de9eae394b4930c2540bf19badd038f47fc50ef71bc76f2e15aac3900ee",
                 ),
             ],
         );
@@ -1075,8 +1084,8 @@ mod tests {
             (
                 start + 1,
                 vec![
-                    legacy(1, gov, 1_000_000, deposit, &submit),
-                    legacy(2, gov, 1_000_000, 0, &vote),
+                    legacy(1, gov, 10_000_000, deposit, &submit),
+                    legacy(2, gov, 10_000_000, 0, &vote),
                 ],
             ),
             (start + 1 + 48 * 3_600, vec![legacy_transfer(3)]),
@@ -1151,8 +1160,8 @@ mod tests {
                 2,
                 start + 1,
                 vec![
-                    legacy(1, gov, 1_000_000, deposit, &submit),
-                    legacy(2, gov, 1_000_000, 0, &vote),
+                    legacy(1, gov, 10_000_000, deposit, &submit),
+                    legacy(2, gov, 10_000_000, 0, &vote),
                 ],
             ),
             block(3, passed, vec![]),
@@ -1223,8 +1232,8 @@ mod tests {
                 2,
                 start + 1,
                 vec![
-                    legacy(1, gov, 1_000_000, deposit, &submit),
-                    legacy(2, gov, 1_000_000, 0, &vote),
+                    legacy(1, gov, 10_000_000, deposit, &submit),
+                    legacy(2, gov, 10_000_000, 0, &vote),
                 ],
             ),
             block(3, passed, vec![]),

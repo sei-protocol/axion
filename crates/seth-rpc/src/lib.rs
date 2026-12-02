@@ -684,9 +684,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         ("eth_getBlockByNumber", |node, args| {
             let number = block_number(node, arg(args, 0)?)?;
             let full = args.get(1).and_then(Value::as_bool).unwrap_or(false);
-            Ok(node
-                .block(number)
-                .map_or(Value::Null, |block| block_json(&block, full)))
+            Ok(held(node, number)?.map_or(Value::Null, |block| block_json(&block, full)))
         }),
         ("eth_getBlockByHash", |node, args| {
             let hash = hash(arg(args, 0)?)?;
@@ -697,9 +695,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         }),
         ("eth_getBlockTransactionCountByNumber", |node, args| {
             let number = block_number(node, arg(args, 0)?)?;
-            Ok(node
-                .block(number)
-                .map_or(Value::Null, |block| quantity(block.receipts.len())))
+            Ok(held(node, number)?.map_or(Value::Null, |block| quantity(block.receipts.len())))
         }),
         ("eth_getBlockTransactionCountByHash", |node, args| {
             let hash = hash(arg(args, 0)?)?;
@@ -710,9 +706,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         ("eth_getTransactionByBlockNumberAndIndex", |node, args| {
             let number = block_number(node, arg(args, 0)?)?;
             let index = u64_quantity(arg(args, 1)?)?;
-            Ok(node
-                .block(number)
-                .map_or(Value::Null, |block| transaction_at(&block, index)))
+            Ok(held(node, number)?.map_or(Value::Null, |block| transaction_at(&block, index)))
         }),
         ("eth_getTransactionByBlockHashAndIndex", |node, args| {
             let hash = hash(arg(args, 0)?)?;
@@ -1010,7 +1004,7 @@ fn receipts_block(
         Some(_) => node.block_by_hash(&hash(tag)?),
         None => match tag.get("blockHash") {
             Some(hash_value) => node.block_by_hash(&hash(hash_value)?),
-            None => node.block(block_number(node, tag)?),
+            None => held(node, block_number(node, tag)?)?,
         },
     };
     Ok(block.map(BlockRef::into_shared))
@@ -1282,7 +1276,7 @@ fn u64_quantity(value: &Value) -> Result<u64, ErrorObjectOwned> {
 fn block_number(node: &dyn Chain, tag: &Value) -> Result<u64, ErrorObjectOwned> {
     match tag.as_str() {
         Some("latest" | "pending" | "safe" | "finalized") => Ok(node.head().number),
-        Some("earliest") => Ok(0),
+        Some("earliest") => Ok(node.earliest()),
         _ => match tag.get("blockHash") {
             Some(hash_value) => node
                 .block_by_hash(&hash(hash_value)?)
@@ -1678,6 +1672,17 @@ fn filter_id(args: &[Value]) -> Result<String, ErrorObjectOwned> {
 }
 
 /// Why the chain lacks block `number`, given the oldest block it holds.
+/// The block at `number`, with block 0 naming the earliest one held, refusing
+/// one pruned from this node's history and `None` for one above the head.
+fn held(node: &dyn Chain, number: u64) -> Result<Option<BlockRef<'_>>, ErrorObjectOwned> {
+    let earliest = node.earliest();
+    match number {
+        0 => Ok(node.block(earliest)),
+        number if number < earliest => Err(not_held(number, earliest)),
+        number => Ok(node.block(number)),
+    }
+}
+
 fn not_held(number: u64, earliest: u64) -> ErrorObjectOwned {
     if number < earliest {
         failed(format!(

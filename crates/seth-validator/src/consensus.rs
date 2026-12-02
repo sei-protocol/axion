@@ -12,9 +12,10 @@ use seth_p2p::autobahn::{
     Timestamp, View as WireView,
 };
 use seth_p2p::verify::{
-    allowing_hashed_empty_ranges, block_header_hash, lane_range, road_header, verify_commit_qc,
-    verify_commit_vote, verify_full_proposal, verify_full_timeout_vote, verify_prepare_qc,
-    verify_prepare_vote, verify_timeout_qc, Epoch, Error, Result, View, ViewSpec,
+    allowing_hashed_empty_ranges, block_header_hash, check_parent, lane_range, road_header,
+    verify_commit_qc, verify_commit_vote, verify_full_proposal, verify_full_timeout_vote,
+    verify_prepare_qc_with_parent, verify_prepare_vote, verify_timeout_qc, Epoch, Result, View,
+    ViewSpec,
 };
 
 use seth_p2p::{ed25519, verify::TAG};
@@ -257,14 +258,16 @@ impl Consensus {
     /// sent: a stale PrepareQC is dropped, and a stale TimeoutQC or vote is
     /// kept, so this validator keeps its view and does not vote twice in it.
     fn restore(&mut self, mut i: Inner) -> Result<()> {
-        let (ep, index) = (&self.epoch, self.index());
+        let parent = self.committed_header().cloned();
+        let (ep, parent) = (&self.epoch, parent.as_ref());
         if let Some(q) = &i.timeout_qc {
             let then = "kept for its view, not sent";
-            let (view, _) = restored("TimeoutQC", then, || verify_timeout_qc(q, ep, index))?;
+            let (view, _) = restored("TimeoutQC", then, || verify_timeout_qc(q, ep, parent))?;
             self.timeout = Some(view);
         }
         if let Some(q) = &i.prepare_qc {
-            if restored("PrepareQC", "dropped", || verify_prepare_qc(q, ep))?.1 {
+            let check = || verify_prepare_qc_with_parent(q, ep, parent);
+            if restored("PrepareQC", "dropped", check)?.1 {
                 i.prepare_qc = None;
             }
         }
@@ -411,12 +414,8 @@ impl Consensus {
     /// Verifies a CommitQC a peer sent and moves to the road after its own.
     pub fn on_commit_qc(&mut self, qc: CommitQc) -> Result<Step> {
         let header = verify_commit_qc(&qc, &self.epoch)?;
-        if header.index == Some(self.index())
-            && header.parent_hash != self.committed_header().map(|h| hash(h).to_vec())
-        {
-            return Err(Error::new(
-                "CommitQC does not name the committed road as its parent",
-            ));
+        if header.index == Some(self.index()) {
+            check_parent(&header, &self.epoch, self.committed_header())?;
         }
         self.commit(qc)
     }
@@ -452,7 +451,7 @@ impl Consensus {
         if index != Some(self.index()) {
             return Ok(Step::default());
         }
-        let view = verify_timeout_qc(&qc, &self.epoch, self.index())?;
+        let view = verify_timeout_qc(&qc, &self.epoch, self.committed_header())?;
         if view < self.view() {
             return Ok(Step::default());
         }

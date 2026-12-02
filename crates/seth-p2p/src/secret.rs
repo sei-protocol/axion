@@ -42,7 +42,7 @@ impl<S: AsyncRead + AsyncWrite> SecretConnection<S> {
     where
         S: Unpin,
     {
-        let local = EphemeralSecret::random_from_rng(rand_core::OsRng);
+        let local = EphemeralSecret::random();
         let local_public = PublicKey::from(&local).to_bytes();
         let preface = Preface {
             sts_public_key: local_public.to_vec(),

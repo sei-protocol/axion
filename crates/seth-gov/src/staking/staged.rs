@@ -59,7 +59,11 @@ impl StagedOperation {
 
 /// Charges the call the staging gas of `op`'s work, queues `op` to take effect
 /// at the end of the current epoch, and returns that epoch.
-pub fn stage(block: Block, st: &mut StakingStore<'_>, mut op: StagedOperation) -> Result<u64, String> {
+pub fn stage(
+    block: Block,
+    st: &mut StakingStore<'_>,
+    mut op: StagedOperation,
+) -> Result<u64, String> {
     charge_staging(block, st, op.work())?;
     let next = st.current_epoch().wrapping_add(1);
     op.epoch = st.queue(Queue::STAGED).clamp(next);
@@ -71,7 +75,11 @@ pub fn stage(block: Block, st: &mut StakingStore<'_>, mut op: StagedOperation) -
 
 fn charge_staging(block: Block, st: &mut StakingStore<'_>, units: u64) -> Result<(), String> {
     let staged = st.staged_work();
-    match st.s.state.use_gas(staging_gas(staged, units, block.gas_limit)) {
+    match st
+        .s
+        .state
+        .use_gas(staging_gas(staged, units, block.gas_limit))
+    {
         None => return Err(ERR_UNMETERED.into()),
         Some(false) => return Err(ERR_OUT_OF_GAS.into()),
         Some(true) => {}
@@ -253,16 +261,21 @@ fn carry_out_staged(
 }
 
 fn bonded_power_of(st: &mut StakingStore<'_>, ops: &[Address]) -> I256 {
-    ops.iter().fold(I256::ZERO, |power, &op| match st.validator(op) {
-        Some(v) if v.bonded() => power.wrapping_add(I256::from_raw(consensus_power(v.tokens))),
-        _ => power,
-    })
+    ops.iter()
+        .fold(I256::ZERO, |power, &op| match st.validator(op) {
+            Some(v) if v.bonded() => power.wrapping_add(I256::from_raw(consensus_power(v.tokens))),
+            _ => power,
+        })
 }
 
 /// Settles a staged operation that failed: uncounts it, refunds a staged
 /// delegation, and removes the validator it would have moved stake to once
 /// that is vacant.
-fn drop_staged(st: &mut StakingStore<'_>, e: U256, failures: &mut Vec<String>) -> Result<(), String> {
+fn drop_staged(
+    st: &mut StakingStore<'_>,
+    e: U256,
+    failures: &mut Vec<String>,
+) -> Result<(), String> {
     let op = st.staged_operation(e);
     uncount_staged(st, &op)?;
     if op.kind == STAGED_DELEGATE {

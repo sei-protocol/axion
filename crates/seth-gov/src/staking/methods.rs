@@ -256,7 +256,12 @@ fn dispatch(call: &NativeCall<'_>, state: &mut dyn NativeState) -> Result<Vec<u8
                 ..Default::default()
             };
             let epoch = stage(block, &mut st, op_).map_err(halt)?;
-            emit(&mut st, DELEGATE_EVENT, &[caller, op], &[amount, U256::from(epoch)]);
+            emit(
+                &mut st,
+                DELEGATE_EVENT,
+                &[caller, op],
+                &[amount, U256::from(epoch)],
+            );
         }
         Method::Redelegate => {
             let (src, dst, amount) = (args[0].address(), args[1].address(), args[2].word());
@@ -273,8 +278,7 @@ fn dispatch(call: &NativeCall<'_>, state: &mut dyn NativeState) -> Result<Vec<u8
                 return Err(halt(ERR_TINY_REDELEGATION_AMOUNT));
             }
             let bonded_power = I256::from_raw(st.last_total_power());
-            check_delegation(block, bonded_power, &params, &dst_validator, tokens)
-                .map_err(halt)?;
+            check_delegation(block, bonded_power, &params, &dst_validator, tokens).map_err(halt)?;
             let op = StagedOperation {
                 kind: STAGED_REDELEGATE,
                 delegator: caller,

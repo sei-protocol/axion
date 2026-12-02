@@ -308,10 +308,20 @@ impl<'s> StakingStore<'s> {
     pub fn adopt_params(&mut self) -> params::Staking {
         let p = params::read_staking(self.s.state);
         let base = slot(PARAMS);
-        self.s.set_u64(at(base, P_UNBONDING_TIME), P_UNBONDING_TIME.1, p.unbonding_time);
-        self.s.set_u32(at(base, P_MAX_VALIDATORS), P_MAX_VALIDATORS.1, p.max_validators);
-        self.s.set_u32(at(base, P_MAX_ENTRIES), P_MAX_ENTRIES.1, p.max_entries);
-        self.s.set_u256(at(base, P_MAX_VOTING_POWER_RATIO), p.max_voting_power_ratio);
+        self.s.set_u64(
+            at(base, P_UNBONDING_TIME),
+            P_UNBONDING_TIME.1,
+            p.unbonding_time,
+        );
+        self.s.set_u32(
+            at(base, P_MAX_VALIDATORS),
+            P_MAX_VALIDATORS.1,
+            p.max_validators,
+        );
+        self.s
+            .set_u32(at(base, P_MAX_ENTRIES), P_MAX_ENTRIES.1, p.max_entries);
+        self.s
+            .set_u256(at(base, P_MAX_VOTING_POWER_RATIO), p.max_voting_power_ratio);
         self.s.set_u256(
             at(base, P_MAX_VOTING_POWER_ENFORCEMENT_THRESHOLD),
             p.max_voting_power_enforcement_threshold,
@@ -514,11 +524,15 @@ impl<'s> StakingStore<'s> {
     /// The staged operation at staged queue entry `e`.
     pub fn staged_operation(&mut self, e: U256) -> StagedOperation {
         StagedOperation {
-            epoch: self.s.u64(at(e, QUEUE_COMPLETION_TIME), QUEUE_COMPLETION_TIME.1),
+            epoch: self
+                .s
+                .u64(at(e, QUEUE_COMPLETION_TIME), QUEUE_COMPLETION_TIME.1),
             kind: self.s.u8(at(e, SO_KIND), SO_KIND.1),
             delegator: self.s.address_at(at(e, SO_DELEGATOR), SO_DELEGATOR.1),
             validator: self.s.address_at(at(e, SO_VALIDATOR), SO_VALIDATOR.1),
-            dst_validator: self.s.address_at(at(e, SO_DST_VALIDATOR), SO_DST_VALIDATOR.1),
+            dst_validator: self
+                .s
+                .address_at(at(e, SO_DST_VALIDATOR), SO_DST_VALIDATOR.1),
             amount: self.s.u256(at(e, SO_AMOUNT)),
         }
     }
@@ -530,8 +544,11 @@ impl<'s> StakingStore<'s> {
             .set_address_at(at(e, SO_DELEGATOR), SO_DELEGATOR.1, op.delegator);
         self.s
             .set_address_at(at(e, SO_VALIDATOR), SO_VALIDATOR.1, op.validator);
-        self.s
-            .set_address_at(at(e, SO_DST_VALIDATOR), SO_DST_VALIDATOR.1, op.dst_validator);
+        self.s.set_address_at(
+            at(e, SO_DST_VALIDATOR),
+            SO_DST_VALIDATOR.1,
+            op.dst_validator,
+        );
         self.s.set_u256(at(e, SO_AMOUNT), op.amount);
     }
 
@@ -551,11 +568,19 @@ impl<'s> StakingStore<'s> {
         }
     }
 
-    pub fn set_staged_delegation(&mut self, delegator: Address, op: Address, staged: &StagedDelegation) {
+    pub fn set_staged_delegation(
+        &mut self,
+        delegator: Address,
+        op: Address,
+        staged: &StagedDelegation,
+    ) {
         let base = staged_delegation_base(delegator, op);
         self.s.set_u256(at(base, SD_SHARES_OUT), staged.shares_out);
-        self.s
-            .set_u64(at(base, SD_UNDELEGATIONS), SD_UNDELEGATIONS.1, staged.undelegations);
+        self.s.set_u64(
+            at(base, SD_UNDELEGATIONS),
+            SD_UNDELEGATIONS.1,
+            staged.undelegations,
+        );
         self.s.set_u64(
             at(base, SD_REDELEGATIONS_OUT),
             SD_REDELEGATIONS_OUT.1,

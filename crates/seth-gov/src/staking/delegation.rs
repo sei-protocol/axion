@@ -5,12 +5,12 @@ use alloy_primitives::{Address, I256, U256};
 use seth_engine::NativeState;
 
 use super::dec::{self, Wide};
-use super::storage::{
-    at, Queue, StagedDelegation, StakingStore, UnbondingEntry, Validator, RQ_CREATION_HEIGHT, RQ_DELEGATOR,
-    RQ_DST_VALIDATOR, RQ_INITIAL_BALANCE, RQ_SHARES_DST, RQ_SRC_VALIDATOR, STATUS_BONDED,
-    STATUS_UNBONDED, STATUS_UNBONDING,
-};
 use super::endblock::DEGRADED;
+use super::storage::{
+    at, Queue, StagedDelegation, StakingStore, UnbondingEntry, Validator, RQ_CREATION_HEIGHT,
+    RQ_DELEGATOR, RQ_DST_VALIDATOR, RQ_INITIAL_BALANCE, RQ_SHARES_DST, RQ_SRC_VALIDATOR,
+    STATUS_BONDED, STATUS_UNBONDED, STATUS_UNBONDING,
+};
 use super::{bonded_escrow, consensus_power, not_bonded_escrow};
 use crate::params;
 use crate::solstorage::address_key;
@@ -256,6 +256,7 @@ pub fn undelegate(
 
 /// Moves `shares` of `delegator`'s delegation from `src` to `dst`, and returns
 /// its tokens and the time it completes, 0 when it completed at once.
+#[allow(clippy::too_many_arguments)]
 pub fn redelegate(
     block: Block,
     st: &mut StakingStore<'_>,
@@ -328,7 +329,11 @@ fn redelegation_begin_info(
 
 /// Deletes `op` when it is unbonded with no shares left and no staged
 /// operation moves stake to it.
-pub fn remove_if_vacant(st: &mut StakingStore<'_>, op: Address, v: &Validator) -> Result<(), String> {
+pub fn remove_if_vacant(
+    st: &mut StakingStore<'_>,
+    op: Address,
+    v: &Validator,
+) -> Result<(), String> {
     if v.status != STATUS_UNBONDED || !v.delegator_shares.is_zero() || st.staged_inbound(op) > 0 {
         return Ok(());
     }
@@ -336,7 +341,11 @@ pub fn remove_if_vacant(st: &mut StakingStore<'_>, op: Address, v: &Validator) -
 }
 
 /// Removes `op` if it is vacant, reporting rather than returning a failure.
-pub fn remove_if_vacant_reporting(st: &mut StakingStore<'_>, op: Address, failures: &mut Vec<String>) {
+pub fn remove_if_vacant_reporting(
+    st: &mut StakingStore<'_>,
+    op: Address,
+    failures: &mut Vec<String>,
+) {
     let Some(v) = st.validator(op) else {
         return;
     };

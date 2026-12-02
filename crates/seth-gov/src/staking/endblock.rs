@@ -317,6 +317,9 @@ fn snapshot_epoch(
 /// What settles a queue entry whose completion failed.
 pub(super) type Fail = fn(&mut StakingStore<'_>, U256, &mut Vec<String>) -> Result<(), String>;
 
+/// The budget a queue entry costs to drain.
+type EntryCost = dyn Fn(&mut StakingStore<'_>, U256) -> u64;
+
 /// Completes each entry of `q` due by `now` in order, under a budget of its
 /// own when `cost` prices them, until none is due or the next does not fit
 /// what is left. A completion that fails is reverted and its entry dropped
@@ -329,9 +332,11 @@ pub(super) fn drain(
     now: u64,
     name: &str,
     failures: &mut Vec<String>,
-    cost: Option<&dyn Fn(&mut StakingStore<'_>, U256) -> u64>,
+    cost: Option<&EntryCost>,
     mut complete: impl FnMut(&mut StakingStore<'_>, U256, &mut Vec<String>) -> Result<(), String>,
-    mut fail: Option<impl FnMut(&mut StakingStore<'_>, U256, &mut Vec<String>) -> Result<(), String>>,
+    mut fail: Option<
+        impl FnMut(&mut StakingStore<'_>, U256, &mut Vec<String>) -> Result<(), String>,
+    >,
 ) {
     if let Err(e) = st.queue(q).check() {
         failures.push(format!("{DEGRADED}: {name} queue: {e}"));

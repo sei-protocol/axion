@@ -156,7 +156,9 @@ pub(super) fn run(st: &mut StakingStore<'_>, q: Query, args: &[Value]) -> Result
                 return Err(no_delegation(delegator, op));
             }
             let v = validator_of(st, op)?;
-            Ok(encode(&[words(&delegation_data(delegator, op, shares, &v))]))
+            Ok(encode(&[words(&delegation_data(
+                delegator, op, shares, &v,
+            ))]))
         }
         Query::Validator => pack_validator(st, args[0].address()),
         Query::Validators => {
@@ -252,7 +254,10 @@ pub(super) fn run(st: &mut StakingStore<'_>, q: Query, args: &[Value]) -> Result
         Query::StagedOperations => {
             let delegator = args[0].address();
             st.queue(Queue::STAGED).check().map_err(halt)?;
-            let (head, tail) = (st.queue(Queue::STAGED).head(), st.queue(Queue::STAGED).tail());
+            let (head, tail) = (
+                st.queue(Queue::STAGED).head(),
+                st.queue(Queue::STAGED).tail(),
+            );
             let (start, end, next) = page_from(head, tail, args[1].bytes())?;
             let mut out = Vec::new();
             for i in start..end {

@@ -3,9 +3,9 @@
 pub mod dec;
 pub mod delegation;
 pub mod endblock;
-pub mod staged;
 mod methods;
 mod query;
+pub mod staged;
 pub mod storage;
 
 use alloy_primitives::{address, keccak256, Address, U256};

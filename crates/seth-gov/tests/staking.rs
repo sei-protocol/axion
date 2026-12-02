@@ -14,7 +14,7 @@ use seth_gov::staking::storage::{
     RQ_SRC_VALIDATOR, STATUS_BONDED, STATUS_UNBONDED, STATUS_UNBONDING,
 };
 use seth_gov::staking::{
-    self, staged, bonded_escrow, consensus_power, dec, not_bonded_escrow, required_gas, run,
+    self, bonded_escrow, consensus_power, dec, not_bonded_escrow, required_gas, run, staged,
     BondedValidator, ADDRESS, POWER_REDUCTION,
 };
 
@@ -1218,7 +1218,11 @@ fn calls_match_sei_chain() {
         state.gas = (!c["unmetered"].as_bool().unwrap_or(false)).then_some(GAS);
         let (outcome, output) = execute(&mut state, &env, caller, opts, &bytes(&c["input"]));
         let staging_gas = GAS - state.gas.take().unwrap_or(GAS);
-        assert_eq!(staging_gas, c["stagingGas"].as_u64().unwrap_or(0), "call {i}");
+        assert_eq!(
+            staging_gas,
+            c["stagingGas"].as_u64().unwrap_or(0),
+            "call {i}"
+        );
         let want = match c["outcome"].as_str().unwrap() {
             "return" => Outcome::Ok,
             "revert" => Outcome::Revert(reason(&bytes(&c["output"]))),

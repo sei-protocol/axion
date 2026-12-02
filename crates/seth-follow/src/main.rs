@@ -411,11 +411,7 @@ impl Chain {
         let output = executed.output;
         // Only the executed transactions are in the block.
         METRICS.txs.fetch_add(output.receipts.len() as u64, Relaxed);
-        let txs = output
-            .txs
-            .iter()
-            .map(|&position| std::mem::take(&mut txs[position]))
-            .collect();
+        let txs = output.take_executed(&mut txs);
         let receipts = output.receipts;
         let road = Road {
             number: index,

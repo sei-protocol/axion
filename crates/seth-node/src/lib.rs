@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use seth_blockstm::BlockStm;
 use seth_evm_tx::{check_chain_id, decode, DecodedTx};
 use seth_executor::{
-    execute_block_with, BlockOutput, ChainSpec, FlatState, Receipt, SpecId, StateReadError,
+    execute_block_with, BlockOutput, ChainSpec, FlatState, SpecId, StateReadError,
 };
 use seth_ordering::{order, TxMeta};
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key};
@@ -252,22 +252,13 @@ impl Node {
             timestamp,
         };
         self.block_index.insert(self.head.hash, number);
-        // Only the executed and stale transactions are in the block.
+        // Only the executed transactions are in the block.
         let mut txs = block.txs;
-        let (txs, receipts): (Vec<_>, Vec<_>) = output
-            .receipts
-            .iter()
-            .enumerate()
-            .map(|(index, receipt)| {
-                self.tx_index.insert(receipt.tx_hash, (number, index));
-                let tx = std::mem::take(&mut txs[receipt.tx_index as usize]);
-                let receipt = Receipt {
-                    tx_index: index as u64,
-                    ..receipt.clone()
-                };
-                (tx, receipt)
-            })
-            .unzip();
+        let txs = output.take_executed(&mut txs);
+        for (index, receipt) in output.receipts.iter().enumerate() {
+            self.tx_index.insert(receipt.tx_hash, (number, index));
+        }
+        let receipts = output.receipts.clone();
         self.blocks.push(Block {
             number,
             hash: self.head.hash,

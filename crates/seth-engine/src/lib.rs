@@ -22,7 +22,8 @@ use revm::{
     },
     database::{AccountState, CacheDB},
     handler::{
-        instructions::EthInstructions, validation::validate_initial_tx_gas_with_gas_params,
+        instructions::EthInstructions,
+        validation::{validate_initial_tx_gas_with_gas_params, validate_tx_env},
         EthFrame, MainnetContext,
     },
     interpreter::{interpreter::EthInterpreter, InitialAndFloorGas},
@@ -319,6 +320,17 @@ pub fn initial_gas(tx: &DecodedTx, spec: SpecId) -> Result<InitialAndFloorGas, I
         cfg.tx_gas_limit_cap(),
         eip2780,
     )
+}
+
+/// Why a block at `env` rejects `tx` before charging it gas, apart from its
+/// nonce, its sender's code and the gas earlier transactions use.
+pub fn check_tx(env: &Env, tx: &DecodedTx) -> Result<(), InvalidTransaction> {
+    let context = Context::mainnet()
+        .with_cfg(env.cfg())
+        .with_block(env.block())
+        .with_tx(tx_env(tx));
+    validate_tx_env(context, env.spec)?;
+    initial_gas(tx, env.spec).map(|_| ())
 }
 
 /// Runs `tx` on top of `state` in `env` and discards its effects, as `eth_call` does.

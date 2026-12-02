@@ -1171,6 +1171,7 @@ impl Chain {
     fn gate(&self) -> Gate {
         Gate {
             evm: self.network.evm,
+            gas_limit: self.network.gas_limit,
             missing_account_balance: self.network.missing_account_balance,
             alloc: self.network.alloc.clone(),
             validator: self.validator.clone(),

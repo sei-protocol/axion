@@ -50,9 +50,14 @@ fn port() -> u16 {
         .port()
 }
 
-/// The body of the answer to `request` from `port`, if it answers.
-fn http(port: u16, request: &str) -> Option<String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+/// The body of the answer to `request` from `port`, if it answers before
+/// `deadline`.
+fn http(port: u16, request: &str, deadline: Instant) -> Option<String> {
+    let left = deadline.checked_duration_since(Instant::now())?;
+    let addr = ([127, 0, 0, 1], port).into();
+    let mut stream = TcpStream::connect_timeout(&addr, left).ok()?;
+    stream.set_read_timeout(Some(left)).ok()?;
+    stream.set_write_timeout(Some(left)).ok()?;
     stream.write_all(request.as_bytes()).ok()?;
     let mut answer = String::new();
     stream.read_to_string(&mut answer).ok()?;
@@ -148,9 +153,9 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
     );
 
     let count = "seth_follow_latency_seconds_count{resource=\"blocks\",stage=\"execute\"} ";
-    let started = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(60);
     let (mut nonce, mut scraped) = (0, String::new());
-    while started.elapsed() < Duration::from_secs(60) {
+    while Instant::now() < deadline {
         let tx = format!("0x{}", hex::encode(transfer(&sender, nonce)));
         let body =
             json!({"jsonrpc": "2.0", "id": 1, "method": "eth_sendRawTransaction", "params": [tx]});
@@ -161,6 +166,7 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
                 "POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             ),
+            deadline,
         );
         if sent.is_some_and(|s| s.contains("\"result\"")) {
             nonce += 1;
@@ -168,6 +174,7 @@ fn a_validator_observes_the_latency_of_its_lane_blocks() {
         scraped = http(
             metrics,
             "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            deadline,
         )
         .unwrap_or_default();
         let observed = scraped

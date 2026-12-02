@@ -220,7 +220,7 @@ fn unbonding_entries_reject_an_impossible_length() {
     let mut state = MemState::default();
     let (alice, val) = (addr(1), addr(2));
     let base = seth_gov::solstorage::map_address(
-        seth_gov::solstorage::map_address(U256::from(12), alice),
+        seth_gov::solstorage::map_address(U256::from(11), alice),
         val,
     );
     state.set_storage(staking::ADDRESS, base, U256::from(1u64 << 32));

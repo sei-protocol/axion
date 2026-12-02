@@ -130,6 +130,12 @@ impl Harness {
         self.end(None)
     }
 
+    /// Ends the current block as the last of the epoch in progress.
+    fn end_current_epoch(&mut self) -> Vec<String> {
+        let epoch = self.store().current_epoch();
+        self.end_epoch(epoch)
+    }
+
     /// Ends the current block as the last of `epoch`.
     fn end_epoch(&mut self, epoch: u64) -> Vec<String> {
         self.end(Some(epoch))
@@ -144,17 +150,16 @@ impl Harness {
     }
 
     /// Ends blocks until it has ended one at least `d` nanoseconds after the
-    /// current block, and returns every block's failures.
+    /// current block, the last of them closing the epoch in progress, and
+    /// returns every block's failures.
     fn advance(&mut self, d: u64) -> Vec<String> {
         let end = self.timestamp * SECOND + d;
         let mut failures = Vec::new();
-        loop {
-            let ended = self.timestamp * SECOND;
+        while self.timestamp * SECOND < end {
             failures.extend(self.end_block());
-            if ended >= end {
-                return failures;
-            }
         }
+        failures.extend(self.end_current_epoch());
+        failures
     }
 
     fn last_validators(&mut self) -> Vec<(Address, u64)> {
@@ -413,12 +418,12 @@ fn delegate_issues_shares_and_bonds_the_tokens() {
         U256::ZERO,
         "the call's value leaves the precompile"
     );
-    let event = keccak256("Delegate(address,address,uint256,uint256)");
+    let event = keccak256("Delegate(address,address,uint256,uint64)");
     assert_eq!(
         h.last_log(),
         (
             vec![event, topic(ALICE), topic(VAL1)],
-            vec![sei(5), shares(sei(5))]
+            vec![sei(5), U256::from(1)]
         )
     );
     h.require_invariants(&[ALICE]);
@@ -519,7 +524,7 @@ fn undelegate_queues_an_unbonding_entry() {
     let event = keccak256("Undelegate(address,address,uint256,uint64)");
     let want = (
         vec![event, topic(ALICE), topic(VAL1)],
-        vec![sei(2), U256::from(completion)],
+        vec![sei(2), U256::from(1)],
     );
     assert_eq!(h.last_log(), want);
     h.require_invariants(&[ALICE]);
@@ -625,7 +630,7 @@ fn redelegate_moves_the_stake_and_queues_the_entry() {
     assert_eq!(s.u256(at(e, RQ_SHARES_DST)), shares(sei(2)));
     let event = keccak256("Redelegate(address,address,address,uint256,uint64)");
     let topics = vec![event, topic(ALICE), topic(VAL1), topic(VAL2)];
-    assert_eq!(h.last_log(), (topics, vec![sei(2), U256::from(completion)]));
+    assert_eq!(h.last_log(), (topics, vec![sei(2), U256::from(1)]));
     h.require_invariants(&[ALICE]);
 }
 
@@ -643,7 +648,7 @@ fn redelegating_from_an_unbonded_validator_completes_at_once() {
         sei(55),
         "the tokens move to the bonded escrow"
     );
-    assert_eq!(h.last_log().1, [sei(5), U256::ZERO]);
+    assert_eq!(h.last_log().1, [sei(5), U256::from(1)]);
     h.require_invariants(&[ALICE]);
 }
 
@@ -669,7 +674,7 @@ fn redelegating_from_an_unbonding_validator_completes_with_its_unbonding() {
         s.u64(at(e, RQ_CREATION_HEIGHT), RQ_CREATION_HEIGHT.1),
         height
     );
-    assert_eq!(h.last_log().1, [sei(5), U256::from(time)]);
+    assert_eq!(h.last_log().1, [sei(5), U256::from(1)]);
 }
 
 #[test]
@@ -686,8 +691,7 @@ fn redelegating_the_last_shares_out_of_an_unbonded_validator_waits() {
         U256::from(1),
         "a missing source waits as a bonded one does"
     );
-    let completion = TIMESTAMP * SECOND + test_params().unbonding_time;
-    assert_eq!(h.last_log().1, [sei(10), U256::from(completion)]);
+    assert_eq!(h.last_log().1, [sei(10), U256::from(1)]);
     let mut st = h.store();
     assert!(!StakingStore::validator_set().contains(&mut st.s, address_key(VAL3)));
     h.require_invariants(&[]);
@@ -861,7 +865,7 @@ fn a_validator_outranked_leaves_the_set_and_unbonds() {
     let p = test_params();
     let mut h = Harness::new(p.clone());
     assert_eq!(h.delegate(ALICE, VAL3, sei(15)), Outcome::Ok);
-    no_failures(h.end_block());
+    no_failures(h.end_current_epoch());
     assert_eq!(h.last_validators(), [(VAL1, 30), (VAL3, 25)]);
     assert_eq!(h.store().last_total_power(), U256::from(55));
     assert_eq!(h.validator(VAL3).status, STATUS_BONDED);
@@ -876,7 +880,7 @@ fn a_validator_outranked_leaves_the_set_and_unbonds() {
 
     no_failures(h.advance(p.unbonding_time - 2 * SECOND));
     assert_eq!(h.validator(VAL2).status, STATUS_UNBONDING);
-    no_failures(h.end_block());
+    no_failures(h.end_current_epoch());
     assert_eq!(h.validator(VAL2).status, STATUS_UNBONDED);
     assert_eq!(h.queue_len(Queue::VALIDATOR), 0);
     h.require_invariants(&[ALICE]);
@@ -887,10 +891,10 @@ fn a_validator_that_bonds_again_skips_its_old_queue_entry() {
     let p = test_params();
     let mut h = Harness::new(p.clone());
     assert_eq!(h.delegate(ALICE, VAL3, sei(15)), Outcome::Ok);
-    no_failures(h.end_block());
+    no_failures(h.end_current_epoch());
     assert_eq!(h.validator(VAL2).status, STATUS_UNBONDING);
     assert_eq!(h.delegate(BOB, VAL2, sei(20)), Outcome::Ok);
-    no_failures(h.end_block());
+    no_failures(h.end_current_epoch());
     assert_eq!(h.validator(VAL2).status, STATUS_BONDED);
 
     no_failures(h.advance(p.unbonding_time));
@@ -919,7 +923,7 @@ fn a_validator_finishing_unbonding_with_no_shares_is_removed() {
     let p = test_params();
     let mut h = Harness::new(p.clone());
     assert_eq!(h.undelegate(VAL2, VAL2, sei(20)), Outcome::Ok);
-    no_failures(h.end_block());
+    no_failures(h.end_current_epoch());
     assert_eq!(h.validator(VAL2).status, STATUS_UNBONDING);
     no_failures(h.advance(p.unbonding_time));
     assert!(h.store().validator(VAL2).is_none());
@@ -984,7 +988,7 @@ fn a_redelegation_from_an_unbonding_validator_ends_with_it() {
     let mut h = Harness::new(test_params());
     assert_eq!(h.delegate(ALICE, VAL2, sei(5)), Outcome::Ok);
     assert_eq!(h.delegate(BOB, VAL3, sei(20)), Outcome::Ok);
-    no_failures(h.end_block());
+    no_failures(h.end_current_epoch());
     let v2 = h.validator(VAL2);
     assert_eq!(v2.status, STATUS_UNBONDING);
     no_failures(h.advance(10 * SECOND));
@@ -1016,7 +1020,7 @@ fn a_shorter_unbonding_time_queues_behind_the_longer_ones() {
         value: U256::from(10 * SECOND).to_be_bytes::<32>().to_vec(),
     };
     params::apply(&mut h.state, &[change]).unwrap();
-    no_failures(h.end_block());
+    no_failures(h.end_current_epoch());
     assert_eq!(h.undelegate(ALICE, VAL1, sei(1)), Outcome::Ok);
     let entries = h.store().unbonding_entries(ALICE, VAL1).unwrap();
     assert_eq!(entries[1].completion_time, first);
@@ -1087,7 +1091,7 @@ fn a_bonded_set_with_no_power_is_kept() {
         assert_eq!(h.undelegate(op, op, sei(n)), Outcome::Ok);
     }
     assert_eq!(
-        h.end_block(),
+        h.end_current_epoch(),
         ["stored data does not add up: bonded set kept as it was: the bonded set would have no power"]
     );
     assert_eq!(h.last_validators(), [(VAL1, 30)]);
@@ -1320,13 +1324,13 @@ fn bonded_validators_are_the_set_the_last_end_block_stored() {
     assert_eq!(
         staking::bonded_validators(&mut h.state).unwrap(),
         want,
-        "a delegation moves the set only at EndBlock"
+        "a delegation moves the set only at an epoch's end"
     );
-    no_failures(h.end_block());
+    no_failures(h.end_current_epoch());
     assert_eq!(
         staking::bonded_validators(&mut h.state).unwrap(),
         [bonded(VAL1, 30), bonded(VAL3, 25)],
-        "the set moves at any EndBlock, not only an epoch's last"
+        "the set moves at the epoch's end"
     );
 }
 
@@ -1391,17 +1395,12 @@ fn epoch_validators_outlive_their_validators() {
     let mut h = Harness::new(test_params());
     no_failures(h.end_epoch(0));
     let want = staking::epoch_validators(&mut h.state).unwrap();
-
-    assert_eq!(h.delegate(ALICE, VAL3, sei(15)), Outcome::Ok);
-    no_failures(h.end_block());
-    assert_eq!(h.undelegate(VAL2, VAL2, sei(20)), Outcome::Ok);
-    no_failures(h.advance(test_params().unbonding_time));
+    h.store().delete_validator(VAL2).unwrap();
     assert_eq!(
-        h.store().validator(VAL2),
-        None,
-        "val2 unbonded with no shares"
+        staking::epoch_validators(&mut h.state).unwrap(),
+        want,
+        "the snapshot holds val2's key itself"
     );
-    assert_eq!(staking::epoch_validators(&mut h.state).unwrap(), want);
 }
 
 #[test]

@@ -67,7 +67,7 @@ fn check(key: &[u8; 32], tag: Option<&[u8]>, msg: &[u8], sig: &[u8; 64]) -> bool
     ) else {
         return false;
     };
-    let k = Scalar::from_hash(
+    let k = scalar(
         dom(tag)
             .chain_update(r_bytes)
             .chain_update(key)
@@ -83,9 +83,9 @@ pub fn sign(seed: &[u8; 32], tag: Option<&[u8]>, msg: &[u8]) -> [u8; 64] {
     let h = Sha512::digest(seed);
     let a = Scalar::from_bytes_mod_order(clamp_integer(h[..32].try_into().unwrap()));
     let public = EdwardsPoint::mul_base(&a).compress();
-    let r = Scalar::from_hash(dom(tag).chain_update(&h[32..]).chain_update(msg));
+    let r = scalar(dom(tag).chain_update(&h[32..]).chain_update(msg));
     let big_r = EdwardsPoint::mul_base(&r).compress();
-    let k = Scalar::from_hash(
+    let k = scalar(
         dom(tag)
             .chain_update(big_r.as_bytes())
             .chain_update(public.as_bytes())
@@ -102,6 +102,10 @@ pub fn public(seed: &[u8; 32]) -> [u8; 32] {
     ed25519_dalek::SigningKey::from_bytes(seed)
         .verifying_key()
         .to_bytes()
+}
+
+fn scalar(h: Sha512) -> Scalar {
+    Scalar::from_bytes_mod_order_wide(&h.finalize().into())
 }
 
 fn dom(tag: Option<&[u8]>) -> Sha512 {

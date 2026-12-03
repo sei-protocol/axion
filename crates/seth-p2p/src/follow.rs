@@ -153,6 +153,11 @@ impl<E: Epochs> Follower<E> {
         self
     }
 
+    /// The roads finalised whose lane blocks are fetching or fetched.
+    pub fn prefetched(&self) -> usize {
+        self.ahead.len() + usize::from(self.pending.is_some())
+    }
+
     /// Returns the next road block once it and all its lane blocks verify,
     /// fetching the lane blocks of up to [`PREFETCH`] later roads meanwhile.
     pub async fn next(&mut self) -> Result<RoadBlock> {

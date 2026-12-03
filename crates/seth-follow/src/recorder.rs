@@ -275,9 +275,11 @@ impl Shared {
         let mut queue = self.lock();
         let mut unsynced = 0;
         loop {
+            let started = Instant::now();
             while queue.waiting.is_empty() && !queue.stopped && queue.failed.is_none() {
                 queue = self.wait(queue);
             }
+            Metrics::add_nanos(&METRICS.record_input_wait_nanos, started.elapsed());
             if queue.failed.is_some() || queue.waiting.is_empty() && queue.stopped {
                 return;
             }

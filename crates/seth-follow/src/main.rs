@@ -32,6 +32,7 @@ use seth_giga::block::{
 use seth_giga::epochs::EpochParams;
 use seth_giga::governance;
 use seth_gov::upgrade;
+use seth_lthash::LtHash;
 use seth_p2p::autobahn::AppQc;
 use seth_p2p::follow::{skipped_road, Epochs, Follower, Genesis, RoadBlock};
 
@@ -237,6 +238,9 @@ struct Chain {
     /// The checked road of the last finished save.
     saved_checked: u64,
     saving: Option<Saving>,
+    /// A save frozen at a snapshot's road while another ran, which starts
+    /// as that one finishes.
+    queued: Option<Frozen>,
     /// Set from when road `next` does not execute until the follow loop has
     /// saved the chain before it halts.
     save_before_halt: bool,
@@ -654,19 +658,32 @@ impl Chain {
     /// Starts saving the state to `--data`, if set, with the roads not yet
     /// checked, unless a save is running. Execution goes on meanwhile.
     fn start_save(&mut self) {
-        let Some(store) = &self.store else {
-            return;
-        };
-        if self.saving.is_some() {
-            return;
+        if self.saving.is_none() {
+            if let Some(frozen) = self.freeze_save() {
+                self.spawn_save(frozen);
+            }
         }
-        let (store, at) = (store.clone(), (self.next, self.checked, self.tip));
-        let (recorder, validator) = (self.recorder.clone(), self.validator.clone());
+    }
+
+    /// Saves the state as it is now, at once or as soon as the running save
+    /// finishes, so a snapshot of this road never waits for that save.
+    fn start_snapshot_save(&mut self) -> std::result::Result<(), Halt> {
+        self.finish_save(false)?;
+        match self.saving {
+            None => self.start_save(),
+            Some(_) => self.queued = self.freeze_save(),
+        }
+        Ok(())
+    }
+
+    /// Freezes the state for a save, if the chain has a store.
+    fn freeze_save(&mut self) -> Option<Frozen> {
+        self.store.as_ref()?;
         // A validator may save as checked only the roads whose AppQCs it has
         // on disk, as a restart re-votes only the roads after the checked one.
         // Roads before the hashes kept can't be voted again, so stay checked.
         let kept = self.computed.keys().next().map_or(self.checked, |r| r - 1);
-        let floor = if validator.is_some() {
+        let floor = if self.validator.is_some() {
             kept.min(self.checked)
         } else {
             self.checked
@@ -678,6 +695,31 @@ impl Chain {
         let lattice = self.state.lattice().clone();
         let layer = self.state.freeze();
         self.published.reset(&self.state, self.next);
+        Some(Frozen {
+            layer,
+            at: (self.next, self.checked, self.tip),
+            floor,
+            unchecked,
+            lattice,
+        })
+    }
+
+    /// Starts writing `frozen` beside execution. A frozen layer reads
+    /// through the one frozen before it, so it starts only once that one's
+    /// save finished.
+    fn spawn_save(&mut self, frozen: Frozen) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let (recorder, validator) = (self.recorder.clone(), self.validator.clone());
+        let Frozen {
+            layer,
+            at,
+            floor,
+            unchecked,
+            lattice,
+        } = frozen;
+        let road = at.0 - 1;
         let frozen = layer.clone();
         let done = priority::spawn("save", move || {
             let (next, mut checked, tip) = at;
@@ -704,14 +746,14 @@ impl Chain {
         });
         self.saving = Some(Saving {
             layer,
-            road: self.next - 1,
+            road,
             started: Instant::now(),
             done,
         });
     }
 
     /// Moves the state onto the rows a finished save wrote, first waiting
-    /// for a running one if `wait`.
+    /// for a running one if `wait`, then starts the save queued behind it.
     fn finish_save(&mut self, wait: bool) -> std::result::Result<(), Halt> {
         if !wait && !self.saving.as_ref().is_some_and(|s| s.done.is_finished()) {
             return Ok(());
@@ -737,6 +779,9 @@ impl Chain {
         // The layer holds every row the save wrote; freeing them would hold
         // the chain for tens of milliseconds.
         priority::spawn("drop-layer", move || drop(saving.layer));
+        if let Some(frozen) = self.queued.take() {
+            self.spawn_save(frozen);
+        }
         Ok(())
     }
 
@@ -747,6 +792,16 @@ impl Chain {
         self.start_save();
         self.finish_save(true)
     }
+}
+
+/// The state frozen for a save: the rows changed since the save before it,
+/// the head as of the freeze, and the roads not yet checked then.
+struct Frozen {
+    layer: Arc<Layer>,
+    at: (u64, u64, Tip),
+    floor: u64,
+    unchecked: Vec<(u64, Computed)>,
+    lattice: LtHash,
 }
 
 /// A save of the state up to `road`, writing `layer` beside execution.
@@ -1774,6 +1829,7 @@ async fn run() -> std::result::Result<(), String> {
         saved: first_road - 1,
         saved_checked: first_road - 1,
         saving: None,
+        queued: None,
         save_before_halt: false,
         history: retention.roads,
         validator: None,
@@ -1999,14 +2055,16 @@ async fn done_by<T: Send + 'static>(
 /// cut short, as a kill would, and none starts past it; the restart then
 /// resumes from the last save that finished.
 async fn save_head(rpc: &Rpc<Chain>, deadline: Option<Instant>) -> std::result::Result<(), Halt> {
-    if !save_done(rpc, deadline).await {
-        let road = rpc.chain().next - 1;
-        warn!(road, "stopping before the running save finished");
-        return Ok(());
+    while rpc.chain().saving.is_some() {
+        if !save_done(rpc, deadline).await {
+            let road = rpc.chain().next - 1;
+            warn!(road, "stopping before the running save finished");
+            return Ok(());
+        }
+        rpc.chain_mut().finish_save(true)?;
     }
     {
         let mut chain = rpc.chain_mut();
-        chain.finish_save(true)?;
         if chain.store.is_none() || chain.next <= chain.saved + 1 {
             return Ok(());
         }
@@ -2045,10 +2103,14 @@ async fn after_saving<T>(rpc: &Rpc<Chain>, halted: T) -> T {
     halted
 }
 
-/// Waits for a running save, then moves the state onto the rows it wrote.
+/// Waits for the running save and any queued behind it, then moves the
+/// state onto the rows they wrote.
 async fn finish_saving(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
-    save_done(rpc, None).await;
-    rpc.chain_mut().finish_save(true)
+    while rpc.chain().saving.is_some() {
+        save_done(rpc, None).await;
+        rpc.chain_mut().finish_save(true)?;
+    }
+    Ok(())
 }
 
 /// Waits for a running save to finish, or until `deadline`, without holding
@@ -2417,19 +2479,20 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                     .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
             }
             // The save covers the head, so it starts once the head is recorded.
-            // A snapshot needs a save of its own road, so it waits for a
-            // running one first, without holding RPC readers up.
+            // A snapshot needs a save of its own road, which queues behind a
+            // running save. Only a second snapshot due before that one
+            // finishes waits, without holding RPC readers up.
             while {
                 let chain = rpc.chain();
-                chain.snapshot_due() && chain.saving.as_ref().is_some_and(|s| !s.done.is_finished())
+                chain.snapshot_due() && chain.queued.is_some()
             } {
                 tokio::time::sleep(SAVE_POLL).await;
+                rpc.chain_mut().finish_save(false)?;
             }
             {
                 let mut chain = rpc.chain_mut();
                 if chain.snapshot_due() {
-                    chain.finish_save(true)?;
-                    chain.start_save();
+                    chain.start_snapshot_save()?;
                 } else if chain.save_due() {
                     chain.start_save();
                 }
@@ -3429,6 +3492,7 @@ mod tests {
             saved: 0,
             saved_checked: 0,
             saving: None,
+            queued: None,
             save_before_halt: false,
             history: HISTORY,
         }
@@ -4514,6 +4578,52 @@ mod tests {
         stop.await.unwrap().unwrap();
         assert_eq!(store.load().unwrap().unwrap().0, head);
         drop(rpc);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn queues_a_snapshot_save_behind_a_running_one() {
+        let dir = env::temp_dir().join(format!("seth-follow-queued-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir, Retention::ALL).unwrap());
+        let (release, held) = std::sync::mpsc::channel();
+        let recorder = Arc::new(Recorder::spawn(Arc::new(Held(Mutex::new(held))), true));
+        let mut chain = chain();
+        chain.store = Some(store.clone());
+        chain.recorder = Some(recorder.clone());
+        let snapshots = dir.join("snapshots");
+        let every = 10;
+        let producer =
+            snapshot::Producer::new(snapshots, "test".into(), every, (1, DEFAULT_EPOCH_LENGTH));
+        chain.snapshots = Some(producer.unwrap());
+        recorder.push(Arc::new(road(chain.next - 1)), 0).unwrap();
+        chain.start_save();
+        let writes = [Write {
+            key: balance_key(&[1; 20]).to_vec(),
+            value: Some([1; 32].to_vec()),
+        }];
+        let mut want = FlatState::new();
+        want.apply(chain.next, &writes).unwrap();
+        chain.state.apply(chain.next, &writes).unwrap();
+        chain.next = every + 1;
+        assert!(chain.snapshot_due());
+        chain.start_snapshot_save().unwrap();
+        assert!(
+            chain.queued.is_some(),
+            "the snapshot waited for the running save"
+        );
+        drop(release);
+        chain.finish_save(true).unwrap();
+        assert!(chain.saving.is_some(), "the snapshot's save did not start");
+        chain.finish_save(true).unwrap();
+        assert_eq!(chain.saved, every);
+        assert!(!chain.snapshot_due());
+        assert_eq!(store.load().unwrap().unwrap().0, every + 1);
+        assert!(chain.state.is_empty());
+        let key = flat::physical_key("evm", &writes[0].key).1;
+        assert_eq!(chain.state.row(&key).unwrap(), want.row(&key).unwrap());
+        drop((chain, recorder));
         fs::remove_dir_all(&dir).unwrap();
     }
 

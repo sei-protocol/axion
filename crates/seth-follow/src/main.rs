@@ -52,6 +52,8 @@ use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::prelude::*;
 
 mod admission;
+#[cfg(test)]
+mod bench;
 mod changelog;
 mod cpus;
 mod disk;

@@ -118,6 +118,9 @@ pub struct Follower<E> {
     /// Why receiving a road past `ahead` failed, returned once `ahead` is
     /// delivered.
     failed: Option<Error>,
+    /// When the last call to [`Follower::next`] that found no road ahead
+    /// received one.
+    arrived: Option<std::time::Instant>,
 }
 
 impl<E> Drop for Follower<E> {
@@ -144,6 +147,7 @@ impl<E: Epochs> Follower<E> {
             ahead: VecDeque::new(),
             pending: None,
             failed: None,
+            arrived: None,
         })
     }
 
@@ -153,9 +157,10 @@ impl<E: Epochs> Follower<E> {
         self
     }
 
-    /// The roads finalised whose lane blocks are fetching or fetched.
-    pub fn prefetched(&self) -> usize {
-        self.ahead.len() + usize::from(self.pending.is_some())
+    /// When the last call to [`Follower::next`] received the road it waited
+    /// on, if it found none ahead; it then waited only for lane blocks.
+    pub fn arrived(&mut self) -> Option<std::time::Instant> {
+        self.arrived.take()
     }
 
     /// Returns the next road block once it and all its lane blocks verify,
@@ -172,6 +177,7 @@ impl<E: Epochs> Follower<E> {
                     return Err(error);
                 }
                 let road = self.recv_road().await?;
+                self.arrived = Some(std::time::Instant::now());
                 self.queue(road);
                 continue;
             };

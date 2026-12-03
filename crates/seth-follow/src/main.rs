@@ -321,19 +321,20 @@ impl Chain {
                 let next = self.sealer.in_place_scope(|scope| {
                     scope.spawn(|_| accounts = Some(Accounts::of(plan.pending())));
                     Planned::of(next, |next| {
-                        let ((seal, sealing), (next, planning)) = seal_and_plan(
-                            &*self.engine,
-                            &self.sealer,
-                            &self.state,
-                            &self.network,
-                            &self.tip,
-                            &plan,
-                            next,
-                        );
+                        let ((seal, sealing, sealed_at), (next, planning, planned_at)) =
+                            seal_and_plan(
+                                &*self.engine,
+                                &self.sealer,
+                                &self.state,
+                                &self.network,
+                                &self.tip,
+                                &plan,
+                                next,
+                            );
                         Metrics::add_nanos(&METRICS.seal_nanos, sealing);
                         Metrics::add_nanos(&METRICS.plan_nanos, planning);
-                        let waited = sealing.abs_diff(planning);
-                        let waiting = if sealing > planning {
+                        let waited = sealed_at.abs_diff(planned_at);
+                        let waiting = if sealed_at > planned_at {
                             &METRICS.plan_seal_wait_nanos
                         } else {
                             &METRICS.seal_plan_wait_nanos
@@ -904,14 +905,11 @@ async fn decode_roads<E: Epochs + Send + 'static>(
     roads: mpsc::Sender<Result<Fetched>>,
 ) {
     loop {
-        let waiting = if follower.prefetched() == 0 {
-            &METRICS.decode_road_wait_nanos
-        } else {
-            &METRICS.decode_blocks_wait_nanos
-        };
         let started = Instant::now();
         let fetched = tokio::time::timeout(STALL, follower.next()).await;
-        Metrics::add_nanos(waiting, started.elapsed());
+        let arrived = follower.arrived().unwrap_or(started);
+        Metrics::add_nanos(&METRICS.decode_road_wait_nanos, arrived - started);
+        Metrics::add_nanos(&METRICS.decode_blocks_wait_nanos, arrived.elapsed());
         let block = match fetched {
             Ok(road) => road.and_then(|road| {
                 let index = road.road.index();

@@ -218,7 +218,7 @@ struct Chain {
     state: FlatState,
     tip: Tip,
     /// Road `next - 1` as the RPC serves it, if it executed or was recorded.
-    head: Option<Road>,
+    head: Option<Arc<Road>>,
     /// The time of `head` in Unix nanoseconds. Only whole seconds after a
     /// restart, until the next road executes: the store keeps no more.
     head_nanos: u64,
@@ -308,31 +308,40 @@ impl Chain {
         let executing = next.as_ref().map(|next| next.block().height);
         let _span = self.span("seal", index, executing).entered();
         let sealing = Instant::now();
+        // The admission view's rows build on the sealer, beside the seal.
         let (sealed, next) = match (plan, next) {
             (Ok(plan), Some(next)) => {
-                let mut sealed = None;
-                let next = Planned::of(next, |next| {
-                    let ((seal, sealing), (next, planning)) = seal_and_plan(
-                        &*self.engine,
-                        &self.sealer,
-                        &self.state,
-                        &self.network,
-                        &self.tip,
-                        &plan,
-                        next,
-                    );
-                    Metrics::add_nanos(&METRICS.seal_nanos, sealing);
-                    Metrics::add_nanos(&METRICS.plan_nanos, planning);
-                    sealed = Some(seal);
-                    next
+                let (mut sealed, mut accounts) = (None, None);
+                let next = self.sealer.in_place_scope(|scope| {
+                    scope.spawn(|_| accounts = Some(Accounts::of(plan.pending())));
+                    Planned::of(next, |next| {
+                        let ((seal, sealing), (next, planning)) = seal_and_plan(
+                            &*self.engine,
+                            &self.sealer,
+                            &self.state,
+                            &self.network,
+                            &self.tip,
+                            &plan,
+                            next,
+                        );
+                        Metrics::add_nanos(&METRICS.seal_nanos, sealing);
+                        Metrics::add_nanos(&METRICS.plan_nanos, planning);
+                        sealed = Some(seal);
+                        next
+                    })
                 });
-                (sealed.expect("sealed").map(|seal| (plan, seal)), Some(next))
+                let accounts = accounts.expect("accounts");
+                let sealed = sealed.expect("sealed").map(|seal| (plan, seal, accounts));
+                (sealed, Some(next))
             }
             (Ok(plan), None) => {
-                let seal = seal(&self.state, &self.network, &self.tip, &plan);
+                let (seal, accounts) = self.sealer.join(
+                    || seal(&self.state, &self.network, &self.tip, &plan),
+                    || Accounts::of(plan.pending()),
+                );
                 Metrics::add_nanos(&METRICS.commit_nanos, sealing.elapsed());
                 Metrics::add_nanos(&METRICS.seal_nanos, sealing.elapsed());
-                (seal.map(|seal| (plan, seal)), None)
+                (seal.map(|seal| (plan, seal, accounts)), None)
             }
             (Err(e), _) => (Err(e), None),
         };
@@ -357,7 +366,7 @@ impl Chain {
             (self.next, self.checked, self.tip) = (next, checked, tip);
             (self.computed, self.state, self.saved) = (computed, state, next - 1);
             self.published.reset(&self.state, next);
-            self.head = store.road(next - 1)?;
+            self.head = store.road(next - 1)?.map(Arc::new);
             self.head_nanos = self
                 .head
                 .as_ref()
@@ -381,9 +390,9 @@ impl Chain {
         let _span = self.span("commit", index, None).entered();
         let parent_hash = self.tip.block_hash;
         let mut accounts = Accounts::default();
-        let executed = match plan.and_then(|(plan, seal)| {
+        let executed = match plan.and_then(|(plan, seal, of_plan)| {
             let started = Instant::now();
-            accounts = Accounts::of(plan.pending());
+            accounts = of_plan;
             let applying = Instant::now();
             let executed = apply(&mut self.state, plan, seal);
             Metrics::add_nanos(&METRICS.apply_nanos, applying.elapsed());
@@ -418,11 +427,11 @@ impl Chain {
         let (rows, deleted) = self.state.held();
         METRICS.held_rows.store(rows as u64, Relaxed);
         METRICS.held_deleted.store(deleted as u64, Relaxed);
-        let output = executed.output;
+        let mut output = executed.output;
         // Only the executed transactions are in the block.
         METRICS.txs.fetch_add(output.receipts.len() as u64, Relaxed);
         let txs = output.take_executed(&mut txs);
-        let receipts = output.receipts;
+        let receipts = std::mem::take(&mut output.receipts);
         let road = Road {
             number: index,
             hash: block_hash,
@@ -441,8 +450,8 @@ impl Chain {
             receipts,
         };
         self.tip = executed.tip;
-        self.head = Some(road);
         self.head_nanos = time_nanos;
+        drop_apart((output, self.head.replace(Arc::new(road))));
         self.computed.insert(
             index,
             Computed {
@@ -467,7 +476,7 @@ impl Chain {
     /// The last executed road to record for the RPC's history, with its
     /// recorder and the first road to keep. It is queued once the chain is
     /// released, as the recorder may wait for room.
-    fn head_record(&self) -> Option<(Arc<Recorder>, Road, u64)> {
+    fn head_record(&self) -> Option<(Arc<Recorder>, Arc<Road>, u64)> {
         let (Some(recorder), Some(road)) = (&self.recorder, &self.head) else {
             return None;
         };
@@ -930,6 +939,22 @@ fn recoverer() -> std::result::Result<Arc<ThreadPool>, String> {
         .map_err(|e| format!("recovering threads: {e}"))
 }
 
+/// Roads' leftovers the drop thread may fall behind by.
+const DROPS_AHEAD: usize = 4;
+
+/// Drops `value` on a bulk thread, so freeing a road's outputs does not hold
+/// up the next road. It drops in place while that thread is behind.
+fn drop_apart<T: Send + 'static>(value: T) {
+    static DROPS: std::sync::OnceLock<std::sync::mpsc::SyncSender<Box<dyn Send>>> =
+        std::sync::OnceLock::new();
+    let drops = DROPS.get_or_init(|| {
+        let (drops, dropped) = std::sync::mpsc::sync_channel(DROPS_AHEAD);
+        priority::spawn("drop", move || dropped.into_iter().for_each(drop));
+        drops
+    });
+    let _ = drops.try_send(Box::new(value));
+}
+
 /// Decodes `block` on `recoverer`, so recovering the senders `known` lacks
 /// leaves the pool that executes the road before it alone.
 fn decode_apart(
@@ -954,7 +979,7 @@ struct Planned<P = Plan> {
 }
 
 /// A road executed and hashed on the chain, not yet applied to it.
-type Sealed = Planned<(Plan, Seal)>;
+type Sealed = Planned<(Plan, Seal, Accounts)>;
 
 impl Planned {
     /// Times `plan` executing `road`.
@@ -2433,7 +2458,7 @@ fn log_rejected(road: u64, txs: usize, output: &BlockOutput, gas_limit: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::tests::road;
+    use crate::history::tests::{road, shared};
     use crate::storage::{History, Retention, State};
     use crate::store::RedbStore;
     use seth_giga::block::decode;
@@ -2693,7 +2718,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let store = RedbStore::open(&dir, Retention::ALL).unwrap();
-        store.record(&[road(7)], 0).unwrap();
+        store.record(&shared(&[road(7)]), 0).unwrap();
         let mut chain = chain();
         chain.store = Some(Arc::new(store));
         let reads = || {
@@ -3375,7 +3400,9 @@ mod tests {
         // Road 12 was recorded before a restart that resumed at road 9.
         let (eight, twelve) = (road(8), road(12));
         for road in [&road(7), &eight, &twelve] {
-            store.record(std::slice::from_ref(road), 0).unwrap();
+            store
+                .record(&shared(std::slice::from_ref(road)), 0)
+                .unwrap();
         }
         let mut chain = chain();
         (chain.store, chain.network.gas_limit) =
@@ -3768,7 +3795,7 @@ mod tests {
 
         let mut chain = chain();
         let head = road(8);
-        chain.head = Some(head.clone());
+        chain.head = Some(Arc::new(head.clone()));
         assert_eq!(chain.head().timestamp, head.timestamp);
         assert_eq!(chain.block(8).as_deref(), Some(&head));
         assert_eq!(chain.block_by_hash(&head.hash).as_deref(), Some(&head));
@@ -4268,7 +4295,7 @@ mod tests {
     struct Held(Mutex<std::sync::mpsc::Receiver<()>>);
 
     impl History for Held {
-        fn record(&self, _: &[Road], _: u64) -> storage::Result<()> {
+        fn record(&self, _: &[Arc<Road>], _: u64) -> storage::Result<()> {
             let _ = self.0.lock().unwrap().recv();
             Ok(())
         }
@@ -4305,7 +4332,7 @@ mod tests {
         chain.store = Some(store.clone());
         chain.recorder = Some(recorder.clone());
         let saved = chain.saved;
-        recorder.push(road(chain.next - 1), 0).unwrap();
+        recorder.push(Arc::new(road(chain.next - 1)), 0).unwrap();
         let rpc = Rpc::new(chain);
         save_head(&rpc, Some(Instant::now())).await.unwrap();
         assert!(
@@ -4348,7 +4375,7 @@ mod tests {
         let mut chain = chain();
         chain.store = Some(store.clone());
         chain.recorder = Some(recorder.clone());
-        recorder.push(road(chain.next - 1), 0).unwrap();
+        recorder.push(Arc::new(road(chain.next - 1)), 0).unwrap();
         chain.start_save();
         let head = chain.next;
         let rpc = Rpc::new(chain);
@@ -4382,7 +4409,7 @@ mod tests {
         let (due, sealed) = upgrade_due(&mut chain);
         chain.store = Some(store.clone());
         chain.recorder = Some(recorder.clone());
-        recorder.push(road(chain.next - 1), 0).unwrap();
+        recorder.push(Arc::new(road(chain.next - 1)), 0).unwrap();
         let (head, tip) = (chain.next, chain.tip);
         let rpc = Rpc::new(chain);
         let halted = tokio::spawn({
@@ -4494,7 +4521,7 @@ mod tests {
         let roads: Vec<_> = (2..=5).map(road).collect();
         for road in &roads {
             store
-                .record(std::slice::from_ref(road), road.number)
+                .record(&shared(std::slice::from_ref(road)), road.number)
                 .unwrap();
         }
         for road in &roads {
@@ -4527,7 +4554,7 @@ mod tests {
                 ..road(seed)
             };
             let store = RedbStore::open(&dir, Retention::ALL).unwrap();
-            store.record(&[road], 0).unwrap();
+            store.record(&shared(&[road]), 0).unwrap();
         };
         record(1, 1);
         record(2, 4_320_000);
@@ -4550,7 +4577,7 @@ mod tests {
         let before = recorded();
         let roads: Vec<_> = (2..=5).map(road).collect();
         for road in &roads {
-            recorder.push(road.clone(), 4).unwrap();
+            recorder.push(Arc::new(road.clone()), 4).unwrap();
             // Roads below 4 may be pruned as soon as they are written.
             if road.number >= 4 {
                 assert!(
@@ -4591,17 +4618,17 @@ mod tests {
             chain.recorder = Some(recorder.clone());
             // Sixteen roads, which the recorder makes durable itself.
             for number in 2..=17 {
-                recorder.push(road(number), 0).unwrap();
+                recorder.push(Arc::new(road(number)), 0).unwrap();
             }
             recorder.flush().unwrap();
             if env::var_os(SAVE).is_some() {
                 // Roads only the save makes durable.
                 for number in 18..=20 {
-                    recorder.push(road(number), 0).unwrap();
+                    recorder.push(Arc::new(road(number)), 0).unwrap();
                 }
                 chain.save().unwrap();
             }
-            recorder.push(road(21), 0).unwrap();
+            recorder.push(Arc::new(road(21)), 0).unwrap();
             recorder.flush().unwrap();
             std::process::abort();
         }

@@ -27,22 +27,7 @@ if [[ -n ${SPECS_DIR:-} ]]; then
 	args+=(-vectors "$SPECS_DIR/vectors/03-evm-only-execution.json")
 fi
 (cd "$sei_chain" && go run "$pkg" "${args[@]}")
-# sei-chain may not have the staking API that the staking calls use yet. Only
-# that API being missing skips them; any other build failure fails the run.
-staking_calls=1
-if ! probe=$(cd "$sei_chain" && go build -o /dev/null "$pkg/stakingapi" 2>&1); then
-	if [[ $probe != *"has no field or method ClosingEpoch"* ]]; then
-		echo "$probe" >&2
-		exit 1
-	fi
-	staking_calls=0
-	if [[ -n ${GITHUB_ACTIONS:-} ]]; then
-		echo "::notice title=Staking calls skipped::this sei-chain has no BlockContext.ClosingEpoch"
-	fi
-fi
-if ((staking_calls)); then
-	(cd "$sei_chain" && go run "$pkg/stakingcalls" -seed "$seed" -count "$count" >"$out/staking-calls.json")
-fi
+(cd "$sei_chain" && go run "$pkg/stakingcalls" -seed "$seed" -count "$count" >"$out/staking-calls.json")
 {
 	echo "seed $seed, count $count"
 	status=0
@@ -51,10 +36,6 @@ fi
 		cargo run -q --release -p seth-parity -- "$out/sei-chain.json" "$engine" || status=1
 	done
 	echo "staking calls and EndBlock"
-	if ((staking_calls)); then
-		STAKING_CALLS=$out/staking-calls.json cargo test -q --release -p seth-gov --test staking calls_match_sei_chain 2>&1 || status=1
-	else
-		echo "skipped: this sei-chain has no BlockContext.ClosingEpoch, which the staking calls need"
-	fi
+	STAKING_CALLS=$out/staking-calls.json cargo test -q --release -p seth-gov --test staking calls_match_sei_chain 2>&1 || status=1
 	exit $status
 } | tee "$out/report.txt"

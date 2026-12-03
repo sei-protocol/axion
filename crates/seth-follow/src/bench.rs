@@ -109,6 +109,7 @@ fn bench_chain(state: FlatState, store: Option<Arc<RedbStore>>) -> Chain {
         sealer: sealer().unwrap(),
         recovering: Recovering::new(recoverer.clone()),
         recoverer,
+        saved_rows: SavedRows::default(),
         saved: 0,
         saved_checked: 0,
         saving: None,

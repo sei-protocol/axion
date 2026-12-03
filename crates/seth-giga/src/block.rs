@@ -158,6 +158,11 @@ impl Decoded {
     pub fn block(&self) -> &Block {
         &self.block
     }
+
+    /// The decoded transactions, none if the block failed to decode.
+    pub fn txs(&self) -> &[DecodedTx] {
+        self.txs.as_deref().unwrap_or_default()
+    }
 }
 
 /// Decodes `block`'s transactions for [`plan`]. It needs no state, so it

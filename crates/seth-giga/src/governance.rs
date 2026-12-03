@@ -33,11 +33,13 @@ struct File {
     #[serde(default)]
     validators: Vec<Validator>,
     evm_governance: Option<Config>,
+    evm_staking: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
 struct Validator {
     evm_voter: Option<String>,
+    evm_stake: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -74,6 +76,12 @@ pub fn from_autobahn(
     test_upgrades: bool,
 ) -> Result<Option<Governance>, String> {
     let file: File = serde_json::from_slice(autobahn).map_err(|e| e.to_string())?;
+    if file.evm_staking.is_some() {
+        return Err("evm_staking is not supported".into());
+    }
+    if file.validators.iter().any(|v| v.evm_stake.is_some()) {
+        return Err("a validator sets evm_stake without evm_staking".into());
+    }
     let Some(config) = file.evm_governance else {
         if file.validators.iter().any(|v| v.evm_voter.is_some()) {
             return Err("a validator sets evm_voter without evm_governance".into());
@@ -372,6 +380,8 @@ mod tests {
                 [A, B],
             ),
             autobahn(&GOVERNANCE.replace("\"v6.8\"", "\"v6.7\""), [A, B]),
+            r#"{"evm_staking":{}}"#.into(),
+            r#"{"validators":[{"evm_stake":{}}]}"#.into(),
         ] {
             assert!(
                 from_autobahn(bad.as_bytes(), RELEASE_NAMES, vec![], false).is_err(),

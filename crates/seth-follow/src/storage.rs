@@ -116,15 +116,6 @@ pub trait History: Send + Sync {
     /// The recorded road holding transaction `hash`, and its index there.
     fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>>;
 
-    /// The latest road holding each of `hashes`, as [`History::tx`] finds it,
-    /// without decoding the roads.
-    fn tx_roads(&self, hashes: &[[u8; 32]]) -> Result<Vec<Option<u64>>> {
-        hashes
-            .iter()
-            .map(|hash| Ok(self.tx(hash)?.map(|(road, _)| road.number)))
-            .collect()
-    }
-
     /// Makes every road recorded so far durable.
     fn sync(&self) -> Result<()>;
 }
@@ -217,10 +208,6 @@ impl<S: Send + Sync, H: History> History for Split<S, H> {
 
     fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>> {
         self.1.tx(hash)
-    }
-
-    fn tx_roads(&self, hashes: &[[u8; 32]]) -> Result<Vec<Option<u64>>> {
-        self.1.tx_roads(hashes)
     }
 
     fn sync(&self) -> Result<()> {

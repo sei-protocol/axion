@@ -153,7 +153,7 @@ These are the rates each client reached on this ladder, not absolute limits: the
 
 ### Giga SLO
 
-The ladder scored against the platform's Giga SLOs (`clusters/prod/monitoring/alerts/giga/slo.yaml` in platform `20f0f1f`). seid's execution finality SLO needs 99% of lane blocks executed within 250 ms of creation, from the `tendermint_internal_autobahn_data_latency` histogram. Seth has no such histogram. Its proxy is the mean time from lane block to CommitQC (`seth_validator_lane_final_seconds_total`) plus the mean execute time per road (`seth_follow_execute_seconds_total`). A mean leaves out the queue before execution, so the proxy can show only a clear pass or a clear fail. The Seth proxy comes from the main ladder (`5a35e191`); on transfer-noop, transfer and ERC20 the `dd80706b` pass differs by at most 0.006 s.
+The ladder scored against the platform's Giga SLOs (`clusters/prod/monitoring/alerts/giga/slo.yaml` in platform `20f0f1f`). seid's execution finality SLO needs 99% of lane blocks executed within 250 ms of creation, from the `tendermint_internal_autobahn_data_latency` histogram. Seth records the same histogram as `seth_follow_latency_seconds`, but the ladder below predates it, so its Seth column uses a proxy: the mean time from lane block to CommitQC (`seth_validator_lane_final_seconds_total`) plus the mean execute time per road (`seth_follow_execute_seconds_total`). A mean leaves out the queue before execution, so the proxy can show only a clear pass or a clear fail. The Seth proxy comes from the main ladder (`5a35e191`); on transfer-noop, transfer and ERC20 the `dd80706b` pass differs by at most 0.006 s.
 
 | Workload | seid: lane blocks within 250 ms | Seth proxy mean |
 | --- | --- | --- |

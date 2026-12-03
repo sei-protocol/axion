@@ -2,7 +2,7 @@
 //! waiting road in one write, indexes their transactions on another, and
 //! serves the roads not indexed yet.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::mem;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -177,16 +177,6 @@ impl Recorder {
     /// finds every transaction this does not.
     pub fn tx(&self, hash: &[u8; 32]) -> Option<(Road, usize)> {
         self.find(|road| road.receipts.iter().position(|r| r.tx_hash == *hash))
-    }
-
-    /// Adds the transaction hashes of the queued roads below `below`.
-    pub fn tx_hashes(&self, below: u64, hashes: &mut HashSet<[u8; 32]>) {
-        let queue = self.shared.lock();
-        let receipts = queue
-            .roads()
-            .filter(|road| road.number < below)
-            .flat_map(|road| &road.receipts);
-        hashes.extend(receipts.map(|r| r.tx_hash));
     }
 
     fn find<T>(&self, matches: impl Fn(&Road) -> Option<T>) -> Option<(Road, T)> {

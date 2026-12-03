@@ -337,6 +337,43 @@ pub fn verify_commit_qc(qc: &CommitQc, ep: &Epoch) -> Result<RoadBlockHeader> {
     Ok(signed.header.unwrap())
 }
 
+/// The index of the road after `parent`, or `ep`'s first road for none.
+fn next_road(ep: &Epoch, parent: Option<&RoadBlockHeader>) -> Result<u64> {
+    match parent {
+        None => Ok(ep.first_road),
+        Some(h) => req(h.index, "index")?
+            .checked_add(1)
+            .ok_or_else(|| Error::new("road index overflows")),
+    }
+}
+
+/// Checks that `header` follows `parent`, the header of the previous road's
+/// CommitQC, or `None` for the first road of the chain: it names `parent`'s
+/// hash, sits at the road after it, and starts each lane of `ep` where
+/// `parent` stopped.
+pub fn check_parent(
+    header: &RoadBlockHeader,
+    ep: &Epoch,
+    parent: Option<&RoadBlockHeader>,
+) -> Result<()> {
+    if header.parent_hash != parent.map(|h| hash(h).to_vec()) {
+        bail!("road block does not name the previous road as its parent");
+    }
+    let index = next_road(ep, parent)?;
+    if header.index != Some(index) {
+        bail!("road block at {:?}, want {index}", header.index);
+    }
+    for m in ep.committee.members() {
+        let lane = (m.key, m.joined);
+        let (first, _, _) = lane_range(Some(header), lane)?;
+        let (_, next, _) = lane_range(parent, lane)?;
+        if first != next {
+            bail!("lane range starts at {first}, want {next}");
+        }
+    }
+    Ok(())
+}
+
 /// Verifies a FullCommitQC and that its headers are the lane blocks it finalises.
 pub fn verify_full_commit_qc(f: &FullCommitQc, ep: &Epoch) -> Result<Road> {
     let qc = req(f.qc.as_ref(), "qc")?;
@@ -603,6 +640,26 @@ pub fn verify_prepare_qc(q: &PrepareQc, ep: &Epoch) -> Result<View> {
     Ok(view)
 }
 
+/// Verifies a PrepareQC whose header follows `parent` (see [`check_parent`])
+/// and returns the view it was formed in.
+pub fn verify_prepare_qc_with_parent(
+    q: &PrepareQc,
+    ep: &Epoch,
+    parent: Option<&RoadBlockHeader>,
+) -> Result<View> {
+    let view = verify_prepare_qc(q, ep)?;
+    check_parent(&prepared_header(q)?, ep, parent)?;
+    Ok(view)
+}
+
+/// The road block header `q` prepares, in canonical form.
+fn prepared_header(q: &PrepareQc) -> Result<RoadBlockHeader> {
+    road_header(req(
+        req(q.vote.as_ref(), "vote")?.header.as_ref(),
+        "header",
+    )?)
+}
+
 /// Verifies a signed timeout vote and returns its signer, view and the view
 /// number of the latest PrepareQC it claims.
 fn timeout_vote(v: &SignedTimeoutVote, ep: &Epoch) -> Result<([u8; 32], View, Option<u64>)> {
@@ -658,9 +715,15 @@ pub fn verify_full_timeout_vote(v: &FullTimeoutVote, ep: &Epoch) -> Result<([u8;
     Ok((signer, view))
 }
 
-/// Verifies a TimeoutQC for road `index`, the one after the last CommitQC,
-/// and returns its view.
-pub fn verify_timeout_qc(q: &TimeoutQc, ep: &Epoch, index: u64) -> Result<View> {
+/// Verifies a TimeoutQC for the road after `parent`, the header of the last
+/// CommitQC, and returns its view. The PrepareQC it holds must follow
+/// `parent`, as the reproposal re-signs its header.
+pub fn verify_timeout_qc(
+    q: &TimeoutQc,
+    ep: &Epoch,
+    parent: Option<&RoadBlockHeader>,
+) -> Result<View> {
+    let index = next_road(ep, parent)?;
     let c = &ep.committee;
     if q.votes.is_empty() || q.votes.len() > c.members().len() {
         bail!("timeout QC of {} votes", q.votes.len());
@@ -687,6 +750,9 @@ pub fn verify_timeout_qc(q: &TimeoutQc, ep: &Epoch, index: u64) -> Result<View> 
         bail!("timeout weight {weight} below quorum {}", c.quorum());
     }
     latest_prepare_qc(&q.latest_prepare_qc, latest, view, ep)?;
+    if let Some(qc) = &q.latest_prepare_qc {
+        check_parent(&prepared_header(qc)?, ep, parent)?;
+    }
     Ok(view)
 }
 
@@ -881,9 +947,7 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     {
         bail!("proposal timestamp outside the view's range");
     }
-    if header.parent_hash != vs.committed.map(|h| hash(h).to_vec()) {
-        bail!("proposal does not name the committed road as its parent");
-    }
+    check_parent(header, ep, vs.committed)?;
     let sig = req(signed.sig.as_ref(), "sig")?;
     let signer = key(&sig.key)?;
     if signer != c.leader(view.index, view.number) {
@@ -899,7 +963,7 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     }
     check_lane_qc_headers(p)?;
     let timeout = match &p.timeout_qc {
-        Some(q) => Some((q, verify_timeout_qc(q, ep, view.index)?)),
+        Some(q) => Some((q, verify_timeout_qc(q, ep, vs.committed)?)),
         None => None,
     };
     if timeout.map(|t| t.1) != vs.timeout {
@@ -921,10 +985,6 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     for m in c.members() {
         let lane = (m.key, m.joined);
         let (first, next, last) = lane_range(Some(header), lane)?;
-        let (_, prev_next, _) = lane_range(vs.committed, lane)?;
-        if first != prev_next {
-            bail!("lane range starts at {first}, want {prev_next}");
-        }
         if next - first > MAX_LANE_RANGE {
             bail!("lane range of {} blocks", next - first);
         }
@@ -1275,6 +1335,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn checks_a_road_against_its_parent() {
+        let key = [3; 32];
+        let ep = Epoch {
+            index: 0,
+            first_road: 5,
+            next_road: 10,
+            committee: Committee::new(vec![Member {
+                key,
+                joined: 0,
+                weight: 1,
+            }])
+            .unwrap(),
+        };
+        let road = |index, parent: Option<&RoadBlockHeader>, first, next| RoadBlockHeader {
+            index: Some(index),
+            parent_hash: parent.map(|h| hash(h).to_vec()),
+            lane_ranges: vec![LaneRange {
+                first: Some(first),
+                next: Some(next),
+                last_hash: Some(vec![1; 32]),
+                lane_id: Some(crate::autobahn::LaneId {
+                    validator: Some(PublicKey {
+                        ed25519: Some(key.to_vec()),
+                    }),
+                    joined: Some(0),
+                }),
+            }],
+            ..RoadBlockHeader::default()
+        };
+        let first = road(5, None, 0, 2);
+        check_parent(&first, &ep, None).unwrap();
+        check_parent(&road(6, Some(&first), 2, 3), &ep, Some(&first)).unwrap();
+        for (header, parent) in [
+            (road(6, None, 0, 2), None),
+            (road(5, None, 1, 2), None),
+            (road(7, Some(&first), 2, 3), Some(&first)),
+            (road(6, Some(&first), 1, 3), Some(&first)),
+            (road(6, Some(&first), 3, 4), Some(&first)),
+            (road(6, None, 2, 3), Some(&first)),
+            (first.clone(), Some(&first)),
+        ] {
+            assert!(check_parent(&header, &ep, parent).is_err(), "{header:?}");
+        }
+    }
+
+    #[test]
     fn verifies_vote_signers_by_members_only() {
         let seed = [7; 32];
         let key = ed25519::public(&seed);
@@ -1554,8 +1660,12 @@ pub(crate) mod tests {
         let Consensus::TimeoutQc(tqc) = msg("TimeoutQC") else {
             panic!()
         };
-        assert_eq!(verify_timeout_qc(&tqc, &ep, view.index).unwrap(), view);
-        assert!(verify_timeout_qc(&tqc, &ep, view.index + 1).is_err());
+        assert_eq!(verify_timeout_qc(&tqc, &ep, None).unwrap(), view);
+        let earlier = RoadBlockHeader {
+            index: Some(view.index),
+            ..RoadBlockHeader::default()
+        };
+        assert!(verify_timeout_qc(&tqc, &ep, Some(&earlier)).is_err());
 
         let Consensus::Proposal(rp) = msg("Reproposal") else {
             panic!()

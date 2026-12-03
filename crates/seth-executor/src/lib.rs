@@ -23,7 +23,7 @@ use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, s
 use seth_types::{BlockContext, OrderedBlock};
 
 pub use revm::state::AccountInfo;
-pub use seth_engine::{NoNatives, SpecId, StateReadError};
+pub use seth_engine::{NoNatives, Refusal, Rejection, SpecId, StateReadError};
 pub use seth_evm_tx::{DecodedTx, Path, Signed, RECOVERED};
 
 // Below these sizes, sender recovery and lattice hashing stay on the
@@ -990,6 +990,8 @@ pub struct BlockOutput {
     pub gas_used: u64,
     pub writes: Vec<flat::Write>,
     pub evm_lattice: [u8; 32],
+    /// The transactions the block rejected without running them, in order.
+    pub rejected: Vec<Rejected>,
 }
 
 impl BlockOutput {
@@ -1085,6 +1087,7 @@ pub fn execute_block_over(
         gas_used: planned.gas_used,
         evm_lattice: state.checksum(),
         writes: planned.writes,
+        rejected: planned.rejected,
     })
 }
 
@@ -1094,6 +1097,18 @@ pub struct Planned {
     pub receipts: Vec<Receipt>,
     pub gas_used: u64,
     pub writes: Vec<flat::Write>,
+    /// The transactions the block rejected without running them, in order.
+    pub rejected: Vec<Rejected>,
+}
+
+/// A transaction a block rejected without running it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejected {
+    pub hash: [u8; 32],
+    pub sender: [u8; 20],
+    pub nonce: u64,
+    pub gas_limit: u64,
+    pub refusal: Refusal,
 }
 
 /// Executes `block` on `state` without changing it.
@@ -1187,13 +1202,12 @@ pub fn plan_decoded(
     };
     let pre = WithAbsent { state, absent };
     let begun = seth_engine::begin_block(&env, &pre, natives).map_err(BlockError::Engine)?;
-    let over = Overlay {
+    let start = Overlay {
         base: &pre,
         changes: &begun,
     };
-    let start: &dyn PreState = if begun.is_empty() { &pre } else { &over };
     let mut output = engine
-        .execute(&env, decoded, start, natives)
+        .execute(&env, decoded, &start, natives)
         .map_err(BlockError::Engine)?;
     let changes = seth_engine::merge(begun, std::mem::take(&mut output.changes));
     let over = Overlay {
@@ -1223,7 +1237,7 @@ pub fn plan_decoded(
         |(index, ((tx, outcome), cumulative)): (usize, ((&DecodedTx, &Outcome), &u64))| {
             let effective = effective_gas_price(tx, env.base_fee);
             match outcome {
-                Outcome::Rejected | Outcome::Stale => {
+                Outcome::Rejected(_) | Outcome::Stale(_) => {
                     stale(tx, index as u64, *cumulative, effective)
                 }
                 Outcome::Executed(result) => {
@@ -1248,15 +1262,17 @@ pub fn plan_decoded(
             .map(to_receipt)
             .collect()
     };
+    let rejected = rejected(decoded, &output.outcomes);
     // Only a rejected transaction that is not stale has no receipt.
     let mut outcomes = output.outcomes.iter();
-    receipts.retain(|_| !matches!(outcomes.next(), Some(Outcome::Rejected)));
+    receipts.retain(|_| !matches!(outcomes.next(), Some(Outcome::Rejected(_))));
     let writes = diff_writes(state, absent, &output.changes)?;
     rayon::spawn(move || drop(output));
     Ok(Planned {
         receipts,
         gas_used: cumulative,
         writes,
+        rejected,
     })
 }
 
@@ -1323,19 +1339,40 @@ fn invalid(index: usize, tx: &DecodedTx, reason: InvalidTx) -> BlockError {
     }
 }
 
+/// The transactions of `decoded` that `outcomes` rejected.
+fn rejected(decoded: &[DecodedTx], outcomes: &[Outcome]) -> Vec<Rejected> {
+    decoded
+        .iter()
+        .zip(outcomes)
+        .filter_map(|(tx, outcome)| {
+            let refusal = match outcome {
+                Outcome::Rejected(refusal) | Outcome::Stale(refusal) => refusal.clone(),
+                Outcome::Executed(_) => return None,
+            };
+            Some(Rejected {
+                hash: tx.hash,
+                sender: tx.sender,
+                nonce: tx.nonce(),
+                gas_limit: tx.gas_limit(),
+                refusal,
+            })
+        })
+        .collect()
+}
+
 /// Leaves a stale transaction without a receipt when its hash already has
 /// one earlier in the block.
 fn drop_repeated_stale(decoded: &[DecodedTx], outcomes: &mut [Outcome]) {
-    if !outcomes.iter().any(|o| matches!(o, Outcome::Stale)) {
+    if !outcomes.iter().any(|o| matches!(o, Outcome::Stale(_))) {
         return;
     }
     let mut receipted = map::HashSet::<[u8; 32]>::default();
     for (tx, outcome) in decoded.iter().zip(outcomes) {
         match outcome {
-            Outcome::Rejected => {}
-            Outcome::Stale => {
+            Outcome::Rejected(_) => {}
+            Outcome::Stale(refusal) => {
                 if !receipted.insert(tx.hash) {
-                    *outcome = Outcome::Rejected;
+                    *outcome = Outcome::Rejected(refusal.clone());
                 }
             }
             Outcome::Executed(_) => {
@@ -2296,6 +2333,23 @@ mod tests {
                 assert_eq!((receipt.gas_used, receipt.tx_index), (0, 0));
             }
         }
+    }
+
+    #[test]
+    fn a_stale_transaction_over_the_block_gas_is_refused_for_gas() {
+        let (raw, sender) = signed_transfer();
+        let mut state =
+            FlatState::with_account(0, sender, U256::from(1_000_000u64), 1, Vec::new(), [])
+                .expect("state");
+        let mut block = block(vec![raw]);
+        block.context.gas_limit = 20_999;
+        let chain = ChainSpec {
+            chain_id: 713_715,
+            spec: SpecId::PRAGUE,
+        };
+        let output = execute_block(&mut state, &block, &chain).expect("rejection");
+        assert_eq!(output.receipts.len(), 1);
+        assert_eq!(output.rejected[0].refusal, Refusal::GasLimitReached);
     }
 
     #[test]

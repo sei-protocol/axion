@@ -304,31 +304,40 @@ impl Chain {
         let executing = next.as_ref().map(|next| next.block().height);
         let _span = self.span("seal", index, executing).entered();
         let sealing = Instant::now();
+        // The admission view's rows build on the sealer, beside the seal.
         let (sealed, next) = match (plan, next) {
             (Ok(plan), Some(next)) => {
-                let mut sealed = None;
-                let next = Planned::of(next, |next| {
-                    let ((seal, sealing), (next, planning)) = seal_and_plan(
-                        &*self.engine,
-                        &self.sealer,
-                        &self.state,
-                        &self.network,
-                        &self.tip,
-                        &plan,
-                        next,
-                    );
-                    Metrics::add_nanos(&METRICS.seal_nanos, sealing);
-                    Metrics::add_nanos(&METRICS.plan_nanos, planning);
-                    sealed = Some(seal);
-                    next
+                let (mut sealed, mut accounts) = (None, None);
+                let next = self.sealer.in_place_scope(|scope| {
+                    scope.spawn(|_| accounts = Some(Accounts::of(plan.pending())));
+                    Planned::of(next, |next| {
+                        let ((seal, sealing), (next, planning)) = seal_and_plan(
+                            &*self.engine,
+                            &self.sealer,
+                            &self.state,
+                            &self.network,
+                            &self.tip,
+                            &plan,
+                            next,
+                        );
+                        Metrics::add_nanos(&METRICS.seal_nanos, sealing);
+                        Metrics::add_nanos(&METRICS.plan_nanos, planning);
+                        sealed = Some(seal);
+                        next
+                    })
                 });
-                (sealed.expect("sealed").map(|seal| (plan, seal)), Some(next))
+                let accounts = accounts.expect("accounts");
+                let sealed = sealed.expect("sealed").map(|seal| (plan, seal, accounts));
+                (sealed, Some(next))
             }
             (Ok(plan), None) => {
-                let seal = seal(&self.state, &self.network, &self.tip, &plan);
+                let (seal, accounts) = self.sealer.join(
+                    || seal(&self.state, &self.network, &self.tip, &plan),
+                    || Accounts::of(plan.pending()),
+                );
                 Metrics::add_nanos(&METRICS.commit_nanos, sealing.elapsed());
                 Metrics::add_nanos(&METRICS.seal_nanos, sealing.elapsed());
-                (seal.map(|seal| (plan, seal)), None)
+                (seal.map(|seal| (plan, seal, accounts)), None)
             }
             (Err(e), _) => (Err(e), None),
         };
@@ -371,9 +380,9 @@ impl Chain {
         let _span = self.span("commit", index, None).entered();
         let parent_hash = self.tip.block_hash;
         let mut accounts = Accounts::default();
-        let executed = match plan.and_then(|(plan, seal)| {
+        let executed = match plan.and_then(|(plan, seal, of_plan)| {
             let started = Instant::now();
-            accounts = Accounts::of(plan.pending());
+            accounts = of_plan;
             let applying = Instant::now();
             let executed = apply(&mut self.state, plan, seal);
             Metrics::add_nanos(&METRICS.apply_nanos, applying.elapsed());
@@ -448,7 +457,7 @@ impl Chain {
             receipts,
         };
         self.tip = executed.tip;
-        self.head = Some(road);
+        drop_apart((output, self.head.replace(road)));
         self.computed.insert(
             index,
             Computed {
@@ -935,6 +944,22 @@ fn recoverer() -> std::result::Result<Arc<ThreadPool>, String> {
         .map_err(|e| format!("recovering threads: {e}"))
 }
 
+/// Roads' leftovers the drop thread may fall behind by.
+const DROPS_AHEAD: usize = 4;
+
+/// Drops `value` on a bulk thread, so freeing a road's outputs does not hold
+/// up the next road. It drops in place while that thread is behind.
+fn drop_apart<T: Send + 'static>(value: T) {
+    static DROPS: std::sync::OnceLock<std::sync::mpsc::SyncSender<Box<dyn Send>>> =
+        std::sync::OnceLock::new();
+    let drops = DROPS.get_or_init(|| {
+        let (drops, dropped) = std::sync::mpsc::sync_channel(DROPS_AHEAD);
+        priority::spawn("drop", move || dropped.into_iter().for_each(drop));
+        drops
+    });
+    let _ = drops.try_send(Box::new(value));
+}
+
 /// Decodes `block` on `recoverer`, so recovering the senders `known` lacks
 /// leaves the pool that executes the road before it alone.
 fn decode_apart(
@@ -958,7 +983,7 @@ struct Planned<P = Plan> {
 }
 
 /// A road executed and hashed on the chain, not yet applied to it.
-type Sealed = Planned<(Plan, Seal)>;
+type Sealed = Planned<(Plan, Seal, Accounts)>;
 
 impl Planned {
     /// Times `plan` executing `road`.

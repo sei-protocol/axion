@@ -11,7 +11,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process::ExitCode, thread};
 
 use alloy_primitives::{Address, B256, U256};
@@ -70,7 +70,7 @@ mod storage;
 mod store;
 mod threads;
 mod validator;
-use admission::{Accounts, Gate, Published, Senders};
+use admission::{Accounts, Gate, Published, Recovering, Senders};
 use genesis::Genesis as GenesisFile;
 use history::Road;
 use metrics::{Metrics, METRICS};
@@ -261,6 +261,8 @@ struct Chain {
     sealer: ThreadPool,
     /// Decodes roads ahead of execution and recovers their senders.
     recoverer: Arc<ThreadPool>,
+    /// Submissions waiting for `recoverer` to recover their senders.
+    recovering: Arc<Recovering>,
 }
 
 /// The EVM RPC of each member, by validator key.
@@ -796,14 +798,35 @@ fn road_block(road: RoadBlock) -> Result<Block> {
     })
 }
 
+/// When each of a road's lane blocks was created, since the Unix epoch.
+fn lane_created(road: &RoadBlock) -> Vec<Duration> {
+    let created = |b: &seth_p2p::autobahn::Block| {
+        let t = b.payload.as_ref()?.created_at.as_ref()?;
+        Some(Duration::new(
+            t.seconds?.try_into().ok()?,
+            t.nanos?.try_into().ok()?,
+        ))
+    };
+    road.blocks.iter().filter_map(created).collect()
+}
+
 /// The FullCommitQC and lane blocks of a road, to prove a snapshot with.
 type Proving = (
     seth_p2p::autobahn::FullCommitQc,
     Vec<seth_p2p::autobahn::Block>,
 );
 
-/// Hands the producer of snapshots what proves `road`, if it came with it.
-fn keep_proving(rpc: &Rpc<Chain>, (road, proving): (Decoded, Option<Proving>)) -> Decoded {
+/// A decoded road, what proves it, and when its lane blocks were created.
+type Fetched = (Decoded, Option<Proving>, Vec<Duration>);
+
+/// Hands the producer of snapshots what proves `road`, if it came with it,
+/// and queues when its lane blocks were created for its execution.
+fn keep_proving(
+    rpc: &Rpc<Chain>,
+    (road, proving, created): Fetched,
+    executing: &mut VecDeque<Vec<Duration>>,
+) -> Decoded {
+    executing.push_back(created);
     if let Some((qc, blocks)) = proving {
         if let Some(s) = &mut rpc.chain_mut().snapshots {
             s.verified(road.block().height, qc, blocks);
@@ -821,7 +844,7 @@ async fn decode_roads<E: Epochs + Send + 'static>(
     snapshot_every: Option<u64>,
     senders: Arc<Senders>,
     recoverer: Arc<ThreadPool>,
-    roads: mpsc::Sender<Result<(Decoded, Option<Proving>)>>,
+    roads: mpsc::Sender<Result<Fetched>>,
 ) {
     loop {
         let fetched = tokio::time::timeout(STALL, follower.next()).await;
@@ -836,12 +859,13 @@ async fn decode_roads<E: Epochs + Send + 'static>(
                 );
                 let snapshotted = snapshot_every.is_some_and(|e| index.is_multiple_of(e));
                 let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
-                Ok((road_block(road)?, proving, span))
+                let created = lane_created(&road);
+                Ok((road_block(road)?, proving, created, span))
             }),
             Err(_) => Err(Error::new(ErrorKind::TimedOut, "no road for a minute")),
         };
         let decoded = match block {
-            Ok((block, proving, span)) => {
+            Ok((block, proving, created, span)) => {
                 let (network, senders) = (network.clone(), senders.clone());
                 let recoverer = recoverer.clone();
                 let decoded = tokio::task::spawn_blocking(move || {
@@ -852,7 +876,10 @@ async fn decode_roads<E: Epochs + Send + 'static>(
                     Metrics::add_nanos(&METRICS.decode_nanos, started.elapsed());
                     decoded
                 });
-                decoded.await.map(|d| (d, proving)).map_err(invalid)
+                decoded
+                    .await
+                    .map(|d| (d, proving, created))
+                    .map_err(invalid)
             }
             Err(e) => Err(e),
         };
@@ -1193,6 +1220,7 @@ impl Chain {
             routes: self.routes.clone(),
             published: self.published.clone(),
             senders: self.senders.clone(),
+            recovering: self.recovering.clone(),
         }
     }
 
@@ -1715,6 +1743,7 @@ async fn run() -> std::result::Result<(), String> {
         first_road,
         length: epoch_length,
     };
+    let recoverer = recoverer()?;
     let mut chain = Chain {
         engine: if sequential {
             Box::new(Sequential)
@@ -1747,7 +1776,8 @@ async fn run() -> std::result::Result<(), String> {
         senders: Arc::default(),
         snapshots: None,
         sealer: sealer()?,
-        recoverer: recoverer()?,
+        recovering: Recovering::new(recoverer.clone()),
+        recoverer,
     };
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
@@ -2284,6 +2314,9 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
         // The road executed ahead on the state the last one left, and the
         // error that the stream ended with after it.
         let (mut ahead, mut failed) = (None, None);
+        // When the lane blocks of each road fetched and not yet executed were
+        // created, in road order.
+        let mut executing = VecDeque::new();
         loop {
             let awaits = {
                 let chain = rpc.chain();
@@ -2320,14 +2353,14 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                         METRICS.unserved_road.store(0, Relaxed);
                     }
                     let road = road.ok_or_else(|| invalid("road stream ended"))??;
-                    let road = keep_proving(rpc, road);
+                    let road = keep_proving(rpc, road, &mut executing);
                     rpc.chain().plan(road)
                 }
             };
             // A road already decoded executes while this one is hashed; one
             // still to come does not hold this one back.
             let next = match roads.try_recv() {
-                Ok(Ok(road)) => Some(keep_proving(rpc, road)),
+                Ok(Ok(road)) => Some(keep_proving(rpc, road, &mut executing)),
                 Ok(Err(e)) => {
                     failed = Some(e.into());
                     None
@@ -2341,6 +2374,11 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 if let Err(halt) = chain.extend(sealed) {
                     break 'extend Some(halt);
                 }
+                let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                let created = executing.pop_front().unwrap_or_default();
+                METRICS
+                    .execute_latency
+                    .observe(&created, now.unwrap_or_default());
                 chain.settle()?;
                 while chain.signed.len() < QUEUED_APP_QCS {
                     match rx.try_recv() {
@@ -2496,6 +2534,38 @@ mod tests {
                 format!("road 7 timestamp {seconds}s {nanos}ns out of range")
             );
         }
+    }
+
+    #[test]
+    fn times_each_lane_block_from_its_creation_not_the_road() {
+        use seth_p2p::autobahn::{Payload, Timestamp};
+        let at = |seconds, nanos| Timestamp {
+            seconds: Some(seconds),
+            nanos: Some(nanos),
+        };
+        let block = |created_at| seth_p2p::autobahn::Block {
+            header: None,
+            payload: Some(Payload {
+                created_at,
+                ..Default::default()
+            }),
+        };
+        let road = RoadBlock {
+            road: seth_p2p::verify::Road {
+                header: seth_p2p::autobahn::RoadBlockHeader {
+                    timestamp: Some(at(9, 0)),
+                    ..Default::default()
+                },
+                hash: [0; 32],
+                header_hashes: Vec::new(),
+            },
+            qc: Default::default(),
+            blocks: vec![block(Some(at(1, 5))), block(Some(at(2, 0)))],
+        };
+        assert_eq!(
+            lane_created(&road),
+            [Duration::new(1, 5), Duration::new(2, 0)]
+        );
     }
 
     #[test]
@@ -3340,6 +3410,7 @@ mod tests {
 
     /// A chain at road 9 that executed roads 6 to 8 and checked up to road 6.
     fn chain() -> Chain {
+        let recoverer = recoverer().unwrap();
         Chain {
             engine: Box::new(Sequential),
             network: Network::giga_testnet_0(1),
@@ -3380,7 +3451,8 @@ mod tests {
             senders: Arc::default(),
             snapshots: None,
             sealer: sealer().unwrap(),
-            recoverer: recoverer().unwrap(),
+            recovering: Recovering::new(recoverer.clone()),
+            recoverer,
             saved: 0,
             saved_checked: 0,
             saving: None,

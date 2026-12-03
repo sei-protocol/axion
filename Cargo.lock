@@ -4003,6 +4003,7 @@ dependencies = [
  "prost",
  "serde_json",
  "seth-crypto",
+ "seth-engine",
  "seth-executor",
  "seth-giga",
  "seth-gov",

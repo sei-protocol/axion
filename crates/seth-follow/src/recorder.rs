@@ -33,8 +33,8 @@ struct Shared {
 
 #[derive(Default)]
 struct Queue {
-    waiting: Vec<Road>,
-    writing: Arc<[Road]>,
+    waiting: Vec<Arc<Road>>,
+    writing: Arc<[Arc<Road>]>,
     keep_from: u64,
     /// Roads queued and roads recorded since the recorder started.
     queued: u64,
@@ -66,7 +66,7 @@ impl Recorder {
     }
 
     /// Queues `road` to be recorded, keeping the roads from `keep_from` on.
-    pub fn push(&self, road: Road, keep_from: u64) -> Result<()> {
+    pub fn push(&self, road: Arc<Road>, keep_from: u64) -> Result<()> {
         let mut queue = self.shared.lock();
         if queue.waiting.len() >= MAX_WAITING {
             let started = Instant::now();
@@ -163,7 +163,7 @@ impl Recorder {
         let queued = queue.writing.iter().chain(&queue.waiting);
         queued
             .rev()
-            .find_map(|road| matches(road).map(|found| (road.clone(), found)))
+            .find_map(|road| matches(road).map(|found| (Road::clone(road), found)))
     }
 }
 
@@ -217,7 +217,7 @@ impl Shared {
             if queue.waiting.is_empty() && queue.stopped {
                 return;
             }
-            let roads: Arc<[Road]> = mem::take(&mut queue.waiting).into();
+            let roads: Arc<[Arc<Road>]> = mem::take(&mut queue.waiting).into();
             queue.writing = roads.clone();
             let keep_from = queue.keep_from;
             drop(queue);
@@ -246,7 +246,7 @@ impl Shared {
     /// after each write of roads, and on and on while none are waiting.
     fn step(
         history: &dyn History,
-        roads: &[Road],
+        roads: &[Arc<Road>],
         keep_from: u64,
         merging: &mut bool,
         unsynced: &mut u64,
@@ -286,7 +286,7 @@ mod tests {
     struct Panicking;
 
     impl History for Panicking {
-        fn record(&self, _: &[Road], _: u64) -> Result<()> {
+        fn record(&self, _: &[Arc<Road>], _: u64) -> Result<()> {
             panic!("recording");
         }
         fn merge(&self, _: u64) -> Result<bool> {
@@ -313,9 +313,13 @@ mod tests {
     #[test]
     fn a_panicked_writer_fails_recording() {
         let recorder = Recorder::spawn(Arc::new(Panicking), true);
-        recorder.push(crate::history::tests::road(1), 0).unwrap();
+        recorder
+            .push(Arc::new(crate::history::tests::road(1)), 0)
+            .unwrap();
         let flushed = recorder.flush().unwrap_err();
         assert_eq!(flushed.to_string(), "the recorder stopped");
-        assert!(recorder.push(crate::history::tests::road(1), 0).is_err());
+        assert!(recorder
+            .push(Arc::new(crate::history::tests::road(1)), 0)
+            .is_err());
     }
 }

@@ -92,7 +92,7 @@ fuzz_target!(|data: &[u8]| {
                 };
                 drop(verify_full_proposal(p, &vs));
             }
-            Some(Consensus::TimeoutQc(q)) => drop(verify_timeout_qc(q, ep, 100)),
+            Some(Consensus::TimeoutQc(q)) => drop(verify_timeout_qc(q, ep, None)),
             _ => {}
         }),
     }

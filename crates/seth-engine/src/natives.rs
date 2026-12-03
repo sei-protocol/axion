@@ -39,6 +39,7 @@ pub trait NativeState {
     fn sub_balance(&mut self, address: Address, amount: U256) -> bool;
     fn nonce(&mut self, address: Address) -> u64;
     fn set_nonce(&mut self, address: Address, nonce: u64);
+    fn set_code(&mut self, address: Address, code: Bytes);
     fn code(&mut self, address: Address) -> Bytes;
     fn storage(&mut self, address: Address, slot: U256) -> U256;
     fn set_storage(&mut self, address: Address, slot: U256, value: U256);

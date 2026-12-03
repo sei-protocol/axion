@@ -2775,10 +2775,10 @@ mod tests {
         assert_eq!(pipelined.computed, sequential.computed);
     }
 
-    /// A single member stopped while idle, with its head executed but not
-    /// checked, makes AppQCs past that head once it is back.
+    /// A single member stopped with its head executed but not checked makes
+    /// AppQCs past that head once it is back.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_member_stopped_while_idle_makes_app_qcs_again() {
+    async fn a_stopped_member_makes_app_qcs_again() {
         use seth_validator::mempool::{Limits, Tx};
         use seth_validator::node::{Config, Node};
 
@@ -2877,11 +2877,12 @@ mod tests {
         let ([consensus, feed], voter) = run(node.clone(), 0);
         assert!(until(|| node.app_progress().0 > 20).await);
         feed.abort();
+        consensus.abort();
+        let _ = (consensus.await, feed.await);
         let head = node.index() - 1;
         assert!(until(|| node.app_progress().0 == head).await);
         voter.abort();
-        consensus.abort();
-        let _ = (consensus.await, voter.await, feed.await);
+        let _ = voter.await;
         drop(node);
 
         let node = Node::open(config(head + 1)).unwrap();

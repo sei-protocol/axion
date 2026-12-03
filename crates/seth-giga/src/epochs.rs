@@ -12,7 +12,7 @@ use seth_state_layout::flat;
 pub const EPOCH_STORE: &str = "autobahn";
 /// The key of the epoch registry row in [`EPOCH_STORE`].
 pub const EPOCH_KEY: &[u8] = b"epoch_registry";
-/// Roads per epoch when genesis leaves `autobahn.epoch_length` unset or 0.
+/// Roads per epoch when genesis leaves `autobahn.epoch_length` unset.
 pub const DEFAULT_EPOCH_LENGTH: u64 = 108_000;
 /// The most validators a committee holds.
 pub const MAX_VALIDATORS: usize = 100;

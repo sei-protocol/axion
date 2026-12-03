@@ -70,7 +70,7 @@ mod storage;
 mod store;
 mod threads;
 mod validator;
-use admission::{Accounts, Gate, Published, Senders};
+use admission::{Accounts, Gate, Published, Recovering, Senders};
 use genesis::Genesis as GenesisFile;
 use history::Road;
 use metrics::{Metrics, METRICS};
@@ -258,6 +258,8 @@ struct Chain {
     sealer: ThreadPool,
     /// Decodes roads ahead of execution and recovers their senders.
     recoverer: Arc<ThreadPool>,
+    /// Submissions waiting for `recoverer` to recover their senders.
+    recovering: Arc<Recovering>,
 }
 
 /// The EVM RPC of each member, by validator key.
@@ -1177,7 +1179,7 @@ impl Chain {
             routes: self.routes.clone(),
             published: self.published.clone(),
             senders: self.senders.clone(),
-            recoverer: self.recoverer.clone(),
+            recovering: self.recovering.clone(),
         }
     }
 
@@ -1706,6 +1708,7 @@ async fn run() -> std::result::Result<(), String> {
         first_road,
         length: epoch_length,
     };
+    let recoverer = recoverer()?;
     let mut chain = Chain {
         engine: if sequential {
             Box::new(Sequential)
@@ -1737,7 +1740,8 @@ async fn run() -> std::result::Result<(), String> {
         senders: Arc::default(),
         snapshots: None,
         sealer: sealer()?,
-        recoverer: recoverer()?,
+        recovering: Recovering::new(recoverer.clone()),
+        recoverer,
     };
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
@@ -2940,6 +2944,7 @@ mod tests {
 
     /// A chain at road 9 that executed roads 6 to 8 and checked up to road 6.
     fn chain() -> Chain {
+        let recoverer = recoverer().unwrap();
         Chain {
             engine: Box::new(Sequential),
             network: Network::giga_testnet_0(1),
@@ -2979,7 +2984,8 @@ mod tests {
             senders: Arc::default(),
             snapshots: None,
             sealer: sealer().unwrap(),
-            recoverer: recoverer().unwrap(),
+            recovering: Recovering::new(recoverer.clone()),
+            recoverer,
             saved: 0,
             saved_checked: 0,
             saving: None,

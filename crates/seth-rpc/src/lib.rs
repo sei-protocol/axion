@@ -152,10 +152,12 @@ pub trait Admission: Send + Sync {
     /// As [`Admission::submit`], for a transaction already decoded.
     fn submit_signed(&self, tx: Signed, started: Instant) -> Result<[u8; 32], String>;
     /// Hands `done` the [`Signed::decode`] of `raw`, by default at once. An
-    /// admission may recover the sender elsewhere, off the RPC's workers; it
-    /// drops `done` uncalled if decoding panics.
-    fn decode(&self, raw: Vec<u8>, done: Decoded) {
+    /// admission may recover the sender elsewhere, off the RPC's workers, and
+    /// refuses `raw` when it has no room to; it drops `done` uncalled if
+    /// decoding panics.
+    fn decode(&self, raw: Vec<u8>, done: Decoded) -> Result<(), &'static str> {
         done(Signed::decode(raw));
+        Ok(())
     }
     /// The nonce of `sender` in the head state.
     fn nonce(&self, sender: &[u8; 20]) -> Result<u64, StateReadError>;
@@ -916,7 +918,9 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
                 let decoded = match &rpc.admission {
                     Some(admission) => {
                         let (send, decoded) = oneshot::channel();
-                        admission.decode(raw, Box::new(|tx| _ = send.send(tx)));
+                        admission
+                            .decode(raw, Box::new(|tx| _ = send.send(tx)))
+                            .map_err(failed)?;
                         decoded
                             .await
                             .map_err(|_| failed("decoding the transaction failed"))?

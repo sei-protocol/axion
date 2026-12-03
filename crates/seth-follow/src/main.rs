@@ -828,15 +828,21 @@ async fn decode_roads<E: Epochs + Send + 'static>(
             Ok((block, proving, span)) => {
                 let (network, senders) = (network.clone(), senders.clone());
                 let (recoverer, saved_rows) = (recoverer.clone(), saved_rows.clone());
+                let queue = roads.clone();
                 let decoded = tokio::task::spawn_blocking(move || {
                     let _span = span.entered();
                     let started = Instant::now();
                     let take = |hash: &[u8; 32]| senders.take(hash);
                     let decoded = decode_apart(&recoverer, &network, block, &take);
+                    // With no decoded road queued, execution waits on decoding,
+                    // so reading ahead would only take recovering threads from
+                    // the next road.
+                    let ahead = queue.capacity() < queue.max_capacity();
                     let saved = saved_rows
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .clone();
+                        .clone()
+                        .filter(|_| ahead);
                     if let Some(rows) = saved {
                         read_ahead(&recoverer, &*rows, &decoded);
                     }

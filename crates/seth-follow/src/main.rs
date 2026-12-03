@@ -4892,7 +4892,7 @@ mod tests {
                 );
             }
         }
-        recorder.flush().unwrap();
+        recorder.flush_indexed().unwrap();
         assert_eq!(recorder.status(), (0, false));
         let after = recorded();
         assert!(after.0 >= before.0 + 4 && after.1 > before.1);

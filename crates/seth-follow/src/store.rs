@@ -133,6 +133,10 @@ pub struct RedbHistory {
     step: u64,
     /// Index keys of finished merges' tables each step drops past its first.
     drop_keys: u64,
+    /// The first road the history held when it last made its roads durable,
+    /// the furthest pruning the index may go: a crash brings back roads
+    /// pruned since.
+    durable_first: Mutex<Option<u64>>,
 }
 
 pub type RedbStore = Split<RedbState, RedbHistory>;
@@ -146,12 +150,14 @@ impl RedbHistory {
     fn new(db: redb::Database, index: redb::Database, keep: Retention) -> Result<Self> {
         index_old_roads(&db)?;
         retain(&db, keep)?;
+        drop_merge_leftovers(&db)?;
         move_index(&db, &index)?;
         let largest = keep.roads.div_ceil(INDEX_TABLES);
         let span = largest.clamp(1, TABLE_ROADS);
         let tiers = tiers(span, largest);
         let first_tier = tiers.first().copied().unwrap_or(span);
         index_txs(&db, &index, span, first_tier, INDEX_BATCH)?;
+        let durable_first = Mutex::new(first_road(&db.begin_read()?)?);
         Ok(Self {
             db,
             index,
@@ -159,6 +165,7 @@ impl RedbHistory {
             tiers,
             step: MERGE_STEP,
             drop_keys: MERGED_DROP,
+            durable_first,
         })
     }
 }
@@ -551,7 +558,15 @@ impl History for RedbHistory {
         // Pruned roads' tables go in a commit that makes none: redb 3.1 can
         // lose the whole database after a crash if one does both.
         let txn = begin_write(&self.index)?;
-        let first = self.first()?.unwrap_or_else(|| indexed(&txn).unwrap_or(0));
+        let durable = *self
+            .durable_first
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let first = match (self.first()?, durable) {
+            (Some(first), Some(durable)) => Some(first.min(durable)),
+            (first, durable) => first.or(durable),
+        };
+        let first = first.map_or_else(|| indexed(&txn), Ok)?;
         drop_pruned_tables(&txn, first)?;
         Ok(txn.commit()?)
     }
@@ -598,12 +613,7 @@ impl History for RedbHistory {
     }
 
     fn first(&self) -> Result<Option<u64>> {
-        let txn = self.db.begin_read()?;
-        let Some(roads) = open(&txn, ROADS)? else {
-            return Ok(None);
-        };
-        let first = roads.first()?.map(|(number, _)| number.value());
-        Ok(first)
+        first_road(&self.db.begin_read()?)
     }
 
     fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>> {
@@ -623,8 +633,26 @@ impl History for RedbHistory {
     }
 
     fn sync(&self) -> Result<()> {
-        Ok(begin_write(&self.db)?.commit()?)
+        // Read in the commit that makes it durable, as a later one may prune.
+        let txn = begin_write(&self.db)?;
+        let first = txn.open_table(ROADS)?.first()?.map(|(n, _)| n.value());
+        txn.commit()?;
+        let mut durable = self
+            .durable_first
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *durable = (*durable).max(first);
+        Ok(())
     }
+}
+
+/// The first road `txn` reads in the history.
+fn first_road(txn: &ReadTransaction) -> Result<Option<u64>> {
+    let Some(roads) = open(txn, ROADS)? else {
+        return Ok(None);
+    };
+    let first = roads.first()?.map(|(number, _)| number.value());
+    Ok(first)
 }
 
 /// The latest indexed road whose transaction hashes `find` finds `hash` in,
@@ -1133,6 +1161,29 @@ fn move_index(db: &redb::Database, index: &redb::Database) -> Result<()> {
         txn.commit()?;
     }
     Ok(())
+}
+
+/// Drops what an older follower's merges left in `db`, as nothing merges
+/// there any more: the tables merges in progress were building, and those
+/// finished merges hold. Their jobs go in the same commit, so no half-built
+/// table is read in place of the tables it was merging.
+fn drop_merge_leftovers(db: &redb::Database) -> Result<()> {
+    let read = db.begin_read()?;
+    let Some(merges) = open(&read, TX_MERGES)? else {
+        return Ok(());
+    };
+    let building = building(Some(merges))?;
+    let merged = index_spans(read.list_tables()?, &building).1;
+    drop(read);
+    if building.is_empty() && merged.is_empty() {
+        return Ok(());
+    }
+    let txn = begin_write(db)?;
+    for span in building.iter().chain(&merged) {
+        txn.delete_table(index_table(&span.name()))?;
+    }
+    txn.open_table(TX_MERGES)?.retain(|_, _| false)?;
+    Ok(txn.commit()?)
 }
 
 /// Deletes the index tables in `db`, in a commit that creates none: redb
@@ -1823,6 +1874,7 @@ mod tests {
             tiers: Vec::new(),
             step: MERGE_STEP,
             drop_keys: MERGED_DROP,
+            durable_first: Mutex::default(),
         };
         finds_indexed(&history, UNINDEXED, until);
         drop(history);
@@ -1831,6 +1883,75 @@ mod tests {
         assert_eq!(spans, unindexed_spans());
         finds_indexed(&history, UNINDEXED, u64::MAX);
         drop(history);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_the_index_tables_of_roads_pruned_until_durable() {
+        let dir = env::temp_dir().join(format!("seth-durable-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Two roads to a table.
+        let keep = Retention {
+            roads: 2 * INDEX_TABLES,
+            prune: true,
+        };
+        let history = RedbHistory::open(&dir, keep).unwrap();
+        let starts = || {
+            let spans = read_spans(&history.index.begin_read().unwrap()).unwrap();
+            spans.iter().map(|span| span.start).collect::<Vec<_>>()
+        };
+        let roads = shared(&(2..=5).map(road).collect::<Vec<_>>());
+        history.record(&roads, 0).unwrap();
+        history.index(&roads).unwrap();
+        history.sync().unwrap();
+        history.sync_index().unwrap();
+        assert_eq!(starts(), [2, 4]);
+        // Roads 2 and 3 go in a commit a crash may undo.
+        history.record(&[], 4).unwrap();
+        history.sync_index().unwrap();
+        assert_eq!(starts(), [2, 4]);
+        history.sync().unwrap();
+        history.sync_index().unwrap();
+        assert_eq!(starts(), [4]);
+        drop(history);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn drops_the_merge_leftovers_of_an_older_follower_on_opening() {
+        let dir = env::temp_dir().join(format!("seth-merge-leftovers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let span = |start, end| Span {
+            start,
+            end: Some(end),
+        };
+        let history = RedbHistory::open(&dir, Retention::ALL).unwrap();
+        // A finished merge of 0..4 whose tables were not dropped yet, and a
+        // merge of 4..8 halfway through.
+        let txn = history.db.begin_write().unwrap();
+        let keys = [(0, 2), (2, 4), (0, 4), (4, 6), (6, 8), (4, 8)]
+            .map(|(start, end)| (span(start, end), start, start))
+            .to_vec();
+        write_index(&txn, keys).unwrap();
+        txn.open_table(TX_MERGES)
+            .unwrap()
+            .insert(16, (4, 8))
+            .unwrap();
+        txn.commit().unwrap();
+        drop(history);
+        let history = RedbHistory::open(&dir, Retention::ALL).unwrap();
+        let txn = history.db.begin_read().unwrap();
+        let mut tables: Vec<_> = txn
+            .list_tables()
+            .unwrap()
+            .filter_map(|table| Span::parse(table.name()))
+            .collect();
+        tables.sort_unstable();
+        assert_eq!(tables, [span(0, 4), span(4, 6), span(6, 8)]);
+        assert!(open(&txn, TX_MERGES).unwrap().unwrap().is_empty().unwrap());
+        drop((txn, history));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2163,10 +2284,13 @@ mod tests {
         assert_eq!(keys, want);
         drop((index, txn));
         // Pruning drops a table, merged or not, once the next starts at or
-        // below the first road kept, a few roads per record.
+        // below the first road kept, a few roads per record, and the history
+        // holds the pruning durably.
         while history.first().unwrap() < Some(40) {
             record(&history, &[], 40);
         }
+        history.sync().unwrap();
+        history.sync_index().unwrap();
         finds_latest(&history, 40..=60);
         assert_eq!(spans(&history)[0], built((32, 48)));
         drop(history);

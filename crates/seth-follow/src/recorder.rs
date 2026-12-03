@@ -23,9 +23,9 @@ const MAX_WAITING: usize = 1024;
 /// at most one write of roads.
 const MAX_UNINDEXED: usize = 256;
 
-/// Bytes of roads waiting and being written beyond which recording another
-/// waits for the writer, so a writer behind holds the chain to its pace
-/// rather than gigabytes of large roads.
+/// Bytes of roads waiting, being written and not indexed yet beyond which
+/// recording another waits, so a writer or indexer behind holds the chain
+/// to its pace rather than gigabytes of large roads.
 const MAX_QUEUED_BYTES: usize = 512 << 20;
 
 /// Roads the writer records between making the history durable. A save
@@ -51,9 +51,10 @@ struct Queue {
     /// The writes of roads recorded and not indexed yet, oldest first.
     unindexed: VecDeque<Arc<[Arc<Road>]>>,
     unindexed_roads: usize,
-    /// The [`bytes`] of the waiting and the writing roads.
+    /// The [`bytes`] of the waiting, the writing and the unindexed roads.
     waiting_bytes: usize,
     writing_bytes: usize,
+    unindexed_bytes: usize,
     max_bytes: usize,
     keep_from: u64,
     /// Roads queued, recorded, recorded durably and indexed since the
@@ -69,12 +70,13 @@ struct Queue {
 
 impl Queue {
     /// Whether another road waits for the writer or the indexer first. One
-    /// road always fits while none waits, however large, unless the indexer
-    /// is behind.
+    /// road always fits while none waits for either, however large.
     fn full(&self) -> bool {
+        let held = self.waiting_bytes + self.writing_bytes + self.unindexed_bytes;
+        let waits = !self.waiting.is_empty() || !self.unindexed.is_empty();
         self.waiting.len() >= MAX_WAITING
             || self.unindexed_roads >= MAX_UNINDEXED
-            || !self.waiting.is_empty() && self.waiting_bytes + self.writing_bytes >= self.max_bytes
+            || waits && held >= self.max_bytes
     }
 
     /// The roads queued and not indexed yet, oldest first.
@@ -143,8 +145,21 @@ impl Recorder {
         Ok(())
     }
 
-    /// Waits until every road queued so far is recorded and indexed.
+    /// Waits until every road queued so far is recorded. A save makes the
+    /// recorded roads durable, and needs nothing of their index.
     pub fn flush(&self) -> Result<()> {
+        let mut queue = self.shared.lock();
+        let queued = queue.queued;
+        while queue.failed.is_none() && queue.recorded < queued {
+            queue = self.shared.wait(queue);
+        }
+        queue.failed.clone().map_or(Ok(()), |e| Err(e.into()))
+    }
+
+    /// Waits until every road queued so far is indexed too, so the queue no
+    /// longer serves it.
+    #[cfg(test)]
+    pub fn flush_indexed(&self) -> Result<()> {
         let mut queue = self.shared.lock();
         let queued = queue.queued;
         while queue.failed.is_none() && queue.indexed < queued {
@@ -154,11 +169,11 @@ impl Recorder {
     }
 
     /// Waits as `flush` does, but only until `deadline`, and says whether
-    /// every road queued so far was recorded and indexed by then.
+    /// every road queued so far was recorded by then.
     pub fn flush_until(&self, deadline: Instant) -> Result<bool> {
         let mut queue = self.shared.lock();
         let queued = queue.queued;
-        while queue.failed.is_none() && queue.indexed < queued {
+        while queue.failed.is_none() && queue.recorded < queued {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 return Ok(false);
             };
@@ -298,7 +313,7 @@ impl Shared {
             let written = Self::record(history, &roads, keep_from, &mut unsynced);
             queue = self.lock();
             queue.writing = Arc::default();
-            queue.writing_bytes = 0;
+            let written_bytes = mem::take(&mut queue.writing_bytes);
             match written {
                 Ok(synced) => {
                     queue.recorded += roads.len() as u64;
@@ -306,6 +321,7 @@ impl Shared {
                         queue.synced = queue.recorded;
                     }
                     queue.unindexed_roads += roads.len();
+                    queue.unindexed_bytes += written_bytes;
                     queue.unindexed.push_back(roads);
                     METRICS
                         .history_unindexed_roads
@@ -379,10 +395,16 @@ impl Shared {
             let durable = queue.indexed + queue.unindexed_roads as u64 <= queue.synced;
             drop(queue);
             let stepped = Self::index_step(history, &batches, &mut merging, &mut unsynced, durable);
+            let indexed_bytes: usize = batches
+                .iter()
+                .flat_map(|roads| roads.iter())
+                .map(|road| bytes(road))
+                .sum();
             queue = self.lock();
             let roads: usize = batches.iter().map(|roads| roads.len()).sum();
             queue.unindexed.drain(..batches.len());
             queue.unindexed_roads -= roads;
+            queue.unindexed_bytes -= indexed_bytes;
             queue.indexed += roads as u64;
             METRICS
                 .history_unindexed_roads
@@ -575,7 +597,7 @@ mod tests {
         assert!(recorder.tx(&first).is_some_and(|(_, at)| at == 0));
         drop(let_go);
         pushing.join().unwrap();
-        recorder.flush().unwrap();
+        recorder.flush_indexed().unwrap();
         assert!(recorder.tx(&first).is_none());
     }
 
@@ -650,5 +672,51 @@ mod tests {
         assert!(held);
         pushing.join().unwrap();
         recorder.flush().unwrap();
+    }
+
+    /// Roads recorded and not indexed yet count toward the byte bound, so a
+    /// lagging indexer holds recording to it too.
+    #[test]
+    fn unindexed_bytes_hold_back_recording() {
+        use crate::history::tests::road;
+        let history = Arc::new(HeldIndex::default());
+        let max_bytes = bytes(&road(1)) + 1;
+        let recorder = Arc::new(Recorder::spawn_with(history.clone(), true, max_bytes));
+        let let_go = LetGo(history.clone());
+        let recorded = |n| {
+            let mut recorded = history.recorded.lock().unwrap();
+            while *recorded < n {
+                recorded = history.changed.wait(recorded).unwrap();
+            }
+        };
+        recorder.push(Arc::new(road(1)), 0).unwrap();
+        recorded(1);
+        recorder.push(Arc::new(road(2)), 0).unwrap();
+        recorded(2);
+        let pushing = thread::spawn({
+            let recorder = recorder.clone();
+            move || recorder.push(Arc::new(road(3)), 0).unwrap()
+        });
+        thread::sleep(std::time::Duration::from_millis(100));
+        let held = !pushing.is_finished();
+        drop(let_go);
+        assert!(held);
+        pushing.join().unwrap();
+        recorder.flush_indexed().unwrap();
+    }
+
+    /// A flush waits for the roads to be recorded, not indexed, as a save
+    /// needs only the roads.
+    #[test]
+    fn flushes_without_waiting_for_the_index() {
+        let history = Arc::new(HeldIndex::default());
+        let recorder = Recorder::spawn(history.clone(), true);
+        let let_go = LetGo(history.clone());
+        recorder
+            .push(Arc::new(crate::history::tests::road(1)), 0)
+            .unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        assert!(recorder.flush_until(deadline).unwrap());
+        drop(let_go);
     }
 }

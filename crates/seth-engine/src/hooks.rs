@@ -7,6 +7,8 @@ use revm::{
     context::{ContextTr, JournalTr},
     context_interface::context::take_error,
     database::CacheDB,
+    handler::SystemCallCommitEvm,
+    primitives::hardfork::SpecId,
     state::{AccountInfo, Bytecode},
     DatabaseCommit,
 };
@@ -15,7 +17,7 @@ use crate::natives::{NativeState, Natives};
 use crate::provider::JournalState;
 use crate::{
     cache_changes, evm, AccountChange, EngineError, Env, HookError, PreState, StateDb,
-    StateReadError,
+    StateReadError, HISTORY_STORAGE_ADDRESS,
 };
 
 type Changes = BTreeMap<Address, AccountChange>;
@@ -26,7 +28,7 @@ pub fn begin_block(
     state: &dyn PreState,
     natives: &dyn Natives,
 ) -> Result<Changes, EngineError> {
-    hook(env, state, natives, |natives, state| {
+    hook(env, state, natives, true, |natives, state| {
         natives.begin_block(env, state)
     })
 }
@@ -37,7 +39,7 @@ pub fn end_block(
     state: &dyn PreState,
     natives: &dyn Natives,
 ) -> Result<Changes, EngineError> {
-    hook(env, state, natives, |natives, state| {
+    hook(env, state, natives, false, |natives, state| {
         natives.end_block(env, state)
     })
 }
@@ -46,9 +48,14 @@ fn hook(
     env: &Env,
     state: &dyn PreState,
     natives: &dyn Natives,
+    begin: bool,
     run: impl FnOnce(&dyn Natives, &mut dyn NativeState) -> Result<(), HookError>,
 ) -> Result<Changes, EngineError> {
     let mut evm = evm(env, CacheDB::new(StateDb { state, env }), natives);
+    if begin && env.spec.is_enabled_in(SpecId::PRAGUE) && env.parent_hash != B256::ZERO {
+        // EIP-2935: only a failed state read fails the block, as in go-ethereum.
+        evm.system_call_commit(HISTORY_STORAGE_ADDRESS, env.parent_hash.0.into())?;
+    }
     let mut journal = JournalState::new(&mut evm.ctx, false, None);
     let result = run(natives, &mut journal);
     let failure = journal.failure();
@@ -88,16 +95,26 @@ pub fn merge(mut earlier: Changes, later: Changes) -> Changes {
 }
 
 /// `base` with `changes` written over it.
-pub struct Overlay<'a> {
-    pub base: &'a dyn PreState,
+pub struct Overlay<'a, B: ?Sized = dyn PreState> {
+    pub base: &'a B,
     pub changes: &'a Changes,
 }
 
-impl PreState for Overlay<'_> {
+impl<B: PreState + ?Sized> PreState for Overlay<'_, B> {
     fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
         match self.changes.get(&address) {
             Some(change) => Ok(change.info.clone()),
             None => self.base.account(address),
+        }
+    }
+
+    fn account_without_code(
+        &self,
+        address: Address,
+    ) -> Result<Option<AccountInfo>, StateReadError> {
+        match self.changes.get(&address) {
+            Some(change) => Ok(change.info.clone()),
+            None => self.base.account_without_code(address),
         }
     }
 

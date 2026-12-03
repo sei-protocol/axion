@@ -445,8 +445,6 @@ fn json_u64(value: &Value) -> Result<u64, String> {
     }
 }
 
-/// Executes the case's roads in order, each on the registry the roads before
-/// it left, and compares the row the last road writes.
 fn check_genesis_autobahn(case: &Value) -> Result<(), String> {
     use seth_giga::autobahn_params::AutobahnParams;
     let genesis = case["input"]["genesis"].as_str().ok_or("genesis")?;
@@ -466,6 +464,8 @@ fn check_genesis_autobahn(case: &Value) -> Result<(), String> {
     (got == want).then_some(()).ok_or(format!("got {got:?}"))
 }
 
+/// Executes the case's roads in order, each on the registry the roads before
+/// it left, and compares the row the last road writes.
 fn check_epoch_registry(case: &Value) -> Result<(), String> {
     let input = &case["input"];
     let weights = |keys: &Value, weights: &Value| -> Result<Vec<([u8; 32], u64)>, String> {

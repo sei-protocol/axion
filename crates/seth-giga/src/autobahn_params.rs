@@ -220,7 +220,10 @@ fn go_duration(s: &str) -> Option<i64> {
         if let Some(after) = rest.strip_prefix('.') {
             let n = digits(after);
             for b in after[..n].bytes() {
-                match frac.checked_mul(10).map(|x| x + u64::from(b - b'0')) {
+                match frac
+                    .checked_mul(10)
+                    .and_then(|x| x.checked_add(u64::from(b - b'0')))
+                {
                     Some(x) if !overflow && x <= MAX => (frac, scale) = (x, scale * 10.0),
                     _ => overflow = true,
                 }
@@ -300,5 +303,10 @@ mod tests {
         assert_eq!(parse("{}").unwrap(), AutobahnParams::default());
         assert!(parse(r#"{"autobahn":{"epoch_length":"0"}}"#).is_err());
         assert!(parse(r#"{"autobahn":{"view_timeout":"150ms"}}"#).is_err());
+    }
+
+    #[test]
+    fn stops_reading_a_fraction_past_2_pow_63() {
+        assert_eq!(duration("0.18446744073709551616s"), Some(184_467_440));
     }
 }

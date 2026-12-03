@@ -13,10 +13,10 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tracing::Instrument;
 
-use crate::autobahn::{Block, FullCommitQc, Hash};
+use crate::autobahn::{Block, FullCommitQc, Hash, RoadBlockHeader};
 use crate::giga::{get_block, stream_full_commit_qcs, GET_BLOCK};
 use crate::mux::{Mux, Stream};
-use crate::verify::{verify_block, verify_full_commit_qc, Committee, Epoch, Road};
+use crate::verify::{check_parent, verify_block, verify_full_commit_qc, Committee, Epoch, Road};
 
 const RETRY: Duration = Duration::from_millis(20);
 /// Roads whose lane blocks are fetched ahead of the one being returned.
@@ -108,6 +108,9 @@ pub struct Follower<E> {
     next: u64,
     /// The road the QC stream delivers next.
     queued: u64,
+    /// The header of the road before `queued`, `Some(None)` at the chain's
+    /// first road, or `None` when this follower does not hold it.
+    parent: Option<Option<RoadBlockHeader>>,
     /// Verified roads after `next`, in order, with their lane block fetches.
     ahead: VecDeque<(Road, FullCommitQc, Fetch)>,
     /// A verified road whose lane blocks are not all fetched yet.
@@ -127,7 +130,11 @@ impl<E: Epochs> Follower<E> {
     /// Starts following from road index `next`.
     pub async fn new(mux: Mux, epochs: E, next: u64) -> Result<Self> {
         let qcs = stream_full_commit_qcs(&mux, next).await?;
+        let first = epochs
+            .epoch(next)
+            .filter(|e| e.index == 0 && e.first_road == next);
         Ok(Self {
+            parent: first.map(|_| None),
             mux,
             epochs,
             qcs,
@@ -169,7 +176,7 @@ impl<E: Epochs> Follower<E> {
                     let (road, qc, _) = self.ahead.pop_front().expect("front was fetched");
                     return self.finish(road, qc, fetched.map_err(Error::other).and_then(|b| b));
                 }
-                road = recv_road(&self.qcs, &self.epochs, self.queued), if room => match road {
+                road = recv_road(&self.qcs, &self.epochs, self.queued, self.parent.as_ref()), if room => match road {
                     Ok(road) => self.queue(road),
                     Err(error) => self.failed = Some(error),
                 },
@@ -178,11 +185,12 @@ impl<E: Epochs> Follower<E> {
     }
 
     async fn recv_road(&self) -> Result<(Road, FullCommitQc)> {
-        recv_road(&self.qcs, &self.epochs, self.queued).await
+        recv_road(&self.qcs, &self.epochs, self.queued, self.parent.as_ref()).await
     }
 
     fn queue(&mut self, (road, qc): (Road, FullCommitQc)) {
         self.queued += 1;
+        self.parent = Some(Some(road.header.clone()));
         let fetch = self.fetch(&road);
         self.ahead.push_back((road, qc, fetch));
     }
@@ -336,9 +344,14 @@ impl Other {
     }
 }
 
-/// Receives the FullCommitQC for road `want` and verifies it, skipping QCs
-/// for earlier roads.
-async fn recv_road<E: Epochs>(qcs: &Stream, epochs: &E, want: u64) -> Result<(Road, FullCommitQc)> {
+/// Receives the FullCommitQC for road `want` and verifies it against
+/// `parent` when held, skipping QCs for earlier roads.
+async fn recv_road<E: Epochs>(
+    qcs: &Stream,
+    epochs: &E,
+    want: u64,
+    parent: Option<&Option<RoadBlockHeader>>,
+) -> Result<(Road, FullCommitQc)> {
     loop {
         let qc = qcs.recv_msg::<FullCommitQc>().await?;
         let index = qc
@@ -355,9 +368,11 @@ async fn recv_road<E: Epochs>(qcs: &Stream, epochs: &E, want: u64) -> Result<(Ro
         let epoch = epochs
             .epoch(index)
             .ok_or_else(|| invalid(format!("no committee for road {index}")))?;
-        return verify_full_commit_qc(&qc, &epoch)
-            .map(|road| (road, qc))
-            .map_err(invalid);
+        let road = verify_full_commit_qc(&qc, &epoch).map_err(invalid)?;
+        if let Some(parent) = parent {
+            check_parent(&road.header, &epoch, parent.as_ref()).map_err(invalid)?;
+        }
+        return Ok((road, qc));
     }
 }
 

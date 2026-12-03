@@ -8,14 +8,14 @@ use revm::{
     handler::{EthPrecompiles, PrecompileProvider},
     interpreter::{CallInputs, CallScheme, Gas, InstructionResult, InterpreterResult},
     primitives::{hardfork::SpecId, AddressSet},
+    state::Bytecode,
 };
 
 use crate::natives::{NativeCall, NativeOutcome, NativeState, Natives, MAX_INPUT};
-use crate::Env;
+use crate::{Env, SSTORE_SET};
 
 const WARM_READ: u64 = 100;
 const COLD_SLOAD: u64 = 2_100;
-const SSTORE_SET: u64 = 20_000;
 const SSTORE_RESET: u64 = 5_000;
 const SSTORE_CLEARS_REFUND: u64 = 4_800;
 const SSTORE_SENTRY: u64 = 2_300;
@@ -296,6 +296,15 @@ impl<CTX: ContextTr> NativeState for JournalState<'_, CTX> {
             return;
         }
         self.account(address, |account| account.set_nonce(nonce));
+    }
+
+    fn set_code(&mut self, address: Address, code: Bytes) {
+        if !self.writable() {
+            return;
+        }
+        self.account(address, |account| {
+            account.set_code_and_hash_slow(Bytecode::new_raw(code))
+        });
     }
 
     fn code(&mut self, address: Address) -> Bytes {

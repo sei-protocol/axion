@@ -27,7 +27,7 @@ use revm::context::transaction::{AccessList, AccessListItem};
 use revm::context::TxEnv;
 use revm::state::{AccountInfo, Bytecode};
 use serde_json::{json, value::RawValue, Value};
-use seth_engine::{EngineError, Env, Natives, NoNatives, PreState, StateReadError};
+use seth_engine::{tx_gas_cap, EngineError, Env, Natives, NoNatives, PreState, StateReadError};
 use seth_evm_tx::{decode, decode_with, DecodedTx, Path, Signed, TxError};
 use seth_executor::{ChainSpec, FlatState, Receipt};
 
@@ -205,8 +205,9 @@ impl From<Block> for BlockRef<'_> {
 pub trait Chain: Send + Sync + 'static {
     fn chain(&self) -> &ChainSpec;
     fn gas_limit(&self) -> u64;
-    /// The most gas a transaction may declare, and so the most an
-    /// `eth_call` or `eth_estimateGas` runs with.
+    /// The most gas a lane block lets a transaction declare, and so the most
+    /// an `eth_call` runs with. `eth_estimateGas` also stays within the
+    /// EIP-7825 cap.
     fn max_tx_gas(&self) -> u64 {
         self.gas_limit()
     }
@@ -1447,7 +1448,9 @@ fn estimate_gas<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Result<u64, ErrorObje
     let (mut base, balance) = {
         let chain = rpc.chain();
         head_state(&*chain, args.get(1))?;
-        let base = call_tx(&*chain, arg(args, 0)?)?;
+        let mut base = call_tx(&*chain, arg(args, 0)?)?;
+        // Like go-ethereum under Osaka, estimate only gas a transaction may declare.
+        base.gas_limit = base.gas_limit.min(tx_gas_cap(chain.chain().spec));
         let balance = match balances.get(&base.caller) {
             Some(&balance) => balance,
             None => balance(&*chain, base.caller).map_err(state_failed)?,

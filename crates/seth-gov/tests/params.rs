@@ -157,7 +157,7 @@ fn unknown_names_are_quoted_and_capped() {
 fn run(state: &mut MemState, input: &[u8], value: u64) -> NativeOutcome {
     let env = Env {
         chain_id: 713_715,
-        spec: SpecId::PRAGUE,
+        spec: SpecId::AMSTERDAM,
         number: 1,
         timestamp: 1,
         gas_limit: 30_000_000,

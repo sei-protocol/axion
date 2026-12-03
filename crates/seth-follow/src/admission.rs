@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use alloy_primitives::{Address, B256, U256};
 use rayon::ThreadPool;
-use seth_engine::{Env, InvalidTransaction};
+use seth_engine::{Cfg, Env, InvalidTransaction};
 use seth_executor::{
     ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
 };
@@ -700,6 +700,14 @@ fn check_tx(tx: &DecodedTx, env: &Env) -> Result<(), String> {
         }) => Err(format!(
             "intrinsic gas too low: have {gas_limit}, want {initial_gas}"
         )),
+        Err(InvalidTransaction::TxGasLimitGreaterThanCap { gas_limit, cap }) => Err(format!(
+            "transaction gas limit too high (cap: {cap}, tx: {gas_limit})"
+        )),
+        Err(InvalidTransaction::CreateInitCodeSizeLimit) => Err(format!(
+            "max initcode size exceeded: code size {} limit {}",
+            tx.input().len(),
+            env.cfg().max_initcode_size()
+        )),
         Err(InvalidTransaction::GasFloorMoreThanGasLimit {
             gas_floor,
             gas_limit,
@@ -1082,7 +1090,7 @@ mod tests {
                 tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
             };
             assert_eq!(
-                check_tx(&tx, &env(SpecId::PRAGUE)),
+                check_tx(&tx, &env(SpecId::AMSTERDAM)),
                 refusal.map_or(Ok(()), |r| Err(r.into())),
                 "gas limit {gas_limit}"
             );
@@ -1118,7 +1126,7 @@ mod tests {
             to: TxKind::Call(Address::ZERO),
             ..Default::default()
         };
-        let env = env(SpecId::PRAGUE);
+        let env = env(SpecId::AMSTERDAM);
         assert_eq!(check_tx(&eip1559(base.clone()), &env), Ok(()));
         let tip_above_cap = TxEip1559 {
             max_priority_fee_per_gas: 3,
@@ -1162,6 +1170,45 @@ mod tests {
         assert_eq!(Code::of(&row(&delegation)), Code::Delegation);
         assert_eq!(Code::of(&row(&[0x60])), Code::Contract);
         assert_eq!(Code::of(&row(&delegation[..22])), Code::Contract);
+    }
+
+    #[test]
+    fn refuses_gas_above_the_cap_or_initcode_above_the_limit() {
+        let to = TxKind::Call(Address::ZERO);
+        for (gas_limit, kind, len, refusal) in [
+            (16_777_216, to, 0, None),
+            (
+                16_777_217,
+                to,
+                0,
+                Some("transaction gas limit too high (cap: 16777216, tx: 16777217)"),
+            ),
+            (16_000_000, TxKind::Create, 131_072, None),
+            (
+                16_000_000,
+                TxKind::Create,
+                131_073,
+                Some("max initcode size exceeded: code size 131073 limit 131072"),
+            ),
+            (16_000_000, to, 131_073, None),
+        ] {
+            let tx = TxEip1559 {
+                gas_limit,
+                to: kind,
+                input: vec![0; len].into(),
+                ..Default::default()
+            };
+            let tx = DecodedTx {
+                hash: [0; 32],
+                sender: SENDER.into_array(),
+                tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+            };
+            assert_eq!(
+                check_tx(&tx, &env(SpecId::AMSTERDAM)),
+                refusal.map_or(Ok(()), |r| Err(r.into())),
+                "gas limit {gas_limit}, input {len}"
+            );
+        }
     }
 
     #[test]

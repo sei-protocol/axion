@@ -9,7 +9,7 @@
 //! The roads recorded for the RPC live in a second database, so recording
 //! one never waits for a save to finish.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{Error, ErrorKind};

@@ -76,7 +76,7 @@ mod validator;
 use admission::{Accounts, Gate, Published, Recovering, Senders};
 use genesis::Genesis as GenesisFile;
 use history::Road;
-use metrics::{Metrics, METRICS};
+use metrics::{Lap, Metrics, Step, METRICS};
 use recorder::Recorder;
 use storage::{Backend, Retention, Store};
 
@@ -330,6 +330,13 @@ impl Chain {
                         );
                         Metrics::add_nanos(&METRICS.seal_nanos, sealing);
                         Metrics::add_nanos(&METRICS.plan_nanos, planning);
+                        let waited = sealing.abs_diff(planning);
+                        let waiting = if sealing > planning {
+                            &METRICS.plan_seal_wait_nanos
+                        } else {
+                            &METRICS.seal_plan_wait_nanos
+                        };
+                        Metrics::add_nanos(waiting, waited);
                         sealed = Some(seal);
                         next
                     })
@@ -890,7 +897,14 @@ async fn decode_roads<E: Epochs + Send + 'static>(
     roads: mpsc::Sender<Result<Fetched>>,
 ) {
     loop {
+        let waiting = if follower.prefetched() == 0 {
+            &METRICS.decode_road_wait_nanos
+        } else {
+            &METRICS.decode_blocks_wait_nanos
+        };
+        let started = Instant::now();
         let fetched = tokio::time::timeout(STALL, follower.next()).await;
+        Metrics::add_nanos(waiting, started.elapsed());
         let block = match fetched {
             Ok(road) => road.and_then(|road| {
                 let index = road.road.index();
@@ -927,7 +941,10 @@ async fn decode_roads<E: Epochs + Send + 'static>(
             Err(e) => Err(e),
         };
         let failed = decoded.is_err();
-        if roads.send(decoded).await.is_err() || failed {
+        let started = Instant::now();
+        let sent = roads.send(decoded).await;
+        Metrics::add_nanos(&METRICS.decode_room_wait_nanos, started.elapsed());
+        if sent.is_err() || failed {
             return;
         }
     }
@@ -2366,6 +2383,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
         // The road executed ahead on the state the last one left, and the
         // error that the stream ended with after it.
         let (mut ahead, mut failed) = (None, None);
+        let mut lap = Lap::start();
         // When the lane blocks of each road fetched and not yet executed were
         // created, in road order.
         let mut executing = VecDeque::new();
@@ -2380,6 +2398,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             };
             if awaits {
                 await_app_qc(rpc, &mut rx).await?;
+                lap.step(Step::AppQc);
                 continue;
             }
             let planned = match ahead.take() {
@@ -2405,8 +2424,11 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                         METRICS.unserved_road.store(0, Relaxed);
                     }
                     let road = road.ok_or_else(|| invalid("road stream ended"))??;
+                    lap.step(Step::Input);
                     let road = keep_proving(rpc, road, &mut executing);
-                    rpc.chain().plan(road)
+                    let planned = rpc.chain().plan(road);
+                    lap.step(Step::Plan);
+                    planned
                 }
             };
             // A road already decoded executes while this one is hashed; one
@@ -2420,6 +2442,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 Err(_) => None,
             };
             let (sealed, next) = rpc.chain().seal(planned, next);
+            lap.step(Step::Seal);
             ahead = next;
             let halted = 'extend: {
                 let mut chain = rpc.chain_mut();
@@ -2460,6 +2483,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             if let Some(halt) = halted {
                 return Err(save_and_halt(rpc, halt).await);
             }
+            lap.step(Step::Extend);
             let record = {
                 let chain = rpc.chain();
                 chain.hand_off()?;
@@ -2471,6 +2495,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                     .push(road, keep_from)
                     .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
             }
+            lap.step(Step::Record);
             // The save covers the head, so it starts once the head is recorded.
             // A snapshot needs a save of its own road, which queues behind a
             // running save. Only a second snapshot due before that one
@@ -2491,6 +2516,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 }
             }
             rpc.announce();
+            lap.step(Step::Save);
         }
     }
     .await;

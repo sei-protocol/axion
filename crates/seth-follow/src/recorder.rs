@@ -237,9 +237,11 @@ impl Shared {
         // A merge may be left from before a restart.
         let mut merging = true;
         loop {
+            let started = Instant::now();
             while queue.waiting.is_empty() && !queue.stopped && !merging {
                 queue = self.wait(queue);
             }
+            Metrics::add_nanos(&METRICS.record_input_wait_nanos, started.elapsed());
             if queue.waiting.is_empty() && queue.stopped {
                 return;
             }

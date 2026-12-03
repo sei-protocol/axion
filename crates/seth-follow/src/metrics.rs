@@ -78,6 +78,20 @@ pub struct Metrics {
     pub plan_nanos: AtomicU64,
     pub seal_nanos: AtomicU64,
     pub apply_nanos: AtomicU64,
+    /// Time decoding waited for its next road: for consensus to finalise it,
+    /// or for its lane blocks once it had.
+    pub decode_road_wait_nanos: AtomicU64,
+    pub decode_blocks_wait_nanos: AtomicU64,
+    /// Time decoding waited for room for a decoded road.
+    pub decode_room_wait_nanos: AtomicU64,
+    /// Time the next road's plan waited for the seal beside it, and the
+    /// seal for that plan.
+    pub plan_seal_wait_nanos: AtomicU64,
+    pub seal_plan_wait_nanos: AtomicU64,
+    /// Time the recorder waited for roads to record.
+    pub record_input_wait_nanos: AtomicU64,
+    /// Time each [`Step`] of the road loop took.
+    pub step_nanos: [AtomicU64; STEPS.len()],
     pub peer_switches: AtomicU64,
     /// AppQCs received for roads not executed yet.
     pub app_qcs_queued: AtomicU64,
@@ -128,6 +142,51 @@ pub struct Duty {
 }
 
 pub static METRICS: Metrics = Metrics::new();
+
+/// The steps of the loop that executes roads one at a time.
+#[derive(Clone, Copy)]
+pub enum Step {
+    /// Waiting for an AppQC to check roads against.
+    AppQc,
+    /// Waiting for a decoded road.
+    Input,
+    /// Executing a road no seal overlapped.
+    Plan,
+    /// Hashing a road, beside the next road's execution.
+    Seal,
+    /// Applying a sealed road to the chain.
+    Extend,
+    /// Handing a road to RPC and the recorder.
+    Record,
+    /// Starting saves and snapshots.
+    Save,
+}
+
+const STEPS: [(Step, &str); 7] = [
+    (Step::AppQc, "app_qc"),
+    (Step::Input, "input"),
+    (Step::Plan, "plan"),
+    (Step::Seal, "seal"),
+    (Step::Extend, "extend"),
+    (Step::Record, "record"),
+    (Step::Save, "save"),
+];
+
+/// Times the road loop's steps, each from where the last one ended.
+pub struct Lap(Instant);
+
+impl Lap {
+    pub fn start() -> Self {
+        Self(Instant::now())
+    }
+
+    /// Counts the time since the last step ended as `step`'s.
+    pub fn step(&mut self, step: Step) {
+        let now = Instant::now();
+        Metrics::add_nanos(&METRICS.step_nanos[step as usize], now - self.0);
+        self.0 = now;
+    }
+}
 
 /// Upper bounds, in seconds, of the [`Latency`] buckets: sei-chain's
 /// `exp(0.001, 1.5, 30)`, computed as Prometheus's `ExponentialBuckets` does.
@@ -233,6 +292,13 @@ impl Metrics {
             plan_nanos: AtomicU64::new(0),
             seal_nanos: AtomicU64::new(0),
             apply_nanos: AtomicU64::new(0),
+            decode_road_wait_nanos: AtomicU64::new(0),
+            decode_blocks_wait_nanos: AtomicU64::new(0),
+            decode_room_wait_nanos: AtomicU64::new(0),
+            plan_seal_wait_nanos: AtomicU64::new(0),
+            seal_plan_wait_nanos: AtomicU64::new(0),
+            record_input_wait_nanos: AtomicU64::new(0),
+            step_nanos: [const { AtomicU64::new(0) }; STEPS.len()],
             peer_switches: AtomicU64::new(0),
             app_qcs_queued: AtomicU64::new(0),
             refused: AtomicU64::new(0),
@@ -541,6 +607,7 @@ impl Metrics {
         out += &self.thread_rows();
         out += &actor_rows();
         out += &recovery_rows();
+        out += &self.wait_rows();
         if let Some(calls) = seth_rpc::CALLS.get() {
             out += &rpc_rows(calls);
             out += &log_rows(&seth_rpc::LOGS);
@@ -568,6 +635,44 @@ impl Metrics {
             self.senders_taken.load(Relaxed),
             self.senders_dropped.load(Relaxed),
         )
+    }
+
+    /// The time each pipeline stage waited for its input and for room
+    /// downstream, then the time each step of the road loop took.
+    fn wait_rows(&self) -> String {
+        let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
+        let waits = [
+            ("decode", "road", &self.decode_road_wait_nanos),
+            ("decode", "blocks", &self.decode_blocks_wait_nanos),
+            ("decode", "room", &self.decode_room_wait_nanos),
+            ("execute", "input", &self.step_nanos[Step::Input as usize]),
+            ("execute", "app_qc", &self.step_nanos[Step::AppQc as usize]),
+            ("execute", "room", &self.record_wait_nanos),
+            ("plan", "room", &self.plan_seal_wait_nanos),
+            ("seal", "input", &self.seal_plan_wait_nanos),
+            ("record", "input", &self.record_input_wait_nanos),
+        ];
+        let mut out = String::from(
+            "# HELP seth_follow_stage_wait_seconds_total Time a pipeline stage waited, \
+             for its input (a road from consensus, its lane blocks, an AppQC) or for room \
+             downstream.\n# TYPE seth_follow_stage_wait_seconds_total counter\n",
+        );
+        for (stage, on, nanos) in waits {
+            out += &format!(
+                "seth_follow_stage_wait_seconds_total{{stage=\"{stage}\",on=\"{on}\"}} {}\n",
+                seconds(nanos)
+            );
+        }
+        out += "# HELP seth_follow_road_loop_seconds_total Time the loop that executes roads \
+                one at a time spent in each step; the steps add up to its running time.\n\
+                # TYPE seth_follow_road_loop_seconds_total counter\n";
+        for (step, label) in STEPS {
+            out += &format!(
+                "seth_follow_road_loop_seconds_total{{step=\"{label}\"}} {}\n",
+                seconds(&self.step_nanos[step as usize])
+            );
+        }
+        out
     }
 
     /// The transactions roads rejected or the canonical order left out, by
@@ -1470,6 +1575,23 @@ mod tests {
                 rows.ends_with(&format!("seth_follow_history_roads {roads}\n")),
                 "{rows}"
             );
+        }
+    }
+
+    #[test]
+    fn exports_the_time_each_road_loop_step_took() {
+        let saving = || METRICS.step_nanos[Step::Save as usize].load(Relaxed);
+        let before = saving();
+        let mut lap = Lap::start();
+        std::thread::sleep(Duration::from_millis(2));
+        lap.step(Step::Save);
+        assert!(saving() - before >= 2_000_000);
+        let rendered = METRICS.render();
+        for row in [
+            "seth_follow_road_loop_seconds_total{step=\"save\"} ",
+            "seth_follow_stage_wait_seconds_total{stage=\"decode\",on=\"blocks\"} ",
+        ] {
+            assert!(rendered.contains(row), "{rendered}");
         }
     }
 

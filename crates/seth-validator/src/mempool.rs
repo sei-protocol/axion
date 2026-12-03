@@ -539,6 +539,18 @@ impl Mempool {
         self.queue.len()
     }
 
+    /// Puts the transactions of every sealed lane block back at the head of
+    /// the queue, in order, for a lane that will not finalise them.
+    pub fn unseal(&mut self) {
+        for block in self.sealed.drain(..).rev() {
+            for (tx, id) in block.into_iter().rev() {
+                if self.pending.get(&tx.sender).is_some_and(|p| p.id == id) {
+                    self.queue.push_front(tx);
+                }
+            }
+        }
+    }
+
     /// Takes the next block's worth of transactions, in arrival order.
     pub fn seal(&mut self, now: SystemTime) -> Payload {
         let txs: Vec<Tx> = self.queue.drain(..self.count()).collect();

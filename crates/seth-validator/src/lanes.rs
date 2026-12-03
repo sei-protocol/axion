@@ -133,23 +133,28 @@ impl Lanes {
 
     /// Holds the lanes `ids`: a lane already held keeps its blocks, a new one
     /// starts empty at block 0, and a held lane not in `ids` is dropped.
-    pub fn set(&mut self, ids: impl IntoIterator<Item = LaneId>) -> Result<()> {
+    /// Returns the validators whose lanes are new.
+    pub fn set(&mut self, ids: impl IntoIterator<Item = LaneId>) -> Result<Vec<[u8; 32]>> {
         let mut lanes = HashMap::new();
+        let mut new = Vec::new();
         for id in ids {
             let key = lane_key(&id)?;
             let lane = match self.lanes.remove(&key) {
                 Some(lane) if lane.id == id => lane,
-                _ => Lane {
-                    id,
-                    first: 0,
-                    parent_of_first: Some(Hash::default()),
-                    blocks: VecDeque::new(),
-                },
+                _ => {
+                    new.push(key);
+                    Lane {
+                        id,
+                        first: 0,
+                        parent_of_first: Some(Hash::default()),
+                        blocks: VecDeque::new(),
+                    }
+                }
             };
             lanes.insert(key, lane);
         }
         self.lanes = lanes;
-        Ok(())
+        Ok(new)
     }
 
     /// The number of the next block on `validator`'s lane.

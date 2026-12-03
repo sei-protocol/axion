@@ -339,6 +339,10 @@ struct State {
     app_votes: VecDeque<SignedAppVote>,
     /// Own lane blocks not yet finalised, by number, with when each was made.
     produced: VecDeque<(u64, Instant)>,
+    /// The last road with an AppQC when the lanes held were last set.
+    anchor: u64,
+    /// The first road after the epoch of `anchor`.
+    anchor_next: u64,
     /// The own lane block written but not yet synced, which is not served.
     unsynced: Option<u64>,
     /// Per peer lane, ends when the last block written to it is synced. A sync
@@ -476,17 +480,57 @@ fn restored_parent(
     if let Some(h) = stored.parent(next)? {
         return Ok(Some(h));
     }
+    let mut ranges = Vec::with_capacity(qcs.len());
     for qc in qcs.iter().rev() {
-        let header = qc.vote.as_ref().and_then(|v| v.header.as_ref());
-        let (_, n, last) = lane_range(header, lane).map_err(other)?;
-        if n != next {
-            break;
-        }
-        if last != Hash::default() {
-            return Ok(Some(last));
+        ranges.push(lane_range(qc_header(qc), lane).map_err(other)?);
+    }
+    Ok(ranges
+        .into_iter()
+        .skip_while(|(_, n, _)| *n != next)
+        .take_while(|(_, n, _)| *n == next)
+        .map(|(.., last)| last)
+        .find(|last| *last != Hash::default()))
+}
+
+fn qc_header(qc: &CommitQc) -> Option<&seth_p2p::autobahn::RoadBlockHeader> {
+    qc.vote.as_ref()?.header.as_ref()
+}
+
+/// The first road that a reopened member has finalised but not served, as
+/// [`Node::requeue`] counts it.
+fn first_unserved(qcs: &VecDeque<CommitQc>, served: Option<u64>) -> u64 {
+    let Some(last) = qcs.back().and_then(road_of) else {
+        return 0;
+    };
+    let first = qcs.front().and_then(road_of).unwrap_or(last);
+    served
+        .unwrap_or(first)
+        .max((last + 1).saturating_sub(MAX_UNSERVED as u64))
+}
+
+/// The next block that `qcs` finalise on `lane`, and the first block of
+/// that lane the roads from `unserved` on hold, which a reopened member
+/// keeps to serve them.
+fn restored_range(
+    qcs: &VecDeque<CommitQc>,
+    lane: ([u8; 32], u64),
+    unserved: u64,
+) -> Result<(u64, u64)> {
+    let mut next = 0;
+    let mut from = None;
+    let id = lane_id(&lane.0, lane.1);
+    for qc in qcs {
+        let header = qc_header(qc);
+        next = next.max(lane_range(header, lane).map_err(other)?.1);
+        if from.is_none() && road_of(qc).is_some_and(|r| r >= unserved) {
+            from = header
+                .into_iter()
+                .flat_map(|h| &h.lane_ranges)
+                .find(|r| r.lane_id.as_ref() == Some(&id))
+                .and_then(|r| r.first);
         }
     }
-    Ok(None)
+    Ok((next, from.unwrap_or(next).min(next)))
 }
 
 /// A finalised road on its way to `served`: the lane blocks of it held here,
@@ -625,17 +669,18 @@ fn held_lanes(previous: Option<&Epoch>, epoch: &Epoch) -> Vec<([u8; 32], u64)> {
     lanes
 }
 
-/// The lanes held on reopening in `epoch`: its committee's, and, as
-/// sei-tendermint restores the two epochs of its anchor, those of the epoch of
-/// `anchor`, the last road with an AppQC, and of the epoch after that one.
+/// The lanes [`held_lanes`] gives and, as sei-tendermint keeps the two
+/// epochs of its anchor, those of the epoch of `anchor`, the last road with
+/// an AppQC, and of the epoch after that one.
 fn restored_lanes<E: Epochs + ?Sized>(
     epochs: &E,
     anchor: u64,
+    previous: Option<&Epoch>,
     epoch: &Epoch,
 ) -> Vec<([u8; 32], u64)> {
     let first = epochs.epoch(anchor);
     let next = first.as_ref().and_then(|e| epochs.epoch(e.next_road));
-    let mut lanes = held_lanes(None, epoch);
+    let mut lanes = held_lanes(previous, epoch);
     for m in [first, next]
         .iter()
         .flatten()
@@ -705,11 +750,9 @@ impl Node {
             .epoch(road)
             .ok_or_else(|| other(format!("no committee for road {road}")))?;
         log_entered(&epoch);
-        let header = committed
-            .as_ref()
-            .and_then(|q| q.vote.as_ref()?.header.as_ref());
         let anchor = served.app_qc_roads().last().copied().unwrap_or(cfg.start);
-        let members = restored_lanes(&*cfg.epochs, anchor, &epoch);
+        let members = restored_lanes(&*cfg.epochs, anchor, None, &epoch);
+        let anchor_next = cfg.epochs.epoch(anchor).map_or(0, |e| e.next_road);
         let mut lanes = Lanes::new(
             cfg.seed,
             members
@@ -719,8 +762,10 @@ impl Node {
         .map_err(other)?;
         let (mut blocks, held) = Blocks::open(&cfg.dir.join("lanes"), &members)?;
         let mut tally = Tally::default();
+        let unserved = first_unserved(&qcs, served.next());
+        let mut finalised = Vec::with_capacity(members.len());
         for (&lane, (_, stored)) in members.iter().zip(&held) {
-            let (_, next, _) = lane_range(header, lane).map_err(other)?;
+            let (next, from) = restored_range(&qcs, lane, unserved)?;
             // As seid's producer does after a restart, a lane block whose
             // parent nothing names chains to zero; receivers hold no
             // predecessor to check it against by then.
@@ -735,15 +780,27 @@ impl Node {
                 }
                 Hash::default()
             });
-            lanes.prune(&lane.0, next, Some(parent));
-            blocks.prune(&lane.0, next, Some(parent))?;
+            let from_parent = match from == next {
+                true => Some(parent),
+                false => restored_parent(stored, &qcs, lane, from)?,
+            };
+            lanes.prune(&lane.0, from, from_parent);
+            blocks.prune(&lane.0, from, from_parent)?;
             tally.prune(lane.0, next);
+            finalised.push((lane.0, next, parent));
         }
         let mut lane_votes = Vec::new();
         for b in held.into_iter().flat_map(|(_, l)| l.blocks) {
             if lanes.push(b.clone()).map_err(other)? == Pushed::Added {
                 let header = b.msg.and_then(|b| b.header).unwrap_or_default();
-                lane_votes.push(lanes.vote(&header, epoch.index));
+                let lane = lane_of(&header);
+                let n = header.block_number.unwrap_or_default();
+                if finalised
+                    .iter()
+                    .any(|(k, next, _)| Some(*k) == lane && n >= *next)
+                {
+                    lane_votes.push(lanes.vote(&header, epoch.index));
+                }
             }
         }
         let consensus = Consensus::new(
@@ -797,6 +854,8 @@ impl Node {
             produced: VecDeque::new(),
             unsynced: None,
             syncing: HashMap::new(),
+            anchor,
+            anchor_next,
         };
         let node = Arc::new(Self {
             seed: cfg.seed,
@@ -828,6 +887,9 @@ impl Node {
                 node.vote(&mut st, v);
             }
             node.requeue(&mut st);
+            for (key, next, parent) in finalised {
+                st.lanes.prune(&key, next, Some(parent));
+            }
             let step = st.consensus.resume().map_err(other)?;
             node.handle(&mut st, step)?;
         }
@@ -1187,6 +1249,7 @@ impl Node {
         self.stats.road.store(index, Relaxed);
         let qcs = st.app.finalise(index + 1);
         self.keep_app_qcs(st, qcs);
+        self.retire_lanes(st)?;
         if index + 1 == st.epoch.next_road {
             let road = index + 1;
             let next = self
@@ -1259,21 +1322,54 @@ impl Node {
         Ok(())
     }
 
-    /// Holds the lanes of `epoch` and of the epoch it follows, dropping the
-    /// rest with their blocks and votes. A new lane starts empty at block 0.
+    /// Holds the lanes of `epoch`, of the epoch it follows and of the anchor's
+    /// two epochs, dropping the rest with their blocks and votes. A new lane
+    /// starts empty at block 0. Leaving the committee queues this member's
+    /// unfinalised transactions again.
     fn hand_over_lanes(&self, st: &mut State, epoch: &Epoch) -> Result<()> {
-        let lanes = held_lanes(Some(&st.epoch), epoch);
-        st.lanes
-            .set(lanes.iter().map(|(key, joined)| lane_id(key, *joined)))
-            .map_err(other)?;
-        self.lock_blocks().set(&lanes)?;
-        let keys: Vec<_> = lanes.iter().map(|(key, _)| *key).collect();
-        st.tally.retain(&keys);
-        st.syncing.retain(|key, _| keys.contains(key));
+        let lanes = restored_lanes(&*self.epochs, st.anchor, Some(&st.epoch), epoch);
+        self.hold_lanes(st, &lanes)?;
+        let own = |e: &Epoch| e.committee.member(&self.key).map(|m| m.joined);
+        if own(&st.epoch).is_some_and(|j| own(epoch) != Some(j)) {
+            st.produced.clear();
+            self.lock_mempool().unseal();
+        }
+        Ok(())
+    }
+
+    /// Drops the lanes of an epoch the anchor has left, once an AppQC moves
+    /// it into a later epoch.
+    fn retire_lanes(&self, st: &mut State) -> Result<()> {
+        let anchor = self.lock_served().last_app_qc_road();
+        let Some(anchor) = anchor.filter(|r| *r >= st.anchor_next) else {
+            return Ok(());
+        };
+        st.anchor = anchor;
+        st.anchor_next = self.epochs.epoch(anchor).map_or(u64::MAX, |e| e.next_road);
+        let lanes = restored_lanes(&*self.epochs, anchor, None, &st.epoch);
+        self.hold_lanes(st, &lanes)
+    }
+
+    /// Holds `lanes`, dropping the blocks, votes and tallies of every other
+    /// lane, and of a lane held before under an earlier joining.
+    fn hold_lanes(&self, st: &mut State, lanes: &[([u8; 32], u64)]) -> Result<()> {
+        let ids: Vec<_> = lanes
+            .iter()
+            .map(|(key, joined)| lane_id(key, *joined))
+            .collect();
+        let new = st.lanes.set(ids.iter().cloned()).map_err(other)?;
+        self.lock_blocks().set(lanes)?;
+        let kept: Vec<_> = lanes
+            .iter()
+            .map(|(key, _)| *key)
+            .filter(|key| !new.contains(key))
+            .collect();
+        st.tally.retain(&kept);
+        st.syncing.retain(|key, _| kept.contains(key));
         st.lane_votes.retain(|v| {
             vote_header(v)
-                .and_then(lane_of)
-                .is_some_and(|k| keys.contains(&k))
+                .and_then(|h| h.lane_id.as_ref())
+                .is_some_and(|id| ids.contains(id))
         });
         Ok(())
     }
@@ -4006,10 +4102,110 @@ mod tests {
         }
         let lanes = net.dirs[0].join("lanes");
         assert!(lanes.join(hex(&dropped)).exists());
-        n.hand_over_lanes(&mut n.lock(), &later).unwrap();
-        assert_eq!(n.lock().lanes.next(&dropped), None);
-        assert_eq!(n.lock().lanes.next(&added), Some(0));
+        // With no AppQC, the anchor is still in epoch 0, which has the lane.
+        let mut st = n.lock();
+        n.hand_over_lanes(&mut st, &later).unwrap();
+        assert_eq!(st.lanes.next(&dropped), Some(0));
+        assert!(lanes.join(hex(&dropped)).exists());
+        let app_qc = AppQc {
+            vote: Some(seth_p2p::autobahn::AppProposal {
+                road_index: Some(3),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        n.keep_app_qcs(&st, Some(app_qc));
+        n.retire_lanes(&mut st).unwrap();
+        assert_eq!(st.lanes.next(&dropped), None);
+        assert_eq!(st.lanes.next(&added), Some(0));
         assert!(!lanes.join(hex(&dropped)).exists());
+    }
+
+    /// The epoch after the genesis one, which drops the last genesis member,
+    /// and the epoch after that, which it rejoins.
+    fn away_and_back(net: &Net) -> (Member, Epoch, Epoch) {
+        let mut members = net.epochs.1.members().to_vec();
+        let back = members.pop().unwrap();
+        let away = Epoch {
+            index: 1,
+            first_road: 2,
+            next_road: 4,
+            committee: Committee::new(members.clone()).unwrap(),
+        };
+        members.push(Member { joined: 2, ..back });
+        let rejoined = Epoch {
+            index: 2,
+            first_road: 4,
+            next_road: u64::MAX,
+            committee: Committee::new(members).unwrap(),
+        };
+        (back, away, rejoined)
+    }
+
+    fn lane_vote(key: &[u8; 32], joined: u64) -> LaneVote {
+        LaneVote {
+            lane_vote: Some(seth_p2p::autobahn::SignedLaneVote {
+                msg: Some(seth_p2p::autobahn::LaneVote {
+                    epoch_index: Some(0),
+                    header: Some(BlockHeader {
+                        lane_id: Some(lane_id(key, joined)),
+                        block_number: Some(0),
+                        ..Default::default()
+                    }),
+                }),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn a_rejoined_lane_drops_the_votes_of_its_old_lane() {
+        let net = Net::new();
+        let (back, away, rejoined) = away_and_back(&net);
+        let i = (0..4)
+            .find(|i| ed25519::public(&net.seeds[*i]) != back.key)
+            .unwrap();
+        let stays = away.committee.members()[0].key;
+        let n = net.open(i);
+        let mut st = n.lock();
+        n.hand_over_lanes(&mut st, &away).unwrap();
+        st.epoch = away;
+        st.tally.prune(back.key, 500);
+        st.tally.prune(stays, 7);
+        st.syncing.insert(back.key, oneshot::channel().1);
+        st.lane_votes = vec![lane_vote(&back.key, 0), lane_vote(&stays, 0)];
+        n.hand_over_lanes(&mut st, &rejoined).unwrap();
+        assert_eq!(st.lanes.next(&back.key), Some(0));
+        let first = |k| st.tally.lanes.get(k).map(|(f, _)| *f);
+        assert_eq!(first(&back.key), None);
+        assert_eq!(first(&stays), Some(7));
+        assert!(!st.syncing.contains_key(&back.key));
+        assert_eq!(st.lane_votes, vec![lane_vote(&stays, 0)]);
+    }
+
+    #[test]
+    fn a_member_that_leaves_queues_its_unfinalised_transactions_again() {
+        let net = Net::new();
+        let (back, away, _) = away_and_back(&net);
+        let i = (0..4)
+            .find(|i| ed25519::public(&net.seeds[*i]) == back.key)
+            .unwrap();
+        let n = net.open(i);
+        let mut st = n.lock();
+        let tx = Tx {
+            raw: vec![1],
+            sender: [1; 20],
+            nonce: 0,
+            gas_wanted: 21_000,
+            gas_estimated: 21_000,
+            cost: [0; 32],
+        };
+        n.lock_mempool().insert(tx, 0, U256::ZERO).unwrap();
+        n.lock_mempool().seal(SystemTime::now());
+        st.produced.push_back((0, Instant::now()));
+        n.hand_over_lanes(&mut st, &away).unwrap();
+        assert!(st.produced.is_empty());
+        assert_eq!(n.lock_mempool().len(), 1);
     }
 
     #[tokio::test]
@@ -4069,37 +4265,47 @@ mod tests {
             .find(|s| ed25519::public(s) == gone)
             .unwrap();
         let epochs = Changing(net.epochs.1.clone(), Committee::new(members).unwrap());
-        let block = Lanes::new(seed, [(lane_id(&gone, 0), 0)])
-            .unwrap()
-            .produce(Mempool::new(net.config(0).limits, 1).seal(SystemTime::now()))
-            .unwrap();
-        let header = block.msg.as_ref().and_then(|b| b.header.as_ref()).unwrap();
-        let hash = block_header_hash(header).unwrap();
+        let mut lane = Lanes::new(seed, [(lane_id(&gone, 0), 0)]).unwrap();
         let (mut blocks, _) = Blocks::open(&net.dirs[0].join("lanes"), &[(gone, 0)]).unwrap();
-        blocks.append(&gone, 0, &block).unwrap();
+        // Road 0 finalised and served block 0, which the log no longer holds.
+        let mut hashes = Vec::new();
+        for n in 0..3 {
+            let payload = Mempool::new(net.config(0).limits, 1).seal(SystemTime::now());
+            let block = lane.produce(payload).unwrap();
+            let header = block.msg.as_ref().and_then(|b| b.header.as_ref()).unwrap();
+            hashes.push(block_header_hash(header).unwrap());
+            if n == 0 {
+                blocks.prune(&gone, 1, Some(hashes[0])).unwrap();
+            } else {
+                blocks.append(&gone, n, &block).unwrap();
+            }
+        }
         blocks.sync(&gone).unwrap();
         drop(blocks);
-        let qc = |index, next: u64, last: Hash| CommitQc {
+        let qc = |index, lane_ranges| CommitQc {
             vote: Some(seth_p2p::autobahn::CommitVote {
                 header: Some(seth_p2p::autobahn::RoadBlockHeader {
                     index: Some(index),
-                    lane_ranges: vec![seth_p2p::autobahn::LaneRange {
-                        first: Some(0),
-                        next: Some(next),
-                        last_hash: Some(last.to_vec()),
-                        lane_id: Some(lane_id(&gone, 0)),
-                    }],
+                    lane_ranges,
                     ..Default::default()
                 }),
                 ..Default::default()
             }),
             ..Default::default()
         };
+        let range = seth_p2p::autobahn::LaneRange {
+            first: Some(1),
+            next: Some(3),
+            last_hash: Some(hashes[2].to_vec()),
+            lane_id: Some(lane_id(&gone, 0)),
+        };
         let (mut commits, _) = Log::open(&net.dirs[0].join("commits"), SEGMENT_SIZE).unwrap();
-        commits.append(1, &qc(1, 1, hash).encode_to_vec()).unwrap();
+        commits
+            .append(1, &qc(1, vec![range]).encode_to_vec())
+            .unwrap();
         for road in 2..4 {
             commits
-                .append(road, &qc(road, 0, [0; 32]).encode_to_vec())
+                .append(road, &qc(road, vec![]).encode_to_vec())
                 .unwrap();
         }
         commits.sync().unwrap();
@@ -4111,13 +4317,16 @@ mod tests {
         };
         let n = Node::open(cfg).unwrap();
         assert_eq!(n.lock().epoch.index, 1);
-        let pos = LaneBlockPos {
-            index: Some(1),
-            offset: Some(0),
-        };
-        assert!(serve::Data::block(&*n, &pos).await.unwrap().is_some());
+        for offset in 0..2 {
+            let pos = LaneBlockPos {
+                index: Some(1),
+                offset: Some(offset),
+            };
+            assert!(serve::Data::block(&*n, &pos).await.unwrap().is_some());
+        }
+        assert_eq!(n.lock().lanes.next(&gone), Some(3));
         // With an AppQC in epoch 1, seid's anchor no longer holds epoch 0.
-        let held = restored_lanes(&*epochs, 3, &epochs.epoch(4).unwrap());
+        let held = restored_lanes(&*epochs, 3, None, &epochs.epoch(4).unwrap());
         assert!(held.iter().all(|(key, _)| *key != gone));
     }
 

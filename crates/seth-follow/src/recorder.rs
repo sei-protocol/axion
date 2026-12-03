@@ -329,10 +329,12 @@ impl Shared {
         // A merge may be left from before a restart.
         let mut merging = true;
         loop {
+            // With nothing to index or merge, it waits for roads, or for a
+            // durable history to sync its index against, rather than spin.
             while queue.unindexed.is_empty()
                 && !queue.written
                 && !merging
-                && unsynced == 0
+                && (unsynced == 0 || queue.indexed > queue.synced)
                 && queue.failed.is_none()
             {
                 queue = self.wait(queue);
@@ -361,11 +363,6 @@ impl Shared {
                 return;
             }
             self.changed.notify_all();
-            // With nothing to index or merge, it waits for a durable
-            // history to sync against, rather than spin.
-            if queue.unindexed.is_empty() && !merging && unsynced > 0 && !durable {
-                queue = self.wait(queue);
-            }
         }
     }
 
@@ -529,6 +526,34 @@ mod tests {
         pushing.join().unwrap();
         recorder.flush().unwrap();
         assert!(recorder.tx(&first).is_none());
+    }
+
+    /// A writer that ends while a road is being indexed still lets the
+    /// indexer end, so stopping the recorder returns.
+    #[test]
+    fn stops_once_the_writer_ends_during_an_index() {
+        let history = Arc::new(HeldIndex::default());
+        let recorder = Recorder::spawn(history.clone(), true);
+        let let_go = LetGo(history.clone());
+        recorder.push(crate::history::tests::road(1), 0).unwrap();
+        let mut recorded = history.recorded.lock().unwrap();
+        while *recorded == 0 {
+            recorded = history.changed.wait(recorded).unwrap();
+        }
+        drop(recorded);
+        let shared = recorder.shared.clone();
+        let (stopped, stop) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(recorder);
+            let _ = stopped.send(());
+        });
+        let mut queue = shared.lock();
+        while !queue.written {
+            queue = shared.wait(queue);
+        }
+        drop((queue, let_go));
+        stop.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the recorder stopped");
     }
 
     /// A writer that panics fails recording, so nothing waits on it.

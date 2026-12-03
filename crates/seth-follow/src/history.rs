@@ -179,6 +179,11 @@ pub(crate) mod tests {
     use crate::storage::History;
     use crate::store::RedbStore;
 
+    /// `roads` as the recorder hands them to a history.
+    pub(crate) fn shared(roads: &[Road]) -> Vec<std::sync::Arc<Road>> {
+        roads.iter().cloned().map(std::sync::Arc::new).collect()
+    }
+
     pub(crate) fn road(number: u64) -> Road {
         let receipt = |index: u8, logs: Vec<Log>| Receipt {
             tx_type: 2,
@@ -232,8 +237,12 @@ pub(crate) mod tests {
         assert_eq!(store.road(5).unwrap(), None);
         assert_eq!(store.tx(&[0; 32]).unwrap(), None);
         let (five, six) = (road(5), road(6));
-        store.record(std::slice::from_ref(&five), 0).unwrap();
-        store.record(std::slice::from_ref(&six), 0).unwrap();
+        store
+            .record(&shared(std::slice::from_ref(&five)), 0)
+            .unwrap();
+        store
+            .record(&shared(std::slice::from_ref(&six)), 0)
+            .unwrap();
         assert_eq!(store.road(6).unwrap(), Some(six.clone()));
         assert_eq!(store.road_by_hash(&five.hash).unwrap(), Some(five.clone()));
         assert_eq!(store.road_by_hash(&[0; 32]).unwrap(), None);

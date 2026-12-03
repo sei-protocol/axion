@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use seth_executor::{Path, RECOVERED};
+use seth_executor::{Path, Rejected, Rejection, RECOVERED};
 use seth_validator::node::{Heard, Node};
 use seth_validator::stats::{Actor, LockTimes, Signed, Stats};
 
@@ -97,6 +97,9 @@ pub struct Metrics {
     /// dropped before any did.
     pub senders_taken: AtomicU64,
     pub senders_dropped: AtomicU64,
+    /// Transactions roads rejected without running them, by reason, in the
+    /// order of [`Rejection::ALL`].
+    pub rejected: [AtomicU64; Rejection::ALL.len()],
     /// Bytes on disk by store, and free and in all on the `--data` volume,
     /// as last sampled.
     pub disk: Mutex<Vec<(&'static str, u64)>>,
@@ -236,6 +239,7 @@ impl Metrics {
             held_deleted: AtomicU64::new(0),
             senders_taken: AtomicU64::new(0),
             senders_dropped: AtomicU64::new(0),
+            rejected: [const { AtomicU64::new(0) }; Rejection::ALL.len()],
             seal_threads: AtomicU64::new(0),
             recover_threads: AtomicU64::new(0),
             disk: Mutex::new(Vec::new()),
@@ -272,6 +276,13 @@ impl Metrics {
     /// Counts an admitted sender a road's decode took.
     pub fn sender_taken(&self) {
         self.senders_taken.fetch_add(1, Relaxed);
+    }
+
+    /// Counts the transactions a road rejected without running them.
+    pub fn rejected(&self, rejected: &[Rejected]) {
+        for tx in rejected {
+            self.rejected[tx.refusal.reason() as usize].fetch_add(1, Relaxed);
+        }
     }
 
     /// Counts an admitted sender dropped before a road's decode took it.
@@ -521,6 +532,7 @@ impl Metrics {
             out += &log_rows(&seth_rpc::LOGS);
         }
         out += &self.sender_rows();
+        out += &self.rejected_rows();
         out += &self.disk_rows();
         if let Some(recorder) = self.recorder.get().and_then(Weak::upgrade) {
             out += &recorder_rows(&recorder);
@@ -542,6 +554,22 @@ impl Metrics {
             self.senders_taken.load(Relaxed),
             self.senders_dropped.load(Relaxed),
         )
+    }
+
+    /// The transactions roads rejected without running them, by reason.
+    fn rejected_rows(&self) -> String {
+        let mut out = "# HELP seth_follow_txs_rejected_total Transactions roads rejected \
+                       without running them, by reason.\n\
+                       # TYPE seth_follow_txs_rejected_total counter\n"
+            .to_owned();
+        for (reason, count) in Rejection::ALL.iter().zip(&self.rejected) {
+            out += &format!(
+                "seth_follow_txs_rejected_total{{reason=\"{}\"}} {}\n",
+                reason.label(),
+                count.load(Relaxed)
+            );
+        }
+        out
     }
 
     /// The stores' bytes on disk and the `--data` volume's space, once sampled.

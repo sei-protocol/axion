@@ -27,6 +27,7 @@ pub struct Blocks {
 }
 
 struct Lane {
+    joined: u64,
     log: Log,
     parent: Slot,
     /// The `first` and parent hash the slot holds.
@@ -49,20 +50,56 @@ pub(crate) fn hex(key: &[u8; 32]) -> String {
     key.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The directory of the lane that `key` joined in epoch `joined`.
+fn lane_dir(key: &[u8; 32], joined: u64) -> String {
+    match joined {
+        0 => hex(key),
+        _ => format!("{}-{joined}", hex(key)),
+    }
+}
+
 fn invalid_data(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
     Error::new(ErrorKind::InvalidData, e)
 }
 
 impl Blocks {
-    /// Opens the logs of the lanes of `validators`, returning what they hold.
-    pub fn open(dir: &Path, validators: &[[u8; 32]]) -> Result<(Self, Held)> {
+    /// Opens the logs of `lanes`, each a validator key and the epoch its
+    /// lane joined, returning what they hold.
+    pub fn open(dir: &Path, lanes: &[([u8; 32], u64)]) -> Result<(Self, Held)> {
         let mut blocks = Self {
             dir: dir.to_owned(),
             lanes: HashMap::new(),
         };
+        let held = blocks.add(lanes)?;
+        Ok((blocks, held))
+    }
+
+    /// Holds `lanes`: opens each one not held, and drops each held one not in
+    /// `lanes` with its log.
+    pub fn set(&mut self, lanes: &[([u8; 32], u64)]) -> Result<()> {
+        let dropped: Vec<_> = self
+            .lanes
+            .iter()
+            .map(|(key, lane)| (*key, lane.joined))
+            .filter(|lane| !lanes.contains(lane))
+            .collect();
+        for (key, joined) in dropped {
+            self.lanes.remove(&key);
+            fs::remove_dir_all(self.dir.join(lane_dir(&key, joined)))?;
+        }
+        let new: Vec<_> = lanes
+            .iter()
+            .filter(|(key, _)| !self.lanes.contains_key(key))
+            .copied()
+            .collect();
+        self.add(&new)?;
+        Ok(())
+    }
+
+    fn add(&mut self, lanes: &[([u8; 32], u64)]) -> Result<Held> {
         let mut held = Vec::new();
-        for key in validators {
-            let lane_dir = blocks.dir.join(hex(key));
+        for &(key, joined) in lanes {
+            let lane_dir = self.dir.join(lane_dir(&key, joined));
             fs::create_dir_all(&lane_dir)?;
             let (log, records) = Log::open(&lane_dir, SEGMENT_SIZE)?;
             let (parent, record) = Slot::open(&lane_dir, PARENT)?;
@@ -75,11 +112,16 @@ impl Blocks {
                     .map_err(invalid_data)?,
                 parent: saved,
             };
-            held.push((*key, stored));
-            let lane = Lane { log, parent, saved };
-            blocks.lanes.insert(*key, lane);
+            held.push((key, stored));
+            let lane = Lane {
+                joined,
+                log,
+                parent,
+                saved,
+            };
+            self.lanes.insert(key, lane);
         }
-        Ok((blocks, held))
+        Ok(held)
     }
 
     fn lane(&mut self, key: &[u8; 32]) -> Result<&mut Lane> {
@@ -194,7 +236,7 @@ mod tests {
         };
         let mut pool = Mempool::new(limits, 10);
         let mut lanes = Lanes::new(seed, [(id.clone(), 0)]).unwrap();
-        let (mut store, held) = Blocks::open(dir.path(), &[key]).unwrap();
+        let (mut store, held) = Blocks::open(dir.path(), &[(key, 0)]).unwrap();
         assert!(held[0].1.blocks.is_empty());
         let mut produced = Vec::new();
         for i in 0..3 {
@@ -214,7 +256,7 @@ mod tests {
         store.sync(&key).unwrap();
         drop(store);
 
-        let (mut store, held) = Blocks::open(dir.path(), &[key]).unwrap();
+        let (mut store, held) = Blocks::open(dir.path(), &[(key, 0)]).unwrap();
         assert_eq!(held[0].1.blocks, produced);
         let mut restored = Lanes::new(seed, [(id, 0)]).unwrap();
         for b in held.into_iter().flat_map(|(_, l)| l.blocks) {
@@ -226,7 +268,7 @@ mod tests {
         let tip = block_header_hash(tip).unwrap();
         store.prune(&key, 3, Some(tip)).unwrap();
         drop(store);
-        let (mut store, held) = Blocks::open(dir.path(), &[key]).unwrap();
+        let (mut store, held) = Blocks::open(dir.path(), &[(key, 0)]).unwrap();
         assert_eq!(held[0].1.parent, None);
         assert_eq!(held[0].1.parent(3).unwrap(), Some(tip));
         assert_eq!(held[0].1.parent(9).unwrap(), None);
@@ -236,14 +278,28 @@ mod tests {
         assert!(store.append(&key, 7, &produced[1]).is_err());
         store.sync(&key).unwrap();
         drop(store);
-        let (mut store, held) = Blocks::open(dir.path(), &[key]).unwrap();
+        let (mut store, held) = Blocks::open(dir.path(), &[(key, 0)]).unwrap();
         assert_eq!(held[0].1.blocks.len(), 1);
         assert_eq!(held[0].1.parent(7).unwrap(), Some([7; 32]));
 
         store.prune(&key, 8, None).unwrap();
         drop(store);
-        let (_, held) = Blocks::open(dir.path(), &[key]).unwrap();
+        let (_, held) = Blocks::open(dir.path(), &[(key, 0)]).unwrap();
         assert_eq!(held[0].1.parent(7).unwrap(), Some([7; 32]));
         assert_eq!(held[0].1.parent(8).unwrap(), None);
+    }
+
+    #[test]
+    fn a_rejoined_lane_starts_on_a_new_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [3; 32];
+        let (mut store, _) = Blocks::open(dir.path(), &[(key, 0)]).unwrap();
+        store.append(&key, 0, &SignedBlock::default()).unwrap();
+        store.sync(&key).unwrap();
+        store.set(&[(key, 2)]).unwrap();
+        assert!(!dir.path().join(hex(&key)).exists());
+        store.append(&key, 0, &SignedBlock::default()).unwrap();
+        store.set(&[]).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

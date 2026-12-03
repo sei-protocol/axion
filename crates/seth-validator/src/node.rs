@@ -5,7 +5,6 @@
 //! epoch to the next as consensus finalises the last road of each.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fmt;
 use std::io::{Error, ErrorKind, Result};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -214,6 +213,12 @@ impl Tally {
         }
         let qc = self.qcs.get(lane)?.get(&n)?.header()?;
         (block_header_hash(qc).ok()? == *hash).then_some(qc)
+    }
+
+    /// Drops the lanes not in `keys`.
+    fn retain(&mut self, keys: &[[u8; 32]]) {
+        self.lanes.retain(|k, _| keys.contains(k));
+        self.qcs.retain(|k, _| keys.contains(k));
     }
 
     fn prune(&mut self, lane: [u8; 32], first: u64) {
@@ -592,26 +597,6 @@ fn road_of(qc: &CommitQc) -> Option<u64> {
     qc.vote.as_ref()?.header.as_ref()?.index
 }
 
-/// The validator cannot continue signing because the epoch changes its lanes.
-#[derive(Debug)]
-pub struct UnsupportedLaneChange {
-    /// The epoch the validator tried to enter.
-    pub epoch: u64,
-}
-
-impl fmt::Display for UnsupportedLaneChange {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "the lanes change in epoch {}, which this member cannot follow yet; \
-             start the node without its validator key to keep following the chain",
-            self.epoch
-        )
-    }
-}
-
-impl std::error::Error for UnsupportedLaneChange {}
-
 /// Logs that the node is in `epoch`, at startup or on entering it.
 fn log_entered(epoch: &Epoch) {
     tracing::info!(
@@ -622,19 +607,22 @@ fn log_entered(epoch: &Epoch) {
     );
 }
 
-/// Checks that the validator can continue using its existing lanes.
-fn same_lanes(from: &Epoch, to: &Epoch) -> Result<()> {
-    let lanes = |e: &Epoch| -> Vec<_> {
-        e.committee
-            .members()
-            .iter()
-            .map(|m| (m.key, m.joined))
-            .collect()
-    };
-    if lanes(from) != lanes(to) {
-        return Err(Error::other(UnsupportedLaneChange { epoch: to.index }));
+/// The lanes held in `epoch`: its committee's, and those of `previous`, whose
+/// last roads may still need their blocks, as sei-tendermint keeps the lanes
+/// of both epochs its anchor retains.
+fn held_lanes(previous: Option<&Epoch>, epoch: &Epoch) -> Vec<([u8; 32], u64)> {
+    let mut lanes: Vec<_> = epoch
+        .committee
+        .members()
+        .iter()
+        .map(|m| (m.key, m.joined))
+        .collect();
+    for m in previous.map_or(&[][..], |e| e.committee.members()) {
+        if epoch.committee.member(&m.key).is_none() {
+            lanes.push((m.key, m.joined));
+        }
     }
-    Ok(())
+    lanes
 }
 
 /// Keeps a peer's message until consensus is no longer held, in place of
@@ -693,46 +681,48 @@ impl Node {
             .epochs
             .epoch(road)
             .ok_or_else(|| other(format!("no committee for road {road}")))?;
-        if let Some(prev) = road.checked_sub(1).filter(|_| committed.is_some()) {
-            let prev = cfg
-                .epochs
-                .epoch(prev)
-                .ok_or_else(|| other(format!("no committee for road {prev}")))?;
-            same_lanes(&prev, &epoch)?;
-        }
+        let previous = match road.checked_sub(1).filter(|_| committed.is_some()) {
+            Some(prev) => Some(
+                cfg.epochs
+                    .epoch(prev)
+                    .ok_or_else(|| other(format!("no committee for road {prev}")))?,
+            )
+            .filter(|p| p.index != epoch.index),
+            None => None,
+        };
         log_entered(&epoch);
         let header = committed
             .as_ref()
             .and_then(|q| q.vote.as_ref()?.header.as_ref());
-        let members = epoch.committee.members().to_vec();
+        let members = held_lanes(previous.as_ref(), &epoch);
         let mut lanes = Lanes::new(
             cfg.seed,
-            members.iter().map(|m| (lane_id(&m.key, m.joined), 0)),
+            members
+                .iter()
+                .map(|(key, joined)| (lane_id(key, *joined), 0)),
         )
         .map_err(other)?;
-        let keys: Vec<_> = members.iter().map(|m| m.key).collect();
-        let (mut blocks, held) = Blocks::open(&cfg.dir.join("lanes"), &keys)?;
+        let (mut blocks, held) = Blocks::open(&cfg.dir.join("lanes"), &members)?;
         let mut tally = Tally::default();
-        for (m, (_, stored)) in members.iter().zip(&held) {
-            let lane = (m.key, m.joined);
+        for (&lane, (_, stored)) in members.iter().zip(&held) {
             let (_, next, _) = lane_range(header, lane).map_err(other)?;
             // As seid's producer does after a restart, a lane block whose
             // parent nothing names chains to zero; receivers hold no
             // predecessor to check it against by then.
             let parent = restored_parent(stored, &qcs, lane, next)?.unwrap_or_else(|| {
-                if next > 0 && m.key == key {
+                if next > 0 && lane.0 == key {
                     tracing::warn!(
                         missing = next - 1,
                         block = next,
-                        lane = hex(&m.key),
+                        lane = hex(&lane.0),
                         "no stored block, CommitQC or saved parent names the missing block, so the block chains to a zero parent"
                     );
                 }
                 Hash::default()
             });
-            lanes.prune(&m.key, next, Some(parent));
-            blocks.prune(&m.key, next, Some(parent))?;
-            tally.prune(m.key, next);
+            lanes.prune(&lane.0, next, Some(parent));
+            blocks.prune(&lane.0, next, Some(parent))?;
+            tally.prune(lane.0, next);
         }
         let mut lane_votes = Vec::new();
         for b in held.into_iter().flat_map(|(_, l)| l.blocks) {
@@ -1207,7 +1197,9 @@ impl Node {
     /// Moves consensus to `epoch`, resuming after `committed`. The caller
     /// persists the record of the road it then decides.
     fn enter(&self, st: &mut State, epoch: Epoch, committed: Option<CommitQc>) -> Result<()> {
-        same_lanes(&st.epoch, &epoch)?;
+        if epoch.index != st.epoch.index {
+            self.hand_over_lanes(st, &epoch)?;
+        }
         st.consensus = Consensus::new(
             self.seed,
             epoch.clone(),
@@ -1236,6 +1228,25 @@ impl Node {
         if revote {
             self.revote(st);
         }
+        Ok(())
+    }
+
+    /// Holds the lanes of `epoch` and of the epoch it follows, dropping the
+    /// rest with their blocks and votes. A new lane starts empty at block 0.
+    fn hand_over_lanes(&self, st: &mut State, epoch: &Epoch) -> Result<()> {
+        let lanes = held_lanes(Some(&st.epoch), epoch);
+        st.lanes
+            .set(lanes.iter().map(|(key, joined)| lane_id(key, *joined)))
+            .map_err(other)?;
+        self.lock_blocks().set(&lanes)?;
+        let keys: Vec<_> = lanes.iter().map(|(key, _)| *key).collect();
+        st.tally.retain(&keys);
+        st.syncing.retain(|key, _| keys.contains(key));
+        st.lane_votes.retain(|v| {
+            vote_header(v)
+                .and_then(lane_of)
+                .is_some_and(|k| keys.contains(&k))
+        });
         Ok(())
     }
 
@@ -1424,7 +1435,12 @@ impl Node {
                 let mut guard = self.lock();
                 let st = &mut *guard;
                 let mut mempool = self.lock_mempool();
-                if ticked && !mempool.is_empty() && st.lanes.has_capacity() && has_room(st) {
+                if ticked
+                    && !mempool.is_empty()
+                    && st.epoch.committee.member(&self.key).is_some()
+                    && st.lanes.has_capacity()
+                    && has_room(st)
+                {
                     let payload = mempool.seal(SystemTime::now());
                     drop(mempool);
                     let block = st.lanes.produce(payload).map_err(other)?;
@@ -3855,10 +3871,16 @@ mod tests {
     }
 
     #[test]
-    fn a_member_restarted_past_a_lane_change_refuses_it() {
+    fn a_member_restarted_past_a_lane_change_holds_both_epochs_lanes() {
         let net = Net::new();
         let mut members = net.epochs.1.members().to_vec();
-        members[3].joined = 2;
+        let dropped = members.pop().unwrap().key;
+        let added = ed25519::public(&[9; 32]);
+        members.push(Member {
+            key: added,
+            joined: 1,
+            weight: 1,
+        });
         let epochs = Changing(net.epochs.1.clone(), Committee::new(members).unwrap());
         let (mut commits, _) = Log::open(&net.dirs[0].join("commits"), SEGMENT_SIZE).unwrap();
         let qc = CommitQc {
@@ -3874,16 +3896,27 @@ mod tests {
         commits.append(1, &qc.encode_to_vec()).unwrap();
         commits.sync().unwrap();
         drop(commits);
+        let later = Epoch {
+            index: 2,
+            ..epochs.epoch(2).unwrap()
+        };
         let cfg = Config {
             epochs: Arc::new(epochs),
             ..net.config(0)
         };
-        let Err(e) = Node::open(cfg) else {
-            panic!("opened past a lane change");
-        };
-        assert!(e.to_string().contains("the lanes change in epoch 1"), "{e}");
-        assert_eq!(e.kind(), ErrorKind::Other);
-        assert_eq!(e.downcast::<UnsupportedLaneChange>().unwrap().epoch, 1);
+        let n = Node::open(cfg).unwrap();
+        {
+            let st = n.lock();
+            assert_eq!(st.epoch.index, 1);
+            assert_eq!(st.lanes.next(&dropped), Some(0));
+            assert_eq!(st.lanes.next(&added), Some(0));
+        }
+        let lanes = net.dirs[0].join("lanes");
+        assert!(lanes.join(hex(&dropped)).exists());
+        n.hand_over_lanes(&mut n.lock(), &later).unwrap();
+        assert_eq!(n.lock().lanes.next(&dropped), None);
+        assert_eq!(n.lock().lanes.next(&added), Some(0));
+        assert!(!lanes.join(hex(&dropped)).exists());
     }
 
     #[tokio::test]
@@ -3930,6 +3963,37 @@ mod tests {
             admitted.expect("admitted while the state is held"),
             (Ok(()), Some(1))
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn members_carry_on_when_an_epoch_drops_a_lane() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let old = net.epochs.1.clone();
+        let mut members = old.members().to_vec();
+        let dropped = members.pop().unwrap().key;
+        let epochs = Arc::new(Changing(old, Committee::new(members).unwrap()));
+        let (mut nodes, mut tasks) = (Vec::new(), Vec::new());
+        for i in 0..4 {
+            let cfg = Config {
+                epochs: epochs.clone(),
+                ..net.config(i)
+            };
+            let n = Node::open(cfg).unwrap();
+            tasks.extend(join(&n, &nodes).await);
+            nodes.push(n);
+        }
+        let _feeds: Vec<_> = nodes.iter().map(|n| feed(n.clone())).collect();
+        for n in nodes.iter().filter(|n| n.key != dropped) {
+            let qc = reach(n, 6).await;
+            let header = qc.vote.as_ref().and_then(|v| v.header.as_ref()).unwrap();
+            assert_eq!(header.epoch_index, Some(1));
+            let lanes = header.lane_ranges.iter().filter_map(|r| r.lane_id.as_ref());
+            let keys: Vec<_> = lanes
+                .filter_map(|l| l.validator.as_ref()?.ed25519.clone())
+                .collect();
+            assert!(!keys.contains(&dropped.to_vec()));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

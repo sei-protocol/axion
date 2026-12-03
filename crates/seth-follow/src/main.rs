@@ -870,11 +870,20 @@ impl<T> Drop for Aborting<T> {
     }
 }
 
-/// The most threads in the pool that hashes a road while the next one
-/// executes, unless `SETH_SEAL_THREADS` says otherwise. On 16 CPUs, 16
+/// The fewest threads a bulk pool gets when the budget allows. On 16 CPUs, 16
 /// execution threads with 8 sealing ones beat 16 inline and 12 with 4: with
 /// fewer, execution waits on the seal.
-const SEAL_THREADS: usize = 8;
+const BULK_FLOOR: usize = 8;
+
+/// Threads for a bulk pool that takes one in `per` CPUs of `budget`, and at
+/// least `BULK_FLOOR` of them.
+fn bulk_share(budget: usize, per: usize) -> usize {
+    (budget / per).max(budget.min(BULK_FLOOR))
+}
+
+/// CPUs per thread in the pool that hashes a road while the next one
+/// executes, unless `SETH_SEAL_THREADS` says otherwise.
+const CPUS_PER_SEAL_THREAD: usize = 8;
 
 fn sealer() -> std::result::Result<ThreadPool, String> {
     let threads = match env::var("SETH_SEAL_THREADS") {
@@ -882,7 +891,7 @@ fn sealer() -> std::result::Result<ThreadPool, String> {
             .parse::<NonZero<usize>>()
             .map_err(|e| format!("SETH_SEAL_THREADS: {e}"))?
             .get(),
-        Err(_) => cpus::budget().min(SEAL_THREADS),
+        Err(_) => bulk_share(cpus::budget(), CPUS_PER_SEAL_THREAD),
     };
     METRICS.seal_threads.store(threads as u64, Relaxed);
     ThreadPoolBuilder::new()
@@ -893,10 +902,12 @@ fn sealer() -> std::result::Result<ThreadPool, String> {
         .map_err(|e| format!("sealing threads: {e}"))
 }
 
-/// The most threads in the pool that recovers the senders of roads ahead of
-/// execution, unless `SETH_RECOVER_THREADS` says otherwise. Recovering on the
-/// execution pool slows the road executing beside it.
-const RECOVER_THREADS: usize = 8;
+/// CPUs per thread in the pool that recovers the senders of roads ahead of
+/// execution, unless `SETH_RECOVER_THREADS` says otherwise. A follower
+/// recovers every sender at about 45 µs a core, so 8 threads cap it near 180k
+/// transactions a second. Recovering on the execution pool slows the road
+/// executing beside it.
+const CPUS_PER_RECOVER_THREAD: usize = 4;
 
 fn recoverer() -> std::result::Result<Arc<ThreadPool>, String> {
     let threads = match env::var("SETH_RECOVER_THREADS") {
@@ -904,7 +915,7 @@ fn recoverer() -> std::result::Result<Arc<ThreadPool>, String> {
             .parse::<NonZero<usize>>()
             .map_err(|e| format!("SETH_RECOVER_THREADS: {e}"))?
             .get(),
-        Err(_) => cpus::budget().min(RECOVER_THREADS),
+        Err(_) => bulk_share(cpus::budget(), CPUS_PER_RECOVER_THREAD),
     };
     METRICS.recover_threads.store(threads as u64, Relaxed);
     ThreadPoolBuilder::new()
@@ -1249,6 +1260,12 @@ fn fail_read<T>(e: impl std::fmt::Display) -> Option<T> {
 /// to 16 threads, the CPUs a validator's pod requests.
 const EXEC_THREADS: usize = 16;
 
+/// The most Tokio workers unless `TOKIO_WORKER_THREADS` says otherwise.
+/// Networking, RPC and admission run at default priority, so a worker per CPU
+/// on a large budget competes with the bulk pools for the cores; consensus
+/// keeps its own thread either way.
+const TOKIO_THREADS: usize = 16;
+
 /// Logs to stdout at the levels `RUST_LOG` names, by default Seth's own at
 /// info and other crates' at warn.
 fn init_logs() -> std::result::Result<(), String> {
@@ -1278,7 +1295,7 @@ fn main() -> ExitCode {
     }
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     if env::var_os("TOKIO_WORKER_THREADS").is_none() {
-        runtime.worker_threads(cpus::budget());
+        runtime.worker_threads(cpus::budget().min(TOKIO_THREADS));
     }
     let runtime = match runtime.enable_all().build() {
         Ok(runtime) => runtime,
@@ -2674,8 +2691,27 @@ mod tests {
         let sealer = execution.install(sealer).unwrap();
         assert_eq!(
             sealer.current_num_threads(),
-            cpus::budget().min(SEAL_THREADS)
+            bulk_share(cpus::budget(), CPUS_PER_SEAL_THREAD)
         );
+    }
+
+    #[test]
+    fn shares_bulk_threads_by_budget() {
+        for (budget, per, threads) in [
+            (1, 4, 1),
+            (4, 8, 4),
+            (16, 4, 8),
+            (16, 8, 8),
+            (64, 4, 16),
+            (64, 8, 8),
+            (128, 8, 16),
+        ] {
+            assert_eq!(
+                bulk_share(budget, per),
+                threads,
+                "{budget} CPUs, {per} per thread"
+            );
+        }
     }
 
     #[test]

@@ -23,6 +23,11 @@ const MAX_WAITING: usize = 1024;
 /// at most one write of roads.
 const MAX_UNINDEXED: usize = 256;
 
+/// Bytes of roads waiting and being written beyond which recording another
+/// waits for the writer, so a writer behind holds the chain to its pace
+/// rather than gigabytes of large roads.
+const MAX_QUEUED_BYTES: usize = 512 << 20;
+
 /// Roads the writer records between making the history durable. A save
 /// makes every recorded road durable first, so it waits on these only.
 /// The indexer makes its index durable as often.
@@ -46,6 +51,10 @@ struct Queue {
     /// The writes of roads recorded and not indexed yet, oldest first.
     unindexed: VecDeque<Arc<[Arc<Road>]>>,
     unindexed_roads: usize,
+    /// The [`bytes`] of the waiting and the writing roads.
+    waiting_bytes: usize,
+    writing_bytes: usize,
+    max_bytes: usize,
     keep_from: u64,
     /// Roads queued, recorded, recorded durably and indexed since the
     /// recorder started, each in the order queued.
@@ -59,8 +68,13 @@ struct Queue {
 }
 
 impl Queue {
+    /// Whether another road waits for the writer or the indexer first. One
+    /// road always
+    /// fits while none waits, however large, unless the indexer is behind.
     fn full(&self) -> bool {
-        self.waiting.len() >= MAX_WAITING || self.unindexed_roads >= MAX_UNINDEXED
+        self.waiting.len() >= MAX_WAITING
+            || self.unindexed_roads >= MAX_UNINDEXED
+            || !self.waiting.is_empty() && self.waiting_bytes + self.writing_bytes >= self.max_bytes
     }
 
     /// The roads queued and not indexed yet, oldest first.
@@ -78,8 +92,15 @@ impl Recorder {
     /// `bulk`; a node with no consensus to keep ahead of it records at the
     /// RPC's priority. Indexing always runs at bulk priority.
     pub fn spawn(history: Arc<dyn History>, bulk: bool) -> Self {
+        Self::spawn_with(history, bulk, MAX_QUEUED_BYTES)
+    }
+
+    fn spawn_with(history: Arc<dyn History>, bulk: bool, max_bytes: usize) -> Self {
         let shared = Arc::new(Shared {
-            queue: Mutex::default(),
+            queue: Mutex::new(Queue {
+                max_bytes,
+                ..Queue::default()
+            }),
             changed: Condvar::new(),
         });
         let writer = {
@@ -102,6 +123,7 @@ impl Recorder {
 
     /// Queues `road` to be recorded, keeping the roads from `keep_from` on.
     pub fn push(&self, road: Arc<Road>, keep_from: u64) -> Result<()> {
+        let bytes = bytes(&road);
         let mut queue = self.shared.lock();
         if queue.full() {
             let started = Instant::now();
@@ -114,6 +136,7 @@ impl Recorder {
             return Err(e.clone().into());
         }
         queue.waiting.push(road);
+        queue.waiting_bytes += bytes;
         queue.keep_from = keep_from;
         queue.queued += 1;
         self.shared.changed.notify_all();
@@ -221,6 +244,16 @@ impl Drop for Ended<'_> {
     }
 }
 
+/// Roughly the heap bytes of `road`: its transactions, receipts and logs.
+fn bytes(road: &Road) -> usize {
+    let txs = mem::size_of_val(&road.txs[..]) + road.txs.iter().map(Vec::len).sum::<usize>();
+    let logs = road.receipts.iter().flat_map(|r| &r.logs);
+    let logs: usize = logs
+        .map(|log| mem::size_of_val(log) + mem::size_of_val(&log.topics[..]) + log.data.len())
+        .sum();
+    txs + mem::size_of_val(&road.receipts[..]) + logs
+}
+
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
@@ -250,6 +283,7 @@ impl Shared {
             }
             let roads: Arc<[Arc<Road>]> = mem::take(&mut queue.waiting).into();
             queue.writing = roads.clone();
+            queue.writing_bytes = mem::take(&mut queue.waiting_bytes);
             let keep_from = queue.keep_from;
             drop(queue);
             let _span = tracing::debug_span!(
@@ -262,6 +296,7 @@ impl Shared {
             let written = Self::record(history, &roads, keep_from, &mut unsynced);
             queue = self.lock();
             queue.writing = Arc::default();
+            queue.writing_bytes = 0;
             match written {
                 Ok(synced) => {
                     queue.recorded += roads.len() as u64;
@@ -277,6 +312,7 @@ impl Shared {
                 Err(e) => {
                     queue.failed = Some(e.to_string());
                     queue.waiting.clear();
+                    queue.waiting_bytes = 0;
                     self.changed.notify_all();
                     return;
                 }
@@ -352,6 +388,7 @@ impl Shared {
             if let Err(e) = stepped {
                 queue.failed = Some(e.to_string());
                 queue.waiting.clear();
+                queue.waiting_bytes = 0;
                 self.changed.notify_all();
                 return;
             }
@@ -401,11 +438,30 @@ impl Shared {
 mod tests {
     use super::*;
 
-    struct Panicking;
+    /// A history that records nothing: it panics if told to, and otherwise
+    /// waits until opened.
+    #[derive(Default)]
+    struct Stub {
+        panics: bool,
+        open: Mutex<bool>,
+        opened: Condvar,
+    }
 
-    impl History for Panicking {
+    impl Stub {
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+    }
+
+    impl History for Stub {
         fn record(&self, _: &[Arc<Road>], _: u64) -> Result<()> {
-            panic!("recording");
+            assert!(!self.panics, "recording");
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.opened.wait(open).unwrap();
+            }
+            Ok(())
         }
         fn merge(&self, _: u64) -> Result<bool> {
             Ok(false)
@@ -554,7 +610,11 @@ mod tests {
     /// A writer that panics fails recording, so nothing waits on it.
     #[test]
     fn a_panicked_writer_fails_recording() {
-        let recorder = Recorder::spawn(Arc::new(Panicking), true);
+        let panicking = Stub {
+            panics: true,
+            ..Stub::default()
+        };
+        let recorder = Recorder::spawn(Arc::new(panicking), true);
         recorder
             .push(Arc::new(crate::history::tests::road(1)), 0)
             .unwrap();
@@ -563,5 +623,30 @@ mod tests {
         assert!(recorder
             .push(Arc::new(crate::history::tests::road(1)), 0)
             .is_err());
+    }
+
+    /// A road waits while the roads waiting and being written hold the
+    /// byte bound, so recording holds a writer's backlog to it.
+    #[test]
+    fn queued_bytes_hold_back_recording() {
+        use crate::history::tests::road;
+        let history = Arc::new(Stub::default());
+        let max_bytes = bytes(&road(1)) + 1;
+        let recorder = Arc::new(Recorder::spawn_with(history.clone(), true, max_bytes));
+        recorder.push(Arc::new(road(1)), 0).unwrap();
+        while recorder.status().0 > 0 {
+            thread::yield_now();
+        }
+        recorder.push(Arc::new(road(2)), 0).unwrap();
+        let pushing = thread::spawn({
+            let recorder = recorder.clone();
+            move || recorder.push(Arc::new(road(3)), 0).unwrap()
+        });
+        thread::sleep(std::time::Duration::from_millis(100));
+        let held = !pushing.is_finished();
+        history.open();
+        assert!(held);
+        pushing.join().unwrap();
+        recorder.flush().unwrap();
     }
 }

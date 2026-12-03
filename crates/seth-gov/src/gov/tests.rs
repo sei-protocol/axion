@@ -244,7 +244,7 @@ impl Chain {
     fn env(&self) -> Env {
         Env {
             chain_id: 713_715,
-            spec: SpecId::PRAGUE,
+            spec: SpecId::AMSTERDAM,
             number: self.number,
             timestamp: self.time,
             gas_limit: 30_000_000,

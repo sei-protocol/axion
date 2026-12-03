@@ -10,6 +10,10 @@ seeded random blocks through sei-chain and writes each case with its output.
 prints every field that differs. Blocks are given already ordered, so canonical ordering is not
 compared.
 
+Every case runs under Sei Amsterdam (`sei-amsterdam`). Seth fixes that fork at
+genesis, so it has no counterpart of the `osaka_time` and `sei_amsterdam_time`
+fields of sei-chain's `ChainConfig`.
+
 `sei-chain/stakingcalls` runs seeded random calls to the staking precompile,
 each followed by its block's EndBlock, through sei-chain's precompile directly.
 Before some EndBlocks it empties an escrow or corrupts a queue, and puts the

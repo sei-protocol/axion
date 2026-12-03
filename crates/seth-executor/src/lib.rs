@@ -2044,7 +2044,7 @@ mod tests {
         let (raw, _) = signed_transfer();
         let chain = |chain_id| ChainSpec {
             chain_id,
-            spec: SpecId::PRAGUE,
+            spec: SpecId::AMSTERDAM,
         };
         let cap = seth_evm_tx::decode(&raw).unwrap().max_fee_per_gas() as u64;
         assert!(admit(&raw, &chain(713_715), 0).is_ok());
@@ -2068,7 +2068,7 @@ mod tests {
         let hash = keccak256(&raw).0;
         let chain = ChainSpec {
             chain_id: 713_715,
-            spec: SpecId::PRAGUE,
+            spec: SpecId::AMSTERDAM,
         };
         let txs = [raw];
         let known = |h: &[u8; 32]| (*h == hash).then_some([9; 20]);
@@ -2201,7 +2201,7 @@ mod tests {
             &block(vec![raw]),
             &ChainSpec {
                 chain_id: 713_715,
-                spec: SpecId::PRAGUE,
+                spec: SpecId::AMSTERDAM,
             },
         )
         .expect("clear delegation");
@@ -2230,7 +2230,7 @@ mod tests {
             &block(Vec::new()),
             &ChainSpec {
                 chain_id: 713_715,
-                spec: SpecId::PRAGUE,
+                spec: SpecId::AMSTERDAM,
             },
         )
         .expect("empty block");
@@ -2258,7 +2258,7 @@ mod tests {
         let before = state.clone();
         let chain = ChainSpec {
             chain_id: 713_715,
-            spec: SpecId::PRAGUE,
+            spec: SpecId::AMSTERDAM,
         };
         let error = execute_block(&mut state, &block(vec![raw.clone()]), &chain).unwrap_err();
         assert!(
@@ -2278,7 +2278,7 @@ mod tests {
         let (raw, sender) = signed_transfer();
         let chain = ChainSpec {
             chain_id: 713_715,
-            spec: SpecId::PRAGUE,
+            spec: SpecId::AMSTERDAM,
         };
         // Stale, then with too low a balance.
         for (nonce, balance) in [(1, 1_000_000u64), (0, 1)] {
@@ -2323,7 +2323,7 @@ mod tests {
             &block,
             &ChainSpec {
                 chain_id: 713_715,
-                spec: SpecId::PRAGUE,
+                spec: SpecId::AMSTERDAM,
             },
         )
         .expect("transfer");
@@ -2381,7 +2381,7 @@ mod tests {
             &block(vec![raw]),
             &ChainSpec {
                 chain_id: 713_715,
-                spec: SpecId::PRAGUE,
+                spec: SpecId::AMSTERDAM,
             },
         )
         .expect("creation");
@@ -2405,7 +2405,7 @@ mod tests {
             &block(vec![raw]),
             &ChainSpec {
                 chain_id: 713_715,
-                spec: SpecId::PRAGUE,
+                spec: SpecId::AMSTERDAM,
             },
         )
         .expect("transfer");
@@ -2433,7 +2433,7 @@ mod tests {
         let block = block(vec![raw]);
         let chain = ChainSpec {
             chain_id: 713_715,
-            spec: SpecId::PRAGUE,
+            spec: SpecId::AMSTERDAM,
         };
         let mut first_state = initial.clone();
         let mut second_state = initial;

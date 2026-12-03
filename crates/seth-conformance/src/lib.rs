@@ -99,7 +99,7 @@ pub fn evm_only_input(input: &Value) -> Result<(FlatState, OrderedBlock, ChainSp
     let chain = ChainSpec {
         chain_id: block.context.chain_id,
         spec: match input["fork"].as_str() {
-            Some("prague") => SpecId::PRAGUE,
+            Some("sei-amsterdam") => SpecId::AMSTERDAM,
             Some(other) => return Err(format!("unsupported fork {other}")),
             None => return Err("fork missing".to_owned()),
         },

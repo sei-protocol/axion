@@ -44,7 +44,7 @@ impl PreState for Pre {
 fn env() -> Env {
     Env {
         chain_id: 713_715,
-        spec: SpecId::PRAGUE,
+        spec: SpecId::AMSTERDAM,
         number: 5,
         timestamp: 1,
         gas_limit: 30_000_000,

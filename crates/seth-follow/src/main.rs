@@ -646,8 +646,17 @@ impl Chain {
             return;
         }
         let (store, at) = (store.clone(), (self.next, self.checked, self.tip));
-        let recorder = self.recorder.clone();
-        let unchecked = self.computed.range(self.checked + 1..);
+        let (recorder, validator) = (self.recorder.clone(), self.validator.clone());
+        // A validator may save as checked only the roads whose AppQCs it has
+        // on disk, as a restart re-votes only the roads after the checked one.
+        // Roads before the hashes kept can't be voted again, so stay checked.
+        let kept = self.computed.keys().next().map_or(self.checked, |r| r - 1);
+        let floor = if validator.is_some() {
+            kept.min(self.checked)
+        } else {
+            self.checked
+        };
+        let unchecked = self.computed.range(floor + 1..);
         let unchecked = unchecked
             .map(|(road, c)| (*road, c.clone()))
             .collect::<Vec<_>>();
@@ -656,23 +665,31 @@ impl Chain {
         self.published.reset(&self.state, self.next);
         let frozen = layer.clone();
         let done = priority::spawn("save", move || {
-            let (next, checked, tip) = at;
+            let (next, mut checked, tip) = at;
             if let Some(recorder) = recorder {
                 recorder.flush()?;
             }
-            let mut unchecked = unchecked.iter().map(|(road, c)| (road, c));
+            if let Some(v) = validator {
+                let synced = v.sync_app_qcs(floor + 1).inspect_err(|e| {
+                    warn!(error = %e, "saving every road kept as unchecked");
+                });
+                checked = synced.map_or(floor, |gap| checked.min(gap.saturating_sub(1)));
+                checked = checked.max(floor);
+            }
+            let unchecked = unchecked.iter().filter(|(road, _)| *road > checked);
+            let mut unchecked = unchecked.map(|(road, c)| (road, c));
             let mut changes = frozen.changes();
-            store.save(
+            let base = store.save(
                 (next, checked, &tip),
                 &mut unchecked,
                 &mut changes,
                 &lattice,
-            )
+            )?;
+            Ok((base, checked))
         });
         self.saving = Some(Saving {
             layer,
             road: self.next - 1,
-            checked: self.checked,
             started: Instant::now(),
             done,
         });
@@ -687,7 +704,7 @@ impl Chain {
         let Some(saving) = self.saving.take() else {
             return Ok(());
         };
-        let base = saving
+        let (base, checked) = saving
             .done
             .join()
             .map_err(|_| Halt::Fatal("saving the state panicked".into()))?
@@ -701,7 +718,7 @@ impl Chain {
         Metrics::add_nanos(&METRICS.save_nanos, saving.started.elapsed());
         METRICS.saves.fetch_add(1, Relaxed);
         self.saved = saving.road;
-        self.saved_checked = saving.checked;
+        self.saved_checked = checked;
         // The layer holds every row the save wrote; freeing them would hold
         // the chain for tens of milliseconds.
         priority::spawn("drop-layer", move || drop(saving.layer));
@@ -721,9 +738,9 @@ impl Chain {
 struct Saving {
     layer: Arc<Layer>,
     road: u64,
-    checked: u64,
     started: Instant,
-    done: thread::JoinHandle<storage::Result<Arc<dyn Rows>>>,
+    /// The rows saved and the road saved as checked.
+    done: thread::JoinHandle<storage::Result<(Arc<dyn Rows>, u64)>>,
 }
 
 /// Writes the upgrade-info.json of a halt at road `block` for `plan` into
@@ -1863,9 +1880,21 @@ async fn run() -> std::result::Result<(), String> {
     }
     info!(road = rpc.chain().next, "stopping");
     let deadline = Instant::now() + STOP_SAVE_WITHIN;
-    let saved = match stopped {
-        Ok(()) => save_head(&rpc, Some(deadline)).await,
-        Err(_) => finish_saving(&rpc).await,
+    let done = save_for_stop(&rpc, stopped.is_ok(), deadline).await;
+    stop_outcome(stopped, done)
+}
+
+/// Saves the head if `head`, else waits for a running save, then records
+/// the roads queued and syncs this member's AppQCs, giving up on what is
+/// not done by `deadline`.
+async fn save_for_stop(
+    rpc: &Rpc<Chain>,
+    head: bool,
+    deadline: Instant,
+) -> std::result::Result<(), String> {
+    let saved = match head {
+        true => save_head(rpc, Some(deadline)).await,
+        false => finish_saving(rpc).await,
     };
     let recorder = rpc.chain().recorder.clone();
     let recorded = recorder.map_or(Ok(true), |r| r.flush_until(deadline));
@@ -1873,10 +1902,36 @@ async fn run() -> std::result::Result<(), String> {
         warn!("stopping before the roads queued were recorded, out of time");
     }
     let recorded = recorded.map(drop);
-    let done = saved
+    // Otherwise the AppQCs formed since the last road reach disk only with
+    // the next one, and the restart votes again for their roads.
+    let validator = rpc.chain().validator.clone();
+    if let Some(v) = validator {
+        let synced = done_by(deadline, move || v.sync_app_qcs(0)).await;
+        if !synced.is_some_and(|s| s.is_ok()) {
+            warn!("stopping before the AppQCs kept were synced");
+        }
+    }
+    saved
         .map_err(|h| format!("{h:?}"))
-        .and(recorded.map_err(|e| format!("recording roads: {e}")));
-    stop_outcome(stopped, done)
+        .and(recorded.map_err(|e| format!("recording roads: {e}")))
+}
+
+/// Runs `f` on a thread of its own and returns its result, or `None` if it
+/// is not done by `deadline`. Unlike a blocking task, which the runtime
+/// waits for as it shuts down, the thread is left for the exit to end.
+async fn done_by<T: Send + 'static>(
+    deadline: Instant,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    thread::Builder::new()
+        .name("stop-sync".into())
+        .spawn(move || drop(tx.send(f())))
+        .ok()?;
+    tokio::time::timeout_at(deadline.into(), rx)
+        .await
+        .ok()?
+        .ok()
 }
 
 /// Saves the head once a running save is done, so a restart resumes from
@@ -2924,6 +2979,327 @@ mod tests {
         );
     }
 
+    /// The app hash the test validators vote for every road.
+    const APP: Hash = [5; 32];
+
+    /// The validators with `seeds`, from road 1 on.
+    fn committee_of(seeds: &[[u8; 32]]) -> Registry {
+        let members = seeds.iter().map(|s| Member {
+            key: seth_p2p::ed25519::public(s),
+            joined: 0,
+            weight: 1,
+        });
+        let genesis = Genesis {
+            committee: Committee::new(members.collect()).unwrap(),
+            first_road: 1,
+            length: DEFAULT_EPOCH_LENGTH,
+        };
+        Registry::open(genesis, None).unwrap()
+    }
+
+    fn member_config(
+        seed: [u8; 32],
+        dir: PathBuf,
+        epochs: &Registry,
+        genesis: i64,
+    ) -> seth_validator::node::Config {
+        seth_validator::node::Config {
+            seed,
+            dir,
+            epochs: Arc::new(epochs.clone()),
+            start: 1,
+            genesis: seth_p2p::autobahn::Timestamp {
+                seconds: Some(genesis),
+                nanos: Some(0),
+            },
+            view_timeout: Duration::from_secs(2),
+            limits: seth_validator::mempool::Limits {
+                txs: 100,
+                gas_wanted: u64::MAX,
+                gas_estimated: u64::MAX,
+            },
+            mempool: 1_000,
+            tick: Duration::from_millis(5),
+            min_road_block_interval: Duration::ZERO,
+            served_bytes: usize::MAX,
+            served_disk_roads: u64::MAX,
+            served_disk_bytes: u64::MAX,
+        }
+    }
+
+    /// Copies `from` into `to`, as a kill leaves it on disk.
+    fn copy_dir(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let to = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &to);
+            } else {
+                fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+
+    /// Connects validator `a` to `b`, returning the tasks serving the link.
+    async fn link(
+        a: Arc<seth_validator::node::Node>,
+        b: Arc<seth_validator::node::Node>,
+        ka: [u8; 32],
+        kb: [u8; 32],
+    ) -> Vec<JoinHandle<()>> {
+        use seth_p2p::secret::SecretConnection;
+        let (x, y) = tokio::io::duplex(1 << 20);
+        let (x, y) = tokio::join!(SecretConnection::new(x), SecretConnection::new(y));
+        let (x, y) = (x.unwrap(), y.unwrap());
+        let client = Mux::new(client_config());
+        let server = Mux::new(seth_p2p::giga::server_config());
+        let (c, s) = (client.clone(), server.clone());
+        vec![
+            tokio::spawn(async move { drop(c.run(x.reader, x.writer).await) }),
+            tokio::spawn(async move { drop(s.run(y.reader, y.writer).await) }),
+            tokio::spawn(async move { drop(seth_validator::node::serve(&server, ka, b).await) }),
+            tokio::spawn(async move { drop(a.run_peer(client, kb).await) }),
+        ]
+    }
+
+    /// Validators each executing what they finalise on a chain saved in
+    /// their directory, as a validating follower does.
+    struct Validators {
+        seeds: Vec<[u8; 32]>,
+        epochs: Registry,
+        genesis: i64,
+        temp: tempfile::TempDir,
+        nodes: Vec<Arc<seth_validator::node::Node>>,
+        chains: Vec<Arc<Rpc<Chain>>>,
+        tasks: Vec<JoinHandle<()>>,
+    }
+
+    impl Validators {
+        fn new(n: u8) -> Self {
+            let seeds: Vec<[u8; 32]> = (1..=n).map(|i| [i; 32]).collect();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            Self {
+                epochs: committee_of(&seeds),
+                seeds,
+                genesis: now.unwrap().as_secs() as i64,
+                temp: tempfile::tempdir().unwrap(),
+                nodes: Vec::new(),
+                chains: Vec::new(),
+                tasks: Vec::new(),
+            }
+        }
+
+        fn dir(&self, i: usize) -> PathBuf {
+            self.temp.path().join(i.to_string())
+        }
+
+        /// Opens each validator from its `run`th directory and its chain
+        /// from what it saved, votes again for the roads that needs, and
+        /// runs them under load.
+        async fn start(&mut self, run: usize) {
+            for (i, seed) in self.seeds.iter().enumerate() {
+                let dir = self.dir(i).join(format!("validator-{run}"));
+                let config = member_config(*seed, dir, &self.epochs, self.genesis);
+                let node = seth_validator::node::Node::open(config).unwrap();
+                let store = RedbStore::open(&self.dir(i), Retention::ALL).unwrap();
+                let mut chain = chain();
+                chain.epochs = self.epochs.clone();
+                (chain.next, chain.checked, chain.computed) = (1, 0, BTreeMap::new());
+                chain.resume(&store).unwrap();
+                chain.saved_checked = chain.checked;
+                chain.store = Some(Arc::new(store));
+                chain.validator = Some(node.clone());
+                chain.vote_unchecked();
+                self.nodes.push(node);
+                self.chains.push(Rpc::new(chain));
+            }
+            let keys: Vec<_> = self.seeds.iter().map(seth_p2p::ed25519::public).collect();
+            for (a, ka) in self.nodes.iter().zip(&keys) {
+                for (b, kb) in self.nodes.iter().zip(&keys).filter(|(_, k)| *k != ka) {
+                    self.tasks
+                        .extend(link(a.clone(), b.clone(), *ka, *kb).await);
+                }
+            }
+            for (node, chain) in self.nodes.iter().zip(&self.chains) {
+                let n = node.clone();
+                self.tasks
+                    .push(tokio::spawn(async move { drop(n.run().await) }));
+                self.tasks.push(execute(node.clone(), chain.clone()));
+            }
+            self.tasks.push(feed(self.nodes[0].clone()));
+        }
+
+        /// Kills every validator, leaving on disk what its log thread wrote,
+        /// with its chain as last saved, and copies its directory for run
+        /// `run + 1`.
+        async fn kill(&mut self, run: usize) {
+            for t in self.tasks.drain(..) {
+                t.abort();
+                let _ = t.await;
+            }
+            for i in 0..self.seeds.len() {
+                let dir = self.dir(i);
+                copy_dir(
+                    &dir.join(format!("validator-{run}")),
+                    &dir.join(format!("validator-{}", run + 1)),
+                );
+            }
+            // A stopped follower never drops its member, so neither does this.
+            self.nodes.drain(..).for_each(std::mem::forget);
+            self.chains.clear();
+        }
+
+        /// The road the first validator is deciding.
+        fn index(&self) -> u64 {
+            self.nodes[0].index()
+        }
+
+        /// Whether every validator has an AppQC for every road before `road`
+        /// and its chain has checked them.
+        fn checked(&self, road: u64) -> bool {
+            let formed = self.nodes.iter().all(|n| n.app_progress().0 >= road);
+            formed && self.chains.iter().all(|c| c.chain().checked + 1 >= road)
+        }
+    }
+
+    /// Executes each road `node` finalises on `chain`, voting for it, and
+    /// checks the roads `node` has AppQCs for, as a validating follower does.
+    fn execute(node: Arc<seth_validator::node::Node>, rpc: Arc<Rpc<Chain>>) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                let index = node.index();
+                {
+                    let mut chain = rpc.chain_mut();
+                    while chain.next < index {
+                        let road = chain.next;
+                        let c = Computed {
+                            app: APP,
+                            ..computed(road)
+                        };
+                        chain.computed.insert(road, c);
+                        chain.next += 1;
+                        node.app_vote(road, APP);
+                    }
+                    let formed = node.app_progress().0.min(chain.next) - 1;
+                    chain.checked = chain.checked.max(formed);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    }
+
+    /// Submits a transaction a millisecond to `node`.
+    fn feed(node: Arc<seth_validator::node::Node>) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            for i in 0u64..=u64::MAX {
+                let mut sender = [0; 20];
+                sender[..8].copy_from_slice(&i.to_be_bytes());
+                let tx = seth_validator::mempool::Tx {
+                    raw: i.to_be_bytes().to_vec(),
+                    sender,
+                    nonce: 0,
+                    gas_wanted: 21_000,
+                    gas_estimated: 21_000,
+                    cost: [0; 32],
+                };
+                let _ = node.submit(tx, 0, U256::ZERO, 0);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+    }
+
+    async fn until(done: impl Fn() -> bool) -> bool {
+        let reached = tokio::time::timeout(Duration::from_secs(30), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        reached.await.is_ok()
+    }
+
+    /// How a test stops its validators once their load ends.
+    enum Stop {
+        /// The follower's stop: saving the head, then syncing.
+        Clean,
+        /// A kill after a save, before another road comes.
+        Kill,
+    }
+
+    /// Runs `n` validators until their load ends and every road has its
+    /// AppQC, stops them all with `stop`, restarts them and checks that
+    /// AppQCs form well past the room roads have without one.
+    async fn resume_after(n: u8, stop: Stop) {
+        let mut v = Validators::new(n);
+        v.start(0).await;
+        assert!(until(|| v.index() > 20).await);
+        v.tasks.pop().unwrap().abort();
+        assert!(until(|| v.nodes[0].stats().views_idle.load(Relaxed) > 0).await);
+        let head = v.index() - 1;
+        assert!(
+            until(|| v.checked(head + 1)).await,
+            "no AppQC for road {head}"
+        );
+        for rpc in &v.chains {
+            match stop {
+                Stop::Clean => save_for_stop(rpc, true, Instant::now() + STOP_SAVE_WITHIN)
+                    .await
+                    .unwrap(),
+                Stop::Kill => rpc.chain_mut().save().unwrap(),
+            }
+        }
+        v.kill(0).await;
+        v.start(1).await;
+        // Twice the roads a validator finalises before more AppQCs form.
+        let past = head + 200;
+        assert!(
+            until(|| v.nodes[0].app_progress().0 > past).await,
+            "AppQCs stopped at road {}",
+            v.nodes[0].app_progress().0
+        );
+        v.kill(1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_validator_stopped_as_its_load_ends_makes_app_qcs_again() {
+        resume_after(1, Stop::Clean).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_validator_killed_before_the_road_after_its_app_qcs_makes_them_again() {
+        resume_after(1, Stop::Kill).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_committee_restarted_together_makes_app_qcs_again() {
+        resume_after(4, Stop::Clean).await;
+    }
+
+    /// A validator whose chain checked roads by AppQCs from its peers saves
+    /// as checked no road past the AppQCs it has on disk, nor before the
+    /// hashes it keeps.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_validator_saves_as_checked_only_roads_with_app_qcs_on_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut chain = chain();
+        chain.epochs = committee_of(&[[1; 32]]);
+        let config = member_config([1; 32], temp.path().join("validator"), &chain.epochs, 0);
+        let store = RedbStore::open(temp.path(), Retention::ALL).unwrap();
+        chain.store = Some(Arc::new(store));
+        chain.validator = Some(seth_validator::node::Node::open(config).unwrap());
+        chain.checked = 8;
+        chain.save().unwrap();
+        assert_eq!(chain.saved_checked, 5);
+        let store = chain.store.take().unwrap();
+        let mut resumed = super::tests::chain();
+        resumed.resume(&*store).unwrap();
+        assert_eq!(resumed.checked, 5);
+        assert_eq!(
+            resumed.computed.keys().copied().collect::<Vec<_>>(),
+            [6, 7, 8]
+        );
+    }
+
     #[test]
     fn simulates_with_the_most_gas_a_lane_block_takes() {
         let mut chain = chain();
@@ -3407,6 +3783,19 @@ mod tests {
             bud: h,
             receipts: h,
         }
+    }
+
+    #[test]
+    fn a_hung_stop_sync_does_not_hold_the_exit_past_its_deadline() {
+        let (release, hung) = std::sync::mpsc::channel::<()>();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let synced = runtime.block_on(done_by(deadline, move || hung.recv()));
+        assert!(synced.is_none());
+        let start = Instant::now();
+        drop(runtime);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(release);
     }
 
     #[test]

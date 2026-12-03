@@ -1937,15 +1937,32 @@ async fn save_for_stop(
     // the next one, and the restart votes again for their roads.
     let validator = rpc.chain().validator.clone();
     if let Some(v) = validator {
-        let synced = tokio::task::spawn_blocking(move || v.sync_app_qcs(0));
-        let synced = tokio::time::timeout_at(deadline.into(), synced).await;
-        if !synced.is_ok_and(|s| s.is_ok_and(|s| s.is_ok())) {
+        let synced = done_by(deadline, move || v.sync_app_qcs(0)).await;
+        if !synced.is_some_and(|s| s.is_ok()) {
             warn!("stopping before the AppQCs kept were synced");
         }
     }
     saved
         .map_err(|h| format!("{h:?}"))
         .and(recorded.map_err(|e| format!("recording roads: {e}")))
+}
+
+/// Runs `f` on a thread of its own and returns its result, or `None` if it
+/// is not done by `deadline`. Unlike a blocking task, which the runtime
+/// waits for as it shuts down, the thread is left for the exit to end.
+async fn done_by<T: Send + 'static>(
+    deadline: Instant,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    thread::Builder::new()
+        .name("stop-sync".into())
+        .spawn(move || drop(tx.send(f())))
+        .ok()?;
+    tokio::time::timeout_at(deadline.into(), rx)
+        .await
+        .ok()?
+        .ok()
 }
 
 /// Saves the head once a running save is done, so a restart resumes from
@@ -3759,6 +3776,19 @@ mod tests {
             bud: h,
             receipts: h,
         }
+    }
+
+    #[test]
+    fn a_hung_stop_sync_does_not_hold_the_exit_past_its_deadline() {
+        let (release, hung) = std::sync::mpsc::channel::<()>();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let synced = runtime.block_on(done_by(deadline, move || hung.recv()));
+        assert!(synced.is_none());
+        let start = Instant::now();
+        drop(runtime);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(release);
     }
 
     #[test]

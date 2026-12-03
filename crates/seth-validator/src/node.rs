@@ -1042,6 +1042,19 @@ impl Node {
         self.lock_mempool().try_executed(road, nonce, pays)
     }
 
+    /// Syncs every AppQC this member has kept to disk, returning the first
+    /// road from `from` on with none there: a restart counts from those
+    /// AppQCs, so the roads executed from that road on need votes again
+    /// after one.
+    pub fn sync_app_qcs(&self, from: u64) -> Result<u64> {
+        let synced = self.lock_served().sync_app_qcs(from)?;
+        synced
+            .recv()
+            .ok()
+            .flatten()
+            .ok_or_else(|| Error::other("AppQCs not synced to the served log"))
+    }
+
     /// Signs and sends this member's app vote for the executed, durable `road`.
     pub fn app_vote(&self, road: u64, app_hash: Hash) {
         let Some(epoch) = self.epochs.epoch(road) else {
@@ -2912,6 +2925,65 @@ mod tests {
         let back = net.open(3);
         let next = back.lock().app.next();
         assert!(next > MAX_ROAD_BLOCKS, "counts from road {next}");
+    }
+
+    /// Votes for each road `n` finalises from `from` on, as an executor
+    /// would, but for `held`, whose vote waits for the four roads after it.
+    fn execute_from(n: Arc<Node>, from: u64, held: u64) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut next = from;
+            while let Ok(q) = n.commit_qc(next).await {
+                let road = road_of(&q).unwrap();
+                for r in next..=road {
+                    if r != held {
+                        n.app_vote(r, [5; 32]);
+                    }
+                    if held.checked_add(4) == Some(r) {
+                        n.app_vote(held, [5; 32]);
+                    }
+                }
+                next = road + 1;
+            }
+        })
+    }
+
+    /// An AppQC formed after a later road's leaves its road without one on
+    /// disk, so a committee restarted together moves past that road only if
+    /// each member votes for it again, from the road its sync reports.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_committee_restarted_together_votes_again_for_a_gap_in_its_app_qcs() {
+        let _one = COMMITTEE.lock().await;
+        let net = Net::new();
+        let held = 30;
+        let mut up = start(&net, 0..4).await;
+        for (n, tasks) in &mut up {
+            tasks.extend([feed(n.clone()), execute_from(n.clone(), 0, held)]);
+        }
+        let formed = tokio::time::timeout(Duration::from_secs(60), async {
+            while up.iter().any(|(n, _)| n.lock().app.next() <= held + 4) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        formed.await.expect("roads get AppQCs");
+        // As a follower's save does, from the first road it still holds.
+        let from: Vec<_> = up.iter().map(|(n, _)| n.sync_app_qcs(held - 10)).collect();
+        while !up.is_empty() {
+            stop_last(&mut up).await;
+        }
+        let mut up = start(&net, 0..4).await;
+        for ((n, tasks), from) in up.iter_mut().zip(from) {
+            let from = from.unwrap();
+            tasks.extend([feed(n.clone()), execute_from(n.clone(), from, u64::MAX)]);
+        }
+        let head = up[0].0.index();
+        let checked = tokio::time::timeout(Duration::from_secs(30), async {
+            while up.iter().any(|(n, _)| n.lock().app.next() <= head) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        checked
+            .await
+            .expect("the restarted committee forms the AppQC missing on disk");
     }
 
     /// A member that missed a road's app votes moves past it once a peer

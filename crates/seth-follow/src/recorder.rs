@@ -382,21 +382,22 @@ mod tests {
         assert!(recorder.push(crate::history::tests::road(1), 0).is_err());
     }
 
-    /// Roads past the byte bound wait for the writer, so recording holds a
-    /// writer's backlog to the bound.
+    /// A road waits while the roads waiting and being written hold the
+    /// byte bound, so recording holds a writer's backlog to it.
     #[test]
     fn queued_bytes_hold_back_recording() {
+        use crate::history::tests::road;
         let history = Arc::new(Stub::default());
-        let recorder = Arc::new(Recorder::spawn_with(history.clone(), true, 0));
+        let max_bytes = bytes(&road(1)) + 1;
+        let recorder = Arc::new(Recorder::spawn_with(history.clone(), true, max_bytes));
+        recorder.push(road(1), 0).unwrap();
+        while recorder.status().0 > 0 {
+            thread::yield_now();
+        }
+        recorder.push(road(2), 0).unwrap();
         let pushing = thread::spawn({
             let recorder = recorder.clone();
-            move || {
-                for number in 1..=3 {
-                    recorder
-                        .push(crate::history::tests::road(number), 0)
-                        .unwrap();
-                }
-            }
+            move || recorder.push(road(3), 0).unwrap()
         });
         thread::sleep(std::time::Duration::from_millis(100));
         let held = !pushing.is_finished();

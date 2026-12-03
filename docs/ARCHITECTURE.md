@@ -178,7 +178,7 @@ Same nodes and pod specs as the [live comparison](#live-comparison), with each c
 | Load | Same sei-load image and command. 32 shards of 6,000 accounts, one pod per shard (4 CPU requested). Receipts tracked on shard 0 only |
 | Steps | transfer-noop, transfer and ERC20 at 125k, 150k, 175k, 200k, 250k and 300k offered. CLOB zipfian at 30k to 60k (Seth) and 10k to 30k (seid). Each step is 240 s with the last 180 s averaged, and there are 60 s between steps |
 | Stop | Load rose until two steps in a row added at most 2% included tx/s, or until the chain collapsed. A step is not sustained if included tx/s fell more than 5% below its own peak during the hold, or if follower lag grew through the hold |
-| Finality | seid: the SLO histogram at 250 ms. Seth: not scored, because neither Seth build exports a finality histogram |
+| Finality | seid: the SLO histogram at 250 ms. Seth: not scored, because this Seth build exports no finality histogram |
 
 Included tx/s is per validator. CPU is cores and RSS is GB, each the highest step in the phase. Follower lag is in roads for Seth (about 49 a second at transfer-noop 125k) and in blocks for seid.
 

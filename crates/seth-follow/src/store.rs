@@ -14,8 +14,9 @@ use std::fs::{self, File};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{Error, ErrorKind};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use redb::{
@@ -113,8 +114,8 @@ pub(crate) const HISTORY: &str = "history.redb";
 pub(crate) const IMPORTING: &str = "importing.redb";
 pub(crate) const IMPORTING_HISTORY: &str = "importing-history.redb";
 
-/// The rows, tip and unchecked roads.
-pub struct RedbState(redb::Database);
+/// The rows, tip and unchecked roads, and the latest snapshot of the rows.
+pub struct RedbState(redb::Database, Mutex<Weak<Cached>>);
 
 /// The roads recorded for the RPC, with their transactions indexed by hash.
 pub struct RedbHistory {
@@ -246,7 +247,10 @@ impl RedbStore {
         let state = create_db(&dir.join(FILE), None)?;
         let history = create_history(&dir.join(HISTORY), keep)?;
         move_old_history(&state, &history, keep)?;
-        Ok(Split(RedbState(state), RedbHistory::new(history, keep)?))
+        Ok(Split(
+            RedbState::new(state),
+            RedbHistory::new(history, keep)?,
+        ))
     }
 
     /// Builds a store for `dir` with `build`, in a file of its own, and
@@ -261,7 +265,7 @@ impl RedbStore {
             }
         }
         let built = Split(
-            RedbState(redb::Database::create(&path)?),
+            RedbState::new(redb::Database::create(&path)?),
             RedbHistory::new(create_history(&history, Retention::ALL)?, Retention::ALL)?,
         );
         if let Err(e) = build(&built) {
@@ -280,6 +284,28 @@ impl RedbStore {
         fs::rename(&path, dir.join(FILE))?;
         crash::point("moved");
         Ok(File::open(dir)?.sync_all()?)
+    }
+}
+
+impl RedbState {
+    fn new(db: redb::Database) -> Self {
+        Self(db, Mutex::default())
+    }
+
+    /// Snapshots the rows `txn` reads. A state reads only through the latest
+    /// snapshot, so the one before it stops keeping rows.
+    fn snapshot(&self, txn: &ReadTransaction) -> Result<Arc<dyn Rows>> {
+        Ok(self.cache(Snapshot(txn.open_table(ROWS)?)))
+    }
+
+    fn cache(&self, rows: Snapshot) -> Arc<Cached> {
+        let cached = Arc::new(Cached::new(rows, CACHED_BYTES));
+        let mut latest = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = std::mem::replace(&mut *latest, Arc::downgrade(&cached));
+        if let Some(before) = before.upgrade() {
+            before.supersede();
+        }
+        cached
     }
 }
 
@@ -333,7 +359,7 @@ impl State for RedbState {
             );
         }
         let lattice = LtHash::from_bytes(&array(&get("lattice")?)?);
-        let state = FlatState::over(snapshot(&txn)?, lattice)?;
+        let state = FlatState::over(self.snapshot(&txn)?, lattice)?;
         Ok(Some((next, checked, tip, computed, state)))
     }
 
@@ -450,7 +476,7 @@ impl State for RedbState {
             put_tip(&mut meta, (next, checked, tip), lattice)?;
         }
         txn.commit()?;
-        snapshot(&self.0.begin_read()?)
+        self.snapshot(&self.0.begin_read()?)
     }
 }
 
@@ -1160,12 +1186,8 @@ fn put_tip(
 /// The rows as of one save.
 struct Snapshot(ReadOnlyTable<&'static [u8], &'static [u8]>);
 
-fn snapshot(txn: &ReadTransaction) -> Result<Arc<dyn Rows>> {
-    let rows = Snapshot(txn.open_table(ROWS)?);
-    Ok(Arc::new(Cached::new(rows, CACHED_BYTES)))
-}
-
-/// Bytes of rows a snapshot keeps in memory once read, of all its shards.
+/// Bytes of rows the latest snapshot keeps in memory once read, of all its
+/// shards.
 const CACHED_BYTES: usize = 256 << 20;
 const CACHE_SHARDS: usize = 256;
 /// Bytes a kept row costs beyond its key and value.
@@ -1183,8 +1205,11 @@ struct Shard {
 /// has not changed since, so a kept row stays right until the next save
 /// replaces the snapshot. Execution reads a row of its base several times,
 /// each time through redb's B-tree and page cache, so this reads it once.
+/// A snapshot something still holds once a later one is taken, such as a
+/// state sync still writing it, drops its rows and keeps none.
 struct Cached {
     rows: Snapshot,
+    superseded: AtomicBool,
     shards: Box<[RwLock<Shard>]>,
     /// Bytes a shard keeps before it starts over.
     per_shard: usize,
@@ -1195,15 +1220,26 @@ impl Cached {
     fn new(rows: Snapshot, bytes: usize) -> Self {
         Self {
             rows,
+            superseded: AtomicBool::new(false),
             shards: (0..CACHE_SHARDS).map(|_| RwLock::default()).collect(),
             per_shard: bytes / CACHE_SHARDS,
             hasher: RandomState::new(),
+        }
+    }
+
+    fn supersede(&self) {
+        self.superseded.store(true, Relaxed);
+        for shard in &self.shards {
+            *shard.write().unwrap_or_else(PoisonError::into_inner) = Shard::default();
         }
     }
 }
 
 impl Rows for Cached {
     fn get(&self, key: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
+        if self.superseded.load(Relaxed) {
+            return self.rows.get(key);
+        }
         let shard = &self.shards[self.hasher.hash_one(key) as usize % CACHE_SHARDS];
         if let Some(row) = shard
             .read()
@@ -1220,6 +1256,10 @@ impl Rows for Cached {
             return Ok(row);
         }
         let mut kept = shard.write().unwrap_or_else(PoisonError::into_inner);
+        // Read under the lock `supersede` clears the shards under.
+        if self.superseded.load(Relaxed) {
+            return Ok(row);
+        }
         if kept.bytes + bytes > self.per_shard {
             *kept = Shard::default();
         }
@@ -1330,18 +1370,22 @@ mod tests {
     use crate::history::tests::road;
     use crate::recorder::Recorder;
 
-    /// A cached snapshot reads what its rows hold, also once its shards
-    /// have started over.
+    /// A cached snapshot reads what its rows hold, also once its shards have
+    /// started over or a later snapshot has superseded it. More keys than
+    /// shards make some shard start over.
     #[test]
     fn cached_snapshot_reads_its_rows() {
         let dir = env::temp_dir().join(format!("seth-cached-rows-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let db = redb::Database::create(dir.join("state.redb")).unwrap();
-        let keys: Vec<_> = (0..64)
-            .map(|i| seth_state_layout::flat::code_row_key(&[i; 20]))
+        let state = RedbState::new(redb::Database::create(dir.join("state.redb")).unwrap());
+        let keys: Vec<_> = (0..2 * CACHE_SHARDS as u16)
+            .map(|i| {
+                let address = [&[0; 18][..], &i.to_be_bytes()].concat();
+                seth_state_layout::flat::code_row_key(&address.try_into().unwrap())
+            })
             .collect();
-        let txn = db.begin_write().unwrap();
+        let txn = state.0.begin_write().unwrap();
         {
             let mut rows = txn.open_table(ROWS).unwrap();
             for (i, key) in keys.iter().enumerate().step_by(2) {
@@ -1351,21 +1395,36 @@ mod tests {
         }
         txn.commit().unwrap();
 
-        let read = db.begin_read().unwrap();
-        let cached = Cached::new(
-            Snapshot(read.open_table(ROWS).unwrap()),
-            CACHE_SHARDS * (80 + KEPT_ROW_OVERHEAD),
-        );
+        let read = state.0.begin_read().unwrap();
         let rows = Snapshot(read.open_table(ROWS).unwrap());
-        for _ in 0..2 {
+        let reads = |cached: &Cached| {
             for (i, key) in keys.iter().enumerate() {
                 let row = cached.get(key).unwrap();
                 assert_eq!(row, rows.get(key).unwrap());
                 assert_eq!(row.is_some(), i % 2 == 0);
             }
-        }
+        };
+        let kept = |cached: &Cached| {
+            let shards = cached.shards.iter();
+            shards.map(|s| s.read().unwrap().rows.len()).sum::<usize>()
+        };
+        let cached = Cached::new(
+            Snapshot(read.open_table(ROWS).unwrap()),
+            CACHE_SHARDS * (80 + KEPT_ROW_OVERHEAD),
+        );
+        (0..2).for_each(|_| reads(&cached));
+        assert!(kept(&cached) < keys.len());
 
-        drop((cached, rows, read, db));
+        let before = state.cache(Snapshot(read.open_table(ROWS).unwrap()));
+        reads(&before);
+        assert_eq!(kept(&before), keys.len());
+        let latest = state.cache(Snapshot(read.open_table(ROWS).unwrap()));
+        assert_eq!(kept(&before), 0);
+        reads(&before);
+        reads(&latest);
+        assert_eq!((kept(&before), kept(&latest)), (0, keys.len()));
+
+        drop((cached, before, latest, rows, read, state));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1383,7 +1442,7 @@ mod tests {
         txn.commit().unwrap();
 
         let read = db.begin_read().unwrap();
-        let snapshot = snapshot(&read).unwrap();
+        let snapshot = Cached::new(Snapshot(read.open_table(ROWS).unwrap()), CACHED_BYTES);
         assert!(snapshot.get(b"evm/absent").unwrap().is_none());
         assert!(snapshot.get(b"evm/short").is_err());
         assert!(snapshot.prefixed(b"evm/").is_err());

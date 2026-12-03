@@ -456,7 +456,7 @@ impl State for RedbState {
 }
 
 impl History for RedbHistory {
-    fn record(&self, roads: &[Road], keep_from: u64) -> Result<()> {
+    fn record(&self, roads: &[Arc<Road>], keep_from: u64) -> Result<()> {
         let mut txn = begin_write(&self.db)?;
         txn.set_durability(Durability::None)?;
         let mut bytes = 0;
@@ -1263,7 +1263,7 @@ mod tests {
     use std::env;
 
     use super::*;
-    use crate::history::tests::road;
+    use crate::history::tests::{road, shared};
     use crate::recorder::Recorder;
 
     #[test]
@@ -1302,7 +1302,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let roads: Vec<_> = (2..=5).map(road).collect();
         let history = RedbHistory::open(&dir, Retention::ALL).unwrap();
-        history.record(&roads, 0).unwrap();
+        history.record(&shared(&roads), 0).unwrap();
         drop(history);
         let keep = |prune| Retention { roads: 2, prune };
         let err = RedbHistory::open(&dir, keep(false)).err().unwrap();
@@ -1326,7 +1326,7 @@ mod tests {
         RedbHistory::open(&dir, keep(false)).unwrap();
         let many: Vec<_> = (6..=40).map(crate::history::tests::road).collect();
         let history = RedbHistory::open(&dir, Retention::ALL).unwrap();
-        history.record(&many, 0).unwrap();
+        history.record(&shared(&many), 0).unwrap();
         drop(history);
         let history = RedbHistory::open(&dir, keep(true)).unwrap();
         history.record(&[], 39).unwrap();
@@ -1361,7 +1361,7 @@ mod tests {
             prune: true,
         };
         let history = RedbHistory::open(&dir, keep).unwrap();
-        history.record(&roads, 0).unwrap();
+        history.record(&shared(&roads), 0).unwrap();
         for road in &roads[1..] {
             let (found, index) = history.tx(&road.receipts[0].tx_hash).unwrap().unwrap();
             assert_eq!((found.number, index), (road.number, 0));
@@ -1574,7 +1574,7 @@ mod tests {
 
     /// Records `roads`, then merges as the recorder does.
     fn record(history: &RedbHistory, roads: &[Road], keep_from: u64) {
-        history.record(roads, keep_from).unwrap();
+        history.record(&shared(roads), keep_from).unwrap();
         history.merge(roads.len() as u64).unwrap();
     }
 
@@ -1832,7 +1832,7 @@ mod tests {
         let history = RedbHistory::open(&dir, Retention::ALL).unwrap();
         for first in (1..=ROADS).step_by(100) {
             let batch: Vec<_> = (first..first + 100).map(|n| wide_road(n, TXS)).collect();
-            history.record(&batch, 0).unwrap();
+            history.record(&shared(&batch), 0).unwrap();
         }
         history.sync().unwrap();
         drop(history);
@@ -1852,7 +1852,7 @@ mod tests {
             let keep_from = number + 1 - KEEP;
             let step = Instant::now();
             history
-                .record(&[wide_road(number, TXS)], keep_from)
+                .record(&shared(&[wide_road(number, TXS)]), keep_from)
                 .unwrap();
             slowest = slowest.max(step.elapsed());
             number += 1;
@@ -1923,7 +1923,7 @@ mod tests {
         }
         let (job, copied) = merging(&history).unwrap();
         number += 1;
-        history.record(&[road(number)], 0).unwrap();
+        history.record(&shared(&[road(number)]), 0).unwrap();
         assert_eq!(merging(&history), Some((job, copied)));
         assert!(history.merge(0).unwrap());
         assert_eq!(merging(&history), Some((job, copied + 1)));
@@ -2074,7 +2074,7 @@ mod tests {
         let mut number = 1;
         while merging(&history).is_none() {
             number += 1;
-            history.record(&[road(number)], 0).unwrap();
+            history.record(&shared(&[road(number)]), 0).unwrap();
             history.merge(0).unwrap();
         }
         let (_, left) = backlog(&history);
@@ -2102,7 +2102,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let store = RedbStore::open(&dir, Retention::ALL).unwrap();
-        store.record(&[road(2), road(3)], 0).unwrap();
+        store.record(&shared(&[road(2), road(3)]), 0).unwrap();
         // A road an older follower recorded beside the state.
         let txn = store.0 .0.begin_write().unwrap();
         txn.open_table(ROADS)

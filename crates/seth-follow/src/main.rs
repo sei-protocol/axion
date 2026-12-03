@@ -258,6 +258,8 @@ struct Chain {
     sealer: ThreadPool,
     /// Decodes roads ahead of execution and recovers their senders.
     recoverer: Arc<ThreadPool>,
+    /// The saved rows the state reads through, for decoding to read ahead.
+    saved_rows: SavedRows,
 }
 
 /// The EVM RPC of each member, by validator key.
@@ -700,6 +702,10 @@ impl Chain {
             s.saved(saving.road, &base);
             s.poll(self.checked);
         }
+        *self
+            .saved_rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(base.clone());
         self.published.unfreeze(&saving.layer, base.clone());
         self.state.unfreeze(&saving.layer, base);
         Metrics::add_nanos(&METRICS.save_nanos, saving.started.elapsed());
@@ -798,6 +804,7 @@ async fn decode_roads<E: Epochs + Send + 'static>(
     snapshot_every: Option<u64>,
     senders: Arc<Senders>,
     recoverer: Arc<ThreadPool>,
+    saved_rows: SavedRows,
     roads: mpsc::Sender<Result<(Decoded, Option<Proving>)>>,
 ) {
     loop {
@@ -820,12 +827,19 @@ async fn decode_roads<E: Epochs + Send + 'static>(
         let decoded = match block {
             Ok((block, proving, span)) => {
                 let (network, senders) = (network.clone(), senders.clone());
-                let recoverer = recoverer.clone();
+                let (recoverer, saved_rows) = (recoverer.clone(), saved_rows.clone());
                 let decoded = tokio::task::spawn_blocking(move || {
                     let _span = span.entered();
                     let started = Instant::now();
                     let take = |hash: &[u8; 32]| senders.take(hash);
                     let decoded = decode_apart(&recoverer, &network, block, &take);
+                    let saved = saved_rows
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    if let Some(rows) = saved {
+                        read_ahead(&recoverer, &*rows, &decoded);
+                    }
                     Metrics::add_nanos(&METRICS.decode_nanos, started.elapsed());
                     decoded
                 });
@@ -914,6 +928,27 @@ fn recoverer() -> std::result::Result<Arc<ThreadPool>, String> {
         .build()
         .map(Arc::new)
         .map_err(|e| format!("recovering threads: {e}"))
+}
+
+/// The saved rows a state reads through, once a save or a restart has put
+/// them under it.
+type SavedRows = Arc<Mutex<Option<Arc<dyn Rows>>>>;
+
+/// Reads the account and code rows of `road`'s senders and recipients from
+/// `rows` on `recoverer`, so the saved rows keep them in memory before the
+/// road executes and its execution does not wait on the disk for them.
+fn read_ahead(recoverer: &ThreadPool, rows: &dyn Rows, road: &Decoded) {
+    use rayon::prelude::*;
+    use seth_state_layout::flat::{account_row_key, code_row_key};
+    recoverer.install(|| {
+        road.txs().par_iter().for_each(|tx| {
+            for address in std::iter::once(tx.sender).chain(tx.to()) {
+                // A row that fails to read here fails again when execution reads it.
+                let _ = rows.get(&account_row_key(&address));
+                let _ = rows.get(&code_row_key(&address));
+            }
+        })
+    });
 }
 
 /// Decodes `block` on `recoverer`, so recovering the senders `known` lacks
@@ -1737,6 +1772,7 @@ async fn run() -> std::result::Result<(), String> {
         snapshots: None,
         sealer: sealer()?,
         recoverer: recoverer()?,
+        saved_rows: SavedRows::default(),
     };
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
@@ -1778,6 +1814,7 @@ async fn run() -> std::result::Result<(), String> {
             .map_err(|e| at(&e))?;
         chain.epochs = Registry::open(genesis, Some(dir)).map_err(|e| at(&e))?;
         chain.resume(&*store).map_err(|e| at(&e))?;
+        chain.saved_rows = Arc::new(Mutex::new(chain.state.base().cloned()));
         chain.record_epochs().map_err(|e| at(&e))?;
         chain.saved_checked = chain.checked;
         chain.epochs.check(chain.checked + 1).map_err(|e| at(&e))?;
@@ -2220,16 +2257,19 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             .map_err(|_| Error::new(ErrorKind::TimedOut, "no FullCommitQC stream"))??;
         let follower = follower.with_others(others);
         let (roads_tx, mut roads) = mpsc::channel(DECODED_AHEAD);
-        let (network, every, senders, recoverer) = {
+        let (network, every, senders, recoverer, saved_rows) = {
             let chain = rpc.chain();
             (
                 chain.network.clone(),
                 chain.snapshots.as_ref().map(|s| s.every()),
                 chain.senders.clone(),
                 chain.recoverer.clone(),
+                chain.saved_rows.clone(),
             )
         };
-        let decoding = decode_roads(follower, network, every, senders, recoverer, roads_tx);
+        let decoding = decode_roads(
+            follower, network, every, senders, recoverer, saved_rows, roads_tx,
+        );
         let _decoding = Aborting(tokio::spawn(decoding));
         let (mut logged, mut logged_road) = (Instant::now(), next);
         // The road executed ahead on the state the last one left, and the
@@ -2979,6 +3019,7 @@ mod tests {
             snapshots: None,
             sealer: sealer().unwrap(),
             recoverer: recoverer().unwrap(),
+            saved_rows: SavedRows::default(),
             saved: 0,
             saved_checked: 0,
             saving: None,
@@ -3082,6 +3123,53 @@ mod tests {
         assert!(changes().await.is_err());
         assert_eq!(changes().await.unwrap(), held);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    use seth_executor::Row;
+
+    /// Rows that record the keys read from them and hold none.
+    #[derive(Default)]
+    struct ReadKeys(Mutex<Vec<Vec<u8>>>);
+
+    impl Rows for ReadKeys {
+        fn get(&self, key: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
+            self.0.lock().unwrap().push(key.to_vec());
+            Ok(None)
+        }
+
+        fn prefixed(&self, _: &[u8]) -> std::result::Result<Vec<(Vec<u8>, Row)>, StateReadError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn reads_ahead_the_rows_of_senders_and_recipients() {
+        let key = k256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+        let block = Block {
+            height: 1,
+            timestamp: 1_700_000_000,
+            prevrandao: [0; 32],
+            hash: [9; 32],
+            txs: vec![transfer(&key, 0)],
+        };
+        let road = decode(&Network::giga_testnet_0(1), block);
+        let rows = ReadKeys::default();
+        read_ahead(&recoverer().unwrap(), &rows, &road);
+
+        let mut read = rows.0.into_inner().unwrap();
+        read.sort();
+        let sender = road.txs()[0].sender;
+        let mut want = [sender, [0; 20]]
+            .iter()
+            .flat_map(|a| {
+                [
+                    flat::account_row_key(a).to_vec(),
+                    flat::code_row_key(a).to_vec(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        want.sort();
+        assert_eq!(read, want);
     }
 
     /// A transfer of nothing to address zero that `key` signs.

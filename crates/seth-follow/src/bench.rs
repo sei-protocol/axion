@@ -112,6 +112,7 @@ fn bench_chain(state: FlatState, store: Option<Arc<RedbStore>>) -> Chain {
         saved: 0,
         saved_checked: 0,
         saving: None,
+        queued: None,
         save_before_halt: false,
         history: VALIDATOR_HISTORY,
     }

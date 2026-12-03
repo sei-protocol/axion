@@ -1081,3 +1081,39 @@ async fn counts_calls_by_method() {
     }
     std::fs::remove_dir_all(data).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn announces_each_head_in_order() {
+    use jsonrpsee::core::client::SubscriptionClientT;
+    use jsonrpsee::ws_client::WsClientBuilder;
+
+    let genesis = json!({"chain_id": CHAIN_ID, "gas_limit": 30_000_000, "alloc": []});
+    let data = std::env::temp_dir().join(format!("seth-node-rpc-heads-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    let (addr, _server) = serve(rpc.clone(), "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let ws = WsClientBuilder::default()
+        .build(format!("ws://{addr}"))
+        .await
+        .expect("ws");
+    let mut heads = ws
+        .subscribe::<Value, _>("eth_subscribe", rpc_params!["newHeads"], "eth_unsubscribe")
+        .await
+        .expect("subscribe");
+
+    for number in 1..=3 {
+        rpc.chain_mut().produce(number).expect("block");
+        rpc.announce();
+    }
+    for number in 1..=3 {
+        let head = tokio::time::timeout(Duration::from_secs(5), heads.next())
+            .await
+            .expect("announced")
+            .expect("subscribed")
+            .expect("head");
+        assert_eq!(head["number"], json!(format!("0x{number:x}")));
+    }
+    std::fs::remove_dir_all(data).unwrap();
+}

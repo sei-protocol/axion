@@ -8,6 +8,7 @@ mod filters;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -279,6 +280,8 @@ pub struct Rpc<C> {
     chain: RwLock<C>,
     admission: Option<Arc<dyn Admission>>,
     heads: broadcast::Sender<Value>,
+    /// Head blocks for the announcer thread to publish to `heads`.
+    announced: SyncSender<Arc<Block>>,
     forward: Option<HttpClient>,
     /// Clients for the owners [`Chain::owner`] names, by URL.
     owners: Arc<Mutex<HashMap<String, Slot>>>,
@@ -353,10 +356,12 @@ impl<C: Chain> Rpc<C> {
     }
 
     fn with(chain: C, forward: Option<HttpClient>) -> Arc<Self> {
+        let heads = broadcast::channel(64).0;
         Arc::new(Self {
             admission: chain.admission(),
             chain: RwLock::new(chain),
-            heads: broadcast::channel(64).0,
+            announced: announcer(heads.clone()),
+            heads,
             forward,
             owners: Arc::default(),
             simulations: Arc::new(Semaphore::new(max_simulations())),
@@ -418,20 +423,45 @@ impl<C: Chain> Rpc<C> {
         }
     }
 
-    /// Announces the head block to `newHeads` subscribers.
+    /// Announces the head block to `newHeads` subscribers. Its JSON is built
+    /// on a thread of its own, so this waits for neither that nor them.
+    /// A head that finds [`ANNOUNCED`] heads still unpublished is skipped,
+    /// as is one a lagging subscriber has no room for.
     pub fn announce(&self) {
         if self.heads.receiver_count() == 0 {
             return;
         }
         let head = {
             let chain = self.chain();
-            let head = chain.block(chain.head().number);
-            head.map(|block| block_json(&block, false))
+            chain.block(chain.head().number).map(|block| match block {
+                BlockRef::Shared(block) => block,
+                BlockRef::Borrowed(block) => Arc::new(block.clone()),
+            })
         };
         if let Some(head) = head {
-            let _ = self.heads.send(head);
+            let _ = self.announced.try_send(head);
         }
     }
+}
+
+/// The most head blocks waiting for the announcer thread.
+const ANNOUNCED: usize = 4;
+
+/// Starts the thread that publishes announced heads to `heads`, in order,
+/// until the [`Rpc`] holding the returned sender is dropped.
+fn announcer(heads: broadcast::Sender<Value>) -> SyncSender<Arc<Block>> {
+    let (announced, blocks) = sync_channel::<Arc<Block>>(ANNOUNCED);
+    std::thread::Builder::new()
+        .name("seth-announcer".into())
+        .spawn(move || {
+            for block in blocks {
+                if heads.receiver_count() > 0 {
+                    let _ = heads.send(block_json(&block, false));
+                }
+            }
+        })
+        .expect("spawn the announcer thread");
+    announced
 }
 
 /// Decodes a stored transaction to serve it.

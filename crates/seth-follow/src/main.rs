@@ -1177,6 +1177,7 @@ impl Chain {
             routes: self.routes.clone(),
             published: self.published.clone(),
             senders: self.senders.clone(),
+            recoverer: self.recoverer.clone(),
         }
     }
 

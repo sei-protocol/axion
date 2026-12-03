@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::iter;
+use std::panic;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
@@ -11,12 +12,14 @@ use std::thread;
 use std::time::Instant;
 
 use alloy_primitives::{Address, U256};
+use rayon::ThreadPool;
 use seth_engine::{InvalidTransaction, SpecId};
 use seth_executor::{
     ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
 };
 use seth_giga::autobahn::Alloc;
 use seth_giga::block::{admission_base_fee, scheduled_base_fees};
+use seth_rpc::Decoded;
 use seth_state_layout::flat::{self, AccountRow};
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX};
 use seth_validator::mempool::{Refused, Tx, MAX_SENDER_TXS};
@@ -358,6 +361,8 @@ pub struct Gate {
     pub routes: Arc<Routes>,
     pub published: Arc<Published>,
     pub senders: Arc<Senders>,
+    /// Recovers the senders of submitted transactions, at bulk priority.
+    pub recoverer: Arc<ThreadPool>,
 }
 
 /// Runs `admit` on a transaction taken at `started`, counting it and the time
@@ -402,6 +407,14 @@ impl seth_rpc::Admission for Gate {
                 .map_err(|e| format!("{e:?}"))?;
             self.pool(node, raw, tx)
         })
+    }
+
+    fn decode(&self, raw: Vec<u8>, done: Decoded) {
+        self.recoverer.spawn(move || {
+            if let Ok(decoded) = panic::catch_unwind(|| Signed::decode(raw)) {
+                done(decoded);
+            }
+        });
     }
 
     fn nonce(&self, sender: &[u8; 20]) -> Result<u64, StateReadError> {
@@ -740,6 +753,7 @@ mod tests {
             routes: Arc::default(),
             published: Published::new(),
             senders: Arc::default(),
+            recoverer: Arc::new(rayon::ThreadPoolBuilder::new().build().unwrap()),
         }
     }
 

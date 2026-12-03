@@ -52,6 +52,8 @@ use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::prelude::*;
 
 mod admission;
+#[cfg(test)]
+mod bench;
 mod changelog;
 mod cpus;
 mod disk;
@@ -1057,7 +1059,7 @@ impl seth_rpc::Chain for Chain {
 
     fn block(&self, number: u64) -> Option<BlockRef<'_>> {
         match &self.head {
-            Some(head) if head.number == number => Some(BlockRef::Borrowed(head)),
+            Some(head) if head.number == number => Some(BlockRef::Shared(head.clone())),
             _ => self
                 .recent(|recorder| recorder.road(number))
                 .or_else(|| self.history(|road| road.number == number, |store| store.road(number))),

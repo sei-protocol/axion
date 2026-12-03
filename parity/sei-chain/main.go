@@ -13,6 +13,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -190,7 +191,7 @@ func run(in input) (*output, error) {
 	result, err := executor.ExecuteBlock(context.Background(), evmonly.BlockRequest{
 		Context: evmonly.BlockContext{
 			Number:      in.Context.Number,
-			Time:        in.Context.Timestamp,
+			UnixNano:    in.Context.Timestamp * uint64(time.Second),
 			GasLimit:    in.Context.GasLimit,
 			ChainID:     new(big.Int).SetUint64(in.ChainID),
 			BaseFee:     new(big.Int).SetBytes(common.FromHex(in.Context.BaseFee)),

@@ -1162,15 +1162,21 @@ struct Snapshot(ReadOnlyTable<&'static [u8], &'static [u8]>);
 
 fn snapshot(txn: &ReadTransaction) -> Result<Arc<dyn Rows>> {
     let rows = Snapshot(txn.open_table(ROWS)?);
-    Ok(Arc::new(Cached::new(rows, CACHED_ROWS)))
+    Ok(Arc::new(Cached::new(rows, CACHED_BYTES)))
 }
 
-/// Rows of a snapshot kept in memory once read, of all its shards.
-const CACHED_ROWS: usize = 1 << 21;
+/// Bytes of rows a snapshot keeps in memory once read, of all its shards.
+const CACHED_BYTES: usize = 256 << 20;
 const CACHE_SHARDS: usize = 256;
+/// Bytes a kept row costs beyond its key and value.
+const KEPT_ROW_OVERHEAD: usize = 64;
 
 /// Rows of a snapshot, or their absence, by key.
-type Shard = RwLock<HashMap<Box<[u8]>, Option<Row>>>;
+#[derive(Default)]
+struct Shard {
+    rows: HashMap<Box<[u8]>, Option<Row>>,
+    bytes: usize,
+}
 
 /// A [`Snapshot`] that keeps each row, or its absence, once read. A
 /// snapshot never changes, and a state reads its base only for the rows it
@@ -1179,18 +1185,18 @@ type Shard = RwLock<HashMap<Box<[u8]>, Option<Row>>>;
 /// each time through redb's B-tree and page cache, so this reads it once.
 struct Cached {
     rows: Snapshot,
-    shards: Box<[Shard]>,
-    /// Rows a shard keeps before it starts over.
+    shards: Box<[RwLock<Shard>]>,
+    /// Bytes a shard keeps before it starts over.
     per_shard: usize,
     hasher: RandomState,
 }
 
 impl Cached {
-    fn new(rows: Snapshot, kept: usize) -> Self {
+    fn new(rows: Snapshot, bytes: usize) -> Self {
         Self {
             rows,
             shards: (0..CACHE_SHARDS).map(|_| RwLock::default()).collect(),
-            per_shard: kept.div_ceil(CACHE_SHARDS),
+            per_shard: bytes / CACHE_SHARDS,
             hasher: RandomState::new(),
         }
     }
@@ -1202,16 +1208,24 @@ impl Rows for Cached {
         if let Some(row) = shard
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .rows
             .get(key)
         {
             return Ok(row.clone());
         }
         let row = self.rows.get(key)?;
-        let mut kept = shard.write().unwrap_or_else(PoisonError::into_inner);
-        if kept.len() >= self.per_shard {
-            kept.clear();
+        let bytes =
+            key.len() + row.as_ref().map_or(0, |(_, value)| value.len()) + KEPT_ROW_OVERHEAD;
+        if bytes > self.per_shard {
+            return Ok(row);
         }
-        kept.insert(key.into(), row.clone());
+        let mut kept = shard.write().unwrap_or_else(PoisonError::into_inner);
+        if kept.bytes + bytes > self.per_shard {
+            *kept = Shard::default();
+        }
+        if kept.rows.insert(key.into(), row.clone()).is_none() {
+            kept.bytes += bytes;
+        }
         Ok(row)
     }
 
@@ -1338,7 +1352,10 @@ mod tests {
         txn.commit().unwrap();
 
         let read = db.begin_read().unwrap();
-        let cached = Cached::new(Snapshot(read.open_table(ROWS).unwrap()), CACHE_SHARDS);
+        let cached = Cached::new(
+            Snapshot(read.open_table(ROWS).unwrap()),
+            CACHE_SHARDS * (80 + KEPT_ROW_OVERHEAD),
+        );
         let rows = Snapshot(read.open_table(ROWS).unwrap());
         for _ in 0..2 {
             for (i, key) in keys.iter().enumerate() {

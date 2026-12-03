@@ -1915,7 +1915,7 @@ fn receipt_json(block: &Block, index: usize) -> Value {
         .iter()
         .map(|r| r.logs.len())
         .sum::<usize>();
-    let to = stored(block, index).ok().and_then(|tx| tx.to());
+    let to = seth_evm_tx::recipient(&block.txs[index]);
     json!({
         "transactionHash": data(&receipt.tx_hash),
         "transactionIndex": quantity(index),

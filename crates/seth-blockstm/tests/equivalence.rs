@@ -268,7 +268,7 @@ fn case(seed: u64) -> Case {
 fn chain() -> ChainSpec {
     ChainSpec {
         chain_id: CHAIN_ID,
-        spec: SpecId::PRAGUE,
+        spec: SpecId::AMSTERDAM,
     }
 }
 

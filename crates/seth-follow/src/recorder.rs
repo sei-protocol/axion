@@ -38,8 +38,8 @@ struct Shared {
 
 #[derive(Default)]
 struct Queue {
-    waiting: Vec<Road>,
-    writing: Arc<[Road]>,
+    waiting: Vec<Arc<Road>>,
+    writing: Arc<[Arc<Road>]>,
     /// The [`bytes`] of the waiting and the writing roads.
     waiting_bytes: usize,
     writing_bytes: usize,
@@ -82,7 +82,7 @@ impl Recorder {
     }
 
     /// Queues `road` to be recorded, keeping the roads from `keep_from` on.
-    pub fn push(&self, road: Road, keep_from: u64) -> Result<()> {
+    pub fn push(&self, road: Arc<Road>, keep_from: u64) -> Result<()> {
         let bytes = bytes(&road);
         let mut queue = self.shared.lock();
         if queue.full() {
@@ -181,7 +181,7 @@ impl Recorder {
         let queued = queue.writing.iter().chain(&queue.waiting);
         queued
             .rev()
-            .find_map(|road| matches(road).map(|found| (road.clone(), found)))
+            .find_map(|road| matches(road).map(|found| (Road::clone(road), found)))
     }
 }
 
@@ -254,7 +254,7 @@ impl Shared {
             if queue.waiting.is_empty() && queue.stopped {
                 return;
             }
-            let roads: Arc<[Road]> = mem::take(&mut queue.waiting).into();
+            let roads: Arc<[Arc<Road>]> = mem::take(&mut queue.waiting).into();
             queue.writing = roads.clone();
             queue.writing_bytes = mem::take(&mut queue.waiting_bytes);
             let keep_from = queue.keep_from;
@@ -286,7 +286,7 @@ impl Shared {
     /// after each write of roads, and on and on while none are waiting.
     fn step(
         history: &dyn History,
-        roads: &[Road],
+        roads: &[Arc<Road>],
         keep_from: u64,
         merging: &mut bool,
         unsynced: &mut u64,
@@ -340,7 +340,7 @@ mod tests {
     }
 
     impl History for Stub {
-        fn record(&self, _: &[Road], _: u64) -> Result<()> {
+        fn record(&self, _: &[Arc<Road>], _: u64) -> Result<()> {
             assert!(!self.panics, "recording");
             let mut open = self.open.lock().unwrap();
             while !*open {
@@ -376,10 +376,14 @@ mod tests {
             ..Stub::default()
         };
         let recorder = Recorder::spawn(Arc::new(panicking), true);
-        recorder.push(crate::history::tests::road(1), 0).unwrap();
+        recorder
+            .push(Arc::new(crate::history::tests::road(1)), 0)
+            .unwrap();
         let flushed = recorder.flush().unwrap_err();
         assert_eq!(flushed.to_string(), "the recorder stopped");
-        assert!(recorder.push(crate::history::tests::road(1), 0).is_err());
+        assert!(recorder
+            .push(Arc::new(crate::history::tests::road(1)), 0)
+            .is_err());
     }
 
     /// A road waits while the roads waiting and being written hold the
@@ -390,14 +394,14 @@ mod tests {
         let history = Arc::new(Stub::default());
         let max_bytes = bytes(&road(1)) + 1;
         let recorder = Arc::new(Recorder::spawn_with(history.clone(), true, max_bytes));
-        recorder.push(road(1), 0).unwrap();
+        recorder.push(Arc::new(road(1)), 0).unwrap();
         while recorder.status().0 > 0 {
             thread::yield_now();
         }
-        recorder.push(road(2), 0).unwrap();
+        recorder.push(Arc::new(road(2)), 0).unwrap();
         let pushing = thread::spawn({
             let recorder = recorder.clone();
-            move || recorder.push(road(3), 0).unwrap()
+            move || recorder.push(Arc::new(road(3)), 0).unwrap()
         });
         thread::sleep(std::time::Duration::from_millis(100));
         let held = !pushing.is_finished();

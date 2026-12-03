@@ -146,8 +146,9 @@ struct Write {
     app_qcs: Vec<(u64, Vec<u8>)>,
     /// The first road held in memory, whose AppQCs are kept on disk.
     first: u64,
-    /// Told once the write is done.
-    done: Option<SyncSender<()>>,
+    /// Told once the write is done and the AppQCs are synced, with the road
+    /// after the last one in the log, or `None` if a write failed.
+    done: Option<SyncSender<Option<u64>>>,
 }
 
 pub struct Served {
@@ -300,11 +301,19 @@ impl Served {
     }
 
     fn write(&mut self, road: Option<(u64, Vec<u8>)>) -> Result<()> {
+        self.write_then(road, None)
+    }
+
+    fn write_then(
+        &mut self,
+        road: Option<(u64, Vec<u8>)>,
+        done: Option<SyncSender<Option<u64>>>,
+    ) -> Result<()> {
         let write = Write {
             road,
             app_qcs: std::mem::take(&mut self.unwritten),
             first: self.roads.front().map_or(u64::MAX, |(r, ..)| *r),
-            done: None,
+            done,
         };
         match &self.writes {
             Some((tx, _)) if tx.send(write).is_ok() => Ok(()),
@@ -332,6 +341,15 @@ impl Served {
     /// The index of the road after the last one handed to the log.
     pub fn next(&self) -> Option<u64> {
         self.next
+    }
+
+    /// Hands every AppQC added so far to the log thread, which tells the
+    /// returned receiver the road after the last one in the log once they
+    /// are synced, or `None` if a write failed.
+    pub fn sync_app_qcs(&mut self) -> Result<Receiver<Option<u64>>> {
+        let (done, synced) = sync_channel(1);
+        self.write_then(None, Some(done))?;
+        Ok(synced)
     }
 
     /// Adds the AppQC of `road`, held and written for as long as the road
@@ -502,11 +520,13 @@ impl Writer {
                     tracing::warn!(road = index, error = %e, "not written to the served log");
                 }
             }
-            if let Err(e) = self.write_app_qcs(&w) {
+            let mut written = self.write_app_qcs(&w);
+            if let Err(e) = &written {
                 tracing::warn!(error = %e, "AppQCs not written to the served log");
             }
             if let Some(done) = &w.done {
-                let _ = done.send(());
+                written = written.and_then(|()| self.app_log.sync());
+                let _ = done.send(written.ok().map(|()| self.app_log.next().unwrap_or(0)));
             }
         }
     }

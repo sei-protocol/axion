@@ -1037,6 +1037,18 @@ impl Node {
         self.lock_mempool().try_executed(road, nonce, pays)
     }
 
+    /// Syncs every AppQC this member has kept to disk, returning the road
+    /// after the last one there: a restart counts from those AppQCs, so the
+    /// roads executed from that road on need votes again after one.
+    pub fn sync_app_qcs(&self) -> Result<u64> {
+        let synced = self.lock_served().sync_app_qcs()?;
+        synced
+            .recv()
+            .ok()
+            .flatten()
+            .ok_or_else(|| Error::other("AppQCs not synced to the served log"))
+    }
+
     /// Signs and sends this member's app vote for the executed, durable `road`.
     pub fn app_vote(&self, road: u64, app_hash: Hash) {
         let Some(epoch) = self.epochs.epoch(road) else {

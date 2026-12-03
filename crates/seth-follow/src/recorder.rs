@@ -69,8 +69,8 @@ struct Queue {
 
 impl Queue {
     /// Whether another road waits for the writer or the indexer first. One
-    /// road always
-    /// fits while none waits, however large, unless the indexer is behind.
+    /// road always fits while none waits, however large, unless the indexer
+    /// is behind.
     fn full(&self) -> bool {
         self.waiting.len() >= MAX_WAITING
             || self.unindexed_roads >= MAX_UNINDEXED

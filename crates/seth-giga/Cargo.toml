@@ -10,6 +10,7 @@ alloy-primitives = { workspace = true }
 rayon = { workspace = true }
 seth-engine = { path = "../seth-engine" }
 seth-executor = { path = "../seth-executor" }
+seth-ordering = { path = "../seth-ordering" }
 seth-gov = { path = "../seth-gov" }
 seth-state-layout = { path = "../seth-state-layout" }
 seth-types = { path = "../seth-types" }

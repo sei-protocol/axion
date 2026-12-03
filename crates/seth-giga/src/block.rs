@@ -2,6 +2,7 @@
 //! and computes the app hash its validators vote on.
 
 use alloy_primitives::{hex, keccak256, U256};
+use rayon::prelude::*;
 use rayon::ThreadPool;
 use seth_engine::{Engine, Natives, NoNatives};
 use seth_executor::{
@@ -9,8 +10,10 @@ use seth_executor::{
     FlatState, Path, Pending, Planned, RowChange, SpecId, View,
 };
 use seth_gov::Governance;
+use seth_ordering::{order, Ordered, Removed, TxMeta};
 use seth_state_layout::flat::{physical_key, value_header, Write};
 use seth_types::BlockContext;
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -88,6 +91,8 @@ pub struct Tip {
 }
 
 /// A finalized road block, its transactions in lane-header order.
+///
+/// [`plan`] executes them in SIP-6 canonical order.
 #[derive(Debug, Clone)]
 pub struct Block {
     pub height: u64,
@@ -118,6 +123,8 @@ pub struct Executed {
     /// The base fee schedule the block's cursor row holds: its own base fee,
     /// then those of the blocks after it.
     pub base_fees: Vec<U256>,
+    /// The transactions the canonical order left out, by reason.
+    pub removed: Removed,
 }
 
 /// Why [`execute`] failed, and so what `state` holds afterwards.
@@ -179,6 +186,7 @@ pub struct Plan {
     legacy: Hash,
     base_fees: Vec<U256>,
     pending: Pending,
+    removed: Removed,
 }
 
 impl Plan {
@@ -224,7 +232,7 @@ fn plan_on(
     (parent_legacy, parent_hash): (&Hash, &Hash),
     Decoded { block, txs }: Decoded,
 ) -> Result<Plan, ExecuteError> {
-    let txs = txs.map_err(ExecuteError::Invalid)?;
+    let mut txs = txs.map_err(ExecuteError::Invalid)?;
     let scheduled = scheduled_base_fees(state)?;
     let rules = Rules::on(state).map_err(|e| internal(e.to_string()))?;
     let base_fee = scheduled[1];
@@ -238,6 +246,11 @@ fn plan_on(
         prevrandao: block.prevrandao,
         parent_hash: *parent_hash,
     };
+    let Ordered {
+        txs: order,
+        removed,
+    } = canonical_order(&txs, base_fee, state)?;
+    arrange(&mut txs, &order);
     let absent = network
         .missing_account_balance
         .map(AccountInfo::from_balance);
@@ -254,7 +267,7 @@ fn plan_on(
     } else {
         network.natives()
     };
-    let planned = plan_decoded(
+    let mut planned = plan_decoded(
         engine,
         natives,
         state,
@@ -264,6 +277,9 @@ fn plan_on(
         &network.evm,
     )
     .map_err(ExecuteError::Invalid)?;
+    for position in &mut planned.txs {
+        *position = order[*position];
+    }
     let base_fees = rules.schedule(&scheduled, planned.gas_used, network.gas_limit);
     let (legacy, staged) = rayon::join(
         || {
@@ -328,7 +344,59 @@ fn plan_on(
         legacy,
         base_fees,
         pending,
+        removed,
     })
+}
+
+/// Moves `txs[order[k]]` to position `k` in place and drops every position
+/// `order` does not name. `order` names each position at most once.
+fn arrange(txs: &mut Vec<DecodedTx>, order: &[usize]) {
+    let mut to = vec![usize::MAX; txs.len()];
+    for (k, &i) in order.iter().enumerate() {
+        to[i] = k;
+    }
+    for (k, slot) in (order.len()..).zip(to.iter_mut().filter(|slot| **slot == usize::MAX)) {
+        *slot = k;
+    }
+    for i in 0..txs.len() {
+        while to[i] != i {
+            let j = to[i];
+            txs.swap(i, j);
+            to.swap(i, j);
+        }
+    }
+    txs.truncate(order.len());
+}
+
+/// The SIP-6 canonical order of `txs` at `base_fee` on the parent state
+/// `state`. A transaction whose fee cap is below `base_fee` is left out.
+fn canonical_order(
+    txs: &[DecodedTx],
+    base_fee: U256,
+    state: View<'_>,
+) -> Result<Ordered, ExecuteError> {
+    let metas: Vec<TxMeta> = txs
+        .iter()
+        .map(|tx| {
+            let fee_cap = U256::from(tx.max_fee_per_gas());
+            let tip_cap = tx.max_priority_fee_per_gas().map_or(fee_cap, U256::from);
+            TxMeta {
+                hash: tx.hash,
+                sender: tx.sender,
+                nonce: tx.nonce(),
+                tip: fee_cap
+                    .checked_sub(base_fee)
+                    .map(|headroom| headroom.min(tip_cap)),
+            }
+        })
+        .collect();
+    // The lookups are independent, so read them in parallel up front.
+    let nonces: Vec<u64> = metas
+        .par_iter()
+        .map(|meta| state.nonce(&meta.sender))
+        .collect::<Result<_, _>>()
+        .map_err(|e| internal(e.to_string()))?;
+    order(&metas, |i| Ok::<_, Infallible>(nonces[i])).map_err(|e| match e {})
 }
 
 /// The highest base fee `base_fees`, a block's schedule, sets for the blocks
@@ -389,9 +457,6 @@ pub fn seal(
         .planned
         .receipts
         .iter()
-        // An executed transaction pays at least its intrinsic gas, so only a
-        // stale one uses none; it consumed no nonce and is not hashed.
-        .filter(|r| r.gas_used != 0)
         .map(|r| Receipt {
             success: r.status,
             tx_hash: r.tx_hash,
@@ -431,6 +496,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
         planned,
         base_fees,
         pending,
+        removed,
         ..
     } = plan;
     if seal.tip.block_hash != hash {
@@ -444,6 +510,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
     Ok(Executed {
         output: BlockOutput {
             receipts: planned.receipts,
+            txs: planned.txs,
             gas_used: planned.gas_used,
             evm_lattice: seal.evm_lattice,
             writes: planned.writes,
@@ -454,6 +521,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
         receipt_hash: seal.receipt_hash,
         tip: seal.tip,
         base_fees,
+        removed,
     })
 }
 
@@ -619,30 +687,30 @@ mod tests {
         }
     }
 
-    /// Blocks run by sei-chain's EVM-only app (9367bb089) with the default
+    /// Blocks run by sei-chain's EVM-only app (0ab0828bd) with the default
     /// storage config and epochs of 1000 roads, starting from InitChain at
-    /// height 1: a transaction
-    /// rejected for its header position, a create that writes storage and
-    /// logs, a call that fails, and an empty block.
+    /// height 1: two transfers in reverse nonce order, a transfer whose nonce
+    /// is stale, a create that writes storage and logs, a call that fails, and
+    /// an empty block.
     #[test]
     fn matches_sei_chain() {
         let sender = address!("1a642f0E3c3aF545E7AcBD38b07251B3990914F1");
         let expected = [
             (
                 vec![legacy_transfer(1), legacy_transfer(0)],
-                "04fc2fb7c57606b4f43fda8ecdbc76a39d557aa5a876c534c3696209548a09ee",
-                "a337c38044735d61b55eb956a6115cab3064081e84708f19843a3bc091e77a98",
-                "cb1b1290223d1a451bd82b17c322dfb008875b77bcf77399f4cff8d704019c61",
-                "e4a6981aff8c7d40ba2c8233a68e0a979c5453c6dac467c9d130cb02cc7fcc34",
-                "1c19a9396f1d7a7187b0890b8c15d278c6f3ecf187b78f5586c65c98e6d2ca35",
+                "0a5d898d948bc6f8fb931e6c421035cc88ac03a4479b3fbfcc915414ecdd3c3d",
+                "1293ed1c6de150c5e51dd30ee5969f07ffbce0fbdc0c8f223d5e8394f2ab0ff0",
+                "81951044cbcbf3a8abd7f790cb8ffbca9f4365daad1c1cc183d43d4433b75b6c",
+                "59d3d0a9903fdc29d882ea957b1a3318e61cf7bfd9e871f93f3270a7fa3da880",
+                "9875f7fc4a81df302be56c70f1c0e432aba9da0ec27bf4999d3efac76d8302d6",
             ),
             (
                 vec![legacy_transfer(1)],
-                "c705e7abc8f65e44d91d008a95a35ee007613bcdaa4a9676f44b706575dc1e7e",
-                "c702b2e71a64816ad51d60ea3ece3ba4dbb96fd4f77539c45bf731253c79231a",
-                "24395da36c09ab15a8799beaacfa559715015d4b2b4430dea6a7855bc766c9a6",
-                "8f34ebea4fb917984345ca55d053d21ce29a07a0f065f57a77b0d7587f78f84a",
-                "4952e189212b456033b4e995a3c7de8b02c8840594297b4ecbf594104e01248f",
+                "d147a2fa8a883ccd7632bc0e092530c7268137f5aa372f7e8f956e82bf5b04c2",
+                "beb14118a007408e8504f838a29f2d0cb711af9c36e73c3924546bd290258091",
+                "7e2d2003f1744f035927f1c393026b7bb28bcabfc2c544d330973dbe99a58da7",
+                "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
+                "999c19d84b0af1fdb2323f710d2abd365759a82c6ea83d6e69746ade0f6dbdd9",
             ),
             (
                 vec![
@@ -655,19 +723,19 @@ mod tests {
                     ),
                     legacy(3, TxKind::Call(sender.create(2)), 50_000, 0, ""),
                 ],
-                "90b2cd165db7de142ea9c665634a60379bded8c23f37acbb46907d67dcbee26d",
-                "d79eebd163517cb04d695cafbbb8b41cfe94cb5572cd692452388ed1ffb1f2d7",
-                "7da73012915ab2051d1e34b354846318f654cac270dbc2041df0ad15050e4872",
+                "a7c0563d9a89a66c336340ba60949b10252aa920a84db116324c16875aa86c9a",
+                "94513bfaea05cdb035220ea9ca056c9e22211164581ade423605073cffddad44",
+                "95989206f9b918078ebd59551d15d37ad1ce4a0726fb04ad81265d247169f024",
                 "3fa33fe81cf04de1be4c41d41da98b3fdef9d5077f504566236f2b8803d6110b",
-                "023bc4097cd5e683f4bcad2b858128b79b44c3d1c599bbb28c90901ce0107bca",
+                "5a8dfd26389b589f9e7c736d5e9ee5fcfd48a41260ac71f26d6e9af12866bbf2",
             ),
             (
                 vec![],
-                "7186b80d7f436d46f05c3596042906b637c9aaa651b518ca86822355634ffa81",
-                "175b67dedf0cf3bdab90996163f73a7ffa592f79792dfaeeb26af6be8667b627",
-                "a353c89dd49d4931c591bca4e5f5b06dab79e9c6d19940cdb0bda6586af32591",
+                "8f8769b10a3b28ab44ff79cb867492bf8d59a857b6488cfb4954aab0f7932bb8",
+                "3fe97da9ac605f4bb635db45d5219dfd8e705026e5cbd92c753bbc342e5b6d2c",
+                "63ab178800c875a72ae1c32102bb76b43baa7aa581dc375ccde15009a6d95b5b",
                 "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                "f96128bd41501ab54e45e92b94ee347cdf4391044797d76bab1a3210f852e768",
+                "aa5296f95e4587bf5bba0ce563b3d152c912704b89f4930683c7b0f1279c69e2",
             ),
         ];
         let mut network = Network::giga_testnet_0(GAS_LIMIT);

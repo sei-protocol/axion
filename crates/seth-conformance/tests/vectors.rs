@@ -989,7 +989,12 @@ fn check_genesis_history(case: &Value) -> Result<(), String> {
     let output = &case["output"];
     let valid = output["valid"].as_bool().ok_or("valid missing")?;
     let balances = match parsed {
-        Ok(alloc) if valid => alloc.map(|a| a.balances).unwrap_or_default(),
+        Ok(alloc) if valid => alloc.map_or_else(Vec::new, |a| {
+            let balance = |(address, account): (_, seth_giga::autobahn::Account)| {
+                (address, account.balance.unwrap_or_default())
+            };
+            a.accounts.into_iter().map(balance).collect()
+        }),
         Err(_) if !valid => return Ok(()),
         got => return Err(format!("got {got:?}")),
     };
@@ -1017,6 +1022,75 @@ fn check_genesis_history(case: &Value) -> Result<(), String> {
             ))
         })
         .collect::<Built<Vec<_>>>()?;
+    (got == want)
+        .then_some(())
+        .ok_or_else(|| format!("accounts {want:?}"))
+}
+
+fn check_genesis_alloc(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let text = input["evm_alloc"].as_str().ok_or("evm_alloc missing")?;
+    let height = json_u64(&input["initial_height"])?;
+    let parsed = seth_giga::autobahn::Alloc::from_autobahn(
+        format!(r#"{{"evm_alloc":{text}}}"#).as_bytes(),
+        height,
+    );
+    let output = &case["output"];
+    let alloc = match (parsed, output["valid"].as_bool().ok_or("valid missing")?) {
+        (Ok(None), true) if output["absent"] == true => return Ok(()),
+        (Ok(Some(alloc)), true) if output["absent"] != true => alloc,
+        (Err(_), false) => return Ok(()),
+        (got, _) => return Err(format!("got {got:?}")),
+    };
+    let digest = format!("0x{}", hex::encode(alloc.digest()));
+    if output["digest"] != digest.as_str() {
+        return Err(format!("digest {digest}"));
+    }
+    let history = seth_giga::autobahn::Account {
+        nonce: 1,
+        code: seth_engine::HISTORY_STORAGE_CODE.to_vec().into(),
+        ..Default::default()
+    };
+    let mut want = alloc.accounts;
+    want.push((seth_engine::HISTORY_STORAGE_ADDRESS, history));
+    want.sort_unstable_by_key(|(a, _)| *a);
+    let want: Vec<Value> = want
+        .into_iter()
+        .map(|(address, a)| {
+            let mut account = serde_json::json!({
+                "address": format!("{address:#x}"),
+                "balance": a.balance.unwrap_or_default().to_string(),
+                "nonce": a.nonce,
+                "code": hex::encode(&a.code),
+            });
+            let storage: serde_json::Map<_, _> = a
+                .storage
+                .iter()
+                .filter(|(_, word)| !word.is_zero())
+                .map(|(slot, word)| {
+                    (
+                        format!("{slot:#066x}"),
+                        Value::from(format!("{word:#066x}")),
+                    )
+                })
+                .collect();
+            if !storage.is_empty() {
+                account["storage"] = Value::Object(storage);
+            }
+            account
+        })
+        .collect();
+    let mut got = output["accounts"]
+        .as_array()
+        .ok_or("accounts missing")?
+        .clone();
+    for a in &mut got {
+        let address = a["address"]
+            .as_str()
+            .ok_or("address missing")?
+            .to_lowercase();
+        a["address"] = Value::from(address);
+    }
     (got == want)
         .then_some(())
         .ok_or_else(|| format!("accounts {want:?}"))
@@ -1138,6 +1212,7 @@ fn vectors() {
                 "03" if stem == "03-prevrandao" => check_prevrandao(case),
                 "03" if stem == "03-base-fee" => check_base_fee(case),
                 "03" if stem == "03-block-time" => check_block_time(case),
+                "03" if stem == "03-genesis-alloc" => check_genesis_alloc(case),
                 "03" if stem == "03-genesis-history" => check_genesis_history(case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };

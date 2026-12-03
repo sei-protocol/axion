@@ -6,6 +6,7 @@ use seth_blockstm::BlockStm;
 use seth_conformance::evm_only_input;
 use seth_engine::{Engine, Natives, NoNatives, Sequential};
 use seth_executor::{execute_block_over, BlockOutput, FlatState, Receipt};
+use seth_giga::autobahn::{Alloc, Genesis};
 use seth_giga::governance::{from_autobahn, RELEASE_NAMES};
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX};
 use std::{collections::BTreeMap, env, fs, process::ExitCode};
@@ -92,6 +93,22 @@ fn run(engine: &dyn Engine, input: &Value) -> Result<Value, String> {
     let natives: &dyn Natives = match &governance {
         Some(governance) => governance,
         None => &NoNatives,
+    };
+    // A chain's first block is 1, and it sets up the evm_alloc accounts.
+    let alloc = match input["autobahn"].as_str() {
+        Some(autobahn) if input["context"]["number"] == 1 => {
+            Alloc::from_autobahn(autobahn.as_bytes(), 1).map_err(|e| e.to_string())?
+        }
+        _ => None,
+    };
+    let genesis = alloc.as_ref().map(|alloc| Genesis {
+        protocol_accounts: true,
+        alloc: Some(alloc),
+        natives,
+    });
+    let natives: &dyn Natives = match &genesis {
+        Some(genesis) => genesis,
+        None => natives,
     };
     Ok(
         match execute_block_over(engine, natives, &mut state, &|_| None, &block, &chain) {

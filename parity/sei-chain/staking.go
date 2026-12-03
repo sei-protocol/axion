@@ -16,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
 
+	"github.com/sei-protocol/sei-chain/giga/evmonly"
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles"
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/gov"
 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/staking"
@@ -173,12 +174,34 @@ func stakingConfig(name string, operators []stakingAccount, stakes []int64, fund
 	for _, a := range funded {
 		alloc[a.addr] = config.EVMGenesisAccount{Balance: utils.Some(hexAmount(sei(1000)))}
 	}
+	if len(operators) > 0 {
+		first := alloc[operators[0].addr]
+		first.Nonce = 3
+		alloc[operators[0].addr] = first
+	}
+	alloc[stakingContract] = config.EVMGenesisAccount{
+		Nonce: 1,
+		Code:  stakingContractCode,
+		Storage: map[common.Hash]common.Hash{
+			common.BigToHash(big.NewInt(0)): common.BigToHash(big.NewInt(42)),
+			common.BigToHash(big.NewInt(1)): {},
+			common.BigToHash(big.NewInt(5)): common.BigToHash(big.NewInt(7)),
+		},
+	}
+	alloc[common.HexToAddress("0xb0b")] = config.EVMGenesisAccount{Nonce: 2, Balance: utils.Some(hexAmount(new(big.Int)))}
 	fc.EVMAlloc = utils.Some(alloc)
 	return fc
 }
 
-// marshalAutobahn returns fc as JSON, with each evm_alloc account written as
-// its balance alone.
+// stakingContract is an evm_alloc account with code, a nonce and storage and
+// no balance, whose code returns its storage slot 0.
+var (
+	stakingContract     = common.HexToAddress("0xc0de")
+	stakingContractCode = hexutil.MustDecode("0x60005460005260206000f3")
+)
+
+// marshalAutobahn returns fc as JSON, with each evm_alloc account that sets
+// only a balance written as that balance alone.
 func marshalAutobahn(fc *config.AutobahnFileConfig) []byte {
 	raw, err := json.Marshal(fc)
 	if err != nil {
@@ -190,7 +213,9 @@ func marshalAutobahn(fc *config.AutobahnFileConfig) []byte {
 	}
 	if alloc, ok := m["evm_alloc"].(map[string]any); ok {
 		for addr, a := range alloc {
-			alloc[addr] = a.(map[string]any)["balance"]
+			if a := a.(map[string]any); len(a) == 1 && a["balance"] != nil {
+				alloc[addr] = a["balance"]
+			}
 		}
 	}
 	if raw, err = json.Marshal(m); err != nil {
@@ -241,10 +266,10 @@ func stakingChain(seed int64, c int) []tcase {
 	var pre []account
 	for addr, a := range fc.EVMAlloc.OrPanic("evm_alloc") {
 		b, _ := a.Balance.Get()
-		pre = append(pre, account{Address: strings.ToLower(addr.Hex()), Balance: (*uint256.Int)(&b).ToBig().String(), Code: "0x", Storage: []slot{}})
+		pre = append(pre, account{Address: strings.ToLower(addr.Hex()), Balance: (*uint256.Int)(&b).ToBig().String(), Nonce: uint64(a.Nonce), Code: "0x", Storage: []slot{}})
 	}
 	callers := append(append([]stakingAccount{}, operators...), delegators...)
-	targets := []common.Address{common.HexToAddress("0xee")}
+	targets := []common.Address{stakingContract}
 	for _, op := range operators {
 		targets = append(targets, op.addr)
 	}
@@ -272,6 +297,11 @@ func stakingChain(seed int64, c int) []tcase {
 			ctx.ClosingEpoch = &epoch
 		}
 		in := input{ChainID: chainID, Fork: "sei-amsterdam", Context: ctx, PreState: pre, Txs: []string{}, Autobahn: string(raw)}
+		if number == 1 {
+			// The first block has no parent, and sets up evm_alloc itself.
+			in.Context.ParentHash = common.Hash{}.Hex()
+			in.PreState = []account{}
+		}
 		for range r.Intn(5) {
 			from := callers[r.Intn(len(callers))]
 			tx := &ethtypes.DynamicFeeTx{ChainID: big.NewInt(chainID), Nonce: nonces[from.addr], GasTipCap: new(big.Int), GasFeeCap: big.NewInt(1), Gas: 2_000_000, To: &staking.Address}
@@ -322,6 +352,7 @@ func stakingConfigCases() []tcase {
 	raw := marshalAutobahn(stakingConfig("config", operators, []int64{30, 20}, nil))
 	type doc = map[string]any
 	stake := func(m doc, i int) doc { return m["validators"].([]any)[i].(doc)["evm_stake"].(doc) }
+	operatorAccount := func(m doc, account doc) { m["evm_alloc"].(doc)[stake(m, 0)["operator"].(string)] = account }
 	params := func(m doc) doc {
 		p := doc{"unbonding_time": "1h", "max_validators": 35, "max_entries": 7,
 			"max_voting_power_ratio": "0x2c68af0bb140000", "max_voting_power_enforcement_threshold": "0xf4240"}
@@ -394,6 +425,15 @@ func stakingConfigCases() []tcase {
 		}},
 		{"evm_alloc without an operator", func(m doc) { delete(m["evm_alloc"].(doc), stake(m, 0)["operator"].(string)) }},
 		{"no evm_alloc", func(m doc) { delete(m, "evm_alloc") }},
+		{"evm_alloc operator as an account object", func(m doc) { operatorAccount(m, doc{"balance": hexutil.EncodeBig(sei(35)), "nonce": "0x1"}) }},
+		{"evm_alloc account names in upper case", func(m doc) { operatorAccount(m, doc{"BALANCE": hexutil.EncodeBig(sei(35)), "Nonce": "0x1"}) }},
+		{"evm_alloc operator balance null", func(m doc) { operatorAccount(m, doc{"balance": nil, "nonce": "0x1"}) }},
+		{"evm_alloc account with an unknown field", func(m doc) { operatorAccount(m, doc{"balance": hexutil.EncodeBig(sei(35)), "bal": "0x1"}) }},
+		{"evm_alloc nonce with a leading zero", func(m doc) { operatorAccount(m, doc{"balance": hexutil.EncodeBig(sei(35)), "nonce": "0x01"}) }},
+		{"evm_alloc storage slot of 31 bytes", func(m doc) {
+			operatorAccount(m, doc{"balance": hexutil.EncodeBig(sei(35)), "storage": doc{"0x" + strings.Repeat("00", 31): "0x" + strings.Repeat("00", 32)}})
+		}},
+		{"evm_alloc sets the history contract", func(m doc) { m["evm_alloc"].(doc)["0x0000F90827F1C53a10cb7A02335B175320002935"] = doc{"code": "0x00"} }},
 		{"unknown evm_stake field", func(m doc) { stake(m, 0)["commission"] = "0x1" }},
 		{"unknown params field", func(m doc) { params(m)["bond_denom"] = "usei" }},
 	}
@@ -412,6 +452,9 @@ func stakingConfigCases() []tcase {
 		if err == nil {
 			_, err = customPrecompiles(fc)
 		}
+		if err == nil {
+			err = protocolAccountInAlloc(fc)
+		}
 		o := &output{Valid: err == nil}
 		if err != nil {
 			o.Error = err.Error()
@@ -419,4 +462,16 @@ func stakingConfigCases() []tcase {
 		cases = append(cases, tcase{Name: "staking-config/" + mu.name, Input: input{AutobahnConfig: string(text)}, Output: o})
 	}
 	return cases
+}
+
+// protocolAccountInAlloc returns an error when fc's evm_alloc sets a protocol
+// account, which makes a node panic as it builds its executor.
+func protocolAccountInAlloc(fc *config.AutobahnFileConfig) error {
+	alloc, _ := fc.EVMGenesisAlloc().Get()
+	for addr := range evmonly.ProtocolAccounts() {
+		if _, ok := alloc[addr]; ok {
+			return fmt.Errorf("genesis alloc sets protocol account %s", addr)
+		}
+	}
+	return nil
 }

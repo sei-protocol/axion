@@ -85,7 +85,7 @@ impl AutobahnParams {
 
 /// Whether `key` names `name` under Unicode simple case folding, for a
 /// lowercase ASCII `name`.
-fn names(key: &str, name: &str) -> bool {
+pub(crate) fn names(key: &str, name: &str) -> bool {
     key.chars().count() == name.len()
         && key.chars().zip(name.chars()).all(|(k, n)| {
             k == n

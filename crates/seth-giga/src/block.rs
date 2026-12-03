@@ -800,10 +800,10 @@ mod tests {
         network.initial_height = Some(1);
         network.epochs = two_validator_epochs(1_000);
         network.missing_account_balance = None;
-        network.alloc = Some(Arc::new(Alloc {
-            height: 1,
-            balances: vec![(other, U256::from(7)), (signer, U256::from(1) << 70)],
-        }));
+        network.alloc = Some(Arc::new(Alloc::from_balances(
+            1,
+            vec![(other, U256::from(7)), (signer, U256::from(1) << 70)],
+        )));
         let expected = [
             (
                 vec![legacy_transfer(0), legacy_transfer_from(2, 0)],
@@ -842,14 +842,14 @@ mod tests {
         network.initial_height = Some(1);
         network.epochs = two_validator_epochs(1_000);
         network.missing_account_balance = None;
-        network.alloc = Some(Arc::new(Alloc {
-            height: 1,
-            balances: vec![
+        network.alloc = Some(Arc::new(Alloc::from_balances(
+            1,
+            vec![
                 (other, U256::from(7)),
                 (unfunded, U256::ZERO),
                 (signer, U256::from(1) << 70),
             ],
-        }));
+        )));
         let expected = [
             (
                 vec![legacy_transfer(0), legacy_transfer_from(2, 0)],

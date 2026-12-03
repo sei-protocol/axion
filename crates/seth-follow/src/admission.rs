@@ -1019,10 +1019,7 @@ mod tests {
 
     #[test]
     fn pays_from_the_alloc_until_its_road_executes() {
-        let alloc = Alloc {
-            height: 3,
-            balances: vec![(SENDER, U256::from(100))],
-        };
+        let alloc = Alloc::from_balances(3, vec![(SENDER, U256::from(100))]);
         let gate = admission(Some(alloc), Some(U256::from(1) << 200));
         let balance = |view: &View, address| gate.balance_in(view, address).unwrap();
         let absent = |next| view(next, None);

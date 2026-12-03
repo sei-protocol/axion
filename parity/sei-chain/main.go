@@ -190,6 +190,10 @@ func run(in input) (*output, error) {
 	}
 	receipts := evmonly.NewMemoryReceiptStore()
 	cfg := evmonly.Config{DisableGasPriceCheck: true}
+	opts := []evmonly.Option{
+		evmonly.WithStore(readOnlyStore{evmonly.NewMemoryStore(state)}),
+		evmonly.WithReceiptStore(receipts),
+	}
 	if in.Autobahn != "" {
 		fc, err := loadAutobahn(in.Autobahn)
 		if err != nil {
@@ -197,6 +201,10 @@ func run(in input) (*output, error) {
 		}
 		if cfg.CustomPrecompiles, err = customPrecompiles(fc); err != nil {
 			return nil, err
+		}
+		// A chain's first block is 1, and it sets up the evm_alloc accounts.
+		if alloc, ok := fc.EVMGenesisAlloc().Get(); ok && in.Context.Number == 1 {
+			opts = append(opts, evmonly.WithGenesisAlloc(1, alloc))
 		}
 	}
 	block := evmonly.BlockContext{
@@ -216,11 +224,7 @@ func run(in input) (*output, error) {
 	if e := in.Context.ClosingEpoch; e != nil {
 		block.ClosingEpoch = utils.Some(*e)
 	}
-	executor := evmonly.NewExecutor(
-		cfg,
-		evmonly.WithStore(readOnlyStore{evmonly.NewMemoryStore(state)}),
-		evmonly.WithReceiptStore(receipts),
-	)
+	executor := evmonly.NewExecutor(cfg, opts...)
 	defer executor.Close()
 	result, err := executor.ExecuteBlock(context.Background(), evmonly.BlockRequest{
 		Context:    block,

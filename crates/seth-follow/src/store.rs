@@ -999,41 +999,47 @@ fn copy_keys(txn: &redb::WriteTransaction, to: &str, spans: &[Span], budget: u64
 /// Each whole `tier` of roads recorded gets one table, which no merge of that
 /// tier then copies; the roads after the last whole one get tables of `span`.
 fn index_txs(db: &redb::Database, span: u64, tier: u64, batch: usize) -> Result<()> {
-    loop {
-        let txn = begin_write(db)?;
-        let from = txn
-            .open_table(TX_INDEXED)?
-            .get(())?
-            .map_or(0, |n| n.value());
-        let end = txn
-            .open_table(ROAD_TXS)?
-            .last()?
-            .map_or(0, |(n, _)| n.value() + 1);
-        let mut spans = spans(&txn)?;
-        let mut keys = Vec::new();
-        let mut next = None;
-        for row in txn.open_table(ROAD_TXS)?.range(from..)? {
-            let (number, hashes) = row?;
-            let number = number.value();
-            let whole = (number - number % tier)
-                .checked_add(tier)
-                .is_some_and(|tier_end| tier_end <= end);
-            let span = span_for(&mut spans, number, if whole { tier } else { span });
-            let hashes = hashes.value();
-            let hashes = hashes.as_chunks::<32>().0.iter();
-            keys.extend(hashes.map(|hash| (span, prefix(hash), number)));
-            next = Some(number + 1);
-            if keys.len() >= batch {
-                break;
-            }
+    while index_batch(db, span, tier, batch)? {}
+    Ok(())
+}
+
+/// Indexes the next roads [`index_txs`] would, about `batch` keys of them, in
+/// one commit. Returns whether any were left.
+fn index_batch(db: &redb::Database, span: u64, tier: u64, batch: usize) -> Result<bool> {
+    let txn = begin_write(db)?;
+    let from = txn
+        .open_table(TX_INDEXED)?
+        .get(())?
+        .map_or(0, |n| n.value());
+    let end = txn
+        .open_table(ROAD_TXS)?
+        .last()?
+        .map_or(0, |(n, _)| n.value() + 1);
+    let mut spans = spans(&txn)?;
+    let mut keys = Vec::new();
+    let mut next = None;
+    for row in txn.open_table(ROAD_TXS)?.range(from..)? {
+        let (number, hashes) = row?;
+        let number = number.value();
+        let whole = (number - number % tier)
+            .checked_add(tier)
+            .is_some_and(|tier_end| tier_end <= end);
+        let span = span_for(&mut spans, number, if whole { tier } else { span });
+        let hashes = hashes.value();
+        let hashes = hashes.as_chunks::<32>().0.iter();
+        keys.extend(hashes.map(|hash| (span, prefix(hash), number)));
+        next = Some(number + 1);
+        if keys.len() >= batch {
+            break;
         }
-        let Some(next) = next else {
-            return Ok(());
-        };
-        write_index(&txn, keys)?;
-        txn.open_table(TX_INDEXED)?.insert((), next)?;
-        txn.commit()?;
     }
+    let Some(next) = next else {
+        return Ok(false);
+    };
+    write_index(&txn, keys)?;
+    txn.open_table(TX_INDEXED)?.insert((), next)?;
+    txn.commit()?;
+    Ok(true)
 }
 
 /// Records the history's layout if it has none, and refuses one this
@@ -1670,14 +1676,11 @@ mod tests {
         if let Some(dir) = env::var_os(DIR) {
             let history = RedbHistory::open(Path::new(&dir), Retention::ALL).unwrap();
             record_unindexed(&history.db, &UNINDEXED.map(unique_road).collect::<Vec<_>>());
-            std::thread::scope(|s| {
-                // A road a commit, killed halfway through the second tier.
-                let indexing = s.spawn(|| index_txs(&history.db, 16, 1_024, 1));
-                while indexed(&history.db) < 1_100 {
-                    assert!(!indexing.is_finished());
-                }
-                std::process::abort();
-            });
+            // A road a commit, killed halfway through the second tier.
+            for _ in 0..1_100 {
+                assert!(index_batch(&history.db, 16, 1_024, 1).unwrap());
+            }
+            std::process::abort();
         }
         let dir = env::temp_dir().join(format!("seth-index-crash-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1698,7 +1701,7 @@ mod tests {
         // the others.
         let db = create_history(&dir.join(HISTORY), Retention::ALL).unwrap();
         let until = indexed(&db);
-        assert!((1_100..*UNINDEXED.end()).contains(&until), "{until}");
+        assert_eq!(until, 1_101);
         let history = RedbHistory {
             db,
             span: 16,

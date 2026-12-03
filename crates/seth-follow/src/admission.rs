@@ -4,19 +4,22 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::iter;
+use std::panic;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
 use std::time::Instant;
 
 use alloy_primitives::{Address, B256, U256};
+use rayon::ThreadPool;
 use seth_engine::{Cfg, Env, InvalidTransaction};
 use seth_executor::{
     ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
 };
 use seth_giga::autobahn::Alloc;
 use seth_giga::block::{admission_base_fee, scheduled_base_fees};
+use seth_rpc::Decoded;
 use seth_state_layout::flat::{self, AccountRow};
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX};
 use seth_validator::mempool::{Refused, Tx, MAX_SENDER_TXS};
@@ -24,6 +27,7 @@ use seth_validator::node::Node;
 use seth_validator::stats::Actor;
 
 use crate::metrics::METRICS;
+use crate::priority;
 use crate::{Routes, REFUSAL};
 
 /// Layers past which a view's layers are merged into one.
@@ -42,6 +46,14 @@ const KEPT_ROADS: u64 = 1 << 12;
 const KEPT_SENDERS: usize = 1 << 20;
 /// How many locks [`Senders`] spreads its senders across.
 const SENDER_SHARDS: usize = 16;
+
+/// The most submissions waiting for their senders to be recovered: about two
+/// seconds at 100k submissions a second.
+const MAX_RECOVERING: usize = 200_000;
+/// The most bytes of submissions waiting for their senders to be recovered.
+const MAX_RECOVERING_BYTES: usize = 256 << 20;
+/// The refusal of a transaction admission has no room for.
+const FULL: &str = "the lane's mempool cannot take it";
 
 /// The senders of transactions this node admitted, by transaction hash, so
 /// decoding a road that holds them need not recover them again.
@@ -377,6 +389,134 @@ pub struct Gate {
     pub routes: Arc<Routes>,
     pub published: Arc<Published>,
     pub senders: Arc<Senders>,
+    pub recovering: Arc<Recovering>,
+}
+
+/// Submitted transactions waiting for their senders to be recovered on the
+/// bulk-priority pool that recovers the senders of roads. Each pool job
+/// recovers one submission, and at most one job per thread waits in the pool,
+/// so a road waits behind at most one submission on each thread, whether its
+/// own work is queued behind them or a thread waiting inside it takes one.
+pub struct Recovering {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    pool: Arc<ThreadPool>,
+    max: usize,
+    max_bytes: usize,
+    waiting: Mutex<Waiting>, // guards the submissions waiting
+    /// Wakes the thread that hands waiting submissions to the pool.
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct Waiting {
+    raws: VecDeque<(Vec<u8>, Decoded)>,
+    bytes: usize,
+    /// Jobs in the pool that have not yet taken a submission.
+    queued: usize,
+    /// Whether the handing thread waits for `wake`.
+    idle: bool,
+    closed: bool,
+}
+
+impl Recovering {
+    pub fn new(pool: Arc<ThreadPool>) -> Arc<Self> {
+        Self::bounded(pool, MAX_RECOVERING, MAX_RECOVERING_BYTES)
+    }
+
+    fn bounded(pool: Arc<ThreadPool>, max: usize, max_bytes: usize) -> Arc<Self> {
+        let shared = Arc::new(Shared {
+            pool,
+            max,
+            max_bytes,
+            waiting: Mutex::default(),
+            wake: Condvar::new(),
+        });
+        let handing = shared.clone();
+        priority::spawn("seth-admission-recover", move || handing.hand());
+        Arc::new(Self { shared })
+    }
+
+    /// Queues `raw` for `done`, or refuses it when the queue is full.
+    fn push(&self, raw: Vec<u8>, done: Decoded) -> Result<(), &'static str> {
+        let shared = &self.shared;
+        let mut waiting = shared.lock();
+        if waiting.raws.len() >= shared.max || waiting.bytes + raw.len() > shared.max_bytes {
+            return Err(FULL);
+        }
+        waiting.bytes += raw.len();
+        waiting.raws.push_back((raw, done));
+        if waiting.idle {
+            shared.wake.notify_one();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Recovering {
+    fn drop(&mut self) {
+        self.shared.lock().closed = true;
+        self.shared.wake.notify_one();
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps one job per thread, at most one per waiting submission, queued
+    /// in the pool until the queue closes. A job is spawned from this thread,
+    /// outside the pool, so it waits behind the roads already queued there.
+    fn hand(self: Arc<Self>) {
+        let threads = self.pool.current_num_threads();
+        let mut waiting = self.lock();
+        while !waiting.closed {
+            let wanted = waiting
+                .raws
+                .len()
+                .min(threads)
+                .saturating_sub(waiting.queued);
+            if wanted == 0 {
+                waiting.idle = true;
+                waiting = self
+                    .wake
+                    .wait(waiting)
+                    .unwrap_or_else(PoisonError::into_inner);
+                waiting.idle = false;
+                continue;
+            }
+            waiting.queued += wanted;
+            for _ in 0..wanted {
+                let shared = self.clone();
+                self.pool.spawn(move || shared.take());
+            }
+        }
+    }
+
+    /// Recovers the sender of the submission waiting longest.
+    fn take(&self) {
+        let next = {
+            let mut waiting = self.lock();
+            waiting.queued -= 1;
+            let next = waiting.raws.pop_front();
+            if let Some((raw, _)) = &next {
+                waiting.bytes -= raw.len();
+            }
+            if waiting.idle && !waiting.raws.is_empty() {
+                self.wake.notify_one();
+            }
+            next
+        };
+        let Some((raw, done)) = next else {
+            return;
+        };
+        if let Ok(decoded) = panic::catch_unwind(|| Signed::decode(raw)) {
+            done(decoded);
+        }
+    }
 }
 
 /// Runs `admit` on a transaction taken at `started`, counting it and the time
@@ -421,6 +561,10 @@ impl seth_rpc::Admission for Gate {
                 .map_err(|e| format!("{e:?}"))?;
             self.pool(node, raw, tx)
         })
+    }
+
+    fn decode(&self, raw: Vec<u8>, done: Decoded) -> Result<(), &'static str> {
+        self.recovering.push(raw, done)
     }
 
     fn nonce(&self, sender: &[u8; 20]) -> Result<u64, StateReadError> {
@@ -512,7 +656,7 @@ impl Gate {
             }
         };
         Err(match refused {
-            Refused::Full => "the lane's mempool cannot take it".into(),
+            Refused::Full => FULL.into(),
             Refused::TooLarge => "no lane block can hold it".into(),
             Refused::Nonce { want } => format!("bad nonce: got {}, want {want}", tx.nonce()),
             Refused::Funds { want } => insufficient_funds(sender, balance, want),
@@ -782,6 +926,88 @@ mod tests {
         assert_eq!(taken, KEPT_SENDERS);
     }
 
+    /// A one-thread pool, and what holds it until dropped.
+    fn held_pool() -> (Arc<ThreadPool>, mpsc::Sender<()>) {
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap(),
+        );
+        let (hold, held) = mpsc::channel::<()>();
+        pool.spawn(move || _ = held.recv());
+        (pool, hold)
+    }
+
+    #[test]
+    fn refuses_submissions_once_recovering_is_full() {
+        for (max, max_bytes) in [(2, usize::MAX), (usize::MAX, 2)] {
+            let (pool, hold) = held_pool();
+            let recovering = Recovering::bounded(pool, max, max_bytes);
+            let (send, decoded) = mpsc::channel();
+            let push = |raw| {
+                let send = send.clone();
+                recovering.push(raw, Box::new(move |tx| _ = send.send(tx.is_ok())))
+            };
+            assert_eq!(push(vec![1]), Ok(()));
+            assert_eq!(push(vec![2]), Ok(()));
+            assert_eq!(push(vec![3]), Err(FULL));
+            drop(hold);
+            assert_eq!(decoded.iter().take(2).collect::<Vec<_>>(), [false, false]);
+            assert_eq!(push(vec![4]), Ok(()));
+        }
+    }
+
+    #[test]
+    fn queues_one_job_per_thread() {
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap(),
+        );
+        let (hold, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        for _ in 0..2 {
+            let held = held.clone();
+            pool.spawn(move || _ = held.lock().unwrap().recv());
+        }
+        let recovering = Recovering::bounded(pool, usize::MAX, usize::MAX);
+        for i in 0..10 {
+            recovering.push(vec![i], Box::new(|_| {})).unwrap();
+        }
+        let queued = || recovering.shared.lock().queued;
+        while queued() < 2 {
+            thread::yield_now();
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+        assert_eq!(queued(), 2);
+        drop(hold);
+    }
+
+    #[test]
+    fn recovers_roads_before_waiting_submissions() {
+        let (pool, hold) = held_pool();
+        let recovering = Recovering::bounded(pool, usize::MAX, usize::MAX);
+        let (send, order) = mpsc::channel();
+        for i in 0..4 {
+            let send = send.clone();
+            let done = move |_| {
+                if i == 0 {
+                    let send = send.clone();
+                    rayon::spawn(move || _ = send.send(u8::MAX));
+                }
+                _ = send.send(i);
+            };
+            recovering.push(vec![i], Box::new(done)).unwrap();
+        }
+        drop(hold);
+        assert_eq!(
+            order.iter().take(5).collect::<Vec<_>>(),
+            [0, u8::MAX, 1, 2, 3]
+        );
+    }
+
     const SENDER: Address = Address::repeat_byte(0xaa);
 
     fn admission(alloc: Option<Alloc>, missing_account_balance: Option<U256>) -> Gate {
@@ -794,6 +1020,7 @@ mod tests {
             routes: Arc::default(),
             published: Published::new(),
             senders: Arc::default(),
+            recovering: Recovering::new(Arc::new(rayon::ThreadPoolBuilder::new().build().unwrap())),
         }
     }
 

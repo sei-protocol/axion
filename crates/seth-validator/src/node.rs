@@ -1569,7 +1569,7 @@ impl Node {
                             let v = st.consensus.summary();
                             let step = st.consensus.on_view_timeout(view).map_err(other)?;
                             // Its timer runs again while the view lasts, but
-                            // only the first run votes.
+                            // only the first run votes; later ones resend it.
                             if step.persist.is_some() {
                                 Stats::bump(&self.stats.views_timed_out);
                                 if self.idle(&st, &v) {

@@ -254,6 +254,14 @@ fn plan_on(
         base_fee: base_fee.to_be_bytes(),
         prevrandao: block.prevrandao,
         parent_hash: *parent_hash,
+        epoch: network
+            .epochs
+            .as_ref()
+            .and_then(|e| e.epoch_of(block.height)),
+        closing_epoch: network
+            .epochs
+            .as_ref()
+            .and_then(|e| e.closing_epoch(block.height)),
     };
     let Ordered {
         txs: order,
@@ -869,6 +877,77 @@ mod tests {
             ),
         ];
         check(&network, expected);
+    }
+
+    /// Two validators staking 30 and 20 SEI from genesis, with epochs of 3
+    /// roads: staking's snapshot at the end of epoch 0 gives epoch 2 its
+    /// committee, as sei-chain's node does.
+    #[test]
+    fn staking_gives_epoch_2_its_committee() {
+        let keys = [[1u8; 32], [2u8; 32]];
+        let validator = |i: usize, stake: &str| {
+            format!(
+                r#"{{"validator_key":"validator:ed25519:public:{}","evm_voter":"0x00000000000000000000000000000000000000a{i}","evm_stake":{{"operator":"0x00000000000000000000000000000000000000b{i}","self_delegation":"{stake}","min_self_delegation":"0xde0b6b3a7640000"}}}}"#,
+                hex::encode(keys[i])
+            )
+        };
+        let autobahn = format!(
+            r#"{{"validators":[{},{}],"evm_staking":{{}},
+            "evm_alloc":{{"0x00000000000000000000000000000000000000b0":"0x1a055690d9db80000",
+            "0x00000000000000000000000000000000000000b1":"0x1158e460913d00000"}},
+            "evm_governance":{{"params":{{"voting_period":"48h","expedited_voting_period":"24h",
+            "min_deposit":10000000000000000000,"max_deposit_period":"48h",
+            "min_expedited_deposit":20000000000000000000,"quorum":334000000000000000,
+            "threshold":500000000000000000,"veto_threshold":334000000000000000,
+            "expedited_quorum":667000000000000000,"expedited_threshold":667000000000000000}}}}}}"#,
+            validator(0, "0x1a055690d9db80000"),
+            validator(1, "0x1158e460913d00000"),
+        );
+        let governance = crate::governance::from_autobahn(
+            autobahn.as_bytes(),
+            crate::governance::RELEASE_NAMES,
+            vec![],
+            false,
+        )
+        .expect("config")
+        .expect("governed");
+        let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        network.initial_height = Some(1);
+        network.governance = Some(Arc::new(governance));
+        network.alloc = crate::autobahn::Alloc::from_autobahn(autobahn.as_bytes(), 1)
+            .expect("alloc")
+            .map(Arc::new);
+        network.missing_account_balance = None;
+        network.epochs = Some(Arc::new(EpochParams {
+            first_road: 1,
+            length: 3,
+            weights: keys.map(|key| (key, 1)).to_vec(),
+        }));
+        let mut state = FlatState::new();
+        let mut tip = Tip::default();
+        for height in 1..=3 {
+            tip = execute(
+                &Sequential,
+                &mut state,
+                &network,
+                &tip,
+                test_block(height, vec![]),
+            )
+            .expect("block")
+            .tip;
+        }
+        let registry = crate::epochs::read(state.view())
+            .expect("row")
+            .expect("registry");
+        let weights = |index: usize| {
+            registry.epochs()[index]
+                .members
+                .iter()
+                .map(|m| (m.key, m.weight))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(weights(1), [(keys[0], 1), (keys[1], 1)]);
+        assert_eq!(weights(2), [(keys[0], 30), (keys[1], 20)]);
     }
 
     /// The epochs of two validators of weight 1, `length` roads each, from

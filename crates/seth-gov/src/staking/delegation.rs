@@ -100,7 +100,9 @@ fn check_voting_power_ratio(
     amount: U256,
 ) -> Result<(), String> {
     let new_total = bonded_power.saturating_add(I256::from_raw(consensus_power(amount)));
-    if block.number == 0 || !new_total.is_positive() {
+    // Staking writes its genesis inside the chain's first block, where nothing
+    // is bonded yet and every genesis validator would be all of the power.
+    if block.number == 0 || bonded_power.is_zero() || !new_total.is_positive() {
         return Ok(());
     }
     let new_total = Wide::from(new_total.into_raw());

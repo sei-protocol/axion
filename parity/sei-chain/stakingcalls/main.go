@@ -2,7 +2,7 @@
 // by its block's EndBlock, with what each returned, logged, failed and
 // changed: the vectors in crates/seth-gov/tests/testdata/staking_calls.json.
 // Run from a sei-chain checkout as parity/run.sh copies this directory:
-// go run ./_seth_parity/stakingcalls [-seed 11] [-count 600]
+// go run ./sei-tendermint/internal/_seth_parity/stakingcalls [-seed 11] [-count 600]
 package main
 
 import (

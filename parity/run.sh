@@ -13,8 +13,11 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 out=$root/target/parity
 mkdir -p "$out"
 
-# The runner is built inside the checkout so it uses sei-chain's own go.mod.
-runner=$sei_chain/_seth_parity
+# The runner is built inside the checkout so it uses sei-chain's own go.mod,
+# under sei-tendermint/internal so it can build the custom precompiles as a
+# node does.
+pkg=./sei-tendermint/internal/_seth_parity
+runner=$sei_chain/$pkg
 rm -rf "$runner"
 cp -r "$root/parity/sei-chain" "$runner"
 trap 'rm -rf "$runner"' EXIT
@@ -23,11 +26,11 @@ args=(-ref "$(git -C "$sei_chain" rev-parse HEAD)" -seed "$seed" -count "$count"
 if [[ -n ${SPECS_DIR:-} ]]; then
 	args+=(-vectors "$SPECS_DIR/vectors/03-evm-only-execution.json")
 fi
-(cd "$sei_chain" && go run ./_seth_parity "${args[@]}")
+(cd "$sei_chain" && go run "$pkg" "${args[@]}")
 # sei-chain may not have the staking API that the staking calls use yet. Only
 # that API being missing skips them; any other build failure fails the run.
 staking_calls=1
-if ! probe=$(cd "$sei_chain" && go build -o /dev/null ./_seth_parity/stakingapi 2>&1); then
+if ! probe=$(cd "$sei_chain" && go build -o /dev/null "$pkg/stakingapi" 2>&1); then
 	if [[ $probe != *"has no field or method ClosingEpoch"* ]]; then
 		echo "$probe" >&2
 		exit 1
@@ -38,7 +41,7 @@ if ! probe=$(cd "$sei_chain" && go build -o /dev/null ./_seth_parity/stakingapi 
 	fi
 fi
 if ((staking_calls)); then
-	(cd "$sei_chain" && go run ./_seth_parity/stakingcalls -seed "$seed" -count "$count" >"$out/staking-calls.json")
+	(cd "$sei_chain" && go run "$pkg/stakingcalls" -seed "$seed" -count "$count" >"$out/staking-calls.json")
 fi
 {
 	echo "seed $seed, count $count"

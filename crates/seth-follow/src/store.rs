@@ -11,10 +11,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{Error, ErrorKind};
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use redb::{
@@ -1160,7 +1161,67 @@ fn put_tip(
 struct Snapshot(ReadOnlyTable<&'static [u8], &'static [u8]>);
 
 fn snapshot(txn: &ReadTransaction) -> Result<Arc<dyn Rows>> {
-    Ok(Arc::new(Snapshot(txn.open_table(ROWS)?)))
+    let rows = Snapshot(txn.open_table(ROWS)?);
+    Ok(Arc::new(Cached::new(rows, CACHED_ROWS)))
+}
+
+/// Rows of a snapshot kept in memory once read, of all its shards.
+const CACHED_ROWS: usize = 1 << 21;
+const CACHE_SHARDS: usize = 256;
+
+/// Rows of a snapshot, or their absence, by key.
+type Shard = RwLock<HashMap<Box<[u8]>, Option<Row>>>;
+
+/// A [`Snapshot`] that keeps each row, or its absence, once read. A
+/// snapshot never changes, and a state reads its base only for the rows it
+/// has not changed since, so a kept row stays right until the next save
+/// replaces the snapshot. Execution reads a row of its base several times,
+/// each time through redb's B-tree and page cache, so this reads it once.
+struct Cached {
+    rows: Snapshot,
+    shards: Box<[Shard]>,
+    /// Rows a shard keeps before it starts over.
+    per_shard: usize,
+    hasher: RandomState,
+}
+
+impl Cached {
+    fn new(rows: Snapshot, kept: usize) -> Self {
+        Self {
+            rows,
+            shards: (0..CACHE_SHARDS).map(|_| RwLock::default()).collect(),
+            per_shard: kept.div_ceil(CACHE_SHARDS),
+            hasher: RandomState::new(),
+        }
+    }
+}
+
+impl Rows for Cached {
+    fn get(&self, key: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
+        let shard = &self.shards[self.hasher.hash_one(key) as usize % CACHE_SHARDS];
+        if let Some(row) = shard
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+        {
+            return Ok(row.clone());
+        }
+        let row = self.rows.get(key)?;
+        let mut kept = shard.write().unwrap_or_else(PoisonError::into_inner);
+        if kept.len() >= self.per_shard {
+            kept.clear();
+        }
+        kept.insert(key.into(), row.clone());
+        Ok(row)
+    }
+
+    fn prefixed(&self, prefix: &[u8]) -> std::result::Result<Vec<(Vec<u8>, Row)>, StateReadError> {
+        self.rows.prefixed(prefix)
+    }
+
+    fn each(&self, f: Visit<'_>) -> std::result::Result<(), VisitError> {
+        self.rows.each(f)
+    }
 }
 
 impl Rows for Snapshot {
@@ -1254,6 +1315,42 @@ mod tests {
     use super::*;
     use crate::history::tests::road;
     use crate::recorder::Recorder;
+
+    /// A cached snapshot reads what its rows hold, also once its shards
+    /// have started over.
+    #[test]
+    fn cached_snapshot_reads_its_rows() {
+        let dir = env::temp_dir().join(format!("seth-cached-rows-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = redb::Database::create(dir.join("state.redb")).unwrap();
+        let keys: Vec<_> = (0..64)
+            .map(|i| seth_state_layout::flat::code_row_key(&[i; 20]))
+            .collect();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut rows = txn.open_table(ROWS).unwrap();
+            for (i, key) in keys.iter().enumerate().step_by(2) {
+                let row = [&[database_byte(Database::Code)][..], &[0; 9], &[i as u8]].concat();
+                rows.insert(key.as_slice(), row.as_slice()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+
+        let read = db.begin_read().unwrap();
+        let cached = Cached::new(Snapshot(read.open_table(ROWS).unwrap()), CACHE_SHARDS);
+        let rows = Snapshot(read.open_table(ROWS).unwrap());
+        for _ in 0..2 {
+            for (i, key) in keys.iter().enumerate() {
+                let row = cached.get(key).unwrap();
+                assert_eq!(row, rows.get(key).unwrap());
+                assert_eq!(row.is_some(), i % 2 == 0);
+            }
+        }
+
+        drop((cached, rows, read, db));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn snapshot_reads_report_a_malformed_row() {

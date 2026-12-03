@@ -5,7 +5,7 @@
 //! own with their AppQCs, so a restarted member serves the roads and AppQCs it
 //! held before.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Error, ErrorKind, Result, Write as _};
 use std::path::{Path, PathBuf};
@@ -146,8 +146,10 @@ struct Write {
     app_qcs: Vec<(u64, Vec<u8>)>,
     /// The first road held in memory, whose AppQCs are kept on disk.
     first: u64,
-    /// Told once the write is done.
-    done: Option<SyncSender<()>>,
+    /// A road, and who to tell, once the write is done and the AppQCs are
+    /// synced, the first road from that one on with no AppQC in the log, or
+    /// `None` if a write failed.
+    done: Option<(u64, SyncSender<Option<u64>>)>,
 }
 
 pub struct Served {
@@ -263,6 +265,11 @@ impl Served {
             bytes,
             limits,
             app_log,
+            no_app_qcs: records
+                .iter()
+                .filter(|(_, record)| record.is_empty())
+                .map(|(road, _)| *road)
+                .collect(),
         };
         writer.trim();
         let keep = served.first_held();
@@ -300,11 +307,19 @@ impl Served {
     }
 
     fn write(&mut self, road: Option<(u64, Vec<u8>)>) -> Result<()> {
+        self.write_then(road, None)
+    }
+
+    fn write_then(
+        &mut self,
+        road: Option<(u64, Vec<u8>)>,
+        done: Option<(u64, SyncSender<Option<u64>>)>,
+    ) -> Result<()> {
         let write = Write {
             road,
             app_qcs: std::mem::take(&mut self.unwritten),
             first: self.roads.front().map_or(u64::MAX, |(r, ..)| *r),
-            done: None,
+            done,
         };
         match &self.writes {
             Some((tx, _)) if tx.send(write).is_ok() => Ok(()),
@@ -332,6 +347,15 @@ impl Served {
     /// The index of the road after the last one handed to the log.
     pub fn next(&self) -> Option<u64> {
         self.next
+    }
+
+    /// Hands every AppQC added so far to the log thread, which tells the
+    /// returned receiver, once they are synced, the first road from `from`
+    /// on with no AppQC in the log, or `None` if a write failed.
+    pub fn sync_app_qcs(&mut self, from: u64) -> Result<Receiver<Option<u64>>> {
+        let (done, synced) = sync_channel(1);
+        self.write_then(None, Some((from, done)))?;
+        Ok(synced)
     }
 
     /// Adds the AppQC of `road`, held and written for as long as the road
@@ -491,9 +515,22 @@ struct Writer {
     bytes: u64,
     limits: Limits,
     app_log: Log,
+    /// The roads in the log with an empty record for want of an AppQC.
+    no_app_qcs: BTreeSet<u64>,
 }
 
 impl Writer {
+    /// The first road from `from` on with no AppQC in the log. One before
+    /// the log's first needs none, as a restart counts from that one.
+    fn missing_app_qc(&self, from: u64) -> u64 {
+        let next = self.app_log.next().unwrap_or(0);
+        let from = from.max(self.app_log.first().unwrap_or(0));
+        self.no_app_qcs
+            .range(from..)
+            .next()
+            .map_or(next, |r| next.min(*r))
+    }
+
     /// Writes each road handed over, until the sender is dropped.
     fn run(mut self, writes: &Receiver<Write>) {
         for w in writes {
@@ -502,11 +539,13 @@ impl Writer {
                     tracing::warn!(road = index, error = %e, "not written to the served log");
                 }
             }
-            if let Err(e) = self.write_app_qcs(&w) {
+            let mut written = self.write_app_qcs(&w);
+            if let Err(e) = &written {
                 tracing::warn!(error = %e, "AppQCs not written to the served log");
             }
-            if let Some(done) = &w.done {
-                let _ = done.send(());
+            if let Some((from, done)) = &w.done {
+                written = written.and_then(|()| self.app_log.sync());
+                let _ = done.send(written.ok().map(|()| self.missing_app_qc(*from)));
             }
         }
     }
@@ -577,16 +616,23 @@ impl Writer {
                 Some(next) if road - next <= MAX_SKIPPED => {
                     for skipped in next..*road {
                         log.append(skipped, &[])?;
+                        self.no_app_qcs.insert(skipped);
                     }
                 }
-                Some(_) => log.clear()?,
+                Some(_) => {
+                    log.clear()?;
+                    self.no_app_qcs.clear();
+                }
                 None => {}
             }
             log.append(*road, qc)?;
         }
         let (first, next) = self.disk.window();
         let first = if first < next { first } else { u64::MAX };
-        log.prune(first.min(w.first))
+        log.prune(first.min(w.first))?;
+        let kept = log.first().unwrap_or(u64::MAX);
+        self.no_app_qcs = self.no_app_qcs.split_off(&kept);
+        Ok(())
     }
 }
 
@@ -706,7 +752,7 @@ mod tests {
             road: None,
             app_qcs: Vec::new(),
             first: s.roads.front().map_or(u64::MAX, |(r, ..)| *r),
-            done: Some(done),
+            done: Some((0, done)),
         };
         s.writes.as_ref().unwrap().0.send(write).unwrap();
         wait.recv().unwrap();

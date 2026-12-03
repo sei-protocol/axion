@@ -1,32 +1,22 @@
 # Plan
 
-Seth implements the Giga protocol of `sei-protocol/specs`: Autobahn consensus, canonical ordering, EVM-only execution, and FlatKV state. There is no Tendermint, Cosmos, or pre-Giga history support.
-
-## Crates
-
-| Crate | Content | Specs |
-| --- | --- | --- |
-| `seth-crypto` | Keccak-256, SHA-256, address derivation | chapter 01 |
-| `seth-evm-tx` | EIP-2718 decoding and sender recovery | chapter 03 §3.1 |
-| `seth-ordering` | canonical ordering of one ordering batch | chapter 03 §3.2 |
-| `seth-engine` | the engine interface and the sequential reference engine | chapter 03 §3.4 to §3.6 |
-| `seth-blockstm` | Block-STM parallel engine; equals the sequential engine | chapter 03 §3.4 |
-| `seth-node` | single-node devnet: genesis, mempool, SIP-6 block production, block log | chapter 03 §3.2 |
-| `seth-executor` | block validity, receipts and the FlatKV apply around an engine | chapter 03 §3.3 to §3.8 |
-| `seth-state-layout` | FlatKV keys | chapter 02 §2.5.2 |
-| `seth-lthash` | lattice accumulator and state hash | chapter 02 §2.5.1 |
-| `seth-types` | `BlockContext`, `OrderedBlock`, `BlockSource` | chapter 03 §3.9 |
-| `seth-conformance` | runs every vector of the specs | `vectors/` |
+Seth implements the Giga protocol of `sei-protocol/specs`: Autobahn consensus, canonical ordering, EVM-only execution, and FlatKV state. There is no Tendermint, Cosmos, or pre-Giga history support. [ARCHITECTURE.md](ARCHITECTURE.md) lists the crates.
 
 ## Milestones
 
-| Milestone | Status | Content |
-| --- | --- | --- |
-| M1 | delivered | Execution core, ordering, and state hash, passing the specs vectors. |
-| M2 | planned | Autobahn front-end: verify lane blocks, QCs, and road blocks (chapter 02 §2.1 to §2.4) and feed `BlockSource`. |
-| M3 | planned | Application hash and AppQC (chapter 02 §2.6) once its bytes have vectors. |
-| M4 | planned | Follow a Giga testnet end to end. |
+| Milestone | Status | Content | Where |
+| --- | --- | --- | --- |
+| M1 | done | Execution core, ordering and state hash, passing the specs vectors | `seth-executor`, `seth-ordering`, `seth-lthash`, `seth-conformance` |
+| M2 | done | Autobahn front-end: verify lane blocks, QCs and roads and sync them from a validator | `seth-p2p`, `seth-follow` |
+| M3 | done | AppHash and AppQC: compute the AppHash of every road and check it against the AppQC | `seth-giga`, `seth-follow` |
+| M4 | done | Follow a Giga network from genesis and serve Ethereum JSON-RPC | `seth-follow`, `seth-rpc` |
+| M5 | done | Take part in the committee: consensus, lanes, mempool, app votes | `seth-validator` |
+| M6 | open | Follow an epoch that changes the committee's lanes; a member stops there today (`seth-validator/src/node.rs`) | `seth-validator` |
+
+## Deviations
+
+To follow giga-testnet-0, Seth runs a compatibility mode that differs from the specification. `crates/seth-giga/src/lib.rs` lists every deviation; each is deleted once sei-chain matches the specification.
 
 ## Open
 
-Every `OPEN` of the specs chapters is open here. Seth does not guess: it implements a rule when the specs fix it and the vectors cover it.
+Every `OPEN` of the specs chapters is open here. Seth implements a rule when the specs fix it and the vectors cover it, or, in the compatibility mode, when sei-chain does it and parity covers it.

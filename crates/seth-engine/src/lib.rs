@@ -187,9 +187,6 @@ pub enum Outcome {
     /// It cannot be applied: it does not fit the remaining block gas, or its
     /// nonce or balance is wrong. It uses no gas and changes no state.
     Rejected(Refusal),
-    /// Rejected, and its nonce is below its sender's nonce, so it can never
-    /// be applied.
-    Stale(Refusal),
     Executed(ExecutionResult),
 }
 
@@ -423,22 +420,6 @@ pub type NativeEvm<'a, DB> = revm::context::Evm<
     EthFrame<EthInterpreter>,
 >;
 
-/// The outcome of `tx` when it cannot be applied on `db` for `refusal`.
-pub fn rejection<DB: Database>(
-    db: &mut DB,
-    tx: &DecodedTx,
-    refusal: Refusal,
-) -> Result<Outcome, DB::Error> {
-    let nonce = db
-        .basic(Address::from(tx.sender))?
-        .map_or(0, |info| info.nonce);
-    Ok(if tx.nonce() < nonce {
-        Outcome::Stale(refusal)
-    } else {
-        Outcome::Rejected(refusal)
-    })
-}
-
 /// Builds the EVM every engine runs `env`'s transactions on.
 pub fn evm<'a, DB: Database>(env: &'a Env, db: DB, natives: &'a dyn Natives) -> NativeEvm<'a, DB> {
     revm::context::Evm {
@@ -470,17 +451,13 @@ impl Engine for Sequential {
         let mut outcomes = Vec::with_capacity(txs.len());
         for tx in txs {
             if tx.gas_limit() > remaining {
-                let db = evm.ctx.journaled_state.db_mut();
-                let outcome = rejection(db, tx, Refusal::GasLimitReached);
-                outcomes.push(outcome.map_err(EngineError::State)?);
+                outcomes.push(Outcome::Rejected(Refusal::GasLimitReached));
                 continue;
             }
             let outcome = match evm.transact(tx_env(tx)) {
                 Ok(outcome) => outcome,
                 Err(EVMError::Transaction(error)) => {
-                    let db = evm.ctx.journaled_state.db_mut();
-                    let outcome = rejection(db, tx, Refusal::Invalid(error));
-                    outcomes.push(outcome.map_err(EngineError::State)?);
+                    outcomes.push(Outcome::Rejected(Refusal::Invalid(error)));
                     continue;
                 }
                 Err(other) => return Err(other.into()),

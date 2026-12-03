@@ -417,11 +417,11 @@ impl Chain {
         let (rows, deleted) = self.state.held();
         METRICS.held_rows.store(rows as u64, Relaxed);
         METRICS.held_deleted.store(deleted as u64, Relaxed);
-        let output = executed.output;
+        let mut output = executed.output;
         // Only the executed transactions are in the block.
         METRICS.txs.fetch_add(output.receipts.len() as u64, Relaxed);
         let txs = output.take_executed(&mut txs);
-        let receipts = output.receipts;
+        let receipts = std::mem::take(&mut output.receipts);
         let road = Road {
             number: index,
             hash: block_hash,

@@ -23,6 +23,8 @@ const ANSWER: &str = "602a60005260206000f3";
 const EMITTER: &str = "600760006000a100";
 /// Counts down from 600,000, so that a call to it uses 15,621,003 gas.
 const BURNER: &str = "620927c05b600190038060045700";
+/// Reverts unless more than the EIP-7825 cap of 16,777,216 gas is left.
+const GREEDY: &str = "5a630100000010600d575f5ffd5b00";
 
 fn address(key: &SigningKey) -> [u8; 20] {
     let point = key.verifying_key().to_encoded_point(false);
@@ -376,7 +378,8 @@ async fn serves_the_ethereum_api() {
     assert_eq!(receipt["gasUsed"], json!("0x5208"));
     assert_eq!(receipt["to"], json!(hex20(bob)));
     let receipt = get("eth_getTransactionReceipt", rpc_params![emit.clone()]).await;
-    assert_eq!(receipt["logs"][0]["logIndex"], json!("0x0"));
+    // The payment before it in the block emits the EIP-7708 transfer log 0.
+    assert_eq!(receipt["logs"][0]["logIndex"], json!("0x1"));
     assert_eq!(receipt["logs"][0]["transactionIndex"], json!("0x1"));
 
     let block = get("eth_getBlockByNumber", rpc_params!["latest", false]).await;
@@ -897,7 +900,10 @@ async fn estimates_gas_up_to_the_most_a_transaction_may_declare() {
     let genesis = json!({
         "chain_id": CHAIN_ID,
         "gas_limit": 30_000_000,
-        "alloc": [{"address": hex::encode(burner), "code": BURNER}],
+        "alloc": [
+            {"address": hex::encode(burner), "code": BURNER},
+            {"address": hex::encode([0x9e; 20]), "code": GREEDY},
+        ],
     });
     let data = std::env::temp_dir().join(format!("seth-node-burner-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
@@ -913,6 +919,15 @@ async fn estimates_gas_up_to_the_most_a_transaction_may_declare() {
         .request::<Value, _>("eth_estimateGas", rpc_params![call])
         .await;
     assert_eq!(gas.expect("estimate"), json!(format!("0x{:x}", 15_621_003)));
+    let greedy = json!({"to": hex20([0x9e; 20]), "gas": format!("0x{:x}", 30_000_000)});
+    let called = client
+        .request::<Value, _>("eth_call", rpc_params![greedy.clone()])
+        .await;
+    assert_eq!(called.expect("call"), json!("0x"));
+    let estimated = client
+        .request::<Value, _>("eth_estimateGas", rpc_params![greedy])
+        .await;
+    assert!(estimated.is_err(), "estimated {estimated:?} above the cap");
     std::fs::remove_dir_all(&data).expect("cleanup");
 }
 
@@ -1078,6 +1093,42 @@ async fn counts_calls_by_method() {
     {
         assert!(after.0 >= before.0 + calls, "{before:?} {after:?}");
         assert!(after.1 >= before.1 + errors, "{before:?} {after:?}");
+    }
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn announces_each_head_in_order() {
+    use jsonrpsee::core::client::SubscriptionClientT;
+    use jsonrpsee::ws_client::WsClientBuilder;
+
+    let genesis = json!({"chain_id": CHAIN_ID, "gas_limit": 30_000_000, "alloc": []});
+    let data = std::env::temp_dir().join(format!("seth-node-rpc-heads-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
+    let (addr, _server) = serve(rpc.clone(), "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let ws = WsClientBuilder::default()
+        .build(format!("ws://{addr}"))
+        .await
+        .expect("ws");
+    let mut heads = ws
+        .subscribe::<Value, _>("eth_subscribe", rpc_params!["newHeads"], "eth_unsubscribe")
+        .await
+        .expect("subscribe");
+
+    for number in 1..=3 {
+        rpc.chain_mut().produce(number).expect("block");
+        rpc.announce();
+    }
+    for number in 1..=3 {
+        let head = tokio::time::timeout(Duration::from_secs(5), heads.next())
+            .await
+            .expect("announced")
+            .expect("subscribed")
+            .expect("head");
+        assert_eq!(head["number"], json!(format!("0x{number:x}")));
     }
     std::fs::remove_dir_all(data).unwrap();
 }

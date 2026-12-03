@@ -15,18 +15,6 @@ pub fn hex_value(value: &Value) -> Result<Vec<u8>, String> {
         })
 }
 
-/// The transaction hashes that `input` says have a receipt from an earlier block.
-pub fn receipted_tx_hashes(input: &Value) -> Result<Vec<[u8; 32]>, String> {
-    input["receipted_tx_hashes"]
-        .as_array()
-        .map_or(Ok(Vec::new()), |hashes| {
-            hashes
-                .iter()
-                .map(|hash| fixed_hex(hash, "receipted_tx_hashes"))
-                .collect()
-        })
-}
-
 pub fn fixed_hex<const N: usize>(value: &Value, name: &str) -> Result<[u8; N], String> {
     let bytes = hex_value(value)?;
     bytes
@@ -111,7 +99,7 @@ pub fn evm_only_input(input: &Value) -> Result<(FlatState, OrderedBlock, ChainSp
     let chain = ChainSpec {
         chain_id: block.context.chain_id,
         spec: match input["fork"].as_str() {
-            Some("prague") => SpecId::PRAGUE,
+            Some("sei-amsterdam") => SpecId::AMSTERDAM,
             Some(other) => return Err(format!("unsupported fork {other}")),
             None => return Err("fork missing".to_owned()),
         },

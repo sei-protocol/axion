@@ -12,9 +12,10 @@ use std::{error::Error, fmt, io};
 
 use alloy_primitives::{address, hex, Address, Bytes, TxKind, B256, U256};
 use revm::{
+    bytecode::opcode::SLOTNUM,
     context::{
         result::{EVMError, ExecutionResult},
-        BlockEnv, Cfg, CfgEnv, Context, JournalTr, TxEnv,
+        BlockEnv, CfgEnv, Context, JournalTr, TxEnv,
     },
     context_interface::{
         block::BlobExcessGasAndPrice,
@@ -26,7 +27,11 @@ use revm::{
         validation::{validate_initial_tx_gas_with_gas_params, validate_tx_env},
         EthFrame, MainnetContext,
     },
-    interpreter::{interpreter::EthInterpreter, InitialAndFloorGas},
+    interpreter::{
+        instructions::{gas_table_spec, instruction_table},
+        interpreter::EthInterpreter,
+        InitialAndFloorGas, Instruction,
+    },
     primitives::{StorageKey, StorageValue},
     state::{AccountInfo, Bytecode},
     Database, DatabaseRef, ExecuteCommitEvm, ExecuteEvm, MainContext,
@@ -43,7 +48,7 @@ pub use natives::{
 };
 pub use provider::{JournalState, Provider};
 
-pub use revm::context::result::InvalidTransaction;
+pub use revm::context::{result::InvalidTransaction, Cfg};
 pub use revm::primitives::hardfork::SpecId;
 
 /// The EIP-2935 history storage contract every chain holds from its initial
@@ -82,6 +87,7 @@ fn gas_params(spec: SpecId) -> GasParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Env {
     pub chain_id: u64,
+    /// The fork. `SpecId::AMSTERDAM` is Sei's Amsterdam, which [`Env::cfg`] narrows.
     pub spec: SpecId,
     pub number: u64,
     pub timestamp: u64,
@@ -110,7 +116,7 @@ impl Env {
     }
 
     pub fn cfg(&self) -> CfgEnv {
-        let mut cfg = CfgEnv::new_with_spec_and_gas_params(self.spec, gas_params(self.spec));
+        let mut cfg = cfg(self.spec);
         cfg.chain_id = self.chain_id;
         cfg.tx_chain_id_check = false;
         cfg
@@ -187,9 +193,6 @@ pub enum Outcome {
     /// It cannot be applied: it does not fit the remaining block gas, or its
     /// nonce or balance is wrong. It uses no gas and changes no state.
     Rejected(Refusal),
-    /// Rejected, and its nonce is below its sender's nonce, so it can never
-    /// be applied.
-    Stale(Refusal),
     Executed(ExecutionResult),
 }
 
@@ -370,10 +373,35 @@ pub fn tx_env(tx: &DecodedTx) -> TxEnv {
     env
 }
 
+/// The spec revm gas-prices `spec` with. Sei's Amsterdam keeps Osaka's gas
+/// schedule: it adopts none of Amsterdam's repricings.
+fn gas_spec(spec: SpecId) -> SpecId {
+    spec.min(SpecId::OSAKA)
+}
+
+/// The revm configuration of `spec`. `SpecId::AMSTERDAM` stands for Sei's
+/// Amsterdam: Osaka with EIP-7708, EIP-7954, EIP-8024 and EIP-8246, without
+/// EIP-8037 state gas or EIP-2780 intrinsic gas.
+fn cfg(spec: SpecId) -> CfgEnv {
+    let mut cfg = CfgEnv::new_with_spec_and_gas_params(spec, gas_params(gas_spec(spec)));
+    cfg.enable_amsterdam_eip8037 = false;
+    cfg.enable_amsterdam_eip2780 = false;
+    cfg
+}
+
+/// The opcodes of `spec` at Osaka's static gas. Sei's Amsterdam leaves
+/// SLOTNUM undefined.
+fn instructions<DB: Database>(spec: SpecId) -> EthInstructions<EthInterpreter, MainnetContext<DB>> {
+    let mut instructions =
+        EthInstructions::new(instruction_table(), gas_table_spec(gas_spec(spec)), spec);
+    instructions.insert_instruction(SLOTNUM, Instruction::unknown(), 0);
+    instructions
+}
+
 /// The gas `tx` is charged under `spec` before it runs, or why the engine
 /// refuses it for want of that gas or of its EIP-7623 calldata floor.
 pub fn initial_gas(tx: &DecodedTx, spec: SpecId) -> Result<InitialAndFloorGas, InvalidTransaction> {
-    let cfg = CfgEnv::new_with_spec(spec);
+    let cfg = cfg(spec);
     let tx = tx_env(tx);
     let eip2780 = cfg.is_amsterdam_eip2780_enabled().then(|| Eip2780TxInfo {
         value: tx.value,
@@ -388,6 +416,11 @@ pub fn initial_gas(tx: &DecodedTx, spec: SpecId) -> Result<InitialAndFloorGas, I
         cfg.tx_gas_limit_cap(),
         eip2780,
     )
+}
+
+/// The EIP-7825 cap on the gas a transaction under `spec` may declare.
+pub fn tx_gas_cap(spec: SpecId) -> u64 {
+    cfg(spec).tx_gas_limit_cap()
 }
 
 /// Why a block at `env` rejects `tx` before charging it gas, apart from its
@@ -408,8 +441,10 @@ pub fn call(
     natives: &dyn Natives,
     tx: TxEnv,
 ) -> Result<ExecutionResult, EngineError> {
-    evm(env, CacheDB::new(StateDb { state, env }), natives)
-        .transact(tx)
+    let mut evm = evm(env, CacheDB::new(StateDb { state, env }), natives);
+    // A call is not a transaction, so the EIP-7825 cap does not bound its gas.
+    evm.ctx.cfg.tx_gas_limit_cap = Some(u64::MAX);
+    evm.transact(tx)
         .map(|outcome| outcome.result)
         .map_err(EngineError::from)
 }
@@ -423,22 +458,6 @@ pub type NativeEvm<'a, DB> = revm::context::Evm<
     EthFrame<EthInterpreter>,
 >;
 
-/// The outcome of `tx` when it cannot be applied on `db` for `refusal`.
-pub fn rejection<DB: Database>(
-    db: &mut DB,
-    tx: &DecodedTx,
-    refusal: Refusal,
-) -> Result<Outcome, DB::Error> {
-    let nonce = db
-        .basic(Address::from(tx.sender))?
-        .map_or(0, |info| info.nonce);
-    Ok(if tx.nonce() < nonce {
-        Outcome::Stale(refusal)
-    } else {
-        Outcome::Rejected(refusal)
-    })
-}
-
 /// Builds the EVM every engine runs `env`'s transactions on.
 pub fn evm<'a, DB: Database>(env: &'a Env, db: DB, natives: &'a dyn Natives) -> NativeEvm<'a, DB> {
     revm::context::Evm {
@@ -447,7 +466,7 @@ pub fn evm<'a, DB: Database>(env: &'a Env, db: DB, natives: &'a dyn Natives) -> 
             .with_cfg(env.cfg())
             .with_block(env.block()),
         inspector: (),
-        instruction: EthInstructions::new_mainnet_with_spec(env.spec),
+        instruction: instructions(env.spec),
         precompiles: Provider::new(env.spec, natives, env),
         frame_stack: revm::context::FrameStack::new_prealloc(8),
     }
@@ -470,17 +489,13 @@ impl Engine for Sequential {
         let mut outcomes = Vec::with_capacity(txs.len());
         for tx in txs {
             if tx.gas_limit() > remaining {
-                let db = evm.ctx.journaled_state.db_mut();
-                let outcome = rejection(db, tx, Refusal::GasLimitReached);
-                outcomes.push(outcome.map_err(EngineError::State)?);
+                outcomes.push(Outcome::Rejected(Refusal::GasLimitReached));
                 continue;
             }
             let outcome = match evm.transact(tx_env(tx)) {
                 Ok(outcome) => outcome,
                 Err(EVMError::Transaction(error)) => {
-                    let db = evm.ctx.journaled_state.db_mut();
-                    let outcome = rejection(db, tx, Refusal::Invalid(error));
-                    outcomes.push(outcome.map_err(EngineError::State)?);
+                    outcomes.push(Outcome::Rejected(Refusal::Invalid(error)));
                     continue;
                 }
                 Err(other) => return Err(other.into()),
@@ -584,7 +599,7 @@ mod tests {
     fn block_hash_reads_the_parent_then_history_for_256_blocks() {
         let env = Env {
             chain_id: 1,
-            spec: SpecId::PRAGUE,
+            spec: SpecId::AMSTERDAM,
             number: 300,
             timestamp: 0,
             gas_limit: 1,
@@ -608,5 +623,50 @@ mod tests {
             first.block_hash(299, history),
             Ok(B256::from(U256::from(300)))
         );
+    }
+
+    #[test]
+    fn sei_amsterdam_prices_and_defines_opcodes_as_osaka() {
+        struct Code(Bytecode);
+        impl PreState for Code {
+            fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+                Ok((address == Address::repeat_byte(0xc0))
+                    .then(|| AccountInfo::default().with_code(self.0.clone())))
+            }
+            fn storage(&self, _: Address, _: U256) -> Result<U256, StateReadError> {
+                Ok(U256::ZERO)
+            }
+            fn code_by_hash(&self, _: B256) -> Result<Bytecode, StateReadError> {
+                Ok(self.0.clone())
+            }
+        }
+        let env = Env {
+            chain_id: 1,
+            spec: SpecId::AMSTERDAM,
+            number: 1,
+            timestamp: 0,
+            gas_limit: 30_000_000,
+            coinbase: Address::ZERO,
+            base_fee: 0,
+            prevrandao: B256::ZERO,
+            parent_hash: B256::ZERO,
+        };
+        // SLOTNUM; a cold EXTCODESIZE; an SSTORE that sets a cold slot.
+        for (code, gas) in [
+            ("4b00", None),
+            ("61dead3b00", Some(21_000 + 3 + 2_600)),
+            ("600160005500", Some(21_000 + 6 + 2_100 + SSTORE_SET)),
+        ] {
+            let state = Code(Bytecode::new_raw(hex::decode(code).unwrap().into()));
+            let tx = TxEnv {
+                kind: TxKind::Call(Address::repeat_byte(0xc0)),
+                gas_limit: 1_000_000,
+                gas_price: 0,
+                ..TxEnv::default()
+            };
+            let result = call(&env, &state, &NoNatives, tx).unwrap();
+            let used = result.is_success().then(|| result.tx_gas_used());
+            assert_eq!(used, gas, "code {code}");
+        }
     }
 }

@@ -8,6 +8,7 @@ mod filters;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -27,7 +28,7 @@ use revm::context::transaction::{AccessList, AccessListItem};
 use revm::context::TxEnv;
 use revm::state::{AccountInfo, Bytecode};
 use serde_json::{json, value::RawValue, Value};
-use seth_engine::{EngineError, Env, Natives, NoNatives, PreState, StateReadError};
+use seth_engine::{tx_gas_cap, EngineError, Env, Natives, NoNatives, PreState, StateReadError};
 use seth_evm_tx::{decode, decode_with, DecodedTx, Path, Signed, TxError};
 use seth_executor::{ChainSpec, FlatState, Receipt};
 
@@ -35,7 +36,7 @@ use calls::Counted;
 pub use calls::{Calls, Count, CALLS};
 use filters::{Filters, MAX_BLOCK_FILTER_HASHES, MAX_POLL_BLOCKS};
 pub use filters::{FILTER_TIMEOUT, MAX_FILTERS};
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::{broadcast, oneshot, Semaphore};
 
 /// The gas price the node quotes. Blocks have no base fee, so this only sets tips.
 pub const GAS_PRICE: u64 = 1_000_000_000;
@@ -137,6 +138,9 @@ impl Block {
     }
 }
 
+/// Takes what [`Signed::decode`] made of a raw transaction.
+pub type Decoded = Box<dyn FnOnce(Result<Signed, (Vec<u8>, TxError)>) + Send>;
+
 /// Admits transactions and reads the head state's nonces and balances
 /// without the chain, so none of them waits while the chain is extended.
 pub trait Admission: Send + Sync {
@@ -148,6 +152,14 @@ pub trait Admission: Send + Sync {
     fn submit(&self, raw: Vec<u8>, started: Instant) -> Result<[u8; 32], String>;
     /// As [`Admission::submit`], for a transaction already decoded.
     fn submit_signed(&self, tx: Signed, started: Instant) -> Result<[u8; 32], String>;
+    /// Hands `done` the [`Signed::decode`] of `raw`, by default at once. An
+    /// admission may recover the sender elsewhere, off the RPC's workers, and
+    /// refuses `raw` when it has no room to; it drops `done` uncalled if
+    /// decoding panics.
+    fn decode(&self, raw: Vec<u8>, done: Decoded) -> Result<(), &'static str> {
+        done(Signed::decode(raw));
+        Ok(())
+    }
     /// The nonce of `sender` in the head state.
     fn nonce(&self, sender: &[u8; 20]) -> Result<u64, StateReadError>;
     /// As [`Chain::pending_nonce`].
@@ -194,8 +206,9 @@ impl From<Block> for BlockRef<'_> {
 pub trait Chain: Send + Sync + 'static {
     fn chain(&self) -> &ChainSpec;
     fn gas_limit(&self) -> u64;
-    /// The most gas a transaction may declare, and so the most an
-    /// `eth_call` or `eth_estimateGas` runs with.
+    /// The most gas a lane block lets a transaction declare, and so the most
+    /// an `eth_call` runs with. `eth_estimateGas` also stays within the
+    /// EIP-7825 cap.
     fn max_tx_gas(&self) -> u64 {
         self.gas_limit()
     }
@@ -267,6 +280,8 @@ pub struct Rpc<C> {
     chain: RwLock<C>,
     admission: Option<Arc<dyn Admission>>,
     heads: broadcast::Sender<Value>,
+    /// Head blocks for the announcer thread to publish to `heads`.
+    announced: SyncSender<Arc<Block>>,
     forward: Option<HttpClient>,
     /// Clients for the owners [`Chain::owner`] names, by URL.
     owners: Arc<Mutex<HashMap<String, Slot>>>,
@@ -341,10 +356,12 @@ impl<C: Chain> Rpc<C> {
     }
 
     fn with(chain: C, forward: Option<HttpClient>) -> Arc<Self> {
+        let heads = broadcast::channel(64).0;
         Arc::new(Self {
             admission: chain.admission(),
             chain: RwLock::new(chain),
-            heads: broadcast::channel(64).0,
+            announced: announcer(heads.clone()),
+            heads,
             forward,
             owners: Arc::default(),
             simulations: Arc::new(Semaphore::new(max_simulations())),
@@ -406,20 +423,45 @@ impl<C: Chain> Rpc<C> {
         }
     }
 
-    /// Announces the head block to `newHeads` subscribers.
+    /// Announces the head block to `newHeads` subscribers. Its JSON is built
+    /// on a thread of its own, so this waits for neither that nor them.
+    /// A head that finds [`ANNOUNCED`] heads still unpublished is skipped,
+    /// as is one a lagging subscriber has no room for.
     pub fn announce(&self) {
         if self.heads.receiver_count() == 0 {
             return;
         }
         let head = {
             let chain = self.chain();
-            let head = chain.block(chain.head().number);
-            head.map(|block| block_json(&block, false))
+            chain.block(chain.head().number).map(|block| match block {
+                BlockRef::Shared(block) => block,
+                BlockRef::Borrowed(block) => Arc::new(block.clone()),
+            })
         };
         if let Some(head) = head {
-            let _ = self.heads.send(head);
+            let _ = self.announced.try_send(head);
         }
     }
+}
+
+/// The most head blocks waiting for the announcer thread.
+const ANNOUNCED: usize = 4;
+
+/// Starts the thread that publishes announced heads to `heads`, in order,
+/// until the [`Rpc`] holding the returned sender is dropped.
+fn announcer(heads: broadcast::Sender<Value>) -> SyncSender<Arc<Block>> {
+    let (announced, blocks) = sync_channel::<Arc<Block>>(ANNOUNCED);
+    std::thread::Builder::new()
+        .name("seth-announcer".into())
+        .spawn(move || {
+            for block in blocks {
+                if heads.receiver_count() > 0 {
+                    let _ = heads.send(block_json(&block, false));
+                }
+            }
+        })
+        .expect("spawn the announcer thread");
+    announced
 }
 
 /// Decodes a stored transaction to serve it.
@@ -898,7 +940,19 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
                 }
                 // A transaction without a sender is the chain's to refuse.
                 let started = Instant::now();
-                let (raw, hash) = match Signed::decode(raw) {
+                let decoded = match &rpc.admission {
+                    Some(admission) => {
+                        let (send, decoded) = oneshot::channel();
+                        admission
+                            .decode(raw, Box::new(|tx| _ = send.send(tx)))
+                            .map_err(failed)?;
+                        decoded
+                            .await
+                            .map_err(|_| failed("decoding the transaction failed"))?
+                    }
+                    None => Signed::decode(raw),
+                };
+                let (raw, hash) = match decoded {
                     Ok(tx) => {
                         let args = vec![data(tx.raw())];
                         let asked = rpc.ask_owner(&tx.tx().sender, "eth_sendRawTransaction", args);
@@ -1424,7 +1478,9 @@ fn estimate_gas<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Result<u64, ErrorObje
     let (mut base, balance) = {
         let chain = rpc.chain();
         head_state(&*chain, args.get(1))?;
-        let base = call_tx(&*chain, arg(args, 0)?)?;
+        let mut base = call_tx(&*chain, arg(args, 0)?)?;
+        // Like go-ethereum under Osaka, estimate only gas a transaction may declare.
+        base.gas_limit = base.gas_limit.min(tx_gas_cap(chain.chain().spec));
         let balance = match balances.get(&base.caller) {
             Some(&balance) => balance,
             None => balance(&*chain, base.caller).map_err(state_failed)?,

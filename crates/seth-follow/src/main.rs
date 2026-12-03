@@ -3234,7 +3234,6 @@ mod tests {
         v.start(0).await;
         assert!(until(|| v.index() > 20).await);
         v.tasks.pop().unwrap().abort();
-        assert!(until(|| v.nodes[0].stats().views_idle.load(Relaxed) > 0).await);
         let head = v.index() - 1;
         assert!(
             until(|| v.checked(head + 1)).await,

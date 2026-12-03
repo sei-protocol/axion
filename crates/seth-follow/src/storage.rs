@@ -82,7 +82,7 @@ pub trait History: Send + Sync {
     /// Records executed `roads` and drops the roads below `keep_from`. The
     /// records may stay in memory until [`History::sync`]; one lost in a
     /// crash is recorded again when its road executes again.
-    fn record(&self, roads: &[Road], keep_from: u64) -> Result<()>;
+    fn record(&self, roads: &[Arc<Road>], keep_from: u64) -> Result<()>;
 
     /// Copies into each merge of index tables in progress its share of keys
     /// for `roads` newly recorded roads, or a short step's when that is
@@ -174,7 +174,7 @@ impl<S: State, H: Send + Sync> State for Split<S, H> {
 }
 
 impl<S: Send + Sync, H: History> History for Split<S, H> {
-    fn record(&self, roads: &[Road], keep_from: u64) -> Result<()> {
+    fn record(&self, roads: &[Arc<Road>], keep_from: u64) -> Result<()> {
         self.1.record(roads, keep_from)
     }
 

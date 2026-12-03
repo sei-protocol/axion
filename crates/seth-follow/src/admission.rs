@@ -7,12 +7,12 @@ use std::iter;
 use std::panic;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
 use std::time::Instant;
 
 use alloy_primitives::{Address, U256};
-use rayon::{ThreadPool, Yield};
+use rayon::ThreadPool;
 use seth_engine::{InvalidTransaction, SpecId};
 use seth_executor::{
     ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
@@ -27,6 +27,7 @@ use seth_validator::node::Node;
 use seth_validator::stats::Actor;
 
 use crate::metrics::METRICS;
+use crate::priority;
 use crate::{Routes, REFUSAL};
 
 /// Layers past which a view's layers are merged into one.
@@ -373,22 +374,32 @@ pub struct Gate {
 }
 
 /// Submitted transactions waiting for their senders to be recovered on the
-/// bulk-priority pool that recovers the senders of roads. The pool takes them
-/// only while no road's work waits for a thread, so a road waits for at most
-/// one submission on each thread.
+/// bulk-priority pool that recovers the senders of roads. Each pool job
+/// recovers one submission, and at most one job per thread waits in the pool,
+/// so a road waits behind at most one submission on each thread, whether its
+/// own work is queued behind them or a thread waiting inside it takes one.
 pub struct Recovering {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
     pool: Arc<ThreadPool>,
     max: usize,
     max_bytes: usize,
     waiting: Mutex<Waiting>, // guards the submissions waiting
+    /// Wakes the thread that hands waiting submissions to the pool.
+    wake: Condvar,
 }
 
 #[derive(Default)]
 struct Waiting {
     raws: VecDeque<(Vec<u8>, Decoded)>,
     bytes: usize,
-    /// Threads of the pool taking `raws`.
-    takers: usize,
+    /// Jobs in the pool that have not yet taken a submission.
+    queued: usize,
+    /// Whether the handing thread waits for `wake`.
+    idle: bool,
+    closed: bool,
 }
 
 impl Recovering {
@@ -397,47 +408,94 @@ impl Recovering {
     }
 
     fn bounded(pool: Arc<ThreadPool>, max: usize, max_bytes: usize) -> Arc<Self> {
-        Arc::new(Self {
+        let shared = Arc::new(Shared {
             pool,
             max,
             max_bytes,
             waiting: Mutex::default(),
-        })
+            wake: Condvar::new(),
+        });
+        let handing = shared.clone();
+        priority::spawn("seth-admission-recover", move || handing.hand());
+        Arc::new(Self { shared })
     }
 
     /// Queues `raw` for `done`, or refuses it when the queue is full.
-    fn push(self: &Arc<Self>, raw: Vec<u8>, done: Decoded) -> Result<(), &'static str> {
-        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        if waiting.raws.len() >= self.max || waiting.bytes + raw.len() > self.max_bytes {
+    fn push(&self, raw: Vec<u8>, done: Decoded) -> Result<(), &'static str> {
+        let shared = &self.shared;
+        let mut waiting = shared.lock();
+        if waiting.raws.len() >= shared.max || waiting.bytes + raw.len() > shared.max_bytes {
             return Err(FULL);
         }
         waiting.bytes += raw.len();
         waiting.raws.push_back((raw, done));
-        if waiting.takers < self.pool.current_num_threads() {
-            waiting.takers += 1;
-            let recovering = self.clone();
-            self.pool.spawn(move || recovering.take());
+        if waiting.idle {
+            shared.wake.notify_one();
         }
         Ok(())
     }
+}
 
-    /// Recovers waiting submissions until none is left, running any work
-    /// waiting for the pool before each.
-    fn take(&self) {
-        loop {
-            while rayon::yield_now() == Some(Yield::Executed) {}
-            let (raw, done) = {
-                let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-                let Some(next) = waiting.raws.pop_front() else {
-                    waiting.takers -= 1;
-                    return;
-                };
-                waiting.bytes -= next.0.len();
-                next
-            };
-            if let Ok(decoded) = panic::catch_unwind(|| Signed::decode(raw)) {
-                done(decoded);
+impl Drop for Recovering {
+    fn drop(&mut self) {
+        self.shared.lock().closed = true;
+        self.shared.wake.notify_one();
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps one job per thread, at most one per waiting submission, queued
+    /// in the pool until the queue closes. A job is spawned from this thread,
+    /// outside the pool, so it waits behind the roads already queued there.
+    fn hand(self: Arc<Self>) {
+        let threads = self.pool.current_num_threads();
+        let mut waiting = self.lock();
+        while !waiting.closed {
+            let wanted = waiting
+                .raws
+                .len()
+                .min(threads)
+                .saturating_sub(waiting.queued);
+            if wanted == 0 {
+                waiting.idle = true;
+                waiting = self
+                    .wake
+                    .wait(waiting)
+                    .unwrap_or_else(PoisonError::into_inner);
+                waiting.idle = false;
+                continue;
             }
+            waiting.queued += wanted;
+            for _ in 0..wanted {
+                let shared = self.clone();
+                self.pool.spawn(move || shared.take());
+            }
+        }
+    }
+
+    /// Recovers the sender of the submission waiting longest.
+    fn take(&self) {
+        let next = {
+            let mut waiting = self.lock();
+            waiting.queued -= 1;
+            let next = waiting.raws.pop_front();
+            if let Some((raw, _)) = &next {
+                waiting.bytes -= raw.len();
+            }
+            if waiting.idle && !waiting.raws.is_empty() {
+                self.wake.notify_one();
+            }
+            next
+        };
+        let Some((raw, done)) = next else {
+            return;
+        };
+        if let Ok(decoded) = panic::catch_unwind(|| Signed::decode(raw)) {
+            done(decoded);
         }
     }
 }
@@ -845,6 +903,33 @@ mod tests {
             assert_eq!(decoded.iter().take(2).collect::<Vec<_>>(), [false, false]);
             assert_eq!(push(vec![4]), Ok(()));
         }
+    }
+
+    #[test]
+    fn queues_one_job_per_thread() {
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap(),
+        );
+        let (hold, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        for _ in 0..2 {
+            let held = held.clone();
+            pool.spawn(move || _ = held.lock().unwrap().recv());
+        }
+        let recovering = Recovering::bounded(pool, usize::MAX, usize::MAX);
+        for i in 0..10 {
+            recovering.push(vec![i], Box::new(|_| {})).unwrap();
+        }
+        let queued = || recovering.shared.lock().queued;
+        while queued() < 2 {
+            thread::yield_now();
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+        assert_eq!(queued(), 2);
+        drop(hold);
     }
 
     #[test]

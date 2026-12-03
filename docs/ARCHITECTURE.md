@@ -97,7 +97,7 @@ Measured consequences, from the [live comparison](#live-comparison) unless noted
 
 Seth's validators hold up to 4096 MiB of served roads by default, and its follower holds none. With `--served-mib 512`, validator RSS at transfer 100k falls from 6.4 GB to 1.5 GB, with 100k included in both runs ([Limits](#limits)).
 
-At the [limits](#limits), Seth includes more than seid on transfer-noop, ERC20 and CLOB zipfian, and the two match on transfer. Seth's follower falls behind first.
+At the [limits](#limits), Seth's validators include more than seid's on transfer-noop and CLOB zipfian, and the two match on transfer. On ERC20, Seth's validators hold 146k to 153k, while seid falls from 125k as its RPC node's volume fills, so that comparison may be storage-bound. Seth's follower falls behind first.
 
 ## Measurements
 
@@ -177,12 +177,12 @@ Same nodes and pod specs as the [live comparison](#live-comparison), with each c
 | seid | `c81203dc`, with `parse_workers` 32 and `early_speculation_workers` 32 in `app.toml [giga]` on all five pods. `occ_workers` is 0, so it uses GOMAXPROCS, which is 64 |
 | Load | Same sei-load image and command. 32 shards of 6,000 accounts, one pod per shard (4 CPU requested). Receipts tracked on shard 0 only |
 | Steps | transfer-noop, transfer and ERC20 at 125k, 150k, 175k, 200k, 250k and 300k offered. CLOB zipfian at 30k to 60k (Seth) and 10k to 30k (seid). Each step is 240 s with the last 180 s averaged, and there are 60 s between steps |
-| Stop | Load rose until two steps in a row added at most 2% included tx/s, or until the chain collapsed. A step is not sustained if included tx/s fell more than 5% below its own peak during the hold, or if follower lag grew through the hold |
+| Stop | Load rose until two steps in a row added at most 2% included tx/s, or until the chain collapsed. A step is held if included tx/s on the validators stayed within 5% of its own peak during the hold. The follower keeps up at a step if its lag did not grow through the hold |
 | Finality | seid: the SLO histogram at 250 ms. Seth: not scored, because this Seth build exports no finality histogram |
 
 Included tx/s is per validator. CPU is cores and RSS is GB, each the highest step in the phase. Follower lag is in roads for Seth (about 49 a second at transfer-noop 125k) and in blocks for seid.
 
-| Workload | Client | Peak (offered) | Sustained | Follower keeps up to | seid finality | CPU val / fol | RSS val / fol |
+| Workload | Client | Peak (offered) | Validators hold | Follower keeps up to | seid finality | CPU val / fol | RSS val / fol |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Transfer-noop | Seth | 206.8k (250k) | 199k to 207k at 200k to 300k | 175k (median 1 road) | | 18.7 / 15.6 | 3.0 / 2.9 |
 | Transfer-noop | seid | 123.8k (125k) | 118k to 120k at 150k to 300k | every step (42 to 45 blocks) | met at every step, 99.09% or more | 18.6 / 17.0 | 2.4 / 3.8 |
@@ -193,7 +193,7 @@ Included tx/s is per validator. CPU is cores and RSS is GB, each the highest ste
 | CLOB zipfian | Seth | 41.2k (45k) | 37.6k to 38.4k at 50k to 60k | not separable: the follower was still draining its ERC20 backlog | | 22.6 / 17.7 | 10.4 / 9.6 |
 | CLOB zipfian | seid | 11.8k (15k) | 8.9k to 9.8k at 20k to 30k | every step (28 to 36 blocks) | met at 10k only | 7.6 / 8.6 | 25.7 / 27.3 |
 
-Neither client hit a hardware or load limit: both used at most 27 of 64 cores per pod, and the load pods kept up. The report attributes each ceiling from CPU profiles taken mid-step and from road metrics:
+Neither client ran out of CPU or load: both used at most 27 of 64 cores per pod, and the load pods kept up. seid's ERC20 steps at 150k and 175k ran while its RPC node's volume filled, so storage may bound that ceiling. The report attributes each ceiling from CPU profiles taken mid-step and from road metrics:
 - Seth, transfer-noop: sender recovery took 70% of validator CPU and 82% of follower CPU at 250k.
 - Seth, transfer and ERC20: execution per road. Once a road takes longer to execute than the interval between roads, roads grow and their rate drops from 49 a second to between 5 and 19 a second.
 - Seth, CLOB zipfian: Block-STM conflicts on hot keys.

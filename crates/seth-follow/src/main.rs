@@ -674,10 +674,10 @@ impl Chain {
                 recorder.flush()?;
             }
             if let Some(v) = validator {
-                let synced = v.sync_app_qcs().inspect_err(|e| {
+                let synced = v.sync_app_qcs(floor + 1).inspect_err(|e| {
                     warn!(error = %e, "saving every road kept as unchecked");
                 });
-                checked = synced.map_or(floor, |next| checked.min(next.saturating_sub(1)));
+                checked = synced.map_or(floor, |gap| checked.min(gap.saturating_sub(1)));
                 checked = checked.max(floor);
             }
             let unchecked = unchecked.iter().filter(|(road, _)| *road > checked);
@@ -1937,8 +1937,9 @@ async fn save_for_stop(
     // the next one, and the restart votes again for their roads.
     let validator = rpc.chain().validator.clone();
     if let Some(v) = validator {
-        let synced = tokio::task::spawn_blocking(move || v.sync_app_qcs()).await;
-        if !synced.as_ref().is_ok_and(|s| s.is_ok()) {
+        let synced = tokio::task::spawn_blocking(move || v.sync_app_qcs(0));
+        let synced = tokio::time::timeout_at(deadline.into(), synced).await;
+        if !synced.is_ok_and(|s| s.is_ok_and(|s| s.is_ok())) {
             warn!("stopping before the AppQCs kept were synced");
         }
     }

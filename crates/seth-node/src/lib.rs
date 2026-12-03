@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use seth_blockstm::BlockStm;
 use seth_evm_tx::{check_chain_id, decode, DecodedTx};
 use seth_executor::{
-    execute_block_with, BlockOutput, ChainSpec, FlatState, Receipt, SpecId, StateReadError,
+    execute_block_with, BlockOutput, ChainSpec, FlatState, SpecId, StateReadError,
 };
 use seth_ordering::{order, TxMeta};
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key};
@@ -164,22 +164,16 @@ impl Node {
                 hash: tx.hash,
                 sender: tx.sender,
                 nonce: tx.nonce(),
-                tip: U256::from(
+                tip: Some(U256::from(
                     tx.max_priority_fee_per_gas()
                         .map_or(tx.max_fee_per_gas(), |tip| tip.min(tx.max_fee_per_gas())),
-                ),
+                )),
             })
             .collect::<Vec<_>>();
         let state = &self.state;
-        let mut read_error = None;
-        let mut picked = order(&metas, |sender| match state.nonce(sender) {
-            Ok(nonce) => Some(nonce),
-            Err(error) => {
-                read_error = Some(error);
-                None
-            }
-        })
-        .map_err(|error| read_error.map_or_else(|| format!("{error:?}"), |e| e.to_string()))?;
+        let mut picked = order(&metas, |i| state.nonce(&metas[i].sender))
+            .map_err(|error| error.to_string())?
+            .txs;
         let mut gas = 0u64;
         let fits = picked
             .iter()
@@ -240,9 +234,8 @@ impl Node {
             },
             txs,
         };
-        let mut output = execute_block_with(&self.engine, &mut self.state, &block, &self.chain)
+        let output = execute_block_with(&self.engine, &mut self.state, &block, &self.chain)
             .map_err(|e| format!("block {number}: {e:?}"))?;
-        output.drop_receipted(|hash| self.tx_index.contains_key(hash));
         let mut header = Vec::new();
         header.extend_from_slice(&self.head.hash);
         header.extend_from_slice(&number.to_be_bytes());
@@ -259,22 +252,13 @@ impl Node {
             timestamp,
         };
         self.block_index.insert(self.head.hash, number);
-        // Only the executed and stale transactions are in the block.
+        // Only the executed transactions are in the block.
         let mut txs = block.txs;
-        let (txs, receipts): (Vec<_>, Vec<_>) = output
-            .receipts
-            .iter()
-            .enumerate()
-            .map(|(index, receipt)| {
-                self.tx_index.insert(receipt.tx_hash, (number, index));
-                let tx = std::mem::take(&mut txs[receipt.tx_index as usize]);
-                let receipt = Receipt {
-                    tx_index: index as u64,
-                    ..receipt.clone()
-                };
-                (tx, receipt)
-            })
-            .unzip();
+        let txs = output.take_executed(&mut txs);
+        for (index, receipt) in output.receipts.iter().enumerate() {
+            self.tx_index.insert(receipt.tx_hash, (number, index));
+        }
+        let receipts = output.receipts.clone();
         self.blocks.push(Block {
             number,
             hash: self.head.hash,

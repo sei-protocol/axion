@@ -95,7 +95,9 @@ Measured consequences, from the [live comparison](#live-comparison) unless noted
 | Pipelining | Transfer, 100k offered: follower lag | median 1 road, max 31 | 41 blocks |
 | RPC | Transfer-noop, 10k offered: inclusion latency p50 / p99 s | 0.12 / 0.25 | 0.14 / 1.29 |
 
-Seth's validators hold up to 4096 MiB of served roads that its follower does not; a Seth follower on the same workload stays at 1.2 GB. The ladder report attributes most of the validator RSS gap to that cache. It did not measure it with a heap profile.
+Seth's validators hold up to 4096 MiB of served roads by default, and its follower holds none. With `--served-mib 512`, validator RSS at transfer 100k falls from 6.4 GB to 1.5 GB, with 100k included in both runs ([Limits](#limits)).
+
+At the [limits](#limits), Seth's validators include more than seid's on transfer-noop and CLOB zipfian, and the two match on transfer. On ERC20, Seth's validators hold 146k to 153k, while seid falls from 125k as its RPC node's volume fills, so that comparison may be storage-bound. Seth's follower falls behind first.
 
 ## Measurements
 
@@ -149,11 +151,11 @@ Same hardware and topology for both clients, run on 2026-12-02 by a separate ses
 | Latency | sei-load inclusion tracker. It falls behind at 25k to 50k on both clients, so latency is given only at 10k |
 | RPC availability | seid: the same 1,487 samples of `eth_getBlockByNumber("latest")` to the follower, 10 s timeout, all answered. Seth: `eth_blockNumber` to the follower every 5 s, 10 s timeout, from CLOB zipfian 25k to the end; 536 of 536 answered |
 
-These are the rates each client reached on this ladder, not absolute limits: the top step was 125k, and on transfer-noop Seth included all of it and seid 123.6k.
+These are the rates each client reached on this ladder, not absolute limits: the top step was 125k, and on transfer-noop Seth included all of it and seid 123.6k. [Limits](#limits) raises the load until each client stops gaining.
 
 ### Giga SLO
 
-The ladder scored against the platform's Giga SLOs (`clusters/prod/monitoring/alerts/giga/slo.yaml` in platform `20f0f1f`). seid's execution finality SLO needs 99% of lane blocks executed within 250 ms of creation, from the `tendermint_internal_autobahn_data_latency` histogram. Seth has no such histogram. Its proxy is the mean time from lane block to CommitQC (`seth_validator_lane_final_seconds_total`) plus the mean execute time per road (`seth_follow_execute_seconds_total`). A mean leaves out the queue before execution, so the proxy can show only a clear pass or a clear fail. The Seth proxy comes from the main ladder (`5a35e191`); on transfer-noop, transfer and ERC20 the `dd80706b` pass differs by at most 0.006 s.
+The ladder scored against the platform's Giga SLOs (`clusters/prod/monitoring/alerts/giga/slo.yaml` in platform `20f0f1f`). seid's execution finality SLO needs 99% of lane blocks executed within 250 ms of creation, from the `tendermint_internal_autobahn_data_latency` histogram. Seth records the same histogram as `seth_follow_latency_seconds`, but the ladder below predates it, so its Seth column uses a proxy: the mean time from lane block to CommitQC (`seth_validator_lane_final_seconds_total`) plus the mean execute time per road (`seth_follow_execute_seconds_total`). A mean leaves out the queue before execution, so the proxy can show only a clear pass or a clear fail. The Seth proxy comes from the main ladder (`5a35e191`); on transfer-noop, transfer and ERC20 the `dd80706b` pass differs by at most 0.006 s.
 
 | Workload | seid: lane blocks within 250 ms | Seth proxy mean |
 | --- | --- | --- |
@@ -164,3 +166,57 @@ The ladder scored against the platform's Giga SLOs (`clusters/prod/monitoring/al
 | CLOB uniform | 99.62% at 25k, 0% from 50k | 0.10 s at 25k, 0.55 s at 50k |
 
 Liveness and quorum (the execute cursor advanced over 2 minutes, sampled every 30 s) held for both clients at every step: all 4 validators advanced. Seth's quorum counts advancing only, because its readiness probe fails on the 2026-11-16 genesis time.
+
+### Limits
+
+Same nodes and pod specs as the [live comparison](#live-comparison), with each client reset to genesis first: Seth on 2026-12-02 at 21:25Z, seid on 2026-12-03 at 00:10Z. seid's CLOB zipfian phase ran again from genesis at 02:10Z, because its RPC node filled its disk during ERC20.
+
+| Item | Value |
+| --- | --- |
+| Seth | `dd80706b`. Validators run with `--served-mib 512` and `SETH_RECOVER_THREADS=16`. All five pods run with `SETH_CPUS=64` |
+| seid | `c81203dc`, with `parse_workers` 32 and `early_speculation_workers` 32 in `app.toml [giga]` on all five pods. `occ_workers` is 0, so it uses GOMAXPROCS, which is 64 |
+| Load | Same sei-load image and command. 32 shards of 6,000 accounts, one pod per shard (4 CPU requested). Receipts tracked on shard 0 only |
+| Steps | transfer-noop, transfer and ERC20 at 125k, 150k, 175k, 200k, 250k and 300k offered. CLOB zipfian at 30k to 60k (Seth) and 10k to 30k (seid). Each step is 240 s with the last 180 s averaged, and there are 60 s between steps |
+| Stop | Load rose until two steps in a row added at most 2% included tx/s, or until the chain collapsed. A step is held if included tx/s on the validators stayed within 5% of its own peak during the hold. The follower keeps up at a step if its lag did not grow through the hold |
+| Finality | seid: the SLO histogram at 250 ms. Seth: not scored, because this Seth build exports no finality histogram |
+
+Included tx/s is per validator. CPU is cores and RSS is GB, each the highest step in the phase. Follower lag is in roads for Seth (about 49 a second at transfer-noop 125k) and in blocks for seid.
+
+| Workload | Client | Peak (offered) | Validators hold | Follower keeps up to | seid finality | CPU val / fol | RSS val / fol |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Transfer-noop | Seth | 206.8k (250k) | 199k to 207k at 200k to 300k | 175k (median 1 road) | | 18.7 / 15.6 | 3.0 / 2.9 |
+| Transfer-noop | seid | 123.8k (125k) | 118k to 120k at 150k to 300k | every step (42 to 45 blocks) | met at every step, 99.09% or more | 18.6 / 17.0 | 2.4 / 3.8 |
+| Transfer | Seth | 122.9k (125k) | 112k to 117k at 150k to 300k | below 125k (131 to 244 roads from 125k) | | 15.1 / 11.2 | 3.0 / 3.0 |
+| Transfer | seid | 125.2k (250k) | 114k to 125k, not monotonic | every step (39 to 42 blocks) | met at every step, 99.04% or more | 23.0 / 20.4 | 2.7 / 4.8 |
+| ERC20 | Seth | 162.4k (175k) | 146k to 153k at 200k to 300k | below 125k (over 1,100 roads from 125k) | | 24.0 / 18.8 | 3.6 / 17.3 |
+| ERC20 | seid | 125.1k (125k) | 108k to 114k at 150k, 66k to 79k at 175k | 125k | 96.68% at 125k: fails | 26.8 / 24.0 | 6.3 / 7.0 |
+| CLOB zipfian | Seth | 41.2k (45k) | 37.6k to 38.4k at 50k to 60k | not separable: the follower was still draining its ERC20 backlog | | 22.6 / 17.7 | 10.4 / 9.6 |
+| CLOB zipfian | seid | 11.8k (15k) | 8.9k to 9.8k at 20k to 30k | every step (28 to 36 blocks) | met at 10k only | 7.6 / 8.6 | 25.7 / 27.3 |
+
+Neither client ran out of CPU or load: both used at most 27 of 64 cores per pod, and the load pods kept up. seid's ERC20 steps at 150k and 175k ran while its RPC node's volume filled, so storage may bound that ceiling. The report attributes each ceiling from CPU profiles taken mid-step and from road metrics:
+- Seth, transfer-noop: sender recovery took 70% of validator CPU and 82% of follower CPU at 250k.
+- Seth, transfer and ERC20: execution per road. Once a road takes longer to execute than the interval between roads, roads grow and their rate drops from 49 a second to between 5 and 19 a second.
+- Seth, CLOB zipfian: Block-STM conflicts on hot keys.
+- seid, transfer-noop and transfer: sender recovery and ingest. At noop 250k, secp256k1 recovery took 29% of validator-0 CPU, `ParseTxs` 24% and `InsertTx` 15%.
+- seid, CLOB zipfian: OCC re-execution on hot keys, with `executeTaskInto` at 30% and early speculation at 14%.
+
+Thread count A/B: the same Seth chain right after the limit run, with no reset, rerun with `SETH_CPUS=16` and 8 recovery threads.
+
+| Step | Validators, 64 / 16 CPUs | Follower, 64 / 16 CPUs |
+| --- | --- | --- |
+| Transfer 125k | 117.0k to 122.9k / 113.8k to 118.6k | 110.6k / 108.0k |
+| Transfer-noop 200k | 197.8k to 200.0k / 198.6k to 202.2k | 180.7k / 163.6k |
+
+Fewer threads cost the transfer-noop follower 17k tx/s, which the report attributes to sender recovery; the transfer ceiling barely moves. At transfer 100k with 16 CPUs and `--served-mib 512`, validators included 99.9k to 100.0k at 1.49 to 1.54 GB RSS, against 6.4 GB with the default 4096 MiB in the live comparison.
+
+Agreement: Seth's follower matched the committee AppHash on every road, and 1,127 of 1,127 RPC probes answered. seid's state roots agreed in every sample: 216 of 216 on transfer-noop, 216 of 216 on transfer, 71 of 71 on ERC20 before the disk filled, and 180 of 180 on CLOB zipfian.
+
+Disk growth per phase is `kubelet_volume_stats_used_bytes` per volume, from the start of the first step to the end of the last. Bytes per transaction divide that growth by the pod's executed transactions over the same window, and include compaction.
+
+| Phase | Seth follower | Seth validator | seid RPC | seid validator |
+| --- | --- | --- | --- | --- |
+| Transfer-noop | 7.40 GB/min, 731 B/tx | 1.20 to 1.25 GB/min, 114 to 119 B/tx | 5.59 GB/min, 780 B/tx | 4.33 to 4.64 GB/min, 603 to 646 B/tx |
+| Transfer | 5.79 GB/min, 859 B/tx | 0.17 to 0.19 GB/min, 25 to 28 B/tx | 10.34 GB/min, 1,449 B/tx | 6.70 to 7.22 GB/min, 939 to 1,011 B/tx |
+| ERC20 (seid: 125k step only) | 7.14 GB/min, 999 B/tx | about 0 | 11.70 GB/min, 1,557 B/tx | -1.3 to 5.9 GB/min, with pruning cycles |
+
+Seth prunes its validators' stores, so they stayed between 35 and 43 GB after transfer-noop. Its follower keeps all history and reached 623 GB of 1.5 TB. seid's RPC node stopped with `no space left on device` at 487 GB on a 500 GiB volume: 331 GB of receipts, 95 GB of FlatKV and 52 GB of block store.

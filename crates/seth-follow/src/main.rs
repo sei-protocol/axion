@@ -2,7 +2,7 @@
 //! validator, executes it in the compatibility mode and checks the app hashes
 //! the committee signs in AppQCs.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Error, ErrorKind, IsTerminal, Read, Result, Write};
 use std::net::SocketAddr;
@@ -11,7 +11,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process::ExitCode, thread};
 
 use alloy_primitives::{Address, B256, U256};
@@ -20,7 +20,7 @@ use serde_json::Value;
 use seth_blockstm::BlockStm;
 use seth_engine::{Engine, EngineError, Natives, NoNatives, Sequential};
 use seth_executor::{
-    AccountInfo, BlockError, BlockOutput, ChainSpec, FlatState, Layer, Receipt, Rejection, Rows,
+    AccountInfo, BlockError, BlockOutput, ChainSpec, FlatState, Layer, Rejection, Rows,
     StateReadError,
 };
 use seth_giga::apphash::Hash;
@@ -70,7 +70,7 @@ mod storage;
 mod store;
 mod threads;
 mod validator;
-use admission::{Accounts, Gate, Published, Senders};
+use admission::{Accounts, Gate, Published, Recovering, Senders};
 use genesis::Genesis as GenesisFile;
 use history::Road;
 use metrics::{Metrics, METRICS};
@@ -258,6 +258,8 @@ struct Chain {
     sealer: ThreadPool,
     /// Decodes roads ahead of execution and recovers their senders.
     recoverer: Arc<ThreadPool>,
+    /// Submissions waiting for `recoverer` to recover their senders.
+    recovering: Arc<Recovering>,
 }
 
 /// The EVM RPC of each member, by validator key.
@@ -412,33 +414,16 @@ impl Chain {
         METRICS.roads.fetch_add(1, Relaxed);
         METRICS.gas.fetch_add(executed.output.gas_used, Relaxed);
         METRICS.rejected(&executed.output.rejected);
+        METRICS.removed(&executed.removed);
         log_rejected(index, txs.len(), &executed.output, self.network.gas_limit);
         let (rows, deleted) = self.state.held();
         METRICS.held_rows.store(rows as u64, Relaxed);
         METRICS.held_deleted.store(deleted as u64, Relaxed);
         let mut output = executed.output;
-        if let Err(e) = self.drop_receipted(&mut output) {
-            return Err(Halt::Fatal(format!(
-                "reading receipts for road {index}: {e}"
-            )));
-        }
-        // Only the executed and stale transactions are in the block.
-        let receipts = output.receipts.iter();
-        let executed_txs = receipts.clone().filter(|r| r.gas_used != 0).count();
-        METRICS.txs.fetch_add(executed_txs as u64, Relaxed);
-        let (txs, receipts) = receipts
-            .enumerate()
-            .map(|(i, r)| {
-                let tx = std::mem::take(&mut txs[r.tx_index as usize]);
-                (
-                    tx,
-                    Receipt {
-                        tx_index: i as u64,
-                        ..r.clone()
-                    },
-                )
-            })
-            .unzip();
+        // Only the executed transactions are in the block.
+        METRICS.txs.fetch_add(output.receipts.len() as u64, Relaxed);
+        let txs = output.take_executed(&mut txs);
+        let receipts = std::mem::take(&mut output.receipts);
         let road = Road {
             number: index,
             hash: block_hash,
@@ -801,14 +786,35 @@ fn road_block(road: RoadBlock) -> Result<Block> {
     })
 }
 
+/// When each of a road's lane blocks was created, since the Unix epoch.
+fn lane_created(road: &RoadBlock) -> Vec<Duration> {
+    let created = |b: &seth_p2p::autobahn::Block| {
+        let t = b.payload.as_ref()?.created_at.as_ref()?;
+        Some(Duration::new(
+            t.seconds?.try_into().ok()?,
+            t.nanos?.try_into().ok()?,
+        ))
+    };
+    road.blocks.iter().filter_map(created).collect()
+}
+
 /// The FullCommitQC and lane blocks of a road, to prove a snapshot with.
 type Proving = (
     seth_p2p::autobahn::FullCommitQc,
     Vec<seth_p2p::autobahn::Block>,
 );
 
-/// Hands the producer of snapshots what proves `road`, if it came with it.
-fn keep_proving(rpc: &Rpc<Chain>, (road, proving): (Decoded, Option<Proving>)) -> Decoded {
+/// A decoded road, what proves it, and when its lane blocks were created.
+type Fetched = (Decoded, Option<Proving>, Vec<Duration>);
+
+/// Hands the producer of snapshots what proves `road`, if it came with it,
+/// and queues when its lane blocks were created for its execution.
+fn keep_proving(
+    rpc: &Rpc<Chain>,
+    (road, proving, created): Fetched,
+    executing: &mut VecDeque<Vec<Duration>>,
+) -> Decoded {
+    executing.push_back(created);
     if let Some((qc, blocks)) = proving {
         if let Some(s) = &mut rpc.chain_mut().snapshots {
             s.verified(road.block().height, qc, blocks);
@@ -826,7 +832,7 @@ async fn decode_roads<E: Epochs + Send + 'static>(
     snapshot_every: Option<u64>,
     senders: Arc<Senders>,
     recoverer: Arc<ThreadPool>,
-    roads: mpsc::Sender<Result<(Decoded, Option<Proving>)>>,
+    roads: mpsc::Sender<Result<Fetched>>,
 ) {
     loop {
         let fetched = tokio::time::timeout(STALL, follower.next()).await;
@@ -841,12 +847,13 @@ async fn decode_roads<E: Epochs + Send + 'static>(
                 );
                 let snapshotted = snapshot_every.is_some_and(|e| index.is_multiple_of(e));
                 let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
-                Ok((road_block(road)?, proving, span))
+                let created = lane_created(&road);
+                Ok((road_block(road)?, proving, created, span))
             }),
             Err(_) => Err(Error::new(ErrorKind::TimedOut, "no road for a minute")),
         };
         let decoded = match block {
-            Ok((block, proving, span)) => {
+            Ok((block, proving, created, span)) => {
                 let (network, senders) = (network.clone(), senders.clone());
                 let recoverer = recoverer.clone();
                 let decoded = tokio::task::spawn_blocking(move || {
@@ -857,7 +864,10 @@ async fn decode_roads<E: Epochs + Send + 'static>(
                     Metrics::add_nanos(&METRICS.decode_nanos, started.elapsed());
                     decoded
                 });
-                decoded.await.map(|d| (d, proving)).map_err(invalid)
+                decoded
+                    .await
+                    .map(|d| (d, proving, created))
+                    .map_err(invalid)
             }
             Err(e) => Err(e),
         };
@@ -1164,34 +1174,6 @@ impl seth_rpc::Chain for Chain {
 }
 
 impl Chain {
-    /// Drops the receipt of each stale transaction in `output` whose hash has
-    /// one from an earlier road. Fails when the history cannot be read rather
-    /// than claiming there is none.
-    fn drop_receipted(&self, output: &mut BlockOutput) -> storage::Result<()> {
-        let stale = output.receipts.iter().filter(|r| r.gas_used == 0);
-        let mut stale = stale.map(|r| r.tx_hash).peekable();
-        if stale.peek().is_none() {
-            return Ok(());
-        }
-        let mut receipted = HashSet::new();
-        if let Some(head) = &self.head {
-            receipted.extend(head.receipts.iter().map(|r| r.tx_hash));
-        }
-        if let Some(recorder) = &self.recorder {
-            recorder.tx_hashes(self.next, &mut receipted);
-        }
-        let unseen: Vec<_> = stale.filter(|hash| !receipted.contains(hash)).collect();
-        if let (Some(store), false) = (&self.store, unseen.is_empty()) {
-            let roads = store.tx_roads(&unseen)?;
-            let stored = unseen.iter().zip(roads);
-            receipted.extend(stored.filter_map(|(hash, road)| {
-                road.is_some_and(|road| road < self.next).then_some(*hash)
-            }));
-        }
-        output.drop_receipted(|hash| receipted.contains(hash));
-        Ok(())
-    }
-
     /// Whether `sender`'s balance after the executed roads covers `cost`,
     /// read as execution and admission read it.
     fn pays(
@@ -1222,6 +1204,7 @@ impl Chain {
             routes: self.routes.clone(),
             published: self.published.clone(),
             senders: self.senders.clone(),
+            recovering: self.recovering.clone(),
         }
     }
 
@@ -1751,6 +1734,7 @@ async fn run() -> std::result::Result<(), String> {
         first_road,
         length: epoch_length,
     };
+    let recoverer = recoverer()?;
     let mut chain = Chain {
         engine: if sequential {
             Box::new(Sequential)
@@ -1782,7 +1766,8 @@ async fn run() -> std::result::Result<(), String> {
         senders: Arc::default(),
         snapshots: None,
         sealer: sealer()?,
-        recoverer: recoverer()?,
+        recovering: Recovering::new(recoverer.clone()),
+        recoverer,
     };
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
@@ -2319,6 +2304,9 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
         // The road executed ahead on the state the last one left, and the
         // error that the stream ended with after it.
         let (mut ahead, mut failed) = (None, None);
+        // When the lane blocks of each road fetched and not yet executed were
+        // created, in road order.
+        let mut executing = VecDeque::new();
         loop {
             let awaits = {
                 let chain = rpc.chain();
@@ -2355,14 +2343,14 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                         METRICS.unserved_road.store(0, Relaxed);
                     }
                     let road = road.ok_or_else(|| invalid("road stream ended"))??;
-                    let road = keep_proving(rpc, road);
+                    let road = keep_proving(rpc, road, &mut executing);
                     rpc.chain().plan(road)
                 }
             };
             // A road already decoded executes while this one is hashed; one
             // still to come does not hold this one back.
             let next = match roads.try_recv() {
-                Ok(Ok(road)) => Some(keep_proving(rpc, road)),
+                Ok(Ok(road)) => Some(keep_proving(rpc, road, &mut executing)),
                 Ok(Err(e)) => {
                     failed = Some(e.into());
                     None
@@ -2376,6 +2364,11 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 if let Err(halt) = chain.extend(sealed) {
                     break 'extend Some(halt);
                 }
+                let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                let created = executing.pop_front().unwrap_or_default();
+                METRICS
+                    .execute_latency
+                    .observe(&created, now.unwrap_or_default());
                 chain.settle()?;
                 while chain.signed.len() < QUEUED_APP_QCS {
                     match rx.try_recv() {
@@ -2530,6 +2523,38 @@ mod tests {
                 format!("road 7 timestamp {seconds}s {nanos}ns out of range")
             );
         }
+    }
+
+    #[test]
+    fn times_each_lane_block_from_its_creation_not_the_road() {
+        use seth_p2p::autobahn::{Payload, Timestamp};
+        let at = |seconds, nanos| Timestamp {
+            seconds: Some(seconds),
+            nanos: Some(nanos),
+        };
+        let block = |created_at| seth_p2p::autobahn::Block {
+            header: None,
+            payload: Some(Payload {
+                created_at,
+                ..Default::default()
+            }),
+        };
+        let road = RoadBlock {
+            road: seth_p2p::verify::Road {
+                header: seth_p2p::autobahn::RoadBlockHeader {
+                    timestamp: Some(at(9, 0)),
+                    ..Default::default()
+                },
+                hash: [0; 32],
+                header_hashes: Vec::new(),
+            },
+            qc: Default::default(),
+            blocks: vec![block(Some(at(1, 5))), block(Some(at(2, 0)))],
+        };
+        assert_eq!(
+            lane_created(&road),
+            [Duration::new(1, 5), Duration::new(2, 0)]
+        );
     }
 
     #[test]
@@ -3386,6 +3411,7 @@ mod tests {
 
     /// A chain at road 9 that executed roads 6 to 8 and checked up to road 6.
     fn chain() -> Chain {
+        let recoverer = recoverer().unwrap();
         Chain {
             engine: Box::new(Sequential),
             network: Network::giga_testnet_0(1),
@@ -3425,7 +3451,8 @@ mod tests {
             senders: Arc::default(),
             snapshots: None,
             sealer: sealer().unwrap(),
-            recoverer: recoverer().unwrap(),
+            recovering: Recovering::new(recoverer.clone()),
+            recoverer,
             saved: 0,
             saved_checked: 0,
             saving: None,
@@ -4358,85 +4385,6 @@ mod tests {
         fn sync(&self) -> storage::Result<()> {
             Ok(())
         }
-    }
-
-    /// A history whose every read fails.
-    struct Unreadable;
-
-    impl History for Unreadable {
-        fn record(&self, _: &[Arc<Road>], _: u64) -> storage::Result<()> {
-            Ok(())
-        }
-        fn merge(&self, _: u64) -> storage::Result<bool> {
-            Ok(false)
-        }
-        fn road(&self, _: u64) -> storage::Result<Option<Road>> {
-            Err("unreadable".into())
-        }
-        fn road_by_hash(&self, _: &[u8; 32]) -> storage::Result<Option<Road>> {
-            Err("unreadable".into())
-        }
-        fn first(&self) -> storage::Result<Option<u64>> {
-            Err("unreadable".into())
-        }
-        fn tx(&self, _: &[u8; 32]) -> storage::Result<Option<(Road, usize)>> {
-            Err("unreadable".into())
-        }
-        fn sync(&self) -> storage::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// A failed history read is not taken as a hash without a receipt, so a
-    /// repeated stale transaction cannot replace its earlier receipt.
-    #[test]
-    fn a_failed_history_read_is_an_error() {
-        use alloy_primitives::TxKind;
-
-        // The second transaction reuses the first one's nonce, so it is stale.
-        let sealed = |chain: &Chain| {
-            let gas_price = u128::from(seth_rpc::GAS_PRICE);
-            let key = k256::ecdsa::SigningKey::from_slice(&[1; 32]).unwrap();
-            let tx = |gas_limit| {
-                let tx = alloy_consensus::TxEip1559 {
-                    chain_id: chain.network.evm.chain_id,
-                    gas_limit,
-                    max_fee_per_gas: gas_price,
-                    max_priority_fee_per_gas: gas_price,
-                    to: TxKind::Call(Address::ZERO),
-                    ..Default::default()
-                };
-                sign_eip1559(&key, tx)
-            };
-            let block = Block {
-                height: chain.next,
-                timestamp: 1_700_000_000,
-                prevrandao: [0; 32],
-                hash: [9; 32],
-                txs: vec![tx(21_000), tx(22_000)],
-            };
-            chain
-                .seal(chain.plan(decode(&chain.network, block)), None)
-                .0
-        };
-        let mut readable = chain();
-        readable.network.gas_limit = 30_000_000;
-        readable.extend(sealed(&readable)).unwrap();
-        let receipts = &readable.head.as_ref().unwrap().receipts;
-        assert_eq!(
-            receipts.iter().map(|r| r.gas_used == 0).collect::<Vec<_>>(),
-            [false, true]
-        );
-
-        let temp = tempfile::tempdir().unwrap();
-        let state = RedbStore::open(temp.path(), Retention::ALL).unwrap().0;
-        let mut chain = chain();
-        chain.network.gas_limit = 30_000_000;
-        chain.store = Some(Arc::new(storage::Split(state, Unreadable)));
-        let next = chain.next;
-        assert!(matches!(chain.extend(sealed(&chain)), Err(Halt::Fatal(_))));
-        assert!(chain.head.is_none());
-        assert_eq!(chain.next, next);
     }
 
     #[tokio::test(flavor = "multi_thread")]

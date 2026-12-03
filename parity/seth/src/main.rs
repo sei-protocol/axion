@@ -3,7 +3,7 @@
 
 use serde_json::{json, Value};
 use seth_blockstm::BlockStm;
-use seth_conformance::{evm_only_input, receipted_tx_hashes};
+use seth_conformance::evm_only_input;
 use seth_engine::{Engine, Sequential};
 use seth_executor::{execute_block_with, BlockOutput, FlatState, Receipt};
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX};
@@ -68,14 +68,13 @@ fn main() -> ExitCode {
 
 fn run(engine: &dyn Engine, input: &Value) -> Result<Value, String> {
     let (mut state, block, chain) = evm_only_input(input)?;
-    let receipted = receipted_tx_hashes(input)?;
     Ok(
         match execute_block_with(engine, &mut state, &block, &chain) {
-            Ok(mut output) => json!({
+            Ok(output) => json!({
                 "valid": true,
                 "gas_used": output.gas_used,
                 "post_state": post_state(&state).map_err(|e| e.to_string())?,
-                "receipts": receipts(&mut output, block.txs.len(), &receipted),
+                "receipts": receipts(&output, block.txs.len()),
             }),
             Err(error) => json!({ "valid": false, "error": format!("{error:?}") }),
         },
@@ -120,11 +119,10 @@ fn hex0x(bytes: impl AsRef<[u8]>) -> String {
 }
 
 /// One entry per transaction: its receipt, or null when it has none.
-fn receipts(output: &mut BlockOutput, txs: usize, receipted: &[[u8; 32]]) -> Vec<Value> {
-    output.drop_receipted(|hash| receipted.contains(hash));
+fn receipts(output: &BlockOutput, txs: usize) -> Vec<Value> {
     let mut receipts = vec![Value::Null; txs];
-    for r in &output.receipts {
-        receipts[r.tx_index as usize] = receipt(r);
+    for (r, &position) in output.receipts.iter().zip(&output.txs) {
+        receipts[position] = receipt(r);
     }
     receipts
 }

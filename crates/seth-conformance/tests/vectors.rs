@@ -16,6 +16,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     env, fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 fn decimal(value: &Value) -> Result<U256, String> {
@@ -446,6 +447,25 @@ fn json_u64(value: &Value) -> Result<u64, String> {
 
 /// Executes the case's roads in order, each on the registry the roads before
 /// it left, and compares the row the last road writes.
+fn check_genesis_autobahn(case: &Value) -> Result<(), String> {
+    use seth_giga::autobahn_params::AutobahnParams;
+    let genesis = case["input"]["genesis"].as_str().ok_or("genesis")?;
+    let output = &case["output"];
+    let got = AutobahnParams::parse(genesis.as_bytes()).ok();
+    let want = match output["valid"].as_bool() {
+        Some(false) => None,
+        _ => Some(AutobahnParams {
+            view_timeout: Duration::from_nanos(json_u64(&output["view_timeout"])?),
+            min_road_block_interval: Duration::from_nanos(json_u64(
+                &output["min_road_block_interval"],
+            )?),
+            epoch_length: json_u64(&output["epoch_length"])?,
+            lane_block_interval: Duration::from_nanos(json_u64(&output["lane_block_interval"])?),
+        }),
+    };
+    (got == want).then_some(()).ok_or(format!("got {got:?}"))
+}
+
 fn check_epoch_registry(case: &Value) -> Result<(), String> {
     let input = &case["input"];
     let weights = |keys: &Value, weights: &Value| -> Result<Vec<([u8; 32], u64)>, String> {
@@ -940,7 +960,9 @@ fn check_road_parent(case: &Value) -> Result<(), String> {
     };
     let header = road_header(&input["header"])?;
     let valid = case["output"]["valid"].as_bool().ok_or("valid missing")?;
-    match seth_p2p::verify::check_parent(&header, &ep, parent.as_ref()) {
+    let checked = seth_p2p::verify::road_header(&header)
+        .and_then(|h| seth_p2p::verify::check_parent(&h, &ep, parent.as_ref()));
+    match checked {
         Ok(()) if valid => Ok(()),
         Err(_) if !valid => Ok(()),
         got => Err(format!("got {got:?}")),
@@ -1107,6 +1129,7 @@ fn vectors() {
                 }
                 "02" if stem == "02-epoch-registry" => check_epoch_registry(case),
                 "02" if stem == "02-execution-hash" => check_execution_hash(case),
+                "02" if stem == "02-genesis-autobahn" => check_genesis_autobahn(case),
                 "02" if stem == "02-messages" => check_message(case),
                 "02" if stem == "02-road-parent" => check_road_parent(case),
                 "02" if stem == "02-timestamp" => check_timestamp(case),

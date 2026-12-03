@@ -712,11 +712,7 @@ impl Consensus {
                 pqc.vote.as_ref().unwrap().header.clone().unwrap(),
                 Vec::new(),
             ),
-            None => match self.build(now, lane_qcs)? {
-                // Only a new chain's first road may advance no lane.
-                (_, qcs) if qcs.is_empty() && self.committed.is_some() => return Ok(None),
-                built => built,
-            },
+            None => self.build(now, lane_qcs)?,
         };
         let msg = Proposal {
             header: Some(header),
@@ -732,23 +728,6 @@ impl Consensus {
                 msg: Some(msg),
             }),
         }))
-    }
-
-    /// Whether the current view has a road to decide: the first road, a
-    /// prepared one to propose again, or a LaneQC in `lane_qcs` that advances
-    /// a lane.
-    pub fn has_work(&self, lane_qcs: &HashMap<[u8; 32], LaneQc>) -> bool {
-        let Some(committed) = self.committed_header() else {
-            return true;
-        };
-        let prepared = self.inner.timeout_qc.as_ref();
-        prepared.is_some_and(|q| q.latest_prepare_qc.is_some())
-            || self.epoch.committee.members().iter().any(|m| {
-                let first = lane_range(Some(committed), (m.key, m.joined)).map(|(_, f, _)| f);
-                lane_qcs
-                    .get(&m.key)
-                    .is_some_and(|qc| first.is_ok_and(|f| advances(f, qc)))
-            })
     }
 
     /// A new road header extending each lane to its LaneQC, as far as a
@@ -995,11 +974,6 @@ mod tests {
             assert_eq!((first, next, last), (0, 1, block_header_hash(&h).unwrap()));
         }
         assert!(net.nodes.iter().all(|n| n.view().index == 11));
-        let l = net.leader();
-        assert!(net.nodes[l]
-            .propose(now(), &HashMap::new())
-            .unwrap()
-            .is_none());
     }
 
     #[test]
@@ -1020,13 +994,11 @@ mod tests {
     }
 
     #[test]
-    fn has_work_while_a_road_has_something_to_decide() {
+    fn a_road_after_the_first_may_advance_no_lane() {
         let mut net = Net::new();
-        assert!(net.nodes[0].has_work(&HashMap::new()), "the first road");
         net.propose(&HashMap::new(), &ALL);
-        assert!(!net.nodes[0].has_work(&HashMap::new()));
-        net.time_out(&ALL);
-        assert!(!net.nodes[0].has_work(&HashMap::new()), "nothing prepared");
+        net.propose(&HashMap::new(), &ALL);
+        assert!(net.committed.iter().all(|c| c.len() == 2));
     }
 
     #[test]

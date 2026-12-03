@@ -667,13 +667,11 @@ impl Chain {
 
     /// Saves the state as it is now, at once or as soon as the running save
     /// finishes, so a snapshot of this road never waits for that save.
-    fn start_snapshot_save(&mut self) -> std::result::Result<(), Halt> {
-        self.finish_save(false)?;
+    fn start_snapshot_save(&mut self) {
         match self.saving {
             None => self.start_save(),
             Some(_) => self.queued = self.freeze_save(),
         }
-        Ok(())
     }
 
     /// Freezes the state for a save, if the chain has a store.
@@ -2492,7 +2490,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             {
                 let mut chain = rpc.chain_mut();
                 if chain.snapshot_due() {
-                    chain.start_snapshot_save()?;
+                    chain.start_snapshot_save();
                 } else if chain.save_due() {
                     chain.start_save();
                 }
@@ -4608,7 +4606,7 @@ mod tests {
         chain.state.apply(chain.next, &writes).unwrap();
         chain.next = every + 1;
         assert!(chain.snapshot_due());
-        chain.start_snapshot_save().unwrap();
+        chain.start_snapshot_save();
         assert!(
             chain.queued.is_some(),
             "the snapshot waited for the running save"

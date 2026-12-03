@@ -41,10 +41,10 @@ struct Shared {
 
 #[derive(Default)]
 struct Queue {
-    waiting: Vec<Road>,
-    writing: Arc<[Road]>,
+    waiting: Vec<Arc<Road>>,
+    writing: Arc<[Arc<Road>]>,
     /// The writes of roads recorded and not indexed yet, oldest first.
-    unindexed: VecDeque<Arc<[Road]>>,
+    unindexed: VecDeque<Arc<[Arc<Road>]>>,
     unindexed_roads: usize,
     keep_from: u64,
     /// Roads queued, recorded, recorded durably and indexed since the
@@ -66,7 +66,10 @@ impl Queue {
     /// The roads queued and not indexed yet, oldest first.
     fn roads(&self) -> impl DoubleEndedIterator<Item = &Road> {
         let unindexed = self.unindexed.iter().flat_map(|roads| roads.iter());
-        unindexed.chain(self.writing.iter()).chain(&self.waiting)
+        unindexed
+            .chain(self.writing.iter())
+            .chain(&self.waiting)
+            .map(|road| &**road)
     }
 }
 
@@ -98,7 +101,7 @@ impl Recorder {
     }
 
     /// Queues `road` to be recorded, keeping the roads from `keep_from` on.
-    pub fn push(&self, road: Road, keep_from: u64) -> Result<()> {
+    pub fn push(&self, road: Arc<Road>, keep_from: u64) -> Result<()> {
         let mut queue = self.shared.lock();
         if queue.full() {
             let started = Instant::now();
@@ -191,7 +194,7 @@ impl Recorder {
         let found = queue
             .roads()
             .rev()
-            .find_map(|road| matches(road).map(|found| (road.clone(), found)));
+            .find_map(|road| matches(road).map(|found| (Road::clone(road), found)));
         found
     }
 }
@@ -255,7 +258,7 @@ impl Shared {
             if queue.failed.is_some() || queue.waiting.is_empty() && queue.stopped {
                 return;
             }
-            let roads: Arc<[Road]> = mem::take(&mut queue.waiting).into();
+            let roads: Arc<[Arc<Road>]> = mem::take(&mut queue.waiting).into();
             queue.writing = roads.clone();
             let keep_from = queue.keep_from;
             drop(queue);
@@ -296,7 +299,7 @@ impl Shared {
     /// so far durable.
     fn record(
         history: &dyn History,
-        roads: &[Road],
+        roads: &[Arc<Road>],
         keep_from: u64,
         unsynced: &mut u64,
     ) -> Result<bool> {
@@ -342,7 +345,7 @@ impl Shared {
             if queue.failed.is_some() || queue.unindexed.is_empty() && queue.written {
                 return;
             }
-            let batches: Vec<Arc<[Road]>> = queue.unindexed.iter().cloned().collect();
+            let batches: Vec<Arc<[Arc<Road>]>> = queue.unindexed.iter().cloned().collect();
             // The index is made durable only up to roads the history holds
             // durably, so it never indexes a road a crash loses.
             let durable = queue.indexed + queue.unindexed_roads as u64 <= queue.synced;
@@ -372,7 +375,7 @@ impl Shared {
     /// `durable` says the history holds them durably.
     fn index_step(
         history: &dyn History,
-        batches: &[Arc<[Road]>],
+        batches: &[Arc<[Arc<Road>]>],
         merging: &mut bool,
         unsynced: &mut u64,
         durable: bool,
@@ -411,7 +414,7 @@ mod tests {
     struct Panicking;
 
     impl History for Panicking {
-        fn record(&self, _: &[Road], _: u64) -> Result<()> {
+        fn record(&self, _: &[Arc<Road>], _: u64) -> Result<()> {
             panic!("recording");
         }
         fn merge(&self, _: u64) -> Result<bool> {
@@ -444,12 +447,12 @@ mod tests {
     }
 
     impl History for HeldIndex {
-        fn record(&self, roads: &[Road], _: u64) -> Result<()> {
+        fn record(&self, roads: &[Arc<Road>], _: u64) -> Result<()> {
             *self.recorded.lock().unwrap() += roads.len() as u64;
             self.changed.notify_all();
             Ok(())
         }
-        fn index(&self, _: &[Road]) -> Result<()> {
+        fn index(&self, _: &[Arc<Road>]) -> Result<()> {
             let mut let_index = self.let_index.lock().unwrap();
             while !*let_index {
                 let_index = self.let_go.wait(let_index).unwrap();
@@ -508,7 +511,7 @@ mod tests {
                         number,
                         ..crate::history::tests::road(1 + number % 255)
                     };
-                    recorder.push(road, 0).unwrap();
+                    recorder.push(Arc::new(road), 0).unwrap();
                 }
             })
         };
@@ -535,7 +538,9 @@ mod tests {
         let history = Arc::new(HeldIndex::default());
         let recorder = Recorder::spawn(history.clone(), true);
         let let_go = LetGo(history.clone());
-        recorder.push(crate::history::tests::road(1), 0).unwrap();
+        recorder
+            .push(Arc::new(crate::history::tests::road(1)), 0)
+            .unwrap();
         let mut recorded = history.recorded.lock().unwrap();
         while *recorded == 0 {
             recorded = history.changed.wait(recorded).unwrap();
@@ -560,9 +565,13 @@ mod tests {
     #[test]
     fn a_panicked_writer_fails_recording() {
         let recorder = Recorder::spawn(Arc::new(Panicking), true);
-        recorder.push(crate::history::tests::road(1), 0).unwrap();
+        recorder
+            .push(Arc::new(crate::history::tests::road(1)), 0)
+            .unwrap();
         let flushed = recorder.flush().unwrap_err();
         assert_eq!(flushed.to_string(), "the recorder stopped");
-        assert!(recorder.push(crate::history::tests::road(1), 0).is_err());
+        assert!(recorder
+            .push(Arc::new(crate::history::tests::road(1)), 0)
+            .is_err());
     }
 }

@@ -82,12 +82,12 @@ pub trait History: Send + Sync {
     /// Records executed `roads` and drops the roads below `keep_from`. The
     /// records may stay in memory until [`History::sync`]; one lost in a
     /// crash is recorded again when its road executes again.
-    fn record(&self, roads: &[Road], keep_from: u64) -> Result<()>;
+    fn record(&self, roads: &[Arc<Road>], keep_from: u64) -> Result<()>;
 
     /// Indexes the transactions of recorded `roads` by hash, skipping those
     /// already indexed. Until a road is indexed, [`History::tx`] does not
     /// find its transactions.
-    fn index(&self, _roads: &[Road]) -> Result<()> {
+    fn index(&self, _roads: &[Arc<Road>]) -> Result<()> {
         Ok(())
     }
 
@@ -187,11 +187,11 @@ impl<S: State, H: Send + Sync> State for Split<S, H> {
 }
 
 impl<S: Send + Sync, H: History> History for Split<S, H> {
-    fn record(&self, roads: &[Road], keep_from: u64) -> Result<()> {
+    fn record(&self, roads: &[Arc<Road>], keep_from: u64) -> Result<()> {
         self.1.record(roads, keep_from)
     }
 
-    fn index(&self, roads: &[Road]) -> Result<()> {
+    fn index(&self, roads: &[Arc<Road>]) -> Result<()> {
         self.1.index(roads)
     }
 

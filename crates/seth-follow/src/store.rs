@@ -473,7 +473,7 @@ impl State for RedbState {
 }
 
 impl History for RedbHistory {
-    fn record(&self, roads: &[Road], keep_from: u64) -> Result<()> {
+    fn record(&self, roads: &[Arc<Road>], keep_from: u64) -> Result<()> {
         let mut txn = begin_write(&self.db)?;
         txn.set_durability(Durability::None)?;
         let mut bytes = 0;
@@ -498,7 +498,7 @@ impl History for RedbHistory {
         Ok(())
     }
 
-    fn index(&self, roads: &[Road]) -> Result<()> {
+    fn index(&self, roads: &[Arc<Road>]) -> Result<()> {
         let mut txn = begin_write(&self.index)?;
         txn.set_durability(Durability::None)?;
         let from = indexed(&txn)?;
@@ -1369,7 +1369,7 @@ mod tests {
     use std::env;
 
     use super::*;
-    use crate::history::tests::road;
+    use crate::history::tests::{road, shared};
     use crate::recorder::Recorder;
 
     #[test]
@@ -1552,8 +1552,9 @@ mod tests {
     /// Records `roads`, indexes them and syncs the index, dropping pruned
     /// roads' tables.
     fn put(history: &RedbHistory, roads: &[Road], keep_from: u64) -> Result<()> {
-        history.record(roads, keep_from)?;
-        history.index(roads)?;
+        let roads = shared(roads);
+        history.record(&roads, keep_from)?;
+        history.index(&roads)?;
         history.sync_index()
     }
 
@@ -1593,7 +1594,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let history = RedbHistory::open(dir.path(), Retention::ALL).unwrap();
         let old: Vec<_> = (2..=5).map(road).collect();
-        history.record(&old, 0).unwrap();
+        history.record(&shared(&old), 0).unwrap();
         let txn = history.db.begin_write().unwrap();
         let mut spans = Vec::new();
         let keys = old.iter().flat_map(|road| {
@@ -1633,7 +1634,7 @@ mod tests {
             history.sync().unwrap();
             history.sync_index().unwrap();
             // Recorded durably, and killed before indexing.
-            history.record(&roads[4..], 0).unwrap();
+            history.record(&shared(&roads[4..]), 0).unwrap();
             history.sync().unwrap();
             std::process::abort();
         }
@@ -1699,7 +1700,7 @@ mod tests {
             history.sync().unwrap();
             history.sync_index().unwrap();
             // Roads and merged keys after the last sync, so never durable.
-            let next = [road(number + 1)];
+            let next = shared(&[road(number + 1)]);
             history.record(&next, 0).unwrap();
             history.index(&next).unwrap();
             history.merge(1).unwrap();
@@ -2189,7 +2190,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let store = RedbStore::open(&dir, Retention::ALL).unwrap();
-        store.record(&[road(2), road(3)], 0).unwrap();
+        store.record(&shared(&[road(2), road(3)]), 0).unwrap();
         // A road an older follower recorded beside the state.
         let txn = store.0 .0.begin_write().unwrap();
         txn.open_table(ROADS)

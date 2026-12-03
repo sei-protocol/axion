@@ -3,6 +3,8 @@
 //!
 //! `ceiling <dirs> <road sizes> <threads>`, each a comma-separated list. Each
 //! dir holds `genesis.txt` and `txs.bin` from sei-load's offline generator.
+//! Generate CLOB orders with a 1,000,000 gas limit: a new slot costs 72,000
+//! gas, so at 200,000 each order runs out of gas.
 //! `SEQUENTIAL` runs without Block-STM and `MIN_GAS` overrides the gas floor.
 //! `PIPELINE=n` seals each road on `n` more threads while the next executes;
 //! `seal` is the time sealing took, and `wait` the part of it execution

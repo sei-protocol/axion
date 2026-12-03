@@ -1260,12 +1260,6 @@ fn fail_read<T>(e: impl std::fmt::Display) -> Option<T> {
 /// to 16 threads, the CPUs a validator's pod requests.
 const EXEC_THREADS: usize = 16;
 
-/// The most Tokio workers unless `TOKIO_WORKER_THREADS` says otherwise.
-/// Networking, RPC and admission run at default priority, so a worker per CPU
-/// on a large budget competes with the bulk pools for the cores; consensus
-/// keeps its own thread either way.
-const TOKIO_THREADS: usize = 16;
-
 /// Logs to stdout at the levels `RUST_LOG` names, by default Seth's own at
 /// info and other crates' at warn.
 fn init_logs() -> std::result::Result<(), String> {
@@ -1295,7 +1289,7 @@ fn main() -> ExitCode {
     }
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     if env::var_os("TOKIO_WORKER_THREADS").is_none() {
-        runtime.worker_threads(cpus::budget().min(TOKIO_THREADS));
+        runtime.worker_threads(cpus::budget());
     }
     let runtime = match runtime.enable_all().build() {
         Ok(runtime) => runtime,

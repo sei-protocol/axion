@@ -30,7 +30,7 @@ This document describes Seth at commit `dd80706b` and compares it with seid at s
 
 | Pool | Threads | Priority | Work |
 | --- | --- | --- | --- |
-| Tokio | min(budget, 16), or `TOKIO_WORKER_THREADS` | default | Networking, consensus, RPC, admission, road sync |
+| Tokio | budget, or `TOKIO_WORKER_THREADS` | default | Networking, consensus, RPC, admission, road sync |
 | `exec-*` (global Rayon) | min(budget, 16), or `RAYON_NUM_THREADS` | nice 19 | Execution, Block-STM workers, nonce reads for ordering |
 | `seal-*` | max(budget / 8, min(budget, 8)), or `SETH_SEAL_THREADS` | nice 19 | Lattice hash and receipts of road N while road N+1 executes |
 | `recover-*` | max(budget / 4, min(budget, 8)), or `SETH_RECOVER_THREADS` | nice 19 | Decoding and sender recovery of roads ahead of execution |

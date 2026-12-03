@@ -189,7 +189,10 @@ fn follow_bench() {
                 None => match roads.recv() {
                     Ok(road) => {
                         s.wait += started.elapsed();
-                        chain.plan(road)
+                        let t = Instant::now();
+                        let planned = chain.plan(road);
+                        s.seal += t.elapsed();
+                        planned
                     }
                     Err(_) => break,
                 },
@@ -221,6 +224,12 @@ fn follow_bench() {
             n += chain.head.as_ref().map_or(0, |r| r.txs.len());
             roads_run += 1;
         }
+        let t = Instant::now();
+        if let Some(recorder) = &chain.recorder {
+            recorder.flush().unwrap();
+        }
+        chain.finish_save(true).map_err(|_| "save").unwrap();
+        s.save += t.elapsed();
         let secs = all.elapsed().as_secs_f64();
         let nanos = |m: &std::sync::atomic::AtomicU64| Duration::from_nanos(m.swap(0, Relaxed));
         let (plan_d, seal_d, apply_d) = (

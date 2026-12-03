@@ -218,7 +218,7 @@ struct Chain {
     state: FlatState,
     tip: Tip,
     /// Road `next - 1` as the RPC serves it, if it executed or was recorded.
-    head: Option<Road>,
+    head: Option<Arc<Road>>,
     next: u64,
     /// The road this run started executing from.
     started: u64,
@@ -368,7 +368,7 @@ impl Chain {
             (self.next, self.checked, self.tip) = (next, checked, tip);
             (self.computed, self.state, self.saved) = (computed, state, next - 1);
             self.published.reset(&self.state, next);
-            self.head = store.road(next - 1)?;
+            self.head = store.road(next - 1)?.map(Arc::new);
         }
         Ok(())
     }
@@ -464,7 +464,7 @@ impl Chain {
             receipts,
         };
         self.tip = executed.tip;
-        drop_apart((output, self.head.replace(road)));
+        drop_apart((output, self.head.replace(Arc::new(road))));
         self.computed.insert(
             index,
             Computed {
@@ -489,7 +489,7 @@ impl Chain {
     /// The last executed road to record for the RPC's history, with its
     /// recorder and the first road to keep. It is queued once the chain is
     /// released, as the recorder may wait for room.
-    fn head_record(&self) -> Option<(Arc<Recorder>, Road, u64)> {
+    fn head_record(&self) -> Option<(Arc<Recorder>, Arc<Road>, u64)> {
         let (Some(recorder), Some(road)) = (&self.recorder, &self.head) else {
             return None;
         };
@@ -2518,7 +2518,7 @@ fn log_rejected(road: u64, txs: usize, output: &BlockOutput, gas_limit: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::tests::road;
+    use crate::history::tests::{road, shared};
     use crate::storage::{History, Retention, State};
     use crate::store::RedbStore;
     use seth_giga::block::decode;
@@ -2790,7 +2790,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let store = RedbStore::open(&dir, Retention::ALL).unwrap();
-        store.record(&[road(7)], 0).unwrap();
+        store.record(&shared(&[road(7)]), 0).unwrap();
         let mut chain = chain();
         chain.store = Some(Arc::new(store));
         let reads = || {
@@ -3473,7 +3473,9 @@ mod tests {
         // Road 12 was recorded before a restart that resumed at road 9.
         let (eight, twelve) = (road(8), road(12));
         for road in [&road(7), &eight, &twelve] {
-            store.record(std::slice::from_ref(road), 0).unwrap();
+            store
+                .record(&shared(std::slice::from_ref(road)), 0)
+                .unwrap();
         }
         let mut chain = chain();
         (chain.store, chain.network.gas_limit) =
@@ -3866,7 +3868,7 @@ mod tests {
 
         let mut chain = chain();
         let head = road(8);
-        chain.head = Some(head.clone());
+        chain.head = Some(Arc::new(head.clone()));
         assert_eq!(chain.head().timestamp, head.timestamp);
         assert_eq!(chain.block(8).as_deref(), Some(&head));
         assert_eq!(chain.block_by_hash(&head.hash).as_deref(), Some(&head));
@@ -4360,7 +4362,7 @@ mod tests {
     struct Held(Mutex<std::sync::mpsc::Receiver<()>>);
 
     impl History for Held {
-        fn record(&self, _: &[Road], _: u64) -> storage::Result<()> {
+        fn record(&self, _: &[Arc<Road>], _: u64) -> storage::Result<()> {
             let _ = self.0.lock().unwrap().recv();
             Ok(())
         }
@@ -4388,7 +4390,7 @@ mod tests {
     struct Unreadable;
 
     impl History for Unreadable {
-        fn record(&self, _: &[Road], _: u64) -> storage::Result<()> {
+        fn record(&self, _: &[Arc<Road>], _: u64) -> storage::Result<()> {
             Ok(())
         }
         fn merge(&self, _: u64) -> storage::Result<bool> {
@@ -4476,7 +4478,7 @@ mod tests {
         chain.store = Some(store.clone());
         chain.recorder = Some(recorder.clone());
         let saved = chain.saved;
-        recorder.push(road(chain.next - 1), 0).unwrap();
+        recorder.push(Arc::new(road(chain.next - 1)), 0).unwrap();
         let rpc = Rpc::new(chain);
         save_head(&rpc, Some(Instant::now())).await.unwrap();
         assert!(
@@ -4519,7 +4521,7 @@ mod tests {
         let mut chain = chain();
         chain.store = Some(store.clone());
         chain.recorder = Some(recorder.clone());
-        recorder.push(road(chain.next - 1), 0).unwrap();
+        recorder.push(Arc::new(road(chain.next - 1)), 0).unwrap();
         chain.start_save();
         let head = chain.next;
         let rpc = Rpc::new(chain);
@@ -4553,7 +4555,7 @@ mod tests {
         let (due, sealed) = upgrade_due(&mut chain);
         chain.store = Some(store.clone());
         chain.recorder = Some(recorder.clone());
-        recorder.push(road(chain.next - 1), 0).unwrap();
+        recorder.push(Arc::new(road(chain.next - 1)), 0).unwrap();
         let (head, tip) = (chain.next, chain.tip);
         let rpc = Rpc::new(chain);
         let halted = tokio::spawn({
@@ -4665,7 +4667,7 @@ mod tests {
         let roads: Vec<_> = (2..=5).map(road).collect();
         for road in &roads {
             store
-                .record(std::slice::from_ref(road), road.number)
+                .record(&shared(std::slice::from_ref(road)), road.number)
                 .unwrap();
         }
         for road in &roads {
@@ -4698,7 +4700,7 @@ mod tests {
                 ..road(seed)
             };
             let store = RedbStore::open(&dir, Retention::ALL).unwrap();
-            store.record(&[road], 0).unwrap();
+            store.record(&shared(&[road]), 0).unwrap();
         };
         record(1, 1);
         record(2, 4_320_000);
@@ -4721,7 +4723,7 @@ mod tests {
         let before = recorded();
         let roads: Vec<_> = (2..=5).map(road).collect();
         for road in &roads {
-            recorder.push(road.clone(), 4).unwrap();
+            recorder.push(Arc::new(road.clone()), 4).unwrap();
             // Roads below 4 may be pruned as soon as they are written.
             if road.number >= 4 {
                 assert!(
@@ -4762,17 +4764,17 @@ mod tests {
             chain.recorder = Some(recorder.clone());
             // Sixteen roads, which the recorder makes durable itself.
             for number in 2..=17 {
-                recorder.push(road(number), 0).unwrap();
+                recorder.push(Arc::new(road(number)), 0).unwrap();
             }
             recorder.flush().unwrap();
             if env::var_os(SAVE).is_some() {
                 // Roads only the save makes durable.
                 for number in 18..=20 {
-                    recorder.push(road(number), 0).unwrap();
+                    recorder.push(Arc::new(road(number)), 0).unwrap();
                 }
                 chain.save().unwrap();
             }
-            recorder.push(road(21), 0).unwrap();
+            recorder.push(Arc::new(road(21)), 0).unwrap();
             recorder.flush().unwrap();
             std::process::abort();
         }

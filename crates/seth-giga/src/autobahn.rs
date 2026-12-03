@@ -5,7 +5,10 @@ use std::{error::Error, fmt};
 
 use alloy_primitives::{hex, Address, U256};
 use serde_json::Value;
-use seth_engine::{Env, HookError, NativeCall, NativeOutcome, NativeState, Natives};
+use seth_engine::{
+    Env, HookError, NativeCall, NativeOutcome, NativeState, Natives, HISTORY_STORAGE_ADDRESS,
+    HISTORY_STORAGE_CODE,
+};
 
 /// The reason an `autobahn.json` did not yield a valid EVM chain ID.
 #[derive(Debug)]
@@ -66,6 +69,8 @@ pub enum AllocError {
     Balance { address: String, value: Value },
     /// Two allocation keys decoded to the same address.
     Repeated(Address),
+    /// An allocation key was a protocol account, which every chain sets up.
+    ProtocolAccount(Address),
 }
 
 impl fmt::Display for AllocError {
@@ -80,6 +85,9 @@ impl fmt::Display for AllocError {
                 write!(f, "evm_alloc: bad balance {value} for {address}")
             }
             Self::Repeated(address) => write!(f, "evm_alloc: {address} is repeated"),
+            Self::ProtocolAccount(address) => {
+                write!(f, "evm_alloc: {address} is a protocol account")
+            }
         }
     }
 }
@@ -162,6 +170,9 @@ impl Alloc {
             let Some(parsed) = parse_address(&address) else {
                 return Err(AllocError::Address(address));
             };
+            if parsed == HISTORY_STORAGE_ADDRESS {
+                return Err(AllocError::ProtocolAccount(parsed));
+            }
             let Some(amount) = parse_balance(&balance) else {
                 return Err(AllocError::Balance {
                     address,
@@ -223,13 +234,15 @@ fn parse_balance(v: &Value) -> Option<U256> {
     U256::from_str_radix(digits, 16).ok()
 }
 
-/// `natives`, with `alloc` credited before their begin-block work.
-pub struct Credited<'a> {
-    pub alloc: &'a Alloc,
+/// `natives`, with the protocol accounts set up and `alloc` credited before
+/// their begin-block work at a chain's initial height.
+pub struct Genesis<'a> {
+    pub protocol_accounts: bool,
+    pub alloc: Option<&'a Alloc>,
     pub natives: &'a dyn Natives,
 }
 
-impl Natives for Credited<'_> {
+impl Natives for Genesis<'_> {
     fn addresses(&self) -> &[Address] {
         self.natives.addresses()
     }
@@ -243,7 +256,11 @@ impl Natives for Credited<'_> {
     }
 
     fn begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
-        for (address, balance) in &self.alloc.balances {
+        if self.protocol_accounts {
+            state.set_nonce(HISTORY_STORAGE_ADDRESS, 1);
+            state.set_code(HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE.into());
+        }
+        for (address, balance) in self.alloc.iter().flat_map(|alloc| &alloc.balances) {
             state.add_balance(*address, *balance);
         }
         self.natives.begin_block(env, state)

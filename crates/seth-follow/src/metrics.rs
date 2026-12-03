@@ -59,6 +59,9 @@ pub struct Metrics {
     pub record_merge_nanos: AtomicU64,
     /// Time pushing roads waited for room in the recorder's queue.
     pub record_wait_nanos: AtomicU64,
+    /// Time indexing recorded roads' transactions, apart from recording.
+    pub record_index_nanos: AtomicU64,
+    pub history_unindexed_roads: AtomicU64,
     pub history_index_tables: AtomicU64,
     pub history_merge_keys: AtomicU64,
     pub history_merge_late_roads: AtomicU64,
@@ -144,6 +147,8 @@ impl Metrics {
             record_sync_nanos: AtomicU64::new(0),
             record_merge_nanos: AtomicU64::new(0),
             record_wait_nanos: AtomicU64::new(0),
+            record_index_nanos: AtomicU64::new(0),
+            history_unindexed_roads: AtomicU64::new(0),
             history_index_tables: AtomicU64::new(0),
             history_merge_keys: AtomicU64::new(0),
             history_merge_late_roads: AtomicU64::new(0),
@@ -225,7 +230,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 36] = [
+        let rows: [(&str, &str, &str, f64); 38] = [
             (
                 "next_road",
                 "gauge",
@@ -339,6 +344,18 @@ impl Metrics {
                 "counter",
                 "Time execution waited for room in the recorder's queue.",
                 seconds(&self.record_wait_nanos),
+            ),
+            (
+                "record_index_seconds_total",
+                "counter",
+                "Time spent indexing recorded roads' transactions.",
+                seconds(&self.record_index_nanos),
+            ),
+            (
+                "history_unindexed_roads",
+                "gauge",
+                "Recorded roads whose transactions are not indexed yet.",
+                self.history_unindexed_roads.load(Relaxed) as f64,
             ),
             (
                 "history_index_tables",

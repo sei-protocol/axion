@@ -3045,12 +3045,11 @@ mod tests {
         let store = RedbStore::open(&dir, Retention::ALL).unwrap();
         // Road 12 was recorded before a restart that resumed at road 9.
         let (eight, twelve) = (road(8), road(12));
-        for road in [&road(7), &eight, &twelve] {
-            store.record(std::slice::from_ref(road), 0).unwrap();
-        }
+        let roads = [road(7), eight.clone(), twelve.clone()];
+        store.record(&roads, 0).unwrap();
+        let store: Arc<dyn Store> = Arc::new(store);
         let mut chain = chain();
-        (chain.store, chain.network.gas_limit) =
-            (Some(Arc::new(store) as Arc<dyn Store>), 30_000_000_000);
+        (chain.store, chain.network.gas_limit) = (Some(store.clone()), 30_000_000_000);
         let (addr, _server) = seth_rpc::serve(Rpc::new(chain), ([127, 0, 0, 1], 0).into())
             .await
             .unwrap();
@@ -3068,11 +3067,16 @@ mod tests {
         assert_eq!(block.await.unwrap()["hash"], hex(&eight.hash));
         let block = get("eth_getBlockByHash", rpc_params![hex(&eight.hash), false]);
         assert_eq!(block.await.unwrap()["number"], json!("0x8"));
-        let receipt = get(
-            "eth_getTransactionReceipt",
-            rpc_params![hex(&eight.receipts[1].tx_hash)],
-        );
-        let receipt = receipt.await.unwrap();
+        let receipt = || {
+            get(
+                "eth_getTransactionReceipt",
+                rpc_params![hex(&eight.receipts[1].tx_hash)],
+            )
+        };
+        // A transaction whose road is not indexed yet is not found yet.
+        assert_eq!(receipt().await.unwrap(), Value::Null);
+        store.index(&roads).unwrap();
+        let receipt = receipt().await.unwrap();
         assert_eq!(
             (&receipt["blockNumber"], &receipt["transactionIndex"]),
             (&json!("0x8"), &json!("0x1"))
@@ -4233,6 +4237,12 @@ mod tests {
             assert_eq!(store.road(road.number).unwrap().is_some(), kept);
             assert_eq!(store.road_by_hash(&road.hash).unwrap().is_some(), kept);
         }
+        // Until its road is indexed, a transaction is not found yet, and
+        // its hash finds no other road: road 4's first is road 5's second.
+        for road in &roads[..3] {
+            assert!(store.tx(&road.receipts[0].tx_hash).unwrap().is_none());
+        }
+        store.index(&roads).unwrap();
         let indexed = |store: &RedbStore| {
             assert!(store.tx(&roads[1].receipts[0].tx_hash).unwrap().is_none());
             let (road, index) = store.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();

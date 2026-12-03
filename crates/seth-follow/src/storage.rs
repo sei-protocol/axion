@@ -84,6 +84,19 @@ pub trait History: Send + Sync {
     /// crash is recorded again when its road executes again.
     fn record(&self, roads: &[Road], keep_from: u64) -> Result<()>;
 
+    /// Indexes the transactions of recorded `roads` by hash, skipping those
+    /// already indexed. Until a road is indexed, [`History::tx`] does not
+    /// find its transactions.
+    fn index(&self, _roads: &[Road]) -> Result<()> {
+        Ok(())
+    }
+
+    /// Makes every road indexed so far durable, and drops the index tables
+    /// of pruned roads.
+    fn sync_index(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Copies into each merge of index tables in progress its share of keys
     /// for `roads` newly recorded roads, or a short step's when that is
     /// less, starting merges due, and tells whether any is left. A merge
@@ -176,6 +189,14 @@ impl<S: State, H: Send + Sync> State for Split<S, H> {
 impl<S: Send + Sync, H: History> History for Split<S, H> {
     fn record(&self, roads: &[Road], keep_from: u64) -> Result<()> {
         self.1.record(roads, keep_from)
+    }
+
+    fn index(&self, roads: &[Road]) -> Result<()> {
+        self.1.index(roads)
+    }
+
+    fn sync_index(&self) -> Result<()> {
+        self.1.sync_index()
     }
 
     fn merge(&self, roads: u64) -> Result<bool> {

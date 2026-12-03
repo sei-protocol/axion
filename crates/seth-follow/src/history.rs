@@ -238,6 +238,9 @@ pub(crate) mod tests {
         assert_eq!(store.road_by_hash(&five.hash).unwrap(), Some(five.clone()));
         assert_eq!(store.road_by_hash(&[0; 32]).unwrap(), None);
         let tx = six.receipts[1].tx_hash;
+        // Not found until indexed, apart from recording.
+        assert_eq!(store.tx(&tx).unwrap(), None);
+        store.index(&[five, six.clone()]).unwrap();
         assert_eq!(store.tx(&tx).unwrap(), Some((six, 1)));
         assert_eq!(store.road(7).unwrap(), None);
         std::fs::remove_dir_all(&dir).unwrap();

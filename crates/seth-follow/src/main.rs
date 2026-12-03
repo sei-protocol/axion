@@ -2026,7 +2026,8 @@ fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec
 /// autobahn.json.
 /// Every genesis validator has weight 1.
 fn load(path: &str) -> Result<(Committee, Vec<Peer>, Routes)> {
-    let config: Value = serde_json::from_slice(&fs::read(path)?).map_err(invalid)?;
+    let doc = seth_giga::autobahn_json::read(&fs::read(path)?).map_err(invalid)?;
+    let config: Value = serde_json::from_str(&doc.text).map_err(invalid)?;
     let validators = config["validators"]
         .as_array()
         .ok_or_else(|| invalid("no validators"))?;

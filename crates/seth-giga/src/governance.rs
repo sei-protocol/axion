@@ -17,6 +17,7 @@ use seth_gov::staking::{self, GenesisValidator};
 use seth_gov::{upgrade, Governance, Upgrades};
 
 use crate::autobahn::{parse_balance, Alloc};
+use crate::autobahn_json;
 use crate::autobahn_params::duration;
 
 /// The Giga upgrade names this binary ships, none of which changes EVM-only
@@ -107,7 +108,8 @@ pub fn from_autobahn(
     skip_heights: Vec<u64>,
     test_upgrades: bool,
 ) -> Result<Option<Governance>, String> {
-    let file: File = serde_json::from_slice(autobahn).map_err(|e| e.to_string())?;
+    let doc = autobahn_json::read(autobahn).map_err(|e| e.to_string())?;
+    let file: File = serde_json::from_str(&doc.text).map_err(|e| e.to_string())?;
     let staking = staking_genesis(&file, autobahn).map_err(|e| format!("evm_staking: {e}"))?;
     let Some(config) = file.evm_governance else {
         if file.validators.iter().any(|v| v.evm_voter.is_some()) {

@@ -3,11 +3,12 @@
 
 use std::{collections::BTreeMap, error::Error, fmt};
 
+use crate::autobahn_json::{self, Document};
 use crate::autobahn_params::names;
 use alloy_primitives::{hex, keccak256, Address, Bytes, U256};
-use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
-use serde_json::{value::RawValue, Value};
+use serde_json::Value;
 use seth_engine::{
     Env, HookError, NativeCall, NativeOutcome, NativeState, Natives, HISTORY_STORAGE_ADDRESS,
     HISTORY_STORAGE_CODE,
@@ -45,7 +46,12 @@ impl Error for ChainIdError {
 
 /// Reads the positive integer `evm_chain_id` required by every network.
 pub fn evm_chain_id(autobahn: &[u8]) -> Result<u64, ChainIdError> {
-    let mut file: Value = serde_json::from_slice(autobahn).map_err(ChainIdError::Json)?;
+    let doc = autobahn_json::read(autobahn).map_err(ChainIdError::Json)?;
+    chain_id(&doc)
+}
+
+fn chain_id(doc: &Document) -> Result<u64, ChainIdError> {
+    let mut file: Value = serde_json::from_str(&doc.text).map_err(ChainIdError::Json)?;
     take_chain_id(&mut file)
 }
 
@@ -120,10 +126,10 @@ impl Error for EvmGenesisError {
 
 /// Reads the required EVM chain ID and optional account allocation from the same JSON document.
 pub fn evm_genesis(autobahn: &[u8], height: u64) -> Result<(u64, Option<Alloc>), EvmGenesisError> {
-    let mut file: Value = serde_json::from_slice(autobahn)
+    let doc = autobahn_json::read(autobahn)
         .map_err(|error| EvmGenesisError::ChainId(ChainIdError::Json(error)))?;
-    let chain_id = take_chain_id(&mut file).map_err(EvmGenesisError::ChainId)?;
-    let alloc = Alloc::from_autobahn(autobahn, height).map_err(EvmGenesisError::Alloc)?;
+    let chain_id = chain_id(&doc).map_err(EvmGenesisError::ChainId)?;
+    let alloc = Alloc::from_document(doc, height).map_err(EvmGenesisError::Alloc)?;
     Ok((chain_id, alloc))
 }
 
@@ -178,13 +184,14 @@ impl Alloc {
 
     /// The `evm_alloc` of `autobahn`, set up at `height`, if it sets one.
     pub fn from_autobahn(autobahn: &[u8], height: u64) -> Result<Option<Self>, AllocError> {
-        let mut de = serde_json::Deserializer::from_slice(autobahn);
-        let raw = de.deserialize_map(AllocMember).map_err(AllocError::Json)?;
-        de.end().map_err(AllocError::Json)?;
-        let Some(raw) = raw.filter(|raw| raw.get() != "null") else {
+        let doc = autobahn_json::read(autobahn).map_err(AllocError::Json)?;
+        Self::from_document(doc, height)
+    }
+
+    fn from_document(doc: Document, height: u64) -> Result<Option<Self>, AllocError> {
+        let Some(accounts) = doc.alloc else {
             return Ok(None);
         };
-        let Accounts(accounts) = serde_json::from_str(raw.get()).map_err(AllocError::Json)?;
         if accounts.contains_key(&HISTORY_STORAGE_ADDRESS) {
             return Err(AllocError::ProtocolAccount(HISTORY_STORAGE_ADDRESS));
         }
@@ -241,33 +248,10 @@ impl Alloc {
     }
 }
 
-/// The top-level object: the last `evm_alloc` member, unparsed.
-struct AllocMember;
-
-impl<'de> Visitor<'de> for AllocMember {
-    type Value = Option<Box<RawValue>>;
-
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("an autobahn.json object")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut alloc = None;
-        while let Some(key) = map.next_key::<String>()? {
-            if key == "evm_alloc" {
-                alloc = Some(map.next_value()?);
-            } else {
-                map.next_value::<IgnoredAny>()?;
-            }
-        }
-        Ok(alloc)
-    }
-}
-
 /// The `evm_alloc` object, read as Go's `encoding/json` reads a
 /// `map[common.Address]EVMGenesisAccount`: a later member replaces an
 /// earlier one for the same address.
-struct Accounts(BTreeMap<Address, Account>);
+pub(crate) struct Accounts(pub(crate) BTreeMap<Address, Account>);
 
 impl<'de> Deserialize<'de> for Accounts {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -403,7 +387,7 @@ fn hex_digits(s: &str) -> Option<&str> {
 }
 
 /// A `0x`-prefixed address of 40 hex digits in either case.
-fn parse_address(s: &str) -> Option<Address> {
+pub(crate) fn parse_address(s: &str) -> Option<Address> {
     let digits = hex_digits(s).filter(|d| d.len() == 40)?;
     hex::decode_to_array(digits).ok().map(Address::from)
 }
@@ -432,7 +416,7 @@ fn hex_u64(s: &str) -> Option<u64> {
 
 /// A number of at most 256 bits, as `hexutil.U256` reads it, leading zeros
 /// included.
-fn hex_u256(s: &str) -> Option<U256> {
+pub(crate) fn hex_u256(s: &str) -> Option<U256> {
     let digits = hex_digits(s).filter(|d| !d.is_empty())?;
     let significant = digits.trim_start_matches('0');
     if significant.len() > 64 {
@@ -527,6 +511,24 @@ mod tests {
             evm_genesis(br#"{"evm_chain_id":1,"evm_alloc":null}"#, 9),
             Ok((1, None))
         ));
+    }
+
+    #[test]
+    fn reads_repeated_and_folded_names_as_go_does() {
+        let file =
+            br#"{"EVM_CHAIN_ID":7,"evm_alloc":{"0x00000000000000000000000000000000000000a1":"0x1"},
+            "evm_alloc":null,"Evm_Alloc":{"0x00000000000000000000000000000000000000A1":"0x2",
+            "0x00000000000000000000000000000000000000a2":"0x3"},"evm_chain_id":null}"#;
+        let (chain_id, alloc) = evm_genesis(file, 1).unwrap();
+        assert_eq!(chain_id, 7);
+        let balances: Vec<_> = alloc
+            .unwrap()
+            .accounts
+            .into_iter()
+            .map(|(_, a)| a.balance)
+            .collect();
+        assert_eq!(balances, [Some(U256::from(2)), Some(U256::from(3))]);
+        assert!(evm_genesis(br#"{"evm_chain_id":7,"evm_chain_id":"7"}"#, 1).is_err());
     }
 
     #[test]

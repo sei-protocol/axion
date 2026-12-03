@@ -6,7 +6,8 @@ use seth_blockstm::BlockStm;
 use seth_conformance::evm_only_input;
 use seth_engine::{Engine, Natives, NoNatives, Sequential};
 use seth_executor::{execute_block_over, BlockOutput, FlatState, Receipt};
-use seth_giga::autobahn::{Alloc, Genesis};
+use seth_giga::autobahn::{evm_genesis, Alloc, Genesis};
+use seth_giga::autobahn_json;
 use seth_giga::governance::{from_autobahn, RELEASE_NAMES};
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX};
 use std::{collections::BTreeMap, env, fs, process::ExitCode};
@@ -48,7 +49,7 @@ fn main() -> ExitCode {
         let name = case["name"].as_str().unwrap_or("unnamed");
         let mut found = Vec::new();
         if let Some(config) = case["input"]["autobahn_config"].as_str() {
-            let seth = from_autobahn(config.as_bytes(), RELEASE_NAMES, vec![], false);
+            let seth = start(config.as_bytes());
             let sei = &case["output"];
             if seth.is_ok() != (sei["valid"] == true) {
                 found.push(format!(
@@ -78,6 +79,19 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+/// Reads an autobahn.json as `seth-follow` does at startup: the chain ID and
+/// `evm_alloc`, governance and staking, and a committee that is not empty.
+fn start(config: &[u8]) -> Result<(), String> {
+    evm_genesis(config, 1).map_err(|e| e.to_string())?;
+    from_autobahn(config, RELEASE_NAMES, vec![], false)?;
+    let doc = autobahn_json::read(config).map_err(|e| e.to_string())?;
+    let file: Value = serde_json::from_str(&doc.text).map_err(|e| e.to_string())?;
+    match file["validators"].as_array() {
+        Some(validators) if !validators.is_empty() => Ok(()),
+        _ => Err("no validators".into()),
     }
 }
 

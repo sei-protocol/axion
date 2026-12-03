@@ -184,7 +184,7 @@ fn count(s: &str) -> Option<u64> {
 }
 
 /// A duration in nanoseconds: an int64 count, else a Go duration string.
-pub(crate) fn duration(s: &str) -> Option<i64> {
+pub fn duration(s: &str) -> Option<i64> {
     s.parse().ok().or_else(|| go_duration(s))
 }
 

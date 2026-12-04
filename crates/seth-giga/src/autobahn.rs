@@ -74,6 +74,8 @@ pub enum AllocError {
     NoBalance,
     /// An allocation key was a protocol account, which every chain sets up.
     ProtocolAccount(Address),
+    /// The balances in the allocation sum to `2^256` wei or more.
+    BalanceOverflow,
 }
 
 impl fmt::Display for AllocError {
@@ -84,6 +86,7 @@ impl fmt::Display for AllocError {
             Self::ProtocolAccount(address) => {
                 write!(f, "evm_alloc: {address} is a protocol account")
             }
+            Self::BalanceOverflow => f.write_str("evm_alloc balances sum to at least 2^256 wei"),
         }
     }
 }
@@ -197,6 +200,14 @@ impl Alloc {
         }
         if accounts.values().all(|a| a.balance.is_none()) {
             return Err(AllocError::NoBalance);
+        }
+        let mut total = U256::ZERO;
+        for account in accounts.values() {
+            if let Some(balance) = account.balance {
+                total = total
+                    .checked_add(balance)
+                    .ok_or(AllocError::BalanceOverflow)?;
+            }
         }
         Ok(Some(Self {
             height,
@@ -687,6 +698,23 @@ mod tests {
                 r#"{"0x0000F90827F1C53a10cb7A02335B175320002935":{"code":"0x60"},"0x1000000000000000000000000000000000000001":"0x1"}"#
             ),
             AllocError::ProtocolAccount(_)
+        ));
+        assert!(Alloc::from_autobahn(
+            br#"{"evm_alloc":{"0x1000000000000000000000000000000000000001":"0x8000000000000000000000000000000000000000000000000000000000000000","0x1000000000000000000000000000000000000002":"0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}}"#,
+            1,
+        )
+        .is_ok());
+        assert!(matches!(
+            read(
+                r#"{"0x1000000000000000000000000000000000000001":"0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","0x1000000000000000000000000000000000000002":"0x1"}"#
+            ),
+            AllocError::BalanceOverflow
+        ));
+        assert!(matches!(
+            read(
+                r#"{"0x1000000000000000000000000000000000000001":"0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","0x1000000000000000000000000000000000000002":"0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}"#
+            ),
+            AllocError::BalanceOverflow
         ));
     }
 

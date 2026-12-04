@@ -14,7 +14,7 @@ use revm::{
 };
 
 use crate::natives::{NativeState, Natives};
-use crate::provider::JournalState;
+use crate::provider::{Failure, JournalState};
 use crate::{
     cache_changes, evm, AccountChange, EngineError, Env, HookError, NativeEvm, PreState, StateDb,
     StateReadError, HISTORY_STORAGE_ADDRESS,
@@ -76,7 +76,10 @@ fn commit_native(
     take_error::<revm::context::result::EVMError<StateReadError>, _>(evm.ctx.error())?;
     result.map_err(EngineError::Hook)?;
     if let Some(failure) = failure {
-        return Err(EngineError::Hook(Box::new(failure)));
+        return Err(match failure {
+            Failure::BalanceOverflow => EngineError::BalanceOverflow,
+            other => EngineError::Hook(Box::new(other)),
+        });
     }
     let written = evm.ctx.journaled_state.finalize();
     evm.ctx.journaled_state.db_mut().commit(written);

@@ -181,7 +181,9 @@ fn a_failed_state_read_cannot_apply_a_block() {
     for (engine, natives) in [
         (&Sequential as &dyn Engine, &NoNatives as &dyn Natives),
         (&stm, &NoNatives),
+        (&seth_engine::Evm2Sequential, &NoNatives),
         (&Sequential, &Counter),
+        (&seth_engine::Evm2Sequential, &Counter),
     ] {
         let error = execute_block_over(engine, natives, &mut state, &|_| None, &block, &chain)
             .expect_err("block must fail");
@@ -219,6 +221,10 @@ fn native_contracts_run_alike_on_both_engines() {
     assert_eq!(slot(0), Some(U256::from(116)));
     assert_eq!(slot(1), Some(U256::from(116)));
     assert_eq!(sequential.receipts[17].logs.len(), 1);
+
+    let (evm2, evm2_state) = run(&seth_engine::Evm2Sequential);
+    assert_eq!(evm2, sequential);
+    assert_eq!(evm2_state.entries(), sequential_state.entries());
 
     let engine = BlockStm {
         workers: NonZeroUsize::new(4).expect("workers"),
@@ -309,6 +315,7 @@ fn undone_native_writes_keep_no_refund() {
     let gas: Vec<_> = sequential.receipts.iter().map(|r| r.gas_used).collect();
     assert_eq!(gas[0], gas[1], "{gas:?}");
     assert_eq!(run_undo(&engine, &undo).0, sequential);
+    assert_eq!(run_undo(&seth_engine::Evm2Sequential, &undo).0, sequential);
 }
 
 #[test]
@@ -323,4 +330,76 @@ fn block_hooks_run_without_native_addresses() {
         U256::from_be_slice(&row.1[row.1.len() - 32..]),
         U256::from(5)
     );
+}
+
+#[test]
+fn native_balance_overflow_halts_all_engines() {
+    struct CreditOverflow;
+    impl Natives for CreditOverflow {
+        fn addresses(&self) -> &[Address] {
+            &[COUNTER]
+        }
+        fn required_gas(&self, _: Address, _: &[u8]) -> u64 {
+            REQUIRED
+        }
+        fn run(&self, _: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
+            state.add_balance(COUNTER, U256::from(1));
+            NativeOutcome::Return(Bytes::new())
+        }
+    }
+
+    let (mut state, mut block) = case();
+    state
+        .apply(
+            0,
+            &[flat::Write {
+                key: balance_key(&COUNTER.0 .0).to_vec(),
+                value: Some(U256::MAX.to_be_bytes::<32>().to_vec()),
+            }],
+        )
+        .expect("max balance");
+    block.txs = (0..2u8)
+        .map(|i| {
+            let key = SigningKey::from_slice(&[i + 1; 32]).expect("key");
+            sign(
+                &key,
+                TxEip1559 {
+                    chain_id: CHAIN_ID,
+                    nonce: 0,
+                    max_priority_fee_per_gas: 0,
+                    max_fee_per_gas: 7,
+                    gas_limit: 100_000,
+                    to: TxKind::Call(COUNTER),
+                    value: U256::ZERO,
+                    access_list: Default::default(),
+                    input: Bytes::new(),
+                },
+            )
+        })
+        .collect();
+    let chain = ChainSpec {
+        chain_id: CHAIN_ID,
+        spec: SpecId::AMSTERDAM,
+    };
+    let blockstm = BlockStm {
+        workers: NonZeroUsize::new(2).expect("workers"),
+        min_txs: 2,
+        min_gas: 0,
+    };
+    for (name, engine) in [
+        ("sequential", &Sequential as &dyn Engine),
+        ("block-stm", &blockstm as &dyn Engine),
+        ("evm2", &seth_engine::Evm2Sequential as &dyn Engine),
+    ] {
+        let mut s = state.clone();
+        let err = execute_block_over(engine, &CreditOverflow, &mut s, &|_| None, &block, &chain)
+            .expect_err(&format!("{name} must halt on native balance overflow"));
+        assert!(
+            matches!(
+                err,
+                seth_executor::BlockError::Engine(seth_engine::EngineError::BalanceOverflow)
+            ),
+            "{name}: expected BalanceOverflow, got {err:?}"
+        );
+    }
 }

@@ -8,8 +8,12 @@ use alloy_eips::eip2718::Encodable2718;
 use alloy_eips::eip7702::Authorization;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use k256::ecdsa::SigningKey;
+use revm::context::result::{ExecutionResult, HaltReason, OutOfGasError, SuccessReason};
 use seth_blockstm::BlockStm;
-use seth_engine::{AccountChange, Engine, EngineOutput, Env, NoNatives, PreState, Sequential};
+use seth_engine::{
+    AccountChange, Engine, EngineError, EngineOutput, Env, Evm2Sequential, InvalidTransaction,
+    NoNatives, Outcome, PreState, Refusal, Sequential,
+};
 use seth_executor::{
     decode_block, execute_block, execute_block_with, AccountInfo, ChainSpec, FlatState, SpecId,
 };
@@ -308,53 +312,66 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
     // Built from entries, so the state indexes its code as a node's does.
     let state = FlatState::over(Arc::new(state.entries()), state.lattice().clone()).unwrap();
     let sequential = Sequential.execute(&env, &txs, &state, &NoNatives);
-    let parallel = engine().execute(&env, &txs, &state, &NoNatives);
-    let (sequential, parallel) = match (sequential, parallel) {
-        (Ok(sequential), Ok(parallel)) => (sequential, parallel),
-        (sequential, parallel) => {
-            assert_eq!(
-                parallel.err().map(|e| e.to_string()),
-                sequential.err().map(|e| e.to_string()),
-                "{case}"
-            );
-            return None;
-        }
-    };
-    assert_eq!(parallel.outcomes, sequential.outcomes, "{case}");
-    let code = |info: &Option<AccountInfo>| {
-        info.as_ref()
-            .map(|info| info.code.clone().filter(|code| !code.is_empty()))
-    };
-    for address in parallel.changes.keys().chain(sequential.changes.keys()) {
-        let changes = [&parallel, &sequential].map(|output| output.changes.get(address));
-        let [info, expected] = changes.map(|change| {
-            change.map_or_else(
-                || state.account(*address).unwrap(),
-                |change| change.info.clone(),
-            )
-        });
-        assert_eq!(info, expected, "{case}: {address}");
-        assert_eq!(code(&info), code(&expected), "{case}: {address}");
-        let reset =
-            |change: Option<&AccountChange>| change.is_some_and(|change| change.storage_reset);
-        assert_eq!(reset(changes[0]), reset(changes[1]), "{case}: {address}");
-        let slot = |change: Option<&AccountChange>, slot: U256| match change
-            .and_then(|change| change.storage.get(&slot))
-        {
-            Some(value) => *value,
-            None if reset(change) => U256::ZERO,
-            None => PreState::storage(&state, *address, slot).unwrap(),
+    let block_stm = engine();
+    for (name, other) in [
+        ("block-stm", &block_stm as &dyn Engine),
+        ("evm2", &Evm2Sequential as &dyn Engine),
+    ] {
+        let actual = other.execute(&env, &txs, &state, &NoNatives);
+        let (sequential, actual) = match (&sequential, actual) {
+            (Ok(sequential), Ok(actual)) => (sequential, actual),
+            (sequential, actual) => {
+                assert_eq!(
+                    actual.err().map(|e| e.to_string()),
+                    sequential.as_ref().err().map(|e| e.to_string()),
+                    "{case} ({name})"
+                );
+                continue;
+            }
         };
-        for key in changes
-            .iter()
-            .flatten()
-            .flat_map(|change| change.storage.keys())
-        {
-            let values = changes.map(|change| slot(change, *key));
-            assert_eq!(values[0], values[1], "{case}: {address} slot {key}");
+        assert_eq!(actual.outcomes, sequential.outcomes, "{case} ({name})");
+        let code = |info: &Option<AccountInfo>| {
+            info.as_ref()
+                .map(|info| info.code.clone().filter(|code| !code.is_empty()))
+        };
+        for address in actual.changes.keys().chain(sequential.changes.keys()) {
+            let changes = [&actual, sequential].map(|output| output.changes.get(address));
+            let [info, expected] = changes.map(|change| {
+                change.map_or_else(
+                    || state.account(*address).unwrap(),
+                    |change| change.info.clone(),
+                )
+            });
+            assert_eq!(info, expected, "{case} ({name}): {address}");
+            assert_eq!(code(&info), code(&expected), "{case} ({name}): {address}");
+            let reset =
+                |change: Option<&AccountChange>| change.is_some_and(|change| change.storage_reset);
+            assert_eq!(
+                reset(changes[0]),
+                reset(changes[1]),
+                "{case} ({name}): {address}"
+            );
+            let slot = |change: Option<&AccountChange>, slot: U256| match change
+                .and_then(|change| change.storage.get(&slot))
+            {
+                Some(value) => *value,
+                None if reset(change) => U256::ZERO,
+                None => PreState::storage(&state, *address, slot).unwrap(),
+            };
+            for key in changes
+                .iter()
+                .flatten()
+                .flat_map(|change| change.storage.keys())
+            {
+                let values = changes.map(|change| slot(change, *key));
+                assert_eq!(
+                    values[0], values[1],
+                    "{case} ({name}): {address} slot {key}"
+                );
+            }
         }
     }
-    Some(sequential)
+    sequential.ok()
 }
 
 #[test]
@@ -548,4 +565,301 @@ fn an_untouched_contract_coinbase_ends_alike_on_both_engines() {
     let sequential = engines_agree(&state, &block, "contract coinbase").expect("engines");
     let info = sequential.changes[&Address::from(coinbase)].info.as_ref();
     assert!(info.and_then(|info| info.code.as_ref()).is_some());
+}
+#[test]
+fn balance_credit_overflow_halts_all_engines() {
+    let coinbase = [0xee; 20];
+    let recipient = Address::repeat_byte(0xdd);
+    let destructor = Address::repeat_byte(0xcc);
+    let keys: Vec<SigningKey> = (1u8..=2)
+        .map(|seed| SigningKey::from_slice(&[seed; 32]).expect("key"))
+        .collect();
+    let senders: Vec<[u8; 20]> = keys.iter().map(address).collect();
+
+    let make_state = |coinbase_bal: U256, recipient_bal: U256, destructor_bal: U256| {
+        let mut writes = Vec::new();
+        for sender in &senders {
+            writes.extend(account_writes(*sender, U256::from(1_000_000_000u64), &[]));
+        }
+        if !coinbase_bal.is_zero() {
+            writes.extend(account_writes(coinbase, coinbase_bal, &[]));
+        }
+        if !recipient_bal.is_zero() {
+            writes.extend(account_writes(recipient.0 .0, recipient_bal, &[]));
+        }
+        if !destructor_bal.is_zero() {
+            writes.extend(account_writes(destructor.0 .0, destructor_bal, DESTRUCTOR));
+        }
+        let mut state = FlatState::new();
+        state.apply(0, &writes).expect("pre-state");
+        state
+    };
+
+    let make_block = |base_fee: u64, txs: Vec<Vec<u8>>| OrderedBlock {
+        context: BlockContext {
+            number: 1,
+            timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
+            gas_limit: 30_000_000,
+            chain_id: CHAIN_ID,
+            coinbase,
+            base_fee: U256::from(base_fee).to_be_bytes::<32>(),
+            prevrandao: [1; 32],
+            parent_hash: [2; 32],
+            epoch: None,
+            closing_epoch: None,
+        },
+        txs,
+    };
+
+    let tx = |key: &SigningKey, to: Address, value: U256, max_fee: u128, tip: u128| {
+        sign(
+            key,
+            TxEip1559 {
+                chain_id: CHAIN_ID,
+                nonce: 0,
+                max_priority_fee_per_gas: tip,
+                max_fee_per_gas: max_fee,
+                gas_limit: 50_000,
+                to: TxKind::Call(to),
+                value,
+                access_list: Default::default(),
+                input: Bytes::new(),
+            },
+        )
+    };
+
+    // 1. Direct value transfer overflow.
+    // 2. Base-fee credit overflow on coinbase.
+    // 3. Tip credit overflow on coinbase (base_fee = 0).
+    // 4. Parallel fee accumulation overflow in Block-STM (two txs, neither touching coinbase).
+    // 5. SELFDESTRUCT balance transfer overflow to coinbase.
+    let cases: Vec<(&str, FlatState, OrderedBlock)> = vec![
+        (
+            "value transfer",
+            make_state(U256::ZERO, U256::MAX, U256::ZERO),
+            make_block(
+                0,
+                vec![
+                    tx(&keys[0], recipient, U256::from(1), 0, 0),
+                    tx(&keys[1], Address::repeat_byte(0x01), U256::ZERO, 0, 0),
+                ],
+            ),
+        ),
+        (
+            "base fee credit",
+            make_state(U256::MAX, U256::ZERO, U256::ZERO),
+            make_block(
+                1,
+                vec![
+                    tx(&keys[0], Address::repeat_byte(0x01), U256::ZERO, 1, 0),
+                    tx(&keys[1], Address::repeat_byte(0x02), U256::ZERO, 1, 0),
+                ],
+            ),
+        ),
+        (
+            "tip credit",
+            make_state(U256::MAX, U256::ZERO, U256::ZERO),
+            make_block(
+                0,
+                vec![
+                    tx(&keys[0], Address::repeat_byte(0x01), U256::ZERO, 1, 1),
+                    tx(&keys[1], Address::repeat_byte(0x02), U256::ZERO, 1, 1),
+                ],
+            ),
+        ),
+        (
+            "cumulative fee credit",
+            make_state(U256::MAX - U256::from(21_000u64), U256::ZERO, U256::ZERO),
+            make_block(
+                1,
+                vec![
+                    tx(&keys[0], Address::repeat_byte(0x01), U256::ZERO, 1, 0),
+                    tx(&keys[1], Address::repeat_byte(0x02), U256::ZERO, 1, 0),
+                ],
+            ),
+        ),
+        (
+            "selfdestruct transfer",
+            make_state(U256::MAX, U256::ZERO, U256::from(1)),
+            make_block(
+                0,
+                vec![
+                    tx(&keys[0], destructor, U256::ZERO, 0, 0),
+                    tx(&keys[1], Address::repeat_byte(0x02), U256::ZERO, 0, 0),
+                ],
+            ),
+        ),
+    ];
+
+    let chain = ChainSpec {
+        chain_id: CHAIN_ID,
+        spec: SpecId::AMSTERDAM,
+    };
+    let blockstm = BlockStm {
+        workers: NonZeroUsize::new(2).expect("workers"),
+        min_txs: 2,
+        min_gas: 0,
+    };
+    let engines: [(&str, &dyn Engine); 3] = [
+        ("sequential", &Sequential),
+        ("block-stm", &blockstm),
+        ("evm2", &Evm2Sequential),
+    ];
+
+    for (name, state, block) in cases {
+        for (engine_name, engine) in engines {
+            let mut s = state.clone();
+            let err = execute_block_with(engine, &mut s, &block, &chain)
+                .expect_err(&format!("{name} on {engine_name} must halt"));
+            assert!(
+                matches!(
+                    err,
+                    seth_executor::BlockError::Engine(EngineError::BalanceOverflow)
+                ),
+                "{name} on {engine_name}: expected BalanceOverflow, got {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn evm2_matches_sequential_refusals_and_halts() {
+    let key = SigningKey::from_slice(&[7u8; 32]).expect("key");
+    let sender = address(&key);
+    let mut state = FlatState::new();
+    let mut writes = account_writes(sender, U256::from(10u64).pow(U256::from(18)), &[]);
+    // Contract that attempts SSTORE with <= 2300 gas left.
+    let sstore = [0x60, 0x01, 0x60, 0x00, 0x55, 0x00];
+    let target = [0xd0; 20];
+    writes.extend(account_writes(target, U256::ZERO, &sstore));
+    state.apply(0, &writes).expect("pre-state");
+
+    let block = OrderedBlock {
+        context: BlockContext {
+            number: 1,
+            timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
+            gas_limit: 30_000_000,
+            chain_id: CHAIN_ID,
+            coinbase: [0xee; 20],
+            base_fee: U256::from(7).to_be_bytes::<32>(),
+            prevrandao: [1; 32],
+            parent_hash: [2; 32],
+            epoch: None,
+            closing_epoch: None,
+        },
+        txs: vec![
+            // 1. Intrinsic gas too low (gas_limit 20_000 < 21_000).
+            sign(
+                &key,
+                TxEip1559 {
+                    chain_id: CHAIN_ID,
+                    nonce: 0,
+                    max_priority_fee_per_gas: 0,
+                    max_fee_per_gas: 7,
+                    gas_limit: 20_000,
+                    to: TxKind::Call(Address::from(target)),
+                    value: U256::ZERO,
+                    access_list: Default::default(),
+                    input: Bytes::new(),
+                },
+            ),
+            // 2. CREATE whose init code ends in STOP.
+            sign(
+                &key,
+                TxEip1559 {
+                    chain_id: CHAIN_ID,
+                    nonce: 0,
+                    max_priority_fee_per_gas: 0,
+                    max_fee_per_gas: 7,
+                    gas_limit: 100_000,
+                    to: TxKind::Create,
+                    value: U256::ZERO,
+                    access_list: Default::default(),
+                    input: Bytes::from_static(&[0x00]),
+                },
+            ),
+            // 3. SSTORE with <= 2300 gas remaining -> ReentrancySentryOOG.
+            sign(
+                &key,
+                TxEip1559 {
+                    chain_id: CHAIN_ID,
+                    nonce: 1,
+                    max_priority_fee_per_gas: 0,
+                    max_fee_per_gas: 7,
+                    gas_limit: 22_000,
+                    to: TxKind::Call(Address::from(target)),
+                    value: U256::ZERO,
+                    access_list: Default::default(),
+                    input: Bytes::new(),
+                },
+            ),
+            // 4. Priority fee above the max fee.
+            sign(
+                &key,
+                TxEip1559 {
+                    chain_id: CHAIN_ID,
+                    nonce: 2,
+                    max_priority_fee_per_gas: 8,
+                    max_fee_per_gas: 7,
+                    gas_limit: 21_000,
+                    to: TxKind::Call(Address::from(target)),
+                    value: U256::ZERO,
+                    access_list: Default::default(),
+                    input: Bytes::new(),
+                },
+            ),
+        ],
+    };
+    let output = engines_agree(
+        &state,
+        &block,
+        "halt, create stop, intrinsic gas, priority fee",
+    )
+    .expect("engines");
+    let [intrinsic, create, sentry, priority] = output.outcomes.as_slice() else {
+        panic!("4 outcomes: {:?}", output.outcomes);
+    };
+    assert!(
+        matches!(
+            intrinsic,
+            Outcome::Rejected(Refusal::Invalid(
+                InvalidTransaction::CallGasCostMoreThanGasLimit {
+                    initial_gas: 21_000,
+                    gas_limit: 20_000,
+                }
+            ))
+        ),
+        "{intrinsic:?}"
+    );
+    assert!(
+        matches!(
+            create,
+            Outcome::Executed(ExecutionResult::Success {
+                reason: SuccessReason::Return,
+                ..
+            })
+        ),
+        "{create:?}"
+    );
+    assert!(
+        matches!(
+            sentry,
+            Outcome::Executed(ExecutionResult::Halt {
+                reason: HaltReason::OutOfGas(OutOfGasError::ReentrancySentry),
+                ..
+            })
+        ),
+        "{sentry:?}"
+    );
+    assert!(
+        matches!(
+            priority,
+            Outcome::Rejected(Refusal::Invalid(
+                InvalidTransaction::PriorityFeeGreaterThanMaxFee
+            ))
+        ),
+        "{priority:?}"
+    );
 }

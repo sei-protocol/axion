@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 use seth_blockstm::BlockStm;
 use seth_conformance::evm_only_input;
-use seth_engine::{Engine, Natives, NoNatives, Sequential};
+use seth_engine::{Engine, Evm2Sequential, Natives, NoNatives, Sequential};
 use seth_executor::{execute_block_over, BlockOutput, FlatState, Receipt};
 use seth_giga::autobahn::{evm_genesis, Alloc, Genesis};
 use seth_giga::autobahn_json;
@@ -24,6 +24,7 @@ fn main() -> ExitCode {
     };
     let engine: &dyn Engine = match engine.as_deref() {
         None | Some("sequential") => &Sequential,
+        Some("evm2") => &Evm2Sequential,
         Some("block-stm") => &block_stm,
         Some(other) => {
             eprintln!("unknown engine {other}");

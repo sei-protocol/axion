@@ -312,6 +312,9 @@ pub struct ConsensusMsg {
     pub t: Option<Consensus>,
 }
 
+// A proposal is the largest by its tip votes; one is in flight a view, so
+// boxing it would save nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Consensus {
     #[prost(message, tag = "1")]

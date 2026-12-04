@@ -518,3 +518,231 @@ pub fn recover(message: &B256, signature: &[u8]) -> Option<Address> {
     }
     sig.recover_address_from_prehash(message).ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ML_DSA_44, SLH_DSA_SHA2_128S, SOLO};
+
+    fn fees() -> Fees {
+        Fees {
+            chain_id: 1329,
+            nonce: 7,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 2_000_000_000,
+            gas_limit: 100_000,
+        }
+    }
+
+    fn bytes(len: usize) -> Bytes {
+        vec![0xab; len].into()
+    }
+
+    fn auth(alg: u8) -> PqAuthTx {
+        PqAuthTx {
+            fees: fees(),
+            to: TxKind::Call(Address::repeat_byte(1)),
+            value: U256::from(5),
+            data: bytes(3),
+            access_list: AccessList::default(),
+            sender: Address::repeat_byte(2),
+            alg_id: alg,
+            classical_signature: Bytes::new(),
+            pq_signature: bytes(lengths(alg).unwrap().1),
+        }
+    }
+
+    fn set_key(alg: u8) -> SetPqKeyTx {
+        let (pk, sig) = lengths(alg).unwrap();
+        SetPqKeyTx {
+            fees: fees(),
+            payer: Address::repeat_byte(3),
+            address: Address::repeat_byte(4),
+            alg_id: alg,
+            pk_pq: bytes(pk),
+            migration_nonce: 2,
+            activate_height: 900,
+            transition_mode: SOLO,
+            payer_alg_id: 0,
+            payer_classical_signature: bytes(65),
+            payer_pq_signature: Bytes::new(),
+            auth_classical_signature: bytes(65),
+            auth_pq_signature: Bytes::new(),
+            pop: bytes(sig),
+        }
+    }
+
+    fn create(alg: u8) -> CreatePqAccountTx {
+        let (pk, sig) = lengths(alg).unwrap();
+        CreatePqAccountTx {
+            fees: fees(),
+            payer: Address::repeat_byte(5),
+            alg_id: alg,
+            pk_pq: bytes(pk),
+            creation_salt: B256::repeat_byte(6),
+            initial_value: U256::from(10),
+            payer_alg_id: ML_DSA_44,
+            payer_classical_signature: Bytes::new(),
+            payer_pq_signature: bytes(lengths(ML_DSA_44).unwrap().1),
+            pop: bytes(sig),
+        }
+    }
+
+    fn all() -> Vec<Tx> {
+        [ML_DSA_44, SLH_DSA_SHA2_128S]
+            .into_iter()
+            .flat_map(|alg| {
+                [
+                    Tx::Auth(auth(alg)),
+                    Tx::SetKey(set_key(alg)),
+                    Tx::Create(create(alg)),
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_type_and_profile_round_trips() {
+        for tx in all() {
+            let raw = tx.encode();
+            assert_eq!(Tx::decode(&raw), Ok(tx.clone()));
+            assert_eq!(Tx::decode(&raw).unwrap().encode(), raw);
+            // What the block limit counts is most of a transaction, never
+            // more than it.
+            let counted = tx.auth_bytes() as usize;
+            assert!(counted > raw.len() / 2 && counted < raw.len());
+        }
+    }
+
+    #[test]
+    fn only_the_canonical_encoding_decodes() {
+        for tx in all() {
+            let raw = tx.encode();
+            let mut trailing = raw.clone();
+            trailing.push(0);
+            assert!(Tx::decode(&trailing).is_err(), "a byte after the list");
+            assert!(Tx::decode(&raw[..raw.len() - 1]).is_err(), "a short list");
+            let mut other = raw.clone();
+            other[0] = 0x73;
+            assert!(Tx::decode(&other).is_err(), "another type");
+            // The same fields under another SIP-5 type are another shape.
+            other[0] = if raw[0] == PQ_AUTH_TX_TYPE {
+                SET_PQ_KEY_TX_TYPE
+            } else {
+                PQ_AUTH_TX_TYPE
+            };
+            assert!(Tx::decode(&other).is_err());
+        }
+        assert!(Tx::decode(&[]).is_err());
+        assert!(Tx::decode(&[PQ_AUTH_TX_TYPE]).is_err());
+        assert!(Tx::decode(&[PQ_AUTH_TX_TYPE, 0x80]).is_err(), "not a list");
+
+        // An integer with a leading zero byte: the nonce 7 as 0x82 0x00 0x07.
+        let tx = auth(ML_DSA_44);
+        let mut fields = tx.unsigned();
+        fields.extend::<[&dyn Encodable; 2]>([&tx.classical_signature, &tx.pq_signature]);
+        // The transaction with field `at` encoded as `bytes` instead.
+        let with = |at: usize, bytes: &[u8]| {
+            let mut payload = Vec::new();
+            for (i, field) in fields.iter().enumerate() {
+                match i == at {
+                    true => payload.extend(bytes),
+                    false => field.encode(&mut payload),
+                }
+            }
+            let mut raw = vec![PQ_AUTH_TX_TYPE];
+            Header {
+                list: true,
+                payload_length: payload.len(),
+            }
+            .encode(&mut raw);
+            raw.extend(payload);
+            raw
+        };
+        assert_eq!(Tx::decode(&with(1, &[0x07])), Ok(Tx::Auth(tx.clone())));
+        assert_eq!(
+            Tx::decode(&with(1, &[0x82, 0x00, 0x07])),
+            Err(Error("malformed field"))
+        );
+        assert_eq!(
+            Tx::decode(&with(1, &[0x81, 0x07])),
+            Err(Error("malformed field"))
+        );
+        // The extended EIP-7702 tuples are not implemented: any
+        // authorization is refused, not ignored.
+        assert_eq!(
+            Tx::decode(&with(9, &[0xc1, 0xc0])),
+            Err(Error("authorization list is not empty"))
+        );
+    }
+
+    #[test]
+    fn keys_and_signatures_have_their_profiles_lengths() {
+        let refused = |tx: Tx| Tx::decode(&tx.encode()).is_err();
+        for alg in [ML_DSA_44, SLH_DSA_SHA2_128S] {
+            let (pk, sig) = lengths(alg).unwrap();
+            for len in [0, sig - 1, sig + 1] {
+                let mut tx = auth(alg);
+                tx.pq_signature = bytes(len);
+                assert!(refused(Tx::Auth(tx)));
+                let mut tx = set_key(alg);
+                tx.pop = bytes(len);
+                assert!(refused(Tx::SetKey(tx)));
+                let mut tx = create(alg);
+                tx.pop = bytes(len);
+                assert!(refused(Tx::Create(tx)));
+            }
+            for len in [0, pk - 1, pk + 1] {
+                let mut tx = set_key(alg);
+                tx.pk_pq = bytes(len);
+                assert!(refused(Tx::SetKey(tx)));
+                let mut tx = create(alg);
+                tx.pk_pq = bytes(len);
+                assert!(refused(Tx::Create(tx)));
+            }
+            let mut tx = auth(alg);
+            tx.classical_signature = bytes(64);
+            assert!(refused(Tx::Auth(tx)));
+            let mut tx = auth(alg);
+            tx.classical_signature = bytes(65);
+            assert!(!refused(Tx::Auth(tx)), "a dual signature");
+            // A payer without a binding carries no PQ signature.
+            let mut tx = set_key(alg);
+            tx.payer_pq_signature = bytes(lengths(ML_DSA_44).unwrap().1);
+            assert!(refused(Tx::SetKey(tx)));
+        }
+        for unknown in [0, 3, 0xff] {
+            let mut tx = auth(ML_DSA_44);
+            tx.alg_id = unknown;
+            assert!(refused(Tx::Auth(tx)));
+        }
+    }
+
+    #[test]
+    fn each_signature_signs_its_own_message() {
+        let (set, created) = (set_key(ML_DSA_44), create(ML_DSA_44));
+        let messages = [
+            auth(ML_DSA_44).message(),
+            set.message(),
+            set.binding_message(),
+            set.pop_message(),
+            created.message(),
+            created.pop_message(),
+        ];
+        for (i, a) in messages.iter().enumerate() {
+            for b in &messages[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        // A signature is not part of what it signs; every other field is.
+        let mut tx = auth(ML_DSA_44);
+        let message = tx.message();
+        tx.pq_signature = bytes(1);
+        assert_eq!(tx.message(), message);
+        tx.fees.nonce += 1;
+        assert_ne!(tx.message(), message);
+        let mut other = auth(ML_DSA_44);
+        other.fees.chain_id += 1;
+        assert_ne!(other.message(), message);
+    }
+}

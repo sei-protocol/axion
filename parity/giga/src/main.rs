@@ -41,13 +41,16 @@ fn main() -> ExitCode {
         ..block_stm
     };
     let engine: &dyn Engine = match args.first().map(String::as_str) {
-        Some("--block-stm") => &block_stm,
-        Some("--evm2-block-stm") => &evm2_block_stm,
+        Some("--block-stm") => {
+            args.remove(0);
+            &block_stm
+        }
+        Some("--evm2-block-stm") => {
+            args.remove(0);
+            &evm2_block_stm
+        }
         _ => &Sequential,
     };
-    if !std::ptr::addr_eq(engine, &Sequential as &dyn Engine) {
-        args.remove(0);
-    }
     if args.is_empty() {
         eprintln!("usage: seth-giga-replay [--block-stm|--evm2-block-stm] <block.json>...");
         return ExitCode::from(2);

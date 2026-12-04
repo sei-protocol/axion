@@ -8,8 +8,9 @@ use seth_engine::NativeState;
 
 use super::dec::Wide;
 use super::delegation::{
-    remove_validator, transfer, Block, ERR_ESCROW_SHORT, ERR_INVALID_TRANSITION,
+    remove_if_vacant, transfer, Block, ERR_ESCROW_SHORT, ERR_INVALID_TRANSITION,
 };
+use super::staged::apply_staged;
 use super::storage::{
     at, BondedValidator, Queue, StakingStore, Validator, ValidatorPower, QUEUE_COMPLETION_TIME,
     RQ_DELEGATOR, RQ_DST_VALIDATOR, RQ_SRC_VALIDATOR, STATUS_BONDED, STATUS_UNBONDED,
@@ -22,81 +23,114 @@ use crate::params;
 /// unbonding entry an unbonding queue entry pays.
 pub const END_BLOCK_BUDGET: u64 = 3_000;
 
-const NANOS_PER_SECOND: u64 = 1_000_000_000;
-const DEGRADED: &str = "stored data does not add up";
+pub(super) const DEGRADED: &str = "stored data does not add up";
 const ERR_NO_BONDED_POWER: &str = "the bonded set would have no power";
 const ERR_JAILED_IN_POWER_INDEX: &str = "jailed validator in the power index";
 const ERR_UNKNOWN_VALIDATOR: &str = "validator in the bonded set or power index does not exist";
 const ERR_POWER_OVERFLOW: &str = "consensus power does not fit 64 bits";
 const ERR_REDELEGATION_COUNTED: &str = "redelegation entry was not counted";
 
-/// The epoch snapshots kept: an epoch's committee comes from the snapshot two
-/// epochs before it.
-pub const EPOCH_SNAPSHOTS_KEPT: u64 = 3;
-
-/// Updates the bonded set, snapshots it when the block closes an epoch, then
-/// completes the validators, unbonding entries and redelegation entries whose
-/// time has come, in that order, and returns what failed. Before staking's
-/// params are written it does nothing.
-pub fn end_block(
-    state: &mut dyn NativeState,
-    number: u64,
-    timestamp: u64,
-    closing_epoch: Option<u64>,
-) -> Vec<String> {
+/// Closes the epoch the block closes, or before staking starts bonds its
+/// genesis validators, advances the current epoch, then completes the
+/// unbonding and redelegation entries whose time has come, and returns what
+/// failed. Before staking's params are written it does nothing.
+pub fn end_block(state: &mut dyn NativeState, block: Block) -> Vec<String> {
     if !params::has_staking(state) {
         return Vec::new();
     }
-    let block = Block {
-        number,
-        now: timestamp.wrapping_mul(NANOS_PER_SECOND),
-    };
     let mut st = StakingStore::new(state);
-    let params = st.params();
     let mut failures = Vec::new();
-    let snap = st.s.state.snapshot();
-    if let Err(e) = apply_bonded_set(block, &mut st, &params) {
-        st.s.state.revert_to(snap);
-        failures.push(format!("{DEGRADED}: bonded set kept as it was: {e}"));
+    if let Some(epoch) = block.closing_epoch {
+        close_epoch(block, &mut st, epoch, &mut failures);
+    } else if !st.started() {
+        let params = st.params();
+        update_bonded_set_reporting(block, &mut st, &params, &mut failures);
     }
-    if let Some(epoch) = closing_epoch {
-        if let Err(e) = snapshot_epoch(&mut st, epoch) {
-            failures.push(format!(
-                "{DEGRADED}: epoch {epoch}'s bonded set not snapshotted: {e}"
-            ));
-        }
-    }
+    advance_epoch(block, &mut st);
     drain(
-        block,
-        &mut st,
-        Queue::VALIDATOR,
-        "validator",
-        &mut failures,
-        |_, _| 1,
-        complete_validator_unbonding,
-    );
-    drain(
-        block,
         &mut st,
         Queue::UNBONDING,
+        block.now,
         "unbonding",
         &mut failures,
-        |st, e| {
+        Some(&|st: &mut StakingStore<'_>, e| {
             let (delegator, op) = st.unbonding_queue_entry(e);
             st.unbonding_entry_count(delegator, op).wrapping_add(1)
-        },
-        |st, e| complete_unbonding(block, st, e),
+        }),
+        |st, e, _| complete_unbonding(block, st, e),
+        None::<Fail>,
     );
     drain(
-        block,
         &mut st,
         Queue::REDELEGATION,
+        block.now,
         "redelegation",
         &mut failures,
-        |_, _| 1,
-        complete_redelegation,
+        Some(&|_: &mut StakingStore<'_>, _| 1),
+        |st, e, _| complete_redelegation(st, e),
+        None::<Fail>,
     );
     failures
+}
+
+/// Applies the operations staged for the epoch that ends, updates the bonded
+/// set, completes the validators whose unbonding has ended, adopts the params
+/// precompile's staking params and snapshots the bonded set as the staged
+/// operations will leave it.
+fn close_epoch(block: Block, st: &mut StakingStore<'_>, epoch: u64, failures: &mut Vec<String>) {
+    st.set_staged_work(0);
+    let params = st.params();
+    let ended = st.current_epoch();
+    apply_staged(block, st, &params, ended, failures);
+    update_bonded_set_reporting(block, st, &params, failures);
+    drain(
+        st,
+        Queue::VALIDATOR,
+        block.now,
+        "validator",
+        failures,
+        Some(&|_: &mut StakingStore<'_>, _| 1),
+        |st, e, _| complete_validator_unbonding(st, e),
+        None::<Fail>,
+    );
+    let adopted = st.adopt_params();
+    if let Err(e) = snapshot_epoch(block, st, &adopted) {
+        failures.push(format!(
+            "{DEGRADED}: epoch {epoch}'s bonded set not snapshotted: {e}"
+        ));
+    }
+}
+
+/// Moves the current epoch up to the block's, or past the one it closes.
+fn advance_epoch(block: Block, st: &mut StakingStore<'_>) {
+    let next = match block.closing_epoch {
+        Some(closing) => Some(closing.wrapping_add(1)),
+        None => block.epoch,
+    };
+    if let Some(next) = next.filter(|&next| next > st.current_epoch()) {
+        st.set_current_epoch(next);
+    }
+}
+
+fn update_bonded_set_reporting(
+    block: Block,
+    st: &mut StakingStore<'_>,
+    params: &params::Staking,
+    failures: &mut Vec<String>,
+) {
+    if let Err(e) = update_bonded_set(block, st, params) {
+        failures.push(format!("{DEGRADED}: bonded set kept as it was: {e}"));
+    }
+}
+
+/// Applies the bonded set, writing nothing when it fails.
+fn update_bonded_set(
+    block: Block,
+    st: &mut StakingStore<'_>,
+    params: &params::Staking,
+) -> Result<(), String> {
+    let snap = st.s.state.snapshot();
+    apply_bonded_set(block, st, params).inspect_err(|_| st.s.state.revert_to(snap))
 }
 
 /// Bonds the first `max_validators` validators of the power index that have
@@ -252,49 +286,85 @@ pub(super) fn bonded_validators(st: &mut StakingStore<'_>) -> Result<Vec<BondedV
         .collect()
 }
 
-/// Copies the bonded set, with each member's consensus key, into `epoch`'s
-/// snapshot and deletes the one no longer among the latest
-/// [`EPOCH_SNAPSHOTS_KEPT`].
-fn snapshot_epoch(st: &mut StakingStore<'_>, epoch: u64) -> Result<(), String> {
-    // The keys are copied, as a member can be removed before its snapshot retires.
-    let set = bonded_validators(st)?;
-    st.set_epoch_validators(epoch, &set);
-    if let Some(retired) = epoch.checked_sub(EPOCH_SNAPSHOTS_KEPT) {
-        st.set_epoch_validators(retired, &[]);
-    }
-    st.set_latest_snapshot_epoch(epoch);
+/// The bonded set as it will be once every staged operation takes effect,
+/// computed on the state and then reverted.
+fn projected_bonded_set(
+    block: Block,
+    st: &mut StakingStore<'_>,
+    params: &params::Staking,
+) -> Result<Vec<BondedValidator>, String> {
+    let snap = st.s.state.snapshot();
+    apply_staged(block, st, params, u64::MAX, &mut Vec::new());
+    let _ = update_bonded_set(block, st, params);
+    let set = bonded_validators(st);
+    st.s.state.revert_to(snap);
+    set
+}
+
+/// Writes the projected bonded set, with each member's consensus key, as the
+/// epoch snapshot.
+fn snapshot_epoch(
+    block: Block,
+    st: &mut StakingStore<'_>,
+    params: &params::Staking,
+) -> Result<(), String> {
+    // The keys are copied, as a member can be removed before the next snapshot.
+    let set = projected_bonded_set(block, st, params)?;
+    st.set_epoch_validators(&set);
     Ok(())
 }
 
-/// Completes each due entry of `q` in order under a budget of its own, until
-/// none is due or the next does not fit what is left. A completion that fails
-/// is reverted and its entry dropped all the same. A queue whose head is past
-/// its tail is reported and left alone.
-fn drain(
-    block: Block,
+/// What settles a queue entry whose completion failed.
+pub(super) type Fail = fn(&mut StakingStore<'_>, U256, &mut Vec<String>) -> Result<(), String>;
+
+/// The budget a queue entry costs to drain.
+type EntryCost = dyn Fn(&mut StakingStore<'_>, U256) -> u64;
+
+/// Completes each entry of `q` due by `now` in order, under a budget of its
+/// own when `cost` prices them, until none is due or the next does not fit
+/// what is left. A completion that fails is reverted and its entry dropped
+/// all the same, after `fail` settles it. A queue whose head is past its tail
+/// is reported and left alone.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn drain(
     st: &mut StakingStore<'_>,
     q: Queue,
+    now: u64,
     name: &str,
     failures: &mut Vec<String>,
-    cost: impl Fn(&mut StakingStore<'_>, U256) -> u64,
-    complete: impl Fn(&mut StakingStore<'_>, U256) -> Result<(), String>,
+    cost: Option<&EntryCost>,
+    mut complete: impl FnMut(&mut StakingStore<'_>, U256, &mut Vec<String>) -> Result<(), String>,
+    mut fail: Option<
+        impl FnMut(&mut StakingStore<'_>, U256, &mut Vec<String>) -> Result<(), String>,
+    >,
 ) {
     if let Err(e) = st.queue(q).check() {
         failures.push(format!("{DEGRADED}: {name} queue: {e}"));
         return;
     }
     let mut budget = END_BLOCK_BUDGET;
-    while let Some(e) = st.queue(q).due(block.now) {
-        if !take(&mut budget, cost(st, e)) {
-            return;
+    while let Some(e) = st.queue(q).due(now) {
+        if let Some(cost) = cost {
+            if !take(&mut budget, cost(st, e)) {
+                return;
+            }
         }
         let snap = st.s.state.snapshot();
-        if let Err(err) = complete(st, e) {
+        if let Err(err) = complete(st, e, failures) {
             st.s.state.revert_to(snap);
             let head = st.queue(q).head();
             failures.push(format!(
                 "{DEGRADED}: {name} queue entry {head} dropped: {err}"
             ));
+            if let Some(fail) = fail.as_mut() {
+                let snap = st.s.state.snapshot();
+                if let Err(err) = fail(st, e, failures) {
+                    st.s.state.revert_to(snap);
+                    failures.push(format!(
+                        "{DEGRADED}: {name} queue entry {head} left unsettled: {err}"
+                    ));
+                }
+            }
         }
         st.queue(q).pop();
     }
@@ -315,7 +385,7 @@ pub fn take(budget: &mut u64, n: u64) -> bool {
 }
 
 /// Makes the validator of validator queue entry `e` unbonded, and removes it
-/// when it has no shares left. An entry left by a validator that bonded again
+/// when it is vacant. An entry left by a validator that bonded again
 /// since is skipped.
 fn complete_validator_unbonding(st: &mut StakingStore<'_>, e: U256) -> Result<(), String> {
     let op = st.s.address_at(at(e, VQ_OPERATOR), VQ_OPERATOR.1);
@@ -333,10 +403,7 @@ fn complete_validator_unbonding(st: &mut StakingStore<'_>, e: U256) -> Result<()
     }
     v.status = STATUS_UNBONDED;
     st.set_validator(op, &v);
-    if v.delegator_shares.is_zero() {
-        remove_validator(st, op, &v)?;
-    }
-    Ok(())
+    remove_if_vacant(st, op, &v)
 }
 
 /// Pays the delegator of unbonding queue entry `e` every matured entry of its

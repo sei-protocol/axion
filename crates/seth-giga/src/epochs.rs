@@ -3,6 +3,8 @@
 
 use std::fmt;
 
+use alloy_primitives::{hex, keccak256, U256};
+
 use seth_executor::{Row, View};
 use seth_state_layout::flat;
 
@@ -57,6 +59,12 @@ impl fmt::Display for EpochError {
 
 impl std::error::Error for EpochError {}
 
+impl From<String> for EpochError {
+    fn from(why: String) -> Self {
+        Self(why)
+    }
+}
+
 fn error(why: impl Into<String>) -> EpochError {
     EpochError(why.into())
 }
@@ -108,10 +116,13 @@ impl EpochParams {
 
     /// The registry `road` writes to the state, given the registry before
     /// it, or `None` if it writes none.
+    /// `staked` gives the weights of the staking snapshot after `road`, and
+    /// is read only when `road` closes an epoch.
     pub fn after(
         &self,
         before: Option<Registry>,
         road: u64,
+        staked: impl FnOnce() -> Result<Vec<([u8; 32], u64)>, EpochError>,
     ) -> Result<Option<Registry>, EpochError> {
         let mut registry = match before {
             Some(registry) => registry,
@@ -143,7 +154,14 @@ impl EpochParams {
         let next_road = first_road
             .checked_add(length)
             .ok_or(error("road out of range"))?;
-        let members = committee(&newest.members, &self.weights, index)?;
+        let staked =
+            staked().map_err(|e| error(format!("read staking's committee at road {road}: {e}")))?;
+        let weights = if staked.is_empty() {
+            &self.weights
+        } else {
+            &staked
+        };
+        let members = committee(&newest.members, weights, index)?;
         let mut epochs = registry.epochs;
         epochs.push(Epoch {
             index,
@@ -159,13 +177,55 @@ impl EpochParams {
 
     /// The registry `road` writes, read from the state `view` it executes
     /// on, or `None` if it writes none.
-    pub fn row_on(&self, view: View<'_>, road: u64) -> Result<Option<Vec<u8>>, EpochError> {
+    /// `storage` reads the staking address's storage after `road`.
+    pub fn row_on(
+        &self,
+        view: View<'_>,
+        road: u64,
+        storage: impl FnMut(U256) -> Result<U256, EpochError>,
+    ) -> Result<Option<Vec<u8>>, EpochError> {
         if !self.may_write(road) {
             return Ok(None);
         }
         let before = read(view)?;
-        Ok(self.after(before, road)?.map(|registry| registry.encode()))
+        Ok(self
+            .after(before, road, || staking_weights(storage))?
+            .map(|registry| registry.encode()))
     }
+}
+
+/// The slot of the staking snapshot's member count.
+const STAKING_SNAPSHOT_SLOT: U256 = U256::from_limbs([2, 0, 0, 0]);
+
+/// The weight of each member of the staking snapshot that `storage` reads,
+/// or none when it is empty. It fails on more than [`MAX_VALIDATORS`]
+/// members or a repeated key.
+pub fn staking_weights(
+    mut storage: impl FnMut(U256) -> Result<U256, EpochError>,
+) -> Result<Vec<([u8; 32], u64)>, EpochError> {
+    let n = storage(STAKING_SNAPSHOT_SLOT)?.as_limbs()[0];
+    if n > MAX_VALIDATORS as u64 {
+        return Err(error(format!("invalid stored bonded set: {n} validators")));
+    }
+    let data = U256::from_be_bytes(keccak256(STAKING_SNAPSHOT_SLOT.to_be_bytes::<32>()).0);
+    let mut weights: Vec<([u8; 32], u64)> = Vec::with_capacity(n as usize);
+    for j in 0..n {
+        let first = data.wrapping_add(U256::from(2 * j));
+        let key = storage(first.wrapping_add(U256::from(1)))?.to_be_bytes::<32>();
+        let power = u64::from_be_bytes(
+            storage(first)?.to_be_bytes::<32>()[4..12]
+                .try_into()
+                .expect("8 bytes"),
+        );
+        if weights.iter().any(|(k, _)| *k == key) {
+            return Err(error(format!(
+                "duplicate consensus key {} in staking's epoch snapshot",
+                hex::encode(key)
+            )));
+        }
+        weights.push((key, power));
+    }
+    Ok(weights)
 }
 
 /// The registry the state `view` holds, if it holds one.
@@ -428,6 +488,98 @@ fn field_bytes(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
 mod tests {
     use super::*;
 
+    use std::collections::HashMap;
+
+    use alloy_primitives::{Address, Bytes, Log, B256};
+    use seth_engine::NativeState;
+    use seth_gov::staking::storage::StakingStore;
+    use seth_gov::staking::BondedValidator;
+
+    /// Storage alone, as staking's epoch snapshot needs.
+    #[derive(Default)]
+    struct Slots(HashMap<U256, U256>);
+
+    impl NativeState for Slots {
+        fn balance(&mut self, _: Address) -> U256 {
+            unimplemented!()
+        }
+        fn add_balance(&mut self, _: Address, _: U256) {
+            unimplemented!()
+        }
+        fn sub_balance(&mut self, _: Address, _: U256) -> bool {
+            unimplemented!()
+        }
+        fn nonce(&mut self, _: Address) -> u64 {
+            unimplemented!()
+        }
+        fn set_nonce(&mut self, _: Address, _: u64) {
+            unimplemented!()
+        }
+        fn set_code(&mut self, _: Address, _: Bytes) {
+            unimplemented!()
+        }
+        fn code(&mut self, _: Address) -> Bytes {
+            unimplemented!()
+        }
+        fn storage(&mut self, _: Address, slot: U256) -> U256 {
+            self.0.get(&slot).copied().unwrap_or_default()
+        }
+        fn set_storage(&mut self, _: Address, slot: U256, value: U256) {
+            self.0.insert(slot, value);
+        }
+        fn log(&mut self, _: Log) {
+            unimplemented!()
+        }
+        fn failed(&self) -> bool {
+            false
+        }
+        fn snapshot(&mut self) -> usize {
+            unimplemented!()
+        }
+        fn revert_to(&mut self, _: usize) {
+            unimplemented!()
+        }
+    }
+
+    /// The weights `staking_weights` reads from the snapshot staking writes
+    /// for `set` over `slots`.
+    fn snapshot_weights(
+        slots: &mut Slots,
+        set: &[([u8; 32], u64)],
+    ) -> Result<Vec<([u8; 32], u64)>, EpochError> {
+        let set: Vec<BondedValidator> = (0u8..)
+            .zip(set)
+            .map(|(i, &(key, power))| BondedValidator {
+                operator: Address::repeat_byte(i.wrapping_add(1)),
+                consensus_pubkey: B256::from(key),
+                power,
+            })
+            .collect();
+        StakingStore::new(slots).set_epoch_validators(&set);
+        staking_weights(|slot| Ok(slots.0.get(&slot).copied().unwrap_or_default()))
+    }
+
+    #[test]
+    fn reads_the_staking_snapshot_staking_writes() {
+        let mut slots = Slots::default();
+        let set = [([1; 32], u64::MAX), ([2; 32], 7), ([3; 32], 1)];
+        assert_eq!(snapshot_weights(&mut slots, &set).unwrap(), set);
+        assert_eq!(
+            snapshot_weights(&mut slots, &set[1..2]).unwrap(),
+            &set[1..2]
+        );
+        assert!(snapshot_weights(&mut slots, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn refuses_a_staking_snapshot_with_a_repeated_key_or_too_many_members() {
+        let mut slots = Slots::default();
+        assert!(snapshot_weights(&mut slots, &[([1; 32], 1), ([1; 32], 2)]).is_err());
+        let set: Vec<([u8; 32], u64)> = (0..=MAX_VALIDATORS as u8).map(|i| ([i; 32], 1)).collect();
+        assert!(snapshot_weights(&mut slots, &set[..MAX_VALIDATORS]).is_ok());
+        assert!(snapshot_weights(&mut slots, &set).is_err());
+    }
+
     fn params() -> EpochParams {
         EpochParams {
             first_road: 1,
@@ -439,22 +591,35 @@ mod tests {
     #[test]
     fn derives_a_closing_road_seen_again_the_same() {
         let p = params();
-        let genesis = p.after(None, 1).unwrap().unwrap();
+        let genesis = p.after(None, 1, || Ok(Vec::new())).unwrap().unwrap();
         assert_eq!(genesis, p.genesis().unwrap());
-        assert_eq!(p.after(Some(genesis.clone()), 2).unwrap(), None);
-        let third = p.after(Some(genesis), 3).unwrap().unwrap();
-        let fourth = p.after(Some(third.clone()), 6).unwrap().unwrap();
+        assert_eq!(
+            p.after(Some(genesis.clone()), 2, || Ok(Vec::new()))
+                .unwrap(),
+            None
+        );
+        let third = p
+            .after(Some(genesis), 3, || Ok(Vec::new()))
+            .unwrap()
+            .unwrap();
+        let fourth = p
+            .after(Some(third.clone()), 6, || Ok(Vec::new()))
+            .unwrap()
+            .unwrap();
         let indices = |r: &Registry| r.epochs().iter().map(|e| e.index).collect::<Vec<_>>();
         assert_eq!(
             (indices(&third), indices(&fourth)),
             (vec![0, 1, 2], vec![1, 2, 3])
         );
-        assert_eq!(p.after(Some(fourth.clone()), 6).unwrap(), Some(fourth));
         assert_eq!(
-            p.after(Some(third.clone()), 1).unwrap(),
+            p.after(Some(fourth.clone()), 6, || Ok(Vec::new())).unwrap(),
+            Some(fourth)
+        );
+        assert_eq!(
+            p.after(Some(third.clone()), 1, || Ok(Vec::new())).unwrap(),
             Some(third.clone())
         );
-        assert!(p.after(Some(third), 9).is_err());
+        assert!(p.after(Some(third), 9, || Ok(Vec::new())).is_err());
     }
 
     #[test]

@@ -16,23 +16,29 @@ use crate::solstorage::{
 const LAST_VALIDATORS: u64 = 0;
 const LAST_TOTAL_POWER: u64 = 1;
 const EPOCH_VALIDATORS: u64 = 2;
-const NEXT_SNAPSHOT_EPOCH: u64 = 3;
-const VALIDATORS: u64 = 4;
-const VALIDATOR_SET: u64 = 5;
-const VALIDATORS_BY_CONSENSUS_PUBKEY: u64 = 7;
-pub const VALIDATORS_BY_POWER: u64 = 8;
-const DELEGATIONS: u64 = 9;
-const DELEGATIONS_BY_DELEGATOR: u64 = 10;
-const DELEGATIONS_BY_VALIDATOR: u64 = 11;
-const UNBONDING_DELEGATIONS: u64 = 12;
-const REDELEGATION_ENTRY_COUNTS: u64 = 13;
-const REDELEGATIONS_BY_VAL_DST: u64 = 14;
-const UNBONDING_QUEUE_BOUNDS: u64 = 15;
-const UNBONDING_QUEUE: u64 = 16;
-const REDELEGATION_QUEUE_BOUNDS: u64 = 17;
-const REDELEGATION_QUEUE: u64 = 18;
-const VALIDATOR_QUEUE_BOUNDS: u64 = 19;
-const VALIDATOR_QUEUE: u64 = 20;
+const VALIDATORS: u64 = 3;
+const VALIDATOR_SET: u64 = 4;
+const VALIDATORS_BY_CONSENSUS_PUBKEY: u64 = 6;
+pub const VALIDATORS_BY_POWER: u64 = 7;
+const DELEGATIONS: u64 = 8;
+const DELEGATIONS_BY_DELEGATOR: u64 = 9;
+const DELEGATIONS_BY_VALIDATOR: u64 = 10;
+const UNBONDING_DELEGATIONS: u64 = 11;
+const REDELEGATION_ENTRY_COUNTS: u64 = 12;
+const REDELEGATIONS_BY_VAL_DST: u64 = 13;
+const UNBONDING_QUEUE_BOUNDS: u64 = 14;
+const UNBONDING_QUEUE: u64 = 15;
+const REDELEGATION_QUEUE_BOUNDS: u64 = 16;
+const REDELEGATION_QUEUE: u64 = 17;
+const VALIDATOR_QUEUE_BOUNDS: u64 = 18;
+const VALIDATOR_QUEUE: u64 = 19;
+const CURRENT_EPOCH: u64 = 20;
+const STAGED_QUEUE_BOUNDS: u64 = 21;
+const STAGED_QUEUE: u64 = 22;
+const STAGED_DELEGATIONS: u64 = 23;
+const STAGED_INBOUND: u64 = 24;
+const STAGED_WORK: u64 = 25;
+const PARAMS: u64 = 26;
 
 /// A struct member: its slot from the struct's base, and its byte offset in
 /// that slot.
@@ -97,9 +103,31 @@ pub const RQ_SHARES_DST: Member = Member(4, 0);
 pub const VQ_UNBONDING_HEIGHT: Member = Member(0, 8);
 pub const VQ_OPERATOR: Member = Member(1, 0);
 
+// StakingStorage.StagedOperation members after its epoch, the completion
+// time every queue entry begins with.
+const SO_KIND: Member = Member(0, 8);
+const SO_DELEGATOR: Member = Member(0, 9);
+const SO_VALIDATOR: Member = Member(1, 0);
+const SO_DST_VALIDATOR: Member = Member(2, 0);
+const SO_AMOUNT: Member = Member(3, 0);
+
+// StakingStorage.StagedDelegation members.
+const SD_SHARES_OUT: Member = Member(0, 0);
+const SD_UNDELEGATIONS: Member = Member(1, 0);
+const SD_REDELEGATIONS_OUT: Member = Member(1, 8);
+const SD_REDELEGATIONS_IN: Member = Member(1, 16);
+
+// StakingStorage.Params members.
+const P_UNBONDING_TIME: Member = Member(0, 0);
+const P_MAX_VALIDATORS: Member = Member(0, 8);
+const P_MAX_ENTRIES: Member = Member(0, 12);
+const P_MAX_VOTING_POWER_RATIO: Member = Member(1, 0);
+const P_MAX_VOTING_POWER_ENFORCEMENT_THRESHOLD: Member = Member(2, 0);
+
 const UNBONDING_QUEUE_ENTRY_SLOTS: u64 = 2;
 const REDELEGATION_QUEUE_ENTRY_SLOTS: u64 = 5;
 const VALIDATOR_QUEUE_ENTRY_SLOTS: u64 = 2;
+const STAGED_QUEUE_ENTRY_SLOTS: u64 = 4;
 
 pub const STATUS_UNBONDED: u8 = 1;
 pub const STATUS_UNBONDING: u8 = 2;
@@ -148,6 +176,15 @@ impl Validator {
         Ok(Wide::from(self.delegator_shares) * Wide::from(amount) / Wide::from(self.tokens))
     }
 
+    /// The tokens taking `shares` out pays, truncated: the last shares out
+    /// take every token left.
+    pub fn unbonded_tokens(&self, shares: U256) -> U256 {
+        if shares == self.delegator_shares {
+            return self.tokens;
+        }
+        (self.tokens_from_shares(shares) / Wide::from(dec::ONE)).wrapping_to()
+    }
+
     /// The tokens `shares` are worth, rounded as `sdk.Dec` rounds.
     pub fn tokens_from_shares(&self, shares: U256) -> Wide {
         if self.delegator_shares.is_zero() {
@@ -176,6 +213,27 @@ pub struct ValidatorPower {
     pub power: u64,
 }
 
+/// An operation staged to take effect at the end of `epoch`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StagedOperation {
+    pub epoch: u64,
+    pub kind: u8,
+    pub delegator: Address,
+    pub validator: Address,
+    pub dst_validator: Address,
+    pub amount: U256,
+}
+
+/// What a delegator's staged operations will take from or add to one of its
+/// delegations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StagedDelegation {
+    pub shares_out: U256,
+    pub undelegations: u64,
+    pub redelegations_out: u64,
+    pub redelegations_in: u64,
+}
+
 /// One unbonding delegation entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UnbondingEntry {
@@ -190,7 +248,7 @@ pub struct StakingStore<'s> {
     pub s: Store<'s>,
 }
 
-fn validator_base(op: Address) -> U256 {
+pub(super) fn validator_base(op: Address) -> U256 {
     map_address(slot(VALIDATORS), op)
 }
 
@@ -213,6 +271,10 @@ fn redelegation_count_slot(delegator: Address, src: Address, dst: Address) -> U2
     )
 }
 
+fn staged_delegation_base(delegator: Address, op: Address) -> U256 {
+    map_address(map_address(slot(STAGED_DELEGATIONS), delegator), op)
+}
+
 fn receiving_slot(dst: Address, delegator: Address) -> U256 {
     map_address(map_address(slot(REDELEGATIONS_BY_VAL_DST), dst), delegator)
 }
@@ -227,8 +289,49 @@ impl<'s> StakingStore<'s> {
         }
     }
 
+    /// The params staking applies.
     pub fn params(&mut self) -> params::Staking {
-        params::read_staking(self.s.state)
+        let base = slot(PARAMS);
+        params::Staking {
+            unbonding_time: self.s.u64(at(base, P_UNBONDING_TIME), P_UNBONDING_TIME.1),
+            max_validators: self.s.u32(at(base, P_MAX_VALIDATORS), P_MAX_VALIDATORS.1),
+            max_entries: self.s.u32(at(base, P_MAX_ENTRIES), P_MAX_ENTRIES.1),
+            max_voting_power_ratio: self.s.u256(at(base, P_MAX_VOTING_POWER_RATIO)),
+            max_voting_power_enforcement_threshold: self
+                .s
+                .u256(at(base, P_MAX_VOTING_POWER_ENFORCEMENT_THRESHOLD)),
+        }
+    }
+
+    /// Makes the params precompile's staking params the ones staking
+    /// applies, and returns them.
+    pub fn adopt_params(&mut self) -> params::Staking {
+        let p = params::read_staking(self.s.state);
+        let base = slot(PARAMS);
+        self.s.set_u64(
+            at(base, P_UNBONDING_TIME),
+            P_UNBONDING_TIME.1,
+            p.unbonding_time,
+        );
+        self.s.set_u32(
+            at(base, P_MAX_VALIDATORS),
+            P_MAX_VALIDATORS.1,
+            p.max_validators,
+        );
+        self.s
+            .set_u32(at(base, P_MAX_ENTRIES), P_MAX_ENTRIES.1, p.max_entries);
+        self.s
+            .set_u256(at(base, P_MAX_VOTING_POWER_RATIO), p.max_voting_power_ratio);
+        self.s.set_u256(
+            at(base, P_MAX_VOTING_POWER_ENFORCEMENT_THRESHOLD),
+            p.max_voting_power_enforcement_threshold,
+        );
+        p
+    }
+
+    /// Whether staking has bonded a set.
+    pub fn started(&mut self) -> bool {
+        !self.last_total_power().is_zero()
     }
 
     pub fn failed(&self) -> bool {
@@ -356,10 +459,10 @@ impl<'s> StakingStore<'s> {
         self.s.set_u256(base, U256::from(len));
     }
 
-    /// The bonded set snapshotted at the end of `epoch`, or none when that
-    /// epoch has no snapshot.
-    pub fn epoch_validators(&mut self, epoch: u64) -> Result<Vec<BondedValidator>, String> {
-        let base = map_u64(slot(EPOCH_VALIDATORS), epoch);
+    /// The latest epoch snapshot, or none before the first. It fails on a
+    /// set longer than any `max_validators` allows.
+    pub fn epoch_validators(&mut self) -> Result<Vec<BondedValidator>, String> {
+        let base = slot(EPOCH_VALIDATORS);
         let n = self.s.u64(base, 0);
         if n > u64::from(MAX_BONDED_VALIDATORS) {
             return Err(format!("{ERR_INVALID_STORED_SET}: {n} validators"));
@@ -377,10 +480,10 @@ impl<'s> StakingStore<'s> {
             .collect())
     }
 
-    /// Replaces `epoch`'s snapshot, zeroing the slots the new one no longer
+    /// Replaces the epoch snapshot, zeroing the slots the new one no longer
     /// covers.
-    pub fn set_epoch_validators(&mut self, epoch: u64, set: &[BondedValidator]) {
-        let base = map_u64(slot(EPOCH_VALIDATORS), epoch);
+    pub fn set_epoch_validators(&mut self, set: &[BondedValidator]) {
+        let base = slot(EPOCH_VALIDATORS);
         let old = self.s.u64(base, 0).min(u64::from(MAX_BONDED_VALIDATORS));
         let data = array_data(base);
         for (i, v) in (0..).zip(set) {
@@ -399,14 +502,104 @@ impl<'s> StakingStore<'s> {
         self.s.set_u256(base, U256::from(len));
     }
 
-    /// The latest epoch with a snapshot, or none before any.
-    pub fn latest_snapshot_epoch(&mut self) -> Option<u64> {
-        self.s.u64(slot(NEXT_SNAPSHOT_EPOCH), 0).checked_sub(1)
+    /// The epoch in progress as of the last EndBlock, or 0 before any.
+    pub fn current_epoch(&mut self) -> u64 {
+        self.s.u64(slot(CURRENT_EPOCH), 0)
     }
 
-    pub fn set_latest_snapshot_epoch(&mut self, epoch: u64) {
+    pub fn set_current_epoch(&mut self, epoch: u64) {
+        self.s.set_u64(slot(CURRENT_EPOCH), 0, epoch);
+    }
+
+    /// The work staged during the current epoch, one unit per delegation an
+    /// operation changes.
+    pub fn staged_work(&mut self) -> u64 {
+        self.s.u64(slot(STAGED_WORK), 0)
+    }
+
+    pub fn set_staged_work(&mut self, units: u64) {
+        self.s.set_u64(slot(STAGED_WORK), 0, units);
+    }
+
+    /// The staged operation at staged queue entry `e`.
+    pub fn staged_operation(&mut self, e: U256) -> StagedOperation {
+        StagedOperation {
+            epoch: self
+                .s
+                .u64(at(e, QUEUE_COMPLETION_TIME), QUEUE_COMPLETION_TIME.1),
+            kind: self.s.u8(at(e, SO_KIND), SO_KIND.1),
+            delegator: self.s.address_at(at(e, SO_DELEGATOR), SO_DELEGATOR.1),
+            validator: self.s.address_at(at(e, SO_VALIDATOR), SO_VALIDATOR.1),
+            dst_validator: self
+                .s
+                .address_at(at(e, SO_DST_VALIDATOR), SO_DST_VALIDATOR.1),
+            amount: self.s.u256(at(e, SO_AMOUNT)),
+        }
+    }
+
+    /// Writes `op` at staged queue entry `e`, whose epoch the push wrote.
+    pub fn set_staged_operation(&mut self, e: U256, op: &StagedOperation) {
+        self.s.set_u8(at(e, SO_KIND), SO_KIND.1, op.kind);
         self.s
-            .set_u64(slot(NEXT_SNAPSHOT_EPOCH), 0, epoch.wrapping_add(1));
+            .set_address_at(at(e, SO_DELEGATOR), SO_DELEGATOR.1, op.delegator);
+        self.s
+            .set_address_at(at(e, SO_VALIDATOR), SO_VALIDATOR.1, op.validator);
+        self.s.set_address_at(
+            at(e, SO_DST_VALIDATOR),
+            SO_DST_VALIDATOR.1,
+            op.dst_validator,
+        );
+        self.s.set_u256(at(e, SO_AMOUNT), op.amount);
+    }
+
+    /// What `delegator`'s staged operations will take from or add to its
+    /// delegation to `op`.
+    pub fn staged_delegation(&mut self, delegator: Address, op: Address) -> StagedDelegation {
+        let base = staged_delegation_base(delegator, op);
+        StagedDelegation {
+            shares_out: self.s.u256(at(base, SD_SHARES_OUT)),
+            undelegations: self.s.u64(at(base, SD_UNDELEGATIONS), SD_UNDELEGATIONS.1),
+            redelegations_out: self
+                .s
+                .u64(at(base, SD_REDELEGATIONS_OUT), SD_REDELEGATIONS_OUT.1),
+            redelegations_in: self
+                .s
+                .u64(at(base, SD_REDELEGATIONS_IN), SD_REDELEGATIONS_IN.1),
+        }
+    }
+
+    pub fn set_staged_delegation(
+        &mut self,
+        delegator: Address,
+        op: Address,
+        staged: &StagedDelegation,
+    ) {
+        let base = staged_delegation_base(delegator, op);
+        self.s.set_u256(at(base, SD_SHARES_OUT), staged.shares_out);
+        self.s.set_u64(
+            at(base, SD_UNDELEGATIONS),
+            SD_UNDELEGATIONS.1,
+            staged.undelegations,
+        );
+        self.s.set_u64(
+            at(base, SD_REDELEGATIONS_OUT),
+            SD_REDELEGATIONS_OUT.1,
+            staged.redelegations_out,
+        );
+        self.s.set_u64(
+            at(base, SD_REDELEGATIONS_IN),
+            SD_REDELEGATIONS_IN.1,
+            staged.redelegations_in,
+        );
+    }
+
+    /// How many staged delegates and redelegates move stake to `op`.
+    pub fn staged_inbound(&mut self, op: Address) -> u64 {
+        self.s.u64(map_address(slot(STAGED_INBOUND), op), 0)
+    }
+
+    pub fn set_staged_inbound(&mut self, op: Address, n: u64) {
+        self.s.set_u64(map_address(slot(STAGED_INBOUND), op), 0, n);
     }
 
     pub fn last_total_power(&mut self) -> U256 {
@@ -610,6 +803,11 @@ impl Queue {
         bounds: VALIDATOR_QUEUE_BOUNDS,
         entries: VALIDATOR_QUEUE,
         width: VALIDATOR_QUEUE_ENTRY_SLOTS,
+    };
+    pub const STAGED: Queue = Queue {
+        bounds: STAGED_QUEUE_BOUNDS,
+        entries: STAGED_QUEUE,
+        width: STAGED_QUEUE_ENTRY_SLOTS,
     };
 }
 
@@ -872,11 +1070,7 @@ impl StakingStore<'_> {
                 v.delegator_shares
             ));
         };
-        let issued = if remaining.is_zero() {
-            v.tokens
-        } else {
-            (v.tokens_from_shares(shares) / Wide::from(dec::ONE)).wrapping_to()
-        };
+        let issued = v.unbonded_tokens(shares);
         let Some(tokens) = v.tokens.checked_sub(issued) else {
             return Err(format!(
                 "{ERR_INSUFFICIENT_SHARES}: removing {issued} tokens of {}",
@@ -919,7 +1113,6 @@ mod tests {
             ("lastValidators", LAST_VALIDATORS),
             ("lastTotalPower", LAST_TOTAL_POWER),
             ("epochValidators", EPOCH_VALIDATORS),
-            ("nextSnapshotEpoch", NEXT_SNAPSHOT_EPOCH),
             ("validators", VALIDATORS),
             ("validatorSet", VALIDATOR_SET),
             (
@@ -939,9 +1132,16 @@ mod tests {
             ("redelegationQueue", REDELEGATION_QUEUE),
             ("validatorQueueBounds", VALIDATOR_QUEUE_BOUNDS),
             ("validatorQueue", VALIDATOR_QUEUE),
-            ("migrating", 21),
-            ("migrationCursor", 22),
-            ("migrationFailures", 23),
+            ("currentEpoch", CURRENT_EPOCH),
+            ("stagedQueueBounds", STAGED_QUEUE_BOUNDS),
+            ("stagedQueue", STAGED_QUEUE),
+            ("stagedDelegations", STAGED_DELEGATIONS),
+            ("stagedInbound", STAGED_INBOUND),
+            ("stagedWork", STAGED_WORK),
+            ("params", PARAMS),
+            ("migrating", 29),
+            ("migrationCursor", 30),
+            ("migrationFailures", 31),
         ]);
         assert_eq!(got, want);
 
@@ -1059,6 +1259,48 @@ mod tests {
                         ("sharesDst", RQ_SHARES_DST),
                     ],
                     REDELEGATION_QUEUE_ENTRY_SLOTS,
+                ),
+            ),
+            (
+                "struct StakingStorage.StagedOperation",
+                (
+                    vec![
+                        ("epoch", QUEUE_COMPLETION_TIME),
+                        ("kind", SO_KIND),
+                        ("delegator", SO_DELEGATOR),
+                        ("validator", SO_VALIDATOR),
+                        ("dstValidator", SO_DST_VALIDATOR),
+                        ("amount", SO_AMOUNT),
+                    ],
+                    STAGED_QUEUE_ENTRY_SLOTS,
+                ),
+            ),
+            (
+                "struct StakingStorage.StagedDelegation",
+                (
+                    vec![
+                        ("sharesOut", SD_SHARES_OUT),
+                        ("undelegations", SD_UNDELEGATIONS),
+                        ("redelegationsOut", SD_REDELEGATIONS_OUT),
+                        ("redelegationsIn", SD_REDELEGATIONS_IN),
+                    ],
+                    2,
+                ),
+            ),
+            (
+                "struct StakingStorage.Params",
+                (
+                    vec![
+                        ("unbondingTime", P_UNBONDING_TIME),
+                        ("maxValidators", P_MAX_VALIDATORS),
+                        ("maxEntries", P_MAX_ENTRIES),
+                        ("maxVotingPowerRatio", P_MAX_VOTING_POWER_RATIO),
+                        (
+                            "maxVotingPowerEnforcementThreshold",
+                            P_MAX_VOTING_POWER_ENFORCEMENT_THRESHOLD,
+                        ),
+                    ],
+                    3,
                 ),
             ),
             (

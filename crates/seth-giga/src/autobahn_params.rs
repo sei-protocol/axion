@@ -48,7 +48,7 @@ impl AutobahnParams {
     /// Reads the parameters from the JSON text of a genesis file.
     pub fn parse(genesis: &[u8]) -> Result<Self, String> {
         let mut de = serde_json::Deserializer::from_slice(genesis);
-        let (present, fields) = de.deserialize_map(Document).map_err(|e| e.to_string())?;
+        let (present, fields) = de.deserialize_any(Document).map_err(|e| e.to_string())?;
         de.end().map_err(|e| e.to_string())?;
         let mut p = Self::default();
         if !present {
@@ -103,7 +103,12 @@ impl<'de> Visitor<'de> for Document {
     type Value = (bool, Fields);
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("a genesis object")
+        f.write_str("a genesis object or null")
+    }
+
+    /// `null` decodes into `GenesisDoc` as `{}` does.
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok((false, Fields::default()))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {

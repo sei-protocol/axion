@@ -37,6 +37,8 @@ pub fn evm_only_input(input: &Value) -> Result<(FlatState, OrderedBlock, ChainSp
         base_fee: fixed_hex(&context["base_fee"], "base_fee")?,
         prevrandao: fixed_hex(&context["prevrandao"], "prevrandao")?,
         parent_hash: fixed_hex(&context["parent_hash"], "parent_hash")?,
+        epoch: context["epoch"].as_u64(),
+        closing_epoch: context["closing_epoch"].as_u64(),
     };
     let mut writes = Vec::new();
     for account in input["pre_state"].as_array().ok_or("pre_state missing")? {

@@ -4,6 +4,7 @@ use serde_json::Value;
 use seth_conformance::{evm_only_input, fixed_hex, hex_value};
 use seth_crypto::{evm_address, public_keys};
 use seth_executor::{execute_block, FlatState};
+use seth_giga::apphash::AppHashData;
 use seth_giga::base_fee::Rules;
 use seth_giga::cursor::{cursor_value, legacy_hash};
 use seth_giga::epochs::{staking_weights, EpochError, EpochParams, Registry};
@@ -16,6 +17,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     env, fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 fn decimal(value: &Value) -> Result<U256, String> {
@@ -26,8 +28,31 @@ fn decimal(value: &Value) -> Result<U256, String> {
         .map_err(|e| format!("{e:?}"))
 }
 
+/// Reads an integer written as a JSON number, or as a decimal string when it
+/// needs more than 53 bits.
 fn u64_of(value: &Value) -> Result<u64, String> {
-    value.as_u64().ok_or_else(|| "integer missing".to_owned())
+    match value.as_str() {
+        Some(decimal) => decimal.parse().map_err(|e| format!("{e:?}")),
+        None => value.as_u64().ok_or_else(|| "integer missing".to_owned()),
+    }
+}
+
+fn check_app_hash(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let got = AppHashData {
+        chain_id: u64_of(&input["chain_id"])?,
+        height: u64_of(&input["height"])?,
+        block_hash: fixed_hex(&input["block_hash"], "block_hash")?,
+        state_hash: fixed_hex(&input["state_hash"], "state_hash")?,
+        bud_hash: fixed_hex(&input["bud_hash"], "bud_hash")?,
+        receipt_hash: fixed_hex(&input["receipt_hash"], "receipt_hash")?,
+        previous: fixed_hex(&input["previous"], "previous")?,
+    }
+    .hash();
+    if got != fixed_hex::<32>(&case["output"], "output")? {
+        return Err(format!("app hash {}", hex::encode(got)));
+    }
+    Ok(())
 }
 
 fn check_execution_hash(case: &Value) -> Result<(), String> {
@@ -444,8 +469,49 @@ fn json_u64(value: &Value) -> Result<u64, String> {
     }
 }
 
+fn check_genesis_autobahn(case: &Value) -> Result<(), String> {
+    use seth_giga::autobahn_params::AutobahnParams;
+    let genesis = case["input"]["genesis"].as_str().ok_or("genesis")?;
+    let output = &case["output"];
+    let got = AutobahnParams::parse(genesis.as_bytes()).ok();
+    let want = match output["valid"].as_bool() {
+        Some(false) => None,
+        _ => Some(AutobahnParams {
+            view_timeout: Duration::from_nanos(json_u64(&output["view_timeout"])?),
+            min_road_block_interval: Duration::from_nanos(json_u64(
+                &output["min_road_block_interval"],
+            )?),
+            epoch_length: json_u64(&output["epoch_length"])?,
+            lane_block_interval: Duration::from_nanos(json_u64(&output["lane_block_interval"])?),
+        }),
+    };
+    (got == want).then_some(()).ok_or(format!("got {got:?}"))
+}
+
 /// Executes the case's roads in order, each on the registry the roads before
 /// it left, and compares the row the last road writes.
+fn check_block_epoch(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let params = EpochParams {
+        first_road: json_u64(&input["first_road"])?,
+        length: json_u64(&input["epoch_length"])?,
+        weights: vec![([0; 32], 1)],
+    };
+    let road = input["roads"]
+        .as_array()
+        .and_then(|roads| roads.last())
+        .ok_or("roads missing")?;
+    let road = json_u64(road)?;
+    let got = serde_json::json!({
+        "epoch": params.epoch_of(road),
+        "closing_epoch": params.closing_epoch(road),
+    });
+    if got != case["output"] {
+        return Err(format!("got {got}, want {}", case["output"]));
+    }
+    Ok(())
+}
+
 fn check_epoch_registry(case: &Value) -> Result<(), String> {
     let input = &case["input"];
     let weights = |keys: &Value, weights: &Value| -> Result<Vec<([u8; 32], u64)>, String> {
@@ -940,7 +1006,9 @@ fn check_road_parent(case: &Value) -> Result<(), String> {
     };
     let header = road_header(&input["header"])?;
     let valid = case["output"]["valid"].as_bool().ok_or("valid missing")?;
-    match seth_p2p::verify::check_parent(&header, &ep, parent.as_ref()) {
+    let checked = seth_p2p::verify::road_header(&header)
+        .and_then(|h| seth_p2p::verify::check_parent(&h, &ep, parent.as_ref()));
+    match checked {
         Ok(()) if valid => Ok(()),
         Err(_) if !valid => Ok(()),
         got => Err(format!("got {got:?}")),
@@ -967,7 +1035,12 @@ fn check_genesis_history(case: &Value) -> Result<(), String> {
     let output = &case["output"];
     let valid = output["valid"].as_bool().ok_or("valid missing")?;
     let balances = match parsed {
-        Ok(alloc) if valid => alloc.map(|a| a.balances).unwrap_or_default(),
+        Ok(alloc) if valid => alloc.map_or_else(Vec::new, |a| {
+            let balance = |(address, account): (_, seth_giga::autobahn::Account)| {
+                (address, account.balance.unwrap_or_default())
+            };
+            a.accounts.into_iter().map(balance).collect()
+        }),
         Err(_) if !valid => return Ok(()),
         got => return Err(format!("got {got:?}")),
     };
@@ -995,6 +1068,183 @@ fn check_genesis_history(case: &Value) -> Result<(), String> {
             ))
         })
         .collect::<Built<Vec<_>>>()?;
+    (got == want)
+        .then_some(())
+        .ok_or_else(|| format!("accounts {want:?}"))
+}
+
+/// Checks a node configuration against `vectors/03-node-config.json`, in the
+/// vector's form: zero values for fields no member set.
+fn check_node_config(case: &Value) -> Result<(), String> {
+    let text = case["input"]["text"].as_str().ok_or("text missing")?;
+    let output = &case["output"];
+    let doc = match seth_giga::autobahn_json::read(text.as_bytes()) {
+        Ok(doc) if output["valid"] == true => doc,
+        Err(_) if output["valid"] == false => return Ok(()),
+        got => return Err(format!("got {got:?}")),
+    };
+    let v: Value = serde_json::from_str(&doc.text).map_err(|e| e.to_string())?;
+    let text_or = |v: &Value, zero: &str| v.as_str().unwrap_or(zero).to_owned();
+    let address =
+        |v: &Value| text_or(v, "0x0000000000000000000000000000000000000000").to_lowercase();
+    let amount = |v: &Value| -> Value {
+        let hex = v.as_str().map_or("0", |s| &s[2..]);
+        U256::from_str_radix(hex, 16).map_or(Value::Null, |n| n.to_string().into())
+    };
+    let ns = |v: &Value| {
+        v.as_str()
+            .map_or(0, |s| seth_giga::autobahn_params::duration(s).unwrap())
+    };
+    let int = |v: &Value| match v {
+        Value::Null => Value::Null,
+        // serde_json reads `-0` as a float.
+        Value::Number(n) if n.as_f64() == Some(0.0) => "0".into(),
+        _ => v.to_string().into(),
+    };
+    let validators: Vec<Value> = v["validators"].as_array().into_iter().flatten().map(|e| {
+        serde_json::json!({
+            "validator_key": text_or(&e["validator_key"], &format!("validator:ed25519:public:{}", "0".repeat(64))),
+            "node_key": text_or(&e["node_key"], &format!("node:ed25519:public:{}", "0".repeat(64))),
+            "address": text_or(&e["address"], ":0"),
+            "evm_voter": e.get("evm_voter").map(address),
+            "evm_stake": e.get("evm_stake").map(|s| serde_json::json!({
+                "operator": address(&s["operator"]),
+                "self_delegation": amount(&s["self_delegation"]),
+                "min_self_delegation": amount(&s["min_self_delegation"]),
+            })),
+        })
+    }).collect();
+    let governance = v.get("evm_governance").map(|g| {
+        let p = &g["params"];
+        let mut params = serde_json::json!({
+            "voting_period": ns(&p["voting_period"]),
+            "expedited_voting_period": ns(&p["expedited_voting_period"]),
+            "max_deposit_period": ns(&p["max_deposit_period"]),
+            "min_deposit": int(&p["min_deposit"]),
+            "min_expedited_deposit": int(&p["min_expedited_deposit"]),
+        });
+        for field in ["quorum", "threshold", "veto_threshold", "expedited_quorum", "expedited_threshold"] {
+            params[field] = p[field].as_u64().unwrap_or(0).into();
+        }
+        serde_json::json!({
+            "params": params,
+            "starting_proposal_id": g["starting_proposal_id"].as_u64().unwrap_or(0),
+            "applied_upgrades": g.get("applied_upgrades").cloned().unwrap_or_else(|| serde_json::json!([])),
+        })
+    });
+    let staking = v.get("evm_staking").map(|s| serde_json::json!({
+        "params": s.get("params").map(|p| serde_json::json!({
+            "unbonding_time": ns(&p["unbonding_time"]),
+            "max_validators": p["max_validators"].as_u64().unwrap_or(0),
+            "max_entries": p["max_entries"].as_u64().unwrap_or(0),
+            "max_voting_power_ratio": amount(&p["max_voting_power_ratio"]),
+            "max_voting_power_enforcement_threshold": p.get("max_voting_power_enforcement_threshold").map(amount),
+        })),
+    }));
+    let alloc = doc.alloc.map(|accounts| {
+        accounts
+            .into_iter()
+            .map(|(a, account)| {
+                let storage: serde_json::Map<_, _> = account
+                    .storage
+                    .iter()
+                    .map(|(slot, word)| {
+                        (
+                            format!("{slot:#066x}"),
+                            Value::from(format!("{word:#066x}")),
+                        )
+                    })
+                    .collect();
+                (
+                    format!("{a:#x}"),
+                    serde_json::json!({
+                        "balance": account.balance.map(|b| b.to_string()),
+                        "nonce": account.nonce,
+                        "code": format!("0x{}", hex::encode(&account.code)),
+                        "storage": storage,
+                    }),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>()
+    });
+    let got = serde_json::json!({
+        "valid": true,
+        "evm_chain_id": v["evm_chain_id"].as_u64().unwrap_or(0),
+        "evm_alloc": alloc,
+        "validators": validators,
+        "evm_governance": governance,
+        "evm_staking": staking,
+    });
+    if &got != output {
+        return Err(format!("got {got}"));
+    }
+    Ok(())
+}
+
+fn check_genesis_alloc(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let text = input["evm_alloc"].as_str().ok_or("evm_alloc missing")?;
+    let height = json_u64(&input["initial_height"])?;
+    let parsed = seth_giga::autobahn::Alloc::from_autobahn(
+        format!(r#"{{"evm_alloc":{text}}}"#).as_bytes(),
+        height,
+    );
+    let output = &case["output"];
+    let alloc = match (parsed, output["valid"].as_bool().ok_or("valid missing")?) {
+        (Ok(None), true) if output["absent"] == true => return Ok(()),
+        (Ok(Some(alloc)), true) if output["absent"] != true => alloc,
+        (Err(_), false) => return Ok(()),
+        (got, _) => return Err(format!("got {got:?}")),
+    };
+    let digest = format!("0x{}", hex::encode(alloc.digest()));
+    if output["digest"] != digest.as_str() {
+        return Err(format!("digest {digest}"));
+    }
+    let history = seth_giga::autobahn::Account {
+        nonce: 1,
+        code: seth_engine::HISTORY_STORAGE_CODE.to_vec().into(),
+        ..Default::default()
+    };
+    let mut want = alloc.accounts;
+    want.push((seth_engine::HISTORY_STORAGE_ADDRESS, history));
+    want.sort_unstable_by_key(|(a, _)| *a);
+    let want: Vec<Value> = want
+        .into_iter()
+        .map(|(address, a)| {
+            let mut account = serde_json::json!({
+                "address": format!("{address:#x}"),
+                "balance": a.balance.unwrap_or_default().to_string(),
+                "nonce": a.nonce,
+                "code": hex::encode(&a.code),
+            });
+            let storage: serde_json::Map<_, _> = a
+                .storage
+                .iter()
+                .filter(|(_, word)| !word.is_zero())
+                .map(|(slot, word)| {
+                    (
+                        format!("{slot:#066x}"),
+                        Value::from(format!("{word:#066x}")),
+                    )
+                })
+                .collect();
+            if !storage.is_empty() {
+                account["storage"] = Value::Object(storage);
+            }
+            account
+        })
+        .collect();
+    let mut got = output["accounts"]
+        .as_array()
+        .ok_or("accounts missing")?
+        .clone();
+    for a in &mut got {
+        let address = a["address"]
+            .as_str()
+            .ok_or("address missing")?
+            .to_lowercase();
+        a["address"] = Value::from(address);
+    }
     (got == want)
         .then_some(())
         .ok_or_else(|| format!("accounts {want:?}"))
@@ -1105,8 +1355,10 @@ fn vectors() {
                 "02" if stem == "02-lthash-evm-state" => {
                     check_lthash_evm_state(case, &mut evm_states)
                 }
+                "02" if stem == "02-app-hash" => check_app_hash(case),
                 "02" if stem == "02-epoch-registry" => check_epoch_registry(case),
                 "02" if stem == "02-execution-hash" => check_execution_hash(case),
+                "02" if stem == "02-genesis-autobahn" => check_genesis_autobahn(case),
                 "02" if stem == "02-messages" => check_message(case),
                 "02" if stem == "02-road-parent" => check_road_parent(case),
                 "02" if stem == "02-timestamp" => check_timestamp(case),
@@ -1114,8 +1366,11 @@ fn vectors() {
                 "03" if stem == "03-ordering" => check_ordering(case),
                 "03" if stem == "03-prevrandao" => check_prevrandao(case),
                 "03" if stem == "03-base-fee" => check_base_fee(case),
+                "03" if stem == "03-block-epoch" => check_block_epoch(case),
                 "03" if stem == "03-block-time" => check_block_time(case),
+                "03" if stem == "03-genesis-alloc" => check_genesis_alloc(case),
                 "03" if stem == "03-genesis-history" => check_genesis_history(case),
+                "03" if stem == "03-node-config" => check_node_config(case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };
             if let Err(error) = result {

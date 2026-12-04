@@ -12,7 +12,7 @@ use seth_state_layout::flat;
 pub const EPOCH_STORE: &str = "autobahn";
 /// The key of the epoch registry row in [`EPOCH_STORE`].
 pub const EPOCH_KEY: &[u8] = b"epoch_registry";
-/// Roads per epoch when genesis leaves `autobahn.epoch_length` unset or 0.
+/// Roads per epoch when genesis leaves `autobahn.epoch_length` unset.
 pub const DEFAULT_EPOCH_LENGTH: u64 = 108_000;
 /// The most validators a committee holds.
 pub const MAX_VALIDATORS: usize = 100;
@@ -105,6 +105,18 @@ impl EpochParams {
                 members,
             },
         ])
+    }
+
+    /// The epoch `road` is in, or `None` before epoch 0.
+    pub fn epoch_of(&self, road: u64) -> Option<u64> {
+        road.checked_sub(self.first_road)
+            .and_then(|r| r.checked_div(self.length))
+    }
+
+    /// The epoch `road` is the last road of, if it closes one.
+    pub fn closing_epoch(&self, road: u64) -> Option<u64> {
+        let r = road.checked_sub(self.first_road)?;
+        (r.checked_add(1)?.checked_rem(self.length)? == 0).then(|| r / self.length)
     }
 
     /// Whether `road` can write the row: the genesis road, or a road
@@ -557,6 +569,21 @@ mod tests {
             .collect();
         StakingStore::new(slots).set_epoch_validators(&set);
         staking_weights(|slot| Ok(slots.0.get(&slot).copied().unwrap_or_default()))
+    }
+
+    #[test]
+    fn names_the_epoch_of_a_road_and_the_epoch_it_closes() {
+        let p = EpochParams {
+            first_road: 5,
+            length: 3,
+            weights: vec![],
+        };
+        let at = |road| (p.epoch_of(road), p.closing_epoch(road));
+        assert_eq!(at(4), (None, None));
+        assert_eq!(at(5), (Some(0), None));
+        assert_eq!(at(7), (Some(0), Some(0)));
+        assert_eq!(at(8), (Some(1), None));
+        assert_eq!(at(10), (Some(1), Some(1)));
     }
 
     #[test]

@@ -619,11 +619,22 @@ impl Consensus {
         self.commit(qc)
     }
 
-    /// Votes to end `view` if it is still current and this validator has not
-    /// already; the caller calls this once the view has run for its timeout.
+    /// Votes to end `view` if it is still current; the caller calls this
+    /// each time the view has run for its timeout. Later calls send the vote
+    /// again with the TimeoutQC that opened the view, for a member that
+    /// missed them while it caught up and cannot leave the earlier view.
     pub fn on_view_timeout(&mut self, view: View) -> Result<Step> {
-        if view != self.view() || self.inner.timeout_vote.is_some() {
+        if view != self.view() {
             return Ok(Step::default());
+        }
+        let i = &self.inner;
+        if let Some(v) = &i.timeout_vote {
+            let mut step = Step::default();
+            let qc = i.timeout_qc.as_ref().filter(|q| !stale_timeout_qc(q));
+            step.send.extend(qc.cloned().map(Out::TimeoutQc));
+            let v = Some(v).filter(|v| !stale_timeout_vote(v));
+            step.send.extend(v.cloned().map(Out::Timeout));
+            return Ok(step);
         }
         let latest = self.inner.prepare_qc.clone().or_else(|| {
             let q = self.inner.timeout_qc.as_ref();
@@ -712,11 +723,7 @@ impl Consensus {
                 pqc.vote.as_ref().unwrap().header.clone().unwrap(),
                 Vec::new(),
             ),
-            None => match self.build(now, lane_qcs)? {
-                // Only a new chain's first road may advance no lane.
-                (_, qcs) if qcs.is_empty() && self.committed.is_some() => return Ok(None),
-                built => built,
-            },
+            None => self.build(now, lane_qcs)?,
         };
         let msg = Proposal {
             header: Some(header),
@@ -732,23 +739,6 @@ impl Consensus {
                 msg: Some(msg),
             }),
         }))
-    }
-
-    /// Whether the current view has a road to decide: the first road, a
-    /// prepared one to propose again, or a LaneQC in `lane_qcs` that advances
-    /// a lane.
-    pub fn has_work(&self, lane_qcs: &HashMap<[u8; 32], LaneQc>) -> bool {
-        let Some(committed) = self.committed_header() else {
-            return true;
-        };
-        let prepared = self.inner.timeout_qc.as_ref();
-        prepared.is_some_and(|q| q.latest_prepare_qc.is_some())
-            || self.epoch.committee.members().iter().any(|m| {
-                let first = lane_range(Some(committed), (m.key, m.joined)).map(|(_, f, _)| f);
-                lane_qcs
-                    .get(&m.key)
-                    .is_some_and(|qc| first.is_ok_and(|f| advances(f, qc)))
-            })
     }
 
     /// A new road header extending each lane to its LaneQC, as far as a
@@ -995,11 +985,6 @@ mod tests {
             assert_eq!((first, next, last), (0, 1, block_header_hash(&h).unwrap()));
         }
         assert!(net.nodes.iter().all(|n| n.view().index == 11));
-        let l = net.leader();
-        assert!(net.nodes[l]
-            .propose(now(), &HashMap::new())
-            .unwrap()
-            .is_none());
     }
 
     #[test]
@@ -1020,13 +1005,11 @@ mod tests {
     }
 
     #[test]
-    fn has_work_while_a_road_has_something_to_decide() {
+    fn a_road_after_the_first_may_advance_no_lane() {
         let mut net = Net::new();
-        assert!(net.nodes[0].has_work(&HashMap::new()), "the first road");
         net.propose(&HashMap::new(), &ALL);
-        assert!(!net.nodes[0].has_work(&HashMap::new()));
-        net.time_out(&ALL);
-        assert!(!net.nodes[0].has_work(&HashMap::new()), "nothing prepared");
+        net.propose(&HashMap::new(), &ALL);
+        assert!(net.committed.iter().all(|c| c.len() == 2));
     }
 
     #[test]
@@ -1229,6 +1212,24 @@ mod tests {
         }
         for j in ALL {
             assert_eq!(net.nodes[j].view().number, 1, "node {j}");
+        }
+    }
+
+    #[test]
+    fn a_member_that_missed_a_timeout_qc_still_joins_the_next_view() {
+        let mut net = Net::new();
+        net.time_out(&[0, 1, 2]);
+        assert_eq!(net.nodes[3].view().number, 0);
+        let up = [0, 1, 3];
+        for _ in 0..2 {
+            for j in up {
+                let v = net.nodes[j].view();
+                let s = net.nodes[j].on_view_timeout(v).unwrap();
+                net.run(j, s, &up, false);
+            }
+        }
+        for j in up {
+            assert_eq!(net.nodes[j].view().number, 2, "node {j}");
         }
     }
 

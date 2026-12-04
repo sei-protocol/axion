@@ -234,6 +234,8 @@ impl Node {
                 base_fee: [0; 32],
                 prevrandao: keccak256(timestamp.to_be_bytes()).0,
                 parent_hash: self.head.hash,
+                epoch: None,
+                closing_epoch: None,
             },
             txs,
         };

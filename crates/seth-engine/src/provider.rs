@@ -329,6 +329,16 @@ impl<CTX: ContextTr> NativeState for JournalState<'_, CTX> {
         load.data
     }
 
+    fn put_storage(&mut self, address: Address, slot: U256, value: U256) {
+        if !self.writable() || self.account(address, |_| ()).is_none() {
+            return;
+        }
+        let journal = self.context.journal_mut();
+        journal.touch_account(address);
+        let stored = journal.sstore(address, slot, value);
+        self.db(stored);
+    }
+
     fn set_storage(&mut self, address: Address, slot: U256, value: U256) {
         if !self.writable() {
             return;

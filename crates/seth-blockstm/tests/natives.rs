@@ -133,6 +133,8 @@ fn case() -> (FlatState, OrderedBlock) {
             base_fee: U256::from(7).to_be_bytes::<32>(),
             prevrandao: [1; 32],
             parent_hash: [2; 32],
+            epoch: None,
+            closing_epoch: None,
         },
         txs,
     };

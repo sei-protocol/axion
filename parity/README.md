@@ -10,6 +10,18 @@ seeded random blocks through sei-chain and writes each case with its output.
 prints every field that differs. Blocks are given already ordered, so canonical ordering is not
 compared.
 
+The runner also generates chains that run EVM-only staking from an
+autobahn.json with `evm_governance` and `evm_staking`. Each block of a chain
+is a case whose pre-state is the post-state of the block before it, and whose
+context gives the consensus epoch the block is in and the one it closes. The
+runner builds the custom precompiles from the autobahn.json as a node does, so
+the chains cover staking's genesis at the first block, its place in the
+begin- and end-block order, and its epoch snapshots. It also writes
+autobahn.json files that change one part of a valid one, each with whether a
+node starts from it, and Seth reads each and compares whether it accepts it.
+The runner is built under `sei-tendermint/internal` for that, since the node's
+registry is internal to sei-tendermint.
+
 Every case runs under Sei Amsterdam (`sei-amsterdam`). Seth fixes that fork at
 genesis, so it has no counterpart of the `osaka_time` and `sei_amsterdam_time`
 fields of sei-chain's `ChainConfig`.
@@ -20,9 +32,8 @@ Before some EndBlocks it empties an escrow or corrupts a queue, and puts the
 state back after, so the vectors also cover EndBlock's failures.
 Seth's `seth-gov` staking test replays them and compares each call's result,
 logs, storage and balance changes, and each EndBlock's failures and changes.
-`run.sh` skips them, and says so in its report, when the sei-chain checkout
-does not have the staking API they use yet (`BlockContext.ClosingEpoch`); every
-other case still runs.
+The runner needs a sei-chain with EVM-only staking in its autobahn config
+(`BlockContext.ClosingEpoch`), as on main since 3f25e14bf.
 
 ```sh
 SPECS_DIR=../specs parity/run.sh ../sei-chain [seed] [count]

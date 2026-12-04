@@ -166,6 +166,11 @@ impl Decoded {
     pub fn block(&self) -> &Block {
         &self.block
     }
+
+    /// The decoded transactions, none if the block failed to decode.
+    pub fn txs(&self) -> &[DecodedTx] {
+        self.txs.as_deref().unwrap_or_default()
+    }
 }
 
 /// Decodes `block`'s transactions for [`plan`]. It needs no state, so it
@@ -584,12 +589,14 @@ pub fn plan_next(
     plan_on(engine, after, network, (&plan.legacy, &plan.hash), next)
 }
 
-/// A stage's result and how long it took.
-pub type Timed<T> = (Result<T, ExecuteError>, Duration);
+/// A stage's result, how long it ran, and when it ended since the stages
+/// beside it began.
+pub type Timed<T> = (Result<T, ExecuteError>, Duration, Duration);
 
 /// Seals a [`plan`] made on `state` and `tip` on `sealer` while `next`
 /// executes on the state the plan leaves, so the next block's execution does
-/// not wait for this one's hashes. Also returns how long each of the two took.
+/// not wait for this one's hashes. Also returns how long each of the two ran
+/// and when it ended, so a wait for the seal job to start counts too.
 pub fn seal_and_plan(
     engine: &dyn Engine,
     sealer: &ThreadPool,
@@ -600,17 +607,16 @@ pub fn seal_and_plan(
     next: Decoded,
 ) -> (Timed<Seal>, Timed<Plan>) {
     let mut sealed = None;
+    let began = Instant::now();
     let next = sealer.in_place_scope(|scope| {
         scope.spawn(|_| {
             let started = Instant::now();
             let seal = seal(state, network, tip, plan);
-            sealed = Some((seal, started.elapsed()));
+            sealed = Some((seal, started.elapsed(), began.elapsed()));
         });
         let started = Instant::now();
-        (
-            plan_next(engine, state, network, plan, next),
-            started.elapsed(),
-        )
+        let next = plan_next(engine, state, network, plan, next);
+        (next, started.elapsed(), began.elapsed())
     });
     (sealed.expect("the seal ran"), next)
 }
@@ -1047,7 +1053,7 @@ mod tests {
             let mut ahead =
                 plan(engine, &piped, &network, &tip, roads.next().expect("road")).expect("plan");
             for road in roads {
-                let ((sealed, _), (next, _)) =
+                let ((sealed, ..), (next, ..)) =
                     seal_and_plan(engine, &sealer, &piped, &network, &tip, &ahead, road);
                 let executed = apply(&mut piped, ahead, sealed.expect("seal")).expect("apply");
                 tip = executed.tip;

@@ -64,7 +64,7 @@ impl Account {
         self
     }
 
-    fn pq(&self) -> &PqSigner {
+    pub fn pq(&self) -> &PqSigner {
         self.pq.as_ref().expect("an account with a PQ key")
     }
 

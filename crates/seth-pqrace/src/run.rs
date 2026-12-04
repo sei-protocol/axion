@@ -275,14 +275,28 @@ impl Net {
         self: &Arc<Self>,
         accounts: &mut [Account],
         first: u64,
-        make: impl Fn(&mut Account) -> Vec<u8>,
+        make: impl Fn(&mut Account) -> Vec<u8> + Sync,
     ) -> Result<u64, String> {
         let mut bytes = 0;
-        for (chunk, group) in accounts.chunks_mut(64).enumerate() {
+        // Signed on every core: an SLH-DSA signature takes most of a second.
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let mut raws: Vec<Vec<u8>> = vec![Vec::new(); accounts.len()];
+        std::thread::scope(|scope| {
+            let per = accounts.len().div_ceil(threads).max(1);
+            for (accounts, raws) in accounts.chunks_mut(per).zip(raws.chunks_mut(per)) {
+                let make = &make;
+                scope.spawn(move || {
+                    for (account, raw) in accounts.iter_mut().zip(raws) {
+                        *raw = make(account);
+                        account.nonce += 1;
+                    }
+                });
+            }
+        });
+        for (chunk, group) in raws.chunks_mut(64).enumerate() {
             let mut sends = tokio::task::JoinSet::new();
-            for (offset, account) in group.iter_mut().enumerate() {
-                let raw = make(account);
-                account.nonce += 1;
+            for (offset, raw) in group.iter_mut().enumerate() {
+                let raw = std::mem::take(raw);
                 bytes += raw.len() as u64;
                 let (net, index) = (self.clone(), first + (chunk * 64 + offset) as u64);
                 sends.spawn(async move {
@@ -715,7 +729,16 @@ pub async fn run(load: Load) -> Result<Value, String> {
             let started = Instant::now();
             // SIP-5 has no "at once": a binding names a height not yet
             // reached when it executes.
-            let activate = head(&net.follower).await? + BIND_AFTER;
+            // Signing them takes blocks too, many under SLH-DSA.
+            let (signing, from) = (Instant::now(), head(&net.follower).await?);
+            let _ = accounts[0].pq().sign(&B256::ZERO);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let threads = std::thread::available_parallelism().map_or(1, usize::from) as u64;
+            let rounds = 2 * load.accounts / threads + 1;
+            let blocks =
+                (head(&net.follower).await? - from) as f64 / signing.elapsed().as_secs_f64();
+            let signed = (signing.elapsed().as_secs_f64() - 1.0) * rounds as f64 * blocks;
+            let activate = head(&net.follower).await? + BIND_AFTER + signed as u64;
             let bytes = net.round(&mut accounts, 0, |a| a.bind(activate)).await?;
             while head(&net.follower).await? <= activate {
                 tokio::time::sleep(Duration::from_millis(200)).await;

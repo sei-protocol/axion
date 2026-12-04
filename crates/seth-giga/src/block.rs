@@ -920,6 +920,30 @@ mod tests {
         }
     }
 
+    /// The history contract set up at the initial height keeps the parent
+    /// hash of that block, as sei-chain's `runBlockStart` stores it after the
+    /// genesis accounts.
+    #[test]
+    fn the_initial_height_stores_its_parent_hash() {
+        let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        network.initial_height = Some(1);
+        let mut state = FlatState::new();
+        let tip = Tip {
+            block_hash: [7; 32],
+            ..Tip::default()
+        };
+        execute(
+            &Sequential,
+            &mut state,
+            &network,
+            &tip,
+            test_block(1, vec![]),
+        )
+        .expect("block");
+        let history = seth_engine::HISTORY_STORAGE_ADDRESS.into_array();
+        assert_eq!(state.storage(&history, &[0; 32]).unwrap(), [7; 32]);
+    }
+
     /// Two validators staking 30 and 20 SEI from genesis, with epochs of 3
     /// roads: staking's snapshot at the end of epoch 0 gives epoch 2 its
     /// committee, as sei-chain's node does.

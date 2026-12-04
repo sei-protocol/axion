@@ -698,7 +698,7 @@ fn to_envelope(tx: &seth_evm_tx::DecodedTx) -> Recovered<TxEnvelope> {
 
 fn map_handler_error(err: HandlerError) -> Result<Refusal, EngineError> {
     match err {
-        HandlerError::Database(db) => Err(EngineError::Execution(Box::new(db))),
+        HandlerError::Database(db) => Err(EngineError::State(StateReadError::new(db))),
         HandlerError::Fatal(f) => Err(EngineError::Execution(Box::new(f))),
         HandlerError::External(e) => Err(EngineError::Execution(Box::new(e))),
         HandlerError::InvalidNonce { expected, got } => {
@@ -718,10 +718,10 @@ fn map_handler_error(err: HandlerError) -> Result<Refusal, EngineError> {
             Ok(Refusal::Invalid(InvalidTransaction::InvalidChainId))
         }
         HandlerError::MissingChainId => Ok(Refusal::Invalid(InvalidTransaction::MissingChainId)),
-        HandlerError::IntrinsicGasTooLow { .. } => Ok(Refusal::Invalid(
+        HandlerError::IntrinsicGasTooLow { required, got } => Ok(Refusal::Invalid(
             InvalidTransaction::CallGasCostMoreThanGasLimit {
-                initial_gas: 0,
-                gas_limit: 0,
+                initial_gas: required,
+                gas_limit: got,
             },
         )),
         HandlerError::GasLimitBelowFloor { required, got } => Ok(Refusal::Invalid(
@@ -763,7 +763,10 @@ fn map_handler_error(err: HandlerError) -> Result<Refusal, EngineError> {
     }
 }
 
-fn convert_result(res: TxResult<BaseEvmTypes>, is_create: bool) -> ExecutionResult {
+fn convert_result(
+    res: TxResult<BaseEvmTypes>,
+    is_create: bool,
+) -> Result<ExecutionResult, EngineError> {
     let gas = ResultGas::new_with_state_gas(
         res.total_gas_spent,
         res.refunded,
@@ -771,28 +774,33 @@ fn convert_result(res: TxResult<BaseEvmTypes>, is_create: bool) -> ExecutionResu
         res.state_gas_spent,
     );
     if res.is_success() {
-        let reason = match res.stop {
-            InstrStop::Return => SuccessReason::Return,
-            InstrStop::SelfDestruct => SuccessReason::SelfDestruct,
-            _ => SuccessReason::Stop,
+        let reason = if is_create {
+            SuccessReason::Return
+        } else {
+            match res.stop {
+                InstrStop::Return => SuccessReason::Return,
+                InstrStop::SelfDestruct => SuccessReason::SelfDestruct,
+                InstrStop::Stop => SuccessReason::Stop,
+                _ => return Err(EngineError::Invariant("unmapped evm2 success stop")),
+            }
         };
         let output = if is_create {
             Output::Create(res.output, res.created_address)
         } else {
             Output::Call(res.output)
         };
-        ExecutionResult::Success {
+        Ok(ExecutionResult::Success {
             reason,
             gas,
             logs: res.logs,
             output,
-        }
+        })
     } else if res.is_revert() {
-        ExecutionResult::Revert {
+        Ok(ExecutionResult::Revert {
             gas,
             logs: res.logs,
             output: res.output,
-        }
+        })
     } else {
         let reason = match res.stop {
             InstrStop::OutOfGas => HaltReason::OutOfGas(OutOfGasError::Basic),
@@ -800,6 +808,7 @@ fn convert_result(res: TxResult<BaseEvmTypes>, is_create: bool) -> ExecutionResu
             InstrStop::MemoryLimitOOG => HaltReason::OutOfGas(OutOfGasError::MemoryLimit),
             InstrStop::PrecompileOOG => HaltReason::OutOfGas(OutOfGasError::Precompile),
             InstrStop::InvalidOperandOOG => HaltReason::OutOfGas(OutOfGasError::InvalidOperand),
+            InstrStop::ReentrancySentryOOG => HaltReason::OutOfGas(OutOfGasError::ReentrancySentry),
             InstrStop::OpcodeNotFound => HaltReason::OpcodeNotFound,
             InstrStop::InvalidFEOpcode => HaltReason::InvalidFEOpcode,
             InstrStop::InvalidJump => HaltReason::InvalidJump,
@@ -817,17 +826,26 @@ fn convert_result(res: TxResult<BaseEvmTypes>, is_create: bool) -> ExecutionResu
             InstrStop::CallNotAllowedInsideStatic => HaltReason::CallNotAllowedInsideStatic,
             InstrStop::CallTooDeep => HaltReason::CallTooDeep,
             InstrStop::OutOfFunds => HaltReason::OutOfFunds,
-            _ => HaltReason::OutOfGas(OutOfGasError::Basic),
+            InstrStop::InvalidImmediateEncoding => HaltReason::OpcodeNotFound,
+            InstrStop::FatalExternalError
+            | InstrStop::Stop
+            | InstrStop::Return
+            | InstrStop::SelfDestruct
+            | InstrStop::Revert
+            | InstrStop::Reload => {
+                return Err(EngineError::Invariant("unexpected evm2 halt stop"));
+            }
+            _ => return Err(EngineError::Invariant("unmapped evm2 halt stop")),
         };
-        ExecutionResult::Halt {
+        Ok(ExecutionResult::Halt {
             reason,
             gas,
             logs: res.logs,
-        }
+        })
     }
 }
 
-fn cache_changes(cache: &Cache) -> BTreeMap<Address, AccountChange> {
+fn cache_changes(cache: &Cache) -> Result<BTreeMap<Address, AccountChange>, EngineError> {
     let mut changes = BTreeMap::new();
     for (&address, account) in &cache.accounts {
         let storage_entry = cache.storage.get(&address);
@@ -872,25 +890,18 @@ fn cache_changes(cache: &Cache) -> BTreeMap<Address, AccountChange> {
             }
         }
     }
-    // Include accounts that only had storage touched (if any).
+    // Storage changes must belong to an account already loaded into `cache.accounts`.
     for (&address, storage) in &cache.storage {
         if changes.contains_key(&address) {
             continue;
         }
-        let slots: BTreeMap<U256, U256> = storage.slots.iter().map(|(&k, &v)| (k, v)).collect();
-        if !storage.wiped && slots.is_empty() {
-            continue;
+        if storage.wiped || !storage.slots.is_empty() {
+            return Err(EngineError::Invariant(
+                "storage modified for unloaded account",
+            ));
         }
-        changes.insert(
-            address,
-            AccountChange {
-                info: None,
-                storage_reset: storage.wiped,
-                storage: slots,
-            },
-        );
     }
-    changes
+    Ok(changes)
 }
 
 impl Engine for Evm2Sequential {
@@ -952,7 +963,7 @@ impl Engine for Evm2Sequential {
                 let db = evm.state_mut().overlay_db_mut();
                 let mut info = db
                     .get_account(&env.coinbase)
-                    .map_err(|err| EngineError::Execution(Box::new(err)))?
+                    .map_err(|err| EngineError::State(StateReadError::new(err)))?
                     .unwrap_or_default();
                 info.balance = info
                     .balance
@@ -961,10 +972,10 @@ impl Engine for Evm2Sequential {
                 db.cache.accounts.insert(env.coinbase, Some(info));
             }
 
-            outcomes.push(Outcome::Executed(convert_result(result, is_create)));
+            outcomes.push(Outcome::Executed(convert_result(result, is_create)?));
         }
 
-        let changes = cache_changes(&evm.state().overlay_db().cache);
+        let changes = cache_changes(&evm.state().overlay_db().cache)?;
         Ok(EngineOutput { outcomes, changes })
     }
 }

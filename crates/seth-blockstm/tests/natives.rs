@@ -181,7 +181,9 @@ fn a_failed_state_read_cannot_apply_a_block() {
     for (engine, natives) in [
         (&Sequential as &dyn Engine, &NoNatives as &dyn Natives),
         (&stm, &NoNatives),
+        (&seth_engine::Evm2Sequential, &NoNatives),
         (&Sequential, &Counter),
+        (&seth_engine::Evm2Sequential, &Counter),
     ] {
         let error = execute_block_over(engine, natives, &mut state, &|_| None, &block, &chain)
             .expect_err("block must fail");
@@ -219,6 +221,10 @@ fn native_contracts_run_alike_on_both_engines() {
     assert_eq!(slot(0), Some(U256::from(116)));
     assert_eq!(slot(1), Some(U256::from(116)));
     assert_eq!(sequential.receipts[17].logs.len(), 1);
+
+    let (evm2, evm2_state) = run(&seth_engine::Evm2Sequential);
+    assert_eq!(evm2, sequential);
+    assert_eq!(evm2_state.entries(), sequential_state.entries());
 
     let engine = BlockStm {
         workers: NonZeroUsize::new(4).expect("workers"),
@@ -309,6 +315,7 @@ fn undone_native_writes_keep_no_refund() {
     let gas: Vec<_> = sequential.receipts.iter().map(|r| r.gas_used).collect();
     assert_eq!(gas[0], gas[1], "{gas:?}");
     assert_eq!(run_undo(&engine, &undo).0, sequential);
+    assert_eq!(run_undo(&seth_engine::Evm2Sequential, &undo).0, sequential);
 }
 
 #[test]

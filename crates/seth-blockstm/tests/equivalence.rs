@@ -311,53 +311,66 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
     // Built from entries, so the state indexes its code as a node's does.
     let state = FlatState::over(Arc::new(state.entries()), state.lattice().clone()).unwrap();
     let sequential = Sequential.execute(&env, &txs, &state, &NoNatives);
-    let parallel = engine().execute(&env, &txs, &state, &NoNatives);
-    let (sequential, parallel) = match (sequential, parallel) {
-        (Ok(sequential), Ok(parallel)) => (sequential, parallel),
-        (sequential, parallel) => {
-            assert_eq!(
-                parallel.err().map(|e| e.to_string()),
-                sequential.err().map(|e| e.to_string()),
-                "{case}"
-            );
-            return None;
-        }
-    };
-    assert_eq!(parallel.outcomes, sequential.outcomes, "{case}");
-    let code = |info: &Option<AccountInfo>| {
-        info.as_ref()
-            .map(|info| info.code.clone().filter(|code| !code.is_empty()))
-    };
-    for address in parallel.changes.keys().chain(sequential.changes.keys()) {
-        let changes = [&parallel, &sequential].map(|output| output.changes.get(address));
-        let [info, expected] = changes.map(|change| {
-            change.map_or_else(
-                || state.account(*address).unwrap(),
-                |change| change.info.clone(),
-            )
-        });
-        assert_eq!(info, expected, "{case}: {address}");
-        assert_eq!(code(&info), code(&expected), "{case}: {address}");
-        let reset =
-            |change: Option<&AccountChange>| change.is_some_and(|change| change.storage_reset);
-        assert_eq!(reset(changes[0]), reset(changes[1]), "{case}: {address}");
-        let slot = |change: Option<&AccountChange>, slot: U256| match change
-            .and_then(|change| change.storage.get(&slot))
-        {
-            Some(value) => *value,
-            None if reset(change) => U256::ZERO,
-            None => PreState::storage(&state, *address, slot).unwrap(),
+    let block_stm = engine();
+    for (name, other) in [
+        ("block-stm", &block_stm as &dyn Engine),
+        ("evm2", &Evm2Sequential as &dyn Engine),
+    ] {
+        let actual = other.execute(&env, &txs, &state, &NoNatives);
+        let (sequential, actual) = match (&sequential, actual) {
+            (Ok(sequential), Ok(actual)) => (sequential, actual),
+            (sequential, actual) => {
+                assert_eq!(
+                    actual.err().map(|e| e.to_string()),
+                    sequential.as_ref().err().map(|e| e.to_string()),
+                    "{case} ({name})"
+                );
+                continue;
+            }
         };
-        for key in changes
-            .iter()
-            .flatten()
-            .flat_map(|change| change.storage.keys())
-        {
-            let values = changes.map(|change| slot(change, *key));
-            assert_eq!(values[0], values[1], "{case}: {address} slot {key}");
+        assert_eq!(actual.outcomes, sequential.outcomes, "{case} ({name})");
+        let code = |info: &Option<AccountInfo>| {
+            info.as_ref()
+                .map(|info| info.code.clone().filter(|code| !code.is_empty()))
+        };
+        for address in actual.changes.keys().chain(sequential.changes.keys()) {
+            let changes = [&actual, sequential].map(|output| output.changes.get(address));
+            let [info, expected] = changes.map(|change| {
+                change.map_or_else(
+                    || state.account(*address).unwrap(),
+                    |change| change.info.clone(),
+                )
+            });
+            assert_eq!(info, expected, "{case} ({name}): {address}");
+            assert_eq!(code(&info), code(&expected), "{case} ({name}): {address}");
+            let reset =
+                |change: Option<&AccountChange>| change.is_some_and(|change| change.storage_reset);
+            assert_eq!(
+                reset(changes[0]),
+                reset(changes[1]),
+                "{case} ({name}): {address}"
+            );
+            let slot = |change: Option<&AccountChange>, slot: U256| match change
+                .and_then(|change| change.storage.get(&slot))
+            {
+                Some(value) => *value,
+                None if reset(change) => U256::ZERO,
+                None => PreState::storage(&state, *address, slot).unwrap(),
+            };
+            for key in changes
+                .iter()
+                .flatten()
+                .flat_map(|change| change.storage.keys())
+            {
+                let values = changes.map(|change| slot(change, *key));
+                assert_eq!(
+                    values[0], values[1],
+                    "{case} ({name}): {address} slot {key}"
+                );
+            }
         }
     }
-    Some(sequential)
+    sequential.ok()
 }
 
 #[test]
@@ -552,7 +565,6 @@ fn an_untouched_contract_coinbase_ends_alike_on_both_engines() {
     let info = sequential.changes[&Address::from(coinbase)].info.as_ref();
     assert!(info.and_then(|info| info.code.as_ref()).is_some());
 }
-
 #[test]
 fn balance_credit_overflow_halts_all_engines() {
     let coinbase = [0xee; 20];
@@ -708,4 +720,81 @@ fn balance_credit_overflow_halts_all_engines() {
             );
         }
     }
+}
+
+#[test]
+fn evm2_matches_sequential_halt_create_stop_and_intrinsic_gas() {
+    let key = SigningKey::from_slice(&[7u8; 32]).expect("key");
+    let sender = address(&key);
+    let mut state = FlatState::new();
+    let mut writes = account_writes(sender, U256::from(10u64).pow(U256::from(18)), &[]);
+    // Contract that attempts SSTORE with <= 2300 gas left.
+    let sstore = [0x60, 0x01, 0x60, 0x00, 0x55, 0x00];
+    let target = [0xd0; 20];
+    writes.extend(account_writes(target, U256::ZERO, &sstore));
+    state.apply(0, &writes).expect("pre-state");
+
+    let block = OrderedBlock {
+        context: BlockContext {
+            number: 1,
+            timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
+            gas_limit: 30_000_000,
+            chain_id: CHAIN_ID,
+            coinbase: [0xee; 20],
+            base_fee: U256::from(7).to_be_bytes::<32>(),
+            prevrandao: [1; 32],
+            parent_hash: [2; 32],
+            epoch: None,
+            closing_epoch: None,
+        },
+        txs: vec![
+            // 1. Intrinsic gas too low (gas_limit 20_000 < 21_000).
+            sign(
+                &key,
+                TxEip1559 {
+                    chain_id: CHAIN_ID,
+                    nonce: 0,
+                    max_priority_fee_per_gas: 0,
+                    max_fee_per_gas: 7,
+                    gas_limit: 20_000,
+                    to: TxKind::Call(Address::from(target)),
+                    value: U256::ZERO,
+                    access_list: Default::default(),
+                    input: Bytes::new(),
+                },
+            ),
+            // 2. CREATE whose init code ends in STOP.
+            sign(
+                &key,
+                TxEip1559 {
+                    chain_id: CHAIN_ID,
+                    nonce: 0,
+                    max_priority_fee_per_gas: 0,
+                    max_fee_per_gas: 7,
+                    gas_limit: 100_000,
+                    to: TxKind::Create,
+                    value: U256::ZERO,
+                    access_list: Default::default(),
+                    input: Bytes::from_static(&[0x00]),
+                },
+            ),
+            // 3. SSTORE with <= 2300 gas remaining -> ReentrancySentryOOG.
+            sign(
+                &key,
+                TxEip1559 {
+                    chain_id: CHAIN_ID,
+                    nonce: 1,
+                    max_priority_fee_per_gas: 0,
+                    max_fee_per_gas: 7,
+                    gas_limit: 22_000,
+                    to: TxKind::Call(Address::from(target)),
+                    value: U256::ZERO,
+                    access_list: Default::default(),
+                    input: Bytes::new(),
+                },
+            ),
+        ],
+    };
+    engines_agree(&state, &block, "halt, create stop, intrinsic gas");
 }

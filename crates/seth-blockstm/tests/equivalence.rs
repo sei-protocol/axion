@@ -8,10 +8,11 @@ use alloy_eips::eip2718::Encodable2718;
 use alloy_eips::eip7702::Authorization;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use k256::ecdsa::SigningKey;
+use revm::context::result::{ExecutionResult, HaltReason, OutOfGasError, SuccessReason};
 use seth_blockstm::BlockStm;
 use seth_engine::{
-    AccountChange, Engine, EngineError, EngineOutput, Env, Evm2Sequential, NoNatives, PreState,
-    Sequential,
+    AccountChange, Engine, EngineError, EngineOutput, Env, Evm2Sequential, InvalidTransaction,
+    NoNatives, Outcome, PreState, Refusal, Sequential,
 };
 use seth_executor::{
     decode_block, execute_block, execute_block_with, AccountInfo, ChainSpec, FlatState, SpecId,
@@ -723,7 +724,7 @@ fn balance_credit_overflow_halts_all_engines() {
 }
 
 #[test]
-fn evm2_matches_sequential_halt_create_stop_and_intrinsic_gas() {
+fn evm2_matches_sequential_refusals_and_halts() {
     let key = SigningKey::from_slice(&[7u8; 32]).expect("key");
     let sender = address(&key);
     let mut state = FlatState::new();
@@ -794,7 +795,71 @@ fn evm2_matches_sequential_halt_create_stop_and_intrinsic_gas() {
                     input: Bytes::new(),
                 },
             ),
+            // 4. Priority fee above the max fee.
+            sign(
+                &key,
+                TxEip1559 {
+                    chain_id: CHAIN_ID,
+                    nonce: 2,
+                    max_priority_fee_per_gas: 8,
+                    max_fee_per_gas: 7,
+                    gas_limit: 21_000,
+                    to: TxKind::Call(Address::from(target)),
+                    value: U256::ZERO,
+                    access_list: Default::default(),
+                    input: Bytes::new(),
+                },
+            ),
         ],
     };
-    engines_agree(&state, &block, "halt, create stop, intrinsic gas");
+    let output = engines_agree(
+        &state,
+        &block,
+        "halt, create stop, intrinsic gas, priority fee",
+    )
+    .expect("engines");
+    let [intrinsic, create, sentry, priority] = output.outcomes.as_slice() else {
+        panic!("4 outcomes: {:?}", output.outcomes);
+    };
+    assert!(
+        matches!(
+            intrinsic,
+            Outcome::Rejected(Refusal::Invalid(
+                InvalidTransaction::CallGasCostMoreThanGasLimit {
+                    initial_gas: 21_000,
+                    gas_limit: 20_000,
+                }
+            ))
+        ),
+        "{intrinsic:?}"
+    );
+    assert!(
+        matches!(
+            create,
+            Outcome::Executed(ExecutionResult::Success {
+                reason: SuccessReason::Return,
+                ..
+            })
+        ),
+        "{create:?}"
+    );
+    assert!(
+        matches!(
+            sentry,
+            Outcome::Executed(ExecutionResult::Halt {
+                reason: HaltReason::OutOfGas(OutOfGasError::ReentrancySentry),
+                ..
+            })
+        ),
+        "{sentry:?}"
+    );
+    assert!(
+        matches!(
+            priority,
+            Outcome::Rejected(Refusal::Invalid(
+                InvalidTransaction::PriorityFeeGreaterThanMaxFee
+            ))
+        ),
+        "{priority:?}"
+    );
 }

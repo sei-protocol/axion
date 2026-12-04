@@ -757,9 +757,18 @@ fn map_handler_error(err: HandlerError) -> Result<Refusal, EngineError> {
         HandlerError::EmptyAuthorizationList => {
             Ok(Refusal::Invalid(InvalidTransaction::EmptyAuthorizationList))
         }
-        other => Ok(Refusal::Invalid(InvalidTransaction::Str(
-            other.to_string().into(),
-        ))),
+        HandlerError::PriorityFeeGreaterThanMaxFee => Ok(Refusal::Invalid(
+            InvalidTransaction::PriorityFeeGreaterThanMaxFee,
+        )),
+        // Unreachable: the envelope comes from a decoded non-blob transaction,
+        // and EIP-8037's execution gas cap is off, so revm has no counterpart.
+        err @ (HandlerError::UnsupportedTransactionType(_)
+        | HandlerError::WrongTransactionType { .. }
+        | HandlerError::IntrinsicGasGreaterThanCap { .. }
+        | HandlerError::BlobFeeCapLessThanBlobBaseFee { .. }
+        | HandlerError::EmptyBlobs
+        | HandlerError::TooManyBlobs { .. }
+        | HandlerError::BlobVersionNotSupported) => Err(EngineError::Execution(Box::new(err))),
     }
 }
 

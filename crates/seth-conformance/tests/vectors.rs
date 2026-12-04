@@ -466,6 +466,28 @@ fn check_genesis_autobahn(case: &Value) -> Result<(), String> {
 
 /// Executes the case's roads in order, each on the registry the roads before
 /// it left, and compares the row the last road writes.
+fn check_block_epoch(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let params = EpochParams {
+        first_road: json_u64(&input["first_road"])?,
+        length: json_u64(&input["epoch_length"])?,
+        weights: vec![([0; 32], 1)],
+    };
+    let road = input["roads"]
+        .as_array()
+        .and_then(|roads| roads.last())
+        .ok_or("roads missing")?;
+    let road = json_u64(road)?;
+    let got = serde_json::json!({
+        "epoch": params.epoch_of(road),
+        "closing_epoch": params.closing_epoch(road),
+    });
+    if got != case["output"] {
+        return Err(format!("got {got}, want {}", case["output"]));
+    }
+    Ok(())
+}
+
 fn check_epoch_registry(case: &Value) -> Result<(), String> {
     let input = &case["input"];
     let weights = |keys: &Value, weights: &Value| -> Result<Vec<([u8; 32], u64)>, String> {
@@ -1211,6 +1233,7 @@ fn vectors() {
                 "03" if stem == "03-ordering" => check_ordering(case),
                 "03" if stem == "03-prevrandao" => check_prevrandao(case),
                 "03" if stem == "03-base-fee" => check_base_fee(case),
+                "03" if stem == "03-block-epoch" => check_block_epoch(case),
                 "03" if stem == "03-block-time" => check_block_time(case),
                 "03" if stem == "03-genesis-alloc" => check_genesis_alloc(case),
                 "03" if stem == "03-genesis-history" => check_genesis_history(case),

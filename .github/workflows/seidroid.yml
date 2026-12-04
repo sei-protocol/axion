@@ -18,7 +18,7 @@ jobs:
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
-    uses: sei-protocol/seidroid/.github/workflows/review.yml@c6701c2421cb0b0c2b6fa85acbb480a75a4ec569 # main, GPT-6.2 Sol trial
+    uses: sei-protocol/seidroid/.github/workflows/review.yml@b06d50f1dab82f1eddc7e0a132aa68556c4cbcac # seidroid#80, Ergo scout trial
     permissions:
       contents: read
       pull-requests: read
@@ -27,7 +27,7 @@ jobs:
       shadow: false
       approve-on-success: true
       allowed-bots: seidroid[bot]
-      scout-models: openai/gpt-6.2-sol,google-vertex/gemini-4-neon
+      scout-models: openai/gpt-6.2-sol,google-vertex/gemini-4-neon,amazon-bedrock/global.amazon.ergo-1.0
       # The review's sandbox hides the runner's Rust toolchain and has no network,
       # so install one into the sandbox's home and fetch the crates first.
       prepare: >-

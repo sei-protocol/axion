@@ -27,12 +27,23 @@ async fn an_installed_committee_signs_and_agrees_post_quantum() {
     let sig = hot::sign(&seeds[0], &msg);
     assert_eq!(sig.len(), Scheme::MlDsa87.signature_len());
     assert!(hot::verify(&a, &msg, &sig));
-    assert!(hot::verify(&a, &msg, &sig), "a remembered signature verifies");
+    assert!(
+        hot::verify(&a, &msg, &sig),
+        "a remembered signature verifies"
+    );
     assert!(!hot::verify(&a, &[8; 32], &sig));
     assert!(!hot::verify_tagged(&a, b"other", &msg, &sig));
     assert!(!hot::verify(&a, &msg, &sig[1..]));
-    assert!(!hot::verify(&a, &msg, &classical), "ed25519 no longer signs");
-    assert!(ed25519::verify(&a, Some(TAG), &msg, &classical.try_into().unwrap()));
+    assert!(
+        !hot::verify(&a, &msg, &classical),
+        "ed25519 no longer signs"
+    );
+    assert!(ed25519::verify(
+        &a,
+        Some(TAG),
+        &msg,
+        &classical.try_into().unwrap()
+    ));
     let other = hot::sign(&seeds[1], &msg);
     assert!(!hot::verify(&b, &msg, &other), "b has no hot key");
     assert!(!hot::verify(&a, &msg, &other));

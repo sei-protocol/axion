@@ -9,8 +9,8 @@ use crate::autobahn::{
     hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitQc, CommitVote, Consensus,
     FullCommitQc, FullProposal, FullTimeoutVote, Hash, LaneQc, LaneRange, LaneVote, MsgKind,
     PrepareQc, PrepareVote, Proposal, PublicKey, RoadBlockHeader, Signature, SignedAppVote,
-    SignedCommitVote, SignedLaneVote, SignedPrepareVote, SignedTimeoutVote, StateSyncProof,
-    TimeoutQc, Timestamp,
+    SignedCommitVote, SignedLaneVote, SignedPrepareVote, SignedTimeoutVote, SignedTipVote,
+    StateSyncProof, TimeoutQc, Timestamp, Tip, TipVote,
 };
 use crate::ed25519;
 use crate::hot;
@@ -981,6 +981,15 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     }
     ep.check(view.epoch, view.index)?;
     check_range_lanes(header, c)?;
+    // A post-quantum committee certifies lane blocks by tip votes.
+    let tips = match hot::scheme() {
+        Some(_) => Some(TipVotes::verify(p, ep)?),
+        None => None,
+    };
+    let mut tip_headers = match &tips {
+        Some(_) => &p.tip_headers[..],
+        None => &[],
+    };
     for m in c.members() {
         let lane = (m.key, m.joined);
         let (first, next, last) = lane_range(Some(header), lane)?;
@@ -991,11 +1000,126 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
             continue;
         }
         let qc = last_lane_qc(p, m).ok_or(Error::new("missing lane QC"))?;
-        if qc.header().unwrap().block_number != Some(next - 1) || verify_lane_qc(qc, ep)? != last {
+        let certified = match &tips {
+            Some(tips) => tips.certify(qc, m, &mut tip_headers)?,
+            None => verify_lane_qc(qc, ep)?,
+        };
+        if qc.header().unwrap().block_number != Some(next - 1) || certified != last {
             bail!("lane QC for another block than the range ends at");
         }
     }
+    if !tip_headers.is_empty() {
+        bail!("tip headers that no lane range uses");
+    }
     Ok(proposal)
+}
+
+/// The most headers that chain one lane's tips to its LaneQC's block.
+pub const MAX_TIP_CHAIN: usize = 128;
+
+/// The verified tip votes of a proposal.
+pub struct TipVotes<'a> {
+    ep: &'a Epoch,
+    /// Each vote's signer weight and tips.
+    votes: Vec<(u64, &'a [Tip])>,
+}
+
+impl<'a> TipVotes<'a> {
+    /// Verifies every tip vote of `p`: each by another member of `ep`.
+    pub fn verify(p: &'a FullProposal, ep: &'a Epoch) -> Result<Self> {
+        let c = &ep.committee;
+        if p.tip_votes.len() > c.members().len() {
+            bail!(
+                "{} tip votes from {} validators",
+                p.tip_votes.len(),
+                c.members().len()
+            );
+        }
+        let mut signers = Vec::with_capacity(p.tip_votes.len());
+        let mut votes = Vec::with_capacity(p.tip_votes.len());
+        for v in &p.tip_votes {
+            let signer = tip_vote_signer(v, ep)?;
+            if signers.contains(&signer) {
+                bail!("duplicate tip vote");
+            }
+            signers.push(signer);
+            let weight = c.member(&signer).expect("a signer is a member").weight;
+            votes.push((weight, &v.msg.as_ref().expect("a signed vote").tips[..]));
+        }
+        Ok(Self { ep, votes })
+    }
+
+    /// The hash of the header `q` names on `m`'s lane, once members of
+    /// LaneQC weight voted a tip that is that block or chains to it through
+    /// the head of `headers`, which this takes.
+    pub fn certify(&self, q: &LaneQc, m: &Member, headers: &mut &[BlockHeader]) -> Result<Hash> {
+        let c = &self.ep.committee;
+        if !q.sigs.is_empty() {
+            bail!("a lane QC with signatures beside tip votes");
+        }
+        let cut = lane_vote_in(req(q.vote.as_ref(), "vote")?, self.ep)?;
+        let cut_hash = block_header_hash(cut)?;
+        let mut number = req(cut.block_number, "block_number")?;
+        // The hash of each block from the QC's on, by its distance from it.
+        let mut chain = vec![cut_hash];
+        while let Some((next, rest)) = headers.split_first() {
+            if next.lane_id != cut.lane_id {
+                break;
+            }
+            number += 1;
+            let parent = next.parent_hash.as_deref();
+            if next.block_number != Some(number) || parent != chain.last().map(|h| &h[..]) {
+                bail!("a tip header that does not extend its lane");
+            }
+            if chain.len() > MAX_TIP_CHAIN {
+                bail!("more than {MAX_TIP_CHAIN} tip headers on a lane");
+            }
+            chain.push(block_header_hash(next)?);
+            *headers = rest;
+        }
+        let lane = c.members().iter().position(|other| other.key == m.key);
+        let lane = lane.expect("a member of the committee");
+        let first = number + 1 - chain.len() as u64;
+        let covers = |tips: &[Tip]| {
+            let tip = &tips[lane];
+            let at = tip.number.and_then(|n| n.checked_sub(first));
+            let voted = at.and_then(|at| chain.get(usize::try_from(at).ok()?));
+            voted.is_some_and(|hash| tip.hash.as_deref() == Some(&hash[..]))
+        };
+        let voted = self.votes.iter().filter(|(_, tips)| covers(tips));
+        let weight: u64 = voted.map(|(weight, _)| weight).sum();
+        if weight <= c.faulty() {
+            bail!(
+                "tip vote weight {weight} below the lane quorum {}",
+                c.faulty() + 1
+            );
+        }
+        Ok(cut_hash)
+    }
+}
+
+/// Verifies a tip vote of a member of `ep`'s committee: one tip for each
+/// lane, in `ep`. Returns its signer.
+pub fn tip_vote_signer(v: &SignedTipVote, ep: &Epoch) -> Result<[u8; 32]> {
+    let vote = req(v.msg.as_ref(), "msg")?;
+    let index = req(vote.epoch_index, "epoch_index")?;
+    if index != ep.index {
+        bail!("epoch_index: got {index}, want {}", ep.index);
+    }
+    req(vote.seq, "seq")?;
+    if vote.tips.len() != ep.committee.members().len() {
+        bail!(
+            "{} tips for {} lanes",
+            vote.tips.len(),
+            ep.committee.members().len()
+        );
+    }
+    signer(&v.sig, &tip_vote_hash(vote), &ep.committee)
+}
+
+/// The hash a member signs to vote `v`.
+pub fn tip_vote_hash(v: &TipVote) -> Hash {
+    msg_hash(MsgKind::TipVote, v)
 }
 
 /// Checks that each of `p`'s LaneQCs names its block and lane.

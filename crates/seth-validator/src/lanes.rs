@@ -319,9 +319,14 @@ impl Lanes {
         };
         giga::LaneVote {
             lane_vote: Some(SignedLaneVote {
-                sig: signature(&self.seed, &lane_vote_hash(&vote)),
+                // A post-quantum member signs a tip vote for it instead.
+                sig: match hot::scheme() {
+                    Some(_) => None,
+                    None => signature(&self.seed, &lane_vote_hash(&vote)),
+                },
                 msg: Some(vote),
             }),
+            tip_vote: None,
         }
     }
 }

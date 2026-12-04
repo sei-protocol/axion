@@ -263,6 +263,46 @@ pub struct FullProposal {
     pub timeout_qc: Option<TimeoutQc>,
     #[prost(message, optional, tag = "5")]
     pub proposal: Option<SignedProposal>,
+    /// On a post-quantum committee, the tip votes that stand in for the
+    /// signatures of every LaneQC, at most one per member.
+    #[prost(message, repeated, tag = "6")]
+    pub tip_votes: Vec<SignedTipVote>,
+    /// The headers that chain each lane's voted tips back to its LaneQC's
+    /// block: lane by lane, each lane's ascending from the block after it.
+    #[prost(message, repeated, tag = "7")]
+    pub tip_headers: Vec<BlockHeader>,
+}
+
+/// The highest block of one lane a member holds; empty if it holds none.
+#[derive(Clone, PartialEq, Message)]
+pub struct Tip {
+    #[prost(uint64, optional, tag = "1")]
+    pub number: Option<u64>,
+    /// The hash of that block's header.
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub hash: Option<Vec<u8>>,
+}
+
+/// A member's vote that it holds every lane up to a tip: one signature for
+/// all lanes, where a LaneVote is one for each block.
+#[derive(Clone, PartialEq, Message)]
+pub struct TipVote {
+    #[prost(uint64, optional, tag = "1")]
+    pub epoch_index: Option<u64>,
+    /// Higher in each later vote of one member.
+    #[prost(uint64, optional, tag = "2")]
+    pub seq: Option<u64>,
+    /// The tip of each committee member's lane, in the committee's order.
+    #[prost(message, repeated, tag = "3")]
+    pub tips: Vec<Tip>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SignedTipVote {
+    #[prost(message, optional, tag = "1")]
+    pub msg: Option<TipVote>,
+    #[prost(message, optional, tag = "2")]
+    pub sig: Option<Signature>,
 }
 
 /// A message of the consensus protocol, as validators broadcast it.
@@ -330,6 +370,8 @@ pub enum MsgKind {
     CommitVote = 9,
     LaneProposal = 10,
     LaneVote = 12,
+    /// Not a sei-tendermint kind: the tip vote of a post-quantum committee.
+    TipVote = 13,
 }
 
 /// The hash validators sign: that of `msg` wrapped in the `Msg` oneof.

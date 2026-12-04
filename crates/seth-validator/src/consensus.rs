@@ -738,6 +738,8 @@ impl Consensus {
                 sig: signature(&self.seed, &msg_hash(MsgKind::Proposal, &msg)),
                 msg: Some(msg),
             }),
+            tip_votes: Vec::new(),
+            tip_headers: Vec::new(),
         }))
     }
 

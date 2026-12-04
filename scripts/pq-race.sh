@@ -13,6 +13,8 @@
 #   WORKLOADS    workloads to send                  (default "noop erc20 clob")
 #   VARIANTS     baseline, pq, or both              (default "baseline pq")
 #   RATES        offered tx/s of each step          (default "250 500 1000 2000 4000")
+#   RATES_<n>    the same for networks of <n> validators (default RATES;
+#                RATES_25 defaults to "50 100 200 400 800")
 #   STEP_SECS    seconds per step                   (default 30)
 #   ACCOUNTS     sending accounts per step          (default 400)
 #   PQ_AUTH      account profile: mldsa44, slh128s  (default mldsa44)
@@ -29,7 +31,10 @@ work=${PQ_RACE_DIR:-$root/target/pq-race}
 sizes=${SIZES:-6 25}
 workloads=${WORKLOADS:-noop erc20 clob}
 variants=${VARIANTS:-baseline pq}
-read -r -a rates <<<"${RATES:-250 500 1000 2000 4000}"
+RATES=${RATES:-250 500 1000 2000 4000}
+# Twenty-five validators and a follower share this machine's cores, which
+# they saturate at a fraction of what six do.
+RATES_25=${RATES_25:-50 100 200 400 800}
 step_secs=${STEP_SECS:-30}
 accounts=${ACCOUNTS:-400}
 pq_auth=${PQ_AUTH:-mldsa44}
@@ -84,7 +89,6 @@ start() {
 }
 
 read -r -a names <<<"$workloads"
-total=$((1 + ${#names[@]} * ${#rates[@]} * accounts))
 for variant in $variants; do
     if [ "$variant" = baseline ]; then
         auth=classical consensus=classical
@@ -96,6 +100,9 @@ for variant in $variants; do
         node=$root/target/release/seth-follow
     fi
     for n in $sizes; do
+        size_rates=RATES_$n
+        read -r -a rates <<<"${!size_rates:-$RATES}"
+        total=$((1 + ${#names[@]} * ${#rates[@]} * accounts))
         net=$work/$variant-$n
         rm -rf "$net"
         "$load" net --dir "$net" --validators "$n" --accounts "$total" --auth "$auth" --consensus "$consensus"

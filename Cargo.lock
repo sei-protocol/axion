@@ -4646,6 +4646,7 @@ dependencies = [
  "k256 0.13.4",
  "rayon",
  "serde_json",
+ "seth-evm-tx",
  "seth-p2p",
  "seth-pq",
  "seth-sip5",

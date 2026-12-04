@@ -68,8 +68,10 @@ struct Snapshot {
     cpu: (f64, f64),
     /// Bytes the validators' consensus ports carried, if counted.
     p2p: Option<u64>,
-    /// Seconds validators spent checking transaction signatures.
-    verify: f64,
+    /// What validators spent checking transaction signatures: the seconds
+    /// their clocks counted, the classical senders they recovered and the
+    /// SIP-5 signatures they verified.
+    verify: [f64; 3],
     heads: (u64, u64),
 }
 
@@ -111,8 +113,8 @@ fn p2p_bytes() -> Option<u64> {
 }
 
 /// The seconds `node` says it spent recovering senders and verifying SIP-5
-/// signatures.
-fn verify_seconds(node: &Node) -> f64 {
+/// signatures, and how many of each it did.
+fn verified(node: &Node) -> [f64; 3] {
     let fetch = || -> std::io::Result<String> {
         let mut stream = TcpStream::connect(("127.0.0.1", node.metrics))?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -122,12 +124,19 @@ fn verify_seconds(node: &Node) -> f64 {
         Ok(body)
     };
     let body = fetch().unwrap_or_default();
-    let counted = |row: &&str| {
-        row.starts_with("seth_follow_recover_seconds_total{")
-            || row.starts_with("seth_follow_pq_verify_seconds_total ")
-    };
     let value = |row: &str| row.rsplit(' ').next().and_then(|v| v.parse::<f64>().ok());
-    body.lines().filter(counted).filter_map(value).sum()
+    let sum = |names: [&str; 2]| {
+        let named = |row: &&str| names.iter().any(|name| row.starts_with(name));
+        body.lines().filter(named).filter_map(value).sum()
+    };
+    [
+        sum([
+            "seth_follow_recover_seconds_total{",
+            "seth_follow_pq_verify_seconds_total ",
+        ]),
+        sum(["seth_follow_recoveries_total{"; 2]),
+        sum(["seth_follow_pq_verifies_total "; 2]),
+    ]
 }
 
 struct Net {
@@ -136,6 +145,8 @@ struct Net {
     /// The index in `validators` of each lane owner, in committee order.
     owners: Vec<usize>,
     pids: HashMap<String, String>,
+    /// What `net` measured a signature check to cost.
+    calibration: Value,
 }
 
 impl Net {
@@ -168,7 +179,10 @@ impl Net {
                 .collect(),
             None => HashMap::new(),
         };
+        let calibration = std::fs::read_to_string(format!("{dir}/calibration.json"));
+        let calibration = serde_json::from_str(&calibration.map_err(|e| e.to_string())?);
         Ok(Self {
+            calibration: calibration.map_err(|e| e.to_string())?,
             validators: all,
             follower,
             owners,
@@ -195,7 +209,13 @@ impl Net {
                 cpu(&self.follower.name),
             ),
             p2p: p2p_bytes(),
-            verify: self.validators.iter().map(verify_seconds).sum(),
+            verify: self
+                .validators
+                .iter()
+                .map(verified)
+                .fold([0.0; 3], |sum, v| {
+                    [sum[0] + v[0], sum[1] + v[1], sum[2] + v[2]]
+                }),
             heads: (
                 head_of(&self.validators[0]).await,
                 head_of(&self.follower).await,
@@ -544,6 +564,15 @@ async fn step(
     }
 
     let took = (after.at - before.at).as_secs_f64();
+    // The nodes time verification by the clock, which on a machine with
+    // fewer cores than threads counts the time a thread waits for one. The
+    // cores it takes are the signatures checked times what one costs an
+    // idle core.
+    let recovered = after.verify[1] - before.verify[1];
+    let verified = after.verify[2] - before.verify[2];
+    let cost = |name: &str| net.calibration[name].as_f64().unwrap_or(0.0) / 1e6;
+    let verify_cores =
+        (recovered * cost("classical_recover_micros") + verified * cost("pq_verify_micros")) / took;
     let per_sec = in_window as f64 / took;
     let cores = (after.cpu.0 - before.cpu.0) / took;
     let p2p = after
@@ -564,7 +593,9 @@ async fn step(
         "validator_cores": cores,
         "validator_cores_per_10k_tps": (per_sec > 0.0).then(|| cores / per_sec * 1e4),
         "follower_cores": (after.cpu.1 - before.cpu.1) / took,
-        "verify_cores": (after.verify - before.verify) / took,
+        "verify_cores": verify_cores,
+        "verify_wall_cores": (after.verify[0] - before.verify[0]) / took,
+        "signatures_checked_per_sec": (recovered + verified) / took,
         "tx_bytes": tx_bytes,
         "wire_bytes_per_tx": p2p.filter(|_| in_window > 0).map(|bytes| bytes as f64 / in_window as f64),
         "outbound_mb_per_sec_per_validator": p2p.map(|bytes| bytes as f64 / validators / took / 1e6),

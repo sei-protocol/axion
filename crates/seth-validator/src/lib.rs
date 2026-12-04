@@ -12,6 +12,7 @@ pub mod persisted;
 pub mod persister;
 pub mod served;
 pub mod stats;
+pub mod tips;
 
 use seth_p2p::autobahn::{Hash, PublicKey, Signature};
 use seth_p2p::{ed25519, hot};

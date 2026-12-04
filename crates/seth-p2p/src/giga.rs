@@ -9,7 +9,7 @@ use prost::Message;
 
 use crate::autobahn::{
     Block, GetBlockReq, GetBlockResp, LaneBlockPos, LaneId, SignedAppVote, SignedBlock,
-    SignedLaneVote, StreamQcsReq,
+    SignedLaneVote, SignedTipVote, StreamQcsReq,
 };
 use crate::mux::{Config, Kind, KindConfig, Mux, Stream};
 
@@ -47,14 +47,18 @@ const fn rpc(kind: Kind, concurrent: u64, req: (u64, u64), resp: (u64, u64)) -> 
     }
 }
 
+// The sizes hold a committee of 100 signing ML-DSA-87: a signature with its
+// signer is 4.7 KB where an ed25519 one is 0.1 KB, so a QC is up to 470 KB,
+// a tip vote 9.3 KB, and a proposal a quorum of tip votes, a TimeoutQC and
+// an AppQC.
 pub const PING: Rpc = rpc(0, 2, (KB, 1), (KB, 1));
 pub const STREAM_LANE_PROPOSALS: Rpc = rpc(1, 1, (KB, 1), (2 * MB, 5));
-pub const STREAM_LANE_VOTES: Rpc = rpc(2, 1, (KB, 1), (10 * KB, 100));
-pub const STREAM_COMMIT_QCS: Rpc = rpc(3, 1, (KB, 1), (25 * KB, 20));
+pub const STREAM_LANE_VOTES: Rpc = rpc(2, 1, (KB, 1), (16 * KB, 100));
+pub const STREAM_COMMIT_QCS: Rpc = rpc(3, 1, (KB, 1), (512 * KB, 20));
 pub const STREAM_APP_VOTES: Rpc = rpc(4, 1, (KB, 1), (10 * KB, 100));
-pub const STREAM_APP_QCS: Rpc = rpc(5, 1, (KB, 1), (30 * KB, 20));
-pub const CONSENSUS: Rpc = rpc(6, 10, (1200 * KB, 1), (KB, 1));
-pub const STREAM_FULL_COMMIT_QCS: Rpc = rpc(7, 1, (KB, 1), (300 * KB, 20));
+pub const STREAM_APP_QCS: Rpc = rpc(5, 1, (KB, 1), (512 * KB, 20));
+pub const CONSENSUS: Rpc = rpc(6, 10, (2400 * KB, 1), (KB, 1));
+pub const STREAM_FULL_COMMIT_QCS: Rpc = rpc(7, 1, (KB, 1), (800 * KB, 20));
 pub const GET_BLOCK: Rpc = rpc(8, 10, (10 * KB, 1), (2 * MB, 1));
 
 const ALL: [Rpc; 9] = [
@@ -129,6 +133,9 @@ pub struct LaneProposal {
 pub struct LaneVote {
     #[prost(message, optional, tag = "4")]
     pub lane_vote: Option<SignedLaneVote>,
+    /// The vote of a member of a post-quantum committee, for all lanes.
+    #[prost(message, optional, tag = "5")]
+    pub tip_vote: Option<SignedTipVote>,
 }
 
 #[derive(Clone, PartialEq, Message)]

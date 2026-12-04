@@ -14,6 +14,7 @@ jsonrpsee = { workspace = true, features = ["http-client"] }
 k256.workspace = true
 rayon.workspace = true
 serde_json.workspace = true
+seth-evm-tx = { path = "../seth-evm-tx" }
 seth-p2p = { path = "../seth-p2p" }
 seth-pq = { path = "../seth-pq" }
 seth-sip5 = { path = "../seth-sip5" }

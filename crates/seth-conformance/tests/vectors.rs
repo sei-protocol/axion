@@ -799,6 +799,8 @@ fn full_proposal(v: &Value) -> Built<ab::FullProposal> {
         app_qc: opt(v, "app_qc", app_qc)?,
         timeout_qc: opt(v, "timeout_qc", timeout_qc)?,
         proposal: opt(v, "proposal_v2", signed_proposal)?,
+        tip_votes: Vec::new(),
+        tip_headers: Vec::new(),
     })
 }
 
@@ -868,6 +870,7 @@ fn encode(name: &str, v: &Value) -> Built<Vec<u8>> {
         "autobahn.ConsensusMsg" => consensus_msg(v)?.encode_to_vec(),
         "p2p.giga.LaneVote" => giga::LaneVote {
             lane_vote: opt(v, "lane_vote_v4", signed_lane_vote)?,
+            tip_vote: None,
         }
         .encode_to_vec(),
         "p2p.giga.LaneProposal" => giga::LaneProposal {

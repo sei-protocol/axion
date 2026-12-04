@@ -6,9 +6,9 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use alloy_primitives::{keccak256, U256};
+use alloy_primitives::{keccak256, Address, TxKind, U256};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use rayon::prelude::*;
@@ -19,7 +19,8 @@ use seth_pq::root;
 use seth_sip5::state::{Binding, Params};
 use seth_sip5::{NO_CUTOFF, REGISTRY, SOLO};
 
-use crate::{auth, flag, Account, Auth, CHAIN_ID};
+use crate::{auth, flag, Account, Auth, Call, CHAIN_ID};
+use seth_pq::account::Key;
 
 /// The ed25519 seed of validator `index`'s validator or node key.
 pub(crate) fn seed(kind: &[u8], index: u64) -> [u8; 32] {
@@ -138,7 +139,43 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         "genesis_time": rfc3339(now),
         "consensus_params": {"block": {"max_gas": "1000000000000", "max_gas_wanted": "-1"}},
     });
-    fs::write(dir.join("genesis.json"), genesis.to_string()).map_err(io)
+    fs::write(dir.join("genesis.json"), genesis.to_string()).map_err(io)?;
+    fs::write(dir.join("calibration.json"), calibration(auth).to_string()).map_err(io)
+}
+
+/// What checking one transaction's signature costs one idle core, in
+/// microseconds: recovering a classical sender as a node does, and
+/// verifying a signature of `auth`'s algorithm. The network is not up yet.
+fn calibration(auth: Auth) -> serde_json::Value {
+    const SAMPLES: u64 = 200;
+    let call = |nonce| Call {
+        nonce,
+        to: TxKind::Call(Address::ZERO),
+        data: Default::default(),
+        gas_limit: 21_000,
+        max_fee: 1,
+    };
+    let micros = |started: Instant| started.elapsed().as_secs_f64() * 1e6 / SAMPLES as f64;
+    let classical = Account::new(0, Auth::Classical);
+    let txs: Vec<Vec<u8>> = (0..SAMPLES).map(|n| classical.sign(&call(n))).collect();
+    let started = Instant::now();
+    for raw in &txs {
+        seth_evm_tx::decode(raw).expect("a signed transaction decodes");
+    }
+    let recover = micros(started);
+    let Auth::Pq(alg) = auth else {
+        return json!({"classical_recover_micros": recover});
+    };
+    let (key, message) = (
+        Key::from_seed(alg, &[1; 32]).expect("implemented"),
+        [2u8; 32],
+    );
+    let (public, signature) = (key.public(), key.sign(&message));
+    let started = Instant::now();
+    for _ in 0..SAMPLES {
+        assert!(seth_pq::account::verify(alg, &public, &message, &signature));
+    }
+    json!({"classical_recover_micros": recover, "pq_verify_micros": micros(started)})
 }
 
 /// `secs` since 1970 as an RFC 3339 UTC time.

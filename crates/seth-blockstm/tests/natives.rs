@@ -331,3 +331,75 @@ fn block_hooks_run_without_native_addresses() {
         U256::from(5)
     );
 }
+
+#[test]
+fn native_balance_overflow_halts_all_engines() {
+    struct CreditOverflow;
+    impl Natives for CreditOverflow {
+        fn addresses(&self) -> &[Address] {
+            &[COUNTER]
+        }
+        fn required_gas(&self, _: Address, _: &[u8]) -> u64 {
+            REQUIRED
+        }
+        fn run(&self, _: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
+            state.add_balance(COUNTER, U256::from(1));
+            NativeOutcome::Return(Bytes::new())
+        }
+    }
+
+    let (mut state, mut block) = case();
+    state
+        .apply(
+            0,
+            &[flat::Write {
+                key: balance_key(&COUNTER.0 .0).to_vec(),
+                value: Some(U256::MAX.to_be_bytes::<32>().to_vec()),
+            }],
+        )
+        .expect("max balance");
+    block.txs = (0..2u8)
+        .map(|i| {
+            let key = SigningKey::from_slice(&[i + 1; 32]).expect("key");
+            sign(
+                &key,
+                TxEip1559 {
+                    chain_id: CHAIN_ID,
+                    nonce: 0,
+                    max_priority_fee_per_gas: 0,
+                    max_fee_per_gas: 7,
+                    gas_limit: 100_000,
+                    to: TxKind::Call(COUNTER),
+                    value: U256::ZERO,
+                    access_list: Default::default(),
+                    input: Bytes::new(),
+                },
+            )
+        })
+        .collect();
+    let chain = ChainSpec {
+        chain_id: CHAIN_ID,
+        spec: SpecId::AMSTERDAM,
+    };
+    let blockstm = BlockStm {
+        workers: NonZeroUsize::new(2).expect("workers"),
+        min_txs: 2,
+        min_gas: 0,
+    };
+    for (name, engine) in [
+        ("sequential", &Sequential as &dyn Engine),
+        ("block-stm", &blockstm as &dyn Engine),
+        ("evm2", &seth_engine::Evm2Sequential as &dyn Engine),
+    ] {
+        let mut s = state.clone();
+        let err = execute_block_over(engine, &CreditOverflow, &mut s, &|_| None, &block, &chain)
+            .expect_err(&format!("{name} must halt on native balance overflow"));
+        assert!(
+            matches!(
+                err,
+                seth_executor::BlockError::Engine(seth_engine::EngineError::BalanceOverflow)
+            ),
+            "{name}: expected BalanceOverflow, got {err:?}"
+        );
+    }
+}

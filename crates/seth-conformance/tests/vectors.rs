@@ -3,7 +3,8 @@ use prost::Message;
 use serde_json::Value;
 use seth_conformance::{evm_only_input, fixed_hex, hex_value};
 use seth_crypto::{evm_address, public_keys};
-use seth_executor::{execute_block, FlatState};
+use seth_engine::{Engine, Evm2Sequential, NoNatives, Sequential};
+use seth_executor::{execute_block_over, FlatState};
 use seth_giga::base_fee::Rules;
 use seth_giga::cursor::{cursor_value, legacy_hash};
 use seth_giga::epochs::{staking_weights, EpochError, EpochParams, Registry};
@@ -117,9 +118,14 @@ fn check_base_fee(case: &Value) -> Result<(), String> {
 }
 
 fn check_evm_only(case: &Value) -> Result<(), String> {
+    check_evm_only_with(&Sequential, case)?;
+    check_evm_only_with(&Evm2Sequential, case).map_err(|e| format!("evm2: {e}"))
+}
+
+fn check_evm_only_with(engine: &dyn Engine, case: &Value) -> Result<(), String> {
     let output = &case["output"];
     let (mut state, block, chain) = evm_only_input(&case["input"])?;
-    let result = execute_block(&mut state, &block, &chain);
+    let result = execute_block_over(engine, &NoNatives, &mut state, &|_| None, &block, &chain);
     let valid = output["valid"].as_bool().ok_or("valid missing")?;
     if result.is_ok() != valid {
         return Err(format!(

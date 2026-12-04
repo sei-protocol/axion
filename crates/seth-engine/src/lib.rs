@@ -38,10 +38,12 @@ use revm::{
 };
 use seth_evm_tx::DecodedTx;
 
+mod evm2;
 mod hooks;
 mod natives;
 mod provider;
 
+pub use evm2::Evm2Sequential;
 pub use hooks::{begin_block, end_block, merge, Overlay};
 pub use natives::{
     HookError, NativeCall, NativeOutcome, NativeState, Natives, NoNatives, MAX_INPUT,

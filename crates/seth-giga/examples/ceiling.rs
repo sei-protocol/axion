@@ -104,7 +104,9 @@ fn run(dir: &str, txs: &[Vec<u8>], road: usize, threads: usize, mut state: FlatS
     if let Some(g) = env::var("MIN_GAS").ok().and_then(|v| v.parse().ok()) {
         block_stm.min_gas = g;
     }
-    let engine: &dyn Engine = if env::var_os("SEQUENTIAL").is_some() {
+    let engine: &dyn Engine = if env::var_os("EVM2").is_some() {
+        &seth_engine::Evm2Sequential
+    } else if env::var_os("SEQUENTIAL").is_some() {
         &Sequential
     } else {
         &block_stm

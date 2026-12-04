@@ -5,7 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+alloy-consensus.workspace = true
 alloy-primitives.workspace = true
+evm2.workspace = true
 revm.workspace = true
 seth-evm-tx = { path = "../seth-evm-tx" }
 

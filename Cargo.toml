@@ -35,13 +35,14 @@ alloy-primitives = { version = "=1.7.1", features = ["asm-keccak", "k256"] }
 alloy-sol-types = "=1.7.1"
 blake3 = "=1.8.7"
 ed25519-dalek = { version = "=3.0.0", features = ["default"] }
+evm2 = { version = "=1.0.0", default-features = false, features = ["std", "map-foldhash", "secp256k1", "blst", "asm-keccak", "portable"] }
 hex = "=0.4.3"
 # On an upgrade, re-check the batch handling copied into seth-rpc's calls.rs.
 jsonrpsee = "=0.25.1"
 k256 = { version = "=0.13.4", features = ["ecdsa"] }
 proptest = "=1.10.0"
 rayon = "=1.11.0"
-revm = { version = "=42.0.1", default-features = false, features = ["std", "secp256k1"] }
+revm = { version = "=43.0.3", default-features = false, features = ["std", "secp256k1"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.140"
 sha2 = "=0.10.9"

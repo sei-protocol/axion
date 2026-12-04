@@ -38,10 +38,12 @@ use revm::{
 };
 use seth_evm_tx::DecodedTx;
 
+mod evm2;
 mod hooks;
 mod natives;
 mod provider;
 
+pub use evm2::Evm2Sequential;
 pub use hooks::{begin_block, end_block, merge, Overlay};
 pub use natives::{
     HookError, NativeCall, NativeOutcome, NativeState, Natives, NoNatives, MAX_INPUT,
@@ -296,9 +298,14 @@ pub enum EngineError {
     Execution(Box<dyn Error + Send + Sync>),
     /// A begin-block or end-block hook could not complete.
     Hook(HookError),
+    /// A balance credit exceeded `2^256 - 1` wei.
+    BalanceOverflow,
     /// The engine could not assemble a consistent block result.
     Invariant(&'static str),
 }
+
+/// Sentinel error string used to propagate a native balance overflow through revm.
+pub(crate) const BALANCE_OVERFLOW_ERROR: &str = "balance credit overflow";
 
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -306,6 +313,7 @@ impl fmt::Display for EngineError {
             Self::State(error) => error.fmt(f),
             Self::Execution(error) => fmt::Display::fmt(error, f),
             Self::Hook(error) => error.fmt(f),
+            Self::BalanceOverflow => f.write_str("balance credit exceeds 2^256 - 1 wei"),
             Self::Invariant(message) => f.write_str(message),
         }
     }
@@ -317,7 +325,7 @@ impl Error for EngineError {
             Self::State(error) => Some(error),
             Self::Execution(error) => Some(error.as_ref()),
             Self::Hook(error) => Some(error.as_ref()),
-            Self::Invariant(_) => None,
+            Self::BalanceOverflow | Self::Invariant(_) => None,
         }
     }
 }
@@ -326,9 +334,35 @@ impl From<EVMError<StateReadError>> for EngineError {
     fn from(error: EVMError<StateReadError>) -> Self {
         match error {
             EVMError::Database(error) => Self::State(error),
+            EVMError::Custom(ref msg) if msg == BALANCE_OVERFLOW_ERROR => Self::BalanceOverflow,
             error => Self::Execution(Box::new(error)),
         }
     }
+}
+
+/// Checks that the balances of a transaction's accounts were conserved, given
+/// `uncredited_fee` deducted from the sender and not yet credited to `COINBASE`.
+/// Any discrepancy indicates a balance-credit overflow in the VM.
+pub fn check_balances_conserved(
+    accounts: impl IntoIterator<Item = (U256, U256)>,
+    uncredited_fee: U256,
+) -> Result<(), EngineError> {
+    let mut before_lo = U256::ZERO;
+    let mut before_hi: u128 = 0;
+    let mut after_lo = uncredited_fee;
+    let mut after_hi: u128 = 0;
+    for (before, after) in accounts {
+        let (sum, carry) = before_lo.overflowing_add(before);
+        before_lo = sum;
+        before_hi += u128::from(carry);
+        let (sum, carry) = after_lo.overflowing_add(after);
+        after_lo = sum;
+        after_hi += u128::from(carry);
+    }
+    if (before_lo, before_hi) != (after_lo, after_hi) {
+        return Err(EngineError::BalanceOverflow);
+    }
+    Ok(())
 }
 
 /// Executes the transactions of one block in order. Every engine MUST return
@@ -507,18 +541,41 @@ impl Engine for Sequential {
                 }
                 Err(other) => return Err(other.into()),
             };
+            if matches!(
+                outcome.result,
+                ExecutionResult::Halt {
+                    reason: revm::context::result::HaltReason::OverflowPayment,
+                    ..
+                }
+            ) {
+                return Err(EngineError::BalanceOverflow);
+            }
             let gas_used = outcome.result.tx_gas_used();
+            let base_fee_reward = U256::from(env.base_fee) * U256::from(gas_used);
+            check_balances_conserved(
+                outcome.state.values().filter(|a| a.is_touched()).map(|a| {
+                    let after = if a.is_selfdestructed() {
+                        U256::ZERO
+                    } else {
+                        a.info.balance
+                    };
+                    (a.original_info().balance, after)
+                }),
+                base_fee_reward,
+            )?;
             remaining = remaining.saturating_sub(gas_used);
             evm.commit(outcome.state);
             // revm pays the coinbase the tip; Giga also credits it the base fee.
-            let base_fee_reward = U256::from(env.base_fee) * U256::from(gas_used);
             if !base_fee_reward.is_zero() {
                 let db = evm.ctx.journaled_state.db_mut();
                 let mut info = db
                     .basic(env.coinbase)
                     .map_err(EngineError::State)?
                     .unwrap_or_default();
-                info.balance += base_fee_reward;
+                info.balance = info
+                    .balance
+                    .checked_add(base_fee_reward)
+                    .ok_or(EngineError::BalanceOverflow)?;
                 db.insert_account_info(env.coinbase, info);
             }
             outcomes.push(Outcome::Executed(outcome.result));

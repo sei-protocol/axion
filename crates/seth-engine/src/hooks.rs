@@ -16,7 +16,7 @@ use revm::{
 use crate::natives::{NativeState, Natives};
 use crate::provider::JournalState;
 use crate::{
-    cache_changes, evm, AccountChange, EngineError, Env, HookError, PreState, StateDb,
+    cache_changes, evm, AccountChange, EngineError, Env, HookError, NativeEvm, PreState, StateDb,
     StateReadError, HISTORY_STORAGE_ADDRESS,
 };
 
@@ -52,12 +52,26 @@ fn hook(
     run: impl FnOnce(&dyn Natives, &mut dyn NativeState) -> Result<(), HookError>,
 ) -> Result<Changes, EngineError> {
     let mut evm = evm(env, CacheDB::new(StateDb { state, env }), natives);
-    if begin && env.spec.is_enabled_in(SpecId::PRAGUE) && env.parent_hash != B256::ZERO {
-        // EIP-2935: only a failed state read fails the block, as in go-ethereum.
-        evm.system_call_commit(HISTORY_STORAGE_ADDRESS, env.parent_hash.0.into())?;
+    if begin {
+        // The genesis accounts are set up before the parent hash is stored,
+        // as in sei-chain's runBlockStart.
+        commit_native(&mut evm, |state| natives.set_up(env, state))?;
+        if env.spec.is_enabled_in(SpecId::PRAGUE) && env.parent_hash != B256::ZERO {
+            // EIP-2935: only a failed state read fails the block, as in go-ethereum.
+            evm.system_call_commit(HISTORY_STORAGE_ADDRESS, env.parent_hash.0.into())?;
+        }
     }
+    commit_native(&mut evm, |state| run(natives, state))?;
+    Ok(cache_changes(&evm.ctx.journaled_state.db_mut().cache))
+}
+
+/// Runs `run` over `evm`'s state and commits what it wrote.
+fn commit_native(
+    evm: &mut NativeEvm<'_, CacheDB<StateDb<'_>>>,
+    run: impl FnOnce(&mut dyn NativeState) -> Result<(), HookError>,
+) -> Result<(), EngineError> {
     let mut journal = JournalState::new(&mut evm.ctx, false, None);
-    let result = run(natives, &mut journal);
+    let result = run(&mut journal);
     let failure = journal.failure();
     take_error::<revm::context::result::EVMError<StateReadError>, _>(evm.ctx.error())?;
     result.map_err(EngineError::Hook)?;
@@ -65,9 +79,8 @@ fn hook(
         return Err(EngineError::Hook(Box::new(failure)));
     }
     let written = evm.ctx.journaled_state.finalize();
-    let db = evm.ctx.journaled_state.db_mut();
-    db.commit(written);
-    Ok(cache_changes(&db.cache))
+    evm.ctx.journaled_state.db_mut().commit(written);
+    Ok(())
 }
 
 /// `later`'s changes applied over `earlier`'s.

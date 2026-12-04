@@ -439,7 +439,7 @@ pub(crate) fn parse_balance(v: &Value) -> Option<U256> {
 }
 
 /// `natives`, with the protocol accounts set up and `alloc` credited before
-/// their begin-block work at a chain's initial height.
+/// the parent hash is stored at a chain's initial height.
 pub struct Genesis<'a> {
     pub protocol_accounts: bool,
     pub alloc: Option<&'a Alloc>,
@@ -459,7 +459,7 @@ impl Natives for Genesis<'_> {
         self.natives.run(call, state)
     }
 
-    fn begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
+    fn set_up(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
         if self.protocol_accounts {
             state.set_nonce(HISTORY_STORAGE_ADDRESS, 1);
             state.set_code(HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE.into());
@@ -478,6 +478,10 @@ impl Natives for Genesis<'_> {
                 state.put_storage(*address, *slot, *word);
             }
         }
+        self.natives.set_up(env, state)
+    }
+
+    fn begin_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
         self.natives.begin_block(env, state)
     }
 

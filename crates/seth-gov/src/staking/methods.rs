@@ -21,7 +21,6 @@ const TRANSACTION_GAS: u64 = 2_000;
 const TRANSACTION_BYTE_GAS: u64 = 30;
 const QUERY_GAS: u64 = 1_000;
 const QUERY_BYTE_GAS: u64 = 3;
-const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
 const ERR_DELEGATE_CALL: &str = "cannot delegatecall staking";
 const ERR_STATIC_CALL: &str = "cannot call staking precompile from staticcall: write protection";
@@ -221,7 +220,7 @@ fn dispatch(call: &NativeCall<'_>, state: &mut dyn NativeState) -> Result<Vec<u8
     check_args(method, call.value, &args).map_err(Stop::Revert)?;
     let block = Block {
         number: call.env.number,
-        now: call.env.timestamp.wrapping_mul(NANOS_PER_SECOND),
+        now: call.env.time_nanos,
         gas_limit: call.env.gas_limit,
         epoch: None,
         closing_epoch: None,

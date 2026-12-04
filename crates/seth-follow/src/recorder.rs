@@ -1,6 +1,8 @@
 //! Records executed roads into the history on a thread of its own, every
-//! waiting road in one write, and serves the roads not written yet.
+//! waiting road in one write, indexes their transactions on another, and
+//! serves the roads not indexed yet.
 
+use std::collections::VecDeque;
 use std::mem;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -16,18 +18,25 @@ use crate::storage::{History, Result};
 /// Roads waiting beyond which recording another waits for the writer.
 const MAX_WAITING: usize = 1024;
 
-/// Bytes of roads waiting and being written beyond which recording another
-/// waits for the writer, so a writer behind holds the chain to its pace
-/// rather than gigabytes of large roads.
+/// Roads recorded but not indexed beyond which recording another waits for
+/// the indexer. The writer never waits on it, so the lag can pass this by
+/// at most one write of roads.
+const MAX_UNINDEXED: usize = 256;
+
+/// Bytes of roads waiting, being written and not indexed yet beyond which
+/// recording another waits, so a writer or indexer behind holds the chain
+/// to its pace rather than gigabytes of large roads.
 const MAX_QUEUED_BYTES: usize = 512 << 20;
 
 /// Roads the writer records between making the history durable. A save
 /// makes every recorded road durable first, so it waits on these only.
+/// The indexer makes its index durable as often.
 const SYNC_EVERY: u64 = 16;
 
 pub struct Recorder {
     shared: Arc<Shared>,
     writer: Option<thread::JoinHandle<()>>,
+    indexer: Option<thread::JoinHandle<()>>,
 }
 
 struct Shared {
@@ -39,22 +48,51 @@ struct Shared {
 struct Queue {
     waiting: Vec<Arc<Road>>,
     writing: Arc<[Arc<Road>]>,
-    /// The [`bytes`] of the waiting and the writing roads.
+    /// The writes of roads recorded and not indexed yet, oldest first.
+    unindexed: VecDeque<Arc<[Arc<Road>]>>,
+    unindexed_roads: usize,
+    /// The [`bytes`] of the waiting, the writing and the unindexed roads.
     waiting_bytes: usize,
     writing_bytes: usize,
+    unindexed_bytes: usize,
     max_bytes: usize,
     keep_from: u64,
-    /// Roads queued and roads recorded since the recorder started.
+    /// Roads queued, recorded, recorded durably and indexed since the
+    /// recorder started, each in the order queued.
     queued: u64,
     recorded: u64,
+    synced: u64,
+    indexed: u64,
     failed: Option<String>,
     stopped: bool,
+    written: bool,
+}
+
+impl Queue {
+    /// Whether another road waits for the writer or the indexer first. One
+    /// road always fits while none waits for either, however large.
+    fn full(&self) -> bool {
+        let held = self.waiting_bytes + self.writing_bytes + self.unindexed_bytes;
+        let waits = !self.waiting.is_empty() || !self.unindexed.is_empty();
+        self.waiting.len() >= MAX_WAITING
+            || self.unindexed_roads >= MAX_UNINDEXED
+            || waits && held >= self.max_bytes
+    }
+
+    /// The roads queued and not indexed yet, oldest first.
+    fn roads(&self) -> impl DoubleEndedIterator<Item = &Road> {
+        let unindexed = self.unindexed.iter().flat_map(|roads| roads.iter());
+        unindexed
+            .chain(self.writing.iter())
+            .chain(&self.waiting)
+            .map(|road| &**road)
+    }
 }
 
 impl Recorder {
     /// Starts recording into `history` on a thread at bulk priority if
     /// `bulk`; a node with no consensus to keep ahead of it records at the
-    /// RPC's priority.
+    /// RPC's priority. Indexing always runs at bulk priority.
     pub fn spawn(history: Arc<dyn History>, bulk: bool) -> Self {
         Self::spawn_with(history, bulk, MAX_QUEUED_BYTES)
     }
@@ -68,15 +106,20 @@ impl Recorder {
             changed: Condvar::new(),
         });
         let writer = {
-            let shared = shared.clone();
+            let (shared, history) = (shared.clone(), history.clone());
             crate::priority::spawn_at("recorder", bulk, move || {
                 let _up = Actor::Recorder.up();
                 shared.write(&*history)
             })
         };
+        let indexer = {
+            let shared = shared.clone();
+            crate::priority::spawn_at("indexer", true, move || shared.index(&*history))
+        };
         Self {
             shared,
             writer: Some(writer),
+            indexer: Some(indexer),
         }
     }
 
@@ -102,11 +145,24 @@ impl Recorder {
         Ok(())
     }
 
-    /// Waits until every road queued so far is recorded.
+    /// Waits until every road queued so far is recorded. A save makes the
+    /// recorded roads durable, and needs nothing of their index.
     pub fn flush(&self) -> Result<()> {
         let mut queue = self.shared.lock();
         let queued = queue.queued;
         while queue.failed.is_none() && queue.recorded < queued {
+            queue = self.shared.wait(queue);
+        }
+        queue.failed.clone().map_or(Ok(()), |e| Err(e.into()))
+    }
+
+    /// Waits until every road queued so far is indexed too, so the queue no
+    /// longer serves it.
+    #[cfg(test)]
+    pub fn flush_indexed(&self) -> Result<()> {
+        let mut queue = self.shared.lock();
+        let queued = queue.queued;
+        while queue.failed.is_none() && queue.indexed < queued {
             queue = self.shared.wait(queue);
         }
         queue.failed.clone().map_or(Ok(()), |e| Err(e.into()))
@@ -151,26 +207,23 @@ impl Recorder {
 
     /// The number of the oldest queued road.
     pub fn first(&self) -> Option<u64> {
-        let queue = self.shared.lock();
-        queue
-            .writing
-            .iter()
-            .chain(&queue.waiting)
-            .map(|road| road.number)
-            .min()
+        self.shared.lock().roads().map(|road| road.number).min()
     }
 
-    /// The newest queued road with transaction `hash`, and its index.
+    /// The newest queued road with transaction `hash`, and its index. A
+    /// road stays queued until its transactions are indexed, so the history
+    /// finds every transaction this does not.
     pub fn tx(&self, hash: &[u8; 32]) -> Option<(Road, usize)> {
         self.find(|road| road.receipts.iter().position(|r| r.tx_hash == *hash))
     }
 
     fn find<T>(&self, matches: impl Fn(&Road) -> Option<T>) -> Option<(Road, T)> {
         let queue = self.shared.lock();
-        let queued = queue.writing.iter().chain(&queue.waiting);
-        queued
+        let found = queue
+            .roads()
             .rev()
-            .find_map(|road| matches(road).map(|found| (Road::clone(road), found)))
+            .find_map(|road| matches(road).map(|found| (Road::clone(road), found)));
+        found
     }
 }
 
@@ -178,32 +231,31 @@ impl Drop for Recorder {
     fn drop(&mut self) {
         self.shared.lock().stopped = true;
         self.shared.changed.notify_all();
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
+        for thread in [self.writer.take(), self.indexer.take()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = thread.join();
         }
     }
 }
 
-/// Fails recording when the writer ends without being stopped, as on a
+/// Fails recording when a thread ends without being stopped, as on a
 /// panic, so `push` and `flush` return an error instead of waiting on it.
-struct Ended<'a>(&'a Shared);
+/// The writer's also tells the indexer that no more roads come.
+struct Ended<'a> {
+    shared: &'a Shared,
+    writer: bool,
+}
 
 impl Drop for Ended<'_> {
     fn drop(&mut self) {
-        let mut queue = self.0.lock();
+        let mut queue = self.shared.lock();
         if !queue.stopped && queue.failed.is_none() {
             queue.failed = Some("the recorder stopped".into());
         }
-        self.0.changed.notify_all();
-    }
-}
-
-impl Queue {
-    /// Whether another road waits for the writer first. One road always
-    /// fits while none waits, however large.
-    fn full(&self) -> bool {
-        self.waiting.len() >= MAX_WAITING
-            || !self.waiting.is_empty() && self.waiting_bytes + self.writing_bytes >= self.max_bytes
+        queue.written |= self.writer;
+        self.shared.changed.notify_all();
     }
 }
 
@@ -229,20 +281,21 @@ impl Shared {
     }
 
     /// Records the waiting roads into `history` until stopped, once none
-    /// are left, merging its index tables while none are waiting.
+    /// are left, and hands each write to the indexer.
     fn write(&self, history: &dyn History) {
-        let _ended = Ended(self);
+        let _ended = Ended {
+            shared: self,
+            writer: true,
+        };
         let mut queue = self.lock();
         let mut unsynced = 0;
-        // A merge may be left from before a restart.
-        let mut merging = true;
         loop {
             let started = Instant::now();
-            while queue.waiting.is_empty() && !queue.stopped && !merging {
+            while queue.waiting.is_empty() && !queue.stopped && queue.failed.is_none() {
                 queue = self.wait(queue);
             }
             Metrics::add_nanos(&METRICS.record_input_wait_nanos, started.elapsed());
-            if queue.waiting.is_empty() && queue.stopped {
+            if queue.failed.is_some() || queue.waiting.is_empty() && queue.stopped {
                 return;
             }
             let roads: Arc<[Arc<Road>]> = mem::take(&mut queue.waiting).into();
@@ -257,12 +310,107 @@ impl Shared {
                 last = roads.last().map(|r| r.number)
             )
             .entered();
-            let written = Self::step(history, &roads, keep_from, &mut merging, &mut unsynced);
+            let written = Self::record(history, &roads, keep_from, &mut unsynced);
             queue = self.lock();
             queue.writing = Arc::default();
-            queue.writing_bytes = 0;
-            queue.recorded += roads.len() as u64;
-            if let Err(e) = written {
+            let written_bytes = mem::take(&mut queue.writing_bytes);
+            match written {
+                Ok(synced) => {
+                    queue.recorded += roads.len() as u64;
+                    if synced {
+                        queue.synced = queue.recorded;
+                    }
+                    queue.unindexed_roads += roads.len();
+                    queue.unindexed_bytes += written_bytes;
+                    queue.unindexed.push_back(roads);
+                    METRICS
+                        .history_unindexed_roads
+                        .store(queue.unindexed_roads as u64, Relaxed);
+                }
+                Err(e) => {
+                    queue.failed = Some(e.to_string());
+                    queue.waiting.clear();
+                    queue.waiting_bytes = 0;
+                    self.changed.notify_all();
+                    return;
+                }
+            }
+            self.changed.notify_all();
+        }
+    }
+
+    /// Records `roads`, and tells whether it then made every road recorded
+    /// so far durable.
+    fn record(
+        history: &dyn History,
+        roads: &[Arc<Road>],
+        keep_from: u64,
+        unsynced: &mut u64,
+    ) -> Result<bool> {
+        let started = Instant::now();
+        history.record(roads, keep_from)?;
+        Metrics::add_nanos(&METRICS.record_nanos, started.elapsed());
+        METRICS.record_roads.fetch_add(roads.len() as u64, Relaxed);
+        *unsynced += roads.len() as u64;
+        if *unsynced < SYNC_EVERY {
+            return Ok(false);
+        }
+        let started = Instant::now();
+        history.sync()?;
+        Metrics::add_nanos(&METRICS.record_sync_nanos, started.elapsed());
+        METRICS.record_syncs.fetch_add(1, Relaxed);
+        *unsynced = 0;
+        Ok(true)
+    }
+
+    /// Indexes the recorded roads in `history` until stopped, once all are
+    /// indexed, merging its index tables while none are left to index. A
+    /// road stays queued until indexed, so a lookup finds it meanwhile.
+    fn index(&self, history: &dyn History) {
+        let _ended = Ended {
+            shared: self,
+            writer: false,
+        };
+        let mut queue = self.lock();
+        let mut unsynced = 0;
+        // A merge may be left from before a restart.
+        let mut merging = true;
+        loop {
+            // With nothing to index or merge, it waits for roads, or for a
+            // durable history to sync its index against, rather than spin.
+            while queue.unindexed.is_empty()
+                && !queue.written
+                && !merging
+                && (unsynced == 0 || queue.indexed > queue.synced)
+                && queue.failed.is_none()
+            {
+                queue = self.wait(queue);
+            }
+            if queue.failed.is_some() || queue.unindexed.is_empty() && queue.written {
+                return;
+            }
+            let batches: Vec<Arc<[Arc<Road>]>> = queue.unindexed.iter().cloned().collect();
+            // The index is made durable only up to roads the history holds
+            // durably, so it never indexes a road a crash loses: the roads
+            // past the last indexed that are durable, unless it is past them.
+            let durable = queue.synced.checked_sub(queue.indexed);
+            drop(queue);
+            let stepped = Self::index_step(history, &batches, &mut merging, &mut unsynced, durable);
+            let indexed_bytes: usize = batches
+                .iter()
+                .flat_map(|roads| roads.iter())
+                .map(|road| bytes(road))
+                .sum();
+            queue = self.lock();
+            let roads: usize = batches.iter().map(|roads| roads.len()).sum();
+            queue.unindexed.drain(..batches.len());
+            queue.unindexed_roads -= roads;
+            queue.unindexed_bytes -= indexed_bytes;
+            queue.indexed += roads as u64;
+            METRICS
+                .history_unindexed_roads
+                .store(queue.unindexed_roads as u64, Relaxed);
+            if let Err(e) = stepped {
                 queue.failed = Some(e.to_string());
                 queue.waiting.clear();
                 queue.waiting_bytes = 0;
@@ -273,37 +421,63 @@ impl Shared {
         }
     }
 
-    /// Records `roads`, then merges for a step while merges are in progress:
-    /// after each write of roads, and on and on while none are waiting.
-    fn step(
+    /// Indexes `batches` of roads, then merges for a step while merges are
+    /// in progress: after each index of roads, and on and on while none are
+    /// left to index. Makes the index durable every [`SYNC_EVERY`] roads while
+    /// it holds only roads the history holds durably, the `durable` first
+    /// roads of `batches`, which it indexes first so a backlog still syncs.
+    fn index_step(
         history: &dyn History,
-        roads: &[Arc<Road>],
-        keep_from: u64,
+        batches: &[Arc<[Arc<Road>]>],
         merging: &mut bool,
         unsynced: &mut u64,
+        durable: Option<u64>,
     ) -> Result<()> {
-        if !roads.is_empty() {
+        let count = |batches: &[Arc<[Arc<Road>]>]| -> u64 {
+            batches.iter().map(|roads| roads.len() as u64).sum()
+        };
+        let roads = count(batches);
+        let split = durable.map_or(0, |durable| {
+            let mut held = 0;
+            batches
+                .iter()
+                .take_while(|batch| {
+                    held += batch.len() as u64;
+                    held <= durable
+                })
+                .count()
+        });
+        let (synced, rest) = batches.split_at(split);
+        for (part, last) in [(synced, false), (rest, true)] {
+            if part.is_empty() {
+                continue;
+            }
             let started = Instant::now();
-            history.record(roads, keep_from)?;
-            Metrics::add_nanos(&METRICS.record_nanos, started.elapsed());
-            METRICS.record_roads.fetch_add(roads.len() as u64, Relaxed);
-            *unsynced += roads.len() as u64;
+            for batch in part {
+                history.index(batch)?;
+            }
+            Metrics::add_nanos(&METRICS.record_index_nanos, started.elapsed());
+            *unsynced += count(part);
+            if !last && *unsynced >= SYNC_EVERY {
+                history.sync_index()?;
+                *unsynced = 0;
+            }
+        }
+        if roads > 0 {
             // The roads may make a merge due.
             *merging = true;
         }
         if *merging {
             let started = Instant::now();
-            *merging = history.merge(roads.len() as u64)?;
+            *merging = history.merge(roads)?;
             Metrics::add_nanos(&METRICS.record_merge_nanos, started.elapsed());
             // A step alone counts as a road toward a sync, so its writes
             // don't pile up unsynced.
-            *unsynced += u64::from(roads.is_empty());
+            *unsynced += u64::from(roads == 0);
         }
-        if *unsynced >= SYNC_EVERY {
-            let started = Instant::now();
-            history.sync()?;
-            Metrics::add_nanos(&METRICS.record_sync_nanos, started.elapsed());
-            METRICS.record_syncs.fetch_add(1, Relaxed);
+        let durable = durable.is_some() && rest.is_empty();
+        if durable && (*unsynced >= SYNC_EVERY || roads == 0 && !*merging && *unsynced > 0) {
+            history.sync_index()?;
             *unsynced = 0;
         }
         Ok(())
@@ -359,6 +533,135 @@ mod tests {
         }
     }
 
+    /// Records roads, and indexes them only once let.
+    #[derive(Default)]
+    struct HeldIndex {
+        recorded: Mutex<u64>,
+        index_syncs: Mutex<u64>,
+        let_index: Mutex<bool>,
+        changed: Condvar,
+        let_go: Condvar,
+    }
+
+    impl History for HeldIndex {
+        fn record(&self, roads: &[Arc<Road>], _: u64) -> Result<()> {
+            *self.recorded.lock().unwrap() += roads.len() as u64;
+            self.changed.notify_all();
+            Ok(())
+        }
+        fn index(&self, _: &[Arc<Road>]) -> Result<()> {
+            let mut let_index = self.let_index.lock().unwrap();
+            while !*let_index {
+                let_index = self.let_go.wait(let_index).unwrap();
+            }
+            Ok(())
+        }
+        fn sync_index(&self) -> Result<()> {
+            *self.index_syncs.lock().unwrap() += 1;
+            Ok(())
+        }
+        fn merge(&self, _: u64) -> Result<bool> {
+            Ok(false)
+        }
+        fn road(&self, _: u64) -> Result<Option<Road>> {
+            Ok(None)
+        }
+        fn road_by_hash(&self, _: &[u8; 32]) -> Result<Option<Road>> {
+            Ok(None)
+        }
+        fn first(&self) -> Result<Option<u64>> {
+            Ok(None)
+        }
+        fn tx(&self, _: &[u8; 32]) -> Result<Option<(Road, usize)>> {
+            Ok(None)
+        }
+        fn sync(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Lets [`HeldIndex`] index once dropped, so a failed test can't leave
+    /// the recorder waiting on it.
+    struct LetGo(Arc<HeldIndex>);
+
+    impl Drop for LetGo {
+        fn drop(&mut self) {
+            *self
+                .0
+                .let_index
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = true;
+            self.0.let_go.notify_all();
+        }
+    }
+
+    /// A lagging index holds back queueing roads, never writing them, and
+    /// the recorder serves the roads it has not indexed.
+    #[test]
+    fn a_lagging_index_holds_back_queueing_not_recording() {
+        let history = Arc::new(HeldIndex::default());
+        let recorder = Arc::new(Recorder::spawn(history.clone(), true));
+        let let_go = LetGo(history.clone());
+        let pushing = {
+            let recorder = recorder.clone();
+            thread::spawn(move || {
+                // The writer can hold as many roads as wait.
+                for number in 1..=(2 * MAX_WAITING + MAX_UNINDEXED) as u64 + 8 {
+                    // That builds roads only below 256.
+                    let road = Road {
+                        number,
+                        ..crate::history::tests::road(1 + number % 255)
+                    };
+                    recorder.push(Arc::new(road), 0).unwrap();
+                }
+            })
+        };
+        let mut queue = recorder.shared.lock();
+        while !(queue.full() && queue.waiting.is_empty() && queue.writing.is_empty()) {
+            let wait = std::time::Duration::from_millis(10);
+            queue = recorder.shared.changed.wait_timeout(queue, wait).unwrap().0;
+        }
+        drop(queue);
+        thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!pushing.is_finished());
+        let first = crate::history::tests::road(1).receipts[0].tx_hash;
+        assert!(recorder.tx(&first).is_some_and(|(_, at)| at == 0));
+        drop(let_go);
+        pushing.join().unwrap();
+        recorder.flush_indexed().unwrap();
+        assert!(recorder.tx(&first).is_none());
+    }
+
+    /// A writer that ends while a road is being indexed still lets the
+    /// indexer end, so stopping the recorder returns.
+    #[test]
+    fn stops_once_the_writer_ends_during_an_index() {
+        let history = Arc::new(HeldIndex::default());
+        let recorder = Recorder::spawn(history.clone(), true);
+        let let_go = LetGo(history.clone());
+        recorder
+            .push(Arc::new(crate::history::tests::road(1)), 0)
+            .unwrap();
+        let mut recorded = history.recorded.lock().unwrap();
+        while *recorded == 0 {
+            recorded = history.changed.wait(recorded).unwrap();
+        }
+        drop(recorded);
+        let shared = recorder.shared.clone();
+        let (stopped, stop) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(recorder);
+            let _ = stopped.send(());
+        });
+        let mut queue = shared.lock();
+        while !queue.written {
+            queue = shared.wait(queue);
+        }
+        drop((queue, let_go));
+        stop.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the recorder stopped");
+    }
+
     /// A writer that panics fails recording, so nothing waits on it.
     #[test]
     fn a_panicked_writer_fails_recording() {
@@ -400,5 +703,72 @@ mod tests {
         assert!(held);
         pushing.join().unwrap();
         recorder.flush().unwrap();
+    }
+
+    /// Roads recorded and not indexed yet count toward the byte bound, so a
+    /// lagging indexer holds recording to it too.
+    #[test]
+    fn unindexed_bytes_hold_back_recording() {
+        use crate::history::tests::road;
+        let history = Arc::new(HeldIndex::default());
+        let max_bytes = bytes(&road(1)) + 1;
+        let recorder = Arc::new(Recorder::spawn_with(history.clone(), true, max_bytes));
+        let let_go = LetGo(history.clone());
+        let recorded = |n| {
+            let mut recorded = history.recorded.lock().unwrap();
+            while *recorded < n {
+                recorded = history.changed.wait(recorded).unwrap();
+            }
+        };
+        recorder.push(Arc::new(road(1)), 0).unwrap();
+        recorded(1);
+        recorder.push(Arc::new(road(2)), 0).unwrap();
+        recorded(2);
+        let pushing = thread::spawn({
+            let recorder = recorder.clone();
+            move || recorder.push(Arc::new(road(3)), 0).unwrap()
+        });
+        thread::sleep(std::time::Duration::from_millis(100));
+        let held = !pushing.is_finished();
+        drop(let_go);
+        assert!(held);
+        pushing.join().unwrap();
+        recorder.flush_indexed().unwrap();
+    }
+
+    /// An indexer behind the writer still makes its index durable at the
+    /// roads the history holds durably, rather than only once it catches up.
+    #[test]
+    fn a_lagging_index_syncs_at_the_durable_roads() {
+        use crate::history::tests::road;
+        let history = Arc::new(HeldIndex::default());
+        let recorder = Recorder::spawn(history.clone(), true);
+        let let_go = LetGo(history.clone());
+        // A road a write, so the writer makes the first SYNC_EVERY durable.
+        for number in 1..=SYNC_EVERY + SYNC_EVERY / 2 {
+            recorder.push(Arc::new(road(number)), 0).unwrap();
+            recorder.flush().unwrap();
+        }
+        assert_eq!(recorder.shared.lock().synced, SYNC_EVERY);
+        // Its first step, with no roads yet, may have synced already.
+        let synced = *history.index_syncs.lock().unwrap();
+        drop(let_go);
+        recorder.flush_indexed().unwrap();
+        assert!(*history.index_syncs.lock().unwrap() > synced);
+    }
+
+    /// A flush waits for the roads to be recorded, not indexed, as a save
+    /// needs only the roads.
+    #[test]
+    fn flushes_without_waiting_for_the_index() {
+        let history = Arc::new(HeldIndex::default());
+        let recorder = Recorder::spawn(history.clone(), true);
+        let let_go = LetGo(history.clone());
+        recorder
+            .push(Arc::new(crate::history::tests::road(1)), 0)
+            .unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        assert!(recorder.flush_until(deadline).unwrap());
+        drop(let_go);
     }
 }

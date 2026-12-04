@@ -26,8 +26,8 @@ use seth_executor::{
 use seth_giga::apphash::Hash;
 use seth_giga::autobahn::{evm_genesis, Alloc};
 use seth_giga::block::{
-    admission_base_fee, apply, decode_with, plan, prevrandao, seal, seal_and_plan, Block, Decoded,
-    ExecuteError, Network, Plan, Seal, Tip,
+    admission_base_fee, apply, decode_with, plan, prevrandao, seal, seal_and_plan, unix_nanos,
+    Block, Decoded, ExecuteError, Network, Plan, Seal, Tip,
 };
 use seth_giga::epochs::EpochParams;
 use seth_giga::governance;
@@ -222,6 +222,9 @@ struct Chain {
     tip: Tip,
     /// Road `next - 1` as the RPC serves it, if it executed or was recorded.
     head: Option<Arc<Road>>,
+    /// The time of `head` in Unix nanoseconds. Only whole seconds after a
+    /// restart, until the next road executes: the store keeps no more.
+    head_nanos: u64,
     next: u64,
     /// The road this run started executing from.
     started: u64,
@@ -305,6 +308,7 @@ impl Chain {
         let Planned {
             index,
             timestamp,
+            time_nanos,
             prevrandao,
             hash,
             txs,
@@ -362,6 +366,7 @@ impl Chain {
         let sealed = Planned {
             index,
             timestamp,
+            time_nanos,
             prevrandao,
             hash,
             txs,
@@ -380,6 +385,10 @@ impl Chain {
             (self.computed, self.state, self.saved) = (computed, state, next - 1);
             self.published.reset(&self.state, next);
             self.head = store.road(next - 1)?.map(Arc::new);
+            self.head_nanos = self
+                .head
+                .as_ref()
+                .map_or(0, |road| road.timestamp.wrapping_mul(1_000_000_000));
         }
         Ok(())
     }
@@ -389,6 +398,7 @@ impl Chain {
         let Planned {
             index,
             timestamp,
+            time_nanos,
             prevrandao,
             hash: block_hash,
             mut txs,
@@ -458,6 +468,7 @@ impl Chain {
             receipts,
         };
         self.tip = executed.tip;
+        self.head_nanos = time_nanos;
         drop_apart((output, self.head.replace(Arc::new(road))));
         self.computed.insert(
             index,
@@ -849,6 +860,7 @@ fn road_block(road: RoadBlock) -> Result<Block> {
     Ok(Block {
         height: index,
         timestamp,
+        time_nanos: unix_nanos(timestamp, nanos),
         prevrandao: prevrandao(timestamp, nanos),
         hash: road.road.hash,
         txs,
@@ -1096,6 +1108,7 @@ fn decode_apart(
 struct Planned<P = Plan> {
     index: u64,
     timestamp: u64,
+    time_nanos: u64,
     prevrandao: Hash,
     hash: Hash,
     txs: Vec<Vec<u8>>,
@@ -1115,6 +1128,7 @@ impl Planned {
         let Block {
             height,
             timestamp,
+            time_nanos,
             prevrandao,
             hash,
             ref txs,
@@ -1125,6 +1139,7 @@ impl Planned {
         Planned {
             index: height,
             timestamp,
+            time_nanos,
             prevrandao,
             hash,
             txs,
@@ -1159,6 +1174,7 @@ impl seth_rpc::Chain for Chain {
             number: self.next - 1,
             hash: self.tip.block_hash,
             timestamp: self.head.as_ref().map_or(0, |road| road.timestamp),
+            time_nanos: self.head_nanos,
         }
     }
 
@@ -1858,6 +1874,7 @@ async fn run() -> std::result::Result<(), String> {
         state: FlatState::new(),
         tip: Tip::default(),
         head: None,
+        head_nanos: 0,
         next: first_road,
         started: first_road,
         computed: BTreeMap::new(),
@@ -2652,7 +2669,8 @@ mod tests {
             qc: Default::default(),
             blocks: Vec::new(),
         };
-        assert_eq!(road_block(road(1, 999_999_999)).unwrap().timestamp, 1);
+        let block = road_block(road(1, 999_999_999)).unwrap();
+        assert_eq!((block.timestamp, block.time_nanos), (1, 1_999_999_999));
         for (seconds, nanos) in [(1, 1_000_000_000), (1, -1), (-1, 0)] {
             assert_eq!(
                 road_block(road(seconds, nanos)).unwrap_err().to_string(),
@@ -2972,6 +2990,7 @@ mod tests {
         let block = Block {
             height: 1,
             timestamp: 1,
+            time_nanos: 1_000_000_000,
             prevrandao: [0; 32],
             hash: [1; 32],
             txs,
@@ -3018,6 +3037,7 @@ mod tests {
             let block = Block {
                 height,
                 timestamp: 1_700_000_000 + height,
+                time_nanos: (1_700_000_000 + height) * 1_000_000_000,
                 prevrandao: [0; 32],
                 hash: [height as u8; 32],
                 txs: vec![],
@@ -3573,6 +3593,7 @@ mod tests {
                 block_hash: [7; 32],
             },
             head: None,
+            head_nanos: 0,
             next: 9,
             started: 9,
             computed: (6..9).map(|road| (road, computed(road))).collect(),
@@ -3611,14 +3632,11 @@ mod tests {
         let store = RedbStore::open(&dir, Retention::ALL).unwrap();
         // Road 12 was recorded before a restart that resumed at road 9.
         let (eight, twelve) = (road(8), road(12));
-        for road in [&road(7), &eight, &twelve] {
-            store
-                .record(&shared(std::slice::from_ref(road)), 0)
-                .unwrap();
-        }
+        let roads = [road(7), eight.clone(), twelve.clone()];
+        store.record(&shared(&roads), 0).unwrap();
+        let store: Arc<dyn Store> = Arc::new(store);
         let mut chain = chain();
-        (chain.store, chain.network.gas_limit) =
-            (Some(Arc::new(store) as Arc<dyn Store>), 30_000_000_000);
+        (chain.store, chain.network.gas_limit) = (Some(store.clone()), 30_000_000_000);
         let (addr, _server) = seth_rpc::serve(Rpc::new(chain), ([127, 0, 0, 1], 0).into())
             .await
             .unwrap();
@@ -3636,11 +3654,16 @@ mod tests {
         assert_eq!(block.await.unwrap()["hash"], hex(&eight.hash));
         let block = get("eth_getBlockByHash", rpc_params![hex(&eight.hash), false]);
         assert_eq!(block.await.unwrap()["number"], json!("0x8"));
-        let receipt = get(
-            "eth_getTransactionReceipt",
-            rpc_params![hex(&eight.receipts[1].tx_hash)],
-        );
-        let receipt = receipt.await.unwrap();
+        let receipt = || {
+            get(
+                "eth_getTransactionReceipt",
+                rpc_params![hex(&eight.receipts[1].tx_hash)],
+            )
+        };
+        // A transaction whose road is not indexed yet is not found yet.
+        assert_eq!(receipt().await.unwrap(), Value::Null);
+        store.index(&shared(&roads)).unwrap();
+        let receipt = receipt().await.unwrap();
         assert_eq!(
             (&receipt["blockNumber"], &receipt["transactionIndex"]),
             (&json!("0x8"), &json!("0x1"))
@@ -3728,6 +3751,7 @@ mod tests {
         let block = Block {
             height: 1,
             timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
             prevrandao: [0; 32],
             hash: [9; 32],
             txs: vec![transfer(&key, 0)],
@@ -4158,6 +4182,7 @@ mod tests {
         let block = |height| Block {
             height,
             timestamp: 1_700_000_000 + height,
+            time_nanos: (1_700_000_000 + height) * 1_000_000_000,
             prevrandao: [0; 32],
             hash: match height {
                 150 => snapshot::tests::golden_road_hash(),
@@ -4298,6 +4323,7 @@ mod tests {
             spec: chain.network.evm.spec,
             number: due.height - 1,
             timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
             gas_limit: chain.network.gas_limit,
             coinbase: Address::ZERO,
             base_fee: 0,
@@ -4325,6 +4351,7 @@ mod tests {
             Block {
                 height: due.height,
                 timestamp: env.timestamp + 1,
+                time_nanos: (env.timestamp + 1) * 1_000_000_000,
                 prevrandao: [0; 32],
                 hash: [9; 32],
                 txs: vec![],
@@ -4388,6 +4415,7 @@ mod tests {
         let block = Block {
             height: number,
             timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
             prevrandao: [0; 32],
             hash: [9; 32],
             txs: vec![tx],
@@ -4828,6 +4856,12 @@ mod tests {
             assert_eq!(store.road(road.number).unwrap().is_some(), kept);
             assert_eq!(store.road_by_hash(&road.hash).unwrap().is_some(), kept);
         }
+        // Until its road is indexed, a transaction is not found yet, and
+        // its hash finds no other road: road 4's first is road 5's second.
+        for road in &roads[..3] {
+            assert!(store.tx(&road.receipts[0].tx_hash).unwrap().is_none());
+        }
+        store.index(&shared(&roads)).unwrap();
         let indexed = |store: &RedbStore| {
             assert!(store.tx(&roads[1].receipts[0].tx_hash).unwrap().is_none());
             let (road, index) = store.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
@@ -4885,7 +4919,7 @@ mod tests {
                 );
             }
         }
-        recorder.flush().unwrap();
+        recorder.flush_indexed().unwrap();
         assert_eq!(recorder.status(), (0, false));
         let after = recorded();
         assert!(after.0 >= before.0 + 4 && after.1 > before.1);
@@ -5169,6 +5203,7 @@ mod tests {
         let block = |r: usize| Block {
             height: r as u64 + 1,
             timestamp: 1_700_000_000 + r as u64,
+            time_nanos: (1_700_000_000 + r as u64) * 1_000_000_000,
             prevrandao: [0; 32],
             hash: [r as u8 + 1; 32],
             txs: roads[r].clone(),

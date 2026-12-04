@@ -285,7 +285,7 @@ func main() {
 	}
 	for range *count {
 		block.Number++
-		block.UnixNano += uint64(rng.Intn(30)+1) * second
+		block.UnixNano += uint64(rng.Intn(30)+1)*second + uint64(rng.Int63n(int64(second)))
 		c := call{Number: block.Number, UnixNano: block.UnixNano, Caller: pick(callers), Fund: (*hexutil.Big)(new(big.Int)), Value: (*hexutil.Big)(new(big.Int))}
 		c.Epoch = (block.Number - 1) / epochBlocks
 		block.Epoch, block.ClosingEpoch = utils.Some(c.Epoch), utils.None[uint64]()

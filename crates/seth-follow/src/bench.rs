@@ -93,6 +93,7 @@ fn bench_chain(state: FlatState, store: Option<Arc<RedbStore>>) -> Chain {
         state,
         tip: Tip::default(),
         head: None,
+        head_nanos: 0,
         next: 1,
         started: 1,
         computed: BTreeMap::new(),
@@ -168,6 +169,7 @@ fn follow_bench() {
                     let block = Block {
                         height,
                         timestamp: 1_700_000_000 + height,
+                        time_nanos: (1_700_000_000 + height) * 1_000_000_000,
                         prevrandao: [0; 32],
                         hash: keccak256(height.to_be_bytes()).0,
                         txs,

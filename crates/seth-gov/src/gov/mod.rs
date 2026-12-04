@@ -36,7 +36,6 @@ const MAX_VOTE_OPTIONS: u64 = 4;
 const MAX_DEPOSITORS: u64 = 200;
 const DEC_ONE: u64 = 1_000_000_000_000_000_000;
 const WEI_PER_USEI: u64 = 1_000_000_000_000;
-const NANOS_PER_SECOND: u64 = 1_000_000_000;
 const PAGE_LIMIT: u64 = 100;
 const PAGE_KEY_LENGTH: usize = 8;
 
@@ -116,9 +115,8 @@ pub fn end_block(
     electorate: &Electorate,
     state: &mut dyn NativeState,
     number: u64,
-    timestamp: u64,
+    now: u64,
 ) -> Vec<Failure> {
-    let now = timestamp.wrapping_mul(NANOS_PER_SECOND);
     end::end_block(electorate, &mut GovStore::new(state), number, now)
 }
 
@@ -289,7 +287,7 @@ fn dispatch(
     }
     let ctx = Ctx {
         call,
-        now: call.env.timestamp.wrapping_mul(NANOS_PER_SECOND),
+        now: call.env.time_nanos,
     };
     let after_decode = |ctx: &Ctx<'_, '_>| -> Res<()> {
         if method.is_payable() {

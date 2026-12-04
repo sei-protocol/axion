@@ -454,7 +454,37 @@ func stakingConfigCases() []tcase {
 		{"unknown evm_stake field", func(m doc) { stake(m, 0)["commission"] = "0x1" }},
 		{"unknown params field", func(m doc) { params(m)["bond_denom"] = "usei" }},
 	}
-	var cases []tcase
+	// Edits of the text, for the forms a map cannot hold: repeated and
+	// case-folded member names.
+	member := func(name, value string) func(string) string {
+		return func(text string) string { return text[:len(text)-1] + `,"` + name + `":` + value + "}" }
+	}
+	edits := []struct {
+		name string
+		edit func(string) string
+	}{
+		{"names in upper case", func(text string) string {
+			return strings.NewReplacer(`"validators":`, `"VALIDATORS":`, `"evm_staking":`, `"Evm_Staking":`, `"evm_alloc":`, `"EVM_ALLOC":`).Replace(text)
+		}},
+		{"kelvin sign in validator_key", func(text string) string {
+			return strings.ReplaceAll(text, `"validator_key":`, `"validator_\u212aey":`)
+		}},
+		{"evm_staking null then an empty object", member("evm_staking", `null,"evm_staking":{}`)},
+		{"evm_staking null last", member("evm_staking", "null")},
+		{"evm_chain_id null keeps it", member("evm_chain_id", "null")},
+		{"evm_chain_id repeated in upper case", member("EVM_CHAIN_ID", "0")},
+		{"evm_alloc null then more accounts", member("evm_alloc", `null,"evm_alloc":{"0x00000000000000000000000000000000c0ffee00":"0x1"}`)},
+		{"evm_alloc null last", member("evm_alloc", "null")},
+		{"validators repeated with fewer", func(text string) string {
+			return member("validators", `[{}]`)(text)
+		}},
+		{"validators null", member("validators", "null")},
+		{"evm_governance params null keeps them", member("evm_governance", `{"params":null}`)},
+	}
+	texts := make([]struct {
+		name string
+		text []byte
+	}, 0, len(mutations)+len(edits))
 	for _, mu := range mutations {
 		var m doc
 		if err := json.Unmarshal(raw, &m); err != nil {
@@ -465,6 +495,20 @@ func stakingConfigCases() []tcase {
 		if err != nil {
 			panic(err)
 		}
+		texts = append(texts, struct {
+			name string
+			text []byte
+		}{mu.name, text})
+	}
+	for _, e := range edits {
+		texts = append(texts, struct {
+			name string
+			text []byte
+		}{e.name, []byte(e.edit(string(raw)))})
+	}
+	var cases []tcase
+	for _, t := range texts {
+		text := t.text
 		fc, err := loadAutobahn(string(text))
 		if err == nil {
 			_, err = customPrecompiles(fc)
@@ -476,7 +520,7 @@ func stakingConfigCases() []tcase {
 		if err != nil {
 			o.Error = err.Error()
 		}
-		cases = append(cases, tcase{Name: "staking-config/" + mu.name, Input: input{AutobahnConfig: string(text)}, Output: o})
+		cases = append(cases, tcase{Name: "staking-config/" + t.name, Input: input{AutobahnConfig: string(text)}, Output: o})
 	}
 	return cases
 }

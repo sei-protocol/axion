@@ -107,6 +107,7 @@ pub fn evm_only_input(input: &Value) -> Result<(FlatState, OrderedBlock, ChainSp
             Some(other) => return Err(format!("unsupported fork {other}")),
             None => return Err("fork missing".to_owned()),
         },
+        pq: Default::default(),
     };
     Ok((state, block, chain))
 }

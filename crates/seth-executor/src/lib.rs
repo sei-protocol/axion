@@ -22,9 +22,11 @@ use seth_lthash::LtHash;
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
 use seth_types::{BlockContext, OrderedBlock};
 
+mod pq;
+
 pub use revm::state::AccountInfo;
 pub use seth_engine::{NoNatives, Refusal, Rejection, SpecId, StateReadError};
-pub use seth_evm_tx::{DecodedTx, Path, Signed, RECOVERED};
+pub use seth_evm_tx::{Auth, DecodedTx, Path, Signed, RECOVERED};
 
 // Below these sizes, sender recovery and lattice hashing stay on the
 // calling thread, where they cost less than waking the thread pool.
@@ -38,6 +40,8 @@ const CODE_PREFIX: &[u8] = b"evm/\x07";
 pub struct ChainSpec {
     pub chain_id: u64,
     pub spec: SpecId,
+    /// Post-quantum authorization: SIP-5 and the MAC fast path.
+    pub pq: seth_pq::Spec,
 }
 
 /// A stored row: its database and value.
@@ -1215,21 +1219,32 @@ pub fn plan_decoded(
         base: &pre,
         changes: &begun,
     };
+    let authorized = pq::Authorized::new(chain.pq, env.number, decoded, &pre)?;
     let mut output = engine
-        .execute(&env, decoded, &start, natives)
+        .execute(&env, authorized.run(), &start, natives)
         .map_err(BlockError::Engine)?;
-    let changes = seth_engine::merge(begun, std::mem::take(&mut output.changes));
+    if output.outcomes.len() != authorized.run().len() {
+        return Err(BlockError::Internal(
+            "engine returned the wrong number of outcomes".to_owned(),
+        ));
+    }
+    let (outcomes, registry) = authorized.finish(std::mem::take(&mut output.outcomes), &pre)?;
+    output.outcomes = outcomes;
+    let mut changes = seth_engine::merge(begun, std::mem::take(&mut output.changes));
+    if !registry.is_empty() {
+        let info = match changes.get(&pq::REGISTRY) {
+            Some(change) => change.info.clone(),
+            None => pre.account(pq::REGISTRY)?,
+        };
+        let change = BTreeMap::from([(pq::REGISTRY, pq::change(info, registry))]);
+        changes = seth_engine::merge(changes, change);
+    }
     let over = Overlay {
         base: &pre,
         changes: &changes,
     };
     let ended = seth_engine::end_block(&env, &over, natives).map_err(BlockError::Engine)?;
     output.changes = seth_engine::merge(changes, ended);
-    if output.outcomes.len() != decoded.len() {
-        return Err(BlockError::Internal(
-            "engine returned the wrong number of outcomes".to_owned(),
-        ));
-    }
     let cumulative_gas = output
         .outcomes
         .iter()
@@ -1253,15 +1268,20 @@ pub fn plan_decoded(
     // A rejected transaction is left out of the block, so the transaction
     // index counts only the executed ones.
     let to_receipt = |(index, &(position, result)): (usize, &(usize, _))| {
-        let tx = &decoded[position];
+        let tx = authorized.executed(position);
         let effective = effective_gas_price(tx, env.base_fee);
-        receipt(
+        let mut receipt = receipt(
             tx,
             index as u64,
             cumulative_gas[position],
             effective,
             result,
-        )
+        );
+        // SIP-5's `createdPQAddress`.
+        if let Some(created) = authorized.created(position).filter(|_| receipt.status) {
+            receipt.contract_address = Some(created.into_array());
+        }
+        receipt
     };
     let receipts: Vec<_> = if executed.len() < PARALLEL_TXS {
         executed.iter().enumerate().map(to_receipt).collect()
@@ -1299,11 +1319,11 @@ fn validate_decoded(
             },
         ));
     }
-    if !matches!(tx.tx_type(), 0 | 1 | 2 | 4) {
+    if !matches!(tx.wire_type(), 0 | 1 | 2 | 4 | 0x70..=0x74) {
         return Err(invalid(
             index,
             &tx,
-            InvalidTx::Decode(format!("unsupported transaction type {}", tx.tx_type())),
+            InvalidTx::Decode(format!("unsupported transaction type {}", tx.wire_type())),
         ));
     }
     Ok(tx)
@@ -1383,7 +1403,7 @@ fn receipt(
         bloom.accrue_log(log);
     }
     Receipt {
-        tx_type: tx.tx_type(),
+        tx_type: tx.wire_type(),
         status: result.is_success(),
         gas_used: result.tx_gas_used(),
         cumulative_gas_used: cumulative,
@@ -2051,6 +2071,7 @@ mod tests {
         let chain = |chain_id| ChainSpec {
             chain_id,
             spec: SpecId::AMSTERDAM,
+            pq: Default::default(),
         };
         let cap = seth_evm_tx::decode(&raw).unwrap().max_fee_per_gas() as u64;
         assert!(admit(&raw, &chain(713_715), 0).is_ok());
@@ -2075,6 +2096,7 @@ mod tests {
         let chain = ChainSpec {
             chain_id: 713_715,
             spec: SpecId::AMSTERDAM,
+            pq: Default::default(),
         };
         let txs = [raw];
         let known = |h: &[u8; 32]| (*h == hash).then_some([9; 20]);
@@ -2208,6 +2230,7 @@ mod tests {
             &ChainSpec {
                 chain_id: 713_715,
                 spec: SpecId::AMSTERDAM,
+                pq: Default::default(),
             },
         )
         .expect("clear delegation");
@@ -2237,6 +2260,7 @@ mod tests {
             &ChainSpec {
                 chain_id: 713_715,
                 spec: SpecId::AMSTERDAM,
+                pq: Default::default(),
             },
         )
         .expect("empty block");
@@ -2265,6 +2289,7 @@ mod tests {
         let chain = ChainSpec {
             chain_id: 713_715,
             spec: SpecId::AMSTERDAM,
+            pq: Default::default(),
         };
         let error = execute_block(&mut state, &block(vec![raw.clone()]), &chain).unwrap_err();
         assert!(
@@ -2285,6 +2310,7 @@ mod tests {
         let chain = ChainSpec {
             chain_id: 713_715,
             spec: SpecId::AMSTERDAM,
+            pq: Default::default(),
         };
         // Stale, then with too low a balance.
         for (nonce, balance) in [(1, 1_000_000u64), (0, 1)] {
@@ -2311,6 +2337,7 @@ mod tests {
         let chain = ChainSpec {
             chain_id: 713_715,
             spec: SpecId::PRAGUE,
+            pq: Default::default(),
         };
         let output = execute_block(&mut state, &block, &chain).expect("rejection");
         assert!(output.receipts.is_empty());
@@ -2330,6 +2357,7 @@ mod tests {
             &ChainSpec {
                 chain_id: 713_715,
                 spec: SpecId::AMSTERDAM,
+                pq: Default::default(),
             },
         )
         .expect("transfer");
@@ -2388,6 +2416,7 @@ mod tests {
             &ChainSpec {
                 chain_id: 713_715,
                 spec: SpecId::AMSTERDAM,
+                pq: Default::default(),
             },
         )
         .expect("creation");
@@ -2412,6 +2441,7 @@ mod tests {
             &ChainSpec {
                 chain_id: 713_715,
                 spec: SpecId::AMSTERDAM,
+                pq: Default::default(),
             },
         )
         .expect("transfer");
@@ -2440,6 +2470,7 @@ mod tests {
         let chain = ChainSpec {
             chain_id: 713_715,
             spec: SpecId::AMSTERDAM,
+            pq: Default::default(),
         };
         let mut first_state = initial.clone();
         let mut second_state = initial;

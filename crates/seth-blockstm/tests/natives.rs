@@ -146,6 +146,7 @@ fn run(engine: &dyn Engine) -> (BlockOutput, FlatState) {
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
         spec: SpecId::AMSTERDAM,
+        pq: Default::default(),
     };
     let output =
         execute_block_over(engine, &Counter, &mut state, &|_| None, &block, &chain).expect("block");
@@ -170,6 +171,7 @@ fn a_failed_state_read_cannot_apply_a_block() {
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
         spec: SpecId::AMSTERDAM,
+        pq: Default::default(),
     };
     let stm = BlockStm {
         workers: NonZeroUsize::new(4).unwrap(),
@@ -296,6 +298,7 @@ fn run_undo(engine: &dyn Engine, natives: &Undo) -> (BlockOutput, FlatState) {
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
         spec: SpecId::AMSTERDAM,
+        pq: Default::default(),
     };
     let output =
         execute_block_over(engine, natives, &mut state, &|_| None, &block, &chain).expect("block");
@@ -380,6 +383,7 @@ fn native_balance_overflow_halts_all_engines() {
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
         spec: SpecId::AMSTERDAM,
+        pq: Default::default(),
     };
     let blockstm = BlockStm {
         workers: NonZeroUsize::new(2).expect("workers"),

@@ -265,3 +265,25 @@ fn an_account_spends_within_its_caps_and_committee() {
         Err(Reject::NotSetUp)
     );
 }
+
+#[test]
+fn a_road_executes_only_what_a_bundle_certifies() {
+    let c = committee(6, 3, 96);
+    let good = tx(0).tagged(&c.tag_keys, 96);
+    let forged = tx(1).tagged(&[[0xee; 32]; 6], 96);
+    let txs = [good.clone(), forged];
+    let reports = (0..6).map(|i| report(&c, i, &txs, false)).collect();
+    let bundle = bundle(&c, &txs, reports).encode();
+    let classical = vec![0x02, 0xc0];
+    let road = vec![
+        classical.clone(),
+        // Tagged or not, a MAC transaction outside a bundle is uncertified.
+        good.encode(),
+        tx(2).encode(),
+        bundle,
+        vec![0x75, 0xff],
+        vec![0x70, 0xc0],
+    ];
+    let expanded = seth_pq::mac::expand(road, &c.profile, &c.keys);
+    assert_eq!(expanded, [classical, tx(0).encode()]);
+}

@@ -9,7 +9,8 @@
 //! account authorized: validators holding [`Profile::accept`] keys of an
 //! account can spend from it, up to its caps.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use alloy_eips::eip2930::AccessList;
 use alloy_primitives::{keccak256, Address, Bytes, TxKind, B256, U256};
@@ -648,4 +649,101 @@ fn sublist<'a>(buf: &mut &'a [u8]) -> alloy_rlp::Result<&'a [u8]> {
     let (payload, rest) = buf.split_at(header.payload_length);
     *buf = rest;
     Ok(payload)
+}
+
+/// The tag keys this process holds as a validator. They are learnt from the
+/// setups the process executes and kept in memory only: a validator that
+/// restarts holds none until accounts set up again.
+struct Keystore {
+    kem: KemKey,
+    /// The validator's position in the committee.
+    index: usize,
+    keys: Mutex<HashMap<Address, Held>>,
+}
+
+/// An account's tag key: the committee it is for, and the key.
+type Held = ([u8; 32], [u8; 32]);
+
+static KEYSTORE: OnceLock<Keystore> = OnceLock::new();
+
+/// Makes this process the validator at `index` of the committee, holding
+/// the tag keys encapsulated to `kem`. The first call wins.
+pub fn hold_keys(kem: KemKey, index: usize) {
+    let _ = KEYSTORE.set(Keystore {
+        kem,
+        index,
+        keys: Mutex::default(),
+    });
+}
+
+/// Takes this validator's tag key from an executed `setup`, or forgets the
+/// account's if the setup opts out.
+pub fn learn(setup: &MacSetupTx) {
+    let Some(store) = KEYSTORE.get() else {
+        return;
+    };
+    let key = setup
+        .ciphertexts
+        .get(store.index)
+        .and_then(|ciphertext| store.kem.decapsulate(ciphertext));
+    let mut keys = store.keys.lock().unwrap_or_else(PoisonError::into_inner);
+    match key {
+        Some(key) => keys.insert(setup.address, (setup.committee_id.0, key)),
+        None => keys.remove(&setup.address),
+    };
+}
+
+/// Forgets `address`'s tag key: its SIP-5 binding changed.
+pub fn forget(address: &Address) {
+    if let Some(store) = KEYSTORE.get() {
+        let mut keys = store.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        keys.remove(address);
+    }
+}
+
+/// The tag key this validator shares with `address` for `committee`.
+pub fn tag_key(address: &Address, committee: &[u8; 32]) -> Option<[u8; 32]> {
+    let keys = KEYSTORE
+        .get()?
+        .keys
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    keys.get(address)
+        .filter(|(id, _)| id == committee)
+        .map(|(_, key)| *key)
+}
+
+/// What the transactions a road orders execute as. A bundle becomes the
+/// transactions its reports accept, without tags. A MAC transaction outside a
+/// bundle is dropped, since nothing certifies it, and so is a SIP-5 or MAC
+/// transaction that does not decode, since nothing can execute it.
+pub fn expand(txs: Vec<Vec<u8>>, profile: &Profile, committee: &[[u8; 32]]) -> Vec<Vec<u8>> {
+    let special = |raw: &Vec<u8>| matches!(raw.first(), Some(0x70..=MAC_BUNDLE_TYPE));
+    if !txs.iter().any(special) {
+        return txs;
+    }
+    let mut out = Vec::with_capacity(txs.len());
+    for raw in txs {
+        let well_formed = match raw.split_first() {
+            Some((&sip5::PQ_AUTH_TX_TYPE, body)) => sip5::PqAuthTx::decode(body).is_ok(),
+            Some((&sip5::SET_PQ_KEY_TX_TYPE, body)) => sip5::SetPqKeyTx::decode(body).is_ok(),
+            Some((&sip5::CREATE_PQ_ACCOUNT_TX_TYPE, body)) => {
+                sip5::CreatePqAccountTx::decode(body).is_ok()
+            }
+            Some((&MAC_SETUP_TX_TYPE, body)) => MacSetupTx::decode(body).is_ok(),
+            Some((&MAC_TX_TYPE, _)) => false,
+            Some((&MAC_BUNDLE_TYPE, body)) => {
+                let accepted = Bundle::decode(body)
+                    .map(|bundle| bundle.accepted(profile, committee))
+                    .unwrap_or_default();
+                out.extend(accepted.iter().map(MacTx::encode));
+                false
+            }
+            _ => true,
+        };
+        if well_formed {
+            out.push(raw);
+        }
+    }
+    out
 }

@@ -4409,6 +4409,7 @@ dependencies = [
  "evm2",
  "revm",
  "seth-evm-tx",
+ "seth-pq",
 ]
 
 [[package]]
@@ -4420,6 +4421,7 @@ dependencies = [
  "alloy-primitives",
  "k256 0.13.4",
  "seth-crypto",
+ "seth-pq",
 ]
 
 [[package]]
@@ -4435,6 +4437,7 @@ dependencies = [
  "seth-engine",
  "seth-evm-tx",
  "seth-lthash",
+ "seth-pq",
  "seth-state-layout",
  "seth-types",
 ]

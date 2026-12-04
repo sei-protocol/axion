@@ -4,9 +4,17 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
-use alloy_consensus::{transaction::SignerRecoverable, Transaction, TxEnvelope};
+use alloy_consensus::{
+    transaction::SignerRecoverable, Signed as SignedTx, Transaction, TxEip1559, TxEnvelope,
+};
 use alloy_eips::{eip2718::Decodable2718, eip2930::AccessList, eip7702::SignedAuthorization};
-use alloy_primitives::U256;
+use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
+use seth_pq::mac::{MacSetupTx, MacTx, MAC_SETUP_TX_TYPE, MAC_TX_TYPE};
+use seth_pq::registry::REGISTRY;
+use seth_pq::sip5::{
+    CreatePqAccountTx, Fees, PqAuthTx, SetPqKeyTx, CREATE_PQ_ACCOUNT_TX_TYPE, PQ_AUTH_TX_TYPE,
+    SET_PQ_KEY_TX_TYPE,
+};
 
 /// Why a raw transaction failed to decode or is invalid at every height.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,15 +47,36 @@ impl std::fmt::Display for TxError {
 
 impl std::error::Error for TxError {}
 
-/// A decoded Ethereum transaction with its hash and recovered sender.
-#[derive(Debug)]
+/// What authorizes a transaction.
+#[derive(Debug, Clone)]
+pub enum Auth {
+    /// The secp256k1 signature its sender was recovered from.
+    Classical,
+    /// SIP-5 `PQAuthTx`: the signatures of its sender's binding.
+    Pq(Box<PqAuthTx>),
+    /// SIP-5 `SetPQKeyTx`, paid by its sender.
+    SetKey(Box<SetPqKeyTx>),
+    /// SIP-5 `CreatePQAccountTx`, paid by its sender.
+    Create(Box<CreatePqAccountTx>),
+    /// The setup of its sender's MAC keys.
+    MacSetup(Box<MacSetupTx>),
+    /// The validators that checked its sender's tags.
+    Mac(Box<MacTx>),
+}
+
+/// A decoded transaction with its hash and sender.
+#[derive(Debug, Clone)]
 pub struct DecodedTx {
-    /// keccak256 of the raw EIP-2718 bytes.
+    /// keccak256 of the raw EIP-2718 bytes; of a MAC transaction, of those
+    /// without its tags.
     pub hash: [u8; 32],
-    /// The recovered signer address.
+    /// The recovered signer address; of a SIP-5 or MAC transaction the
+    /// sender or payer it names, which the executor authorizes.
     pub sender: [u8; 20],
-    /// The decoded envelope.
+    /// The decoded envelope; of a SIP-5 or MAC transaction the EIP-1559
+    /// transaction it executes as.
     pub tx: TxEnvelope,
+    pub auth: Auth,
 }
 
 /// Decodes `raw` as an EIP-2718 transaction.
@@ -105,6 +134,9 @@ pub fn decode_with(
     path: Path,
     known: impl FnOnce(&[u8; 32]) -> Option<[u8; 20]>,
 ) -> Result<DecodedTx, TxError> {
+    if let Some(tx) = decode_pq(raw) {
+        return tx;
+    }
     let envelope = envelope(raw)?;
     let hash = envelope.tx_hash().0;
     let sender = match known(&hash) {
@@ -125,13 +157,130 @@ pub fn decode_with(
         hash,
         sender,
         tx: envelope,
+        auth: Auth::Classical,
     })
+}
+
+/// Whether `raw` has the type byte of a SIP-5 or MAC transaction.
+pub fn is_pq(raw: &[u8]) -> bool {
+    matches!(raw.first(), Some(PQ_AUTH_TX_TYPE..=MAC_TX_TYPE))
+}
+
+/// Decodes a SIP-5 or MAC transaction, `None` for any other type. It checks
+/// the encoding only: the executor checks signatures against the state.
+fn decode_pq(raw: &[u8]) -> Option<Result<DecodedTx, TxError>> {
+    let (&ty, body) = raw.split_first()?;
+    let malformed = |_| TxError::Rlp(format!("malformed type {ty:#04x} transaction"));
+    // What the transaction executes as: its fees, sender, destination,
+    // value, calldata and access list.
+    type Parts = (Fees, Address, TxKind, U256, Bytes, AccessList);
+    let registry = |fees, payer| {
+        (
+            fees,
+            payer,
+            REGISTRY.into(),
+            U256::ZERO,
+            Bytes::new(),
+            AccessList::default(),
+        )
+    };
+    let decoded: Result<(Parts, Auth, B256), TxError> = match ty {
+        PQ_AUTH_TX_TYPE => PqAuthTx::decode(body).map_err(malformed).map(|tx| {
+            let parts = (
+                tx.fees,
+                tx.sender,
+                tx.to,
+                tx.value,
+                tx.data.clone(),
+                tx.access_list.clone(),
+            );
+            (parts, Auth::Pq(Box::new(tx)), keccak256(raw))
+        }),
+        SET_PQ_KEY_TX_TYPE => SetPqKeyTx::decode(body).map_err(malformed).map(|tx| {
+            (
+                registry(tx.fees, tx.payer),
+                Auth::SetKey(Box::new(tx)),
+                keccak256(raw),
+            )
+        }),
+        // The executor sends the value to the address it assigns.
+        CREATE_PQ_ACCOUNT_TX_TYPE => CreatePqAccountTx::decode(body)
+            .map_err(malformed)
+            .map(|tx| {
+                (
+                    registry(tx.fees, tx.payer),
+                    Auth::Create(Box::new(tx)),
+                    keccak256(raw),
+                )
+            }),
+        MAC_SETUP_TX_TYPE => MacSetupTx::decode(body).map_err(malformed).map(|tx| {
+            (
+                registry(tx.fees, tx.address),
+                Auth::MacSetup(Box::new(tx)),
+                keccak256(raw),
+            )
+        }),
+        MAC_TX_TYPE => MacTx::decode(body).map_err(malformed).map(|tx| {
+            let parts = (
+                tx.fees,
+                tx.sender,
+                tx.to,
+                tx.value,
+                tx.data.clone(),
+                tx.access_list.clone(),
+            );
+            let hash = tx.transcript();
+            (parts, Auth::Mac(Box::new(tx)), hash)
+        }),
+        _ => return None,
+    };
+    Some(decoded.map(
+        |((fees, sender, to, value, input, access_list), auth, hash)| {
+            let tx = TxEip1559 {
+                chain_id: fees.chain_id,
+                nonce: fees.nonce,
+                gas_limit: fees.gas_limit,
+                max_fee_per_gas: fees.max_fee_per_gas,
+                max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+                to,
+                value,
+                access_list,
+                input,
+            };
+            // The envelope's signature is never read: `auth` authorizes.
+            let unsigned = Signature::new(U256::ZERO, U256::ZERO, false);
+            DecodedTx {
+                hash: hash.0,
+                sender: sender.into_array(),
+                tx: TxEnvelope::Eip1559(SignedTx::new_unchecked(tx, unsigned, hash)),
+                auth,
+            }
+        },
+    ))
+}
+
+/// Sets where and how much a `CreatePQAccountTx` transfers once the executor
+/// has assigned its address.
+pub fn fund_created(tx: &mut DecodedTx, created: Address) {
+    let (Auth::Create(create), TxEnvelope::Eip1559(signed)) = (&tx.auth, &tx.tx) else {
+        return;
+    };
+    let mut inner = signed.tx().clone();
+    (inner.to, inner.value) = (created.into(), create.initial_value);
+    tx.tx = TxEnvelope::Eip1559(SignedTx::new_unchecked(
+        inner,
+        *signed.signature(),
+        *signed.hash(),
+    ));
 }
 
 /// The destination of the EIP-2718 transaction `raw`, `None` for a contract
 /// creation, malformed bytes or a blob transaction. Unlike [`decode_with`], it
 /// neither hashes nor recovers the transaction, most of what decoding costs.
 pub fn recipient(raw: &[u8]) -> Option<[u8; 20]> {
+    if let Some(tx) = decode_pq(raw) {
+        return tx.ok()?.to();
+    }
     envelope(raw).ok()?.to().map(|address| address.into_array())
 }
 
@@ -211,9 +360,21 @@ impl DecodedTx {
         }
     }
 
-    /// The EIP-2718 transaction type byte (0 for legacy).
+    /// The EIP-2718 transaction type byte it executes as (0 for legacy).
     pub fn tx_type(&self) -> u8 {
         self.tx.tx_type() as u8
+    }
+
+    /// The EIP-2718 transaction type byte it was submitted with.
+    pub fn wire_type(&self) -> u8 {
+        match &self.auth {
+            Auth::Classical => self.tx_type(),
+            Auth::Pq(_) => PQ_AUTH_TX_TYPE,
+            Auth::SetKey(_) => SET_PQ_KEY_TX_TYPE,
+            Auth::Create(_) => CREATE_PQ_ACCOUNT_TX_TYPE,
+            Auth::MacSetup(_) => MAC_SETUP_TX_TYPE,
+            Auth::Mac(_) => MAC_TX_TYPE,
+        }
     }
 
     /// The transaction nonce.

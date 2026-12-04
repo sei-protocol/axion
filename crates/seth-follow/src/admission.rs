@@ -1049,6 +1049,7 @@ mod tests {
             hash: [0; 32],
             sender: SENDER.into_array(),
             tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+            auth: seth_executor::Auth::Classical,
         }
     }
 
@@ -1091,6 +1092,7 @@ mod tests {
                 hash: [0; 32],
                 sender: SENDER.into_array(),
                 tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+                auth: seth_executor::Auth::Classical,
             };
             assert_eq!(
                 check_tx(&tx, &env(SpecId::AMSTERDAM)),
@@ -1123,6 +1125,7 @@ mod tests {
             hash: [0; 32],
             sender: SENDER.into_array(),
             tx,
+            auth: seth_executor::Auth::Classical,
         };
         let eip1559 = |tx: TxEip1559| decoded(tx.into_signed(Signature::test_signature()).into());
         let base = TxEip1559 {
@@ -1208,6 +1211,7 @@ mod tests {
                 hash: [0; 32],
                 sender: SENDER.into_array(),
                 tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+                auth: seth_executor::Auth::Classical,
             };
             assert_eq!(
                 check_tx(&tx, &env(SpecId::AMSTERDAM)),

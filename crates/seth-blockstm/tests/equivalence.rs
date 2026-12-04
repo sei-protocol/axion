@@ -276,6 +276,7 @@ fn chain() -> ChainSpec {
     ChainSpec {
         chain_id: CHAIN_ID,
         spec: SpecId::AMSTERDAM,
+        pq: Default::default(),
     }
 }
 
@@ -695,6 +696,7 @@ fn balance_credit_overflow_halts_all_engines() {
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
         spec: SpecId::AMSTERDAM,
+        pq: Default::default(),
     };
     let blockstm = BlockStm {
         workers: NonZeroUsize::new(2).expect("workers"),

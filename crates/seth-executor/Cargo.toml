@@ -12,6 +12,7 @@ rayon.workspace = true
 revm.workspace = true
 seth-engine = { path = "../seth-engine" }
 seth-evm-tx = { path = "../seth-evm-tx" }
+seth-pq = { path = "../seth-pq" }
 seth-lthash = { path = "../seth-lthash" }
 seth-state-layout = { path = "../seth-state-layout" }
 seth-types = { path = "../seth-types" }

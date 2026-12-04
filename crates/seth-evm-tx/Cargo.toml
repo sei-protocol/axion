@@ -8,6 +8,7 @@ license.workspace = true
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
+seth-pq = { path = "../seth-pq" }
 
 [dev-dependencies]
 k256.workspace = true

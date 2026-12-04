@@ -31,6 +31,9 @@ pub struct Spec {
     /// for Sei governance.
     pub governor: [u8; 20],
     pub mac: mac::Profile,
+    /// The blocks in a MAC epoch, which bounds what an account's MAC
+    /// transactions spend; zero for one endless epoch.
+    pub mac_epoch_blocks: u64,
 }
 
 impl Default for Spec {
@@ -44,6 +47,7 @@ impl Default for Spec {
             max_auth_bytes_per_block: u64::MAX,
             governor: [0; 20],
             mac: mac::Profile::default(),
+            mac_epoch_blocks: 0,
         }
     }
 }
@@ -52,5 +56,10 @@ impl Spec {
     /// Whether SIP-5 transactions are valid at `height`.
     pub fn registering(&self, height: u64) -> bool {
         height >= self.h_reg
+    }
+
+    /// The MAC epoch `height` is in.
+    pub fn mac_epoch(&self, height: u64) -> u64 {
+        height.checked_div(self.mac_epoch_blocks).unwrap_or(0)
     }
 }

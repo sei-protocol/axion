@@ -253,6 +253,8 @@ pub enum Refusal {
     GasLimitReached,
     /// Execution refuses it before charging gas.
     Invalid(InvalidTransaction),
+    /// SIP-5 refuses its authorization, for this reason.
+    Unauthorized(&'static str),
 }
 
 impl Refusal {
@@ -261,6 +263,7 @@ impl Refusal {
         match self {
             Self::GasLimitReached => Rejection::GasLimitReached,
             Self::Invalid(error) => Rejection::of(error),
+            Self::Unauthorized(_) => Rejection::Other,
         }
     }
 }
@@ -270,6 +273,7 @@ impl fmt::Display for Refusal {
         match self {
             Self::GasLimitReached => f.write_str("gas limit reached"),
             Self::Invalid(error) => fmt::Display::fmt(error, f),
+            Self::Unauthorized(why) => write!(f, "unauthorized: {why}"),
         }
     }
 }

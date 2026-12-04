@@ -1,0 +1,681 @@
+//! SIP-5 conformance: each test is one case of the suite the SIP's "Test
+//! Requirements" name, run through block execution.
+
+use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+use alloy_eips::eip2718::Encodable2718;
+use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
+use k256::ecdsa::SigningKey;
+use revm::state::AccountInfo;
+use seth_executor::{
+    execute_block_over, BlockOutput, ChainSpec, FlatState, NoNatives, Refusal, SpecId,
+};
+use seth_pq::account::Key;
+use seth_sip5::{
+    create_address,
+    mode::Mode,
+    pq_address,
+    state::{Binding, Params},
+    tx::{CreatePqAccountTx, Fees, PqAuthTx, SetPqKeyTx, Tx},
+    DUAL, ML_DSA_44, NO_CUTOFF, REGISTRY, SLH_DSA_SHA2_128S, SOLO,
+};
+use seth_types::{BlockContext, OrderedBlock};
+
+const CHAIN_ID: u64 = 713_715;
+const FUNDS: u64 = 1_000_000_000_000_000_000;
+const ADMIN: u8 = 0xAD;
+
+/// A chain where the classical account of every one-byte key below 0x80,
+/// and of [`ADMIN`], starts with [`FUNDS`].
+struct Chain {
+    state: FlatState,
+    height: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Ran {
+    Ok,
+    Reverted,
+    Unauthorized,
+    Rejected,
+}
+
+fn classical(byte: u8) -> SigningKey {
+    SigningKey::from_slice(&[byte; 32]).unwrap()
+}
+
+fn address(key: &SigningKey) -> Address {
+    let point = key.verifying_key().to_encoded_point(false);
+    Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..])
+}
+
+fn pq(alg: u8, byte: u8) -> Key {
+    Key::from_seed(alg, &[byte; 32]).unwrap()
+}
+
+/// The 65-byte `y_parity || r || s` signature of `key` over `message`.
+fn ecdsa(key: &SigningKey, message: B256) -> Bytes {
+    let (sig, recid) = key.sign_prehash_recoverable(message.as_slice()).unwrap();
+    [&[recid.is_y_odd() as u8][..], &sig.to_bytes()]
+        .concat()
+        .into()
+}
+
+fn fees(nonce: u64, gas_limit: u64) -> Fees {
+    Fees {
+        chain_id: CHAIN_ID,
+        nonce,
+        max_priority_fee_per_gas: 0,
+        max_fee_per_gas: 10,
+        gas_limit,
+    }
+}
+
+impl Chain {
+    fn new() -> Self {
+        let mut params = Params::genesis(0, NO_CUTOFF);
+        params.admin = address(&classical(ADMIN));
+        let words = params
+            .words()
+            .into_iter()
+            .map(|(slot, word)| (slot.to_be_bytes(), word.to_be_bytes()));
+        let registry = REGISTRY.into_array();
+        let state = FlatState::with_account(0, registry, U256::ZERO, 1, Vec::new(), words).unwrap();
+        Self { state, height: 10 }
+    }
+
+    /// Executes one block of `txs` and moves to the next height.
+    fn block(&mut self, txs: Vec<Vec<u8>>) -> BlockOutput {
+        let funded: Vec<_> = (1..0x80)
+            .chain([ADMIN])
+            .map(|b| address(&classical(b)))
+            .collect();
+        let absent = move |a: Address| {
+            funded
+                .contains(&a)
+                .then(|| AccountInfo::from_balance(U256::from(FUNDS)))
+        };
+        let mut base_fee = [0; 32];
+        base_fee[31] = 7;
+        let block = OrderedBlock {
+            context: BlockContext {
+                number: self.height,
+                timestamp: 1_700_000_000 + self.height,
+                time_nanos: (1_700_000_000 + self.height) * 1_000_000_000,
+                gas_limit: 60_000_000,
+                chain_id: CHAIN_ID,
+                coinbase: [0xd2; 20],
+                base_fee,
+                prevrandao: [1; 32],
+                parent_hash: [2; 32],
+                epoch: None,
+                closing_epoch: None,
+            },
+            txs,
+        };
+        let chain = ChainSpec {
+            chain_id: CHAIN_ID,
+            spec: SpecId::AMSTERDAM,
+        };
+        self.height += 1;
+        let engine = seth_engine::Sequential;
+        execute_block_over(
+            &engine,
+            &NoNatives,
+            &mut self.state,
+            &absent,
+            &block,
+            &chain,
+        )
+        .unwrap()
+    }
+
+    /// Executes `tx` alone.
+    fn run(&mut self, tx: Vec<u8>) -> Ran {
+        let output = self.block(vec![tx]);
+        match (&output.receipts[..], &output.rejected[..]) {
+            ([receipt], []) if receipt.status => Ran::Ok,
+            ([_], []) => Ran::Reverted,
+            ([], [rejected]) => match rejected.refusal {
+                Refusal::Unauthorized(_) => Ran::Unauthorized,
+                _ => Ran::Rejected,
+            },
+            _ => panic!("one transaction has one outcome"),
+        }
+    }
+
+    fn slot(&self) -> impl FnMut(U256) -> Result<U256, std::convert::Infallible> + '_ {
+        |slot| {
+            let word = self
+                .state
+                .storage(&REGISTRY.into_array(), &slot.to_be_bytes());
+            Ok(U256::from_be_bytes(word.unwrap()))
+        }
+    }
+
+    fn binding(&self, address: Address) -> Option<Binding> {
+        Binding::read(address, self.slot()).unwrap()
+    }
+
+    fn mode(&self, address: Address) -> Mode {
+        let params = Params::read(self.slot()).unwrap();
+        Mode::at(&params, self.binding(address).as_ref(), self.height)
+    }
+
+    fn balance(&self, address: Address) -> U256 {
+        self.state.balance(&address.into_array()).unwrap()
+    }
+}
+
+/// A classical EIP-1559 call from `key`.
+fn call(key: &SigningKey, nonce: u64, to: Address, value: u64, input: Vec<u8>) -> Vec<u8> {
+    let tx = TxEip1559 {
+        chain_id: CHAIN_ID,
+        nonce,
+        gas_limit: 1_000_000,
+        max_fee_per_gas: 10,
+        to: TxKind::Call(to),
+        value: U256::from(value),
+        input: input.into(),
+        ..Default::default()
+    };
+    let sig = ecdsa(key, tx.signature_hash());
+    let signature = Signature::from_bytes_and_parity(&sig[1..], sig[0] == 1);
+    let mut raw = Vec::new();
+    TxEnvelope::from(tx.into_signed(signature)).encode_2718(&mut raw);
+    raw
+}
+
+/// A classical transfer of one wei.
+fn transfer(key: &SigningKey, nonce: u64, to: Address) -> Vec<u8> {
+    call(key, nonce, to, 1, Vec::new())
+}
+
+fn govern(nonce: u64, input: Vec<u8>) -> Vec<u8> {
+    call(&classical(ADMIN), nonce, REGISTRY, 0, input)
+}
+
+/// A `PQAuthTx` transfer of one wei from `sender`, signed by `key` and, for
+/// a dual authorization, by `classical` too.
+fn pq_transfer(
+    sender: Address,
+    key: &Key,
+    classical: Option<&SigningKey>,
+    nonce: u64,
+    to: Address,
+) -> Vec<u8> {
+    let mut tx = PqAuthTx {
+        fees: fees(nonce, 200_000 + seth_sip5::gas::verify(key.alg())),
+        to: TxKind::Call(to),
+        value: U256::from(1),
+        data: Bytes::new(),
+        access_list: Default::default(),
+        sender,
+        alg_id: key.alg(),
+        classical_signature: Bytes::new(),
+        pq_signature: Bytes::new(),
+    };
+    let message = tx.message();
+    tx.pq_signature = key.sign(message.as_slice()).into();
+    if let Some(classical) = classical {
+        tx.classical_signature = ecdsa(classical, message);
+    }
+    tx.encode()
+}
+
+/// A `SetPQKeyTx` and who authorizes it.
+struct Bind<'a> {
+    payer: &'a SigningKey,
+    payer_nonce: u64,
+    /// The payer's bound key, when it signs with that.
+    payer_pq: Option<&'a Key>,
+    address: Address,
+    new: &'a Key,
+    migration_nonce: u64,
+    activate_height: u64,
+    transition_mode: u8,
+    /// The target's classical key, for a payer that is not the target.
+    auth_classical: Option<&'a SigningKey>,
+}
+
+impl<'a> Bind<'a> {
+    /// `payer` binds `new` to its own address, SOLO, active at `height`.
+    fn own(payer: &'a SigningKey, payer_nonce: u64, new: &'a Key, height: u64) -> Self {
+        Bind {
+            payer,
+            payer_nonce,
+            payer_pq: None,
+            address: address(payer),
+            new,
+            migration_nonce: 0,
+            activate_height: height,
+            transition_mode: SOLO,
+            auth_classical: None,
+        }
+    }
+
+    fn tx(&self) -> Vec<u8> {
+        let mut tx = SetPqKeyTx {
+            fees: fees(self.payer_nonce, 8_000_000),
+            payer: address(self.payer),
+            address: self.address,
+            alg_id: self.new.alg(),
+            pk_pq: self.new.public().into(),
+            migration_nonce: self.migration_nonce,
+            activate_height: self.activate_height,
+            transition_mode: self.transition_mode,
+            payer_alg_id: self.payer_pq.map_or(0, Key::alg),
+            payer_classical_signature: Bytes::new(),
+            payer_pq_signature: Bytes::new(),
+            auth_classical_signature: Bytes::new(),
+            auth_pq_signature: Bytes::new(),
+            pop: Bytes::new(),
+        };
+        match self.payer_pq {
+            Some(key) => tx.payer_pq_signature = key.sign(tx.message().as_slice()).into(),
+            None => tx.payer_classical_signature = ecdsa(self.payer, tx.message()),
+        }
+        if let Some(key) = self.auth_classical {
+            tx.auth_classical_signature = ecdsa(key, tx.binding_message());
+        }
+        tx.pop = self.new.sign(tx.pop_message().as_slice()).into();
+        tx.encode()
+    }
+}
+
+fn create(payer: &SigningKey, nonce: u64, new: &Key, salt: u8, value: u64) -> CreatePqAccountTx {
+    let mut tx = CreatePqAccountTx {
+        fees: fees(nonce, 8_000_000),
+        payer: address(payer),
+        alg_id: new.alg(),
+        pk_pq: new.public().into(),
+        creation_salt: B256::repeat_byte(salt),
+        initial_value: U256::from(value),
+        payer_alg_id: 0,
+        payer_classical_signature: Bytes::new(),
+        payer_pq_signature: Bytes::new(),
+        pop: Bytes::new(),
+    };
+    tx.payer_classical_signature = ecdsa(payer, tx.message());
+    tx.pop = new.sign(tx.pop_message().as_slice()).into();
+    tx
+}
+
+#[test]
+fn registers_each_profile_and_spends_with_it() {
+    for alg in [ML_DSA_44, SLH_DSA_SHA2_128S] {
+        let mut chain = Chain::new();
+        let (owner, key) = (classical(1), pq(alg, 1));
+        let (me, other) = (address(&owner), address(&classical(2)));
+        // Nothing is bound: a PQAuthTx is refused, a classical one runs.
+        assert_eq!(
+            chain.run(pq_transfer(me, &key, None, 0, other)),
+            Ran::Unauthorized
+        );
+        assert_eq!(chain.run(transfer(&owner, 0, other)), Ran::Ok);
+        assert_eq!(chain.mode(me), Mode::Legacy);
+
+        assert_eq!(
+            chain.run(Bind::own(&owner, 1, &key, chain.height).tx()),
+            Ran::Ok
+        );
+        let binding = chain.binding(me).expect("bound");
+        assert_eq!((binding.alg, binding.migration_nonce), (alg, 0));
+        assert_eq!(binding.key_hash, keccak256(key.public()).0);
+        assert_eq!(chain.mode(me), Mode::PqOnly);
+
+        let before = chain.balance(other);
+        assert_eq!(chain.run(pq_transfer(me, &key, None, 2, other)), Ran::Ok);
+        assert_eq!(chain.balance(other), before + U256::from(1));
+        // The account has cut over: its classical key no longer spends, and
+        // neither does a PQ key that is not the bound one.
+        assert_eq!(chain.run(transfer(&owner, 3, other)), Ran::Unauthorized);
+        assert_eq!(
+            chain.run(pq_transfer(me, &pq(alg, 9), None, 3, other)),
+            Ran::Unauthorized
+        );
+    }
+}
+
+#[test]
+fn a_binding_needs_proof_of_possession_and_the_targets_consent() {
+    let mut chain = Chain::new();
+    let (owner, sponsor, key) = (classical(1), classical(2), pq(ML_DSA_44, 1));
+    let sponsored = |nonce, auth_classical, height| Bind {
+        address: address(&owner),
+        auth_classical,
+        ..Bind::own(&sponsor, nonce, &key, height)
+    };
+    // A sponsor cannot bind a key to an account that did not sign for it,
+    // nor with another account's signature.
+    assert_eq!(
+        chain.run(sponsored(0, None, chain.height).tx()),
+        Ran::Reverted
+    );
+    assert_eq!(
+        chain.run(sponsored(1, Some(&sponsor), chain.height).tx()),
+        Ran::Reverted
+    );
+
+    // A proof of possession by another key installs nothing.
+    let mut forged = Tx::decode(&Bind::own(&owner, 0, &key, chain.height).tx()).unwrap();
+    if let Tx::SetKey(tx) = &mut forged {
+        tx.pop = pq(ML_DSA_44, 2).sign(tx.pop_message().as_slice()).into();
+    }
+    assert_eq!(chain.run(forged.encode()), Ran::Reverted);
+    assert_eq!(chain.binding(address(&owner)), None);
+
+    // With the owner's signature the sponsor pays and the owner is bound.
+    assert_eq!(
+        chain.run(sponsored(2, Some(&owner), chain.height).tx()),
+        Ran::Ok
+    );
+    assert_eq!(chain.mode(address(&owner)), Mode::PqOnly);
+    assert_eq!(chain.mode(address(&sponsor)), Mode::Legacy);
+}
+
+#[test]
+fn rotates_and_refuses_a_replay_across_the_rotation() {
+    let mut chain = Chain::new();
+    let owner = classical(1);
+    let (me, other) = (address(&owner), address(&classical(2)));
+    let (first, second) = (pq(ML_DSA_44, 1), pq(SLH_DSA_SHA2_128S, 2));
+    // A replacement may not activate later than the binding it replaces.
+    let bound_at = chain.height;
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &first, bound_at).tx()),
+        Ran::Ok
+    );
+
+    let rotate = |nonce, migration_nonce, signer: &Key, new: &Key, height| {
+        let bind = Bind {
+            payer_pq: Some(signer),
+            migration_nonce,
+            ..Bind::own(&owner, nonce, new, height)
+        };
+        bind.tx()
+    };
+    // Signed by the old key before the rotation, run after it.
+    let stale_spend = pq_transfer(me, &first, None, 4, other);
+    let stale_rotation = rotate(4, 1, &first, &pq(ML_DSA_44, 3), bound_at);
+
+    // A rotation takes the next migration nonce and the current key.
+    assert_eq!(
+        chain.run(rotate(1, 0, &first, &second, bound_at)),
+        Ran::Reverted
+    );
+    assert_eq!(
+        chain.run(rotate(2, 2, &first, &second, bound_at)),
+        Ran::Reverted
+    );
+    assert_eq!(
+        chain.run(rotate(3, 1, &second, &second, bound_at)),
+        Ran::Unauthorized
+    );
+    let rotation = rotate(3, 1, &first, &second, bound_at);
+    assert_eq!(chain.run(rotation.clone()), Ran::Ok);
+    let binding = chain.binding(me).unwrap();
+    assert_eq!(
+        (binding.alg, binding.migration_nonce),
+        (SLH_DSA_SHA2_128S, 1)
+    );
+    assert_eq!(binding.key_hash, keccak256(second.public()).0);
+
+    // The old key signs nothing any more, and the rotation does not replay.
+    assert_eq!(chain.run(stale_spend), Ran::Unauthorized);
+    assert_eq!(chain.run(stale_rotation), Ran::Unauthorized);
+    assert_eq!(chain.run(rotation), Ran::Unauthorized);
+    assert_eq!(chain.run(pq_transfer(me, &second, None, 4, other)), Ran::Ok);
+    assert_eq!(chain.binding(me), Some(binding));
+}
+
+#[test]
+fn cuts_an_account_over_at_its_height() {
+    let mut chain = Chain::new();
+    let owner = classical(1);
+    let (me, other) = (address(&owner), address(&classical(2)));
+    let key = pq(ML_DSA_44, 1);
+    let cutover = chain.height + 4;
+    let bind = Bind {
+        activate_height: cutover,
+        transition_mode: DUAL,
+        ..Bind::own(&owner, 0, &key, 0)
+    };
+    assert_eq!(chain.run(bind.tx()), Ran::Ok);
+
+    // Before the height: classical alone or both keys, never PQ alone.
+    assert_eq!(chain.mode(me), Mode::LegacyOrDual);
+    assert_eq!(chain.run(transfer(&owner, 1, other)), Ran::Ok);
+    assert_eq!(
+        chain.run(pq_transfer(me, &key, None, 2, other)),
+        Ran::Unauthorized
+    );
+    assert_eq!(
+        chain.run(pq_transfer(me, &key, Some(&owner), 2, other)),
+        Ran::Ok
+    );
+    assert_eq!(chain.height, cutover);
+
+    // From the height on: both keys only.
+    assert_eq!(chain.mode(me), Mode::DualOnly);
+    assert_eq!(chain.run(transfer(&owner, 3, other)), Ran::Unauthorized);
+    assert_eq!(
+        chain.run(pq_transfer(me, &key, None, 3, other)),
+        Ran::Unauthorized
+    );
+    let stranger = classical(3);
+    assert_eq!(
+        chain.run(pq_transfer(me, &key, Some(&stranger), 3, other)),
+        Ran::Unauthorized
+    );
+    assert_eq!(
+        chain.run(pq_transfer(me, &key, Some(&owner), 3, other)),
+        Ran::Ok
+    );
+
+    // A replacement cannot postpone the cutover.
+    let later = Bind {
+        payer_pq: Some(&key),
+        migration_nonce: 1,
+        activate_height: cutover + 100,
+        ..Bind::own(&owner, 4, &key, 0)
+    };
+    let mut tx = Tx::decode(&later.tx()).unwrap();
+    if let Tx::SetKey(tx) = &mut tx {
+        tx.payer_classical_signature = ecdsa(&owner, tx.message());
+    }
+    assert_eq!(chain.run(tx.encode()), Ran::Reverted);
+    assert_eq!(chain.binding(me).unwrap().activate_height, cutover);
+}
+
+#[test]
+fn the_global_cutoff_refuses_classical_senders_but_not_recipients() {
+    let mut chain = Chain::new();
+    let (bound, unbound) = (classical(1), classical(2));
+    let key = pq(ML_DSA_44, 1);
+    let late = Bind {
+        activate_height: NO_CUTOFF,
+        ..Bind::own(&bound, 0, &key, 0)
+    };
+    assert_eq!(chain.run(late.tx()), Ran::Ok);
+    assert_eq!(chain.mode(address(&bound)), Mode::LegacyOrPq);
+
+    // Governance needs the notice period, and only the admin governs.
+    let cutoff = chain.height + 100 + 3;
+    let set = |at: u64| [&[0xF0, 1][..], &at.to_be_bytes()].concat();
+    assert_eq!(chain.run(govern(0, set(chain.height + 50))), Ran::Reverted);
+    assert_eq!(
+        chain.run(call(&unbound, 0, REGISTRY, 0, set(cutoff))),
+        Ran::Reverted
+    );
+    assert_eq!(chain.run(govern(1, set(cutoff))), Ran::Ok);
+    assert_eq!(Params::read(chain.slot()).unwrap().h_q, cutoff);
+
+    chain.height = cutoff - 1;
+    assert_eq!(chain.run(transfer(&unbound, 1, address(&bound))), Ran::Ok);
+
+    // At the cutoff the unbound account is INVALID as a sender and the
+    // bound one is PQ_ONLY, though its own cutover was never to come.
+    assert_eq!(chain.height, cutoff);
+    assert_eq!(chain.mode(address(&unbound)), Mode::Invalid);
+    assert_eq!(chain.mode(address(&bound)), Mode::PqOnly);
+    assert_eq!(
+        chain.run(transfer(&unbound, 2, address(&bound))),
+        Ran::Unauthorized
+    );
+    assert_eq!(
+        chain.run(transfer(&bound, 1, address(&unbound))),
+        Ran::Unauthorized
+    );
+    // Nor can it still bind a key with its classical signature.
+    let key2 = pq(ML_DSA_44, 2);
+    assert_eq!(
+        chain.run(Bind::own(&unbound, 2, &key2, cutoff).tx()),
+        Ran::Unauthorized
+    );
+
+    // The unbound account is still a transfer target, and keeps its funds.
+    let before = chain.balance(address(&unbound));
+    let pay = pq_transfer(address(&bound), &key, None, 1, address(&unbound));
+    assert_eq!(chain.run(pay), Ran::Ok);
+    assert_eq!(chain.balance(address(&unbound)), before + U256::from(1));
+    // The admin is unbound too: after the cutoff it governs nothing.
+    assert_eq!(chain.run(govern(2, set(NO_CUTOFF))), Ran::Unauthorized);
+}
+
+#[test]
+fn a_sponsor_creates_a_funded_pq_account() {
+    let mut chain = Chain::new();
+    let (sponsor, key) = (classical(1), pq(ML_DSA_44, 7));
+    let tx = create(&sponsor, 0, &key, 1, 5_000_000);
+    let created = create_address(&tx.pop_message().0, 0);
+    let output = chain.block(vec![tx.encode()]);
+    assert!(output.receipts[0].status);
+    // The receipt names the address: the last log's second topic.
+    let log = output.receipts[0].logs.last().unwrap();
+    assert_eq!(log.address, REGISTRY.into_array());
+    assert_eq!(log.topics[1][12..], created[..]);
+
+    let binding = chain.binding(created).expect("bound");
+    assert_eq!(
+        (binding.transition_mode, binding.migration_nonce),
+        (SOLO, 0)
+    );
+    assert_eq!(chain.mode(created), Mode::PqOnly);
+    assert_eq!(chain.balance(created), U256::from(5_000_000));
+    assert_eq!(chain.balance(REGISTRY), U256::ZERO);
+
+    // The new account spends with its key.
+    let spend = pq_transfer(created, &key, None, 0, address(&sponsor));
+    assert_eq!(chain.run(spend), Ran::Ok);
+
+    // Without the new key's proof of possession nothing is created.
+    let mut forged = create(&sponsor, 1, &key, 2, 1);
+    forged.pop = pq(ML_DSA_44, 8)
+        .sign(forged.pop_message().as_slice())
+        .into();
+    let target = create_address(&forged.pop_message().0, 0);
+    assert_eq!(chain.run(forged.encode()), Ran::Reverted);
+    assert_eq!(
+        (chain.binding(target), chain.balance(target)),
+        (None, U256::ZERO)
+    );
+}
+
+#[test]
+fn dust_bricks_a_derived_address_but_only_delays_a_created_one() {
+    let mut chain = Chain::new();
+    let (sponsor, griefer) = (classical(1), classical(2));
+
+    // Derived path: the address is the key's, and needs no signature of it.
+    let key = pq(ML_DSA_44, 7);
+    let derived = |nonce, key: &Key, height| {
+        let bind = Bind {
+            address: pq_address(key.alg(), &key.public()),
+            ..Bind::own(&sponsor, nonce, key, height)
+        };
+        bind.tx()
+    };
+    assert_eq!(chain.run(derived(0, &key, chain.height)), Ran::Ok);
+    assert_eq!(
+        chain.mode(pq_address(ML_DSA_44, &key.public())),
+        Mode::PqOnly
+    );
+
+    // One wei sent first disqualifies a derived address for good.
+    let victim = pq(ML_DSA_44, 8);
+    let dusted = pq_address(ML_DSA_44, &victim.public());
+    assert_eq!(chain.run(transfer(&griefer, 0, dusted)), Ran::Ok);
+    assert_eq!(chain.run(derived(1, &victim, chain.height)), Ran::Reverted);
+    assert_eq!(chain.binding(dusted), None);
+
+    // Assigned creation skips a dusted candidate and takes the next.
+    let tx = create(&sponsor, 2, &victim, 1, 9);
+    let message = tx.pop_message().0;
+    assert_eq!(
+        chain.run(transfer(&griefer, 1, create_address(&message, 0))),
+        Ran::Ok
+    );
+    assert_eq!(chain.run(tx.encode()), Ran::Ok);
+    assert_eq!(chain.binding(create_address(&message, 0)), None);
+    assert!(chain.binding(create_address(&message, 1)).is_some());
+    assert_eq!(chain.balance(create_address(&message, 1)), U256::from(9));
+
+    // With every candidate dusted the attempt fails; a new salt succeeds.
+    let tx = create(&sponsor, 3, &victim, 2, 9);
+    let message = tx.pop_message().0;
+    let dust = (0..8).map(|i| transfer(&griefer, 2 + i, create_address(&message, i)));
+    assert_eq!(chain.block(dust.collect()).receipts.len(), 8);
+    assert_eq!(chain.run(tx.encode()), Ran::Reverted);
+    assert_eq!(
+        chain.run(create(&sponsor, 4, &victim, 3, 9).encode()),
+        Ran::Ok
+    );
+}
+
+#[test]
+fn a_deprecated_algorithm_locks_its_accounts() {
+    let mut chain = Chain::new();
+    let owner = classical(1);
+    let (me, other) = (address(&owner), address(&classical(2)));
+    let key = pq(SLH_DSA_SHA2_128S, 1);
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+
+    let at = chain.height + 100 + 1;
+    let deprecate = |alg, at: u64| [&[0xF0, 2][..], &at.to_be_bytes(), &[alg]].concat();
+    assert_eq!(
+        chain.run(govern(0, deprecate(SLH_DSA_SHA2_128S, at))),
+        Ran::Ok
+    );
+    // Announced: no new binding takes it, existing ones still sign.
+    let late = pq(SLH_DSA_SHA2_128S, 2);
+    let bind = Bind::own(&owner, 0, &late, chain.height);
+    assert_eq!(
+        chain.run(
+            Bind {
+                payer: &classical(3),
+                address: address(&classical(3)),
+                ..bind
+            }
+            .tx()
+        ),
+        Ran::Reverted
+    );
+    assert_eq!(chain.run(pq_transfer(me, &key, None, 1, other)), Ran::Ok);
+    // The last live algorithm cannot be deprecated.
+    assert_eq!(
+        chain.run(govern(1, deprecate(ML_DSA_44, at + 500))),
+        Ran::Reverted
+    );
+
+    chain.height = at;
+    assert_eq!(chain.mode(me), Mode::AlgorithmDisabled);
+    assert_eq!(
+        chain.run(pq_transfer(me, &key, None, 2, other)),
+        Ran::Unauthorized
+    );
+    assert_eq!(chain.run(transfer(&owner, 2, other)), Ran::Unauthorized);
+    assert!(chain.binding(me).is_some());
+}

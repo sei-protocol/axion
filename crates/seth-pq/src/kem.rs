@@ -38,7 +38,10 @@ pub fn encapsulate(public: &[u8]) -> Option<(Vec<u8>, [u8; 32])> {
     }
     let key = EncapsulationKey::new(&ML_KEM_768, public).ok()?;
     let (ciphertext, secret) = key.encapsulate().ok()?;
-    Some((ciphertext.as_ref().to_vec(), secret.as_ref().try_into().ok()?))
+    Some((
+        ciphertext.as_ref().to_vec(),
+        secret.as_ref().try_into().ok()?,
+    ))
 }
 
 #[cfg(test)]

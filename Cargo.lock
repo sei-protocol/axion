@@ -4453,6 +4453,8 @@ dependencies = [
  "seth-engine",
  "seth-evm-tx",
  "seth-lthash",
+ "seth-pq",
+ "seth-sip5",
  "seth-state-layout",
  "seth-types",
 ]

@@ -14,11 +14,12 @@ use alloy_primitives::{keccak256, map, Address, Bloom, Bytes, B256, U256};
 use rayon::prelude::*;
 use revm::state::Bytecode;
 use seth_engine::{
-    effective_gas_price, AccountChange, Engine, Env, Natives, Outcome, Overlay, PreState,
-    Sequential,
+    effective_gas_price, pq::Registry, AccountChange, Engine, EngineError, Env, Natives, Outcome,
+    Overlay, PreState, Sequential,
 };
 use seth_evm_tx::{check_chain_id, decode_with, TxError};
 use seth_lthash::LtHash;
+use seth_sip5::{state::Params, REGISTRY};
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
 use seth_types::{BlockContext, OrderedBlock};
 
@@ -1180,6 +1181,42 @@ pub fn admit_decoded(
     Ok(tx)
 }
 
+/// Why SIP-5 refuses each of `txs` in the block at `env`, `None` for one it
+/// permits; empty when it permits all. Every signature is checked against
+/// the registry as `state` has it when the block begins, so the checks run
+/// in parallel and a binding takes effect in the block after the one that
+/// writes it. The registry itself checks a `SetPQKeyTx` or
+/// `CreatePQAccountTx` again as it runs.
+fn unauthorized(
+    env: &Env,
+    txs: &[DecodedTx],
+    state: &dyn PreState,
+) -> Result<Vec<Option<&'static str>>, EngineError> {
+    let slot = |slot| state.storage(REGISTRY, slot);
+    let params = Params::read(slot).map_err(EngineError::State)?;
+    if params == Params::inactive() && txs.iter().all(|tx| tx.pq.is_none()) {
+        return Ok(Vec::new());
+    }
+    let verdicts: Vec<_> = txs
+        .par_iter()
+        .map(|tx| seth_evm_tx::authorize(tx, &params, env.number, slot))
+        .collect();
+    let mut budget = params.max_auth_bytes_per_block;
+    verdicts
+        .into_iter()
+        .map(|verdict| {
+            Ok(match verdict.map_err(EngineError::State)? {
+                Err(why) => Some(why),
+                Ok(bytes) if bytes > budget => Some("MaxPQAuthBytesPerBlock reached"),
+                Ok(bytes) => {
+                    budget -= bytes;
+                    None
+                }
+            })
+        })
+        .collect()
+}
+
 /// Executes a block of transactions [`decode_block`] decoded on `state`
 /// without changing it.
 pub fn plan_decoded(
@@ -1209,15 +1246,40 @@ pub fn plan_decoded(
         epoch: context.epoch,
         closing_epoch: context.closing_epoch,
     };
+    let natives: &dyn Natives = &Registry::new(natives);
     let pre = WithAbsent { state, absent };
     let begun = seth_engine::begin_block(&env, &pre, natives).map_err(BlockError::Engine)?;
     let start = Overlay {
         base: &pre,
         changes: &begun,
     };
-    let mut output = engine
-        .execute(&env, decoded, &start, natives)
-        .map_err(BlockError::Engine)?;
+    let refused = unauthorized(&env, decoded, &start).map_err(BlockError::Engine)?;
+    let mut output = if refused.iter().all(Option::is_none) {
+        engine.execute(&env, decoded, &start, natives)
+    } else {
+        // The engines run only what SIP-5 permits. A refusal is the rare
+        // case, so it alone pays for copying the rest.
+        let permitted: Vec<DecodedTx> = decoded
+            .iter()
+            .zip(&refused)
+            .filter(|(_, refused)| refused.is_none())
+            .map(|(tx, _)| tx.clone())
+            .collect();
+        engine
+            .execute(&env, &permitted, &start, natives)
+            .map(|mut output| {
+                let mut ran = std::mem::take(&mut output.outcomes).into_iter();
+                output.outcomes = refused
+                    .iter()
+                    .filter_map(|refused| match refused {
+                        Some(why) => Some(Outcome::Rejected(Refusal::Unauthorized(why))),
+                        None => ran.next(),
+                    })
+                    .collect();
+                output
+            })
+    }
+    .map_err(BlockError::Engine)?;
     let changes = seth_engine::merge(begun, std::mem::take(&mut output.changes));
     let over = Overlay {
         base: &pre,
@@ -1299,7 +1361,7 @@ fn validate_decoded(
             },
         ));
     }
-    if !matches!(tx.tx_type(), 0 | 1 | 2 | 4) {
+    if !matches!(tx.tx_type(), 0 | 1 | 2 | 4 | 0x70..=0x72) {
         return Err(invalid(
             index,
             &tx,

@@ -1049,12 +1049,11 @@ fn check_node_config(case: &Value) -> Result<(), String> {
         v.as_str()
             .map_or(0, |s| seth_giga::autobahn_params::duration(s).unwrap())
     };
-    let int = |v: &Value| {
-        if v.is_null() {
-            Value::Null
-        } else {
-            v.to_string().into()
-        }
+    let int = |v: &Value| match v {
+        Value::Null => Value::Null,
+        // serde_json reads `-0` as a float.
+        Value::Number(n) if n.as_f64() == Some(0.0) => "0".into(),
+        _ => v.to_string().into(),
     };
     let validators: Vec<Value> = v["validators"].as_array().into_iter().flatten().map(|e| {
         serde_json::json!({

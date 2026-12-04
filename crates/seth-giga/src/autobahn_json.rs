@@ -123,7 +123,9 @@ const FILE: Kind = Kind::Group(&[
 enum Slot {
     Group(Vec<Slot>),
     Optional(bool, Box<Slot>),
-    List(Vec<Slot>),
+    /// The elements, and the elements after the end that a later array starts
+    /// from, as Go keeps them past a slice's length.
+    List(Vec<Slot>, Vec<Slot>),
     /// `None` until a member sets it, or after `null` removes an integer.
     Scalar(Option<Box<RawValue>>),
     Alloc(bool, BTreeMap<Address, Account>),
@@ -133,7 +135,7 @@ fn zero(kind: &Kind) -> Slot {
     match kind {
         Kind::Group(fields) => Slot::Group(fields.iter().map(|(_, k)| zero(k)).collect()),
         Kind::Optional(inner) => Slot::Optional(false, Box::new(zero(inner))),
-        Kind::List(_) => Slot::List(Vec::new()),
+        Kind::List(_) => Slot::List(Vec::new(), Vec::new()),
         Kind::Scalar(_) => Slot::Scalar(None),
         Kind::Alloc => Slot::Alloc(false, BTreeMap::new()),
     }
@@ -224,7 +226,10 @@ impl<'de> Visitor<'de> for Composite<'_> {
     fn visit_unit<E: de::Error>(self) -> Result<(), E> {
         match self.slot {
             Slot::Optional(present, _) => *present = false,
-            Slot::List(elements) => elements.clear(),
+            Slot::List(elements, kept) => {
+                elements.clear();
+                kept.clear();
+            }
             _ => {}
         }
         Ok(())
@@ -254,10 +259,12 @@ impl<'de> Visitor<'de> for Composite<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        let (Kind::List(inner), Slot::List(elements)) = (self.kind, self.slot) else {
+        let (Kind::List(inner), Slot::List(elements, kept)) = (self.kind, self.slot) else {
             return Err(de::Error::custom("an array for an object"));
         };
-        let mut earlier = std::mem::take(elements).into_iter();
+        let mut earlier = std::mem::take(elements);
+        earlier.append(kept);
+        let mut earlier = earlier.into_iter();
         loop {
             let mut slot = earlier.next().unwrap_or_else(|| zero(inner));
             let member = Member {
@@ -265,6 +272,11 @@ impl<'de> Visitor<'de> for Composite<'_> {
                 slot: &mut slot,
             };
             if seq.next_element_seed(member)?.is_none() {
+                // Go replaces the slice of an empty array with a new one.
+                if !elements.is_empty() {
+                    kept.push(slot);
+                    kept.extend(earlier);
+                }
                 return Ok(());
             }
             elements.push(slot);
@@ -299,7 +311,7 @@ fn write(
         (Kind::Optional(inner), Slot::Optional(present, value)) => {
             present && write(inner, *value, out, alloc)
         }
-        (Kind::List(inner), Slot::List(elements)) => {
+        (Kind::List(inner), Slot::List(elements, _)) => {
             out.push('[');
             for (i, element) in elements.into_iter().enumerate() {
                 if i > 0 {

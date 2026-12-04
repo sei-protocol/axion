@@ -4227,6 +4227,7 @@ dependencies = [
  "hex",
  "jsonrpsee",
  "revm",
+ "serde",
  "serde_json",
  "seth-engine",
  "seth-evm-tx",

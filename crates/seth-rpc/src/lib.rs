@@ -1964,8 +1964,9 @@ fn block_json(block: &Block, full: bool) -> Value {
 /// The receipts of `block`, as `eth_getBlockReceipts` answers, written
 /// straight to JSON: building a `Value` tree per receipt took most of the call
 /// on roads of thousands of receipts.
-fn receipts_json(block: &Block) -> Box<RawValue> {
-    let mut out = String::from("[");
+fn receipts_json(block: &Block) -> Written {
+    let mut out = String::with_capacity(block.receipts.len() * 1024);
+    out.push('[');
     let mut first_log = 0;
     for (index, receipt) in block.receipts.iter().enumerate() {
         if index > 0 {
@@ -1975,7 +1976,24 @@ fn receipts_json(block: &Block) -> Box<RawValue> {
         first_log += receipt.logs.len();
     }
     out.push(']');
-    RawValue::from_string(out).expect("receipts are JSON")
+    Written(out)
+}
+
+/// JSON written here, which serde_json emits as it is. A `RawValue` made
+/// from a string would parse it all again to check it, which on a road's
+/// receipts took a quarter of the call.
+#[derive(Clone)]
+struct Written(String);
+
+impl serde::Serialize for Written {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+        // The name serde_json gives raw JSON, as `RawValue` serializes.
+        const RAW: &str = "$serde_json::private::RawValue";
+        let mut raw = serializer.serialize_struct(RAW, 1)?;
+        raw.serialize_field(RAW, &self.0)?;
+        raw.end()
+    }
 }
 
 fn receipt_json(block: &Block, index: usize) -> Value {
@@ -1991,96 +2009,94 @@ fn receipt_json(block: &Block, index: usize) -> Value {
 /// Writes the receipt at `index`, whose first log is the block's `first_log`
 /// one, with its keys in the order a `Value` keeps them.
 fn write_receipt(out: &mut String, block: &Block, index: usize, first_log: usize) {
-    use std::fmt::Write as _;
     let receipt = &block.receipts[index];
     let to = seth_evm_tx::recipient(&block.txs[index]);
-    let address = receipt.contract_address;
-    let _ = write!(
-        out,
-        "{{\"blockHash\":{},\"blockNumber\":{},\"contractAddress\":{},\
-         \"cumulativeGasUsed\":{},\"effectiveGasPrice\":{},\"from\":{},\"gasUsed\":{},\
-         \"logs\":[",
-        Hex(&block.hash),
-        Quantity(block.number),
-        OrNull(address.as_ref().map(|address| Hex(address))),
-        Quantity(receipt.cumulative_gas_used),
-        Quantity(receipt.effective_gas_price),
-        Hex(&receipt.sender),
-        Quantity(receipt.gas_used),
-    );
+    out.push_str("{\"blockHash\":");
+    hex(out, &block.hash);
+    out.push_str(",\"blockNumber\":");
+    quantity_to(out, block.number);
+    out.push_str(",\"contractAddress\":");
+    hex_or_null(out, receipt.contract_address.as_ref().map(|a| &a[..]));
+    out.push_str(",\"cumulativeGasUsed\":");
+    quantity_to(out, receipt.cumulative_gas_used);
+    out.push_str(",\"effectiveGasPrice\":");
+    quantity_to(out, receipt.effective_gas_price);
+    out.push_str(",\"from\":");
+    hex(out, &receipt.sender);
+    out.push_str(",\"gasUsed\":");
+    quantity_to(out, receipt.gas_used);
+    out.push_str(",\"logs\":[");
     for (offset, log) in receipt.logs.iter().enumerate() {
         if offset > 0 {
             out.push(',');
         }
-        let _ = write!(
-            out,
-            "{{\"address\":{},\"blockHash\":{},\"blockNumber\":{},\"data\":{},\
-             \"logIndex\":{},\"removed\":false,\"topics\":[",
-            Hex(&log.address),
-            Hex(&block.hash),
-            Quantity(block.number),
-            Hex(&log.data),
-            Quantity(first_log + offset),
-        );
+        out.push_str("{\"address\":");
+        hex(out, &log.address);
+        out.push_str(",\"blockHash\":");
+        hex(out, &block.hash);
+        out.push_str(",\"blockNumber\":");
+        quantity_to(out, block.number);
+        out.push_str(",\"data\":");
+        hex(out, &log.data);
+        out.push_str(",\"logIndex\":");
+        quantity_to(out, (first_log + offset) as u64);
+        out.push_str(",\"removed\":false,\"topics\":[");
         for (i, topic) in log.topics.iter().enumerate() {
-            let comma = if i > 0 { "," } else { "" };
-            let _ = write!(out, "{comma}{}", Hex(topic));
+            if i > 0 {
+                out.push(',');
+            }
+            hex(out, topic);
         }
-        let _ = write!(
-            out,
-            "],\"transactionHash\":{},\"transactionIndex\":{}}}",
-            Hex(&receipt.tx_hash),
-            Quantity(index),
-        );
+        out.push_str("],\"transactionHash\":");
+        hex(out, &receipt.tx_hash);
+        out.push_str(",\"transactionIndex\":");
+        quantity_to(out, index as u64);
+        out.push('}');
     }
-    let _ = write!(
-        out,
-        "],\"logsBloom\":{},\"status\":{},\"to\":{},\"transactionHash\":{},\
-         \"transactionIndex\":{},\"type\":{}}}",
-        Hex(&receipt.bloom),
-        Quantity(u8::from(receipt.status)),
-        OrNull(to.as_ref().map(|to| Hex(to))),
-        Hex(&receipt.tx_hash),
-        Quantity(index),
-        Quantity(receipt.tx_type),
-    );
+    out.push_str("],\"logsBloom\":");
+    hex(out, &receipt.bloom);
+    out.push_str(",\"status\":");
+    quantity_to(out, u8::from(receipt.status));
+    out.push_str(",\"to\":");
+    hex_or_null(out, to.as_ref().map(|to| &to[..]));
+    out.push_str(",\"transactionHash\":");
+    hex(out, &receipt.tx_hash);
+    out.push_str(",\"transactionIndex\":");
+    quantity_to(out, index as u64);
+    out.push_str(",\"type\":");
+    quantity_to(out, receipt.tx_type);
+    out.push('}');
 }
 
-/// Bytes as a quoted `0x` hex JSON string, as [`data`] makes them.
-struct Hex<'a>(&'a [u8]);
-
-impl std::fmt::Display for Hex<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("\"0x")?;
-        let mut buf = [0; 128];
-        for chunk in self.0.chunks(buf.len() / 2) {
-            let hex = &mut buf[..chunk.len() * 2];
-            hex::encode_to_slice(chunk, hex).map_err(|_| std::fmt::Error)?;
-            f.write_str(std::str::from_utf8(hex).map_err(|_| std::fmt::Error)?)?;
-        }
-        f.write_str("\"")
+/// Writes `bytes` as a quoted `0x` hex JSON string, as [`data`] makes them.
+fn hex(out: &mut String, bytes: &[u8]) {
+    out.push_str("\"0x");
+    let mut buf = [0; 512];
+    for chunk in bytes.chunks(buf.len() / 2) {
+        let hex = alloy_primitives::hex::encode_to_str(chunk, &mut buf[..chunk.len() * 2]);
+        out.push_str(hex.expect("the buffer holds twice the chunk"));
     }
+    out.push('"');
 }
 
-/// A number as a quoted hex JSON string, as [`quantity`] makes it.
-struct Quantity<T>(T);
-
-impl<T: std::fmt::LowerHex> std::fmt::Display for Quantity<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "\"{:#x}\"", self.0)
+/// Writes `bytes` as [`hex`] does, or JSON's `null` for none.
+fn hex_or_null(out: &mut String, bytes: Option<&[u8]>) {
+    match bytes {
+        Some(bytes) => hex(out, bytes),
+        None => out.push_str("null"),
     }
 }
 
-/// A value, or JSON's `null` for none.
-struct OrNull<T>(Option<T>);
-
-impl<T: std::fmt::Display> std::fmt::Display for OrNull<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.0 {
-            Some(value) => value.fmt(f),
-            None => f.write_str("null"),
-        }
+/// Writes `value` as a quoted hex JSON string, as [`quantity`] makes it.
+fn quantity_to(out: &mut String, value: impl Into<u128>) {
+    let value = value.into();
+    let digits = (128 - value.leading_zeros()).div_ceil(4).max(1);
+    out.push_str("\"0x");
+    for digit in (0..digits).rev() {
+        let nibble = (value >> (4 * digit)) as usize & 0xf;
+        out.push(char::from(b"0123456789abcdef"[nibble]));
     }
+    out.push('"');
 }
 
 /// The transaction at `index` in `block`, null past its end.
@@ -2258,8 +2274,8 @@ mod tests {
             ],
         };
         let values: Vec<_> = (0..3).map(|index| valued(&block, index)).collect();
-        let written = receipts_json(&block);
-        assert_eq!(written.get(), serde_json::to_string(&values).unwrap());
+        let written = serde_json::to_string(&receipts_json(&block)).unwrap();
+        assert_eq!(written, serde_json::to_string(&values).unwrap());
         assert_eq!(receipt_json(&block, 1), values[1]);
         assert_eq!(values[0]["to"], json!(format!("0x{}", "11".repeat(20))));
         assert_eq!(values[1]["logs"][1]["logIndex"], json!("0x2"));

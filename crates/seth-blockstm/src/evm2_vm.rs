@@ -161,7 +161,9 @@ fn writes<'c>(
                 // account before it is cleared; let it decide.
                 return Err(Stop::Sequential);
             }
-            writes.push((Location::Account(address), Entry::Account(None)));
+            // EIP-8246 keeps the balance a destroyed account still holds.
+            let info = revm_info(account.current).filter(|info| !info.is_empty());
+            writes.push((Location::Account(address), Entry::Account(info)));
             writes.push((Location::Reset(address), Entry::Reset));
             continue;
         }

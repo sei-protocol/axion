@@ -578,6 +578,61 @@ fn an_untouched_contract_coinbase_ends_alike_on_both_engines() {
     assert!(info.and_then(|info| info.code.as_ref()).is_some());
 }
 #[test]
+fn a_destroyed_account_keeps_its_balance_on_every_engine() {
+    let keys = [7u8, 8].map(|i| SigningKey::from_slice(&[i; 32]).expect("key"));
+    let mut writes = Vec::new();
+    for key in &keys {
+        writes.extend(account_writes(address(key), U256::from(10u64.pow(18)), &[]));
+    }
+    let mut state = FlatState::new();
+    state.apply(0, &writes).expect("pre-state");
+    // A creation whose init code is SELFDESTRUCT(ADDRESS), and a transfer.
+    let txs = [
+        (TxKind::Create, vec![0x30, 0xff]),
+        (TxKind::Call(Address::repeat_byte(0x99)), vec![]),
+    ]
+    .into_iter()
+    .zip(&keys)
+    .map(|((to, input), key)| {
+        sign(
+            key,
+            TxEip1559 {
+                chain_id: CHAIN_ID,
+                nonce: 0,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 8,
+                gas_limit: 100_000,
+                to,
+                value: U256::from(1000),
+                access_list: Default::default(),
+                input: input.into(),
+            },
+        )
+    })
+    .collect();
+    let block = OrderedBlock {
+        context: BlockContext {
+            number: 5,
+            timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
+            gas_limit: 30_000_000,
+            chain_id: CHAIN_ID,
+            coinbase: [0xcb; 20],
+            base_fee: U256::from(7).to_be_bytes::<32>(),
+            prevrandao: [1; 32],
+            parent_hash: [2; 32],
+            epoch: None,
+            closing_epoch: None,
+        },
+        txs,
+    };
+    let sequential = engines_agree(&state, &block, "destroyed account").expect("engines");
+    let created = Address::from(address(&keys[0])).create(0);
+    let info = sequential.changes[&created].info.as_ref();
+    assert_eq!(info.map(|info| info.balance), Some(U256::from(1000)));
+}
+
+#[test]
 fn balance_credit_overflow_halts_all_engines() {
     let coinbase = [0xee; 20];
     let recipient = Address::repeat_byte(0xdd);

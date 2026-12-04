@@ -4216,6 +4216,7 @@ dependencies = [
  "seth-conformance",
  "seth-engine",
  "seth-executor",
+ "seth-giga",
  "seth-state-layout",
 ]
 
@@ -4227,6 +4228,7 @@ dependencies = [
  "hex",
  "jsonrpsee",
  "revm",
+ "serde",
  "serde_json",
  "seth-engine",
  "seth-evm-tx",

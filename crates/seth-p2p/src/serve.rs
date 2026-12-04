@@ -16,9 +16,10 @@ use crate::autobahn::{
     LaneId, SignedAppVote, SignedBlock, StreamQcsReq,
 };
 use crate::giga::{
-    AppVote, Empty, LaneProposal, MacCheck, LaneVote, PingReq, PingResp, Rpc, StreamLaneProposalsReq,
-    CONSENSUS, GET_BLOCK, MAC_CHECK, PING, STREAM_APP_QCS, STREAM_APP_VOTES, STREAM_COMMIT_QCS,
-    STREAM_FULL_COMMIT_QCS, STREAM_LANE_PROPOSALS, STREAM_LANE_VOTES,
+    AppVote, Empty, LaneProposal, LaneVote, MacCheck, PingReq, PingResp, Rpc,
+    StreamLaneProposalsReq, CONSENSUS, GET_BLOCK, MAC_CHECK, PING, STREAM_APP_QCS,
+    STREAM_APP_VOTES, STREAM_COMMIT_QCS, STREAM_FULL_COMMIT_QCS, STREAM_LANE_PROPOSALS,
+    STREAM_LANE_VOTES,
 };
 use crate::mux::{Mux, Stream};
 

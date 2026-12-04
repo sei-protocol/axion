@@ -155,6 +155,11 @@ impl<'a> Authorized<'a> {
         Ok(this)
     }
 
+    /// What refuses the transaction at `position`, if anything does.
+    pub(crate) fn refused(&self, position: usize) -> Option<Reject> {
+        self.found.get(position)?.as_ref().err().copied()
+    }
+
     /// Keeps in `run` the transactions that were authorized, the creations
     /// among them sending their value to the addresses assigned.
     fn filter(&mut self, created: &BTreeMap<usize, Address>) {

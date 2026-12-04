@@ -64,6 +64,7 @@ mod history;
 mod hosts;
 mod import;
 mod metrics;
+mod pq;
 mod priority;
 #[cfg(target_os = "linux")]
 mod profile;
@@ -850,6 +851,7 @@ fn road_block(road: RoadBlock) -> Result<Block> {
         .into_iter()
         .flat_map(|b| b.payload.map(|p| p.txs).unwrap_or_default())
         .collect();
+    let txs = pq::expand(txs);
     Ok(Block {
         height: index,
         timestamp,
@@ -1574,6 +1576,8 @@ struct Flags {
     served_roads: u64,
     served_disk_gib: u64,
     node_key: Option<PathBuf>,
+    /// The file of SIP-5 and MAC parameters.
+    pq: Option<PathBuf>,
 }
 
 /// The flags that make the follower a committee member.
@@ -1604,6 +1608,7 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
     let mut release_names = None;
     let (mut v_key, mut v_listen, mut v_addr, mut evm_rpc, mut genesis) =
         (None, None, None, None, None);
+    let mut pq_file = None;
     let (mut tick, mut mempool) = (validator::TICK, validator::MEMPOOL);
     let mut cpu_profile = false;
     let mut served_mib = validator::SERVED_MIB;
@@ -1668,6 +1673,7 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
             "--validator-addr" => v_addr = Some(value()?),
             "--evm-rpc" => evm_rpc = Some(value()?),
             "--genesis" => genesis = Some(PathBuf::from(value()?)),
+            "--pq" => pq_file = Some(PathBuf::from(value()?)),
             "--tick-ms" => tick = Duration::from_millis(positive(&value()?).map_err(bad)?),
             "--mempool-txs" => mempool = positive(&value()?).map_err(bad)?,
             "--served-mib" => served_mib = positive(&value()?).map_err(bad)?,
@@ -1759,6 +1765,7 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
         served_roads,
         served_disk_gib,
         node_key,
+        pq: pq_file,
     })
 }
 
@@ -1795,6 +1802,7 @@ async fn run() -> std::result::Result<(), String> {
         served_roads,
         served_disk_gib,
         node_key,
+        pq: pq_file,
     } = flags(env::args().skip(1))?;
     let _ = METRICS.duty.set(metrics::Duty {
         role: role.map_or("none", Role::name),
@@ -1841,6 +1849,10 @@ async fn run() -> std::result::Result<(), String> {
     let (chain_id, alloc) =
         evm_genesis(&autobahn, initial_height).map_err(|e| format!("{config}: {e}"))?;
     network.evm.chain_id = chain_id;
+    if let Some(path) = &pq_file {
+        network.evm.pq =
+            pq::install(path, &committee).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     network.initial_height = Some(initial_height);
     network.alloc = alloc.map(Arc::new);
     if network.alloc.is_some() {
@@ -1977,12 +1989,27 @@ async fn run() -> std::result::Result<(), String> {
     };
     let seed = seed.map_err(|e| format!("node key: {e}"))?;
     let mut member = None;
+    let mut actors_mac = None;
     if let (Some(opts), Some(dir)) = (&validator, &data) {
         let epochs = Arc::new(chain.epochs.clone());
         let dir = dir.join("validator");
         let (node, running) =
             validator::start(opts, &dir, seed, epochs, chain.next, &peers).await?;
         let _ = METRICS.validator.set(node.clone());
+        let mac = chain.network.evm.pq.mac;
+        if mac.enabled() {
+            let key = seth_validator::key::load(&opts.key).map_err(|e| e.to_string())?;
+            let committee = pq::committee_keys();
+            let index = committee
+                .iter()
+                .position(|k| *k == seth_p2p::ed25519::public(&key));
+            if let Some(index) = index {
+                seth_pq::mac::hold_keys(seth_pq::mac::KemKey::from_validator_seed(&key), index);
+            }
+            if let Some(certifier) = node.enable_mac(mac, committee) {
+                actors_mac = Some(tokio::spawn(async move { certifier.run().await }));
+            }
+        }
         chain.validator = Some(node);
         chain.vote_unchecked();
         member = Some(running);
@@ -1991,6 +2018,9 @@ async fn run() -> std::result::Result<(), String> {
     METRICS.checked_road.store(chain.checked, Relaxed);
     // Tasks that run until the process stops; any of them ending stops it.
     let mut actors = JoinSet::new();
+    if let Some(certifier) = actors_mac {
+        actors.spawn(ended("the MAC certifier", certifier));
+    }
     if let Some(addr) = metrics {
         let listener = TcpListener::bind(&addr).await;
         let listener = listener.map_err(|e| format!("metrics on {addr}: {e}"))?;

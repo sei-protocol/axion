@@ -13,15 +13,17 @@ use std::time::Instant;
 
 use alloy_primitives::{Address, B256, U256};
 use rayon::ThreadPool;
-use seth_engine::{Cfg, Env, InvalidTransaction};
+use seth_engine::{Cfg, Env, InvalidTransaction, PreState};
 use seth_executor::{
-    ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
+    AccountInfo, Auth, Bytecode, ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed,
+    StateReadError,
 };
 use seth_giga::autobahn::Alloc;
 use seth_giga::block::{admission_base_fee, scheduled_base_fees};
 use seth_rpc::Decoded;
 use seth_state_layout::flat::{self, AccountRow};
-use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX};
+use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX};
+use seth_validator::mac::Refused as MacRefused;
 use seth_validator::mempool::{Refused, Tx, MAX_SENDER_TXS};
 use seth_validator::node::Node;
 use seth_validator::stats::Actor;
@@ -37,6 +39,18 @@ const LAYERS: usize = 16;
 const ACCOUNT: [u8; 5] = [b'e', b'v', b'm', b'/', NONCE_PREFIX];
 /// The physical key of a code row, before its address.
 const CODE: [u8; 5] = [b'e', b'v', b'm', b'/', CODE_PREFIX];
+/// The prefix of the row keys of the SIP-5 registry's storage.
+const REGISTRY: [u8; 25] = {
+    let mut key = [0; 25];
+    let prefix = [b'e', b'v', b'm', b'/', STORAGE_PREFIX];
+    let address = seth_pq::registry::REGISTRY.into_array();
+    let mut i = 0;
+    while i < 25 {
+        key[i] = if i < 5 { prefix[i] } else { address[i - 5] };
+        i += 1;
+    }
+    key
+};
 
 /// How many roads of this node's own progress [`Senders`] keeps an admitted
 /// sender for, so a node that falls behind keeps them until it catches up.
@@ -138,6 +152,8 @@ pub struct Accounts {
     rows: HashMap<[u8; 20], Option<AccountRow>>,
     /// The code each address holds.
     code: HashMap<[u8; 20], Code>,
+    /// The slots of the SIP-5 registry.
+    registry: HashMap<[u8; 32], U256>,
 }
 
 impl Accounts {
@@ -156,8 +172,20 @@ impl Accounts {
         } else if let Some(address) = address(key, &CODE) {
             self.code
                 .insert(address, value.map_or(Code::None, Code::of));
+        } else if let Some(slot) = key.strip_prefix(&REGISTRY[..]) {
+            if let Ok(slot) = slot.try_into() {
+                self.registry
+                    .insert(slot, value.map_or(U256::ZERO, slot_value));
+            }
         }
     }
+}
+
+/// What a storage row holds after its 9-byte header.
+fn slot_value(row: &[u8]) -> U256 {
+    row.get(9..)
+        .and_then(U256::try_from_be_slice)
+        .unwrap_or_default()
 }
 
 fn address(key: &[u8], prefix: &[u8; 5]) -> Option<[u8; 20]> {
@@ -230,13 +258,57 @@ impl View {
             .map_or(0, |row| u64::from_be_bytes(row.nonce)))
     }
 
+    /// A slot of the SIP-5 registry.
+    fn registry(&self, slot: U256) -> Result<U256, StateReadError> {
+        let slot = slot.to_be_bytes();
+        let layers = self.layers.iter().rev();
+        if let Some(value) = layers.flat_map(|l| l.registry.get(&slot)).next() {
+            return Ok(*value);
+        }
+        let key = flat::storage_row_key(&seth_pq::registry::REGISTRY.into_array(), &slot);
+        Ok(self
+            .base_row(&key)?
+            .as_deref()
+            .map_or(U256::ZERO, slot_value))
+    }
+
     fn merged(&self) -> Accounts {
         let mut merged = Accounts::default();
         for layer in &self.layers {
             merged.rows.extend(&layer.rows);
             merged.code.extend(&layer.code);
+            merged.registry.extend(&layer.registry);
         }
         merged
+    }
+}
+
+/// What SIP-5 authorization reads of a view: accounts without their code,
+/// and the registry's storage.
+struct Bindings<'a>(&'a View);
+
+impl PreState for Bindings<'_> {
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+        let row = self.0.account(address.as_ref())?;
+        Ok(row.map(|row| AccountInfo {
+            balance: U256::from_be_bytes(row.balance),
+            nonce: u64::from_be_bytes(row.nonce),
+            code_hash: B256::from(row.code_hash),
+            ..AccountInfo::default()
+        }))
+    }
+
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
+        if address != seth_pq::registry::REGISTRY {
+            return Err(StateReadError::new(
+                "admission reads only the registry's storage",
+            ));
+        }
+        self.0.registry(slot)
+    }
+
+    fn code_by_hash(&self, _: B256) -> Result<Bytecode, StateReadError> {
+        Err(StateReadError::new("admission reads no code"))
     }
 }
 
@@ -609,9 +681,58 @@ impl Gate {
         }
     }
 
+    /// Refuses `tx` if the next block would not take it as authorized.
+    fn authorized(&self, tx: &DecodedTx) -> Result<(), String> {
+        let view = self.published.load();
+        let refused = seth_executor::authorize(&self.evm, view.next, tx, &Bindings(&view))
+            .map_err(|_| "reading the state database")?;
+        refused.map_or(Ok(()), |reject| Err(format!("unauthorized: {reject:?}")))
+    }
+
+    /// Has the committee check the tags of `tx`, which nothing puts in this
+    /// node's pool: a bundle carries it to the lane.
+    fn certify(&self, node: &Node, mut tx: DecodedTx) -> Result<[u8; 32], String> {
+        let Auth::Mac(mac) = &mut tx.auth else {
+            unreachable!("only MAC transactions are certified");
+        };
+        let tags = std::mem::take(&mut mac.tags);
+        self.authorized(&tx)?;
+        let certifier = node.mac().ok_or("this network has no MAC fast path")?;
+        let view = self.published.load();
+        let sender = Address::from(tx.sender);
+        let nonce = view
+            .nonce(&tx.sender)
+            .map_err(|_| "reading the state database")?;
+        let balance = self
+            .balance_in(&view, sender)
+            .map_err(|_| "reading the state database")?;
+        let want = cost(&tx)?;
+        if balance < want {
+            return Err(insufficient_funds(sender, balance, want));
+        }
+        let (hash, got) = (tx.hash, tx.nonce());
+        let Auth::Mac(mut mac) = tx.auth else {
+            unreachable!("only MAC transactions are certified");
+        };
+        mac.tags = tags;
+        certifier
+            .submit(*mac, nonce)
+            .map_err(|refused| match refused {
+                MacRefused::Full => FULL.into(),
+                MacRefused::Tag => "unauthorized: wrong MAC tag".into(),
+                MacRefused::Nonce { want } => format!("bad nonce: got {got}, want {want}"),
+            })?;
+        Ok(hash)
+    }
+
     /// Puts `tx`, which is `raw` checked for this node's lane, in `node`'s pool.
     fn pool(&self, node: &Node, raw: Vec<u8>, tx: DecodedTx) -> Result<[u8; 32], String> {
         check_tx(&tx, &self.env())?;
+        match tx.auth {
+            Auth::Classical => {}
+            Auth::Mac(_) => return self.certify(node, tx),
+            _ => self.authorized(&tx)?,
+        }
         let gas = tx.gas_limit();
         let cost = cost(&tx)?;
         // A view read before a road that the pool has since seen execute is

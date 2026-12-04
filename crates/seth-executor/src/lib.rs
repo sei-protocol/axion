@@ -12,7 +12,6 @@ use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::{keccak256, map, Address, Bloom, Bytes, B256, U256};
 use rayon::prelude::*;
-use revm::state::Bytecode;
 use seth_engine::{
     effective_gas_price, AccountChange, Engine, Env, Natives, Outcome, Overlay, PreState,
     Sequential,
@@ -24,7 +23,7 @@ use seth_types::{BlockContext, OrderedBlock};
 
 mod pq;
 
-pub use revm::state::AccountInfo;
+pub use revm::state::{AccountInfo, Bytecode};
 pub use seth_engine::{NoNatives, Refusal, Rejection, SpecId, StateReadError};
 pub use seth_evm_tx::{Auth, DecodedTx, Path, Signed, RECOVERED};
 
@@ -1182,6 +1181,20 @@ pub fn admit_decoded(
     let tx = validate_decoded(0, tx, chain)?;
     check_fee_cap(&tx, base_fee)?;
     Ok(tx)
+}
+
+/// What refuses `tx` alone in a block at `height` that starts from `state`,
+/// under SIP-5 and the MAC fast path: what admission checks so that no lane
+/// carries a transaction nothing authorizes. A MAC transaction is checked
+/// without its tags, as a bundle would carry it.
+pub fn authorize(
+    chain: &ChainSpec,
+    height: u64,
+    tx: &DecodedTx,
+    state: &dyn PreState,
+) -> Result<Option<seth_pq::sip5::Reject>, StateReadError> {
+    let alone = std::slice::from_ref(tx);
+    Ok(pq::Authorized::new(chain.pq, height, alone, state)?.refused(0))
 }
 
 /// Executes a block of transactions [`decode_block`] decoded on `state`

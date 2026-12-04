@@ -8,14 +8,14 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Error, ErrorKind, Result};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use alloy_primitives::U256;
+use alloy_primitives::{Address, U256};
 use prost::Message;
 use seth_p2p::autobahn::{
     self, AppProposal, AppQc, Block, BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg,
-    FullCommitQc, Hash, LaneBlockPos, LaneId, LaneQc, PublicKey, Signature, SignedAppVote,
+    FullCommitQc, Hash, LaneBlockPos, LaneId, LaneQc, Payload, PublicKey, Signature, SignedAppVote,
     SignedBlock, Timestamp,
 };
 use seth_p2p::follow::Epochs;
@@ -24,9 +24,11 @@ use seth_p2p::mux::Mux;
 use seth_p2p::serve::{self, Votes};
 use seth_p2p::verify::{
     app_vote_signer, block_header_hash, lane_range, lane_vote_signer, verify_app_qc, verify_block,
-    verify_commit_qc, verify_full_commit_qc, verify_lane_vote, Committee, Epoch, View,
+    verify_commit_qc, verify_full_commit_qc, verify_lane_vote, Committee, Epoch, View, MAX_TXS,
+    MAX_TXS_BYTES,
 };
 use seth_p2p::{ed25519, serve::Validator};
+use seth_pq::mac::Profile;
 use seth_wal::{Log, Syncer};
 use tokio::sync::{broadcast, oneshot, watch};
 
@@ -34,6 +36,7 @@ use crate::app::{self, AppVotes};
 use crate::blocks::{hex, Blocks, Stored};
 use crate::consensus::{Consensus, Out, Step, MAX_LANE_RANGE};
 use crate::lanes::{Lanes, Pushed, BLOCKS_PER_LANE};
+use crate::mac::Certifier;
 use crate::mempool::{Limits, Mempool, Refused, Tx};
 use crate::persisted::{Inner, Persisted};
 use crate::persister::{Persister, Point};
@@ -430,6 +433,9 @@ pub struct Node {
     served: Mutex<Served>,
     /// Bumped whenever a road or AppQC is added to `served`.
     served_changed: watch::Sender<u64>,
+    /// The MAC fast path, once the network's parameters enable it.
+    mac: OnceLock<Arc<Certifier>>,
+    limits: Limits,
 }
 
 /// The parts of a lane vote a LaneQC is built from.
@@ -884,6 +890,8 @@ impl Node {
             state: Mutex::new(state),
             committee,
             mempool: Mutex::new(Mempool::new(cfg.limits, cfg.mempool)),
+            mac: OnceLock::new(),
+            limits: cfg.limits,
             blocks: Mutex::new(blocks),
             stats: Stats::default(),
             changed: watch::channel(0).0,
@@ -1579,14 +1587,18 @@ impl Node {
                 let mut guard = self.lock();
                 let st = &mut *guard;
                 let mut mempool = self.lock_mempool();
+                let bundles = self.mac.get().is_some_and(|mac| mac.has_ready());
                 if ticked
-                    && !mempool.is_empty()
+                    && (!mempool.is_empty() || bundles)
                     && st.epoch.committee.member(&self.key).is_some()
                     && st.lanes.has_capacity()
                     && has_room(st)
                 {
-                    let payload = mempool.seal(SystemTime::now());
+                    let mut payload = mempool.seal(SystemTime::now());
                     drop(mempool);
+                    if let Some(mac) = self.mac.get() {
+                        self.add_bundles(mac, &mut payload);
+                    }
                     let block = st.lanes.produce(payload).map_err(other)?;
                     let header = block.msg.as_ref().and_then(|b| b.header.as_ref());
                     let n = header.and_then(|h| h.block_number).unwrap_or_default();
@@ -1633,6 +1645,38 @@ impl Node {
                 })?;
             }
         }
+    }
+
+    /// Puts the MAC bundles that are ready and fit at the front of `payload`.
+    fn add_bundles(&self, mac: &Certifier, payload: &mut Payload) {
+        let bytes: usize = payload.txs.iter().map(Vec::len).sum();
+        let wanted = payload.total_gas_wanted.unwrap_or_default();
+        if payload.txs.len() >= MAX_TXS {
+            return;
+        }
+        let (mut bundles, gas) = mac.take_ready(
+            MAX_TXS_BYTES.saturating_sub(bytes),
+            self.limits.gas_wanted.saturating_sub(wanted),
+        );
+        bundles.truncate(MAX_TXS - payload.txs.len());
+        let estimated = payload.total_gas_estimated.unwrap_or_default();
+        payload.total_gas_wanted = Some(wanted.saturating_add(gas));
+        payload.total_gas_estimated = Some(estimated.saturating_add(gas));
+        bundles.append(&mut payload.txs);
+        payload.txs = bundles;
+    }
+
+    /// Turns on the MAC fast path for `committee` under `profile`, if this
+    /// member is in it. The caller runs the certifier returned.
+    pub fn enable_mac(&self, profile: Profile, committee: Vec<[u8; 32]>) -> Option<Arc<Certifier>> {
+        let mac = Arc::new(Certifier::new(self.seed, self.key, profile, committee)?);
+        self.mac.set(mac.clone()).ok()?;
+        Some(mac)
+    }
+
+    /// The MAC fast path, if it is on.
+    pub fn mac(&self) -> Option<&Arc<Certifier>> {
+        self.mac.get()
     }
 
     /// Whether this member, connected to a quorum, has no connection to the
@@ -1741,6 +1785,9 @@ impl Node {
             .ok_or_else(|| other("peer is not in the committee"))?;
         self.lock().heard.entry(peer).or_default().connections += 1;
         let _connected = Connected(&self, peer);
+        if let Some(mac) = self.mac.get() {
+            mac.connected(peer, mux.clone());
+        }
         let r = tokio::try_join!(
             self.send_to(&mux),
             self.take_blocks(&mux, lane_id(&peer, member.joined), peer),
@@ -1751,6 +1798,9 @@ impl Node {
             self.fill_from(&mux),
         )
         .map(drop);
+        if let Some(mac) = self.mac.get() {
+            mac.disconnected(&peer);
+        }
         self.ended(r)
     }
 
@@ -2196,6 +2246,15 @@ impl Drop for Node {
 }
 
 impl Validator for Node {
+    fn mac_check(&self, from: [u8; 32], batch: Vec<u8>) -> Result<Vec<u8>> {
+        let committee = self.committee();
+        let designated = |sender: &Address| committee.evm_shard(&sender.into_array());
+        self.mac
+            .get()
+            .and_then(|mac| mac.check(&from, &batch, designated))
+            .ok_or_else(|| other("no report on the MAC batch"))
+    }
+
     async fn lane_proposal(&self, lane: &LaneId, number: u64) -> Result<Option<SignedBlock>> {
         let joined = self
             .lock()

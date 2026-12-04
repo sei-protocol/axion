@@ -6,6 +6,7 @@ pub mod blocks;
 pub mod consensus;
 pub mod key;
 pub mod lanes;
+pub mod mac;
 pub mod mempool;
 pub mod node;
 pub mod persisted;

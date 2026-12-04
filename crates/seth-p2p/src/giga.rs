@@ -56,8 +56,11 @@ pub const STREAM_APP_QCS: Rpc = rpc(5, 1, (KB, 1), (30 * KB, 20));
 pub const CONSENSUS: Rpc = rpc(6, 10, (1200 * KB, 1), (KB, 1));
 pub const STREAM_FULL_COMMIT_QCS: Rpc = rpc(7, 1, (KB, 1), (300 * KB, 20));
 pub const GET_BLOCK: Rpc = rpc(8, 10, (10 * KB, 1), (2 * MB, 1));
+/// A lane's proposer asks a member to check its tags of a batch of MAC
+/// transactions. It is not a Giga RPC: only Seth members serve it.
+pub const MAC_CHECK: Rpc = rpc(9, 16, (MB, 1), (64 * KB, 1));
 
-const ALL: [Rpc; 9] = [
+const ALL: [Rpc; 10] = [
     PING,
     STREAM_LANE_PROPOSALS,
     STREAM_LANE_VOTES,
@@ -67,6 +70,7 @@ const ALL: [Rpc; 9] = [
     CONSENSUS,
     STREAM_FULL_COMMIT_QCS,
     GET_BLOCK,
+    MAC_CHECK,
 ];
 
 fn config(kind: impl Fn(&Rpc) -> KindConfig) -> Config {
@@ -217,6 +221,21 @@ pub async fn get_block(mux: &Mux, index: u64, offset: u64) -> Result<Option<Bloc
     };
     s.send_msg(&GetBlockReq { pos: Some(pos) }).await?;
     Ok(s.recv_msg::<GetBlockResp>().await?.block)
+}
+
+/// A batch of MAC transactions for a member to check, or its report on one,
+/// as `seth-pq` encodes them.
+#[derive(Clone, PartialEq, Message)]
+pub struct MacCheck {
+    #[prost(bytes = "vec", tag = "1")]
+    pub body: Vec<u8>,
+}
+
+/// Asks the member on `mux` to check `batch`, and returns its report.
+pub async fn mac_check(mux: &Mux, batch: Vec<u8>) -> Result<Vec<u8>> {
+    let s = MAC_CHECK.call(mux).await?;
+    s.send_msg(&MacCheck { body: batch }).await?;
+    Ok(s.recv_msg::<MacCheck>().await?.body)
 }
 
 #[cfg(test)]

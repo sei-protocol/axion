@@ -16,8 +16,8 @@ use crate::autobahn::{
     LaneId, SignedAppVote, SignedBlock, StreamQcsReq,
 };
 use crate::giga::{
-    AppVote, Empty, LaneProposal, LaneVote, PingReq, PingResp, Rpc, StreamLaneProposalsReq,
-    CONSENSUS, GET_BLOCK, PING, STREAM_APP_QCS, STREAM_APP_VOTES, STREAM_COMMIT_QCS,
+    AppVote, Empty, LaneProposal, MacCheck, LaneVote, PingReq, PingResp, Rpc, StreamLaneProposalsReq,
+    CONSENSUS, GET_BLOCK, MAC_CHECK, PING, STREAM_APP_QCS, STREAM_APP_VOTES, STREAM_COMMIT_QCS,
     STREAM_FULL_COMMIT_QCS, STREAM_LANE_PROPOSALS, STREAM_LANE_VOTES,
 };
 use crate::mux::{Mux, Stream};
@@ -169,6 +169,12 @@ pub trait Validator: Data {
 
     /// Takes a consensus message the committee member `from` sent.
     fn push(&self, from: [u8; 32], msg: ConsensusMsg) -> impl Future<Output = Result<()>> + Send;
+
+    /// This validator's report on the batch of MAC transactions the
+    /// committee member `from` asks it to check.
+    fn mac_check(&self, _from: [u8; 32], _batch: Vec<u8>) -> Result<Vec<u8>> {
+        Err(invalid("this member checks no MAC transactions"))
+    }
 }
 
 /// Serves the committee member `from` on a server mux until the connection
@@ -190,8 +196,15 @@ pub async fn serve_validator<V: Validator>(mux: &Mux, from: [u8; 32], v: Arc<V>)
         each(&STREAM_FULL_COMMIT_QCS, mux, &v, full_commit_qcs),
         each(&STREAM_APP_QCS, mux, &v, app_qcs),
         each(&GET_BLOCK, mux, &v, block),
+        each(&MAC_CHECK, mux, &v, move |s, v| mac_check(s, v, from)),
     )?;
     Ok(())
+}
+
+async fn mac_check<V: Validator>(s: Stream, v: Arc<V>, from: [u8; 32]) -> Result<()> {
+    let batch = s.recv_msg::<MacCheck>().await?.body;
+    let body = v.mac_check(from, batch)?;
+    s.send_msg(&MacCheck { body }).await
 }
 
 async fn consensus<V: Validator>(s: Stream, v: Arc<V>, from: [u8; 32]) -> Result<()> {

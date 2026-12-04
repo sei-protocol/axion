@@ -353,10 +353,15 @@ impl MacTx {
             .push(&self.valid_until)
     }
 
+    /// The hash of the transaction without its tags.
+    pub fn inner(&self) -> B256 {
+        keccak256(self.body().finish(&[MAC_TX_TYPE]))
+    }
+
     /// The transcript the tags authenticate, which is also the hash of the
     /// transaction: tags are no part of what a block carries.
     pub fn transcript(&self) -> B256 {
-        keccak256(self.body().finish(&[MAC_TX_TYPE]))
+        transcript(&self.sender, &self.inner())
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -446,6 +451,92 @@ impl Account {
     }
 }
 
+/// The transcript of the transaction of `sender` whose hash without tags is
+/// `inner`. A validator asked to check a tag is told both and derives the
+/// transcript itself, with the key it shares with `sender`: a transcript it
+/// was merely told could be that of another account's transaction, tagged
+/// with the keys of an account the proposer holds.
+pub fn transcript(sender: &Address, inner: &B256) -> B256 {
+    let mut preimage = [0u8; 52];
+    preimage[..20].copy_from_slice(sender.as_slice());
+    preimage[20..].copy_from_slice(inner.as_slice());
+    keccak256(preimage)
+}
+
+/// One validator's column of a batch: what a lane's proposer asks it to
+/// check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Column {
+    pub epoch: u64,
+    /// Each transaction's sender, its hash without tags, and its tag for
+    /// this validator.
+    pub entries: Vec<(Address, B256, [u8; 32])>,
+}
+
+impl Column {
+    pub fn encode(&self, profile: &Profile) -> Vec<u8> {
+        let tag = profile.tag_len();
+        let mut out = Vec::with_capacity(8 + self.entries.len() * (52 + tag));
+        out.extend_from_slice(&self.epoch.to_be_bytes());
+        for (sender, inner, value) in &self.entries {
+            out.extend_from_slice(sender.as_slice());
+            out.extend_from_slice(inner.as_slice());
+            out.extend_from_slice(&value[..tag]);
+        }
+        out
+    }
+
+    pub fn decode(buf: &[u8], profile: &Profile) -> Option<Self> {
+        let tag = profile.tag_len();
+        let (epoch, entries) = buf.split_first_chunk::<8>()?;
+        if entries.len() % (52 + tag) != 0 || entries.len() / (52 + tag) > MAX_BUNDLE_TXS {
+            return None;
+        }
+        let entry = |entry: &[u8]| {
+            let mut value = [0u8; 32];
+            value[..tag].copy_from_slice(&entry[52..]);
+            (
+                Address::from_slice(&entry[..20]),
+                B256::from_slice(&entry[20..52]),
+                value,
+            )
+        };
+        Some(Self {
+            epoch: u64::from_be_bytes(*epoch),
+            entries: entries.chunks_exact(52 + tag).map(entry).collect(),
+        })
+    }
+
+    /// This validator's report on the column for `proposer`, signed with its
+    /// consensus `seed`: it accepts a transaction whose tag is the one its
+    /// key with the sender gives, unless `refuse` says otherwise.
+    pub fn report(
+        &self,
+        seed: &[u8; 32],
+        validator: u16,
+        profile: &Profile,
+        proposer: &[u8; 32],
+        refuse: impl Fn(&Address, &B256) -> bool,
+    ) -> Report {
+        let mut transcripts = Vec::with_capacity(self.entries.len());
+        let mut rejected = Vec::new();
+        for (position, (sender, inner, claimed)) in self.entries.iter().enumerate() {
+            let tr = transcript(sender, inner);
+            let right = !refuse(sender, &tr)
+                && tag_key(sender, &profile.committee_id)
+                    .is_some_and(|key| tags_equal(&tag(&key, &tr, profile.tag_bits), claimed));
+            if !right {
+                rejected.push(position as u16);
+            }
+            transcripts.push(tr);
+        }
+        let root = batch_root(transcripts);
+        Report::sign(
+            seed, validator, profile, self.epoch, proposer, &root, rejected,
+        )
+    }
+}
+
 /// What one validator says of a batch of transactions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
@@ -487,6 +578,32 @@ pub fn batch_root(transcripts: impl IntoIterator<Item = B256>) -> B256 {
 }
 
 impl Report {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(66 + self.rejected.len() * 2);
+        out.extend_from_slice(&self.validator.to_be_bytes());
+        out.extend_from_slice(&self.signature);
+        for position in &self.rejected {
+            out.extend_from_slice(&position.to_be_bytes());
+        }
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        let (validator, rest) = buf.split_first_chunk::<2>()?;
+        let (signature, rejected) = rest.split_first_chunk::<64>()?;
+        if rejected.len() % 2 != 0 || rejected.len() / 2 > MAX_BUNDLE_TXS {
+            return None;
+        }
+        Some(Self {
+            validator: u16::from_be_bytes(*validator),
+            rejected: rejected
+                .chunks_exact(2)
+                .map(|position| u16::from_be_bytes([position[0], position[1]]))
+                .collect(),
+            signature: *signature,
+        })
+    }
+
     /// Signs a report with the validator's consensus `seed`.
     pub fn sign(
         seed: &[u8; 32],

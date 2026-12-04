@@ -30,7 +30,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: sei-protocol/specs
-          ref: d5bd24c4b19520f716df0b95b459047979de223f
+          ref: a6422ffcf4c4e35575a6ce0efa061ecf9881803e
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
 
@@ -107,9 +107,10 @@ jobs:
               | test(=node::tests::crash_one::a_member_killed_while_the_others_finalise_catches_up)))
             | (package(seth-follow) & binary(seth-follow) & (
               test(=store::tests::resumes_a_merge_after_a_crash)
+              | test(=store::tests::resumes_indexing_on_opening_after_a_crash)
               | test(=tests::keeps_recorded_roads_through_a_crash)
               | test(=tests::reopens_without_a_repair_after_a_kill_mid_save)))' 2>&1 | tee crash.log
-          grep -Eq 'Summary .* 6 tests run: 6 passed' crash.log
+          grep -Eq 'Summary .* 7 tests run: 7 passed' crash.log
 
   # Checks dependencies against RustSec advisories, licenses and sources.
   deny:
@@ -187,7 +188,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: sei-protocol/specs
-          ref: d5bd24c4b19520f716df0b95b459047979de223f
+          ref: a6422ffcf4c4e35575a6ce0efa061ecf9881803e
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
 

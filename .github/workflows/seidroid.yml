@@ -23,7 +23,7 @@ jobs:
         github.event_name != 'pull_request' ||
         github.event.pull_request.head.repo.full_name == github.repository
       )
-    uses: sei-protocol/seidroid/.github/workflows/review.yml@cd09f866f36d8cdd5c0151321428806b71ac2dbe # main, Neon at medium thinking trial
+    uses: sei-protocol/seidroid/.github/workflows/review.yml@c5222ea4fb9cd47bece71aa8283b19995fb58542 # main, with the Ergo plugin
     permissions:
       contents: read
       pull-requests: read
@@ -32,7 +32,7 @@ jobs:
       shadow: false
       approve-on-success: true
       allowed-bots: seidroid[bot]
-      scout-models: openai/gpt-6.2-sol,google-vertex/gemini-4-neon:medium
+      scout-models: openai/gpt-6.2-sol,google-vertex/gemini-4-neon:medium,amazon-bedrock/global.amazon.ergo-1.0:medium
       # The review's sandbox hides the runner's Rust toolchain and has no network,
       # so install a pinned toolchain into the sandbox's home and fetch the crates
       # first. Keep this version in sync with warm-cache's RUST_TOOLCHAIN below.

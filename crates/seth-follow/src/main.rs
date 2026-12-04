@@ -1003,11 +1003,24 @@ impl<T> Drop for Aborting<T> {
     }
 }
 
-/// The most threads in the pool that hashes a road while the next one
-/// executes, unless `SETH_SEAL_THREADS` says otherwise. On 16 CPUs, 16
+/// The fewest threads a bulk pool gets when the budget allows. On 16 CPUs, 16
 /// execution threads with 8 sealing ones beat 16 inline and 12 with 4: with
 /// fewer, execution waits on the seal.
-const SEAL_THREADS: usize = 8;
+const BULK_FLOOR: usize = 8;
+
+/// Threads for a bulk pool that takes one in `per` CPUs of `budget`, and at
+/// least `BULK_FLOOR` of them.
+fn bulk_share(budget: usize, per: usize) -> usize {
+    (budget / per).max(budget.min(BULK_FLOOR))
+}
+
+/// CPUs per thread in the pool that hashes a road while the next one
+/// executes, unless `SETH_SEAL_THREADS` says otherwise.
+const CPUS_PER_SEAL_THREAD: usize = 8;
+
+fn seal_threads(budget: usize) -> usize {
+    bulk_share(budget, CPUS_PER_SEAL_THREAD)
+}
 
 fn sealer() -> std::result::Result<ThreadPool, String> {
     let threads = match env::var("SETH_SEAL_THREADS") {
@@ -1015,7 +1028,7 @@ fn sealer() -> std::result::Result<ThreadPool, String> {
             .parse::<NonZero<usize>>()
             .map_err(|e| format!("SETH_SEAL_THREADS: {e}"))?
             .get(),
-        Err(_) => cpus::budget().min(SEAL_THREADS),
+        Err(_) => seal_threads(cpus::budget()),
     };
     METRICS.seal_threads.store(threads as u64, Relaxed);
     ThreadPoolBuilder::new()
@@ -1026,10 +1039,16 @@ fn sealer() -> std::result::Result<ThreadPool, String> {
         .map_err(|e| format!("sealing threads: {e}"))
 }
 
-/// The most threads in the pool that recovers the senders of roads ahead of
-/// execution, unless `SETH_RECOVER_THREADS` says otherwise. Recovering on the
-/// execution pool slows the road executing beside it.
-const RECOVER_THREADS: usize = 8;
+/// CPUs per thread in the pool that recovers the senders of roads ahead of
+/// execution, unless `SETH_RECOVER_THREADS` says otherwise. A follower
+/// recovers every sender at about 45 µs a core, so 8 threads cap it near 180k
+/// transactions a second. Recovering on the execution pool slows the road
+/// executing beside it.
+const CPUS_PER_RECOVER_THREAD: usize = 4;
+
+fn recover_threads(budget: usize) -> usize {
+    bulk_share(budget, CPUS_PER_RECOVER_THREAD)
+}
 
 fn recoverer() -> std::result::Result<Arc<ThreadPool>, String> {
     let threads = match env::var("SETH_RECOVER_THREADS") {
@@ -1037,7 +1056,7 @@ fn recoverer() -> std::result::Result<Arc<ThreadPool>, String> {
             .parse::<NonZero<usize>>()
             .map_err(|e| format!("SETH_RECOVER_THREADS: {e}"))?
             .get(),
-        Err(_) => cpus::budget().min(RECOVER_THREADS),
+        Err(_) => recover_threads(cpus::budget()),
     };
     METRICS.recover_threads.store(threads as u64, Relaxed);
     ThreadPoolBuilder::new()
@@ -2947,13 +2966,36 @@ mod tests {
     }
 
     #[test]
-    fn sizes_the_sealer_apart_from_execution() {
+    fn sizes_bulk_pools_apart_from_execution() {
         let execution = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         let sealer = execution.install(sealer).unwrap();
+        assert_eq!(sealer.current_num_threads(), seal_threads(cpus::budget()));
+        let recoverer = execution.install(recoverer).unwrap();
         assert_eq!(
-            sealer.current_num_threads(),
-            cpus::budget().min(SEAL_THREADS)
+            recoverer.current_num_threads(),
+            recover_threads(cpus::budget())
         );
+    }
+
+    #[test]
+    fn shares_bulk_threads_by_budget() {
+        for (budget, per, threads) in [
+            (1, 4, 1),
+            (4, 8, 4),
+            (16, 4, 8),
+            (16, 8, 8),
+            (64, 4, 16),
+            (64, 8, 8),
+            (128, 8, 16),
+        ] {
+            assert_eq!(
+                bulk_share(budget, per),
+                threads,
+                "{budget} CPUs, {per} per thread"
+            );
+        }
+        assert_eq!(seal_threads(64), 8);
+        assert_eq!(recover_threads(64), 16);
     }
 
     #[test]

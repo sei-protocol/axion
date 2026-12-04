@@ -32,8 +32,8 @@ This document describes Seth at commit `dd80706b` and compares it with seid at s
 | --- | --- | --- | --- |
 | Tokio | budget, or `TOKIO_WORKER_THREADS` | default | Networking, consensus, RPC, admission, road sync |
 | `exec-*` (global Rayon) | min(budget, 16), or `RAYON_NUM_THREADS` | nice 19 | Execution, Block-STM workers, nonce reads for ordering |
-| `seal-*` | min(budget, 8), or `SETH_SEAL_THREADS` | nice 19 | Lattice hash and receipts of road N while road N+1 executes |
-| `recover-*` | min(budget, 8), or `SETH_RECOVER_THREADS` | nice 19 | Decoding and sender recovery of roads ahead of execution |
+| `seal-*` | max(budget / 8, min(budget, 8)), or `SETH_SEAL_THREADS` | nice 19 | Lattice hash and receipts of road N while road N+1 executes |
+| `recover-*` | max(budget / 4, min(budget, 8)), or `SETH_RECOVER_THREADS` | nice 19 | Decoding and sender recovery of roads ahead of execution |
 | `seth-persist` | 1 | default | Syncs the consensus record before a message is sent (`seth-validator/src/persister.rs`) |
 | `served-log` | 1 | default | Writes served roads to disk (`seth-validator/src/served.rs`) |
 | `recorder` | 1 | nice 19 on a validator | Writes block history (`recorder.rs`) |
@@ -75,7 +75,7 @@ The state database uses redb's default 1 GiB page cache; the history database us
 | Ordering | SIP-6 (`seth-ordering`), nonces read in parallel | SIP-6 (`sei-tendermint/autobahn/evm/order.go`) |
 | State store | FlatKV rows in redb, or sharded logs; LtHash in the same commit | FlatKV over pebble (`sei-db/state_db/sc/flatkv`) |
 | Receipts | redb history database | LittDB bodies with a pebble tag index (`sei-db/receipt_db/littidx`) |
-| Sender recovery | `recover-*` pool, min(budget, 8) threads, roads ahead of execution; senders this node admitted are reused, at most 1,048,576 (`seth-follow/src/admission.rs`) | `parse_workers` goroutines, default GOMAXPROCS, with a cache of 4,194,304 verified senders (`sei-tendermint/autobahn/evm/parser.go`, `sei-tendermint/node/node.go`) |
+| Sender recovery | `recover-*` pool, max(budget / 4, min(budget, 8)) threads, roads ahead of execution; senders this node admitted are reused, at most 1,048,576 (`seth-follow/src/admission.rs`) | `parse_workers` goroutines, default GOMAXPROCS, with a cache of 4,194,304 verified senders (`sei-tendermint/autobahn/evm/parser.go`, `sei-tendermint/node/node.go`) |
 | RPC | jsonrpsee 0.25 on Tokio, head state only | go-ethereum `rpc` server (`giga/evmonly/rpc`), in process |
 | Memory | Rust ownership, mimalloc, no GC; bounded queues and caches listed above | Go GC with `gc_percent` 400 by default, heap capped from the container limit (`giga/config/config.go`) |
 | Process | One Rust binary; bulk threads at nice 19 | One Go binary; goroutines share GOMAXPROCS |

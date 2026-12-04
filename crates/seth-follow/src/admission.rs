@@ -7,11 +7,11 @@ use std::iter;
 use std::panic;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
 use std::time::Instant;
 
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{keccak256, Address, B256, U256};
 use rayon::ThreadPool;
 use seth_engine::{Cfg, Env, InvalidTransaction, PreState};
 use seth_executor::{
@@ -20,6 +20,7 @@ use seth_executor::{
 };
 use seth_giga::autobahn::Alloc;
 use seth_giga::block::{admission_base_fee, scheduled_base_fees};
+use seth_pq::session;
 use seth_rpc::Decoded;
 use seth_state_layout::flat::{self, AccountRow};
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX};
@@ -464,6 +465,34 @@ pub struct Gate {
     pub recovering: Arc<Recovering>,
 }
 
+/// The commitments this node took for its lane of late, so that it carries
+/// one a sender and sequence number before the first is in the state.
+#[derive(Default)]
+struct Committed(Mutex<HashMap<(Address, u32), u64>>);
+
+static COMMITTED: LazyLock<Committed> = LazyLock::new(Committed::default);
+
+impl Committed {
+    /// How many blocks a commitment taken is remembered for.
+    const KEPT: u64 = 64;
+
+    /// Whether this is the first commitment of `sender` to `seq` taken
+    /// since the block before `next`, less [`Self::KEPT`].
+    fn first(&self, sender: Address, seq: u32, next: u64) -> bool {
+        let mut taken = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if taken.len() >= 1 << 20 {
+            taken.retain(|_, at| *at + Self::KEPT > next);
+        }
+        match taken.get(&(sender, seq)) {
+            Some(at) if *at + Self::KEPT > next => false,
+            _ => {
+                taken.insert((sender, seq), next);
+                true
+            }
+        }
+    }
+}
+
 /// Submitted transactions waiting for their senders to be recovered on the
 /// bulk-priority pool that recovers the senders of roads. Each pool job
 /// recovers one submission, and at most one job per thread waits in the pool,
@@ -659,6 +688,11 @@ impl seth_rpc::Admission for Gate {
     fn balance(&self, address: Address) -> Result<U256, StateReadError> {
         self.balance_in(&self.published.load(), address)
     }
+
+    fn session_key(&self, sender: &[u8; 20]) -> Option<([u8; 32], [u8; 32])> {
+        let node = self.validator.as_ref()?;
+        Some((node.consensus_key(), node.session_admission_key(sender)))
+    }
 }
 
 impl Gate {
@@ -725,8 +759,64 @@ impl Gate {
         Ok(hash)
     }
 
+    /// Queues a session commitment or reveal for `node`'s lane if the next
+    /// block would take it: no lane carries one that does nothing.
+    fn session(&self, node: &Node, mut raw: Vec<u8>, tx: &DecodedTx) -> Result<[u8; 32], String> {
+        let view = self.published.load();
+        let registry = |slot: U256| view.registry(slot);
+        let mut block = session::Block::new(&self.evm.pq, self.evm.chain_id, view.next, &registry)
+            .map_err(|_| "reading the state database")?;
+        let refused = |reject: session::Reject| format!("unauthorized: {reject:?}");
+        let gas = match &tx.auth {
+            Auth::Commit(commit) => {
+                // Only the sender has the key of this tag, so nobody else
+                // fills the lane's budget with its numbers.
+                let (carried, tag) = session::submitted(&raw).ok_or("no admission tag")?;
+                let key = node.session_admission_key(&tx.sender);
+                if session::admission_tag(&key, carried) != tag {
+                    return Err("unauthorized: wrong admission tag".into());
+                }
+                let commit = session::Commit {
+                    lane: node.session_lane(),
+                    ..**commit
+                };
+                let taken = block.commit(&commit);
+                taken
+                    .map_err(|_| "reading the state database")?
+                    .map_err(refused)?;
+                if !COMMITTED.first(commit.sender, commit.seq, view.next) {
+                    return Err(refused(session::Reject::Duplicate));
+                }
+                raw.truncate(session::COMMIT_LEN);
+                0
+            }
+            Auth::Reveal(reveal) => {
+                let run = block.reveal(reveal);
+                let run = run
+                    .map_err(|_| "reading the state database")?
+                    .map_err(refused)?;
+                let gas = |body: &session::Revealed| {
+                    session::Body::decode(&body.body).map_or(0, |body| body.fees.gas_limit)
+                };
+                run.iter().map(gas).fold(0u64, u64::saturating_add)
+            }
+            _ => return Err("a revealed body is not submitted".into()),
+        };
+        let hash = keccak256(&raw).0;
+        match node.submit_session(raw, gas) {
+            true => Ok(hash),
+            false => Err(FULL.into()),
+        }
+    }
+
     /// Puts `tx`, which is `raw` checked for this node's lane, in `node`'s pool.
     fn pool(&self, node: &Node, raw: Vec<u8>, tx: DecodedTx) -> Result<[u8; 32], String> {
+        if matches!(
+            tx.auth,
+            Auth::Commit(_) | Auth::Reveal(_) | Auth::Session(..)
+        ) {
+            return self.session(node, raw, &tx);
+        }
         check_tx(&tx, &self.env())?;
         match tx.auth {
             Auth::Classical => {}

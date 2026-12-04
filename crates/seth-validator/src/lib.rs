@@ -12,6 +12,7 @@ pub mod node;
 pub mod persisted;
 pub mod persister;
 pub mod served;
+pub mod session;
 pub mod stats;
 
 use seth_p2p::autobahn::{Hash, PublicKey, Signature};

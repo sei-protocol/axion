@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 use seth_p2p::verify::Committee;
 use seth_pq::mac::{self, Profile, Validator};
-use seth_pq::{sip5, Spec};
+use seth_pq::{session, sip5, Spec};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +19,19 @@ struct File {
     max_auth_bytes_per_block: Option<u64>,
     governor: Option<String>,
     mac: Option<Mac>,
+    session: Option<Session>,
+}
+
+/// What differs from [`session::Params`]' defaults.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Session {
+    /// `blake3` or `sha3`.
+    hash: Option<String>,
+    window: Option<u32>,
+    ttl: Option<u64>,
+    lane_budget: Option<u64>,
+    max_steps_per_block: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +78,23 @@ pub fn install(path: &Path, committee: &Committee) -> Result<Spec, String> {
     if let Some(governor) = file.governor {
         let governor = governor.strip_prefix("0x").unwrap_or(&governor);
         hex::decode_to_slice(governor, &mut spec.governor).map_err(|e| format!("governor: {e}"))?;
+    }
+    if let Some(file) = file.session {
+        let session = &mut spec.session;
+        session.hash = match file.hash.as_deref() {
+            None | Some("blake3") => session::Hash::Blake3,
+            Some("sha3") => session::Hash::Sha3,
+            Some(other) => return Err(format!("session: unknown hash {other}")),
+        };
+        session.window = file.window.unwrap_or(session.window);
+        session.ttl = file.ttl.unwrap_or(session.ttl);
+        session.lane_budget = file.lane_budget.unwrap_or(session.lane_budget);
+        session.max_steps_per_block = file
+            .max_steps_per_block
+            .unwrap_or(session.max_steps_per_block);
+        if session.window == 0 || session.ttl == 0 {
+            return Err("session: window and ttl must be positive".into());
+        }
     }
     let mut validators = Vec::new();
     if let Some(mac) = file.mac {

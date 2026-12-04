@@ -171,6 +171,11 @@ pub trait Admission: Send + Sync {
     fn pending_nonce(&self, sender: &[u8; 20]) -> Result<u64, StateReadError>;
     /// The balance an account reads as, [`Chain::absent`] included.
     fn balance(&self, address: Address) -> Result<U256, StateReadError>;
+    /// This validator's consensus key and the key of the admission tags of
+    /// `sender`'s session commitments here, if it takes any.
+    fn session_key(&self, _sender: &[u8; 20]) -> Option<([u8; 32], [u8; 32])> {
+        None
+    }
 }
 
 /// A block a chain lends for a read: borrowed from it, or shared with a
@@ -708,11 +713,12 @@ fn balance(chain: &dyn Chain, address: Address) -> Result<U256, StateReadError> 
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMethodError> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 22] = [
+    let methods: [(&'static str, Method); 23] = [
         ("sei_getPQBinding", pq::binding),
         ("sei_getPQAuthorizationMode", pq::mode),
         ("sei_getPQParameters", pq::parameters),
         ("sei_getMACParameters", pq::mac_parameters),
+        ("sei_getSession", pq::session),
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
@@ -882,6 +888,23 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
             }
             _ => transaction_count_of(rpc, args).await,
         }
+    })?;
+    module.register_async_method("sei_sessionHello", |params, rpc, _| async move {
+        let args = args(&params);
+        let sender = address(arg(&args, 0)?)?;
+        if let Some(answer) = rpc
+            .ask_owner(&sender, "sei_sessionHello", args.clone())
+            .await
+        {
+            return answer;
+        }
+        let keys = rpc.admission.as_ref().and_then(|a| a.session_key(&sender));
+        let keys = keys.ok_or_else(|| failed("this node takes no session commitments"))?;
+        let signature = bytes(arg(&args, 1)?)?;
+        read(rpc, move |chain| {
+            pq::session_hello(chain, sender, keys, &signature)
+        })
+        .await
     })?;
     module.register_async_method("eth_getBalance", |params, rpc, _| async move {
         let args = args(&params);

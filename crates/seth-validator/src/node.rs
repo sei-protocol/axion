@@ -435,6 +435,7 @@ pub struct Node {
     served_changed: watch::Sender<u64>,
     /// The MAC fast path, once the network's parameters enable it.
     mac: OnceLock<Arc<Certifier>>,
+    sessions: crate::session::Queue,
     limits: Limits,
 }
 
@@ -891,6 +892,7 @@ impl Node {
             committee,
             mempool: Mutex::new(Mempool::new(cfg.limits, cfg.mempool)),
             mac: OnceLock::new(),
+            sessions: Default::default(),
             limits: cfg.limits,
             blocks: Mutex::new(blocks),
             stats: Stats::default(),
@@ -1588,6 +1590,7 @@ impl Node {
                 let st = &mut *guard;
                 let mut mempool = self.lock_mempool();
                 let bundles = self.mac.get().is_some_and(|mac| mac.has_ready());
+                let bundles = bundles || self.sessions.has_ready();
                 if ticked
                     && (!mempool.is_empty() || bundles)
                     && st.epoch.committee.member(&self.key).is_some()
@@ -1599,6 +1602,7 @@ impl Node {
                     if let Some(mac) = self.mac.get() {
                         self.add_bundles(mac, &mut payload);
                     }
+                    self.add_sessions(&mut payload);
                     let block = st.lanes.produce(payload).map_err(other)?;
                     let header = block.msg.as_ref().and_then(|b| b.header.as_ref());
                     let n = header.and_then(|h| h.block_number).unwrap_or_default();
@@ -1664,6 +1668,50 @@ impl Node {
         payload.total_gas_estimated = Some(estimated.saturating_add(gas));
         bundles.append(&mut payload.txs);
         payload.txs = bundles;
+    }
+
+    /// Puts the session commitments and reveals that wait and fit at the
+    /// front of `payload`.
+    fn add_sessions(&self, payload: &mut Payload) {
+        let bytes: usize = payload.txs.iter().map(Vec::len).sum();
+        let wanted = payload.total_gas_wanted.unwrap_or_default();
+        let (mut sessions, gas) = self.sessions.take_ready(
+            MAX_TXS.saturating_sub(payload.txs.len()),
+            MAX_TXS_BYTES.saturating_sub(bytes),
+            self.limits.gas_wanted.saturating_sub(wanted),
+        );
+        if sessions.is_empty() {
+            return;
+        }
+        let estimated = payload.total_gas_estimated.unwrap_or_default();
+        payload.total_gas_wanted = Some(wanted.saturating_add(gas));
+        payload.total_gas_estimated = Some(estimated.saturating_add(gas));
+        sessions.append(&mut payload.txs);
+        payload.txs = sessions;
+    }
+
+    /// Queues a session commitment or reveal for this member's lane, with
+    /// the gas the bodies it reveals declare. False if the queue is full.
+    pub fn submit_session(&self, raw: Vec<u8>, gas: u64) -> bool {
+        self.sessions.submit(raw, gas)
+    }
+
+    /// What this member's lane is in the set of commitments in waiting.
+    pub fn session_lane(&self) -> u64 {
+        seth_pq::session::lane_key(&self.key)
+    }
+
+    /// This member's consensus key.
+    pub fn consensus_key(&self) -> [u8; 32] {
+        self.key
+    }
+
+    /// The key of the admission tags of `sender`'s commitments here.
+    pub fn session_admission_key(&self, sender: &[u8; 20]) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new_derive_key("seth session admission key v1");
+        hasher.update(&self.seed);
+        hasher.update(sender);
+        *hasher.finalize().as_bytes()
     }
 
     /// Turns on the MAC fast path for `committee` under `profile`, if this

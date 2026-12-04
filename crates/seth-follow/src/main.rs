@@ -849,7 +849,16 @@ fn road_block(road: RoadBlock) -> Result<Block> {
     let txs = road
         .blocks
         .into_iter()
-        .flat_map(|b| b.payload.map(|p| p.txs).unwrap_or_default())
+        .flat_map(|b| {
+            // A session commitment is counted against the lane it came by.
+            let lane = b.header.and_then(|h| h.lane_id?.validator?.ed25519);
+            let lane = seth_pq::session::lane_key(lane.as_deref().unwrap_or_default());
+            let mut txs = b.payload.map(|p| p.txs).unwrap_or_default();
+            for raw in &mut txs {
+                seth_pq::session::in_lane(raw, lane);
+            }
+            txs
+        })
         .collect();
     let txs = pq::expand(txs);
     Ok(Block {

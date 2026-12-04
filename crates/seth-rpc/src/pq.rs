@@ -113,3 +113,41 @@ pub(crate) fn mac_parameters(node: &dyn Chain, _: &[Value]) -> RpcResult {
         "validators": validators,
     }))
 }
+
+/// `Session[address]`, or `null` if the account never opened one.
+pub(crate) fn session(node: &dyn Chain, args: &[Value]) -> RpcResult {
+    let account = Address::from(address(arg(args, 0)?)?);
+    head_state(node, args.get(1))?;
+    let found = seth_pq::session::session(&Head(node), account).map_err(state_failed)?;
+    Ok(found.map_or(Value::Null, |session| {
+        json!({
+            "open": session.open,
+            "sid": quantity(session.sid),
+            "index": quantity(session.index),
+            "end": quantity(session.end),
+            "expiry": quantity(session.expiry),
+            "migrationNonce": quantity(session.migration_nonce),
+            "anchor": data(&session.anchor),
+        })
+    }))
+}
+
+/// Gives `sender` the key of its admission tags at this validator, whose
+/// consensus key and that key are `keys`, if its binding signed for it.
+/// PINNED: the key crosses the RPC's transport in the clear; a network
+/// would encapsulate it to a key of the account's.
+pub(crate) fn session_hello(
+    node: &dyn Chain,
+    sender: [u8; 20],
+    (validator, key): ([u8; 32], [u8; 32]),
+    signature: &[u8],
+) -> RpcResult {
+    let sender = Address::from(sender);
+    let binding = registry::binding(&Head(node), sender).map_err(state_failed)?;
+    let binding = binding.ok_or_else(|| crate::failed("the account has no binding"))?;
+    let message = seth_pq::session::hello_message(node.chain().chain_id, sender, &validator);
+    if !seth_pq::sip5::verify(binding.alg_id, &binding.pk, &message, signature) {
+        return Err(crate::failed("the binding did not sign the hello"));
+    }
+    Ok(json!({ "validator": data(&validator), "key": data(&key) }))
+}

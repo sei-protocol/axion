@@ -39,6 +39,9 @@ pub const SESSION_ADMIT_TAG: &[u8; 17] = b"SEI_SESS_ADMIT_V1";
 pub const G_SESSION_SEQ: u64 = 2_000;
 pub const COMMIT_LEN: usize = 73;
 pub const MAC_LEN: usize = 16;
+/// A commitment with its admission tag.
+pub const SUBMITTED_LEN: usize = COMMIT_LEN + MAC_LEN;
+pub const SESSION_HELLO_TAG: &[u8; 17] = b"SEI_SESS_HELLO_V1";
 
 /// The hash the chain, the MAC and the body hash are built from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -287,10 +290,12 @@ impl Commit {
         out
     }
 
-    /// Decodes what follows the type byte, with or without the lane.
+    /// Decodes what follows the type byte: a commitment as a lane carries
+    /// it, with the lane after it as a road's executor has it, or with the
+    /// admission tag after it as a wallet submits it.
     pub fn decode(buf: &[u8]) -> Result<Self, Reject> {
         let lane = match buf.len() + 1 {
-            COMMIT_LEN => 0,
+            COMMIT_LEN | SUBMITTED_LEN => 0,
             len if len == COMMIT_LEN + 8 => u64::from_be_bytes(tail(buf)),
             _ => return Err(Reject::Malformed),
         };
@@ -304,13 +309,31 @@ impl Commit {
     }
 }
 
+/// Splits a commitment as submitted into what a lane carries and its
+/// admission tag.
+pub fn submitted(raw: &[u8]) -> Option<(&[u8], [u8; MAC_LEN])> {
+    (raw.len() == SUBMITTED_LEN).then(|| (&raw[..COMMIT_LEN], tail(raw)))
+}
+
+/// What an account signs with its SIP-5 key to be given the key of its
+/// admission tags at the validator `validator`.
+pub fn hello_message(chain_id: u64, sender: Address, validator: &[u8; 32]) -> B256 {
+    let mut preimage = SESSION_HELLO_TAG.to_vec();
+    preimage.extend_from_slice(&chain_id.to_be_bytes());
+    preimage.extend_from_slice(sender.as_slice());
+    preimage.extend_from_slice(validator);
+    keccak256(preimage)
+}
+
 fn tail<const N: usize>(buf: &[u8]) -> [u8; N] {
     buf[buf.len() - N..].try_into().expect("long enough")
 }
 
-/// Appends `lane` to `raw` if it is a commitment as a lane carries it.
+/// Marks `raw`, if it is a commitment, as carried by `lane`, whatever
+/// followed it there.
 pub fn in_lane(raw: &mut Vec<u8>, lane: u64) {
-    if raw.first() == Some(&SESSION_COMMIT_TX_TYPE) && raw.len() == COMMIT_LEN {
+    if raw.first() == Some(&SESSION_COMMIT_TX_TYPE) && raw.len() >= COMMIT_LEN {
+        raw.truncate(COMMIT_LEN);
         raw.extend_from_slice(&lane.to_be_bytes());
     }
 }
@@ -1172,6 +1195,16 @@ mod tests {
         in_lane(&mut laned, 9);
         assert_eq!(Commit::decode(&laned[1..]), Ok(on(9, commit)));
         assert_eq!(Commit::decode(&raw[1..70]), Err(Reject::Malformed));
+        // A lane cannot pass its commitments off as another's.
+        in_lane(&mut laned, 4);
+        assert_eq!(Commit::decode(&laned[1..]), Ok(on(4, commit)));
+        let mut tagged = raw.clone();
+        tagged.extend_from_slice(&admission_tag(&[5; 32], &raw));
+        assert_eq!(Commit::decode(&tagged[1..]), Ok(commit));
+        assert_eq!(
+            submitted(&tagged),
+            Some((&raw[..], admission_tag(&[5; 32], &raw)))
+        );
         let revealed = reveal(&chain, 3, &[(1, body(1)), (3, Bytes::new())]);
         assert_eq!(
             Reveal::decode(&revealed.encode()[1..]),

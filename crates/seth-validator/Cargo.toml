@@ -6,6 +6,7 @@ license.workspace = true
 description = "What a Seth node needs to sign as a Giga committee member"
 
 [dependencies]
+blake3.workspace = true
 alloy-primitives.workspace = true
 base64 = "=0.22.1"
 prost = "=0.13.5"

@@ -3,8 +3,9 @@
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use k256::ecdsa::SigningKey;
 use seth_pq::sip5::{
-    pq_address, recover, Binding, Check, CreatePqAccountTx, Fees, Mode, NewKey, Parties, PqAuthTx,
-    PqSigner, Reject, SetPqKeyTx, DUAL, ML_DSA_44_ID, NO_CUTOFF, SOLO,
+    self, pq_address, recover, Binding, Check, CreatePqAccountTx, Fees, Mode, NewKey, Parties,
+    PqAuthTx, PqSigner, Reject, SetPqKeyTx, DUAL, ML_DSA_44_ID, NO_CUTOFF, SLH_DSA_SHA2_128S_ID,
+    SOLO,
 };
 
 /// A classical account.
@@ -384,4 +385,45 @@ fn a_creation_proves_its_key_and_derives_distinct_candidates() {
     let mut checks = Vec::new();
     let result = salted.validate(&parties(12, NO_CUTOFF, None), &mut checks);
     assert_eq!(verified(result, &checks), Err(Reject::BadProofOfPossession));
+}
+
+#[test]
+fn an_slh_dsa_key_signs_under_its_own_identifier() {
+    let (slh, ml_dsa) = (
+        PqSigner::slh_from_seed(&[2; 32]),
+        PqSigner::from_seed(&[2; 32]),
+    );
+    assert_eq!((slh.alg_id, slh.pk.len()), (SLH_DSA_SHA2_128S_ID, 32));
+    assert_eq!(slh.pk, PqSigner::slh_from_seed(&[2; 32]).pk);
+    assert_eq!(slh.address(), pq_address(SLH_DSA_SHA2_128S_ID, &slh.pk));
+    let message = B256::repeat_byte(7);
+    let signature = slh.sign(&message);
+    assert_eq!(signature.len(), 7_856);
+    assert!(sip5::verify(slh.alg_id, &slh.pk, &message, &signature));
+    assert!(!sip5::verify(
+        slh.alg_id,
+        &slh.pk,
+        &B256::repeat_byte(8),
+        &signature
+    ));
+    // Neither algorithm takes the other's keys or signatures.
+    assert!(!sip5::verify(ML_DSA_44_ID, &slh.pk, &message, &signature));
+    assert!(!sip5::verify(
+        slh.alg_id,
+        &slh.pk,
+        &message,
+        &ml_dsa.sign(&message)
+    ));
+    assert!(!sip5::verify(0x03, &slh.pk, &message, &signature));
+    // A transaction carries a signature of either length and no other.
+    let mut tx = PqAuthTx {
+        sender: slh.address(),
+        alg_id: slh.alg_id,
+        ..Default::default()
+    };
+    tx.pq_signature = slh.sign(&tx.message());
+    let raw = tx.encode();
+    assert_eq!(PqAuthTx::decode(&raw[1..]).unwrap(), tx);
+    tx.pq_signature = vec![0; 7_855].into();
+    assert!(PqAuthTx::decode(&tx.encode()[1..]).is_err());
 }

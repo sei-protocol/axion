@@ -784,7 +784,7 @@ pub async fn run(load: Load) -> Result<Value, String> {
             }
             // Too fast from the first step: climb down instead.
             (false, None) if rate > MIN_RATE => {
-                rate = (rate / 2).max(MIN_RATE);
+                rate = (rate * 2 / 3).max(MIN_RATE);
                 continue;
             }
             (false, _) => {}

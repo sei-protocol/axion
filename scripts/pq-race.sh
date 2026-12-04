@@ -11,7 +11,7 @@
 #   RACE_STEP_SECS=20                 each step of the climb to saturation
 #   RACE_RATE=500                     the first step's tx/s
 #   RACE_ACCOUNTS=2000
-#   RACE_SLH_SECS=30 RACE_SLH_STEP_SECS=5 RACE_SLH_RATE=300 RACE_SLH_NS=6
+#   RACE_SLH_SECS=30 RACE_SLH_STEP_SECS=4 RACE_SLH_RATE=450 RACE_SLH_NS=6
 #                                     the same for sip5-slh, whose load costs
 #                                     about a core-second to sign per tx
 #   RACE_BASELINE=origin/main
@@ -27,8 +27,8 @@ step_secs=${RACE_STEP_SECS:-20}
 rate=${RACE_RATE:-500}
 accounts=${RACE_ACCOUNTS:-2000}
 slh_secs=${RACE_SLH_SECS:-30}
-slh_step_secs=${RACE_SLH_STEP_SECS:-5}
-slh_rate=${RACE_SLH_RATE:-300}
+slh_step_secs=${RACE_SLH_STEP_SECS:-4}
+slh_rate=${RACE_SLH_RATE:-450}
 slh_ns=${RACE_SLH_NS:-6}
 baseline=${RACE_BASELINE:-origin/main}
 work=$root/target/pq-race

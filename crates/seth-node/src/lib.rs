@@ -240,7 +240,7 @@ impl Node {
             },
             txs,
         };
-        let output = execute_block_with(&self.engine, &mut self.state, &block, &self.chain)
+        let mut output = execute_block_with(&self.engine, &mut self.state, &block, &self.chain)
             .map_err(|e| format!("block {number}: {e:?}"))?;
         let mut header = Vec::new();
         header.extend_from_slice(&self.head.hash);

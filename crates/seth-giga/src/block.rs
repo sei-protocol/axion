@@ -6,8 +6,8 @@ use rayon::prelude::*;
 use rayon::ThreadPool;
 use seth_engine::{Engine, Natives, NoNatives};
 use seth_executor::{
-    decode_block_with, plan_decoded, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
-    FlatState, Path, Pending, Planned, RowChange, SpecId, View,
+    decode_block_with, plan_decoded, session, AccountInfo, BlockError, BlockOutput, ChainSpec,
+    DecodedTx, FlatState, Path, Pending, Planned, RowChange, SpecId, View,
 };
 use seth_gov::Governance;
 use seth_ordering::{order, Ordered, Removed, TxMeta};
@@ -266,14 +266,18 @@ fn plan_on(
             .as_ref()
             .and_then(|e| e.closing_epoch(block.height)),
     };
+    let absent = network
+        .missing_account_balance
+        .map(AccountInfo::from_balance);
+    // The bodies session reveals run are ordered with the rest.
+    let mut sessions = session::expand(&network.evm, block.height, &mut txs, &state)
+        .map_err(|e| internal(e.to_string()))?;
     let Ordered {
         txs: order,
         removed,
     } = canonical_order(&txs, base_fee, state)?;
     arrange(&mut txs, &order);
-    let absent = network
-        .missing_account_balance
-        .map(AccountInfo::from_balance);
+    sessions.origin = order.iter().map(|&at| sessions.origin[at]).collect();
     let genesis = Genesis {
         protocol_accounts: network.initial_height == Some(block.height),
         alloc: network
@@ -287,7 +291,7 @@ fn plan_on(
     } else {
         network.natives()
     };
-    let mut planned = plan_decoded(
+    let planned = plan_decoded(
         engine,
         natives,
         state,
@@ -295,11 +299,9 @@ fn plan_on(
         &context,
         &txs,
         &network.evm,
+        sessions,
     )
     .map_err(ExecuteError::Invalid)?;
-    for position in &mut planned.txs {
-        *position = order[*position];
-    }
     let base_fees = rules.schedule(&scheduled, planned.gas_used, network.gas_limit);
     let (legacy, staged) = rayon::join(
         || {
@@ -560,6 +562,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
             evm_lattice: seal.evm_lattice,
             writes: planned.writes,
             rejected: planned.rejected,
+            appended: planned.appended,
         },
         state_hash: seal.state_hash,
         bud_hash: seal.bud_hash,

@@ -12,6 +12,7 @@ use seth_executor::{
 };
 use seth_pq::mac::{self, MacSetupTx, MacTx, Profile};
 use seth_pq::registry::{REGISTRY, SET_CUTOFF};
+use seth_pq::session;
 use seth_pq::sip5::{
     CreatePqAccountTx, Fees, Mode, NewKey, PqAuthTx, PqSigner, Reject, SetPqKeyTx, DUAL,
     ML_DSA_44_ID, SLH_DSA_SHA2_128S_ID, SOLO,
@@ -669,4 +670,285 @@ fn a_block_bounds_its_authentication_bytes() {
         refusals(&output),
         [Refusal::Unauthorized(Reject::AuthBytes)]
     );
+}
+
+/// A wallet with a session: its account, its SIP-5 key and its chain.
+struct Wallet {
+    owner: Classical,
+    pq: PqSigner,
+    me: Address,
+    keys: session::Chain,
+}
+
+impl Wallet {
+    /// Binds a funded account and opens its first session, in blocks 1 and 2.
+    fn new(chain: &mut Chain) -> Self {
+        let (owner, pq) = (Classical::new(1), PqSigner::from_seed(&[2; 32]));
+        let me = owner.address();
+        chain.funded.insert(me);
+        chain.one(bind(&owner, &pq, 0, 1, SOLO)).unwrap();
+        let mut wallet = Self {
+            keys: Self::keys(me, 1, 7),
+            owner,
+            pq,
+            me,
+        };
+        chain.one(wallet.open(1, 1, 7, 0)).unwrap();
+        wallet.keys = Self::keys(me, 1, 7);
+        wallet
+    }
+
+    fn keys(me: Address, sid: u32, seed: u8) -> session::Chain {
+        let domain = session::Domain {
+            chain_id: CHAIN_ID,
+            sender: me,
+            sid,
+        };
+        session::Chain::new(session::Hash::Blake3, domain, [seed; 32], 32, 8)
+    }
+
+    /// The transaction that opens session `sid` under `seed`.
+    fn open(&self, nonce: u64, sid: u32, seed: u8, migration_nonce: u64) -> Vec<u8> {
+        let open = session::Open {
+            anchor: Self::keys(self.me, sid, seed).anchor(),
+            length: 32,
+            expiry: 10_000,
+            migration_nonce,
+        };
+        let mut tx = PqAuthTx {
+            fees: Fees {
+                gas_limit: GAS + open.gas(),
+                ..fees(nonce)
+            },
+            to: REGISTRY.into(),
+            data: open.encode().into(),
+            sender: self.me,
+            alg_id: self.pq.alg_id,
+            ..Default::default()
+        };
+        tx.pq_signature = self.pq.sign(&tx.message());
+        tx.encode()
+    }
+
+    /// The body that sends `value` to `to`.
+    fn body(nonce: u64, to: Address, value: u64) -> Bytes {
+        let body = session::Body {
+            fees: fees(nonce),
+            to: to.into(),
+            value: U256::from(value),
+            ..Default::default()
+        };
+        body.encode().into()
+    }
+
+    fn reveal(&self, m: u32, bodies: &[(u32, Bytes)]) -> Vec<u8> {
+        let reveal = session::Reveal {
+            sender: self.me,
+            m,
+            key: self.keys.key(m),
+            bodies: bodies.to_vec(),
+        };
+        reveal.encode()
+    }
+}
+
+fn session_of(chain: &Chain, address: Address) -> session::Session {
+    let read = |slot: U256| {
+        let word = chain
+            .state
+            .storage(&REGISTRY.into_array(), &slot.to_be_bytes());
+        word.map(U256::from_be_bytes)
+    };
+    session::session(&read, address).unwrap().unwrap()
+}
+
+#[test]
+fn a_session_runs_what_it_committed_once_revealed() {
+    let mut chain = Chain::new(spec(), &[]);
+    let wallet = Wallet::new(&mut chain);
+    let to = Address::repeat_byte(9);
+    let bodies = [(1, Wallet::body(2, to, 5)), (2, Wallet::body(3, to, 6))];
+    let commits = bodies
+        .iter()
+        .map(|(seq, body)| wallet.keys.commit(*seq, body).encode());
+    // The commitments run nothing, and are in the state the block hashes.
+    let before = chain.state.checksum();
+    let output = chain.block(commits.collect());
+    assert!(output.receipts.is_empty() && output.rejected.is_empty());
+    assert_ne!(output.evm_lattice, before);
+    assert_eq!(chain.balance(to), U256::ZERO);
+    // A classical transaction rides with the reveal, and the bodies are
+    // the block's transactions after it.
+    let other = Classical::new(5);
+    chain.funded.insert(other.address());
+    let reveal = wallet.reveal(2, &bodies);
+    let mut txs = vec![reveal, other.send(0, to, 1, vec![])];
+    let mut output = chain.block(txs.clone());
+    assert_eq!(output.txs, [1, 2, 3]);
+    assert!(output.receipts.iter().all(|receipt| receipt.status));
+    assert_eq!(chain.balance(to), U256::from(12));
+    let executed = output.take_executed(&mut txs);
+    let first = session::executed(wallet.me, 1, 1, &bodies[0].1);
+    assert_eq!(executed[1], first);
+    assert_eq!(output.receipts[1].tx_hash, keccak256(&first).0);
+    assert_eq!(output.receipts[1].sender, wallet.me.into_array());
+    let session = session_of(&chain, wallet.me);
+    assert_eq!((session.index, session.anchor), (2, wallet.keys.key(2)));
+    // Neither the reveal again nor a body a lane carries runs anything.
+    let forged = session::executed(wallet.me, 1, 3, &Wallet::body(4, to, 500));
+    let output = chain.block(vec![wallet.reveal(2, &bodies), forged]);
+    assert!(output.receipts.is_empty());
+    assert_eq!(chain.balance(to), U256::from(12));
+}
+
+#[test]
+fn a_valid_reveal_advances_the_anchor_whatever_its_bodies_do() {
+    let mut chain = Chain::new(spec(), &[]);
+    let wallet = Wallet::new(&mut chain);
+    let to = Address::repeat_byte(9);
+    // A nonce the account is not at, more than it has, bytes that are no
+    // transaction, a transaction of another chain, and a no-op.
+    let mut elsewhere = session::Body {
+        fees: fees(2),
+        to: to.into(),
+        ..Default::default()
+    };
+    elsewhere.fees.chain_id = 1;
+    let bodies = [
+        (1, Wallet::body(7, to, 5)),
+        (2, Wallet::body(2, to, u64::MAX)),
+        (3, Bytes::from_static(b"not a transaction")),
+        (4, Bytes::from(elsewhere.encode())),
+        (5, Bytes::new()),
+    ];
+    let commits = bodies
+        .iter()
+        .map(|(seq, body)| wallet.keys.commit(*seq, body).encode());
+    chain.block(commits.collect());
+    let output = chain.block(vec![wallet.reveal(5, &bodies)]);
+    assert_eq!(chain.balance(to), U256::ZERO);
+    assert_eq!(output.receipts.iter().filter(|r| r.status).count(), 0);
+    assert_eq!(session_of(&chain, wallet.me).index, 5);
+    // None of them can be revealed again once the account could pay.
+    let output = chain.block(vec![wallet.reveal(5, &bodies)]);
+    assert!(output.receipts.is_empty());
+    assert_eq!(chain.state.nonce(&wallet.me.into_array()).unwrap(), 2);
+}
+
+#[test]
+fn opening_a_session_takes_the_binding_and_its_gas() {
+    let mut chain = Chain::new(spec(), &[]);
+    let wallet = Wallet::new(&mut chain);
+    // Signed for another migration nonce than the binding's.
+    let stale = chain.one(wallet.open(2, 2, 8, 1));
+    assert_eq!(stale, Err(Reject::Session(session::Reject::MigrationNonce)));
+    let open = session::Open {
+        anchor: [1; 32],
+        length: 32,
+        expiry: 10_000,
+        migration_nonce: 0,
+    };
+    let sign = |data: Vec<u8>, gas_limit: u64| {
+        let mut tx = PqAuthTx {
+            fees: Fees {
+                gas_limit,
+                ..fees(2)
+            },
+            to: REGISTRY.into(),
+            data: data.into(),
+            sender: wallet.me,
+            alg_id: wallet.pq.alg_id,
+            ..Default::default()
+        };
+        tx.pq_signature = wallet.pq.sign(&tx.message());
+        tx.encode()
+    };
+    let cheap = chain.one(sign(open.encode(), 40_000));
+    assert_eq!(cheap, Err(Reject::GasFloor));
+    let long = session::Open {
+        length: spec().session.max_len + 1,
+        ..open
+    };
+    let refused = chain.one(sign(long.encode(), 100_000_000));
+    assert_eq!(refused, Err(Reject::Session(session::Reject::Open)));
+    let short = chain.one(sign(open.encode()[..40].to_vec(), GAS));
+    assert_eq!(short, Err(Reject::Session(session::Reject::Malformed)));
+    assert_eq!(session_of(&chain, wallet.me).sid, 1);
+    // One whose transaction is not the account's signs nothing.
+    let other = Classical::new(5);
+    chain.funded.insert(other.address());
+    chain.block(vec![other.send(0, REGISTRY, 0, open.encode())]);
+    assert_eq!(session_of(&chain, wallet.me).sid, 1);
+}
+
+#[test]
+fn a_rotation_voids_the_session() {
+    let mut chain = Chain::new(spec(), &[]);
+    let wallet = Wallet::new(&mut chain);
+    let to = Address::repeat_byte(9);
+    let bodies = [(1, Wallet::body(3, to, 5))];
+    chain.block(vec![wallet.keys.commit(1, &bodies[0].1).encode()]);
+    let new = PqSigner::from_seed(&[3; 32]);
+    // The reveal in the block of the rotation is still the old binding's.
+    chain
+        .one(rotate(wallet.me, &wallet.pq, &new, 2, 1))
+        .unwrap();
+    let session = session_of(&chain, wallet.me);
+    assert!(!session.open && session.anchor == [0; 32]);
+    let output = chain.block(vec![wallet.reveal(1, &bodies)]);
+    assert!(output.receipts.is_empty());
+    assert_eq!(chain.balance(to), U256::ZERO);
+    // The old key opens nothing either; the new one does.
+    let old = chain.one(wallet.open(3, 2, 8, 0));
+    assert_eq!(old, Err(Reject::Session(session::Reject::MigrationNonce)));
+    let rotated = Wallet {
+        pq: new,
+        owner: Classical::new(1),
+        me: wallet.me,
+        keys: Wallet::keys(wallet.me, 2, 8),
+    };
+    assert_eq!(rotated.owner.address(), wallet.me);
+    chain.one(rotated.open(3, 2, 8, 1)).unwrap();
+    assert!(session_of(&chain, wallet.me).open);
+}
+
+/// Re-anchoring races what is in flight: a reveal ordered in the block of
+/// the new anchor still runs, a commitment in it and everything after is
+/// the old window's and never runs, and the old seed spends nothing.
+#[test]
+fn a_new_anchor_cuts_the_old_window_off() {
+    let mut chain = Chain::new(spec(), &[]);
+    let mut wallet = Wallet::new(&mut chain);
+    let to = Address::repeat_byte(9);
+    let bodies = [
+        (1, Wallet::body(3, to, 5)),
+        (2, Wallet::body(4, to, 6)),
+        (3, Wallet::body(4, to, 7)),
+    ];
+    let commit =
+        |wallet: &Wallet, at: usize| wallet.keys.commit(bodies[at].0, &bodies[at].1).encode();
+    chain.block(vec![commit(&wallet, 0), commit(&wallet, 1)]);
+    // The new anchor, the reveal of 1 and the commitment of 3 in one block.
+    let output = chain.block(vec![
+        commit(&wallet, 2),
+        wallet.open(2, 2, 8, 0),
+        wallet.reveal(1, &bodies[..1]),
+    ]);
+    assert_eq!(output.receipts.len(), 2);
+    assert_eq!(chain.balance(to), U256::from(5));
+    let session = session_of(&chain, wallet.me);
+    assert_eq!((session.sid, session.index), (2, 0));
+    // The old seed is leaked: its reveals of what was in flight, and of
+    // anything forged with it, are refused.
+    let forged = (3, Wallet::body(4, to, 500));
+    chain.block(vec![wallet.keys.commit(3, &forged.1).encode()]);
+    for reveal in [wallet.reveal(2, &bodies[..2]), wallet.reveal(3, &[forged])] {
+        assert!(chain.block(vec![reveal]).receipts.is_empty());
+    }
+    assert_eq!(chain.balance(to), U256::from(5));
+    // The wallet commits what was in flight again under the new anchor.
+    wallet.keys = Wallet::keys(wallet.me, 2, 8);
+    chain.block(vec![wallet.keys.commit(1, &bodies[1].1).encode()]);
+    chain.block(vec![wallet.reveal(1, &[(1, bodies[1].1.clone())])]);
+    assert_eq!(chain.balance(to), U256::from(11));
 }

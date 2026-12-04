@@ -14,6 +14,7 @@ use seth_evm_tx::{fund_created, Auth, DecodedTx};
 use seth_pq::mac;
 pub(crate) use seth_pq::registry::REGISTRY;
 use seth_pq::registry::{self, Writes, SET_CUTOFF};
+use seth_pq::session;
 use seth_pq::sip5::{Binding, Check, Mode, Parties, Reject};
 use seth_pq::Spec;
 
@@ -27,6 +28,7 @@ enum Effect {
     Create(Address, Binding),
     MacSetup,
     Cutoff(u64),
+    SessionOpen(session::Open),
 }
 
 /// A block's transactions after authorization.
@@ -97,7 +99,8 @@ impl<'a> Authorized<'a> {
             .iter()
             .map(|tx| {
                 let bytes = match &tx.auth {
-                    Auth::Classical | Auth::Mac(_) => 0,
+                    Auth::Classical | Auth::Mac(_) | Auth::Session(..) => 0,
+                    Auth::Commit(_) | Auth::Reveal(_) => 0,
                     Auth::Pq(tx) => tx.auth_bytes(),
                     Auth::SetKey(tx) => tx.auth_bytes(),
                     Auth::Create(tx) => tx.auth_bytes(),
@@ -135,7 +138,7 @@ impl<'a> Authorized<'a> {
                     created.insert(position, *address);
                     Some(*address)
                 }
-                Ok(Effect::MacSetup) => Some(Address::from(tx.sender)),
+                Ok(Effect::MacSetup | Effect::SessionOpen(_)) => Some(Address::from(tx.sender)),
                 _ => None,
             };
             if target.is_some_and(|target| !busy.insert(target)) {
@@ -234,9 +237,28 @@ impl<'a> Authorized<'a> {
                     Ok(Effect::None)
                 }
             }
-            Auth::Pq(pq) => floor(pq.gas_floor())
-                .and_then(|()| pq.authorize(sender_mode, binding.as_ref(), &mut checks))
-                .and_then(|()| verified(&checks, Effect::None)),
+            Auth::Pq(pq) => {
+                // A call of the registry that opens a session.
+                let open = match tx.to() == Some(REGISTRY.into_array()) {
+                    true => session::Open::decode(tx.input()),
+                    false => None,
+                };
+                let open = open.transpose().and_then(|open| {
+                    let Some(open) = open else {
+                        return Ok(None);
+                    };
+                    open.check(&self.spec.session, height, binding.as_ref())?;
+                    Ok(Some(open))
+                });
+                open.map_err(Reject::Session)
+                    .and_then(|open| {
+                        let extra = open.as_ref().map_or(0, session::Open::gas);
+                        floor(pq.gas_floor().saturating_add(extra))?;
+                        pq.authorize(sender_mode, binding.as_ref(), &mut checks)?;
+                        Ok(open.map_or(Effect::None, Effect::SessionOpen))
+                    })
+                    .and_then(|effect| verified(&checks, effect))
+            }
             Auth::SetKey(set) => {
                 let target = if set.address == sender {
                     binding.clone()
@@ -298,6 +320,11 @@ impl<'a> Authorized<'a> {
                 }
                 _ => Ok(Effect::None),
             },
+            // The reveal that ran it found the session live under a
+            // binding that still signs.
+            Auth::Session(..) => Ok(Effect::None),
+            // `session::expand` takes these out of a block before this.
+            Auth::Commit(_) | Auth::Reveal(_) => Err(Reject::Session(session::Reject::Malformed)),
         })
     }
 
@@ -386,6 +413,15 @@ impl<'a> Authorized<'a> {
                     let none = mac::Account::default();
                     registry::set_mac_account(&mut writes, *address, &none, Default::default());
                     mac::forget(address);
+                    // So was the session opened.
+                    if let Some(old) = session::session(&registry, *address)? {
+                        session::void(&mut writes, *address, &old);
+                    }
+                }
+                (Effect::SessionOpen(open), _) => {
+                    let sender = Address::from(tx.sender);
+                    let old = session::session(&registry, sender)?;
+                    session::open(&mut writes, sender, old.as_ref(), open);
                 }
                 (Effect::MacSetup, Auth::MacSetup(setup)) => {
                     let account = mac::Account {

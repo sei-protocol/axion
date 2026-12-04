@@ -22,6 +22,7 @@ use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, s
 use seth_types::{BlockContext, OrderedBlock};
 
 mod pq;
+pub mod session;
 
 pub use revm::state::{AccountInfo, Bytecode};
 pub use seth_engine::{NoNatives, Refusal, Rejection, SpecId, StateReadError};
@@ -997,11 +998,16 @@ pub struct BlockOutput {
     pub evm_lattice: [u8; 32],
     /// The transactions the block rejected without running them, in order.
     pub rejected: Vec<Rejected>,
+    /// The bodies the block's session reveals ran, which `txs` counts as
+    /// following the block's own transactions.
+    pub appended: Vec<Vec<u8>>,
 }
 
 impl BlockOutput {
-    /// Takes the executed transactions out of the block's `txs`, in receipt order.
-    pub fn take_executed<T: Default>(&self, txs: &mut [T]) -> Vec<T> {
+    /// Takes the executed transactions out of the block's `txs`, in receipt
+    /// order, with the bodies its session reveals ran among them.
+    pub fn take_executed(&mut self, txs: &mut Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        txs.append(&mut self.appended);
         self.txs
             .iter()
             .map(|&position| std::mem::take(&mut txs[position]))
@@ -1095,6 +1101,7 @@ pub fn execute_block_over(
         evm_lattice: state.checksum(),
         writes: planned.writes,
         rejected: planned.rejected,
+        appended: planned.appended,
     })
 }
 
@@ -1108,6 +1115,9 @@ pub struct Planned {
     pub writes: Vec<flat::Write>,
     /// The transactions the block rejected without running them, in order.
     pub rejected: Vec<Rejected>,
+    /// The bodies the block's session reveals ran, which `txs` counts as
+    /// following the block's own transactions.
+    pub appended: Vec<Vec<u8>>,
 }
 
 /// A transaction a block rejected without running it.
@@ -1129,7 +1139,8 @@ pub fn plan_block(
     block: &OrderedBlock,
     chain: &ChainSpec,
 ) -> Result<Planned, BlockError> {
-    let decoded = decode_block(&block.txs, chain)?;
+    let mut decoded = decode_block(&block.txs, chain)?;
+    let sessions = session::expand(chain, block.context.number, &mut decoded, &state.view())?;
     plan_decoded(
         engine,
         natives,
@@ -1138,6 +1149,7 @@ pub fn plan_block(
         &block.context,
         &decoded,
         chain,
+        sessions,
     )
 }
 
@@ -1198,7 +1210,9 @@ pub fn authorize(
 }
 
 /// Executes a block of transactions [`decode_block`] decoded on `state`
-/// without changing it.
+/// without changing it. `sessions` is what [`session::expand`] made of the
+/// block's session transactions, which `decoded` no longer holds.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_decoded(
     engine: &dyn Engine,
     natives: &dyn Natives,
@@ -1207,6 +1221,7 @@ pub fn plan_decoded(
     context: &BlockContext,
     decoded: &[DecodedTx],
     chain: &ChainSpec,
+    sessions: session::Sessions,
 ) -> Result<Planned, BlockError> {
     if context.gas_limit == 0 {
         return Err(BlockError::ZeroGasLimit);
@@ -1241,7 +1256,15 @@ pub fn plan_decoded(
             "engine returned the wrong number of outcomes".to_owned(),
         ));
     }
-    let (outcomes, registry) = authorized.finish(std::mem::take(&mut output.outcomes), &pre)?;
+    let (outcomes, opened) = authorized.finish(std::mem::take(&mut output.outcomes), &pre)?;
+    // An opening or a rotation replaces what the block's reveals did to
+    // the session before it.
+    let session::Sessions {
+        origin,
+        appended,
+        writes: mut registry,
+    } = sessions;
+    registry.extend(opened);
     output.outcomes = outcomes;
     let mut changes = seth_engine::merge(begun, std::mem::take(&mut output.changes));
     if !registry.is_empty() {
@@ -1301,7 +1324,10 @@ pub fn plan_decoded(
     } else {
         executed.par_iter().enumerate().map(to_receipt).collect()
     };
-    let txs = executed.iter().map(|&(position, _)| position).collect();
+    let txs = executed
+        .iter()
+        .map(|&(position, _)| origin[position])
+        .collect();
     let rejected = rejected(decoded, &output.outcomes);
     let writes = diff_writes(state, absent, &output.changes)?;
     rayon::spawn(move || drop(output));
@@ -1311,6 +1337,7 @@ pub fn plan_decoded(
         gas_used: cumulative,
         writes,
         rejected,
+        appended,
     })
 }
 
@@ -1319,7 +1346,12 @@ fn validate_decoded(
     tx: DecodedTx,
     chain: &ChainSpec,
 ) -> Result<DecodedTx, BlockError> {
-    if let Err(error) = check_chain_id(&tx, chain.chain_id) {
+    // A commitment or a reveal names no chain: its keys do.
+    let unchained = matches!(tx.auth, Auth::Commit(_) | Auth::Reveal(_));
+    if let Some(error) = check_chain_id(&tx, chain.chain_id)
+        .err()
+        .filter(|_| !unchained)
+    {
         return Err(invalid(
             index,
             &tx,
@@ -1332,7 +1364,7 @@ fn validate_decoded(
             },
         ));
     }
-    if !matches!(tx.wire_type(), 0 | 1 | 2 | 4 | 0x70..=0x74) {
+    if !matches!(tx.wire_type(), 0 | 1 | 2 | 4 | 0x70..=0x77) {
         return Err(invalid(
             index,
             &tx,

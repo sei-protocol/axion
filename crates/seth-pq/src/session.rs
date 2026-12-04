@@ -1020,6 +1020,9 @@ mod tests {
     const CHAIN: u64 = 713_715;
     const ALICE: Address = Address::repeat_byte(0xa1);
 
+    /// What a reveal ran, or why it was refused.
+    type Ran = Result<Vec<Revealed>, Reject>;
+
     /// A registry in memory.
     #[derive(Default)]
     struct State(RefCell<BTreeMap<U256, U256>>);
@@ -1047,7 +1050,7 @@ mod tests {
                 transition_mode: crate::sip5::SOLO,
                 migration_nonce,
                 activate_height: 0,
-                pk: vec![7; 1312].into(),
+                pk: vec![7; 1312],
             };
             let mut writes = Writes::new();
             registry::set_binding(&mut writes, address, &binding);
@@ -1092,7 +1095,7 @@ mod tests {
             height: u64,
             commits: &[Commit],
             reveals: &[Reveal],
-        ) -> (Vec<Result<(), Reject>>, Vec<Result<Vec<Revealed>, Reject>>) {
+        ) -> (Vec<Result<(), Reject>>, Vec<Ran>) {
             let Ok(mut block) = Block::new(spec, CHAIN, height, self);
             let revealed = reveals.iter().map(|r| block.reveal(r).unwrap()).collect();
             let committed = commits.iter().map(|c| block.commit(c).unwrap()).collect();
@@ -1147,7 +1150,7 @@ mod tests {
             let (committed, _) = state.block(&spec, 10, &commits, &[]);
             assert_eq!(committed, [Ok(()), Ok(())]);
             let both = reveal(&chain, 2, &[(1, body(1)), (2, body(2))]);
-            let (_, revealed) = state.block(&spec, 11, &[], &[both.clone()]);
+            let (_, revealed) = state.block(&spec, 11, &[], std::slice::from_ref(&both));
             let run = revealed[0].clone().unwrap();
             assert_eq!(run.iter().map(|r| r.seq).collect::<Vec<_>>(), [1, 2]);
             assert_eq!(run[1].body, body(2));
@@ -1488,7 +1491,7 @@ mod tests {
         let reopened = state.open(&spec, ALICE, 2, 64, CHAIN);
         let old = reveal(&chain, 2, &[(2, body(2))]);
         assert_eq!(
-            state.block(&spec, 21, &[], &[old.clone()]).1,
+            state.block(&spec, 21, &[], std::slice::from_ref(&old)).1,
             [Err(Reject::Key)]
         );
         state.block(
@@ -1510,8 +1513,12 @@ mod tests {
         state.block(&spec, 24, &[reopened.commit(3, &body(3))], &[]);
         state.bind(ALICE, 1);
         let third = reveal(&reopened, 3, &[(3, body(3))]);
-        let (committed, revealed) =
-            state.block(&spec, 25, &[reopened.commit(4, &body(4))], &[third.clone()]);
+        let (committed, revealed) = state.block(
+            &spec,
+            25,
+            &[reopened.commit(4, &body(4))],
+            std::slice::from_ref(&third),
+        );
         assert_eq!(committed, [Err(Reject::NoSession)]);
         assert_eq!(revealed, [Err(Reject::NoSession)]);
         let live = session(&state, ALICE).unwrap().unwrap();

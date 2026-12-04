@@ -1,0 +1,24 @@
+[package]
+name = "seth-pqload"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
+alloy-primitives.workspace = true
+base64 = "=0.22.1"
+hex.workspace = true
+jsonrpsee = { workspace = true, features = ["http-client"] }
+k256.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+seth-p2p = { path = "../seth-p2p" }
+seth-pq = { path = "../seth-pq" }
+seth-sip5 = { path = "../seth-sip5" }
+sha2.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

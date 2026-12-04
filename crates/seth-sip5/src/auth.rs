@@ -2,7 +2,9 @@
 //! and the registry.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use alloy_primitives::{keccak256, Address, B256};
 
@@ -16,6 +18,15 @@ const MAX_VERIFIED: usize = 400_000;
 fn verified() -> &'static Mutex<HashSet<B256>> {
     static VERIFIED: OnceLock<Mutex<HashSet<B256>>> = OnceLock::new();
     VERIFIED.get_or_init(Default::default)
+}
+
+static VERIFIES: AtomicU64 = AtomicU64::new(0);
+static VERIFY_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// How many account signatures this process has verified, and the
+/// nanoseconds verifying them took.
+pub fn verified_so_far() -> (u64, u64) {
+    (VERIFIES.load(Relaxed), VERIFY_NANOS.load(Relaxed))
 }
 
 /// Whether `sig` is a signature of `alg` over `message` under the key `pk`.
@@ -33,7 +44,11 @@ pub fn verify(alg: u8, pk: &[u8], message: &B256, sig: &[u8]) -> bool {
     if verified().lock().unwrap().contains(&id) {
         return true;
     }
-    if !seth_pq::account::verify(alg, pk, message.as_slice(), sig) {
+    let started = Instant::now();
+    let valid = seth_pq::account::verify(alg, pk, message.as_slice(), sig);
+    VERIFIES.fetch_add(1, Relaxed);
+    VERIFY_NANOS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    if !valid {
         return false;
     }
     let mut verified = verified().lock().unwrap();

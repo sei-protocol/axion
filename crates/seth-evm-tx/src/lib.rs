@@ -11,9 +11,12 @@ use alloy_eips::{eip2718::Decodable2718, eip2930::AccessList, eip7702::SignedAut
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use seth_pq::mac::{MacSetupTx, MacTx, MAC_SETUP_TX_TYPE, MAC_TX_TYPE};
 use seth_pq::registry::REGISTRY;
+use seth_pq::session::{
+    self, Commit, Reveal, SESSION_BODY_TX_TYPE, SESSION_COMMIT_TX_TYPE, SESSION_REVEAL_TX_TYPE,
+};
 use seth_pq::sip5::{
-    CreatePqAccountTx, Fees, PqAuthTx, SetPqKeyTx, CREATE_PQ_ACCOUNT_TX_TYPE, PQ_AUTH_TX_TYPE,
-    SET_PQ_KEY_TX_TYPE,
+    CreatePqAccountTx, Fees, PqAuthTx, Reject, SetPqKeyTx, CREATE_PQ_ACCOUNT_TX_TYPE,
+    PQ_AUTH_TX_TYPE, SET_PQ_KEY_TX_TYPE,
 };
 
 /// Why a raw transaction failed to decode or is invalid at every height.
@@ -62,6 +65,12 @@ pub enum Auth {
     MacSetup(Box<MacSetupTx>),
     /// The validators that checked its sender's tags.
     Mac(Box<MacTx>),
+    /// A session commitment, which executes nothing.
+    Commit(Box<Commit>),
+    /// A session reveal: the executor runs the bodies it reveals instead.
+    Reveal(Box<Reveal>),
+    /// A body a session reveal ran, of the session and sequence number given.
+    Session(u32, u32),
 }
 
 /// A decoded transaction with its hash and sender.
@@ -163,7 +172,7 @@ pub fn decode_with(
 
 /// Whether `raw` has the type byte of a SIP-5 or MAC transaction.
 pub fn is_pq(raw: &[u8]) -> bool {
-    matches!(raw.first(), Some(PQ_AUTH_TX_TYPE..=MAC_TX_TYPE))
+    matches!(raw.first(), Some(PQ_AUTH_TX_TYPE..=SESSION_BODY_TX_TYPE))
 }
 
 /// Decodes a SIP-5 or MAC transaction, `None` for any other type. It checks
@@ -232,6 +241,26 @@ fn decode_pq(raw: &[u8]) -> Option<Result<DecodedTx, TxError>> {
             let hash = tx.transcript();
             (parts, Auth::Mac(Box::new(tx)), hash)
         }),
+        // Neither pays nor runs: the executor takes them out of the block.
+        SESSION_COMMIT_TX_TYPE => Commit::decode(body)
+            .map_err(|_| malformed(Reject::Malformed))
+            .map(|tx| {
+                let parts = registry(Fees::default(), tx.sender);
+                (parts, Auth::Commit(Box::new(tx)), keccak256(raw))
+            }),
+        SESSION_REVEAL_TX_TYPE => Reveal::decode(body)
+            .map_err(|_| malformed(Reject::Malformed))
+            .map(|tx| {
+                let parts = registry(Fees::default(), tx.sender);
+                (parts, Auth::Reveal(Box::new(tx)), keccak256(raw))
+            }),
+        SESSION_BODY_TX_TYPE => session::executed_parts(body)
+            .ok_or(Reject::Malformed)
+            .map_err(malformed)
+            .map(|(sender, sid, seq, tx)| {
+                let parts = (tx.fees, sender, tx.to, tx.value, tx.data, tx.access_list);
+                (parts, Auth::Session(sid, seq), keccak256(raw))
+            }),
         _ => return None,
     };
     Some(decoded.map(
@@ -374,6 +403,9 @@ impl DecodedTx {
             Auth::Create(_) => CREATE_PQ_ACCOUNT_TX_TYPE,
             Auth::MacSetup(_) => MAC_SETUP_TX_TYPE,
             Auth::Mac(_) => MAC_TX_TYPE,
+            Auth::Commit(_) => SESSION_COMMIT_TX_TYPE,
+            Auth::Reveal(_) => SESSION_REVEAL_TX_TYPE,
+            Auth::Session(..) => SESSION_BODY_TX_TYPE,
         }
     }
 

@@ -4617,6 +4617,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-pqrace"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "base64",
+ "hex",
+ "jsonrpsee",
+ "k256 0.13.4",
+ "serde_json",
+ "seth-p2p",
+ "seth-pq",
+ "tokio",
+]
+
+[[package]]
 name = "seth-rpc"
 version = "0.1.0"
 dependencies = [

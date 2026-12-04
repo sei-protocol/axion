@@ -637,7 +637,7 @@ fn to_envelope(tx: &seth_evm_tx::DecodedTx) -> Recovered<TxEnvelope> {
         .map(Address::from)
         .map_or(TxKind::Create, TxKind::Call);
     let input = Bytes::copy_from_slice(tx.input());
-    let envelope = match tx.tx_type() {
+    let envelope = match tx.evm_type() {
         0 => TxEnvelope::Legacy(TxLegacy {
             chain_id: tx.chain_id(),
             nonce: tx.nonce(),

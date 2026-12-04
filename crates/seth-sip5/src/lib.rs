@@ -5,6 +5,7 @@
 //!
 //! Every value SIP-5 leaves open is marked `PIN` where it is chosen.
 
+pub mod auth;
 pub mod mode;
 pub mod state;
 pub mod tx;
@@ -35,7 +36,8 @@ pub const AUTH_KIND_CREATE_POP: u8 = 0x04;
 pub const REGISTRY: Address = address!("0x0000000000000000000000000000000000005105");
 
 /// The gas schedule. SIP-5 gives draft values for the first four; the rest
-/// are PIN.
+/// are PIN. `G_binding_create` and `G_binding_replace` are not constants:
+/// the registry pays the EVM's price for each storage word it writes.
 pub mod gas {
     use super::{ML_DSA_44, SLH_DSA_SHA2_128S};
 
@@ -54,17 +56,6 @@ pub mod gas {
             _ => u64::MAX,
         }
     }
-
-    /// PIN: `G_binding_create`, Sei's 72,000 gas per new storage slot over
-    /// the slots a binding of `alg` fills.
-    pub const fn binding_create(alg: u8) -> u64 {
-        72_000 * super::state::slots(alg)
-    }
-
-    /// PIN: `G_binding_replace`, a quarter of creation: the slots exist.
-    pub const fn binding_replace(alg: u8) -> u64 {
-        binding_create(alg) / 4
-    }
 }
 
 /// SIP-5 `pq_address`.
@@ -75,8 +66,7 @@ pub fn pq_address(alg: u8, pk: &[u8]) -> Address {
 
 /// SIP-5 `create_address(i)`.
 pub fn create_address(create_pop_message: &[u8; 32], i: u64) -> Address {
-    let hash =
-        keccak256([&PQCREATE_TAG[..], create_pop_message, &i.to_be_bytes()].concat());
+    let hash = keccak256([&PQCREATE_TAG[..], create_pop_message, &i.to_be_bytes()].concat());
     Address::from_slice(&hash[12..])
 }
 

@@ -6,7 +6,7 @@ use alloy_primitives::{Address, Bytes, Log, U256};
 use crate::Env;
 
 /// The largest input a native contract accepts.
-pub const MAX_INPUT: usize = 20 << 10;
+pub const MAX_INPUT: usize = 32 << 10;
 
 /// One call to a native contract.
 #[derive(Debug, Clone, Copy)]

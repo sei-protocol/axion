@@ -52,19 +52,8 @@ impl Mode {
         matches!(self, Self::Legacy | Self::LegacyOrDual | Self::LegacyOrPq)
     }
 
-    /// Whether a `PQAuthTx` carrying this combination of signatures is
-    /// permitted. Every signature present must still verify.
-    pub fn permits_pq_auth(self, classical: bool) -> bool {
-        match self {
-            Self::LegacyOrDual | Self::DualOnly => classical,
-            Self::LegacyOrPq => true,
-            Self::PqOnly => !classical,
-            Self::Legacy | Self::Invalid | Self::AlgorithmDisabled => false,
-        }
-    }
-
-    /// Whether this combination of signatures authorizes a payer or a
-    /// binding target in this mode. Every signature present must still
+    /// Whether this combination of signatures authorizes a sender, a payer
+    /// or a binding target in this mode. Every signature present must still
     /// verify. PIN: `PQ_ONLY` refuses a classical signature, so no path
     /// recovers one after the cutoff.
     pub fn permits_authorization(self, classical: bool, pq: bool) -> bool {
@@ -128,15 +117,16 @@ mod tests {
     fn permits_what_the_tables_permit() {
         use Mode::*;
         let legacy = [Legacy, LegacyOrDual, LegacyOrPq];
-        for m in [Legacy, LegacyOrDual, LegacyOrPq, DualOnly, PqOnly, Invalid, AlgorithmDisabled] {
+        for m in [
+            Legacy,
+            LegacyOrDual,
+            LegacyOrPq,
+            DualOnly,
+            PqOnly,
+            Invalid,
+            AlgorithmDisabled,
+        ] {
             assert_eq!(m.permits_legacy(), legacy.contains(&m));
-            let pq_auth = match m {
-                LegacyOrDual | DualOnly => [false, true],
-                LegacyOrPq => [true, true],
-                PqOnly => [true, false],
-                _ => [false, false],
-            };
-            assert_eq!([m.permits_pq_auth(false), m.permits_pq_auth(true)], pq_auth);
             // classical only, pq only, both
             let auth = match m {
                 Legacy => [true, false, false],

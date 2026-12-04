@@ -4,9 +4,22 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
-use alloy_consensus::{transaction::SignerRecoverable, Transaction, TxEnvelope};
-use alloy_eips::{eip2718::Decodable2718, eip2930::AccessList, eip7702::SignedAuthorization};
-use alloy_primitives::U256;
+use alloy_consensus::{
+    transaction::SignerRecoverable, Signed as SignedTx, Transaction, TxEip1559, TxEnvelope,
+};
+use alloy_eips::{
+    eip2718::Decodable2718,
+    eip2930::{AccessList, AccessListItem},
+    eip7702::SignedAuthorization,
+};
+use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
+use seth_sip5::{
+    auth,
+    mode::Mode,
+    state::{self, Binding, Params},
+    tx::Tx as PqTx,
+    REGISTRY,
+};
 
 /// Why a raw transaction failed to decode or is invalid at every height.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,14 +53,18 @@ impl std::fmt::Display for TxError {
 impl std::error::Error for TxError {}
 
 /// A decoded Ethereum transaction with its hash and recovered sender.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DecodedTx {
     /// keccak256 of the raw EIP-2718 bytes.
     pub hash: [u8; 32],
     /// The recovered signer address.
     pub sender: [u8; 20],
-    /// The decoded envelope.
+    /// The decoded envelope. For a SIP-5 transaction it is the EIP-1559
+    /// transaction that the engines run in its place, see [`stand_in`].
     pub tx: TxEnvelope,
+    /// The SIP-5 transaction, whose signatures are not yet verified:
+    /// that needs the sender's binding.
+    pub pq: Option<Box<PqTx>>,
 }
 
 /// Decodes `raw` as an EIP-2718 transaction.
@@ -105,6 +122,16 @@ pub fn decode_with(
     path: Path,
     known: impl FnOnce(&[u8; 32]) -> Option<[u8; 20]>,
 ) -> Result<DecodedTx, TxError> {
+    if is_pq(raw) {
+        let pq = PqTx::decode(raw).map_err(|e| TxError::Rlp(e.to_string()))?;
+        let hash = keccak256(raw);
+        return Ok(DecodedTx {
+            hash: hash.0,
+            sender: pq.origin().into_array(),
+            tx: stand_in(&pq, raw, hash),
+            pq: Some(Box::new(pq)),
+        });
+    }
     let envelope = envelope(raw)?;
     let hash = envelope.tx_hash().0;
     let sender = match known(&hash) {
@@ -125,13 +152,155 @@ pub fn decode_with(
         hash,
         sender,
         tx: envelope,
+        pq: None,
     })
+}
+
+/// Whether SIP-5 lets `tx` originate at `height` under `params`, reading
+/// the registry through `slot`: its sender's mode permits the signatures
+/// it carries and each verifies. `Ok(Ok(n))` permits it with `n`
+/// authentication bytes counted against the block; `Ok(Err(why))` refuses.
+///
+/// PoC limit: a classical EIP-7702 transaction is refused whole when any
+/// tuple's authority is in a mode that forbids a classical authorization.
+pub fn authorize<E>(
+    tx: &DecodedTx,
+    params: &Params,
+    height: u64,
+    mut slot: impl FnMut(U256) -> Result<U256, E>,
+) -> Result<Result<u64, &'static str>, E> {
+    let origin = Address::from(tx.sender);
+    let binding = Binding::read(origin, &mut slot)?;
+    let mode = Mode::at(params, binding.as_ref(), height);
+    let Some(pq) = tx.pq.as_deref() else {
+        if !mode.permits_legacy() {
+            return Ok(Err("the sender's mode refuses a classical signature"));
+        }
+        for tuple in tx.authorization_list().unwrap_or_default() {
+            let Ok(authority) = tuple.recover_authority() else {
+                continue;
+            };
+            let binding = Binding::read(authority, &mut slot)?;
+            if !Mode::at(params, binding.as_ref(), height).permits_legacy() {
+                return Ok(Err("an authority's mode refuses a classical tuple"));
+            }
+        }
+        return Ok(Ok(0));
+    };
+    if height < params.h_reg {
+        return Ok(Err("SIP-5 transaction before H_reg"));
+    }
+    let bound_alg = binding.map_or(0, |b| b.alg);
+    let (alg, message, classical, signature) = match pq {
+        PqTx::Auth(tx) => (
+            tx.alg_id,
+            tx.message(),
+            &tx.classical_signature,
+            &tx.pq_signature,
+        ),
+        PqTx::SetKey(tx) => (
+            tx.payer_alg_id,
+            tx.message(),
+            &tx.payer_classical_signature,
+            &tx.payer_pq_signature,
+        ),
+        PqTx::Create(tx) => (
+            tx.payer_alg_id,
+            tx.message(),
+            &tx.payer_classical_signature,
+            &tx.payer_pq_signature,
+        ),
+    };
+    if alg != bound_alg {
+        return Ok(Err("algorithm is not the binding's"));
+    }
+    let key = match &binding {
+        Some(binding) if !signature.is_empty() => binding.key(origin, &mut slot)?,
+        _ => None,
+    };
+    let bound = binding.as_ref().zip(key.as_ref().map(|key| key.as_slice()));
+    if !auth::authorized(mode, bound, origin, &message, classical, signature) {
+        return Ok(Err("signatures do not authorize the sender in its mode"));
+    }
+    Ok(Ok(pq.auth_bytes()))
+}
+
+fn is_pq(raw: &[u8]) -> bool {
+    matches!(
+        raw.first(),
+        Some(&(seth_sip5::PQ_AUTH_TX_TYPE..=seth_sip5::CREATE_PQ_ACCOUNT_TX_TYPE))
+    )
+}
+
+/// The gas one access-list address and one storage key cost.
+const ACCESS_ADDRESS_GAS: u64 = 2_400;
+const ACCESS_KEY_GAS: u64 = 1_900;
+
+/// The EIP-1559 transaction the engines run for the SIP-5 transaction `pq`
+/// with bytes `raw`, so nonce, fee and gas rules need no second
+/// implementation. Its signature is a placeholder nothing recovers.
+///
+/// A `PQAuthTx` keeps its call. Its SIP-5 intrinsic surcharge is charged as
+/// an access-list entry for the sender's binding slots in the registry,
+/// rounded up to a whole storage key: at most 1,899 gas over the schedule.
+/// The other two become a call from the payer to the registry carrying
+/// `raw`, which the registry decodes and applies; calldata gas stands for
+/// `G_auth_byte`.
+fn stand_in(pq: &PqTx, raw: &[u8], hash: B256) -> TxEnvelope {
+    let fees = pq.fees();
+    let (to, value, input, access_list) = match pq {
+        PqTx::Auth(tx) => {
+            let keys = tx
+                .surcharge()
+                .saturating_sub(ACCESS_ADDRESS_GAS)
+                .div_ceil(ACCESS_KEY_GAS);
+            let mut list = tx.access_list.0.clone();
+            list.push(AccessListItem {
+                address: REGISTRY,
+                storage_keys: (0..keys)
+                    .map(|i| state::slot(tx.sender, i).into())
+                    .collect(),
+            });
+            (tx.to, tx.value, tx.data.clone(), AccessList(list))
+        }
+        PqTx::SetKey(_) => (
+            TxKind::Call(REGISTRY),
+            U256::ZERO,
+            Bytes::copy_from_slice(raw),
+            AccessList::default(),
+        ),
+        PqTx::Create(tx) => (
+            TxKind::Call(REGISTRY),
+            tx.initial_value,
+            Bytes::copy_from_slice(raw),
+            AccessList::default(),
+        ),
+    };
+    let tx = TxEip1559 {
+        chain_id: fees.chain_id,
+        nonce: fees.nonce,
+        gas_limit: fees.gas_limit,
+        max_fee_per_gas: fees.max_fee_per_gas,
+        max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+        to,
+        value,
+        access_list,
+        input,
+    };
+    let placeholder = Signature::new(U256::from(1), U256::from(1), false);
+    TxEnvelope::Eip1559(SignedTx::new_unchecked(tx, placeholder, hash))
 }
 
 /// The destination of the EIP-2718 transaction `raw`, `None` for a contract
 /// creation, malformed bytes or a blob transaction. Unlike [`decode_with`], it
 /// neither hashes nor recovers the transaction, most of what decoding costs.
 pub fn recipient(raw: &[u8]) -> Option<[u8; 20]> {
+    if is_pq(raw) {
+        return match PqTx::decode(raw).ok()? {
+            PqTx::Auth(tx) => tx.to.to().map(|address| address.into_array()),
+            _ => Some(REGISTRY.into_array()),
+        };
+    }
     envelope(raw).ok()?.to().map(|address| address.into_array())
 }
 
@@ -213,6 +382,17 @@ impl DecodedTx {
 
     /// The EIP-2718 transaction type byte (0 for legacy).
     pub fn tx_type(&self) -> u8 {
+        match self.pq.as_deref() {
+            Some(PqTx::Auth(_)) => seth_sip5::PQ_AUTH_TX_TYPE,
+            Some(PqTx::SetKey(_)) => seth_sip5::SET_PQ_KEY_TX_TYPE,
+            Some(PqTx::Create(_)) => seth_sip5::CREATE_PQ_ACCOUNT_TX_TYPE,
+            None => self.evm_type(),
+        }
+    }
+
+    /// The type of the transaction the engines run: [`Self::tx_type`],
+    /// except 2 for a SIP-5 transaction.
+    pub fn evm_type(&self) -> u8 {
         self.tx.tx_type() as u8
     }
 

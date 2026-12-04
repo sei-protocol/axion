@@ -13,7 +13,7 @@ use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256}
 use alloy_rlp::{Decodable, Encodable, Header};
 
 use crate::{
-    lengths, AUTH_KIND_BIND, AUTH_KIND_CREATE_POP, AUTH_KIND_POP, CREATE_PQ_ACCOUNT_TX_TYPE,
+    gas, lengths, AUTH_KIND_BIND, AUTH_KIND_CREATE_POP, AUTH_KIND_POP, CREATE_PQ_ACCOUNT_TX_TYPE,
     PQ_AUTH_TX_TYPE, SET_PQ_KEY_TX_TYPE,
 };
 
@@ -106,6 +106,10 @@ fn list(fields: &[&dyn Encodable]) -> Vec<u8> {
         f.encode(&mut out);
     }
     out
+}
+
+fn encoded(fields: &[&dyn Encodable]) -> u64 {
+    fields.iter().map(|f| f.length() as u64).sum()
 }
 
 fn typed(ty: u8, fields: &[&dyn Encodable]) -> Vec<u8> {
@@ -223,10 +227,22 @@ impl PqAuthTx {
     /// The bytes `G_auth_byte` and `MaxPQAuthBytesPerBlock` count: the
     /// encoded sender, algorithm and signatures.
     pub fn auth_bytes(&self) -> u64 {
-        (self.sender.length()
-            + self.alg_id.length()
-            + self.classical_signature.length()
-            + self.pq_signature.length()) as u64
+        encoded(&[
+            &self.sender,
+            &self.alg_id,
+            &self.classical_signature,
+            &self.pq_signature,
+        ])
+    }
+
+    /// The gas SIP-5 adds to the transaction's intrinsic gas.
+    pub fn surcharge(&self) -> u64 {
+        let ecdsa = if self.classical_signature.is_empty() {
+            0
+        } else {
+            gas::ADDITIONAL_ECDSA
+        };
+        gas::AUTH_BYTE * self.auth_bytes() + gas::verify(self.alg_id) + gas::BINDING_READ + ecdsa
     }
 
     fn decode(buf: &mut &[u8]) -> Result<Self> {
@@ -439,6 +455,35 @@ impl Tx {
             Self::Auth(tx) => tx.encode(),
             Self::SetKey(tx) => tx.encode(),
             Self::Create(tx) => tx.encode(),
+        }
+    }
+
+    /// The bytes `MaxPQAuthBytesPerBlock` counts: the encoded addresses,
+    /// algorithms, public key and signatures SIP-5 adds.
+    pub fn auth_bytes(&self) -> u64 {
+        match self {
+            Self::Auth(tx) => tx.auth_bytes(),
+            Self::SetKey(tx) => encoded(&[
+                &tx.payer,
+                &tx.address,
+                &tx.alg_id,
+                &tx.pk_pq,
+                &tx.payer_alg_id,
+                &tx.payer_classical_signature,
+                &tx.payer_pq_signature,
+                &tx.auth_classical_signature,
+                &tx.auth_pq_signature,
+                &tx.pop,
+            ]),
+            Self::Create(tx) => encoded(&[
+                &tx.payer,
+                &tx.alg_id,
+                &tx.pk_pq,
+                &tx.payer_alg_id,
+                &tx.payer_classical_signature,
+                &tx.payer_pq_signature,
+                &tx.pop,
+            ]),
         }
     }
 

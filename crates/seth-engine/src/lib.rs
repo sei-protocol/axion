@@ -41,6 +41,7 @@ use seth_evm_tx::DecodedTx;
 mod evm2;
 mod hooks;
 mod natives;
+pub mod pq;
 mod provider;
 
 pub use evm2::Evm2Sequential;
@@ -389,7 +390,7 @@ pub fn effective_gas_price(tx: &DecodedTx, base_fee: u64) -> u128 {
 
 pub fn tx_env(tx: &DecodedTx) -> TxEnv {
     let mut env = TxEnv {
-        tx_type: tx.tx_type(),
+        tx_type: tx.evm_type(),
         caller: Address::from(tx.sender),
         gas_limit: tx.gas_limit(),
         gas_price: tx.max_fee_per_gas(),

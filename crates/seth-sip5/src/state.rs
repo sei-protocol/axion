@@ -146,6 +146,11 @@ pub struct Binding {
     pub key_hash: [u8; 32],
 }
 
+/// Slot `i` of `address`'s binding.
+pub fn slot(address: Address, i: u64) -> U256 {
+    base(address) + U256::from(i)
+}
+
 fn base(address: Address) -> U256 {
     keccak256([address.as_slice(), b"SEI_PQ_BINDING"].concat()).into()
 }
@@ -204,8 +209,9 @@ impl Binding {
     }
 
     /// The slots and words that store `self` with public key `pk` for
-    /// `address`.
-    pub fn words(&self, address: Address, pk: &[u8]) -> Vec<(U256, U256)> {
+    /// `address`, replacing a binding of algorithm `old` if there was one:
+    /// a shorter key leaves no words of a longer one.
+    pub fn words(&self, address: Address, pk: &[u8], old: Option<u8>) -> Vec<(U256, U256)> {
         let base = base(address);
         let mut meta = [0u8; 32];
         meta[13] = 1;
@@ -217,8 +223,7 @@ impl Binding {
             (base, U256::from_be_bytes(meta)),
             (base + U256::from(1), U256::from_be_bytes(self.key_hash)),
         ];
-        // A shorter key leaves no words of a longer one it replaces.
-        let chunks = IMPLEMENTED.iter().map(|alg| slots(*alg) - 2).max().unwrap_or(0);
+        let chunks = slots(self.alg).max(old.map_or(0, slots)).saturating_sub(2);
         for i in 0..chunks as usize {
             let mut word = [0u8; 32];
             if let Some(chunk) = pk.chunks(32).nth(i) {
@@ -233,8 +238,10 @@ impl Binding {
 /// About 70 MiB of ML-DSA-44 keys.
 const MAX_CACHED_KEYS: usize = 50_000;
 
-fn keys() -> &'static Mutex<HashMap<[u8; 32], Arc<Vec<u8>>>> {
-    static KEYS: OnceLock<Mutex<HashMap<[u8; 32], Arc<Vec<u8>>>>> = OnceLock::new();
+type Keys = Mutex<HashMap<[u8; 32], Arc<Vec<u8>>>>;
+
+fn keys() -> &'static Keys {
+    static KEYS: OnceLock<Keys> = OnceLock::new();
     KEYS.get_or_init(Default::default)
 }
 
@@ -278,16 +285,33 @@ mod tests {
             activate_height: u64::MAX,
             key_hash: keccak256(&long).0,
         };
-        store.extend(binding.words(address, &long));
+        store.extend(binding.words(address, &long, None));
         assert_eq!(Binding::read(address, read(&store)), Ok(Some(binding)));
-        assert_eq!(binding.key(address, read(&store)).unwrap().unwrap().as_slice(), long);
-        assert_eq!(Binding::read(Address::repeat_byte(2), read(&store)), Ok(None));
+        assert_eq!(
+            binding
+                .key(address, read(&store))
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            long
+        );
+        assert_eq!(
+            Binding::read(Address::repeat_byte(2), read(&store)),
+            Ok(None)
+        );
 
         let short = [9u8; 32];
         binding.alg = SLH_DSA_SHA2_128S;
         binding.key_hash = keccak256(short).0;
-        store.extend(binding.words(address, &short));
-        assert_eq!(binding.key(address, read(&store)).unwrap().unwrap().as_slice(), short);
+        store.extend(binding.words(address, &short, Some(ML_DSA_44)));
+        assert_eq!(
+            binding
+                .key(address, read(&store))
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            short
+        );
         let stored = store.values().filter(|w| !w.is_zero()).count();
         assert_eq!(stored, 3);
 

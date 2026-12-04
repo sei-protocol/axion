@@ -102,20 +102,38 @@ impl Engine for BlockStm {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<EngineOutput, EngineError> {
+        match self.speculate(env, txs, state, natives)? {
+            Some(output) => Ok(output),
+            None => self
+                .interpreter
+                .sequential()
+                .execute(env, txs, state, natives),
+        }
+    }
+}
+
+impl BlockStm {
+    /// Runs the block in parallel, or `None` when it needs the sequential
+    /// engine instead.
+    fn speculate(
+        &self,
+        env: &Env,
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+        natives: &dyn Natives,
+    ) -> Result<Option<EngineOutput>, EngineError> {
         let gas = txs
             .iter()
             .map(|tx| tx.gas_limit().saturating_sub(21_000))
             .fold(0u64, u64::saturating_add);
-        let sequential = self.interpreter.sequential();
         if self.workers.get() == 1 || txs.len() < self.min_txs.max(2) || gas < self.min_gas {
-            return sequential.execute(env, txs, state, natives);
+            return Ok(None);
         }
         let block = Block {
             interpreter: self.interpreter,
             env,
             natives,
             txs,
-            state,
             memory: Memory::new(state, txs.len(), env.coinbase),
             scheduler: Scheduler::new(txs.len()),
             runs: txs.iter().map(|_| Mutex::new(None)).collect(),
@@ -143,7 +161,7 @@ impl Engine for BlockStm {
             return Err(error);
         }
         if block.contended.load(SeqCst) {
-            return sequential.execute(env, txs, state, natives);
+            return Ok(None);
         }
         block.finish()
     }
@@ -197,7 +215,6 @@ struct Block<'a> {
     env: &'a Env,
     natives: &'a dyn Natives,
     txs: &'a [DecodedTx],
-    state: &'a dyn PreState,
     memory: Memory<'a>,
     scheduler: Scheduler,
     runs: Vec<Mutex<Option<Run>>>,
@@ -448,8 +465,9 @@ impl Block<'_> {
     }
 
     /// Applies the block gas pool in order. Transactions from the first one
-    /// that no longer fits are re-run in order on the final prefix.
-    fn finish(mut self) -> Result<EngineOutput, EngineError> {
+    /// that no longer fits are re-run in order on the final prefix. `None`
+    /// if the block needs the sequential engine.
+    fn finish(mut self) -> Result<Option<EngineOutput>, EngineError> {
         let mut runs = std::mem::take(&mut self.runs)
             .into_par_iter()
             .map(|run| {
@@ -482,18 +500,13 @@ impl Block<'_> {
             }
             let rerun = self.with_worker(|worker| self.rerun(worker, &mut runs, cut, remaining))?;
             if !rerun {
-                return self.interpreter.sequential().execute(
-                    self.env,
-                    self.txs,
-                    self.state,
-                    self.natives,
-                );
+                return Ok(None);
             }
         }
-        Ok(EngineOutput {
+        Ok(Some(EngineOutput {
             outcomes: runs,
             changes: self.memory.changes()?,
-        })
+        }))
     }
 
     /// Re-runs the transactions from `cut` in order, with `remaining` block
@@ -644,7 +657,81 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::Bytes;
+    use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+    use alloy_eips::eip2718::Encodable2718;
+    use alloy_primitives::{keccak256, Bytes, Signature, TxKind, B256};
+    use k256::ecdsa::SigningKey;
+    use seth_engine::NoNatives;
+    use seth_executor::{decode_block, ChainSpec, FlatState, SpecId};
+    use seth_state_layout::{balance_key, flat};
+
+    #[test]
+    fn independent_transfers_run_in_parallel_on_both_interpreters() {
+        let chain = ChainSpec {
+            chain_id: 713_715,
+            spec: SpecId::AMSTERDAM,
+        };
+        let keys = (1..=8u8).map(|i| SigningKey::from_slice(&[i; 32]).expect("key"));
+        let (mut writes, mut raw) = (Vec::new(), Vec::new());
+        for (i, key) in keys.enumerate() {
+            let point = key.verifying_key().to_encoded_point(false);
+            let sender = Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..]);
+            writes.push(flat::Write {
+                key: balance_key(&sender.into()).to_vec(),
+                value: Some(U256::from(10u64.pow(18)).to_be_bytes::<32>().to_vec()),
+            });
+            let tx = TxEip1559 {
+                chain_id: chain.chain_id,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 8,
+                gas_limit: 21_000,
+                to: TxKind::Call(Address::repeat_byte(0x90 + i as u8)),
+                value: U256::from(1),
+                ..Default::default()
+            };
+            let (sig, recid) = key
+                .sign_prehash_recoverable(tx.signature_hash().as_slice())
+                .expect("signature");
+            let signature = Signature::from_bytes_and_parity(&sig.to_bytes(), recid.is_y_odd());
+            let mut encoded = Vec::new();
+            TxEnvelope::Eip1559(tx.into_signed(signature)).encode_2718(&mut encoded);
+            raw.push(encoded);
+        }
+        let mut state = FlatState::new();
+        state.apply(0, &writes).expect("pre-state");
+        let txs = decode_block(&raw, &chain).expect("decode");
+        let env = Env {
+            chain_id: chain.chain_id,
+            spec: chain.spec,
+            number: 5,
+            timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
+            gas_limit: 30_000_000,
+            coinbase: Address::repeat_byte(0xcb),
+            base_fee: 7,
+            prevrandao: B256::repeat_byte(1),
+            parent_hash: B256::repeat_byte(2),
+            epoch: None,
+            closing_epoch: None,
+        };
+        for interpreter in [Interpreter::Revm, Interpreter::Evm2] {
+            let engine = BlockStm {
+                workers: NonZeroUsize::new(4).expect("workers"),
+                min_txs: 0,
+                min_gas: 0,
+                interpreter,
+            };
+            let parallel = engine
+                .speculate(&env, &txs, &state, &NoNatives)
+                .expect("execute")
+                .unwrap_or_else(|| panic!("{interpreter:?} fell back to sequential"));
+            let sequential = interpreter
+                .sequential()
+                .execute(&env, &txs, &state, &NoNatives)
+                .expect("sequential");
+            assert_eq!(parallel.outcomes, sequential.outcomes, "{interpreter:?}");
+        }
+    }
 
     #[test]
     fn new_code_only_when_code_hash_changes() {

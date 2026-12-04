@@ -1569,7 +1569,7 @@ impl Node {
                             let v = st.consensus.summary();
                             let step = st.consensus.on_view_timeout(view).map_err(other)?;
                             // Its timer runs again while the view lasts, but
-                            // only the first run votes.
+                            // only the first run votes; later ones resend it.
                             if step.persist.is_some() {
                                 Stats::bump(&self.stats.views_timed_out);
                                 if self.idle(&st, &v) {
@@ -4350,14 +4350,25 @@ mod tests {
             child.kill().unwrap();
             child.wait().unwrap();
             let vote = FullTimeoutVote::decode(&std::fs::read(vote).unwrap()[..]).unwrap();
-            let kept_vote = stored(dir.path()).and_then(|i| i.timeout_vote);
+            let record = stored(dir.path());
+            let kept_vote = record.as_ref().and_then(|i| i.timeout_vote.clone());
             assert_eq!(kept_vote, kept.then(|| vote.clone()), "killed at {at}");
             let n = Node::open(crash_config(dir.path(), genesis)).unwrap();
             if kept {
                 until_sent(&n, &vote).await;
                 let mut st = n.lock();
                 let view = st.consensus.view();
-                assert!(st.consensus.on_view_timeout(view).unwrap().send.is_empty());
+                // A later timeout only resends what was kept.
+                let step = st.consensus.on_view_timeout(view).unwrap();
+                assert!(step.persist.is_none());
+                let kept_qc = record.and_then(|i| i.timeout_qc);
+                for o in step.send {
+                    match o {
+                        Out::Timeout(v) => assert_eq!(v, vote),
+                        Out::TimeoutQc(q) => assert_eq!(Some(q), kept_qc),
+                        _ => panic!("sent a vote it did not keep"),
+                    }
+                }
             }
         }
     }

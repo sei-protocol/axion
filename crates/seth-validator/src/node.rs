@@ -686,11 +686,22 @@ fn restored_lanes<E: Epochs + ?Sized>(
         .flatten()
         .flat_map(|e| e.committee.members())
     {
-        if !lanes.iter().any(|(key, _)| *key == m.key) {
+        if !lanes.contains(&(m.key, m.joined)) {
             lanes.push((m.key, m.joined));
         }
     }
     lanes
+}
+
+/// The first lane `lanes` names for each validator, the one a member holds.
+fn per_validator(lanes: &[([u8; 32], u64)]) -> Vec<([u8; 32], u64)> {
+    let mut first: Vec<([u8; 32], u64)> = Vec::with_capacity(lanes.len());
+    for &(key, joined) in lanes {
+        if first.iter().all(|(k, _)| *k != key) {
+            first.push((key, joined));
+        }
+    }
+    first
 }
 
 /// Keeps a peer's message until consensus is no longer held, in place of
@@ -751,7 +762,8 @@ impl Node {
             .ok_or_else(|| other(format!("no committee for road {road}")))?;
         log_entered(&epoch);
         let anchor = served.app_qc_roads().last().copied().unwrap_or(cfg.start);
-        let members = restored_lanes(&*cfg.epochs, anchor, None, &epoch);
+        let retained = restored_lanes(&*cfg.epochs, anchor, None, &epoch);
+        let members = per_validator(&retained);
         let anchor_next = cfg.epochs.epoch(anchor).map_or(0, |e| e.next_road);
         let mut lanes = Lanes::new(
             cfg.seed,
@@ -760,7 +772,7 @@ impl Node {
                 .map(|(key, joined)| (lane_id(key, *joined), 0)),
         )
         .map_err(other)?;
-        let (mut blocks, held) = Blocks::open(&cfg.dir.join("lanes"), &members)?;
+        let (mut blocks, held) = Blocks::open(&cfg.dir.join("lanes"), &retained)?;
         let mut tally = Tally::default();
         let unserved = first_unserved(&qcs, served.next());
         let mut finalised = Vec::with_capacity(members.len());
@@ -1350,15 +1362,18 @@ impl Node {
         self.hold_lanes(st, &lanes)
     }
 
-    /// Holds `lanes`, dropping the blocks, votes and tallies of every other
-    /// lane, and of a lane held before under an earlier joining.
-    fn hold_lanes(&self, st: &mut State, lanes: &[([u8; 32], u64)]) -> Result<()> {
+    /// Holds the first lane `retained` names for each validator, dropping the
+    /// blocks, votes and tallies of every other lane, and of a lane held
+    /// before under an earlier joining. The logs of all of `retained` stay
+    /// on disk.
+    fn hold_lanes(&self, st: &mut State, retained: &[([u8; 32], u64)]) -> Result<()> {
+        let lanes = per_validator(retained);
         let ids: Vec<_> = lanes
             .iter()
             .map(|(key, joined)| lane_id(key, *joined))
             .collect();
         let new = st.lanes.set(ids.iter().cloned()).map_err(other)?;
-        self.lock_blocks().set(lanes)?;
+        self.lock_blocks().set(retained)?;
         let kept: Vec<_> = lanes
             .iter()
             .map(|(key, _)| *key)
@@ -4181,6 +4196,23 @@ mod tests {
         assert_eq!(first(&stays), Some(7));
         assert!(!st.syncing.contains_key(&back.key));
         assert_eq!(st.lane_votes, vec![lane_vote(&stays, 0)]);
+    }
+
+    #[test]
+    fn a_rejoined_lane_keeps_its_old_log_while_the_anchor_is_in_its_epoch() {
+        let net = Net::new();
+        let (back, away, rejoined) = away_and_back(&net);
+        let n = net.open(0);
+        let mut st = n.lock();
+        n.hand_over_lanes(&mut st, &away).unwrap();
+        st.epoch = away;
+        n.hand_over_lanes(&mut st, &rejoined).unwrap();
+        let lanes = net.dirs[0].join("lanes");
+        assert!(lanes.join(hex(&back.key)).exists());
+        assert!(lanes.join(format!("{}-2", hex(&back.key))).exists());
+        assert_eq!(st.lanes.next(&back.key), Some(0));
+        n.hold_lanes(&mut st, &held_lanes(None, &rejoined)).unwrap();
+        assert!(!lanes.join(hex(&back.key)).exists());
     }
 
     #[test]

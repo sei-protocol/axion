@@ -4,7 +4,7 @@
 //! Next to each log, a [`Slot`] saves the header hash of the lane's block
 //! `first - 1` once the log no longer holds that block.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
@@ -64,41 +64,55 @@ fn invalid_data(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error
 
 impl Blocks {
     /// Opens the logs of `lanes`, each a validator key and the epoch its
-    /// lane joined, returning what they hold.
+    /// lane joined, returning what they hold, as [`Blocks::set`] holds them.
     pub fn open(dir: &Path, lanes: &[([u8; 32], u64)]) -> Result<(Self, Held)> {
+        fs::create_dir_all(dir)?;
         let mut blocks = Self {
             dir: dir.to_owned(),
             lanes: HashMap::new(),
         };
         let held = blocks.add(lanes)?;
+        blocks.sweep(lanes)?;
         Ok((blocks, held))
     }
 
-    /// Holds `lanes`: opens each one not held, and drops each held one not in
-    /// `lanes` with its log.
+    /// Holds `lanes`. A validator's first lane in `lanes` is opened; a later
+    /// one, an earlier joining, keeps its log on disk. Every other log is
+    /// removed.
     pub fn set(&mut self, lanes: &[([u8; 32], u64)]) -> Result<()> {
-        let dropped: Vec<_> = self
-            .lanes
+        self.lanes.retain(|key, lane| {
+            lanes
+                .iter()
+                .find(|(k, _)| k == key)
+                .is_some_and(|(_, joined)| *joined == lane.joined)
+        });
+        self.add(lanes)?;
+        self.sweep(lanes)
+    }
+
+    /// Removes every lane directory that `lanes` does not name.
+    fn sweep(&self, lanes: &[([u8; 32], u64)]) -> Result<()> {
+        let named: HashSet<_> = lanes
             .iter()
-            .map(|(key, lane)| (*key, lane.joined))
-            .filter(|lane| !lanes.contains(lane))
+            .map(|(key, joined)| lane_dir(key, *joined))
             .collect();
-        for (key, joined) in dropped {
-            self.lanes.remove(&key);
-            fs::remove_dir_all(self.dir.join(lane_dir(&key, joined)))?;
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if entry.file_type()?.is_dir() && !name.to_str().is_some_and(|n| named.contains(n)) {
+                fs::remove_dir_all(entry.path())?;
+            }
         }
-        let new: Vec<_> = lanes
-            .iter()
-            .filter(|(key, _)| !self.lanes.contains_key(key))
-            .copied()
-            .collect();
-        self.add(&new)?;
         Ok(())
     }
 
+    /// Opens the first lane of each validator in `lanes` not held.
     fn add(&mut self, lanes: &[([u8; 32], u64)]) -> Result<Held> {
         let mut held = Vec::new();
         for &(key, joined) in lanes {
+            if self.lanes.contains_key(&key) {
+                continue;
+            }
             let lane_dir = self.dir.join(lane_dir(&key, joined));
             fs::create_dir_all(&lane_dir)?;
             let (log, records) = Log::open(&lane_dir, SEGMENT_SIZE)?;
@@ -301,5 +315,40 @@ mod tests {
         store.append(&key, 0, &SignedBlock::default()).unwrap();
         store.set(&[]).unwrap();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_rejoined_lane_keeps_its_old_log_while_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [3; 32];
+        let (mut store, _) = Blocks::open(dir.path(), &[(key, 0)]).unwrap();
+        store.append(&key, 0, &SignedBlock::default()).unwrap();
+        store.sync(&key).unwrap();
+        store.set(&[(key, 2), (key, 0)]).unwrap();
+        store.append(&key, 0, &SignedBlock::default()).unwrap();
+        store.append(&key, 1, &SignedBlock::default()).unwrap();
+        store.sync(&key).unwrap();
+        drop(store);
+        let (mut store, held) = Blocks::open(dir.path(), &[(key, 2), (key, 0)]).unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].1.blocks.len(), 2);
+        assert!(dir.path().join(hex(&key)).exists());
+        store.set(&[(key, 2)]).unwrap();
+        assert!(!dir.path().join(hex(&key)).exists());
+    }
+
+    #[test]
+    fn opening_removes_the_logs_of_lanes_not_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key, other) = ([3; 32], [4; 32]);
+        for lane in [(key, 0), (key, 5), (other, 0)] {
+            drop(Blocks::open(dir.path(), &[lane]).unwrap());
+        }
+        drop(Blocks::open(dir.path(), &[(key, 5)]).unwrap());
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left, [lane_dir(&key, 5)]);
     }
 }

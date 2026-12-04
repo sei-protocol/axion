@@ -11,6 +11,7 @@
 #   RACE_STEP_SECS=20                 each step of the climb to saturation
 #   RACE_RATE=500                     the first step's tx/s
 #   RACE_ACCOUNTS=2000
+#   RACE_RATCHET_EPOCH_BLOCKS=1500 RACE_RATCHET_EPOCHS=4   mac-ratchet: an epoch, and the epochs a key exchange serves
 #   RACE_SLH_SECS=30 RACE_SLH_STEP_SECS=4 RACE_SLH_RATE=450 RACE_SLH_NS=6
 #                                     the same for sip5-slh, whose load costs
 #                                     about a core-second to sign per tx
@@ -20,7 +21,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 ns=${RACE_NS:-"6 25"}
-variants=${RACE_VARIANTS:-"classical sip5 sip5-slh mac-short mac-wide mac-short-slh"}
+variants=${RACE_VARIANTS:-"classical sip5 sip5-slh mac-short mac-wide mac-short-slh mac-ratchet"}
 workloads=${RACE_WORKLOADS:-"noop erc20 clob"}
 secs=${RACE_SECS:-120}
 step_secs=${RACE_STEP_SECS:-20}
@@ -30,6 +31,8 @@ slh_secs=${RACE_SLH_SECS:-30}
 slh_step_secs=${RACE_SLH_STEP_SECS:-4}
 slh_rate=${RACE_SLH_RATE:-450}
 slh_ns=${RACE_SLH_NS:-6}
+ratchet_epoch_blocks=${RACE_RATCHET_EPOCH_BLOCKS:-1500}
+ratchet_epochs=${RACE_RATCHET_EPOCHS:-4}
 baseline=${RACE_BASELINE:-origin/main}
 work=$root/target/pq-race
 out=${RACE_OUT:-$root/pq-race.json}
@@ -72,18 +75,20 @@ profile() {
 # run VARIANT N WORKLOAD: a fresh network, loaded, its result in a file.
 run() {
     local variant=$1 n=$2 workload=$3 mode=classical bin=$root/target/release/seth-follow
-    local dir=$work/net/$variant-$n-$workload pq=() alg=ml-dsa
+    local dir=$work/net/$variant-$n-$workload pq=() alg=ml-dsa shape=${variant%-slh} epochs=(0 0)
     case $variant in
     classical) bin=$work/main-target/release/seth-follow ;;
     sip5*) mode=pq ;;
     mac-*) mode=mac ;;
     esac
     [[ $variant == *-slh ]] && alg=slh-dsa
-    read -r accept tag_bits < <(profile "${variant%-slh}" "$n")
+    # Short tags under keys that ratchet each epoch.
+    [[ $variant == mac-ratchet ]] && shape=mac-short epochs=("$ratchet_epoch_blocks" "$ratchet_epochs")
+    read -r accept tag_bits < <(profile "$shape" "$n")
     rm -rf "$dir"
     mkdir -p "$dir"
     "$race" init --dir "$dir" --n "$n" --base-port "$base_port" --accounts "$accounts" \
-        --mode "$mode" --accept "$accept" --tag-bits "$tag_bits" --epoch-blocks 0 \
+        --mode "$mode" --accept "$accept" --tag-bits "$tag_bits" --epoch-blocks "${epochs[0]}" --ratchet-epochs "${epochs[1]}" \
         --genesis-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     [[ $mode == classical ]] || pq=(--pq "$dir/pq.json")
     local validators=()

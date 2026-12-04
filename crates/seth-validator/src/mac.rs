@@ -117,7 +117,7 @@ impl Certifier {
     fn own_tag(&self, tx: &MacTx) -> bool {
         let tr = tx.transcript();
         let claimed = mac::unpack(&tx.tags, usize::from(self.index), self.profile.tag_bits);
-        let key = mac::tag_key(&tx.sender, &self.profile.committee_id);
+        let key = mac::tag_key(&tx.sender, &self.profile.committee_id, tx.epoch);
         claimed.zip(key).is_some_and(|(claimed, key)| {
             mac::tags_equal(&mac::tag(&key, &tr, self.profile.tag_bits), &claimed)
         })

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: seth-pqrace init|run --dir DIR --n N --base-port PORT --accounts K \
-    --mode classical|pq|mac [--alg ml-dsa|slh-dsa] [init: --accept A --tag-bits BITS --epoch-blocks E --genesis-time RFC3339] \
+    --mode classical|pq|mac [--alg ml-dsa|slh-dsa] [init: --accept A --tag-bits BITS --epoch-blocks E --ratchet-epochs K --genesis-time RFC3339] \
     [run: --workload noop|erc20|clob --rate TXS --step-secs S --secs S --pids PID,..]";
 
 /// The flags after the command, each with its value.
@@ -62,6 +62,7 @@ fn start(args: &[String]) -> Result<(), String> {
             accept: number("accept", Some(0))? as u16,
             tag_bits: number("tag-bits", Some(0))? as u16,
             epoch_blocks: number("epoch-blocks", Some(0))?,
+            ratchet_epochs: number("ratchet-epochs", Some(0))?,
             genesis_time: text("genesis-time")?,
         }),
         "run" => {

@@ -2010,7 +2010,8 @@ async fn run() -> std::result::Result<(), String> {
                 .iter()
                 .position(|k| *k == seth_p2p::ed25519::public(&key));
             if let Some(index) = index {
-                seth_pq::mac::hold_keys(seth_pq::mac::KemKey::from_validator_seed(&key), index);
+                let kem = seth_pq::mac::KemKey::from_validator_seed(&key);
+                seth_pq::mac::hold_keys(kem, index, chain.network.evm.pq.mac_ratchet_epochs);
             }
             if let Some(certifier) = node.enable_mac(mac, committee) {
                 actors_mac = Some(tokio::spawn(async move { certifier.run().await }));

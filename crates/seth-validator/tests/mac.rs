@@ -46,13 +46,16 @@ fn member(account: Address) -> (Member, Vec<[u8; 32]>) {
         .iter()
         .map(|v| encapsulate(&v.kem, &account.into_word().0).unwrap());
     let (ciphertexts, tag_keys): (Vec<_>, Vec<_>) = made.unzip();
-    mac::hold_keys(KemKey::from_validator_seed(&seed(ME)), ME);
-    mac::learn(&MacSetupTx {
-        address: account,
-        committee_id: profile.committee_id.into(),
-        ciphertexts: ciphertexts.into_iter().map(Into::into).collect(),
-        ..Default::default()
-    });
+    mac::hold_keys(KemKey::from_validator_seed(&seed(ME)), ME, 0);
+    mac::learn(
+        &MacSetupTx {
+            address: account,
+            committee_id: profile.committee_id.into(),
+            ciphertexts: ciphertexts.into_iter().map(Into::into).collect(),
+            ..Default::default()
+        },
+        0,
+    );
     let keys: Vec<[u8; 32]> = validators.iter().map(|v| v.key).collect();
     let certifier = Certifier::new(seed(ME), keys[ME], profile, keys.clone()).unwrap();
     let member = Member {

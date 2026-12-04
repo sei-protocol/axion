@@ -34,6 +34,9 @@ pub struct Spec {
     /// The blocks in a MAC epoch, which bounds what an account's MAC
     /// transactions spend; zero for one endless epoch.
     pub mac_epoch_blocks: u64,
+    /// The epochs one key exchange serves an account's ratcheting tag keys,
+    /// zero for tag keys that last as long as the committee.
+    pub mac_ratchet_epochs: u64,
 }
 
 impl Default for Spec {
@@ -48,6 +51,7 @@ impl Default for Spec {
             governor: [0; 20],
             mac: mac::Profile::default(),
             mac_epoch_blocks: 0,
+            mac_ratchet_epochs: 0,
         }
     }
 }

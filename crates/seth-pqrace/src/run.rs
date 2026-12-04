@@ -14,7 +14,7 @@ use jsonrpsee::rpc_params;
 use serde_json::{json, Value};
 use seth_p2p::ed25519;
 use seth_p2p::verify::{Committee, Member};
-use seth_pq::mac::{self, Column, Report};
+use seth_pq::mac::{self, Column, KemKey, Ratchet, Report};
 use seth_pq::sip5;
 
 use crate::account::{Account, Call};
@@ -43,6 +43,8 @@ const HTTP_OVERHEAD: usize = 500;
 const BACKLOG_SECS: u64 = 1;
 /// The blocks between sending the bindings and their taking effect.
 const BIND_AFTER: u64 = 300;
+/// The seconds of an epoch left over for the accounts' MAC setups.
+const SETUP_SECS: u64 = 30;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Workload {
@@ -130,7 +132,8 @@ struct MacParams {
     kem: Vec<Vec<u8>>,
     accept: u16,
     tag_bits: u16,
-    epoch: u64,
+    epoch_blocks: u64,
+    ratchet_epochs: u64,
 }
 
 struct Net {
@@ -140,6 +143,8 @@ struct Net {
     owner: Vec<usize>,
     contracts: [Address; 2],
     mac: Option<MacParams>,
+    /// When the network was first seen, and its height then.
+    seen: (Instant, u64),
 }
 
 /// What was sent and is not yet final, and what became final.
@@ -226,7 +231,8 @@ impl Net {
                     kem: validators.iter().map(|v| unhex(&v["kem"])).collect(),
                     accept: found["accept"].as_u64().unwrap_or(0) as u16,
                     tag_bits: found["tagBits"].as_u64().unwrap_or(0) as u16,
-                    epoch: number(&found["epoch"]),
+                    epoch_blocks: number(&found["epochBlocks"]),
+                    ratchet_epochs: number(&found["ratchetEpochs"]),
                 })
             }
             _ => None,
@@ -234,9 +240,10 @@ impl Net {
         Ok(Self {
             owner: (0..=load.accounts).map(owner).collect(),
             validators,
-            follower,
             contracts: [deployer.create(0), deployer.create(1)],
             mac,
+            seen: (Instant::now(), head(&follower).await?),
+            follower,
         })
     }
 
@@ -245,6 +252,26 @@ impl Net {
     async fn send(&self, index: u64, raw: &[u8]) -> Result<Value, String> {
         let owner = &self.validators[self.owner[index as usize]];
         ask(owner, "eth_sendRawTransaction", vec![hexed(raw)]).await
+    }
+
+    /// The MAC epoch of the next block, once it has `secs` left to run.
+    async fn epoch(&self, secs: u64) -> Result<u64, String> {
+        let blocks = self.mac.as_ref().map_or(0, |mac| mac.epoch_blocks);
+        if blocks == 0 {
+            return Ok(0);
+        }
+        loop {
+            let next = head(&self.follower).await? + 1;
+            let made = (next - self.seen.1).max(1) as f64;
+            let per_block = self.seen.0.elapsed().as_secs_f64() / made;
+            if blocks as f64 * per_block < secs as f64 {
+                return Err(format!("an epoch of {blocks} blocks is under {secs} s"));
+            }
+            if (blocks - next % blocks) as f64 * per_block >= secs as f64 {
+                return Ok(next / blocks);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 
     async fn nonce(&self, address: Address) -> Result<u64, String> {
@@ -378,7 +405,7 @@ fn sign(
     load: &Load,
     accounts: &mut [(u64, Account)],
     count: usize,
-    valid_until: u64,
+    (epoch, valid_until): (u64, u64),
 ) -> Vec<Signed> {
     let mut signed = Vec::with_capacity(count);
     for turn in 0..count {
@@ -386,7 +413,10 @@ fn sign(
         let call = load.workload.call(&net.contracts, *index, account.nonce);
         signed.push(match (load.mode, &net.mac) {
             (Mode::Classical, _) => account.classical(&call),
-            (Mode::Mac, Some(mac)) => account.mac(&call, mac.epoch, valid_until, mac.tag_bits),
+            (Mode::Mac, Some(mac)) => {
+                let epoch = (epoch, mac.ratchet_epochs);
+                account.mac(&call, epoch, valid_until, mac.tag_bits)
+            }
             _ => (account.pq_auth(&call), B256::ZERO),
         });
         account.nonce += 1;
@@ -478,6 +508,7 @@ async fn step(
     accounts: &mut Vec<Account>,
     rate: u64,
     secs: u64,
+    epoch: u64,
 ) -> Result<Value, String> {
     let valid_until = head(&net.follower).await? + 1_000_000;
     let mut groups: Vec<Vec<(u64, Account)>> = (0..SENDERS).map(|_| Vec::new()).collect();
@@ -492,7 +523,7 @@ async fn step(
         let signing: Vec<_> = groups
             .chunks_mut(per_thread)
             .map(|groups| {
-                let sign = |group: &mut Vec<_>| sign(net, load, group, each, valid_until);
+                let sign = |group: &mut Vec<_>| sign(net, load, group, each, (epoch, valid_until));
                 scope.spawn(move || groups.iter_mut().map(sign).collect::<Vec<_>>())
             })
             .collect();
@@ -639,7 +670,24 @@ fn verify_cost(load: &Load, net: &Net) -> (f64, Value) {
             };
             let bytes = column.encode(&profile).len() as f64 / 256.0;
             let cost = tag + signed * f64::from(load.n) / 256.0;
+            // What an epoch costs a validator for each account: a ratchet
+            // step, against the decapsulation of a new setup; and what the
+            // setup costs the account for each validator.
+            let mut ratchet = Ratchet::mix(None, &[9; 32], 0, u64::MAX);
+            let mut epoch = 0;
+            let step = timed(|| {
+                epoch += 1;
+                _ = ratchet.key(epoch, u64::MAX);
+            });
+            let kem = KemKey::from_validator_seed(&seed);
+            let (ciphertext, _) = mac::encapsulate(&kem.public(), &[5; 32]).expect("a key");
+            let decapsulate = timed(|| _ = kem.decapsulate(&ciphertext));
+            let public = kem.public();
+            let encapsulate = timed(|| _ = mac::encapsulate(&public, &[5; 32]));
             let detail = json!({
+                "ratchet_step_us": step * 1e6,
+                "kem_decapsulate_us": decapsulate * 1e6,
+                "kem_encapsulate_us": encapsulate * 1e6,
                 "tag_check_us": tag * 1e6,
                 "report_verify_us": signed * 1e6,
                 "check_bytes_per_tx_per_validator": bytes,
@@ -687,6 +735,46 @@ async fn agreement(net: &Net) -> Result<Value, String> {
         "nodes": nodes.len(),
         "agree": roots.iter().all(|root| *root == roots[0]),
     }))
+}
+
+/// The MAC epoch a step of `secs` runs in whole. Accounts whose ratcheting
+/// tag keys are due a key exchange by then make it first, which `rekeys`
+/// then tells of.
+async fn rekey(
+    net: &Arc<Net>,
+    load: &Load,
+    accounts: &mut [Account],
+    secs: u64,
+    rekeys: &mut Vec<Value>,
+) -> Result<u64, String> {
+    // A step is given half as long again, to sign and to become final.
+    let epoch = net.epoch(secs + secs / 2 + SETUP_SECS).await?;
+    let Some(mac) = net.mac.as_ref().filter(|mac| mac.ratchet_epochs != 0) else {
+        return Ok(epoch);
+    };
+    if accounts[0].tag_keys[0].due(mac.ratchet_epochs) <= epoch {
+        let (started, own, (theirs, _)) = (
+            Instant::now(),
+            usage(&[std::process::id()]).0,
+            usage(&load.pids),
+        );
+        let (id, mixed) = (mac.committee_id, (epoch, mac.ratchet_epochs));
+        let make = |a: &mut Account| a.mac_setup(id, &mac.kem, mixed);
+        let bytes = net.round(accounts, 0, make).await?;
+        let count = accounts.len() as f64;
+        rekeys.push(json!({
+            "epoch": epoch,
+            "bytes_per_account": bytes / accounts.len() as u64,
+            "secs": started.elapsed().as_secs_f64(),
+            "client_cpu_ms_per_account": (usage(&[std::process::id()]).0 - own) * 1e3 / count,
+            // All of what the validators did meanwhile, consensus included.
+            "validators_cpu_ms_per_account": (usage(&load.pids).0 - theirs) * 1e3 / count,
+        }));
+    }
+    match net.epoch(0).await? == epoch {
+        true => Ok(epoch),
+        false => Err("the key exchange ran into the next epoch".into()),
+    }
 }
 
 pub async fn run(load: Load) -> Result<Value, String> {
@@ -750,24 +838,29 @@ pub async fn run(load: Load) -> Result<Value, String> {
             let (id, kem) = (mac.committee_id, mac.kem.clone());
             if bound["mac"].is_null() || bound.is_null() {
                 let started = Instant::now();
+                let epoch = (net.epoch(SETUP_SECS).await?, mac.ratchet_epochs);
                 let bytes = net
-                    .round(&mut accounts, 0, |a| a.mac_setup(id, &kem))
+                    .round(&mut accounts, 0, |a| a.mac_setup(id, &kem, epoch))
                     .await?;
+                if net.epoch(0).await? != epoch.0 {
+                    return Err("the setups ran into the next epoch".into());
+                }
                 // What a change of committee costs every account again.
                 setup["mac_setup_bytes_per_account"] = json!(bytes / load.accounts);
                 setup["mac_setup_secs"] = json!(started.elapsed().as_secs_f64());
             } else {
-                accounts.iter_mut().for_each(|a| _ = a.mac_setup(id, &kem));
+                return Err("the accounts' tag keys are from an earlier run".into());
             }
         }
     }
     setup["secs"] = json!(setup_started.elapsed().as_secs_f64());
     let (verify, verify_detail) = verify_cost(&load, &net);
 
-    let mut steps = Vec::new();
+    let (mut steps, mut rekeys) = (Vec::new(), Vec::new());
     let (mut rate, mut best) = (load.rate, None);
     for _ in 0..MAX_STEPS {
-        let result = step(&net, &load, &mut accounts, rate, load.step_secs).await?;
+        let epoch = rekey(&net, &load, &mut accounts, load.step_secs, &mut rekeys).await?;
+        let result = step(&net, &load, &mut accounts, rate, load.step_secs, epoch).await?;
         let kept_up = result["kept_up"] == json!(true);
         eprintln!(
             "step {rate} tx/s: final {:.0} tx/s, p99 {:.0} ms, kept up: {kept_up}",
@@ -793,7 +886,11 @@ pub async fn run(load: Load) -> Result<Value, String> {
     }
     // Without a rate it kept up with, it is measured saturated at the lowest.
     let sustained_rate = best.unwrap_or(rate);
-    let mut sustained = step(&net, &load, &mut accounts, sustained_rate, load.secs).await?;
+    let epoch = rekey(&net, &load, &mut accounts, load.secs, &mut rekeys).await?;
+    let mut sustained = step(&net, &load, &mut accounts, sustained_rate, load.secs, epoch).await?;
+    if net.mac.as_ref().is_some_and(|mac| mac.ratchet_epochs != 0) {
+        setup["rekeys"] = json!(rekeys);
+    }
     let tps = sustained["final_tps"].as_f64().unwrap_or(0.0);
     sustained["verify_cores_modelled"] = json!(tps * verify);
     sustained["follower_keeps_up"] = json!(sustained["follower_lag_blocks"].as_u64() <= Some(5));

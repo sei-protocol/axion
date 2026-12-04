@@ -4,24 +4,32 @@
 # loaded by this branch's load generator.
 #
 #   RACE_NS="6 25"                    committee sizes
-#   RACE_VARIANTS="classical sip5 mac-short mac-wide"
+#   RACE_VARIANTS="classical sip5 sip5-slh mac-short mac-wide mac-short-slh"
+#                                     -slh: SLH-DSA-SHA2-128s keys, not ML-DSA-44
 #   RACE_WORKLOADS="noop erc20 clob"
 #   RACE_SECS=120                     the sustained run at saturation
 #   RACE_STEP_SECS=20                 each step of the climb to saturation
 #   RACE_RATE=500                     the first step's tx/s
 #   RACE_ACCOUNTS=2000
+#   RACE_SLH_SECS=30 RACE_SLH_STEP_SECS=5 RACE_SLH_RATE=300 RACE_SLH_NS=6
+#                                     the same for sip5-slh, whose load costs
+#                                     about a core-second to sign per tx
 #   RACE_BASELINE=origin/main
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 ns=${RACE_NS:-"6 25"}
-variants=${RACE_VARIANTS:-"classical sip5 mac-short mac-wide"}
+variants=${RACE_VARIANTS:-"classical sip5 sip5-slh mac-short mac-wide mac-short-slh"}
 workloads=${RACE_WORKLOADS:-"noop erc20 clob"}
 secs=${RACE_SECS:-120}
 step_secs=${RACE_STEP_SECS:-20}
 rate=${RACE_RATE:-500}
 accounts=${RACE_ACCOUNTS:-2000}
+slh_secs=${RACE_SLH_SECS:-30}
+slh_step_secs=${RACE_SLH_STEP_SECS:-5}
+slh_rate=${RACE_SLH_RATE:-300}
+slh_ns=${RACE_SLH_NS:-6}
 baseline=${RACE_BASELINE:-origin/main}
 work=$root/target/pq-race
 out=${RACE_OUT:-$root/pq-race.json}
@@ -64,13 +72,14 @@ profile() {
 # run VARIANT N WORKLOAD: a fresh network, loaded, its result in a file.
 run() {
     local variant=$1 n=$2 workload=$3 mode=classical bin=$root/target/release/seth-follow
-    local dir=$work/net/$variant-$n-$workload pq=()
+    local dir=$work/net/$variant-$n-$workload pq=() alg=ml-dsa
     case $variant in
     classical) bin=$work/main-target/release/seth-follow ;;
-    sip5) mode=pq ;;
+    sip5*) mode=pq ;;
     mac-*) mode=mac ;;
     esac
-    read -r accept tag_bits < <(profile "$variant" "$n")
+    [[ $variant == *-slh ]] && alg=slh-dsa
+    read -r accept tag_bits < <(profile "${variant%-slh}" "$n")
     rm -rf "$dir"
     mkdir -p "$dir"
     "$race" init --dir "$dir" --n "$n" --base-port "$base_port" --accounts "$accounts" \
@@ -103,10 +112,12 @@ run() {
     done
     local ok=true
     "$race" run --dir "$dir" --n "$n" --base-port "$base_port" --accounts "$accounts" \
-        --mode "$mode" --workload "$workload" --rate "$rate" --step-secs "$step_secs" \
+        --mode "$mode" --alg "$alg" --workload "$workload" --rate "$rate" --step-secs "$step_secs" \
         --secs "$secs" --pids "$(IFS=,; echo "${validators[*]}")" \
         >"$dir/result.json" 2>"$dir/loadgen.log" || ok=false
     stop
+    # A node's data is of no use once it stops, and a run writes gigabytes.
+    rm -rf "$dir"/v*/data "$dir/follower/data"
     if ! $ok; then
         echo "{\"error\": $(tail -n 3 "$dir/loadgen.log" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')}" >"$dir/result.json"
     fi
@@ -116,7 +127,15 @@ run() {
 for n in $ns; do
     for variant in $variants; do
         for workload in $workloads; do
-            run "$variant" "$n" "$workload"
+            case $variant in
+            sip5-slh)
+                [[ " $slh_ns " == *" $n "* ]] || continue
+                secs=$slh_secs step_secs=$slh_step_secs rate=$slh_rate run "$variant" "$n" "$workload"
+                ;;
+            # SLH-DSA signs the setup alone, whatever the workload.
+            mac-short-slh) [[ $workload != noop ]] || run "$variant" "$n" "$workload" ;;
+            *) run "$variant" "$n" "$workload" ;;
+            esac
         done
     done
 done

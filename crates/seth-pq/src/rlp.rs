@@ -53,10 +53,10 @@ pub fn optional(buf: &mut &[u8], len: usize) -> alloy_rlp::Result<Bytes> {
     }
 }
 
-/// A byte string `len` bytes long.
-pub fn exact(buf: &mut &[u8], len: usize) -> alloy_rlp::Result<Bytes> {
+/// A byte string of one of the lengths in `lens`.
+pub fn sized(buf: &mut &[u8], lens: &[usize]) -> alloy_rlp::Result<Bytes> {
     let bytes = Bytes::decode(buf)?;
-    if bytes.len() == len {
+    if lens.contains(&bytes.len()) {
         Ok(bytes)
     } else {
         Err(alloy_rlp::Error::UnexpectedLength)

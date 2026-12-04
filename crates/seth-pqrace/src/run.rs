@@ -29,6 +29,8 @@ const MAX_P99: Duration = Duration::from_secs(5);
 const SENDERS: usize = 256;
 /// How long the network has to finish what a step sent.
 const DRAIN: Duration = Duration::from_secs(60);
+/// The lowest rate, in tx/s, the climb down from the first step reaches.
+const MIN_RATE: u64 = 50;
 const MAX_STEPS: usize = 12;
 /// What the load generator's own requests and their answers put on the
 /// loopback interface, to leave out of what the validators sent.
@@ -80,7 +82,7 @@ impl Workload {
                 Call {
                     to: TxKind::Call(contracts[0]),
                     data: data.concat().into(),
-                    gas: 300_000,
+                    gas: 400_000,
                 }
             }
             Self::Clob => {
@@ -112,6 +114,8 @@ pub struct Load {
     pub base_port: u16,
     pub accounts: u64,
     pub mode: Mode,
+    /// Accounts bind SLH-DSA-SHA2-128s keys rather than ML-DSA-44 ones.
+    pub slh: bool,
     pub workload: Workload,
     pub rate: u64,
     pub step_secs: u64,
@@ -630,13 +634,22 @@ fn verify_cost(load: &Load, net: &Net) -> (f64, Value) {
             (cost, detail)
         }
         _ => {
-            let account = Account::new(0).with_pq();
             let message = B256::repeat_byte(7);
-            let key = seth_pq::sip5::PqSigner::from_seed(&crate::net::seed("pqrace-pq", 0));
+            let seed = crate::net::seed("pqrace-pq", 0);
+            let key = match load.slh {
+                true => sip5::PqSigner::slh_from_seed(&seed),
+                false => sip5::PqSigner::from_seed(&seed),
+            };
+            let started = Instant::now();
             let signature = key.sign(&message);
-            drop(account);
-            let verify = timed(|| assert!(sip5::verify(&key.pk, &message, &signature)));
-            (verify, json!({ "ml_dsa_44_verify_us": verify * 1e6 }))
+            let sign = started.elapsed().as_secs_f64();
+            let verify = timed(|| assert!(sip5::verify(key.alg_id, &key.pk, &message, &signature)));
+            let detail = json!({
+                "algorithm": if load.slh { "SLH-DSA-SHA2-128s" } else { "ML-DSA-44" },
+                "verify_us": verify * 1e6,
+                "sign_ms": sign * 1e3,
+            });
+            (verify, detail)
         }
     }
 }
@@ -668,7 +681,7 @@ pub async fn run(load: Load) -> Result<Value, String> {
     let pq = load.mode != Mode::Classical;
     let mut accounts: Vec<Account> = (0..load.accounts)
         .map(|index| match pq {
-            true => Account::new(index).with_pq(),
+            true => Account::new(index).with_pq(load.slh),
             false => Account::new(index),
         })
         .collect();
@@ -687,6 +700,12 @@ pub async fn run(load: Load) -> Result<Value, String> {
         };
         net.round(&mut deployer, load.accounts, |a| a.classical(&call).0)
             .await?;
+    }
+    for contract in net.contracts {
+        let params = vec![hexed(&contract[..]), json!("latest")];
+        if unhex(&ask(&net.follower, "eth_getCode", params).await?).is_empty() {
+            return Err(format!("{contract} was not deployed"));
+        }
     }
     let mut setup = json!({});
     if pq {
@@ -733,14 +752,24 @@ pub async fn run(load: Load) -> Result<Value, String> {
             result["p99_ms"].as_f64().unwrap_or(0.0)
         );
         steps.push(result);
-        if !kept_up {
-            break;
+        match (kept_up, best) {
+            (true, None) if rate < load.rate => best = Some(rate),
+            (true, _) => {
+                best = Some(rate);
+                rate = rate * 3 / 2;
+                continue;
+            }
+            // Too fast from the first step: climb down instead.
+            (false, None) if rate > MIN_RATE => {
+                rate = (rate / 2).max(MIN_RATE);
+                continue;
+            }
+            (false, _) => {}
         }
-        best = Some(rate);
-        rate = rate * 3 / 2;
+        break;
     }
-    // Without a rate it kept up with, it is measured saturated at the first.
-    let sustained_rate = best.unwrap_or(load.rate);
+    // Without a rate it kept up with, it is measured saturated at the lowest.
+    let sustained_rate = best.unwrap_or(rate);
     let mut sustained = step(&net, &load, &mut accounts, sustained_rate, load.secs).await?;
     let tps = sustained["final_tps"].as_f64().unwrap_or(0.0);
     sustained["verify_cores_modelled"] = json!(tps * verify);

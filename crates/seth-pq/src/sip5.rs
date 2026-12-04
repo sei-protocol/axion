@@ -1,4 +1,4 @@
-//! SIP-5 with its initial ML-DSA-44 profile.
+//! SIP-5 with its initial ML-DSA-44 profile and an SLH-DSA-SHA2-128s one.
 //!
 //! Where SIP-5 leaves a value open this module pins one, marked `PINNED`.
 
@@ -7,6 +7,8 @@ use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256}
 use alloy_rlp::Encodable;
 use fips204::ml_dsa_44;
 use fips204::traits::{KeyGen, SerDes, Signer as _, Verifier};
+use fips205::slh_dsa_sha2_128s;
+use fips205::traits::{KeyGen as _, SerDes as _, Signer as _, Verifier as _};
 
 use crate::rlp::{self, List};
 
@@ -15,6 +17,9 @@ pub const SET_PQ_KEY_TX_TYPE: u8 = 0x71;
 /// PINNED: SIP-5 names the type and gives it no value.
 pub const CREATE_PQ_ACCOUNT_TX_TYPE: u8 = 0x72;
 pub const ML_DSA_44_ID: u8 = 0x01;
+/// PINNED: SIP-5 allows ML-DSA-44 alone; this profile and its identifier are
+/// this implementation's. It signs under `SIP5_ML_DSA_CONTEXT` too.
+pub const SLH_DSA_SHA2_128S_ID: u8 = 0x02;
 pub const SOLO: u8 = 0x00;
 pub const DUAL: u8 = 0x01;
 pub const NO_CUTOFF: u64 = u64::MAX;
@@ -27,8 +32,10 @@ pub const PQ_TX_CONTEXT: &[u8] = SIP5_ML_DSA_CONTEXT;
 pub const AUTH_KIND_BIND: u8 = 0x01;
 pub const AUTH_KIND_POP: u8 = 0x02;
 pub const AUTH_KIND_CREATE_POP: u8 = 0x04;
-pub const PK_LEN: usize = 1312;
-pub const SIG_LEN: usize = 2420;
+/// The lengths a post-quantum signature has, by algorithm.
+const SIG_LENS: &[usize] = &[ml_dsa_44::SIG_LEN, slh_dsa_sha2_128s::SIG_LEN];
+/// The same, for a signature that may be absent.
+const OPTIONAL_SIG_LENS: &[usize] = &[0, ml_dsa_44::SIG_LEN, slh_dsa_sha2_128s::SIG_LEN];
 pub const CLASSICAL_SIG_LEN: usize = 65;
 
 /// SIP-5's draft gas schedule. PINNED: the last three have no draft value.
@@ -194,7 +201,7 @@ impl PqAuthTx {
             sender: rlp::item(buf)?,
             alg_id: rlp::item(buf)?,
             classical_signature: rlp::optional(buf, CLASSICAL_SIG_LEN)?,
-            pq_signature: rlp::exact(buf, SIG_LEN)?,
+            pq_signature: rlp::sized(buf, SIG_LENS)?,
         };
         rlp::end(buf)?;
         Ok(tx)
@@ -292,6 +299,7 @@ impl<'a> Signed<'a> {
             // A post-quantum signature is invalid when no binding exists.
             let binding = binding.ok_or(Reject::Signatures(mode))?;
             checks.push(Check {
+                alg_id: binding.alg_id,
                 key: &binding.pk,
                 message: self.message,
                 signature: self.pq,
@@ -329,6 +337,7 @@ impl<'a> Signed<'a> {
 /// A post-quantum signature still to verify.
 #[derive(Debug, Clone, Copy)]
 pub struct Check<'a> {
+    pub alg_id: u8,
     pub key: &'a [u8],
     pub message: B256,
     pub signature: &'a [u8],
@@ -338,7 +347,7 @@ pub struct Check<'a> {
 
 impl Check<'_> {
     pub fn verify(&self) -> Result<(), Reject> {
-        if verify(self.key, &self.message, self.signature) {
+        if verify(self.alg_id, self.key, &self.message, self.signature) {
             Ok(())
         } else {
             Err(self.failure)
@@ -378,7 +387,7 @@ impl Mode {
                 Self::Invalid
             };
         };
-        if binding.alg_id != ML_DSA_44_ID || height >= disabled_at {
+        if !enabled(binding.alg_id, height, disabled_at) {
             return Self::AlgorithmDisabled;
         }
         if height >= h_q {
@@ -433,44 +442,110 @@ pub fn recover(message: &B256, signature: &[u8]) -> Option<Address> {
     signature.recover_address_from_prehash(message).ok()
 }
 
-/// Whether `signature` is `key`'s ML-DSA-44 signature over `message`.
-pub fn verify(key: &[u8], message: &B256, signature: &[u8]) -> bool {
-    let (Ok(key), Ok(signature)) = (
-        <[u8; PK_LEN]>::try_from(key),
-        <[u8; SIG_LEN]>::try_from(signature),
-    ) else {
-        return false;
-    };
-    ml_dsa_44::PublicKey::try_from_bytes(key)
-        .is_ok_and(|key| key.verify(&message.0, &signature, SIP5_ML_DSA_CONTEXT))
+/// Reads a post-quantum signature, of any allowed algorithm's length.
+pub fn signature(buf: &mut &[u8]) -> alloy_rlp::Result<Bytes> {
+    rlp::sized(buf, SIG_LENS)
 }
 
-/// An ML-DSA-44 key that signs SIP-5 messages.
+/// The public key length of an allowed algorithm.
+pub fn key_len(alg_id: u8) -> Option<usize> {
+    match alg_id {
+        ML_DSA_44_ID => Some(ml_dsa_44::PK_LEN),
+        SLH_DSA_SHA2_128S_ID => Some(slh_dsa_sha2_128s::PK_LEN),
+        _ => None,
+    }
+}
+
+/// Whether bindings of the algorithm authorize at `height`, given the
+/// height ML-DSA-44 is disabled at. PINNED: SLH-DSA has no such height.
+fn enabled(alg_id: u8, height: u64, ml_dsa_44_disabled_at: u64) -> bool {
+    match alg_id {
+        ML_DSA_44_ID => height < ml_dsa_44_disabled_at,
+        _ => key_len(alg_id).is_some(),
+    }
+}
+
+/// Whether `signature` is `key`'s signature over `message` under the
+/// algorithm.
+pub fn verify(alg_id: u8, key: &[u8], message: &B256, signature: &[u8]) -> bool {
+    match alg_id {
+        ML_DSA_44_ID => {
+            let (Ok(key), Ok(signature)) = (key.try_into(), signature.try_into()) else {
+                return false;
+            };
+            ml_dsa_44::PublicKey::try_from_bytes(key)
+                .is_ok_and(|key| key.verify(&message.0, signature, SIP5_ML_DSA_CONTEXT))
+        }
+        SLH_DSA_SHA2_128S_ID => {
+            let (Ok(key), Ok(signature)) = (key.try_into(), signature.try_into()) else {
+                return false;
+            };
+            slh_dsa_sha2_128s::PublicKey::try_from_bytes(key)
+                .is_ok_and(|key| key.verify(&message.0, signature, SIP5_ML_DSA_CONTEXT))
+        }
+        _ => false,
+    }
+}
+
+enum SigningKey {
+    MlDsa44(Box<ml_dsa_44::PrivateKey>),
+    SlhDsaSha2128s(Box<slh_dsa_sha2_128s::PrivateKey>),
+}
+
+/// A post-quantum key that signs SIP-5 messages.
 pub struct PqSigner {
-    key: ml_dsa_44::PrivateKey,
+    key: SigningKey,
+    pub alg_id: u8,
     pub pk: Vec<u8>,
 }
 
 impl PqSigner {
+    /// An ML-DSA-44 key.
     pub fn from_seed(seed: &[u8; 32]) -> Self {
         let (pk, key) = ml_dsa_44::KG::keygen_from_seed(seed);
         Self {
-            key,
+            key: SigningKey::MlDsa44(Box::new(key)),
+            alg_id: ML_DSA_44_ID,
+            pk: pk.into_bytes().to_vec(),
+        }
+    }
+
+    /// An SLH-DSA-SHA2-128s key.
+    pub fn slh_from_seed(seed: &[u8; 32]) -> Self {
+        let part = |label: u8| -> [u8; slh_dsa_sha2_128s::N] {
+            let mut preimage = seed.to_vec();
+            preimage.push(label);
+            keccak256(preimage)[..slh_dsa_sha2_128s::N]
+                .try_into()
+                .expect("a hash is longer than a seed part")
+        };
+        let (pk, key) = slh_dsa_sha2_128s::KG::keygen_from_seed(&part(0), &part(1), &part(2));
+        Self {
+            key: SigningKey::SlhDsaSha2128s(Box::new(key)),
+            alg_id: SLH_DSA_SHA2_128S_ID,
             pk: pk.into_bytes().to_vec(),
         }
     }
 
     pub fn sign(&self, message: &B256) -> Bytes {
-        let signature = self
-            .key
-            .try_sign(&message.0, SIP5_ML_DSA_CONTEXT)
-            .expect("the context is short and the system has randomness");
-        Bytes::copy_from_slice(&signature)
+        const WHY: &str = "the context is short and the system has randomness";
+        match &self.key {
+            SigningKey::MlDsa44(key) => key
+                .try_sign(&message.0, SIP5_ML_DSA_CONTEXT)
+                .expect(WHY)
+                .to_vec()
+                .into(),
+            SigningKey::SlhDsaSha2128s(key) => key
+                .try_sign(&message.0, SIP5_ML_DSA_CONTEXT, true)
+                .expect(WHY)
+                .to_vec()
+                .into(),
+        }
     }
 
     /// The address the key registers at by derivation.
     pub fn address(&self) -> Address {
-        pq_address(ML_DSA_44_ID, &self.pk)
+        pq_address(self.alg_id, &self.pk)
     }
 }
 
@@ -591,10 +666,10 @@ impl SetPqKeyTx {
             transition_mode: rlp::item(buf)?,
             payer_alg_id: rlp::item(buf)?,
             payer_classical_signature: rlp::optional(buf, CLASSICAL_SIG_LEN)?,
-            payer_pq_signature: rlp::optional(buf, SIG_LEN)?,
+            payer_pq_signature: rlp::sized(buf, OPTIONAL_SIG_LENS)?,
             auth_classical_signature: rlp::optional(buf, CLASSICAL_SIG_LEN)?,
-            auth_pq_signature: rlp::optional(buf, SIG_LEN)?,
-            pop: rlp::exact(buf, SIG_LEN)?,
+            auth_pq_signature: rlp::sized(buf, OPTIONAL_SIG_LENS)?,
+            pop: rlp::sized(buf, SIG_LENS)?,
         };
         rlp::end(buf)?;
         Ok(tx)
@@ -719,6 +794,7 @@ impl SetPqKeyTx {
             target.check_party(target_mode, parties.target, checks)?;
         }
         checks.push(Check {
+            alg_id: self.key.alg_id,
             key: &self.key.pk,
             message: self.pop_message(),
             signature: &self.pop,
@@ -737,10 +813,13 @@ impl SetPqKeyTx {
 /// The new key's algorithm accepts new bindings and the key is well formed.
 fn check_new_key(key: &NewKey, parties: &Parties<'_>) -> Result<(), Reject> {
     // An algorithm with an announced deprecation takes no new bindings.
-    if key.alg_id != ML_DSA_44_ID || parties.disabled_at != NO_CUTOFF {
+    let Some(len) = key_len(key.alg_id) else {
+        return Err(Reject::Algorithm);
+    };
+    if key.alg_id == ML_DSA_44_ID && parties.disabled_at != NO_CUTOFF {
         return Err(Reject::Algorithm);
     }
-    if key.pk.len() != PK_LEN {
+    if key.pk.len() != len {
         return Err(Reject::Malformed);
     }
     Ok(())
@@ -825,8 +904,8 @@ impl CreatePqAccountTx {
             initial_value: rlp::item(buf)?,
             payer_alg_id: rlp::item(buf)?,
             payer_classical_signature: rlp::optional(buf, CLASSICAL_SIG_LEN)?,
-            payer_pq_signature: rlp::optional(buf, SIG_LEN)?,
-            pop: rlp::exact(buf, SIG_LEN)?,
+            payer_pq_signature: rlp::sized(buf, OPTIONAL_SIG_LENS)?,
+            pop: rlp::sized(buf, SIG_LENS)?,
         };
         rlp::end(buf)?;
         Ok(tx)
@@ -868,6 +947,7 @@ impl CreatePqAccountTx {
         };
         payer.check_party(parties.mode(parties.payer), parties.payer, checks)?;
         checks.push(Check {
+            alg_id: self.key.alg_id,
             key: &self.key.pk,
             message: self.pop_message(),
             signature: &self.pop,

@@ -5,7 +5,7 @@ use alloy_primitives::{Address, U256};
 use serde_json::{json, Value};
 use seth_executor::StateReadError;
 use seth_pq::registry::{self, Slots, REGISTRY};
-use seth_pq::sip5::{Mode, ML_DSA_44_ID, NO_CUTOFF};
+use seth_pq::sip5::{Mode, ML_DSA_44_ID, NO_CUTOFF, SLH_DSA_SHA2_128S_ID};
 
 use crate::{address, arg, data, head_state, quantity, state_failed, Chain, RpcResult};
 
@@ -84,8 +84,11 @@ pub(crate) fn parameters(node: &dyn Chain, args: &[Value]) -> RpcResult {
         "hReg": height(spec.h_reg),
         "hQ": height(h_q),
         "gCutoffNotice": quantity(spec.cutoff_notice),
-        "allowedPQAlgorithms": [quantity(ML_DSA_44_ID)],
-        "algorithmDeprecations": { "0x1": height(spec.ml_dsa_44_disabled_at) },
+        "allowedPQAlgorithms": [quantity(ML_DSA_44_ID), quantity(SLH_DSA_SHA2_128S_ID)],
+        "algorithmDeprecations": {
+            "0x1": height(spec.ml_dsa_44_disabled_at),
+            "0x2": height(NO_CUTOFF),
+        },
         "maxPQAuthBytesPerBlock": quantity(spec.max_auth_bytes_per_block),
         "maxPQCreateProbes": quantity(spec.max_create_probes),
     }))

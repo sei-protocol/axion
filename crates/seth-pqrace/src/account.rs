@@ -5,7 +5,7 @@ use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use k256::ecdsa::SigningKey;
 use seth_pq::mac::{self, MacSetupTx, MacTx};
-use seth_pq::sip5::{Fees, NewKey, PqAuthTx, PqSigner, SetPqKeyTx, ML_DSA_44_ID, SOLO};
+use seth_pq::sip5::{Fees, NewKey, PqAuthTx, PqSigner, SetPqKeyTx, SOLO};
 
 use crate::net::{seed, CHAIN_ID};
 
@@ -53,9 +53,14 @@ impl Account {
         }
     }
 
-    /// Derives the account's ML-DSA-44 key, which takes a while.
-    pub fn with_pq(mut self) -> Self {
-        self.pq = Some(PqSigner::from_seed(&seed("pqrace-pq", self.index)));
+    /// Derives the account's post-quantum key, an SLH-DSA-SHA2-128s one if
+    /// `slh` and an ML-DSA-44 one otherwise, which takes a while.
+    pub fn with_pq(mut self, slh: bool) -> Self {
+        let seed = seed("pqrace-pq", self.index);
+        self.pq = Some(match slh {
+            true => PqSigner::slh_from_seed(&seed),
+            false => PqSigner::from_seed(&seed),
+        });
         self
     }
 
@@ -105,7 +110,7 @@ impl Account {
             payer: self.address,
             address: self.address,
             key: NewKey {
-                alg_id: ML_DSA_44_ID,
+                alg_id: pq.alg_id,
                 pk: pq.pk.clone().into(),
             },
             activate_height: activate,
@@ -117,14 +122,14 @@ impl Account {
         tx.encode()
     }
 
-    /// A SIP-5 transaction signed with ML-DSA-44.
+    /// A SIP-5 transaction signed with the post-quantum key.
     pub fn pq_auth(&self, call: &Call) -> Vec<u8> {
         let mut tx = PqAuthTx {
             fees: fees(self.nonce, call.gas),
             to: call.to,
             data: call.data.clone(),
             sender: self.address,
-            alg_id: ML_DSA_44_ID,
+            alg_id: self.pq().alg_id,
             ..Default::default()
         };
         tx.pq_signature = self.pq().sign(&tx.message());
@@ -154,7 +159,7 @@ impl Account {
             per_tx_cap: U256::MAX >> 1,
             epoch_cap: U256::MAX >> 1,
             ciphertexts,
-            alg_id: ML_DSA_44_ID,
+            alg_id: self.pq().alg_id,
             ..Default::default()
         };
         tx.pq_signature = self.pq().sign(&tx.message());

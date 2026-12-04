@@ -242,7 +242,7 @@ impl MacSetupTx {
             epoch_cap: rlp::item(buf)?,
             ciphertexts: rlp::item::<Vec<Bytes>>(buf)?,
             alg_id: rlp::item(buf)?,
-            pq_signature: rlp::exact(buf, sip5::SIG_LEN)?,
+            pq_signature: sip5::signature(buf)?,
         };
         rlp::end(buf)?;
         Ok(tx)
@@ -260,7 +260,7 @@ impl MacSetupTx {
     pub fn gas_floor(&self) -> u64 {
         let bytes: usize = self.ciphertexts.iter().map(|c| c.len()).sum();
         21_000
-            + (bytes + sip5::SIG_LEN) as u64 * sip5::G_AUTH_BYTE
+            + (bytes + self.pq_signature.len()) as u64 * sip5::G_AUTH_BYTE
             + sip5::G_PQ_VERIFY
             + sip5::G_BINDING_READ
             + sip5::G_BINDING_REPLACE
@@ -299,6 +299,7 @@ impl MacSetupTx {
             }
         }
         checks.push(Check {
+            alg_id: binding.alg_id,
             key: &binding.pk,
             message: self.message(),
             signature: &self.pq_signature,
@@ -710,7 +711,7 @@ impl Bundle {
             reports.push(Report {
                 validator: rlp::item(report)?,
                 rejected: rlp::item(report)?,
-                signature: rlp::exact(report, 64)?[..].try_into().expect("64 bytes"),
+                signature: rlp::sized(report, &[64])?[..].try_into().expect("64 bytes"),
             });
             rlp::end(report)?;
         }

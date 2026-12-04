@@ -14,7 +14,7 @@ use seth_pq::mac::{self, MacSetupTx, MacTx, Profile};
 use seth_pq::registry::{REGISTRY, SET_CUTOFF};
 use seth_pq::sip5::{
     CreatePqAccountTx, Fees, Mode, NewKey, PqAuthTx, PqSigner, Reject, SetPqKeyTx, DUAL,
-    ML_DSA_44_ID, SOLO,
+    ML_DSA_44_ID, SLH_DSA_SHA2_128S_ID, SOLO,
 };
 use seth_pq::Spec;
 use seth_types::{BlockContext, OrderedBlock};
@@ -76,7 +76,7 @@ fn fees(nonce: u64) -> Fees {
 
 fn new_key(pq: &PqSigner) -> NewKey {
     NewKey {
-        alg_id: ML_DSA_44_ID,
+        alg_id: pq.alg_id,
         pk: pq.pk.clone().into(),
     }
 }
@@ -105,7 +105,7 @@ fn rotate(address: Address, old: &PqSigner, new: &PqSigner, nonce: u64, migratio
         address,
         key: new_key(new),
         migration_nonce: migration,
-        payer_alg_id: ML_DSA_44_ID,
+        payer_alg_id: old.alg_id,
         ..Default::default()
     };
     tx.payer_pq_signature = old.sign(&tx.message());
@@ -120,7 +120,7 @@ fn pq_send(sender: Address, pq: &PqSigner, nonce: u64, to: Address, value: u64) 
         to: to.into(),
         value: U256::from(value),
         sender,
-        alg_id: ML_DSA_44_ID,
+        alg_id: pq.alg_id,
         ..Default::default()
     };
     tx.pq_signature = pq.sign(&tx.message());
@@ -493,6 +493,52 @@ fn dust_blocks_derived_registration_but_not_creation() {
     assert_eq!(chain.balance(tx.candidate(0)), U256::from(1));
 }
 
+#[test]
+fn an_slh_dsa_key_binds_authorizes_roots_the_fast_path_and_rotates() {
+    let profile = Profile {
+        committee_id: [3; 32],
+        n: 6,
+        accept: 3,
+        tag_bits: 96,
+    };
+    let account = MacAccount {
+        owner: Classical::new(1),
+        pq: PqSigner::slh_from_seed(&[2; 32]),
+        profile,
+    };
+    let (me, to) = (account.owner.address(), Address::repeat_byte(9));
+    let with_mac = Spec {
+        mac: profile,
+        mac_epoch_blocks: 100,
+        ..spec()
+    };
+    let mut chain = Chain::new(with_mac, &[me]);
+    assert_eq!(account.pq.alg_id, SLH_DSA_SHA2_128S_ID);
+    assert_eq!(
+        chain.one(bind(&account.owner, &account.pq, 0, 1, SOLO)),
+        Ok(())
+    );
+    assert_eq!(chain.one(pq_send(me, &account.pq, 1, to, 5)), Ok(()));
+    // Neither a signature of the other algorithm nor its identifier passes.
+    let ml_dsa = PqSigner::from_seed(&[2; 32]);
+    let refused = chain.one(pq_send(me, &ml_dsa, 2, to, 5));
+    assert_eq!(refused, Err(Reject::Algorithm));
+    let mut mixed = PqAuthTx::decode(&pq_send(me, &ml_dsa, 2, to, 5)[1..]).unwrap();
+    mixed.alg_id = SLH_DSA_SHA2_128S_ID;
+    assert_eq!(chain.one(mixed.encode()), Err(Reject::BadPqSignature));
+    // The fast path's setup is signed by the SLH-DSA key.
+    assert_eq!(
+        chain.one(account.setup(2, u64::MAX, u64::MAX).encode()),
+        Ok(())
+    );
+    assert_eq!(chain.one(account.send(3, 5, 0).encode()), Ok(()));
+    // The key rotates to one of the other algorithm, which then authorizes.
+    assert_eq!(chain.one(rotate(me, &account.pq, &ml_dsa, 4, 1)), Ok(()));
+    assert_eq!(chain.one(pq_send(me, &ml_dsa, 5, to, 5)), Ok(()));
+    let old = chain.one(pq_send(me, &account.pq, 6, to, 5));
+    assert_eq!(old, Err(Reject::Algorithm));
+}
+
 struct MacAccount {
     owner: Classical,
     pq: PqSigner,
@@ -509,7 +555,7 @@ impl MacAccount {
             per_tx_cap: U256::from(per_tx_cap),
             epoch_cap: U256::from(epoch_cap),
             ciphertexts: vec![vec![7; mac::CIPHERTEXT_LEN].into(); n],
-            alg_id: ML_DSA_44_ID,
+            alg_id: self.pq.alg_id,
             ..Default::default()
         };
         tx.pq_signature = self.pq.sign(&tx.message());

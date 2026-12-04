@@ -8,6 +8,7 @@
 pub mod mac;
 pub mod registry;
 mod rlp;
+pub mod session;
 pub mod sip5;
 
 /// What a network fixes about post-quantum authorization. The default
@@ -34,6 +35,7 @@ pub struct Spec {
     /// The blocks in a MAC epoch, which bounds what an account's MAC
     /// transactions spend; zero for one endless epoch.
     pub mac_epoch_blocks: u64,
+    pub session: session::Params,
 }
 
 impl Default for Spec {
@@ -48,6 +50,7 @@ impl Default for Spec {
             governor: [0; 20],
             mac: mac::Profile::default(),
             mac_epoch_blocks: 0,
+            session: session::Params::default(),
         }
     }
 }

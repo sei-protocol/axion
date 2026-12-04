@@ -16,6 +16,7 @@ fips204 = "=0.5.0"
 fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-sha2-128s"] }
 # Unaudited.
 ml-kem = "=0.3.4"
+sha3.workspace = true
 
 [dev-dependencies]
 k256.workspace = true

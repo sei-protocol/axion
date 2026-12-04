@@ -90,6 +90,7 @@ pub enum Reject {
     /// EIP-7702 tuples SIP-5 adds are not implemented.
     Authorizations,
     Mac(crate::mac::Reject),
+    Session(crate::session::Reject),
 }
 
 /// The fields every SIP-5 transaction pays with.

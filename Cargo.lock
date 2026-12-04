@@ -4627,6 +4627,7 @@ dependencies = [
  "fips205",
  "k256 0.13.4",
  "ml-kem",
+ "sha3 0.10.9",
 ]
 
 [[package]]

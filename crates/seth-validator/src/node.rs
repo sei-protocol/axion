@@ -778,6 +778,11 @@ impl Node {
         let mut finalised = Vec::with_capacity(members.len());
         for (&lane, (_, stored)) in members.iter().zip(&held) {
             let (next, from) = restored_range(&qcs, lane, unserved)?;
+            // A log that starts past `from` misses the blocks before it, so the
+            // lane is kept from its first stored block for those to replay.
+            let from = stored
+                .first()
+                .map_or(from, |first| from.max(first).min(next));
             // As seid's producer does after a restart, a lane block whose
             // parent nothing names chains to zero; receivers hold no
             // predecessor to check it against by then.
@@ -4360,6 +4365,51 @@ mod tests {
         // With an AppQC in epoch 1, seid's anchor no longer holds epoch 0.
         let held = restored_lanes(&*epochs, 3, None, &epochs.epoch(4).unwrap());
         assert!(held.iter().all(|(key, _)| *key != gone));
+    }
+
+    #[tokio::test]
+    async fn a_reopened_lane_keeps_a_log_that_starts_past_its_unserved_road() {
+        let net = Net::new();
+        let peer = ed25519::public(&net.seeds[1]);
+        let mut lane = Lanes::new(net.seeds[1], [(lane_id(&peer, 0), 0)]).unwrap();
+        let (mut blocks, _) = Blocks::open(&net.dirs[0].join("lanes"), &[(peer, 0)]).unwrap();
+        // Road 0 holds blocks 0 and 1, which this member missed; it then
+        // logged blocks 2 and 3.
+        let mut hashes = Vec::new();
+        for n in 0..4 {
+            let payload = Mempool::new(net.config(0).limits, 1).seal(SystemTime::now());
+            let block = lane.produce(payload).unwrap();
+            let header = block.msg.as_ref().and_then(|b| b.header.as_ref()).unwrap();
+            hashes.push(block_header_hash(header).unwrap());
+            if n >= 2 {
+                blocks.append(&peer, n, &block).unwrap();
+            }
+        }
+        blocks.sync(&peer).unwrap();
+        drop(blocks);
+        let range = seth_p2p::autobahn::LaneRange {
+            first: Some(0),
+            next: Some(2),
+            last_hash: Some(hashes[1].to_vec()),
+            lane_id: Some(lane_id(&peer, 0)),
+        };
+        let qc = CommitQc {
+            vote: Some(seth_p2p::autobahn::CommitVote {
+                header: Some(seth_p2p::autobahn::RoadBlockHeader {
+                    index: Some(0),
+                    lane_ranges: vec![range],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (mut commits, _) = Log::open(&net.dirs[0].join("commits"), SEGMENT_SIZE).unwrap();
+        commits.append(0, &qc.encode_to_vec()).unwrap();
+        commits.sync().unwrap();
+        drop(commits);
+        let n = Node::open(net.config(0)).unwrap();
+        assert_eq!(n.lock().lanes.next(&peer), Some(4));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

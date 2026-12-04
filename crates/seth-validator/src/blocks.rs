@@ -208,6 +208,17 @@ fn decode_parent(record: &[u8]) -> Result<(u64, Hash)> {
 }
 
 impl Stored {
+    /// The number of the first stored block.
+    pub fn first(&self) -> Option<u64> {
+        self.blocks
+            .first()?
+            .msg
+            .as_ref()?
+            .header
+            .as_ref()?
+            .block_number
+    }
+
     /// The header hash of the lane's block `next - 1`, if a stored block or
     /// the saved parent has it.
     pub fn parent(&self, next: u64) -> Result<Option<Hash>> {

@@ -3259,7 +3259,9 @@ mod tests {
         }
     }
 
-    /// Copies `from` into `to`, as a kill leaves it on disk.
+    /// Copies `from` into `to`, as a kill leaves it on disk. A log thread can
+    /// still remove a file while this copies it, which a kill at that moment
+    /// would not leave either, so a vanished file is skipped.
     fn copy_dir(from: &Path, to: &Path) {
         fs::create_dir_all(to).unwrap();
         for entry in fs::read_dir(from).unwrap() {
@@ -3267,8 +3269,9 @@ mod tests {
             let to = to.join(entry.file_name());
             if entry.file_type().unwrap().is_dir() {
                 copy_dir(&entry.path(), &to);
-            } else {
-                fs::copy(entry.path(), to).unwrap();
+            } else if let Err(e) = fs::copy(entry.path(), &to) {
+                assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+                let _ = fs::remove_file(&to);
             }
         }
     }

@@ -728,10 +728,21 @@ fn prune(txn: &redb::WriteTransaction, from: u64, limit: u64) -> Result<u64> {
     let kept = roads
         .first()?
         .map_or(from, |(number, _)| number.value().min(from));
-    // An older follower's index tables go as their roads do.
-    let names = txn.list_tables()?.map(|t| t.name().to_string());
-    if names.into_iter().any(|name| name.starts_with(TX_INDEX)) {
+    // An older follower's index tables go as their roads do, the last of
+    // them once every road it indexed is gone.
+    let names: Vec<String> = txn.list_tables()?.map(|t| t.name().to_string()).collect();
+    if names.iter().any(|name| name.starts_with(TX_INDEX)) {
         drop_pruned_tables(txn, kept)?;
+        // Opened only if there, as a commit must not make tables and drop some.
+        let watermark = match names.iter().any(|name| name == TX_INDEXED.name()) {
+            true => txn.open_table(TX_INDEXED)?.get(())?.map(|n| n.value()),
+            false => None,
+        };
+        if watermark.is_some_and(|indexed| indexed <= kept) {
+            for name in names.iter().filter(|name| name.starts_with(TX_INDEX)) {
+                txn.delete_table(index_table(name))?;
+            }
+        }
     }
     Ok(from - kept)
 }
@@ -2041,9 +2052,13 @@ mod tests {
         finds_latest(&history, 2..=5);
         put(&history, &(6..=9).map(road).collect::<Vec<_>>(), 0).unwrap();
         finds_latest(&history, 2..=9);
-        let legacy = read_spans(&history.db.begin_read().unwrap()).unwrap();
-        assert_eq!(legacy.len(), 2);
+        let legacy = || read_spans(&history.db.begin_read().unwrap()).unwrap();
+        assert_eq!(legacy().len(), 2);
         assert_eq!(indexed(&history.index), 10);
+        // Its tables go once every road it indexed is pruned, the last too.
+        put(&history, &[], 6).unwrap();
+        assert!(legacy().is_empty());
+        finds_latest(&history, 6..=9);
     }
 
     // Run alone in CI: a child forked mid-spawn holds other tests' file

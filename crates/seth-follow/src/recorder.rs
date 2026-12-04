@@ -391,8 +391,9 @@ impl Shared {
             }
             let batches: Vec<Arc<[Arc<Road>]>> = queue.unindexed.iter().cloned().collect();
             // The index is made durable only up to roads the history holds
-            // durably, so it never indexes a road a crash loses.
-            let durable = queue.indexed + queue.unindexed_roads as u64 <= queue.synced;
+            // durably, so it never indexes a road a crash loses: the roads
+            // past the last indexed that are durable, unless it is past them.
+            let durable = queue.synced.checked_sub(queue.indexed);
             drop(queue);
             let stepped = Self::index_step(history, &batches, &mut merging, &mut unsynced, durable);
             let indexed_bytes: usize = batches
@@ -422,23 +423,47 @@ impl Shared {
 
     /// Indexes `batches` of roads, then merges for a step while merges are
     /// in progress: after each index of roads, and on and on while none are
-    /// left to index. Makes the index durable every [`SYNC_EVERY`] roads, if
-    /// `durable` says the history holds them durably.
+    /// left to index. Makes the index durable every [`SYNC_EVERY`] roads while
+    /// it holds only roads the history holds durably, the `durable` first
+    /// roads of `batches`, which it indexes first so a backlog still syncs.
     fn index_step(
         history: &dyn History,
         batches: &[Arc<[Arc<Road>]>],
         merging: &mut bool,
         unsynced: &mut u64,
-        durable: bool,
+        durable: Option<u64>,
     ) -> Result<()> {
-        let roads: u64 = batches.iter().map(|roads| roads.len() as u64).sum();
-        if roads > 0 {
+        let count = |batches: &[Arc<[Arc<Road>]>]| -> u64 {
+            batches.iter().map(|roads| roads.len() as u64).sum()
+        };
+        let roads = count(batches);
+        let split = durable.map_or(0, |durable| {
+            let mut held = 0;
+            batches
+                .iter()
+                .take_while(|batch| {
+                    held += batch.len() as u64;
+                    held <= durable
+                })
+                .count()
+        });
+        let (synced, rest) = batches.split_at(split);
+        for (part, last) in [(synced, false), (rest, true)] {
+            if part.is_empty() {
+                continue;
+            }
             let started = Instant::now();
-            for batch in batches {
+            for batch in part {
                 history.index(batch)?;
             }
             Metrics::add_nanos(&METRICS.record_index_nanos, started.elapsed());
-            *unsynced += roads;
+            *unsynced += count(part);
+            if !last && *unsynced >= SYNC_EVERY {
+                history.sync_index()?;
+                *unsynced = 0;
+            }
+        }
+        if roads > 0 {
             // The roads may make a merge due.
             *merging = true;
         }
@@ -450,6 +475,7 @@ impl Shared {
             // don't pile up unsynced.
             *unsynced += u64::from(roads == 0);
         }
+        let durable = durable.is_some() && rest.is_empty();
         if durable && (*unsynced >= SYNC_EVERY || roads == 0 && !*merging && *unsynced > 0) {
             history.sync_index()?;
             *unsynced = 0;
@@ -511,6 +537,7 @@ mod tests {
     #[derive(Default)]
     struct HeldIndex {
         recorded: Mutex<u64>,
+        index_syncs: Mutex<u64>,
         let_index: Mutex<bool>,
         changed: Condvar,
         let_go: Condvar,
@@ -527,6 +554,10 @@ mod tests {
             while !*let_index {
                 let_index = self.let_go.wait(let_index).unwrap();
             }
+            Ok(())
+        }
+        fn sync_index(&self) -> Result<()> {
+            *self.index_syncs.lock().unwrap() += 1;
             Ok(())
         }
         fn merge(&self, _: u64) -> Result<bool> {
@@ -703,6 +734,27 @@ mod tests {
         assert!(held);
         pushing.join().unwrap();
         recorder.flush_indexed().unwrap();
+    }
+
+    /// An indexer behind the writer still makes its index durable at the
+    /// roads the history holds durably, rather than only once it catches up.
+    #[test]
+    fn a_lagging_index_syncs_at_the_durable_roads() {
+        use crate::history::tests::road;
+        let history = Arc::new(HeldIndex::default());
+        let recorder = Recorder::spawn(history.clone(), true);
+        let let_go = LetGo(history.clone());
+        // A road a write, so the writer makes the first SYNC_EVERY durable.
+        for number in 1..=SYNC_EVERY + SYNC_EVERY / 2 {
+            recorder.push(Arc::new(road(number)), 0).unwrap();
+            recorder.flush().unwrap();
+        }
+        assert_eq!(recorder.shared.lock().synced, SYNC_EVERY);
+        // Its first step, with no roads yet, may have synced already.
+        let synced = *history.index_syncs.lock().unwrap();
+        drop(let_go);
+        recorder.flush_indexed().unwrap();
+        assert!(*history.index_syncs.lock().unwrap() > synced);
     }
 
     /// A flush waits for the roads to be recorded, not indexed, as a save

@@ -19,10 +19,12 @@ use crate::{changelog, Computed};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Why a store refuses a state that followed another network, or that a
-/// Seth followed before the epoch registry row was always in the state.
+/// Seth followed before the epoch registry row was always in the state or
+/// before the app hash held the chain ID.
 pub(crate) const OTHER_NETWORK: &str = "the network's committee, first road, chain ID, gas limit, \
     genesis alloc or genesis epoch length differs from the one this state followed, or the state \
-    predates the epoch registry row; reset the network and follow it from an empty data directory";
+    predates the epoch registry row or the chain ID in the app hash; reset the network and follow \
+    it from an empty data directory";
 
 /// Whether a FlatKV value has a valid length for its database, including its header.
 pub(crate) fn valid_row_length(database: Database, len: usize) -> bool {
@@ -84,6 +86,19 @@ pub trait History: Send + Sync {
     /// crash is recorded again when its road executes again.
     fn record(&self, roads: &[Arc<Road>], keep_from: u64) -> Result<()>;
 
+    /// Indexes the transactions of recorded `roads` by hash, skipping those
+    /// already indexed. Until a road is indexed, [`History::tx`] does not
+    /// find its transactions.
+    fn index(&self, _roads: &[Arc<Road>]) -> Result<()> {
+        Ok(())
+    }
+
+    /// Makes every road indexed so far durable, and drops the index tables
+    /// of pruned roads.
+    fn sync_index(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Copies into each merge of index tables in progress its share of keys
     /// for `roads` newly recorded roads, or a short step's when that is
     /// less, starting merges due, and tells whether any is left. A merge
@@ -102,15 +117,6 @@ pub trait History: Send + Sync {
 
     /// The recorded road holding transaction `hash`, and its index there.
     fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>>;
-
-    /// The latest road holding each of `hashes`, as [`History::tx`] finds it,
-    /// without decoding the roads.
-    fn tx_roads(&self, hashes: &[[u8; 32]]) -> Result<Vec<Option<u64>>> {
-        hashes
-            .iter()
-            .map(|hash| Ok(self.tx(hash)?.map(|(road, _)| road.number)))
-            .collect()
-    }
 
     /// Makes every road recorded so far durable.
     fn sync(&self) -> Result<()>;
@@ -178,6 +184,14 @@ impl<S: Send + Sync, H: History> History for Split<S, H> {
         self.1.record(roads, keep_from)
     }
 
+    fn index(&self, roads: &[Arc<Road>]) -> Result<()> {
+        self.1.index(roads)
+    }
+
+    fn sync_index(&self) -> Result<()> {
+        self.1.sync_index()
+    }
+
     fn merge(&self, roads: u64) -> Result<bool> {
         self.1.merge(roads)
     }
@@ -196,10 +210,6 @@ impl<S: Send + Sync, H: History> History for Split<S, H> {
 
     fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>> {
         self.1.tx(hash)
-    }
-
-    fn tx_roads(&self, hashes: &[[u8; 32]]) -> Result<Vec<Option<u64>>> {
-        self.1.tx_roads(hashes)
     }
 
     fn sync(&self) -> Result<()> {

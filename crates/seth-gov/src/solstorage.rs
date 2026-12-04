@@ -90,6 +90,14 @@ impl Store<'_> {
         self.set_u64(slot, offset, value as u64);
     }
 
+    pub fn u32(&mut self, slot: U256, offset: usize) -> u32 {
+        self.i32(slot, offset) as u32
+    }
+
+    pub fn set_u32(&mut self, slot: U256, offset: usize, value: u32) {
+        self.set_packed(slot, offset, &value.to_be_bytes());
+    }
+
     pub fn i32(&mut self, slot: U256, offset: usize) -> i32 {
         let word = self.word(slot);
         i32::from_be_bytes(

@@ -126,12 +126,15 @@ fn case() -> (FlatState, OrderedBlock) {
         context: BlockContext {
             number: 5,
             timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
             gas_limit: 30_000_000,
             chain_id: CHAIN_ID,
             coinbase: [9; 20],
             base_fee: U256::from(7).to_be_bytes::<32>(),
             prevrandao: [1; 32],
             parent_hash: [2; 32],
+            epoch: None,
+            closing_epoch: None,
         },
         txs,
     };
@@ -142,7 +145,7 @@ fn run(engine: &dyn Engine) -> (BlockOutput, FlatState) {
     let (mut state, block) = case();
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
-        spec: SpecId::PRAGUE,
+        spec: SpecId::AMSTERDAM,
     };
     let output =
         execute_block_over(engine, &Counter, &mut state, &|_| None, &block, &chain).expect("block");
@@ -166,7 +169,7 @@ fn a_failed_state_read_cannot_apply_a_block() {
     let (_, block) = case();
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
-        spec: SpecId::PRAGUE,
+        spec: SpecId::AMSTERDAM,
     };
     let stm = BlockStm {
         workers: NonZeroUsize::new(4).unwrap(),
@@ -286,7 +289,7 @@ fn run_undo(engine: &dyn Engine, natives: &Undo) -> (BlockOutput, FlatState) {
         .collect();
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
-        spec: SpecId::PRAGUE,
+        spec: SpecId::AMSTERDAM,
     };
     let output =
         execute_block_over(engine, natives, &mut state, &|_| None, &block, &chain).expect("block");

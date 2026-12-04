@@ -2,6 +2,7 @@
 //! and computes the app hash its validators vote on.
 
 use alloy_primitives::{hex, keccak256, U256};
+use rayon::prelude::*;
 use rayon::ThreadPool;
 use seth_engine::{Engine, Natives, NoNatives};
 use seth_executor::{
@@ -9,8 +10,11 @@ use seth_executor::{
     FlatState, Path, Pending, Planned, RowChange, SpecId, View,
 };
 use seth_gov::Governance;
+use seth_ordering::{order, Ordered, Removed, TxMeta};
 use seth_state_layout::flat::{physical_key, value_header, Write};
+use seth_state_layout::storage_key;
 use seth_types::BlockContext;
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,7 +25,7 @@ use crate::cursor::{
     cursor_base_fees, cursor_value, legacy_hash, CHAIN_ID_KEY, CURSOR_KEY, CURSOR_STORE,
     GENESIS_ALLOC_KEY,
 };
-use crate::epochs::{EpochParams, EPOCH_KEY, EPOCH_STORE};
+use crate::epochs::{EpochError, EpochParams, EPOCH_KEY, EPOCH_STORE};
 
 /// The balance an account with no state reads as on giga-testnet-0.
 pub fn missing_account_balance() -> U256 {
@@ -35,8 +39,6 @@ pub struct Network {
     /// The balance an account with no state reads as, or `None` if it reads
     /// as no account.
     pub missing_account_balance: Option<U256>,
-    /// The chain ID the app hash commits to, which the live network leaves at 0.
-    pub app_chain_id: u64,
     /// The genesis consensus max gas, which every block executes at.
     pub gas_limit: u64,
     /// The contracts a network with `evm_governance` runs.
@@ -65,10 +67,9 @@ impl Network {
         Self {
             evm: ChainSpec {
                 chain_id: 713_715,
-                spec: SpecId::PRAGUE,
+                spec: SpecId::AMSTERDAM,
             },
             missing_account_balance: Some(missing_account_balance()),
-            app_chain_id: 0,
             gas_limit,
             governance: None,
             initial_height: None,
@@ -88,24 +89,33 @@ pub struct Tip {
 }
 
 /// A finalized road block, its transactions in lane-header order.
+///
+/// [`plan`] executes them in SIP-6 canonical order.
 #[derive(Debug, Clone)]
 pub struct Block {
     pub height: u64,
     /// Unix seconds.
     pub timestamp: u64,
+    /// [`unix_nanos`] of the block's time.
+    pub time_nanos: u64,
     /// [`prevrandao`] of the block's time.
     pub prevrandao: Hash,
     pub hash: Hash,
     pub txs: Vec<Vec<u8>>,
 }
 
-/// `PREVRANDAO` of a block at `nanos` past Unix second `seconds`: Keccak-256
-/// of the time in Unix nanoseconds as 8 big-endian bytes.
-pub fn prevrandao(seconds: u64, nanos: u32) -> Hash {
-    let time = seconds
+/// The time `nanos` past Unix second `seconds` in Unix nanoseconds, modulo
+/// 2^64.
+pub fn unix_nanos(seconds: u64, nanos: u32) -> u64 {
+    seconds
         .wrapping_mul(1_000_000_000)
-        .wrapping_add(nanos.into());
-    keccak256(time.to_be_bytes()).0
+        .wrapping_add(nanos.into())
+}
+
+/// `PREVRANDAO` of a block at `nanos` past Unix second `seconds`: Keccak-256
+/// of [`unix_nanos`] as 8 big-endian bytes.
+pub fn prevrandao(seconds: u64, nanos: u32) -> Hash {
+    keccak256(unix_nanos(seconds, nanos).to_be_bytes()).0
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +128,8 @@ pub struct Executed {
     /// The base fee schedule the block's cursor row holds: its own base fee,
     /// then those of the blocks after it.
     pub base_fees: Vec<U256>,
+    /// The transactions the canonical order left out, by reason.
+    pub removed: Removed,
 }
 
 /// Why [`execute`] failed, and so what `state` holds afterwards.
@@ -151,6 +163,11 @@ impl Decoded {
     pub fn block(&self) -> &Block {
         &self.block
     }
+
+    /// The decoded transactions, none if the block failed to decode.
+    pub fn txs(&self) -> &[DecodedTx] {
+        self.txs.as_deref().unwrap_or_default()
+    }
 }
 
 /// Decodes `block`'s transactions for [`plan`]. It needs no state, so it
@@ -179,6 +196,7 @@ pub struct Plan {
     legacy: Hash,
     base_fees: Vec<U256>,
     pending: Pending,
+    removed: Removed,
 }
 
 impl Plan {
@@ -224,20 +242,34 @@ fn plan_on(
     (parent_legacy, parent_hash): (&Hash, &Hash),
     Decoded { block, txs }: Decoded,
 ) -> Result<Plan, ExecuteError> {
-    let txs = txs.map_err(ExecuteError::Invalid)?;
+    let mut txs = txs.map_err(ExecuteError::Invalid)?;
     let scheduled = scheduled_base_fees(state)?;
     let rules = Rules::on(state).map_err(|e| internal(e.to_string()))?;
     let base_fee = scheduled[1];
     let context = BlockContext {
         number: block.height,
         timestamp: block.timestamp,
+        time_nanos: block.time_nanos,
         gas_limit: network.gas_limit,
         chain_id: network.evm.chain_id,
         coinbase: FEE_COLLECTOR,
         base_fee: base_fee.to_be_bytes(),
         prevrandao: block.prevrandao,
         parent_hash: *parent_hash,
+        epoch: network
+            .epochs
+            .as_ref()
+            .and_then(|e| e.epoch_of(block.height)),
+        closing_epoch: network
+            .epochs
+            .as_ref()
+            .and_then(|e| e.closing_epoch(block.height)),
     };
+    let Ordered {
+        txs: order,
+        removed,
+    } = canonical_order(&txs, base_fee, state)?;
+    arrange(&mut txs, &order);
     let absent = network
         .missing_account_balance
         .map(AccountInfo::from_balance);
@@ -254,7 +286,7 @@ fn plan_on(
     } else {
         network.natives()
     };
-    let planned = plan_decoded(
+    let mut planned = plan_decoded(
         engine,
         natives,
         state,
@@ -264,6 +296,9 @@ fn plan_on(
         &network.evm,
     )
     .map_err(ExecuteError::Invalid)?;
+    for position in &mut planned.txs {
+        *position = order[*position];
+    }
     let base_fees = rules.schedule(&scheduled, planned.gas_used, network.gas_limit);
     let (legacy, staged) = rayon::join(
         || {
@@ -302,7 +337,9 @@ fn plan_on(
     }
     let epochs: Vec<Write> = match &network.epochs {
         Some(params) => params
-            .row_on(state, block.height)
+            .row_on(state, block.height, |slot| {
+                staking_storage_after(state, &planned.writes, slot)
+            })
             .map_err(|e| internal(e.to_string()))?
             .map(|row| Write {
                 key: EPOCH_KEY.to_vec(),
@@ -328,7 +365,82 @@ fn plan_on(
         legacy,
         base_fees,
         pending,
+        removed,
     })
+}
+
+/// The staking address's storage `slot` once the block whose EVM writes are
+/// `writes` has executed on `state`.
+fn staking_storage_after(
+    state: View<'_>,
+    writes: &[Write],
+    slot: U256,
+) -> Result<U256, EpochError> {
+    let address = seth_gov::staking::ADDRESS.into_array();
+    let slot = slot.to_be_bytes::<32>();
+    let key = storage_key(&address, &slot);
+    let value = match writes.iter().rev().find(|w| w.key[..] == key[..]) {
+        Some(write) => write.value.as_deref().map_or([0; 32], |v| {
+            let mut word = [0; 32];
+            word[32 - v.len().min(32)..].copy_from_slice(&v[v.len().saturating_sub(32)..]);
+            word
+        }),
+        None => state
+            .storage(&address, &slot)
+            .map_err(|e| EpochError::from(e.to_string()))?,
+    };
+    Ok(U256::from_be_bytes(value))
+}
+
+/// Moves `txs[order[k]]` to position `k` in place and drops every position
+/// `order` does not name. `order` names each position at most once.
+fn arrange(txs: &mut Vec<DecodedTx>, order: &[usize]) {
+    let mut to = vec![usize::MAX; txs.len()];
+    for (k, &i) in order.iter().enumerate() {
+        to[i] = k;
+    }
+    for (k, slot) in (order.len()..).zip(to.iter_mut().filter(|slot| **slot == usize::MAX)) {
+        *slot = k;
+    }
+    for i in 0..txs.len() {
+        while to[i] != i {
+            let j = to[i];
+            txs.swap(i, j);
+            to.swap(i, j);
+        }
+    }
+    txs.truncate(order.len());
+}
+
+/// The SIP-6 canonical order of `txs` at `base_fee` on the parent state
+/// `state`. A transaction whose fee cap is below `base_fee` is left out.
+fn canonical_order(
+    txs: &[DecodedTx],
+    base_fee: U256,
+    state: View<'_>,
+) -> Result<Ordered, ExecuteError> {
+    let metas: Vec<TxMeta> = txs
+        .iter()
+        .map(|tx| {
+            let fee_cap = U256::from(tx.max_fee_per_gas());
+            let tip_cap = tx.max_priority_fee_per_gas().map_or(fee_cap, U256::from);
+            TxMeta {
+                hash: tx.hash,
+                sender: tx.sender,
+                nonce: tx.nonce(),
+                tip: fee_cap
+                    .checked_sub(base_fee)
+                    .map(|headroom| headroom.min(tip_cap)),
+            }
+        })
+        .collect();
+    // The lookups are independent, so read them in parallel up front.
+    let nonces: Vec<u64> = metas
+        .par_iter()
+        .map(|meta| state.nonce(&meta.sender))
+        .collect::<Result<_, _>>()
+        .map_err(|e| internal(e.to_string()))?;
+    order(&metas, |i| Ok::<_, Infallible>(nonces[i])).map_err(|e| match e {})
 }
 
 /// The highest base fee `base_fees`, a block's schedule, sets for the blocks
@@ -389,9 +501,6 @@ pub fn seal(
         .planned
         .receipts
         .iter()
-        // An executed transaction pays at least its intrinsic gas, so only a
-        // stale one uses none; it consumed no nonce and is not hashed.
-        .filter(|r| r.gas_used != 0)
         .map(|r| Receipt {
             success: r.status,
             tx_hash: r.tx_hash,
@@ -402,7 +511,7 @@ pub fn seal(
         .collect();
     let receipt_hash = receipt_hash(&receipts);
     let app_hash = AppHashData {
-        chain_id: network.app_chain_id,
+        chain_id: network.evm.chain_id,
         height: plan.height,
         block_hash: plan.hash,
         state_hash,
@@ -431,6 +540,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
         planned,
         base_fees,
         pending,
+        removed,
         ..
     } = plan;
     if seal.tip.block_hash != hash {
@@ -444,6 +554,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
     Ok(Executed {
         output: BlockOutput {
             receipts: planned.receipts,
+            txs: planned.txs,
             gas_used: planned.gas_used,
             evm_lattice: seal.evm_lattice,
             writes: planned.writes,
@@ -454,6 +565,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
         receipt_hash: seal.receipt_hash,
         tip: seal.tip,
         base_fees,
+        removed,
     })
 }
 
@@ -482,12 +594,14 @@ pub fn plan_next(
     plan_on(engine, after, network, (&plan.legacy, &plan.hash), next)
 }
 
-/// A stage's result and how long it took.
-pub type Timed<T> = (Result<T, ExecuteError>, Duration);
+/// A stage's result, how long it ran, and when it ended since the stages
+/// beside it began.
+pub type Timed<T> = (Result<T, ExecuteError>, Duration, Duration);
 
 /// Seals a [`plan`] made on `state` and `tip` on `sealer` while `next`
 /// executes on the state the plan leaves, so the next block's execution does
-/// not wait for this one's hashes. Also returns how long each of the two took.
+/// not wait for this one's hashes. Also returns how long each of the two ran
+/// and when it ended, so a wait for the seal job to start counts too.
 pub fn seal_and_plan(
     engine: &dyn Engine,
     sealer: &ThreadPool,
@@ -498,17 +612,16 @@ pub fn seal_and_plan(
     next: Decoded,
 ) -> (Timed<Seal>, Timed<Plan>) {
     let mut sealed = None;
+    let began = Instant::now();
     let next = sealer.in_place_scope(|scope| {
         scope.spawn(|_| {
             let started = Instant::now();
             let seal = seal(state, network, tip, plan);
-            sealed = Some((seal, started.elapsed()));
+            sealed = Some((seal, started.elapsed(), began.elapsed()));
         });
         let started = Instant::now();
-        (
-            plan_next(engine, state, network, plan, next),
-            started.elapsed(),
-        )
+        let next = plan_next(engine, state, network, plan, next);
+        (next, started.elapsed(), began.elapsed())
     });
     (sealed.expect("the seal ran"), next)
 }
@@ -613,36 +726,37 @@ mod tests {
         Block {
             height,
             timestamp: 1_700_000_000 + height,
+            time_nanos: (1_700_000_000 + height) * 1_000_000_000,
             prevrandao: [0; 32],
             hash: keccak256(preimage).0,
             txs,
         }
     }
 
-    /// Blocks run by sei-chain's EVM-only app (9367bb089) with the default
+    /// Blocks run by sei-chain's EVM-only app (d1142e120) with the default
     /// storage config and epochs of 1000 roads, starting from InitChain at
-    /// height 1: a transaction
-    /// rejected for its header position, a create that writes storage and
-    /// logs, a call that fails, and an empty block.
+    /// height 1: two transfers in reverse nonce order, a transfer whose nonce
+    /// is stale, a create that writes storage and logs, a call that fails, and
+    /// an empty block.
     #[test]
     fn matches_sei_chain() {
         let sender = address!("1a642f0E3c3aF545E7AcBD38b07251B3990914F1");
         let expected = [
             (
                 vec![legacy_transfer(1), legacy_transfer(0)],
-                "04fc2fb7c57606b4f43fda8ecdbc76a39d557aa5a876c534c3696209548a09ee",
-                "a337c38044735d61b55eb956a6115cab3064081e84708f19843a3bc091e77a98",
-                "cb1b1290223d1a451bd82b17c322dfb008875b77bcf77399f4cff8d704019c61",
-                "e4a6981aff8c7d40ba2c8233a68e0a979c5453c6dac467c9d130cb02cc7fcc34",
-                "1c19a9396f1d7a7187b0890b8c15d278c6f3ecf187b78f5586c65c98e6d2ca35",
+                "0a5d898d948bc6f8fb931e6c421035cc88ac03a4479b3fbfcc915414ecdd3c3d",
+                "1293ed1c6de150c5e51dd30ee5969f07ffbce0fbdc0c8f223d5e8394f2ab0ff0",
+                "81951044cbcbf3a8abd7f790cb8ffbca9f4365daad1c1cc183d43d4433b75b6c",
+                "98fe31af5bc26cdc5cf956e60873a359fd8e32e7d1de64d299b6399f4653f100",
+                "23a284c3358b2199bdb3e9029c805518dac6bc79ad55a6ceefab29e3bd0c1124",
             ),
             (
                 vec![legacy_transfer(1)],
-                "c705e7abc8f65e44d91d008a95a35ee007613bcdaa4a9676f44b706575dc1e7e",
-                "c702b2e71a64816ad51d60ea3ece3ba4dbb96fd4f77539c45bf731253c79231a",
-                "24395da36c09ab15a8799beaacfa559715015d4b2b4430dea6a7855bc766c9a6",
-                "8f34ebea4fb917984345ca55d053d21ce29a07a0f065f57a77b0d7587f78f84a",
-                "4952e189212b456033b4e995a3c7de8b02c8840594297b4ecbf594104e01248f",
+                "d147a2fa8a883ccd7632bc0e092530c7268137f5aa372f7e8f956e82bf5b04c2",
+                "beb14118a007408e8504f838a29f2d0cb711af9c36e73c3924546bd290258091",
+                "7e2d2003f1744f035927f1c393026b7bb28bcabfc2c544d330973dbe99a58da7",
+                "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
+                "2625c27478d702e4dff0f7c1418c1d7e32fded30a17420c0f18257b6d9dedad7",
             ),
             (
                 vec![
@@ -655,19 +769,19 @@ mod tests {
                     ),
                     legacy(3, TxKind::Call(sender.create(2)), 50_000, 0, ""),
                 ],
-                "90b2cd165db7de142ea9c665634a60379bded8c23f37acbb46907d67dcbee26d",
-                "d79eebd163517cb04d695cafbbb8b41cfe94cb5572cd692452388ed1ffb1f2d7",
-                "7da73012915ab2051d1e34b354846318f654cac270dbc2041df0ad15050e4872",
+                "a7c0563d9a89a66c336340ba60949b10252aa920a84db116324c16875aa86c9a",
+                "94513bfaea05cdb035220ea9ca056c9e22211164581ade423605073cffddad44",
+                "95989206f9b918078ebd59551d15d37ad1ce4a0726fb04ad81265d247169f024",
                 "3fa33fe81cf04de1be4c41d41da98b3fdef9d5077f504566236f2b8803d6110b",
-                "023bc4097cd5e683f4bcad2b858128b79b44c3d1c599bbb28c90901ce0107bca",
+                "1a5f6dfe620be146e7bd342e529d711054a7cb40c4feb73644d34a0660f6cea1",
             ),
             (
                 vec![],
-                "7186b80d7f436d46f05c3596042906b637c9aaa651b518ca86822355634ffa81",
-                "175b67dedf0cf3bdab90996163f73a7ffa592f79792dfaeeb26af6be8667b627",
-                "a353c89dd49d4931c591bca4e5f5b06dab79e9c6d19940cdb0bda6586af32591",
+                "8f8769b10a3b28ab44ff79cb867492bf8d59a857b6488cfb4954aab0f7932bb8",
+                "3fe97da9ac605f4bb635db45d5219dfd8e705026e5cbd92c753bbc342e5b6d2c",
+                "63ab178800c875a72ae1c32102bb76b43baa7aa581dc375ccde15009a6d95b5b",
                 "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                "f96128bd41501ab54e45e92b94ee347cdf4391044797d76bab1a3210f852e768",
+                "05f5992088d8cf57870cdcbd551bbc4e12e431913237486d17d003c59aadffe8",
             ),
         ];
         let mut network = Network::giga_testnet_0(GAS_LIMIT);
@@ -676,7 +790,7 @@ mod tests {
         check(&network, expected);
     }
 
-    /// App hashes of blocks run by sei-chain's EVM-only app (9367bb089) from
+    /// App hashes of blocks run by sei-chain's EVM-only app (d1142e120) from
     /// InitChain at height 1, with epochs of 1000 roads and an `evm_alloc` of 2^70 wei for the test
     /// signer and 7 wei for 0x…02: a transfer from the signer beside one from
     /// an account the alloc does not fund, another transfer, and an empty
@@ -689,26 +803,26 @@ mod tests {
         network.initial_height = Some(1);
         network.epochs = two_validator_epochs(1_000);
         network.missing_account_balance = None;
-        network.alloc = Some(Arc::new(Alloc {
-            height: 1,
-            balances: vec![(other, U256::from(7)), (signer, U256::from(1) << 70)],
-        }));
+        network.alloc = Some(Arc::new(Alloc::from_balances(
+            1,
+            vec![(other, U256::from(7)), (signer, U256::from(1) << 70)],
+        )));
         let expected = [
             (
                 vec![legacy_transfer(0), legacy_transfer_from(2, 0)],
                 "b80600c32c1009aa35efbdbddd19b715560f6cbc6901af6f6dd308808d6b78b5",
                 "429fe570b9258a9282d5f49d277e95afed0804953fe906f83211895d1cf65314",
                 "3d569c0076006b62e245061faebbd6ff7b90e962d4d43be12c1501a5a471024a",
-                "2e667308f7c3a7063d7f8efe9865a153aa6b26fe365b1231400ee2390008c29b",
-                "ca979a1a935fffae2228eb7e641c93796fc8717e9b80482dab7bf17aa61c87cc",
+                "47c4da701a21b957517bb4e8f8bb7bb52c9704f4bac18049b13068b53a4e98c2",
+                "4e18cbe300fd21d7089cae5d7e81e3ff22af18475d8203374c4d93529a1ae66b",
             ),
             (
                 vec![legacy_transfer(1)],
                 "ec2fb38063d7e42e6e991518a671274598cf1b1a4559850a7bbbd29697423afa",
                 "55fa7b27427e8b95c53cc2aea9c42c1e9dad4c698e7734edff1e8e811f54c254",
                 "6bc38578984023270726d76ac06617687faf696249bce4ace8660c359a8ad144",
-                "8f34ebea4fb917984345ca55d053d21ce29a07a0f065f57a77b0d7587f78f84a",
-                "f5a20019393c065e6e77665b1ea4ea79cb0b3113b64b7387c77e0b7185704be9",
+                "6b8f755effc1b6e8bdc867b5d1322522b8221fc7bdf75712e60b9a8b750701bc",
+                "4a35cd847a4371c2f5306d433acf23aa6a3b57caa0617ef10a03c6a418b9095d",
             ),
             (
                 vec![],
@@ -716,7 +830,7 @@ mod tests {
                 "92bd31bb3fbc3063701de4cec98d5fa93fc84957c4b0eca1bce8fca9ceb312ab",
                 "eafa6758f9a9ea80a32d71e6576859c676ecb5ab6d41aff8d7da3276f10a45db",
                 "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                "39922d4c60cbcd2073c909c8c7eaa0c4e9f5b0ac80d09561856df99ad9ce305a",
+                "4eec7da4f6ae957b1bb2c95e6c327de5a158f2aad6b9e417601429c7b4cfecbe",
             ),
         ];
         check(&network, expected);
@@ -731,30 +845,30 @@ mod tests {
         network.initial_height = Some(1);
         network.epochs = two_validator_epochs(1_000);
         network.missing_account_balance = None;
-        network.alloc = Some(Arc::new(Alloc {
-            height: 1,
-            balances: vec![
+        network.alloc = Some(Arc::new(Alloc::from_balances(
+            1,
+            vec![
                 (other, U256::from(7)),
                 (unfunded, U256::ZERO),
                 (signer, U256::from(1) << 70),
             ],
-        }));
+        )));
         let expected = [
             (
                 vec![legacy_transfer(0), legacy_transfer_from(2, 0)],
                 "b80600c32c1009aa35efbdbddd19b715560f6cbc6901af6f6dd308808d6b78b5",
                 "e6648620460e592ef43dca4203ea9e64f4cb24ede67699f4a9bdaf2c2b923daf",
                 "a6af9031dee8f5474e10540a30a677a1429c7aca5651b40388e814aea9852530",
-                "2e667308f7c3a7063d7f8efe9865a153aa6b26fe365b1231400ee2390008c29b",
-                "2551127b63cfd219c133f886bb1a941b23e599177074ec680cf5858c007c369f",
+                "47c4da701a21b957517bb4e8f8bb7bb52c9704f4bac18049b13068b53a4e98c2",
+                "06628b4d5102d0963aa025133d75e5df83f1af24f80ca192fba1d67c153e050b",
             ),
             (
                 vec![legacy_transfer(1)],
                 "ec2fb38063d7e42e6e991518a671274598cf1b1a4559850a7bbbd29697423afa",
                 "0ed5f87ef96ee6e441f3ce560de7f0b5651459bfead26835b52d43e1bb7f00f0",
                 "6bc38578984023270726d76ac06617687faf696249bce4ace8660c359a8ad144",
-                "8f34ebea4fb917984345ca55d053d21ce29a07a0f065f57a77b0d7587f78f84a",
-                "2ff4383df7dacff3612c765056caf93dd426e803480516f90177c77db5c12252",
+                "6b8f755effc1b6e8bdc867b5d1322522b8221fc7bdf75712e60b9a8b750701bc",
+                "a91c218aef369954ec12350864003f0d042b86a4353389779d7cb7df5c7ca53f",
             ),
             (
                 vec![],
@@ -762,10 +876,140 @@ mod tests {
                 "bd421767b0b576a4c99696051814dcd09d414dfe0cf3f864ce211b4150ce995e",
                 "eafa6758f9a9ea80a32d71e6576859c676ecb5ab6d41aff8d7da3276f10a45db",
                 "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                "40ca7db964f5eaa984e8d681a46a215e37a0b4b868018d9219d88e37d842adf6",
+                "3a0b21a17491f94e734cbf1a341c3cab376a7e93c953b3a390d7a011a794a290",
             ),
         ];
         check(&network, expected);
+    }
+
+    /// Storage gives an evm_alloc account no nonce, with or without a
+    /// balance, as sei-chain's genesis `SetState` does.
+    #[test]
+    fn alloc_storage_gives_no_nonce() {
+        let autobahn = br#"{"evm_alloc":{
+            "0x0000000000000000000000000000000000005701":{"balance":"0x1","storage":{"0x0000000000000000000000000000000000000000000000000000000000000000":"0x0000000000000000000000000000000000000000000000000000000000000009"}},
+            "0x0000000000000000000000000000000000005702":{"storage":{"0x0000000000000000000000000000000000000000000000000000000000000000":"0x000000000000000000000000000000000000000000000000000000000000000b","0x0000000000000000000000000000000000000000000000000000000000000003":"0x0000000000000000000000000000000000000000000000000000000000000000"}}}}"#;
+        let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        network.initial_height = Some(1);
+        network.alloc = crate::autobahn::Alloc::from_autobahn(autobahn, 1)
+            .expect("alloc")
+            .map(Arc::new);
+        network.missing_account_balance = None;
+        let mut state = FlatState::new();
+        execute(
+            &Sequential,
+            &mut state,
+            &network,
+            &Tip::default(),
+            test_block(1, vec![]),
+        )
+        .expect("block");
+        let word = |n: u8| {
+            let mut word = [0; 32];
+            word[31] = n;
+            word
+        };
+        for (last, slot, value) in [(1, 0, 9), (2, 0, 11), (2, 3, 0)] {
+            let mut address = [0; 20];
+            address[18..].copy_from_slice(&[0x57, last]);
+            assert_eq!(state.nonce(&address).unwrap(), 0);
+            assert_eq!(state.storage(&address, &word(slot)).unwrap(), word(value));
+        }
+    }
+
+    /// The history contract set up at the initial height keeps the parent
+    /// hash of that block, as sei-chain's `runBlockStart` stores it after the
+    /// genesis accounts.
+    #[test]
+    fn the_initial_height_stores_its_parent_hash() {
+        let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        network.initial_height = Some(1);
+        let mut state = FlatState::new();
+        let tip = Tip {
+            block_hash: [7; 32],
+            ..Tip::default()
+        };
+        execute(
+            &Sequential,
+            &mut state,
+            &network,
+            &tip,
+            test_block(1, vec![]),
+        )
+        .expect("block");
+        let history = seth_engine::HISTORY_STORAGE_ADDRESS.into_array();
+        assert_eq!(state.storage(&history, &[0; 32]).unwrap(), [7; 32]);
+    }
+
+    /// Two validators staking 30 and 20 SEI from genesis, with epochs of 3
+    /// roads: staking's snapshot at the end of epoch 0 gives epoch 2 its
+    /// committee, as sei-chain's node does.
+    #[test]
+    fn staking_gives_epoch_2_its_committee() {
+        let keys = [[1u8; 32], [2u8; 32]];
+        let validator = |i: usize, stake: &str| {
+            format!(
+                r#"{{"validator_key":"validator:ed25519:public:{}","evm_voter":"0x00000000000000000000000000000000000000a{i}","evm_stake":{{"operator":"0x00000000000000000000000000000000000000b{i}","self_delegation":"{stake}","min_self_delegation":"0xde0b6b3a7640000"}}}}"#,
+                hex::encode(keys[i])
+            )
+        };
+        let autobahn = format!(
+            r#"{{"validators":[{},{}],"evm_staking":{{}},
+            "evm_alloc":{{"0x00000000000000000000000000000000000000b0":"0x1a055690d9db80000",
+            "0x00000000000000000000000000000000000000b1":"0x1158e460913d00000"}},
+            "evm_governance":{{"params":{{"voting_period":"48h","expedited_voting_period":"24h",
+            "min_deposit":10000000000000000000,"max_deposit_period":"48h",
+            "min_expedited_deposit":20000000000000000000,"quorum":334000000000000000,
+            "threshold":500000000000000000,"veto_threshold":334000000000000000,
+            "expedited_quorum":667000000000000000,"expedited_threshold":667000000000000000}}}}}}"#,
+            validator(0, "0x1a055690d9db80000"),
+            validator(1, "0x1158e460913d00000"),
+        );
+        let governance = crate::governance::from_autobahn(
+            autobahn.as_bytes(),
+            crate::governance::RELEASE_NAMES,
+            vec![],
+            false,
+        )
+        .expect("config")
+        .expect("governed");
+        let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        network.initial_height = Some(1);
+        network.governance = Some(Arc::new(governance));
+        network.alloc = crate::autobahn::Alloc::from_autobahn(autobahn.as_bytes(), 1)
+            .expect("alloc")
+            .map(Arc::new);
+        network.missing_account_balance = None;
+        network.epochs = Some(Arc::new(EpochParams {
+            first_road: 1,
+            length: 3,
+            weights: keys.map(|key| (key, 1)).to_vec(),
+        }));
+        let mut state = FlatState::new();
+        let mut tip = Tip::default();
+        for height in 1..=3 {
+            tip = execute(
+                &Sequential,
+                &mut state,
+                &network,
+                &tip,
+                test_block(height, vec![]),
+            )
+            .expect("block")
+            .tip;
+        }
+        let registry = crate::epochs::read(state.view())
+            .expect("row")
+            .expect("registry");
+        let weights = |index: usize| {
+            registry.epochs()[index]
+                .members
+                .iter()
+                .map(|m| (m.key, m.weight))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(weights(1), [(keys[0], 1), (keys[1], 1)]);
+        assert_eq!(weights(2), [(keys[0], 30), (keys[1], 20)]);
     }
 
     /// The epochs of two validators of weight 1, `length` roads each, from
@@ -787,7 +1031,7 @@ mod tests {
     /// hashes.
     type Expected<'a> = (Vec<Vec<u8>>, &'a str, &'a str, &'a str, &'a str, &'a str);
 
-    /// Empty blocks run by sei-chain's EVM-only app (9367bb089) from
+    /// Empty blocks run by sei-chain's EVM-only app (d1142e120) from
     /// InitChain at height 1, with two validators of weight 1 and epochs of
     /// 3 roads: roads 1, 3 and 6 write the epoch registry row.
     #[test]
@@ -804,7 +1048,7 @@ mod tests {
                     "e4e1f98231056f442c9a8cad1ad1bdd7b4115db2db78a6e2f1f044c6ed2ec42e",
                     "42ef8b2f6e91c866a7e4e0290ed5a9819e5d755ff03ea4e07853648893f84718",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "bf1002a775f92a2fbb070e1a30077011abddb16cee7ba6b389af67ff05add1de",
+                    "0a35b77e9e3b023be9a757799623c9f95095dbea2b3e1b1b208416a0796c50fa",
                 ),
                 (
                     Vec::new(),
@@ -812,7 +1056,7 @@ mod tests {
                     "a3077ad0f7ac10d13bc010b3e2d0cce616be0a91e4a5a34a336b9f0268a416b4",
                     "31ef5de0827daa670b30f6635ad7c76d33aa430e38a35092cab9515ae3d8035e",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "677155f36b095b9c82aded0d3b854b12c0dbbf2549b7a21037e3178ae7a10633",
+                    "1e1ae3716a8a2cd6ffff67e0a3f7801dc5ded0984c3dd49393d9e8111805aa25",
                 ),
                 (
                     Vec::new(),
@@ -820,7 +1064,7 @@ mod tests {
                     "88e4e7257147c26e136b1f8b9b2220c36bdd43541d412d62c60b29dcca77cb7a",
                     "c51a6025913f820190a1ce13a3bf9fd9d9bd3cb131f95b8610bf6cdbb1f3a23b",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "293cf7cfb08259bd7fb111efa152522b1ab7ca4121c7878222fb3d47102dac1f",
+                    "35d38c54a5c01433769be5a93058869df67f87c872255a483aec6daf10c60a35",
                 ),
                 (
                     Vec::new(),
@@ -828,7 +1072,7 @@ mod tests {
                     "26ab6d133f3733eb8438a73db3e8d84353710fb05fada535b2e3094f16b76f62",
                     "3730f50f4c057c6adb39440dc7141937ce8e2d0f0b886365a6a958fed79340ad",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "836ff48a427e68055f4b8053e6c1207f627bf5a8fcbd451e58c57d056243bbaa",
+                    "c6240e21f340c92ebad64460cfb50f9a14f7f9b0b4a9e71e85f6c54af4c5006e",
                 ),
                 (
                     Vec::new(),
@@ -836,7 +1080,7 @@ mod tests {
                     "80774fcb2c09b6824c426d9507d10c1157c47c016e61607fdc525760e068ee74",
                     "35abfd036fdcab84bc662582e2e84cba4df97f541628e8134f5a753192f419fa",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "fdd66e4abfde1280c5252af658b231d107ffb7a087f2fc6427d0650bddb8ac8f",
+                    "79ed3de662376b76fcb37c354204a19edc8f68cb5cfe37cd39c543c47b9f4c6a",
                 ),
                 (
                     Vec::new(),
@@ -844,7 +1088,7 @@ mod tests {
                     "b14f61c3945c16be215ad83194c06345cb6221a6179a3f3d2513894301ecb9d3",
                     "eb3181eed3b1eb37a331ad35b04e07ac8a4f039b409a49e155ef9185373a146e",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "20b51110f9ac62bbd41da9ac536030f9fd0b700d0cf34d272dfe679bb24428e2",
+                    "9f6dfea12180f6575cd61329dffadf271ca676998a92fb8cd78bfd8d355f7527",
                 ),
                 (
                     Vec::new(),
@@ -852,7 +1096,7 @@ mod tests {
                     "312e185ea3c56fcd1080fe217295bdb13e3ab87282fb1a209cf46b1feafadf3d",
                     "0caf4b5740103113f5a130bf42c358340df12ea739615c531fbb6fb4c1549592",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "59ce4de9eae394b4930c2540bf19badd038f47fc50ef71bc76f2e15aac3900ee",
+                    "7bd91ebc04ea6490f61e364c37d1be7ebe8116b4c8a6f30f07efe7e93585befd",
                 ),
             ],
         );
@@ -912,6 +1156,7 @@ mod tests {
                 let block = Block {
                     height,
                     timestamp: 1_700_000_000 + height,
+                    time_nanos: (1_700_000_000 + height) * 1_000_000_000,
                     prevrandao: [0; 32],
                     hash: [height as u8; 32],
                     txs,
@@ -943,7 +1188,7 @@ mod tests {
             let mut ahead =
                 plan(engine, &piped, &network, &tip, roads.next().expect("road")).expect("plan");
             for road in roads {
-                let ((sealed, _), (next, _)) =
+                let ((sealed, ..), (next, ..)) =
                     seal_and_plan(engine, &sealer, &piped, &network, &tip, &ahead, road);
                 let executed = apply(&mut piped, ahead, sealed.expect("seal")).expect("apply");
                 tip = executed.tip;
@@ -1037,6 +1282,7 @@ mod tests {
                 let block = Block {
                     height,
                     timestamp,
+                    time_nanos: timestamp * 1_000_000_000,
                     prevrandao: [0; 32],
                     hash: [height as u8; 32],
                     txs,
@@ -1088,6 +1334,7 @@ mod tests {
         let block = |height: u64, timestamp, txs| Block {
             height,
             timestamp,
+            time_nanos: timestamp * 1_000_000_000,
             prevrandao: [0; 32],
             hash: [height as u8; 32],
             txs,
@@ -1160,6 +1407,7 @@ mod tests {
         let block = |height: u64, timestamp, txs| Block {
             height,
             timestamp,
+            time_nanos: timestamp * 1_000_000_000,
             prevrandao: [0; 32],
             hash: [height as u8; 32],
             txs,

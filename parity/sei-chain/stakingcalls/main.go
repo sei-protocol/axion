@@ -2,11 +2,12 @@
 // by its block's EndBlock, with what each returned, logged, failed and
 // changed: the vectors in crates/seth-gov/tests/testdata/staking_calls.json.
 // Run from a sei-chain checkout as parity/run.sh copies this directory:
-// go run ./_seth_parity/stakingcalls [-seed 11] [-count 600]
+// go run ./sei-tendermint/internal/_seth_parity/stakingcalls [-seed 11] [-count 600]
 package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -33,6 +34,20 @@ const second = uint64(1_000_000_000)
 // epochBlocks is how many blocks each epoch of the generated calls has, so
 // that EndBlock also snapshots the bonded set.
 const epochBlocks = 25
+
+// gasLimit is the block gas limit of every generated block.
+const gasLimit = 30_000_000
+
+// stagedWorkSlot is the slot of staking's staged work, and stagedWorkPresets
+// the values a call may find there: either side of the free work, of its
+// first doubling, and of the quarter-block ceiling.
+const stagedWorkSlot = 25
+
+var stagedWorkPresets = []uint64{9_999, 10_000, 11_999, 12_000, 30_000, 1 << 32}
+
+// queueBounds are the bounds slots of the unbonding, redelegation, validator
+// and staged queues.
+var queueBounds = []int64{14, 16, 18, 21}
 
 var (
 	val1  = common.HexToAddress("0x0000000000000000000000000000000000000a01")
@@ -158,6 +173,15 @@ type call struct {
 	Error        string         `json:"error"`
 	Logs         []log          `json:"logs"`
 	Changed      state          `json:"changed"`
+	// Unmetered calls run with no gas meter.
+	Unmetered bool `json:"unmetered,omitempty"`
+	// StagingGas is the gas the call charged through its meter.
+	StagingGas uint64 `json:"stagingGas,omitempty"`
+	// StagedWork, when set, is written to staking's staged work before the
+	// call, so the call meets the surcharge past the free work.
+	StagedWork *uint64 `json:"stagedWork,omitempty"`
+	// Epoch is the epoch the block is in, which only EndBlock is given.
+	Epoch uint64 `json:"epoch"`
 	// ClosingEpoch is the epoch the block closes, if it closes one.
 	ClosingEpoch *uint64 `json:"closingEpoch,omitempty"`
 	// Tamper is done to the state for the block's EndBlock alone, so EndBlock
@@ -237,7 +261,7 @@ func main() {
 		MaxVotingPowerEnforcementThreshold: big.NewInt(200),
 	}
 	st := newMemState()
-	block := precompiles.BlockContext{Number: 1, UnixNano: 1_700_000_000 * second}
+	block := precompiles.BlockContext{Number: 1, UnixNano: 1_700_000_000 * second, GasLimit: gasLimit}
 	p := staking.Precompile{}
 	must(staking.SetParams(st, params))
 	for i, op := range validators {
@@ -255,18 +279,22 @@ func main() {
 	}
 	out := vectors{Params: params, Pre: diff(newMemState(), st)}
 
-	retired := []string{"delegate(string)", "undelegate(string,uint256)", "revokeStakingAuthorization(address)"}
+	retired := []string{
+		"delegate(string)", "undelegate(string,uint256)", "redelegate(string,string,uint256)",
+		"revokeStakingAuthorization(address)", "validator(string)", "historicalInfo(int64)",
+	}
 	for range *count {
 		block.Number++
-		block.UnixNano += uint64(rng.Intn(30)+1) * second
+		block.UnixNano += uint64(rng.Intn(30)+1)*second + uint64(rng.Int63n(int64(second)))
 		c := call{Number: block.Number, UnixNano: block.UnixNano, Caller: pick(callers), Fund: (*hexutil.Big)(new(big.Int)), Value: (*hexutil.Big)(new(big.Int))}
-		block.ClosingEpoch = utils.None[uint64]()
+		c.Epoch = (block.Number - 1) / epochBlocks
+		block.Epoch, block.ClosingEpoch = utils.Some(c.Epoch), utils.None[uint64]()
 		if block.Number%epochBlocks == 0 {
-			epoch := block.Number/epochBlocks - 1
+			epoch := c.Epoch
 			block.ClosingEpoch, c.ClosingEpoch = utils.Some(epoch), &epoch
 		}
 		var input []byte
-		switch rng.Intn(10) {
+		switch rng.Intn(13) {
 		case 0, 1, 2, 3:
 			v := amount()
 			c.Fund, c.Value = (*hexutil.Big)(v), (*hexutil.Big)(v)
@@ -275,6 +303,8 @@ func main() {
 			input = pack(staking.UndelegateMethod, pick(targets), amount())
 		case 7, 8:
 			input = pack(staking.RedelegateMethod, pick(targets), pick(targets), amount())
+		case 9, 10, 11:
+			input = query(rng, pick)
 		default:
 			input = malformed(rng, retired)
 			if rng.Intn(2) == 0 {
@@ -282,8 +312,13 @@ func main() {
 				c.Fund, c.Value = (*hexutil.Big)(v), (*hexutil.Big)(v)
 			}
 		}
-		c.ReadOnly, c.DelegateCall = rng.Intn(40) == 0, rng.Intn(40) == 0
+		c.ReadOnly, c.DelegateCall, c.Unmetered = rng.Intn(40) == 0, rng.Intn(40) == 0, rng.Intn(40) == 0
 		c.Input = input
+		if rng.Intn(8) == 0 {
+			work := stagedWorkPresets[rng.Intn(len(stagedWorkPresets))]
+			c.StagedWork = &work
+			st.SetState(staking.Address, common.BigToHash(big.NewInt(stagedWorkSlot)), common.BigToHash(new(big.Int).SetUint64(work)))
+		}
 		run(p, block, st, &c)
 		switch rng.Intn(40) {
 		case 0:
@@ -308,6 +343,13 @@ func run(p staking.Precompile, block precompiles.BlockContext, st *memState, c *
 	must(st.SubBalance(c.Caller, c.Value.ToInt()))
 	st.AddBalance(staking.Address, c.Value.ToInt())
 	logs := len(st.logs)
+	// Calls read the epoch from staking's storage, not from the block.
+	block.Epoch, block.ClosingEpoch = utils.None[uint64](), utils.None[uint64]()
+	gas := &meter{}
+	var m precompiles.GasMeter = gas
+	if c.Unmetered {
+		m = nil
+	}
 	output, err := p.Run(&precompiles.Context{
 		Caller:        c.Caller,
 		Address:       staking.Address,
@@ -315,6 +357,7 @@ func run(p staking.Precompile, block precompiles.BlockContext, st *memState, c *
 		ReadOnly:      c.ReadOnly,
 		DelegateCall:  c.DelegateCall,
 		GasRemaining:  1 << 40,
+		Gas:           m,
 		Block:         block,
 		State:         st,
 		Logs:          st,
@@ -333,6 +376,7 @@ func run(p staking.Precompile, block precompiles.BlockContext, st *memState, c *
 		st.RevertToSnapshot(snap)
 	}
 	st.snaps = nil
+	c.StagingGas = gas.used
 	c.Output = output
 	c.Changed = diff(before, st)
 }
@@ -347,7 +391,7 @@ func seize(st *memState, c *call, escrow common.Address) {
 // corrupt has the call's EndBlock run with one queue's head past its tail. A
 // queue's bounds slot holds its head in the low 8 bytes and its tail above it.
 func corrupt(st *memState, c *call, rng *rand.Rand) {
-	bounds := common.BigToHash(big.NewInt(int64(15 + 2*rng.Intn(3))))
+	bounds := common.BigToHash(big.NewInt(queueBounds[rng.Intn(len(queueBounds))]))
 	v := st.GetState(staking.Address, bounds).Big()
 	tail := new(big.Int).Rsh(v, 64)
 	tail.SetUint64(tail.Uint64())
@@ -379,6 +423,56 @@ func endBlock(p staking.Precompile, block precompiles.BlockContext, st *memState
 	}
 	for i, s := range c.Tamper.Storage {
 		st.SetState(s.Address, s.Key, restore[i])
+	}
+}
+
+// meter charges a call's gas from an unbounded supply, recording what it used.
+type meter struct{ used uint64 }
+
+func (m *meter) UseGas(gas uint64) bool {
+	m.used += gas
+	return true
+}
+
+// query returns a call to one of staking's queries, with arguments that
+// sometimes name nothing or page past the end.
+func query(rng *rand.Rand, pick func([]common.Address) common.Address) []byte {
+	accounts := append(slices.Clone(callers), bob, common.Address{})
+	key := func() []byte {
+		switch rng.Intn(6) {
+		case 0:
+			return []byte{1, 2, 3}
+		case 1:
+			return binary.BigEndian.AppendUint64(nil, uint64(rng.Intn(4)))
+		case 2:
+			return binary.BigEndian.AppendUint64(nil, uint64(rng.Intn(700)))
+		default:
+			return nil
+		}
+	}
+	switch rng.Intn(11) {
+	case 0:
+		return pack(staking.DelegationMethod, pick(accounts), pick(targets))
+	case 1:
+		return pack(staking.ValidatorMethod, pick(targets))
+	case 2:
+		return pack(staking.ValidatorsMethod, uint8(rng.Intn(5)), key())
+	case 3:
+		return pack(staking.ValidatorDelegationsMethod, pick(targets), key())
+	case 4:
+		return pack(staking.DelegatorDelegationsMethod, pick(accounts), key())
+	case 5:
+		return pack(staking.DelegatorValidatorMethod, pick(accounts), pick(targets))
+	case 6:
+		return pack(staking.DelegatorValidatorsMethod, pick(accounts), key())
+	case 7:
+		return pack(staking.UnbondingDelegationMethod, pick(accounts), pick(targets))
+	case 8:
+		return pack(staking.StagedOperationsMethod, pick(accounts), key())
+	case 9:
+		return pack(staking.PoolMethod)
+	default:
+		return pack(staking.ParamsMethod)
 	}
 }
 
@@ -427,6 +521,8 @@ func zero(t abi.Type) interface{} {
 		return "seivaloper1"
 	case abi.AddressTy:
 		return bob
+	case abi.IntTy:
+		return int64(1)
 	default:
 		return big.NewInt(1)
 	}

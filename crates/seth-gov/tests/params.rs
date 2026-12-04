@@ -157,14 +157,17 @@ fn unknown_names_are_quoted_and_capped() {
 fn run(state: &mut MemState, input: &[u8], value: u64) -> NativeOutcome {
     let env = Env {
         chain_id: 713_715,
-        spec: SpecId::PRAGUE,
+        spec: SpecId::AMSTERDAM,
         number: 1,
         timestamp: 1,
+        time_nanos: 1_000_000_000,
         gas_limit: 30_000_000,
         coinbase: Address::ZERO,
         base_fee: 0,
         prevrandao: B256::ZERO,
         parent_hash: B256::ZERO,
+        epoch: None,
+        closing_epoch: None,
     };
     let call = NativeCall {
         caller: Address::ZERO,

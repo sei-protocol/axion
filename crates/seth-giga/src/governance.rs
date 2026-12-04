@@ -6,17 +6,23 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, U256};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use serde_json::Value;
 use seth_engine::NativeState;
 use seth_gov::gov::{Electorate, Genesis};
 use seth_gov::params::{self, Change, Gov};
+use seth_gov::staking::{self, GenesisValidator};
 use seth_gov::{upgrade, Governance, Upgrades};
 
-/// The upgrade names this binary ships, none of which changes EVM-only
-/// state, in the format of sei-chain's `app/upgradenames/tags`.
-pub const RELEASE_NAMES: &str = include_str!("upgrade_names");
+use crate::autobahn::{parse_balance, Alloc};
+use crate::autobahn_json;
+use crate::autobahn_params::duration;
+
+/// The Giga upgrade names this binary ships, none of which changes EVM-only
+/// state, one per line as in sei-chain's `app/upgradenames/giga_tags`.
+pub const RELEASE_NAMES: &str = include_str!("giga_upgrade_names");
 
 /// The upgrade a `giga_test_upgrade` build of sei-chain applies.
 pub const TEST_UPGRADE: &str = "vX.Y-test";
@@ -33,11 +39,40 @@ struct File {
     #[serde(default)]
     validators: Vec<Validator>,
     evm_governance: Option<Config>,
+    evm_staking: Option<Staking>,
 }
 
 #[derive(Deserialize)]
 struct Validator {
+    validator_key: Option<String>,
     evm_voter: Option<String>,
+    evm_stake: Option<Stake>,
+}
+
+#[derive(Deserialize)]
+struct Staking {
+    params: Option<StakingParams>,
+}
+
+/// Staking's genesis params. Absent fields are zero, as in sei-chain.
+#[derive(Deserialize)]
+struct StakingParams {
+    unbonding_time: Option<String>,
+    #[serde(default)]
+    max_validators: u32,
+    #[serde(default)]
+    max_entries: u32,
+    max_voting_power_ratio: Option<Value>,
+    max_voting_power_enforcement_threshold: Option<Value>,
+}
+
+/// A validator's stake when staking starts. Absent fields are zero, as in
+/// sei-chain.
+#[derive(Deserialize)]
+struct Stake {
+    operator: Option<Value>,
+    self_delegation: Option<Value>,
+    min_self_delegation: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -73,7 +108,9 @@ pub fn from_autobahn(
     skip_heights: Vec<u64>,
     test_upgrades: bool,
 ) -> Result<Option<Governance>, String> {
-    let file: File = serde_json::from_slice(autobahn).map_err(|e| e.to_string())?;
+    let doc = autobahn_json::read(autobahn).map_err(|e| e.to_string())?;
+    let file: File = serde_json::from_str(&doc.text).map_err(|e| e.to_string())?;
+    let staking = staking_genesis(&file, autobahn).map_err(|e| format!("evm_staking: {e}"))?;
     let Some(config) = file.evm_governance else {
         if file.validators.iter().any(|v| v.evm_voter.is_some()) {
             return Err("a validator sets evm_voter without evm_governance".into());
@@ -119,18 +156,139 @@ pub fn from_autobahn(
     };
     // sei-chain gives every genesis validator power 1.
     let electorate = Electorate::new(voters.into_iter().map(|v| (v, U256::from(1))));
-    Ok(Some(Governance::new(
+    let governance = Governance::new(
         genesis,
         electorate,
         upgrades(release_names, skip_heights, test_upgrades),
-    )))
+    );
+    Ok(Some(match staking {
+        Some(staking) => governance.with_staking(staking),
+        None => governance,
+    }))
+}
+
+/// The genesis staking starts from when `file` sets `evm_staking`, checked as
+/// sei-chain checks it before it starts a node. `autobahn` is the file's text,
+/// whose `evm_alloc` must pay each operator's self-delegation.
+fn staking_genesis(file: &File, autobahn: &[u8]) -> Result<Option<staking::Genesis>, String> {
+    let Some(config) = &file.evm_staking else {
+        if file.validators.iter().any(|v| v.evm_stake.is_some()) {
+            return Err("a validator sets evm_stake without evm_staking".into());
+        }
+        return Ok(None);
+    };
+    if file.evm_governance.is_none() {
+        return Err("needs evm_governance".into());
+    }
+    let params = match &config.params {
+        Some(p) => {
+            let unbonding_time = match p.unbonding_time.as_deref().map(|t| (t, duration(t))) {
+                None => 0,
+                Some((_, Some(ns))) if ns >= 0 => ns as u64,
+                Some((t, _)) => return Err(format!("unbonding_time {t:?} is not a duration")),
+            };
+            let params = params::Staking {
+                unbonding_time,
+                max_validators: p.max_validators,
+                max_entries: p.max_entries,
+                max_voting_power_ratio: amount(
+                    "max_voting_power_ratio",
+                    p.max_voting_power_ratio.as_ref(),
+                )?,
+                max_voting_power_enforcement_threshold: match &p
+                    .max_voting_power_enforcement_threshold
+                {
+                    Some(v) => amount("max_voting_power_enforcement_threshold", Some(v))?,
+                    None => return Err("max_voting_power_enforcement_threshold is missing".into()),
+                },
+            };
+            params.validate()?;
+            params
+        }
+        None => staking::default_params(),
+    };
+    let mut validators = Vec::with_capacity(file.validators.len());
+    for (i, v) in file.validators.iter().enumerate() {
+        let stake = v
+            .evm_stake
+            .as_ref()
+            .ok_or_else(|| format!("validator {i} is missing evm_stake"))?;
+        let operator = match &stake.operator {
+            None => Address::ZERO,
+            Some(a) => address(a).ok_or_else(|| format!("validator {i}: operator {a}"))?,
+        };
+        let stake = GenesisValidator {
+            operator,
+            consensus_pubkey: consensus_key(v.validator_key.as_deref())
+                .ok_or_else(|| format!("validator {i}: bad validator_key"))?,
+            self_delegation: amount("self_delegation", stake.self_delegation.as_ref())?,
+            min_self_delegation: amount("min_self_delegation", stake.min_self_delegation.as_ref())?,
+        };
+        if stake.operator.is_zero() {
+            return Err(format!(
+                "validator {i} evm_stake: operator is the zero address"
+            ));
+        }
+        if stake.self_delegation.is_zero() {
+            return Err(format!(
+                "validator {i} evm_stake: self_delegation must be positive"
+            ));
+        }
+        if stake.min_self_delegation.is_zero() {
+            return Err(format!(
+                "validator {i} evm_stake: min_self_delegation must be positive"
+            ));
+        }
+        validators.push(stake);
+    }
+    let genesis = staking::Genesis { params, validators };
+    genesis.validate()?;
+    if let Some(alloc) = Alloc::from_autobahn(autobahn, 1).map_err(|e| e.to_string())? {
+        for v in &genesis.validators {
+            let balance = alloc.balance(v.operator).unwrap_or_default();
+            if balance < v.self_delegation {
+                return Err(format!(
+                    "operator {} holds {balance} wei in evm_alloc, less than its self_delegation {}",
+                    v.operator, v.self_delegation
+                ));
+            }
+        }
+    }
+    Ok(Some(genesis))
+}
+
+/// A `0x`-prefixed hex amount, as go-ethereum's `hexutil.U256` reads it, or
+/// zero when absent.
+fn amount(name: &str, v: Option<&Value>) -> Result<U256, String> {
+    match v {
+        None => Ok(U256::ZERO),
+        Some(v) => parse_balance(v).ok_or_else(|| format!("{name} {v} is not a hex amount")),
+    }
+}
+
+/// A `0x`-prefixed address of 40 hex digits, as go-ethereum reads it.
+fn address(v: &Value) -> Option<Address> {
+    let s = v.as_str()?;
+    let digits = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+    (digits.len() == 40).then(|| digits.parse().ok())?
+}
+
+/// The ed25519 key of a `validator:ed25519:public:<hex>` validator key.
+fn consensus_key(key: Option<&str>) -> Option<B256> {
+    let mut bytes = [0; 32];
+    alloy_primitives::hex::decode_to_slice(
+        key?.strip_prefix("validator:ed25519:public:")?,
+        &mut bytes,
+    )
+    .ok()?;
+    Some(B256::from(bytes))
 }
 
 fn upgrades(release_names: &str, skip_heights: Vec<u64>, test_upgrades: bool) -> Upgrades {
     let mut handlers: std::collections::BTreeMap<Box<str>, Option<upgrade::Handler>> =
         release_names
-            .split(['\n', ','])
-            .map(|name| name.strip_suffix('\r').unwrap_or(name))
+            .lines()
+            .map(str::trim)
             .filter(|name| !name.is_empty())
             .map(|name| (name.into(), None))
             .collect();
@@ -204,81 +362,10 @@ fn wei(name: &str, raw: &RawValue) -> Result<U256, String> {
 }
 
 fn period(name: &str, text: &str) -> Result<u64, String> {
-    match go_duration(text) {
+    match duration(text) {
         Some(ns) if ns < 0 => Err(format!("evm_governance: {name} {text} is negative")),
         Some(ns) => Ok(ns as u64),
         None => Err(format!("evm_governance: {name} {text:?} is not a duration")),
-    }
-}
-
-/// Nanoseconds in a Go `time.Duration` string such as "48h" or "1h30m".
-fn go_duration(text: &str) -> Option<i64> {
-    let (negative, mut rest) = match text.as_bytes().first() {
-        Some(b'-') => (true, &text[1..]),
-        Some(b'+') => (false, &text[1..]),
-        _ => (false, text),
-    };
-    if rest == "0" {
-        return Some(0);
-    }
-    if rest.is_empty() {
-        return None;
-    }
-    let mut total: u64 = 0;
-    while !rest.is_empty() {
-        let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
-        let whole_len = digits(rest);
-        let whole = &rest[..whole_len];
-        rest = &rest[whole_len..];
-        let mut fraction = "";
-        if let Some(after) = rest.strip_prefix('.') {
-            let len = digits(after);
-            fraction = &after[..len];
-            rest = &after[len..];
-        }
-        if whole.is_empty() && fraction.is_empty() {
-            return None;
-        }
-        let unit_len = rest
-            .find(|c: char| c == '.' || c.is_ascii_digit())
-            .unwrap_or(rest.len());
-        let unit: u64 = match &rest[..unit_len] {
-            "ns" => 1,
-            "us" | "µs" | "μs" => 1_000,
-            "ms" => 1_000_000,
-            "s" => 1_000_000_000,
-            "m" => 60_000_000_000,
-            "h" => 3_600_000_000_000,
-            _ => return None,
-        };
-        rest = &rest[unit_len..];
-        let whole: u64 = if whole.is_empty() {
-            0
-        } else {
-            whole.parse().ok()?
-        };
-        let mut value = whole.checked_mul(unit)?;
-        if !fraction.is_empty() {
-            let mut scale = 1f64;
-            let mut f: u64 = 0;
-            for b in fraction.bytes() {
-                if f > (1 << 63) / 10 {
-                    break;
-                }
-                f = f * 10 + u64::from(b - b'0');
-                scale *= 10.0;
-            }
-            value = value.checked_add((f as f64 * (unit as f64 / scale)) as u64)?;
-        }
-        total = total.checked_add(value)?;
-        if total > 1 << 63 {
-            return None;
-        }
-    }
-    if negative {
-        Some((total as i64).checked_neg().unwrap_or(i64::MIN))
-    } else {
-        i64::try_from(total).ok()
     }
 }
 
@@ -287,7 +374,12 @@ mod tests {
     use super::*;
 
     fn autobahn(governance: &str, voters: [&str; 2]) -> String {
-        let v = |voter: &str| format!(r#"{{"validator_key":"k","evm_voter":{voter}}}"#);
+        let v = |voter: &str| {
+            format!(
+                r#"{{"validator_key":"validator:ed25519:public:{}","evm_voter":{voter}}}"#,
+                "0".repeat(64)
+            )
+        };
         format!(
             r#"{{"validators":[{},{}]{governance}}}"#,
             v(voters[0]),
@@ -298,6 +390,43 @@ mod tests {
     const GOVERNANCE: &str = r#","evm_governance":{"params":{"voting_period":"48h","expedited_voting_period":"24h","min_deposit":10000000000000000000,"max_deposit_period":"48h","min_expedited_deposit":20000000000000000000,"quorum":334000000000000000,"threshold":500000000000000000,"veto_threshold":334000000000000000,"expedited_quorum":667000000000000000,"expedited_threshold":667000000000000000},"starting_proposal_id":7,"applied_upgrades":["v6.7","v6.8"]}"#;
     const A: &str = r#""0x00000000000000000000000000000000000000a1""#;
     const B: &str = r#""0x00000000000000000000000000000000000000b2""#;
+
+    fn staked(staking: &str, alloc: &str) -> String {
+        let v = |i: u8, voter: &str| {
+            format!(
+                r#"{{"validator_key":"validator:ed25519:public:{}","evm_voter":{voter},"evm_stake":{{"operator":"0x00000000000000000000000000000000000000c{i}","self_delegation":"0x1a055690d9db80000","min_self_delegation":"0xde0b6b3a7640000"}}}}"#,
+                format!("{i:02x}").repeat(32)
+            )
+        };
+        format!(
+            r#"{{"validators":[{},{}]{GOVERNANCE}{staking}{alloc}}}"#,
+            v(1, A),
+            v(2, B)
+        )
+    }
+
+    #[test]
+    fn reads_evm_staking() {
+        let read = |text: &str| from_autobahn(text.as_bytes(), RELEASE_NAMES, vec![], false);
+        let g = read(&staked(r#","evm_staking":{}"#, "")).unwrap().unwrap();
+        let s = g.staking.unwrap();
+        assert_eq!(s.params, staking::default_params());
+        assert_eq!(s.validators[1].consensus_pubkey, B256::repeat_byte(2));
+        assert_eq!(
+            s.validators[0].self_delegation,
+            U256::from(30) * staking::POWER_REDUCTION
+        );
+        for bad in [
+            staked("", ""),
+            staked(r#","evm_staking":{"params":{}}"#, ""),
+            staked(
+                r#","evm_staking":{}"#,
+                r#","evm_alloc":{"0x00000000000000000000000000000000000000c1":"0x1"}"#,
+            ),
+        ] {
+            assert!(read(&bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn reads_sei_chain_defaults() {
@@ -317,14 +446,17 @@ mod tests {
         assert_eq!(g.genesis.starting_proposal_id, 7);
         assert_eq!(g.genesis.applied_upgrades, ["v6.7", "v6.8"]);
         assert_eq!(g.upgrades.skip_heights, [9]);
-        assert!(g.upgrades.handlers.contains_key("v6.8"));
+        assert!(
+            !g.upgrades.handlers.contains_key("v6.8"),
+            "a mainnet release name is not a Giga upgrade"
+        );
         assert!(g.upgrades.handlers[TEST_UPGRADE].is_some());
     }
 
     #[test]
     fn takes_release_names_from_a_file() {
         let g = {
-            let release_names = String::from("v6.7\r\nv6.8,v9.9\n");
+            let release_names = String::from("v6.7\r\n v6.8 \n\nv9.9\n");
             from_autobahn(
                 autobahn(GOVERNANCE, [A, B]).as_bytes(),
                 &release_names,
@@ -369,6 +501,8 @@ mod tests {
                 [A, B],
             ),
             autobahn(&GOVERNANCE.replace("\"v6.8\"", "\"v6.7\""), [A, B]),
+            r#"{"evm_staking":{}}"#.into(),
+            r#"{"validators":[{"evm_stake":{}}]}"#.into(),
         ] {
             assert!(
                 from_autobahn(bad.as_bytes(), RELEASE_NAMES, vec![], false).is_err(),
@@ -378,21 +512,12 @@ mod tests {
     }
 
     #[test]
-    fn parses_go_durations() {
-        for (text, ns) in [
-            ("0", 0),
-            ("48h", 172_800_000_000_000),
-            ("1h30m", 5_400_000_000_000),
-            ("1.5s", 1_500_000_000),
-            ("300ms", 300_000_000),
-            ("-2m", -120_000_000_000),
-            (".5us", 500),
-            ("1.h", 3_600_000_000_000),
-        ] {
-            assert_eq!(go_duration(text), Some(ns), "{text}");
-        }
-        for bad in ["", "5", "h", "1d", ".h", "9999999999999999999h"] {
-            assert_eq!(go_duration(bad), None, "{bad}");
+    fn reads_periods_as_go_durations_or_nanoseconds() {
+        assert_eq!(period("p", "48h"), Ok(172_800_000_000_000));
+        assert_eq!(period("p", "1.5s"), Ok(1_500_000_000));
+        assert_eq!(period("p", "5"), Ok(5));
+        for bad in ["", "-2m", "1d", "h"] {
+            assert!(period("p", bad).is_err(), "{bad}");
         }
     }
 

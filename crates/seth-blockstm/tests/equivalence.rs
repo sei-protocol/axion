@@ -253,12 +253,15 @@ fn case(seed: u64) -> Case {
             context: BlockContext {
                 number: 5,
                 timestamp: 1_700_000_000,
+                time_nanos: 1_700_000_000_000_000_000,
                 gas_limit,
                 chain_id: CHAIN_ID,
                 coinbase,
                 base_fee: U256::from(7).to_be_bytes::<32>(),
                 prevrandao: [1; 32],
                 parent_hash: [2; 32],
+                epoch: None,
+                closing_epoch: None,
             },
             txs,
         },
@@ -268,7 +271,7 @@ fn case(seed: u64) -> Case {
 fn chain() -> ChainSpec {
     ChainSpec {
         chain_id: CHAIN_ID,
-        spec: SpecId::PRAGUE,
+        spec: SpecId::AMSTERDAM,
     }
 }
 
@@ -293,11 +296,14 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
         spec: chain().spec,
         number: context.number,
         timestamp: context.timestamp,
+        time_nanos: context.time_nanos,
         gas_limit: context.gas_limit,
         coinbase: context.coinbase.into(),
         base_fee: U256::from_be_bytes(context.base_fee).to(),
         prevrandao: context.prevrandao.into(),
         parent_hash: context.parent_hash.into(),
+        epoch: None,
+        closing_epoch: None,
     };
     // Built from entries, so the state indexes its code as a node's does.
     let state = FlatState::over(Arc::new(state.entries()), state.lattice().clone()).unwrap();
@@ -454,12 +460,15 @@ fn block_stm_runs_code_set_earlier_in_the_block() {
         context: BlockContext {
             number: 5,
             timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
             gas_limit: 30_000_000,
             chain_id: CHAIN_ID,
             coinbase: [0xd2; 20],
             base_fee: U256::from(7).to_be_bytes::<32>(),
             prevrandao: [1; 32],
             parent_hash: [2; 32],
+            epoch: None,
+            closing_epoch: None,
         },
         txs: vec![
             sign(
@@ -524,12 +533,15 @@ fn an_untouched_contract_coinbase_ends_alike_on_both_engines() {
         context: BlockContext {
             number: 5,
             timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
             gas_limit: 30_000_000,
             chain_id: CHAIN_ID,
             coinbase,
             base_fee: U256::from(7).to_be_bytes::<32>(),
             prevrandao: [1; 32],
             parent_hash: [2; 32],
+            epoch: None,
+            closing_epoch: None,
         },
         txs,
     };

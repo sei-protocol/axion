@@ -15,18 +15,6 @@ pub fn hex_value(value: &Value) -> Result<Vec<u8>, String> {
         })
 }
 
-/// The transaction hashes that `input` says have a receipt from an earlier block.
-pub fn receipted_tx_hashes(input: &Value) -> Result<Vec<[u8; 32]>, String> {
-    input["receipted_tx_hashes"]
-        .as_array()
-        .map_or(Ok(Vec::new()), |hashes| {
-            hashes
-                .iter()
-                .map(|hash| fixed_hex(hash, "receipted_tx_hashes"))
-                .collect()
-        })
-}
-
 pub fn fixed_hex<const N: usize>(value: &Value, name: &str) -> Result<[u8; N], String> {
     let bytes = hex_value(value)?;
     bytes
@@ -38,15 +26,19 @@ pub fn fixed_hex<const N: usize>(value: &Value, name: &str) -> Result<[u8; N], S
 pub fn evm_only_input(input: &Value) -> Result<(FlatState, OrderedBlock, ChainSpec), String> {
     let context = &input["context"];
     let number = context["number"].as_u64().ok_or("number missing")?;
+    let timestamp = context["timestamp"].as_u64().ok_or("timestamp missing")?;
     let block_context = BlockContext {
         number,
-        timestamp: context["timestamp"].as_u64().ok_or("timestamp missing")?,
+        timestamp,
+        time_nanos: timestamp.wrapping_mul(1_000_000_000),
         gas_limit: context["gas_limit"].as_u64().ok_or("gas_limit missing")?,
         chain_id: input["chain_id"].as_u64().ok_or("chain_id missing")?,
         coinbase: fixed_hex(&context["coinbase"], "coinbase")?,
         base_fee: fixed_hex(&context["base_fee"], "base_fee")?,
         prevrandao: fixed_hex(&context["prevrandao"], "prevrandao")?,
         parent_hash: fixed_hex(&context["parent_hash"], "parent_hash")?,
+        epoch: context["epoch"].as_u64(),
+        closing_epoch: context["closing_epoch"].as_u64(),
     };
     let mut writes = Vec::new();
     for account in input["pre_state"].as_array().ok_or("pre_state missing")? {
@@ -111,7 +103,7 @@ pub fn evm_only_input(input: &Value) -> Result<(FlatState, OrderedBlock, ChainSp
     let chain = ChainSpec {
         chain_id: block.context.chain_id,
         spec: match input["fork"].as_str() {
-            Some("prague") => SpecId::PRAGUE,
+            Some("sei-amsterdam") => SpecId::AMSTERDAM,
             Some(other) => return Err(format!("unsupported fork {other}")),
             None => return Err("fork missing".to_owned()),
         },

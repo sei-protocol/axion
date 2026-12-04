@@ -1,15 +1,24 @@
 //! sei-chain's evmonly staking contract at `0x1005`.
 
 pub mod dec;
-mod delegation;
+pub mod delegation;
 pub mod endblock;
+mod genesis;
 mod methods;
+mod query;
+pub mod staged;
 pub mod storage;
 
 use alloy_primitives::{address, keccak256, Address, U256};
 use seth_engine::NativeState;
 
+use crate::params;
+
+pub use delegation::Block;
 pub use endblock::end_block;
+pub use genesis::{
+    add_genesis_validator, default_params, write_genesis, Genesis, GenesisValidator,
+};
 pub use methods::{required_gas, run};
 pub use storage::BondedValidator;
 
@@ -33,20 +42,35 @@ pub fn bonded_validators(state: &mut dyn NativeState) -> Result<Vec<BondedValida
     endblock::bonded_validators(&mut storage::StakingStore::new(state))
 }
 
-/// The bonded set snapshotted at the end of the latest epoch, in the order it
-/// ranked them, or none before the first snapshot. It fails when the stored
+/// The latest epoch snapshot: the bonded set as it will be once the
+/// operations staged by that epoch's end take effect, in the order it ranks
+/// them, or none before the first snapshot. It fails when the stored
 /// set does not add up.
 pub fn epoch_validators(state: &mut dyn NativeState) -> Result<Vec<BondedValidator>, String> {
-    let mut s = storage::StakingStore::new(state);
-    match s.latest_snapshot_epoch() {
-        Some(epoch) => s.epoch_validators(epoch),
-        None => Ok(Vec::new()),
-    }
+    storage::StakingStore::new(state).epoch_validators()
 }
+
+/// Writes `p` as the params precompile's staking params and as the params
+/// staking applies, for genesis. It fails once staking has bonded a set.
+pub fn set_params(state: &mut dyn NativeState, p: &params::Staking) -> Result<(), String> {
+    if storage::StakingStore::new(state).started() {
+        return Err(ERR_STAKING_STARTED.into());
+    }
+    params::write_staking(state, p)?;
+    storage::StakingStore::new(state).adopt_params();
+    Ok(())
+}
+
+const ERR_STAKING_STARTED: &str = "staking has bonded a set";
 
 /// The account holding the tokens of bonded validators.
 pub fn bonded_escrow() -> Address {
     escrow("bonded")
+}
+
+/// The account holding the tokens of staged delegations.
+pub fn staged_escrow() -> Address {
+    escrow("staged")
 }
 
 /// The account holding the tokens of unbonded and unbonding validators.

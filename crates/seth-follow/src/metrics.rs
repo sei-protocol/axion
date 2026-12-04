@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use seth_executor::{Path, Rejected, Rejection, RECOVERED};
+use seth_ordering::{Removal, Removed};
 use seth_validator::node::{Heard, Node};
 use seth_validator::stats::{Actor, LockTimes, Signed, Stats};
 
@@ -59,6 +60,9 @@ pub struct Metrics {
     pub record_merge_nanos: AtomicU64,
     /// Time pushing roads waited for room in the recorder's queue.
     pub record_wait_nanos: AtomicU64,
+    /// Time indexing recorded roads' transactions, apart from recording.
+    pub record_index_nanos: AtomicU64,
+    pub history_unindexed_roads: AtomicU64,
     pub history_index_tables: AtomicU64,
     pub history_merge_keys: AtomicU64,
     pub history_merge_late_roads: AtomicU64,
@@ -77,6 +81,20 @@ pub struct Metrics {
     pub plan_nanos: AtomicU64,
     pub seal_nanos: AtomicU64,
     pub apply_nanos: AtomicU64,
+    /// Time decoding waited for its next road: for consensus to finalise it,
+    /// or for its lane blocks once it had.
+    pub decode_road_wait_nanos: AtomicU64,
+    pub decode_blocks_wait_nanos: AtomicU64,
+    /// Time decoding waited for room for a decoded road.
+    pub decode_room_wait_nanos: AtomicU64,
+    /// Time the next road's plan waited for the seal beside it, and the
+    /// seal for that plan.
+    pub plan_seal_wait_nanos: AtomicU64,
+    pub seal_plan_wait_nanos: AtomicU64,
+    /// Time the recorder waited for roads to record.
+    pub record_input_wait_nanos: AtomicU64,
+    /// Time each [`Step`] of the road loop took.
+    pub step_nanos: [AtomicU64; STEPS.len()],
     pub peer_switches: AtomicU64,
     /// AppQCs received for roads not executed yet.
     pub app_qcs_queued: AtomicU64,
@@ -100,6 +118,9 @@ pub struct Metrics {
     /// Transactions roads rejected without running them, by reason, in the
     /// order of [`Rejection::ALL`].
     pub rejected: [AtomicU64; Rejection::ALL.len()],
+    /// Transactions the canonical order left out of roads, by reason, in the
+    /// order of [`Removal::ALL`].
+    pub removed: [AtomicU64; Removal::ALL.len()],
     /// Bytes on disk by store, and free and in all on the `--data` volume,
     /// as last sampled.
     pub disk: Mutex<Vec<(&'static str, u64)>>,
@@ -107,6 +128,8 @@ pub struct Metrics {
     pub disk_size: AtomicU64,
     /// CPU time of the process's threads by pool, as last sampled.
     pub thread_cpu: ThreadCpu,
+    /// Seconds from creating each lane block to executing its road.
+    pub execute_latency: Latency,
     /// The committee member, when the follower runs as one.
     pub validator: OnceLock<Arc<Node>>,
     /// The history recorder, when the follower keeps one.
@@ -122,6 +145,121 @@ pub struct Duty {
 }
 
 pub static METRICS: Metrics = Metrics::new();
+
+/// The steps of the loop that executes roads one at a time.
+#[derive(Clone, Copy)]
+pub enum Step {
+    /// Waiting for an AppQC to check roads against.
+    AppQc,
+    /// Waiting for a decoded road.
+    Input,
+    /// Executing a road no seal overlapped.
+    Plan,
+    /// Hashing a road, beside the next road's execution.
+    Seal,
+    /// Applying a sealed road to the chain.
+    Extend,
+    /// Handing a road to RPC and the recorder.
+    Record,
+    /// Starting saves and snapshots.
+    Save,
+}
+
+const STEPS: [(Step, &str); 7] = [
+    (Step::AppQc, "app_qc"),
+    (Step::Input, "input"),
+    (Step::Plan, "plan"),
+    (Step::Seal, "seal"),
+    (Step::Extend, "extend"),
+    (Step::Record, "record"),
+    (Step::Save, "save"),
+];
+
+/// Times the road loop's steps, each from where the last one ended.
+pub struct Lap(Instant);
+
+impl Lap {
+    pub fn start() -> Self {
+        Self(Instant::now())
+    }
+
+    /// Counts the time since the last step ended as `step`'s.
+    pub fn step(&mut self, step: Step) {
+        let now = Instant::now();
+        Metrics::add_nanos(&METRICS.step_nanos[step as usize], now - self.0);
+        self.0 = now;
+    }
+}
+
+/// Upper bounds, in seconds, of the [`Latency`] buckets: sei-chain's
+/// `exp(0.001, 1.5, 30)`, computed as Prometheus's `ExponentialBuckets` does.
+const LATENCY_BOUNDS: [f64; 30] = {
+    let (mut bounds, mut bound, mut i) = ([0.0; 30], 0.001, 0);
+    while i < bounds.len() {
+        bounds[i] = bound;
+        bound *= 1.5;
+        i += 1;
+    }
+    bounds
+};
+
+/// Seconds from the creation of each lane block to the execution of the road
+/// that orders it, as seid's `tendermint_internal_autobahn_data_latency`
+/// with `resource="blocks"` and `stage="execute"`.
+pub struct Latency {
+    /// Observations by the first bound at or above them, then those above all.
+    buckets: [AtomicU64; LATENCY_BOUNDS.len() + 1],
+    /// The sum of the observations, as `f64` bits.
+    sum: AtomicU64,
+}
+
+impl Latency {
+    const fn new() -> Self {
+        Self {
+            buckets: [const { AtomicU64::new(0) }; LATENCY_BOUNDS.len() + 1],
+            sum: AtomicU64::new(0),
+        }
+    }
+
+    /// Observes lane blocks created at `created` and executed at `now`, both
+    /// since the Unix epoch.
+    pub fn observe(&self, created: &[Duration], now: Duration) {
+        for &created in created {
+            let seconds = go_seconds(now.as_nanos() as i128 - created.as_nanos() as i128);
+            let bucket = LATENCY_BOUNDS.partition_point(|&bound| bound < seconds);
+            self.buckets[bucket].fetch_add(1, Relaxed);
+            let add = |sum| Some((f64::from_bits(sum) + seconds).to_bits());
+            let _ = self.sum.try_update(Relaxed, Relaxed, add);
+        }
+    }
+
+    fn rows(&self) -> String {
+        let name = "seth_follow_latency_seconds";
+        let labels = r#"resource="blocks",stage="execute""#;
+        let mut out = format!(
+            "# HELP {name} Seconds from creating each lane block to executing the road that orders it.\n\
+             # TYPE {name} histogram\n"
+        );
+        let mut count = 0;
+        for (bucket, n) in self.buckets.iter().enumerate() {
+            count += n.load(Relaxed);
+            let le = LATENCY_BOUNDS
+                .get(bucket)
+                .map_or("+Inf".into(), f64::to_string);
+            out += &format!("{name}_bucket{{{labels},le=\"{le}\"}} {count}\n");
+        }
+        let sum = f64::from_bits(self.sum.load(Relaxed));
+        out += &format!("{name}_sum{{{labels}}} {sum}\n{name}_count{{{labels}}} {count}\n");
+        out
+    }
+}
+
+/// `nanos` in seconds as Go's `time.Duration.Seconds` gives them, after
+/// `time.Time.Sub` saturates them.
+fn go_seconds(nanos: i128) -> f64 {
+    let nanos = nanos.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
+    (nanos / 1_000_000_000) as f64 + (nanos % 1_000_000_000) as f64 / 1e9
+}
 
 impl Metrics {
     const fn new() -> Self {
@@ -144,6 +282,8 @@ impl Metrics {
             record_sync_nanos: AtomicU64::new(0),
             record_merge_nanos: AtomicU64::new(0),
             record_wait_nanos: AtomicU64::new(0),
+            record_index_nanos: AtomicU64::new(0),
+            history_unindexed_roads: AtomicU64::new(0),
             history_index_tables: AtomicU64::new(0),
             history_merge_keys: AtomicU64::new(0),
             history_merge_late_roads: AtomicU64::new(0),
@@ -157,6 +297,13 @@ impl Metrics {
             plan_nanos: AtomicU64::new(0),
             seal_nanos: AtomicU64::new(0),
             apply_nanos: AtomicU64::new(0),
+            decode_road_wait_nanos: AtomicU64::new(0),
+            decode_blocks_wait_nanos: AtomicU64::new(0),
+            decode_room_wait_nanos: AtomicU64::new(0),
+            plan_seal_wait_nanos: AtomicU64::new(0),
+            seal_plan_wait_nanos: AtomicU64::new(0),
+            record_input_wait_nanos: AtomicU64::new(0),
+            step_nanos: [const { AtomicU64::new(0) }; STEPS.len()],
             peer_switches: AtomicU64::new(0),
             app_qcs_queued: AtomicU64::new(0),
             refused: AtomicU64::new(0),
@@ -168,12 +315,14 @@ impl Metrics {
             senders_taken: AtomicU64::new(0),
             senders_dropped: AtomicU64::new(0),
             rejected: [const { AtomicU64::new(0) }; Rejection::ALL.len()],
+            removed: [const { AtomicU64::new(0) }; Removal::ALL.len()],
             seal_threads: AtomicU64::new(0),
             recover_threads: AtomicU64::new(0),
             disk: Mutex::new(Vec::new()),
             disk_free: AtomicU64::new(0),
             disk_size: AtomicU64::new(0),
             thread_cpu: ThreadCpu::new(),
+            execute_latency: Latency::new(),
             validator: OnceLock::new(),
             recorder: OnceLock::new(),
             duty: OnceLock::new(),
@@ -212,6 +361,15 @@ impl Metrics {
         }
     }
 
+    /// Counts the transactions the canonical order left out of a road.
+    pub fn removed(&self, removed: &Removed) {
+        for (counter, &count) in self.removed.iter().zip(removed) {
+            if count != 0 {
+                counter.fetch_add(count, Relaxed);
+            }
+        }
+    }
+
     /// Counts an admitted sender dropped before a road's decode took it.
     pub fn sender_dropped(&self) {
         self.senders_dropped.fetch_add(1, Relaxed);
@@ -225,7 +383,7 @@ impl Metrics {
 
     fn render(&self) -> String {
         let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
-        let rows: [(&str, &str, &str, f64); 36] = [
+        let rows: [(&str, &str, &str, f64); 38] = [
             (
                 "next_road",
                 "gauge",
@@ -341,6 +499,18 @@ impl Metrics {
                 seconds(&self.record_wait_nanos),
             ),
             (
+                "record_index_seconds_total",
+                "counter",
+                "Time spent indexing recorded roads' transactions.",
+                seconds(&self.record_index_nanos),
+            ),
+            (
+                "history_unindexed_roads",
+                "gauge",
+                "Recorded roads whose transactions are not indexed yet.",
+                self.history_unindexed_roads.load(Relaxed) as f64,
+            ),
+            (
                 "history_index_tables",
                 "gauge",
                 "Index tables a lookup of a transaction reads.",
@@ -449,10 +619,12 @@ impl Metrics {
                 "# HELP seth_follow_{name} {help}\n# TYPE seth_follow_{name} {kind}\nseth_follow_{name} {value}\n"
             );
         }
+        out += &self.execute_latency.rows();
         out += &build_rows(self.duty.get());
         out += &self.thread_rows();
         out += &actor_rows();
         out += &recovery_rows();
+        out += &self.wait_rows();
         if let Some(calls) = seth_rpc::CALLS.get() {
             out += &rpc_rows(calls);
             out += &log_rows(&seth_rpc::LOGS);
@@ -482,18 +654,63 @@ impl Metrics {
         )
     }
 
-    /// The transactions roads rejected without running them, by reason.
+    /// The time each pipeline stage waited for its input and for room
+    /// downstream, then the time each step of the road loop took.
+    fn wait_rows(&self) -> String {
+        let seconds = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
+        let waits = [
+            ("decode", "road", &self.decode_road_wait_nanos),
+            ("decode", "blocks", &self.decode_blocks_wait_nanos),
+            ("decode", "room", &self.decode_room_wait_nanos),
+            ("execute", "input", &self.step_nanos[Step::Input as usize]),
+            ("execute", "app_qc", &self.step_nanos[Step::AppQc as usize]),
+            ("execute", "room", &self.record_wait_nanos),
+            ("plan", "room", &self.plan_seal_wait_nanos),
+            ("seal", "input", &self.seal_plan_wait_nanos),
+            ("record", "input", &self.record_input_wait_nanos),
+        ];
+        let mut out = String::from(
+            "# HELP seth_follow_stage_wait_seconds_total Time a pipeline stage waited, \
+             for its input (a road from consensus, its lane blocks, an AppQC) or for room \
+             downstream.\n# TYPE seth_follow_stage_wait_seconds_total counter\n",
+        );
+        for (stage, on, nanos) in waits {
+            out += &format!(
+                "seth_follow_stage_wait_seconds_total{{stage=\"{stage}\",on=\"{on}\"}} {}\n",
+                seconds(nanos)
+            );
+        }
+        out += "# HELP seth_follow_road_loop_seconds_total Time the loop that executes roads \
+                one at a time spent in each step; the steps add up to its running time.\n\
+                # TYPE seth_follow_road_loop_seconds_total counter\n";
+        for (step, label) in STEPS {
+            out += &format!(
+                "seth_follow_road_loop_seconds_total{{step=\"{label}\"}} {}\n",
+                seconds(&self.step_nanos[step as usize])
+            );
+        }
+        out
+    }
+
+    /// The transactions roads rejected or the canonical order left out, by
+    /// reason. A reason both give is one row.
     fn rejected_rows(&self) -> String {
+        let rejected = Rejection::ALL.iter().map(|r| r.label()).zip(&self.rejected);
+        let removed = Removal::ALL.iter().map(|r| r.label()).zip(&self.removed);
+        let mut rows: Vec<(&str, u64)> = Vec::new();
+        for (label, count) in rejected.chain(removed) {
+            let count = count.load(Relaxed);
+            match rows.iter_mut().find(|(l, _)| *l == label) {
+                Some(row) => row.1 += count,
+                None => rows.push((label, count)),
+            }
+        }
         let mut out = "# HELP seth_follow_txs_rejected_total Transactions roads rejected \
-                       without running them, by reason.\n\
+                       without running them or left out by the canonical order, by reason.\n\
                        # TYPE seth_follow_txs_rejected_total counter\n"
             .to_owned();
-        for (reason, count) in Rejection::ALL.iter().zip(&self.rejected) {
-            out += &format!(
-                "seth_follow_txs_rejected_total{{reason=\"{}\"}} {}\n",
-                reason.label(),
-                count.load(Relaxed)
-            );
+        for (label, count) in rows {
+            out += &format!("seth_follow_txs_rejected_total{{reason=\"{label}\"}} {count}\n");
         }
         out
     }
@@ -745,7 +962,7 @@ pub(crate) fn validator_rows(node: &Node) -> String {
     let (unserved, unserved_bytes) = node.unserved();
     let (epoch, view_road, view) = node.view();
     let (app_road, room) = node.app_progress();
-    let rows: [(&str, &str, &str, f64); 29] = [
+    let rows: [(&str, &str, &str, f64); 28] = [
         ("road", "gauge", "The last road finalised.", n(&s.road)),
         ("epoch", "gauge", "The epoch consensus is in.", epoch as f64),
         (
@@ -838,12 +1055,6 @@ pub(crate) fn validator_rows(node: &Node) -> String {
             "counter",
             "Views that ran out their timeout; each finalised road ended one view too.",
             n(&s.views_timed_out),
-        ),
-        (
-            "views_idle_total",
-            "counter",
-            "Timed out views with nothing to decide, which are not logged.",
-            n(&s.views_idle),
         ),
         (
             "lane_blocks_total",
@@ -1162,6 +1373,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn observes_lane_blocks_in_seid_buckets() {
+        // `prometheus.ExponentialBuckets(0.001, 1.5, 30)` as Go formats them.
+        const SEID: &str = "0.001 0.0015 0.0022500000000000003 0.0033750000000000004 \
+            0.005062500000000001 0.0075937500000000015 0.011390625000000001 0.017085937500000002 \
+            0.025628906250000003 0.03844335937500001 0.057665039062500006 0.08649755859375001 \
+            0.129746337890625 0.1946195068359375 0.29192926025390625 0.43789389038085935 \
+            0.656840835571289 0.9852612533569336 1.4778918800354004 2.2168378200531005 \
+            3.3252567300796505 4.987885095119475 7.481827642679213 11.222741464018819 \
+            16.83411219602823 25.251168294042344 37.876752441063516 56.815128661595274 \
+            85.22269299239291 127.83403948858935 +Inf";
+        let latency = Latency::new();
+        let now = Duration::from_secs(1_000);
+        let ms = Duration::from_millis;
+        // One at a bound, one from a clock ahead, one within 250 ms, one past all.
+        let created = [
+            now - ms(1),
+            now + ms(1_000),
+            now - ms(250),
+            now - ms(200_000),
+        ];
+        latency.observe(&created, now);
+        let rows = latency.rows();
+        let bucket = |line: &str| {
+            let (le, count) = line.split_once("le=\"")?.1.split_once("\"} ")?;
+            Some((le.to_string(), count.parse::<u64>().ok()?))
+        };
+        let (bounds, counts): (Vec<_>, Vec<_>) = rows.lines().filter_map(bucket).unzip();
+        assert_eq!(
+            bounds.join(" "),
+            SEID.split_whitespace().collect::<Vec<_>>().join(" ")
+        );
+        assert_eq!(
+            (counts[0], counts[13], counts[14], counts[29], counts[30]),
+            (2, 2, 3, 3, 4)
+        );
+        let labels = r#"{resource="blocks",stage="execute"}"#;
+        assert!(rows.contains(&format!("seth_follow_latency_seconds_count{labels} 4\n")));
+        assert!(rows.contains(&format!(
+            "seth_follow_latency_seconds_sum{labels} 199.251\n"
+        )));
+    }
+
+    #[test]
     fn reads_the_seconds_to_profile_for() {
         let seconds = |r: &str| profile_seconds(r.as_bytes());
         assert_eq!(seconds("GET /debug/pprof/profile HTTP/1.1\r\n"), Some(30));
@@ -1333,6 +1587,42 @@ mod tests {
                 "{rows}"
             );
         }
+    }
+
+    #[test]
+    fn exports_the_time_each_road_loop_step_took() {
+        let saving = || METRICS.step_nanos[Step::Save as usize].load(Relaxed);
+        let before = saving();
+        let mut lap = Lap::start();
+        std::thread::sleep(Duration::from_millis(2));
+        lap.step(Step::Save);
+        assert!(saving() - before >= 2_000_000);
+        let rendered = METRICS.render();
+        for row in [
+            "seth_follow_road_loop_seconds_total{step=\"save\"} ",
+            "seth_follow_stage_wait_seconds_total{stage=\"decode\",on=\"blocks\"} ",
+        ] {
+            assert!(rendered.contains(row), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn exports_rejections_and_removals_by_reason() {
+        let m = Metrics::new();
+        m.removed(&[1, 2, 3, 4, 5]);
+        m.rejected[Rejection::NonceTooLow as usize].fetch_add(10, Relaxed);
+        let rows = m.rejected_rows();
+        for row in [
+            "{reason=\"nonce_too_high\"} 0\n",
+            "{reason=\"nonce_too_low\"} 14\n",
+            "{reason=\"invalid_fee\"} 1\n",
+            "{reason=\"duplicate\"} 2\n",
+            "{reason=\"nonce_conflict\"} 3\n",
+            "{reason=\"nonce_gap\"} 5\n",
+        ] {
+            assert!(rows.contains(row), "{row}");
+        }
+        assert_eq!(rows.matches("nonce_too_low").count(), 1);
     }
 
     #[test]

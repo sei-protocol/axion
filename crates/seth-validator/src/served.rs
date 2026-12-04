@@ -417,6 +417,11 @@ impl Served {
         }
     }
 
+    /// The last road whose AppQC is held.
+    pub fn last_app_qc_road(&self) -> Option<u64> {
+        self.app_qcs.last_key_value().map(|(road, _)| *road)
+    }
+
     /// The roads whose AppQCs are held, ascending.
     pub fn app_qc_roads(&self) -> Vec<u64> {
         self.app_qcs.keys().copied().collect()

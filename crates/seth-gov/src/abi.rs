@@ -58,13 +58,15 @@ pub enum Token<'a> {
     String(&'a str),
     Bytes(&'a [u8]),
     Tuple(Vec<Token<'a>>),
+    /// A dynamic-length array.
+    Array(Vec<Token<'a>>),
 }
 
 impl Token<'_> {
     fn dynamic(&self) -> bool {
         match self {
             Token::Uint(_) => false,
-            Token::String(_) | Token::Bytes(_) => true,
+            Token::String(_) | Token::Bytes(_) | Token::Array(_) => true,
             Token::Tuple(items) => items.iter().any(Token::dynamic),
         }
     }
@@ -101,6 +103,10 @@ fn encode_value(token: &Token<'_>, out: &mut Vec<u8>) {
         Token::String(value) => encode_bytes(value.as_bytes(), out),
         Token::Bytes(value) => encode_bytes(value, out),
         Token::Tuple(items) => out.extend_from_slice(&encode(items)),
+        Token::Array(items) => {
+            out.extend_from_slice(&U256::from(items.len()).to_be_bytes::<32>());
+            out.extend_from_slice(&encode(items));
+        }
     }
 }
 

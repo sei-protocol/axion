@@ -329,6 +329,16 @@ impl<CTX: ContextTr> NativeState for JournalState<'_, CTX> {
         load.data
     }
 
+    fn put_storage(&mut self, address: Address, slot: U256, value: U256) {
+        if !self.writable() || self.account(address, |_| ()).is_none() {
+            return;
+        }
+        let journal = self.context.journal_mut();
+        journal.touch_account(address);
+        let stored = journal.sstore(address, slot, value);
+        self.db(stored);
+    }
+
     fn set_storage(&mut self, address: Address, slot: U256, value: U256) {
         if !self.writable() {
             return;
@@ -392,6 +402,12 @@ impl<CTX: ContextTr> NativeState for JournalState<'_, CTX> {
 
     fn failed(&self) -> bool {
         self.failure.is_some()
+    }
+
+    fn use_gas(&mut self, gas: u64) -> Option<bool> {
+        self.gas
+            .is_some()
+            .then(|| self.failure.is_none() && self.charge(gas))
     }
 
     fn snapshot(&mut self) -> usize {

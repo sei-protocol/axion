@@ -2,7 +2,7 @@
 //! validator, executes it in the compatibility mode and checks the app hashes
 //! the committee signs in AppQCs.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Error, ErrorKind, IsTerminal, Read, Result, Write};
 use std::net::SocketAddr;
@@ -11,7 +11,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process::ExitCode, thread};
 
 use alloy_primitives::{Address, B256, U256};
@@ -20,18 +20,19 @@ use serde_json::Value;
 use seth_blockstm::BlockStm;
 use seth_engine::{Engine, EngineError, Natives, NoNatives, Sequential};
 use seth_executor::{
-    AccountInfo, BlockError, BlockOutput, ChainSpec, FlatState, Layer, Receipt, Rejection, Rows,
+    AccountInfo, BlockError, BlockOutput, ChainSpec, FlatState, Layer, Rejection, Rows,
     StateReadError,
 };
 use seth_giga::apphash::Hash;
 use seth_giga::autobahn::{evm_genesis, Alloc};
 use seth_giga::block::{
-    admission_base_fee, apply, decode_with, plan, prevrandao, seal, seal_and_plan, Block, Decoded,
-    ExecuteError, Network, Plan, Seal, Tip,
+    admission_base_fee, apply, decode_with, plan, prevrandao, seal, seal_and_plan, unix_nanos,
+    Block, Decoded, ExecuteError, Network, Plan, Seal, Tip,
 };
 use seth_giga::epochs::EpochParams;
 use seth_giga::governance;
 use seth_gov::upgrade;
+use seth_lthash::LtHash;
 use seth_p2p::autobahn::AppQc;
 use seth_p2p::follow::{skipped_road, Epochs, Follower, Genesis, RoadBlock};
 
@@ -52,6 +53,8 @@ use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::prelude::*;
 
 mod admission;
+#[cfg(test)]
+mod bench;
 mod changelog;
 mod cpus;
 mod disk;
@@ -70,10 +73,10 @@ mod storage;
 mod store;
 mod threads;
 mod validator;
-use admission::{Accounts, Gate, Published, Senders};
+use admission::{Accounts, Gate, Published, Recovering, Senders};
 use genesis::Genesis as GenesisFile;
 use history::Road;
-use metrics::{Metrics, METRICS};
+use metrics::{Lap, Metrics, Step, METRICS};
 use recorder::Recorder;
 use storage::{Backend, Retention, Store};
 
@@ -86,7 +89,7 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer h
                      [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] \
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
-                     --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS] \
+                     --validator-addr host:port --evm-rpc URL \
                      [--tick-ms MS] [--mempool-txs N] [--served-mib N] [--served-roads N] [--served-disk-gib N]]\n\n\
                      --upgrades FILE replaces the built-in upgrade names with those in FILE, one per line or \
                      comma-separated. Seth applies each as an upgrade that changes nothing it executes, so list only \
@@ -219,6 +222,9 @@ struct Chain {
     tip: Tip,
     /// Road `next - 1` as the RPC serves it, if it executed or was recorded.
     head: Option<Arc<Road>>,
+    /// The time of `head` in Unix nanoseconds. Only whole seconds after a
+    /// restart, until the next road executes: the store keeps no more.
+    head_nanos: u64,
     next: u64,
     /// The road this run started executing from.
     started: u64,
@@ -237,6 +243,9 @@ struct Chain {
     /// The checked road of the last finished save.
     saved_checked: u64,
     saving: Option<Saving>,
+    /// A save frozen at a snapshot's road while another ran, which starts
+    /// as that one finishes.
+    queued: Option<Frozen>,
     /// Set from when road `next` does not execute until the follow loop has
     /// saved the chain before it halts.
     save_before_halt: bool,
@@ -258,6 +267,10 @@ struct Chain {
     sealer: ThreadPool,
     /// Decodes roads ahead of execution and recovers their senders.
     recoverer: Arc<ThreadPool>,
+    /// Submissions waiting for `recoverer` to recover their senders.
+    recovering: Arc<Recovering>,
+    /// The saved rows the state reads through, for decoding to read ahead.
+    saved_rows: SavedRows,
 }
 
 /// The EVM RPC of each member, by validator key.
@@ -295,6 +308,7 @@ impl Chain {
         let Planned {
             index,
             timestamp,
+            time_nanos,
             prevrandao,
             hash,
             txs,
@@ -311,17 +325,25 @@ impl Chain {
                 let next = self.sealer.in_place_scope(|scope| {
                     scope.spawn(|_| accounts = Some(Accounts::of(plan.pending())));
                     Planned::of(next, |next| {
-                        let ((seal, sealing), (next, planning)) = seal_and_plan(
-                            &*self.engine,
-                            &self.sealer,
-                            &self.state,
-                            &self.network,
-                            &self.tip,
-                            &plan,
-                            next,
-                        );
+                        let ((seal, sealing, sealed_at), (next, planning, planned_at)) =
+                            seal_and_plan(
+                                &*self.engine,
+                                &self.sealer,
+                                &self.state,
+                                &self.network,
+                                &self.tip,
+                                &plan,
+                                next,
+                            );
                         Metrics::add_nanos(&METRICS.seal_nanos, sealing);
                         Metrics::add_nanos(&METRICS.plan_nanos, planning);
+                        let waited = sealed_at.abs_diff(planned_at);
+                        let waiting = if sealed_at > planned_at {
+                            &METRICS.plan_seal_wait_nanos
+                        } else {
+                            &METRICS.seal_plan_wait_nanos
+                        };
+                        Metrics::add_nanos(waiting, waited);
                         sealed = Some(seal);
                         next
                     })
@@ -344,6 +366,7 @@ impl Chain {
         let sealed = Planned {
             index,
             timestamp,
+            time_nanos,
             prevrandao,
             hash,
             txs,
@@ -362,6 +385,10 @@ impl Chain {
             (self.computed, self.state, self.saved) = (computed, state, next - 1);
             self.published.reset(&self.state, next);
             self.head = store.road(next - 1)?.map(Arc::new);
+            self.head_nanos = self
+                .head
+                .as_ref()
+                .map_or(0, |road| road.timestamp.wrapping_mul(1_000_000_000));
         }
         Ok(())
     }
@@ -371,6 +398,7 @@ impl Chain {
         let Planned {
             index,
             timestamp,
+            time_nanos,
             prevrandao,
             hash: block_hash,
             mut txs,
@@ -412,33 +440,16 @@ impl Chain {
         METRICS.roads.fetch_add(1, Relaxed);
         METRICS.gas.fetch_add(executed.output.gas_used, Relaxed);
         METRICS.rejected(&executed.output.rejected);
+        METRICS.removed(&executed.removed);
         log_rejected(index, txs.len(), &executed.output, self.network.gas_limit);
         let (rows, deleted) = self.state.held();
         METRICS.held_rows.store(rows as u64, Relaxed);
         METRICS.held_deleted.store(deleted as u64, Relaxed);
         let mut output = executed.output;
-        if let Err(e) = self.drop_receipted(&mut output) {
-            return Err(Halt::Fatal(format!(
-                "reading receipts for road {index}: {e}"
-            )));
-        }
-        // Only the executed and stale transactions are in the block.
-        let receipts = output.receipts.iter();
-        let executed_txs = receipts.clone().filter(|r| r.gas_used != 0).count();
-        METRICS.txs.fetch_add(executed_txs as u64, Relaxed);
-        let (txs, receipts) = receipts
-            .enumerate()
-            .map(|(i, r)| {
-                let tx = std::mem::take(&mut txs[r.tx_index as usize]);
-                (
-                    tx,
-                    Receipt {
-                        tx_index: i as u64,
-                        ..r.clone()
-                    },
-                )
-            })
-            .unzip();
+        // Only the executed transactions are in the block.
+        METRICS.txs.fetch_add(output.receipts.len() as u64, Relaxed);
+        let txs = output.take_executed(&mut txs);
+        let receipts = std::mem::take(&mut output.receipts);
         let road = Road {
             number: index,
             hash: block_hash,
@@ -457,6 +468,7 @@ impl Chain {
             receipts,
         };
         self.tip = executed.tip;
+        self.head_nanos = time_nanos;
         drop_apart((output, self.head.replace(Arc::new(road))));
         self.computed.insert(
             index,
@@ -654,19 +666,30 @@ impl Chain {
     /// Starts saving the state to `--data`, if set, with the roads not yet
     /// checked, unless a save is running. Execution goes on meanwhile.
     fn start_save(&mut self) {
-        let Some(store) = &self.store else {
-            return;
-        };
-        if self.saving.is_some() {
-            return;
+        if self.saving.is_none() {
+            if let Some(frozen) = self.freeze_save() {
+                self.spawn_save(frozen);
+            }
         }
-        let (store, at) = (store.clone(), (self.next, self.checked, self.tip));
-        let (recorder, validator) = (self.recorder.clone(), self.validator.clone());
+    }
+
+    /// Saves the state as it is now, at once or as soon as the running save
+    /// finishes, so a snapshot of this road never waits for that save.
+    fn start_snapshot_save(&mut self) {
+        match self.saving {
+            None => self.start_save(),
+            Some(_) => self.queued = self.freeze_save(),
+        }
+    }
+
+    /// Freezes the state for a save, if the chain has a store.
+    fn freeze_save(&mut self) -> Option<Frozen> {
+        self.store.as_ref()?;
         // A validator may save as checked only the roads whose AppQCs it has
         // on disk, as a restart re-votes only the roads after the checked one.
         // Roads before the hashes kept can't be voted again, so stay checked.
         let kept = self.computed.keys().next().map_or(self.checked, |r| r - 1);
-        let floor = if validator.is_some() {
+        let floor = if self.validator.is_some() {
             kept.min(self.checked)
         } else {
             self.checked
@@ -678,6 +701,31 @@ impl Chain {
         let lattice = self.state.lattice().clone();
         let layer = self.state.freeze();
         self.published.reset(&self.state, self.next);
+        Some(Frozen {
+            layer,
+            at: (self.next, self.checked, self.tip),
+            floor,
+            unchecked,
+            lattice,
+        })
+    }
+
+    /// Starts writing `frozen` beside execution. A frozen layer reads
+    /// through the one frozen before it, so it starts only once that one's
+    /// save finished.
+    fn spawn_save(&mut self, frozen: Frozen) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let (recorder, validator) = (self.recorder.clone(), self.validator.clone());
+        let Frozen {
+            layer,
+            at,
+            floor,
+            unchecked,
+            lattice,
+        } = frozen;
+        let road = at.0 - 1;
         let frozen = layer.clone();
         let done = priority::spawn("save", move || {
             let (next, mut checked, tip) = at;
@@ -704,14 +752,14 @@ impl Chain {
         });
         self.saving = Some(Saving {
             layer,
-            road: self.next - 1,
+            road,
             started: Instant::now(),
             done,
         });
     }
 
     /// Moves the state onto the rows a finished save wrote, first waiting
-    /// for a running one if `wait`.
+    /// for a running one if `wait`, then starts the save queued behind it.
     fn finish_save(&mut self, wait: bool) -> std::result::Result<(), Halt> {
         if !wait && !self.saving.as_ref().is_some_and(|s| s.done.is_finished()) {
             return Ok(());
@@ -728,6 +776,10 @@ impl Chain {
             s.saved(saving.road, &base);
             s.poll(self.checked);
         }
+        *self
+            .saved_rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(base.clone());
         self.published.unfreeze(&saving.layer, base.clone());
         self.state.unfreeze(&saving.layer, base);
         Metrics::add_nanos(&METRICS.save_nanos, saving.started.elapsed());
@@ -737,6 +789,9 @@ impl Chain {
         // The layer holds every row the save wrote; freeing them would hold
         // the chain for tens of milliseconds.
         priority::spawn("drop-layer", move || drop(saving.layer));
+        if let Some(frozen) = self.queued.take() {
+            self.spawn_save(frozen);
+        }
         Ok(())
     }
 
@@ -747,6 +802,16 @@ impl Chain {
         self.start_save();
         self.finish_save(true)
     }
+}
+
+/// The state frozen for a save: the rows changed since the save before it,
+/// the head as of the freeze, and the roads not yet checked then.
+struct Frozen {
+    layer: Arc<Layer>,
+    at: (u64, u64, Tip),
+    floor: u64,
+    unchecked: Vec<(u64, Computed)>,
+    lattice: LtHash,
 }
 
 /// A save of the state up to `road`, writing `layer` beside execution.
@@ -795,10 +860,23 @@ fn road_block(road: RoadBlock) -> Result<Block> {
     Ok(Block {
         height: index,
         timestamp,
+        time_nanos: unix_nanos(timestamp, nanos),
         prevrandao: prevrandao(timestamp, nanos),
         hash: road.road.hash,
         txs,
     })
+}
+
+/// When each of a road's lane blocks was created, since the Unix epoch.
+fn lane_created(road: &RoadBlock) -> Vec<Duration> {
+    let created = |b: &seth_p2p::autobahn::Block| {
+        let t = b.payload.as_ref()?.created_at.as_ref()?;
+        Some(Duration::new(
+            t.seconds?.try_into().ok()?,
+            t.nanos?.try_into().ok()?,
+        ))
+    };
+    road.blocks.iter().filter_map(created).collect()
 }
 
 /// The FullCommitQC and lane blocks of a road, to prove a snapshot with.
@@ -807,8 +885,17 @@ type Proving = (
     Vec<seth_p2p::autobahn::Block>,
 );
 
-/// Hands the producer of snapshots what proves `road`, if it came with it.
-fn keep_proving(rpc: &Rpc<Chain>, (road, proving): (Decoded, Option<Proving>)) -> Decoded {
+/// A decoded road, what proves it, and when its lane blocks were created.
+type Fetched = (Decoded, Option<Proving>, Vec<Duration>);
+
+/// Hands the producer of snapshots what proves `road`, if it came with it,
+/// and queues when its lane blocks were created for its execution.
+fn keep_proving(
+    rpc: &Rpc<Chain>,
+    (road, proving, created): Fetched,
+    executing: &mut VecDeque<Vec<Duration>>,
+) -> Decoded {
+    executing.push_back(created);
     if let Some((qc, blocks)) = proving {
         if let Some(s) = &mut rpc.chain_mut().snapshots {
             s.verified(road.block().height, qc, blocks);
@@ -826,10 +913,15 @@ async fn decode_roads<E: Epochs + Send + 'static>(
     snapshot_every: Option<u64>,
     senders: Arc<Senders>,
     recoverer: Arc<ThreadPool>,
-    roads: mpsc::Sender<Result<(Decoded, Option<Proving>)>>,
+    saved_rows: SavedRows,
+    roads: mpsc::Sender<Result<Fetched>>,
 ) {
     loop {
+        let started = Instant::now();
         let fetched = tokio::time::timeout(STALL, follower.next()).await;
+        let arrived = follower.arrived().unwrap_or(started);
+        Metrics::add_nanos(&METRICS.decode_road_wait_nanos, arrived - started);
+        Metrics::add_nanos(&METRICS.decode_blocks_wait_nanos, arrived.elapsed());
         let block = match fetched {
             Ok(road) => road.and_then(|road| {
                 let index = road.road.index();
@@ -841,28 +933,48 @@ async fn decode_roads<E: Epochs + Send + 'static>(
                 );
                 let snapshotted = snapshot_every.is_some_and(|e| index.is_multiple_of(e));
                 let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
-                Ok((road_block(road)?, proving, span))
+                let created = lane_created(&road);
+                Ok((road_block(road)?, proving, created, span))
             }),
             Err(_) => Err(Error::new(ErrorKind::TimedOut, "no road for a minute")),
         };
         let decoded = match block {
-            Ok((block, proving, span)) => {
+            Ok((block, proving, created, span)) => {
                 let (network, senders) = (network.clone(), senders.clone());
-                let recoverer = recoverer.clone();
+                let (recoverer, saved_rows) = (recoverer.clone(), saved_rows.clone());
+                let queue = roads.clone();
                 let decoded = tokio::task::spawn_blocking(move || {
                     let _span = span.entered();
                     let started = Instant::now();
                     let take = |hash: &[u8; 32]| senders.take(hash);
                     let decoded = decode_apart(&recoverer, &network, block, &take);
+                    // With no decoded road queued, execution waits on decoding,
+                    // so reading ahead would only take recovering threads from
+                    // the next road.
+                    let ahead = queue.capacity() < queue.max_capacity();
+                    let saved = saved_rows
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone()
+                        .filter(|_| ahead);
+                    if let Some(rows) = saved {
+                        read_ahead(&recoverer, &*rows, &decoded);
+                    }
                     Metrics::add_nanos(&METRICS.decode_nanos, started.elapsed());
                     decoded
                 });
-                decoded.await.map(|d| (d, proving)).map_err(invalid)
+                decoded
+                    .await
+                    .map(|d| (d, proving, created))
+                    .map_err(invalid)
             }
             Err(e) => Err(e),
         };
         let failed = decoded.is_err();
-        if roads.send(decoded).await.is_err() || failed {
+        let started = Instant::now();
+        let sent = roads.send(decoded).await;
+        Metrics::add_nanos(&METRICS.decode_room_wait_nanos, started.elapsed());
+        if sent.is_err() || failed {
             return;
         }
     }
@@ -955,6 +1067,27 @@ fn recoverer() -> std::result::Result<Arc<ThreadPool>, String> {
         .map_err(|e| format!("recovering threads: {e}"))
 }
 
+/// The saved rows a state reads through, once a save or a restart has put
+/// them under it.
+type SavedRows = Arc<Mutex<Option<Arc<dyn Rows>>>>;
+
+/// Reads the account and code rows of `road`'s senders and recipients from
+/// `rows` on `recoverer`, so the saved rows keep them in memory before the
+/// road executes and its execution does not wait on the disk for them.
+fn read_ahead(recoverer: &ThreadPool, rows: &dyn Rows, road: &Decoded) {
+    use rayon::prelude::*;
+    use seth_state_layout::flat::{account_row_key, code_row_key};
+    recoverer.install(|| {
+        road.txs().par_iter().for_each(|tx| {
+            for address in std::iter::once(tx.sender).chain(tx.to()) {
+                // A row that fails to read here fails again when execution reads it.
+                let _ = rows.get(&account_row_key(&address));
+                let _ = rows.get(&code_row_key(&address));
+            }
+        })
+    });
+}
+
 /// Roads' leftovers the drop thread may fall behind by.
 const DROPS_AHEAD: usize = 4;
 
@@ -986,6 +1119,7 @@ fn decode_apart(
 struct Planned<P = Plan> {
     index: u64,
     timestamp: u64,
+    time_nanos: u64,
     prevrandao: Hash,
     hash: Hash,
     txs: Vec<Vec<u8>>,
@@ -1005,6 +1139,7 @@ impl Planned {
         let Block {
             height,
             timestamp,
+            time_nanos,
             prevrandao,
             hash,
             ref txs,
@@ -1015,6 +1150,7 @@ impl Planned {
         Planned {
             index: height,
             timestamp,
+            time_nanos,
             prevrandao,
             hash,
             txs,
@@ -1049,6 +1185,7 @@ impl seth_rpc::Chain for Chain {
             number: self.next - 1,
             hash: self.tip.block_hash,
             timestamp: self.head.as_ref().map_or(0, |road| road.timestamp),
+            time_nanos: self.head_nanos,
         }
     }
 
@@ -1058,7 +1195,7 @@ impl seth_rpc::Chain for Chain {
 
     fn block(&self, number: u64) -> Option<BlockRef<'_>> {
         match &self.head {
-            Some(head) if head.number == number => Some(BlockRef::Borrowed(head)),
+            Some(head) if head.number == number => Some(BlockRef::Shared(head.clone())),
             _ => self
                 .recent(|recorder| recorder.road(number))
                 .or_else(|| self.history(|road| road.number == number, |store| store.road(number))),
@@ -1175,34 +1312,6 @@ impl seth_rpc::Chain for Chain {
 }
 
 impl Chain {
-    /// Drops the receipt of each stale transaction in `output` whose hash has
-    /// one from an earlier road. Fails when the history cannot be read rather
-    /// than claiming there is none.
-    fn drop_receipted(&self, output: &mut BlockOutput) -> storage::Result<()> {
-        let stale = output.receipts.iter().filter(|r| r.gas_used == 0);
-        let mut stale = stale.map(|r| r.tx_hash).peekable();
-        if stale.peek().is_none() {
-            return Ok(());
-        }
-        let mut receipted = HashSet::new();
-        if let Some(head) = &self.head {
-            receipted.extend(head.receipts.iter().map(|r| r.tx_hash));
-        }
-        if let Some(recorder) = &self.recorder {
-            recorder.tx_hashes(self.next, &mut receipted);
-        }
-        let unseen: Vec<_> = stale.filter(|hash| !receipted.contains(hash)).collect();
-        if let (Some(store), false) = (&self.store, unseen.is_empty()) {
-            let roads = store.tx_roads(&unseen)?;
-            let stored = unseen.iter().zip(roads);
-            receipted.extend(stored.filter_map(|(hash, road)| {
-                road.is_some_and(|road| road < self.next).then_some(*hash)
-            }));
-        }
-        output.drop_receipted(|hash| receipted.contains(hash));
-        Ok(())
-    }
-
     /// Whether `sender`'s balance after the executed roads covers `cost`,
     /// read as execution and admission read it.
     fn pays(
@@ -1233,6 +1342,7 @@ impl Chain {
             routes: self.routes.clone(),
             published: self.published.clone(),
             senders: self.senders.clone(),
+            recovering: self.recovering.clone(),
         }
     }
 
@@ -1457,7 +1567,6 @@ struct Flags {
     release_names: Option<PathBuf>,
     validator: Option<ValidatorFlags>,
     genesis: PathBuf,
-    view_timeout: Duration,
     tick: Duration,
     mempool: usize,
     served_mib: usize,
@@ -1494,7 +1603,6 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
     let mut release_names = None;
     let (mut v_key, mut v_listen, mut v_addr, mut evm_rpc, mut genesis) =
         (None, None, None, None, None);
-    let mut view_timeout = Duration::from_millis(1500);
     let (mut tick, mut mempool) = (validator::TICK, validator::MEMPOOL);
     let mut cpu_profile = false;
     let mut served_mib = validator::SERVED_MIB;
@@ -1559,9 +1667,6 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
             "--validator-addr" => v_addr = Some(value()?),
             "--evm-rpc" => evm_rpc = Some(value()?),
             "--genesis" => genesis = Some(PathBuf::from(value()?)),
-            "--view-timeout-ms" => {
-                view_timeout = Duration::from_millis(positive(&value()?).map_err(bad)?)
-            }
             "--tick-ms" => tick = Duration::from_millis(positive(&value()?).map_err(bad)?),
             "--mempool-txs" => mempool = positive(&value()?).map_err(bad)?,
             "--served-mib" => served_mib = positive(&value()?).map_err(bad)?,
@@ -1647,7 +1752,6 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
         release_names,
         validator,
         genesis,
-        view_timeout,
         tick,
         mempool,
         served_mib,
@@ -1684,7 +1788,6 @@ async fn run() -> std::result::Result<(), String> {
         release_names,
         validator,
         genesis,
-        view_timeout,
         tick,
         mempool,
         served_mib,
@@ -1713,7 +1816,7 @@ async fn run() -> std::result::Result<(), String> {
         evm_rpc: v.evm_rpc,
         genesis: genesis.clone(),
         gas,
-        view_timeout,
+        view_timeout: autobahn.view_timeout,
         min_road_block_interval: autobahn.min_road_block_interval,
         tick,
         mempool,
@@ -1762,6 +1865,7 @@ async fn run() -> std::result::Result<(), String> {
         first_road,
         length: epoch_length,
     };
+    let recoverer = recoverer()?;
     let mut chain = Chain {
         engine: if sequential {
             Box::new(Sequential)
@@ -1774,6 +1878,7 @@ async fn run() -> std::result::Result<(), String> {
         state: FlatState::new(),
         tip: Tip::default(),
         head: None,
+        head_nanos: 0,
         next: first_road,
         started: first_road,
         computed: BTreeMap::new(),
@@ -1785,6 +1890,7 @@ async fn run() -> std::result::Result<(), String> {
         saved: first_road - 1,
         saved_checked: first_road - 1,
         saving: None,
+        queued: None,
         save_before_halt: false,
         history: retention.roads,
         validator: None,
@@ -1793,7 +1899,9 @@ async fn run() -> std::result::Result<(), String> {
         senders: Arc::default(),
         snapshots: None,
         sealer: sealer()?,
-        recoverer: recoverer()?,
+        recovering: Recovering::new(recoverer.clone()),
+        recoverer,
+        saved_rows: SavedRows::default(),
     };
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
@@ -1835,6 +1943,7 @@ async fn run() -> std::result::Result<(), String> {
             .map_err(|e| at(&e))?;
         chain.epochs = Registry::open(genesis, Some(dir)).map_err(|e| at(&e))?;
         chain.resume(&*store).map_err(|e| at(&e))?;
+        chain.saved_rows = Arc::new(Mutex::new(chain.state.base().cloned()));
         chain.record_epochs().map_err(|e| at(&e))?;
         chain.saved_checked = chain.checked;
         chain.epochs.check(chain.checked + 1).map_err(|e| at(&e))?;
@@ -2010,14 +2119,16 @@ async fn done_by<T: Send + 'static>(
 /// cut short, as a kill would, and none starts past it; the restart then
 /// resumes from the last save that finished.
 async fn save_head(rpc: &Rpc<Chain>, deadline: Option<Instant>) -> std::result::Result<(), Halt> {
-    if !save_done(rpc, deadline).await {
-        let road = rpc.chain().next - 1;
-        warn!(road, "stopping before the running save finished");
-        return Ok(());
+    while rpc.chain().saving.is_some() {
+        if !save_done(rpc, deadline).await {
+            let road = rpc.chain().next - 1;
+            warn!(road, "stopping before the running save finished");
+            return Ok(());
+        }
+        rpc.chain_mut().finish_save(true)?;
     }
     {
         let mut chain = rpc.chain_mut();
-        chain.finish_save(true)?;
         if chain.store.is_none() || chain.next <= chain.saved + 1 {
             return Ok(());
         }
@@ -2056,10 +2167,14 @@ async fn after_saving<T>(rpc: &Rpc<Chain>, halted: T) -> T {
     halted
 }
 
-/// Waits for a running save, then moves the state onto the rows it wrote.
+/// Waits for the running save and any queued behind it, then moves the
+/// state onto the rows they wrote.
 async fn finish_saving(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
-    save_done(rpc, None).await;
-    rpc.chain_mut().finish_save(true)
+    while rpc.chain().saving.is_some() {
+        save_done(rpc, None).await;
+        rpc.chain_mut().finish_save(true)?;
+    }
+    Ok(())
 }
 
 /// Waits for a running save to finish, or until `deadline`, without holding
@@ -2145,6 +2260,9 @@ fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec
         out.extend_from_slice(b"epoch-length");
         out.extend_from_slice(&epochs.length.to_be_bytes());
     }
+    // A state from before app hashes committed to the chain ID chains on
+    // hashes no current seid signs.
+    out.extend_from_slice(b"app-hash-chain-id");
     out
 }
 
@@ -2152,7 +2270,8 @@ fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec
 /// autobahn.json.
 /// Every genesis validator has weight 1.
 fn load(path: &str) -> Result<(Committee, Vec<Peer>, Routes)> {
-    let config: Value = serde_json::from_slice(&fs::read(path)?).map_err(invalid)?;
+    let doc = seth_giga::autobahn_json::read(&fs::read(path)?).map_err(invalid)?;
+    let config: Value = serde_json::from_str(&doc.text).map_err(invalid)?;
     let validators = config["validators"]
         .as_array()
         .ok_or_else(|| invalid("no validators"))?;
@@ -2315,21 +2434,28 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             .map_err(|_| Error::new(ErrorKind::TimedOut, "no FullCommitQC stream"))??;
         let follower = follower.with_others(others);
         let (roads_tx, mut roads) = mpsc::channel(DECODED_AHEAD);
-        let (network, every, senders, recoverer) = {
+        let (network, every, senders, recoverer, saved_rows) = {
             let chain = rpc.chain();
             (
                 chain.network.clone(),
                 chain.snapshots.as_ref().map(|s| s.every()),
                 chain.senders.clone(),
                 chain.recoverer.clone(),
+                chain.saved_rows.clone(),
             )
         };
-        let decoding = decode_roads(follower, network, every, senders, recoverer, roads_tx);
+        let decoding = decode_roads(
+            follower, network, every, senders, recoverer, saved_rows, roads_tx,
+        );
         let _decoding = Aborting(tokio::spawn(decoding));
         let (mut logged, mut logged_road) = (Instant::now(), next);
         // The road executed ahead on the state the last one left, and the
         // error that the stream ended with after it.
         let (mut ahead, mut failed) = (None, None);
+        let mut lap = Lap::start();
+        // When the lane blocks of each road fetched and not yet executed were
+        // created, in road order.
+        let mut executing = VecDeque::new();
         loop {
             let awaits = {
                 let chain = rpc.chain();
@@ -2341,6 +2467,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             };
             if awaits {
                 await_app_qc(rpc, &mut rx).await?;
+                lap.step(Step::AppQc);
                 continue;
             }
             let planned = match ahead.take() {
@@ -2366,14 +2493,17 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                         METRICS.unserved_road.store(0, Relaxed);
                     }
                     let road = road.ok_or_else(|| invalid("road stream ended"))??;
-                    let road = keep_proving(rpc, road);
-                    rpc.chain().plan(road)
+                    lap.step(Step::Input);
+                    let road = keep_proving(rpc, road, &mut executing);
+                    let planned = rpc.chain().plan(road);
+                    lap.step(Step::Plan);
+                    planned
                 }
             };
             // A road already decoded executes while this one is hashed; one
             // still to come does not hold this one back.
             let next = match roads.try_recv() {
-                Ok(Ok(road)) => Some(keep_proving(rpc, road)),
+                Ok(Ok(road)) => Some(keep_proving(rpc, road, &mut executing)),
                 Ok(Err(e)) => {
                     failed = Some(e.into());
                     None
@@ -2381,12 +2511,18 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 Err(_) => None,
             };
             let (sealed, next) = rpc.chain().seal(planned, next);
+            lap.step(Step::Seal);
             ahead = next;
             let halted = 'extend: {
                 let mut chain = rpc.chain_mut();
                 if let Err(halt) = chain.extend(sealed) {
                     break 'extend Some(halt);
                 }
+                let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                let created = executing.pop_front().unwrap_or_default();
+                METRICS
+                    .execute_latency
+                    .observe(&created, now.unwrap_or_default());
                 chain.settle()?;
                 while chain.signed.len() < QUEUED_APP_QCS {
                     match rx.try_recv() {
@@ -2416,6 +2552,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             if let Some(halt) = halted {
                 return Err(save_and_halt(rpc, halt).await);
             }
+            lap.step(Step::Extend);
             let record = {
                 let chain = rpc.chain();
                 chain.hand_off()?;
@@ -2427,25 +2564,28 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                     .push(road, keep_from)
                     .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
             }
+            lap.step(Step::Record);
             // The save covers the head, so it starts once the head is recorded.
-            // A snapshot needs a save of its own road, so it waits for a
-            // running one first, without holding RPC readers up.
+            // A snapshot needs a save of its own road, which queues behind a
+            // running save. Only a second snapshot due before that one
+            // finishes waits, without holding RPC readers up.
             while {
                 let chain = rpc.chain();
-                chain.snapshot_due() && chain.saving.as_ref().is_some_and(|s| !s.done.is_finished())
+                chain.snapshot_due() && chain.queued.is_some()
             } {
                 tokio::time::sleep(SAVE_POLL).await;
+                rpc.chain_mut().finish_save(false)?;
             }
             {
                 let mut chain = rpc.chain_mut();
                 if chain.snapshot_due() {
-                    chain.finish_save(true)?;
-                    chain.start_save();
+                    chain.start_snapshot_save();
                 } else if chain.save_due() {
                     chain.start_save();
                 }
             }
             rpc.announce();
+            lap.step(Step::Save);
         }
     }
     .await;
@@ -2534,13 +2674,46 @@ mod tests {
             qc: Default::default(),
             blocks: Vec::new(),
         };
-        assert_eq!(road_block(road(1, 999_999_999)).unwrap().timestamp, 1);
+        let block = road_block(road(1, 999_999_999)).unwrap();
+        assert_eq!((block.timestamp, block.time_nanos), (1, 1_999_999_999));
         for (seconds, nanos) in [(1, 1_000_000_000), (1, -1), (-1, 0)] {
             assert_eq!(
                 road_block(road(seconds, nanos)).unwrap_err().to_string(),
                 format!("road 7 timestamp {seconds}s {nanos}ns out of range")
             );
         }
+    }
+
+    #[test]
+    fn times_each_lane_block_from_its_creation_not_the_road() {
+        use seth_p2p::autobahn::{Payload, Timestamp};
+        let at = |seconds, nanos| Timestamp {
+            seconds: Some(seconds),
+            nanos: Some(nanos),
+        };
+        let block = |created_at| seth_p2p::autobahn::Block {
+            header: None,
+            payload: Some(Payload {
+                created_at,
+                ..Default::default()
+            }),
+        };
+        let road = RoadBlock {
+            road: seth_p2p::verify::Road {
+                header: seth_p2p::autobahn::RoadBlockHeader {
+                    timestamp: Some(at(9, 0)),
+                    ..Default::default()
+                },
+                hash: [0; 32],
+                header_hashes: Vec::new(),
+            },
+            qc: Default::default(),
+            blocks: vec![block(Some(at(1, 5))), block(Some(at(2, 0)))],
+        };
+        assert_eq!(
+            lane_created(&road),
+            [Duration::new(1, 5), Duration::new(2, 0)]
+        );
     }
 
     #[test]
@@ -2574,7 +2747,7 @@ mod tests {
             "--evm-rpc",
             "e",
         ];
-        let cases: [(&[&str], &str); 35] = [
+        let cases: [(&[&str], &str); 34] = [
             (&[], "missing <autobahn.json>"),
             (&[], "--genesis is required"),
             (&["--peer"], "--peer takes a value"),
@@ -2582,10 +2755,6 @@ mod tests {
             (
                 &["--first-road", "0"],
                 "--first-road takes a number above 0",
-            ),
-            (
-                &["--view-timeout-ms", "0"],
-                "--view-timeout-ms takes a number above 0",
             ),
             (&["--tick-ms", "0"], "--tick-ms takes a number above 0"),
             (
@@ -2712,7 +2881,6 @@ mod tests {
         let Ok(plain) = parse(&base) else {
             panic!("the bare command line")
         };
-        assert_eq!(plain.view_timeout, Duration::from_millis(1500));
         assert!(plain.validator.is_none() && plain.min_free_gib.is_none());
         let off = [&base[..], &["--data", "d", "--min-free-gib", "0"]].concat();
         let Ok(off) = parse(&off) else {
@@ -2741,14 +2909,7 @@ mod tests {
                 "--validator-listen",
                 "l:1",
             ],
-            &[
-                "--validator-addr",
-                "a:1",
-                "--evm-rpc",
-                "e",
-                "--view-timeout-ms",
-                "900",
-            ],
+            &["--validator-addr", "a:1", "--evm-rpc", "e"],
         ]
         .concat();
         let Ok(member) = parse(&member_args) else {
@@ -2764,7 +2925,6 @@ mod tests {
         let short = [&validator[..], &["--history", "100"]].concat();
         let keep = parse(&short).map(|f| (f.retention.roads, f.retention.prune));
         assert_eq!(keep, Ok((100, true)));
-        assert_eq!(member.view_timeout, Duration::from_millis(900));
     }
 
     #[test]
@@ -2841,6 +3001,7 @@ mod tests {
         let block = Block {
             height: 1,
             timestamp: 1,
+            time_nanos: 1_000_000_000,
             prevrandao: [0; 32],
             hash: [1; 32],
             txs,
@@ -2871,10 +3032,7 @@ mod tests {
 
     #[test]
     fn refuses_an_empty_start_past_the_alloc() {
-        let alloc = Alloc {
-            height: 3,
-            balances: vec![(Address::ZERO, alloy_primitives::U256::from(1))],
-        };
+        let alloc = Alloc::from_balances(3, vec![(Address::ZERO, alloy_primitives::U256::from(1))]);
         assert!(check_alloc_start(None, 9).is_ok());
         assert!(check_alloc_start(Some(&alloc), 2).is_ok());
         assert!(check_alloc_start(Some(&alloc), 3).is_ok());
@@ -2887,6 +3045,7 @@ mod tests {
             let block = Block {
                 height,
                 timestamp: 1_700_000_000 + height,
+                time_nanos: (1_700_000_000 + height) * 1_000_000_000,
                 prevrandao: [0; 32],
                 hash: [height as u8; 32],
                 txs: vec![],
@@ -2930,10 +3089,10 @@ mod tests {
         assert_eq!(pipelined.computed, sequential.computed);
     }
 
-    /// A single member stopped while idle, with its head executed but not
-    /// checked, makes AppQCs past that head once it is back.
+    /// A single member stopped with its head executed but not checked makes
+    /// AppQCs past that head once it is back.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_member_stopped_while_idle_makes_app_qcs_again() {
+    async fn a_stopped_member_makes_app_qcs_again() {
         use seth_validator::mempool::{Limits, Tx};
         use seth_validator::node::{Config, Node};
 
@@ -3032,12 +3191,12 @@ mod tests {
         let ([consensus, feed], voter) = run(node.clone(), 0);
         assert!(until(|| node.app_progress().0 > 20).await);
         feed.abort();
-        assert!(until(|| node.stats().views_idle.load(Relaxed) > 0).await);
+        consensus.abort();
+        let _ = (consensus.await, feed.await);
         let head = node.index() - 1;
         assert!(until(|| node.app_progress().0 == head).await);
         voter.abort();
-        consensus.abort();
-        let _ = (consensus.await, voter.await, feed.await);
+        let _ = voter.await;
         drop(node);
 
         let node = Node::open(config(head + 1)).unwrap();
@@ -3337,7 +3496,6 @@ mod tests {
         v.start(0).await;
         assert!(until(|| v.index() > 20).await);
         v.tasks.pop().unwrap().abort();
-        assert!(until(|| v.nodes[0].stats().views_idle.load(Relaxed) > 0).await);
         let head = v.index() - 1;
         assert!(
             until(|| v.checked(head + 1)).await,
@@ -3416,6 +3574,7 @@ mod tests {
 
     /// A chain at road 9 that executed roads 6 to 8 and checked up to road 6.
     fn chain() -> Chain {
+        let recoverer = recoverer().unwrap();
         Chain {
             engine: Box::new(Sequential),
             network: Network::giga_testnet_0(1),
@@ -3441,6 +3600,7 @@ mod tests {
                 block_hash: [7; 32],
             },
             head: None,
+            head_nanos: 0,
             next: 9,
             started: 9,
             computed: (6..9).map(|road| (road, computed(road))).collect(),
@@ -3455,10 +3615,13 @@ mod tests {
             senders: Arc::default(),
             snapshots: None,
             sealer: sealer().unwrap(),
-            recoverer: recoverer().unwrap(),
+            recovering: Recovering::new(recoverer.clone()),
+            recoverer,
+            saved_rows: SavedRows::default(),
             saved: 0,
             saved_checked: 0,
             saving: None,
+            queued: None,
             save_before_halt: false,
             history: HISTORY,
         }
@@ -3476,14 +3639,11 @@ mod tests {
         let store = RedbStore::open(&dir, Retention::ALL).unwrap();
         // Road 12 was recorded before a restart that resumed at road 9.
         let (eight, twelve) = (road(8), road(12));
-        for road in [&road(7), &eight, &twelve] {
-            store
-                .record(&shared(std::slice::from_ref(road)), 0)
-                .unwrap();
-        }
+        let roads = [road(7), eight.clone(), twelve.clone()];
+        store.record(&shared(&roads), 0).unwrap();
+        let store: Arc<dyn Store> = Arc::new(store);
         let mut chain = chain();
-        (chain.store, chain.network.gas_limit) =
-            (Some(Arc::new(store) as Arc<dyn Store>), 30_000_000_000);
+        (chain.store, chain.network.gas_limit) = (Some(store.clone()), 30_000_000_000);
         let (addr, _server) = seth_rpc::serve(Rpc::new(chain), ([127, 0, 0, 1], 0).into())
             .await
             .unwrap();
@@ -3501,11 +3661,16 @@ mod tests {
         assert_eq!(block.await.unwrap()["hash"], hex(&eight.hash));
         let block = get("eth_getBlockByHash", rpc_params![hex(&eight.hash), false]);
         assert_eq!(block.await.unwrap()["number"], json!("0x8"));
-        let receipt = get(
-            "eth_getTransactionReceipt",
-            rpc_params![hex(&eight.receipts[1].tx_hash)],
-        );
-        let receipt = receipt.await.unwrap();
+        let receipt = || {
+            get(
+                "eth_getTransactionReceipt",
+                rpc_params![hex(&eight.receipts[1].tx_hash)],
+            )
+        };
+        // A transaction whose road is not indexed yet is not found yet.
+        assert_eq!(receipt().await.unwrap(), Value::Null);
+        store.index(&shared(&roads)).unwrap();
+        let receipt = receipt().await.unwrap();
         assert_eq!(
             (&receipt["blockNumber"], &receipt["transactionIndex"]),
             (&json!("0x8"), &json!("0x1"))
@@ -3568,6 +3733,54 @@ mod tests {
         assert!(changes().await.is_err());
         assert_eq!(changes().await.unwrap(), held);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    use seth_executor::Row;
+
+    /// Rows that record the keys read from them and hold none.
+    #[derive(Default)]
+    struct ReadKeys(Mutex<Vec<Vec<u8>>>);
+
+    impl Rows for ReadKeys {
+        fn get(&self, key: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
+            self.0.lock().unwrap().push(key.to_vec());
+            Ok(None)
+        }
+
+        fn prefixed(&self, _: &[u8]) -> std::result::Result<Vec<(Vec<u8>, Row)>, StateReadError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn reads_ahead_the_rows_of_senders_and_recipients() {
+        let key = k256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+        let block = Block {
+            height: 1,
+            timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
+            prevrandao: [0; 32],
+            hash: [9; 32],
+            txs: vec![transfer(&key, 0)],
+        };
+        let road = decode(&Network::giga_testnet_0(1), block);
+        let rows = ReadKeys::default();
+        read_ahead(&recoverer().unwrap(), &rows, &road);
+
+        let mut read = rows.0.into_inner().unwrap();
+        read.sort();
+        let sender = road.txs()[0].sender;
+        let mut want = [sender, [0; 20]]
+            .iter()
+            .flat_map(|a| {
+                [
+                    flat::account_row_key(a).to_vec(),
+                    flat::code_row_key(a).to_vec(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        want.sort();
+        assert_eq!(read, want);
     }
 
     /// A transfer of nothing to address zero that `key` signs.
@@ -3976,6 +4189,7 @@ mod tests {
         let block = |height| Block {
             height,
             timestamp: 1_700_000_000 + height,
+            time_nanos: (1_700_000_000 + height) * 1_000_000_000,
             prevrandao: [0; 32],
             hash: match height {
                 150 => snapshot::tests::golden_road_hash(),
@@ -4116,11 +4330,14 @@ mod tests {
             spec: chain.network.evm.spec,
             number: due.height - 1,
             timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
             gas_limit: chain.network.gas_limit,
             coinbase: Address::ZERO,
             base_fee: 0,
             prevrandao: Default::default(),
             parent_hash: Default::default(),
+            epoch: None,
+            closing_epoch: None,
         };
         let seeded = seth_engine::begin_block(&env, &chain.state.view(), &Schedule(&due)).unwrap();
         let writes: Vec<_> = seeded[&upgrade::ADDRESS]
@@ -4143,6 +4360,7 @@ mod tests {
             Block {
                 height: due.height,
                 timestamp: env.timestamp + 1,
+                time_nanos: (env.timestamp + 1) * 1_000_000_000,
                 prevrandao: [0; 32],
                 hash: [9; 32],
                 txs: vec![],
@@ -4206,6 +4424,7 @@ mod tests {
         let block = Block {
             height: number,
             timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
             prevrandao: [0; 32],
             hash: [9; 32],
             txs: vec![tx],
@@ -4221,7 +4440,7 @@ mod tests {
         assert!(receipt.status);
         assert!(receipt.logs.is_empty());
         assert_eq!(chain.next, number + 1);
-        let app_hash = hex!("f0d80ed34dfcdc26c6eb07ec26257fbc09eaeb13e2a7621b41f27c2e69105526");
+        let app_hash = hex!("d84adf35e8a555f14edfb7a72df71cbd40dbc40908721ea564645001c6d2b06f");
         chain.receive(number, app_hash).unwrap();
         assert_eq!(chain.checked, number);
     }
@@ -4390,85 +4609,6 @@ mod tests {
         }
     }
 
-    /// A history whose every read fails.
-    struct Unreadable;
-
-    impl History for Unreadable {
-        fn record(&self, _: &[Arc<Road>], _: u64) -> storage::Result<()> {
-            Ok(())
-        }
-        fn merge(&self, _: u64) -> storage::Result<bool> {
-            Ok(false)
-        }
-        fn road(&self, _: u64) -> storage::Result<Option<Road>> {
-            Err("unreadable".into())
-        }
-        fn road_by_hash(&self, _: &[u8; 32]) -> storage::Result<Option<Road>> {
-            Err("unreadable".into())
-        }
-        fn first(&self) -> storage::Result<Option<u64>> {
-            Err("unreadable".into())
-        }
-        fn tx(&self, _: &[u8; 32]) -> storage::Result<Option<(Road, usize)>> {
-            Err("unreadable".into())
-        }
-        fn sync(&self) -> storage::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// A failed history read is not taken as a hash without a receipt, so a
-    /// repeated stale transaction cannot replace its earlier receipt.
-    #[test]
-    fn a_failed_history_read_is_an_error() {
-        use alloy_primitives::TxKind;
-
-        // The second transaction reuses the first one's nonce, so it is stale.
-        let sealed = |chain: &Chain| {
-            let gas_price = u128::from(seth_rpc::GAS_PRICE);
-            let key = k256::ecdsa::SigningKey::from_slice(&[1; 32]).unwrap();
-            let tx = |gas_limit| {
-                let tx = alloy_consensus::TxEip1559 {
-                    chain_id: chain.network.evm.chain_id,
-                    gas_limit,
-                    max_fee_per_gas: gas_price,
-                    max_priority_fee_per_gas: gas_price,
-                    to: TxKind::Call(Address::ZERO),
-                    ..Default::default()
-                };
-                sign_eip1559(&key, tx)
-            };
-            let block = Block {
-                height: chain.next,
-                timestamp: 1_700_000_000,
-                prevrandao: [0; 32],
-                hash: [9; 32],
-                txs: vec![tx(21_000), tx(22_000)],
-            };
-            chain
-                .seal(chain.plan(decode(&chain.network, block)), None)
-                .0
-        };
-        let mut readable = chain();
-        readable.network.gas_limit = 30_000_000;
-        readable.extend(sealed(&readable)).unwrap();
-        let receipts = &readable.head.as_ref().unwrap().receipts;
-        assert_eq!(
-            receipts.iter().map(|r| r.gas_used == 0).collect::<Vec<_>>(),
-            [false, true]
-        );
-
-        let temp = tempfile::tempdir().unwrap();
-        let state = RedbStore::open(temp.path(), Retention::ALL).unwrap().0;
-        let mut chain = chain();
-        chain.network.gas_limit = 30_000_000;
-        chain.store = Some(Arc::new(storage::Split(state, Unreadable)));
-        let next = chain.next;
-        assert!(matches!(chain.extend(sealed(&chain)), Err(Halt::Fatal(_))));
-        assert!(chain.head.is_none());
-        assert_eq!(chain.next, next);
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn leaves_late_saves_and_records_to_the_exit() {
         let dir = env::temp_dir().join(format!("seth-follow-late-{}", std::process::id()));
@@ -4544,6 +4684,52 @@ mod tests {
         stop.await.unwrap().unwrap();
         assert_eq!(store.load().unwrap().unwrap().0, head);
         drop(rpc);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn queues_a_snapshot_save_behind_a_running_one() {
+        let dir = env::temp_dir().join(format!("seth-follow-queued-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir, Retention::ALL).unwrap());
+        let (release, held) = std::sync::mpsc::channel();
+        let recorder = Arc::new(Recorder::spawn(Arc::new(Held(Mutex::new(held))), true));
+        let mut chain = chain();
+        chain.store = Some(store.clone());
+        chain.recorder = Some(recorder.clone());
+        let snapshots = dir.join("snapshots");
+        let every = 10;
+        let producer =
+            snapshot::Producer::new(snapshots, "test".into(), every, (1, DEFAULT_EPOCH_LENGTH));
+        chain.snapshots = Some(producer.unwrap());
+        recorder.push(Arc::new(road(chain.next - 1)), 0).unwrap();
+        chain.start_save();
+        let writes = [Write {
+            key: balance_key(&[1; 20]).to_vec(),
+            value: Some([1; 32].to_vec()),
+        }];
+        let mut want = FlatState::new();
+        want.apply(chain.next, &writes).unwrap();
+        chain.state.apply(chain.next, &writes).unwrap();
+        chain.next = every + 1;
+        assert!(chain.snapshot_due());
+        chain.start_snapshot_save();
+        assert!(
+            chain.queued.is_some(),
+            "the snapshot waited for the running save"
+        );
+        drop(release);
+        chain.finish_save(true).unwrap();
+        assert!(chain.saving.is_some(), "the snapshot's save did not start");
+        chain.finish_save(true).unwrap();
+        assert_eq!(chain.saved, every);
+        assert!(!chain.snapshot_due());
+        assert_eq!(store.load().unwrap().unwrap().0, every + 1);
+        assert!(chain.state.is_empty());
+        let key = flat::physical_key("evm", &writes[0].key).1;
+        assert_eq!(chain.state.row(&key).unwrap(), want.row(&key).unwrap());
+        drop((chain, recorder));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -4679,6 +4865,12 @@ mod tests {
             assert_eq!(store.road(road.number).unwrap().is_some(), kept);
             assert_eq!(store.road_by_hash(&road.hash).unwrap().is_some(), kept);
         }
+        // Until its road is indexed, a transaction is not found yet, and
+        // its hash finds no other road: road 4's first is road 5's second.
+        for road in &roads[..3] {
+            assert!(store.tx(&road.receipts[0].tx_hash).unwrap().is_none());
+        }
+        store.index(&shared(&roads)).unwrap();
         let indexed = |store: &RedbStore| {
             assert!(store.tx(&roads[1].receipts[0].tx_hash).unwrap().is_none());
             let (road, index) = store.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
@@ -4736,7 +4928,7 @@ mod tests {
                 );
             }
         }
-        recorder.flush().unwrap();
+        recorder.flush_indexed().unwrap();
         assert_eq!(recorder.status(), (0, false));
         let after = recorded();
         assert!(after.0 >= before.0 + 4 && after.1 > before.1);
@@ -4967,13 +5159,13 @@ mod tests {
         assert!(check(&store, [1; 32], 1, (1, 30_000_000), false).is_err());
         assert!(check(&store, [1; 32], 1, (713_715, 1), false).is_err());
         let mut funded = network(713_715, 30_000_000);
-        funded.alloc = Some(Arc::new(Alloc {
-            height: 1,
-            balances: vec![(
+        funded.alloc = Some(Arc::new(Alloc::from_balances(
+            1,
+            vec![(
                 alloy_primitives::Address::ZERO,
                 alloy_primitives::U256::from(1),
             )],
-        }));
+        )));
         let followed = fingerprint(&committee([1; 32]), 1, &funded);
         assert!(store.check_committee(&followed, false).is_err());
         let registry = |length| {
@@ -5020,6 +5212,7 @@ mod tests {
         let block = |r: usize| Block {
             height: r as u64 + 1,
             timestamp: 1_700_000_000 + r as u64,
+            time_nanos: (1_700_000_000 + r as u64) * 1_000_000_000,
             prevrandao: [0; 32],
             hash: [r as u8 + 1; 32],
             txs: roads[r].clone(),

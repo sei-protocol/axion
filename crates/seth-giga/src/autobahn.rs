@@ -475,7 +475,7 @@ impl Natives for Genesis<'_> {
                 state.set_code(*address, account.code.clone());
             }
             for (slot, word) in &account.storage {
-                state.set_storage(*address, *slot, *word);
+                state.put_storage(*address, *slot, *word);
             }
         }
         self.natives.begin_block(env, state)

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Races classical, SIP-5 and MAC transactions on local networks and writes
+# Races classical, SIP-5, MAC and session (d2) transactions on local networks and writes
 # pq-race.json. The classical baseline runs the binaries of origin/main,
 # loaded by this branch's load generator.
 #
 #   RACE_NS="6 25"                    committee sizes
-#   RACE_VARIANTS="classical sip5 sip5-slh mac-short mac-wide mac-short-slh"
+#   RACE_VARIANTS="classical sip5 sip5-slh mac-short mac-wide mac-short-slh d2 d2-reanchor"
 #                                     -slh: SLH-DSA-SHA2-128s keys, not ML-DSA-44
 #   RACE_WORKLOADS="noop erc20 clob"
 #   RACE_SECS=120                     the sustained run at saturation
@@ -15,12 +15,19 @@
 #                                     the same for sip5-slh, whose load costs
 #                                     about a core-second to sign per tx
 #   RACE_BASELINE=origin/main
+#   RACE_HASH=blake3                  the hash of d2's sessions, or sha3
+#   RACE_BATCH=1                      the fewest commitments a d2 reveal waits for
+#   RACE_JUNK_RATE=0                  commitments to nothing a second, under d2
+#   RACE_REANCHOR_TXS=256 RACE_REANCHOR_SECS=60
+#                                     d2-reanchor opens a new session after
+#                                     either; d2 after 4096 transactions
+#   RACE_TAG=                         appended to the name of each run
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 ns=${RACE_NS:-"6 25"}
-variants=${RACE_VARIANTS:-"classical sip5 sip5-slh mac-short mac-wide mac-short-slh"}
+variants=${RACE_VARIANTS:-"classical sip5 sip5-slh mac-short mac-wide mac-short-slh d2 d2-reanchor"}
 workloads=${RACE_WORKLOADS:-"noop erc20 clob"}
 secs=${RACE_SECS:-120}
 step_secs=${RACE_STEP_SECS:-20}
@@ -31,6 +38,12 @@ slh_step_secs=${RACE_SLH_STEP_SECS:-5}
 slh_rate=${RACE_SLH_RATE:-300}
 slh_ns=${RACE_SLH_NS:-6}
 baseline=${RACE_BASELINE:-origin/main}
+hash=${RACE_HASH:-blake3}
+batch=${RACE_BATCH:-1}
+junk_rate=${RACE_JUNK_RATE:-0}
+reanchor_txs=${RACE_REANCHOR_TXS:-256}
+reanchor_secs=${RACE_REANCHOR_SECS:-60}
+tag=${RACE_TAG:-}
 work=$root/target/pq-race
 out=${RACE_OUT:-$root/pq-race.json}
 base_port=${RACE_BASE_PORT:-21000}
@@ -72,18 +85,21 @@ profile() {
 # run VARIANT N WORKLOAD: a fresh network, loaded, its result in a file.
 run() {
     local variant=$1 n=$2 workload=$3 mode=classical bin=$root/target/release/seth-follow
-    local dir=$work/net/$variant-$n-$workload pq=() alg=ml-dsa
+    local dir=$work/net/$variant$tag-$n-$workload pq=() alg=ml-dsa session=()
     case $variant in
     classical) bin=$work/main-target/release/seth-follow ;;
     sip5*) mode=pq ;;
     mac-*) mode=mac ;;
+    d2) mode=d2 session=(--reanchor-txs 4096 --reanchor-secs 0) ;;
+    d2-reanchor) mode=d2 session=(--reanchor-txs "$reanchor_txs" --reanchor-secs "$reanchor_secs") ;;
     esac
+    [[ $mode != d2 ]] || session+=(--hash "$hash" --batch "$batch" --junk-rate "$junk_rate")
     [[ $variant == *-slh ]] && alg=slh-dsa
     read -r accept tag_bits < <(profile "${variant%-slh}" "$n")
     rm -rf "$dir"
     mkdir -p "$dir"
     "$race" init --dir "$dir" --n "$n" --base-port "$base_port" --accounts "$accounts" \
-        --mode "$mode" --accept "$accept" --tag-bits "$tag_bits" --epoch-blocks 0 \
+        --mode "$mode" --accept "$accept" --tag-bits "$tag_bits" --epoch-blocks 0 --hash "$hash" \
         --genesis-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     [[ $mode == classical ]] || pq=(--pq "$dir/pq.json")
     local validators=()
@@ -113,7 +129,7 @@ run() {
     local ok=true
     "$race" run --dir "$dir" --n "$n" --base-port "$base_port" --accounts "$accounts" \
         --mode "$mode" --alg "$alg" --workload "$workload" --rate "$rate" --step-secs "$step_secs" \
-        --secs "$secs" --pids "$(IFS=,; echo "${validators[*]}")" \
+        --secs "$secs" --pids "$(IFS=,; echo "${validators[*]}")" "${session[@]}" \
         >"$dir/result.json" 2>"$dir/loadgen.log" || ok=false
     stop
     # A node's data is of no use once it stops, and a run writes gigabytes.

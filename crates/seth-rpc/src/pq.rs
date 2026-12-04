@@ -7,7 +7,7 @@ use seth_executor::StateReadError;
 use seth_pq::registry::{self, Slots, REGISTRY};
 use seth_pq::sip5::{Mode, ML_DSA_44_ID, NO_CUTOFF, SLH_DSA_SHA2_128S_ID};
 
-use crate::{address, arg, data, head_state, quantity, state_failed, Chain, RpcResult};
+use crate::{address, arg, data, head_state, invalid, quantity, state_failed, Chain, RpcResult};
 
 struct Head<'a>(&'a dyn Chain);
 
@@ -150,4 +150,36 @@ pub(crate) fn session_hello(
         return Err(crate::failed("the binding did not sign the hello"));
     }
     Ok(json!({ "validator": data(&validator), "key": data(&key) }))
+}
+
+/// For each `[address, [seq, ..]]` asked: the account's session and the
+/// hashes committed to each sequence number that wait for its reveal, in
+/// the order a reveal considers them.
+pub(crate) fn session_pending(node: &dyn Chain, args: &[Value]) -> RpcResult {
+    use seth_pq::session;
+    let asked = arg(args, 0)?
+        .as_array()
+        .ok_or_else(|| invalid("not a list"))?;
+    let mut budget = 1usize << 16;
+    let mut out = Vec::with_capacity(asked.len());
+    for pair in asked {
+        let account = Address::from(address(&pair[0])?);
+        let found = session::session(&Head(node), account).map_err(state_failed)?;
+        let Some(live) = found else {
+            out.push(Value::Null);
+            continue;
+        };
+        let mut pending = Vec::new();
+        for seq in pair[1].as_array().into_iter().flatten() {
+            budget = budget.checked_sub(1).ok_or_else(|| invalid("too many"))?;
+            let seq = seq.as_u64().unwrap_or(0) as u32;
+            let entries =
+                session::pending(&Head(node), account, live.sid, seq).map_err(state_failed)?;
+            pending.push(entries.iter().map(|e| data(&e.h)).collect::<Vec<_>>());
+        }
+        out.push(
+            json!({ "sid": live.sid, "index": live.index, "open": live.open, "pending": pending }),
+        );
+    }
+    Ok(Value::Array(out))
 }

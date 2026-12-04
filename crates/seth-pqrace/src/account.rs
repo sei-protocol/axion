@@ -5,6 +5,8 @@ use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use k256::ecdsa::SigningKey;
 use seth_pq::mac::{self, MacSetupTx, MacTx};
+use seth_pq::registry::REGISTRY;
+use seth_pq::session;
 use seth_pq::sip5::{Fees, NewKey, PqAuthTx, PqSigner, SetPqKeyTx, SOLO};
 
 use crate::net::{seed, CHAIN_ID};
@@ -179,5 +181,38 @@ impl Account {
         };
         let tx = tx.tagged(&self.tag_keys, bits);
         (tx.encode(), tx.transcript())
+    }
+
+    /// What a session reveals to make `call` with the nonce `nonce`.
+    pub fn body(call: &Call, nonce: u64) -> Bytes {
+        let body = session::Body {
+            fees: fees(nonce, call.gas),
+            to: call.to,
+            data: call.data.clone(),
+            ..Default::default()
+        };
+        body.encode().into()
+    }
+
+    /// Opens a session, which replaces the account's last, with the nonce
+    /// `nonce`.
+    pub fn open(&self, nonce: u64, open: &session::Open) -> Vec<u8> {
+        let mut tx = PqAuthTx {
+            fees: fees(nonce, 400_000 + open.gas()),
+            to: TxKind::Call(REGISTRY),
+            data: open.encode().into(),
+            sender: self.address,
+            alg_id: self.pq().alg_id,
+            ..Default::default()
+        };
+        tx.pq_signature = self.pq().sign(&tx.message());
+        tx.encode()
+    }
+
+    /// Asks the validator with the key `validator` for the key of this
+    /// account's admission tags there.
+    pub fn hello(&self, validator: &[u8; 32]) -> Bytes {
+        let message = session::hello_message(CHAIN_ID, self.address, validator);
+        self.pq().sign(&message)
     }
 }

@@ -2,6 +2,7 @@
 //! transactions, to compare what each costs.
 
 mod account;
+mod d2;
 mod net;
 mod run;
 
@@ -10,8 +11,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: seth-pqrace init|run --dir DIR --n N --base-port PORT --accounts K \
-    --mode classical|pq|mac [--alg ml-dsa|slh-dsa] [init: --accept A --tag-bits BITS --epoch-blocks E --genesis-time RFC3339] \
-    [run: --workload noop|erc20|clob --rate TXS --step-secs S --secs S --pids PID,..]";
+    --mode classical|pq|mac|d2 [--alg ml-dsa|slh-dsa] [--hash blake3|sha3] [init: --accept A --tag-bits BITS --epoch-blocks E --genesis-time RFC3339] \
+    [run: --workload noop|erc20|clob --rate TXS --step-secs S --secs S --pids PID,.. \
+    --reanchor-txs N --reanchor-secs T --batch B --junk-rate TXS --junk-accounts K]";
 
 /// The flags after the command, each with its value.
 fn flags(args: &[String]) -> Result<HashMap<&str, &str>, String> {
@@ -52,6 +54,7 @@ fn start(args: &[String]) -> Result<(), String> {
     let base_port = number("base-port", None)? as u16;
     let accounts = number("accounts", None)?;
     let mode = net::Mode::parse(text("mode")?)?;
+    let hash = flags.get("hash").copied().unwrap_or("blake3");
     match command.as_str() {
         "init" => net::init(&net::Init {
             dir: &dir,
@@ -63,6 +66,7 @@ fn start(args: &[String]) -> Result<(), String> {
             tag_bits: number("tag-bits", Some(0))? as u16,
             epoch_blocks: number("epoch-blocks", Some(0))?,
             genesis_time: text("genesis-time")?,
+            hash,
         }),
         "run" => {
             let pids = text("pids")?.split(',').map(str::parse);
@@ -83,6 +87,21 @@ fn start(args: &[String]) -> Result<(), String> {
                 pids: pids
                     .collect::<Result<_, _>>()
                     .map_err(|_| "--pids takes numbers")?,
+                d2: match mode {
+                    net::Mode::D2 => Some(d2::Opts {
+                        hash: match hash {
+                            "blake3" => seth_pq::session::Hash::Blake3,
+                            "sha3" => seth_pq::session::Hash::Sha3,
+                            other => return Err(format!("unknown hash {other}")),
+                        },
+                        reanchor_txs: number("reanchor-txs", Some(4096))? as u32,
+                        reanchor_secs: number("reanchor-secs", Some(0))?,
+                        batch: number("batch", Some(1))? as u32,
+                        junk_rate: number("junk-rate", Some(0))?,
+                        junk_accounts: number("junk-accounts", Some(200))?,
+                    }),
+                    _ => None,
+                },
             };
             let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
             let report = runtime.block_on(run::run(load))?;

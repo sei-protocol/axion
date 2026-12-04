@@ -18,6 +18,7 @@ use seth_pq::mac::{self, Column, Report};
 use seth_pq::sip5;
 
 use crate::account::{Account, Call};
+use crate::d2::{self, D2};
 use crate::net::{rpc_url, validator_seed, Mode};
 
 const TOKEN: &str = include_str!("../contracts/Token.hex");
@@ -34,7 +35,7 @@ const MIN_RATE: u64 = 50;
 const MAX_STEPS: usize = 12;
 /// What the load generator's own requests and their answers put on the
 /// loopback interface, to leave out of what the validators sent.
-static RPC_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static RPC_BYTES: AtomicU64 = AtomicU64::new(0);
 /// About what the HTTP and JSON-RPC framing and the TCP headers of a
 /// request and its answer come to.
 const HTTP_OVERHEAD: usize = 500;
@@ -62,7 +63,7 @@ impl Workload {
     }
 
     /// The `turn`-th transaction of the account at `index`.
-    fn call(self, contracts: &[Address; 2], index: u64, turn: u64) -> Call {
+    pub(crate) fn call(self, contracts: &[Address; 2], index: u64, turn: u64) -> Call {
         let word = |value: u64| U256::from(value).to_be_bytes::<32>();
         match self {
             Self::Noop => Call {
@@ -121,6 +122,8 @@ pub struct Load {
     pub step_secs: u64,
     pub secs: u64,
     pub pids: Vec<u32>,
+    /// What the wallets of a session load do.
+    pub d2: Option<d2::Opts>,
 }
 
 /// The MAC parameters of the network.
@@ -133,29 +136,49 @@ struct MacParams {
     epoch: u64,
 }
 
-struct Net {
-    validators: Vec<HttpClient>,
-    follower: HttpClient,
+pub(crate) struct Net {
+    pub(crate) validators: Vec<HttpClient>,
+    pub(crate) follower: HttpClient,
     /// The index of the validator whose lane takes each account.
-    owner: Vec<usize>,
-    contracts: [Address; 2],
+    pub(crate) owner: Vec<usize>,
+    pub(crate) contracts: [Address; 2],
     mac: Option<MacParams>,
 }
 
 /// What was sent and is not yet final, and what became final.
 #[derive(Default)]
-struct Sent {
-    waiting: Mutex<HashMap<B256, Instant>>,
+pub(crate) struct Sent {
+    pub(crate) waiting: Mutex<HashMap<B256, Instant>>,
     latencies: Mutex<Vec<Duration>>,
     offered: AtomicU64,
-    accepted: AtomicU64,
-    refused: AtomicU64,
+    pub(crate) accepted: AtomicU64,
+    pub(crate) refused: AtomicU64,
     failed: AtomicU64,
     /// Bytes of the transactions accepted.
-    bytes: AtomicU64,
+    pub(crate) bytes: AtomicU64,
+    /// Of a session load: how long each commitment took to be final, and
+    /// each transaction to run once revealed.
+    pub(crate) commit_latencies: Mutex<Vec<Duration>>,
+    pub(crate) reveal_latencies: Mutex<Vec<Duration>>,
+    /// When each transaction not yet final was revealed.
+    pub(crate) revealed: Mutex<HashMap<B256, Instant>>,
+    pub(crate) reveals: AtomicU64,
+    pub(crate) reveals_refused: AtomicU64,
+    pub(crate) revealed_txs: AtomicU64,
+    pub(crate) reveal_bytes: AtomicU64,
+    pub(crate) checks: AtomicU64,
+    pub(crate) checks_failed: AtomicU64,
+    pub(crate) checked_seqs: AtomicU64,
+    pub(crate) check_bytes: AtomicU64,
+    pub(crate) check_nanos: AtomicU64,
+    pub(crate) opens: AtomicU64,
+    pub(crate) open_bytes: AtomicU64,
+    pub(crate) open_nanos: AtomicU64,
+    pub(crate) junk_sent: AtomicU64,
+    pub(crate) junk_taken: AtomicU64,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -166,7 +189,11 @@ fn client(url: &str) -> Result<HttpClient, String> {
     builder.build(url).map_err(|e| format!("{url}: {e}"))
 }
 
-async fn ask(client: &HttpClient, method: &str, params: Vec<Value>) -> Result<Value, String> {
+pub(crate) async fn ask(
+    client: &HttpClient,
+    method: &str,
+    params: Vec<Value>,
+) -> Result<Value, String> {
     let mut list = rpc_params![];
     let mut asked = 0;
     for param in params {
@@ -179,20 +206,20 @@ async fn ask(client: &HttpClient, method: &str, params: Vec<Value>) -> Result<Va
     answered.map_err(|e| format!("{method}: {e}"))
 }
 
-fn number(value: &Value) -> u64 {
+pub(crate) fn number(value: &Value) -> u64 {
     let digits = value.as_str().unwrap_or("0x0").trim_start_matches("0x");
     u64::from_str_radix(digits, 16).unwrap_or(0)
 }
 
-fn unhex(value: &Value) -> Vec<u8> {
+pub(crate) fn unhex(value: &Value) -> Vec<u8> {
     hex::decode(value.as_str().unwrap_or("").trim_start_matches("0x")).unwrap_or_default()
 }
 
-fn hexed(bytes: &[u8]) -> Value {
+pub(crate) fn hexed(bytes: &[u8]) -> Value {
     json!(format!("0x{}", hex::encode(bytes)))
 }
 
-async fn head(client: &HttpClient) -> Result<u64, String> {
+pub(crate) async fn head(client: &HttpClient) -> Result<u64, String> {
     Ok(number(&ask(client, "eth_blockNumber", vec![]).await?))
 }
 
@@ -242,12 +269,12 @@ impl Net {
 
     /// Sends `raw` from the account at `index` to the validator whose lane
     /// takes it.
-    async fn send(&self, index: u64, raw: &[u8]) -> Result<Value, String> {
+    pub(crate) async fn send(&self, index: u64, raw: &[u8]) -> Result<Value, String> {
         let owner = &self.validators[self.owner[index as usize]];
         ask(owner, "eth_sendRawTransaction", vec![hexed(raw)]).await
     }
 
-    async fn nonce(&self, address: Address) -> Result<u64, String> {
+    pub(crate) async fn nonce(&self, address: Address) -> Result<u64, String> {
         let params = vec![hexed(&address[..]), json!("latest")];
         Ok(number(
             &ask(&self.follower, "eth_getTransactionCount", params).await?,
@@ -355,6 +382,9 @@ async fn observe(net: Arc<Net>, sent: Arc<Sent>, stop: Arc<AtomicU64>) -> Result
                 let Some(at) = waiting.remove(&hash) else {
                     continue;
                 };
+                if let Some(revealed) = lock(&sent.revealed).remove(&hash) {
+                    lock(&sent.reveal_latencies).push(now.duration_since(revealed));
+                }
                 match number(&receipt["status"]) {
                     1 => latencies.push(now.duration_since(at)),
                     _ => _ = sent.failed.fetch_add(1, Relaxed),
@@ -476,6 +506,7 @@ async fn step(
     net: &Arc<Net>,
     load: &Arc<Load>,
     accounts: &mut Vec<Account>,
+    wallets: Option<&Arc<D2>>,
     rate: u64,
     secs: u64,
 ) -> Result<Value, String> {
@@ -485,9 +516,9 @@ async fn step(
         groups[index % SENDERS].push((index as u64, account));
     }
     groups.retain(|group| !group.is_empty());
-    let each = (rate * secs) as usize / groups.len() + 1;
+    let each = (rate * secs) as usize / groups.len().max(1) + 1;
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
-    let per_thread = groups.len().div_ceil(threads);
+    let per_thread = groups.len().div_ceil(threads).max(1);
     let signed: Vec<Vec<Signed>> = std::thread::scope(|scope| {
         let signing: Vec<_> = groups
             .chunks_mut(per_thread)
@@ -504,6 +535,12 @@ async fn step(
     let sent = Arc::new(Sent::default());
     let stop = Arc::new(AtomicU64::new(0));
     let observing = tokio::spawn(observe(net.clone(), sent.clone(), stop.clone()));
+    let mut polling = None;
+    if let Some(wallets) = wallets {
+        wallets.begin(sent.clone());
+        polling = Some(tokio::spawn(wallets.clone().poll(stop.clone())));
+        tokio::spawn(wallets.clone().junk(stop.clone()));
+    }
     let heads_before = head(&net.follower).await?;
     let (cpu_before, out_before) = usage(&load.pids);
     let schedule = Arc::new(Schedule {
@@ -522,6 +559,23 @@ async fn step(
             signed,
             schedule.clone(),
         ));
+    }
+    if let Some(wallets) = wallets {
+        let honest = wallets.honest() as usize;
+        for first in 0..SENDERS.min(honest) {
+            let (wallets, sent, schedule) = (wallets.clone(), sent.clone(), schedule.clone());
+            sending.spawn(async move {
+                // The accounts of this sender take turns.
+                for index in (first..honest).step_by(SENDERS).cycle() {
+                    let Some(due) = schedule.next() else {
+                        return;
+                    };
+                    tokio::time::sleep_until(due.into()).await;
+                    sent.offered.fetch_add(1, Relaxed);
+                    wallets.tick(index, due);
+                }
+            });
+        }
     }
     tokio::time::sleep_until((schedule.started + Duration::from_secs(secs)).into()).await;
     // What is final by the end of the window is what the network sustained.
@@ -547,6 +601,12 @@ async fn step(
     }
     stop.store(1, Relaxed);
     observing.await.map_err(|e| e.to_string())??;
+    if let Some(polling) = polling {
+        polling.await.map_err(|e| e.to_string())??;
+    }
+    if let Some(wallets) = wallets {
+        wallets.end();
+    }
     // What was signed and not sent, or sent and never final, is signed
     // again in the next step.
     let lost = lock(&sent.waiting).len();
@@ -564,7 +624,12 @@ async fn step(
     let accepted = sent.accepted.load(Relaxed);
     let tps = final_in_window as f64 / window;
     let cores = (cpu_after - cpu_before) / window;
+    let session = match wallets {
+        Some(wallets) => D2::report(&sent, wallets.honest(), percentile),
+        None => Value::Null,
+    };
     Ok(json!({
+        "session": session,
         "offered_tps": rate,
         "secs": secs,
         "offered": sent.offered.load(Relaxed),
@@ -615,6 +680,18 @@ fn verify_cost(load: &Load, net: &Net) -> (f64, Value) {
                 tx.recover_signer().expect("recovers");
             });
             (recover, json!({ "secp256k1_recover_us": recover * 1e6 }))
+        }
+        (Mode::D2, _) => {
+            // A body of this workload, and the hash the network runs.
+            let body = Account::body(&load.workload.call(&net.contracts, 0, 0), 0).len();
+            let detail = d2::verify_cost(body, |work| timed(work));
+            let hash = match load.d2.as_ref().map(|d2| d2.hash) {
+                Some(seth_pq::session::Hash::Sha3) => "sha3",
+                _ => "blake3",
+            };
+            let cost = detail[hash]["total_us"].as_f64().unwrap_or(0.0)
+                + detail["admission_tag_us"].as_f64().unwrap_or(0.0);
+            (cost / 1e6, detail)
         }
         (Mode::Mac, Some(params)) => {
             let profile = mac::Profile {
@@ -689,9 +766,8 @@ async fn agreement(net: &Net) -> Result<Value, String> {
     }))
 }
 
-pub async fn run(load: Load) -> Result<Value, String> {
+pub async fn run(mut load: Load) -> Result<Value, String> {
     let net = Arc::new(Net::open(&load).await?);
-    let load = Arc::new(load);
     let pq = load.mode != Mode::Classical;
     let mut accounts: Vec<Account> = (0..load.accounts)
         .map(|index| match pq {
@@ -761,13 +837,21 @@ pub async fn run(load: Load) -> Result<Value, String> {
             }
         }
     }
+    let mut wallets = None;
+    if let Some(opts) = load.d2.take() {
+        let accounts = std::mem::take(&mut accounts);
+        let opened = D2::new(net.clone(), load.workload, accounts, opts, &mut setup).await?;
+        wallets = Some(opened);
+    }
     setup["secs"] = json!(setup_started.elapsed().as_secs_f64());
     let (verify, verify_detail) = verify_cost(&load, &net);
+    let load = Arc::new(load);
+    let wallets = wallets.as_ref();
 
     let mut steps = Vec::new();
     let (mut rate, mut best) = (load.rate, None);
     for _ in 0..MAX_STEPS {
-        let result = step(&net, &load, &mut accounts, rate, load.step_secs).await?;
+        let result = step(&net, &load, &mut accounts, wallets, rate, load.step_secs).await?;
         let kept_up = result["kept_up"] == json!(true);
         eprintln!(
             "step {rate} tx/s: final {:.0} tx/s, p99 {:.0} ms, kept up: {kept_up}",
@@ -793,13 +877,24 @@ pub async fn run(load: Load) -> Result<Value, String> {
     }
     // Without a rate it kept up with, it is measured saturated at the lowest.
     let sustained_rate = best.unwrap_or(rate);
-    let mut sustained = step(&net, &load, &mut accounts, sustained_rate, load.secs).await?;
+    let mut sustained = step(
+        &net,
+        &load,
+        &mut accounts,
+        wallets,
+        sustained_rate,
+        load.secs,
+    )
+    .await?;
     let tps = sustained["final_tps"].as_f64().unwrap_or(0.0);
     sustained["verify_cores_modelled"] = json!(tps * verify);
     sustained["follower_keeps_up"] = json!(sustained["follower_lag_blocks"].as_u64() <= Some(5));
     let saturated = steps
         .iter()
         .map(|step| step["final_tps"].as_f64().unwrap_or(0.0));
+    if let Some(wallets) = wallets {
+        wallets.stop();
+    }
     Ok(json!({
         "n": load.n,
         "accounts": load.accounts,

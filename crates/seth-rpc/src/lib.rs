@@ -713,12 +713,13 @@ fn balance(chain: &dyn Chain, address: Address) -> Result<U256, StateReadError> 
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMethodError> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 23] = [
+    let methods: [(&'static str, Method); 24] = [
         ("sei_getPQBinding", pq::binding),
         ("sei_getPQAuthorizationMode", pq::mode),
         ("sei_getPQParameters", pq::parameters),
         ("sei_getMACParameters", pq::mac_parameters),
         ("sei_getSession", pq::session),
+        ("sei_getSessionPending", pq::session_pending),
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),

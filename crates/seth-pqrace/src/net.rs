@@ -26,6 +26,8 @@ pub enum Mode {
     Pq,
     /// MAC tags, rooted in a SIP-5 binding.
     Mac,
+    /// Session commitments and reveals, rooted in a SIP-5 binding.
+    D2,
 }
 
 impl Mode {
@@ -34,6 +36,7 @@ impl Mode {
             "classical" => Ok(Self::Classical),
             "pq" => Ok(Self::Pq),
             "mac" => Ok(Self::Mac),
+            "d2" => Ok(Self::D2),
             _ => Err(format!("unknown mode {name}")),
         }
     }
@@ -79,6 +82,8 @@ pub struct Init<'a> {
     pub tag_bits: u16,
     pub epoch_blocks: u64,
     pub genesis_time: &'a str,
+    /// The hash of the sessions: `blake3` or `sha3`.
+    pub hash: &'a str,
 }
 
 /// Writes the keys of `n` validators and the network's files into `dir`.
@@ -130,6 +135,7 @@ pub fn init(init: &Init<'_>) -> Result<(), String> {
         Mode::Classical => return Ok(()),
         Mode::Pq => json!({ "h_reg": 1 }),
         Mode::Mac => json!({ "h_reg": 1, "mac": mac }),
+        Mode::D2 => json!({ "h_reg": 1, "session": { "hash": init.hash } }),
     };
     write(&init.dir.join("pq.json"), &pq)
 }

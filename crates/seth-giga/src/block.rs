@@ -885,6 +885,41 @@ mod tests {
         check(&network, expected);
     }
 
+    /// Storage gives an evm_alloc account no nonce, with or without a
+    /// balance, as sei-chain's genesis `SetState` does.
+    #[test]
+    fn alloc_storage_gives_no_nonce() {
+        let autobahn = br#"{"evm_alloc":{
+            "0x0000000000000000000000000000000000005701":{"balance":"0x1","storage":{"0x0000000000000000000000000000000000000000000000000000000000000000":"0x0000000000000000000000000000000000000000000000000000000000000009"}},
+            "0x0000000000000000000000000000000000005702":{"storage":{"0x0000000000000000000000000000000000000000000000000000000000000000":"0x000000000000000000000000000000000000000000000000000000000000000b","0x0000000000000000000000000000000000000000000000000000000000000003":"0x0000000000000000000000000000000000000000000000000000000000000000"}}}}"#;
+        let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        network.initial_height = Some(1);
+        network.alloc = crate::autobahn::Alloc::from_autobahn(autobahn, 1)
+            .expect("alloc")
+            .map(Arc::new);
+        network.missing_account_balance = None;
+        let mut state = FlatState::new();
+        execute(
+            &Sequential,
+            &mut state,
+            &network,
+            &Tip::default(),
+            test_block(1, vec![]),
+        )
+        .expect("block");
+        let word = |n: u8| {
+            let mut word = [0; 32];
+            word[31] = n;
+            word
+        };
+        for (last, slot, value) in [(1, 0, 9), (2, 0, 11), (2, 3, 0)] {
+            let mut address = [0; 20];
+            address[18..].copy_from_slice(&[0x57, last]);
+            assert_eq!(state.nonce(&address).unwrap(), 0);
+            assert_eq!(state.storage(&address, &word(slot)).unwrap(), word(value));
+        }
+    }
+
     /// Two validators staking 30 and 20 SEI from genesis, with epochs of 3
     /// roads: staking's snapshot at the end of epoch 0 gives epoch 2 its
     /// committee, as sei-chain's node does.

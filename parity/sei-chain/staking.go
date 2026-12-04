@@ -179,6 +179,20 @@ func stakingConfig(name string, operators []stakingAccount, stakes []int64, fund
 		first.Nonce = 3
 		alloc[operators[0].addr] = first
 	}
+	// Storage gives an evm_alloc account no nonce, with or without a balance.
+	alloc[storageAccount] = config.EVMGenesisAccount{
+		Balance: utils.Some(hexAmount(sei(1))),
+		Storage: map[common.Hash]common.Hash{common.BigToHash(big.NewInt(0)): common.BigToHash(big.NewInt(9))},
+	}
+	alloc[storageOnlyAccount] = config.EVMGenesisAccount{
+		Storage: map[common.Hash]common.Hash{
+			common.BigToHash(big.NewInt(0)): common.BigToHash(big.NewInt(11)),
+			common.BigToHash(big.NewInt(3)): {},
+		},
+	}
+	alloc[zeroStorageAccount] = config.EVMGenesisAccount{
+		Storage: map[common.Hash]common.Hash{common.BigToHash(big.NewInt(2)): {}},
+	}
 	alloc[stakingContract] = config.EVMGenesisAccount{
 		Nonce: 1,
 		Code:  stakingContractCode,
@@ -196,6 +210,9 @@ func stakingConfig(name string, operators []stakingAccount, stakes []int64, fund
 // stakingContract is an evm_alloc account with code, a nonce and storage and
 // no balance, whose code returns its storage slot 0.
 var (
+	storageAccount      = common.HexToAddress("0x5701")
+	storageOnlyAccount  = common.HexToAddress("0x5702")
+	zeroStorageAccount  = common.HexToAddress("0x5703")
 	stakingContract     = common.HexToAddress("0xc0de")
 	stakingContractCode = hexutil.MustDecode("0x60005460005260206000f3")
 )

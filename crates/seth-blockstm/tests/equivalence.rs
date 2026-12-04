@@ -9,7 +9,7 @@ use alloy_eips::eip7702::Authorization;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use k256::ecdsa::SigningKey;
 use revm::context::result::{ExecutionResult, HaltReason, OutOfGasError, SuccessReason};
-use seth_blockstm::BlockStm;
+use seth_blockstm::{BlockStm, Interpreter};
 use seth_engine::{
     AccountChange, Engine, EngineError, EngineOutput, Env, Evm2Sequential, InvalidTransaction,
     NoNatives, Outcome, PreState, Refusal, Sequential,
@@ -279,11 +279,14 @@ fn chain() -> ChainSpec {
     }
 }
 
-fn engine() -> BlockStm {
+const INTERPRETERS: [Interpreter; 2] = [Interpreter::Revm, Interpreter::Evm2];
+
+fn engine(interpreter: Interpreter) -> BlockStm {
     BlockStm {
         workers: NonZeroUsize::new(4).expect("workers"),
         min_txs: 0,
         min_gas: 0,
+        interpreter,
     }
 }
 
@@ -312,10 +315,11 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
     // Built from entries, so the state indexes its code as a node's does.
     let state = FlatState::over(Arc::new(state.entries()), state.lattice().clone()).unwrap();
     let sequential = Sequential.execute(&env, &txs, &state, &NoNatives);
-    let block_stm = engine();
+    let (block_stm, evm2_block_stm) = (engine(Interpreter::Revm), engine(Interpreter::Evm2));
     for (name, other) in [
         ("block-stm", &block_stm as &dyn Engine),
         ("evm2", &Evm2Sequential as &dyn Engine),
+        ("evm2-block-stm", &evm2_block_stm as &dyn Engine),
     ] {
         let actual = other.execute(&env, &txs, &state, &NoNatives);
         let (sequential, actual) = match (&sequential, actual) {
@@ -377,7 +381,6 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
 #[test]
 fn block_stm_matches_sequential_execution() {
     let chain = chain();
-    let engine = engine();
     let mut executed = 0;
     for seed in 0..400 {
         let Case { state, block } = case(seed);
@@ -385,29 +388,34 @@ fn block_stm_matches_sequential_execution() {
         let mut sequential_state = state.clone();
         let sequential =
             execute_block(&mut sequential_state, &block, &chain).map_err(|e| format!("{e:?}"));
-        let mut based =
-            FlatState::over(Arc::new(state.entries()), state.lattice().clone()).unwrap();
-        assert_eq!(
-            execute_block_with(&engine, &mut based, &block, &chain).map_err(|e| format!("{e:?}")),
-            sequential,
-            "seed {seed}"
-        );
-        assert_eq!(based.checksum(), sequential_state.checksum(), "seed {seed}");
-        let sequential_rows = sequential_state.entries();
-        for key in state.entries().keys().chain(sequential_rows.keys()) {
-            let row = sequential_rows.get(key);
-            assert_eq!(based.row(key).unwrap().as_deref(), row, "seed {seed}");
-        }
-        for _ in 0..3 {
-            let mut parallel_state = state.clone();
-            let parallel = execute_block_with(&engine, &mut parallel_state, &block, &chain)
-                .map_err(|e| format!("{e:?}"));
-            assert_eq!(parallel, sequential, "seed {seed}");
+        for interpreter in INTERPRETERS {
+            let engine = engine(interpreter);
+            let case = format!("seed {seed} ({interpreter:?})");
+            let mut based =
+                FlatState::over(Arc::new(state.entries()), state.lattice().clone()).unwrap();
             assert_eq!(
-                parallel_state.entries(),
-                sequential_state.entries(),
-                "seed {seed}"
+                execute_block_with(&engine, &mut based, &block, &chain)
+                    .map_err(|e| format!("{e:?}")),
+                sequential,
+                "{case}"
             );
+            assert_eq!(based.checksum(), sequential_state.checksum(), "{case}");
+            let sequential_rows = sequential_state.entries();
+            for key in state.entries().keys().chain(sequential_rows.keys()) {
+                let row = sequential_rows.get(key);
+                assert_eq!(based.row(key).unwrap().as_deref(), row, "{case}");
+            }
+            for _ in 0..3 {
+                let mut parallel_state = state.clone();
+                let parallel = execute_block_with(&engine, &mut parallel_state, &block, &chain)
+                    .map_err(|e| format!("{e:?}"));
+                assert_eq!(parallel, sequential, "{case}");
+                assert_eq!(
+                    parallel_state.entries(),
+                    sequential_state.entries(),
+                    "{case}"
+                );
+            }
         }
         if let Ok(output) = &sequential {
             executed += output.receipts.iter().filter(|r| r.status).count();
@@ -509,11 +517,14 @@ fn block_stm_runs_code_set_earlier_in_the_block() {
         |addr: &[u8; 20]| U256::from_be_bytes(sequential_state.storage(addr, &[0; 32]).unwrap());
     assert_eq!(slot0(&created.into()), U256::from(2));
     assert_eq!(slot0(&senders[3]), U256::from(1));
-    for _ in 0..20 {
-        let mut parallel_state = state.clone();
-        let parallel = execute_block_with(&engine(), &mut parallel_state, &block, &chain());
-        assert_eq!(parallel.expect("parallel"), sequential);
-        assert_eq!(parallel_state.entries(), sequential_state.entries());
+    for interpreter in INTERPRETERS {
+        for _ in 0..20 {
+            let mut parallel_state = state.clone();
+            let parallel =
+                execute_block_with(&engine(interpreter), &mut parallel_state, &block, &chain());
+            assert_eq!(parallel.expect("parallel"), sequential);
+            assert_eq!(parallel_state.entries(), sequential_state.entries());
+        }
     }
 }
 
@@ -700,11 +711,17 @@ fn balance_credit_overflow_halts_all_engines() {
         workers: NonZeroUsize::new(2).expect("workers"),
         min_txs: 2,
         min_gas: 0,
+        interpreter: Interpreter::Revm,
     };
-    let engines: [(&str, &dyn Engine); 3] = [
+    let evm2_blockstm = BlockStm {
+        interpreter: Interpreter::Evm2,
+        ..blockstm
+    };
+    let engines: [(&str, &dyn Engine); 4] = [
         ("sequential", &Sequential),
         ("block-stm", &blockstm),
         ("evm2", &Evm2Sequential),
+        ("evm2-block-stm", &evm2_blockstm),
     ];
 
     for (name, state, block) in cases {

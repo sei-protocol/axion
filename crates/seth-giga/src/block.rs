@@ -664,7 +664,7 @@ mod tests {
     use alloy_eips::eip2718::Encodable2718;
     use alloy_primitives::{address, hex, Signature, TxKind};
     use k256::ecdsa::SigningKey;
-    use seth_blockstm::BlockStm;
+    use seth_blockstm::{BlockStm, Interpreter};
     use seth_engine::{Engine, Sequential};
 
     const GAS_LIMIT: u64 = 30_000_000;
@@ -1109,9 +1109,14 @@ mod tests {
             min_txs: 0,
             ..BlockStm::default()
         };
+        let evm2_block_stm = BlockStm {
+            interpreter: Interpreter::Evm2,
+            ..block_stm
+        };
         for (name, engine) in [
             ("sequential", &Sequential as &dyn Engine),
             ("block-stm", &block_stm),
+            ("evm2-block-stm", &evm2_block_stm),
         ] {
             let mut state = FlatState::new();
             let mut tip = Tip::default();

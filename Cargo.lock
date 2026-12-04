@@ -4311,6 +4311,7 @@ dependencies = [
  "alloy-consensus",
  "alloy-eips",
  "alloy-primitives",
+ "evm2",
  "k256 0.13.4",
  "proptest",
  "rayon",

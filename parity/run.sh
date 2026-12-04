@@ -31,7 +31,7 @@ fi
 {
 	echo "seed $seed, count $count"
 	status=0
-	for engine in sequential block-stm; do
+	for engine in sequential block-stm evm2-block-stm; do
 		echo "engine $engine"
 		cargo run -q --release -p seth-parity -- "$out/sei-chain.json" "$engine" || status=1
 	done

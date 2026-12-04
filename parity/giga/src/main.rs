@@ -12,7 +12,7 @@ use alloy_eips::eip2930::{AccessList, AccessListItem};
 use alloy_eips::eip7702::{Authorization, SignedAuthorization};
 use alloy_primitives::{keccak256, Address, Signature, TxKind, B256, U256};
 use serde_json::{Map, Value};
-use seth_blockstm::BlockStm;
+use seth_blockstm::{BlockStm, Interpreter};
 use seth_conformance::{fixed_hex, hex_value};
 use seth_engine::{Engine, Sequential};
 use seth_executor::{FlatState, Receipt};
@@ -36,14 +36,20 @@ fn main() -> ExitCode {
         min_gas: 0,
         ..BlockStm::default()
     };
-    let engine: &dyn Engine = if args.first().is_some_and(|a| a == "--block-stm") {
-        args.remove(0);
-        &block_stm
-    } else {
-        &Sequential
+    let evm2_block_stm = BlockStm {
+        interpreter: Interpreter::Evm2,
+        ..block_stm
     };
+    let engine: &dyn Engine = match args.first().map(String::as_str) {
+        Some("--block-stm") => &block_stm,
+        Some("--evm2-block-stm") => &evm2_block_stm,
+        _ => &Sequential,
+    };
+    if !std::ptr::addr_eq(engine, &Sequential as &dyn Engine) {
+        args.remove(0);
+    }
     if args.is_empty() {
-        eprintln!("usage: seth-giga-replay [--block-stm] <block.json>...");
+        eprintln!("usage: seth-giga-replay [--block-stm|--evm2-block-stm] <block.json>...");
         return ExitCode::from(2);
     }
     let mut differences = 0usize;

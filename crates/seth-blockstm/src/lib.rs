@@ -8,6 +8,7 @@
 //! [`Sequential`] engine's.
 
 mod codes;
+mod evm2_vm;
 mod memory;
 mod scheduler;
 
@@ -33,8 +34,8 @@ use revm::{
     Database, ExecuteEvm,
 };
 use seth_engine::{
-    check_balances_conserved, tx_env, Engine, EngineError, EngineOutput, Env, Natives, Outcome,
-    PreState, Refusal, Sequential, StateReadError,
+    check_balances_conserved, tx_env, Engine, EngineError, EngineOutput, Env, Evm2Sequential,
+    Natives, Outcome, PreState, Refusal, Sequential, StateReadError,
 };
 use seth_evm_tx::DecodedTx;
 
@@ -58,6 +59,28 @@ pub struct BlockStm {
     /// intrinsic 21,000 each run on [`Sequential`]: their transactions are
     /// too cheap for parallel execution to pay off.
     pub min_gas: u64,
+    /// The interpreter transactions run on.
+    pub interpreter: Interpreter,
+}
+
+/// The EVM implementation a [`BlockStm`] runs transactions on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Interpreter {
+    /// revm, falling back to [`Sequential`].
+    #[default]
+    Revm,
+    /// `evm2`, falling back to [`Evm2Sequential`].
+    Evm2,
+}
+
+impl Interpreter {
+    /// The engine blocks run on when Block-STM does not pay off.
+    fn sequential(self) -> &'static dyn Engine {
+        match self {
+            Interpreter::Revm => &Sequential,
+            Interpreter::Evm2 => &Evm2Sequential,
+        }
+    }
 }
 
 impl Default for BlockStm {
@@ -66,6 +89,7 @@ impl Default for BlockStm {
             workers: NonZeroUsize::new(rayon::current_num_threads()).unwrap_or(NonZeroUsize::MIN),
             min_txs: 64,
             min_gas: 4_000_000,
+            interpreter: Interpreter::Revm,
         }
     }
 }
@@ -82,10 +106,12 @@ impl Engine for BlockStm {
             .iter()
             .map(|tx| tx.gas_limit().saturating_sub(21_000))
             .fold(0u64, u64::saturating_add);
+        let sequential = self.interpreter.sequential();
         if self.workers.get() == 1 || txs.len() < self.min_txs.max(2) || gas < self.min_gas {
-            return Sequential.execute(env, txs, state, natives);
+            return sequential.execute(env, txs, state, natives);
         }
         let block = Block {
+            interpreter: self.interpreter,
             env,
             natives,
             txs,
@@ -117,7 +143,7 @@ impl Engine for BlockStm {
             return Err(error);
         }
         if block.contended.load(SeqCst) {
-            return Sequential.execute(env, txs, state, natives);
+            return sequential.execute(env, txs, state, natives);
         }
         block.finish()
     }
@@ -146,7 +172,28 @@ enum Stop {
     Fatal(EngineError),
 }
 
+/// Runs transactions of a [`Block`] against its memory.
+trait Worker {
+    /// Runs `tx` against the memory as seen from its position.
+    fn execute(
+        &mut self,
+        block: &Block<'_>,
+        tx: usize,
+    ) -> Result<(Run, Vec<(Location, Entry)>), Stop>;
+}
+
+impl Worker for WorkerEvm<'_> {
+    fn execute(
+        &mut self,
+        block: &Block<'_>,
+        tx: usize,
+    ) -> Result<(Run, Vec<(Location, Entry)>), Stop> {
+        block.execute(self, tx)
+    }
+}
+
 struct Block<'a> {
+    interpreter: Interpreter,
     env: &'a Env,
     natives: &'a dyn Natives,
     txs: &'a [DecodedTx],
@@ -163,13 +210,23 @@ struct Block<'a> {
 }
 
 impl Block<'_> {
+    fn with_worker<R>(&self, f: impl FnOnce(&mut dyn Worker) -> R) -> R {
+        match self.interpreter {
+            Interpreter::Revm => f(&mut self.evm()),
+            Interpreter::Evm2 => evm2_vm::with_worker(self, f),
+        }
+    }
+
     fn work(&self) {
-        let mut evm = self.evm();
+        self.with_worker(|worker| self.run(worker));
+    }
+
+    fn run(&self, worker: &mut dyn Worker) {
         let mut task = None;
         let mut idle = 0u32;
         while !self.scheduler.done() {
             task = match task {
-                Some(Task::Execute(tx, incarnation)) => self.try_execute(&mut evm, tx, incarnation),
+                Some(Task::Execute(tx, incarnation)) => self.try_execute(worker, tx, incarnation),
                 Some(Task::Validate(tx, incarnation)) => self.validate(tx, incarnation),
                 None => {
                     let next = self.scheduler.next_task();
@@ -195,9 +252,9 @@ impl Block<'_> {
         self.scheduler.halt();
     }
 
-    fn try_execute(&self, evm: &mut WorkerEvm<'_>, tx: usize, incarnation: usize) -> Option<Task> {
+    fn try_execute(&self, worker: &mut dyn Worker, tx: usize, incarnation: usize) -> Option<Task> {
         loop {
-            match self.execute(evm, tx) {
+            match worker.execute(self, tx) {
                 Ok((run, writes)) => {
                     self.executions.fetch_add(1, SeqCst);
                     let wrote_new = self.memory.record(tx, writes);
@@ -248,7 +305,7 @@ impl Block<'_> {
         self.scheduler.finish_validation(tx, aborted)
     }
 
-    /// Runs `tx` against the memory as seen from its position.
+    /// A revm worker.
     fn evm(&self) -> WorkerEvm<'_> {
         let db = MemoryDb {
             memory: &self.memory,
@@ -420,39 +477,55 @@ impl Block<'_> {
             }
         }
         if let Some(cut) = cut {
-            let mut evm = self.evm();
             for tx in cut..self.txs.len() {
                 self.memory.record(tx, Vec::new());
             }
-            for (tx, outcome) in runs.iter_mut().enumerate().skip(cut) {
-                *outcome = {
-                    let run = if self.txs[tx].gas_limit() > remaining {
-                        Ok((Run::rejected(Refusal::GasLimitReached), Vec::new()))
-                    } else {
-                        self.execute(&mut evm, tx)
-                    };
-                    let (run, writes) = match run {
-                        Ok(executed) => executed,
-                        Err(Stop::Sequential) => {
-                            return Sequential.execute(self.env, self.txs, self.state, self.natives)
-                        }
-                        Err(Stop::Blocked(_)) => {
-                            return Err(EngineError::Invariant("blocked after scheduling"))
-                        }
-                        Err(Stop::Fatal(error)) => return Err(error),
-                    };
-                    self.memory.record(tx, writes);
-                    if let Outcome::Executed(result) = &run.outcome {
-                        remaining = remaining.saturating_sub(result.tx_gas_used());
-                    }
-                    run.outcome
-                };
+            let rerun = self.with_worker(|worker| self.rerun(worker, &mut runs, cut, remaining))?;
+            if !rerun {
+                return self.interpreter.sequential().execute(
+                    self.env,
+                    self.txs,
+                    self.state,
+                    self.natives,
+                );
             }
         }
         Ok(EngineOutput {
             outcomes: runs,
             changes: self.memory.changes()?,
         })
+    }
+
+    /// Re-runs the transactions from `cut` in order, with `remaining` block
+    /// gas. False if the block needs the sequential engine.
+    fn rerun(
+        &self,
+        worker: &mut dyn Worker,
+        runs: &mut [Outcome],
+        cut: usize,
+        mut remaining: u64,
+    ) -> Result<bool, EngineError> {
+        for (tx, outcome) in runs.iter_mut().enumerate().skip(cut) {
+            let run = if self.txs[tx].gas_limit() > remaining {
+                Ok((Run::rejected(Refusal::GasLimitReached), Vec::new()))
+            } else {
+                worker.execute(self, tx)
+            };
+            let (run, writes) = match run {
+                Ok(executed) => executed,
+                Err(Stop::Sequential) => return Ok(false),
+                Err(Stop::Blocked(_)) => {
+                    return Err(EngineError::Invariant("blocked after scheduling"))
+                }
+                Err(Stop::Fatal(error)) => return Err(error),
+            };
+            self.memory.record(tx, writes);
+            if let Outcome::Executed(result) = &run.outcome {
+                remaining = remaining.saturating_sub(result.tx_gas_used());
+            }
+            *outcome = run.outcome;
+        }
+        Ok(true)
     }
 }
 

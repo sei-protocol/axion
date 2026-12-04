@@ -4641,6 +4641,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-sip5"
+version = "0.1.0"
+dependencies = [
+ "alloy-eips",
+ "alloy-primitives",
+ "alloy-rlp",
+ "seth-pq",
+]
+
+[[package]]
 name = "seth-state-layout"
 version = "0.1.0"
 dependencies = [

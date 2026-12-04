@@ -1,0 +1,298 @@
+//! The registry's storage at [`REGISTRY`](crate::REGISTRY): the SIP-5
+//! parameters in fixed slots and one binding per address.
+//!
+//! A binding at `base = keccak256(address || "SEI_PQ_BINDING")` fills
+//! `base` with its fixed fields, `base + 1` with `keccak256(pk_pq)` and
+//! `base + 2..` with `pk_pq` in 32-byte words, the last padded with zeros.
+//! A binding is never erased, as SIP-5 requires.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use alloy_primitives::{keccak256, Address, U256};
+
+use crate::{lengths, ML_DSA_44, NO_CUTOFF, SLH_DSA_SHA2_128S};
+
+/// The algorithms this client implements, the only ones governance can allow.
+pub const IMPLEMENTED: [u8; 2] = [ML_DSA_44, SLH_DSA_SHA2_128S];
+
+const H_REG: u64 = 0;
+const H_Q: u64 = 1;
+const CUTOFF_NOTICE: u64 = 2;
+const DEPRECATE_NOTICE: u64 = 3;
+const MAX_AUTH_BYTES: u64 = 4;
+const MAX_PROBES: u64 = 5;
+const ADMIN: u64 = 6;
+const ALLOWED: u64 = 7;
+const DEPRECATIONS: u64 = 0x100;
+
+/// The storage slots a binding of `alg` fills.
+pub const fn slots(alg: u8) -> u64 {
+    match lengths(alg) {
+        Some((pk, _)) => 2 + pk.div_ceil(32) as u64,
+        None => 0,
+    }
+}
+
+/// The SIP-5 network parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Params {
+    pub h_reg: u64,
+    pub h_q: u64,
+    pub cutoff_notice: u64,
+    pub deprecate_notice: u64,
+    pub max_auth_bytes_per_block: u64,
+    pub max_create_probes: u64,
+    /// PIN: the account that may change these parameters, standing in for
+    /// the governance contract.
+    pub admin: Address,
+    /// `AllowedPQAlgorithms`, bit `alg_id` set for each.
+    pub allowed: u64,
+    /// `AlgorithmDeprecations`: algorithm to its deprecation height.
+    pub deprecations: BTreeMap<u8, u64>,
+}
+
+impl Params {
+    /// SIP-5 before activation: nothing registers and nothing is cut off.
+    pub fn inactive() -> Self {
+        Self::genesis(NO_CUTOFF, NO_CUTOFF)
+    }
+
+    /// Parameters with both profiles allowed and PIN notice windows of
+    /// 100 blocks, 8 probes and 64 MiB of authentication bytes a block.
+    pub fn genesis(h_reg: u64, h_q: u64) -> Self {
+        Self {
+            h_reg,
+            h_q,
+            cutoff_notice: 100,
+            deprecate_notice: 100,
+            max_auth_bytes_per_block: 64 << 20,
+            max_create_probes: 8,
+            admin: Address::ZERO,
+            allowed: IMPLEMENTED.iter().fold(0, |bits, alg| bits | 1 << alg),
+            deprecations: BTreeMap::new(),
+        }
+    }
+
+    pub fn allowed(&self, alg: u8) -> bool {
+        alg < 64 && self.allowed >> alg & 1 == 1 && IMPLEMENTED.contains(&alg)
+    }
+
+    /// Whether `alg` no longer authorizes at height `h`.
+    pub fn disabled(&self, alg: u8, h: u64) -> bool {
+        !self.allowed(alg) || self.deprecations.get(&alg).is_some_and(|dep| h >= *dep)
+    }
+
+    /// Whether a new binding may use `alg`: allowed and not announced
+    /// for deprecation.
+    pub fn accepts_new(&self, alg: u8) -> bool {
+        self.allowed(alg) && !self.deprecations.contains_key(&alg)
+    }
+
+    /// Reads the parameters; a registry never written is [`Self::inactive`].
+    pub fn read<E>(mut slot: impl FnMut(U256) -> Result<U256, E>) -> Result<Self, E> {
+        let mut word = |n: u64| slot(U256::from(n));
+        let Some(h_reg) = word(H_REG)?.saturating_to::<u64>().checked_sub(1) else {
+            return Ok(Self::inactive());
+        };
+        let mut params = Self {
+            h_reg,
+            h_q: word(H_Q)?.saturating_to(),
+            cutoff_notice: word(CUTOFF_NOTICE)?.saturating_to(),
+            deprecate_notice: word(DEPRECATE_NOTICE)?.saturating_to(),
+            max_auth_bytes_per_block: word(MAX_AUTH_BYTES)?.saturating_to(),
+            max_create_probes: word(MAX_PROBES)?.saturating_to(),
+            admin: Address::from_word(word(ADMIN)?.into()),
+            allowed: word(ALLOWED)?.saturating_to(),
+            deprecations: BTreeMap::new(),
+        };
+        for alg in IMPLEMENTED {
+            let dep = word(DEPRECATIONS + u64::from(alg))?.saturating_to::<u64>();
+            if dep != 0 {
+                params.deprecations.insert(alg, dep);
+            }
+        }
+        Ok(params)
+    }
+
+    /// The slots and words that store these parameters, for genesis and for
+    /// a governance update.
+    pub fn words(&self) -> Vec<(U256, U256)> {
+        let mut words = vec![
+            (H_REG, U256::from(self.h_reg) + U256::from(1)),
+            (H_Q, U256::from(self.h_q)),
+            (CUTOFF_NOTICE, U256::from(self.cutoff_notice)),
+            (DEPRECATE_NOTICE, U256::from(self.deprecate_notice)),
+            (MAX_AUTH_BYTES, U256::from(self.max_auth_bytes_per_block)),
+            (MAX_PROBES, U256::from(self.max_create_probes)),
+            (ADMIN, U256::from_be_slice(self.admin.as_slice())),
+            (ALLOWED, U256::from(self.allowed)),
+        ];
+        for alg in IMPLEMENTED {
+            let dep = self.deprecations.get(&alg).copied().unwrap_or(0);
+            words.push((DEPRECATIONS + u64::from(alg), U256::from(dep)));
+        }
+        words.into_iter().map(|(n, w)| (U256::from(n), w)).collect()
+    }
+}
+
+/// The fixed fields of `PQBinding[address]`; the key is read by its hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Binding {
+    pub alg: u8,
+    pub transition_mode: u8,
+    pub migration_nonce: u64,
+    pub activate_height: u64,
+    pub key_hash: [u8; 32],
+}
+
+fn base(address: Address) -> U256 {
+    keccak256([address.as_slice(), b"SEI_PQ_BINDING"].concat()).into()
+}
+
+impl Binding {
+    /// Reads `PQBinding[address]`, `None` for null.
+    pub fn read<E>(
+        address: Address,
+        mut slot: impl FnMut(U256) -> Result<U256, E>,
+    ) -> Result<Option<Self>, E> {
+        let base = base(address);
+        let meta = slot(base)?.to_be_bytes::<32>();
+        if meta[13] != 1 {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            alg: meta[14],
+            transition_mode: meta[15],
+            migration_nonce: u64::from_be_bytes(meta[16..24].try_into().unwrap()),
+            activate_height: u64::from_be_bytes(meta[24..].try_into().unwrap()),
+            key_hash: slot(base + U256::from(1))?.to_be_bytes(),
+        }))
+    }
+
+    /// The public key of `address`'s binding `self`. Keys are cached by
+    /// their hash, so a transaction reads two slots rather than the 43 an
+    /// ML-DSA-44 binding fills. `None` if the stored words do not hash to
+    /// `key_hash`, which only corrupt state can cause.
+    pub fn key<E>(
+        &self,
+        address: Address,
+        mut slot: impl FnMut(U256) -> Result<U256, E>,
+    ) -> Result<Option<Arc<Vec<u8>>>, E> {
+        if let Some(key) = keys().lock().unwrap().get(&self.key_hash) {
+            return Ok(Some(key.clone()));
+        }
+        let Some((len, _)) = lengths(self.alg) else {
+            return Ok(None);
+        };
+        let base = base(address) + U256::from(2);
+        let mut key = Vec::with_capacity(len.next_multiple_of(32));
+        for i in 0..len.div_ceil(32) {
+            key.extend_from_slice(&slot(base + U256::from(i))?.to_be_bytes::<32>());
+        }
+        key.truncate(len);
+        if keccak256(&key) != self.key_hash {
+            return Ok(None);
+        }
+        let key = Arc::new(key);
+        let mut keys = keys().lock().unwrap();
+        if keys.len() >= MAX_CACHED_KEYS {
+            keys.clear();
+        }
+        keys.insert(self.key_hash, key.clone());
+        Ok(Some(key))
+    }
+
+    /// The slots and words that store `self` with public key `pk` for
+    /// `address`.
+    pub fn words(&self, address: Address, pk: &[u8]) -> Vec<(U256, U256)> {
+        let base = base(address);
+        let mut meta = [0u8; 32];
+        meta[13] = 1;
+        meta[14] = self.alg;
+        meta[15] = self.transition_mode;
+        meta[16..24].copy_from_slice(&self.migration_nonce.to_be_bytes());
+        meta[24..].copy_from_slice(&self.activate_height.to_be_bytes());
+        let mut words = vec![
+            (base, U256::from_be_bytes(meta)),
+            (base + U256::from(1), U256::from_be_bytes(self.key_hash)),
+        ];
+        // A shorter key leaves no words of a longer one it replaces.
+        let chunks = IMPLEMENTED.iter().map(|alg| slots(*alg) - 2).max().unwrap_or(0);
+        for i in 0..chunks as usize {
+            let mut word = [0u8; 32];
+            if let Some(chunk) = pk.chunks(32).nth(i) {
+                word[..chunk.len()].copy_from_slice(chunk);
+            }
+            words.push((base + U256::from(2 + i), U256::from_be_bytes(word)));
+        }
+        words
+    }
+}
+
+/// About 70 MiB of ML-DSA-44 keys.
+const MAX_CACHED_KEYS: usize = 50_000;
+
+fn keys() -> &'static Mutex<HashMap<[u8; 32], Arc<Vec<u8>>>> {
+    static KEYS: OnceLock<Mutex<HashMap<[u8; 32], Arc<Vec<u8>>>>> = OnceLock::new();
+    KEYS.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use super::*;
+
+    type Store = HashMap<U256, U256>;
+
+    fn read(store: &Store) -> impl FnMut(U256) -> Result<U256, Infallible> + '_ {
+        |slot| Ok(store.get(&slot).copied().unwrap_or_default())
+    }
+
+    #[test]
+    fn parameters_round_trip_and_an_unwritten_registry_is_inactive() {
+        let mut store = Store::new();
+        assert_eq!(Params::read(read(&store)), Ok(Params::inactive()));
+        let mut params = Params::genesis(0, NO_CUTOFF);
+        params.admin = Address::repeat_byte(7);
+        params.deprecations.insert(SLH_DSA_SHA2_128S, 900);
+        store.extend(params.words());
+        assert_eq!(Params::read(read(&store)), Ok(params.clone()));
+        assert!(params.accepts_new(ML_DSA_44) && !params.accepts_new(SLH_DSA_SHA2_128S));
+        assert!(!params.disabled(SLH_DSA_SHA2_128S, 899));
+        assert!(params.disabled(SLH_DSA_SHA2_128S, 900));
+        assert!(params.disabled(3, 0));
+    }
+
+    #[test]
+    fn a_binding_round_trips_and_a_replacement_leaves_no_old_key_words() {
+        let address = Address::repeat_byte(1);
+        let mut store = Store::new();
+        assert_eq!(Binding::read(address, read(&store)), Ok(None));
+        let long: Vec<u8> = (0..1312u32).map(|i| i as u8 | 1).collect();
+        let mut binding = Binding {
+            alg: ML_DSA_44,
+            transition_mode: 1,
+            migration_nonce: 3,
+            activate_height: u64::MAX,
+            key_hash: keccak256(&long).0,
+        };
+        store.extend(binding.words(address, &long));
+        assert_eq!(Binding::read(address, read(&store)), Ok(Some(binding)));
+        assert_eq!(binding.key(address, read(&store)).unwrap().unwrap().as_slice(), long);
+        assert_eq!(Binding::read(Address::repeat_byte(2), read(&store)), Ok(None));
+
+        let short = [9u8; 32];
+        binding.alg = SLH_DSA_SHA2_128S;
+        binding.key_hash = keccak256(short).0;
+        store.extend(binding.words(address, &short));
+        assert_eq!(binding.key(address, read(&store)).unwrap().unwrap().as_slice(), short);
+        let stored = store.values().filter(|w| !w.is_zero()).count();
+        assert_eq!(stored, 3);
+
+        // A key that does not hash to the stored hash is refused.
+        binding.key_hash = [5; 32];
+        assert_eq!(binding.key(address, read(&store)), Ok(None));
+    }
+}

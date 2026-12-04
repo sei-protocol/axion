@@ -129,6 +129,7 @@ func main() {
 	}
 	cases = append(cases, generate(*seed, *count)...)
 	cases = append(cases, stakingCases(*seed, *stakingChains)...)
+	cases = append(cases, firstBlockCase())
 	for i := range cases {
 		if cases[i].Output != nil {
 			continue
@@ -190,6 +191,11 @@ func run(in input) (*output, error) {
 	}
 	receipts := evmonly.NewMemoryReceiptStore()
 	cfg := evmonly.Config{DisableGasPriceCheck: true}
+	opts := []evmonly.Option{
+		evmonly.WithStore(readOnlyStore{evmonly.NewMemoryStore(state)}),
+		evmonly.WithReceiptStore(receipts),
+	}
+	var alloc map[common.Address]evmonly.GenesisAccount
 	if in.Autobahn != "" {
 		fc, err := loadAutobahn(in.Autobahn)
 		if err != nil {
@@ -198,6 +204,12 @@ func run(in input) (*output, error) {
 		if cfg.CustomPrecompiles, err = customPrecompiles(fc); err != nil {
 			return nil, err
 		}
+		alloc = fc.EVMGenesisAlloc().Or(nil)
+	}
+	// A chain's first block is 1, and it sets up the protocol accounts and
+	// the evm_alloc accounts, as a node does at its initial height.
+	if in.Context.Number == 1 {
+		opts = append(opts, evmonly.WithGenesisAlloc(1, alloc))
 	}
 	block := evmonly.BlockContext{
 		Number:      in.Context.Number,
@@ -216,11 +228,7 @@ func run(in input) (*output, error) {
 	if e := in.Context.ClosingEpoch; e != nil {
 		block.ClosingEpoch = utils.Some(*e)
 	}
-	executor := evmonly.NewExecutor(
-		cfg,
-		evmonly.WithStore(readOnlyStore{evmonly.NewMemoryStore(state)}),
-		evmonly.WithReceiptStore(receipts),
-	)
+	executor := evmonly.NewExecutor(cfg, opts...)
 	defer executor.Close()
 	result, err := executor.ExecuteBlock(context.Background(), evmonly.BlockRequest{
 		Context:    block,
@@ -308,4 +316,24 @@ func toReceipt(r *ethtypes.Receipt, tx evmonly.TxResult) receipt {
 		out.Logs = append(out.Logs, entry)
 	}
 	return out
+}
+
+// firstBlockCase is a chain's first block with no autobahn.json, which sets up
+// only the protocol accounts.
+func firstBlockCase() tcase {
+	return tcase{Name: "first block without evm_alloc", Input: input{
+		ChainID: chainID,
+		Fork:    "sei-amsterdam",
+		Context: blockCtx{
+			Number:     1,
+			Timestamp:  1_700_000_000,
+			GasLimit:   30_000_000,
+			Coinbase:   "0x00000000000000000000000000000000000000fe",
+			BaseFee:    common.Hash{}.Hex(),
+			Prevrandao: common.Hash{}.Hex(),
+			ParentHash: common.Hash{}.Hex(),
+		},
+		PreState: []account{},
+		Txs:      []string{},
+	}}
 }

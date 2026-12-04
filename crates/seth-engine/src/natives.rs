@@ -43,6 +43,11 @@ pub trait NativeState {
     fn code(&mut self, address: Address) -> Bytes;
     fn storage(&mut self, address: Address, slot: U256) -> U256;
     fn set_storage(&mut self, address: Address, slot: U256, value: U256);
+    /// Writes a storage word as go-ethereum's `StateDB.SetState` does: free,
+    /// and leaving the nonce of the account as it is.
+    fn put_storage(&mut self, address: Address, slot: U256, value: U256) {
+        self.set_storage(address, slot, value);
+    }
     fn log(&mut self, log: Log);
     fn failed(&self) -> bool;
     /// Spends `gas` of the call's gas, or returns none when the state has no

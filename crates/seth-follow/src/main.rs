@@ -3259,21 +3259,40 @@ mod tests {
         }
     }
 
-    /// Copies `from` into `to`, as a kill leaves it on disk. A log thread can
-    /// still remove a file while this copies it, which a kill at that moment
-    /// would not leave either, so a vanished file is skipped.
+    /// Copies `from` into `to`, as a kill leaves it on disk. The served-road
+    /// writer still prunes and renames files during the copy, so a file that
+    /// vanishes is skipped, and the copy is topped up until a pass finds no
+    /// new file, which fills in a road renamed into place behind the listing.
     fn copy_dir(from: &Path, to: &Path) {
+        while copy_new(from, to) {}
+    }
+
+    /// Copies the files in `from` that `to` lacks, returning whether it copied
+    /// any.
+    fn copy_new(from: &Path, to: &Path) -> bool {
         fs::create_dir_all(to).unwrap();
+        let mut copied = false;
         for entry in fs::read_dir(from).unwrap() {
             let entry = entry.unwrap();
             let to = to.join(entry.file_name());
-            if entry.file_type().unwrap().is_dir() {
-                copy_dir(&entry.path(), &to);
-            } else if let Err(e) = fs::copy(entry.path(), &to) {
-                assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
-                let _ = fs::remove_file(&to);
+            let copy = match entry.file_type() {
+                Ok(kind) if kind.is_dir() => {
+                    copied |= copy_new(&entry.path(), &to);
+                    continue;
+                }
+                Ok(_) if to.exists() => continue,
+                Ok(_) => fs::copy(entry.path(), &to).map(drop),
+                Err(e) => Err(e),
+            };
+            match copy {
+                Ok(()) => copied = true,
+                Err(e) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+                    let _ = fs::remove_file(&to);
+                }
             }
         }
+        copied
     }
 
     /// Connects validator `a` to `b`, returning the tasks serving the link.

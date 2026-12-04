@@ -22,14 +22,25 @@ use crate::net::{rpc_url, validator_seed, Mode};
 
 const TOKEN: &str = include_str!("../contracts/Token.hex");
 const BOOK: &str = include_str!("../contracts/Book.hex");
-/// A step keeps up when this share of what it offered is final within it.
+/// A step keeps up when this share of what it offers is final within it.
 const KEPT_UP: f64 = 0.95;
 const MAX_P99: Duration = Duration::from_secs(5);
 /// The tasks sending transactions.
 const SENDERS: usize = 256;
 /// How long the network has to finish what a step sent.
-const DRAIN: Duration = Duration::from_secs(15);
+const DRAIN: Duration = Duration::from_secs(60);
 const MAX_STEPS: usize = 12;
+/// What the load generator's own requests and their answers put on the
+/// loopback interface, to leave out of what the validators sent.
+static RPC_BYTES: AtomicU64 = AtomicU64::new(0);
+/// About what the HTTP and JSON-RPC framing and the TCP headers of a
+/// request and its answer come to.
+const HTTP_OVERHEAD: usize = 500;
+/// The seconds of what a step offers that may still wait to become final
+/// at its end.
+const BACKLOG_SECS: u64 = 1;
+/// The blocks between sending the bindings and their taking effect.
+const BIND_AFTER: u64 = 300;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Workload {
@@ -145,16 +156,22 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn client(url: &str) -> Result<HttpClient, String> {
-    let builder = HttpClientBuilder::default().request_timeout(Duration::from_secs(30));
+    let builder = HttpClientBuilder::default()
+        .max_response_size(u32::MAX)
+        .request_timeout(Duration::from_secs(30));
     builder.build(url).map_err(|e| format!("{url}: {e}"))
 }
 
 async fn ask(client: &HttpClient, method: &str, params: Vec<Value>) -> Result<Value, String> {
     let mut list = rpc_params![];
+    let mut asked = 0;
     for param in params {
+        asked += param.as_str().map_or(8, str::len);
         list.insert(param).map_err(|e| e.to_string())?;
     }
     let answered = client.request::<Value, _>(method, list).await;
+    let answer = answered.as_ref().map_or(0, |value| value.to_string().len());
+    RPC_BYTES.fetch_add((asked + answer + HTTP_OVERHEAD) as u64, Relaxed);
     answered.map_err(|e| format!("{method}: {e}"))
 }
 
@@ -286,23 +303,20 @@ impl Net {
     }
 }
 
-/// The CPU seconds and the bytes written to sockets by the processes `pids`
-/// so far. The bytes are those of all writes less those bound for disk,
-/// which is what procfs tells of sockets.
+/// The CPU seconds of the processes `pids` so far, and the bytes the nodes
+/// sent each other: the network is alone on the loopback interface but for
+/// the load generator's requests.
 fn usage(pids: &[u32]) -> (f64, u64) {
-    let (mut cpu, mut sent) = (0.0, 0u64);
+    let lo = std::fs::read_to_string("/sys/class/net/lo/statistics/tx_bytes").unwrap_or_default();
+    let lo = lo.trim().parse::<u64>().unwrap_or(0);
+    let sent = lo.saturating_sub(RPC_BYTES.load(Relaxed));
+    let mut cpu = 0.0;
     for pid in pids {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
         // The fields after the command, which may itself hold spaces.
         let fields: Vec<&str> = stat.rsplit(')').next().unwrap_or("").split(' ').collect();
         let ticks = |field: usize| fields.get(field).and_then(|f| f.parse::<f64>().ok());
         cpu += (ticks(12).unwrap_or(0.0) + ticks(13).unwrap_or(0.0)) / 100.0;
-        let io = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
-        let count = |name: &str| {
-            let line = io.lines().find_map(|line| line.strip_prefix(name));
-            line.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
-        };
-        sent += count("wchar:").saturating_sub(count("write_bytes:"));
     }
     (cpu, sent)
 }
@@ -335,57 +349,80 @@ async fn observe(net: Arc<Net>, sent: Arc<Sent>, stop: Arc<AtomicU64>) -> Result
     Ok(())
 }
 
-/// One sender: its accounts take turns, each sending its next transaction
-/// when the schedule of the whole load reaches it.
-async fn sender(
-    net: Arc<Net>,
-    sent: Arc<Sent>,
-    load: Arc<Load>,
-    mut accounts: Vec<(u64, Account)>,
-    schedule: Arc<Schedule>,
+/// A transaction signed before its step starts, so that signing takes no
+/// CPU from the network under load, and its hash where the mode tells it
+/// before the node does.
+type Signed = (Vec<u8>, B256);
+
+/// The next `count` transactions of `accounts`, which take turns.
+fn sign(
+    net: &Net,
+    load: &Load,
+    accounts: &mut [(u64, Account)],
+    count: usize,
     valid_until: u64,
-) -> Vec<(u64, Account)> {
-    let mut turn = 0usize;
-    while let Some(due) = schedule.next() {
-        tokio::time::sleep_until(due.into()).await;
-        sent.offered.fetch_add(1, Relaxed);
-        let slot = turn % accounts.len();
-        let (index, account) = &mut accounts[slot];
-        turn += 1;
+) -> Vec<Signed> {
+    let mut signed = Vec::with_capacity(count);
+    for turn in 0..count {
+        let (index, account) = &mut accounts[turn % accounts.len()];
         let call = load.workload.call(&net.contracts, *index, account.nonce);
-        let (raw, hash) = match (load.mode, &net.mac) {
+        signed.push(match (load.mode, &net.mac) {
             (Mode::Classical, _) => account.classical(&call),
             (Mode::Mac, Some(mac)) => account.mac(&call, mac.epoch, valid_until, mac.tag_bits),
             _ => (account.pq_auth(&call), B256::ZERO),
+        });
+        account.nonce += 1;
+    }
+    signed
+}
+
+/// One sender: sends the next of its transactions, which are those of
+/// `accounts` in turn, when the schedule of the whole load reaches it.
+async fn sender(
+    net: Arc<Net>,
+    sent: Arc<Sent>,
+    accounts: Vec<u64>,
+    signed: Vec<Signed>,
+    schedule: Arc<Schedule>,
+) {
+    for (turn, (raw, hash)) in signed.into_iter().enumerate() {
+        let Some(due) = schedule.next() else {
+            return;
         };
+        tokio::time::sleep_until(due.into()).await;
+        sent.offered.fetch_add(1, Relaxed);
+        let index = accounts[turn % accounts.len()];
         let at = Instant::now();
         // A MAC transaction's hash is known before it is sent, and it may be
         // final before the answer comes back.
         if hash != B256::ZERO {
             lock(&sent.waiting).insert(hash, at);
         }
-        match net.send(*index, &raw).await {
-            Ok(answer) => {
-                if hash == B256::ZERO {
-                    lock(&sent.waiting).insert(B256::from_slice(&unhex(&answer)), at);
+        // A node that is full is asked again, as the account's later
+        // transactions wait on this one.
+        loop {
+            match net.send(index, &raw).await {
+                Ok(answer) => {
+                    if hash == B256::ZERO {
+                        lock(&sent.waiting).insert(B256::from_slice(&unhex(&answer)), at);
+                    }
+                    sent.accepted.fetch_add(1, Relaxed);
+                    sent.bytes.fetch_add(raw.len() as u64, Relaxed);
+                    break;
                 }
-                account.nonce += 1;
-                sent.accepted.fetch_add(1, Relaxed);
-                sent.bytes.fetch_add(raw.len() as u64, Relaxed);
-            }
-            Err(refusal) => {
-                lock(&sent.waiting).remove(&hash);
-                sent.refused.fetch_add(1, Relaxed);
-                // "bad nonce: got 3, want 5" says where the account stands.
-                let want = refusal.split("want ").nth(1);
-                let want = want.and_then(|w| w.split(|c: char| !c.is_ascii_digit()).next());
-                if let Some(want) = want.and_then(|w| w.parse().ok()) {
-                    account.nonce = want;
+                Err(refusal) => {
+                    if sent.refused.fetch_add(1, Relaxed) < 3 {
+                        eprintln!("refused: {refusal}");
+                    }
+                    if schedule.ended() {
+                        lock(&sent.waiting).remove(&hash);
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
         }
     }
-    accounts
 }
 
 /// When each transaction of a step is due.
@@ -400,7 +437,13 @@ impl Schedule {
     fn next(&self) -> Option<Instant> {
         let turn = self.taken.fetch_add(1, Relaxed);
         let after = Duration::from_nanos(turn.saturating_mul(1_000_000_000) / self.rate);
-        (turn < self.total).then(|| self.started + after)
+        // What is not sent within the step is not sent: the load does not
+        // wait for a network that fell behind.
+        (turn < self.total && !self.ended()).then(|| self.started + after)
+    }
+
+    fn ended(&self) -> bool {
+        self.started.elapsed() > Duration::from_secs(self.total / self.rate)
     }
 }
 
@@ -418,14 +461,31 @@ async fn step(
     rate: u64,
     secs: u64,
 ) -> Result<Value, String> {
-    let sent = Arc::new(Sent::default());
-    let stop = Arc::new(AtomicU64::new(0));
-    let observing = tokio::spawn(observe(net.clone(), sent.clone(), stop.clone()));
     let valid_until = head(&net.follower).await? + 1_000_000;
     let mut groups: Vec<Vec<(u64, Account)>> = (0..SENDERS).map(|_| Vec::new()).collect();
     for (index, account) in accounts.drain(..).enumerate() {
         groups[index % SENDERS].push((index as u64, account));
     }
+    groups.retain(|group| !group.is_empty());
+    let each = (rate * secs) as usize / groups.len() + 1;
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let per_thread = groups.len().div_ceil(threads);
+    let signed: Vec<Vec<Signed>> = std::thread::scope(|scope| {
+        let signing: Vec<_> = groups
+            .chunks_mut(per_thread)
+            .map(|groups| {
+                let sign = |group: &mut Vec<_>| sign(net, load, group, each, valid_until);
+                scope.spawn(move || groups.iter_mut().map(sign).collect::<Vec<_>>())
+            })
+            .collect();
+        let signed = signing
+            .into_iter()
+            .flat_map(|thread| thread.join().expect("signs"));
+        signed.collect()
+    });
+    let sent = Arc::new(Sent::default());
+    let stop = Arc::new(AtomicU64::new(0));
+    let observing = tokio::spawn(observe(net.clone(), sent.clone(), stop.clone()));
     let heads_before = head(&net.follower).await?;
     let (cpu_before, out_before) = usage(&load.pids);
     let schedule = Arc::new(Schedule {
@@ -435,31 +495,32 @@ async fn step(
         taken: AtomicU64::new(0),
     });
     let mut sending = tokio::task::JoinSet::new();
-    for group in groups.into_iter().filter(|group| !group.is_empty()) {
-        let (net, sent, load) = (net.clone(), sent.clone(), load.clone());
+    for (group, signed) in groups.iter().zip(signed) {
+        let indices = group.iter().map(|(index, _)| *index).collect();
         sending.spawn(sender(
-            net,
-            sent,
-            load,
-            group,
+            net.clone(),
+            sent.clone(),
+            indices,
+            signed,
             schedule.clone(),
-            valid_until,
         ));
     }
     tokio::time::sleep_until((schedule.started + Duration::from_secs(secs)).into()).await;
     // What is final by the end of the window is what the network sustained.
     let window = schedule.started.elapsed().as_secs_f64();
     let final_in_window = lock(&sent.latencies).len() as u64;
+    let offered_in_window = sent.offered.load(Relaxed);
+    let backlog = lock(&sent.waiting).len() as u64;
     let (cpu_after, out_after) = usage(&load.pids);
     let follower_head = head(&net.follower).await?;
     let mut validator_head = 0;
     for validator in &net.validators {
         validator_head = validator_head.max(head(validator).await?);
     }
-    let mut returned = Vec::new();
-    while let Some(group) = sending.join_next().await {
-        returned.extend(group.map_err(|e| e.to_string())?);
+    while let Some(done) = sending.join_next().await {
+        done.map_err(|e| e.to_string())?;
     }
+    let mut returned: Vec<(u64, Account)> = groups.into_iter().flatten().collect();
     returned.sort_by_key(|(index, _)| *index);
     accounts.extend(returned.into_iter().map(|(_, account)| account));
     let draining = Instant::now();
@@ -468,12 +529,17 @@ async fn step(
     }
     stop.store(1, Relaxed);
     observing.await.map_err(|e| e.to_string())??;
-    // Whatever never became final leaves its account's nonce behind.
+    // What was signed and not sent, or sent and never final, is signed
+    // again in the next step.
     let lost = lock(&sent.waiting).len();
-    if lost > 0 {
-        for account in accounts.iter_mut() {
-            account.nonce = net.nonce(account.address).await?;
-        }
+    let mut nonces = tokio::task::JoinSet::new();
+    for (index, account) in accounts.iter().enumerate() {
+        let (net, address) = (net.clone(), account.address);
+        nonces.spawn(async move { (index, net.nonce(address).await) });
+    }
+    while let Some(nonce) = nonces.join_next().await {
+        let (index, nonce) = nonce.map_err(|e| e.to_string())?;
+        accounts[index].nonce = nonce?;
     }
     let mut latencies = std::mem::take(&mut *lock(&sent.latencies));
     latencies.sort_unstable();
@@ -493,11 +559,15 @@ async fn step(
         "p99_ms": percentile(&latencies, 99),
         "validator_cores": cores,
         "validator_cores_per_10k_tps": if tps > 0.0 { cores * 10_000.0 / tps } else { 0.0 },
-        "validator_outbound_mb_per_s": (out_after - out_before) as f64 / window / 1e6,
+        "validator_outbound_mb_per_s":
+            out_after.saturating_sub(out_before) as f64 / window / 1e6 / f64::from(load.n),
+        "network_bytes_per_tx": out_after.saturating_sub(out_before) as f64 / final_in_window.max(1) as f64,
+        "backlog_at_end": backlog,
+        "load_generator_kept_up": offered_in_window * 100 >= rate * secs * 97,
         "submitted_bytes_per_tx": sent.bytes.load(Relaxed) as f64 / accepted.max(1) as f64,
         "blocks": follower_head - heads_before,
         "follower_lag_blocks": validator_head.saturating_sub(follower_head),
-        "kept_up": tps >= KEPT_UP * rate as f64
+        "kept_up": (final_in_window + rate * BACKLOG_SECS) as f64 >= KEPT_UP * (rate * secs) as f64
             && Duration::from_secs_f64(percentile(&latencies, 99) / 1000.0) < MAX_P99,
     }))
 }
@@ -624,7 +694,13 @@ pub async fn run(load: Load) -> Result<Value, String> {
         let bound = ask(&net.follower, "sei_getPQBinding", params).await?;
         if bound.is_null() {
             let started = Instant::now();
-            let bytes = net.round(&mut accounts, 0, |a| a.bind()).await?;
+            // SIP-5 has no "at once": a binding names a height not yet
+            // reached when it executes.
+            let activate = head(&net.follower).await? + BIND_AFTER;
+            let bytes = net.round(&mut accounts, 0, |a| a.bind(activate)).await?;
+            while head(&net.follower).await? <= activate {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
             setup["bind_bytes_per_account"] = json!(bytes / load.accounts);
             setup["bind_secs"] = json!(started.elapsed().as_secs_f64());
         }

@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, B256};
 use seth_p2p::giga;
@@ -15,6 +15,9 @@ use seth_pq::mac::{self, Bundle, Column, MacTx, Profile, Report};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
+/// How long a queued nonce stands in for the executed one. A transaction
+/// that is certified executes well within it, unless its lane block is lost.
+const PENDING: Duration = Duration::from_secs(10);
 /// The most transactions checked, and bundled, together.
 const BATCH: usize = 1024;
 /// How long a batch waits for more transactions when it has few.
@@ -45,15 +48,15 @@ pub enum Refused {
 #[derive(Default)]
 struct Queue {
     txs: VecDeque<MacTx>,
-    /// The nonce after the last one queued for each sender.
-    next: HashMap<Address, u64>,
+    /// The nonce after the last one queued for each sender, and when it was
+    /// queued: execution passes it, or it lapses after [`PENDING`].
+    next: HashMap<Address, (u64, Instant)>,
 }
 
 /// A bundle ready for a lane block.
 struct Ready {
     raw: Vec<u8>,
     gas: u64,
-    senders: Vec<Address>,
 }
 
 /// Counters of the fast path.
@@ -133,11 +136,15 @@ impl Certifier {
         let want = queue
             .next
             .get(&tx.sender)
-            .map_or(executed, |next| executed.max(*next));
+            .filter(|(_, at)| at.elapsed() < PENDING)
+            .map_or(executed, |(next, _)| executed.max(*next));
         if tx.fees.nonce != want {
             return Err(Refused::Nonce { want });
         }
-        queue.next.insert(tx.sender, want + 1);
+        if queue.next.len() >= QUEUED {
+            queue.next.retain(|_, (_, at)| at.elapsed() < PENDING);
+        }
+        queue.next.insert(tx.sender, (want + 1, Instant::now()));
         queue.txs.push_back(tx);
         drop(queue);
         self.queued.notify_one();
@@ -146,7 +153,9 @@ impl Certifier {
 
     /// The next nonce of `sender` counting what is queued, if any is.
     pub fn pending_nonce(&self, sender: &Address) -> Option<u64> {
-        lock(&self.queue).next.get(sender).copied()
+        let queue = lock(&self.queue);
+        let (next, at) = queue.next.get(sender)?;
+        (at.elapsed() < PENDING).then_some(*next)
     }
 
     /// Keeps `mux` to ask `peer` with until [`disconnected`](Self::disconnected).
@@ -178,16 +187,7 @@ impl Certifier {
                 break;
             }
             (used_bytes, used_gas) = (b, g);
-            let taken = ready.pop_front().expect("the front");
-            // What is in a lane no longer needs its nonce tracked here: the
-            // executed nonce passes it, or the sender starts again from it.
-            let mut queue = lock(&self.queue);
-            for sender in &taken.senders {
-                if !queue.txs.iter().any(|tx| tx.sender == *sender) {
-                    queue.next.remove(sender);
-                }
-            }
-            out.push(taken.raw);
+            out.push(ready.pop_front().expect("the front").raw);
         }
         (out, used_gas)
     }
@@ -301,16 +301,17 @@ impl Certifier {
         self.counters
             .uncertified
             .fetch_add((batch.len() - certified) as u64, Relaxed);
-        let mut senders: Vec<Address> = batch.iter().map(|tx| tx.sender).collect();
-        senders.sort_unstable();
-        senders.dedup();
-        if certified == 0 {
+        if certified < batch.len() {
+            // A sender whose transaction will not execute starts again from
+            // its executed nonce.
             let mut queue = lock(&self.queue);
-            for sender in &senders {
-                if !queue.txs.iter().any(|tx| tx.sender == *sender) {
-                    queue.next.remove(sender);
+            for (tx, yes) in batch.iter().zip(&yes) {
+                if *yes < accept {
+                    queue.next.remove(&tx.sender);
                 }
             }
+        }
+        if certified == 0 {
             return;
         }
         let gas = batch
@@ -327,7 +328,7 @@ impl Certifier {
             reports,
         };
         let raw = bundle.encode();
-        lock(&self.ready).push_back(Ready { raw, gas, senders });
+        lock(&self.ready).push_back(Ready { raw, gas });
     }
 
     /// This member's report on the column `raw` that the member `from`

@@ -4672,6 +4672,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "base64",
+ "ed25519-dalek",
  "hex",
  "prost",
  "serde_json",

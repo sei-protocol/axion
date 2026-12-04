@@ -96,9 +96,9 @@ impl Account {
         (raw, *envelope.tx_hash())
     }
 
-    /// Binds the account's PQ key to it, effective at once, signed by its
-    /// classical key.
-    pub fn bind(&self) -> Vec<u8> {
+    /// Binds the account's PQ key to it from the height `activate`, signed
+    /// by its classical key.
+    pub fn bind(&self, activate: u64) -> Vec<u8> {
         let pq = self.pq();
         let mut tx = SetPqKeyTx {
             fees: fees(self.nonce, 400_000),
@@ -108,6 +108,7 @@ impl Account {
                 alg_id: ML_DSA_44_ID,
                 pk: pq.pk.clone().into(),
             },
+            activate_height: activate,
             transition_mode: SOLO,
             ..Default::default()
         };

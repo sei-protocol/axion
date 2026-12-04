@@ -30,14 +30,14 @@ fn main() -> ExitCode {
     match start(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}\n{USAGE}");
+            eprintln!("{e}");
             ExitCode::FAILURE
         }
     }
 }
 
 fn start(args: &[String]) -> Result<(), String> {
-    let (command, rest) = args.split_first().ok_or("missing command")?;
+    let (command, rest) = args.split_first().ok_or(USAGE)?;
     let flags = flags(rest)?;
     let text = |name: &str| flags.get(name).copied().ok_or(format!("missing --{name}"));
     let number = |name: &str, default: Option<u64>| match (flags.get(name), default) {

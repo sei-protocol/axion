@@ -87,6 +87,8 @@ const VALIDATOR: Kind = Kind::Group(&[
     ),
     ("address", Kind::Scalar(Scalar::HostPort)),
     ("evmrpc", Kind::Scalar(Scalar::Extra)),
+    ("pq_root_key", Kind::Scalar(Scalar::Extra)),
+    ("pq_hot_cert", Kind::Scalar(Scalar::Extra)),
     ("evm_voter", Kind::Optional(&Kind::Scalar(Scalar::Address))),
     ("evm_stake", Kind::Optional(&STAKE)),
 ]);
@@ -127,6 +129,7 @@ const FILE: Kind = Kind::Group(&[
     ("evm_alloc", Kind::Alloc),
     ("evm_governance", Kind::Optional(&GOVERNANCE)),
     ("evm_staking", Kind::Optional(&STAKING)),
+    ("pq_consensus", Kind::Scalar(Scalar::Extra)),
 ]);
 
 /// The value a field holds while members are read.

@@ -12,7 +12,8 @@ use seth_p2p::autobahn::{
 };
 use seth_p2p::ed25519;
 use seth_p2p::giga;
-use seth_p2p::verify::{block_header_hash, lane_vote_hash, verify_block, TAG};
+use seth_p2p::hot;
+use seth_p2p::verify::{block_header_hash, lane_vote_hash, verify_block};
 
 use crate::signature;
 
@@ -234,16 +235,10 @@ impl Lanes {
         }
         let hash = block_header_hash(header).map_err(|e| Error::new(e.to_string()))?;
         verify_block(block, &hash).map_err(|e| Error::new(e.to_string()))?;
-        let sig: [u8; 64] = match sig.sig.as_deref().map(TryInto::try_into) {
-            Some(Ok(s)) => s,
-            _ => return err("malformed lane proposal signature"),
+        let Some(sig) = sig.sig.as_deref() else {
+            return err("malformed lane proposal signature");
         };
-        if !ed25519::verify(
-            &validator,
-            Some(TAG),
-            &msg_hash(MsgKind::LaneProposal, block),
-            &sig,
-        ) {
+        if !hot::verify(&validator, &msg_hash(MsgKind::LaneProposal, block), sig) {
             return Err(Error {
                 msg: "bad lane proposal signature".into(),
                 bad_signature: true,
@@ -335,6 +330,7 @@ impl Lanes {
 mod tests {
     use super::*;
     use seth_p2p::autobahn::{PublicKey, Timestamp};
+    use seth_p2p::verify::TAG;
 
     fn id(seed: &[u8; 32]) -> LaneId {
         LaneId {

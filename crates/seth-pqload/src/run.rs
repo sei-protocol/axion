@@ -283,7 +283,7 @@ impl Workload {
                     &word(next.as_slice()),
                     &word(&[1]),
                 ];
-                (*token, transfer.concat(), 100_000)
+                (*token, transfer.concat(), 300_000)
             }
             Self::Clob(clob) => {
                 let place_next = [&[0xb5, 0x73, 0x90, 0xd2][..], &word(&[])];

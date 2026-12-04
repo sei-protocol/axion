@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::ed25519;
+use crate::hot;
 use crate::secret::{put_uvarint, Challenge, SecretConnection};
 
 const MAX_SIZE: u64 = 1 << 20;
@@ -105,8 +106,7 @@ pub async fn handshake_as_validator<S: AsyncRead + AsyncWrite + Unpin>(
         validator.evm_rpc,
     );
     msg.validator_auth_key = Some(ed25519::public(validator.seed).to_vec());
-    msg.validator_auth_sig =
-        Some(ed25519::sign(validator.seed, Some(VALIDATOR_TAG), &signed).to_vec());
+    msg.validator_auth_sig = Some(hot::sign_tagged(validator.seed, VALIDATOR_TAG, &signed));
     msg.evm_rpc = Some(validator.evm_rpc.to_owned());
     exchange(conn, msg).await
 }
@@ -180,11 +180,8 @@ fn verify(challenge: &Challenge, raw: &[u8]) -> Result<Peer> {
             let key: [u8; 32] = key
                 .try_into()
                 .map_err(|_| invalid("validator_auth_key is not 32 bytes"))?;
-            let sig: [u8; 64] = sig
-                .try_into()
-                .map_err(|_| invalid("validator_auth_sig is not 64 bytes"))?;
             let signed = claim_sign_bytes(challenge, &node_key, self_addr, &evm_rpc);
-            if !ed25519::verify(&key, Some(VALIDATOR_TAG), &signed, &sig) {
+            if !hot::verify_tagged(&key, VALIDATOR_TAG, &signed, &sig) {
                 return Err(invalid("bad validator_auth_sig"));
             }
             Some(ValidatorClaim { key, evm_rpc })

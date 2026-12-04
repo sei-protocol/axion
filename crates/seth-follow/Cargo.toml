@@ -24,6 +24,7 @@ seth-gov = { path = "../seth-gov" }
 seth-lthash = { path = "../seth-lthash" }
 seth-ordering = { path = "../seth-ordering" }
 seth-p2p = { path = "../seth-p2p" }
+seth-pq = { path = "../seth-pq" }
 seth-rpc = { path = "../seth-rpc" }
 seth-state-layout = { path = "../seth-state-layout" }
 seth-validator = { path = "../seth-validator" }

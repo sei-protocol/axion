@@ -35,6 +35,8 @@ use seth_gov::upgrade;
 use seth_lthash::LtHash;
 use seth_p2p::autobahn::AppQc;
 use seth_p2p::follow::{skipped_road, Epochs, Follower, Genesis, RoadBlock};
+use seth_p2p::hot::Cert;
+use seth_pq::hot::Scheme;
 
 use crate::epochs::{Ahead, Registry};
 use seth_p2p::giga::{client_config, stream_app_qcs};
@@ -2296,7 +2298,39 @@ fn load(path: &str) -> Result<(Committee, Vec<Peer>, Routes)> {
                 .to_owned(),
         });
     }
+    install_hot_keys(&config, validators)?;
     Ok((Committee::new(members).map_err(invalid)?, peers, routes))
+}
+
+/// Makes the committee sign post-quantum if the network names a scheme in
+/// `pq_consensus`: every validator then has a `pq_root_key`, its
+/// SLH-DSA-SHA2-256s root key, and a `pq_hot_cert`, that key's certificate
+/// of the validator's hot key.
+fn install_hot_keys(config: &Value, validators: &[Value]) -> Result<()> {
+    let scheme = match config["pq_consensus"].as_str() {
+        None => return Ok(()),
+        Some("mldsa87") => Scheme::MlDsa87,
+        Some("mldsa65") => Scheme::MlDsa65,
+        Some(other) => return Err(invalid(format!("unknown pq_consensus {other}"))),
+    };
+    let mut keys = Vec::new();
+    for v in validators {
+        let member = key(&v["validator_key"], "validator:ed25519:public:")?;
+        let field = |name: &str| {
+            let hex = v[name]
+                .as_str()
+                .ok_or_else(|| invalid(format!("validator without {name}")));
+            hex::decode(hex?).map_err(invalid)
+        };
+        let root: [u8; seth_pq::root::PUBLIC_LEN] = field("pq_root_key")?
+            .try_into()
+            .map_err(|_| invalid("pq_root_key is not 64 bytes"))?;
+        let cert = Cert::decode(&field("pq_hot_cert")?).filter(|cert| cert.scheme == scheme);
+        let hot = cert.and_then(|cert| cert.verify(&root, &member));
+        keys.push((member, hot.ok_or_else(|| invalid("bad pq_hot_cert"))?));
+    }
+    seth_p2p::hot::install(scheme, keys);
+    Ok(())
 }
 
 fn key(v: &Value, prefix: &str) -> Result<[u8; 32]> {

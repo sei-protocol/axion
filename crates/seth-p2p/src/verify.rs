@@ -13,6 +13,7 @@ use crate::autobahn::{
     TimeoutQc, Timestamp,
 };
 use crate::ed25519;
+use crate::hot;
 
 pub const TAG: &[u8] = b"sei_giga_autobahn";
 const MAX_VALIDATORS: usize = 100;
@@ -189,7 +190,7 @@ impl Committee {
             if signers.contains(&k) {
                 bail!("duplicate signature");
             }
-            if !ed25519::verify(&k, Some(TAG), hash, &bytes(&s.sig, "sig")?) {
+            if !hot::verify(&k, hash, req(s.sig.as_deref(), "sig")?) {
                 return Err(Error::bad_signature("bad signature"));
             }
             signers.push(k);
@@ -589,7 +590,7 @@ fn signer(sig: &Option<Signature>, hash: &Hash, c: &Committee) -> Result<[u8; 32
     if c.member(&signer).is_none() {
         bail!("vote from a non-validator");
     }
-    if !ed25519::verify(&signer, Some(TAG), hash, &bytes(&sig.sig, "sig")?) {
+    if !hot::verify(&signer, hash, req(sig.sig.as_deref(), "sig")?) {
         return Err(Error::bad_signature("bad vote signature"));
     }
     Ok(signer)
@@ -676,11 +677,10 @@ fn timeout_vote(v: &SignedTimeoutVote, ep: &Epoch) -> Result<([u8; 32], View, Op
     if ep.committee.member(&signer).is_none() {
         bail!("timeout vote from a non-validator");
     }
-    if !ed25519::verify(
+    if !hot::verify(
         &signer,
-        Some(TAG),
         &msg_hash(MsgKind::TimeoutVote, msg),
-        &bytes(&sig.sig, "sig")?,
+        req(sig.sig.as_deref(), "sig")?,
     ) {
         bail!("bad timeout vote signature");
     }
@@ -916,7 +916,7 @@ fn check(sig: &Signature, hash: &Hash, c: &Committee) -> Result<()> {
     if c.member(&signer).is_none() {
         bail!("signer is not a validator");
     }
-    if !ed25519::verify(&signer, Some(TAG), hash, &bytes(&sig.sig, "sig")?) {
+    if !hot::verify(&signer, hash, req(sig.sig.as_deref(), "sig")?) {
         return Err(Error::bad_signature("bad signature"));
     }
     Ok(())
@@ -953,11 +953,10 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     if signer != c.leader(view.index, view.number) {
         bail!("proposal not from the view's leader");
     }
-    if !ed25519::verify(
+    if !hot::verify(
         &signer,
-        Some(TAG),
         &msg_hash(MsgKind::Proposal, &proposal),
-        &bytes(&sig.sig, "sig")?,
+        req(sig.sig.as_deref(), "sig")?,
     ) {
         bail!("bad proposal signature");
     }

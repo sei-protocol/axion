@@ -14,7 +14,7 @@ pub mod served;
 pub mod stats;
 
 use seth_p2p::autobahn::{Hash, PublicKey, Signature};
-use seth_p2p::{ed25519, verify::TAG};
+use seth_p2p::{ed25519, hot};
 
 /// The signature of the validator with `seed` over a message hash.
 fn signature(seed: &[u8; 32], hash: &Hash) -> Option<Signature> {
@@ -22,6 +22,6 @@ fn signature(seed: &[u8; 32], hash: &Hash) -> Option<Signature> {
         key: Some(PublicKey {
             ed25519: Some(ed25519::public(seed).to_vec()),
         }),
-        sig: Some(ed25519::sign(seed, Some(TAG), hash).to_vec()),
+        sig: Some(hot::sign(seed, hash)),
     })
 }

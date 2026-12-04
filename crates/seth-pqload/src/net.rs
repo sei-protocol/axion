@@ -13,6 +13,9 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use rayon::prelude::*;
 use serde_json::json;
+use seth_p2p::hot::Cert;
+use seth_pq::hot::Scheme;
+use seth_pq::root;
 use seth_sip5::state::{Binding, Params};
 use seth_sip5::{NO_CUTOFF, REGISTRY, SOLO};
 
@@ -45,6 +48,12 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         .map_or(Ok(26000), |p| p.parse())
         .map_err(|_| "--base-port is not a port")?;
     let io = |e: std::io::Error| e.to_string();
+    let scheme = match flags.get("consensus").copied() {
+        None | Some("classical") => None,
+        Some("mldsa87") => Some(Scheme::MlDsa87),
+        Some("mldsa65") => Some(Scheme::MlDsa65),
+        Some(other) => return Err(format!("--consensus {other} is not valid")),
+    };
 
     let mut members = Vec::new();
     let mut nodes = String::new();
@@ -55,12 +64,19 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         fs::write(home.join("priv_validator_key.json"), key_file(&validator)).map_err(io)?;
         fs::write(home.join("node_key.json"), key_file(&node)).map_err(io)?;
         let port = base + 10 * i as u16;
-        members.push(json!({
+        let mut member = json!({
             "validator_key": format!("validator:ed25519:public:{}", hex::encode(seth_p2p::ed25519::public(&validator))),
             "node_key": format!("node:ed25519:public:{}", hex::encode(seth_p2p::ed25519::public(&node))),
             "address": format!("127.0.0.1:{port}"),
             "evmrpc": format!("http://127.0.0.1:{}", port + 1),
-        }));
+        });
+        if let Some(scheme) = scheme {
+            let root = root::Key::from_seed(&seed(b"root", i));
+            member["pq_root_key"] = hex::encode(root.public()).into();
+            let cert = Cert::issue(&root, &validator, scheme, 0);
+            member["pq_hot_cert"] = hex::encode(cert.encode()).into();
+        }
+        members.push(member);
         // name, p2p port, RPC port, metrics port.
         writeln!(nodes, "v{i}\t{port}\t{}\t{}", port + 1, port + 2).unwrap();
     }
@@ -106,7 +122,10 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         let account = json!({"balance": "0x0", "nonce": "0x1", "storage": registry});
         alloc.insert(format!("{REGISTRY:#x}"), account);
     }
-    let autobahn = json!({"validators": members, "evm_chain_id": CHAIN_ID, "evm_alloc": alloc});
+    let mut autobahn = json!({"validators": members, "evm_chain_id": CHAIN_ID, "evm_alloc": alloc});
+    if let Some(name) = flags.get("consensus").filter(|_| scheme.is_some()) {
+        autobahn["pq_consensus"] = (*name).into();
+    }
     fs::write(dir.join("autobahn.json"), autobahn.to_string()).map_err(io)?;
 
     let now = SystemTime::now()

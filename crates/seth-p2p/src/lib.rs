@@ -7,6 +7,7 @@ pub mod ed25519;
 pub mod follow;
 pub mod giga;
 pub mod handshake;
+pub mod hot;
 pub mod mux;
 pub mod secret;
 pub mod serve;

@@ -16,6 +16,7 @@
 #   STEP_SECS    seconds per step                   (default 30)
 #   ACCOUNTS     sending accounts per step          (default 400)
 #   PQ_AUTH      account profile: mldsa44, slh128s  (default mldsa44)
+#   PQ_CONSENSUS committee signatures: mldsa87, mldsa65, classical (default mldsa87)
 #   BASELINE_REF the classical baseline             (default origin/main)
 #   PQ_RACE_DIR  where networks and logs go         (default target/pq-race)
 #
@@ -32,6 +33,7 @@ read -r -a rates <<<"${RATES:-250 500 1000 2000 4000}"
 step_secs=${STEP_SECS:-30}
 accounts=${ACCOUNTS:-400}
 pq_auth=${PQ_AUTH:-mldsa44}
+pq_consensus=${PQ_CONSENSUS:-mldsa87}
 baseline_ref=${BASELINE_REF:-origin/main}
 chain=PQRACE
 
@@ -85,18 +87,18 @@ read -r -a names <<<"$workloads"
 total=$((1 + ${#names[@]} * ${#rates[@]} * accounts))
 for variant in $variants; do
     if [ "$variant" = baseline ]; then
-        auth=classical
+        auth=classical consensus=classical
         [ -d "$work/baseline" ] || git worktree add --detach "$work/baseline" "$baseline_ref"
         (cd "$work/baseline" && CARGO_TARGET_DIR=$work/baseline-target cargo build --release --locked -p seth-follow)
         node=$work/baseline-target/release/seth-follow
     else
-        auth=$pq_auth
+        auth=$pq_auth consensus=$pq_consensus
         node=$root/target/release/seth-follow
     fi
     for n in $sizes; do
         net=$work/$variant-$n
         rm -rf "$net"
-        "$load" net --dir "$net" --validators "$n" --accounts "$total" --auth "$auth"
+        "$load" net --dir "$net" --validators "$n" --accounts "$total" --auth "$auth" --consensus "$consensus"
         start "$node" "$net"
         for i in "${!names[@]}"; do
             "$load" run --dir "$net" --workload "${names[$i]}" --auth "$auth" \

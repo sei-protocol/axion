@@ -1364,7 +1364,7 @@ fn validate_decoded(
             },
         ));
     }
-    if !matches!(tx.wire_type(), 0 | 1 | 2 | 4 | 0x70..=0x77) {
+    if !matches!(tx.wire_type(), 0 | 1 | 2 | 4 | 0x70..=0x74 | 0x76..=0x78) {
         return Err(invalid(
             index,
             &tx,
@@ -1390,6 +1390,10 @@ fn decode_tx(
 }
 
 fn check_fee_cap(tx: &DecodedTx, base_fee: u64) -> Result<(), BlockError> {
+    // A commitment or a reveal pays nothing: the bodies revealed do.
+    if matches!(tx.auth, Auth::Commit(_) | Auth::Reveal(_)) {
+        return Ok(());
+    }
     let fee_cap = tx.max_fee_per_gas();
     if fee_cap < u128::from(base_fee) {
         return Err(invalid(

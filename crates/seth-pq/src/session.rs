@@ -24,10 +24,10 @@ use crate::rlp::{self, List};
 use crate::sip5::{Binding, Fees, Mode};
 use crate::Spec;
 
-pub const SESSION_COMMIT_TX_TYPE: u8 = 0x75;
-pub const SESSION_REVEAL_TX_TYPE: u8 = 0x76;
+pub const SESSION_COMMIT_TX_TYPE: u8 = 0x76;
+pub const SESSION_REVEAL_TX_TYPE: u8 = 0x77;
 /// A revealed body as a road holds it once executed. Lanes never carry it.
-pub const SESSION_BODY_TX_TYPE: u8 = 0x77;
+pub const SESSION_BODY_TX_TYPE: u8 = 0x78;
 /// The selector of the registry call that opens a session.
 pub const SESSION_OPEN: [u8; 4] = [0x5e, 0x55, 0x00, 0x01];
 pub const SESSION_CHAIN_TAG: &[u8; 17] = b"SEI_SESS_CHAIN_V1";
@@ -1160,6 +1160,54 @@ mod tests {
 
     fn on(lane: u64, commit: Commit) -> Commit {
         Commit { lane, ..commit }
+    }
+
+    /// Fixed inputs, so another implementation can check its bytes: the
+    /// anchor, `k_3`, `h`, the tag, the admission tag and the hash executed.
+    #[test]
+    fn vectors() {
+        let domain = Domain {
+            chain_id: 1329,
+            sender: ALICE,
+            sid: 1,
+        };
+        let want = [
+            (
+                Hash::Blake3,
+                [
+                    "b9dd167260c1cd3ee087ff0b6ded7060de03e7b83db2d30f30587a0203981e70",
+                    "1edcebbb9bfb8baaca4323d55162824011a280f37954da0806feb66951a4ab33",
+                    "4f1eb59825d30103483e146b316adf5cf930345608555d0842399df0f5504354",
+                    "32c69962b65137118f8a957f2dd7fa41",
+                    "b750b79e902cb64f224f9c88515ed806",
+                    "3f84d2ccdd64956ad626c70e02aa7e0b7aa1d865b857c017f420fa09cbdce026",
+                ],
+            ),
+            (
+                Hash::Sha3,
+                [
+                    "65524c5a7172a498a314f3b49dbb832213d89340b8448e9ef4522825ccea3140",
+                    "40d2fa0b84b626b3ad9def9ec65f14116b8d82f3595469f2d4a46aca18be60e9",
+                    "4f98f732ec0b143d93401991c746301931861960994a3820576367f2f2cd2392",
+                    "1b69ac749866fab7d386c1c7c3c808d6",
+                    "142b47406026c7c91acafe06a941b5ff",
+                    "3f84d2ccdd64956ad626c70e02aa7e0b7aa1d865b857c017f420fa09cbdce026",
+                ],
+            ),
+        ];
+        for (hash, want) in want {
+            let chain = Chain::new(hash, domain, [7; 32], 8, 4);
+            let commit = chain.commit(3, &body(3));
+            let got = [
+                alloy_primitives::hex::encode(chain.anchor()),
+                alloy_primitives::hex::encode(chain.key(3)),
+                alloy_primitives::hex::encode(commit.h),
+                alloy_primitives::hex::encode(commit.mac),
+                alloy_primitives::hex::encode(admission_tag(&[9; 32], &commit.encode())),
+                alloy_primitives::hex::encode(executed_hash(ALICE, 1, 3, &body(3))),
+            ];
+            assert_eq!(got, want, "{hash:?}");
+        }
     }
 
     #[test]

@@ -3,12 +3,11 @@
 
 use std::io::Result;
 use std::path::Path;
-use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::invalid;
-use seth_giga::epochs::DEFAULT_EPOCH_LENGTH;
+use seth_giga::autobahn_params::AutobahnParams;
 
 /// `max_gas` when the genesis file has no `consensus_params`.
 const DEFAULT_MAX_GAS: i64 = 100_000_000;
@@ -26,11 +25,11 @@ pub struct Genesis {
 
 impl Genesis {
     pub fn read(path: &Path) -> Result<Self> {
-        let doc = serde_json::from_slice(&std::fs::read(path)?).map_err(invalid)?;
-        Self::parse(&doc)
+        Self::parse(&std::fs::read(path)?)
     }
 
-    fn parse(doc: &Value) -> Result<Self> {
+    fn parse(text: &[u8]) -> Result<Self> {
+        let doc: &Value = &serde_json::from_slice(text).map_err(invalid)?;
         let initial_height = match int(&doc["initial_height"], "initial_height")? {
             0 => 1,
             height => u64::try_from(height)
@@ -39,72 +38,7 @@ impl Genesis {
         Ok(Self {
             gas: GasLimits::parse(doc)?,
             initial_height,
-            autobahn: AutobahnParams::parse(&doc["autobahn"])?,
-        })
-    }
-}
-
-/// The `autobahn` section of a genesis file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AutobahnParams {
-    /// `min_road_block_interval`: the least time between two roads a member
-    /// takes part in, after a burst of five. Zero sets no limit.
-    pub min_road_block_interval: Duration,
-    /// `epoch_length`: the roads in each epoch, a quoted count where 0
-    /// selects the default.
-    pub epoch_length: u64,
-}
-
-impl AutobahnParams {
-    /// The parameters of a genesis file with no `autobahn` section.
-    const DEFAULT: Self = Self {
-        min_road_block_interval: Duration::ZERO,
-        epoch_length: DEFAULT_EPOCH_LENGTH,
-    };
-
-    /// Reads the section as sei-tendermint does, with each duration a quoted
-    /// count of nanoseconds.
-    fn parse(section: &Value) -> Result<Self> {
-        if section.is_null() {
-            return Ok(Self::DEFAULT);
-        }
-        let view_timeout = int(&section["view_timeout"], "view_timeout")?;
-        let interval = int(
-            &section["min_road_block_interval"],
-            "min_road_block_interval",
-        )?;
-        if view_timeout <= 0 {
-            return Err(invalid(format!(
-                "autobahn: view_timeout must be greater than 0, got {view_timeout}ns"
-            )));
-        }
-        if interval < 0 {
-            return Err(invalid(
-                "autobahn: min_road_block_interval must not be negative",
-            ));
-        }
-        if interval >= view_timeout {
-            return Err(invalid(
-                "autobahn: min_road_block_interval must be shorter than view_timeout",
-            ));
-        }
-        let epoch_length = match &section["epoch_length"] {
-            Value::Null => 0,
-            Value::String(s) => s
-                .parse()
-                .map_err(|_| invalid(format!("autobahn: epoch_length is not a uint64: {s}")))?,
-            v => {
-                return Err(invalid(format!(
-                    "autobahn: epoch_length must be a quoted uint64, got {v}"
-                )))
-            }
-        };
-        Ok(Self {
-            min_road_block_interval: Duration::from_nanos(interval as u64),
-            epoch_length: match epoch_length {
-                0 => DEFAULT_EPOCH_LENGTH,
-                n => n,
-            },
+            autobahn: AutobahnParams::parse(text).map_err(invalid)?,
         })
     }
 }
@@ -180,46 +114,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_epoch_length_as_sei_tendermint_does() {
-        let parse = |length: Value| {
-            let section = json!({"view_timeout": "2000000000", "epoch_length": length});
-            let p = Genesis::parse(&json!({ "autobahn": section })).ok()?;
-            Some(p.autobahn.epoch_length)
-        };
-        let default = Genesis::parse(&json!({})).unwrap().autobahn.epoch_length;
-        assert_eq!(default, DEFAULT_EPOCH_LENGTH);
-        assert_eq!(parse(Value::Null), Some(DEFAULT_EPOCH_LENGTH));
-        assert_eq!(parse(json!("0")), Some(DEFAULT_EPOCH_LENGTH));
-        assert_eq!(parse(json!("300")), Some(300));
-        assert_eq!(parse(json!(300)), None);
-        assert_eq!(parse(json!("-1")), None);
-    }
-
-    #[test]
     fn reads_autobahn_params_as_sei_tendermint_does() {
-        let parse = |section: Value| {
-            let p = Genesis::parse(&json!({ "autobahn": section })).ok()?;
-            Some(p.autobahn.min_road_block_interval.as_millis())
-        };
-        let ms = |v: u64, i: u64| {
-            json!({"view_timeout": (v * 1_000_000).to_string(),
-                   "min_road_block_interval": (i * 1_000_000).to_string()})
-        };
-        assert_eq!(parse(Value::Null), Some(0));
-        assert_eq!(parse(ms(2000, 100)), Some(100));
-        assert_eq!(parse(json!({"view_timeout": "2000000000"})), Some(0));
-        assert_eq!(parse(ms(2000, 2000)), None);
-        assert_eq!(parse(ms(0, 0)), None);
-        assert_eq!(parse(json!({"min_road_block_interval": "1"})), None);
-        let interval =
-            |i: Value| json!({"view_timeout": "2000000000", "min_road_block_interval": i});
-        assert_eq!(parse(interval(json!("-1"))), None);
-        assert_eq!(parse(interval(json!(1))), None);
+        let parse = |doc: Value| Genesis::parse(doc.to_string().as_bytes()).map(|g| g.autobahn);
+        let p = parse(json!({"autobahn": {"view_timeout": "2s", "epoch_length": "300"}})).unwrap();
+        assert_eq!((p.view_timeout.as_millis(), p.epoch_length), (2000, 300));
+        assert_eq!(parse(json!({})).unwrap(), AutobahnParams::default());
+        assert!(parse(json!({"autobahn": {"epoch_length": "0"}})).is_err());
     }
 
     #[test]
     fn reads_initial_height_as_sei_tendermint_does() {
-        let parse = |doc: Value| Genesis::parse(&doc).map(|g| g.initial_height).ok();
+        let parse = |doc: Value| {
+            Genesis::parse(doc.to_string().as_bytes())
+                .map(|g| g.initial_height)
+                .ok()
+        };
         assert_eq!(parse(json!({"initial_height": "5"})), Some(5));
         assert_eq!(parse(json!({"initial_height": "0"})), Some(1));
         assert_eq!(parse(json!({})), Some(1));

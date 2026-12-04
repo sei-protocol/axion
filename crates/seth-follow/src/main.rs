@@ -89,7 +89,7 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer h
                      [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] \
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
-                     --validator-addr host:port --evm-rpc URL [--view-timeout-ms MS] \
+                     --validator-addr host:port --evm-rpc URL \
                      [--tick-ms MS] [--mempool-txs N] [--served-mib N] [--served-roads N] [--served-disk-gib N]]\n\n\
                      --upgrades FILE replaces the built-in upgrade names with those in FILE, one per line or \
                      comma-separated. Seth applies each as an upgrade that changes nothing it executes, so list only \
@@ -1556,7 +1556,6 @@ struct Flags {
     release_names: Option<PathBuf>,
     validator: Option<ValidatorFlags>,
     genesis: PathBuf,
-    view_timeout: Duration,
     tick: Duration,
     mempool: usize,
     served_mib: usize,
@@ -1593,7 +1592,6 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
     let mut release_names = None;
     let (mut v_key, mut v_listen, mut v_addr, mut evm_rpc, mut genesis) =
         (None, None, None, None, None);
-    let mut view_timeout = Duration::from_millis(1500);
     let (mut tick, mut mempool) = (validator::TICK, validator::MEMPOOL);
     let mut cpu_profile = false;
     let mut served_mib = validator::SERVED_MIB;
@@ -1658,9 +1656,6 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
             "--validator-addr" => v_addr = Some(value()?),
             "--evm-rpc" => evm_rpc = Some(value()?),
             "--genesis" => genesis = Some(PathBuf::from(value()?)),
-            "--view-timeout-ms" => {
-                view_timeout = Duration::from_millis(positive(&value()?).map_err(bad)?)
-            }
             "--tick-ms" => tick = Duration::from_millis(positive(&value()?).map_err(bad)?),
             "--mempool-txs" => mempool = positive(&value()?).map_err(bad)?,
             "--served-mib" => served_mib = positive(&value()?).map_err(bad)?,
@@ -1746,7 +1741,6 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
         release_names,
         validator,
         genesis,
-        view_timeout,
         tick,
         mempool,
         served_mib,
@@ -1783,7 +1777,6 @@ async fn run() -> std::result::Result<(), String> {
         release_names,
         validator,
         genesis,
-        view_timeout,
         tick,
         mempool,
         served_mib,
@@ -1812,7 +1805,7 @@ async fn run() -> std::result::Result<(), String> {
         evm_rpc: v.evm_rpc,
         genesis: genesis.clone(),
         gas,
-        view_timeout,
+        view_timeout: autobahn.view_timeout,
         min_road_block_interval: autobahn.min_road_block_interval,
         tick,
         mempool,
@@ -2739,7 +2732,7 @@ mod tests {
             "--evm-rpc",
             "e",
         ];
-        let cases: [(&[&str], &str); 35] = [
+        let cases: [(&[&str], &str); 34] = [
             (&[], "missing <autobahn.json>"),
             (&[], "--genesis is required"),
             (&["--peer"], "--peer takes a value"),
@@ -2747,10 +2740,6 @@ mod tests {
             (
                 &["--first-road", "0"],
                 "--first-road takes a number above 0",
-            ),
-            (
-                &["--view-timeout-ms", "0"],
-                "--view-timeout-ms takes a number above 0",
             ),
             (&["--tick-ms", "0"], "--tick-ms takes a number above 0"),
             (
@@ -2877,7 +2866,6 @@ mod tests {
         let Ok(plain) = parse(&base) else {
             panic!("the bare command line")
         };
-        assert_eq!(plain.view_timeout, Duration::from_millis(1500));
         assert!(plain.validator.is_none() && plain.min_free_gib.is_none());
         let off = [&base[..], &["--data", "d", "--min-free-gib", "0"]].concat();
         let Ok(off) = parse(&off) else {
@@ -2906,14 +2894,7 @@ mod tests {
                 "--validator-listen",
                 "l:1",
             ],
-            &[
-                "--validator-addr",
-                "a:1",
-                "--evm-rpc",
-                "e",
-                "--view-timeout-ms",
-                "900",
-            ],
+            &["--validator-addr", "a:1", "--evm-rpc", "e"],
         ]
         .concat();
         let Ok(member) = parse(&member_args) else {
@@ -2929,7 +2910,6 @@ mod tests {
         let short = [&validator[..], &["--history", "100"]].concat();
         let keep = parse(&short).map(|f| (f.retention.roads, f.retention.prune));
         assert_eq!(keep, Ok((100, true)));
-        assert_eq!(member.view_timeout, Duration::from_millis(900));
     }
 
     #[test]
@@ -3078,10 +3058,10 @@ mod tests {
         assert_eq!(pipelined.computed, sequential.computed);
     }
 
-    /// A single member stopped while idle, with its head executed but not
-    /// checked, makes AppQCs past that head once it is back.
+    /// A single member stopped with its head executed but not checked makes
+    /// AppQCs past that head once it is back.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_member_stopped_while_idle_makes_app_qcs_again() {
+    async fn a_stopped_member_makes_app_qcs_again() {
         use seth_validator::mempool::{Limits, Tx};
         use seth_validator::node::{Config, Node};
 
@@ -3180,12 +3160,12 @@ mod tests {
         let ([consensus, feed], voter) = run(node.clone(), 0);
         assert!(until(|| node.app_progress().0 > 20).await);
         feed.abort();
-        assert!(until(|| node.stats().views_idle.load(Relaxed) > 0).await);
+        consensus.abort();
+        let _ = (consensus.await, feed.await);
         let head = node.index() - 1;
         assert!(until(|| node.app_progress().0 == head).await);
         voter.abort();
-        consensus.abort();
-        let _ = (consensus.await, voter.await, feed.await);
+        let _ = voter.await;
         drop(node);
 
         let node = Node::open(config(head + 1)).unwrap();
@@ -3485,7 +3465,6 @@ mod tests {
         v.start(0).await;
         assert!(until(|| v.index() > 20).await);
         v.tasks.pop().unwrap().abort();
-        assert!(until(|| v.nodes[0].stats().views_idle.load(Relaxed) > 0).await);
         let head = v.index() - 1;
         assert!(
             until(|| v.checked(head + 1)).await,

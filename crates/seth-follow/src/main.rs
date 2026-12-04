@@ -1018,13 +1018,17 @@ fn bulk_share(budget: usize, per: usize) -> usize {
 /// executes, unless `SETH_SEAL_THREADS` says otherwise.
 const CPUS_PER_SEAL_THREAD: usize = 8;
 
+fn seal_threads(budget: usize) -> usize {
+    bulk_share(budget, CPUS_PER_SEAL_THREAD)
+}
+
 fn sealer() -> std::result::Result<ThreadPool, String> {
     let threads = match env::var("SETH_SEAL_THREADS") {
         Ok(threads) => threads
             .parse::<NonZero<usize>>()
             .map_err(|e| format!("SETH_SEAL_THREADS: {e}"))?
             .get(),
-        Err(_) => bulk_share(cpus::budget(), CPUS_PER_SEAL_THREAD),
+        Err(_) => seal_threads(cpus::budget()),
     };
     METRICS.seal_threads.store(threads as u64, Relaxed);
     ThreadPoolBuilder::new()
@@ -1042,13 +1046,17 @@ fn sealer() -> std::result::Result<ThreadPool, String> {
 /// executing beside it.
 const CPUS_PER_RECOVER_THREAD: usize = 4;
 
+fn recover_threads(budget: usize) -> usize {
+    bulk_share(budget, CPUS_PER_RECOVER_THREAD)
+}
+
 fn recoverer() -> std::result::Result<Arc<ThreadPool>, String> {
     let threads = match env::var("SETH_RECOVER_THREADS") {
         Ok(threads) => threads
             .parse::<NonZero<usize>>()
             .map_err(|e| format!("SETH_RECOVER_THREADS: {e}"))?
             .get(),
-        Err(_) => bulk_share(cpus::budget(), CPUS_PER_RECOVER_THREAD),
+        Err(_) => recover_threads(cpus::budget()),
     };
     METRICS.recover_threads.store(threads as u64, Relaxed);
     ThreadPoolBuilder::new()
@@ -2958,12 +2966,14 @@ mod tests {
     }
 
     #[test]
-    fn sizes_the_sealer_apart_from_execution() {
+    fn sizes_bulk_pools_apart_from_execution() {
         let execution = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         let sealer = execution.install(sealer).unwrap();
+        assert_eq!(sealer.current_num_threads(), seal_threads(cpus::budget()));
+        let recoverer = execution.install(recoverer).unwrap();
         assert_eq!(
-            sealer.current_num_threads(),
-            bulk_share(cpus::budget(), CPUS_PER_SEAL_THREAD)
+            recoverer.current_num_threads(),
+            recover_threads(cpus::budget())
         );
     }
 
@@ -2984,6 +2994,8 @@ mod tests {
                 "{budget} CPUs, {per} per thread"
             );
         }
+        assert_eq!(seal_threads(64), 8);
+        assert_eq!(recover_threads(64), 16);
     }
 
     #[test]

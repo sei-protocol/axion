@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/seth-crypto",
+    "crates/seth-pq",
     "crates/seth-evm-tx",
     "crates/seth-lthash",
     "crates/seth-ordering",

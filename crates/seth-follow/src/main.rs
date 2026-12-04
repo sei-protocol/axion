@@ -32,6 +32,7 @@ use seth_giga::block::{
 use seth_giga::epochs::EpochParams;
 use seth_giga::governance;
 use seth_gov::upgrade;
+use seth_lthash::LtHash;
 use seth_p2p::autobahn::AppQc;
 use seth_p2p::follow::{skipped_road, Epochs, Follower, Genesis, RoadBlock};
 
@@ -52,6 +53,8 @@ use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::prelude::*;
 
 mod admission;
+#[cfg(test)]
+mod bench;
 mod changelog;
 mod cpus;
 mod disk;
@@ -73,7 +76,7 @@ mod validator;
 use admission::{Accounts, Gate, Published, Recovering, Senders};
 use genesis::Genesis as GenesisFile;
 use history::Road;
-use metrics::{Metrics, METRICS};
+use metrics::{Lap, Metrics, Step, METRICS};
 use recorder::Recorder;
 use storage::{Backend, Retention, Store};
 
@@ -240,6 +243,9 @@ struct Chain {
     /// The checked road of the last finished save.
     saved_checked: u64,
     saving: Option<Saving>,
+    /// A save frozen at a snapshot's road while another ran, which starts
+    /// as that one finishes.
+    queued: Option<Frozen>,
     /// Set from when road `next` does not execute until the follow loop has
     /// saved the chain before it halts.
     save_before_halt: bool,
@@ -263,6 +269,8 @@ struct Chain {
     recoverer: Arc<ThreadPool>,
     /// Submissions waiting for `recoverer` to recover their senders.
     recovering: Arc<Recovering>,
+    /// The saved rows the state reads through, for decoding to read ahead.
+    saved_rows: SavedRows,
 }
 
 /// The EVM RPC of each member, by validator key.
@@ -317,17 +325,25 @@ impl Chain {
                 let next = self.sealer.in_place_scope(|scope| {
                     scope.spawn(|_| accounts = Some(Accounts::of(plan.pending())));
                     Planned::of(next, |next| {
-                        let ((seal, sealing), (next, planning)) = seal_and_plan(
-                            &*self.engine,
-                            &self.sealer,
-                            &self.state,
-                            &self.network,
-                            &self.tip,
-                            &plan,
-                            next,
-                        );
+                        let ((seal, sealing, sealed_at), (next, planning, planned_at)) =
+                            seal_and_plan(
+                                &*self.engine,
+                                &self.sealer,
+                                &self.state,
+                                &self.network,
+                                &self.tip,
+                                &plan,
+                                next,
+                            );
                         Metrics::add_nanos(&METRICS.seal_nanos, sealing);
                         Metrics::add_nanos(&METRICS.plan_nanos, planning);
+                        let waited = sealed_at.abs_diff(planned_at);
+                        let waiting = if sealed_at > planned_at {
+                            &METRICS.plan_seal_wait_nanos
+                        } else {
+                            &METRICS.seal_plan_wait_nanos
+                        };
+                        Metrics::add_nanos(waiting, waited);
                         sealed = Some(seal);
                         next
                     })
@@ -650,19 +666,30 @@ impl Chain {
     /// Starts saving the state to `--data`, if set, with the roads not yet
     /// checked, unless a save is running. Execution goes on meanwhile.
     fn start_save(&mut self) {
-        let Some(store) = &self.store else {
-            return;
-        };
-        if self.saving.is_some() {
-            return;
+        if self.saving.is_none() {
+            if let Some(frozen) = self.freeze_save() {
+                self.spawn_save(frozen);
+            }
         }
-        let (store, at) = (store.clone(), (self.next, self.checked, self.tip));
-        let (recorder, validator) = (self.recorder.clone(), self.validator.clone());
+    }
+
+    /// Saves the state as it is now, at once or as soon as the running save
+    /// finishes, so a snapshot of this road never waits for that save.
+    fn start_snapshot_save(&mut self) {
+        match self.saving {
+            None => self.start_save(),
+            Some(_) => self.queued = self.freeze_save(),
+        }
+    }
+
+    /// Freezes the state for a save, if the chain has a store.
+    fn freeze_save(&mut self) -> Option<Frozen> {
+        self.store.as_ref()?;
         // A validator may save as checked only the roads whose AppQCs it has
         // on disk, as a restart re-votes only the roads after the checked one.
         // Roads before the hashes kept can't be voted again, so stay checked.
         let kept = self.computed.keys().next().map_or(self.checked, |r| r - 1);
-        let floor = if validator.is_some() {
+        let floor = if self.validator.is_some() {
             kept.min(self.checked)
         } else {
             self.checked
@@ -674,6 +701,31 @@ impl Chain {
         let lattice = self.state.lattice().clone();
         let layer = self.state.freeze();
         self.published.reset(&self.state, self.next);
+        Some(Frozen {
+            layer,
+            at: (self.next, self.checked, self.tip),
+            floor,
+            unchecked,
+            lattice,
+        })
+    }
+
+    /// Starts writing `frozen` beside execution. A frozen layer reads
+    /// through the one frozen before it, so it starts only once that one's
+    /// save finished.
+    fn spawn_save(&mut self, frozen: Frozen) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let (recorder, validator) = (self.recorder.clone(), self.validator.clone());
+        let Frozen {
+            layer,
+            at,
+            floor,
+            unchecked,
+            lattice,
+        } = frozen;
+        let road = at.0 - 1;
         let frozen = layer.clone();
         let done = priority::spawn("save", move || {
             let (next, mut checked, tip) = at;
@@ -700,14 +752,14 @@ impl Chain {
         });
         self.saving = Some(Saving {
             layer,
-            road: self.next - 1,
+            road,
             started: Instant::now(),
             done,
         });
     }
 
     /// Moves the state onto the rows a finished save wrote, first waiting
-    /// for a running one if `wait`.
+    /// for a running one if `wait`, then starts the save queued behind it.
     fn finish_save(&mut self, wait: bool) -> std::result::Result<(), Halt> {
         if !wait && !self.saving.as_ref().is_some_and(|s| s.done.is_finished()) {
             return Ok(());
@@ -724,6 +776,10 @@ impl Chain {
             s.saved(saving.road, &base);
             s.poll(self.checked);
         }
+        *self
+            .saved_rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(base.clone());
         self.published.unfreeze(&saving.layer, base.clone());
         self.state.unfreeze(&saving.layer, base);
         Metrics::add_nanos(&METRICS.save_nanos, saving.started.elapsed());
@@ -733,6 +789,9 @@ impl Chain {
         // The layer holds every row the save wrote; freeing them would hold
         // the chain for tens of milliseconds.
         priority::spawn("drop-layer", move || drop(saving.layer));
+        if let Some(frozen) = self.queued.take() {
+            self.spawn_save(frozen);
+        }
         Ok(())
     }
 
@@ -743,6 +802,16 @@ impl Chain {
         self.start_save();
         self.finish_save(true)
     }
+}
+
+/// The state frozen for a save: the rows changed since the save before it,
+/// the head as of the freeze, and the roads not yet checked then.
+struct Frozen {
+    layer: Arc<Layer>,
+    at: (u64, u64, Tip),
+    floor: u64,
+    unchecked: Vec<(u64, Computed)>,
+    lattice: LtHash,
 }
 
 /// A save of the state up to `road`, writing `layer` beside execution.
@@ -844,10 +913,15 @@ async fn decode_roads<E: Epochs + Send + 'static>(
     snapshot_every: Option<u64>,
     senders: Arc<Senders>,
     recoverer: Arc<ThreadPool>,
+    saved_rows: SavedRows,
     roads: mpsc::Sender<Result<Fetched>>,
 ) {
     loop {
+        let started = Instant::now();
         let fetched = tokio::time::timeout(STALL, follower.next()).await;
+        let arrived = follower.arrived().unwrap_or(started);
+        Metrics::add_nanos(&METRICS.decode_road_wait_nanos, arrived - started);
+        Metrics::add_nanos(&METRICS.decode_blocks_wait_nanos, arrived.elapsed());
         let block = match fetched {
             Ok(road) => road.and_then(|road| {
                 let index = road.road.index();
@@ -867,12 +941,25 @@ async fn decode_roads<E: Epochs + Send + 'static>(
         let decoded = match block {
             Ok((block, proving, created, span)) => {
                 let (network, senders) = (network.clone(), senders.clone());
-                let recoverer = recoverer.clone();
+                let (recoverer, saved_rows) = (recoverer.clone(), saved_rows.clone());
+                let queue = roads.clone();
                 let decoded = tokio::task::spawn_blocking(move || {
                     let _span = span.entered();
                     let started = Instant::now();
                     let take = |hash: &[u8; 32]| senders.take(hash);
                     let decoded = decode_apart(&recoverer, &network, block, &take);
+                    // With no decoded road queued, execution waits on decoding,
+                    // so reading ahead would only take recovering threads from
+                    // the next road.
+                    let ahead = queue.capacity() < queue.max_capacity();
+                    let saved = saved_rows
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone()
+                        .filter(|_| ahead);
+                    if let Some(rows) = saved {
+                        read_ahead(&recoverer, &*rows, &decoded);
+                    }
                     Metrics::add_nanos(&METRICS.decode_nanos, started.elapsed());
                     decoded
                 });
@@ -884,7 +971,10 @@ async fn decode_roads<E: Epochs + Send + 'static>(
             Err(e) => Err(e),
         };
         let failed = decoded.is_err();
-        if roads.send(decoded).await.is_err() || failed {
+        let started = Instant::now();
+        let sent = roads.send(decoded).await;
+        Metrics::add_nanos(&METRICS.decode_room_wait_nanos, started.elapsed());
+        if sent.is_err() || failed {
             return;
         }
     }
@@ -964,6 +1054,27 @@ fn recoverer() -> std::result::Result<Arc<ThreadPool>, String> {
         .build()
         .map(Arc::new)
         .map_err(|e| format!("recovering threads: {e}"))
+}
+
+/// The saved rows a state reads through, once a save or a restart has put
+/// them under it.
+type SavedRows = Arc<Mutex<Option<Arc<dyn Rows>>>>;
+
+/// Reads the account and code rows of `road`'s senders and recipients from
+/// `rows` on `recoverer`, so the saved rows keep them in memory before the
+/// road executes and its execution does not wait on the disk for them.
+fn read_ahead(recoverer: &ThreadPool, rows: &dyn Rows, road: &Decoded) {
+    use rayon::prelude::*;
+    use seth_state_layout::flat::{account_row_key, code_row_key};
+    recoverer.install(|| {
+        road.txs().par_iter().for_each(|tx| {
+            for address in std::iter::once(tx.sender).chain(tx.to()) {
+                // A row that fails to read here fails again when execution reads it.
+                let _ = rows.get(&account_row_key(&address));
+                let _ = rows.get(&code_row_key(&address));
+            }
+        })
+    });
 }
 
 /// Roads' leftovers the drop thread may fall behind by.
@@ -1073,7 +1184,7 @@ impl seth_rpc::Chain for Chain {
 
     fn block(&self, number: u64) -> Option<BlockRef<'_>> {
         match &self.head {
-            Some(head) if head.number == number => Some(BlockRef::Borrowed(head)),
+            Some(head) if head.number == number => Some(BlockRef::Shared(head.clone())),
             _ => self
                 .recent(|recorder| recorder.road(number))
                 .or_else(|| self.history(|road| road.number == number, |store| store.road(number))),
@@ -1768,6 +1879,7 @@ async fn run() -> std::result::Result<(), String> {
         saved: first_road - 1,
         saved_checked: first_road - 1,
         saving: None,
+        queued: None,
         save_before_halt: false,
         history: retention.roads,
         validator: None,
@@ -1778,6 +1890,7 @@ async fn run() -> std::result::Result<(), String> {
         sealer: sealer()?,
         recovering: Recovering::new(recoverer.clone()),
         recoverer,
+        saved_rows: SavedRows::default(),
     };
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
@@ -1819,6 +1932,7 @@ async fn run() -> std::result::Result<(), String> {
             .map_err(|e| at(&e))?;
         chain.epochs = Registry::open(genesis, Some(dir)).map_err(|e| at(&e))?;
         chain.resume(&*store).map_err(|e| at(&e))?;
+        chain.saved_rows = Arc::new(Mutex::new(chain.state.base().cloned()));
         chain.record_epochs().map_err(|e| at(&e))?;
         chain.saved_checked = chain.checked;
         chain.epochs.check(chain.checked + 1).map_err(|e| at(&e))?;
@@ -1994,14 +2108,16 @@ async fn done_by<T: Send + 'static>(
 /// cut short, as a kill would, and none starts past it; the restart then
 /// resumes from the last save that finished.
 async fn save_head(rpc: &Rpc<Chain>, deadline: Option<Instant>) -> std::result::Result<(), Halt> {
-    if !save_done(rpc, deadline).await {
-        let road = rpc.chain().next - 1;
-        warn!(road, "stopping before the running save finished");
-        return Ok(());
+    while rpc.chain().saving.is_some() {
+        if !save_done(rpc, deadline).await {
+            let road = rpc.chain().next - 1;
+            warn!(road, "stopping before the running save finished");
+            return Ok(());
+        }
+        rpc.chain_mut().finish_save(true)?;
     }
     {
         let mut chain = rpc.chain_mut();
-        chain.finish_save(true)?;
         if chain.store.is_none() || chain.next <= chain.saved + 1 {
             return Ok(());
         }
@@ -2040,10 +2156,14 @@ async fn after_saving<T>(rpc: &Rpc<Chain>, halted: T) -> T {
     halted
 }
 
-/// Waits for a running save, then moves the state onto the rows it wrote.
+/// Waits for the running save and any queued behind it, then moves the
+/// state onto the rows they wrote.
 async fn finish_saving(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
-    save_done(rpc, None).await;
-    rpc.chain_mut().finish_save(true)
+    while rpc.chain().saving.is_some() {
+        save_done(rpc, None).await;
+        rpc.chain_mut().finish_save(true)?;
+    }
+    Ok(())
 }
 
 /// Waits for a running save to finish, or until `deadline`, without holding
@@ -2299,21 +2419,25 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             .map_err(|_| Error::new(ErrorKind::TimedOut, "no FullCommitQC stream"))??;
         let follower = follower.with_others(others);
         let (roads_tx, mut roads) = mpsc::channel(DECODED_AHEAD);
-        let (network, every, senders, recoverer) = {
+        let (network, every, senders, recoverer, saved_rows) = {
             let chain = rpc.chain();
             (
                 chain.network.clone(),
                 chain.snapshots.as_ref().map(|s| s.every()),
                 chain.senders.clone(),
                 chain.recoverer.clone(),
+                chain.saved_rows.clone(),
             )
         };
-        let decoding = decode_roads(follower, network, every, senders, recoverer, roads_tx);
+        let decoding = decode_roads(
+            follower, network, every, senders, recoverer, saved_rows, roads_tx,
+        );
         let _decoding = Aborting(tokio::spawn(decoding));
         let (mut logged, mut logged_road) = (Instant::now(), next);
         // The road executed ahead on the state the last one left, and the
         // error that the stream ended with after it.
         let (mut ahead, mut failed) = (None, None);
+        let mut lap = Lap::start();
         // When the lane blocks of each road fetched and not yet executed were
         // created, in road order.
         let mut executing = VecDeque::new();
@@ -2328,6 +2452,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             };
             if awaits {
                 await_app_qc(rpc, &mut rx).await?;
+                lap.step(Step::AppQc);
                 continue;
             }
             let planned = match ahead.take() {
@@ -2353,8 +2478,11 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                         METRICS.unserved_road.store(0, Relaxed);
                     }
                     let road = road.ok_or_else(|| invalid("road stream ended"))??;
+                    lap.step(Step::Input);
                     let road = keep_proving(rpc, road, &mut executing);
-                    rpc.chain().plan(road)
+                    let planned = rpc.chain().plan(road);
+                    lap.step(Step::Plan);
+                    planned
                 }
             };
             // A road already decoded executes while this one is hashed; one
@@ -2368,6 +2496,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                 Err(_) => None,
             };
             let (sealed, next) = rpc.chain().seal(planned, next);
+            lap.step(Step::Seal);
             ahead = next;
             let halted = 'extend: {
                 let mut chain = rpc.chain_mut();
@@ -2408,6 +2537,7 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             if let Some(halt) = halted {
                 return Err(save_and_halt(rpc, halt).await);
             }
+            lap.step(Step::Extend);
             let record = {
                 let chain = rpc.chain();
                 chain.hand_off()?;
@@ -2419,25 +2549,28 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
                     .push(road, keep_from)
                     .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
             }
+            lap.step(Step::Record);
             // The save covers the head, so it starts once the head is recorded.
-            // A snapshot needs a save of its own road, so it waits for a
-            // running one first, without holding RPC readers up.
+            // A snapshot needs a save of its own road, which queues behind a
+            // running save. Only a second snapshot due before that one
+            // finishes waits, without holding RPC readers up.
             while {
                 let chain = rpc.chain();
-                chain.snapshot_due() && chain.saving.as_ref().is_some_and(|s| !s.done.is_finished())
+                chain.snapshot_due() && chain.queued.is_some()
             } {
                 tokio::time::sleep(SAVE_POLL).await;
+                rpc.chain_mut().finish_save(false)?;
             }
             {
                 let mut chain = rpc.chain_mut();
                 if chain.snapshot_due() {
-                    chain.finish_save(true)?;
-                    chain.start_save();
+                    chain.start_snapshot_save();
                 } else if chain.save_due() {
                     chain.start_save();
                 }
             }
             rpc.announce();
+            lap.step(Step::Save);
         }
     }
     .await;
@@ -3450,9 +3583,11 @@ mod tests {
             sealer: sealer().unwrap(),
             recovering: Recovering::new(recoverer.clone()),
             recoverer,
+            saved_rows: SavedRows::default(),
             saved: 0,
             saved_checked: 0,
             saving: None,
+            queued: None,
             save_before_halt: false,
             history: HISTORY,
         }
@@ -3562,6 +3697,54 @@ mod tests {
         assert!(changes().await.is_err());
         assert_eq!(changes().await.unwrap(), held);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    use seth_executor::Row;
+
+    /// Rows that record the keys read from them and hold none.
+    #[derive(Default)]
+    struct ReadKeys(Mutex<Vec<Vec<u8>>>);
+
+    impl Rows for ReadKeys {
+        fn get(&self, key: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
+            self.0.lock().unwrap().push(key.to_vec());
+            Ok(None)
+        }
+
+        fn prefixed(&self, _: &[u8]) -> std::result::Result<Vec<(Vec<u8>, Row)>, StateReadError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn reads_ahead_the_rows_of_senders_and_recipients() {
+        let key = k256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+        let block = Block {
+            height: 1,
+            timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
+            prevrandao: [0; 32],
+            hash: [9; 32],
+            txs: vec![transfer(&key, 0)],
+        };
+        let road = decode(&Network::giga_testnet_0(1), block);
+        let rows = ReadKeys::default();
+        read_ahead(&recoverer().unwrap(), &rows, &road);
+
+        let mut read = rows.0.into_inner().unwrap();
+        read.sort();
+        let sender = road.txs()[0].sender;
+        let mut want = [sender, [0; 20]]
+            .iter()
+            .flat_map(|a| {
+                [
+                    flat::account_row_key(a).to_vec(),
+                    flat::code_row_key(a).to_vec(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        want.sort();
+        assert_eq!(read, want);
     }
 
     /// A transfer of nothing to address zero that `key` signs.
@@ -4465,6 +4648,52 @@ mod tests {
         stop.await.unwrap().unwrap();
         assert_eq!(store.load().unwrap().unwrap().0, head);
         drop(rpc);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn queues_a_snapshot_save_behind_a_running_one() {
+        let dir = env::temp_dir().join(format!("seth-follow-queued-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir, Retention::ALL).unwrap());
+        let (release, held) = std::sync::mpsc::channel();
+        let recorder = Arc::new(Recorder::spawn(Arc::new(Held(Mutex::new(held))), true));
+        let mut chain = chain();
+        chain.store = Some(store.clone());
+        chain.recorder = Some(recorder.clone());
+        let snapshots = dir.join("snapshots");
+        let every = 10;
+        let producer =
+            snapshot::Producer::new(snapshots, "test".into(), every, (1, DEFAULT_EPOCH_LENGTH));
+        chain.snapshots = Some(producer.unwrap());
+        recorder.push(Arc::new(road(chain.next - 1)), 0).unwrap();
+        chain.start_save();
+        let writes = [Write {
+            key: balance_key(&[1; 20]).to_vec(),
+            value: Some([1; 32].to_vec()),
+        }];
+        let mut want = FlatState::new();
+        want.apply(chain.next, &writes).unwrap();
+        chain.state.apply(chain.next, &writes).unwrap();
+        chain.next = every + 1;
+        assert!(chain.snapshot_due());
+        chain.start_snapshot_save();
+        assert!(
+            chain.queued.is_some(),
+            "the snapshot waited for the running save"
+        );
+        drop(release);
+        chain.finish_save(true).unwrap();
+        assert!(chain.saving.is_some(), "the snapshot's save did not start");
+        chain.finish_save(true).unwrap();
+        assert_eq!(chain.saved, every);
+        assert!(!chain.snapshot_due());
+        assert_eq!(store.load().unwrap().unwrap().0, every + 1);
+        assert!(chain.state.is_empty());
+        let key = flat::physical_key("evm", &writes[0].key).1;
+        assert_eq!(chain.state.row(&key).unwrap(), want.row(&key).unwrap());
+        drop((chain, recorder));
         fs::remove_dir_all(&dir).unwrap();
     }
 

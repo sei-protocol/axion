@@ -12,6 +12,7 @@ use seth_executor::{
 use seth_gov::Governance;
 use seth_ordering::{order, Ordered, Removed, TxMeta};
 use seth_state_layout::flat::{physical_key, value_header, Write};
+use seth_state_layout::storage_key;
 use seth_types::BlockContext;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -24,7 +25,7 @@ use crate::cursor::{
     cursor_base_fees, cursor_value, legacy_hash, CHAIN_ID_KEY, CURSOR_KEY, CURSOR_STORE,
     GENESIS_ALLOC_KEY,
 };
-use crate::epochs::{EpochParams, EPOCH_KEY, EPOCH_STORE};
+use crate::epochs::{EpochError, EpochParams, EPOCH_KEY, EPOCH_STORE};
 
 /// The balance an account with no state reads as on giga-testnet-0.
 pub fn missing_account_balance() -> U256 {
@@ -323,7 +324,9 @@ fn plan_on(
     }
     let epochs: Vec<Write> = match &network.epochs {
         Some(params) => params
-            .row_on(state, block.height)
+            .row_on(state, block.height, |slot| {
+                staking_storage_after(state, &planned.writes, slot)
+            })
             .map_err(|e| internal(e.to_string()))?
             .map(|row| Write {
                 key: EPOCH_KEY.to_vec(),
@@ -351,6 +354,29 @@ fn plan_on(
         pending,
         removed,
     })
+}
+
+/// The staking address's storage `slot` once the block whose EVM writes are
+/// `writes` has executed on `state`.
+fn staking_storage_after(
+    state: View<'_>,
+    writes: &[Write],
+    slot: U256,
+) -> Result<U256, EpochError> {
+    let address = seth_gov::staking::ADDRESS.into_array();
+    let slot = slot.to_be_bytes::<32>();
+    let key = storage_key(&address, &slot);
+    let value = match writes.iter().rev().find(|w| w.key[..] == key[..]) {
+        Some(write) => write.value.as_deref().map_or([0; 32], |v| {
+            let mut word = [0; 32];
+            word[32 - v.len().min(32)..].copy_from_slice(&v[v.len().saturating_sub(32)..]);
+            word
+        }),
+        None => state
+            .storage(&address, &slot)
+            .map_err(|e| EpochError::from(e.to_string()))?,
+    };
+    Ok(U256::from_be_bytes(value))
 }
 
 /// Moves `txs[order[k]]` to position `k` in place and drops every position
@@ -693,7 +719,7 @@ mod tests {
         }
     }
 
-    /// Blocks run by sei-chain's EVM-only app (e57194e36) with the default
+    /// Blocks run by sei-chain's EVM-only app (c81203dc7) with the default
     /// storage config and epochs of 1000 roads, starting from InitChain at
     /// height 1: two transfers in reverse nonce order, a transfer whose nonce
     /// is stale, a create that writes storage and logs, a call that fails, and
@@ -750,7 +776,7 @@ mod tests {
         check(&network, expected);
     }
 
-    /// App hashes of blocks run by sei-chain's EVM-only app (e57194e36) from
+    /// App hashes of blocks run by sei-chain's EVM-only app (c81203dc7) from
     /// InitChain at height 1, with epochs of 1000 roads and an `evm_alloc` of 2^70 wei for the test
     /// signer and 7 wei for 0x…02: a transfer from the signer beside one from
     /// an account the alloc does not fund, another transfer, and an empty
@@ -861,7 +887,7 @@ mod tests {
     /// hashes.
     type Expected<'a> = (Vec<Vec<u8>>, &'a str, &'a str, &'a str, &'a str, &'a str);
 
-    /// Empty blocks run by sei-chain's EVM-only app (e57194e36) from
+    /// Empty blocks run by sei-chain's EVM-only app (c81203dc7) from
     /// InitChain at height 1, with two validators of weight 1 and epochs of
     /// 3 roads: roads 1, 3 and 6 write the epoch registry row.
     #[test]

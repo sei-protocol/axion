@@ -89,6 +89,8 @@ struct StreamState {
     send_end: u64,
     send_buf_begin: u64,
     closed_local: bool,
+    /// The local CLOSE frame has left the send queue.
+    close_sent: bool,
     closed_remote: bool,
     /// The [`Stream`] handle is gone, so nothing will read what is left.
     dropped: bool,
@@ -134,7 +136,7 @@ impl Inner {
         let Some(s) = self.streams.get(&id) else {
             return;
         };
-        if !(s.closed_local && s.closed_remote) {
+        if !(s.close_sent && s.closed_remote) {
             return;
         }
         let kind = s.kind;
@@ -148,6 +150,22 @@ impl Inner {
             &mut self.accepts_left
         };
         *left.entry(kind).or_default() += 1;
+    }
+
+    /// Records that `f` left the send queue. A stream reusing a slot freed here
+    /// is written in a later batch, so the peer sees this CLOSE first.
+    fn sent(&mut self, f: &Frame) {
+        let id = f.header.id;
+        let Some(s) = self.streams.get_mut(&id) else {
+            return;
+        };
+        if f.header.msg_end == Some(true) {
+            s.send_buf_begin += 1;
+        }
+        if f.header.close == Some(true) {
+            s.close_sent = true;
+            self.try_prune(id);
+        }
     }
 
     /// Takes the next frame of stream `id`, splitting payloads above `frame_size`.
@@ -418,15 +436,7 @@ impl Mux {
                         .map(|id| inner.pop(id, self.0.cfg.frame_size))
                         .collect();
                     for f in &frames {
-                        let id = f.header.id;
-                        if f.header.msg_end == Some(true) {
-                            if let Some(s) = inner.streams.get_mut(&id) {
-                                s.send_buf_begin += 1;
-                            }
-                        }
-                        if f.header.close == Some(true) {
-                            inner.try_prune(id);
-                        }
+                        inner.sent(f);
                     }
                     Some(Ok((frames, inner.queue.is_empty())))
                 })
@@ -754,6 +764,28 @@ mod tests {
         };
         assert!(client.recv_header(c.id, &open, 0).is_err());
         assert_eq!(c.recv().await.unwrap(), b"unread");
+    }
+
+    #[test]
+    fn frees_a_stream_slot_only_after_its_close_is_sent() {
+        let mut inner = Inner::default();
+        inner.connects_left.insert(7, 0);
+        inner.streams.insert(
+            0,
+            StreamState {
+                kind: 7,
+                closed_local: true,
+                closed_remote: true,
+                ..Default::default()
+            },
+        );
+        inner.frame(0).header.close = Some(true);
+        inner.try_prune(0);
+        assert!(inner.streams.contains_key(&0), "close still queued");
+        let f = inner.pop(0, 1);
+        inner.sent(&f);
+        assert!(inner.streams.is_empty());
+        assert_eq!(inner.connects_left[&7], 1);
     }
 
     #[test]

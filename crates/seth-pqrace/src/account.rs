@@ -4,7 +4,7 @@ use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use k256::ecdsa::SigningKey;
-use seth_pq::mac::{self, MacSetupTx, MacTx};
+use seth_pq::mac::{self, MacSetupTx, MacTx, Ratchet};
 use seth_pq::registry::REGISTRY;
 use seth_pq::session;
 use seth_pq::sip5::{Fees, NewKey, PqAuthTx, PqSigner, SetPqKeyTx, SOLO};
@@ -19,7 +19,7 @@ pub struct Account {
     pub address: Address,
     pq: Option<PqSigner>,
     /// The tag key it shares with each validator.
-    pub tag_keys: Vec<[u8; 32]>,
+    pub tag_keys: Vec<Ratchet>,
     index: u64,
     pub nonce: u64,
 }
@@ -139,20 +139,29 @@ impl Account {
     }
 
     /// Opts in to the MAC fast path of the committee with the `kem` keys,
-    /// keeping the tag keys the setup encapsulates.
-    pub fn mac_setup(&mut self, committee_id: [u8; 32], kem: &[Vec<u8>]) -> Vec<u8> {
+    /// or exchanges keys with it anew, in a setup that is to execute in
+    /// `epoch`. Keeps the tag keys the setup encapsulates, which ratchet if
+    /// `ratchet_epochs` is not zero.
+    pub fn mac_setup(
+        &mut self,
+        committee_id: [u8; 32],
+        kem: &[Vec<u8>],
+        (epoch, ratchet_epochs): (u64, u64),
+    ) -> Vec<u8> {
         let mut ciphertexts = Vec::new();
-        self.tag_keys.clear();
+        let before = std::mem::take(&mut self.tag_keys);
         for (validator, kem) in kem.iter().enumerate() {
             let m = [
                 &seed("pqrace-mac", self.index)[..],
                 &committee_id,
                 &[validator as u8],
+                &self.nonce.to_be_bytes(),
             ];
             let made = mac::encapsulate(kem, &keccak256(m.concat()).0);
             let (ciphertext, key) = made.expect("a validator's KEM key");
             ciphertexts.push(ciphertext.into());
-            self.tag_keys.push(key);
+            let ratchet = Ratchet::mix(before.get(validator), &key, epoch, ratchet_epochs);
+            self.tag_keys.push(ratchet);
         }
         let mut tx = MacSetupTx {
             fees: fees(self.nonce, 400_000 + 20_000 * kem.len() as u64),
@@ -169,7 +178,15 @@ impl Account {
     }
 
     /// A MAC transaction, with a tag for each validator, and its hash.
-    pub fn mac(&self, call: &Call, epoch: u64, valid_until: u64, bits: u16) -> (Vec<u8>, B256) {
+    pub fn mac(
+        &mut self,
+        call: &Call,
+        (epoch, ratchet_epochs): (u64, u64),
+        valid_until: u64,
+        bits: u16,
+    ) -> (Vec<u8>, B256) {
+        let keys = self.tag_keys.iter_mut();
+        let keys: Option<Vec<[u8; 32]>> = keys.map(|key| key.key(epoch, ratchet_epochs)).collect();
         let tx = MacTx {
             fees: fees(self.nonce, call.gas),
             to: call.to,
@@ -179,7 +196,7 @@ impl Account {
             valid_until,
             ..Default::default()
         };
-        let tx = tx.tagged(&self.tag_keys, bits);
+        let tx = tx.tagged(&keys.expect("tag keys for the epoch"), bits);
         (tx.encode(), tx.transcript())
     }
 

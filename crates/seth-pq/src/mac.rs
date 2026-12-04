@@ -10,6 +10,7 @@
 //! account can spend from it, up to its caps.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use alloy_eips::eip2930::AccessList;
@@ -31,6 +32,11 @@ pub const KEM_KEY_LEN: usize = 1184;
 pub const MAX_BUNDLE_TXS: usize = 4096;
 const REPORT_DOMAIN: &[u8] = b"SEI_MAC_REPORT_V1";
 const KEM_SEED_DOMAIN: &str = "SEI_MAC_KEM_SEED_V1";
+/// The most steps a ratchet takes at once.
+const MAX_RATCHET_STEPS: u64 = 1 << 16;
+const RATCHET_MIX_DOMAIN: &str = "SEI_MAC_RATCHET_MIX_V1";
+const RATCHET_STEP_DOMAIN: &str = "SEI_MAC_RATCHET_STEP_V1";
+const RATCHET_TAG_DOMAIN: &str = "SEI_MAC_RATCHET_TAG_V1";
 
 /// Why a MAC transaction is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -524,7 +530,7 @@ impl Column {
         for (position, (sender, inner, claimed)) in self.entries.iter().enumerate() {
             let tr = transcript(sender, inner);
             let right = !refuse(sender, &tr)
-                && tag_key(sender, &profile.committee_id)
+                && tag_key(sender, &profile.committee_id, self.epoch)
                     .is_some_and(|key| tags_equal(&tag(&key, &tr, profile.tag_bits), claimed));
             if !right {
                 rejected.push(position as u16);
@@ -781,24 +787,100 @@ struct Keystore {
     keys: Mutex<HashMap<Address, Held>>,
 }
 
-/// An account's tag key: the committee it is for, and the key.
-type Held = ([u8; 32], [u8; 32]);
+/// An account's tag key: the committee it is for, and the key's ratchet.
+type Held = ([u8; 32], Ratchet);
 
 static KEYSTORE: OnceLock<Keystore> = OnceLock::new();
+/// The epochs a key exchange serves when tag keys ratchet, zero when they
+/// do not.
+static RATCHET_EPOCHS: AtomicU64 = AtomicU64::new(0);
+
+/// A tag key that changes every epoch. Each epoch's key comes from the one
+/// before it by a one-way step, so that a key says nothing of earlier ones,
+/// and a key exchange is mixed in every `k` epochs, so that a leaked key
+/// says nothing of those after the next exchange. With `k` zero the key is
+/// the exchanged secret, for as long as the committee lasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ratchet {
+    chain: [u8; 32],
+    /// The epoch `chain` is at.
+    epoch: u64,
+    /// The epoch of the last key exchange.
+    mixed: u64,
+}
+
+impl Ratchet {
+    /// Mixes the secret `shared`, exchanged in `epoch`, into the ratchet the
+    /// account held before, if any, stepped to that epoch.
+    pub fn mix(before: Option<&Self>, shared: &[u8; 32], epoch: u64, k: u64) -> Self {
+        let chain = match (k, before) {
+            (0, _) => *shared,
+            (_, before) => {
+                let before = before.map_or([0; 32], |held| {
+                    let mut held = *held;
+                    held.step(epoch);
+                    held.chain
+                });
+                let mut hasher = blake3::Hasher::new_derive_key(RATCHET_MIX_DOMAIN);
+                *hasher.update(&before).update(shared).finalize().as_bytes()
+            }
+        };
+        Self {
+            chain,
+            epoch,
+            mixed: epoch,
+        }
+    }
+
+    /// The tag key of `epoch`, stepping to it and dropping what came
+    /// before. None for an epoch already left, or one a new key exchange
+    /// was due by.
+    pub fn key(&mut self, epoch: u64, k: u64) -> Option<[u8; 32]> {
+        if k == 0 {
+            return Some(self.chain);
+        }
+        if epoch < self.epoch || epoch - self.mixed >= k {
+            return None;
+        }
+        self.step(epoch);
+        Some(blake3::derive_key(RATCHET_TAG_DOMAIN, &self.chain))
+    }
+
+    /// Steps to `epoch`, by as many steps as `MAX_RATCHET_STEPS` at most: an
+    /// account away for longer has to exchange keys anyway.
+    fn step(&mut self, epoch: u64) {
+        for _ in 0..(epoch.saturating_sub(self.epoch)).min(MAX_RATCHET_STEPS) {
+            self.chain = blake3::derive_key(RATCHET_STEP_DOMAIN, &self.chain);
+        }
+        self.epoch = self.epoch.max(epoch);
+    }
+
+    /// The epoch a new key exchange is due by.
+    pub fn due(&self, k: u64) -> u64 {
+        match k {
+            0 => u64::MAX,
+            k => self.mixed.saturating_add(k),
+        }
+    }
+}
 
 /// Makes this process the validator at `index` of the committee, holding
-/// the tag keys encapsulated to `kem`. The first call wins.
-pub fn hold_keys(kem: KemKey, index: usize) {
-    let _ = KEYSTORE.set(Keystore {
+/// the tag keys encapsulated to `kem`, which ratchet if `ratchet_epochs` is
+/// not zero. The first call wins.
+pub fn hold_keys(kem: KemKey, index: usize, ratchet_epochs: u64) {
+    let store = Keystore {
         kem,
         index,
         keys: Mutex::default(),
-    });
+    };
+    if KEYSTORE.set(store).is_ok() {
+        RATCHET_EPOCHS.store(ratchet_epochs, Relaxed);
+    }
 }
 
-/// Takes this validator's tag key from an executed `setup`, or forgets the
-/// account's if the setup opts out.
-pub fn learn(setup: &MacSetupTx) {
+/// Takes this validator's tag key from a `setup` executed in `epoch`, or
+/// forgets the account's if the setup opts out.
+pub fn learn(setup: &MacSetupTx, epoch: u64) {
     let Some(store) = KEYSTORE.get() else {
         return;
     };
@@ -808,7 +890,13 @@ pub fn learn(setup: &MacSetupTx) {
         .and_then(|ciphertext| store.kem.decapsulate(ciphertext));
     let mut keys = store.keys.lock().unwrap_or_else(PoisonError::into_inner);
     match key {
-        Some(key) => keys.insert(setup.address, (setup.committee_id.0, key)),
+        Some(key) => {
+            let committee = setup.committee_id.0;
+            let before = keys.get(&setup.address).filter(|(id, _)| *id == committee);
+            let before = before.map(|(_, ratchet)| ratchet);
+            let ratchet = Ratchet::mix(before, &key, epoch, RATCHET_EPOCHS.load(Relaxed));
+            keys.insert(setup.address, (committee, ratchet))
+        }
         None => keys.remove(&setup.address),
     };
 }
@@ -821,16 +909,17 @@ pub fn forget(address: &Address) {
     }
 }
 
-/// The tag key this validator shares with `address` for `committee`.
-pub fn tag_key(address: &Address, committee: &[u8; 32]) -> Option<[u8; 32]> {
-    let keys = KEYSTORE
+/// The tag key this validator shares with `address` for `committee` in
+/// `epoch`.
+pub fn tag_key(address: &Address, committee: &[u8; 32], epoch: u64) -> Option<[u8; 32]> {
+    let mut keys = KEYSTORE
         .get()?
         .keys
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    keys.get(address)
+    keys.get_mut(address)
         .filter(|(id, _)| id == committee)
-        .map(|(_, key)| *key)
+        .and_then(|(_, ratchet)| ratchet.key(epoch, RATCHET_EPOCHS.load(Relaxed)))
 }
 
 /// What the transactions a road orders execute as. A bundle becomes the

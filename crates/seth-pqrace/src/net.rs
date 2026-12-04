@@ -81,6 +81,7 @@ pub struct Init<'a> {
     pub accept: u16,
     pub tag_bits: u16,
     pub epoch_blocks: u64,
+    pub ratchet_epochs: u64,
     pub genesis_time: &'a str,
     /// The hash of the sessions: `blake3` or `sha3`.
     pub hash: &'a str,
@@ -129,6 +130,7 @@ pub fn init(init: &Init<'_>) -> Result<(), String> {
         "accept": init.accept,
         "tag_bits": init.tag_bits,
         "epoch_blocks": init.epoch_blocks,
+        "ratchet_epochs": init.ratchet_epochs,
         "kem_keys": kem_keys,
     });
     let pq = match init.mode {

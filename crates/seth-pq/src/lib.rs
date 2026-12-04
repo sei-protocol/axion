@@ -36,6 +36,9 @@ pub struct Spec {
     /// transactions spend; zero for one endless epoch.
     pub mac_epoch_blocks: u64,
     pub session: session::Params,
+    /// The epochs one key exchange serves an account's ratcheting tag keys,
+    /// zero for tag keys that last as long as the committee.
+    pub mac_ratchet_epochs: u64,
 }
 
 impl Default for Spec {
@@ -51,6 +54,7 @@ impl Default for Spec {
             mac: mac::Profile::default(),
             mac_epoch_blocks: 0,
             session: session::Params::default(),
+            mac_ratchet_epochs: 0,
         }
     }
 }

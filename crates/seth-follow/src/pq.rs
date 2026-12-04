@@ -41,6 +41,8 @@ struct Mac {
     tag_bits: u16,
     #[serde(default)]
     epoch_blocks: u64,
+    #[serde(default)]
+    ratchet_epochs: u64,
     /// Each validator's ML-KEM-768 key in hex, by its consensus key in hex.
     kem_keys: std::collections::BTreeMap<String, String>,
 }
@@ -117,7 +119,11 @@ pub fn install(path: &Path, committee: &Committee) -> Result<Spec, String> {
             accept: mac.accept,
             tag_bits: mac.tag_bits,
         };
+        if mac.ratchet_epochs != 0 && mac.epoch_blocks == 0 {
+            return Err("mac: ratchet_epochs needs epoch_blocks".into());
+        }
         spec.mac_epoch_blocks = mac.epoch_blocks;
+        spec.mac_ratchet_epochs = mac.ratchet_epochs;
     }
     let config = Config {
         spec,

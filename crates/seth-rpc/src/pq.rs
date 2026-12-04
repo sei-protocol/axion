@@ -109,6 +109,7 @@ pub(crate) fn mac_parameters(node: &dyn Chain, _: &[Value]) -> RpcResult {
         "accept": spec.mac.accept,
         "tagBits": spec.mac.tag_bits,
         "epochBlocks": quantity(spec.mac_epoch_blocks),
+        "ratchetEpochs": quantity(spec.mac_ratchet_epochs),
         "epoch": quantity(spec.mac_epoch(node.head().number + 1)),
         "validators": validators,
     }))

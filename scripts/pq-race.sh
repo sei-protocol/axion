@@ -11,7 +11,8 @@
 #   RACE_STEP_SECS=20                 each step of the climb to saturation
 #   RACE_RATE=500                     the first step's tx/s
 #   RACE_ACCOUNTS=2000
-#   RACE_SLH_SECS=30 RACE_SLH_STEP_SECS=5 RACE_SLH_RATE=300 RACE_SLH_NS=6
+#   RACE_RATCHET_EPOCH_BLOCKS=1500 RACE_RATCHET_EPOCHS=4   mac-ratchet: an epoch, and the epochs a key exchange serves
+#   RACE_SLH_SECS=30 RACE_SLH_STEP_SECS=4 RACE_SLH_RATE=450 RACE_SLH_NS=6
 #                                     the same for sip5-slh, whose load costs
 #                                     about a core-second to sign per tx
 #   RACE_BASELINE=origin/main
@@ -27,16 +28,18 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 ns=${RACE_NS:-"6 25"}
-variants=${RACE_VARIANTS:-"classical sip5 sip5-slh mac-short mac-wide mac-short-slh d2 d2-reanchor"}
+variants=${RACE_VARIANTS:-"classical sip5 sip5-slh mac-short mac-wide mac-short-slh mac-ratchet d2 d2-reanchor"}
 workloads=${RACE_WORKLOADS:-"noop erc20 clob"}
 secs=${RACE_SECS:-120}
 step_secs=${RACE_STEP_SECS:-20}
 rate=${RACE_RATE:-500}
 accounts=${RACE_ACCOUNTS:-2000}
 slh_secs=${RACE_SLH_SECS:-30}
-slh_step_secs=${RACE_SLH_STEP_SECS:-5}
-slh_rate=${RACE_SLH_RATE:-300}
+slh_step_secs=${RACE_SLH_STEP_SECS:-4}
+slh_rate=${RACE_SLH_RATE:-450}
 slh_ns=${RACE_SLH_NS:-6}
+ratchet_epoch_blocks=${RACE_RATCHET_EPOCH_BLOCKS:-1500}
+ratchet_epochs=${RACE_RATCHET_EPOCHS:-4}
 baseline=${RACE_BASELINE:-origin/main}
 hash=${RACE_HASH:-blake3}
 batch=${RACE_BATCH:-1}
@@ -85,7 +88,7 @@ profile() {
 # run VARIANT N WORKLOAD: a fresh network, loaded, its result in a file.
 run() {
     local variant=$1 n=$2 workload=$3 mode=classical bin=$root/target/release/seth-follow
-    local dir=$work/net/$variant$tag-$n-$workload pq=() alg=ml-dsa session=()
+    local dir=$work/net/$variant$tag-$n-$workload pq=() alg=ml-dsa shape=${variant%-slh} epochs=(0 0) session=()
     case $variant in
     classical) bin=$work/main-target/release/seth-follow ;;
     sip5*) mode=pq ;;
@@ -95,11 +98,13 @@ run() {
     esac
     [[ $mode != d2 ]] || session+=(--hash "$hash" --batch "$batch" --junk-rate "$junk_rate")
     [[ $variant == *-slh ]] && alg=slh-dsa
-    read -r accept tag_bits < <(profile "${variant%-slh}" "$n")
+    # Short tags under keys that ratchet each epoch.
+    [[ $variant == mac-ratchet ]] && shape=mac-short epochs=("$ratchet_epoch_blocks" "$ratchet_epochs")
+    read -r accept tag_bits < <(profile "$shape" "$n")
     rm -rf "$dir"
     mkdir -p "$dir"
     "$race" init --dir "$dir" --n "$n" --base-port "$base_port" --accounts "$accounts" \
-        --mode "$mode" --accept "$accept" --tag-bits "$tag_bits" --epoch-blocks 0 --hash "$hash" \
+        --mode "$mode" --accept "$accept" --tag-bits "$tag_bits" --epoch-blocks "${epochs[0]}" --ratchet-epochs "${epochs[1]}" --hash "$hash" \
         --genesis-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     [[ $mode == classical ]] || pq=(--pq "$dir/pq.json")
     local validators=()

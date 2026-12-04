@@ -439,7 +439,7 @@ impl<'a> Authorized<'a> {
                         &account,
                         setup.keys_hash(),
                     );
-                    mac::learn(setup);
+                    mac::learn(setup, self.spec.mac_epoch(self.height));
                 }
                 (Effect::Cutoff(h_q), _) => registry::set_h_q(&mut writes, *h_q),
                 _ => {}

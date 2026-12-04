@@ -94,16 +94,18 @@ fn run(engine: &dyn Engine, input: &Value) -> Result<Value, String> {
         Some(governance) => governance,
         None => &NoNatives,
     };
-    // A chain's first block is 1, and it sets up the evm_alloc accounts.
+    // A chain's first block is 1, and it sets up the protocol accounts and
+    // the evm_alloc accounts.
+    let first = input["context"]["number"] == 1;
     let alloc = match input["autobahn"].as_str() {
-        Some(autobahn) if input["context"]["number"] == 1 => {
+        Some(autobahn) if first => {
             Alloc::from_autobahn(autobahn.as_bytes(), 1).map_err(|e| e.to_string())?
         }
         _ => None,
     };
-    let genesis = alloc.as_ref().map(|alloc| Genesis {
+    let genesis = first.then_some(Genesis {
         protocol_accounts: true,
-        alloc: Some(alloc),
+        alloc: alloc.as_ref(),
         natives,
     });
     let natives: &dyn Natives = match &genesis {

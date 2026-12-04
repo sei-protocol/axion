@@ -42,8 +42,6 @@ jobs:
         ~/.cargo/bin/cargo fetch --locked
       cache-path: |
         target
-        !target/debug/incremental
-        !target/debug/build/seth-*
         ~/.cargo/registry/index
         ~/.cargo/registry/cache
         ~/.cargo/git/db
@@ -78,8 +76,6 @@ jobs:
         with:
           path: |
             review/tree/target
-            !review/tree/target/debug/incremental
-            !review/tree/target/debug/build/seth-*
             ${{ runner.temp }}/seidroid-home/.cargo/registry/index
             ${{ runner.temp }}/seidroid-home/.cargo/registry/cache
             ${{ runner.temp }}/seidroid-home/.cargo/git/db
@@ -99,3 +95,4 @@ jobs:
           cargo fetch --locked
           cargo check --workspace --all-targets
           cargo test --workspace --no-run
+          rm -rf target/debug/incremental target/debug/build/seth-*

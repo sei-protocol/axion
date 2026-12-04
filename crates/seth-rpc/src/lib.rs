@@ -118,6 +118,8 @@ pub struct Block {
     pub hash: [u8; 32],
     pub parent_hash: [u8; 32],
     pub timestamp: u64,
+    /// The time in Unix nanoseconds.
+    pub time_nanos: u64,
     /// `PREVRANDAO` of the block.
     pub mix_hash: [u8; 32],
     pub gas_limit: u64,
@@ -2248,6 +2250,7 @@ mod tests {
             hash: [1; 32],
             parent_hash: [0; 32],
             timestamp: 0,
+            time_nanos: 0,
             mix_hash: [0; 32],
             gas_limit: 30_000_000,
             gas_used: 21_000,
@@ -2293,6 +2296,7 @@ mod tests {
             hash: [1; 32],
             parent_hash: [0; 32],
             timestamp: 0,
+            time_nanos: 0,
             mix_hash: [0; 32],
             gas_limit: 30_000_000,
             gas_used: 21_000,

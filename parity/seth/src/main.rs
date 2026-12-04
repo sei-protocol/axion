@@ -4,8 +4,9 @@
 use serde_json::{json, Value};
 use seth_blockstm::BlockStm;
 use seth_conformance::evm_only_input;
-use seth_engine::{Engine, Sequential};
-use seth_executor::{execute_block_with, BlockOutput, FlatState, Receipt};
+use seth_engine::{Engine, Natives, NoNatives, Sequential};
+use seth_executor::{execute_block_over, BlockOutput, FlatState, Receipt};
+use seth_giga::governance::{from_autobahn, RELEASE_NAMES};
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX};
 use std::{collections::BTreeMap, env, fs, process::ExitCode};
 
@@ -45,9 +46,22 @@ fn main() -> ExitCode {
     for case in cases {
         let name = case["name"].as_str().unwrap_or("unnamed");
         let mut found = Vec::new();
-        match run(engine, &case["input"]) {
-            Ok(seth) => compare("", &seth, &case["output"], &mut found),
-            Err(error) => found.push(format!("input rejected by Seth: {error}")),
+        if let Some(config) = case["input"]["autobahn_config"].as_str() {
+            let seth = from_autobahn(config.as_bytes(), RELEASE_NAMES, vec![], false);
+            let sei = &case["output"];
+            if seth.is_ok() != (sei["valid"] == true) {
+                found.push(format!(
+                    "valid: seth={:?} sei-chain={} ({})",
+                    seth.err(),
+                    sei["valid"],
+                    sei["error"]
+                ));
+            }
+        } else {
+            match run(engine, &case["input"]) {
+                Ok(seth) => compare("", &seth, &case["output"], &mut found),
+                Err(error) => found.push(format!("input rejected by Seth: {error}")),
+            }
         }
         for difference in &found {
             println!("{name}: {difference}");
@@ -68,8 +82,19 @@ fn main() -> ExitCode {
 
 fn run(engine: &dyn Engine, input: &Value) -> Result<Value, String> {
     let (mut state, block, chain) = evm_only_input(input)?;
+    let governance = match input["autobahn"].as_str() {
+        Some(autobahn) => Some(
+            from_autobahn(autobahn.as_bytes(), RELEASE_NAMES, vec![], false)?
+                .ok_or("autobahn sets no evm_governance")?,
+        ),
+        None => None,
+    };
+    let natives: &dyn Natives = match &governance {
+        Some(governance) => governance,
+        None => &NoNatives,
+    };
     Ok(
-        match execute_block_with(engine, &mut state, &block, &chain) {
+        match execute_block_over(engine, natives, &mut state, &|_| None, &block, &chain) {
             Ok(output) => json!({
                 "valid": true,
                 "gas_used": output.gas_used,

@@ -166,6 +166,8 @@ fn run(state: &mut MemState, input: &[u8], value: u64) -> NativeOutcome {
         base_fee: 0,
         prevrandao: B256::ZERO,
         parent_hash: B256::ZERO,
+        epoch: None,
+        closing_epoch: None,
     };
     let call = NativeCall {
         caller: Address::ZERO,

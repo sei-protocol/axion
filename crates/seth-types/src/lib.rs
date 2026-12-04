@@ -48,6 +48,10 @@ pub struct BlockContext {
     pub base_fee: [u8; 32],
     pub prevrandao: [u8; 32],
     pub parent_hash: [u8; 32],
+    /// The epoch the block is in, when the block knows it.
+    pub epoch: Option<u64>,
+    /// The epoch the block is the last block of, when it closes one.
+    pub closing_epoch: Option<u64>,
 }
 
 /// One road block: the transactions of one commit QC in canonical order.

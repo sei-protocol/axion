@@ -4305,6 +4305,8 @@ mod tests {
             base_fee: 0,
             prevrandao: Default::default(),
             parent_hash: Default::default(),
+            epoch: None,
+            closing_epoch: None,
         };
         let seeded = seth_engine::begin_block(&env, &chain.state.view(), &Schedule(&due)).unwrap();
         let writes: Vec<_> = seeded[&upgrade::ADDRESS]

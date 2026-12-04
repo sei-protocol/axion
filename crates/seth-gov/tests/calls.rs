@@ -53,6 +53,8 @@ fn env() -> Env {
         base_fee: 0,
         prevrandao: B256::ZERO,
         parent_hash: B256::ZERO,
+        epoch: None,
+        closing_epoch: None,
     }
 }
 

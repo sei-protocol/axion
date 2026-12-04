@@ -604,6 +604,8 @@ impl Gate {
             base_fee: self.published.base_fee(),
             prevrandao: B256::ZERO,
             parent_hash: B256::ZERO,
+            epoch: None,
+            closing_epoch: None,
         }
     }
 
@@ -1110,6 +1112,8 @@ mod tests {
             base_fee: 0,
             prevrandao: B256::ZERO,
             parent_hash: B256::ZERO,
+            epoch: None,
+            closing_epoch: None,
         }
     }
 

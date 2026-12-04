@@ -605,6 +605,8 @@ fn head_env(chain: &dyn Chain) -> Env {
         base_fee: 0,
         prevrandao,
         parent_hash,
+        epoch: None,
+        closing_epoch: None,
     }
 }
 

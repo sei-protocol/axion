@@ -4216,6 +4216,7 @@ dependencies = [
  "seth-conformance",
  "seth-engine",
  "seth-executor",
+ "seth-giga",
  "seth-state-layout",
 ]
 

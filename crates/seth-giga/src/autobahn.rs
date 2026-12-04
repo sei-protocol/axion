@@ -218,20 +218,29 @@ fn parse_address(s: &str) -> Option<Address> {
         .map(Address::from)
 }
 
-/// A balance as a quoted `0x`-prefixed hex number without leading zeros, as
-/// go-ethereum's `hexutil.U256` reads it.
-fn parse_balance(v: &Value) -> Option<U256> {
+/// A balance as a quoted `0x`-prefixed hex number of at most 256 bits, as
+/// go-ethereum's `hexutil.U256` reads it, leading zeros included.
+pub(crate) fn parse_balance(v: &Value) -> Option<U256> {
     let digits = v
         .as_str()?
         .strip_prefix("0x")
         .or_else(|| v.as_str()?.strip_prefix("0X"))?;
-    if digits.is_empty() || digits.len() > 64 || (digits.len() > 1 && digits.starts_with('0')) {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let significant = digits.trim_start_matches('0');
+    if significant.len() > 64 {
         return None;
     }
-    U256::from_str_radix(digits, 16).ok()
+    U256::from_str_radix(
+        if significant.is_empty() {
+            "0"
+        } else {
+            significant
+        },
+        16,
+    )
+    .ok()
 }
 
 /// `natives`, with the protocol accounts set up and `alloc` credited before
@@ -356,13 +365,16 @@ mod tests {
         assert!(read(json!({ a: max })).is_ok());
         let zero = read(json!({ a: "0x0" })).unwrap().unwrap();
         assert_eq!(zero.balance(zero.balances[0].0), Some(U256::ZERO));
+        let padded = format!("0x{}1", "0".repeat(70));
+        for (balance, want) in [("0x01", 1), ("0x00", 0), ("0X1F", 31), (padded.as_str(), 1)] {
+            let alloc = read(json!({ a: balance })).unwrap().unwrap();
+            assert_eq!(alloc.balances[0].1, U256::from(want), "{balance}");
+        }
         for balance in [
             json!("-0x1"),
             json!(format!("0x1{}", "0".repeat(64))),
             json!(1),
             json!("0x"),
-            json!("0x01"),
-            json!("0x00"),
             json!(""),
             json!("1"),
             json!("0xg"),

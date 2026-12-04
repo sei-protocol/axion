@@ -58,6 +58,8 @@ fn env() -> Env {
         base_fee: 0,
         prevrandao: B256::ZERO,
         parent_hash: B256::ZERO,
+        epoch: None,
+        closing_epoch: None,
     }
 }
 
@@ -1443,4 +1445,108 @@ fn epoch_validators_fail_on_a_stored_set_that_does_not_add_up() {
         staking::epoch_validators(&mut h.state).unwrap_err(),
         "invalid stored bonded set: 101 validators"
     );
+}
+
+fn genesis_validator(op: Address, stake: u64) -> staking::GenesisValidator {
+    staking::GenesisValidator {
+        operator: op,
+        consensus_pubkey: B256::from(address_key(op)),
+        self_delegation: sei(stake),
+        min_self_delegation: sei(1),
+    }
+}
+
+/// Staking's genesis takes each self-delegation from its operator, and the
+/// block's EndBlock bonds the validators. The first holds all the power when
+/// it is written, which the voting power check lets through while nothing is
+/// bonded.
+#[test]
+fn genesis_validators_bond_at_the_first_end_block() {
+    let mut h = Harness::empty();
+    h.state.add_balance(VAL1, sei(30));
+    h.state.add_balance(VAL2, sei(20));
+    let genesis = staking::Genesis {
+        params: Staking {
+            max_voting_power_ratio: dec::ONE / U256::from(2),
+            ..test_params()
+        },
+        validators: vec![genesis_validator(VAL1, 30), genesis_validator(VAL2, 20)],
+    };
+    staking::write_genesis(h.block(None), &mut h.state, &genesis).unwrap();
+    assert_eq!(h.state.balance(VAL1), U256::ZERO);
+    assert_eq!(h.store().validator(VAL1).unwrap().status, STATUS_UNBONDED);
+    assert_eq!(h.end_block(), Vec::<String>::new());
+    assert_eq!(h.last_validators(), vec![(VAL1, 30), (VAL2, 20)]);
+    assert_eq!(h.state.balance(bonded_escrow()), sei(50));
+    assert!(staking::write_genesis(h.block(None), &mut h.state, &genesis).is_err());
+}
+
+#[test]
+fn genesis_refuses_what_sei_chain_refuses() {
+    let valid = || staking::Genesis {
+        params: test_params(),
+        validators: vec![genesis_validator(VAL1, 30), genesis_validator(VAL2, 20)],
+    };
+    assert_eq!(valid().validate(), Ok(()));
+    type Mutation = fn(&mut staking::Genesis);
+    let cases: [(&str, Mutation); 10] = [
+        ("no operator", |g| g.validators[0].operator = Address::ZERO),
+        ("no consensus key", |g| {
+            g.validators[0].consensus_pubkey = B256::ZERO
+        }),
+        ("zero minimum", |g| {
+            g.validators[0].min_self_delegation = U256::ZERO
+        }),
+        ("part of a usei", |g| {
+            g.validators[0].self_delegation += U256::from(1)
+        }),
+        ("below its minimum", |g| {
+            g.validators[0].min_self_delegation = sei(31)
+        }),
+        ("no power", |g| {
+            g.validators[0].self_delegation = staking::WEI_PER_USEI;
+            g.validators[0].min_self_delegation = staking::WEI_PER_USEI;
+        }),
+        ("shared operator", |g| g.validators[1].operator = VAL1),
+        ("shared key", |g| {
+            g.validators[1].consensus_pubkey = g.validators[0].consensus_pubkey
+        }),
+        ("more than max_validators", |g| g.params.max_validators = 1),
+        ("invalid params", |g| g.params.max_entries = 0),
+    ];
+    for (name, mutate) in cases {
+        let mut g = valid();
+        mutate(&mut g);
+        assert!(g.validate().is_err(), "{name}");
+    }
+}
+
+/// Governance with staking runs staking at its address, and writes staking's
+/// genesis when the chain's first block begins and never again.
+#[test]
+fn governance_writes_staking_genesis_when_the_first_block_begins() {
+    use seth_engine::Natives;
+    use seth_gov::{Governance, Upgrades};
+    let genesis = staking::Genesis {
+        params: test_params(),
+        validators: vec![genesis_validator(VAL1, 30)],
+    };
+    let g = Governance::new(Default::default(), Default::default(), Upgrades::default())
+        .with_staking(genesis);
+    assert!(g.addresses().is_sorted() && g.addresses().contains(&ADDRESS));
+    let mut state = MemState::metered();
+    state.add_balance(VAL1, sei(60));
+    g.begin_block(&Env { number: 1, ..env() }, &mut state)
+        .unwrap();
+    assert_eq!(state.balance(VAL1), sei(30));
+    assert_eq!(
+        StakingStore::new(&mut state)
+            .validator(VAL1)
+            .unwrap()
+            .tokens,
+        sei(30)
+    );
+    g.begin_block(&Env { number: 2, ..env() }, &mut state)
+        .unwrap();
+    assert_eq!(state.balance(VAL1), sei(30));
 }

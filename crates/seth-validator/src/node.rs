@@ -2886,7 +2886,16 @@ mod tests {
         let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
         let (n, lane) = (&up[0].0, up[0].0.key);
         let before = lane_next(&reach(n, 4).await, lane);
-        assert!(lane_next(&reach(n, 8).await, lane) > before);
+        // Empty roads need no new lane block, so wait for the road that has one.
+        let moved = async {
+            let mut road = 5;
+            while lane_next(&reach(n, road).await, lane) <= before {
+                road += 1;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), moved)
+            .await
+            .expect("a later epoch finalises a lane block");
     }
 
     /// A peer waiting for a member's next lane block gets it once the member

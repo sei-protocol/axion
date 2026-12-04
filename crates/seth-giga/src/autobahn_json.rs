@@ -56,6 +56,10 @@ enum Scalar {
     /// An unsigned integer of this many bits.
     Uint(u32),
     String,
+    /// An ed25519 public key: this prefix, then 64 hexadecimal digits.
+    Key(&'static str),
+    /// A `tcp.HostPort`.
+    HostPort,
     Duration,
     /// A `common.Address`, which refuses `null`.
     Address,
@@ -73,9 +77,15 @@ const STAKE: Kind = Kind::Group(&[
     ("min_self_delegation", Kind::Scalar(Scalar::Amount)),
 ]);
 const VALIDATOR: Kind = Kind::Group(&[
-    ("validator_key", Kind::Scalar(Scalar::String)),
-    ("node_key", Kind::Scalar(Scalar::String)),
-    ("address", Kind::Scalar(Scalar::String)),
+    (
+        "validator_key",
+        Kind::Scalar(Scalar::Key("validator:ed25519:public:")),
+    ),
+    (
+        "node_key",
+        Kind::Scalar(Scalar::Key("node:ed25519:public:")),
+    ),
+    ("address", Kind::Scalar(Scalar::HostPort)),
     ("evmrpc", Kind::Scalar(Scalar::Extra)),
     ("evm_voter", Kind::Optional(&Kind::Scalar(Scalar::Address))),
     ("evm_stake", Kind::Optional(&STAKE)),
@@ -148,7 +158,7 @@ fn valid(scalar: Scalar, raw: &str) -> bool {
         Scalar::Uint(bits) => {
             serde_json::from_str::<u64>(raw).is_ok_and(|n| n >> (bits - 1) >> 1 == 0)
         }
-        Scalar::String => string().is_some(),
+        Scalar::String | Scalar::Key(_) | Scalar::HostPort => string().is_some(),
         Scalar::Duration => string().is_some_and(|s| duration(&s).is_some()),
         Scalar::Address => string().is_some_and(|s| parse_address(&s).is_some()),
         Scalar::Amount => string().is_some_and(|s| hex_u256(&s).is_some()),
@@ -158,6 +168,57 @@ fn valid(scalar: Scalar, raw: &str) -> bool {
         }
         Scalar::Extra => true,
     }
+}
+
+/// `raw`, not `null`, as a value of `scalar`, in the text Go writes it back
+/// with: keys in lower case and a host and port as `net.JoinHostPort` writes it.
+fn canonical<E: de::Error>(scalar: Scalar, raw: Box<RawValue>) -> Result<Box<RawValue>, E> {
+    let bad = || E::custom(format!("bad value {}", raw.get()));
+    if !valid(scalar, raw.get()) {
+        return Err(bad());
+    }
+    let text = match scalar {
+        Scalar::Key(prefix) => key(
+            prefix,
+            &serde_json::from_str::<String>(raw.get()).map_err(E::custom)?,
+        ),
+        Scalar::HostPort => {
+            host_port(&serde_json::from_str::<String>(raw.get()).map_err(E::custom)?)
+        }
+        _ => return Ok(raw),
+    }
+    .ok_or_else(bad)?;
+    serde_json::value::to_raw_value(&text).map_err(E::custom)
+}
+
+/// `s` as sei-tendermint's `PublicKeyFromString` reads it after `prefix`,
+/// with its digits in lower case.
+fn key(prefix: &str, s: &str) -> Option<String> {
+    let digits = s.strip_prefix(prefix)?;
+    (digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("{prefix}{}", digits.to_ascii_lowercase()))
+}
+
+/// `s` as Go's `net.SplitHostPort` and `strconv.ParseUint(port, 10, 16)` read
+/// it, written back as `net.JoinHostPort` writes it.
+fn host_port(s: &str) -> Option<String> {
+    let colon = s.rfind(':')?;
+    let host = if let Some(bracketed) = s.strip_prefix('[') {
+        let end = bracketed.find(']')?;
+        (end + 2 == colon && !bracketed.contains('[')).then(|| &bracketed[..end])?
+    } else {
+        (!s.contains(['[', ']']) && !s[..colon].contains(':')).then(|| &s[..colon])?
+    };
+    let port = &s[colon + 1..];
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port.parse().ok()?;
+    Some(if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    })
 }
 
 /// One member value, decoded into the value of its field.
@@ -178,9 +239,15 @@ impl<'de> DeserializeSeed<'de> for Member<'_> {
                     ("null", Scalar::Address | Scalar::Amount) => {
                         return Err(de::Error::custom("null for an address or amount"))
                     }
-                    ("null", Scalar::Uint(_) | Scalar::String | Scalar::Duration) => {}
-                    (text, _) if valid(*scalar, text) => *value = Some(raw),
-                    (text, _) => return Err(de::Error::custom(format!("bad value {text}"))),
+                    (
+                        "null",
+                        Scalar::Uint(_)
+                        | Scalar::String
+                        | Scalar::Key(_)
+                        | Scalar::HostPort
+                        | Scalar::Duration,
+                    ) => {}
+                    _ => *value = Some(canonical(*scalar, raw)?),
                 }
                 Ok(())
             }
@@ -190,10 +257,7 @@ impl<'de> DeserializeSeed<'de> for Member<'_> {
                 if !*present {
                     return Ok(());
                 }
-                if !valid(*scalar, raw.get()) {
-                    return Err(de::Error::custom(format!("bad value {}", raw.get())));
-                }
-                **inner = Slot::Scalar(Some(raw));
+                **inner = Slot::Scalar(Some(canonical(*scalar, raw)?));
                 Ok(())
             }
             (Kind::Alloc, Slot::Alloc(present, accounts)) => {

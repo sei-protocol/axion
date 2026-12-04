@@ -374,7 +374,12 @@ mod tests {
     use super::*;
 
     fn autobahn(governance: &str, voters: [&str; 2]) -> String {
-        let v = |voter: &str| format!(r#"{{"validator_key":"k","evm_voter":{voter}}}"#);
+        let v = |voter: &str| {
+            format!(
+                r#"{{"validator_key":"validator:ed25519:public:{}","evm_voter":{voter}}}"#,
+                "0".repeat(64)
+            )
+        };
         format!(
             r#"{{"validators":[{},{}]{governance}}}"#,
             v(voters[0]),

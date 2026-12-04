@@ -2584,6 +2584,13 @@ mod tests {
         lane_range(header, (lane, 0)).unwrap().1
     }
 
+    /// Whether the road `qc` finalises takes new blocks from `lane`.
+    fn extends(qc: &CommitQc, lane: [u8; 32]) -> bool {
+        let header = qc.vote.as_ref().and_then(|v| v.header.as_ref());
+        let (first, next, _) = lane_range(header, (lane, 0)).unwrap();
+        first < next
+    }
+
     /// Keeps `node`'s mempool fed with distinct transactions.
     fn feed(node: Arc<Node>) -> JoinHandle<()> {
         feed_every(node, Duration::from_millis(100))
@@ -2887,13 +2894,16 @@ mod tests {
         let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
         let (n, lane) = (&up[0].0, up[0].0.key);
         let first = reach(n, 4).await;
-        let before = lane_next(&first, lane);
-        // Empty roads need no new lane block, so wait for the first road of a
-        // later epoch that has one.
+        // Empty roads need no new lane block, so wait for a road of a later
+        // epoch that itself takes one.
         let moved = async {
             let mut road = (road_of(&first).unwrap() / EPOCH + 1) * EPOCH;
-            while lane_next(&reach(n, road).await, lane) <= before {
-                road += 1;
+            loop {
+                let qc = reach(n, road).await;
+                if extends(&qc, lane) {
+                    break;
+                }
+                road = road_of(&qc).unwrap() + 1;
             }
         };
         tokio::time::timeout(Duration::from_secs(60), moved)

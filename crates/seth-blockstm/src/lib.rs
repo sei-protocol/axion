@@ -33,8 +33,8 @@ use revm::{
     Database, ExecuteEvm,
 };
 use seth_engine::{
-    tx_env, Engine, EngineError, EngineOutput, Env, Natives, Outcome, PreState, Refusal,
-    Sequential, StateReadError,
+    check_balances_conserved, tx_env, Engine, EngineError, EngineOutput, Env, Natives, Outcome,
+    PreState, Refusal, Sequential, StateReadError,
 };
 use seth_evm_tx::DecodedTx;
 
@@ -279,7 +279,33 @@ impl Block<'_> {
         let reads = std::mem::take(&mut evm.ctx.journaled_state.db_mut().reads);
         match result {
             Ok(result) => {
+                if matches!(
+                    result,
+                    revm::context::result::ExecutionResult::Halt {
+                        reason: revm::context::result::HaltReason::OverflowPayment,
+                        ..
+                    }
+                ) {
+                    // A speculative read can observe a double-counted balance;
+                    // let the sequential engine confirm whether it is real.
+                    return Err(Stop::Sequential);
+                }
                 let fee = self.env.fee(decoded, result.tx_gas_used());
+                if check_balances_conserved(
+                    state.values().filter(|a| a.is_touched()).map(|a| {
+                        let after = if a.is_selfdestructed() {
+                            U256::ZERO
+                        } else {
+                            a.info.balance
+                        };
+                        (a.original_info().balance, after)
+                    }),
+                    fee,
+                )
+                .is_err()
+                {
+                    return Err(Stop::Sequential);
+                }
                 let writes = self.writes(state, fee)?;
                 let run = Run {
                     outcome: Outcome::Executed(result),
@@ -291,6 +317,7 @@ impl Block<'_> {
             Err(EVMError::Database(MemoryError::State(error))) => {
                 Err(Stop::Fatal(EngineError::State(error)))
             }
+            Err(EVMError::Database(MemoryError::BalanceOverflow)) => Err(Stop::Sequential),
             Err(EVMError::Transaction(error)) => {
                 let run = Run {
                     outcome: Outcome::Rejected(Refusal::Invalid(error)),
@@ -299,7 +326,14 @@ impl Block<'_> {
                 Ok((run, Vec::new()))
             }
             Err(EVMError::Header(error)) => Err(Stop::Fatal(EVMError::Header(error).into())),
-            Err(EVMError::Custom(error)) => Err(Stop::Fatal(EVMError::Custom(error).into())),
+            Err(EVMError::Custom(error)) => {
+                let error: EngineError = EVMError::Custom(error).into();
+                if matches!(error, EngineError::BalanceOverflow) {
+                    Err(Stop::Sequential)
+                } else {
+                    Err(Stop::Fatal(error))
+                }
+            }
             Err(EVMError::CustomAny(error)) => Err(Stop::Fatal(EVMError::CustomAny(error).into())),
         }
     }
@@ -330,7 +364,7 @@ impl Block<'_> {
             let original = account.original_info();
             let mut info = account.info;
             if address == coinbase {
-                info.balance += fee;
+                info.balance = info.balance.checked_add(fee).ok_or(Stop::Sequential)?;
                 credited = true;
             }
             if let Some(code) = new_code(&original, &info) {
@@ -434,6 +468,7 @@ fn new_code<'a>(original: &AccountInfo, info: &'a AccountInfo) -> Option<&'a Byt
 enum MemoryError {
     Blocked(usize),
     State(StateReadError),
+    BalanceOverflow,
 }
 
 impl fmt::Display for MemoryError {
@@ -441,6 +476,7 @@ impl fmt::Display for MemoryError {
         match self {
             Self::Blocked(tx) => write!(f, "blocked on transaction {tx}"),
             Self::State(error) => error.fmt(f),
+            Self::BalanceOverflow => f.write_str("balance credit exceeds 2^256 - 1 wei"),
         }
     }
 }

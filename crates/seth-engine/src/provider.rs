@@ -104,6 +104,7 @@ impl<CTX: ContextTr> PrecompileProvider<CTX> for Provider<'_> {
         let (left, refund, failure) = state.finish();
         match failure {
             Some(Failure::Database) => return halt(gas, InstructionResult::FatalExternalError),
+            Some(Failure::BalanceOverflow) => return Err(crate::BALANCE_OVERFLOW_ERROR.into()),
             Some(Failure::OutOfGas) => return halt(gas, InstructionResult::PrecompileOOG),
             Some(Failure::Other) => return halt(gas, InstructionResult::PrecompileError),
             None => {}
@@ -128,6 +129,8 @@ impl<CTX: ContextTr> PrecompileProvider<CTX> for Provider<'_> {
 pub(crate) enum Failure {
     /// The database failed; the context holds its error.
     Database,
+    /// A balance credit exceeded `2^256 - 1` wei.
+    BalanceOverflow,
     OutOfGas,
     Other,
 }
@@ -268,7 +271,7 @@ impl<CTX: ContextTr> NativeState for JournalState<'_, CTX> {
             return;
         }
         if self.account(address, |account| account.incr_balance(amount)) == Some(false) {
-            self.fail(Failure::Other);
+            self.fail(Failure::BalanceOverflow);
         }
     }
 

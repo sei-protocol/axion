@@ -2249,6 +2249,9 @@ fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec
         out.extend_from_slice(b"epoch-length");
         out.extend_from_slice(&epochs.length.to_be_bytes());
     }
+    // A state from before app hashes committed to the chain ID chains on
+    // hashes no current seid signs.
+    out.extend_from_slice(b"app-hash-chain-id");
     out
 }
 
@@ -4407,7 +4410,7 @@ mod tests {
         assert!(receipt.status);
         assert!(receipt.logs.is_empty());
         assert_eq!(chain.next, number + 1);
-        let app_hash = hex!("f0d80ed34dfcdc26c6eb07ec26257fbc09eaeb13e2a7621b41f27c2e69105526");
+        let app_hash = hex!("d84adf35e8a555f14edfb7a72df71cbd40dbc40908721ea564645001c6d2b06f");
         chain.receive(number, app_hash).unwrap();
         assert_eq!(chain.checked, number);
     }

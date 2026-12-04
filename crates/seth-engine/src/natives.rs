@@ -68,6 +68,11 @@ pub trait Natives: Sync {
     /// The flat cost of a call, before its storage and log access.
     fn required_gas(&self, address: Address, input: &[u8]) -> u64;
     fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome;
+    /// Runs at block start before the EIP-2935 parent hash is stored, free of
+    /// gas. An error fails the block.
+    fn set_up(&self, _env: &Env, _state: &mut dyn NativeState) -> Result<(), HookError> {
+        Ok(())
+    }
     /// Runs before the block's transactions, which see its writes, free of
     /// gas. An error fails the block.
     fn begin_block(&self, _env: &Env, _state: &mut dyn NativeState) -> Result<(), HookError> {

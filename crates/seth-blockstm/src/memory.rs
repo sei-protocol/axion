@@ -113,13 +113,19 @@ struct Latest {
     slots: Vec<(Address, U256, usize, U256)>,
 }
 
-fn with_credit(info: Option<AccountInfo>, credit: U256) -> Option<AccountInfo> {
+fn with_credit(
+    info: Option<AccountInfo>,
+    credit: U256,
+) -> Result<Option<AccountInfo>, MemoryError> {
     if credit.is_zero() {
-        return info;
+        return Ok(info);
     }
     let mut info = info.unwrap_or_default();
-    info.balance += credit;
-    Some(info)
+    info.balance = info
+        .balance
+        .checked_add(credit)
+        .ok_or(MemoryError::BalanceOverflow)?;
+    Ok(Some(info))
 }
 
 pub(crate) struct Memory<'a> {
@@ -224,10 +230,14 @@ impl<'a> Memory<'a> {
             match *fee.lock().unwrap_or_else(|e| e.into_inner()) {
                 Fee::None => {}
                 Fee::Estimate => return Err(MemoryError::Blocked(from + index)),
-                Fee::Paid(amount) => credit += amount,
+                Fee::Paid(amount) => {
+                    credit = credit
+                        .checked_add(amount)
+                        .ok_or(MemoryError::BalanceOverflow)?;
+                }
             }
         }
-        Ok(with_credit(info, credit))
+        with_credit(info, credit)
     }
 
     pub(crate) fn storage(
@@ -284,7 +294,9 @@ impl<'a> Memory<'a> {
             };
             match same {
                 Ok(true) => {}
-                Ok(false) | Err(MemoryError::Blocked(_)) => return Ok(false),
+                Ok(false) | Err(MemoryError::Blocked(_) | MemoryError::BalanceOverflow) => {
+                    return Ok(false)
+                }
                 Err(MemoryError::State(error)) => return Err(error),
             }
         }
@@ -418,6 +430,7 @@ impl<'a> Memory<'a> {
                 self.account(self.coinbase, self.fees.len())
                     .map_err(|error| match error {
                         MemoryError::State(error) => EngineError::State(error),
+                        MemoryError::BalanceOverflow => EngineError::BalanceOverflow,
                         MemoryError::Blocked(_) => {
                             EngineError::Invariant("estimate left after scheduling")
                         }

@@ -1,5 +1,6 @@
 //! Sequential EVM execution backed by `evm2`.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use alloy_consensus::{transaction::Recovered, TxEip1559, TxEip2930, TxEip7702, TxLegacy};
@@ -34,6 +35,7 @@ use revm::{
 };
 
 use crate::{
+    check_balances_conserved,
     natives::{NativeCall, NativeOutcome, NativeState, Natives, MAX_INPUT},
     AccountChange, Engine, EngineError, EngineOutput, Env, Outcome, PreState, Refusal,
     StateReadError, HISTORY_STORAGE_ADDRESS, SSTORE_SET,
@@ -181,14 +183,21 @@ struct Evm2Provider<'a> {
     eth: Precompiles<BaseEvmTypes>,
     natives: &'a dyn Natives,
     env: &'a Env,
+    balance_overflow: &'a Cell<bool>,
 }
 
 impl<'a> Evm2Provider<'a> {
-    fn new(spec: Evm2SpecId, natives: &'a dyn Natives, env: &'a Env) -> Self {
+    fn new(
+        spec: Evm2SpecId,
+        natives: &'a dyn Natives,
+        env: &'a Env,
+        balance_overflow: &'a Cell<bool>,
+    ) -> Self {
         Self {
             eth: Precompiles::base(spec),
             natives,
             env,
+            balance_overflow,
         }
     }
 
@@ -275,6 +284,10 @@ impl PrecompileProvider<BaseEvmTypes> for Evm2Provider<'_> {
         if let Some(failure) = failure {
             return Some(Err(match failure {
                 NativeFailure::Database(err) => PrecompileError::Database(err),
+                NativeFailure::BalanceOverflow => {
+                    self.balance_overflow.set(true);
+                    PrecompileError::Halt(PrecompileHalt::Other("balance credit overflow".into()))
+                }
                 NativeFailure::OutOfGas => PrecompileError::Halt(PrecompileHalt::OutOfGas),
                 NativeFailure::Other => {
                     PrecompileError::Halt(PrecompileHalt::Other("native precompile error".into()))
@@ -299,6 +312,7 @@ impl PrecompileProvider<BaseEvmTypes> for Evm2Provider<'_> {
 #[derive(Debug)]
 enum NativeFailure {
     Database(DatabaseError),
+    BalanceOverflow,
     OutOfGas,
     Other,
 }
@@ -410,7 +424,7 @@ impl NativeState for Evm2JournalState<'_, '_> {
             true
         });
         if ok == Some(false) {
-            self.fail(NativeFailure::Other);
+            self.fail(NativeFailure::BalanceOverflow);
         }
     }
 
@@ -743,9 +757,18 @@ fn map_handler_error(err: HandlerError) -> Result<Refusal, EngineError> {
         HandlerError::EmptyAuthorizationList => {
             Ok(Refusal::Invalid(InvalidTransaction::EmptyAuthorizationList))
         }
-        other => Ok(Refusal::Invalid(InvalidTransaction::Str(
-            other.to_string().into(),
-        ))),
+        HandlerError::PriorityFeeGreaterThanMaxFee => Ok(Refusal::Invalid(
+            InvalidTransaction::PriorityFeeGreaterThanMaxFee,
+        )),
+        // Unreachable: the envelope comes from a decoded non-blob transaction,
+        // and EIP-8037's execution gas cap is off, so revm has no counterpart.
+        err @ (HandlerError::UnsupportedTransactionType(_)
+        | HandlerError::WrongTransactionType { .. }
+        | HandlerError::IntrinsicGasGreaterThanCap { .. }
+        | HandlerError::BlobFeeCapLessThanBlobBaseFee { .. }
+        | HandlerError::EmptyBlobs
+        | HandlerError::TooManyBlobs { .. }
+        | HandlerError::BlobVersionNotSupported) => Err(EngineError::Execution(Box::new(err))),
     }
 }
 
@@ -902,7 +925,8 @@ impl Engine for Evm2Sequential {
         let block = block_env(env);
         let registry = ethereum_tx_registry::<BaseEvmTypes>(spec_id);
         let db = Db::new(StateDb { state, env });
-        let precompiles = Evm2Provider::new(spec_id, natives, env);
+        let balance_overflow = Cell::new(false);
+        let precompiles = Evm2Provider::new(spec_id, natives, env, &balance_overflow);
         let mut evm =
             Evm::new_with_execution_config(exec_cfg, spec_id, block, registry, db, precompiles);
 
@@ -919,23 +943,41 @@ impl Engine for Evm2Sequential {
             let executed = match evm.transact(&envelope) {
                 Ok(executed) => executed,
                 Err(err) => {
+                    if balance_overflow.get() {
+                        return Err(EngineError::BalanceOverflow);
+                    }
                     let refusal = map_handler_error(err)?;
                     outcomes.push(Outcome::Rejected(refusal));
                     continue;
                 }
             };
+            if balance_overflow.get() {
+                return Err(EngineError::BalanceOverflow);
+            }
+            let gas_used = executed.result().tx_gas_used();
+            let base_fee_reward = U256::from(env.base_fee) * U256::from(gas_used);
+            check_balances_conserved(
+                executed.account_changes().map(|a| {
+                    (
+                        a.original.map_or(U256::ZERO, |i| i.balance),
+                        a.current.map_or(U256::ZERO, |i| i.balance),
+                    )
+                }),
+                base_fee_reward,
+            )?;
             let result = executed.commit();
-            let gas_used = result.tx_gas_used();
             remaining = remaining.saturating_sub(gas_used);
 
-            let base_fee_reward = U256::from(env.base_fee) * U256::from(gas_used);
             if !base_fee_reward.is_zero() {
                 let db = evm.state_mut().overlay_db_mut();
                 let mut info = db
                     .get_account(&env.coinbase)
                     .map_err(|err| EngineError::State(StateReadError::new(err)))?
                     .unwrap_or_default();
-                info.balance += base_fee_reward;
+                info.balance = info
+                    .balance
+                    .checked_add(base_fee_reward)
+                    .ok_or(EngineError::BalanceOverflow)?;
                 db.cache.accounts.insert(env.coinbase, Some(info));
             }
 

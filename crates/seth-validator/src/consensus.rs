@@ -619,11 +619,22 @@ impl Consensus {
         self.commit(qc)
     }
 
-    /// Votes to end `view` if it is still current and this validator has not
-    /// already; the caller calls this once the view has run for its timeout.
+    /// Votes to end `view` if it is still current; the caller calls this
+    /// each time the view has run for its timeout. Later calls send the vote
+    /// again with the TimeoutQC that opened the view, for a member that
+    /// missed them while it caught up and cannot leave the earlier view.
     pub fn on_view_timeout(&mut self, view: View) -> Result<Step> {
-        if view != self.view() || self.inner.timeout_vote.is_some() {
+        if view != self.view() {
             return Ok(Step::default());
+        }
+        let i = &self.inner;
+        if let Some(v) = &i.timeout_vote {
+            let mut step = Step::default();
+            let qc = i.timeout_qc.as_ref().filter(|q| !stale_timeout_qc(q));
+            step.send.extend(qc.cloned().map(Out::TimeoutQc));
+            let v = Some(v).filter(|v| !stale_timeout_vote(v));
+            step.send.extend(v.cloned().map(Out::Timeout));
+            return Ok(step);
         }
         let latest = self.inner.prepare_qc.clone().or_else(|| {
             let q = self.inner.timeout_qc.as_ref();
@@ -1201,6 +1212,24 @@ mod tests {
         }
         for j in ALL {
             assert_eq!(net.nodes[j].view().number, 1, "node {j}");
+        }
+    }
+
+    #[test]
+    fn a_member_that_missed_a_timeout_qc_still_joins_the_next_view() {
+        let mut net = Net::new();
+        net.time_out(&[0, 1, 2]);
+        assert_eq!(net.nodes[3].view().number, 0);
+        let up = [0, 1, 3];
+        for _ in 0..2 {
+            for j in up {
+                let v = net.nodes[j].view();
+                let s = net.nodes[j].on_view_timeout(v).unwrap();
+                net.run(j, s, &up, false);
+            }
+        }
+        for j in up {
+            assert_eq!(net.nodes[j].view().number, 2, "node {j}");
         }
     }
 

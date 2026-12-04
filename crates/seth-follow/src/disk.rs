@@ -17,12 +17,17 @@ const EVERY: Duration = Duration::from_secs(30);
 /// The stores under `--data`, by the name they are exported under. The
 /// importing ones are written while a dump or snapshot is restored, before
 /// they take the place of the others.
-const STORES: [(&str, &str); 10] = [
+const STORES: [(&str, &str); 12] = [
     ("state", crate::store::FILE),
     ("history", crate::store::HISTORY),
+    ("history_index", crate::store::HISTORY_INDEX),
     ("changelog", crate::changelog::DIR),
     ("importing_state", crate::store::IMPORTING),
     ("importing_history", crate::store::IMPORTING_HISTORY),
+    (
+        "importing_history_index",
+        crate::store::IMPORTING_HISTORY_INDEX,
+    ),
     ("importing_changelog", crate::changelog::IMPORTING),
     ("validator_lanes", "validator/lanes"),
     ("validator_commits", "validator/commits"),

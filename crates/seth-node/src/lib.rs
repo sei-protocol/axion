@@ -74,6 +74,7 @@ impl Node {
                 number: 0,
                 hash: keccak256(genesis.to_string()).0,
                 timestamp: field("timestamp").unwrap_or(0),
+                time_nanos: field("timestamp").unwrap_or(0).wrapping_mul(1_000_000_000),
             },
             pool: Mutex::default(),
             log: OpenOptions::new()
@@ -225,6 +226,7 @@ impl Node {
             context: BlockContext {
                 number,
                 timestamp,
+                time_nanos: timestamp.wrapping_mul(1_000_000_000),
                 gas_limit: self.gas_limit,
                 chain_id: self.chain.chain_id,
                 coinbase: [0; 20],
@@ -250,6 +252,7 @@ impl Node {
             number,
             hash: keccak256(&header).0,
             timestamp,
+            time_nanos: block.context.time_nanos,
         };
         self.block_index.insert(self.head.hash, number);
         // Only the executed transactions are in the block.

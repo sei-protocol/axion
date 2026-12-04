@@ -1199,6 +1199,7 @@ pub fn plan_decoded(
         spec: chain.spec,
         number: context.number,
         timestamp: context.timestamp,
+        time_nanos: context.time_nanos,
         gas_limit: context.gas_limit,
         coinbase: Address::from(context.coinbase),
         base_fee: u64::try_from(U256::from_be_slice(&context.base_fee))
@@ -2024,6 +2025,7 @@ mod tests {
             context: seth_types::BlockContext {
                 number: 5,
                 timestamp: 1_700_000_000,
+                time_nanos: 1_700_000_000_000_000_000,
                 gas_limit: 30_000_000,
                 chain_id: 713_715,
                 coinbase: [0xd2; 20],

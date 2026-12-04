@@ -52,6 +52,7 @@ fn env() -> Env {
         spec: SpecId::AMSTERDAM,
         number: NUMBER,
         timestamp: TIMESTAMP,
+        time_nanos: TIMESTAMP * SECOND,
         gas_limit: 30_000_000,
         coinbase: Address::ZERO,
         base_fee: 0,
@@ -121,6 +122,7 @@ impl Harness {
         Env {
             number: self.number,
             timestamp: self.timestamp,
+            time_nanos: self.timestamp * SECOND,
             ..env()
         }
     }
@@ -1212,6 +1214,7 @@ fn calls_match_sei_chain() {
         let env = Env {
             number: c["number"].as_u64().unwrap(),
             timestamp: c["unixNano"].as_u64().unwrap() / SECOND,
+            time_nanos: c["unixNano"].as_u64().unwrap(),
             ..env()
         };
         let opts = Opts {
@@ -1276,7 +1279,7 @@ fn calls_match_sei_chain() {
         let closing_epoch = c["closingEpoch"].as_u64();
         let block = staking::Block {
             number: env.number,
-            now: env.timestamp * SECOND,
+            now: env.time_nanos,
             gas_limit: env.gas_limit,
             epoch: c["epoch"].as_u64(),
             closing_epoch,

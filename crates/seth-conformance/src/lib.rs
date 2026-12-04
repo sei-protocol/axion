@@ -26,9 +26,11 @@ pub fn fixed_hex<const N: usize>(value: &Value, name: &str) -> Result<[u8; N], S
 pub fn evm_only_input(input: &Value) -> Result<(FlatState, OrderedBlock, ChainSpec), String> {
     let context = &input["context"];
     let number = context["number"].as_u64().ok_or("number missing")?;
+    let timestamp = context["timestamp"].as_u64().ok_or("timestamp missing")?;
     let block_context = BlockContext {
         number,
-        timestamp: context["timestamp"].as_u64().ok_or("timestamp missing")?,
+        timestamp,
+        time_nanos: timestamp.wrapping_mul(1_000_000_000),
         gas_limit: context["gas_limit"].as_u64().ok_or("gas_limit missing")?,
         chain_id: input["chain_id"].as_u64().ok_or("chain_id missing")?,
         coinbase: fixed_hex(&context["coinbase"], "coinbase")?,

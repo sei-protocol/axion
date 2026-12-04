@@ -47,6 +47,7 @@ fn env() -> Env {
         spec: SpecId::AMSTERDAM,
         number: 5,
         timestamp: 1,
+        time_nanos: 1_000_000_000,
         gas_limit: 30_000_000,
         coinbase: Address::ZERO,
         base_fee: 0,

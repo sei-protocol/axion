@@ -75,7 +75,7 @@ impl Natives for Governance {
 
     fn end_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
         gov::write_genesis(state, &self.genesis, env.number)?;
-        for failure in gov::end_block(&self.electorate, state, env.number, env.timestamp) {
+        for failure in gov::end_block(&self.electorate, state, env.number, env.time_nanos) {
             let mut message = failure.message;
             if message.len() > MAX_FAILURE_LENGTH {
                 let mut end = MAX_FAILURE_LENGTH;

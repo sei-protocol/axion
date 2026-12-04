@@ -85,6 +85,7 @@ fn replay(engine: &dyn Engine, doc: &Value) -> Result<Vec<String>> {
         ..Tip::default()
     };
     let network = Network::giga_testnet_0(quantity(&block["gasLimit"])?.to());
+    let timestamp: u64 = quantity(&block["timestamp"])?.to();
     let executed = execute(
         engine,
         &mut state,
@@ -92,7 +93,9 @@ fn replay(engine: &dyn Engine, doc: &Value) -> Result<Vec<String>> {
         &tip,
         Block {
             height,
-            timestamp: quantity(&block["timestamp"])?.to(),
+            timestamp,
+            // The RPC block holds whole seconds only.
+            time_nanos: timestamp.wrapping_mul(1_000_000_000),
             prevrandao: fixed_hex(&block["mixHash"], "mixHash")?,
             hash: fixed_hex(&block["hash"], "hash")?,
             txs,

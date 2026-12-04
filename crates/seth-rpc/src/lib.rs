@@ -99,6 +99,8 @@ pub struct Head {
     pub number: u64,
     pub hash: [u8; 32],
     pub timestamp: u64,
+    /// The time in Unix nanoseconds, which a call gives Sei precompiles.
+    pub time_nanos: u64,
 }
 
 /// How far a chain that is catching up has come, as `eth_syncing` reports it.
@@ -597,6 +599,7 @@ fn head_env(chain: &dyn Chain) -> Env {
         spec: chain.chain().spec,
         number: head.number,
         timestamp: head.timestamp,
+        time_nanos: head.time_nanos,
         gas_limit: chain.gas_limit(),
         coinbase: Address::ZERO,
         base_fee: 0,

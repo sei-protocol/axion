@@ -221,6 +221,8 @@ struct Chain {
     state: MemState,
     electorate: Electorate,
     time: u64,
+    /// Nanoseconds past `time` of the block time.
+    nanos: u64,
     number: u64,
 }
 
@@ -237,8 +239,13 @@ impl Chain {
             state,
             electorate: Electorate::new((0..4).map(|n| (voter(n), U256::from(1)))),
             time: T0,
+            nanos: 0,
             number: 2,
         }
+    }
+
+    fn time_nanos(&self) -> u64 {
+        self.time * 1_000_000_000 + self.nanos
     }
 
     fn env(&self) -> Env {
@@ -247,6 +254,7 @@ impl Chain {
             spec: SpecId::AMSTERDAM,
             number: self.number,
             timestamp: self.time,
+            time_nanos: self.time_nanos(),
             gas_limit: 30_000_000,
             coinbase: Address::ZERO,
             base_fee: 0,
@@ -300,7 +308,8 @@ impl Chain {
     }
 
     fn end_block(&mut self) -> Vec<Failure> {
-        end_block(&self.electorate, &mut self.state, self.number, self.time)
+        let now = self.time_nanos();
+        end_block(&self.electorate, &mut self.state, self.number, now)
     }
 
     fn proposal(&mut self, id: u64) -> Option<Proposal> {
@@ -626,4 +635,17 @@ fn dec_rounds_half_to_even() {
         U256::from(2)
     );
     assert_eq!(tally::mul_dec(one, one), one);
+}
+
+#[test]
+fn a_proposal_is_submitted_at_the_block_nanoseconds() {
+    let mut chain = Chain::new();
+    chain.nanos = 123_456_789;
+    let input = call(
+        "submitTextProposal(string,string,bool)",
+        (b"t".to_vec(), b"d".to_vec(), true).abi_encode_params(),
+    );
+    chain.ok(voter(0), 2 * E18, &input);
+    let prop = chain.proposal(1).unwrap();
+    assert_eq!(prop.submit_time, T0 * 1_000_000_000 + 123_456_789);
 }

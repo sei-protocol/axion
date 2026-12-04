@@ -3,6 +3,7 @@
 pub mod dec;
 pub mod delegation;
 pub mod endblock;
+mod genesis;
 mod methods;
 mod query;
 pub mod staged;
@@ -15,6 +16,9 @@ use crate::params;
 
 pub use delegation::Block;
 pub use endblock::end_block;
+pub use genesis::{
+    add_genesis_validator, default_params, write_genesis, Genesis, GenesisValidator,
+};
 pub use methods::{required_gas, run};
 pub use storage::BondedValidator;
 

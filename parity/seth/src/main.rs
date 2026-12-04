@@ -4,8 +4,11 @@
 use serde_json::{json, Value};
 use seth_blockstm::BlockStm;
 use seth_conformance::evm_only_input;
-use seth_engine::{Engine, Sequential};
-use seth_executor::{execute_block_with, BlockOutput, FlatState, Receipt};
+use seth_engine::{Engine, Natives, NoNatives, Sequential};
+use seth_executor::{execute_block_over, BlockOutput, FlatState, Receipt};
+use seth_giga::autobahn::{evm_genesis, Alloc, Genesis};
+use seth_giga::autobahn_json;
+use seth_giga::governance::{from_autobahn, RELEASE_NAMES};
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX};
 use std::{collections::BTreeMap, env, fs, process::ExitCode};
 
@@ -45,9 +48,22 @@ fn main() -> ExitCode {
     for case in cases {
         let name = case["name"].as_str().unwrap_or("unnamed");
         let mut found = Vec::new();
-        match run(engine, &case["input"]) {
-            Ok(seth) => compare("", &seth, &case["output"], &mut found),
-            Err(error) => found.push(format!("input rejected by Seth: {error}")),
+        if let Some(config) = case["input"]["autobahn_config"].as_str() {
+            let seth = start(config.as_bytes());
+            let sei = &case["output"];
+            if seth.is_ok() != (sei["valid"] == true) {
+                found.push(format!(
+                    "valid: seth={:?} sei-chain={} ({})",
+                    seth.err(),
+                    sei["valid"],
+                    sei["error"]
+                ));
+            }
+        } else {
+            match run(engine, &case["input"]) {
+                Ok(seth) => compare("", &seth, &case["output"], &mut found),
+                Err(error) => found.push(format!("input rejected by Seth: {error}")),
+            }
         }
         for difference in &found {
             println!("{name}: {difference}");
@@ -66,10 +82,52 @@ fn main() -> ExitCode {
     }
 }
 
+/// Reads an autobahn.json as `seth-follow` does at startup: the chain ID and
+/// `evm_alloc`, governance and staking, and a committee that is not empty.
+fn start(config: &[u8]) -> Result<(), String> {
+    evm_genesis(config, 1).map_err(|e| e.to_string())?;
+    from_autobahn(config, RELEASE_NAMES, vec![], false)?;
+    let doc = autobahn_json::read(config).map_err(|e| e.to_string())?;
+    let file: Value = serde_json::from_str(&doc.text).map_err(|e| e.to_string())?;
+    match file["validators"].as_array() {
+        Some(validators) if !validators.is_empty() => Ok(()),
+        _ => Err("no validators".into()),
+    }
+}
+
 fn run(engine: &dyn Engine, input: &Value) -> Result<Value, String> {
     let (mut state, block, chain) = evm_only_input(input)?;
+    let governance = match input["autobahn"].as_str() {
+        Some(autobahn) => Some(
+            from_autobahn(autobahn.as_bytes(), RELEASE_NAMES, vec![], false)?
+                .ok_or("autobahn sets no evm_governance")?,
+        ),
+        None => None,
+    };
+    let natives: &dyn Natives = match &governance {
+        Some(governance) => governance,
+        None => &NoNatives,
+    };
+    // A chain's first block is 1, and it sets up the protocol accounts and
+    // the evm_alloc accounts.
+    let first = input["context"]["number"] == 1;
+    let alloc = match input["autobahn"].as_str() {
+        Some(autobahn) if first => {
+            Alloc::from_autobahn(autobahn.as_bytes(), 1).map_err(|e| e.to_string())?
+        }
+        _ => None,
+    };
+    let genesis = first.then_some(Genesis {
+        protocol_accounts: true,
+        alloc: alloc.as_ref(),
+        natives,
+    });
+    let natives: &dyn Natives = match &genesis {
+        Some(genesis) => genesis,
+        None => natives,
+    };
     Ok(
-        match execute_block_with(engine, &mut state, &block, &chain) {
+        match execute_block_over(engine, natives, &mut state, &|_| None, &block, &chain) {
             Ok(output) => json!({
                 "valid": true,
                 "gas_used": output.gas_used,

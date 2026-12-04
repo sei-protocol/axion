@@ -11,6 +11,7 @@ seth-blockstm = { path = "../../crates/seth-blockstm" }
 seth-conformance = { path = "../../crates/seth-conformance" }
 seth-engine = { path = "../../crates/seth-engine" }
 seth-executor = { path = "../../crates/seth-executor" }
+seth-giga = { path = "../../crates/seth-giga" }
 seth-state-layout = { path = "../../crates/seth-state-layout" }
 
 [lints]

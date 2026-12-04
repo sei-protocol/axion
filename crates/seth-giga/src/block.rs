@@ -39,8 +39,6 @@ pub struct Network {
     /// The balance an account with no state reads as, or `None` if it reads
     /// as no account.
     pub missing_account_balance: Option<U256>,
-    /// The chain ID the app hash commits to, which the live network leaves at 0.
-    pub app_chain_id: u64,
     /// The genesis consensus max gas, which every block executes at.
     pub gas_limit: u64,
     /// The contracts a network with `evm_governance` runs.
@@ -72,7 +70,6 @@ impl Network {
                 spec: SpecId::AMSTERDAM,
             },
             missing_account_balance: Some(missing_account_balance()),
-            app_chain_id: 0,
             gas_limit,
             governance: None,
             initial_height: None,
@@ -259,6 +256,14 @@ fn plan_on(
         base_fee: base_fee.to_be_bytes(),
         prevrandao: block.prevrandao,
         parent_hash: *parent_hash,
+        epoch: network
+            .epochs
+            .as_ref()
+            .and_then(|e| e.epoch_of(block.height)),
+        closing_epoch: network
+            .epochs
+            .as_ref()
+            .and_then(|e| e.closing_epoch(block.height)),
     };
     let Ordered {
         txs: order,
@@ -506,7 +511,7 @@ pub fn seal(
         .collect();
     let receipt_hash = receipt_hash(&receipts);
     let app_hash = AppHashData {
-        chain_id: network.app_chain_id,
+        chain_id: network.evm.chain_id,
         height: plan.height,
         block_hash: plan.hash,
         state_hash,
@@ -728,7 +733,7 @@ mod tests {
         }
     }
 
-    /// Blocks run by sei-chain's EVM-only app (c81203dc7) with the default
+    /// Blocks run by sei-chain's EVM-only app (d1142e120) with the default
     /// storage config and epochs of 1000 roads, starting from InitChain at
     /// height 1: two transfers in reverse nonce order, a transfer whose nonce
     /// is stale, a create that writes storage and logs, a call that fails, and
@@ -743,7 +748,7 @@ mod tests {
                 "1293ed1c6de150c5e51dd30ee5969f07ffbce0fbdc0c8f223d5e8394f2ab0ff0",
                 "81951044cbcbf3a8abd7f790cb8ffbca9f4365daad1c1cc183d43d4433b75b6c",
                 "98fe31af5bc26cdc5cf956e60873a359fd8e32e7d1de64d299b6399f4653f100",
-                "466284d19bd1932663a68c053008f9226d793ec371f507146198b7a5e1a3f405",
+                "23a284c3358b2199bdb3e9029c805518dac6bc79ad55a6ceefab29e3bd0c1124",
             ),
             (
                 vec![legacy_transfer(1)],
@@ -751,7 +756,7 @@ mod tests {
                 "beb14118a007408e8504f838a29f2d0cb711af9c36e73c3924546bd290258091",
                 "7e2d2003f1744f035927f1c393026b7bb28bcabfc2c544d330973dbe99a58da7",
                 "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                "8e729922bedd667c29587a988527b3695eac95df70ac0707cd3c64e5331dc9f6",
+                "2625c27478d702e4dff0f7c1418c1d7e32fded30a17420c0f18257b6d9dedad7",
             ),
             (
                 vec![
@@ -768,7 +773,7 @@ mod tests {
                 "94513bfaea05cdb035220ea9ca056c9e22211164581ade423605073cffddad44",
                 "95989206f9b918078ebd59551d15d37ad1ce4a0726fb04ad81265d247169f024",
                 "3fa33fe81cf04de1be4c41d41da98b3fdef9d5077f504566236f2b8803d6110b",
-                "c24bc9278fb61e600a8b8cc0cb0e707c7c372d4a946e155f42dbf9b587688eec",
+                "1a5f6dfe620be146e7bd342e529d711054a7cb40c4feb73644d34a0660f6cea1",
             ),
             (
                 vec![],
@@ -776,7 +781,7 @@ mod tests {
                 "3fe97da9ac605f4bb635db45d5219dfd8e705026e5cbd92c753bbc342e5b6d2c",
                 "63ab178800c875a72ae1c32102bb76b43baa7aa581dc375ccde15009a6d95b5b",
                 "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                "8067105418acaf2e40de223731a9e49e33f515e9d7df619f51424aa6ddd38801",
+                "05f5992088d8cf57870cdcbd551bbc4e12e431913237486d17d003c59aadffe8",
             ),
         ];
         let mut network = Network::giga_testnet_0(GAS_LIMIT);
@@ -785,7 +790,7 @@ mod tests {
         check(&network, expected);
     }
 
-    /// App hashes of blocks run by sei-chain's EVM-only app (c81203dc7) from
+    /// App hashes of blocks run by sei-chain's EVM-only app (d1142e120) from
     /// InitChain at height 1, with epochs of 1000 roads and an `evm_alloc` of 2^70 wei for the test
     /// signer and 7 wei for 0x…02: a transfer from the signer beside one from
     /// an account the alloc does not fund, another transfer, and an empty
@@ -798,10 +803,10 @@ mod tests {
         network.initial_height = Some(1);
         network.epochs = two_validator_epochs(1_000);
         network.missing_account_balance = None;
-        network.alloc = Some(Arc::new(Alloc {
-            height: 1,
-            balances: vec![(other, U256::from(7)), (signer, U256::from(1) << 70)],
-        }));
+        network.alloc = Some(Arc::new(Alloc::from_balances(
+            1,
+            vec![(other, U256::from(7)), (signer, U256::from(1) << 70)],
+        )));
         let expected = [
             (
                 vec![legacy_transfer(0), legacy_transfer_from(2, 0)],
@@ -809,7 +814,7 @@ mod tests {
                 "429fe570b9258a9282d5f49d277e95afed0804953fe906f83211895d1cf65314",
                 "3d569c0076006b62e245061faebbd6ff7b90e962d4d43be12c1501a5a471024a",
                 "47c4da701a21b957517bb4e8f8bb7bb52c9704f4bac18049b13068b53a4e98c2",
-                "331ce29e700dc3a8f95a413130f67fc06ee506090f821b80ea04bce0636479b7",
+                "4e18cbe300fd21d7089cae5d7e81e3ff22af18475d8203374c4d93529a1ae66b",
             ),
             (
                 vec![legacy_transfer(1)],
@@ -817,7 +822,7 @@ mod tests {
                 "55fa7b27427e8b95c53cc2aea9c42c1e9dad4c698e7734edff1e8e811f54c254",
                 "6bc38578984023270726d76ac06617687faf696249bce4ace8660c359a8ad144",
                 "6b8f755effc1b6e8bdc867b5d1322522b8221fc7bdf75712e60b9a8b750701bc",
-                "456d277e7520722a21be8b8d8a794ccc690db799d9901867d7214c65ef420f96",
+                "4a35cd847a4371c2f5306d433acf23aa6a3b57caa0617ef10a03c6a418b9095d",
             ),
             (
                 vec![],
@@ -825,7 +830,7 @@ mod tests {
                 "92bd31bb3fbc3063701de4cec98d5fa93fc84957c4b0eca1bce8fca9ceb312ab",
                 "eafa6758f9a9ea80a32d71e6576859c676ecb5ab6d41aff8d7da3276f10a45db",
                 "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                "09799fa86993ccc8f81ecc13cf4bfa352ba3021cb54060744899d1a4826b8218",
+                "4eec7da4f6ae957b1bb2c95e6c327de5a158f2aad6b9e417601429c7b4cfecbe",
             ),
         ];
         check(&network, expected);
@@ -840,14 +845,14 @@ mod tests {
         network.initial_height = Some(1);
         network.epochs = two_validator_epochs(1_000);
         network.missing_account_balance = None;
-        network.alloc = Some(Arc::new(Alloc {
-            height: 1,
-            balances: vec![
+        network.alloc = Some(Arc::new(Alloc::from_balances(
+            1,
+            vec![
                 (other, U256::from(7)),
                 (unfunded, U256::ZERO),
                 (signer, U256::from(1) << 70),
             ],
-        }));
+        )));
         let expected = [
             (
                 vec![legacy_transfer(0), legacy_transfer_from(2, 0)],
@@ -855,7 +860,7 @@ mod tests {
                 "e6648620460e592ef43dca4203ea9e64f4cb24ede67699f4a9bdaf2c2b923daf",
                 "a6af9031dee8f5474e10540a30a677a1429c7aca5651b40388e814aea9852530",
                 "47c4da701a21b957517bb4e8f8bb7bb52c9704f4bac18049b13068b53a4e98c2",
-                "db1fd183ae3d0bce9534d9317e30ac6fdde2cbe7ffd5ff8bf5f932a27f2e8630",
+                "06628b4d5102d0963aa025133d75e5df83f1af24f80ca192fba1d67c153e050b",
             ),
             (
                 vec![legacy_transfer(1)],
@@ -863,7 +868,7 @@ mod tests {
                 "0ed5f87ef96ee6e441f3ce560de7f0b5651459bfead26835b52d43e1bb7f00f0",
                 "6bc38578984023270726d76ac06617687faf696249bce4ace8660c359a8ad144",
                 "6b8f755effc1b6e8bdc867b5d1322522b8221fc7bdf75712e60b9a8b750701bc",
-                "40d191349b5d7aa277b947bbf23672fb4c36278cf03cac0c336ad7176ff10743",
+                "a91c218aef369954ec12350864003f0d042b86a4353389779d7cb7df5c7ca53f",
             ),
             (
                 vec![],
@@ -871,10 +876,140 @@ mod tests {
                 "bd421767b0b576a4c99696051814dcd09d414dfe0cf3f864ce211b4150ce995e",
                 "eafa6758f9a9ea80a32d71e6576859c676ecb5ab6d41aff8d7da3276f10a45db",
                 "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                "1abb24ebba9ad0708ddde9b389759e02243b0c533b890bf7bcb4d73f57995427",
+                "3a0b21a17491f94e734cbf1a341c3cab376a7e93c953b3a390d7a011a794a290",
             ),
         ];
         check(&network, expected);
+    }
+
+    /// Storage gives an evm_alloc account no nonce, with or without a
+    /// balance, as sei-chain's genesis `SetState` does.
+    #[test]
+    fn alloc_storage_gives_no_nonce() {
+        let autobahn = br#"{"evm_alloc":{
+            "0x0000000000000000000000000000000000005701":{"balance":"0x1","storage":{"0x0000000000000000000000000000000000000000000000000000000000000000":"0x0000000000000000000000000000000000000000000000000000000000000009"}},
+            "0x0000000000000000000000000000000000005702":{"storage":{"0x0000000000000000000000000000000000000000000000000000000000000000":"0x000000000000000000000000000000000000000000000000000000000000000b","0x0000000000000000000000000000000000000000000000000000000000000003":"0x0000000000000000000000000000000000000000000000000000000000000000"}}}}"#;
+        let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        network.initial_height = Some(1);
+        network.alloc = crate::autobahn::Alloc::from_autobahn(autobahn, 1)
+            .expect("alloc")
+            .map(Arc::new);
+        network.missing_account_balance = None;
+        let mut state = FlatState::new();
+        execute(
+            &Sequential,
+            &mut state,
+            &network,
+            &Tip::default(),
+            test_block(1, vec![]),
+        )
+        .expect("block");
+        let word = |n: u8| {
+            let mut word = [0; 32];
+            word[31] = n;
+            word
+        };
+        for (last, slot, value) in [(1, 0, 9), (2, 0, 11), (2, 3, 0)] {
+            let mut address = [0; 20];
+            address[18..].copy_from_slice(&[0x57, last]);
+            assert_eq!(state.nonce(&address).unwrap(), 0);
+            assert_eq!(state.storage(&address, &word(slot)).unwrap(), word(value));
+        }
+    }
+
+    /// The history contract set up at the initial height keeps the parent
+    /// hash of that block, as sei-chain's `runBlockStart` stores it after the
+    /// genesis accounts.
+    #[test]
+    fn the_initial_height_stores_its_parent_hash() {
+        let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        network.initial_height = Some(1);
+        let mut state = FlatState::new();
+        let tip = Tip {
+            block_hash: [7; 32],
+            ..Tip::default()
+        };
+        execute(
+            &Sequential,
+            &mut state,
+            &network,
+            &tip,
+            test_block(1, vec![]),
+        )
+        .expect("block");
+        let history = seth_engine::HISTORY_STORAGE_ADDRESS.into_array();
+        assert_eq!(state.storage(&history, &[0; 32]).unwrap(), [7; 32]);
+    }
+
+    /// Two validators staking 30 and 20 SEI from genesis, with epochs of 3
+    /// roads: staking's snapshot at the end of epoch 0 gives epoch 2 its
+    /// committee, as sei-chain's node does.
+    #[test]
+    fn staking_gives_epoch_2_its_committee() {
+        let keys = [[1u8; 32], [2u8; 32]];
+        let validator = |i: usize, stake: &str| {
+            format!(
+                r#"{{"validator_key":"validator:ed25519:public:{}","evm_voter":"0x00000000000000000000000000000000000000a{i}","evm_stake":{{"operator":"0x00000000000000000000000000000000000000b{i}","self_delegation":"{stake}","min_self_delegation":"0xde0b6b3a7640000"}}}}"#,
+                hex::encode(keys[i])
+            )
+        };
+        let autobahn = format!(
+            r#"{{"validators":[{},{}],"evm_staking":{{}},
+            "evm_alloc":{{"0x00000000000000000000000000000000000000b0":"0x1a055690d9db80000",
+            "0x00000000000000000000000000000000000000b1":"0x1158e460913d00000"}},
+            "evm_governance":{{"params":{{"voting_period":"48h","expedited_voting_period":"24h",
+            "min_deposit":10000000000000000000,"max_deposit_period":"48h",
+            "min_expedited_deposit":20000000000000000000,"quorum":334000000000000000,
+            "threshold":500000000000000000,"veto_threshold":334000000000000000,
+            "expedited_quorum":667000000000000000,"expedited_threshold":667000000000000000}}}}}}"#,
+            validator(0, "0x1a055690d9db80000"),
+            validator(1, "0x1158e460913d00000"),
+        );
+        let governance = crate::governance::from_autobahn(
+            autobahn.as_bytes(),
+            crate::governance::RELEASE_NAMES,
+            vec![],
+            false,
+        )
+        .expect("config")
+        .expect("governed");
+        let mut network = Network::giga_testnet_0(GAS_LIMIT);
+        network.initial_height = Some(1);
+        network.governance = Some(Arc::new(governance));
+        network.alloc = crate::autobahn::Alloc::from_autobahn(autobahn.as_bytes(), 1)
+            .expect("alloc")
+            .map(Arc::new);
+        network.missing_account_balance = None;
+        network.epochs = Some(Arc::new(EpochParams {
+            first_road: 1,
+            length: 3,
+            weights: keys.map(|key| (key, 1)).to_vec(),
+        }));
+        let mut state = FlatState::new();
+        let mut tip = Tip::default();
+        for height in 1..=3 {
+            tip = execute(
+                &Sequential,
+                &mut state,
+                &network,
+                &tip,
+                test_block(height, vec![]),
+            )
+            .expect("block")
+            .tip;
+        }
+        let registry = crate::epochs::read(state.view())
+            .expect("row")
+            .expect("registry");
+        let weights = |index: usize| {
+            registry.epochs()[index]
+                .members
+                .iter()
+                .map(|m| (m.key, m.weight))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(weights(1), [(keys[0], 1), (keys[1], 1)]);
+        assert_eq!(weights(2), [(keys[0], 30), (keys[1], 20)]);
     }
 
     /// The epochs of two validators of weight 1, `length` roads each, from
@@ -896,7 +1031,7 @@ mod tests {
     /// hashes.
     type Expected<'a> = (Vec<Vec<u8>>, &'a str, &'a str, &'a str, &'a str, &'a str);
 
-    /// Empty blocks run by sei-chain's EVM-only app (c81203dc7) from
+    /// Empty blocks run by sei-chain's EVM-only app (d1142e120) from
     /// InitChain at height 1, with two validators of weight 1 and epochs of
     /// 3 roads: roads 1, 3 and 6 write the epoch registry row.
     #[test]
@@ -913,7 +1048,7 @@ mod tests {
                     "e4e1f98231056f442c9a8cad1ad1bdd7b4115db2db78a6e2f1f044c6ed2ec42e",
                     "42ef8b2f6e91c866a7e4e0290ed5a9819e5d755ff03ea4e07853648893f84718",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "bf1002a775f92a2fbb070e1a30077011abddb16cee7ba6b389af67ff05add1de",
+                    "0a35b77e9e3b023be9a757799623c9f95095dbea2b3e1b1b208416a0796c50fa",
                 ),
                 (
                     Vec::new(),
@@ -921,7 +1056,7 @@ mod tests {
                     "a3077ad0f7ac10d13bc010b3e2d0cce616be0a91e4a5a34a336b9f0268a416b4",
                     "31ef5de0827daa670b30f6635ad7c76d33aa430e38a35092cab9515ae3d8035e",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "677155f36b095b9c82aded0d3b854b12c0dbbf2549b7a21037e3178ae7a10633",
+                    "1e1ae3716a8a2cd6ffff67e0a3f7801dc5ded0984c3dd49393d9e8111805aa25",
                 ),
                 (
                     Vec::new(),
@@ -929,7 +1064,7 @@ mod tests {
                     "88e4e7257147c26e136b1f8b9b2220c36bdd43541d412d62c60b29dcca77cb7a",
                     "c51a6025913f820190a1ce13a3bf9fd9d9bd3cb131f95b8610bf6cdbb1f3a23b",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "293cf7cfb08259bd7fb111efa152522b1ab7ca4121c7878222fb3d47102dac1f",
+                    "35d38c54a5c01433769be5a93058869df67f87c872255a483aec6daf10c60a35",
                 ),
                 (
                     Vec::new(),
@@ -937,7 +1072,7 @@ mod tests {
                     "26ab6d133f3733eb8438a73db3e8d84353710fb05fada535b2e3094f16b76f62",
                     "3730f50f4c057c6adb39440dc7141937ce8e2d0f0b886365a6a958fed79340ad",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "836ff48a427e68055f4b8053e6c1207f627bf5a8fcbd451e58c57d056243bbaa",
+                    "c6240e21f340c92ebad64460cfb50f9a14f7f9b0b4a9e71e85f6c54af4c5006e",
                 ),
                 (
                     Vec::new(),
@@ -945,7 +1080,7 @@ mod tests {
                     "80774fcb2c09b6824c426d9507d10c1157c47c016e61607fdc525760e068ee74",
                     "35abfd036fdcab84bc662582e2e84cba4df97f541628e8134f5a753192f419fa",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "fdd66e4abfde1280c5252af658b231d107ffb7a087f2fc6427d0650bddb8ac8f",
+                    "79ed3de662376b76fcb37c354204a19edc8f68cb5cfe37cd39c543c47b9f4c6a",
                 ),
                 (
                     Vec::new(),
@@ -953,7 +1088,7 @@ mod tests {
                     "b14f61c3945c16be215ad83194c06345cb6221a6179a3f3d2513894301ecb9d3",
                     "eb3181eed3b1eb37a331ad35b04e07ac8a4f039b409a49e155ef9185373a146e",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "20b51110f9ac62bbd41da9ac536030f9fd0b700d0cf34d272dfe679bb24428e2",
+                    "9f6dfea12180f6575cd61329dffadf271ca676998a92fb8cd78bfd8d355f7527",
                 ),
                 (
                     Vec::new(),
@@ -961,7 +1096,7 @@ mod tests {
                     "312e185ea3c56fcd1080fe217295bdb13e3ab87282fb1a209cf46b1feafadf3d",
                     "0caf4b5740103113f5a130bf42c358340df12ea739615c531fbb6fb4c1549592",
                     "b76c94e23577845473017e9ffd350313a3a8fe4e63fd7ac0a869ae9ff2f9129b",
-                    "59ce4de9eae394b4930c2540bf19badd038f47fc50ef71bc76f2e15aac3900ee",
+                    "7bd91ebc04ea6490f61e364c37d1be7ebe8116b4c8a6f30f07efe7e93585befd",
                 ),
             ],
         );

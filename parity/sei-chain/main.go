@@ -22,6 +22,7 @@ import (
 	sdk "github.com/sei-protocol/sei-chain/sei-cosmos/types"
 	gigatypes "github.com/sei-protocol/sei-chain/sei-db/state_db/giga/types"
 	abevm "github.com/sei-protocol/sei-chain/sei-tendermint/autobahn/evm"
+	"github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils"
 )
 
 type file struct {
@@ -41,6 +42,11 @@ type input struct {
 	Context  blockCtx  `json:"context"`
 	PreState []account `json:"pre_state"`
 	Txs      []string  `json:"txs"`
+	// Autobahn is the autobahn.json whose custom precompiles run the block.
+	Autobahn string `json:"autobahn,omitempty"`
+	// AutobahnConfig is an autobahn.json that a node either starts from or
+	// refuses; such a case has no block.
+	AutobahnConfig string `json:"autobahn_config,omitempty"`
 }
 
 type blockCtx struct {
@@ -51,6 +57,10 @@ type blockCtx struct {
 	BaseFee    string `json:"base_fee"`
 	Prevrandao string `json:"prevrandao"`
 	ParentHash string `json:"parent_hash"`
+	// Epoch and ClosingEpoch are the consensus epoch the block is in and the
+	// one it closes, which staking's EndBlock reads.
+	Epoch        *uint64 `json:"epoch,omitempty"`
+	ClosingEpoch *uint64 `json:"closing_epoch,omitempty"`
 }
 
 type account struct {
@@ -96,6 +106,7 @@ func main() {
 	vectors := flag.String("vectors", "", "specs 03-evm-only-execution.json whose inputs to include")
 	seed := flag.Int64("seed", 1, "seed for generated cases")
 	count := flag.Int("count", 200, "number of generated cases")
+	stakingChains := flag.Int("staking-chains", 12, "number of generated chains that run EVM-only staking")
 	ref := flag.String("ref", "", "sei-chain commit, recorded in the output")
 	out := flag.String("out", "", "output file")
 	flag.Parse()
@@ -117,7 +128,12 @@ func main() {
 		}
 	}
 	cases = append(cases, generate(*seed, *count)...)
+	cases = append(cases, stakingCases(*seed, *stakingChains)...)
+	cases = append(cases, firstBlockCase())
 	for i := range cases {
+		if cases[i].Output != nil {
+			continue
+		}
 		o, err := run(cases[i].Input)
 		if err != nil {
 			log.Fatalf("%s: %v", cases[i].Name, err)
@@ -174,24 +190,48 @@ func run(in input) (*output, error) {
 		txs[i] = raw
 	}
 	receipts := evmonly.NewMemoryReceiptStore()
-	executor := evmonly.NewExecutor(
-		evmonly.Config{DisableGasPriceCheck: true},
+	cfg := evmonly.Config{DisableGasPriceCheck: true}
+	opts := []evmonly.Option{
 		evmonly.WithStore(readOnlyStore{evmonly.NewMemoryStore(state)}),
 		evmonly.WithReceiptStore(receipts),
-	)
+	}
+	var alloc map[common.Address]evmonly.GenesisAccount
+	if in.Autobahn != "" {
+		fc, err := loadAutobahn(in.Autobahn)
+		if err != nil {
+			return nil, err
+		}
+		if cfg.CustomPrecompiles, err = customPrecompiles(fc); err != nil {
+			return nil, err
+		}
+		alloc = fc.EVMGenesisAlloc().Or(nil)
+	}
+	// A chain's first block is 1, and it sets up the protocol accounts and
+	// the evm_alloc accounts, as a node does at its initial height.
+	if in.Context.Number == 1 {
+		opts = append(opts, evmonly.WithGenesisAlloc(1, alloc))
+	}
+	block := evmonly.BlockContext{
+		Number:      in.Context.Number,
+		UnixNano:    in.Context.Timestamp * uint64(time.Second),
+		GasLimit:    in.Context.GasLimit,
+		ChainID:     new(big.Int).SetUint64(in.ChainID),
+		BaseFee:     new(big.Int).SetBytes(common.FromHex(in.Context.BaseFee)),
+		BlobBaseFee: new(big.Int),
+		Coinbase:    common.HexToAddress(in.Context.Coinbase),
+		ParentHash:  common.HexToHash(in.Context.ParentHash),
+		PrevRandao:  common.HexToHash(in.Context.Prevrandao),
+	}
+	if e := in.Context.Epoch; e != nil {
+		block.Epoch = utils.Some(*e)
+	}
+	if e := in.Context.ClosingEpoch; e != nil {
+		block.ClosingEpoch = utils.Some(*e)
+	}
+	executor := evmonly.NewExecutor(cfg, opts...)
 	defer executor.Close()
 	result, err := executor.ExecuteBlock(context.Background(), evmonly.BlockRequest{
-		Context: evmonly.BlockContext{
-			Number:      in.Context.Number,
-			UnixNano:    in.Context.Timestamp * uint64(time.Second),
-			GasLimit:    in.Context.GasLimit,
-			ChainID:     new(big.Int).SetUint64(in.ChainID),
-			BaseFee:     new(big.Int).SetBytes(common.FromHex(in.Context.BaseFee)),
-			BlobBaseFee: new(big.Int),
-			Coinbase:    common.HexToAddress(in.Context.Coinbase),
-			ParentHash:  common.HexToHash(in.Context.ParentHash),
-			PrevRandao:  common.HexToHash(in.Context.Prevrandao),
-		},
+		Context:    block,
 		Txs:        txs,
 		TxsOrdered: true,
 	})
@@ -276,4 +316,24 @@ func toReceipt(r *ethtypes.Receipt, tx evmonly.TxResult) receipt {
 		out.Logs = append(out.Logs, entry)
 	}
 	return out
+}
+
+// firstBlockCase is a chain's first block with no autobahn.json, which sets up
+// only the protocol accounts.
+func firstBlockCase() tcase {
+	return tcase{Name: "first block without evm_alloc", Input: input{
+		ChainID: chainID,
+		Fork:    "sei-amsterdam",
+		Context: blockCtx{
+			Number:     1,
+			Timestamp:  1_700_000_000,
+			GasLimit:   30_000_000,
+			Coinbase:   "0x00000000000000000000000000000000000000fe",
+			BaseFee:    common.Hash{}.Hex(),
+			Prevrandao: common.Hash{}.Hex(),
+			ParentHash: common.Hash{}.Hex(),
+		},
+		PreState: []account{},
+		Txs:      []string{},
+	}}
 }

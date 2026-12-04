@@ -99,6 +99,10 @@ pub struct Env {
     pub base_fee: u64,
     pub prevrandao: B256,
     pub parent_hash: B256,
+    /// The epoch the block is in, when the block knows it.
+    pub epoch: Option<u64>,
+    /// The epoch the block is the last block of, when it closes one.
+    pub closing_epoch: Option<u64>,
 }
 
 impl Env {
@@ -611,6 +615,8 @@ mod tests {
             base_fee: 0,
             prevrandao: B256::ZERO,
             parent_hash: B256::from([9; 32]),
+            epoch: None,
+            closing_epoch: None,
         };
         let history = |slot: U256| Ok::<_, ()>(slot + U256::from(1));
         let hash = |number| env.block_hash(number, history).unwrap();
@@ -655,6 +661,8 @@ mod tests {
             base_fee: 0,
             prevrandao: B256::ZERO,
             parent_hash: B256::ZERO,
+            epoch: None,
+            closing_epoch: None,
         };
         // SLOTNUM; a cold EXTCODESIZE; an SSTORE that sets a cold slot.
         for (code, gas) in [

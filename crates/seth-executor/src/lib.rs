@@ -1206,6 +1206,8 @@ pub fn plan_decoded(
             .map_err(|_| BlockError::Internal("base fee exceeds u64".to_owned()))?,
         prevrandao: B256::from(context.prevrandao),
         parent_hash: B256::from(context.parent_hash),
+        epoch: context.epoch,
+        closing_epoch: context.closing_epoch,
     };
     let pre = WithAbsent { state, absent };
     let begun = seth_engine::begin_block(&env, &pre, natives).map_err(BlockError::Engine)?;
@@ -2036,6 +2038,8 @@ mod tests {
                 },
                 prevrandao: [1; 32],
                 parent_hash: [2; 32],
+                epoch: None,
+                closing_epoch: None,
             },
             txs,
         }

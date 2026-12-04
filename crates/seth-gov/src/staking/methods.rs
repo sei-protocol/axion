@@ -381,7 +381,7 @@ fn check_args(method: Method, value: U256, args: &[Value]) -> Result<(), String>
     }
 }
 
-fn check_amount(amount: U256) -> Result<(), String> {
+pub(super) fn check_amount(amount: U256) -> Result<(), String> {
     if amount.is_zero() || !(amount % WEI_PER_USEI).is_zero() {
         return Err(format!("{ERR_INVALID_AMOUNT}: {amount}"));
     }

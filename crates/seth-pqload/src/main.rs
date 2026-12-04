@@ -23,6 +23,7 @@ use seth_sip5::{ML_DSA_44, SLH_DSA_SHA2_128S};
 const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts N --auth AUTH [--base-port P] [--consensus classical|mldsa65|mldsa87]\n\
                      \x20      seth-pqload run --dir DIR --workload noop|erc20|clob --auth AUTH --rates R[,R...]\n\
                      \x20                      --first-account I --accounts N --step-secs S --out FILE [--pids FILE]\n\
+                     \x20                      [--presigned DIR]\n\
                      AUTH is classical, mldsa44 or slh128s.";
 
 pub const CHAIN_ID: u64 = 713_799;

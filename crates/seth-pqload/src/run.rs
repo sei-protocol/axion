@@ -245,12 +245,18 @@ impl Net {
             max_fee,
         });
         let owner = &self.validators[self.owner(deployer.address)].rpc;
-        let hash = call(
-            owner,
-            "eth_sendRawTransaction",
-            vec![json!(format!("0x{}", hex::encode(&raw)))],
-        )
-        .await?;
+        // A validator that has only just started refuses until its view of
+        // the state holds the genesis.
+        let mut tries = 0;
+        let hash = loop {
+            let raw = json!(format!("0x{}", hex::encode(&raw)));
+            match call(owner, "eth_sendRawTransaction", vec![raw]).await {
+                Ok(hash) => break hash,
+                Err(why) if tries == 60 => return Err(why),
+                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+            }
+            tries += 1;
+        };
         for _ in 0..300 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let receipt = call(
@@ -366,10 +372,28 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
         _ => return Err(format!("--workload {name} is not valid")),
     };
 
+    // Signed transactions are kept by all that they sign over.
+    let target = match &workload {
+        Workload::Noop => Address::ZERO,
+        Workload::Erc20(target) | Workload::Clob(target) => *target,
+    };
+    let auth_name: String = flag(flags, "auth")?;
+    let kept = flags
+        .get("presigned")
+        .map(|dir| format!("{dir}/{auth_name}-{name}-{target:x}-{max_fee}"));
+    if let Some(dir) = flags.get("presigned") {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
     let mut steps = Vec::new();
     for (i, rate) in rates.iter().enumerate() {
         let accounts = first + i as u64 * per_step..first + (i as u64 + 1) * per_step;
-        let step = step(&net, &workload, auth, accounts, *rate, secs, max_fee).await?;
+        let load = Load {
+            rate: *rate,
+            secs,
+            max_fee,
+            kept: kept.as_deref(),
+        };
+        let step = step(&net, &workload, auth, accounts, load).await?;
         eprintln!("{name} {rate}/s: {step}");
         steps.push(step);
     }
@@ -405,6 +429,44 @@ async fn agreement(net: &Net) -> Result<(bool, u64), String> {
     Ok((agreed, height))
 }
 
+/// One step's load.
+struct Load<'a> {
+    /// Transactions a second, for `secs` seconds.
+    rate: u64,
+    secs: u64,
+    max_fee: u128,
+    /// The start of the path signed transactions are kept at, if they are.
+    kept: Option<&'a str>,
+}
+
+/// The transactions kept in the file at `path`, each behind its length;
+/// none if there is no such file, and none from a torn tail on.
+fn read_kept(path: &str) -> Vec<Vec<u8>> {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let (mut txs, mut rest) = (Vec::new(), &bytes[..]);
+    while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+        let len = u32::from_be_bytes(*len) as usize;
+        let Some((tx, tail)) = tail.split_at_checked(len) else {
+            break;
+        };
+        txs.push(tx.to_vec());
+        rest = tail;
+    }
+    txs
+}
+
+/// Appends `txs` to the file at `path`, after the whole ones it holds.
+fn keep(path: &str, txs: &[Vec<u8>]) -> Result<(), String> {
+    let mut all: Vec<Vec<u8>> = read_kept(path);
+    all.extend_from_slice(txs);
+    let mut bytes = Vec::new();
+    for tx in &all {
+        bytes.extend((tx.len() as u32).to_be_bytes());
+        bytes.extend(tx);
+    }
+    std::fs::write(path, bytes).map_err(|e| e.to_string())
+}
+
 /// Sends `rate` transactions a second for `secs` seconds from `accounts`,
 /// which have sent nothing yet, and measures the network meanwhile.
 async fn step(
@@ -412,10 +474,15 @@ async fn step(
     workload: &Workload,
     auth: Auth,
     accounts: std::ops::Range<u64>,
-    rate: u64,
-    secs: u64,
-    max_fee: u128,
+    load: Load<'_>,
 ) -> Result<Value, String> {
+    let Load {
+        rate,
+        secs,
+        max_fee,
+        kept,
+    } = load;
+    let senders_from = accounts.start;
     let senders: Vec<Account> = accounts
         .into_par_iter()
         .map(|i| Account::new(i, auth))
@@ -423,14 +490,24 @@ async fn step(
     let total = (rate * secs) as usize;
     let n = senders.len();
     // Transaction `k` is its account's next: nonces rise in sending order.
-    let txs: Vec<(usize, Vec<u8>)> = (0..total)
-        .into_par_iter()
-        .map(|k| {
-            let (sender, next) = (&senders[k % n], &senders[(k + 1) % n]);
-            let call = workload.call(sender.address, next.address, (k / n) as u64, max_fee);
-            (net.owner(sender.address), sender.sign(&call))
-        })
-        .collect();
+    let sign = |k: usize| {
+        let (sender, next) = (&senders[k % n], &senders[(k + 1) % n]);
+        let call = workload.call(sender.address, next.address, (k / n) as u64, max_fee);
+        sender.sign(&call)
+    };
+    // A fresh network takes the transactions an earlier one of the same
+    // accounts took, so those kept from it are not signed again: an
+    // SLH-DSA signature takes a core a third of a second.
+    let kept = kept.map(|prefix| format!("{prefix}-{}-{n}.txs", senders_from));
+    let mut signed = kept.as_deref().map_or_else(Vec::new, read_kept);
+    signed.truncate(total);
+    let fresh: Vec<Vec<u8>> = (signed.len()..total).into_par_iter().map(sign).collect();
+    if let Some(path) = kept.as_deref().filter(|_| !fresh.is_empty()) {
+        keep(path, &fresh)?;
+    }
+    signed.extend(fresh);
+    let owner = |(k, raw): (usize, Vec<u8>)| (net.owner(senders[k % n].address), raw);
+    let txs: Vec<(usize, Vec<u8>)> = signed.into_iter().enumerate().map(owner).collect();
     let tx_bytes = txs.iter().map(|(_, raw)| raw.len()).sum::<usize>() / total.max(1);
     let index: HashMap<B256, usize> = txs
         .iter()

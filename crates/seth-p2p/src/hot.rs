@@ -65,13 +65,40 @@ impl Cert {
     /// Certifies the hot key of the validator with `seed` under `root`.
     pub fn issue(root: &root::Key, seed: &[u8; 32], scheme: Scheme, serial: u64) -> Self {
         let hot = Key::from_seed(scheme, &hot_seed(seed)).public();
-        let sig = root.sign(&Self::message(&ed25519::public(seed), scheme, serial, &hot));
+        Self::certify(root, &ed25519::public(seed), scheme, serial, hot)
+    }
+
+    /// Certifies `hot` as `validator`'s hot key from `serial` on: the first
+    /// certificate, or a rotation to a new key under a higher serial.
+    pub fn certify(
+        root: &root::Key,
+        validator: &[u8; 32],
+        scheme: Scheme,
+        serial: u64,
+        hot: Vec<u8>,
+    ) -> Self {
+        let sig = root.sign(&Self::message(validator, scheme, serial, &hot));
         Self {
             scheme,
             serial,
             hot,
             sig,
         }
+    }
+
+    /// The hot key `validator` signs with: that of the certificate with the
+    /// highest serial among those of `certs` that `root` signed for it in
+    /// `scheme`. A certificate that does not verify is passed over, so
+    /// nobody but the root key retires a hot key.
+    pub fn newest<'a>(
+        certs: impl IntoIterator<Item = &'a Cert>,
+        root: &[u8; root::PUBLIC_LEN],
+        validator: &[u8; 32],
+        scheme: Scheme,
+    ) -> Option<Public> {
+        let mut certs: Vec<&Cert> = certs.into_iter().filter(|c| c.scheme == scheme).collect();
+        certs.sort_by_key(|c| std::cmp::Reverse(c.serial));
+        certs.into_iter().find_map(|c| c.verify(root, validator))
     }
 
     /// `scheme || serial || hot key || root signature`.
@@ -222,5 +249,41 @@ mod tests {
         let mut short = cert.encode();
         short.pop();
         assert_eq!(Cert::decode(&short), None);
+    }
+
+    #[test]
+    fn the_root_key_rotates_a_hot_key_by_a_higher_serial() {
+        let (seed, root) = ([7; 32], root::Key::from_seed(&[8; 32]));
+        let (validator, scheme) = (ed25519::public(&seed), Scheme::MlDsa65);
+        let first = Cert::issue(&root, &seed, scheme, 0);
+        let rotated_key = Key::from_seed(scheme, &[9; 32]).public();
+        let rotated = Cert::certify(&root, &validator, scheme, 1, rotated_key.clone());
+        let newest = |certs: &[&Cert]| {
+            let hot = Cert::newest(certs.iter().copied(), &root.public(), &validator, scheme);
+            hot.map(|hot| hot.bytes().to_vec())
+        };
+        assert_eq!(newest(&[&first]), Some(first.hot.clone()));
+        assert_eq!(newest(&[&first, &rotated]), Some(rotated_key.clone()));
+        assert_eq!(newest(&[&rotated, &first]), Some(rotated_key.clone()));
+
+        // Only the root key rotates: a higher serial under another root, or
+        // with its key swapped, changes nothing.
+        let other = root::Key::from_seed(&[10; 32]);
+        let forged = Cert::certify(&other, &validator, scheme, 2, first.hot.clone());
+        let swapped = Cert {
+            hot: first.hot.clone(),
+            serial: 3,
+            ..rotated.clone()
+        };
+        assert_eq!(
+            newest(&[&first, &rotated, &forged, &swapped]),
+            Some(rotated_key)
+        );
+        // Nor does a certificate of another scheme.
+        assert_eq!(
+            Cert::newest([&first], &root.public(), &validator, Scheme::MlDsa87).map(drop),
+            None
+        );
+        assert_eq!(newest(&[]), None);
     }
 }

@@ -2325,9 +2325,16 @@ fn install_hot_keys(config: &Value, validators: &[Value]) -> Result<()> {
         let root: [u8; seth_pq::root::PUBLIC_LEN] = field("pq_root_key")?
             .try_into()
             .map_err(|_| invalid("pq_root_key is not 64 bytes"))?;
-        let cert = Cert::decode(&field("pq_hot_cert")?).filter(|cert| cert.scheme == scheme);
-        let hot = cert.and_then(|cert| cert.verify(&root, &member));
-        keys.push((member, hot.ok_or_else(|| invalid("bad pq_hot_cert"))?));
+        // One certificate, or the first and each rotation since.
+        let certs: Vec<Cert> = match &v["pq_hot_cert"] {
+            Value::Array(certs) => certs.iter().filter_map(Value::as_str).collect(),
+            cert => cert.as_str().into_iter().collect::<Vec<_>>(),
+        }
+        .into_iter()
+        .filter_map(|cert| Cert::decode(&hex::decode(cert).ok()?))
+        .collect();
+        let hot = Cert::newest(&certs, &root, &member, scheme);
+        keys.push((member, hot.ok_or_else(|| invalid("no valid pq_hot_cert"))?));
     }
     seth_p2p::hot::install(scheme, keys);
     Ok(())

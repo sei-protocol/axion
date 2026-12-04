@@ -679,3 +679,94 @@ fn a_deprecated_algorithm_locks_its_accounts() {
     assert_eq!(chain.run(transfer(&owner, 2, other)), Ran::Unauthorized);
     assert!(chain.binding(me).is_some());
 }
+
+#[test]
+fn the_slh_dsa_profile_binds_rotates_both_ways_and_outlives_the_cutoff() {
+    let mut chain = Chain::new();
+    let (owner, late) = (classical(1), classical(2));
+    let (me, other) = (address(&owner), address(&late));
+    let (slh, ml, slh2) = (
+        pq(SLH_DSA_SHA2_128S, 1),
+        pq(ML_DSA_44, 2),
+        pq(SLH_DSA_SHA2_128S, 3),
+    );
+    let bound_at = chain.height;
+
+    // Bind SLH-DSA with the classical key, then spend with it alone.
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &slh, bound_at).tx()),
+        Ran::Ok
+    );
+    assert_eq!(chain.binding(me).unwrap().alg, SLH_DSA_SHA2_128S);
+    assert_eq!(chain.mode(me), Mode::PqOnly);
+    assert_eq!(chain.run(transfer(&owner, 1, other)), Ran::Unauthorized);
+    assert_eq!(chain.run(pq_transfer(me, &slh, None, 1, other)), Ran::Ok);
+    // A signature of the other profile, or of another SLH-DSA key, is not
+    // the bound key's.
+    assert_eq!(
+        chain.run(pq_transfer(me, &ml, None, 2, other)),
+        Ran::Unauthorized
+    );
+    assert_eq!(
+        chain.run(pq_transfer(me, &slh2, None, 2, other)),
+        Ran::Unauthorized
+    );
+
+    let rotate = |nonce, migration_nonce, signer: &Key, new: &Key| {
+        let bind = Bind {
+            payer_pq: Some(signer),
+            migration_nonce,
+            ..Bind::own(&owner, nonce, new, bound_at)
+        };
+        bind.tx()
+    };
+    // SLH-DSA to ML-DSA: the SLH-DSA key signs the rotation.
+    assert_eq!(chain.run(rotate(2, 1, &ml, &ml)), Ran::Unauthorized);
+    assert_eq!(chain.run(rotate(2, 1, &slh, &ml)), Ran::Ok);
+    assert_eq!(chain.binding(me).unwrap().alg, ML_DSA_44);
+    assert_eq!(
+        chain.run(pq_transfer(me, &slh, None, 3, other)),
+        Ran::Unauthorized
+    );
+    assert_eq!(chain.run(pq_transfer(me, &ml, None, 3, other)), Ran::Ok);
+    // ML-DSA back to SLH-DSA, to another key: the longer ML-DSA key leaves
+    // nothing behind.
+    assert_eq!(chain.run(rotate(4, 2, &ml, &slh2)), Ran::Ok);
+    let binding = chain.binding(me).unwrap();
+    assert_eq!(
+        (binding.alg, binding.migration_nonce),
+        (SLH_DSA_SHA2_128S, 2)
+    );
+    assert_eq!(binding.key_hash, keccak256(slh2.public()).0);
+    let word = |i| chain.slot()(seth_sip5::state::slot(me, i)).unwrap();
+    assert_eq!(word(2).to_be_bytes::<32>()[..], slh2.public()[..]);
+    assert_eq!(word(3), U256::ZERO);
+    assert_eq!(
+        chain.run(pq_transfer(me, &ml, None, 5, other)),
+        Ran::Unauthorized
+    );
+    assert_eq!(
+        chain.run(pq_transfer(me, &slh, None, 5, other)),
+        Ran::Unauthorized
+    );
+    assert_eq!(chain.run(pq_transfer(me, &slh2, None, 5, other)), Ran::Ok);
+
+    // A second account binds SLH-DSA for a height that never comes; the
+    // global cutoff makes it PQ_ONLY all the same.
+    let key = pq(SLH_DSA_SHA2_128S, 4);
+    let never = Bind {
+        activate_height: NO_CUTOFF,
+        ..Bind::own(&late, 0, &key, 0)
+    };
+    assert_eq!(chain.run(never.tx()), Ran::Ok);
+    assert_eq!(chain.mode(other), Mode::LegacyOrPq);
+    let cutoff = chain.height + 100 + 2;
+    let set = [&[0xF0, 1][..], &cutoff.to_be_bytes()].concat();
+    assert_eq!(chain.run(govern(0, set)), Ran::Ok);
+    chain.height = cutoff;
+    assert_eq!(chain.mode(other), Mode::PqOnly);
+    assert_eq!(chain.mode(me), Mode::PqOnly);
+    assert_eq!(chain.run(transfer(&late, 1, me)), Ran::Unauthorized);
+    assert_eq!(chain.run(pq_transfer(other, &key, None, 1, me)), Ran::Ok);
+    assert_eq!(chain.run(pq_transfer(me, &slh2, None, 6, other)), Ran::Ok);
+}

@@ -1,26 +1,38 @@
 #!/usr/bin/env bash
-# Races this branch's post-quantum accounts against classical Seth on local
+# Races this branch's post-quantum Seth against classical Seth on local
 # networks and writes pq-race.json at the repository root.
 #
 # For each network size it starts that many validators and one follower,
 # sends each workload open-loop at stepped rates, and records what the
-# network included. It does so twice: for BASELINE_REF built from a
-# worktree with classical secp256k1 accounts, and for this tree with SIP-5
-# accounts.
+# network included. It does so for three variants:
+#   classical  BASELINE_REF built from a worktree: secp256k1 accounts and an
+#              ed25519 committee
+#   sip5       this tree: SIP-5 ML-DSA-44 accounts and a post-quantum
+#              committee
+#   sip5-slh   this tree: SIP-5 SLH-DSA-SHA2-128s accounts and the same
+#              committee
 #
 # Environment:
-#   SIZES        validators per network             (default "6 25")
-#   WORKLOADS    workloads to send                  (default "noop erc20 clob")
-#   VARIANTS     baseline, pq, or both              (default "baseline pq")
-#   RATES        offered tx/s of each step          (default "1000 2000 4000 8000 16000")
-#   RATES_<n>    the same for networks of <n> validators (default RATES;
-#                RATES_25 defaults to "50 100 200 400 800")
-#   STEP_SECS    seconds per step                   (default 30)
-#   ACCOUNTS     sending accounts per step          (default 2000)
-#   PQ_AUTH      account profile: mldsa44, slh128s  (default mldsa44)
-#   PQ_CONSENSUS committee signatures: mldsa87, mldsa65, classical (default mldsa87)
-#   BASELINE_REF the classical baseline             (default origin/main)
-#   PQ_RACE_DIR  where networks and logs go         (default target/pq-race)
+#   SIZES         validators per network            (default "6 25")
+#   WORKLOADS     workloads to send                 (default "noop erc20 clob")
+#   VARIANTS      which of the three variants       (default all)
+#   RATES         offered tx/s of each step         (default "1000 2000 4000 8000 16000")
+#   RATES_<n>     the same for networks of <n> validators (default RATES;
+#                 RATES_25 defaults to "50 100 200 400 800")
+#   SLH_RATES     offered tx/s of sip5-slh          (default "50 100 200 400 800")
+#   SLH_RATES_<n> the same for <n> validators       (default SLH_RATES;
+#                 SLH_RATES_25 defaults to "25 50 100 200 400")
+#   STEP_SECS     seconds per step                  (default 30)
+#   ACCOUNTS      sending accounts per step         (default 2000)
+#   PQ_CONSENSUS  committee signatures of the SIP-5 variants: mldsa87,
+#                 mldsa65, classical                (default mldsa87)
+#   BASELINE_REF  the classical baseline            (default origin/main)
+#   PQ_RACE_DIR   where networks and logs go        (default target/pq-race)
+#
+# An SLH-DSA-SHA2-128s signature takes a core a third of a second, so the
+# first sip5-slh run signs for some two hours on eight cores. The signed
+# transactions are kept in PQ_RACE_DIR/presigned and a later run, of any
+# network size, sends them again.
 #
 # Counting the bytes validators exchange needs passwordless sudo for
 # iptables; without it those two fields are null.
@@ -30,14 +42,16 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 work=${PQ_RACE_DIR:-$root/target/pq-race}
 sizes=${SIZES:-6 25}
 workloads=${WORKLOADS:-noop erc20 clob}
-variants=${VARIANTS:-baseline pq}
+variants=${VARIANTS:-classical sip5 sip5-slh}
 RATES=${RATES:-1000 2000 4000 8000 16000}
 # Twenty-five validators and a follower share this machine's cores, which
 # they saturate at a fraction of what six do.
 RATES_25=${RATES_25:-50 100 200 400 800}
+# What signing ahead of each step allows.
+SLH_RATES=${SLH_RATES:-50 100 200 400 800}
+SLH_RATES_25=${SLH_RATES_25:-25 50 100 200 400}
 step_secs=${STEP_SECS:-30}
 accounts=${ACCOUNTS:-2000}
-pq_auth=${PQ_AUTH:-mldsa44}
 pq_consensus=${PQ_CONSENSUS:-mldsa87}
 baseline_ref=${BASELINE_REF:-origin/main}
 chain=PQRACE
@@ -48,7 +62,14 @@ cargo build --release --locked -p seth-follow -p seth-pqload
 load=$root/target/release/seth-pqload
 
 stop() {
-    [ -f "$work/pids" ] && awk '{print $2}' "$work/pids" | xargs -r kill 2>/dev/null || true
+    local pid
+    for pid in $([ -f "$work/pids" ] && awk '{print $2}' "$work/pids"); do
+        kill "$pid" 2>/dev/null || true
+    done
+    # A node writes until it has exited.
+    for pid in $([ -f "$work/pids" ] && awk '{print $2}' "$work/pids"); do
+        while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+    done
     rm -f "$work/pids"
     sudo -n iptables -D OUTPUT -o lo -p tcp -j $chain 2>/dev/null || true
     sudo -n iptables -F $chain 2>/dev/null || true
@@ -90,18 +111,23 @@ start() {
 
 read -r -a names <<<"$workloads"
 for variant in $variants; do
-    if [ "$variant" = baseline ]; then
-        auth=classical consensus=classical
+    if [ "$variant" = classical ]; then
+        auth=classical consensus=classical prefix=RATES
         [ -d "$work/baseline" ] || git worktree add --detach "$work/baseline" "$baseline_ref"
         (cd "$work/baseline" && CARGO_TARGET_DIR=$work/baseline-target cargo build --release --locked -p seth-follow)
         node=$work/baseline-target/release/seth-follow
     else
-        auth=$pq_auth consensus=$pq_consensus
+        case $variant in
+        sip5) auth=mldsa44 prefix=RATES ;;
+        sip5-slh) auth=slh128s prefix=SLH_RATES ;;
+        *) echo "unknown variant $variant" >&2; exit 1 ;;
+        esac
+        consensus=$pq_consensus
         node=$root/target/release/seth-follow
     fi
     for n in $sizes; do
-        size_rates=RATES_$n
-        read -r -a rates <<<"${!size_rates:-$RATES}"
+        size_rates=${prefix}_$n
+        read -r -a rates <<<"${!size_rates:-${!prefix}}"
         total=$((1 + ${#rates[@]} * accounts))
         net=$work/$variant-$n
         for i in "${!names[@]}"; do
@@ -117,7 +143,7 @@ for variant in $variants; do
             "$load" run --dir "$net" --workload "${names[$i]}" --auth "$auth" \
                 --rates "$(IFS=,; echo "${rates[*]}")" --step-secs "$step_secs" \
                 --first-account 1 --accounts "$accounts" \
-                --pids "$work/pids" --out "$out"
+                --pids "$work/pids" --presigned "$work/presigned" --out "$out"
             stop
             rm -rf "$net"/*/data
         done
@@ -129,7 +155,7 @@ import glob, json, os, sys
 work, out = sys.argv[1:]
 race = {}
 for path in sorted(glob.glob(f"{work}/results/*.json")):
-    variant, n, _ = os.path.basename(path).split("-")
+    variant, n, _ = os.path.basename(path).rsplit("-", 2)
     run = json.load(open(path))
     race.setdefault(variant, {}).setdefault(f"n{n}", {})[run["workload"]] = run
 json.dump(race, open(out, "w"), indent=2)

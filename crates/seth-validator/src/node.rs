@@ -4358,9 +4358,11 @@ mod tests {
                 until_sent(&n, &vote).await;
                 let mut st = n.lock();
                 let view = st.consensus.view();
-                // A later timeout only resends what was kept.
+                // A later timeout resends the kept vote and nothing else.
                 let step = st.consensus.on_view_timeout(view).unwrap();
                 assert!(step.persist.is_none());
+                let resent = |o: &Out| matches!(o, Out::Timeout(v) if *v == vote);
+                assert!(step.send.iter().any(resent), "the kept vote is not resent");
                 let kept_qc = record.and_then(|i| i.timeout_qc);
                 for o in step.send {
                     match o {

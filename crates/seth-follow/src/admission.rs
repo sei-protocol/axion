@@ -20,8 +20,10 @@ use seth_executor::{
 use seth_giga::autobahn::Alloc;
 use seth_giga::block::{admission_base_fee, scheduled_base_fees};
 use seth_rpc::Decoded;
+use seth_sip5::state::Params;
+use seth_sip5::REGISTRY;
 use seth_state_layout::flat::{self, AccountRow};
-use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX};
+use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX};
 use seth_validator::mempool::{Refused, Tx, MAX_SENDER_TXS};
 use seth_validator::node::Node;
 use seth_validator::stats::Actor;
@@ -37,6 +39,21 @@ const LAYERS: usize = 16;
 const ACCOUNT: [u8; 5] = [b'e', b'v', b'm', b'/', NONCE_PREFIX];
 /// The physical key of a code row, before its address.
 const CODE: [u8; 5] = [b'e', b'v', b'm', b'/', CODE_PREFIX];
+/// The physical key of a storage row of the SIP-5 registry, before its slot.
+const REGISTRY_SLOT: [u8; 25] = {
+    let mut key = [0; 25];
+    let prefix = [b'e', b'v', b'm', b'/', STORAGE_PREFIX];
+    let mut i = 0;
+    while i < 5 {
+        key[i] = prefix[i];
+        i += 1;
+    }
+    while i < 25 {
+        key[i] = REGISTRY.0 .0[i - 5];
+        i += 1;
+    }
+    key
+};
 
 /// How many roads of this node's own progress [`Senders`] keeps an admitted
 /// sender for, so a node that falls behind keeps them until it catches up.
@@ -138,6 +155,8 @@ pub struct Accounts {
     rows: HashMap<[u8; 20], Option<AccountRow>>,
     /// The code each address holds.
     code: HashMap<[u8; 20], Code>,
+    /// The SIP-5 registry's storage, by slot. Zero for a deleted slot.
+    registry: HashMap<[u8; 32], [u8; 32]>,
 }
 
 impl Accounts {
@@ -156,8 +175,19 @@ impl Accounts {
         } else if let Some(address) = address(key, &CODE) {
             self.code
                 .insert(address, value.map_or(Code::None, Code::of));
+        } else if let Some(slot) = key.strip_prefix(&REGISTRY_SLOT[..]) {
+            if let Ok(slot) = slot.try_into() {
+                self.registry.insert(slot, value.map_or([0; 32], word));
+            }
         }
     }
+}
+
+/// The word a storage row holds after its 9-byte header.
+fn word(row: &[u8]) -> [u8; 32] {
+    row.get(9..)
+        .and_then(|word| word.try_into().ok())
+        .unwrap_or([0; 32])
 }
 
 fn address(key: &[u8], prefix: &[u8; 5]) -> Option<[u8; 20]> {
@@ -217,6 +247,18 @@ impl View {
             .map_or(Code::None, |row| Code::of(&row)))
     }
 
+    /// A storage word of the SIP-5 registry.
+    fn registry(&self, slot: U256) -> Result<U256, StateReadError> {
+        let slot = slot.to_be_bytes();
+        let word = match self.layers.iter().rev().find_map(|l| l.registry.get(&slot)) {
+            Some(word) => *word,
+            None => self
+                .base_row(&flat::storage_row_key(&REGISTRY.into_array(), &slot))?
+                .map_or([0; 32], |row| word(&row)),
+        };
+        Ok(U256::from_be_bytes(word))
+    }
+
     fn base_row(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateReadError> {
         let Some(base) = &self.base else {
             return Ok(None);
@@ -235,6 +277,7 @@ impl View {
         for layer in &self.layers {
             merged.rows.extend(&layer.rows);
             merged.code.extend(&layer.code);
+            merged.registry.extend(&layer.registry);
         }
         merged
     }
@@ -639,6 +682,15 @@ impl Gate {
             let nonce = view
                 .nonce(&tx.sender)
                 .map_err(|_| "reading the state database")?;
+            // The cheap refusals come first: a signature is checked only for
+            // a transaction its sender can pay for at its next nonce.
+            if tx.nonce() == nonce && balance >= cost {
+                let params = Params::read(|slot| view.registry(slot))
+                    .map_err(|_| "reading the state database")?;
+                seth_evm_tx::authorize(&tx, &params, view.next, |slot| view.registry(slot))
+                    .map_err(|_| "reading the state database")?
+                    .map_err(|why| format!("unauthorized: {why}"))?;
+            }
             match node.submit(pending, nonce, balance, view.next) {
                 Ok(()) => {
                     self.senders.keep(tx.hash, tx.sender, view.next);
@@ -1049,6 +1101,7 @@ mod tests {
             hash: [0; 32],
             sender: SENDER.into_array(),
             tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+            pq: None,
         }
     }
 
@@ -1091,6 +1144,7 @@ mod tests {
                 hash: [0; 32],
                 sender: SENDER.into_array(),
                 tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+                pq: None,
             };
             assert_eq!(
                 check_tx(&tx, &env(SpecId::AMSTERDAM)),
@@ -1123,6 +1177,7 @@ mod tests {
             hash: [0; 32],
             sender: SENDER.into_array(),
             tx,
+            pq: None,
         };
         let eip1559 = |tx: TxEip1559| decoded(tx.into_signed(Signature::test_signature()).into());
         let base = TxEip1559 {
@@ -1208,6 +1263,7 @@ mod tests {
                 hash: [0; 32],
                 sender: SENDER.into_array(),
                 tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+                pq: None,
             };
             assert_eq!(
                 check_tx(&tx, &env(SpecId::AMSTERDAM)),

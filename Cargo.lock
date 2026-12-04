@@ -4480,6 +4480,7 @@ dependencies = [
  "serde_json",
  "seth-blockstm",
  "seth-engine",
+ "seth-evm-tx",
  "seth-executor",
  "seth-giga",
  "seth-gov",
@@ -4487,6 +4488,7 @@ dependencies = [
  "seth-ordering",
  "seth-p2p",
  "seth-rpc",
+ "seth-sip5",
  "seth-state-layout",
  "seth-validator",
  "seth-wal",
@@ -4642,6 +4644,7 @@ dependencies = [
  "seth-engine",
  "seth-evm-tx",
  "seth-executor",
+ "seth-sip5",
  "tokio",
 ]
 

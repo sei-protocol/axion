@@ -1,0 +1,23 @@
+[package]
+name = "seth-pq"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alloy-eips.workspace = true
+alloy-primitives.workspace = true
+alloy-rlp = "=0.3.16"
+blake3.workspace = true
+ed25519-dalek.workspace = true
+# Unaudited. aws-lc-rs 1.19.0 cannot be used: its ML-DSA API takes no context
+# string, and SIP-5 requires one.
+fips204 = "=0.5.0"
+# Unaudited.
+ml-kem = "=0.3.4"
+
+[dev-dependencies]
+k256.workspace = true
+
+[lints]
+workspace = true

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/seth-crypto",
+    "crates/seth-pq",
     "crates/seth-evm-tx",
     "crates/seth-lthash",
     "crates/seth-ordering",
@@ -46,7 +47,7 @@ revm = { version = "=43.0.3", default-features = false, features = ["std", "secp
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.140"
 sha2 = "=0.10.9"
-sha3 = "=0.10.8"
+sha3 = "=0.10.9"
 tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "sync", "time"] }
 
 [workspace.lints.rust]

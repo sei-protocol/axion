@@ -597,8 +597,10 @@ impl Report {
         Some(Self {
             validator: u16::from_be_bytes(*validator),
             rejected: rejected
-                .chunks_exact(2)
-                .map(|position| u16::from_be_bytes([position[0], position[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|position| u16::from_be_bytes(*position))
                 .collect(),
             signature: *signature,
         })

@@ -34,10 +34,11 @@ jobs:
       allowed-bots: seidroid[bot]
       scout-models: openai/gpt-6.2-sol,google-vertex/gemini-4-neon
       # The review's sandbox hides the runner's Rust toolchain and has no network,
-      # so install one into the sandbox's home and fetch the crates first.
+      # so install a pinned toolchain into the sandbox's home and fetch the crates
+      # first. Keep this version in sync with warm-cache's RUST_TOOLCHAIN below.
       prepare: >-
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
-        sh -s -- -y --profile minimal -c clippy,rustfmt --no-modify-path &&
+        sh -s -- -y --default-toolchain 1.100.1 --profile minimal -c clippy,rustfmt --no-modify-path &&
         ~/.cargo/bin/cargo fetch --locked
       cache-path: |
         target
@@ -47,9 +48,9 @@ jobs:
         ~/.cargo/registry/cache
         ~/.cargo/git/db
       cache-hash-files: Cargo.lock
-      cache-key: seidroid-cargo-{os}-{arch}-{hash}
+      cache-key: seidroid-cargo-{os}-{arch}-1.100.1-{hash}
       cache-restore-keys: |
-        seidroid-cargo-{os}-{arch}-
+        seidroid-cargo-{os}-{arch}-1.100.1-
       extra-instructions: >-
         Rust's toolchain is in ~/.cargo/bin, which is not on PATH; run
         `export PATH="$HOME/.cargo/bin:$PATH"` before using cargo.
@@ -65,6 +66,8 @@ jobs:
       cancel-in-progress: true
     permissions:
       contents: read
+    env:
+      RUST_TOOLCHAIN: '1.100.1'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -80,9 +83,9 @@ jobs:
             ${{ runner.temp }}/seidroid-home/.cargo/registry/index
             ${{ runner.temp }}/seidroid-home/.cargo/registry/cache
             ${{ runner.temp }}/seidroid-home/.cargo/git/db
-          key: seidroid-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('review/tree/Cargo.lock') }}
+          key: seidroid-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('review/tree/Cargo.lock') }}
           restore-keys: |
-            seidroid-cargo-${{ runner.os }}-${{ runner.arch }}-
+            seidroid-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
       - name: Warm Cargo build cache
         if: steps.cache.outputs.cache-hit != 'true'
         working-directory: review/tree
@@ -91,7 +94,7 @@ jobs:
           CARGO_INCREMENTAL: '0'
         run: |
           mkdir -p "$HOME"
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -c clippy,rustfmt --no-modify-path
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "$RUST_TOOLCHAIN" --profile minimal -c clippy,rustfmt --no-modify-path
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo fetch --locked
           cargo check --workspace --all-targets

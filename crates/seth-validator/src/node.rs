@@ -2881,14 +2881,17 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn votes_finalise_lane_blocks_in_later_epochs() {
         let _one = COMMITTEE.lock().await;
-        let net = Net::with_epochs(2);
+        const EPOCH: u64 = 2;
+        let net = Net::with_epochs(EPOCH);
         let up = start(&net, 0..4).await;
         let _feeds: Vec<_> = up.iter().map(|(n, _)| feed(n.clone())).collect();
         let (n, lane) = (&up[0].0, up[0].0.key);
-        let before = lane_next(&reach(n, 4).await, lane);
-        // Empty roads need no new lane block, so wait for the road that has one.
+        let first = reach(n, 4).await;
+        let before = lane_next(&first, lane);
+        // Empty roads need no new lane block, so wait for the first road of a
+        // later epoch that has one.
         let moved = async {
-            let mut road = 5;
+            let mut road = (road_of(&first).unwrap() / EPOCH + 1) * EPOCH;
             while lane_next(&reach(n, road).await, lane) <= before {
                 road += 1;
             }

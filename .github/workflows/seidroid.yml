@@ -1,6 +1,9 @@
 name: seidroid review
 
 on:
+  push:
+    branches:
+      - main
   pull_request:
     types: [opened, reopened, ready_for_review, synchronize]
   issue_comment:
@@ -16,9 +19,11 @@ jobs:
   seidroid:
     # A pull_request run from a fork gets no OIDC token, which the review needs.
     if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == github.repository
-    uses: sei-protocol/seidroid/.github/workflows/review.yml@c6701c2421cb0b0c2b6fa85acbb480a75a4ec569 # main, GPT-6.2 Sol trial
+      github.event_name != 'push' && (
+        github.event_name != 'pull_request' ||
+        github.event.pull_request.head.repo.full_name == github.repository
+      )
+    uses: sei-protocol/seidroid/.github/workflows/review.yml@3b8aa85c2038742506524199706b3770c9251b77 # main, Ergo scout and build cache trial
     permissions:
       contents: read
       pull-requests: read
@@ -27,13 +32,67 @@ jobs:
       shadow: false
       approve-on-success: true
       allowed-bots: seidroid[bot]
-      scout-models: openai/gpt-6.2-sol,google-vertex/gemini-4-neon
+      scout-models: openai/gpt-6.2-sol,google-vertex/gemini-4-neon,amazon-bedrock/global.amazon.ergo-1.0
       # The review's sandbox hides the runner's Rust toolchain and has no network,
-      # so install one into the sandbox's home and fetch the crates first.
+      # so install a pinned toolchain into the sandbox's home and fetch the crates
+      # first. Keep this version in sync with warm-cache's RUST_TOOLCHAIN below.
       prepare: >-
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
-        sh -s -- -y --profile minimal -c clippy,rustfmt --no-modify-path &&
+        sh -s -- -y --default-toolchain 1.100.1 --profile minimal -c clippy,rustfmt --no-modify-path &&
         ~/.cargo/bin/cargo fetch --locked
+      cache-path: |
+        target
+        ~/.cargo/registry/index
+        ~/.cargo/registry/cache
+        ~/.cargo/git/db
+      cache-hash-files: Cargo.lock
+      cache-key: seidroid-cargo-{os}-{arch}-1.100.1-{hash}
+      cache-restore-keys: |
+        seidroid-cargo-{os}-{arch}-1.100.1-
       extra-instructions: >-
         Rust's toolchain is in ~/.cargo/bin, which is not on PATH; run
         `export PATH="$HOME/.cargo/bin:$PATH"` before using cargo.
+
+  # Warms the main-branch Cargo cache in the checkout and HOME layout seidroid's
+  # sandbox uses, so a pull request's first review starts with compiled deps.
+  warm-cache:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: seidroid-warm-cache
+      cancel-in-progress: true
+    permissions:
+      contents: read
+    env:
+      RUST_TOOLCHAIN: '1.100.1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: review/tree
+          persist-credentials: false
+      - id: cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            review/tree/target
+            ${{ runner.temp }}/seidroid-home/.cargo/registry/index
+            ${{ runner.temp }}/seidroid-home/.cargo/registry/cache
+            ${{ runner.temp }}/seidroid-home/.cargo/git/db
+          key: seidroid-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('review/tree/Cargo.lock') }}
+          restore-keys: |
+            seidroid-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Warm Cargo build cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: review/tree
+        env:
+          HOME: ${{ runner.temp }}/seidroid-home
+          CARGO_INCREMENTAL: '0'
+        run: |
+          mkdir -p "$HOME"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "$RUST_TOOLCHAIN" --profile minimal -c clippy,rustfmt --no-modify-path
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo fetch --locked
+          cargo check --workspace --all-targets
+          cargo test --workspace --no-run
+          rm -rf target/debug/incremental target/debug/build/seth-*

@@ -4,6 +4,7 @@ use serde_json::Value;
 use seth_conformance::{evm_only_input, fixed_hex, hex_value};
 use seth_crypto::{evm_address, public_keys};
 use seth_executor::{execute_block, FlatState};
+use seth_giga::apphash::AppHashData;
 use seth_giga::base_fee::Rules;
 use seth_giga::cursor::{cursor_value, legacy_hash};
 use seth_giga::epochs::{staking_weights, EpochError, EpochParams, Registry};
@@ -28,6 +29,24 @@ fn decimal(value: &Value) -> Result<U256, String> {
 
 fn u64_of(value: &Value) -> Result<u64, String> {
     value.as_u64().ok_or_else(|| "integer missing".to_owned())
+}
+
+fn check_app_hash(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let got = AppHashData {
+        chain_id: u64_of(&input["chain_id"])?,
+        height: u64_of(&input["height"])?,
+        block_hash: fixed_hex(&input["block_hash"], "block_hash")?,
+        state_hash: fixed_hex(&input["state_hash"], "state_hash")?,
+        bud_hash: fixed_hex(&input["bud_hash"], "bud_hash")?,
+        receipt_hash: fixed_hex(&input["receipt_hash"], "receipt_hash")?,
+        previous: fixed_hex(&input["previous"], "previous")?,
+    }
+    .hash();
+    if got != fixed_hex::<32>(&case["output"], "output")? {
+        return Err(format!("app hash {}", hex::encode(got)));
+    }
+    Ok(())
 }
 
 fn check_execution_hash(case: &Value) -> Result<(), String> {
@@ -1089,6 +1108,7 @@ fn vectors() {
                 "02" if stem == "02-lthash-evm-state" => {
                     check_lthash_evm_state(case, &mut evm_states)
                 }
+                "02" if stem == "02-app-hash" => check_app_hash(case),
                 "02" if stem == "02-epoch-registry" => check_epoch_registry(case),
                 "02" if stem == "02-execution-hash" => check_execution_hash(case),
                 "02" if stem == "02-messages" => check_message(case),

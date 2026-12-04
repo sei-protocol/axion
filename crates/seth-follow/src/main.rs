@@ -222,9 +222,6 @@ struct Chain {
     tip: Tip,
     /// Road `next - 1` as the RPC serves it, if it executed or was recorded.
     head: Option<Arc<Road>>,
-    /// The time of `head` in Unix nanoseconds. Only whole seconds after a
-    /// restart, until the next road executes: the store keeps no more.
-    head_nanos: u64,
     next: u64,
     /// The road this run started executing from.
     started: u64,
@@ -385,10 +382,6 @@ impl Chain {
             (self.computed, self.state, self.saved) = (computed, state, next - 1);
             self.published.reset(&self.state, next);
             self.head = store.road(next - 1)?.map(Arc::new);
-            self.head_nanos = self
-                .head
-                .as_ref()
-                .map_or(0, |road| road.timestamp.wrapping_mul(1_000_000_000));
         }
         Ok(())
     }
@@ -455,6 +448,7 @@ impl Chain {
             hash: block_hash,
             parent_hash,
             timestamp,
+            time_nanos,
             mix_hash: prevrandao,
             gas_limit: self.network.gas_limit,
             gas_used: output.gas_used,
@@ -468,7 +462,6 @@ impl Chain {
             receipts,
         };
         self.tip = executed.tip;
-        self.head_nanos = time_nanos;
         drop_apart((output, self.head.replace(Arc::new(road))));
         self.computed.insert(
             index,
@@ -1174,7 +1167,7 @@ impl seth_rpc::Chain for Chain {
             number: self.next - 1,
             hash: self.tip.block_hash,
             timestamp: self.head.as_ref().map_or(0, |road| road.timestamp),
-            time_nanos: self.head_nanos,
+            time_nanos: self.head.as_ref().map_or(0, |road| road.time_nanos),
         }
     }
 
@@ -1867,7 +1860,6 @@ async fn run() -> std::result::Result<(), String> {
         state: FlatState::new(),
         tip: Tip::default(),
         head: None,
-        head_nanos: 0,
         next: first_road,
         started: first_road,
         computed: BTreeMap::new(),
@@ -3010,6 +3002,33 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_keeps_the_head_time_in_nanoseconds() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut chain = chain();
+        chain.store = Some(Arc::new(
+            RedbStore::open(temp.path(), Retention::ALL).unwrap(),
+        ));
+        let time_nanos = unix_nanos(1_700_000_009, 999_999_999);
+        let block = Block {
+            height: 9,
+            timestamp: 1_700_000_009,
+            time_nanos,
+            prevrandao: [0; 32],
+            hash: [9; 32],
+            txs: vec![],
+        };
+        let planned = chain.plan(decode(&chain.network, block));
+        let (sealed, _) = chain.seal(planned, None);
+        chain.extend(sealed).unwrap();
+        let store = chain.store.clone().unwrap();
+        store.record(&[chain.head.clone().unwrap()], 0).unwrap();
+        chain.save().unwrap();
+        let mut resumed = super::tests::chain();
+        resumed.resume(&*store).unwrap();
+        assert_eq!(seth_rpc::Chain::head(&resumed).time_nanos, time_nanos);
+    }
+
+    #[test]
     fn roads_executed_ahead_extend_as_sequential_ones() {
         let road = |chain: &Chain, height: u64| {
             let block = Block {
@@ -3259,18 +3278,40 @@ mod tests {
         }
     }
 
-    /// Copies `from` into `to`, as a kill leaves it on disk.
+    /// Copies `from` into `to`, as a kill leaves it on disk. The served-road
+    /// writer still prunes and renames files during the copy, so a file that
+    /// vanishes is skipped, and the copy is topped up until a pass finds no
+    /// new file, which fills in a road renamed into place behind the listing.
     fn copy_dir(from: &Path, to: &Path) {
+        while copy_new(from, to) {}
+    }
+
+    /// Copies the files in `from` that `to` lacks, returning whether it copied
+    /// any.
+    fn copy_new(from: &Path, to: &Path) -> bool {
         fs::create_dir_all(to).unwrap();
+        let mut copied = false;
         for entry in fs::read_dir(from).unwrap() {
             let entry = entry.unwrap();
             let to = to.join(entry.file_name());
-            if entry.file_type().unwrap().is_dir() {
-                copy_dir(&entry.path(), &to);
-            } else {
-                fs::copy(entry.path(), to).unwrap();
+            let copy = match entry.file_type() {
+                Ok(kind) if kind.is_dir() => {
+                    copied |= copy_new(&entry.path(), &to);
+                    continue;
+                }
+                Ok(_) if to.exists() => continue,
+                Ok(_) => fs::copy(entry.path(), &to).map(drop),
+                Err(e) => Err(e),
+            };
+            match copy {
+                Ok(()) => copied = true,
+                Err(e) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+                    let _ = fs::remove_file(&to);
+                }
             }
         }
+        copied
     }
 
     /// Connects validator `a` to `b`, returning the tasks serving the link.
@@ -3570,7 +3611,6 @@ mod tests {
                 block_hash: [7; 32],
             },
             head: None,
-            head_nanos: 0,
             next: 9,
             started: 9,
             computed: (6..9).map(|road| (road, computed(road))).collect(),

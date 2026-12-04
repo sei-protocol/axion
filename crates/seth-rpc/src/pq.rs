@@ -1,0 +1,112 @@
+//! SIP-5's informational RPC, and the MAC parameters an account needs to
+//! set up tag keys. They read the head state.
+
+use alloy_primitives::{Address, U256};
+use serde_json::{json, Value};
+use seth_executor::StateReadError;
+use seth_pq::registry::{self, Slots, REGISTRY};
+use seth_pq::sip5::{Mode, ML_DSA_44_ID, NO_CUTOFF};
+
+use crate::{address, arg, data, head_state, quantity, state_failed, Chain, RpcResult};
+
+struct Head<'a>(&'a dyn Chain);
+
+impl Slots<StateReadError> for Head<'_> {
+    fn read(&self, slot: U256) -> Result<U256, StateReadError> {
+        let slot = slot.to_be_bytes();
+        let value = self.0.state().storage(&REGISTRY.into_array(), &slot)?;
+        Ok(U256::from_be_bytes(value))
+    }
+}
+
+/// A height, or `null` for never.
+fn height(height: u64) -> Value {
+    match height {
+        NO_CUTOFF => Value::Null,
+        height => quantity(height),
+    }
+}
+
+pub(crate) fn binding(node: &dyn Chain, args: &[Value]) -> RpcResult {
+    let account = Address::from(address(arg(args, 0)?)?);
+    head_state(node, args.get(1))?;
+    let spec = node.chain().pq;
+    let found = registry::binding(&Head(node), account).map_err(state_failed)?;
+    let Some(binding) = found else {
+        return Ok(Value::Null);
+    };
+    let mac = registry::mac_account(&Head(node), account).map_err(state_failed)?;
+    Ok(json!({
+        "algId": quantity(binding.alg_id),
+        "publicKey": data(&binding.pk),
+        "migrationNonce": quantity(binding.migration_nonce),
+        "activateHeight": quantity(binding.activate_height),
+        "transitionMode": quantity(binding.transition_mode),
+        "algorithmDisabledAt": height(spec.ml_dsa_44_disabled_at),
+        "mac": mac.map(|mac| json!({
+            "committeeId": data(&mac.committee_id),
+            "perTxCap": quantity(mac.per_tx_cap),
+            "epochCap": quantity(mac.epoch_cap),
+            "spentEpoch": quantity(mac.spent_epoch),
+            "spent": quantity(mac.spent),
+        })),
+    }))
+}
+
+pub(crate) fn mode(node: &dyn Chain, args: &[Value]) -> RpcResult {
+    let account = Address::from(address(arg(args, 0)?)?);
+    head_state(node, args.get(1))?;
+    let spec = node.chain().pq;
+    // The mode of a transaction in the next block.
+    let next = node.head().number + 1;
+    if !spec.registering(next) {
+        return Ok(json!("LEGACY"));
+    }
+    let binding = registry::binding(&Head(node), account).map_err(state_failed)?;
+    let h_q = registry::h_q(&Head(node), spec.h_q).map_err(state_failed)?;
+    let mode = Mode::at(binding.as_ref(), next, h_q, spec.ml_dsa_44_disabled_at);
+    Ok(json!(match mode {
+        Mode::Legacy => "LEGACY",
+        Mode::LegacyOrDual => "LEGACY_OR_DUAL",
+        Mode::LegacyOrPq => "LEGACY_OR_PQ",
+        Mode::DualOnly => "DUAL_ONLY",
+        Mode::PqOnly => "PQ_ONLY",
+        Mode::Invalid => "INVALID",
+        Mode::AlgorithmDisabled => "ALGORITHM_DISABLED",
+    }))
+}
+
+pub(crate) fn parameters(node: &dyn Chain, args: &[Value]) -> RpcResult {
+    head_state(node, args.first())?;
+    let spec = node.chain().pq;
+    let h_q = registry::h_q(&Head(node), spec.h_q).map_err(state_failed)?;
+    Ok(json!({
+        "hReg": height(spec.h_reg),
+        "hQ": height(h_q),
+        "gCutoffNotice": quantity(spec.cutoff_notice),
+        "allowedPQAlgorithms": [quantity(ML_DSA_44_ID)],
+        "algorithmDeprecations": { "0x1": height(spec.ml_dsa_44_disabled_at) },
+        "maxPQAuthBytesPerBlock": quantity(spec.max_auth_bytes_per_block),
+        "maxPQCreateProbes": quantity(spec.max_create_probes),
+    }))
+}
+
+pub(crate) fn mac_parameters(node: &dyn Chain, _: &[Value]) -> RpcResult {
+    let spec = node.chain().pq;
+    if !spec.mac.enabled() {
+        return Ok(Value::Null);
+    }
+    let validators: Vec<Value> = node
+        .mac_committee()
+        .iter()
+        .map(|(key, kem)| json!({ "key": data(key), "kem": data(kem) }))
+        .collect();
+    Ok(json!({
+        "committeeId": data(&spec.mac.committee_id),
+        "accept": spec.mac.accept,
+        "tagBits": spec.mac.tag_bits,
+        "epochBlocks": quantity(spec.mac_epoch_blocks),
+        "epoch": quantity(spec.mac_epoch(node.head().number + 1)),
+        "validators": validators,
+    }))
+}

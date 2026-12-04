@@ -1174,6 +1174,12 @@ impl seth_rpc::Chain for Chain {
         self.network.gas_limit
     }
 
+    fn mac_committee(&self) -> Vec<([u8; 32], Vec<u8>)> {
+        let validators = pq::config().map(|config| config.committee.iter());
+        let validators = validators.into_iter().flatten();
+        validators.map(|v| (v.key, v.kem.clone())).collect()
+    }
+
     fn max_tx_gas(&self) -> u64 {
         // A lane block that may want no gas takes no transactions, but calls
         // still run.

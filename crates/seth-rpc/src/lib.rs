@@ -4,6 +4,7 @@
 
 mod calls;
 mod filters;
+mod pq;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -233,6 +234,12 @@ pub trait Chain: Send + Sync + 'static {
     /// Why the chain refuses every transaction, if it does.
     fn refusal(&self) -> Option<&'static str> {
         None
+    }
+
+    /// The MAC committee in order: each validator's consensus key and the
+    /// ML-KEM-768 key accounts encapsulate tag keys to.
+    fn mac_committee(&self) -> Vec<([u8; 32], Vec<u8>)> {
+        Vec::new()
     }
 
     /// How far the chain has caught up, while it is behind the chain it
@@ -701,7 +708,11 @@ fn balance(chain: &dyn Chain, address: Address) -> Result<U256, StateReadError> 
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMethodError> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 18] = [
+    let methods: [(&'static str, Method); 22] = [
+        ("sei_getPQBinding", pq::binding),
+        ("sei_getPQAuthorizationMode", pq::mode),
+        ("sei_getPQParameters", pq::parameters),
+        ("sei_getMACParameters", pq::mac_parameters),
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
@@ -2024,6 +2035,10 @@ fn write_receipt(out: &mut String, block: &Block, index: usize, first_log: usize
     quantity_to(out, block.number);
     out.push_str(",\"contractAddress\":");
     hex_or_null(out, receipt.contract_address.as_ref().map(|a| &a[..]));
+    if receipt.tx_type == seth_pq::sip5::CREATE_PQ_ACCOUNT_TX_TYPE {
+        out.push_str(",\"createdPQAddress\":");
+        hex_or_null(out, receipt.contract_address.as_ref().map(|a| &a[..]));
+    }
     out.push_str(",\"cumulativeGasUsed\":");
     quantity_to(out, receipt.cumulative_gas_used);
     out.push_str(",\"effectiveGasPrice\":");

@@ -105,14 +105,7 @@ pub fn decode_with(
     path: Path,
     known: impl FnOnce(&[u8; 32]) -> Option<[u8; 20]>,
 ) -> Result<DecodedTx, TxError> {
-    let mut buf = raw;
-    let envelope = TxEnvelope::decode_2718(&mut buf).map_err(|e| TxError::Rlp(e.to_string()))?;
-    if !buf.is_empty() {
-        return Err(TxError::Rlp("trailing bytes after transaction".to_owned()));
-    }
-    if let TxEnvelope::Eip4844(_) = envelope {
-        return Err(TxError::BlobTransaction);
-    }
+    let envelope = envelope(raw)?;
     let hash = envelope.tx_hash().0;
     let sender = match known(&hash) {
         Some(sender) => sender,
@@ -133,6 +126,25 @@ pub fn decode_with(
         sender,
         tx: envelope,
     })
+}
+
+/// The destination of the EIP-2718 transaction `raw`, `None` for a contract
+/// creation, malformed bytes or a blob transaction. Unlike [`decode_with`], it
+/// neither hashes nor recovers the transaction, most of what decoding costs.
+pub fn recipient(raw: &[u8]) -> Option<[u8; 20]> {
+    envelope(raw).ok()?.to().map(|address| address.into_array())
+}
+
+fn envelope(raw: &[u8]) -> Result<TxEnvelope, TxError> {
+    let mut buf = raw;
+    let envelope = TxEnvelope::decode_2718(&mut buf).map_err(|e| TxError::Rlp(e.to_string()))?;
+    if !buf.is_empty() {
+        return Err(TxError::Rlp("trailing bytes after transaction".to_owned()));
+    }
+    if let TxEnvelope::Eip4844(_) = envelope {
+        return Err(TxError::BlobTransaction);
+    }
+    Ok(envelope)
 }
 
 /// Raw EIP-2718 bytes and their decoding, which only [`Signed::decode`] builds.
@@ -321,6 +333,7 @@ mod tests {
             decoded.to(),
             Some(address!("1111111111111111111111111111111111111111").into_array())
         );
+        assert_eq!(recipient(&raw), decoded.to());
         assert_eq!(decoded.value(), U256::from(1000u64));
         assert!(decoded.input().is_empty());
         assert!(decoded.access_list().is_none());
@@ -356,6 +369,7 @@ mod tests {
         assert_eq!(decoded.hash, *alloy_primitives::keccak256(&raw));
         assert_eq!(decoded.nonce(), 3);
         assert_eq!(decoded.to(), None);
+        assert_eq!(recipient(&raw), None);
         assert_eq!(decoded.input(), &[0x60, 0x80]);
         assert_eq!(decoded.access_list().map(|l| l.len()), Some(1));
         assert_eq!(decoded.chain_id(), Some(CHAIN_ID));
@@ -451,6 +465,7 @@ mod tests {
         let mut raw = Vec::new();
         TxEnvelope::Eip4844(signed).encode_2718(&mut raw);
         assert_eq!(decode(&raw).unwrap_err(), TxError::BlobTransaction);
+        assert_eq!(recipient(&raw), None);
     }
 
     #[test]
@@ -579,8 +594,10 @@ mod tests {
         let signed = tx.into_signed(ecdsa(&signer, hash));
         let mut raw = Vec::new();
         TxEnvelope::Eip1559(signed).encode_2718(&mut raw);
+        assert_eq!(recipient(&raw), Some([0; 20]));
         raw.push(0);
         assert!(matches!(decode(&raw), Err(TxError::Rlp(_))));
+        assert_eq!(recipient(&raw), None);
     }
 
     #[test]
@@ -607,6 +624,7 @@ mod tests {
     fn malformed_rejected() {
         assert!(matches!(decode(&[0x06, 0x01]), Err(TxError::Rlp(_))));
         assert!(matches!(decode(&[0xc0]), Err(TxError::Rlp(_))));
+        assert_eq!(recipient(&[0xc0]), None);
     }
 
     #[test]

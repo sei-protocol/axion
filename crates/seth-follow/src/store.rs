@@ -9,12 +9,14 @@
 //! The roads recorded for the RPC live in a second database, so recording
 //! one never waits for a save to finish.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{Error, ErrorKind};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use redb::{
@@ -112,8 +114,8 @@ pub(crate) const HISTORY: &str = "history.redb";
 pub(crate) const IMPORTING: &str = "importing.redb";
 pub(crate) const IMPORTING_HISTORY: &str = "importing-history.redb";
 
-/// The rows, tip and unchecked roads.
-pub struct RedbState(redb::Database);
+/// The rows, tip and unchecked roads, and the latest snapshot of the rows.
+pub struct RedbState(redb::Database, Mutex<Weak<Cached>>);
 
 /// The roads recorded for the RPC, with their transactions indexed by hash.
 pub struct RedbHistory {
@@ -140,11 +142,13 @@ impl RedbHistory {
         retain(&db, keep)?;
         let largest = keep.roads.div_ceil(INDEX_TABLES);
         let span = largest.clamp(1, TABLE_ROADS);
-        index_txs(&db, span, INDEX_BATCH)?;
+        let tiers = tiers(span, largest);
+        let first_tier = tiers.first().copied().unwrap_or(span);
+        index_txs(&db, span, first_tier, INDEX_BATCH)?;
         Ok(Self {
             db,
             span,
-            tiers: tiers(span, largest),
+            tiers,
             step: MERGE_STEP,
             drop_keys: MERGED_DROP,
         })
@@ -245,7 +249,10 @@ impl RedbStore {
         let state = create_db(&dir.join(FILE), None)?;
         let history = create_history(&dir.join(HISTORY), keep)?;
         move_old_history(&state, &history, keep)?;
-        Ok(Split(RedbState(state), RedbHistory::new(history, keep)?))
+        Ok(Split(
+            RedbState::new(state),
+            RedbHistory::new(history, keep)?,
+        ))
     }
 
     /// Builds a store for `dir` with `build`, in a file of its own, and
@@ -260,7 +267,7 @@ impl RedbStore {
             }
         }
         let built = Split(
-            RedbState(redb::Database::create(&path)?),
+            RedbState::new(redb::Database::create(&path)?),
             RedbHistory::new(create_history(&history, Retention::ALL)?, Retention::ALL)?,
         );
         if let Err(e) = build(&built) {
@@ -279,6 +286,28 @@ impl RedbStore {
         fs::rename(&path, dir.join(FILE))?;
         crash::point("moved");
         Ok(File::open(dir)?.sync_all()?)
+    }
+}
+
+impl RedbState {
+    fn new(db: redb::Database) -> Self {
+        Self(db, Mutex::default())
+    }
+
+    /// Snapshots the rows `txn` reads. A state reads only through the latest
+    /// snapshot, so the one before it stops keeping rows.
+    fn snapshot(&self, txn: &ReadTransaction) -> Result<Arc<dyn Rows>> {
+        Ok(self.cache(Snapshot(txn.open_table(ROWS)?)))
+    }
+
+    fn cache(&self, rows: Snapshot) -> Arc<Cached> {
+        let cached = Arc::new(Cached::new(rows, CACHED_BYTES));
+        let mut latest = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = std::mem::replace(&mut *latest, Arc::downgrade(&cached));
+        if let Some(before) = before.upgrade() {
+            before.supersede();
+        }
+        cached
     }
 }
 
@@ -332,7 +361,7 @@ impl State for RedbState {
             );
         }
         let lattice = LtHash::from_bytes(&array(&get("lattice")?)?);
-        let state = FlatState::over(snapshot(&txn)?, lattice)?;
+        let state = FlatState::over(self.snapshot(&txn)?, lattice)?;
         Ok(Some((next, checked, tip, computed, state)))
     }
 
@@ -449,7 +478,7 @@ impl State for RedbState {
             put_tip(&mut meta, (next, checked, tip), lattice)?;
         }
         txn.commit()?;
-        snapshot(&self.0.begin_read()?)
+        self.snapshot(&self.0.begin_read()?)
     }
 }
 
@@ -967,35 +996,50 @@ fn copy_keys(txn: &redb::WriteTransaction, to: &str, spans: &[Span], budget: u64
 
 /// Indexes the transactions of roads recorded without index keys, as by a
 /// follower without the index tables, committing about `batch` keys at a time.
-fn index_txs(db: &redb::Database, span: u64, batch: usize) -> Result<()> {
-    loop {
-        let txn = begin_write(db)?;
-        let from = txn
-            .open_table(TX_INDEXED)?
-            .get(())?
-            .map_or(0, |n| n.value());
-        let mut spans = spans(&txn)?;
-        let mut keys = Vec::new();
-        let mut next = None;
-        for row in txn.open_table(ROAD_TXS)?.range(from..)? {
-            let (number, hashes) = row?;
-            let number = number.value();
-            let span = span_for(&mut spans, number, span);
-            let hashes = hashes.value();
-            let hashes = hashes.as_chunks::<32>().0.iter();
-            keys.extend(hashes.map(|hash| (span, prefix(hash), number)));
-            next = Some(number + 1);
-            if keys.len() >= batch {
-                break;
-            }
+/// Each whole `tier` of roads recorded gets one table, which no merge of that
+/// tier then copies; the roads after the last whole one get tables of `span`.
+fn index_txs(db: &redb::Database, span: u64, tier: u64, batch: usize) -> Result<()> {
+    while index_batch(db, span, tier, batch)? {}
+    Ok(())
+}
+
+/// Indexes the next roads [`index_txs`] would, about `batch` keys of them, in
+/// one commit. Returns whether any were left.
+fn index_batch(db: &redb::Database, span: u64, tier: u64, batch: usize) -> Result<bool> {
+    let txn = begin_write(db)?;
+    let from = txn
+        .open_table(TX_INDEXED)?
+        .get(())?
+        .map_or(0, |n| n.value());
+    let end = txn
+        .open_table(ROAD_TXS)?
+        .last()?
+        .map_or(0, |(n, _)| n.value() + 1);
+    let mut spans = spans(&txn)?;
+    let mut keys = Vec::new();
+    let mut next = None;
+    for row in txn.open_table(ROAD_TXS)?.range(from..)? {
+        let (number, hashes) = row?;
+        let number = number.value();
+        let whole = (number - number % tier)
+            .checked_add(tier)
+            .is_some_and(|tier_end| tier_end <= end);
+        let span = span_for(&mut spans, number, if whole { tier } else { span });
+        let hashes = hashes.value();
+        let hashes = hashes.as_chunks::<32>().0.iter();
+        keys.extend(hashes.map(|hash| (span, prefix(hash), number)));
+        next = Some(number + 1);
+        if keys.len() >= batch {
+            break;
         }
-        let Some(next) = next else {
-            return Ok(());
-        };
-        write_index(&txn, keys)?;
-        txn.open_table(TX_INDEXED)?.insert((), next)?;
-        txn.commit()?;
     }
+    let Some(next) = next else {
+        return Ok(false);
+    };
+    write_index(&txn, keys)?;
+    txn.open_table(TX_INDEXED)?.insert((), next)?;
+    txn.commit()?;
+    Ok(true)
 }
 
 /// Records the history's layout if it has none, and refuses one this
@@ -1142,8 +1186,96 @@ fn put_tip(
 /// The rows as of one save.
 struct Snapshot(ReadOnlyTable<&'static [u8], &'static [u8]>);
 
-fn snapshot(txn: &ReadTransaction) -> Result<Arc<dyn Rows>> {
-    Ok(Arc::new(Snapshot(txn.open_table(ROWS)?)))
+/// Bytes of rows the latest snapshot keeps in memory once read, of all its
+/// shards.
+const CACHED_BYTES: usize = 256 << 20;
+const CACHE_SHARDS: usize = 256;
+/// Bytes a kept row costs beyond its key and value.
+const KEPT_ROW_OVERHEAD: usize = 64;
+
+/// Rows of a snapshot, or their absence, by key.
+#[derive(Default)]
+struct Shard {
+    rows: HashMap<Box<[u8]>, Option<Row>>,
+    bytes: usize,
+}
+
+/// A [`Snapshot`] that keeps each row, or its absence, once read. A
+/// snapshot never changes, and a state reads its base only for the rows it
+/// has not changed since, so a kept row stays right until the next save
+/// replaces the snapshot. Execution reads a row of its base several times,
+/// each time through redb's B-tree and page cache, so this reads it once.
+/// A snapshot something still holds once a later one is taken, such as a
+/// state sync still writing it, drops its rows and keeps none.
+struct Cached {
+    rows: Snapshot,
+    superseded: AtomicBool,
+    shards: Box<[RwLock<Shard>]>,
+    /// Bytes a shard keeps before it starts over.
+    per_shard: usize,
+    hasher: RandomState,
+}
+
+impl Cached {
+    fn new(rows: Snapshot, bytes: usize) -> Self {
+        Self {
+            rows,
+            superseded: AtomicBool::new(false),
+            shards: (0..CACHE_SHARDS).map(|_| RwLock::default()).collect(),
+            per_shard: bytes / CACHE_SHARDS,
+            hasher: RandomState::new(),
+        }
+    }
+
+    fn supersede(&self) {
+        self.superseded.store(true, Relaxed);
+        for shard in &self.shards {
+            *shard.write().unwrap_or_else(PoisonError::into_inner) = Shard::default();
+        }
+    }
+}
+
+impl Rows for Cached {
+    fn get(&self, key: &[u8]) -> std::result::Result<Option<Row>, StateReadError> {
+        if self.superseded.load(Relaxed) {
+            return self.rows.get(key);
+        }
+        let shard = &self.shards[self.hasher.hash_one(key) as usize % CACHE_SHARDS];
+        if let Some(row) = shard
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rows
+            .get(key)
+        {
+            return Ok(row.clone());
+        }
+        let row = self.rows.get(key)?;
+        let bytes =
+            key.len() + row.as_ref().map_or(0, |(_, value)| value.len()) + KEPT_ROW_OVERHEAD;
+        if bytes > self.per_shard {
+            return Ok(row);
+        }
+        let mut kept = shard.write().unwrap_or_else(PoisonError::into_inner);
+        // Read under the lock `supersede` clears the shards under.
+        if self.superseded.load(Relaxed) {
+            return Ok(row);
+        }
+        if kept.bytes + bytes > self.per_shard {
+            *kept = Shard::default();
+        }
+        if kept.rows.insert(key.into(), row.clone()).is_none() {
+            kept.bytes += bytes;
+        }
+        Ok(row)
+    }
+
+    fn prefixed(&self, prefix: &[u8]) -> std::result::Result<Vec<(Vec<u8>, Row)>, StateReadError> {
+        self.rows.prefixed(prefix)
+    }
+
+    fn each(&self, f: Visit<'_>) -> std::result::Result<(), VisitError> {
+        self.rows.each(f)
+    }
 }
 
 impl Rows for Snapshot {
@@ -1238,6 +1370,64 @@ mod tests {
     use crate::history::tests::{road, shared};
     use crate::recorder::Recorder;
 
+    /// A cached snapshot reads what its rows hold, also once its shards have
+    /// started over or a later snapshot has superseded it. More keys than
+    /// shards make some shard start over.
+    #[test]
+    fn cached_snapshot_reads_its_rows() {
+        let dir = env::temp_dir().join(format!("seth-cached-rows-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let state = RedbState::new(redb::Database::create(dir.join("state.redb")).unwrap());
+        let keys: Vec<_> = (0..2 * CACHE_SHARDS as u16)
+            .map(|i| {
+                let address = [&[0; 18][..], &i.to_be_bytes()].concat();
+                seth_state_layout::flat::code_row_key(&address.try_into().unwrap())
+            })
+            .collect();
+        let txn = state.0.begin_write().unwrap();
+        {
+            let mut rows = txn.open_table(ROWS).unwrap();
+            for (i, key) in keys.iter().enumerate().step_by(2) {
+                let row = [&[database_byte(Database::Code)][..], &[0; 9], &[i as u8]].concat();
+                rows.insert(key.as_slice(), row.as_slice()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+
+        let read = state.0.begin_read().unwrap();
+        let rows = Snapshot(read.open_table(ROWS).unwrap());
+        let reads = |cached: &Cached| {
+            for (i, key) in keys.iter().enumerate() {
+                let row = cached.get(key).unwrap();
+                assert_eq!(row, rows.get(key).unwrap());
+                assert_eq!(row.is_some(), i % 2 == 0);
+            }
+        };
+        let kept = |cached: &Cached| {
+            let shards = cached.shards.iter();
+            shards.map(|s| s.read().unwrap().rows.len()).sum::<usize>()
+        };
+        let cached = Cached::new(
+            Snapshot(read.open_table(ROWS).unwrap()),
+            CACHE_SHARDS * (80 + KEPT_ROW_OVERHEAD),
+        );
+        (0..2).for_each(|_| reads(&cached));
+        assert!(kept(&cached) < keys.len());
+
+        let before = state.cache(Snapshot(read.open_table(ROWS).unwrap()));
+        reads(&before);
+        assert_eq!(kept(&before), keys.len());
+        let latest = state.cache(Snapshot(read.open_table(ROWS).unwrap()));
+        assert_eq!(kept(&before), 0);
+        reads(&before);
+        reads(&latest);
+        assert_eq!((kept(&before), kept(&latest)), (0, keys.len()));
+
+        drop((cached, before, latest, rows, read, state));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn snapshot_reads_report_a_malformed_row() {
         let dir = env::temp_dir().join(format!("seth-malformed-row-{}", std::process::id()));
@@ -1252,7 +1442,7 @@ mod tests {
         txn.commit().unwrap();
 
         let read = db.begin_read().unwrap();
-        let snapshot = snapshot(&read).unwrap();
+        let snapshot = Cached::new(Snapshot(read.open_table(ROWS).unwrap()), CACHED_BYTES);
         assert!(snapshot.get(b"evm/absent").unwrap().is_none());
         assert!(snapshot.get(b"evm/short").is_err());
         assert!(snapshot.prefixed(b"evm/").is_err());
@@ -1369,8 +1559,32 @@ mod tests {
         drop((index, txn));
         // Roads recorded without index keys, as by an older follower, are
         // indexed on opening, here one road per commit.
-        let record_unindexed = |db: &redb::Database, road: &Road| {
-            let txn = db.begin_write().unwrap();
+        let txn = history.db.begin_write().unwrap();
+        txn.delete_table(index_table(&table)).unwrap();
+        txn.delete_table(TX_INDEXED).unwrap();
+        txn.commit().unwrap();
+        let (later, last) = (road(5), road(6));
+        record_unindexed(&history.db, std::slice::from_ref(&later));
+        let span = keep.roads / INDEX_TABLES;
+        index_txs(&history.db, span, span, 1).unwrap();
+        for road in [&roads[2], &later] {
+            let (found, _) = history.tx(&road.receipts[0].tx_hash).unwrap().unwrap();
+            assert_eq!(found.number, road.number);
+        }
+        record_unindexed(&history.db, std::slice::from_ref(&last));
+        drop(history);
+        let history = RedbHistory::open(&dir, keep).unwrap();
+        let (found, _) = history.tx(&last.receipts[0].tx_hash).unwrap().unwrap();
+        assert_eq!(found.number, 6);
+        drop(history);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Records `roads` without index keys, as a follower without the index
+    /// tables does.
+    fn record_unindexed(db: &redb::Database, roads: &[Road]) {
+        let txn = db.begin_write().unwrap();
+        for road in roads {
             let txs: Vec<u8> = road.receipts.iter().flat_map(|r| r.tx_hash).collect();
             let encoded = history::encode(road);
             txn.open_table(ROADS)
@@ -1381,24 +1595,126 @@ mod tests {
                 .unwrap()
                 .insert(road.number, txs.as_slice())
                 .unwrap();
-            txn.commit().unwrap();
-        };
-        let txn = history.db.begin_write().unwrap();
-        txn.delete_table(index_table(&table)).unwrap();
-        txn.delete_table(TX_INDEXED).unwrap();
-        txn.commit().unwrap();
-        let (later, last) = (road(5), road(6));
-        record_unindexed(&history.db, &later);
-        index_txs(&history.db, keep.roads / INDEX_TABLES, 1).unwrap();
-        for road in [&roads[2], &later] {
-            let (found, _) = history.tx(&road.receipts[0].tx_hash).unwrap().unwrap();
-            assert_eq!(found.number, road.number);
         }
-        record_unindexed(&history.db, &last);
+        txn.commit().unwrap();
+    }
+
+    /// Roads recorded without index keys, two whole first tiers and some.
+    const UNINDEXED: std::ops::RangeInclusive<u64> = 1..=2_099;
+
+    /// Road `number` with transaction hashes of its own.
+    fn unique_road(number: u64) -> Road {
+        let mut road = road(1);
+        road.number = number;
+        for (index, receipt) in (0..).zip(&mut road.receipts) {
+            receipt.tx_hash[..8].copy_from_slice(&(number << 8 | index).to_be_bytes());
+        }
+        road
+    }
+
+    /// Checks that each transaction of `roads` is found in its road, or, if
+    /// `indexed` is not past it, not found.
+    fn finds_indexed(history: &RedbHistory, roads: std::ops::RangeInclusive<u64>, indexed: u64) {
+        for number in roads {
+            for (index, receipt) in unique_road(number).receipts.iter().enumerate() {
+                let found = history.tx(&receipt.tx_hash).unwrap();
+                let found = found.map(|(road, at)| (road.number, at));
+                assert_eq!(found, (number < indexed).then_some((number, index)));
+            }
+        }
+    }
+
+    /// The index tables opening gives [`UNINDEXED`]: one for each whole
+    /// first tier, then the usual tables of the roads past it.
+    fn unindexed_spans() -> Vec<Span> {
+        [
+            (1, 1_024),
+            (1_024, 2_048),
+            (2_048, 2_064),
+            (2_064, 2_080),
+            (2_080, 2_096),
+            (2_096, 2_112),
+        ]
+        .map(|(start, end)| Span {
+            start,
+            end: Some(end),
+        })
+        .to_vec()
+    }
+
+    #[test]
+    fn indexes_a_whole_tier_of_roads_on_opening_into_one_table() {
+        let dir = env::temp_dir().join(format!("seth-tier-index-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let history = RedbHistory::open(&dir, Retention::ALL).unwrap();
+        assert_eq!((history.span, history.tiers[0]), (16, 1_024));
+        record_unindexed(&history.db, &UNINDEXED.map(unique_road).collect::<Vec<_>>());
         drop(history);
-        let history = RedbHistory::open(&dir, keep).unwrap();
-        let (found, _) = history.tx(&last.receipts[0].tx_hash).unwrap().unwrap();
-        assert_eq!(found.number, 6);
+        let history = RedbHistory::open(&dir, Retention::ALL).unwrap();
+        let spans = read_spans(&history.db.begin_read().unwrap()).unwrap();
+        assert_eq!(spans, unindexed_spans());
+        assert!(!history.merge(1).unwrap());
+        finds_indexed(&history, UNINDEXED, u64::MAX);
+        drop(history);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Run alone in CI: a child forked mid-spawn holds other tests' file
+    // locks until it execs, so their reopen fails.
+    #[test]
+    #[ignore = "forks; CI runs it alone"]
+    fn resumes_indexing_on_opening_after_a_crash() {
+        const DIR: &str = "SETH_FOLLOW_INDEX_CRASH_DIR";
+        let indexed = |db: &redb::Database| {
+            let txn = db.begin_read().unwrap();
+            open(&txn, TX_INDEXED)
+                .unwrap()
+                .and_then(|t| t.get(()).unwrap())
+                .map_or(0, |n| n.value())
+        };
+        if let Some(dir) = env::var_os(DIR) {
+            let history = RedbHistory::open(Path::new(&dir), Retention::ALL).unwrap();
+            record_unindexed(&history.db, &UNINDEXED.map(unique_road).collect::<Vec<_>>());
+            // A road a commit, killed halfway through the second tier.
+            for _ in 0..1_100 {
+                assert!(index_batch(&history.db, 16, 1_024, 1).unwrap());
+            }
+            std::process::abort();
+        }
+        let dir = env::temp_dir().join(format!("seth-index-crash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "store::tests::resumes_indexing_on_opening_after_a_crash",
+            ])
+            .env(DIR, &dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        // Lookups find the roads indexed before the crash, and nothing of
+        // the others.
+        let db = create_history(&dir.join(HISTORY), Retention::ALL).unwrap();
+        let until = indexed(&db);
+        assert_eq!(until, 1_101);
+        let history = RedbHistory {
+            db,
+            span: 16,
+            tiers: Vec::new(),
+            step: MERGE_STEP,
+            drop_keys: MERGED_DROP,
+        };
+        finds_indexed(&history, UNINDEXED, until);
+        drop(history);
+        let history = RedbHistory::open(&dir, Retention::ALL).unwrap();
+        let spans = read_spans(&history.db.begin_read().unwrap()).unwrap();
+        assert_eq!(spans, unindexed_spans());
+        finds_indexed(&history, UNINDEXED, u64::MAX);
         drop(history);
         fs::remove_dir_all(&dir).unwrap();
     }

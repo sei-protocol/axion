@@ -171,6 +171,24 @@ fn tip_votes_certify_a_lane_block_as_a_lane_qc_does() {
     let p = proposal(vec![at(&SEEDS[0], 3), short]);
     assert!(why(&p, &cut, &[]).contains("3 tips for 4 lanes"));
 
+    let mut padded = TipVote {
+        epoch_index: Some(ep.index),
+        seq: Some(1),
+        tips: vec![Tip::default(); SEEDS.len()],
+    };
+    padded.tips[lane].hash = Some(vec![0; 4096]);
+    let padded = SignedTipVote {
+        sig: Some(Signature {
+            key: Some(PublicKey {
+                ed25519: Some(ed25519::public(&SEEDS[1]).to_vec()),
+            }),
+            sig: Some(hot::sign(&SEEDS[1], &tip_vote_hash(&padded))),
+        }),
+        msg: Some(padded),
+    };
+    let p = proposal(vec![at(&SEEDS[0], 3), padded]);
+    assert!(why(&p, &cut, &[]).contains("not a block number and a hash"));
+
     // A LaneQC keeps no signatures beside tip votes, and a lane's header
     // chain is bounded.
     let p = proposal(vec![at(&SEEDS[0], 3), at(&SEEDS[1], 3)]);

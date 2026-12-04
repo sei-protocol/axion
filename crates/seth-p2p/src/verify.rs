@@ -1114,6 +1114,15 @@ pub fn tip_vote_signer(v: &SignedTipVote, ep: &Epoch) -> Result<[u8; 32]> {
             ep.committee.members().len()
         );
     }
+    // A tip is a number and a hash or neither, so a vote has a bounded size.
+    let well_formed = |tip: &Tip| match (&tip.number, &tip.hash) {
+        (None, None) => true,
+        (Some(_), Some(hash)) => hash.len() == 32,
+        _ => false,
+    };
+    if !vote.tips.iter().all(well_formed) {
+        bail!("a tip that is not a block number and a hash");
+    }
     signer(&v.sig, &tip_vote_hash(vote), &ep.committee)
 }
 

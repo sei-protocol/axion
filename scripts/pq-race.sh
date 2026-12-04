@@ -12,11 +12,11 @@
 #   SIZES        validators per network             (default "6 25")
 #   WORKLOADS    workloads to send                  (default "noop erc20 clob")
 #   VARIANTS     baseline, pq, or both              (default "baseline pq")
-#   RATES        offered tx/s of each step          (default "250 500 1000 2000 4000")
+#   RATES        offered tx/s of each step          (default "1000 2000 4000 8000 16000")
 #   RATES_<n>    the same for networks of <n> validators (default RATES;
 #                RATES_25 defaults to "50 100 200 400 800")
 #   STEP_SECS    seconds per step                   (default 30)
-#   ACCOUNTS     sending accounts per step          (default 400)
+#   ACCOUNTS     sending accounts per step          (default 2000)
 #   PQ_AUTH      account profile: mldsa44, slh128s  (default mldsa44)
 #   PQ_CONSENSUS committee signatures: mldsa87, mldsa65, classical (default mldsa87)
 #   BASELINE_REF the classical baseline             (default origin/main)
@@ -31,18 +31,18 @@ work=${PQ_RACE_DIR:-$root/target/pq-race}
 sizes=${SIZES:-6 25}
 workloads=${WORKLOADS:-noop erc20 clob}
 variants=${VARIANTS:-baseline pq}
-RATES=${RATES:-250 500 1000 2000 4000}
+RATES=${RATES:-1000 2000 4000 8000 16000}
 # Twenty-five validators and a follower share this machine's cores, which
 # they saturate at a fraction of what six do.
 RATES_25=${RATES_25:-50 100 200 400 800}
 step_secs=${STEP_SECS:-30}
-accounts=${ACCOUNTS:-400}
+accounts=${ACCOUNTS:-2000}
 pq_auth=${PQ_AUTH:-mldsa44}
 pq_consensus=${PQ_CONSENSUS:-mldsa87}
 baseline_ref=${BASELINE_REF:-origin/main}
 chain=PQRACE
 
-mkdir -p "$work"
+mkdir -p "$work/results"
 cd "$root"
 cargo build --release --locked -p seth-follow -p seth-pqload
 load=$root/target/release/seth-pqload
@@ -102,18 +102,25 @@ for variant in $variants; do
     for n in $sizes; do
         size_rates=RATES_$n
         read -r -a rates <<<"${!size_rates:-$RATES}"
-        total=$((1 + ${#names[@]} * ${#rates[@]} * accounts))
+        total=$((1 + ${#rates[@]} * accounts))
         net=$work/$variant-$n
-        rm -rf "$net"
-        "$load" net --dir "$net" --validators "$n" --accounts "$total" --auth "$auth" --consensus "$consensus"
-        start "$node" "$net"
         for i in "${!names[@]}"; do
+            out=$work/results/$variant-$n-${names[$i]}.json
+            # A result already there is kept: remove it, or PQ_RACE_DIR, to
+            # measure again.
+            [ -f "$out" ] && continue
+            # Each workload has a network of its own, whose chain data goes
+            # once it is measured: a run writes tens of gigabytes.
+            rm -rf "$net"
+            "$load" net --dir "$net" --validators "$n" --accounts "$total" --auth "$auth" --consensus "$consensus"
+            start "$node" "$net"
             "$load" run --dir "$net" --workload "${names[$i]}" --auth "$auth" \
                 --rates "$(IFS=,; echo "${rates[*]}")" --step-secs "$step_secs" \
-                --first-account $((1 + i * ${#rates[@]} * accounts)) --accounts "$accounts" \
-                --pids "$work/pids" --out "$net/${names[$i]}.json"
+                --first-account 1 --accounts "$accounts" \
+                --pids "$work/pids" --out "$out"
+            stop
+            rm -rf "$net"/*/data
         done
-        stop
     done
 done
 
@@ -121,10 +128,8 @@ python3 - "$work" "$root/pq-race.json" <<'PY'
 import glob, json, os, sys
 work, out = sys.argv[1:]
 race = {}
-for path in sorted(glob.glob(f"{work}/*-*/*.json")):
-    variant, n = os.path.basename(os.path.dirname(path)).rsplit("-", 1)
-    if os.path.basename(path) in ("autobahn.json", "genesis.json"):
-        continue
+for path in sorted(glob.glob(f"{work}/results/*.json")):
+    variant, n, _ = os.path.basename(path).split("-")
     run = json.load(open(path))
     race.setdefault(variant, {}).setdefault(f"n{n}", {})[run["workload"]] = run
 json.dump(race, open(out, "w"), indent=2)

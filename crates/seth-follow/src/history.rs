@@ -3,6 +3,7 @@
 //! by transaction hash.
 
 use seth_executor::{Log, Receipt};
+use seth_giga::block::unix_nanos;
 
 use crate::storage::Result;
 
@@ -52,6 +53,8 @@ pub fn encode(road: &Road) -> Vec<u8> {
             put_bytes(&mut out, &log.data);
         }
     }
+    let nanos = (road.time_nanos % 1_000_000_000) as u32;
+    out.extend_from_slice(&nanos.to_be_bytes());
     out
 }
 
@@ -66,6 +69,7 @@ pub fn decode(bytes: &[u8]) -> Result<Road> {
     let mut road = Road {
         number: r.u64()?,
         timestamp: r.u64()?,
+        time_nanos: 0,
         gas_limit: r.u64()?,
         gas_used: r.u64()?,
         hash: r.array()?,
@@ -124,9 +128,17 @@ pub fn decode(bytes: &[u8]) -> Result<Road> {
             contract_address,
         });
     }
-    if !r.0.is_empty() {
-        return Err("trailing bytes after a road".into());
+    // A road recorded before its sub-second time was kept reads as whole
+    // seconds.
+    let nanos = match r.0.len() {
+        0 => 0,
+        4 => u32::from_be_bytes(r.array()?),
+        _ => return Err("trailing bytes after a road".into()),
+    };
+    if nanos >= 1_000_000_000 {
+        return Err("road nanoseconds out of range".into());
     }
+    road.time_nanos = unix_nanos(road.timestamp, nanos);
     Ok(road)
 }
 
@@ -208,6 +220,7 @@ pub(crate) mod tests {
             hash: [number as u8; 32],
             parent_hash: [number as u8 - 1; 32],
             timestamp: 1_700_000_000 + number,
+            time_nanos: unix_nanos(1_700_000_000 + number, 999_999_999),
             mix_hash: [9; 32],
             gas_limit: 30_000_000,
             gas_used: 42_000,
@@ -223,10 +236,18 @@ pub(crate) mod tests {
         let road = road(7);
         let encoded = encode(&road);
         assert_eq!(decode(&encoded).unwrap(), road);
-        for len in 0..encoded.len() {
+        // A road recorded without its nanoseconds.
+        let whole = encoded.len() - 4;
+        let old = decode(&encoded[..whole]).unwrap();
+        assert_eq!(old.time_nanos, unix_nanos(road.timestamp, 0));
+        for len in (0..encoded.len()).filter(|&len| len != whole) {
             assert!(decode(&encoded[..len]).is_err(), "prefix {len}");
         }
-        assert!(decode(&[encoded, vec![0]].concat()).is_err());
+        assert!(decode(&[encoded.clone(), vec![0]].concat()).is_err());
+        let mut over = encoded;
+        let at = over.len() - 4;
+        over[at..].copy_from_slice(&1_000_000_000u32.to_be_bytes());
+        assert!(decode(&over).is_err());
     }
 
     #[test]

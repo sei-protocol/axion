@@ -27,8 +27,13 @@ fn decimal(value: &Value) -> Result<U256, String> {
         .map_err(|e| format!("{e:?}"))
 }
 
+/// Reads an integer written as a JSON number, or as a decimal string when it
+/// needs more than 53 bits.
 fn u64_of(value: &Value) -> Result<u64, String> {
-    value.as_u64().ok_or_else(|| "integer missing".to_owned())
+    match value.as_str() {
+        Some(decimal) => decimal.parse().map_err(|e| format!("{e:?}")),
+        None => value.as_u64().ok_or_else(|| "integer missing".to_owned()),
+    }
 }
 
 fn check_app_hash(case: &Value) -> Result<(), String> {

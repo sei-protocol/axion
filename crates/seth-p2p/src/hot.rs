@@ -61,8 +61,9 @@ pub fn enter(epoch: u64) {
 }
 
 static HOT: RwLock<Option<Hot>> = RwLock::new(None);
-static SIGNERS: LazyLock<Mutex<HashMap<(Scheme, [u8; 32]), Arc<Key>>>> =
-    LazyLock::new(Mutex::default);
+/// The signing keys expanded so far, by scheme and seed.
+type Signers = HashMap<(Scheme, [u8; 32]), Arc<Key>>;
+static SIGNERS: LazyLock<Mutex<Signers>> = LazyLock::new(Mutex::default);
 static VERIFIED: LazyLock<Mutex<Remembered>> = LazyLock::new(Mutex::default);
 
 #[derive(Default)]
@@ -322,13 +323,16 @@ fn batch_root(mut hash: [u8; 32], rest: &[u8]) -> Option<[u8; 32]> {
     let (place, path) = rest.split_at_checked(8)?;
     let word = |b: &[u8]| u32::from_be_bytes(b.try_into().expect("four bytes")) as usize;
     let (mut at, mut width) = (word(&place[..4]), word(&place[4..]));
-    if at >= width || path.len() % 32 != 0 {
+    let (path, []) = path.as_chunks::<32>() else {
+        return None;
+    };
+    if at >= width {
         return None;
     }
-    let mut path = path.chunks_exact(32);
+    let mut path = path.iter();
     while width > 1 {
         if at ^ 1 < width {
-            let sibling: &[u8; 32] = path.next()?.try_into().expect("32 bytes");
+            let sibling = path.next()?;
             hash = if at & 1 == 0 {
                 node(&hash, sibling)
             } else {

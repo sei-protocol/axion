@@ -18,6 +18,7 @@ use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
 
 use crate::{auth, flag, net, tx_hash, Account, Auth, Call};
 
@@ -26,6 +27,8 @@ const CLOB: &str = include_str!("../contracts/clob.hex");
 /// The most transactions one batch request carries: under the server's
 /// 5 MiB body limit at the largest ML-DSA-44 transaction.
 const BATCH: usize = 200;
+/// The requests in flight at once to one validator.
+const WORKERS: usize = 16;
 const TICK: Duration = Duration::from_millis(20);
 /// The kernel's clock ticks a second, in which `/proc` counts CPU time.
 const CLK_TCK: f64 = 100.0;
@@ -534,10 +537,72 @@ struct Mix {
 struct Unit {
     /// The validator whose lane sequences the sender.
     owner: usize,
+    /// Its sender, by place among the step's accounts.
+    sender: usize,
     /// When it is sent, after the step's start.
     due: Duration,
     /// Its transactions, by their place in the step.
     txs: Vec<usize>,
+}
+
+/// Sends the queued units to `owner` one request after another, each of at
+/// most `BATCH` transactions' worth.
+async fn send_in_order(
+    net: Arc<Net>,
+    units: Arc<(Vec<Unit>, Vec<Vec<u8>>)>,
+    owner: usize,
+    mut queued: mpsc::UnboundedReceiver<usize>,
+    refused: Arc<AtomicU64>,
+    refusals: Arc<Mutex<Vec<String>>>,
+) {
+    let txs = |i: &usize| units.0[*i].txs.len();
+    let note = |why: String| {
+        let mut refusals = refusals.lock().unwrap();
+        if refusals.len() < 5 && !refusals.contains(&why) {
+            refusals.push(why);
+        }
+    };
+    let mut held = None;
+    while let Some(first) = match held.take() {
+        Some(i) => Some(i),
+        None => queued.recv().await,
+    } {
+        let mut batch = vec![first];
+        let mut size = txs(&first);
+        while let Ok(i) = queued.try_recv() {
+            if size + txs(&i) > BATCH {
+                held = Some(i);
+                break;
+            }
+            size += txs(&i);
+            batch.push(i);
+        }
+        let mut request = BatchRequestBuilder::new();
+        for i in &batch {
+            let raw = format!("0x{}", hex::encode(&units.1[*i]));
+            request
+                .insert("eth_sendRawTransaction", vec![raw])
+                .expect("a string is JSON");
+        }
+        match net.validators[owner]
+            .rpc
+            .batch_request::<Value>(request)
+            .await
+        {
+            Ok(answers) => {
+                for (i, answer) in batch.iter().zip(answers) {
+                    if let Err(refusal) = answer {
+                        refused.fetch_add(txs(i) as u64, Relaxed);
+                        note(refusal.message().to_owned());
+                    }
+                }
+            }
+            Err(e) => {
+                refused.fetch_add(batch.iter().map(txs).sum::<usize>() as u64, Relaxed);
+                note(e.to_string());
+            }
+        }
+    }
 }
 
 /// The transactions kept in the file at `path`, each behind its length;
@@ -632,6 +697,7 @@ async fn step(
                 open.insert(sender, units.len());
                 units.push(Unit {
                     owner: net.owner(senders[sender].address),
+                    sender,
                     due,
                     txs: vec![k],
                 });
@@ -721,69 +787,38 @@ async fn step(
     // A transaction's latency runs from when its sender has it, which for
     // one of a batch is before the batch is signed and sent.
     let sent_at: Vec<Instant> = created.iter().map(|at| start + *at).collect();
+    // A sender's units go out in order over one of `WORKERS` queues a lane:
+    // two requests in flight at once could land a later nonce first.
+    let mut queues = HashMap::new();
+    let mut workers = Vec::new();
     let mut sent = 0;
     while sent < order.len() {
         tokio::time::sleep(TICK).await;
         let now = start.elapsed();
-        let mut lanes: HashMap<usize, Vec<usize>> = HashMap::new();
         while sent < order.len() && units.0[order[sent]].due <= now {
-            lanes
-                .entry(units.0[order[sent]].owner)
-                .or_default()
-                .push(order[sent]);
+            let unit = &units.0[order[sent]];
+            let queue = queues
+                .entry((unit.owner, unit.sender % WORKERS))
+                .or_insert_with(|| {
+                    let (queue, queued) = mpsc::unbounded_channel();
+                    let work = send_in_order(
+                        net.clone(),
+                        units.clone(),
+                        unit.owner,
+                        queued,
+                        refused.clone(),
+                        refusals.clone(),
+                    );
+                    workers.push(tokio::spawn(work));
+                    queue
+                });
+            queue.send(order[sent]).expect("its worker runs");
             sent += 1;
         }
-        for (owner, lane) in lanes {
-            // Requests of at most `BATCH` transactions' worth.
-            let mut requests = vec![Vec::new()];
-            let mut txs = 0;
-            for i in lane {
-                if txs + units.0[i].txs.len() > BATCH && txs > 0 {
-                    requests.push(Vec::new());
-                    txs = 0;
-                }
-                txs += units.0[i].txs.len();
-                requests.last_mut().expect("one at least").push(i);
-            }
-            for batch in requests {
-                let (net, units) = (net.clone(), units.clone());
-                let (refused, refusals) = (refused.clone(), refusals.clone());
-                tokio::spawn(async move {
-                    let mut request = BatchRequestBuilder::new();
-                    for i in &batch {
-                        let raw = format!("0x{}", hex::encode(&units.1[*i]));
-                        request
-                            .insert("eth_sendRawTransaction", vec![raw])
-                            .expect("a string is JSON");
-                    }
-                    let note = |why: String| {
-                        let mut refusals = refusals.lock().unwrap();
-                        if refusals.len() < 5 && !refusals.contains(&why) {
-                            refusals.push(why);
-                        }
-                    };
-                    let txs = |i: &usize| units.0[*i].txs.len() as u64;
-                    match net.validators[owner]
-                        .rpc
-                        .batch_request::<Value>(request)
-                        .await
-                    {
-                        Ok(answers) => {
-                            for (i, answer) in batch.iter().zip(answers) {
-                                if let Err(refusal) = answer {
-                                    refused.fetch_add(txs(i), Relaxed);
-                                    note(refusal.message().to_owned());
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            refused.fetch_add(batch.iter().map(txs).sum(), Relaxed);
-                            note(e.to_string());
-                        }
-                    }
-                });
-            }
-        }
+    }
+    drop(queues);
+    for worker in workers {
+        worker.await.map_err(|e| e.to_string())?;
     }
     let after = net.snapshot().await;
     sending.store(0, Relaxed);

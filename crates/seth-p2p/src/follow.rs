@@ -4,7 +4,9 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::future::Future;
 use std::io::{Error, ErrorKind, Result};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -95,6 +97,17 @@ pub struct RoadBlock {
     pub blocks: Vec<Block>,
 }
 
+/// Looks up the lane block at a road and offset among those the node
+/// running the follower already holds, as a committee member does.
+pub type Held =
+    Arc<dyn Fn(u64, u64) -> Pin<Box<dyn Future<Output = Option<Block>> + Send>> + Send + Sync>;
+
+/// How many times, [`RETRY`] apart, a follower that is not catching up
+/// looks for a block among the held before it asks peers too: a member's
+/// consensus brings it nearly every block of a road by the time the road
+/// is final.
+const HELD_FIRST: usize = 5;
+
 /// The fetch of a road's lane blocks.
 type Fetch = JoinHandle<Result<Vec<Block>>>;
 
@@ -104,6 +117,8 @@ pub struct Follower<E> {
     qcs: Stream,
     /// Peers asked for lane blocks alongside `mux`.
     others: Arc<[Other]>,
+    /// Where a lane block is looked for before any peer is asked.
+    held: Option<Held>,
     /// The road [`Follower::next`] returns next.
     next: u64,
     /// The road the QC stream delivers next.
@@ -142,6 +157,7 @@ impl<E: Epochs> Follower<E> {
             epochs,
             qcs,
             others: Arc::new([]),
+            held: None,
             next,
             queued: next,
             ahead: VecDeque::new(),
@@ -154,6 +170,14 @@ impl<E: Epochs> Follower<E> {
     /// Also fetches lane blocks from `others`, for blocks the peer lacks.
     pub fn with_others(mut self, others: Vec<Mux>) -> Self {
         self.others = others.into_iter().map(Other::new).collect();
+        self
+    }
+
+    /// Takes each lane block from `held` when it is there, verified like a
+    /// fetched one, and asks peers only for a block still missing after
+    /// [`HELD_FIRST`] looks, or after one when catching up.
+    pub fn with_held(mut self, held: Held) -> Self {
+        self.held = Some(held);
         self
     }
 
@@ -229,6 +253,10 @@ impl<E: Epochs> Follower<E> {
     fn fetch(&self, road: &Road) -> Fetch {
         let (mux, others, index) = (self.mux.clone(), self.others.clone(), road.index());
         let wants = road.header_hashes.clone();
+        let held = self.held.clone();
+        // A full window of roads ahead is a follower catching up, on roads
+        // consensus is not about to bring it.
+        let patient = held.is_some() && self.ahead.len() + 1 < PREFETCH;
         let span = tracing::debug_span!(
             "road",
             stage = "fetch",
@@ -257,10 +285,23 @@ impl<E: Epochs> Follower<E> {
                     .chain([None])
                     .chain(rest.map(Some))
                     .collect();
-                let (mux, others) = (mux.clone(), others.clone());
+                let (mux, others, held) = (mux.clone(), others.clone(), held.clone());
                 tasks.spawn(
                     async move {
+                        let look = || async {
+                            let b = held.as_ref()?(index, offset as u64).await?;
+                            verify_block(&b, &want).is_ok().then_some(b)
+                        };
+                        let mut looks = if patient { HELD_FIRST } else { 1 };
                         loop {
+                            if let Some(b) = look().await {
+                                return Ok((offset, b));
+                            }
+                            if looks > 1 {
+                                looks -= 1;
+                                tokio::time::sleep(RETRY).await;
+                                continue;
+                            }
                             for peer in &order {
                                 let Some(i) = *peer else {
                                     if let Some(b) = get_block(&mux, index, offset as u64).await? {
@@ -528,6 +569,30 @@ mod tests {
         let mut follower = follower.with_others(others);
         let b = tokio::time::timeout(Duration::from_secs(5), follower.next()).await;
         assert_eq!(b.unwrap().unwrap().blocks, golden().blocks);
+    }
+
+    #[tokio::test]
+    async fn takes_held_blocks_without_asking_a_peer() {
+        let (server, client) = pair().await;
+        serve_qc(server.clone());
+        let asked = serve_counted(server, Duration::ZERO);
+        // The node holds every block but the last, and a wrong one in place
+        // of the first.
+        let held: Held = Arc::new(|_, offset| {
+            Box::pin(async move {
+                let (blocks, i) = (golden().blocks, offset as usize);
+                match i {
+                    0 => Some(blocks[1].clone()),
+                    _ if i + 1 == blocks.len() => None,
+                    _ => Some(blocks[i].clone()),
+                }
+            })
+        });
+        let follower = Follower::new(client, golden().epoch, 150).await.unwrap();
+        let mut follower = follower.with_held(held);
+        let b = tokio::time::timeout(Duration::from_secs(5), follower.next()).await;
+        assert_eq!(b.unwrap().unwrap().blocks, golden().blocks);
+        assert_eq!(asked.load(Relaxed), 2);
     }
 
     #[tokio::test]

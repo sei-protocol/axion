@@ -2,6 +2,7 @@
 //! ML-DSA and SLH-DSA implementation signs and verifies on this machine, on
 //! one core and on many. Each command prints one JSON object.
 
+mod batch;
 mod schemes;
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -11,7 +12,7 @@ use serde_json::{json, Value};
 
 use crate::schemes::Scheme;
 
-const USAGE: &str = "usage: seth-pqscale impls [SECONDS] [FILTER]";
+const USAGE: &str = "usage: seth-pqscale impls [SECONDS] [FILTER] | batch";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -20,6 +21,12 @@ fn main() {
             args.get(1).and_then(|s| s.parse().ok()).unwrap_or(2.0),
             args.get(2).map_or("", String::as_str),
         ),
+        Some("batch") => json!({
+            "measured": true,
+            "arch": std::env::consts::ARCH,
+            "cpu": cpu(),
+            "rows": batch::rows(),
+        }),
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2);

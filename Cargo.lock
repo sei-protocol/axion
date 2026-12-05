@@ -5102,6 +5102,7 @@ dependencies = [
 name = "seth-pqscale"
 version = "0.1.0"
 dependencies = [
+ "alloy-primitives",
  "aws-lc-rs",
  "fips204",
  "fips205",
@@ -5110,6 +5111,8 @@ dependencies = [
  "pqcrypto-sphincsplus",
  "pqcrypto-traits",
  "serde_json",
+ "seth-pq",
+ "seth-sip5",
  "slh-dsa",
 ]
 

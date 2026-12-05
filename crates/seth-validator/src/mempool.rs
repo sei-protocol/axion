@@ -215,8 +215,6 @@ impl Mempool {
         Ok(())
     }
 
-    /// Queues `tx` as [`Mempool::insert`] does, holding it past a gap, but
-    /// queues none of the held transactions it lets follow.
     /// Queues `txs`, one sender's whole batch in nonce order, or none of
     /// them. A batch is never held for an earlier nonce.
     pub fn insert_batch(
@@ -259,6 +257,8 @@ impl Mempool {
         Ok(())
     }
 
+    /// Queues `tx` as [`Mempool::insert`] does, holding it past a gap, but
+    /// queues none of the held transactions it lets follow.
     #[inline(always)]
     fn queue_tx(&mut self, tx: Tx, executed: u64, balance: U256) -> Result<(), Refused> {
         // The sender is looked up once, with the rule of `next_nonce`.
@@ -1042,6 +1042,7 @@ mod tests {
         assert_eq!(pool.next_nonce(&sender, 1), 3);
         assert_eq!(pool.len(), 2);
     }
+
     /// The whole batch of `count` transactions `sender` sends from `nonce`.
     fn batch(sender: u8, nonce: u64, count: u16) -> Vec<Tx> {
         (0..count)

@@ -3,7 +3,7 @@
 //! fixed schedule whatever the chain answers, and watches the follower's
 //! blocks for them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::Command;
@@ -68,6 +68,9 @@ struct Snapshot {
     cpu: (f64, f64),
     /// Bytes the validators' consensus ports carried, if counted.
     p2p: Option<u64>,
+    /// The messages and payload bytes every node has sent on each kind of
+    /// stream, where the nodes write them.
+    wire: BTreeMap<u64, [u64; 2]>,
     /// What validators spent checking transaction signatures: the seconds
     /// their clocks counted, the classical senders they recovered and the
     /// SIP-5 signatures they verified.
@@ -140,6 +143,7 @@ fn verified(node: &Node) -> [f64; 3] {
 }
 
 struct Net {
+    dir: String,
     validators: Vec<Node>,
     follower: Node,
     /// The index in `validators` of each lane owner, in committee order.
@@ -183,6 +187,7 @@ impl Net {
         let calibration = serde_json::from_str(&calibration.map_err(|e| e.to_string())?);
         Ok(Self {
             calibration: calibration.map_err(|e| e.to_string())?,
+            dir: dir.to_owned(),
             validators: all,
             follower,
             owners,
@@ -200,6 +205,24 @@ impl Net {
         self.owners[place as usize]
     }
 
+    /// The sum of the nodes' `wire` files: a node given `SETH_WIRE_STATS`
+    /// rewrites its own each second.
+    fn wire(&self) -> BTreeMap<u64, [u64; 2]> {
+        let mut sent = BTreeMap::new();
+        let names = self.validators.iter().chain([&self.follower]);
+        for node in names {
+            let rows = std::fs::read_to_string(format!("{}/{}/wire", self.dir, node.name));
+            for row in rows.unwrap_or_default().lines() {
+                let n: Vec<u64> = row.split(' ').filter_map(|n| n.parse().ok()).collect();
+                if let [kind, msgs, bytes] = n[..] {
+                    let sum: &mut [u64; 2] = sent.entry(kind).or_default();
+                    *sum = [sum[0] + msgs, sum[1] + bytes];
+                }
+            }
+        }
+        sent
+    }
+
     async fn snapshot(&self) -> Snapshot {
         let cpu = |name: &str| self.pids.get(name).map_or(0.0, |pid| cpu_seconds(pid));
         Snapshot {
@@ -209,6 +232,7 @@ impl Net {
                 cpu(&self.follower.name),
             ),
             p2p: p2p_bytes(),
+            wire: self.wire(),
             verify: self
                 .validators
                 .iter()
@@ -656,6 +680,19 @@ async fn step(
         .p2p
         .zip(before.p2p)
         .map(|(after, before)| after - before);
+    let sent: serde_json::Map<String, Value> = after
+        .wire
+        .iter()
+        .map(|(kind, now)| {
+            let was = before.wire.get(kind).copied().unwrap_or_default();
+            let (msgs, bytes) = (now[0] - was[0], now[1] - was[1]);
+            let per_tx = (in_window > 0).then(|| bytes as f64 / in_window as f64);
+            (
+                kind.to_string(),
+                json!({ "msgs": msgs, "bytes": bytes, "bytes_per_tx": per_tx }),
+            )
+        })
+        .collect();
     let validators = net.validators.len() as f64;
     let lag = |s: &Snapshot| s.heads.0.saturating_sub(s.heads.1);
     Ok(json!({
@@ -676,6 +713,7 @@ async fn step(
         "tx_bytes": tx_bytes,
         "wire_bytes_per_tx": p2p.filter(|_| in_window > 0).map(|bytes| bytes as f64 / in_window as f64),
         "outbound_mb_per_sec_per_validator": p2p.map(|bytes| bytes as f64 / validators / took / 1e6),
+        "sent_by_stream_kind": sent,
         "follower_lag_blocks": [lag(&before), lag(&after)],
         "follower_keeps_up": lag(&after) <= lag(&before) + 5,
         "receipts_sampled": sample.len(),

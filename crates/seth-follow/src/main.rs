@@ -1463,12 +1463,33 @@ fn main() -> ExitCode {
         exec = exec.num_threads(cpus::budget().min(EXEC_THREADS));
     }
     let _ = exec.build_global();
+    if let Some(path) = env::var_os("SETH_WIRE_STATS") {
+        std::thread::spawn(move || write_wire_stats(path.as_ref()));
+    }
     match runtime.block_on(run()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Writes, every second, the messages and bytes this node has sent on each
+/// stream kind to `path`: one `kind messages bytes` line per kind in use.
+fn write_wire_stats(path: &Path) {
+    loop {
+        let rows: String = seth_p2p::mux::sent()
+            .iter()
+            .enumerate()
+            .filter(|(_, (msgs, _))| *msgs > 0)
+            .map(|(kind, (msgs, bytes))| format!("{kind} {msgs} {bytes}\n"))
+            .collect();
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, rows).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
@@ -2443,6 +2464,28 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
         let chain = rpc.chain();
         (chain.epochs.clone(), chain.checked + 1, chain.next)
     };
+    // PIN: a committee member executes the lane blocks consensus brought
+    // it, when `SETH_LOCAL_BLOCKS` is set, instead of fetching each again.
+    let local = rpc
+        .chain()
+        .validator
+        .clone()
+        .filter(|_| env::var_os("SETH_LOCAL_BLOCKS").is_some())
+        .map(|node| -> seth_p2p::follow::Local {
+            Arc::new(move |index, offset| {
+                let node = node.clone();
+                Box::pin(async move {
+                    let pos = seth_p2p::autobahn::LaneBlockPos {
+                        index: Some(index),
+                        offset: Some(offset),
+                    };
+                    seth_p2p::serve::Data::block(&*node, &pos)
+                        .await
+                        .ok()
+                        .flatten()
+                })
+            })
+        });
     let follower = Follower::new(mux.clone(), epochs.clone(), next);
     let app_qcs = tokio::spawn({
         let mux = mux.clone();
@@ -2474,6 +2517,10 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             .await
             .map_err(|_| Error::new(ErrorKind::TimedOut, "no FullCommitQC stream"))??;
         let follower = follower.with_others(others);
+        let follower = match local {
+            Some(local) => follower.with_local(local),
+            None => follower,
+        };
         let (roads_tx, mut roads) = mpsc::channel(DECODED_AHEAD);
         let (network, every, senders, recoverer, saved_rows) = {
             let chain = rpc.chain();

@@ -4,7 +4,9 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::future::Future;
 use std::io::{Error, ErrorKind, Result};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -95,6 +97,15 @@ pub struct RoadBlock {
     pub blocks: Vec<Block>,
 }
 
+/// Looks a lane block up by road and offset where the follower runs, as a
+/// committee member can: consensus has already brought it every block.
+pub type Local =
+    Arc<dyn Fn(u64, u64) -> Pin<Box<dyn Future<Output = Option<Block>> + Send>> + Send + Sync>;
+
+/// How many times, [`RETRY`] apart, a block is looked for where the follower
+/// runs before a peer is asked for it.
+const LOCAL_TRIES: usize = 100;
+
 /// The fetch of a road's lane blocks.
 type Fetch = JoinHandle<Result<Vec<Block>>>;
 
@@ -104,6 +115,8 @@ pub struct Follower<E> {
     qcs: Stream,
     /// Peers asked for lane blocks alongside `mux`.
     others: Arc<[Other]>,
+    /// Where lane blocks are looked for before any peer is asked.
+    local: Option<Local>,
     /// The road [`Follower::next`] returns next.
     next: u64,
     /// The road the QC stream delivers next.
@@ -142,6 +155,7 @@ impl<E: Epochs> Follower<E> {
             epochs,
             qcs,
             others: Arc::new([]),
+            local: None,
             next,
             queued: next,
             ahead: VecDeque::new(),
@@ -154,6 +168,13 @@ impl<E: Epochs> Follower<E> {
     /// Also fetches lane blocks from `others`, for blocks the peer lacks.
     pub fn with_others(mut self, others: Vec<Mux>) -> Self {
         self.others = others.into_iter().map(Other::new).collect();
+        self
+    }
+
+    /// Takes lane blocks from `local` when it holds them, asking peers only
+    /// for one it still lacks after [`LOCAL_TRIES`].
+    pub fn with_local(mut self, local: Local) -> Self {
+        self.local = Some(local);
         self
     }
 
@@ -229,6 +250,7 @@ impl<E: Epochs> Follower<E> {
     fn fetch(&self, road: &Road) -> Fetch {
         let (mux, others, index) = (self.mux.clone(), self.others.clone(), road.index());
         let wants = road.header_hashes.clone();
+        let local = self.local.clone();
         let span = tracing::debug_span!(
             "road",
             stage = "fetch",
@@ -257,9 +279,16 @@ impl<E: Epochs> Follower<E> {
                     .chain([None])
                     .chain(rest.map(Some))
                     .collect();
-                let (mux, others) = (mux.clone(), others.clone());
+                let (mux, others, local) = (mux.clone(), others.clone(), local.clone());
                 tasks.spawn(
                     async move {
+                        for _ in 0..local.as_ref().map_or(0, |_| LOCAL_TRIES) {
+                            let held = local.as_ref().expect("counted")(index, offset as u64);
+                            if let Some(b) = held.await.filter(|b| verify_block(b, &want).is_ok()) {
+                                return Ok((offset, b));
+                            }
+                            tokio::time::sleep(RETRY).await;
+                        }
                         loop {
                             for peer in &order {
                                 let Some(i) = *peer else {

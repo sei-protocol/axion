@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Error, ErrorKind, Result};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use prost::Message;
@@ -17,6 +18,26 @@ const HANDSHAKE_MAX: u32 = 10 * 1024;
 
 /// A stream kind identifies a protocol, such as one RPC.
 pub type Kind = u64;
+
+/// The stream kinds whose traffic [`sent`] tells apart; a higher kind
+/// counts as the last.
+pub const COUNTED_KINDS: usize = 16;
+
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static SENT: [[AtomicU64; 2]; COUNTED_KINDS] = [ZERO; COUNTED_KINDS];
+
+fn count_sent(kind: Kind, len: usize) {
+    let slot = &SENT[(kind as usize).min(COUNTED_KINDS - 1)];
+    slot[0].fetch_add(1, Relaxed);
+    slot[1].fetch_add(len as u64, Relaxed);
+}
+
+/// The messages and message bytes this process has queued to send on
+/// streams of each kind, before framing and encryption.
+pub fn sent() -> [(u64, u64); COUNTED_KINDS] {
+    std::array::from_fn(|k| (SENT[k][0].load(Relaxed), SENT[k][1].load(Relaxed)))
+}
 
 /// How many streams of one kind each side may open.
 #[derive(Debug, Clone, Copy, Default)]
@@ -552,6 +573,7 @@ impl Stream {
                         )));
                     }
                     s.send_begin += 1;
+                    count_sent(s.kind, msg.len());
                     let f = inner.frame(id);
                     f.header.payload_size = Some(msg.len() as u64);
                     f.header.msg_end = Some(true);

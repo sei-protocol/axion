@@ -4833,6 +4833,7 @@ dependencies = [
  "seth-engine",
  "seth-evm-tx",
  "seth-lthash",
+ "seth-ordering",
  "seth-pq",
  "seth-sip5",
  "seth-state-layout",

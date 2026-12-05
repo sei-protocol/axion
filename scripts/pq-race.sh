@@ -97,7 +97,7 @@ start() {
             sudo -n iptables -A $chain -p tcp --dport "$p2p" 2>/dev/null || true
             sudo -n iptables -A $chain -p tcp --sport "$p2p" 2>/dev/null || true
         fi
-        env SETH_WIRE_STATS="$net/$name/wire" ${own_blocks:+SETH_LOCAL_BLOCKS=1} "$node" "${args[@]}" >"$net/$name/log" 2>&1 &
+        env SETH_WIRE_STATS="$net/$name/wire" "$node" "${args[@]}" >"$net/$name/log" 2>&1 &
         echo "$name $!" >>"$work/pids"
     done <"$net/nodes.tsv"
     # The network is up once the follower's head moves.
@@ -122,13 +122,10 @@ for variant in $variants; do
         (cd "$work/baseline" && CARGO_TARGET_DIR=$work/baseline-target cargo build --release --locked -p seth-follow)
         node=$work/baseline-target/release/seth-follow
     else
-        own_blocks=
         case $variant in
         sip5) auth=mldsa44 prefix=RATES ;;
         sip5-slh) auth=slh128s prefix=SLH_RATES ;;
         sip5-fn) auth=fndsa512 prefix=RATES ;;
-        sip5-local) auth=mldsa44 prefix=RATES own_blocks=1 ;;
-        sip5-fn-local) auth=fndsa512 prefix=RATES own_blocks=1 ;;
         *) echo "unknown variant $variant" >&2; exit 1 ;;
         esac
         consensus=$pq_consensus

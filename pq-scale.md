@@ -3,8 +3,8 @@
 Branch `masih/1796462283-pq-scale`, off `masih/1796453199-pq-bytes`. Every
 race below ran with the held lane block fix
 `17cf65ea19b69b1bc395e9da01897dc0701fa1be` merged (`f3721ec`), without
-`SETH_LOCAL_BLOCKS`. Raw results are in `pq-scale/`, each stamped with those
-commits.
+`SETH_LOCAL_BLOCKS`. Raw results are on that branch under `pq-scale/`, each
+stamped with those commits; they are not kept here.
 
 Every number is tagged **[measured]** or **[modelled]**. Measured numbers
 come from one Harbor EKS pod (96 vCPU Xeon Platinum 8488C, 185 GiB): six
@@ -90,7 +90,7 @@ nothing tells it so today except the missing receipts.
 
 `seth-pqscale batch`, 68-byte calldata (an ERC-20 transfer), Harbor x86
 **[measured]**. Sign and verify include building the tree; verify includes
-decoding the envelope. Raw: `pq-scale/batch-x86_64.json`.
+decoding the envelope.
 
 | Scheme | Batch | Block B/tx | Auth B/tx | Surcharge gas/tx | Sign µs/batch | Verify µs/batch |
 |---|---:|---:|---:|---:|---:|---:|
@@ -117,7 +117,7 @@ Mix: 2,000 accounts; the stated share of every step comes from makers that
 each send at the stated rate, batched per 100 ms tick; the rest is one
 transaction at a time from the other accounts. The unbatched baseline uses
 the same senders, each transaction signed alone. All **[measured]**; AppHash
-agreement held in every run. Raw: `pq-scale/race/`.
+agreement held in every run.
 
 80% maker flow, 200 tx/s per maker (`race/main`, `race/knee`):
 
@@ -176,7 +176,7 @@ host, so that failure is not separated from the host's limit.
 
 `seth-pqscale impls`, 32-byte message, Harbor x86, AVX2 and SHA-NI present
 **[measured]**. Sign is the mean of serial signing; verify per second is 96
-threads over the same signatures. Raw: `pq-scale/impls-x86_64.json`. No
+threads over the same signatures. No
 arm64 machine was available: **arm64 was not run**.
 
 | Scheme | Library | Sign µs | Verify µs | Verify/s, 96 threads |

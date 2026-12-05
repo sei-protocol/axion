@@ -63,7 +63,7 @@ One machine (8 vCPU Xeon, 31 GB), six validators, one follower and the load
 generator together, as in Team A's race. `scripts/pq-race.sh` with
 `VARIANTS="sip5 sip5-local sip5-fn sip5-fn-local" RATES="2000 4000"
 STEP_SECS=120`. AppHash agreed across all validators and the follower in all
-twelve networks **[measured]**. Raw results are in `pq-bytes/race.json`.
+twelve networks **[measured]**.
 
 | Workload | Variant | Offered tx/s | Included tx/s | Tx B | Wire B/tx | Proposals B/tx | GET_BLOCK B/tx | Out MB/s per validator | Finality p50 ms | Validator cores | Follower keeps up |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
@@ -400,9 +400,10 @@ cargo run --release -p seth-pqbytes -- mldsa target/race/presigned/mldsa44-*.txs
 cargo run --release -p seth-pqbytes -- slh 1024
 cargo run --release -p seth-pqbytes -- batch
 cargo run --release -p seth-pqbytes -- schemes
-PQ_RACE_DIR=$PWD/target/race PQ_RACE_OUT=$PWD/pq-bytes/race.json SIZES=6 \
+PQ_RACE_DIR=$PWD/target/race PQ_RACE_OUT=$PWD/target/race.json SIZES=6 \
   VARIANTS="sip5 sip5-local sip5-fn sip5-fn-local" RATES="2000 4000" \
   STEP_SECS=120 scripts/pq-race.sh
 ```
 
-Bench outputs are in `pq-bytes/*.json`.
+The raw outputs of these runs are on branch `masih/1796453199-pq-bytes` under
+`pq-bytes/`; they are not kept here.

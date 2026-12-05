@@ -1,5 +1,6 @@
 //! TLS 1.3 under a peer connection, in place of the SecretConnection's own
-//! sealing. Each end presents a fresh raw public key (RFC 7250) that
+//! sealing, with the CNSA 2.0 algorithms alone: ML-KEM-1024, ML-DSA-87 and
+//! AES-256-GCM with SHA-384. Each end presents a fresh raw public key (RFC 7250) that
 //! nothing checks: the peers authenticate as they do over a
 //! SecretConnection, by signing a challenge, which here is exported from
 //! the TLS session. A relay between them ends two sessions with two
@@ -14,10 +15,11 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::aws_lc_rs::{self, sign::any_eddsa_type};
+use rustls::crypto::aws_lc_rs::{self, sign::any_supported_type};
 use rustls::crypto::{verify_tls13_signature_with_raw_key, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{
-    CertificateDer, PrivatePkcs8KeyDer, ServerName, SubjectPublicKeyInfoDer, UnixTime,
+    CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, SubjectPublicKeyInfoDer,
+    UnixTime,
 };
 use rustls::server::AlwaysResolvesServerRawPublicKeys;
 use rustls::sign::CertifiedKey;
@@ -150,11 +152,29 @@ fn configs() -> Result<&'static (Arc<ServerConfig>, Arc<ClientConfig>)> {
     if let Some(c) = CONFIGS.get() {
         return Ok(c);
     }
-    let provider = Arc::new(aws_lc_rs::default_provider());
-    let rng = ::aws_lc_rs::rand::SystemRandom::new();
-    let pkcs8 = ::aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&rng)
-        .map_err(|_| other("generate the TLS key"))?;
-    let key = any_eddsa_type(&PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec())).map_err(other)?;
+    // The CNSA 2.0 algorithms and no other: a peer that offers anything
+    // else fails the handshake, as there is nothing to fall back to.
+    let default = aws_lc_rs::default_provider();
+    let ml_dsa_87 = default.signature_verification_algorithms.mapping.iter();
+    let ml_dsa_87 = ml_dsa_87
+        .copied()
+        .find(|(scheme, _)| *scheme == SignatureScheme::ML_DSA_87)
+        .ok_or_else(|| other("no ML-DSA-87 in the TLS provider"))?;
+    let provider = Arc::new(rustls::crypto::CryptoProvider {
+        cipher_suites: vec![aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384],
+        kx_groups: vec![aws_lc_rs::kx_group::MLKEM1024],
+        signature_verification_algorithms: WebPkiSupportedAlgorithms {
+            all: ml_dsa_87.1,
+            mapping: Box::leak(Box::new([ml_dsa_87])),
+        },
+        ..default
+    });
+    let pair =
+        ::aws_lc_rs::signature::PqdsaKeyPair::generate(&::aws_lc_rs::signature::ML_DSA_87_SIGNING)
+            .and_then(|pair| pair.to_pkcs8v1())
+            .map_err(|_| other("generate the TLS key"))?;
+    let pkcs8 = PrivatePkcs8KeyDer::from(pair.as_ref().to_vec());
+    let key = any_supported_type(&PrivateKeyDer::Pkcs8(pkcs8)).map_err(other)?;
     let public = key
         .public_key()
         .ok_or_else(|| other("no public key for the TLS key"))?;
@@ -217,4 +237,84 @@ fn wrap(tls: TlsStream<TcpStream>, challenge: Challenge) -> SecretConnection<Io>
         Io::Tls(Box::new(BufStream::with_capacity(64 << 10, 16 << 10, tls))),
         challenge,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::{CipherSuite, NamedGroup};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn a_session_uses_the_cnsa_algorithms_alone() {
+        let (server, client) = configs().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let (io, _) = listener.accept().await.unwrap();
+                TlsAcceptor::from(server).accept(io).await.unwrap()
+            }
+        });
+        let mut config = (**client).clone();
+        config.alpn_protocols = vec![Plane::Control.alpn().to_vec()];
+        let io = TcpStream::connect(addr).await.unwrap();
+        let name = ServerName::try_from("seth").unwrap();
+        let tls = TlsConnector::from(Arc::new(config))
+            .connect(name, io)
+            .await
+            .unwrap();
+        accepted.await.unwrap();
+        let session = tls.get_ref().1;
+        assert_eq!(
+            session.negotiated_cipher_suite().unwrap().suite(),
+            CipherSuite::TLS13_AES_256_GCM_SHA384
+        );
+        assert_eq!(
+            session.negotiated_key_exchange_group().unwrap().name(),
+            NamedGroup::MLKEM1024
+        );
+        let key = session.peer_certificates().unwrap()[0].as_ref();
+        // id-ml-dsa-87, 2.16.840.1.101.3.4.3.19
+        let oid = [
+            0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13,
+        ];
+        assert!(key.windows(oid.len()).any(|w| w == oid));
+    }
+
+    #[tokio::test]
+    async fn a_peer_with_classical_algorithms_is_refused() {
+        let (server, _) = configs().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let (io, _) = listener.accept().await.unwrap();
+                TlsAcceptor::from(server).accept(io).await.is_err()
+            }
+        });
+        let provider = Arc::new(rustls::crypto::CryptoProvider {
+            kx_groups: vec![
+                aws_lc_rs::kx_group::X25519,
+                aws_lc_rs::kx_group::X25519MLKEM768,
+            ],
+            ..aws_lc_rs::default_provider()
+        });
+        let mut config = ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyKey(
+                provider.signature_verification_algorithms,
+            )))
+            .with_no_client_auth();
+        config.alpn_protocols = vec![Plane::Control.alpn().to_vec()];
+        let io = TcpStream::connect(addr).await.unwrap();
+        let name = ServerName::try_from("seth").unwrap();
+        let dialled = TlsConnector::from(Arc::new(config)).connect(name, io).await;
+        assert!(dialled.is_err());
+        assert!(accepted.await.unwrap());
+    }
 }

@@ -4,6 +4,7 @@
 
 mod batch;
 mod schemes;
+mod votes;
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -12,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::schemes::Scheme;
 
-const USAGE: &str = "usage: seth-pqscale impls [SECONDS] [FILTER] | batch";
+const USAGE: &str = "usage: seth-pqscale impls [SECONDS] [FILTER] | batch | votes";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -26,6 +27,12 @@ fn main() {
             "arch": std::env::consts::ARCH,
             "cpu": cpu(),
             "rows": batch::rows(),
+        }),
+        Some("votes") => json!({
+            "measured": true,
+            "arch": std::env::consts::ARCH,
+            "cpu": cpu(),
+            "rows": votes::rows(),
         }),
         _ => {
             eprintln!("{USAGE}");

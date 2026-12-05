@@ -234,6 +234,89 @@ fn sign_in(epoch: u64, seed: &[u8; 32], tag: &[u8], msg: &[u8]) -> Vec<u8> {
     sig
 }
 
+/// The tag of a signature over the Merkle root of a batch of messages.
+const BATCH_TAG: &[u8] = b"sei_giga_pq_vote_batch";
+
+fn leaf(tag: &[u8], msg: &[u8]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update([0, tag.len() as u8])
+        .chain_update(tag)
+        .chain_update(msg)
+        .finalize()
+        .into()
+}
+
+fn node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update([1])
+        .chain_update(left)
+        .chain_update(right)
+        .finalize()
+        .into()
+}
+
+/// The consensus signatures of the validator with `seed` over each of
+/// `msgs`, messages of `epoch`, made with one signature: over the root of
+/// the Merkle tree of the messages. Each is that signature, the message's
+/// place among `msgs.len()` and its path to the root, so it verifies alone
+/// and names the one message it is over.
+pub fn sign_batch_at(epoch: u64, seed: &[u8; 32], msgs: &[&[u8]]) -> Vec<Vec<u8>> {
+    if msgs.len() < 2 || scheme_at(epoch).is_none() {
+        return msgs.iter().map(|msg| sign_at(epoch, seed, msg)).collect();
+    }
+    let mut levels = vec![msgs.iter().map(|msg| leaf(TAG, msg)).collect::<Vec<_>>()];
+    while levels.last().is_some_and(|l| l.len() > 1) {
+        let last = levels.last().expect("a level");
+        let next = last.chunks(2).map(|pair| match pair {
+            [left, right] => node(left, right),
+            // An odd node out rises as it is.
+            _ => pair[0],
+        });
+        levels.push(next.collect());
+    }
+    let root = levels.last().expect("a root")[0];
+    let sig = sign_in(epoch, seed, BATCH_TAG, &root);
+    (0..msgs.len())
+        .map(|index| {
+            let mut out = sig.clone();
+            out.extend((index as u32).to_be_bytes());
+            out.extend((msgs.len() as u32).to_be_bytes());
+            let mut at = index;
+            for level in &levels[..levels.len() - 1] {
+                if let Some(sibling) = level.get(at ^ 1) {
+                    out.extend(sibling);
+                }
+                at /= 2;
+            }
+            out
+        })
+        .collect()
+}
+
+/// The root a batched signature's `rest`, what follows the scheme's
+/// signature, gives for the message with `leaf`.
+fn batch_root(mut hash: [u8; 32], rest: &[u8]) -> Option<[u8; 32]> {
+    let (place, path) = rest.split_at_checked(8)?;
+    let word = |b: &[u8]| u32::from_be_bytes(b.try_into().expect("four bytes")) as usize;
+    let (mut at, mut width) = (word(&place[..4]), word(&place[4..]));
+    if at >= width || path.len() % 32 != 0 {
+        return None;
+    }
+    let mut path = path.chunks_exact(32);
+    while width > 1 {
+        if at ^ 1 < width {
+            let sibling: &[u8; 32] = path.next()?.try_into().expect("32 bytes");
+            hash = if at & 1 == 0 {
+                node(&hash, sibling)
+            } else {
+                node(sibling, &hash)
+            };
+        }
+        (at, width) = (at / 2, width.div_ceil(2));
+    }
+    path.next().is_none().then_some(hash)
+}
+
 /// The consensus signature of the validator with `seed` over `msg`.
 pub fn sign(seed: &[u8; 32], msg: &[u8]) -> Vec<u8> {
     sign_tagged(seed, TAG, msg)
@@ -275,6 +358,23 @@ pub fn verify_near(validator: &[u8; 32], msg: &[u8], sig: &[u8]) -> bool {
 /// any scheduled scheme without an epoch), ed25519 before. A key of a
 /// scheme the schedule has left signs nothing in a later epoch.
 fn verify_in(epoch: Option<u64>, validator: &[u8; 32], tag: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    // A batched signature: the root's signature verifies once for every
+    // message of the batch.
+    let plain = epoch.and_then(scheme_at).map(|s| s.signature_len());
+    match plain.and_then(|len| sig.split_at_checked(len)) {
+        Some((sig, rest)) if !rest.is_empty() => batch_root(leaf(tag, msg), rest)
+            .is_some_and(|root| verify_one(epoch, validator, BATCH_TAG, &root, sig)),
+        _ => verify_one(epoch, validator, tag, msg, sig),
+    }
+}
+
+fn verify_one(
+    epoch: Option<u64>,
+    validator: &[u8; 32],
+    tag: &[u8],
+    msg: &[u8],
+    sig: &[u8],
+) -> bool {
     let hot = HOT.read().unwrap_or_else(PoisonError::into_inner);
     let Some(hot) = hot.as_ref() else {
         let sig: Result<[u8; 64], _> = sig.try_into();

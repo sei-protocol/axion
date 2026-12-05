@@ -1,0 +1,652 @@
+{
+  "arch": "x86_64",
+  "cpu": {
+    "features": [
+      "avx2"
+    ],
+    "model": "Intel(R) Xeon(R) Processor"
+  },
+  "measured": true,
+  "rows": [
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 2420,
+        "path_bytes_per_vote": 0,
+        "sign_ms": 0.06,
+        "signature_bytes_per_vote": 2420,
+        "verify_ms": 0.04
+      },
+      "per_vote": {
+        "sign_ms": 36.46,
+        "signature_bytes_per_vote": 2420,
+        "verify_ms": 0.04
+      },
+      "scheme": "mldsa44",
+      "votes": 1
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 2500,
+        "path_bytes_per_vote": 40,
+        "sign_ms": 0.08,
+        "signature_bytes_per_vote": 2460,
+        "verify_ms": 0.05
+      },
+      "per_vote": {
+        "sign_ms": 0.12,
+        "signature_bytes_per_vote": 2420,
+        "verify_ms": 0.08
+      },
+      "scheme": "mldsa44",
+      "votes": 2
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 2604,
+        "path_bytes_per_vote": 72,
+        "sign_ms": 0.07,
+        "signature_bytes_per_vote": 2492,
+        "verify_ms": 0.06
+      },
+      "per_vote": {
+        "sign_ms": 0.32,
+        "signature_bytes_per_vote": 2420,
+        "verify_ms": 0.11
+      },
+      "scheme": "mldsa44",
+      "votes": 3
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 2708,
+        "path_bytes_per_vote": 72,
+        "sign_ms": 0.09,
+        "signature_bytes_per_vote": 2492,
+        "verify_ms": 0.08
+      },
+      "per_vote": {
+        "sign_ms": 0.22,
+        "signature_bytes_per_vote": 2420,
+        "verify_ms": 0.15
+      },
+      "scheme": "mldsa44",
+      "votes": 4
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 3252,
+        "path_bytes_per_vote": 104,
+        "sign_ms": 0.16,
+        "signature_bytes_per_vote": 2524,
+        "verify_ms": 0.14
+      },
+      "per_vote": {
+        "sign_ms": 0.75,
+        "signature_bytes_per_vote": 2420,
+        "verify_ms": 0.3
+      },
+      "scheme": "mldsa44",
+      "votes": 8
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 4596,
+        "path_bytes_per_vote": 136,
+        "sign_ms": 0.14,
+        "signature_bytes_per_vote": 2556,
+        "verify_ms": 0.26
+      },
+      "per_vote": {
+        "sign_ms": 1.14,
+        "signature_bytes_per_vote": 2420,
+        "verify_ms": 0.61
+      },
+      "scheme": "mldsa44",
+      "votes": 16
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 7796,
+        "path_bytes_per_vote": 168,
+        "sign_ms": 0.14,
+        "signature_bytes_per_vote": 2588,
+        "verify_ms": 0.51
+      },
+      "per_vote": {
+        "sign_ms": 3.58,
+        "signature_bytes_per_vote": 2420,
+        "verify_ms": 1.21
+      },
+      "scheme": "mldsa44",
+      "votes": 32
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 15220,
+        "path_bytes_per_vote": 200,
+        "sign_ms": 0.27,
+        "signature_bytes_per_vote": 2620,
+        "verify_ms": 1.03
+      },
+      "per_vote": {
+        "sign_ms": 5.57,
+        "signature_bytes_per_vote": 2420,
+        "verify_ms": 2.43
+      },
+      "scheme": "mldsa44",
+      "votes": 64
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 3309,
+        "path_bytes_per_vote": 0,
+        "sign_ms": 0.1,
+        "signature_bytes_per_vote": 3309,
+        "verify_ms": 0.06
+      },
+      "per_vote": {
+        "sign_ms": 0.18,
+        "signature_bytes_per_vote": 3309,
+        "verify_ms": 0.07
+      },
+      "scheme": "mldsa65",
+      "votes": 1
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 3389,
+        "path_bytes_per_vote": 40,
+        "sign_ms": 0.09,
+        "signature_bytes_per_vote": 3349,
+        "verify_ms": 0.08
+      },
+      "per_vote": {
+        "sign_ms": 0.28,
+        "signature_bytes_per_vote": 3309,
+        "verify_ms": 0.11
+      },
+      "scheme": "mldsa65",
+      "votes": 2
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 3493,
+        "path_bytes_per_vote": 72,
+        "sign_ms": 0.09,
+        "signature_bytes_per_vote": 3381,
+        "verify_ms": 0.09
+      },
+      "per_vote": {
+        "sign_ms": 0.47,
+        "signature_bytes_per_vote": 3309,
+        "verify_ms": 0.17
+      },
+      "scheme": "mldsa65",
+      "votes": 3
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 3597,
+        "path_bytes_per_vote": 72,
+        "sign_ms": 0.09,
+        "signature_bytes_per_vote": 3381,
+        "verify_ms": 0.11
+      },
+      "per_vote": {
+        "sign_ms": 0.49,
+        "signature_bytes_per_vote": 3309,
+        "verify_ms": 0.23
+      },
+      "scheme": "mldsa65",
+      "votes": 4
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 4141,
+        "path_bytes_per_vote": 104,
+        "sign_ms": 0.1,
+        "signature_bytes_per_vote": 3413,
+        "verify_ms": 0.18
+      },
+      "per_vote": {
+        "sign_ms": 1.2,
+        "signature_bytes_per_vote": 3309,
+        "verify_ms": 0.46
+      },
+      "scheme": "mldsa65",
+      "votes": 8
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 5485,
+        "path_bytes_per_vote": 136,
+        "sign_ms": 0.1,
+        "signature_bytes_per_vote": 3445,
+        "verify_ms": 0.34
+      },
+      "per_vote": {
+        "sign_ms": 2.39,
+        "signature_bytes_per_vote": 3309,
+        "verify_ms": 0.92
+      },
+      "scheme": "mldsa65",
+      "votes": 16
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 8685,
+        "path_bytes_per_vote": 168,
+        "sign_ms": 0.1,
+        "signature_bytes_per_vote": 3477,
+        "verify_ms": 0.65
+      },
+      "per_vote": {
+        "sign_ms": 5.53,
+        "signature_bytes_per_vote": 3309,
+        "verify_ms": 1.84
+      },
+      "scheme": "mldsa65",
+      "votes": 32
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 16109,
+        "path_bytes_per_vote": 200,
+        "sign_ms": 0.29,
+        "signature_bytes_per_vote": 3509,
+        "verify_ms": 1.31
+      },
+      "per_vote": {
+        "sign_ms": 8.74,
+        "signature_bytes_per_vote": 3309,
+        "verify_ms": 3.71
+      },
+      "scheme": "mldsa65",
+      "votes": 64
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 4627,
+        "path_bytes_per_vote": 0,
+        "sign_ms": 0.09,
+        "signature_bytes_per_vote": 4627,
+        "verify_ms": 0.09
+      },
+      "per_vote": {
+        "sign_ms": 0.21,
+        "signature_bytes_per_vote": 4627,
+        "verify_ms": 0.09
+      },
+      "scheme": "mldsa87",
+      "votes": 1
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 4707,
+        "path_bytes_per_vote": 40,
+        "sign_ms": 0.1,
+        "signature_bytes_per_vote": 4667,
+        "verify_ms": 0.11
+      },
+      "per_vote": {
+        "sign_ms": 0.44,
+        "signature_bytes_per_vote": 4627,
+        "verify_ms": 0.17
+      },
+      "scheme": "mldsa87",
+      "votes": 2
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 4811,
+        "path_bytes_per_vote": 72,
+        "sign_ms": 0.2,
+        "signature_bytes_per_vote": 4699,
+        "verify_ms": 0.13
+      },
+      "per_vote": {
+        "sign_ms": 0.47,
+        "signature_bytes_per_vote": 4627,
+        "verify_ms": 0.26
+      },
+      "scheme": "mldsa87",
+      "votes": 3
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 4915,
+        "path_bytes_per_vote": 72,
+        "sign_ms": 0.36,
+        "signature_bytes_per_vote": 4699,
+        "verify_ms": 0.16
+      },
+      "per_vote": {
+        "sign_ms": 0.56,
+        "signature_bytes_per_vote": 4627,
+        "verify_ms": 0.35
+      },
+      "scheme": "mldsa87",
+      "votes": 4
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 5459,
+        "path_bytes_per_vote": 104,
+        "sign_ms": 0.19,
+        "signature_bytes_per_vote": 4731,
+        "verify_ms": 0.25
+      },
+      "per_vote": {
+        "sign_ms": 2.0,
+        "signature_bytes_per_vote": 4627,
+        "verify_ms": 0.69
+      },
+      "scheme": "mldsa87",
+      "votes": 8
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 6803,
+        "path_bytes_per_vote": 136,
+        "sign_ms": 0.18,
+        "signature_bytes_per_vote": 4763,
+        "verify_ms": 0.45
+      },
+      "per_vote": {
+        "sign_ms": 2.81,
+        "signature_bytes_per_vote": 4627,
+        "verify_ms": 1.38
+      },
+      "scheme": "mldsa87",
+      "votes": 16
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 10003,
+        "path_bytes_per_vote": 168,
+        "sign_ms": 0.14,
+        "signature_bytes_per_vote": 4795,
+        "verify_ms": 0.9
+      },
+      "per_vote": {
+        "sign_ms": 5.59,
+        "signature_bytes_per_vote": 4627,
+        "verify_ms": 2.87
+      },
+      "scheme": "mldsa87",
+      "votes": 32
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 17427,
+        "path_bytes_per_vote": 200,
+        "sign_ms": 0.34,
+        "signature_bytes_per_vote": 4827,
+        "verify_ms": 1.72
+      },
+      "per_vote": {
+        "sign_ms": 12.62,
+        "signature_bytes_per_vote": 4627,
+        "verify_ms": 5.5
+      },
+      "scheme": "mldsa87",
+      "votes": 64
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 35664,
+        "path_bytes_per_vote": 0,
+        "sign_ms": 52.89,
+        "signature_bytes_per_vote": 35664,
+        "verify_ms": 0.16
+      },
+      "per_vote": {
+        "sign_ms": 54.5,
+        "signature_bytes_per_vote": 35664,
+        "verify_ms": 3.11
+      },
+      "scheme": "slh192f-sha2",
+      "votes": 1
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 35744,
+        "path_bytes_per_vote": 40,
+        "sign_ms": 52.21,
+        "signature_bytes_per_vote": 35704,
+        "verify_ms": 3.17
+      },
+      "per_vote": {
+        "sign_ms": 104.79,
+        "signature_bytes_per_vote": 35664,
+        "verify_ms": 5.87
+      },
+      "scheme": "slh192f-sha2",
+      "votes": 2
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 35848,
+        "path_bytes_per_vote": 72,
+        "sign_ms": 52.21,
+        "signature_bytes_per_vote": 35736,
+        "verify_ms": 3.4
+      },
+      "per_vote": {
+        "sign_ms": 157.95,
+        "signature_bytes_per_vote": 35664,
+        "verify_ms": 8.93
+      },
+      "scheme": "slh192f-sha2",
+      "votes": 3
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 35952,
+        "path_bytes_per_vote": 72,
+        "sign_ms": 52.57,
+        "signature_bytes_per_vote": 35736,
+        "verify_ms": 3.49
+      },
+      "per_vote": {
+        "sign_ms": 211.04,
+        "signature_bytes_per_vote": 35664,
+        "verify_ms": 12.03
+      },
+      "scheme": "slh192f-sha2",
+      "votes": 4
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 36496,
+        "path_bytes_per_vote": 104,
+        "sign_ms": 54.66,
+        "signature_bytes_per_vote": 35768,
+        "verify_ms": 4.12
+      },
+      "per_vote": {
+        "sign_ms": 421.78,
+        "signature_bytes_per_vote": 35664,
+        "verify_ms": 27.39
+      },
+      "scheme": "slh192f-sha2",
+      "votes": 8
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 37840,
+        "path_bytes_per_vote": 136,
+        "sign_ms": 53.19,
+        "signature_bytes_per_vote": 35800,
+        "verify_ms": 5.42
+      },
+      "per_vote": {
+        "sign_ms": 864.58,
+        "signature_bytes_per_vote": 35664,
+        "verify_ms": 47.61
+      },
+      "scheme": "slh192f-sha2",
+      "votes": 16
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 41040,
+        "path_bytes_per_vote": 168,
+        "sign_ms": 54.93,
+        "signature_bytes_per_vote": 35832,
+        "verify_ms": 8.17
+      },
+      "per_vote": {
+        "sign_ms": 1697.64,
+        "signature_bytes_per_vote": 35664,
+        "verify_ms": 95.95
+      },
+      "scheme": "slh192f-sha2",
+      "votes": 32
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 48464,
+        "path_bytes_per_vote": 200,
+        "sign_ms": 53.98,
+        "signature_bytes_per_vote": 35864,
+        "verify_ms": 13.61
+      },
+      "per_vote": {
+        "sign_ms": 3390.13,
+        "signature_bytes_per_vote": 35664,
+        "verify_ms": 192.51
+      },
+      "scheme": "slh192f-sha2",
+      "votes": 64
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 35664,
+        "path_bytes_per_vote": 0,
+        "sign_ms": 75.52,
+        "signature_bytes_per_vote": 35664,
+        "verify_ms": 0.16
+      },
+      "per_vote": {
+        "sign_ms": 77.59,
+        "signature_bytes_per_vote": 35664,
+        "verify_ms": 4.28
+      },
+      "scheme": "slh192f-shake",
+      "votes": 1
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 35744,
+        "path_bytes_per_vote": 40,
+        "sign_ms": 75.8,
+        "signature_bytes_per_vote": 35704,
+        "verify_ms": 4.47
+      },
+      "per_vote": {
+        "sign_ms": 152.01,
+        "signature_bytes_per_vote": 35664,
+        "verify_ms": 9.01
+      },
+      "scheme": "slh192f-shake",
+      "votes": 2
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 35848,
+        "path_bytes_per_vote": 72,
+        "sign_ms": 74.88,
+        "signature_bytes_per_vote": 35736,
+        "verify_ms": 4.65
+      },
+      "per_vote": {
+        "sign_ms": 231.2,
+        "signature_bytes_per_vote": 35664,
+        "verify_ms": 13.14
+      },
+      "scheme": "slh192f-shake",
+      "votes": 3
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 35952,
+        "path_bytes_per_vote": 72,
+        "sign_ms": 75.16,
+        "signature_bytes_per_vote": 35736,
+        "verify_ms": 4.83
+      },
+      "per_vote": {
+        "sign_ms": 299.57,
+        "signature_bytes_per_vote": 35664,
+        "verify_ms": 17.47
+      },
+      "scheme": "slh192f-shake",
+      "votes": 4
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 36496,
+        "path_bytes_per_vote": 104,
+        "sign_ms": 74.82,
+        "signature_bytes_per_vote": 35768,
+        "verify_ms": 5.36
+      },
+      "per_vote": {
+        "sign_ms": 596.21,
+        "signature_bytes_per_vote": 35664,
+        "verify_ms": 34.92
+      },
+      "scheme": "slh192f-shake",
+      "votes": 8
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 37840,
+        "path_bytes_per_vote": 136,
+        "sign_ms": 74.6,
+        "signature_bytes_per_vote": 35800,
+        "verify_ms": 6.64
+      },
+      "per_vote": {
+        "sign_ms": 1192.21,
+        "signature_bytes_per_vote": 35664,
+        "verify_ms": 69.29
+      },
+      "scheme": "slh192f-shake",
+      "votes": 16
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 41040,
+        "path_bytes_per_vote": 168,
+        "sign_ms": 75.14,
+        "signature_bytes_per_vote": 35832,
+        "verify_ms": 9.21
+      },
+      "per_vote": {
+        "sign_ms": 2407.23,
+        "signature_bytes_per_vote": 35664,
+        "verify_ms": 139.16
+      },
+      "scheme": "slh192f-shake",
+      "votes": 32
+    },
+    {
+      "batched": {
+        "bytes_if_root_signature_is_sent_once": 48464,
+        "path_bytes_per_vote": 200,
+        "sign_ms": 76.23,
+        "signature_bytes_per_vote": 35864,
+        "verify_ms": 14.86
+      },
+      "per_vote": {
+        "sign_ms": 4806.72,
+        "signature_bytes_per_vote": 35664,
+        "verify_ms": 278.43
+      },
+      "scheme": "slh192f-shake",
+      "votes": 64
+    }
+  ]
+}

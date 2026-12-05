@@ -16,7 +16,7 @@ use seth_sip5::{
     pq_address,
     state::{Binding, Params},
     tx::{CreatePqAccountTx, Fees, PqAuthTx, SetPqKeyTx, Tx},
-    DUAL, ML_DSA_44, NO_CUTOFF, REGISTRY, SLH_DSA_SHA2_128S, SOLO,
+    DUAL, FN_DSA_512, ML_DSA_44, NO_CUTOFF, REGISTRY, SLH_DSA_SHA2_128S, SOLO,
 };
 use seth_types::{BlockContext, OrderedBlock};
 
@@ -666,7 +666,11 @@ fn a_deprecated_algorithm_locks_its_accounts() {
     assert_eq!(chain.run(pq_transfer(me, &key, None, 1, other)), Ran::Ok);
     // The last live algorithm cannot be deprecated.
     assert_eq!(
-        chain.run(govern(1, deprecate(ML_DSA_44, at + 500))),
+        chain.run(govern(1, deprecate(FN_DSA_512, at + 500))),
+        Ran::Ok
+    );
+    assert_eq!(
+        chain.run(govern(2, deprecate(ML_DSA_44, at + 500))),
         Ran::Reverted
     );
 

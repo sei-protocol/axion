@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 aws-lc-rs = "=1.19.0"
 fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44"] }
+fn-dsa = "=0.4.0"
+rand_core = "=0.6.4"
 sha2.workspace = true
 slh-dsa = "=0.2.0"
 

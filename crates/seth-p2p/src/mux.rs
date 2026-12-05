@@ -295,6 +295,41 @@ impl Mux {
         result
     }
 
+    /// Runs the connection over two sockets until either fails: streams of
+    /// the kinds in `bulk` travel on the `bulk` socket and the rest, and
+    /// the handshake, on `control`.
+    pub async fn run_planes<R, W>(
+        &self,
+        control: (Reader<R>, Writer<W>),
+        bulk: (Reader<R>, Writer<W>),
+        bulk_kinds: &[Kind],
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let (mut reader, mut writer) = control;
+        let (mut bulk_reader, mut bulk_writer) = bulk;
+        let result = async {
+            self.handshake(&mut reader, &mut writer).await?;
+            tokio::try_join!(
+                self.run_recv(&mut reader),
+                self.run_recv(&mut bulk_reader),
+                self.run_send_some(&mut writer, |k| !bulk_kinds.contains(&k)),
+                self.run_send_some(&mut bulk_writer, |k| bulk_kinds.contains(&k)),
+            )
+            .map(|_| ())
+        }
+        .await;
+        let error = result
+            .as_ref()
+            .err()
+            .map_or("connection closed".to_owned(), Error::to_string);
+        self.lock().failed = Some(error);
+        self.changed();
+        result
+    }
+
     async fn handshake<R, W>(&self, reader: &mut Reader<R>, writer: &mut Writer<W>) -> Result<()>
     where
         R: AsyncRead + Unpin,
@@ -445,13 +480,27 @@ impl Mux {
     }
 
     async fn run_send<W: AsyncWrite + Unpin>(&self, writer: &mut Writer<W>) -> Result<()> {
+        self.run_send_some(writer, |_| true).await
+    }
+
+    /// Sends the queued frames of the streams whose kind `mine` takes.
+    async fn run_send_some<W: AsyncWrite + Unpin>(
+        &self,
+        writer: &mut Writer<W>,
+        mine: impl Fn(Kind) -> bool,
+    ) -> Result<()> {
         loop {
             let (frames, flush) = self
                 .wait(|inner| {
-                    if inner.queue.is_empty() {
+                    let ids: Vec<u64> = inner
+                        .queue
+                        .keys()
+                        .copied()
+                        .filter(|id| inner.streams.get(id).is_none_or(|s| mine(s.kind)))
+                        .collect();
+                    if ids.is_empty() {
                         return None;
                     }
-                    let ids: Vec<u64> = inner.queue.keys().copied().collect();
                     let frames: Vec<Frame> = ids
                         .into_iter()
                         .map(|id| inner.pop(id, self.0.cfg.frame_size))
@@ -459,7 +508,11 @@ impl Mux {
                     for f in &frames {
                         inner.sent(f);
                     }
-                    Some(Ok((frames, inner.queue.is_empty())))
+                    let more = inner
+                        .queue
+                        .keys()
+                        .any(|id| inner.streams.get(id).is_none_or(|s| mine(s.kind)));
+                    Some(Ok((frames, !more)))
                 })
                 .await?;
             self.changed();

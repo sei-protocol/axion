@@ -16,7 +16,8 @@ use seth_sip5::{
     pq_address,
     state::{Binding, Params},
     tx::{CreatePqAccountTx, Fees, PqAuthTx, SetPqKeyTx, Tx},
-    DUAL, FN_DSA_512, ML_DSA_44, NO_CUTOFF, REGISTRY, SLH_DSA_SHA2_128S, SOLO,
+    DUAL, FN_DSA_512, ML_DSA_44, ML_DSA_87, NO_CUTOFF, REGISTRY, SLH_DSA_SHA2_128S,
+    SLH_DSA_SHAKE_192F, SLH_DSA_SHAKE_192S, SOLO,
 };
 use seth_types::{BlockContext, OrderedBlock};
 
@@ -686,8 +687,12 @@ fn a_deprecated_algorithm_locks_its_accounts() {
         chain.run(govern(1, deprecate(FN_DSA_512, at + 500))),
         Ran::Ok
     );
+    let rest = [ML_DSA_87, SLH_DSA_SHAKE_192F, SLH_DSA_SHAKE_192S];
+    for (nonce, alg) in (2..).zip(rest) {
+        assert_eq!(chain.run(govern(nonce, deprecate(alg, at + 500))), Ran::Ok);
+    }
     assert_eq!(
-        chain.run(govern(2, deprecate(ML_DSA_44, at + 500))),
+        chain.run(govern(5, deprecate(ML_DSA_44, at + 500))),
         Ran::Reverted
     );
 

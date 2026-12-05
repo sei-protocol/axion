@@ -3,7 +3,7 @@
 # pod, each alone on its node. $2 is the validators' instance type.
 n=$1 type=${2:-c7i.8xlarge} load_type=${3:-c7i.24xlarge}
 # P prefixes every name, so that two networks can run side by side.
-P=${P:-$P}
+P=${P:-devin-pqt}
 script=$(sed 's/^/    /' "$(dirname "$0")/node.sh")
 pod_spec() { # instance type, cpu request, memory
 cat <<Y

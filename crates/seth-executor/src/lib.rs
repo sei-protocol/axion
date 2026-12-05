@@ -1200,7 +1200,7 @@ fn unauthorized(
     // A batch whose every transaction is in the block is authorized as one,
     // wherever the block's order puts them; anything else on its own. A
     // sender's transactions keep their nonce order.
-    let mut batches: HashMap<([u8; 20], (u64, u16)), Vec<usize>> = HashMap::new();
+    let mut batches: HashMap<_, Vec<usize>> = HashMap::new();
     for (i, tx) in txs.iter().enumerate() {
         if let Some(batch) = seth_evm_tx::batch_of(tx) {
             batches.entry((tx.sender, batch)).or_default().push(i);

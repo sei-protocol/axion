@@ -1132,3 +1132,161 @@ async fn announces_each_head_in_order() {
     }
     std::fs::remove_dir_all(data).unwrap();
 }
+
+/// A batch of `count` SIP-5 transfers from one sender, as it is sent: the
+/// envelope and each transaction's hash.
+fn pq_batch(first_nonce: u64, count: u64) -> (String, Vec<String>) {
+    use seth_sip5::tx::{encode_batch, sign_batch, Fees, PqAuthTx};
+    let key = seth_pq::account::Key::from_seed(seth_pq::account::ML_DSA_44, &[7; 32]).expect("key");
+    let mut txs: Vec<PqAuthTx> = (first_nonce..first_nonce + count)
+        .map(|nonce| PqAuthTx {
+            fees: Fees {
+                chain_id: CHAIN_ID,
+                nonce,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 1_000_000_000,
+                gas_limit: 100_000,
+            },
+            to: TxKind::Call([0xb0; 20].into()),
+            value: U256::from(1),
+            data: Default::default(),
+            access_list: Default::default(),
+            sender: [0xa1; 20].into(),
+            alg_id: key.alg(),
+            batch: None,
+            classical_signature: Default::default(),
+            pq_signature: Default::default(),
+        })
+        .collect();
+    assert!(sign_batch(&mut txs, |message| key.sign(message.as_slice())));
+    let raws: Vec<Vec<u8>> = txs.iter().map(PqAuthTx::encode).collect();
+    let hashes = raws.iter().map(|raw| keccak256(raw).to_string()).collect();
+    (format!("0x{}", hex::encode(encode_batch(&raws))), hashes)
+}
+
+/// A follower that forwards transactions names every transaction of a
+/// batch, serves each while it is pending and announces each, with a node
+/// behind it that knows nothing but `eth_sendRawTransaction`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_names_and_serves_every_transaction_of_a_batch() {
+    use jsonrpsee::core::client::SubscriptionClientT;
+    use jsonrpsee::server::{RpcModule, ServerBuilder};
+    use jsonrpsee::ws_client::WsClientBuilder;
+    use std::sync::atomic::AtomicBool;
+
+    // The node that sequences the batch: it answers the hash of the first
+    // transaction, or another while `lying`, and serves no pending one.
+    let lying = Arc::new(AtomicBool::new(false));
+    let mut validator = RpcModule::new(lying.clone());
+    validator
+        .register_method("eth_sendRawTransaction", |params, lying, _| {
+            let raw: String = params.one().expect("raw");
+            let raw = hex::decode(&raw[2..]).expect("hex");
+            let txs = seth_sip5::tx::decode_batch(&raw).expect("the envelope, as it was sent");
+            let at = usize::from(lying.load(Relaxed));
+            keccak256(&txs[at]).to_string()
+        })
+        .unwrap();
+    for method in ["eth_getTransactionByHash", "eth_getRawTransactionByHash"] {
+        validator
+            .register_method(method, |_, _, _| Value::Null)
+            .unwrap();
+    }
+    let server = ServerBuilder::default().build("127.0.0.1:0").await.unwrap();
+    let upstream = server.local_addr().unwrap();
+    let _validator = server.start(validator);
+
+    let genesis = json!({"chain_id": CHAIN_ID, "gas_limit": 30_000_000, "alloc": []});
+    let data = std::env::temp_dir().join(format!("seth-node-rpc-batch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let node = Node::open(&genesis, &data).expect("open");
+    let rpc = Rpc::forwarding(node, &format!("http://{upstream}")).expect("client");
+    let (addr, _server) = serve(rpc, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .expect("client");
+    let ws = WsClientBuilder::default()
+        .build(format!("ws://{addr}"))
+        .await
+        .expect("ws");
+    let mut pending = ws
+        .subscribe::<Value, _>(
+            "eth_subscribe",
+            rpc_params!["newPendingTransactions"],
+            "eth_unsubscribe",
+        )
+        .await
+        .expect("subscribe");
+
+    // The extension answers every hash; the standard method the first.
+    let (envelope, hashes) = pq_batch(0, 4);
+    let all: Vec<String> = client
+        .request("sei_sendRawTransactionBatch", rpc_params![envelope.clone()])
+        .await
+        .expect("sent");
+    assert_eq!(all, hashes);
+    let first: String = client
+        .request("eth_sendRawTransaction", rpc_params![envelope.clone()])
+        .await
+        .expect("sent");
+    assert_eq!(first, hashes[0]);
+
+    for (i, hash) in hashes.iter().enumerate() {
+        let announced = tokio::time::timeout(Duration::from_secs(5), pending.next())
+            .await
+            .expect("announced")
+            .expect("subscribed")
+            .expect("hash");
+        assert_eq!(announced, json!(hash));
+        let tx: Value = client
+            .request("eth_getTransactionByHash", rpc_params![hash])
+            .await
+            .expect("pending");
+        assert_eq!(tx["hash"], json!(hash));
+        assert_eq!(tx["nonce"], json!(format!("{i:#x}")));
+        assert_eq!(tx["blockHash"], Value::Null);
+        let raw: String = client
+            .request("eth_getRawTransactionByHash", rpc_params![hash])
+            .await
+            .expect("raw");
+        assert_eq!(
+            keccak256(hex::decode(&raw[2..]).unwrap()).to_string(),
+            *hash
+        );
+    }
+    let batch: Value = client
+        .request("sei_getBatchByHash", rpc_params![hashes[2].clone()])
+        .await
+        .expect("batch");
+    assert_eq!(batch["leader"], json!(hashes[0]));
+    assert_eq!(batch["count"], json!("0x4"));
+    let listed: Vec<_> = batch["transactions"].as_array().unwrap().iter().collect();
+    for (tx, hash) in listed.iter().zip(&hashes) {
+        assert_eq!(tx["hash"], json!(hash));
+        assert_eq!(tx["status"], json!("pending"));
+    }
+
+    // A node that decoded another batch is not believed, and nothing of
+    // the batch is served.
+    lying.store(true, Relaxed);
+    let (envelope, hashes) = pq_batch(4, 3);
+    for method in ["sei_sendRawTransactionBatch", "eth_sendRawTransaction"] {
+        let error = client
+            .request::<Value, _>(method, rpc_params![envelope.clone()])
+            .await
+            .expect_err("disagreement");
+        assert!(error.to_string().contains("not the hash of its first"));
+    }
+    let tx: Value = client
+        .request("eth_getTransactionByHash", rpc_params![hashes[0].clone()])
+        .await
+        .expect("unknown");
+    assert_eq!(tx, Value::Null);
+    // Neither is an envelope that is no whole batch.
+    let error = client
+        .request::<Value, _>("sei_sendRawTransactionBatch", rpc_params!["0x74c0"])
+        .await
+        .expect_err("empty");
+    assert!(error.to_string().contains("not a batch"));
+    std::fs::remove_dir_all(&data).expect("cleanup");
+}

@@ -16,7 +16,7 @@ use seth_p2p::verify::{block_header_hash, tip_vote_hash, Epoch, MAX_TIP_CHAIN};
 
 use crate::consensus::MAX_LANE_RANGE;
 use crate::lanes::Lanes;
-use crate::signature;
+use crate::signature_at;
 
 #[derive(Default)]
 pub struct Tips {
@@ -80,7 +80,7 @@ impl Tips {
             tips: members.iter().map(|m| own(&m.key, m.joined)).collect(),
         };
         let signed = SignedTipVote {
-            sig: signature(seed, &tip_vote_hash(&vote)),
+            sig: signature_at(seed, epoch.index, &tip_vote_hash(&vote)),
             msg: Some(vote),
         };
         self.votes.insert(key, signed.clone());

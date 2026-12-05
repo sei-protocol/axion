@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use seth_p2p::autobahn::{msg_hash, AppProposal, AppQc, Hash, MsgKind, Signature, SignedAppVote};
 use seth_p2p::verify::{verify_app_vote, Epoch, Result};
 
-use crate::signature;
+use crate::signature_at;
 
 /// Roads one validator's votes are held for: twice as many as an executor
 /// runs past its last AppQC, so an honest validator never reaches it.
@@ -26,7 +26,7 @@ pub fn vote(seed: &[u8; 32], epoch: u64, road: u64, app_hash: Hash) -> SignedApp
         epoch_index: Some(epoch),
     };
     SignedAppVote {
-        sig: signature(seed, &msg_hash(MsgKind::AppVote, &msg)),
+        sig: signature_at(seed, epoch, &msg_hash(MsgKind::AppVote, &msg)),
         msg: Some(msg),
     }
 }

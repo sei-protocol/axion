@@ -71,6 +71,9 @@ struct Snapshot {
     p2p: Option<u64>,
     /// The bytes each validator has written to its peers' sockets.
     written: Vec<u64>,
+    /// The validators' committee signatures: made, seconds making them,
+    /// verified, seconds verifying them.
+    hot: [f64; 4],
     /// The messages and payload bytes every node has sent on each kind of
     /// stream, where the nodes write them.
     wire: BTreeMap<u64, [u64; 2]>,
@@ -261,6 +264,13 @@ impl Net {
                 .map(|b| metric(b, "seth_p2p_written_bytes_total ") as u64)
                 .collect(),
             wire,
+            hot: [
+                "seth_hot_signs_total ",
+                "seth_hot_sign_seconds_total ",
+                "seth_hot_verifies_total ",
+                "seth_hot_verify_seconds_total ",
+            ]
+            .map(|name| bodies.iter().map(|b| metric(b, name)).sum()),
             verify: [all(0), all(1), all(2)],
             heads: (
                 head_of(&self.validators[0]).await,
@@ -842,6 +852,9 @@ async fn step(
     let written_all: u64 = written.iter().sum();
     let per_tx = |bytes: u64| (in_window > 0).then(|| bytes as f64 / in_window as f64);
     let (agreed, agreed_at) = agreement(net).await?;
+    let hot: Vec<f64> = (after.hot.iter().zip(before.hot))
+        .map(|(after, before)| after - before)
+        .collect();
     let lag = |s: &Snapshot| s.heads.0.saturating_sub(s.heads.1);
     Ok(json!({
         "offered_per_sec": rate,
@@ -874,6 +887,13 @@ async fn step(
         ],
         "app_hash_agreement": agreed,
         "app_hash_checked_at": agreed_at,
+        "committee_signs_per_sec_per_validator": hot[0] / validators / took,
+        "committee_sign_ms": (hot[0] > 0.0).then(|| hot[1] / hot[0] * 1e3),
+        "committee_sign_cores_per_validator": hot[1] / validators / took,
+        "committee_verifies_per_sec_per_validator": hot[2] / validators / took,
+        "committee_verify_ms": (hot[2] > 0.0).then(|| hot[3] / hot[2] * 1e3),
+        "committee_verify_cores_per_validator": hot[3] / validators / took,
+        "roads": [before.heads.0, after.heads.0],
         "follower_lag_blocks": [lag(&before), lag(&after)],
         "follower_keeps_up": lag(&after) <= lag(&before) + 5,
         "receipts_sampled": sample.len(),

@@ -198,7 +198,7 @@ fn verify(challenge: &Challenge, raw: &[u8]) -> Result<Peer> {
                 .try_into()
                 .map_err(|_| invalid("validator_auth_key is not 32 bytes"))?;
             let signed = claim_sign_bytes(challenge, &node_key, self_addr, &evm_rpc);
-            if !hot::verify_tagged(&key, VALIDATOR_TAG, &signed, &sig) {
+            if !hot::verify_tagged_near(&key, VALIDATOR_TAG, &signed, &sig) {
                 return Err(invalid("bad validator_auth_sig"));
             }
             Some(ValidatorClaim { key, evm_rpc })

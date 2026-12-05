@@ -18,10 +18,10 @@ use seth_p2p::verify::{
     ViewSpec,
 };
 
-use seth_p2p::{ed25519, hot};
+use seth_p2p::ed25519;
 
 use crate::persisted::Inner;
-use crate::signature;
+use crate::signature_at;
 
 /// The most blocks of one lane a proposal may certify.
 pub(crate) const MAX_LANE_RANGE: u64 = 10;
@@ -498,10 +498,10 @@ impl Consensus {
         let key = sig.key.as_ref().and_then(|k| k.ed25519.as_deref());
         let leader = self.epoch.committee.leader(view.index, view.number);
         key == Some(&leader[..])
-            && sig
-                .sig
-                .as_deref()
-                .is_some_and(|s| hot::verify(&leader, &msg_hash(MsgKind::Proposal, msg), s))
+            && sig.sig.as_deref().is_some_and(|s| {
+                let c = &self.epoch.committee;
+                c.signed(&leader, &msg_hash(MsgKind::Proposal, msg), s)
+            })
     }
 
     /// Prepare-votes for the leader's proposal of the current view, holding a
@@ -541,7 +541,11 @@ impl Consensus {
             view_number: proposal.view_number,
         };
         let signed = SignedPrepareVote {
-            sig: signature(&self.seed, &msg_hash(MsgKind::PrepareVote, &vote)),
+            sig: signature_at(
+                &self.seed,
+                self.epoch.index,
+                &msg_hash(MsgKind::PrepareVote, &vote),
+            ),
             msg: Some(vote),
         };
         self.inner.prepare_vote = Some(signed.clone());
@@ -587,7 +591,11 @@ impl Consensus {
             view_number: p.view_number,
         };
         let signed = SignedCommitVote {
-            sig: signature(&self.seed, &msg_hash(MsgKind::CommitVote, &vote)),
+            sig: signature_at(
+                &self.seed,
+                self.epoch.index,
+                &msg_hash(MsgKind::CommitVote, &vote),
+            ),
             msg: Some(vote),
         };
         self.inner.prepare_qc = Some(qc);
@@ -651,7 +659,11 @@ impl Consensus {
         let full = FullTimeoutVote {
             latest_prepare_qc: latest,
             vote: Some(SignedTimeoutVote {
-                sig: signature(&self.seed, &msg_hash(MsgKind::TimeoutVote, &vote)),
+                sig: signature_at(
+                    &self.seed,
+                    self.epoch.index,
+                    &msg_hash(MsgKind::TimeoutVote, &vote),
+                ),
                 msg: Some(vote),
             }),
         };
@@ -735,7 +747,11 @@ impl Consensus {
             app_qc: None,
             timeout_qc,
             proposal: Some(SignedProposal {
-                sig: signature(&self.seed, &msg_hash(MsgKind::Proposal, &msg)),
+                sig: signature_at(
+                    &self.seed,
+                    self.epoch.index,
+                    &msg_hash(MsgKind::Proposal, &msg),
+                ),
                 msg: Some(msg),
             }),
             tip_votes: Vec::new(),
@@ -797,6 +813,7 @@ mod tests {
 
     use super::*;
     use crate::lanes::Lanes;
+    use crate::signature;
 
     const T0: i64 = 1_700_000_000;
 

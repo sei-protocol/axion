@@ -764,6 +764,7 @@ impl Node {
             .epochs
             .epoch(road)
             .ok_or_else(|| other(format!("no committee for road {road}")))?;
+        hot::enter(epoch.index);
         log_entered(&epoch);
         let anchor = served.app_qc_roads().last().copied().unwrap_or(cfg.start);
         let retained = restored_lanes(&*cfg.epochs, anchor, None, &epoch);
@@ -1326,6 +1327,7 @@ impl Node {
     /// Moves consensus to `epoch`, resuming after `committed`. The caller
     /// persists the record of the road it then decides.
     fn enter(&self, st: &mut State, epoch: Epoch, committed: Option<CommitQc>) -> Result<()> {
+        hot::enter(epoch.index);
         if epoch.index != st.epoch.index {
             self.hand_over_lanes(st, &epoch)?;
         }

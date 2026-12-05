@@ -49,13 +49,29 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         .map_or(Ok(26000), |p| p.parse())
         .map_err(|_| "--base-port is not a port")?;
     let io = |e: std::io::Error| e.to_string();
+    let named = |name: &str| {
+        Scheme::from_name(name).ok_or_else(|| format!("--consensus {name} is not valid"))
+    };
     let scheme = match flags.get("consensus").copied() {
         None | Some("classical") => None,
-        Some("mldsa87") => Some(Scheme::MlDsa87),
-        Some("mldsa65") => Some(Scheme::MlDsa65),
-        Some(other) => return Err(format!("--consensus {other} is not valid")),
+        Some(name) => Some(named(name)?),
     };
-
+    // `--consensus-switch 3:slh192f-shake,6:mldsa65`: the scheme from each
+    // epoch on, each of `--epoch-length` roads.
+    let mut switches = Vec::new();
+    for switch in flags
+        .get("consensus-switch")
+        .into_iter()
+        .flat_map(|s| s.split(','))
+    {
+        let (epoch, name) = switch
+            .split_once(':')
+            .ok_or("--consensus-switch is not epoch:scheme")?;
+        let epoch: u64 = epoch
+            .parse()
+            .map_err(|_| "--consensus-switch is not epoch:scheme")?;
+        switches.push((epoch, named(name)?));
+    }
     // With `--hosts`, node `i` runs on the host named by the pattern with
     // `{i}` replaced, the follower on `--follower-host`, and all use the
     // base ports.
@@ -80,8 +96,14 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         if let Some(scheme) = scheme {
             let root = root::Key::from_seed(&seed(b"root", i));
             member["pq_root_key"] = hex::encode(root.public()).into();
-            let cert = Cert::issue(&root, &validator, scheme, 0);
-            member["pq_hot_cert"] = hex::encode(cert.encode()).into();
+            let mut schemes = vec![scheme];
+            schemes.extend(switches.iter().map(|(_, s)| *s).filter(|s| *s != scheme));
+            schemes.dedup();
+            let certs: Vec<String> = schemes
+                .into_iter()
+                .map(|s| hex::encode(Cert::issue(&root, &validator, s, 0).encode()))
+                .collect();
+            member["pq_hot_cert"] = certs.into();
         }
         members.push(member);
         // name, p2p port, RPC port, metrics port.
@@ -93,7 +115,9 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         } else {
             10 * validators as u16
         };
-    let at = flags.get("follower-host").map_or_else(|| host("f"), |h| (*h).to_owned());
+    let at = flags
+        .get("follower-host")
+        .map_or_else(|| host("f"), |h| (*h).to_owned());
     fs::create_dir_all(dir.join("follower")).map_err(io)?;
     writeln!(nodes, "follower\t{port}\t{}\t{}\t{at}", port + 1, port + 2).unwrap();
     fs::write(dir.join("nodes.tsv"), nodes).map_err(io)?;
@@ -138,6 +162,10 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
     let mut autobahn = json!({"validators": members, "evm_chain_id": CHAIN_ID, "evm_alloc": alloc});
     if let Some(name) = flags.get("consensus").filter(|_| scheme.is_some()) {
         autobahn["pq_consensus"] = (*name).into();
+        if !switches.is_empty() {
+            let rows: Vec<_> = switches.iter().map(|(e, s)| json!([e, s.name()])).collect();
+            autobahn["pq_consensus_schedule"] = rows.into();
+        }
     }
     fs::write(dir.join("autobahn.json"), autobahn.to_string()).map_err(io)?;
 
@@ -145,12 +173,18 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .expect("after 1970")
         .as_secs();
-    let genesis = json!({
+    let mut genesis = json!({
         "chain_id": "pq-race",
         "initial_height": "1",
         "genesis_time": rfc3339(now),
         "consensus_params": {"block": {"max_gas": "1000000000000", "max_gas_wanted": "-1"}},
     });
+    if let Some(length) = flags.get("epoch-length") {
+        let length: u64 = length
+            .parse()
+            .map_err(|_| "--epoch-length is not a number")?;
+        genesis["autobahn"] = json!({"epoch_length": length.to_string()});
+    }
     fs::write(dir.join("genesis.json"), genesis.to_string()).map_err(io)?;
     fs::write(dir.join("calibration.json"), calibration(auth).to_string()).map_err(io)
 }

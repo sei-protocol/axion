@@ -2330,12 +2330,26 @@ fn load(path: &str) -> Result<(Committee, Vec<Peer>, Routes)> {
 /// SLH-DSA-SHA2-256s root key, and a `pq_hot_cert`, that key's certificate
 /// of the validator's hot key.
 fn install_hot_keys(config: &Value, validators: &[Value]) -> Result<()> {
-    let scheme = match config["pq_consensus"].as_str() {
-        None => return Ok(()),
-        Some("mldsa87") => Scheme::MlDsa87,
-        Some("mldsa65") => Scheme::MlDsa65,
-        Some(other) => return Err(invalid(format!("unknown pq_consensus {other}"))),
+    let named = |name: &str| {
+        Scheme::from_name(name).ok_or_else(|| invalid(format!("unknown pq_consensus {name}")))
     };
+    let mut schedule = match config["pq_consensus"].as_str() {
+        None => return Ok(()),
+        Some(name) => vec![(0, named(name)?)],
+    };
+    // `[[epoch, scheme], ...]`: the scheme from each epoch on.
+    for switch in config["pq_consensus_schedule"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let (Some(epoch), Some(name)) = (switch[0].as_u64(), switch[1].as_str()) else {
+            return Err(invalid(
+                "pq_consensus_schedule is not [[epoch, scheme], ...]",
+            ));
+        };
+        schedule.push((epoch, named(name)?));
+    }
     let mut keys = Vec::new();
     for v in validators {
         let member = key(&v["validator_key"], "validator:ed25519:public:")?;
@@ -2356,10 +2370,13 @@ fn install_hot_keys(config: &Value, validators: &[Value]) -> Result<()> {
         .into_iter()
         .filter_map(|cert| Cert::decode(&hex::decode(cert).ok()?))
         .collect();
-        let hot = Cert::newest(&certs, &root, &member, scheme);
-        keys.push((member, hot.ok_or_else(|| invalid("no valid pq_hot_cert"))?));
+        // A validator commits to a hot key in every scheme of the schedule.
+        for (_, scheme) in &schedule {
+            let hot = Cert::newest(&certs, &root, &member, *scheme);
+            keys.push((member, hot.ok_or_else(|| invalid("no valid pq_hot_cert"))?));
+        }
     }
-    seth_p2p::hot::install(scheme, keys);
+    seth_p2p::hot::install_schedule(schedule, keys);
     Ok(())
 }
 

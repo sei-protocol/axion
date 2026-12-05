@@ -53,12 +53,12 @@ const fn rpc(kind: Kind, concurrent: u64, req: (u64, u64), resp: (u64, u64)) -> 
 // an AppQC.
 pub const PING: Rpc = rpc(0, 2, (KB, 1), (KB, 1));
 pub const STREAM_LANE_PROPOSALS: Rpc = rpc(1, 1, (KB, 1), (2 * MB, 5));
-pub const STREAM_LANE_VOTES: Rpc = rpc(2, 1, (KB, 1), (16 * KB, 100));
-pub const STREAM_COMMIT_QCS: Rpc = rpc(3, 1, (KB, 1), (512 * KB, 20));
-pub const STREAM_APP_VOTES: Rpc = rpc(4, 1, (KB, 1), (10 * KB, 100));
-pub const STREAM_APP_QCS: Rpc = rpc(5, 1, (KB, 1), (512 * KB, 20));
-pub const CONSENSUS: Rpc = rpc(6, 10, (2400 * KB, 1), (KB, 1));
-pub const STREAM_FULL_COMMIT_QCS: Rpc = rpc(7, 1, (KB, 1), (800 * KB, 20));
+pub const STREAM_LANE_VOTES: Rpc = rpc(2, 1, (KB, 1), (64 * KB, 100));
+pub const STREAM_COMMIT_QCS: Rpc = rpc(3, 1, (KB, 1), (4 * MB, 20));
+pub const STREAM_APP_VOTES: Rpc = rpc(4, 1, (KB, 1), (64 * KB, 100));
+pub const STREAM_APP_QCS: Rpc = rpc(5, 1, (KB, 1), (4 * MB, 20));
+pub const CONSENSUS: Rpc = rpc(6, 10, (8 * MB, 1), (KB, 1));
+pub const STREAM_FULL_COMMIT_QCS: Rpc = rpc(7, 1, (KB, 1), (6 * MB, 20));
 pub const GET_BLOCK: Rpc = rpc(8, 10, (10 * KB, 1), (2 * MB, 1));
 
 /// The stream kinds that carry lane blocks, which travel on the bulk

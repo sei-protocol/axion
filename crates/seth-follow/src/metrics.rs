@@ -870,6 +870,17 @@ fn recovery_rows() -> String {
         seth_p2p::secret::written(),
         cpu_seconds()
     );
+    let [(signs, sign_nanos), (checks, check_nanos)] = seth_p2p::hot::work();
+    out += &format!(
+        "# HELP seth_hot_signs_total Committee signatures made with a hot key.\n\
+         # TYPE seth_hot_signs_total counter\n\
+         seth_hot_signs_total {signs}\n\
+         seth_hot_sign_seconds_total {}\n\
+         seth_hot_verifies_total {checks}\n\
+         seth_hot_verify_seconds_total {}\n",
+        sign_nanos as f64 / 1e9,
+        check_nanos as f64 / 1e9
+    );
     out
 }
 

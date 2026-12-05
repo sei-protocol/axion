@@ -92,9 +92,27 @@ pub struct Member {
 pub struct Committee {
     members: Vec<Member>,
     total: u64,
+    /// The epoch the committee runs, which names the scheme its members
+    /// sign in; without one, the epoch this process has entered.
+    epoch: Option<u64>,
 }
 
 impl Committee {
+    /// The committee as that of epoch `index`.
+    pub fn in_epoch(mut self, index: u64) -> Self {
+        self.epoch = Some(index);
+        self
+    }
+
+    /// Whether `sig` is the member `signer`'s signature over `hash` in the
+    /// committee's epoch.
+    pub fn signed(&self, signer: &[u8; 32], hash: &[u8], sig: &[u8]) -> bool {
+        match self.epoch {
+            Some(epoch) => hot::verify_at(epoch, signer, hash, sig),
+            None => hot::verify(signer, hash, sig),
+        }
+    }
+
     pub fn new(mut members: Vec<Member>) -> Result<Self> {
         if members.is_empty() || members.len() > MAX_VALIDATORS {
             bail!("committee of {} validators", members.len());
@@ -112,7 +130,11 @@ impl Committee {
                 .checked_add(m.weight)
                 .ok_or(Error::new("total weight overflow"))?;
         }
-        Ok(Self { members, total })
+        Ok(Self {
+            members,
+            total,
+            epoch: None,
+        })
     }
 
     pub fn members(&self) -> &[Member] {
@@ -190,7 +212,7 @@ impl Committee {
             if signers.contains(&k) {
                 bail!("duplicate signature");
             }
-            if !hot::verify(&k, hash, req(s.sig.as_deref(), "sig")?) {
+            if !self.signed(&k, hash, req(s.sig.as_deref(), "sig")?) {
                 return Err(Error::bad_signature("bad signature"));
             }
             signers.push(k);
@@ -590,7 +612,7 @@ fn signer(sig: &Option<Signature>, hash: &Hash, c: &Committee) -> Result<[u8; 32
     if c.member(&signer).is_none() {
         bail!("vote from a non-validator");
     }
-    if !hot::verify(&signer, hash, req(sig.sig.as_deref(), "sig")?) {
+    if !c.signed(&signer, hash, req(sig.sig.as_deref(), "sig")?) {
         return Err(Error::bad_signature("bad vote signature"));
     }
     Ok(signer)
@@ -677,7 +699,7 @@ fn timeout_vote(v: &SignedTimeoutVote, ep: &Epoch) -> Result<([u8; 32], View, Op
     if ep.committee.member(&signer).is_none() {
         bail!("timeout vote from a non-validator");
     }
-    if !hot::verify(
+    if !ep.committee.signed(
         &signer,
         &msg_hash(MsgKind::TimeoutVote, msg),
         req(sig.sig.as_deref(), "sig")?,
@@ -916,7 +938,7 @@ fn check(sig: &Signature, hash: &Hash, c: &Committee) -> Result<()> {
     if c.member(&signer).is_none() {
         bail!("signer is not a validator");
     }
-    if !hot::verify(&signer, hash, req(sig.sig.as_deref(), "sig")?) {
+    if !c.signed(&signer, hash, req(sig.sig.as_deref(), "sig")?) {
         return Err(Error::bad_signature("bad signature"));
     }
     Ok(())
@@ -953,7 +975,7 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     if signer != c.leader(view.index, view.number) {
         bail!("proposal not from the view's leader");
     }
-    if !hot::verify(
+    if !c.signed(
         &signer,
         &msg_hash(MsgKind::Proposal, &proposal),
         req(sig.sig.as_deref(), "sig")?,
@@ -982,7 +1004,7 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     ep.check(view.epoch, view.index)?;
     check_range_lanes(header, c)?;
     // A post-quantum committee certifies lane blocks by tip votes.
-    let tips = match hot::scheme() {
+    let tips = match hot::scheme_at(ep.index) {
         Some(_) => Some(TipVotes::verify(p, ep)?),
         None => None,
     };

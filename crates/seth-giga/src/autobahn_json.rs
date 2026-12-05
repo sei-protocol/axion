@@ -130,6 +130,7 @@ const FILE: Kind = Kind::Group(&[
     ("evm_governance", Kind::Optional(&GOVERNANCE)),
     ("evm_staking", Kind::Optional(&STAKING)),
     ("pq_consensus", Kind::Scalar(Scalar::Extra)),
+    ("pq_consensus_schedule", Kind::Scalar(Scalar::Extra)),
 ]);
 
 /// The value a field holds while members are read.

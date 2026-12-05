@@ -178,7 +178,7 @@ impl Registry {
             index,
             first_road,
             next_road,
-            committee,
+            committee: committee.in_epoch(index),
         })
     }
 

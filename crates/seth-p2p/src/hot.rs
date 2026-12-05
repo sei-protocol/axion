@@ -8,7 +8,9 @@
 //! The hot keys are process-wide: a process follows one network.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
+use std::time::Instant;
 
 use seth_pq::hot::{Key, Public, Scheme};
 use seth_pq::root;
@@ -25,12 +27,42 @@ const CERT_TAG: &[u8] = b"sei_giga_pq_hot_cert";
 const REMEMBERED: usize = 16_384;
 
 struct Hot {
-    scheme: Scheme,
-    keys: HashMap<[u8; 32], Public>,
+    /// The scheme of each epoch from the one named on, in epoch order: the
+    /// first entry is the scheme from epoch 0.
+    schedule: Vec<(u64, Scheme)>,
+    /// Each validator's certified hot key in each scheduled scheme.
+    keys: HashMap<(Scheme, [u8; 32]), Public>,
+}
+
+impl Hot {
+    fn scheme_at(&self, epoch: u64) -> Scheme {
+        let at = self.schedule.iter().rev().find(|(from, _)| *from <= epoch);
+        at.unwrap_or(&self.schedule[0]).1
+    }
+}
+
+/// The epoch this process's committee member has entered: what it signs
+/// in, and what a signature that names no epoch is checked in.
+static ENTERED: AtomicU64 = AtomicU64::new(0);
+/// Signatures made and verified with hot keys, and the nanoseconds each took.
+static SIGNED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static CHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The hot-key signatures this process made and those it verified, each
+/// with the nanoseconds they took.
+pub fn work() -> [(u64, u64); 2] {
+    let read = |c: &[AtomicU64; 2]| (c[0].load(Relaxed), c[1].load(Relaxed));
+    [read(&SIGNED), read(&CHECKED)]
+}
+
+/// Has this process sign in `epoch`'s scheme from now on.
+pub fn enter(epoch: u64) {
+    ENTERED.fetch_max(epoch, Relaxed);
 }
 
 static HOT: RwLock<Option<Hot>> = RwLock::new(None);
-static SIGNERS: LazyLock<Mutex<HashMap<[u8; 32], Arc<Key>>>> = LazyLock::new(Mutex::default);
+static SIGNERS: LazyLock<Mutex<HashMap<(Scheme, [u8; 32]), Arc<Key>>>> =
+    LazyLock::new(Mutex::default);
 static VERIFIED: LazyLock<Mutex<Remembered>> = LazyLock::new(Mutex::default);
 
 #[derive(Default)]
@@ -147,29 +179,59 @@ pub fn hot_seed(seed: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Makes every committee signature of this process post-quantum under
-/// `keys`, the certified hot key of each validator, all of `scheme`.
+/// `keys`, the certified hot keys of each validator, all of `scheme`.
 pub fn install(scheme: Scheme, keys: impl IntoIterator<Item = ([u8; 32], Public)>) {
-    let keys = keys.into_iter().collect();
-    *HOT.write().unwrap_or_else(PoisonError::into_inner) = Some(Hot { scheme, keys });
+    install_schedule(vec![(0, scheme)], keys);
 }
 
-/// The scheme committee members sign with, if it is post-quantum.
+/// Makes every committee signature of this process post-quantum: those of
+/// an epoch are in the scheme `schedule` gives it, under the hot key each
+/// validator has certified in that scheme. `schedule` starts at epoch 0.
+pub fn install_schedule(
+    mut schedule: Vec<(u64, Scheme)>,
+    keys: impl IntoIterator<Item = ([u8; 32], Public)>,
+) {
+    schedule.sort_by_key(|(from, _)| *from);
+    assert!(schedule.first().is_some_and(|(from, _)| *from == 0));
+    let keys = keys
+        .into_iter()
+        .map(|(v, k)| ((k.scheme(), v), k))
+        .collect();
+    *HOT.write().unwrap_or_else(PoisonError::into_inner) = Some(Hot { schedule, keys });
+}
+
+/// The scheme committee members sign with in the epoch this process has
+/// entered, if it is post-quantum.
 pub fn scheme() -> Option<Scheme> {
-    let hot = HOT.read().unwrap_or_else(PoisonError::into_inner);
-    hot.as_ref().map(|hot| hot.scheme)
+    scheme_at(ENTERED.load(Relaxed))
 }
 
-/// The signature of the validator with `seed` over `msg` under `tag`.
+/// The scheme committee members sign with in `epoch`, if it is post-quantum.
+pub fn scheme_at(epoch: u64) -> Option<Scheme> {
+    let hot = HOT.read().unwrap_or_else(PoisonError::into_inner);
+    hot.as_ref().map(|hot| hot.scheme_at(epoch))
+}
+
+/// The signature of the validator with `seed` over `msg` under `tag`, in
+/// the scheme of the epoch this process has entered.
 pub fn sign_tagged(seed: &[u8; 32], tag: &[u8], msg: &[u8]) -> Vec<u8> {
-    let Some(scheme) = scheme() else {
+    sign_in(ENTERED.load(Relaxed), seed, tag, msg)
+}
+
+fn sign_in(epoch: u64, seed: &[u8; 32], tag: &[u8], msg: &[u8]) -> Vec<u8> {
+    let Some(scheme) = scheme_at(epoch) else {
         return ed25519::sign(seed, Some(tag), msg).to_vec();
     };
     let key = {
         let mut signers = SIGNERS.lock().unwrap_or_else(PoisonError::into_inner);
         let key = || Arc::new(Key::from_seed(scheme, &hot_seed(seed)));
-        signers.entry(*seed).or_insert_with(key).clone()
+        signers.entry((scheme, *seed)).or_insert_with(key).clone()
     };
-    key.sign(tag, msg)
+    let started = Instant::now();
+    let sig = key.sign(tag, msg);
+    SIGNED[0].fetch_add(1, Relaxed);
+    SIGNED[1].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    sig
 }
 
 /// The consensus signature of the validator with `seed` over `msg`.
@@ -177,22 +239,62 @@ pub fn sign(seed: &[u8; 32], msg: &[u8]) -> Vec<u8> {
     sign_tagged(seed, TAG, msg)
 }
 
-/// Whether `sig` is `validator`'s signature over `msg` under `tag`: ML-DSA
-/// under its hot key once hot keys are installed, ed25519 before.
+/// The consensus signature of the validator with `seed` over `msg`, a
+/// message of `epoch`.
+pub fn sign_at(epoch: u64, seed: &[u8; 32], msg: &[u8]) -> Vec<u8> {
+    sign_in(epoch, seed, TAG, msg)
+}
+
+/// Whether `sig` is `validator`'s signature over `msg` under `tag` in the
+/// epoch this process has entered.
 pub fn verify_tagged(validator: &[u8; 32], tag: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    verify_in(Some(ENTERED.load(Relaxed)), validator, tag, msg, sig)
+}
+
+/// Whether `sig` is `validator`'s signature over `msg` under `tag` in the
+/// epoch this process has entered, the one before or the one after: for a
+/// message that names no epoch, which a peer an epoch apart may have
+/// signed. A lane block and a handshake claim are such messages.
+pub fn verify_tagged_near(validator: &[u8; 32], tag: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    let entered = ENTERED.load(Relaxed);
+    let near = [
+        entered,
+        entered.saturating_sub(1),
+        entered.saturating_add(1),
+    ];
+    (near.iter()).any(|epoch| verify_in(Some(*epoch), validator, tag, msg, sig))
+}
+
+/// [`verify_tagged_near`] for a consensus message.
+pub fn verify_near(validator: &[u8; 32], msg: &[u8], sig: &[u8]) -> bool {
+    verify_tagged_near(validator, TAG, msg, sig)
+}
+
+/// Whether `sig` is `validator`'s signature over `msg` under `tag`: under
+/// its hot key in the scheme of `epoch` once hot keys are installed (in
+/// any scheduled scheme without an epoch), ed25519 before. A key of a
+/// scheme the schedule has left signs nothing in a later epoch.
+fn verify_in(epoch: Option<u64>, validator: &[u8; 32], tag: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let hot = HOT.read().unwrap_or_else(PoisonError::into_inner);
     let Some(hot) = hot.as_ref() else {
         let sig: Result<[u8; 64], _> = sig.try_into();
         return sig.is_ok_and(|sig| ed25519::verify(validator, Some(tag), msg, &sig));
     };
-    let Some(key) = hot.keys.get(validator) else {
-        return false;
+    let schemes: Vec<Scheme> = match epoch {
+        Some(epoch) => vec![hot.scheme_at(epoch)],
+        None => hot.schedule.iter().map(|(_, s)| *s).collect(),
     };
-    if sig.len() != hot.scheme.signature_len() {
-        return false;
-    }
+    let keys = schemes
+        .iter()
+        .filter(|s| sig.len() == s.signature_len())
+        .filter_map(|s| hot.keys.get(&(*s, *validator)));
     let digest: [u8; 32] = Sha256::new()
         .chain_update(validator)
+        .chain_update(
+            epoch
+                .map_or(u64::MAX, |e| hot.scheme_at(e) as u64)
+                .to_be_bytes(),
+        )
         .chain_update([tag.len() as u8])
         .chain_update(tag)
         .chain_update((msg.len() as u64).to_be_bytes())
@@ -204,7 +306,15 @@ pub fn verify_tagged(validator: &[u8; 32], tag: &[u8], msg: &[u8], sig: &[u8]) -
     if remembered().set.contains(&digest) {
         return true;
     }
-    if !key.verify(tag, msg, sig) {
+    let started = Instant::now();
+    let mut keys = keys.peekable();
+    if keys.peek().is_none() {
+        return false;
+    }
+    let valid = keys.any(|key| key.verify(tag, msg, sig));
+    CHECKED[0].fetch_add(1, Relaxed);
+    CHECKED[1].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    if !valid {
         return false;
     }
     let mut r = remembered();
@@ -219,9 +329,16 @@ pub fn verify_tagged(validator: &[u8; 32], tag: &[u8], msg: &[u8], sig: &[u8]) -
     true
 }
 
-/// Whether `sig` is `validator`'s consensus signature over `msg`.
+/// Whether `sig` is `validator`'s consensus signature over `msg` in the
+/// epoch this process has entered.
 pub fn verify(validator: &[u8; 32], msg: &[u8], sig: &[u8]) -> bool {
     verify_tagged(validator, TAG, msg, sig)
+}
+
+/// Whether `sig` is `validator`'s consensus signature over `msg`, a
+/// message of `epoch`.
+pub fn verify_at(epoch: u64, validator: &[u8; 32], msg: &[u8], sig: &[u8]) -> bool {
+    verify_in(Some(epoch), validator, TAG, msg, sig)
 }
 
 #[cfg(test)]

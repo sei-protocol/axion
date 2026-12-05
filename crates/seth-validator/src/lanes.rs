@@ -238,7 +238,7 @@ impl Lanes {
         let Some(sig) = sig.sig.as_deref() else {
             return err("malformed lane proposal signature");
         };
-        if !hot::verify(&validator, &msg_hash(MsgKind::LaneProposal, block), sig) {
+        if !hot::verify_near(&validator, &msg_hash(MsgKind::LaneProposal, block), sig) {
             return Err(Error {
                 msg: "bad lane proposal signature".into(),
                 bad_signature: true,

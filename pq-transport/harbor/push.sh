@@ -2,7 +2,7 @@
 # Copies the release binaries and cell.sh to the load pod.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-pod=devin-pqt-load-0
+pod=${P:-devin-pqt}-load-0
 dir=${1:-/data/bin}
 kubectl exec $pod -- mkdir -p $dir
 for f in target/release/seth-follow target/release/seth-pqload pq-transport/harbor/cell.sh; do

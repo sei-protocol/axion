@@ -871,6 +871,7 @@ fn encode(name: &str, v: &Value) -> Built<Vec<u8>> {
         "p2p.giga.LaneVote" => giga::LaneVote {
             lane_vote: opt(v, "lane_vote_v4", signed_lane_vote)?,
             tip_vote: None,
+            lane_qc: None,
         }
         .encode_to_vec(),
         "p2p.giga.LaneProposal" => giga::LaneProposal {

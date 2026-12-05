@@ -18,6 +18,7 @@ done
 step_secs=${STEP_SECS:-120} accounts=${ACCOUNTS:-2000}
 # BIN holds the binaries; NET_FLAGS are more flags for `seth-pqload net`.
 bin=${BIN:-/data/bin}
+P=$(hostname); P=${P%-load-0}
 read -r -a net_flags <<<"${NET_FLAGS:-}"
 ctl=/data/ctl out=/data/results/$name.json
 mkdir -p "$ctl/bin" /data/results /data/presigned
@@ -28,14 +29,14 @@ cp $bin/seth-follow "$ctl/bin/seth-follow"
 rm -rf "$ctl/net"
 $bin/seth-pqload net --dir "$ctl/net" --validators "$n" --accounts $((1 + steps * accounts)) \
     --auth "$auth" --consensus "$consensus" --base-port 26000 \
-    --hosts 'devin-pqt-v-{i}.devin-pqt' --follower-host devin-pqt-f-0.devin-pqt "${net_flags[@]}"
+    --hosts "$P-v-{i}.$P" --follower-host "$P-f-0.$P" "${net_flags[@]}"
 { echo "ID=$name-$(date +%s)"; printf '%s\n' "${envs[@]}"; } >"$ctl/cell.tmp"
 mv "$ctl/cell.tmp" "$ctl/cell.env"
 rpc() { curl -s -m 2 -H 'content-type: application/json' "http://$1:26001" \
     -d '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' | sed -n 's/.*"result":"\(0x[0-9a-f]*\)".*/\1/p'; }
 up=0
 for _ in $(seq 180); do
-    head=$(rpc devin-pqt-f-0.devin-pqt || true)
+    head=$(rpc "$P-f-0.$P" || true)
     [ $((${head:-0x0})) -ge 3 ] && { up=1; break; }
     sleep 1
 done

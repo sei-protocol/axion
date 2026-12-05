@@ -181,11 +181,11 @@ pub async fn serve_validator<V: Validator>(mux: &Mux, from: [u8; 32], v: Arc<V>)
         each(&STREAM_LANE_PROPOSALS, mux, &v, lane_proposals),
         each(&STREAM_LANE_VOTES, mux, &v, |s, v: Arc<V>| {
             let votes = v.lane_votes();
-            feed(s, votes, |v| v)
+            feed(s, votes, move |v| v.goes_to(&from).then_some(v))
         }),
         each(&STREAM_APP_VOTES, mux, &v, |s, v: Arc<V>| {
             let votes = v.app_votes();
-            feed(s, votes, |v| AppVote { app_vote: Some(v) })
+            feed(s, votes, |v| Some(AppVote { app_vote: Some(v) }))
         }),
         each(&STREAM_COMMIT_QCS, mux, &v, commit_qcs),
         each(&STREAM_FULL_COMMIT_QCS, mux, &v, full_commit_qcs),
@@ -222,16 +222,20 @@ async fn lane_proposals<V: Validator>(s: Stream, v: Arc<V>) -> Result<()> {
 async fn feed<T: Clone, M: prost::Message>(
     s: Stream,
     votes: Votes<T>,
-    wrap: impl Fn(T) -> M,
+    wrap: impl Fn(T) -> Option<M>,
 ) -> Result<()> {
     let Votes { held, mut new } = votes;
     s.recv_msg::<Empty>().await?;
-    for item in held {
-        s.send_msg(&wrap(item)).await?;
+    for item in held.into_iter().filter_map(&wrap) {
+        s.send_msg(&item).await?;
     }
     loop {
         match new.recv().await {
-            Ok(item) => s.send_msg(&wrap(item)).await?,
+            Ok(item) => {
+                if let Some(item) = wrap(item) {
+                    s.send_msg(&item).await?;
+                }
+            }
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 return Err(Error::other(format!("fell {n} votes behind")));
             }
@@ -443,6 +447,7 @@ mod tests {
             .send(LaneVote {
                 lane_vote: Some(crate::autobahn::SignedLaneVote::default()),
                 tip_vote: None,
+                lane_qc: None,
             })
             .unwrap();
         member.app_votes.send(SignedAppVote::default()).unwrap();

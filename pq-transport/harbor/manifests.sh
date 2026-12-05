@@ -2,6 +2,8 @@
 # Prints the manifests of a network of $1 validators, a follower and a load
 # pod, each alone on its node. $2 is the validators' instance type.
 n=$1 type=${2:-c7i.8xlarge} load_type=${3:-c7i.24xlarge}
+# P prefixes every name, so that two networks can run side by side.
+P=${P:-$P}
 script=$(sed 's/^/    /' "$(dirname "$0")/node.sh")
 pod_spec() { # instance type, cpu request, memory
 cat <<Y
@@ -18,7 +20,7 @@ cat <<Y
             labelSelector: {matchLabels: {app.kubernetes.io/instance: devin-pq-transport}}
       volumes:
       - {name: tmp, emptyDir: {}}
-      - {name: script, configMap: {name: devin-pqt-node, defaultMode: 0755}}
+      - {name: script, configMap: {name: $P-node, defaultMode: 0755}}
 Y
 }
 container() { # name, cpu, memory, command
@@ -29,7 +31,7 @@ cat <<Y
         workingDir: /data
         resources: {requests: {cpu: "$2", memory: $3}, limits: {memory: $3}}
         volumeMounts:
-        - {name: devin-pqt-data, mountPath: /data}
+        - {name: $P-data, mountPath: /data}
         - {name: tmp, mountPath: /tmp}
         - {name: script, mountPath: /script}
 Y
@@ -37,7 +39,7 @@ Y
 claim() { # size
 cat <<Y
   volumeClaimTemplates:
-  - metadata: {name: devin-pqt-data, labels: {app.kubernetes.io/instance: devin-pq-transport}}
+  - metadata: {name: $P-data, labels: {app.kubernetes.io/instance: devin-pq-transport}}
     spec:
       accessModes: [ReadWriteOnce]
       storageClassName: gp3
@@ -52,7 +54,7 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata: {name: $1, labels: {app.kubernetes.io/instance: devin-pq-transport}}
 spec:
-  serviceName: devin-pqt
+  serviceName: $P
   replicas: $2
   podManagementPolicy: Parallel
   persistentVolumeClaimRetentionPolicy: {whenDeleted: Delete, whenScaled: Delete}
@@ -69,22 +71,22 @@ Y
 cat <<Y
 apiVersion: v1
 kind: ConfigMap
-metadata: {name: devin-pqt-node, labels: {app.kubernetes.io/instance: devin-pq-transport}}
+metadata: {name: $P-node, labels: {app.kubernetes.io/instance: devin-pq-transport}}
 data:
   node.sh: |
 $script
 ---
 apiVersion: v1
 kind: Service
-metadata: {name: devin-pqt, labels: {app.kubernetes.io/instance: devin-pq-transport}}
+metadata: {name: $P, labels: {app.kubernetes.io/instance: devin-pq-transport}}
 spec:
   clusterIP: None
   publishNotReadyAddresses: true
   selector: {app.kubernetes.io/instance: devin-pq-transport}
   ports: [{name: p2p, port: 26000}, {name: rpc, port: 26001}, {name: metrics, port: 26002}, {name: ctl, port: 8000}]
 Y
-sts devin-pqt-v "$n" "$type" 28 48Gi 200Gi '["bash", "/script/node.sh"]'
-# The follower is the StatefulSet whose only pod is named devin-pqt-f-0; the
-# network names it devin-pqt-f-0 too.
-sts devin-pqt-f 1 "$type" 28 48Gi 200Gi '["bash", "/script/node.sh"]'
-sts devin-pqt-load 1 "$load_type" 90 160Gi 400Gi '["sleep", "infinity"]'
+sts $P-v "$n" "$type" 28 48Gi 200Gi '["bash", "/script/node.sh"]'
+# The follower is the StatefulSet whose only pod is named $P-f-0; the
+# network names it so too.
+sts $P-f 1 "$type" 28 48Gi 200Gi '["bash", "/script/node.sh"]'
+sts $P-load 1 "$load_type" 90 160Gi 400Gi '["sleep", "infinity"]'

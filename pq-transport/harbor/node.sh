@@ -2,11 +2,13 @@
 # Runs in every validator and follower pod. Follows the cell the load pod
 # publishes at $CTL/cell.env: when its ID changes, stops the node, wipes its
 # data, fetches the binary and the network files, and starts it again.
-CTL=http://devin-pqt-load-0.devin-pqt:8000
 host=$(hostname)
 i=${host##*-}
-case $host in devin-pqt-f-*) name=follower ;; *) name=v$i ;; esac
-fqdn=$host.devin-pqt
+role=${host%-*}
+P=${role%-*}
+CTL=http://$P-load-0.$P:8000
+case $role in *-f) name=follower ;; *) name=v$i ;; esac
+fqdn=$host.$P
 cpus=$(nproc)
 cur=
 while true; do

@@ -144,6 +144,35 @@ pub struct LaneVote {
     /// The vote of a member of a post-quantum committee, for all lanes.
     #[prost(message, optional, tag = "5")]
     pub tip_vote: Option<SignedTipVote>,
+    /// The LaneQC a lane's owner formed from the votes sent to it alone.
+    #[prost(message, optional, tag = "6")]
+    pub lane_qc: Option<crate::autobahn::LaneQc>,
+}
+
+/// Whether members send a lane vote to the lane's owner alone, which then
+/// sends every member the LaneQC: `SETH_LANE_VOTES=owner`.
+pub fn votes_to_owner() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SETH_LANE_VOTES").is_ok_and(|v| v == "owner"))
+}
+
+impl LaneVote {
+    /// Whether this goes to the member `to`.
+    pub fn goes_to(&self, to: &[u8; 32]) -> bool {
+        let lane = (self.lane_vote.as_ref())
+            .and_then(|v| {
+                v.msg
+                    .as_ref()?
+                    .header
+                    .as_ref()?
+                    .lane_id
+                    .as_ref()?
+                    .validator
+                    .as_ref()
+            })
+            .and_then(|key| key.ed25519.as_deref());
+        !votes_to_owner() || lane.is_none_or(|lane| lane == to)
+    }
 }
 
 #[derive(Clone, PartialEq, Message)]

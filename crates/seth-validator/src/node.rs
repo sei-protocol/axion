@@ -24,8 +24,8 @@ use seth_p2p::mux::Mux;
 use seth_p2p::serve::{self, Votes};
 use seth_p2p::verify::{
     app_vote_signer, block_header_hash, lane_range, lane_vote_signer, tip_vote_signer,
-    verify_app_qc, verify_block, verify_commit_qc, verify_full_commit_qc, verify_lane_vote,
-    Committee, Epoch, View,
+    verify_app_qc, verify_block, verify_commit_qc, verify_full_commit_qc, verify_lane_qc,
+    verify_lane_vote, Committee, Epoch, View,
 };
 use seth_p2p::{ed25519, hot, serve::Validator};
 use seth_wal::{Log, Syncer};
@@ -147,28 +147,41 @@ impl Tally {
         need: u64,
         vote: Vote,
         hash: Hash,
-    ) {
+    ) -> Option<&LaneQc> {
         let Vote { header, sig, vote } = vote;
         let n = header.block_number.unwrap_or_default();
         let (first, votes) = self.lanes.entry(lane).or_default();
         if n < *first || n >= *first + 2 * BLOCKS_PER_LANE {
-            return;
+            return None;
         }
         let (signers, by_hash) = votes.entry(n).or_default();
         if !signers.insert(signer) {
-            return;
+            return None;
         }
         let (w, sigs, _) = by_hash
             .entry(hash)
             .or_insert_with(|| (0, Vec::new(), header.clone()));
         *w += weight;
         sigs.push(sig.clone());
-        if *w >= need {
-            let qcs = self.qcs.entry(lane).or_default();
-            qcs.entry(n).or_insert_with(|| LaneQc {
+        if *w < need {
+            return None;
+        }
+        match self.qcs.entry(lane).or_default().entry(n) {
+            std::collections::btree_map::Entry::Vacant(e) => Some(e.insert(LaneQc {
                 sigs: sigs.clone(),
                 vote: Some(vote.clone()),
-            });
+            })),
+            std::collections::btree_map::Entry::Occupied(_) => None,
+        }
+    }
+
+    /// Keeps a verified LaneQC its lane's owner sent.
+    fn take(&mut self, lane: [u8; 32], qc: &LaneQc) {
+        let n = qc.header().and_then(|h| h.block_number).unwrap_or_default();
+        let first = self.lanes.entry(lane).or_default().0;
+        if n >= first && n < first + 2 * BLOCKS_PER_LANE {
+            let qcs = self.qcs.entry(lane).or_default();
+            qcs.entry(n).or_insert_with(|| qc.clone());
         }
     }
 
@@ -445,7 +458,10 @@ struct Vote<'a> {
 
 /// The header `v` votes for.
 fn vote_header(v: &LaneVote) -> Option<&BlockHeader> {
-    v.lane_vote.as_ref()?.msg.as_ref()?.header.as_ref()
+    match &v.lane_qc {
+        Some(qc) => qc.header(),
+        None => v.lane_vote.as_ref()?.msg.as_ref()?.header.as_ref(),
+    }
 }
 
 fn other(e: impl ToString) -> Error {
@@ -1425,7 +1441,7 @@ impl Node {
         st.tips.clear();
         let index = st.epoch.index;
         for v in std::mem::take(&mut st.lane_votes) {
-            if let Some(header) = vote_header(&v) {
+            if let Some(header) = vote_header(&v).filter(|_| v.lane_qc.is_none()) {
                 let v = st.lanes.vote(header, index);
                 self.vote(st, v);
             }
@@ -1474,6 +1490,7 @@ impl Node {
         let v = LaneVote {
             lane_vote: None,
             tip_vote: Some(st.tips.vote(&self.seed, self.key, &st.epoch)),
+            lane_qc: None,
         };
         st.lane_votes = vec![v.clone()];
         let _ = self.lane_votes.send(v);
@@ -1532,8 +1549,35 @@ impl Node {
         };
         let weight = c.member(&signer).map_or(0, |m| m.weight);
         let vote = Vote { header, sig, vote };
-        st.tally
-            .push(lane, signer, weight, c.faulty() + 1, vote, hash);
+        let qc = (st.tally)
+            .push(lane, signer, weight, c.faulty() + 1, vote, hash)
+            .filter(|_| lane == self.key && giga::votes_to_owner())
+            .cloned();
+        if let Some(qc) = qc {
+            let v = LaneVote {
+                lane_vote: None,
+                tip_vote: None,
+                lane_qc: Some(qc),
+            };
+            st.lane_votes.push(v.clone());
+            let _ = self.lane_votes.send(v);
+        }
+    }
+
+    /// Takes the LaneQC a lane's owner formed from the votes sent to it.
+    fn take_lane_qc(&self, peer: [u8; 32], qc: &LaneQc) -> Result<()> {
+        let epoch = self.lock().epoch.clone();
+        let verified = verify_lane_qc(qc, &epoch);
+        let mut st = self.lock();
+        if st.epoch.index != epoch.index {
+            return Ok(());
+        }
+        match (verified, qc.header().and_then(lane_of)) {
+            (Ok(_), Some(lane)) => st.tally.take(lane, qc),
+            (Err(e), _) if e.is_bad_signature() => self.refuse(&mut st, peer, Signed::LaneVote)?,
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Writes the held `block` to disk, returning its header and what syncs
@@ -2017,6 +2061,9 @@ impl Node {
                 .tip_vote
                 .as_ref()
                 .map_or(Ok(()), |v| self.take_tip_vote(peer, v));
+        }
+        if let Some(qc) = &v.lane_qc {
+            return self.take_lane_qc(peer, qc);
         }
         let checked = self.check_lane_vote(v);
         let mut st = self.lock();
@@ -4290,6 +4337,7 @@ mod tests {
                 ..Default::default()
             }),
             tip_vote: None,
+            lane_qc: None,
         }
     }
 

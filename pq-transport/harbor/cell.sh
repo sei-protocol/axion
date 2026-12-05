@@ -16,16 +16,19 @@ while [ $# -gt 0 ]; do
     envs+=("$1"); shift
 done
 step_secs=${STEP_SECS:-120} accounts=${ACCOUNTS:-2000}
+# BIN holds the binaries; NET_FLAGS are more flags for `seth-pqload net`.
+bin=${BIN:-/data/bin}
+read -r -a net_flags <<<"${NET_FLAGS:-}"
 ctl=/data/ctl out=/data/results/$name.json
 mkdir -p "$ctl/bin" /data/results /data/presigned
 [ -f "$out" ] && { echo "$name: already measured"; exit 0; }
 pgrep -f "http.server 8000" >/dev/null || (cd "$ctl" && nohup python3 -m http.server 8000 >/data/http.log 2>&1 &)
 steps=$(awk -F, '{print NF}' <<<"$rates")
-cp /data/bin/seth-follow "$ctl/bin/seth-follow"
+cp $bin/seth-follow "$ctl/bin/seth-follow"
 rm -rf "$ctl/net"
-/data/bin/seth-pqload net --dir "$ctl/net" --validators "$n" --accounts $((1 + steps * accounts)) \
+$bin/seth-pqload net --dir "$ctl/net" --validators "$n" --accounts $((1 + steps * accounts)) \
     --auth "$auth" --consensus "$consensus" --base-port 26000 \
-    --hosts 'devin-pqt-v-{i}.devin-pqt' --follower-host devin-pqt-f-0.devin-pqt
+    --hosts 'devin-pqt-v-{i}.devin-pqt' --follower-host devin-pqt-f-0.devin-pqt "${net_flags[@]}"
 { echo "ID=$name-$(date +%s)"; printf '%s\n' "${envs[@]}"; } >"$ctl/cell.tmp"
 mv "$ctl/cell.tmp" "$ctl/cell.env"
 rpc() { curl -s -m 2 -H 'content-type: application/json' "http://$1:26001" \
@@ -38,16 +41,16 @@ for _ in $(seq 180); do
 done
 if [ $up = 0 ]; then echo "$name: the network did not start" >&2; exit 1; fi
 status=0
-/data/bin/seth-pqload run --dir "$ctl/net" --workload "$workload" --auth "$auth" --rates "$rates" \
+$bin/seth-pqload run --dir "$ctl/net" --workload "$workload" --auth "$auth" --rates "$rates" \
     --step-secs "$step_secs" --first-account 1 --accounts "$accounts" \
     --presigned /data/presigned --out "$out.tmp" "${extra[@]}" 2>"/data/results/$name.log" || status=$?
 if [ $status = 0 ]; then
-    python3 - "$out.tmp" "$out" "$name" "${envs[*]}" "$consensus" "$auth" <<'PY'
+    python3 - "$out.tmp" "$out" "$name" "${envs[*]}" "$consensus" "$auth" "$bin" "${NET_FLAGS:-}" <<'PY'
 import json, sys
-src, dst, name, envs, consensus, auth = sys.argv[1:]
+src, dst, name, envs, consensus, auth, bin, net_flags = sys.argv[1:]
 run = json.load(open(src))
-run.update(cell=name, node_env=envs.split(), consensus=consensus, auth=auth,
-           commit=open("/data/bin/COMMIT").read().strip())
+run.update(cell=name, node_env=envs.split(), consensus=consensus, auth=auth, net_flags=net_flags,
+           commit=open(bin + "/COMMIT").read().strip())
 json.dump(run, open(dst, "w"), indent=1)
 PY
     rm -f "$out.tmp"

@@ -12,9 +12,11 @@
 #   sip5-slh   this tree: SIP-5 SLH-DSA-SHA2-128s accounts and the same
 #              committee
 #   sip5-fn    this tree: SIP-5 FN-DSA-512 accounts and the same committee
-#   sip5-batch, sip5-slh-batch
-#              sip5 and sip5-slh whose makers sign what they send in each
-#              BATCH_MS under one signature
+#   sip5-87, sip5-slh192f
+#              this tree: ML-DSA-87 and SLH-DSA-SHA2-192f accounts
+#   sip5-batch, sip5-slh-batch, sip5-87-batch, sip5-slh192f-batch
+#              those whose makers sign what they send in each BATCH_MS
+#              under one signature
 #
 # Environment:
 #   SIZES         validators per network            (default "6 25")
@@ -135,6 +137,10 @@ for variant in $variants; do
         sip5-batch) auth=mldsa44 prefix=RATES batch=(--batch-ms "$batch_ms") ;;
         sip5-slh-batch) auth=slh128s prefix=SLH_RATES batch=(--batch-ms "$batch_ms") ;;
         sip5-fn) auth=fndsa512 prefix=RATES ;;
+        sip5-87) auth=mldsa87 prefix=RATES ;;
+        sip5-87-batch) auth=mldsa87 prefix=RATES batch=(--batch-ms "$batch_ms") ;;
+        sip5-slh192f) auth=slh192f prefix=SLH_RATES ;;
+        sip5-slh192f-batch) auth=slh192f prefix=SLH_RATES batch=(--batch-ms "$batch_ms") ;;
         *) echo "unknown variant $variant" >&2; exit 1 ;;
         esac
         consensus=$pq_consensus

@@ -38,7 +38,7 @@ use revm::{
 };
 use seth_evm_tx::DecodedTx;
 
-mod evm2;
+pub mod evm2;
 mod hooks;
 mod natives;
 pub mod pq;

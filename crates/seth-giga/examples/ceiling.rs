@@ -5,7 +5,8 @@
 //! dir holds `genesis.txt` and `txs.bin` from sei-load's offline generator.
 //! Generate CLOB orders with a 1,000,000 gas limit: a new slot costs 72,000
 //! gas, so at 200,000 each order runs out of gas.
-//! `SEQUENTIAL` runs without Block-STM and `MIN_GAS` overrides the gas floor.
+//! `SEQUENTIAL` runs without Block-STM, `EVM2` sequentially on evm2,
+//! `EVM2_BLOCK_STM` Block-STM on evm2, and `MIN_GAS` overrides the gas floor.
 //! `PIPELINE=n` seals each road on `n` more threads while the next executes;
 //! `seal` is the time sealing took, and `wait` the part of it execution
 //! waited on, which is also in `plan`.
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use alloy_primitives::{hex, keccak256, U256};
-use seth_blockstm::BlockStm;
+use seth_blockstm::{BlockStm, Interpreter};
 use seth_engine::{Engine, Sequential};
 use seth_executor::FlatState;
 use seth_giga::block::{
@@ -103,6 +104,9 @@ fn run(dir: &str, txs: &[Vec<u8>], road: usize, threads: usize, mut state: FlatS
     let mut block_stm = BlockStm::default();
     if let Some(g) = env::var("MIN_GAS").ok().and_then(|v| v.parse().ok()) {
         block_stm.min_gas = g;
+    }
+    if env::var_os("EVM2_BLOCK_STM").is_some() {
+        block_stm.interpreter = Interpreter::Evm2;
     }
     let engine: &dyn Engine = if env::var_os("EVM2").is_some() {
         &seth_engine::Evm2Sequential

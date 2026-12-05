@@ -1,0 +1,653 @@
+{
+  "app_hash_agreement": true,
+  "app_hash_checked_at": 4248,
+  "saturation": {
+    "batch": 1,
+    "copies_per_tx": 6.633213216628943,
+    "finality_p50_ms": 536.247049,
+    "finality_p99_ms": 2743.450569,
+    "follower_cores": 6.474004275152604,
+    "follower_keeps_up": true,
+    "follower_lag_blocks": [
+      0,
+      1
+    ],
+    "included": 1680000,
+    "included_per_sec": 13941.22349244721,
+    "offered_per_sec": 14000,
+    "outbound_mb_per_sec_per_validator": 38.94743295486683,
+    "receipts_sampled": 20,
+    "receipts_succeeded": 20,
+    "refusals": [],
+    "refused_by_rpc": 0,
+    "sent": 1680000,
+    "sent_by_stream_kind": {
+      "1": {
+        "bytes": 21450736781,
+        "bytes_per_tx": 12818.340641229657,
+        "msgs": 65298
+      },
+      "100": {
+        "bytes": 28050435252,
+        "bytes_per_tx": 16762.129798421338,
+        "msgs": 0
+      },
+      "101": {
+        "bytes": 28050797520,
+        "bytes_per_tx": 16762.346279313104,
+        "msgs": 0
+      },
+      "2": {
+        "bytes": 396735060,
+        "bytes_per_tx": 237.07741115462093,
+        "msgs": 80670
+      },
+      "3": {
+        "bytes": 75994689,
+        "bytes_per_tx": 45.41223084650131,
+        "msgs": 3180
+      },
+      "4": {
+        "bytes": 83372970,
+        "bytes_per_tx": 49.821278431686565,
+        "msgs": 17690
+      },
+      "5": {
+        "bytes": 510142204,
+        "bytes_per_tx": 304.8462443551939,
+        "msgs": 21814
+      },
+      "6": {
+        "bytes": 290224150,
+        "bytes_per_tx": 173.429568177187,
+        "msgs": 38325
+      },
+      "7": {
+        "bytes": 109027079,
+        "bytes_per_tx": 65.151432885892,
+        "msgs": 4130
+      },
+      "8": {
+        "bytes": 4223024329,
+        "bytes_per_tx": 2523.5573462105926,
+        "msgs": 26076
+      }
+    },
+    "sign_core_micros_per_tx": 681.7105398857144,
+    "signatures_checked_per_sec": 83857.93707887622,
+    "tx_bytes": 2527,
+    "validator_cores": 47.917761977005846,
+    "validator_cores_per_10k_tps": 34.37127451759578,
+    "validator_in_bytes_per_tx": {
+      "max": 2389.1879307367276,
+      "mean": 2360.5233444142937,
+      "min": 2335.9498518322425
+    },
+    "validator_out_bytes_per_tx": {
+      "max": 4958.228435899443,
+      "mean": 2791.2473269150214,
+      "min": 2290.785200075772
+    },
+    "verify_cores": 7.596786118023665,
+    "verify_wall_cores": 15.01613737615057,
+    "wire_bytes_counted_by": "sealed frames",
+    "wire_bytes_per_tx": 16762.129798421338
+  },
+  "step_secs": 120,
+  "steps": [
+    {
+      "batch": 1,
+      "copies_per_tx": 7.970296815105864,
+      "finality_p50_ms": 264.337419,
+      "finality_p99_ms": 501.231361,
+      "follower_cores": 1.738103211792597,
+      "follower_keeps_up": true,
+      "follower_lag_blocks": [
+        0,
+        1
+      ],
+      "included": 480000,
+      "included_per_sec": 3984.4737255630444,
+      "offered_per_sec": 4000,
+      "outbound_mb_per_sec_per_validator": 13.375174407404662,
+      "receipts_sampled": 20,
+      "receipts_succeeded": 20,
+      "refusals": [],
+      "refused_by_rpc": 0,
+      "sent": 480000,
+      "sent_by_stream_kind": {
+        "1": {
+          "bytes": 6386183405,
+          "bytes_per_tx": 13353.34410533491,
+          "msgs": 71590
+        },
+        "100": {
+          "bytes": 9632324016,
+          "bytes_per_tx": 20140.94005177252,
+          "msgs": 0
+        },
+        "101": {
+          "bytes": 9632298960,
+          "bytes_per_tx": 20140.88766032544,
+          "msgs": 0
+        },
+        "2": {
+          "bytes": 378506795,
+          "bytes_per_tx": 791.4479054712428,
+          "msgs": 76970
+        },
+        "3": {
+          "bytes": 75322470,
+          "bytes_per_tx": 157.49733400802097,
+          "msgs": 3152
+        },
+        "4": {
+          "bytes": 84878940,
+          "bytes_per_tx": 177.4796652768659,
+          "msgs": 18010
+        },
+        "5": {
+          "bytes": 519283429,
+          "bytes_per_tx": 1085.8082012186196,
+          "msgs": 22205
+        },
+        "6": {
+          "bytes": 294871760,
+          "bytes_per_tx": 616.5692133337236,
+          "msgs": 39055
+        },
+        "7": {
+          "bytes": 111863241,
+          "bytes_per_tx": 233.90313980671036,
+          "msgs": 4207
+        },
+        "8": {
+          "bytes": 1209608542,
+          "bytes_per_tx": 2529.2601339059815,
+          "msgs": 28616
+        }
+      },
+      "sign_core_micros_per_tx": 693.541688,
+      "signatures_checked_per_sec": 23961.713160361614,
+      "tx_bytes": 2527,
+      "validator_cores": 13.4874209828519,
+      "validator_cores_per_10k_tps": 33.84994333460185,
+      "validator_in_bytes_per_tx": {
+        "max": 2978.047732756782,
+        "mean": 2908.490810168825,
+        "min": 2885.146782199956
+      },
+      "validator_out_bytes_per_tx": {
+        "max": 5831.299038570109,
+        "mean": 3345.4365703006406,
+        "min": 2775.78836832927
+      },
+      "verify_cores": 2.1707189115501615,
+      "verify_wall_cores": 3.8747475438316865,
+      "wire_bytes_counted_by": "sealed frames",
+      "wire_bytes_per_tx": 20140.94005177252
+    },
+    {
+      "batch": 1,
+      "copies_per_tx": 7.3660158357538315,
+      "finality_p50_ms": 349.580128,
+      "finality_p99_ms": 604.842464,
+      "follower_cores": 2.6236218885406206,
+      "follower_keeps_up": true,
+      "follower_lag_blocks": [
+        0,
+        0
+      ],
+      "included": 720000,
+      "included_per_sec": 5983.652419256306,
+      "offered_per_sec": 6000,
+      "outbound_mb_per_sec_per_validator": 18.563206584761776,
+      "receipts_sampled": 20,
+      "receipts_succeeded": 20,
+      "refusals": [],
+      "refused_by_rpc": 0,
+      "sent": 720000,
+      "sent_by_stream_kind": {
+        "1": {
+          "bytes": 9438220055,
+          "bytes_per_tx": 13140.888896778622,
+          "msgs": 71575
+        },
+        "100": {
+          "bytes": 13369133052,
+          "bytes_per_tx": 18613.92201694993,
+          "msgs": 0
+        },
+        "101": {
+          "bytes": 13368729024,
+          "bytes_per_tx": 18613.35948640622,
+          "msgs": 0
+        },
+        "2": {
+          "bytes": 378636820,
+          "bytes_per_tx": 527.1782555243215,
+          "msgs": 76990
+        },
+        "3": {
+          "bytes": 76090581,
+          "bytes_per_tx": 105.94136025495905,
+          "msgs": 3184
+        },
+        "4": {
+          "bytes": 84951825,
+          "bytes_per_tx": 118.27892202112685,
+          "msgs": 18025
+        },
+        "5": {
+          "bytes": 519917552,
+          "bytes_per_tx": 723.8842436925065,
+          "msgs": 22232
+        },
+        "6": {
+          "bytes": 294909550,
+          "bytes_per_tx": 410.60428858044673,
+          "msgs": 39035
+        },
+        "7": {
+          "bytes": 111868428,
+          "bytes_per_tx": 155.75506555672044,
+          "msgs": 4207
+        },
+        "8": {
+          "bytes": 1819377886,
+          "bytes_per_tx": 2533.130454880241,
+          "msgs": 28606
+        }
+      },
+      "sign_core_micros_per_tx": 686.572906,
+      "signatures_checked_per_sec": 35959.09067780461,
+      "tx_bytes": 2527,
+      "validator_cores": 20.146370263262735,
+      "validator_cores_per_10k_tps": 33.66901827122953,
+      "validator_in_bytes_per_tx": {
+        "max": 2706.489977486415,
+        "mean": 2659.4159583310707,
+        "min": 2631.6864972787384
+      },
+      "validator_out_bytes_per_tx": {
+        "max": 5464.088834681782,
+        "mean": 3095.1283274369184,
+        "min": 2528.2143092840347
+      },
+      "verify_cores": 3.2575750178656926,
+      "verify_wall_cores": 5.953563921522643,
+      "wire_bytes_counted_by": "sealed frames",
+      "wire_bytes_per_tx": 18613.92201694993
+    },
+    {
+      "batch": 1,
+      "copies_per_tx": 7.073089598037094,
+      "finality_p50_ms": 338.370344,
+      "finality_p99_ms": 685.773722,
+      "follower_cores": 3.557646960604727,
+      "follower_keeps_up": true,
+      "follower_lag_blocks": [
+        0,
+        1
+      ],
+      "included": 960000,
+      "included_per_sec": 7959.966388777508,
+      "offered_per_sec": 8000,
+      "outbound_mb_per_sec_per_validator": 23.71233844342129,
+      "receipts_sampled": 20,
+      "receipts_succeeded": 20,
+      "refusals": [],
+      "refused_by_rpc": 0,
+      "sent": 960000,
+      "sent_by_stream_kind": {
+        "1": {
+          "bytes": 12445622155,
+          "bytes_per_tx": 13026.268053484051,
+          "msgs": 71090
+        },
+        "100": {
+          "bytes": 17076977352,
+          "bytes_per_tx": 17873.697414239738,
+          "msgs": 0
+        },
+        "101": {
+          "bytes": 17077876236,
+          "bytes_per_tx": 17874.638235340295,
+          "msgs": 0
+        },
+        "2": {
+          "bytes": 382423680,
+          "bytes_per_tx": 400.2655153465735,
+          "msgs": 77760
+        },
+        "3": {
+          "bytes": 77118160,
+          "bytes_per_tx": 80.7160792317555,
+          "msgs": 3227
+        },
+        "4": {
+          "bytes": 85116780,
+          "bytes_per_tx": 89.08787188947328,
+          "msgs": 18060
+        },
+        "5": {
+          "bytes": 520899764,
+          "bytes_per_tx": 545.2021498286103,
+          "msgs": 22274
+        },
+        "6": {
+          "bytes": 295355550,
+          "bytes_per_tx": 309.13525394457963,
+          "msgs": 39090
+        },
+        "7": {
+          "bytes": 111952582,
+          "bytes_per_tx": 117.17568830625115,
+          "msgs": 4214
+        },
+        "8": {
+          "bytes": 2443040249,
+          "bytes_per_tx": 2557.019388230369,
+          "msgs": 28720
+        }
+      },
+      "sign_core_micros_per_tx": 684.851356,
+      "signatures_checked_per_sec": 47941.74637250545,
+      "tx_bytes": 2527,
+      "validator_cores": 27.00335856815332,
+      "validator_cores_per_10k_tps": 33.92396054112045,
+      "validator_in_bytes_per_tx": {
+        "max": 2566.95770782636,
+        "mean": 2539.8758646675565,
+        "min": 2526.6236910275534
+      },
+      "validator_out_bytes_per_tx": {
+        "max": 5299.562213674542,
+        "mean": 2973.94187298846,
+        "min": 2451.548134076458
+      },
+      "verify_cores": 4.343097457476133,
+      "verify_wall_cores": 8.047422761879348,
+      "wire_bytes_counted_by": "sealed frames",
+      "wire_bytes_per_tx": 17873.697414239738
+    },
+    {
+      "batch": 1,
+      "copies_per_tx": 6.841877696172126,
+      "finality_p50_ms": 362.201591,
+      "finality_p99_ms": 1333.611966,
+      "follower_cores": 4.45971952295696,
+      "follower_keeps_up": true,
+      "follower_lag_blocks": [
+        0,
+        1
+      ],
+      "included": 1200000,
+      "included_per_sec": 9954.057981539041,
+      "offered_per_sec": 10000,
+      "outbound_mb_per_sec_per_validator": 28.68332305042971,
+      "receipts_sampled": 20,
+      "receipts_succeeded": 20,
+      "refusals": [],
+      "refused_by_rpc": 0,
+      "sent": 1200000,
+      "sent_by_stream_kind": {
+        "1": {
+          "bytes": 15400550485,
+          "bytes_per_tx": 12890.769271011202,
+          "msgs": 69180
+        },
+        "100": {
+          "bytes": 20655606816,
+          "bytes_per_tx": 17289.424938226963,
+          "msgs": 0
+        },
+        "101": {
+          "bytes": 20656542240,
+          "bytes_per_tx": 17290.20791900199,
+          "msgs": 0
+        },
+        "2": {
+          "bytes": 383063020,
+          "bytes_per_tx": 320.63639620455746,
+          "msgs": 77890
+        },
+        "3": {
+          "bytes": 76831479,
+          "bytes_per_tx": 64.31048484300608,
+          "msgs": 3215
+        },
+        "4": {
+          "bytes": 84456960,
+          "bytes_per_tx": 70.69326422788725,
+          "msgs": 17920
+        },
+        "5": {
+          "bytes": 516666898,
+          "bytes_per_tx": 432.4672535942198,
+          "msgs": 22093
+        },
+        "6": {
+          "bytes": 293214525,
+          "bytes_per_tx": 245.43023915707425,
+          "msgs": 38800
+        },
+        "7": {
+          "bytes": 110818771,
+          "bytes_per_tx": 92.75897048286761,
+          "msgs": 4179
+        },
+        "8": {
+          "bytes": 3012552490,
+          "bytes_per_tx": 2521.6059064397973,
+          "msgs": 27644
+        }
+      },
+      "sign_core_micros_per_tx": 682.34964504,
+      "signatures_checked_per_sec": 59945.817464094536,
+      "tx_bytes": 2527,
+      "validator_cores": 33.805417187282146,
+      "validator_cores_per_10k_tps": 33.96144291099994,
+      "validator_in_bytes_per_tx": {
+        "max": 2478.100072319653,
+        "mean": 2446.59864099319,
+        "min": 2423.306273729886
+      },
+      "validator_out_bytes_per_tx": {
+        "max": 5109.47300066293,
+        "mean": 2877.770103859057,
+        "min": 2288.07867775568
+      },
+      "verify_cores": 5.430559942304233,
+      "verify_wall_cores": 10.272033949465182,
+      "wire_bytes_counted_by": "sealed frames",
+      "wire_bytes_per_tx": 17289.424938226963
+    },
+    {
+      "batch": 1,
+      "copies_per_tx": 6.727446280995835,
+      "finality_p50_ms": 429.523917,
+      "finality_p99_ms": 1806.901433,
+      "follower_cores": 5.284106269041667,
+      "follower_keeps_up": true,
+      "follower_lag_blocks": [
+        0,
+        0
+      ],
+      "included": 1440000,
+      "included_per_sec": 11955.959049531075,
+      "offered_per_sec": 12000,
+      "outbound_mb_per_sec_per_validator": 33.875728926556754,
+      "receipts_sampled": 20,
+      "receipts_succeeded": 20,
+      "refusals": [],
+      "refused_by_rpc": 0,
+      "sent": 1440000,
+      "sent_by_stream_kind": {
+        "1": {
+          "bytes": 18455346595,
+          "bytes_per_tx": 12860.841820539748,
+          "msgs": 69525
+        },
+        "100": {
+          "bytes": 24395419440,
+          "bytes_per_tx": 17000.256752076475,
+          "msgs": 0
+        },
+        "101": {
+          "bytes": 24397163964,
+          "bytes_per_tx": 17001.472445702206,
+          "msgs": 0
+        },
+        "2": {
+          "bytes": 390390840,
+          "bytes_per_tx": 272.0487971105287,
+          "msgs": 79380
+        },
+        "3": {
+          "bytes": 75612419,
+          "bytes_per_tx": 52.691471028283566,
+          "msgs": 3164
+        },
+        "4": {
+          "bytes": 84292005,
+          "bytes_per_tx": 58.739950369441736,
+          "msgs": 17885
+        },
+        "5": {
+          "bytes": 515708072,
+          "bytes_per_tx": 359.377696074503,
+          "msgs": 22052
+        },
+        "6": {
+          "bytes": 292935625,
+          "bytes_per_tx": 204.1358972768698,
+          "msgs": 38680
+        },
+        "7": {
+          "bytes": 110691679,
+          "bytes_per_tx": 77.13689727477922,
+          "msgs": 4172
+        },
+        "8": {
+          "bytes": 3618724603,
+          "bytes_per_tx": 2521.7540332668295,
+          "msgs": 27750
+        }
+      },
+      "sign_core_micros_per_tx": 682.0663957999999,
+      "signatures_checked_per_sec": 71856.63837188849,
+      "tx_bytes": 2527,
+      "validator_cores": 40.197349990432144,
+      "validator_cores_per_10k_tps": 33.621184067211004,
+      "validator_in_bytes_per_tx": {
+        "max": 2419.1684756059744,
+        "mean": 2399.752420029784,
+        "min": 2380.1324150541845
+      },
+      "validator_out_bytes_per_tx": {
+        "max": 5105.427969140134,
+        "mean": 2830.288389640997,
+        "min": 2267.877550081777
+      },
+      "verify_cores": 6.509574786677122,
+      "verify_wall_cores": 12.557045010213944,
+      "wire_bytes_counted_by": "sealed frames",
+      "wire_bytes_per_tx": 17000.256752076475
+    },
+    {
+      "batch": 1,
+      "copies_per_tx": 6.633213216628943,
+      "finality_p50_ms": 536.247049,
+      "finality_p99_ms": 2743.450569,
+      "follower_cores": 6.474004275152604,
+      "follower_keeps_up": true,
+      "follower_lag_blocks": [
+        0,
+        1
+      ],
+      "included": 1680000,
+      "included_per_sec": 13941.22349244721,
+      "offered_per_sec": 14000,
+      "outbound_mb_per_sec_per_validator": 38.94743295486683,
+      "receipts_sampled": 20,
+      "receipts_succeeded": 20,
+      "refusals": [],
+      "refused_by_rpc": 0,
+      "sent": 1680000,
+      "sent_by_stream_kind": {
+        "1": {
+          "bytes": 21450736781,
+          "bytes_per_tx": 12818.340641229657,
+          "msgs": 65298
+        },
+        "100": {
+          "bytes": 28050435252,
+          "bytes_per_tx": 16762.129798421338,
+          "msgs": 0
+        },
+        "101": {
+          "bytes": 28050797520,
+          "bytes_per_tx": 16762.346279313104,
+          "msgs": 0
+        },
+        "2": {
+          "bytes": 396735060,
+          "bytes_per_tx": 237.07741115462093,
+          "msgs": 80670
+        },
+        "3": {
+          "bytes": 75994689,
+          "bytes_per_tx": 45.41223084650131,
+          "msgs": 3180
+        },
+        "4": {
+          "bytes": 83372970,
+          "bytes_per_tx": 49.821278431686565,
+          "msgs": 17690
+        },
+        "5": {
+          "bytes": 510142204,
+          "bytes_per_tx": 304.8462443551939,
+          "msgs": 21814
+        },
+        "6": {
+          "bytes": 290224150,
+          "bytes_per_tx": 173.429568177187,
+          "msgs": 38325
+        },
+        "7": {
+          "bytes": 109027079,
+          "bytes_per_tx": 65.151432885892,
+          "msgs": 4130
+        },
+        "8": {
+          "bytes": 4223024329,
+          "bytes_per_tx": 2523.5573462105926,
+          "msgs": 26076
+        }
+      },
+      "sign_core_micros_per_tx": 681.7105398857144,
+      "signatures_checked_per_sec": 83857.93707887622,
+      "tx_bytes": 2527,
+      "validator_cores": 47.917761977005846,
+      "validator_cores_per_10k_tps": 34.37127451759578,
+      "validator_in_bytes_per_tx": {
+        "max": 2389.1879307367276,
+        "mean": 2360.5233444142937,
+        "min": 2335.9498518322425
+      },
+      "validator_out_bytes_per_tx": {
+        "max": 4958.228435899443,
+        "mean": 2791.2473269150214,
+        "min": 2290.785200075772
+      },
+      "verify_cores": 7.596786118023665,
+      "verify_wall_cores": 15.01613737615057,
+      "wire_bytes_counted_by": "sealed frames",
+      "wire_bytes_per_tx": 16762.129798421338
+    }
+  ],
+  "validators": 6,
+  "workload": "clob"
+}

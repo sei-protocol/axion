@@ -1,0 +1,22 @@
+Harbor results (EKS harbor, eu-central-1, c7i.24xlarge, one network per pod).
+One file per network: <variant>-<validators>-<workload>.json, as written by
+scripts/pq-race.sh. STEP_SECS=120 ACCOUNTS=5000 throughout.
+
+n6/                 N=6 matrix, noop erc20 clob
+                    RATES="4000 6000 8000 10000 12000 14000"
+                    RATES_sip5_fetch="2000 3000 4000 5000 6000 8000"
+                    RATES_sip5_fn, _b16, _b64="6000 9000 12000 15000 18000 21000"
+                    RATES_tree_classical="8000 12000 16000 20000 24000 28000"
+                    SLH_RATES="250 500 1000 1500"
+                    RATES_sip5_slh_b16, _b64="2000 4000 6000 8000 10000 12000"
+n6-knee/            higher steps for sip5, sip5-fn, sip5-b16
+                    noop: sip5 16000-24000, sip5-fn and sip5-b16 24000-40000
+                    erc20 clob: sip5 8000-16000, sip5-fn and sip5-b16 16000-32000
+                    sip5-b16-6-noop.json is the network whose AppHash disagreed
+n6-batch16-repeat/  sip5-b16 noop 32000 36000 40000 again, agreed
+n6-slh/             sip5-slh noop 2000-5000, sip5-slh-b64 noop 16000-28000
+committee/          SIZES="6 12 25 50", noop, sip5 sip5-ed sip5-ed-fetch tree-classical
+                    6 and 12: 1000 2000 4000 8000; 25: 500 1000 2000 (sip5 250 500 1000);
+                    50: 250 500 1000 (sip5 100 200 400)
+classical/          VARIANTS=classical on Seth main, erc20 noop, 4000-16000,
+                    before = bed211f, after = e58aa7d, two networks each

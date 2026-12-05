@@ -878,8 +878,9 @@ impl<'a, S> Block<'a, S> {
         Ok(())
     }
 
-    /// Takes a commitment a lane ordered into the set in waiting.
-    pub fn commit<E>(&mut self, commit: &Commit) -> Result<Result<(), Reject>, E>
+    /// Takes a commitment a lane ordered into the set in waiting, and
+    /// returns the session it waits in.
+    pub fn commit<E>(&mut self, commit: &Commit) -> Result<Result<u32, Reject>, E>
     where
         S: Slots<E>,
     {
@@ -933,7 +934,7 @@ impl<'a, S> Block<'a, S> {
         row[28..].copy_from_slice(&seq.to_be_bytes());
         self.writes
             .insert(queue_slot(self.height, queued), U256::from_be_bytes(row));
-        Ok(Ok(()))
+        Ok(Ok(sid))
     }
 
     /// Checks a reveal and, if it is valid, advances its session's anchor
@@ -1121,7 +1122,10 @@ mod tests {
         ) -> (Vec<Result<(), Reject>>, Vec<Ran>) {
             let Ok(mut block) = Block::new(spec, CHAIN, height, self);
             let revealed = reveals.iter().map(|r| block.reveal(r).unwrap()).collect();
-            let committed = commits.iter().map(|c| block.commit(c).unwrap()).collect();
+            let committed = commits
+                .iter()
+                .map(|c| block.commit(c).unwrap().map(|_| ()))
+                .collect();
             self.apply(block.into_writes());
             (committed, revealed)
         }

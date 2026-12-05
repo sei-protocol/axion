@@ -1,5 +1,5 @@
 //! The wallets of a session load. A wallet commits to a transaction when it
-//! is due, reveals what it committed once the follower shows the
+//! is due, reveals what it committed once its validator shows the
 //! commitments final, and opens a new session when the last is used up or
 //! too old. Nothing is made ahead of its time: a commitment costs a wallet
 //! three hashes.
@@ -182,7 +182,9 @@ impl D2 {
             if started.elapsed() > Duration::from_secs(900) {
                 return Err("the sessions did not open".into());
             }
-            d2.poll_once().await?;
+            for validator in 0..d2.net.validators.len() {
+                d2.poll_once(validator).await?;
+            }
             tokio::time::sleep(POLL).await;
         }
         let sent = d2.begin(Arc::default());
@@ -240,19 +242,33 @@ impl D2 {
         self.pump(index, &mut wallet, Instant::now());
     }
 
-    /// Reads from the follower what became of the wallets' commitments,
+    /// Reads from the validators what became of the wallets' commitments,
     /// reveals and sessions, until `stop`.
     pub async fn poll(self: Arc<Self>, stop: Arc<AtomicU64>) -> Result<(), String> {
-        while stop.load(Relaxed) == 0 {
-            self.poll_once().await?;
-            tokio::time::sleep(POLL).await;
+        let polls = (0..self.net.validators.len()).map(|validator| {
+            let (d2, stop) = (self.clone(), stop.clone());
+            tokio::spawn(async move {
+                while stop.load(Relaxed) == 0 {
+                    d2.poll_once(validator).await?;
+                    tokio::time::sleep(POLL).await;
+                }
+                Ok::<(), String>(())
+            })
+        });
+        for poll in polls.collect::<Vec<_>>() {
+            poll.await.map_err(|e| e.to_string())??;
         }
         Ok(())
     }
 
-    async fn poll_once(self: &Arc<Self>) -> Result<(), String> {
+    /// Each wallet asks the validator that takes its transactions, so what
+    /// it then sends is checked against a state at least as late.
+    async fn poll_once(self: &Arc<Self>, validator: usize) -> Result<(), String> {
         let mut asked = Vec::new();
         for (index, wallet) in self.wallets.iter().enumerate() {
+            if self.net.owner[index] != validator {
+                continue;
+            }
             let wallet = lock(wallet);
             if wallet.items.is_empty() && wallet.state == State::Live {
                 continue;
@@ -261,13 +277,14 @@ impl D2 {
             let seqs: Vec<u32> = wallet.items.iter().filter(waiting).map(|i| i.seq).collect();
             asked.push((index, seqs));
         }
+        let validator = &self.net.validators[validator];
         for chunk in asked.chunks(400) {
             let pairs = chunk
                 .iter()
                 .map(|(index, seqs)| json!([hexed(&self.accounts[*index].address[..]), seqs]));
             let pairs = json!(pairs.collect::<Vec<_>>());
             RPC_BYTES.fetch_add(pairs.to_string().len() as u64, Relaxed);
-            let found = ask(&self.net.follower, "sei_getSessionPending", vec![pairs]).await?;
+            let found = ask(validator, "sei_getSessionPending", vec![pairs]).await?;
             let now = Instant::now();
             let sent = self.sent();
             for ((index, seqs), found) in chunk.iter().zip(found.as_array().into_iter().flatten()) {

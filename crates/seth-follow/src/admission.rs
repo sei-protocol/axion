@@ -468,7 +468,7 @@ pub struct Gate {
 /// The commitments this node took for its lane of late, so that it carries
 /// one a sender and sequence number before the first is in the state.
 #[derive(Default)]
-struct Committed(Mutex<HashMap<(Address, u32), u64>>);
+struct Committed(Mutex<HashMap<(Address, u32, u32), u64>>);
 
 static COMMITTED: LazyLock<Committed> = LazyLock::new(Committed::default);
 
@@ -476,17 +476,18 @@ impl Committed {
     /// How many blocks a commitment taken is remembered for.
     const KEPT: u64 = 64;
 
-    /// Whether this is the first commitment of `sender` to `seq` taken
-    /// since the block before `next`, less [`Self::KEPT`].
-    fn first(&self, sender: Address, seq: u32, next: u64) -> bool {
+    /// Whether this is the first commitment of `sender` to `seq` of its
+    /// session `sid` taken since the block before `next`, less
+    /// [`Self::KEPT`].
+    fn first(&self, sender: Address, sid: u32, seq: u32, next: u64) -> bool {
         let mut taken = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if taken.len() >= 1 << 20 {
             taken.retain(|_, at| *at + Self::KEPT > next);
         }
-        match taken.get(&(sender, seq)) {
+        match taken.get(&(sender, sid, seq)) {
             Some(at) if *at + Self::KEPT > next => false,
             _ => {
-                taken.insert((sender, seq), next);
+                taken.insert((sender, sid, seq), next);
                 true
             }
         }
@@ -781,10 +782,10 @@ impl Gate {
                     ..**commit
                 };
                 let taken = block.commit(&commit);
-                taken
+                let sid = taken
                     .map_err(|_| "reading the state database")?
                     .map_err(refused)?;
-                if !COMMITTED.first(commit.sender, commit.seq, view.next) {
+                if !COMMITTED.first(commit.sender, sid, commit.seq, view.next) {
                     return Err(refused(session::Reject::Duplicate));
                 }
                 raw.truncate(session::COMMIT_LEN);
@@ -1469,5 +1470,15 @@ mod tests {
         assert_eq!(balance(&absent(3), Address::ZERO), U256::ZERO);
         assert_eq!(balance(&absent(4), SENDER), U256::from(1) << 200);
         assert_eq!(balance(&view(4, Some(0)), SENDER), U256::ZERO);
+    }
+
+    #[test]
+    fn takes_a_number_once_a_session() {
+        let (taken, sender) = (Committed::default(), Address::repeat_byte(7));
+        assert!(taken.first(sender, 1, 1, 10));
+        assert!(!taken.first(sender, 1, 1, 11));
+        // A new anchor starts the numbers over.
+        assert!(taken.first(sender, 2, 1, 11));
+        assert!(taken.first(sender, 1, 1, 10 + Committed::KEPT));
     }
 }

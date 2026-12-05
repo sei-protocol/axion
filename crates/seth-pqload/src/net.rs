@@ -57,7 +57,8 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
     };
 
     // With `--hosts`, node `i` runs on the host named by the pattern with
-    // `{i}` replaced (the follower's is `f`), and all use the base ports.
+    // `{i}` replaced, the follower on `--follower-host`, and all use the
+    // base ports.
     let hosts = flags.get("hosts").copied();
     let host = |i: &str| hosts.map_or("127.0.0.1".to_owned(), |h| h.replace("{i}", i));
     let mut members = Vec::new();
@@ -92,7 +93,7 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         } else {
             10 * validators as u16
         };
-    let at = host("f");
+    let at = flags.get("follower-host").map_or_else(|| host("f"), |h| (*h).to_owned());
     fs::create_dir_all(dir.join("follower")).map_err(io)?;
     writeln!(nodes, "follower\t{port}\t{}\t{}\t{at}", port + 1, port + 2).unwrap();
     fs::write(dir.join("nodes.tsv"), nodes).map_err(io)?;

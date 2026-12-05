@@ -1,0 +1,1 @@
+seth-pqload: eth_sendRawTransaction: ErrorObject { code: ServerError(-32000), message: "transaction gas limit too high (cap: 16777216, tx: 19824824)", data: None }

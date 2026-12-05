@@ -1,0 +1,384 @@
+{
+ "app_hash_agreement": true,
+ "app_hash_checked_at": 33,
+ "batch_ms": 0,
+ "maker_rate": 1,
+ "maker_share_pct": 0,
+ "saturation": {
+  "app_hash_agreement": true,
+  "app_hash_checked_at": 20,
+  "committee_sign_cores_per_validator": 0.050769978338911836,
+  "committee_sign_ms": 15.078980120181853,
+  "committee_signs_per_sec_per_validator": 3.3669371492148077,
+  "committee_verifies_per_sec_per_validator": 61.80482671710478,
+  "committee_verify_cores_per_validator": 0.05463256154449154,
+  "committee_verify_ms": 0.8839529927744578,
+  "finality_p50_ms": 4026.867761,
+  "finality_p99_ms": 6431.867761,
+  "follower_cores": 0.21846157723458398,
+  "follower_keeps_up": true,
+  "follower_lag_blocks": [
+   0,
+   0
+  ],
+  "included": 8375,
+  "included_per_sec": 139.34620787049818,
+  "makers": 0,
+  "offered_per_sec": 2000,
+  "outbound_mb_per_sec_per_validator": null,
+  "receipts_sampled": 5,
+  "receipts_succeeded": 5,
+  "refusals": [],
+  "refused_by_rpc": 0,
+  "roads": [
+   19,
+   20
+  ],
+  "sent": 120000,
+  "sent_by_stream_kind": {
+   "1": {
+    "bytes": 8097302666,
+    "bytes_per_tx": 966842.1093731343,
+    "msgs": 24959
+   },
+   "2": {
+    "bytes": 1216360896,
+    "bytes_per_tx": 145237.12191044775,
+    "msgs": 33168
+   },
+   "3": {
+    "bytes": 730914600,
+    "bytes_per_tx": 87273.38507462687,
+    "msgs": 1200
+   },
+   "4": {
+    "bytes": 129565248,
+    "bytes_per_tx": 15470.477373134328,
+    "msgs": 3624
+   },
+   "5": {
+    "bytes": 3059663092,
+    "bytes_per_tx": 365332.90650746267,
+    "msgs": 5066
+   },
+   "6": {
+    "bytes": 14940609096,
+    "bytes_per_tx": 1783953.3248955223,
+    "msgs": 50568
+   },
+   "7": {
+    "bytes": 623547076,
+    "bytes_per_tx": 74453.38220895523,
+    "msgs": 1084
+   },
+   "8": {
+    "bytes": 863500318,
+    "bytes_per_tx": 103104.51558208955,
+    "msgs": 6284
+   }
+  },
+  "signatures": 120000,
+  "signatures_checked_per_sec": 23952.207192095048,
+  "tx_bytes": 2491,
+  "txs_per_signature": 1.0,
+  "validator_cores": 8.12217848764924,
+  "validator_cores_per_10k_tps": 582.8776119402985,
+  "verify_cores": 0.904229354591657,
+  "verify_wall_cores": 1.199631248990315,
+  "wire_bytes_per_tx": null,
+  "written_bytes": 29726875896,
+  "written_bytes_per_tx": 3549477.718925373,
+  "written_mb_per_sec_per_validator": [
+   19.784250402123067,
+   15.178035484738915,
+   24.49286225928611
+  ]
+ },
+ "step_secs": 60,
+ "steps": [
+  {
+   "app_hash_agreement": true,
+   "app_hash_checked_at": 19,
+   "committee_sign_cores_per_validator": 0.057981174840713946,
+   "committee_sign_ms": 14.814378267914893,
+   "committee_signs_per_sec_per_validator": 3.913844630678162,
+   "committee_verifies_per_sec_per_validator": 82.6870460527274,
+   "committee_verify_cores_per_validator": 0.0718507688863052,
+   "committee_verify_ms": 0.8689483095149853,
+   "finality_p50_ms": 650.851315,
+   "finality_p99_ms": 870.8070260000001,
+   "follower_cores": 0.01765393748305894,
+   "follower_keeps_up": true,
+   "follower_lag_blocks": [
+    0,
+    0
+   ],
+   "included": 1511,
+   "included_per_sec": 25.165188242360436,
+   "makers": 0,
+   "offered_per_sec": 2000,
+   "outbound_mb_per_sec_per_validator": null,
+   "receipts_sampled": 20,
+   "receipts_succeeded": 20,
+   "refusals": [
+    "unauthorized: SIP-5 transaction before H_reg",
+    "bad nonce: got 2, want 0"
+   ],
+   "refused_by_rpc": 178,
+   "roads": [
+    15,
+    19
+   ],
+   "sent": 120000,
+   "sent_by_stream_kind": {
+    "1": {
+     "bytes": 1715377085,
+     "bytes_per_tx": 1135259.4870946393,
+     "msgs": 36371
+    },
+    "2": {
+     "bytes": 1608053987,
+     "bytes_per_tx": 1064231.6260754468,
+     "msgs": 43988
+    },
+    "3": {
+     "bytes": 1723741058,
+     "bytes_per_tx": 1140794.8762409,
+     "msgs": 2859
+    },
+    "4": {
+     "bytes": 151087952,
+     "bytes_per_tx": 99992.02647253475,
+     "msgs": 4255
+    },
+    "5": {
+     "bytes": 1839440340,
+     "bytes_per_tx": 1217366.2078093977,
+     "msgs": 3060
+    },
+    "6": {
+     "bytes": 14672616008,
+     "bytes_per_tx": 9710533.426869623,
+     "msgs": 57985
+    },
+    "7": {
+     "bytes": 1420348798,
+     "bytes_per_tx": 940005.8226340172,
+     "msgs": 2602
+    },
+    "8": {
+     "bytes": 42616144,
+     "bytes_per_tx": 28203.933818663136,
+     "msgs": 7296
+    }
+   },
+   "signatures": 120000,
+   "signatures_checked_per_sec": 2990.9267574482456,
+   "tx_bytes": 2491,
+   "txs_per_signature": 1.0,
+   "validator_cores": 6.284635197388955,
+   "validator_cores_per_10k_tps": 2497.3527465254797,
+   "verify_cores": 0.11291167239113169,
+   "verify_wall_cores": 0.15994401700327693,
+   "wire_bytes_per_tx": null,
+   "written_bytes": 23214248313,
+   "written_bytes_per_tx": 15363499.8762409,
+   "written_mb_per_sec_per_validator": [
+    15.46501465788334,
+    14.20641263413512,
+    17.516023341248776
+   ]
+  },
+  {
+   "app_hash_agreement": true,
+   "app_hash_checked_at": 20,
+   "committee_sign_cores_per_validator": 0.050769978338911836,
+   "committee_sign_ms": 15.078980120181853,
+   "committee_signs_per_sec_per_validator": 3.3669371492148077,
+   "committee_verifies_per_sec_per_validator": 61.80482671710478,
+   "committee_verify_cores_per_validator": 0.05463256154449154,
+   "committee_verify_ms": 0.8839529927744578,
+   "finality_p50_ms": 4026.867761,
+   "finality_p99_ms": 6431.867761,
+   "follower_cores": 0.21846157723458398,
+   "follower_keeps_up": true,
+   "follower_lag_blocks": [
+    0,
+    0
+   ],
+   "included": 8375,
+   "included_per_sec": 139.34620787049818,
+   "makers": 0,
+   "offered_per_sec": 2000,
+   "outbound_mb_per_sec_per_validator": null,
+   "receipts_sampled": 5,
+   "receipts_succeeded": 5,
+   "refusals": [],
+   "refused_by_rpc": 0,
+   "roads": [
+    19,
+    20
+   ],
+   "sent": 120000,
+   "sent_by_stream_kind": {
+    "1": {
+     "bytes": 8097302666,
+     "bytes_per_tx": 966842.1093731343,
+     "msgs": 24959
+    },
+    "2": {
+     "bytes": 1216360896,
+     "bytes_per_tx": 145237.12191044775,
+     "msgs": 33168
+    },
+    "3": {
+     "bytes": 730914600,
+     "bytes_per_tx": 87273.38507462687,
+     "msgs": 1200
+    },
+    "4": {
+     "bytes": 129565248,
+     "bytes_per_tx": 15470.477373134328,
+     "msgs": 3624
+    },
+    "5": {
+     "bytes": 3059663092,
+     "bytes_per_tx": 365332.90650746267,
+     "msgs": 5066
+    },
+    "6": {
+     "bytes": 14940609096,
+     "bytes_per_tx": 1783953.3248955223,
+     "msgs": 50568
+    },
+    "7": {
+     "bytes": 623547076,
+     "bytes_per_tx": 74453.38220895523,
+     "msgs": 1084
+    },
+    "8": {
+     "bytes": 863500318,
+     "bytes_per_tx": 103104.51558208955,
+     "msgs": 6284
+    }
+   },
+   "signatures": 120000,
+   "signatures_checked_per_sec": 23952.207192095048,
+   "tx_bytes": 2491,
+   "txs_per_signature": 1.0,
+   "validator_cores": 8.12217848764924,
+   "validator_cores_per_10k_tps": 582.8776119402985,
+   "verify_cores": 0.904229354591657,
+   "verify_wall_cores": 1.199631248990315,
+   "wire_bytes_per_tx": null,
+   "written_bytes": 29726875896,
+   "written_bytes_per_tx": 3549477.718925373,
+   "written_mb_per_sec_per_validator": [
+    19.784250402123067,
+    15.178035484738915,
+    24.49286225928611
+   ]
+  },
+  {
+   "app_hash_agreement": true,
+   "app_hash_checked_at": 33,
+   "committee_sign_cores_per_validator": 0.07864895728999084,
+   "committee_sign_ms": 15.406010859417835,
+   "committee_signs_per_sec_per_validator": 5.105082555612507,
+   "committee_verifies_per_sec_per_validator": 103.57566790026931,
+   "committee_verify_cores_per_validator": 0.09237220837153955,
+   "committee_verify_ms": 0.8918330940475584,
+   "finality_p50_ms": null,
+   "finality_p99_ms": null,
+   "follower_cores": 0.012827677743837711,
+   "follower_keeps_up": true,
+   "follower_lag_blocks": [
+    0,
+    5
+   ],
+   "included": 0,
+   "included_per_sec": 0.0,
+   "makers": 0,
+   "offered_per_sec": 2000,
+   "outbound_mb_per_sec_per_validator": null,
+   "receipts_sampled": 0,
+   "receipts_succeeded": 0,
+   "refusals": [],
+   "refused_by_rpc": 0,
+   "roads": [
+    20,
+    38
+   ],
+   "sent": 120000,
+   "sent_by_stream_kind": {
+    "1": {
+     "bytes": 15716227680,
+     "bytes_per_tx": null,
+     "msgs": 42720
+    },
+    "2": {
+     "bytes": 2812596624,
+     "bytes_per_tx": null,
+     "msgs": 76656
+    },
+    "3": {
+     "bytes": 729116502,
+     "bytes_per_tx": null,
+     "msgs": 1197
+    },
+    "4": {
+     "bytes": 175041792,
+     "bytes_per_tx": null,
+     "msgs": 4896
+    },
+    "5": {
+     "bytes": 1975425356,
+     "bytes_per_tx": null,
+     "msgs": 3280
+    },
+    "6": {
+     "bytes": 15191155848,
+     "bytes_per_tx": null,
+     "msgs": 50592
+    },
+    "7": {
+     "bytes": 633450729,
+     "bytes_per_tx": null,
+     "msgs": 1025
+    },
+    "8": {
+     "bytes": 88559073,
+     "bytes_per_tx": null,
+     "msgs": 1264
+    }
+   },
+   "signatures": 120000,
+   "signatures_checked_per_sec": 55864.86976084817,
+   "tx_bytes": 2491,
+   "txs_per_signature": 1.0,
+   "validator_cores": 15.682585711320144,
+   "validator_cores_per_10k_tps": null,
+   "verify_cores": 2.1089770442896834,
+   "verify_wall_cores": 3.0053416255496037,
+   "wire_bytes_per_tx": null,
+   "written_bytes": 37391928071,
+   "written_bytes_per_tx": null,
+   "written_mb_per_sec_per_validator": [
+    24.916966416392075,
+    19.897996064139445,
+    28.812955901211446
+   ]
+  }
+ ],
+ "validators": 25,
+ "workload": "noop",
+ "cell": "n25-batch-off-slh192f-sha2-tls",
+ "node_env": [
+  "SETH_TRANSPORT=tls",
+  "SETH_VOTE_BATCH=off"
+ ],
+ "consensus": "slh192f-sha2",
+ "auth": "mldsa44",
+ "net_flags": "",
+ "commit": "4075204a78f4a4e6bc473fa61552385810ff711f"
+}

@@ -22,7 +22,7 @@ Measurements are from this branch unless a section says otherwise.
 3. **AppHash disagreement: root-caused and reproduced.** The earlier
    `pq-bytes` prototype authorized members against a per-process set of
    signed roots that is wiped at 1,000,000 entries. The `pq-scale` design
-   this branch builds on has no such state. Section "AppHash disagreement".
+   this branch builds on has no such state. Confirmed at full scale on Harbor. Section "AppHash disagreement".
 4. **A consensus bug found and fixed here:** two batches of one sender with
    the same first nonce and different counts in one block were grouped as
    one and all refused. Fixed by grouping on `(sender, first_nonce, count)`.
@@ -233,22 +233,43 @@ executor collects each `(sender, first_nonce, count)` group in the block,
 requires it complete, and verifies its one signature. No process-local state
 takes part, so the same failure cannot occur.
 
-### Harbor confirmation: not run
+### Harbor confirmation
 
-The full-scale run (6 validators, 24,000 to 40,000 tx/s, both designs) did
-not happen. Two pods labelled `devin-pq-batch` in `eng-masih` stayed Pending
-for 35 minutes: Karpenter nominated a new `sei-validator` node claim about
-every three minutes and none became a node, first for a 96-vCPU
-`c7i.24xlarge`, then for any 96-vCPU type, then for a 48-vCPU request. The
-role cannot read node claims, so the reason (capacity or quota) is not
-confirmed. Both pods and both PVCs are deleted; the PVCs never bound, so no
-volume or node was created. `devin-pq-race` and the `devin-pq25-*` pods were
-not touched.
+Both designs ran on one 96-vCPU Harbor pod (`devin-pq-batch-a`, `eng-masih`,
+185 GiB), one after the other: 6 validators and a follower, no-op, ML-DSA-44,
+16 transactions per batch, five 120 s steps at 24,000 to 40,000 tx/s. All
+numbers below are **[measured]**.
 
-What this leaves open: the local repro proves the mechanism at a lowered
-limit, and the one-million crossing at the original rates is modelled, not
-measured. The corrected design's agreement at 40,000 tx/s rests on the
-`pq-scale` races reported in `pq-scale.md`, not on a new run.
+| Step, tx/s | Old design (`pq-bytes`): included of sent | New design (this branch): included of sent |
+|---:|---:|---:|
+| 24,000 | 2,880,000 of 2,880,000 | 2,880,000 of 2,880,000 |
+| 28,000 | 3,360,000 of 3,360,000 | 3,360,000 of 3,360,000 |
+| 32,000 | 3,840,000 of 3,840,000 | 3,840,000 of 3,840,000 |
+| 36,000 | 4,320,000 of 4,320,000 | 4,320,000 of 4,320,000 |
+| 40,000 | 1,786,418 of 4,800,000 | 4,800,000 of 4,800,000 |
+| AppHash agreement | **false**, checked at road 2943 | **true**, checked at road 3637 |
+
+Old design. Every node's AppHash matched the committee at every check up to
+road 2900, through the first four steps. In the 40,000 step each of the
+seven nodes logged `batch roots cleared at 1000000 roots` once, within 1.4 s
+of one another and at different roads (2883 to 2890). The first road with
+any rejected transaction is 2901, with 8,572 transactions: the seven nodes
+rejected seven different counts, from 2,088 to 2,301. Of the 33 roads with
+rejections (2901 to 2941), 27 have counts that differ between nodes. No node
+logged an AppHash match after road 2900. The load generator saw
+`the lane's mempool cannot take it` and `bad nonce: got 615, want 591`, the
+refusals of the original incident, and 1,672,859 transactions were refused
+at the RPC. So the incident is the root set being cleared, at the limit it
+ships with, and the full mempool and the nonce errors follow from it.
+
+New design. No transaction was rejected on any road, the RPC refused none,
+and every node logged an AppHash match at each of its 71 checks. Median
+finality was 299 to 389 ms. Limit of this run: the new design did not
+saturate at 40,000 tx/s, so its behaviour with a full lane mempool was not
+exercised here.
+
+Logs of every node for both runs are kept. The pod and its PVC are deleted;
+no other resource in the namespace was touched.
 
 ## Cryptography and CNSA 2.0
 

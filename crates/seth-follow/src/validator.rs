@@ -240,11 +240,15 @@ impl Me {
             let (conn, remote) = open(None).await?;
             return Ok((conn, None, remote));
         }
-        let ((conn, remote), (bulk, same)) =
-            tokio::try_join!(open(Some(Plane::Control)), open(Some(Plane::Bulk)))?;
+        // The bulk connection names the control connection it belongs to
+        // by that one's challenge, which only its two ends know.
+        let (conn, remote) = open(Some(Plane::Control)).await?;
+        let (mut bulk, same) = open(Some(Plane::Bulk)).await?;
         if remote.node_key != same.node_key || remote.validator != same.validator {
             return Err(invalid("the two connections reached different peers"));
         }
+        bulk.writer.write_sized(&conn.challenge).await?;
+        bulk.writer.flush().await?;
         Ok((conn, Some(bulk), remote))
     }
 
@@ -260,26 +264,24 @@ impl Me {
         let (conn, remote) = self.handshake(conn).await?;
         if plane == Plane::Control {
             let (paired, bulk) = oneshot::channel();
-            self.unpaired
-                .lock()
-                .unwrap()
-                .insert(remote.node_key, paired);
+            {
+                let mut unpaired = self.unpaired.lock().unwrap();
+                unpaired.retain(|_, waiting| !waiting.is_closed());
+                unpaired.insert(conn.challenge, paired);
+            }
             let bulk = bulk
                 .await
-                .map_err(|_| invalid("the peer opened another control connection"))?;
+                .map_err(|_| invalid("the control connection was given up"))?;
             return Ok(Some((conn, Some(bulk), remote)));
         }
-        let mut conn = Some(conn);
-        loop {
-            // The peer dials both at once, so this one may be the first in.
-            let waiting = self.unpaired.lock().unwrap().remove(&remote.node_key);
-            match waiting {
-                Some(control) => match control.send(conn.take().expect("unsent")) {
-                    Ok(()) => return Ok(None),
-                    Err(unsent) => conn = Some(unsent),
-                },
-                None => tokio::time::sleep(Duration::from_millis(5)).await,
-            }
+        let mut conn = conn;
+        let of = conn.reader.read_sized(32).await?;
+        let of: [u8; 32] = of.try_into().map_err(|_| invalid("not a challenge"))?;
+        let control = self.unpaired.lock().unwrap().remove(&of);
+        let control = control.ok_or_else(|| invalid("a bulk connection without its control"))?;
+        match control.send(conn) {
+            Ok(()) => Ok(None),
+            Err(_) => Err(invalid("the control connection was given up")),
         }
     }
 

@@ -2437,8 +2437,13 @@ async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> 
             let conn = tls::connect(tcp::dial(&peer.address).await?, plane).await?;
             seth_p2p::handshake::handshake_over(conn, seed, None).await
         };
+        // The bulk connection names its control connection by challenge.
         let ((conn, remote), (bulk, same)) = tokio::time::timeout(DIAL_TIMEOUT, async {
-            tokio::try_join!(open(Plane::Control), open(Plane::Bulk))
+            let (conn, remote) = open(Plane::Control).await?;
+            let (mut bulk, same) = open(Plane::Bulk).await?;
+            bulk.writer.write_sized(&conn.challenge).await?;
+            bulk.writer.flush().await?;
+            Ok::<_, Error>(((conn, remote), (bulk, same)))
         })
         .await
         .map_err(timed_out)??;

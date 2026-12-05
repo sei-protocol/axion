@@ -9,6 +9,7 @@
 # Results go to /data/results/NAME.json; a cell with a result is skipped.
 set -euo pipefail
 name=$1 n=$2 auth=$3 consensus=$4 workload=$5 rates=$6
+[ "$n" -le 40 ] || { echo "at most 40 validators, not $n" >&2; exit 1; }
 shift 6
 envs=() extra=()
 while [ $# -gt 0 ]; do

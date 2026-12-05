@@ -2,6 +2,8 @@
 # Prints the manifests of a network of $1 validators, a follower and a load
 # pod, each alone on its node. $2 is the validators' instance type.
 n=$1 type=${2:-c7i.8xlarge} load_type=${3:-c7i.24xlarge}
+# No network has more than 40 validators.
+[ "$n" -le 40 ] || { echo "at most 40 validators, not $n" >&2; exit 1; }
 # P prefixes every name, so that two networks can run side by side.
 P=${P:-devin-pqt}
 script=$(sed 's/^/    /' "$(dirname "$0")/node.sh")

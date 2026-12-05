@@ -1554,6 +1554,10 @@ impl NativeState for FlatNative<'_> {
         if self.latest_nonce(address) == 0 {
             self.set_nonce(address, 1);
         }
+        self.put_storage(address, slot, value);
+    }
+
+    fn put_storage(&mut self, address: Address, slot: U256, value: U256) {
         self.writes.push(Write {
             key: seth_state_layout::storage_key(address.as_ref(), &slot.to_be_bytes::<32>())
                 .to_vec(),
@@ -1700,6 +1704,13 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
 
     let blocks_in = input["blocks"].as_array().ok_or("blocks missing")?;
     let blocks_out = output["blocks"].as_array().ok_or("output.blocks missing")?;
+    if blocks_in.len() != blocks_out.len() {
+        return Err(format!(
+            "blocks len {} != {}",
+            blocks_in.len(),
+            blocks_out.len()
+        ));
+    }
     for (bi, (blk_in, blk_out)) in blocks_in.iter().zip(blocks_out.iter()).enumerate() {
         let number = u64_of(&blk_in["number"])?;
         let time_nanos = u64_of(&blk_in["time_nanos"])?;
@@ -1826,6 +1837,13 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
 
         if let Some(queries_in) = blk_in.get("queries").and_then(Value::as_array) {
             let queries_out = blk_out["queries"].as_array().ok_or("queries out missing")?;
+            if queries_in.len() != queries_out.len() {
+                return Err(format!(
+                    "block {bi} queries len {} != {}",
+                    queries_in.len(),
+                    queries_out.len()
+                ));
+            }
             for (qi, (qin, qout)) in queries_in.iter().zip(queries_out.iter()).enumerate() {
                 let caller = Address::from(fixed_hex::<20>(&qin["caller"], "q.caller")?);
                 let q_input = hex_value(&qin["input"])?;
@@ -1902,8 +1920,12 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
         .as_object()
         .ok_or("balances missing")?
         .iter()
-        .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned()))
-        .collect();
+        .map(|(k, v)| {
+            v.as_str()
+                .ok_or("balance string")
+                .map(|s| (k.clone(), s.to_owned()))
+        })
+        .collect::<Result<_, _>>()?;
     if got_balances != want_balances {
         return Err(format!(
             "balances mismatch:\ngot:  {got_balances:?}\nwant: {want_balances:?}"
@@ -1913,8 +1935,12 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
         .as_object()
         .ok_or("staking_storage missing")?
         .iter()
-        .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned()))
-        .collect();
+        .map(|(k, v)| {
+            v.as_str()
+                .ok_or("storage string")
+                .map(|s| (k.clone(), s.to_owned()))
+        })
+        .collect::<Result<_, _>>()?;
     if got_storage != want_storage {
         return Err(format!(
             "staking_storage mismatch: got {} slots, want {} slots",

@@ -11,10 +11,18 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use alloy_primitives::{keccak256, Address, U256};
 
-use crate::{lengths, FN_DSA_512, ML_DSA_44, NO_CUTOFF, SLH_DSA_SHA2_128S};
+use crate::{
+    lengths, FN_DSA_512, ML_DSA_44, ML_DSA_87, NO_CUTOFF, SLH_DSA_SHA2_128S, SLH_DSA_SHA2_192F,
+};
 
 /// The algorithms this client implements, the only ones governance can allow.
-pub const IMPLEMENTED: [u8; 3] = [ML_DSA_44, SLH_DSA_SHA2_128S, FN_DSA_512];
+pub const IMPLEMENTED: [u8; 5] = [
+    ML_DSA_44,
+    SLH_DSA_SHA2_128S,
+    FN_DSA_512,
+    ML_DSA_87,
+    SLH_DSA_SHA2_192F,
+];
 
 const H_REG: u64 = 0;
 const H_Q: u64 = 1;

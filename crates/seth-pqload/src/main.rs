@@ -18,7 +18,7 @@ use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256}
 use k256::ecdsa::SigningKey;
 use seth_pq::account::Key;
 use seth_sip5::tx::{Fees, PqAuthTx};
-use seth_sip5::{FN_DSA_512, ML_DSA_44, SLH_DSA_SHA2_128S};
+use seth_sip5::{FN_DSA_512, ML_DSA_44, ML_DSA_87, SLH_DSA_SHA2_128S, SLH_DSA_SHA2_192F};
 
 const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts N --auth AUTH [--base-port P] [--consensus classical|mldsa65|mldsa87]\n\
                      \x20      seth-pqload run --dir DIR --workload noop|erc20|clob --auth AUTH --rates R[,R...]\n\
@@ -26,7 +26,7 @@ const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts 
                      \x20                      [--presigned DIR] [--maker-share PCT --maker-rate R [--batch-ms MS]]\n\
                      \x20      --maker-share sends that percentage of each step from accounts sending R a second\n\
                      \x20      each; --batch-ms has each sign what it sends in that long under one signature.\n\
-                     AUTH is classical, mldsa44, slh128s or fndsa512.";
+                     AUTH is classical, mldsa44, mldsa87, slh128s, slh192f or fndsa512.";
 
 pub const CHAIN_ID: u64 = 713_799;
 
@@ -45,6 +45,8 @@ impl Auth {
             "mldsa44" => Self::Pq(ML_DSA_44),
             "slh128s" => Self::Pq(SLH_DSA_SHA2_128S),
             "fndsa512" => Self::Pq(FN_DSA_512),
+            "mldsa87" => Self::Pq(ML_DSA_87),
+            "slh192f" => Self::Pq(SLH_DSA_SHA2_192F),
             _ => return None,
         })
     }

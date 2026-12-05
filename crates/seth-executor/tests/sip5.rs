@@ -16,7 +16,8 @@ use seth_sip5::{
     pq_address,
     state::{Binding, Params},
     tx::{CreatePqAccountTx, Fees, PqAuthTx, SetPqKeyTx, Tx},
-    DUAL, FN_DSA_512, ML_DSA_44, NO_CUTOFF, REGISTRY, SLH_DSA_SHA2_128S, SOLO,
+    DUAL, FN_DSA_512, ML_DSA_44, ML_DSA_87, NO_CUTOFF, REGISTRY, SLH_DSA_SHA2_128S,
+    SLH_DSA_SHA2_192F, SOLO,
 };
 use seth_types::{BlockContext, OrderedBlock};
 
@@ -204,7 +205,12 @@ fn pq_transfer(
     to: Address,
 ) -> Vec<u8> {
     let mut tx = PqAuthTx {
-        fees: fees(nonce, 200_000 + seth_sip5::gas::verify(key.alg())),
+        fees: fees(
+            nonce,
+            100_000
+                + seth_sip5::gas::verify(key.alg())
+                + seth_sip5::gas::AUTH_BYTE * seth_sip5::lengths(key.alg()).unwrap().1 as u64,
+        ),
         to: TxKind::Call(to),
         value: U256::from(1),
         data: Bytes::new(),
@@ -272,7 +278,7 @@ impl<'a> Bind<'a> {
 
     fn tx(&self) -> Vec<u8> {
         let mut tx = SetPqKeyTx {
-            fees: fees(self.payer_nonce, 8_000_000),
+            fees: fees(self.payer_nonce, 16_000_000),
             payer: address(self.payer),
             address: self.address,
             alg_id: self.new.alg(),
@@ -682,12 +688,11 @@ fn a_deprecated_algorithm_locks_its_accounts() {
     );
     assert_eq!(chain.run(pq_transfer(me, &key, None, 1, other)), Ran::Ok);
     // The last live algorithm cannot be deprecated.
+    for (nonce, alg) in (1..).zip([FN_DSA_512, ML_DSA_87, SLH_DSA_SHA2_192F]) {
+        assert_eq!(chain.run(govern(nonce, deprecate(alg, at + 500))), Ran::Ok);
+    }
     assert_eq!(
-        chain.run(govern(1, deprecate(FN_DSA_512, at + 500))),
-        Ran::Ok
-    );
-    assert_eq!(
-        chain.run(govern(2, deprecate(ML_DSA_44, at + 500))),
+        chain.run(govern(4, deprecate(ML_DSA_44, at + 500))),
         Ran::Reverted
     );
 
@@ -809,7 +814,7 @@ fn ran(txs: &[Vec<u8>], output: &BlockOutput) -> Vec<bool> {
 
 #[test]
 fn one_signature_authorizes_a_whole_batch_and_nothing_less() {
-    for alg in [ML_DSA_44, SLH_DSA_SHA2_128S] {
+    for alg in [ML_DSA_44, SLH_DSA_SHA2_128S, ML_DSA_87, SLH_DSA_SHA2_192F] {
         let mut chain = Chain::new();
         let (owner, key) = (classical(1), pq(alg, 1));
         let (me, other) = (address(&owner), address(&classical(2)));

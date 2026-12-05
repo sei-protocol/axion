@@ -12,7 +12,9 @@ pub mod tx;
 
 use alloy_primitives::{address, keccak256, Address};
 
-pub use seth_pq::account::{lengths, FN_DSA_512, ML_DSA_44, SLH_DSA_SHA2_128S};
+pub use seth_pq::account::{
+    lengths, FN_DSA_512, ML_DSA_44, ML_DSA_87, SLH_DSA_SHA2_128S, SLH_DSA_SHA2_192F,
+};
 
 pub const PQ_AUTH_TX_TYPE: u8 = 0x70;
 pub const SET_PQ_KEY_TX_TYPE: u8 = 0x71;
@@ -47,7 +49,7 @@ pub const REGISTRY: Address = address!("0x00000000000000000000000000000000000051
 /// are PIN. `G_binding_create` and `G_binding_replace` are not constants:
 /// the registry pays the EVM's price for each storage word it writes.
 pub mod gas {
-    use super::{FN_DSA_512, ML_DSA_44, SLH_DSA_SHA2_128S};
+    use super::{FN_DSA_512, ML_DSA_44, ML_DSA_87, SLH_DSA_SHA2_128S, SLH_DSA_SHA2_192F};
 
     pub const ADDITIONAL_ECDSA: u64 = 3_000;
     pub const BINDING_READ: u64 = 2_100;
@@ -59,12 +61,15 @@ pub mod gas {
 
     /// `G_pq_verify`. PIN for SLH-DSA-SHA2-128s: ML-DSA-44's 50,000 scaled
     /// by the measured verification time ratio of about 24, and for
-    /// FN-DSA-512 by its ratio of about a fifth.
+    /// FN-DSA-512 by its ratio of about a fifth, for ML-DSA-87 of 2.6 and
+    /// for SLH-DSA-SHA2-192f of 68.
     pub const fn verify(alg: u8) -> u64 {
         match alg {
             ML_DSA_44 => 50_000,
             SLH_DSA_SHA2_128S => 1_200_000,
             FN_DSA_512 => 10_000,
+            ML_DSA_87 => 130_000,
+            SLH_DSA_SHA2_192F => 3_400_000,
             _ => u64::MAX,
         }
     }

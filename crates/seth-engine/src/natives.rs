@@ -5,8 +5,9 @@ use alloy_primitives::{Address, Bytes, Log, U256};
 
 use crate::Env;
 
-/// The largest input a native contract accepts.
-pub const MAX_INPUT: usize = 32 << 10;
+/// The largest input a native contract accepts: a SIP-5 binding of the
+/// longest signatures, three of SLH-DSA-SHA2-192f's 35,664 bytes.
+pub const MAX_INPUT: usize = 128 << 10;
 
 /// One call to a native contract.
 #[derive(Debug, Clone, Copy)]

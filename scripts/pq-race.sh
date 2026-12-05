@@ -90,10 +90,10 @@ trap stop EXIT
 
 # start NODE_BINARY NET_DIR: runs every node of the network in NET_DIR.
 start() {
-    local node=$1 net=$2 name p2p rpc metrics
+    local node=$1 net=$2 name p2p rpc metrics _host
     stop
     sudo -n iptables -N $chain 2>/dev/null && sudo -n iptables -A OUTPUT -o lo -p tcp -j $chain || true
-    while IFS=$'\t' read -r name p2p rpc metrics; do
+    while IFS=$'\t' read -r name p2p rpc metrics _host; do
         local args=("$net/autobahn.json" --genesis "$net/genesis.json" --data "$net/$name/data"
             --rpc "127.0.0.1:$rpc" --metrics "127.0.0.1:$metrics")
         if [ "$name" != follower ]; then

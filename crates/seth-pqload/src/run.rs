@@ -32,16 +32,17 @@ const CLK_TCK: f64 = 100.0;
 
 struct Node {
     name: String,
+    host: String,
     metrics: u16,
     rpc: HttpClient,
 }
 
-fn client(port: u16) -> Result<HttpClient, String> {
+fn client(host: &str, port: u16) -> Result<HttpClient, String> {
     HttpClientBuilder::default()
         .max_request_size(16 << 20)
         .max_response_size(64 << 20)
         .request_timeout(Duration::from_secs(30))
-        .build(format!("http://127.0.0.1:{port}"))
+        .build(format!("http://{host}:{port}"))
         .map_err(|e| e.to_string())
 }
 
@@ -68,6 +69,8 @@ struct Snapshot {
     cpu: (f64, f64),
     /// Bytes the validators' consensus ports carried, if counted.
     p2p: Option<u64>,
+    /// The bytes each validator has written to its peers' sockets.
+    written: Vec<u64>,
     /// The messages and payload bytes every node has sent on each kind of
     /// stream, where the nodes write them.
     wire: BTreeMap<u64, [u64; 2]>,
@@ -115,35 +118,57 @@ fn p2p_bytes() -> Option<u64> {
     })
 }
 
-/// The seconds `node` says it spent recovering senders and verifying SIP-5
-/// signatures, and how many of each it did.
-fn verified(node: &Node) -> [f64; 3] {
+/// The metrics `node` serves, or nothing if it does not answer.
+fn metrics(node: &Node) -> String {
     let fetch = || -> std::io::Result<String> {
-        let mut stream = TcpStream::connect(("127.0.0.1", node.metrics))?;
+        let mut stream = TcpStream::connect((node.host.as_str(), node.metrics))?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.write_all(b"GET /metrics HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
         let mut body = String::new();
         stream.read_to_string(&mut body)?;
         Ok(body)
     };
-    let body = fetch().unwrap_or_default();
-    let value = |row: &str| row.rsplit(' ').next().and_then(|v| v.parse::<f64>().ok());
-    let sum = |names: [&str; 2]| {
-        let named = |row: &&str| names.iter().any(|name| row.starts_with(name));
-        body.lines().filter(named).filter_map(value).sum()
-    };
+    fetch().unwrap_or_default()
+}
+
+fn value(row: &str) -> Option<f64> {
+    row.rsplit(' ').next().and_then(|v| v.parse::<f64>().ok())
+}
+
+/// The sum of the rows of `body` that start with `name`.
+fn metric(body: &str, name: &str) -> f64 {
+    let named = |row: &&str| row.starts_with(name);
+    body.lines().filter(named).filter_map(value).sum()
+}
+
+/// The seconds a node says it spent recovering senders and verifying SIP-5
+/// signatures, and how many of each it did, from its metrics `body`.
+fn verified(body: &str) -> [f64; 3] {
     [
-        sum([
-            "seth_follow_recover_seconds_total{",
-            "seth_follow_pq_verify_seconds_total ",
-        ]),
-        sum(["seth_follow_recoveries_total{"; 2]),
-        sum(["seth_follow_pq_verifies_total "; 2]),
+        metric(body, "seth_follow_recover_seconds_total{")
+            + metric(body, "seth_follow_pq_verify_seconds_total "),
+        metric(body, "seth_follow_recoveries_total{"),
+        metric(body, "seth_follow_pq_verifies_total "),
     ]
 }
 
+/// The messages and bytes a node has sent on each stream kind, from its
+/// metrics `body`.
+fn wire_of(body: &str, sent: &mut BTreeMap<u64, [u64; 2]>) {
+    for (name, at) in [
+        ("seth_p2p_sent_total{kind=\"", 0),
+        ("seth_p2p_sent_bytes_total{kind=\"", 1),
+    ] {
+        for row in body.lines().filter_map(|row| row.strip_prefix(name)) {
+            let kind = row.split('"').next().and_then(|k| k.parse::<u64>().ok());
+            if let (Some(kind), Some(v)) = (kind, value(row)) {
+                sent.entry(kind).or_default()[at] += v as u64;
+            }
+        }
+    }
+}
+
 struct Net {
-    dir: String,
     validators: Vec<Node>,
     follower: Node,
     /// The index in `validators` of each lane owner, in committee order.
@@ -160,14 +185,17 @@ impl Net {
         let mut all = Vec::new();
         for row in nodes.lines() {
             let fields: Vec<&str> = row.split('\t').collect();
-            let [name, _p2p, rpc, metrics] = fields[..] else {
-                return Err(format!("nodes.tsv: {row}"));
+            let (name, rpc, metrics, host) = match fields[..] {
+                [name, _p2p, rpc, metrics] => (name, rpc, metrics, "127.0.0.1"),
+                [name, _p2p, rpc, metrics, host] => (name, rpc, metrics, host),
+                _ => return Err(format!("nodes.tsv: {row}")),
             };
             let port = |p: &str| p.parse::<u16>().map_err(|_| format!("nodes.tsv: {row}"));
             all.push(Node {
                 name: name.into(),
+                host: host.into(),
                 metrics: port(metrics)?,
-                rpc: client(port(rpc)?)?,
+                rpc: client(host, port(rpc)?)?,
             });
         }
         let follower = all.pop().ok_or("nodes.tsv is empty")?;
@@ -187,7 +215,6 @@ impl Net {
         let calibration = serde_json::from_str(&calibration.map_err(|e| e.to_string())?);
         Ok(Self {
             calibration: calibration.map_err(|e| e.to_string())?,
-            dir: dir.to_owned(),
             validators: all,
             follower,
             owners,
@@ -205,41 +232,36 @@ impl Net {
         self.owners[place as usize]
     }
 
-    /// The sum of the nodes' `wire` files: a node given `SETH_WIRE_STATS`
-    /// rewrites its own each second.
-    fn wire(&self) -> BTreeMap<u64, [u64; 2]> {
-        let mut sent = BTreeMap::new();
-        let names = self.validators.iter().chain([&self.follower]);
-        for node in names {
-            let rows = std::fs::read_to_string(format!("{}/{}/wire", self.dir, node.name));
-            for row in rows.unwrap_or_default().lines() {
-                let n: Vec<u64> = row.split(' ').filter_map(|n| n.parse().ok()).collect();
-                if let [kind, msgs, bytes] = n[..] {
-                    let sum: &mut [u64; 2] = sent.entry(kind).or_default();
-                    *sum = [sum[0] + msgs, sum[1] + bytes];
-                }
-            }
-        }
-        sent
-    }
-
     async fn snapshot(&self) -> Snapshot {
-        let cpu = |name: &str| self.pids.get(name).map_or(0.0, |pid| cpu_seconds(pid));
+        let bodies: Vec<String> = self.validators.par_iter().map(metrics).collect();
+        let follower = metrics(&self.follower);
+        // A node's own count of its CPU time, unless its pid is given.
+        let cpu = |node: &Node, body: &str| match self.pids.get(&node.name) {
+            Some(pid) => cpu_seconds(pid),
+            None => metric(body, "seth_process_cpu_seconds_total "),
+        };
+        let mut wire = BTreeMap::new();
+        for body in bodies.iter().chain([&follower]) {
+            wire_of(body, &mut wire);
+        }
+        let all = |i: usize| bodies.iter().map(|b| verified(b)[i]).sum();
         Snapshot {
             at: Instant::now(),
             cpu: (
-                self.validators.iter().map(|v| cpu(&v.name)).sum(),
-                cpu(&self.follower.name),
+                self.validators
+                    .iter()
+                    .zip(&bodies)
+                    .map(|(v, b)| cpu(v, b))
+                    .sum(),
+                cpu(&self.follower, &follower),
             ),
             p2p: p2p_bytes(),
-            wire: self.wire(),
-            verify: self
-                .validators
+            written: bodies
                 .iter()
-                .map(verified)
-                .fold([0.0; 3], |sum, v| {
-                    [sum[0] + v[0], sum[1] + v[1], sum[2] + v[2]]
-                }),
+                .map(|b| metric(b, "seth_p2p_written_bytes_total ") as u64)
+                .collect(),
+            wire,
+            verify: [all(0), all(1), all(2)],
             heads: (
                 head_of(&self.validators[0]).await,
                 head_of(&self.follower).await,
@@ -814,6 +836,12 @@ async fn step(
         })
         .collect();
     let validators = net.validators.len() as f64;
+    let written: Vec<u64> = (after.written.iter().zip(&before.written))
+        .map(|(after, before)| after - before)
+        .collect();
+    let written_all: u64 = written.iter().sum();
+    let per_tx = |bytes: u64| (in_window > 0).then(|| bytes as f64 / in_window as f64);
+    let (agreed, agreed_at) = agreement(net).await?;
     let lag = |s: &Snapshot| s.heads.0.saturating_sub(s.heads.1);
     Ok(json!({
         "offered_per_sec": rate,
@@ -837,6 +865,15 @@ async fn step(
         "wire_bytes_per_tx": p2p.filter(|_| in_window > 0).map(|bytes| bytes as f64 / in_window as f64),
         "outbound_mb_per_sec_per_validator": p2p.map(|bytes| bytes as f64 / validators / took / 1e6),
         "sent_by_stream_kind": sent,
+        "written_bytes": written_all,
+        "written_bytes_per_tx": per_tx(written_all),
+        "written_mb_per_sec_per_validator": [
+            written_all as f64 / validators / took / 1e6,
+            written.iter().min().copied().unwrap_or(0) as f64 / took / 1e6,
+            written.iter().max().copied().unwrap_or(0) as f64 / took / 1e6,
+        ],
+        "app_hash_agreement": agreed,
+        "app_hash_checked_at": agreed_at,
         "follower_lag_blocks": [lag(&before), lag(&after)],
         "follower_keeps_up": lag(&after) <= lag(&before) + 5,
         "receipts_sampled": sample.len(),

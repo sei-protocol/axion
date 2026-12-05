@@ -2,16 +2,20 @@
 //! consensus with the other members while the follower executes the roads
 //! they finalise and app-votes for each.
 
+use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use seth_p2p::autobahn::Timestamp;
 use seth_p2p::follow::Epochs;
+use seth_p2p::giga::BULK_KINDS;
 use seth_p2p::giga::{client_config, server_config};
-use seth_p2p::handshake::{handshake_as_validator, node_id, Peer as Remote, Validator};
+use seth_p2p::handshake::{handshake_as_validator_over, node_id, Peer as Remote, Validator};
 use seth_p2p::mux::Mux;
+use seth_p2p::secret::SecretConnection;
+use seth_p2p::tls::{self, Io, Plane};
 use seth_p2p::{ed25519, tcp};
 use seth_validator::mempool::Limits;
 use seth_validator::node::{self, Config, Node};
@@ -113,6 +117,7 @@ pub async fn start(
         evm_rpc: opts.evm_rpc.clone(),
         outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
         handshaking: Hosts::new(MAX_HANDSHAKES_PER_HOST),
+        unpaired: Mutex::default(),
     };
     let me = Arc::new(me);
     let running = run_consensus(node.clone())?;
@@ -189,23 +194,93 @@ struct Me {
     outsiders: Arc<Semaphore>,
     /// The inbound connections still handshaking.
     handshaking: Arc<Hosts>,
+    /// The inbound control connections waiting for their bulk connection,
+    /// by the node key that opened them.
+    unpaired: Mutex<HashMap<[u8; 32], oneshot::Sender<Conn>>>,
+}
+
+/// An authenticated connection to a peer.
+type Conn = SecretConnection<Io>;
+
+/// Runs `mux` over `conn`, and over `bulk` too when the peer opened one.
+fn run_mux(mux: &Mux, conn: Conn, bulk: Option<Conn>) -> JoinHandle<Result<()>> {
+    let run = mux.clone();
+    tokio::spawn(async move {
+        match bulk {
+            Some(bulk) => {
+                let planes = ((conn.reader, conn.writer), (bulk.reader, bulk.writer));
+                run.run_planes(planes.0, planes.1, &BULK_KINDS).await
+            }
+            None => run.run(conn.reader, conn.writer).await,
+        }
+    })
 }
 
 impl Me {
-    async fn handshake(
-        &self,
-        io: TcpStream,
-    ) -> Result<(seth_p2p::secret::SecretConnection<TcpStream>, Remote)> {
+    async fn handshake(&self, conn: Conn) -> Result<(Conn, Remote)> {
         let validator = Validator {
             seed: &self.key,
             evm_rpc: &self.evm_rpc,
         };
-        tokio::time::timeout(
-            DIAL_TIMEOUT,
-            handshake_as_validator(io, &self.node_seed, &self.addr, validator),
-        )
-        .await
-        .map_err(|_| Error::new(ErrorKind::TimedOut, "handshake timed out"))?
+        handshake_as_validator_over(conn, &self.node_seed, &self.addr, validator).await
+    }
+
+    /// Opens a connection to the member at `address`, and with TLS its bulk
+    /// connection too.
+    async fn open(&self, address: &str) -> Result<(Conn, Option<Conn>, Remote)> {
+        let open = |plane| async move {
+            let io = tcp::dial(address).await?;
+            let conn = match plane {
+                Some(plane) => tls::connect(io, plane).await?,
+                None => SecretConnection::new(Io::Tcp(io)).await?,
+            };
+            self.handshake(conn).await
+        };
+        if !tls::enabled() {
+            let (conn, remote) = open(None).await?;
+            return Ok((conn, None, remote));
+        }
+        let ((conn, remote), (bulk, same)) =
+            tokio::try_join!(open(Some(Plane::Control)), open(Some(Plane::Bulk)))?;
+        if remote.node_key != same.node_key || remote.validator != same.validator {
+            return Err(invalid("the two connections reached different peers"));
+        }
+        Ok((conn, Some(bulk), remote))
+    }
+
+    /// Takes an inbound connection: `None` for a bulk connection, which is
+    /// handed to the control connection of the same node waiting for it.
+    async fn take(&self, io: TcpStream) -> Result<Option<(Conn, Option<Conn>, Remote)>> {
+        if !tls::enabled() {
+            let conn = SecretConnection::new(Io::Tcp(io)).await?;
+            let (conn, remote) = self.handshake(conn).await?;
+            return Ok(Some((conn, None, remote)));
+        }
+        let (conn, plane) = tls::accept(io).await?;
+        let (conn, remote) = self.handshake(conn).await?;
+        if plane == Plane::Control {
+            let (paired, bulk) = oneshot::channel();
+            self.unpaired
+                .lock()
+                .unwrap()
+                .insert(remote.node_key, paired);
+            let bulk = bulk
+                .await
+                .map_err(|_| invalid("the peer opened another control connection"))?;
+            return Ok(Some((conn, Some(bulk), remote)));
+        }
+        let mut conn = Some(conn);
+        loop {
+            // The peer dials both at once, so this one may be the first in.
+            let waiting = self.unpaired.lock().unwrap().remove(&remote.node_key);
+            match waiting {
+                Some(control) => match control.send(conn.take().expect("unsent")) {
+                    Ok(()) => return Ok(None),
+                    Err(unsent) => conn = Some(unsent),
+                },
+                None => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
     }
 
     fn member(&self, remote: &Remote) -> Result<[u8; 32]> {
@@ -228,7 +303,11 @@ impl Me {
             let me = self.clone();
             tokio::spawn(async move {
                 let served = async {
-                    let (conn, remote) = me.handshake(io).await?;
+                    let timed_out = |_| Error::new(ErrorKind::TimedOut, "handshake timed out");
+                    let taken = tokio::time::timeout(DIAL_TIMEOUT, me.take(io)).await;
+                    let Some((conn, bulk, remote)) = taken.map_err(timed_out)?? else {
+                        return Ok(());
+                    };
                     drop(handshaking);
                     let member = me.member(&remote).ok();
                     let _outsider = match member {
@@ -238,8 +317,7 @@ impl Me {
                         })?),
                     };
                     let mux = Mux::new(server_config());
-                    let run = mux.clone();
-                    let run = tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
+                    let run = run_mux(&mux, conn, bulk);
                     let r = match member {
                         Some(key) => node::serve(&mux, key, me.node.clone()).await,
                         None => node::serve_node(&mux, me.node.clone()).await,
@@ -258,12 +336,14 @@ impl Me {
     async fn dial(self: Arc<Self>, peer: Peer) {
         loop {
             let dialled = async {
-                let io = tcp::dial(&peer.address).await?;
-                let (conn, remote) = self.handshake(io).await?;
+                let timed_out = |_| Error::new(ErrorKind::TimedOut, "handshake timed out");
+                let (conn, bulk, remote) =
+                    tokio::time::timeout(DIAL_TIMEOUT, self.open(&peer.address))
+                        .await
+                        .map_err(timed_out)??;
                 let key = self.member(&remote)?;
                 let mux = Mux::new(client_config());
-                let run = mux.clone();
-                let run = tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
+                let run = run_mux(&mux, conn, bulk);
                 let r = self.node.clone().run_peer(mux, key).await;
                 run.abort();
                 r
@@ -406,6 +486,7 @@ mod tests {
             evm_rpc: String::new(),
             outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
             handshaking: Hosts::new(MAX_HANDSHAKES_PER_HOST),
+            unpaired: Mutex::default(),
         };
         (me, listener, dir)
     }
@@ -428,7 +509,7 @@ mod tests {
                 None => handshake(io, &[3; 32], None).await,
                 Some(v) => {
                     let addr = advertised("127.0.0.1:1", &[3; 32]);
-                    handshake_as_validator(io, &[3; 32], &addr, v).await
+                    seth_p2p::handshake::handshake_as_validator(io, &[3; 32], &addr, v).await
                 }
             }
             .unwrap();

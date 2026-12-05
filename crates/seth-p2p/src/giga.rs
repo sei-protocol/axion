@@ -61,6 +61,14 @@ pub const CONSENSUS: Rpc = rpc(6, 10, (2400 * KB, 1), (KB, 1));
 pub const STREAM_FULL_COMMIT_QCS: Rpc = rpc(7, 1, (KB, 1), (800 * KB, 20));
 pub const GET_BLOCK: Rpc = rpc(8, 10, (10 * KB, 1), (2 * MB, 1));
 
+/// The stream kinds that carry lane blocks, which travel on the bulk
+/// connection where a peer has one.
+pub const BULK_KINDS: [Kind; 3] = [
+    STREAM_LANE_PROPOSALS.kind,
+    STREAM_FULL_COMMIT_QCS.kind,
+    GET_BLOCK.kind,
+];
+
 const ALL: [Rpc; 9] = [
     PING,
     STREAM_LANE_PROPOSALS,

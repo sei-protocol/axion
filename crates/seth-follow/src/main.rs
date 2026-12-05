@@ -1485,6 +1485,7 @@ fn write_wire_stats(path: &Path) {
             .enumerate()
             .filter(|(_, (msgs, _))| *msgs > 0)
             .map(|(kind, (msgs, bytes))| format!("{kind} {msgs} {bytes}\n"))
+            .chain([format!("written 0 {}\n", seth_p2p::secret::written())])
             .collect();
         let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, rows).is_ok() {
@@ -2411,6 +2412,30 @@ fn random() -> Result<[u8; 32]> {
 /// Connects to a peer, returning its mux and the task that drives it.
 async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> {
     let timed_out = |_| Error::new(ErrorKind::TimedOut, "handshake timed out");
+    use seth_p2p::tls::{self, Plane};
+    if tls::enabled() {
+        let open = |plane| async move {
+            let conn = tls::connect(tcp::dial(&peer.address).await?, plane).await?;
+            seth_p2p::handshake::handshake_over(conn, seed, None).await
+        };
+        let ((conn, remote), (bulk, same)) = tokio::time::timeout(DIAL_TIMEOUT, async {
+            tokio::try_join!(open(Plane::Control), open(Plane::Bulk))
+        })
+        .await
+        .map_err(timed_out)??;
+        if remote.node_key != peer.node_key || same.node_key != peer.node_key {
+            return Err(invalid("peer has a different node key"));
+        }
+        let mux = Mux::new(client_config());
+        let run = mux.clone();
+        let run = tokio::spawn(async move {
+            let planes = ((conn.reader, conn.writer), (bulk.reader, bulk.writer));
+            let _ = run
+                .run_planes(planes.0, planes.1, &seth_p2p::giga::BULK_KINDS)
+                .await;
+        });
+        return Ok((mux, run));
+    }
     let (conn, remote) = tokio::time::timeout(DIAL_TIMEOUT, async {
         handshake(tcp::dial(&peer.address).await?, seed, None).await
     })

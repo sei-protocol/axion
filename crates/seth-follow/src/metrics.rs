@@ -848,7 +848,48 @@ fn recovery_rows() -> String {
          seth_follow_pq_verify_seconds_total {}\n",
         nanos as f64 / 1e9
     );
+    out += "# HELP seth_p2p_sent_total Messages queued to peers, by stream kind.\n\
+            # TYPE seth_p2p_sent_total counter\n\
+            # HELP seth_p2p_sent_bytes_total Message bytes queued to peers, by stream kind.\n\
+            # TYPE seth_p2p_sent_bytes_total counter\n";
+    for (kind, (msgs, bytes)) in seth_p2p::mux::sent().iter().enumerate() {
+        if *msgs > 0 {
+            out += &format!(
+                "seth_p2p_sent_total{{kind=\"{kind}\"}} {msgs}\n\
+                 seth_p2p_sent_bytes_total{{kind=\"{kind}\"}} {bytes}\n"
+            );
+        }
+    }
+    out += &format!(
+        "# HELP seth_p2p_written_bytes_total Bytes written to peer sockets, framing included.\n\
+         # TYPE seth_p2p_written_bytes_total counter\n\
+         seth_p2p_written_bytes_total {}\n\
+         # HELP seth_process_cpu_seconds_total CPU time this process has used.\n\
+         # TYPE seth_process_cpu_seconds_total counter\n\
+         seth_process_cpu_seconds_total {}\n",
+        seth_p2p::secret::written(),
+        cpu_seconds()
+    );
     out
+}
+
+/// CPU seconds this process has used, from `/proc`; zero where there is none.
+fn cpu_seconds() -> f64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    // The fields after the command name, which may hold spaces.
+    let fields: Vec<&str> = stat
+        .rsplit(')')
+        .next()
+        .unwrap_or_default()
+        .split(' ')
+        .collect();
+    let ticks = |i: usize| {
+        fields
+            .get(i)
+            .and_then(|f| f.parse::<f64>().ok())
+            .unwrap_or(0.0)
+    };
+    (ticks(12) + ticks(13)) / 100.0
 }
 
 /// The load on the RPC server, then the calls answered on each method

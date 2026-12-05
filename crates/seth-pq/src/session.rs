@@ -740,7 +740,18 @@ impl<'a, S> Block<'a, S> {
     where
         S: Slots<E>,
     {
-        let mut block = Self {
+        let mut block = Self::unexpired(spec, chain_id, height, slots)?;
+        block.expire()?;
+        Ok(block)
+    }
+
+    /// The sessions the block at `height` starts from, with nothing
+    /// expired yet: what a validator checks a submission against.
+    pub fn unexpired<E>(spec: &'a Spec, chain_id: u64, height: u64, slots: &'a S) -> Result<Self, E>
+    where
+        S: Slots<E>,
+    {
+        Ok(Self {
             spec,
             chain_id,
             height,
@@ -749,9 +760,7 @@ impl<'a, S> Block<'a, S> {
             writes: Writes::new(),
             read: BTreeMap::new(),
             steps: 0,
-        };
-        block.expire()?;
-        Ok(block)
+        })
     }
 
     /// What the block writes to the registry.

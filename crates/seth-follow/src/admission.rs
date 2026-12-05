@@ -765,7 +765,11 @@ impl Gate {
     fn session(&self, node: &Node, mut raw: Vec<u8>, tx: &DecodedTx) -> Result<[u8; 32], String> {
         let view = self.published.load();
         let registry = |slot: U256| view.registry(slot);
-        let mut block = session::Block::new(&self.evm.pq, self.evm.chain_id, view.next, &registry)
+        // Without what the block expires first, which costs a block's
+        // commitments to work out: one taken for a number about to close
+        // is dropped when its lane is executed.
+        let (pq, chain_id) = (&self.evm.pq, self.evm.chain_id);
+        let mut block = session::Block::unexpired(pq, chain_id, view.next, &registry)
             .map_err(|_| "reading the state database")?;
         let refused = |reject: session::Reject| format!("unauthorized: {reject:?}");
         let gas = match &tx.auth {

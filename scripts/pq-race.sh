@@ -16,6 +16,8 @@
 #              this tree with secp256k1 accounts and an ed25519 committee
 #   sip5-fetch sip5 with validators fetching every lane block from peers
 #              again, as before they executed the ones they hold
+#   sip5-ed, sip5-ed-fetch
+#              sip5 and sip5-fetch under an ed25519 committee
 #   sip5-b<n>, sip5-slh-b<n>
 #              sip5 and sip5-slh with each account signing <n> of its
 #              transactions at once
@@ -133,6 +135,8 @@ for variant in $variants; do
         tree-classical) auth=classical prefix=RATES consensus=classical ;;
         sip5) auth=mldsa44 prefix=RATES ;;
         sip5-fetch) auth=mldsa44 prefix=RATES fetch_blocks=1 ;;
+        sip5-ed) auth=mldsa44 prefix=RATES consensus=classical ;;
+        sip5-ed-fetch) auth=mldsa44 prefix=RATES consensus=classical fetch_blocks=1 ;;
         sip5-slh) auth=slh128s prefix=SLH_RATES ;;
         sip5-fn) auth=fndsa512 prefix=RATES ;;
         sip5-b*) auth=mldsa44 prefix=RATES batch=${variant#sip5-b} ;;

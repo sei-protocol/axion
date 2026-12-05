@@ -8,7 +8,7 @@ use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{keccak256, Address, Bytes, Log, LogData, Signature, TxKind, U256};
 use k256::ecdsa::SigningKey;
-use seth_blockstm::BlockStm;
+use seth_blockstm::{BlockStm, Interpreter};
 use seth_engine::{
     Engine, EngineError, Env, HookError, NativeCall, NativeOutcome, NativeState, Natives,
     NoNatives, Sequential,
@@ -175,12 +175,18 @@ fn a_failed_state_read_cannot_apply_a_block() {
         workers: NonZeroUsize::new(4).unwrap(),
         min_txs: 0,
         min_gas: 0,
+        interpreter: Interpreter::Revm,
+    };
+    let evm2_stm = BlockStm {
+        interpreter: Interpreter::Evm2,
+        ..stm
     };
     let mut state = FlatState::over(Arc::new(Unreadable), Default::default()).unwrap();
     let checksum = state.checksum();
     for (engine, natives) in [
         (&Sequential as &dyn Engine, &NoNatives as &dyn Natives),
         (&stm, &NoNatives),
+        (&evm2_stm, &NoNatives),
         (&seth_engine::Evm2Sequential, &NoNatives),
         (&Sequential, &Counter),
         (&seth_engine::Evm2Sequential, &Counter),
@@ -226,15 +232,22 @@ fn native_contracts_run_alike_on_both_engines() {
     assert_eq!(evm2, sequential);
     assert_eq!(evm2_state.entries(), sequential_state.entries());
 
-    let engine = BlockStm {
-        workers: NonZeroUsize::new(4).expect("workers"),
-        min_txs: 0,
-        min_gas: 0,
-    };
-    for _ in 0..20 {
-        let (parallel, parallel_state) = run(&engine);
-        assert_eq!(parallel, sequential);
-        assert_eq!(parallel_state.entries(), sequential_state.entries());
+    for interpreter in [Interpreter::Revm, Interpreter::Evm2] {
+        let engine = BlockStm {
+            workers: NonZeroUsize::new(4).expect("workers"),
+            min_txs: 0,
+            min_gas: 0,
+            interpreter,
+        };
+        for _ in 0..20 {
+            let (parallel, parallel_state) = run(&engine);
+            assert_eq!(parallel, sequential, "{interpreter:?}");
+            assert_eq!(
+                parallel_state.entries(),
+                sequential_state.entries(),
+                "{interpreter:?}"
+            );
+        }
     }
 }
 
@@ -308,6 +321,11 @@ fn undone_native_writes_keep_no_refund() {
         workers: NonZeroUsize::new(4).expect("workers"),
         min_txs: 0,
         min_gas: 0,
+        interpreter: Interpreter::Revm,
+    };
+    let evm2_engine = BlockStm {
+        interpreter: Interpreter::Evm2,
+        ..engine
     };
     let undo = Undo { hooks_only: false };
     let (sequential, _) = run_undo(&Sequential, &undo);
@@ -315,6 +333,7 @@ fn undone_native_writes_keep_no_refund() {
     let gas: Vec<_> = sequential.receipts.iter().map(|r| r.gas_used).collect();
     assert_eq!(gas[0], gas[1], "{gas:?}");
     assert_eq!(run_undo(&engine, &undo).0, sequential);
+    assert_eq!(run_undo(&evm2_engine, &undo).0, sequential);
     assert_eq!(run_undo(&seth_engine::Evm2Sequential, &undo).0, sequential);
 }
 
@@ -385,11 +404,17 @@ fn native_balance_overflow_halts_all_engines() {
         workers: NonZeroUsize::new(2).expect("workers"),
         min_txs: 2,
         min_gas: 0,
+        interpreter: Interpreter::Revm,
+    };
+    let evm2_blockstm = BlockStm {
+        interpreter: Interpreter::Evm2,
+        ..blockstm
     };
     for (name, engine) in [
         ("sequential", &Sequential as &dyn Engine),
         ("block-stm", &blockstm as &dyn Engine),
         ("evm2", &seth_engine::Evm2Sequential as &dyn Engine),
+        ("evm2-block-stm", &evm2_blockstm as &dyn Engine),
     ] {
         let mut s = state.clone();
         let err = execute_block_over(engine, &CreditOverflow, &mut s, &|_| None, &block, &chain)

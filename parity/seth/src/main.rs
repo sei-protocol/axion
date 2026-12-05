@@ -2,7 +2,7 @@
 //! prints each field where the two executors disagree.
 
 use serde_json::{json, Value};
-use seth_blockstm::BlockStm;
+use seth_blockstm::{BlockStm, Interpreter};
 use seth_conformance::evm_only_input;
 use seth_engine::{Engine, Evm2Sequential, Natives, NoNatives, Sequential};
 use seth_executor::{execute_block_over, BlockOutput, FlatState, Receipt};
@@ -18,14 +18,21 @@ fn main() -> ExitCode {
         min_gas: 0,
         ..BlockStm::default()
     };
+    let evm2_block_stm = BlockStm {
+        interpreter: Interpreter::Evm2,
+        ..block_stm
+    };
     let (Some(path), engine) = (env::args().nth(1), env::args().nth(2)) else {
-        eprintln!("usage: seth-parity <sei-chain output> [sequential|block-stm]");
+        eprintln!(
+            "usage: seth-parity <sei-chain output> [sequential|block-stm|evm2|evm2-block-stm]"
+        );
         return ExitCode::from(2);
     };
     let engine: &dyn Engine = match engine.as_deref() {
         None | Some("sequential") => &Sequential,
         Some("evm2") => &Evm2Sequential,
         Some("block-stm") => &block_stm,
+        Some("evm2-block-stm") => &evm2_block_stm,
         Some(other) => {
             eprintln!("unknown engine {other}");
             return ExitCode::from(2);

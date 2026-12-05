@@ -8,6 +8,7 @@
 //! [`Sequential`] engine's.
 
 mod codes;
+mod evm2_vm;
 mod memory;
 mod scheduler;
 
@@ -33,8 +34,8 @@ use revm::{
     Database, ExecuteEvm,
 };
 use seth_engine::{
-    check_balances_conserved, tx_env, Engine, EngineError, EngineOutput, Env, Natives, Outcome,
-    PreState, Refusal, Sequential, StateReadError,
+    check_balances_conserved, tx_env, Engine, EngineError, EngineOutput, Env, Evm2Sequential,
+    Natives, Outcome, PreState, Refusal, Sequential, StateReadError,
 };
 use seth_evm_tx::DecodedTx;
 
@@ -58,6 +59,28 @@ pub struct BlockStm {
     /// intrinsic 21,000 each run on [`Sequential`]: their transactions are
     /// too cheap for parallel execution to pay off.
     pub min_gas: u64,
+    /// The interpreter transactions run on.
+    pub interpreter: Interpreter,
+}
+
+/// The EVM implementation a [`BlockStm`] runs transactions on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Interpreter {
+    /// revm, falling back to [`Sequential`].
+    #[default]
+    Revm,
+    /// `evm2`, falling back to [`Evm2Sequential`].
+    Evm2,
+}
+
+impl Interpreter {
+    /// The engine blocks run on when Block-STM does not pay off.
+    fn sequential(self) -> &'static dyn Engine {
+        match self {
+            Interpreter::Revm => &Sequential,
+            Interpreter::Evm2 => &Evm2Sequential,
+        }
+    }
 }
 
 impl Default for BlockStm {
@@ -66,6 +89,7 @@ impl Default for BlockStm {
             workers: NonZeroUsize::new(rayon::current_num_threads()).unwrap_or(NonZeroUsize::MIN),
             min_txs: 64,
             min_gas: 4_000_000,
+            interpreter: Interpreter::Revm,
         }
     }
 }
@@ -78,18 +102,38 @@ impl Engine for BlockStm {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<EngineOutput, EngineError> {
+        match self.speculate(env, txs, state, natives)? {
+            Some(output) => Ok(output),
+            None => self
+                .interpreter
+                .sequential()
+                .execute(env, txs, state, natives),
+        }
+    }
+}
+
+impl BlockStm {
+    /// Runs the block in parallel, or `None` when it needs the sequential
+    /// engine instead.
+    fn speculate(
+        &self,
+        env: &Env,
+        txs: &[DecodedTx],
+        state: &dyn PreState,
+        natives: &dyn Natives,
+    ) -> Result<Option<EngineOutput>, EngineError> {
         let gas = txs
             .iter()
             .map(|tx| tx.gas_limit().saturating_sub(21_000))
             .fold(0u64, u64::saturating_add);
         if self.workers.get() == 1 || txs.len() < self.min_txs.max(2) || gas < self.min_gas {
-            return Sequential.execute(env, txs, state, natives);
+            return Ok(None);
         }
         let block = Block {
+            interpreter: self.interpreter,
             env,
             natives,
             txs,
-            state,
             memory: Memory::new(state, txs.len(), env.coinbase),
             scheduler: Scheduler::new(txs.len()),
             runs: txs.iter().map(|_| Mutex::new(None)).collect(),
@@ -117,7 +161,7 @@ impl Engine for BlockStm {
             return Err(error);
         }
         if block.contended.load(SeqCst) {
-            return Sequential.execute(env, txs, state, natives);
+            return Ok(None);
         }
         block.finish()
     }
@@ -146,11 +190,31 @@ enum Stop {
     Fatal(EngineError),
 }
 
+/// Runs transactions of a [`Block`] against its memory.
+trait Worker {
+    /// Runs `tx` against the memory as seen from its position.
+    fn execute(
+        &mut self,
+        block: &Block<'_>,
+        tx: usize,
+    ) -> Result<(Run, Vec<(Location, Entry)>), Stop>;
+}
+
+impl Worker for WorkerEvm<'_> {
+    fn execute(
+        &mut self,
+        block: &Block<'_>,
+        tx: usize,
+    ) -> Result<(Run, Vec<(Location, Entry)>), Stop> {
+        block.execute(self, tx)
+    }
+}
+
 struct Block<'a> {
+    interpreter: Interpreter,
     env: &'a Env,
     natives: &'a dyn Natives,
     txs: &'a [DecodedTx],
-    state: &'a dyn PreState,
     memory: Memory<'a>,
     scheduler: Scheduler,
     runs: Vec<Mutex<Option<Run>>>,
@@ -163,13 +227,23 @@ struct Block<'a> {
 }
 
 impl Block<'_> {
+    fn with_worker<R>(&self, f: impl FnOnce(&mut dyn Worker) -> R) -> R {
+        match self.interpreter {
+            Interpreter::Revm => f(&mut self.evm()),
+            Interpreter::Evm2 => evm2_vm::with_worker(self, f),
+        }
+    }
+
     fn work(&self) {
-        let mut evm = self.evm();
+        self.with_worker(|worker| self.run(worker));
+    }
+
+    fn run(&self, worker: &mut dyn Worker) {
         let mut task = None;
         let mut idle = 0u32;
         while !self.scheduler.done() {
             task = match task {
-                Some(Task::Execute(tx, incarnation)) => self.try_execute(&mut evm, tx, incarnation),
+                Some(Task::Execute(tx, incarnation)) => self.try_execute(worker, tx, incarnation),
                 Some(Task::Validate(tx, incarnation)) => self.validate(tx, incarnation),
                 None => {
                     let next = self.scheduler.next_task();
@@ -195,9 +269,9 @@ impl Block<'_> {
         self.scheduler.halt();
     }
 
-    fn try_execute(&self, evm: &mut WorkerEvm<'_>, tx: usize, incarnation: usize) -> Option<Task> {
+    fn try_execute(&self, worker: &mut dyn Worker, tx: usize, incarnation: usize) -> Option<Task> {
         loop {
-            match self.execute(evm, tx) {
+            match worker.execute(self, tx) {
                 Ok((run, writes)) => {
                     self.executions.fetch_add(1, SeqCst);
                     let wrote_new = self.memory.record(tx, writes);
@@ -248,7 +322,7 @@ impl Block<'_> {
         self.scheduler.finish_validation(tx, aborted)
     }
 
-    /// Runs `tx` against the memory as seen from its position.
+    /// A revm worker.
     fn evm(&self) -> WorkerEvm<'_> {
         let db = MemoryDb {
             memory: &self.memory,
@@ -391,8 +465,9 @@ impl Block<'_> {
     }
 
     /// Applies the block gas pool in order. Transactions from the first one
-    /// that no longer fits are re-run in order on the final prefix.
-    fn finish(mut self) -> Result<EngineOutput, EngineError> {
+    /// that no longer fits are re-run in order on the final prefix. `None`
+    /// if the block needs the sequential engine.
+    fn finish(mut self) -> Result<Option<EngineOutput>, EngineError> {
         let mut runs = std::mem::take(&mut self.runs)
             .into_par_iter()
             .map(|run| {
@@ -420,39 +495,50 @@ impl Block<'_> {
             }
         }
         if let Some(cut) = cut {
-            let mut evm = self.evm();
             for tx in cut..self.txs.len() {
                 self.memory.record(tx, Vec::new());
             }
-            for (tx, outcome) in runs.iter_mut().enumerate().skip(cut) {
-                *outcome = {
-                    let run = if self.txs[tx].gas_limit() > remaining {
-                        Ok((Run::rejected(Refusal::GasLimitReached), Vec::new()))
-                    } else {
-                        self.execute(&mut evm, tx)
-                    };
-                    let (run, writes) = match run {
-                        Ok(executed) => executed,
-                        Err(Stop::Sequential) => {
-                            return Sequential.execute(self.env, self.txs, self.state, self.natives)
-                        }
-                        Err(Stop::Blocked(_)) => {
-                            return Err(EngineError::Invariant("blocked after scheduling"))
-                        }
-                        Err(Stop::Fatal(error)) => return Err(error),
-                    };
-                    self.memory.record(tx, writes);
-                    if let Outcome::Executed(result) = &run.outcome {
-                        remaining = remaining.saturating_sub(result.tx_gas_used());
-                    }
-                    run.outcome
-                };
+            let rerun = self.with_worker(|worker| self.rerun(worker, &mut runs, cut, remaining))?;
+            if !rerun {
+                return Ok(None);
             }
         }
-        Ok(EngineOutput {
+        Ok(Some(EngineOutput {
             outcomes: runs,
             changes: self.memory.changes()?,
-        })
+        }))
+    }
+
+    /// Re-runs the transactions from `cut` in order, with `remaining` block
+    /// gas. False if the block needs the sequential engine.
+    fn rerun(
+        &self,
+        worker: &mut dyn Worker,
+        runs: &mut [Outcome],
+        cut: usize,
+        mut remaining: u64,
+    ) -> Result<bool, EngineError> {
+        for (tx, outcome) in runs.iter_mut().enumerate().skip(cut) {
+            let run = if self.txs[tx].gas_limit() > remaining {
+                Ok((Run::rejected(Refusal::GasLimitReached), Vec::new()))
+            } else {
+                worker.execute(self, tx)
+            };
+            let (run, writes) = match run {
+                Ok(executed) => executed,
+                Err(Stop::Sequential) => return Ok(false),
+                Err(Stop::Blocked(_)) => {
+                    return Err(EngineError::Invariant("blocked after scheduling"))
+                }
+                Err(Stop::Fatal(error)) => return Err(error),
+            };
+            self.memory.record(tx, writes);
+            if let Outcome::Executed(result) = &run.outcome {
+                remaining = remaining.saturating_sub(result.tx_gas_used());
+            }
+            *outcome = run.outcome;
+        }
+        Ok(true)
     }
 }
 
@@ -571,7 +657,81 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::Bytes;
+    use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+    use alloy_eips::eip2718::Encodable2718;
+    use alloy_primitives::{keccak256, Bytes, Signature, TxKind, B256};
+    use k256::ecdsa::SigningKey;
+    use seth_engine::NoNatives;
+    use seth_executor::{decode_block, ChainSpec, FlatState, SpecId};
+    use seth_state_layout::{balance_key, flat};
+
+    #[test]
+    fn independent_transfers_run_in_parallel_on_both_interpreters() {
+        let chain = ChainSpec {
+            chain_id: 713_715,
+            spec: SpecId::AMSTERDAM,
+        };
+        let keys = (1..=8u8).map(|i| SigningKey::from_slice(&[i; 32]).expect("key"));
+        let (mut writes, mut raw) = (Vec::new(), Vec::new());
+        for (i, key) in keys.enumerate() {
+            let point = key.verifying_key().to_encoded_point(false);
+            let sender = Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..]);
+            writes.push(flat::Write {
+                key: balance_key(&sender.into()).to_vec(),
+                value: Some(U256::from(10u64.pow(18)).to_be_bytes::<32>().to_vec()),
+            });
+            let tx = TxEip1559 {
+                chain_id: chain.chain_id,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 8,
+                gas_limit: 21_000,
+                to: TxKind::Call(Address::repeat_byte(0x90 + i as u8)),
+                value: U256::from(1),
+                ..Default::default()
+            };
+            let (sig, recid) = key
+                .sign_prehash_recoverable(tx.signature_hash().as_slice())
+                .expect("signature");
+            let signature = Signature::from_bytes_and_parity(&sig.to_bytes(), recid.is_y_odd());
+            let mut encoded = Vec::new();
+            TxEnvelope::Eip1559(tx.into_signed(signature)).encode_2718(&mut encoded);
+            raw.push(encoded);
+        }
+        let mut state = FlatState::new();
+        state.apply(0, &writes).expect("pre-state");
+        let txs = decode_block(&raw, &chain).expect("decode");
+        let env = Env {
+            chain_id: chain.chain_id,
+            spec: chain.spec,
+            number: 5,
+            timestamp: 1_700_000_000,
+            time_nanos: 1_700_000_000_000_000_000,
+            gas_limit: 30_000_000,
+            coinbase: Address::repeat_byte(0xcb),
+            base_fee: 7,
+            prevrandao: B256::repeat_byte(1),
+            parent_hash: B256::repeat_byte(2),
+            epoch: None,
+            closing_epoch: None,
+        };
+        for interpreter in [Interpreter::Revm, Interpreter::Evm2] {
+            let engine = BlockStm {
+                workers: NonZeroUsize::new(4).expect("workers"),
+                min_txs: 0,
+                min_gas: 0,
+                interpreter,
+            };
+            let parallel = engine
+                .speculate(&env, &txs, &state, &NoNatives)
+                .expect("execute")
+                .unwrap_or_else(|| panic!("{interpreter:?} fell back to sequential"));
+            let sequential = interpreter
+                .sequential()
+                .execute(&env, &txs, &state, &NoNatives)
+                .expect("sequential");
+            assert_eq!(parallel.outcomes, sequential.outcomes, "{interpreter:?}");
+        }
+    }
 
     #[test]
     fn new_code_only_when_code_hash_changes() {

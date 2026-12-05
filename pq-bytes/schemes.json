@@ -1,0 +1,53 @@
+{
+  "rows": [
+    {
+      "keygen_micros": 232.174,
+      "pk_bytes": 1312,
+      "scheme": "ML-DSA-44 (fips204 0.4.6)",
+      "sig_bytes": 2420,
+      "sign_micros": 485.41491199999996,
+      "verify_micros": 100.1593314
+    },
+    {
+      "keygen_micros": 2899.09525,
+      "pk_bytes": 897,
+      "scheme": "FN-DSA-512 (fn-dsa 0.4.0)",
+      "sig_bytes": 666,
+      "sig_padding_bytes_mean": 10.9372,
+      "sign_micros": 279.4160494,
+      "verify_micros": 17.894432199999997
+    },
+    {
+      "keygen_micros": 97799.831,
+      "pk_bytes": 32,
+      "scheme": "SLH-DSA-SHA2-128s (slh-dsa 0.2.0)",
+      "sig_bytes": 7856,
+      "sign_micros": 758377.5754999999,
+      "verify_micros": 758.350788
+    },
+    {
+      "keygen_micros": 83556.129,
+      "pk_bytes": 56,
+      "scheme": "LMS-SHA256-M32-H5/W8 (lms-signature 0.1.0-rc.2), 32 signatures",
+      "sig_bytes": 1292,
+      "sign_micros": 1302.6368125000001,
+      "verify_micros": 1337.8763125
+    },
+    {
+      "keygen_micros": 2932515.229,
+      "pk_bytes": 56,
+      "scheme": "LMS-SHA256-M32-H10/W8, 1,024 signatures",
+      "sig_bytes": 1452,
+      "sign_micros": 1245.33225,
+      "verify_micros": 1300.788
+    },
+    {
+      "keygen_micros": 357876.629,
+      "pk_bytes": 56,
+      "scheme": "LMS-SHA256-M32-H10/W4, 1,024 signatures",
+      "sig_bytes": 2508,
+      "sign_micros": 177.76962500000002,
+      "verify_micros": 159.9970625
+    }
+  ]
+}

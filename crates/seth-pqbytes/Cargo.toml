@@ -1,0 +1,21 @@
+[package]
+name = "seth-pqbytes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44"] }
+fn-dsa = "=0.4.0"
+lms-signature = "=0.1.0-rc.2"
+lz4_flex = "=0.14.2"
+rand_core = "=0.6.4"
+rayon.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+signature = { version = "=3.0.0", features = ["rand_core"] }
+slh-dsa = "=0.2.0"
+zstd = { version = "=0.14.5", features = ["zdict_builder"] }
+
+[lints]
+workspace = true

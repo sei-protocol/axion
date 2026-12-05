@@ -8,7 +8,7 @@ use fn_dsa::{
     KeyPairGenerator as _, SigningKey as _, VerifyingKey as _, FN_DSA_LOGN_512, HASH_ID_RAW,
 };
 use sha2::{Digest as _, Sha256};
-use slh_dsa::Sha2_128s;
+use slh_dsa::{Sha2_128s, Shake192f, Shake192s};
 use std::sync::Mutex;
 
 /// SIP-5 `SIP5_ML_DSA_CONTEXT`. PIN: also `PQ_TX_CONTEXT`, which SIP-5 uses
@@ -22,6 +22,11 @@ pub const SLH_DSA_SHA2_128S: u8 = 0x02;
 /// PIN: FN-DSA-512 as the `fn-dsa` crate drafts it, ahead of FIPS 206: the
 /// padded 666-byte signature, over the raw message under [`CONTEXT`].
 pub const FN_DSA_512: u8 = 0x03;
+/// PIN: SLH-DSA-SHAKE-192f, the hash-based profile at category 3 that
+/// signs fast.
+pub const SLH_DSA_SHAKE_192F: u8 = 0x04;
+/// PIN: SLH-DSA-SHAKE-192s, the one that signs small.
+pub const SLH_DSA_SHAKE_192S: u8 = 0x05;
 
 /// The exact public key and signature lengths of `alg`, if it is a profile.
 pub const fn lengths(alg: u8) -> Option<(usize, usize)> {
@@ -29,6 +34,8 @@ pub const fn lengths(alg: u8) -> Option<(usize, usize)> {
         ML_DSA_44 => Some((1312, 2420)),
         SLH_DSA_SHA2_128S => Some((32, 7856)),
         FN_DSA_512 => Some((897, 666)),
+        SLH_DSA_SHAKE_192F => Some((48, 35664)),
+        SLH_DSA_SHAKE_192S => Some((48, 16224)),
         _ => None,
     }
 }
@@ -50,19 +57,43 @@ pub fn verify(alg: u8, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
             let (pk, sig) = (MLDSA44VerificationKey::new(pk), MLDSA44Signature::new(sig));
             verify(&pk, msg, CONTEXT, &sig).is_ok()
         }
-        SLH_DSA_SHA2_128S => {
-            let (Ok(pk), Ok(sig)) = (
-                slh_dsa::VerifyingKey::<Sha2_128s>::try_from(pk),
-                slh_dsa::Signature::<Sha2_128s>::try_from(sig),
-            ) else {
-                return false;
-            };
-            pk.try_verify_with_context(msg, CONTEXT, &sig).is_ok()
-        }
+        SLH_DSA_SHA2_128S => slh_verify::<Sha2_128s>(pk, msg, sig),
+        SLH_DSA_SHAKE_192F => slh_verify::<Shake192f>(pk, msg, sig),
+        SLH_DSA_SHAKE_192S => slh_verify::<Shake192s>(pk, msg, sig),
         FN_DSA_512 => fn_dsa::VerifyingKeyStandard::decode(pk)
             .is_some_and(|pk| pk.verify(sig, &fn_dsa::DomainContext(CONTEXT), &HASH_ID_RAW, msg)),
         _ => false,
     }
+}
+
+fn slh_verify<P: slh_dsa::ParameterSet>(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    let (Ok(pk), Ok(sig)) = (
+        slh_dsa::VerifyingKey::<P>::try_from(pk),
+        slh_dsa::Signature::<P>::try_from(sig),
+    ) else {
+        return false;
+    };
+    pk.try_verify_with_context(msg, CONTEXT, &sig).is_ok()
+}
+
+fn slh_key<P: slh_dsa::ParameterSet>(seed: &[u8; 32], n: usize) -> Box<slh_dsa::SigningKey<P>> {
+    let part = |l: &[u8]| crate::expand(seed, l, n);
+    Box::new(slh_dsa::SigningKey::slh_keygen_internal(
+        &part(b"sk_seed"),
+        &part(b"sk_prf"),
+        &part(b"pk_seed"),
+    ))
+}
+
+fn slh_public<P: slh_dsa::ParameterSet>(sk: &slh_dsa::SigningKey<P>) -> Vec<u8> {
+    let vk: &slh_dsa::VerifyingKey<P> = sk.as_ref();
+    vk.to_vec()
+}
+
+fn slh_sign<P: slh_dsa::ParameterSet>(sk: &slh_dsa::SigningKey<P>, msg: &[u8]) -> Vec<u8> {
+    sk.try_sign_with_context(msg, CONTEXT, None)
+        .expect("the context is under 256 bytes")
+        .to_vec()
 }
 
 /// SHA-256 of a seed and a counter: the randomness FN-DSA takes, made
@@ -98,6 +129,8 @@ impl rand_core::RngCore for Stream {
 pub enum Key {
     MlDsa44(Box<ml_dsa_44::PrivateKey>, Vec<u8>),
     Slh128s(Box<slh_dsa::SigningKey<Sha2_128s>>),
+    Slh192f(Box<slh_dsa::SigningKey<Shake192f>>),
+    Slh192s(Box<slh_dsa::SigningKey<Shake192s>>),
     FnDsa512(Mutex<Box<fn_dsa::SigningKeyStandard>>, Vec<u8>, [u8; 32]),
 }
 
@@ -109,16 +142,9 @@ impl Key {
                 let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(seed);
                 Some(Self::MlDsa44(Box::new(sk), pk.into_bytes().to_vec()))
             }
-            SLH_DSA_SHA2_128S => {
-                let part = |l: &[u8]| crate::expand(seed, l, 16);
-                Some(Self::Slh128s(Box::new(
-                    slh_dsa::SigningKey::slh_keygen_internal(
-                        &part(b"sk_seed"),
-                        &part(b"sk_prf"),
-                        &part(b"pk_seed"),
-                    ),
-                )))
-            }
+            SLH_DSA_SHA2_128S => Some(Self::Slh128s(slh_key(seed, 16))),
+            SLH_DSA_SHAKE_192F => Some(Self::Slh192f(slh_key(seed, 24))),
+            SLH_DSA_SHAKE_192S => Some(Self::Slh192s(slh_key(seed, 24))),
             FN_DSA_512 => {
                 let mut sk = [0; fn_dsa::sign_key_size(FN_DSA_LOGN_512)];
                 let mut pk = vec![0; fn_dsa::vrfy_key_size(FN_DSA_LOGN_512)];
@@ -139,6 +165,8 @@ impl Key {
         match self {
             Self::MlDsa44(..) => ML_DSA_44,
             Self::Slh128s(_) => SLH_DSA_SHA2_128S,
+            Self::Slh192f(_) => SLH_DSA_SHAKE_192F,
+            Self::Slh192s(_) => SLH_DSA_SHAKE_192S,
             Self::FnDsa512(..) => FN_DSA_512,
         }
     }
@@ -146,10 +174,9 @@ impl Key {
     pub fn public(&self) -> Vec<u8> {
         match self {
             Self::MlDsa44(_, pk) | Self::FnDsa512(_, pk, _) => pk.clone(),
-            Self::Slh128s(sk) => {
-                let vk: &slh_dsa::VerifyingKey<Sha2_128s> = (**sk).as_ref();
-                vk.to_vec()
-            }
+            Self::Slh128s(sk) => slh_public(sk),
+            Self::Slh192f(sk) => slh_public(sk),
+            Self::Slh192s(sk) => slh_public(sk),
         }
     }
 
@@ -160,10 +187,9 @@ impl Key {
                 .try_sign_with_seed(&[0; 32], msg, CONTEXT)
                 .expect("the context is under 256 bytes")
                 .to_vec(),
-            Self::Slh128s(sk) => sk
-                .try_sign_with_context(msg, CONTEXT, None)
-                .expect("the context is under 256 bytes")
-                .to_vec(),
+            Self::Slh128s(sk) => slh_sign(sk, msg),
+            Self::Slh192f(sk) => slh_sign(sk, msg),
+            Self::Slh192s(sk) => slh_sign(sk, msg),
             Self::FnDsa512(sk, _, seed) => {
                 let mut sig = vec![0; fn_dsa::signature_size(FN_DSA_LOGN_512)];
                 let salt = Sha256::new()
@@ -191,7 +217,13 @@ mod tests {
 
     #[test]
     fn each_profile_signs_and_verifies_at_its_exact_lengths() {
-        for alg in [ML_DSA_44, SLH_DSA_SHA2_128S, FN_DSA_512] {
+        for alg in [
+            ML_DSA_44,
+            SLH_DSA_SHA2_128S,
+            FN_DSA_512,
+            SLH_DSA_SHAKE_192F,
+            SLH_DSA_SHAKE_192S,
+        ] {
             let key = Key::from_seed(alg, &[7; 32]).unwrap();
             let (pk, sig) = (key.public(), key.sign(&[1; 32]));
             assert_eq!(lengths(alg), Some((pk.len(), sig.len())));
@@ -203,7 +235,7 @@ mod tests {
             bad[40] ^= 1;
             assert!(!verify(alg, &pk, &[1; 32], &bad));
         }
-        assert!(Key::from_seed(4, &[7; 32]).is_none());
+        assert!(Key::from_seed(6, &[7; 32]).is_none());
     }
 
     /// AWS-LC verifies only under the empty context, so a SIP-5 signature

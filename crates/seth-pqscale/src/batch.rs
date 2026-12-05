@@ -7,7 +7,7 @@ use alloy_primitives::{Address, Bytes, TxKind, U256};
 use serde_json::{json, Value};
 use seth_pq::account::Key;
 use seth_sip5::tx::{batch_message, decode_batch, encode_batch, sign_batch, Fees, PqAuthTx, Tx};
-use seth_sip5::{ML_DSA_44, SLH_DSA_SHA2_128S};
+use seth_sip5::{ML_DSA_44, SLH_DSA_SHA2_128S, SLH_DSA_SHAKE_192F, SLH_DSA_SHAKE_192S};
 
 /// An ERC-20 transfer's calldata length.
 const CALLDATA: usize = 68;
@@ -111,6 +111,8 @@ pub fn rows() -> Vec<Value> {
     let schemes = [
         (ML_DSA_44, "ml-dsa-44"),
         (SLH_DSA_SHA2_128S, "slh-dsa-sha2-128s"),
+        (SLH_DSA_SHAKE_192F, "slh-dsa-shake-192f"),
+        (SLH_DSA_SHAKE_192S, "slh-dsa-shake-192s"),
     ];
     let mut rows = Vec::new();
     for (alg, name) in schemes {

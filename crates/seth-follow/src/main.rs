@@ -33,8 +33,9 @@ use seth_giga::epochs::EpochParams;
 use seth_giga::governance;
 use seth_gov::upgrade;
 use seth_lthash::LtHash;
-use seth_p2p::autobahn::AppQc;
-use seth_p2p::follow::{skipped_road, Epochs, Follower, Genesis, RoadBlock};
+use seth_p2p::autobahn::{AppQc, LaneBlockPos};
+use seth_p2p::follow::{skipped_road, Epochs, Follower, Genesis, Held, RoadBlock};
+use seth_p2p::serve::Data;
 
 use crate::epochs::{Ahead, Registry};
 use seth_p2p::giga::{client_config, stream_app_qcs};
@@ -2402,6 +2403,19 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
         let chain = rpc.chain();
         (chain.epochs.clone(), chain.checked + 1, chain.next)
     };
+    // A member executes the lane blocks consensus has already brought it.
+    let held = rpc.chain().validator.clone().map(|node| -> Held {
+        Arc::new(move |index, offset| {
+            let node = node.clone();
+            Box::pin(async move {
+                let pos = LaneBlockPos {
+                    index: Some(index),
+                    offset: Some(offset),
+                };
+                Data::block(&*node, &pos).await.ok().flatten()
+            })
+        })
+    });
     let follower = Follower::new(mux.clone(), epochs.clone(), next);
     let app_qcs = tokio::spawn({
         let mux = mux.clone();
@@ -2433,6 +2447,10 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             .await
             .map_err(|_| Error::new(ErrorKind::TimedOut, "no FullCommitQC stream"))??;
         let follower = follower.with_others(others);
+        let follower = match held {
+            Some(held) => follower.with_held(held),
+            None => follower,
+        };
         let (roads_tx, mut roads) = mpsc::channel(DECODED_AHEAD);
         let (network, every, senders, recoverer, saved_rows) = {
             let chain = rpc.chain();

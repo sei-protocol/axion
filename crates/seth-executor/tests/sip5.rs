@@ -865,3 +865,96 @@ fn one_signature_authorizes_a_whole_batch_and_nothing_less() {
         assert_eq!(output.receipts.len(), 0);
     }
 }
+
+/// `txs` as a road holds them, in SIP-6 canonical order at the base fee of
+/// [`Chain::block`] for a sender whose nonce is `next`.
+fn canonical(txs: &[Vec<u8>], next: u64) -> Vec<Vec<u8>> {
+    let metas: Vec<_> = txs
+        .iter()
+        .map(|raw| {
+            let seth_sip5::tx::Tx::Auth(tx) = seth_sip5::tx::Tx::decode(raw).unwrap() else {
+                unreachable!()
+            };
+            let headroom = tx.fees.max_fee_per_gas.checked_sub(7);
+            seth_ordering::TxMeta {
+                hash: keccak256(raw).0,
+                sender: tx.sender.into_array(),
+                nonce: tx.fees.nonce,
+                tip: headroom.map(|h| U256::from(h.min(tx.fees.max_priority_fee_per_gas))),
+            }
+        })
+        .collect();
+    let order = seth_ordering::order(&metas, |_| Ok::<_, std::convert::Infallible>(next));
+    let order = order.unwrap().txs;
+    order.into_iter().map(|i| txs[i].clone()).collect()
+}
+
+/// [`pq_batch`] offering `tip` and `cap`.
+fn priced(key: &Key, mut txs: Vec<PqAuthTx>, tip: u128, cap: u128) -> Vec<PqAuthTx> {
+    for tx in &mut txs {
+        tx.fees.max_priority_fee_per_gas = tip;
+        tx.fees.max_fee_per_gas = cap;
+    }
+    assert!(seth_sip5::tx::sign_batch(&mut txs, |message| key.sign(message.as_slice())));
+    txs
+}
+
+#[test]
+fn a_road_with_a_batch_and_its_replacement_runs_only_one_that_outbids_every_nonce() {
+    let mut chain = Chain::new();
+    let (owner, key) = (classical(1), pq(ML_DSA_44, 1));
+    let (me, other) = (address(&owner), address(&classical(2)));
+    let bind = Bind::own(&owner, 0, &key, chain.height).tx();
+    assert_eq!(chain.run(bind), Ran::Ok);
+    let encode = |txs: &[PqAuthTx]| txs.iter().map(PqAuthTx::encode).collect::<Vec<_>>();
+    let ran_hashes = |output: &BlockOutput| -> Vec<[u8; 32]> {
+        output.receipts.iter().map(|r| r.tx_hash).collect()
+    };
+    let hashes = |txs: &[Vec<u8>]| txs.iter().map(|tx| keccak256(tx).0).collect::<Vec<_>>();
+
+    // Two batches of the same nonces and tips: SIP-6 keeps the lower hash
+    // of each nonce, a part of each batch, and neither is authorized.
+    let old = encode(&pq_batch(me, &key, 1, 4, other));
+    let mut same = pq_batch(me, &key, 1, 4, other);
+    same.iter_mut().for_each(|tx| tx.value = U256::from(2));
+    let same = encode(&priced(&key, same, 0, 10));
+    let road = canonical(&[old.clone(), same.clone()].concat(), 1);
+    assert_eq!(road.len(), 4);
+    assert!(road != old && road != same);
+    assert_eq!(chain.block(road).receipts.len(), 0);
+
+    // A replacement outbidding every nonce wins them all, in either lane
+    // order, and runs whole.
+    let new = pq_batch(me, &key, 1, 4, other);
+    let new = encode(&priced(&key, new, 1, 11));
+    for road in [[old.clone(), new.clone()], [new.clone(), old.clone()]] {
+        assert_eq!(canonical(&road.concat(), 1), new);
+    }
+    let output = chain.block(canonical(&[old.clone(), new.clone()].concat(), 1));
+    assert_eq!(ran_hashes(&output), hashes(&new));
+
+    // A shorter replacement cancels the tail: what is left of the old batch
+    // follows it in the road, a part, and is refused at no cost.
+    let old = encode(&pq_batch(me, &key, 5, 4, other));
+    let short = pq_batch(me, &key, 5, 2, other);
+    let short = encode(&priced(&key, short, 1, 11));
+    let road = canonical(&[old.clone(), short.clone()].concat(), 5);
+    assert_eq!(road, [short.clone(), old[2..].to_vec()].concat());
+    let before = chain.balance(me);
+    let output = chain.block(road.clone());
+    assert_eq!(ran_hashes(&output), hashes(&short));
+    assert_eq!(ran(&road, &output), [true, true, false, false]);
+
+    // One transaction signed alone at the first nonce cancels a batch.
+    let old = encode(&pq_batch(me, &key, 7, 4, other));
+    let mut cancel = pq_batch(me, &key, 7, 1, other);
+    cancel[0].fees.max_priority_fee_per_gas = 1;
+    cancel[0].fees.max_fee_per_gas = 11;
+    cancel[0].batch = None;
+    cancel[0].pq_signature = key.sign(cancel[0].message().as_slice()).into();
+    let cancel = encode(&cancel);
+    let road = canonical(&[old, cancel.clone()].concat(), 7);
+    let output = chain.block(road);
+    assert_eq!(ran_hashes(&output), hashes(&cancel));
+    assert!(chain.balance(me) < before);
+}

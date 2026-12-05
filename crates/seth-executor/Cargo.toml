@@ -19,6 +19,7 @@ seth-types = { path = "../seth-types" }
 
 [dev-dependencies]
 k256.workspace = true
+seth-ordering = { path = "../seth-ordering" }
 seth-pq = { path = "../seth-pq" }
 
 [lints]

@@ -261,10 +261,12 @@ impl Signed5<'_> {
     }
 }
 
-/// The first nonce of the batch `tx` belongs to, if it belongs to one.
-pub fn batch_of(tx: &DecodedTx) -> Option<u64> {
+/// The first nonce and the count of the batch `tx` belongs to, if it
+/// belongs to one. Two batches of one sender in a block differ in one of
+/// them: a batch and a shorter one replacing it share the first nonce.
+pub fn batch_of(tx: &DecodedTx) -> Option<(u64, u16)> {
     match tx.pq.as_deref() {
-        Some(PqTx::Auth(auth)) => Some(auth.batch?.first_nonce),
+        Some(PqTx::Auth(auth)) => auth.batch.map(|batch| (batch.first_nonce, batch.count)),
         _ => None,
     }
 }

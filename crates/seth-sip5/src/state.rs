@@ -277,7 +277,7 @@ mod tests {
         assert!(params.accepts_new(ML_DSA_44) && !params.accepts_new(SLH_DSA_SHA2_128S));
         assert!(!params.disabled(SLH_DSA_SHA2_128S, 899));
         assert!(params.disabled(SLH_DSA_SHA2_128S, 900));
-        assert!(params.disabled(4, 0));
+        assert!(params.disabled(6, 0));
     }
 
     #[test]

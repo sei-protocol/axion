@@ -888,7 +888,24 @@ pub async fn run(load: Load) -> Result<Value, String> {
     let sustained_rate = best.unwrap_or(rate);
     let epoch = rekey(&net, &load, &mut accounts, load.secs, &mut rekeys).await?;
     let mut sustained = step(&net, &load, &mut accounts, sustained_rate, load.secs, epoch).await?;
-    if net.mac.as_ref().is_some_and(|mac| mac.ratchet_epochs != 0) {
+    if let Some(mac) = net.mac.as_ref().filter(|mac| mac.ratchet_epochs != 0) {
+        // A run too short to reach a key exchange waits for one, so that
+        // what it costs is measured, and loads the new keys a little. Once is
+        // enough: the exchange is the same whatever the workload.
+        if rekeys.is_empty() && matches!(load.workload, Workload::Noop) {
+            let due = accounts[0].tag_keys[0].due(mac.ratchet_epochs);
+            while net.epoch(0).await? < due {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let secs = load.step_secs;
+            let epoch = rekey(&net, &load, &mut accounts, secs, &mut rekeys).await?;
+            let after = step(&net, &load, &mut accounts, sustained_rate, secs, epoch).await?;
+            setup["after_rekey"] = json!({
+                "final_tps": after["final_tps"],
+                "p99_ms": after["p99_ms"],
+                "kept_up": after["kept_up"],
+            });
+        }
         setup["rekeys"] = json!(rekeys);
     }
     let tps = sustained["final_tps"].as_f64().unwrap_or(0.0);

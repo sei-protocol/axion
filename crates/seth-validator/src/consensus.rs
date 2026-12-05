@@ -204,6 +204,15 @@ pub struct Consensus {
     prepares: Tally<SignedPrepareVote>,
     commits: Tally<SignedCommitVote>,
     timeouts: Tally<FullTimeoutVote>,
+    /// The votes of a view decided on and not yet signed, when a member
+    /// signs once a tick.
+    deferred: Deferred,
+}
+
+#[derive(Default)]
+struct Deferred {
+    prepare: Option<(View, PrepareVote)>,
+    commit: Option<(View, CommitVote, PrepareQc)>,
 }
 
 fn now_nanos(t: SystemTime) -> i128 {
@@ -246,6 +255,7 @@ impl Consensus {
             prepares: Tally::default(),
             commits: Tally::default(),
             timeouts: Tally::default(),
+            deferred: Deferred::default(),
         };
         c.inner.index = Some(c.index());
         if let Some(i) = inner.filter(|i| i.index == Some(c.index())) {
@@ -540,18 +550,85 @@ impl Consensus {
             header: proposal.header,
             view_number: proposal.view_number,
         };
+        if crate::batching() {
+            self.deferred.prepare = Some((view, vote));
+            return Ok(Step::default());
+        }
+        let sig = signature_at(
+            &self.seed,
+            self.epoch.index,
+            &msg_hash(MsgKind::PrepareVote, &vote),
+        );
+        self.prepare_voted(vote, sig)
+    }
+
+    fn prepare_voted(
+        &mut self,
+        vote: PrepareVote,
+        sig: Option<seth_p2p::autobahn::Signature>,
+    ) -> Result<Step> {
         let signed = SignedPrepareVote {
-            sig: signature_at(
-                &self.seed,
-                self.epoch.index,
-                &msg_hash(MsgKind::PrepareVote, &vote),
-            ),
+            sig,
             msg: Some(vote),
         };
         self.inner.prepare_vote = Some(signed.clone());
         let mut step = self.persisted();
         step.send.push(Out::Prepare(signed.clone()));
         step.merge(self.on_prepare_vote(signed)?);
+        Ok(step)
+    }
+
+    /// Drops the deferred votes this member would no longer cast.
+    fn settle(&mut self) {
+        let (view, i) = (self.view(), &self.inner);
+        let timed_out = i.timeout_vote.is_some();
+        let d = &mut self.deferred;
+        if d.prepare.as_ref().is_some_and(|(v, _)| *v != view)
+            || timed_out
+            || i.prepare_vote.is_some()
+        {
+            d.prepare = None;
+        }
+        if d.commit.as_ref().is_some_and(|(v, ..)| *v != view)
+            || timed_out
+            || i.commit_vote.is_some()
+        {
+            d.commit = None;
+        }
+    }
+
+    /// The hashes of the votes decided on and not yet signed, for
+    /// `sign_deferred`.
+    pub fn deferred(&mut self) -> Vec<Hash> {
+        self.settle();
+        let prepare = self.deferred.prepare.as_ref();
+        let commit = self.deferred.commit.as_ref();
+        let prepare = prepare.map(|(_, v)| msg_hash(MsgKind::PrepareVote, v));
+        prepare
+            .into_iter()
+            .chain(commit.map(|(_, v, _)| msg_hash(MsgKind::CommitVote, v)))
+            .collect()
+    }
+
+    /// Casts the votes `deferred` gave the hashes of, with their signatures
+    /// in that order.
+    pub fn sign_deferred(
+        &mut self,
+        mut sigs: impl Iterator<Item = Option<seth_p2p::autobahn::Signature>>,
+    ) -> Result<Step> {
+        let Deferred { prepare, commit } = std::mem::take(&mut self.deferred);
+        let mut step = Step::default();
+        // A vote that forms a QC may end the view the next was for.
+        if let Some((_, vote)) = prepare {
+            step.merge(self.prepare_voted(vote, sigs.next().flatten())?);
+        }
+        if let Some((view, vote, qc)) = commit {
+            let sig = sigs.next().flatten();
+            let i = &self.inner;
+            if view == self.view() && i.timeout_vote.is_none() && i.commit_vote.is_none() {
+                step.merge(self.commit_voted(vote, qc, sig)?);
+            }
+        }
         Ok(step)
     }
 
@@ -590,12 +667,26 @@ impl Consensus {
             header: p.header.clone(),
             view_number: p.view_number,
         };
+        if crate::batching() {
+            self.deferred.commit = Some((view, vote, qc));
+            return Ok(Step::default());
+        }
+        let sig = signature_at(
+            &self.seed,
+            self.epoch.index,
+            &msg_hash(MsgKind::CommitVote, &vote),
+        );
+        self.commit_voted(vote, qc, sig)
+    }
+
+    fn commit_voted(
+        &mut self,
+        vote: CommitVote,
+        qc: PrepareQc,
+        sig: Option<seth_p2p::autobahn::Signature>,
+    ) -> Result<Step> {
         let signed = SignedCommitVote {
-            sig: signature_at(
-                &self.seed,
-                self.epoch.index,
-                &msg_hash(MsgKind::CommitVote, &vote),
-            ),
+            sig,
             msg: Some(vote),
         };
         self.inner.prepare_qc = Some(qc);

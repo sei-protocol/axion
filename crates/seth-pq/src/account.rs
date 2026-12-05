@@ -2,8 +2,8 @@
 //! under [`CONTEXT`]; a key or signature of any other length is refused
 //! before any cryptographic work.
 
-use fips204::ml_dsa_44;
 use fips204::traits::{KeyGen as _, SerDes as _, Signer as _};
+use fips204::{ml_dsa_44, ml_dsa_87};
 use fn_dsa::{
     KeyPairGenerator as _, SigningKey as _, VerifyingKey as _, FN_DSA_LOGN_512, HASH_ID_RAW,
 };
@@ -27,6 +27,8 @@ pub const FN_DSA_512: u8 = 0x03;
 pub const SLH_DSA_SHAKE_192F: u8 = 0x04;
 /// PIN: SLH-DSA-SHAKE-192s, the one that signs small.
 pub const SLH_DSA_SHAKE_192S: u8 = 0x05;
+/// PIN: ML-DSA-87, the one signature parameter set CNSA 2.0 lists.
+pub const ML_DSA_87: u8 = 0x06;
 
 /// The exact public key and signature lengths of `alg`, if it is a profile.
 pub const fn lengths(alg: u8) -> Option<(usize, usize)> {
@@ -36,6 +38,7 @@ pub const fn lengths(alg: u8) -> Option<(usize, usize)> {
         FN_DSA_512 => Some((897, 666)),
         SLH_DSA_SHAKE_192F => Some((48, 35664)),
         SLH_DSA_SHAKE_192S => Some((48, 16224)),
+        ML_DSA_87 => Some((2592, 4627)),
         _ => None,
     }
 }
@@ -55,6 +58,15 @@ pub fn verify(alg: u8, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
                 return false;
             };
             let (pk, sig) = (MLDSA44VerificationKey::new(pk), MLDSA44Signature::new(sig));
+            verify(&pk, msg, CONTEXT, &sig).is_ok()
+        }
+        ML_DSA_87 => {
+            use libcrux_ml_dsa::ml_dsa_87::{verify, MLDSA87Signature, MLDSA87VerificationKey};
+            let (Ok(pk), Ok(sig)) = (<[u8; 2592]>::try_from(pk), <[u8; 4627]>::try_from(sig))
+            else {
+                return false;
+            };
+            let (pk, sig) = (MLDSA87VerificationKey::new(pk), MLDSA87Signature::new(sig));
             verify(&pk, msg, CONTEXT, &sig).is_ok()
         }
         SLH_DSA_SHA2_128S => slh_verify::<Sha2_128s>(pk, msg, sig),
@@ -128,6 +140,7 @@ impl rand_core::RngCore for Stream {
 /// An account signing key, for tests and the load generator.
 pub enum Key {
     MlDsa44(Box<ml_dsa_44::PrivateKey>, Vec<u8>),
+    MlDsa87(Box<ml_dsa_87::PrivateKey>, Vec<u8>),
     Slh128s(Box<slh_dsa::SigningKey<Sha2_128s>>),
     Slh192f(Box<slh_dsa::SigningKey<Shake192f>>),
     Slh192s(Box<slh_dsa::SigningKey<Shake192s>>),
@@ -141,6 +154,10 @@ impl Key {
             ML_DSA_44 => {
                 let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(seed);
                 Some(Self::MlDsa44(Box::new(sk), pk.into_bytes().to_vec()))
+            }
+            ML_DSA_87 => {
+                let (pk, sk) = ml_dsa_87::KG::keygen_from_seed(seed);
+                Some(Self::MlDsa87(Box::new(sk), pk.into_bytes().to_vec()))
             }
             SLH_DSA_SHA2_128S => Some(Self::Slh128s(slh_key(seed, 16))),
             SLH_DSA_SHAKE_192F => Some(Self::Slh192f(slh_key(seed, 24))),
@@ -164,6 +181,7 @@ impl Key {
     pub fn alg(&self) -> u8 {
         match self {
             Self::MlDsa44(..) => ML_DSA_44,
+            Self::MlDsa87(..) => ML_DSA_87,
             Self::Slh128s(_) => SLH_DSA_SHA2_128S,
             Self::Slh192f(_) => SLH_DSA_SHAKE_192F,
             Self::Slh192s(_) => SLH_DSA_SHAKE_192S,
@@ -173,7 +191,7 @@ impl Key {
 
     pub fn public(&self) -> Vec<u8> {
         match self {
-            Self::MlDsa44(_, pk) | Self::FnDsa512(_, pk, _) => pk.clone(),
+            Self::MlDsa44(_, pk) | Self::MlDsa87(_, pk) | Self::FnDsa512(_, pk, _) => pk.clone(),
             Self::Slh128s(sk) => slh_public(sk),
             Self::Slh192f(sk) => slh_public(sk),
             Self::Slh192s(sk) => slh_public(sk),
@@ -184,6 +202,10 @@ impl Key {
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
         match self {
             Self::MlDsa44(sk, _) => sk
+                .try_sign_with_seed(&[0; 32], msg, CONTEXT)
+                .expect("the context is under 256 bytes")
+                .to_vec(),
+            Self::MlDsa87(sk, _) => sk
                 .try_sign_with_seed(&[0; 32], msg, CONTEXT)
                 .expect("the context is under 256 bytes")
                 .to_vec(),
@@ -223,6 +245,7 @@ mod tests {
             FN_DSA_512,
             SLH_DSA_SHAKE_192F,
             SLH_DSA_SHAKE_192S,
+            ML_DSA_87,
         ] {
             let key = Key::from_seed(alg, &[7; 32]).unwrap();
             let (pk, sig) = (key.public(), key.sign(&[1; 32]));
@@ -235,7 +258,7 @@ mod tests {
             bad[40] ^= 1;
             assert!(!verify(alg, &pk, &[1; 32], &bad));
         }
-        assert!(Key::from_seed(6, &[7; 32]).is_none());
+        assert!(Key::from_seed(7, &[7; 32]).is_none());
     }
 
     /// AWS-LC verifies only under the empty context, so a SIP-5 signature

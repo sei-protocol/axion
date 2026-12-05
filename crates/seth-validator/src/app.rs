@@ -20,14 +20,19 @@ pub(crate) const MAX_HELD: usize = if cfg!(test) { 128 } else { 4096 };
 /// This validator's vote for the app hash it reached executing `road`. The
 /// caller signs only once the executed road is durable.
 pub fn vote(seed: &[u8; 32], epoch: u64, road: u64, app_hash: Hash) -> SignedAppVote {
-    let msg = AppProposal {
-        road_index: Some(road),
-        app_hash: Some(app_hash.to_vec()),
-        epoch_index: Some(epoch),
-    };
+    let msg = proposal(epoch, road, app_hash);
     SignedAppVote {
         sig: signature_at(seed, epoch, &msg_hash(MsgKind::AppVote, &msg)),
         msg: Some(msg),
+    }
+}
+
+/// What a vote for the app hash reached executing `road` signs.
+pub fn proposal(epoch: u64, road: u64, app_hash: Hash) -> AppProposal {
+    AppProposal {
+        road_index: Some(road),
+        app_hash: Some(app_hash.to_vec()),
+        epoch_index: Some(epoch),
     }
 }
 

@@ -66,6 +66,13 @@ impl Tips {
     /// This member's vote in `epoch` for what it holds, signed with `seed`
     /// and counted as the newest vote of `key`.
     pub fn vote(&mut self, seed: &[u8; 32], key: [u8; 32], epoch: &Epoch) -> SignedTipVote {
+        let vote = self.next(epoch);
+        let sig = signature_at(seed, epoch.index, &tip_vote_hash(&vote));
+        self.signed(key, vote, sig)
+    }
+
+    /// This member's next vote in `epoch` for what it holds, to sign.
+    pub fn next(&mut self, epoch: &Epoch) -> TipVote {
         let own = |key: &[u8; 32], joined: u64| {
             let held = self.own.get(key).filter(|(j, _)| *j == joined);
             held.map(|(_, tip)| tip.clone()).unwrap_or_default()
@@ -74,13 +81,22 @@ impl Tips {
         // A clock that steps back still orders this member's votes.
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         self.seq = (self.seq + 1).max(now.map_or(0, |d| d.as_millis() as u64));
-        let vote = TipVote {
+        TipVote {
             epoch_index: Some(epoch.index),
             seq: Some(self.seq),
             tips: members.iter().map(|m| own(&m.key, m.joined)).collect(),
-        };
+        }
+    }
+
+    /// Counts `vote`, signed, as the newest vote of this member, `key`.
+    pub fn signed(
+        &mut self,
+        key: [u8; 32],
+        vote: TipVote,
+        sig: Option<seth_p2p::autobahn::Signature>,
+    ) -> SignedTipVote {
         let signed = SignedTipVote {
-            sig: signature_at(seed, epoch.index, &tip_vote_hash(&vote)),
+            sig,
             msg: Some(vote),
         };
         self.votes.insert(key, signed.clone());

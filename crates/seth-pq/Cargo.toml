@@ -6,9 +6,9 @@ license.workspace = true
 
 [dependencies]
 aws-lc-rs = "=1.19.0"
-fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44"] }
+fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44", "ml-dsa-87"] }
 fn-dsa = "=0.4.0"
-libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa44", "std"] }
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa44", "mldsa87", "std"] }
 rand_core = "=0.6.4"
 sha2.workspace = true
 slh-dsa = "=0.2.0"

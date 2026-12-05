@@ -2350,6 +2350,8 @@ fn install_hot_keys(config: &Value, validators: &[Value]) -> Result<()> {
         };
         schedule.push((epoch, named(name)?));
     }
+    schedule.sort_by_key(|(from, _)| *from);
+    seth_p2p::hot::forward_only(&schedule).map_err(invalid)?;
     let mut keys = Vec::new();
     for v in validators {
         let member = key(&v["validator_key"], "validator:ed25519:public:")?;

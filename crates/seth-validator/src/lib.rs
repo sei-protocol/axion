@@ -29,6 +29,23 @@ fn signature_at(seed: &[u8; 32], epoch: u64, hash: &Hash) -> Option<Signature> {
     signed(seed, hot::sign_at(epoch, seed, hash))
 }
 
+/// Whether a member signs what it emits in a tick with one signature, over
+/// the Merkle root of those messages: `SETH_VOTE_BATCH=tick`, under a
+/// post-quantum committee.
+fn batching() -> bool {
+    static TICK: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SETH_VOTE_BATCH").is_ok_and(|v| v == "tick"));
+    *TICK && hot::scheme().is_some()
+}
+
+/// The signatures of the validator with `seed` over each of `hashes`,
+/// messages of `epoch`, made with one signature.
+fn signatures_at(seed: &[u8; 32], epoch: u64, hashes: &[Hash]) -> Vec<Option<Signature>> {
+    let msgs: Vec<&[u8]> = hashes.iter().map(|h| &h[..]).collect();
+    let sigs = hot::sign_batch_at(epoch, seed, &msgs);
+    sigs.into_iter().map(|sig| signed(seed, sig)).collect()
+}
+
 fn signed(seed: &[u8; 32], sig: Vec<u8>) -> Option<Signature> {
     Some(Signature {
         key: Some(PublicKey {

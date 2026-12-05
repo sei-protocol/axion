@@ -352,6 +352,8 @@ struct State {
     /// This member's votes for the roads without an AppQC, to serve peers
     /// that connect.
     app_votes: VecDeque<SignedAppVote>,
+    /// The app votes, as epoch, road and app hash, to sign with the tick.
+    deferred_app: Vec<(u64, u64, Hash)>,
     /// Own lane blocks not yet finalised, by number, with when each was made.
     produced: VecDeque<(u64, Instant)>,
     /// The last road with an AppQC when the lanes held were last set.
@@ -880,6 +882,7 @@ impl Node {
             max_unserved_bytes: cfg.served_bytes,
             lane_votes: Vec::new(),
             app_votes: VecDeque::new(),
+            deferred_app: Vec::new(),
             refused: VecDeque::new(),
             heard: HashMap::new(),
             pace: Pace {
@@ -1177,17 +1180,102 @@ impl Node {
         let Some(epoch) = self.epochs.epoch(road) else {
             return;
         };
+        if crate::batching() {
+            self.lock().deferred_app.push((epoch.index, road, app_hash));
+            return;
+        }
         let v = app::vote(&self.seed, epoch.index, road, app_hash);
-        Stats::bump(&self.stats.app_votes);
         let mut st = self.lock();
+        self.app_voted(&mut st, v);
+    }
+
+    fn app_voted(&self, st: &mut State, v: SignedAppVote) {
+        Stats::bump(&self.stats.app_votes);
         let qc = st.app.push(&v).ok().flatten();
-        self.keep_app_qcs(&st, qc);
+        self.keep_app_qcs(st, qc);
         let checked = st.app.next();
         while st.app_votes.front().is_some_and(|v| vote_road(v) < checked) {
             st.app_votes.pop_front();
         }
         st.app_votes.push_back(v.clone());
         let _ = self.app_votes.send(v);
+    }
+
+    /// Signs, with one signature, what this member emits this tick: its
+    /// next lane block over `payload`, its tip vote, and the prepare, commit
+    /// and app votes it decided on since the last. Each then goes its own
+    /// way with its path to the signed root, so none waits on another.
+    fn sign_tick(
+        &self,
+        st: &mut State,
+        payload: Option<autobahn::Payload>,
+    ) -> Result<Option<SignedBlock>> {
+        let epoch = st.epoch.index;
+        let member = st.epoch.committee.member(&self.key).is_some();
+        let tip = (st.tips.due && member).then(|| st.tips.next(&st.epoch));
+        // Votes held while a road is held stay deferred.
+        let consensus = match st.held {
+            None => st.consensus.deferred(),
+            Some(_) => Vec::new(),
+        };
+        let (apps, later): (Vec<_>, Vec<_>) = std::mem::take(&mut st.deferred_app)
+            .into_iter()
+            .partition(|(e, ..)| *e == epoch);
+        st.deferred_app = later;
+        let apps: Vec<_> = apps
+            .into_iter()
+            .map(|(e, road, hash)| app::proposal(e, road, hash))
+            .collect();
+        let mut hashes: Vec<Hash> = tip.iter().map(seth_p2p::verify::tip_vote_hash).collect();
+        hashes.extend(consensus.iter().copied());
+        hashes.extend(
+            apps.iter()
+                .map(|a| autobahn::msg_hash(autobahn::MsgKind::AppVote, a)),
+        );
+        let mut sigs = Vec::new();
+        let block = match payload {
+            Some(payload) => {
+                let sign = |hash: &Hash| {
+                    hashes.insert(0, *hash);
+                    sigs = crate::signatures_at(&self.seed, epoch, &hashes);
+                    sigs.remove(0)
+                };
+                Some(st.lanes.produce_with(payload, sign).map_err(other)?)
+            }
+            None => {
+                if !hashes.is_empty() {
+                    sigs = crate::signatures_at(&self.seed, epoch, &hashes);
+                }
+                None
+            }
+        };
+        let mut sigs = sigs.into_iter();
+        if let Some(vote) = tip {
+            let v = LaneVote {
+                lane_vote: None,
+                tip_vote: Some(st.tips.signed(self.key, vote, sigs.next().flatten())),
+                lane_qc: None,
+            };
+            st.lane_votes = vec![v.clone()];
+            let _ = self.lane_votes.send(v);
+        }
+        if !consensus.is_empty() {
+            let step = st.consensus.sign_deferred(sigs.by_ref()).map_err(other)?;
+            self.handle(st, step)?;
+        }
+        for msg in apps {
+            let v = SignedAppVote {
+                sig: sigs.next().flatten(),
+                msg: Some(msg),
+            };
+            self.app_voted(st, v);
+        }
+        // An app vote of another epoch is signed alone.
+        for (e, road, hash) in std::mem::take(&mut st.deferred_app) {
+            let v = app::vote(&self.seed, e, road, hash);
+            self.app_voted(st, v);
+        }
+        Ok(block)
     }
 
     /// Queues what `step` changed to persist, then its messages to send once
@@ -1695,7 +1783,12 @@ impl Node {
                 {
                     let payload = mempool.seal(SystemTime::now());
                     drop(mempool);
-                    let block = st.lanes.produce(payload).map_err(other)?;
+                    let block = if crate::batching() {
+                        let block = self.sign_tick(st, Some(payload))?;
+                        block.ok_or_else(|| other("no lane block signed"))?
+                    } else {
+                        st.lanes.produce(payload).map_err(other)?
+                    };
                     let header = block.msg.as_ref().and_then(|b| b.header.as_ref());
                     let n = header.and_then(|h| h.block_number).unwrap_or_default();
                     st.unsynced = Some(n);
@@ -1710,6 +1803,10 @@ impl Node {
                     Stats::bump(&self.stats.lane_blocks);
                     Some(written)
                 } else {
+                    drop(mempool);
+                    if ticked && crate::batching() {
+                        self.sign_tick(st, None)?;
+                    }
                     None
                 }
             };
@@ -1718,7 +1815,9 @@ impl Node {
             }
             let mut st = self.lock();
             let st = &mut *st;
-            self.tip_vote(st);
+            if !crate::batching() {
+                self.tip_vote(st);
+            }
             if st.held.is_some_and(|at| at <= Instant::now()) {
                 self.release(st)?;
             }

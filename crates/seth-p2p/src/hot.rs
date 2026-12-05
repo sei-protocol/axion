@@ -184,6 +184,29 @@ pub fn install(scheme: Scheme, keys: impl IntoIterator<Item = ([u8; 32], Public)
     install_schedule(vec![(0, scheme)], keys);
 }
 
+/// Whether `schedule`, in epoch order, only moves forward: it starts at
+/// epoch 0, names one scheme an epoch, and never returns to a scheme it has
+/// left. A scheme is left because it is no longer trusted, so its keys
+/// retire at the switch and no later switch restores them.
+pub fn forward_only(schedule: &[(u64, Scheme)]) -> Result<(), String> {
+    if schedule.first().map(|(from, _)| *from) != Some(0) {
+        return Err("the schedule does not start at epoch 0".into());
+    }
+    for (i, (from, scheme)) in schedule.iter().enumerate().skip(1) {
+        let (before, last) = schedule[i - 1];
+        if *from <= before {
+            return Err(format!("two schemes from epoch {from}"));
+        }
+        if *scheme != last && schedule[..i].iter().any(|(_, s)| s == scheme) {
+            return Err(format!(
+                "epoch {from} restores {}, a scheme the schedule has left",
+                scheme.name()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Makes every committee signature of this process post-quantum: those of
 /// an epoch are in the scheme `schedule` gives it, under the hot key each
 /// validator has certified in that scheme. `schedule` starts at epoch 0.
@@ -192,7 +215,7 @@ pub fn install_schedule(
     keys: impl IntoIterator<Item = ([u8; 32], Public)>,
 ) {
     schedule.sort_by_key(|(from, _)| *from);
-    assert!(schedule.first().is_some_and(|(from, _)| *from == 0));
+    assert_eq!(forward_only(&schedule), Ok(()));
     let keys = keys
         .into_iter()
         .map(|(v, k)| ((k.scheme(), v), k))
@@ -466,6 +489,19 @@ mod tests {
         let mut short = cert.encode();
         short.pop();
         assert_eq!(Cert::decode(&short), None);
+    }
+
+    #[test]
+    fn a_schedule_never_returns_to_a_scheme_it_has_left() {
+        use Scheme::{MlDsa87, Slh192fShake};
+        assert_eq!(forward_only(&[(0, MlDsa87), (2, Slh192fShake)]), Ok(()));
+        assert_eq!(forward_only(&[(0, MlDsa87), (2, MlDsa87)]), Ok(()));
+        // The rollback: the retired scheme may not sign again.
+        let rollback = [(0, MlDsa87), (2, Slh192fShake), (4, MlDsa87)];
+        assert!(forward_only(&rollback).unwrap_err().contains("restores"));
+        assert!(forward_only(&[(1, MlDsa87)]).is_err());
+        assert!(forward_only(&[(0, MlDsa87), (0, Slh192fShake)]).is_err());
+        assert!(forward_only(&[]).is_err());
     }
 
     #[test]

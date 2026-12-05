@@ -180,6 +180,16 @@ impl Lanes {
     /// Signs `payload` as the next block on this member's own lane and holds it.
     /// The caller must persist the block before sending it.
     pub fn produce(&mut self, payload: Payload) -> Result<SignedBlock> {
+        let seed = self.seed;
+        self.produce_with(payload, |hash| signature(&seed, hash))
+    }
+
+    /// As `produce`, with the signature `sign` makes over the block's hash.
+    pub fn produce_with(
+        &mut self,
+        payload: Payload,
+        sign: impl FnOnce(&Hash) -> Option<seth_p2p::autobahn::Signature>,
+    ) -> Result<SignedBlock> {
         let Some(lane) = self.lanes.get_mut(&self.key) else {
             return err("this validator has no lane in the committee");
         };
@@ -201,7 +211,7 @@ impl Lanes {
             payload: Some(payload),
         };
         verify_block(&block, &hash).map_err(|e| Error::new(e.to_string()))?;
-        let sig = signature(&self.seed, &msg_hash(MsgKind::LaneProposal, &block));
+        let sig = sign(&msg_hash(MsgKind::LaneProposal, &block));
         let signed = SignedBlock {
             msg: Some(block),
             sig,

@@ -1358,12 +1358,12 @@ fn check_staking_rules(case: &Value) -> Result<(), String> {
         }
         "decimal_math" => {
             let op = input["op"].as_str().ok_or("op missing")?;
-            let want = decimal(&output["result"])?;
+            let want = staking::dec::Wide::from(decimal(&output["result"])?);
             let got = match op {
                 "dec_quo" => {
                     let a = staking::dec::Wide::from(decimal(&input["a"])?);
                     let b = staking::dec::Wide::from(decimal(&input["b"])?);
-                    staking::dec::quo(a, b).wrapping_to::<U256>()
+                    staking::dec::quo(a, b)
                 }
                 "shares_from_tokens" => {
                     let v = staking::storage::Validator {
@@ -1372,7 +1372,6 @@ fn check_staking_rules(case: &Value) -> Result<(), String> {
                         ..Default::default()
                     };
                     v.shares_from_tokens(decimal(&input["amount"])?)?
-                        .wrapping_to::<U256>()
                 }
                 "tokens_from_shares" => {
                     let v = staking::storage::Validator {
@@ -1380,9 +1379,8 @@ fn check_staking_rules(case: &Value) -> Result<(), String> {
                         delegator_shares: decimal(&input["validator_shares"])?,
                         ..Default::default()
                     };
-                    (v.tokens_from_shares(decimal(&input["shares"])?)
-                        / staking::dec::Wide::from(staking::dec::ONE))
-                    .wrapping_to::<U256>()
+                    v.tokens_from_shares(decimal(&input["shares"])?)
+                        / staking::dec::Wide::from(staking::dec::ONE)
                 }
                 "unbonded_tokens" => {
                     let v = staking::storage::Validator {
@@ -1390,9 +1388,11 @@ fn check_staking_rules(case: &Value) -> Result<(), String> {
                         delegator_shares: decimal(&input["validator_shares"])?,
                         ..Default::default()
                     };
-                    v.unbonded_tokens(decimal(&input["shares"])?)
+                    staking::dec::Wide::from(v.unbonded_tokens(decimal(&input["shares"])?))
                 }
-                "consensus_power" => staking::consensus_power(decimal(&input["amount"])?),
+                "consensus_power" => {
+                    staking::dec::Wide::from(staking::consensus_power(decimal(&input["amount"])?))
+                }
                 other => return Err(format!("unknown decimal_math op {other}")),
             };
             if got != want {
@@ -1583,8 +1583,10 @@ impl NativeState for FlatNative<'_> {
 fn parse_staking_params(v: &Value) -> Result<params::Staking, String> {
     Ok(params::Staking {
         unbonding_time: u64_of(&v["unbonding_time"])?,
-        max_validators: u64_of(&v["max_validators"])? as u32,
-        max_entries: u64_of(&v["max_entries"])? as u32,
+        max_validators: u32::try_from(u64_of(&v["max_validators"])?)
+            .map_err(|_| "max_validators overflow")?,
+        max_entries: u32::try_from(u64_of(&v["max_entries"])?)
+            .map_err(|_| "max_entries overflow")?,
         max_voting_power_ratio: decimal(&v["max_voting_power_ratio"])?,
         max_voting_power_enforcement_threshold: decimal(
             &v["max_voting_power_enforcement_threshold"],
@@ -1835,65 +1837,78 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
             }
         }
 
-        if let Some(queries_in) = blk_in.get("queries").and_then(Value::as_array) {
-            let queries_out = blk_out["queries"].as_array().ok_or("queries out missing")?;
-            if queries_in.len() != queries_out.len() {
-                return Err(format!(
-                    "block {bi} queries len {} != {}",
-                    queries_in.len(),
-                    queries_out.len()
-                ));
-            }
-            for (qi, (qin, qout)) in queries_in.iter().zip(queries_out.iter()).enumerate() {
-                let caller = Address::from(fixed_hex::<20>(&qin["caller"], "q.caller")?);
-                let q_input = hex_value(&qin["input"])?;
-                let value = qin
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .map(|s| s.parse::<U256>().map_err(|e| format!("{e:?}")))
-                    .transpose()?
-                    .unwrap_or(U256::ZERO);
-                let env = Env {
-                    chain_id,
-                    number,
-                    timestamp: time_nanos / 1_000_000_000,
-                    time_nanos,
-                    gas_limit,
-                    coinbase: Address::ZERO,
-                    base_fee: 0,
-                    prevrandao: B256::ZERO,
-                    parent_hash: B256::ZERO,
-                    spec: SpecId::AMSTERDAM,
-                    epoch: blk_in.get("epoch").and_then(Value::as_u64),
-                    closing_epoch: blk_in.get("closing_epoch").and_then(Value::as_u64),
-                };
-                let call = NativeCall {
-                    address: staking::ADDRESS,
-                    caller,
-                    value,
-                    input: &q_input,
-                    read_only: qin["read_only"].as_bool().unwrap_or(true),
-                    delegate_call: qin
-                        .get("delegate_call")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    env: &env,
-                };
-                let mut native = FlatNative::new(&mut state);
-                let outcome = staking::run(&call, &mut native);
-                let (got_status, got_out) = match outcome {
-                    NativeOutcome::Return(b) => ("ok", hex::encode(b)),
-                    NativeOutcome::Revert(b) => ("revert", hex::encode(b)),
-                    NativeOutcome::Halt(_) => ("halt", String::new()),
-                };
-                let want_status = qout["status"].as_str().ok_or("q.status")?;
-                let want_out = qout["output"].as_str().ok_or("q.output")?;
-                if got_status != want_status || got_out != want_out {
+        let queries_in = match blk_in.get("queries") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_array().ok_or("queries must be array")?),
+        };
+        let queries_out = match blk_out.get("queries") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_array().ok_or("output.queries must be array")?),
+        };
+        match (queries_in, queries_out) {
+            (None, None) => {}
+            (Some(qin), None) if qin.is_empty() => {}
+            (None, Some(qout)) if qout.is_empty() => {}
+            (Some(queries_in), Some(queries_out)) => {
+                if queries_in.len() != queries_out.len() {
                     return Err(format!(
-                        "block {bi} query {qi}: ({got_status}, {got_out}) != ({want_status}, {want_out})"
+                        "block {bi} queries len {} != {}",
+                        queries_in.len(),
+                        queries_out.len()
                     ));
                 }
+                for (qi, (qin, qout)) in queries_in.iter().zip(queries_out.iter()).enumerate() {
+                    let caller = Address::from(fixed_hex::<20>(&qin["caller"], "q.caller")?);
+                    let q_input = hex_value(&qin["input"])?;
+                    let value = qin
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .map(|s| s.parse::<U256>().map_err(|e| format!("{e:?}")))
+                        .transpose()?
+                        .unwrap_or(U256::ZERO);
+                    let env = Env {
+                        chain_id,
+                        number,
+                        timestamp: time_nanos / 1_000_000_000,
+                        time_nanos,
+                        gas_limit,
+                        coinbase: Address::ZERO,
+                        base_fee: 0,
+                        prevrandao: B256::ZERO,
+                        parent_hash: B256::ZERO,
+                        spec: SpecId::AMSTERDAM,
+                        epoch: blk_in.get("epoch").and_then(Value::as_u64),
+                        closing_epoch: blk_in.get("closing_epoch").and_then(Value::as_u64),
+                    };
+                    let call = NativeCall {
+                        address: staking::ADDRESS,
+                        caller,
+                        value,
+                        input: &q_input,
+                        read_only: qin["read_only"].as_bool().unwrap_or(true),
+                        delegate_call: qin
+                            .get("delegate_call")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        env: &env,
+                    };
+                    let mut native = FlatNative::new(&mut state);
+                    let outcome = staking::run(&call, &mut native);
+                    let (got_status, got_out) = match outcome {
+                        NativeOutcome::Return(b) => ("ok", hex::encode(b)),
+                        NativeOutcome::Revert(b) => ("revert", hex::encode(b)),
+                        NativeOutcome::Halt(_) => ("halt", String::new()),
+                    };
+                    let want_status = qout["status"].as_str().ok_or("q.status")?;
+                    let want_out = qout["output"].as_str().ok_or("q.output")?;
+                    if got_status != want_status || got_out != want_out {
+                        return Err(format!(
+                            "block {bi} query {qi}: ({got_status}, {got_out}) != ({want_status}, {want_out})"
+                        ));
+                    }
+                }
             }
+            _ => return Err(format!("block {bi} queries present on only one side")),
         }
     }
 

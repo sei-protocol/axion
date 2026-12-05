@@ -426,7 +426,7 @@ impl<'a> Memory<'a> {
             .iter()
             .any(|fee| matches!(*fee.lock().unwrap_or_else(|e| e.into_inner()), Fee::Paid(_)));
         if paid || infos.contains_key(&self.coinbase) {
-            let mut info =
+            let info =
                 self.account(self.coinbase, self.fees.len())
                     .map_err(|error| match error {
                         MemoryError::State(error) => EngineError::State(error),
@@ -435,6 +435,10 @@ impl<'a> Memory<'a> {
                             EngineError::Invariant("estimate left after scheduling")
                         }
                     })?;
+            infos.insert(self.coinbase, info);
+        }
+        for (address, info) in &mut infos {
+            changes.entry(*address).or_default();
             if let Some(info) = info
                 .as_mut()
                 .filter(|info| info.code.is_none() && info.code_hash != KECCAK_EMPTY)
@@ -444,10 +448,6 @@ impl<'a> Memory<'a> {
                         .map_err(EngineError::State)?,
                 );
             }
-            infos.insert(self.coinbase, info);
-        }
-        for address in infos.keys() {
-            changes.entry(*address).or_default();
         }
         for (address, change) in &mut changes {
             change.info = match infos.remove(address) {

@@ -1,4 +1,5 @@
-//! Sequential EVM execution backed by `evm2`.
+//! EVM execution backed by `evm2`: the sequential engine, and the parts
+//! other engines build their own `evm2` execution from.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -9,8 +10,12 @@ use evm2::{
     bytecode::Bytecode as Evm2Bytecode,
     constants::{MAX_CODE_SIZE_AMSTERDAM, MAX_INITCODE_SIZE_AMSTERDAM},
     env::BlockEnv as Evm2BlockEnv,
-    ethereum::{ethereum_tx_registry, LazyTxEip7702, TxEnvelope},
+    ethereum::{
+        eip1559, eip2930, eip4844, eip7702, ethereum_tx_registry, finalize_gas, legacy,
+        LazyTxEip7702, TxEnvelope,
+    },
     evm::{
+        handler::{GasSettlement, TxHandlerHooks},
         precompile::{PrecompileOutput, PrecompileProvider},
         AccountInfo as Evm2AccountInfo, Cache, Database as Evm2Database, Db, PrewarmSet, State,
         StateCheckpoint,
@@ -20,7 +25,7 @@ use evm2::{
         Word,
     },
     precompiles::{MovePrecompileError, PrecompileId, Precompiles},
-    registry::HandlerError,
+    registry::{handler, HandlerError, HandlerResult, TxRegistry},
     version::GasId,
     BaseEvmConfig, BaseEvmTypes, DatabaseError, Evm, EvmConfig, EvmFeatures, ExecutionConfig,
     OpcodeConfig, PrecompileError, PrecompileHalt, SpecId as Evm2SpecId, TxResult, Version,
@@ -631,7 +636,8 @@ impl NativeState for Evm2JournalState<'_, '_> {
     }
 }
 
-fn to_envelope(tx: &seth_evm_tx::DecodedTx) -> Recovered<TxEnvelope> {
+/// The `evm2` form of `tx`.
+pub fn to_envelope(tx: &seth_evm_tx::DecodedTx) -> Recovered<TxEnvelope> {
     let to = tx
         .to()
         .map(Address::from)
@@ -696,7 +702,8 @@ fn to_envelope(tx: &seth_evm_tx::DecodedTx) -> Recovered<TxEnvelope> {
     Recovered::new_unchecked(envelope, Address::from(tx.sender))
 }
 
-fn map_handler_error(err: HandlerError) -> Result<Refusal, EngineError> {
+/// What `err`, from [`Evm::transact`], means to an [`Engine`].
+pub fn map_handler_error(err: HandlerError) -> Result<Refusal, EngineError> {
     match err {
         HandlerError::Database(db) => Err(EngineError::State(StateReadError::new(db))),
         HandlerError::Fatal(f) => Err(EngineError::Execution(Box::new(f))),
@@ -772,7 +779,9 @@ fn map_handler_error(err: HandlerError) -> Result<Refusal, EngineError> {
     }
 }
 
-fn convert_result(
+/// The revm form of `res`, the result of a transaction creating a contract
+/// if `is_create`.
+pub fn convert_result(
     res: TxResult<BaseEvmTypes>,
     is_create: bool,
 ) -> Result<ExecutionResult, EngineError> {
@@ -911,6 +920,103 @@ fn cache_changes(cache: &Cache) -> Result<BTreeMap<Address, AccountChange>, Engi
         }
     }
     Ok(changes)
+}
+
+/// Ethereum gas settlement without the coinbase tip.
+struct DeferredFee;
+
+impl TxHandlerHooks<BaseEvmTypes> for DeferredFee {
+    fn settle_transaction(
+        host: &mut Evm<'_, BaseEvmTypes>,
+        _envelope: &TxEnvelope,
+        settlement: GasSettlement<BaseEvmTypes>,
+    ) -> HandlerResult<TxResult<BaseEvmTypes>> {
+        let (caller, gas_price, gas_limit) = (
+            settlement.caller,
+            settlement.gas_price,
+            settlement.gas_limit,
+        );
+        let result = finalize_gas(host, settlement)?;
+        if host.feature(EvmFeatures::FEE_CHARGE) {
+            let refund = U256::from(gas_limit.saturating_sub(result.tx_gas_used())) * gas_price;
+            host.state_mut().account(&caller)?.add_balance(refund);
+        }
+        Ok(result)
+    }
+}
+
+/// `ethereum_tx_registry` with [`DeferredFee`] settlement.
+fn deferred_fee_registry(spec_id: Evm2SpecId) -> TxRegistry<BaseEvmTypes, TxResult<BaseEvmTypes>> {
+    type T = BaseEvmTypes;
+    let mut registry = TxRegistry::new().with_handler(
+        0,
+        TxEnvelope::as_legacy,
+        handler(
+            legacy::prepare_with_hooks::<T, DeferredFee>,
+            legacy::execute_prepared::<T, DeferredFee>,
+        ),
+    );
+    if spec_id.enables(Evm2SpecId::BERLIN) {
+        registry.register(
+            1,
+            TxEnvelope::as_eip2930,
+            handler(
+                eip2930::prepare_with_hooks::<T, DeferredFee>,
+                eip2930::execute_prepared::<T, DeferredFee>,
+            ),
+        );
+    }
+    if spec_id.enables(Evm2SpecId::LONDON) {
+        registry.register(
+            2,
+            TxEnvelope::as_eip1559,
+            handler(
+                eip1559::prepare_with_hooks::<T, DeferredFee>,
+                eip1559::execute_prepared::<T, DeferredFee>,
+            ),
+        );
+    }
+    if spec_id.enables(Evm2SpecId::CANCUN) {
+        registry.register(
+            3,
+            TxEnvelope::as_eip4844,
+            handler(
+                eip4844::prepare_with_hooks::<T, DeferredFee>,
+                eip4844::execute_prepared::<T, DeferredFee>,
+            ),
+        );
+    }
+    if spec_id.enables(Evm2SpecId::PRAGUE) {
+        registry.register(
+            4,
+            TxEnvelope::as_eip7702,
+            handler(
+                eip7702::prepare_with_hooks::<T, DeferredFee>,
+                eip7702::execute_prepared::<T, DeferredFee>,
+            ),
+        );
+    }
+    registry
+}
+
+/// An `evm2` instance over `db` that, unlike [`Evm2Sequential`]'s, leaves
+/// the coinbase tip unpaid, for engines that credit fees themselves.
+/// `balance_overflow` is set when a native call overflows a balance.
+pub fn deferred_fee_evm<'a>(
+    env: &'a Env,
+    db: impl Evm2Database + 'a,
+    natives: &'a dyn Natives,
+    balance_overflow: &'a Cell<bool>,
+) -> Evm<'a, BaseEvmTypes> {
+    let (exec_cfg, spec_id) = execution_config(env);
+    Evm::new_with_execution_config(
+        exec_cfg,
+        spec_id,
+        block_env(env),
+        deferred_fee_registry(spec_id),
+        Db::new(db),
+        Evm2Provider::new(spec_id, natives, env, balance_overflow),
+    )
 }
 
 impl Engine for Evm2Sequential {

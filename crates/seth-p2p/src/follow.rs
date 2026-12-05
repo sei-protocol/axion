@@ -102,9 +102,10 @@ pub struct RoadBlock {
 pub type Held =
     Arc<dyn Fn(u64, u64) -> Pin<Box<dyn Future<Output = Option<Block>> + Send>> + Send + Sync>;
 
-/// How many times, [`RETRY`] apart, a block is looked for among the held
-/// before peers are asked too: a member's consensus brings it nearly every
-/// block of a road by the time the road is final.
+/// How many times, [`RETRY`] apart, a follower that is not catching up
+/// looks for a block among the held before it asks peers too: a member's
+/// consensus brings it nearly every block of a road by the time the road
+/// is final.
 const HELD_FIRST: usize = 5;
 
 /// The fetch of a road's lane blocks.
@@ -174,7 +175,7 @@ impl<E: Epochs> Follower<E> {
 
     /// Takes each lane block from `held` when it is there, verified like a
     /// fetched one, and asks peers only for a block still missing after
-    /// [`HELD_FIRST`] looks.
+    /// [`HELD_FIRST`] looks, or after one when catching up.
     pub fn with_held(mut self, held: Held) -> Self {
         self.held = Some(held);
         self
@@ -253,6 +254,9 @@ impl<E: Epochs> Follower<E> {
         let (mux, others, index) = (self.mux.clone(), self.others.clone(), road.index());
         let wants = road.header_hashes.clone();
         let held = self.held.clone();
+        // A full window of roads ahead is a follower catching up, on roads
+        // consensus is not about to bring it.
+        let patient = held.is_some() && self.ahead.len() + 1 < PREFETCH;
         let span = tracing::debug_span!(
             "road",
             stage = "fetch",
@@ -288,15 +292,15 @@ impl<E: Epochs> Follower<E> {
                             let b = held.as_ref()?(index, offset as u64).await?;
                             verify_block(&b, &want).is_ok().then_some(b)
                         };
-                        for _ in 0..held.as_ref().map_or(0, |_| HELD_FIRST) {
-                            if let Some(b) = look().await {
-                                return Ok((offset, b));
-                            }
-                            tokio::time::sleep(RETRY).await;
-                        }
+                        let mut looks = if patient { HELD_FIRST } else { 1 };
                         loop {
                             if let Some(b) = look().await {
                                 return Ok((offset, b));
+                            }
+                            if looks > 1 {
+                                looks -= 1;
+                                tokio::time::sleep(RETRY).await;
+                                continue;
                             }
                             for peer in &order {
                                 let Some(i) = *peer else {

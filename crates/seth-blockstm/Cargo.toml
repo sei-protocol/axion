@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 alloy-primitives.workspace = true
+evm2.workspace = true
 rayon.workspace = true
 revm.workspace = true
 seth-engine = { path = "../seth-engine" }

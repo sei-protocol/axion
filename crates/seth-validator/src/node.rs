@@ -2697,6 +2697,7 @@ mod tests {
                     gas_estimated: 21_000,
                     cost: [0; 32],
                     batch: Default::default(),
+                    fees: Default::default(),
                 };
                 let _ = node.submit(tx, 0, U256::ZERO, 0);
                 tokio::time::sleep(every).await;
@@ -3022,6 +3023,7 @@ mod tests {
             gas_estimated: 21_000,
             cost: [0; 32],
             batch: Default::default(),
+            fees: Default::default(),
         };
         assert!(n.submit(tx, 0, U256::ZERO, 0).is_ok());
         let block = tokio::time::timeout(Duration::from_secs(10), waiting)
@@ -3047,6 +3049,7 @@ mod tests {
             gas_estimated: 21_000,
             cost: [0; 32],
             batch: Default::default(),
+            fees: Default::default(),
         };
         assert!(up[0].0.submit(tx, 0, U256::ZERO, 0).is_ok());
         let lane = up[0].0.key;
@@ -4350,6 +4353,7 @@ mod tests {
             gas_estimated: 21_000,
             cost: [0; 32],
             batch: Default::default(),
+            fees: Default::default(),
         };
         n.lock_mempool().insert(tx, 0, U256::ZERO).unwrap();
         n.lock_mempool().seal(SystemTime::now());
@@ -4394,6 +4398,7 @@ mod tests {
                 gas_estimated: 21_000,
                 cost: [0; 32],
                 batch: Default::default(),
+                fees: Default::default(),
             };
             node.evm_shard(&[1; 20]);
             let submitted = node.submit(tx, 0, U256::ZERO, 0);

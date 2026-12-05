@@ -24,7 +24,7 @@ use seth_sip5::state::Params;
 use seth_sip5::REGISTRY;
 use seth_state_layout::flat::{self, AccountRow};
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX};
-use seth_validator::mempool::{Batch, Refused, Tx, MAX_SENDER_TXS};
+use seth_validator::mempool::{Batch, Fees, Refused, Tx, MAX_SENDER_TXS};
 use seth_validator::node::Node;
 use seth_validator::stats::Actor;
 
@@ -686,6 +686,7 @@ impl Gate {
                 gas_estimated: gas,
                 cost: cost.to_be_bytes(),
                 batch: Default::default(),
+                fees: fees(&tx),
             };
             let nonce = view
                 .nonce(&tx.sender)
@@ -727,6 +728,7 @@ impl Gate {
                 format!("account limit exceeded: {MAX_SENDER_TXS} transactions not yet executed")
             }
             Refused::Stale => unreachable!("stale views are read again"),
+            refused => replacement_refusal(refused),
         })
     }
 
@@ -741,6 +743,11 @@ impl Gate {
     ) -> Result<[u8; 32], String> {
         if seth_evm_tx::batch_len(&txs) != txs.len() {
             return Err("not one whole batch".into());
+        }
+        // A member the base fee prices out, or one a replacement outbids at
+        // its nonce alone, leaves the rest of the batch unauthorized.
+        if txs.iter().any(|tx| fees(tx) != fees(&txs[0])) {
+            return Err("batch transactions must share their fee caps".into());
         }
         let env = self.env();
         let (first, sender) = (&txs[0], Address::from(txs[0].sender));
@@ -761,6 +768,7 @@ impl Gate {
                     before: i as u16,
                     after: (txs.len() - 1 - i) as u16,
                 },
+                fees: fees(tx),
             });
         }
         let (refused, balance) = loop {
@@ -801,6 +809,7 @@ impl Gate {
                 format!("account limit exceeded: {MAX_SENDER_TXS} transactions not yet executed")
             }
             Refused::Stale => unreachable!("stale views are read again"),
+            refused => replacement_refusal(refused),
         })
     }
 
@@ -818,6 +827,29 @@ impl Gate {
             _ => self.missing_account_balance,
         };
         Ok(absent.unwrap_or(U256::ZERO))
+    }
+}
+
+/// The fee caps a replacement of `tx` must outbid.
+fn fees(tx: &DecodedTx) -> Fees {
+    let cap = tx.max_fee_per_gas();
+    Fees {
+        tip: tx.max_priority_fee_per_gas().unwrap_or(cap),
+        cap,
+    }
+}
+
+/// Why the pool did not let a transaction or batch replace queued ones.
+fn replacement_refusal(refused: Refused) -> String {
+    match refused {
+        Refused::Underpriced { want } => format!(
+            "replacement transaction underpriced: every transaction needs \
+             maxPriorityFeePerGas {} and maxFeePerGas {}",
+            want.tip, want.cap
+        ),
+        Refused::Sealed => "replacement too late: the nonce is in a lane block".into(),
+        Refused::MidBatch => "replacement must start where a batch starts".into(),
+        other => format!("{other:?}"),
     }
 }
 

@@ -497,7 +497,7 @@ async fn step(
     };
     // A fresh network takes the transactions an earlier one of the same
     // accounts took, so those kept from it are not signed again: an
-    // SLH-DSA signature takes a core a third of a second.
+    // SLH-DSA signature takes a core half a second.
     let kept = kept.map(|prefix| format!("{prefix}-{}-{n}.txs", senders_from));
     let mut signed = kept.as_deref().map_or_else(Vec::new, read_kept);
     signed.truncate(total);

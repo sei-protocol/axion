@@ -29,8 +29,8 @@
 #   BASELINE_REF  the classical baseline            (default origin/main)
 #   PQ_RACE_DIR   where networks and logs go        (default target/pq-race)
 #
-# An SLH-DSA-SHA2-128s signature takes a core a third of a second, so the
-# first sip5-slh run signs for some two hours on eight cores. The signed
+# An SLH-DSA-SHA2-128s signature takes a core half a second, so the first
+# sip5-slh run signs for some two and a half hours on eight cores. The signed
 # transactions are kept in PQ_RACE_DIR/presigned and a later run, of any
 # network size, sends them again.
 #

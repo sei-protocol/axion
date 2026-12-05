@@ -18,6 +18,14 @@ pub const PQ_AUTH_TX_TYPE: u8 = 0x70;
 pub const SET_PQ_KEY_TX_TYPE: u8 = 0x71;
 /// PIN: SIP-5 names `CREATE_PQ_ACCOUNT_TX_TYPE` without a value.
 pub const CREATE_PQ_ACCOUNT_TX_TYPE: u8 = 0x72;
+/// PIN: a `PQAuthTx` authorized with its sender's other transactions of one
+/// batch by the one signature the batch's first transaction carries.
+pub const PQ_BATCH_TX_TYPE: u8 = 0x73;
+/// PIN: the type of the message a batch's signature covers, and of the list
+/// of a batch's transactions that a sender submits whole.
+pub const PQ_BATCH_TYPE: u8 = 0x74;
+/// PIN: the most transactions one signature authorizes.
+pub const MAX_BATCH: u16 = 256;
 
 pub const SOLO: u8 = 0x00;
 pub const DUAL: u8 = 0x01;
@@ -46,6 +54,8 @@ pub mod gas {
     pub const AUTH_BYTE: u64 = 16;
     /// PIN: one account and binding lookup of `CreatePQAccountTx`.
     pub const CREATE_PROBE: u64 = 2 * BINDING_READ;
+    /// PIN: hashing one batched transaction into its batch's root.
+    pub const BATCH_LEAF: u64 = 100;
 
     /// `G_pq_verify`. PIN for SLH-DSA-SHA2-128s: ML-DSA-44's 50,000 scaled
     /// by the measured verification time ratio of about 24, and for

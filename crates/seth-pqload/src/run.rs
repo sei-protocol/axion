@@ -402,9 +402,25 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
         Workload::Erc20(target) | Workload::Clob(target) => *target,
     };
     let auth_name: String = flag(flags, "auth")?;
-    let kept = flags
-        .get("presigned")
-        .map(|dir| format!("{dir}/{auth_name}-{name}-{target:x}-{max_fee}"));
+    let optional = |name: &str| match flags.contains_key(name) {
+        true => flag::<u64>(flags, name),
+        false => Ok(0),
+    };
+    let mix = Mix {
+        maker_share: optional("maker-share")?.min(100),
+        maker_rate: optional("maker-rate")?.max(1),
+        batch_ms: optional("batch-ms")?,
+    };
+    let Mix {
+        maker_share,
+        maker_rate,
+        batch_ms,
+    } = mix;
+    let kept = flags.get("presigned").map(|dir| {
+        format!(
+            "{dir}/{auth_name}-{name}-{target:x}-{max_fee}-{maker_share}-{maker_rate}-{batch_ms}"
+        )
+    });
     if let Some(dir) = flags.get("presigned") {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
@@ -416,6 +432,7 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
             secs,
             max_fee,
             kept: kept.as_deref(),
+            mix,
         };
         let step = step(&net, &workload, auth, accounts, load).await?;
         eprintln!("{name} {rate}/s: {step}");
@@ -428,6 +445,9 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
         "workload": name,
         "validators": net.validators.len(),
         "step_secs": secs,
+        "maker_share_pct": mix.maker_share,
+        "maker_rate": mix.maker_rate,
+        "batch_ms": mix.batch_ms,
         "steps": steps,
         "saturation": saturation,
         "app_hash_agreement": agreed,
@@ -461,6 +481,31 @@ struct Load<'a> {
     max_fee: u128,
     /// The start of the path signed transactions are kept at, if they are.
     kept: Option<&'a str>,
+    mix: Mix,
+}
+
+/// Who sends a step's transactions.
+#[derive(Clone, Copy)]
+struct Mix {
+    /// The percentage sent by makers, the step's first accounts; the rest
+    /// take turns at what is left.
+    maker_share: u64,
+    /// The transactions a second each maker sends.
+    maker_rate: u64,
+    /// How long a maker gathers transactions under one signature, if it
+    /// does.
+    batch_ms: u64,
+}
+
+/// What one `eth_sendRawTransaction` carries: a transaction, or one
+/// sender's batch.
+struct Unit {
+    /// The validator whose lane sequences the sender.
+    owner: usize,
+    /// When it is sent, after the step's start.
+    due: Duration,
+    /// Its transactions, by their place in the step.
+    txs: Vec<usize>,
 }
 
 /// The transactions kept in the file at `path`, each behind its length;
@@ -505,6 +550,7 @@ async fn step(
         secs,
         max_fee,
         kept,
+        mix,
     } = load;
     let senders_from = accounts.start;
     let senders: Vec<Account> = accounts
@@ -513,32 +559,90 @@ async fn step(
         .collect();
     let total = (rate * secs) as usize;
     let n = senders.len();
+    let makers = (rate * mix.maker_share / 100).div_ceil(mix.maker_rate) as usize;
+    if makers >= n {
+        return Err(format!("{makers} makers leave none of {n} accounts"));
+    }
     // Transaction `k` is its account's next: nonces rise in sending order.
-    let sign = |k: usize| {
-        let (sender, next) = (&senders[k % n], &senders[(k + 1) % n]);
-        let call = workload.call(sender.address, next.address, (k / n) as u64, max_fee);
-        sender.sign(&call)
+    // Makers take their share of the places evenly, and turns among
+    // themselves, as the others do at the rest.
+    let (mut made, mut nonces) = (0, vec![0u64; n]);
+    // The sender and nonce of each.
+    let mut who = Vec::with_capacity(total);
+    let mut units: Vec<Unit> = Vec::new();
+    let mut open: HashMap<usize, usize> = HashMap::new();
+    let mut created = Vec::with_capacity(total);
+    for k in 0..total {
+        let share = |k: usize| k as u64 * mix.maker_share / 100;
+        let sender = if share(k + 1) > share(k) {
+            made += 1;
+            (made - 1) % makers
+        } else {
+            makers + (k - made) % (n - makers)
+        };
+        who.push((sender, nonces[sender]));
+        nonces[sender] += 1;
+        let at = Duration::from_secs_f64(k as f64 / rate as f64);
+        created.push(at);
+        // A maker's transactions of one window go under one signature, sent
+        // when the window ends.
+        let window = Duration::from_millis(mix.batch_ms);
+        let due = match sender < makers && !window.is_zero() {
+            true => window * (at.as_nanos() / window.as_nanos() + 1) as u32,
+            false => at,
+        };
+        let joins = |unit: &&mut Unit| {
+            unit.due == due && due != at && unit.txs.len() < usize::from(seth_sip5::MAX_BATCH)
+        };
+        match open.get(&sender).map(|i| &mut units[*i]).filter(joins) {
+            Some(unit) => unit.txs.push(k),
+            None => {
+                open.insert(sender, units.len());
+                units.push(Unit {
+                    owner: net.owner(senders[sender].address),
+                    due,
+                    txs: vec![k],
+                });
+            }
+        }
+    }
+    let sign = |unit: &Unit| {
+        let call = |k: &usize| {
+            let (i, nonce) = who[*k];
+            let next = senders[(i + 1) % n].address;
+            workload.call(senders[i].address, next, nonce, max_fee)
+        };
+        let calls: Vec<Call> = unit.txs.iter().map(call).collect();
+        senders[who[unit.txs[0]].0].sign_batch(&calls).0
     };
     // A fresh network takes the transactions an earlier one of the same
     // accounts took, so those kept from it are not signed again: an
     // SLH-DSA signature takes a core half a second.
     let kept = kept.map(|prefix| format!("{prefix}-{}-{n}.txs", senders_from));
     let mut signed = kept.as_deref().map_or_else(Vec::new, read_kept);
-    signed.truncate(total);
-    let fresh: Vec<Vec<u8>> = (signed.len()..total).into_par_iter().map(sign).collect();
+    signed.truncate(units.len());
+    let fresh: Vec<Vec<u8>> = units[signed.len()..].par_iter().map(sign).collect();
     if let Some(path) = kept.as_deref().filter(|_| !fresh.is_empty()) {
         keep(path, &fresh)?;
     }
     signed.extend(fresh);
-    let owner = |(k, raw): (usize, Vec<u8>)| (net.owner(senders[k % n].address), raw);
-    let txs: Vec<(usize, Vec<u8>)> = signed.into_iter().enumerate().map(owner).collect();
-    let tx_bytes = txs.iter().map(|(_, raw)| raw.len()).sum::<usize>() / total.max(1);
-    let index: HashMap<B256, usize> = txs
-        .iter()
-        .enumerate()
-        .map(|(k, (_, raw))| (tx_hash(raw), k))
-        .collect();
-    let txs = Arc::new(txs);
+    let tx_bytes = signed.iter().map(Vec::len).sum::<usize>() / total.max(1);
+    let signatures = units.len();
+    let mut index: HashMap<B256, usize> = HashMap::with_capacity(total);
+    for (unit, raw) in units.iter().zip(&signed) {
+        let raws = seth_sip5::tx::decode_batch(raw).unwrap_or_else(|| vec![raw.clone()]);
+        if raws.len() != unit.txs.len() {
+            return Err("the kept transactions are another step's".into());
+        }
+        index.extend(
+            raws.iter()
+                .zip(&unit.txs)
+                .map(|(raw, k)| (tx_hash(raw), *k)),
+        );
+    }
+    let mut order: Vec<usize> = (0..units.len()).collect();
+    order.sort_by_key(|i| units[*i].due);
+    let units = Arc::new((units, signed));
 
     let refused = Arc::new(AtomicU64::new(0));
     let refusals = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -582,27 +686,40 @@ async fn step(
         })
     };
 
+    // A transaction's latency runs from when its sender has it, which for
+    // one of a batch is before the batch is signed and sent.
+    let sent_at: Vec<Instant> = created.iter().map(|at| start + *at).collect();
     let mut sent = 0;
-    let mut sent_at = vec![start; total];
-    while sent < total {
+    while sent < order.len() {
         tokio::time::sleep(TICK).await;
-        let now = Instant::now();
-        let due = ((now - start).as_secs_f64() * rate as f64) as usize;
-        let due = due.min(total);
+        let now = start.elapsed();
         let mut lanes: HashMap<usize, Vec<usize>> = HashMap::new();
-        for k in sent..due {
-            sent_at[k] = now;
-            lanes.entry(txs[k].0).or_default().push(k);
+        while sent < order.len() && units.0[order[sent]].due <= now {
+            lanes
+                .entry(units.0[order[sent]].owner)
+                .or_default()
+                .push(order[sent]);
+            sent += 1;
         }
-        sent = due;
         for (owner, lane) in lanes {
-            for batch in lane.chunks(BATCH) {
-                let (net, txs, batch) = (net.clone(), txs.clone(), batch.to_vec());
+            // Requests of at most `BATCH` transactions' worth.
+            let mut requests = vec![Vec::new()];
+            let mut txs = 0;
+            for i in lane {
+                if txs + units.0[i].txs.len() > BATCH && txs > 0 {
+                    requests.push(Vec::new());
+                    txs = 0;
+                }
+                txs += units.0[i].txs.len();
+                requests.last_mut().expect("one at least").push(i);
+            }
+            for batch in requests {
+                let (net, units) = (net.clone(), units.clone());
                 let (refused, refusals) = (refused.clone(), refusals.clone());
                 tokio::spawn(async move {
                     let mut request = BatchRequestBuilder::new();
-                    for k in &batch {
-                        let raw = format!("0x{}", hex::encode(&txs[*k].1));
+                    for i in &batch {
+                        let raw = format!("0x{}", hex::encode(&units.1[*i]));
                         request
                             .insert("eth_sendRawTransaction", vec![raw])
                             .expect("a string is JSON");
@@ -613,19 +730,22 @@ async fn step(
                             refusals.push(why);
                         }
                     };
+                    let txs = |i: &usize| units.0[*i].txs.len() as u64;
                     match net.validators[owner]
                         .rpc
                         .batch_request::<Value>(request)
                         .await
                     {
                         Ok(answers) => {
-                            for refusal in answers.into_iter().filter_map(Result::err) {
-                                refused.fetch_add(1, Relaxed);
-                                note(refusal.message().to_owned());
+                            for (i, answer) in batch.iter().zip(answers) {
+                                if let Err(refusal) = answer {
+                                    refused.fetch_add(txs(i), Relaxed);
+                                    note(refusal.message().to_owned());
+                                }
                             }
                         }
                         Err(e) => {
-                            refused.fetch_add(batch.len() as u64, Relaxed);
+                            refused.fetch_add(batch.iter().map(txs).sum(), Relaxed);
                             note(e.to_string());
                         }
                     }
@@ -711,6 +831,9 @@ async fn step(
         "verify_wall_cores": (after.verify[0] - before.verify[0]) / took,
         "signatures_checked_per_sec": (recovered + verified) / took,
         "tx_bytes": tx_bytes,
+        "makers": makers,
+        "signatures": signatures,
+        "txs_per_signature": total as f64 / signatures.max(1) as f64,
         "wire_bytes_per_tx": p2p.filter(|_| in_window > 0).map(|bytes| bytes as f64 / in_window as f64),
         "outbound_mb_per_sec_per_validator": p2p.map(|bytes| bytes as f64 / validators / took / 1e6),
         "sent_by_stream_kind": sent,

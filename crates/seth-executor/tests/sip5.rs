@@ -211,6 +211,7 @@ fn pq_transfer(
         access_list: Default::default(),
         sender,
         alg_id: key.alg(),
+        batch: None,
         classical_signature: Bytes::new(),
         pq_signature: Bytes::new(),
     };
@@ -220,6 +221,22 @@ fn pq_transfer(
         tx.classical_signature = ecdsa(classical, message);
     }
     tx.encode()
+}
+
+/// `count` one-wei transfers from `sender` at nonces from `nonce`, which one
+/// signature by `key` authorizes as a batch.
+fn pq_batch(sender: Address, key: &Key, nonce: u64, count: u64, to: Address) -> Vec<PqAuthTx> {
+    let mut txs: Vec<PqAuthTx> = (nonce..nonce + count)
+        .map(|nonce| {
+            let raw = pq_transfer(sender, key, None, nonce, to);
+            match seth_sip5::tx::Tx::decode(&raw).unwrap() {
+                seth_sip5::tx::Tx::Auth(tx) => tx,
+                _ => unreachable!(),
+            }
+        })
+        .collect();
+    assert!(seth_sip5::tx::sign_batch(&mut txs, |message| key.sign(message.as_slice())));
+    txs
 }
 
 /// A `SetPQKeyTx` and who authorizes it.
@@ -773,4 +790,78 @@ fn the_slh_dsa_profile_binds_rotates_both_ways_and_outlives_the_cutoff() {
     assert_eq!(chain.run(transfer(&late, 1, me)), Ran::Unauthorized);
     assert_eq!(chain.run(pq_transfer(other, &key, None, 1, me)), Ran::Ok);
     assert_eq!(chain.run(pq_transfer(me, &slh2, None, 6, other)), Ran::Ok);
+}
+
+/// Which of `txs` ran in the block of them that gave `output`: the others
+/// were refused as unauthorized.
+fn ran(txs: &[Vec<u8>], output: &BlockOutput) -> Vec<bool> {
+    assert_eq!(output.receipts.len() + output.rejected.len(), txs.len());
+    for rejected in &output.rejected {
+        assert!(matches!(rejected.refusal, Refusal::Unauthorized(_)));
+    }
+    txs.iter()
+        .map(|tx| {
+            let hash = keccak256(tx).0;
+            !output.rejected.iter().any(|r| r.hash == hash)
+        })
+        .collect()
+}
+
+#[test]
+fn one_signature_authorizes_a_whole_batch_and_nothing_less() {
+    for alg in [ML_DSA_44, SLH_DSA_SHA2_128S] {
+        let mut chain = Chain::new();
+        let (owner, key) = (classical(1), pq(alg, 1));
+        let (me, other) = (address(&owner), address(&classical(2)));
+        let bind = Bind::own(&owner, 0, &key, chain.height).tx();
+        assert_eq!(chain.run(bind), Ran::Ok);
+        let encode = |txs: &[PqAuthTx]| txs.iter().map(PqAuthTx::encode).collect::<Vec<_>>();
+
+        // A batch runs among other transactions, wherever the block's order
+        // puts its own, each with its receipt.
+        assert_eq!(chain.run(transfer(&classical(3), 0, other)), Ran::Ok);
+        let mut third = 1..;
+        let before = chain.balance(other);
+        let batch = pq_batch(me, &key, 1, 4, other);
+        let mut txs = encode(&batch);
+        txs.insert(2, transfer(&classical(3), third.next().unwrap(), other));
+        txs.push(pq_transfer(me, &key, None, 5, other));
+        let output = chain.block(txs.clone());
+        assert_eq!(ran(&txs, &output), [true; 6]);
+        assert_eq!(chain.balance(other), before + U256::from(6));
+        let hashes: Vec<_> = output.receipts.iter().map(|r| r.tx_hash).collect();
+        let raw: Vec<_> = txs.iter().map(|tx| keccak256(tx).0).collect();
+        assert_eq!(hashes, raw);
+        // One verification is shared: each pays less than a lone transfer.
+        assert!(output.receipts[3].gas_used < output.receipts[5].gas_used);
+
+        // Without one of its transactions, out of order, or with a changed
+        // one, none of a batch is authorized; what follows it is.
+        let batch = pq_batch(me, &key, 6, 3, other);
+        let whole = encode(&batch);
+        let mut changed = batch.clone();
+        changed[2].value = U256::from(2);
+        for broken in [
+            vec![whole[0].clone(), whole[1].clone()],
+            vec![whole[1].clone(), whole[2].clone()],
+            vec![whole[0].clone(), whole[2].clone(), whole[1].clone()],
+            vec![whole[1].clone()],
+            encode(&changed),
+        ] {
+            let mut txs = broken.clone();
+            txs.push(transfer(&classical(3), third.next().unwrap(), other));
+            let output = chain.block(txs.clone());
+            let mut want = vec![false; broken.len()];
+            want.push(true);
+            assert_eq!(ran(&txs, &output), want);
+        }
+        // A batch signed by another key is refused; the real one still runs,
+        // and not a second time.
+        let forged = pq_batch(me, &pq(alg, 9), 6, 3, other);
+        let forged = encode(&forged);
+        assert_eq!(ran(&forged, &chain.block(forged.clone())), [false; 3]);
+        assert_eq!(ran(&whole, &chain.block(whole.clone())), [true; 3]);
+        let output = chain.block(whole);
+        assert_eq!(output.receipts.len(), 0);
+    }
 }

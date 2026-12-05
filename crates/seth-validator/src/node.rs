@@ -1101,6 +1101,22 @@ impl Node {
         mempool.insert(tx, executed, balance)
     }
 
+    /// [`Self::submit`] for one sender's whole batch `txs`, queued together
+    /// or not at all.
+    pub fn submit_batch(
+        &self,
+        txs: Vec<Tx>,
+        executed: u64,
+        balance: U256,
+        next: u64,
+    ) -> std::result::Result<(), Refused> {
+        let mut mempool = self.lock_mempool();
+        if mempool.stale(next) {
+            return Err(Refused::Stale);
+        }
+        mempool.insert_batch(txs, executed, balance)
+    }
+
     /// The next nonce of `sender`, whose nonce is `executed` in the state that
     /// executed the roads below `next`, counting its transactions in this
     /// member's lane. `None` if that state is older than the pool's.
@@ -2680,6 +2696,7 @@ mod tests {
                     gas_wanted: 21_000,
                     gas_estimated: 21_000,
                     cost: [0; 32],
+                    batch: Default::default(),
                 };
                 let _ = node.submit(tx, 0, U256::ZERO, 0);
                 tokio::time::sleep(every).await;
@@ -3004,6 +3021,7 @@ mod tests {
             gas_wanted: 21_000,
             gas_estimated: 21_000,
             cost: [0; 32],
+            batch: Default::default(),
         };
         assert!(n.submit(tx, 0, U256::ZERO, 0).is_ok());
         let block = tokio::time::timeout(Duration::from_secs(10), waiting)
@@ -3028,6 +3046,7 @@ mod tests {
             gas_wanted: 21_000,
             gas_estimated: 21_000,
             cost: [0; 32],
+            batch: Default::default(),
         };
         assert!(up[0].0.submit(tx, 0, U256::ZERO, 0).is_ok());
         let lane = up[0].0.key;
@@ -4330,6 +4349,7 @@ mod tests {
             gas_wanted: 21_000,
             gas_estimated: 21_000,
             cost: [0; 32],
+            batch: Default::default(),
         };
         n.lock_mempool().insert(tx, 0, U256::ZERO).unwrap();
         n.lock_mempool().seal(SystemTime::now());
@@ -4373,6 +4393,7 @@ mod tests {
                 gas_wanted: 21_000,
                 gas_estimated: 21_000,
                 cost: [0; 32],
+                batch: Default::default(),
             };
             node.evm_shard(&[1; 20]);
             let submitted = node.submit(tx, 0, U256::ZERO, 0);

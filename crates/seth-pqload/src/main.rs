@@ -23,7 +23,9 @@ use seth_sip5::{FN_DSA_512, ML_DSA_44, SLH_DSA_SHA2_128S};
 const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts N --auth AUTH [--base-port P] [--consensus classical|mldsa65|mldsa87]\n\
                      \x20      seth-pqload run --dir DIR --workload noop|erc20|clob --auth AUTH --rates R[,R...]\n\
                      \x20                      --first-account I --accounts N --step-secs S --out FILE [--pids FILE]\n\
-                     \x20                      [--presigned DIR]\n\
+                     \x20                      [--presigned DIR] [--maker-share PCT --maker-rate R [--batch-ms MS]]\n\
+                     \x20      --maker-share sends that percentage of each step from accounts sending R a second\n\
+                     \x20      each; --batch-ms has each sign what it sends in that long under one signature.\n\
                      AUTH is classical, mldsa44, slh128s or fndsa512.";
 
 pub const CHAIN_ID: u64 = 713_799;
@@ -80,7 +82,7 @@ impl Account {
     /// A signed transaction of this account: an EIP-1559 one, or a
     /// `PQAuthTx` under its bound key.
     pub fn sign(&self, call: &Call) -> Vec<u8> {
-        let Some(key) = &self.pq else {
+        let Some((key, mut tx)) = self.pq_tx(call) else {
             let tx = TxEip1559 {
                 chain_id: CHAIN_ID,
                 nonce: call.nonce,
@@ -101,7 +103,17 @@ impl Account {
             TxEnvelope::from(tx.into_signed(signature)).encode_2718(&mut raw);
             return raw;
         };
-        let mut tx = PqAuthTx {
+        tx.pq_signature = key.sign(tx.message().as_slice()).into();
+        tx.encode()
+    }
+}
+
+impl Account {
+    /// The unsigned `PQAuthTx` of `call` and the key that signs it, if this
+    /// account has one.
+    fn pq_tx(&self, call: &Call) -> Option<(&Key, PqAuthTx)> {
+        let key = self.pq.as_ref()?;
+        let tx = PqAuthTx {
             fees: Fees {
                 chain_id: CHAIN_ID,
                 nonce: call.nonce,
@@ -117,9 +129,32 @@ impl Account {
             alg_id: key.alg(),
             classical_signature: Bytes::new(),
             pq_signature: Bytes::new(),
+            batch: None,
         };
-        tx.pq_signature = key.sign(tx.message().as_slice()).into();
-        tx.encode()
+        Some((key, tx))
+    }
+
+    /// The transactions of `calls`, whose nonces are consecutive, under one
+    /// signature: what `eth_sendRawTransaction` takes for them all, and
+    /// each one's hash. One call, or a classical account, signs as ever.
+    pub fn sign_batch(&self, calls: &[Call]) -> (Vec<u8>, Vec<B256>) {
+        let txs = calls.iter().map(|call| self.pq_tx(call));
+        let (Some(key), Some(mut txs), true) = (
+            self.pq.as_ref(),
+            txs.map(|tx| Some(tx?.1)).collect::<Option<Vec<_>>>(),
+            calls.len() > 1,
+        ) else {
+            let raws: Vec<Vec<u8>> = calls.iter().map(|call| self.sign(call)).collect();
+            let hashes = raws.iter().map(|raw| tx_hash(raw)).collect();
+            return (raws.concat(), hashes);
+        };
+        assert!(
+            seth_sip5::tx::sign_batch(&mut txs, |message| key.sign(message.as_slice())),
+            "a batch within the limit"
+        );
+        let raws: Vec<Vec<u8>> = txs.iter().map(PqAuthTx::encode).collect();
+        let hashes = raws.iter().map(|raw| tx_hash(raw)).collect();
+        (seth_sip5::tx::encode_batch(&raws), hashes)
     }
 }
 

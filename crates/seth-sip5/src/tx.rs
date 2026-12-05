@@ -14,7 +14,7 @@ use alloy_rlp::{Decodable, Encodable, Header};
 
 use crate::{
     gas, lengths, AUTH_KIND_BIND, AUTH_KIND_CREATE_POP, AUTH_KIND_POP, CREATE_PQ_ACCOUNT_TX_TYPE,
-    PQ_AUTH_TX_TYPE, SET_PQ_KEY_TX_TYPE,
+    MAX_BATCH, PQ_AUTH_TX_TYPE, PQ_BATCH_TX_TYPE, PQ_BATCH_TYPE, SET_PQ_KEY_TX_TYPE,
 };
 
 /// The longest signature of any profile, bounding a field whose algorithm
@@ -42,6 +42,15 @@ pub struct Fees {
     pub gas_limit: u64,
 }
 
+/// The batch a transaction belongs to: its sender's `count` transactions
+/// with consecutive nonces from `first_nonce`, which one signature carried
+/// by the first authorizes together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Batch {
+    pub first_nonce: u64,
+    pub count: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PqAuthTx {
     pub fees: Fees,
@@ -51,6 +60,9 @@ pub struct PqAuthTx {
     pub access_list: AccessList,
     pub sender: Address,
     pub alg_id: u8,
+    /// `Some` for a `PQ_BATCH_TX_TYPE` transaction, whose signatures are
+    /// empty unless it is its batch's first.
+    pub batch: Option<Batch>,
     pub classical_signature: Bytes,
     pub pq_signature: Bytes,
 }
@@ -210,42 +222,70 @@ impl PqAuthTx {
             &self.sender,
             &self.alg_id,
         ]);
+        if let Some(batch) = &self.batch {
+            f.extend::<[&dyn Encodable; 2]>([&batch.first_nonce, &batch.count]);
+        }
         f
     }
 
-    /// SIP-5 `tx_message`.
+    fn ty(&self) -> u8 {
+        match self.batch {
+            Some(_) => PQ_BATCH_TX_TYPE,
+            None => PQ_AUTH_TX_TYPE,
+        }
+    }
+
+    /// SIP-5 `tx_message`. For a batched transaction it is the leaf of its
+    /// batch's root, which no signature covers on its own.
     pub fn message(&self) -> B256 {
-        keccak256(typed(PQ_AUTH_TX_TYPE, &self.unsigned()))
+        keccak256(typed(self.ty(), &self.unsigned()))
+    }
+
+    /// Whether the transaction is the one of its batch that carries the
+    /// batch's signatures.
+    pub fn leads(&self) -> bool {
+        self.batch.is_some_and(|b| b.first_nonce == self.fees.nonce)
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let mut f = self.unsigned();
         f.extend::<[&dyn Encodable; 2]>([&self.classical_signature, &self.pq_signature]);
-        typed(PQ_AUTH_TX_TYPE, &f)
+        typed(self.ty(), &f)
     }
 
     /// The bytes `G_auth_byte` and `MaxPQAuthBytesPerBlock` count: the
-    /// encoded sender, algorithm and signatures.
+    /// encoded sender, algorithm, batch and signatures.
     pub fn auth_bytes(&self) -> u64 {
-        encoded(&[
-            &self.sender,
-            &self.alg_id,
-            &self.classical_signature,
-            &self.pq_signature,
-        ])
+        let batch = self
+            .batch
+            .map_or(0, |b| encoded(&[&b.first_nonce, &b.count]));
+        batch
+            + encoded(&[
+                &self.sender,
+                &self.alg_id,
+                &self.classical_signature,
+                &self.pq_signature,
+            ])
     }
 
-    /// The gas SIP-5 adds to the transaction's intrinsic gas.
+    /// The gas SIP-5 adds to the transaction's intrinsic gas. A batch's
+    /// transactions share the price of its one verification and binding
+    /// read, each rounding its share up.
     pub fn surcharge(&self) -> u64 {
         let ecdsa = if self.classical_signature.is_empty() {
             0
         } else {
             gas::ADDITIONAL_ECDSA
         };
-        gas::AUTH_BYTE * self.auth_bytes() + gas::verify(self.alg_id) + gas::BINDING_READ + ecdsa
+        let once = gas::verify(self.alg_id) + gas::BINDING_READ;
+        let share = match self.batch {
+            Some(batch) => once.div_ceil(u64::from(batch.count)) + gas::BATCH_LEAF,
+            None => once,
+        };
+        gas::AUTH_BYTE * self.auth_bytes() + share + ecdsa
     }
 
-    fn decode(buf: &mut &[u8]) -> Result<Self> {
+    fn decode(buf: &mut &[u8], batched: bool) -> Result<Self> {
         let fees = Fees::decode(buf)?;
         let (to, value, data, access_list) = (field(buf)?, field(buf)?, field(buf)?, field(buf)?);
         match buf.split_first() {
@@ -254,6 +294,30 @@ impl PqAuthTx {
         }
         let sender = field(buf)?;
         let alg_id: u8 = field(buf)?;
+        let signature = profile(alg_id)?.1;
+        let batch = if batched {
+            let (first_nonce, count): (u64, u16) = (field(buf)?, field(buf)?);
+            let last = first_nonce.checked_add(u64::from(count));
+            if count == 0 || count > MAX_BATCH || last.is_none() {
+                return Err(Error("batch size"));
+            }
+            if fees.nonce < first_nonce || Some(fees.nonce) >= last {
+                return Err(Error("nonce outside the batch"));
+            }
+            Some(Batch { first_nonce, count })
+        } else {
+            None
+        };
+        let follows = batch.is_some_and(|b| b.first_nonce != fees.nonce);
+        let (classical_signature, pq_signature) = if follows {
+            let what = "signature on a transaction that follows in its batch";
+            (optional(buf, 0, what)?, optional(buf, 0, what)?)
+        } else {
+            (
+                optional(buf, 65, "classical signature length")?,
+                exact(buf, signature, "PQ signature length")?,
+            )
+        };
         Ok(Self {
             fees,
             to,
@@ -262,10 +326,91 @@ impl PqAuthTx {
             access_list,
             sender,
             alg_id,
-            classical_signature: optional(buf, 65, "classical signature length")?,
-            pq_signature: exact(buf, profile(alg_id)?.1, "PQ signature length")?,
+            batch,
+            classical_signature,
+            pq_signature,
         })
     }
+}
+
+/// The root of the binary Merkle tree over `leaves`, a node without a
+/// sibling rising unchanged. An inner node is hashed apart from a leaf, so
+/// no leaf can stand for a subtree.
+pub fn batch_root(leaves: &[B256]) -> B256 {
+    let mut level = leaves.to_vec();
+    while level.len() > 1 {
+        level = level
+            .chunks(2)
+            .map(|pair| match pair {
+                [left, right] => {
+                    keccak256([&[PQ_BATCH_TYPE][..], left.as_slice(), right.as_slice()].concat())
+                }
+                _ => pair[0],
+            })
+            .collect();
+    }
+    level.first().copied().unwrap_or_default()
+}
+
+/// The message the one signature of a batch covers: `lead`'s chain, sender,
+/// algorithm and batch, and the root of the batch's `leaves` in nonce order.
+pub fn batch_message(lead: &PqAuthTx, leaves: &[B256]) -> Option<B256> {
+    let batch = lead.batch?;
+    let root = batch_root(leaves);
+    Some(keccak256(typed(
+        PQ_BATCH_TYPE,
+        &[
+            &lead.fees.chain_id,
+            &lead.sender,
+            &lead.alg_id,
+            &batch.first_nonce,
+            &batch.count,
+            &root,
+        ],
+    )))
+}
+
+/// Makes `txs`, one sender's calls with consecutive nonces, one batch that
+/// the signature `sign` makes over its message authorizes. Any signatures
+/// they had are dropped. `false` leaves them unchanged: `txs` is empty or
+/// longer than `MAX_BATCH`.
+pub fn sign_batch(txs: &mut [PqAuthTx], sign: impl FnOnce(&B256) -> Vec<u8>) -> bool {
+    let (Some(first), Ok(count)) = (txs.first(), u16::try_from(txs.len())) else {
+        return false;
+    };
+    if count > MAX_BATCH {
+        return false;
+    }
+    let first_nonce = first.fees.nonce;
+    for tx in txs.iter_mut() {
+        tx.batch = Some(Batch { first_nonce, count });
+        tx.classical_signature = Bytes::new();
+        tx.pq_signature = Bytes::new();
+    }
+    let leaves: Vec<B256> = txs.iter().map(PqAuthTx::message).collect();
+    let message = batch_message(&txs[0], &leaves).expect("a batch");
+    txs[0].pq_signature = sign(&message).into();
+    true
+}
+
+/// The transactions of a batch a sender submits whole, each as it goes in a
+/// block: `PQ_BATCH_TYPE || rlp([tx, ...])`.
+pub fn encode_batch(txs: &[Vec<u8>]) -> Vec<u8> {
+    let txs: Vec<&[u8]> = txs.iter().map(Vec::as_slice).collect();
+    let mut out = vec![PQ_BATCH_TYPE];
+    alloy_rlp::encode_list::<&[u8], [u8]>(&txs, &mut out);
+    out
+}
+
+/// The transactions [`encode_batch`] encoded, `None` if `raw` is not one
+/// list of 2 to `MAX_BATCH` byte strings.
+pub fn decode_batch(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let (&PQ_BATCH_TYPE, mut buf) = raw.split_first()? else {
+        return None;
+    };
+    let txs = Vec::<Bytes>::decode(&mut buf).ok()?;
+    let whole = buf.is_empty() && (2..=usize::from(MAX_BATCH)).contains(&txs.len());
+    whole.then(|| txs.into_iter().map(Vec::from).collect())
 }
 
 impl SetPqKeyTx {
@@ -439,7 +584,8 @@ impl Tx {
             return Err(Error("not one list of the transaction's length"));
         }
         let tx = match *ty {
-            PQ_AUTH_TX_TYPE => Self::Auth(PqAuthTx::decode(&mut buf)?),
+            PQ_AUTH_TX_TYPE => Self::Auth(PqAuthTx::decode(&mut buf, false)?),
+            PQ_BATCH_TX_TYPE => Self::Auth(PqAuthTx::decode(&mut buf, true)?),
             SET_PQ_KEY_TX_TYPE => Self::SetKey(SetPqKeyTx::decode(&mut buf)?),
             CREATE_PQ_ACCOUNT_TX_TYPE => Self::Create(CreatePqAccountTx::decode(&mut buf)?),
             _ => return Err(Error("not a SIP-5 transaction type")),
@@ -547,6 +693,7 @@ mod tests {
             access_list: AccessList::default(),
             sender: Address::repeat_byte(2),
             alg_id: alg,
+            batch: None,
             classical_signature: Bytes::new(),
             pq_signature: bytes(lengths(alg).unwrap().1),
         }
@@ -614,6 +761,96 @@ mod tests {
         }
     }
 
+    /// The transaction of nonce `nonce` in a batch of `count` from nonce 7.
+    fn batched(nonce: u64, count: u16) -> PqAuthTx {
+        let mut tx = auth(ML_DSA_44);
+        tx.fees.nonce = nonce;
+        tx.batch = Some(Batch {
+            first_nonce: 7,
+            count,
+        });
+        if nonce != 7 {
+            tx.pq_signature = Bytes::new();
+        }
+        tx
+    }
+
+    #[test]
+    fn a_batch_carries_one_signature() {
+        let txs: Vec<PqAuthTx> = (7..10).map(|nonce| batched(nonce, 3)).collect();
+        for tx in &txs {
+            let raw = tx.encode();
+            assert_eq!(raw[0], PQ_BATCH_TX_TYPE);
+            assert_eq!(Tx::decode(&raw), Ok(Tx::Auth(tx.clone())));
+            assert_eq!(tx.leads(), tx.fees.nonce == 7);
+        }
+        // The transactions after the first add under 30 bytes to their calls.
+        assert!(txs[1].auth_bytes() < 30);
+        assert!(txs[0].encode().len() - txs[1].encode().len() >= 2420);
+        // One verification is paid for once, to within the rounding.
+        let verify = gas::verify(ML_DSA_44) + gas::BINDING_READ;
+        let paid: u64 = txs.iter().map(PqAuthTx::surcharge).sum();
+        let counted: u64 = txs.iter().map(|tx| gas::AUTH_BYTE * tx.auth_bytes()).sum();
+        let shared = paid - counted - 3 * gas::BATCH_LEAF;
+        assert!((verify..verify + 3).contains(&shared));
+
+        let refused = |tx: &PqAuthTx| Tx::decode(&tx.encode()).is_err();
+        let mut signed = batched(8, 3);
+        signed.pq_signature = bytes(2420);
+        assert!(refused(&signed), "a signature after the first");
+        let mut unsigned = batched(7, 3);
+        unsigned.pq_signature = Bytes::new();
+        assert!(refused(&unsigned), "a first without a signature");
+        assert!(refused(&batched(10, 3)), "a nonce after the batch");
+        assert!(refused(&batched(6, 3)), "a nonce before the batch");
+        assert!(refused(&batched(7, 0)), "an empty batch");
+        assert!(refused(&batched(7, MAX_BATCH + 1)), "a batch too long");
+        assert!(!refused(&batched(7, MAX_BATCH)));
+    }
+
+    #[test]
+    fn a_batch_message_covers_every_transaction_and_its_place() {
+        let txs: Vec<PqAuthTx> = (7..12).map(|nonce| batched(nonce, 5)).collect();
+        let leaves: Vec<B256> = txs.iter().map(PqAuthTx::message).collect();
+        let message = batch_message(&txs[0], &leaves).unwrap();
+        assert_eq!(batch_message(&auth(ML_DSA_44), &leaves), None);
+        // A changed, moved, missing or added leaf is another message.
+        for i in 0..leaves.len() {
+            let mut other = leaves.clone();
+            other[i].0[0] ^= 1;
+            assert_ne!(batch_message(&txs[0], &other), Some(message));
+            let mut other = leaves.clone();
+            other.swap(i, (i + 1) % 5);
+            assert_ne!(batch_message(&txs[0], &other), Some(message));
+            let mut other = leaves.clone();
+            other.remove(i);
+            assert_ne!(batch_message(&txs[0], &other), Some(message));
+        }
+        // The same call outside the batch, or in another, is another leaf.
+        let mut single = txs[1].clone();
+        single.batch = None;
+        assert_ne!(single.message(), leaves[1]);
+        assert_ne!(batched(8, 6).message(), leaves[1]);
+        // Two leaves are not the node above them.
+        assert_eq!(batch_root(&[leaves[0]]), leaves[0]);
+        assert_ne!(
+            batch_root(&[leaves[0], leaves[1], leaves[2]]),
+            batch_root(&[batch_root(&leaves[..2]), leaves[2], leaves[2]])
+        );
+    }
+
+    #[test]
+    fn a_submitted_batch_round_trips() {
+        let txs: Vec<Vec<u8>> = (7..10).map(|nonce| batched(nonce, 3).encode()).collect();
+        let raw = encode_batch(&txs);
+        assert_eq!(decode_batch(&raw), Some(txs.clone()));
+        let mut trailing = raw.clone();
+        trailing.push(0);
+        assert_eq!(decode_batch(&trailing), None);
+        assert_eq!(decode_batch(&encode_batch(&txs[..1])), None, "one alone");
+        assert_eq!(decode_batch(&txs[0]), None);
+    }
+
     #[test]
     fn only_the_canonical_encoding_decodes() {
         for tx in all() {
@@ -623,7 +860,7 @@ mod tests {
             assert!(Tx::decode(&trailing).is_err(), "a byte after the list");
             assert!(Tx::decode(&raw[..raw.len() - 1]).is_err(), "a short list");
             let mut other = raw.clone();
-            other[0] = 0x73;
+            other[0] = 0x75;
             assert!(Tx::decode(&other).is_err(), "another type");
             // The same fields under another SIP-5 type are another shape.
             other[0] = if raw[0] == PQ_AUTH_TX_TYPE {

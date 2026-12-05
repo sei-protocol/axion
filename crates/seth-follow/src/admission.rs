@@ -24,7 +24,7 @@ use seth_sip5::state::Params;
 use seth_sip5::REGISTRY;
 use seth_state_layout::flat::{self, AccountRow};
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX};
-use seth_validator::mempool::{Refused, Tx, MAX_SENDER_TXS};
+use seth_validator::mempool::{Batch, Refused, Tx, MAX_SENDER_TXS};
 use seth_validator::node::Node;
 use seth_validator::stats::Actor;
 
@@ -589,8 +589,15 @@ impl seth_rpc::Admission for Gate {
         counted(started, || {
             let node = self.validator.as_ref().ok_or(REFUSAL)?;
             let base_fee = self.published.base_fee();
-            let tx =
-                seth_executor::admit(&raw, &self.evm, base_fee).map_err(|e| format!("{e:?}"))?;
+            let admit = |raw: &[u8]| {
+                seth_executor::admit(raw, &self.evm, base_fee).map_err(|e| format!("{e:?}"))
+            };
+            if let Some(raws) = seth_sip5::tx::decode_batch(&raw) {
+                let txs = raws.iter().map(|raw| admit(raw));
+                let txs = txs.collect::<Result<Vec<_>, _>>()?;
+                return self.pool_batch(node, raws, txs);
+            }
+            let tx = admit(&raw)?;
             self.pool(node, raw, tx)
         })
     }
@@ -678,13 +685,17 @@ impl Gate {
                 gas_wanted: gas,
                 gas_estimated: gas,
                 cost: cost.to_be_bytes(),
+                batch: Default::default(),
             };
             let nonce = view
                 .nonce(&tx.sender)
                 .map_err(|_| "reading the state database")?;
             // The cheap refusals come first: a signature is checked only for
-            // a transaction its sender can pay for at its next nonce.
-            if tx.nonce() == nonce && balance >= cost {
+            // a transaction its sender can pay for at its next nonce. A
+            // SIP-5 transaction names its sender, so nothing but its
+            // signature shows the sender sent it: it is always checked, and
+            // execution finds the check remembered.
+            if tx.pq.is_some() || (tx.nonce() == nonce && balance >= cost) {
                 let params = Params::read(|slot| view.registry(slot))
                     .map_err(|_| "reading the state database")?;
                 seth_evm_tx::authorize(&tx, &params, view.next, |slot| view.registry(slot))
@@ -711,6 +722,80 @@ impl Gate {
             Refused::Full => FULL.into(),
             Refused::TooLarge => "no lane block can hold it".into(),
             Refused::Nonce { want } => format!("bad nonce: got {}, want {want}", tx.nonce()),
+            Refused::Funds { want } => insufficient_funds(sender, balance, want),
+            Refused::Sender => {
+                format!("account limit exceeded: {MAX_SENDER_TXS} transactions not yet executed")
+            }
+            Refused::Stale => unreachable!("stale views are read again"),
+        })
+    }
+
+    /// Puts one sender's whole batch `txs`, with bytes `raws`, in `node`'s
+    /// pool, all or none, and returns the hash of its first transaction. Its
+    /// one signature is always checked: nothing else ties it to its sender.
+    fn pool_batch(
+        &self,
+        node: &Node,
+        raws: Vec<Vec<u8>>,
+        txs: Vec<DecodedTx>,
+    ) -> Result<[u8; 32], String> {
+        if seth_evm_tx::batch_len(&txs) != txs.len() {
+            return Err("not one whole batch".into());
+        }
+        let env = self.env();
+        let (first, sender) = (&txs[0], Address::from(txs[0].sender));
+        let mut pending = Vec::with_capacity(txs.len());
+        let mut total = U256::ZERO;
+        for (i, (tx, raw)) in txs.iter().zip(raws).enumerate() {
+            check_tx(tx, &env)?;
+            let cost = cost(tx)?;
+            total = total.saturating_add(cost);
+            pending.push(Tx {
+                raw,
+                sender: tx.sender,
+                nonce: tx.nonce(),
+                gas_wanted: tx.gas_limit(),
+                gas_estimated: tx.gas_limit(),
+                cost: cost.to_be_bytes(),
+                batch: Batch {
+                    before: i as u16,
+                    after: (txs.len() - 1 - i) as u16,
+                },
+            });
+        }
+        let (refused, balance) = loop {
+            let view = self.published.load();
+            let read = |_| "reading the state database";
+            if view.code(&first.sender).map_err(read)? == Code::Contract {
+                return Err(format!("sender not an eoa: address {sender}"));
+            }
+            let balance = self.balance_in(&view, sender).map_err(read)?;
+            let nonce = view.nonce(&first.sender).map_err(read)?;
+            if first.nonce() < nonce {
+                break (Refused::Nonce { want: nonce }, balance);
+            }
+            if balance < total {
+                break (Refused::Funds { want: total }, balance);
+            }
+            let params = Params::read(|slot| view.registry(slot)).map_err(read)?;
+            seth_evm_tx::authorize_batch(&txs, &params, view.next, |slot| view.registry(slot))
+                .map_err(read)?
+                .map_err(|why| format!("unauthorized: {why}"))?;
+            match node.submit_batch(pending.clone(), nonce, balance, view.next) {
+                Ok(()) => {
+                    for tx in &txs {
+                        self.senders.keep(tx.hash, tx.sender, view.next);
+                    }
+                    return Ok(first.hash);
+                }
+                Err(Refused::Stale) => {}
+                Err(refused) => break (refused, balance),
+            }
+        };
+        Err(match refused {
+            Refused::Full => FULL.into(),
+            Refused::TooLarge => "no lane block can hold the batch".into(),
+            Refused::Nonce { want } => format!("bad nonce: got {}, want {want}", first.nonce()),
             Refused::Funds { want } => insufficient_funds(sender, balance, want),
             Refused::Sender => {
                 format!("account limit exceeded: {MAX_SENDER_TXS} transactions not yet executed")

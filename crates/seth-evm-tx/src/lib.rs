@@ -1,6 +1,7 @@
 //! Decodes raw EIP-2718 Ethereum transactions and recovers their senders for
 //! the Giga node executor (chapter 03 §3.1).
 
+use std::borrow::Borrow;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
@@ -190,8 +191,10 @@ pub fn authorize<E>(
     if height < params.h_reg {
         return Ok(Err("SIP-5 transaction before H_reg"));
     }
-    let bound_alg = binding.map_or(0, |b| b.alg);
     let (alg, message, classical, signature) = match pq {
+        PqTx::Auth(tx) if tx.batch.is_some() => {
+            return Ok(Err("batched transaction outside its whole batch"));
+        }
         PqTx::Auth(tx) => (
             tx.alg_id,
             tx.message(),
@@ -211,24 +214,132 @@ pub fn authorize<E>(
             &tx.payer_pq_signature,
         ),
     };
-    if alg != bound_alg {
-        return Ok(Err("algorithm is not the binding's"));
+    let signed = Signed5 {
+        alg,
+        message,
+        classical,
+        signature,
+        // Only a `PQAuthTx` carries one signer's signatures and no others.
+        tx: matches!(pq, PqTx::Auth(_)).then_some(B256::from(tx.hash)),
+    };
+    Ok(signed
+        .authorized(origin, binding, mode, slot)?
+        .map(|()| pq.auth_bytes()))
+}
+
+/// What an origin signed in a SIP-5 transaction, or in a batch of them.
+struct Signed5<'a> {
+    alg: u8,
+    message: B256,
+    classical: &'a [u8],
+    signature: &'a [u8],
+    tx: Option<B256>,
+}
+
+impl Signed5<'_> {
+    fn authorized<E>(
+        &self,
+        origin: Address,
+        binding: Option<Binding>,
+        mode: Mode,
+        mut slot: impl FnMut(U256) -> Result<U256, E>,
+    ) -> Result<Result<(), &'static str>, E> {
+        if self.alg != binding.map_or(0, |b| b.alg) {
+            return Ok(Err("algorithm is not the binding's"));
+        }
+        let key = match &binding {
+            Some(binding) if !self.signature.is_empty() => binding.key(origin, &mut slot)?,
+            _ => None,
+        };
+        let bound = binding.as_ref().zip(key.as_ref().map(|key| key.as_slice()));
+        let (classical, signature) = (self.classical, self.signature);
+        let tx = self.tx.as_ref();
+        if !auth::authorized(mode, bound, origin, &self.message, classical, signature, tx) {
+            return Ok(Err("signatures do not authorize the sender in its mode"));
+        }
+        Ok(Ok(()))
     }
-    let key = match &binding {
-        Some(binding) if !signature.is_empty() => binding.key(origin, &mut slot)?,
+}
+
+/// The first nonce of the batch `tx` belongs to, if it belongs to one.
+pub fn batch_of(tx: &DecodedTx) -> Option<u64> {
+    match tx.pq.as_deref() {
+        Some(PqTx::Auth(auth)) => Some(auth.batch?.first_nonce),
+        _ => None,
+    }
+}
+
+/// How many transactions at the start of `txs` are one whole batch: its
+/// first transaction and every one after it, in nonce order. Zero when
+/// `txs` starts with anything else, an incomplete batch included.
+pub fn batch_len<T: Borrow<DecodedTx>>(txs: &[T]) -> usize {
+    let auth = |tx: &DecodedTx| match tx.pq.as_deref() {
+        Some(PqTx::Auth(auth)) => Some((auth.sender, auth.alg_id, auth.batch?, auth.fees.nonce)),
         _ => None,
     };
-    let bound = binding.as_ref().zip(key.as_ref().map(|key| key.as_slice()));
-    if !auth::authorized(mode, bound, origin, &message, classical, signature) {
-        return Ok(Err("signatures do not authorize the sender in its mode"));
+    let auth = |tx: &T| auth(tx.borrow());
+    let Some((sender, alg, batch, nonce)) = txs.first().and_then(auth) else {
+        return 0;
+    };
+    let count = usize::from(batch.count);
+    let whole = nonce == batch.first_nonce
+        && txs.len() >= count
+        && (1..count)
+            .all(|i| auth(&txs[i]) == Some((sender, alg, batch, batch.first_nonce + i as u64)));
+    if whole {
+        count
+    } else {
+        0
     }
-    Ok(Ok(pq.auth_bytes()))
+}
+
+/// [`authorize`] for the whole batch `txs`, of [`batch_len`] transactions in
+/// nonce order:
+/// the one signature its first transaction carries covers them all, so they
+/// are permitted or refused together. `Ok(Ok(n))` counts the `n`
+/// authentication bytes of all of them.
+pub fn authorize_batch<E, T: Borrow<DecodedTx>>(
+    txs: &[T],
+    params: &Params,
+    height: u64,
+    mut slot: impl FnMut(U256) -> Result<U256, E>,
+) -> Result<Result<u64, &'static str>, E> {
+    let auths = txs.iter().map(|tx| match tx.borrow().pq.as_deref() {
+        Some(PqTx::Auth(auth)) => Some(auth),
+        _ => None,
+    });
+    let Some(auths) = auths.collect::<Option<Vec<_>>>() else {
+        return Ok(Err("not a batch"));
+    };
+    if txs.is_empty() || batch_len(txs) != txs.len() {
+        return Ok(Err("not a whole batch"));
+    }
+    if height < params.h_reg {
+        return Ok(Err("SIP-5 transaction before H_reg"));
+    }
+    let (lead, origin) = (auths[0], auths[0].sender);
+    let binding = Binding::read(origin, &mut slot)?;
+    let mode = Mode::at(params, binding.as_ref(), height);
+    let leaves: Vec<B256> = auths.iter().map(|auth| auth.message()).collect();
+    let Some(message) = seth_sip5::tx::batch_message(lead, &leaves) else {
+        return Ok(Err("not a batch"));
+    };
+    let signed = Signed5 {
+        alg: lead.alg_id,
+        message,
+        classical: &lead.classical_signature,
+        signature: &lead.pq_signature,
+        tx: Some(B256::from(txs[0].borrow().hash)),
+    };
+    Ok(signed
+        .authorized(origin, binding, mode, slot)?
+        .map(|()| auths.iter().map(|auth| auth.auth_bytes()).sum()))
 }
 
 fn is_pq(raw: &[u8]) -> bool {
     matches!(
         raw.first(),
-        Some(&(seth_sip5::PQ_AUTH_TX_TYPE..=seth_sip5::CREATE_PQ_ACCOUNT_TX_TYPE))
+        Some(&(seth_sip5::PQ_AUTH_TX_TYPE..=seth_sip5::PQ_BATCH_TX_TYPE))
     )
 }
 

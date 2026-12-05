@@ -3,7 +3,7 @@
 //! before any cryptographic work.
 
 use fips204::ml_dsa_44;
-use fips204::traits::{KeyGen as _, SerDes as _, Signer as _, Verifier as _};
+use fips204::traits::{KeyGen as _, SerDes as _, Signer as _};
 use fn_dsa::{
     KeyPairGenerator as _, SigningKey as _, VerifyingKey as _, FN_DSA_LOGN_512, HASH_ID_RAW,
 };
@@ -40,10 +40,15 @@ pub fn verify(alg: u8, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     }
     match alg {
         ML_DSA_44 => {
-            let (Ok(pk), Ok(sig)) = (pk.try_into(), <&[u8; 2420]>::try_from(sig)) else {
+            // libcrux verifies in under half the time fips204 takes, with
+            // AVX2 or NEON where the processor has it.
+            use libcrux_ml_dsa::ml_dsa_44::{verify, MLDSA44Signature, MLDSA44VerificationKey};
+            let (Ok(pk), Ok(sig)) = (<[u8; 1312]>::try_from(pk), <[u8; 2420]>::try_from(sig))
+            else {
                 return false;
             };
-            ml_dsa_44::PublicKey::try_from_bytes(pk).is_ok_and(|pk| pk.verify(msg, sig, CONTEXT))
+            let (pk, sig) = (MLDSA44VerificationKey::new(pk), MLDSA44Signature::new(sig));
+            verify(&pk, msg, CONTEXT, &sig).is_ok()
         }
         SLH_DSA_SHA2_128S => {
             let (Ok(pk), Ok(sig)) = (

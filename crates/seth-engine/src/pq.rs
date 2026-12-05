@@ -211,6 +211,7 @@ impl Payer<'_> {
             &self.message,
             self.classical,
             self.pq,
+            None,
         )
     }
 }
@@ -308,6 +309,7 @@ fn set_key(
                         &tx.binding_message(),
                         &tx.auth_classical_signature,
                         &tx.auth_pq_signature,
+                        None,
                     ),
                     "target did not authorize",
                 )?;

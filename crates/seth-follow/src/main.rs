@@ -3271,6 +3271,7 @@ mod tests {
                                 gas_wanted: 21_000,
                                 gas_estimated: 21_000,
                                 cost: [0; 32],
+                                batch: Default::default(),
                             };
                             let _ = node.submit(tx, 0, U256::ZERO, 0);
                             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -3597,6 +3598,7 @@ mod tests {
                     gas_wanted: 21_000,
                     gas_estimated: 21_000,
                     cost: [0; 32],
+                    batch: Default::default(),
                 };
                 let _ = node.submit(tx, 0, U256::ZERO, 0);
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -4188,6 +4190,7 @@ mod tests {
             gas_wanted: 21_000,
             gas_estimated: 21_000,
             cost: [0; 32],
+            batch: Default::default(),
         };
         assert_eq!(node.submit(tx(0), 0, U256::ZERO, next), Err(Refused::Stale));
         assert_eq!(node.pending_nonce(&[2; 20], 0, next), None);

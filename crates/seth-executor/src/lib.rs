@@ -3,7 +3,7 @@
 //! TARGET [Giga]).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt;
 use std::ops::Bound::{Included, Unbounded};
@@ -1197,24 +1197,50 @@ fn unauthorized(
     if params == Params::inactive() && txs.iter().all(|tx| tx.pq.is_none()) {
         return Ok(Vec::new());
     }
-    let verdicts: Vec<_> = txs
+    // A batch whose every transaction is in the block is authorized as one,
+    // wherever the block's order puts them; anything else on its own. A
+    // sender's transactions keep their nonce order.
+    let mut batches: HashMap<([u8; 20], u64), Vec<usize>> = HashMap::new();
+    for (i, tx) in txs.iter().enumerate() {
+        if let Some(first) = seth_evm_tx::batch_of(tx) {
+            batches.entry((tx.sender, first)).or_default().push(i);
+        }
+    }
+    let mut units = Vec::with_capacity(txs.len());
+    for (i, tx) in txs.iter().enumerate() {
+        match seth_evm_tx::batch_of(tx).map(|first| &batches[&(tx.sender, first)]) {
+            None => units.push(vec![i]),
+            Some(batch) if batch[0] == i => units.push(batch.clone()),
+            Some(_) => {}
+        }
+    }
+    let verdicts: Vec<_> = units
         .par_iter()
-        .map(|tx| seth_evm_tx::authorize(tx, &params, env.number, slot))
+        .map(|unit| {
+            let members: Vec<&DecodedTx> = unit.iter().map(|&i| &txs[i]).collect();
+            if seth_evm_tx::batch_len(&members) == members.len() {
+                seth_evm_tx::authorize_batch(&members, &params, env.number, slot)
+            } else {
+                seth_evm_tx::authorize(members[0], &params, env.number, slot)
+            }
+        })
         .collect();
     let mut budget = params.max_auth_bytes_per_block;
-    verdicts
-        .into_iter()
-        .map(|verdict| {
-            Ok(match verdict.map_err(EngineError::State)? {
-                Err(why) => Some(why),
-                Ok(bytes) if bytes > budget => Some("MaxPQAuthBytesPerBlock reached"),
-                Ok(bytes) => {
-                    budget -= bytes;
-                    None
-                }
-            })
-        })
-        .collect()
+    let mut refused = vec![None; txs.len()];
+    for (verdict, unit) in verdicts.into_iter().zip(units) {
+        let why = match verdict.map_err(EngineError::State)? {
+            Err(why) => Some(why),
+            Ok(bytes) if bytes > budget => Some("MaxPQAuthBytesPerBlock reached"),
+            Ok(bytes) => {
+                budget -= bytes;
+                None
+            }
+        };
+        for i in unit {
+            refused[i] = why;
+        }
+    }
+    Ok(refused)
 }
 
 /// Executes a block of transactions [`decode_block`] decoded on `state`

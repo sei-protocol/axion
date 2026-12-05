@@ -57,6 +57,29 @@ pub struct SecretConnection<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite> SecretConnection<S> {
+    /// A connection over `io`, which already seals and authenticates what
+    /// it carries, with the `challenge` that names its session. Writes are
+    /// buffered until flushed, so the record layer below gets whole
+    /// messages.
+    pub fn sealed_below(io: S, challenge: Challenge) -> Self
+    where
+        S: Unpin,
+    {
+        let (r, w) = tokio::io::split(io);
+        SecretConnection {
+            challenge,
+            reader: Reader {
+                io: r,
+                cipher: None,
+                nonce: 0,
+                frame: Box::new([0; SEALED]),
+                start: 0,
+                end: 0,
+            },
+            writer: Writer::plain(w),
+        }
+    }
+
     /// Exchanges ephemeral keys over `io` and derives the session keys,
     /// with the hybrid agreement if this process's committee signs
     /// post-quantum.
@@ -212,10 +235,26 @@ fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error 
     Error::new(ErrorKind::InvalidData, error)
 }
 
+/// The bytes this process has written to peer sockets, after framing and
+/// sealing by a SecretConnection, or before the record layer of a
+/// connection that seals below this one.
+static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`WRITTEN`].
+pub fn written() -> u64 {
+    WRITTEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How much a writer over a sealed transport buffers before it writes.
+const PLAIN_BUFFER: usize = 64 << 10;
+
 /// The sending direction. Writes are buffered into frames until `flush`.
+/// Without a cipher the transport below seals, and writes are buffered
+/// whole until `flush` or [`PLAIN_BUFFER`].
 pub struct Writer<W> {
     io: W,
-    cipher: ChaCha20Poly1305,
+    cipher: Option<ChaCha20Poly1305>,
+    plain: Vec<u8>,
     nonce: u64,
     frame: Box<[u8; SEALED]>,
     len: usize,
@@ -225,14 +264,43 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
     fn new(io: W, key: &[u8; 32]) -> Self {
         Self {
             io,
-            cipher: ChaCha20Poly1305::new(key.into()),
+            cipher: Some(ChaCha20Poly1305::new(key.into())),
+            plain: Vec::new(),
             nonce: 0,
             frame: Box::new([0; SEALED]),
             len: 0,
         }
     }
 
+    fn plain(io: W) -> Self {
+        Self {
+            io,
+            cipher: None,
+            plain: Vec::with_capacity(PLAIN_BUFFER),
+            nonce: 0,
+            frame: Box::new([0; SEALED]),
+            len: 0,
+        }
+    }
+
+    async fn write_plain(&mut self) -> Result<()> {
+        self.io.write_all(&self.plain).await?;
+        WRITTEN.fetch_add(
+            self.plain.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.plain.clear();
+        Ok(())
+    }
+
     pub async fn write(&mut self, mut data: &[u8]) -> Result<()> {
+        if self.cipher.is_none() {
+            self.plain.extend_from_slice(data);
+            if self.plain.len() >= PLAIN_BUFFER {
+                self.write_plain().await?;
+            }
+            return Ok(());
+        }
         loop {
             let n = data.len().min(DATA_MAX - self.len);
             self.frame[LEN_SIZE + self.len..][..n].copy_from_slice(&data[..n]);
@@ -247,6 +315,9 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
 
     /// Sends the buffered partial frame, if any.
     pub async fn flush(&mut self) -> Result<()> {
+        if !self.plain.is_empty() {
+            self.write_plain().await?;
+        }
         if self.len > 0 {
             self.seal().await?;
         }
@@ -260,11 +331,14 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
         self.frame[..LEN_SIZE].copy_from_slice(&(self.len as u32).to_le_bytes());
         let tag = self
             .cipher
+            .as_ref()
+            .expect("sealing writer")
             .encrypt_in_place_detached(&nonce(self.nonce), &[], &mut self.frame[..FRAME])
             .map_err(|_| Error::other("seal"))?;
         self.nonce += 1;
         self.frame[FRAME..].copy_from_slice(&tag);
         self.io.write_all(&self.frame[..]).await?;
+        WRITTEN.fetch_add(SEALED as u64, std::sync::atomic::Ordering::Relaxed);
         self.frame.fill(0);
         self.len = 0;
         Ok(())
@@ -274,7 +348,7 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
 /// The receiving direction.
 pub struct Reader<R> {
     io: R,
-    cipher: ChaCha20Poly1305,
+    cipher: Option<ChaCha20Poly1305>,
     nonce: u64,
     frame: Box<[u8; SEALED]>,
     start: usize,
@@ -285,7 +359,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     fn new(io: R, key: &[u8; 32]) -> Self {
         Self {
             io,
-            cipher: ChaCha20Poly1305::new(key.into()),
+            cipher: Some(ChaCha20Poly1305::new(key.into())),
             nonce: 0,
             frame: Box::new([0; SEALED]),
             start: 0,
@@ -294,6 +368,9 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     }
 
     pub async fn read_exact(&mut self, mut buf: &mut [u8]) -> Result<()> {
+        if self.cipher.is_none() {
+            return self.io.read_exact(buf).await.map(drop);
+        }
         while !buf.is_empty() {
             if self.start == self.end {
                 self.open().await?;
@@ -314,6 +391,8 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         }
         let (frame, tag) = self.frame.split_at_mut(FRAME);
         self.cipher
+            .as_ref()
+            .expect("opening reader")
             .decrypt_in_place_detached(
                 &nonce(self.nonce),
                 &[],

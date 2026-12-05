@@ -20,6 +20,16 @@ use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use x25519_dalek::{EphemeralSecret, PublicKey};
 
+static SEALED_BYTES: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The bytes of sealed frames this process has written to and read from
+/// its connections.
+pub fn sealed_bytes() -> (u64, u64) {
+    let load = |i: usize| SEALED_BYTES[i].load(std::sync::atomic::Ordering::Relaxed);
+    (load(0), load(1))
+}
+
 const LEN_SIZE: usize = 4;
 const DATA_MAX: usize = 1024;
 const FRAME: usize = LEN_SIZE + DATA_MAX;
@@ -265,6 +275,10 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
         self.nonce += 1;
         self.frame[FRAME..].copy_from_slice(&tag);
         self.io.write_all(&self.frame[..]).await?;
+        SEALED_BYTES[0].fetch_add(
+            self.frame.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.frame.fill(0);
         self.len = 0;
         Ok(())
@@ -309,6 +323,10 @@ impl<R: AsyncRead + Unpin> Reader<R> {
 
     async fn open(&mut self) -> Result<()> {
         self.io.read_exact(&mut self.frame[..]).await?;
+        SEALED_BYTES[1].fetch_add(
+            self.frame.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if self.nonce == u64::MAX {
             return Err(Error::other("nonce overflow"));
         }

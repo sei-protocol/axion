@@ -6,6 +6,7 @@
 //! Every value SIP-5 leaves open is marked `PIN` where it is chosen.
 
 pub mod auth;
+pub mod batch;
 pub mod mode;
 pub mod state;
 pub mod tx;

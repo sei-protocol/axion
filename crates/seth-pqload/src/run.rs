@@ -71,6 +71,8 @@ struct Snapshot {
     /// The messages and payload bytes every node has sent on each kind of
     /// stream, where the nodes write them.
     wire: BTreeMap<u64, [u64; 2]>,
+    /// The sealed bytes each validator has written and read.
+    sealed: Vec<[u64; 2]>,
     /// What validators spent checking transaction signatures: the seconds
     /// their clocks counted, the classical senders they recovered and the
     /// SIP-5 signatures they verified.
@@ -208,8 +210,21 @@ impl Net {
     /// The sum of the nodes' `wire` files: a node given `SETH_WIRE_STATS`
     /// rewrites its own each second.
     fn wire(&self) -> BTreeMap<u64, [u64; 2]> {
-        let mut sent = BTreeMap::new();
         let names = self.validators.iter().chain([&self.follower]);
+        self.wire_of(names)
+    }
+
+    /// The sealed bytes each validator has written and read.
+    fn sealed(&self) -> Vec<[u64; 2]> {
+        let of = |node| {
+            let wire = self.wire_of([node]);
+            [100, 101].map(|kind| wire.get(&kind).map_or(0, |n| n[1]))
+        };
+        self.validators.iter().map(of).collect()
+    }
+
+    fn wire_of<'a>(&self, names: impl IntoIterator<Item = &'a Node>) -> BTreeMap<u64, [u64; 2]> {
+        let mut sent = BTreeMap::new();
         for node in names {
             let rows = std::fs::read_to_string(format!("{}/{}/wire", self.dir, node.name));
             for row in rows.unwrap_or_default().lines() {
@@ -233,6 +248,7 @@ impl Net {
             ),
             p2p: p2p_bytes(),
             wire: self.wire(),
+            sealed: self.sealed(),
             verify: self
                 .validators
                 .iter()
@@ -375,6 +391,10 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
     let secs: u64 = flag(flags, "step-secs")?;
     let out: String = flag(flags, "out")?;
     let net = Arc::new(Net::read(&dir, flags.get("pids"))?);
+    let batch: usize = flags
+        .get("batch")
+        .map_or(Ok(1), |n| n.parse())
+        .map_err(|_| "--batch takes a number")?;
 
     let price = call(&net.follower.rpc, "eth_gasPrice", vec![]).await?;
     let max_fee = (u128::from(quantity(&price)) * 4).max(1_000_000_000);
@@ -416,6 +436,7 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
             secs,
             max_fee,
             kept: kept.as_deref(),
+            batch,
         };
         let step = step(&net, &workload, auth, accounts, load).await?;
         eprintln!("{name} {rate}/s: {step}");
@@ -461,6 +482,8 @@ struct Load<'a> {
     max_fee: u128,
     /// The start of the path signed transactions are kept at, if they are.
     kept: Option<&'a str>,
+    /// How many of an account's transactions one signature covers.
+    batch: usize,
 }
 
 /// The transactions kept in the file at `path`, each behind its length;
@@ -505,6 +528,7 @@ async fn step(
         secs,
         max_fee,
         kept,
+        batch,
     } = load;
     let senders_from = accounts.start;
     let senders: Vec<Account> = accounts
@@ -525,8 +549,34 @@ async fn step(
     let kept = kept.map(|prefix| format!("{prefix}-{}-{n}.txs", senders_from));
     let mut signed = kept.as_deref().map_or_else(Vec::new, read_kept);
     signed.truncate(total);
-    let fresh: Vec<Vec<u8>> = (signed.len()..total).into_par_iter().map(sign).collect();
-    if let Some(path) = kept.as_deref().filter(|_| !fresh.is_empty()) {
+    let started = Instant::now();
+    let fresh: Vec<Vec<u8>> = if batch > 1 {
+        // Each account signs its transactions `batch` at a time, in nonce
+        // order; nothing is kept, a batch signature being one in `batch`.
+        signed.clear();
+        let per_sender: Vec<Vec<Vec<u8>>> = (0..n)
+            .into_par_iter()
+            .map(|s| {
+                let (sender, next) = (&senders[s], &senders[(s + 1) % n]);
+                let calls: Vec<Call> = (0..total.div_ceil(n))
+                    .map(|nonce| workload.call(sender.address, next.address, nonce as u64, max_fee))
+                    .collect();
+                (calls
+                    .chunks(batch)
+                    .flat_map(|calls| sender.sign_batch(calls)))
+                .collect()
+            })
+            .collect();
+        (0..total)
+            .map(|k| per_sender[k % n][k / n].clone())
+            .collect()
+    } else {
+        (signed.len()..total).into_par_iter().map(sign).collect()
+    };
+    let sign_core_micros =
+        started.elapsed().as_secs_f64() * 1e6 * rayon::current_num_threads() as f64
+            / fresh.len().max(1) as f64;
+    if let Some(path) = kept.as_deref().filter(|_| !fresh.is_empty() && batch <= 1) {
         keep(path, &fresh)?;
     }
     signed.extend(fresh);
@@ -676,10 +726,23 @@ async fn step(
         (recovered * cost("classical_recover_micros") + verified * cost("pq_verify_micros")) / took;
     let per_sec = in_window as f64 / took;
     let cores = (after.cpu.0 - before.cpu.0) / took;
-    let p2p = after
-        .p2p
-        .zip(before.p2p)
+    // Where the packets cannot be counted, the sealed bytes all nodes wrote
+    // stand in for them: the same traffic without its TCP and IP headers.
+    let sealed = |s: &Snapshot| s.wire.get(&100).map(|n| n[1]);
+    let p2p = (after.p2p.zip(before.p2p))
+        .or_else(|| sealed(&after).zip(sealed(&before)))
         .map(|(after, before)| after - before);
+    // What each validator wrote and read, per transaction included.
+    let spread = |way: usize| {
+        let per: Vec<f64> = (after.sealed.iter().zip(&before.sealed))
+            .map(|(after, before)| (after[way] - before[way]) as f64 / in_window.max(1) as f64)
+            .collect();
+        let mean = per.iter().sum::<f64>() / per.len().max(1) as f64;
+        let (min, max) = per
+            .iter()
+            .fold((f64::MAX, 0f64), |(lo, hi), b| (lo.min(*b), hi.max(*b)));
+        json!({ "min": min, "mean": mean, "max": max })
+    };
     let sent: serde_json::Map<String, Value> = after
         .wire
         .iter()
@@ -713,6 +776,13 @@ async fn step(
         "tx_bytes": tx_bytes,
         "wire_bytes_per_tx": p2p.filter(|_| in_window > 0).map(|bytes| bytes as f64 / in_window as f64),
         "outbound_mb_per_sec_per_validator": p2p.map(|bytes| bytes as f64 / validators / took / 1e6),
+        "wire_bytes_counted_by": if after.p2p.is_some() { "iptables" } else { "sealed frames" },
+        "validator_out_bytes_per_tx": spread(0),
+        "validator_in_bytes_per_tx": spread(1),
+        "copies_per_tx": p2p.filter(|_| in_window > 0 && tx_bytes > 0)
+            .map(|bytes| bytes as f64 / in_window as f64 / tx_bytes as f64),
+        "batch": batch,
+        "sign_core_micros_per_tx": sign_core_micros,
         "sent_by_stream_kind": sent,
         "follower_lag_blocks": [lag(&before), lag(&after)],
         "follower_keeps_up": lag(&after) <= lag(&before) + 5,

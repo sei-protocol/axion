@@ -1197,10 +1197,13 @@ fn unauthorized(
     if params == Params::inactive() && txs.iter().all(|tx| tx.pq.is_none()) {
         return Ok(Vec::new());
     }
-    let verdicts: Vec<_> = txs
-        .par_iter()
-        .map(|tx| seth_evm_tx::authorize(tx, &params, env.number, slot))
+    let authorize = |tx| seth_evm_tx::authorize(tx, &params, env.number, slot);
+    // PIN: a batch's leader is checked before its members, which its
+    // signature authorizes.
+    let _: Vec<_> = (txs.par_iter().filter(|tx| seth_evm_tx::leads_batch(tx)))
+        .map(authorize)
         .collect();
+    let verdicts: Vec<_> = txs.par_iter().map(authorize).collect();
     let mut budget = params.max_auth_bytes_per_block;
     verdicts
         .into_iter()

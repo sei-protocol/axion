@@ -219,10 +219,47 @@ pub fn authorize<E>(
         _ => None,
     };
     let bound = binding.as_ref().zip(key.as_ref().map(|key| key.as_slice()));
+    // PIN: a batched `PQAuthTx` is authorized by its batch's signed root.
+    let proof = match pq {
+        PqTx::Auth(_) => seth_sip5::lengths(alg)
+            .and_then(|(_, len)| seth_sip5::batch::split(signature, len))
+            .and_then(|(signature, proof)| Some((signature, proof?))),
+        _ => None,
+    };
+    if let Some((signature, proof)) = proof {
+        let root = proof.root(&message);
+        let led = !signature.is_empty()
+            && auth::authorized(
+                mode,
+                bound,
+                origin,
+                &seth_sip5::batch::message(&root),
+                classical,
+                signature,
+            );
+        if led {
+            seth_sip5::batch::remember(origin, root);
+        }
+        let member = classical.is_empty()
+            && mode.permits_authorization(false, true)
+            && seth_sip5::batch::remembered(origin, root);
+        if !led && !member {
+            return Ok(Err("no signed batch root authorizes the sender"));
+        }
+        return Ok(Ok(pq.auth_bytes()));
+    }
     if !auth::authorized(mode, bound, origin, &message, classical, signature) {
         return Ok(Err("signatures do not authorize the sender in its mode"));
     }
     Ok(Ok(pq.auth_bytes()))
+}
+
+/// PIN: whether `tx` carries the signature of a batch of its sender's.
+pub fn leads_batch(tx: &DecodedTx) -> bool {
+    let Some(PqTx::Auth(tx)) = tx.pq.as_deref() else {
+        return false;
+    };
+    seth_sip5::lengths(tx.alg_id).is_some_and(|(_, len)| tx.pq_signature.len() > len)
 }
 
 fn is_pq(raw: &[u8]) -> bool {

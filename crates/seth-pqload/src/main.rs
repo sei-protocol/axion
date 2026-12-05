@@ -23,7 +23,7 @@ use seth_sip5::{FN_DSA_512, ML_DSA_44, SLH_DSA_SHA2_128S};
 const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts N --auth AUTH [--base-port P] [--consensus classical|mldsa65|mldsa87]\n\
                      \x20      seth-pqload run --dir DIR --workload noop|erc20|clob --auth AUTH --rates R[,R...]\n\
                      \x20                      --first-account I --accounts N --step-secs S --out FILE [--pids FILE]\n\
-                     \x20                      [--presigned DIR]\n\
+                     \x20                      [--presigned DIR] [--batch N]\n\
                      AUTH is classical, mldsa44, slh128s or fndsa512.";
 
 pub const CHAIN_ID: u64 = 713_799;
@@ -101,7 +101,13 @@ impl Account {
             TxEnvelope::from(tx.into_signed(signature)).encode_2718(&mut raw);
             return raw;
         };
-        let mut tx = PqAuthTx {
+        let mut tx = self.unsigned(key, call);
+        tx.pq_signature = key.sign(tx.message().as_slice()).into();
+        tx.encode()
+    }
+
+    fn unsigned(&self, key: &Key, call: &Call) -> PqAuthTx {
+        PqAuthTx {
             fees: Fees {
                 chain_id: CHAIN_ID,
                 nonce: call.nonce,
@@ -117,9 +123,20 @@ impl Account {
             alg_id: key.alg(),
             classical_signature: Bytes::new(),
             pq_signature: Bytes::new(),
-        };
-        tx.pq_signature = key.sign(tx.message().as_slice()).into();
-        tx.encode()
+        }
+    }
+
+    /// `calls` as one batch of `PQAuthTx`s under a single signature of this
+    /// account's bound key, the first carrying it.
+    pub fn sign_batch(&self, calls: &[Call]) -> Vec<Vec<u8>> {
+        let key = self.pq.as_ref().expect("only a bound key signs a batch");
+        let mut txs: Vec<PqAuthTx> = calls.iter().map(|call| self.unsigned(key, call)).collect();
+        let messages: Vec<_> = txs.iter().map(PqAuthTx::message).collect();
+        let fields = seth_sip5::batch::fields(&messages, |root| key.sign(root.as_slice()));
+        for (tx, field) in txs.iter_mut().zip(fields) {
+            tx.pq_signature = field.into();
+        }
+        txs.iter().map(PqAuthTx::encode).collect()
     }
 }
 

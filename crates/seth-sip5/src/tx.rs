@@ -19,7 +19,7 @@ use crate::{
 
 /// The longest signature of any profile, bounding a field whose algorithm
 /// only state names.
-const MAX_SIGNATURE: usize = 7856;
+const MAX_SIGNATURE: usize = 7856 + 2 + 32 * crate::batch::MAX_DEPTH;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(pub &'static str);
@@ -263,7 +263,13 @@ impl PqAuthTx {
             sender,
             alg_id,
             classical_signature: optional(buf, 65, "classical signature length")?,
-            pq_signature: exact(buf, profile(alg_id)?.1, "PQ signature length")?,
+            pq_signature: {
+                let field: Bytes = field(buf)?;
+                // PIN: a batch member's proof may stand in for or follow it.
+                crate::batch::split(&field, profile(alg_id)?.1)
+                    .ok_or(Error("PQ signature length"))?;
+                field
+            },
         })
     }
 }

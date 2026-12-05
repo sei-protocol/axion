@@ -12,9 +12,15 @@
 #   sip5-slh   this tree: SIP-5 SLH-DSA-SHA2-128s accounts and the same
 #              committee
 #   sip5-fn    this tree: SIP-5 FN-DSA-512 accounts and the same committee
-#   sip5-local, sip5-fn-local
-#              sip5 and sip5-fn, with each validator executing the lane
-#              blocks consensus brought it instead of fetching them again
+#   tree-classical
+#              this tree with secp256k1 accounts and an ed25519 committee
+#   sip5-fetch sip5 with validators fetching every lane block from peers
+#              again, as before they executed the ones they hold
+#   sip5-b<n>, sip5-slh-b<n>
+#              sip5 and sip5-slh with each account signing <n> of its
+#              transactions at once
+# RATES_<variant> and RATES_<variant>_<n>, dashes as underscores, set one
+# variant's rates.
 #
 # Environment:
 #   SIZES         validators per network            (default "6 25")
@@ -97,7 +103,7 @@ start() {
             sudo -n iptables -A $chain -p tcp --dport "$p2p" 2>/dev/null || true
             sudo -n iptables -A $chain -p tcp --sport "$p2p" 2>/dev/null || true
         fi
-        env SETH_WIRE_STATS="$net/$name/wire" ${own_blocks:+SETH_LOCAL_BLOCKS=1} "$node" "${args[@]}" >"$net/$name/log" 2>&1 &
+        env SETH_WIRE_STATS="$net/$name/wire" ${fetch_blocks:+SETH_FETCH_HELD_BLOCKS=1} "$node" "${args[@]}" >"$net/$name/log" 2>&1 &
         echo "$name $!" >>"$work/pids"
     done <"$net/nodes.tsv"
     # The network is up once the follower's head moves.
@@ -117,26 +123,30 @@ start() {
 read -r -a names <<<"$workloads"
 for variant in $variants; do
     if [ "$variant" = classical ]; then
-        auth=classical consensus=classical prefix=RATES
+        auth=classical consensus=classical prefix=RATES fetch_blocks= batch=1
         [ -d "$work/baseline" ] || git worktree add --detach "$work/baseline" "$baseline_ref"
         (cd "$work/baseline" && CARGO_TARGET_DIR=$work/baseline-target cargo build --release --locked -p seth-follow)
         node=$work/baseline-target/release/seth-follow
     else
-        own_blocks=
+        fetch_blocks= batch=1 consensus=$pq_consensus
         case $variant in
+        tree-classical) auth=classical prefix=RATES consensus=classical ;;
         sip5) auth=mldsa44 prefix=RATES ;;
+        sip5-fetch) auth=mldsa44 prefix=RATES fetch_blocks=1 ;;
         sip5-slh) auth=slh128s prefix=SLH_RATES ;;
         sip5-fn) auth=fndsa512 prefix=RATES ;;
-        sip5-local) auth=mldsa44 prefix=RATES own_blocks=1 ;;
-        sip5-fn-local) auth=fndsa512 prefix=RATES own_blocks=1 ;;
+        sip5-b*) auth=mldsa44 prefix=RATES batch=${variant#sip5-b} ;;
+        sip5-slh-b*) auth=slh128s prefix=RATES batch=${variant#sip5-slh-b} ;;
         *) echo "unknown variant $variant" >&2; exit 1 ;;
         esac
-        consensus=$pq_consensus
         node=$root/target/release/seth-follow
     fi
     for n in $sizes; do
-        size_rates=${prefix}_$n
-        read -r -a rates <<<"${!size_rates:-${!prefix}}"
+        # RATES_<variant>_<n>, RATES_<variant>, then the variant's kind.
+        v=${variant//-/_}
+        size_rates=${prefix}_$n variant_rates=RATES_${v} variant_size_rates=RATES_${v}_$n
+        default_rates=${!size_rates:-${!prefix}}
+        read -r -a rates <<<"${!variant_size_rates:-${!variant_rates:-$default_rates}}"
         total=$((1 + ${#rates[@]} * accounts))
         net=$work/$variant-$n
         for i in "${!names[@]}"; do
@@ -152,7 +162,7 @@ for variant in $variants; do
             "$load" run --dir "$net" --workload "${names[$i]}" --auth "$auth" \
                 --rates "$(IFS=,; echo "${rates[*]}")" --step-secs "$step_secs" \
                 --first-account 1 --accounts "$accounts" \
-                --pids "$work/pids" --presigned "$work/presigned" --out "$out"
+                --batch "$batch" --pids "$work/pids" --presigned "$work/presigned" --out "$out"
             # What each node sent on each stream kind, where the node counts it.
             for wire in "$net"/*/wire; do
                 [ -f "$wire" ] && sed "s|^|$(basename "$(dirname "$wire")") |" "$wire"

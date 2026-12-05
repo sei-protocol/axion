@@ -10,9 +10,6 @@ aws-lc-rs = "=1.19.0"
 fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44"] }
 fips205 = "=0.4.1"
 libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["std", "mldsa44"] }
-pqcrypto-mldsa = "=0.1.2"
-pqcrypto-sphincsplus = "=0.7.2"
-pqcrypto-traits = "=0.3.5"
 serde_json.workspace = true
 seth-pq = { path = "../seth-pq" }
 seth-sip5 = { path = "../seth-sip5" }

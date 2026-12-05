@@ -194,6 +194,11 @@ arm64 machine was available: **arm64 was not run**.
 | SLH-DSA-SHA2-128f | RustCrypto | 7,612 | 496.5 | 136,415 |
 | SLH-DSA-SHA2-128f | PQClean, 8-way AVX2 | 6,755 | 565.9 | 78,760 |
 
+The PQClean rows were measured with `pqcrypto-mldsa` 0.1.2 and
+`pqcrypto-sphincsplus` 0.7.2. Those crates are unmaintained and have open
+RustSec advisories, so `seth-pqscale` no longer builds them and a rerun
+gives every row but those three.
+
 - **ML-DSA.** `libcrux-ml-dsa` is the choice: formally verified Rust, takes
   the SIP-5 context string, 2.4x faster than `fips204`. `aws-lc-rs` is 1.5x
   faster again but its API signs and verifies with an empty context only,

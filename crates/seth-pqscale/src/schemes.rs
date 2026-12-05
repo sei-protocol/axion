@@ -2,7 +2,6 @@
 //! closure over a key made once.
 
 use fips204::traits::{KeyGen as _, SerDes as _, Signer as _, Verifier as _};
-use pqcrypto_traits::sign::{DetachedSignature as _, PublicKey as _};
 
 /// The SIP-5 signing context.
 const CONTEXT: &[u8] = b"SEI_SIP_5_V1";
@@ -13,8 +12,7 @@ type Verify = Box<dyn Fn(&[u8; 32], &[u8]) -> bool + Sync>;
 pub struct Scheme {
     pub name: &'static str,
     pub library: &'static str,
-    /// The standard the signatures follow: PQClean's SPHINCS+ is the
-    /// round-3 submission, which hashes like FIPS 205 but is not it.
+    /// The standard the signatures follow.
     pub standard: &'static str,
     pub public: usize,
     pub sign: Sign,
@@ -116,22 +114,6 @@ fn ml_dsa() -> Vec<Scheme> {
     }
 
     {
-        use pqcrypto_mldsa::mldsa44 as p;
-        let (pk, sk) = p::keypair();
-        out.push(Scheme {
-            name: "ml-dsa-44/pqclean",
-            library: "pqcrypto-mldsa 0.1.2, PQClean C, AVX2 or NEON",
-            standard: "FIPS 204",
-            public: pk.as_bytes().len(),
-            sign: Box::new(move |m| p::detached_sign_ctx(m, CONTEXT, &sk).as_bytes().to_vec()),
-            verify: Box::new(move |m, s| {
-                p::DetachedSignature::from_bytes(s)
-                    .is_ok_and(|s| p::verify_detached_signature_ctx(&s, m, CONTEXT, &pk).is_ok())
-            }),
-        });
-    }
-
-    {
         use aws_lc_rs::signature::{
             KeyPair as _, ParsedPublicKey, PqdsaKeyPair, UnparsedPublicKey,
         };
@@ -217,37 +199,15 @@ macro_rules! fips205 {
     }};
 }
 
-macro_rules! pqclean {
-    ($name:literal, $m:ident) => {{
-        use pqcrypto_sphincsplus::$m as p;
-        let (pk, sk) = p::keypair();
-        Scheme {
-            name: $name,
-            library: "pqcrypto-sphincsplus 0.7.2, PQClean C, 8-way AVX2 hashing on x86-64",
-            standard: "SPHINCS+ round 3",
-            public: pk.as_bytes().len(),
-            sign: Box::new(move |m| p::detached_sign(m, &sk).as_bytes().to_vec()),
-            verify: Box::new(move |m, s| {
-                p::DetachedSignature::from_bytes(s)
-                    .is_ok_and(|s| p::verify_detached_signature(&s, m, &pk).is_ok())
-            }),
-        }
-    }};
-}
-
 fn slh_dsa() -> Vec<Scheme> {
     vec![
         rust_crypto::<slh_dsa::Sha2_128s>("slh-dsa-sha2-128s/rustcrypto"),
         fips205!("slh-dsa-sha2-128s/fips205", slh_dsa_sha2_128s, 7856),
-        pqclean!("slh-dsa-sha2-128s/pqclean", sphincssha2128ssimple),
         rust_crypto::<slh_dsa::Sha2_128f>("slh-dsa-sha2-128f/rustcrypto"),
         fips205!("slh-dsa-sha2-128f/fips205", slh_dsa_sha2_128f, 17088),
-        pqclean!("slh-dsa-sha2-128f/pqclean", sphincssha2128fsimple),
         rust_crypto::<slh_dsa::Shake128s>("slh-dsa-shake-128s/rustcrypto"),
         fips205!("slh-dsa-shake-128s/fips205", slh_dsa_shake_128s, 7856),
-        pqclean!("slh-dsa-shake-128s/pqclean", sphincsshake128ssimple),
         rust_crypto::<slh_dsa::Shake128f>("slh-dsa-shake-128f/rustcrypto"),
         fips205!("slh-dsa-shake-128f/fips205", slh_dsa_shake_128f, 17088),
-        pqclean!("slh-dsa-shake-128f/pqclean", sphincsshake128fsimple),
     ]
 }

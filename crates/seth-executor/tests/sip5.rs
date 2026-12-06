@@ -905,7 +905,7 @@ fn priced(key: &Key, mut txs: Vec<PqAuthTx>, tip: u128, cap: u128) -> Vec<PqAuth
 #[test]
 fn a_road_with_a_batch_and_its_replacement_runs_only_one_that_outbids_every_nonce() {
     let mut chain = Chain::new();
-    let (owner, key) = (classical(1), pq(ML_DSA_44, 1));
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
     let (me, other) = (address(&owner), address(&classical(2)));
     let bind = Bind::own(&owner, 0, &key, chain.height).tx();
     assert_eq!(chain.run(bind), Ran::Ok);

@@ -7,11 +7,10 @@
 # network included. It does so for three variants:
 #   classical  BASELINE_REF built from a worktree: secp256k1 accounts and an
 #              ed25519 committee
-#   sip5       this tree: SIP-5 ML-DSA-44 accounts and a post-quantum
+#   sip5       this tree: SIP-5 ML-DSA-87 accounts and a post-quantum
 #              committee
-#   sip5-slh   this tree: SIP-5 SLH-DSA-SHA2-128s accounts and the same
+#   sip5-slh   this tree: SIP-5 SLH-DSA-SHAKE-192f accounts and the same
 #              committee
-#   sip5-fn    this tree: SIP-5 FN-DSA-512 accounts and the same committee
 #   sip5-batch, sip5-slh-batch
 #              sip5 and sip5-slh whose makers sign what they send in each
 #              BATCH_MS under one signature
@@ -37,8 +36,8 @@
 #   PQ_RACE_DIR   where networks and logs go        (default target/pq-race)
 #   PQ_RACE_OUT   where the combined results go     (default pq-race.json)
 #
-# An SLH-DSA-SHA2-128s signature takes a core half a second, so the first
-# sip5-slh run signs for some two and a half hours on eight cores. The signed
+# An SLH-DSA-SHAKE-192f signature takes a core a tenth of a second, so the first
+# sip5-slh run signs for some minutes before it sends. The signed
 # transactions are kept in PQ_RACE_DIR/presigned and a later run, of any
 # network size, sends them again.
 #
@@ -130,11 +129,10 @@ for variant in $variants; do
         node=$work/baseline-target/release/seth-follow
     else
         case $variant in
-        sip5) auth=mldsa44 prefix=RATES ;;
-        sip5-slh) auth=slh128s prefix=SLH_RATES ;;
-        sip5-batch) auth=mldsa44 prefix=RATES batch=(--batch-ms "$batch_ms") ;;
-        sip5-slh-batch) auth=slh128s prefix=SLH_RATES batch=(--batch-ms "$batch_ms") ;;
-        sip5-fn) auth=fndsa512 prefix=RATES ;;
+        sip5) auth=mldsa87 prefix=RATES ;;
+        sip5-slh) auth=shake192f prefix=SLH_RATES ;;
+        sip5-batch) auth=mldsa87 prefix=RATES batch=(--batch-ms "$batch_ms") ;;
+        sip5-slh-batch) auth=shake192f prefix=SLH_RATES batch=(--batch-ms "$batch_ms") ;;
         *) echo "unknown variant $variant" >&2; exit 1 ;;
         esac
         consensus=$pq_consensus

@@ -26,7 +26,7 @@ pub fn all() -> Vec<Scheme> {
 }
 
 fn ml_dsa() -> Vec<Scheme> {
-    use fips204::ml_dsa_44 as f;
+    use fips204::ml_dsa_87 as f;
     let seed = [7; 32];
     let (pk, sk) = f::KG::keygen_from_seed(&seed);
     let pk_bytes = pk.clone().into_bytes();
@@ -40,32 +40,32 @@ fn ml_dsa() -> Vec<Scheme> {
     };
     let mut out = vec![
         Scheme {
-            name: "ml-dsa-44/fips204",
+            name: "ml-dsa-87/fips204",
             library: "fips204 0.4.6, portable Rust, key parsed per verify (Seth today)",
             standard: "FIPS 204",
-            public: 1312,
+            public: 2592,
             sign: fips_sign(sk.clone()),
             verify: Box::new(move |m, s| {
-                let Ok(s) = <&[u8; 2420]>::try_from(s) else {
+                let Ok(s) = <&[u8; 4627]>::try_from(s) else {
                     return false;
                 };
                 f::PublicKey::try_from_bytes(pk_bytes).is_ok_and(|pk| pk.verify(m, s, CONTEXT))
             }),
         },
         Scheme {
-            name: "ml-dsa-44/fips204-parsed",
+            name: "ml-dsa-87/fips204-parsed",
             library: "fips204 0.4.6, portable Rust, key parsed once",
             standard: "FIPS 204",
-            public: 1312,
+            public: 2592,
             sign: fips_sign(sk.clone()),
             verify: Box::new(move |m, s| {
-                <&[u8; 2420]>::try_from(s).is_ok_and(|s| pk.verify(m, s, CONTEXT))
+                <&[u8; 4627]>::try_from(s).is_ok_and(|s| pk.verify(m, s, CONTEXT))
             }),
         },
     ];
 
     {
-        use libcrux_ml_dsa::ml_dsa_44 as l;
+        use libcrux_ml_dsa::ml_dsa_87 as l;
         let pair = l::generate_key_pair(seed);
         let (sk, vk) = (pair.signing_key, pair.verification_key);
         assert_eq!(vk.as_ref(), &pk_bytes, "libcrux derives another key");
@@ -79,25 +79,25 @@ fn ml_dsa() -> Vec<Scheme> {
         // SIP-5 context.
         assert_eq!(sign(&[1; 32]), (out[0].sign)(&[1; 32]));
         out.push(Scheme {
-            name: "ml-dsa-44/libcrux",
+            name: "ml-dsa-87/libcrux",
             library: "libcrux-ml-dsa 0.0.12, verified Rust, AVX2 or NEON chosen at run time",
             standard: "FIPS 204",
-            public: 1312,
+            public: 2592,
             sign: Box::new(sign),
             verify: Box::new(move |m, s| {
-                let Ok(s) = <[u8; 2420]>::try_from(s) else {
+                let Ok(s) = <[u8; 4627]>::try_from(s) else {
                     return false;
                 };
-                l::verify(&vk, m, CONTEXT, &l::MLDSA44Signature::new(s)).is_ok()
+                l::verify(&vk, m, CONTEXT, &l::MLDSA87Signature::new(s)).is_ok()
             }),
         });
         let pair = l::generate_key_pair(seed);
         let (sk, vk) = (pair.signing_key, pair.verification_key);
         out.push(Scheme {
-            name: "ml-dsa-44/libcrux-portable",
+            name: "ml-dsa-87/libcrux-portable",
             library: "libcrux-ml-dsa 0.0.12, verified Rust, no SIMD",
             standard: "FIPS 204",
-            public: 1312,
+            public: 2592,
             sign: Box::new(move |m| {
                 l::portable::sign(&sk, m, CONTEXT, [0; 32])
                     .expect("a short context")
@@ -105,10 +105,10 @@ fn ml_dsa() -> Vec<Scheme> {
                     .to_vec()
             }),
             verify: Box::new(move |m, s| {
-                let Ok(s) = <[u8; 2420]>::try_from(s) else {
+                let Ok(s) = <[u8; 4627]>::try_from(s) else {
                     return false;
                 };
-                l::portable::verify(&vk, m, CONTEXT, &l::MLDSA44Signature::new(s)).is_ok()
+                l::portable::verify(&vk, m, CONTEXT, &l::MLDSA87Signature::new(s)).is_ok()
             }),
         });
     }
@@ -117,34 +117,34 @@ fn ml_dsa() -> Vec<Scheme> {
         use aws_lc_rs::signature::{
             KeyPair as _, ParsedPublicKey, PqdsaKeyPair, UnparsedPublicKey,
         };
-        use aws_lc_rs::signature::{ML_DSA_44, ML_DSA_44_SIGNING};
-        let pair = |()| PqdsaKeyPair::from_seed(&ML_DSA_44_SIGNING, &seed).expect("a 32-byte seed");
+        use aws_lc_rs::signature::{ML_DSA_87, ML_DSA_87_SIGNING};
+        let pair = |()| PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, &seed).expect("a 32-byte seed");
         let sign = |pair: PqdsaKeyPair| -> Sign {
             Box::new(move |m| {
-                let mut sig = vec![0; 2420];
+                let mut sig = vec![0; 4627];
                 pair.sign(m, &mut sig).expect("room for a signature");
                 sig
             })
         };
         let public = pair(()).public_key().as_ref().to_vec();
-        let parsed = ParsedPublicKey::new(&ML_DSA_44, &public).expect("an ML-DSA-44 key");
+        let parsed = ParsedPublicKey::new(&ML_DSA_87, &public).expect("an ML-DSA-87 key");
         out.push(Scheme {
-            name: "ml-dsa-44/aws-lc",
+            name: "ml-dsa-87/aws-lc",
             library: "aws-lc-rs 1.19.0, C, empty context only, key parsed per verify",
             standard: "FIPS 204",
             public: public.len(),
             sign: sign(pair(())),
             verify: Box::new(move |m, s| {
-                UnparsedPublicKey::new(&ML_DSA_44, &public)
+                UnparsedPublicKey::new(&ML_DSA_87, &public)
                     .verify(m, s)
                     .is_ok()
             }),
         });
         out.push(Scheme {
-            name: "ml-dsa-44/aws-lc-parsed",
+            name: "ml-dsa-87/aws-lc-parsed",
             library: "aws-lc-rs 1.19.0, C, empty context only, key parsed once",
             standard: "FIPS 204",
-            public: 1312,
+            public: 2592,
             sign: sign(pair(())),
             verify: Box::new(move |m, s| parsed.verify_sig(m, s).is_ok()),
         });
@@ -159,13 +159,13 @@ where
     slh_dsa::SigningKey<P>: Sync + Send,
     slh_dsa::VerifyingKey<P>: Sync + Send,
 {
-    let sk = slh_dsa::SigningKey::<P>::slh_keygen_internal(&[1; 16], &[2; 16], &[3; 16]);
+    let sk = slh_dsa::SigningKey::<P>::slh_keygen_internal(&[1; 24], &[2; 24], &[3; 24]);
     let vk: slh_dsa::VerifyingKey<P> = sk.as_ref().clone();
     Scheme {
         name,
-        library: "slh-dsa 0.2.0, RustCrypto, sha2 or sha3 crate (Seth today for sha2-128s)",
+        library: "slh-dsa 0.2.0, RustCrypto, sha3 crate (Seth today)",
         standard: "FIPS 205",
-        public: 32,
+        public: 48,
         sign: Box::new(move |m| {
             sk.try_sign_with_context(m, CONTEXT, None)
                 .expect("a short context")
@@ -186,7 +186,7 @@ macro_rules! fips205 {
             name: $name,
             library: "fips205 0.4.1, portable Rust",
             standard: "FIPS 205",
-            public: 32,
+            public: 48,
             sign: Box::new(move |m| {
                 sk.try_sign(m, CONTEXT, false)
                     .expect("a short context")
@@ -201,13 +201,7 @@ macro_rules! fips205 {
 
 fn slh_dsa() -> Vec<Scheme> {
     vec![
-        rust_crypto::<slh_dsa::Sha2_128s>("slh-dsa-sha2-128s/rustcrypto"),
-        fips205!("slh-dsa-sha2-128s/fips205", slh_dsa_sha2_128s, 7856),
-        rust_crypto::<slh_dsa::Sha2_128f>("slh-dsa-sha2-128f/rustcrypto"),
-        fips205!("slh-dsa-sha2-128f/fips205", slh_dsa_sha2_128f, 17088),
-        rust_crypto::<slh_dsa::Shake128s>("slh-dsa-shake-128s/rustcrypto"),
-        fips205!("slh-dsa-shake-128s/fips205", slh_dsa_shake_128s, 7856),
-        rust_crypto::<slh_dsa::Shake128f>("slh-dsa-shake-128f/rustcrypto"),
-        fips205!("slh-dsa-shake-128f/fips205", slh_dsa_shake_128f, 17088),
+        rust_crypto::<slh_dsa::Shake192f>("slh-dsa-shake-192f/rustcrypto"),
+        fips205!("slh-dsa-shake-192f/fips205", slh_dsa_shake_192f, 35664),
     ]
 }

@@ -201,7 +201,10 @@ mod tests {
         for alg in RETIRED {
             assert_eq!(scheme(alg), None);
             assert!(Key::from_seed(alg, &[7; 32]).is_none());
-            assert!(!verify(alg, &[0; 2592], &[1; 32], &[0; 4627]));
+            for scheme in SCHEMES {
+                let (pk, sig) = (vec![0; scheme.public_len], vec![0; scheme.signature_len]);
+                assert!(!verify(alg, &pk, &[1; 32], &sig));
+            }
         }
         let ids: Vec<u8> = SCHEMES.iter().map(|s| s.id).collect();
         assert!(ids.is_sorted_by(|a, b| a < b));

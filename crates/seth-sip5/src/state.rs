@@ -291,7 +291,8 @@ mod tests {
         let address = Address::repeat_byte(1);
         let mut store = Store::new();
         assert_eq!(Binding::read(address, read(&store)), Ok(None));
-        let long: Vec<u8> = (0..2592u32).map(|i| i as u8 | 1).collect();
+        let (long, _) = lengths(ML_DSA_87).unwrap();
+        let long: Vec<u8> = (0..long).map(|i| i as u8 | 1).collect();
         let mut binding = Binding {
             alg: ML_DSA_87,
             transition_mode: 1,
@@ -314,9 +315,9 @@ mod tests {
             Ok(None)
         );
 
-        let short = [9u8; 48];
+        let short = vec![9u8; lengths(SLH_DSA_SHAKE_192F).unwrap().0];
         binding.alg = SLH_DSA_SHAKE_192F;
-        binding.key_hash = keccak256(short).0;
+        binding.key_hash = keccak256(&short).0;
         store.extend(binding.words(address, &short, Some(ML_DSA_87)));
         assert_eq!(
             binding

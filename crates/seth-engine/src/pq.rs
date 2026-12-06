@@ -18,7 +18,7 @@ use seth_sip5::{
     auth, create_address, gas,
     mode::{is_transition_mode, Mode},
     pq_address, reserved,
-    state::{Binding, Params, IMPLEMENTED},
+    state::{implemented, Binding, Params},
     tx::{CreatePqAccountTx, SetPqKeyTx, Tx},
     DUAL, NO_CUTOFF, REGISTRY, SOLO,
 };
@@ -34,9 +34,9 @@ pub const BINDING_SET: B256 =
 pub const ACCOUNT_CREATED: B256 =
     b256!("0xd8985b04496fdd2c4026e916beae24f4c7127de8f0da8e9ede9bbac92a65bc1e");
 
-/// The largest input the registry accepts: a binding of the longest
-/// signatures, three of SLH-DSA-SHA2-192f's 35,664 bytes.
-pub const MAX_REGISTRY_INPUT: usize = 128 << 10;
+/// The largest input the registry accepts: a binding that carries three
+/// of the longest signature, rounded up to a power of two.
+pub const MAX_REGISTRY_INPUT: usize = (3 * seth_sip5::MAX_SIGNATURE).next_power_of_two();
 
 const GOVERN: u8 = 0xF0;
 /// `GRANT || terms`: the caller's grant, see [`Grant::terms`].
@@ -151,8 +151,7 @@ fn payer_gas(payer_alg: u8, signature: &[u8]) -> u64 {
 /// `G_pq_verify` of a signature whose algorithm only state names, by the
 /// algorithm of its length. No algorithm has that length: nothing verifies.
 fn signature_gas(signature: &[u8]) -> u64 {
-    IMPLEMENTED
-        .into_iter()
+    implemented()
         .find(|alg| seth_sip5::lengths(*alg).is_some_and(|(_, len)| len == signature.len()))
         .map_or(0, gas::verify)
 }
@@ -480,9 +479,7 @@ fn govern(call: &NativeCall<'_>, state: &mut dyn NativeState, mut params: Params
                 "deprecation without G_deprecate",
             )?;
             require(
-                IMPLEMENTED
-                    .iter()
-                    .any(|other| *other != alg && params.accepts_new(*other)),
+                implemented().any(|other| other != alg && params.accepts_new(other)),
                 "the last live algorithm",
             )?;
             params.deprecations.insert(alg, at);

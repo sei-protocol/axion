@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+ml-dsa-65 = ["seth-sip5/ml-dsa-65"]
+
 [dependencies]
 alloy-primitives.workspace = true
 blake3.workspace = true

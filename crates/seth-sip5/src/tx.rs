@@ -14,13 +14,9 @@ use alloy_rlp::{Decodable, Encodable, Header};
 
 use crate::{
     gas, lengths, AUTH_KIND_BIND, AUTH_KIND_CREATE_POP, AUTH_KIND_POP, CREATE_PQ_ACCOUNT_TX_TYPE,
-    MAX_BATCH, PQ_AUTH_TX_TYPE, PQ_BATCH_TX_TYPE, PQ_BATCH_TYPE, PQ_RELAY_TX_TYPE, PQ_RELAY_TYPE,
-    SET_PQ_KEY_TX_TYPE,
+    MAX_BATCH, MAX_SIGNATURE, PQ_AUTH_TX_TYPE, PQ_BATCH_TX_TYPE, PQ_BATCH_TYPE, PQ_RELAY_TX_TYPE,
+    PQ_RELAY_TYPE, SET_PQ_KEY_TX_TYPE,
 };
-
-/// The longest signature of any profile, bounding a field whose algorithm
-/// only state names.
-const MAX_SIGNATURE: usize = 7856;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(pub &'static str);
@@ -818,7 +814,7 @@ pub fn recover(message: &B256, signature: &[u8]) -> Option<Address> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ML_DSA_44, SLH_DSA_SHA2_128S, SOLO};
+    use crate::{ML_DSA_87, SLH_DSA_SHAKE_192F, SOLO};
 
     fn fees() -> Fees {
         Fees {
@@ -879,15 +875,15 @@ mod tests {
             pk_pq: bytes(pk),
             creation_salt: B256::repeat_byte(6),
             initial_value: U256::from(10),
-            payer_alg_id: ML_DSA_44,
+            payer_alg_id: ML_DSA_87,
             payer_classical_signature: Bytes::new(),
-            payer_pq_signature: bytes(lengths(ML_DSA_44).unwrap().1),
+            payer_pq_signature: bytes(lengths(ML_DSA_87).unwrap().1),
             pop: bytes(sig),
         }
     }
 
     fn all() -> Vec<Tx> {
-        [ML_DSA_44, SLH_DSA_SHA2_128S]
+        [ML_DSA_87, SLH_DSA_SHAKE_192F]
             .into_iter()
             .flat_map(|alg| {
                 [
@@ -914,7 +910,7 @@ mod tests {
 
     /// The transaction of nonce `nonce` in a batch of `count` from nonce 7.
     fn batched(nonce: u64, count: u16) -> PqAuthTx {
-        let mut tx = auth(ML_DSA_44);
+        let mut tx = auth(ML_DSA_87);
         tx.fees.nonce = nonce;
         tx.batch = Some(Batch {
             first_nonce: 7,
@@ -937,25 +933,25 @@ mod tests {
         }
         // The transactions after the first add under 30 bytes to their calls.
         assert!(txs[1].auth_bytes() < 30);
-        assert!(txs[0].encode().len() - txs[1].encode().len() >= 2420);
+        assert!(txs[0].encode().len() - txs[1].encode().len() >= lengths(ML_DSA_87).unwrap().1);
         // One verification is paid for once, to within the rounding.
-        let verify = gas::verify(ML_DSA_44) + gas::BINDING_READ;
+        let verify = gas::verify(ML_DSA_87) + gas::BINDING_READ;
         let paid: u64 = txs.iter().map(PqAuthTx::surcharge).sum();
         let counted: u64 = txs.iter().map(|tx| gas::AUTH_BYTE * tx.auth_bytes()).sum();
         let shared = paid - counted - 3 * gas::BATCH_LEAF;
         assert!((verify..verify + 3).contains(&shared));
         // And so are the signature's bytes: the first pays no more for them.
         assert_eq!(txs[0].surcharge(), txs[1].surcharge());
-        let alone = auth(ML_DSA_44);
+        let alone = auth(ML_DSA_87);
         assert_eq!(
-            PqAuthTx::lone_surcharge(ML_DSA_44, false),
+            PqAuthTx::lone_surcharge(ML_DSA_87, false),
             alone.surcharge()
         );
         assert!(txs[0].surcharge() < alone.surcharge() / 2);
 
         let refused = |tx: &PqAuthTx| Tx::decode(&tx.encode()).is_err();
         let mut signed = batched(8, 3);
-        signed.pq_signature = bytes(2420);
+        signed.pq_signature = bytes(lengths(ML_DSA_87).unwrap().1);
         assert!(refused(&signed), "a signature after the first");
         let mut unsigned = batched(7, 3);
         unsigned.pq_signature = Bytes::new();
@@ -972,7 +968,7 @@ mod tests {
         let txs: Vec<PqAuthTx> = (7..12).map(|nonce| batched(nonce, 5)).collect();
         let leaves: Vec<B256> = txs.iter().map(PqAuthTx::message).collect();
         let message = batch_message(&txs[0], &leaves).unwrap();
-        assert_eq!(batch_message(&auth(ML_DSA_44), &leaves), None);
+        assert_eq!(batch_message(&auth(ML_DSA_87), &leaves), None);
         // A changed, moved, missing or added leaf is another message.
         for i in 0..leaves.len() {
             let mut other = leaves.clone();
@@ -1034,7 +1030,7 @@ mod tests {
         assert!(Tx::decode(&[PQ_AUTH_TX_TYPE, 0x80]).is_err(), "not a list");
 
         // An integer with a leading zero byte: the nonce 7 as 0x82 0x00 0x07.
-        let tx = auth(ML_DSA_44);
+        let tx = auth(ML_DSA_87);
         let mut fields = tx.unsigned();
         fields.extend::<[&dyn Encodable; 2]>([&tx.classical_signature, &tx.pq_signature]);
         // The transaction with field `at` encoded as `bytes` instead.
@@ -1075,7 +1071,7 @@ mod tests {
     #[test]
     fn keys_and_signatures_have_their_profiles_lengths() {
         let refused = |tx: Tx| Tx::decode(&tx.encode()).is_err();
-        for alg in [ML_DSA_44, SLH_DSA_SHA2_128S] {
+        for alg in [ML_DSA_87, SLH_DSA_SHAKE_192F] {
             let (pk, sig) = lengths(alg).unwrap();
             for len in [0, sig - 1, sig + 1] {
                 let mut tx = auth(alg);
@@ -1104,11 +1100,11 @@ mod tests {
             assert!(!refused(Tx::Auth(tx)), "a dual signature");
             // A payer without a binding carries no PQ signature.
             let mut tx = set_key(alg);
-            tx.payer_pq_signature = bytes(lengths(ML_DSA_44).unwrap().1);
+            tx.payer_pq_signature = bytes(lengths(ML_DSA_87).unwrap().1);
             assert!(refused(Tx::SetKey(tx)));
         }
         for unknown in [0, 3, 0xff] {
-            let mut tx = auth(ML_DSA_44);
+            let mut tx = auth(ML_DSA_87);
             tx.alg_id = unknown;
             assert!(refused(Tx::Auth(tx)));
         }
@@ -1116,9 +1112,9 @@ mod tests {
 
     #[test]
     fn each_signature_signs_its_own_message() {
-        let (set, created) = (set_key(ML_DSA_44), create(ML_DSA_44));
+        let (set, created) = (set_key(ML_DSA_87), create(ML_DSA_87));
         let messages = [
-            auth(ML_DSA_44).message(),
+            auth(ML_DSA_87).message(),
             set.message(),
             set.binding_message(),
             set.pop_message(),
@@ -1131,13 +1127,13 @@ mod tests {
             }
         }
         // A signature is not part of what it signs; every other field is.
-        let mut tx = auth(ML_DSA_44);
+        let mut tx = auth(ML_DSA_87);
         let message = tx.message();
         tx.pq_signature = bytes(1);
         assert_eq!(tx.message(), message);
         tx.fees.nonce += 1;
         assert_ne!(tx.message(), message);
-        let mut other = auth(ML_DSA_44);
+        let mut other = auth(ML_DSA_87);
         other.fees.chain_id += 1;
         assert_ne!(other.message(), message);
     }

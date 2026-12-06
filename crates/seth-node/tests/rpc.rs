@@ -1160,7 +1160,7 @@ fn pq_transfer(sender: [u8; 20], nonce: u64, alg: u8) -> seth_sip5::tx::PqAuthTx
 /// envelope and each transaction's hash.
 fn pq_batch(first_nonce: u64, count: u64) -> (String, Vec<String>) {
     use seth_sip5::tx::{encode_batch, sign_batch, PqAuthTx};
-    let key = seth_pq::account::Key::from_seed(seth_pq::account::ML_DSA_44, &[7; 32]).expect("key");
+    let key = seth_pq::account::Key::from_seed(seth_pq::account::ML_DSA_87, &[7; 32]).expect("key");
     let mut txs: Vec<PqAuthTx> = (first_nonce..first_nonce + count)
         .map(|nonce| pq_transfer([0xa1; 20], nonce, key.alg()))
         .collect();

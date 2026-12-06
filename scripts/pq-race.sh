@@ -7,19 +7,18 @@
 # network included. It does so for three variants:
 #   classical  BASELINE_REF built from a worktree: secp256k1 accounts and an
 #              ed25519 committee
-#   sip5       this tree: SIP-5 ML-DSA-44 accounts and a post-quantum
+#   sip5       this tree: SIP-5 ML-DSA-87 accounts and a post-quantum
 #              committee
-#   sip5-slh   this tree: SIP-5 SLH-DSA-SHA2-128s accounts and the same
+#   sip5-slh   this tree: SIP-5 SLH-DSA-SHAKE-192f accounts and the same
 #              committee
-#   sip5-fn    this tree: SIP-5 FN-DSA-512 accounts and the same committee
-#   sip5-87, sip5-slh192f
-#              this tree: ML-DSA-87 and SLH-DSA-SHA2-192f accounts
-#   sip5-batch, sip5-slh-batch, sip5-87-batch, sip5-slh192f-batch
-#              those whose makers sign what they send in each BATCH_MS
-#              under one signature
-#   sip5-87-relay, sip5-slh192f-relay
-#              those whose accounts all let one relayer sign what each lane's
-#              send in each RELAY_MS under its one signature
+#   sip5-65    this tree built with ML_DSA_65=1: SIP-5 ML-DSA-65 accounts, an
+#              experiment no default build knows
+#   sip5-batch, sip5-slh-batch
+#              sip5 and sip5-slh whose makers sign what they send in each
+#              BATCH_MS under one signature
+#   sip5-relay, sip5-slh-relay
+#              sip5 and sip5-slh whose accounts all let one relayer sign what
+#              each lane's send in each RELAY_MS under its one signature
 #
 # Environment:
 #   SIZES         validators per network            (default "6 25")
@@ -39,12 +38,13 @@
 #   RELAY_MS      how long the relayer gathers a batch (default 100)
 #   PQ_CONSENSUS  committee signatures of the SIP-5 variants: mldsa87,
 #                 mldsa65, classical                (default mldsa87)
+#   ML_DSA_65     set to build the ml-dsa-65 feature, for sip5-65
 #   BASELINE_REF  the classical baseline            (default origin/main)
 #   PQ_RACE_DIR   where networks and logs go        (default target/pq-race)
 #   PQ_RACE_OUT   where the combined results go     (default pq-race.json)
 #
-# An SLH-DSA-SHA2-128s signature takes a core half a second, so the first
-# sip5-slh run signs for some two and a half hours on eight cores. The signed
+# An SLH-DSA-SHAKE-192f signature takes a core a tenth of a second, so the first
+# sip5-slh run signs for some minutes before it sends. The signed
 # transactions are kept in PQ_RACE_DIR/presigned and a later run, of any
 # network size, sends them again.
 #
@@ -76,7 +76,7 @@ chain=PQRACE
 
 mkdir -p "$work/results"
 cd "$root"
-cargo build --release --locked -p seth-follow -p seth-pqload
+cargo build --release --locked ${ML_DSA_65:+--features seth-follow/ml-dsa-65,seth-pqload/ml-dsa-65} -p seth-follow -p seth-pqload
 load=$root/target/release/seth-pqload
 
 stop() {
@@ -137,17 +137,13 @@ for variant in $variants; do
         node=$work/baseline-target/release/seth-follow
     else
         case $variant in
-        sip5) auth=mldsa44 prefix=RATES ;;
-        sip5-slh) auth=slh128s prefix=SLH_RATES ;;
-        sip5-batch) auth=mldsa44 prefix=RATES batch=(--batch-ms "$batch_ms") ;;
-        sip5-slh-batch) auth=slh128s prefix=SLH_RATES batch=(--batch-ms "$batch_ms") ;;
-        sip5-fn) auth=fndsa512 prefix=RATES ;;
-        sip5-87) auth=mldsa87 prefix=RATES ;;
-        sip5-87-batch) auth=mldsa87 prefix=RATES batch=(--batch-ms "$batch_ms") ;;
-        sip5-slh192f) auth=slh192f prefix=SLH_RATES ;;
-        sip5-slh192f-batch) auth=slh192f prefix=SLH_RATES batch=(--batch-ms "$batch_ms") ;;
-        sip5-87-relay) auth=mldsa87 prefix=RATES batch=(--relay-ms "$relay_ms") relayed=(--relayed 1) ;;
-        sip5-slh192f-relay) auth=slh192f prefix=SLH_RATES batch=(--relay-ms "$relay_ms") relayed=(--relayed 1) ;;
+        sip5) auth=mldsa87 prefix=RATES ;;
+        sip5-slh) auth=shake192f prefix=SLH_RATES ;;
+        sip5-65) auth=mldsa65 prefix=RATES ;;
+        sip5-batch) auth=mldsa87 prefix=RATES batch=(--batch-ms "$batch_ms") ;;
+        sip5-slh-batch) auth=shake192f prefix=SLH_RATES batch=(--batch-ms "$batch_ms") ;;
+        sip5-relay) auth=mldsa87 prefix=RATES batch=(--relay-ms "$relay_ms") relayed=(--relayed 1) ;;
+        sip5-slh-relay) auth=shake192f prefix=SLH_RATES batch=(--relay-ms "$relay_ms") relayed=(--relayed 1) ;;
         *) echo "unknown variant $variant" >&2; exit 1 ;;
         esac
         consensus=$pq_consensus

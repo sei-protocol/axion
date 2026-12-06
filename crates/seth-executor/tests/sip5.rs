@@ -73,6 +73,7 @@ fn fees(nonce: u64, gas_limit: u64) -> Fees {
 impl Chain {
     fn new() -> Self {
         let mut params = Params::genesis(0, NO_CUTOFF);
+        params.allowed |= 1 << FN_DSA_512;
         params.admin = address(&classical(ADMIN));
         let words = params
             .words()

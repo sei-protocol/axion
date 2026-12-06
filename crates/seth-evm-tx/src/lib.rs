@@ -498,6 +498,7 @@ impl DecodedTx {
     /// The EIP-2718 transaction type byte (0 for legacy).
     pub fn tx_type(&self) -> u8 {
         match self.pq.as_deref() {
+            Some(PqTx::Auth(auth)) if auth.batch.is_some() => seth_sip5::PQ_BATCH_TX_TYPE,
             Some(PqTx::Auth(_)) => seth_sip5::PQ_AUTH_TX_TYPE,
             Some(PqTx::SetKey(_)) => seth_sip5::SET_PQ_KEY_TX_TYPE,
             Some(PqTx::Create(_)) => seth_sip5::CREATE_PQ_ACCOUNT_TX_TYPE,

@@ -217,7 +217,7 @@ impl Payer<'_> {
             .filter(|_| !self.pq.is_empty())
             .and_then(|b| ok(b.stored_key(self.address, |slot| Ok(state.storage(REGISTRY, slot)))));
         let mode = Mode::at(params, bound.as_ref(), height);
-        let bound = bound.as_ref().zip(key.as_ref().map(|key| key.as_slice()));
+        let bound = bound.as_ref().zip(key.as_deref());
         auth::authorized(
             mode,
             bound,

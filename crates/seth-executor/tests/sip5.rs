@@ -16,7 +16,7 @@ use seth_sip5::{
     pq_address,
     state::{Binding, Params},
     tx::{CreatePqAccountTx, Fees, PqAuthTx, SetPqKeyTx, Tx},
-    DUAL, ML_DSA_87, NO_CUTOFF, REGISTRY, SLH_DSA_SHAKE_192F, SOLO,
+    DUAL, ML_DSA_65, ML_DSA_87, NO_CUTOFF, REGISTRY, SLH_DSA_SHAKE_192F, SOLO,
 };
 use seth_types::{BlockContext, OrderedBlock};
 
@@ -78,7 +78,11 @@ fn fees(nonce: u64, gas_limit: u64) -> Fees {
 
 impl Chain {
     fn new() -> Self {
-        let mut params = Params::genesis(0, NO_CUTOFF);
+        Self::with(Params::genesis(0, NO_CUTOFF))
+    }
+
+    /// A chain whose genesis holds `params`.
+    fn with(mut params: Params) -> Self {
         params.admin = address(&classical(ADMIN));
         let words = params
             .words()
@@ -357,6 +361,33 @@ fn registers_each_profile_and_spends_with_it() {
             Ran::Unauthorized
         );
     }
+}
+
+#[test]
+fn an_experimental_scheme_binds_only_where_genesis_allows_it() {
+    let (owner, key) = (classical(1), pq(ML_DSA_65, 1));
+    let (me, other) = (address(&owner), address(&classical(2)));
+
+    let mut chain = Chain::new();
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Reverted
+    );
+    assert_eq!(chain.binding(me), None);
+    assert_eq!(
+        chain.run(pq_transfer(me, &key, None, 1, other)),
+        Ran::Unauthorized
+    );
+    assert_eq!(chain.run(transfer(&owner, 1, other)), Ran::Ok);
+
+    let mut chain = Chain::with(Params::genesis(0, NO_CUTOFF).allowing(ML_DSA_65));
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    assert_eq!(chain.binding(me).map(|b| b.alg), Some(ML_DSA_65));
+    assert_eq!(chain.run(pq_transfer(me, &key, None, 1, other)), Ran::Ok);
+    assert_eq!(chain.run(transfer(&owner, 2, other)), Ran::Unauthorized);
 }
 
 #[test]

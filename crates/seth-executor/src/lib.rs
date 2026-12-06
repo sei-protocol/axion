@@ -1202,8 +1202,7 @@ fn unauthorized(
     // A batch whose every transaction is in the block is authorized as one,
     // wherever the block's order puts them; anything else on its own. A
     // sender's transactions keep their nonce order. A relayed batch counts
-    // the transactions the ordering left out, so that no sender can void it
-    // for the others by outbidding its own nonce.
+    // the transactions the ordering left out: its signature covers them.
     let relayed = |tx: &&DecodedTx| seth_evm_tx::batch_of(tx).is_some_and(|batch| batch.3);
     let all: Vec<&DecodedTx> = txs.iter().chain(left_out.iter().filter(relayed)).collect();
     let mut batches: HashMap<_, Vec<usize>> = HashMap::new();

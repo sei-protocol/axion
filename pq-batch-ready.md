@@ -26,9 +26,11 @@ Measurements are from this branch unless a section says otherwise.
 4. **A consensus bug found and fixed here:** two batches of one sender with
    the same first nonce and different counts in one block were grouped as
    one and all refused. Fixed by grouping on `(sender, first_nonce, count)`.
-5. **CNSA 2.0:** only ML-DSA-87 passes. It and SLH-DSA-SHA2-192f are added
-   as `alg_id` 0x04 and 0x05; ML-DSA-44 (0x01) does not pass CNSA 2.0 and
-   should not be the default.
+5. **Schemes:** the account schemes are ML-DSA-87 (`alg_id` 0x04, the only
+   CNSA 2.0 signature) and SLH-DSA-SHAKE-192f (0x06, the hash-based
+   backup). ML-DSA-44, SLH-DSA-SHA2-128s, FN-DSA-512 and SLH-DSA-SHA2-192f
+   are removed; their numbers 0x01, 0x02, 0x03 and 0x05 stay reserved. The
+   AppHash runs below predate this and used ML-DSA-44.
 6. **Not ready for production.** The blockers, ranked, are in "Production
    readiness". The top three: the SIP-5 text does not define the batch
    (amendment below), no wallet or SDK can produce type 0x73 batches, and a
@@ -43,7 +45,7 @@ No PR is open.
 | [`7baf680`](https://github.com/sei-protocol/seth/commit/7baf680dc1825378514f26f932de933f401121e4) | Pool replacement: fee bump, tail eviction, fee floor, sealed and mid-batch refusals |
 | [`bf2a090`](https://github.com/sei-protocol/seth/commit/bf2a0902d7528a2eb67152b08e38bdef7e03d516) | Executor groups a sender's batches by count as well as first nonce |
 | [`efd134f`](https://github.com/sei-protocol/seth/commit/efd134fc203cb053444b0903ac0b83db5b26edc0) | RPC node names and serves every transaction of a batch |
-| [`9049451`](https://github.com/sei-protocol/seth/commit/9049451dddc28b3c3010b70835c3af17fff08ec9) | ML-DSA-87 and SLH-DSA-SHA2-192f account profiles; native input cap 32 KiB to 128 KiB |
+| [`9049451`](https://github.com/sei-protocol/seth/commit/9049451dddc28b3c3010b70835c3af17fff08ec9) | ML-DSA-87 and SLH-DSA-SHA2-192f account profiles; native input cap 32 KiB to 128 KiB. Superseded: the stack of pull requests 370 to 374 keeps ML-DSA-87 and SLH-DSA-SHAKE-192f only |
 
 ## Replace and cancel
 
@@ -127,8 +129,8 @@ Alternatives rejected:
   floor (R6) stops the cheap refill. Churn is bounded as in geth.
 - An underpriced or mid-batch replacement is refused before signature
   verification of anything already known; a well-priced one costs one
-  verification (44 µs ML-DSA-44, 115 µs ML-DSA-87, 2,976 µs
-  SLH-DSA-SHA2-192f **[measured]**).
+  verification (115 µs ML-DSA-87, 3,941 µs SLH-DSA-SHAKE-192f
+  **[measured]**).
 - The prototype finds a sender's queued transactions by scanning the queue.
   At a 200,000-transaction pool that is linear work per replacement
   **[modelled]**; production needs a per-sender index (Seth only).
@@ -274,56 +276,61 @@ no other resource in the namespace was touched.
 ## Cryptography and CNSA 2.0
 
 The batch signs `alg_id`, and verification, lengths and gas all dispatch on
-it, so a scheme is one table row. Added here: ML-DSA-87 (`0x04`) and
-SLH-DSA-SHA2-192f (`0x05`).
+it through one scheme registry, so a scheme is one table row.
 
 | `alg_id` | Scheme | NIST category | CNSA 2.0 | Public key / signature (bytes) | Verify µs **[measured]** | Sign µs **[measured]** | `G_pq_verify` |
 |---|---|---|---|---|---|---|---|
-| 0x01 | ML-DSA-44 | 2 | No | 1,312 / 2,420 | 44 | 284 | 50,000 |
-| 0x02 | SLH-DSA-SHA2-128s | 1 | No (accepted as backup) | 32 / 7,856 | 677 | 683,606 | 1,200,000 |
-| 0x03 | FN-DSA-512 | 1 | No, and FIPS 206 is not final | 897 / 666 | not rerun | not rerun | 10,000 |
-| 0x04 | ML-DSA-87 | 5 | **Yes** | 2,592 / 4,627 | 115 | 350 | 130,000 |
-| 0x05 | SLH-DSA-SHA2-192f | 3 | No (accepted as backup) | 48 / 35,664 | 2,976 | 52,650 | 3,400,000 |
+| 0x04 | ML-DSA-87 | 5 | **Yes** | 2,592 / 4,627 | 115 | 250 to 750 | 130,000 |
+| 0x06 | SLH-DSA-SHAKE-192f | 3 | No (accepted as backup) | 48 / 35,664 | 3,941 | 74,730 | 4,700,000 |
+| 0x07 | ML-DSA-65, only in a build with the `ml-dsa-65` feature | 3 | No | 1,952 / 3,309 | 72 | not kept | 80,000 |
+
+Retired and never reused: 0x01 (ML-DSA-44), 0x02 (SLH-DSA-SHA2-128s), 0x03
+(FN-DSA-512) and 0x05 (SLH-DSA-SHA2-192f). The `fn-dsa` dependency is gone.
 
 Measured with `seth-pqscale batch` on the 8-vCPU session VM, median, one
 core. CNSA 2.0 names ML-DSA-87 as its only general-purpose signature
 (LMS and XMSS are for firmware). SLH-DSA is not in CNSA 2.0 at any parameter
-set; it stays as the hash-based backup by decision. SLH-DSA-SHA2-192f is
-category 3; a category 5 backup would be SLH-DSA-SHA2-256s (29,792-byte
-signature, slower signing) or 256f (49,856 bytes), neither built here.
+set; it stays as the hash-based backup by decision, with the standard
+FIPS 205 SHAKE parameters. SLH-DSA-SHAKE-192f is category 3; a category 5
+backup would be SLH-DSA-SHAKE-256s (29,792-byte signature, slower signing)
+or 256f (49,856 bytes), neither built here.
 
-Batching at the new schemes **[measured]**:
+Batching **[measured]**:
 
 | Scheme | Auth bytes per tx at batch 1 / 16 / 256 | Verify µs per tx at batch 1 / 16 / 256 |
 |---|---|---|
-| ML-DSA-44 | 2,446 / 179 / 40 | 44 / 4.4 / 1.9 |
-| ML-DSA-87 | 4,653 / 317 / 48 | 115 / 8.9 / 2.1 |
-| SLH-DSA-SHA2-128s | 7,882 / 519 / 61 | 677 / 45 / 4.5 |
-| SLH-DSA-SHA2-192f | 35,690 / 2,257 / 169 | 2,976 / 184 / 13 |
+| ML-DSA-87 | 4,653 / 317 / 48 | 115 / 8.8 / 2.1 |
+| SLH-DSA-SHAKE-192f | 35,690 / 2,257 / 169 | 3,941 / 251 / 18 |
 
-At batch 16, ML-DSA-87 costs less per transaction than unbatched ML-DSA-44
-in both bytes and time, so the CNSA scheme with batching beats the non-CNSA
-scheme without.
+Local races, six validators, a follower and the signer on the 8-vCPU VM,
+no-op, 20 s steps, application hash agreed in each **[measured]**:
 
-Costs of the larger schemes **[measured, executor test]**:
+| Scheme | Mode | Transaction bytes | Highest rate included in full |
+|---|---|---|---|
+| ML-DSA-87 | lone | 4,698 | 989 tx/s of 1,000 offered |
+| ML-DSA-87 | 16 per signature | 365 | 15,653 tx/s of 16,000 offered |
+| SLH-DSA-SHAKE-192f | lone | 35,735 | 96 tx/s of 100 offered |
+| SLH-DSA-SHAKE-192f | 16 per signature | 2,305 | 783 tx/s of 800 offered |
 
-| | ML-DSA-44 | SLH-DSA-SHA2-128s | ML-DSA-87 | SLH-DSA-SHA2-192f |
-|---|---|---|---|---|
-| Gas to bind a key (`SetPQKeyTx`) | 3,351,781 | 1,604,245 | 6,451,261 | 4,322,365 |
+Costs of the large schemes:
 
-- ML-DSA-87 binding costs 6.45M gas, mostly the 81 storage words of the
-  key. Storing the key hash and carrying the key in calldata or a blob-like
-  side store would cut it; that is a SIP-5 change.
-- One unbatched SLH-DSA-SHA2-192f transfer has 3,994,400 intrinsic gas.
-- A SLH-DSA-SHA2-192f binding did not fit the 32 KiB native-contract input
-  cap and burned all its gas. The cap is raised to 128 KiB here.
-- FN-DSA-512 is the smallest but is neither final nor CNSA; keep it off by
-  governance until FIPS 206 is published.
+- ML-DSA-87 binding costs 6,451,261 gas **[measured, executor test]**,
+  mostly the 81 storage words of the key. Storing the key hash and carrying
+  the key in calldata or a blob-like side store would cut it; that is a
+  SIP-5 change.
+- One unbatched SLH-DSA-SHAKE-192f transaction pays 5,273,140 gas of
+  authorization surcharge **[measured]**, and a binding signed by three such
+  keys about 15.8M, close under the 2^24 transaction gas cap **[modelled
+  from the gas schedule]**.
+- Lone SLH-DSA-SHAKE-192f collapses under overload: at 200 tx/s offered the
+  network included 36 tx/s **[measured]**. It is a backup key, not a
+  scheme for flow.
+- The registry native contract takes 128 KiB of input, three signatures of
+  the longest scheme; other native contracts keep 32 KiB.
 
-Recommendation: ML-DSA-87 as the default account scheme, SLH-DSA-SHA2-192f
-(or 256s if category 5 is required of the backup too) as the root or backup
-key, ML-DSA-44 allowed only if CNSA 2.0 is not a requirement for that
-account class.
+Recommendation: ML-DSA-87 as the default account scheme and
+SLH-DSA-SHAKE-192f (or 256s if category 5 is required of the backup too) as
+the root or backup key.
 
 ## Against the no-protocol-change alternative
 
@@ -373,8 +380,8 @@ amendment, specs, sei-chain, Seth.
 | 8 | Pool requeue drops the rest of a batch after a road restart | Medium | As designed: the remainder is dropped, the sender is not told | Tell the sender (issue 4); count drops in a metric | Seth | n/a |
 | 9 | Replacement lookup scans the whole queue | Medium | Linear scan | Per-sender index before production | Seth | Medium if exploitable: block production delay over 2.5 s by crafted transactions; not shown |
 | 10 | Gas fairness inside a batch | Medium | Verification gas is split across members; each pays 100 per leaf and 16 per auth byte | Decide who pays when a member reverts (today each pays its share regardless). State the split and rounding in the amendment | SIP-5 amendment | Low: fee calculation outside protocol bounds, if the split were ambiguous |
-| 11 | `MaxPQAuthBytesPerBlock` counts a batch once | Medium | Implemented | State it; without it large-signature batches crowd the budget (one SLH-DSA-SHA2-192f signature is 35,664 bytes against a 64 MiB default) | SIP-5 amendment | n/a |
-| 12 | Maximum batch size 256 | Medium | `MAX_BATCH = 256` | Keep 256 or lower to 64: at 256 the saving over 64 is 26 bytes per transaction for ML-DSA-44 **[measured: 65.8 to 39.5]** while the all-or-nothing blast radius quadruples | SIP-5 amendment | n/a |
+| 11 | `MaxPQAuthBytesPerBlock` counts a batch once | Medium | Implemented | State it; without it large-signature batches crowd the budget (one SLH-DSA-SHAKE-192f signature is 35,664 bytes against a 64 MiB default) | SIP-5 amendment | n/a |
+| 12 | Maximum batch size 256 | Medium | `MAX_BATCH = 256` | Keep 256 or lower to 64: at 256 the saving over 64 is 52 bytes per transaction for ML-DSA-87 **[measured: 100 to 48 bytes of authorization]** while the all-or-nothing blast radius quadruples | SIP-5 amendment | n/a |
 | 13 | Admission DoS: an invalid batch costs one verification plus N hashes | Medium | Underpriced and malformed batches are refused before verification | Rate-limit batch envelopes per connection; verify only after cheap checks (already so) | Seth | Medium if it crashed RPC nodes via EVM JSON-RPC; not shown |
 | 14 | RPC member index is per node, in memory, 10 minutes | Medium | Prototype | Answer misses from the owner validator's pool; persist nothing | Seth | Medium if unbounded; bounded here at 4,096 batches |
 | 15 | Forwarding follower refused batch envelopes; envelope skipped shard-owner routing | Medium, fixed | Fixed in [`efd134f`](https://github.com/sei-protocol/seth/commit/efd134fc203cb053444b0903ac0b83db5b26edc0) | Done | Seth | n/a |
@@ -388,7 +395,7 @@ amendment, specs, sei-chain, Seth.
 | 23 | Fee market | Low | Members pay base fee and tip each; a batch gets no discount beyond shared verification gas | Keep. R7 keeps a base-fee rise from cutting a batch | SIP-5 amendment | n/a |
 | 24 | MEV and front-running | Low | Members are visible together to the lane owner, who can order others around them but cannot drop one without dropping all. All-or-nothing gives a censoring proposer a cheaper lever: withholding one member withholds the batch | Accept; document. Lane ownership already makes one validator the sender's sequencer | SIP-5 amendment (note) | Low: ordering outside protocol rules, only if a non-proposer could cause it; not shown |
 | 25 | Metrics | Low | Only `seth_follow_pq_verifies_total` and `seth_follow_pq_verify_seconds_total`; the pool counts replacements internally | Add batches admitted, replaced, refused by reason, dropped on requeue, members per batch, index size | Seth | n/a |
-| 26 | Native contract input cap below one SLH-DSA-SHA2-192f signature | Medium, fixed | Raised to 128 KiB in [`9049451`](https://github.com/sei-protocol/seth/commit/9049451dddc28b3c3010b70835c3af17fff08ec9) | Done; state the cap in specs | specs, Seth | n/a |
+| 26 | Native contract input cap below one SLH-DSA-SHAKE-192f signature | Medium, fixed | Raised to 128 KiB for the registry only | Done; state the cap in specs | specs, Seth | n/a |
 
 sei-chain needs no change for any row unless batching is also wanted in the
 Go node, in which case rows 1 to 3, 6, 7, 10 and 11 apply there as consensus
@@ -417,7 +424,7 @@ code and would then be Immunefi-relevant.
 >
 > **Pool policy (non-normative).** A node SHOULD admit a batch only whole, SHOULD place all members in one lane block, and SHOULD apply replacement rules R1 to R10 of the batching report: a replacement starts at a unit's first nonce, evicts the sender's queued tail, and raises both fee fields of every transaction by at least 10% over the highest evicted.
 >
-> **Algorithms.** `alg_id 0x04` is ML-DSA-87 (FIPS 204; public key 2,592 bytes, signature 4,627 bytes; `G_pq_verify = 130,000`). `alg_id 0x05` is SLH-DSA-SHA2-192f (FIPS 205; 48 and 35,664 bytes; `G_pq_verify = 3,400,000`). Both use the pure variant under context `SEI_SIP_5_V1`.
+> **Algorithms.** `alg_id 0x04` is ML-DSA-87 (FIPS 204; public key 2,592 bytes, signature 4,627 bytes; `G_pq_verify = 130,000`). `alg_id 0x06` is SLH-DSA-SHAKE-192f (FIPS 205; 48 and 35,664 bytes; `G_pq_verify = 4,700,000`). Both use the pure variant under context `SEI_SIP_5_V1`. `alg_id` 0x01, 0x02, 0x03 and 0x05 are retired and MUST NOT be assigned again.
 
 Open points the amendment must settle before it is final: the minimum
 `count`, whether DUAL
@@ -428,7 +435,7 @@ accounts may batch (row 17), and `MAX_BATCH` (row 12).
 1. The executor grouping fix [`bf2a090`](https://github.com/sei-protocol/seth/commit/bf2a0902d7528a2eb67152b08e38bdef7e03d516), if `pq-scale` lands at all.
 2. The RPC change [`efd134f`](https://github.com/sei-protocol/seth/commit/efd134fc203cb053444b0903ac0b83db5b26edc0): it also fixes forwarding followers refusing
    batches.
-3. ML-DSA-87 and SLH-DSA-SHA2-192f profiles [`9049451`](https://github.com/sei-protocol/seth/commit/9049451dddc28b3c3010b70835c3af17fff08ec9), independent of
+3. The ML-DSA-87 and SLH-DSA-SHAKE-192f scheme registry, independent of
    batching.
 
 ## How to reproduce

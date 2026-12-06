@@ -42,7 +42,7 @@ With `--data` the follower refuses to start if its state followed a different ge
 
 ### RPC
 
-`--rpc host:port` serves Ethereum JSON-RPC over HTTP and WebSocket from the executed state. With `--data` it also serves the blocks, transactions, receipts and logs it executed. `--forward URL` sends `eth_sendRawTransaction` on to that JSON-RPC server, typically a validator's EVM RPC, and passes back its answer; without it the follower takes no transactions unless it runs as a committee member.
+`--rpc host:port` serves Ethereum JSON-RPC over HTTP and WebSocket from the executed state. With `--data` it also serves the blocks, transactions, receipts and logs it executed. `--forward URL` sends `eth_sendRawTransaction` on to that JSON-RPC server, typically a validator's EVM RPC, and passes back its answer; without it the follower takes no transactions unless it runs as a committee member. `eth_getBlockReceipts` writes each block's receipts JSON once and serves it to every caller while the receipts held take at most `--receipts-mib N`, 256 MiB by default, dropping the oldest block first but always keeping the newest, even when it alone takes more.
 
 `--node-key FILE` takes the node key from a sei-tendermint `node_key.json` instead of `--data`/`node_key`, so the follower can stand in for a node named in `autobahn.json`.
 

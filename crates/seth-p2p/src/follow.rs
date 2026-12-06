@@ -115,6 +115,8 @@ pub struct Follower<E> {
     mux: Mux,
     epochs: E,
     qcs: Stream,
+    /// The GET_BLOCK stream slots of `mux` this follower's fetches take.
+    slots: Arc<Semaphore>,
     /// Peers asked for lane blocks alongside `mux`.
     others: Arc<[Other]>,
     /// Where a lane block is looked for before any peer is asked.
@@ -156,6 +158,7 @@ impl<E: Epochs> Follower<E> {
             mux,
             epochs,
             qcs,
+            slots: Arc::new(Semaphore::new(GET_BLOCK.concurrent as usize)),
             others: Arc::new([]),
             held: None,
             next,
@@ -251,7 +254,8 @@ impl<E: Epochs> Follower<E> {
     /// Starts fetching and verifying `road`'s lane blocks, asking `others`
     /// for any the peer lacks.
     fn fetch(&self, road: &Road) -> Fetch {
-        let (mux, others, index) = (self.mux.clone(), self.others.clone(), road.index());
+        let (mux, slots, index) = (self.mux.clone(), self.slots.clone(), road.index());
+        let others = self.others.clone();
         let wants = road.header_hashes.clone();
         let held = self.held.clone();
         // A full window of roads ahead is a follower catching up, on roads
@@ -285,7 +289,8 @@ impl<E: Epochs> Follower<E> {
                     .chain([None])
                     .chain(rest.map(Some))
                     .collect();
-                let (mux, others, held) = (mux.clone(), others.clone(), held.clone());
+                let (mux, slots) = (mux.clone(), slots.clone());
+                let (others, held) = (others.clone(), held.clone());
                 tasks.spawn(
                     async move {
                         let look = || async {
@@ -304,6 +309,10 @@ impl<E: Epochs> Follower<E> {
                             }
                             for peer in &order {
                                 let Some(i) = *peer else {
+                                    // Every call waiting for a stream wakes on each frame
+                                    // the connection carries, so only as many wait as can
+                                    // be served.
+                                    let _slot = slots.acquire().await.map_err(Error::other)?;
                                     if let Some(b) = get_block(&mux, index, offset as u64).await? {
                                         verify_block(&b, &want).map_err(invalid)?;
                                         return Ok::<_, Error>((offset, b));

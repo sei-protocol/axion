@@ -11,7 +11,7 @@ use k256::ecdsa::SigningKey;
 use seth_blockstm::{BlockStm, Interpreter};
 use seth_engine::{
     Engine, EngineError, Env, HookError, NativeCall, NativeOutcome, NativeState, Natives,
-    NoNatives, Sequential,
+    NoNatives, Sequential, MAX_INPUT,
 };
 use seth_executor::{
     execute_block_over, BlockError, BlockOutput, ChainSpec, FlatState, Row, Rows, SpecId,
@@ -313,6 +313,42 @@ fn run_undo(engine: &dyn Engine, natives: &Undo) -> (BlockOutput, FlatState) {
     let output =
         execute_block_over(engine, natives, &mut state, &|_| None, &block, &chain).expect("block");
     (output, state)
+}
+
+#[test]
+fn a_native_takes_no_more_input_than_the_limit() {
+    let key = SigningKey::from_slice(&[1; 32]).expect("key");
+    let (state, mut block) = case();
+    let call = |nonce, len| TxEip1559 {
+        chain_id: CHAIN_ID,
+        nonce,
+        max_priority_fee_per_gas: 0,
+        max_fee_per_gas: 7,
+        gas_limit: 1_000_000,
+        to: TxKind::Call(COUNTER),
+        value: U256::ZERO,
+        access_list: Default::default(),
+        input: Bytes::from(vec![0; len]),
+    };
+    block.txs = vec![
+        sign(&key, call(0, MAX_INPUT)),
+        sign(&key, call(1, MAX_INPUT + 1)),
+        sign(&key, call(2, 32 << 10)),
+    ];
+    let chain = ChainSpec {
+        chain_id: CHAIN_ID,
+        spec: SpecId::AMSTERDAM,
+    };
+    for engine in [&Sequential as &dyn Engine, &seth_engine::Evm2Sequential] {
+        let mut state = state.clone();
+        let output = execute_block_over(engine, &Counter, &mut state, &|_| None, &block, &chain)
+            .expect("block");
+        let ran: Vec<_> = output.receipts.iter().map(|r| r.status).collect();
+        assert_eq!(ran, [true, false, false]);
+        assert_eq!(output.receipts[1].gas_used, 1_000_000);
+    }
+    // What an existing native has always refused.
+    assert_eq!(MAX_INPUT, 20 << 10);
 }
 
 #[test]

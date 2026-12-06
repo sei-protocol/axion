@@ -137,6 +137,9 @@ pub struct RedbHistory {
     /// the furthest pruning the index may go: a crash brings back roads
     /// pruned since.
     durable_first: Mutex<Option<u64>>,
+    /// The first road the history holds, kept as its commits change it:
+    /// reading it from the roads loads the whole of that road.
+    first: Mutex<Option<u64>>,
 }
 
 pub type RedbStore = Split<RedbState, RedbHistory>;
@@ -157,7 +160,7 @@ impl RedbHistory {
         let tiers = tiers(span, largest);
         let first_tier = tiers.first().copied().unwrap_or(span);
         index_txs(&db, &index, span, first_tier, INDEX_BATCH)?;
-        let durable_first = Mutex::new(first_road(&db.begin_read()?)?);
+        let first = first_road(&db.begin_read()?)?;
         Ok(Self {
             db,
             index,
@@ -165,7 +168,8 @@ impl RedbHistory {
             tiers,
             step: MERGE_STEP,
             drop_keys: MERGED_DROP,
-            durable_first,
+            durable_first: Mutex::new(first),
+            first: Mutex::new(first),
         })
     }
 }
@@ -524,8 +528,9 @@ impl History for RedbHistory {
             }
         }
         let budget = PRUNE_PER_ROAD * roads.len().max(1) as u64;
-        let left = prune(&txn, keep_from, budget)?;
+        let (left, first) = prune(&txn, keep_from, budget)?;
         txn.commit()?;
+        *self.first.lock().unwrap_or_else(PoisonError::into_inner) = first;
         METRICS.record_bytes.fetch_add(bytes, Relaxed);
         METRICS.history_prune_roads.store(left, Relaxed);
         Ok(())
@@ -613,7 +618,7 @@ impl History for RedbHistory {
     }
 
     fn first(&self) -> Result<Option<u64>> {
-        first_road(&self.db.begin_read()?)
+        Ok(*self.first.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>> {
@@ -711,8 +716,8 @@ fn open<K: redb::Key + 'static, V: redb::Value + 'static>(
 /// transactions' index.
 /// Drops at most `limit` of the roads before `from`, oldest first, and the
 /// index tables all of whose roads are gone. Returns how many roads before
-/// `from` are left.
-fn prune(txn: &redb::WriteTransaction, from: u64, limit: u64) -> Result<u64> {
+/// `from` are left, and the first road left.
+fn prune(txn: &redb::WriteTransaction, from: u64, limit: u64) -> Result<(u64, Option<u64>)> {
     let mut roads = txn.open_table(ROADS)?;
     let mut hashes = txn.open_table(BLOCK_HASHES)?;
     let mut road_txs = txn.open_table(ROAD_TXS)?;
@@ -725,9 +730,8 @@ fn prune(txn: &redb::WriteTransaction, from: u64, limit: u64) -> Result<u64> {
         hashes.remove(history::hash_of(road.value())?.as_slice())?;
         road_txs.remove(number)?;
     }
-    let kept = roads
-        .first()?
-        .map_or(from, |(number, _)| number.value().min(from));
+    let first = roads.first()?.map(|(number, _)| number.value());
+    let kept = first.map_or(from, |first| first.min(from));
     // An older follower's index tables go as their roads do, the last of
     // them once every road it indexed is gone.
     let names: Vec<String> = txn.list_tables()?.map(|t| t.name().to_string()).collect();
@@ -744,7 +748,7 @@ fn prune(txn: &redb::WriteTransaction, from: u64, limit: u64) -> Result<u64> {
             }
         }
     }
-    Ok(from - kept)
+    Ok((from - kept, first))
 }
 
 /// Drops the index tables of pruned roads: a table goes once the next one
@@ -1895,6 +1899,7 @@ mod tests {
             step: MERGE_STEP,
             drop_keys: MERGED_DROP,
             durable_first: Mutex::default(),
+            first: Mutex::default(),
         };
         finds_indexed(&history, UNINDEXED, until);
         drop(history);

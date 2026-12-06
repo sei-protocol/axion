@@ -422,9 +422,9 @@ fn is_pq(raw: &[u8]) -> bool {
 /// implementation. Its signature is a placeholder nothing recovers.
 ///
 /// A `PQAuthTx` keeps its call, and the engines add
-/// [`DecodedTx::surcharge`] to its intrinsic gas. The other two become a call from the payer to the registry carrying
-/// `raw`, which the registry decodes and applies; calldata gas stands for
-/// `G_auth_byte`.
+/// [`DecodedTx::surcharge`] to its intrinsic gas. The other two become a
+/// call from the payer to the registry carrying `raw`, which the registry
+/// decodes and applies; calldata gas stands for `G_auth_byte`.
 fn stand_in(pq: &PqTx, raw: &[u8], hash: B256) -> TxEnvelope {
     let fees = pq.fees();
     let (to, value, input, access_list) = match pq {

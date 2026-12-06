@@ -829,11 +829,7 @@ fn the_slh_dsa_profile_binds_rotates_both_ways_and_outlives_the_cutoff() {
 fn ran(txs: &[Vec<u8>], output: &BlockOutput) -> Vec<bool> {
     assert_eq!(output.receipts.len() + output.rejected.len(), txs.len());
     for rejected in &output.rejected {
-        assert!(
-            matches!(rejected.refusal, Refusal::Unauthorized(_)),
-            "{:?}",
-            rejected.refusal
-        );
+        assert!(matches!(rejected.refusal, Refusal::Unauthorized(_)));
     }
     txs.iter()
         .map(|tx| {

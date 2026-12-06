@@ -763,8 +763,9 @@ fn the_slh_dsa_profile_binds_rotates_both_ways_and_outlives_the_cutoff() {
     assert_eq!(binding.key_hash, keccak256(slh2.public()).0);
     let word = |i| chain.slot()(seth_sip5::state::slot(me, i)).unwrap();
     let stored = [word(2), word(3)].map(|w| w.to_be_bytes::<32>()).concat();
-    assert_eq!(stored[..48], slh2.public()[..]);
-    assert_eq!((&stored[48..], word(4)), (&[0; 16][..], U256::ZERO));
+    let len = slh2.public().len();
+    assert_eq!(stored[..len], slh2.public()[..]);
+    assert!(stored[len..].iter().all(|b| *b == 0) && word(4).is_zero());
     assert_eq!(
         chain.run(pq_transfer(me, &ml, None, 5, other)),
         Ran::Unauthorized

@@ -41,7 +41,7 @@ fn ml_dsa() -> Vec<Scheme> {
     let mut out = vec![
         Scheme {
             name: "ml-dsa-87/fips204",
-            library: "fips204 0.4.6, portable Rust, key parsed per verify (Seth today)",
+            library: "fips204 0.4.6, portable Rust, key parsed per verify",
             standard: "FIPS 204",
             public: 2592,
             sign: fips_sign(sk.clone()),
@@ -80,7 +80,7 @@ fn ml_dsa() -> Vec<Scheme> {
         assert_eq!(sign(&[1; 32]), (out[0].sign)(&[1; 32]));
         out.push(Scheme {
             name: "ml-dsa-87/libcrux",
-            library: "libcrux-ml-dsa 0.0.12, verified Rust, AVX2 or NEON chosen at run time",
+            library: "libcrux-ml-dsa 0.0.12, verified Rust, AVX2 or NEON chosen at run time (Seth today)",
             standard: "FIPS 204",
             public: 2592,
             sign: Box::new(sign),

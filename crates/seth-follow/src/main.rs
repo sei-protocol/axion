@@ -1243,7 +1243,7 @@ impl seth_rpc::Chain for Chain {
 
     fn block_by_hash(&self, hash: &[u8; 32]) -> Option<BlockRef<'_>> {
         match &self.head {
-            Some(head) if head.hash == *hash => Some(BlockRef::Borrowed(head)),
+            Some(head) if head.hash == *hash => Some(BlockRef::Shared(head.clone())),
             _ => self
                 .recent(|recorder| recorder.road_by_hash(hash))
                 .or_else(|| self.history(Named::Hash(*hash))),
@@ -1258,7 +1258,7 @@ impl seth_rpc::Chain for Chain {
         }
         let recent = self.recorder.as_ref().and_then(|r| r.tx(hash));
         if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
-            return Some((BlockRef::from(road), index));
+            return Some((BlockRef::Shared(road), index));
         }
         let found = self.store.as_ref()?.tx(hash);
         let (road, index) = found.unwrap_or_else(fail_read)?;
@@ -1367,9 +1367,9 @@ impl Chain {
     }
 
     /// A road up to the head still waiting to be recorded.
-    fn recent(&self, find: impl FnOnce(&Recorder) -> Option<Road>) -> Option<BlockRef<'_>> {
+    fn recent(&self, find: impl FnOnce(&Recorder) -> Option<Arc<Road>>) -> Option<BlockRef<'_>> {
         let road = find(self.recorder.as_deref()?)?;
-        (road.number < self.next).then_some(BlockRef::from(road))
+        (road.number < self.next).then_some(BlockRef::Shared(road))
     }
 
     /// The recorded road `named`, if it is up to the head. Roads past the

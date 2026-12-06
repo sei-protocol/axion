@@ -413,7 +413,9 @@ impl<C: Chain> Rpc<C> {
     /// Holds the receipts JSON of recent blocks while it takes at most
     /// `max_bytes`, dropping the oldest held first.
     pub fn hold_receipts(&self, max_bytes: usize) {
-        self.receipts().max_bytes = max_bytes;
+        let mut receipts = self.receipts();
+        receipts.max_bytes = max_bytes;
+        receipts.trim();
     }
 
     fn receipts(&self) -> MutexGuard<'_, Receipts> {

@@ -21,18 +21,22 @@ pub const BATCH_TTL: Duration = Duration::from_secs(600);
 
 /// A batch as it was sent.
 pub struct Sent {
-    /// Each transaction as it goes in a block, in nonce order.
+    /// Each transaction as it goes in a block: in nonce order, or in the
+    /// order its relayer signed.
     pub raws: Vec<Vec<u8>>,
     /// Their hashes.
     pub hashes: Vec<[u8; 32]>,
-    pub sender: [u8; 20],
-    pub first_nonce: u64,
+    /// The sender and nonce of each.
+    pub members: Vec<([u8; 20], u64)>,
+    /// The relayer that signed for the senders, if they are not one sender
+    /// that signed for itself.
+    pub relayer: Option<[u8; 20]>,
     at: Instant,
 }
 
 impl Sent {
-    /// The transactions of the envelope `raw`, if it is one whole batch of
-    /// one sender, each of which decodes.
+    /// The transactions of the envelope `raw`, if it is one whole batch,
+    /// each of which decodes.
     pub fn decode(raw: &[u8]) -> Result<Self, String> {
         let raws = seth_sip5::tx::decode_batch(raw).ok_or("not a batch of transactions")?;
         let txs = raws.iter().map(|raw| super::served(raw));
@@ -43,8 +47,11 @@ impl Sent {
         Ok(Self {
             hashes: raws.iter().map(|raw| keccak256(raw).0).collect(),
             raws,
-            sender: txs[0].sender,
-            first_nonce: txs[0].nonce(),
+            members: txs.iter().map(|tx| (tx.sender, tx.nonce())).collect(),
+            relayer: match seth_evm_tx::batch_of(&txs[0]) {
+                Some((relayer, .., true)) => Some(relayer.into_array()),
+                _ => None,
+            },
             at: Instant::now(),
         })
     }

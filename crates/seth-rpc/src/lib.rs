@@ -1170,7 +1170,7 @@ async fn send_batch<C: Chain>(
             if let Some(refusal) = refusal {
                 return Err(failed(refusal));
             }
-            let asked = rpc.ask_owner(&sent.sender, "eth_sendRawTransaction", send);
+            let asked = rpc.ask_owner(&sent.members[0].0, "eth_sendRawTransaction", send);
             match (asked.await, &rpc.admission) {
                 (Some(answer), _) => answer?,
                 (None, Some(admission)) => {
@@ -1212,33 +1212,39 @@ fn pending_member<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Option<DecodedTx> {
     served(&sent.raws[at]).ok()
 }
 
-/// A remembered batch: each transaction's hash and where it stands. One a
-/// block holds is `included`; one whose nonce its sender has used without
-/// it is `replaced`, as is every one of a batch that ran in part, which
-/// cannot be; one sent longer ago than [`batches::BATCH_TTL`] is `dropped`;
-/// any other is `pending`.
+/// A remembered batch: each transaction's hash, sender and nonce, and where
+/// it stands. One a block holds is `included`; one whose nonce its sender
+/// has used without it is `replaced`, as is every one of a sender's own
+/// batch that ran in part, which cannot be; one sent longer ago than
+/// [`batches::BATCH_TTL`] is `dropped`; any other is `pending`.
+///
+/// A relayed batch names its `relayer`, and has no `from` or `firstNonce`:
+/// its senders are many.
 fn batch_json(node: &dyn Chain, sent: &Sent) -> Value {
-    let nonce = node.state().nonce(&sent.sender).unwrap_or(0);
-    let members: Vec<Value> = (sent.hashes.iter().zip(sent.first_nonce..))
-        .map(|(hash, at)| {
+    let members: Vec<Value> = (sent.hashes.iter().zip(&sent.members))
+        .map(|(hash, (sender, at))| {
             let included = node.transaction(hash).map(|(block, _)| block.number);
             let status = match included {
                 Some(_) => "included",
-                None if nonce > at => "replaced",
+                None if node.state().nonce(sender).unwrap_or(0) > *at => "replaced",
                 None if sent.expired() => "dropped",
                 None => "pending",
             };
             json!({
                 "hash": data(hash),
-                "nonce": quantity(at),
+                "from": data(sender),
+                "nonce": quantity(*at),
                 "status": status,
                 "blockNumber": included.map(quantity),
             })
         })
         .collect();
+    let (sender, first_nonce) = sent.members[0];
+    let own = sent.relayer.is_none();
     json!({
-        "from": data(&sent.sender),
-        "firstNonce": quantity(sent.first_nonce),
+        "from": own.then(|| data(&sender)),
+        "firstNonce": own.then(|| quantity(first_nonce)),
+        "relayer": sent.relayer.map(|relayer| data(&relayer)),
         "count": quantity(sent.hashes.len()),
         "leader": data(&sent.hashes[0]),
         "transactions": members,

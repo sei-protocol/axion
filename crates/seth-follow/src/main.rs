@@ -1273,7 +1273,7 @@ impl seth_rpc::Chain for Chain {
         }
         let recent = self.recorder.as_ref().and_then(|r| r.tx(hash));
         if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
-            return Some(Lookup::Held(BlockRef::from(road), index));
+            return Some(Lookup::Held(BlockRef::Shared(road), index));
         }
         let (stored, earliest) = (self.stored()?, seth_rpc::Chain::earliest(self));
         let hash = *hash;

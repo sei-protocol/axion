@@ -7,7 +7,7 @@ use alloy_primitives::{Address, Bytes, TxKind, U256};
 use serde_json::{json, Value};
 use seth_pq::account::Key;
 use seth_sip5::tx::{batch_message, decode_batch, encode_batch, sign_batch, Fees, PqAuthTx, Tx};
-use seth_sip5::{ML_DSA_44, SLH_DSA_SHA2_128S};
+use seth_sip5::{ML_DSA_87, SCHEMES};
 
 /// An ERC-20 transfer's calldata length.
 const CALLDATA: usize = 68;
@@ -49,7 +49,7 @@ fn median_us(runs: usize, mut f: impl FnMut()) -> f64 {
 }
 
 fn row(key: &Key, name: &str, count: u64) -> Value {
-    let runs = if key.alg() == ML_DSA_44 { 50 } else { 3 };
+    let runs = if key.alg() == ML_DSA_87 { 50 } else { 3 };
     let public = key.public();
     let sign = |txs: &mut Vec<PqAuthTx>| {
         if count == 1 {
@@ -108,13 +108,10 @@ fn row(key: &Key, name: &str, count: u64) -> Value {
 }
 
 pub fn rows() -> Vec<Value> {
-    let schemes = [
-        (ML_DSA_44, "ml-dsa-44"),
-        (SLH_DSA_SHA2_128S, "slh-dsa-sha2-128s"),
-    ];
     let mut rows = Vec::new();
-    for (alg, name) in schemes {
-        let key = Key::from_seed(alg, &[7; 32]).expect("a known algorithm");
+    for scheme in SCHEMES {
+        let name = scheme.name;
+        let key = Key::from_seed(scheme.id, &[7; 32]).expect("a known algorithm");
         for count in [1, 2, 4, 8, 16, 32, 64, 128, 256] {
             eprintln!("{name} x{count}");
             rows.push(row(&key, name, count));

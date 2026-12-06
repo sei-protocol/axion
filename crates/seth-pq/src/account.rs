@@ -1,35 +1,86 @@
-//! SIP-5 account signature profiles. Every operation is the pure variant
+//! SIP-5 account signature schemes. Every operation is the pure variant
 //! under [`CONTEXT`]; a key or signature of any other length is refused
 //! before any cryptographic work.
 
-use fips204::ml_dsa_44;
+use fips204::ml_dsa_87;
 use fips204::traits::{KeyGen as _, SerDes as _, Signer as _};
-use fn_dsa::{
-    KeyPairGenerator as _, SigningKey as _, VerifyingKey as _, FN_DSA_LOGN_512, HASH_ID_RAW,
-};
-use sha2::{Digest as _, Sha256};
-use slh_dsa::Sha2_128s;
-use std::sync::Mutex;
+use slh_dsa::Shake192f;
 
 /// SIP-5 `SIP5_ML_DSA_CONTEXT`. PIN: also `PQ_TX_CONTEXT`, which SIP-5 uses
-/// without defining, and the context of the SLH-DSA profile.
+/// without defining, and the context of the SLH-DSA scheme.
 pub const CONTEXT: &[u8] = b"SEI_SIP_5_V1";
 
-/// SIP-5 `ML_DSA_44_ID`.
-pub const ML_DSA_44: u8 = 0x01;
-/// PIN: SLH-DSA-SHA2-128s, the hash-based profile SIP-5 leaves room for.
-pub const SLH_DSA_SHA2_128S: u8 = 0x02;
-/// PIN: FN-DSA-512 as the `fn-dsa` crate drafts it, ahead of FIPS 206: the
-/// padded 666-byte signature, over the raw message under [`CONTEXT`].
-pub const FN_DSA_512: u8 = 0x03;
+/// PIN: ML-DSA-87 of FIPS 204, the signature CNSA 2.0 names, at category 5.
+pub const ML_DSA_87: u8 = 0x04;
+/// PIN: SLH-DSA-SHAKE-192f of FIPS 205, the hash-based backup, at
+/// category 3.
+pub const SLH_DSA_SHAKE_192F: u8 = 0x06;
 
-/// The exact public key and signature lengths of `alg`, if it is a profile.
+/// Identifiers that named a scheme once and name none now: ML-DSA-44,
+/// SLH-DSA-SHA2-128s, FN-DSA-512 and SLH-DSA-SHA2-192f. No scheme takes one
+/// again, so a signature made under an old one can never pass for a new.
+pub const RETIRED: [u8; 4] = [0x01, 0x02, 0x03, 0x05];
+
+/// What the protocol needs to know of an account scheme.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Scheme {
+    /// SIP-5 `alg_id`.
+    pub id: u8,
+    pub name: &'static str,
+    pub public_len: usize,
+    pub signature_len: usize,
+    /// SIP-5 `G_pq_verify`. PIN: 50,000 for each 44 microseconds a
+    /// verification was measured to take.
+    pub verify_gas: u64,
+}
+
+/// Every account scheme, the one place that states a length or a price.
+pub const SCHEMES: &[Scheme] = &[
+    Scheme {
+        id: ML_DSA_87,
+        name: "ML-DSA-87",
+        public_len: 2592,
+        signature_len: 4627,
+        verify_gas: 130_000,
+    },
+    Scheme {
+        id: SLH_DSA_SHAKE_192F,
+        name: "SLH-DSA-SHAKE-192f",
+        public_len: 48,
+        signature_len: 35_664,
+        verify_gas: 4_700_000,
+    },
+];
+
+/// The longest signature of any scheme.
+pub const MAX_SIGNATURE: usize = {
+    let (mut longest, mut i) = (0, 0);
+    while i < SCHEMES.len() {
+        if SCHEMES[i].signature_len > longest {
+            longest = SCHEMES[i].signature_len;
+        }
+        i += 1;
+    }
+    longest
+};
+
+/// The scheme `alg` names, if any.
+pub const fn scheme(alg: u8) -> Option<&'static Scheme> {
+    let mut i = 0;
+    while i < SCHEMES.len() {
+        if SCHEMES[i].id == alg {
+            return Some(&SCHEMES[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The exact public key and signature lengths of `alg`, if it is a scheme.
 pub const fn lengths(alg: u8) -> Option<(usize, usize)> {
-    match alg {
-        ML_DSA_44 => Some((1312, 2420)),
-        SLH_DSA_SHA2_128S => Some((32, 7856)),
-        FN_DSA_512 => Some((897, 666)),
-        _ => None,
+    match scheme(alg) {
+        Some(scheme) => Some((scheme.public_len, scheme.signature_len)),
+        None => None,
     }
 }
 
@@ -39,79 +90,46 @@ pub fn verify(alg: u8, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         return false;
     }
     match alg {
-        ML_DSA_44 => {
+        ML_DSA_87 => {
             // libcrux verifies in under half the time fips204 takes, with
             // AVX2 or NEON where the processor has it.
-            use libcrux_ml_dsa::ml_dsa_44::{verify, MLDSA44Signature, MLDSA44VerificationKey};
-            let (Ok(pk), Ok(sig)) = (<[u8; 1312]>::try_from(pk), <[u8; 2420]>::try_from(sig))
-            else {
+            use libcrux_ml_dsa::ml_dsa_87::{verify, MLDSA87Signature, MLDSA87VerificationKey};
+            let (Ok(pk), Ok(sig)) = (pk.try_into(), sig.try_into()) else {
                 return false;
             };
-            let (pk, sig) = (MLDSA44VerificationKey::new(pk), MLDSA44Signature::new(sig));
+            let (pk, sig) = (MLDSA87VerificationKey::new(pk), MLDSA87Signature::new(sig));
             verify(&pk, msg, CONTEXT, &sig).is_ok()
         }
-        SLH_DSA_SHA2_128S => {
+        SLH_DSA_SHAKE_192F => {
             let (Ok(pk), Ok(sig)) = (
-                slh_dsa::VerifyingKey::<Sha2_128s>::try_from(pk),
-                slh_dsa::Signature::<Sha2_128s>::try_from(sig),
+                slh_dsa::VerifyingKey::<Shake192f>::try_from(pk),
+                slh_dsa::Signature::<Shake192f>::try_from(sig),
             ) else {
                 return false;
             };
             pk.try_verify_with_context(msg, CONTEXT, &sig).is_ok()
         }
-        FN_DSA_512 => fn_dsa::VerifyingKeyStandard::decode(pk)
-            .is_some_and(|pk| pk.verify(sig, &fn_dsa::DomainContext(CONTEXT), &HASH_ID_RAW, msg)),
         _ => false,
-    }
-}
-
-/// SHA-256 of a seed and a counter: the randomness FN-DSA takes, made
-/// repeatable so that a key signs a message the same way each time.
-struct Stream([u8; 32], u64);
-
-impl rand_core::CryptoRng for Stream {}
-impl rand_core::RngCore for Stream {
-    fn next_u32(&mut self) -> u32 {
-        self.next_u64() as u32
-    }
-    fn next_u64(&mut self) -> u64 {
-        let mut b = [0; 8];
-        self.fill_bytes(&mut b);
-        u64::from_be_bytes(b)
-    }
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        for chunk in dest.chunks_mut(32) {
-            self.1 += 1;
-            let block = Sha256::new()
-                .chain_update(self.0)
-                .chain_update(self.1.to_be_bytes());
-            chunk.copy_from_slice(&block.finalize()[..chunk.len()]);
-        }
-    }
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
-        self.fill_bytes(dest);
-        Ok(())
     }
 }
 
 /// An account signing key, for tests and the load generator.
 pub enum Key {
-    MlDsa44(Box<ml_dsa_44::PrivateKey>, Vec<u8>),
-    Slh128s(Box<slh_dsa::SigningKey<Sha2_128s>>),
-    FnDsa512(Mutex<Box<fn_dsa::SigningKeyStandard>>, Vec<u8>, [u8; 32]),
+    MlDsa87(Box<ml_dsa_87::PrivateKey>, Vec<u8>),
+    Shake192f(Box<slh_dsa::SigningKey<Shake192f>>),
 }
 
 impl Key {
     /// The key `seed` determines under `alg`, or `None` for an unknown `alg`.
     pub fn from_seed(alg: u8, seed: &[u8; 32]) -> Option<Self> {
         match alg {
-            ML_DSA_44 => {
-                let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(seed);
-                Some(Self::MlDsa44(Box::new(sk), pk.into_bytes().to_vec()))
+            ML_DSA_87 => {
+                let (pk, sk) = ml_dsa_87::KG::keygen_from_seed(seed);
+                Some(Self::MlDsa87(Box::new(sk), pk.into_bytes().to_vec()))
             }
-            SLH_DSA_SHA2_128S => {
-                let part = |l: &[u8]| crate::expand(seed, l, 16);
-                Some(Self::Slh128s(Box::new(
+            SLH_DSA_SHAKE_192F => {
+                let part = |l: &[u8]| crate::expand(seed, l, 24);
+                Some(Self::Shake192f(Box::new(
                     slh_dsa::SigningKey::slh_keygen_internal(
                         &part(b"sk_seed"),
                         &part(b"sk_prf"),
@@ -119,35 +137,22 @@ impl Key {
                     ),
                 )))
             }
-            FN_DSA_512 => {
-                let mut sk = [0; fn_dsa::sign_key_size(FN_DSA_LOGN_512)];
-                let mut pk = vec![0; fn_dsa::vrfy_key_size(FN_DSA_LOGN_512)];
-                fn_dsa::KeyPairGeneratorStandard::default().keygen(
-                    FN_DSA_LOGN_512,
-                    &mut Stream(*seed, 0),
-                    &mut sk,
-                    &mut pk,
-                );
-                let sk = fn_dsa::SigningKeyStandard::decode(&sk)?;
-                Some(Self::FnDsa512(Mutex::new(Box::new(sk)), pk, *seed))
-            }
             _ => None,
         }
     }
 
     pub fn alg(&self) -> u8 {
         match self {
-            Self::MlDsa44(..) => ML_DSA_44,
-            Self::Slh128s(_) => SLH_DSA_SHA2_128S,
-            Self::FnDsa512(..) => FN_DSA_512,
+            Self::MlDsa87(..) => ML_DSA_87,
+            Self::Shake192f(_) => SLH_DSA_SHAKE_192F,
         }
     }
 
     pub fn public(&self) -> Vec<u8> {
         match self {
-            Self::MlDsa44(_, pk) | Self::FnDsa512(_, pk, _) => pk.clone(),
-            Self::Slh128s(sk) => {
-                let vk: &slh_dsa::VerifyingKey<Sha2_128s> = (**sk).as_ref();
+            Self::MlDsa87(_, pk) => pk.clone(),
+            Self::Shake192f(sk) => {
+                let vk: &slh_dsa::VerifyingKey<Shake192f> = (**sk).as_ref();
                 vk.to_vec()
             }
         }
@@ -156,31 +161,14 @@ impl Key {
     /// The deterministic signature over `msg`.
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
         match self {
-            Self::MlDsa44(sk, _) => sk
+            Self::MlDsa87(sk, _) => sk
                 .try_sign_with_seed(&[0; 32], msg, CONTEXT)
                 .expect("the context is under 256 bytes")
                 .to_vec(),
-            Self::Slh128s(sk) => sk
+            Self::Shake192f(sk) => sk
                 .try_sign_with_context(msg, CONTEXT, None)
                 .expect("the context is under 256 bytes")
                 .to_vec(),
-            Self::FnDsa512(sk, _, seed) => {
-                let mut sig = vec![0; fn_dsa::signature_size(FN_DSA_LOGN_512)];
-                let salt = Sha256::new()
-                    .chain_update(seed)
-                    .chain_update(msg)
-                    .finalize();
-                let mut sk = sk.lock().unwrap_or_else(|e| e.into_inner());
-                let ctx = fn_dsa::DomainContext(CONTEXT);
-                sk.sign(
-                    &mut Stream(salt.into(), 0),
-                    &ctx,
-                    &HASH_ID_RAW,
-                    msg,
-                    &mut sig,
-                );
-                sig
-            }
         }
     }
 }
@@ -190,30 +178,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_profile_signs_and_verifies_at_its_exact_lengths() {
-        for alg in [ML_DSA_44, SLH_DSA_SHA2_128S, FN_DSA_512] {
+    fn each_scheme_signs_and_verifies_at_its_exact_lengths() {
+        for scheme in SCHEMES {
+            let alg = scheme.id;
             let key = Key::from_seed(alg, &[7; 32]).unwrap();
             let (pk, sig) = (key.public(), key.sign(&[1; 32]));
             assert_eq!(lengths(alg), Some((pk.len(), sig.len())));
             assert!(verify(alg, &pk, &[1; 32], &sig));
             assert!(!verify(alg, &pk, &[2; 32], &sig));
             assert!(!verify(alg, &pk, &[1; 32], &sig[1..]));
-            assert!(!verify(alg ^ 3, &pk, &[1; 32], &sig));
             let mut bad = sig.clone();
             bad[40] ^= 1;
             assert!(!verify(alg, &pk, &[1; 32], &bad));
+            for other in SCHEMES.iter().filter(|other| other.id != alg) {
+                assert!(!verify(other.id, &pk, &[1; 32], &sig));
+            }
         }
-        assert!(Key::from_seed(4, &[7; 32]).is_none());
+    }
+
+    #[test]
+    fn a_retired_identifier_names_no_scheme() {
+        for alg in RETIRED {
+            assert_eq!(scheme(alg), None);
+            assert!(Key::from_seed(alg, &[7; 32]).is_none());
+            assert!(!verify(alg, &[0; 2592], &[1; 32], &[0; 4627]));
+        }
+        let ids: Vec<u8> = SCHEMES.iter().map(|s| s.id).collect();
+        assert!(ids.is_sorted_by(|a, b| a < b));
+        assert_eq!(MAX_SIGNATURE, 35_664);
     }
 
     /// AWS-LC verifies only under the empty context, so a SIP-5 signature
     /// must not verify there: the context is bound.
     #[test]
-    fn the_ml_dsa_profile_binds_the_sip5_context() {
+    fn the_ml_dsa_scheme_binds_the_sip5_context() {
         use aws_lc_rs::signature::UnparsedPublicKey;
-        use aws_lc_rs::signature::ML_DSA_44 as AWS;
-        let key = Key::from_seed(ML_DSA_44, &[9; 32]).unwrap();
-        let Key::MlDsa44(sk, pk) = &key else {
+        use aws_lc_rs::signature::ML_DSA_87 as AWS;
+        let key = Key::from_seed(ML_DSA_87, &[9; 32]).unwrap();
+        let Key::MlDsa87(sk, pk) = &key else {
             unreachable!()
         };
         let aws = UnparsedPublicKey::new(&AWS, pk);
@@ -225,10 +227,10 @@ mod tests {
     /// The two unaudited SLH-DSA crates agree on keys and signatures.
     #[test]
     fn slh_dsa_agrees_with_fips205() {
-        use fips205::slh_dsa_sha2_128s as other;
+        use fips205::slh_dsa_shake_192f as other;
         use fips205::traits::{SerDes as _, Signer as _, Verifier as _};
-        let key = Key::from_seed(SLH_DSA_SHA2_128S, &[5; 32]).unwrap();
-        let Key::Slh128s(sk) = &key else {
+        let key = Key::from_seed(SLH_DSA_SHAKE_192F, &[5; 32]).unwrap();
+        let Key::Shake192f(sk) = &key else {
             unreachable!()
         };
         let (pk, sig) = (key.public(), key.sign(&[3; 32]));
@@ -237,6 +239,6 @@ mod tests {
         let other_sk = other::PrivateKey::try_from_bytes(&sk.to_vec().try_into().unwrap()).unwrap();
         let other_sig = other_sk.try_sign(&[3; 32], CONTEXT, false).unwrap();
         assert_eq!(&other_sig[..], &sig[..]);
-        assert!(verify(SLH_DSA_SHA2_128S, &pk, &[3; 32], &other_sig));
+        assert!(verify(SLH_DSA_SHAKE_192F, &pk, &[3; 32], &other_sig));
     }
 }

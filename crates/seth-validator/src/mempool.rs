@@ -4,6 +4,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::time::SystemTime;
 
 use alloy_primitives::U256;
@@ -144,6 +145,22 @@ struct Pending {
     /// The cost of the transactions from `first`, and of those finalised
     /// but not yet seen executed.
     owed: U256,
+    /// The sender's transactions in the queue, by ascending nonce, so that
+    /// sending one again or replacing them does not read the whole queue.
+    queued: VecDeque<Queued>,
+}
+
+/// What a replacement needs of a queued transaction.
+struct Queued {
+    nonce: u64,
+    /// Whether it starts a batch or is in none.
+    starts: bool,
+    fees: Fees,
+    cost: U256,
+    /// Its bytes, hashed with the pool's key.
+    print: u64,
+    /// Whether a relayer signed it in a batch.
+    relayed: bool,
 }
 
 /// What a sender's transaction taking a nonce below `below` must offer: a
@@ -173,6 +190,19 @@ fn live(
         return None;
     }
     Some((floor.below, floor.fees))
+}
+
+impl Queued {
+    fn of(tx: &Tx, prints: &RandomState) -> Self {
+        Self {
+            nonce: tx.nonce,
+            starts: tx.batch.before == 0,
+            fees: tx.fees,
+            cost: U256::from_be_bytes(tx.cost),
+            print: prints.hash_one(&tx.raw),
+            relayed: tx.batch.relayer.is_some(),
+        }
+    }
 }
 
 /// A transaction held until its sender's nonces below it arrive.
@@ -226,6 +256,9 @@ pub struct Mempool {
     executed_below: u64,
     /// The queued transactions replacements have taken out.
     replaced: u64,
+    /// Keys the hash of a queued transaction's bytes, so that no sender can
+    /// make two transactions that hash alike.
+    prints: RandomState,
 }
 
 impl Mempool {
@@ -246,6 +279,7 @@ impl Mempool {
             runs: 0,
             executed_below: 0,
             replaced: 0,
+            prints: RandomState::new(),
         }
     }
 
@@ -464,6 +498,8 @@ impl Mempool {
                 (below, fees) = (below.max(floor.below), fees.max(floor.fees));
             }
             (p.next, p.owed) = (next, owed);
+            p.queued
+                .truncate(p.queued.partition_point(|q| q.nonce < next));
             let until = self.executed_below + HELD_ROADS;
             self.floors.insert(sender, Floor { below, fees, until });
         }
@@ -550,11 +586,13 @@ impl Mempool {
                 next: tx.nonce,
                 id: self.runs,
                 owed: U256::ZERO,
+                queued: VecDeque::new(),
             }
         });
         self.ids += 1;
         p.next += 1;
         p.owed = want;
+        p.queued.push_back(Queued::of(&tx, &self.prints));
         self.queue.push_back(tx);
         Ok(())
     }
@@ -578,30 +616,30 @@ impl Mempool {
     #[inline(never)]
     fn replace(&mut self, txs: Vec<Tx>, executed: u64, balance: U256) -> Result<(), Refused> {
         let (sender, first) = (txs[0].sender, txs[0].nonce);
-        let (next, owed) = match self.pending.get(&sender) {
-            Some(p) => (p.next, p.owed),
-            None => return Err(Refused::Nonce { want: executed }),
+        let Some(p) = self.pending.get(&sender) else {
+            return Err(Refused::Nonce { want: executed });
         };
-        let floor = live(&mut self.floors, &sender, executed);
+        let (next, owed) = (p.next, p.owed);
         if first < executed {
             return Err(Refused::Nonce { want: next });
         }
-        let mine = |tx: &&Tx| tx.sender == sender && tx.nonce >= first;
         let (mut goes, mut cost, mut least) = (0, U256::ZERO, Fees::default());
         let (mut starts, mut same) = (None, 0);
-        for tx in self.queue.iter().filter(mine) {
-            if tx.batch.relayer.is_some() {
+        for queued in p.queued.iter().rev().take_while(|q| q.nonce >= first) {
+            if queued.relayed {
                 return Err(Refused::Relayed);
             }
-            if tx.nonce == first {
-                starts = Some(tx.batch.before == 0);
+            if queued.nonce == first {
+                starts = Some(queued.starts);
             }
-            let again = txs.get((tx.nonce - first) as usize);
-            same += usize::from(again.is_some_and(|again| again.raw == tx.raw));
+            let again = txs.get((queued.nonce - first) as usize);
+            let again = again.map(|again| self.prints.hash_one(&again.raw));
+            same += usize::from(again == Some(queued.print));
             goes += 1;
-            cost = cost.saturating_add(U256::from_be_bytes(tx.cost));
-            least = least.max(tx.fees);
+            cost = cost.saturating_add(queued.cost);
+            least = least.max(queued.fees);
         }
+        let floor = live(&mut self.floors, &sender, executed);
         match starts {
             // The rest of the sender's transactions are in lane blocks too.
             None => return Err(Refused::Sealed),
@@ -639,10 +677,12 @@ impl Mempool {
         if self.queue.len() - goes + txs.len() > self.capacity || floors >= self.capacity {
             return Err(Refused::Full);
         }
-        self.queue.retain(|tx| !mine(&tx));
+        self.queue
+            .retain(|tx| tx.sender != sender || tx.nonce < first);
         let p = self.pending.get_mut(&sender).expect("looked up above");
         p.owed = p.owed.saturating_sub(cost);
         p.next = first;
+        p.queued.truncate(p.queued.len() - goes);
         let floor = Floor {
             below: next.max(floor.map_or(0, |f| f.0)),
             fees: least,
@@ -879,6 +919,7 @@ impl Mempool {
             } = restart;
             txs.sort_unstable_by_key(|tx| tx.nonce);
             let (mut next, mut owed) = (executed, U256::ZERO);
+            let mut queued = VecDeque::new();
             // The cost of the batch being requeued, which is dropped whole
             // if not all of it follows.
             let mut part = U256::ZERO;
@@ -904,6 +945,7 @@ impl Mempool {
                     0 => U256::ZERO,
                     _ => part + U256::from_be_bytes(tx.cost),
                 };
+                queued.push_back(Queued::of(&tx, &self.prints));
                 front.push(tx);
             }
             while front
@@ -911,6 +953,7 @@ impl Mempool {
                 .is_some_and(|tx| tx.sender == sender && tx.batch.after > 0)
             {
                 front.pop();
+                queued.pop_back();
                 next -= 1;
             }
             owed -= part;
@@ -921,6 +964,7 @@ impl Mempool {
                     next,
                     id: self.runs,
                     owed,
+                    queued,
                 };
                 self.pending.insert(sender, p);
             }
@@ -973,6 +1017,8 @@ impl Mempool {
             if let Some(p) = pending.get_mut(&tx.sender) {
                 p.next = p.next.min(tx.nonce);
                 p.owed = p.owed.saturating_sub(U256::from_be_bytes(tx.cost));
+                p.queued
+                    .truncate(p.queued.partition_point(|q| q.nonce < tx.nonce));
             }
             false
         });
@@ -1012,7 +1058,12 @@ impl Mempool {
     pub fn unseal(&mut self) {
         for block in self.sealed.drain(..).rev() {
             for (tx, id) in block.into_iter().rev() {
-                if self.pending.get(&tx.sender).is_some_and(|p| p.id == id) {
+                if let Some(p) = self.pending.get_mut(&tx.sender).filter(|p| p.id == id) {
+                    // Only what the queued ones follow is theirs to index.
+                    let follows = p.queued.front().map_or(p.next, |q| q.nonce) == tx.nonce + 1;
+                    if follows && tx.nonce >= p.first {
+                        p.queued.push_front(Queued::of(&tx, &self.prints));
+                    }
                     self.queue.push_front(tx);
                 }
             }
@@ -1022,9 +1073,15 @@ impl Mempool {
     /// Takes the next block's worth of transactions, in arrival order.
     pub fn seal(&mut self, now: SystemTime) -> Payload {
         let txs: Vec<Tx> = self.queue.drain(..self.count()).collect();
+        let pending = &mut self.pending;
         let held = txs.iter().map(|t| {
-            let id = self.pending.get(&t.sender).map_or(0, |p| p.id);
-            (t.clone(), id)
+            let Some(p) = pending.get_mut(&t.sender) else {
+                return (t.clone(), 0);
+            };
+            if p.queued.front().is_some_and(|q| q.nonce == t.nonce) {
+                p.queued.pop_front();
+            }
+            (t.clone(), p.id)
         });
         self.sealed.push_back(held.collect());
         let since = now
@@ -1048,6 +1105,24 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     use super::*;
+
+    /// Every pool a test leaves indexes each sender's queued transactions.
+    impl Drop for Mempool {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                return;
+            }
+            for (sender, p) in &self.pending {
+                let queued = self.queue.iter().filter(|tx| tx.sender == *sender);
+                let queued: Vec<_> = queued
+                    .filter(|tx| tx.nonce >= p.first)
+                    .map(|tx| (tx.nonce, self.prints.hash_one(&tx.raw)))
+                    .collect();
+                let indexed: Vec<_> = p.queued.iter().map(|q| (q.nonce, q.print)).collect();
+                assert_eq!(indexed, queued, "of {sender:?}");
+            }
+        }
+    }
 
     /// A transaction from a sender of its own.
     fn tx(len: usize, gas: u64) -> Tx {

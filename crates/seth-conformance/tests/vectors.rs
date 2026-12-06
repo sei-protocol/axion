@@ -1404,7 +1404,26 @@ fn check_staking_rules(case: &Value) -> Result<(), String> {
     Ok(())
 }
 
-struct StakingOnly;
+fn optional_u64(obj: &Value, key: &str) -> Result<Option<u64>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be a non-negative u64")),
+    }
+}
+
+#[derive(Default)]
+struct StakingOnly {
+    failures: std::sync::Mutex<Vec<String>>,
+}
+
+impl StakingOnly {
+    fn take_failures(&self) -> Vec<String> {
+        std::mem::take(&mut *self.failures.lock().expect("end_block failures lock"))
+    }
+}
 
 impl Natives for StakingOnly {
     fn addresses(&self) -> &[Address] {
@@ -1436,7 +1455,8 @@ impl Natives for StakingOnly {
             epoch: env.epoch,
             closing_epoch: env.closing_epoch,
         };
-        let _ = staking::end_block(state, block);
+        let failures = staking::end_block(state, block);
+        *self.failures.lock().expect("end_block failures lock") = failures;
         Ok(())
     }
 }
@@ -1774,6 +1794,8 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
             .iter()
             .map(hex_value)
             .collect::<Result<Vec<_>, String>>()?;
+        let epoch = optional_u64(blk_in, "epoch")?;
+        let closing_epoch = optional_u64(blk_in, "closing_epoch")?;
         let block = OrderedBlock {
             context: BlockContext {
                 number,
@@ -1785,13 +1807,24 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
                 base_fee: [0; 32],
                 prevrandao: [0; 32],
                 parent_hash: [0; 32],
-                epoch: blk_in.get("epoch").and_then(Value::as_u64),
-                closing_epoch: blk_in.get("closing_epoch").and_then(Value::as_u64),
+                epoch,
+                closing_epoch,
             },
             txs,
         };
-        let res = execute_block_over(engine, &StakingOnly, &mut state, &|_| None, &block, &chain)
+        let hooks = StakingOnly::default();
+        let res = execute_block_over(engine, &hooks, &mut state, &|_| None, &block, &chain)
             .map_err(|e| format!("block {bi} execute: {e:?}"))?;
+        let got_failures = hooks.take_failures();
+        let want_failures =
+            usize::try_from(optional_u64(blk_out, "end_block_failures")?.unwrap_or(0))
+                .map_err(|_| "end_block_failures overflows usize".to_string())?;
+        if got_failures.len() != want_failures {
+            return Err(format!(
+                "block {bi} end_block failures len {} != {want_failures}: {got_failures:?}",
+                got_failures.len()
+            ));
+        }
 
         let want_receipts = blk_out["receipts"].as_array().ok_or("receipts missing")?;
         if res.receipts.len() != want_receipts.len() {
@@ -1877,8 +1910,8 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
                         prevrandao: B256::ZERO,
                         parent_hash: B256::ZERO,
                         spec: SpecId::AMSTERDAM,
-                        epoch: blk_in.get("epoch").and_then(Value::as_u64),
-                        closing_epoch: blk_in.get("closing_epoch").and_then(Value::as_u64),
+                        epoch,
+                        closing_epoch,
                     };
                     let call = NativeCall {
                         address: staking::ADDRESS,

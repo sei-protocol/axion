@@ -285,14 +285,14 @@ impl Mux {
     {
         let (mut reader, mut writer) = control;
         let (mut bulk_reader, mut bulk_writer) = bulk;
+        let is_bulk = |kind: Option<Kind>| kind.is_some_and(|k| bulk_kinds.contains(&k));
         let result = async {
             self.handshake(&mut reader, &mut writer).await?;
             tokio::try_join!(
                 self.run_recv(&mut reader),
                 self.run_recv(&mut bulk_reader),
-                self.run_send_some(&mut writer, |k| k.is_none_or(|k| !bulk_kinds.contains(&k))),
-                self.run_send_some(&mut bulk_writer, |k| k
-                    .is_some_and(|k| bulk_kinds.contains(&k))),
+                self.run_send_some(&mut writer, |kind| !is_bulk(kind)),
+                self.run_send_some(&mut bulk_writer, is_bulk),
             )
             .map(|_| ())
         }

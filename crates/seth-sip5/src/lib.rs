@@ -12,10 +12,9 @@ pub mod tx;
 
 use alloy_primitives::{address, keccak256, Address};
 
-#[cfg(feature = "ml-dsa-65")]
-pub use seth_pq::account::ML_DSA_65;
 pub use seth_pq::account::{
-    lengths, scheme, Scheme, MAX_SIGNATURE, ML_DSA_87, RETIRED, SCHEMES, SLH_DSA_SHAKE_192F,
+    lengths, scheme, Scheme, MAX_SIGNATURE, ML_DSA_65, ML_DSA_87, RETIRED, SCHEMES,
+    SLH_DSA_SHAKE_192F,
 };
 
 pub const PQ_AUTH_TX_TYPE: u8 = 0x70;

@@ -11,8 +11,8 @@
 #              committee
 #   sip5-slh   this tree: SIP-5 SLH-DSA-SHAKE-192f accounts and the same
 #              committee
-#   sip5-65    this tree built with ML_DSA_65=1: SIP-5 ML-DSA-65 accounts, an
-#              experiment no default build knows
+#   sip5-65    this tree: SIP-5 ML-DSA-65 accounts, an experiment the
+#              genesis of this run allows
 #   sip5-batch, sip5-slh-batch
 #              sip5 and sip5-slh whose makers sign what they send in each
 #              BATCH_MS under one signature
@@ -38,7 +38,6 @@
 #   RELAY_MS      how long the relayer gathers a batch (default 100)
 #   PQ_CONSENSUS  committee signatures of the SIP-5 variants: mldsa87,
 #                 mldsa65, classical                (default mldsa87)
-#   ML_DSA_65     set to build the ml-dsa-65 feature, for sip5-65
 #   BASELINE_REF  the classical baseline            (default origin/main)
 #   PQ_RACE_DIR   where networks and logs go        (default target/pq-race)
 #   PQ_RACE_OUT   where the combined results go     (default pq-race.json)
@@ -76,7 +75,7 @@ chain=PQRACE
 
 mkdir -p "$work/results"
 cd "$root"
-cargo build --release --locked ${ML_DSA_65:+--features seth-follow/ml-dsa-65,seth-pqload/ml-dsa-65} -p seth-follow -p seth-pqload
+cargo build --release --locked -p seth-follow -p seth-pqload
 load=$root/target/release/seth-pqload
 
 stop() {

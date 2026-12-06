@@ -65,7 +65,7 @@ impl Params {
         Self::genesis(NO_CUTOFF, NO_CUTOFF)
     }
 
-    /// Parameters with every scheme allowed, notice windows of
+    /// Parameters with every scheme that is not an experiment allowed, notice windows of
     /// 100 blocks, 8 probes and 64 MiB of authentication bytes a block.
     pub fn genesis(h_reg: u64, h_q: u64) -> Self {
         Self {
@@ -76,9 +76,21 @@ impl Params {
             max_auth_bytes_per_block: GENESIS_AUTH_BYTES,
             max_create_probes: 8,
             admin: Address::ZERO,
-            allowed: implemented().fold(0, |bits, alg| bits | 1 << alg),
+            allowed: SCHEMES
+                .iter()
+                .filter(|scheme| !scheme.experiment)
+                .fold(0, |bits, scheme| bits | 1 << scheme.id),
             deprecations: BTreeMap::new(),
         }
+    }
+
+    /// These parameters with `alg` allowed as well. Only genesis can allow
+    /// an experiment: no governance call adds an algorithm.
+    pub fn allowing(mut self, alg: u8) -> Self {
+        if scheme(alg).is_some() {
+            self.allowed |= 1 << alg;
+        }
+        self
     }
 
     pub fn allowed(&self, alg: u8) -> bool {
@@ -382,7 +394,7 @@ mod tests {
     use std::convert::Infallible;
 
     use super::*;
-    use crate::{ML_DSA_87, RETIRED, SLH_DSA_SHAKE_192F};
+    use crate::{ML_DSA_65, ML_DSA_87, RETIRED, SLH_DSA_SHAKE_192F};
 
     type Store = HashMap<U256, U256>;
 
@@ -408,7 +420,14 @@ mod tests {
         for alg in RETIRED {
             params.allowed |= 1 << alg;
             assert!(!params.allowed(alg) && params.disabled(alg, 0));
+            assert!(!params.clone().allowing(alg).accepts_new(alg));
         }
+        // An experiment is a scheme only where genesis names it.
+        assert!(!params.allowed(ML_DSA_65) && params.disabled(ML_DSA_65, 0));
+        let params = params.allowing(ML_DSA_65);
+        assert!(params.accepts_new(ML_DSA_65) && params.allowed(ML_DSA_87));
+        store.extend(params.words());
+        assert_eq!(Params::read(read(&store)), Ok(params));
     }
 
     #[test]
@@ -416,7 +435,8 @@ mod tests {
         let address = Address::repeat_byte(1);
         let mut store = Store::new();
         assert_eq!(Binding::read(address, read(&store)), Ok(None));
-        let long: Vec<u8> = (0..2592u32).map(|i| i as u8 | 1).collect();
+        let (long, _) = lengths(ML_DSA_87).unwrap();
+        let long: Vec<u8> = (0..long).map(|i| i as u8 | 1).collect();
         let mut binding = Binding {
             alg: ML_DSA_87,
             transition_mode: 1,
@@ -439,9 +459,9 @@ mod tests {
             Ok(None)
         );
 
-        let short = [9u8; 48];
+        let short = vec![9u8; lengths(SLH_DSA_SHAKE_192F).unwrap().0];
         binding.alg = SLH_DSA_SHAKE_192F;
-        binding.key_hash = keccak256(short).0;
+        binding.key_hash = keccak256(&short).0;
         store.extend(binding.words(address, &short, Some(ML_DSA_87)));
         assert_eq!(
             binding

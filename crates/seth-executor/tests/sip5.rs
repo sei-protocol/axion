@@ -17,7 +17,7 @@ use seth_sip5::{
     pq_address,
     state::{Binding, Grant, Params},
     tx::{CreatePqAccountTx, Fees, PqAuthTx, SetPqKeyTx, Tx},
-    DUAL, ML_DSA_87, NO_CUTOFF, REGISTRY, SLH_DSA_SHAKE_192F, SOLO,
+    DUAL, ML_DSA_65, ML_DSA_87, NO_CUTOFF, REGISTRY, SLH_DSA_SHAKE_192F, SOLO,
 };
 use seth_types::{BlockContext, OrderedBlock};
 
@@ -80,7 +80,11 @@ fn fees(nonce: u64, gas_limit: u64) -> Fees {
 
 impl Chain {
     fn new() -> Self {
-        let mut params = Params::genesis(0, NO_CUTOFF);
+        Self::with(Params::genesis(0, NO_CUTOFF))
+    }
+
+    /// A chain whose genesis holds `params`.
+    fn with(mut params: Params) -> Self {
         params.admin = address(&classical(ADMIN));
         let words = params
             .words()
@@ -383,6 +387,33 @@ fn registers_each_profile_and_spends_with_it() {
             Ran::Unauthorized
         );
     }
+}
+
+#[test]
+fn an_experimental_scheme_binds_only_where_genesis_allows_it() {
+    let (owner, key) = (classical(1), pq(ML_DSA_65, 1));
+    let (me, other) = (address(&owner), address(&classical(2)));
+
+    let mut chain = Chain::new();
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Reverted
+    );
+    assert_eq!(chain.binding(me), None);
+    assert_eq!(
+        chain.run(pq_transfer(me, &key, None, 1, other)),
+        Ran::Unauthorized
+    );
+    assert_eq!(chain.run(transfer(&owner, 1, other)), Ran::Ok);
+
+    let mut chain = Chain::with(Params::genesis(0, NO_CUTOFF).allowing(ML_DSA_65));
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    assert_eq!(chain.binding(me).map(|b| b.alg), Some(ML_DSA_65));
+    assert_eq!(chain.run(pq_transfer(me, &key, None, 1, other)), Ran::Ok);
+    assert_eq!(chain.run(transfer(&owner, 2, other)), Ran::Unauthorized);
 }
 
 #[test]
@@ -789,8 +820,9 @@ fn the_slh_dsa_profile_binds_rotates_both_ways_and_outlives_the_cutoff() {
     assert_eq!(binding.key_hash, keccak256(slh2.public()).0);
     let word = |i| chain.slot()(seth_sip5::state::slot(me, i)).unwrap();
     let stored = [word(2), word(3)].map(|w| w.to_be_bytes::<32>()).concat();
-    assert_eq!(stored[..48], slh2.public()[..]);
-    assert_eq!((&stored[48..], word(4)), (&[0; 16][..], U256::ZERO));
+    let len = slh2.public().len();
+    assert_eq!(stored[..len], slh2.public()[..]);
+    assert!(stored[len..].iter().all(|b| *b == 0) && word(4).is_zero());
     assert_eq!(
         chain.run(pq_transfer(me, &ml, None, 5, other)),
         Ran::Unauthorized

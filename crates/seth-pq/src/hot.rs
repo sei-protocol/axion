@@ -110,15 +110,20 @@ enum Secret {
 pub const MAX_SIGN_THREADS: usize = 8;
 
 /// How many threads an SLH-DSA SHAKE key signs on, from
-/// `SETH_SLH_SIGN_THREADS`. Unset or 0 leaves signing to the library, on the
-/// caller's thread.
+/// `SETH_SLH_SIGN_THREADS`, at most `MAX_SIGN_THREADS`. Unset or 0 leaves
+/// signing to the library, on the caller's thread.
+///
+/// # Panics
+///
+/// When `SETH_SLH_SIGN_THREADS` is set and is not a number.
 fn sign_threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
-    *THREADS.get_or_init(|| {
-        std::env::var("SETH_SLH_SIGN_THREADS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .map_or(0, |n: usize| n.min(MAX_SIGN_THREADS))
+    *THREADS.get_or_init(|| match std::env::var("SETH_SLH_SIGN_THREADS") {
+        Ok(v) => {
+            let n: usize = v.parse().expect("SETH_SLH_SIGN_THREADS is a number");
+            n.min(MAX_SIGN_THREADS)
+        }
+        Err(_) => 0,
     })
 }
 

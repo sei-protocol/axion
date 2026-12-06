@@ -2,16 +2,19 @@
 //! consensus with the other members while the follower executes the roads
 //! they finalise and app-votes for each.
 
+use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use seth_p2p::autobahn::Timestamp;
 use seth_p2p::follow::Epochs;
-use seth_p2p::giga::{client_config, server_config};
-use seth_p2p::handshake::{handshake_as_validator, node_id, Peer as Remote, Validator};
+use seth_p2p::giga::{client_config, server_config, BULK_KINDS};
+use seth_p2p::handshake::{handshake_as_validator_over, node_id, Peer as Remote, Validator};
 use seth_p2p::mux::Mux;
+use seth_p2p::secret::{Challenge, SecretConnection};
+use seth_p2p::tls::{self, Io, Plane};
 use seth_p2p::{ed25519, tcp};
 use seth_validator::mempool::Limits;
 use seth_validator::node::{self, Config, Node};
@@ -113,6 +116,7 @@ pub async fn start(
         evm_rpc: opts.evm_rpc.clone(),
         outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
         handshaking: Hosts::new(MAX_HANDSHAKES_PER_HOST),
+        unpaired: Mutex::default(),
     };
     let me = Arc::new(me);
     let running = run_consensus(node.clone())?;
@@ -189,23 +193,121 @@ struct Me {
     outsiders: Arc<Semaphore>,
     /// The inbound connections still handshaking.
     handshaking: Arc<Hosts>,
+    /// The inbound TLS control connections waiting for their bulk
+    /// connection, by challenge. Each holds a place in `handshaking`.
+    unpaired: Mutex<HashMap<Challenge, Unpaired>>,
+}
+
+/// An authenticated connection to a peer.
+type Conn = SecretConnection<Io>;
+
+/// Who opened a control connection, and where its bulk connection goes.
+struct Unpaired {
+    who: Identity,
+    bulk: oneshot::Sender<Conn>,
+}
+
+/// The node key and validator key a peer proved in its handshake.
+type Identity = ([u8; 32], Option<[u8; 32]>);
+
+fn identity(remote: &Remote) -> Identity {
+    (remote.node_key, remote.validator.as_ref().map(|v| v.key))
+}
+
+/// Runs `mux` over `conn`, and over `bulk` too when the peer has one.
+fn run_mux(mux: &Mux, conn: Conn, bulk: Option<Conn>) -> JoinHandle<Result<()>> {
+    let run = mux.clone();
+    tokio::spawn(async move {
+        match bulk {
+            Some(bulk) => {
+                let planes = ((conn.reader, conn.writer), (bulk.reader, bulk.writer));
+                run.run_planes(planes.0, planes.1, &BULK_KINDS).await
+            }
+            None => run.run(conn.reader, conn.writer).await,
+        }
+    })
+}
+
+fn timed_out<T>(taken: std::result::Result<Result<T>, tokio::time::error::Elapsed>) -> Result<T> {
+    taken.map_err(|_| Error::new(ErrorKind::TimedOut, "handshake timed out"))?
 }
 
 impl Me {
-    async fn handshake(
-        &self,
-        io: TcpStream,
-    ) -> Result<(seth_p2p::secret::SecretConnection<TcpStream>, Remote)> {
+    async fn handshake(&self, conn: Conn) -> Result<(Conn, Remote)> {
         let validator = Validator {
             seed: &self.key,
             evm_rpc: &self.evm_rpc,
         };
-        tokio::time::timeout(
-            DIAL_TIMEOUT,
-            handshake_as_validator(io, &self.node_seed, &self.addr, validator),
-        )
-        .await
-        .map_err(|_| Error::new(ErrorKind::TimedOut, "handshake timed out"))?
+        handshake_as_validator_over(conn, &self.node_seed, &self.addr, validator).await
+    }
+
+    /// Opens a connection to the peer at `address`, and over TLS its bulk
+    /// connection too.
+    async fn open(&self, address: &str) -> Result<(Conn, Option<Conn>, Remote)> {
+        if !tls::enabled() {
+            let conn = SecretConnection::new(Io::Tcp(tcp::dial(address).await?)).await?;
+            let (conn, remote) = self.handshake(conn).await?;
+            return Ok((conn, None, remote));
+        }
+        let open = |plane| async move {
+            let conn = tls::connect(tcp::dial(address).await?, plane).await?;
+            self.handshake(conn).await
+        };
+        let (conn, remote) = open(Plane::Control).await?;
+        let (mut bulk, same) = open(Plane::Bulk).await?;
+        if identity(&remote) != identity(&same) {
+            return Err(invalid("the two connections reached different peers"));
+        }
+        // The bulk connection names its control connection by that one's
+        // challenge, which only the two ends of it know.
+        bulk.writer.write_sized(&conn.challenge).await?;
+        bulk.writer.flush().await?;
+        Ok((conn, Some(bulk), remote))
+    }
+
+    /// Takes an inbound connection. A TLS bulk connection yields `None`: it
+    /// goes to the control connection it names, which the same peer must
+    /// have opened and which is still waiting for it.
+    async fn take(&self, io: TcpStream) -> Result<Option<(Conn, Option<Conn>, Remote)>> {
+        if !tls::enabled() {
+            let conn = SecretConnection::new(Io::Tcp(io)).await?;
+            let (conn, remote) = self.handshake(conn).await?;
+            return Ok(Some((conn, None, remote)));
+        }
+        self.take_tls(io).await
+    }
+
+    async fn take_tls(&self, io: TcpStream) -> Result<Option<(Conn, Option<Conn>, Remote)>> {
+        let (conn, plane) = tls::accept(io).await?;
+        let (mut conn, remote) = self.handshake(conn).await?;
+        let who = identity(&remote);
+        if plane == Plane::Control {
+            let (bulk, paired) = oneshot::channel();
+            let waiting = Unpaired { who, bulk };
+            {
+                let mut unpaired = self.unpaired.lock().unwrap();
+                unpaired.retain(|_, waiting| !waiting.bulk.is_closed());
+                unpaired.insert(conn.challenge, waiting);
+            }
+            let bulk = paired
+                .await
+                .map_err(|_| invalid("the control connection got no bulk connection"))?;
+            return Ok(Some((conn, Some(bulk), remote)));
+        }
+        let of = conn.reader.read_sized(32).await?;
+        let of: Challenge = of.try_into().map_err(|_| invalid("not a challenge"))?;
+        let control = {
+            let mut unpaired = self.unpaired.lock().unwrap();
+            match unpaired.get(&of) {
+                Some(waiting) if waiting.who == who => unpaired.remove(&of),
+                _ => None,
+            }
+        };
+        let control = control.ok_or_else(|| invalid("a bulk connection without its control"))?;
+        match control.bulk.send(conn) {
+            Ok(()) => Ok(None),
+            Err(_) => Err(invalid("the control connection was given up")),
+        }
     }
 
     fn member(&self, remote: &Remote) -> Result<[u8; 32]> {
@@ -228,7 +330,10 @@ impl Me {
             let me = self.clone();
             tokio::spawn(async move {
                 let served = async {
-                    let (conn, remote) = me.handshake(io).await?;
+                    let taken = tokio::time::timeout(DIAL_TIMEOUT, me.take(io)).await;
+                    let Some((conn, bulk, remote)) = timed_out(taken)? else {
+                        return Ok(());
+                    };
                     drop(handshaking);
                     let member = me.member(&remote).ok();
                     let _outsider = match member {
@@ -238,8 +343,7 @@ impl Me {
                         })?),
                     };
                     let mux = Mux::new(server_config());
-                    let run = mux.clone();
-                    let run = tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
+                    let run = run_mux(&mux, conn, bulk);
                     let r = match member {
                         Some(key) => node::serve(&mux, key, me.node.clone()).await,
                         None => node::serve_node(&mux, me.node.clone()).await,
@@ -258,12 +362,11 @@ impl Me {
     async fn dial(self: Arc<Self>, peer: Peer) {
         loop {
             let dialled = async {
-                let io = tcp::dial(&peer.address).await?;
-                let (conn, remote) = self.handshake(io).await?;
+                let opened = tokio::time::timeout(DIAL_TIMEOUT, self.open(&peer.address)).await;
+                let (conn, bulk, remote) = timed_out(opened)?;
                 let key = self.member(&remote)?;
                 let mux = Mux::new(client_config());
-                let run = mux.clone();
-                let run = tokio::spawn(async move { run.run(conn.reader, conn.writer).await });
+                let run = run_mux(&mux, conn, bulk);
                 let r = self.node.clone().run_peer(mux, key).await;
                 run.abort();
                 r
@@ -406,6 +509,7 @@ mod tests {
             evm_rpc: String::new(),
             outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
             handshaking: Hosts::new(MAX_HANDSHAKES_PER_HOST),
+            unpaired: Mutex::default(),
         };
         (me, listener, dir)
     }
@@ -428,7 +532,7 @@ mod tests {
                 None => handshake(io, &[3; 32], None).await,
                 Some(v) => {
                     let addr = advertised("127.0.0.1:1", &[3; 32]);
-                    handshake_as_validator(io, &[3; 32], &addr, v).await
+                    seth_p2p::handshake::handshake_as_validator(io, &[3; 32], &addr, v).await
                 }
             }
             .unwrap();
@@ -442,6 +546,51 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_bulk_connection_joins_only_its_own_control_connection() {
+        let (me, listener, dir) = listening("planes").await;
+        let (me, listener) = (Arc::new(me), Arc::new(listener));
+        let addr = listener.local_addr().unwrap();
+        // Dials as the node with `seed`; a bulk connection then names `of`.
+        let dial = |plane, seed: [u8; 32], of: Option<Challenge>| async move {
+            let io = TcpStream::connect(addr).await.unwrap();
+            let conn = tls::connect(io, plane).await.unwrap();
+            let (mut conn, _) = seth_p2p::handshake::handshake_over(conn, &seed, None)
+                .await
+                .unwrap();
+            if let Some(of) = of {
+                conn.writer.write_sized(&of).await.unwrap();
+                conn.writer.flush().await.unwrap();
+            }
+            conn
+        };
+        let take = || {
+            let (me, listener) = (me.clone(), listener.clone());
+            async move { me.take_tls(listener.accept().await.unwrap().0).await }
+        };
+
+        let (stray, taken) = tokio::join!(dial(Plane::Bulk, [3; 32], Some([9; 32])), take());
+        assert!(taken.is_err(), "names no control connection");
+        drop(stray);
+
+        let control = tokio::spawn(take());
+        let conn = dial(Plane::Control, [3; 32], None).await;
+        while me.unpaired.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let of = Some(conn.challenge);
+        let (other, taken) = tokio::join!(dial(Plane::Bulk, [4; 32], of), take());
+        assert!(taken.is_err(), "another node names the control connection");
+        drop(other);
+        let (_bulk, taken) = tokio::join!(dial(Plane::Bulk, [3; 32], of), take());
+        assert!(matches!(taken, Ok(None)));
+        let (_, bulk, remote) = control.await.unwrap().unwrap().unwrap();
+        assert!(bulk.is_some());
+        assert_eq!(remote.node_key, ed25519::public(&[3; 32]));
+        assert!(me.unpaired.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

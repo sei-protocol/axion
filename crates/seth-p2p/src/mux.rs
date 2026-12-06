@@ -265,13 +265,49 @@ impl Mux {
             tokio::try_join!(self.run_recv(&mut reader), self.run_send(&mut writer)).map(|_| ())
         }
         .await;
+        self.fail(&result);
+        result
+    }
+
+    /// Runs the connection over two sockets until either fails: streams of
+    /// the kinds in `bulk_kinds` travel on `bulk`, and the handshake and
+    /// every other stream on `control`. Each stream keeps to one socket,
+    /// so its frames stay in order.
+    pub async fn run_planes<R, W>(
+        &self,
+        control: (Reader<R>, Writer<W>),
+        bulk: (Reader<R>, Writer<W>),
+        bulk_kinds: &[Kind],
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let (mut reader, mut writer) = control;
+        let (mut bulk_reader, mut bulk_writer) = bulk;
+        let result = async {
+            self.handshake(&mut reader, &mut writer).await?;
+            tokio::try_join!(
+                self.run_recv(&mut reader),
+                self.run_recv(&mut bulk_reader),
+                self.run_send_some(&mut writer, |k| k.is_none_or(|k| !bulk_kinds.contains(&k))),
+                self.run_send_some(&mut bulk_writer, |k| k
+                    .is_some_and(|k| bulk_kinds.contains(&k))),
+            )
+            .map(|_| ())
+        }
+        .await;
+        self.fail(&result);
+        result
+    }
+
+    fn fail(&self, result: &Result<()>) {
         let error = result
             .as_ref()
             .err()
             .map_or("connection closed".to_owned(), Error::to_string);
         self.lock().failed = Some(error);
         self.changed();
-        result
     }
 
     async fn handshake<R, W>(&self, reader: &mut Reader<R>, writer: &mut Writer<W>) -> Result<()>
@@ -424,13 +460,24 @@ impl Mux {
     }
 
     async fn run_send<W: AsyncWrite + Unpin>(&self, writer: &mut Writer<W>) -> Result<()> {
+        self.run_send_some(writer, |_| true).await
+    }
+
+    /// Sends the queued frames of the streams whose kind `mine` takes; a
+    /// frame queued for a stream since pruned has no kind.
+    async fn run_send_some<W: AsyncWrite + Unpin>(
+        &self,
+        writer: &mut Writer<W>,
+        mine: impl Fn(Option<Kind>) -> bool,
+    ) -> Result<()> {
         loop {
             let (frames, flush) = self
                 .wait(|inner| {
-                    if inner.queue.is_empty() {
+                    let taken = |id: &u64| mine(inner.streams.get(id).map(|s| s.kind));
+                    let ids: Vec<u64> = inner.queue.keys().copied().filter(taken).collect();
+                    if ids.is_empty() {
                         return None;
                     }
-                    let ids: Vec<u64> = inner.queue.keys().copied().collect();
                     let frames: Vec<Frame> = ids
                         .into_iter()
                         .map(|id| inner.pop(id, self.0.cfg.frame_size))
@@ -438,7 +485,8 @@ impl Mux {
                     for f in &frames {
                         inner.sent(f);
                     }
-                    Some(Ok((frames, inner.queue.is_empty())))
+                    let taken = |id: &u64| mine(inner.streams.get(id).map(|s| s.kind));
+                    Some(Ok((frames, !inner.queue.keys().any(taken))))
                 })
                 .await?;
             self.changed();
@@ -664,6 +712,46 @@ mod tests {
             async move { m.run(b.reader, b.writer).await }
         });
         (server, client)
+    }
+
+    #[tokio::test]
+    async fn two_sockets_carry_one_connection_until_either_fails() {
+        let both = |connects, accepts| {
+            let kind = KindConfig {
+                max_connects: connects,
+                max_accepts: accepts,
+            };
+            Mux::new(Config {
+                frame_size: 10 * 1024,
+                kinds: BTreeMap::from([(7, kind), (8, kind)]),
+            })
+        };
+        let (server, client) = (both(1, 0), both(0, 1));
+        let ends = || {
+            let (a, b) = tokio::io::duplex(1 << 16);
+            let (a, b) = (
+                SecretConnection::sealed_below(a, [0; 32]),
+                SecretConnection::sealed_below(b, [0; 32]),
+            );
+            ((a.reader, a.writer), (b.reader, b.writer))
+        };
+        let ((control_a, control_b), (bulk_a, bulk_b)) = (ends(), ends());
+        let serving = tokio::spawn({
+            let m = server.clone();
+            async move { m.run_planes(control_a, bulk_a, &[8]).await }
+        });
+        let running = tokio::spawn({
+            let m = client.clone();
+            async move { m.run_planes(control_b, bulk_b, &[8]).await }
+        });
+        for kind in [7, 8] {
+            let (s, c) = tokio::join!(server.connect(kind, 100, 1), client.accept(kind, 100, 1));
+            let (s, c) = (s.unwrap(), c.unwrap());
+            s.send(&[kind as u8; 50]).await.unwrap();
+            assert_eq!(c.recv().await.unwrap(), [kind as u8; 50]);
+        }
+        serving.abort();
+        assert!(running.await.unwrap().is_err());
     }
 
     #[tokio::test]

@@ -29,6 +29,7 @@ fn txs(key: &Key, count: u64) -> Vec<PqAuthTx> {
             sender: Address::repeat_byte(0x22),
             alg_id: key.alg(),
             batch: None,
+            relay: None,
             classical_signature: Bytes::new(),
             pq_signature: Bytes::new(),
         })

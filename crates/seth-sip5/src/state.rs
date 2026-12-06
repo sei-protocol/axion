@@ -163,6 +163,55 @@ fn base(address: Address) -> U256 {
     keccak256([address.as_slice(), b"SEI_PQ_BINDING"].concat()).into()
 }
 
+/// A sender's leave for `relayer` to sign its transactions in relayed
+/// batches, up to height `expiry`, to `target` only unless that is zero.
+/// Stored at `keccak256(address || "SEI_PQ_RELAY")` and the slot after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Grant {
+    pub relayer: Address,
+    pub expiry: u64,
+    pub target: Address,
+}
+
+impl Grant {
+    pub fn base(address: Address) -> U256 {
+        keccak256([address.as_slice(), b"SEI_PQ_RELAY"].concat()).into()
+    }
+
+    pub fn read<E>(
+        address: Address,
+        mut slot: impl FnMut(U256) -> Result<U256, E>,
+    ) -> Result<Self, E> {
+        let base = Self::base(address);
+        let word = slot(base)?.to_be_bytes::<32>();
+        Ok(Self {
+            relayer: Address::from_slice(&word[4..24]),
+            expiry: u64::from_be_bytes(word[24..].try_into().unwrap()),
+            target: Address::from_word(slot(base + U256::from(1))?.into()),
+        })
+    }
+
+    pub fn words(&self, address: Address) -> [(U256, U256); 2] {
+        let base = Self::base(address);
+        let mut word = [0u8; 32];
+        word[4..24].copy_from_slice(self.relayer.as_slice());
+        word[24..].copy_from_slice(&self.expiry.to_be_bytes());
+        [
+            (base, U256::from_be_bytes(word)),
+            (base + U256::from(1), self.target.into_word().into()),
+        ]
+    }
+
+    /// Whether the grant lets `relayer` send a call to `to` at `height`.
+    pub fn permits(&self, relayer: Address, to: Option<Address>, height: u64) -> bool {
+        self.relayer == relayer
+            && relayer != Address::ZERO
+            && height <= self.expiry
+            && to.is_some_and(|to| to != crate::REGISTRY)
+            && (self.target == Address::ZERO || to == Some(self.target))
+    }
+}
+
 impl Binding {
     /// Reads `PQBinding[address]`, `None` for null.
     pub fn read<E>(

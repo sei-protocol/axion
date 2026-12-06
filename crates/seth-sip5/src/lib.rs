@@ -28,6 +28,11 @@ pub const PQ_BATCH_TX_TYPE: u8 = 0x73;
 pub const PQ_BATCH_TYPE: u8 = 0x74;
 /// PIN: the most transactions one signature authorizes.
 pub const MAX_BATCH: u16 = 256;
+/// A transaction of a relayed batch: its sender let a relayer sign for it.
+pub const PQ_RELAY_TX_TYPE: u8 = 0x75;
+/// The message a relayer signs for a relayed batch, and the batch as its
+/// relayer submits it.
+pub const PQ_RELAY_TYPE: u8 = 0x76;
 
 pub const SOLO: u8 = 0x00;
 pub const DUAL: u8 = 0x01;
@@ -58,6 +63,8 @@ pub mod gas {
     pub const CREATE_PROBE: u64 = 2 * BINDING_READ;
     /// PIN: hashing one batched transaction into its batch's root.
     pub const BATCH_LEAF: u64 = 100;
+    /// Reading a sender's grant to its relayer: two cold storage slots.
+    pub const RELAY_READ: u64 = 2 * BINDING_READ;
 
     /// `G_pq_verify`. PIN for SLH-DSA-SHA2-128s: ML-DSA-44's 50,000 scaled
     /// by the measured verification time ratio of about 24, and for

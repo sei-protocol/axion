@@ -17,7 +17,7 @@ use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256}
 use seth_sip5::{
     auth,
     mode::Mode,
-    state::{self, Binding, Params},
+    state::{self, Binding, Grant, Params},
     tx::Tx as PqTx,
     REGISTRY,
 };
@@ -192,7 +192,7 @@ pub fn authorize<E>(
         return Ok(Err("SIP-5 transaction before H_reg"));
     }
     let (alg, message, classical, signature) = match pq {
-        PqTx::Auth(tx) if tx.batch.is_some() => {
+        PqTx::Auth(tx) if tx.batch.is_some() || tx.relay.is_some() => {
             return Ok(Err("batched transaction outside its whole batch"));
         }
         PqTx::Auth(tx) => (
@@ -264,10 +264,53 @@ impl Signed5<'_> {
 /// The first nonce and the count of the batch `tx` belongs to, if it
 /// belongs to one. Two batches of one sender in a block differ in one of
 /// them: a batch and a shorter one replacing it share the first nonce.
-pub fn batch_of(tx: &DecodedTx) -> Option<(u64, u16)> {
+///
+/// A relayed batch is told by its relayer and id instead, since its
+/// transactions have many senders.
+pub fn batch_of(tx: &DecodedTx) -> Option<(Address, u64, u16, bool)> {
     match tx.pq.as_deref() {
-        Some(PqTx::Auth(auth)) => auth.batch.map(|batch| (batch.first_nonce, batch.count)),
+        Some(PqTx::Auth(auth)) => match (auth.relay, auth.batch) {
+            (Some(relay), _) => Some((relay.relayer, relay.id, relay.count, true)),
+            (None, Some(batch)) => Some((auth.sender, batch.first_nonce, batch.count, false)),
+            (None, None) => None,
+        },
         _ => None,
+    }
+}
+
+/// The index of `tx` in its relayed batch, zero for any other.
+pub fn relay_index(tx: &DecodedTx) -> u16 {
+    match tx.pq.as_deref() {
+        Some(PqTx::Auth(auth)) => auth.relay.map_or(0, |relay| relay.index),
+        _ => 0,
+    }
+}
+
+/// [`batch_len`] for a relayed batch: its transactions in index order.
+fn relay_len<T: Borrow<DecodedTx>>(txs: &[T]) -> usize {
+    let auth = |tx: &T| match tx.borrow().pq.as_deref() {
+        Some(PqTx::Auth(auth)) if auth.batch.is_none() => Some((auth.alg_id, auth.relay?)),
+        _ => None,
+    };
+    let Some((alg, lead)) = txs.first().and_then(auth) else {
+        return 0;
+    };
+    let count = usize::from(lead.count);
+    let whole = txs.len() >= count
+        && (0..count).all(|i| {
+            auth(&txs[i]).is_some_and(|(a, relay)| {
+                a == alg
+                    && relay
+                        == seth_sip5::tx::Relay {
+                            index: i as u16,
+                            ..lead
+                        }
+            })
+        });
+    if whole {
+        count
+    } else {
+        0
     }
 }
 
@@ -275,6 +318,9 @@ pub fn batch_of(tx: &DecodedTx) -> Option<(u64, u16)> {
 /// first transaction and every one after it, in nonce order. Zero when
 /// `txs` starts with anything else, an incomplete batch included.
 pub fn batch_len<T: Borrow<DecodedTx>>(txs: &[T]) -> usize {
+    if matches!(txs.first().map(|tx| batch_of(tx.borrow())), Some(Some((.., true)))) {
+        return relay_len(txs);
+    }
     let auth = |tx: &DecodedTx| match tx.pq.as_deref() {
         Some(PqTx::Auth(auth)) => Some((auth.sender, auth.alg_id, auth.batch?, auth.fees.nonce)),
         _ => None,
@@ -319,11 +365,25 @@ pub fn authorize_batch<E, T: Borrow<DecodedTx>>(
     if height < params.h_reg {
         return Ok(Err("SIP-5 transaction before H_reg"));
     }
-    let (lead, origin) = (auths[0], auths[0].sender);
+    let lead = auths[0];
+    let origin = lead.relay.map_or(lead.sender, |relay| relay.relayer);
+    if lead.relay.is_some() {
+        // Each sender let this relayer sign for it, for this call, until now.
+        for auth in &auths {
+            let grant = Grant::read(auth.sender, &mut slot)?;
+            if !grant.permits(origin, auth.to.to().copied(), height) {
+                return Ok(Err("a sender has not granted the relayer this call"));
+            }
+        }
+    }
     let binding = Binding::read(origin, &mut slot)?;
     let mode = Mode::at(params, binding.as_ref(), height);
     let leaves: Vec<B256> = auths.iter().map(|auth| auth.message()).collect();
-    let Some(message) = seth_sip5::tx::batch_message(lead, &leaves) else {
+    let message = match lead.relay {
+        Some(_) => seth_sip5::tx::relay_message(lead, &leaves),
+        None => seth_sip5::tx::batch_message(lead, &leaves),
+    };
+    let Some(message) = message else {
         return Ok(Err("not a batch"));
     };
     let signed = Signed5 {
@@ -341,7 +401,7 @@ pub fn authorize_batch<E, T: Borrow<DecodedTx>>(
 fn is_pq(raw: &[u8]) -> bool {
     matches!(
         raw.first(),
-        Some(&(seth_sip5::PQ_AUTH_TX_TYPE..=seth_sip5::PQ_BATCH_TX_TYPE))
+        Some(&(seth_sip5::PQ_AUTH_TX_TYPE..=seth_sip5::PQ_BATCH_TX_TYPE) | &seth_sip5::PQ_RELAY_TX_TYPE)
     )
 }
 

@@ -1154,6 +1154,7 @@ fn pq_batch(first_nonce: u64, count: u64) -> (String, Vec<String>) {
             sender: [0xa1; 20].into(),
             alg_id: key.alg(),
             batch: None,
+            relay: None,
             classical_signature: Default::default(),
             pq_signature: Default::default(),
         })

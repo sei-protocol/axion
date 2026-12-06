@@ -14,7 +14,7 @@ use alloy_rlp::{Decodable, Encodable, Header};
 
 use crate::{
     gas, lengths, AUTH_KIND_BIND, AUTH_KIND_CREATE_POP, AUTH_KIND_POP, CREATE_PQ_ACCOUNT_TX_TYPE,
-    MAX_BATCH, PQ_AUTH_TX_TYPE, PQ_BATCH_TX_TYPE, PQ_BATCH_TYPE, SET_PQ_KEY_TX_TYPE,
+    MAX_BATCH, PQ_AUTH_TX_TYPE, PQ_BATCH_TX_TYPE, PQ_BATCH_TYPE, PQ_RELAY_TX_TYPE, PQ_RELAY_TYPE, SET_PQ_KEY_TX_TYPE,
 };
 
 /// The longest signature of any profile, bounding a field whose algorithm
@@ -51,6 +51,18 @@ pub struct Batch {
     pub count: u16,
 }
 
+/// The place of a transaction in a relayed batch: transactions of many
+/// senders that `relayer` signs once, each sender having granted it leave.
+/// `alg_id` and the signature of the first are the relayer's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Relay {
+    pub relayer: Address,
+    /// Tells the relayer's batches in one block apart.
+    pub id: u64,
+    pub count: u16,
+    pub index: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PqAuthTx {
     pub fees: Fees,
@@ -63,6 +75,7 @@ pub struct PqAuthTx {
     /// `Some` for a `PQ_BATCH_TX_TYPE` transaction, whose signatures are
     /// empty unless it is its batch's first.
     pub batch: Option<Batch>,
+    pub relay: Option<Relay>,
     pub classical_signature: Bytes,
     pub pq_signature: Bytes,
 }
@@ -225,13 +238,22 @@ impl PqAuthTx {
         if let Some(batch) = &self.batch {
             f.extend::<[&dyn Encodable; 2]>([&batch.first_nonce, &batch.count]);
         }
+        if let Some(relay) = &self.relay {
+            f.extend::<[&dyn Encodable; 4]>([
+                &relay.relayer,
+                &relay.id,
+                &relay.count,
+                &relay.index,
+            ]);
+        }
         f
     }
 
     fn ty(&self) -> u8 {
-        match self.batch {
-            Some(_) => PQ_BATCH_TX_TYPE,
-            None => PQ_AUTH_TX_TYPE,
+        match (self.batch, self.relay) {
+            (_, Some(_)) => PQ_RELAY_TX_TYPE,
+            (Some(_), None) => PQ_BATCH_TX_TYPE,
+            (None, None) => PQ_AUTH_TX_TYPE,
         }
     }
 
@@ -245,6 +267,7 @@ impl PqAuthTx {
     /// batch's signatures.
     pub fn leads(&self) -> bool {
         self.batch.is_some_and(|b| b.first_nonce == self.fees.nonce)
+            || self.relay.is_some_and(|r| r.index == 0)
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -259,7 +282,11 @@ impl PqAuthTx {
         let batch = self
             .batch
             .map_or(0, |b| encoded(&[&b.first_nonce, &b.count]));
+        let relay = self.relay.map_or(0, |r| {
+            encoded(&[&r.relayer, &r.id, &r.count, &r.index])
+        });
         batch
+            + relay
             + encoded(&[
                 &self.sender,
                 &self.alg_id,
@@ -278,14 +305,18 @@ impl PqAuthTx {
             gas::ADDITIONAL_ECDSA
         };
         let once = gas::verify(self.alg_id) + gas::BINDING_READ;
-        let share = match self.batch {
-            Some(batch) => once.div_ceil(u64::from(batch.count)) + gas::BATCH_LEAF,
-            None => once,
+        let share = match (self.batch, self.relay) {
+            (_, Some(relay)) => {
+                once.div_ceil(u64::from(relay.count)) + gas::BATCH_LEAF + gas::RELAY_READ
+            }
+            (Some(batch), None) => once.div_ceil(u64::from(batch.count)) + gas::BATCH_LEAF,
+            (None, None) => once,
         };
         gas::AUTH_BYTE * self.auth_bytes() + share + ecdsa
     }
 
-    fn decode(buf: &mut &[u8], batched: bool) -> Result<Self> {
+    fn decode(buf: &mut &[u8], ty: u8) -> Result<Self> {
+        let (batched, relayed) = (ty == PQ_BATCH_TX_TYPE, ty == PQ_RELAY_TX_TYPE);
         let fees = Fees::decode(buf)?;
         let (to, value, data, access_list) = (field(buf)?, field(buf)?, field(buf)?, field(buf)?);
         match buf.split_first() {
@@ -308,10 +339,31 @@ impl PqAuthTx {
         } else {
             None
         };
-        let follows = batch.is_some_and(|b| b.first_nonce != fees.nonce);
+        let relay = if relayed {
+            let relay = Relay {
+                relayer: field(buf)?,
+                id: field(buf)?,
+                count: field(buf)?,
+                index: field(buf)?,
+            };
+            if relay.count == 0 || relay.count > MAX_BATCH || relay.index >= relay.count {
+                return Err(Error("relayed batch size"));
+            }
+            Some(relay)
+        } else {
+            None
+        };
+        let follows = batch.is_some_and(|b| b.first_nonce != fees.nonce)
+            || relay.is_some_and(|r| r.index != 0);
         let (classical_signature, pq_signature) = if follows {
             let what = "signature on a transaction that follows in its batch";
             (optional(buf, 0, what)?, optional(buf, 0, what)?)
+        } else if relayed {
+            let what = "classical signature on a relayed batch";
+            (
+                optional(buf, 0, what)?,
+                exact(buf, signature, "PQ signature length")?,
+            )
         } else {
             (
                 optional(buf, 65, "classical signature length")?,
@@ -327,6 +379,7 @@ impl PqAuthTx {
             sender,
             alg_id,
             batch,
+            relay,
             classical_signature,
             pq_signature,
         })
@@ -393,6 +446,58 @@ pub fn sign_batch(txs: &mut [PqAuthTx], sign: impl FnOnce(&B256) -> Vec<u8>) -> 
     true
 }
 
+/// What a relayer signs for the relayed batch `lead` leads, whose
+/// transactions have the messages `leaves` in index order.
+pub fn relay_message(lead: &PqAuthTx, leaves: &[B256]) -> Option<B256> {
+    let relay = lead.relay?;
+    let root = batch_root(leaves);
+    Some(keccak256(typed(
+        PQ_RELAY_TYPE,
+        &[
+            &lead.fees.chain_id,
+            &relay.relayer,
+            &lead.alg_id,
+            &relay.id,
+            &relay.count,
+            &root,
+        ],
+    )))
+}
+
+/// Makes `txs`, calls of senders that granted `relayer` leave, one relayed
+/// batch that the relayer's signature `sign` authorizes. `alg` is the
+/// relayer's algorithm. `false` leaves them unchanged.
+pub fn sign_relay(
+    txs: &mut [PqAuthTx],
+    relayer: Address,
+    alg: u8,
+    id: u64,
+    sign: impl FnOnce(&B256) -> Vec<u8>,
+) -> bool {
+    let Ok(count) = u16::try_from(txs.len()) else {
+        return false;
+    };
+    if count == 0 || count > MAX_BATCH {
+        return false;
+    }
+    for (index, tx) in txs.iter_mut().enumerate() {
+        tx.alg_id = alg;
+        tx.batch = None;
+        tx.relay = Some(Relay {
+            relayer,
+            id,
+            count,
+            index: index as u16,
+        });
+        tx.classical_signature = Bytes::new();
+        tx.pq_signature = Bytes::new();
+    }
+    let leaves: Vec<B256> = txs.iter().map(PqAuthTx::message).collect();
+    let message = relay_message(&txs[0], &leaves).expect("a relayed batch");
+    txs[0].pq_signature = sign(&message).into();
+    true
+}
+
 /// The transactions of a batch a sender submits whole, each as it goes in a
 /// block: `PQ_BATCH_TYPE || rlp([tx, ...])`.
 pub fn encode_batch(txs: &[Vec<u8>]) -> Vec<u8> {
@@ -405,7 +510,7 @@ pub fn encode_batch(txs: &[Vec<u8>]) -> Vec<u8> {
 /// The transactions [`encode_batch`] encoded, `None` if `raw` is not one
 /// list of 2 to `MAX_BATCH` byte strings.
 pub fn decode_batch(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let (&PQ_BATCH_TYPE, mut buf) = raw.split_first()? else {
+    let (&(PQ_BATCH_TYPE | PQ_RELAY_TYPE), mut buf) = raw.split_first()? else {
         return None;
     };
     let txs = Vec::<Bytes>::decode(&mut buf).ok()?;
@@ -584,8 +689,9 @@ impl Tx {
             return Err(Error("not one list of the transaction's length"));
         }
         let tx = match *ty {
-            PQ_AUTH_TX_TYPE => Self::Auth(PqAuthTx::decode(&mut buf, false)?),
-            PQ_BATCH_TX_TYPE => Self::Auth(PqAuthTx::decode(&mut buf, true)?),
+            PQ_AUTH_TX_TYPE | PQ_BATCH_TX_TYPE | PQ_RELAY_TX_TYPE => {
+                Self::Auth(PqAuthTx::decode(&mut buf, *ty)?)
+            }
             SET_PQ_KEY_TX_TYPE => Self::SetKey(SetPqKeyTx::decode(&mut buf)?),
             CREATE_PQ_ACCOUNT_TX_TYPE => Self::Create(CreatePqAccountTx::decode(&mut buf)?),
             _ => return Err(Error("not a SIP-5 transaction type")),
@@ -694,6 +800,7 @@ mod tests {
             sender: Address::repeat_byte(2),
             alg_id: alg,
             batch: None,
+            relay: None,
             classical_signature: Bytes::new(),
             pq_signature: bytes(lengths(alg).unwrap().1),
         }

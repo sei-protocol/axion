@@ -1203,12 +1203,12 @@ fn unauthorized(
     let mut batches: HashMap<_, Vec<usize>> = HashMap::new();
     for (i, tx) in txs.iter().enumerate() {
         if let Some(batch) = seth_evm_tx::batch_of(tx) {
-            batches.entry((tx.sender, batch)).or_default().push(i);
+            batches.entry(batch).or_default().push(i);
         }
     }
     let mut units = Vec::with_capacity(txs.len());
     for (i, tx) in txs.iter().enumerate() {
-        match seth_evm_tx::batch_of(tx).map(|batch| &batches[&(tx.sender, batch)]) {
+        match seth_evm_tx::batch_of(tx).map(|batch| &batches[&batch]) {
             None => units.push(vec![i]),
             Some(batch) if batch[0] == i => units.push(batch.clone()),
             Some(_) => {}
@@ -1217,7 +1217,10 @@ fn unauthorized(
     let verdicts: Vec<_> = units
         .par_iter()
         .map(|unit| {
-            let members: Vec<&DecodedTx> = unit.iter().map(|&i| &txs[i]).collect();
+            let mut members: Vec<&DecodedTx> = unit.iter().map(|&i| &txs[i]).collect();
+            // A relayed batch is signed in index order, wherever the
+            // block's order put its senders.
+            members.sort_by_key(|tx| seth_evm_tx::relay_index(tx));
             if seth_evm_tx::batch_len(&members) == members.len() {
                 seth_evm_tx::authorize_batch(&members, &params, env.number, slot)
             } else {

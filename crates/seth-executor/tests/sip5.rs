@@ -218,6 +218,7 @@ fn pq_transfer(
         sender,
         alg_id: key.alg(),
         batch: None,
+            relay: None,
         classical_signature: Bytes::new(),
         pq_signature: Bytes::new(),
     };

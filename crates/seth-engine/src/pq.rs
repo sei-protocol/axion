@@ -35,6 +35,8 @@ pub const ACCOUNT_CREATED: B256 =
     b256!("0xd8985b04496fdd2c4026e916beae24f4c7127de8f0da8e9ede9bbac92a65bc1e");
 
 const GOVERN: u8 = 0xF0;
+/// `GRANT || relayer || expiry || target`: the caller's grant, see [`Grant`].
+pub const GRANT: u8 = 0xE0;
 const SET_CUTOFF: u8 = 1;
 const DEPRECATE: u8 = 2;
 
@@ -88,6 +90,7 @@ impl Natives for Registry<'_> {
         let params = ok(Params::read(|slot| Ok(state.storage(REGISTRY, slot))));
         let done = match call.input.first() {
             Some(&GOVERN) => govern(call, state, params),
+            Some(&GRANT) => grant(call, state),
             _ => match Tx::decode(call.input) {
                 Ok(Tx::SetKey(tx)) => set_key(call, state, &params, &tx),
                 Ok(Tx::Create(tx)) => create(call, state, &params, &tx),
@@ -400,6 +403,25 @@ fn create(
         Bytes::new(),
     ));
     Ok(Bytes::copy_from_slice(created.into_word().as_slice()))
+}
+
+/// Sets the caller's grant to a relayer, replacing any it had. A zero
+/// relayer or a past expiry revokes it.
+fn grant(call: &NativeCall<'_>, state: &mut dyn NativeState) -> Done {
+    require(call.value.is_zero(), "a grant takes no value")?;
+    let [_, input @ ..] = call.input else {
+        return Err("malformed grant");
+    };
+    require(input.len() == 48, "malformed grant")?;
+    let grant = seth_sip5::state::Grant {
+        relayer: Address::from_slice(&input[..20]),
+        expiry: u64::from_be_bytes(input[20..28].try_into().map_err(|_| "malformed grant")?),
+        target: Address::from_slice(&input[28..]),
+    };
+    for (slot, word) in grant.words(call.caller) {
+        state.set_storage(REGISTRY, slot, word);
+    }
+    Ok(Bytes::new())
 }
 
 fn govern(call: &NativeCall<'_>, state: &mut dyn NativeState, mut params: Params) -> Done {

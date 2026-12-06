@@ -446,10 +446,14 @@ async fn serves_the_ethereum_api() {
     ] {
         let call =
             json!({"jsonrpc": "2.0", "id": id, "method": "eth_getBlockReceipts", "params": params});
-        let before = counted();
+        // The last call has no block to name, which the server refuses.
+        let (before, bodies, refused) = (counted(), calls.bodies(), id == json!(9));
         let lone = post(addr, call.clone()).await;
         assert!(counted() > before, "{call}");
+        assert_eq!(calls.bodies() > bodies, !refused, "{call}");
+        let bodies = calls.bodies();
         assert_eq!(json!([lone]), post(addr, json!([call])).await, "{call}");
+        assert_eq!(calls.bodies(), bodies, "{call}");
     }
     let unknown = format!("0x{:064x}", 9);
     for (method, params) in [

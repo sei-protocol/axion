@@ -16,10 +16,10 @@ use http_body::{Body, Frame, SizeHint};
 use http_body_util::{BodyExt as _, Full};
 use jsonrpsee::core::BoxError;
 use jsonrpsee::server::http::content_type_is_json;
-use jsonrpsee::server::{HttpBody, HttpRequest, HttpResponse};
+use jsonrpsee::server::{ConnectionPermit, HttpBody, HttpRequest, HttpResponse};
 use jsonrpsee::types::{Params, Request};
 
-use crate::calls::Calls;
+use crate::calls::{Calls, Connections};
 use crate::{args, block_receipts, Chain, Rpc, Written};
 
 /// The method answered here.
@@ -33,6 +33,7 @@ const MAX_BODY: u64 = 1024;
 pub(crate) struct Layer<C> {
     pub rpc: Arc<Rpc<C>>,
     pub calls: &'static Calls,
+    pub connections: Connections,
 }
 
 impl<C> Clone for Layer<C> {
@@ -40,6 +41,7 @@ impl<C> Clone for Layer<C> {
         Self {
             rpc: self.rpc.clone(),
             calls: self.calls,
+            connections: self.connections.clone(),
         }
     }
 }
@@ -98,13 +100,22 @@ where
         }
         let (parts, body) = request.into_parts();
         let mut server = self.server.clone();
-        let Layer { rpc, calls } = self.layer.clone();
+        let Layer {
+            rpc,
+            calls,
+            connections,
+        } = self.layer.clone();
         Box::pin(async move {
             let body = body.collect().await.map_err(Into::into)?.to_bytes();
             let start = Instant::now();
-            if let Some(response) = answer(rpc, calls, &body).await {
-                calls.answered(METHOD, start);
-                return Ok(response);
+            // An answer made here counts against the server's limit as one
+            // of its own does. Until the limit is known, and once it is
+            // reached, the server answers.
+            if let Some(permit) = connections.get().and_then(|limit| limit.try_acquire()) {
+                if let Some(response) = answer(rpc, calls, &body, permit).await {
+                    calls.answered(METHOD, start);
+                    return Ok(response);
+                }
             }
             let body = HttpBody::new(Full::new(body));
             server.call(HttpRequest::from_parts(parts, body)).await
@@ -112,25 +123,37 @@ where
     }
 }
 
-/// The response to `body` if it is one call for the receipts of a block
-/// held, which is all this answers: the server words every refusal.
-async fn answer<C: Chain>(rpc: Arc<Rpc<C>>, calls: &Calls, body: &[u8]) -> Option<HttpResponse> {
+/// The response to `body` if it is one call for the receipts of a block,
+/// held or not, which is all this answers: the server words every refusal.
+/// The response holds `permit` until it is sent.
+async fn answer<C: Chain>(
+    rpc: Arc<Rpc<C>>,
+    calls: &Calls,
+    body: &[u8],
+    permit: ConnectionPermit,
+) -> Option<HttpResponse> {
     let request: Request<'_> = serde_json::from_slice(body).ok()?;
     if request.method != METHOD {
         return None;
     }
     let args = args(&Params::new(request.params.as_ref().map(|p| p.get())));
     let _live = calls.live();
-    let receipts = block_receipts(rpc, args).await.ok()??;
+    let receipts = match block_receipts(rpc, args).await.ok()? {
+        Some(receipts) => receipts.bytes(),
+        None => Bytes::from_static(b"null"),
+    };
     let id = serde_json::to_string(&request.id).ok()?;
     let frames = [
         Bytes::from(format!(r#"{{"jsonrpc":"2.0","id":{id},"result":"#)),
-        receipts.bytes(),
+        receipts,
         Bytes::from_static(b"}"),
     ];
     HttpResponse::builder()
         .header("content-type", "application/json; charset=utf-8")
-        .body(HttpBody::new(Frames(frames.into())))
+        .body(HttpBody::new(Frames {
+            frames: frames.into(),
+            _permit: permit,
+        }))
         .ok()
 }
 
@@ -147,8 +170,12 @@ impl Written {
     }
 }
 
-/// A body of the frames queued.
-struct Frames(VecDeque<Bytes>);
+/// A body of the frames queued, holding a connection of the server's limit
+/// until dropped.
+struct Frames {
+    frames: VecDeque<Bytes>,
+    _permit: ConnectionPermit,
+}
 
 impl Body for Frames {
     type Data = Bytes;
@@ -158,14 +185,14 @@ impl Body for Frames {
         mut self: Pin<&mut Self>,
         _: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        Poll::Ready(self.0.pop_front().map(|frame| Ok(Frame::data(frame))))
+        Poll::Ready(self.frames.pop_front().map(|frame| Ok(Frame::data(frame))))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.0.is_empty()
+        self.frames.is_empty()
     }
 
     fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.0.iter().map(|frame| frame.len() as u64).sum())
+        SizeHint::with_exact(self.frames.iter().map(|frame| frame.len() as u64).sum())
     }
 }

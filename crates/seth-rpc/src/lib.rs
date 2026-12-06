@@ -34,6 +34,7 @@ use seth_evm_tx::{decode, decode_with, DecodedTx, Path, Signed, TxError};
 use seth_executor::{ChainSpec, FlatState, Receipt};
 use seth_sip5::mode::Mode;
 use seth_sip5::state::{Binding, Params as PqParams};
+use seth_sip5::tx::PqAuthTx;
 use seth_sip5::{CREATE_PQ_ACCOUNT_TX_TYPE, REGISTRY};
 
 use batches::{Batches, Sent};
@@ -1715,23 +1716,26 @@ fn eth_call<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> RpcResult {
 /// Each run sees one head state, but the head may move between runs.
 fn estimate_gas<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Result<u64, ErrorObjectOwned> {
     let balances = overrides(args.get(2))?;
-    let (mut base, balance) = {
+    let (mut base, balance, surcharge) = {
         let chain = rpc.chain();
         head_state(&*chain, args.get(1))?;
         let mut base = call_tx(&*chain, arg(args, 0)?)?;
         // Like go-ethereum under Osaka, estimate only gas a transaction may declare.
         base.gas_limit = base.gas_limit.min(tx_gas_cap(chain.chain().spec));
+        let surcharge = pq_surcharge(&*chain, base.caller)?;
         let balance = match balances.get(&base.caller) {
             Some(&balance) => balance,
             None => balance(&*chain, base.caller).map_err(state_failed)?,
         };
-        (base, balance)
+        (base, balance, surcharge)
     };
     if base.gas_price > 0 {
         // Like go-ethereum, search only the gas the caller can pay for.
         let affordable = balance.saturating_sub(base.value) / U256::from(base.gas_price);
         base.gas_limit = base.gas_limit.min(affordable.saturating_to());
     }
+    // The call runs without the surcharge, within the gas it leaves.
+    base.gas_limit = base.gas_limit.saturating_sub(surcharge);
     let succeeds = |gas_limit| {
         let tx = TxEnv {
             gas_limit,
@@ -1772,7 +1776,20 @@ fn estimate_gas<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Result<u64, ErrorObje
             return Err(reverted(&last));
         }
     }
-    Ok(high)
+    Ok(high + surcharge)
+}
+
+/// The gas SIP-5 adds to the intrinsic gas of the next transaction of
+/// `sender`: none without a binding, else that of a transaction outside a
+/// batch, the most a transaction of the binding pays.
+fn pq_surcharge(chain: &dyn Chain, sender: Address) -> Result<u64, ErrorObjectOwned> {
+    let Some(binding) = Binding::read(sender, registry(chain))? else {
+        return Ok(0);
+    };
+    let params = PqParams::read(registry(chain))?;
+    let mode = Mode::at(&params, Some(&binding), chain.head().number + 1);
+    let classical = matches!(mode, Mode::LegacyOrDual | Mode::DualOnly);
+    Ok(PqAuthTx::lone_surcharge(binding.alg, classical))
 }
 
 /// Blocks have no base fee, so every tip reward is [`GAS_PRICE`].

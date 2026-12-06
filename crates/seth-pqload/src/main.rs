@@ -26,7 +26,8 @@ const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts 
                      \x20                      [--presigned DIR] [--maker-share PCT --maker-rate R [--batch-ms MS]]\n\
                      \x20      --maker-share sends that percentage of each step from accounts sending R a second\n\
                      \x20      each; --batch-ms has each sign what it sends in that long under one signature.\n\
-                     AUTH is classical, mldsa87 or shake192f.";
+                     AUTH is classical, mldsa87 or shake192f; a build with the ml-dsa-65\n\
+                     feature also takes mldsa65.";
 
 pub const CHAIN_ID: u64 = 713_799;
 
@@ -44,6 +45,8 @@ impl Auth {
             "classical" => Self::Classical,
             "mldsa87" => Self::Pq(ML_DSA_87),
             "shake192f" => Self::Pq(SLH_DSA_SHAKE_192F),
+            #[cfg(feature = "ml-dsa-65")]
+            "mldsa65" => Self::Pq(seth_sip5::ML_DSA_65),
             _ => return None,
         })
     }

@@ -2,6 +2,8 @@
 //! under [`CONTEXT`]; a key or signature of any other length is refused
 //! before any cryptographic work.
 
+#[cfg(feature = "ml-dsa-65")]
+use fips204::ml_dsa_65;
 use fips204::ml_dsa_87;
 use fips204::traits::{KeyGen as _, SerDes as _, Signer as _};
 use slh_dsa::Shake192f;
@@ -15,6 +17,10 @@ pub const ML_DSA_87: u8 = 0x04;
 /// PIN: SLH-DSA-SHAKE-192f of FIPS 205, the hash-based backup, at
 /// category 3.
 pub const SLH_DSA_SHAKE_192F: u8 = 0x06;
+/// PIN: ML-DSA-65 of FIPS 204, at category 3. An experiment: only a build
+/// with the `ml-dsa-65` feature knows it.
+#[cfg(feature = "ml-dsa-65")]
+pub const ML_DSA_65: u8 = 0x07;
 
 /// Identifiers that named a scheme once and name none now: ML-DSA-44,
 /// SLH-DSA-SHA2-128s, FN-DSA-512 and SLH-DSA-SHA2-192f. No scheme takes one
@@ -49,6 +55,14 @@ pub const SCHEMES: &[Scheme] = &[
         public_len: 48,
         signature_len: 35_664,
         verify_gas: 4_700_000,
+    },
+    #[cfg(feature = "ml-dsa-65")]
+    Scheme {
+        id: ML_DSA_65,
+        name: "ML-DSA-65",
+        public_len: 1952,
+        signature_len: 3309,
+        verify_gas: 80_000,
     },
 ];
 
@@ -100,6 +114,15 @@ pub fn verify(alg: u8, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
             let (pk, sig) = (MLDSA87VerificationKey::new(pk), MLDSA87Signature::new(sig));
             verify(&pk, msg, CONTEXT, &sig).is_ok()
         }
+        #[cfg(feature = "ml-dsa-65")]
+        ML_DSA_65 => {
+            use libcrux_ml_dsa::ml_dsa_65::{verify, MLDSA65Signature, MLDSA65VerificationKey};
+            let (Ok(pk), Ok(sig)) = (pk.try_into(), sig.try_into()) else {
+                return false;
+            };
+            let (pk, sig) = (MLDSA65VerificationKey::new(pk), MLDSA65Signature::new(sig));
+            verify(&pk, msg, CONTEXT, &sig).is_ok()
+        }
         SLH_DSA_SHAKE_192F => {
             let (Ok(pk), Ok(sig)) = (
                 slh_dsa::VerifyingKey::<Shake192f>::try_from(pk),
@@ -117,6 +140,8 @@ pub fn verify(alg: u8, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
 pub enum Key {
     MlDsa87(Box<ml_dsa_87::PrivateKey>, Vec<u8>),
     Shake192f(Box<slh_dsa::SigningKey<Shake192f>>),
+    #[cfg(feature = "ml-dsa-65")]
+    MlDsa65(Box<ml_dsa_65::PrivateKey>, Vec<u8>),
 }
 
 impl Key {
@@ -126,6 +151,11 @@ impl Key {
             ML_DSA_87 => {
                 let (pk, sk) = ml_dsa_87::KG::keygen_from_seed(seed);
                 Some(Self::MlDsa87(Box::new(sk), pk.into_bytes().to_vec()))
+            }
+            #[cfg(feature = "ml-dsa-65")]
+            ML_DSA_65 => {
+                let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(seed);
+                Some(Self::MlDsa65(Box::new(sk), pk.into_bytes().to_vec()))
             }
             SLH_DSA_SHAKE_192F => {
                 let part = |l: &[u8]| crate::expand(seed, l, 24);
@@ -145,12 +175,16 @@ impl Key {
         match self {
             Self::MlDsa87(..) => ML_DSA_87,
             Self::Shake192f(_) => SLH_DSA_SHAKE_192F,
+            #[cfg(feature = "ml-dsa-65")]
+            Self::MlDsa65(..) => ML_DSA_65,
         }
     }
 
     pub fn public(&self) -> Vec<u8> {
         match self {
             Self::MlDsa87(_, pk) => pk.clone(),
+            #[cfg(feature = "ml-dsa-65")]
+            Self::MlDsa65(_, pk) => pk.clone(),
             Self::Shake192f(sk) => {
                 let vk: &slh_dsa::VerifyingKey<Shake192f> = (**sk).as_ref();
                 vk.to_vec()
@@ -162,6 +196,11 @@ impl Key {
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
         match self {
             Self::MlDsa87(sk, _) => sk
+                .try_sign_with_seed(&[0; 32], msg, CONTEXT)
+                .expect("the context is under 256 bytes")
+                .to_vec(),
+            #[cfg(feature = "ml-dsa-65")]
+            Self::MlDsa65(sk, _) => sk
                 .try_sign_with_seed(&[0; 32], msg, CONTEXT)
                 .expect("the context is under 256 bytes")
                 .to_vec(),
@@ -206,6 +245,8 @@ mod tests {
         let ids: Vec<u8> = SCHEMES.iter().map(|s| s.id).collect();
         assert!(ids.is_sorted_by(|a, b| a < b));
         assert_eq!(MAX_SIGNATURE, 35_664);
+        #[cfg(not(feature = "ml-dsa-65"))]
+        assert_eq!(scheme(0x07), None);
     }
 
     /// AWS-LC verifies only under the empty context, so a SIP-5 signature

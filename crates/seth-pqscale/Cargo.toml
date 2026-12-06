@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+ml-dsa-65 = ["seth-sip5/ml-dsa-65"]
+
 [dependencies]
 alloy-primitives.workspace = true
 aws-lc-rs = "=1.19.0"

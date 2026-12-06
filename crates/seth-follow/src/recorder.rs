@@ -525,7 +525,7 @@ mod tests {
         fn first(&self) -> Result<Option<u64>> {
             Ok(None)
         }
-        fn tx(&self, _: &[u8; 32]) -> Result<Option<(Road, usize)>> {
+        fn tx(&self, _: &[u8; 32]) -> Result<Option<(u64, usize)>> {
             Ok(None)
         }
         fn sync(&self) -> Result<()> {
@@ -572,7 +572,7 @@ mod tests {
         fn first(&self) -> Result<Option<u64>> {
             Ok(None)
         }
-        fn tx(&self, _: &[u8; 32]) -> Result<Option<(Road, usize)>> {
+        fn tx(&self, _: &[u8; 32]) -> Result<Option<(u64, usize)>> {
             Ok(None)
         }
         fn sync(&self) -> Result<()> {

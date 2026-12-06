@@ -616,20 +616,12 @@ impl History for RedbHistory {
         first_road(&self.db.begin_read()?)
     }
 
-    fn tx(&self, hash: &[u8; 32]) -> Result<Option<(Road, usize)>> {
+    fn tx(&self, hash: &[u8; 32]) -> Result<Option<(u64, usize)>> {
         let index = self.index.begin_read()?;
         let txn = self.db.begin_read()?;
-        let found = locate(&index, &txn, hash, |_, txs| {
+        locate(&index, &txn, hash, |_, txs| {
             txs.iter().rposition(|h| h == hash)
-        })?;
-        let Some((number, at)) = found else {
-            return Ok(None);
-        };
-        let road = open(&txn, ROADS)?
-            .and_then(|roads| roads.get(number).transpose())
-            .transpose()?
-            .ok_or("indexed transaction without its road")?;
-        Ok(Some((history::decode(road.value())?, at)))
+        })
     }
 
     fn sync(&self) -> Result<()> {
@@ -1665,7 +1657,7 @@ mod tests {
         assert!(history.tx(&roads[1].receipts[0].tx_hash).unwrap().is_none());
         // Road 4's first transaction hash is road 5's second one.
         let (road, index) = history.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
-        assert_eq!((road.number, index), (5, 1));
+        assert_eq!((road, index), (5, 1));
         drop(history);
         RedbHistory::open(&dir, keep(false)).unwrap();
         let many: Vec<_> = (6..=40).map(crate::history::tests::road).collect();
@@ -1708,7 +1700,7 @@ mod tests {
         put(&history, &roads, 0).unwrap();
         for road in &roads[1..] {
             let (found, index) = history.tx(&road.receipts[0].tx_hash).unwrap().unwrap();
-            assert_eq!((found.number, index), (road.number, 0));
+            assert_eq!((found, index), (road.number, 0));
         }
         let starts = || {
             let spans = read_spans(&history.index.begin_read().unwrap()).unwrap();
@@ -1722,7 +1714,7 @@ mod tests {
         put(&history, &[], 4).unwrap();
         assert!(history.tx(&roads[1].receipts[0].tx_hash).unwrap().is_none());
         let (found, _) = history.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
-        assert_eq!(found.number, 4);
+        assert_eq!(found, 4);
         assert_eq!(starts(), [4]);
         let txn = history.index.begin_read().unwrap();
         let table = Span {
@@ -1753,13 +1745,13 @@ mod tests {
         index_txs(&history.db, &history.index, span, span, 1).unwrap();
         for road in [&roads[2], &later] {
             let (found, _) = history.tx(&road.receipts[0].tx_hash).unwrap().unwrap();
-            assert_eq!(found.number, road.number);
+            assert_eq!(found, road.number);
         }
         record_unindexed(&history.db, std::slice::from_ref(&last));
         drop(history);
         let history = RedbHistory::open(&dir, keep).unwrap();
         let (found, _) = history.tx(&last.receipts[0].tx_hash).unwrap().unwrap();
-        assert_eq!(found.number, 6);
+        assert_eq!(found, 6);
         drop(history);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1802,7 +1794,6 @@ mod tests {
         for number in roads {
             for (index, receipt) in unique_road(number).receipts.iter().enumerate() {
                 let found = history.tx(&receipt.tx_hash).unwrap();
-                let found = found.map(|(road, at)| (road.number, at));
                 assert_eq!(found, (number < indexed).then_some((number, index)));
             }
         }
@@ -2011,7 +2002,7 @@ mod tests {
         }
         for (hash, want) in latest {
             let (found, index) = history.tx(&hash).unwrap().unwrap();
-            assert_eq!((found.number, index), want);
+            assert_eq!((found, index), want);
         }
     }
 
@@ -2584,7 +2575,7 @@ mod tests {
         }
         for number in [2, 100, 199] {
             let (road, at) = history.tx(&hash(number, 7)).unwrap().unwrap();
-            assert_eq!((road.number, at), (number, 7));
+            assert_eq!((road, at), (number, 7));
         }
         drop(history);
         fs::remove_dir_all(&dir).unwrap();

@@ -1260,9 +1260,27 @@ impl seth_rpc::Chain for Chain {
         if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
             return Some((BlockRef::from(road), index));
         }
-        let found = self.store.as_ref()?.tx(hash);
-        let (road, index) = found.unwrap_or_else(fail_read)?;
-        (road.number < self.next).then_some((BlockRef::from(road), index))
+        let (number, index) = self.store.as_ref()?.tx(hash).unwrap_or_else(fail_read)?;
+        Some((self.history(Named::Number(number))?, index))
+    }
+
+    fn lookup_transaction(&self, hash: &[u8; 32]) -> Option<Lookup<(Arc<Road>, usize)>> {
+        if let Some(head) = &self.head {
+            if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
+                return Some(Lookup::Held((head.clone(), index)));
+            }
+        }
+        let recent = self.recorder.as_ref().and_then(|r| r.tx(hash));
+        if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
+            return Some(Lookup::Held((Arc::new(road), index)));
+        }
+        let (stored, earliest) = (self.stored()?, seth_rpc::Chain::earliest(self));
+        let hash = *hash;
+        let read = move || {
+            let (number, index) = stored.store.tx(&hash).unwrap_or_else(fail_read)?;
+            Some((stored.road(Named::Number(number), || earliest)?, index))
+        };
+        Some(Lookup::Stored(Box::new(read)))
     }
 
     fn submit(&self, raw: Vec<u8>) -> std::result::Result<[u8; 32], String> {
@@ -3115,6 +3133,37 @@ mod tests {
     }
 
     #[test]
+    fn reads_a_stored_transaction_once_the_chain_is_let_go() {
+        use seth_rpc::Chain as _;
+
+        let dir = env::temp_dir().join(format!("seth-follow-later-tx-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = RedbStore::open(&dir, Retention::ALL).unwrap();
+        let roads = [road(7), road(8)];
+        store.record(&shared(&roads), 0).unwrap();
+        store.index(&shared(&roads)).unwrap();
+        let mut chain = chain();
+        chain.store = Some(Arc::new(store));
+        let hash = roads[1].receipts[0].tx_hash;
+        let (held, index) = chain.transaction(&hash).unwrap();
+        assert_eq!((held.number, index), (8, 0));
+        let reads = (chain.lookup_transaction(&hash), chain.lookup(8));
+        let Some(Lookup::Stored(unknown)) = chain.lookup_transaction(&[0xee; 32]) else {
+            panic!("not left for later");
+        };
+        assert!(unknown().is_none());
+        drop(held);
+        drop(chain);
+        let (Some(Lookup::Stored(transaction)), Some(Lookup::Stored(block))) = reads else {
+            panic!("not left for later");
+        };
+        let (road, index) = transaction().unwrap();
+        assert_eq!((&*road, index), (&roads[1], 0));
+        assert!(Arc::ptr_eq(&road, &block().unwrap()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn readers_of_a_stored_road_share_one_read() {
         let dir = env::temp_dir().join(format!("seth-follow-shared-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -4825,7 +4874,7 @@ mod tests {
         fn first(&self) -> storage::Result<Option<u64>> {
             Ok(None)
         }
-        fn tx(&self, _: &[u8; 32]) -> storage::Result<Option<(Road, usize)>> {
+        fn tx(&self, _: &[u8; 32]) -> storage::Result<Option<(u64, usize)>> {
             Ok(None)
         }
         fn sync(&self) -> storage::Result<()> {
@@ -5098,7 +5147,7 @@ mod tests {
         let indexed = |store: &RedbStore| {
             assert!(store.tx(&roads[1].receipts[0].tx_hash).unwrap().is_none());
             let (road, index) = store.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
-            assert_eq!((road.number, index), (5, 1));
+            assert_eq!((road, index), (5, 1));
         };
         indexed(&store);
         drop(store);
@@ -5163,7 +5212,7 @@ mod tests {
             assert_eq!(store.road_by_hash(&road.hash).unwrap().is_some(), kept);
         }
         let (road, index) = store.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
-        assert_eq!((road.number, index), (5, 1));
+        assert_eq!((road, index), (5, 1));
         drop(recorder);
         fs::remove_dir_all(&dir).unwrap();
     }

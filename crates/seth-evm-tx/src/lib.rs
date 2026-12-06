@@ -129,9 +129,10 @@ pub fn decode_with(
 }
 
 /// The destination of the EIP-2718 transaction `raw`, `None` for a contract
-/// creation or a blob transaction. It reads no further than the destination,
-/// so of bytes [`decode`] rejects it answers `None` only when they are
-/// malformed before that.
+/// creation or a blob transaction. It is for a transaction [`decode`] has
+/// accepted: it checks only that the fields up to the destination are framed
+/// within one list that ends `raw`, so it may answer either way for bytes
+/// that [`decode`] rejects.
 pub fn recipient(raw: &[u8]) -> Option<[u8; 20]> {
     // The fields ahead of the destination, by transaction type.
     let (ahead, body) = match *raw.first()? {
@@ -671,6 +672,45 @@ mod tests {
         assert!(matches!(decode(&[0x06, 0x01]), Err(TxError::Rlp(_))));
         assert!(matches!(decode(&[0xc0]), Err(TxError::Rlp(_))));
         assert_eq!(recipient(&[0xc0]), None);
+    }
+
+    #[test]
+    fn no_recipient_in_bytes_framed_wrongly_up_to_it() {
+        let to = [7; 20];
+        // A legacy transaction's nonce, gas price and gas limit, then `to`.
+        let framed = |fields: &[u8]| [&[0xc0 + fields.len() as u8][..], fields].concat();
+        let fields = [&[1, 2, 3, 0x94][..], &to].concat();
+        assert_eq!(recipient(&framed(&fields)), Some(to));
+        let typed = [&[2][..], &framed(&[&[1, 1][..], &fields].concat())].concat();
+        assert_eq!(recipient(&typed), Some(to));
+        for (raw, why) in [
+            (vec![], "empty"),
+            (vec![2], "a type alone"),
+            (vec![5, 0xc0], "an unknown type"),
+            (vec![0x80], "a string for the list"),
+            (vec![0xf8], "a list without its length"),
+            (vec![0xf9, 0x01], "a list with half its length"),
+            (vec![0xf8, 0x40, 1, 2, 3], "a list longer than the bytes"),
+            (framed(&[1, 2]), "too few fields"),
+            (framed(&[1, 2, 3]), "no destination"),
+            (framed(&[1, 2, 0xb8]), "a field without its length"),
+            (framed(&[1, 2, 0x82, 0]), "a field longer than the list"),
+            (
+                framed(&[&[1, 0xc0, 3, 0x94][..], &to].concat()),
+                "a list for a field",
+            ),
+            (
+                framed(&[&[1, 2, 3, 0xd4][..], &to].concat()),
+                "a list for the destination",
+            ),
+            (
+                framed(&[&[1, 2, 3, 0x93][..], &to[1..]].concat()),
+                "a short destination",
+            ),
+            ([framed(&fields), vec![0]].concat(), "bytes after the list"),
+        ] {
+            assert_eq!(recipient(&raw), None, "{why}");
+        }
     }
 
     #[test]

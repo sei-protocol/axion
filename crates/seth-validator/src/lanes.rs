@@ -327,6 +327,7 @@ impl Lanes {
                 sig: signature(&self.seed, &lane_vote_hash(&vote)),
                 msg: Some(vote),
             }),
+            lane_qc: None,
         }
     }
 }

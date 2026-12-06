@@ -489,6 +489,9 @@ fn check_genesis_autobahn(case: &Value) -> Result<(), String> {
             )?),
             epoch_length: json_u64(&output["epoch_length"])?,
             lane_block_interval: Duration::from_nanos(json_u64(&output["lane_block_interval"])?),
+            lane_votes_to_owner: output
+                .get("lane_vote_routing")
+                .is_some_and(|r| r == "owner"),
         }),
     };
     (got == want).then_some(()).ok_or(format!("got {got:?}"))
@@ -868,6 +871,7 @@ fn encode(name: &str, v: &Value) -> Built<Vec<u8>> {
         "autobahn.ConsensusMsg" => consensus_msg(v)?.encode_to_vec(),
         "p2p.giga.LaneVote" => giga::LaneVote {
             lane_vote: opt(v, "lane_vote_v4", signed_lane_vote)?,
+            lane_qc: opt(v, "lane_qc", lane_qc)?,
         }
         .encode_to_vec(),
         "p2p.giga.LaneProposal" => giga::LaneProposal {

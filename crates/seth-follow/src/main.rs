@@ -1824,6 +1824,7 @@ async fn run() -> std::result::Result<(), String> {
         genesis: genesis.clone(),
         gas,
         view_timeout: autobahn.view_timeout,
+        lane_votes_to_owner: autobahn.lane_votes_to_owner,
         min_road_block_interval: autobahn.min_road_block_interval,
         tick,
         mempool,
@@ -3182,6 +3183,7 @@ mod tests {
                 nanos: Some(0),
             },
             view_timeout: Duration::from_secs(2),
+            lane_votes_to_owner: false,
             limits: Limits {
                 txs: 100,
                 gas_wanted: u64::MAX,
@@ -3330,6 +3332,7 @@ mod tests {
                 nanos: Some(0),
             },
             view_timeout: Duration::from_secs(2),
+            lane_votes_to_owner: false,
             limits: seth_validator::mempool::Limits {
                 txs: 100,
                 gas_wanted: u64::MAX,
@@ -4037,6 +4040,7 @@ mod tests {
                     nanos: Some(0),
                 },
                 view_timeout: Duration::from_secs(2),
+                lane_votes_to_owner: false,
                 limits: Limits {
                     txs: 100,
                     gas_wanted: u64::MAX,

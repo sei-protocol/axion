@@ -53,6 +53,7 @@ pub struct Options {
     pub genesis: PathBuf,
     pub gas: GasLimits,
     pub view_timeout: Duration,
+    pub lane_votes_to_owner: bool,
     pub min_road_block_interval: Duration,
     pub tick: Duration,
     pub mempool: usize,
@@ -93,6 +94,7 @@ pub async fn start(
         start,
         genesis,
         view_timeout: opts.view_timeout,
+        lane_votes_to_owner: opts.lane_votes_to_owner,
         min_road_block_interval: opts.min_road_block_interval,
         limits: limits(opts.gas),
         mempool: opts.mempool,
@@ -385,6 +387,7 @@ mod tests {
                 nanos: Some(0),
             },
             view_timeout: Duration::from_secs(2),
+            lane_votes_to_owner: false,
             limits: limits(GasLimits {
                 max_gas: 1,
                 max_gas_wanted: 1,

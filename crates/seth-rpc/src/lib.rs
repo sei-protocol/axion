@@ -4,6 +4,7 @@
 
 mod calls;
 mod filters;
+mod receipts_body;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -492,7 +493,7 @@ pub async fn serve<C: Chain>(
     rpc: Arc<Rpc<C>>,
     addr: SocketAddr,
 ) -> std::io::Result<(SocketAddr, ServerHandle)> {
-    let module = module(rpc).map_err(std::io::Error::other)?;
+    let module = module(rpc.clone()).map_err(std::io::Error::other)?;
     let config = ServerConfig::builder()
         .set_id_provider(RandomStringIdProvider::new(16))
         .max_connections(MAX_CONNECTIONS)
@@ -502,8 +503,10 @@ pub async fn serve<C: Chain>(
         .build();
     let calls = CALLS.get_or_init(|| Calls::new(module.method_names()));
     let counted = RpcServiceBuilder::new().layer_fn(move |service| Counted { service, calls });
+    let receipts = tower::ServiceBuilder::new().layer(receipts_body::Layer { rpc, calls });
     let server = Server::builder()
         .set_config(config)
+        .set_http_middleware(receipts)
         .set_rpc_middleware(counted)
         .build(addr)
         .await?;
@@ -811,15 +814,8 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
             read(rpc, move |chain| method(chain, &args))
         })?;
     }
-    module.register_async_method("eth_getBlockReceipts", |params, rpc, _| async move {
-        let args = args(&params);
-        let held = rpc.clone();
-        let Some(block) = read(rpc, move |chain| receipts_block(chain, &args)).await? else {
-            return Ok::<_, ErrorObjectOwned>(None);
-        };
-        tokio::task::spawn_blocking(move || Some(shared_receipts(&held, &block)))
-            .await
-            .map_err(|e| failed(e.to_string()))
+    module.register_async_method(receipts_body::METHOD, |params, rpc, _| {
+        block_receipts(rpc, args(&params))
     })?;
     module.register_async_method("eth_call", |params, rpc, _| simulate(rpc, params, eth_call))?;
     module.register_async_method("eth_estimateGas", |params, rpc, _| {
@@ -1063,6 +1059,20 @@ async fn read<C: Chain, T: Send + 'static>(
     tokio::task::spawn_blocking(move || method(&rpc.chain()))
         .await
         .map_err(|e| failed(e.to_string()))?
+}
+
+/// The receipts `eth_getBlockReceipts` answers with, if the block is held.
+async fn block_receipts<C: Chain>(
+    rpc: Arc<Rpc<C>>,
+    args: Vec<Value>,
+) -> Result<Option<Written>, ErrorObjectOwned> {
+    let held = rpc.clone();
+    let Some(block) = read(rpc, move |chain| receipts_block(chain, &args)).await? else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || Some(shared_receipts(&held, &block)))
+        .await
+        .map_err(|e| failed(e.to_string()))
 }
 
 /// The block `eth_getBlockReceipts` asks for, shared so that its receipts

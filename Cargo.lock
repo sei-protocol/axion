@@ -4556,7 +4556,10 @@ name = "seth-rpc"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "bytes",
  "hex",
+ "http-body",
+ "http-body-util",
  "jsonrpsee",
  "revm",
  "serde",
@@ -4565,6 +4568,7 @@ dependencies = [
  "seth-evm-tx",
  "seth-executor",
  "tokio",
+ "tower",
 ]
 
 [[package]]

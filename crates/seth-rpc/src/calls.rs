@@ -94,6 +94,20 @@ impl Calls {
         Some(guard.max_connections() - guard.available_connections())
     }
 
+    /// Counts a call until dropped as one in flight.
+    pub(crate) fn live(&self) -> Live<'_> {
+        Live::new(&self.in_flight)
+    }
+
+    /// Counts a call of `method` answered without error since `start`.
+    pub(crate) fn answered(&self, method: &str, start: Instant) {
+        let count = self.count(method);
+        count.calls.fetch_add(1, Relaxed);
+        count
+            .nanos
+            .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    }
+
     pub(crate) fn subscribed(&self) -> Live<'_> {
         Live::new(&self.subscriptions)
     }

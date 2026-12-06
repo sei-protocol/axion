@@ -427,6 +427,30 @@ async fn serves_the_ethereum_api() {
     assert_eq!(get("eth_getBlockReceipts", by_hash).await, receipts);
     let by_object = rpc_params![json!({"blockHash": block["hash"]})];
     assert_eq!(get("eth_getBlockReceipts", by_object).await, receipts);
+    // A lone call is answered with the block's shared JSON as the body, and
+    // reads as the server's own answer does, which a batch still gets.
+    let calls = seth_rpc::CALLS.get().expect("counted");
+    let counted = || {
+        let (_, count) = calls
+            .iter()
+            .find(|(m, _)| *m == "eth_getBlockReceipts")
+            .unwrap();
+        count.calls.load(Relaxed)
+    };
+    for (id, params) in [
+        (json!(7), json!(["latest"])),
+        (json!("a\"b"), json!([block["hash"]])),
+        (Value::Null, json!([{"blockHash": block["hash"]}])),
+        (json!(8), json!(["0x99"])),
+        (json!(9), json!([])),
+    ] {
+        let call =
+            json!({"jsonrpc": "2.0", "id": id, "method": "eth_getBlockReceipts", "params": params});
+        let before = counted();
+        let lone = post(addr, call.clone()).await;
+        assert!(counted() > before, "{call}");
+        assert_eq!(json!([lone]), post(addr, json!([call])).await, "{call}");
+    }
     let unknown = format!("0x{:064x}", 9);
     for (method, params) in [
         ("eth_getBlockReceipts", rpc_params![unknown.clone()]),

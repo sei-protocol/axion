@@ -2007,7 +2007,7 @@ async fn run() -> std::result::Result<(), String> {
         Some(url) => Rpc::forwarding(chain, &url)?,
         None => Rpc::new(chain),
     };
-    rpc.hold_receipts(receipts_mib << 20);
+    rpc.hold_receipts(receipts_mib.saturating_mul(1 << 20));
     if let Some(addr) = rpc_addr {
         let (addr, server) = seth_rpc::serve(rpc.clone(), addr)
             .await

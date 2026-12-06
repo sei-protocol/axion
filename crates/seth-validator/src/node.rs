@@ -3314,6 +3314,7 @@ mod tests {
                     gas_estimated: 21_000,
                     cost: [0; 32],
                     batch: Default::default(),
+                    fees: Default::default(),
                 };
                 assert!(n.submit(tx, 0, U256::ZERO, 0).is_ok());
             }

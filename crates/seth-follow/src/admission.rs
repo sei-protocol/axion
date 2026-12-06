@@ -862,6 +862,16 @@ impl Gate {
                     return Ok(first.hash);
                 }
                 Err(Refused::Stale) => {}
+                // The whole batch sent again, as one transaction is.
+                Err(Refused::Nonce { want })
+                    if first.nonce() < want
+                        && txs.iter().all(|tx| self.senders.knows(&tx.hash)) =>
+                {
+                    return Err("already known".into());
+                }
+                Err(Refused::Sealed) if txs.iter().all(|tx| self.senders.knows(&tx.hash)) => {
+                    return Err("already known".into());
+                }
                 Err(refused) => break (refused, balance),
             }
         };

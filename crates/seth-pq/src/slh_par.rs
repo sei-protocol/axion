@@ -7,8 +7,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
-use sha3::digest::{ExtendableOutput, Update, XofReader};
-use sha3::Shake256;
+use shake::{ExtendableOutput, Shake256, Update};
 
 /// A SHAKE parameter set of FIPS 205 Table 2, with `lg_w` 4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +108,9 @@ pub struct Key {
     sk_prf: Vec<u8>,
     pk_seed: Vec<u8>,
     pk_root: Vec<u8>,
+    /// SHAKE256 with the public seed absorbed, which starts `F`, `H`, `T_l`
+    /// and `PRF`.
+    seeded: Shake256,
 }
 
 /// What one task of a signature computes.
@@ -129,6 +131,7 @@ impl Key {
             sk_prf: sk_prf.to_vec(),
             pk_seed: pk_seed.to_vec(),
             pk_root: Vec::new(),
+            seeded: Shake256::default().chain(pk_seed),
         };
         let top = Adrs::new(params.d as u32 - 1, 0);
         let leaves: Vec<u8> = (0..1u32 << params.hp())
@@ -148,6 +151,7 @@ impl Key {
             sk_prf: sk[n..2 * n].to_vec(),
             pk_seed: sk[2 * n..3 * n].to_vec(),
             pk_root: sk[3 * n..].to_vec(),
+            seeded: Shake256::default().chain(&sk[2 * n..3 * n]),
         })
     }
 
@@ -158,13 +162,16 @@ impl Key {
     fn hash(&self, parts: &[&[u8]], out: &mut [u8]) {
         let mut h = Shake256::default();
         parts.iter().for_each(|p| h.update(p));
-        h.finalize_xof().read(out);
+        h.finalize_xof_into(out);
     }
 
     /// `F`, `H` and `T_l` over `msg`, and `PRF` over the secret seed.
     fn f(&self, adrs: Adrs, msg: &[u8]) -> Vec<u8> {
         let mut out = vec![0; self.params.n];
-        self.hash(&[&self.pk_seed, &adrs.0, msg], &mut out);
+        let mut h = self.seeded.clone();
+        h.update(&adrs.0);
+        h.update(msg);
+        h.finalize_xof_into(&mut out);
         out
     }
 
@@ -411,5 +418,48 @@ mod tests {
     fn signs_what_the_library_signs_at_the_small_sets() {
         matches::<Shake192s>(SHAKE_192S);
         matches::<Shake256s>(SHAKE_256S);
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use std::time::Instant;
+
+    /// Prints the median and 99th percentile of signing at 192f by thread
+    /// count: `cargo test -p seth-pq --release sign_times -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn sign_times() {
+        let key = Key::generate(SHAKE_192F, &[1; 24], &[2; 24], &[3; 24]);
+        let lib = slh_dsa::SigningKey::<slh_dsa::Shake192f>::slh_keygen_internal(
+            &[1; 24], &[2; 24], &[3; 24],
+        );
+        let mut ms: Vec<f64> = (0..100u32)
+            .map(|i| {
+                let at = Instant::now();
+                std::hint::black_box(
+                    lib.try_sign_with_context(&i.to_be_bytes(), &[], None)
+                        .unwrap(),
+                );
+                at.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        println!("192f library p50={:.1}ms p99={:.1}ms", ms[50], ms[98]);
+        for threads in [1, 2, 4, 8] {
+            let mut ms: Vec<f64> = (0..200u32)
+                .map(|i| {
+                    let at = Instant::now();
+                    std::hint::black_box(key.sign(&i.to_be_bytes(), threads));
+                    at.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            println!(
+                "192f threads={threads} p50={:.1}ms p99={:.1}ms",
+                ms[100], ms[198]
+            );
+        }
     }
 }

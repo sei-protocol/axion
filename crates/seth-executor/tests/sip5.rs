@@ -365,7 +365,7 @@ fn registers_each_profile_and_spends_with_it() {
 
 #[test]
 fn an_experimental_scheme_binds_only_where_genesis_allows_it() {
-    let (owner, key) = (classical(1), pq(ML_DSA_65, 1));
+    let (owner, key, fresh) = (classical(1), pq(ML_DSA_65, 1), pq(ML_DSA_65, 2));
     let (me, other) = (address(&owner), address(&classical(2)));
 
     let mut chain = Chain::new();
@@ -379,15 +379,23 @@ fn an_experimental_scheme_binds_only_where_genesis_allows_it() {
         Ran::Unauthorized
     );
     assert_eq!(chain.run(transfer(&owner, 1, other)), Ran::Ok);
+    let account = create(&owner, 2, &fresh, 1, 9);
+    let created = create_address(&account.pop_message().0, 0);
+    assert_eq!(chain.run(account.encode()), Ran::Reverted);
+    assert_eq!(chain.binding(created), None);
 
     let mut chain = Chain::with(Params::genesis(0, NO_CUTOFF).allowing(ML_DSA_65));
+    let account = create(&owner, 0, &fresh, 1, 9);
+    let created = create_address(&account.pop_message().0, 0);
+    assert_eq!(chain.run(account.encode()), Ran::Ok);
+    assert_eq!(chain.binding(created).map(|b| b.alg), Some(ML_DSA_65));
     assert_eq!(
-        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        chain.run(Bind::own(&owner, 1, &key, chain.height).tx()),
         Ran::Ok
     );
     assert_eq!(chain.binding(me).map(|b| b.alg), Some(ML_DSA_65));
-    assert_eq!(chain.run(pq_transfer(me, &key, None, 1, other)), Ran::Ok);
-    assert_eq!(chain.run(transfer(&owner, 2, other)), Ran::Unauthorized);
+    assert_eq!(chain.run(pq_transfer(me, &key, None, 2, other)), Ran::Ok);
+    assert_eq!(chain.run(transfer(&owner, 3, other)), Ran::Unauthorized);
 }
 
 #[test]
@@ -952,15 +960,21 @@ fn a_road_with_a_batch_and_its_replacement_runs_only_one_that_outbids_every_nonc
         output.receipts.iter().map(cost).sum()
     };
 
-    // Two batches of the same nonces and tips: SIP-6 keeps the lower hash
-    // of each nonce, a part of each batch, and neither is authorized.
-    let old = encode(&pq_batch(me, &key, 1, 4, other));
-    let mut same = pq_batch(me, &key, 1, 4, other);
-    same.iter_mut().for_each(|tx| tx.value = U256::from(2));
-    let same = encode(&priced(&key, same, 0, 10));
+    // Two batches of the same nonces, each outbidding the other at two of
+    // them: SIP-6 keeps a part of each batch, and neither is authorized.
+    let mixed = |value: u8, tips: [u128; 4]| {
+        let mut txs = pq_batch(me, &key, 1, 4, other);
+        for (tx, tip) in txs.iter_mut().zip(tips) {
+            tx.value = U256::from(value);
+            tx.fees.max_priority_fee_per_gas = tip;
+            tx.fees.max_fee_per_gas = 11;
+        }
+        assert!(seth_sip5::tx::sign_batch(&mut txs, |message| key.sign(message.as_slice())));
+        encode(&txs)
+    };
+    let (old, same) = (mixed(1, [1, 0, 1, 0]), mixed(2, [0, 1, 0, 1]));
     let road = canonical(&[old.clone(), same.clone()].concat(), 1);
-    assert_eq!(road.len(), 4);
-    assert!(road != old && road != same);
+    assert!(road == [&old[0], &same[1], &old[2], &same[3]].map(Vec::clone));
     assert_eq!(chain.block(road).receipts.len(), 0);
 
     // A replacement outbidding every nonce wins them all, in either lane

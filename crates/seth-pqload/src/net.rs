@@ -119,15 +119,22 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
             registry.insert(word(slot), word(value).into());
         }
     }
-    // With `--relayed`, every account lets account 0 sign for it.
+    // With `--relayed`, every account lets account 0 sign its calls to
+    // itself, which the noop workload makes.
     if flags.contains_key("relayed") && auth != Auth::Classical {
-        let grant = seth_sip5::state::Grant {
-            relayer: Account::new(0, auth).address,
-            expiry: u64::MAX,
-            target: Address::ZERO,
-        };
+        let relayer = Account::new(0, auth).address;
         for i in 0..accounts {
-            for (slot, value) in grant.words(Account::new(i, auth).address) {
+            let address = Account::new(i, auth).address;
+            let grant = seth_sip5::state::Grant {
+                relayer,
+                expiry: u64::MAX,
+                target: address,
+                selector: None,
+                value_cap: U256::ZERO,
+                fee_cap: u128::MAX,
+                version: 0,
+            };
+            for (slot, value) in grant.words(address) {
                 registry.insert(word(slot), word(value).into());
             }
         }

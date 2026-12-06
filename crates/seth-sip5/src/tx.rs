@@ -62,6 +62,8 @@ pub struct Relay {
     pub id: u64,
     pub count: u16,
     pub index: u16,
+    /// The version of the sender's grant the relayer signs under.
+    pub grant: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,11 +242,12 @@ impl PqAuthTx {
             f.extend::<[&dyn Encodable; 2]>([&batch.first_nonce, &batch.count]);
         }
         if let Some(relay) = &self.relay {
-            f.extend::<[&dyn Encodable; 4]>([
+            f.extend::<[&dyn Encodable; 5]>([
                 &relay.relayer,
                 &relay.id,
                 &relay.count,
                 &relay.index,
+                &relay.grant,
             ]);
         }
         f
@@ -283,9 +286,9 @@ impl PqAuthTx {
         let batch = self
             .batch
             .map_or(0, |b| encoded(&[&b.first_nonce, &b.count]));
-        let relay = self
-            .relay
-            .map_or(0, |r| encoded(&[&r.relayer, &r.id, &r.count, &r.index]));
+        let relay = self.relay.map_or(0, |r| {
+            encoded(&[&r.relayer, &r.id, &r.count, &r.index, &r.grant])
+        });
         batch
             + relay
             + encoded(&[
@@ -354,6 +357,7 @@ impl PqAuthTx {
                 id: field(buf)?,
                 count: field(buf)?,
                 index: field(buf)?,
+                grant: field(buf)?,
             };
             if relay.count == 0 || relay.count > MAX_BATCH || relay.index >= relay.count {
                 return Err(Error("relayed batch size"));
@@ -474,10 +478,12 @@ pub fn relay_message(lead: &PqAuthTx, leaves: &[B256]) -> Option<B256> {
 }
 
 /// Makes `txs`, calls of senders that granted `relayer` leave, one relayed
-/// batch that the relayer's signature `sign` authorizes. `alg` is the
-/// relayer's algorithm. `false` leaves them unchanged.
+/// batch that the relayer's signature `sign` authorizes. `grants[i]` is the
+/// version of the grant of the sender of `txs[i]`, and `alg` the relayer's
+/// algorithm. `false` leaves them unchanged.
 pub fn sign_relay(
     txs: &mut [PqAuthTx],
+    grants: &[u32],
     relayer: Address,
     alg: u8,
     id: u64,
@@ -486,10 +492,10 @@ pub fn sign_relay(
     let Ok(count) = u16::try_from(txs.len()) else {
         return false;
     };
-    if count == 0 || count > MAX_BATCH {
+    if count == 0 || count > MAX_BATCH || grants.len() != txs.len() {
         return false;
     }
-    for (index, tx) in txs.iter_mut().enumerate() {
+    for (index, (tx, grant)) in txs.iter_mut().zip(grants).enumerate() {
         tx.alg_id = alg;
         tx.batch = None;
         tx.relay = Some(Relay {
@@ -497,6 +503,7 @@ pub fn sign_relay(
             id,
             count,
             index: index as u16,
+            grant: *grant,
         });
         tx.classical_signature = Bytes::new();
         tx.pq_signature = Bytes::new();

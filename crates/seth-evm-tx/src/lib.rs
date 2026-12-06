@@ -303,6 +303,7 @@ fn relay_len<T: Borrow<DecodedTx>>(txs: &[T]) -> usize {
                     && relay
                         == seth_sip5::tx::Relay {
                             index: i as u16,
+                            grant: relay.grant,
                             ..lead
                         }
             })
@@ -373,8 +374,15 @@ pub fn authorize_batch<E, T: Borrow<DecodedTx>>(
     if lead.relay.is_some() {
         // Each sender let this relayer sign for it, for this call, until now.
         for auth in &auths {
-            let grant = Grant::read(auth.sender, &mut slot)?;
-            if !grant.permits(origin, auth.to.to().copied(), height) {
+            let call = state::Relayed {
+                relayer: origin,
+                to: auth.to.to().copied(),
+                data: &auth.data,
+                value: auth.value,
+                max_fee_per_gas: auth.fees.max_fee_per_gas,
+                version: auth.relay.map_or(0, |relay| relay.grant),
+            };
+            if !Grant::read(auth.sender, &mut slot)?.permits(&call, height) {
                 return Ok(Err("a sender has not granted the relayer this call"));
             }
         }

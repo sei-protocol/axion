@@ -173,9 +173,11 @@ impl Account {
         let mut txs: Vec<PqAuthTx> = calls
             .map(|(sender, call)| sender.pq_tx(call).expect("a bound sender").1)
             .collect();
+        // The grants are the genesis ones, at version 0.
+        let grants = vec![0; txs.len()];
         let sign = |message: &B256| key.sign(message.as_slice());
         assert!(
-            seth_sip5::tx::sign_relay(&mut txs, self.address, key.alg(), id, sign),
+            seth_sip5::tx::sign_relay(&mut txs, &grants, self.address, key.alg(), id, sign),
             "a batch within the limit"
         );
         let raws: Vec<Vec<u8>> = txs.iter().map(PqAuthTx::encode).collect();

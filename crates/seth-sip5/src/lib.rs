@@ -63,8 +63,8 @@ pub mod gas {
     pub const CREATE_PROBE: u64 = 2 * BINDING_READ;
     /// PIN: hashing one batched transaction into its batch's root.
     pub const BATCH_LEAF: u64 = 100;
-    /// Reading a sender's grant to its relayer: two cold storage slots.
-    pub const RELAY_READ: u64 = 2 * BINDING_READ;
+    /// Reading a sender's grant to its relayer: four cold storage slots.
+    pub const RELAY_READ: u64 = 4 * BINDING_READ;
 
     /// `G_pq_verify`. PIN for SLH-DSA-SHA2-128s: ML-DSA-44's 50,000 scaled
     /// by the measured verification time ratio of about 24, and for

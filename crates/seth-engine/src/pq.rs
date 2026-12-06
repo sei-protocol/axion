@@ -35,7 +35,7 @@ pub const ACCOUNT_CREATED: B256 =
     b256!("0xd8985b04496fdd2c4026e916beae24f4c7127de8f0da8e9ede9bbac92a65bc1e");
 
 const GOVERN: u8 = 0xF0;
-/// `GRANT || relayer || expiry || target`: the caller's grant, see [`Grant`].
+/// `GRANT || terms`: the caller's grant, see [`Grant::terms`].
 pub const GRANT: u8 = 0xE0;
 const SET_CUTOFF: u8 = 1;
 const DEPRECATE: u8 = 2;
@@ -405,19 +405,31 @@ fn create(
     Ok(Bytes::copy_from_slice(created.into_word().as_slice()))
 }
 
-/// Sets the caller's grant to a relayer, replacing any it had. A zero
-/// relayer or a past expiry revokes it.
+/// Sets the caller's grant to a relayer, replacing any it had, at the
+/// version after it. A zero relayer or a past expiry revokes it. The caller
+/// is an account with no code: neither a contract nor an account that runs
+/// delegated code may grant.
 fn grant(call: &NativeCall<'_>, state: &mut dyn NativeState) -> Done {
+    use seth_sip5::state::Grant;
     require(call.value.is_zero(), "a grant takes no value")?;
-    let [_, input @ ..] = call.input else {
-        return Err("malformed grant");
-    };
-    require(input.len() == 48, "malformed grant")?;
-    let grant = seth_sip5::state::Grant {
-        relayer: Address::from_slice(&input[..20]),
-        expiry: u64::from_be_bytes(input[20..28].try_into().map_err(|_| "malformed grant")?),
-        target: Address::from_slice(&input[28..]),
-    };
+    require(
+        state.code(call.caller).is_empty(),
+        "an account with code grants nothing",
+    )?;
+    let before = Grant::read(call.caller, |slot| {
+        Ok::<_, std::convert::Infallible>(state.storage(REGISTRY, slot))
+    });
+    let Ok(before) = before;
+    let version = before
+        .version
+        .checked_add(1)
+        .ok_or("no grant version left")?;
+    let grant = Grant::from_terms(&call.input[1..], version).ok_or("malformed grant")?;
+    require(
+        grant.relayer == Address::ZERO
+            || (grant.target != Address::ZERO && grant.target != REGISTRY),
+        "a grant names its target",
+    )?;
     for (slot, word) in grant.words(call.caller) {
         state.set_storage(REGISTRY, slot, word);
     }

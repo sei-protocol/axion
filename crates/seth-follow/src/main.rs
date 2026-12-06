@@ -1375,15 +1375,16 @@ impl Chain {
     /// The recorded road `named`, if it is up to the head. Roads past the
     /// head were recorded before a restart that resumed from an earlier save.
     fn history(&self, named: Named) -> Option<BlockRef<'_>> {
-        let earliest = || seth_rpc::Chain::earliest(self);
-        let road = self.stored()?.road(named, earliest)?;
+        let road = self
+            .stored()?
+            .road(named, seth_rpc::Chain::earliest(self))?;
         Some(BlockRef::Shared(road))
     }
 
     /// As [`Chain::history`], read once the chain is let go.
     fn history_later(&self, named: Named) -> Option<Lookup> {
         let (stored, earliest) = (self.stored()?, seth_rpc::Chain::earliest(self));
-        let read = move || stored.road(named, || earliest);
+        let read = move || stored.road(named, earliest);
         Some(Lookup::Stored(Box::new(read)))
     }
 
@@ -1430,10 +1431,12 @@ struct Stored {
 impl Stored {
     /// The recent road `named` or else the one in the store, which readers
     /// asking for it at once read and decode together.
-    fn road(&self, named: Named, earliest: impl FnOnce() -> u64) -> Option<Arc<Road>> {
-        // A kept road the store has pruned since is served no longer.
-        let kept = self.recent.find(|road| named.names(road));
-        if let Some(road) = kept.filter(|road| road.number >= earliest()) {
+    fn road(&self, named: Named, earliest: u64) -> Option<Arc<Road>> {
+        // A kept road the store has pruned since is served no longer, nor
+        // is one another reader kept from above this head.
+        let held = |road: &Arc<Road>| (earliest..self.next).contains(&road.number);
+        if let Some(road) = self.recent.find(|road| named.names(road)) {
+            let road = Some(road).filter(held)?;
             METRICS.history_reads_kept.fetch_add(1, Relaxed);
             return Some(road);
         }
@@ -1450,8 +1453,8 @@ impl Stored {
             }
             Some(road)
         });
-        self.recent.read(named);
-        road.clone().filter(|road| road.number < self.next)
+        self.recent.read(named, &reading);
+        road.clone().filter(held)
     }
 }
 
@@ -1493,10 +1496,16 @@ impl RecentRoads {
         reading.entry(named).or_default().clone()
     }
 
-    /// Forgets the finished read of `named`, as the road is now kept.
-    fn read(&self, named: Named) {
+    /// Forgets `read`, the finished read of `named`, as the road is now
+    /// kept. A read of `named` begun since is left for those waiting on it.
+    fn read(&self, named: Named, read: &Reading) {
         let mut reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
-        reading.remove(&named);
+        if reading
+            .get(&named)
+            .is_some_and(|now| Arc::ptr_eq(now, read))
+        {
+            reading.remove(&named);
+        }
     }
 }
 
@@ -3126,7 +3135,7 @@ mod tests {
         let start = std::sync::Barrier::new(8);
         let read = || {
             start.wait();
-            stored.road(Named::Number(8), || 0).unwrap()
+            stored.road(Named::Number(8), 0).unwrap()
         };
         let roads: Vec<_> = thread::scope(|scope| {
             let readers: Vec<_> = (0..8).map(|_| scope.spawn(read)).collect();
@@ -3134,7 +3143,25 @@ mod tests {
         });
         assert!(roads.iter().all(|road| Arc::ptr_eq(road, &roads[0])));
         assert!(stored.recent.reading.lock().unwrap().is_empty());
+        // Kept, yet pruned since or above the head of whoever asks.
+        assert!(stored.road(Named::Number(8), 9).is_none());
+        let behind = Stored { next: 8, ..stored };
+        assert!(behind.road(Named::Number(8), 0).is_none());
+        assert!(behind.road(Named::Hash(road(8).hash), 0).is_none());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn forgets_only_its_own_finished_read() {
+        let recent = RecentRoads::default();
+        let first = recent.reading(Named::Number(8));
+        recent.read(Named::Number(8), &first);
+        let second = recent.reading(Named::Number(8));
+        assert!(!Arc::ptr_eq(&first, &second));
+        recent.read(Named::Number(8), &first);
+        assert!(Arc::ptr_eq(&second, &recent.reading(Named::Number(8))));
+        recent.read(Named::Number(8), &second);
+        assert!(recent.reading.lock().unwrap().is_empty());
     }
 
     #[test]

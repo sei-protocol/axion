@@ -194,7 +194,7 @@ struct Me {
     /// The inbound connections still handshaking.
     handshaking: Arc<Hosts>,
     /// The inbound TLS control connections waiting for their bulk
-    /// connection, by challenge. Each holds a place in `handshaking`.
+    /// connection, by challenge.
     unpaired: Mutex<HashMap<Challenge, Unpaired>>,
 }
 
@@ -253,7 +253,10 @@ impl Me {
             let conn = tls::connect(tcp::dial(address).await?, plane).await?;
             self.handshake(conn).await
         };
-        let (conn, remote) = open(Plane::Control).await?;
+        let (mut conn, remote) = open(Plane::Control).await?;
+        // The peer says when it waits for the bulk connection, which it
+        // would refuse before.
+        conn.reader.read_sized(1).await?;
         let (mut bulk, same) = open(Plane::Bulk).await?;
         if identity(&remote) != identity(&same) {
             return Err(invalid("the two connections reached different peers"));
@@ -268,16 +271,28 @@ impl Me {
     /// Takes an inbound connection. A TLS bulk connection yields `None`: it
     /// goes to the control connection it names, which the same peer must
     /// have opened and which is still waiting for it.
-    async fn take(&self, io: TcpStream) -> Result<Option<(Conn, Option<Conn>, Remote)>> {
+    ///
+    /// `admitted` is the connection's place among its host's handshakes. A
+    /// control connection gives it up once it waits for its bulk
+    /// connection, which needs a place of its own.
+    async fn take<T>(
+        &self,
+        io: TcpStream,
+        admitted: &mut Option<T>,
+    ) -> Result<Option<(Conn, Option<Conn>, Remote)>> {
         if !tls::enabled() {
             let conn = SecretConnection::new(Io::Tcp(io)).await?;
             let (conn, remote) = self.handshake(conn).await?;
             return Ok(Some((conn, None, remote)));
         }
-        self.take_tls(io).await
+        self.take_tls(io, admitted).await
     }
 
-    async fn take_tls(&self, io: TcpStream) -> Result<Option<(Conn, Option<Conn>, Remote)>> {
+    async fn take_tls<T>(
+        &self,
+        io: TcpStream,
+        admitted: &mut Option<T>,
+    ) -> Result<Option<(Conn, Option<Conn>, Remote)>> {
         let (conn, plane) = tls::accept(io).await?;
         let (mut conn, remote) = self.handshake(conn).await?;
         let who = identity(&remote);
@@ -289,6 +304,9 @@ impl Me {
                 unpaired.retain(|_, waiting| !waiting.bulk.is_closed());
                 unpaired.insert(conn.challenge, waiting);
             }
+            *admitted = None;
+            conn.writer.write_sized(&[0]).await?;
+            conn.writer.flush().await?;
             let bulk = paired
                 .await
                 .map_err(|_| invalid("the control connection got no bulk connection"))?;
@@ -330,7 +348,9 @@ impl Me {
             let me = self.clone();
             tokio::spawn(async move {
                 let served = async {
-                    let taken = tokio::time::timeout(DIAL_TIMEOUT, me.take(io)).await;
+                    let mut handshaking = Some(handshaking);
+                    let taken = me.take(io, &mut handshaking);
+                    let taken = tokio::time::timeout(DIAL_TIMEOUT, taken).await;
                     let Some((conn, bulk, remote)) = timed_out(taken)? else {
                         return Ok(());
                     };
@@ -568,7 +588,12 @@ mod tests {
         };
         let take = || {
             let (me, listener) = (me.clone(), listener.clone());
-            async move { me.take_tls(listener.accept().await.unwrap().0).await }
+            async move {
+                let mut admitted = Some(());
+                let io = listener.accept().await.unwrap().0;
+                let taken = me.take_tls(io, &mut admitted).await;
+                taken.map(|taken| (taken, admitted))
+            }
         };
 
         let (stray, taken) = tokio::join!(dial(Plane::Bulk, [3; 32], Some([9; 32])), take());
@@ -576,17 +601,19 @@ mod tests {
         drop(stray);
 
         let control = tokio::spawn(take());
-        let conn = dial(Plane::Control, [3; 32], None).await;
-        while me.unpaired.lock().unwrap().is_empty() {
-            tokio::task::yield_now().await;
-        }
+        let mut conn = dial(Plane::Control, [3; 32], None).await;
+        // The peer answers once it waits for the bulk connection.
+        conn.reader.read_sized(1).await.unwrap();
+        assert_eq!(me.unpaired.lock().unwrap().len(), 1);
         let of = Some(conn.challenge);
         let (other, taken) = tokio::join!(dial(Plane::Bulk, [4; 32], of), take());
         assert!(taken.is_err(), "another node names the control connection");
         drop(other);
         let (_bulk, taken) = tokio::join!(dial(Plane::Bulk, [3; 32], of), take());
-        assert!(matches!(taken, Ok(None)));
-        let (_, bulk, remote) = control.await.unwrap().unwrap().unwrap();
+        assert!(matches!(taken, Ok((None, Some(())))));
+        let (taken, admitted) = control.await.unwrap().unwrap();
+        assert!(admitted.is_none(), "gave up its place while it waited");
+        let (_, bulk, remote) = taken.unwrap();
         assert!(bulk.is_some());
         assert_eq!(remote.node_key, ed25519::public(&[3; 32]));
         assert!(me.unpaired.lock().unwrap().is_empty());

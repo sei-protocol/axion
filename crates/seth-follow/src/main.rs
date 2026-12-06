@@ -1766,6 +1766,8 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
 
 /// Follows the network until it halts or the process is told to stop.
 async fn run() -> std::result::Result<(), String> {
+    // Refuses an unknown `SETH_TRANSPORT` before anything starts.
+    tls::enabled();
     let Flags {
         config,
         peer,
@@ -2358,18 +2360,23 @@ async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> 
             handshake_over(conn, seed, None).await
         };
         // The bulk connection names its control connection by challenge.
-        let ((conn, remote), (bulk, same)) = tokio::time::timeout(DIAL_TIMEOUT, async {
-            let (conn, remote) = open(Plane::Control).await?;
+        let (conn, bulk) = tokio::time::timeout(DIAL_TIMEOUT, async {
+            let (mut conn, remote) = open(Plane::Control).await?;
+            if remote.node_key != peer.node_key {
+                return Err(invalid("peer has a different node key"));
+            }
+            // The peer says when it waits for the bulk connection.
+            conn.reader.read_sized(1).await?;
             let (mut bulk, same) = open(Plane::Bulk).await?;
             bulk.writer.write_sized(&conn.challenge).await?;
             bulk.writer.flush().await?;
-            Ok::<_, Error>(((conn, remote), (bulk, same)))
+            if same.node_key != peer.node_key {
+                return Err(invalid("peer has a different node key"));
+            }
+            Ok::<_, Error>((conn, bulk))
         })
         .await
         .map_err(timed_out)??;
-        if remote.node_key != peer.node_key || same.node_key != peer.node_key {
-            return Err(invalid("peer has a different node key"));
-        }
         let run = tokio::spawn(async move {
             let planes = ((conn.reader, conn.writer), (bulk.reader, bulk.writer));
             let _ = run.run_planes(planes.0, planes.1, &BULK_KINDS).await;

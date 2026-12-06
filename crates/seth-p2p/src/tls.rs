@@ -52,9 +52,18 @@ impl Plane {
 
 /// Whether this process's peer connections run over TLS: `SETH_TRANSPORT`
 /// is `tls`. Every node of a network must agree.
+///
+/// # Panics
+///
+/// When `SETH_TRANSPORT` is set to anything else, which would otherwise
+/// leave the node on a transport its peers do not speak.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SETH_TRANSPORT").is_ok_and(|v| v == "tls"))
+    *ON.get_or_init(|| match std::env::var("SETH_TRANSPORT").as_deref() {
+        Ok("tls") => true,
+        Ok("") | Err(std::env::VarError::NotPresent) => false,
+        other => panic!("SETH_TRANSPORT is {other:?}: only `tls` is known"),
+    })
 }
 
 /// A peer socket, plain or under TLS.

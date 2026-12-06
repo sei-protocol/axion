@@ -684,6 +684,8 @@ impl Drop for Stream {
 mod tests {
     use super::*;
     use crate::secret::SecretConnection;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn config(max_connects: u64, max_accepts: u64) -> Config {
         Config {
@@ -714,8 +716,15 @@ mod tests {
         (server, client)
     }
 
-    #[tokio::test]
-    async fn two_sockets_carry_one_connection_until_either_fails() {
+    /// Two members whose control and bulk sockets each pass through a relay
+    /// that counts the bytes the first member sends: the members, the tasks
+    /// running them, and the control and the bulk relay.
+    #[allow(clippy::type_complexity)]
+    fn over_planes() -> (
+        [Mux; 2],
+        [tokio::task::JoinHandle<Result<()>>; 2],
+        [(tokio::task::JoinHandle<()>, Arc<AtomicUsize>); 2],
+    ) {
         let both = |connects, accepts| {
             let kind = KindConfig {
                 max_connects: connects,
@@ -726,16 +735,35 @@ mod tests {
                 kinds: BTreeMap::from([(7, kind), (8, kind)]),
             })
         };
-        let (server, client) = (both(1, 0), both(0, 1));
         let ends = || {
-            let (a, b) = tokio::io::duplex(1 << 16);
+            let ((a, mut from_a), (mut to_b, b)) =
+                (tokio::io::duplex(1 << 16), tokio::io::duplex(1 << 16));
+            let sent = Arc::new(AtomicUsize::new(0));
+            let count = sent.clone();
+            let relay = tokio::spawn(async move {
+                let (mut buf, mut back) = ([0; 4096], [0; 4096]);
+                loop {
+                    tokio::select! {
+                        n = from_a.read(&mut buf) => {
+                            let Ok(n @ 1..) = n else { return };
+                            count.fetch_add(n, Ordering::Relaxed);
+                            if to_b.write_all(&buf[..n]).await.is_err() { return }
+                        }
+                        n = to_b.read(&mut back) => {
+                            let Ok(n @ 1..) = n else { return };
+                            if from_a.write_all(&back[..n]).await.is_err() { return }
+                        }
+                    }
+                }
+            });
             let (a, b) = (
                 SecretConnection::sealed_below(a, [0; 32]),
                 SecretConnection::sealed_below(b, [0; 32]),
             );
-            ((a.reader, a.writer), (b.reader, b.writer))
+            (((a.reader, a.writer), (b.reader, b.writer)), (relay, sent))
         };
-        let ((control_a, control_b), (bulk_a, bulk_b)) = (ends(), ends());
+        let (((control_a, control_b), control), ((bulk_a, bulk_b), bulk)) = (ends(), ends());
+        let (server, client) = (both(1, 0), both(0, 1));
         let serving = tokio::spawn({
             let m = server.clone();
             async move { m.run_planes(control_a, bulk_a, &[8]).await }
@@ -744,14 +772,47 @@ mod tests {
             let m = client.clone();
             async move { m.run_planes(control_b, bulk_b, &[8]).await }
         });
+        ([server, client], [serving, running], [control, bulk])
+    }
+
+    #[tokio::test]
+    async fn a_bulk_stream_travels_on_the_bulk_socket_alone() {
+        let ([server, client], _, [(_, control), (_, bulk)]) = over_planes();
+        let sent = || {
+            (
+                control.load(Ordering::Relaxed),
+                bulk.load(Ordering::Relaxed),
+            )
+        };
+        // Kept open, since closing a stream sends a frame.
+        let mut open = Vec::new();
         for kind in [7, 8] {
-            let (s, c) = tokio::join!(server.connect(kind, 100, 1), client.accept(kind, 100, 1));
+            let before = sent();
+            let (s, c) = tokio::join!(server.connect(kind, 1000, 1), client.accept(kind, 1000, 1));
             let (s, c) = (s.unwrap(), c.unwrap());
-            s.send(&[kind as u8; 50]).await.unwrap();
-            assert_eq!(c.recv().await.unwrap(), [kind as u8; 50]);
+            s.send(&[kind as u8; 500]).await.unwrap();
+            assert_eq!(c.recv().await.unwrap(), [kind as u8; 500]);
+            let (control, bulk) = (sent().0 - before.0, sent().1 - before.1);
+            match kind {
+                8 => assert!(control == 0 && bulk >= 500, "{control} {bulk}"),
+                _ => assert!(control >= 500 && bulk == 0, "{control} {bulk}"),
+            }
+            open.push((s, c));
         }
-        serving.abort();
-        assert!(running.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn two_sockets_carry_one_connection_until_either_fails() {
+        for lost in [0, 1] {
+            let ([server, client], [serving, running], relays) = over_planes();
+            let (s, c) = tokio::join!(server.connect(7, 100, 1), client.accept(7, 100, 1));
+            let (s, c) = (s.unwrap(), c.unwrap());
+            relays[lost].0.abort();
+            assert!(serving.await.unwrap().is_err(), "socket {lost} lost");
+            assert!(running.await.unwrap().is_err(), "socket {lost} lost");
+            assert!(s.send(&[0; 50]).await.is_err());
+            assert!(c.recv().await.is_err());
+        }
     }
 
     #[tokio::test]

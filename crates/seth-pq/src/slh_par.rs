@@ -422,6 +422,58 @@ mod tests {
 }
 
 #[cfg(test)]
+mod kat {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Signs every NIST case of the parameter sets `wanted` picks and
+    /// returns how many there were.
+    fn signs(wanted: impl Fn(&Params) -> bool) -> usize {
+        let cases = include_str!("../tests/data/slh-dsa-shake-siggen.txt");
+        let mut ran = 0;
+        for line in cases.lines().filter(|l| !l.starts_with('#')) {
+            let f: Vec<&str> = line.split(' ').collect();
+            let params = [SHAKE_192F, SHAKE_192S, SHAKE_256F, SHAKE_256S]
+                .into_iter()
+                .find(|p| p.name == f[0])
+                .unwrap();
+            if !wanted(&params) {
+                continue;
+            }
+            let key = Key::from_bytes(params, &hex(f[2])).unwrap();
+            let sig = key.sign_internal(&hex(f[3]), 4);
+            assert_eq!(sig.len(), params.signature_len());
+            assert!(
+                Sha256::digest(&sig)[..] == hex(f[4])[..],
+                "{} tcId {}",
+                f[0],
+                f[1]
+            );
+            ran += 1;
+        }
+        ran
+    }
+
+    #[test]
+    fn signs_the_nist_cases_of_the_fast_sets() {
+        assert_eq!(signs(|p| p.name.ends_with('f')), 14);
+    }
+
+    /// Slow: the small parameter sets sign in seconds.
+    #[test]
+    #[ignore]
+    fn signs_the_nist_cases_of_the_small_sets() {
+        assert_eq!(signs(|p| p.name.ends_with('s')), 14);
+    }
+}
+
+#[cfg(test)]
 mod bench {
     use super::*;
     use std::time::Instant;

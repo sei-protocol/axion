@@ -2005,9 +2005,15 @@ fn receipts_json(block: &Block) -> Written {
 /// [`Receipts`] holds it: each of many readers polling every block would
 /// otherwise write it again.
 fn shared_receipts<C: Chain>(rpc: &Rpc<C>, block: &Block) -> Written {
-    let (cell, added) = rpc.receipts().cell(block.hash);
-    let json = cell.get_or_init(|| receipts_json(block)).clone();
-    if added {
+    let cell = rpc.receipts().cell(block.hash);
+    let mut wrote = false;
+    let json = cell
+        .get_or_init(|| {
+            wrote = true;
+            receipts_json(block)
+        })
+        .clone();
+    if wrote {
         rpc.receipts().written(block.hash, &cell);
     }
     json
@@ -2041,18 +2047,18 @@ impl Receipts {
         }
     }
 
-    /// The cell holding the JSON of the block with `hash`, and whether it
-    /// was added now, for the caller to count once written.
-    fn cell(&mut self, hash: [u8; 32]) -> (Arc<OnceLock<Written>>, bool) {
+    /// The cell holding the JSON of the block with `hash`, for whoever
+    /// writes it to count once written.
+    fn cell(&mut self, hash: [u8; 32]) -> Arc<OnceLock<Written>> {
         if let Some((cell, _)) = self.held.get(&hash) {
-            return (cell.clone(), false);
+            return cell.clone();
         }
         let cell = Arc::new(OnceLock::new());
         self.held.insert(hash, (cell.clone(), RECEIPTS_ENTRY_BYTES));
         self.order.push_back(hash);
         self.bytes += RECEIPTS_ENTRY_BYTES;
         self.trim();
-        (cell, true)
+        cell
     }
 
     /// Counts the JSON written in `cell` if it is still held, dropping the
@@ -2295,20 +2301,18 @@ mod tests {
         let json = |n: usize| Written("x".repeat(n).into());
         let entry = RECEIPTS_ENTRY_BYTES;
         let mut held = Receipts::new(2 * entry + 10);
-        let (first, added) = held.cell([1; 32]);
-        assert!(added);
-        let (again, added) = held.cell([1; 32]);
-        assert!(!added && Arc::ptr_eq(&first, &again));
+        let first = held.cell([1; 32]);
+        assert!(Arc::ptr_eq(&first, &held.cell([1; 32])));
         first.set(json(6)).ok().unwrap();
         held.written([1; 32], &first);
         assert_eq!(held.bytes, entry + 6);
-        let (second, _) = held.cell([2; 32]);
-        let (unwritten, _) = held.cell([3; 32]);
+        let second = held.cell([2; 32]);
+        let unwritten = held.cell([3; 32]);
         second.set(json(6)).ok().unwrap();
         held.written([2; 32], &second);
         assert_eq!((held.bytes, held.order.len()), (2 * entry + 6, 2));
         assert!(!held.held.contains_key(&[1; 32]));
-        let (huge, _) = held.cell([4; 32]);
+        let huge = held.cell([4; 32]);
         assert!(held.held.contains_key(&[3; 32]) && !held.held.contains_key(&[2; 32]));
         huge.set(json(3 * entry)).ok().unwrap();
         held.written([4; 32], &huge);
@@ -2321,7 +2325,7 @@ mod tests {
         for n in 5..1000u16 {
             let mut hash = [0; 32];
             hash[..2].copy_from_slice(&n.to_be_bytes());
-            let (cell, _) = held.cell(hash);
+            let cell = held.cell(hash);
             cell.set(json(2)).ok().unwrap();
             held.written(hash, &cell);
         }

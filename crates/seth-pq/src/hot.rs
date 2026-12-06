@@ -102,7 +102,7 @@ enum Secret {
     Sha2(Box<slh_dsa::SigningKey<Sha2_192f>>),
     Shake(Box<slh_dsa::SigningKey<Shake192f>>),
     /// A SHAKE key that signs on `threads` threads.
-    Threaded(slh_par::Key, usize),
+    Threaded(Box<slh_par::Key>, usize),
 }
 
 /// The most threads a signature may use.
@@ -152,12 +152,12 @@ impl Key {
             (Scheme::Slh256fShake, _) => {
                 let (a, b, c) = parts();
                 let key = slh_par::Key::generate(slh_par::SHAKE_256F, &a, &b, &c);
-                Secret::Threaded(key, threads.max(1))
+                Secret::Threaded(Box::new(key), threads.max(1))
             }
             _ if threads > 0 => {
                 let (a, b, c) = parts();
                 let key = slh_par::Key::generate(slh_par::SHAKE_192F, &a, &b, &c);
-                Secret::Threaded(key, threads)
+                Secret::Threaded(Box::new(key), threads)
             }
             _ => {
                 let (a, b, c) = parts();

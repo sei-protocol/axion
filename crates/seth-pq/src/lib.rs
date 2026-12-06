@@ -18,6 +18,7 @@ pub mod account;
 pub mod hot;
 pub mod kem;
 pub mod root;
+pub mod slh_par;
 
 use sha2::{Digest, Sha256};
 

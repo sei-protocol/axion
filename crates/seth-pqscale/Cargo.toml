@@ -4,12 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+ml-dsa-65 = ["seth-sip5/ml-dsa-65"]
+
 [dependencies]
 alloy-primitives.workspace = true
 aws-lc-rs = "=1.19.0"
-fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44"] }
+fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-87"] }
 fips205 = "=0.4.1"
-libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["std", "mldsa44"] }
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["std", "mldsa87"] }
 serde_json.workspace = true
 seth-pq = { path = "../seth-pq" }
 seth-sip5 = { path = "../seth-sip5" }

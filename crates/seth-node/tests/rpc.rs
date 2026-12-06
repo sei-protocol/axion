@@ -1137,7 +1137,7 @@ async fn announces_each_head_in_order() {
 /// envelope and each transaction's hash.
 fn pq_batch(first_nonce: u64, count: u64) -> (String, Vec<String>) {
     use seth_sip5::tx::{encode_batch, sign_batch, Fees, PqAuthTx};
-    let key = seth_pq::account::Key::from_seed(seth_pq::account::ML_DSA_44, &[7; 32]).expect("key");
+    let key = seth_pq::account::Key::from_seed(seth_pq::account::ML_DSA_87, &[7; 32]).expect("key");
     let mut txs: Vec<PqAuthTx> = (first_nonce..first_nonce + count)
         .map(|nonce| PqAuthTx {
             fees: Fees {

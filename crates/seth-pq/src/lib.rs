@@ -1,7 +1,7 @@
 //! Post-quantum primitives for the PQ signature proof of concept.
 //!
-//! - [`account`]: the SIP-5 account profiles, ML-DSA-44 (`0x01`) and
-//!   SLH-DSA-SHA2-128s (`0x02`), pure mode under the SIP-5 context.
+//! - [`account`]: the SIP-5 account schemes, ML-DSA-87 (`0x04`) and
+//!   SLH-DSA-SHAKE-192f (`0x06`), pure mode under the SIP-5 context.
 //! - [`hot`]: the validator hot key that signs every consensus message,
 //!   ML-DSA-87 or ML-DSA-65.
 //! - [`root`]: the offline SLH-DSA-SHA2-256s validator root key that certifies

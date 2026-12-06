@@ -76,11 +76,11 @@ pub fn is_transition_mode(mode: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ML_DSA_44, NO_CUTOFF};
+    use crate::{ML_DSA_87, NO_CUTOFF};
 
     fn binding(activate_height: u64, transition_mode: u8) -> Binding {
         Binding {
-            alg: ML_DSA_44,
+            alg: ML_DSA_87,
             transition_mode,
             migration_nonce: 0,
             activate_height,
@@ -103,7 +103,7 @@ mod tests {
         ] {
             assert_eq!(Mode::at(&p, Some(&b), h), want, "{b:?} at {h}");
         }
-        p.deprecations.insert(ML_DSA_44, 60);
+        p.deprecations.insert(ML_DSA_87, 60);
         assert_eq!(Mode::at(&p, Some(&binding(50, SOLO)), 59), Mode::PqOnly);
         for h in [60, 100] {
             let mode = Mode::at(&p, Some(&binding(50, SOLO)), h);

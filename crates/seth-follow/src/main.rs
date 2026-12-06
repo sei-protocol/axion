@@ -88,7 +88,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer host:port] [--first-road N] \
                      [--data DIR [--min-free-gib N]] [--metrics host:port [--cpu-profile]] \
-                     [--store redb|changelog] [--role validator|rpc|archive] [--history ROADS|all|none] [--rpc host:port] [--forward URL] [--sequential] \
+                     [--store redb|changelog] [--role validator|rpc|archive] [--history ROADS|all|none] [--rpc host:port [--receipts-mib N]] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] \
                      [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
@@ -1597,6 +1597,7 @@ struct Flags {
     served_mib: usize,
     served_roads: u64,
     served_disk_gib: u64,
+    receipts_mib: usize,
     node_key: Option<PathBuf>,
 }
 
@@ -1633,6 +1634,7 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
     let mut served_mib = validator::SERVED_MIB;
     let mut served_roads = validator::SERVED_ROADS;
     let mut served_disk_gib = validator::SERVED_DISK_GIB;
+    let mut receipts_mib = seth_rpc::RECEIPTS_MIB;
     let mut node_key = None;
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -1697,6 +1699,7 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
             "--served-mib" => served_mib = positive(&value()?).map_err(bad)?,
             "--served-roads" => served_roads = positive(&value()?).map_err(bad)?,
             "--served-disk-gib" => served_disk_gib = positive(&value()?).map_err(bad)?,
+            "--receipts-mib" => receipts_mib = positive(&value()?).map_err(bad)?,
             _ => return Err(usage(format!("unknown flag {arg}"))),
         }
     }
@@ -1782,6 +1785,7 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
         served_mib,
         served_roads,
         served_disk_gib,
+        receipts_mib,
         node_key,
     })
 }
@@ -1818,6 +1822,7 @@ async fn run() -> std::result::Result<(), String> {
         served_mib,
         served_roads,
         served_disk_gib,
+        receipts_mib,
         node_key,
     } = flags(env::args().skip(1))?;
     let _ = METRICS.duty.set(metrics::Duty {
@@ -1842,6 +1847,7 @@ async fn run() -> std::result::Result<(), String> {
         genesis: genesis.clone(),
         gas,
         view_timeout: autobahn.view_timeout,
+        lane_votes_to_owner: autobahn.lane_votes_to_owner,
         min_road_block_interval: autobahn.min_road_block_interval,
         tick,
         mempool,
@@ -2025,6 +2031,7 @@ async fn run() -> std::result::Result<(), String> {
         Some(url) => Rpc::forwarding(chain, &url)?,
         None => Rpc::new(chain),
     };
+    rpc.hold_receipts(receipts_mib.saturating_mul(1 << 20));
     if let Some(addr) = rpc_addr {
         let (addr, server) = seth_rpc::serve(rpc.clone(), addr)
             .await
@@ -3238,6 +3245,7 @@ mod tests {
                 nanos: Some(0),
             },
             view_timeout: Duration::from_secs(2),
+            lane_votes_to_owner: false,
             limits: Limits {
                 txs: 100,
                 gas_wanted: u64::MAX,
@@ -3388,6 +3396,7 @@ mod tests {
                 nanos: Some(0),
             },
             view_timeout: Duration::from_secs(2),
+            lane_votes_to_owner: false,
             limits: seth_validator::mempool::Limits {
                 txs: 100,
                 gas_wanted: u64::MAX,
@@ -4097,6 +4106,7 @@ mod tests {
                     nanos: Some(0),
                 },
                 view_timeout: Duration::from_secs(2),
+                lane_votes_to_owner: false,
                 limits: Limits {
                     txs: 100,
                     gas_wanted: u64::MAX,

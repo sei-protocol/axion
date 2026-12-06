@@ -203,6 +203,29 @@ impl BlockRef<'_> {
     }
 }
 
+/// A block a chain holds in memory, or the read of one it stored. The read
+/// needs the chain no longer, so it is made once the chain is let go and
+/// whatever extends the chain does not wait for it.
+pub enum Lookup {
+    Held(Arc<Block>),
+    Stored(Box<dyn FnOnce() -> Option<Arc<Block>> + Send>),
+}
+
+impl Lookup {
+    fn block(self) -> Option<Arc<Block>> {
+        match self {
+            Self::Held(block) => Some(block),
+            Self::Stored(read) => read(),
+        }
+    }
+}
+
+impl From<BlockRef<'_>> for Lookup {
+    fn from(block: BlockRef<'_>) -> Self {
+        Self::Held(block.into_shared())
+    }
+}
+
 impl From<Block> for BlockRef<'_> {
     fn from(block: Block) -> Self {
         Self::Shared(Arc::new(block))
@@ -228,6 +251,15 @@ pub trait Chain: Send + Sync + 'static {
         0
     }
     fn block_by_hash(&self, hash: &[u8; 32]) -> Option<BlockRef<'_>>;
+    /// As [`Chain::block`], leaving the read of a stored block for later.
+    fn lookup(&self, number: u64) -> Option<Lookup> {
+        self.block(number).map(Lookup::from)
+    }
+    /// As [`Chain::block_by_hash`], leaving the read of a stored block for
+    /// later.
+    fn lookup_by_hash(&self, hash: &[u8; 32]) -> Option<Lookup> {
+        self.block_by_hash(hash).map(Lookup::from)
+    }
     /// The block holding a transaction and its index in that block.
     fn transaction(&self, hash: &[u8; 32]) -> Option<(BlockRef<'_>, usize)>;
     /// Takes a raw transaction for inclusion and returns its hash.
@@ -1070,26 +1102,29 @@ async fn block_receipts<C: Chain>(
     let Some(block) = read(rpc, move |chain| receipts_block(chain, &args)).await? else {
         return Ok(None);
     };
-    tokio::task::spawn_blocking(move || Some(shared_receipts(&held, &block)))
+    tokio::task::spawn_blocking(move || Some(shared_receipts(&held, &*block.block()?)))
         .await
         .map_err(|e| failed(e.to_string()))
 }
 
-/// The block `eth_getBlockReceipts` asks for, shared so that its receipts
-/// are encoded once the chain is released.
-fn receipts_block(
-    node: &dyn Chain,
-    args: &[Value],
-) -> Result<Option<Arc<Block>>, ErrorObjectOwned> {
+/// The block `eth_getBlockReceipts` asks for, shared so that it is read
+/// if stored and its receipts are encoded once the chain is released.
+fn receipts_block(node: &dyn Chain, args: &[Value]) -> Result<Option<Lookup>, ErrorObjectOwned> {
     let tag = arg(args, 0)?;
-    let block = match tag.as_str().filter(|tag| tag.len() == 66) {
-        Some(_) => node.block_by_hash(&hash(tag)?),
+    match tag.as_str().filter(|tag| tag.len() == 66) {
+        Some(_) => Ok(node.lookup_by_hash(&hash(tag)?)),
         None => match tag.get("blockHash") {
-            Some(hash_value) => node.block_by_hash(&hash(hash_value)?),
-            None => held(node, block_number(node, tag)?)?,
+            Some(hash_value) => Ok(node.lookup_by_hash(&hash(hash_value)?)),
+            None => {
+                let (number, earliest) = (block_number(node, tag)?, node.earliest());
+                match number {
+                    0 => Ok(node.lookup(earliest)),
+                    number if number < earliest => Err(not_held(number, earliest)),
+                    number => Ok(node.lookup(number)),
+                }
+            }
         },
-    };
-    Ok(block.map(BlockRef::into_shared))
+    }
 }
 
 /// A follower that forwards transactions asks where it sent them for the

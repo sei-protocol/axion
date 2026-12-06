@@ -23,9 +23,11 @@ use crate::{auth, flag, net, tx_hash, Account, Auth, Call};
 
 const ERC20: &str = include_str!("../contracts/erc20.hex");
 const CLOB: &str = include_str!("../contracts/clob.hex");
-/// The most transactions one batch request carries: under the server's
-/// 5 MiB body limit at the largest ML-DSA-44 transaction.
+/// The most transactions one batch request carries.
 const BATCH: usize = 200;
+/// The most bytes of transactions one batch request carries: their hex is
+/// under the server's 5 MiB body limit.
+const BATCH_BYTES: usize = 2 << 20;
 const TICK: Duration = Duration::from_millis(20);
 /// The kernel's clock ticks a second, in which `/proc` counts CPU time.
 const CLK_TCK: f64 = 100.0;
@@ -702,15 +704,17 @@ async fn step(
             sent += 1;
         }
         for (owner, lane) in lanes {
-            // Requests of at most `BATCH` transactions' worth.
+            // Requests of at most `BATCH` transactions' worth and
+            // `BATCH_BYTES`.
             let mut requests = vec![Vec::new()];
-            let mut txs = 0;
+            let (mut txs, mut bytes) = (0, 0);
             for i in lane {
-                if txs + units.0[i].txs.len() > BATCH && txs > 0 {
+                let (more, long) = (units.0[i].txs.len(), units.1[i].len());
+                if txs > 0 && (txs + more > BATCH || bytes + long > BATCH_BYTES) {
                     requests.push(Vec::new());
-                    txs = 0;
+                    (txs, bytes) = (0, 0);
                 }
-                txs += units.0[i].txs.len();
+                (txs, bytes) = (txs + more, bytes + long);
                 requests.last_mut().expect("one at least").push(i);
             }
             for batch in requests {

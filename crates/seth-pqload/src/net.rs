@@ -119,6 +119,19 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
             registry.insert(word(slot), word(value).into());
         }
     }
+    // With `--relayed`, every account lets account 0 sign for it.
+    if flags.contains_key("relayed") && auth != Auth::Classical {
+        let grant = seth_sip5::state::Grant {
+            relayer: Account::new(0, auth).address,
+            expiry: u64::MAX,
+            target: Address::ZERO,
+        };
+        for i in 0..accounts {
+            for (slot, value) in grant.words(Account::new(i, auth).address) {
+                registry.insert(word(slot), word(value).into());
+            }
+        }
+    }
     if !registry.is_empty() {
         let account = json!({"balance": "0x0", "nonce": "0x1", "storage": registry});
         alloc.insert(format!("{REGISTRY:#x}"), account);

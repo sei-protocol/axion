@@ -1117,6 +1117,20 @@ impl Node {
         mempool.insert_batch(txs, executed, balance)
     }
 
+    /// [`Self::submit_batch`] for a relayed batch of many senders, each
+    /// transaction with its sender's executed nonce and balance.
+    pub fn submit_relay(
+        &self,
+        txs: Vec<(Tx, u64, U256)>,
+        next: u64,
+    ) -> std::result::Result<(), Refused> {
+        let mut mempool = self.lock_mempool();
+        if mempool.stale(next) {
+            return Err(Refused::Stale);
+        }
+        mempool.insert_relay(txs)
+    }
+
     /// The next nonce of `sender`, whose nonce is `executed` in the state that
     /// executed the roads below `next`, counting its transactions in this
     /// member's lane. `None` if that state is older than the pool's.

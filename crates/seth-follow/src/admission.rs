@@ -732,6 +732,61 @@ impl Gate {
         })
     }
 
+    /// [`Self::pool_batch`] for a relayed batch: each transaction is its
+    /// own sender's next, paid from its own balance.
+    fn pool_relay(
+        &self,
+        node: &Node,
+        raws: Vec<Vec<u8>>,
+        txs: Vec<DecodedTx>,
+    ) -> Result<[u8; 32], String> {
+        let env = self.env();
+        let mut pending = Vec::with_capacity(txs.len());
+        for (i, (tx, raw)) in txs.iter().zip(raws).enumerate() {
+            check_tx(tx, &env)?;
+            pending.push(Tx {
+                raw,
+                sender: tx.sender,
+                nonce: tx.nonce(),
+                gas_wanted: tx.gas_limit(),
+                gas_estimated: tx.gas_limit(),
+                cost: cost(tx)?.to_be_bytes(),
+                batch: Batch {
+                    before: i as u16,
+                    after: (txs.len() - 1 - i) as u16,
+                },
+                fees: fees(tx),
+            });
+        }
+        loop {
+            let view = self.published.load();
+            let read = |_| "reading the state database";
+            let mut queued = Vec::with_capacity(txs.len());
+            for (tx, pending) in txs.iter().zip(&pending) {
+                if view.code(&tx.sender).map_err(read)? == Code::Contract {
+                    return Err("sender not an eoa".into());
+                }
+                let balance = self.balance_in(&view, tx.sender.into()).map_err(read)?;
+                let nonce = view.nonce(&tx.sender).map_err(read)?;
+                queued.push((pending.clone(), nonce, balance));
+            }
+            let params = Params::read(|slot| view.registry(slot)).map_err(read)?;
+            seth_evm_tx::authorize_batch(&txs, &params, view.next, |slot| view.registry(slot))
+                .map_err(read)?
+                .map_err(|why| format!("unauthorized: {why}"))?;
+            match node.submit_relay(queued, view.next) {
+                Ok(()) => {
+                    for tx in &txs {
+                        self.senders.keep(tx.hash, tx.sender, view.next);
+                    }
+                    return Ok(txs[0].hash);
+                }
+                Err(Refused::Stale) => {}
+                Err(refused) => return Err(format!("relayed batch refused: {refused:?}")),
+            }
+        }
+    }
+
     /// Puts one sender's whole batch `txs`, with bytes `raws`, in `node`'s
     /// pool, all or none, and returns the hash of its first transaction. Its
     /// one signature is always checked: nothing else ties it to its sender.
@@ -751,6 +806,9 @@ impl Gate {
         }
         let env = self.env();
         let (first, sender) = (&txs[0], Address::from(txs[0].sender));
+        if matches!(seth_evm_tx::batch_of(first), Some((.., true))) {
+            return self.pool_relay(node, raws, txs);
+        }
         let mut pending = Vec::with_capacity(txs.len());
         let mut total = U256::ZERO;
         for (i, (tx, raw)) in txs.iter().zip(raws).enumerate() {

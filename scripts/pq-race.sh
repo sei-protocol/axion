@@ -17,6 +17,9 @@
 #   sip5-batch, sip5-slh-batch, sip5-87-batch, sip5-slh192f-batch
 #              those whose makers sign what they send in each BATCH_MS
 #              under one signature
+#   sip5-87-relay, sip5-slh192f-relay
+#              those whose accounts all let one relayer sign what each lane's
+#              send in each RELAY_MS under its one signature
 #
 # Environment:
 #   SIZES         validators per network            (default "6 25")
@@ -33,6 +36,7 @@
 #   MAKER_SHARE   percentage of each step sent by makers (default 0)
 #   MAKER_RATE    tx/s each maker sends             (default 200)
 #   BATCH_MS      how long a maker gathers a batch  (default 100)
+#   RELAY_MS      how long the relayer gathers a batch (default 100)
 #   PQ_CONSENSUS  committee signatures of the SIP-5 variants: mldsa87,
 #                 mldsa65, classical                (default mldsa87)
 #   BASELINE_REF  the classical baseline            (default origin/main)
@@ -66,6 +70,7 @@ pq_consensus=${PQ_CONSENSUS:-mldsa87}
 maker_share=${MAKER_SHARE:-0}
 maker_rate=${MAKER_RATE:-200}
 batch_ms=${BATCH_MS:-100}
+relay_ms=${RELAY_MS:-100}
 baseline_ref=${BASELINE_REF:-origin/main}
 chain=PQRACE
 
@@ -124,7 +129,7 @@ start() {
 
 read -r -a names <<<"$workloads"
 for variant in $variants; do
-    batch=()
+    batch=() relayed=()
     if [ "$variant" = classical ]; then
         auth=classical consensus=classical prefix=RATES
         [ -d "$work/baseline" ] || git worktree add --detach "$work/baseline" "$baseline_ref"
@@ -141,6 +146,8 @@ for variant in $variants; do
         sip5-87-batch) auth=mldsa87 prefix=RATES batch=(--batch-ms "$batch_ms") ;;
         sip5-slh192f) auth=slh192f prefix=SLH_RATES ;;
         sip5-slh192f-batch) auth=slh192f prefix=SLH_RATES batch=(--batch-ms "$batch_ms") ;;
+        sip5-87-relay) auth=mldsa87 prefix=RATES batch=(--relay-ms "$relay_ms") relayed=(--relayed 1) ;;
+        sip5-slh192f-relay) auth=slh192f prefix=SLH_RATES batch=(--relay-ms "$relay_ms") relayed=(--relayed 1) ;;
         *) echo "unknown variant $variant" >&2; exit 1 ;;
         esac
         consensus=$pq_consensus
@@ -159,7 +166,7 @@ for variant in $variants; do
             # Each workload has a network of its own, whose chain data goes
             # once it is measured: a run writes tens of gigabytes.
             rm -rf "$net"
-            "$load" net --dir "$net" --validators "$n" --accounts "$total" --auth "$auth" --consensus "$consensus"
+            "$load" net --dir "$net" --validators "$n" --accounts "$total" --auth "$auth" --consensus "$consensus" "${relayed[@]}"
             start "$node" "$net"
             "$load" run --dir "$net" --workload "${names[$i]}" --auth "$auth" \
                 --rates "$(IFS=,; echo "${rates[*]}")" --step-secs "$step_secs" \

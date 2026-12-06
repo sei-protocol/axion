@@ -328,6 +328,43 @@ impl Mempool {
         Ok(())
     }
 
+    /// Queues `txs`, a relayed batch of many senders in index order, each
+    /// with its sender's executed nonce and balance, or none of them. Each
+    /// is its sender's next, and replaces nothing.
+    pub fn insert_relay(&mut self, txs: Vec<(Tx, u64, U256)>) -> Result<(), Refused> {
+        let (mut bytes, mut wanted, mut estimated) = (0usize, 0u64, 0u64);
+        let mut ahead: HashMap<[u8; 20], (u64, U256)> = HashMap::new();
+        for (tx, executed, balance) in &txs {
+            bytes += tx.raw.len();
+            wanted = wanted.saturating_add(tx.gas_wanted);
+            estimated = estimated.saturating_add(tx.gas_estimated);
+            let next = self.next_nonce(&tx.sender, *executed);
+            let owed = self.pending.get(&tx.sender).map_or(U256::ZERO, |p| p.owed);
+            let (want, owed) = ahead.entry(tx.sender).or_insert((next, owed));
+            if tx.nonce != *want {
+                return Err(Refused::Nonce { want: *want });
+            }
+            if *want - *executed >= MAX_SENDER_TXS {
+                return Err(Refused::Sender);
+            }
+            *want += 1;
+            *owed = owed.saturating_add(U256::from_be_bytes(tx.cost));
+            if *owed > *balance {
+                return Err(Refused::Funds { want: *owed });
+            }
+        }
+        if !self.limits.fits(txs.len(), bytes, wanted, estimated) {
+            return Err(Refused::TooLarge);
+        }
+        if self.queue.len() + txs.len() > self.capacity {
+            return Err(Refused::Full);
+        }
+        for (tx, executed, balance) in txs {
+            self.queue_tx(tx, executed, balance)?;
+        }
+        Ok(())
+    }
+
     /// Queues `tx` as [`Mempool::insert`] does, holding it past a gap, but
     /// queues none of the held transactions it lets follow.
     #[inline(always)]

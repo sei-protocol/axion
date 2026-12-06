@@ -23,7 +23,7 @@ use seth_sip5::{FN_DSA_512, ML_DSA_44, ML_DSA_87, SLH_DSA_SHA2_128S, SLH_DSA_SHA
 const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts N --auth AUTH [--base-port P] [--consensus classical|mldsa65|mldsa87]\n\
                      \x20      seth-pqload run --dir DIR --workload noop|erc20|clob --auth AUTH --rates R[,R...]\n\
                      \x20                      --first-account I --accounts N --step-secs S --out FILE [--pids FILE]\n\
-                     \x20                      [--presigned DIR] [--maker-share PCT --maker-rate R [--batch-ms MS]]\n\
+                     \x20                      [--presigned DIR] [--maker-share PCT --maker-rate R [--batch-ms MS]] [--relay-ms MS]\n\
                      \x20      --maker-share sends that percentage of each step from accounts sending R a second\n\
                      \x20      each; --batch-ms has each sign what it sends in that long under one signature.\n\
                      AUTH is classical, mldsa44, mldsa87, slh128s, slh192f or fndsa512.";
@@ -158,6 +158,24 @@ impl Account {
         let raws: Vec<Vec<u8>> = txs.iter().map(PqAuthTx::encode).collect();
         let hashes = raws.iter().map(|raw| tx_hash(raw)).collect();
         (seth_sip5::tx::encode_batch(&raws), hashes)
+    }
+}
+
+impl Account {
+    /// The transactions of `calls`, each of the account beside it, under
+    /// this account's one signature: what `eth_sendRawTransaction` takes.
+    pub fn sign_relay<'a>(&self, calls: impl Iterator<Item = (&'a Account, &'a Call)>) -> Vec<u8> {
+        let key = self.pq.as_ref().expect("a relayer signs with a bound key");
+        let mut txs: Vec<PqAuthTx> = calls
+            .map(|(sender, call)| sender.pq_tx(call).expect("a bound sender").1)
+            .collect();
+        let sign = |message: &B256| key.sign(message.as_slice());
+        assert!(
+            seth_sip5::tx::sign_relay(&mut txs, self.address, key.alg(), 0, sign),
+            "a batch within the limit"
+        );
+        let raws: Vec<Vec<u8>> = txs.iter().map(PqAuthTx::encode).collect();
+        seth_sip5::tx::encode_batch(&raws)
     }
 }
 

@@ -262,8 +262,10 @@ impl Signed5<'_> {
 }
 
 /// The first nonce and the count of the batch `tx` belongs to, if it
-/// belongs to one. Two batches of one sender in a block differ in one of
-/// them: a batch and a shorter one replacing it share the first nonce.
+/// belongs to one. The pair groups a block's transactions and names no
+/// one batch: a batch and a shorter one replacing it share the first
+/// nonce, and two batches of the same nonces share both, whose mix the
+/// signature check of [`authorize_batch`] refuses.
 pub fn batch_of(tx: &DecodedTx) -> Option<(u64, u16)> {
     match tx.pq.as_deref() {
         Some(PqTx::Auth(auth)) => auth.batch.map(|batch| (batch.first_nonce, batch.count)),
@@ -496,6 +498,7 @@ impl DecodedTx {
     /// The EIP-2718 transaction type byte (0 for legacy).
     pub fn tx_type(&self) -> u8 {
         match self.pq.as_deref() {
+            Some(PqTx::Auth(auth)) if auth.batch.is_some() => seth_sip5::PQ_BATCH_TX_TYPE,
             Some(PqTx::Auth(_)) => seth_sip5::PQ_AUTH_TX_TYPE,
             Some(PqTx::SetKey(_)) => seth_sip5::SET_PQ_KEY_TX_TYPE,
             Some(PqTx::Create(_)) => seth_sip5::CREATE_PQ_ACCOUNT_TX_TYPE,

@@ -306,7 +306,9 @@ impl Mempool {
             bytes += tx.raw.len();
             wanted = wanted.saturating_add(tx.gas_wanted);
             estimated = estimated.saturating_add(tx.gas_estimated);
-            owed = owed.saturating_add(U256::from_be_bytes(tx.cost));
+            owed = owed
+                .checked_add(U256::from_be_bytes(tx.cost))
+                .ok_or(Refused::Funds { want: U256::MAX })?;
         }
         if !self.limits.fits(txs.len(), bytes, wanted, estimated) {
             return Err(Refused::TooLarge);

@@ -2401,7 +2401,9 @@ impl Node {
                 // A proposal voted for has had its LaneQCs verified.
                 if let (Some(Msg::Proposal(p)), true) = (&msg.t, voted(&step)) {
                     let qcs = p.lane_qcs.iter().filter_map(LaneQc::header);
-                    for h in qcs.chain(&p.tip_headers) {
+                    // Only a post-quantum committee has its tip headers verified.
+                    let tips = p.tip_headers.iter().filter(|_| hot::scheme().is_some());
+                    for h in qcs.chain(tips) {
                         if let (Some(lane), Ok(hash)) = (lane_of(h), block_header_hash(h)) {
                             st.tally.hear(lane, h, hash);
                         }

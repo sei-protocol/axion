@@ -34,25 +34,33 @@ pub const BINDING_SET: B256 =
 pub const ACCOUNT_CREATED: B256 =
     b256!("0xd8985b04496fdd2c4026e916beae24f4c7127de8f0da8e9ede9bbac92a65bc1e");
 
+/// The largest input the registry accepts: a binding of the longest
+/// signatures, three of SLH-DSA-SHA2-192f's 35,664 bytes.
+pub const MAX_REGISTRY_INPUT: usize = 128 << 10;
+
 const GOVERN: u8 = 0xF0;
 /// `GRANT || terms`: the caller's grant, see [`Grant::terms`].
 pub const GRANT: u8 = 0xE0;
 const SET_CUTOFF: u8 = 1;
 const DEPRECATE: u8 = 2;
 
-/// `inner` with the registry beside it.
+/// `inner` with the registry beside it, on a chain SIP-5 is active on.
 pub struct Registry<'a> {
     inner: &'a dyn Natives,
     addresses: Vec<Address>,
 }
 
 impl<'a> Registry<'a> {
-    pub fn new(inner: &'a dyn Natives) -> Self {
+    pub fn new(inner: &'a dyn Natives, active: bool) -> Self {
         let mut addresses = inner.addresses().to_vec();
-        if let Err(at) = addresses.binary_search(&REGISTRY) {
+        if let (true, Err(at)) = (active, addresses.binary_search(&REGISTRY)) {
             addresses.insert(at, REGISTRY);
         }
         Self { inner, addresses }
+    }
+
+    fn active(&self) -> bool {
+        self.addresses.binary_search(&REGISTRY).is_ok()
     }
 }
 
@@ -62,7 +70,7 @@ impl Natives for Registry<'_> {
     }
 
     fn required_gas(&self, address: Address, input: &[u8]) -> u64 {
-        if address != REGISTRY {
+        if address != REGISTRY || !self.active() {
             return self.inner.required_gas(address, input);
         }
         match Tx::decode(input) {
@@ -80,8 +88,15 @@ impl Natives for Registry<'_> {
         }
     }
 
+    fn max_input(&self, address: Address) -> usize {
+        if address != REGISTRY || !self.active() {
+            return self.inner.max_input(address);
+        }
+        MAX_REGISTRY_INPUT
+    }
+
     fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
-        if call.address != REGISTRY {
+        if call.address != REGISTRY || !self.active() {
             return self.inner.run(call, state);
         }
         if call.delegate_call || call.read_only {

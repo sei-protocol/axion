@@ -66,7 +66,7 @@ impl Params {
         Self::genesis(NO_CUTOFF, NO_CUTOFF)
     }
 
-    /// Parameters with both profiles allowed and PIN notice windows of
+    /// Parameters with the standardized profiles allowed, notice windows of
     /// 100 blocks, 8 probes and 64 MiB of authentication bytes a block.
     pub fn genesis(h_reg: u64, h_q: u64) -> Self {
         Self {
@@ -77,7 +77,7 @@ impl Params {
             max_auth_bytes_per_block: 64 << 20,
             max_create_probes: 8,
             admin: Address::ZERO,
-            allowed: IMPLEMENTED.iter().fold(0, |bits, alg| bits | 1 << alg),
+            allowed: (IMPLEMENTED.iter()).fold(0, |bits, alg| bits | 1 << alg) & !(1 << FN_DSA_512),
             deprecations: BTreeMap::new(),
         }
     }
@@ -100,11 +100,11 @@ impl Params {
     /// Reads the parameters; a registry never written is [`Self::inactive`].
     pub fn read<E>(mut slot: impl FnMut(U256) -> Result<U256, E>) -> Result<Self, E> {
         let mut word = |n: u64| slot(U256::from(n));
-        let Some(h_reg) = word(H_REG)?.saturating_to::<u64>().checked_sub(1) else {
+        let Some(h_reg) = word(H_REG)?.checked_sub(U256::from(1)) else {
             return Ok(Self::inactive());
         };
         let mut params = Self {
-            h_reg,
+            h_reg: h_reg.saturating_to(),
             h_q: word(H_Q)?.saturating_to(),
             cutoff_notice: word(CUTOFF_NOTICE)?.saturating_to(),
             deprecate_notice: word(DEPRECATE_NOTICE)?.saturating_to(),
@@ -394,6 +394,9 @@ mod tests {
     fn parameters_round_trip_and_an_unwritten_registry_is_inactive() {
         let mut store = Store::new();
         assert_eq!(Params::read(read(&store)), Ok(Params::inactive()));
+        let mut unwritten = Store::new();
+        unwritten.extend(Params::inactive().words());
+        assert_eq!(Params::read(read(&unwritten)), Ok(Params::inactive()));
         let mut params = Params::genesis(0, NO_CUTOFF);
         params.admin = Address::repeat_byte(7);
         params.deprecations.insert(SLH_DSA_SHA2_128S, 900);

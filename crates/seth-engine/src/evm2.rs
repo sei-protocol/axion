@@ -40,7 +40,7 @@ use revm::{
 
 use crate::{
     check_balances_conserved,
-    natives::{NativeCall, NativeOutcome, NativeState, Natives, MAX_INPUT},
+    natives::{NativeCall, NativeOutcome, NativeState, Natives},
     AccountChange, Engine, EngineError, EngineOutput, Env, Outcome, PreState, Refusal,
     StateReadError, HISTORY_STORAGE_ADDRESS, SSTORE_SET,
 };
@@ -254,7 +254,7 @@ impl PrecompileProvider<BaseEvmTypes> for Evm2Provider<'_> {
             return PrecompileProvider::execute(&mut self.eth, evm, message, gas);
         }
         let raw = evm.message_input(message);
-        if raw.len() > MAX_INPUT {
+        if raw.len() > self.natives.max_input(address) {
             return Some(Err(PrecompileError::Halt(PrecompileHalt::Other(
                 "native input too large".into(),
             ))));

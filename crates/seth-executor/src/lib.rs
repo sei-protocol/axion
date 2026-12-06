@@ -1287,8 +1287,12 @@ pub fn plan_decoded(
         epoch: context.epoch,
         closing_epoch: context.closing_epoch,
     };
-    let natives: &dyn Natives = &Registry::new(natives);
     let pre = WithAbsent { state, absent };
+    // A chain that never wrote the registry's parameters has no registry.
+    let params = Params::read(|slot| pre.storage(REGISTRY, slot));
+    let active =
+        params.map_err(|e| BlockError::Engine(EngineError::State(e)))? != Params::inactive();
+    let natives: &dyn Natives = &Registry::new(natives, active);
     let begun = seth_engine::begin_block(&env, &pre, natives).map_err(BlockError::Engine)?;
     let start = Overlay {
         base: &pre,
@@ -1402,7 +1406,7 @@ fn validate_decoded(
             },
         ));
     }
-    if !matches!(tx.tx_type(), 0 | 1 | 2 | 4 | 0x70..=0x72) {
+    if !matches!(tx.tx_type(), 0 | 1 | 2 | 4 | 0x70..=0x73) {
         return Err(invalid(
             index,
             &tx,

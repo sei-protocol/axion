@@ -958,7 +958,8 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         if !local.is_null() {
             return Ok(local);
         }
-        if let Some(tx) = pending_member(&rpc, &args) {
+        let pending = pending_member(&rpc, &args).await?;
+        if let Some(tx) = pending.and_then(|raw| served(&raw).ok()) {
             return Ok(tx_json(&tx, quantity(tx.max_fee_per_gas()), None));
         }
         match &rpc.forward {
@@ -978,8 +979,8 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         if !local.is_null() {
             return Ok(local);
         }
-        if let Some((sent, at)) = member(&rpc, &args) {
-            return Ok(data(&sent.raws[at]));
+        if let Some(raw) = pending_member(&rpc, &args).await? {
+            return Ok(data(&raw));
         }
         match &rpc.forward {
             Some(client) => relay(client, "eth_getRawTransactionByHash", args).await,
@@ -1189,10 +1190,12 @@ async fn send_batch<C: Chain>(
             "the node sequencing the batch answered {taken}, not the hash of its first transaction"
         )));
     }
+    // Remembered first, so a subscriber finds what it is told of.
+    let sent = rpc.batches.remember(sent);
     for hash in &sent.hashes {
         _ = rpc.sent.send(*hash);
     }
-    Ok(rpc.batches.remember(sent))
+    Ok(sent)
 }
 
 /// The remembered batch holding the transaction whose hash `args` gives,
@@ -1201,39 +1204,72 @@ fn member<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Option<(Arc<Sent>, usize)> 
     rpc.batches.of(&hash(args.first()?).ok()?)
 }
 
-/// The transaction of a remembered batch whose hash `args` gives, while it
-/// can still be in no block: its batch was sent within
-/// [`batches::BATCH_TTL`].
-fn pending_member<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Option<DecodedTx> {
-    let (sent, at) = member(rpc, args)?;
-    if sent.expired() {
-        return None;
+/// The transaction of a remembered batch whose hash `args` gives, while
+/// the batch can still be included: it was sent within
+/// [`batches::BATCH_TTL`] and is not [`replaced`].
+async fn pending_member<C: Chain>(
+    rpc: &Arc<Rpc<C>>,
+    args: &[Value],
+) -> Result<Option<Vec<u8>>, ErrorObjectOwned> {
+    let Some((sent, at)) = member(rpc, args).filter(|(sent, _)| !sent.expired()) else {
+        return Ok(None);
+    };
+    let pending = read(rpc.clone(), move |chain| {
+        let included = |hash: &[u8; 32]| chain.transaction(hash).is_some();
+        Ok((!replaced(chain, &sent, at, included)).then(|| sent.raws[at].clone()))
+    });
+    pending.await
+}
+
+/// Whether transaction `at` of the batch can no longer be included. A
+/// sender's own batch is included only whole, so none of it can be once a
+/// part of it is in a block, or none is and its sender has used its first
+/// nonce. A relayed batch runs without the transactions the order leaves
+/// out, so each stands by its own sender's nonce.
+fn replaced(
+    node: &dyn Chain,
+    sent: &Sent,
+    at: usize,
+    included: impl Fn(&[u8; 32]) -> bool,
+) -> bool {
+    let used = |(sender, nonce): (_, u64)| node.state().nonce(&sender).unwrap_or(0) > nonce;
+    if sent.relayer.is_some() {
+        return !included(&sent.hashes[at]) && used(sent.members[at]);
     }
-    served(&sent.raws[at]).ok()
+    let held = sent.hashes.iter().filter(|hash| included(hash)).count();
+    match held {
+        0 => used(sent.members[0]),
+        held => held < sent.hashes.len(),
+    }
 }
 
 /// A remembered batch: each transaction's hash, sender and nonce, and where
-/// it stands. One a block holds is `included`; one whose nonce its sender
-/// has used without it is `replaced`, as is every one of a sender's own
-/// batch that ran in part, which cannot be; one sent longer ago than
+/// it stands. One a block holds is `included`; any other that is
+/// [`replaced`] is `replaced`; one sent longer ago than
 /// [`batches::BATCH_TTL`] is `dropped`; any other is `pending`.
 ///
 /// A relayed batch names its `relayer`, and has no `from` or `firstNonce`:
 /// its senders are many.
 fn batch_json(node: &dyn Chain, sent: &Sent) -> Value {
+    let blocks: Vec<Option<u64>> = (sent.hashes.iter())
+        .map(|hash| node.transaction(hash).map(|(block, _)| block.number))
+        .collect();
+    let at = |hash: &[u8; 32]| sent.hashes.iter().position(|h| h == hash);
+    let held = |hash: &[u8; 32]| at(hash).is_some_and(|i| blocks[i].is_some());
     let members: Vec<Value> = (sent.hashes.iter().zip(&sent.members))
-        .map(|(hash, (sender, at))| {
-            let included = node.transaction(hash).map(|(block, _)| block.number);
+        .zip(&blocks)
+        .enumerate()
+        .map(|(i, ((hash, (sender, nonce)), &included))| {
             let status = match included {
                 Some(_) => "included",
-                None if node.state().nonce(sender).unwrap_or(0) > *at => "replaced",
+                None if replaced(node, sent, i, held) => "replaced",
                 None if sent.expired() => "dropped",
                 None => "pending",
             };
             json!({
                 "hash": data(hash),
                 "from": data(sender),
-                "nonce": quantity(*at),
+                "nonce": quantity(*nonce),
                 "status": status,
                 "blockNumber": included.map(quantity),
             })

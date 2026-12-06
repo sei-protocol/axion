@@ -406,4 +406,6 @@ PQ_RACE_DIR=$PWD/target/race PQ_RACE_OUT=$PWD/target/race.json SIZES=6 \
 ```
 
 The raw outputs of these runs are on branch `masih/1796453199-pq-bytes` under
-`pq-bytes/`; they are not kept here.
+`pq-bytes/`; they are not kept here. Nor are the `sip5-local` and `sip5-fn-local`
+variants, `with_local` and `SETH_LOCAL_BLOCKS`: the race command runs as
+written on that branch only, and here with those two variants left out.

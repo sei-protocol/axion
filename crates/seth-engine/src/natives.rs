@@ -5,9 +5,8 @@ use alloy_primitives::{Address, Bytes, Log, U256};
 
 use crate::Env;
 
-/// The largest input a native contract accepts: a SIP-5 binding of the
-/// longest signatures, three of SLH-DSA-SHA2-192f's 35,664 bytes.
-pub const MAX_INPUT: usize = 128 << 10;
+/// The largest input a native contract accepts, unless it says otherwise.
+pub const MAX_INPUT: usize = 32 << 10;
 
 /// One call to a native contract.
 #[derive(Debug, Clone, Copy)]
@@ -69,6 +68,10 @@ pub trait Natives: Sync {
     /// The flat cost of a call, before its storage and log access.
     fn required_gas(&self, address: Address, input: &[u8]) -> u64;
     fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome;
+    /// The largest input the contract at `address` accepts.
+    fn max_input(&self, _address: Address) -> usize {
+        MAX_INPUT
+    }
     /// Runs at block start before the EIP-2935 parent hash is stored, free of
     /// gas. An error fails the block.
     fn set_up(&self, _env: &Env, _state: &mut dyn NativeState) -> Result<(), HookError> {

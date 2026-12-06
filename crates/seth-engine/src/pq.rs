@@ -34,6 +34,10 @@ pub const BINDING_SET: B256 =
 pub const ACCOUNT_CREATED: B256 =
     b256!("0xd8985b04496fdd2c4026e916beae24f4c7127de8f0da8e9ede9bbac92a65bc1e");
 
+/// The largest input the registry accepts: a binding of the longest
+/// signatures, three of SLH-DSA-SHA2-192f's 35,664 bytes.
+pub const MAX_REGISTRY_INPUT: usize = 128 << 10;
+
 const GOVERN: u8 = 0xF0;
 const SET_CUTOFF: u8 = 1;
 const DEPRECATE: u8 = 2;
@@ -80,6 +84,13 @@ impl Natives for Registry<'_> {
             }
             _ => 0,
         }
+    }
+
+    fn max_input(&self, address: Address) -> usize {
+        if address != REGISTRY || !self.active() {
+            return self.inner.max_input(address);
+        }
+        MAX_REGISTRY_INPUT
     }
 
     fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {

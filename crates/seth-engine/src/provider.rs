@@ -11,7 +11,7 @@ use revm::{
     state::Bytecode,
 };
 
-use crate::natives::{NativeCall, NativeOutcome, NativeState, Natives, MAX_INPUT};
+use crate::natives::{NativeCall, NativeOutcome, NativeState, Natives};
 use crate::{Env, SSTORE_SET};
 
 const WARM_READ: u64 = 100;
@@ -80,7 +80,7 @@ impl<CTX: ContextTr> PrecompileProvider<CTX> for Provider<'_> {
             gas.spend_all();
             Ok(Some(InterpreterResult::new(result, Bytes::new(), gas)))
         };
-        if input.len() > MAX_INPUT {
+        if input.len() > self.natives.max_input(address) {
             return halt(gas, InstructionResult::PrecompileError);
         }
         if !gas.record_regular_cost(self.natives.required_gas(address, &input)) {

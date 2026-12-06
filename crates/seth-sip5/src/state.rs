@@ -66,7 +66,7 @@ impl Params {
         Self::genesis(NO_CUTOFF, NO_CUTOFF)
     }
 
-    /// Parameters with the two standardized profiles allowed, notice windows of
+    /// Parameters with the standardized profiles allowed, notice windows of
     /// 100 blocks, 8 probes and 64 MiB of authentication bytes a block.
     pub fn genesis(h_reg: u64, h_q: u64) -> Self {
         Self {
@@ -77,7 +77,7 @@ impl Params {
             max_auth_bytes_per_block: 64 << 20,
             max_create_probes: 8,
             admin: Address::ZERO,
-            allowed: 1 << ML_DSA_44 | 1 << SLH_DSA_SHA2_128S,
+            allowed: (IMPLEMENTED.iter()).fold(0, |bits, alg| bits | 1 << alg) & !(1 << FN_DSA_512),
             deprecations: BTreeMap::new(),
         }
     }

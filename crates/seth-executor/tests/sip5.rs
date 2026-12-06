@@ -921,15 +921,21 @@ fn a_road_with_a_batch_and_its_replacement_runs_only_one_that_outbids_every_nonc
         output.receipts.iter().map(cost).sum()
     };
 
-    // Two batches of the same nonces and tips: SIP-6 keeps the lower hash
-    // of each nonce, a part of each batch, and neither is authorized.
-    let old = encode(&pq_batch(me, &key, 1, 4, other));
-    let mut same = pq_batch(me, &key, 1, 4, other);
-    same.iter_mut().for_each(|tx| tx.value = U256::from(2));
-    let same = encode(&priced(&key, same, 0, 10));
+    // Two batches of the same nonces, each outbidding the other at two of
+    // them: SIP-6 keeps a part of each batch, and neither is authorized.
+    let mixed = |value: u8, tips: [u128; 4]| {
+        let mut txs = pq_batch(me, &key, 1, 4, other);
+        for (tx, tip) in txs.iter_mut().zip(tips) {
+            tx.value = U256::from(value);
+            tx.fees.max_priority_fee_per_gas = tip;
+            tx.fees.max_fee_per_gas = 11;
+        }
+        assert!(seth_sip5::tx::sign_batch(&mut txs, |message| key.sign(message.as_slice())));
+        encode(&txs)
+    };
+    let (old, same) = (mixed(1, [1, 0, 1, 0]), mixed(2, [0, 1, 0, 1]));
     let road = canonical(&[old.clone(), same.clone()].concat(), 1);
-    assert_eq!(road.len(), 4);
-    assert!(road != old && road != same);
+    assert!(road == [&old[0], &same[1], &old[2], &same[3]].map(Vec::clone));
     assert_eq!(chain.block(road).receipts.len(), 0);
 
     // A replacement outbidding every nonce wins them all, in either lane

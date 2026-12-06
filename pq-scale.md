@@ -118,10 +118,12 @@ these at 50,000 per 44 µs: 130,000 and 4,700,000.
   36 kB transaction is hashed, stored and sent to five peers: validators
   put 420 kB on the wire per included transaction at 100 tx/s and 1.4 MB at
   200 **[measured]**.
-- The batched SLH-DSA-SHAKE-192f ceiling here is the signer, not the
-  network **[inferred]**: validators used 5 of 8 cores at 1,600 tx/s, and
-  the refusals are `bad nonce`, which is what a maker's batches arriving out
-  of order look like when each takes 75 ms to sign beside the nodes.
+- The batched SLH-DSA-SHAKE-192f ceiling is not found. Validators used 5
+  of 8 cores at 1,600 tx/s **[measured]** and the refusals are `bad nonce`,
+  but those can be the load generator's own: it signs before the timed
+  sends, then sends a sender's batches concurrently, and the pool refuses a
+  batch that arrives ahead of the one before it. The runs do not tell that
+  from a limit of the network.
 - A binding signed by SLH-DSA-SHAKE-192f keys carries up to three
   signatures, about 107 kB and 15.8M gas of surcharge, close under the
   2^24 transaction gas cap **[inferred from the gas schedule]**.

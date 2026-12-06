@@ -83,6 +83,13 @@ impl Batches {
                 }
             }
         }
+        // The same batch sent again takes the place it had, not another.
+        if let Some((old, _)) = index.members.get(&sent.hashes[0]) {
+            if old.hashes == sent.hashes {
+                let old = old.clone();
+                index.batches.retain(|b| !Arc::ptr_eq(b, &old));
+            }
+        }
         for (i, hash) in sent.hashes.iter().enumerate() {
             index.members.insert(*hash, (sent.clone(), i));
         }

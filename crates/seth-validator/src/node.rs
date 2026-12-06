@@ -197,11 +197,14 @@ impl Tally {
         }
     }
 
-    /// Whether a vote for block `n` of `lane` needs no other voter: the
-    /// block is finalised, or a LaneQC is held for it or a later block.
-    fn settled(&self, lane: &[u8; 32], n: u64) -> bool {
-        let first = self.lanes.get(lane).map_or(0, |(first, _)| *first);
-        n < first || (self.qcs.get(lane)).is_some_and(|qcs| qcs.range(n..).next().is_some())
+    /// Whether block `n` of `lane` is finalised.
+    fn finalised(&self, lane: &[u8; 32], n: u64) -> bool {
+        n < self.lanes.get(lane).map_or(0, |(first, _)| *first)
+    }
+
+    /// The LaneQC held for block `n` of `lane`, or else for a later block.
+    fn qc_from(&self, lane: &[u8; 32], n: u64) -> Option<&LaneQc> {
+        Some(self.qcs.get(lane)?.range(n..).next()?.1)
     }
 
     /// The highest LaneQC on each lane that a proposal may extend it to.
@@ -1497,16 +1500,26 @@ impl Node {
         (!st.overdue.contains(&at)).then_some(at)
     }
 
-    /// Sends every member each vote that went to its lane's owner alone a
-    /// view timeout ago and that no LaneQC has settled, so that a leader can
-    /// still form the LaneQC when the owner does not.
+    /// For each vote that went to its lane's owner alone a view timeout ago
+    /// and whose block is not finalised, sends every member the LaneQC held
+    /// for the block, or the vote when none is. A leader then holds the
+    /// LaneQC or can form it, also when the owner sent its LaneQC to only
+    /// some members.
     fn send_overdue(&self, st: &mut State) {
         let now = Instant::now();
         while let Some(&(_, lane, n)) =
             (st.unsettled.front()).filter(|(at, ..)| now.duration_since(*at) >= self.view_timeout)
         {
             st.unsettled.pop_front();
-            if st.tally.settled(&lane, n) {
+            if st.tally.finalised(&lane, n) {
+                continue;
+            }
+            if let Some(qc) = st.tally.qc_from(&lane, n) {
+                let v = LaneVote {
+                    lane_vote: None,
+                    lane_qc: Some(qc.clone()),
+                };
+                let _ = self.lane_votes.send((v, None));
                 continue;
             }
             let vote = st.lane_votes.iter().find(|v| {
@@ -3173,7 +3186,7 @@ mod tests {
     }
 
     /// A vote for a peer's lane goes to that peer alone, and to every member
-    /// once a view timeout passes without a LaneQC for the block.
+    /// once a view timeout passes with no LaneQC held for the block.
     #[tokio::test]
     async fn a_vote_its_lane_s_owner_leaves_unanswered_goes_to_every_member() {
         let mut net = Net::new();
@@ -3197,8 +3210,9 @@ mod tests {
     }
 
     /// A lane's owner sends every member the LaneQC it forms. A member that
-    /// takes it, whichever way it sends its own votes, holds it to propose
-    /// and no longer sends its vote to every member.
+    /// takes it, whichever way it sends its own votes, holds it to propose.
+    /// Once a view timeout passes with the block not finalised, it sends
+    /// every member that LaneQC and not its vote.
     #[tokio::test]
     async fn a_member_keeps_the_lane_qc_its_owner_sends() {
         let mut net = Net::new();
@@ -3224,6 +3238,7 @@ mod tests {
         let mut sent = voter.lane_votes.subscribe();
         tokio::time::sleep(net.view_timeout).await;
         voter.send_overdue(&mut voter.lock());
+        assert_eq!(sent.try_recv().unwrap(), (qc, None));
         assert!(sent.try_recv().is_err());
     }
 

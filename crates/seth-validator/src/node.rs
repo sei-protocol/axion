@@ -1682,12 +1682,12 @@ impl Node {
             if !has_room(st) {
                 continue;
             }
-            let mut cuts = match hot::scheme() {
+            let (mut cuts, tip_votes) = match hot::scheme() {
                 Some(_) => {
                     let first = |lane: &[u8; 32]| st.tally.lanes.get(lane).map_or(0, |(f, _)| *f);
                     st.tips.cuts(&st.epoch, &st.lanes, first)
                 }
-                None => HashMap::new(),
+                None => Default::default(),
             };
             let qcs = match hot::scheme() {
                 Some(_) => cuts.iter().map(|(k, cut)| (*k, cut.qc.clone())).collect(),
@@ -1703,7 +1703,7 @@ impl Node {
                 let headers = lanes.filter_map(|lane| cuts.remove(&lane));
                 p.tip_headers = headers.flat_map(|cut| cut.headers).collect();
                 if hot::scheme().is_some() && !p.lane_qcs.is_empty() {
-                    p.tip_votes = st.tips.votes();
+                    p.tip_votes = tip_votes;
                 }
                 Stats::bump(&self.stats.proposals);
                 let step = st.consensus.on_proposal(p.clone()).map_err(other)?;

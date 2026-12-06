@@ -11,24 +11,23 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use alloy_primitives::{keccak256, Address, U256};
 
-use crate::{
-    lengths, FN_DSA_512, ML_DSA_44, ML_DSA_87, NO_CUTOFF, SLH_DSA_SHA2_128S, SLH_DSA_SHA2_192F,
-};
+use crate::{lengths, scheme, NO_CUTOFF, SCHEMES};
 
 /// The algorithms this client implements, the only ones governance can allow.
-pub const IMPLEMENTED: [u8; 5] = [
-    ML_DSA_44,
-    SLH_DSA_SHA2_128S,
-    FN_DSA_512,
-    ML_DSA_87,
-    SLH_DSA_SHA2_192F,
-];
+pub fn implemented() -> impl Iterator<Item = u8> {
+    SCHEMES.iter().map(|scheme| scheme.id)
+}
 
 const H_REG: u64 = 0;
 const H_Q: u64 = 1;
 const CUTOFF_NOTICE: u64 = 2;
 const DEPRECATE_NOTICE: u64 = 3;
 const MAX_AUTH_BYTES: u64 = 4;
+
+/// `MaxPQAuthBytesPerBlock` at genesis: 64 MiB, which must hold a binding's
+/// three signatures of the longest scheme or no block could take one.
+const GENESIS_AUTH_BYTES: u64 = 64 << 20;
+const _: () = assert!(GENESIS_AUTH_BYTES >= 3 * crate::MAX_SIGNATURE as u64);
 const MAX_PROBES: u64 = 5;
 const ADMIN: u64 = 6;
 const ALLOWED: u64 = 7;
@@ -66,7 +65,7 @@ impl Params {
         Self::genesis(NO_CUTOFF, NO_CUTOFF)
     }
 
-    /// Parameters with the standardized profiles allowed, notice windows of
+    /// Parameters with every scheme allowed, notice windows of
     /// 100 blocks, 8 probes and 64 MiB of authentication bytes a block.
     pub fn genesis(h_reg: u64, h_q: u64) -> Self {
         Self {
@@ -74,16 +73,16 @@ impl Params {
             h_q,
             cutoff_notice: 100,
             deprecate_notice: 100,
-            max_auth_bytes_per_block: 64 << 20,
+            max_auth_bytes_per_block: GENESIS_AUTH_BYTES,
             max_create_probes: 8,
             admin: Address::ZERO,
-            allowed: (IMPLEMENTED.iter()).fold(0, |bits, alg| bits | 1 << alg) & !(1 << FN_DSA_512),
+            allowed: implemented().fold(0, |bits, alg| bits | 1 << alg),
             deprecations: BTreeMap::new(),
         }
     }
 
     pub fn allowed(&self, alg: u8) -> bool {
-        alg < 64 && self.allowed >> alg & 1 == 1 && IMPLEMENTED.contains(&alg)
+        alg < 64 && self.allowed >> alg & 1 == 1 && scheme(alg).is_some()
     }
 
     /// Whether `alg` no longer authorizes at height `h`.
@@ -114,7 +113,7 @@ impl Params {
             allowed: word(ALLOWED)?.saturating_to(),
             deprecations: BTreeMap::new(),
         };
-        for alg in IMPLEMENTED {
+        for alg in implemented() {
             let dep = word(DEPRECATIONS + u64::from(alg))?.saturating_to::<u64>();
             if dep != 0 {
                 params.deprecations.insert(alg, dep);
@@ -136,7 +135,7 @@ impl Params {
             (ADMIN, U256::from_be_slice(self.admin.as_slice())),
             (ALLOWED, U256::from(self.allowed)),
         ];
-        for alg in IMPLEMENTED {
+        for alg in implemented() {
             let dep = self.deprecations.get(&alg).copied().unwrap_or(0);
             words.push((DEPRECATIONS + u64::from(alg), U256::from(dep)));
         }
@@ -184,8 +183,8 @@ impl Binding {
     }
 
     /// The public key of `address`'s binding `self`. Keys are cached by
-    /// their hash, so a transaction reads two slots rather than the 43 an
-    /// ML-DSA-44 binding fills. `None` if the stored words do not hash to
+    /// their hash, so a transaction reads two slots rather than the 83 an
+    /// ML-DSA-87 binding fills. `None` if the stored words do not hash to
     /// `key_hash`, which only corrupt state can cause.
     pub fn key<E>(
         &self,
@@ -243,7 +242,7 @@ impl Binding {
     }
 }
 
-/// About 70 MiB of ML-DSA-44 keys.
+/// About 124 MiB of ML-DSA-87 keys.
 const MAX_CACHED_KEYS: usize = 50_000;
 
 type Keys = Mutex<HashMap<[u8; 32], Arc<Vec<u8>>>>;
@@ -258,6 +257,7 @@ mod tests {
     use std::convert::Infallible;
 
     use super::*;
+    use crate::{ML_DSA_87, RETIRED, SLH_DSA_SHAKE_192F};
 
     type Store = HashMap<U256, U256>;
 
@@ -274,13 +274,16 @@ mod tests {
         assert_eq!(Params::read(read(&unwritten)), Ok(Params::inactive()));
         let mut params = Params::genesis(0, NO_CUTOFF);
         params.admin = Address::repeat_byte(7);
-        params.deprecations.insert(SLH_DSA_SHA2_128S, 900);
+        params.deprecations.insert(SLH_DSA_SHAKE_192F, 900);
         store.extend(params.words());
         assert_eq!(Params::read(read(&store)), Ok(params.clone()));
-        assert!(params.accepts_new(ML_DSA_44) && !params.accepts_new(SLH_DSA_SHA2_128S));
-        assert!(!params.disabled(SLH_DSA_SHA2_128S, 899));
-        assert!(params.disabled(SLH_DSA_SHA2_128S, 900));
-        assert!(params.disabled(6, 0));
+        assert!(params.accepts_new(ML_DSA_87) && !params.accepts_new(SLH_DSA_SHAKE_192F));
+        assert!(!params.disabled(SLH_DSA_SHAKE_192F, 899));
+        assert!(params.disabled(SLH_DSA_SHAKE_192F, 900));
+        for alg in RETIRED {
+            params.allowed |= 1 << alg;
+            assert!(!params.allowed(alg) && params.disabled(alg, 0));
+        }
     }
 
     #[test]
@@ -288,9 +291,9 @@ mod tests {
         let address = Address::repeat_byte(1);
         let mut store = Store::new();
         assert_eq!(Binding::read(address, read(&store)), Ok(None));
-        let long: Vec<u8> = (0..1312u32).map(|i| i as u8 | 1).collect();
+        let long: Vec<u8> = (0..2592u32).map(|i| i as u8 | 1).collect();
         let mut binding = Binding {
-            alg: ML_DSA_44,
+            alg: ML_DSA_87,
             transition_mode: 1,
             migration_nonce: 3,
             activate_height: u64::MAX,
@@ -311,10 +314,10 @@ mod tests {
             Ok(None)
         );
 
-        let short = [9u8; 32];
-        binding.alg = SLH_DSA_SHA2_128S;
+        let short = [9u8; 48];
+        binding.alg = SLH_DSA_SHAKE_192F;
         binding.key_hash = keccak256(short).0;
-        store.extend(binding.words(address, &short, Some(ML_DSA_44)));
+        store.extend(binding.words(address, &short, Some(ML_DSA_87)));
         assert_eq!(
             binding
                 .key(address, read(&store))
@@ -324,7 +327,7 @@ mod tests {
             short
         );
         let stored = store.values().filter(|w| !w.is_zero()).count();
-        assert_eq!(stored, 3);
+        assert_eq!(stored, 4);
 
         // A key that does not hash to the stored hash is refused.
         binding.key_hash = [5; 32];

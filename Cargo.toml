@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/seth-crypto",
     "crates/seth-pq",
-    "crates/seth-pqbytes",
     "crates/seth-pqload",
     "crates/seth-pqscale",
     "crates/seth-sip5",

@@ -101,6 +101,7 @@ enum Secret {
     MlDsa(PqdsaKeyPair),
     Sha2(Box<slh_dsa::SigningKey<Sha2_192f>>),
     Shake(Box<slh_dsa::SigningKey<Shake192f>>),
+    Shake256(Box<slh_dsa::SigningKey<Shake256f>>),
     /// A SHAKE key that signs on `threads` threads.
     Threaded(Box<slh_par::Key>, usize),
 }
@@ -149,15 +150,20 @@ impl Key {
                     &a, &b, &c,
                 )))
             }
-            (Scheme::Slh256fShake, _) => {
-                let (a, b, c) = parts();
-                let key = slh_par::Key::generate(slh_par::SHAKE_256F, &a, &b, &c);
-                Secret::Threaded(Box::new(key), threads.max(1))
-            }
             _ if threads > 0 => {
                 let (a, b, c) = parts();
-                let key = slh_par::Key::generate(slh_par::SHAKE_192F, &a, &b, &c);
+                let params = match scheme {
+                    Scheme::Slh256fShake => slh_par::SHAKE_256F,
+                    _ => slh_par::SHAKE_192F,
+                };
+                let key = slh_par::Key::generate(params, &a, &b, &c);
                 Secret::Threaded(Box::new(key), threads)
+            }
+            (Scheme::Slh256fShake, _) => {
+                let (a, b, c) = parts();
+                Secret::Shake256(Box::new(slh_dsa::SigningKey::slh_keygen_internal(
+                    &a, &b, &c,
+                )))
             }
             _ => {
                 let (a, b, c) = parts();
@@ -184,6 +190,10 @@ impl Key {
                 let vk: &slh_dsa::VerifyingKey<Shake192f> = (**sk).as_ref();
                 vk.to_vec()
             }
+            Secret::Shake256(sk) => {
+                let vk: &slh_dsa::VerifyingKey<Shake256f> = (**sk).as_ref();
+                vk.to_vec()
+            }
             Secret::Threaded(key, _) => key.public(),
         }
     }
@@ -204,6 +214,10 @@ impl Key {
                 .expect("the context is empty")
                 .to_vec(),
             Secret::Shake(sk) => sk
+                .try_sign_with_context(&msg, &[], None)
+                .expect("the context is empty")
+                .to_vec(),
+            Secret::Shake256(sk) => sk
                 .try_sign_with_context(&msg, &[], None)
                 .expect("the context is empty")
                 .to_vec(),
@@ -303,10 +317,12 @@ mod tests {
 
     #[test]
     fn a_threaded_key_is_the_library_s_key() {
-        let library = Key::from_seed_on(Scheme::Slh192fShake, &[9; 32], 0);
-        let threaded = Key::from_seed_on(Scheme::Slh192fShake, &[9; 32], 4);
-        assert_eq!(threaded.public(), library.public());
-        assert!(threaded.sign(b"tag", b"msg") == library.sign(b"tag", b"msg"));
+        for scheme in [Scheme::Slh192fShake, Scheme::Slh256fShake] {
+            let library = Key::from_seed_on(scheme, &[9; 32], 0);
+            let threaded = Key::from_seed_on(scheme, &[9; 32], 4);
+            assert_eq!(threaded.public(), library.public());
+            assert!(threaded.sign(b"tag", b"msg") == library.sign(b"tag", b"msg"));
+        }
     }
 
     #[test]

@@ -59,6 +59,10 @@ jobs:
       - name: Run tests
         run: cargo nextest run --workspace
 
+      # An optimized build once refused every signature that a debug build took.
+      - name: Run the signature tests optimized
+        run: cargo nextest run --release -p seth-pq
+
       - name: Run doctests
         run: cargo test --workspace --doc
 

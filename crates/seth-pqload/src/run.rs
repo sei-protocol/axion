@@ -627,7 +627,9 @@ async fn step(
         let first = who[unit.txs[0]].0;
         if first >= makers && unit.txs.len() > 1 {
             let of = |k: &usize| &senders[who[*k].0];
-            return relayer.sign_relay(unit.txs.iter().map(of).zip(&calls));
+            // Its first transaction's place tells the relayer's batches apart.
+            let id = (senders_from << 32) | unit.txs[0] as u64;
+            return relayer.sign_relay(id, unit.txs.iter().map(of).zip(&calls));
         }
         senders[first].sign_batch(&calls).0
     };

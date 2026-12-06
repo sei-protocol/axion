@@ -64,6 +64,10 @@ pub fn hash_of(bytes: &[u8]) -> Result<[u8; 32]> {
     Ok(hash.try_into()?)
 }
 
+/// The fewest bytes a transaction with its receipt, and a log, encode to.
+const RECEIPT: usize = 4 + 1 + 1 + 8 + 8 + 16 + 256 + 32 + 8 + 20 + 1 + 4;
+const LOG: usize = 20 + 4 + 4;
+
 pub fn decode(bytes: &[u8]) -> Result<Road> {
     let mut r = Reader(bytes);
     let mut road = Road {
@@ -83,7 +87,10 @@ pub fn decode(bytes: &[u8]) -> Result<Road> {
     for _ in 0..r.u8()? {
         road.base_fees.push(u128::from_be_bytes(r.array()?));
     }
-    for _ in 0..r.len()? {
+    let receipts = r.count(RECEIPT)?;
+    road.txs.reserve_exact(receipts);
+    road.receipts.reserve_exact(receipts);
+    for _ in 0..receipts {
         road.txs.push(r.bytes()?.to_vec());
         let tx_type = r.u8()?;
         let status = match r.u8()? {
@@ -103,10 +110,15 @@ pub fn decode(bytes: &[u8]) -> Result<Road> {
             1 => Some(r.array()?),
             _ => return Err("bad contract address flag".into()),
         };
-        let mut logs = Vec::new();
-        for _ in 0..r.len()? {
+        let count = r.count(LOG)?;
+        let mut logs = Vec::with_capacity(count);
+        for _ in 0..count {
             let address = r.array()?;
-            let topics = (0..r.len()?).map(|_| r.array()).collect::<Result<_>>()?;
+            let count = r.count(32)?;
+            let mut topics = Vec::with_capacity(count);
+            for _ in 0..count {
+                topics.push(r.array()?);
+            }
             let data = r.bytes()?.to_vec();
             logs.push(Log {
                 address,
@@ -179,6 +191,16 @@ impl<'a> Reader<'a> {
         Ok(u32::from_be_bytes(self.array()?) as usize)
     }
 
+    /// A count of records of at least `least` bytes each, which the bytes
+    /// left must hold, so that room for that many can be made at once.
+    fn count(&mut self, least: usize) -> Result<usize> {
+        let count = self.len()?;
+        if self.0.len() / least < count {
+            return Err("road record truncated".into());
+        }
+        Ok(count)
+    }
+
     fn bytes(&mut self) -> Result<&'a [u8]> {
         let len = self.len()?;
         self.take(len)
@@ -244,10 +266,42 @@ pub(crate) mod tests {
             assert!(decode(&encoded[..len]).is_err(), "prefix {len}");
         }
         assert!(decode(&[encoded.clone(), vec![0]].concat()).is_err());
+        // A count of receipts the bytes cannot hold.
+        let mut many = encoded.clone();
+        let at = 4 * 8 + 4 * 32 + 1 + 2 * 16;
+        assert_eq!(many[at..at + 4], 2u32.to_be_bytes());
+        many[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(decode(&many).is_err());
         let mut over = encoded;
         let at = over.len() - 4;
         over[at..].copy_from_slice(&1_000_000_000u32.to_be_bytes());
         assert!(decode(&over).is_err());
+    }
+
+    #[test]
+    fn decodes_roads_that_end_on_the_smallest_receipt_and_log() {
+        let mut bare = road(7);
+        bare.time_nanos = unix_nanos(bare.timestamp, 0);
+        bare.txs = vec![vec![]];
+        bare.receipts.truncate(1);
+        bare.receipts[0].logs.clear();
+        let mut log = bare.clone();
+        log.receipts[0].logs.push(Log {
+            address: [3; 20],
+            topics: vec![],
+            data: vec![],
+        });
+        let mut none = bare.clone();
+        none.txs.clear();
+        none.receipts.clear();
+        // Without its nanoseconds a road ends on its last receipt.
+        let ends = |road: &Road| encode(road).len() - 4;
+        assert_eq!(ends(&bare) - ends(&none), RECEIPT);
+        assert_eq!(ends(&log) - ends(&bare), LOG);
+        for road in [bare, log] {
+            let encoded = encode(&road);
+            assert_eq!(decode(&encoded[..ends(&road)]).unwrap(), road);
+        }
     }
 
     #[test]

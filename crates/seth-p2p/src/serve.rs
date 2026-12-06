@@ -146,6 +146,10 @@ pub struct Votes<T> {
     pub new: broadcast::Receiver<T>,
 }
 
+/// A lane vote message and the member it goes to alone, or `None` when it
+/// goes to every member.
+pub type Routed = (LaneVote, Option<[u8; 32]>);
+
 /// The consensus and availability state a committee member serves to the
 /// other members, besides the finalised data it serves every node.
 pub trait Validator: Data {
@@ -157,8 +161,9 @@ pub trait Validator: Data {
         number: u64,
     ) -> impl Future<Output = Result<Option<SignedBlock>>> + Send;
 
-    /// The lane votes this validator holds, and those it signs from now on.
-    fn lane_votes(&self) -> Votes<LaneVote>;
+    /// The lane votes and LaneQCs this validator holds for its peers, and
+    /// those it signs or forms from now on.
+    fn lane_votes(&self) -> Votes<Routed>;
 
     /// The app votes this validator holds, and those it signs from now on.
     fn app_votes(&self) -> Votes<SignedAppVote>;
@@ -180,11 +185,13 @@ pub async fn serve_validator<V: Validator>(mux: &Mux, from: [u8; 32], v: Arc<V>)
         each(&STREAM_LANE_PROPOSALS, mux, &v, lane_proposals),
         each(&STREAM_LANE_VOTES, mux, &v, |s, v: Arc<V>| {
             let votes = v.lane_votes();
-            feed(s, votes, |v| v)
+            feed(s, votes, move |(v, to)| {
+                to.is_none_or(|to| to == from).then_some(v)
+            })
         }),
         each(&STREAM_APP_VOTES, mux, &v, |s, v: Arc<V>| {
             let votes = v.app_votes();
-            feed(s, votes, |v| AppVote { app_vote: Some(v) })
+            feed(s, votes, |v| Some(AppVote { app_vote: Some(v) }))
         }),
         each(&STREAM_COMMIT_QCS, mux, &v, commit_qcs),
         each(&STREAM_FULL_COMMIT_QCS, mux, &v, full_commit_qcs),
@@ -221,16 +228,20 @@ async fn lane_proposals<V: Validator>(s: Stream, v: Arc<V>) -> Result<()> {
 async fn feed<T: Clone, M: prost::Message>(
     s: Stream,
     votes: Votes<T>,
-    wrap: impl Fn(T) -> M,
+    wrap: impl Fn(T) -> Option<M>,
 ) -> Result<()> {
     let Votes { held, mut new } = votes;
     s.recv_msg::<Empty>().await?;
-    for item in held {
-        s.send_msg(&wrap(item)).await?;
+    for item in held.into_iter().filter_map(&wrap) {
+        s.send_msg(&item).await?;
     }
     loop {
         match new.recv().await {
-            Ok(item) => s.send_msg(&wrap(item)).await?,
+            Ok(item) => {
+                if let Some(item) = wrap(item) {
+                    s.send_msg(&item).await?;
+                }
+            }
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 return Err(Error::other(format!("fell {n} votes behind")));
             }
@@ -310,7 +321,7 @@ mod tests {
     }
 
     struct Member {
-        lane_votes: broadcast::Sender<LaneVote>,
+        lane_votes: broadcast::Sender<Routed>,
         app_votes: broadcast::Sender<SignedAppVote>,
         pushed: tokio::sync::mpsc::UnboundedSender<([u8; 32], ConsensusMsg)>,
     }
@@ -334,7 +345,7 @@ mod tests {
             Ok((number < 3).then(SignedBlock::default))
         }
 
-        fn lane_votes(&self) -> Votes<LaneVote> {
+        fn lane_votes(&self) -> Votes<Routed> {
             Votes {
                 new: self.lane_votes.subscribe(),
                 held: vec![],
@@ -420,14 +431,25 @@ mod tests {
         while member.lane_votes.receiver_count() == 0 || member.app_votes.receiver_count() == 0 {
             tokio::task::yield_now().await;
         }
-        member
-            .lane_votes
-            .send(LaneVote {
-                lane_vote: Some(crate::autobahn::SignedLaneVote::default()),
-            })
-            .unwrap();
+        let vote = LaneVote {
+            lane_vote: Some(crate::autobahn::SignedLaneVote::default()),
+            lane_qc: None,
+        };
+        let qc = LaneVote {
+            lane_vote: None,
+            lane_qc: Some(crate::autobahn::LaneQc::default()),
+        };
+        // The peer is member 9: what goes to member 8 alone is not sent.
+        for routed in [
+            (qc.clone(), Some([8; 32])),
+            (vote, Some([9; 32])),
+            (qc, None),
+        ] {
+            member.lane_votes.send(routed).unwrap();
+        }
         member.app_votes.send(SignedAppVote::default()).unwrap();
         assert!(s.recv_msg::<LaneVote>().await.unwrap().lane_vote.is_some());
+        assert!(s.recv_msg::<LaneVote>().await.unwrap().lane_qc.is_some());
         assert!(a.recv_msg::<AppVote>().await.unwrap().app_vote.is_some());
 
         let s = STREAM_COMMIT_QCS.call(&client).await.unwrap();

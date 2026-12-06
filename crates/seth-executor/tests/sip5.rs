@@ -7,7 +7,7 @@ use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256}
 use k256::ecdsa::SigningKey;
 use revm::state::AccountInfo;
 use seth_executor::{
-    execute_block_over, BlockOutput, ChainSpec, FlatState, NoNatives, Refusal, SpecId,
+    execute_block_over, BlockOutput, ChainSpec, FlatState, NoNatives, Receipt, Refusal, SpecId,
 };
 use seth_pq::account::Key;
 use seth_sip5::{
@@ -73,6 +73,7 @@ fn fees(nonce: u64, gas_limit: u64) -> Fees {
 impl Chain {
     fn new() -> Self {
         let mut params = Params::genesis(0, NO_CUTOFF);
+        params.allowed |= 1 << FN_DSA_512;
         params.admin = address(&classical(ADMIN));
         let words = params
             .words()
@@ -911,6 +912,11 @@ fn a_road_with_a_batch_and_its_replacement_runs_only_one_that_outbids_every_nonc
         output.receipts.iter().map(|r| r.tx_hash).collect()
     };
     let hashes = |txs: &[Vec<u8>]| txs.iter().map(|tx| keccak256(tx).0).collect::<Vec<_>>();
+    // What the transactions that ran cost: their gas and the 1 each sends.
+    let spent = |output: &BlockOutput| -> U256 {
+        let cost = |r: &Receipt| U256::from(u128::from(r.gas_used) * r.effective_gas_price + 1);
+        output.receipts.iter().map(cost).sum()
+    };
 
     // Two batches of the same nonces and tips: SIP-6 keeps the lower hash
     // of each nonce, a part of each batch, and neither is authorized.
@@ -944,6 +950,7 @@ fn a_road_with_a_batch_and_its_replacement_runs_only_one_that_outbids_every_nonc
     let output = chain.block(road.clone());
     assert_eq!(ran_hashes(&output), hashes(&short));
     assert_eq!(ran(&road, &output), [true, true, false, false]);
+    assert_eq!(before - chain.balance(me), spent(&output));
 
     // One transaction signed alone at the first nonce cancels a batch.
     let old = encode(&pq_batch(me, &key, 7, 4, other));
@@ -954,7 +961,8 @@ fn a_road_with_a_batch_and_its_replacement_runs_only_one_that_outbids_every_nonc
     cancel[0].pq_signature = key.sign(cancel[0].message().as_slice()).into();
     let cancel = encode(&cancel);
     let road = canonical(&[old, cancel.clone()].concat(), 7);
+    let before = chain.balance(me);
     let output = chain.block(road);
     assert_eq!(ran_hashes(&output), hashes(&cancel));
-    assert!(chain.balance(me) < before);
+    assert_eq!(before - chain.balance(me), spent(&output));
 }

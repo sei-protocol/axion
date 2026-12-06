@@ -7,7 +7,7 @@ use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256}
 use k256::ecdsa::SigningKey;
 use revm::state::AccountInfo;
 use seth_executor::{
-    execute_block_over, BlockOutput, ChainSpec, FlatState, NoNatives, Refusal, SpecId,
+    decode_block, plan_decoded, BlockOutput, ChainSpec, FlatState, NoNatives, Refusal, SpecId,
 };
 use seth_pq::account::Key;
 use seth_sip5::{
@@ -86,6 +86,11 @@ impl Chain {
 
     /// Executes one block of `txs` and moves to the next height.
     fn block(&mut self, txs: Vec<Vec<u8>>) -> BlockOutput {
+        self.road(txs, &[])
+    }
+
+    /// [`Chain::block`] of a road whose canonical order left `left_out` out.
+    fn road(&mut self, txs: Vec<Vec<u8>>, left_out: &[Vec<u8>]) -> BlockOutput {
         let funded: Vec<_> = (1..0x80)
             .chain([ADMIN])
             .map(|b| address(&classical(b)))
@@ -118,16 +123,30 @@ impl Chain {
             spec: SpecId::AMSTERDAM,
         };
         self.height += 1;
-        let engine = seth_engine::Sequential;
-        execute_block_over(
-            &engine,
+        let decoded = decode_block(&block.txs, &chain).unwrap();
+        let left_out = decode_block(left_out, &chain).unwrap();
+        let planned = plan_decoded(
+            &seth_engine::Sequential,
             &NoNatives,
-            &mut self.state,
+            self.state.view(),
             &absent,
-            &block,
+            &block.context,
+            &decoded,
+            &left_out,
             &chain,
         )
-        .unwrap()
+        .unwrap();
+        self.state
+            .apply(block.context.number, &planned.writes)
+            .unwrap();
+        BlockOutput {
+            receipts: planned.receipts,
+            txs: planned.txs,
+            gas_used: planned.gas_used,
+            evm_lattice: self.state.checksum(),
+            writes: planned.writes,
+            rejected: planned.rejected,
+        }
     }
 
     /// Executes `tx` alone.
@@ -1086,20 +1105,37 @@ fn a_relayer_signs_once_for_the_senders_that_granted_it_and_no_others() {
     let late = encode(&relayed(relayer, &key, 8, &at(3, &users[1..2]), other));
     assert_eq!(ran(&late, &chain.block(late.clone())), [false]);
 
-    // A sender that spends its nonce itself in the same block takes its own
-    // member out; what that does to the rest is printed.
-    let mut txs = vec![transfer(&users[2], 2, other)];
+    // A sender that spends its nonce itself in the same block takes only its
+    // own member out, whether the canonical order leaves that member out of
+    // the road or the member reaches its turn stale.
     assert_eq!(
         chain.run(grant(&users[1], 3, relayer, far, Address::ZERO)),
         Ran::Ok
     );
-    txs.extend(encode(&relayed(
-        relayer,
-        &key,
-        9,
-        &[(address(&users[1]), 4), (address(&users[2]), 2)],
-        other,
-    )));
+    let pair = |id: u64, nonces: [u64; 2]| {
+        let senders = [
+            (address(&users[1]), nonces[0]),
+            (address(&users[2]), nonces[1]),
+        ];
+        encode(&relayed(relayer, &key, id, &senders, other))
+    };
+    let batch = pair(9, [4, 2]);
+    let road = vec![transfer(&users[2], 2, other), batch[0].clone()];
+    let output = chain.road(road.clone(), &batch[1..]);
+    assert_eq!(ran(&road, &output), [true; 2]);
+    // The member left out twice is still one member, and one left out of
+    // another batch does not complete this one.
+    let (batch, stray) = (pair(10, [5, 3]), pair(11, [9, 9]));
+    let road = vec![transfer(&users[2], 3, other), batch[0].clone()];
+    let twice = [batch[1].clone(), batch[1].clone()];
+    assert_eq!(ran(&road, &chain.road(road.clone(), &twice)), [true; 2]);
+    let batch = pair(12, [6, 4]);
+    let road = vec![batch[0].clone()];
+    let output = chain.road(road.clone(), &stray[1..]);
+    assert_eq!(ran(&road, &output), [false]);
+
+    let mut txs = vec![transfer(&users[2], 4, other)];
+    txs.extend(pair(13, [6, 4]));
     let output = chain.block(txs.clone());
     // Its member is rejected for its nonce; the other still runs, since the
     // batch was authorized whole before either ran.

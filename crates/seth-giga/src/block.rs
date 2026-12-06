@@ -269,7 +269,7 @@ fn plan_on(
         txs: order,
         removed,
     } = canonical_order(&txs, base_fee, state)?;
-    arrange(&mut txs, &order);
+    let left_out = arrange(&mut txs, &order);
     let absent = network
         .missing_account_balance
         .map(AccountInfo::from_balance);
@@ -293,6 +293,7 @@ fn plan_on(
         &move |_| absent.clone(),
         &context,
         &txs,
+        &left_out,
         &network.evm,
     )
     .map_err(ExecuteError::Invalid)?;
@@ -392,9 +393,9 @@ fn staking_storage_after(
     Ok(U256::from_be_bytes(value))
 }
 
-/// Moves `txs[order[k]]` to position `k` in place and drops every position
-/// `order` does not name. `order` names each position at most once.
-fn arrange(txs: &mut Vec<DecodedTx>, order: &[usize]) {
+/// Moves `txs[order[k]]` to position `k` in place and returns every
+/// position `order` does not name. `order` names each position at most once.
+fn arrange(txs: &mut Vec<DecodedTx>, order: &[usize]) -> Vec<DecodedTx> {
     let mut to = vec![usize::MAX; txs.len()];
     for (k, &i) in order.iter().enumerate() {
         to[i] = k;
@@ -409,7 +410,7 @@ fn arrange(txs: &mut Vec<DecodedTx>, order: &[usize]) {
             to.swap(i, j);
         }
     }
-    txs.truncate(order.len());
+    txs.split_off(order.len())
 }
 
 /// The SIP-6 canonical order of `txs` at `base_fee` on the parent state

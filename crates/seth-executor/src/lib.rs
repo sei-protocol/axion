@@ -1135,6 +1135,7 @@ pub fn plan_block(
         absent,
         &block.context,
         &decoded,
+        &[],
         chain,
     )
 }
@@ -1190,6 +1191,7 @@ pub fn admit_decoded(
 fn unauthorized(
     env: &Env,
     txs: &[DecodedTx],
+    left_out: &[DecodedTx],
     state: &dyn PreState,
 ) -> Result<Vec<Option<&'static str>>, EngineError> {
     let slot = |slot| state.storage(REGISTRY, slot);
@@ -1199,11 +1201,18 @@ fn unauthorized(
     }
     // A batch whose every transaction is in the block is authorized as one,
     // wherever the block's order puts them; anything else on its own. A
-    // sender's transactions keep their nonce order.
+    // sender's transactions keep their nonce order. A relayed batch counts
+    // the transactions the ordering left out, so that no sender can void it
+    // for the others by outbidding its own nonce.
+    let relayed = |tx: &&DecodedTx| seth_evm_tx::batch_of(tx).is_some_and(|batch| batch.3);
+    let all: Vec<&DecodedTx> = txs.iter().chain(left_out.iter().filter(relayed)).collect();
     let mut batches: HashMap<_, Vec<usize>> = HashMap::new();
-    for (i, tx) in txs.iter().enumerate() {
+    for (i, tx) in all.iter().enumerate() {
         if let Some(batch) = seth_evm_tx::batch_of(tx) {
-            batches.entry(batch).or_default().push(i);
+            let members = batches.entry(batch).or_default();
+            if i < txs.len() || members.iter().all(|&j| all[j].hash != tx.hash) {
+                members.push(i);
+            }
         }
     }
     let mut units = Vec::with_capacity(txs.len());
@@ -1217,7 +1226,7 @@ fn unauthorized(
     let verdicts: Vec<_> = units
         .par_iter()
         .map(|unit| {
-            let mut members: Vec<&DecodedTx> = unit.iter().map(|&i| &txs[i]).collect();
+            let mut members: Vec<&DecodedTx> = unit.iter().map(|&i| all[i]).collect();
             // A relayed batch is signed in index order, wherever the
             // block's order put its senders.
             members.sort_by_key(|tx| seth_evm_tx::relay_index(tx));
@@ -1239,7 +1248,7 @@ fn unauthorized(
                 None
             }
         };
-        for i in unit {
+        for i in unit.into_iter().filter(|&i| i < txs.len()) {
             refused[i] = why;
         }
     }
@@ -1247,7 +1256,8 @@ fn unauthorized(
 }
 
 /// Executes a block of transactions [`decode_block`] decoded on `state`
-/// without changing it.
+/// without changing it. `left_out` are the block's transactions the
+/// canonical order dropped; they do not run.
 pub fn plan_decoded(
     engine: &dyn Engine,
     natives: &dyn Natives,
@@ -1255,6 +1265,7 @@ pub fn plan_decoded(
     absent: &Absent,
     context: &BlockContext,
     decoded: &[DecodedTx],
+    left_out: &[DecodedTx],
     chain: &ChainSpec,
 ) -> Result<Planned, BlockError> {
     if context.gas_limit == 0 {
@@ -1282,7 +1293,7 @@ pub fn plan_decoded(
         base: &pre,
         changes: &begun,
     };
-    let refused = unauthorized(&env, decoded, &start).map_err(BlockError::Engine)?;
+    let refused = unauthorized(&env, decoded, left_out, &start).map_err(BlockError::Engine)?;
     let mut output = if refused.iter().all(Option::is_none) {
         engine.execute(&env, decoded, &start, natives)
     } else {

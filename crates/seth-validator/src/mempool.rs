@@ -1794,6 +1794,29 @@ mod tests {
     }
 
     #[test]
+    fn the_price_of_a_cancelled_relayed_nonce_outlives_its_record() {
+        let mut pool = roomy();
+        let rich = U256::from(100);
+        assert!(pool.insert(single(2, 0, 100), 0, rich).is_ok());
+        let mut batch = relayed(9, &[1, 2], 0, 100);
+        batch[1].0.nonce = 1;
+        assert!(pool.insert_relay(batch).is_ok());
+        // The relayer leaves sender 2 out, whose nonce 0 then executes.
+        assert!(pool.insert_relay(relayed(9, &[1], 0, 110)).is_ok());
+        assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs.len(), 2);
+        pool.finalise(0);
+        pool.executed(0, |_| 1);
+        assert!(!pool.pending.contains_key(&[2; 20]));
+        let want = Fees { tip: 110, cap: 110 };
+        let short = Err(Refused::Underpriced { want });
+        assert_eq!(pool.insert(single(2, 1, 109), 1, rich), short);
+        let mut cheap = relayed(9, &[3, 2], 0, 109);
+        (cheap[1].0.nonce, cheap[1].1) = (1, 1);
+        assert_eq!(pool.insert_relay(cheap), short);
+        assert!(pool.insert(single(2, 1, 110), 1, rich).is_ok());
+    }
+
+    #[test]
     fn a_relayed_batch_missing_a_sender_is_not_requeued() {
         let mut pool = roomy();
         let rich = U256::from(100);

@@ -299,9 +299,37 @@ impl PqAuthTx {
             ])
     }
 
+    /// The [`surcharge`](Self::surcharge) of a transaction outside a batch
+    /// whose sender is bound to `alg_id`, with a classical signature too if
+    /// `classical`.
+    pub fn lone_surcharge(alg_id: u8, classical: bool) -> u64 {
+        let zeros = |len: usize| Bytes::from(vec![0; len]);
+        let tx = Self {
+            fees: Fees {
+                chain_id: 0,
+                nonce: 0,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 0,
+                gas_limit: 0,
+            },
+            to: TxKind::Create,
+            value: U256::ZERO,
+            data: Bytes::new(),
+            access_list: Default::default(),
+            sender: Address::ZERO,
+            alg_id,
+            batch: None,
+            relay: None,
+            classical_signature: zeros(if classical { 65 } else { 0 }),
+            pq_signature: zeros(lengths(alg_id).map_or(0, |(_, len)| len)),
+        };
+        tx.surcharge()
+    }
+
     /// The gas SIP-5 adds to the transaction's intrinsic gas. A batch's
-    /// transactions share the price of its one verification and binding
-    /// read, each rounding its share up.
+    /// transactions share the price of its one signature, verification and
+    /// binding read, each rounding its share up, so the one that carries
+    /// the signature pays no more than the others.
     pub fn surcharge(&self) -> u64 {
         let ecdsa = if self.classical_signature.is_empty() {
             0
@@ -309,22 +337,22 @@ impl PqAuthTx {
             gas::ADDITIONAL_ECDSA
         };
         let once = gas::verify(self.alg_id) + gas::BINDING_READ;
-        if let Some(relay) = self.relay {
-            // The relayer's signature is no one sender's: its bytes are
-            // shared like its verification, so the first pays no more.
-            let signature = lengths(self.alg_id).map_or(0, |(_, len)| len as u64);
-            let own = self.auth_bytes() - self.pq_signature.length() as u64;
-            let shared = once + gas::AUTH_BYTE * signature;
-            return gas::AUTH_BYTE * own
-                + shared.div_ceil(u64::from(relay.count))
-                + gas::BATCH_LEAF
-                + gas::RELAY_READ;
-        }
-        let share = match self.batch {
-            Some(batch) => once.div_ceil(u64::from(batch.count)) + gas::BATCH_LEAF,
-            None => once,
+        let (count, grant) = match (self.batch, self.relay) {
+            (_, Some(relay)) => (relay.count, gas::RELAY_READ),
+            (Some(batch), None) => (batch.count, 0),
+            (None, None) => return gas::AUTH_BYTE * self.auth_bytes() + once + ecdsa,
         };
-        gas::AUTH_BYTE * self.auth_bytes() + share + ecdsa
+        // What the one signature adds to the empty one of the others.
+        let signature = lengths(self.alg_id).map_or(0, |(_, len)| {
+            (len + alloy_rlp::length_of_length(len) - 1) as u64
+        });
+        let own = self.auth_bytes() + 1 - self.pq_signature.length() as u64;
+        let shared = once + gas::AUTH_BYTE * signature;
+        gas::AUTH_BYTE * own
+            + shared.div_ceil(u64::from(count.max(1)))
+            + gas::BATCH_LEAF
+            + grant
+            + ecdsa
     }
 
     fn decode(buf: &mut &[u8], ty: u8) -> Result<Self> {
@@ -916,6 +944,14 @@ mod tests {
         let counted: u64 = txs.iter().map(|tx| gas::AUTH_BYTE * tx.auth_bytes()).sum();
         let shared = paid - counted - 3 * gas::BATCH_LEAF;
         assert!((verify..verify + 3).contains(&shared));
+        // And so are the signature's bytes: the first pays no more for them.
+        assert_eq!(txs[0].surcharge(), txs[1].surcharge());
+        let alone = auth(ML_DSA_44);
+        assert_eq!(
+            PqAuthTx::lone_surcharge(ML_DSA_44, false),
+            alone.surcharge()
+        );
+        assert!(txs[0].surcharge() < alone.surcharge() / 2);
 
         let refused = |tx: &PqAuthTx| Tx::decode(&tx.encode()).is_err();
         let mut signed = batched(8, 3);

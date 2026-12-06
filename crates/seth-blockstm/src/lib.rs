@@ -24,18 +24,16 @@ use alloy_primitives::{Address, B256, U256};
 use revm::{
     context::{
         result::{EVMError, InvalidTransaction},
-        ContextSetters, ContextTr, JournalTr,
+        ContextSetters, JournalTr,
     },
-    context_interface::result::HaltReason,
-    handler::{EvmTr, EvmTrError, FrameResult, FrameTr, Handler},
-    interpreter::interpreter_action::FrameInit,
+    handler::Handler,
     primitives::{StorageKey, StorageValue, KECCAK_EMPTY},
     state::{AccountInfo, Bytecode, EvmState},
     Database, ExecuteEvm,
 };
 use seth_engine::{
     check_balances_conserved, tx_env, Engine, EngineError, EngineOutput, Env, Evm2Sequential,
-    Natives, Outcome, PreState, Refusal, Sequential, StateReadError,
+    Natives, Outcome, PreState, Refusal, Sequential, StateReadError, TxHandler,
 };
 use seth_evm_tx::DecodedTx;
 
@@ -347,8 +345,12 @@ impl Block<'_> {
         db.tx = tx;
         db.reads.clear();
         evm.ctx.set_tx(tx_env(decoded));
-        let result =
-            NoReward::<_, EVMError<MemoryError, InvalidTransaction>, _>::default().run(evm);
+        // [`Block::writes`] credits the coinbase its tip.
+        let mut handler = TxHandler::<_, EVMError<MemoryError, InvalidTransaction>, _>::new(
+            decoded.surcharge(),
+            false,
+        );
+        let result = handler.run(evm);
         let state = evm.finalize();
         let reads = std::mem::take(&mut evm.ctx.journaled_state.db_mut().reads);
         match result {
@@ -622,35 +624,6 @@ impl Database for MemoryDb<'_> {
         env.block_hash(number, |slot| {
             self.storage(seth_engine::HISTORY_STORAGE_ADDRESS, slot)
         })
-    }
-}
-
-/// The mainnet handler without the coinbase tip, which [`Block::writes`]
-/// credits instead.
-struct NoReward<EVM, ERROR, FRAME>(std::marker::PhantomData<(EVM, ERROR, FRAME)>);
-
-impl<EVM, ERROR, FRAME> Default for NoReward<EVM, ERROR, FRAME> {
-    fn default() -> Self {
-        Self(std::marker::PhantomData)
-    }
-}
-
-impl<EVM, ERROR, FRAME> Handler for NoReward<EVM, ERROR, FRAME>
-where
-    EVM: EvmTr<Context: ContextTr<Journal: JournalTr<State = EvmState>>, Frame = FRAME>,
-    ERROR: EvmTrError<EVM>,
-    FRAME: FrameTr<FrameResult = FrameResult, FrameInit = FrameInit>,
-{
-    type Evm = EVM;
-    type Error = ERROR;
-    type HaltReason = HaltReason;
-
-    fn reward_beneficiary(
-        &self,
-        _evm: &mut Self::Evm,
-        _exec_result: &mut FrameResult,
-    ) -> Result<(), Self::Error> {
-        Ok(())
     }
 }
 

@@ -8,11 +8,7 @@ use std::time::Instant;
 use alloy_consensus::{
     transaction::SignerRecoverable, Signed as SignedTx, Transaction, TxEip1559, TxEnvelope,
 };
-use alloy_eips::{
-    eip2718::Decodable2718,
-    eip2930::{AccessList, AccessListItem},
-    eip7702::SignedAuthorization,
-};
+use alloy_eips::{eip2718::Decodable2718, eip2930::AccessList, eip7702::SignedAuthorization};
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use seth_sip5::{
     auth,
@@ -419,37 +415,18 @@ fn is_pq(raw: &[u8]) -> bool {
     )
 }
 
-/// The gas one access-list address and one storage key cost.
-const ACCESS_ADDRESS_GAS: u64 = 2_400;
-const ACCESS_KEY_GAS: u64 = 1_900;
-
 /// The EIP-1559 transaction the engines run for the SIP-5 transaction `pq`
 /// with bytes `raw`, so nonce, fee and gas rules need no second
 /// implementation. Its signature is a placeholder nothing recovers.
 ///
-/// A `PQAuthTx` keeps its call. Its SIP-5 intrinsic surcharge is charged as
-/// an access-list entry for the sender's binding slots in the registry,
-/// rounded up to a whole storage key: at most 1,899 gas over the schedule.
-/// The other two become a call from the payer to the registry carrying
+/// A `PQAuthTx` keeps its call, and the engines add
+/// [`DecodedTx::surcharge`] to its intrinsic gas. The other two become a call from the payer to the registry carrying
 /// `raw`, which the registry decodes and applies; calldata gas stands for
 /// `G_auth_byte`.
 fn stand_in(pq: &PqTx, raw: &[u8], hash: B256) -> TxEnvelope {
     let fees = pq.fees();
     let (to, value, input, access_list) = match pq {
-        PqTx::Auth(tx) => {
-            let keys = tx
-                .surcharge()
-                .saturating_sub(ACCESS_ADDRESS_GAS)
-                .div_ceil(ACCESS_KEY_GAS);
-            let mut list = tx.access_list.0.clone();
-            list.push(AccessListItem {
-                address: REGISTRY,
-                storage_keys: (0..keys)
-                    .map(|i| state::slot(tx.sender, i).into())
-                    .collect(),
-            });
-            (tx.to, tx.value, tx.data.clone(), AccessList(list))
-        }
+        PqTx::Auth(tx) => (tx.to, tx.value, tx.data.clone(), tx.access_list.clone()),
         PqTx::SetKey(_) => (
             TxKind::Call(REGISTRY),
             U256::ZERO,
@@ -586,6 +563,14 @@ impl DecodedTx {
     /// The transaction nonce.
     pub fn nonce(&self) -> u64 {
         self.tx.nonce()
+    }
+
+    /// The gas SIP-5 adds to the transaction's intrinsic gas.
+    pub fn surcharge(&self) -> u64 {
+        match self.pq.as_deref() {
+            Some(PqTx::Auth(tx)) => tx.surcharge(),
+            _ => 0,
+        }
     }
 
     /// The gas limit.

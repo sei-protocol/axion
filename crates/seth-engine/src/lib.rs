@@ -14,8 +14,8 @@ use alloy_primitives::{address, hex, Address, Bytes, TxKind, B256, U256};
 use revm::{
     bytecode::opcode::SLOTNUM,
     context::{
-        result::{EVMError, ExecutionResult},
-        BlockEnv, CfgEnv, Context, JournalTr, TxEnv,
+        result::{EVMError, ExecResultAndState, ExecutionResult, HaltReason},
+        BlockEnv, CfgEnv, Context, ContextSetters, ContextTr, JournalTr, TxEnv,
     },
     context_interface::{
         block::BlobExcessGasAndPrice,
@@ -25,15 +25,16 @@ use revm::{
     handler::{
         instructions::EthInstructions,
         validation::{validate_initial_tx_gas_with_gas_params, validate_tx_env},
-        EthFrame, MainnetContext,
+        EthFrame, EvmTr, EvmTrError, FrameResult, FrameTr, Handler, MainnetContext,
     },
     interpreter::{
         instructions::{gas_table_spec, instruction_table},
         interpreter::EthInterpreter,
+        interpreter_action::FrameInit,
         InitialAndFloorGas, Instruction,
     },
     primitives::{StorageKey, StorageValue},
-    state::{AccountInfo, Bytecode},
+    state::{AccountInfo, Bytecode, EvmState},
     Database, DatabaseRef, ExecuteCommitEvm, ExecuteEvm, MainContext,
 };
 use seth_evm_tx::DecodedTx;
@@ -448,20 +449,108 @@ fn instructions<DB: Database>(spec: SpecId) -> EthInstructions<EthInterpreter, M
 /// refuses it for want of that gas or of its EIP-7623 calldata floor.
 pub fn initial_gas(tx: &DecodedTx, spec: SpecId) -> Result<InitialAndFloorGas, InvalidTransaction> {
     let cfg = cfg(spec);
-    let tx = tx_env(tx);
+    let env = tx_env(tx);
     let eip2780 = cfg.is_amsterdam_eip2780_enabled().then(|| Eip2780TxInfo {
-        value: tx.value,
-        is_self_transfer: tx.kind.to() == Some(&tx.caller),
+        value: env.value,
+        is_self_transfer: env.kind.to() == Some(&env.caller),
     });
-    validate_initial_tx_gas_with_gas_params(
-        tx,
+    let gas = validate_initial_tx_gas_with_gas_params(
+        env,
         spec,
         cfg.gas_params(),
         cfg.is_eip7623_disabled(),
         cfg.is_amsterdam_eip8037_enabled(),
         cfg.tx_gas_limit_cap(),
         eip2780,
-    )
+    )?;
+    surcharged(gas, tx.surcharge(), tx.gas_limit())
+}
+
+/// `gas` with a SIP-5 `surcharge` on its intrinsic gas and on its floor, or
+/// why a transaction that declares `gas_limit` cannot pay them.
+fn surcharged(
+    mut gas: InitialAndFloorGas,
+    surcharge: u64,
+    gas_limit: u64,
+) -> Result<InitialAndFloorGas, InvalidTransaction> {
+    gas.set_initial_regular_gas(gas.initial_regular_gas().saturating_add(surcharge));
+    gas.set_floor_gas(gas.floor_gas().saturating_add(surcharge));
+    if gas.initial_total_gas() > gas_limit {
+        return Err(InvalidTransaction::CallGasCostMoreThanGasLimit {
+            gas_limit,
+            initial_gas: gas.initial_total_gas(),
+        });
+    }
+    if gas.floor_gas() > gas_limit {
+        return Err(InvalidTransaction::GasFloorMoreThanGasLimit {
+            gas_floor: gas.floor_gas(),
+            gas_limit,
+        });
+    }
+    Ok(gas)
+}
+
+/// The mainnet handler of the transaction of [`DecodedTx::surcharge`]
+/// `surcharge`, which pays the coinbase its tip only if `reward`.
+pub struct TxHandler<EVM, ERROR, FRAME> {
+    surcharge: u64,
+    reward: bool,
+    types: std::marker::PhantomData<(EVM, ERROR, FRAME)>,
+}
+
+impl<EVM, ERROR, FRAME> TxHandler<EVM, ERROR, FRAME> {
+    pub fn new(surcharge: u64, reward: bool) -> Self {
+        Self {
+            surcharge,
+            reward,
+            types: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<EVM, ERROR, FRAME> Handler for TxHandler<EVM, ERROR, FRAME>
+where
+    EVM: EvmTr<Context: ContextTr<Journal: JournalTr<State = EvmState>>, Frame = FRAME>,
+    ERROR: EvmTrError<EVM>,
+    FRAME: FrameTr<FrameResult = FrameResult, FrameInit = FrameInit>,
+{
+    type Evm = EVM;
+    type Error = ERROR;
+    type HaltReason = HaltReason;
+
+    fn validate_initial_tx_gas(
+        &self,
+        evm: &mut Self::Evm,
+    ) -> Result<InitialAndFloorGas, Self::Error> {
+        use revm::context::Transaction;
+        let ctx = evm.ctx_ref();
+        let (cfg, tx) = (ctx.cfg(), ctx.tx());
+        let eip2780 = cfg.is_amsterdam_eip2780_enabled().then(|| Eip2780TxInfo {
+            value: tx.value(),
+            is_self_transfer: tx.kind().to() == Some(&tx.caller()),
+        });
+        let gas = validate_initial_tx_gas_with_gas_params(
+            tx,
+            cfg.spec().into(),
+            cfg.gas_params(),
+            cfg.is_eip7623_disabled(),
+            cfg.is_amsterdam_eip8037_enabled(),
+            cfg.tx_gas_limit_cap(),
+            eip2780,
+        )?;
+        Ok(surcharged(gas, self.surcharge, tx.gas_limit())?)
+    }
+
+    fn reward_beneficiary(
+        &self,
+        evm: &mut Self::Evm,
+        exec_result: &mut FrameResult,
+    ) -> Result<(), Self::Error> {
+        if self.reward {
+            revm::handler::post_execution::reward_beneficiary(evm.ctx(), exec_result.gas())?;
+        }
+        Ok(())
+    }
 }
 
 /// The EIP-7825 cap on the gas a transaction under `spec` may declare.
@@ -538,8 +627,11 @@ impl Engine for Sequential {
                 outcomes.push(Outcome::Rejected(Refusal::GasLimitReached));
                 continue;
             }
-            let outcome = match evm.transact(tx_env(tx)) {
-                Ok(outcome) => outcome,
+            evm.ctx.set_tx(tx_env(tx));
+            let result = TxHandler::new(tx.surcharge(), true).run(&mut evm);
+            let state = evm.finalize();
+            let outcome = match result {
+                Ok(result) => ExecResultAndState::new(result, state),
                 Err(EVMError::Transaction(error)) => {
                     outcomes.push(Outcome::Rejected(Refusal::Invalid(error)));
                     continue;

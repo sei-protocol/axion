@@ -30,6 +30,7 @@ const ADMIN: u8 = 0xAD;
 struct Chain {
     state: FlatState,
     height: u64,
+    engine: &'static dyn seth_engine::Engine,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -81,7 +82,11 @@ impl Chain {
             .map(|(slot, word)| (slot.to_be_bytes(), word.to_be_bytes()));
         let registry = REGISTRY.into_array();
         let state = FlatState::with_account(0, registry, U256::ZERO, 1, Vec::new(), words).unwrap();
-        Self { state, height: 10 }
+        Self {
+            state,
+            height: 10,
+            engine: &seth_engine::Sequential,
+        }
     }
 
     /// Executes one block of `txs` and moves to the next height.
@@ -126,7 +131,7 @@ impl Chain {
         let decoded = decode_block(&block.txs, &chain).unwrap();
         let left_out = decode_block(left_out, &chain).unwrap();
         let planned = plan_decoded(
-            &seth_engine::Sequential,
+            self.engine,
             &NoNatives,
             self.state.view(),
             &absent,
@@ -1093,6 +1098,13 @@ fn a_relayer_signs_once_for_the_senders_that_granted_it_and_no_others() {
         assert!(chain.balance(*user) < *before);
     }
     assert!(output.receipts[0].gas_used * 2 < output.receipts[3].gas_used);
+    // A transaction pays its surcharge to the gas, on either interpreter.
+    let alone = 21_000 + PqAuthTx::lone_surcharge(ML_DSA_87, false);
+    assert_eq!(output.receipts[3].gas_used, alone);
+    chain.engine = &seth_engine::Evm2Sequential;
+    let txs = vec![pq_transfer(relayer, &key, None, 2, other)];
+    assert_eq!(chain.block(txs).receipts[0].gas_used, alone);
+    chain.engine = &seth_engine::Sequential;
 
     // A sender without a grant, a changed call, a missing member: none runs.
     refused(&mut chain, relayed(1, &at(2, &user[..4]), other, &[1; 4]));

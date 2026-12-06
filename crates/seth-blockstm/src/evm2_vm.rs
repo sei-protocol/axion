@@ -16,7 +16,7 @@ use revm::{
 };
 use seth_engine::{
     check_balances_conserved,
-    evm2::{convert_result, deferred_fee_evm, map_handler_error, to_envelope},
+    evm2::{convert_result, deferred_fee_evm, map_handler_error, transact},
     EngineError, Env, Outcome, Refusal, HISTORY_STORAGE_ADDRESS,
 };
 
@@ -74,7 +74,7 @@ impl Worker for Evm2Worker<'_> {
         cache.accounts.clear();
         cache.storage.clear();
         cache.block_hashes.clear();
-        let executed = self.evm.transact(&to_envelope(decoded));
+        let executed = transact(&mut self.evm, decoded);
         let reads = self.view.reads.take();
         if self.balance_overflow.get() {
             // A speculative read can observe a double-counted balance; let

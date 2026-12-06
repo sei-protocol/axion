@@ -11,8 +11,7 @@ use evm2::{
     constants::{MAX_CODE_SIZE_AMSTERDAM, MAX_INITCODE_SIZE_AMSTERDAM},
     env::BlockEnv as Evm2BlockEnv,
     ethereum::{
-        eip1559, eip2930, eip4844, eip7702, ethereum_tx_registry, finalize_gas, legacy,
-        LazyTxEip7702, TxEnvelope,
+        eip1559, eip2930, eip4844, eip7702, finalize_gas, legacy, LazyTxEip7702, TxEnvelope,
     },
     evm::{
         handler::{GasSettlement, TxHandlerHooks},
@@ -922,10 +921,60 @@ fn cache_changes(cache: &Cache) -> Result<BTreeMap<Address, AccountChange>, Engi
     Ok(changes)
 }
 
-/// Ethereum gas settlement without the coinbase tip.
+thread_local! {
+    /// The [`DecodedTx::surcharge`] of the transaction [`transact`] runs.
+    ///
+    /// [`DecodedTx::surcharge`]: seth_evm_tx::DecodedTx::surcharge
+    static SURCHARGE: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Runs `tx` on `evm`, whose registry is [`tx_registry`]'s, with its SIP-5
+/// surcharge on its intrinsic gas.
+pub fn transact<'evm, 'host>(
+    evm: &'evm mut Evm<'host, BaseEvmTypes>,
+    tx: &seth_evm_tx::DecodedTx,
+) -> HandlerResult<evm2::evm::ExecutedTx<'evm, 'host>> {
+    SURCHARGE.set(tx.surcharge());
+    evm.transact(&to_envelope(tx))
+}
+
+fn surcharge(intrinsic: &mut u64, floor_gas: &mut u64) {
+    let surcharge = SURCHARGE.get();
+    *intrinsic = intrinsic.saturating_add(surcharge);
+    *floor_gas = floor_gas.saturating_add(surcharge);
+}
+
+/// Ethereum's transaction handling with the SIP-5 surcharge.
+struct Surcharged;
+
+impl TxHandlerHooks<BaseEvmTypes> for Surcharged {
+    fn adjust_intrinsic_gas(
+        _host: &mut Evm<'_, BaseEvmTypes>,
+        _envelope: &TxEnvelope,
+        intrinsic: &mut u64,
+        _initial_state_gas: &mut u64,
+        floor_gas: &mut u64,
+    ) -> HandlerResult<()> {
+        surcharge(intrinsic, floor_gas);
+        Ok(())
+    }
+}
+
+/// [`Surcharged`] with gas settlement without the coinbase tip.
 struct DeferredFee;
 
 impl TxHandlerHooks<BaseEvmTypes> for DeferredFee {
+    fn adjust_intrinsic_gas(
+        _host: &mut Evm<'_, BaseEvmTypes>,
+        _envelope: &TxEnvelope,
+        intrinsic: &mut u64,
+        _initial_state_gas: &mut u64,
+        floor_gas: &mut u64,
+    ) -> HandlerResult<()> {
+        surcharge(intrinsic, floor_gas);
+        Ok(())
+    }
+
     fn settle_transaction(
         host: &mut Evm<'_, BaseEvmTypes>,
         _envelope: &TxEnvelope,
@@ -945,15 +994,17 @@ impl TxHandlerHooks<BaseEvmTypes> for DeferredFee {
     }
 }
 
-/// `ethereum_tx_registry` with [`DeferredFee`] settlement.
-fn deferred_fee_registry(spec_id: Evm2SpecId) -> TxRegistry<BaseEvmTypes, TxResult<BaseEvmTypes>> {
+/// `ethereum_tx_registry` with the hooks `H`.
+fn tx_registry<H: TxHandlerHooks<BaseEvmTypes> + 'static>(
+    spec_id: Evm2SpecId,
+) -> TxRegistry<BaseEvmTypes, TxResult<BaseEvmTypes>> {
     type T = BaseEvmTypes;
     let mut registry = TxRegistry::new().with_handler(
         0,
         TxEnvelope::as_legacy,
         handler(
-            legacy::prepare_with_hooks::<T, DeferredFee>,
-            legacy::execute_prepared::<T, DeferredFee>,
+            legacy::prepare_with_hooks::<T, H>,
+            legacy::execute_prepared::<T, H>,
         ),
     );
     if spec_id.enables(Evm2SpecId::BERLIN) {
@@ -961,8 +1012,8 @@ fn deferred_fee_registry(spec_id: Evm2SpecId) -> TxRegistry<BaseEvmTypes, TxResu
             1,
             TxEnvelope::as_eip2930,
             handler(
-                eip2930::prepare_with_hooks::<T, DeferredFee>,
-                eip2930::execute_prepared::<T, DeferredFee>,
+                eip2930::prepare_with_hooks::<T, H>,
+                eip2930::execute_prepared::<T, H>,
             ),
         );
     }
@@ -971,8 +1022,8 @@ fn deferred_fee_registry(spec_id: Evm2SpecId) -> TxRegistry<BaseEvmTypes, TxResu
             2,
             TxEnvelope::as_eip1559,
             handler(
-                eip1559::prepare_with_hooks::<T, DeferredFee>,
-                eip1559::execute_prepared::<T, DeferredFee>,
+                eip1559::prepare_with_hooks::<T, H>,
+                eip1559::execute_prepared::<T, H>,
             ),
         );
     }
@@ -981,8 +1032,8 @@ fn deferred_fee_registry(spec_id: Evm2SpecId) -> TxRegistry<BaseEvmTypes, TxResu
             3,
             TxEnvelope::as_eip4844,
             handler(
-                eip4844::prepare_with_hooks::<T, DeferredFee>,
-                eip4844::execute_prepared::<T, DeferredFee>,
+                eip4844::prepare_with_hooks::<T, H>,
+                eip4844::execute_prepared::<T, H>,
             ),
         );
     }
@@ -991,8 +1042,8 @@ fn deferred_fee_registry(spec_id: Evm2SpecId) -> TxRegistry<BaseEvmTypes, TxResu
             4,
             TxEnvelope::as_eip7702,
             handler(
-                eip7702::prepare_with_hooks::<T, DeferredFee>,
-                eip7702::execute_prepared::<T, DeferredFee>,
+                eip7702::prepare_with_hooks::<T, H>,
+                eip7702::execute_prepared::<T, H>,
             ),
         );
     }
@@ -1013,7 +1064,7 @@ pub fn deferred_fee_evm<'a>(
         exec_cfg,
         spec_id,
         block_env(env),
-        deferred_fee_registry(spec_id),
+        tx_registry::<DeferredFee>(spec_id),
         Db::new(db),
         Evm2Provider::new(spec_id, natives, env, balance_overflow),
     )
@@ -1029,7 +1080,7 @@ impl Engine for Evm2Sequential {
     ) -> Result<EngineOutput, EngineError> {
         let (exec_cfg, spec_id) = execution_config(env);
         let block = block_env(env);
-        let registry = ethereum_tx_registry::<BaseEvmTypes>(spec_id);
+        let registry = tx_registry::<Surcharged>(spec_id);
         let db = Db::new(StateDb { state, env });
         let balance_overflow = Cell::new(false);
         let precompiles = Evm2Provider::new(spec_id, natives, env, &balance_overflow);
@@ -1044,9 +1095,8 @@ impl Engine for Evm2Sequential {
                 outcomes.push(Outcome::Rejected(Refusal::GasLimitReached));
                 continue;
             }
-            let envelope = to_envelope(tx);
             let is_create = tx.to().is_none();
-            let executed = match evm.transact(&envelope) {
+            let executed = match transact(&mut evm, tx) {
                 Ok(executed) => executed,
                 Err(err) => {
                     if balance_overflow.get() {

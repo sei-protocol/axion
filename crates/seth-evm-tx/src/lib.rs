@@ -318,7 +318,10 @@ fn relay_len<T: Borrow<DecodedTx>>(txs: &[T]) -> usize {
 /// first transaction and every one after it, in nonce order. Zero when
 /// `txs` starts with anything else, an incomplete batch included.
 pub fn batch_len<T: Borrow<DecodedTx>>(txs: &[T]) -> usize {
-    if matches!(txs.first().map(|tx| batch_of(tx.borrow())), Some(Some((.., true)))) {
+    if matches!(
+        txs.first().map(|tx| batch_of(tx.borrow())),
+        Some(Some((.., true)))
+    ) {
         return relay_len(txs);
     }
     let auth = |tx: &DecodedTx| match tx.pq.as_deref() {
@@ -401,7 +404,10 @@ pub fn authorize_batch<E, T: Borrow<DecodedTx>>(
 fn is_pq(raw: &[u8]) -> bool {
     matches!(
         raw.first(),
-        Some(&(seth_sip5::PQ_AUTH_TX_TYPE..=seth_sip5::PQ_BATCH_TX_TYPE) | &seth_sip5::PQ_RELAY_TX_TYPE)
+        Some(
+            &(seth_sip5::PQ_AUTH_TX_TYPE..=seth_sip5::PQ_BATCH_TX_TYPE)
+                | &seth_sip5::PQ_RELAY_TX_TYPE
+        )
     )
 }
 

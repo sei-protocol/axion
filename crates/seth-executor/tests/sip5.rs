@@ -218,7 +218,7 @@ fn pq_transfer(
         sender,
         alg_id: key.alg(),
         batch: None,
-            relay: None,
+        relay: None,
         classical_signature: Bytes::new(),
         pq_signature: Bytes::new(),
     };
@@ -803,7 +803,11 @@ fn the_slh_dsa_profile_binds_rotates_both_ways_and_outlives_the_cutoff() {
 fn ran(txs: &[Vec<u8>], output: &BlockOutput) -> Vec<bool> {
     assert_eq!(output.receipts.len() + output.rejected.len(), txs.len());
     for rejected in &output.rejected {
-        assert!(matches!(rejected.refusal, Refusal::Unauthorized(_)));
+        assert!(
+            matches!(rejected.refusal, Refusal::Unauthorized(_)),
+            "{:?}",
+            rejected.refusal
+        );
     }
     txs.iter()
         .map(|tx| {
@@ -963,4 +967,147 @@ fn a_road_with_a_batch_and_its_replacement_runs_only_one_that_outbids_every_nonc
     let output = chain.block(road);
     assert_eq!(ran_hashes(&output), hashes(&cancel));
     assert!(chain.balance(me) < before);
+}
+
+fn grant(key: &SigningKey, nonce: u64, relayer: Address, expiry: u64, target: Address) -> Vec<u8> {
+    let mut input = vec![0xE0];
+    input.extend(relayer.as_slice());
+    input.extend(expiry.to_be_bytes());
+    input.extend(target.as_slice());
+    call(key, nonce, REGISTRY, 0, input)
+}
+
+/// One transfer of each of `senders`, at its nonce, that `relayer` signs
+/// once with `key`.
+fn relayed(
+    relayer: Address,
+    key: &Key,
+    id: u64,
+    senders: &[(Address, u64)],
+    to: Address,
+) -> Vec<PqAuthTx> {
+    let mut txs: Vec<PqAuthTx> = senders
+        .iter()
+        .map(|(sender, nonce)| PqAuthTx {
+            fees: fees(*nonce, 300_000),
+            to: TxKind::Call(to),
+            value: U256::from(1),
+            data: Bytes::new(),
+            access_list: Default::default(),
+            sender: *sender,
+            alg_id: key.alg(),
+            batch: None,
+            relay: None,
+            classical_signature: Bytes::new(),
+            pq_signature: Bytes::new(),
+        })
+        .collect();
+    assert!(seth_sip5::tx::sign_relay(
+        &mut txs,
+        relayer,
+        key.alg(),
+        id,
+        |message| key.sign(message.as_slice())
+    ));
+    txs
+}
+
+#[test]
+fn a_relayer_signs_once_for_the_senders_that_granted_it_and_no_others() {
+    let mut chain = Chain::new();
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (relayer, other) = (address(&owner), address(&classical(9)));
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    let users: Vec<SigningKey> = (2..6).map(classical).collect();
+    let far = chain.height + 100;
+    for user in &users[..3] {
+        assert_eq!(
+            chain.run(grant(user, 0, relayer, far, Address::ZERO)),
+            Ran::Ok
+        );
+    }
+    let encode = |txs: &[PqAuthTx]| txs.iter().map(PqAuthTx::encode).collect::<Vec<_>>();
+    let at = |nonce: u64, users: &[SigningKey]| -> Vec<(Address, u64)> {
+        users.iter().map(|user| (address(user), nonce)).collect()
+    };
+
+    // Each sender pays for its own transaction, at its own nonce, and the
+    // block's order may put them anywhere.
+    let before: Vec<U256> = users.iter().map(|u| chain.balance(address(u))).collect();
+    let mut txs = encode(&relayed(relayer, &key, 0, &at(1, &users[..3]), other));
+    txs.reverse();
+    let lone = pq_transfer(relayer, &key, None, 1, other);
+    txs.push(lone);
+    let output = chain.block(txs.clone());
+    assert_eq!(ran(&txs, &output), [true; 4]);
+    for (user, before) in users[..3].iter().zip(&before) {
+        assert!(chain.balance(address(user)) < *before);
+    }
+    assert!(output.receipts[0].gas_used * 2 < output.receipts[3].gas_used);
+    println!(
+        "relayed member gas {} lone ML-DSA-87 gas {}",
+        output.receipts[0].gas_used, output.receipts[3].gas_used
+    );
+
+    // A sender without a grant, a changed call, a missing member: none runs.
+    let ungranted = encode(&relayed(relayer, &key, 1, &at(2, &users[..4]), other));
+    let mut changed = relayed(relayer, &key, 2, &at(2, &users[..3]), other);
+    changed[1].value = U256::from(1_000);
+    let whole = encode(&relayed(relayer, &key, 3, &at(2, &users[..3]), other));
+    let registry = encode(&relayed(relayer, &key, 4, &at(2, &users[..3]), REGISTRY));
+    for broken in [ungranted, encode(&changed), whole[..2].to_vec(), registry] {
+        let output = chain.block(broken.clone());
+        assert_eq!(ran(&broken, &output), vec![false; broken.len()]);
+    }
+
+    // A grant ends at its expiry, names one target, and is revoked.
+    let target = address(&classical(8));
+    assert_eq!(
+        chain.run(grant(&users[0], 2, relayer, far, target)),
+        Ran::Ok
+    );
+    let off = encode(&relayed(relayer, &key, 5, &at(3, &users[..1]), other));
+    assert_eq!(ran(&off, &chain.block(off.clone())), [false]);
+    let on = encode(&relayed(relayer, &key, 6, &at(3, &users[..1]), target));
+    assert_eq!(ran(&on, &chain.block(on.clone())), [true]);
+    assert_eq!(
+        chain.run(grant(&users[0], 4, Address::ZERO, 0, Address::ZERO)),
+        Ran::Ok
+    );
+    let revoked = encode(&relayed(relayer, &key, 7, &at(5, &users[..1]), target));
+    assert_eq!(ran(&revoked, &chain.block(revoked.clone())), [false]);
+    assert_eq!(
+        chain.run(grant(&users[1], 2, relayer, chain.height, Address::ZERO)),
+        Ran::Ok
+    );
+    let late = encode(&relayed(relayer, &key, 8, &at(3, &users[1..2]), other));
+    assert_eq!(ran(&late, &chain.block(late.clone())), [false]);
+
+    // A sender that spends its nonce itself in the same block takes its own
+    // member out; what that does to the rest is printed.
+    let mut txs = vec![transfer(&users[2], 2, other)];
+    assert_eq!(
+        chain.run(grant(&users[1], 3, relayer, far, Address::ZERO)),
+        Ran::Ok
+    );
+    txs.extend(encode(&relayed(
+        relayer,
+        &key,
+        9,
+        &[(address(&users[1]), 4), (address(&users[2]), 2)],
+        other,
+    )));
+    let output = chain.block(txs.clone());
+    // Its member is rejected for its nonce; the other still runs, since the
+    // batch was authorized whole before either ran.
+    assert_eq!(output.receipts.len(), 2);
+    assert!(output.receipts.iter().all(|receipt| receipt.status));
+    let [stale] = &output.rejected[..] else {
+        panic!("one member is stale");
+    };
+    assert_eq!(stale.hash, keccak256(&txs[2]).0);
+    assert!(!matches!(stale.refusal, Refusal::Unauthorized(_)));
 }

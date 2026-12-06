@@ -14,7 +14,8 @@ use alloy_rlp::{Decodable, Encodable, Header};
 
 use crate::{
     gas, lengths, AUTH_KIND_BIND, AUTH_KIND_CREATE_POP, AUTH_KIND_POP, CREATE_PQ_ACCOUNT_TX_TYPE,
-    MAX_BATCH, PQ_AUTH_TX_TYPE, PQ_BATCH_TX_TYPE, PQ_BATCH_TYPE, PQ_RELAY_TX_TYPE, PQ_RELAY_TYPE, SET_PQ_KEY_TX_TYPE,
+    MAX_BATCH, PQ_AUTH_TX_TYPE, PQ_BATCH_TX_TYPE, PQ_BATCH_TYPE, PQ_RELAY_TX_TYPE, PQ_RELAY_TYPE,
+    SET_PQ_KEY_TX_TYPE,
 };
 
 /// The longest signature of any profile, bounding a field whose algorithm
@@ -282,9 +283,9 @@ impl PqAuthTx {
         let batch = self
             .batch
             .map_or(0, |b| encoded(&[&b.first_nonce, &b.count]));
-        let relay = self.relay.map_or(0, |r| {
-            encoded(&[&r.relayer, &r.id, &r.count, &r.index])
-        });
+        let relay = self
+            .relay
+            .map_or(0, |r| encoded(&[&r.relayer, &r.id, &r.count, &r.index]));
         batch
             + relay
             + encoded(&[
@@ -305,12 +306,20 @@ impl PqAuthTx {
             gas::ADDITIONAL_ECDSA
         };
         let once = gas::verify(self.alg_id) + gas::BINDING_READ;
-        let share = match (self.batch, self.relay) {
-            (_, Some(relay)) => {
-                once.div_ceil(u64::from(relay.count)) + gas::BATCH_LEAF + gas::RELAY_READ
-            }
-            (Some(batch), None) => once.div_ceil(u64::from(batch.count)) + gas::BATCH_LEAF,
-            (None, None) => once,
+        if let Some(relay) = self.relay {
+            // The relayer's signature is no one sender's: its bytes are
+            // shared like its verification, so the first pays no more.
+            let signature = lengths(self.alg_id).map_or(0, |(_, len)| len as u64);
+            let own = self.auth_bytes() - self.pq_signature.length() as u64;
+            let shared = once + gas::AUTH_BYTE * signature;
+            return gas::AUTH_BYTE * own
+                + shared.div_ceil(u64::from(relay.count))
+                + gas::BATCH_LEAF
+                + gas::RELAY_READ;
+        }
+        let share = match self.batch {
+            Some(batch) => once.div_ceil(u64::from(batch.count)) + gas::BATCH_LEAF,
+            None => once,
         };
         gas::AUTH_BYTE * self.auth_bytes() + share + ecdsa
     }

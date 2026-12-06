@@ -716,6 +716,9 @@ impl Gate {
                 {
                     return Err("already known".into());
                 }
+                Err(Refused::Sealed) if self.senders.knows(&tx.hash) => {
+                    return Err("already known".into());
+                }
                 Err(refused) => break (refused, balance),
             }
         };

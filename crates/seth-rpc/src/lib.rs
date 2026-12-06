@@ -2036,7 +2036,7 @@ fn block_json(block: &Block, full: bool) -> Value {
 /// straight to JSON: building a `Value` tree per receipt took most of the call
 /// on roads of thousands of receipts.
 fn receipts_json(block: &Block) -> Written {
-    let mut out = String::with_capacity(block.receipts.len() * 1024);
+    let mut out = String::with_capacity(receipts_len(block));
     out.push('[');
     let mut first_log = 0;
     for (index, receipt) in block.receipts.iter().enumerate() {
@@ -2048,6 +2048,21 @@ fn receipts_json(block: &Block) -> Written {
     }
     out.push(']');
     Written(out)
+}
+
+/// At least the length of what [`receipts_json`] writes for `block`, so that
+/// the text is not moved as it grows.
+fn receipts_len(block: &Block) -> usize {
+    // What a receipt and a log take at most, apart from the log's topics
+    // and data.
+    const RECEIPT: usize = 1_216;
+    const LOG: usize = 448;
+    const TOPIC: usize = 2 * 32 + 5;
+    let logs = block.receipts.iter().flat_map(|receipt| &receipt.logs);
+    let logs: usize = logs
+        .map(|log| LOG + log.topics.len() * TOPIC + 2 * log.data.len())
+        .sum();
+    2 + block.receipts.len() * RECEIPT + logs
 }
 
 /// JSON written here, which serde_json emits as it is. A `RawValue` made
@@ -2146,12 +2161,23 @@ fn write_receipt(out: &mut String, block: &Block, index: usize, first_log: usize
 /// Writes `bytes` as a quoted `0x` hex JSON string, as [`data`] makes them.
 fn hex(out: &mut String, bytes: &[u8]) {
     out.push_str("\"0x");
-    let mut buf = [0; 512];
-    for chunk in bytes.chunks(buf.len() / 2) {
+    // Most of what is written is an address or a hash, and clearing a buffer
+    // for more than that would cost more than encoding it.
+    if bytes.len() <= 32 {
+        hex_chunks::<64>(out, bytes);
+    } else {
+        hex_chunks::<512>(out, bytes);
+    }
+    out.push('"');
+}
+
+/// Writes `bytes` as hex digits, `N / 2` bytes at a time.
+fn hex_chunks<const N: usize>(out: &mut String, bytes: &[u8]) {
+    let mut buf = [0; N];
+    for chunk in bytes.chunks(N / 2) {
         let hex = alloy_primitives::hex::encode_to_str(chunk, &mut buf[..chunk.len() * 2]);
         out.push_str(hex.expect("the buffer holds twice the chunk"));
     }
-    out.push('"');
 }
 
 /// Writes `bytes` as [`hex`] does, or JSON's `null` for none.
@@ -2356,6 +2382,7 @@ mod tests {
         let values: Vec<_> = (0..3).map(|index| valued(&block, index)).collect();
         let written = serde_json::to_string(&receipts_json(&block)).unwrap();
         assert_eq!(written, serde_json::to_string(&values).unwrap());
+        assert!(written.len() <= receipts_len(&block));
         assert_eq!(receipt_json(&block, 1), values[1]);
         assert_eq!(values[0]["to"], json!(format!("0x{}", "11".repeat(20))));
         assert_eq!(values[1]["logs"][1]["logIndex"], json!("0x2"));

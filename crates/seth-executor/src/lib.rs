@@ -1258,6 +1258,7 @@ fn unauthorized(
 /// Executes a block of transactions [`decode_block`] decoded on `state`
 /// without changing it. `left_out` are the block's transactions the
 /// canonical order dropped; they do not run.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_decoded(
     engine: &dyn Engine,
     natives: &dyn Natives,

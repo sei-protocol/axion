@@ -215,7 +215,7 @@ impl Payer<'_> {
         }
         let key = bound
             .filter(|_| !self.pq.is_empty())
-            .and_then(|b| ok(b.key(self.address, |slot| Ok(state.storage(REGISTRY, slot)))));
+            .and_then(|b| ok(b.stored_key(self.address, |slot| Ok(state.storage(REGISTRY, slot)))));
         let mode = Mode::at(params, bound.as_ref(), height);
         let bound = bound.as_ref().zip(key.as_ref().map(|key| key.as_slice()));
         auth::authorized(
@@ -313,7 +313,7 @@ fn set_key(
             let mode = Mode::at(params, Some(old), height);
             require(mode != Mode::AlgorithmDisabled, "binding is disabled")?;
             if !own {
-                let key = ok(old.key(tx.address, |slot| Ok(state.storage(REGISTRY, slot))));
+                let key = ok(old.stored_key(tx.address, |slot| Ok(state.storage(REGISTRY, slot))));
                 let bound = key.as_ref().map(|key| (old, key.as_slice()));
                 require(
                     auth::authorized(

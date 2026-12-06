@@ -198,14 +198,36 @@ impl Binding {
     /// their hash, so a transaction reads two slots rather than the 83 an
     /// ML-DSA-87 binding fills. `None` if the stored words do not hash to
     /// `key_hash`, which only corrupt state can cause.
+    ///
+    /// Which slots this reads depends on what the process has seen, so it
+    /// is for reads that cost no gas; a metered one takes
+    /// [`Binding::stored_key`].
     pub fn key<E>(
         &self,
         address: Address,
-        mut slot: impl FnMut(U256) -> Result<U256, E>,
+        slot: impl FnMut(U256) -> Result<U256, E>,
     ) -> Result<Option<Arc<Vec<u8>>>, E> {
         if let Some(key) = keys().lock().unwrap().get(&self.key_hash) {
             return Ok(Some(key.clone()));
         }
+        let Some(key) = self.stored_key(address, slot)?.map(Arc::new) else {
+            return Ok(None);
+        };
+        let mut keys = keys().lock().unwrap();
+        if keys.len() >= MAX_CACHED_KEYS {
+            keys.clear();
+        }
+        keys.insert(self.key_hash, key.clone());
+        Ok(Some(key))
+    }
+
+    /// [`Binding::key`] read from every slot of the key on every call, so
+    /// each node reads the same slots and charges the same gas for them.
+    pub fn stored_key<E>(
+        &self,
+        address: Address,
+        mut slot: impl FnMut(U256) -> Result<U256, E>,
+    ) -> Result<Option<Vec<u8>>, E> {
         let Some((len, _)) = lengths(self.alg) else {
             return Ok(None);
         };
@@ -215,16 +237,7 @@ impl Binding {
             key.extend_from_slice(&slot(base + U256::from(i))?.to_be_bytes::<32>());
         }
         key.truncate(len);
-        if keccak256(&key) != self.key_hash {
-            return Ok(None);
-        }
-        let key = Arc::new(key);
-        let mut keys = keys().lock().unwrap();
-        if keys.len() >= MAX_CACHED_KEYS {
-            keys.clear();
-        }
-        keys.insert(self.key_hash, key.clone());
-        Ok(Some(key))
+        Ok((keccak256(&key) == self.key_hash).then_some(key))
     }
 
     /// The slots and words that store `self` with public key `pk` for
@@ -329,6 +342,14 @@ mod tests {
                 .as_slice(),
             long
         );
+        // The key is cached by now, and a metered read still reads it all.
+        let mut reads = 0;
+        let counted = |slot| {
+            reads += 1;
+            read(&store)(slot)
+        };
+        assert_eq!(binding.stored_key(address, counted), Ok(Some(long.clone())));
+        assert_eq!(reads, long.len().div_ceil(32));
         assert_eq!(
             Binding::read(Address::repeat_byte(2), read(&store)),
             Ok(None)

@@ -106,35 +106,50 @@ pub fn verify(alg: u8, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         return false;
     }
     match alg {
-        ML_DSA_87 => {
-            // libcrux verifies in under half the time fips204 takes, with
-            // AVX2 or NEON where the processor has it.
-            use libcrux_ml_dsa::ml_dsa_87::{verify, MLDSA87Signature, MLDSA87VerificationKey};
-            let (Ok(pk), Ok(sig)) = (pk.try_into(), sig.try_into()) else {
-                return false;
-            };
-            let (pk, sig) = (MLDSA87VerificationKey::new(pk), MLDSA87Signature::new(sig));
-            verify(&pk, msg, CONTEXT, &sig).is_ok()
-        }
-        ML_DSA_65 => {
-            use libcrux_ml_dsa::ml_dsa_65::{verify, MLDSA65Signature, MLDSA65VerificationKey};
-            let (Ok(pk), Ok(sig)) = (pk.try_into(), sig.try_into()) else {
-                return false;
-            };
-            let (pk, sig) = (MLDSA65VerificationKey::new(pk), MLDSA65Signature::new(sig));
-            verify(&pk, msg, CONTEXT, &sig).is_ok()
-        }
-        SLH_DSA_SHAKE_192F => {
-            let (Ok(pk), Ok(sig)) = (
-                slh_dsa::VerifyingKey::<Shake192f>::try_from(pk),
-                slh_dsa::Signature::<Shake192f>::try_from(sig),
-            ) else {
-                return false;
-            };
-            pk.try_verify_with_context(msg, CONTEXT, &sig).is_ok()
-        }
+        ML_DSA_87 => verify_ml_dsa_87(pk, msg, sig),
+        ML_DSA_65 => verify_ml_dsa_65(pk, msg, sig),
+        SLH_DSA_SHAKE_192F => verify_slh_dsa_shake_192f(pk, msg, sig),
         _ => false,
     }
+}
+
+// Each scheme verifies in a function of its own that is never inlined. They
+// hold keys and signatures on the stack, and rustc 1.100.1 at opt-level 2
+// and 3 lost the registry row [`verify`] had just looked up when it shared
+// their frame, refusing every signature: the stack probe of a frame that
+// large reuses the register the row was in. The release run of these tests
+// in CI is what notices.
+#[inline(never)]
+fn verify_ml_dsa_87(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    // libcrux verifies in under half the time fips204 takes, with AVX2 or
+    // NEON where the processor has it.
+    use libcrux_ml_dsa::ml_dsa_87::{verify, MLDSA87Signature, MLDSA87VerificationKey};
+    let (Ok(pk), Ok(sig)) = (pk.try_into(), sig.try_into()) else {
+        return false;
+    };
+    let (pk, sig) = (MLDSA87VerificationKey::new(pk), MLDSA87Signature::new(sig));
+    verify(&pk, msg, CONTEXT, &sig).is_ok()
+}
+
+#[inline(never)]
+fn verify_ml_dsa_65(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    use libcrux_ml_dsa::ml_dsa_65::{verify, MLDSA65Signature, MLDSA65VerificationKey};
+    let (Ok(pk), Ok(sig)) = (pk.try_into(), sig.try_into()) else {
+        return false;
+    };
+    let (pk, sig) = (MLDSA65VerificationKey::new(pk), MLDSA65Signature::new(sig));
+    verify(&pk, msg, CONTEXT, &sig).is_ok()
+}
+
+#[inline(never)]
+fn verify_slh_dsa_shake_192f(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    let (Ok(pk), Ok(sig)) = (
+        slh_dsa::VerifyingKey::<Shake192f>::try_from(pk),
+        slh_dsa::Signature::<Shake192f>::try_from(sig),
+    ) else {
+        return false;
+    };
+    pk.try_verify_with_context(msg, CONTEXT, &sig).is_ok()
 }
 
 /// An account signing key, for tests and the load generator.

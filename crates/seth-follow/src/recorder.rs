@@ -80,12 +80,9 @@ impl Queue {
     }
 
     /// The roads queued and not indexed yet, oldest first.
-    fn roads(&self) -> impl DoubleEndedIterator<Item = &Road> {
+    fn roads(&self) -> impl DoubleEndedIterator<Item = &Arc<Road>> {
         let unindexed = self.unindexed.iter().flat_map(|roads| roads.iter());
-        unindexed
-            .chain(self.writing.iter())
-            .chain(&self.waiting)
-            .map(|road| &**road)
+        unindexed.chain(self.writing.iter()).chain(&self.waiting)
     }
 }
 
@@ -194,13 +191,13 @@ impl Recorder {
     }
 
     /// The newest queued road numbered `number`.
-    pub fn road(&self, number: u64) -> Option<Road> {
+    pub fn road(&self, number: u64) -> Option<Arc<Road>> {
         self.find(|road| (road.number == number).then_some(()))
             .map(|(road, ())| road)
     }
 
     /// The newest queued road hashed `hash`.
-    pub fn road_by_hash(&self, hash: &[u8; 32]) -> Option<Road> {
+    pub fn road_by_hash(&self, hash: &[u8; 32]) -> Option<Arc<Road>> {
         self.find(|road| (road.hash == *hash).then_some(()))
             .map(|(road, ())| road)
     }
@@ -213,16 +210,16 @@ impl Recorder {
     /// The newest queued road with transaction `hash`, and its index. A
     /// road stays queued until its transactions are indexed, so the history
     /// finds every transaction this does not.
-    pub fn tx(&self, hash: &[u8; 32]) -> Option<(Road, usize)> {
+    pub fn tx(&self, hash: &[u8; 32]) -> Option<(Arc<Road>, usize)> {
         self.find(|road| road.receipts.iter().position(|r| r.tx_hash == *hash))
     }
 
-    fn find<T>(&self, matches: impl Fn(&Road) -> Option<T>) -> Option<(Road, T)> {
+    fn find<T>(&self, matches: impl Fn(&Road) -> Option<T>) -> Option<(Arc<Road>, T)> {
         let queue = self.shared.lock();
         let found = queue
             .roads()
             .rev()
-            .find_map(|road| matches(road).map(|found| (Road::clone(road), found)));
+            .find_map(|road| matches(road).map(|found| (road.clone(), found)));
         found
     }
 }
@@ -630,6 +627,23 @@ mod tests {
         pushing.join().unwrap();
         recorder.flush_indexed().unwrap();
         assert!(recorder.tx(&first).is_none());
+    }
+
+    /// A queued road is served as the allocation that was queued, not a
+    /// copy of its transactions and receipts made for each reader.
+    #[test]
+    fn serves_a_queued_road_without_copying_it() {
+        let history = Arc::new(HeldIndex::default());
+        let recorder = Recorder::spawn(history.clone(), true);
+        let _let_go = LetGo(history);
+        let road = Arc::new(crate::history::tests::road(1));
+        recorder.push(road.clone(), 0).unwrap();
+        let by_number = recorder.road(1).unwrap();
+        let by_hash = recorder.road_by_hash(&road.hash).unwrap();
+        let (by_tx, _) = recorder.tx(&road.receipts[0].tx_hash).unwrap();
+        for served in [by_number, by_hash, by_tx] {
+            assert!(Arc::ptr_eq(&served, &road));
+        }
     }
 
     /// A writer that ends while a road is being indexed still lets the

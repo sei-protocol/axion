@@ -111,8 +111,9 @@ where
             // An answer made here counts against the server's limit as one
             // of its own does. Until the limit is known, and once it is
             // reached, the server answers.
-            if let Some(permit) = connections.get().and_then(|limit| limit.try_acquire()) {
-                if let Some(response) = answer(rpc, calls, &body, permit).await {
+            let call = lone(&body).and_then(|call| Some((call, connections.get()?.try_acquire()?)));
+            if let Some((call, permit)) = call {
+                if let Some(response) = answer(rpc, calls, call, permit).await {
                     calls.answered(METHOD, start);
                     return Ok(response);
                 }
@@ -123,19 +124,25 @@ where
     }
 }
 
-/// The response to `body` if it is one call for the receipts of a block,
-/// held or not, which is all this answers: the server words every refusal.
-/// The response holds `permit` until it is sent.
+/// The call `body` makes if it is one call, a JSON object, for the receipts
+/// of a block.
+fn lone(body: &[u8]) -> Option<Request<'_>> {
+    // serde reads an array as a call's fields in order; the server reads it
+    // as a batch.
+    let object = body.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{');
+    let request: Request<'_> = serde_json::from_slice(body).ok().filter(|_| object)?;
+    (request.method == METHOD).then_some(request)
+}
+
+/// The response to `request` if it finds the receipts of a block, held or
+/// not, which is all this answers: the server words every refusal. The
+/// response holds `permit` until it is sent.
 async fn answer<C: Chain>(
     rpc: Arc<Rpc<C>>,
     calls: &Calls,
-    body: &[u8],
+    request: Request<'_>,
     permit: ConnectionPermit,
 ) -> Option<HttpResponse> {
-    let request: Request<'_> = serde_json::from_slice(body).ok()?;
-    if request.method != METHOD {
-        return None;
-    }
     let args = args(&Params::new(request.params.as_ref().map(|p| p.get())));
     let _live = calls.live();
     let receipts = match block_receipts(rpc, args).await.ok()? {

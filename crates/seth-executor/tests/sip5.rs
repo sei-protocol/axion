@@ -365,7 +365,7 @@ fn registers_each_profile_and_spends_with_it() {
 
 #[test]
 fn an_experimental_scheme_binds_only_where_genesis_allows_it() {
-    let (owner, key) = (classical(1), pq(ML_DSA_65, 1));
+    let (owner, key, fresh) = (classical(1), pq(ML_DSA_65, 1), pq(ML_DSA_65, 2));
     let (me, other) = (address(&owner), address(&classical(2)));
 
     let mut chain = Chain::new();
@@ -379,15 +379,23 @@ fn an_experimental_scheme_binds_only_where_genesis_allows_it() {
         Ran::Unauthorized
     );
     assert_eq!(chain.run(transfer(&owner, 1, other)), Ran::Ok);
+    let account = create(&owner, 2, &fresh, 1, 9);
+    let created = create_address(&account.pop_message().0, 0);
+    assert_eq!(chain.run(account.encode()), Ran::Reverted);
+    assert_eq!(chain.binding(created), None);
 
     let mut chain = Chain::with(Params::genesis(0, NO_CUTOFF).allowing(ML_DSA_65));
+    let account = create(&owner, 0, &fresh, 1, 9);
+    let created = create_address(&account.pop_message().0, 0);
+    assert_eq!(chain.run(account.encode()), Ran::Ok);
+    assert_eq!(chain.binding(created).map(|b| b.alg), Some(ML_DSA_65));
     assert_eq!(
-        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        chain.run(Bind::own(&owner, 1, &key, chain.height).tx()),
         Ran::Ok
     );
     assert_eq!(chain.binding(me).map(|b| b.alg), Some(ML_DSA_65));
-    assert_eq!(chain.run(pq_transfer(me, &key, None, 1, other)), Ran::Ok);
-    assert_eq!(chain.run(transfer(&owner, 2, other)), Ran::Unauthorized);
+    assert_eq!(chain.run(pq_transfer(me, &key, None, 2, other)), Ran::Ok);
+    assert_eq!(chain.run(transfer(&owner, 3, other)), Ran::Unauthorized);
 }
 
 #[test]

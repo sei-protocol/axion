@@ -306,9 +306,10 @@ mod tests {
         assert!(!params.disabled(SLH_DSA_SHAKE_192F, 899));
         assert!(params.disabled(SLH_DSA_SHAKE_192F, 900));
         for alg in RETIRED {
+            // Genesis cannot name a retired id, and its bit means nothing.
+            assert_eq!(params.clone().allowing(alg), params);
             params.allowed |= 1 << alg;
             assert!(!params.allowed(alg) && params.disabled(alg, 0));
-            assert!(!params.clone().allowing(alg).accepts_new(alg));
         }
         // An experiment is a scheme only where genesis names it.
         assert!(!params.allowed(ML_DSA_65) && params.disabled(ML_DSA_65, 0));

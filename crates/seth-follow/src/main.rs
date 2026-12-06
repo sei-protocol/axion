@@ -2368,11 +2368,11 @@ async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> 
             // The peer says when it waits for the bulk connection.
             conn.reader.read_sized(1).await?;
             let (mut bulk, same) = open(Plane::Bulk).await?;
-            bulk.writer.write_sized(&conn.challenge).await?;
-            bulk.writer.flush().await?;
             if same.node_key != peer.node_key {
                 return Err(invalid("peer has a different node key"));
             }
+            bulk.writer.write_sized(&conn.challenge).await?;
+            bulk.writer.flush().await?;
             Ok::<_, Error>((conn, bulk))
         })
         .await

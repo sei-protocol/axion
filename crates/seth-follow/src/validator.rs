@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Result};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,7 +25,7 @@ use tokio::sync::{oneshot, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::genesis::GasLimits;
-use crate::hosts::Hosts;
+use crate::hosts::{Hosts, Place};
 use crate::{invalid, Peer, DIAL_TIMEOUT, RECONNECT};
 
 /// The most transactions this member's mempool holds.
@@ -116,6 +117,7 @@ pub async fn start(
         evm_rpc: opts.evm_rpc.clone(),
         outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
         handshaking: Hosts::new(MAX_HANDSHAKES_PER_HOST),
+        waiting: Hosts::new(MAX_HANDSHAKES_PER_HOST),
         unpaired: Mutex::default(),
     };
     let me = Arc::new(me);
@@ -193,6 +195,9 @@ struct Me {
     outsiders: Arc<Semaphore>,
     /// The inbound connections still handshaking.
     handshaking: Arc<Hosts>,
+    /// The inbound TLS control connections waiting for their bulk
+    /// connection, as many from one host as may handshake.
+    waiting: Arc<Hosts>,
     /// The inbound TLS control connections waiting for their bulk
     /// connection, by challenge.
     unpaired: Mutex<HashMap<Challenge, Unpaired>>,
@@ -272,31 +277,37 @@ impl Me {
     /// goes to the control connection it names, which the same peer must
     /// have opened and which is still waiting for it.
     ///
-    /// `admitted` is the connection's place among its host's handshakes. A
-    /// control connection gives it up once it waits for its bulk
-    /// connection, which needs a place of its own.
-    async fn take<T>(
+    /// `admitted` is the connection's place among the handshakes of the host
+    /// it came `from`. A control connection changes it for a place among
+    /// that host's waiting connections, since its bulk connection needs one
+    /// to handshake.
+    async fn take(
         &self,
         io: TcpStream,
-        admitted: &mut Option<T>,
+        from: SocketAddr,
+        admitted: &mut Option<Place>,
     ) -> Result<Option<(Conn, Option<Conn>, Remote)>> {
         if !tls::enabled() {
             let conn = SecretConnection::new(Io::Tcp(io)).await?;
             let (conn, remote) = self.handshake(conn).await?;
             return Ok(Some((conn, None, remote)));
         }
-        self.take_tls(io, admitted).await
+        self.take_tls(io, from, admitted).await
     }
 
-    async fn take_tls<T>(
+    async fn take_tls(
         &self,
         io: TcpStream,
-        admitted: &mut Option<T>,
+        from: SocketAddr,
+        admitted: &mut Option<Place>,
     ) -> Result<Option<(Conn, Option<Conn>, Remote)>> {
         let (conn, plane) = tls::accept(io).await?;
         let (mut conn, remote) = self.handshake(conn).await?;
         let who = identity(&remote);
         if plane == Plane::Control {
+            let place = (self.waiting.admit(from))
+                .ok_or_else(|| invalid("too many of the host's connections wait for a bulk"))?;
+            *admitted = Some(place);
             let (bulk, paired) = oneshot::channel();
             let waiting = Unpaired { who, bulk };
             {
@@ -304,7 +315,6 @@ impl Me {
                 unpaired.retain(|_, waiting| !waiting.bulk.is_closed());
                 unpaired.insert(conn.challenge, waiting);
             }
-            *admitted = None;
             conn.writer.write_sized(&[0]).await?;
             conn.writer.flush().await?;
             let bulk = paired
@@ -349,7 +359,7 @@ impl Me {
             tokio::spawn(async move {
                 let served = async {
                     let mut handshaking = Some(handshaking);
-                    let taken = me.take(io, &mut handshaking);
+                    let taken = me.take(io, from, &mut handshaking);
                     let taken = tokio::time::timeout(DIAL_TIMEOUT, taken).await;
                     let Some((conn, bulk, remote)) = timed_out(taken)? else {
                         return Ok(());
@@ -529,6 +539,7 @@ mod tests {
             evm_rpc: String::new(),
             outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
             handshaking: Hosts::new(MAX_HANDSHAKES_PER_HOST),
+            waiting: Hosts::new(MAX_HANDSHAKES_PER_HOST),
             unpaired: Mutex::default(),
         };
         (me, listener, dir)
@@ -589,10 +600,9 @@ mod tests {
         let take = || {
             let (me, listener) = (me.clone(), listener.clone());
             async move {
-                let mut admitted = Some(());
-                let io = listener.accept().await.unwrap().0;
-                let taken = me.take_tls(io, &mut admitted).await;
-                taken.map(|taken| (taken, admitted))
+                let (io, from) = listener.accept().await.unwrap();
+                let mut admitted = me.handshaking.admit(from);
+                me.take_tls(io, from, &mut admitted).await
             }
         };
 
@@ -605,18 +615,29 @@ mod tests {
         // The peer answers once it waits for the bulk connection.
         conn.reader.read_sized(1).await.unwrap();
         assert_eq!(me.unpaired.lock().unwrap().len(), 1);
+        assert!(me.handshaking.is_empty() && !me.waiting.is_empty());
         let of = Some(conn.challenge);
         let (other, taken) = tokio::join!(dial(Plane::Bulk, [4; 32], of), take());
         assert!(taken.is_err(), "another node names the control connection");
         drop(other);
         let (_bulk, taken) = tokio::join!(dial(Plane::Bulk, [3; 32], of), take());
-        assert!(matches!(taken, Ok((None, Some(())))));
-        let (taken, admitted) = control.await.unwrap().unwrap();
-        assert!(admitted.is_none(), "gave up its place while it waited");
-        let (_, bulk, remote) = taken.unwrap();
+        assert!(matches!(taken, Ok(None)));
+        let (_, bulk, remote) = control.await.unwrap().unwrap().unwrap();
         assert!(bulk.is_some());
         assert_eq!(remote.node_key, ed25519::public(&[3; 32]));
         assert!(me.unpaired.lock().unwrap().is_empty());
+        assert!(me.waiting.is_empty());
+
+        // A host has as many control connections waiting as may handshake.
+        let mut waiting = Vec::new();
+        for _ in 0..MAX_HANDSHAKES_PER_HOST {
+            let control = tokio::spawn(take());
+            let mut conn = dial(Plane::Control, [3; 32], None).await;
+            conn.reader.read_sized(1).await.unwrap();
+            waiting.push((control, conn));
+        }
+        let (_more, taken) = tokio::join!(dial(Plane::Control, [3; 32], None), take());
+        assert!(taken.is_err(), "one control connection too many waits");
         let _ = std::fs::remove_dir_all(dir);
     }
 

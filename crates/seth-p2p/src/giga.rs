@@ -8,7 +8,7 @@ use std::io::Result;
 use prost::Message;
 
 use crate::autobahn::{
-    Block, GetBlockReq, GetBlockResp, LaneBlockPos, LaneId, SignedAppVote, SignedBlock,
+    Block, GetBlockReq, GetBlockResp, LaneBlockPos, LaneId, LaneQc, SignedAppVote, SignedBlock,
     SignedLaneVote, SignedTipVote, StreamQcsReq,
 };
 use crate::mux::{Config, Kind, KindConfig, Mux, Stream};
@@ -129,13 +129,17 @@ pub struct LaneProposal {
     pub lane_proposal: Option<SignedBlock>,
 }
 
-/// A member's vote that a lane block is available.
+/// A member's vote that a lane block is available, or the LaneQC a lane's
+/// owner formed from the votes sent to it alone (specs 02 §2.9). A message
+/// holds exactly one of the two.
 #[derive(Clone, PartialEq, Message)]
 pub struct LaneVote {
     #[prost(message, optional, tag = "4")]
     pub lane_vote: Option<SignedLaneVote>,
-    /// The vote of a member of a post-quantum committee, for all lanes.
     #[prost(message, optional, tag = "5")]
+    pub lane_qc: Option<LaneQc>,
+    /// The vote of a member of a post-quantum committee, for all lanes.
+    #[prost(message, optional, tag = "6")]
     pub tip_vote: Option<SignedTipVote>,
 }
 

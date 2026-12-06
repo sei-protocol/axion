@@ -6,11 +6,13 @@ mod batches;
 mod calls;
 mod filters;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 use std::time::{Duration, Instant};
 
 use alloy_primitives::{b256, keccak256, Address, Bytes, TxKind, B256, U256};
@@ -301,6 +303,7 @@ pub struct Rpc<C> {
     /// The hash of each transaction this node took or sent on, for
     /// `newPendingTransactions` subscribers.
     sent: broadcast::Sender<[u8; 32]>,
+    receipts: Mutex<Receipts>,
 }
 
 /// How long a node whose EVM RPC could not be reached is left before it is
@@ -382,7 +385,20 @@ impl<C: Chain> Rpc<C> {
             filters: Filters::default(),
             batches: Batches::default(),
             sent: broadcast::channel(4096).0,
+            receipts: Mutex::new(Receipts::new(RECEIPTS_MIB << 20)),
         })
+    }
+
+    /// Holds the receipts JSON of recent blocks while it takes at most
+    /// `max_bytes`, dropping the oldest held first.
+    pub fn hold_receipts(&self, max_bytes: usize) {
+        let mut receipts = self.receipts();
+        receipts.max_bytes = max_bytes;
+        receipts.trim();
+    }
+
+    fn receipts(&self) -> MutexGuard<'_, Receipts> {
+        self.receipts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Shares the chain with other readers.
@@ -854,10 +870,11 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
     }
     module.register_async_method("eth_getBlockReceipts", |params, rpc, _| async move {
         let args = args(&params);
+        let held = rpc.clone();
         let Some(block) = read(rpc, move |chain| receipts_block(chain, &args)).await? else {
             return Ok::<_, ErrorObjectOwned>(None);
         };
-        tokio::task::spawn_blocking(move || Some(receipts_json(&block)))
+        tokio::task::spawn_blocking(move || Some(shared_receipts(&held, &block)))
             .await
             .map_err(|e| failed(e.to_string()))
     })?;
@@ -2261,7 +2278,94 @@ fn receipts_json(block: &Block) -> Written {
         first_log += receipt.logs.len();
     }
     out.push(']');
-    Written(out)
+    Written(out.into())
+}
+
+/// The receipts JSON of `block`, written once for every request for it while
+/// [`Receipts`] holds it: each of many readers polling every block would
+/// otherwise write it again.
+fn shared_receipts<C: Chain>(rpc: &Rpc<C>, block: &Block) -> Written {
+    let cell = rpc.receipts().cell(block.hash);
+    let mut wrote = false;
+    let json = cell
+        .get_or_init(|| {
+            wrote = true;
+            receipts_json(block)
+        })
+        .clone();
+    if wrote {
+        rpc.receipts().written(block.hash, &cell);
+    }
+    json
+}
+
+/// Megabytes of receipts JSON held by default.
+pub const RECEIPTS_MIB: usize = 256;
+
+/// The bytes counted for each block held besides its JSON, so that blocks
+/// with few receipts cannot fill memory with entries.
+const RECEIPTS_ENTRY_BYTES: usize = 256;
+
+/// The receipts JSON of the blocks last asked for, by block hash, held
+/// while it takes at most `max_bytes`. The oldest is dropped first, though
+/// the latest is held whatever its size.
+struct Receipts {
+    max_bytes: usize,
+    bytes: usize,
+    order: VecDeque<[u8; 32]>,
+    /// Each block's JSON once written, with the bytes counted for it.
+    held: HashMap<[u8; 32], (Arc<OnceLock<Written>>, usize)>,
+}
+
+impl Receipts {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            bytes: 0,
+            order: VecDeque::new(),
+            held: HashMap::new(),
+        }
+    }
+
+    /// The cell holding the JSON of the block with `hash`, for whoever
+    /// writes it to count once written.
+    fn cell(&mut self, hash: [u8; 32]) -> Arc<OnceLock<Written>> {
+        if let Some((cell, _)) = self.held.get(&hash) {
+            return cell.clone();
+        }
+        let cell = Arc::new(OnceLock::new());
+        self.held.insert(hash, (cell.clone(), RECEIPTS_ENTRY_BYTES));
+        self.order.push_back(hash);
+        self.bytes += RECEIPTS_ENTRY_BYTES;
+        self.trim();
+        cell
+    }
+
+    /// Counts the JSON written in `cell` if it is still held, dropping the
+    /// oldest blocks held past the limit.
+    fn written(&mut self, hash: [u8; 32], cell: &Arc<OnceLock<Written>>) {
+        let Some((held, bytes)) = self.held.get_mut(&hash) else {
+            return;
+        };
+        if !Arc::ptr_eq(held, cell) {
+            return;
+        }
+        let written = cell.get().map_or(0, |json| json.0.len());
+        *bytes += written;
+        self.bytes += written;
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        while self.bytes > self.max_bytes && self.order.len() > 1 {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, bytes)) = self.held.remove(&oldest) {
+                self.bytes -= bytes;
+            }
+        }
+    }
 }
 
 /// At least the length of what [`receipts_json`] writes for `block`, so that
@@ -2283,7 +2387,7 @@ fn receipts_len(block: &Block) -> usize {
 /// from a string would parse it all again to check it, which on a road's
 /// receipts took a quarter of the call.
 #[derive(Clone)]
-struct Written(String);
+struct Written(Arc<str>);
 
 impl serde::Serialize for Written {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -2291,7 +2395,7 @@ impl serde::Serialize for Written {
         // The name serde_json gives raw JSON, as `RawValue` serializes.
         const RAW: &str = "$serde_json::private::RawValue";
         let mut raw = serializer.serialize_struct(RAW, 1)?;
-        raw.serialize_field(RAW, &self.0)?;
+        raw.serialize_field(RAW, &*self.0)?;
         raw.end()
     }
 }
@@ -2500,6 +2604,43 @@ mod tests {
             assert_eq!(error.message(), message, "{raw}");
             assert!(error.data().is_none(), "{raw}");
         }
+    }
+
+    #[test]
+    fn receipts_are_written_once_and_the_oldest_dropped_past_the_limit() {
+        let json = |n: usize| Written("x".repeat(n).into());
+        let entry = RECEIPTS_ENTRY_BYTES;
+        let mut held = Receipts::new(2 * entry + 10);
+        let first = held.cell([1; 32]);
+        assert!(Arc::ptr_eq(&first, &held.cell([1; 32])));
+        first.set(json(6)).ok().unwrap();
+        held.written([1; 32], &first);
+        assert_eq!(held.bytes, entry + 6);
+        let second = held.cell([2; 32]);
+        let unwritten = held.cell([3; 32]);
+        second.set(json(6)).ok().unwrap();
+        held.written([2; 32], &second);
+        assert_eq!((held.bytes, held.order.len()), (2 * entry + 6, 2));
+        assert!(!held.held.contains_key(&[1; 32]));
+        let huge = held.cell([4; 32]);
+        assert!(held.held.contains_key(&[3; 32]) && !held.held.contains_key(&[2; 32]));
+        huge.set(json(3 * entry)).ok().unwrap();
+        held.written([4; 32], &huge);
+        assert_eq!((held.bytes, held.order.len()), (4 * entry, 1));
+        // Dropped before it was counted, so it is not counted at all.
+        unwritten.set(json(6)).ok().unwrap();
+        held.written([3; 32], &unwritten);
+        assert_eq!((held.bytes, held.order.len()), (4 * entry, 1));
+        // However small their JSON, blocks held are bounded by the limit.
+        for n in 5..1000u16 {
+            let mut hash = [0; 32];
+            hash[..2].copy_from_slice(&n.to_be_bytes());
+            let cell = held.cell(hash);
+            cell.set(json(2)).ok().unwrap();
+            held.written(hash, &cell);
+        }
+        assert_eq!(held.order.len(), 2);
+        assert!(held.bytes <= held.max_bytes);
     }
 
     #[test]

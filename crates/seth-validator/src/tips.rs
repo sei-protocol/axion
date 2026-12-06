@@ -102,39 +102,56 @@ impl Tips {
         self.due = true;
     }
 
-    /// The members' votes, for a proposal.
-    pub fn votes(&self) -> Vec<SignedTipVote> {
-        self.votes.values().cloned().collect()
-    }
-
-    /// The block a proposal in `epoch` may extend each lane to: the highest
-    /// that members of LaneQC weight voted a tip at or past, as far as a
-    /// proposal may take a lane whose first uncommitted block is
-    /// `first(lane)`. A vote counts on a lane if its tip is a block of
-    /// `lanes`, which hold one chain for each lane.
+    /// The block a proposal in `epoch` may extend each lane to, and the tip
+    /// votes that certify it: the highest that members of LaneQC weight
+    /// among them voted a tip at or past, as far as a proposal may take a
+    /// lane whose first uncommitted block is `first(lane)`. A vote counts
+    /// on a lane if its tip is a block of `lanes`, which hold one chain for
+    /// each lane.
+    ///
+    /// The votes are those of a quorum, the members that voted furthest,
+    /// so that a proposal's size does not grow with every member's vote
+    /// while a third of them lagging does not hold a lane back.
     pub fn cuts(
         &self,
         epoch: &Epoch,
         lanes: &Lanes,
         first: impl Fn(&[u8; 32]) -> u64,
-    ) -> HashMap<[u8; 32], Cut> {
+    ) -> (HashMap<[u8; 32], Cut>, Vec<SignedTipVote>) {
         let c = &epoch.committee;
         let header = |lane: &[u8; 32], n: u64| lanes.block(lane, n)?.msg.as_ref()?.header.as_ref();
-        let mut cuts = HashMap::new();
+        let votes: Vec<(&[u8; 32], &SignedTipVote, u64)> = (self.votes.iter())
+            .filter(|(_, v)| v.msg.as_ref().and_then(|v| v.epoch_index) == Some(epoch.index))
+            .filter_map(|(signer, v)| Some((signer, v, c.member(signer)?.weight)))
+            .collect();
+        // What each vote holds of each lane, and how far it voted in all.
+        let mut held = vec![Vec::new(); votes.len()];
         for (i, m) in c.members().iter().enumerate() {
-            let held = |tip: &Tip| {
+            let holds = |tip: &Tip| {
                 let n = tip.number?;
                 let h = header(&m.key, n)?;
                 let joined = h.lane_id.as_ref().and_then(|l| l.joined) == Some(m.joined);
                 let hash: Hash = block_header_hash(h).ok()?;
                 (joined && tip.hash.as_deref() == Some(&hash[..])).then_some(n)
             };
-            let mut voted: Vec<(u64, u64)> = (self.votes.iter())
-                .filter(|(_, v)| v.msg.as_ref().and_then(|v| v.epoch_index) == Some(epoch.index))
-                .filter_map(|(signer, v)| {
-                    let tip = v.msg.as_ref()?.tips.get(i)?;
-                    Some((held(tip)?, c.member(signer)?.weight))
-                })
+            for (held, (_, v, _)) in held.iter_mut().zip(&votes) {
+                held.push(v.msg.as_ref().and_then(|v| holds(v.tips.get(i)?)));
+            }
+        }
+        let far = |v: usize| held[v].iter().flatten().map(|n| n + 1).sum::<u64>();
+        let mut order: Vec<usize> = (0..votes.len()).collect();
+        order.sort_unstable_by_key(|&v| (std::cmp::Reverse(far(v)), votes[v].0));
+        let mut weight = 0;
+        order.retain(|&v| {
+            let short = weight < c.quorum();
+            weight += votes[v].2;
+            short
+        });
+        let chosen = order.iter().map(|&v| votes[v].1.clone()).collect();
+        let mut cuts = HashMap::new();
+        for (i, m) in c.members().iter().enumerate() {
+            let mut voted: Vec<(u64, u64)> = (order.iter())
+                .filter_map(|&v| Some((held[v][i]?, votes[v].2)))
                 .collect();
             voted.sort_unstable_by(|a, b| b.cmp(a));
             let mut weight = 0;
@@ -165,7 +182,7 @@ impl Tips {
                 cuts.insert(m.key, Cut { qc, headers });
             }
         }
-        cuts
+        (cuts, chosen)
     }
 }
 
@@ -242,14 +259,17 @@ mod tests {
         for (key, vote) in keys.iter().zip(&votes) {
             proposer.take(*key, vote);
         }
-        let cuts = proposer.cuts(&epoch, &held[0], |_| 4);
+        let (cuts, chosen) = proposer.cuts(&epoch, &held[0], |_| 4);
         assert_eq!(cuts.len(), 1);
+        // A quorum's votes go with them: those of the three furthest.
+        assert_eq!(chosen.len(), 3);
+        assert!(!chosen.contains(&votes[3]));
         let cut = &cuts[&keys[0]];
         assert_eq!(cut.qc.header().map(number), Some(11));
         assert!(cut.qc.sigs.is_empty());
         let chained: Vec<u64> = cut.headers.iter().map(number).collect();
         assert_eq!(chained, [12, 13], "headers chain the highest tip back");
-        let capped = proposer.cuts(&epoch, &held[0], |_| 0);
+        let capped = proposer.cuts(&epoch, &held[0], |_| 0).0;
         assert_eq!(
             capped[&keys[0]].qc.header().map(number),
             Some(MAX_LANE_RANGE - 1)
@@ -260,12 +280,12 @@ mod tests {
         // cut are committed already gives none.
         let mut alone = Tips::default();
         alone.take(keys[0], &votes[0]);
-        assert!(alone.cuts(&epoch, &held[0], |_| 0).is_empty());
-        assert!(proposer.cuts(&epoch, &held[0], |_| 12).is_empty());
+        assert!(alone.cuts(&epoch, &held[0], |_| 0).0.is_empty());
+        assert!(proposer.cuts(&epoch, &held[0], |_| 12).0.is_empty());
 
         // A member that holds only five blocks counts the votes it can
         // check: its own and no other's tip is a block it holds.
-        assert!(proposer.cuts(&epoch, &held[2], |_| 0).is_empty());
+        assert!(proposer.cuts(&epoch, &held[2], |_| 0).0.is_empty());
 
         // An older vote does not replace a newer one, and votes of an
         // epoch that ended are not counted.
@@ -282,8 +302,121 @@ mod tests {
             index: 4,
             ..epoch.clone()
         };
-        assert!(proposer.cuts(&next, &held[0], |_| 0).is_empty());
+        assert!(proposer.cuts(&next, &held[0], |_| 0).0.is_empty());
         proposer.clear();
-        assert!(proposer.votes().is_empty() && proposer.due);
+        assert!(proposer.votes.is_empty() && proposer.due);
+    }
+
+    /// The largest proposal a committee of 100 signing ML-DSA-87 sends: a
+    /// quorum of tip votes, every lane's range, LaneQC and tip headers, and
+    /// a TimeoutQC, its PrepareQC and an AppQC that every member signed.
+    #[test]
+    fn the_largest_proposal_of_a_hundred_members_fits_its_message() {
+        use prost::Message;
+        use seth_p2p::autobahn::*;
+        const MEMBERS: usize = 100;
+        let all = |n: usize| std::iter::repeat_n((), n);
+        let sig = || Signature {
+            key: Some(PublicKey {
+                ed25519: Some(vec![0xff; 32]),
+            }),
+            sig: Some(vec![0xff; 4627]),
+        };
+        let lane_id = || LaneId {
+            validator: sig().key,
+            joined: Some(u64::MAX),
+        };
+        let hash = || Some(vec![0xff; 32]);
+        let header = || BlockHeader {
+            lane_id: Some(lane_id()),
+            block_number: Some(u64::MAX),
+            parent_hash: hash(),
+            payload_hash: hash(),
+        };
+        let range = || LaneRange {
+            first: Some(u64::MAX),
+            next: Some(u64::MAX),
+            last_hash: hash(),
+            lane_id: Some(lane_id()),
+        };
+        let road = || RoadBlockHeader {
+            timestamp: Some(Timestamp {
+                seconds: Some(i64::MAX),
+                nanos: Some(i32::MAX),
+            }),
+            lane_ranges: all(MEMBERS).map(|()| range()).collect(),
+            epoch_index: Some(u64::MAX),
+            index: Some(u64::MAX),
+            parent_hash: hash(),
+        };
+        let tip = || Tip {
+            number: Some(u64::MAX),
+            hash: hash(),
+        };
+        let tip_vote = || SignedTipVote {
+            msg: Some(TipVote {
+                epoch_index: Some(u64::MAX),
+                seq: Some(u64::MAX),
+                tips: all(MEMBERS).map(|()| tip()).collect(),
+            }),
+            sig: Some(sig()),
+        };
+        let timeout_vote = || SignedTimeoutVote {
+            msg: Some(TimeoutVote {
+                view: Some(View {
+                    number: Some(u64::MAX),
+                    epoch_index: Some(u64::MAX),
+                    index: Some(u64::MAX),
+                }),
+                latest_prepare_qc_view_number: Some(u64::MAX),
+            }),
+            sig: Some(sig()),
+        };
+        let lane_qc = || LaneQc {
+            sigs: Vec::new(),
+            vote: Some(LaneVote {
+                epoch_index: Some(u64::MAX),
+                header: Some(header()),
+            }),
+        };
+        // A lane holds BLOCKS_PER_LANE blocks, one of them the LaneQC's.
+        let chained = MEMBERS * (crate::lanes::BLOCKS_PER_LANE as usize - 1);
+        let quorum = MEMBERS - (MEMBERS - 1) / 3;
+        let proposal = FullProposal {
+            lane_qcs: all(MEMBERS).map(|()| lane_qc()).collect(),
+            app_qc: Some(AppQc {
+                vote: Some(AppProposal {
+                    app_hash: hash(),
+                    epoch_index: Some(u64::MAX),
+                    road_index: Some(u64::MAX),
+                }),
+                sigs: all(MEMBERS).map(|()| sig()).collect(),
+            }),
+            timeout_qc: Some(TimeoutQc {
+                latest_prepare_qc: Some(PrepareQc {
+                    sigs: all(MEMBERS).map(|()| sig()).collect(),
+                    vote: Some(PrepareVote {
+                        header: Some(road()),
+                        view_number: Some(u64::MAX),
+                    }),
+                }),
+                votes: all(MEMBERS).map(|()| timeout_vote()).collect(),
+            }),
+            proposal: Some(SignedProposal {
+                msg: Some(Proposal {
+                    header: Some(road()),
+                    view_number: Some(u64::MAX),
+                }),
+                sig: Some(sig()),
+            }),
+            tip_votes: all(quorum).map(|()| tip_vote()).collect(),
+            tip_headers: all(chained).map(|()| header()).collect(),
+        };
+        let msg = ConsensusMsg {
+            t: Some(Consensus::Proposal(proposal)),
+        };
+        let (len, most) = (msg.encoded_len() as u64, seth_p2p::giga::CONSENSUS.req.size);
+        assert!(len <= most, "{len} bytes in a message of {most}");
+        assert!(len > most * 9 / 10, "{len} bytes in a message of {most}");
     }
 }

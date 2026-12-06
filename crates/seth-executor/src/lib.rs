@@ -3,7 +3,7 @@
 //! TARGET [Giga]).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::ops::Bound::{Included, Unbounded};
@@ -1207,11 +1207,13 @@ fn unauthorized(
     let relayed = |tx: &&DecodedTx| seth_evm_tx::batch_of(tx).is_some_and(|batch| batch.3);
     let all: Vec<&DecodedTx> = txs.iter().chain(left_out.iter().filter(relayed)).collect();
     let mut batches: HashMap<_, Vec<usize>> = HashMap::new();
+    // A transaction left out stands only where its batch has none yet, so
+    // a copy, or another at its index, is not counted.
+    let mut counted = HashSet::new();
     for (i, tx) in all.iter().enumerate() {
         if let Some(batch) = seth_evm_tx::batch_of(tx) {
-            let members = batches.entry(batch).or_default();
-            if i < txs.len() || members.iter().all(|&j| all[j].hash != tx.hash) {
-                members.push(i);
+            if counted.insert((batch, seth_evm_tx::relay_index(tx))) || i < txs.len() {
+                batches.entry(batch).or_default().push(i);
             }
         }
     }

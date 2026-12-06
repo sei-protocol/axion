@@ -935,7 +935,9 @@ pub fn transact<'evm, 'host>(
     tx: &seth_evm_tx::DecodedTx,
 ) -> HandlerResult<evm2::evm::ExecutedTx<'evm, 'host>> {
     SURCHARGE.set(tx.surcharge());
-    evm.transact(&to_envelope(tx))
+    let executed = evm.transact(&to_envelope(tx));
+    SURCHARGE.set(0);
+    executed
 }
 
 fn surcharge(intrinsic: &mut u64, floor_gas: &mut u64) {

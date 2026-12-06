@@ -162,6 +162,13 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
     let mut autobahn = json!({"validators": members, "evm_chain_id": CHAIN_ID, "evm_alloc": alloc});
     if let Some(name) = flags.get("consensus").filter(|_| scheme.is_some()) {
         autobahn["pq_consensus"] = (*name).into();
+        if scheme
+            .into_iter()
+            .chain(switches.iter().map(|(_, s)| *s))
+            .any(|s| s == Scheme::MlDsa65)
+        {
+            autobahn["pq_allow_mldsa65"] = true.into();
+        }
         if !switches.is_empty() {
             let rows: Vec<_> = switches.iter().map(|(e, s)| json!([e, s.name()])).collect();
             autobahn["pq_consensus_schedule"] = rows.into();

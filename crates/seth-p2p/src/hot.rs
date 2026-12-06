@@ -1,7 +1,7 @@
 //! Post-quantum committee signatures. A validator keeps its ed25519 key as
 //! its name; once a committee's hot keys are installed, every signature it
 //! makes as a committee member is ML-DSA under the hot key its offline
-//! SLH-DSA-SHA2-256s root key certified, and an ed25519 signature no longer
+//! SLH-DSA-SHAKE-256s root key certified, and an ed25519 signature no longer
 //! verifies. A signature names its signer by the 32-byte validator key, so
 //! no ML-DSA key travels with it.
 //!

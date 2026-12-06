@@ -129,6 +129,7 @@ const FILE: Kind = Kind::Group(&[
     ("evm_alloc", Kind::Alloc),
     ("evm_governance", Kind::Optional(&GOVERNANCE)),
     ("evm_staking", Kind::Optional(&STAKING)),
+    ("pq_allow_mldsa65", Kind::Scalar(Scalar::Extra)),
     ("pq_consensus", Kind::Scalar(Scalar::Extra)),
     ("pq_consensus_schedule", Kind::Scalar(Scalar::Extra)),
 ]);

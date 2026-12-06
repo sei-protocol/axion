@@ -4,7 +4,7 @@
 //!   SLH-DSA-SHA2-128s (`0x02`), pure mode under the SIP-5 context.
 //! - [`hot`]: the validator hot key that signs every consensus message,
 //!   ML-DSA-87 or ML-DSA-65.
-//! - [`root`]: the offline SLH-DSA-SHA2-256s validator root key that certifies
+//! - [`root`]: the offline SLH-DSA-SHAKE-256s validator root key that certifies
 //!   hot keys.
 //! - [`kem`]: ML-KEM-768 for the hybrid transport handshake.
 //!

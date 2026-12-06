@@ -1,13 +1,13 @@
-//! The offline validator root key: SLH-DSA-SHA2-256s. It signs only hot-key
+//! The offline validator root key: SLH-DSA-SHAKE-256s. It signs only hot-key
 //! certificates, so its 29,792-byte signatures never ride a vote.
 
-use slh_dsa::Sha2_256s;
+use slh_dsa::Shake256s;
 
 pub const PUBLIC_LEN: usize = 64;
 pub const SIGNATURE_LEN: usize = 29_792;
 const CONTEXT: &[u8] = b"sei_giga_pq_root";
 
-pub struct Key(slh_dsa::SigningKey<Sha2_256s>);
+pub struct Key(slh_dsa::SigningKey<Shake256s>);
 
 impl Key {
     pub fn from_seed(seed: &[u8; 32]) -> Self {
@@ -20,7 +20,7 @@ impl Key {
     }
 
     pub fn public(&self) -> [u8; PUBLIC_LEN] {
-        let vk: &slh_dsa::VerifyingKey<Sha2_256s> = self.0.as_ref();
+        let vk: &slh_dsa::VerifyingKey<Shake256s> = self.0.as_ref();
         vk.to_bytes().into()
     }
 
@@ -37,8 +37,8 @@ pub fn verify(pk: &[u8; PUBLIC_LEN], msg: &[u8], sig: &[u8]) -> bool {
         return false;
     }
     let (Ok(pk), Ok(sig)) = (
-        slh_dsa::VerifyingKey::<Sha2_256s>::try_from(&pk[..]),
-        slh_dsa::Signature::<Sha2_256s>::try_from(sig),
+        slh_dsa::VerifyingKey::<Shake256s>::try_from(&pk[..]),
+        slh_dsa::Signature::<Shake256s>::try_from(sig),
     ) else {
         return false;
     };
@@ -51,7 +51,7 @@ mod tests {
 
     #[test]
     fn signs_and_agrees_with_fips205() {
-        use fips205::slh_dsa_sha2_256s as other;
+        use fips205::slh_dsa_shake_256s as other;
         use fips205::traits::{SerDes as _, Verifier as _};
         let key = Key::from_seed(&[4; 32]);
         let (pk, sig) = (key.public(), key.sign(b"cert"));

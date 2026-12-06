@@ -2327,11 +2327,25 @@ fn load(path: &str) -> Result<(Committee, Vec<Peer>, Routes)> {
 
 /// Makes the committee sign post-quantum if the network names a scheme in
 /// `pq_consensus`: every validator then has a `pq_root_key`, its
-/// SLH-DSA-SHA2-256s root key, and a `pq_hot_cert`, that key's certificate
-/// of the validator's hot key.
+/// SLH-DSA-SHAKE-256s root key, and a `pq_hot_cert`, that key's certificate
+/// of the validator's hot key. A network names ML-DSA-65 only if its
+/// `pq_allow_mldsa65` is true, and SLH-DSA-SHAKE-256f only on a node
+/// started with `SETH_PQ_EXPERIMENT=1`.
 fn install_hot_keys(config: &Value, validators: &[Value]) -> Result<()> {
     let named = |name: &str| {
-        Scheme::from_name(name).ok_or_else(|| invalid(format!("unknown pq_consensus {name}")))
+        let scheme = Scheme::from_name(name)
+            .ok_or_else(|| invalid(format!("unknown pq_consensus {name}")))?;
+        let allowed = match scheme {
+            Scheme::MlDsa65 => config["pq_allow_mldsa65"] == true,
+            Scheme::Slh256fShake => std::env::var("SETH_PQ_EXPERIMENT").is_ok_and(|v| v == "1"),
+            Scheme::MlDsa87 | Scheme::Slh192fShake => true,
+        };
+        if !allowed {
+            return Err(invalid(format!(
+                "pq_consensus {name} is an experiment that is off"
+            )));
+        }
+        Ok(scheme)
     };
     let mut schedule = match config["pq_consensus"].as_str() {
         None => return Ok(()),

@@ -534,8 +534,18 @@ pub async fn serve<C: Chain>(
         .set_batch_request_config(BatchRequestConfig::Limit(MAX_BATCH))
         .build();
     let calls = CALLS.get_or_init(|| Calls::new(module.method_names()));
-    let counted = RpcServiceBuilder::new().layer_fn(move |service| Counted { service, calls });
-    let receipts = tower::ServiceBuilder::new().layer(receipts_body::Layer { rpc, calls });
+    let connections = calls::Connections::default();
+    let layer = receipts_body::Layer {
+        rpc,
+        calls,
+        connections: connections.clone(),
+    };
+    let counted = RpcServiceBuilder::new().layer_fn(move |service| Counted {
+        service,
+        calls,
+        connections: connections.clone(),
+    });
+    let receipts = tower::ServiceBuilder::new().layer(layer);
     let server = Server::builder()
         .set_config(config)
         .set_http_middleware(receipts)

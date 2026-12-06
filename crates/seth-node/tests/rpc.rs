@@ -455,6 +455,11 @@ async fn serves_the_ethereum_api() {
         assert_eq!(json!([lone]), post(addr, json!([call])).await, "{call}");
         assert_eq!(calls.bodies(), bodies, "{call}");
     }
+    // An array of a call's fields is a batch to the server, not a call.
+    let bodies = calls.bodies();
+    let fields = post(addr, json!(["2.0", 7, "eth_getBlockReceipts", ["latest"]])).await;
+    assert_eq!(fields.as_array().map(Vec::len), Some(4), "{fields}");
+    assert_eq!(calls.bodies(), bodies);
     let unknown = format!("0x{:064x}", 9);
     for (method, params) in [
         ("eth_getBlockReceipts", rpc_params![unknown.clone()]),

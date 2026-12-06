@@ -4,6 +4,7 @@
 //! [`Node::app_vote`] once the road is durable. The member moves from one
 //! epoch to the next as consensus finalises the last road of each.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Error, ErrorKind, Result};
 use std::path::PathBuf;
@@ -21,10 +22,11 @@ use seth_p2p::autobahn::{
 use seth_p2p::follow::Epochs;
 use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
 use seth_p2p::mux::Mux;
-use seth_p2p::serve::{self, Votes};
+use seth_p2p::serve::{self, Routed, Votes};
 use seth_p2p::verify::{
     app_vote_signer, block_header_hash, lane_range, lane_vote_signer, verify_app_qc, verify_block,
-    verify_commit_qc, verify_full_commit_qc, verify_lane_vote, Committee, Epoch, View,
+    verify_commit_qc, verify_full_commit_qc, verify_lane_qc, verify_lane_vote, Committee, Epoch,
+    View,
 };
 use seth_p2p::{ed25519, serve::Validator};
 use seth_wal::{Log, Syncer};
@@ -83,6 +85,9 @@ pub struct Config {
     /// The timestamp the first road may carry.
     pub genesis: Timestamp,
     pub view_timeout: Duration,
+    /// Whether this member sends a lane vote to the lane's owner alone, and
+    /// sends every member the LaneQCs of its own lane (specs 02 §2.9).
+    pub lane_votes_to_owner: bool,
     /// The least time between two roads this member takes part in, after a
     /// burst of [`PACE_BURST`]. Zero sets no limit.
     pub min_road_block_interval: Duration,
@@ -145,29 +150,63 @@ impl Tally {
         need: u64,
         vote: Vote,
         hash: Hash,
-    ) {
+    ) -> Option<&LaneQc> {
         let Vote { header, sig, vote } = vote;
         let n = header.block_number.unwrap_or_default();
         let (first, votes) = self.lanes.entry(lane).or_default();
         if n < *first || n >= *first + 2 * BLOCKS_PER_LANE {
-            return;
+            return None;
         }
         let (signers, by_hash) = votes.entry(n).or_default();
         if !signers.insert(signer) {
-            return;
+            return None;
         }
         let (w, sigs, _) = by_hash
             .entry(hash)
             .or_insert_with(|| (0, Vec::new(), header.clone()));
         *w += weight;
         sigs.push(sig.clone());
-        if *w >= need {
-            let qcs = self.qcs.entry(lane).or_default();
-            qcs.entry(n).or_insert_with(|| LaneQc {
+        if *w < need {
+            return None;
+        }
+        match self.qcs.entry(lane).or_default().entry(n) {
+            Entry::Vacant(e) => Some(e.insert(LaneQc {
                 sigs: sigs.clone(),
                 vote: Some(vote.clone()),
-            });
+            })),
+            Entry::Occupied(_) => None,
         }
+    }
+
+    /// Whether block `n` of `lane` is in the window of blocks votes count for.
+    fn in_window(&self, lane: &[u8; 32], n: u64) -> bool {
+        let first = self.lanes.get(lane).map_or(0, |(first, _)| *first);
+        n >= first && n < first + 2 * BLOCKS_PER_LANE
+    }
+
+    /// Whether a LaneQC is held for block `n` of `lane`.
+    fn has_qc(&self, lane: &[u8; 32], n: u64) -> bool {
+        (self.qcs.get(lane)).is_some_and(|qcs| qcs.contains_key(&n))
+    }
+
+    /// Keeps a verified LaneQC for block `n` of `lane` that a peer sent.
+    fn take(&mut self, lane: [u8; 32], n: u64, qc: &LaneQc) {
+        if self.in_window(&lane, n) {
+            let qcs = self.qcs.entry(lane).or_default();
+            qcs.entry(n).or_insert_with(|| qc.clone());
+        }
+    }
+
+    /// Whether block `n` of `lane` is finalised.
+    fn finalised(&self, lane: &[u8; 32], n: u64) -> bool {
+        n < self.lanes.get(lane).map_or(0, |(first, _)| *first)
+    }
+
+    /// The LaneQC held for block `n` of `lane`, or else for a later block,
+    /// with the number of its block.
+    fn qc_from(&self, lane: &[u8; 32], n: u64) -> Option<(u64, &LaneQc)> {
+        let (at, qc) = self.qcs.get(lane)?.range(n..).next()?;
+        Some((*at, qc))
     }
 
     /// The highest LaneQC on each lane that a proposal may extend it to.
@@ -332,8 +371,17 @@ struct State {
     unserved_bytes: usize,
     /// The lane blocks waiting in `unserved` encode to at most this many bytes.
     max_unserved_bytes: usize,
-    /// This member's votes for the lane blocks it holds.
+    /// This member's votes for the lane blocks it holds, and the LaneQCs of
+    /// its own lane that it sends every member.
     lane_votes: Vec<LaneVote>,
+    /// When this member signed each vote it sent to the lane's owner alone,
+    /// by lane and block number, oldest first.
+    unsettled: VecDeque<(Instant, LaneVote)>,
+    /// The blocks, by lane and number, whose vote went to every member
+    /// because no LaneQC came within a view timeout.
+    overdue: HashSet<([u8; 32], u64)>,
+    /// The lane and block number of each LaneQC sent to every member.
+    sent_qcs: HashSet<([u8; 32], u64)>,
     /// This member's votes for the roads without an AppQC, to serve peers
     /// that connect.
     app_votes: VecDeque<SignedAppVote>,
@@ -360,6 +408,9 @@ struct State {
     waiting: VecDeque<([u8; 32], ConsensusMsg)>,
     /// Peers' lane votes for the next epoch, oldest first.
     early_votes: VecDeque<LaneVote>,
+    /// By lane, the LaneQC of the next epoch for the highest block a peer
+    /// sent one for. Not verified until this member enters that epoch.
+    early_qcs: HashMap<[u8; 32], LaneQc>,
 }
 
 /// Paces the roads a member takes part in as sei-chain's consensus does,
@@ -389,6 +440,7 @@ pub struct Node {
     epochs: Arc<dyn Epochs + Send + Sync>,
     genesis: Timestamp,
     view_timeout: Duration,
+    lane_votes_to_owner: bool,
     tick: Duration,
     state: Mutex<State>,
     /// The committee of the road being decided, apart from `state` so routing
@@ -423,7 +475,7 @@ pub struct Node {
     /// Writes the consensus record and CommitQCs and sends consensus
     /// messages, apart from `state` so that no disk sync holds it.
     persister: Persister,
-    lane_votes: broadcast::Sender<LaneVote>,
+    lane_votes: broadcast::Sender<Routed>,
     app_votes: broadcast::Sender<SignedAppVote>,
     /// Apart from `state`, so nodes outside the committee do not contend
     /// with consensus for it.
@@ -439,9 +491,12 @@ struct Vote<'a> {
     vote: &'a autobahn::LaneVote,
 }
 
-/// The header `v` votes for.
+/// The header `v` votes for or certifies.
 fn vote_header(v: &LaneVote) -> Option<&BlockHeader> {
-    v.lane_vote.as_ref()?.msg.as_ref()?.header.as_ref()
+    match &v.lane_qc {
+        Some(qc) => qc.header(),
+        None => v.lane_vote.as_ref()?.msg.as_ref()?.header.as_ref(),
+    }
 }
 
 fn other(e: impl ToString) -> Error {
@@ -858,6 +913,9 @@ impl Node {
             unserved_bytes: 0,
             max_unserved_bytes: cfg.served_bytes,
             lane_votes: Vec::new(),
+            unsettled: VecDeque::new(),
+            overdue: HashSet::new(),
+            sent_qcs: HashSet::new(),
             app_votes: VecDeque::new(),
             refused: VecDeque::new(),
             heard: HashMap::new(),
@@ -868,6 +926,7 @@ impl Node {
             held: None,
             waiting: VecDeque::new(),
             early_votes: VecDeque::new(),
+            early_qcs: HashMap::new(),
             produced: VecDeque::new(),
             unsynced: None,
             syncing: HashMap::new(),
@@ -880,6 +939,7 @@ impl Node {
             epochs: cfg.epochs,
             genesis: cfg.genesis,
             view_timeout: cfg.view_timeout,
+            lane_votes_to_owner: cfg.lane_votes_to_owner,
             tick: cfg.tick,
             state: Mutex::new(state),
             committee,
@@ -1254,6 +1314,8 @@ impl Node {
                 h.and_then(lane_of) != Some(m.key)
                     || h.and_then(|h| h.block_number).is_some_and(|n| n >= next)
             });
+            st.overdue.retain(|(lane, n)| *lane != m.key || *n >= next);
+            st.sent_qcs.retain(|(lane, n)| *lane != m.key || *n >= next);
         }
         st.unpruned.push_back((index, prunes));
         self.synced(st, synced)?;
@@ -1400,14 +1462,47 @@ impl Node {
     fn revote(&self, st: &mut State) {
         st.tally.clear();
         let index = st.epoch.index;
+        st.unsettled.clear();
+        st.overdue.clear();
+        st.sent_qcs.clear();
         for v in std::mem::take(&mut st.lane_votes) {
-            if let Some(header) = vote_header(&v) {
+            if let Some(header) = vote_header(&v).filter(|_| v.lane_qc.is_none()) {
                 let v = st.lanes.vote(header, index);
                 self.vote(st, v);
             }
         }
         for v in std::mem::take(&mut st.early_votes) {
             self.count(st, &v, None);
+        }
+        for (lane, qc) in std::mem::take(&mut st.early_qcs) {
+            let n = qc.header().and_then(|h| h.block_number).unwrap_or_default();
+            if Self::wants_lane_qc(st, &qc, lane, n) && verify_lane_qc(&qc, &st.epoch).is_ok() {
+                st.tally.take(lane, n, &qc);
+            }
+        }
+    }
+
+    /// Whether a LaneQC for block `n` of `lane` is one to verify and keep:
+    /// the lane is the current committee's, the block is one votes count
+    /// for, and no LaneQC is held for it.
+    fn wants_lane_qc(st: &State, qc: &LaneQc, lane: [u8; 32], n: u64) -> bool {
+        let joined = qc.header().and_then(|h| h.lane_id.as_ref()?.joined);
+        let member = st.epoch.committee.member(&lane);
+        member.is_some_and(|m| Some(m.joined) == joined)
+            && st.tally.in_window(&lane, n)
+            && !st.tally.has_qc(&lane, n)
+    }
+
+    /// Keeps a LaneQC of the next epoch until this member enters it: for
+    /// each validator of the current committee, the one for the highest
+    /// block.
+    fn keep_early_qc(st: &mut State, qc: &LaneQc, lane: [u8; 32], n: u64) {
+        if st.epoch.committee.member(&lane).is_none() {
+            return;
+        }
+        let number = |qc: &LaneQc| qc.header().and_then(|h| h.block_number).unwrap_or_default();
+        if st.early_qcs.get(&lane).is_none_or(|held| number(held) < n) {
+            st.early_qcs.insert(lane, qc.clone());
         }
     }
 
@@ -1427,8 +1522,71 @@ impl Node {
     /// Counts and serves this member's own lane vote.
     fn vote(&self, st: &mut State, v: LaneVote) {
         self.count(st, &v, None);
+        let to = self.owner_alone(st, &v);
+        if to.is_some() {
+            st.unsettled.push_back((Instant::now(), v.clone()));
+        }
         st.lane_votes.push(v.clone());
-        let _ = self.lane_votes.send(v);
+        let _ = self.lane_votes.send((v, to.map(|(lane, _)| lane)));
+    }
+
+    /// The lane and block number of `v` when it goes to the lane's owner
+    /// alone, or `None` when it goes to every member.
+    fn owner_alone(&self, st: &State, v: &LaneVote) -> Option<([u8; 32], u64)> {
+        if !self.lane_votes_to_owner || v.lane_qc.is_some() {
+            return None;
+        }
+        let header = vote_header(v)?;
+        let at = (lane_of(header)?, header.block_number.unwrap_or_default());
+        (!st.overdue.contains(&at)).then_some(at)
+    }
+
+    /// For each vote that went to its lane's owner alone a view timeout ago
+    /// and whose block is not finalised, sends every member the LaneQC held
+    /// for the block, or the vote when none is, and keeps it for members
+    /// that connect later. A leader then holds the LaneQC or can form it,
+    /// also when the owner sent its LaneQC to only some members. A LaneQC
+    /// is sent once, so the votes one LaneQC covers send it once together.
+    fn send_overdue(&self, st: &mut State) {
+        let now = Instant::now();
+        while (st.unsettled.front())
+            .is_some_and(|(at, _)| now.duration_since(*at) >= self.view_timeout)
+        {
+            let Some((_, vote)) = st.unsettled.pop_front() else {
+                break;
+            };
+            let Some(header) = vote_header(&vote) else {
+                continue;
+            };
+            let Some(lane) = lane_of(header) else {
+                continue;
+            };
+            let n = header.block_number.unwrap_or_default();
+            if st.tally.finalised(&lane, n) {
+                continue;
+            }
+            let Some((at, qc)) = st.tally.qc_from(&lane, n) else {
+                st.overdue.insert((lane, n));
+                let _ = self.lane_votes.send((vote, None));
+                continue;
+            };
+            let qc = qc.clone();
+            self.send_lane_qc(st, lane, at, qc);
+        }
+    }
+
+    /// Sends every member the LaneQC for block `n` of `lane` and keeps it
+    /// for members that connect later, unless it was sent before.
+    fn send_lane_qc(&self, st: &mut State, lane: [u8; 32], n: u64, qc: LaneQc) {
+        if !st.sent_qcs.insert((lane, n)) {
+            return;
+        }
+        let v = LaneVote {
+            lane_vote: None,
+            lane_qc: Some(qc),
+        };
+        st.lane_votes.push(v.clone());
+        let _ = self.lane_votes.send((v, None));
     }
 
     /// Counts a lane vote for a committee lane and keeps one for the next
@@ -1468,8 +1626,56 @@ impl Node {
         };
         let weight = c.member(&signer).map_or(0, |m| m.weight);
         let vote = Vote { header, sig, vote };
-        st.tally
-            .push(lane, signer, weight, c.faulty() + 1, vote, hash);
+        let qc = (st.tally)
+            .push(lane, signer, weight, c.faulty() + 1, vote, hash)
+            .filter(|_| lane == self.key && self.lane_votes_to_owner)
+            .cloned();
+        if let Some(qc) = qc {
+            let n = header.block_number.unwrap_or_default();
+            self.send_lane_qc(st, lane, n, qc);
+        }
+    }
+
+    /// Takes the LaneQC a lane's owner formed from the votes sent to it
+    /// alone, from any peer and whether or not this member sends its own
+    /// votes that way. A member that sent every member its vote for the
+    /// block or an earlier one of the lane sends them the LaneQC too, since
+    /// its sender may have left others without it.
+    fn take_lane_qc(&self, peer: [u8; 32], qc: &LaneQc) -> Result<()> {
+        let Some(header) = qc.header() else {
+            return Ok(());
+        };
+        let Some(lane) = lane_of(header) else {
+            return Ok(());
+        };
+        let n = header.block_number.unwrap_or_default();
+        let epoch = {
+            let mut st = self.lock();
+            if qc.vote.as_ref().and_then(|v| v.epoch_index) == Some(st.epoch.index + 1) {
+                Self::keep_early_qc(&mut st, qc, lane, n);
+                return Ok(());
+            }
+            if !Self::wants_lane_qc(&st, qc, lane, n) {
+                return Ok(());
+            }
+            st.epoch.clone()
+        };
+        let verified = verify_lane_qc(qc, &epoch);
+        let mut st = self.lock();
+        if st.epoch.index != epoch.index {
+            return Ok(());
+        }
+        match verified {
+            Ok(_) => {
+                st.tally.take(lane, n, qc);
+                if st.overdue.iter().any(|(l, at)| *l == lane && *at <= n) {
+                    self.send_lane_qc(&mut st, lane, n, qc.clone());
+                }
+            }
+            Err(e) if e.is_bad_signature() => self.refuse(&mut st, peer, Signed::LaneVote)?,
+            Err(_) => {}
+        }
+        Ok(())
     }
 
     /// Writes the held `block` to disk, returning its header and what syncs
@@ -1578,6 +1784,9 @@ impl Node {
             let written = {
                 let mut guard = self.lock();
                 let st = &mut *guard;
+                if ticked {
+                    self.send_overdue(st);
+                }
                 let mut mempool = self.lock_mempool();
                 if ticked
                     && !mempool.is_empty()
@@ -1930,6 +2139,11 @@ impl Node {
     }
 
     fn take_lane_vote(&self, peer: [u8; 32], v: &LaneVote) -> Result<()> {
+        match (&v.lane_vote, &v.lane_qc) {
+            (Some(_), None) => {}
+            (None, Some(qc)) => return self.take_lane_qc(peer, qc),
+            _ => return Err(other("a lane vote message without one vote or LaneQC")),
+        }
         let checked = self.check_lane_vote(v);
         let mut st = self.lock();
         if self.bad_signature(&checked) {
@@ -2224,10 +2438,12 @@ impl Validator for Node {
         }
     }
 
-    fn lane_votes(&self) -> Votes<LaneVote> {
+    fn lane_votes(&self) -> Votes<Routed> {
         let new = self.lane_votes.subscribe();
+        let st = self.lock();
+        let route = |v: &LaneVote| (v.clone(), self.owner_alone(&st, v).map(|(lane, _)| lane));
         Votes {
-            held: self.lock().lane_votes.clone(),
+            held: st.lane_votes.iter().map(route).collect(),
             new,
         }
     }
@@ -2477,6 +2693,9 @@ mod tests {
         dirs: Vec<PathBuf>,
         _temp: Option<tempfile::TempDir>,
         pace: Duration,
+        view_timeout: Duration,
+        /// Whether each member sends its lane votes to the lane's owner alone.
+        to_owner: [bool; 4],
         served_bytes: usize,
         served_disk_roads: u64,
     }
@@ -2510,6 +2729,8 @@ mod tests {
                 _temp: None,
                 seeds,
                 pace: Duration::ZERO,
+                view_timeout: Duration::from_secs(2),
+                to_owner: [false; 4],
                 served_bytes: usize::MAX,
                 served_disk_roads: u64::MAX,
             }
@@ -2554,7 +2775,8 @@ mod tests {
                 epochs: self.epochs.clone(),
                 start: 0,
                 genesis: self.genesis.clone(),
-                view_timeout: Duration::from_secs(2),
+                view_timeout: self.view_timeout,
+                lane_votes_to_owner: self.to_owner[i],
                 min_road_block_interval: self.pace,
                 limits: Limits {
                     txs: 100,
@@ -2974,6 +3196,209 @@ mod tests {
         assert_eq!(stats.lane_blocks.load(Relaxed), 1);
         assert_eq!(stats.lane_blocks_final.load(Relaxed), 1);
         assert!(stats.roads.load(Relaxed) > 0);
+    }
+
+    /// Lane blocks finalise when every member sends its lane votes to the
+    /// lane's owner alone, and when only two of the four do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lane_votes_sent_to_the_owner_alone_finalise_lane_blocks() {
+        let _one = COMMITTEE.lock().await;
+        for to_owner in [[true; 4], [true, true, false, false]] {
+            let mut net = Net::new();
+            net.to_owner = to_owner;
+            let up = start(&net, 0..4).await;
+            for (i, (n, _)) in up.iter().enumerate() {
+                let tx = Tx {
+                    raw: vec![7],
+                    sender: [i as u8; 20],
+                    nonce: 0,
+                    gas_wanted: 21_000,
+                    gas_estimated: 21_000,
+                    cost: [0; 32],
+                };
+                assert!(n.submit(tx, 0, U256::ZERO, 0).is_ok());
+            }
+            for (n, _) in &up {
+                let mut next = 0;
+                loop {
+                    let qc = reach(n, next).await;
+                    next = road_of(&qc).unwrap() + 1;
+                    if up.iter().all(|(o, _)| lane_next(&qc, o.key) > 0) {
+                        break;
+                    }
+                }
+            }
+            for (_, tasks) in up {
+                tasks.iter().for_each(JoinHandle::abort);
+            }
+        }
+    }
+
+    /// Votes for `header` as `n` would once it holds the block.
+    fn vote_for(n: &Node, header: &BlockHeader) {
+        let mut st = n.lock();
+        let v = st.lanes.vote(header, st.epoch.index);
+        n.vote(&mut st, v);
+    }
+
+    /// A vote for a peer's lane goes to that peer alone, and to every member
+    /// once a view timeout passes with no LaneQC held for the block.
+    #[tokio::test]
+    async fn a_vote_its_lane_s_owner_leaves_unanswered_goes_to_every_member() {
+        let mut net = Net::new();
+        net.to_owner = [true; 4];
+        net.view_timeout = Duration::from_millis(50);
+        let (n, owner) = (net.open(0), net.open(1));
+        let mut sent = n.lane_votes.subscribe();
+        vote_for(&n, &lane_header(&owner));
+        assert_eq!(sent.try_recv().unwrap().1, Some(owner.key));
+        assert_eq!(n.lane_votes().held[0].1, Some(owner.key));
+        n.send_overdue(&mut n.lock());
+        assert!(sent.try_recv().is_err());
+
+        tokio::time::sleep(net.view_timeout).await;
+        n.send_overdue(&mut n.lock());
+        let (again, to) = sent.try_recv().unwrap();
+        assert_eq!((again.lane_vote.is_some(), to), (true, None));
+        assert_eq!(n.lane_votes().held[0].1, None);
+        n.send_overdue(&mut n.lock());
+        assert!(sent.try_recv().is_err());
+
+        // The owner's vote for its own block goes the same way.
+        let mut sent = owner.lane_votes.subscribe();
+        vote_for(&owner, &lane_header(&owner));
+        assert_eq!(sent.try_recv().unwrap().1, Some(owner.key));
+        tokio::time::sleep(net.view_timeout).await;
+        owner.send_overdue(&mut owner.lock());
+        let (again, to) = sent.try_recv().unwrap();
+        assert_eq!((again.lane_vote.is_some(), to), (true, None));
+    }
+
+    /// A lane's owner sends every member the LaneQC it forms. A member that
+    /// takes it, whichever way it sends its own votes, holds it to propose.
+    /// Once a view timeout passes with the block not finalised, it sends
+    /// every member that LaneQC and not its vote.
+    #[tokio::test]
+    async fn a_member_keeps_the_lane_qc_its_owner_sends() {
+        let mut net = Net::new();
+        net.to_owner = [true, true, false, true];
+        net.view_timeout = Duration::from_millis(50);
+        let (owner, voter, other) = (net.open(0), net.open(1), net.open(2));
+        let header = lane_header(&owner);
+        vote_for(&owner, &header);
+        vote_for(&voter, &header);
+        let vote = voter.lane_votes().held.remove(0).0;
+        let mut sent = owner.lane_votes.subscribe();
+        owner.take_lane_vote(voter.key, &vote).unwrap();
+        let (qc, to) = sent.try_recv().unwrap();
+        assert_eq!(
+            (qc.lane_vote.is_none(), qc.lane_qc.is_some(), to),
+            (true, true, None)
+        );
+
+        for n in [&voter, &other] {
+            n.take_lane_vote(owner.key, &qc).unwrap();
+            assert!(n.lock().tally.usable().contains_key(&owner.key));
+        }
+        let mut sent = voter.lane_votes.subscribe();
+        tokio::time::sleep(net.view_timeout).await;
+        voter.send_overdue(&mut voter.lock());
+        assert_eq!(sent.try_recv().unwrap(), (qc.clone(), None));
+        assert!(sent.try_recv().is_err());
+        // A member that connects later gets it too.
+        assert!(voter.lane_votes().held.contains(&(qc.clone(), None)));
+
+        // The owner sent its LaneQC already and holds it once.
+        let mut sent = owner.lane_votes.subscribe();
+        owner.send_overdue(&mut owner.lock());
+        assert!(sent.try_recv().is_err());
+        let held = owner.lane_votes().held;
+        assert_eq!(held.iter().filter(|v| **v == (qc.clone(), None)).count(), 1);
+    }
+
+    /// A member whose vote went to every member sends them the LaneQC it
+    /// takes later, once, and one that held the LaneQC in time does not.
+    #[tokio::test]
+    async fn a_lane_qc_taken_after_the_vote_went_to_every_member_goes_too() {
+        let mut net = Net::new();
+        net.to_owner = [true; 4];
+        net.view_timeout = Duration::from_millis(50);
+        let (owner, voter, late) = (net.open(0), net.open(1), net.open(2));
+        let header = lane_header(&owner);
+        for n in [&owner, &voter, &late] {
+            vote_for(n, &header);
+        }
+        let vote = voter.lane_votes().held.remove(0).0;
+        let mut sent = owner.lane_votes.subscribe();
+        owner.take_lane_vote(voter.key, &vote).unwrap();
+        let qc = sent.try_recv().unwrap().0;
+
+        let mut sent = late.lane_votes.subscribe();
+        tokio::time::sleep(net.view_timeout).await;
+        late.send_overdue(&mut late.lock());
+        assert!(sent.try_recv().unwrap().0.lane_vote.is_some());
+        for _ in 0..2 {
+            late.take_lane_vote(owner.key, &qc).unwrap();
+        }
+        assert_eq!(sent.try_recv().unwrap(), (qc.clone(), None));
+        assert!(sent.try_recv().is_err());
+        assert!(late.lane_votes().held.contains(&(qc.clone(), None)));
+
+        let mut sent = voter.lane_votes.subscribe();
+        voter.take_lane_vote(owner.key, &qc).unwrap();
+        assert!(sent.try_recv().is_err());
+    }
+
+    /// A LaneQC of the next epoch is kept until the member enters it.
+    #[tokio::test]
+    async fn a_lane_qc_of_the_next_epoch_is_kept_until_it_is_entered() {
+        let net = Net::new();
+        let (owner, voter, n) = (net.open(0), net.open(1), net.open(2));
+        let header = lane_header(&owner);
+        let index = n.lock().epoch.index;
+        let votes = [&owner, &voter].map(|m| m.lock().lanes.vote(&header, index + 1));
+        let [a, b] = votes.map(|v| v.lane_vote.unwrap());
+        let qc = LaneQc {
+            sigs: vec![a.sig.unwrap(), b.sig.unwrap()],
+            vote: a.msg,
+        };
+        n.take_lane_qc(owner.key, &qc).unwrap();
+        let mut st = n.lock();
+        assert!(!st.tally.usable().contains_key(&owner.key));
+        st.epoch.index += 1;
+        n.revote(&mut st);
+        assert!(st.tally.usable().contains_key(&owner.key));
+        assert!(st.early_qcs.is_empty());
+    }
+
+    /// A lane vote message must hold a vote or a LaneQC and not both, and a
+    /// LaneQC whose signatures fail counts against the peer that sent it.
+    #[tokio::test]
+    async fn a_lane_vote_message_holds_one_vote_or_one_valid_lane_qc() {
+        let net = Net::new();
+        let (owner, voter, n) = (net.open(0), net.open(1), net.open(2));
+        let header = lane_header(&owner);
+        vote_for(&owner, &header);
+        vote_for(&voter, &header);
+        let vote = voter.lane_votes().held.remove(0).0;
+        owner.take_lane_vote(voter.key, &vote).unwrap();
+        let mut qc = owner.lock().tally.usable().remove(&owner.key).unwrap();
+        let both = LaneVote {
+            lane_qc: Some(qc.clone()),
+            ..vote
+        };
+        assert!(n.take_lane_vote(owner.key, &both).is_err());
+        assert!(n.take_lane_vote(owner.key, &LaneVote::default()).is_err());
+
+        qc.sigs[0].sig = Some(vec![1; 64]);
+        let forged = LaneVote {
+            lane_vote: None,
+            lane_qc: Some(qc),
+        };
+        let before = bad_signatures(&n).0[Signed::LaneVote as usize];
+        n.take_lane_vote(owner.key, &forged).unwrap();
+        assert_eq!(bad_signatures(&n).0[Signed::LaneVote as usize], before + 1);
+        assert!(n.lock().tally.usable().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4197,6 +4622,7 @@ mod tests {
                 }),
                 ..Default::default()
             }),
+            lane_qc: None,
         }
     }
 

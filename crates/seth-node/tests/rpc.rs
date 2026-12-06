@@ -1175,11 +1175,15 @@ async fn a_follower_names_and_serves_every_transaction_of_a_batch() {
     use std::sync::atomic::AtomicBool;
 
     // The node that sequences the batch: it answers the hash of the first
-    // transaction, or another while `lying`, and serves no pending one.
-    let lying = Arc::new(AtomicBool::new(false));
-    let mut validator = RpcModule::new(lying.clone());
+    // transaction, or another while `lying`, and serves no pending one:
+    // only, while `mined`, whatever is asked for as in a block.
+    let (lying, mined) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let mut validator = RpcModule::new((lying.clone(), mined.clone()));
     validator
-        .register_method("eth_sendRawTransaction", |params, lying, _| {
+        .register_method("eth_sendRawTransaction", |params, (lying, _), _| {
             let raw: String = params.one().expect("raw");
             let raw = hex::decode(&raw[2..]).expect("hex");
             let txs = seth_sip5::tx::decode_batch(&raw).expect("the envelope, as it was sent");
@@ -1189,7 +1193,10 @@ async fn a_follower_names_and_serves_every_transaction_of_a_batch() {
         .unwrap();
     for method in ["eth_getTransactionByHash", "eth_getRawTransactionByHash"] {
         validator
-            .register_method(method, |_, _, _| Value::Null)
+            .register_method(method, |_, (_, mined), _| match mined.load(Relaxed) {
+                true => json!({"blockHash": "0x01"}),
+                false => Value::Null,
+            })
             .unwrap();
     }
     let server = ServerBuilder::default().build("127.0.0.1:0").await.unwrap();
@@ -1265,6 +1272,31 @@ async fn a_follower_names_and_serves_every_transaction_of_a_batch() {
         assert_eq!(tx["hash"], json!(hash));
         assert_eq!(tx["status"], json!("pending"));
     }
+
+    // A hash that is none is an error, and so is asking for more than hashes.
+    let error = client
+        .request::<Value, _>("sei_getBatchByHash", rpc_params!["0x12"])
+        .await
+        .expect_err("malformed");
+    assert!(error.to_string().contains("hash"), "{error}");
+    let full = ws
+        .subscribe::<Value, _>(
+            "eth_subscribe",
+            rpc_params!["newPendingTransactions", true],
+            "eth_unsubscribe",
+        )
+        .await;
+    assert!(full.is_err());
+
+    // Once the sequencing node has the transaction in a block, its answer
+    // is served, not the pending one, though this node follows no block.
+    mined.store(true, Relaxed);
+    let tx: Value = client
+        .request("eth_getTransactionByHash", rpc_params![hashes[1].clone()])
+        .await
+        .expect("mined");
+    assert_eq!(tx, json!({"blockHash": "0x01"}));
+    mined.store(false, Relaxed);
 
     // A node that decoded another batch is not believed, and nothing of
     // the batch is served.

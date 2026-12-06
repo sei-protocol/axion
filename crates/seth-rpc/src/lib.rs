@@ -957,14 +957,20 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         if !local.is_null() {
             return Ok(local);
         }
+        // The node this one forwards to is asked first: it may have a
+        // block that holds the transaction before this node follows it.
+        let relayed = match &rpc.forward {
+            Some(client) => relay(client, "eth_getTransactionByHash", args.clone()).await?,
+            None => local,
+        };
+        if !relayed.is_null() {
+            return Ok(relayed);
+        }
         let pending = pending_member(&rpc, &args).await?;
-        if let Some(tx) = pending.and_then(|raw| served(&raw).ok()) {
-            return Ok(tx_json(&tx, quantity(tx.max_fee_per_gas()), None));
-        }
-        match &rpc.forward {
-            Some(client) => relay(client, "eth_getTransactionByHash", args).await,
-            None => Ok(local),
-        }
+        Ok::<_, ErrorObjectOwned>(match pending.and_then(|raw| served(&raw).ok()) {
+            Some(tx) => tx_json(&tx, quantity(tx.max_fee_per_gas()), None),
+            None => relayed,
+        })
     })?;
     module.register_async_method("eth_getRawTransactionByHash", |params, rpc, _| async move {
         let args = args(&params);
@@ -978,13 +984,17 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         if !local.is_null() {
             return Ok(local);
         }
-        if let Some(raw) = pending_member(&rpc, &args).await? {
-            return Ok(data(&raw));
+        let relayed = match &rpc.forward {
+            Some(client) => relay(client, "eth_getRawTransactionByHash", args.clone()).await?,
+            None => local,
+        };
+        if !relayed.is_null() {
+            return Ok(relayed);
         }
-        match &rpc.forward {
-            Some(client) => relay(client, "eth_getRawTransactionByHash", args).await,
-            None => Ok(local),
-        }
+        Ok::<_, ErrorObjectOwned>(match pending_member(&rpc, &args).await? {
+            Some(raw) => data(&raw),
+            None => relayed,
+        })
     })?;
     module.register_async_method("eth_sendRawTransaction", |params, rpc, _| async move {
         let given = args(&params);
@@ -1094,7 +1104,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
     })?;
     module.register_async_method("sei_getBatchByHash", |params, rpc, _| async move {
         let args = args(&params);
-        let Some((sent, _)) = member(&rpc, &args) else {
+        let Some((sent, _)) = rpc.batches.of(&hash(arg(&args, 0)?)?) else {
             return Ok(Value::Null);
         };
         read(rpc.clone(), move |chain| Ok(batch_json(chain, &sent))).await
@@ -1104,8 +1114,14 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         "eth_subscription",
         "eth_unsubscribe",
         |params, pending, rpc, _| async move {
-            let kind = params.sequence().next::<String>().ok();
+            let mut given = params.sequence();
+            let kind = given.next::<String>().ok();
             if kind.as_deref() == Some("newPendingTransactions") {
+                if given.optional_next::<bool>().ok().flatten() == Some(true) {
+                    let only = "newPendingTransactions sends hashes only";
+                    pending.reject(invalid(only)).await;
+                    return Ok(());
+                }
                 let mut sent = rpc.sent.subscribe();
                 let sink = pending.accept().await?;
                 let _live = CALLS.get().map(Calls::subscribed);
@@ -1184,7 +1200,7 @@ async fn send_batch<C: Chain>(
             }
         }
     };
-    if taken != data(&sent.hashes[0]) {
+    if hash(&taken).ok() != Some(sent.hashes[0]) {
         return Err(failed(format!(
             "the node sequencing the batch answered {taken}, not the hash of its first transaction"
         )));

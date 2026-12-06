@@ -70,6 +70,14 @@ impl Batches {
     pub fn remember(&self, sent: Sent) -> Arc<Sent> {
         let sent = Arc::new(sent);
         let mut index = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // The same batch sent again takes the place it had, not another, and
+        // makes room for none.
+        if let Some((old, _)) = index.members.get(&sent.hashes[0]) {
+            if old.hashes == sent.hashes {
+                let old = old.clone();
+                index.batches.retain(|b| !Arc::ptr_eq(b, &old));
+            }
+        }
         while index
             .batches
             .front()
@@ -81,13 +89,6 @@ impl Batches {
                 if matches!(index.members.get(hash), Some((b, _)) if Arc::ptr_eq(b, &old)) {
                     index.members.remove(hash);
                 }
-            }
-        }
-        // The same batch sent again takes the place it had, not another.
-        if let Some((old, _)) = index.members.get(&sent.hashes[0]) {
-            if old.hashes == sent.hashes {
-                let old = old.clone();
-                index.batches.retain(|b| !Arc::ptr_eq(b, &old));
             }
         }
         for (i, hash) in sent.hashes.iter().enumerate() {

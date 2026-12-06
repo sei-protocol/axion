@@ -129,10 +129,55 @@ pub fn decode_with(
 }
 
 /// The destination of the EIP-2718 transaction `raw`, `None` for a contract
-/// creation, malformed bytes or a blob transaction. Unlike [`decode_with`], it
-/// neither hashes nor recovers the transaction, most of what decoding costs.
+/// creation or a blob transaction. It reads no further than the destination,
+/// so of bytes [`decode`] rejects it answers `None` only when they are
+/// malformed before that.
 pub fn recipient(raw: &[u8]) -> Option<[u8; 20]> {
-    envelope(raw).ok()?.to().map(|address| address.into_array())
+    // The fields ahead of the destination, by transaction type.
+    let (ahead, body) = match *raw.first()? {
+        0xc0.. => (3, raw),
+        1 => (4, &raw[1..]),
+        2 | 4 => (5, &raw[1..]),
+        _ => return None,
+    };
+    let (list, mut fields, rest) = item(body)?;
+    if !list || !rest.is_empty() {
+        return None;
+    }
+    for _ in 0..ahead {
+        let (list, _, rest) = item(fields)?;
+        if list {
+            return None;
+        }
+        fields = rest;
+    }
+    let (list, to, _) = item(fields)?;
+    if list {
+        return None;
+    }
+    to.try_into().ok()
+}
+
+/// The RLP item `buf` starts with: whether it is a list, its payload and
+/// what follows it.
+fn item(buf: &[u8]) -> Option<(bool, &[u8], &[u8])> {
+    let first = *buf.first()?;
+    let (list, short) = match first {
+        ..0x80 => return Some((false, &buf[..1], &buf[1..])),
+        0x80..0xc0 => (false, first - 0x80),
+        0xc0.. => (true, first - 0xc0),
+    };
+    let short = usize::from(short);
+    let (len, rest) = if short <= 55 {
+        (short, &buf[1..])
+    } else {
+        let (len, rest) = buf[1..].split_at_checked(short - 55)?;
+        let mut be = [0; 8];
+        be[8 - len.len()..].copy_from_slice(len);
+        (usize::try_from(u64::from_be_bytes(be)).ok()?, rest)
+    };
+    let (payload, rest) = rest.split_at_checked(len)?;
+    Some((list, payload, rest))
 }
 
 fn envelope(raw: &[u8]) -> Result<TxEnvelope, TxError> {
@@ -304,6 +349,7 @@ mod tests {
         let mut raw = Vec::new();
         envelope.encode_2718(&mut raw);
         let decoded = decode(&raw).expect("decode");
+        assert_eq!(recipient(&raw), decoded.to());
         (raw, decoded)
     }
 

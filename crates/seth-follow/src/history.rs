@@ -279,6 +279,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn decodes_roads_that_end_on_the_smallest_receipt_and_log() {
+        let mut bare = road(7);
+        bare.time_nanos = unix_nanos(bare.timestamp, 0);
+        bare.txs = vec![vec![]];
+        bare.receipts.truncate(1);
+        bare.receipts[0].logs.clear();
+        let mut log = bare.clone();
+        log.receipts[0].logs.push(Log {
+            address: [3; 20],
+            topics: vec![],
+            data: vec![],
+        });
+        let mut none = bare.clone();
+        none.txs.clear();
+        none.receipts.clear();
+        // Without its nanoseconds a road ends on its last receipt.
+        let ends = |road: &Road| encode(road).len() - 4;
+        assert_eq!(ends(&bare) - ends(&none), RECEIPT);
+        assert_eq!(ends(&log) - ends(&bare), LOG);
+        for road in [bare, log] {
+            let encoded = encode(&road);
+            assert_eq!(decode(&encoded[..ends(&road)]).unwrap(), road);
+        }
+    }
+
+    #[test]
     fn finds_recorded_roads_by_number_block_hash_and_transaction() {
         let dir = std::env::temp_dir().join(format!("seth-follow-history-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

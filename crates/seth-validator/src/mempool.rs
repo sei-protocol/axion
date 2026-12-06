@@ -375,7 +375,8 @@ impl Mempool {
     /// batch must be the last its sender has in the pool, since the ones
     /// after would follow a gap. Each of `txs` outbids the highest fee caps
     /// of the old batch by [`Fees::bumped`], and so does whatever later
-    /// takes a nonce the old batch leaves empty.
+    /// takes a nonce the old batch leaves empty. The queued batch sent
+    /// again is no replacement.
     pub fn insert_relay(&mut self, txs: Vec<(Tx, u64, U256)>) -> Result<(), Refused> {
         let Some((first, executed, _)) = txs.first() else {
             return Ok(());
@@ -385,6 +386,11 @@ impl Mempool {
             true => self.relay_at(first)?,
             false => 0..0,
         };
+        // Sending the queued batch again is the nonce it was.
+        let queued = self.queue.range(old.clone());
+        if old.len() == txs.len() && queued.zip(&txs).all(|(was, tx)| was.raw == tx.0.raw) {
+            return Err(Refused::Nonce { want: next });
+        }
         // Each sender's next nonce and what it owes without the old batch.
         let mut ahead: HashMap<[u8; 20], (u64, U256)> = HashMap::new();
         let mut least = Fees::default();
@@ -1755,6 +1761,9 @@ mod tests {
         let want = Fees { tip: 110, cap: 110 };
         let short = Err(Refused::Underpriced { want });
         assert_eq!(pool.insert_relay(relayed(9, &[1, 2, 3], 0, 109)), short);
+        // Nor is the batch sent again a replacement, as one sender's is not.
+        let known = Err(Refused::Nonce { want: 1 });
+        assert_eq!(pool.insert_relay(relayed(9, &[1, 2, 3], 0, 100)), known);
         // A replacement that is refused leaves the batch as it was.
         let mut poor = relayed(9, &[1, 2], 0, 110);
         poor[1].2 = U256::ZERO;

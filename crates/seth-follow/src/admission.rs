@@ -787,6 +787,16 @@ impl Gate {
                     return Ok(txs[0].hash);
                 }
                 Err(Refused::Stale) => {}
+                // The whole batch sent again, as one sender's is.
+                Err(Refused::Nonce { want })
+                    if txs[0].nonce() < want
+                        && txs.iter().all(|tx| self.senders.knows(&tx.hash)) =>
+                {
+                    return Err("already known".into());
+                }
+                Err(Refused::Sealed) if txs.iter().all(|tx| self.senders.knows(&tx.hash)) => {
+                    return Err("already known".into());
+                }
                 Err(Refused::Nonce { want }) => return Err(format!("bad nonce: want {want}")),
                 Err(refused) => return Err(replacement_refusal(refused)),
             }

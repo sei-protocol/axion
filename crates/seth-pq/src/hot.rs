@@ -4,12 +4,16 @@
 //! is the head of the signed message instead: `len(tag) || tag || msg`.
 //! SLH-DSA signs the same bytes, under the empty context too.
 
+use std::sync::OnceLock;
+
 use aws_lc_rs::signature::{KeyPair as _, ParsedPublicKey};
 use aws_lc_rs::signature::{
     PqdsaKeyPair, PqdsaSigningAlgorithm, PqdsaVerificationAlgorithm, ML_DSA_44, ML_DSA_44_SIGNING,
     ML_DSA_65, ML_DSA_65_SIGNING, ML_DSA_87, ML_DSA_87_SIGNING,
 };
-use slh_dsa::{Sha2_192f, Shake192f};
+use slh_dsa::{Sha2_192f, Shake192f, Shake256f};
+
+use crate::slh_par;
 
 /// Which signature scheme a hot key uses; the byte is its wire id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -19,15 +23,18 @@ pub enum Scheme {
     MlDsa87 = 0x87,
     Slh192fSha2 = 0xa1,
     Slh192fShake = 0xa2,
+    /// An experiment: the largest signature a committee can be given.
+    Slh256fShake = 0xa3,
 }
 
 impl Scheme {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::MlDsa44,
         Self::MlDsa65,
         Self::MlDsa87,
         Self::Slh192fSha2,
         Self::Slh192fShake,
+        Self::Slh256fShake,
     ];
 
     pub fn from_id(id: u8) -> Option<Self> {
@@ -46,6 +53,7 @@ impl Scheme {
             Self::MlDsa87 => "mldsa87",
             Self::Slh192fSha2 => "slh192f-sha2",
             Self::Slh192fShake => "slh192f-shake",
+            Self::Slh256fShake => "slh256f-shake",
         }
     }
 
@@ -55,6 +63,7 @@ impl Scheme {
             Self::MlDsa65 => 1952,
             Self::MlDsa87 => 2592,
             Self::Slh192fSha2 | Self::Slh192fShake => 48,
+            Self::Slh256fShake => 64,
         }
     }
 
@@ -64,6 +73,7 @@ impl Scheme {
             Self::MlDsa65 => 3309,
             Self::MlDsa87 => 4627,
             Self::Slh192fSha2 | Self::Slh192fShake => 35_664,
+            Self::Slh256fShake => 49_856,
         }
     }
 
@@ -77,7 +87,7 @@ impl Scheme {
             Self::MlDsa44 => Some((&ML_DSA_44_SIGNING, &ML_DSA_44)),
             Self::MlDsa65 => Some((&ML_DSA_65_SIGNING, &ML_DSA_65)),
             Self::MlDsa87 => Some((&ML_DSA_87_SIGNING, &ML_DSA_87)),
-            Self::Slh192fSha2 | Self::Slh192fShake => None,
+            Self::Slh192fSha2 | Self::Slh192fShake | Self::Slh256fShake => None,
         }
     }
 }
@@ -91,6 +101,24 @@ enum Secret {
     MlDsa(PqdsaKeyPair),
     Sha2(Box<slh_dsa::SigningKey<Sha2_192f>>),
     Shake(Box<slh_dsa::SigningKey<Shake192f>>),
+    /// A SHAKE key that signs on `threads` threads.
+    Threaded(slh_par::Key, usize),
+}
+
+/// The most threads a signature may use.
+pub const MAX_SIGN_THREADS: usize = 8;
+
+/// How many threads an SLH-DSA SHAKE key signs on, from
+/// `SETH_SLH_SIGN_THREADS`. Unset or 0 leaves signing to the library, on the
+/// caller's thread.
+fn sign_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::env::var("SETH_SLH_SIGN_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(0, |n: usize| n.min(MAX_SIGN_THREADS))
+    })
 }
 
 /// A hot signing key.
@@ -101,7 +129,15 @@ pub struct Key {
 
 impl Key {
     pub fn from_seed(scheme: Scheme, seed: &[u8; 32]) -> Self {
-        let part = |l: &[u8]| crate::expand(seed, l, 24);
+        Self::from_seed_on(scheme, seed, sign_threads())
+    }
+
+    /// The key of `seed` that, when its scheme is SLH-DSA with SHAKE, signs
+    /// on `threads` threads, or with the library when `threads` is 0. The
+    /// signature is the same either way.
+    pub fn from_seed_on(scheme: Scheme, seed: &[u8; 32], threads: usize) -> Self {
+        let n = scheme.public_len() / 2;
+        let part = |l: &[u8]| crate::expand(seed, l, n);
         let parts = || (part(b"sk_seed"), part(b"sk_prf"), part(b"pk_seed"));
         let secret = match (scheme, scheme.ml_dsa()) {
             (_, Some((signing, _))) => Secret::MlDsa(
@@ -112,6 +148,16 @@ impl Key {
                 Secret::Sha2(Box::new(slh_dsa::SigningKey::slh_keygen_internal(
                     &a, &b, &c,
                 )))
+            }
+            (Scheme::Slh256fShake, _) => {
+                let (a, b, c) = parts();
+                let key = slh_par::Key::generate(slh_par::SHAKE_256F, &a, &b, &c);
+                Secret::Threaded(key, threads.max(1))
+            }
+            _ if threads > 0 => {
+                let (a, b, c) = parts();
+                let key = slh_par::Key::generate(slh_par::SHAKE_192F, &a, &b, &c);
+                Secret::Threaded(key, threads)
             }
             _ => {
                 let (a, b, c) = parts();
@@ -138,6 +184,7 @@ impl Key {
                 let vk: &slh_dsa::VerifyingKey<Shake192f> = (**sk).as_ref();
                 vk.to_vec()
             }
+            Secret::Threaded(key, _) => key.public(),
         }
     }
 
@@ -160,6 +207,7 @@ impl Key {
                 .try_sign_with_context(&msg, &[], None)
                 .expect("the context is empty")
                 .to_vec(),
+            Secret::Threaded(key, threads) => key.sign(&msg, *threads),
         }
     }
 }
@@ -169,6 +217,7 @@ enum Parsed {
     MlDsa(ParsedPublicKey),
     Sha2(Box<slh_dsa::VerifyingKey<Sha2_192f>>),
     Shake(Box<slh_dsa::VerifyingKey<Shake192f>>),
+    Shake256(Box<slh_dsa::VerifyingKey<Shake256f>>),
 }
 
 /// A hot public key, parsed once.
@@ -190,6 +239,7 @@ impl Public {
                 Parsed::MlDsa(ParsedPublicKey::new(verification, bytes).ok()?)
             }
             (Scheme::Slh192fSha2, _) => Parsed::Sha2(Box::new(bytes.try_into().ok()?)),
+            (Scheme::Slh256fShake, _) => Parsed::Shake256(Box::new(bytes.try_into().ok()?)),
             _ => Parsed::Shake(Box::new(bytes.try_into().ok()?)),
         };
         Some(Self {
@@ -217,6 +267,8 @@ impl Public {
             Parsed::Sha2(key) => slh_dsa::Signature::<Sha2_192f>::try_from(sig)
                 .is_ok_and(|sig| key.try_verify_with_context(&msg, &[], &sig).is_ok()),
             Parsed::Shake(key) => slh_dsa::Signature::<Shake192f>::try_from(sig)
+                .is_ok_and(|sig| key.try_verify_with_context(&msg, &[], &sig).is_ok()),
+            Parsed::Shake256(key) => slh_dsa::Signature::<Shake256f>::try_from(sig)
                 .is_ok_and(|sig| key.try_verify_with_context(&msg, &[], &sig).is_ok()),
         }
     }
@@ -247,6 +299,14 @@ mod tests {
             assert_eq!(Scheme::from_id(scheme as u8), Some(scheme));
             assert_eq!(Scheme::from_name(scheme.name()), Some(scheme));
         }
+    }
+
+    #[test]
+    fn a_threaded_key_is_the_library_s_key() {
+        let library = Key::from_seed_on(Scheme::Slh192fShake, &[9; 32], 0);
+        let threaded = Key::from_seed_on(Scheme::Slh192fShake, &[9; 32], 4);
+        assert_eq!(threaded.public(), library.public());
+        assert!(threaded.sign(b"tag", b"msg") == library.sign(b"tag", b"msg"));
     }
 
     #[test]

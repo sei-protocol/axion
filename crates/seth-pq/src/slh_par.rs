@@ -515,3 +515,64 @@ mod bench {
         }
     }
 }
+
+#[cfg(test)]
+mod sets {
+    use super::*;
+    use crate::hot;
+    use slh_dsa::signature::Verifier;
+    use slh_dsa::{ParameterSet, Shake192f, Shake192s, Shake256f, Shake256s};
+    use std::time::Instant;
+
+    fn median(runs: usize, mut f: impl FnMut()) -> f64 {
+        let mut ms: Vec<f64> = (0..runs)
+            .map(|_| {
+                let at = Instant::now();
+                f();
+                at.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        ms[runs / 2]
+    }
+
+    fn set<P: ParameterSet>(params: Params, runs: usize) {
+        let n = params.n;
+        let key = Key::generate(params, &vec![1; n], &vec![2; n], &vec![3; n]);
+        let vk = slh_dsa::VerifyingKey::<P>::try_from(&key.public()[..]).unwrap();
+        let sig = key.sign(b"a road", 1);
+        let parsed = slh_dsa::Signature::<P>::try_from(&sig[..]).unwrap();
+        let one = median(runs, || drop(key.sign(b"a road", 1)));
+        let four = median(runs, || drop(key.sign(b"a road", 4)));
+        let verify = median(50, || vk.verify(b"a road", &parsed).unwrap());
+        println!(
+            "{} pk={} sig={} sign1={one:.1}ms sign4={four:.1}ms verify={verify:.2}ms",
+            params.name,
+            key.public().len(),
+            sig.len()
+        );
+    }
+
+    /// `cargo test -p seth-pq --release set_times -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn set_times() {
+        set::<Shake192f>(SHAKE_192F, 50);
+        set::<Shake256f>(SHAKE_256F, 50);
+        set::<Shake192s>(SHAKE_192S, 5);
+        set::<Shake256s>(SHAKE_256S, 5);
+        for scheme in [hot::Scheme::MlDsa65, hot::Scheme::MlDsa87] {
+            let key = hot::Key::from_seed(scheme, &[9; 32]);
+            let public = hot::Public::new(scheme, &key.public()).unwrap();
+            let sig = key.sign(b"tag", b"msg");
+            let sign = median(500, || drop(key.sign(b"tag", b"msg")));
+            let verify = median(500, || assert!(public.verify(b"tag", b"msg", &sig)));
+            println!(
+                "{} pk={} sig={} sign={sign:.3}ms verify={verify:.3}ms",
+                scheme.name(),
+                key.public().len(),
+                sig.len()
+            );
+        }
+    }
+}

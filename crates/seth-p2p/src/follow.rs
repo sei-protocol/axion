@@ -663,6 +663,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetches_from_the_peer_wait_for_its_stream_slots() {
+        let (server, client) = pair().await;
+        serve_qc(server.clone());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                held.push(GET_BLOCK.serve(&server).await.unwrap());
+            }
+        });
+        let mut follower = Follower::new(client, golden().epoch, 150).await.unwrap();
+        let slots = follower.slots.clone();
+        let free = GET_BLOCK.concurrent as usize - golden().blocks.len();
+        let taken = async {
+            while slots.available_permits() > free {
+                tokio::time::sleep(RETRY).await;
+            }
+        };
+        tokio::select! {
+            b = follower.next() => panic!("followed a road no peer answered: {:?}", b.map(|b| b.blocks.len())),
+            t = tokio::time::timeout(Duration::from_secs(5), taken) => t.unwrap(),
+        }
+    }
+
+    #[tokio::test]
     async fn a_peer_with_every_stream_slot_busy_is_not_stalled() {
         let (server, client) = pair().await;
         serve_counted(server, ASK_OTHER * 3 / 4);

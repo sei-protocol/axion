@@ -21,6 +21,10 @@ pub struct AutobahnParams {
     /// `lane_block_interval`: how long a producer waits before it seals a
     /// lane block that is not full.
     pub lane_block_interval: Duration,
+    /// `lane_vote_routing`: whether a member sends a lane vote to the lane's
+    /// owner alone, `"owner"`, and not to every member, `"all"` (specs 02
+    /// §2.9).
+    pub lane_votes_to_owner: bool,
 }
 
 impl Default for AutobahnParams {
@@ -30,6 +34,7 @@ impl Default for AutobahnParams {
             min_road_block_interval: Duration::from_millis(200),
             epoch_length: DEFAULT_EPOCH_LENGTH,
             lane_block_interval: Duration::from_millis(150),
+            lane_votes_to_owner: false,
         }
     }
 }
@@ -42,6 +47,7 @@ struct Fields {
     min_road_block_interval: Option<i64>,
     epoch_length: Option<u64>,
     lane_block_interval: Option<i64>,
+    lane_votes_to_owner: Option<bool>,
 }
 
 impl AutobahnParams {
@@ -78,6 +84,9 @@ impl AutobahnParams {
         }
         if let Some(ns) = fields.lane_block_interval {
             p.lane_block_interval = positive("lane_block_interval", ns)?;
+        }
+        if let Some(owner) = fields.lane_votes_to_owner {
+            p.lane_votes_to_owner = owner;
         }
         Ok(p)
     }
@@ -168,6 +177,13 @@ impl<'de> Visitor<'de> for Section<'_> {
                 f.min_road_block_interval = value(map.next_value()?, duration)?;
             } else if names(&key, "lane_block_interval") {
                 f.lane_block_interval = value(map.next_value()?, duration)?;
+            } else if names(&key, "lane_vote_routing") {
+                f.lane_votes_to_owner = match map.next_value::<Option<String>>()?.as_deref() {
+                    None => None,
+                    Some("all") => Some(false),
+                    Some("owner") => Some(true),
+                    Some(s) => return Err(de::Error::custom(format!("{key}: {s:?}"))),
+                };
             } else if names(&key, "epoch_length") {
                 f.epoch_length = map
                     .next_value::<Option<String>>()?
@@ -308,6 +324,21 @@ mod tests {
         assert_eq!(parse("{}").unwrap(), AutobahnParams::default());
         assert!(parse(r#"{"autobahn":{"epoch_length":"0"}}"#).is_err());
         assert!(parse(r#"{"autobahn":{"view_timeout":"150ms"}}"#).is_err());
+    }
+
+    #[test]
+    fn reads_the_lane_vote_routing() {
+        let parse = |v: &str| {
+            AutobahnParams::parse(
+                format!(r#"{{"autobahn":{{"lane_vote_routing":{v}}}}}"#).as_bytes(),
+            )
+            .map(|p| p.lane_votes_to_owner)
+        };
+        assert_eq!(parse(r#""owner""#), Ok(true));
+        assert_eq!(parse(r#""all""#), Ok(false));
+        assert_eq!(parse("null"), Ok(false));
+        assert!(parse(r#""Owner""#).is_err());
+        assert!(parse("1").is_err());
     }
 
     #[test]

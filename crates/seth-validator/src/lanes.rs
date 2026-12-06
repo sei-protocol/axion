@@ -326,6 +326,7 @@ impl Lanes {
                 },
                 msg: Some(vote),
             }),
+            lane_qc: None,
             tip_vote: None,
         }
     }

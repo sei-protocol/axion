@@ -140,6 +140,8 @@ pub struct RedbHistory {
     /// The first road the history holds, kept as its commits change it:
     /// reading it from the roads loads the whole of that road.
     first: Mutex<Option<u64>>,
+    /// Held to record, so that `first` follows the commits in their order.
+    recording: Mutex<()>,
 }
 
 pub type RedbStore = Split<RedbState, RedbHistory>;
@@ -170,6 +172,7 @@ impl RedbHistory {
             drop_keys: MERGED_DROP,
             durable_first: Mutex::new(first),
             first: Mutex::new(first),
+            recording: Mutex::default(),
         })
     }
 }
@@ -511,6 +514,10 @@ impl State for RedbState {
 
 impl History for RedbHistory {
     fn record(&self, roads: &[Arc<Road>], keep_from: u64) -> Result<()> {
+        let _recording = self
+            .recording
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut txn = begin_write(&self.db)?;
         txn.set_durability(Durability::None)?;
         let mut bytes = 0;
@@ -1900,6 +1907,7 @@ mod tests {
             drop_keys: MERGED_DROP,
             durable_first: Mutex::default(),
             first: Mutex::default(),
+            recording: Mutex::default(),
         };
         finds_indexed(&history, UNINDEXED, until);
         drop(history);

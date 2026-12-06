@@ -203,26 +203,39 @@ impl BlockRef<'_> {
     }
 }
 
-/// What a chain holds in memory, a block unless said otherwise, or the read
-/// of what it stored. The read needs the chain no longer, so it is made once
-/// the chain is let go and whatever extends the chain does not wait for it.
-pub enum Lookup<T = Arc<Block>> {
-    Held(T),
-    Stored(Box<dyn FnOnce() -> Option<T> + Send>),
+/// A block a chain holds in memory, or the read of one it stored, each with
+/// what was looked up in the block. The read needs the chain no longer, so
+/// it is made once the chain is let go and whatever extends the chain does
+/// not wait for it.
+pub enum Lookup<'a, T = ()> {
+    Held(BlockRef<'a>, T),
+    Stored(Read<T>),
 }
 
-impl<T> Lookup<T> {
-    fn read(self) -> Option<T> {
+/// The read of a stored block.
+pub type Read<T = ()> = Box<dyn FnOnce() -> Option<(Arc<Block>, T)> + Send>;
+
+impl<'a, T> Lookup<'a, T> {
+    /// The block held, or the read of it.
+    fn read(self) -> Result<BlockRef<'a>, Read<T>> {
         match self {
-            Self::Held(held) => Some(held),
-            Self::Stored(read) => read(),
+            Self::Held(block, _) => Ok(block),
+            Self::Stored(read) => Err(read),
+        }
+    }
+
+    /// The block to keep once the chain is let go, or the read of it.
+    fn shared(self) -> Result<(Arc<Block>, T), Read<T>> {
+        match self {
+            Self::Held(block, with) => Ok((block.into_shared(), with)),
+            Self::Stored(read) => Err(read),
         }
     }
 }
 
-impl From<BlockRef<'_>> for Lookup {
-    fn from(block: BlockRef<'_>) -> Self {
-        Self::Held(block.into_shared())
+impl<'a> From<BlockRef<'a>> for Lookup<'a> {
+    fn from(block: BlockRef<'a>) -> Self {
+        Self::Held(block, ())
     }
 }
 
@@ -252,21 +265,21 @@ pub trait Chain: Send + Sync + 'static {
     }
     fn block_by_hash(&self, hash: &[u8; 32]) -> Option<BlockRef<'_>>;
     /// As [`Chain::block`], leaving the read of a stored block for later.
-    fn lookup(&self, number: u64) -> Option<Lookup> {
+    fn lookup(&self, number: u64) -> Option<Lookup<'_>> {
         self.block(number).map(Lookup::from)
     }
     /// As [`Chain::block_by_hash`], leaving the read of a stored block for
     /// later.
-    fn lookup_by_hash(&self, hash: &[u8; 32]) -> Option<Lookup> {
+    fn lookup_by_hash(&self, hash: &[u8; 32]) -> Option<Lookup<'_>> {
         self.block_by_hash(hash).map(Lookup::from)
     }
     /// The block holding a transaction and its index in that block.
     fn transaction(&self, hash: &[u8; 32]) -> Option<(BlockRef<'_>, usize)>;
     /// As [`Chain::transaction`], leaving the read of a stored block for
     /// later.
-    fn lookup_transaction(&self, hash: &[u8; 32]) -> Option<Lookup<(Arc<Block>, usize)>> {
+    fn lookup_transaction(&self, hash: &[u8; 32]) -> Option<Lookup<'_, usize>> {
         let (block, index) = self.transaction(hash)?;
-        Some(Lookup::Held((block.into_shared(), index)))
+        Some(Lookup::Held(block, index))
     }
     /// Takes a raw transaction for inclusion and returns its hash.
     fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String>;
@@ -859,21 +872,28 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
     module.register_async_method("eth_getBlockByNumber", |params, rpc, _| {
         let args = args(&params);
         let full = args.get(1).and_then(Value::as_bool).unwrap_or(false);
-        let block = move |chain: &C| held_later(chain, arg(&args, 0)?);
-        found(rpc, block, move |block| block_json(&block, full))
+        found(
+            rpc,
+            move |chain| held_later(chain, arg(&args, 0)?),
+            move |block, ()| block_json(block, full),
+        )
     })?;
     module.register_async_method("eth_getBlockByHash", |params, rpc, _| {
         let args = args(&params);
         let full = args.get(1).and_then(Value::as_bool).unwrap_or(false);
-        let block = move |chain: &C| Ok(chain.lookup_by_hash(&hash(arg(&args, 0)?)?));
-        found(rpc, block, move |block| block_json(&block, full))
+        found(
+            rpc,
+            move |chain| Ok(chain.lookup_by_hash(&hash(arg(&args, 0)?)?)),
+            move |block, ()| block_json(block, full),
+        )
     })?;
     module.register_async_method("eth_getTransactionReceipt", |params, rpc, _| {
         let args = args(&params);
-        let transaction = move |chain: &C| Ok(chain.lookup_transaction(&hash(arg(&args, 0)?)?));
-        found(rpc, transaction, |(block, index)| {
-            receipt_json(&block, index)
-        })
+        found(
+            rpc,
+            move |chain| Ok(chain.lookup_transaction(&hash(arg(&args, 0)?)?)),
+            receipt_json,
+        )
     })?;
     module.register_blocking_method("eth_getLogs", |params, rpc, _| {
         get_logs(&rpc, arg(&args(&params), 0)?)
@@ -1116,17 +1136,25 @@ async fn block_receipts<C: Chain>(
     args: Vec<Value>,
 ) -> Result<Option<Written>, ErrorObjectOwned> {
     let held = rpc.clone();
-    let Some(block) = read(rpc, move |chain| receipts_block(chain, &args)).await? else {
+    let block = move |chain: &C| Ok(receipts_block(chain, &args)?.map(Lookup::shared));
+    let Some(block) = read(rpc, block).await? else {
         return Ok(None);
     };
-    tokio::task::spawn_blocking(move || Some(shared_receipts(&held, &*block.read()?)))
+    let receipts = move || {
+        let (block, ()) = block.or_else(|read| read().ok_or(())).ok()?;
+        Some(shared_receipts(&held, &block))
+    };
+    tokio::task::spawn_blocking(receipts)
         .await
         .map_err(|e| failed(e.to_string()))
 }
 
 /// The block `eth_getBlockReceipts` asks for, shared so that it is read
 /// if stored and its receipts are encoded once the chain is released.
-fn receipts_block(node: &dyn Chain, args: &[Value]) -> Result<Option<Lookup>, ErrorObjectOwned> {
+fn receipts_block<'a>(
+    node: &'a dyn Chain,
+    args: &[Value],
+) -> Result<Option<Lookup<'a>>, ErrorObjectOwned> {
     let tag = arg(args, 0)?;
     match tag.as_str().filter(|tag| tag.len() == 66) {
         Some(_) => Ok(node.lookup_by_hash(&hash(tag)?)),
@@ -1139,7 +1167,10 @@ fn receipts_block(node: &dyn Chain, args: &[Value]) -> Result<Option<Lookup>, Er
 
 /// As [`held`] finds the block numbered or tagged `tag`, leaving the read
 /// of a stored block for later.
-fn held_later(node: &dyn Chain, tag: &Value) -> Result<Option<Lookup>, ErrorObjectOwned> {
+fn held_later<'a>(
+    node: &'a dyn Chain,
+    tag: &Value,
+) -> Result<Option<Lookup<'a>>, ErrorObjectOwned> {
     let (number, earliest) = (block_number(node, tag)?, node.earliest());
     match number {
         0 => Ok(node.lookup(earliest)),
@@ -1148,23 +1179,29 @@ fn held_later(node: &dyn Chain, tag: &Value) -> Result<Option<Lookup>, ErrorObje
     }
 }
 
-/// What `lookup` finds on the chain as `answer` puts it, or null. A stored
-/// block is read and answered with once the chain is released, on a thread
-/// that may block.
+/// What `lookup` finds on the chain as `answer` puts it, or null, on a
+/// thread that may block. A block held is answered with in place, and a
+/// stored one is read and answered with once the chain is released.
 async fn found<C: Chain, T: Send + 'static>(
     rpc: Arc<Rpc<C>>,
-    lookup: impl FnOnce(&C) -> Result<Option<Lookup<T>>, ErrorObjectOwned> + Send + 'static,
-    answer: impl FnOnce(T) -> Value + Send + 'static,
+    lookup: impl for<'a> FnOnce(&'a C) -> Result<Option<Lookup<'a, T>>, ErrorObjectOwned>
+        + Send
+        + 'static,
+    answer: impl FnOnce(&Block, T) -> Value + Send + 'static,
 ) -> RpcResult {
-    match read(rpc, lookup).await? {
-        None => Ok(Value::Null),
-        Some(Lookup::Held(held)) => Ok(answer(held)),
-        Some(stored) => {
-            tokio::task::spawn_blocking(move || stored.read().map_or(Value::Null, answer))
-                .await
-                .map_err(|e| failed(e.to_string()))
-        }
-    }
+    let found = move || {
+        let chain = rpc.chain();
+        let read = match lookup(&chain)? {
+            None => return Ok(Value::Null),
+            Some(Lookup::Held(block, with)) => return Ok(answer(&block, with)),
+            Some(Lookup::Stored(read)) => read,
+        };
+        drop(chain);
+        Ok(read().map_or(Value::Null, |(block, with)| answer(&block, with)))
+    };
+    tokio::task::spawn_blocking(found)
+        .await
+        .map_err(|e| failed(e.to_string()))?
 }
 
 /// A follower that forwards transactions asks where it sent them for the
@@ -1799,29 +1836,45 @@ impl Matcher {
         let mut logs = Vec::new();
         let mut scanned = Scanned::default();
         for number in from..=to {
-            // Bound first, so that the chain is let go before a stored
-            // block is read.
-            let block = rpc.chain().lookup(number);
-            let Some(block) = block.and_then(Lookup::read) else {
-                return Err((number, logs));
-            };
-            scanned.blocks += 1;
-            let mut log_index = 0usize;
-            for (tx_index, receipt) in block.receipts.iter().enumerate() {
-                for log in &receipt.logs {
-                    scanned.examined += 1;
-                    if self.matches(log) {
-                        scanned.matched += 1;
-                        if logs.len() == MAX_LOGS {
-                            return Ok(None);
-                        }
-                        logs.push(log_json(&block, tx_index, log_index, log));
-                    }
-                    log_index += 1;
+            let mut scan = |block: &Block| self.matched(block, &mut logs, &mut scanned);
+            let chain = rpc.chain();
+            let within = match chain.lookup(number).map(Lookup::read) {
+                Some(Ok(block)) => Some(scan(&block)),
+                Some(Err(read)) => {
+                    // A stored block is read once the chain is let go.
+                    drop(chain);
+                    read().map(|(block, ())| scan(&block))
                 }
+                None => None,
+            };
+            match within {
+                Some(true) => {}
+                Some(false) => return Ok(None),
+                None => return Err((number, logs)),
             }
         }
         Ok(Some(logs))
+    }
+
+    /// Adds the matching logs of `block` to `logs`, unless that makes more
+    /// than [`MAX_LOGS`].
+    fn matched(&self, block: &Block, logs: &mut Vec<Value>, scanned: &mut Scanned) -> bool {
+        scanned.blocks += 1;
+        let mut log_index = 0usize;
+        for (tx_index, receipt) in block.receipts.iter().enumerate() {
+            for log in &receipt.logs {
+                scanned.examined += 1;
+                if self.matches(log) {
+                    scanned.matched += 1;
+                    if logs.len() == MAX_LOGS {
+                        return false;
+                    }
+                    logs.push(log_json(block, tx_index, log_index, log));
+                }
+                log_index += 1;
+            }
+        }
+        true
     }
 }
 

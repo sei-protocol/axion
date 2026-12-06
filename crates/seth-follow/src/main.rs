@@ -1221,9 +1221,9 @@ impl seth_rpc::Chain for Chain {
             .map_or(head, |first| first.min(head))
     }
 
-    fn lookup(&self, number: u64) -> Option<Lookup> {
+    fn lookup(&self, number: u64) -> Option<Lookup<'_>> {
         match &self.head {
-            Some(head) if head.number == number => Some(Lookup::Held(head.clone())),
+            Some(head) if head.number == number => Some(BlockRef::Shared(head.clone()).into()),
             _ => self
                 .recent(|recorder| recorder.road(number))
                 .map(Lookup::from)
@@ -1231,9 +1231,9 @@ impl seth_rpc::Chain for Chain {
         }
     }
 
-    fn lookup_by_hash(&self, hash: &[u8; 32]) -> Option<Lookup> {
+    fn lookup_by_hash(&self, hash: &[u8; 32]) -> Option<Lookup<'_>> {
         match &self.head {
-            Some(head) if head.hash == *hash => Some(Lookup::Held(head.clone())),
+            Some(head) if head.hash == *hash => Some(BlockRef::Shared(head.clone()).into()),
             _ => self
                 .recent(|recorder| recorder.road_by_hash(hash))
                 .map(Lookup::from)
@@ -1260,25 +1260,28 @@ impl seth_rpc::Chain for Chain {
         if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
             return Some((BlockRef::from(road), index));
         }
-        let (number, index) = self.store.as_ref()?.tx(hash).unwrap_or_else(fail_read)?;
+        let store = self.store.as_ref()?;
+        let (number, index) = store.tx(hash, self.next).unwrap_or_else(fail_read)?;
         Some((self.history(Named::Number(number))?, index))
     }
 
-    fn lookup_transaction(&self, hash: &[u8; 32]) -> Option<Lookup<(Arc<Road>, usize)>> {
+    fn lookup_transaction(&self, hash: &[u8; 32]) -> Option<Lookup<'_, usize>> {
         if let Some(head) = &self.head {
             if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
-                return Some(Lookup::Held((head.clone(), index)));
+                return Some(Lookup::Held(BlockRef::Borrowed(head), index));
             }
         }
         let recent = self.recorder.as_ref().and_then(|r| r.tx(hash));
         if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
-            return Some(Lookup::Held((Arc::new(road), index)));
+            return Some(Lookup::Held(BlockRef::from(road), index));
         }
         let (stored, earliest) = (self.stored()?, seth_rpc::Chain::earliest(self));
         let hash = *hash;
         let read = move || {
-            let (number, index) = stored.store.tx(&hash).unwrap_or_else(fail_read)?;
-            Some((stored.road(Named::Number(number), || earliest)?, index))
+            // A road past the head may hold the transaction again by now.
+            let found = stored.store.tx(&hash, stored.next);
+            let (number, index) = found.unwrap_or_else(fail_read)?;
+            Some((stored.road(Named::Number(number), earliest)?, index))
         };
         Some(Lookup::Stored(Box::new(read)))
     }
@@ -1400,9 +1403,9 @@ impl Chain {
     }
 
     /// As [`Chain::history`], read once the chain is let go.
-    fn history_later(&self, named: Named) -> Option<Lookup> {
+    fn history_later(&self, named: Named) -> Option<Lookup<'_>> {
         let (stored, earliest) = (self.stored()?, seth_rpc::Chain::earliest(self));
-        let read = move || stored.road(named, earliest);
+        let read = move || Some((stored.road(named, earliest)?, ()));
         Some(Lookup::Stored(Box::new(read)))
     }
 
@@ -3127,13 +3130,14 @@ mod tests {
             chain.lookup_by_hash(&roads[1].hash),
             chain.lookup(12),
         ];
+        let reads = reads.map(|read| match read {
+            Some(Lookup::Stored(read)) => read,
+            _ => panic!("not left for later"),
+        });
         let recent = chain.recent_roads.clone();
         drop(chain);
         assert!(recent.find(|_| true).is_none());
-        let [by_number, by_hash, past_head] = reads.map(|read| match read {
-            Some(Lookup::Stored(read)) => read(),
-            _ => panic!("not left for later"),
-        });
+        let [by_number, by_hash, past_head] = reads.map(|read| read().map(|(road, ())| road));
         let by_number = by_number.unwrap();
         assert_eq!(*by_number, roads[1]);
         assert!(Arc::ptr_eq(&by_number, &by_hash.unwrap()));
@@ -3162,13 +3166,13 @@ mod tests {
         };
         assert!(unknown().is_none());
         drop(held);
-        drop(chain);
         let (Some(Lookup::Stored(transaction)), Some(Lookup::Stored(block))) = reads else {
             panic!("not left for later");
         };
+        drop(chain);
         let (road, index) = transaction().unwrap();
         assert_eq!((&*road, index), (&roads[1], 0));
-        assert!(Arc::ptr_eq(&road, &block().unwrap()));
+        assert!(Arc::ptr_eq(&road, &block().unwrap().0));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -4901,7 +4905,7 @@ mod tests {
         fn first(&self) -> storage::Result<Option<u64>> {
             Ok(None)
         }
-        fn tx(&self, _: &[u8; 32]) -> storage::Result<Option<(u64, usize)>> {
+        fn tx(&self, _: &[u8; 32], _: u64) -> storage::Result<Option<(u64, usize)>> {
             Ok(None)
         }
         fn sync(&self) -> storage::Result<()> {
@@ -5168,12 +5172,21 @@ mod tests {
         // Until its road is indexed, a transaction is not found yet, and
         // its hash finds no other road: road 4's first is road 5's second.
         for road in &roads[..3] {
-            assert!(store.tx(&road.receipts[0].tx_hash).unwrap().is_none());
+            assert!(store
+                .tx(&road.receipts[0].tx_hash, u64::MAX)
+                .unwrap()
+                .is_none());
         }
         store.index(&shared(&roads)).unwrap();
         let indexed = |store: &RedbStore| {
-            assert!(store.tx(&roads[1].receipts[0].tx_hash).unwrap().is_none());
-            let (road, index) = store.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
+            assert!(store
+                .tx(&roads[1].receipts[0].tx_hash, u64::MAX)
+                .unwrap()
+                .is_none());
+            let (road, index) = store
+                .tx(&roads[2].receipts[0].tx_hash, u64::MAX)
+                .unwrap()
+                .unwrap();
             assert_eq!((road, index), (5, 1));
         };
         indexed(&store);
@@ -5238,7 +5251,10 @@ mod tests {
             assert_eq!(store.road(road.number).unwrap().is_some(), kept);
             assert_eq!(store.road_by_hash(&road.hash).unwrap().is_some(), kept);
         }
-        let (road, index) = store.tx(&roads[2].receipts[0].tx_hash).unwrap().unwrap();
+        let (road, index) = store
+            .tx(&roads[2].receipts[0].tx_hash, u64::MAX)
+            .unwrap()
+            .unwrap();
         assert_eq!((road, index), (5, 1));
         drop(recorder);
         fs::remove_dir_all(&dir).unwrap();

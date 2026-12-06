@@ -256,7 +256,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = RedbStore::open(&dir, crate::storage::Retention::ALL).unwrap();
         assert_eq!(store.road(5).unwrap(), None);
-        assert_eq!(store.tx(&[0; 32]).unwrap(), None);
+        assert_eq!(store.tx(&[0; 32], u64::MAX).unwrap(), None);
         let (five, six) = (road(5), road(6));
         store
             .record(&shared(std::slice::from_ref(&five)), 0)
@@ -269,9 +269,9 @@ pub(crate) mod tests {
         assert_eq!(store.road_by_hash(&[0; 32]).unwrap(), None);
         let tx = six.receipts[1].tx_hash;
         // Not found until indexed, apart from recording.
-        assert_eq!(store.tx(&tx).unwrap(), None);
+        assert_eq!(store.tx(&tx, u64::MAX).unwrap(), None);
         store.index(&shared(&[five, six])).unwrap();
-        assert_eq!(store.tx(&tx).unwrap(), Some((6, 1)));
+        assert_eq!(store.tx(&tx, u64::MAX).unwrap(), Some((6, 1)));
         assert_eq!(store.road(7).unwrap(), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }

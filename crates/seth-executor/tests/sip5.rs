@@ -1196,3 +1196,35 @@ fn a_relayer_signs_once_for_the_senders_that_granted_it_and_no_others() {
     assert_eq!(stale.hash, keccak256(&txs[2]).0);
     assert!(!matches!(stale.refusal, Refusal::Unauthorized(_)));
 }
+
+#[test]
+fn a_relayed_batch_shares_the_cost_of_the_backup_scheme() {
+    let mut chain = Chain::new();
+    let (owner, key) = (classical(1), pq(SLH_DSA_SHAKE_192F, 1));
+    let (relayer, other) = (address(&owner), address(&classical(9)));
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    let users: Vec<SigningKey> = (2..4).map(classical).collect();
+    let far = chain.height + 100;
+    for user in &users {
+        assert_eq!(
+            chain.run(grant(user, 0, leave(relayer, far, other))),
+            Ran::Ok
+        );
+    }
+    let alone = 21_000 + PqAuthTx::lone_surcharge(SLH_DSA_SHAKE_192F, false);
+    let senders: Vec<(Address, u64)> = users.iter().map(|user| (address(user), 1)).collect();
+    let mut members = calls(&senders, other);
+    // Half of the signature's cost does not fit the limit of `calls`.
+    for tx in &mut members {
+        tx.fees.gas_limit = alone;
+    }
+    let txs = relay(relayer, &key, 0, members, &[1; 2]);
+    let output = chain.block(txs.clone());
+    assert_eq!(ran(&txs, &output), [true; 2]);
+    let used: u64 = output.receipts.iter().map(|receipt| receipt.gas_used).sum();
+    let each = 21_000 + seth_sip5::gas::RELAY_READ + seth_sip5::gas::BATCH_LEAF;
+    assert!((alone..alone + 2 * each).contains(&used));
+}

@@ -741,6 +741,7 @@ impl Gate {
         txs: Vec<DecodedTx>,
     ) -> Result<[u8; 32], String> {
         let env = self.env();
+        let relayer = seth_evm_tx::batch_of(&txs[0]).map(|batch| batch.0.into_array());
         let mut pending = Vec::with_capacity(txs.len());
         for (i, (tx, raw)) in txs.iter().zip(raws).enumerate() {
             check_tx(tx, &env)?;
@@ -754,6 +755,7 @@ impl Gate {
                 batch: Batch {
                     before: i as u16,
                     after: (txs.len() - 1 - i) as u16,
+                    relayer,
                 },
                 fees: fees(tx),
             });
@@ -782,7 +784,8 @@ impl Gate {
                     return Ok(txs[0].hash);
                 }
                 Err(Refused::Stale) => {}
-                Err(refused) => return Err(format!("relayed batch refused: {refused:?}")),
+                Err(Refused::Nonce { want }) => return Err(format!("bad nonce: want {want}")),
+                Err(refused) => return Err(replacement_refusal(refused)),
             }
         }
     }
@@ -825,6 +828,7 @@ impl Gate {
                 batch: Batch {
                     before: i as u16,
                     after: (txs.len() - 1 - i) as u16,
+                    relayer: None,
                 },
                 fees: fees(tx),
             });
@@ -907,6 +911,9 @@ fn replacement_refusal(refused: Refused) -> String {
         ),
         Refused::Sealed => "replacement too late: the nonce is in a lane block".into(),
         Refused::MidBatch => "replacement must start where a batch starts".into(),
+        Refused::Relayed => "replacement of a relayed batch: only its relayer replaces it, \
+                             whole, while it is the last of each of its senders"
+            .into(),
         other => format!("{other:?}"),
     }
 }

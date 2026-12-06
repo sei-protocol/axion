@@ -84,6 +84,8 @@ impl Fees {
 pub struct Batch {
     pub before: u16,
     pub after: u16,
+    /// The relayer that signed the batch for its many senders, if one did.
+    pub relayer: Option<[u8; 20]>,
 }
 
 /// The most a block may hold, below the limits every member enforces.
@@ -127,6 +129,9 @@ pub enum Refused {
     /// A replacement must start where a transaction signed alone, or a
     /// whole batch, starts.
     MidBatch,
+    /// The nonce is in a relayed batch, which only its relayer replaces, or
+    /// the relayed batch to replace is not the last of each of its senders.
+    Relayed,
 }
 
 /// The nonces a sender has in the pool or in lane blocks not yet executed.
@@ -330,22 +335,67 @@ impl Mempool {
 
     /// Queues `txs`, a relayed batch of many senders in index order, each
     /// with its sender's executed nonce and balance, or none of them. Each
-    /// is its sender's next, and replaces nothing.
+    /// is its sender's next.
+    ///
+    /// A batch whose first transaction takes a nonce the pool has replaces
+    /// the queued batch of the same relayer holding that nonce, whole: a
+    /// part of a batch is not authorized. The relayer cancels a transaction
+    /// by leaving it out of the replacement. Each transaction of the old
+    /// batch must be the last its sender has in the pool, since the ones
+    /// after would follow a gap. Each of `txs` outbids the highest fee caps
+    /// of the old batch by [`Fees::bumped`], and so does whatever later
+    /// takes a nonce the old batch leaves empty, unless its sender has
+    /// nothing else in the pool and so starts anew.
     pub fn insert_relay(&mut self, txs: Vec<(Tx, u64, U256)>) -> Result<(), Refused> {
-        let (mut bytes, mut wanted, mut estimated) = (0usize, 0u64, 0u64);
+        let Some((first, executed, _)) = txs.first() else {
+            return Ok(());
+        };
+        let old = match first.nonce < self.next_nonce(&first.sender, *executed) {
+            true => self.relay_at(first)?,
+            false => 0..0,
+        };
+        // Each sender's next nonce and what it owes without the old batch.
         let mut ahead: HashMap<[u8; 20], (u64, U256)> = HashMap::new();
+        let mut least = Fees::default();
+        for tx in self.queue.range(old.clone()) {
+            let p = &self.pending[&tx.sender];
+            let (next, owed) = ahead.entry(tx.sender).or_insert((p.next, p.owed));
+            *next -= 1;
+            *owed = owed.saturating_sub(U256::from_be_bytes(tx.cost));
+            least = least.max(tx.fees);
+        }
+        for tx in self.queue.range(old.clone()) {
+            // The sender's transactions from this one on are all in the batch.
+            if tx.nonce < ahead[&tx.sender].0 {
+                return Err(Refused::Relayed);
+            }
+        }
+        let vacated: Vec<([u8; 20], u64, U256)> = ahead
+            .iter()
+            .map(|(sender, (next, owed))| (*sender, *next, *owed))
+            .collect();
+        if !old.is_empty() {
+            least = least.bumped();
+        }
+        let (mut bytes, mut wanted, mut estimated) = (0usize, 0u64, 0u64);
         for (tx, executed, balance) in &txs {
             bytes += tx.raw.len();
             wanted = wanted.saturating_add(tx.gas_wanted);
             estimated = estimated.saturating_add(tx.gas_estimated);
             let next = self.next_nonce(&tx.sender, *executed);
-            let owed = self.pending.get(&tx.sender).map_or(U256::ZERO, |p| p.owed);
+            let p = self.pending.get(&tx.sender);
+            let owed = p.map_or(U256::ZERO, |p| p.owed);
             let (want, owed) = ahead.entry(tx.sender).or_insert((next, owed));
             if tx.nonce != *want {
                 return Err(Refused::Nonce { want: *want });
             }
             if *want - *executed >= MAX_SENDER_TXS {
                 return Err(Refused::Sender);
+            }
+            let floor = p.and_then(|p| p.floor).filter(|f| tx.nonce < f.0);
+            let want_fees = floor.map_or(least, |f| least.max(f.1));
+            if !tx.fees.covers(want_fees) {
+                return Err(Refused::Underpriced { want: want_fees });
             }
             *want += 1;
             *owed = owed.saturating_add(U256::from_be_bytes(tx.cost));
@@ -356,13 +406,37 @@ impl Mempool {
         if !self.limits.fits(txs.len(), bytes, wanted, estimated) {
             return Err(Refused::TooLarge);
         }
-        if self.queue.len() + txs.len() > self.capacity {
+        if self.queue.len() - old.len() + txs.len() > self.capacity {
             return Err(Refused::Full);
+        }
+        self.replaced += old.len() as u64;
+        self.queue.drain(old);
+        for (sender, next, owed) in vacated {
+            let p = self.pending.get_mut(&sender).expect("has queued ones");
+            let below = p.floor.map_or(p.next, |f| f.0.max(p.next));
+            let fees = p.floor.map_or(least, |f| f.1.max(least));
+            (p.next, p.owed, p.floor) = (next, owed, Some((below, fees)));
         }
         for (tx, executed, balance) in txs {
             self.queue_tx(tx, executed, balance)?;
         }
         Ok(())
+    }
+
+    /// Where in the queue the whole relayed batch is that `tx`'s relayer
+    /// signed and that holds its sender and nonce.
+    #[cold]
+    #[inline(never)]
+    fn relay_at(&self, tx: &Tx) -> Result<std::ops::Range<usize>, Refused> {
+        let same = |q: &Tx| q.sender == tx.sender && q.nonce == tx.nonce;
+        let Some(at) = self.queue.iter().position(same) else {
+            return Err(Refused::Sealed);
+        };
+        let batch = self.queue[at].batch;
+        if batch.relayer.is_none() || batch.relayer != tx.batch.relayer {
+            return Err(Refused::Relayed);
+        }
+        Ok(at - usize::from(batch.before)..at + usize::from(batch.after) + 1)
     }
 
     /// Queues `tx` as [`Mempool::insert`] does, holding it past a gap, but
@@ -462,6 +536,9 @@ impl Mempool {
         let (mut goes, mut cost, mut least) = (0, U256::ZERO, Fees::default());
         let mut starts = None;
         for tx in self.queue.iter().filter(mine) {
+            if tx.batch.relayer.is_some() {
+                return Err(Refused::Relayed);
+            }
             if tx.nonce == first {
                 starts = Some((tx.batch.before == 0, tx.raw == txs[0].raw));
             }
@@ -737,7 +814,10 @@ impl Mempool {
             // if not all of it follows.
             let mut part = U256::ZERO;
             for tx in txs.into_iter().skip_while(|tx| tx.nonce < executed) {
-                if tx.nonce != next || (tx.nonce == executed && tx.batch.before > 0) {
+                // A relayed batch has other senders' transactions, which
+                // are no longer next to this one.
+                let inside = tx.nonce == executed && tx.batch.before > 0;
+                if tx.nonce != next || inside || tx.batch.relayer.is_some() {
                     break;
                 }
                 let Some(with) = owed.checked_add(U256::from_be_bytes(tx.cost)) else {
@@ -777,10 +857,57 @@ impl Mempool {
                 self.pending.insert(sender, p);
             }
         }
+        self.drop_parts();
         for tx in front.into_iter().rev() {
             self.queue.push_front(tx);
         }
         result
+    }
+
+    /// Takes out of the queue each relayed batch that is there in part, and
+    /// each transaction that would then follow a gap in its sender's nonces.
+    fn drop_parts(&mut self) {
+        loop {
+            // The lowest nonce each sender loses.
+            let mut cut: HashMap<[u8; 20], u64> = HashMap::new();
+            let mut i = 0;
+            while i < self.queue.len() {
+                let Batch { after, relayer, .. } = self.queue[i].batch;
+                let len = usize::from(after) + 1;
+                let whole = relayer.is_none()
+                    || self.queue.range(i..).take(len).enumerate().all(|(k, tx)| {
+                        let (before, after) = (k as u16, (len - 1 - k) as u16);
+                        tx.batch
+                            == Batch {
+                                before,
+                                after,
+                                relayer,
+                            }
+                    }) && i + len <= self.queue.len();
+                if whole {
+                    i += if relayer.is_some() { len } else { 1 };
+                    continue;
+                }
+                let tx = &self.queue[i];
+                let nonce = cut.entry(tx.sender).or_insert(tx.nonce);
+                *nonce = tx.nonce.min(*nonce);
+                i += 1;
+            }
+            if cut.is_empty() {
+                return;
+            }
+            let pending = &mut self.pending;
+            self.queue.retain(|tx| match cut.get(&tx.sender) {
+                Some(nonce) if tx.nonce >= *nonce => {
+                    if let Some(p) = pending.get_mut(&tx.sender) {
+                        p.next = p.next.min(*nonce);
+                        p.owed = p.owed.saturating_sub(U256::from_be_bytes(tx.cost));
+                    }
+                    false
+                }
+                _ => true,
+            });
+        }
     }
 
     /// Whether the queued transactions already fill a block.
@@ -889,6 +1016,7 @@ mod tests {
                 batch: Batch {
                     before: i,
                     after: count - 1 - i,
+                    relayer: None,
                 },
                 fees: Fees { tip: fee, cap: fee },
                 ..from(sender, first + u64::from(i))
@@ -1400,6 +1528,7 @@ mod tests {
                 batch: Batch {
                     before: i,
                     after: count - 1 - i,
+                    relayer: None,
                 },
                 ..from(sender, nonce + u64::from(i))
             })
@@ -1454,5 +1583,90 @@ mod tests {
         assert_eq!(queued(&pool), [(2, 0), (2, 1), (2, 2), (2, 3)]);
         assert_eq!(pool.next_nonce(&[1; 20], 2), 2);
         assert_eq!(pool.next_nonce(&[2; 20], 0), 4);
+    }
+
+    /// The batch `relayer` signs for `senders`, each sending `nonce` and
+    /// offering `fee`.
+    fn relayed(relayer: u8, senders: &[u8], nonce: u64, fee: u128) -> Vec<(Tx, u64, U256)> {
+        let count = senders.len() as u16;
+        let member = |(i, sender): (usize, &u8)| Tx {
+            sender: [*sender; 20],
+            batch: Batch {
+                before: i as u16,
+                after: count - 1 - i as u16,
+                relayer: Some([relayer; 20]),
+            },
+            ..single(0, nonce, fee)
+        };
+        let txs = senders.iter().enumerate().map(member);
+        txs.map(|tx| (tx, 0, U256::from(100))).collect()
+    }
+
+    fn senders(pool: &Mempool) -> Vec<(u8, u64, u128)> {
+        let queued = pool.queue.iter();
+        queued.map(|t| (t.sender[0], t.nonce, t.fees.tip)).collect()
+    }
+
+    #[test]
+    fn a_relayer_replaces_its_queued_batch_whole() {
+        let mut pool = roomy();
+        let rich = U256::from(100);
+        assert!(pool.insert_relay(relayed(9, &[1, 2, 3], 0, 100)).is_ok());
+        // A sender does not replace its part of the batch, alone or first.
+        let relayed_one = Err(Refused::Relayed);
+        assert_eq!(pool.insert(single(1, 0, 200), 0, rich), relayed_one);
+        assert_eq!(
+            pool.insert_batch(priced(2, 0, 2, 200), 0, rich),
+            relayed_one
+        );
+        // Nor does another relayer, or the relayer for less than the bump.
+        assert_eq!(pool.insert_relay(relayed(8, &[1, 2], 0, 200)), relayed_one);
+        let want = Fees { tip: 110, cap: 110 };
+        let short = Err(Refused::Underpriced { want });
+        assert_eq!(pool.insert_relay(relayed(9, &[1, 2, 3], 0, 109)), short);
+        // A replacement that is refused leaves the batch as it was.
+        let mut poor = relayed(9, &[1, 2], 0, 110);
+        poor[1].2 = U256::ZERO;
+        let want = U256::from(1);
+        assert_eq!(pool.insert_relay(poor), Err(Refused::Funds { want }));
+        assert_eq!(senders(&pool), [(1, 0, 100), (2, 0, 100), (3, 0, 100)]);
+
+        // The replacement leaves sender 2 out and brings sender 4 in.
+        assert!(pool.insert_relay(relayed(9, &[1, 4, 3], 0, 110)).is_ok());
+        assert_eq!(senders(&pool), [(1, 0, 110), (4, 0, 110), (3, 0, 110)]);
+        assert_eq!(pool.replaced(), 3);
+        assert_eq!(pool.pending[&[2; 20]].owed, U256::ZERO);
+        assert_eq!(pool.pending[&[1; 20]].owed, U256::from(1));
+        // Sender 2 has nothing in the pool, and sends for itself.
+        assert!(pool.insert(single(2, 0, 1), 0, rich).is_ok());
+
+        // A batch with a transaction after it from one of its senders stays.
+        assert!(pool.insert(single(3, 1, 110), 0, rich).is_ok());
+        assert_eq!(pool.insert_relay(relayed(9, &[1, 4], 0, 200)), relayed_one);
+        // So does one in a lane block.
+        pool.seal(SystemTime::UNIX_EPOCH);
+        let sealed = Err(Refused::Sealed);
+        assert_eq!(pool.insert_relay(relayed(9, &[1, 4, 3], 0, 200)), sealed);
+    }
+
+    #[test]
+    fn a_relayed_batch_missing_a_sender_is_not_requeued() {
+        let mut pool = roomy();
+        let rich = U256::from(100);
+        assert!(pool.insert(single(1, 0, 1), 0, rich).is_ok());
+        pool.seal(SystemTime::UNIX_EPOCH);
+        pool.finalise(5);
+        let mut batch = relayed(9, &[1, 2], 1, 1);
+        batch[1].1 = 1;
+        assert!(pool.insert_relay(batch).is_ok());
+        assert!(pool.insert(single(2, 2, 1), 1, rich).is_ok());
+        assert!(pool.insert_relay(relayed(9, &[3, 4], 0, 1)).is_ok());
+        // Sender 1's nonce 0 did not run, so it starts again without the
+        // batch, which goes whole with what follows it from sender 2.
+        pool.executed(5, |_| 0);
+        assert_eq!(senders(&pool), [(1, 0, 1), (3, 0, 1), (4, 0, 1)]);
+        assert_eq!(pool.next_nonce(&[1; 20], 0), 1);
+        assert_eq!(pool.pending[&[2; 20]].owed, U256::ZERO);
+        assert_eq!(pool.next_nonce(&[2; 20], 1), 1);
     }
 }

@@ -538,6 +538,7 @@ impl Engine for Sequential {
                 outcomes.push(Outcome::Rejected(Refusal::GasLimitReached));
                 continue;
             }
+            evm.precompiles.begin_tx(tx);
             let outcome = match evm.transact(tx_env(tx)) {
                 Ok(outcome) => outcome,
                 Err(EVMError::Transaction(error)) => {

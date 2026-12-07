@@ -189,6 +189,7 @@ struct Evm2Provider<'a> {
     natives: &'a dyn Natives,
     env: &'a Env,
     balance_overflow: &'a Cell<bool>,
+    registry_tx: &'a Cell<bool>,
 }
 
 impl<'a> Evm2Provider<'a> {
@@ -197,12 +198,14 @@ impl<'a> Evm2Provider<'a> {
         natives: &'a dyn Natives,
         env: &'a Env,
         balance_overflow: &'a Cell<bool>,
+        registry_tx: &'a Cell<bool>,
     ) -> Self {
         Self {
             eth: Precompiles::base(spec),
             natives,
             env,
             balance_overflow,
+            registry_tx,
         }
     }
 
@@ -250,6 +253,8 @@ impl PrecompileProvider<BaseEvmTypes> for Evm2Provider<'_> {
         message: &Message<BaseEvmTypes>,
         gas: &mut GasTracker,
     ) -> Option<Result<PrecompileOutput, PrecompileError>> {
+        // The outermost call of a transaction is the first one it makes.
+        let registry_tx = self.registry_tx.take();
         let address = message.code_address;
         if !self.is_native(&address) {
             return PrecompileProvider::execute(&mut self.eth, evm, message, gas);
@@ -282,6 +287,7 @@ impl PrecompileProvider<BaseEvmTypes> for Evm2Provider<'_> {
             read_only,
             delegate_call,
             input: &input,
+            registry_tx,
             env: self.env,
         };
         let outcome = self.natives.run(&call, &mut state);
@@ -1001,12 +1007,14 @@ fn deferred_fee_registry(spec_id: Evm2SpecId) -> TxRegistry<BaseEvmTypes, TxResu
 
 /// An `evm2` instance over `db` that, unlike [`Evm2Sequential`]'s, leaves
 /// the coinbase tip unpaid, for engines that credit fees themselves.
-/// `balance_overflow` is set when a native call overflows a balance.
+/// `balance_overflow` is set when a native call overflows a balance. Set
+/// `registry_tx` to [`DecodedTx::is_registry`] before every transaction.
 pub fn deferred_fee_evm<'a>(
     env: &'a Env,
     db: impl Evm2Database + 'a,
     natives: &'a dyn Natives,
     balance_overflow: &'a Cell<bool>,
+    registry_tx: &'a Cell<bool>,
 ) -> Evm<'a, BaseEvmTypes> {
     let (exec_cfg, spec_id) = execution_config(env);
     Evm::new_with_execution_config(
@@ -1015,7 +1023,7 @@ pub fn deferred_fee_evm<'a>(
         block_env(env),
         deferred_fee_registry(spec_id),
         Db::new(db),
-        Evm2Provider::new(spec_id, natives, env, balance_overflow),
+        Evm2Provider::new(spec_id, natives, env, balance_overflow, registry_tx),
     )
 }
 
@@ -1032,7 +1040,8 @@ impl Engine for Evm2Sequential {
         let registry = ethereum_tx_registry::<BaseEvmTypes>(spec_id);
         let db = Db::new(StateDb { state, env });
         let balance_overflow = Cell::new(false);
-        let precompiles = Evm2Provider::new(spec_id, natives, env, &balance_overflow);
+        let registry_tx = Cell::new(false);
+        let precompiles = Evm2Provider::new(spec_id, natives, env, &balance_overflow, &registry_tx);
         let mut evm =
             Evm::new_with_execution_config(exec_cfg, spec_id, block, registry, db, precompiles);
 
@@ -1046,6 +1055,7 @@ impl Engine for Evm2Sequential {
             }
             let envelope = to_envelope(tx);
             let is_create = tx.to().is_none();
+            registry_tx.set(tx.is_registry());
             let executed = match evm.transact(&envelope) {
                 Ok(executed) => executed,
                 Err(err) => {

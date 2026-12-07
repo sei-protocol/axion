@@ -1004,8 +1004,6 @@ fn the_slh_dsa_profile_binds_rotates_both_ways_and_outlives_the_cutoff() {
     assert_eq!(chain.run(pq_transfer(me, &slh2, None, 6, other)), Ran::Ok);
 }
 
-/// Which of `txs` ran in the block of them that gave `output`: the others
-/// were refused as unauthorized.
 /// Why `output` refused each of `txs` as unauthorized, if it did.
 fn refused(txs: &[Vec<u8>], output: &BlockOutput) -> Vec<Option<&'static str>> {
     assert_eq!(output.receipts.len() + output.rejected.len(), txs.len());
@@ -1095,6 +1093,8 @@ fn a_block_verifies_only_the_bytes_it_has_counted() {
     assert_eq!(refused(&txs, &output), want);
 }
 
+/// Which of `txs` ran in the block of them that gave `output`: the others
+/// were refused as unauthorized.
 fn ran(txs: &[Vec<u8>], output: &BlockOutput) -> Vec<bool> {
     assert_eq!(output.receipts.len() + output.rejected.len(), txs.len());
     for rejected in &output.rejected {
@@ -1605,4 +1605,53 @@ fn a_stranger_takes_no_place_in_a_relayed_batch() {
     let (batch, stray) = (pair(2, user[1], 3), pair(2, user[2], 0));
     let txs = vec![batch[0].clone(), stray[1].clone()];
     assert_eq!(ran(&txs, &chain.block(txs.clone())), [false; 2]);
+}
+
+#[test]
+fn a_relayed_batch_spends_its_bytes_only_once_they_are_verified() {
+    const FULL: Option<&str> = Some("MaxPQAuthBytesPerBlock reached");
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (relayer, other) = (address(&owner), address(&classical(9)));
+    let users: Vec<SigningKey> = (2..5).map(classical).collect();
+    let user: Vec<Address> = users.iter().map(address).collect();
+    let pair = |id: u64, second: usize, key: &Key| {
+        let senders = [(user[0], 1), (user[second], second as u64 % 2)];
+        relay(relayer, key, id, calls(&senders, other), &[1, 1])
+    };
+    let bytes = |txs: &[Vec<u8>]| -> u64 {
+        let bytes = |raw: &Vec<u8>| match Tx::decode(raw).unwrap() {
+            Tx::Auth(tx) => tx.auth_bytes(),
+            _ => unreachable!(),
+        };
+        txs.iter().map(bytes).sum()
+    };
+    // A block has room for one relayed batch of two and a transfer.
+    let lone = pq_transfer(relayer, &key, None, 1, other);
+    let room = bytes(&pair(0, 1, &key)) + bytes(std::slice::from_ref(&lone));
+    let mut chain = Chain::with(&Sequential, |params| {
+        params.max_auth_bytes_per_block = room;
+    });
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    let far = chain.height + 100;
+    for key in &users[..2] {
+        assert_eq!(
+            chain.run(grant(key, 0, leave(relayer, far, other))),
+            Ran::Ok
+        );
+    }
+    // A batch the relayer did not sign was read all the same, and leaves
+    // no room for the one it did.
+    let txs = [pair(0, 1, &pq(ML_DSA_87, 7)), pair(1, 1, &key)].concat();
+    let why = refused(&txs, &chain.block(txs.clone()));
+    assert!(why[0].is_some() && why[0] == why[1]);
+    assert_eq!(why[2..], [FULL; 2]);
+    // One with a sender that gave the relayer no leave is refused before
+    // its signature is read, and spends nothing.
+    let txs = [pair(2, 2, &key), pair(1, 1, &key), vec![lone]].concat();
+    let why = refused(&txs, &chain.block(txs.clone()));
+    assert!(why[0].is_some() && why[1].is_some());
+    assert_eq!(why[2..], [None; 3]);
 }

@@ -1066,7 +1066,10 @@ impl<'a> TipVotes<'a> {
             if next.lane_id != cut.lane_id {
                 break;
             }
-            number += 1;
+            let Some(next_number) = number.checked_add(1) else {
+                bail!("a tip header block number overflowed");
+            };
+            number = next_number;
             let parent = next.parent_hash.as_deref();
             if next.block_number != Some(number) || parent != chain.last().map(|h| &h[..]) {
                 bail!("a tip header that does not extend its lane");
@@ -1079,7 +1082,7 @@ impl<'a> TipVotes<'a> {
         }
         let lane = c.members().iter().position(|other| other.key == m.key);
         let lane = lane.expect("a member of the committee");
-        let first = number + 1 - chain.len() as u64;
+        let first = number - (chain.len() as u64 - 1);
         let covers = |tips: &[Tip]| {
             let tip = &tips[lane];
             let at = tip.number.and_then(|n| n.checked_sub(first));

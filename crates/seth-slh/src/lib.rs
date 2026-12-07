@@ -6,24 +6,27 @@
 //!
 //! [`Signer`] is the SLH-DSA-SHAKE-192f key a node signs with. It signs with
 //! the RustCrypto `slh-dsa` library unless `SETH_SLH_SIGN_THREADS` asks for
-//! threads. Both crates are unaudited, and neither wipes a secret after use.
+//! threads. Both crates are unaudited. A [`Key`] wipes its secret seeds when
+//! it is dropped, and signing wipes the WOTS+ chain values it keeps, but not
+//! the other values it derives from the secret seed.
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use shake::{ExtendableOutput, Shake256, Update};
 use slh_dsa::Shake192f;
+use zeroize::Zeroizing;
 
 /// A SHAKE parameter set of FIPS 205 Table 2, with `lg_w` 4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Params {
-    pub name: &'static str,
-    pub n: usize,
-    pub h: usize,
-    pub d: usize,
-    pub a: usize,
-    pub k: usize,
-    pub m: usize,
+    name: &'static str,
+    n: usize,
+    h: usize,
+    d: usize,
+    a: usize,
+    k: usize,
+    m: usize,
 }
 
 pub const SHAKE_192F: Params = Params::new("SLH-DSA-SHAKE-192f", 24, 66, 22, 8, 33, 42);
@@ -106,11 +109,22 @@ impl Adrs {
     }
 }
 
+/// The `n` bytes that one call of `F`, `H`, `T_l` or `PRF` gives.
+struct Node([u8; 32], usize);
+
+impl std::ops::Deref for Node {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0[..self.1]
+    }
+}
+
 /// A private key and the public key it signs under.
 pub struct Key {
     params: Params,
-    sk_seed: Vec<u8>,
-    sk_prf: Vec<u8>,
+    sk_seed: Zeroizing<Vec<u8>>,
+    sk_prf: Zeroizing<Vec<u8>>,
     pk_seed: Vec<u8>,
     pk_root: Vec<u8>,
     /// SHAKE256 with the public seed absorbed, which starts `F`, `H`, `T_l`
@@ -124,16 +138,28 @@ enum Part {
     Fors(Vec<u8>, Vec<u8>),
     /// One XMSS leaf, and every value of its chains when it is the leaf that
     /// signs.
-    Leaf(Vec<u8>, Option<Vec<u8>>),
+    Leaf(Vec<u8>, Option<Zeroizing<Vec<u8>>>),
 }
 
 impl Key {
     /// The key of FIPS 205 Algorithm 18 for the three seeds, each `n` bytes.
+    ///
+    /// # Panics
+    ///
+    /// When a seed is not `n` bytes.
     pub fn generate(params: Params, sk_seed: &[u8], sk_prf: &[u8], pk_seed: &[u8]) -> Self {
+        assert!(
+            [sk_seed, sk_prf, pk_seed]
+                .iter()
+                .all(|s| s.len() == params.n),
+            "{} takes {}-byte seeds",
+            params.name,
+            params.n
+        );
         let mut key = Self {
             params,
-            sk_seed: sk_seed.to_vec(),
-            sk_prf: sk_prf.to_vec(),
+            sk_seed: Zeroizing::new(sk_seed.to_vec()),
+            sk_prf: Zeroizing::new(sk_prf.to_vec()),
             pk_seed: pk_seed.to_vec(),
             pk_root: Vec::new(),
             seeded: Shake256::default().chain(pk_seed),
@@ -152,8 +178,8 @@ impl Key {
         let n = params.n;
         (sk.len() == 4 * n).then(|| Self {
             params,
-            sk_seed: sk[..n].to_vec(),
-            sk_prf: sk[n..2 * n].to_vec(),
+            sk_seed: Zeroizing::new(sk[..n].to_vec()),
+            sk_prf: Zeroizing::new(sk[n..2 * n].to_vec()),
             pk_seed: sk[2 * n..3 * n].to_vec(),
             pk_root: sk[3 * n..].to_vec(),
             seeded: Shake256::default().chain(&sk[2 * n..3 * n]),
@@ -171,25 +197,25 @@ impl Key {
     }
 
     /// `F`, `H` and `T_l` over `msg`, and `PRF` over the secret seed.
-    fn f(&self, adrs: Adrs, msg: &[u8]) -> Vec<u8> {
-        let mut out = vec![0; self.params.n];
+    fn f(&self, adrs: Adrs, msg: &[u8]) -> Node {
+        let mut out = Node([0; 32], self.params.n);
         let mut h = self.seeded.clone();
         h.update(&adrs.0);
         h.update(msg);
-        h.finalize_xof_into(&mut out);
+        h.finalize_xof_into(&mut out.0[..out.1]);
         out
     }
 
-    fn prf(&self, adrs: Adrs) -> Vec<u8> {
+    fn prf(&self, adrs: Adrs) -> Node {
         self.f(adrs, &self.sk_seed)
     }
 
     /// The WOTS+ public key of key pair `i` in the tree of `adrs`, and with
     /// `keep` the sixteen values of each of its chains.
-    fn leaf(&self, adrs: Adrs, i: u32, keep: bool) -> (Vec<u8>, Option<Vec<u8>>) {
+    fn leaf(&self, adrs: Adrs, i: u32, keep: bool) -> (Vec<u8>, Option<Zeroizing<Vec<u8>>>) {
         let (n, len) = (self.params.n, self.params.len());
         let mut ends = Vec::with_capacity(len * n);
-        let mut chains = keep.then(|| Vec::with_capacity(len * W * n));
+        let mut chains = keep.then(|| Zeroizing::new(Vec::with_capacity(len * W * n)));
         for chain in 0..len as u32 {
             let mut x = self.prf(adrs.of(WOTS_PRF, i).at(chain, 0));
             for step in 0..W as u32 - 1 {
@@ -203,7 +229,7 @@ impl Key {
             }
             ends.extend_from_slice(&x);
         }
-        (self.f(adrs.of(WOTS_PK, i), &ends), chains)
+        (self.f(adrs.of(WOTS_PK, i), &ends).to_vec(), chains)
     }
 
     /// The authentication path of leaf `idx` and the root of the tree with
@@ -216,11 +242,11 @@ impl Key {
             let sibling = (idx >> z) ^ 1;
             auth.extend_from_slice(&level[sibling * n..(sibling + 1) * n]);
             z += 1;
-            level = level
-                .chunks(2 * n)
-                .enumerate()
-                .flat_map(|(j, pair)| self.f(adrs.at(z, (first >> z) + j as u32), pair))
-                .collect();
+            let mut above = Vec::with_capacity(level.len() / 2);
+            for (j, pair) in level.chunks(2 * n).enumerate() {
+                above.extend_from_slice(&self.f(adrs.at(z, (first >> z) + j as u32), pair));
+            }
+            level = above;
         }
         (auth, level)
     }
@@ -230,20 +256,22 @@ impl Key {
         let first = (i << self.params.a) as u32;
         let secret = |j: u32| self.prf(adrs.of(FORS_PRF, key_pair).at(0, first + j));
         let tree = adrs.of(FORS_TREE, key_pair);
-        let leaves = (0..1u32 << self.params.a)
-            .flat_map(|j| self.f(tree.at(0, first + j), &secret(j)))
-            .collect();
+        let mut leaves = Vec::with_capacity(self.params.n << self.params.a);
+        for j in 0..1u32 << self.params.a {
+            leaves.extend_from_slice(&self.f(tree.at(0, first + j), &secret(j)));
+        }
         let (auth, root) = self.tree(tree, first, leaves, idx);
-        Part::Fors([secret(idx as u32), auth].concat(), root)
+        Part::Fors([&secret(idx as u32)[..], &auth].concat(), root)
     }
 
     /// Signs `msg`, the message of Algorithm 19 with no added randomness, on
-    /// at most `threads` threads, the caller's among them.
+    /// at most `threads` threads, the caller's among them, and never more than
+    /// [`MAX_SIGN_THREADS`].
     pub fn sign_internal(&self, msg: &[u8], threads: usize) -> Vec<u8> {
         let p = self.params;
         let (n, hp) = (p.n, p.hp());
         let mut r = vec![0; n];
-        self.hash(&[&self.sk_prf, &self.pk_seed, msg], &mut r);
+        self.hash(&[&self.sk_prf[..], &self.pk_seed, msg], &mut r);
         let mut digest = vec![0; p.m];
         self.hash(&[&r, &self.pk_seed, &self.pk_root, msg], &mut digest);
         let md = (p.k * p.a).div_ceil(8);
@@ -292,7 +320,7 @@ impl Key {
             sig.extend_from_slice(opening);
             roots.extend_from_slice(root);
         }
-        let mut root = self.f(fors_adrs.of(FORS_ROOTS, idx_leaf), &roots);
+        let mut root = self.f(fors_adrs.of(FORS_ROOTS, idx_leaf), &roots).to_vec();
         for (j, (adrs, signer)) in layers.iter().enumerate() {
             let mut leaves = Vec::with_capacity(per_layer * n);
             let mut chains = &[][..];
@@ -302,7 +330,7 @@ impl Key {
                 };
                 leaves.extend_from_slice(pk);
                 if let Some(kept) = kept {
-                    chains = kept;
+                    chains = &kept[..];
                 }
             }
             for (chain, step) in wots_steps(&root, n).into_iter().enumerate() {
@@ -349,9 +377,10 @@ fn base_2b(x: &[u8], b: usize, out: usize) -> Vec<usize> {
 }
 
 /// Runs `tasks` tasks on at most `threads` threads, the caller's among them,
-/// and returns what each produced, in order.
+/// and never more than [`MAX_SIGN_THREADS`], and returns what each produced,
+/// in order.
 fn in_parallel<T: Send>(tasks: usize, threads: usize, run: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let threads = threads.clamp(1, tasks.max(1));
+    let threads = threads.clamp(1, tasks.clamp(1, MAX_SIGN_THREADS));
     if threads == 1 {
         return (0..tasks).map(run).collect();
     }
@@ -398,7 +427,9 @@ pub fn sign_threads() -> usize {
 
 /// An SLH-DSA-SHAKE-192f private key. Its signature does not depend on how
 /// many threads it signs on.
-pub enum Signer {
+pub struct Signer(Inner);
+
+enum Inner {
     Library(Box<slh_dsa::SigningKey<Shake192f>>),
     Threaded(Box<Key>, usize),
 }
@@ -412,35 +443,35 @@ impl Signer {
     /// The key of the three seeds that signs on `threads` threads, or with
     /// the library when `threads` is 0.
     pub fn on(sk_seed: &[u8; 24], sk_prf: &[u8; 24], pk_seed: &[u8; 24], threads: usize) -> Self {
-        match threads {
-            0 => Self::Library(Box::new(slh_dsa::SigningKey::slh_keygen_internal(
+        Self(match threads {
+            0 => Inner::Library(Box::new(slh_dsa::SigningKey::slh_keygen_internal(
                 sk_seed, sk_prf, pk_seed,
             ))),
-            _ => Self::Threaded(
+            _ => Inner::Threaded(
                 Box::new(Key::generate(SHAKE_192F, sk_seed, sk_prf, pk_seed)),
                 threads.min(MAX_SIGN_THREADS),
             ),
-        }
+        })
     }
 
     pub fn public(&self) -> Vec<u8> {
-        match self {
-            Self::Library(sk) => {
+        match &self.0 {
+            Inner::Library(sk) => {
                 let vk: &slh_dsa::VerifyingKey<Shake192f> = (**sk).as_ref();
                 vk.to_vec()
             }
-            Self::Threaded(key, _) => key.public(),
+            Inner::Threaded(key, _) => key.public(),
         }
     }
 
     /// Signs `msg` under the empty context, deterministically.
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
-        match self {
-            Self::Library(sk) => sk
+        match &self.0 {
+            Inner::Library(sk) => sk
                 .try_sign_with_context(msg, &[], None)
                 .expect("the context is empty")
                 .to_vec(),
-            Self::Threaded(key, threads) => key.sign(msg, *threads),
+            Inner::Threaded(key, threads) => key.sign(msg, *threads),
         }
     }
 }
@@ -467,7 +498,7 @@ mod tests {
         for msg in [&b""[..], b"a road", &[7; 300]] {
             let (public, want) = library::<P>(n, msg);
             assert_eq!(key.public(), public, "{}", params.name);
-            for threads in [1, 3, 8] {
+            for threads in [1, 3, 8, 64] {
                 assert!(
                     key.sign(msg, threads) == want,
                     "{} on {threads}",
@@ -491,10 +522,19 @@ mod tests {
     fn a_signer_signs_the_same_with_and_without_threads() {
         let (a, b, c) = ([1; 24], [2; 24], [3; 24]);
         let (library, threaded) = (Signer::on(&a, &b, &c, 0), Signer::on(&a, &b, &c, 4));
-        assert!(matches!(library, Signer::Library(_)));
-        assert!(matches!(Signer::on(&a, &b, &c, 99), Signer::Threaded(_, 8)));
+        assert!(matches!(library.0, Inner::Library(_)));
+        assert!(matches!(
+            Signer::on(&a, &b, &c, 99).0,
+            Inner::Threaded(_, 8)
+        ));
         assert_eq!(threaded.public(), library.public());
         assert!(threaded.sign(b"a road") == library.sign(b"a road"));
+    }
+
+    #[test]
+    #[should_panic(expected = "SLH-DSA-SHAKE-192f takes 24-byte seeds")]
+    fn a_key_refuses_a_short_seed() {
+        Key::generate(SHAKE_192F, &[], &[2; 24], &[3; 24]);
     }
 
     /// Slow: the small parameter sets sign in seconds.

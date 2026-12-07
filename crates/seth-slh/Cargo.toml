@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 shake = "=0.1.0"
 slh-dsa = "=0.2.0"
+zeroize = "=1.9.0"
 
 [dev-dependencies]
 sha2.workspace = true

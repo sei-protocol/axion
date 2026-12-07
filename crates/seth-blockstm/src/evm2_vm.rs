@@ -29,15 +29,23 @@ use crate::{
 pub(crate) fn with_worker<R>(block: &Block<'_>, f: impl FnOnce(&mut dyn Worker) -> R) -> R {
     let view = View::default();
     let balance_overflow = Cell::new(false);
+    let registry_tx = Cell::new(false);
     let db = MemoryDb {
         memory: &block.memory,
         env: block.env,
         view: &view,
     };
     let mut worker = Evm2Worker {
-        evm: deferred_fee_evm(block.env, db, block.natives, &balance_overflow),
+        evm: deferred_fee_evm(
+            block.env,
+            db,
+            block.natives,
+            &balance_overflow,
+            &registry_tx,
+        ),
         view: &view,
         balance_overflow: &balance_overflow,
+        registry_tx: &registry_tx,
     };
     f(&mut worker)
 }
@@ -53,6 +61,7 @@ struct Evm2Worker<'a> {
     evm: Evm<'a, BaseEvmTypes>,
     view: &'a View,
     balance_overflow: &'a Cell<bool>,
+    registry_tx: &'a Cell<bool>,
 }
 
 impl Worker for Evm2Worker<'_> {
@@ -68,6 +77,7 @@ impl Worker for Evm2Worker<'_> {
         self.view.tx.set(tx);
         self.view.reads.borrow_mut().clear();
         self.balance_overflow.set(false);
+        self.registry_tx.set(decoded.is_registry());
         // Reads cached for another transaction may be stale for this one.
         // Code is keyed by its hash, so it stays.
         let cache = &mut self.evm.overlay_db_mut().cache;

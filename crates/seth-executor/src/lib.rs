@@ -1187,6 +1187,9 @@ pub fn admit_decoded(
 /// in parallel and a binding takes effect in the block after the one that
 /// writes it. The registry itself checks a `SetPQKeyTx` or
 /// `CreatePQAccountTx` again as it runs.
+///
+/// `MaxPQAuthBytesPerBlock` bounds the signature bytes the block verifies,
+/// whether or not they verify: a refusal that verified nothing uses none.
 fn unauthorized(
     env: &Env,
     txs: &[DecodedTx],
@@ -1214,28 +1217,51 @@ fn unauthorized(
             Some(_) => {}
         }
     }
-    let verdicts: Vec<_> = units
+    // Three passes, so that a unit's signatures are verified only once its
+    // bytes are counted, and the bytes of a failed signature stay counted:
+    // what verifies no signature, in parallel; the budget, in block order;
+    // the signatures of what fits, in parallel.
+    let members: Vec<Vec<&DecodedTx>> = units
+        .iter()
+        .map(|unit| unit.iter().map(|&i| &txs[i]).collect())
+        .collect();
+    let checks: Vec<_> = members
         .par_iter()
-        .map(|unit| {
-            let members: Vec<&DecodedTx> = unit.iter().map(|&i| &txs[i]).collect();
-            if seth_evm_tx::batch_len(&members) == members.len() {
-                seth_evm_tx::authorize_batch(&members, &params, env.number, slot)
-            } else {
-                seth_evm_tx::authorize(members[0], &params, env.number, slot)
+        .map(|members| {
+            if seth_evm_tx::batch_len(members) != members.len() {
+                return seth_evm_tx::check(members[0], &params, env.number, slot);
             }
+            // A batch whose first nonce is spent is not whole: it cannot be
+            // included again for what its bytes cost a block.
+            let sender = state.account_without_code(Address::from(members[0].sender))?;
+            if members[0].nonce() < sender.map_or(0, |account| account.nonce) {
+                return Ok(Err("batched transaction below its sender's nonce"));
+            }
+            seth_evm_tx::check_batch(members, &params, env.number, slot)
         })
         .collect();
     let mut budget = params.max_auth_bytes_per_block;
+    let mut fits = Vec::with_capacity(units.len());
+    for check in checks {
+        fits.push(match check.map_err(EngineError::State)? {
+            Err(why) => Err(why),
+            Ok(checked) if checked.auth_bytes() > budget => Err("MaxPQAuthBytesPerBlock reached"),
+            Ok(checked) => {
+                budget -= checked.auth_bytes();
+                Ok(checked)
+            }
+        });
+    }
+    let verdicts: Vec<_> = fits
+        .par_iter()
+        .map(|fit| match fit {
+            Ok(checked) => checked.verify(slot).map(Result::err),
+            Err(why) => Ok(Some(*why)),
+        })
+        .collect();
     let mut refused = vec![None; txs.len()];
     for (verdict, unit) in verdicts.into_iter().zip(units) {
-        let why = match verdict.map_err(EngineError::State)? {
-            Err(why) => Some(why),
-            Ok(bytes) if bytes > budget => Some("MaxPQAuthBytesPerBlock reached"),
-            Ok(bytes) => {
-                budget -= bytes;
-                None
-            }
-        };
+        let why = verdict.map_err(EngineError::State)?;
         for i in unit {
             refused[i] = why;
         }

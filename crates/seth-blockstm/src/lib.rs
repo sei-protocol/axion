@@ -346,6 +346,7 @@ impl Block<'_> {
         let db = evm.ctx.journaled_state.db_mut();
         db.tx = tx;
         db.reads.clear();
+        evm.precompiles.begin_tx(decoded);
         evm.ctx.set_tx(tx_env(decoded));
         let result =
             NoReward::<_, EVMError<MemoryError, InvalidTransaction>, _>::default().run(evm);

@@ -1931,6 +1931,16 @@ fn a_relayed_batch_spends_its_bytes_only_once_they_are_verified() {
     let why = refused(&txs, &chain.block(txs.clone()));
     assert!(why[0].is_some() && why[1].is_some());
     assert_eq!(why[2..], [None; 3]);
+    // One the block's order left nothing of is no batch of the block, and
+    // spends nothing.
+    let next = |id: u64| {
+        let senders = [(user[0], 2), (user[1], 2)];
+        relay(relayer, &key, id, calls(&senders, other), &[1, 1])
+    };
+    let lone = pq_transfer(relayer, &key, None, 2, other);
+    let txs = [next(3), vec![lone]].concat();
+    let output = chain.road(txs.clone(), &next(4));
+    assert_eq!(refused(&txs, &output), [None; 3]);
 }
 
 #[test]
@@ -1970,4 +1980,36 @@ fn a_chain_sip5_is_not_active_on_has_no_transaction_of_its_types() {
     assert_eq!(chain.run(txs.remove(0)), Ran::Ok);
     let output = chain.block(txs);
     assert_eq!((output.receipts.len(), output.rejected.len()), (3, 0));
+}
+
+#[test]
+fn a_grant_pays_for_the_storage_it_reads_and_writes() {
+    // The registry's parameters and the four words of the grant, read cold.
+    const READ: u64 = (11 + 4) * 2_100;
+    let mut chain = Chain::new();
+    let (user, other) = (classical(2), address(&classical(9)));
+    let terms = leave(address(&classical(1)), chain.height + 100, other);
+    let mut nonce = 0;
+    let mut used = |to: Address, input: Vec<u8>| {
+        let output = chain.block(vec![call(&user, nonce, to, 0, input)]);
+        nonce += 1;
+        (output.receipts[0].status, output.receipts[0].gas_used)
+    };
+    let input = [&[0xE0][..], &terms.terms()].concat();
+    // What the transaction pays before the call: less than its floor.
+    let intrinsic = 21_000
+        + input
+            .iter()
+            .map(|&b| if b == 0 { 4 } else { 16 })
+            .sum::<u64>();
+    assert!(used(other, input.clone()).1 > intrinsic);
+    // Four new words, then the version alone changes.
+    let first = (true, intrinsic + READ + 4 * seth_engine::SSTORE_SET);
+    assert_eq!(used(REGISTRY, input.clone()), first);
+    assert_eq!(
+        used(REGISTRY, input),
+        (true, intrinsic + READ + 2_900 + 300)
+    );
+    // One that is malformed has read them all the same.
+    assert_eq!(used(REGISTRY, vec![0xE0]), (false, 21_016 + READ));
 }

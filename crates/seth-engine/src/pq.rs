@@ -74,19 +74,7 @@ impl Natives for Registry<'_> {
         if address != REGISTRY || !self.active() {
             return self.inner.required_gas(address, input);
         }
-        match Tx::decode(input) {
-            Ok(Tx::SetKey(tx)) => {
-                payer_gas(tx.payer_alg_id, &tx.payer_pq_signature)
-                    + gas::verify(tx.alg_id)
-                    + gas::BINDING_READ
-                    + signature_gas(&tx.auth_pq_signature)
-                    + ecdsa_gas(&tx.auth_classical_signature)
-            }
-            Ok(Tx::Create(tx)) => {
-                payer_gas(tx.payer_alg_id, &tx.payer_pq_signature) + gas::verify(tx.alg_id)
-            }
-            _ => 0,
-        }
+        0
     }
 
     fn max_input(&self, address: Address) -> usize {
@@ -103,18 +91,42 @@ impl Natives for Registry<'_> {
         if call.delegate_call || call.read_only {
             return NativeOutcome::Halt("the registry takes plain calls only".into());
         }
-        let params = ok(Params::read(|slot| Ok(state.storage(REGISTRY, slot))));
         let done = match call.input.first() {
-            Some(&GOVERN) => govern(call, state, params),
-            Some(&GRANT) => grant(call, state),
+            Some(&GOVERN) => {
+                let params = ok(Params::read(|slot| Ok(state.storage(REGISTRY, slot))));
+                govern(call, state, params)
+            }
+            Some(&GRANT) => {
+                let _ = ok(Params::read(|slot| Ok(state.storage(REGISTRY, slot))));
+                grant(call, state)
+            }
             // A payer signs for one transaction. Its bytes in any other call
             // would run again, at any depth, as often as the caller likes.
             _ if !call.registry_tx => {
-                return NativeOutcome::Halt("not a registry transaction".into())
+                return NativeOutcome::Halt("not a registry transaction".into());
             }
             _ => match Tx::decode(call.input) {
-                Ok(Tx::SetKey(tx)) => set_key(call, state, &params, &tx),
-                Ok(Tx::Create(tx)) => create(call, state, &params, &tx),
+                Ok(Tx::SetKey(tx)) => {
+                    let required = payer_gas(tx.payer_alg_id, &tx.payer_pq_signature)
+                        + gas::verify(tx.alg_id)
+                        + gas::BINDING_READ
+                        + signature_gas(&tx.auth_pq_signature)
+                        + ecdsa_gas(&tx.auth_classical_signature);
+                    if state.use_gas(required) == Some(false) {
+                        return NativeOutcome::Halt("out of gas".into());
+                    }
+                    let params = ok(Params::read(|slot| Ok(state.storage(REGISTRY, slot))));
+                    set_key(call, state, &params, &tx)
+                }
+                Ok(Tx::Create(tx)) => {
+                    let required =
+                        payer_gas(tx.payer_alg_id, &tx.payer_pq_signature) + gas::verify(tx.alg_id);
+                    if state.use_gas(required) == Some(false) {
+                        return NativeOutcome::Halt("out of gas".into());
+                    }
+                    let params = ok(Params::read(|slot| Ok(state.storage(REGISTRY, slot))));
+                    create(call, state, &params, &tx)
+                }
                 _ => return NativeOutcome::Halt("not a registry transaction".into()),
             },
         };

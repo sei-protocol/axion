@@ -24,6 +24,7 @@ seth-ordering = { path = "../seth-ordering" }
 seth-p2p = { path = "../seth-p2p" }
 seth-rpc = { path = "../seth-rpc" }
 seth-state-layout = { path = "../seth-state-layout" }
+seth-state-sync = { path = "../seth-state-sync" }
 seth-validator = { path = "../seth-validator" }
 seth-wal = { path = "../seth-wal" }
 tar = "=0.4.45"

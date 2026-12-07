@@ -1539,6 +1539,14 @@ fn a_relayer_signs_once_for_the_senders_that_granted_it_and_no_others() {
     let road = vec![batch[0].clone()];
     let output = chain.road(road.clone(), &stray[1..]);
     assert_eq!(ran(&road, &output), [false]);
+    // Two left out for one place leave it to neither, whichever comes
+    // first, though one of them is the member the relayer signed.
+    let other_call = [(user[1], 6), (user[2], 5)];
+    let rival = relayed(17, &other_call, other, &[3, 1]);
+    for both in [[&batch[1], &rival[1]], [&rival[1], &batch[1]]] {
+        let output = chain.road(road.clone(), &both.map(Vec::clone));
+        assert_eq!(ran(&road, &output), [false]);
+    }
 
     let mut txs = vec![transfer(&users[2], 4, other)];
     txs.extend(pair(18, [6, 4]));

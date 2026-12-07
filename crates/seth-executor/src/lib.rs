@@ -1209,9 +1209,10 @@ fn unauthorized(
     let relayed = |tx: &&DecodedTx| seth_evm_tx::batch_of(tx).is_some_and(|batch| batch.3);
     let all: Vec<&DecodedTx> = txs.iter().chain(left_out).collect();
     let mut batches: HashMap<_, Vec<usize>> = HashMap::new();
-    // A transaction left out stands only where its batch has none yet, so
-    // a copy, or another at its index, is not counted. Nor is a relayed
-    // one whose sender gave its relayer no leave: it stands alone, and
+    // A transaction left out stands only at an index the block has none
+    // for. Its copies are one, and two that differ leave the batch with no
+    // one member there, in whatever order they come: it is not whole. A
+    // relayed one whose sender gave its relayer no leave stands alone, and
     // takes no place in a batch that is whole without it.
     let member = |(i, tx): (usize, &&DecodedTx)| match seth_evm_tx::batch_of(tx) {
         Some(batch) if batch.3 => seth_evm_tx::relay_member(tx, &params, env.number, slot)
@@ -1223,7 +1224,14 @@ fn unauthorized(
     let mut counted = HashSet::new();
     for (i, (tx, batch)) in all.iter().zip(&members).enumerate() {
         if let Some(batch) = *batch {
-            if counted.insert((batch, seth_evm_tx::relay_index(tx))) || i < txs.len() {
+            let at = (batch, seth_evm_tx::relay_index(tx));
+            let stands = if i < txs.len() {
+                counted.insert((at, None));
+                true
+            } else {
+                !counted.contains(&(at, None)) && counted.insert((at, Some(tx.hash)))
+            };
+            if stands {
                 batches.entry(batch).or_default().push(i);
             }
         }

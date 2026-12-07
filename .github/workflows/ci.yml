@@ -30,7 +30,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: sei-protocol/specs
-          ref: 69a738bb18a34f34cacd85f7fc9449d702615e01
+          ref: 081f30e80887dafb176d7745dabc38b3f0f2ee2a
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
 
@@ -189,7 +189,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: sei-protocol/specs
-          ref: 69a738bb18a34f34cacd85f7fc9449d702615e01
+          ref: 081f30e80887dafb176d7745dabc38b3f0f2ee2a
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
 

@@ -80,8 +80,9 @@ pub fn create_address(create_pop_message: &[u8; 32], i: u64) -> Address {
 }
 
 /// Whether deterministic registration and assigned creation must skip
-/// `address`: PIN, the precompile and native range below `0x10000` plus the
-/// registry itself. Networks with other native addresses add them here.
+/// `address`: PIN, the precompile and native range below `0x1000000` (17
+/// leading zero bytes) plus the registry itself. Networks with other native
+/// addresses add them here.
 pub fn reserved(address: Address) -> bool {
     address[..17].iter().all(|b| *b == 0)
 }

@@ -5010,6 +5010,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "seth-slh"
+version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
+ "shake",
+ "slh-dsa",
+ "zeroize",
+]
+
+[[package]]
 name = "seth-state-layout"
 version = "0.1.0"
 dependencies = [

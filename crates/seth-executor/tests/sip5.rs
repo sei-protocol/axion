@@ -1,11 +1,16 @@
 //! SIP-5 conformance: each test is one case of the suite the SIP's "Test
 //! Requirements" name, run through block execution.
 
-use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+use std::num::NonZeroUsize;
+
+use alloy_consensus::{SignableTransaction, TxEip1559, TxEip7702, TxEnvelope};
 use alloy_eips::eip2718::Encodable2718;
+use alloy_eips::eip7702::Authorization;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use k256::ecdsa::SigningKey;
 use revm::state::AccountInfo;
+use seth_blockstm::{BlockStm, Interpreter};
+use seth_engine::{Engine, Evm2Sequential, Sequential};
 use seth_executor::{
     execute_block_over, BlockOutput, ChainSpec, FlatState, NoNatives, Refusal, SpecId,
 };
@@ -29,6 +34,7 @@ const ADMIN: u8 = 0xAD;
 struct Chain {
     state: FlatState,
     height: u64,
+    engine: &'static dyn Engine,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -78,6 +84,10 @@ fn fees(nonce: u64, gas_limit: u64) -> Fees {
 
 impl Chain {
     fn new() -> Self {
+        Self::on(&Sequential)
+    }
+
+    fn on(engine: &'static dyn Engine) -> Self {
         let mut params = Params::genesis(0, NO_CUTOFF);
         params.admin = address(&classical(ADMIN));
         let words = params
@@ -86,7 +96,11 @@ impl Chain {
             .map(|(slot, word)| (slot.to_be_bytes(), word.to_be_bytes()));
         let registry = REGISTRY.into_array();
         let state = FlatState::with_account(0, registry, U256::ZERO, 1, Vec::new(), words).unwrap();
-        Self { state, height: 10 }
+        Self {
+            state,
+            height: 10,
+            engine,
+        }
     }
 
     /// Executes one block of `txs` and moves to the next height.
@@ -123,9 +137,8 @@ impl Chain {
             spec: SpecId::AMSTERDAM,
         };
         self.height += 1;
-        let engine = seth_engine::Sequential;
         execute_block_over(
-            &engine,
+            self.engine,
             &NoNatives,
             &mut self.state,
             &absent,
@@ -174,10 +187,22 @@ impl Chain {
 
 /// A classical EIP-1559 call from `key`.
 fn call(key: &SigningKey, nonce: u64, to: Address, value: u64, input: Vec<u8>) -> Vec<u8> {
+    call_with(key, nonce, 1_000_000, to, value, input)
+}
+
+/// [`call`] with a gas limit of `gas`.
+fn call_with(
+    key: &SigningKey,
+    nonce: u64,
+    gas: u64,
+    to: Address,
+    value: u64,
+    input: Vec<u8>,
+) -> Vec<u8> {
     let tx = TxEip1559 {
         chain_id: CHAIN_ID,
         nonce,
-        gas_limit: 1_000_000,
+        gas_limit: gas,
         max_fee_per_gas: 10,
         to: TxKind::Call(to),
         value: U256::from(value),
@@ -602,6 +627,124 @@ fn a_sponsor_creates_a_funded_pq_account() {
         (chain.binding(target), chain.balance(target)),
         (None, U256::ZERO)
     );
+}
+
+/// Gas enough for the registry to run any transaction.
+const GAS: u64 = 16_700_000;
+
+/// Code that passes its input and value on to the registry and reverts when
+/// the registry fails.
+fn forwarder() -> Vec<u8> {
+    let mut code = vec![0x36, 0x5f, 0x5f, 0x37, 0x5f, 0x5f, 0x36, 0x5f, 0x34, 0x73];
+    code.extend_from_slice(REGISTRY.as_slice());
+    code.extend_from_slice(&[0x5a, 0xf1, 0x60, 0x26, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00]);
+    code
+}
+
+/// A call from `key` to itself, which it delegates to `code` in the same
+/// transaction.
+fn delegated(key: &SigningKey, nonce: u64, code: Address, value: u64, input: Vec<u8>) -> Vec<u8> {
+    let authorization = Authorization {
+        chain_id: U256::from(CHAIN_ID),
+        address: code,
+        nonce: nonce + 1,
+    };
+    let sig = ecdsa(key, authorization.signature_hash());
+    let signature = Signature::from_bytes_and_parity(&sig[1..], sig[0] == 1);
+    let tx = TxEip7702 {
+        chain_id: CHAIN_ID,
+        nonce,
+        gas_limit: GAS,
+        max_fee_per_gas: 10,
+        max_priority_fee_per_gas: 0,
+        to: address(key),
+        value: U256::from(value),
+        access_list: Default::default(),
+        input: input.into(),
+        authorization_list: vec![authorization.into_signed(signature)],
+    };
+    let sig = ecdsa(key, tx.signature_hash());
+    let signature = Signature::from_bytes_and_parity(&sig[1..], sig[0] == 1);
+    let mut raw = Vec::new();
+    TxEnvelope::from(tx.into_signed(signature)).encode_2718(&mut raw);
+    raw
+}
+
+#[test]
+fn the_registry_runs_a_transaction_only_as_that_transaction() {
+    let plain = |nonce, value, input| call_with(&classical(1), nonce, GAS, REGISTRY, value, input);
+    let stm = BlockStm {
+        workers: NonZeroUsize::new(4).unwrap(),
+        min_txs: 0,
+        min_gas: 0,
+        interpreter: Interpreter::Revm,
+    };
+    let stm: &'static BlockStm = Box::leak(Box::new(stm));
+    let stm2: &'static BlockStm = Box::leak(Box::new(BlockStm {
+        interpreter: Interpreter::Evm2,
+        ..*stm
+    }));
+    for engine in [
+        &Sequential as &'static dyn Engine,
+        &Evm2Sequential,
+        stm,
+        stm2,
+    ] {
+        let mut chain = Chain::on(engine);
+        let (sponsor, key) = (classical(1), pq(ML_DSA_87, 7));
+        let payer = address(&sponsor);
+        let tx = create(&sponsor, 0, &key, 1, 5_000_000);
+        let (pop, raw) = (tx.pop_message().0, tx.encode());
+        assert_eq!(chain.run(raw.clone()), Ran::Ok);
+        assert!(chain.binding(create_address(&pop, 0)).is_some());
+
+        // The payer signed for one account. Its transaction's bytes in a
+        // plain call, with the same value, make no second one.
+        let output = chain.block(vec![plain(1, 5_000_000, raw.clone())]);
+        let receipt = &output.receipts[0];
+        assert_eq!((receipt.status, receipt.gas_used), (false, GAS));
+        assert_eq!(chain.binding(create_address(&pop, 1)), None);
+        assert_eq!(chain.balance(REGISTRY), U256::ZERO);
+
+        // Nor does a transaction that was never run, or a binding.
+        let unrun = create(&sponsor, 2, &key, 2, 0);
+        assert_eq!(chain.run(plain(2, 0, unrun.encode())), Ran::Reverted);
+        assert_eq!(
+            chain.binding(create_address(&unrun.pop_message().0, 0)),
+            None
+        );
+        let bind = Bind::own(&sponsor, 3, &key, chain.height).tx();
+        assert_eq!(chain.run(plain(3, 0, bind)), Ran::Reverted);
+        assert_eq!(chain.binding(payer), None);
+
+        // Nor through code the payer delegates to, which calls as the payer.
+        let mut init = vec![0x60, 0x28, 0x80, 0x60, 0x09, 0x5f, 0x39, 0x5f, 0xf3];
+        init.extend(forwarder());
+        let deploy = TxEip1559 {
+            chain_id: CHAIN_ID,
+            nonce: 4,
+            gas_limit: 1_000_000,
+            max_fee_per_gas: 10,
+            to: TxKind::Create,
+            input: init.into(),
+            ..Default::default()
+        };
+        let sig = ecdsa(&sponsor, deploy.signature_hash());
+        let signature = Signature::from_bytes_and_parity(&sig[1..], sig[0] == 1);
+        let mut deploy_raw = Vec::new();
+        TxEnvelope::from(deploy.into_signed(signature)).encode_2718(&mut deploy_raw);
+        assert_eq!(chain.run(deploy_raw), Ran::Ok);
+        let code = payer.create(4);
+        assert_eq!(
+            chain.run(delegated(&sponsor, 5, code, 5_000_000, raw)),
+            Ran::Reverted
+        );
+        assert_eq!(chain.binding(create_address(&pop, 1)), None);
+
+        // The transaction itself still runs after all of that.
+        let again = create(&sponsor, 7, &key, 3, 1);
+        assert_eq!(chain.run(again.encode()), Ran::Ok);
+    }
 }
 
 #[test]

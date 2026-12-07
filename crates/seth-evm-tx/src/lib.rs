@@ -537,6 +537,12 @@ impl DecodedTx {
         }
     }
 
+    /// Whether this is a `SetPQKeyTx` or a `CreatePQAccountTx`, which the
+    /// engines run as a call to the registry carrying its bytes.
+    pub fn is_registry(&self) -> bool {
+        matches!(self.pq.as_deref(), Some(PqTx::SetKey(_) | PqTx::Create(_)))
+    }
+
     /// The EIP-2718 transaction type byte (0 for legacy).
     pub fn tx_type(&self) -> u8 {
         match self.pq.as_deref() {

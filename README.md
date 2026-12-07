@@ -20,11 +20,11 @@ The binary is `target/release/seth-follow`. The same binary runs a follower and 
 
 ### Run a local validator network
 
-The script below starts a committee of four validators on your machine. First it makes a validator key and a node key for each member, in the key file format that sei-tendermint uses. Then it writes the committee file (`autobahn.json`) and a minimal genesis file, and starts the four validators in the background. The script runs in a subshell: it stops at the first error, for example if `localnet` already exists, and its `umask 077` keeps the private keys readable only by you without changing your shell. The committee and genesis files stay readable by all, so the Docker image below can read them. You need OpenSSL 3 and `xxd`.
+The script below starts a committee of four validators on your machine. First it makes a validator key and a node key for each member, in the key file format that sei-tendermint uses. Then it writes the committee file (`autobahn.json`) and a minimal genesis file, and starts the four validators in the background. The script runs in a subshell: it stops if a setup step fails, for example if `localnet` already exists, and its `umask 077` keeps the private keys readable only by you without changing your shell. The committee and genesis files stay readable by all, so the Docker image below can read them. You need OpenSSL 3 and `xxd`.
 
 ```sh
 (
-set -e
+set -eo pipefail
 umask 077
 mkdir localnet
 cd localnet
@@ -62,26 +62,25 @@ curl -s -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' http://127.0.0.1:8550
 ```
 
-Without `evm_alloc` in `autobahn.json`, every account reads as holding 2^200 wei, as on giga-testnet-0, so any key can send transactions. To start from set balances instead, put `"evm_alloc": {"0x<address>": "0x<wei>"}` in `autobahn.json` before the validators first start: edit the `echo` line that writes it, or remove `localnet` and run the script again. Then only the listed accounts hold funds, and every other account starts empty. To stop the four validators, run `kill $(cat localnet/validators.pid)`. To start again from nothing, stop them and remove `localnet`.
+Without `evm_alloc` in `autobahn.json`, every account reads as holding 2^200 wei, as on giga-testnet-0, so any key can send transactions. To start from set balances instead, add `"evm_alloc": {"0x<address>": "0x<wei>"}` to the `echo` line that writes `autobahn.json` before the validators first start. If the network already runs, stop it and remove `localnet` first. Then only the listed accounts hold funds, and every other account starts empty. To stop the four validators, run `kill $(cat localnet/validators.pid)`. To start again from nothing, stop them and remove `localnet`.
 
 ### Follow a network
 
 A follower gets each road from the validators in `autobahn.json` and executes it. Then it compares its app hash with the one the committee signed, and it stops at the first difference. To follow the local network above, run this from the Seth checkout:
 
 ```sh
-cd localnet
-../target/release/seth-follow autobahn.json --genesis genesis.json --data follower \
-  --rpc 127.0.0.1:8545 --metrics 127.0.0.1:9464
+(cd localnet && ../target/release/seth-follow autobahn.json --genesis genesis.json --data follower \
+  --rpc 127.0.0.1:8545 --metrics 127.0.0.1:9464)
 ```
 
-To follow a live Giga network, use that network's `autobahn.json` and genesis file. You can also run the follower from the Docker image, which contains only `seth-follow`. Run both commands in the directory that holds the network files, here `localnet`. The build reads the Seth checkout (`..`). Stop the follower above first, because both use port 9464.
+To follow a live Giga network, use that network's `autobahn.json` and genesis file. You can also run the follower from the Docker image, which contains only `seth-follow`. Run both commands from the Seth checkout. `--network host` lets the container reach validators on the host's loopback address, and works on Linux only. Stop the follower above first, because both use port 9464.
 
 ```sh
-docker build -t seth-follow ..
-docker run -v "$PWD/autobahn.json:/etc/seth/autobahn.json:ro" \
-  -v "$PWD/genesis.json:/etc/seth/genesis.json:ro" -v seth-follow:/data \
-  -p 9464:9464 seth-follow /etc/seth/autobahn.json --genesis /etc/seth/genesis.json \
-  --data /data --metrics 0.0.0.0:9464
+docker build -t seth-follow .
+docker run --network host -v "$PWD/localnet/autobahn.json:/etc/seth/autobahn.json:ro" \
+  -v "$PWD/localnet/genesis.json:/etc/seth/genesis.json:ro" -v seth-follow:/data \
+  seth-follow /etc/seth/autobahn.json --genesis /etc/seth/genesis.json \
+  --data /data --metrics 127.0.0.1:9464
 ```
 
 ### Single-node devnet
@@ -148,7 +147,7 @@ These flags apply to every node:
 | `--forward URL` | off | Sends `eth_sendRawTransaction` on to that JSON-RPC server. |
 | `--metrics host:port` | off | Serves Prometheus metrics and health probes. |
 | `--role validator\|rpc\|archive` | none | Checks that the flags fit the role and sets its history. Needs `--data`. |
-| `--history ROADS\|all\|none` | 4,320,000 roads | Block history to keep. A validator role keeps 1,024. Needs `--data`. Without the flag, a node refuses to open a longer history than its default. With it, a node drops the older roads, and `none` deletes the history already on disk. |
+| `--history ROADS\|all\|none` | 4,320,000 roads | Block history to keep. A validator role keeps 1,024. Needs `--data`. `all` keeps every road. With a number, the node prunes older roads as it records new ones. `none` deletes the history already on disk. Without the flag, the node refuses to open a history longer than its default. |
 | `--store redb\|changelog` | `redb` | State backend. |
 | `--snapshots DIR` | off | Writes a state snapshot every `--snapshot-every` roads (10,000). Needs `--data` and `--store redb`. |
 | `--import DUMP --app-hash HEX`, `--restore SNAPSHOT` | off | Starts from a sei-chain FlatKV dump or state sync snapshot. |

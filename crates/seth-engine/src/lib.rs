@@ -798,9 +798,8 @@ mod tests {
             };
             seth_evm_tx::decode(&tx.encode()).unwrap()
         };
-        let charged = initial_gas(&tx(10_000_000), env.spec)
-            .unwrap()
-            .initial_total_gas();
+        let gas = initial_gas(&tx(10_000_000), env.spec).unwrap();
+        let charged = gas.initial_total_gas().max(gas.floor_gas());
         assert!(charged > 2_000_000);
         assert_eq!(check_tx(&env, &tx(charged)), Ok(()));
         let short = tx(charged - 1);

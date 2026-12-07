@@ -359,14 +359,15 @@ impl<'a> Bind<'a> {
             auth_pq_signature: Bytes::new(),
             pop: Bytes::new(),
         };
-        match self.payer_pq {
-            Some(key) => tx.payer_pq_signature = key.sign(tx.message().as_slice()).into(),
-            None => tx.payer_classical_signature = ecdsa(self.payer, tx.message()),
-        }
         if let Some(key) = self.auth_classical {
             tx.auth_classical_signature = ecdsa(key, tx.binding_message());
         }
         tx.pop = self.new.sign(tx.pop_message().as_slice()).into();
+        // The payer signs last: its message covers the other signatures.
+        match self.payer_pq {
+            Some(key) => tx.payer_pq_signature = key.sign(tx.message().as_slice()).into(),
+            None => tx.payer_classical_signature = ecdsa(self.payer, tx.message()),
+        }
         tx.encode()
     }
 }
@@ -384,8 +385,8 @@ fn create(payer: &SigningKey, nonce: u64, new: &Key, salt: u8, value: u64) -> Cr
         payer_pq_signature: Bytes::new(),
         pop: Bytes::new(),
     };
-    tx.payer_classical_signature = ecdsa(payer, tx.message());
     tx.pop = new.sign(tx.pop_message().as_slice()).into();
+    tx.payer_classical_signature = ecdsa(payer, tx.message());
     tx
 }
 
@@ -486,6 +487,7 @@ fn a_binding_needs_proof_of_possession_and_the_targets_consent() {
     let mut forged = Tx::decode(&Bind::own(&owner, 0, &key, chain.height).tx()).unwrap();
     if let Tx::SetKey(tx) = &mut forged {
         tx.pop = pq(ML_DSA_87, 2).sign(tx.pop_message().as_slice()).into();
+        tx.payer_classical_signature = ecdsa(&owner, tx.message());
     }
     assert_eq!(chain.run(forged.encode()), Ran::Reverted);
     assert_eq!(chain.binding(address(&owner)), None);
@@ -699,6 +701,7 @@ fn a_sponsor_creates_a_funded_pq_account() {
     forged.pop = pq(ML_DSA_87, 8)
         .sign(forged.pop_message().as_slice())
         .into();
+    forged.payer_classical_signature = ecdsa(&sponsor, forged.message());
     let target = create_address(&forged.pop_message().0, 0);
     assert_eq!(chain.run(forged.encode()), Ran::Reverted);
     assert_eq!(
@@ -1119,13 +1122,15 @@ fn a_rejected_transaction_of_a_batch_pays_its_share_of_the_signature() {
     let batch = |nonce, shape: &dyn Fn(&mut PqAuthTx)| {
         let mut txs = pq_batch(me, &key, nonce, 3, other);
         shape(&mut txs[0]);
+        // The last declares less gas than its share: it owes no more.
+        txs[2].fees.gas_limit = txs[2].surcharge() - 1_000;
         assert!(seth_sip5::tx::sign_batch(&mut txs, |message| key.sign(message.as_slice())));
         txs
     };
     let encode = |txs: &[PqAuthTx]| txs.iter().map(PqAuthTx::encode).collect::<Vec<_>>();
     let shares = |txs: &[PqAuthTx]| {
-        let gas: u64 = txs[1..].iter().map(PqAuthTx::surcharge).sum();
-        U256::from(gas * BASE_FEE)
+        let gas = |tx: &PqAuthTx| tx.surcharge().min(tx.fees.gas_limit);
+        U256::from(txs[1..].iter().map(gas).sum::<u64>() * BASE_FEE)
     };
 
     // The first sends away what the second needs to be let in, and the
@@ -1170,6 +1175,31 @@ fn a_rejected_transaction_of_a_batch_pays_its_share_of_the_signature() {
         Ran::Rejected
     );
     assert_eq!(chain.balance(me), had);
+}
+
+#[test]
+fn a_payer_signs_for_the_signatures_its_transaction_carries() {
+    let mut chain = Chain::new();
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let had = chain.balance(address(&owner));
+    // Another proof of possession, or another target signature, is another
+    // transaction, which the payer did not sign: it is not charged for it.
+    let Tx::SetKey(bind) = Tx::decode(&Bind::own(&owner, 0, &key, chain.height + 5).tx()).unwrap()
+    else {
+        unreachable!()
+    };
+    let mut other = bind.clone();
+    other.pop = pq(ML_DSA_87, 2).sign(bind.pop_message().as_slice()).into();
+    assert_eq!(chain.run(other.encode()), Ran::Unauthorized);
+    let mut other = bind.clone();
+    other.auth_classical_signature = ecdsa(&classical(2), bind.binding_message());
+    assert_eq!(chain.run(other.encode()), Ran::Unauthorized);
+    let made = create(&owner, 0, &key, 1, 5);
+    let mut other = made.clone();
+    other.pop = pq(ML_DSA_87, 2).sign(made.pop_message().as_slice()).into();
+    assert_eq!(chain.run(other.encode()), Ran::Unauthorized);
+    assert_eq!(chain.balance(address(&owner)), had);
+    assert_eq!(chain.run(bind.encode()), Ran::Ok);
 }
 
 /// Which of `txs` ran in the block of them that gave `output`: the others
@@ -1803,6 +1833,18 @@ fn a_sender_of_a_relayed_batch_that_does_not_run_pays_its_share() {
     let now = balances(&chain);
     assert_eq!(now[1..4], had[1..4]);
     assert_eq!(now[4] - had[4], had[0] - now[0]);
+
+    // One left out owes no more gas than it declared.
+    let senders = [(user[0], 3), (user[1], 2), (user[2], 1)];
+    let mut txs = calls(&senders, other);
+    txs[2].fees.gas_limit = 10_000;
+    let txs = relay(relayer, &key, 2, txs, &[1; 3]);
+    let had = balances(&chain);
+    let output = chain.road(txs[..2].to_vec(), &txs[2..]);
+    assert_eq!((output.receipts.len(), output.rejected.len()), (2, 0));
+    let owed = U256::from(10_000 * BASE_FEE);
+    assert!(owed < share(&txs[2]));
+    assert_eq!(balances(&chain)[2], had[2] - owed);
 }
 
 #[test]

@@ -1321,10 +1321,11 @@ struct Authorization {
 }
 
 /// What the senders of `batches` owe for the transactions of theirs that
-/// `outcomes` rejected. One signature was verified for the whole batch, and
-/// the transactions that ran paid only their own share of it; a rejected
-/// one pays its share at the block's base fee. A batch none of which ran
-/// owes nothing: it moved no nonce, so any block could hold it again.
+/// `outcomes` rejected or the block's order left out. One signature was
+/// verified for the whole batch, and the transactions that ran paid only
+/// their own share of it; another pays its share at the block's base fee.
+/// A batch none of which ran owes nothing: it moved no nonce, so any block
+/// could hold it again.
 fn unpaid_shares(
     env: &Env,
     txs: &[DecodedTx],
@@ -1332,7 +1333,7 @@ fn unpaid_shares(
     outcomes: &[Outcome],
     batches: &[Vec<usize>],
 ) -> Vec<(Address, U256)> {
-    let rejected = |i: usize| matches!(outcomes.get(i), Some(Outcome::Rejected(_)));
+    let rejected = |i: usize| matches!(outcomes.get(i), None | Some(Outcome::Rejected(_)));
     let tx = |i: usize| txs.get(i).unwrap_or_else(|| &left_out[i - txs.len()]);
     let mut shares = Vec::new();
     for batch in batches {

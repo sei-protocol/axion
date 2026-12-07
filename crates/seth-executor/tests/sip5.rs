@@ -1723,6 +1723,68 @@ fn a_relayed_batch_is_refused_once_a_sender_has_spent_its_nonce() {
 }
 
 #[test]
+fn a_sender_of_a_relayed_batch_that_does_not_run_pays_its_share() {
+    const BASE_FEE: u64 = 7;
+    let mut chain = Chain::new();
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (relayer, other) = (address(&owner), address(&classical(9)));
+    let coinbase = Address::from([0xd2; 20]);
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    let users: Vec<SigningKey> = (2..5).map(classical).collect();
+    let user: Vec<Address> = users.iter().map(address).collect();
+    let far = chain.height + 100;
+    for key in &users {
+        assert_eq!(
+            chain.run(grant(key, 0, leave(relayer, far, other))),
+            Ran::Ok
+        );
+    }
+    let batch = |id: u64, nonces: [u64; 3]| {
+        let senders: Vec<_> = user.iter().copied().zip(nonces).collect();
+        relay(relayer, &key, id, calls(&senders, other), &[1; 3])
+    };
+    let share = |raw: &Vec<u8>| match Tx::decode(raw).unwrap() {
+        Tx::Auth(tx) => U256::from(tx.surcharge() * BASE_FEE),
+        _ => unreachable!(),
+    };
+    let balances = |chain: &Chain| -> Vec<U256> {
+        let of = |a: &Address| chain.balance(*a);
+        user.iter().chain([&relayer, &coinbase]).map(of).collect()
+    };
+
+    // The first runs. The second spent its nonce earlier in the block, and
+    // the block's order left the third out: each owes its own share, and
+    // neither the relayer nor the one that ran owes theirs.
+    let txs = batch(0, [1; 3]);
+    let spend = call(&users[1], 1, other, 0, Vec::new());
+    let had = balances(&chain);
+    let output = chain.road(vec![spend, txs[0].clone(), txs[1].clone()], &txs[2..]);
+    assert_eq!((output.receipts.len(), output.rejected.len()), (2, 1));
+    let fee = |i: usize| U256::from(output.receipts[i].gas_used * BASE_FEE);
+    let now = balances(&chain);
+    assert_eq!(now[0], had[0] - fee(1) - U256::from(1));
+    assert_eq!(now[1], had[1] - fee(0) - share(&txs[1]));
+    assert_eq!(now[2], had[2] - share(&txs[2]));
+    assert_eq!(now[3], had[3]);
+    let shares = share(&txs[1]) + share(&txs[2]);
+    assert_eq!(now[4], had[4] + fee(0) + fee(1) + shares);
+    assert_eq!(output.gas_used, output.receipts[1].cumulative_gas_used);
+
+    // A batch none of which runs owes nothing.
+    let txs = batch(1, [2, 2, 1]);
+    let spend = call(&users[0], 2, other, 0, Vec::new());
+    let had = balances(&chain);
+    let output = chain.road(vec![spend, txs[0].clone()], &txs[1..]);
+    assert_eq!((output.receipts.len(), output.rejected.len()), (1, 1));
+    let now = balances(&chain);
+    assert_eq!(now[1..4], had[1..4]);
+    assert_eq!(now[4] - had[4], had[0] - now[0]);
+}
+
+#[test]
 fn a_relayed_batch_spends_its_bytes_only_once_they_are_verified() {
     const FULL: Option<&str> = Some("MaxPQAuthBytesPerBlock reached");
     let (owner, key) = (classical(1), pq(ML_DSA_87, 1));

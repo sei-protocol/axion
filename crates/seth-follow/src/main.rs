@@ -3542,7 +3542,7 @@ mod tests {
                                 batch: Default::default(),
                                 fees: Default::default(),
                             };
-                            let _ = node.submit(tx, 0, U256::ZERO, 0);
+                            let _ = node.submit(tx, 0, U256::ZERO, 0, false);
                             tokio::time::sleep(Duration::from_millis(1)).await;
                         }
                     }
@@ -3871,7 +3871,7 @@ mod tests {
                     batch: Default::default(),
                     fees: Default::default(),
                 };
-                let _ = node.submit(tx, 0, U256::ZERO, 0);
+                let _ = node.submit(tx, 0, U256::ZERO, 0, false);
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
@@ -4465,10 +4465,13 @@ mod tests {
             batch: Default::default(),
             fees: Default::default(),
         };
-        assert_eq!(node.submit(tx(0), 0, U256::ZERO, next), Err(Refused::Stale));
+        assert_eq!(
+            node.submit(tx(0), 0, U256::ZERO, next, false),
+            Err(Refused::Stale)
+        );
         assert_eq!(node.pending_nonce(&[2; 20], 0, next), None);
         let (waiting, admitted) = node.mempool_counts();
-        assert_eq!(node.submit(tx(0), 0, U256::ZERO, next + 1), Ok(()));
+        assert_eq!(node.submit(tx(0), 0, U256::ZERO, next + 1, false), Ok(()));
         assert_eq!(node.mempool_counts(), (waiting + 1, admitted + 1));
         let rows = metrics::validator_rows(&node);
         let row = format!("seth_validator_admitted_total {}\n", admitted + 1);

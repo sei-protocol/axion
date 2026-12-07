@@ -1408,6 +1408,12 @@ pub fn plan_decoded(
     let params = Params::read(|slot| pre.storage(REGISTRY, slot));
     let active =
         params.map_err(|e| BlockError::Engine(EngineError::State(e)))? != Params::inactive();
+    // Until SIP-5 is active its transactions are of no type the chain has.
+    if let Some((index, tx)) = decoded.iter().enumerate().find(|(_, tx)| tx.pq.is_some()) {
+        if !active {
+            return Err(unsupported_type(index, tx));
+        }
+    }
     let natives: &dyn Natives = &Registry::new(natives, active);
     let begun = seth_engine::begin_block(&env, &pre, natives).map_err(BlockError::Engine)?;
     let start = Overlay {
@@ -1525,12 +1531,8 @@ fn validate_decoded(
             },
         ));
     }
-    if !matches!(tx.tx_type(), 0 | 1 | 2 | 4 | 0x70..=0x73) {
-        return Err(invalid(
-            index,
-            &tx,
-            InvalidTx::Decode(format!("unsupported transaction type {}", tx.tx_type())),
-        ));
+    if !matches!(tx.tx_type(), 0 | 1 | 2 | 4 | 0x70..=0x73 | 0x75) {
+        return Err(unsupported_type(index, &tx));
     }
     Ok(tx)
 }
@@ -1560,6 +1562,13 @@ fn check_fee_cap(tx: &DecodedTx, base_fee: u64) -> Result<(), BlockError> {
         ));
     }
     Ok(())
+}
+
+/// Why a block is not valid whose transaction `index` is `tx`, of a type the
+/// chain does not have.
+pub fn unsupported_type(index: usize, tx: &DecodedTx) -> BlockError {
+    let reason = format!("unsupported transaction type {}", tx.tx_type());
+    invalid(index, tx, InvalidTx::Decode(reason))
 }
 
 fn invalid(index: usize, tx: &DecodedTx, reason: InvalidTx) -> BlockError {

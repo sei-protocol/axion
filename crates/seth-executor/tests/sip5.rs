@@ -1608,6 +1608,55 @@ fn a_stranger_takes_no_place_in_a_relayed_batch() {
 }
 
 #[test]
+fn a_relayed_batch_is_refused_once_a_sender_has_spent_its_nonce() {
+    const STALE: Option<&str> = Some("batched transaction below its sender's nonce");
+    let mut chain = Chain::new();
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (relayer, other) = (address(&owner), address(&classical(9)));
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    let users: Vec<SigningKey> = (2..4).map(classical).collect();
+    let user: Vec<Address> = users.iter().map(address).collect();
+    let far = chain.height + 100;
+    for key in &users {
+        assert_eq!(
+            chain.run(grant(key, 0, leave(relayer, far, other))),
+            Ran::Ok
+        );
+    }
+    let pair = |id: u64, nonces: [u64; 2]| {
+        let senders = [(user[0], nonces[0]), (user[1], nonces[1])];
+        relay(relayer, &key, id, calls(&senders, other), &[1, 1])
+    };
+    // A sender that spends its nonce in the block of the batch only loses
+    // its own place: the batch is whole at the start of the block.
+    let batch = pair(0, [1, 1]);
+    let spend = call(&users[1], 1, other, 0, Vec::new());
+    let output = chain.block(vec![spend, batch[0].clone(), batch[1].clone()]);
+    assert_eq!(output.receipts.len(), 2);
+    let [rejected] = &output.rejected[..] else {
+        panic!("{:?}", output.rejected)
+    };
+    assert_eq!(rejected.hash, keccak256(&batch[1]).0);
+    assert!(!matches!(rejected.refusal, Refusal::Unauthorized(_)));
+    // The batch that ran is not read again, whole or with the ordering
+    // leaving the spent sender out.
+    assert_eq!(refused(&batch, &chain.block(batch.clone())), [STALE; 2]);
+    let output = chain.road(batch[1..].to_vec(), &batch[..1]);
+    assert_eq!(refused(&batch[1..], &output), [STALE]);
+    // Nor is one that a sender spent its nonce ahead of, in an earlier
+    // block: the sender that did not is refused with it.
+    let batch = pair(1, [2, 1]);
+    assert_eq!(refused(&batch, &chain.block(batch.clone())), [STALE; 2]);
+    let output = chain.road(batch[..1].to_vec(), &batch[1..]);
+    assert_eq!(refused(&batch[..1], &output), [STALE]);
+    let batch = pair(2, [2, 2]);
+    assert_eq!(ran(&batch, &chain.block(batch.clone())), [true; 2]);
+}
+
+#[test]
 fn a_relayed_batch_spends_its_bytes_only_once_they_are_verified() {
     const FULL: Option<&str> = Some("MaxPQAuthBytesPerBlock reached");
     let (owner, key) = (classical(1), pq(ML_DSA_87, 1));

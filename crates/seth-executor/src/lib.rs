@@ -1256,14 +1256,19 @@ fn unauthorized(
             if seth_evm_tx::batch_len(members) != members.len() {
                 return seth_evm_tx::check(members[0], &params, env.number, slot);
             }
-            if relayed(&members[0]) {
-                return seth_evm_tx::check_batch(members, &params, env.number, slot);
-            }
             // A batch whose first nonce is spent is not whole: it cannot be
-            // included again for what its bytes cost a block.
-            let sender = state.account_without_code(Address::from(members[0].sender))?;
-            if members[0].nonce() < sender.map_or(0, |account| account.nonce) {
-                return Ok(Err("batched transaction below its sender's nonce"));
+            // included again for what its bytes cost a block. Nor is a
+            // relayed one with any sender's nonce spent, left out or not.
+            let senders = if relayed(&members[0]) {
+                &members[..]
+            } else {
+                &members[..1]
+            };
+            for tx in senders {
+                let sender = state.account_without_code(Address::from(tx.sender))?;
+                if tx.nonce() < sender.map_or(0, |account| account.nonce) {
+                    return Ok(Err("batched transaction below its sender's nonce"));
+                }
             }
             seth_evm_tx::check_batch(members, &params, env.number, slot)
         })

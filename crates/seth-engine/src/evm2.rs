@@ -666,7 +666,7 @@ pub fn to_envelope(tx: &seth_evm_tx::DecodedTx) -> Recovered<TxEnvelope> {
             gas_limit: tx.gas_limit(),
             to,
             value: tx.value(),
-            access_list: tx.access_list().cloned().unwrap_or_default(),
+            access_list: tx.charged_access_list(),
             input,
         }),
         2 => TxEnvelope::Eip1559(TxEip1559 {
@@ -677,7 +677,7 @@ pub fn to_envelope(tx: &seth_evm_tx::DecodedTx) -> Recovered<TxEnvelope> {
             max_priority_fee_per_gas: tx.max_priority_fee_per_gas().unwrap_or(0),
             to,
             value: tx.value(),
-            access_list: tx.access_list().cloned().unwrap_or_default(),
+            access_list: tx.charged_access_list(),
             input,
         }),
         4 => TxEnvelope::Eip7702(LazyTxEip7702::from_recovered_authorizations(TxEip7702 {
@@ -688,7 +688,7 @@ pub fn to_envelope(tx: &seth_evm_tx::DecodedTx) -> Recovered<TxEnvelope> {
             max_priority_fee_per_gas: tx.max_priority_fee_per_gas().unwrap_or(0),
             to: tx.to().map(Address::from).unwrap_or(Address::ZERO),
             value: tx.value(),
-            access_list: tx.access_list().cloned().unwrap_or_default(),
+            access_list: tx.charged_access_list(),
             authorization_list: tx
                 .authorization_list()
                 .map(|a| a.to_vec())

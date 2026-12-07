@@ -88,8 +88,14 @@ impl Chain {
     }
 
     fn on(engine: &'static dyn Engine) -> Self {
+        Self::with(engine, |_| {})
+    }
+
+    /// A chain whose genesis parameters `set` changes.
+    fn with(engine: &'static dyn Engine, set: impl FnOnce(&mut Params)) -> Self {
         let mut params = Params::genesis(0, NO_CUTOFF);
         params.admin = address(&classical(ADMIN));
+        set(&mut params);
         let words = params
             .words()
             .into_iter()
@@ -941,6 +947,95 @@ fn the_slh_dsa_profile_binds_rotates_both_ways_and_outlives_the_cutoff() {
 
 /// Which of `txs` ran in the block of them that gave `output`: the others
 /// were refused as unauthorized.
+/// Why `output` refused each of `txs` as unauthorized, if it did.
+fn refused(txs: &[Vec<u8>], output: &BlockOutput) -> Vec<Option<&'static str>> {
+    assert_eq!(output.receipts.len() + output.rejected.len(), txs.len());
+    let why = |tx: &Vec<u8>| {
+        let hash = keccak256(tx).0;
+        let rejected = output.rejected.iter().find(|r| r.hash == hash)?;
+        match &rejected.refusal {
+            Refusal::Unauthorized(why) => Some(*why),
+            other => panic!("{other}"),
+        }
+    };
+    txs.iter().map(why).collect()
+}
+
+#[test]
+fn a_block_verifies_only_the_bytes_it_has_counted() {
+    const FULL: Option<&str> = Some("MaxPQAuthBytesPerBlock reached");
+    const UNSIGNED: Option<&str> = Some("signatures do not authorize the sender in its mode");
+    let keys: Vec<_> = (1..=3).map(|b| (classical(b), pq(ML_DSA_87, b))).collect();
+    let [a, b] = [0, 1].map(|i| address(&keys[i].0));
+    let lone = |i: usize, nonce| pq_transfer(address(&keys[i].0), &keys[i].1, None, nonce, a);
+    let bytes = |raw: &[u8]| match Tx::decode(raw).unwrap() {
+        Tx::Auth(tx) => tx.auth_bytes(),
+        _ => unreachable!(),
+    };
+    // Two lone transfers fit a block, and so does the one binding of each
+    // block below.
+    let each = bytes(&lone(0, 1));
+    let mut chain = Chain::with(&Sequential, |params| {
+        params.max_auth_bytes_per_block = 2 * each;
+    });
+    for (owner, key) in &keys {
+        let bind = Bind::own(owner, 0, key, chain.height).tx();
+        assert_eq!(chain.run(bind), Ran::Ok);
+    }
+    let encode = |txs: &[PqAuthTx]| txs.iter().map(PqAuthTx::encode).collect::<Vec<_>>();
+
+    // A signature that does not verify was read all the same: its bytes are
+    // spent, and the block has room for one more transfer, not two.
+    let forged = pq_transfer(a, &pq(ML_DSA_87, 9), None, 1, b);
+    let txs = vec![forged, lone(1, 1), lone(2, 1)];
+    let output = chain.block(txs.clone());
+    assert_eq!(refused(&txs, &output), [UNSIGNED, None, FULL]);
+    // So is a forged batch's, which counts every transaction of it.
+    let forged = encode(&pq_batch(a, &pq(ML_DSA_87, 9), 1, 2, b));
+    assert!(forged.iter().map(|tx| bytes(tx)).sum::<u64>() > each);
+    let txs = [forged, vec![lone(1, 2), lone(2, 1)]].concat();
+    let output = chain.block(txs.clone());
+    assert_eq!(refused(&txs, &output), [UNSIGNED, UNSIGNED, FULL, FULL]);
+
+    // What is refused before any signature is verified spends nothing:
+    // another algorithm than the binding's, a batch short of a transaction,
+    // and a whole batch below its sender's nonce, which verified once.
+    let other = pq_transfer(a, &pq(SLH_DSA_SHAKE_192F, 1), None, 1, b);
+    let short = encode(&pq_batch(a, &keys[0].1, 1, 3, b)[..2]);
+    let spent = encode(&pq_batch(b, &keys[1].1, 2, 2, a));
+    assert_eq!(refused(&spent, &chain.block(spent.clone())), [None; 2]);
+    let txs = [
+        vec![other],
+        short,
+        spent,
+        vec![lone(1, 4), lone(2, 1), lone(0, 1)],
+    ]
+    .concat();
+    let output = chain.block(txs.clone());
+    assert_eq!(
+        refused(&txs, &output),
+        [
+            Some("algorithm is not the binding's"),
+            Some("batched transaction outside its whole batch"),
+            Some("batched transaction outside its whole batch"),
+            Some("batched transaction below its sender's nonce"),
+            Some("batched transaction below its sender's nonce"),
+            None,
+            None,
+            FULL,
+        ]
+    );
+    // A unit that does not fit is not verified, and leaves the block's
+    // room to a later, smaller one.
+    let batch = encode(&pq_batch(a, &keys[0].1, 1, 200, b));
+    assert!(batch.iter().map(|tx| bytes(tx)).sum::<u64>() > 2 * each);
+    let txs = [batch, vec![lone(1, 5), lone(2, 2)]].concat();
+    let output = chain.block(txs.clone());
+    let mut want = vec![FULL; 200];
+    want.extend([None, None]);
+    assert_eq!(refused(&txs, &output), want);
+}
+
 fn ran(txs: &[Vec<u8>], output: &BlockOutput) -> Vec<bool> {
     assert_eq!(output.receipts.len() + output.rejected.len(), txs.len());
     for rejected in &output.rejected {

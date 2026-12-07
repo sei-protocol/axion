@@ -160,7 +160,7 @@ pub fn decode_with(
 /// Whether SIP-5 lets `tx` originate at `height` under `params`, reading
 /// the registry through `slot`: its sender's mode permits the signatures
 /// it carries and each verifies. `Ok(Ok(n))` permits it with `n`
-/// authentication bytes counted against the block; `Ok(Err(why))` refuses.
+/// authentication bytes; `Ok(Err(why))` refuses.
 ///
 /// PoC limit: a classical EIP-7702 transaction is refused whole when any
 /// tuple's authority is in a mode that forbids a classical authorization.
@@ -170,6 +170,22 @@ pub fn authorize<E>(
     height: u64,
     mut slot: impl FnMut(U256) -> Result<U256, E>,
 ) -> Result<Result<u64, &'static str>, E> {
+    let checked = match check(tx, params, height, &mut slot)? {
+        Ok(checked) => checked,
+        Err(why) => return Ok(Err(why)),
+    };
+    Ok(checked.verify(slot)?.map(|()| checked.auth_bytes()))
+}
+
+/// The first half of [`authorize`]: every check that verifies no signature.
+/// A block counts the authentication bytes of what passes, and only then
+/// has [`Checked::verify`] do the rest.
+pub fn check<'a, E>(
+    tx: &'a DecodedTx,
+    params: &Params,
+    height: u64,
+    mut slot: impl FnMut(U256) -> Result<U256, E>,
+) -> Result<Result<Checked<'a>, &'static str>, E> {
     let origin = Address::from(tx.sender);
     let binding = Binding::read(origin, &mut slot)?;
     let mode = Mode::at(params, binding.as_ref(), height);
@@ -186,7 +202,13 @@ pub fn authorize<E>(
                 return Ok(Err("an authority's mode refuses a classical tuple"));
             }
         }
-        return Ok(Ok(0));
+        return Ok(Ok(Checked {
+            origin,
+            binding,
+            mode,
+            signed: None,
+            auth_bytes: 0,
+        }));
     };
     if height < params.h_reg {
         return Ok(Err("SIP-5 transaction before H_reg"));
@@ -222,9 +244,7 @@ pub fn authorize<E>(
         // Only a `PQAuthTx` carries one signer's signatures and no others.
         tx: matches!(pq, PqTx::Auth(_)).then_some(B256::from(tx.hash)),
     };
-    Ok(signed
-        .authorized(origin, binding, mode, slot)?
-        .map(|()| pq.auth_bytes()))
+    Ok(signed.checked(origin, binding, mode, pq.auth_bytes()))
 }
 
 /// What an origin signed in a SIP-5 transaction, or in a batch of them.
@@ -236,28 +256,79 @@ struct Signed5<'a> {
     tx: Option<B256>,
 }
 
-impl Signed5<'_> {
-    fn authorized<E>(
-        &self,
+impl<'a> Signed5<'a> {
+    /// Whether `origin`, bound to `binding` and in `mode`, may sign with
+    /// this algorithm and this set of signatures at all.
+    fn checked(
+        self,
         origin: Address,
         binding: Option<Binding>,
         mode: Mode,
+        auth_bytes: u64,
+    ) -> Result<Checked<'a>, &'static str> {
+        if self.alg != binding.map_or(0, |b| b.alg) {
+            return Err("algorithm is not the binding's");
+        }
+        if !mode.permits_authorization(!self.classical.is_empty(), !self.signature.is_empty()) {
+            return Err(UNSIGNED);
+        }
+        Ok(Checked {
+            origin,
+            binding,
+            mode,
+            signed: Some(self),
+            auth_bytes,
+        })
+    }
+}
+
+const UNSIGNED: &str = "signatures do not authorize the sender in its mode";
+
+/// A transaction, or a whole batch of them, that [`check`] or
+/// [`check_batch`] passed.
+pub struct Checked<'a> {
+    origin: Address,
+    binding: Option<Binding>,
+    mode: Mode,
+    /// `None` for a classical transaction, which the decoder verified.
+    signed: Option<Signed5<'a>>,
+    auth_bytes: u64,
+}
+
+impl Checked<'_> {
+    /// The authentication bytes [`verify`](Self::verify) reads: none for a
+    /// classical transaction.
+    pub fn auth_bytes(&self) -> u64 {
+        self.auth_bytes
+    }
+
+    /// Whether every signature verifies, reading the origin's key through
+    /// `slot`.
+    pub fn verify<E>(
+        &self,
         mut slot: impl FnMut(U256) -> Result<U256, E>,
     ) -> Result<Result<(), &'static str>, E> {
-        if self.alg != binding.map_or(0, |b| b.alg) {
-            return Ok(Err("algorithm is not the binding's"));
-        }
-        let key = match &binding {
-            Some(binding) if !self.signature.is_empty() => binding.key(origin, &mut slot)?,
+        let Some(signed) = &self.signed else {
+            return Ok(Ok(()));
+        };
+        let key = match &self.binding {
+            Some(binding) if !signed.signature.is_empty() => binding.key(self.origin, &mut slot)?,
             _ => None,
         };
-        let bound = binding.as_ref().zip(key.as_ref().map(|key| key.as_slice()));
-        let (classical, signature) = (self.classical, self.signature);
-        let tx = self.tx.as_ref();
-        if !auth::authorized(mode, bound, origin, &self.message, classical, signature, tx) {
-            return Ok(Err("signatures do not authorize the sender in its mode"));
-        }
-        Ok(Ok(()))
+        let bound = self
+            .binding
+            .as_ref()
+            .zip(key.as_ref().map(|key| key.as_slice()));
+        let authorized = auth::authorized(
+            self.mode,
+            bound,
+            self.origin,
+            &signed.message,
+            signed.classical,
+            signed.signature,
+            signed.tx.as_ref(),
+        );
+        Ok(authorized.then_some(()).ok_or(UNSIGNED))
     }
 }
 
@@ -304,6 +375,21 @@ pub fn authorize_batch<E, T: Borrow<DecodedTx>>(
     height: u64,
     mut slot: impl FnMut(U256) -> Result<U256, E>,
 ) -> Result<Result<u64, &'static str>, E> {
+    let checked = match check_batch(txs, params, height, &mut slot)? {
+        Ok(checked) => checked,
+        Err(why) => return Ok(Err(why)),
+    };
+    Ok(checked.verify(slot)?.map(|()| checked.auth_bytes()))
+}
+
+/// [`check`] for the whole batch `txs`: the first half of
+/// [`authorize_batch`].
+pub fn check_batch<'a, E, T: Borrow<DecodedTx>>(
+    txs: &'a [T],
+    params: &Params,
+    height: u64,
+    mut slot: impl FnMut(U256) -> Result<U256, E>,
+) -> Result<Result<Checked<'a>, &'static str>, E> {
     let auths = txs.iter().map(|tx| match tx.borrow().pq.as_deref() {
         Some(PqTx::Auth(auth)) => Some(auth),
         _ => None,
@@ -331,9 +417,8 @@ pub fn authorize_batch<E, T: Borrow<DecodedTx>>(
         signature: &lead.pq_signature,
         tx: Some(B256::from(txs[0].borrow().hash)),
     };
-    Ok(signed
-        .authorized(origin, binding, mode, slot)?
-        .map(|()| auths.iter().map(|auth| auth.auth_bytes()).sum()))
+    let auth_bytes = auths.iter().map(|auth| auth.auth_bytes()).sum();
+    Ok(signed.checked(origin, binding, mode, auth_bytes))
 }
 
 fn is_pq(raw: &[u8]) -> bool {

@@ -80,15 +80,15 @@ docker run -v "$PWD/autobahn.json:/etc/seth/autobahn.json:ro" \
 
 ### Single-node devnet
 
-`seth-node` is a smaller devnet for trying contracts and tools. It has one node and no consensus. Each block, it orders its mempool by SIP-6 and executes it with Block-STM. It writes each block to `blocks.jsonl` in its data directory and replays that file when it restarts. It serves JSON-RPC over HTTP and WebSocket on `--rpc` (default `127.0.0.1:8545`) and `--ws` (default `127.0.0.1:8546`). State queries see only the latest block.
+`seth-node` is a smaller devnet for trying contracts and tools. It has one node and no consensus. Each block, it orders its mempool by SIP-6 and executes it with Block-STM. It writes each block to `blocks.jsonl` in its data directory and replays that file when it restarts. It serves JSON-RPC over HTTP and WebSocket on `--rpc` (default `127.0.0.1:8545`) and `--ws` (default `127.0.0.1:8546`). State queries see only the latest block. Run it from the Seth checkout. Stop the follower above first, because both use port 8545.
 
 ```sh
-cat > genesis.json <<'JSON'
+cat > devnet-genesis.json <<'JSON'
 {"chain_id": 713714, "gas_limit": 30000000, "alloc": [
   {"address": "0x1000000000000000000000000000000000000001", "balance": "1000000000000000000000"}
 ]}
 JSON
-cargo run --release -p seth-node -- --genesis genesis.json --data seth-data --block-time 500
+cargo run --release -p seth-node -- --genesis devnet-genesis.json --data devnet-data --block-time 500
 ```
 
 ## How Seth works
@@ -100,7 +100,7 @@ The [architecture overview](docs/ARCHITECTURE.md) explains the crates, threads, 
 3. Every node orders the road's transactions by SIP-6, executes them with Block-STM, and computes the state hash, the receipts hash and the app hash.
 4. Validators sign the app hash. A quorum of matching signatures is the road's AppQC. Every node checks its own app hash against the AppQC.
 
-The execution engine and the state store are behind interfaces, so you can replace them. Seth has three engines: sequential revm, sequential evm2, and Block-STM, which runs on either interpreter. Block-STM must always give the same result as sequential revm. By default `seth-follow` uses Block-STM on revm, and `--sequential` selects sequential revm. State is kept in redb by default; `--store changelog` keeps it in sharded append-only logs.
+The execution engine and the state store are behind interfaces, so you can replace them. Seth has three engines: sequential revm, sequential evm2, and Block-STM, which runs on either interpreter. Block-STM must always give the same result as sequential revm. By default `seth-follow` uses Block-STM on revm, and `--sequential` selects sequential revm. State is kept in redb by default; `--store changelog` keeps it in sharded append-only logs and holds every row in memory, so it needs enough RAM for the whole state.
 
 ## Crates
 

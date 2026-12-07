@@ -10,7 +10,7 @@ use std::num::NonZero;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process::ExitCode, thread};
 
@@ -43,7 +43,7 @@ use seth_p2p::handshake::handshake;
 use seth_p2p::mux::Mux;
 use seth_p2p::tcp;
 use seth_p2p::verify::{verify_app_qc, Committee, Member};
-use seth_rpc::{Admission as _, BlockRef, Head, Rpc};
+use seth_rpc::{Admission as _, BlockRef, Head, Lookup, Rpc};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc::{self, error::TryRecvError};
@@ -236,7 +236,7 @@ struct Chain {
     /// Records executed roads into the store's history.
     recorder: Option<Arc<Recorder>>,
     /// The recorded roads the RPC read last.
-    recent_roads: RecentRoads,
+    recent_roads: Arc<RecentRoads>,
     saved: u64,
     /// The checked road of the last finished save.
     saved_checked: u64,
@@ -1200,7 +1200,7 @@ impl seth_rpc::Chain for Chain {
             Some(head) if head.number == number => Some(BlockRef::Shared(head.clone())),
             _ => self
                 .recent(|recorder| recorder.road(number))
-                .or_else(|| self.history(|road| road.number == number, |store| store.road(number))),
+                .or_else(|| self.history(Named::Number(number))),
         }
     }
 
@@ -1221,14 +1221,32 @@ impl seth_rpc::Chain for Chain {
             .map_or(head, |first| first.min(head))
     }
 
+    fn lookup(&self, number: u64) -> Option<Lookup> {
+        match &self.head {
+            Some(head) if head.number == number => Some(Lookup::Held(head.clone())),
+            _ => self
+                .recent(|recorder| recorder.road(number))
+                .map(Lookup::from)
+                .or_else(|| self.history_later(Named::Number(number))),
+        }
+    }
+
+    fn lookup_by_hash(&self, hash: &[u8; 32]) -> Option<Lookup> {
+        match &self.head {
+            Some(head) if head.hash == *hash => Some(Lookup::Held(head.clone())),
+            _ => self
+                .recent(|recorder| recorder.road_by_hash(hash))
+                .map(Lookup::from)
+                .or_else(|| self.history_later(Named::Hash(*hash))),
+        }
+    }
+
     fn block_by_hash(&self, hash: &[u8; 32]) -> Option<BlockRef<'_>> {
         match &self.head {
             Some(head) if head.hash == *hash => Some(BlockRef::Shared(head.clone())),
             _ => self
                 .recent(|recorder| recorder.road_by_hash(hash))
-                .or_else(|| {
-                    self.history(|road| road.hash == *hash, |store| store.road_by_hash(hash))
-                }),
+                .or_else(|| self.history(Named::Hash(*hash))),
         }
     }
 
@@ -1354,48 +1372,115 @@ impl Chain {
         (road.number < self.next).then_some(BlockRef::Shared(road))
     }
 
-    /// A recorded road up to the head, the recent one `find` picks or else
-    /// the one `read` finds in the store. Roads past the head were recorded
-    /// before a restart that resumed from an earlier save.
-    fn history(
-        &self,
-        find: impl Fn(&Road) -> bool,
-        read: impl FnOnce(&dyn Store) -> storage::Result<Option<Road>>,
-    ) -> Option<BlockRef<'_>> {
-        // A kept road the store has pruned since is served no longer.
-        let kept = self.recent_roads.find(find);
-        if let Some(road) = kept.filter(|road| road.number >= seth_rpc::Chain::earliest(self)) {
-            METRICS.history_reads_kept.fetch_add(1, Relaxed);
-            return Some(BlockRef::Shared(road));
-        }
-        let road = read(self.store.as_deref()?).unwrap_or_else(fail_read)?;
-        if road.number >= self.next {
-            return None;
-        }
-        METRICS.history_reads_stored.fetch_add(1, Relaxed);
-        let road = Arc::new(road);
-        self.recent_roads.keep(road.clone());
+    /// The recorded road `named`, if it is up to the head. Roads past the
+    /// head were recorded before a restart that resumed from an earlier save.
+    fn history(&self, named: Named) -> Option<BlockRef<'_>> {
+        let road = self
+            .stored()?
+            .road(named, seth_rpc::Chain::earliest(self))?;
         Some(BlockRef::Shared(road))
+    }
+
+    /// As [`Chain::history`], read once the chain is let go.
+    fn history_later(&self, named: Named) -> Option<Lookup> {
+        let (stored, earliest) = (self.stored()?, seth_rpc::Chain::earliest(self));
+        let read = move || stored.road(named, earliest);
+        Some(Lookup::Stored(Box::new(read)))
+    }
+
+    /// The store's history up to the head, read without the chain.
+    fn stored(&self) -> Option<Stored> {
+        Some(Stored {
+            store: self.store.clone()?,
+            recent: self.recent_roads.clone(),
+            next: self.next,
+        })
+    }
+}
+
+/// What a read names a recorded road by.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Named {
+    Number(u64),
+    Hash([u8; 32]),
+}
+
+impl Named {
+    fn names(&self, road: &Road) -> bool {
+        match self {
+            Self::Number(number) => road.number == *number,
+            Self::Hash(hash) => road.hash == *hash,
+        }
+    }
+
+    fn read(&self, store: &dyn Store) -> storage::Result<Option<Road>> {
+        match self {
+            Self::Number(number) => store.road(*number),
+            Self::Hash(hash) => store.road_by_hash(hash),
+        }
+    }
+}
+
+/// The recorded roads below `next`, the chain's head when this was taken.
+struct Stored {
+    store: Arc<dyn Store>,
+    recent: Arc<RecentRoads>,
+    next: u64,
+}
+
+impl Stored {
+    /// The recent road `named` or else the one in the store, which readers
+    /// asking for it at once read and decode together.
+    fn road(&self, named: Named, earliest: u64) -> Option<Arc<Road>> {
+        // A kept road the store has pruned since is served no longer, nor
+        // is one another reader kept from above this head.
+        let held = |road: &Arc<Road>| (earliest..self.next).contains(&road.number);
+        if let Some(road) = self.recent.find(|road| named.names(road)) {
+            let road = Some(road).filter(held)?;
+            METRICS.history_reads_kept.fetch_add(1, Relaxed);
+            return Some(road);
+        }
+        let reading = self.recent.reading(named);
+        let road = reading.get_or_init(|| {
+            // Read by another since this one looked.
+            if let Some(road) = self.recent.find(|road| named.names(road)) {
+                return Some(road);
+            }
+            let road = Arc::new(named.read(&*self.store).unwrap_or_else(fail_read)?);
+            METRICS.history_reads_stored.fetch_add(1, Relaxed);
+            if road.number < self.next {
+                self.recent.keep(road.clone());
+            }
+            Some(road)
+        });
+        self.recent.read(named, &reading);
+        road.clone().filter(held)
     }
 }
 
 /// Recorded roads the RPC read last, so polling the same few roads decodes
-/// each once. Only RPC reads take its lock, and only to clone an `Arc`: the
+/// each once. Only RPC reads take its locks, and only to clone an `Arc`: the
 /// validator and execution never read the history through the chain.
 #[derive(Default)]
-struct RecentRoads(Mutex<VecDeque<Arc<Road>>>);
+struct RecentRoads {
+    kept: Mutex<VecDeque<Arc<Road>>>,
+    /// The roads being read from the store, each for all who wait for it.
+    reading: Mutex<HashMap<Named, Reading>>,
+}
+
+type Reading = Arc<OnceLock<Option<Arc<Road>>>>;
 
 /// The recorded roads [`RecentRoads`] keeps, the newest read.
 const RECENT_ROADS: usize = 16;
 
 impl RecentRoads {
     fn find(&self, find: impl Fn(&Road) -> bool) -> Option<Arc<Road>> {
-        let roads = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let roads = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         roads.iter().find(|road| find(road)).cloned()
     }
 
     fn keep(&self, road: Arc<Road>) {
-        let mut roads = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut roads = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         if roads.iter().any(|kept| kept.number == road.number) {
             return;
         }
@@ -1403,6 +1488,24 @@ impl RecentRoads {
             roads.pop_front();
         }
         roads.push_back(road);
+    }
+
+    /// The read of `named` in progress, or else a new one.
+    fn reading(&self, named: Named) -> Reading {
+        let mut reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        reading.entry(named).or_default().clone()
+    }
+
+    /// Forgets `read`, the finished read of `named`, as the road is now
+    /// kept. A read of `named` begun since is left for those waiting on it.
+    fn read(&self, named: Named, read: &Reading) {
+        let mut reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        if reading
+            .get(&named)
+            .is_some_and(|now| Arc::ptr_eq(now, read))
+        {
+            reading.remove(&named);
+        }
     }
 }
 
@@ -1893,7 +1996,7 @@ async fn run() -> std::result::Result<(), String> {
         signed: BTreeMap::new(),
         store: None,
         recorder: None,
-        recent_roads: RecentRoads::default(),
+        recent_roads: Arc::default(),
         saved: first_road - 1,
         saved_checked: first_road - 1,
         saving: None,
@@ -2987,7 +3090,79 @@ mod tests {
         recent.keep(Arc::new(road(5)));
         assert!(recent.find(|r| r.number == 1).is_none());
         assert_eq!(recent.find(|r| r.number == 2).map(|r| r.number), Some(2));
-        assert_eq!(recent.0.lock().unwrap().len(), RECENT_ROADS);
+        assert_eq!(recent.kept.lock().unwrap().len(), RECENT_ROADS);
+    }
+
+    #[test]
+    fn reads_a_stored_road_once_the_chain_is_let_go() {
+        use seth_rpc::Chain as _;
+
+        let dir = env::temp_dir().join(format!("seth-follow-later-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = RedbStore::open(&dir, Retention::ALL).unwrap();
+        // Road 12 was recorded before a restart that resumed at road 9.
+        let roads = [road(7), road(8), road(12)];
+        store.record(&shared(&roads), 0).unwrap();
+        let mut chain = chain();
+        chain.store = Some(Arc::new(store));
+        let reads = [
+            chain.lookup(8),
+            chain.lookup_by_hash(&roads[1].hash),
+            chain.lookup(12),
+        ];
+        let recent = chain.recent_roads.clone();
+        drop(chain);
+        assert!(recent.find(|_| true).is_none());
+        let [by_number, by_hash, past_head] = reads.map(|read| match read {
+            Some(Lookup::Stored(read)) => read(),
+            _ => panic!("not left for later"),
+        });
+        let by_number = by_number.unwrap();
+        assert_eq!(*by_number, roads[1]);
+        assert!(Arc::ptr_eq(&by_number, &by_hash.unwrap()));
+        assert!(past_head.is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn readers_of_a_stored_road_share_one_read() {
+        let dir = env::temp_dir().join(format!("seth-follow-shared-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = RedbStore::open(&dir, Retention::ALL).unwrap();
+        store.record(&shared(&[road(8)]), 0).unwrap();
+        let mut chain = chain();
+        chain.store = Some(Arc::new(store));
+        let stored = chain.stored().unwrap();
+        let start = std::sync::Barrier::new(8);
+        let read = || {
+            start.wait();
+            stored.road(Named::Number(8), 0).unwrap()
+        };
+        let roads: Vec<_> = thread::scope(|scope| {
+            let readers: Vec<_> = (0..8).map(|_| scope.spawn(read)).collect();
+            readers.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        assert!(roads.iter().all(|road| Arc::ptr_eq(road, &roads[0])));
+        assert!(stored.recent.reading.lock().unwrap().is_empty());
+        // Kept, yet pruned since or above the head of whoever asks.
+        assert!(stored.road(Named::Number(8), 9).is_none());
+        let behind = Stored { next: 8, ..stored };
+        assert!(behind.road(Named::Number(8), 0).is_none());
+        assert!(behind.road(Named::Hash(road(8).hash), 0).is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn forgets_only_its_own_finished_read() {
+        let recent = RecentRoads::default();
+        let first = recent.reading(Named::Number(8));
+        recent.read(Named::Number(8), &first);
+        let second = recent.reading(Named::Number(8));
+        assert!(!Arc::ptr_eq(&first, &second));
+        recent.read(Named::Number(8), &first);
+        assert!(Arc::ptr_eq(&second, &recent.reading(Named::Number(8))));
+        recent.read(Named::Number(8), &second);
+        assert!(recent.reading.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -3687,7 +3862,7 @@ mod tests {
             signed: BTreeMap::new(),
             store: None,
             recorder: None,
-            recent_roads: RecentRoads::default(),
+            recent_roads: Arc::default(),
             validator: None,
             routes: Arc::default(),
             published: Published::new(),

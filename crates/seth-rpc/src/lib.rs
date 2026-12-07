@@ -4,6 +4,7 @@
 
 mod calls;
 mod filters;
+mod receipts_body;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -202,6 +203,29 @@ impl BlockRef<'_> {
     }
 }
 
+/// A block a chain holds in memory, or the read of one it stored. The read
+/// needs the chain no longer, so it is made once the chain is let go and
+/// whatever extends the chain does not wait for it.
+pub enum Lookup {
+    Held(Arc<Block>),
+    Stored(Box<dyn FnOnce() -> Option<Arc<Block>> + Send>),
+}
+
+impl Lookup {
+    fn block(self) -> Option<Arc<Block>> {
+        match self {
+            Self::Held(block) => Some(block),
+            Self::Stored(read) => read(),
+        }
+    }
+}
+
+impl From<BlockRef<'_>> for Lookup {
+    fn from(block: BlockRef<'_>) -> Self {
+        Self::Held(block.into_shared())
+    }
+}
+
 impl From<Block> for BlockRef<'_> {
     fn from(block: Block) -> Self {
         Self::Shared(Arc::new(block))
@@ -227,6 +251,15 @@ pub trait Chain: Send + Sync + 'static {
         0
     }
     fn block_by_hash(&self, hash: &[u8; 32]) -> Option<BlockRef<'_>>;
+    /// As [`Chain::block`], leaving the read of a stored block for later.
+    fn lookup(&self, number: u64) -> Option<Lookup> {
+        self.block(number).map(Lookup::from)
+    }
+    /// As [`Chain::block_by_hash`], leaving the read of a stored block for
+    /// later.
+    fn lookup_by_hash(&self, hash: &[u8; 32]) -> Option<Lookup> {
+        self.block_by_hash(hash).map(Lookup::from)
+    }
     /// The block holding a transaction and its index in that block.
     fn transaction(&self, hash: &[u8; 32]) -> Option<(BlockRef<'_>, usize)>;
     /// Takes a raw transaction for inclusion and returns its hash.
@@ -494,7 +527,7 @@ pub async fn serve<C: Chain>(
     rpc: Arc<Rpc<C>>,
     addr: SocketAddr,
 ) -> std::io::Result<(SocketAddr, ServerHandle)> {
-    let module = module(rpc).map_err(std::io::Error::other)?;
+    let module = module(rpc.clone()).map_err(std::io::Error::other)?;
     let config = ServerConfig::builder()
         .set_id_provider(RandomStringIdProvider::new(16))
         .max_connections(MAX_CONNECTIONS)
@@ -503,9 +536,21 @@ pub async fn serve<C: Chain>(
         .set_batch_request_config(BatchRequestConfig::Limit(MAX_BATCH))
         .build();
     let calls = CALLS.get_or_init(|| Calls::new(module.method_names()));
-    let counted = RpcServiceBuilder::new().layer_fn(move |service| Counted { service, calls });
+    let connections = calls::Connections::default();
+    let layer = receipts_body::Layer {
+        rpc,
+        calls,
+        connections: connections.clone(),
+    };
+    let counted = RpcServiceBuilder::new().layer_fn(move |service| Counted {
+        service,
+        calls,
+        connections: connections.clone(),
+    });
+    let receipts = tower::ServiceBuilder::new().layer(layer);
     let server = Server::builder()
         .set_config(config)
+        .set_http_middleware(receipts)
         .set_rpc_middleware(counted)
         .build(addr)
         .await?;
@@ -813,15 +858,8 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
             read(rpc, move |chain| method(chain, &args))
         })?;
     }
-    module.register_async_method("eth_getBlockReceipts", |params, rpc, _| async move {
-        let args = args(&params);
-        let held = rpc.clone();
-        let Some(block) = read(rpc, move |chain| receipts_block(chain, &args)).await? else {
-            return Ok::<_, ErrorObjectOwned>(None);
-        };
-        tokio::task::spawn_blocking(move || Some(shared_receipts(&held, &block)))
-            .await
-            .map_err(|e| failed(e.to_string()))
+    module.register_async_method(receipts_body::METHOD, |params, rpc, _| {
+        block_receipts(rpc, args(&params))
     })?;
     module.register_async_method("eth_call", |params, rpc, _| simulate(rpc, params, eth_call))?;
     module.register_async_method("eth_estimateGas", |params, rpc, _| {
@@ -1067,21 +1105,38 @@ async fn read<C: Chain, T: Send + 'static>(
         .map_err(|e| failed(e.to_string()))?
 }
 
-/// The block `eth_getBlockReceipts` asks for, shared so that its receipts
-/// are encoded once the chain is released.
-fn receipts_block(
-    node: &dyn Chain,
-    args: &[Value],
-) -> Result<Option<Arc<Block>>, ErrorObjectOwned> {
-    let tag = arg(args, 0)?;
-    let block = match tag.as_str().filter(|tag| tag.len() == 66) {
-        Some(_) => node.block_by_hash(&hash(tag)?),
-        None => match tag.get("blockHash") {
-            Some(hash_value) => node.block_by_hash(&hash(hash_value)?),
-            None => held(node, block_number(node, tag)?)?,
-        },
+/// The receipts `eth_getBlockReceipts` answers with, if the block is held.
+async fn block_receipts<C: Chain>(
+    rpc: Arc<Rpc<C>>,
+    args: Vec<Value>,
+) -> Result<Option<Written>, ErrorObjectOwned> {
+    let held = rpc.clone();
+    let Some(block) = read(rpc, move |chain| receipts_block(chain, &args)).await? else {
+        return Ok(None);
     };
-    Ok(block.map(BlockRef::into_shared))
+    tokio::task::spawn_blocking(move || Some(shared_receipts(&held, &*block.block()?)))
+        .await
+        .map_err(|e| failed(e.to_string()))
+}
+
+/// The block `eth_getBlockReceipts` asks for, shared so that it is read
+/// if stored and its receipts are encoded once the chain is released.
+fn receipts_block(node: &dyn Chain, args: &[Value]) -> Result<Option<Lookup>, ErrorObjectOwned> {
+    let tag = arg(args, 0)?;
+    match tag.as_str().filter(|tag| tag.len() == 66) {
+        Some(_) => Ok(node.lookup_by_hash(&hash(tag)?)),
+        None => match tag.get("blockHash") {
+            Some(hash_value) => Ok(node.lookup_by_hash(&hash(hash_value)?)),
+            None => {
+                let (number, earliest) = (block_number(node, tag)?, node.earliest());
+                match number {
+                    0 => Ok(node.lookup(earliest)),
+                    number if number < earliest => Err(not_held(number, earliest)),
+                    number => Ok(node.lookup(number)),
+                }
+            }
+        },
+    }
 }
 
 /// A follower that forwards transactions asks where it sent them for the

@@ -6,7 +6,10 @@ license.workspace = true
 
 [dependencies]
 alloy-primitives.workspace = true
+bytes.workspace = true
 hex.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
 jsonrpsee = { workspace = true, features = ["http-client", "server", "ws-client"] }
 revm.workspace = true
 serde.workspace = true
@@ -15,6 +18,7 @@ seth-engine = { path = "../seth-engine" }
 seth-evm-tx = { path = "../seth-evm-tx" }
 seth-executor = { path = "../seth-executor" }
 tokio.workspace = true
+tower.workspace = true
 
 [lints]
 workspace = true

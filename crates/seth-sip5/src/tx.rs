@@ -440,9 +440,16 @@ impl SetPqKeyTx {
         )
     }
 
-    /// SIP-5 `set_key_message`, which the payer signs.
+    /// SIP-5 `set_key_message`, which the payer signs: every field but the
+    /// payer's own signatures.
     pub fn message(&self) -> B256 {
-        keccak256(typed(SET_PQ_KEY_TX_TYPE, &self.unsigned()))
+        let mut f = self.unsigned();
+        f.extend::<[&dyn Encodable; 3]>([
+            &self.auth_classical_signature,
+            &self.auth_pq_signature,
+            &self.pop,
+        ]);
+        keccak256(typed(SET_PQ_KEY_TX_TYPE, &f))
     }
 
     /// SIP-5 `binding_message`, which the target's current keys sign.
@@ -516,9 +523,12 @@ impl CreatePqAccountTx {
         f
     }
 
-    /// SIP-5 `create_tx_message`, which the payer signs.
+    /// SIP-5 `create_tx_message`, which the payer signs: every field but the
+    /// payer's own signatures.
     pub fn message(&self) -> B256 {
-        keccak256(typed(CREATE_PQ_ACCOUNT_TX_TYPE, &self.unsigned()))
+        let mut f = self.unsigned();
+        f.push(&self.pop);
+        keccak256(typed(CREATE_PQ_ACCOUNT_TX_TYPE, &f))
     }
 
     /// SIP-5 `create_pop_message`, which the new key signs and the created

@@ -1,21 +1,26 @@
-use alloy_primitives::U256;
+use alloy_primitives::{keccak256, Address, B256, U256};
 use prost::Message;
 use serde_json::Value;
 use seth_conformance::{evm_only_input, fixed_hex, hex_value};
 use seth_crypto::{evm_address, public_keys};
-use seth_engine::{Engine, Evm2Sequential, NoNatives, Sequential};
-use seth_executor::{execute_block_over, FlatState};
+use seth_engine::{
+    Engine, Env, Evm2Sequential, HookError, NativeCall, NativeOutcome, NativeState, Natives,
+    NoNatives, Sequential,
+};
+use seth_executor::{execute_block_over, ChainSpec, FlatState, SpecId};
 use seth_giga::apphash::AppHashData;
 use seth_giga::base_fee::Rules;
 use seth_giga::cursor::{cursor_value, legacy_hash};
 use seth_giga::epochs::{staking_weights, EpochError, EpochParams, Registry};
-use seth_gov::params::Evm;
+use seth_gov::params::{self, Evm};
+use seth_gov::staking;
 use seth_p2p::autobahn::{self as ab, msg_hash, Consensus, MsgKind};
 use seth_p2p::giga;
 use seth_state_layout::flat::{self, Entries, Write};
+use seth_types::{BlockContext, OrderedBlock};
 use std::convert::Infallible;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     env, fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -1332,6 +1337,696 @@ fn check_ordering(case: &Value) -> Result<(), String> {
     }
 }
 
+fn check_staking_rules(case: &Value) -> Result<(), String> {
+    let computes = case["computes"].as_str().ok_or("computes missing")?;
+    let input = &case["input"];
+    let output = &case["output"];
+    match computes {
+        "required_gas" => {
+            let raw = hex_value(&input["input"])?;
+            let got = staking::required_gas(&raw);
+            let want = u64_of(&output["gas"])?;
+            if got != want {
+                return Err(format!("required_gas {got} != {want}"));
+            }
+        }
+        "staging_gas" => {
+            let staged = u64_of(&input["staged"])?;
+            let units = u64_of(&input["units"])?;
+            let gas_limit = u64_of(&input["gas_limit"])?;
+            let got = staking::staged::staging_gas(staged, units, gas_limit);
+            let want = u64_of(&output["gas"])?;
+            if got != want {
+                return Err(format!("staging_gas {got} != {want}"));
+            }
+        }
+        "decimal_math" => {
+            let op = input["op"].as_str().ok_or("op missing")?;
+            let want = staking::dec::Wide::from(decimal(&output["result"])?);
+            let got = match op {
+                "dec_quo" => {
+                    let a = staking::dec::Wide::from(decimal(&input["a"])?);
+                    let b = staking::dec::Wide::from(decimal(&input["b"])?);
+                    staking::dec::quo(a, b)
+                }
+                "shares_from_tokens" => {
+                    let v = staking::storage::Validator {
+                        tokens: decimal(&input["validator_tokens"])?,
+                        delegator_shares: decimal(&input["validator_shares"])?,
+                        ..Default::default()
+                    };
+                    v.shares_from_tokens(decimal(&input["amount"])?)?
+                }
+                "tokens_from_shares" => {
+                    let v = staking::storage::Validator {
+                        tokens: decimal(&input["validator_tokens"])?,
+                        delegator_shares: decimal(&input["validator_shares"])?,
+                        ..Default::default()
+                    };
+                    v.tokens_from_shares(decimal(&input["shares"])?)
+                        / staking::dec::Wide::from(staking::dec::ONE)
+                }
+                "unbonded_tokens" => {
+                    let v = staking::storage::Validator {
+                        tokens: decimal(&input["validator_tokens"])?,
+                        delegator_shares: decimal(&input["validator_shares"])?,
+                        ..Default::default()
+                    };
+                    staking::dec::Wide::from(v.unbonded_tokens(decimal(&input["shares"])?))
+                }
+                "consensus_power" => {
+                    staking::dec::Wide::from(staking::consensus_power(decimal(&input["amount"])?))
+                }
+                other => return Err(format!("unknown decimal_math op {other}")),
+            };
+            if got != want {
+                return Err(format!("{op} {got} != {want}"));
+            }
+        }
+        other => return Err(format!("unknown computes {other}")),
+    }
+    Ok(())
+}
+
+fn optional_u64(obj: &Value, key: &str) -> Result<Option<u64>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be a non-negative u64")),
+    }
+}
+
+#[derive(Default)]
+struct StakingOnly {
+    failures: std::sync::Mutex<Vec<String>>,
+}
+
+impl StakingOnly {
+    fn take_failures(&self) -> Vec<String> {
+        std::mem::take(&mut *self.failures.lock().expect("end_block failures lock"))
+    }
+}
+
+impl Natives for StakingOnly {
+    fn addresses(&self) -> &[Address] {
+        const ADDRS: [Address; 1] = [staking::ADDRESS];
+        &ADDRS
+    }
+
+    fn required_gas(&self, address: Address, input: &[u8]) -> u64 {
+        if address == staking::ADDRESS {
+            staking::required_gas(input)
+        } else {
+            0
+        }
+    }
+
+    fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
+        if call.address == staking::ADDRESS {
+            staking::run(call, state)
+        } else {
+            NativeOutcome::Halt("unknown precompile".into())
+        }
+    }
+
+    fn end_block(&self, env: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
+        let block = staking::Block {
+            number: env.number,
+            now: env.time_nanos,
+            gas_limit: env.gas_limit,
+            epoch: env.epoch,
+            closing_epoch: env.closing_epoch,
+        };
+        let failures = staking::end_block(state, block);
+        *self.failures.lock().expect("end_block failures lock") = failures;
+        Ok(())
+    }
+}
+
+struct FlatNative<'a> {
+    state: &'a mut FlatState,
+    writes: Vec<Write>,
+}
+
+impl<'a> FlatNative<'a> {
+    fn new(state: &'a mut FlatState) -> Self {
+        Self {
+            state,
+            writes: Vec::new(),
+        }
+    }
+
+    fn flush(self, height: u64) -> Result<(), String> {
+        self.state
+            .apply(height, &self.writes)
+            .map_err(|e| format!("apply state: {e}"))
+    }
+
+    fn latest_storage(&self, address: Address, slot: U256) -> U256 {
+        let key = seth_state_layout::storage_key(address.as_ref(), &slot.to_be_bytes::<32>());
+        for w in self.writes.iter().rev() {
+            if w.key.as_slice() == key.as_slice() {
+                return match &w.value {
+                    Some(v) => U256::from_be_slice(v),
+                    None => U256::ZERO,
+                };
+            }
+        }
+        let raw = self
+            .state
+            .storage(address.as_ref(), &slot.to_be_bytes::<32>())
+            .unwrap_or([0; 32]);
+        U256::from_be_bytes(raw)
+    }
+
+    fn latest_balance(&self, address: Address) -> U256 {
+        let key = seth_state_layout::balance_key(address.as_ref());
+        for w in self.writes.iter().rev() {
+            if w.key.as_slice() == key.as_slice() {
+                return match &w.value {
+                    Some(v) => U256::from_be_slice(v),
+                    None => U256::ZERO,
+                };
+            }
+        }
+        self.state.balance(address.as_ref()).unwrap_or(U256::ZERO)
+    }
+
+    fn latest_nonce(&self, address: Address) -> u64 {
+        let key = seth_state_layout::nonce_key(address.as_ref());
+        for w in self.writes.iter().rev() {
+            if w.key.as_slice() == key.as_slice() {
+                return match &w.value {
+                    Some(v) if v.len() == 8 => u64::from_be_bytes(v.as_slice().try_into().unwrap()),
+                    _ => 0,
+                };
+            }
+        }
+        self.state.nonce(address.as_ref()).unwrap_or(0)
+    }
+}
+
+impl NativeState for FlatNative<'_> {
+    fn balance(&mut self, address: Address) -> U256 {
+        self.latest_balance(address)
+    }
+
+    fn add_balance(&mut self, address: Address, amount: U256) {
+        let next = self.latest_balance(address).saturating_add(amount);
+        self.writes.push(Write {
+            key: seth_state_layout::balance_key(address.as_ref()).to_vec(),
+            value: (!next.is_zero()).then(|| next.to_be_bytes::<32>().to_vec()),
+        });
+    }
+
+    fn sub_balance(&mut self, address: Address, amount: U256) -> bool {
+        let cur = self.latest_balance(address);
+        let Some(next) = cur.checked_sub(amount) else {
+            return false;
+        };
+        self.writes.push(Write {
+            key: seth_state_layout::balance_key(address.as_ref()).to_vec(),
+            value: (!next.is_zero()).then(|| next.to_be_bytes::<32>().to_vec()),
+        });
+        true
+    }
+
+    fn nonce(&mut self, address: Address) -> u64 {
+        self.latest_nonce(address)
+    }
+
+    fn set_nonce(&mut self, address: Address, nonce: u64) {
+        self.writes.push(Write {
+            key: seth_state_layout::nonce_key(address.as_ref()).to_vec(),
+            value: (nonce != 0).then(|| nonce.to_be_bytes().to_vec()),
+        });
+    }
+
+    fn code(&mut self, _: Address) -> alloy_primitives::Bytes {
+        alloy_primitives::Bytes::new()
+    }
+
+    fn set_code(&mut self, _: Address, _: alloy_primitives::Bytes) {}
+
+    fn storage(&mut self, address: Address, slot: U256) -> U256 {
+        self.latest_storage(address, slot)
+    }
+
+    fn set_storage(&mut self, address: Address, slot: U256, value: U256) {
+        if self.latest_nonce(address) == 0 {
+            self.set_nonce(address, 1);
+        }
+        self.put_storage(address, slot, value);
+    }
+
+    fn put_storage(&mut self, address: Address, slot: U256, value: U256) {
+        self.writes.push(Write {
+            key: seth_state_layout::storage_key(address.as_ref(), &slot.to_be_bytes::<32>())
+                .to_vec(),
+            value: (!value.is_zero()).then(|| value.to_be_bytes::<32>().to_vec()),
+        });
+    }
+
+    fn log(&mut self, _: alloy_primitives::Log) {}
+    fn failed(&self) -> bool {
+        false
+    }
+    fn use_gas(&mut self, _: u64) -> Option<bool> {
+        None
+    }
+    fn snapshot(&mut self) -> usize {
+        self.writes.len()
+    }
+    fn revert_to(&mut self, snapshot: usize) {
+        self.writes.truncate(snapshot);
+    }
+}
+
+fn parse_staking_params(v: &Value) -> Result<params::Staking, String> {
+    Ok(params::Staking {
+        unbonding_time: u64_of(&v["unbonding_time"])?,
+        max_validators: u32::try_from(u64_of(&v["max_validators"])?)
+            .map_err(|_| "max_validators overflow")?,
+        max_entries: u32::try_from(u64_of(&v["max_entries"])?)
+            .map_err(|_| "max_entries overflow")?,
+        max_voting_power_ratio: decimal(&v["max_voting_power_ratio"])?,
+        max_voting_power_enforcement_threshold: decimal(
+            &v["max_voting_power_enforcement_threshold"],
+        )?,
+    })
+}
+
+fn check_staking(case: &Value) -> Result<(), String> {
+    let computes = case["computes"].as_str().ok_or("computes missing")?;
+    let input = &case["input"];
+    let output = &case["output"];
+    match computes {
+        "escrow" => {
+            let name = input["name"].as_str().ok_or("name missing")?;
+            let got = match name {
+                "bonded" => staking::bonded_escrow(),
+                "not_bonded" => staking::not_bonded_escrow(),
+                "staged" => staking::staged_escrow(),
+                other => return Err(format!("unknown escrow {other}")),
+            };
+            let want = Address::from(fixed_hex::<20>(&output["address"], "address")?);
+            if got != want {
+                return Err(format!("escrow {name}: {got} != {want}"));
+            }
+            Ok(())
+        }
+        "staking_scenario" => {
+            check_staking_scenario_with(&Sequential, case)?;
+            check_staking_scenario_with(&Evm2Sequential, case)
+        }
+        other => Err(format!("unknown computes {other}")),
+    }
+}
+
+fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let output = &case["output"];
+    let chain_id = u64_of(&input["chain_id"])?;
+    let chain = ChainSpec {
+        chain_id,
+        spec: SpecId::AMSTERDAM,
+    };
+
+    let mut state = FlatState::new();
+    let mut init_writes = Vec::new();
+    for a in input["alloc"].as_array().ok_or("alloc missing")? {
+        let addr = fixed_hex::<20>(&a["address"], "alloc.address")?;
+        let bal = decimal(&a["balance"])?;
+        if !bal.is_zero() {
+            init_writes.push(Write {
+                key: seth_state_layout::balance_key(&addr).to_vec(),
+                value: Some(bal.to_be_bytes::<32>().to_vec()),
+            });
+        }
+        if let Some(code_val) = a.get("code") {
+            let code = hex_value(code_val)?;
+            if !code.is_empty() {
+                init_writes.push(Write {
+                    key: seth_state_layout::code_key(&addr).to_vec(),
+                    value: Some(code.clone()),
+                });
+                init_writes.push(Write {
+                    key: seth_state_layout::code_hash_key(&addr).to_vec(),
+                    value: Some(keccak256(&code).to_vec()),
+                });
+            }
+        }
+        if let Some(slots) = a.get("storage").and_then(Value::as_object) {
+            for (slot_hex, val_val) in slots {
+                let slot = fixed_hex::<32>(&Value::String(slot_hex.clone()), "alloc.slot")?;
+                let val = fixed_hex::<32>(val_val, "alloc.val")?;
+                if val != [0; 32] {
+                    init_writes.push(Write {
+                        key: seth_state_layout::storage_key(&addr, &slot).to_vec(),
+                        value: Some(val.to_vec()),
+                    });
+                }
+            }
+        }
+    }
+    state
+        .apply(0, &init_writes)
+        .map_err(|e| format!("init alloc: {e}"))?;
+
+    let genesis_params = parse_staking_params(&input["params"])?;
+    let mut genesis_vals = Vec::new();
+    for v in input["validators"].as_array().ok_or("validators missing")? {
+        genesis_vals.push(staking::GenesisValidator {
+            operator: Address::from(fixed_hex::<20>(&v["operator"], "operator")?),
+            consensus_pubkey: B256::from(fixed_hex::<32>(
+                &v["consensus_pubkey"],
+                "consensus_pubkey",
+            )?),
+            self_delegation: decimal(&v["self_delegation"])?,
+            min_self_delegation: decimal(&v["min_self_delegation"])?,
+        });
+    }
+    {
+        let mut native = FlatNative::new(&mut state);
+        let gen = staking::Genesis {
+            params: genesis_params,
+            validators: genesis_vals,
+        };
+        staking::write_genesis(
+            staking::Block {
+                number: 0,
+                now: 0,
+                gas_limit: 0,
+                epoch: None,
+                closing_epoch: None,
+            },
+            &mut native,
+            &gen,
+        )?;
+        native.flush(0)?;
+    }
+
+    let blocks_in = input["blocks"].as_array().ok_or("blocks missing")?;
+    let blocks_out = output["blocks"].as_array().ok_or("output.blocks missing")?;
+    if blocks_in.len() != blocks_out.len() {
+        return Err(format!(
+            "blocks len {} != {}",
+            blocks_in.len(),
+            blocks_out.len()
+        ));
+    }
+    for (bi, (blk_in, blk_out)) in blocks_in.iter().zip(blocks_out.iter()).enumerate() {
+        let number = u64_of(&blk_in["number"])?;
+        let time_nanos = u64_of(&blk_in["time_nanos"])?;
+        let gas_limit = u64_of(&blk_in["gas_limit"])?;
+        if let Some(po) = blk_in.get("params_override").filter(|v| !v.is_null()) {
+            let np = parse_staking_params(po)?;
+            let changes = vec![
+                params::Change {
+                    subspace: "staking".into(),
+                    key: "UnbondingTime".into(),
+                    value: U256::from(np.unbonding_time).to_be_bytes::<32>().to_vec(),
+                },
+                params::Change {
+                    subspace: "staking".into(),
+                    key: "MaxValidators".into(),
+                    value: U256::from(np.max_validators).to_be_bytes::<32>().to_vec(),
+                },
+                params::Change {
+                    subspace: "staking".into(),
+                    key: "MaxEntries".into(),
+                    value: U256::from(np.max_entries).to_be_bytes::<32>().to_vec(),
+                },
+                params::Change {
+                    subspace: "staking".into(),
+                    key: "MaxVotingPower".into(),
+                    value: np.max_voting_power_ratio.to_be_bytes::<32>().to_vec(),
+                },
+                params::Change {
+                    subspace: "staking".into(),
+                    key: "MaxVotingPowerEnforcementThreshold".into(),
+                    value: np
+                        .max_voting_power_enforcement_threshold
+                        .to_be_bytes::<32>()
+                        .to_vec(),
+                },
+            ];
+            let mut native = FlatNative::new(&mut state);
+            params::apply(&mut native, &changes)?;
+            native.flush(number)?;
+        }
+        if let Some(overrides) = blk_in.get("staking_storage_set").and_then(Value::as_object) {
+            let mut writes = Vec::new();
+            for (slot_hex, val_val) in overrides {
+                let slot = fixed_hex::<32>(&Value::String(slot_hex.clone()), "slot")?;
+                let val = fixed_hex::<32>(val_val, "val")?;
+                writes.push(Write {
+                    key: seth_state_layout::storage_key(staking::ADDRESS.as_ref(), &slot).to_vec(),
+                    value: (val != [0; 32]).then(|| val.to_vec()),
+                });
+            }
+            state
+                .apply(number, &writes)
+                .map_err(|e| format!("block {bi} storage override: {e}"))?;
+        }
+
+        let txs = blk_in["txs"]
+            .as_array()
+            .ok_or("txs missing")?
+            .iter()
+            .map(hex_value)
+            .collect::<Result<Vec<_>, String>>()?;
+        let epoch = optional_u64(blk_in, "epoch")?;
+        let closing_epoch = optional_u64(blk_in, "closing_epoch")?;
+        let block = OrderedBlock {
+            context: BlockContext {
+                number,
+                timestamp: time_nanos / 1_000_000_000,
+                time_nanos,
+                gas_limit,
+                chain_id,
+                coinbase: [0; 20],
+                base_fee: [0; 32],
+                prevrandao: [0; 32],
+                parent_hash: [0; 32],
+                epoch,
+                closing_epoch,
+            },
+            txs,
+        };
+        let hooks = StakingOnly::default();
+        let res = execute_block_over(engine, &hooks, &mut state, &|_| None, &block, &chain)
+            .map_err(|e| format!("block {bi} execute: {e:?}"))?;
+        let got_failures = hooks.take_failures();
+        let want_failures =
+            usize::try_from(optional_u64(blk_out, "end_block_failures")?.unwrap_or(0))
+                .map_err(|_| "end_block_failures overflows usize".to_string())?;
+        if got_failures.len() != want_failures {
+            return Err(format!(
+                "block {bi} end_block failures len {} != {want_failures}: {got_failures:?}",
+                got_failures.len()
+            ));
+        }
+
+        let want_receipts = blk_out["receipts"].as_array().ok_or("receipts missing")?;
+        if res.receipts.len() != want_receipts.len() {
+            return Err(format!(
+                "block {bi} receipt count {} != {}",
+                res.receipts.len(),
+                want_receipts.len()
+            ));
+        }
+        for (ri, (got_r, want_r)) in res.receipts.iter().zip(want_receipts.iter()).enumerate() {
+            let want_status = u64_of(&want_r["status"])? == 1;
+            let want_gas = u64_of(&want_r["gas_used"])?;
+            if got_r.status != want_status || got_r.gas_used != want_gas {
+                return Err(format!(
+                    "block {bi} tx {ri}: status/gas ({}, {}) != ({want_status}, {want_gas})",
+                    got_r.status, got_r.gas_used
+                ));
+            }
+            let want_logs = want_r["logs"].as_array().ok_or("logs missing")?;
+            if got_r.logs.len() != want_logs.len() {
+                return Err(format!(
+                    "block {bi} tx {ri} logs len {} != {}",
+                    got_r.logs.len(),
+                    want_logs.len()
+                ));
+            }
+            for (li, (gl, wl)) in got_r.logs.iter().zip(want_logs.iter()).enumerate() {
+                let want_addr = wl["address"].as_str().ok_or("log.address")?;
+                let want_data = wl["data"].as_str().ok_or("log.data")?;
+                let want_topics: Vec<&str> = wl["topics"]
+                    .as_array()
+                    .ok_or("log.topics")?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let got_topics: Vec<String> = gl.topics.iter().map(hex::encode).collect();
+                if hex::encode(gl.address) != want_addr
+                    || hex::encode(&gl.data) != want_data
+                    || got_topics.iter().map(String::as_str).collect::<Vec<_>>() != want_topics
+                {
+                    return Err(format!("block {bi} tx {ri} log {li} mismatch"));
+                }
+            }
+        }
+
+        let queries_in = match blk_in.get("queries") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_array().ok_or("queries must be array")?),
+        };
+        let queries_out = match blk_out.get("queries") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_array().ok_or("output.queries must be array")?),
+        };
+        match (queries_in, queries_out) {
+            (None, None) => {}
+            (Some(qin), None) if qin.is_empty() => {}
+            (None, Some(qout)) if qout.is_empty() => {}
+            (Some(queries_in), Some(queries_out)) => {
+                if queries_in.len() != queries_out.len() {
+                    return Err(format!(
+                        "block {bi} queries len {} != {}",
+                        queries_in.len(),
+                        queries_out.len()
+                    ));
+                }
+                for (qi, (qin, qout)) in queries_in.iter().zip(queries_out.iter()).enumerate() {
+                    let caller = Address::from(fixed_hex::<20>(&qin["caller"], "q.caller")?);
+                    let q_input = hex_value(&qin["input"])?;
+                    let value = qin
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .map(|s| s.parse::<U256>().map_err(|e| format!("{e:?}")))
+                        .transpose()?
+                        .unwrap_or(U256::ZERO);
+                    let env = Env {
+                        chain_id,
+                        number,
+                        timestamp: time_nanos / 1_000_000_000,
+                        time_nanos,
+                        gas_limit,
+                        coinbase: Address::ZERO,
+                        base_fee: 0,
+                        prevrandao: B256::ZERO,
+                        parent_hash: B256::ZERO,
+                        spec: SpecId::AMSTERDAM,
+                        epoch,
+                        closing_epoch,
+                    };
+                    let call = NativeCall {
+                        address: staking::ADDRESS,
+                        caller,
+                        value,
+                        input: &q_input,
+                        read_only: qin["read_only"].as_bool().unwrap_or(true),
+                        delegate_call: qin
+                            .get("delegate_call")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        env: &env,
+                    };
+                    let mut native = FlatNative::new(&mut state);
+                    let outcome = staking::run(&call, &mut native);
+                    let (got_status, got_out) = match outcome {
+                        NativeOutcome::Return(b) => ("ok", hex::encode(b)),
+                        NativeOutcome::Revert(b) => ("revert", hex::encode(b)),
+                        NativeOutcome::Halt(_) => ("halt", String::new()),
+                    };
+                    let want_status = qout["status"].as_str().ok_or("q.status")?;
+                    let want_out = qout["output"].as_str().ok_or("q.output")?;
+                    if got_status != want_status || got_out != want_out {
+                        return Err(format!(
+                            "block {bi} query {qi}: ({got_status}, {got_out}) != ({want_status}, {want_out})"
+                        ));
+                    }
+                }
+            }
+            _ => return Err(format!("block {bi} queries present on only one side")),
+        }
+    }
+
+    // Check final balances, staking storage, and epoch_validators.
+    let mut got_balances: BTreeMap<String, String> = BTreeMap::new();
+    let mut got_storage: BTreeMap<String, String> = BTreeMap::new();
+    for (key, (_, val)) in state.entries().iter() {
+        if key.len() == 25 && key.starts_with(b"evm/\x0a") {
+            let addr: [u8; 20] = key[5..25].try_into().unwrap();
+            let bal = state.balance(&addr).map_err(|e| format!("balance: {e}"))?;
+            if !bal.is_zero() {
+                got_balances.insert(hex::encode(addr), bal.to_string());
+            }
+        } else if key.len() == 57
+            && key.starts_with(b"evm/\x03")
+            && &key[5..25] == staking::ADDRESS.as_slice()
+            && val.len() == 41
+            && val[9..].iter().any(|&b| b != 0)
+        {
+            got_storage.insert(hex::encode(&key[25..57]), hex::encode(&val[9..]));
+        }
+    }
+    let want_balances: BTreeMap<String, String> = output["balances"]
+        .as_object()
+        .ok_or("balances missing")?
+        .iter()
+        .map(|(k, v)| {
+            v.as_str()
+                .ok_or("balance string")
+                .map(|s| (k.clone(), s.to_owned()))
+        })
+        .collect::<Result<_, _>>()?;
+    if got_balances != want_balances {
+        return Err(format!(
+            "balances mismatch:\ngot:  {got_balances:?}\nwant: {want_balances:?}"
+        ));
+    }
+    let want_storage: BTreeMap<String, String> = output["staking_storage"]
+        .as_object()
+        .ok_or("staking_storage missing")?
+        .iter()
+        .map(|(k, v)| {
+            v.as_str()
+                .ok_or("storage string")
+                .map(|s| (k.clone(), s.to_owned()))
+        })
+        .collect::<Result<_, _>>()?;
+    if got_storage != want_storage {
+        return Err(format!(
+            "staking_storage mismatch: got {} slots, want {} slots",
+            got_storage.len(),
+            want_storage.len()
+        ));
+    }
+
+    let mut native = FlatNative::new(&mut state);
+    let got_ev = staking::epoch_validators(&mut native)?;
+    let want_ev = output["epoch_validators"]
+        .as_array()
+        .ok_or("epoch_validators missing")?;
+    if got_ev.len() != want_ev.len() {
+        return Err(format!(
+            "epoch_validators len {} != {}",
+            got_ev.len(),
+            want_ev.len()
+        ));
+    }
+    for (i, (g, w)) in got_ev.iter().zip(want_ev.iter()).enumerate() {
+        let want_op = w["operator"].as_str().ok_or("ev.operator")?;
+        let want_pk = w["consensus_pubkey"].as_str().ok_or("ev.pk")?;
+        let want_pw = u64_of(&w["power"])?;
+        if hex::encode(g.operator) != want_op
+            || hex::encode(g.consensus_pubkey) != want_pk
+            || g.power != want_pw
+        {
+            return Err(format!("epoch_validator {i} mismatch"));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn vectors() {
     let vectors = specs_dir().join("vectors");
@@ -1381,6 +2076,8 @@ fn vectors() {
                 "03" if stem == "03-genesis-alloc" => check_genesis_alloc(case),
                 "03" if stem == "03-genesis-history" => check_genesis_history(case),
                 "03" if stem == "03-node-config" => check_node_config(case),
+                "03" if stem == "03-staking-rules" => check_staking_rules(case),
+                "03" if stem == "03-staking" => check_staking(case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };
             if let Err(error) = result {

@@ -256,6 +256,8 @@ pub struct Mempool {
     executed_below: u64,
     /// The queued transactions replacements have taken out.
     replaced: u64,
+    /// Whether a transaction may replace queued ones.
+    replaces: bool,
     /// Keys the hash of a queued transaction's bytes, so that no sender can
     /// make two transactions that hash alike.
     prints: RandomState,
@@ -279,6 +281,7 @@ impl Mempool {
             runs: 0,
             executed_below: 0,
             replaced: 0,
+            replaces: false,
             prints: RandomState::new(),
         }
     }
@@ -287,6 +290,12 @@ impl Mempool {
     /// opened.
     pub fn replaced(&self) -> u64 {
         self.replaced
+    }
+
+    /// Sets whether a transaction may replace queued ones, which only a chain
+    /// SIP-5 is active on lets it. Until set, none may.
+    pub fn set_replaces(&mut self, replaces: bool) {
+        self.replaces = replaces;
     }
 
     /// Whether a state that executed only the roads below `next` is older
@@ -616,6 +625,10 @@ impl Mempool {
     #[inline(never)]
     fn replace(&mut self, txs: Vec<Tx>, executed: u64, balance: U256) -> Result<(), Refused> {
         let (sender, first) = (txs[0].sender, txs[0].nonce);
+        if !self.replaces {
+            let want = self.next_nonce(&sender, executed);
+            return Err(Refused::Nonce { want });
+        }
         let Some(p) = self.pending.get(&sender) else {
             return Err(Refused::Nonce { want: executed });
         };
@@ -1177,7 +1190,9 @@ mod tests {
             gas_wanted: 100_000_000,
             gas_estimated: 100_000_000,
         };
-        Mempool::new(limits, 100)
+        let mut pool = Mempool::new(limits, 100);
+        pool.set_replaces(true);
+        pool
     }
 
     fn nonces(pool: &Mempool) -> Vec<(u64, u128)> {
@@ -1319,6 +1334,34 @@ mod tests {
         assert_eq!(pool.insert_batch(priced(1, 0, 4, 100), 0, rich), known);
         assert_eq!(pool.insert(single(1, 4, 100), 0, rich), known);
         assert_eq!(pool.replaced(), 0);
+    }
+
+    #[test]
+    fn only_a_chain_sip5_is_active_on_replaces_a_queued_transaction() {
+        let mut pool = roomy();
+        let rich = U256::from(100);
+        assert!(pool.insert(single(1, 0, 100), 0, rich).is_ok());
+        assert!(pool.insert(single(1, 1, 100), 0, rich).is_ok());
+        // Off, a queued nonce is refused whatever it offers, alone or batched.
+        pool.set_replaces(false);
+        let want = || Err(Refused::Nonce { want: 2 });
+        assert_eq!(pool.insert(single(1, 1, 200), 0, rich), want());
+        assert_eq!(pool.insert_batch(priced(1, 0, 2, 200), 0, rich), want());
+        assert_eq!(
+            (nonces(&pool), pool.replaced()),
+            (vec![(0, 100), (1, 100)], 0)
+        );
+        pool.set_replaces(true);
+        assert!(pool.insert(single(1, 1, 110), 0, rich).is_ok());
+        assert_eq!(
+            (nonces(&pool), pool.replaced()),
+            (vec![(0, 100), (1, 110)], 1)
+        );
+        // A pool is off until it is told.
+        let mut pool = Mempool::new(pool.limits, 100);
+        assert!(pool.insert(single(1, 0, 100), 0, rich).is_ok());
+        let want = Refused::Nonce { want: 1 };
+        assert_eq!(pool.insert(single(1, 0, 200), 0, rich), Err(want));
     }
 
     #[test]

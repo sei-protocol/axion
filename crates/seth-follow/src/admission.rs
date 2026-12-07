@@ -7,7 +7,7 @@ use std::iter;
 use std::panic;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
 use std::time::Instant;
 
@@ -15,7 +15,7 @@ use alloy_primitives::{Address, B256, U256};
 use rayon::ThreadPool;
 use seth_engine::{Cfg, Env, InvalidTransaction};
 use seth_executor::{
-    ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
+    unsupported_type, ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
 };
 use seth_giga::autobahn::Alloc;
 use seth_giga::block::{admission_base_fee, scheduled_base_fees};
@@ -223,9 +223,20 @@ struct View {
     base: Option<Arc<dyn Rows>>,
     /// The rows changed since `base`, oldest first.
     layers: Vec<Arc<Accounts>>,
+    /// The SIP-5 parameters, once read.
+    params: OnceLock<Params>,
 }
 
 impl View {
+    /// The SIP-5 parameters, read from the registry once.
+    fn params(&self) -> Result<&Params, StateReadError> {
+        if let Some(params) = self.params.get() {
+            return Ok(params);
+        }
+        let params = Params::read(|slot| self.registry(slot))?;
+        Ok(self.params.get_or_init(|| params))
+    }
+
     fn account(&self, address: &[u8; 20]) -> Result<Option<AccountRow>, StateReadError> {
         if let Some(row) = self.layers.iter().rev().find_map(|l| l.rows.get(address)) {
             return Ok(*row);
@@ -346,6 +357,7 @@ impl Published {
             next,
             base: state.base().cloned(),
             layers: vec![Arc::new(accounts)],
+            params: OnceLock::new(),
         });
     }
 
@@ -364,6 +376,7 @@ impl Published {
             next,
             base: view.base.clone(),
             layers,
+            params: OnceLock::new(),
         });
     }
 
@@ -402,6 +415,7 @@ impl Published {
             next: current.next,
             base: current.base.clone(),
             layers,
+            params: current.params.clone(),
         });
     }
 
@@ -417,6 +431,7 @@ impl Published {
             next: view.next,
             base: Some(base),
             layers: view.layers.clone(),
+            params: view.params.clone(),
         });
     }
 }
@@ -696,14 +711,19 @@ impl Gate {
             // SIP-5 transaction names its sender, so nothing but its
             // signature shows the sender sent it: it is always checked, and
             // execution finds the check remembered.
-            if tx.pq.is_some() || (tx.nonce() == nonce && balance >= cost) {
-                let params = Params::read(|slot| view.registry(slot))
-                    .map_err(|_| "reading the state database")?;
-                seth_evm_tx::authorize(&tx, &params, view.next, |slot| view.registry(slot))
+            let params = view.params().map_err(|_| "reading the state database")?;
+            let active = *params != Params::inactive();
+            if !active {
+                // No account has a mode, and the chain has no SIP-5 types.
+                if tx.pq.is_some() {
+                    return Err(format!("{:?}", unsupported_type(0, &tx)));
+                }
+            } else if tx.pq.is_some() || (tx.nonce() == nonce && balance >= cost) {
+                seth_evm_tx::authorize(&tx, params, view.next, |slot| view.registry(slot))
                     .map_err(|_| "reading the state database")?
                     .map_err(|why| format!("unauthorized: {why}"))?;
             }
-            match node.submit(pending, nonce, balance, view.next) {
+            match node.submit(pending, nonce, balance, view.next, active) {
                 Ok(()) => {
                     self.senders.keep(tx.hash, tx.sender, view.next);
                     return Ok(tx.hash);
@@ -860,11 +880,14 @@ impl Gate {
             if balance < total {
                 break (Refused::Funds { want: total }, balance);
             }
-            let params = Params::read(|slot| view.registry(slot)).map_err(read)?;
-            seth_evm_tx::authorize_batch(&txs, &params, view.next, |slot| view.registry(slot))
+            let params = view.params().map_err(read)?;
+            if *params == Params::inactive() {
+                return Err(format!("{:?}", unsupported_type(0, first)));
+            }
+            seth_evm_tx::authorize_batch(&txs, params, view.next, |slot| view.registry(slot))
                 .map_err(read)?
                 .map_err(|why| format!("unauthorized: {why}"))?;
-            match node.submit_batch(pending.clone(), nonce, balance, view.next) {
+            match node.submit_batch(pending.clone(), nonce, balance, view.next, true) {
                 Ok(()) => {
                     for tx in &txs {
                         self.senders.keep(tx.hash, tx.sender, view.next);
@@ -1291,6 +1314,7 @@ mod tests {
             next,
             base: None,
             layers: vec![Arc::new(rows(SENDER.into_array(), row))],
+            params: OnceLock::new(),
         }
     }
 

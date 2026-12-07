@@ -12,8 +12,8 @@ use revm::state::AccountInfo;
 use seth_blockstm::{BlockStm, Interpreter};
 use seth_engine::{Engine, Evm2Sequential, Sequential};
 use seth_executor::{
-    decode_block, plan_decoded, BlockOutput, ChainSpec, FlatState, NoNatives, Receipt, Refusal,
-    SpecId,
+    decode_block, plan_decoded, BlockError, BlockOutput, ChainSpec, FlatState, InvalidTx,
+    NoNatives, Receipt, Refusal, SpecId,
 };
 use seth_pq::account::Key;
 use seth_sip5::{
@@ -117,6 +117,20 @@ impl Chain {
 
     /// [`Chain::block`] of a road whose canonical order left `left_out` out.
     fn road(&mut self, txs: Vec<Vec<u8>>, left_out: &[Vec<u8>]) -> BlockOutput {
+        self.try_road(txs, left_out).unwrap()
+    }
+
+    /// [`Self::block`], or why the block is not valid.
+    fn try_block(&mut self, txs: Vec<Vec<u8>>) -> Result<BlockOutput, BlockError> {
+        self.try_road(txs, &[])
+    }
+
+    /// [`Self::road`], or why the block is not valid.
+    fn try_road(
+        &mut self,
+        txs: Vec<Vec<u8>>,
+        left_out: &[Vec<u8>],
+    ) -> Result<BlockOutput, BlockError> {
         let funded: Vec<_> = (1..0x80)
             .chain([ADMIN])
             .map(|b| address(&classical(b)))
@@ -160,19 +174,18 @@ impl Chain {
             &decoded,
             &left_out,
             &chain,
-        )
-        .unwrap();
+        )?;
         self.state
             .apply(block.context.number, &planned.writes)
             .unwrap();
-        BlockOutput {
+        Ok(BlockOutput {
             receipts: planned.receipts,
             txs: planned.txs,
             gas_used: planned.gas_used,
             evm_lattice: self.state.checksum(),
             writes: planned.writes,
             rejected: planned.rejected,
-        }
+        })
     }
 
     /// Executes `tx` alone.
@@ -1831,4 +1844,41 @@ fn a_relayed_batch_spends_its_bytes_only_once_they_are_verified() {
     let why = refused(&txs, &chain.block(txs.clone()));
     assert!(why[0].is_some() && why[1].is_some());
     assert_eq!(why[2..], [None; 3]);
+}
+
+#[test]
+fn a_chain_sip5_is_not_active_on_has_no_transaction_of_its_types() {
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (me, other) = (address(&owner), address(&classical(2)));
+    let txs = || {
+        let mut txs = vec![
+            Bind::own(&owner, 0, &key, 10).tx(),
+            pq_transfer(me, &key, None, 1, other),
+        ];
+        txs.extend(pq_batch(me, &key, 2, 2, other).iter().map(PqAuthTx::encode));
+        txs
+    };
+    for tx in txs() {
+        let mut chain = Chain::new();
+        chain.state = FlatState::new();
+        let (hash, kind) = (keccak256(&tx).0, tx[0]);
+        // The block is not valid, after a transaction of another type or not.
+        match chain.try_block(vec![transfer(&classical(3), 0, other), tx]) {
+            Err(BlockError::InvalidTx {
+                index: 1,
+                tx_hash: Some(named),
+                reason: InvalidTx::Decode(why),
+            }) => {
+                assert_eq!(named, hash);
+                assert_eq!(why, format!("unsupported transaction type {kind}"));
+            }
+            other => panic!("type {kind:#x}: {other:?}"),
+        }
+    }
+    // Where it is active, a block holds them all.
+    let mut chain = Chain::new();
+    let mut txs = txs();
+    assert_eq!(chain.run(txs.remove(0)), Ran::Ok);
+    let output = chain.block(txs);
+    assert_eq!((output.receipts.len(), output.rejected.len()), (3, 0));
 }

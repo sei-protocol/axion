@@ -19,6 +19,7 @@ members = [
     "crates/seth-giga",
     "crates/seth-gov",
     "crates/seth-rpc",
+    "crates/seth-slh",
     "crates/seth-types",
     "crates/seth-validator",
     "crates/seth-wal",
@@ -63,10 +64,15 @@ warnings = "deny"
 
 # Signature checks and the secret connection run in every consensus test, and
 # unoptimised they are slow enough to time a committee out on a loaded runner.
+# An SLH-DSA signature is some hundred thousand hashes.
 [profile.dev.package]
 chacha20 = { opt-level = 3 }
 chacha20poly1305 = { opt-level = 3 }
 curve25519-dalek = { opt-level = 3 }
 ed25519-dalek = { opt-level = 3 }
+keccak = { opt-level = 3 }
 poly1305 = { opt-level = 3 }
+seth-slh = { opt-level = 3 }
 sha2 = { opt-level = 3 }
+shake = { opt-level = 3 }
+slh-dsa = { opt-level = 3 }

@@ -701,11 +701,10 @@ impl DecodedTx {
     pub fn charged_access_list(&self) -> AccessList {
         let mut list = self.access_list().cloned().unwrap_or_default();
         if let (Some(keys), Some(PqTx::Auth(tx))) = (self.surcharge_keys(), self.pq.as_deref()) {
+            let base = state::slot(tx.sender, 0);
             list.0.push(AccessListItem {
                 address: REGISTRY,
-                storage_keys: (0..keys)
-                    .map(|i| state::slot(tx.sender, i).into())
-                    .collect(),
+                storage_keys: (0..keys).map(|i| (base + U256::from(i)).into()).collect(),
             });
         }
         list

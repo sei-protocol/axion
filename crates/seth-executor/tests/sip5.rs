@@ -1858,7 +1858,9 @@ fn a_chain_sip5_is_not_active_on_has_no_transaction_of_its_types() {
         txs.extend(pq_batch(me, &key, 2, 2, other).iter().map(PqAuthTx::encode));
         txs
     };
-    for tx in txs() {
+    let user = [(address(&classical(4)), 0)];
+    let relayed = || relay(me, &key, 0, calls(&user, other), &[0]);
+    for tx in txs().into_iter().chain(relayed()) {
         let mut chain = Chain::new();
         chain.state = FlatState::new();
         let (hash, kind) = (keccak256(&tx).0, tx[0]);

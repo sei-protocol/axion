@@ -1187,11 +1187,13 @@ impl Node {
         &self,
         txs: Vec<(Tx, u64, U256)>,
         next: u64,
+        replaces: bool,
     ) -> std::result::Result<(), Refused> {
         let mut mempool = self.lock_mempool();
         if mempool.stale(next) {
             return Err(Refused::Stale);
         }
+        mempool.set_replaces(replaces);
         mempool.insert_relay(txs)
     }
 

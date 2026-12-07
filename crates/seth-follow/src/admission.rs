@@ -795,11 +795,14 @@ impl Gate {
                 let nonce = view.nonce(&tx.sender).map_err(read)?;
                 queued.push((pending.clone(), nonce, balance));
             }
-            let params = Params::read(|slot| view.registry(slot)).map_err(read)?;
-            seth_evm_tx::authorize_batch(&txs, &params, view.next, |slot| view.registry(slot))
+            let params = view.params().map_err(read)?;
+            if *params == Params::inactive() {
+                return Err(format!("{:?}", unsupported_type(0, &txs[0])));
+            }
+            seth_evm_tx::authorize_batch(&txs, params, view.next, |slot| view.registry(slot))
                 .map_err(read)?
                 .map_err(|why| format!("unauthorized: {why}"))?;
-            match node.submit_relay(queued, view.next) {
+            match node.submit_relay(queued, view.next, true) {
                 Ok(()) => {
                     for tx in &txs {
                         self.senders.keep(tx.hash, tx.sender, view.next);

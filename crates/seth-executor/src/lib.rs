@@ -1511,7 +1511,7 @@ fn validate_decoded(
             },
         ));
     }
-    if !matches!(tx.tx_type(), 0 | 1 | 2 | 4 | 0x70..=0x73) {
+    if !matches!(tx.tx_type(), 0 | 1 | 2 | 4 | 0x70..=0x73 | 0x75) {
         return Err(unsupported_type(index, &tx));
     }
     Ok(tx)

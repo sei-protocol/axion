@@ -20,11 +20,14 @@ The binary is `target/release/seth-follow`. The same binary runs a follower and 
 
 ### Run a local validator network
 
-The script below starts a committee of four validators on your machine. First it makes a validator key and a node key for each member, in the key file format that sei-tendermint uses. Then it writes the committee file (`autobahn.json`) and a minimal genesis file, and starts the four validators in the background. `umask 077` keeps the private keys readable only by you. You need OpenSSL 3 and `xxd`.
+The script below starts a committee of four validators on your machine. First it makes a validator key and a node key for each member, in the key file format that sei-tendermint uses. Then it writes the committee file (`autobahn.json`) and a minimal genesis file, and starts the four validators in the background. The script runs in a subshell: it stops at the first error, for example if `localnet` already exists, and its `umask 077` keeps the private keys readable only by you without changing your shell. The committee and genesis files stay readable by all, so the Docker image below can read them. You need OpenSSL 3 and `xxd`.
 
 ```sh
+(
+set -e
 umask 077
-mkdir localnet && cd localnet
+mkdir localnet
+cd localnet
 key() {
   openssl genpkey -algorithm ed25519 -outform DER -out "$1.der"
   openssl pkey -inform DER -in "$1.der" -pubout -outform DER | tail -c 32 > "$1.pub"
@@ -40,6 +43,7 @@ for i in 0 1 2 3; do
 done
 echo "{\"evm_chain_id\":713714,\"validators\":[$validators]}" > autobahn.json
 echo '{"genesis_time":"2026-01-01T00:00:00Z","consensus_params":{"block":{"max_gas":"35000000","max_gas_wanted":"35000000"}}}' > genesis.json
+chmod 644 autobahn.json genesis.json
 
 for i in 0 1 2 3; do
   ../target/release/seth-follow autobahn.json --genesis genesis.json --data "data$i" \
@@ -48,6 +52,7 @@ for i in 0 1 2 3; do
     --evm-rpc "http://127.0.0.1:855$i" --rpc "127.0.0.1:855$i" --metrics "127.0.0.1:946$i" > "validator$i.log" 2>&1 &
   echo $! >> validators.pid
 done
+)
 ```
 
 When the network runs, each validator log shows `app hash matches the committee` as roads are finalised. Validator 0 serves JSON-RPC on port 8550, so you can ask it for the latest block number:
@@ -57,21 +62,22 @@ curl -s -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' http://127.0.0.1:8550
 ```
 
-Without `evm_alloc` in `autobahn.json`, every account reads as holding 2^200 wei, as on giga-testnet-0, so any key can send transactions. To start from set balances instead, add `"evm_alloc": {"0x<address>": "0x<wei>"}` before the first start. Then only the listed accounts hold funds, and every other account starts empty. To stop the four validators, run `kill $(cat validators.pid)`.
+Without `evm_alloc` in `autobahn.json`, every account reads as holding 2^200 wei, as on giga-testnet-0, so any key can send transactions. To start from set balances instead, put `"evm_alloc": {"0x<address>": "0x<wei>"}` in `autobahn.json` before the validators first start: edit the `echo` line that writes it, or remove `localnet` and run the script again. Then only the listed accounts hold funds, and every other account starts empty. To stop the four validators, run `kill $(cat localnet/validators.pid)`. To start again from nothing, stop them and remove `localnet`.
 
 ### Follow a network
 
-A follower gets each road from the validators in `autobahn.json` and executes it. Then it compares its app hash with the one the committee signed, and it stops at the first difference. To follow the local network above, run this in the same directory:
+A follower gets each road from the validators in `autobahn.json` and executes it. Then it compares its app hash with the one the committee signed, and it stops at the first difference. To follow the local network above, run this from the Seth checkout:
 
 ```sh
+cd localnet
 ../target/release/seth-follow autobahn.json --genesis genesis.json --data follower \
   --rpc 127.0.0.1:8545 --metrics 127.0.0.1:9464
 ```
 
-To follow a live Giga network, use that network's `autobahn.json` and genesis file. You can also run the follower from the Docker image, which contains only `seth-follow`:
+To follow a live Giga network, use that network's `autobahn.json` and genesis file. You can also run the follower from the Docker image, which contains only `seth-follow`. Run both commands in the directory that holds the network files, here `localnet`. The build reads the Seth checkout (`..`). Stop the follower above first, because both use port 9464.
 
 ```sh
-docker build -t seth-follow .
+docker build -t seth-follow ..
 docker run -v "$PWD/autobahn.json:/etc/seth/autobahn.json:ro" \
   -v "$PWD/genesis.json:/etc/seth/genesis.json:ro" -v seth-follow:/data \
   -p 9464:9464 seth-follow /etc/seth/autobahn.json --genesis /etc/seth/genesis.json \
@@ -142,7 +148,7 @@ These flags apply to every node:
 | `--forward URL` | off | Sends `eth_sendRawTransaction` on to that JSON-RPC server. |
 | `--metrics host:port` | off | Serves Prometheus metrics and health probes. |
 | `--role validator\|rpc\|archive` | none | Checks that the flags fit the role and sets its history. Needs `--data`. |
-| `--history ROADS\|all\|none` | 4,320,000 roads | Block history to keep. A validator role keeps 1,024. Needs `--data`. `none` deletes the history already on disk when the node starts. |
+| `--history ROADS\|all\|none` | 4,320,000 roads | Block history to keep. A validator role keeps 1,024. Needs `--data`. Without the flag, a node refuses to open a longer history than its default. With it, a node drops the older roads, and `none` deletes the history already on disk. |
 | `--store redb\|changelog` | `redb` | State backend. |
 | `--snapshots DIR` | off | Writes a state snapshot every `--snapshot-every` roads (10,000). Needs `--data` and `--store redb`. |
 | `--import DUMP --app-hash HEX`, `--restore SNAPSHOT` | off | Starts from a sei-chain FlatKV dump or state sync snapshot. |

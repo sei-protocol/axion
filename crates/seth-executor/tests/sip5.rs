@@ -1337,3 +1337,40 @@ fn a_grant_does_not_outlive_what_its_sender_may_do() {
     let txs = relayed(3, 2, &[1]);
     assert_eq!(ran(&txs, &chain.block(txs.clone())), [true]);
 }
+
+#[test]
+fn a_stranger_takes_no_place_in_a_relayed_batch() {
+    let mut chain = Chain::new();
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (relayer, other) = (address(&owner), address(&classical(9)));
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    let users: Vec<SigningKey> = (2..5).map(classical).collect();
+    let user: Vec<Address> = users.iter().map(address).collect();
+    let far = chain.height + 100;
+    for key in &users[..2] {
+        assert_eq!(
+            chain.run(grant(key, 0, leave(relayer, far, other))),
+            Ran::Ok
+        );
+    }
+    let pair = |id: u64, second: Address, nonce: u64| {
+        let senders = [(user[0], 1 + id), (second, nonce)];
+        relay(relayer, &key, id, calls(&senders, other), &[1, 1])
+    };
+    // A sender that gave the relayer no leave names the batch and an index
+    // of it. It is refused alone, in the road or left out of it, and the
+    // batch runs whole.
+    let (batch, stray) = (pair(0, user[1], 1), pair(0, user[2], 0));
+    let txs = vec![stray[1].clone(), batch[0].clone(), batch[1].clone()];
+    assert_eq!(ran(&txs, &chain.block(txs.clone())), [false, true, true]);
+    let (batch, stray) = (pair(1, user[1], 2), pair(1, user[2], 0));
+    let output = chain.road(batch.clone(), &stray[1..]);
+    assert_eq!(ran(&batch, &output), [true; 2]);
+    // Nor does it stand in for the member the batch lacks.
+    let (batch, stray) = (pair(2, user[1], 3), pair(2, user[2], 0));
+    let txs = vec![batch[0].clone(), stray[1].clone()];
+    assert_eq!(ran(&txs, &chain.block(txs.clone())), [false; 2]);
+}

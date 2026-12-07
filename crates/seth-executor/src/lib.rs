@@ -1207,18 +1207,27 @@ fn unauthorized(
     let all: Vec<&DecodedTx> = txs.iter().chain(left_out.iter().filter(relayed)).collect();
     let mut batches: HashMap<_, Vec<usize>> = HashMap::new();
     // A transaction left out stands only where its batch has none yet, so
-    // a copy, or another at its index, is not counted.
+    // a copy, or another at its index, is not counted. Nor is a relayed
+    // one whose sender gave its relayer no leave: it stands alone, and
+    // takes no place in a batch that is whole without it.
+    let member = |tx: &&DecodedTx| match seth_evm_tx::batch_of(tx) {
+        Some(batch) if batch.3 => seth_evm_tx::relay_member(tx, &params, env.number, slot)
+            .map(|member| member.then_some(batch)),
+        batch => Ok(batch),
+    };
+    let members: Result<Vec<_>, _> = all.par_iter().map(member).collect();
+    let members = members.map_err(EngineError::State)?;
     let mut counted = HashSet::new();
-    for (i, tx) in all.iter().enumerate() {
-        if let Some(batch) = seth_evm_tx::batch_of(tx) {
+    for (i, (tx, batch)) in all.iter().zip(&members).enumerate() {
+        if let Some(batch) = *batch {
             if counted.insert((batch, seth_evm_tx::relay_index(tx))) || i < txs.len() {
                 batches.entry(batch).or_default().push(i);
             }
         }
     }
     let mut units = Vec::with_capacity(txs.len());
-    for (i, tx) in txs.iter().enumerate() {
-        match seth_evm_tx::batch_of(tx).map(|batch| &batches[&batch]) {
+    for (i, batch) in members[..txs.len()].iter().enumerate() {
+        match batch.map(|batch| &batches[&batch]) {
             None => units.push(vec![i]),
             Some(batch) if batch[0] == i => units.push(batch.clone()),
             Some(_) => {}

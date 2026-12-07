@@ -40,6 +40,8 @@ With `--data` the follower refuses to start if its state followed a different ge
 
 `SETH_CPUS` caps the threads Seth sizes its pools from; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#threads).
 
+`SETH_TRANSPORT=tls` carries peer connections over TLS 1.3 on two sockets a peer, one for votes and QCs and one for lane blocks and roads, in place of the SecretConnection sei-chain speaks. Every node of a network must set it, so it suits a network of Seth nodes only: a node on one transport fails the handshake with a node on the other.
+
 ### RPC
 
 `--rpc host:port` serves Ethereum JSON-RPC over HTTP and WebSocket from the executed state. With `--data` it also serves the blocks, transactions, receipts and logs it executed. `--forward URL` sends `eth_sendRawTransaction` on to that JSON-RPC server, typically a validator's EVM RPC, and passes back its answer; without it the follower takes no transactions unless it runs as a committee member. `eth_getBlockReceipts` writes each block's receipts JSON once and serves it to every caller while the receipts held take at most `--receipts-mib N`, 256 MiB by default, dropping the oldest block first but always keeping the newest, even when it alone takes more.

@@ -8,7 +8,7 @@ This document describes Seth at commit `dd80706b` and compares it with seid at s
 | --- | --- |
 | `seth-follow` | The node binary. Syncs roads, executes them, checks AppQCs, saves state, serves RPC. With `--validator-key` it is also a committee member. |
 | `seth-validator` | Autobahn committee member: consensus, lanes, mempool, app votes, persisted consensus record, served roads. |
-| `seth-p2p` | Tendermint SecretConnection, giga handshake, stream multiplexer, typed Giga RPCs, signature and QC verification. |
+| `seth-p2p` | Tendermint SecretConnection or, with `SETH_TRANSPORT=tls`, TLS 1.3 on two sockets; giga handshake, stream multiplexer, typed Giga RPCs, signature and QC verification. |
 | `seth-giga` | Network rules on top of the executor: block context, SIP-6 ordering, base fee, cursor and epoch rows, AppHash. |
 | `seth-executor` | Executes one ordered road against `FlatState`, builds receipts and the state hash. |
 | `seth-engine` | Engine interface and the `Sequential` reference engine (revm). |

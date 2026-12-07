@@ -32,8 +32,9 @@ jobs:
       shadow: false
       approve-on-success: true
       allowed-bots: seidroid[bot]
-      # Trial Hydrogen at medium thinking before it becomes the default.
-      scout-models: openai/gpt-6.2-sol,google-vertex/gemini-4-hydrogen:medium
+      # Trial Hydrogen at medium thinking before it becomes the default, and
+      # Terra and Astra as extra scouts.
+      scout-models: openai/gpt-6.2-sol,google-vertex/gemini-4-hydrogen:medium,openai/gpt-6.1-terra,openai/gpt-6.2-astra:medium
       # The review's sandbox hides the runner's Rust toolchain and has no network,
       # so install a pinned toolchain into the sandbox's home and fetch the crates
       # first. Keep this version in sync with warm-cache's RUST_TOOLCHAIN below.

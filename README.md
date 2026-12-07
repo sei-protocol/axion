@@ -20,9 +20,10 @@ The binary is `target/release/seth-follow`. The same binary runs a follower and 
 
 ### Run a local validator network
 
-The script below starts a committee of four validators on your machine. First it makes a validator key and a node key for each member, in the key file format that sei-tendermint uses. Then it writes the committee file (`autobahn.json`) and a minimal genesis file, and starts the four validators in the background. You need OpenSSL 3 and `xxd`.
+The script below starts a committee of four validators on your machine. First it makes a validator key and a node key for each member, in the key file format that sei-tendermint uses. Then it writes the committee file (`autobahn.json`) and a minimal genesis file, and starts the four validators in the background. `umask 077` keeps the private keys readable only by you. You need OpenSSL 3 and `xxd`.
 
 ```sh
+umask 077
 mkdir localnet && cd localnet
 key() {
   openssl genpkey -algorithm ed25519 -outform DER -out "$1.der"
@@ -45,6 +46,7 @@ for i in 0 1 2 3; do
     --node-key "node$i.json" --validator-key "validator$i.json" \
     --validator-listen "127.0.0.1:2700$i" --validator-addr "127.0.0.1:2700$i" \
     --evm-rpc "http://127.0.0.1:855$i" --rpc "127.0.0.1:855$i" --metrics "127.0.0.1:946$i" > "validator$i.log" 2>&1 &
+  echo $! >> validators.pid
 done
 ```
 
@@ -55,7 +57,7 @@ curl -s -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' http://127.0.0.1:8550
 ```
 
-To give an account a balance at genesis, add `"evm_alloc": {"0x<address>": "0x<wei>"}` to `autobahn.json` before the first start. To stop the network, run `pkill -x seth-follow`.
+Without `evm_alloc` in `autobahn.json`, every account reads as holding 2^200 wei, as on giga-testnet-0, so any key can send transactions. To start from set balances instead, add `"evm_alloc": {"0x<address>": "0x<wei>"}` before the first start. Then only the listed accounts hold funds, and every other account starts empty. To stop the four validators, run `kill $(cat validators.pid)`.
 
 ### Follow a network
 
@@ -140,7 +142,7 @@ These flags apply to every node:
 | `--forward URL` | off | Sends `eth_sendRawTransaction` on to that JSON-RPC server. |
 | `--metrics host:port` | off | Serves Prometheus metrics and health probes. |
 | `--role validator\|rpc\|archive` | none | Checks that the flags fit the role and sets its history. Needs `--data`. |
-| `--history ROADS\|all\|none` | 4,320,000 roads | Block history to keep. A validator role keeps 1,024. |
+| `--history ROADS\|all\|none` | 4,320,000 roads | Block history to keep. A validator role keeps 1,024. Needs `--data`. `none` deletes the history already on disk when the node starts. |
 | `--store redb\|changelog` | `redb` | State backend. |
 | `--snapshots DIR` | off | Writes a state snapshot every `--snapshot-every` roads (10,000). Needs `--data` and `--store redb`. |
 | `--import DUMP --app-hash HEX`, `--restore SNAPSHOT` | off | Starts from a sei-chain FlatKV dump or state sync snapshot. |
@@ -214,8 +216,8 @@ Two measured results show the scale. Both come from the benchmark records linked
 To measure the offline ceiling yourself, make inputs with [sei-load](https://github.com/sei-protocol/sei-load) and give them to the `ceiling` example:
 
 ```sh
-go run ./cmd/offline-inputs -kind transfer -senders 20000 -out ceil/transfer   # in sei-load
-cargo run --release -p seth-giga --example ceiling -- ceil/transfer 2000 8
+go run ./cmd/offline-inputs -kind transfer -senders 20000 -out "$HOME/ceil/transfer"   # in sei-load
+cargo run --release -p seth-giga --example ceiling -- "$HOME/ceil/transfer" 2000 8      # in seth
 ```
 
 The comment at the top of the [ceiling example](crates/seth-giga/examples/ceiling.rs) explains its options, such as `SEQUENTIAL`, `EVM2` and `EVM2_BLOCK_STM`.

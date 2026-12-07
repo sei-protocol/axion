@@ -436,29 +436,16 @@ const ACCESS_KEY_GAS: u64 = 1_900;
 /// with bytes `raw`, so nonce, fee and gas rules need no second
 /// implementation. Its signature is a placeholder nothing recovers.
 ///
-/// A `PQAuthTx` keeps its call. Its SIP-5 intrinsic surcharge is charged as
-/// an access-list entry for the sender's binding slots in the registry,
-/// rounded up to a whole storage key: at most 1,899 gas over the schedule.
+/// A `PQAuthTx` keeps its call. Its SIP-5 intrinsic surcharge is charged
+/// through [`DecodedTx::charged_access_list`], at most 1,899 gas over the
+/// schedule, and is no part of the stand-in, whose size is that of `raw`.
 /// The other two become a call from the payer to the registry carrying
 /// `raw`, which the registry decodes and applies; calldata gas stands for
 /// `G_auth_byte`.
 fn stand_in(pq: &PqTx, raw: &[u8], hash: B256) -> TxEnvelope {
     let fees = pq.fees();
     let (to, value, input, access_list) = match pq {
-        PqTx::Auth(tx) => {
-            let keys = tx
-                .surcharge()
-                .saturating_sub(ACCESS_ADDRESS_GAS)
-                .div_ceil(ACCESS_KEY_GAS);
-            let mut list = tx.access_list.0.clone();
-            list.push(AccessListItem {
-                address: REGISTRY,
-                storage_keys: (0..keys)
-                    .map(|i| state::slot(tx.sender, i).into())
-                    .collect(),
-            });
-            (tx.to, tx.value, tx.data.clone(), AccessList(list))
-        }
+        PqTx::Auth(tx) => (tx.to, tx.value, tx.data.clone(), tx.access_list.clone()),
         PqTx::SetKey(_) => (
             TxKind::Call(REGISTRY),
             U256::ZERO,
@@ -683,6 +670,41 @@ impl DecodedTx {
     /// The EIP-2930 access list, `None` for legacy transactions.
     pub fn access_list(&self) -> Option<&AccessList> {
         self.tx.access_list()
+    }
+
+    /// How many storage keys of the registry the engines charge a `PQAuthTx`
+    /// for in place of its SIP-5 surcharge, rounded up to a whole key.
+    fn surcharge_keys(&self) -> Option<u64> {
+        let Some(PqTx::Auth(tx)) = self.pq.as_deref() else {
+            return None;
+        };
+        let keys = tx.surcharge().saturating_sub(ACCESS_ADDRESS_GAS);
+        Some(keys.div_ceil(ACCESS_KEY_GAS))
+    }
+
+    /// The gas [`Self::charged_access_list`] costs over the transaction's
+    /// own access list.
+    pub fn charged_surcharge(&self) -> u64 {
+        self.surcharge_keys()
+            .map_or(0, |keys| ACCESS_ADDRESS_GAS + keys * ACCESS_KEY_GAS)
+    }
+
+    /// The access list the engines run the transaction with: its own, and
+    /// for a `PQAuthTx` an entry of the sender's binding slots in the
+    /// registry that costs [`Self::charged_surcharge`]. Building the entry
+    /// costs in proportion to the surcharge, so it is for a transaction that
+    /// is authorized.
+    pub fn charged_access_list(&self) -> AccessList {
+        let mut list = self.access_list().cloned().unwrap_or_default();
+        if let (Some(keys), Some(PqTx::Auth(tx))) = (self.surcharge_keys(), self.pq.as_deref()) {
+            list.0.push(AccessListItem {
+                address: REGISTRY,
+                storage_keys: (0..keys)
+                    .map(|i| state::slot(tx.sender, i).into())
+                    .collect(),
+            });
+        }
+        list
     }
 
     /// The EIP-7702 authorization list, `None` for other types.
@@ -1094,6 +1116,43 @@ mod tests {
         ] {
             assert_eq!(recipient(&raw), None, "{why}");
         }
+    }
+
+    #[test]
+    fn a_sip5_surcharge_takes_no_room_until_it_is_charged() {
+        // A transaction of a batch that carries no signature, yet whose share
+        // of an SLH-DSA verification is over a thousand storage keys.
+        let tx = seth_sip5::tx::PqAuthTx {
+            fees: seth_sip5::tx::Fees {
+                chain_id: CHAIN_ID,
+                nonce: 1,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 1,
+                gas_limit: 3_000_000,
+            },
+            to: TxKind::Call(Address::ZERO),
+            value: U256::ZERO,
+            data: Bytes::new(),
+            access_list: AccessList::default(),
+            sender: Address::repeat_byte(7),
+            alg_id: seth_sip5::SLH_DSA_SHAKE_192F,
+            batch: Some(seth_sip5::tx::Batch {
+                first_nonce: 0,
+                count: 2,
+            }),
+            classical_signature: Bytes::new(),
+            pq_signature: Bytes::new(),
+        };
+        let decoded = decode(&tx.encode()).unwrap();
+        assert_eq!(decoded.access_list().map(|list| list.len()), Some(0));
+        let charged = decoded.charged_access_list();
+        let [entry] = &charged.0[..] else {
+            panic!("one entry for the surcharge")
+        };
+        let gas = ACCESS_ADDRESS_GAS + ACCESS_KEY_GAS * entry.storage_keys.len() as u64;
+        assert!(entry.storage_keys.len() > 1_000);
+        assert!((tx.surcharge()..tx.surcharge() + ACCESS_KEY_GAS).contains(&gas));
+        assert_eq!(decoded.charged_surcharge(), gas);
     }
 
     #[test]

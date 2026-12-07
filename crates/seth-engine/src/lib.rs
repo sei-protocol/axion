@@ -393,6 +393,10 @@ pub fn effective_gas_price(tx: &DecodedTx, base_fee: u64) -> u128 {
 }
 
 pub fn tx_env(tx: &DecodedTx) -> TxEnv {
+    tx_env_with(tx, tx.charged_access_list())
+}
+
+fn tx_env_with(tx: &DecodedTx, access_list: revm::context::transaction::AccessList) -> TxEnv {
     let mut env = TxEnv {
         tx_type: tx.evm_type(),
         caller: Address::from(tx.sender),
@@ -407,7 +411,7 @@ pub fn tx_env(tx: &DecodedTx) -> TxEnv {
         data: Bytes::copy_from_slice(tx.input()),
         nonce: tx.nonce(),
         chain_id: tx.chain_id(),
-        access_list: tx.access_list().cloned().unwrap_or_default(),
+        access_list,
         gas_priority_fee: tx.max_priority_fee_per_gas(),
         blob_hashes: Vec::new(),
         max_fee_per_blob_gas: 0,
@@ -447,8 +451,11 @@ fn instructions<DB: Database>(spec: SpecId) -> EthInstructions<EthInterpreter, M
 /// The gas `tx` is charged under `spec` before it runs, or why the engine
 /// refuses it for want of that gas or of its EIP-7623 calldata floor.
 pub fn initial_gas(tx: &DecodedTx, spec: SpecId) -> Result<InitialAndFloorGas, InvalidTransaction> {
+    initial_gas_of(tx_env(tx), spec)
+}
+
+fn initial_gas_of(tx: TxEnv, spec: SpecId) -> Result<InitialAndFloorGas, InvalidTransaction> {
     let cfg = cfg(spec);
-    let tx = tx_env(tx);
     let eip2780 = cfg.is_amsterdam_eip2780_enabled().then(|| Eip2780TxInfo {
         value: tx.value,
         is_self_transfer: tx.kind.to() == Some(&tx.caller),
@@ -471,13 +478,26 @@ pub fn tx_gas_cap(spec: SpecId) -> u64 {
 
 /// Why a block at `env` rejects `tx` before charging it gas, apart from its
 /// nonce, its sender's code and the gas earlier transactions use.
+///
+/// A SIP-5 surcharge is added as a number, not as the access-list entry the
+/// engines run it with: this runs before anything shows who sent `tx`.
 pub fn check_tx(env: &Env, tx: &DecodedTx) -> Result<(), InvalidTransaction> {
+    let own = tx_env_with(tx, tx.access_list().cloned().unwrap_or_default());
     let context = Context::mainnet()
         .with_cfg(env.cfg())
         .with_block(env.block())
-        .with_tx(tx_env(tx));
+        .with_tx(own.clone());
     validate_tx_env(context, env.spec)?;
-    initial_gas(tx, env.spec).map(|_| ())
+    let initial_gas = initial_gas_of(own, env.spec)?
+        .initial_total_gas()
+        .saturating_add(tx.charged_surcharge());
+    if initial_gas > tx.gas_limit() {
+        return Err(InvalidTransaction::CallGasCostMoreThanGasLimit {
+            gas_limit: tx.gas_limit(),
+            initial_gas,
+        });
+    }
+    Ok(())
 }
 
 /// Runs `tx` on top of `state` in `env` and discards its effects, as `eth_call` does.
@@ -662,6 +682,58 @@ mod tests {
         assert_eq!(
             (stale.reason(), stale.to_string()),
             (Rejection::NonceTooLow, "nonce 3 too low, expected 5".into())
+        );
+    }
+
+    #[test]
+    fn a_sip5_surcharge_is_checked_as_the_gas_the_engines_charge_for_it() {
+        let env = Env {
+            chain_id: 1,
+            spec: SpecId::AMSTERDAM,
+            number: 1,
+            timestamp: 0,
+            time_nanos: 0,
+            gas_limit: 30_000_000,
+            coinbase: Address::ZERO,
+            base_fee: 1,
+            prevrandao: B256::ZERO,
+            parent_hash: B256::ZERO,
+            epoch: None,
+            closing_epoch: None,
+        };
+        let tx = |gas_limit| {
+            let tx = seth_sip5::tx::PqAuthTx {
+                fees: seth_sip5::tx::Fees {
+                    chain_id: 1,
+                    nonce: 1,
+                    max_priority_fee_per_gas: 1,
+                    max_fee_per_gas: 1,
+                    gas_limit,
+                },
+                to: TxKind::Call(Address::ZERO),
+                value: U256::ZERO,
+                data: Bytes::from_static(&[1, 0, 2]),
+                access_list: Default::default(),
+                sender: Address::repeat_byte(7),
+                alg_id: seth_sip5::SLH_DSA_SHAKE_192F,
+                batch: Some(seth_sip5::tx::Batch {
+                    first_nonce: 0,
+                    count: 2,
+                }),
+                classical_signature: Bytes::new(),
+                pq_signature: Bytes::new(),
+            };
+            seth_evm_tx::decode(&tx.encode()).unwrap()
+        };
+        let charged = initial_gas(&tx(10_000_000), env.spec)
+            .unwrap()
+            .initial_total_gas();
+        assert!(charged > 2_000_000);
+        assert_eq!(check_tx(&env, &tx(charged)), Ok(()));
+        let short = tx(charged - 1);
+        assert_eq!(
+            check_tx(&env, &short).unwrap_err(),
+            initial_gas(&short, env.spec).unwrap_err()
         );
     }
 

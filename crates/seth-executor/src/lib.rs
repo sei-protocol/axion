@@ -1210,10 +1210,30 @@ fn unauthorized(
     // a copy, or another at its index, is not counted. Nor is a relayed
     // one whose sender gave its relayer no leave: it stands alone, and
     // takes no place in a batch that is whole without it.
-    let member = |tx: &&DecodedTx| match seth_evm_tx::batch_of(tx) {
-        Some(batch) if batch.3 => seth_evm_tx::relay_member(tx, &params, env.number, slot)
-            .map(|member| member.then_some(batch)),
-        batch => Ok(batch),
+    // Nor is one the first transaction of its batch gives no place: a
+    // batch is told by its first transaction, which names the others.
+    let leads: HashMap<_, _> = all
+        .iter()
+        .filter(|tx| relayed(tx) && seth_evm_tx::relay_index(tx) == 0)
+        .map(|tx| (B256::from(tx.hash), *tx))
+        .collect();
+    let member = |tx: &&DecodedTx| {
+        let Some(batch) = seth_evm_tx::batch_of(tx) else {
+            return Ok(None);
+        };
+        if !batch.3 {
+            return Ok(Some((batch, B256::ZERO)));
+        }
+        let lead = seth_evm_tx::relay_lead(tx).filter(|lead| {
+            leads
+                .get(lead)
+                .is_some_and(|lead| seth_evm_tx::relay_places(lead, tx))
+        });
+        let Some(lead) = lead else {
+            return Ok(None);
+        };
+        seth_evm_tx::relay_member(tx, &params, env.number, slot)
+            .map(|member| member.then_some((batch, lead)))
     };
     let members: Result<Vec<_>, _> = all.par_iter().map(member).collect();
     let members = members.map_err(EngineError::State)?;

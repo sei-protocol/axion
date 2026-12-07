@@ -132,6 +132,7 @@ impl Account {
             pq_signature: Bytes::new(),
             batch: None,
             relay: None,
+            proof: Default::default(),
         };
         Some((key, tx))
     }

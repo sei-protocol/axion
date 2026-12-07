@@ -1151,6 +1151,7 @@ fn pq_transfer(sender: [u8; 20], nonce: u64, alg: u8) -> seth_sip5::tx::PqAuthTx
         alg_id: alg,
         batch: None,
         relay: None,
+        proof: Default::default(),
         classical_signature: Default::default(),
         pq_signature: Default::default(),
     }

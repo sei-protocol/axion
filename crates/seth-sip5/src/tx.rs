@@ -75,6 +75,11 @@ pub struct PqAuthTx {
     /// empty unless it is its batch's first.
     pub batch: Option<Batch>,
     pub relay: Option<Relay>,
+    /// What places a relayed transaction in its batch: on the first, the
+    /// [`message`](Self::message) of each transaction of the batch in
+    /// index order; on another, the hash of the first. No signature covers
+    /// it, and it is empty outside a relayed batch.
+    pub proof: Bytes,
     pub classical_signature: Bytes,
     pub pq_signature: Bytes,
 }
@@ -273,17 +278,20 @@ impl PqAuthTx {
     pub fn encode(&self) -> Vec<u8> {
         let mut f = self.unsigned();
         f.extend::<[&dyn Encodable; 2]>([&self.classical_signature, &self.pq_signature]);
+        if self.relay.is_some() {
+            f.push(&self.proof);
+        }
         typed(self.ty(), &f)
     }
 
     /// The bytes `G_auth_byte` and `MaxPQAuthBytesPerBlock` count: the
-    /// encoded sender, algorithm, batch and signatures.
+    /// encoded sender, algorithm, batch, signatures and proof.
     pub fn auth_bytes(&self) -> u64 {
         let batch = self
             .batch
             .map_or(0, |b| encoded(&[&b.first_nonce, &b.count]));
         let relay = self.relay.map_or(0, |r| {
-            encoded(&[&r.relayer, &r.id, &r.count, &r.index, &r.grant])
+            encoded(&[&r.relayer, &r.id, &r.count, &r.index, &r.grant, &self.proof])
         });
         batch
             + relay
@@ -316,6 +324,7 @@ impl PqAuthTx {
             alg_id,
             batch: None,
             relay: None,
+            proof: Bytes::new(),
             classical_signature: zeros(if classical { 65 } else { 0 }),
             pq_signature: zeros(lengths(alg_id).map_or(0, |(_, len)| len)),
         };
@@ -323,9 +332,9 @@ impl PqAuthTx {
     }
 
     /// The gas SIP-5 adds to the transaction's intrinsic gas. A batch's
-    /// transactions share the price of its one signature, verification and
-    /// binding read, each rounding its share up, so the one that carries
-    /// the signature pays no more than the others.
+    /// transactions share the price of its one signature, verification,
+    /// binding read and proofs, each rounding its share up, so the one that
+    /// carries the signature pays no more than the others.
     pub fn surcharge(&self) -> u64 {
         let ecdsa = if self.classical_signature.is_empty() {
             0
@@ -333,17 +342,18 @@ impl PqAuthTx {
             gas::ADDITIONAL_ECDSA
         };
         let once = gas::verify(self.alg_id) + gas::BINDING_READ;
-        let (count, grant) = match (self.batch, self.relay) {
-            (_, Some(relay)) => (relay.count, gas::RELAY_READ),
-            (Some(batch), None) => (batch.count, 0),
+        let (count, grant, proofs) = match (self.batch, self.relay) {
+            (_, Some(relay)) => (relay.count, gas::RELAY_READ, proofs(relay.count)),
+            (Some(batch), None) => (batch.count, 0, 0),
             (None, None) => return gas::AUTH_BYTE * self.auth_bytes() + once + ecdsa,
         };
         // What the one signature adds to the empty one of the others.
         let signature = lengths(self.alg_id).map_or(0, |(_, len)| {
             (len + alloy_rlp::length_of_length(len) - 1) as u64
         });
-        let own = self.auth_bytes() + 1 - self.pq_signature.length() as u64;
-        let shared = once + gas::AUTH_BYTE * signature;
+        let carried = self.pq_signature.length() + self.relay.map_or(0, |_| self.proof.length());
+        let own = self.auth_bytes() + 1 - carried as u64;
+        let shared = once + gas::AUTH_BYTE * (signature + proofs);
         gas::AUTH_BYTE * own
             + shared.div_ceil(u64::from(count.max(1)))
             + gas::BATCH_LEAF
@@ -407,6 +417,13 @@ impl PqAuthTx {
                 exact(buf, signature, "PQ signature length")?,
             )
         };
+        let proof = match relay {
+            Some(relay) => {
+                let leaves = if relay.index == 0 { relay.count } else { 1 };
+                exact(buf, 32 * usize::from(leaves), "relayed batch proof length")?
+            }
+            None => Bytes::new(),
+        };
         Ok(Self {
             fees,
             to,
@@ -417,10 +434,24 @@ impl PqAuthTx {
             alg_id,
             batch,
             relay,
+            proof,
             classical_signature,
             pq_signature,
         })
     }
+
+    /// The [`message`](Self::message) the first transaction of a relayed
+    /// batch, `self`, gives the transaction at `index`.
+    pub fn leaf(&self, index: u16) -> Option<&[u8]> {
+        let at = 32 * usize::from(index);
+        self.proof.get(at..at + 32).filter(|_| self.leads())
+    }
+}
+
+/// The encoded bytes of the proofs of a relayed batch of `count`.
+fn proofs(count: u16) -> u64 {
+    let leaves = 32 * usize::from(count);
+    (leaves + alloy_rlp::length_of_length(leaves) + 33 * usize::from(count.max(1) - 1)) as u64
 }
 
 /// The root of the binary Merkle tree over `leaves`, a node without a
@@ -535,6 +566,11 @@ pub fn sign_relay(
     let leaves: Vec<B256> = txs.iter().map(PqAuthTx::message).collect();
     let message = relay_message(&txs[0], &leaves).expect("a relayed batch");
     txs[0].pq_signature = sign(&message).into();
+    txs[0].proof = leaves.concat().into();
+    let lead = keccak256(txs[0].encode());
+    for tx in &mut txs[1..] {
+        tx.proof = lead.to_vec().into();
+    }
     true
 }
 
@@ -841,6 +877,7 @@ mod tests {
             alg_id: alg,
             batch: None,
             relay: None,
+            proof: Default::default(),
             classical_signature: Bytes::new(),
             pq_signature: bytes(lengths(alg).unwrap().1),
         }
@@ -1136,5 +1173,35 @@ mod tests {
         let mut other = auth(ML_DSA_87);
         other.fees.chain_id += 1;
         assert_ne!(other.message(), message);
+    }
+
+    #[test]
+    fn a_relayed_batch_names_its_transactions_and_shares_their_cost() {
+        let mut txs = vec![auth(ML_DSA_87); 3];
+        let (len, relayer) = (lengths(ML_DSA_87).unwrap().1, Address::repeat_byte(9));
+        assert!(sign_relay(&mut txs, &[1; 3], relayer, ML_DSA_87, 4, |_| {
+            vec![0xab; len]
+        }));
+        let lead = keccak256(txs[0].encode());
+        for (i, tx) in txs.iter().enumerate() {
+            assert_eq!(Tx::decode(&tx.encode()), Ok(Tx::Auth(tx.clone())));
+            assert_eq!(txs[0].leaf(i as u16), Some(tx.message().as_slice()));
+            assert!(i == 0 || tx.proof[..] == lead[..]);
+            // A proof of any other length does not decode.
+            let mut short = tx.clone();
+            short.proof = short.proof.slice(1..);
+            assert!(Tx::decode(&short.encode()).is_err());
+        }
+        assert_eq!(txs[1].leaf(0), None);
+        assert_eq!(txs[0].leaf(3), None);
+        // Together they pay for every authentication byte once, the one
+        // verification and binding read, and a leaf and a grant read each.
+        let bytes: u64 = txs.iter().map(PqAuthTx::auth_bytes).sum();
+        let exact = gas::AUTH_BYTE * bytes
+            + gas::verify(ML_DSA_87)
+            + gas::BINDING_READ
+            + 3 * (gas::BATCH_LEAF + gas::RELAY_READ);
+        let paid: u64 = txs.iter().map(PqAuthTx::surcharge).sum();
+        assert!((exact..exact + 3).contains(&paid), "{paid} {exact}");
     }
 }

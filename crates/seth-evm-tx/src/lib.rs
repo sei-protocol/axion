@@ -284,6 +284,28 @@ pub fn relay_index(tx: &DecodedTx) -> u16 {
     }
 }
 
+/// The hash of the first transaction of the relayed batch `tx` places
+/// itself in: its own if it is the first.
+pub fn relay_lead(tx: &DecodedTx) -> Option<B256> {
+    match tx.pq.as_deref() {
+        Some(PqTx::Auth(auth)) if auth.leads() => Some(B256::from(tx.hash)),
+        Some(PqTx::Auth(auth)) => B256::try_from(&auth.proof[..]).ok(),
+        _ => None,
+    }
+}
+
+/// Whether `lead`, the first transaction of a relayed batch, gives `tx`
+/// the place `tx` takes in it.
+pub fn relay_places(lead: &DecodedTx, tx: &DecodedTx) -> bool {
+    let (Some(PqTx::Auth(lead)), Some(PqTx::Auth(auth))) = (lead.pq.as_deref(), tx.pq.as_deref())
+    else {
+        return false;
+    };
+    auth.relay
+        .and_then(|relay| lead.leaf(relay.index))
+        .is_some_and(|leaf| leaf == auth.message().as_slice())
+}
+
 /// Whether the relayed transaction `tx` is one of its relayer's batch at
 /// `height`: its sender let the relayer sign this call for it until now,
 /// and is itself in a mode that originates transactions. A grant does not
@@ -325,11 +347,15 @@ fn relay_len<T: Borrow<DecodedTx>>(txs: &[T]) -> usize {
     let Some((alg, lead)) = txs.first().and_then(auth) else {
         return 0;
     };
+    let first = txs[0].borrow();
     let count = usize::from(lead.count);
     let whole = txs.len() >= count
         && (0..count).all(|i| {
+            let tx = txs[i].borrow();
             auth(&txs[i]).is_some_and(|(a, relay)| {
                 a == alg
+                    && relay_lead(tx) == Some(B256::from(first.hash))
+                    && relay_places(first, tx)
                     && relay
                         == seth_sip5::tx::Relay {
                             index: i as u16,

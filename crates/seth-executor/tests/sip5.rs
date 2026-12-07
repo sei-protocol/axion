@@ -248,6 +248,7 @@ fn pq_transfer(
         alg_id: key.alg(),
         batch: None,
         relay: None,
+        proof: Default::default(),
         classical_signature: Bytes::new(),
         pq_signature: Bytes::new(),
     };
@@ -1075,6 +1076,7 @@ fn calls(senders: &[(Address, u64)], to: Address) -> Vec<PqAuthTx> {
             alg_id: ML_DSA_87,
             batch: None,
             relay: None,
+            proof: Default::default(),
             classical_signature: Bytes::new(),
             pq_signature: Bytes::new(),
         })
@@ -1373,4 +1375,47 @@ fn a_stranger_takes_no_place_in_a_relayed_batch() {
     let (batch, stray) = (pair(2, user[1], 3), pair(2, user[2], 0));
     let txs = vec![batch[0].clone(), stray[1].clone()];
     assert_eq!(ran(&txs, &chain.block(txs.clone())), [false; 2]);
+}
+
+#[test]
+fn a_relayed_batch_is_told_by_its_first_transaction() {
+    let mut chain = Chain::new();
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (relayer, other) = (address(&owner), address(&classical(9)));
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    let users: Vec<SigningKey> = (2..4).map(classical).collect();
+    let user: Vec<Address> = users.iter().map(address).collect();
+    let far = chain.height + 100;
+    for key in &users {
+        assert_eq!(
+            chain.run(grant(key, 0, leave(relayer, far, other))),
+            Ran::Ok
+        );
+    }
+    // The same calls under the same id, signed by the relayer and by a key
+    // that is not its own: the transactions that follow differ only in the
+    // first transaction they name.
+    let pair = |id: u64, key: &Key| {
+        let senders = [(user[0], 1 + id), (user[1], 1 + id)];
+        relay(relayer, key, id, calls(&senders, other), &[1, 1])
+    };
+    let forger = pq(ML_DSA_87, 7);
+    let (batch, stray) = (pair(0, &key), pair(0, &forger));
+    assert_ne!(batch[1], stray[1]);
+    // One that names a first transaction the block lacks takes no place in
+    // the batch, in the road or left out of it.
+    let txs = vec![stray[1].clone(), batch[0].clone(), batch[1].clone()];
+    assert_eq!(ran(&txs, &chain.block(txs.clone())), [false, true, true]);
+    let (batch, stray) = (pair(1, &key), pair(1, &forger));
+    let output = chain.road(batch.clone(), &stray[1..]);
+    assert_eq!(ran(&batch, &output), [true; 2]);
+    // Nor does it stand in for the one the batch lacks, and a batch whose
+    // first transaction the relayer did not sign is refused whole.
+    let (batch, stray) = (pair(2, &key), pair(2, &forger));
+    for txs in [vec![batch[0].clone(), stray[1].clone()], stray] {
+        assert_eq!(ran(&txs, &chain.block(txs.clone())), [false; 2]);
+    }
 }

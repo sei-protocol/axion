@@ -344,6 +344,7 @@ impl Block<'_> {
         let db = evm.ctx.journaled_state.db_mut();
         db.tx = tx;
         db.reads.clear();
+        evm.precompiles.begin_tx(decoded);
         evm.ctx.set_tx(tx_env(decoded));
         // [`Block::writes`] credits the coinbase its tip.
         let mut handler = TxHandler::<_, EVMError<MemoryError, InvalidTransaction>, _>::new(

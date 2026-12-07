@@ -11,6 +11,8 @@ use revm::{
     state::Bytecode,
 };
 
+use seth_evm_tx::DecodedTx;
+
 use crate::natives::{NativeCall, NativeOutcome, NativeState, Natives};
 use crate::{Env, SSTORE_SET};
 
@@ -29,6 +31,7 @@ pub struct Provider<'a> {
     natives: &'a dyn Natives,
     env: &'a Env,
     warm: AddressSet,
+    registry_tx: bool,
 }
 
 impl<'a> Provider<'a> {
@@ -38,6 +41,7 @@ impl<'a> Provider<'a> {
             natives,
             env,
             warm: AddressSet::default(),
+            registry_tx: false,
         };
         provider.warm_all();
         provider
@@ -47,6 +51,11 @@ impl<'a> Provider<'a> {
     fn warm_all(&mut self) {
         self.warm = self.eth.warm_addresses().clone();
         self.warm.extend(self.natives.addresses().iter().copied());
+    }
+
+    /// Says which transaction runs next. Call it before every one.
+    pub fn begin_tx(&mut self, tx: &DecodedTx) {
+        self.registry_tx = tx.is_registry();
     }
 
     fn native(&self, address: &Address) -> bool {
@@ -70,6 +79,8 @@ impl<CTX: ContextTr> PrecompileProvider<CTX> for Provider<'_> {
         context: &mut CTX,
         inputs: &CallInputs,
     ) -> Result<Option<InterpreterResult>, String> {
+        // The outermost call of a transaction is the first one it makes.
+        let registry_tx = std::mem::take(&mut self.registry_tx);
         let address = inputs.bytecode_address;
         if !self.native(&address) {
             return self.eth.run(context, inputs);
@@ -98,6 +109,7 @@ impl<CTX: ContextTr> PrecompileProvider<CTX> for Provider<'_> {
             read_only: inputs.is_static,
             delegate_call,
             input: &input,
+            registry_tx,
             env: self.env,
         };
         let outcome = self.natives.run(&call, &mut state);

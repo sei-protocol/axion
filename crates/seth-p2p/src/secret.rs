@@ -67,6 +67,18 @@ impl<S: AsyncRead + AsyncWrite> SecretConnection<S> {
         Self::agree(io, crate::hot::scheme().is_some()).await
     }
 
+    /// A connection over `io`, which already seals and authenticates what
+    /// it carries and buffers writes until flushed, with the `challenge`
+    /// that names its session.
+    pub fn sealed_below(io: S, challenge: Challenge) -> Self {
+        let (r, w) = tokio::io::split(io);
+        Self {
+            challenge,
+            reader: Reader::with(r, None),
+            writer: Writer::with(w, None),
+        }
+    }
+
     /// Exchanges ephemeral keys over `io` and derives the session keys.
     pub async fn agree(mut io: S, hybrid: bool) -> Result<Self>
     where
@@ -213,9 +225,11 @@ fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error 
 }
 
 /// The sending direction. Writes are buffered into frames until `flush`.
+/// Without a cipher the transport below seals, and takes the writes as
+/// they come.
 pub struct Writer<W> {
     io: W,
-    cipher: ChaCha20Poly1305,
+    cipher: Option<ChaCha20Poly1305>,
     nonce: u64,
     frame: Box<[u8; SEALED]>,
     len: usize,
@@ -223,9 +237,13 @@ pub struct Writer<W> {
 
 impl<W: AsyncWrite + Unpin> Writer<W> {
     fn new(io: W, key: &[u8; 32]) -> Self {
+        Self::with(io, Some(ChaCha20Poly1305::new(key.into())))
+    }
+
+    fn with(io: W, cipher: Option<ChaCha20Poly1305>) -> Self {
         Self {
             io,
-            cipher: ChaCha20Poly1305::new(key.into()),
+            cipher,
             nonce: 0,
             frame: Box::new([0; SEALED]),
             len: 0,
@@ -233,6 +251,9 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
     }
 
     pub async fn write(&mut self, mut data: &[u8]) -> Result<()> {
+        if self.cipher.is_none() {
+            return self.io.write_all(data).await;
+        }
         loop {
             let n = data.len().min(DATA_MAX - self.len);
             self.frame[LEN_SIZE + self.len..][..n].copy_from_slice(&data[..n]);
@@ -258,8 +279,8 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
             return Err(Error::other("nonce overflow"));
         }
         self.frame[..LEN_SIZE].copy_from_slice(&(self.len as u32).to_le_bytes());
-        let tag = self
-            .cipher
+        let cipher = self.cipher.as_ref().ok_or_else(|| Error::other("seal"))?;
+        let tag = cipher
             .encrypt_in_place_detached(&nonce(self.nonce), &[], &mut self.frame[..FRAME])
             .map_err(|_| Error::other("seal"))?;
         self.nonce += 1;
@@ -271,10 +292,10 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
     }
 }
 
-/// The receiving direction.
+/// The receiving direction. Without a cipher the transport below opens.
 pub struct Reader<R> {
     io: R,
-    cipher: ChaCha20Poly1305,
+    cipher: Option<ChaCha20Poly1305>,
     nonce: u64,
     frame: Box<[u8; SEALED]>,
     start: usize,
@@ -283,9 +304,13 @@ pub struct Reader<R> {
 
 impl<R: AsyncRead + Unpin> Reader<R> {
     fn new(io: R, key: &[u8; 32]) -> Self {
+        Self::with(io, Some(ChaCha20Poly1305::new(key.into())))
+    }
+
+    fn with(io: R, cipher: Option<ChaCha20Poly1305>) -> Self {
         Self {
             io,
-            cipher: ChaCha20Poly1305::new(key.into()),
+            cipher,
             nonce: 0,
             frame: Box::new([0; SEALED]),
             start: 0,
@@ -294,6 +319,9 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     }
 
     pub async fn read_exact(&mut self, mut buf: &mut [u8]) -> Result<()> {
+        if self.cipher.is_none() {
+            return self.io.read_exact(buf).await.map(drop);
+        }
         while !buf.is_empty() {
             if self.start == self.end {
                 self.open().await?;
@@ -312,8 +340,9 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         if self.nonce == u64::MAX {
             return Err(Error::other("nonce overflow"));
         }
+        let cipher = self.cipher.as_ref().ok_or_else(|| Error::other("open"))?;
         let (frame, tag) = self.frame.split_at_mut(FRAME);
-        self.cipher
+        cipher
             .decrypt_in_place_detached(
                 &nonce(self.nonce),
                 &[],

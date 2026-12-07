@@ -427,6 +427,39 @@ async fn serves_the_ethereum_api() {
     assert_eq!(get("eth_getBlockReceipts", by_hash).await, receipts);
     let by_object = rpc_params![json!({"blockHash": block["hash"]})];
     assert_eq!(get("eth_getBlockReceipts", by_object).await, receipts);
+    // A lone call is answered with the block's shared JSON as the body, and
+    // reads as the server's own answer does, which a batch still gets.
+    let calls = seth_rpc::CALLS.get().expect("counted");
+    let counted = || {
+        let (_, count) = calls
+            .iter()
+            .find(|(m, _)| *m == "eth_getBlockReceipts")
+            .unwrap();
+        count.calls.load(Relaxed)
+    };
+    for (id, params) in [
+        (json!(7), json!(["latest"])),
+        (json!("a\"b"), json!([block["hash"]])),
+        (Value::Null, json!([{"blockHash": block["hash"]}])),
+        (json!(8), json!(["0x99"])),
+        (json!(9), json!([])),
+    ] {
+        let call =
+            json!({"jsonrpc": "2.0", "id": id, "method": "eth_getBlockReceipts", "params": params});
+        // The last call has no block to name, which the server refuses.
+        let (before, bodies, refused) = (counted(), calls.bodies(), id == json!(9));
+        let lone = post(addr, call.clone()).await;
+        assert!(counted() > before, "{call}");
+        assert_eq!(calls.bodies() > bodies, !refused, "{call}");
+        let bodies = calls.bodies();
+        assert_eq!(json!([lone]), post(addr, json!([call])).await, "{call}");
+        assert_eq!(calls.bodies(), bodies, "{call}");
+    }
+    // An array of a call's fields is a batch to the server, not a call.
+    let bodies = calls.bodies();
+    let fields = post(addr, json!(["2.0", 7, "eth_getBlockReceipts", ["latest"]])).await;
+    assert_eq!(fields.as_array().map(Vec::len), Some(4), "{fields}");
+    assert_eq!(calls.bodies(), bodies);
     let unknown = format!("0x{:064x}", 9);
     for (method, params) in [
         ("eth_getBlockReceipts", rpc_params![unknown.clone()]),

@@ -3,7 +3,7 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use jsonrpsee::server::middleware::rpc::{
@@ -33,7 +33,13 @@ pub struct Calls {
     subscriptions: AtomicU64,
     /// The first server's connection limit, taken from its first call.
     connections: OnceLock<ConnectionGuard>,
+    /// Calls answered with a block's shared JSON as the response body.
+    bodies: AtomicU64,
 }
+
+/// A server's connection limit, known once it has served a call: the server
+/// hands it out only with a call.
+pub(crate) type Connections = Arc<OnceLock<ConnectionGuard>>;
 
 /// Adds one to its counter until dropped.
 pub(crate) struct Live<'a>(&'a AtomicU64);
@@ -61,6 +67,7 @@ impl Calls {
             in_flight: AtomicU64::new(0),
             subscriptions: AtomicU64::new(0),
             connections: OnceLock::new(),
+            bodies: AtomicU64::new(0),
         }
     }
 
@@ -94,6 +101,28 @@ impl Calls {
         Some(guard.max_connections() - guard.available_connections())
     }
 
+    /// Counts a call until dropped as one in flight.
+    pub(crate) fn live(&self) -> Live<'_> {
+        Live::new(&self.in_flight)
+    }
+
+    /// Calls answered with a block's shared JSON as the response body
+    /// rather than by the server.
+    pub fn bodies(&self) -> u64 {
+        self.bodies.load(Relaxed)
+    }
+
+    /// Counts a call of `method` answered with a body made here, without
+    /// error, since `start`.
+    pub(crate) fn answered(&self, method: &str, start: Instant) {
+        self.bodies.fetch_add(1, Relaxed);
+        let count = self.count(method);
+        count.calls.fetch_add(1, Relaxed);
+        count
+            .nanos
+            .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    }
+
     pub(crate) fn subscribed(&self) -> Live<'_> {
         Live::new(&self.subscriptions)
     }
@@ -104,6 +133,8 @@ impl Calls {
 pub(crate) struct Counted<S> {
     pub service: S,
     pub calls: &'static Calls,
+    /// This server's connection limit, for what answers ahead of it.
+    pub connections: Connections,
 }
 
 impl<S> RpcServiceT for Counted<S>
@@ -122,8 +153,9 @@ where
     type NotificationResponse = MethodResponse;
 
     fn call<'a>(&self, request: Request<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
-        if self.calls.connections.get().is_none() {
+        if self.connections.get().is_none() {
             if let Some(guard) = request.extensions().get::<ConnectionGuard>() {
+                let _ = self.connections.set(guard.clone());
                 let _ = self.calls.connections.set(guard.clone());
             }
         }

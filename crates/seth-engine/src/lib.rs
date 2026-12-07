@@ -627,6 +627,7 @@ impl Engine for Sequential {
                 outcomes.push(Outcome::Rejected(Refusal::GasLimitReached));
                 continue;
             }
+            evm.precompiles.begin_tx(tx);
             evm.ctx.set_tx(tx_env(tx));
             let result = TxHandler::new(tx.surcharge(), true).run(&mut evm);
             let state = evm.finalize();

@@ -561,7 +561,13 @@ async fn step(
         .collect();
     let total = (rate * secs) as usize;
     let n = senders.len();
-    let makers = (rate * mix.maker_share / 100).div_ceil(mix.maker_rate) as usize;
+    let makers = if mix.maker_share == 0 {
+        0
+    } else {
+        (rate * mix.maker_share / 100)
+            .div_ceil(mix.maker_rate)
+            .max(1) as usize
+    };
     if makers >= n {
         return Err(format!("{makers} makers leave none of {n} accounts"));
     }

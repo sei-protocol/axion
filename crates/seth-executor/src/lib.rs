@@ -1304,7 +1304,9 @@ fn unpaid_shares(
         for &i in batch.iter().filter(|&&i| rejected(i)) {
             if let Some(seth_sip5::tx::Tx::Auth(auth)) = txs[i].pq.as_deref() {
                 let price = txs[i].max_fee_per_gas().min(u128::from(env.base_fee));
-                let share = U256::from(auth.surcharge()) * U256::from(price);
+                // No more gas than it declared: it could not have paid more.
+                let gas = auth.surcharge().min(txs[i].gas_limit());
+                let share = U256::from(gas) * U256::from(price);
                 shares.push((Address::from(txs[i].sender), share));
             }
         }

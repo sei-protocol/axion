@@ -77,7 +77,15 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     seed: &[u8; 32],
     self_addr: Option<&str>,
 ) -> Result<(SecretConnection<S>, Peer)> {
-    let conn = SecretConnection::new(io).await?;
+    handshake_over(SecretConnection::new(io).await?, seed, self_addr).await
+}
+
+/// [`handshake`] over a connection already established.
+pub async fn handshake_over<S: AsyncRead + AsyncWrite + Unpin>(
+    conn: SecretConnection<S>,
+    seed: &[u8; 32],
+    self_addr: Option<&str>,
+) -> Result<(SecretConnection<S>, Peer)> {
     let msg = node_msg(&conn.challenge, seed, self_addr.map(str::to_owned));
     exchange(conn, msg).await
 }
@@ -96,7 +104,16 @@ pub async fn handshake_as_validator<S: AsyncRead + AsyncWrite + Unpin>(
     self_addr: &str,
     validator: Validator<'_>,
 ) -> Result<(SecretConnection<S>, Peer)> {
-    let conn = SecretConnection::new(io).await?;
+    handshake_as_validator_over(SecretConnection::new(io).await?, seed, self_addr, validator).await
+}
+
+/// [`handshake_as_validator`] over a connection already established.
+pub async fn handshake_as_validator_over<S: AsyncRead + AsyncWrite + Unpin>(
+    conn: SecretConnection<S>,
+    seed: &[u8; 32],
+    self_addr: &str,
+    validator: Validator<'_>,
+) -> Result<(SecretConnection<S>, Peer)> {
     let mut msg = node_msg(&conn.challenge, seed, Some(self_addr.to_owned()));
     let signed = claim_sign_bytes(
         &conn.challenge,

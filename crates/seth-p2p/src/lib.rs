@@ -11,4 +11,5 @@ pub mod mux;
 pub mod secret;
 pub mod serve;
 pub mod tcp;
+pub mod tls;
 pub mod verify;

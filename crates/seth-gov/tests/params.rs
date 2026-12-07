@@ -176,6 +176,7 @@ fn run(state: &mut MemState, input: &[u8], value: u64) -> NativeOutcome {
         read_only: true,
         delegate_call: false,
         input,
+        registry_tx: false,
         env: &env,
     };
     params::run(&call, state)

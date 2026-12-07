@@ -1,11 +1,16 @@
 //! SIP-5 conformance: each test is one case of the suite the SIP's "Test
 //! Requirements" name, run through block execution.
 
-use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+use std::num::NonZeroUsize;
+
+use alloy_consensus::{SignableTransaction, TxEip1559, TxEip7702, TxEnvelope};
 use alloy_eips::eip2718::Encodable2718;
+use alloy_eips::eip7702::Authorization;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use k256::ecdsa::SigningKey;
 use revm::state::AccountInfo;
+use seth_blockstm::{BlockStm, Interpreter};
+use seth_engine::{Engine, Evm2Sequential, Sequential};
 use seth_executor::{
     decode_block, plan_decoded, BlockOutput, ChainSpec, FlatState, NoNatives, Receipt, Refusal,
     SpecId,
@@ -30,7 +35,7 @@ const ADMIN: u8 = 0xAD;
 struct Chain {
     state: FlatState,
     height: u64,
-    engine: &'static dyn seth_engine::Engine,
+    engine: &'static dyn Engine,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -80,12 +85,18 @@ fn fees(nonce: u64, gas_limit: u64) -> Fees {
 
 impl Chain {
     fn new() -> Self {
-        Self::with(Params::genesis(0, NO_CUTOFF))
+        Self::on(&Sequential)
     }
 
-    /// A chain whose genesis holds `params`.
-    fn with(mut params: Params) -> Self {
+    fn on(engine: &'static dyn Engine) -> Self {
+        Self::with(engine, |_| {})
+    }
+
+    /// A chain whose genesis parameters `set` changes.
+    fn with(engine: &'static dyn Engine, set: impl FnOnce(&mut Params)) -> Self {
+        let mut params = Params::genesis(0, NO_CUTOFF);
         params.admin = address(&classical(ADMIN));
+        set(&mut params);
         let words = params
             .words()
             .into_iter()
@@ -95,7 +106,7 @@ impl Chain {
         Self {
             state,
             height: 10,
-            engine: &seth_engine::Sequential,
+            engine,
         }
     }
 
@@ -203,10 +214,22 @@ impl Chain {
 
 /// A classical EIP-1559 call from `key`.
 fn call(key: &SigningKey, nonce: u64, to: Address, value: u64, input: Vec<u8>) -> Vec<u8> {
+    call_with(key, nonce, 1_000_000, to, value, input)
+}
+
+/// [`call`] with a gas limit of `gas`.
+fn call_with(
+    key: &SigningKey,
+    nonce: u64,
+    gas: u64,
+    to: Address,
+    value: u64,
+    input: Vec<u8>,
+) -> Vec<u8> {
     let tx = TxEip1559 {
         chain_id: CHAIN_ID,
         nonce,
-        gas_limit: 1_000_000,
+        gas_limit: gas,
         max_fee_per_gas: 10,
         to: TxKind::Call(to),
         value: U256::from(value),
@@ -411,7 +434,9 @@ fn an_experimental_scheme_binds_only_where_genesis_allows_it() {
     assert_eq!(chain.run(account.encode()), Ran::Reverted);
     assert_eq!(chain.binding(created), None);
 
-    let mut chain = Chain::with(Params::genesis(0, NO_CUTOFF).allowing(ML_DSA_65));
+    let mut chain = Chain::with(&Sequential, |params| {
+        *params = params.clone().allowing(ML_DSA_65)
+    });
     let account = create(&owner, 0, &fresh, 1, 9);
     let created = create_address(&account.pop_message().0, 0);
     assert_eq!(chain.run(account.encode()), Ran::Ok);
@@ -670,6 +695,124 @@ fn a_sponsor_creates_a_funded_pq_account() {
     );
 }
 
+/// Gas enough for the registry to run any transaction.
+const GAS: u64 = 16_700_000;
+
+/// Code that passes its input and value on to the registry and reverts when
+/// the registry fails.
+fn forwarder() -> Vec<u8> {
+    let mut code = vec![0x36, 0x5f, 0x5f, 0x37, 0x5f, 0x5f, 0x36, 0x5f, 0x34, 0x73];
+    code.extend_from_slice(REGISTRY.as_slice());
+    code.extend_from_slice(&[0x5a, 0xf1, 0x60, 0x26, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00]);
+    code
+}
+
+/// A call from `key` to itself, which it delegates to `code` in the same
+/// transaction.
+fn delegated(key: &SigningKey, nonce: u64, code: Address, value: u64, input: Vec<u8>) -> Vec<u8> {
+    let authorization = Authorization {
+        chain_id: U256::from(CHAIN_ID),
+        address: code,
+        nonce: nonce + 1,
+    };
+    let sig = ecdsa(key, authorization.signature_hash());
+    let signature = Signature::from_bytes_and_parity(&sig[1..], sig[0] == 1);
+    let tx = TxEip7702 {
+        chain_id: CHAIN_ID,
+        nonce,
+        gas_limit: GAS,
+        max_fee_per_gas: 10,
+        max_priority_fee_per_gas: 0,
+        to: address(key),
+        value: U256::from(value),
+        access_list: Default::default(),
+        input: input.into(),
+        authorization_list: vec![authorization.into_signed(signature)],
+    };
+    let sig = ecdsa(key, tx.signature_hash());
+    let signature = Signature::from_bytes_and_parity(&sig[1..], sig[0] == 1);
+    let mut raw = Vec::new();
+    TxEnvelope::from(tx.into_signed(signature)).encode_2718(&mut raw);
+    raw
+}
+
+#[test]
+fn the_registry_runs_a_transaction_only_as_that_transaction() {
+    let plain = |nonce, value, input| call_with(&classical(1), nonce, GAS, REGISTRY, value, input);
+    let stm = BlockStm {
+        workers: NonZeroUsize::new(4).unwrap(),
+        min_txs: 0,
+        min_gas: 0,
+        interpreter: Interpreter::Revm,
+    };
+    let stm: &'static BlockStm = Box::leak(Box::new(stm));
+    let stm2: &'static BlockStm = Box::leak(Box::new(BlockStm {
+        interpreter: Interpreter::Evm2,
+        ..*stm
+    }));
+    for engine in [
+        &Sequential as &'static dyn Engine,
+        &Evm2Sequential,
+        stm,
+        stm2,
+    ] {
+        let mut chain = Chain::on(engine);
+        let (sponsor, key) = (classical(1), pq(ML_DSA_87, 7));
+        let payer = address(&sponsor);
+        let tx = create(&sponsor, 0, &key, 1, 5_000_000);
+        let (pop, raw) = (tx.pop_message().0, tx.encode());
+        assert_eq!(chain.run(raw.clone()), Ran::Ok);
+        assert!(chain.binding(create_address(&pop, 0)).is_some());
+
+        // The payer signed for one account. Its transaction's bytes in a
+        // plain call, with the same value, make no second one.
+        let output = chain.block(vec![plain(1, 5_000_000, raw.clone())]);
+        let receipt = &output.receipts[0];
+        assert_eq!((receipt.status, receipt.gas_used), (false, GAS));
+        assert_eq!(chain.binding(create_address(&pop, 1)), None);
+        assert_eq!(chain.balance(REGISTRY), U256::ZERO);
+
+        // Nor does a transaction that was never run, or a binding.
+        let unrun = create(&sponsor, 2, &key, 2, 0);
+        assert_eq!(chain.run(plain(2, 0, unrun.encode())), Ran::Reverted);
+        assert_eq!(
+            chain.binding(create_address(&unrun.pop_message().0, 0)),
+            None
+        );
+        let bind = Bind::own(&sponsor, 3, &key, chain.height).tx();
+        assert_eq!(chain.run(plain(3, 0, bind)), Ran::Reverted);
+        assert_eq!(chain.binding(payer), None);
+
+        // Nor through code the payer delegates to, which calls as the payer.
+        let mut init = vec![0x60, 0x28, 0x80, 0x60, 0x09, 0x5f, 0x39, 0x5f, 0xf3];
+        init.extend(forwarder());
+        let deploy = TxEip1559 {
+            chain_id: CHAIN_ID,
+            nonce: 4,
+            gas_limit: 1_000_000,
+            max_fee_per_gas: 10,
+            to: TxKind::Create,
+            input: init.into(),
+            ..Default::default()
+        };
+        let sig = ecdsa(&sponsor, deploy.signature_hash());
+        let signature = Signature::from_bytes_and_parity(&sig[1..], sig[0] == 1);
+        let mut deploy_raw = Vec::new();
+        TxEnvelope::from(deploy.into_signed(signature)).encode_2718(&mut deploy_raw);
+        assert_eq!(chain.run(deploy_raw), Ran::Ok);
+        let code = payer.create(4);
+        assert_eq!(
+            chain.run(delegated(&sponsor, 5, code, 5_000_000, raw)),
+            Ran::Reverted
+        );
+        assert_eq!(chain.binding(create_address(&pop, 1)), None);
+
+        // The transaction itself still runs after all of that.
+        let again = create(&sponsor, 7, &key, 3, 1);
+        assert_eq!(chain.run(again.encode()), Ran::Ok);
+    }
+}
+
 #[test]
 fn dust_bricks_a_derived_address_but_only_delays_a_created_one() {
     let mut chain = Chain::new();
@@ -860,6 +1003,95 @@ fn the_slh_dsa_profile_binds_rotates_both_ways_and_outlives_the_cutoff() {
     assert_eq!(chain.run(transfer(&late, 1, me)), Ran::Unauthorized);
     assert_eq!(chain.run(pq_transfer(other, &key, None, 1, me)), Ran::Ok);
     assert_eq!(chain.run(pq_transfer(me, &slh2, None, 6, other)), Ran::Ok);
+}
+
+/// Why `output` refused each of `txs` as unauthorized, if it did.
+fn refused(txs: &[Vec<u8>], output: &BlockOutput) -> Vec<Option<&'static str>> {
+    assert_eq!(output.receipts.len() + output.rejected.len(), txs.len());
+    let why = |tx: &Vec<u8>| {
+        let hash = keccak256(tx).0;
+        let rejected = output.rejected.iter().find(|r| r.hash == hash)?;
+        match &rejected.refusal {
+            Refusal::Unauthorized(why) => Some(*why),
+            other => panic!("{other}"),
+        }
+    };
+    txs.iter().map(why).collect()
+}
+
+#[test]
+fn a_block_verifies_only_the_bytes_it_has_counted() {
+    const FULL: Option<&str> = Some("MaxPQAuthBytesPerBlock reached");
+    const UNSIGNED: Option<&str> = Some("signatures do not authorize the sender in its mode");
+    let keys: Vec<_> = (1..=3).map(|b| (classical(b), pq(ML_DSA_87, b))).collect();
+    let [a, b] = [0, 1].map(|i| address(&keys[i].0));
+    let lone = |i: usize, nonce| pq_transfer(address(&keys[i].0), &keys[i].1, None, nonce, a);
+    let bytes = |raw: &[u8]| match Tx::decode(raw).unwrap() {
+        Tx::Auth(tx) => tx.auth_bytes(),
+        _ => unreachable!(),
+    };
+    // Two lone transfers fit a block, and so does the one binding of each
+    // block below.
+    let each = bytes(&lone(0, 1));
+    let mut chain = Chain::with(&Sequential, |params| {
+        params.max_auth_bytes_per_block = 2 * each;
+    });
+    for (owner, key) in &keys {
+        let bind = Bind::own(owner, 0, key, chain.height).tx();
+        assert_eq!(chain.run(bind), Ran::Ok);
+    }
+    let encode = |txs: &[PqAuthTx]| txs.iter().map(PqAuthTx::encode).collect::<Vec<_>>();
+
+    // A signature that does not verify was read all the same: its bytes are
+    // spent, and the block has room for one more transfer, not two.
+    let forged = pq_transfer(a, &pq(ML_DSA_87, 9), None, 1, b);
+    let txs = vec![forged, lone(1, 1), lone(2, 1)];
+    let output = chain.block(txs.clone());
+    assert_eq!(refused(&txs, &output), [UNSIGNED, None, FULL]);
+    // So is a forged batch's, which counts every transaction of it.
+    let forged = encode(&pq_batch(a, &pq(ML_DSA_87, 9), 1, 2, b));
+    assert!(forged.iter().map(|tx| bytes(tx)).sum::<u64>() > each);
+    let txs = [forged, vec![lone(1, 2), lone(2, 1)]].concat();
+    let output = chain.block(txs.clone());
+    assert_eq!(refused(&txs, &output), [UNSIGNED, UNSIGNED, FULL, FULL]);
+
+    // What is refused before any signature is verified spends nothing:
+    // another algorithm than the binding's, a batch short of a transaction,
+    // and a whole batch below its sender's nonce, which verified once.
+    let other = pq_transfer(a, &pq(SLH_DSA_SHAKE_192F, 1), None, 1, b);
+    let short = encode(&pq_batch(a, &keys[0].1, 1, 3, b)[..2]);
+    let spent = encode(&pq_batch(b, &keys[1].1, 2, 2, a));
+    assert_eq!(refused(&spent, &chain.block(spent.clone())), [None; 2]);
+    let txs = [
+        vec![other],
+        short,
+        spent,
+        vec![lone(1, 4), lone(2, 1), lone(0, 1)],
+    ]
+    .concat();
+    let output = chain.block(txs.clone());
+    assert_eq!(
+        refused(&txs, &output),
+        [
+            Some("algorithm is not the binding's"),
+            Some("batched transaction outside its whole batch"),
+            Some("batched transaction outside its whole batch"),
+            Some("batched transaction below its sender's nonce"),
+            Some("batched transaction below its sender's nonce"),
+            None,
+            None,
+            FULL,
+        ]
+    );
+    // A unit that does not fit is not verified, and leaves the block's
+    // room to a later, smaller one.
+    let batch = encode(&pq_batch(a, &keys[0].1, 1, 200, b));
+    assert!(batch.iter().map(|tx| bytes(tx)).sum::<u64>() > 2 * each);
+    let txs = [batch, vec![lone(1, 5), lone(2, 2)]].concat();
+    let output = chain.block(txs.clone());
+    let mut want = vec![FULL; 200];
+    want.extend([None, None]);
+    assert_eq!(refused(&txs, &output), want);
 }
 
 /// Which of `txs` ran in the block of them that gave `output`: the others
@@ -1418,4 +1650,53 @@ fn a_relayed_batch_is_told_by_its_first_transaction() {
     for txs in [vec![batch[0].clone(), stray[1].clone()], stray] {
         assert_eq!(ran(&txs, &chain.block(txs.clone())), [false; 2]);
     }
+}
+
+#[test]
+fn a_relayed_batch_spends_its_bytes_only_once_they_are_verified() {
+    const FULL: Option<&str> = Some("MaxPQAuthBytesPerBlock reached");
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (relayer, other) = (address(&owner), address(&classical(9)));
+    let users: Vec<SigningKey> = (2..5).map(classical).collect();
+    let user: Vec<Address> = users.iter().map(address).collect();
+    let pair = |id: u64, second: usize, key: &Key| {
+        let senders = [(user[0], 1), (user[second], second as u64 % 2)];
+        relay(relayer, key, id, calls(&senders, other), &[1, 1])
+    };
+    let bytes = |txs: &[Vec<u8>]| -> u64 {
+        let bytes = |raw: &Vec<u8>| match Tx::decode(raw).unwrap() {
+            Tx::Auth(tx) => tx.auth_bytes(),
+            _ => unreachable!(),
+        };
+        txs.iter().map(bytes).sum()
+    };
+    // A block has room for one relayed batch of two and a transfer.
+    let lone = pq_transfer(relayer, &key, None, 1, other);
+    let room = bytes(&pair(0, 1, &key)) + bytes(std::slice::from_ref(&lone));
+    let mut chain = Chain::with(&Sequential, |params| {
+        params.max_auth_bytes_per_block = room;
+    });
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    let far = chain.height + 100;
+    for key in &users[..2] {
+        assert_eq!(
+            chain.run(grant(key, 0, leave(relayer, far, other))),
+            Ran::Ok
+        );
+    }
+    // A batch the relayer did not sign was read all the same, and leaves
+    // no room for the one it did.
+    let txs = [pair(0, 1, &pq(ML_DSA_87, 7)), pair(1, 1, &key)].concat();
+    let why = refused(&txs, &chain.block(txs.clone()));
+    assert!(why[0].is_some() && why[0] == why[1]);
+    assert_eq!(why[2..], [FULL; 2]);
+    // One with a sender that gave the relayer no leave is refused before
+    // its signature is read, and spends nothing.
+    let txs = [pair(2, 2, &key), pair(1, 1, &key), vec![lone]].concat();
+    let why = refused(&txs, &chain.block(txs.clone()));
+    assert!(why[0].is_some() && why[1].is_some());
+    assert_eq!(why[2..], [None; 3]);
 }

@@ -1,7 +1,8 @@
 //! The SIP-5 registry as a native contract at [`REGISTRY`].
 //!
 //! A `SetPQKeyTx` or `CreatePQAccountTx` reaches it as a call from the
-//! payer whose input is the transaction's bytes. Block execution has by
+//! payer whose input is the transaction's bytes. Only that call runs one:
+//! the same bytes in any other call halt. Block execution has by
 //! then authenticated the payer against the state the block began with; the
 //! registry checks everything else, and the payer again, against the state
 //! the transaction runs on. A transaction the registry refuses reverts: it
@@ -106,6 +107,11 @@ impl Natives for Registry<'_> {
         let done = match call.input.first() {
             Some(&GOVERN) => govern(call, state, params),
             Some(&GRANT) => grant(call, state),
+            // A payer signs for one transaction. Its bytes in any other call
+            // would run again, at any depth, as often as the caller likes.
+            _ if !call.registry_tx => {
+                return NativeOutcome::Halt("not a registry transaction".into())
+            }
             _ => match Tx::decode(call.input) {
                 Ok(Tx::SetKey(tx)) => set_key(call, state, &params, &tx),
                 Ok(Tx::Create(tx)) => create(call, state, &params, &tx),

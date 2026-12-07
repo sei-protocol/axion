@@ -100,7 +100,7 @@ fn bench_chain(state: FlatState, store: Option<Arc<RedbStore>>) -> Chain {
         signed: BTreeMap::new(),
         store: store.map(|s| s as Arc<dyn Store>),
         recorder,
-        recent_roads: RecentRoads::default(),
+        recent_roads: Arc::default(),
         validator: None,
         routes: Arc::default(),
         published: Published::new(),

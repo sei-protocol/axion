@@ -364,6 +364,7 @@ fn execute(
         read_only: opts.read_only,
         delegate_call: opts.delegate_call,
         input,
+        registry_tx: false,
         env,
     };
     let (outcome, output) = match run(&call, state) {

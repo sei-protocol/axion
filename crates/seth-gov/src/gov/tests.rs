@@ -276,6 +276,7 @@ impl Chain {
             read_only: false,
             delegate_call: false,
             input,
+            registry_tx: false,
             env: &env,
         };
         self.state.add_balance(ADDRESS, U256::from(value));
@@ -543,6 +544,7 @@ fn call_guards() {
         read_only: false,
         delegate_call: false,
         input: &vote,
+        registry_tx: false,
         env: &env,
     };
     let halts = |out: NativeOutcome| matches!(out, NativeOutcome::Halt(_));

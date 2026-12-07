@@ -201,7 +201,8 @@ one submission envelope and changes no existing rule.
 > `ceil((G_pq_verify[alg_id] + G_binding_read) / batch_count)`. The leader
 > also pays `G_additional_ecdsa` if it carries a classical signature.
 > `MaxPQAuthBytesPerBlock` counts a batch's authentication bytes once, as a
-> unit: a batch that does not fit whole is unauthorized whole.
+> unit: a batch that does not fit whole is unauthorized whole. A batch is
+> counted before its signature is verified, and stays counted when it fails.
 >
 > **Submission.** `eth_sendRawTransaction` accepts
 > `PQ_BATCH_ENVELOPE || rlp([member_0, ..., member_{count-1}])`, each member

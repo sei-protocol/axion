@@ -1894,6 +1894,16 @@ fn a_relayed_batch_spends_its_bytes_only_once_they_are_verified() {
     let why = refused(&txs, &chain.block(txs.clone()));
     assert!(why[0].is_some() && why[1].is_some());
     assert_eq!(why[2..], [None; 3]);
+    // One the block's order left nothing of is no batch of the block, and
+    // spends nothing.
+    let next = |id: u64| {
+        let senders = [(user[0], 2), (user[1], 2)];
+        relay(relayer, &key, id, calls(&senders, other), &[1, 1])
+    };
+    let lone = pq_transfer(relayer, &key, None, 2, other);
+    let txs = [next(3), vec![lone]].concat();
+    let output = chain.road(txs.clone(), &next(4));
+    assert_eq!(refused(&txs, &output), [None; 3]);
 }
 
 #[test]

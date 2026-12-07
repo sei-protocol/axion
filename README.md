@@ -1,12 +1,82 @@
 # Seth
 
-**Highly experimental: Seth is a work in progress, is not usable, and its APIs and layout will change.**
+**Status: highly experimental.** Seth is a work in progress. Do not use it to run a production node. Its flags, files and APIs will change.
 
-Seth is an EVM-only Sei client in Rust, written from the `sei-protocol/specs` specification rather than from `sei-chain`. The specification's vectors are its conformance tests, and `parity/` compares it with sei-chain block by block. It implements the Giga node protocol: Autobahn consensus, EVM-only execution, and the FlatKV lattice state commitment. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes how it works and how it differs from seid; [docs/PLAN.md](docs/PLAN.md) lists what is done.
+Seth is an EVM-only Sei client in Rust for the Giga node protocol. It runs as a follower or as a validator: it takes part in Autobahn consensus, executes EVM transactions, keeps state in FlatKV with a lattice hash, and serves Ethereum JSON-RPC. Seth is written from the [specification](https://github.com/sei-protocol/specs), not from [sei-chain](https://github.com/sei-protocol/sei-chain). The specification's vectors are its conformance tests, and [`parity/`](parity/README.md) compares its execution with sei-chain.
 
-## Running a devnet
+To follow giga-testnet-0, Seth runs a compatibility mode that differs from the specification where sei-chain does. [`crates/seth-giga/src/lib.rs`](crates/seth-giga/src/lib.rs) lists each deviation. [docs/PLAN.md](docs/PLAN.md) lists what is done and what is open.
 
-`seth-node` runs a single-node devnet. It loads a genesis file, orders its mempool by SIP-6 each block, executes with Block-STM, and appends every block to `blocks.jsonl` in the data directory. On restart it replays that log. It serves Ethereum JSON-RPC, including `eth_subscribe` to `newHeads`, on `--rpc` (default `127.0.0.1:8545`) and `--ws` (default `127.0.0.1:8546`); both ports accept HTTP and WebSocket. That is enough for `cast`, Foundry and sei-load. State queries only see the head block.
+## Quick start
+
+You need a stable Rust toolchain, 1.100 or newer.
+
+```sh
+cargo build --release -p seth-follow
+```
+
+The binary is `target/release/seth-follow`. Run it with no arguments to print an error and the usage text with every flag.
+
+### Run a local validator network
+
+This makes a committee of four validators on one machine. It needs OpenSSL 3 and `xxd` to make the keys, in the sei-tendermint `priv_validator_key.json` format.
+
+```sh
+mkdir localnet && cd localnet
+key() {
+  openssl genpkey -algorithm ed25519 -outform DER -out "$1.der"
+  openssl pkey -inform DER -in "$1.der" -pubout -outform DER | tail -c 32 > "$1.pub"
+  priv=$({ tail -c 32 "$1.der"; cat "$1.pub"; } | openssl base64 -A)
+  pub=$(openssl base64 -A < "$1.pub")
+  printf '{"priv_key":{"type":"tendermint/PrivKeyEd25519","value":"%s"},"pub_key":{"type":"tendermint/PubKeyEd25519","value":"%s"}}\n' "$priv" "$pub" > "$1.json"
+}
+validators=
+for i in 0 1 2 3; do
+  key "validator$i"
+  key "node$i"
+  validators="$validators${validators:+,}{\"validator_key\":\"validator:ed25519:public:$(xxd -p -c 32 validator$i.pub)\",\"node_key\":\"node:ed25519:public:$(xxd -p -c 32 node$i.pub)\",\"address\":\"127.0.0.1:2700$i\"}"
+done
+echo "{\"evm_chain_id\":713714,\"validators\":[$validators]}" > autobahn.json
+echo '{"genesis_time":"2026-01-01T00:00:00Z","consensus_params":{"block":{"max_gas":"35000000","max_gas_wanted":"35000000"}}}' > genesis.json
+
+for i in 0 1 2 3; do
+  ../target/release/seth-follow autobahn.json --genesis genesis.json --data "data$i" \
+    --node-key "node$i.json" --validator-key "validator$i.json" \
+    --validator-listen "127.0.0.1:2700$i" --validator-addr "127.0.0.1:2700$i" \
+    --evm-rpc "http://127.0.0.1:855$i" --rpc "127.0.0.1:855$i" --metrics "127.0.0.1:946$i" > "validator$i.log" 2>&1 &
+done
+```
+
+Each validator logs `app hash matches the committee` as roads finalise. Validator 0 serves JSON-RPC on port 8550:
+
+```sh
+curl -s -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' http://127.0.0.1:8550
+```
+
+To give accounts a balance at genesis, add `"evm_alloc": {"0x<address>": "0x<wei>"}` to `autobahn.json` before the first start. To stop the network, run `pkill -x seth-follow`.
+
+### Follow a network
+
+A follower syncs roads from the validators in `autobahn.json`, executes each one, and stops at the first app hash that differs from the one the committee signed. With the local network above running:
+
+```sh
+../target/release/seth-follow autobahn.json --genesis genesis.json --data follower \
+  --rpc 127.0.0.1:8545 --metrics 127.0.0.1:9464
+```
+
+To follow a live Giga network, use that network's `autobahn.json` and genesis file. The Docker image builds `seth-follow` only:
+
+```sh
+docker build -t seth-follow .
+docker run -v "$PWD/autobahn.json:/etc/seth/autobahn.json:ro" \
+  -v "$PWD/genesis.json:/etc/seth/genesis.json:ro" -v seth-follow:/data \
+  -p 9464:9464 seth-follow /etc/seth/autobahn.json --genesis /etc/seth/genesis.json \
+  --data /data --metrics 0.0.0.0:9464
+```
+
+### Single-node devnet
+
+`seth-node` is a smaller devnet with no consensus. It orders its mempool by SIP-6, executes each block with Block-STM, and appends each block to `blocks.jsonl` in its data directory. On restart it replays that log. It serves JSON-RPC over HTTP and WebSocket on `--rpc` (default `127.0.0.1:8545`) and `--ws` (default `127.0.0.1:8546`). State queries see only the head block.
 
 ```sh
 cat > genesis.json <<'JSON'
@@ -17,37 +87,143 @@ JSON
 cargo run --release -p seth-node -- --genesis genesis.json --data seth-data --block-time 500
 ```
 
-## Following a Giga network
+## Architecture
 
-`seth-follow` syncs a Giga network from a committee validator, executes every road in the giga-testnet-0 compatibility mode and stops at the first app hash that differs from the one the committee signed. It needs the network's `autobahn.json`, and with `--data` it keeps its node key and state across restarts.
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes the crates, threads, transaction flow and storage, and compares Seth with seid. In short:
+
+1. A committee member admits transactions from `eth_sendRawTransaction` into its mempool and cuts them into lane blocks.
+2. Autobahn consensus orders lane blocks into roads.
+3. Each node orders each road by SIP-6, executes it on Block-STM, and computes the state hash (LtHash), receipts hash and AppHash.
+4. Members sign the AppHash. A quorum of matching votes is the road's AppQC, and every node checks its own AppHash against it.
+
+Execution engines and storage sit behind interfaces, so you can replace them. The engines are `Sequential` (revm), `Evm2Sequential` (evm2) and Block-STM, which runs on either interpreter and must give the same result as `Sequential`. `seth-follow` runs Block-STM on revm, or `Sequential` with `--sequential`. State is in redb by default, or in sharded append-only logs with `--store changelog`.
+
+## Crates
+
+| Area | Crates |
+| --- | --- |
+| Node binaries | `seth-follow` (follower and validator), `seth-node` (single-node devnet) |
+| Consensus and network | `seth-validator`, `seth-p2p`, `seth-wal` |
+| Execution | `seth-giga`, `seth-executor`, `seth-engine`, `seth-blockstm`, `seth-ordering`, `seth-evm-tx`, `seth-gov` |
+| State | `seth-state-layout`, `seth-lthash` |
+| RPC | `seth-rpc` |
+| Shared | `seth-crypto`, `seth-types` |
+| Tests | `seth-conformance`, `parity/seth`, `parity/giga`, `parity/sei-chain` (Go), `fuzz/` (separate workspace) |
+
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#crates) gives the role of each crate.
+
+## Configuration
+
+`seth-follow` takes its settings from flags and two files:
+
+- `autobahn.json` (first argument): the genesis committee, `evm_chain_id` (required) and, optionally, `evm_alloc`.
+- `--genesis FILE`: the network's CometBFT genesis file, read as sei-tendermint reads it. It gives the genesis time, the block gas limits and the `autobahn` parameters below.
+
+### Flags
+
+| Flag | Default | Effect |
+| --- | --- | --- |
+| `--data DIR` | none | Keeps the node key, state and history across restarts. Without it, state is in memory only. |
+| `--peer host:port` | validators in `autobahn.json` | The validator to sync from. |
+| `--rpc host:port` | off | Serves Ethereum JSON-RPC over HTTP and WebSocket. |
+| `--forward URL` | off | Sends `eth_sendRawTransaction` on to that JSON-RPC server. |
+| `--metrics host:port` | off | Serves Prometheus metrics and health probes. |
+| `--role validator\|rpc\|archive` | none | Checks that the flags fit the role and sets its history. Needs `--data`. |
+| `--history ROADS\|all\|none` | 4,320,000 roads | Block history to keep. A validator role keeps 1,024. |
+| `--store redb\|changelog` | `redb` | State backend. |
+| `--snapshots DIR` | off | Writes a state snapshot every `--snapshot-every` roads (10,000). Needs `--data` and `--store redb`. |
+| `--import DUMP --app-hash HEX`, `--restore SNAPSHOT` | off | Starts from a sei-chain FlatKV dump or state sync snapshot. |
+| `--receipts-mib N` | 256 | Memory for cached `eth_getBlockReceipts` answers. |
+| `--min-free-gib N` | 10 | Warns at startup when the `--data` volume has less free space. 0 turns it off. |
+| `--node-key FILE` | `DIR/node_key` | Node key in sei-tendermint `node_key.json` format. |
+| `--sequential` | off | Executes on `Sequential` instead of Block-STM. |
+| `--cpu-profile` | off | Serves CPU profiles on the metrics port to loopback callers. |
+
+Validator flags. `--validator-key` makes the node a committee member and needs `--data`, `--validator-listen`, `--validator-addr`, `--evm-rpc` and `--genesis`.
+
+| Flag | Default | Effect |
+| --- | --- | --- |
+| `--validator-key FILE` | none | Validator key in sei-tendermint `priv_validator_key.json` format. |
+| `--validator-listen host:port` | none | Where other members connect. |
+| `--validator-addr host:port` | none | The address it advertises to other members. |
+| `--evm-rpc URL` | none | The EVM RPC URL it advertises to other members. |
+| `--tick-ms MS` | 50 | How often it tries to make a lane block and to propose. |
+| `--mempool-txs N` | 10,000 | Mempool size. |
+| `--served-mib N`, `--served-roads N`, `--served-disk-gib N` | 4096, 65,536, 32 | Finalised roads it keeps to serve nodes outside the committee. |
+
+Upgrade flags (`--upgrades`, `--unsafe-skip-upgrades`, `--giga-test-upgrades`) and `--first-road` are in the usage text. The usage text is the full list.
+
+### Genesis parameters
+
+| Field in `--genesis` | Default | Effect |
+| --- | --- | --- |
+| `autobahn.view_timeout` | 1.5 s | How long a view runs before members vote to end it. |
+| `autobahn.min_road_block_interval` | 200 ms | Least time between roads a member takes part in, after the first five. 0 is no limit. |
+| `autobahn.lane_vote_routing` | `"all"` | `"owner"` sends each lane vote to the lane owner only. Every validator must support it; seid does not today. |
+
+[`autobahn_params.rs`](crates/seth-giga/src/autobahn_params.rs) lists every `autobahn` field that Seth reads.
+
+### Environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `SETH_CPUS` | CPU budget that sizes every thread pool. Set it in containers that have a CPU request but no limit. See [Threads](docs/ARCHITECTURE.md#threads). |
+| `TOKIO_WORKER_THREADS`, `RAYON_NUM_THREADS`, `SETH_SEAL_THREADS`, `SETH_RECOVER_THREADS` | Override the size of one pool. |
+| `SETH_TRANSPORT=tls` | Carries peer connections over TLS 1.3 instead of the SecretConnection that sei-chain uses. Every node of a network must set it, so it works only on a network of Seth nodes. It uses post-quantum algorithms only (ML-KEM-1024, ML-DSA-87); it is experimental and off by default. |
+| `RUST_LOG` | Log filter. The default is `info` for Seth and `warn` for other crates. |
+| `GIT_SHA` | Build time only. The commit that the `seth_follow_build_info` metric reports. |
+
+## Metrics and observability
+
+`--metrics host:port` serves:
+
+- `/metrics`: Prometheus metrics. `seth_follow_*` covers sync, execution, storage, RPC and per-pool CPU (`seth_follow_thread_cpu_seconds_total`). A committee member adds `seth_validator_*`: consensus, lanes and peers.
+- `/healthz`: `ok` while the process runs.
+- `/readyz`: `ready` while the node is in sync, else `503 syncing`.
+- `/debug/pprof/profile?seconds=N`: a CPU profile, with `--cpu-profile`, to loopback callers only.
+
+`seth_follow_latency_seconds` records the histogram that seid exports for the Giga execution-finality SLO. Logs go to stdout.
+
+## Testing
+
+The conformance tests read the specification's vectors. Check out [sei-protocol/specs](https://github.com/sei-protocol/specs) at the commit that `.github/workflows/ci.yml` pins, and give its absolute path in `SPECS_DIR`:
 
 ```sh
-docker build -t seth-follow .
-docker run -v "$PWD/autobahn.json:/etc/seth/autobahn.json:ro" \
-  -v "$PWD/genesis.json:/etc/seth/genesis.json:ro" -v seth-follow:/data \
-  -p 9464:9464 seth-follow /etc/seth/autobahn.json --genesis /etc/seth/genesis.json --data /data --metrics 0.0.0.0:9464
+SPECS_DIR=$PWD/../specs cargo test --workspace
+SPECS_DIR=$PWD/../specs scripts/conformance.sh       # the vectors only
 ```
 
-`--genesis FILE` is the network's genesis file. Every road executes at its `consensus_params.block.max_gas` gas limit, as on sei-chain. The EVM chain ID is `autobahn.json`'s `evm_chain_id`, which it must set, and its `evm_alloc`, when set, gives the listed accounts their wei at the genesis `initial_height` while every other account starts with no state instead of 2^200 wei, as on sei-chain.
+CI also runs `cargo nextest run --workspace`, the ignored crash tests, `cargo deny`, and an aarch64 job. See [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
-`--metrics` serves Prometheus metrics: the next and last checked road, execution and save time, and peer switches. A committee member also serves `seth_validator_*` series: the last finalised road, proposals and votes it sent, and its lane blocks with their time to finality.
+sei-chain parity runs the same blocks through Seth and sei-chain's `giga/evmonly` executor and prints every difference. It needs Go and a sei-chain checkout. It copies its runner into that checkout while it runs and removes it on exit. [parity/README.md](parity/README.md) also describes the giga-testnet-0 replay.
 
-### State and history
+```sh
+SPECS_DIR=$PWD/../specs parity/run.sh ../sei-chain
+```
 
-With `--data` the follower refuses to start if its state followed a different genesis committee or first road from `autobahn.json`, or a different `evm_chain_id`, `evm_alloc` or genesis `max_gas`, or if its state was saved without them. `--history ROADS` keeps the last ROADS roads of block history, 4,320,000 by default (sei-chain's default lookback window), dropping older ones as it records, at most four per recorded road, so a history longer than that shrinks over the next roads; their transactions are indexed on disk beside them. `--history all` keeps every road, so the history's disk use grows without limit. Without `--history`, it refuses to open a history holding more roads than the default rather than drop them. `--history none` keeps no history and records nothing, deleting `history.redb` on opening; the RPC then serves only the last executed road. `--history` needs `--data`. `--role validator|rpc|archive`, which needs `--data`, checks the flags fit one responsibility and sets its history: a validator needs the validator flags, takes no `--forward` and keeps 1,024 roads unless `--history` names at most 8,184, which never merge; an RPC follower takes no validator flags and keeps some history; an archive takes no validator flags and keeps `--history all`. Without `--role` nothing is checked or set.
+The fuzz targets are in `fuzz/`, which needs a nightly toolchain and `cargo-fuzz`:
 
-`--store changelog` keeps the state in eight sharded append-only logs with every row in memory instead of in `state.redb`. `--snapshots DIR` writes a state snapshot every `--snapshot-every` roads (10,000 by default) and needs `--store redb`. `--min-free-gib N` warns at startup when the `--data` volume has less than N GiB free, 10 by default; 0 turns the warning off.
+```sh
+cd fuzz && cargo +nightly fuzz run evm_tx_decode -- -max_total_time=30
+```
 
-`SETH_CPUS` caps the threads Seth sizes its pools from; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#threads).
+## Benchmarks
 
-`SETH_TRANSPORT=tls` carries peer connections over TLS 1.3 on two sockets a peer, one for votes and QCs and one for lane blocks and roads, in place of the SecretConnection sei-chain speaks. Every node of a network must set it, so it suits a network of Seth nodes only: a node on one transport fails the handshake with a node on the other.
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#measurements) has the method, hardware and results of each measurement. For example, the offline ceiling on 8 vCPU executed a median of 80,401 transfers a second with Block-STM ([Offline ceiling](docs/ARCHITECTURE.md#offline-ceiling)). On a 4-validator network on 64-vCPU Graviton nodes, Seth's validators included up to 206.8k transfer-noop transactions a second ([Limits](docs/ARCHITECTURE.md#limits)).
 
-### RPC
+To run the offline ceiling, make inputs with [sei-load](https://github.com/sei-protocol/sei-load) and pass them to the `ceiling` example:
 
-`--rpc host:port` serves Ethereum JSON-RPC over HTTP and WebSocket from the executed state. With `--data` it also serves the blocks, transactions, receipts and logs it executed. `--forward URL` sends `eth_sendRawTransaction` on to that JSON-RPC server, typically a validator's EVM RPC, and passes back its answer; without it the follower takes no transactions unless it runs as a committee member. `eth_getBlockReceipts` writes each block's receipts JSON once and serves it to every caller while the receipts held take at most `--receipts-mib N`, 256 MiB by default, dropping the oldest block first but always keeping the newest, even when it alone takes more.
+```sh
+go run ./cmd/offline-inputs -kind transfer -senders 20000 -out ceil/transfer   # in sei-load
+cargo run --release -p seth-giga --example ceiling -- ceil/transfer 2000 8
+```
 
-`--node-key FILE` takes the node key from a sei-tendermint `node_key.json` instead of `--data`/`node_key`, so the follower can stand in for a node named in `autobahn.json`.
+The example's header comment lists its environment variables, such as `SEQUENTIAL`, `EVM2` and `EVM2_BLOCK_STM`.
 
-### Committee member
+## Contributing
 
-`--validator-key FILE` runs the follower as a member of the genesis committee, with the key in sei-tendermint's `priv_validator_key.json` format. It needs `--data`, which keeps what the member signs under `validator/`, and `--validator-listen host:port` where the other members connect, `--validator-addr host:port` and `--evm-rpc URL` that it advertises to them, and takes the network's `genesis_time` from `--genesis`. A view runs for genesis `autobahn.view_timeout`, 1.5s when absent, before the member votes to end it. As seid does, the member takes part in five roads back to back and then in at most one per genesis `autobahn.min_road_block_interval`, which is 200ms when absent and unlimited when zero. With genesis `autobahn.lane_vote_routing` set to `"owner"`, the member sends each lane vote to the lane's owner alone, the owner sends every member the LaneQC it forms, and when a view timeout passes with the vote's block not finalised, the member sends every member the LaneQC it holds for the block, or the vote when it holds none (specs 02 §2.9). The default, `"all"`, sends every vote to every member; a network with a validator that does not implement the parameter, such as seid today, must keep it. `--tick-ms MS` sets how often it tries to produce a lane block and to propose, 50 by default, and `--mempool-txs N` how many transactions its mempool holds, 10,000 by default. The member dials every other validator in `autobahn.json`, takes part in consensus and lane availability with them, and signs an app vote for each road the follower executes. Without `--forward`, `eth_sendRawTransaction` puts a transaction on the member's own lane once it passes the checks that would otherwise make a block holding it invalid, and its nonce is not below the sender's. Its lane blocks keep to the genesis `max_gas_wanted` and `max_gas`, as sei-chain's do: it refuses a transaction whose gas limit is above either, and ends a block before its transactions' gas limits add up to more. `--served-mib N`, `--served-roads N` and `--served-disk-gib N` bound the finalised roads the member keeps to serve nodes outside the committee: in memory 4096 MiB by default, on disk 65,536 roads and 32 GiB by default. It moves into each new epoch once consensus finalises the last road of the one before, holding the lanes that epoch and the one before it have, and, as seid does, those of its anchor's two epochs until an AppQC moves the anchor on. A validator that rejoins gets a new lane, and the member keeps the old lane's log on disk until the anchor leaves that lane's epoch. On opening, it removes every lane log it does not hold. A member that leaves the committee stops producing lane blocks, queues its unfinalised transactions again and keeps following roads.
+Before you push, run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings` and the tests above. `fuzz/` is a separate workspace with its own `Cargo.lock`, so update that file too when you change a dependency.
+
+## License
+
+Apache-2.0, as set in [Cargo.toml](Cargo.toml).

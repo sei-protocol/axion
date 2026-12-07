@@ -1,0 +1,15 @@
+[package]
+name = "seth-slh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shake = "=0.1.0"
+slh-dsa = "=0.2.0"
+
+[dev-dependencies]
+sha2.workspace = true
+
+[lints]
+workspace = true

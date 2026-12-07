@@ -1094,6 +1094,72 @@ fn a_block_verifies_only_the_bytes_it_has_counted() {
     assert_eq!(refused(&txs, &output), want);
 }
 
+#[test]
+fn a_rejected_transaction_of_a_batch_pays_its_share_of_the_signature() {
+    const BASE_FEE: u64 = 7;
+    let mut chain = Chain::new();
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (me, other) = (address(&owner), address(&classical(2)));
+    let coinbase = Address::from([0xd2; 20]);
+    let bind = Bind::own(&owner, 0, &key, chain.height).tx();
+    assert_eq!(chain.run(bind), Ran::Ok);
+    // A batch of three whose first transaction `shape`s itself.
+    let batch = |nonce, shape: &dyn Fn(&mut PqAuthTx)| {
+        let mut txs = pq_batch(me, &key, nonce, 3, other);
+        shape(&mut txs[0]);
+        assert!(seth_sip5::tx::sign_batch(&mut txs, |message| key.sign(message.as_slice())));
+        txs
+    };
+    let encode = |txs: &[PqAuthTx]| txs.iter().map(PqAuthTx::encode).collect::<Vec<_>>();
+    let shares = |txs: &[PqAuthTx]| {
+        let gas: u64 = txs[1..].iter().map(PqAuthTx::surcharge).sum();
+        U256::from(gas * BASE_FEE)
+    };
+
+    // The first sends away what the second needs to be let in, and the
+    // third's nonce then never comes: both owe their share of the signature.
+    let (had, earned) = (chain.balance(me), chain.balance(coinbase));
+    let txs = batch(1, &|tx| tx.value = had - U256::from(tx.fees.gas_limit * 10));
+    let output = chain.block(encode(&txs));
+    assert_eq!((output.receipts.len(), output.rejected.len()), (1, 2));
+    for rejected in &output.rejected {
+        assert!(matches!(rejected.refusal, Refusal::Invalid(_)));
+    }
+    let gas = output.receipts[0].gas_used;
+    let fee = U256::from(gas * BASE_FEE);
+    assert_eq!(output.gas_used, gas);
+    assert_eq!(chain.balance(me), had - txs[0].value - fee - shares(&txs));
+    assert_eq!(chain.balance(coinbase), earned + fee + shares(&txs));
+
+    // A sender pays no more than it has left.
+    assert_eq!(chain.run(transfer(&classical(3), 0, me)), Ran::Ok);
+    let (had, earned) = (chain.balance(me), chain.balance(coinbase));
+    let txs = batch(2, &|tx| {
+        tx.fees.gas_limit = gas + 10_000;
+        tx.fees.max_fee_per_gas = BASE_FEE.into();
+        tx.value = had - U256::from(tx.fees.gas_limit * BASE_FEE);
+    });
+    let output = chain.block(encode(&txs));
+    assert_eq!((output.receipts.len(), output.rejected.len()), (1, 2));
+    let left = had - txs[0].value - U256::from(output.receipts[0].gas_used * BASE_FEE);
+    assert!(!left.is_zero() && left < shares(&txs));
+    assert_eq!(chain.balance(me), U256::ZERO);
+    assert_eq!(chain.balance(coinbase), earned + had - txs[0].value);
+
+    // A batch none of which runs owes nothing, and neither does a
+    // transaction on its own.
+    assert_eq!(chain.run(transfer(&classical(3), 1, me)), Ran::Ok);
+    let had = chain.balance(me);
+    let txs = batch(3, &|tx| tx.value = had);
+    let output = chain.block(encode(&txs));
+    assert_eq!((output.receipts.len(), output.rejected.len()), (0, 3));
+    assert_eq!(
+        chain.run(pq_transfer(me, &key, None, 4, other)),
+        Ran::Rejected
+    );
+    assert_eq!(chain.balance(me), had);
+}
+
 /// Which of `txs` ran in the block of them that gave `output`: the others
 /// were refused as unauthorized.
 fn ran(txs: &[Vec<u8>], output: &BlockOutput) -> Vec<bool> {
@@ -1650,6 +1716,117 @@ fn a_relayed_batch_is_told_by_its_first_transaction() {
     for txs in [vec![batch[0].clone(), stray[1].clone()], stray] {
         assert_eq!(ran(&txs, &chain.block(txs.clone())), [false; 2]);
     }
+}
+
+#[test]
+fn a_relayed_batch_is_refused_once_a_sender_has_spent_its_nonce() {
+    const STALE: Option<&str> = Some("batched transaction below its sender's nonce");
+    let mut chain = Chain::new();
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (relayer, other) = (address(&owner), address(&classical(9)));
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    let users: Vec<SigningKey> = (2..4).map(classical).collect();
+    let user: Vec<Address> = users.iter().map(address).collect();
+    let far = chain.height + 100;
+    for key in &users {
+        assert_eq!(
+            chain.run(grant(key, 0, leave(relayer, far, other))),
+            Ran::Ok
+        );
+    }
+    let pair = |id: u64, nonces: [u64; 2]| {
+        let senders = [(user[0], nonces[0]), (user[1], nonces[1])];
+        relay(relayer, &key, id, calls(&senders, other), &[1, 1])
+    };
+    // A sender that spends its nonce in the block of the batch only loses
+    // its own place: the batch is whole at the start of the block.
+    let batch = pair(0, [1, 1]);
+    let spend = call(&users[1], 1, other, 0, Vec::new());
+    let output = chain.block(vec![spend, batch[0].clone(), batch[1].clone()]);
+    assert_eq!(output.receipts.len(), 2);
+    let [rejected] = &output.rejected[..] else {
+        panic!("{:?}", output.rejected)
+    };
+    assert_eq!(rejected.hash, keccak256(&batch[1]).0);
+    assert!(!matches!(rejected.refusal, Refusal::Unauthorized(_)));
+    // The batch that ran is not read again, whole or with the ordering
+    // leaving the spent sender out.
+    assert_eq!(refused(&batch, &chain.block(batch.clone())), [STALE; 2]);
+    let output = chain.road(batch[1..].to_vec(), &batch[..1]);
+    assert_eq!(refused(&batch[1..], &output), [STALE]);
+    // Nor is one that a sender spent its nonce ahead of, in an earlier
+    // block: the sender that did not is refused with it.
+    let batch = pair(1, [2, 1]);
+    assert_eq!(refused(&batch, &chain.block(batch.clone())), [STALE; 2]);
+    let output = chain.road(batch[..1].to_vec(), &batch[1..]);
+    assert_eq!(refused(&batch[..1], &output), [STALE]);
+    let batch = pair(2, [2, 2]);
+    assert_eq!(ran(&batch, &chain.block(batch.clone())), [true; 2]);
+}
+
+#[test]
+fn a_sender_of_a_relayed_batch_that_does_not_run_pays_its_share() {
+    const BASE_FEE: u64 = 7;
+    let mut chain = Chain::new();
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (relayer, other) = (address(&owner), address(&classical(9)));
+    let coinbase = Address::from([0xd2; 20]);
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    let users: Vec<SigningKey> = (2..5).map(classical).collect();
+    let user: Vec<Address> = users.iter().map(address).collect();
+    let far = chain.height + 100;
+    for key in &users {
+        assert_eq!(
+            chain.run(grant(key, 0, leave(relayer, far, other))),
+            Ran::Ok
+        );
+    }
+    let batch = |id: u64, nonces: [u64; 3]| {
+        let senders: Vec<_> = user.iter().copied().zip(nonces).collect();
+        relay(relayer, &key, id, calls(&senders, other), &[1; 3])
+    };
+    let share = |raw: &Vec<u8>| match Tx::decode(raw).unwrap() {
+        Tx::Auth(tx) => U256::from(tx.surcharge() * BASE_FEE),
+        _ => unreachable!(),
+    };
+    let balances = |chain: &Chain| -> Vec<U256> {
+        let of = |a: &Address| chain.balance(*a);
+        user.iter().chain([&relayer, &coinbase]).map(of).collect()
+    };
+
+    // The first runs. The second spent its nonce earlier in the block, and
+    // the block's order left the third out: each owes its own share, and
+    // neither the relayer nor the one that ran owes theirs.
+    let txs = batch(0, [1; 3]);
+    let spend = call(&users[1], 1, other, 0, Vec::new());
+    let had = balances(&chain);
+    let output = chain.road(vec![spend, txs[0].clone(), txs[1].clone()], &txs[2..]);
+    assert_eq!((output.receipts.len(), output.rejected.len()), (2, 1));
+    let fee = |i: usize| U256::from(output.receipts[i].gas_used * BASE_FEE);
+    let now = balances(&chain);
+    assert_eq!(now[0], had[0] - fee(1) - U256::from(1));
+    assert_eq!(now[1], had[1] - fee(0) - share(&txs[1]));
+    assert_eq!(now[2], had[2] - share(&txs[2]));
+    assert_eq!(now[3], had[3]);
+    let shares = share(&txs[1]) + share(&txs[2]);
+    assert_eq!(now[4], had[4] + fee(0) + fee(1) + shares);
+    assert_eq!(output.gas_used, output.receipts[1].cumulative_gas_used);
+
+    // A batch none of which runs owes nothing.
+    let txs = batch(1, [2, 2, 1]);
+    let spend = call(&users[0], 2, other, 0, Vec::new());
+    let had = balances(&chain);
+    let output = chain.road(vec![spend, txs[0].clone()], &txs[1..]);
+    assert_eq!((output.receipts.len(), output.rejected.len()), (1, 1));
+    let now = balances(&chain);
+    assert_eq!(now[1..4], had[1..4]);
+    assert_eq!(now[4] - had[4], had[0] - now[0]);
 }
 
 #[test]

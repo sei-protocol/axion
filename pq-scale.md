@@ -53,6 +53,7 @@ failed until the executor collected members across the block.
 | Nonce gap | A batch is admitted only at the sender's next pooled nonce and is never held behind a gap. |
 | Replacement, cancellation | Not built. A member cannot be replaced alone because the root covers it; the amendment allows whole-batch replacement as pool policy. |
 | Gas | Each member pays for its own authentication bytes, 100 gas per leaf (draft) and an equal share of one verification and one binding read. |
+| A member the block rejects | When another member of the batch runs in the block, the sender pays the rejected member's surcharge at the base fee, up to its balance, after the block's last transaction. No receipt, no nonce change. |
 | `MaxPQAuthBytesPerBlock` | A batch counts as a unit and is unauthorized whole when it does not fit. |
 | Pool requeue | When a block runs part of a batch's nonce range, the rest of the batch and the sender's later pooled transactions are dropped. |
 | Hash and receipt | Per member, `keccak256` of its own encoding; `eth_sendRawTransaction` returns the leader's hash. |
@@ -203,6 +204,13 @@ one submission envelope and changes no existing rule.
 > `MaxPQAuthBytesPerBlock` counts a batch's authentication bytes once, as a
 > unit: a batch that does not fit whole is unauthorized whole. A batch is
 > counted before its signature is verified, and stays counted when it fails.
+>
+> **Rejected members.** In an authorized batch of which at least one member
+> has a receipt in the block, each member without one is charged its
+> surcharge times `min(BASEFEE, max_fee_per_gas)`, or its sender's balance
+> if that is less, after the block's last transaction and before the work
+> of the block's end. The amount moves from the sender to the coinbase and
+> changes nothing but the two balances: no receipt, no nonce, no block gas.
 >
 > **Submission.** `eth_sendRawTransaction` accepts
 > `PQ_BATCH_ENVELOPE || rlp([member_0, ..., member_{count-1}])`, each member

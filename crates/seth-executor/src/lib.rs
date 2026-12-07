@@ -1196,18 +1196,18 @@ fn unauthorized(
     txs: &[DecodedTx],
     left_out: &[DecodedTx],
     state: &dyn PreState,
-) -> Result<Vec<Option<&'static str>>, EngineError> {
+) -> Result<Authorization, EngineError> {
     let slot = |slot| state.storage(REGISTRY, slot);
     let params = Params::read(slot).map_err(EngineError::State)?;
     if params == Params::inactive() && txs.iter().all(|tx| tx.pq.is_none()) {
-        return Ok(Vec::new());
+        return Ok(Authorization::default());
     }
     // A batch whose every transaction is in the block is authorized as one,
     // wherever the block's order puts them; anything else on its own. A
     // sender's transactions keep their nonce order. A relayed batch counts
     // the transactions the ordering left out: its signature covers them.
     let relayed = |tx: &&DecodedTx| seth_evm_tx::batch_of(tx).is_some_and(|batch| batch.3);
-    let all: Vec<&DecodedTx> = txs.iter().chain(left_out.iter().filter(relayed)).collect();
+    let all: Vec<&DecodedTx> = txs.iter().chain(left_out).collect();
     let mut batches: HashMap<_, Vec<usize>> = HashMap::new();
     // A transaction left out stands only where its batch has none yet, so
     // a copy, or another at its index, is not counted. Nor is a relayed
@@ -1220,12 +1220,12 @@ fn unauthorized(
         .filter(|tx| relayed(tx) && seth_evm_tx::relay_index(tx) == 0)
         .map(|tx| (B256::from(tx.hash), *tx))
         .collect();
-    let member = |tx: &&DecodedTx| {
+    let member = |(i, tx): (usize, &&DecodedTx)| {
         let Some(batch) = seth_evm_tx::batch_of(tx) else {
             return Ok(None);
         };
         if !batch.3 {
-            return Ok(Some((batch, B256::ZERO)));
+            return Ok((i < txs.len()).then_some((batch, B256::ZERO)));
         }
         let lead = seth_evm_tx::relay_lead(tx).filter(|lead| {
             leads
@@ -1238,7 +1238,7 @@ fn unauthorized(
         seth_evm_tx::relay_member(tx, &params, env.number, slot)
             .map(|member| member.then_some((batch, lead)))
     };
-    let members: Result<Vec<_>, _> = all.par_iter().map(member).collect();
+    let members: Result<Vec<_>, _> = all.par_iter().enumerate().map(member).collect();
     let members = members.map_err(EngineError::State)?;
     let mut counted = HashSet::new();
     for (i, (tx, batch)) in all.iter().zip(&members).enumerate() {
@@ -1276,14 +1276,19 @@ fn unauthorized(
             if seth_evm_tx::batch_len(members) != members.len() {
                 return seth_evm_tx::check(members[0], &params, env.number, slot);
             }
-            if relayed(&members[0]) {
-                return seth_evm_tx::check_batch(members, &params, env.number, slot);
-            }
             // A batch whose first nonce is spent is not whole: it cannot be
-            // included again for what its bytes cost a block.
-            let sender = state.account_without_code(Address::from(members[0].sender))?;
-            if members[0].nonce() < sender.map_or(0, |account| account.nonce) {
-                return Ok(Err("batched transaction below its sender's nonce"));
+            // included again for what its bytes cost a block. Nor is a
+            // relayed one with any sender's nonce spent, left out or not.
+            let senders = if relayed(&members[0]) {
+                &members[..]
+            } else {
+                &members[..1]
+            };
+            for tx in senders {
+                let sender = state.account_without_code(Address::from(tx.sender))?;
+                if tx.nonce() < sender.map_or(0, |account| account.nonce) {
+                    return Ok(Err("batched transaction below its sender's nonce"));
+                }
             }
             seth_evm_tx::check_batch(members, &params, env.number, slot)
         })
@@ -1308,13 +1313,62 @@ fn unauthorized(
         })
         .collect();
     let mut refused = vec![None; txs.len()];
-    for (verdict, unit) in verdicts.into_iter().zip(units) {
+    let mut batches = Vec::new();
+    for (verdict, mut unit) in verdicts.into_iter().zip(units) {
         let why = verdict.map_err(EngineError::State)?;
-        for i in unit.into_iter().filter(|&i| i < txs.len()) {
+        for &i in unit.iter().filter(|&&i| i < txs.len()) {
             refused[i] = why;
         }
+        if why.is_none() && unit.len() > 1 {
+            // A relayed batch owes in index order, as it is signed.
+            unit.sort_by_key(|&i| seth_evm_tx::relay_index(all[i]));
+            batches.push(unit);
+        }
     }
-    Ok(refused)
+    Ok(Authorization { refused, batches })
+}
+
+/// What [`unauthorized`] found of a block's transactions.
+#[derive(Default)]
+struct Authorization {
+    /// Why SIP-5 refuses each, `None` for one it permits; empty when it
+    /// permits all.
+    refused: Vec<Option<&'static str>>,
+    /// The transactions of each batch it authorized as one, by position in
+    /// the block and then in what its order left out, in the block's order
+    /// of their first.
+    batches: Vec<Vec<usize>>,
+}
+
+/// What the senders of `batches` owe for the transactions of theirs that
+/// `outcomes` rejected or the block's order left out. One signature was
+/// verified for the whole batch, and the transactions that ran paid only
+/// their own share of it; another pays its share at the block's base fee.
+/// A batch none of which ran owes nothing: it moved no nonce, so any block
+/// could hold it again.
+fn unpaid_shares(
+    env: &Env,
+    txs: &[DecodedTx],
+    left_out: &[DecodedTx],
+    outcomes: &[Outcome],
+    batches: &[Vec<usize>],
+) -> Vec<(Address, U256)> {
+    let rejected = |i: usize| matches!(outcomes.get(i), None | Some(Outcome::Rejected(_)));
+    let tx = |i: usize| txs.get(i).unwrap_or_else(|| &left_out[i - txs.len()]);
+    let mut shares = Vec::new();
+    for batch in batches {
+        if batch.iter().all(|&i| rejected(i)) {
+            continue;
+        }
+        for &i in batch.iter().filter(|&&i| rejected(i)) {
+            if let Some(seth_sip5::tx::Tx::Auth(auth)) = tx(i).pq.as_deref() {
+                let price = tx(i).max_fee_per_gas().min(u128::from(env.base_fee));
+                let share = U256::from(auth.surcharge()) * U256::from(price);
+                shares.push((Address::from(tx(i).sender), share));
+            }
+        }
+    }
+    shares
 }
 
 /// Executes a block of transactions [`decode_block`] decoded on `state`
@@ -1360,7 +1414,8 @@ pub fn plan_decoded(
         base: &pre,
         changes: &begun,
     };
-    let refused = unauthorized(&env, decoded, left_out, &start).map_err(BlockError::Engine)?;
+    let Authorization { refused, batches } =
+        unauthorized(&env, decoded, left_out, &start).map_err(BlockError::Engine)?;
     let mut output = if refused.iter().all(Option::is_none) {
         engine.execute(&env, decoded, &start, natives)
     } else {
@@ -1392,13 +1447,15 @@ pub fn plan_decoded(
         base: &pre,
         changes: &changes,
     };
-    let ended = seth_engine::end_block(&env, &over, natives).map_err(BlockError::Engine)?;
-    output.changes = seth_engine::merge(changes, ended);
     if output.outcomes.len() != decoded.len() {
         return Err(BlockError::Internal(
             "engine returned the wrong number of outcomes".to_owned(),
         ));
     }
+    let shares = unpaid_shares(&env, decoded, left_out, &output.outcomes, &batches);
+    let ended =
+        seth_engine::end_block(&env, &over, natives, &shares).map_err(BlockError::Engine)?;
+    output.changes = seth_engine::merge(changes, ended);
     let cumulative_gas = output
         .outcomes
         .iter()

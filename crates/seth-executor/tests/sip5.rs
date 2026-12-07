@@ -1274,3 +1274,66 @@ fn a_relayed_batch_shares_the_cost_of_the_backup_scheme() {
     let each = 21_000 + seth_sip5::gas::RELAY_READ + seth_sip5::gas::BATCH_LEAF;
     assert!((alone..alone + 2 * each).contains(&used));
 }
+
+#[test]
+fn a_grant_does_not_outlive_what_its_sender_may_do() {
+    let mut chain = Chain::new();
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (relayer, other) = (address(&owner), address(&classical(9)));
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    // One sender stays unbound, one binds the primary scheme and one the
+    // backup, each to cut over only at `H_Q`.
+    let users: Vec<SigningKey> = (2..5).map(classical).collect();
+    let user: Vec<Address> = users.iter().map(address).collect();
+    let keys = [pq(ML_DSA_87, 3), pq(SLH_DSA_SHAKE_192F, 4)];
+    for (payer, new) in users[1..].iter().zip(&keys) {
+        let late = Bind {
+            activate_height: NO_CUTOFF,
+            ..Bind::own(payer, 0, new, 0)
+        };
+        assert_eq!(chain.run(late.tx()), Ran::Ok);
+    }
+    let at = chain.height + 100 + 10;
+    for (i, key) in users.iter().enumerate() {
+        let leave = leave(relayer, at + 100, other);
+        assert_eq!(chain.run(grant(key, i.min(1) as u64, leave)), Ran::Ok);
+    }
+    let cutoff = [&[0xF0, 1][..], &at.to_be_bytes()].concat();
+    let backup = [&[0xF0, 2][..], &at.to_be_bytes(), &[SLH_DSA_SHAKE_192F]].concat();
+    assert_eq!(chain.run(govern(0, cutoff)), Ran::Ok);
+    assert_eq!(chain.run(govern(1, backup)), Ran::Ok);
+    let relayed = |id: u64, nonce: u64, of: &[usize]| {
+        let senders: Vec<_> = of
+            .iter()
+            .map(|&i| (user[i], nonce + i.min(1) as u64))
+            .collect();
+        relay(
+            relayer,
+            &key,
+            id,
+            calls(&senders, other),
+            &vec![1; of.len()],
+        )
+    };
+
+    // Before the cutoff the relayer signs for all three.
+    chain.height = at - 1;
+    let txs = relayed(0, 1, &[0, 1, 2]);
+    assert_eq!(ran(&txs, &chain.block(txs.clone())), [true; 3]);
+
+    // At it the unbound sender is INVALID and the backup scheme disabled:
+    // the grants stand, and the relayer signs for neither sender.
+    assert_eq!(chain.height, at);
+    let modes = [Mode::Invalid, Mode::PqOnly, Mode::AlgorithmDisabled];
+    let now: Vec<Mode> = user.iter().map(|user| chain.mode(*user)).collect();
+    assert_eq!(now, modes);
+    for (id, blocked) in [(1, 0), (2, 2)] {
+        let txs = relayed(id, 2, &[1, blocked]);
+        assert_eq!(ran(&txs, &chain.block(txs.clone())), [false; 2]);
+    }
+    let txs = relayed(3, 2, &[1]);
+    assert_eq!(ran(&txs, &chain.block(txs.clone())), [true]);
+}

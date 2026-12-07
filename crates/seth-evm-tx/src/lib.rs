@@ -284,6 +284,38 @@ pub fn relay_index(tx: &DecodedTx) -> u16 {
     }
 }
 
+/// Whether the relayed transaction `tx` is one of its relayer's batch at
+/// `height`: its sender let the relayer sign this call for it until now,
+/// and is itself in a mode that originates transactions. A grant does not
+/// outlive what its sender may do.
+pub fn relay_member<E>(
+    tx: &DecodedTx,
+    params: &Params,
+    height: u64,
+    mut slot: impl FnMut(U256) -> Result<U256, E>,
+) -> Result<bool, E> {
+    let Some(PqTx::Auth(auth)) = tx.pq.as_deref() else {
+        return Ok(false);
+    };
+    let Some(relay) = auth.relay else {
+        return Ok(false);
+    };
+    let call = state::Relayed {
+        relayer: relay.relayer,
+        to: auth.to.to().copied(),
+        data: &auth.data,
+        value: auth.value,
+        max_fee_per_gas: auth.fees.max_fee_per_gas,
+        version: relay.grant,
+    };
+    if !Grant::read(auth.sender, &mut slot)?.permits(&call, height) {
+        return Ok(false);
+    }
+    let binding = Binding::read(auth.sender, &mut slot)?;
+    let mode = Mode::at(params, binding.as_ref(), height);
+    Ok(!matches!(mode, Mode::Invalid | Mode::AlgorithmDisabled))
+}
+
 /// [`batch_len`] for a relayed batch: its transactions in index order.
 fn relay_len<T: Borrow<DecodedTx>>(txs: &[T]) -> usize {
     let auth = |tx: &T| match tx.borrow().pq.as_deref() {
@@ -369,20 +401,10 @@ pub fn authorize_batch<E, T: Borrow<DecodedTx>>(
     }
     let lead = auths[0];
     let origin = lead.relay.map_or(lead.sender, |relay| relay.relayer);
-    if lead.relay.is_some() {
-        // Each sender let this relayer sign for it, for this call, until now.
-        for auth in &auths {
-            let call = state::Relayed {
-                relayer: origin,
-                to: auth.to.to().copied(),
-                data: &auth.data,
-                value: auth.value,
-                max_fee_per_gas: auth.fees.max_fee_per_gas,
-                version: auth.relay.map_or(0, |relay| relay.grant),
-            };
-            if !Grant::read(auth.sender, &mut slot)?.permits(&call, height) {
-                return Ok(Err("a sender has not granted the relayer this call"));
-            }
+    // Each sender let this relayer sign for it, for this call, until now.
+    for tx in txs.iter().filter(|_| lead.relay.is_some()) {
+        if !relay_member(tx.borrow(), params, height, &mut slot)? {
+            return Ok(Err("a sender does not let the relayer send this call"));
         }
     }
     let binding = Binding::read(origin, &mut slot)?;

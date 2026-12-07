@@ -712,7 +712,8 @@ impl Gate {
             // signature shows the sender sent it: it is always checked, and
             // execution finds the check remembered.
             let params = view.params().map_err(|_| "reading the state database")?;
-            if *params == Params::inactive() {
+            let active = *params != Params::inactive();
+            if !active {
                 // No account has a mode, and the chain has no SIP-5 types.
                 if tx.pq.is_some() {
                     return Err(format!("{:?}", unsupported_type(0, &tx)));
@@ -722,7 +723,7 @@ impl Gate {
                     .map_err(|_| "reading the state database")?
                     .map_err(|why| format!("unauthorized: {why}"))?;
             }
-            match node.submit(pending, nonce, balance, view.next) {
+            match node.submit(pending, nonce, balance, view.next, active) {
                 Ok(()) => {
                     self.senders.keep(tx.hash, tx.sender, view.next);
                     return Ok(tx.hash);
@@ -814,7 +815,7 @@ impl Gate {
             seth_evm_tx::authorize_batch(&txs, params, view.next, |slot| view.registry(slot))
                 .map_err(read)?
                 .map_err(|why| format!("unauthorized: {why}"))?;
-            match node.submit_batch(pending.clone(), nonce, balance, view.next) {
+            match node.submit_batch(pending.clone(), nonce, balance, view.next, true) {
                 Ok(()) => {
                     for tx in &txs {
                         self.senders.keep(tx.hash, tx.sender, view.next);

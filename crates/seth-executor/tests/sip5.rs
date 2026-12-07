@@ -1036,6 +1036,72 @@ fn a_block_verifies_only_the_bytes_it_has_counted() {
     assert_eq!(refused(&txs, &output), want);
 }
 
+#[test]
+fn a_rejected_transaction_of_a_batch_pays_its_share_of_the_signature() {
+    const BASE_FEE: u64 = 7;
+    let mut chain = Chain::new();
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (me, other) = (address(&owner), address(&classical(2)));
+    let coinbase = Address::from([0xd2; 20]);
+    let bind = Bind::own(&owner, 0, &key, chain.height).tx();
+    assert_eq!(chain.run(bind), Ran::Ok);
+    // A batch of three whose first transaction `shape`s itself.
+    let batch = |nonce, shape: &dyn Fn(&mut PqAuthTx)| {
+        let mut txs = pq_batch(me, &key, nonce, 3, other);
+        shape(&mut txs[0]);
+        assert!(seth_sip5::tx::sign_batch(&mut txs, |message| key.sign(message.as_slice())));
+        txs
+    };
+    let encode = |txs: &[PqAuthTx]| txs.iter().map(PqAuthTx::encode).collect::<Vec<_>>();
+    let shares = |txs: &[PqAuthTx]| {
+        let gas: u64 = txs[1..].iter().map(PqAuthTx::surcharge).sum();
+        U256::from(gas * BASE_FEE)
+    };
+
+    // The first sends away what the second needs to be let in, and the
+    // third's nonce then never comes: both owe their share of the signature.
+    let (had, earned) = (chain.balance(me), chain.balance(coinbase));
+    let txs = batch(1, &|tx| tx.value = had - U256::from(tx.fees.gas_limit * 10));
+    let output = chain.block(encode(&txs));
+    assert_eq!((output.receipts.len(), output.rejected.len()), (1, 2));
+    for rejected in &output.rejected {
+        assert!(matches!(rejected.refusal, Refusal::Invalid(_)));
+    }
+    let gas = output.receipts[0].gas_used;
+    let fee = U256::from(gas * BASE_FEE);
+    assert_eq!(output.gas_used, gas);
+    assert_eq!(chain.balance(me), had - txs[0].value - fee - shares(&txs));
+    assert_eq!(chain.balance(coinbase), earned + fee + shares(&txs));
+
+    // A sender pays no more than it has left.
+    assert_eq!(chain.run(transfer(&classical(3), 0, me)), Ran::Ok);
+    let (had, earned) = (chain.balance(me), chain.balance(coinbase));
+    let txs = batch(2, &|tx| {
+        tx.fees.gas_limit = gas + 10_000;
+        tx.fees.max_fee_per_gas = BASE_FEE.into();
+        tx.value = had - U256::from(tx.fees.gas_limit * BASE_FEE);
+    });
+    let output = chain.block(encode(&txs));
+    assert_eq!((output.receipts.len(), output.rejected.len()), (1, 2));
+    let left = had - txs[0].value - U256::from(output.receipts[0].gas_used * BASE_FEE);
+    assert!(!left.is_zero() && left < shares(&txs));
+    assert_eq!(chain.balance(me), U256::ZERO);
+    assert_eq!(chain.balance(coinbase), earned + had - txs[0].value);
+
+    // A batch none of which runs owes nothing, and neither does a
+    // transaction on its own.
+    assert_eq!(chain.run(transfer(&classical(3), 1, me)), Ran::Ok);
+    let had = chain.balance(me);
+    let txs = batch(3, &|tx| tx.value = had);
+    let output = chain.block(encode(&txs));
+    assert_eq!((output.receipts.len(), output.rejected.len()), (0, 3));
+    assert_eq!(
+        chain.run(pq_transfer(me, &key, None, 4, other)),
+        Ran::Rejected
+    );
+    assert_eq!(chain.balance(me), had);
+}
+
 fn ran(txs: &[Vec<u8>], output: &BlockOutput) -> Vec<bool> {
     assert_eq!(output.receipts.len() + output.rejected.len(), txs.len());
     for rejected in &output.rejected {

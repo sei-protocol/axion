@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Error, ErrorKind, Result};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use alloy_primitives::U256;
@@ -30,7 +30,7 @@ use seth_p2p::verify::{
 };
 use seth_p2p::{ed25519, serve::Validator};
 use seth_wal::{Log, Syncer};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, oneshot, watch, Semaphore};
 
 use crate::app::{self, AppVotes};
 use crate::blocks::{hex, Blocks, Stored};
@@ -69,6 +69,9 @@ const TIMEOUT_LOG_EVERY: Duration = Duration::from_secs(30);
 /// The most roads committed ahead of the CommitQC log's sync before one is
 /// synced in place.
 const MAX_UNSYNCED_ROADS: u64 = 64;
+/// The most served roads decoded concurrently for peer requests.
+const MAX_SERVED_READS: usize = 8;
+static SERVED_READS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 /// What a CommitQC prunes from a lane: its member, the first block kept
 /// and that block's parent.
@@ -2582,10 +2585,19 @@ impl serve::Data for Node {
 
 /// Reads served road `index` from `disk` on a blocking thread.
 async fn read_served(disk: Arc<served::Disk>, index: u64) -> Option<Arc<served::Road>> {
-    tokio::task::spawn_blocking(move || disk.road(index))
+    let permit = SERVED_READS
+        .get_or_init(|| Arc::new(Semaphore::new(MAX_SERVED_READS)))
+        .clone()
+        .acquire_owned()
         .await
-        .ok()
-        .flatten()
+        .ok()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        disk.road(index)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Serves a node outside the committee on a server mux.

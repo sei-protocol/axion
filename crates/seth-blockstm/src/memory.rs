@@ -2,7 +2,7 @@
 //! wrote it, and a read at transaction `t` sees the highest entry below `t`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
@@ -130,6 +130,7 @@ fn with_credit(
 
 pub(crate) struct Memory<'a> {
     pre: &'a dyn PreState,
+    shard_hasher: RandomState,
     shards: Vec<RwLock<HashMap<Location, Versions, Fx>>>,
     written: Vec<Mutex<HashSet<Location, Fx>>>,
     /// Whether any transaction wiped storage; until then slot reads skip it.
@@ -152,6 +153,7 @@ impl<'a> Memory<'a> {
     pub(crate) fn new(pre: &'a dyn PreState, len: usize, coinbase: Address) -> Self {
         Self {
             pre,
+            shard_hasher: RandomState::new(),
             shards: (0..SHARDS).map(|_| RwLock::default()).collect(),
             written: (0..len).map(|_| Mutex::default()).collect(),
             resets: AtomicBool::new(false),
@@ -162,7 +164,7 @@ impl<'a> Memory<'a> {
     }
 
     fn shard(&self, location: &Location) -> &RwLock<HashMap<Location, Versions, Fx>> {
-        &self.shards[(Fx::default().hash_one(location) >> 32) as usize % SHARDS]
+        &self.shards[(self.shard_hasher.hash_one(location) >> 32) as usize % SHARDS]
     }
 
     /// Marks `location` as about to be written by `tx`, so readers above

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Error, ErrorKind, Result};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use alloy_primitives::U256;
@@ -71,7 +71,7 @@ const TIMEOUT_LOG_EVERY: Duration = Duration::from_secs(30);
 const MAX_UNSYNCED_ROADS: u64 = 64;
 /// The most served roads decoded concurrently for peer requests.
 const MAX_SERVED_READS: usize = 8;
-static SERVED_READS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static SERVED_READS: ServedReads = ServedReads::new();
 
 /// What a CommitQC prunes from a lane: its member, the first block kept
 /// and that block's parent.
@@ -2585,19 +2585,31 @@ impl serve::Data for Node {
 
 /// Reads served road `index` from `disk` on a blocking thread.
 async fn read_served(disk: Arc<served::Disk>, index: u64) -> Option<Arc<served::Road>> {
-    let permit = SERVED_READS
-        .get_or_init(|| Arc::new(Semaphore::new(MAX_SERVED_READS)))
-        .clone()
-        .acquire_owned()
+    SERVED_READS
+        .decode(move || disk.road(index))
         .await
-        .ok()?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        disk.road(index)
-    })
-    .await
-    .ok()
-    .flatten()
+        .flatten()
+}
+
+struct ServedReads(Semaphore);
+
+impl ServedReads {
+    const fn new() -> Self {
+        Self(Semaphore::const_new(MAX_SERVED_READS))
+    }
+
+    async fn decode<T: Send + 'static>(
+        &'static self,
+        decode: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let permit = self.0.acquire().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            decode()
+        })
+        .await
+        .ok()
+    }
 }
 
 /// Serves a node outside the committee on a server mux.
@@ -2624,6 +2636,42 @@ mod tests {
     use seth_p2p::secret::SecretConnection;
     use seth_p2p::verify::{Committee, Member};
     use tokio::task::JoinHandle;
+
+    #[test]
+    fn caps_concurrent_served_road_decodes() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(9)
+            .build()
+            .unwrap();
+        static READS: ServedReads = ServedReads::new();
+        let (started, starts) = std::sync::mpsc::channel();
+        let mut releases = Vec::new();
+        let mut requests = Vec::new();
+        let mut cx = Context::from_waker(Waker::noop());
+
+        {
+            let _runtime = runtime.enter();
+            for _ in 0..9 {
+                let (release, wait) = std::sync::mpsc::channel::<()>();
+                let started = started.clone();
+                let mut request = Box::pin(READS.decode(move || {
+                    started.send(()).unwrap();
+                    let _ = wait.recv();
+                }));
+                assert_eq!(request.as_mut().poll(&mut cx), Poll::Pending);
+                requests.push(request);
+                releases.push(release);
+            }
+        }
+
+        drop(requests);
+        drop(releases);
+        drop(started);
+        assert_eq!(starts.into_iter().count(), 8);
+    }
 
     /// Connects member `from` to `b`, returning its mux and the tasks that
     /// serve the connection.

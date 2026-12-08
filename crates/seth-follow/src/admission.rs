@@ -5,7 +5,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::iter;
 use std::panic;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
@@ -248,7 +247,7 @@ pub struct Published {
     merge: SyncSender<()>,
     /// The base fee a transaction must pay to be eligible at every road the
     /// head schedules one for.
-    base_fee: AtomicU64,
+    base_fee: RwLock<U256>,
 }
 
 impl Published {
@@ -259,7 +258,7 @@ impl Published {
         let published = Arc::new(Self {
             view: RwLock::default(),
             merge,
-            base_fee: AtomicU64::new(0),
+            base_fee: RwLock::new(U256::ZERO),
         });
         let weak = Arc::downgrade(&published);
         thread::Builder::new()
@@ -291,9 +290,9 @@ impl Published {
     /// Publishes `state`, which executed the roads below `next`, copying the
     /// account and code rows it holds in memory.
     pub fn reset(&self, state: &FlatState, next: u64) {
-        // A cursor that cannot be read refuses fee caps below u64::MAX until the next road.
-        let base_fee = scheduled_base_fees(state.view())
-            .map_or(u64::MAX, |fees| admission_base_fee(&fees).saturating_to());
+        // A cursor that cannot be read refuses fee caps below the maximum until the next road.
+        let base_fee =
+            scheduled_base_fees(state.view()).map_or(U256::MAX, |fees| admission_base_fee(&fees));
         self.set_base_fee(base_fee);
         let mut accounts = Accounts::default();
         for (key, row) in state.changes() {
@@ -324,12 +323,15 @@ impl Published {
         });
     }
 
-    pub fn set_base_fee(&self, base_fee: u64) {
-        self.base_fee.store(base_fee, Relaxed);
+    pub fn set_base_fee(&self, base_fee: U256) {
+        *self
+            .base_fee
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = base_fee;
     }
 
-    fn base_fee(&self) -> u64 {
-        self.base_fee.load(Relaxed)
+    fn base_fee(&self) -> U256 {
+        *self.base_fee.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Merges the view's layers into one, while roads keep publishing.
@@ -1109,7 +1111,7 @@ mod tests {
             time_nanos: 0,
             gas_limit: 30_000_000,
             coinbase: Address::ZERO,
-            base_fee: 0,
+            base_fee: U256::ZERO,
             prevrandao: B256::ZERO,
             parent_hash: B256::ZERO,
             epoch: None,

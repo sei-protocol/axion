@@ -684,7 +684,7 @@ fn head_env(chain: &dyn Chain) -> Env {
         time_nanos: head.time_nanos,
         gas_limit: chain.gas_limit(),
         coinbase: Address::ZERO,
-        base_fee: 0,
+        base_fee: U256::ZERO,
         prevrandao,
         parent_hash,
         epoch: None,

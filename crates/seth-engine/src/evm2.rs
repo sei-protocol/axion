@@ -140,7 +140,7 @@ fn block_env(env: &Env) -> Evm2BlockEnv<BaseEvmTypes> {
         beneficiary: env.coinbase,
         timestamp: U256::from(env.timestamp),
         gas_limit: U256::from(env.gas_limit),
-        basefee: U256::from(env.base_fee),
+        basefee: env.base_fee,
         prevrandao: U256::from_be_bytes(env.prevrandao.0),
         blob_basefee: U256::ZERO,
         ..Default::default()
@@ -1061,7 +1061,7 @@ impl Engine for Evm2Sequential {
                 return Err(EngineError::BalanceOverflow);
             }
             let gas_used = executed.result().tx_gas_used();
-            let base_fee_reward = U256::from(env.base_fee) * U256::from(gas_used);
+            let base_fee_reward = env.base_fee * U256::from(gas_used);
             check_balances_conserved(
                 executed.account_changes().map(|a| {
                     (

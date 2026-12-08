@@ -306,7 +306,7 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
         time_nanos: context.time_nanos,
         gas_limit: context.gas_limit,
         coinbase: context.coinbase.into(),
-        base_fee: U256::from_be_bytes(context.base_fee).to(),
+        base_fee: U256::from_be_bytes(context.base_fee),
         prevrandao: context.prevrandao.into(),
         parent_hash: context.parent_hash.into(),
         epoch: None,

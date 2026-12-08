@@ -33,12 +33,21 @@ $bin/seth-pqload net --dir "$ctl/net" --validators "$n" --accounts $((1 + steps 
     --hosts "$P-v-{i}.$P" --follower-host "$P-f-0.$P" "${net_flags[@]}"
 { echo "ID=$name-$(date +%s)"; printf '%s\n' "${envs[@]}"; } >"$ctl/cell.tmp"
 mv "$ctl/cell.tmp" "$ctl/cell.env"
+# The nodes poll cell.env every second; let the last cell's nodes stop.
+sleep 5
 rpc() { curl -s -m 2 -H 'content-type: application/json' "http://$1:26001" \
     -d '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' | sed -n 's/.*"result":"\(0x[0-9a-f]*\)".*/\1/p'; }
+# A node refuses SIP-5 transactions until it has executed a road, and one
+# refused transaction strands every later nonce of its sender, so the load
+# waits for every node's RPC to serve executed roads.
 up=0
 for _ in $(seq 180); do
-    head=$(rpc "$P-f-0.$P" || true)
-    [ $((${head:-0x0})) -ge 3 ] && { up=1; break; }
+    up=1
+    for host in "$P-f-0.$P" $(seq -f "$P-v-%g.$P" 0 $((n - 1))); do
+        head=$(rpc "$host" || true)
+        [ $((${head:-0x0})) -ge 10 ] || { up=0; break; }
+    done
+    [ $up = 1 ] && break
     sleep 1
 done
 if [ $up = 0 ]; then echo "$name: the network did not start" >&2; exit 1; fi

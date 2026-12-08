@@ -27,12 +27,12 @@ pub enum Content {
     Params(ParamChangeContent),
 }
 
-pub fn plan(p: &types::UpgradePlan) -> Plan {
-    Plan {
-        name: String::from_utf8_lossy(&p.name).into_owned(),
+pub fn plan(p: &types::UpgradePlan) -> Result<Plan, String> {
+    Ok(Plan {
+        name: String::from_utf8(p.name.to_vec()).map_err(|_| "upgrade name is not valid UTF-8")?,
         height: p.height,
         info: p.info.to_vec(),
-    }
+    })
 }
 
 pub fn changes(changes: &[types::ParamChange]) -> Vec<Change> {
@@ -106,7 +106,7 @@ impl Content {
         let state = g.state();
         match self {
             Content::Text(_) => Ok(()),
-            Content::Upgrade(c) => upgrade::check(state, number, &plan(&c.plan)),
+            Content::Upgrade(c) => upgrade::check(state, number, &plan(&c.plan)?),
             Content::Cancel(c) => upgrade::check_cancel(state, &String::from_utf8_lossy(&c.name)),
             Content::Params(c) => params::check(state, &changes(&c.changes)),
         }
@@ -116,7 +116,7 @@ impl Content {
         let state = g.state();
         match self {
             Content::Text(_) => Ok(()),
-            Content::Upgrade(c) => upgrade::schedule(state, number, &plan(&c.plan)),
+            Content::Upgrade(c) => upgrade::schedule(state, number, &plan(&c.plan)?),
             Content::Cancel(c) => upgrade::cancel(state, &String::from_utf8_lossy(&c.name)),
             Content::Params(c) => params::apply(state, &changes(&c.changes)),
         }

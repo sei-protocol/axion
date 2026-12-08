@@ -374,7 +374,10 @@ fn dispatch(
             let (title, description, is_expedited, plan) =
                 decode::<(sol_data::Bytes, sol_data::Bytes, Bool, UpgradePlan)>(args)?;
             content::check_text(&title, &description).map_err(revert)?;
-            content::plan(&plan).validate_basic().map_err(revert)?;
+            content::plan(&plan)
+                .map_err(revert)?
+                .validate_basic()
+                .map_err(revert)?;
             submit(
                 &ctx,
                 &mut g,

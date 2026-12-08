@@ -538,7 +538,7 @@ fn upgrade_name_validation_rejects_non_ascii_bytes() {
         height: 1,
         info: Vec::new().into(),
     });
-    assert_eq!(converted.name.as_bytes(), raw.as_slice());
+    assert_eq!(converted, Err("upgrade name is not valid UTF-8".to_owned()));
 }
 
 #[test]

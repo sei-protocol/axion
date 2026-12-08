@@ -471,6 +471,7 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
     if let Some(dir) = flags.get("presigned") {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
+    let stop_on_fail = optional("stop-on-fail")? != 0;
     let mut steps = Vec::new();
     for (i, rate) in rates.iter().enumerate() {
         let accounts = first + i as u64 * per_step..first + (i as u64 + 1) * per_step;
@@ -483,7 +484,11 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
         };
         let step = step(&net, &workload, auth, accounts, load).await?;
         eprintln!("{name} {rate}/s: {step}");
+        let passed = passes(&step);
         steps.push(step);
+        if stop_on_fail && !passed {
+            break;
+        }
     }
     let best = |step: &&Value| (step["included_per_sec"].as_f64().unwrap_or(0.0) * 1e3) as u64;
     let saturation = steps.iter().max_by_key(best).cloned();
@@ -502,6 +507,18 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
         "app_hash_checked_at": height,
     });
     std::fs::write(out, format!("{report:#}\n")).map_err(|e| e.to_string())
+}
+
+/// Whether a step kept up: at least 99% of the offered rate included, p99
+/// finality under 2 s, one AppHash everywhere and the follower keeping up.
+fn passes(step: &Value) -> bool {
+    let num = |k: &str| step[k].as_f64().unwrap_or(0.0);
+    num("included_per_sec") >= 0.99 * num("offered_per_sec")
+        && step["finality_p99_ms"]
+            .as_f64()
+            .is_some_and(|p99| p99 < 2000.0)
+        && step["app_hash_agreement"].as_bool() == Some(true)
+        && step["follower_keeps_up"].as_bool() == Some(true)
 }
 
 /// Whether every node has the same block at the highest height all have.
@@ -782,6 +799,7 @@ async fn step(
     let before = net.snapshot().await;
     let start = Instant::now();
     let window = Duration::from_secs(secs);
+    eprintln!("sending {rate}/s for {secs} s");
 
     // The follower's blocks from here on, read as they appear.
     let sending = Arc::new(AtomicU64::new(1));

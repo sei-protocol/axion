@@ -624,7 +624,7 @@ async fn request(
 ///
 /// A run takes the chain lock only for each state read, so it does not hold
 /// up whatever extends the chain. A run during which the head moved is
-/// repeated, and the last attempt holds the lock throughout.
+/// repeated from a cloned head state.
 fn call<C: Chain>(
     rpc: &Rpc<C>,
     tx: &TxEnv,
@@ -646,14 +646,11 @@ fn call<C: Chain>(
             return result;
         }
     }
-    let chain = rpc.chain();
-    run(
-        &head_env(&*chain),
-        &AsExecuted(&*chain),
-        &*natives,
-        tx,
-        balances,
-    )
+    let (env, state) = {
+        let chain = rpc.chain();
+        (head_env(&*chain), chain.state().clone())
+    };
+    run(&env, &AsExecuted(&state), &*natives, tx, balances)
 }
 
 fn run(
@@ -693,19 +690,19 @@ fn head_env(chain: &dyn Chain) -> Env {
 }
 
 /// The head state as the chain executes it.
-struct AsExecuted<'a>(&'a dyn Chain);
+struct AsExecuted<'a>(&'a FlatState);
 
 impl PreState for AsExecuted<'_> {
     fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
-        account(self.0, address)
+        self.0.account(address)
     }
 
     fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
-        PreState::storage(self.0.state(), address, slot)
+        PreState::storage(self.0, address, slot)
     }
 
     fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
-        self.0.state().code_by_hash(hash)
+        self.0.code_by_hash(hash)
     }
 }
 
@@ -723,7 +720,7 @@ impl<C: Chain> Live<'_, C> {
         if chain.head() != self.head {
             self.moved.store(true, Relaxed);
         }
-        read(&AsExecuted(&*chain))
+        read(&AsExecuted(chain.state()))
     }
 }
 

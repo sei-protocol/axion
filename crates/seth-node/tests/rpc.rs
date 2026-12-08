@@ -998,16 +998,26 @@ async fn a_simulation_sees_one_head_while_blocks_land() {
     let (rpc, call, _server) = spin("moving", &code, "eth_call", vec![funded]).await;
     // Every block pays `a` and `b` the same.
     let (mut nonce, mut timestamp) = (0, 1);
+    let mut longest = Duration::ZERO;
+    tokio::time::sleep(Duration::from_millis(1)).await;
     while !call.is_finished() {
         for to in [a, b] {
             let raw = hex::decode(&signed(&key, nonce, to, 1)[2..]).expect("raw");
             rpc.chain().submit(raw).expect("submit");
             nonce += 1;
         }
+        let started = Instant::now();
         rpc.chain_mut().produce(timestamp).expect("produce");
+        longest = longest.max(started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "chain extension waited {:?} for the simulation",
+            started.elapsed()
+        );
         timestamp += 1;
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+    eprintln!("longest chain extension wait: {longest:?}");
     let out = call.await.expect("join").expect("served");
     let out = out.as_str().expect("hex");
     assert_eq!(out.len(), 2 + 128, "{out}");

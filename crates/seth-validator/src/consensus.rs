@@ -31,10 +31,6 @@ fn advances(first: u64, qc: &LaneQc) -> bool {
     let end = qc.header().and_then(|h| h.block_number).map(|n| n + 1);
     end.is_some_and(|end| end > first && end - first <= MAX_LANE_RANGE)
 }
-
-fn canonical_reproposal_header(header: RoadBlockHeader) -> Result<RoadBlockHeader> {
-    road_header(&header)
-}
 /// How many view numbers past the current one votes and proposals are held for.
 const AHEAD: u64 = 4;
 
@@ -724,7 +720,7 @@ impl Consensus {
             .and_then(|q| q.latest_prepare_qc.as_ref())
         {
             Some(pqc) => (
-                canonical_reproposal_header(pqc.vote.as_ref().unwrap().header.clone().unwrap())?,
+                road_header(pqc.vote.as_ref().unwrap().header.as_ref().unwrap())?,
                 Vec::new(),
             ),
             None => self.build(now, lane_qcs)?,
@@ -915,44 +911,6 @@ mod tests {
     const ALL: [usize; 4] = [0, 1, 2, 3];
 
     #[test]
-    fn canonicalizes_timeout_reproposal_lane_ranges() {
-        let range = |key: u8| LaneRange {
-            first: Some(0),
-            next: Some(1),
-            last_hash: Some(vec![key; 32]),
-            lane_id: Some(LaneId {
-                validator: Some(PublicKey {
-                    ed25519: Some(vec![key; 32]),
-                }),
-                joined: Some(0),
-            }),
-        };
-        let header = RoadBlockHeader {
-            lane_ranges: vec![range(2), range(1)],
-            timestamp: Some(Timestamp {
-                seconds: Some(T0),
-                nanos: Some(0),
-            }),
-            epoch_index: Some(3),
-            index: Some(10),
-            ..Default::default()
-        };
-        let canonical = canonical_reproposal_header(header).unwrap();
-        assert_eq!(
-            canonical.lane_ranges[0].lane_id.as_ref().unwrap().validator,
-            Some(PublicKey {
-                ed25519: Some(vec![1; 32])
-            })
-        );
-        assert_eq!(
-            canonical.lane_ranges[1].lane_id.as_ref().unwrap().validator,
-            Some(PublicKey {
-                ed25519: Some(vec![2; 32])
-            })
-        );
-    }
-
-    #[test]
     fn sums_up_a_view_short_of_a_quorum() {
         let mut net = Net::new();
         let view = net.nodes[0].view();
@@ -1068,11 +1026,33 @@ mod tests {
         }
         assert!(net.nodes.iter().all(|n| n.inner.prepare_qc.is_some()));
         assert!(net.committed.iter().all(Vec::is_empty));
+        for node in &mut net.nodes {
+            node.inner
+                .prepare_qc
+                .as_mut()
+                .unwrap()
+                .vote
+                .as_mut()
+                .unwrap()
+                .header
+                .as_mut()
+                .unwrap()
+                .lane_ranges
+                .swap(0, 1);
+        }
         net.time_out(&ALL);
         let rp = net.propose(&HashMap::new(), &ALL);
         let msg = |p: &FullProposal| p.proposal.clone().unwrap().msg.unwrap();
         assert_eq!(msg(&rp).header, msg(&p).header);
         assert_eq!(msg(&rp).view_number, Some(1));
+        assert_eq!(
+            hex::encode(hash(msg(&rp).header.as_ref().unwrap())),
+            "d99834e090f3ae3502a8bd3bc4e78211c98a53b34990314812e716276b44c46a"
+        );
+        assert_eq!(
+            hex::encode(msg_hash(MsgKind::Proposal, &msg(&rp))),
+            "2704cf5575e3e97b5129d36fea7e447fd492b570dfe59f96085528e8df4c2c53"
+        );
         for c in &net.committed {
             assert_eq!(header(&c[0]), msg(&p).header.as_ref().unwrap());
         }

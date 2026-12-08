@@ -2,6 +2,7 @@
 //! transactions that executed and their receipts, indexed by block hash and
 //! by transaction hash.
 
+use alloy_primitives::U256;
 use seth_executor::{Log, Receipt};
 use seth_giga::block::unix_nanos;
 
@@ -10,6 +11,8 @@ use crate::storage::Result;
 /// An executed road. Rejected transactions are left out, except a stale one
 /// that has no earlier receipt: only it has a receipt.
 pub use seth_rpc::Block as Road;
+
+const WIDE_FEES: u8 = 0x80;
 
 pub fn encode(road: &Road) -> Vec<u8> {
     let mut out = Vec::new();
@@ -20,9 +23,14 @@ pub fn encode(road: &Road) -> Vec<u8> {
     out.extend_from_slice(&road.parent_hash);
     out.extend_from_slice(&road.state_root);
     out.extend_from_slice(&road.mix_hash);
-    out.push(road.base_fees.len() as u8);
+    let wide = road.base_fees.iter().any(|fee| fee.bit_len() > 128)
+        || road
+            .receipts
+            .iter()
+            .any(|r| r.effective_gas_price.bit_len() > 128);
+    out.push(road.base_fees.len() as u8 | if wide { WIDE_FEES } else { 0 });
     for fee in &road.base_fees {
-        out.extend_from_slice(&fee.to_be_bytes());
+        put_fee(&mut out, *fee, wide);
     }
     put_len(&mut out, road.txs.len());
     for (tx, r) in road.txs.iter().zip(&road.receipts) {
@@ -31,7 +39,7 @@ pub fn encode(road: &Road) -> Vec<u8> {
         out.push(r.status.into());
         out.extend_from_slice(&r.gas_used.to_be_bytes());
         out.extend_from_slice(&r.cumulative_gas_used.to_be_bytes());
-        out.extend_from_slice(&r.effective_gas_price.to_be_bytes());
+        put_fee(&mut out, r.effective_gas_price, wide);
         out.extend_from_slice(&r.bloom);
         out.extend_from_slice(&r.tx_hash);
         out.extend_from_slice(&r.tx_index.to_be_bytes());
@@ -84,10 +92,12 @@ pub fn decode(bytes: &[u8]) -> Result<Road> {
         txs: Vec::new(),
         receipts: Vec::new(),
     };
-    for _ in 0..r.u8()? {
-        road.base_fees.push(u128::from_be_bytes(r.array()?));
+    let fees = r.u8()?;
+    let wide = fees & WIDE_FEES != 0;
+    for _ in 0..fees & !WIDE_FEES {
+        road.base_fees.push(r.fee(wide)?);
     }
-    let receipts = r.count(RECEIPT)?;
+    let receipts = r.count(RECEIPT + if wide { 16 } else { 0 })?;
     road.txs.reserve_exact(receipts);
     road.receipts.reserve_exact(receipts);
     for _ in 0..receipts {
@@ -100,7 +110,7 @@ pub fn decode(bytes: &[u8]) -> Result<Road> {
         };
         let gas_used = r.u64()?;
         let cumulative_gas_used = r.u64()?;
-        let effective_gas_price = u128::from_be_bytes(r.array()?);
+        let effective_gas_price = r.fee(wide)?;
         let bloom = r.array()?;
         let tx_hash = r.array()?;
         let tx_index = r.u64()?;
@@ -154,6 +164,11 @@ pub fn decode(bytes: &[u8]) -> Result<Road> {
     Ok(road)
 }
 
+fn put_fee(out: &mut Vec<u8>, fee: U256, wide: bool) {
+    let bytes = fee.to_be_bytes::<32>();
+    out.extend_from_slice(if wide { &bytes } else { &bytes[16..] });
+}
+
 fn put_len(out: &mut Vec<u8>, len: usize) {
     out.extend_from_slice(&(len as u32).to_be_bytes());
 }
@@ -185,6 +200,14 @@ impl<'a> Reader<'a> {
 
     fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_be_bytes(self.array()?))
+    }
+
+    fn fee(&mut self, wide: bool) -> Result<U256> {
+        if wide {
+            Ok(U256::from_be_bytes(self.array::<32>()?))
+        } else {
+            Ok(U256::from(u128::from_be_bytes(self.array()?)))
+        }
     }
 
     fn len(&mut self) -> Result<usize> {
@@ -224,7 +247,7 @@ pub(crate) mod tests {
             status: index == 0,
             gas_used: 21_000,
             cumulative_gas_used: 21_000 * (u64::from(index) + 1),
-            effective_gas_price: u128::MAX - 1,
+            effective_gas_price: U256::from(u128::MAX - 1),
             logs,
             bloom: [index; 256],
             tx_hash: [number as u8 ^ index; 32],
@@ -247,7 +270,7 @@ pub(crate) mod tests {
             gas_limit: 30_000_000,
             gas_used: 42_000,
             state_root: [8; 32],
-            base_fees: vec![1_000_000_000, u128::MAX],
+            base_fees: vec![U256::from(1_000_000_000), U256::from(u128::MAX)],
             txs: vec![vec![1, 2, 3], vec![]],
             receipts: vec![receipt(0, vec![log]), receipt(1, vec![])],
         }
@@ -276,6 +299,14 @@ pub(crate) mod tests {
         let at = over.len() - 4;
         over[at..].copy_from_slice(&1_000_000_000u32.to_be_bytes());
         assert!(decode(&over).is_err());
+    }
+
+    #[test]
+    fn roads_preserve_wide_fees() {
+        let mut road = road(7);
+        road.base_fees[1] = U256::MAX;
+        road.receipts[0].effective_gas_price = U256::ONE << 128usize;
+        assert_eq!(decode(&encode(&road)).unwrap(), road);
     }
 
     #[test]

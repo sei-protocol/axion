@@ -974,7 +974,7 @@ pub struct Receipt {
     pub status: bool,
     pub gas_used: u64,
     pub cumulative_gas_used: u64,
-    pub effective_gas_price: u128,
+    pub effective_gas_price: U256,
     pub logs: Vec<Log>,
     pub bloom: [u8; 256],
     pub tx_hash: [u8; 32],
@@ -1259,7 +1259,7 @@ pub fn plan_decoded(
     // index counts only the executed ones.
     let to_receipt = |(index, &(position, result)): (usize, &(usize, _))| {
         let tx = &decoded[position];
-        let effective = effective_gas_price(tx, env.base_fee).saturating_to();
+        let effective = effective_gas_price(tx, env.base_fee);
         receipt(
             tx,
             index as u64,
@@ -1374,7 +1374,7 @@ fn receipt(
     tx: &DecodedTx,
     index: u64,
     cumulative: u64,
-    effective: u128,
+    effective: U256,
     result: &revm::context::result::ExecutionResult,
 ) -> Receipt {
     let logs = result

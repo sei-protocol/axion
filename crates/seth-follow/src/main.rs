@@ -455,11 +455,7 @@ impl Chain {
             gas_limit: self.network.gas_limit,
             gas_used: output.gas_used,
             state_root: executed.state_hash,
-            base_fees: executed
-                .base_fees
-                .iter()
-                .map(|f| f.saturating_to())
-                .collect(),
+            base_fees: executed.base_fees.to_vec(),
             txs,
             receipts,
         };

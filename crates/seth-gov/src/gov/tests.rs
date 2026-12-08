@@ -275,6 +275,7 @@ impl Chain {
             value: U256::from(value),
             read_only: false,
             delegate_call: false,
+            call_code: false,
             input,
             env: &env,
         };
@@ -542,6 +543,7 @@ fn call_guards() {
         value: U256::ZERO,
         read_only: false,
         delegate_call: false,
+        call_code: false,
         input: &vote,
         env: &env,
     };
@@ -614,10 +616,14 @@ fn callcode_is_rejected_like_delegatecall() {
         value: U256::ZERO,
         read_only: false,
         delegate_call: false,
+        call_code: true,
         input: &vote,
         env: &env,
     };
-    assert!(matches!(run(&chain.electorate, &native, &mut chain.state), NativeOutcome::Halt(_)));
+    assert!(matches!(
+        run(&chain.electorate, &native, &mut chain.state),
+        NativeOutcome::Halt(_)
+    ));
 }
 
 #[test]

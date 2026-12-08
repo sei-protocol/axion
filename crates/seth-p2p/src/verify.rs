@@ -879,7 +879,7 @@ fn check_proposal(p: &FullProposal, c: &Committee, view: View) -> Result<()> {
     }
     // Consensus verifies no LaneQC once any of these checks fails.
     let header = proposal.header.as_ref().unwrap();
-    check_lane_qc_headers(p)?;
+    check_lane_qc_headers(p, c)?;
     check_range_lanes(header, c)?;
     for m in c.members() {
         let (first, next, _) = lane_range(Some(header), (m.key, m.joined))?;
@@ -961,7 +961,7 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     ) {
         bail!("bad proposal signature");
     }
-    check_lane_qc_headers(p)?;
+    check_lane_qc_headers(p, c)?;
     let timeout = match &p.timeout_qc {
         Some(q) => Some((q, verify_timeout_qc(q, ep, vs.committed)?)),
         None => None,
@@ -1000,13 +1000,19 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
 }
 
 /// Checks that each of `p`'s LaneQCs names its block and lane.
-fn check_lane_qc_headers(p: &FullProposal) -> Result<()> {
+fn check_lane_qc_headers(p: &FullProposal, c: &Committee) -> Result<()> {
+    if p.lane_qcs.len() > MAX_VALIDATORS {
+        bail!("{} lane QCs", p.lane_qcs.len());
+    }
     for q in &p.lane_qcs {
         let h = req(q.header(), "lane QC vote")?;
         req(h.block_number, "block_number")?;
         let l = req(h.lane_id.as_ref(), "lane_id")?;
-        key(&l.validator)?;
-        req(l.joined, "joined")?;
+        let k = key(&l.validator)?;
+        let joined = req(l.joined, "joined")?;
+        if c.member(&k).is_none_or(|m| m.joined != joined) {
+            bail!("lane QC for a lane outside the committee");
+        }
     }
     Ok(())
 }
@@ -1635,6 +1641,10 @@ pub(crate) mod tests {
         padded.lane_qcs.insert(0, forged);
         check_proposal(&padded, &ep.committee, view).unwrap();
         verify_full_proposal(&padded, &vs).unwrap();
+        let mut many = p.clone();
+        many.lane_qcs
+            .resize(MAX_VALIDATORS + 1, p.lane_qcs[0].clone());
+        assert!(check_lane_qc_headers(&many, &ep.committee).is_err());
         // Both reject a malformed LaneQC, or a range without its LaneQC,
         // before verifying any LaneQC.
         let mut malformed = p.clone();

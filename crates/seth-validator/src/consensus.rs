@@ -31,6 +31,10 @@ fn advances(first: u64, qc: &LaneQc) -> bool {
     let end = qc.header().and_then(|h| h.block_number).map(|n| n + 1);
     end.is_some_and(|end| end > first && end - first <= MAX_LANE_RANGE)
 }
+
+fn canonical_reproposal_header(header: RoadBlockHeader) -> Result<RoadBlockHeader> {
+    road_header(&header)
+}
 /// How many view numbers past the current one votes and proposals are held for.
 const AHEAD: u64 = 4;
 
@@ -720,7 +724,7 @@ impl Consensus {
             .and_then(|q| q.latest_prepare_qc.as_ref())
         {
             Some(pqc) => (
-                pqc.vote.as_ref().unwrap().header.clone().unwrap(),
+                canonical_reproposal_header(pqc.vote.as_ref().unwrap().header.clone().unwrap())?,
                 Vec::new(),
             ),
             None => self.build(now, lane_qcs)?,
@@ -909,6 +913,44 @@ mod tests {
     }
 
     const ALL: [usize; 4] = [0, 1, 2, 3];
+
+    #[test]
+    fn canonicalizes_timeout_reproposal_lane_ranges() {
+        let range = |key: u8| LaneRange {
+            first: Some(0),
+            next: Some(1),
+            last_hash: Some(vec![key; 32]),
+            lane_id: Some(LaneId {
+                validator: Some(PublicKey {
+                    ed25519: Some(vec![key; 32]),
+                }),
+                joined: Some(0),
+            }),
+        };
+        let header = RoadBlockHeader {
+            lane_ranges: vec![range(2), range(1)],
+            timestamp: Some(Timestamp {
+                seconds: Some(T0),
+                nanos: Some(0),
+            }),
+            epoch_index: Some(3),
+            index: Some(10),
+            ..Default::default()
+        };
+        let canonical = canonical_reproposal_header(header).unwrap();
+        assert_eq!(
+            canonical.lane_ranges[0].lane_id.as_ref().unwrap().validator,
+            Some(PublicKey {
+                ed25519: Some(vec![1; 32])
+            })
+        );
+        assert_eq!(
+            canonical.lane_ranges[1].lane_id.as_ref().unwrap().validator,
+            Some(PublicKey {
+                ed25519: Some(vec![2; 32])
+            })
+        );
+    }
 
     #[test]
     fn sums_up_a_view_short_of_a_quorum() {

@@ -1508,13 +1508,7 @@ impl Node {
 
     /// Takes a CommitQC for `road`, in an epoch after the current one, once
     /// that epoch's committee has verified it.
-    fn leap(&self, st: &mut State, road: u64, qc: CommitQc) -> Result<Option<Step>> {
-        let Some(epoch) = self.epochs.epoch(road) else {
-            return Ok(None);
-        };
-        if verify_commit_qc(&qc, &epoch).is_err() {
-            return Ok(None);
-        }
+    fn leap(&self, st: &mut State, epoch: Epoch, qc: CommitQc) -> Result<Option<Step>> {
         self.enter(st, epoch, None)?;
         Ok(st.consensus.on_commit_qc(qc).ok())
     }
@@ -2292,7 +2286,19 @@ impl Node {
     fn take_commit_qc(&self, peer: [u8; 32], qc: CommitQc) -> Result<()> {
         let mut st = self.lock();
         let step = match road_of(&qc) {
-            Some(road) if road >= st.epoch.next_road => self.leap(&mut st, road, qc)?,
+            Some(road) if road >= st.epoch.next_road => {
+                let Some(epoch) = self.epochs.epoch(road) else {
+                    return Ok(());
+                };
+                match verify_commit_qc(&qc, &epoch) {
+                    Err(e) if e.is_bad_signature() => {
+                        self.refuse(&mut st, peer, Signed::CommitQc)?;
+                        None
+                    }
+                    Err(_) => None,
+                    Ok(_) => self.leap(&mut st, epoch, qc)?,
+                }
+            }
             _ => match st.consensus.on_commit_qc(qc) {
                 Ok(step) => Some(step),
                 Err(e) if e.is_bad_signature() => {
@@ -4003,6 +4009,42 @@ mod tests {
         let (classes, _) = bad_signatures(&n);
         assert_eq!(classes[Signed::LaneBlock as usize], 1);
         assert!(classes[Signed::CommitQc as usize] > BAD_SIGNATURES as u64);
+    }
+
+    #[tokio::test]
+    async fn counts_signature_failures_on_later_epoch_commit_qcs() {
+        use seth_p2p::autobahn::{CommitVote, RoadBlockHeader};
+
+        let net = Net::with_epochs(100);
+        let n = net.open(0);
+        let peer = ed25519::public(&net.seeds[1]);
+        let road = n.lock().epoch.next_road;
+        let epoch = n.epochs.epoch(road).unwrap();
+        let qc = CommitQc {
+            vote: Some(CommitVote {
+                header: Some(RoadBlockHeader {
+                    timestamp: Some(net.genesis.clone()),
+                    epoch_index: Some(epoch.index),
+                    index: Some(road),
+                    ..Default::default()
+                }),
+                view_number: Some(0),
+            }),
+            sigs: vec![Signature {
+                key: Some(PublicKey {
+                    ed25519: Some(peer.to_vec()),
+                }),
+                sig: Some(vec![0; 64]),
+            }],
+        };
+        assert!(verify_commit_qc(&qc, &epoch)
+            .unwrap_err()
+            .is_bad_signature());
+
+        n.take_commit_qc(peer, qc).unwrap();
+
+        assert_eq!(bad_signatures(&n).0[Signed::CommitQc as usize], 1);
+        assert_eq!(n.lock().epoch.next_road, road);
     }
 
     /// Votes for other epochs, from signers outside the committee, or found

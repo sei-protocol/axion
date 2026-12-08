@@ -1260,17 +1260,13 @@ fn unauthorized(
         })
         .collect();
     let mut refused = vec![None; txs.len()];
-    let mut batches = Vec::new();
     for (verdict, unit) in verdicts.into_iter().zip(units) {
         let why = verdict.map_err(EngineError::State)?;
         for &i in &unit {
             refused[i] = why;
         }
-        if why.is_none() && unit.len() > 1 {
-            batches.push(unit);
-        }
     }
-    Ok(Authorization { refused, batches })
+    Ok(Authorization { refused })
 }
 
 /// What [`unauthorized`] found of a block's transactions.
@@ -1279,39 +1275,6 @@ struct Authorization {
     /// Why SIP-5 refuses each, `None` for one it permits; empty when it
     /// permits all.
     refused: Vec<Option<&'static str>>,
-    /// The transactions of each batch it authorized as one, by position, in
-    /// the block's order of their first.
-    batches: Vec<Vec<usize>>,
-}
-
-/// What the senders of `batches` owe for the transactions of theirs that
-/// `outcomes` rejected. One signature was verified for the whole batch, and
-/// the transactions that ran paid only their own share of it; a rejected
-/// one pays its share at the block's base fee. A batch none of which ran
-/// owes nothing: it moved no nonce, so any block could hold it again.
-fn unpaid_shares(
-    env: &Env,
-    txs: &[DecodedTx],
-    outcomes: &[Outcome],
-    batches: &[Vec<usize>],
-) -> Vec<(Address, U256)> {
-    let rejected = |i: usize| matches!(outcomes[i], Outcome::Rejected(_));
-    let mut shares = Vec::new();
-    for batch in batches {
-        if batch.iter().all(|&i| rejected(i)) {
-            continue;
-        }
-        for &i in batch.iter().filter(|&&i| rejected(i)) {
-            if let Some(seth_sip5::tx::Tx::Auth(auth)) = txs[i].pq.as_deref() {
-                let price = txs[i].max_fee_per_gas().min(u128::from(env.base_fee));
-                // No more gas than it declared: it could not have paid more.
-                let gas = auth.surcharge().min(txs[i].gas_limit());
-                let share = U256::from(gas) * U256::from(price);
-                shares.push((Address::from(txs[i].sender), share));
-            }
-        }
-    }
-    shares
 }
 
 /// Executes a block of transactions [`decode_block`] decoded on `state`
@@ -1360,7 +1323,7 @@ pub fn plan_decoded(
         base: &pre,
         changes: &begun,
     };
-    let Authorization { refused, batches } =
+    let Authorization { refused } =
         unauthorized(&env, decoded, &start).map_err(BlockError::Engine)?;
     let mut output = if refused.iter().all(Option::is_none) {
         engine.execute(&env, decoded, &start, natives)
@@ -1398,9 +1361,7 @@ pub fn plan_decoded(
             "engine returned the wrong number of outcomes".to_owned(),
         ));
     }
-    let shares = unpaid_shares(&env, decoded, &output.outcomes, &batches);
-    let ended =
-        seth_engine::end_block(&env, &over, natives, &shares).map_err(BlockError::Engine)?;
+    let ended = seth_engine::end_block(&env, &over, natives, &[]).map_err(BlockError::Engine)?;
     output.changes = seth_engine::merge(changes, ended);
     let cumulative_gas = output
         .outcomes

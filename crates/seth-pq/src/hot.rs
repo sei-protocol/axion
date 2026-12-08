@@ -1,7 +1,8 @@
-//! The validator hot key: ML-DSA-87, or ML-DSA-65 if the bandwidth gate
-//! fails. AWS-LC signs under the empty FIPS 204 context, so the domain tag
-//! is the head of the signed message instead: `len(tag) || tag || msg`.
+//! The validator hot key uses primary ML-DSA-65 or optional ML-DSA-87.
+//! AWS-LC signs under the empty FIPS 204 context, so the domain tag is the
+//! head of the signed message instead: `len(tag) || tag || msg`.
 
+use crate::account::{ML_DSA_65 as ML_DSA_65_ID, ML_DSA_87 as ML_DSA_87_ID};
 use aws_lc_rs::signature::{KeyPair as _, ParsedPublicKey};
 use aws_lc_rs::signature::{
     PqdsaKeyPair, PqdsaSigningAlgorithm, PqdsaVerificationAlgorithm, ML_DSA_65, ML_DSA_65_SIGNING,
@@ -10,16 +11,17 @@ use aws_lc_rs::signature::{
 
 /// Which ML-DSA parameter set a hot key uses; the byte is its wire id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum Scheme {
-    MlDsa65 = 0x65,
-    MlDsa87 = 0x87,
+    MlDsa65 = ML_DSA_65_ID,
+    MlDsa87 = ML_DSA_87_ID,
 }
 
 impl Scheme {
     pub fn from_id(id: u8) -> Option<Self> {
         match id {
-            0x65 => Some(Self::MlDsa65),
-            0x87 => Some(Self::MlDsa87),
+            ML_DSA_65_ID => Some(Self::MlDsa65),
+            ML_DSA_87_ID => Some(Self::MlDsa87),
             _ => None,
         }
     }
@@ -151,5 +153,8 @@ mod tests {
             assert_eq!(Scheme::from_id(scheme as u8), Some(scheme));
         }
         assert_eq!(Scheme::from_id(0x44), None);
+        for id in [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0a, 0x0b, 0x0c] {
+            assert_eq!(Scheme::from_id(id), None);
+        }
     }
 }

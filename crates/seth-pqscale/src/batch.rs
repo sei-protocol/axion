@@ -7,7 +7,7 @@ use alloy_primitives::{Address, Bytes, TxKind, U256};
 use serde_json::{json, Value};
 use seth_pq::account::Key;
 use seth_sip5::tx::{batch_message, decode_batch, encode_batch, sign_batch, Fees, PqAuthTx, Tx};
-use seth_sip5::{ML_DSA_87, SCHEMES};
+use seth_sip5::{SCHEMES, SLH_DSA_SHAKE_192F};
 
 /// An ERC-20 transfer's calldata length.
 const CALLDATA: usize = 68;
@@ -51,7 +51,11 @@ fn median_us(runs: usize, mut f: impl FnMut()) -> f64 {
 }
 
 fn row(key: &Key, name: &str, count: u64) -> Value {
-    let runs = if key.alg() == ML_DSA_87 { 50 } else { 3 };
+    let runs = if key.alg() == SLH_DSA_SHAKE_192F {
+        3
+    } else {
+        50
+    };
     let public = key.public();
     let sign = |txs: &mut Vec<PqAuthTx>| {
         if count == 1 {

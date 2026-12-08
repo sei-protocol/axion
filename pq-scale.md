@@ -1,10 +1,11 @@
 # Scaling post-quantum authorization in Seth
 
-The account schemes are ML-DSA-87 (FIPS 204, `alg_id` 0x04) and
-SLH-DSA-SHAKE-192f (FIPS 205, `alg_id` 0x06). Their signatures are 4,627 and
-35,664 bytes, so what a signature costs in bytes bounds throughput before
-its verification does. This report records what one signature over a
-sender's transactions (`PQBatchTx`) buys for each.
+The primary account scheme is ML-DSA-65 (FIPS 204, `alg_id` 0x08). ML-DSA-87
+(`0x09`) is optional, and SLH-DSA-SHAKE-192f (FIPS 205, `0x0b`) is the
+backup. The measured signatures are 4,627 and 35,664 bytes, so what a
+signature costs in bytes bounds throughput before its verification does. This
+report records what one signature over a sender's transactions (`PQBatchTx`)
+buys for each.
 
 Every number is tagged **[measured]** or **[inferred]**. Measured numbers
 come from one 8-core virtual machine (Intel Xeon) running six validators, one

@@ -90,7 +90,7 @@ mod tests {
 
     #[test]
     fn follows_the_table_in_priority_order() {
-        let mut p = Params::genesis(0, 100);
+        let mut p = Params::genesis(0, 100).allowing(ML_DSA_87);
         assert_eq!(Mode::at(&p, None, 99), Mode::Legacy);
         assert_eq!(Mode::at(&p, None, 100), Mode::Invalid);
         for (b, h, want) in [

@@ -18,16 +18,15 @@ use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256}
 use k256::ecdsa::SigningKey;
 use seth_pq::account::Key;
 use seth_sip5::tx::{Fees, PqAuthTx};
-use seth_sip5::{ML_DSA_87, SLH_DSA_SHAKE_192F};
+use seth_sip5::{ML_DSA_65, ML_DSA_87, SLH_DSA_SHAKE_192F};
 
-const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts N --auth AUTH [--base-port P] [--consensus classical|mldsa65|mldsa87]\n\
-                     \x20      seth-pqload run --dir DIR --workload noop|erc20|clob --auth AUTH --rates R[,R...]\n\
+const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts N [--auth classical|mldsa65|mldsa87|shake192f] [--base-port P] [--consensus classical|mldsa65|mldsa87]\n\
+                     \x20      seth-pqload run --dir DIR --workload noop|erc20|clob [--auth classical|mldsa65|mldsa87|shake192f] --rates R[,R...]\n\
                      \x20                      --first-account I --accounts N --step-secs S --out FILE [--pids FILE]\n\
                      \x20                      [--presigned DIR] [--maker-share PCT --maker-rate R [--batch-ms MS]]\n\
                      \x20      --maker-share sends that percentage of each step from accounts sending R a second\n\
                      \x20      each; --batch-ms has each sign what it sends in that long under one signature.\n\
-                     AUTH is classical, mldsa87, shake192f or mldsa65; net allows mldsa65\n\
-                     at genesis only when it is the AUTH.";
+                     AUTH defaults to mldsa65; net enables the selected PQ scheme at genesis.";
 
 pub const CHAIN_ID: u64 = 713_799;
 
@@ -45,7 +44,7 @@ impl Auth {
             "classical" => Self::Classical,
             "mldsa87" => Self::Pq(ML_DSA_87),
             "shake192f" => Self::Pq(SLH_DSA_SHAKE_192F),
-            "mldsa65" => Self::Pq(seth_sip5::ML_DSA_65),
+            "mldsa65" => Self::Pq(ML_DSA_65),
             _ => return None,
         })
     }
@@ -219,6 +218,16 @@ fn flag<T: std::str::FromStr>(flags: &HashMap<&str, &str>, flag: &str) -> Result
 }
 
 fn auth(flags: &HashMap<&str, &str>) -> Result<Auth, String> {
-    let name: String = flag(flags, "auth")?;
-    Auth::parse(&name).ok_or(format!("--auth {name} is not valid\n{USAGE}"))
+    let name = flags.get("auth").copied().unwrap_or("mldsa65");
+    Auth::parse(name).ok_or(format!("--auth {name} is not valid\n{USAGE}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_ml_dsa_65() {
+        assert!(matches!(auth(&HashMap::new()), Ok(Auth::Pq(ML_DSA_65))));
+    }
 }

@@ -92,9 +92,21 @@ impl Chain {
         Self::with(engine, |_| {})
     }
 
-    /// A chain whose genesis parameters `set` changes.
+    /// A chain whose genesis allows ML-DSA-87 and whose parameters `set` changes.
     fn with(engine: &'static dyn Engine, set: impl FnOnce(&mut Params)) -> Self {
-        let mut params = Params::genesis(0, NO_CUTOFF);
+        let params = Params::genesis(0, NO_CUTOFF).allowing(ML_DSA_87);
+        Self::from_params(engine, params, set)
+    }
+
+    fn genesis(engine: &'static dyn Engine) -> Self {
+        Self::from_params(engine, Params::genesis(0, NO_CUTOFF), |_| {})
+    }
+
+    fn from_params(
+        engine: &'static dyn Engine,
+        mut params: Params,
+        set: impl FnOnce(&mut Params),
+    ) -> Self {
         params.admin = address(&classical(ADMIN));
         set(&mut params);
         let words = params
@@ -401,40 +413,21 @@ fn registers_each_profile_and_spends_with_it() {
 }
 
 #[test]
-fn an_experimental_scheme_binds_only_where_genesis_allows_it() {
-    let (owner, key, fresh) = (classical(1), pq(ML_DSA_65, 1), pq(ML_DSA_65, 2));
-    let (me, other) = (address(&owner), address(&classical(2)));
+fn genesis_allows_the_primary_and_backup_but_not_optional_ml_dsa_87() {
+    let mut chain = Chain::genesis(&Sequential);
+    let params = Params::read(chain.slot()).unwrap();
+    assert!(params.allowed(ML_DSA_65));
+    assert!(params.allowed(SLH_DSA_SHAKE_192F));
+    assert!(!params.allowed(ML_DSA_87));
 
-    let mut chain = Chain::new();
+    let (owner, key) = (classical(1), pq(ML_DSA_65, 1));
+    let (me, other) = (address(&owner), address(&classical(2)));
     assert_eq!(
         chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
-        Ran::Reverted
-    );
-    assert_eq!(chain.binding(me), None);
-    assert_eq!(
-        chain.run(pq_transfer(me, &key, None, 1, other)),
-        Ran::Unauthorized
-    );
-    assert_eq!(chain.run(transfer(&owner, 1, other)), Ran::Ok);
-    let account = create(&owner, 2, &fresh, 1, 9);
-    let created = create_address(&account.pop_message().0, 0);
-    assert_eq!(chain.run(account.encode()), Ran::Reverted);
-    assert_eq!(chain.binding(created), None);
-
-    let mut chain = Chain::with(&Sequential, |params| {
-        *params = params.clone().allowing(ML_DSA_65)
-    });
-    let account = create(&owner, 0, &fresh, 1, 9);
-    let created = create_address(&account.pop_message().0, 0);
-    assert_eq!(chain.run(account.encode()), Ran::Ok);
-    assert_eq!(chain.binding(created).map(|b| b.alg), Some(ML_DSA_65));
-    assert_eq!(
-        chain.run(Bind::own(&owner, 1, &key, chain.height).tx()),
         Ran::Ok
     );
     assert_eq!(chain.binding(me).map(|b| b.alg), Some(ML_DSA_65));
-    assert_eq!(chain.run(pq_transfer(me, &key, None, 2, other)), Ran::Ok);
-    assert_eq!(chain.run(transfer(&owner, 3, other)), Ran::Unauthorized);
+    assert_eq!(chain.run(pq_transfer(me, &key, None, 1, other)), Ran::Ok);
 }
 
 #[test]
@@ -672,7 +665,7 @@ fn governance_rejects_invalid_scheme_enables() {
     );
 
     let mut unknown = Chain::new();
-    assert_eq!(unknown.run(govern(0, enable_scheme(0x07))), Ran::Reverted);
+    assert_eq!(unknown.run(govern(0, enable_scheme(0x0c))), Ran::Reverted);
 
     let mut non_governance = Chain::new();
     assert_eq!(
@@ -923,7 +916,9 @@ fn dust_bricks_a_derived_address_but_only_delays_a_created_one() {
 
 #[test]
 fn a_deprecated_algorithm_locks_its_accounts() {
-    let mut chain = Chain::new();
+    let mut chain = Chain::with(&Sequential, |params| {
+        params.allowed &= !(1 << ML_DSA_65);
+    });
     let owner = classical(1);
     let (me, other) = (address(&owner), address(&classical(2)));
     let key = pq(SLH_DSA_SHAKE_192F, 1);
@@ -1419,7 +1414,7 @@ fn a_road_with_a_batch_and_its_replacement_runs_only_one_that_outbids_every_nonc
     // A replacement outbidding every nonce wins them all, in either lane
     // order, and runs whole.
     let new = pq_batch(me, &key, 1, 4, other);
-    let new = encode(&priced(&key, new, 1, 11));
+    let new = encode(&priced(&key, new, 2, 11));
     for road in [[old.clone(), new.clone()], [new.clone(), old.clone()]] {
         assert_eq!(canonical(&road.concat(), 1), new);
     }

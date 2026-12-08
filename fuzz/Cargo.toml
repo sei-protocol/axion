@@ -14,6 +14,8 @@ seth-evm-tx = { path = "../crates/seth-evm-tx" }
 seth-p2p = { path = "../crates/seth-p2p" }
 seth-state-layout = { path = "../crates/seth-state-layout" }
 seth-validator = { path = "../crates/seth-validator" }
+seth-rpc = { path = "../crates/seth-rpc" }
+serde_json = "1"
 tokio = { version = "=1.53.3", features = ["io-util", "rt"] }
 
 [[bin]]
@@ -40,6 +42,20 @@ bench = false
 [[bin]]
 name = "snapshot_rows"
 path = "fuzz_targets/snapshot_rows.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "p2p_messages"
+path = "fuzz_targets/p2p_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rpc_params"
+path = "fuzz_targets/rpc_params.rs"
 test = false
 doc = false
 bench = false

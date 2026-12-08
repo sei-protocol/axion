@@ -175,6 +175,7 @@ fn run(state: &mut MemState, input: &[u8], value: u64) -> NativeOutcome {
         value: U256::from(value),
         read_only: true,
         delegate_call: false,
+        call_code: false,
         input,
         env: &env,
     };

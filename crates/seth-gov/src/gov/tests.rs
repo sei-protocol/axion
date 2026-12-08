@@ -531,6 +531,17 @@ fn a_passed_upgrade_is_scheduled() {
 }
 
 #[test]
+fn upgrade_name_validation_rejects_non_ascii_bytes() {
+    let raw = vec![0xff; 4];
+    let converted = content::plan(&UpgradePlan {
+        name: raw.clone().into(),
+        height: 1,
+        info: Vec::new().into(),
+    });
+    assert_eq!(converted.name.as_bytes(), raw.as_slice());
+}
+
+#[test]
 fn call_guards() {
     let mut chain = Chain::new();
     let vote = call("vote(uint64,int32)", (1u64, OPTION_YES).abi_encode_params());

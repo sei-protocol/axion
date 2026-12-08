@@ -1183,6 +1183,41 @@ mod tests {
     }
 
     #[test]
+    fn a_decoded_sip5_transaction_keeps_its_surcharge() {
+        // The first transaction of a batch carries an SLH-DSA signature.
+        let tx = seth_sip5::tx::PqAuthTx {
+            fees: seth_sip5::tx::Fees {
+                chain_id: CHAIN_ID,
+                nonce: 1,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 1,
+                gas_limit: 3_000_000,
+            },
+            to: TxKind::Call(Address::ZERO),
+            value: U256::ZERO,
+            data: Bytes::new(),
+            access_list: AccessList::default(),
+            sender: Address::repeat_byte(7),
+            alg_id: seth_sip5::SLH_DSA_SHAKE_192F,
+            batch: Some(seth_sip5::tx::Batch {
+                first_nonce: 1,
+                count: 2,
+            }),
+            relay: None,
+            classical_signature: Bytes::new(),
+            pq_signature: Bytes::from(vec![
+                0;
+                seth_sip5::lengths(seth_sip5::SLH_DSA_SHAKE_192F)
+                    .unwrap()
+                    .1
+            ]),
+        };
+        let decoded = decode(&tx.encode()).unwrap();
+        assert_eq!(decoded.access_list().map(|list| list.len()), Some(0));
+        assert_eq!(decoded.surcharge(), tx.surcharge());
+    }
+
+    #[test]
     fn counts_recoveries_on_their_path() {
         let signer = key(0x09);
         let tx = TxLegacy {

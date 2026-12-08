@@ -1307,7 +1307,7 @@ fn unauthorized(
         for &i in unit.iter().filter(|&&i| i < txs.len()) {
             refused[i] = why;
         }
-        if why.is_none() && unit.len() > 1 {
+        if why.is_none() && unit.len() > 1 && relayed(&all[unit[0]]) {
             // A relayed batch owes in index order, as it is signed.
             unit.sort_by_key(|&i| seth_evm_tx::relay_index(all[i]));
             batches.push(unit);
@@ -1322,18 +1322,12 @@ struct Authorization {
     /// Why SIP-5 refuses each, `None` for one it permits; empty when it
     /// permits all.
     refused: Vec<Option<&'static str>>,
-    /// The transactions of each batch it authorized as one, by position in
-    /// the block and then in what its order left out, in the block's order
-    /// of their first.
+    /// The transactions of each relayed batch it authorized as one, by
+    /// position in the block and then in what its order left out.
     batches: Vec<Vec<usize>>,
 }
 
-/// What the senders of `batches` owe for the transactions of theirs that
-/// `outcomes` rejected or the block's order left out. One signature was
-/// verified for the whole batch, and the transactions that ran paid only
-/// their own share of it; another pays its share at the block's base fee.
-/// A batch none of which ran owes nothing: it moved no nonce, so any block
-/// could hold it again.
+/// What relayed batches owe for rejected or left-out members.
 fn unpaid_shares(
     env: &Env,
     txs: &[DecodedTx],

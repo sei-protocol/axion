@@ -11,8 +11,7 @@
 #              committee
 #   sip5-slh   this tree: SIP-5 SLH-DSA-SHAKE-192f accounts and the same
 #              committee
-#   sip5-65    this tree: SIP-5 ML-DSA-65 accounts, an experiment the
-#              genesis of this run allows
+#   sip5-65    this tree: SIP-5 ML-DSA-65 accounts allowed at genesis
 #   sip5-batch, sip5-slh-batch
 #              sip5 and sip5-slh whose makers sign what they send in each
 #              BATCH_MS under one signature

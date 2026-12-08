@@ -8,9 +8,10 @@
 //! the transaction runs on. A transaction the registry refuses reverts: it
 //! stays in the block and pays for the checks it ran.
 //!
-//! PIN: SIP-5 leaves governance of its parameters open. Here the account
-//! `Params::admin` names moves `H_Q` and announces deprecations with the
-//! input `0xF0 || op || uint64_be(height) [|| alg_id]`.
+//! PIN: SIP-5 leaves governance of its parameters open. The account named by
+//! `Params::admin` moves `H_Q` and announces deprecations with
+//! `0xF0 || op || uint64_be(height) [|| alg_id]`, and enables a scheme with
+//! `0xF0 || 0x03 || alg_id`.
 
 use std::convert::Infallible;
 
@@ -18,7 +19,7 @@ use alloy_primitives::{b256, keccak256, Address, Bytes, Log, B256, U256};
 use seth_sip5::{
     auth, create_address, gas,
     mode::{is_transition_mode, Mode},
-    pq_address, reserved,
+    pq_address, reserved, scheme,
     state::{implemented, Binding, Params},
     tx::{CreatePqAccountTx, SetPqKeyTx, Tx},
     DUAL, NO_CUTOFF, REGISTRY, SOLO,
@@ -44,6 +45,7 @@ const GOVERN: u8 = 0xF0;
 pub const GRANT: u8 = 0xE0;
 const SET_CUTOFF: u8 = 1;
 const DEPRECATE: u8 = 2;
+const ENABLE_SCHEME: u8 = 3;
 
 /// `inner` with the registry beside it, on a chain SIP-5 is active on.
 pub struct Registry<'a> {
@@ -475,14 +477,9 @@ fn govern(call: &NativeCall<'_>, state: &mut dyn NativeState, mut params: Params
         "caller does not govern",
     )?;
     require(call.value.is_zero(), "governance takes no value")?;
-    let (op, at, alg) = match call.input {
-        [_, op, at @ ..] if at.len() == 8 => (*op, at, None),
-        [_, op, at @ .., alg] if at.len() == 8 => (*op, at, Some(*alg)),
-        _ => return Err("malformed governance call"),
-    };
-    let at = u64::from_be_bytes(at.try_into().map_err(|_| "malformed height")?);
-    match (op, alg) {
-        (SET_CUTOFF, None) => {
+    match call.input {
+        [GOVERN, SET_CUTOFF, at @ ..] if at.len() == 8 => {
+            let at = u64::from_be_bytes(at.try_into().map_err(|_| "malformed height")?);
             require(height < params.h_q, "the cutoff has taken effect")?;
             require(
                 at == NO_CUTOFF || at >= height.saturating_add(params.cutoff_notice),
@@ -490,19 +487,29 @@ fn govern(call: &NativeCall<'_>, state: &mut dyn NativeState, mut params: Params
             )?;
             params.h_q = at;
         }
-        (DEPRECATE, Some(alg)) => {
-            require(params.accepts_new(alg), "algorithm is not live")?;
+        [GOVERN, DEPRECATE, at @ .., alg] if at.len() == 8 => {
+            let at = u64::from_be_bytes(at.try_into().map_err(|_| "malformed height")?);
+            require(params.accepts_new(*alg), "algorithm is not live")?;
             require(
                 at >= height.saturating_add(params.deprecate_notice),
                 "deprecation without G_deprecate",
             )?;
             require(
-                implemented().any(|other| other != alg && params.accepts_new(other)),
+                implemented().any(|other| other != *alg && params.accepts_new(other)),
                 "the last live algorithm",
             )?;
-            params.deprecations.insert(alg, at);
+            params.deprecations.insert(*alg, at);
         }
-        _ => return Err("unknown governance call"),
+        [GOVERN, ENABLE_SCHEME, alg] => {
+            require(scheme(*alg).is_some(), "unknown algorithm")?;
+            require(!params.allowed(*alg), "algorithm is already allowed")?;
+            require(
+                !params.deprecations.contains_key(alg),
+                "algorithm is deprecated",
+            )?;
+            params.allowed |= 1 << *alg;
+        }
+        _ => return Err("malformed governance call"),
     }
     for (slot, word) in params.words() {
         state.set_storage(REGISTRY, slot, word);

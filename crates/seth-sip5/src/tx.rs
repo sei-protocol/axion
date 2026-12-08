@@ -322,10 +322,9 @@ impl PqAuthTx {
         tx.surcharge()
     }
 
-    /// The gas SIP-5 adds to the transaction's intrinsic gas. A batch's
-    /// transactions share the price of its one signature, verification and
-    /// binding read, each rounding its share up, so the one that carries
-    /// the signature pays no more than the others.
+    /// The gas SIP-5 adds to the transaction's intrinsic gas. The first
+    /// transaction of a same-sender batch carries its whole verification
+    /// and binding read. A relayed batch shares that cost across members.
     pub fn surcharge(&self) -> u64 {
         let ecdsa = if self.classical_signature.is_empty() {
             0
@@ -333,22 +332,29 @@ impl PqAuthTx {
             gas::ADDITIONAL_ECDSA
         };
         let once = gas::verify(self.alg_id) + gas::BINDING_READ;
-        let (count, grant) = match (self.batch, self.relay) {
-            (_, Some(relay)) => (relay.count, gas::RELAY_READ),
-            (Some(batch), None) => (batch.count, 0),
-            (None, None) => return gas::AUTH_BYTE * self.auth_bytes() + once + ecdsa,
-        };
-        // What the one signature adds to the empty one of the others.
-        let signature = lengths(self.alg_id).map_or(0, |(_, len)| {
-            (len + alloy_rlp::length_of_length(len) - 1) as u64
-        });
-        let own = self.auth_bytes() + 1 - self.pq_signature.length() as u64;
-        let shared = once + gas::AUTH_BYTE * signature;
-        gas::AUTH_BYTE * own
-            + shared.div_ceil(u64::from(count.max(1)))
-            + gas::BATCH_LEAF
-            + grant
-            + ecdsa
+        match (self.batch, self.relay) {
+            (Some(batch), None) => {
+                let verification = if self.fees.nonce == batch.first_nonce {
+                    once
+                } else {
+                    0
+                };
+                gas::AUTH_BYTE * self.auth_bytes() + gas::BATCH_LEAF + verification + ecdsa
+            }
+            (None, None) => gas::AUTH_BYTE * self.auth_bytes() + once + ecdsa,
+            (_, Some(relay)) => {
+                let signature = lengths(self.alg_id).map_or(0, |(_, len)| {
+                    (len + alloy_rlp::length_of_length(len) - 1) as u64
+                });
+                let own = self.auth_bytes() + 1 - self.pq_signature.length() as u64;
+                let shared = once + gas::AUTH_BYTE * signature;
+                gas::AUTH_BYTE * own
+                    + shared.div_ceil(u64::from(relay.count.max(1)))
+                    + gas::BATCH_LEAF
+                    + gas::RELAY_READ
+                    + ecdsa
+            }
+        }
     }
 
     fn decode(buf: &mut &[u8], ty: u8) -> Result<Self> {
@@ -944,20 +950,21 @@ mod tests {
         // The transactions after the first add under 30 bytes to their calls.
         assert!(txs[1].auth_bytes() < 30);
         assert!(txs[0].encode().len() - txs[1].encode().len() >= lengths(ML_DSA_87).unwrap().1);
-        // One verification is paid for once, to within the rounding.
+        // Only the first transaction carries verification; every member
+        // pays for its own bytes and leaf.
         let verify = gas::verify(ML_DSA_87) + gas::BINDING_READ;
-        let paid: u64 = txs.iter().map(PqAuthTx::surcharge).sum();
-        let counted: u64 = txs.iter().map(|tx| gas::AUTH_BYTE * tx.auth_bytes()).sum();
-        let shared = paid - counted - 3 * gas::BATCH_LEAF;
-        assert!((verify..verify + 3).contains(&shared));
-        // And so are the signature's bytes: the first pays no more for them.
-        assert_eq!(txs[0].surcharge(), txs[1].surcharge());
+        for (index, tx) in txs.iter().enumerate() {
+            let verification = if index == 0 { verify } else { 0 };
+            assert_eq!(
+                tx.surcharge(),
+                gas::AUTH_BYTE * tx.auth_bytes() + gas::BATCH_LEAF + verification
+            );
+        }
         let alone = auth(ML_DSA_87);
         assert_eq!(
             PqAuthTx::lone_surcharge(ML_DSA_87, false),
             alone.surcharge()
         );
-        assert!(txs[0].surcharge() < alone.surcharge() / 2);
 
         let refused = |tx: &PqAuthTx| Tx::decode(&tx.encode()).is_err();
         let mut signed = batched(8, 3);

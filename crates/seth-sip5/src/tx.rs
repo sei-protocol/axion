@@ -264,21 +264,26 @@ impl PqAuthTx {
             ])
     }
 
-    /// The gas SIP-5 adds to the transaction's intrinsic gas. A batch's
-    /// transactions share the price of its one verification and binding
-    /// read, each rounding its share up.
+    /// The gas SIP-5 adds to the transaction's intrinsic gas. The first
+    /// transaction of a batch carries its whole verification and binding
+    /// read; each member pays for its own authentication bytes and leaf.
     pub fn surcharge(&self) -> u64 {
         let ecdsa = if self.classical_signature.is_empty() {
             0
         } else {
             gas::ADDITIONAL_ECDSA
         };
-        let once = gas::verify(self.alg_id) + gas::BINDING_READ;
-        let share = match self.batch {
-            Some(batch) => once.div_ceil(u64::from(batch.count)) + gas::BATCH_LEAF,
-            None => once,
+        let batch_leaf = if self.batch.is_some() {
+            gas::BATCH_LEAF
+        } else {
+            0
         };
-        gas::AUTH_BYTE * self.auth_bytes() + share + ecdsa
+        let verification = if self.batch.is_none() || self.leads() {
+            gas::verify(self.alg_id) + gas::BINDING_READ
+        } else {
+            0
+        };
+        gas::AUTH_BYTE * self.auth_bytes() + batch_leaf + verification + ecdsa
     }
 
     fn decode(buf: &mut &[u8], batched: bool) -> Result<Self> {
@@ -793,12 +798,16 @@ mod tests {
         // The transactions after the first add under 30 bytes to their calls.
         assert!(txs[1].auth_bytes() < 30);
         assert!(txs[0].encode().len() - txs[1].encode().len() >= lengths(ML_DSA_87).unwrap().1);
-        // One verification is paid for once, to within the rounding.
+        // Only the first transaction carries verification; every member
+        // pays for its own bytes and leaf.
         let verify = gas::verify(ML_DSA_87) + gas::BINDING_READ;
-        let paid: u64 = txs.iter().map(PqAuthTx::surcharge).sum();
-        let counted: u64 = txs.iter().map(|tx| gas::AUTH_BYTE * tx.auth_bytes()).sum();
-        let shared = paid - counted - 3 * gas::BATCH_LEAF;
-        assert!((verify..verify + 3).contains(&shared));
+        for (index, tx) in txs.iter().enumerate() {
+            let verification = if index == 0 { verify } else { 0 };
+            assert_eq!(
+                tx.surcharge(),
+                gas::AUTH_BYTE * tx.auth_bytes() + gas::BATCH_LEAF + verification
+            );
+        }
 
         let refused = |tx: &PqAuthTx| Tx::decode(&tx.encode()).is_err();
         let mut signed = batched(8, 3);

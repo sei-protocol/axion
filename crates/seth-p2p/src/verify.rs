@@ -1024,7 +1024,7 @@ fn check_range_lanes(header: &RoadBlockHeader, c: &Committee) -> Result<()> {
 
 /// The LaneQC `p` carries for `m`'s lane. sei-tendermint keys the QCs by
 /// lane, so the last one for a lane wins.
-fn last_lane_qc<'a>(p: &'a FullProposal, m: &Member) -> Option<&'a LaneQc> {
+pub fn last_lane_qc<'a>(p: &'a FullProposal, m: &Member) -> Option<&'a LaneQc> {
     p.lane_qcs.iter().rev().find(|q| {
         q.header()
             .and_then(|h| h.lane_id.as_ref())

@@ -18,6 +18,8 @@ pub const MAX_FILTERS: usize = 1000;
 pub const MAX_BLOCK_FILTER_HASHES: u64 = 1000;
 /// The most blocks one poll of a log filter scans.
 pub const MAX_POLL_BLOCKS: u64 = 2000;
+/// The largest serialized log filter retained by the node.
+pub const MAX_FILTER_BYTES: usize = 1 << 20;
 
 /// An installed filter: a log filter's criteria, or none for a block filter,
 /// and the first block its next poll scans.
@@ -57,6 +59,12 @@ impl Filters {
 
     /// Installs a filter and returns its ID.
     pub fn add(&self, logs: Option<Value>, cursor: u64) -> Result<String, String> {
+        let bytes = serde_json::to_vec(&logs).map_err(|error| error.to_string())?;
+        if bytes.len() > MAX_FILTER_BYTES {
+            return Err(format!(
+                "filter is too large: maximum is {MAX_FILTER_BYTES} bytes"
+            ));
+        }
         let now = Instant::now();
         let mut installed = self.installed();
         installed.retain(|_, filter| !filter.expired(now));
@@ -106,5 +114,18 @@ impl Filters {
         self.installed()
             .remove(id)
             .is_some_and(|entry| !entry.expired(Instant::now()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Filters, MAX_FILTER_BYTES};
+    use serde_json::json;
+
+    #[test]
+    fn rejects_filters_larger_than_the_retained_limit() {
+        let filter = json!({ "data": "x".repeat(MAX_FILTER_BYTES) });
+
+        assert!(Filters::default().add(Some(filter), 0).is_err());
     }
 }

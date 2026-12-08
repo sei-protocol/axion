@@ -6,10 +6,11 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::io::{Error, ErrorKind, Result};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use alloy_primitives::U256;
@@ -279,7 +280,9 @@ pub struct Heard {
     pub last: Option<Instant>,
     /// Connections open with the peer, dialled by either side.
     pub connections: u32,
-    inbound: bool,
+    inbound: Option<watch::Sender<()>>,
+    /// The gate shared by an inbound session and its replacements.
+    inbound_serving: Weak<tokio::sync::Mutex<()>>,
     /// Its signatures that failed lately.
     pub bad_signatures: BadSignatures,
 }
@@ -312,16 +315,23 @@ impl BadSignatures {
 struct Connected<'a> {
     node: &'a Node,
     peer: [u8; 32],
-    inbound: bool,
+    inbound: Option<watch::Sender<()>>,
 }
 
 impl Drop for Connected<'_> {
     fn drop(&mut self) {
-        if let Some(h) = self.node.lock().heard.get_mut(&self.peer) {
-            h.connections -= 1;
-            if self.inbound {
-                h.inbound = false;
+        {
+            let mut state = self.node.lock();
+            let Some(h) = state.heard.get_mut(&self.peer) else {
+                return;
+            };
+            if let Some(cancel) = &self.inbound {
+                if !h.inbound.as_ref().is_some_and(|i| i.same_channel(cancel)) {
+                    return;
+                }
+                h.inbound = None;
             }
+            h.connections -= 1;
         }
         self.node.changed.send_modify(|n| *n += 1);
     }
@@ -1400,8 +1410,11 @@ impl Node {
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(epoch.committee.clone());
         log_entered(&epoch);
-        st.heard
-            .retain(|k, h| h.connections > 0 || epoch.committee.member(k).is_some());
+        st.heard.retain(|k, h| {
+            h.connections > 0
+                || h.inbound_serving.strong_count() > 0
+                || epoch.committee.member(k).is_some()
+        });
         st.epoch = epoch;
         if revote {
             self.revote(st);
@@ -1960,7 +1973,7 @@ impl Node {
         let _connected = Connected {
             node: &self,
             peer,
-            inbound: false,
+            inbound: None,
         };
         let r = tokio::try_join!(
             self.send_to(&mux),
@@ -2607,24 +2620,47 @@ pub async fn serve_node(mux: &Mux, node: Arc<Node>) -> Result<()> {
 
 /// Serves the committee member `from` on a server mux.
 pub async fn serve(mux: &Mux, from: [u8; 32], node: Arc<Node>) -> Result<()> {
-    {
+    serve_with_transport(mux, from, node, std::future::pending()).await
+}
+
+/// Serves a committee member and drives its transport for the same lifetime.
+pub async fn serve_with_transport(
+    mux: &Mux,
+    from: [u8; 32],
+    node: Arc<Node>,
+    transport: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let (cancel, mut cancelled) = watch::channel(());
+    let serving = {
         let mut state = node.lock();
         let heard = state.heard.entry(from).or_default();
-        if heard.inbound {
-            return Err(Error::new(
-                ErrorKind::ConnectionRefused,
-                "member already has an inbound connection",
-            ));
+        if let Some(old) = heard.inbound.replace(cancel.clone()) {
+            let _ = old.send(());
+        } else {
+            heard.connections += 1;
         }
-        heard.inbound = true;
-        heard.connections += 1;
-    }
+        heard.inbound_serving.upgrade().unwrap_or_else(|| {
+            let serving = Arc::new(tokio::sync::Mutex::new(()));
+            heard.inbound_serving = Arc::downgrade(&serving);
+            serving
+        })
+    };
     let _connected = Connected {
         node: &node,
         peer: from,
-        inbound: true,
+        inbound: Some(cancel),
     };
-    let r = serve::serve_validator(mux, from, node.clone()).await;
+    let r = tokio::select! {
+        biased;
+        _ = cancelled.changed() => Ok(()),
+        r = async {
+            let _serving = serving.lock().await;
+            tokio::select! {
+                r = serve::serve_validator(mux, from, node.clone()) => r,
+                r = transport => r,
+            }
+        } => r,
+    };
     node.ended(r)
 }
 
@@ -4740,8 +4776,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn limits_inbound_connections_per_member() {
-        use std::future::Future;
+    async fn replaces_inbound_connections_per_member() {
         use std::task::{Context, Poll, Waker};
 
         let net = Net::new();
@@ -4750,22 +4785,34 @@ mod tests {
         let other = ed25519::public(&net.seeds[2]);
         let mut cx = Context::from_waker(Waker::noop());
         let mux = Mux::new(server_config());
-        let mut first = Box::pin(serve(&mux, from, node.clone()));
+        let (transport, mut closed) = oneshot::channel::<()>();
+        let mut first = Box::pin(serve_with_transport(&mux, from, node.clone(), async move {
+            let _transport = transport;
+            std::future::pending().await
+        }));
         assert!(first.as_mut().poll(&mut cx).is_pending());
 
         let extra = Mux::new(server_config());
         let mut next = Box::pin(serve(&extra, from, node.clone()));
-        assert!(matches!(
-            next.as_mut().poll(&mut cx),
-            Poll::Ready(Err(e)) if e.kind() == ErrorKind::ConnectionRefused
-        ));
+        let count = || {
+            node.heard()
+                .into_iter()
+                .find(|(key, _)| *key == from)
+                .unwrap()
+                .1
+                .connections
+        };
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(count(), 1);
+        assert!(matches!(first.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        assert_eq!(closed.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        assert_eq!(count(), 1);
+        assert!(next.as_mut().poll(&mut cx).is_pending());
         let another = Mux::new(server_config());
         let mut separate = Box::pin(serve(&another, other, node.clone()));
         assert!(separate.as_mut().poll(&mut cx).is_pending());
-
-        drop(first);
-        let mut replacement = Box::pin(serve(&extra, from, node.clone()));
-        assert!(replacement.as_mut().poll(&mut cx).is_pending());
+        drop(next);
+        assert_eq!(count(), 0);
     }
 
     #[test]

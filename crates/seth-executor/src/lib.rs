@@ -2247,6 +2247,43 @@ mod tests {
         assert_eq!(state.checksum(), before.checksum());
     }
 
+    fn wide_fee_context(base_fee: [u8; 32]) -> BlockContext {
+        BlockContext {
+            number: 1,
+            timestamp: 1,
+            time_nanos: 1,
+            gas_limit: 30_000_000,
+            chain_id: 713_715,
+            coinbase: [0; 20],
+            base_fee,
+            prevrandao: [0; 32],
+            parent_hash: [0; 32],
+            epoch: None,
+            closing_epoch: None,
+        }
+    }
+
+    #[test]
+    fn empty_block_accepts_wide_base_fee() {
+        let mut fee = [0; 32];
+        fee[23] = 1;
+        let state = FlatState::default();
+        let absent = |_: Address| None;
+        let result = plan_decoded(
+            &Sequential,
+            &NoNatives,
+            state.view(),
+            &absent,
+            &wide_fee_context(fee),
+            &[],
+            &ChainSpec {
+                chain_id: 713_715,
+                spec: SpecId::AMSTERDAM,
+            },
+        );
+        assert!(result.is_ok(), "wide base fee was rejected: {result:?}");
+    }
+
     #[test]
     fn unprotected_legacy_transaction_invalidates_the_block() {
         let (raw, sender) = sign(TxLegacy {

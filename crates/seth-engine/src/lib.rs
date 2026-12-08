@@ -717,11 +717,16 @@ mod tests {
                 sender: Address::repeat_byte(7),
                 alg_id: seth_sip5::SLH_DSA_SHAKE_192F,
                 batch: Some(seth_sip5::tx::Batch {
-                    first_nonce: 0,
+                    first_nonce: 1,
                     count: 2,
                 }),
                 classical_signature: Bytes::new(),
-                pq_signature: Bytes::new(),
+                pq_signature: Bytes::from(vec![
+                    0;
+                    seth_sip5::lengths(seth_sip5::SLH_DSA_SHAKE_192F)
+                        .unwrap()
+                        .1
+                ]),
             };
             seth_evm_tx::decode(&tx.encode()).unwrap()
         };

@@ -11,19 +11,16 @@ use slh_dsa::Shake192f;
 /// without defining, and the context of the SLH-DSA scheme.
 pub const CONTEXT: &[u8] = b"SEI_SIP_5_V1";
 
-/// PIN: ML-DSA-87 of FIPS 204, the signature CNSA 2.0 names, at category 5.
-pub const ML_DSA_87: u8 = 0x04;
-/// PIN: SLH-DSA-SHAKE-192f of FIPS 205, the hash-based backup, at
-/// category 3.
-pub const SLH_DSA_SHAKE_192F: u8 = 0x06;
-/// PIN: ML-DSA-65 of FIPS 204, at category 3. An experiment: only a
-/// network whose genesis allows it takes it.
-pub const ML_DSA_65: u8 = 0x07;
+/// PIN: ML-DSA-65 of FIPS 204, the primary account scheme at category 3.
+pub const ML_DSA_65: u8 = 0x08;
+/// PIN: ML-DSA-87 of FIPS 204, the optional scheme CNSA 2.0 names, at
+/// category 5.
+pub const ML_DSA_87: u8 = 0x09;
+/// PIN: SLH-DSA-SHAKE-192f of FIPS 205, the hash-based backup, at category 3.
+pub const SLH_DSA_SHAKE_192F: u8 = 0x0b;
 
-/// Identifiers that named a scheme once and name none now: ML-DSA-44,
-/// SLH-DSA-SHA2-128s, FN-DSA-512 and SLH-DSA-SHA2-192f. No scheme takes one
-/// again, so a signature made under an old one can never pass for a new.
-pub const RETIRED: [u8; 4] = [0x01, 0x02, 0x03, 0x05];
+/// Reserved identifiers name no scheme and are not reused.
+pub const RETIRED: [u8; 9] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0a, 0x0c];
 
 /// What the protocol needs to know of an account scheme.
 #[derive(Debug, PartialEq, Eq)]
@@ -36,19 +33,23 @@ pub struct Scheme {
     /// SIP-5 `G_pq_verify`. PIN: 50,000 for each 44 microseconds a
     /// verification was measured to take.
     pub verify_gas: u64,
-    /// Whether only a genesis that names the scheme allows it.
-    pub experiment: bool,
 }
 
 /// Every account scheme, the one place that states a length or a price.
 pub const SCHEMES: &[Scheme] = &[
+    Scheme {
+        id: ML_DSA_65,
+        name: "ML-DSA-65",
+        public_len: 1952,
+        signature_len: 3309,
+        verify_gas: 80_000,
+    },
     Scheme {
         id: ML_DSA_87,
         name: "ML-DSA-87",
         public_len: 2592,
         signature_len: 4627,
         verify_gas: 130_000,
-        experiment: false,
     },
     Scheme {
         id: SLH_DSA_SHAKE_192F,
@@ -56,15 +57,6 @@ pub const SCHEMES: &[Scheme] = &[
         public_len: 48,
         signature_len: 35_664,
         verify_gas: 4_700_000,
-        experiment: false,
-    },
-    Scheme {
-        id: ML_DSA_65,
-        name: "ML-DSA-65",
-        public_len: 1952,
-        signature_len: 3309,
-        verify_gas: 80_000,
-        experiment: true,
     },
 ];
 
@@ -248,6 +240,13 @@ mod tests {
 
     #[test]
     fn a_retired_identifier_names_no_scheme() {
+        assert_eq!(ML_DSA_65, 0x08);
+        assert_eq!(ML_DSA_87, 0x09);
+        assert_eq!(SLH_DSA_SHAKE_192F, 0x0b);
+        assert_eq!(
+            RETIRED,
+            [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0a, 0x0c]
+        );
         for alg in RETIRED {
             assert_eq!(scheme(alg), None);
             assert!(Key::from_seed(alg, &[7; 32]).is_none());
@@ -256,8 +255,11 @@ mod tests {
                 assert!(!verify(alg, &pk, &[1; 32], &sig));
             }
         }
-        let ids: Vec<u8> = SCHEMES.iter().map(|s| s.id).collect();
-        assert!(ids.is_sorted_by(|a, b| a < b));
+        assert_eq!(scheme(0), None);
+        assert_eq!(
+            SCHEMES.iter().map(|s| s.id).collect::<Vec<_>>(),
+            [ML_DSA_65, ML_DSA_87, SLH_DSA_SHAKE_192F]
+        );
         assert_eq!(MAX_SIGNATURE, 35_664);
     }
 

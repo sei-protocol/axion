@@ -8,7 +8,9 @@
 //! The hot keys are process-wide: a process follows one network.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
+use std::time::Instant;
 
 use seth_pq::hot::{Key, Public, Scheme};
 use seth_pq::root;
@@ -30,6 +32,17 @@ struct Hot {
 }
 
 static HOT: RwLock<Option<Hot>> = RwLock::new(None);
+/// Hot-key signatures made, and the nanoseconds making them took.
+static SIGNED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Hot-key signatures verified, and the nanoseconds verifying them took.
+static CHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The hot-key signatures this process made and those it verified, each
+/// with the nanoseconds they took.
+pub fn work() -> [(u64, u64); 2] {
+    let read = |c: &[AtomicU64; 2]| (c[0].load(Relaxed), c[1].load(Relaxed));
+    [read(&SIGNED), read(&CHECKED)]
+}
 static SIGNERS: LazyLock<Mutex<HashMap<[u8; 32], Arc<Key>>>> = LazyLock::new(Mutex::default);
 static VERIFIED: LazyLock<Mutex<Remembered>> = LazyLock::new(Mutex::default);
 
@@ -169,7 +182,11 @@ pub fn sign_tagged(seed: &[u8; 32], tag: &[u8], msg: &[u8]) -> Vec<u8> {
         let key = || Arc::new(Key::from_seed(scheme, &hot_seed(seed)));
         signers.entry(*seed).or_insert_with(key).clone()
     };
-    key.sign(tag, msg)
+    let started = Instant::now();
+    let sig = key.sign(tag, msg);
+    SIGNED[0].fetch_add(1, Relaxed);
+    SIGNED[1].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    sig
 }
 
 /// The consensus signature of the validator with `seed` over `msg`.
@@ -204,7 +221,11 @@ pub fn verify_tagged(validator: &[u8; 32], tag: &[u8], msg: &[u8], sig: &[u8]) -
     if remembered().set.contains(&digest) {
         return true;
     }
-    if !key.verify(tag, msg, sig) {
+    let started = Instant::now();
+    let valid = key.verify(tag, msg, sig);
+    CHECKED[0].fetch_add(1, Relaxed);
+    CHECKED[1].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    if !valid {
         return false;
     }
     let mut r = remembered();

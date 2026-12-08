@@ -21,7 +21,7 @@ use seth_sip5::tx::{Fees, PqAuthTx};
 use seth_sip5::{ML_DSA_65, ML_DSA_87, SLH_DSA_SHAKE_192F};
 
 const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts N [--auth classical|mldsa65|mldsa87|shake192f] [--base-port P] [--consensus classical|mldsa65|mldsa87]\n\
-                     \x20      seth-pqload run --dir DIR --workload noop|erc20|clob [--auth classical|mldsa65|mldsa87|shake192f] --rates R[,R...]\n\
+                     \x20      seth-pqload run --dir DIR --workload noop|transfer|erc20|clob [--auth classical|mldsa65|mldsa87|shake192f] --rates R[,R...]\n\
                      \x20                      --first-account I --accounts N --step-secs S --out FILE [--pids FILE]\n\
                      \x20                      [--presigned DIR] [--maker-share PCT --maker-rate R [--batch-ms MS]] [--relay-ms MS]\n\
                      \x20      --maker-share sends that percentage of each step from accounts sending R a second\n\
@@ -90,7 +90,7 @@ impl Account {
                 max_fee_per_gas: call.max_fee,
                 max_priority_fee_per_gas: 0,
                 to: call.to,
-                value: U256::ZERO,
+                value: call.value,
                 input: call.data.clone(),
                 ..Default::default()
             };
@@ -122,7 +122,7 @@ impl Account {
                 gas_limit: call.gas_limit + pq_gas(key.alg()),
             },
             to: call.to,
-            value: U256::ZERO,
+            value: call.value,
             data: call.data.clone(),
             access_list: Default::default(),
             sender: self.address,
@@ -195,6 +195,7 @@ fn pq_gas(alg: u8) -> u64 {
 pub struct Call {
     pub nonce: u64,
     pub to: TxKind,
+    pub value: U256,
     pub data: Bytes,
     pub gas_limit: u64,
     pub max_fee: u128,

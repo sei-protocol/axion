@@ -1,6 +1,6 @@
 //! Writes a local network: `autobahn.json` with the committee and the
 //! genesis accounts, `genesis.json`, each node's keys, and `nodes.tsv`
-//! naming each node's ports.
+//! naming each node's ports and host.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -55,6 +55,12 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         Some("mldsa65") => Some(Scheme::MlDsa65),
         Some(other) => return Err(format!("--consensus {other} is not valid")),
     };
+    // With `--hosts`, node `i` runs on the host named by the pattern with
+    // `{i}` replaced, the follower on `--follower-host`, and all use the
+    // base ports.
+    let hosts = flags.get("hosts").copied();
+    let host = |i: &str| hosts.map_or("127.0.0.1".to_owned(), |h| h.replace("{i}", i));
+    let stride = |i: u64| if hosts.is_some() { 0 } else { 10 * i as u16 };
 
     let mut members = Vec::new();
     let mut nodes = String::new();
@@ -64,12 +70,13 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         fs::create_dir_all(&home).map_err(io)?;
         fs::write(home.join("priv_validator_key.json"), key_file(&validator)).map_err(io)?;
         fs::write(home.join("node_key.json"), key_file(&node)).map_err(io)?;
-        let port = base + 10 * i as u16;
+        let port = base + stride(i);
+        let at = host(&i.to_string());
         let mut member = json!({
             "validator_key": format!("validator:ed25519:public:{}", hex::encode(seth_p2p::ed25519::public(&validator))),
             "node_key": format!("node:ed25519:public:{}", hex::encode(seth_p2p::ed25519::public(&node))),
-            "address": format!("127.0.0.1:{port}"),
-            "evmrpc": format!("http://127.0.0.1:{}", port + 1),
+            "address": format!("{at}:{port}"),
+            "evmrpc": format!("http://{at}:{}", port + 1),
         });
         if let Some(scheme) = scheme {
             let root = root::Key::from_seed(&seed(b"root", i));
@@ -79,11 +86,14 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         }
         members.push(member);
         // name, p2p port, RPC port, metrics port.
-        writeln!(nodes, "v{i}\t{port}\t{}\t{}", port + 1, port + 2).unwrap();
+        writeln!(nodes, "v{i}\t{port}\t{}\t{}\t{at}", port + 1, port + 2).unwrap();
     }
-    let port = base + 10 * validators as u16;
+    let port = base + stride(validators);
+    let at = flags
+        .get("follower-host")
+        .map_or_else(|| host("f"), |h| (*h).to_owned());
     fs::create_dir_all(dir.join("follower")).map_err(io)?;
-    writeln!(nodes, "follower\t{port}\t{}\t{}", port + 1, port + 2).unwrap();
+    writeln!(nodes, "follower\t{port}\t{}\t{}\t{at}", port + 1, port + 2).unwrap();
     fs::write(dir.join("nodes.tsv"), nodes).map_err(io)?;
 
     // Every load account is funded, and under a PQ profile bound at genesis.
@@ -175,6 +185,7 @@ fn calibration(auth: Auth) -> serde_json::Value {
     let call = |nonce| Call {
         nonce,
         to: TxKind::Call(Address::ZERO),
+        value: U256::ZERO,
         data: Default::default(),
         gas_limit: 21_000,
         max_fee: 1,

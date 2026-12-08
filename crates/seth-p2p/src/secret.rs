@@ -224,6 +224,15 @@ fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error 
     Error::new(ErrorKind::InvalidData, error)
 }
 
+/// The bytes this process has written to peer sockets: sealed frames, or
+/// the plain bytes handed to a transport that seals below this one.
+static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`WRITTEN`].
+pub fn written() -> u64 {
+    WRITTEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The sending direction. Writes are buffered into frames until `flush`.
 /// Without a cipher the transport below seals, and takes the writes as
 /// they come.
@@ -252,7 +261,9 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
 
     pub async fn write(&mut self, mut data: &[u8]) -> Result<()> {
         if self.cipher.is_none() {
-            return self.io.write_all(data).await;
+            self.io.write_all(data).await?;
+            WRITTEN.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            return Ok(());
         }
         loop {
             let n = data.len().min(DATA_MAX - self.len);
@@ -286,6 +297,7 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
         self.nonce += 1;
         self.frame[FRAME..].copy_from_slice(&tag);
         self.io.write_all(&self.frame[..]).await?;
+        WRITTEN.fetch_add(SEALED as u64, std::sync::atomic::Ordering::Relaxed);
         self.frame.fill(0);
         self.len = 0;
         Ok(())

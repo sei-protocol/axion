@@ -1,0 +1,4 @@
+# The CPU profiler unwinds by frame pointer; without them a profile of a
+# validator under load crashes it.
+[build]
+rustflags = ["-C", "force-frame-pointers=yes"]

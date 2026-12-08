@@ -532,6 +532,7 @@ impl Engine for Sequential {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<EngineOutput, EngineError> {
+        // Revm's block environment stores the base fee as a u64.
         if env.needs_wide_base_fee() {
             return Evm2Sequential.execute(env, txs, state, natives);
         }

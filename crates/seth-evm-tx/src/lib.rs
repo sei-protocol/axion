@@ -1123,8 +1123,8 @@ mod tests {
 
     #[test]
     fn a_sip5_surcharge_takes_no_room_until_it_is_charged() {
-        // A transaction of a batch that carries no signature, yet whose share
-        // of an SLH-DSA verification is over a thousand storage keys.
+        // The first transaction of a batch carries an SLH-DSA signature
+        // whose surcharge occupies over a thousand storage keys.
         let tx = seth_sip5::tx::PqAuthTx {
             fees: seth_sip5::tx::Fees {
                 chain_id: CHAIN_ID,
@@ -1140,11 +1140,16 @@ mod tests {
             sender: Address::repeat_byte(7),
             alg_id: seth_sip5::SLH_DSA_SHAKE_192F,
             batch: Some(seth_sip5::tx::Batch {
-                first_nonce: 0,
+                first_nonce: 1,
                 count: 2,
             }),
             classical_signature: Bytes::new(),
-            pq_signature: Bytes::new(),
+            pq_signature: Bytes::from(vec![
+                0;
+                seth_sip5::lengths(seth_sip5::SLH_DSA_SHAKE_192F)
+                    .unwrap()
+                    .1
+            ]),
         };
         let decoded = decode(&tx.encode()).unwrap();
         assert_eq!(decoded.access_list().map(|list| list.len()), Some(0));

@@ -3967,6 +3967,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn rejects_oversized_log_filter_criteria() {
+        use jsonrpsee::core::client::{ClientT, Error as ClientError};
+        use jsonrpsee::http_client::HttpClientBuilder;
+        use jsonrpsee::rpc_params;
+        use serde_json::{json, Value};
+
+        let (addr, _server) = seth_rpc::serve(Rpc::new(chain()), ([127, 0, 0, 1], 0).into())
+            .await
+            .unwrap();
+        let client = HttpClientBuilder::default()
+            .build(format!("http://{addr}"))
+            .unwrap();
+        let criteria = json!({"fromBlock": "earliest", "extra": "x".repeat(1_048_576)});
+        let result = client
+            .request::<Value, _>("eth_newFilter", rpc_params![criteria])
+            .await;
+        let Err(ClientError::Call(error)) = result else {
+            panic!("expected a JSON-RPC error, got {result:?}");
+        };
+        assert_eq!(error.code(), -32000);
+        assert_eq!(
+            error.message(),
+            "filter is too large: maximum is 1048576 bytes"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn serves_executed_roads_over_rpc() {
         use jsonrpsee::core::client::ClientT;
         use jsonrpsee::http_client::HttpClientBuilder;

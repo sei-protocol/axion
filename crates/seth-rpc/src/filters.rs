@@ -116,16 +116,3 @@ impl Filters {
             .is_some_and(|entry| !entry.expired(Instant::now()))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{Filters, MAX_FILTER_BYTES};
-    use serde_json::json;
-
-    #[test]
-    fn rejects_filters_larger_than_the_retained_limit() {
-        let filter = json!({ "data": "x".repeat(MAX_FILTER_BYTES) });
-
-        assert!(Filters::default().add(Some(filter), 0).is_err());
-    }
-}

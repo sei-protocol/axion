@@ -8,10 +8,10 @@
 //! the transaction runs on. A transaction the registry refuses reverts: it
 //! stays in the block and pays for the checks it ran.
 //!
-//! PIN: SIP-5 leaves governance of its parameters open. Here the account
-//! `Params::admin` names moves `H_Q`, announces deprecations and enables
-//! schemes with the input `0xF0 || op || uint64_be(height) [|| alg_id]`, or
-//! `0xF0 || 0x03 || alg_id` to enable a scheme.
+//! PIN: SIP-5 leaves governance of its parameters open. The account named by
+//! `Params::admin` moves `H_Q` and announces deprecations with
+//! `0xF0 || op || uint64_be(height) [|| alg_id]`, and enables a scheme with
+//! `0xF0 || 0x03 || alg_id`.
 
 use std::convert::Infallible;
 

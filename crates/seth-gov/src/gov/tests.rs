@@ -534,11 +534,44 @@ fn a_passed_upgrade_is_scheduled() {
 fn upgrade_name_validation_rejects_non_ascii_bytes() {
     let raw = vec![0xff; 4];
     let converted = content::plan(&UpgradePlan {
-        name: raw.clone().into(),
+        name: raw.into(),
         height: 1,
         info: Vec::new().into(),
     });
-    assert_eq!(converted, Err("upgrade name is not valid UTF-8".to_owned()));
+    assert_eq!(
+        converted,
+        Err("upgrade name may hold only ASCII letters, digits, '.', '+' and '-'".to_owned())
+    );
+}
+
+#[test]
+fn upgrade_name_length_uses_abi_bytes() {
+    let mut chain = Chain::new();
+    for (size, reason) in [
+        (
+            4,
+            "upgrade name may hold only ASCII letters, digits, '.', '+' and '-'",
+        ),
+        (
+            128,
+            "upgrade name may hold only ASCII letters, digits, '.', '+' and '-'",
+        ),
+        (129, "upgrade name is longer than 128 bytes"),
+    ] {
+        let plan = UpgradePlan {
+            name: vec![0xff; size].into(),
+            height: 1,
+            info: Vec::new().into(),
+        };
+        let input = call(
+            "submitSoftwareUpgradeProposal(string,string,bool,(string,uint64,string))",
+            (b"t".to_vec(), b"d".to_vec(), false, plan).abi_encode_params(),
+        );
+        assert!(
+            matches!(chain.call(voter(0), E18, &input), NativeOutcome::Revert(out) if out == abi::revert(reason)),
+            "unexpected revert data for a {size}-byte name"
+        );
+    }
 }
 
 #[test]

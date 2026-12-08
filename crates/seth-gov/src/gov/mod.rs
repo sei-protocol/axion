@@ -393,7 +393,7 @@ fn dispatch(
             let (title, description, is_expedited, name) =
                 decode::<(sol_data::Bytes, sol_data::Bytes, Bool, sol_data::Bytes)>(args)?;
             content::check_text(&title, &description).map_err(revert)?;
-            upgrade::validate_name(&String::from_utf8_lossy(&name)).map_err(revert)?;
+            content::upgrade_name(&name).map_err(revert)?;
             submit(
                 &ctx,
                 &mut g,

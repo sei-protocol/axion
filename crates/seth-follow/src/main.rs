@@ -1345,6 +1345,19 @@ impl seth_rpc::Chain for Chain {
         balance.map(AccountInfo::from_balance)
     }
 
+    fn absent_policy(&self) -> Arc<dyn Fn(Address) -> Option<AccountInfo> + Send + Sync> {
+        let alloc = self.network.alloc.clone();
+        let missing = self.network.missing_account_balance;
+        let next = self.next;
+        Arc::new(move |address| {
+            let balance = match &alloc {
+                Some(alloc) if next <= alloc.height => alloc.balance(address),
+                _ => missing,
+            };
+            balance.map(AccountInfo::from_balance)
+        })
+    }
+
     fn natives(&self) -> Arc<dyn Natives + Send> {
         match &self.network.governance {
             Some(governance) => governance.clone(),

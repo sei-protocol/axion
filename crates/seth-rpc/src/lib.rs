@@ -309,6 +309,10 @@ pub trait Chain: Send + Sync + 'static {
     fn absent(&self, _address: Address) -> Option<AccountInfo> {
         None
     }
+    /// Captures the balances supplied for accounts absent from the head state.
+    fn absent_policy(&self) -> Arc<dyn Fn(Address) -> Option<AccountInfo> + Send + Sync> {
+        Arc::new(|_| None)
+    }
 
     /// The EVM RPC of the node that sequences `sender`'s transactions, when
     /// that is not this one.
@@ -646,11 +650,17 @@ fn call<C: Chain>(
             return result;
         }
     }
-    let (env, state) = {
-        let chain = rpc.chain();
-        (head_env(&*chain), chain.state().clone())
-    };
-    run(&env, &AsExecuted(&state), &*natives, tx, balances)
+    let (env, state, absent) = head_snapshot(rpc);
+    run(&env, &Snapshot { state, absent }, &*natives, tx, balances)
+}
+
+fn head_snapshot<C: Chain>(rpc: &Rpc<C>) -> (Env, FlatState, AbsentPolicy) {
+    let chain = rpc.chain();
+    (
+        head_env(&*chain),
+        chain.state().clone(),
+        chain.absent_policy(),
+    )
 }
 
 fn run(
@@ -690,19 +700,43 @@ fn head_env(chain: &dyn Chain) -> Env {
 }
 
 /// The head state as the chain executes it.
-struct AsExecuted<'a>(&'a FlatState);
+struct AsExecuted<'a>(&'a dyn Chain);
 
 impl PreState for AsExecuted<'_> {
     fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
-        self.0.account(address)
+        account(self.0, address)
     }
 
     fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
-        PreState::storage(self.0, address, slot)
+        PreState::storage(self.0.state(), address, slot)
     }
 
     fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
-        self.0.code_by_hash(hash)
+        self.0.state().code_by_hash(hash)
+    }
+}
+
+type AbsentPolicy = Arc<dyn Fn(Address) -> Option<AccountInfo> + Send + Sync>;
+
+struct Snapshot {
+    state: FlatState,
+    absent: AbsentPolicy,
+}
+
+impl PreState for Snapshot {
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+        Ok(self
+            .state
+            .account(address)?
+            .or_else(|| (self.absent)(address)))
+    }
+
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
+        PreState::storage(&self.state, address, slot)
+    }
+
+    fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
+        self.state.code_by_hash(hash)
     }
 }
 
@@ -720,7 +754,7 @@ impl<C: Chain> Live<'_, C> {
         if chain.head() != self.head {
             self.moved.store(true, Relaxed);
         }
-        read(&AsExecuted(chain.state()))
+        read(&AsExecuted(&*chain))
     }
 }
 
@@ -2421,6 +2455,96 @@ fn tx_json(tx: &DecodedTx, gas_price: Value, included: Option<(&Block, usize)>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use seth_engine::{NativeCall, NativeOutcome, NativeState};
+    use seth_executor::SpecId;
+
+    const TEST_NATIVE: Address = Address::new([0x42; 20]);
+    const MISSING: Address = Address::new([0x43; 20]);
+
+    type Probe = Box<dyn Fn() + Sync + Send>;
+
+    struct TestChain {
+        spec: ChainSpec,
+        state: FlatState,
+        number: u64,
+        native: Arc<TestNative>,
+    }
+
+    #[derive(Default)]
+    struct TestNative(Mutex<Option<Probe>>);
+
+    impl Natives for TestNative {
+        fn addresses(&self) -> &[Address] {
+            &[TEST_NATIVE]
+        }
+
+        fn required_gas(&self, _: Address, _: &[u8]) -> u64 {
+            0
+        }
+
+        fn run(&self, _: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
+            self.0.lock().unwrap().as_ref().unwrap()();
+            NativeOutcome::Return(Bytes::copy_from_slice(
+                &state.balance(MISSING).to_be_bytes::<32>(),
+            ))
+        }
+    }
+
+    impl Chain for TestChain {
+        fn chain(&self) -> &ChainSpec {
+            &self.spec
+        }
+
+        fn gas_limit(&self) -> u64 {
+            30_000_000
+        }
+
+        fn head(&self) -> Head {
+            Head {
+                number: self.number,
+                hash: [0; 32],
+                timestamp: 0,
+                time_nanos: 0,
+            }
+        }
+
+        fn state(&self) -> &FlatState {
+            &self.state
+        }
+
+        fn block(&self, _: u64) -> Option<BlockRef<'_>> {
+            None
+        }
+
+        fn block_by_hash(&self, _: &[u8; 32]) -> Option<BlockRef<'_>> {
+            None
+        }
+
+        fn transaction(&self, _: &[u8; 32]) -> Option<(BlockRef<'_>, usize)> {
+            None
+        }
+
+        fn submit(&self, _: Vec<u8>) -> Result<[u8; 32], String> {
+            Err("test".to_owned())
+        }
+
+        fn natives(&self) -> Arc<dyn Natives + Send> {
+            self.native.clone()
+        }
+
+        fn absent(&self, address: Address) -> Option<AccountInfo> {
+            missing_account(address, self.number)
+        }
+
+        fn absent_policy(&self) -> AbsentPolicy {
+            let number = self.number;
+            Arc::new(move |address| missing_account(address, number))
+        }
+    }
+
+    fn missing_account(address: Address, number: u64) -> Option<AccountInfo> {
+        (address == MISSING).then(|| AccountInfo::from_balance(U256::from(number + 1)))
+    }
 
     #[test]
     fn pending_filter_arguments_match_seid() {
@@ -2459,6 +2583,32 @@ mod tests {
             assert_eq!(error.message(), message, "{raw}");
             assert!(error.data().is_none(), "{raw}");
         }
+    }
+
+    #[test]
+    fn snapshot_execution_releases_chain_lock() {
+        let native = Arc::new(TestNative::default());
+        let rpc = Rpc::new(TestChain {
+            spec: ChainSpec {
+                chain_id: 1,
+                spec: SpecId::AMSTERDAM,
+            },
+            state: FlatState::default(),
+            number: 0,
+            native: native.clone(),
+        });
+        let shared = Arc::downgrade(&rpc);
+        *native.0.lock().unwrap() = Some(Box::new(move || {
+            let rpc = shared.upgrade().unwrap();
+            let mut chain = rpc
+                .chain
+                .try_write()
+                .expect("simulation holds the chain lock");
+            chain.number += 1;
+        }));
+        let output = eth_call(&rpc, &[json!({"to": format!("{TEST_NATIVE:#x}")})]).unwrap();
+        assert_eq!(rpc.chain().number, 2, "the first run must retry");
+        assert_eq!(output, data(&U256::from(2).to_be_bytes::<32>()));
     }
 
     #[test]

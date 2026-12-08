@@ -603,6 +603,24 @@ fn call_guards() {
 }
 
 #[test]
+fn callcode_is_rejected_like_delegatecall() {
+    let mut chain = Chain::new();
+    let id = chain.submit("d", E18);
+    let vote = call("vote(uint64,int32)", (id, OPTION_YES).abi_encode_params());
+    let env = chain.env();
+    let native = NativeCall {
+        caller: voter(0),
+        address: ADDRESS,
+        value: U256::ZERO,
+        read_only: false,
+        delegate_call: false,
+        input: &vote,
+        env: &env,
+    };
+    assert!(matches!(run(&chain.electorate, &native, &mut chain.state), NativeOutcome::Halt(_)));
+}
+
+#[test]
 fn queue_orders_by_end_then_id() {
     let mut state = MemState::default();
     let mut g = GovStore::new(&mut state);

@@ -1,0 +1,221 @@
+2026-12-08T20:28:53.156010Z  INFO seth_follow::store: opened the database path=/data/node/state.redb took=20.806274ms
+2026-12-08T20:28:53.173841Z  INFO seth_follow::store: opened the database path=/data/node/history.redb took=17.773771ms
+2026-12-08T20:28:53.194514Z  INFO seth_follow::store: opened the database path=/data/node/history-index.redb took=14.578199ms
+2026-12-08T20:28:53.235215Z  INFO seth_validator::node: entered the epoch epoch=0 first_road=1 members=40
+2026-12-08T20:28:53.237032Z  INFO seth_follow: serving rpc over http and ws addr=0.0.0.0:26001
+2026-12-08T20:28:53.244001Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-36.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:28:57.992894Z  WARN seth_validator::node: view timed out road=12 view=0 leader="198fd66ac02196f0fb186b46a768f36225e9957f5e746b3a518f27070c7798cb" proposal=false prepares=22 commits=0 timeouts=3 quorum=27 timed_out=1
+2026-12-08T20:29:03.732431Z  INFO seth_follow: app hash matches the committee road=45 checked=44 roads_per_sec=4.0
+2026-12-08T20:29:13.733733Z  INFO seth_follow: app hash matches the committee road=95 checked=94 roads_per_sec=5.0
+2026-12-08T20:29:23.937773Z  INFO seth_follow: app hash matches the committee road=146 checked=145 roads_per_sec=5.0
+2026-12-08T20:29:34.138893Z  INFO seth_follow: app hash matches the committee road=197 checked=196 roads_per_sec=5.0
+2026-12-08T20:29:44.146054Z  INFO seth_follow: app hash matches the committee road=247 checked=246 roads_per_sec=5.0
+2026-12-08T20:29:54.328564Z  INFO seth_follow: app hash matches the committee road=298 checked=297 roads_per_sec=5.0
+2026-12-08T20:30:04.526249Z  INFO seth_follow: app hash matches the committee road=349 checked=348 roads_per_sec=5.0
+2026-12-08T20:30:14.718323Z  INFO seth_follow: app hash matches the committee road=400 checked=399 roads_per_sec=5.0
+2026-12-08T20:30:24.934511Z  INFO seth_follow: app hash matches the committee road=451 checked=450 roads_per_sec=5.0
+2026-12-08T20:30:35.121100Z  INFO seth_follow: app hash matches the committee road=502 checked=501 roads_per_sec=5.0
+2026-12-08T20:30:45.129171Z  INFO seth_follow: app hash matches the committee road=552 checked=551 roads_per_sec=5.0
+2026-12-08T20:30:55.321857Z  INFO seth_follow: app hash matches the committee road=603 checked=602 roads_per_sec=5.0
+2026-12-08T20:31:05.534031Z  INFO seth_follow: app hash matches the committee road=652 checked=652 roads_per_sec=5.0
+2026-12-08T20:31:16.309142Z  INFO seth_follow: app hash matches the committee road=706 checked=706 roads_per_sec=5.0
+2026-12-08T20:31:26.437841Z  INFO seth_follow: app hash matches the committee road=757 checked=756 roads_per_sec=5.0
+2026-12-08T20:31:27.836342Z  WARN seth_follow::validator: validator connection from=100.65.181.83:41836 error=Connection reset by peer (os error 104)
+2026-12-08T20:31:27.837535Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection reset by peer (os error 104)
+2026-12-08T20:31:27.851862Z  WARN seth_follow::validator: validator connection from=100.65.175.22:54434 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:31:27.857155Z  WARN seth_follow::validator: validator connection from=100.65.179.218:38084 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:31:27.869028Z  WARN seth_follow::validator: validator connection from=100.65.178.95:58650 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:31:27.905989Z  WARN seth_follow: trying the next validator peer=devin-pq40-v-0.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:31:27.906537Z  WARN seth_follow::validator: validator connection from=100.65.178.33:45192 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:31:27.927491Z  WARN seth_follow::validator: validator connection from=100.65.174.90:53056 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:31:27.938689Z  WARN seth_follow::validator: validator connection from=100.65.179.180:34478 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:31:27.947681Z  WARN seth_follow::validator: validator connection from=100.65.173.232:49048 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:31:28.840968Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:29.843404Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:30.233404Z  WARN seth_validator::node: view timed out road=772 view=0 leader="9d0877531e01ee1e7aa05b1ad69ad73f527c3916be6a78ea5f1704777a12f44e" proposal=false prepares=0 commits=0 timeouts=0 quorum=27 timed_out=1
+2026-12-08T20:31:30.847094Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:31.850918Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:32.853727Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:33.856813Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:34.860310Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:35.864148Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:36.867884Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:37.871338Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:38.875530Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:39.878716Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:40.881251Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:41.884964Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:42.888184Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:43.891383Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:44.894827Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:45.897328Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:46.900349Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:47.903466Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:48.905965Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:49.908844Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:50.912550Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:51.914959Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:52.917433Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:53.919927Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:54.922257Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:55.924976Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:56.927584Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:57.930011Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:58.932569Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:31:59.935665Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:00.633617Z  WARN seth_validator::node: view timed out road=772 view=22 leader="98fda93f07ab14721281f99b39f7178abe8f7f96369fd36177c38e0869322c43" proposal=false prepares=0 commits=0 timeouts=0 quorum=27 timed_out=22
+2026-12-08T20:32:00.938584Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:01.941634Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:02.944008Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:03.946132Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:04.950436Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:05.954231Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:06.958238Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:07.961408Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:08.964664Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:09.967866Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:10.970852Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:11.974254Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:12.977903Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:13.980280Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:14.984553Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:15.987963Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:16.990113Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:17.992689Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:18.996197Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:19.999304Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:21.002752Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:22.005382Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:23.009500Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:24.012743Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:25.015690Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:26.019301Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:27.022986Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:28.025834Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:28.749369Z  WARN seth_follow::validator: validator connection from=100.65.174.36:52422 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.749500Z  WARN seth_follow::validator: validator connection from=100.65.179.111:58736 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.749818Z  WARN seth_follow::validator: validator connection from=100.65.180.251:54226 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.750205Z  WARN seth_follow::validator: validator connection from=100.65.177.184:45152 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.750268Z  WARN seth_follow::validator: validator connection from=100.65.176.50:40454 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.750323Z  WARN seth_follow::validator: validator connection from=100.65.177.84:36812 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.750369Z  WARN seth_follow::validator: validator connection from=100.65.182.249:38530 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.750394Z  WARN seth_follow::validator: validator connection from=100.65.181.7:46552 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.750432Z  WARN seth_follow::validator: validator connection from=100.65.172.207:38924 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.750775Z  WARN seth_follow::validator: validator connection from=100.65.180.69:53964 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.751285Z  WARN seth_follow::validator: validator connection from=100.65.175.219:57714 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.751863Z  WARN seth_follow::validator: validator connection from=100.65.174.148:57866 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.752008Z  WARN seth_follow::validator: validator connection from=100.65.172.178:38286 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.752535Z  WARN seth_follow::validator: validator connection from=100.65.174.233:39256 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.753682Z  WARN seth_follow::validator: validator connection from=100.65.177.22:40402 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.758976Z  WARN seth_follow::validator: validator connection from=100.65.175.166:54782 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.770835Z  WARN seth_follow::validator: validator connection from=100.65.173.96:53368 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.772974Z  WARN seth_follow::validator: validator connection from=100.65.173.184:46058 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.773194Z  WARN seth_follow::validator: validator connection from=100.65.176.155:50500 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.775184Z  WARN seth_follow::validator: validator connection from=100.65.177.240:49336 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:28.775688Z  WARN seth_follow::validator: validator connection from=100.65.182.189:49592 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:29.006865Z  WARN seth_follow::validator: validator connection from=100.65.181.178:33464 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:29.028584Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:29.064232Z  WARN seth_follow::validator: validator connection from=100.65.179.31:36818 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:29.091378Z  WARN seth_follow::validator: validator connection from=100.65.176.199:54824 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:29.094726Z  WARN seth_follow: trying the next validator peer=devin-pq40-v-1.devin-pq40:26000 error=no road for a minute
+2026-12-08T20:32:29.095774Z  WARN seth_follow::validator: validator connection from=100.65.178.33:58296 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:29.099829Z  WARN seth_follow::validator: validator connection from=100.65.178.95:58576 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:29.103792Z  WARN seth_follow::validator: validator connection from=100.65.182.37:60248 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:29.107748Z  WARN seth_follow::validator: validator connection from=100.65.182.87:57726 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:29.111062Z  WARN seth_follow::validator: validator connection from=100.65.174.90:46404 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:29.118984Z  WARN seth_follow::validator: validator connection from=100.65.178.174:33122 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:29.139858Z  WARN seth_follow::validator: validator connection from=100.65.179.180:34932 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:29.140736Z  WARN seth_follow::validator: validator connection from=100.65.180.2:53994 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:29.153214Z  WARN seth_follow::validator: validator connection from=100.65.178.218:53584 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:29.153283Z  WARN seth_follow::validator: validator connection from=100.65.173.232:37744 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:29.267007Z  WARN seth_follow::validator: validator connection from=100.65.175.22:54032 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:29.310631Z  WARN seth_follow::validator: validator connection from=100.65.179.218:59490 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:32:30.031655Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:30.841781Z  WARN seth_validator::node: view timed out road=772 view=43 leader="198fd66ac02196f0fb186b46a768f36225e9957f5e746b3a518f27070c7798cb" proposal=false prepares=0 commits=0 timeouts=0 quorum=27 timed_out=21
+2026-12-08T20:32:31.034904Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:32.038332Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:33.041969Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:34.043727Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:35.046823Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:36.049508Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:37.053605Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:38.056994Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:39.059503Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:40.062731Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:41.065223Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:42.069152Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:43.072660Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:44.076251Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:45.079532Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:46.082547Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:47.086339Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:48.089507Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:49.092660Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:50.096085Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:51.098569Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:52.102256Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:53.105417Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:54.110135Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:55.113738Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:56.117702Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:57.120780Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:58.123398Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:32:59.126708Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:33:00.130199Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:33:00.864876Z  INFO seth_follow: stopping road=772
+2026-12-08T20:33:01.044123Z  WARN seth_validator::node: view timed out road=772 view=64 leader="78ac5ae881dbba9d0cebc630acd8c00c42439d5d8a9a6df17f63eb1ab1d73a5d" proposal=false prepares=0 commits=0 timeouts=0 quorum=27 timed_out=21
+2026-12-08T20:33:01.133251Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:33:02.136777Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:33:03.139422Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:33:03.719646Z  WARN seth_follow::validator: validator connection from=100.65.177.240:53786 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:03.719735Z  WARN seth_follow::validator: validator connection from=100.65.177.240:49330 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:03.719928Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-32.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:03.860411Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-17.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:03.860815Z  WARN seth_follow::validator: validator connection from=100.65.172.178:38302 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:03.860908Z  WARN seth_follow::validator: validator connection from=100.65.172.178:60896 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:03.931663Z  WARN seth_follow::validator: validator connection from=100.65.177.84:44408 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:03.931772Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-1.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:03.931796Z  WARN seth_follow::validator: validator connection from=100.65.177.84:36838 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:03.939552Z  WARN seth_follow::validator: validator connection from=100.65.179.31:53762 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:03.939637Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-4.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:03.940157Z  WARN seth_follow::validator: validator connection from=100.65.179.31:47710 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.032689Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-36.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.032791Z  WARN seth_follow::validator: validator connection from=100.65.179.180:34460 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.032919Z  WARN seth_follow::validator: validator connection from=100.65.179.180:52066 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.052843Z  WARN seth_follow::validator: validator connection from=100.65.182.189:49588 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.053128Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-15.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.053205Z  WARN seth_follow::validator: validator connection from=100.65.182.189:50878 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.130775Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-25.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.130876Z  WARN seth_follow::validator: validator connection from=100.65.181.7:54208 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.131092Z  WARN seth_follow::validator: validator connection from=100.65.181.7:46528 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.143188Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:33:04.161891Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-29.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.162479Z  WARN seth_follow::validator: validator connection from=100.65.174.233:33574 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.162560Z  WARN seth_follow::validator: validator connection from=100.65.174.233:39254 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.174314Z  WARN seth_follow::validator: validator connection from=100.65.182.37:38308 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.174415Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-7.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.174433Z  WARN seth_follow::validator: validator connection from=100.65.182.37:58618 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.272575Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-6.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.272677Z  WARN seth_follow::validator: validator connection from=100.65.180.182:53704 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.272816Z  WARN seth_follow::validator: validator connection from=100.65.180.182:56048 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.275543Z  WARN seth_follow::validator: validator connection from=100.65.173.96:43554 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.275617Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-22.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.275999Z  WARN seth_follow::validator: validator connection from=100.65.173.96:53346 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.286671Z  WARN seth_follow::validator: validator connection from=100.65.174.90:32806 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.286743Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-13.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.287090Z  WARN seth_follow::validator: validator connection from=100.65.174.90:53032 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.297833Z  WARN seth_follow::validator: validator connection from=100.65.180.69:45824 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.297968Z  WARN seth_follow::validator: validator connection from=100.65.180.69:53982 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.297999Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-9.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.330673Z  WARN seth_follow::validator: validator connection from=100.65.174.148:55532 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.330820Z  WARN seth_follow::validator: validator connection from=100.65.174.148:43608 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.330870Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-35.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.341687Z  WARN seth_follow::validator: validator connection from=100.65.175.22:52570 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.341851Z  WARN seth_follow::validator: validator connection from=100.65.175.22:41438 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.342219Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-24.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.346894Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-11.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.347663Z  WARN seth_follow::validator: validator connection from=100.65.180.2:59904 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.347689Z  WARN seth_follow::validator: validator connection from=100.65.180.2:57946 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.354734Z  WARN seth_follow::validator: validator connection from=100.65.173.232:49072 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.354772Z  WARN seth_follow::validator: validator connection from=100.65.173.232:44192 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-08T20:33:04.355167Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-30.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof

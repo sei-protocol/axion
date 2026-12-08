@@ -1,0 +1,33 @@
+2026-12-08T20:28:52.962131Z  INFO seth_follow::store: opened the database path=/data/node/state.redb took=20.848754ms
+2026-12-08T20:28:52.979836Z  INFO seth_follow::store: opened the database path=/data/node/history.redb took=17.667146ms
+2026-12-08T20:28:53.001341Z  INFO seth_follow::store: opened the database path=/data/node/history-index.redb took=15.859621ms
+2026-12-08T20:28:53.041578Z  INFO seth_validator::node: entered the epoch epoch=0 first_road=1 members=40
+2026-12-08T20:28:53.043187Z  INFO seth_follow: serving rpc over http and ws addr=0.0.0.0:26001
+2026-12-08T20:28:53.047529Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-10.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:28:53.048215Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-11.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:28:53.050199Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-4.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:28:53.050543Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-23.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:28:53.050508Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-28.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:28:53.051450Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-13.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:28:53.051470Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-37.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:28:53.051477Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-36.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:28:53.051490Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-7.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:28:53.051492Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-30.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:28:53.061661Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-27.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:28:53.061841Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-24.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-08T20:28:53.273740Z  WARN seth_validator::node: view timed out road=1 view=0 leader="c2bbe5c7455469efe0f6490ecb85697940196c3414b900d4ae49f3136ffeb2e8" proposal=false prepares=1 commits=0 timeouts=2 quorum=27 timed_out=1
+2026-12-08T20:29:03.333448Z  INFO seth_follow: app hash matches the committee road=43 checked=42 roads_per_sec=4.0
+2026-12-08T20:29:13.538371Z  INFO seth_follow: app hash matches the committee road=94 checked=93 roads_per_sec=5.0
+2026-12-08T20:29:23.555319Z  INFO seth_follow: app hash matches the committee road=144 checked=143 roads_per_sec=5.0
+2026-12-08T20:29:33.731150Z  INFO seth_follow: app hash matches the committee road=195 checked=194 roads_per_sec=5.0
+2026-12-08T20:29:43.734263Z  INFO seth_follow: app hash matches the committee road=245 checked=244 roads_per_sec=5.0
+2026-12-08T20:29:53.742698Z  INFO seth_follow: app hash matches the committee road=295 checked=294 roads_per_sec=5.0
+2026-12-08T20:30:03.928506Z  INFO seth_follow: app hash matches the committee road=346 checked=345 roads_per_sec=5.0
+2026-12-08T20:30:13.941363Z  INFO seth_follow: app hash matches the committee road=396 checked=395 roads_per_sec=5.0
+2026-12-08T20:30:24.115558Z  INFO seth_follow: app hash matches the committee road=447 checked=446 roads_per_sec=5.0
+2026-12-08T20:30:34.315405Z  INFO seth_follow: app hash matches the committee road=498 checked=497 roads_per_sec=5.0
+2026-12-08T20:30:44.535410Z  INFO seth_follow: app hash matches the committee road=549 checked=548 roads_per_sec=5.0
+2026-12-08T20:30:54.730744Z  INFO seth_follow: app hash matches the committee road=600 checked=599 roads_per_sec=5.0
+2026-12-08T20:31:04.984430Z  INFO seth_follow: app hash matches the committee road=649 checked=648 roads_per_sec=5.0
+2026-12-08T20:31:15.113299Z  INFO seth_follow: app hash matches the committee road=702 checked=701 roads_per_sec=5.0
+2026-12-08T20:31:25.453869Z  INFO seth_follow: app hash matches the committee road=752 checked=751 roads_per_sec=5.0

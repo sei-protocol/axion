@@ -278,7 +278,7 @@ pub struct Heard {
     pub messages: [u64; 5],
     /// When the last consensus message came.
     pub last: Option<Instant>,
-    /// Connections open with the peer, dialled by either side.
+    /// Outbound connections and the occupied inbound slot, if any.
     pub connections: u32,
     inbound: Option<watch::Sender<()>>,
     /// The gate shared by an inbound session and its replacements.
@@ -4777,6 +4777,7 @@ mod tests {
 
     #[tokio::test]
     async fn replaces_inbound_connections_per_member() {
+        use std::cell::Cell;
         use std::task::{Context, Poll, Waker};
 
         let net = Net::new();
@@ -4793,7 +4794,11 @@ mod tests {
         assert!(first.as_mut().poll(&mut cx).is_pending());
 
         let extra = Mux::new(server_config());
-        let mut next = Box::pin(serve(&extra, from, node.clone()));
+        let next_started = Cell::new(false);
+        let mut next = Box::pin(serve_with_transport(&extra, from, node.clone(), async {
+            next_started.set(true);
+            std::future::pending().await
+        }));
         let count = || {
             node.heard()
                 .into_iter()
@@ -4803,14 +4808,21 @@ mod tests {
                 .connections
         };
         assert!(next.as_mut().poll(&mut cx).is_pending());
+        assert!(!next_started.get());
         assert_eq!(count(), 1);
+        let another = Mux::new(server_config());
+        let separate_started = Cell::new(false);
+        let mut separate = Box::pin(serve_with_transport(&another, other, node.clone(), async {
+            separate_started.set(true);
+            std::future::pending().await
+        }));
+        assert!(separate.as_mut().poll(&mut cx).is_pending());
+        assert!(separate_started.get());
         assert!(matches!(first.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
         assert_eq!(closed.try_recv(), Err(oneshot::error::TryRecvError::Closed));
         assert_eq!(count(), 1);
         assert!(next.as_mut().poll(&mut cx).is_pending());
-        let another = Mux::new(server_config());
-        let mut separate = Box::pin(serve(&another, other, node.clone()));
-        assert!(separate.as_mut().poll(&mut cx).is_pending());
+        assert!(next_started.get());
         drop(next);
         assert_eq!(count(), 0);
     }

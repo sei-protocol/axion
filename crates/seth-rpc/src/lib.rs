@@ -1426,8 +1426,18 @@ fn gas_price(chain: &dyn Chain) -> U256 {
         .block(chain.head().number)
         .and_then(|head| head.base_fees.get(1..)?.iter().copied().max())
         .unwrap_or_default();
+    gas_price_quote(scheduled)
+}
+
+fn gas_price_quote(scheduled: U256) -> U256 {
     let fee = scheduled.max(U256::from(GAS_PRICE));
-    fee.saturating_add(fee / U256::from(10))
+    let quote = fee.saturating_add(fee / U256::from(10));
+    let max_cap = U256::from(u128::MAX);
+    if fee <= max_cap {
+        quote.min(max_cap)
+    } else {
+        quote
+    }
 }
 
 fn quantity(value: impl std::fmt::LowerHex) -> Value {
@@ -2418,6 +2428,18 @@ fn tx_json(tx: &DecodedTx, gas_price: Value, included: Option<(&Block, usize)>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gas_price_markup_respects_the_transaction_fee_width() {
+        let max_cap = U256::from(u128::MAX);
+        assert_eq!(gas_price_quote(max_cap), max_cap);
+        let wide_fee = max_cap + U256::ONE;
+        assert_eq!(
+            gas_price_quote(wide_fee),
+            wide_fee + wide_fee / U256::from(10)
+        );
+        assert_eq!(gas_price_quote(U256::MAX), U256::MAX);
+    }
 
     #[test]
     fn pending_filter_arguments_match_seid() {

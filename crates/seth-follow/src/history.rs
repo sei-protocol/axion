@@ -28,6 +28,7 @@ pub fn encode(road: &Road) -> Vec<u8> {
             .receipts
             .iter()
             .any(|r| r.effective_gas_price.bit_len() > 128);
+    debug_assert!(road.base_fees.len() < usize::from(WIDE_FEES));
     out.push(road.base_fees.len() as u8 | if wide { WIDE_FEES } else { 0 });
     for fee in &road.base_fees {
         put_fee(&mut out, *fee, wide);

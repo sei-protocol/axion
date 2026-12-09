@@ -2272,6 +2272,36 @@ mod tests {
     }
 
     #[test]
+    fn transaction_validation_compares_the_full_base_fee() {
+        let env = Env {
+            chain_id: 713_715,
+            spec: SpecId::AMSTERDAM,
+            number: 1,
+            timestamp: 1,
+            time_nanos: 1,
+            gas_limit: 30_000_000,
+            coinbase: Address::ZERO,
+            base_fee: U256::ONE << 64usize,
+            prevrandao: B256::ZERO,
+            parent_hash: B256::ZERO,
+            epoch: None,
+            closing_epoch: None,
+        };
+        let tx = |max_fee_per_gas| {
+            let (raw, _) = sign(TxEip1559 {
+                chain_id: env.chain_id,
+                max_fee_per_gas,
+                gas_limit: 21_000,
+                to: TxKind::Call(Address::ZERO),
+                ..Default::default()
+            });
+            decode(&raw).unwrap()
+        };
+        assert!(seth_engine::check_tx(&env, &tx(u128::from(u64::MAX))).is_err());
+        assert!(seth_engine::check_tx(&env, &tx(1u128 << 64)).is_ok());
+    }
+
+    #[test]
     fn transfer_with_wide_base_fee_matches_giga() {
         let sender = Address::from(hex!("f39fd6e51aad88f6f4ce6ab8827279cfffb92266"));
         let recipient = hex!("00000000000000000000000000000000000000a5");

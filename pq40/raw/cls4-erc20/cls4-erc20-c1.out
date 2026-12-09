@@ -1,0 +1,11 @@
+==> /data/results/cls4-erc20-c1-0.log <==
+sending 20000/s for 120 s
+
+==> /data/results/cls4-erc20-c1-1.log <==
+seth-pqload: eth_sendRawTransaction: ErrorObject { code: ServerError(-32000), message: "already known", data: None }
+
+==> /data/results/cls4-erc20-c1-2.log <==
+seth-pqload: eth_sendRawTransaction: ErrorObject { code: ServerError(-32000), message: "already known", data: None }
+
+==> /data/results/cls4-erc20-c1-3.log <==
+seth-pqload: eth_sendRawTransaction: ErrorObject { code: ServerError(-32000), message: "already known", data: None }

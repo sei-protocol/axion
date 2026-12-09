@@ -23,10 +23,11 @@ use seth_sip5::{ML_DSA_65, ML_DSA_87, SLH_DSA_SHAKE_192F};
 const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts N [--auth classical|mldsa65|mldsa87|shake192f] [--base-port P] [--consensus classical|mldsa65|mldsa87]\n\
                      \x20      seth-pqload run --dir DIR --workload noop|transfer|erc20|clob [--auth classical|mldsa65|mldsa87|shake192f] --rates R[,R...]\n\
                      \x20                      --first-account I --accounts N --step-secs S --out FILE [--pids FILE]\n\
-                     \x20                      [--presigned DIR] [--maker-share PCT --maker-rate R [--batch-ms MS]] [--relay-ms MS] [--stop-on-fail 1] [--shape S:M,...] [--sync DIR:LOADERS]\n\
+                     \x20                      [--presigned DIR] [--maker-share PCT --maker-rate R [--batch-ms MS]] [--relay-ms MS] [--stop-on-fail 1 [--pass window|drained]] [--shape S:M,...] [--sync DIR:LOADERS]\n\
                      \x20      --maker-share sends that percentage of each step from accounts sending R a second\n\
                      \x20      each; --batch-ms has each sign what it sends in that long under one signature.\n\
                      \x20      --shape repeats a cycle of S seconds at M times each rate; the Ms average one;\n\
+                     \x20      --pass drained judges inclusion by those sent that land within 10 s of a step's end;\n\
                      \x20      --sync starts each step when LOADERS loaders sharing DIR are ready, on a cycle boundary.\n\
                      AUTH defaults to mldsa65; net enables the selected PQ scheme at genesis.";
 

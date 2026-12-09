@@ -30,6 +30,9 @@ const BATCH: usize = 200;
 /// The requests in flight at once to one validator.
 const WORKERS: usize = 16;
 const TICK: Duration = Duration::from_millis(20);
+/// How long after a step's window its in-flight transactions may still land
+/// and count as drained.
+const DRAIN: Duration = Duration::from_secs(10);
 /// The kernel's clock ticks a second, in which `/proc` counts CPU time.
 const CLK_TCK: f64 = 100.0;
 
@@ -494,6 +497,11 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let stop_on_fail = optional("stop-on-fail")? != 0;
+    let drained_pass = match flags.get("pass") {
+        None | Some(&"window") => false,
+        Some(&"drained") => true,
+        Some(other) => return Err(format!("--pass {other} is not window or drained")),
+    };
     let shape = flags.get("shape").map_or(Ok(Vec::new()), |s| shape(s))?;
     let sync = match flags.get("sync") {
         Some(s) => {
@@ -519,7 +527,7 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
         };
         let step = step(&net, &workload, auth, accounts, load).await?;
         eprintln!("{name} {rate}/s: {step}");
-        let passed = passes(&step);
+        let passed = passes(&step, drained_pass);
         steps.push(step);
         if stop_on_fail && !passed {
             break;
@@ -545,11 +553,18 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
     std::fs::write(out, format!("{report:#}\n")).map_err(|e| e.to_string())
 }
 
-/// Whether a step kept up: at least 99% of the offered rate included, p99
-/// finality under 2 s, one AppHash everywhere and the follower keeping up.
-fn passes(step: &Value) -> bool {
+/// Whether a step kept up: at least 99% of the offered rate included in the
+/// window (or, with `drained`, 99% of those sent included within `DRAIN` of
+/// its end), p99 finality under 2 s, one AppHash everywhere and the follower
+/// keeping up.
+fn passes(step: &Value, drained: bool) -> bool {
     let num = |k: &str| step[k].as_f64().unwrap_or(0.0);
-    num("included_per_sec") >= 0.99 * num("offered_per_sec")
+    let included = if drained {
+        num("drained_inclusion") >= 0.99
+    } else {
+        num("included_per_sec") >= 0.99 * num("offered_per_sec")
+    };
+    included
         && step["finality_p99_ms"]
             .as_f64()
             .is_some_and(|p99| p99 < 2000.0)
@@ -1055,6 +1070,18 @@ async fn step(
     };
     let included: Vec<(Instant, Duration)> = seen.iter().filter_map(mine).collect();
     let in_window = included.iter().filter(|(at, _)| *at <= after.at).count();
+    // What was still in flight when the window closed: those included within
+    // DRAIN of its end, and when the last of them landed.
+    let drained = included
+        .iter()
+        .filter(|(at, _)| *at <= after.at + DRAIN)
+        .count();
+    let last_after_window_ms = included.iter().map(|(at, _)| *at).max().map(|at| {
+        match at.checked_duration_since(after.at) {
+            Some(late) => late.as_secs_f64() * 1e3,
+            None => -(after.at - at).as_secs_f64() * 1e3,
+        }
+    });
     let mut latencies: Vec<Duration> = included.iter().map(|(_, took)| *took).collect();
     latencies.sort();
     let backlog = backlog(&due_of, &included, start, shape);
@@ -1123,6 +1150,9 @@ async fn step(
         "refusals": *refusals.lock().unwrap(),
         "included": included.len(),
         "included_per_sec": per_sec,
+        "included_within_drain": drained,
+        "drained_inclusion": drained as f64 / total.max(1) as f64,
+        "last_included_after_window_ms": last_after_window_ms,
         "finality_p50_ms": percentile(&latencies, 0.50),
         "finality_p99_ms": percentile(&latencies, 0.99),
         "validator_cores": cores,

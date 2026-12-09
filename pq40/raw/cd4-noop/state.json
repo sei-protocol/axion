@@ -5,13 +5,16 @@
   ],
   "100000": [
    false
+  ],
+  "89000": [
+   false
   ]
  },
- "cells": 2,
+ "cells": 3,
  "done": false,
  "steady_knee": 112000,
  "floor": 45000,
  "shape": "1:2.5,8:0.25,3:2.5",
  "pass_rule": "drained",
- "rate": 100000
+ "rate": 89000
 }

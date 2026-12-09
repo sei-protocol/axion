@@ -2665,6 +2665,12 @@ mod tests {
                 requests.push(request);
                 releases.push(release);
             }
+
+            drop(requests.remove(0));
+            assert_eq!(
+                requests.last_mut().unwrap().as_mut().poll(&mut cx),
+                Poll::Pending
+            );
         }
 
         drop(requests);

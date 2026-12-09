@@ -1,0 +1,53 @@
+2026-12-09T02:28:02.001340Z  INFO seth_follow::store: opened the database path=/data/node/state.redb took=22.827568ms
+2026-12-09T02:28:02.020114Z  INFO seth_follow::store: opened the database path=/data/node/history.redb took=18.72934ms
+2026-12-09T02:28:02.042016Z  INFO seth_follow::store: opened the database path=/data/node/history-index.redb took=15.83501ms
+2026-12-09T02:28:02.076689Z  INFO seth_follow: serving rpc over http and ws addr=0.0.0.0:26001
+2026-12-09T02:28:02.078945Z  WARN seth_follow: trying the next validator peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T02:28:04.927769Z  WARN seth_follow: trying the next validator peer=devin-pq40-v-1.devin-pq40:26000 error=peer skipped from road 1 to 6
+2026-12-09T02:28:15.982004Z  INFO seth_follow: app hash matches the committee road=67 checked=66 roads_per_sec=7.0
+2026-12-09T02:28:26.157672Z  INFO seth_follow: app hash matches the committee road=119 checked=118 roads_per_sec=5.0
+2026-12-09T02:28:36.165168Z  INFO seth_follow: app hash matches the committee road=170 checked=169 roads_per_sec=5.0
+2026-12-09T02:28:46.218136Z  INFO seth_follow: app hash matches the committee road=220 checked=219 roads_per_sec=5.0
+2026-12-09T02:28:56.313971Z  INFO seth_follow: app hash matches the committee road=270 checked=269 roads_per_sec=5.0
+2026-12-09T02:29:06.385665Z  INFO seth_follow: app hash matches the committee road=320 checked=319 roads_per_sec=5.0
+2026-12-09T02:29:16.429302Z  INFO seth_follow: app hash matches the committee road=371 checked=370 roads_per_sec=5.0
+2026-12-09T02:29:26.451291Z  INFO seth_follow: app hash matches the committee road=420 checked=419 roads_per_sec=5.0
+2026-12-09T02:29:36.573330Z  INFO seth_follow: app hash matches the committee road=471 checked=470 roads_per_sec=5.0
+2026-12-09T02:29:46.862807Z  INFO seth_follow: app hash matches the committee road=523 checked=522 roads_per_sec=5.0
+2026-12-09T02:29:57.295472Z  INFO seth_follow: app hash matches the committee road=576 checked=575 roads_per_sec=5.0
+2026-12-09T02:30:07.652405Z  INFO seth_follow: app hash matches the committee road=628 checked=627 roads_per_sec=5.0
+2026-12-09T02:30:17.999314Z  INFO seth_follow: app hash matches the committee road=680 checked=679 roads_per_sec=5.0
+2026-12-09T02:30:28.258405Z  INFO seth_follow: app hash matches the committee road=731 checked=730 roads_per_sec=5.0
+2026-12-09T02:30:38.325297Z  INFO seth_follow: app hash matches the committee road=782 checked=781 roads_per_sec=5.0
+2026-12-09T02:30:48.376331Z  INFO seth_follow: app hash matches the committee road=834 checked=833 roads_per_sec=5.0
+2026-12-09T02:30:58.583299Z  INFO seth_follow: app hash matches the committee road=885 checked=884 roads_per_sec=5.0
+2026-12-09T02:31:08.584606Z  INFO seth_follow: app hash matches the committee road=935 checked=934 roads_per_sec=5.0
+2026-12-09T02:31:18.702151Z  INFO seth_follow: app hash matches the committee road=985 checked=984 roads_per_sec=5.0
+2026-12-09T02:31:28.807781Z  INFO seth_follow: app hash matches the committee road=1036 checked=1035 roads_per_sec=5.0
+2026-12-09T02:31:38.904406Z  INFO seth_follow: app hash matches the committee road=1086 checked=1085 roads_per_sec=5.0
+2026-12-09T02:31:49.131252Z  INFO seth_follow: app hash matches the committee road=1137 checked=1136 roads_per_sec=5.0
+2026-12-09T02:31:59.278768Z  INFO seth_follow: app hash matches the committee road=1188 checked=1187 roads_per_sec=5.0
+2026-12-09T02:32:09.539365Z  INFO seth_follow: app hash matches the committee road=1240 checked=1239 roads_per_sec=5.0
+2026-12-09T02:32:19.583397Z  INFO seth_follow: app hash matches the committee road=1291 checked=1290 roads_per_sec=5.0
+2026-12-09T02:32:29.688226Z  INFO seth_follow: app hash matches the committee road=1341 checked=1340 roads_per_sec=5.0
+2026-12-09T02:32:39.770261Z  INFO seth_follow: app hash matches the committee road=1392 checked=1390 roads_per_sec=5.0
+2026-12-09T02:32:49.826412Z  INFO seth_follow: app hash matches the committee road=1442 checked=1441 roads_per_sec=5.0
+2026-12-09T02:33:00.274271Z  INFO seth_follow: app hash matches the committee road=1494 checked=1493 roads_per_sec=5.0
+2026-12-09T02:33:10.451123Z  INFO seth_follow: app hash matches the committee road=1545 checked=1544 roads_per_sec=5.0
+2026-12-09T02:33:20.565442Z  INFO seth_follow: app hash matches the committee road=1598 checked=1597 roads_per_sec=5.0
+2026-12-09T02:33:30.566177Z  INFO seth_follow: app hash matches the committee road=1648 checked=1647 roads_per_sec=5.0
+2026-12-09T02:33:40.774126Z  INFO seth_follow: app hash matches the committee road=1699 checked=1698 roads_per_sec=5.0
+2026-12-09T02:33:50.775487Z  INFO seth_follow: app hash matches the committee road=1749 checked=1748 roads_per_sec=5.0
+2026-12-09T02:34:01.100119Z  INFO seth_follow: app hash matches the committee road=1799 checked=1798 roads_per_sec=5.0
+2026-12-09T02:34:11.496472Z  INFO seth_follow: app hash matches the committee road=1851 checked=1850 roads_per_sec=5.0
+2026-12-09T02:34:21.503978Z  INFO seth_follow: app hash matches the committee road=1901 checked=1900 roads_per_sec=5.0
+2026-12-09T02:34:31.747674Z  INFO seth_follow: app hash matches the committee road=1954 checked=1953 roads_per_sec=5.0
+2026-12-09T02:34:42.272612Z  INFO seth_follow: app hash matches the committee road=2005 checked=2004 roads_per_sec=5.0
+2026-12-09T02:34:52.734938Z  INFO seth_follow: app hash matches the committee road=2058 checked=2057 roads_per_sec=5.0
+2026-12-09T02:35:02.738919Z  INFO seth_follow: app hash matches the committee road=2110 checked=2109 roads_per_sec=5.0
+2026-12-09T02:35:13.112721Z  INFO seth_follow: app hash matches the committee road=2161 checked=2160 roads_per_sec=5.0
+2026-12-09T02:35:23.335249Z  INFO seth_follow: app hash matches the committee road=2213 checked=2212 roads_per_sec=5.0
+2026-12-09T02:35:33.357301Z  INFO seth_follow: app hash matches the committee road=2264 checked=2263 roads_per_sec=5.0
+2026-12-09T02:35:43.493786Z  INFO seth_follow: app hash matches the committee road=2314 checked=2313 roads_per_sec=5.0
+2026-12-09T02:35:53.575674Z  INFO seth_follow: app hash matches the committee road=2365 checked=2364 roads_per_sec=5.0
+2026-12-09T02:36:01.067322Z  INFO seth_follow: stopping road=2405

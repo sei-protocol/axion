@@ -2,13 +2,19 @@
  "runs": {
   "68000": [
    false
+  ],
+  "61000": [
+   true,
+   true,
+   true
   ]
  },
- "cells": 1,
- "done": false,
+ "cells": 2,
+ "done": true,
  "steady_knee": 68000,
  "floor": 27000,
  "shape": "1:2.5,8:0.25,3:2.5",
  "pass_rule": "drained",
- "rate": 68000
+ "rate": 61000,
+ "burst_rate": 61000
 }

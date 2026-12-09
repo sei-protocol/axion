@@ -1,0 +1,24 @@
+[
+ {
+  "step": 0,
+  "window": [
+   1796845550.0107257,
+   1796845724.2715857
+  ],
+  "stall": false,
+  "executors_no_road_for_a_minute": 0,
+  "validators_missing_lane_block": [],
+  "snapshots": []
+ },
+ {
+  "step": 1,
+  "window": [
+   1796845724.2715857,
+   1796845883.6605647
+  ],
+  "stall": false,
+  "executors_no_road_for_a_minute": 0,
+  "validators_missing_lane_block": [],
+  "snapshots": []
+ }
+]

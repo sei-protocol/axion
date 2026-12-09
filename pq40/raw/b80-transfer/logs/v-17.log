@@ -1,0 +1,157 @@
+2026-12-09T00:42:03.658814Z  INFO seth_follow::store: opened the database path=/data/node/state.redb took=15.579683ms
+2026-12-09T00:42:03.673723Z  INFO seth_follow::store: opened the database path=/data/node/history.redb took=14.870275ms
+2026-12-09T00:42:03.693402Z  INFO seth_follow::store: opened the database path=/data/node/history-index.redb took=14.816335ms
+2026-12-09T00:42:03.730403Z  INFO seth_validator::node: entered the epoch epoch=0 first_road=1 members=40
+2026-12-09T00:42:03.732045Z  INFO seth_follow: serving rpc over http and ws addr=0.0.0.0:26001
+2026-12-09T00:42:03.735150Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-3.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T00:42:03.735820Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-7.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T00:42:03.736343Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-11.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T00:42:03.736547Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-34.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T00:42:03.736810Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-39.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T00:42:03.736842Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-6.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T00:42:03.736851Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-27.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T00:42:03.737391Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-15.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T00:42:03.737424Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-12.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T00:42:03.737667Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-20.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T00:42:03.737673Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-37.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T00:42:03.737694Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-33.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T00:42:03.737724Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-2.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T00:42:13.913063Z  INFO seth_follow: app hash matches the committee road=51 checked=50 roads_per_sec=5.0
+2026-12-09T00:42:24.084304Z  INFO seth_follow: app hash matches the committee road=103 checked=102 roads_per_sec=5.0
+2026-12-09T00:42:34.246584Z  INFO seth_follow: app hash matches the committee road=154 checked=154 roads_per_sec=5.0
+2026-12-09T00:42:44.276406Z  INFO seth_follow: app hash matches the committee road=205 checked=204 roads_per_sec=5.0
+2026-12-09T00:42:54.493294Z  INFO seth_follow: app hash matches the committee road=256 checked=255 roads_per_sec=5.0
+2026-12-09T00:43:04.503752Z  INFO seth_follow: app hash matches the committee road=307 checked=306 roads_per_sec=5.0
+2026-12-09T00:43:14.562439Z  INFO seth_follow: app hash matches the committee road=358 checked=357 roads_per_sec=5.0
+2026-12-09T00:43:24.719099Z  INFO seth_follow: app hash matches the committee road=409 checked=408 roads_per_sec=5.0
+2026-12-09T00:43:34.896238Z  INFO seth_follow: app hash matches the committee road=460 checked=459 roads_per_sec=5.0
+2026-12-09T00:43:44.960761Z  INFO seth_follow: app hash matches the committee road=511 checked=510 roads_per_sec=5.0
+2026-12-09T00:43:54.972403Z  INFO seth_follow: app hash matches the committee road=561 checked=560 roads_per_sec=5.0
+2026-12-09T00:44:05.134101Z  INFO seth_follow: app hash matches the committee road=612 checked=612 roads_per_sec=5.0
+2026-12-09T00:44:15.285920Z  INFO seth_follow: app hash matches the committee road=663 checked=662 roads_per_sec=5.0
+2026-12-09T00:44:25.539397Z  INFO seth_follow: app hash matches the committee road=714 checked=713 roads_per_sec=5.0
+2026-12-09T00:44:35.698291Z  INFO seth_follow: app hash matches the committee road=766 checked=765 roads_per_sec=5.0
+2026-12-09T00:44:45.712597Z  INFO seth_follow: app hash matches the committee road=816 checked=815 roads_per_sec=5.0
+2026-12-09T00:44:55.908393Z  INFO seth_follow: app hash matches the committee road=867 checked=866 roads_per_sec=5.0
+2026-12-09T00:45:06.105422Z  INFO seth_follow: app hash matches the committee road=918 checked=917 roads_per_sec=5.0
+2026-12-09T00:45:16.179783Z  INFO seth_follow: app hash matches the committee road=968 checked=967 roads_per_sec=5.0
+2026-12-09T00:45:26.331967Z  INFO seth_follow: app hash matches the committee road=1019 checked=1018 roads_per_sec=5.0
+2026-12-09T00:45:36.618311Z  INFO seth_follow: app hash matches the committee road=1070 checked=1069 roads_per_sec=5.0
+2026-12-09T00:45:46.790477Z  INFO seth_follow: app hash matches the committee road=1122 checked=1121 roads_per_sec=5.0
+2026-12-09T00:45:56.996736Z  INFO seth_follow: app hash matches the committee road=1173 checked=1172 roads_per_sec=5.0
+2026-12-09T00:46:07.189797Z  INFO seth_follow: app hash matches the committee road=1224 checked=1223 roads_per_sec=5.0
+2026-12-09T00:46:17.388394Z  INFO seth_follow: app hash matches the committee road=1275 checked=1274 roads_per_sec=5.0
+2026-12-09T00:46:27.600889Z  INFO seth_follow: app hash matches the committee road=1326 checked=1325 roads_per_sec=5.0
+2026-12-09T00:46:37.775096Z  INFO seth_follow: app hash matches the committee road=1377 checked=1376 roads_per_sec=5.0
+2026-12-09T00:46:47.796046Z  INFO seth_follow: app hash matches the committee road=1427 checked=1426 roads_per_sec=5.0
+2026-12-09T00:46:57.989331Z  INFO seth_follow: app hash matches the committee road=1478 checked=1477 roads_per_sec=5.0
+2026-12-09T00:47:08.113597Z  INFO seth_follow: app hash matches the committee road=1529 checked=1528 roads_per_sec=5.0
+2026-12-09T00:47:18.120341Z  INFO seth_follow: app hash matches the committee road=1579 checked=1578 roads_per_sec=5.0
+2026-12-09T00:47:28.313395Z  INFO seth_follow: app hash matches the committee road=1630 checked=1629 roads_per_sec=5.0
+2026-12-09T00:47:38.315226Z  INFO seth_follow: app hash matches the committee road=1680 checked=1679 roads_per_sec=5.0
+2026-12-09T00:47:48.324263Z  INFO seth_follow: app hash matches the committee road=1730 checked=1729 roads_per_sec=5.0
+2026-12-09T00:47:58.601019Z  INFO seth_follow: app hash matches the committee road=1781 checked=1780 roads_per_sec=5.0
+2026-12-09T00:48:08.779317Z  INFO seth_follow: app hash matches the committee road=1832 checked=1831 roads_per_sec=5.0
+2026-12-09T00:48:18.906026Z  INFO seth_follow: app hash matches the committee road=1883 checked=1882 roads_per_sec=5.0
+2026-12-09T00:48:28.936376Z  INFO seth_follow: app hash matches the committee road=1933 checked=1932 roads_per_sec=5.0
+2026-12-09T00:48:39.002331Z  INFO seth_follow: app hash matches the committee road=1984 checked=1983 roads_per_sec=5.0
+2026-12-09T00:48:49.056147Z  INFO seth_follow: app hash matches the committee road=2034 checked=2033 roads_per_sec=5.0
+2026-12-09T00:48:59.245950Z  INFO seth_follow: app hash matches the committee road=2085 checked=2084 roads_per_sec=5.0
+2026-12-09T00:49:09.373371Z  INFO seth_follow: app hash matches the committee road=2136 checked=2135 roads_per_sec=5.0
+2026-12-09T00:49:19.385677Z  INFO seth_follow: app hash matches the committee road=2186 checked=2185 roads_per_sec=5.0
+2026-12-09T00:49:29.642304Z  INFO seth_follow: app hash matches the committee road=2237 checked=2236 roads_per_sec=5.0
+2026-12-09T00:49:39.690649Z  INFO seth_follow: app hash matches the committee road=2288 checked=2287 roads_per_sec=5.0
+2026-12-09T00:49:49.807610Z  INFO seth_follow: app hash matches the committee road=2339 checked=2338 roads_per_sec=5.0
+2026-12-09T00:49:59.920709Z  INFO seth_follow: app hash matches the committee road=2390 checked=2389 roads_per_sec=5.0
+2026-12-09T00:50:10.106489Z  INFO seth_follow: app hash matches the committee road=2441 checked=2440 roads_per_sec=5.0
+2026-12-09T00:50:20.108053Z  INFO seth_follow: app hash matches the committee road=2491 checked=2490 roads_per_sec=5.0
+2026-12-09T00:50:30.121173Z  INFO seth_follow: app hash matches the committee road=2541 checked=2540 roads_per_sec=5.0
+2026-12-09T00:50:40.306695Z  INFO seth_follow: app hash matches the committee road=2592 checked=2591 roads_per_sec=5.0
+2026-12-09T00:50:50.315004Z  INFO seth_follow: app hash matches the committee road=2642 checked=2641 roads_per_sec=5.0
+2026-12-09T00:51:00.506567Z  INFO seth_follow: app hash matches the committee road=2693 checked=2692 roads_per_sec=5.0
+2026-12-09T00:51:10.655251Z  INFO seth_follow: app hash matches the committee road=2743 checked=2742 roads_per_sec=5.0
+2026-12-09T00:51:20.862081Z  INFO seth_follow: app hash matches the committee road=2794 checked=2793 roads_per_sec=5.0
+2026-12-09T00:51:31.025535Z  INFO seth_follow: app hash matches the committee road=2845 checked=2844 roads_per_sec=5.0
+2026-12-09T00:51:41.092340Z  INFO seth_follow: app hash matches the committee road=2895 checked=2894 roads_per_sec=5.0
+2026-12-09T00:51:51.178187Z  INFO seth_follow: app hash matches the committee road=2946 checked=2945 roads_per_sec=5.0
+2026-12-09T00:52:01.308025Z  INFO seth_follow: app hash matches the committee road=2996 checked=2995 roads_per_sec=5.0
+2026-12-09T00:52:11.413837Z  INFO seth_follow: app hash matches the committee road=3048 checked=3047 roads_per_sec=5.0
+2026-12-09T00:52:21.443874Z  INFO seth_follow: app hash matches the committee road=3098 checked=3097 roads_per_sec=5.0
+2026-12-09T00:52:31.700431Z  INFO seth_follow: app hash matches the committee road=3149 checked=3148 roads_per_sec=5.0
+2026-12-09T00:52:42.220330Z  INFO seth_follow: app hash matches the committee road=3201 checked=3200 roads_per_sec=5.0
+2026-12-09T00:52:52.416353Z  INFO seth_follow: app hash matches the committee road=3253 checked=3253 roads_per_sec=5.0
+2026-12-09T00:53:02.547666Z  INFO seth_follow: app hash matches the committee road=3304 checked=3303 roads_per_sec=5.0
+2026-12-09T00:53:12.708451Z  INFO seth_follow: app hash matches the committee road=3356 checked=3355 roads_per_sec=5.0
+2026-12-09T00:53:22.708569Z  INFO seth_follow: app hash matches the committee road=3406 checked=3405 roads_per_sec=5.0
+2026-12-09T00:53:32.900574Z  INFO seth_follow: app hash matches the committee road=3457 checked=3456 roads_per_sec=5.0
+2026-12-09T00:53:42.901643Z  INFO seth_follow: app hash matches the committee road=3507 checked=3506 roads_per_sec=5.0
+2026-12-09T00:53:52.907057Z  INFO seth_follow: app hash matches the committee road=3557 checked=3556 roads_per_sec=5.0
+2026-12-09T00:54:03.099105Z  INFO seth_follow: app hash matches the committee road=3608 checked=3607 roads_per_sec=5.0
+2026-12-09T00:54:13.106865Z  INFO seth_follow: app hash matches the committee road=3658 checked=3657 roads_per_sec=5.0
+2026-12-09T00:54:23.308807Z  INFO seth_follow: app hash matches the committee road=3709 checked=3708 roads_per_sec=5.0
+2026-12-09T00:54:33.440602Z  INFO seth_follow: app hash matches the committee road=3759 checked=3758 roads_per_sec=5.0
+2026-12-09T00:54:43.635118Z  INFO seth_follow: app hash matches the committee road=3809 checked=3808 roads_per_sec=5.0
+2026-12-09T00:54:53.680663Z  INFO seth_follow: app hash matches the committee road=3861 checked=3860 roads_per_sec=5.0
+2026-12-09T00:55:03.841284Z  INFO seth_follow: app hash matches the committee road=3912 checked=3911 roads_per_sec=5.0
+2026-12-09T00:55:13.916165Z  INFO seth_follow: app hash matches the committee road=3962 checked=3962 roads_per_sec=5.0
+2026-12-09T00:55:24.072817Z  INFO seth_follow: app hash matches the committee road=4013 checked=4012 roads_per_sec=5.0
+2026-12-09T00:55:34.241110Z  INFO seth_follow: app hash matches the committee road=4065 checked=4064 roads_per_sec=5.0
+2026-12-09T00:55:44.498239Z  INFO seth_follow: app hash matches the committee road=4115 checked=4114 roads_per_sec=5.0
+2026-12-09T00:55:55.043913Z  INFO seth_follow: app hash matches the committee road=4168 checked=4167 roads_per_sec=5.0
+2026-12-09T00:56:05.054081Z  INFO seth_follow: app hash matches the committee road=4220 checked=4219 roads_per_sec=5.0
+2026-12-09T00:56:15.075652Z  INFO seth_follow: app hash matches the committee road=4270 checked=4269 roads_per_sec=5.0
+2026-12-09T00:56:25.236029Z  INFO seth_follow: app hash matches the committee road=4321 checked=4320 roads_per_sec=5.0
+2026-12-09T00:56:35.291108Z  INFO seth_follow: app hash matches the committee road=4373 checked=4372 roads_per_sec=5.0
+2026-12-09T00:56:45.297493Z  INFO seth_follow: app hash matches the committee road=4423 checked=4422 roads_per_sec=5.0
+2026-12-09T00:56:55.491277Z  INFO seth_follow: app hash matches the committee road=4474 checked=4473 roads_per_sec=5.0
+2026-12-09T00:57:05.498320Z  INFO seth_follow: app hash matches the committee road=4524 checked=4523 roads_per_sec=5.0
+2026-12-09T00:57:15.500300Z  INFO seth_follow: app hash matches the committee road=4574 checked=4573 roads_per_sec=5.0
+2026-12-09T00:57:25.504122Z  INFO seth_follow: app hash matches the committee road=4624 checked=4623 roads_per_sec=5.0
+2026-12-09T00:57:35.689695Z  INFO seth_follow: app hash matches the committee road=4675 checked=4674 roads_per_sec=5.0
+2026-12-09T00:57:45.692738Z  INFO seth_follow: app hash matches the committee road=4725 checked=4724 roads_per_sec=5.0
+2026-12-09T00:57:55.902636Z  INFO seth_follow: app hash matches the committee road=4776 checked=4775 roads_per_sec=5.0
+2026-12-09T00:58:06.088902Z  INFO seth_follow: app hash matches the committee road=4827 checked=4826 roads_per_sec=5.0
+2026-12-09T00:58:16.094644Z  INFO seth_follow: app hash matches the committee road=4877 checked=4876 roads_per_sec=5.0
+2026-12-09T00:58:26.327187Z  INFO seth_follow: app hash matches the committee road=4926 checked=4925 roads_per_sec=5.0
+2026-12-09T00:58:36.896468Z  INFO seth_follow: app hash matches the committee road=4978 checked=4977 roads_per_sec=5.0
+2026-12-09T00:58:47.076442Z  INFO seth_follow: app hash matches the committee road=5032 checked=5031 roads_per_sec=5.0
+2026-12-09T00:58:57.276989Z  INFO seth_follow: app hash matches the committee road=5083 checked=5082 roads_per_sec=5.0
+2026-12-09T00:59:07.780667Z  INFO seth_follow: app hash matches the committee road=5132 checked=5131 roads_per_sec=5.0
+2026-12-09T00:59:13.316656Z  WARN seth_validator::node: view timed out road=5155 view=0 leader="718db7e28faf2057d48b1ce4a725f6a08902decf34b15f5282912b4253623353" proposal=false prepares=0 commits=0 timeouts=20 quorum=27 timed_out=1
+2026-12-09T00:59:43.550411Z  WARN seth_validator::node: view timed out road=5156 view=1 leader="7eded2e7e8ad51bf2fb63c520aabfc401d99fd37ab334a04892b8f59d3324e20" proposal=false prepares=0 commits=0 timeouts=0 quorum=27 timed_out=20
+2026-12-09T01:00:10.211538Z  WARN seth_follow::validator: validator connection from=100.65.173.232:56440 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:10.210846Z  WARN seth_follow::validator: validator connection from=100.65.178.95:41778 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:10.211169Z  WARN seth_follow::validator: validator connection from=100.65.179.180:49588 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:10.211881Z  WARN seth_follow::validator: validator connection from=100.65.180.69:51422 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:10.221101Z  WARN seth_follow::validator: validator connection from=100.65.177.240:55546 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:10.222944Z  WARN seth_follow::validator: validator connection from=100.65.178.218:38594 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:11.364131Z  WARN seth_follow: trying the next validator peer=devin-pq40-v-0.devin-pq40:26000 error=no road for a minute
+2026-12-09T01:00:11.364658Z  WARN seth_follow::validator: validator connection from=100.65.172.178:48566 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:11.364865Z  WARN seth_follow::validator: validator connection from=100.65.182.249:45804 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:11.365068Z  WARN seth_follow::validator: validator connection from=100.65.178.174:53018 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:11.365203Z  WARN seth_follow::validator: validator connection from=100.65.176.50:50494 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:11.365889Z  WARN seth_follow::validator: validator connection from=100.65.182.37:39292 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:11.365951Z  WARN seth_follow::validator: validator connection from=100.65.176.155:38548 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:11.366014Z  WARN seth_follow::validator: validator connection from=100.65.179.111:35852 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:11.369278Z  WARN seth_follow::validator: validator connection from=100.65.180.182:56932 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:11.369846Z  WARN seth_follow::validator: validator connection from=100.65.176.199:60704 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:11.369899Z  WARN seth_follow::validator: validator connection from=100.65.175.109:38032 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:11.370698Z  WARN seth_follow::validator: validator connection from=100.65.180.2:41338 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:11.370750Z  WARN seth_follow::validator: validator connection from=100.65.173.50:34416 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:11.371118Z  WARN seth_follow::validator: validator connection from=100.65.175.166:59278 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:11.371853Z  WARN seth_follow::validator: validator connection from=100.65.182.189:41478 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:11.373733Z  WARN seth_follow::validator: validator connection from=100.65.179.218:50746 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:11.375036Z  WARN seth_follow::validator: validator connection from=100.65.177.184:35196 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:13.740135Z  WARN seth_validator::node: view timed out road=5156 view=21 leader="718db7e28faf2057d48b1ce4a725f6a08902decf34b15f5282912b4253623353" proposal=false prepares=0 commits=0 timeouts=0 quorum=27 timed_out=20
+2026-12-09T01:00:22.387558Z  WARN seth_follow::validator: validator connection from=100.65.173.96:35570 error=handshake timed out
+2026-12-09T01:00:22.387610Z  WARN seth_follow::validator: validator connection from=100.65.182.249:37030 error=handshake timed out
+2026-12-09T01:00:22.394724Z  WARN seth_follow::validator: validator connection from=100.65.172.178:53380 error=handshake timed out
+2026-12-09T01:00:22.395841Z  WARN seth_follow::validator: validator connection from=100.65.174.36:36348 error=handshake timed out
+2026-12-09T01:00:22.971081Z  WARN seth_follow::validator: validator connection from=100.65.173.96:54442 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:22.971976Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-22.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:22.989664Z  INFO seth_follow: stopping road=5147
+2026-12-09T01:00:23.002874Z  WARN seth_follow::validator: validator connection from=100.65.182.37:39276 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:23.002929Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-7.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:23.023258Z  WARN seth_follow::validator: validator connection from=100.65.180.251:35142 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:23.023383Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-26.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T01:00:23.023810Z  WARN seth_follow::validator: validator connection from=100.65.180.251:45156 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof

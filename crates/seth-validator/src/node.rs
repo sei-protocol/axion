@@ -3887,10 +3887,11 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(st
-            .tally
-            .header(&node.key, 0, &block_header_hash(&header).unwrap())
-            .is_some());
+        assert_eq!(
+            st.tally
+                .header(&node.key, 0, &block_header_hash(&header).unwrap()),
+            Some(&header)
+        );
         for q in [&earlier, &unused, &outside] {
             let h = q.header().unwrap();
             let lane = lane_of(h).unwrap();

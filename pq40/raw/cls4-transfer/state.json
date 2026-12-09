@@ -9,6 +9,7 @@
   "125000": [
    true,
    true,
+   true,
    true
   ],
   "150000": [
@@ -18,8 +19,9 @@
    false
   ]
  },
- "cells": 2,
+ "cells": 3,
  "done": true,
  "knee": 125000,
- "first_fail": 138000
+ "first_fail": 138000,
+ "prof_cell": "cls4-transfer-c3"
 }

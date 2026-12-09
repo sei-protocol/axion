@@ -718,6 +718,10 @@ impl Gate {
                 if tx.pq.is_some() {
                     return Err(format!("{:?}", unsupported_type(0, &tx)));
                 }
+            } else if seth_evm_tx::batch_of(&tx).is_some()
+                && !seth_evm_tx::batches_at(self.evm.h_batch, view.next)
+            {
+                return Err(format!("unauthorized: {}", seth_evm_tx::BEFORE_BATCHES));
             } else if tx.pq.is_some() || (tx.nonce() == nonce && balance >= cost) {
                 seth_evm_tx::authorize(&tx, params, view.next, |slot| view.registry(slot))
                     .map_err(|_| "reading the state database")?

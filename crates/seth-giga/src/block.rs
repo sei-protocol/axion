@@ -68,6 +68,7 @@ impl Network {
             evm: ChainSpec {
                 chain_id: 713_715,
                 spec: SpecId::AMSTERDAM,
+                h_batch: None,
             },
             missing_account_balance: Some(missing_account_balance()),
             gas_limit,

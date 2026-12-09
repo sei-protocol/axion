@@ -55,6 +55,7 @@ impl Node {
         let chain = ChainSpec {
             chain_id: field("chain_id")?,
             spec: SpecId::AMSTERDAM,
+            h_batch: genesis["h_batch"].as_u64(),
         };
         let gas_limit = field("gas_limit")?;
         let mut writes = Vec::new();

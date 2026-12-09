@@ -510,7 +510,7 @@ impl PqAuthTx {
         let batch = if batched {
             let (first_nonce, count): (u64, u16) = (field(buf)?, field(buf)?);
             let last = first_nonce.checked_add(u64::from(count));
-            if count == 0 || count > MAX_BATCH || last.is_none() {
+            if !(2..=MAX_BATCH).contains(&count) || last.is_none() {
                 return Err(Error("batch size"));
             }
             if fees.nonce < first_nonce || Some(fees.nonce) >= last {
@@ -528,7 +528,7 @@ impl PqAuthTx {
                 index: field(buf)?,
                 grant: field(buf)?,
             };
-            if relay.count == 0 || relay.count > MAX_BATCH || relay.index >= relay.count {
+            if !(2..=MAX_BATCH).contains(&relay.count) || relay.index >= relay.count {
                 return Err(Error("relayed batch size"));
             }
             Some(relay)
@@ -662,7 +662,7 @@ pub fn sign_relay(
     let Ok(count) = u16::try_from(txs.len()) else {
         return false;
     };
-    if count == 0 || count > MAX_BATCH || grants.len() != txs.len() {
+    if !(2..=MAX_BATCH).contains(&count) || grants.len() != txs.len() {
         return false;
     }
     for (index, (tx, grant)) in txs.iter_mut().zip(grants).enumerate() {
@@ -1116,9 +1116,25 @@ mod tests {
         assert!(refused(&unsigned), "a first without a signature");
         assert!(refused(&batched(10, 3)), "a nonce after the batch");
         assert!(refused(&batched(6, 3)), "a nonce before the batch");
-        assert!(refused(&batched(7, 0)), "an empty batch");
-        assert!(refused(&batched(7, MAX_BATCH + 1)), "a batch too long");
-        assert!(!refused(&batched(7, MAX_BATCH)));
+        for (count, valid) in [
+            (0, false),
+            (1, false),
+            (2, true),
+            (MAX_BATCH, true),
+            (MAX_BATCH + 1, false),
+        ] {
+            assert_eq!(!refused(&batched(7, count)), valid, "a batch of {count}");
+            let mut relayed = auth(ML_DSA_87);
+            relayed.classical_signature = Bytes::new();
+            relayed.relay = Some(Relay {
+                relayer: Address::repeat_byte(9),
+                id: 0,
+                count,
+                index: 0,
+                grant: 1,
+            });
+            assert_eq!(!refused(&relayed), valid, "a relayed batch of {count}");
+        }
     }
 
     #[test]

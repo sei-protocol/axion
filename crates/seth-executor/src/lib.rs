@@ -39,6 +39,8 @@ const CODE_PREFIX: &[u8] = b"evm/\x07";
 pub struct ChainSpec {
     pub chain_id: u64,
     pub spec: SpecId,
+    /// The height from which a batch is authorized: never, when `None`.
+    pub h_batch: Option<u64>,
 }
 
 /// A stored row: its database and value.
@@ -1196,6 +1198,7 @@ fn unauthorized(
     txs: &[DecodedTx],
     left_out: &[DecodedTx],
     state: &dyn PreState,
+    h_batch: Option<u64>,
 ) -> Result<Authorization, EngineError> {
     let slot = |slot| state.storage(REGISTRY, slot);
     let params = Params::read(slot).map_err(EngineError::State)?;
@@ -1258,9 +1261,13 @@ fn unauthorized(
             members
         })
         .collect();
+    let batching = seth_evm_tx::batches_at(h_batch, env.number);
     let checks: Vec<_> = members
         .par_iter()
         .map(|members| {
+            if seth_evm_tx::batch_of(members[0]).is_some() && !batching {
+                return Ok(Err(seth_evm_tx::BEFORE_BATCHES));
+            }
             if seth_evm_tx::batch_len(members) != members.len() {
                 return seth_evm_tx::check(members[0], &params, env.number, slot);
             }
@@ -1405,7 +1412,7 @@ pub fn plan_decoded(
         changes: &begun,
     };
     let Authorization { refused, batches } =
-        unauthorized(&env, decoded, left_out, &start).map_err(BlockError::Engine)?;
+        unauthorized(&env, decoded, left_out, &start, chain.h_batch).map_err(BlockError::Engine)?;
     let mut output = if refused.iter().all(Option::is_none) {
         engine.execute(&env, decoded, &start, natives)
     } else {
@@ -2270,6 +2277,7 @@ mod tests {
         let chain = |chain_id| ChainSpec {
             chain_id,
             spec: SpecId::AMSTERDAM,
+            h_batch: Some(0),
         };
         let cap = seth_evm_tx::decode(&raw).unwrap().max_fee_per_gas() as u64;
         assert!(admit(&raw, &chain(713_715), 0).is_ok());
@@ -2294,6 +2302,7 @@ mod tests {
         let chain = ChainSpec {
             chain_id: 713_715,
             spec: SpecId::AMSTERDAM,
+            h_batch: Some(0),
         };
         let txs = [raw];
         let known = |h: &[u8; 32]| (*h == hash).then_some([9; 20]);
@@ -2427,6 +2436,7 @@ mod tests {
             &ChainSpec {
                 chain_id: 713_715,
                 spec: SpecId::AMSTERDAM,
+                h_batch: Some(0),
             },
         )
         .expect("clear delegation");
@@ -2456,6 +2466,7 @@ mod tests {
             &ChainSpec {
                 chain_id: 713_715,
                 spec: SpecId::AMSTERDAM,
+                h_batch: Some(0),
             },
         )
         .expect("empty block");
@@ -2484,6 +2495,7 @@ mod tests {
         let chain = ChainSpec {
             chain_id: 713_715,
             spec: SpecId::AMSTERDAM,
+            h_batch: Some(0),
         };
         let error = execute_block(&mut state, &block(vec![raw.clone()]), &chain).unwrap_err();
         assert!(
@@ -2504,6 +2516,7 @@ mod tests {
         let chain = ChainSpec {
             chain_id: 713_715,
             spec: SpecId::AMSTERDAM,
+            h_batch: Some(0),
         };
         // Stale, then with too low a balance.
         for (nonce, balance) in [(1, 1_000_000u64), (0, 1)] {
@@ -2530,6 +2543,7 @@ mod tests {
         let chain = ChainSpec {
             chain_id: 713_715,
             spec: SpecId::PRAGUE,
+            h_batch: Some(0),
         };
         let output = execute_block(&mut state, &block, &chain).expect("rejection");
         assert!(output.receipts.is_empty());
@@ -2549,6 +2563,7 @@ mod tests {
             &ChainSpec {
                 chain_id: 713_715,
                 spec: SpecId::AMSTERDAM,
+                h_batch: Some(0),
             },
         )
         .expect("transfer");
@@ -2607,6 +2622,7 @@ mod tests {
             &ChainSpec {
                 chain_id: 713_715,
                 spec: SpecId::AMSTERDAM,
+                h_batch: Some(0),
             },
         )
         .expect("creation");
@@ -2631,6 +2647,7 @@ mod tests {
             &ChainSpec {
                 chain_id: 713_715,
                 spec: SpecId::AMSTERDAM,
+                h_batch: Some(0),
             },
         )
         .expect("transfer");
@@ -2659,6 +2676,7 @@ mod tests {
         let chain = ChainSpec {
             chain_id: 713_715,
             spec: SpecId::AMSTERDAM,
+            h_batch: Some(0),
         };
         let mut first_state = initial.clone();
         let mut second_state = initial;

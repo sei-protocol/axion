@@ -147,7 +147,8 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         let account = json!({"balance": "0x0", "nonce": "0x1", "storage": registry});
         alloc.insert(format!("{REGISTRY:#x}"), account);
     }
-    let mut autobahn = json!({"validators": members, "evm_chain_id": CHAIN_ID, "evm_alloc": alloc});
+    let mut autobahn =
+        json!({"validators": members, "evm_chain_id": CHAIN_ID, "evm_alloc": alloc, "h_batch": 0});
     if let Some(name) = flags.get("consensus").filter(|_| scheme.is_some()) {
         autobahn["pq_consensus"] = (*name).into();
     }

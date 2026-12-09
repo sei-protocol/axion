@@ -36,6 +36,8 @@ struct Chain {
     state: FlatState,
     height: u64,
     engine: &'static dyn Engine,
+    /// The height from which the chain authorizes a batch.
+    h_batch: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -119,6 +121,7 @@ impl Chain {
             state,
             height: 10,
             engine,
+            h_batch: Some(0),
         }
     }
 
@@ -173,6 +176,7 @@ impl Chain {
         let chain = ChainSpec {
             chain_id: CHAIN_ID,
             spec: SpecId::AMSTERDAM,
+            h_batch: self.h_batch,
         };
         self.height += 1;
         let decoded = decode_block(&block.txs, &chain).unwrap();
@@ -1253,6 +1257,7 @@ fn a_batch_rejected_at_its_first_nonce_executes_no_member() {
             state: chain.state.clone(),
             height: chain.height,
             engine,
+            h_batch: chain.h_batch,
         };
         let no_transaction_writes = empty.block(Vec::new()).writes;
         let output = chain.block(txs.iter().map(PqAuthTx::encode).collect());
@@ -1560,6 +1565,13 @@ fn a_relayer_signs_once_for_the_senders_that_granted_it_and_no_others() {
             Ran::Ok
         );
     }
+    // A batch is two transactions or more: this sender's stands beside the
+    // one each case below is about.
+    let mate = address(&classical(7));
+    assert_eq!(
+        chain.run(grant(&classical(7), 0, leave(relayer, far, other))),
+        Ran::Ok
+    );
     // A grant names its target.
     let nowhere = leave(relayer, far, Address::ZERO);
     assert_eq!(chain.run(grant(&users[3], 0, nowhere)), Ran::Reverted);
@@ -1608,17 +1620,17 @@ fn a_relayer_signs_once_for_the_senders_that_granted_it_and_no_others() {
 
     // Nor does a call outside what a sender granted: another target, more
     // value, a higher bid, a grant of another version.
-    let one = at(2, &user[..1]);
-    refused(&mut chain, relayed(3, &one, REGISTRY, &[1]));
-    refused(&mut chain, relayed(4, &one, user[1], &[1]));
-    refused(&mut chain, relayed(5, &one, other, &[0]));
-    refused(&mut chain, relayed(6, &one, other, &[2]));
+    let one = [(user[0], 2), (mate, 1)];
+    refused(&mut chain, relayed(3, &one, REGISTRY, &[1; 2]));
+    refused(&mut chain, relayed(4, &one, user[1], &[1; 2]));
+    refused(&mut chain, relayed(5, &one, other, &[0, 1]));
+    refused(&mut chain, relayed(6, &one, other, &[2, 1]));
     let mut rich = calls(&one, other);
     rich[0].value = U256::from(2);
-    refused(&mut chain, relay(relayer, &key, 7, rich, &[1]));
+    refused(&mut chain, relay(relayer, &key, 7, rich, &[1; 2]));
     let mut dear = calls(&one, other);
     dear[0].fees.max_fee_per_gas = 11;
-    refused(&mut chain, relay(relayer, &key, 8, dear, &[1]));
+    refused(&mut chain, relay(relayer, &key, 8, dear, &[1; 2]));
 
     // A grant of a selector takes calls of it alone, and replaces the
     // grant before it.
@@ -1627,23 +1639,26 @@ fn a_relayer_signs_once_for_the_senders_that_granted_it_and_no_others() {
         ..leave(relayer, far, other)
     };
     assert_eq!(chain.run(grant(&users[0], 2, narrow)), Ran::Ok);
-    let one = at(3, &user[..1]);
-    refused(&mut chain, relayed(9, &one, other, &[2]));
+    let one = [(user[0], 3), (mate, 1)];
+    refused(&mut chain, relayed(9, &one, other, &[2, 1]));
     let mut named = calls(&one, other);
     named[0].data = vec![1, 2, 3, 4, 5].into();
-    refused(&mut chain, relay(relayer, &key, 10, named.clone(), &[1]));
-    let named = relay(relayer, &key, 11, named, &[2]);
-    assert_eq!(ran(&named, &chain.block(named.clone())), [true]);
+    refused(&mut chain, relay(relayer, &key, 10, named.clone(), &[1; 2]));
+    let named = relay(relayer, &key, 11, named, &[2, 1]);
+    assert_eq!(ran(&named, &chain.block(named.clone())), [true; 2]);
 
     // A grant is revoked, and ends at its expiry.
     let revoked = leave(Address::ZERO, 0, Address::ZERO);
     assert_eq!(chain.run(grant(&users[0], 4, revoked)), Ran::Ok);
-    let mut named = calls(&at(5, &user[..1]), other);
+    let mut named = calls(&[(user[0], 5), (mate, 2)], other);
     named[0].data = vec![1, 2, 3, 4].into();
-    refused(&mut chain, relay(relayer, &key, 12, named, &[3]));
+    refused(&mut chain, relay(relayer, &key, 12, named, &[3, 1]));
     let brief = leave(relayer, chain.height, other);
     assert_eq!(chain.run(grant(&users[1], 2, brief)), Ran::Ok);
-    refused(&mut chain, relayed(13, &at(3, &user[1..2]), other, &[2]));
+    refused(
+        &mut chain,
+        relayed(13, &[(user[1], 3), (mate, 2)], other, &[2, 1]),
+    );
 
     // A sender that spends its nonce itself in the same block takes only its
     // own member out, whether the canonical order leaves that member out of
@@ -1734,9 +1749,13 @@ fn a_grant_does_not_outlive_what_its_sender_may_do() {
     );
     // One sender stays unbound, one binds the primary scheme and one the
     // backup, each to cut over only at `H_Q`.
-    let users: Vec<SigningKey> = (2..5).map(classical).collect();
+    let users: Vec<SigningKey> = (2..6).map(classical).collect();
     let user: Vec<Address> = users.iter().map(address).collect();
-    let keys = [pq(ML_DSA_87, 3), pq(SLH_DSA_SHAKE_192F, 4)];
+    let keys = [
+        pq(ML_DSA_87, 3),
+        pq(SLH_DSA_SHAKE_192F, 4),
+        pq(ML_DSA_87, 5),
+    ];
     for (payer, new) in users[1..].iter().zip(&keys) {
         let late = Bind {
             activate_height: NO_CUTOFF,
@@ -1767,23 +1786,28 @@ fn a_grant_does_not_outlive_what_its_sender_may_do() {
         )
     };
 
-    // Before the cutoff the relayer signs for all three.
+    // Before the cutoff the relayer signs for all four.
     chain.height = at - 1;
-    let txs = relayed(0, 1, &[0, 1, 2]);
-    assert_eq!(ran(&txs, &chain.block(txs.clone())), [true; 3]);
+    let txs = relayed(0, 1, &[0, 1, 2, 3]);
+    assert_eq!(ran(&txs, &chain.block(txs.clone())), [true; 4]);
 
     // At it the unbound sender is INVALID and the backup scheme disabled:
     // the grants stand, and the relayer signs for neither sender.
     assert_eq!(chain.height, at);
-    let modes = [Mode::Invalid, Mode::PqOnly, Mode::AlgorithmDisabled];
+    let modes = [
+        Mode::Invalid,
+        Mode::PqOnly,
+        Mode::AlgorithmDisabled,
+        Mode::PqOnly,
+    ];
     let now: Vec<Mode> = user.iter().map(|user| chain.mode(*user)).collect();
     assert_eq!(now, modes);
     for (id, blocked) in [(1, 0), (2, 2)] {
         let txs = relayed(id, 2, &[1, blocked]);
         assert_eq!(ran(&txs, &chain.block(txs.clone())), [false; 2]);
     }
-    let txs = relayed(3, 2, &[1]);
-    assert_eq!(ran(&txs, &chain.block(txs.clone())), [true]);
+    let txs = relayed(3, 2, &[1, 3]);
+    assert_eq!(ran(&txs, &chain.block(txs.clone())), [true; 2]);
 }
 
 #[test]
@@ -2006,6 +2030,42 @@ fn a_relayed_batch_spends_its_bytes_only_once_they_are_verified() {
 }
 
 #[test]
+fn a_batch_is_authorized_from_the_height_its_chain_sets() {
+    const EARLY: Option<&str> = Some(seth_evm_tx::BEFORE_BATCHES);
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (me, other) = (address(&owner), address(&classical(2)));
+    let encode = |txs: &[PqAuthTx]| txs.iter().map(PqAuthTx::encode).collect::<Vec<_>>();
+    for h_batch in [None, Some(13)] {
+        // A block has room for the signatures of a binding: more than one
+        // transfer's, less than a batch's and a transfer's.
+        let bind = Bind::own(&owner, 0, &key, 10).tx();
+        let mut chain = Chain::with(&Sequential, |params| {
+            params.max_auth_bytes_per_block = Tx::decode(&bind).unwrap().auth_bytes();
+        });
+        chain.h_batch = h_batch;
+        assert_eq!(chain.run(bind), Ran::Ok);
+        assert_eq!(chain.run(pq_transfer(me, &key, None, 1, other)), Ran::Ok);
+        // Below the height a batch is refused with nothing verified, so the
+        // transfer after it has the room: a transaction on its own does not
+        // wait for the height.
+        assert_eq!(chain.height, 12);
+        let txs = [
+            encode(&pq_batch(me, &key, 2, 2, other)),
+            vec![pq_transfer(me, &key, None, 2, other)],
+        ]
+        .concat();
+        assert_eq!(
+            refused(&txs, &chain.block(txs.clone())),
+            [EARLY, EARLY, None]
+        );
+        assert_eq!(chain.height, 13);
+        let txs = encode(&pq_batch(me, &key, 3, 2, other));
+        let want = if h_batch.is_some() { None } else { EARLY };
+        assert_eq!(refused(&txs, &chain.block(txs.clone())), [want; 2]);
+    }
+}
+
+#[test]
 fn a_chain_sip5_is_not_active_on_has_no_transaction_of_its_types() {
     let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
     let (me, other) = (address(&owner), address(&classical(2)));
@@ -2017,8 +2077,8 @@ fn a_chain_sip5_is_not_active_on_has_no_transaction_of_its_types() {
         txs.extend(pq_batch(me, &key, 2, 2, other).iter().map(PqAuthTx::encode));
         txs
     };
-    let user = [(address(&classical(4)), 0)];
-    let relayed = || relay(me, &key, 0, calls(&user, other), &[0]);
+    let users = [4, 5].map(|byte| (address(&classical(byte)), 0));
+    let relayed = || relay(me, &key, 0, calls(&users, other), &[0; 2]);
     for tx in txs().into_iter().chain(relayed()) {
         let mut chain = Chain::new();
         chain.state = FlatState::new();

@@ -1655,6 +1655,7 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
     let chain = ChainSpec {
         chain_id,
         spec: SpecId::AMSTERDAM,
+        h_batch: None,
     };
 
     let mut state = FlatState::new();
@@ -2031,6 +2032,54 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
     Ok(())
 }
 
+/// A chapter 05 transaction: whether it decodes, and what a decoded one
+/// signs and is charged for.
+fn check_pq_transaction(case: &Value) -> Result<(), String> {
+    use seth_sip5::tx::Tx;
+    let raw = hex::decode(case["input"]["encoding"].as_str().ok_or("encoding")?)
+        .map_err(|e| e.to_string())?;
+    let (tx, want) = (Tx::decode(&raw), &case["output"]);
+    if let Some(valid) = want["valid"].as_bool() {
+        return (tx.is_ok() == valid)
+            .then_some(())
+            .ok_or(format!("decodes: {}", tx.is_ok()));
+    }
+    let tx = tx.map_err(|e| e.to_string())?;
+    let mut got = serde_json::Map::new();
+    let mut put = |key: &str, hash: alloy_primitives::B256| {
+        got.insert(key.into(), hex::encode(hash).into());
+    };
+    let (surcharge, tuples) = match &tx {
+        Tx::Auth(tx) => {
+            put("message", tx.message());
+            let tuples: Vec<_> = tx.pq_tuples().map(|t| hex::encode(t.message())).collect();
+            (Some(tx.surcharge()), tuples)
+        }
+        Tx::SetKey(tx) => {
+            put("message", tx.message());
+            put("pop_message", tx.pop_message());
+            if want.get("binding_message").is_some() {
+                put("binding_message", tx.binding_message());
+            }
+            (None, Vec::new())
+        }
+        Tx::Create(tx) => {
+            put("message", tx.message());
+            put("pop_message", tx.pop_message());
+            (None, Vec::new())
+        }
+    };
+    got.insert("auth_bytes".into(), tx.auth_bytes().into());
+    if let Some(surcharge) = surcharge {
+        got.insert("surcharge".into(), surcharge.into());
+    }
+    if !tuples.is_empty() {
+        got.insert("authorization_messages".into(), tuples.into());
+    }
+    let got = Value::Object(got);
+    (&got == want).then_some(()).ok_or(format!("got {got}"))
+}
+
 #[test]
 fn vectors() {
     let vectors = specs_dir().join("vectors");
@@ -2082,6 +2131,7 @@ fn vectors() {
                 "03" if stem == "03-node-config" => check_node_config(case),
                 "03" if stem == "03-staking-rules" => check_staking_rules(case),
                 "03" if stem == "03-staking" => check_staking(case),
+                "05" if stem == "05-pq-transactions" => check_pq_transaction(case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };
             if let Err(error) = result {

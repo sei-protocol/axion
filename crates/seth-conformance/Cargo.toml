@@ -20,6 +20,7 @@ seth-giga = { path = "../seth-giga" }
 seth-gov = { path = "../seth-gov" }
 seth-lthash = { path = "../seth-lthash" }
 seth-p2p = { path = "../seth-p2p" }
+seth-sip5 = { path = "../seth-sip5" }
 prost = "=0.13.5"
 
 [lints]

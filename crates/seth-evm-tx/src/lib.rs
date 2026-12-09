@@ -414,6 +414,15 @@ impl Checked<'_> {
     }
 }
 
+/// Why a batch below the height that authorizes batches is refused.
+pub const BEFORE_BATCHES: &str = "a batch before batches are authorized";
+
+/// Whether a batch is authorized at `height`: from `h_batch` on, and never
+/// on a chain that sets none.
+pub fn batches_at(h_batch: Option<u64>, height: u64) -> bool {
+    h_batch.is_some_and(|h_batch| height >= h_batch)
+}
+
 /// The first nonce and the count of the batch `tx` belongs to, if it
 /// belongs to one. The pair of a sender's own batch groups a block's
 /// transactions and names no one batch: a batch and a shorter one replacing
@@ -996,6 +1005,24 @@ mod tests {
         let decoded = decode(&raw).expect("decode");
         assert_eq!(recipient(&raw), decoded.to());
         (raw, decoded)
+    }
+
+    #[test]
+    fn a_batch_is_authorized_from_h_batch_on() {
+        for (h_batch, height, authorized) in [
+            (None, 0, false),
+            (None, u64::MAX, false),
+            (Some(0), 0, true),
+            (Some(9), 8, false),
+            (Some(9), 9, true),
+            (Some(9), 10, true),
+        ] {
+            assert_eq!(
+                batches_at(h_batch, height),
+                authorized,
+                "{h_batch:?} at {height}"
+            );
+        }
     }
 
     #[test]

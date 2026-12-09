@@ -4702,6 +4702,7 @@ dependencies = [
  "seth-lthash",
  "seth-ordering",
  "seth-p2p",
+ "seth-sip5",
  "seth-state-layout",
  "seth-types",
 ]

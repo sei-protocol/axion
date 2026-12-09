@@ -718,6 +718,10 @@ impl Gate {
                 if tx.pq.is_some() {
                     return Err(format!("{:?}", unsupported_type(0, &tx)));
                 }
+            } else if seth_evm_tx::batch_of(&tx).is_some()
+                && !seth_evm_tx::batches_at(self.evm.h_batch, view.next)
+            {
+                return Err(format!("unauthorized: {}", seth_evm_tx::BEFORE_BATCHES));
             } else if tx.pq.is_some() || (tx.nonce() == nonce && balance >= cost) {
                 seth_evm_tx::authorize(&tx, params, view.next, |slot| view.registry(slot))
                     .map_err(|_| "reading the state database")?
@@ -798,6 +802,9 @@ impl Gate {
             let params = view.params().map_err(read)?;
             if *params == Params::inactive() {
                 return Err(format!("{:?}", unsupported_type(0, &txs[0])));
+            }
+            if !seth_evm_tx::batches_at(self.evm.h_batch, view.next) {
+                return Err(format!("unauthorized: {}", seth_evm_tx::BEFORE_BATCHES));
             }
             seth_evm_tx::authorize_batch(&txs, params, view.next, |slot| view.registry(slot))
                 .map_err(read)?
@@ -886,6 +893,9 @@ impl Gate {
             let params = view.params().map_err(read)?;
             if *params == Params::inactive() {
                 return Err(format!("{:?}", unsupported_type(0, first)));
+            }
+            if !seth_evm_tx::batches_at(self.evm.h_batch, view.next) {
+                return Err(format!("unauthorized: {}", seth_evm_tx::BEFORE_BATCHES));
             }
             seth_evm_tx::authorize_batch(&txs, params, view.next, |slot| view.registry(slot))
                 .map_err(read)?

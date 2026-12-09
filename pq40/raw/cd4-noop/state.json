@@ -14,13 +14,19 @@
   ],
   "71000": [
    false
+  ],
+  "63000": [
+   true,
+   true,
+   true
   ]
  },
- "cells": 5,
- "done": false,
+ "cells": 6,
+ "done": true,
  "steady_knee": 112000,
  "floor": 45000,
  "shape": "1:2.5,8:0.25,3:2.5",
  "pass_rule": "drained",
- "rate": 71000
+ "rate": 63000,
+ "burst_rate": 63000
 }

@@ -1927,7 +1927,10 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
                             .get("delegate_call")
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
-                        call_code: false,
+                        call_code: qin
+                            .get("call_code")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                         env: &env,
                     };
                     let mut native = FlatNative::new(&mut state);

@@ -5,3 +5,5 @@
 - b80-transfer 100k stall (road 5155): same signature: 30x "no road for a minute" from v-0, 11x from v-1 in preserved logs.
 - Inference: liveness depends on the single validator an executor follows; one validator missing a lane block stalls >1/3 of executors for 60 s and thus the whole committee. Seth is not a listed Immunefi asset -> NOT WITHIN.
 - Evidence: pq40/raw/unb-erc20/logs/
+- unb-clob-c3 28k repeat 2 (06:02 UTC, included 9,329/s): same signature. Snapshot 060203: 23 executors at next_road 1626, 18 at 1634; 39 validators room=0, app_road 1626; v-1 unserved_roads=8; 23 validators logged "no road for a minute" from v-1. Evidence: pq40/raw/unb-clob/logs/.
+- Inference: v-1 is the second peer in every list, so after v-0 refuses at start ~23 executors read from it; its serve egress to 23 readers may be what delays its own lane-block fetch. Not proven.

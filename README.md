@@ -216,9 +216,9 @@ cd fuzz && cargo +nightly fuzz run evm_tx_decode -- -max_total_time=30
 
 ## Benchmarks
 
-Both early benchmarks used Seth `dd80706b`. In the [offline benchmark](docs/ARCHITECTURE.md#offline-ceiling), Seth executed a median of 80,401 transfers a second on 8 vCPUs with Block-STM. In the [four-validator limits test](docs/ARCHITECTURE.md#limits), on 64-vCPU Graviton nodes, each validator included up to 206.8k transfer-noop transactions a second.
+Both early benchmarks used Seth [`dd80706b`](https://github.com/sei-protocol/seth/commit/dd80706b02fbfe424732cec6af3ed95d715e4d58). In the [offline benchmark](docs/ARCHITECTURE.md#offline-ceiling), Seth executed a median of 80,401 transfers a second on 8 vCPUs with Block-STM. In the [four-validator limits test](docs/ARCHITECTURE.md#limits), on 64-vCPU Graviton nodes, each validator included up to 206.8k transfer-noop transactions a second.
 
-See the [40-validator PQ benchmarks](docs/ARCHITECTURE.md#40-validator-pq-benchmarks) for classical and ML-DSA-65 results on Seth build `152a8e27` from the PQ stack, not `main`.
+See the [40-validator PQ benchmarks](docs/ARCHITECTURE.md#40-validator-pq-benchmarks) for classical and ML-DSA-65 results on Seth build [`152a8e27`](https://github.com/sei-protocol/seth/commit/152a8e27001a9b92cab61fb5ff0b93be5ccece10) from the PQ stack, not `main`.
 
 To measure the offline ceiling yourself, make inputs with [sei-load](https://github.com/sei-protocol/sei-load) and give them to the `ceiling` example:
 

@@ -101,7 +101,7 @@ Seth's validators hold up to 4096 MiB of served roads by default, and its follow
 
 At the [limits](#limits), Seth's validators include more than seid's on transfer-noop and CLOB zipfian, and the two match on transfer. On ERC20, Seth's validators hold 146k to 153k, while seid falls from 125k as its RPC node's volume fills, so that comparison may be storage-bound. Seth's follower falls behind first.
 
-The [40-validator PQ benchmarks](#40-validator-pq-benchmarks) ran on Seth `152a8e27` with different hardware, load and pass criteria, and did not run seid. They do not replace the four-validator comparison.
+The [40-validator PQ benchmarks](#40-validator-pq-benchmarks) ran on Seth [`152a8e27`](https://github.com/sei-protocol/seth/commit/152a8e27001a9b92cab61fb5ff0b93be5ccece10) with different hardware, load and pass criteria, and did not run seid. They do not replace the four-validator comparison.
 
 ## Measurements
 
@@ -124,7 +124,7 @@ go run ./cmd/offline-inputs -kind transfer -senders 20000 -out ceil/transfer    
 cargo run --release -p seth-giga --example ceiling -- ceil/transfer,ceil/erc20-transfer,ceil/clob 2000 8
 ```
 
-Seth `dd80706b`: nine rounds, 2,000 transactions a road, 8 threads, Block-STM:
+Seth [`dd80706b`](https://github.com/sei-protocol/seth/commit/dd80706b02fbfe424732cec6af3ed95d715e4d58): nine rounds, 2,000 transactions a road, 8 threads, Block-STM:
 
 | Workload | Gas/tx | Median tx/s | Range |
 | --- | --- | --- | --- |
@@ -227,7 +227,7 @@ Seth prunes its validators' stores, so they stayed between 35 and 43 GB after tr
 
 ### 40-validator PQ benchmarks
 
-All results in this subsection were measured on Seth [`152a8e27`](https://github.com/sei-protocol/seth/commit/152a8e27001a9b92cab61fb5ff0b93be5ccece10), a build of the [PQ stack](https://github.com/sei-protocol/seth/pull/370) and the changes stacked on top of it, not `main`. See the [raw benchmark data](https://github.com/sei-protocol/seth/tree/de99b70f2438e0034f9b485e97015e6c615a31fe/pq40/raw) at `de99b70f`.
+All results in this subsection were measured on Seth [`152a8e27`](https://github.com/sei-protocol/seth/commit/152a8e27001a9b92cab61fb5ff0b93be5ccece10), a build of the [PQ stack](https://github.com/sei-protocol/seth/pull/370) and the changes stacked on top of it, not `main`. See the [raw benchmark data](https://github.com/sei-protocol/seth/tree/de99b70f2438e0034f9b485e97015e6c615a31fe/pq40/raw) at [`de99b70f`](https://github.com/sei-protocol/seth/commit/de99b70f2438e0034f9b485e97015e6c615a31fe).
 
 | Item | Value |
 | --- | --- |
@@ -266,10 +266,10 @@ Committee signing and verification used about 0.15 cores per validator in each P
 
 ### 25-validator transport comparison
 
-No-op load in Harbor, with one 32-vCPU c7i.8xlarge per validator. Bandwidth is writes to peer sockets after framing on the first validator; CPU is summed over validators. See the [transport report](https://github.com/sei-protocol/seth/blob/8a4d9c41c520b16d662fa18d53837155f02c7907/pq-transport.md) and [raw 25-validator runs](https://github.com/sei-protocol/seth/tree/8a4d9c41c520b16d662fa18d53837155f02c7907/pq-transport/raw/harbor/pq25) at `8a4d9c41`.
+No-op load in Harbor, with one 32-vCPU c7i.8xlarge per validator. Bandwidth is writes to peer sockets after framing on the first validator; CPU is summed over validators. See the [transport report](https://github.com/sei-protocol/seth/blob/8a4d9c41c520b16d662fa18d53837155f02c7907/pq-transport.md) and [raw 25-validator runs](https://github.com/sei-protocol/seth/tree/8a4d9c41c520b16d662fa18d53837155f02c7907/pq-transport/raw/harbor/pq25) at [`8a4d9c41`](https://github.com/sei-protocol/seth/commit/8a4d9c41c520b16d662fa18d53837155f02c7907).
 
 | Committee and offered load | Comparison (Seth builds) | MB/s per validator | Validator cores | Inclusion latency |
 | --- | --- | --- | --- | --- |
-| Ed25519, 5k tx/s | SecretConnection (`dbf056d`) to TLS (`852c000`) | 28.1 to 5.0 | | p50 / p99: 213 / 452 ms to 260 / 475 ms |
-| ML-DSA-65, 2k tx/s | SecretConnection to TLS (both `dbf056d`) | 22.9 to 20.3 | 23.6 to 20.0 | |
-| Ed25519, 5k tx/s | TLS, lane votes to all (`852c000`) to lane votes to owner (`14c4615`) | 5.0 to 2.8 | 55.1 to 26.1 | p50: 260 to 267 ms |
+| Ed25519, 5k tx/s | SecretConnection ([`dbf056d`](https://github.com/sei-protocol/seth/commit/dbf056d23a28a457524f5ba205f1687438571277)) to TLS ([`852c000`](https://github.com/sei-protocol/seth/commit/852c0001d604cb827cbeb2fa67df4e8dffc41919)) | 28.1 to 5.0 | | p50 / p99: 213 / 452 ms to 260 / 475 ms |
+| ML-DSA-65, 2k tx/s | SecretConnection to TLS (both [`dbf056d`](https://github.com/sei-protocol/seth/commit/dbf056d23a28a457524f5ba205f1687438571277)) | 22.9 to 20.3 | 23.6 to 20.0 | |
+| Ed25519, 5k tx/s | TLS, lane votes to all ([`852c000`](https://github.com/sei-protocol/seth/commit/852c0001d604cb827cbeb2fa67df4e8dffc41919)) to lane votes to owner ([`14c4615`](https://github.com/sei-protocol/seth/commit/14c46158ffe08090e81cf6ffee34e4567e44a5df)) | 5.0 to 2.8 | 55.1 to 26.1 | p50: 260 to 267 ms |

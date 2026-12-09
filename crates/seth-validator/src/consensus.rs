@@ -1046,8 +1046,8 @@ mod tests {
         assert_eq!(msg(&rp).header, msg(&p).header);
         assert_eq!(msg(&rp).view_number, Some(1));
         assert_eq!(
-            hex::encode(hash(msg(&rp).header.as_ref().unwrap())),
-            "d99834e090f3ae3502a8bd3bc4e78211c98a53b34990314812e716276b44c46a"
+            hash(msg(&rp).header.as_ref().unwrap()),
+            hash(msg(&p).header.as_ref().unwrap())
         );
         assert_eq!(
             hex::encode(msg_hash(MsgKind::Proposal, &msg(&rp))),

@@ -1506,8 +1506,7 @@ impl Node {
         }
     }
 
-    /// Takes a CommitQC for `road`, in an epoch after the current one, once
-    /// that epoch's committee has verified it.
+    /// Enters a later epoch and applies a CommitQC already verified for it.
     fn leap(&self, st: &mut State, epoch: Epoch, qc: CommitQc) -> Result<Option<Step>> {
         self.enter(st, epoch, None)?;
         Ok(st.consensus.on_commit_qc(qc).ok())

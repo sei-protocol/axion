@@ -13,6 +13,7 @@ libfuzzer-sys = "=0.4.10"
 prost = "=0.13.5"
 seth-evm-tx = { path = "../crates/seth-evm-tx" }
 seth-p2p = { path = "../crates/seth-p2p" }
+seth-rpc = { path = "../crates/seth-rpc", features = ["fuzzing"] }
 seth-state-layout = { path = "../crates/seth-state-layout" }
 seth-validator = { path = "../crates/seth-validator" }
 serde_json = "=1.0.157"

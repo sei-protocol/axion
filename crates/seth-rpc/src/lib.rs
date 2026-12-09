@@ -1545,6 +1545,29 @@ fn call_tx(node: &dyn Chain, call: &Value) -> Result<TxEnv, ErrorObjectOwned> {
     })
 }
 
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn fuzz_params(data: &[u8]) {
+    let Ok(Value::Array(params)) = serde_json::from_slice(data) else {
+        return;
+    };
+    for param in &params {
+        let _ = address(param);
+        let _ = u64_quantity(param);
+        let _ = overrides(Some(param));
+        for field in ["from", "to", "address"] {
+            if let Some(value) = param.get(field) {
+                let _ = address(value);
+            }
+        }
+        for field in ["gas", "blockNumber"] {
+            if let Some(value) = param.get(field) {
+                let _ = u64_quantity(value);
+            }
+        }
+    }
+}
+
 /// The price a call pays per gas with no base fee: `gasPrice`, or the
 /// priority fee capped by the fee cap.
 fn call_gas_price(call: &Value) -> Result<u128, ErrorObjectOwned> {

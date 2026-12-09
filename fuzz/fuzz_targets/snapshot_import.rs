@@ -17,7 +17,7 @@ struct Row {
     value: Vec<u8>,
 }
 
-fn archive(input: Snapshot) -> Vec<u8> {
+fn archive(input: Snapshot) -> (Vec<u8>, Vec<Row>) {
     let mut rows = input.rows;
     rows.truncate(32);
     for row in &mut rows {
@@ -29,7 +29,7 @@ fn archive(input: Snapshot) -> Vec<u8> {
     let row_count = rows.len();
 
     let mut chunk = Vec::new();
-    for row in rows {
+    for row in &rows {
         put_uvarint(&mut chunk, row.key.len() as u64);
         chunk.extend_from_slice(&row.key);
         put_uvarint(&mut chunk, row.value.len() as u64);
@@ -54,7 +54,7 @@ fn archive(input: Snapshot) -> Vec<u8> {
         append(&mut tar, chunk_name(0).as_bytes(), &chunk);
         tar.finish().unwrap();
     }
-    compressed.finish().unwrap()
+    (compressed.finish().unwrap(), rows)
 }
 
 fn append(tar: &mut tar::Builder<&mut zstd::Encoder<'_, Vec<u8>>>, name: &[u8], data: &[u8]) {
@@ -66,19 +66,26 @@ fn append(tar: &mut tar::Builder<&mut zstd::Encoder<'_, Vec<u8>>>, name: &[u8], 
 }
 
 fuzz_target!(|input: Snapshot| {
-    let data = archive(input);
+    let (data, rows) = archive(input);
     let decoder = zstd::stream::read::Decoder::new(Cursor::new(data)).unwrap();
     let mut archive = tar::Archive::new(decoder);
-    for mut entry in archive.entries().unwrap().flatten() {
-        let mut file = Vec::new();
-        if entry.read_to_end(&mut file).is_err() {
-            continue;
-        }
-        if entry.path_bytes().as_ref() == b"manifest.json" {
-            drop(Manifest::parse(&file));
-        } else {
-            let (mut chunk, mut rows) = (&file[..], RowReader::default());
-            while !chunk.is_empty() && rows.row(&mut chunk).is_ok() {}
-        }
+    let mut entries = archive.entries().unwrap();
+    let mut manifest = entries.next().unwrap().unwrap();
+    assert_eq!(manifest.path_bytes().as_ref(), b"manifest.json");
+    let mut file = Vec::new();
+    manifest.read_to_end(&mut file).unwrap();
+    let manifest = Manifest::parse(&file).unwrap();
+    assert_eq!(manifest.row_count, rows.len() as u64);
+
+    let mut entry = entries.next().unwrap().unwrap();
+    assert_eq!(entry.path_bytes().as_ref(), chunk_name(0).as_bytes());
+    file.clear();
+    entry.read_to_end(&mut file).unwrap();
+    assert_eq!(manifest.state_bytes, file.len() as u64);
+    let (mut chunk, mut reader) = (&file[..], RowReader::default());
+    for row in rows {
+        assert_eq!(reader.row(&mut chunk).unwrap(), (row.key, row.value));
     }
+    assert!(chunk.is_empty());
+    assert!(entries.next().is_none());
 });

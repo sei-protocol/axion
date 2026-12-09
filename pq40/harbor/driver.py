@@ -178,7 +178,14 @@ def search(cfg, workload):
     def cell(rates, stop, prof=()):
         st['cells'] += 1
         name = f'{key}-c{st["cells"]}'
-        record(run_cell(cfg, workload, name, rates, stop, prof))
+        steps = run_cell(cfg, workload, name, rates, stop, prof)
+        record(steps)
+        # A cell that ends before a failing step crashed in the next one.
+        if len(steps) < len(rates) and (not steps or passes(steps[-1])):
+            rate = rates[len(steps)]
+            st['runs'].setdefault(str(rate), []).append(False)
+            st.setdefault('crashed', []).append([name, rate]); save()
+            log('CRASHED STEP', name, rate)
     cap = CAP.get(cfg, 10**9)
     if not st['runs']:
         cell([r for r in LADDER if r <= cap], True)

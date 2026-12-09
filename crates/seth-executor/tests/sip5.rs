@@ -2208,6 +2208,54 @@ fn a_bound_key_delegates_its_account_after_the_cutoff() {
 }
 
 #[test]
+fn a_relayed_transaction_carries_a_tuple_a_bound_key_signs() {
+    use tx::Authorization::Pq;
+    for engine in engines() {
+        let mut chain = Chain::on(engine);
+        let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+        let (relayer, other) = (address(&owner), address(&classical(9)));
+        let code = Address::repeat_byte(0x11);
+        assert_eq!(
+            chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+            Ran::Ok
+        );
+        let users: Vec<SigningKey> = (2..4).map(classical).collect();
+        let far = chain.height + 100;
+        for user in &users {
+            assert_eq!(
+                chain.run(grant(user, 0, leave(relayer, far, other))),
+                Ran::Ok
+            );
+        }
+        let batch = |id, tuple: PqTuple| {
+            let senders: Vec<_> = users.iter().map(|user| (address(user), 1)).collect();
+            let mut members = calls(&senders, other);
+            let (plain, bytes) = (members[1].surcharge(), members[1].auth_bytes());
+            members[1].authorization_list = vec![Pq(tuple)];
+            // The member pays for its tuple's bytes, verification and
+            // binding read, and no other member does.
+            let own = seth_sip5::gas::AUTH_BYTE * (members[1].auth_bytes() - bytes)
+                + seth_sip5::gas::verify(ML_DSA_87)
+                + seth_sip5::gas::BINDING_READ;
+            assert_eq!(members[1].surcharge(), plain + own);
+            assert_eq!(members[0].surcharge(), plain);
+            members[1].fees.gas_limit = 1_000_000;
+            relay(relayer, &key, id, members, &[1; 2])
+        };
+        // A tuple another key signs refuses the whole batch.
+        let mut forged = pq_tuple(relayer, &pq(ML_DSA_87, 7), 1, code);
+        let txs = batch(0, forged.clone());
+        assert_eq!(ran(&txs, &chain.block(txs.clone())), [false; 2]);
+        assert_eq!(delegate(&chain, relayer), None);
+        forged = pq_tuple(relayer, &key, 1, code);
+        let txs = batch(1, forged);
+        assert_eq!(ran(&txs, &chain.block(txs.clone())), [true; 2]);
+        assert_eq!(delegate(&chain, relayer), Some(code));
+        assert_eq!(chain.state.nonce(&relayer.into_array()).unwrap(), 2);
+    }
+}
+
+#[test]
 fn a_tuple_its_authority_may_not_sign_refuses_its_transaction() {
     use tx::Authorization::{Classical, Pq};
     const SIGNATURE: Option<&str> = Some("an authorization's signature does not verify");

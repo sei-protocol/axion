@@ -70,12 +70,12 @@ jobs:
     env:
       RUST_TOOLCHAIN: '1.100.1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: review/tree
           persist-credentials: false
       - id: cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             review/tree/target

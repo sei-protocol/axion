@@ -1,0 +1,14 @@
+{
+ "runs": {
+  "48000": [
+   true,
+   true,
+   false
+  ]
+ },
+ "cells": 1,
+ "done": false,
+ "lan_knee": 48000,
+ "floor": 24000,
+ "rate": 48000
+}

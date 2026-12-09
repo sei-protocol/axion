@@ -1,0 +1,35 @@
+[
+ {
+  "step": 0,
+  "window": [
+   1796847517.4399614,
+   1796847662.7885945
+  ],
+  "stall": false,
+  "executors_no_road_for_a_minute": 0,
+  "validators_missing_lane_block": [],
+  "snapshots": []
+ },
+ {
+  "step": 1,
+  "window": [
+   1796847662.7885945,
+   1796847810.9519897
+  ],
+  "stall": false,
+  "executors_no_road_for_a_minute": 0,
+  "validators_missing_lane_block": [],
+  "snapshots": []
+ },
+ {
+  "step": 2,
+  "window": [
+   1796847810.9519897,
+   1796847945.9519897
+  ],
+  "stall": false,
+  "executors_no_road_for_a_minute": 0,
+  "validators_missing_lane_block": [],
+  "snapshots": []
+ }
+]

@@ -2460,6 +2460,7 @@ mod tests {
 
     const TEST_NATIVE: Address = Address::new([0x42; 20]);
     const MISSING: Address = Address::new([0x43; 20]);
+    const STORED: Address = Address::new([0x44; 20]);
 
     type Probe = Box<dyn Fn() + Sync + Send>;
 
@@ -2484,8 +2485,12 @@ mod tests {
 
         fn run(&self, _: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
             self.0.lock().unwrap().as_ref().unwrap()();
-            NativeOutcome::Return(Bytes::copy_from_slice(
-                &state.balance(MISSING).to_be_bytes::<32>(),
+            NativeOutcome::Return(Bytes::from(
+                [
+                    state.balance(MISSING).to_be_bytes::<32>(),
+                    state.balance(STORED).to_be_bytes::<32>(),
+                ]
+                .concat(),
             ))
         }
     }
@@ -2605,10 +2610,30 @@ mod tests {
                 .try_write()
                 .expect("simulation holds the chain lock");
             chain.number += 1;
+            let height = chain.number;
+            chain
+                .state
+                .apply(
+                    height,
+                    &[seth_state_layout::flat::Write {
+                        key: seth_state_layout::balance_key(&STORED.into_array()).to_vec(),
+                        value: Some(U256::from(height).to_be_bytes::<32>().to_vec()),
+                    }],
+                )
+                .unwrap();
         }));
         let output = eth_call(&rpc, &[json!({"to": format!("{TEST_NATIVE:#x}")})]).unwrap();
         assert_eq!(rpc.chain().number, 2, "the first run must retry");
-        assert_eq!(output, data(&U256::from(2).to_be_bytes::<32>()));
+        assert_eq!(
+            output,
+            data(
+                &[
+                    U256::from(2).to_be_bytes::<32>(),
+                    U256::ONE.to_be_bytes::<32>(),
+                ]
+                .concat()
+            )
+        );
     }
 
     #[test]

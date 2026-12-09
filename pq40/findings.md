@@ -24,3 +24,9 @@
 ## Follow-up reruns (measured)
 - Unbatched noop 24k, 3 more repeats (x-unb-noop-24k): 23,939 / 23,928 / 23,873 tx/s, p99 666 / 654 / 739 ms, all pass. With the matrix's 2 passes and 1 p99 fail (2.14 s), 24k passes 5 of 6, so the strict knee stays 22k.
 - b80 transfer 100k (x-b80-transfer-100k): 98,595 tx/s (98.6%), p99 1.12 s, 302 roads/min. Fails on included only; the 60 s stall of the matrix run did not repeat.
+
+## bm4-noop-c1 100k: the fixed-peer road-fetch stall again (measured)
+
+Step 100k of the first bmodel noop cell included 29,570 tx/s; roads 3982 to 4168 in 120 s (93/min); 4.7M RPC refusals ("1000 transactions not yet executed", then "bad nonce") behind the stall. The metrics of all 41 nodes at 11:50:22 (`pq40/raw/bm4-noop/stall/115022-road4162.prom.gz`): every validator at consensus road 4168 and app road 4163; v-1 held back 6 roads (112 MB, `seth_validator_unserved_roads`), as did v-2 (14), v-9 (14) and v-27 (15). The executors that read from v-1 (25 of 40, from each node's "no road for a minute" line) waited at next road 4163, so only the 14 reading from v-0 and one reading from v-2 could vote an AppQC past 4162, under the quorum of 27; consensus timed out views at road 4169 with no proposal. At 11:50:51 the executors moved to the next validator and roads resumed.
+
+bm4-noop-c2, second 80k repeat (included 51,444 tx/s, p99 1.20 s): the same stall. Metrics at 11:59:38 (`pq40/raw/bm4-noop/stall/115938-road1466.prom.gz`): consensus road 1466 and app road 1460 on all 40 validators; v-0 held back 7 roads; 20 executors waited at next road 1460 and 21 had moved on to 1467, under the quorum of 27.

@@ -296,8 +296,25 @@ impl Net {
             vec![address, json!("latest")],
         )
         .await?;
+        let nonce = quantity(&nonce);
+        if nonce > 0 {
+            // Another loader on this network has deployed it already.
+            let shared = deployer.address.create(0);
+            let code = call(
+                &self.follower.rpc,
+                "eth_getCode",
+                vec![json!(format!("{shared:#x}")), json!("latest")],
+            )
+            .await?;
+            return match code.as_str() {
+                Some(code) if code.len() > 2 => Ok(shared),
+                _ => Err(format!(
+                    "the deployer has sent {nonce} transactions but made no contract"
+                )),
+            };
+        }
         let raw = deployer.sign(&Call {
-            nonce: quantity(&nonce),
+            nonce,
             to: TxKind::Create,
             value: U256::ZERO,
             data: code.into(),
@@ -306,12 +323,16 @@ impl Net {
         });
         let owner = &self.validators[self.owner(deployer.address)].rpc;
         // A validator that has only just started refuses until its view of
-        // the state holds the genesis.
+        // the state holds the genesis. Loaders split over one network all
+        // send the same deployment, and share the contract it makes.
         let mut tries = 0;
         let hash = loop {
-            let raw = json!(format!("0x{}", hex::encode(&raw)));
-            match call(owner, "eth_sendRawTransaction", vec![raw]).await {
+            let tx = json!(format!("0x{}", hex::encode(&raw)));
+            match call(owner, "eth_sendRawTransaction", vec![tx]).await {
                 Ok(hash) => break hash,
+                Err(why) if why.contains("already known") => {
+                    break json!(format!("{:#x}", tx_hash(&raw)))
+                }
                 Err(why) if tries == 60 => return Err(why),
                 Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
             }

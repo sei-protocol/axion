@@ -107,6 +107,7 @@ pub fn evm_only_input(input: &Value) -> Result<(FlatState, OrderedBlock, ChainSp
             Some(other) => return Err(format!("unsupported fork {other}")),
             None => return Err("fork missing".to_owned()),
         },
+        h_batch: input["h_batch"].as_u64(),
     };
     Ok((state, block, chain))
 }

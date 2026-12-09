@@ -1655,6 +1655,7 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
     let chain = ChainSpec {
         chain_id,
         spec: SpecId::AMSTERDAM,
+        h_batch: None,
     };
 
     let mut state = FlatState::new();

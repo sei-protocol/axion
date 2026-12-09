@@ -18,11 +18,13 @@
   "112000": [
    true,
    true,
+   true,
    true
   ]
  },
- "cells": 3,
+ "cells": 4,
  "done": true,
  "knee": 112000,
- "first_fail": 125000
+ "first_fail": 125000,
+ "prof_cell": "cls4-noop-c4"
 }

@@ -1,0 +1,13 @@
+[
+ {
+  "step": 0,
+  "window": [
+   1796833880.8081398,
+   1796834015.8081398
+  ],
+  "stall": false,
+  "executors_no_road_for_a_minute": 0,
+  "validators_missing_lane_block": [],
+  "snapshots": []
+ }
+]

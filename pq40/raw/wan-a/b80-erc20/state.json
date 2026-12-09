@@ -1,0 +1,19 @@
+{
+ "runs": {
+  "80000": [
+   true,
+   false
+  ]
+ },
+ "cells": 1,
+ "done": false,
+ "lan_knee": 80000,
+ "floor": 40000,
+ "rate": 80000,
+ "crashed": [
+  [
+   "wan-a-b80-erc20-c1",
+   80000
+  ]
+ ]
+}

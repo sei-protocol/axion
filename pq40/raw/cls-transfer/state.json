@@ -13,12 +13,21 @@
    true
   ],
   "80000": [
+   true,
+   true,
    true
   ],
   "100000": [
    false
+  ],
+  "90000": [
+   true,
+   true,
+   true
   ]
  },
- "cells": 1,
- "done": false
+ "cells": 2,
+ "done": true,
+ "knee": 90000,
+ "first_fail": 100000
 }

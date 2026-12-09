@@ -2,11 +2,14 @@
  "runs": {
   "125000": [
    false
+  ],
+  "112000": [
+   false
   ]
  },
- "cells": 1,
+ "cells": 2,
  "done": false,
  "lan_knee": 125000,
  "floor": 62000,
- "rate": 125000
+ "rate": 112000
 }

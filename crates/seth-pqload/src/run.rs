@@ -9,7 +9,7 @@ use std::net::TcpStream;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alloy_primitives::{Address, Bytes, TxKind, B256, U256};
 use jsonrpsee::core::client::ClientT;
@@ -465,13 +465,25 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
     } = mix;
     let kept = flags.get("presigned").map(|dir| {
         format!(
-            "{dir}/{auth_name}-{name}-{target:x}-{max_fee}-{maker_share}-{maker_rate}-{batch_ms}-{relay_ms}"
+            "{dir}/{auth_name}-{name}-{target:x}-{max_fee}-{maker_share}-{maker_rate}-{batch_ms}-{relay_ms}{}",
+            flags.get("shape").map_or(String::new(), |s| format!("-{}", s.replace([':', ','], "_")))
         )
     });
     if let Some(dir) = flags.get("presigned") {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let stop_on_fail = optional("stop-on-fail")? != 0;
+    let shape = flags.get("shape").map_or(Ok(Vec::new()), |s| shape(s))?;
+    let sync = match flags.get("sync") {
+        Some(s) => {
+            let (dir, n) = s.split_once(':').ok_or("--sync is DIR:LOADERS")?;
+            Some((
+                dir.to_string(),
+                n.parse::<usize>().map_err(|_| "--sync is DIR:LOADERS")?,
+            ))
+        }
+        None => None,
+    };
     let mut steps = Vec::new();
     for (i, rate) in rates.iter().enumerate() {
         let accounts = first + i as u64 * per_step..first + (i as u64 + 1) * per_step;
@@ -481,6 +493,8 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
             max_fee,
             kept: kept.as_deref(),
             mix,
+            shape: &shape,
+            sync: sync.as_ref().map(|(dir, n)| (format!("{dir}/{i}"), *n)),
         };
         let step = step(&net, &workload, auth, accounts, load).await?;
         eprintln!("{name} {rate}/s: {step}");
@@ -501,6 +515,7 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
         "maker_rate": mix.maker_rate,
         "batch_ms": mix.batch_ms,
         "relay_ms": mix.relay_ms,
+        "shape": flags.get("shape"),
         "steps": steps,
         "saturation": saturation,
         "app_hash_agreement": agreed,
@@ -547,6 +562,130 @@ struct Load<'a> {
     /// The start of the path signed transactions are kept at, if they are.
     kept: Option<&'a str>,
     mix: Mix,
+    /// One cycle of the rate, as (seconds, multiple of `rate`) pieces that
+    /// average one; empty for a flat rate.
+    shape: &'a [(f64, f64)],
+    /// A directory and a count of loaders that start the step together.
+    sync: Option<(String, usize)>,
+}
+
+/// Waits until `loaders` loaders have marked `dir` ready, then until the
+/// same wall-clock cycle boundary for all of them.
+async fn start_together(dir: &str, loaders: usize, me: u64, cycle: f64) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::write(format!("{dir}/{me}"), b"").map_err(|e| e.to_string())?;
+    let last = loop {
+        let marks: Vec<SystemTime> = std::fs::read_dir(dir)
+            .map_err(|e| e.to_string())?
+            .filter_map(|e| e.ok()?.metadata().ok()?.modified().ok())
+            .collect();
+        if marks.len() >= loaders {
+            break marks
+                .into_iter()
+                .max()
+                .expect("marks")
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| e.to_string())?;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let cycle = if cycle > 0.0 { cycle } else { 1.0 };
+    let at = ((last.as_secs_f64() + 2.0) / cycle).ceil() * cycle;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?;
+    tokio::time::sleep(Duration::from_secs_f64((at - now.as_secs_f64()).max(0.0))).await;
+    Ok(())
+}
+
+/// The transactions sent and not yet seen in a block, every 100 ms of a
+/// step: its peak, per cycle of `shape` the least and the last, and every
+/// 100 ms, to add up loaders started together.
+fn backlog(
+    due: &[Duration],
+    included: &[(Instant, Duration)],
+    start: Instant,
+    shape: &[(f64, f64)],
+) -> Value {
+    const SLOT: f64 = 0.1;
+    let slot = |d: Duration| (d.as_secs_f64() / SLOT) as usize;
+    let seen: Vec<Duration> = included
+        .iter()
+        .map(|(at, _)| at.duration_since(start))
+        .collect();
+    let end = due.iter().chain(&seen).map(|d| slot(*d)).max().unwrap_or(0) + 1;
+    let mut delta = vec![0i64; end + 1];
+    due.iter().for_each(|d| delta[slot(*d)] += 1);
+    seen.iter().for_each(|d| delta[slot(*d)] -= 1);
+    let mut now = 0;
+    let series: Vec<i64> = delta
+        .iter()
+        .map(|d| {
+            now += d;
+            now
+        })
+        .collect();
+    let cycle: f64 = shape.iter().map(|p| p.0).sum();
+    let per = if cycle > 0.0 {
+        (cycle / SLOT).round() as usize
+    } else {
+        series.len()
+    };
+    let cycles: Vec<Value> = series
+        .chunks(per.max(1))
+        .map(|c| json!({ "min": c.iter().min(), "last": c.last() }))
+        .collect();
+    json!({
+        "max": series.iter().max(),
+        "max_at_secs": series.iter().enumerate().max_by_key(|(_, b)| **b).map(|(i, _)| i as f64 * SLOT),
+        "end": series.last(),
+        "cycle_secs": cycle,
+        "cycles": cycles,
+        "series": series,
+    })
+}
+
+/// Parses `--shape S:M,...`: a cycle of S seconds at M times the rate each.
+fn shape(s: &str) -> Result<Vec<(f64, f64)>, String> {
+    let bad = || format!("--shape {s} is not SECS:MULTIPLE,...");
+    let pieces: Vec<(f64, f64)> = s
+        .split(',')
+        .map(|piece| {
+            let (secs, times) = piece.split_once(':').ok_or_else(bad)?;
+            Ok((
+                secs.parse().map_err(|_| bad())?,
+                times.parse().map_err(|_| bad())?,
+            ))
+        })
+        .collect::<Result<_, String>>()?;
+    let secs: f64 = pieces.iter().map(|p| p.0).sum();
+    let carried: f64 = pieces.iter().map(|p| p.0 * p.1).sum();
+    if secs <= 0.0
+        || pieces.iter().any(|p| p.0 < 0.0 || p.1 < 0.0)
+        || (carried / secs - 1.0).abs() > 1e-9
+    {
+        return Err(format!("--shape {s} must average one"));
+    }
+    Ok(pieces)
+}
+
+/// When transaction `k` of a step at `rate` a second is made, under `shape`.
+fn made_at(k: usize, rate: u64, shape: &[(f64, f64)]) -> Duration {
+    let flat = k as f64 / rate as f64;
+    let cycle: f64 = shape.iter().map(|p| p.0).sum();
+    if shape.is_empty() {
+        return Duration::from_secs_f64(flat);
+    }
+    // A cycle carries `cycle` seconds of the flat rate's transactions.
+    let (mut at, mut left) = ((flat / cycle).floor() * cycle, flat % cycle);
+    for &(secs, times) in shape {
+        if left < secs * times {
+            return Duration::from_secs_f64(at + left / times);
+        }
+        left -= secs * times;
+        at += secs;
+    }
+    Duration::from_secs_f64(at)
 }
 
 /// Who sends a step's transactions.
@@ -682,7 +821,10 @@ async fn step(
         max_fee,
         kept,
         mix,
+        shape,
+        sync,
     } = load;
+    let me = accounts.start;
     let senders_from = accounts.start;
     let senders: Vec<Account> = accounts
         .into_par_iter()
@@ -719,7 +861,7 @@ async fn step(
         };
         who.push((sender, nonces[sender]));
         nonces[sender] += 1;
-        let at = Duration::from_secs_f64(k as f64 / rate as f64);
+        let at = made_at(k, rate, shape);
         created.push(at);
         // A maker's transactions of one window go under one signature, sent
         // when the window ends.
@@ -790,12 +932,20 @@ async fn step(
                 .map(|(raw, k)| (tx_hash(raw), *k)),
         );
     }
+    let mut due_of = vec![Duration::ZERO; total];
+    for unit in &units {
+        unit.txs.iter().for_each(|k| due_of[*k] = unit.due);
+    }
     let mut order: Vec<usize> = (0..units.len()).collect();
     order.sort_by_key(|i| units[*i].due);
     let units = Arc::new((units, signed));
 
     let refused = Arc::new(AtomicU64::new(0));
     let refusals = Arc::new(Mutex::new(Vec::<String>::new()));
+    if let Some((dir, loaders)) = &sync {
+        let cycle: f64 = shape.iter().map(|p| p.0).sum();
+        start_together(dir, *loaders, me, cycle).await?;
+    }
     let before = net.snapshot().await;
     let start = Instant::now();
     let window = Duration::from_secs(secs);
@@ -886,6 +1036,7 @@ async fn step(
     let in_window = included.iter().filter(|(at, _)| *at <= after.at).count();
     let mut latencies: Vec<Duration> = included.iter().map(|(_, took)| *took).collect();
     latencies.sort();
+    let backlog = backlog(&due_of, &included, start, shape);
 
     // A sample of receipts says whether the transactions did their work.
     let mut succeeded = 0;
@@ -984,7 +1135,45 @@ async fn step(
         "roads": [before.heads.0, after.heads.0],
         "follower_lag_blocks": [lag(&before), lag(&after)],
         "follower_keeps_up": lag(&after) <= lag(&before) + 5,
+        "backlog": backlog,
         "receipts_sampled": sample.len(),
         "receipts_succeeded": succeeded,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shaped_rate_follows_its_cycle() {
+        let cycle = shape("1:2.5,8:0.25,3:2.5").unwrap();
+        assert!(shape("1:3,8:0,3:3").is_ok());
+        assert!(shape("1:2,1:1").is_err());
+        // At 1,000 a second a cycle carries 12,000: 2,500 in its first
+        // second, 2,000 over the next eight and 7,500 in the last three.
+        let at = |k| made_at(k, 1_000, &cycle).as_secs_f64();
+        assert!((at(2_499) - 0.9996).abs() < 1e-6);
+        assert!((at(2_500) - 1.0).abs() < 1e-9);
+        assert!((at(4_499) - 8.996).abs() < 1e-6);
+        assert!((at(4_500) - 9.0).abs() < 1e-9);
+        assert!((at(12_000) - 12.0).abs() < 1e-9);
+        assert!((at(14_500) - 13.0).abs() < 1e-9);
+        assert_eq!(made_at(1_500, 1_000, &[]), Duration::from_millis(1_500));
+    }
+
+    #[test]
+    fn backlog_counts_sent_and_unseen() {
+        let start = Instant::now();
+        // The fourth is sent in the first cycle and never seen.
+        let due = [0.0, 0.05, 0.25, 0.95].map(Duration::from_secs_f64);
+        let seen =
+            [0.31, 0.36, 0.41].map(|at| (start + Duration::from_secs_f64(at), Duration::ZERO));
+        let b = backlog(&due, &seen, start, &[(0.5, 1.0), (0.5, 1.0)]);
+        assert_eq!(b["max"], 3);
+        assert_eq!(b["end"], 1);
+        assert_eq!(b["cycles"][0]["min"], 0);
+        assert_eq!(b["cycles"][0]["last"], 1);
+        assert_eq!(b["cycles"][1]["min"], 1);
+    }
 }

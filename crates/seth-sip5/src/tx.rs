@@ -301,6 +301,16 @@ fn optional(buf: &mut &[u8], len: usize, what: &'static str) -> Result<Bytes> {
     }
 }
 
+/// An absent classical signature, or the 65 bytes `y_parity || r || s` of
+/// one, with a parity of 0 or 1.
+fn classical(buf: &mut &[u8]) -> Result<Bytes> {
+    let signature = optional(buf, 65, "classical signature length")?;
+    if signature.first().is_some_and(|parity| *parity > 1) {
+        return Err(Error("classical signature parity"));
+    }
+    Ok(signature)
+}
+
 fn exact(buf: &mut &[u8], len: usize, what: &'static str) -> Result<Bytes> {
     let bytes = optional(buf, len, what)?;
     if bytes.is_empty() {
@@ -453,7 +463,7 @@ impl PqAuthTx {
             (optional(buf, 0, what)?, optional(buf, 0, what)?)
         } else {
             (
-                optional(buf, 65, "classical signature length")?,
+                classical(buf)?,
                 exact(buf, signature, "PQ signature length")?,
             )
         };
@@ -627,9 +637,9 @@ impl SetPqKeyTx {
         let (migration_nonce, activate_height, transition_mode) =
             (field(buf)?, field(buf)?, field(buf)?);
         let payer_alg_id: u8 = field(buf)?;
-        let payer_classical_signature = optional(buf, 65, "classical signature length")?;
+        let payer_classical_signature = classical(buf)?;
         let payer_pq_signature = payer_signature(buf, payer_alg_id)?;
-        let auth_classical_signature = optional(buf, 65, "classical signature length")?;
+        let auth_classical_signature = classical(buf)?;
         let auth_pq_signature: Bytes = field(buf)?;
         if auth_pq_signature.len() > MAX_SIGNATURE {
             return Err(Error("authorization PQ signature length"));
@@ -718,7 +728,7 @@ impl CreatePqAccountTx {
             creation_salt,
             initial_value,
             payer_alg_id,
-            payer_classical_signature: optional(buf, 65, "classical signature length")?,
+            payer_classical_signature: classical(buf)?,
             payer_pq_signature: payer_signature(buf, payer_alg_id)?,
             pop: exact(buf, sig_len, "proof of possession length")?,
         })
@@ -834,6 +844,13 @@ mod tests {
         vec![0xab; len].into()
     }
 
+    /// A classical signature of parity `parity`, as it decodes.
+    fn parity(parity: u8) -> Bytes {
+        let mut signature = vec![0xab; 65];
+        signature[0] = parity;
+        signature.into()
+    }
+
     fn auth(alg: u8) -> PqAuthTx {
         PqAuthTx {
             fees: fees(),
@@ -862,9 +879,9 @@ mod tests {
             activate_height: 900,
             transition_mode: SOLO,
             payer_alg_id: 0,
-            payer_classical_signature: bytes(65),
+            payer_classical_signature: parity(1),
             payer_pq_signature: Bytes::new(),
-            auth_classical_signature: bytes(65),
+            auth_classical_signature: parity(1),
             auth_pq_signature: Bytes::new(),
             pop: bytes(sig),
         }
@@ -1272,9 +1289,14 @@ mod tests {
             let mut tx = auth(alg);
             tx.classical_signature = bytes(64);
             assert!(refused(Tx::Auth(tx)));
-            let mut tx = auth(alg);
-            tx.classical_signature = bytes(65);
-            assert!(!refused(Tx::Auth(tx)), "a dual signature");
+            for (signature, valid) in [(0, true), (1, true), (2, false), (27, false)] {
+                let mut tx = auth(alg);
+                tx.classical_signature = parity(signature);
+                assert_eq!(!refused(Tx::Auth(tx)), valid, "a parity of {signature}");
+                let mut tx = set_key(alg);
+                tx.auth_classical_signature = parity(signature);
+                assert_eq!(!refused(Tx::SetKey(tx)), valid, "a parity of {signature}");
+            }
             // A payer without a binding carries no PQ signature.
             let mut tx = set_key(alg);
             tx.payer_pq_signature = bytes(lengths(ML_DSA_87).unwrap().1);

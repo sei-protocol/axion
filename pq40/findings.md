@@ -13,3 +13,14 @@
 - Cause: split.sh exited on an awk error after publishing x-cls-noop-split2 (16,001 genesis accounts) without publishing ID=stop, so that network was still at road 41 when cell.sh published x-cls-noop-acc8k (8,001 accounts). `seth-pqload net` derives every validator key from (kind, index), so both networks had the same committee. Nodes that restarted first were sent the old network's AppQC for road 1 (a different genesis) and halted on the mismatch, as they should; logs show road 41 views one second after the new start.
 - Fix: cell.sh and split.sh publish ID=stop and wait 5 s before publishing a cell, and again on any exit (trap). Every matrix cell ended with the explicit stop, so none was exposed.
 - Evidence: pq40/raw/extras/divergence/ (both cells' logs from all 41 nodes). NOT WITHIN the Immunefi policy (Seth is not a listed asset, and the halt is the intended check).
+
+## Classical 100k: the single loader is part of the limit (measured, follow-up cells 08:38-08:48 UTC)
+- One loader, 4,000 accounts (matrix cls-noop): 91,822 of 100,000 tx/s, p99 19.8 s.
+- One loader, 8,000 accounts (x-cls-noop-acc8k): 97,775 of 100,000 tx/s, p99 5.2 s, no refusals. Fails.
+- Two loaders, 4,000 accounts each, 50k each (x-cls-noop-split2, 2 repeats): 99,679 and 99,492 of 100,000 tx/s, p99 1.08 and 1.06 s, 300-302 roads/min, AppHash agrees, follower keeps up. Passes.
+- So the classical knees from one loader (80-90k) are lower bounds set partly by the load generator (inferred: per-process send/recover-ahead work and per-account rate, not split apart here). The classical search is rerun as cls4: four loaders with 8,000 accounts each, same steps and pass criteria.
+- The ML-DSA-65 knees are not loader-bound: every b98/b80 first fail has RPC refusals from Seth ("1000 transactions not yet executed") or a follower/stall failure, and the unbatched knees (22-26k) sit far below the rates one loader sustains (175k in b98 noop).
+
+## Follow-up reruns (measured)
+- Unbatched noop 24k, 3 more repeats (x-unb-noop-24k): 23,939 / 23,928 / 23,873 tx/s, p99 666 / 654 / 739 ms, all pass. With the matrix's 2 passes and 1 p99 fail (2.14 s), 24k passes 5 of 6, so the strict knee stays 22k.
+- b80 transfer 100k (x-b80-transfer-100k): 98,595 tx/s (98.6%), p99 1.12 s, 302 roads/min. Fails on included only; the 60 s stall of the matrix run did not repeat.

@@ -12,7 +12,12 @@ MIXES = {
     'b80': ('mldsa65', 'mldsa65', ['--maker-share', '80'] + MAKERS),
     'unb': ('mldsa65', 'mldsa65', []),
     'cls': ('classical', 'classical', []),
+    # Classical from 4 loaders at once: one loader tops out near 92k tx/s.
+    'cls4': ('classical', 'classical', []),
 }
+SPLITS = {'cls4': 4}
+ACCOUNTS = {'cls4': 8000}
+LADDERS = {'cls4': [80000, 100000, 125000, 150000, 175000, 200000, 250000, 300000]}
 LADDER = [16000, 32000, 48000, 64000, 80000, 100000, 125000, 150000, 175000, 200000, 250000, 300000]
 LOW = [2000, 4000, 8000, 12000]
 CAP = {'unb': 150000}
@@ -57,7 +62,30 @@ def fetch(pod, path, dst):
 def passes(s):
     p99 = s.get('finality_p99_ms')
     return (s['included_per_sec'] >= 0.99 * s['offered_per_sec'] and p99 is not None and p99 < 2000
-            and s.get('app_hash_agreement') is True and s.get('follower_keeps_up') is True)
+            and s.get('app_hash_agreement') is True and s.get('follower_keeps_up') is True
+            and s.get('parts_pass', True))
+
+
+def combine(parts):
+    """One step from SPLIT loaders run at once. Network-wide metrics come from loader 0."""
+    s = dict(parts[0])
+    tot = lambda k: sum(p.get(k) or 0 for p in parts)
+    inc = tot('included')
+    s.update(offered_per_sec=tot('offered_per_sec'), included_per_sec=tot('included_per_sec'), included=inc,
+             sent=tot('sent'), signatures=tot('signatures'), refused_by_rpc=tot('refused_by_rpc'),
+             refusals=[r for p in parts for r in (p.get('refusals') or [])],
+             finality_p50_ms=max(p['finality_p50_ms'] for p in parts),
+             finality_p99_ms=max(p['finality_p99_ms'] for p in parts),
+             app_hash_agreement=all(p.get('app_hash_agreement') is True for p in parts),
+             follower_keeps_up=all(p.get('follower_keeps_up') is True for p in parts),
+             parts_pass=all(passes(p) for p in parts), loaders=len(parts),
+             parts=[{k: p.get(k) for k in ('offered_per_sec', 'included_per_sec', 'finality_p50_ms', 'finality_p99_ms', 'refused_by_rpc')} for p in parts])
+    if inc:
+        s['written_bytes_per_tx'] = (s.get('written_bytes') or 0) / inc
+        s['validator_cores_per_10k_tps'] = s['validator_cores'] / s['included_per_sec'] * 1e4
+        for v in (s.get('sent_by_stream_kind') or {}).values():
+            v['bytes_per_tx'] = v['bytes'] / inc
+    return s
 
 
 def profile(pod, dst, secs=60):
@@ -74,15 +102,19 @@ def run_cell(cfg, workload, name, rates, stop_on_fail, profile_rates=()):
     rates_s = ','.join(map(str, rates))
     log('cell', name, rates_s, 'stop' if stop_on_fail else '')
     kx(LOAD, 'rm -rf /data/presigned/*; mkdir -p /data/cells')
-    kx(LOAD, f'cd /data; ACCOUNTS=4000 STEP_SECS=120 nohup bash /data/bin/cell.sh {name} 40 {auth} {cons} {workload} '
+    split = SPLITS.get(cfg)
+    script = 'split.sh' if split else 'cell.sh'
+    kx(LOAD, f'cd /data; SPLIT={split or 1} ACCOUNTS={ACCOUNTS.get(cfg, 4000)} STEP_SECS=120 nohup bash /data/bin/{script} {name} 40 {auth} {cons} {workload} '
              f'{rates_s} SETH_TRANSPORT=tls -- {" ".join(extra)} > /data/cells/{name}.out 2>&1 &')
+    log_name = f'{name}-0' if split else name
+    proc = 'split.sh' if split else 'cell.sh'
     t0 = time.time()
     seen_sending = 0
     profiled = set()
     threads = []
     while True:
         time.sleep(10)
-        out = kx(LOAD, f'cat /data/results/{name}.log 2>/dev/null; echo ===; pgrep -f "[c]ell.sh {name} " >/dev/null && echo RUNNING', check=False).stdout.decode()
+        out = kx(LOAD, f'cat /data/results/{log_name}.log 2>/dev/null; echo ===; pgrep -f "[{proc[0]}]{proc[1:]} {name} " >/dev/null && echo RUNNING', check=False).stdout.decode()
         body, _, tail = out.rpartition('===')
         sendings = re.findall(r'^sending (\d+)/s for', body, re.M)
         if len(sendings) > seen_sending:
@@ -106,17 +138,26 @@ def run_cell(cfg, workload, name, rates, stop_on_fail, profile_rates=()):
     [t.join() for t in threads]
     time.sleep(10)
     d = f'{RAW}/{cfg}-{workload}'
-    fetch(LOAD, f'/data/results/{name}.log', f'{d}/{name}.log')
-    if kx(LOAD, f'test -f /data/results/{name}.json', check=False).returncode == 0:
-        fetch(LOAD, f'/data/results/{name}.json', f'{d}/{name}.json')
     kx(LOAD, f'cp /data/cells/{name}.out /data/results/{name}.out', check=False)
     fetch(LOAD, f'/data/results/{name}.out', f'{d}/{name}.out')
-    steps = []
-    for line in open(f'{d}/{name}.log'):
-        m = STEP.match(line.strip())
-        if m:
-            s = json.loads(m.group(3))
-            steps.append(s)
+    def read(n):
+        fetch(LOAD, f'/data/results/{n}.log', f'{d}/{n}.log')
+        if kx(LOAD, f'test -f /data/results/{n}.json', check=False).returncode == 0:
+            fetch(LOAD, f'/data/results/{n}.json', f'{d}/{n}.json')
+        out = []
+        for line in open(f'{d}/{n}.log'):
+            m = STEP.match(line.strip())
+            if m:
+                out.append((m.group(1), json.loads(m.group(3))))
+        return out
+    if split:
+        parts = [read(f'{name}-{k}') for k in range(split)]
+        steps = [combine([p[i][1] for p in parts]) for i in range(min(len(p) for p in parts))]
+        with open(f'{d}/{name}.log', 'w') as f:
+            for s in steps:
+                f.write(f'{workload} {s["offered_per_sec"]}/s: {json.dumps(s)}\n')
+    else:
+        steps = [s for _, s in read(name)]
     health(cfg, workload, name, steps)
     for s in steps:
         log(f'  {name} {s["offered_per_sec"]}: inc {s["included_per_sec"]:.0f} p99 {s.get("finality_p99_ms")} '
@@ -188,7 +229,7 @@ def search(cfg, workload):
             log('CRASHED STEP', name, rate)
     cap = CAP.get(cfg, 10**9)
     if not st['runs']:
-        cell([r for r in LADDER if r <= cap], True)
+        cell([r for r in LADDERS.get(cfg, LADDER) if r <= cap], True)
         runs = {int(k): v for k, v in st['runs'].items()}
         if runs and not all(runs[min(runs)]):
             cell(LOW, True)

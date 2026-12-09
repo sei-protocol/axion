@@ -1180,6 +1180,7 @@ fn pq_transfer(sender: [u8; 20], nonce: u64, alg: u8) -> seth_sip5::tx::PqAuthTx
         value: U256::from(1),
         data: Default::default(),
         access_list: Default::default(),
+        authorization_list: Vec::new(),
         sender: sender.into(),
         alg_id: alg,
         batch: None,

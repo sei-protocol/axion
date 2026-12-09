@@ -21,7 +21,7 @@ use seth_sip5::{
     mode::Mode,
     pq_address,
     state::{Binding, Grant, Params},
-    tx::{CreatePqAccountTx, Fees, PqAuthTx, SetPqKeyTx, Tx},
+    tx::{self, CreatePqAccountTx, Fees, PqAuthTx, PqTuple, SetPqKeyTx, Tx},
     DUAL, ML_DSA_65, ML_DSA_87, NO_CUTOFF, REGISTRY, SLH_DSA_SHAKE_192F, SOLO,
 };
 use seth_types::{BlockContext, OrderedBlock};
@@ -296,6 +296,7 @@ fn pq_transfer(
         value: U256::from(1),
         data: Bytes::new(),
         access_list: Default::default(),
+        authorization_list: Vec::new(),
         sender,
         alg_id: key.alg(),
         batch: None,
@@ -1510,6 +1511,7 @@ fn calls(senders: &[(Address, u64)], to: Address) -> Vec<PqAuthTx> {
             value: U256::from(1),
             data: Bytes::new(),
             access_list: Default::default(),
+            authorization_list: Vec::new(),
             sender: *sender,
             alg_id: ML_DSA_87,
             batch: None,
@@ -2109,4 +2111,321 @@ fn a_grant_pays_for_the_storage_it_reads_and_writes() {
     );
     // One that is malformed has read them all the same.
     assert_eq!(used(REGISTRY, vec![0xE0]), (false, 21_016 + READ));
+}
+
+/// `authority`'s authorization, signed by `key`, to run as `delegate` from
+/// its nonce `nonce`.
+fn pq_tuple(authority: Address, key: &Key, nonce: u64, delegate: Address) -> PqTuple {
+    let mut tuple = PqTuple {
+        chain_id: CHAIN_ID,
+        delegate,
+        nonce,
+        authority,
+        alg_id: key.alg(),
+        pq_signature: Bytes::new(),
+    };
+    tuple.pq_signature = key.sign(tuple.message().as_slice()).into();
+    tuple
+}
+
+/// [`pq_transfer`] carrying `list`, not yet signed.
+fn delegating(sender: Address, nonce: u64, to: Address, list: Vec<tx::Authorization>) -> PqAuthTx {
+    let Tx::Auth(mut tx) =
+        Tx::decode(&pq_transfer(sender, &pq(ML_DSA_87, 1), None, nonce, to)).unwrap()
+    else {
+        unreachable!()
+    };
+    tx.authorization_list = list;
+    tx.fees.gas_limit = 10_000_000;
+    tx
+}
+
+/// [`delegating`], signed by `key`.
+fn pq_delegating(
+    sender: Address,
+    key: &Key,
+    nonce: u64,
+    to: Address,
+    list: Vec<tx::Authorization>,
+) -> Vec<u8> {
+    let mut tx = delegating(sender, nonce, to, list);
+    tx.alg_id = key.alg();
+    tx.pq_signature = key.sign(tx.message().as_slice()).into();
+    tx.encode()
+}
+
+/// The four engines.
+fn engines() -> [&'static dyn Engine; 4] {
+    let stm = |interpreter| -> &'static BlockStm {
+        Box::leak(Box::new(BlockStm {
+            workers: NonZeroUsize::new(4).unwrap(),
+            min_txs: 0,
+            min_gas: 0,
+            interpreter,
+        }))
+    };
+    [
+        &Sequential,
+        &Evm2Sequential,
+        stm(Interpreter::Revm),
+        stm(Interpreter::Evm2),
+    ]
+}
+
+/// The address `account` runs as, if it delegates.
+fn delegate(chain: &Chain, account: Address) -> Option<Address> {
+    let code = chain.state.code(&account.into_array()).unwrap();
+    (!code.is_empty()).then(|| {
+        assert_eq!(code[..3], [0xef, 0x01, 0x00]);
+        Address::from_slice(&code[3..])
+    })
+}
+
+#[test]
+fn a_bound_key_delegates_its_account_after_the_cutoff() {
+    use tx::Authorization::Pq;
+    for engine in engines() {
+        let mut chain = Chain::on(engine);
+        let (owner, payer) = (classical(1), classical(2));
+        let (key, payer_key) = (pq(ML_DSA_87, 1), pq(SLH_DSA_SHAKE_192F, 2));
+        let (me, sponsor, other) = (address(&owner), address(&payer), address(&classical(3)));
+        let [first, second] = [0x11, 0x22].map(Address::repeat_byte);
+        for (owner, key) in [(&owner, &key), (&payer, &payer_key)] {
+            let bind = Bind {
+                activate_height: NO_CUTOFF,
+                ..Bind::own(owner, 0, key, 0)
+            };
+            assert_eq!(chain.run(bind.tx()), Ran::Ok);
+        }
+        let cutoff = chain.height + 100 + 1;
+        let set = [&[0xF0, 1][..], &cutoff.to_be_bytes()].concat();
+        assert_eq!(chain.run(govern(0, set)), Ran::Ok);
+        chain.height = cutoff;
+        assert_eq!(chain.mode(me), Mode::PqOnly);
+        let nonce = |chain: &Chain| chain.state.nonce(&me.into_array()).unwrap();
+
+        // Another account's transaction sets the delegation: the authority
+        // signs with its own scheme, and its nonce moves by one.
+        let list = vec![Pq(pq_tuple(me, &key, 1, first))];
+        let tx = pq_delegating(sponsor, &payer_key, 1, other, list);
+        assert_eq!(chain.run(tx), Ran::Ok);
+        assert_eq!((delegate(&chain, me), nonce(&chain)), (Some(first), 2));
+
+        // The authority's own transaction changes it: the tuple's nonce is
+        // the one after the transaction's.
+        let list = vec![Pq(pq_tuple(me, &key, 3, second))];
+        assert_eq!(chain.run(pq_delegating(me, &key, 2, other, list)), Ran::Ok);
+        assert_eq!((delegate(&chain, me), nonce(&chain)), (Some(second), 4));
+
+        // A tuple at another nonce is skipped as EIP-7702 skips it, and the
+        // transaction runs.
+        let list = vec![Pq(pq_tuple(me, &key, 9, first))];
+        let tx = pq_delegating(sponsor, &payer_key, 2, other, list);
+        assert_eq!(chain.run(tx), Ran::Ok);
+        assert_eq!((delegate(&chain, me), nonce(&chain)), (Some(second), 4));
+
+        // A member of a batch revokes it.
+        let mut batch = vec![
+            delegating(sponsor, 3, other, Vec::new()),
+            delegating(
+                sponsor,
+                4,
+                other,
+                vec![Pq(pq_tuple(me, &key, 4, Address::ZERO))],
+            ),
+        ];
+        batch.iter_mut().for_each(|tx| tx.alg_id = payer_key.alg());
+        assert!(tx::sign_batch(&mut batch, |message| {
+            payer_key.sign(message.as_slice())
+        }));
+        let txs: Vec<_> = batch.iter().map(PqAuthTx::encode).collect();
+        assert_eq!(ran(&txs, &chain.block(txs.clone())), [true; 2]);
+        assert_eq!((delegate(&chain, me), nonce(&chain)), (None, 5));
+    }
+}
+
+#[test]
+fn a_relayed_transaction_carries_a_tuple_a_bound_key_signs() {
+    use tx::Authorization::Pq;
+    for engine in engines() {
+        let mut chain = Chain::on(engine);
+        let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+        let (relayer, other) = (address(&owner), address(&classical(9)));
+        let code = Address::repeat_byte(0x11);
+        assert_eq!(
+            chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+            Ran::Ok
+        );
+        let users: Vec<SigningKey> = (2..4).map(classical).collect();
+        let far = chain.height + 100;
+        for user in &users {
+            assert_eq!(
+                chain.run(grant(user, 0, leave(relayer, far, other))),
+                Ran::Ok
+            );
+        }
+        let batch = |id, tuple: PqTuple| {
+            let senders: Vec<_> = users.iter().map(|user| (address(user), 1)).collect();
+            let mut members = calls(&senders, other);
+            let (plain, bytes) = (members[1].surcharge(), members[1].auth_bytes());
+            members[1].authorization_list = vec![Pq(tuple)];
+            // The member pays for its tuple's bytes, verification and
+            // binding read, and no other member does.
+            let own = seth_sip5::gas::AUTH_BYTE * (members[1].auth_bytes() - bytes)
+                + seth_sip5::gas::verify(ML_DSA_87)
+                + seth_sip5::gas::BINDING_READ;
+            assert_eq!(members[1].surcharge(), plain + own);
+            assert_eq!(members[0].surcharge(), plain);
+            members[1].fees.gas_limit = 1_000_000;
+            relay(relayer, &key, id, members, &[1; 2])
+        };
+        // A tuple another key signs refuses the whole batch.
+        let mut forged = pq_tuple(relayer, &pq(ML_DSA_87, 7), 1, code);
+        let txs = batch(0, forged.clone());
+        assert_eq!(ran(&txs, &chain.block(txs.clone())), [false; 2]);
+        assert_eq!(delegate(&chain, relayer), None);
+        forged = pq_tuple(relayer, &key, 1, code);
+        let txs = batch(1, forged);
+        assert_eq!(ran(&txs, &chain.block(txs.clone())), [true; 2]);
+        assert_eq!(delegate(&chain, relayer), Some(code));
+        assert_eq!(chain.state.nonce(&relayer.into_array()).unwrap(), 2);
+    }
+}
+
+#[test]
+fn a_tuple_its_authority_may_not_sign_refuses_its_transaction() {
+    use tx::Authorization::{Classical, Pq};
+    const SIGNATURE: Option<&str> = Some("an authorization's signature does not verify");
+    const PQ: Option<&str> = Some("an authority's mode refuses a post-quantum tuple");
+    const FULL: Option<&str> = Some("MaxPQAuthBytesPerBlock reached");
+    let code = Address::repeat_byte(0x11);
+    // Accounts 1 to 5: PQ_ONLY, LEGACY_OR_PQ, DUAL_ONLY, LEGACY (unbound)
+    // and LEGACY_OR_DUAL, each of the bound with its own key.
+    let owners: Vec<_> = (1..=5).map(classical).collect();
+    let keys: Vec<_> = (1..=5).map(|b| pq(ML_DSA_87, b)).collect();
+    let at: Vec<_> = owners.iter().map(address).collect();
+    let (sender, sender_key) = (at[0], &keys[0]);
+    let tuple = |i: usize, nonce| pq_tuple(at[i], &keys[i], nonce, code);
+    let old = |i: usize, nonce| {
+        let authorization = Authorization {
+            chain_id: U256::from(CHAIN_ID),
+            address: code,
+            nonce,
+        };
+        let sig = ecdsa(&owners[i], authorization.signature_hash());
+        let signature = Signature::from_bytes_and_parity(&sig[1..], sig[0] == 1);
+        Classical(authorization.into_signed(signature))
+    };
+    // A block has room for a transaction with one tuple and one without.
+    let room = delegating(sender, 1, at[1], vec![Pq(tuple(1, 1))]).auth_bytes()
+        + delegating(sender, 1, at[1], Vec::new()).auth_bytes();
+    let mut chain = Chain::with(&Sequential, |params| {
+        params.max_auth_bytes_per_block = room;
+    });
+    let height = chain.height;
+    let binds = [
+        Bind::own(&owners[0], 0, &keys[0], height),
+        Bind {
+            activate_height: NO_CUTOFF,
+            ..Bind::own(&owners[1], 0, &keys[1], 0)
+        },
+        Bind {
+            transition_mode: DUAL,
+            ..Bind::own(&owners[2], 0, &keys[2], height + 2)
+        },
+        Bind {
+            activate_height: height + 1_000,
+            transition_mode: DUAL,
+            ..Bind::own(&owners[4], 0, &keys[4], 0)
+        },
+    ];
+    for bind in &binds {
+        assert_eq!(chain.run(bind.tx()), Ran::Ok);
+    }
+    let modes: Vec<_> = at.iter().map(|a| chain.mode(*a)).collect();
+    use Mode::*;
+    assert_eq!(modes, [PqOnly, LegacyOrPq, DualOnly, Legacy, LegacyOrDual]);
+
+    let nonce_of = |chain: &Chain, i: usize| chain.state.nonce(&at[i].into_array()).unwrap();
+    let send = |chain: &mut Chain, list| {
+        let tx = pq_delegating(sender, sender_key, nonce_of(chain, 0), at[1], list);
+        let output = chain.block(vec![tx.clone()]);
+        refused(&[tx], &output)[0]
+    };
+    // What each mode lets its account sign a tuple with.
+    let cases: Vec<(&str, tx::Authorization, Option<&str>)> = vec![
+        ("LEGACY_OR_PQ, its key", Pq(tuple(1, 1)), None),
+        ("LEGACY_OR_PQ, classical", old(1, 2), None),
+        ("PQ_ONLY, its key", Pq(tuple(0, 4)), None),
+        (
+            "PQ_ONLY, classical",
+            old(0, 6),
+            Some("an authority's mode refuses a classical tuple"),
+        ),
+        ("DUAL_ONLY, its key", Pq(tuple(2, 1)), PQ),
+        (
+            "DUAL_ONLY, classical",
+            old(2, 1),
+            Some("an authority's mode refuses a classical tuple"),
+        ),
+        ("LEGACY, a key", Pq(tuple(3, 0)), PQ),
+        ("LEGACY, classical", old(3, 0), None),
+        ("LEGACY_OR_DUAL, its key", Pq(tuple(4, 1)), PQ),
+        ("LEGACY_OR_DUAL, classical", old(4, 1), None),
+    ];
+    for (what, entry, want) in cases {
+        assert_eq!(send(&mut chain, vec![entry]), want, "{what}");
+    }
+    for i in [0, 1, 3, 4] {
+        assert_eq!(delegate(&chain, at[i]), Some(code), "account {i}");
+    }
+    assert_eq!(delegate(&chain, at[2]), None);
+
+    // What is refused before a signature is verified.
+    let next = nonce_of(&chain, 1);
+    let changed = |change: fn(&mut PqTuple)| {
+        let mut tuple = tuple(1, next);
+        change(&mut tuple);
+        tuple.pq_signature = keys[1].sign(tuple.message().as_slice()).into();
+        Pq(tuple)
+    };
+    let unchecked: [(&str, tx::Authorization, &str); 3] = [
+        (
+            "any chain",
+            changed(|t| t.chain_id = 0),
+            "an authorization for another chain",
+        ),
+        (
+            "another chain",
+            changed(|t| t.chain_id += 1),
+            "an authorization for another chain",
+        ),
+        (
+            "another scheme",
+            Pq(pq_tuple(at[1], &pq(SLH_DSA_SHAKE_192F, 2), next, code)),
+            "an authorization's algorithm is not the binding's",
+        ),
+    ];
+    for (what, entry, want) in unchecked {
+        assert_eq!(send(&mut chain, vec![entry]), Some(want), "{what}");
+    }
+
+    // A tuple another key signed refuses the transaction with no receipt,
+    // and its bytes are spent: the block has no room for a third.
+    let forged = Pq(pq_tuple(at[1], &pq(ML_DSA_87, 9), next, code));
+    let before = (chain.balance(sender), nonce_of(&chain, 0));
+    let tx = |list| pq_delegating(sender, sender_key, before.1, at[1], list);
+    let lone = |i: usize, nonce| pq_transfer(at[i], &keys[i], None, nonce, at[3]);
+    let txs = vec![tx(vec![forged]), lone(1, next), lone(1, next + 1)];
+    let output = chain.block(txs.clone());
+    assert_eq!(refused(&txs, &output), [SIGNATURE, None, FULL]);
+    assert_eq!((chain.balance(sender), nonce_of(&chain, 0)), before);
+    // One refused for its mode spends none.
+    let txs = vec![
+        tx(vec![Pq(tuple(2, 1))]),
+        lone(1, next + 1),
+        lone(0, before.1),
+    ];
+    let output = chain.block(txs.clone());
+    assert_eq!(refused(&txs, &output), [PQ, None, None]);
 }

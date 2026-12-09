@@ -5,17 +5,15 @@
 //!
 //! PIN: a field SIP-5 calls omitted is not representable in a fixed-length
 //! RLP list, so `activate_height` and `transition_mode` are always explicit.
-//! PoC limit: `PQAuthTx.authorization_list` must be empty; the extended
-//! EIP-7702 tuples are not implemented.
 
-use alloy_eips::eip2930::AccessList;
+use alloy_eips::{eip2930::AccessList, eip7702::SignedAuthorization};
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use alloy_rlp::{Decodable, Encodable, Header};
 
 use crate::{
-    gas, lengths, AUTH_KIND_BIND, AUTH_KIND_CREATE_POP, AUTH_KIND_POP, CREATE_PQ_ACCOUNT_TX_TYPE,
-    MAX_BATCH, MAX_SIGNATURE, PQ_AUTH_TX_TYPE, PQ_BATCH_TX_TYPE, PQ_BATCH_TYPE, PQ_RELAY_TX_TYPE,
-    PQ_RELAY_TYPE, SET_PQ_KEY_TX_TYPE,
+    gas, lengths, AUTH_KIND_BIND, AUTH_KIND_CREATE_POP, AUTH_KIND_POP, AUTH_KIND_TUPLE,
+    CREATE_PQ_ACCOUNT_TX_TYPE, MAX_BATCH, MAX_SIGNATURE, PQ_AUTH_TX_TYPE, PQ_BATCH_TX_TYPE,
+    PQ_BATCH_TYPE, PQ_RELAY_TX_TYPE, PQ_RELAY_TYPE, SET_PQ_KEY_TX_TYPE,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +60,26 @@ pub struct Relay {
     pub grant: u32,
 }
 
+/// An EIP-7702 authorization that its authority's bound key signs: the
+/// authority is a field, since no key recovers from the signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqTuple {
+    pub chain_id: u64,
+    pub delegate: Address,
+    pub nonce: u64,
+    pub authority: Address,
+    pub alg_id: u8,
+    pub pq_signature: Bytes,
+}
+
+/// An entry of a `PQAuthTx`'s authorization list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Authorization {
+    /// The EIP-7702 tuple, whose authority recovers from its signature.
+    Classical(SignedAuthorization),
+    Pq(PqTuple),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PqAuthTx {
     pub fees: Fees,
@@ -69,6 +87,7 @@ pub struct PqAuthTx {
     pub value: U256,
     pub data: Bytes,
     pub access_list: AccessList,
+    pub authorization_list: Vec<Authorization>,
     pub sender: Address,
     pub alg_id: u8,
     /// `Some` for a `PQ_BATCH_TX_TYPE` transaction, whose signatures are
@@ -157,16 +176,112 @@ fn auth_message(kind: u8, fields: &[&dyn Encodable]) -> B256 {
     keccak256(m)
 }
 
-/// The empty `authorization_list`.
-struct NoAuthorizations;
+/// The first item of a [`PqTuple`], which tells it from later forms.
+const PQ_TUPLE: u8 = 1;
 
-impl Encodable for NoAuthorizations {
+impl PqTuple {
+    fn unsigned(&self) -> [&dyn Encodable; 6] {
+        [
+            &PQ_TUPLE,
+            &self.chain_id,
+            &self.delegate,
+            &self.nonce,
+            &self.authority,
+            &self.alg_id,
+        ]
+    }
+
+    /// SIP-5 `authorization_message`, which `pq_signature` covers.
+    pub fn message(&self) -> B256 {
+        auth_message(AUTH_KIND_TUPLE, &self.unsigned())
+    }
+
+    fn decode(buf: &mut &[u8]) -> Result<Self> {
+        if field::<u8>(buf)? != PQ_TUPLE {
+            return Err(Error("unknown authorization form"));
+        }
+        let (chain_id, delegate, nonce, authority) =
+            (field(buf)?, field(buf)?, field(buf)?, field(buf)?);
+        let alg_id: u8 = field(buf)?;
+        Ok(Self {
+            chain_id,
+            delegate,
+            nonce,
+            authority,
+            alg_id,
+            pq_signature: exact(buf, profile(alg_id)?.1, "authorization signature length")?,
+        })
+    }
+}
+
+impl Encodable for PqTuple {
     fn encode(&self, out: &mut dyn alloy_rlp::BufMut) {
-        out.put_u8(0xc0);
+        let mut fields = self.unsigned().to_vec();
+        fields.push(&self.pq_signature);
+        out.put_slice(&list(&fields));
     }
 
     fn length(&self) -> usize {
-        1
+        let payload = encoded(&self.unsigned()) as usize + self.pq_signature.length();
+        payload + alloy_rlp::length_of_length(payload)
+    }
+}
+
+impl Encodable for Authorization {
+    fn encode(&self, out: &mut dyn alloy_rlp::BufMut) {
+        match self {
+            Self::Classical(tuple) => tuple.encode(out),
+            Self::Pq(tuple) => tuple.encode(out),
+        }
+    }
+
+    fn length(&self) -> usize {
+        match self {
+            Self::Classical(tuple) => tuple.length(),
+            Self::Pq(tuple) => tuple.length(),
+        }
+    }
+}
+
+/// The payload of the RLP list `buf` starts with.
+fn payload<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8]> {
+    Header::decode_bytes(buf, true).map_err(|_| Error("malformed field"))
+}
+
+/// How many RLP items `buf` holds.
+fn items(mut buf: &[u8]) -> Result<usize> {
+    let mut count = 0;
+    while !buf.is_empty() {
+        let header = Header::decode(&mut buf).map_err(|_| Error("malformed field"))?;
+        buf = &buf[header.payload_length..];
+        count += 1;
+    }
+    Ok(count)
+}
+
+impl Authorization {
+    /// An entry by its shape: six items are the EIP-7702 tuple, seven a
+    /// [`PqTuple`].
+    fn decode(buf: &mut &[u8]) -> Result<Self> {
+        let whole = *buf;
+        let mut fields = payload(buf)?;
+        match items(fields)? {
+            6 => {
+                let tuple: SignedAuthorization = field(&mut &whole[..whole.len() - buf.len()])?;
+                if tuple.chain_id().bit_len() > 64 {
+                    return Err(Error("malformed field"));
+                }
+                Ok(Self::Classical(tuple))
+            }
+            7 => {
+                let tuple = PqTuple::decode(&mut fields)?;
+                if !fields.is_empty() {
+                    return Err(Error("malformed field"));
+                }
+                Ok(Self::Pq(tuple))
+            }
+            _ => Err(Error("unknown authorization form")),
+        }
     }
 }
 
@@ -235,7 +350,7 @@ impl PqAuthTx {
             &self.value,
             &self.data,
             &self.access_list,
-            &NoAuthorizations,
+            &self.authorization_list,
             &self.sender,
             &self.alg_id,
         ]);
@@ -284,8 +399,17 @@ impl PqAuthTx {
         typed(self.ty(), &f)
     }
 
+    /// The authorizations of the list that a bound key signs.
+    pub fn pq_tuples(&self) -> impl Iterator<Item = &PqTuple> {
+        self.authorization_list.iter().filter_map(|a| match a {
+            Authorization::Pq(tuple) => Some(tuple),
+            Authorization::Classical(_) => None,
+        })
+    }
+
     /// The bytes `G_auth_byte` and `MaxPQAuthBytesPerBlock` count: the
-    /// encoded sender, algorithm, batch, signatures and proof.
+    /// encoded sender, algorithm, batch, signatures and proof, and every
+    /// authorization a bound key signs.
     pub fn auth_bytes(&self) -> u64 {
         let batch = self
             .batch
@@ -293,8 +417,10 @@ impl PqAuthTx {
         let relay = self.relay.map_or(0, |r| {
             encoded(&[&r.relayer, &r.id, &r.count, &r.index, &r.grant, &self.proof])
         });
+        let tuples: u64 = self.pq_tuples().map(|t| t.length() as u64).sum();
         batch
             + relay
+            + tuples
             + encoded(&[
                 &self.sender,
                 &self.alg_id,
@@ -320,6 +446,7 @@ impl PqAuthTx {
             value: U256::ZERO,
             data: Bytes::new(),
             access_list: Default::default(),
+            authorization_list: Vec::new(),
             sender: Address::ZERO,
             alg_id,
             batch: None,
@@ -334,13 +461,19 @@ impl PqAuthTx {
     /// The gas SIP-5 adds to the transaction's intrinsic gas. The first
     /// transaction of a same-sender batch carries its whole verification
     /// and binding read. A relayed batch shares its signature, verification,
-    /// binding read and proofs across members.
+    /// binding read and proofs across members. Each transaction pays for
+    /// the verification and binding read of each authorization a bound key
+    /// signs.
     pub fn surcharge(&self) -> u64 {
         let ecdsa = if self.classical_signature.is_empty() {
             0
         } else {
             gas::ADDITIONAL_ECDSA
         };
+        let tuples: u64 = self
+            .pq_tuples()
+            .map(|t| gas::verify(t.alg_id) + gas::BINDING_READ)
+            .sum();
         let once = gas::verify(self.alg_id) + gas::BINDING_READ;
         match (self.batch, self.relay) {
             (Some(batch), None) => {
@@ -349,9 +482,9 @@ impl PqAuthTx {
                 } else {
                     0
                 };
-                gas::AUTH_BYTE * self.auth_bytes() + gas::BATCH_LEAF + verification + ecdsa
+                gas::AUTH_BYTE * self.auth_bytes() + gas::BATCH_LEAF + verification + tuples + ecdsa
             }
-            (None, None) => gas::AUTH_BYTE * self.auth_bytes() + once + ecdsa,
+            (None, None) => gas::AUTH_BYTE * self.auth_bytes() + once + tuples + ecdsa,
             (_, Some(relay)) => {
                 let signature = lengths(self.alg_id).map_or(0, |(_, len)| {
                     (len + alloy_rlp::length_of_length(len) - 1) as u64
@@ -364,6 +497,7 @@ impl PqAuthTx {
                     + shared.div_ceil(u64::from(relay.count.max(1)))
                     + gas::BATCH_LEAF
                     + gas::RELAY_READ
+                    + tuples
                     + ecdsa
             }
         }
@@ -372,10 +506,15 @@ impl PqAuthTx {
     fn decode(buf: &mut &[u8], ty: u8) -> Result<Self> {
         let (batched, relayed) = (ty == PQ_BATCH_TX_TYPE, ty == PQ_RELAY_TX_TYPE);
         let fees = Fees::decode(buf)?;
-        let (to, value, data, access_list) = (field(buf)?, field(buf)?, field(buf)?, field(buf)?);
-        match buf.split_first() {
-            Some((0xc0, rest)) => *buf = rest,
-            _ => return Err(Error("authorization list is not empty")),
+        let (to, value, data, access_list): (TxKind, _, _, _) =
+            (field(buf)?, field(buf)?, field(buf)?, field(buf)?);
+        let mut entries = payload(buf)?;
+        let mut authorization_list = Vec::new();
+        while !entries.is_empty() {
+            authorization_list.push(Authorization::decode(&mut entries)?);
+        }
+        if !authorization_list.is_empty() && to.is_create() {
+            return Err(Error("authorization list on a contract creation"));
         }
         let sender = field(buf)?;
         let alg_id: u8 = field(buf)?;
@@ -438,6 +577,7 @@ impl PqAuthTx {
             value,
             data,
             access_list,
+            authorization_list,
             sender,
             alg_id,
             batch,
@@ -891,6 +1031,7 @@ mod tests {
             value: U256::from(5),
             data: bytes(3),
             access_list: AccessList::default(),
+            authorization_list: Vec::new(),
             sender: Address::repeat_byte(2),
             alg_id: alg,
             batch: None,
@@ -1087,40 +1228,211 @@ mod tests {
 
         // An integer with a leading zero byte: the nonce 7 as 0x82 0x00 0x07.
         let tx = auth(ML_DSA_87);
+        assert_eq!(with(&tx, 1, &[0x07]), Ok(Tx::Auth(tx.clone())));
+        assert_eq!(
+            with(&tx, 1, &[0x82, 0x00, 0x07]),
+            Err(Error("malformed field"))
+        );
+        assert_eq!(with(&tx, 1, &[0x81, 0x07]), Err(Error("malformed field")));
+    }
+
+    /// `tx` decoded with its field `at` encoded as `bytes` instead.
+    fn with(tx: &PqAuthTx, at: usize, bytes: &[u8]) -> Result<Tx> {
         let mut fields = tx.unsigned();
         fields.extend::<[&dyn Encodable; 2]>([&tx.classical_signature, &tx.pq_signature]);
-        // The transaction with field `at` encoded as `bytes` instead.
-        let with = |at: usize, bytes: &[u8]| {
-            let mut payload = Vec::new();
-            for (i, field) in fields.iter().enumerate() {
-                match i == at {
-                    true => payload.extend(bytes),
-                    false => field.encode(&mut payload),
-                }
+        let mut payload = Vec::new();
+        for (i, field) in fields.iter().enumerate() {
+            match i == at {
+                true => payload.extend(bytes),
+                false => field.encode(&mut payload),
             }
-            let mut raw = vec![PQ_AUTH_TX_TYPE];
+        }
+        let mut raw = vec![PQ_AUTH_TX_TYPE];
+        Header {
+            list: true,
+            payload_length: payload.len(),
+        }
+        .encode(&mut raw);
+        raw.extend(payload);
+        Tx::decode(&raw)
+    }
+
+    fn pq_tuple(alg: u8) -> PqTuple {
+        PqTuple {
+            chain_id: 1329,
+            delegate: Address::repeat_byte(4),
+            nonce: 3,
+            authority: Address::repeat_byte(5),
+            alg_id: alg,
+            pq_signature: bytes(lengths(alg).unwrap().1),
+        }
+    }
+
+    fn classical_tuple() -> SignedAuthorization {
+        let inner = alloy_eips::eip7702::Authorization {
+            chain_id: U256::from(1329),
+            address: Address::repeat_byte(4),
+            nonce: 3,
+        };
+        SignedAuthorization::new_unchecked(inner, 1, U256::from(6), U256::from(7))
+    }
+
+    #[test]
+    fn an_authorization_list_holds_both_forms_of_tuple() {
+        let bare = auth(ML_DSA_87);
+        for alg in [ML_DSA_87, SLH_DSA_SHAKE_192F] {
+            let tuple = pq_tuple(alg);
+            let mut tx = bare.clone();
+            tx.authorization_list = vec![
+                Authorization::Classical(classical_tuple()),
+                Authorization::Pq(tuple.clone()),
+            ];
+            let raw = tx.encode();
+            assert_eq!(Tx::decode(&raw), Ok(Tx::Auth(tx.clone())));
+            // Only the tuple a bound key signs adds to what the transaction
+            // counts and pays for authentication, header included.
+            let counted = alloy_rlp::encode(&tuple).len() as u64;
+            assert_eq!(counted, tuple.length() as u64);
+            assert_eq!(tx.auth_bytes(), bare.auth_bytes() + counted);
+            let verify = gas::verify(alg) + gas::BINDING_READ;
+            let added = gas::AUTH_BYTE * counted + verify;
+            assert_eq!(tx.surcharge(), bare.surcharge() + added);
+            // The sender signs for the list, signatures included.
+            assert_ne!(tx.message(), bare.message());
+            let mut other = tx.clone();
+            other.authorization_list.pop();
+            assert_ne!(tx.message(), other.message());
+        }
+        // A tuple's signature covers every other field of it, and is no
+        // other message of SIP-5.
+        let tuple = pq_tuple(ML_DSA_87);
+        let message = tuple.message();
+        let changed: [fn(&mut PqTuple); 6] = [
+            |t| t.chain_id += 1,
+            |t| t.delegate = Address::ZERO,
+            |t| t.nonce += 1,
+            |t| t.authority = Address::ZERO,
+            |t| t.alg_id = SLH_DSA_SHAKE_192F,
+            |t| t.pq_signature = Bytes::new(),
+        ];
+        for (i, change) in changed.into_iter().enumerate() {
+            let mut other = tuple.clone();
+            change(&mut other);
+            assert_eq!(other.message() == message, i == 5, "field {i}");
+        }
+        let fields = tuple.unsigned();
+        for kind in [AUTH_KIND_BIND, AUTH_KIND_POP, AUTH_KIND_CREATE_POP] {
+            assert_ne!(auth_message(kind, &fields), message);
+        }
+    }
+
+    #[test]
+    fn only_a_whole_tuple_of_a_known_form_decodes() {
+        let tx = auth(ML_DSA_87);
+        let tuple = pq_tuple(ML_DSA_87);
+        // The list holding one entry of `items`, each already encoded.
+        let entry = |items: &[Vec<u8>]| {
+            let entry = items.concat();
+            let mut list = Vec::new();
+            alloy_rlp::encode_list::<&[u8], [u8]>(&[&entry], &mut list);
+            // `encode_list` wrote the entry as a string: make it a list.
+            let mut out = Vec::new();
+            let inner = Header {
+                list: true,
+                payload_length: entry.len(),
+            };
             Header {
                 list: true,
-                payload_length: payload.len(),
+                payload_length: inner.length() + entry.len(),
             }
-            .encode(&mut raw);
-            raw.extend(payload);
-            raw
+            .encode(&mut out);
+            inner.encode(&mut out);
+            out.extend(entry);
+            out
         };
-        assert_eq!(Tx::decode(&with(1, &[0x07])), Ok(Tx::Auth(tx.clone())));
+        let item = |field: &dyn Encodable| {
+            let mut out = Vec::new();
+            field.encode(&mut out);
+            out
+        };
+        let pq: Vec<Vec<u8>> = tuple
+            .unsigned()
+            .iter()
+            .map(|f| item(*f))
+            .chain([item(&tuple.pq_signature)])
+            .collect();
+        let classical = classical_tuple();
+        let old: Vec<Vec<u8>> = vec![
+            item(&classical.chain_id),
+            item(&classical.address),
+            item(&classical.nonce),
+            item(&classical.y_parity()),
+            item(&classical.r()),
+            item(&classical.s()),
+        ];
+        let mut want = tx.clone();
+        want.authorization_list = vec![Authorization::Pq(tuple.clone())];
+        assert_eq!(with(&tx, 9, &entry(&pq)), Ok(Tx::Auth(want.clone())));
+        want.authorization_list = vec![Authorization::Classical(classical)];
+        assert_eq!(with(&tx, 9, &entry(&old)), Ok(Tx::Auth(want)));
+
+        let wide = item(&(U256::from(u64::MAX) + U256::from(1)));
+        let short = item(&bytes(19));
+        let long = item(&bytes(21));
+        let signature = lengths(ML_DSA_87).unwrap().1;
+        // The tuple with item `at` encoded as `bytes` instead.
+        let change = |tuple: &[Vec<u8>], at: usize, bytes: Vec<u8>| {
+            let mut items = tuple.to_vec();
+            items[at] = bytes;
+            entry(&items)
+        };
+        let refused: Vec<(&str, Vec<u8>)> = vec![
+            ("an entry that is no list", vec![0xc1, 0x80]),
+            ("five items", entry(&old[..5])),
+            (
+                "eight items",
+                entry(&[pq.clone(), vec![vec![0x01]]].concat()),
+            ),
+            ("a dual tuple", change(&pq, 0, vec![0x02])),
+            ("a form of zero", change(&pq, 0, vec![0x80])),
+            (
+                "a chain id with a zero byte",
+                change(&pq, 1, vec![0x82, 0, 1]),
+            ),
+            ("a chain id over 64 bits", change(&pq, 1, wide.clone())),
+            (
+                "a classical chain id over 64 bits",
+                change(&old, 0, wide.clone()),
+            ),
+            ("a nonce over 64 bits", change(&pq, 3, wide.clone())),
+            ("a classical nonce over 64 bits", change(&old, 2, wide)),
+            ("a short delegate", change(&pq, 2, short.clone())),
+            ("a long delegate", change(&pq, 2, long.clone())),
+            ("a short authority", change(&pq, 4, short)),
+            ("a long authority", change(&pq, 4, long)),
+            ("an unknown algorithm", change(&pq, 5, vec![0x03])),
+            (
+                "a short signature",
+                change(&pq, 6, item(&bytes(signature - 1))),
+            ),
+            (
+                "a long signature",
+                change(&pq, 6, item(&bytes(signature + 1))),
+            ),
+            ("no signature", change(&pq, 6, vec![0x80])),
+            ("a list for a signature", change(&pq, 6, vec![0xc0])),
+        ];
+        for (what, list) in refused {
+            assert!(with(&tx, 9, &list).is_err(), "{what}");
+        }
+        // A contract creation delegates nothing.
+        let mut creation = tx.clone();
+        creation.to = TxKind::Create;
+        assert!(Tx::decode(&creation.encode()).is_ok());
+        creation.authorization_list = vec![Authorization::Pq(tuple)];
         assert_eq!(
-            Tx::decode(&with(1, &[0x82, 0x00, 0x07])),
-            Err(Error("malformed field"))
-        );
-        assert_eq!(
-            Tx::decode(&with(1, &[0x81, 0x07])),
-            Err(Error("malformed field"))
-        );
-        // The extended EIP-7702 tuples are not implemented: any
-        // authorization is refused, not ignored.
-        assert_eq!(
-            Tx::decode(&with(9, &[0xc1, 0xc0])),
-            Err(Error("authorization list is not empty"))
+            Tx::decode(&creation.encode()),
+            Err(Error("authorization list on a contract creation"))
         );
     }
 

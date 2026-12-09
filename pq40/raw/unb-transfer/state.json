@@ -24,10 +24,15 @@
   "28000": [
    true,
    false
+  ],
+  "26000": [
+   true,
+   true,
+   true
   ]
  },
- "cells": 5,
- "done": false,
+ "cells": 6,
+ "done": true,
  "crashed": [
   [
    "unb-transfer-c1",
@@ -40,5 +45,7 @@
    50000,
    "stopped by hand before 50000 after the 48000 crash showed validators run out of memory at that rate"
   ]
- ]
+ ],
+ "knee": 26000,
+ "first_fail": 28000
 }

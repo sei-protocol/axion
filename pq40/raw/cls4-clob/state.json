@@ -34,11 +34,13 @@
   "58000": [
    true,
    true,
+   true,
    true
   ]
  },
- "cells": 6,
+ "cells": 7,
  "done": true,
  "knee": 58000,
- "first_fail": 63000
+ "first_fail": 63000,
+ "prof_cell": "cls4-clob-c7"
 }

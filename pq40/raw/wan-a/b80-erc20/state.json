@@ -5,13 +5,18 @@
    true,
    true,
    false
+  ],
+  "71000": [
+   true,
+   true,
+   true
   ]
  },
- "cells": 4,
- "done": false,
+ "cells": 5,
+ "done": true,
  "lan_knee": 80000,
  "floor": 40000,
- "rate": 80000,
+ "rate": 71000,
  "crashed": [],
  "invalid": [
   [
@@ -29,5 +34,6 @@
    63000,
    "off-search: run only because c1 and c2 were wrongly counted as failures; kept as extra data"
   ]
- ]
+ ],
+ "wan_rate": 71000
 }

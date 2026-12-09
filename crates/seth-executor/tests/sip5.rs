@@ -36,6 +36,8 @@ struct Chain {
     state: FlatState,
     height: u64,
     engine: &'static dyn Engine,
+    /// The height from which the chain authorizes a batch.
+    h_batch: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -107,6 +109,7 @@ impl Chain {
             state,
             height: 10,
             engine,
+            h_batch: Some(0),
         }
     }
 
@@ -147,6 +150,7 @@ impl Chain {
         let chain = ChainSpec {
             chain_id: CHAIN_ID,
             spec: SpecId::AMSTERDAM,
+            h_batch: self.h_batch,
         };
         self.height += 1;
         execute_block_over(
@@ -1193,6 +1197,7 @@ fn a_batch_rejected_at_its_first_nonce_executes_no_member() {
             state: chain.state.clone(),
             height: chain.height,
             engine,
+            h_batch: chain.h_batch,
         };
         let no_transaction_writes = empty.block(Vec::new()).writes;
         let output = chain.block(txs.iter().map(PqAuthTx::encode).collect());
@@ -1309,6 +1314,42 @@ fn one_signature_authorizes_a_whole_batch_and_nothing_less() {
         assert_eq!(ran(&whole, &chain.block(whole.clone())), [true; 3]);
         let output = chain.block(whole);
         assert_eq!(output.receipts.len(), 0);
+    }
+}
+
+#[test]
+fn a_batch_is_authorized_from_the_height_its_chain_sets() {
+    const EARLY: Option<&str> = Some(seth_evm_tx::BEFORE_BATCHES);
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (me, other) = (address(&owner), address(&classical(2)));
+    let encode = |txs: &[PqAuthTx]| txs.iter().map(PqAuthTx::encode).collect::<Vec<_>>();
+    for h_batch in [None, Some(13)] {
+        // A block has room for the signatures of a binding: more than one
+        // transfer's, less than a batch's and a transfer's.
+        let bind = Bind::own(&owner, 0, &key, 10).tx();
+        let mut chain = Chain::with(&Sequential, |params| {
+            params.max_auth_bytes_per_block = Tx::decode(&bind).unwrap().auth_bytes();
+        });
+        chain.h_batch = h_batch;
+        assert_eq!(chain.run(bind), Ran::Ok);
+        assert_eq!(chain.run(pq_transfer(me, &key, None, 1, other)), Ran::Ok);
+        // Below the height a batch is refused with nothing verified, so the
+        // transfer after it has the room: a transaction on its own does not
+        // wait for the height.
+        assert_eq!(chain.height, 12);
+        let txs = [
+            encode(&pq_batch(me, &key, 2, 2, other)),
+            vec![pq_transfer(me, &key, None, 2, other)],
+        ]
+        .concat();
+        assert_eq!(
+            refused(&txs, &chain.block(txs.clone())),
+            [EARLY, EARLY, None]
+        );
+        assert_eq!(chain.height, 13);
+        let txs = encode(&pq_batch(me, &key, 3, 2, other));
+        let want = if h_batch.is_some() { None } else { EARLY };
+        assert_eq!(refused(&txs, &chain.block(txs.clone())), [want; 2]);
     }
 }
 

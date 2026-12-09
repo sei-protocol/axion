@@ -1998,6 +1998,7 @@ async fn run() -> std::result::Result<(), String> {
     let (chain_id, alloc) =
         evm_genesis(&autobahn, initial_height).map_err(|e| format!("{config}: {e}"))?;
     network.evm.chain_id = chain_id;
+    network.evm.h_batch = h_batch(&autobahn).map_err(|e| format!("{config}: {e}"))?;
     network.initial_height = Some(initial_height);
     network.alloc = alloc.map(Arc::new);
     if network.alloc.is_some() {
@@ -2456,6 +2457,20 @@ fn load(path: &str) -> Result<(Committee, Vec<Peer>, Routes)> {
     }
     install_hot_keys(&config, validators)?;
     Ok((Committee::new(members).map_err(invalid)?, peers, routes))
+}
+
+/// The height from which the network authorizes a batch, which its
+/// `h_batch` sets: `None`, and so never, without one.
+fn h_batch(autobahn: &[u8]) -> Result<Option<u64>> {
+    let doc = seth_giga::autobahn_json::read(autobahn).map_err(invalid)?;
+    let config: Value = serde_json::from_str(&doc.text).map_err(invalid)?;
+    match &config["h_batch"] {
+        Value::Null => Ok(None),
+        height => height
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| invalid("h_batch is not a height")),
+    }
 }
 
 /// Makes the committee sign post-quantum if the network names a scheme in

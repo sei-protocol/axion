@@ -800,6 +800,9 @@ impl Gate {
             if *params == Params::inactive() {
                 return Err(format!("{:?}", unsupported_type(0, first)));
             }
+            if !seth_evm_tx::batches_at(self.evm.h_batch, view.next) {
+                return Err(format!("unauthorized: {}", seth_evm_tx::BEFORE_BATCHES));
+            }
             seth_evm_tx::authorize_batch(&txs, params, view.next, |slot| view.registry(slot))
                 .map_err(read)?
                 .map_err(|why| format!("unauthorized: {why}"))?;

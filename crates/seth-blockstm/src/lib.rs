@@ -671,6 +671,7 @@ mod tests {
         let chain = ChainSpec {
             chain_id: 713_715,
             spec: SpecId::AMSTERDAM,
+            h_batch: Some(0),
         };
         let keys = (1..=8u8).map(|i| SigningKey::from_slice(&[i; 32]).expect("key"));
         let (mut writes, mut raw) = (Vec::new(), Vec::new());

@@ -26,6 +26,7 @@ fn txs(key: &Key, count: u64) -> Vec<PqAuthTx> {
             value: U256::ZERO,
             data: Bytes::from(vec![nonce as u8 | 1; CALLDATA]),
             access_list: Default::default(),
+            authorization_list: Vec::new(),
             sender: Address::repeat_byte(0x22),
             alg_id: key.alg(),
             batch: None,

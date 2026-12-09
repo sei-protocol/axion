@@ -15,6 +15,7 @@ use revm::{
     bytecode::opcode::SLOTNUM,
     context::{
         result::{EVMError, ExecutionResult},
+        transaction::{RecoveredAuthority, RecoveredAuthorization},
         BlockEnv, CfgEnv, Context, JournalTr, TxEnv,
     },
     context_interface::{
@@ -393,7 +394,18 @@ pub fn effective_gas_price(tx: &DecodedTx, base_fee: u64) -> u128 {
 }
 
 pub fn tx_env(tx: &DecodedTx) -> TxEnv {
-    tx_env_with(tx, tx.charged_access_list())
+    let mut env = tx_env_with(tx, tx.charged_access_list());
+    // What authorized a SIP-5 transaction names each authority of its
+    // list: none is recovered again.
+    if let (Some(list), Some(authorities)) = (tx.authorization_list(), tx.authorities()) {
+        let recovered = list.iter().zip(authorities).map(|(tuple, authority)| {
+            let authority =
+                authority.map_or(RecoveredAuthority::Invalid, RecoveredAuthority::Valid);
+            RecoveredAuthorization::new_unchecked(tuple.inner().clone(), authority)
+        });
+        env.set_recovered_authorization(recovered.collect());
+    }
+    env
 }
 
 fn tx_env_with(tx: &DecodedTx, access_list: revm::context::transaction::AccessList) -> TxEnv {
@@ -714,6 +726,7 @@ mod tests {
                 value: U256::ZERO,
                 data: Bytes::from_static(&[1, 0, 2]),
                 access_list: Default::default(),
+                authorization_list: Vec::new(),
                 sender: Address::repeat_byte(7),
                 alg_id: seth_sip5::SLH_DSA_SHAKE_192F,
                 batch: Some(seth_sip5::tx::Batch {

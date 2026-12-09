@@ -91,16 +91,15 @@ fn produces_and_replays_blocks() {
         "stale nonce"
     );
 
-    // An unfunded sender with the higher tip runs first, is rejected in the
-    // block and leaves the mempool.
+    // An unfunded sender with the higher tip is rejected during admission.
     let dave = SigningKey::from_slice(&[4; 32]).expect("key");
     node.submit(transfer(&alice, 2, 1, carol)).expect("submit");
-    node.submit(transfer(&dave, 0, 9, carol)).expect("submit");
+    assert!(node.submit(transfer(&dave, 0, 9, carol)).is_err());
     let output = node.produce(11).expect("block 2");
     assert_eq!(
         output.receipts.len(),
         2,
-        "the unfunded transaction has no receipt"
+        "the queued transactions have receipts"
     );
     assert!(output.receipts.iter().all(|receipt| receipt.status));
     assert_eq!(node.pending(), 0);
@@ -146,5 +145,43 @@ fn defers_what_does_not_fit_the_block() {
     assert_eq!(node.produce(2).expect("block 2").receipts.len(), 1);
     assert_eq!(node.state().nonce(&address(&alice)).unwrap(), 3);
     assert_blocks_match_receipts(&node);
+    std::fs::remove_dir_all(&data).expect("cleanup");
+}
+
+#[test]
+fn admission_requires_sender_capacity() {
+    let alice = SigningKey::from_slice(&[1; 32]).expect("key");
+    let bob = SigningKey::from_slice(&[2; 32]).expect("key");
+    let dave = SigningKey::from_slice(&[4; 32]).expect("key");
+    let genesis = json!({
+        "chain_id": CHAIN_ID,
+        "gas_limit": 30_000_000,
+        "alloc": [
+            {"address": hex::encode(address(&alice)), "balance": "22000"},
+            {"address": hex::encode(address(&bob)), "balance": "21999"},
+        ],
+    });
+    let data = std::env::temp_dir().join(format!("seth-node-admission-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let mut node = Node::open(&genesis, &data).expect("open");
+
+    let error = node
+        .submit(transfer(&dave, 0, 1_000_000_000, [9; 20]))
+        .expect_err("an unaffordable transaction was admitted");
+    assert!(error.contains("insufficient balance"), "{error}");
+    let error = node
+        .submit(transfer(&bob, 0, 1, [9; 20]))
+        .expect_err("one wei below sender capacity");
+    assert!(error.contains("insufficient balance"), "{error}");
+    assert_eq!(node.pending(), 0);
+    let first = transfer(&alice, 0, 1, [9; 20]);
+    let second = transfer(&alice, 1, 1, [9; 20]);
+    let hash = node.submit(first).expect("exact sender capacity");
+    node.submit(second).expect("capacity before execution");
+    assert_eq!(node.pending(), 2);
+    let output = node.produce(10).expect("block");
+    assert_eq!(output.receipts.len(), 1);
+    assert_eq!(output.receipts[0].tx_hash, hash);
+    assert_eq!(node.pending(), 0);
     std::fs::remove_dir_all(&data).expect("cleanup");
 }

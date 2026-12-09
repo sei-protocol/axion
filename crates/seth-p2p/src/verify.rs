@@ -1001,6 +1001,9 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
 
 /// Checks that each of `p`'s LaneQCs names its block and lane.
 fn check_lane_qc_headers(p: &FullProposal) -> Result<()> {
+    if p.lane_qcs.len() > MAX_VALIDATORS {
+        bail!("{} lane QCs", p.lane_qcs.len());
+    }
     for q in &p.lane_qcs {
         let h = req(q.header(), "lane QC vote")?;
         req(h.block_number, "block_number")?;
@@ -1635,6 +1638,13 @@ pub(crate) mod tests {
         padded.lane_qcs.insert(0, forged);
         check_proposal(&padded, &ep.committee, view).unwrap();
         verify_full_proposal(&padded, &vs).unwrap();
+        let mut many = p.clone();
+        many.lane_qcs.resize(MAX_VALIDATORS, p.lane_qcs[0].clone());
+        assert!(check_lane_qc_headers(&many).is_ok());
+        many.lane_qcs.push(p.lane_qcs[0].clone());
+        assert!(check_lane_qc_headers(&many).is_err());
+        assert!(check_proposal(&many, &ep.committee, view).is_err());
+        assert!(verify_full_proposal(&many, &vs).is_err());
         // Both reject a malformed LaneQC, or a range without its LaneQC,
         // before verifying any LaneQC.
         let mut malformed = p.clone();

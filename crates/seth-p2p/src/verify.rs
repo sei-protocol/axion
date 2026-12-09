@@ -1643,6 +1643,8 @@ pub(crate) mod tests {
         assert!(check_lane_qc_headers(&many).is_ok());
         many.lane_qcs.push(p.lane_qcs[0].clone());
         assert!(check_lane_qc_headers(&many).is_err());
+        assert!(check_proposal(&many, &ep.committee, view).is_err());
+        assert!(verify_full_proposal(&many, &vs).is_err());
         // Both reject a malformed LaneQC, or a range without its LaneQC,
         // before verifying any LaneQC.
         let mut malformed = p.clone();

@@ -1,7 +1,10 @@
 {
  "runs": {
   "80000": [
-   false
+   false,
+   true,
+   true,
+   true
   ],
   "2000": [
    true
@@ -34,9 +37,12 @@
    true
   ]
  },
- "cells": 6,
+ "cells": 7,
  "done": true,
  "knee": 72000,
  "first_fail": 80000,
- "prof_cell": "cls4-erc20-c6"
+ "prof_cell": "cls4-erc20-c6",
+ "extra_repeats": {
+  "80000": "cls4-erc20-c7"
+ }
 }

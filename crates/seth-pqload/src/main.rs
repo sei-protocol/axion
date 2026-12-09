@@ -124,6 +124,7 @@ impl Account {
             value: U256::ZERO,
             data: call.data.clone(),
             access_list: Default::default(),
+            authorization_list: Vec::new(),
             sender: self.address,
             alg_id: key.alg(),
             classical_signature: Bytes::new(),

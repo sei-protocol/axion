@@ -52,6 +52,13 @@ impl Mode {
         matches!(self, Self::Legacy | Self::LegacyOrDual | Self::LegacyOrPq)
     }
 
+    /// Whether an EIP-7702 tuple that the account's bound key signs may
+    /// name the account as its authority in this mode. One whose authority
+    /// recovers from a classical signature takes [`Self::permits_legacy`].
+    pub fn permits_pq_tuple(self) -> bool {
+        matches!(self, Self::LegacyOrPq | Self::PqOnly)
+    }
+
     /// Whether this combination of signatures authorizes a sender, a payer
     /// or a binding target in this mode. Every signature present must still
     /// verify. PIN: `PQ_ONLY` refuses a classical signature, so no path
@@ -127,6 +134,7 @@ mod tests {
             AlgorithmDisabled,
         ] {
             assert_eq!(m.permits_legacy(), legacy.contains(&m));
+            assert_eq!(m.permits_pq_tuple(), [LegacyOrPq, PqOnly].contains(&m));
             // classical only, pq only, both
             let auth = match m {
                 Legacy => [true, false, false],

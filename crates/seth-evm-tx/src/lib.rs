@@ -6,19 +6,20 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 use alloy_consensus::{
-    transaction::SignerRecoverable, Signed as SignedTx, Transaction, TxEip1559, TxEnvelope,
+    transaction::SignerRecoverable, Signed as SignedTx, Transaction, TxEip1559, TxEip7702,
+    TxEnvelope,
 };
 use alloy_eips::{
     eip2718::Decodable2718,
     eip2930::{AccessList, AccessListItem},
-    eip7702::SignedAuthorization,
+    eip7702::{Authorization as Eip7702Authorization, SignedAuthorization},
 };
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use seth_sip5::{
     auth,
     mode::Mode,
     state::{self, Binding, Params},
-    tx::Tx as PqTx,
+    tx::{Authorization, PqAuthTx, PqTuple, Tx as PqTx},
     REGISTRY,
 };
 
@@ -160,10 +161,10 @@ pub fn decode_with(
 /// Whether SIP-5 lets `tx` originate at `height` under `params`, reading
 /// the registry through `slot`: its sender's mode permits the signatures
 /// it carries and each verifies. `Ok(Ok(n))` permits it with `n`
-/// authentication bytes; `Ok(Err(why))` refuses.
-///
-/// PoC limit: a classical EIP-7702 transaction is refused whole when any
-/// tuple's authority is in a mode that forbids a classical authorization.
+/// authentication bytes; `Ok(Err(why))` refuses. An EIP-7702 tuple is part
+/// of the transaction that carries it: one whose authority's mode refuses
+/// it, or whose signature under a binding does not verify, refuses the
+/// transaction whole.
 pub fn authorize<E>(
     tx: &DecodedTx,
     params: &Params,
@@ -207,6 +208,7 @@ pub fn check<'a, E>(
             binding,
             mode,
             signed: None,
+            tuples: Vec::new(),
             auth_bytes: 0,
         }));
     };
@@ -244,7 +246,70 @@ pub fn check<'a, E>(
         // Only a `PQAuthTx` carries one signer's signatures and no others.
         tx: matches!(pq, PqTx::Auth(_)).then_some(B256::from(tx.hash)),
     };
-    Ok(signed.checked(origin, binding, mode, pq.auth_bytes()))
+    let mut checked = match signed.checked(origin, binding, mode, pq.auth_bytes()) {
+        Ok(checked) => checked,
+        Err(why) => return Ok(Err(why)),
+    };
+    if let PqTx::Auth(auth) = pq {
+        if let Err(why) = tuples(auth, params, height, &mut slot, &mut checked.tuples)? {
+            return Ok(Err(why));
+        }
+    }
+    Ok(Ok(checked))
+}
+
+/// An authorization its authority's bound key signs, which passed every
+/// check that verifies no signature.
+struct SignedTuple<'a> {
+    tuple: &'a PqTuple,
+    binding: Binding,
+}
+
+const CLASSICAL_TUPLE: &str = "an authority's mode refuses a classical tuple";
+const PQ_TUPLE: &str = "an authority's mode refuses a post-quantum tuple";
+const TUPLE_SIGNATURE: &str = "an authorization's signature does not verify";
+
+/// Whether the mode of each authority of `tx`'s authorization list permits
+/// its tuple, adding to `signed` those whose signature a binding verifies.
+/// A classical tuple that recovers no authority is left to the EVM, which
+/// skips it.
+fn tuples<'a, E>(
+    tx: &'a PqAuthTx,
+    params: &Params,
+    height: u64,
+    mut slot: impl FnMut(U256) -> Result<U256, E>,
+    signed: &mut Vec<SignedTuple<'a>>,
+) -> Result<Result<(), &'static str>, E> {
+    for entry in &tx.authorization_list {
+        match entry {
+            Authorization::Classical(tuple) => {
+                let Ok(authority) = tuple.recover_authority() else {
+                    continue;
+                };
+                let binding = Binding::read(authority, &mut slot)?;
+                if !Mode::at(params, binding.as_ref(), height).permits_legacy() {
+                    return Ok(Err(CLASSICAL_TUPLE));
+                }
+            }
+            Authorization::Pq(tuple) => {
+                // The transaction's chain is the network's: zero, which
+                // EIP-7702 takes for any chain, is not.
+                if tuple.chain_id == 0 || tuple.chain_id != tx.fees.chain_id {
+                    return Ok(Err("an authorization for another chain"));
+                }
+                let binding = Binding::read(tuple.authority, &mut slot)?;
+                let mode = Mode::at(params, binding.as_ref(), height);
+                let Some(binding) = binding.filter(|_| mode.permits_pq_tuple()) else {
+                    return Ok(Err(PQ_TUPLE));
+                };
+                if tuple.alg_id != binding.alg {
+                    return Ok(Err("an authorization's algorithm is not the binding's"));
+                }
+                signed.push(SignedTuple { tuple, binding });
+            }
+        }
+    }
+    Ok(Ok(()))
 }
 
 /// What an origin signed in a SIP-5 transaction, or in a batch of them.
@@ -277,6 +342,7 @@ impl<'a> Signed5<'a> {
             binding,
             mode,
             signed: Some(self),
+            tuples: Vec::new(),
             auth_bytes,
         })
     }
@@ -292,6 +358,8 @@ pub struct Checked<'a> {
     mode: Mode,
     /// `None` for a classical transaction, which the decoder verified.
     signed: Option<Signed5<'a>>,
+    /// The authorizations of its lists that a bound key signs.
+    tuples: Vec<SignedTuple<'a>>,
     auth_bytes: u64,
 }
 
@@ -328,7 +396,21 @@ impl Checked<'_> {
             signed.signature,
             signed.tx.as_ref(),
         );
-        Ok(authorized.then_some(()).ok_or(UNSIGNED))
+        if !authorized {
+            return Ok(Err(UNSIGNED));
+        }
+        for SignedTuple { tuple, binding } in &self.tuples {
+            let key = binding.key(tuple.authority, &mut slot)?;
+            // Keyed by the signature itself: two tuples of one transaction
+            // may differ in nothing else.
+            let verifies = key.is_some_and(|key| {
+                auth::verify(binding.alg, &key, &tuple.message(), &tuple.pq_signature)
+            });
+            if !verifies {
+                return Ok(Err(TUPLE_SIGNATURE));
+            }
+        }
+        Ok(Ok(()))
     }
 }
 
@@ -422,7 +504,16 @@ pub fn check_batch<'a, E, T: Borrow<DecodedTx>>(
         tx: Some(B256::from(txs[0].borrow().hash)),
     };
     let auth_bytes = auths.iter().map(|auth| auth.auth_bytes()).sum();
-    Ok(signed.checked(origin, binding, mode, auth_bytes))
+    let mut checked = match signed.checked(origin, binding, mode, auth_bytes) {
+        Ok(checked) => checked,
+        Err(why) => return Ok(Err(why)),
+    };
+    for auth in auths {
+        if let Err(why) = tuples(auth, params, height, &mut slot, &mut checked.tuples)? {
+            return Ok(Err(why));
+        }
+    }
+    Ok(Ok(checked))
 }
 
 fn is_pq(raw: &[u8]) -> bool {
@@ -440,9 +531,11 @@ const ACCESS_KEY_GAS: u64 = 1_900;
 /// with bytes `raw`, so nonce, fee and gas rules need no second
 /// implementation. Its signature is a placeholder nothing recovers.
 ///
-/// A `PQAuthTx` keeps its call. Its SIP-5 intrinsic surcharge is charged
-/// through [`DecodedTx::charged_access_list`], at most 1,899 gas over the
-/// schedule, and is no part of the stand-in, whose size is that of `raw`.
+/// A `PQAuthTx` keeps its call, and with an authorization list it is the
+/// EIP-7702 transaction of that list, see [`DecodedTx::authorities`]. Its
+/// SIP-5 intrinsic surcharge is charged through
+/// [`DecodedTx::charged_access_list`], at most 1,899 gas over the schedule,
+/// and is no part of the stand-in, whose size is that of `raw`.
 /// The other two become a call from the payer to the registry carrying
 /// `raw`, which the registry decodes and applies; calldata gas stands for
 /// `G_auth_byte`.
@@ -463,6 +556,24 @@ fn stand_in(pq: &PqTx, raw: &[u8], hash: B256) -> TxEnvelope {
             AccessList::default(),
         ),
     };
+    let placeholder = Signature::new(U256::from(1), U256::from(1), false);
+    if let (PqTx::Auth(auth), TxKind::Call(to)) = (pq, to) {
+        if !auth.authorization_list.is_empty() {
+            let tx = TxEip7702 {
+                chain_id: fees.chain_id,
+                nonce: fees.nonce,
+                gas_limit: fees.gas_limit,
+                max_fee_per_gas: fees.max_fee_per_gas,
+                max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+                to,
+                value,
+                access_list,
+                authorization_list: auth.authorization_list.iter().map(unrecovered).collect(),
+                input,
+            };
+            return TxEnvelope::Eip7702(SignedTx::new_unchecked(tx, placeholder, hash));
+        }
+    }
     let tx = TxEip1559 {
         chain_id: fees.chain_id,
         nonce: fees.nonce,
@@ -474,8 +585,26 @@ fn stand_in(pq: &PqTx, raw: &[u8], hash: B256) -> TxEnvelope {
         access_list,
         input,
     };
-    let placeholder = Signature::new(U256::from(1), U256::from(1), false);
     TxEnvelope::Eip1559(SignedTx::new_unchecked(tx, placeholder, hash))
+}
+
+/// The EIP-7702 tuple that stands for `entry` in a stand-in. For one a bound
+/// key signs it carries a signature that recovers nothing: its authority is
+/// the tuple's own, which [`DecodedTx::authorities`] gives.
+fn unrecovered(entry: &Authorization) -> SignedAuthorization {
+    match entry {
+        Authorization::Classical(tuple) => tuple.clone(),
+        Authorization::Pq(tuple) => SignedAuthorization::new_unchecked(
+            Eip7702Authorization {
+                chain_id: U256::from(tuple.chain_id),
+                address: tuple.delegate,
+                nonce: tuple.nonce,
+            },
+            0,
+            U256::ZERO,
+            U256::ZERO,
+        ),
+    }
 }
 
 /// The destination of the EIP-2718 transaction `raw`, `None` for a contract
@@ -713,6 +842,23 @@ impl DecodedTx {
     /// The EIP-7702 authorization list, `None` for other types.
     pub fn authorization_list(&self) -> Option<&[SignedAuthorization]> {
         self.tx.authorization_list()
+    }
+
+    /// The authority of each entry of [`Self::authorization_list`] of a
+    /// `PQAuthTx`, `None` for one whose signature recovers none. It is for a
+    /// transaction that is authorized: the authority of a tuple a bound key
+    /// signs is the one the tuple names. `None` for every other
+    /// transaction, whose authorities recover from its tuples.
+    pub fn authorities(&self) -> Option<Vec<Option<Address>>> {
+        let Some(PqTx::Auth(tx)) = self.pq.as_deref() else {
+            return None;
+        };
+        let authority = |entry: &Authorization| match entry {
+            Authorization::Classical(tuple) => tuple.recover_authority().ok(),
+            Authorization::Pq(tuple) => Some(tuple.authority),
+        };
+        let list = &tx.authorization_list;
+        (!list.is_empty()).then(|| list.iter().map(authority).collect())
     }
 
     /// The chain id carried by the transaction, `None` for unprotected legacy.
@@ -1137,6 +1283,7 @@ mod tests {
             value: U256::ZERO,
             data: Bytes::new(),
             access_list: AccessList::default(),
+            authorization_list: Vec::new(),
             sender: Address::repeat_byte(7),
             alg_id: seth_sip5::SLH_DSA_SHAKE_192F,
             batch: Some(seth_sip5::tx::Batch {

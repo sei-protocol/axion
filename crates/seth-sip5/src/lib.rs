@@ -38,6 +38,7 @@ const PQCREATE_TAG: &[u8; 16] = b"SEI_PQ_CREATE_V1";
 
 pub const AUTH_KIND_BIND: u8 = 0x01;
 pub const AUTH_KIND_POP: u8 = 0x02;
+pub const AUTH_KIND_TUPLE: u8 = 0x03;
 pub const AUTH_KIND_CREATE_POP: u8 = 0x04;
 
 /// PIN: the native system address that holds the registry and the SIP-5

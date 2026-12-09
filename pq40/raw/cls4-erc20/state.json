@@ -30,11 +30,13 @@
   "72000": [
    true,
    true,
+   true,
    true
   ]
  },
- "cells": 5,
+ "cells": 6,
  "done": true,
  "knee": 72000,
- "first_fail": 80000
+ "first_fail": 80000,
+ "prof_cell": "cls4-erc20-c6"
 }

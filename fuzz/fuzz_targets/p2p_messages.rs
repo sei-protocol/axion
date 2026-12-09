@@ -3,8 +3,8 @@
 use libfuzzer_sys::fuzz_target;
 use prost::Message;
 use seth_p2p::autobahn::{
-    AppQc, Block, ConsensusMsg, FullCommitQc, FullTimeoutVote, GetBlockReq, GetBlockResp,
-    LaneQc, StateSyncProof, StreamQcsReq,
+    AppQc, Block, ConsensusMsg, FullCommitQc, FullTimeoutVote, GetBlockReq, GetBlockResp, LaneQc,
+    StateSyncProof, StreamQcsReq,
 };
 use seth_p2p::giga::{AppVote, LaneProposal, LaneVote, StreamLaneProposalsReq};
 

@@ -8,13 +8,16 @@
   ],
   "89000": [
    false
+  ],
+  "79000": [
+   false
   ]
  },
- "cells": 3,
+ "cells": 4,
  "done": false,
  "steady_knee": 112000,
  "floor": 45000,
  "shape": "1:2.5,8:0.25,3:2.5",
  "pass_rule": "drained",
- "rate": 89000
+ "rate": 79000
 }

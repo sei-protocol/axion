@@ -28,6 +28,11 @@ read -r -a net_flags <<<"${NET_FLAGS:-}"
 ctl=/data/ctl out=/data/results/$name.json
 mkdir -p "$ctl/bin" /data/results /data/presigned
 [ -f "${out%.json}-0.json" ] && { echo "$name: already measured"; exit 0; }
+# Every cell has the same keys, so nodes still on the last cell would join
+# this one and halt it on their AppHash: stop them first and on any exit.
+# Nodes keep their logs under /data/logs/<cell id>.log until told otherwise.
+stop() { echo "ID=stop" >"$ctl/cell.tmp"; mv "$ctl/cell.tmp" "$ctl/cell.env"; sleep 5; }
+stop; trap stop EXIT
 pgrep -f "http.server 8000" >/dev/null || (cd "$ctl" && nohup python3 -m http.server 8000 >/data/http.log 2>&1 &)
 steps=$(awk -F, '{print NF}' <<<"$rates")
 cp $bin/seth-follow "$ctl/bin/seth-follow"
@@ -56,7 +61,7 @@ for _ in $(seq 180); do
 done
 if [ $up = 0 ]; then echo "$name: the network did not start" >&2; exit 1; fi
 status=0 pids=()
-part=$(tr , '\n' <<<"$rates" | awk -v k="$split" '{printf "%s%d", NR > 1 ? "," : "", $1 / k}')
+part=$(tr , '\n' <<<"$rates" | awk -v k="$split" '{printf "%s%d", (NR > 1 ? "," : ""), $1 / k}')
 for k in $(seq 0 $((split - 1))); do
     mkdir -p "/data/presigned/$k"
     $bin/seth-pqload run --dir "$ctl/net" --workload "$workload" --auth "$auth" --rates "$part" \
@@ -67,7 +72,4 @@ for k in $(seq 0 $((split - 1))); do
 done
 for pid in "${pids[@]}"; do wait "$pid" || status=$?; done
 tail -n 3 /data/results/$name-*.log
-# Nodes keep their logs under /data/logs/<cell id>.log until told otherwise.
-echo "ID=stop" >"$ctl/cell.tmp"; mv "$ctl/cell.tmp" "$ctl/cell.env"
-sleep 5
 exit $status

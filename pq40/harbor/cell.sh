@@ -24,6 +24,11 @@ read -r -a net_flags <<<"${NET_FLAGS:-}"
 ctl=/data/ctl out=/data/results/$name.json
 mkdir -p "$ctl/bin" /data/results /data/presigned
 [ -f "$out" ] && { echo "$name: already measured"; exit 0; }
+# Every cell has the same keys, so nodes still on the last cell would join
+# this one and halt it on their AppHash: stop them first and on any exit.
+# Nodes keep their logs under /data/logs/<cell id>.log until told otherwise.
+stop() { echo "ID=stop" >"$ctl/cell.tmp"; mv "$ctl/cell.tmp" "$ctl/cell.env"; sleep 5; }
+stop; trap stop EXIT
 pgrep -f "http.server 8000" >/dev/null || (cd "$ctl" && nohup python3 -m http.server 8000 >/data/http.log 2>&1 &)
 steps=$(awk -F, '{print NF}' <<<"$rates")
 cp $bin/seth-follow "$ctl/bin/seth-follow"
@@ -67,7 +72,4 @@ PY
     rm -f "$out.tmp"
 fi
 tail -n 3 "/data/results/$name.log"
-# Nodes keep their logs under /data/logs/<cell id>.log until told otherwise.
-echo "ID=stop" >"$ctl/cell.tmp"; mv "$ctl/cell.tmp" "$ctl/cell.env"
-sleep 5
 exit $status

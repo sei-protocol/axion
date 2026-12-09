@@ -7,3 +7,9 @@
 - Evidence: pq40/raw/unb-erc20/logs/
 - unb-clob-c3 28k repeat 2 (06:02 UTC, included 9,329/s): same signature. Snapshot 060203: 23 executors at next_road 1626, 18 at 1634; 39 validators room=0, app_road 1626; v-1 unserved_roads=8; 23 validators logged "no road for a minute" from v-1. Evidence: pq40/raw/unb-clob/logs/.
 - Inference: v-1 is the second peer in every list, so after v-0 refuses at start ~23 executors read from it; its serve egress to 23 readers may be what delays its own lane-block fetch. Not proven.
+
+## AppHash halt at road 1 between cells (measured, x-cls-noop-acc8k, 08:22:59 UTC): harness, not Seth
+- All 41 nodes logged "road 1: committee signed app hash d5a9e70b..., Seth computed b82e08a9..." and exited; the cell recorded "the network did not start". No measured step used this network.
+- Cause: split.sh exited on an awk error after publishing x-cls-noop-split2 (16,001 genesis accounts) without publishing ID=stop, so that network was still at road 41 when cell.sh published x-cls-noop-acc8k (8,001 accounts). `seth-pqload net` derives every validator key from (kind, index), so both networks had the same committee. Nodes that restarted first were sent the old network's AppQC for road 1 (a different genesis) and halted on the mismatch, as they should; logs show road 41 views one second after the new start.
+- Fix: cell.sh and split.sh publish ID=stop and wait 5 s before publishing a cell, and again on any exit (trap). Every matrix cell ended with the explicit stop, so none was exposed.
+- Evidence: pq40/raw/extras/divergence/ (both cells' logs from all 41 nodes). NOT WITHIN the Immunefi policy (Seth is not a listed asset, and the halt is the intended check).

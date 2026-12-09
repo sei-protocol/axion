@@ -1,0 +1,14 @@
+{
+ "runs": {
+  "68000": [
+   false
+  ]
+ },
+ "cells": 1,
+ "done": false,
+ "steady_knee": 68000,
+ "floor": 27000,
+ "shape": "1:2.5,8:0.25,3:2.5",
+ "pass_rule": "drained",
+ "rate": 68000
+}

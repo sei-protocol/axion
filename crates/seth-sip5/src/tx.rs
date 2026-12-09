@@ -437,7 +437,7 @@ impl PqAuthTx {
         let batch = if batched {
             let (first_nonce, count): (u64, u16) = (field(buf)?, field(buf)?);
             let last = first_nonce.checked_add(u64::from(count));
-            if count == 0 || count > MAX_BATCH || last.is_none() {
+            if !(2..=MAX_BATCH).contains(&count) || last.is_none() {
                 return Err(Error("batch size"));
             }
             if fees.nonce < first_nonce || Some(fees.nonce) >= last {
@@ -958,9 +958,15 @@ mod tests {
         assert!(refused(&unsigned), "a first without a signature");
         assert!(refused(&batched(10, 3)), "a nonce after the batch");
         assert!(refused(&batched(6, 3)), "a nonce before the batch");
-        assert!(refused(&batched(7, 0)), "an empty batch");
-        assert!(refused(&batched(7, MAX_BATCH + 1)), "a batch too long");
-        assert!(!refused(&batched(7, MAX_BATCH)));
+        for (count, valid) in [
+            (0, false),
+            (1, false),
+            (2, true),
+            (MAX_BATCH, true),
+            (MAX_BATCH + 1, false),
+        ] {
+            assert_eq!(!refused(&batched(7, count)), valid, "a batch of {count}");
+        }
     }
 
     #[test]

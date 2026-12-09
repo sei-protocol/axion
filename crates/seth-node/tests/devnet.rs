@@ -151,20 +151,37 @@ fn defers_what_does_not_fit_the_block() {
 #[test]
 fn admission_requires_sender_capacity() {
     let alice = SigningKey::from_slice(&[1; 32]).expect("key");
+    let bob = SigningKey::from_slice(&[2; 32]).expect("key");
     let dave = SigningKey::from_slice(&[4; 32]).expect("key");
     let genesis = json!({
         "chain_id": CHAIN_ID,
         "gas_limit": 30_000_000,
-        "alloc": [{"address": hex::encode(address(&alice)), "balance": "1000000000"}],
+        "alloc": [
+            {"address": hex::encode(address(&alice)), "balance": "22000"},
+            {"address": hex::encode(address(&bob)), "balance": "21999"},
+        ],
     });
     let data = std::env::temp_dir().join(format!("seth-node-admission-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
-    let node = Node::open(&genesis, &data).expect("open");
+    let mut node = Node::open(&genesis, &data).expect("open");
 
     let error = node
         .submit(transfer(&dave, 0, 1_000_000_000, [9; 20]))
         .expect_err("an unaffordable transaction was admitted");
     assert!(error.contains("insufficient balance"), "{error}");
+    let error = node
+        .submit(transfer(&bob, 0, 1, [9; 20]))
+        .expect_err("one wei below sender capacity");
+    assert!(error.contains("insufficient balance"), "{error}");
+    assert_eq!(node.pending(), 0);
+    let first = transfer(&alice, 0, 1, [9; 20]);
+    let second = transfer(&alice, 1, 1, [9; 20]);
+    let hash = node.submit(first).expect("exact sender capacity");
+    node.submit(second).expect("capacity before execution");
+    assert_eq!(node.pending(), 2);
+    let output = node.produce(10).expect("block");
+    assert_eq!(output.receipts.len(), 1);
+    assert_eq!(output.receipts[0].tx_hash, hash);
     assert_eq!(node.pending(), 0);
     std::fs::remove_dir_all(&data).expect("cleanup");
 }

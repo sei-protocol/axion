@@ -110,7 +110,7 @@ The [40-validator PQ benchmarks](#40-validator-pq-benchmarks) ran on Seth [`152a
 Seth `dd80706b` against sei-chain `014c57c08d5a`, with the `specs` vectors at `d5bd24c4` (the CI pin):
 
 ```sh
-GOTOOLCHAIN=go1.27.4 SPECS_DIR=../specs parity/run.sh ../sei-chain
+GOTOOLCHAIN=go1.27.5 SPECS_DIR=../specs parity/run.sh ../sei-chain
 ```
 
 Result: 543 cases, 0 differences, for both the sequential and the Block-STM engine; the staking-call parity test passes. The cases are 500 generated with seed 1 and the 43 cases of `vectors/03-evm-only-execution.json`. Each case compares block validity, gas, every receipt field and the full post-state.

@@ -1,0 +1,14 @@
+{
+ "runs": {
+  "80000": [
+   true,
+   true,
+   true
+  ]
+ },
+ "cells": 1,
+ "done": false,
+ "extra_repeats": {
+  "80000": "cls4k-clob-c1"
+ }
+}

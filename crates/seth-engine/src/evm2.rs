@@ -679,21 +679,29 @@ pub fn to_envelope(tx: &seth_evm_tx::DecodedTx) -> Recovered<TxEnvelope> {
             access_list: tx.access_list().cloned().unwrap_or_default(),
             input,
         }),
-        4 => TxEnvelope::Eip7702(LazyTxEip7702::from_recovered_authorizations(TxEip7702 {
-            chain_id: tx.chain_id().unwrap_or(0),
-            nonce: tx.nonce(),
-            gas_limit: tx.gas_limit(),
-            max_fee_per_gas: tx.max_fee_per_gas(),
-            max_priority_fee_per_gas: tx.max_priority_fee_per_gas().unwrap_or(0),
-            to: tx.to().map(Address::from).unwrap_or(Address::ZERO),
-            value: tx.value(),
-            access_list: tx.access_list().cloned().unwrap_or_default(),
-            authorization_list: tx
-                .authorization_list()
-                .map(|a| a.to_vec())
-                .unwrap_or_default(),
-            input,
-        })),
+        4 => {
+            let inner = TxEip7702 {
+                chain_id: tx.chain_id().unwrap_or(0),
+                nonce: tx.nonce(),
+                gas_limit: tx.gas_limit(),
+                max_fee_per_gas: tx.max_fee_per_gas(),
+                max_priority_fee_per_gas: tx.max_priority_fee_per_gas().unwrap_or(0),
+                to: tx.to().map(Address::from).unwrap_or(Address::ZERO),
+                value: tx.value(),
+                access_list: tx.access_list().cloned().unwrap_or_default(),
+                authorization_list: tx
+                    .authorization_list()
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default(),
+                input,
+            };
+            TxEnvelope::Eip7702(match tx.authorities() {
+                Some(authorities) => {
+                    LazyTxEip7702::from_cached_recovered_authorizations(inner, authorities)
+                }
+                None => LazyTxEip7702::from_recovered_authorizations(inner),
+            })
+        }
         _ => TxEnvelope::Legacy(TxLegacy {
             chain_id: tx.chain_id(),
             nonce: tx.nonce(),

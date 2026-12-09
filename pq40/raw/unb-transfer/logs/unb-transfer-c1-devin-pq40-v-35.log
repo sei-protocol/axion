@@ -1,0 +1,424 @@
+2026-12-09T03:39:01.276669Z  INFO seth_follow::store: opened the database path=/data/node/state.redb took=21.333411ms
+2026-12-09T03:39:01.294738Z  INFO seth_follow::store: opened the database path=/data/node/history.redb took=18.028809ms
+2026-12-09T03:39:01.314057Z  INFO seth_follow::store: opened the database path=/data/node/history-index.redb took=13.867418ms
+2026-12-09T03:39:01.350572Z  INFO seth_validator::node: entered the epoch epoch=0 first_road=1 members=40
+2026-12-09T03:39:01.352165Z  INFO seth_follow: serving rpc over http and ws addr=0.0.0.0:26001
+2026-12-09T03:39:01.354569Z  WARN seth_follow: trying the next validator peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.354857Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.355057Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-3.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.356199Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-10.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.356668Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-18.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.356687Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-11.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.357172Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-15.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.357195Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-28.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.357244Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-16.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.357247Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-39.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.357267Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-12.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.357548Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-27.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.357583Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-8.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.357803Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-23.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.358230Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-21.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.358249Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-26.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.358251Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-22.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.358263Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-13.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.358285Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-25.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.358291Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-30.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.358296Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-34.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.358353Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-1.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.358733Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-2.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.358765Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-37.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.358771Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-17.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.358776Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-38.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.380456Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-19.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.380520Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-32.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.380527Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-31.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.380534Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-29.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:01.380540Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-5.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:02.359264Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-11.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:02.359367Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-15.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:39:02.853815Z  WARN seth_validator::node: view timed out road=1 view=0 leader="c2bbe5c7455469efe0f6490ecb85697940196c3414b900d4ae49f3136ffeb2e8" proposal=true prepares=20 commits=0 timeouts=9 quorum=27 timed_out=1
+2026-12-09T03:39:04.223599Z  WARN seth_follow: trying the next validator peer=devin-pq40-v-1.devin-pq40:26000 error=peer skipped from road 1 to 4
+2026-12-09T03:39:04.223604Z  WARN seth_follow::validator: validator connection from=100.65.182.249:51154 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.223633Z  WARN seth_follow::validator: validator connection from=100.65.175.219:40696 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.223970Z  WARN seth_follow::validator: validator connection from=100.65.181.178:58906 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.223971Z  WARN seth_follow::validator: validator connection from=100.65.174.90:39458 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.223987Z  WARN seth_follow::validator: validator connection from=100.65.174.148:49670 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.224023Z  WARN seth_follow::validator: validator connection from=100.65.178.218:33336 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.224261Z  WARN seth_follow::validator: validator connection from=100.65.178.33:53906 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.224309Z  WARN seth_follow::validator: validator connection from=100.65.172.178:58124 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.224358Z  WARN seth_follow::validator: validator connection from=100.65.177.184:60458 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.224432Z  WARN seth_follow::validator: validator connection from=100.65.174.233:35850 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.224476Z  WARN seth_follow::validator: validator connection from=100.65.176.199:52474 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.224545Z  WARN seth_follow::validator: validator connection from=100.65.179.111:54692 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.224589Z  WARN seth_follow::validator: validator connection from=100.65.181.7:35796 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.224642Z  WARN seth_follow::validator: validator connection from=100.65.176.50:60324 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.224650Z  WARN seth_follow::validator: validator connection from=100.65.173.184:58240 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.224667Z  WARN seth_follow::validator: validator connection from=100.65.182.87:60994 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.224667Z  WARN seth_follow::validator: validator connection from=100.65.175.109:56490 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.224754Z  WARN seth_follow::validator: validator connection from=100.65.173.50:52592 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.225016Z  WARN seth_follow::validator: validator connection from=100.65.176.111:51474 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.225066Z  WARN seth_follow::validator: validator connection from=100.65.179.218:42592 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.225147Z  WARN seth_follow::validator: validator connection from=100.65.173.96:33226 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.225721Z  WARN seth_follow::validator: validator connection from=100.65.174.36:48446 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:04.225824Z  WARN seth_follow::validator: validator connection from=100.65.178.95:51638 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:08.170842Z  WARN seth_follow::validator: validator connection from=100.65.180.251:57442 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:08.174164Z  WARN seth_follow::validator: validator connection from=100.65.177.240:36326 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:08.174221Z  WARN seth_follow::validator: validator connection from=100.65.176.155:52902 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:39:25.274744Z  INFO seth_follow: app hash matches the committee road=115 checked=114 roads_per_sec=11.0
+2026-12-09T03:39:35.277745Z  INFO seth_follow: app hash matches the committee road=165 checked=164 roads_per_sec=5.0
+2026-12-09T03:39:45.474935Z  INFO seth_follow: app hash matches the committee road=216 checked=215 roads_per_sec=5.0
+2026-12-09T03:39:55.476088Z  INFO seth_follow: app hash matches the committee road=266 checked=265 roads_per_sec=5.0
+2026-12-09T03:40:05.509943Z  INFO seth_follow: app hash matches the committee road=316 checked=315 roads_per_sec=5.0
+2026-12-09T03:40:15.569674Z  INFO seth_follow: app hash matches the committee road=367 checked=366 roads_per_sec=5.0
+2026-12-09T03:40:25.772595Z  INFO seth_follow: app hash matches the committee road=418 checked=417 roads_per_sec=5.0
+2026-12-09T03:40:35.951801Z  INFO seth_follow: app hash matches the committee road=469 checked=468 roads_per_sec=5.0
+2026-12-09T03:40:45.981462Z  INFO seth_follow: app hash matches the committee road=519 checked=518 roads_per_sec=5.0
+2026-12-09T03:40:56.128570Z  INFO seth_follow: app hash matches the committee road=570 checked=569 roads_per_sec=5.0
+2026-12-09T03:41:06.402279Z  INFO seth_follow: app hash matches the committee road=621 checked=620 roads_per_sec=5.0
+2026-12-09T03:41:16.547911Z  INFO seth_follow: app hash matches the committee road=672 checked=671 roads_per_sec=5.0
+2026-12-09T03:41:26.587158Z  INFO seth_follow: app hash matches the committee road=722 checked=722 roads_per_sec=5.0
+2026-12-09T03:41:36.780979Z  INFO seth_follow: app hash matches the committee road=773 checked=772 roads_per_sec=5.0
+2026-12-09T03:41:46.952435Z  INFO seth_follow: app hash matches the committee road=824 checked=823 roads_per_sec=5.0
+2026-12-09T03:41:57.021079Z  INFO seth_follow: app hash matches the committee road=874 checked=873 roads_per_sec=5.0
+2026-12-09T03:42:07.108087Z  INFO seth_follow: app hash matches the committee road=925 checked=924 roads_per_sec=5.0
+2026-12-09T03:42:17.300976Z  INFO seth_follow: app hash matches the committee road=976 checked=975 roads_per_sec=5.0
+2026-12-09T03:42:27.313099Z  INFO seth_follow: app hash matches the committee road=1026 checked=1025 roads_per_sec=5.0
+2026-12-09T03:42:37.508317Z  INFO seth_follow: app hash matches the committee road=1077 checked=1076 roads_per_sec=5.0
+2026-12-09T03:42:47.710713Z  INFO seth_follow: app hash matches the committee road=1128 checked=1127 roads_per_sec=5.0
+2026-12-09T03:42:57.908352Z  INFO seth_follow: app hash matches the committee road=1179 checked=1178 roads_per_sec=5.0
+2026-12-09T03:43:08.103142Z  INFO seth_follow: app hash matches the committee road=1230 checked=1229 roads_per_sec=5.0
+2026-12-09T03:43:18.109401Z  INFO seth_follow: app hash matches the committee road=1280 checked=1279 roads_per_sec=5.0
+2026-12-09T03:43:28.303769Z  INFO seth_follow: app hash matches the committee road=1331 checked=1330 roads_per_sec=5.0
+2026-12-09T03:43:38.570959Z  INFO seth_follow: app hash matches the committee road=1381 checked=1380 roads_per_sec=5.0
+2026-12-09T03:43:48.592862Z  INFO seth_follow: app hash matches the committee road=1432 checked=1431 roads_per_sec=5.0
+2026-12-09T03:43:58.664593Z  INFO seth_follow: app hash matches the committee road=1482 checked=1481 roads_per_sec=5.0
+2026-12-09T03:44:08.840802Z  INFO seth_follow: app hash matches the committee road=1534 checked=1533 roads_per_sec=5.0
+2026-12-09T03:44:18.883704Z  INFO seth_follow: app hash matches the committee road=1584 checked=1583 roads_per_sec=5.0
+2026-12-09T03:44:29.032621Z  INFO seth_follow: app hash matches the committee road=1635 checked=1634 roads_per_sec=5.0
+2026-12-09T03:44:39.205918Z  INFO seth_follow: app hash matches the committee road=1686 checked=1685 roads_per_sec=5.0
+2026-12-09T03:44:49.246217Z  INFO seth_follow: app hash matches the committee road=1736 checked=1735 roads_per_sec=5.0
+2026-12-09T03:44:59.537597Z  INFO seth_follow: app hash matches the committee road=1787 checked=1786 roads_per_sec=5.0
+2026-12-09T03:45:09.593253Z  INFO seth_follow: app hash matches the committee road=1838 checked=1837 roads_per_sec=5.0
+2026-12-09T03:45:19.613072Z  INFO seth_follow: app hash matches the committee road=1888 checked=1887 roads_per_sec=5.0
+2026-12-09T03:45:29.636648Z  INFO seth_follow: app hash matches the committee road=1938 checked=1937 roads_per_sec=5.0
+2026-12-09T03:45:39.702539Z  INFO seth_follow: app hash matches the committee road=1989 checked=1988 roads_per_sec=5.0
+2026-12-09T03:45:49.702829Z  INFO seth_follow: app hash matches the committee road=2039 checked=2038 roads_per_sec=5.0
+2026-12-09T03:45:59.703113Z  INFO seth_follow: app hash matches the committee road=2089 checked=2088 roads_per_sec=5.0
+2026-12-09T03:46:09.901658Z  INFO seth_follow: app hash matches the committee road=2140 checked=2139 roads_per_sec=5.0
+2026-12-09T03:46:20.108940Z  INFO seth_follow: app hash matches the committee road=2191 checked=2190 roads_per_sec=5.0
+2026-12-09T03:46:30.301382Z  INFO seth_follow: app hash matches the committee road=2242 checked=2241 roads_per_sec=5.0
+2026-12-09T03:46:40.311686Z  INFO seth_follow: app hash matches the committee road=2292 checked=2291 roads_per_sec=5.0
+2026-12-09T03:46:50.314565Z  INFO seth_follow: app hash matches the committee road=2342 checked=2341 roads_per_sec=5.0
+2026-12-09T03:47:00.318706Z  INFO seth_follow: app hash matches the committee road=2392 checked=2391 roads_per_sec=5.0
+2026-12-09T03:47:10.508985Z  INFO seth_follow: app hash matches the committee road=2443 checked=2442 roads_per_sec=5.0
+2026-12-09T03:47:20.511382Z  INFO seth_follow: app hash matches the committee road=2493 checked=2492 roads_per_sec=5.0
+2026-12-09T03:47:30.721358Z  INFO seth_follow: app hash matches the committee road=2544 checked=2543 roads_per_sec=5.0
+2026-12-09T03:47:40.902127Z  INFO seth_follow: app hash matches the committee road=2595 checked=2594 roads_per_sec=5.0
+2026-12-09T03:47:51.101748Z  INFO seth_follow: app hash matches the committee road=2646 checked=2645 roads_per_sec=5.0
+2026-12-09T03:48:01.241389Z  INFO seth_follow: app hash matches the committee road=2696 checked=2695 roads_per_sec=5.0
+2026-12-09T03:48:05.695147Z  INFO seth::rejected: road rejected transactions road=2717 txs=20716 rejected=594 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=594
+2026-12-09T03:48:11.253433Z  INFO seth_follow: app hash matches the committee road=2746 checked=2746 roads_per_sec=5.0
+2026-12-09T03:48:21.417936Z  INFO seth_follow: app hash matches the committee road=2797 checked=2796 roads_per_sec=5.0
+2026-12-09T03:48:26.135157Z  INFO seth::rejected: road rejected transactions road=2811 txs=46369 rejected=26247 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=26247
+2026-12-09T03:48:27.104142Z  INFO seth::rejected: road rejected transactions road=2814 txs=46955 rejected=8827 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=8827
+2026-12-09T03:48:28.001042Z  INFO seth::rejected: road rejected transactions road=2815 txs=30415 rejected=4407 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=4407
+2026-12-09T03:48:28.824936Z  INFO seth::rejected: road rejected transactions road=2816 txs=52461 rejected=23868 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=23868
+2026-12-09T03:48:28.835537Z  INFO seth::rejected: road rejected transactions road=2817 txs=37496 rejected=3294 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=3294
+2026-12-09T03:48:30.478280Z  INFO seth::rejected: road rejected transactions road=2819 txs=46925 rejected=16121 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=16121
+2026-12-09T03:48:30.825256Z  INFO seth::rejected: road rejected transactions road=2820 txs=55942 rejected=23658 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=23658
+2026-12-09T03:48:31.610134Z  INFO seth::rejected: road rejected transactions road=2821 txs=41922 rejected=8597 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=8597
+2026-12-09T03:48:31.611396Z  INFO seth_follow: app hash matches the committee road=2821 checked=2820 roads_per_sec=2.0
+2026-12-09T03:48:32.544233Z  INFO seth::rejected: road rejected transactions road=2823 txs=54692 rejected=25816 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=25816
+2026-12-09T03:48:32.901972Z  INFO seth::rejected: road rejected transactions road=2824 txs=55538 rejected=26794 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=26794
+2026-12-09T03:48:33.419423Z  INFO seth::rejected: road rejected transactions road=2825 txs=36579 rejected=7553 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=7553
+2026-12-09T03:48:34.084331Z  INFO seth::rejected: road rejected transactions road=2826 txs=54988 rejected=25060 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=25060
+2026-12-09T03:48:34.636086Z  INFO seth::rejected: road rejected transactions road=2827 txs=55991 rejected=26330 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=26330
+2026-12-09T03:48:35.108403Z  INFO seth::rejected: road rejected transactions road=2828 txs=39426 rejected=10365 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=10365
+2026-12-09T03:48:35.807973Z  INFO seth::rejected: road rejected transactions road=2829 txs=52194 rejected=24716 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=24716
+2026-12-09T03:48:36.124186Z  INFO seth::rejected: road rejected transactions road=2830 txs=34860 rejected=7823 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=7823
+2026-12-09T03:48:36.901905Z  INFO seth::rejected: road rejected transactions road=2831 txs=64261 rejected=37424 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=37424
+2026-12-09T03:48:37.280898Z  INFO seth::rejected: road rejected transactions road=2832 txs=35700 rejected=7226 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=7226
+2026-12-09T03:48:38.516493Z  INFO seth::rejected: road rejected transactions road=2833 txs=25295 rejected=131 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=131
+2026-12-09T03:48:39.298134Z  INFO seth::rejected: road rejected transactions road=2834 txs=62615 rejected=37139 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=37139
+2026-12-09T03:48:40.312787Z  INFO seth::rejected: road rejected transactions road=2835 txs=42484 rejected=15797 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=15797
+2026-12-09T03:48:41.343405Z  INFO seth::rejected: road rejected transactions road=2836 txs=52224 rejected=23082 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=23082
+2026-12-09T03:48:42.392140Z  INFO seth::rejected: road rejected transactions road=2837 txs=33150 rejected=3548 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=3548
+2026-12-09T03:48:42.393831Z  INFO seth_follow: app hash matches the committee road=2837 checked=2836 roads_per_sec=1.0
+2026-12-09T03:48:43.765519Z  INFO seth::rejected: road rejected transactions road=2838 txs=56679 rejected=27884 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=27884
+2026-12-09T03:48:45.130091Z  INFO seth::rejected: road rejected transactions road=2839 txs=49033 rejected=19793 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=19793
+2026-12-09T03:48:45.658284Z  INFO seth::rejected: road rejected transactions road=2840 txs=47865 rejected=19032 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=19032
+2026-12-09T03:48:46.295185Z  INFO seth::rejected: road rejected transactions road=2841 txs=39810 rejected=10277 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=10277
+2026-12-09T03:48:47.048591Z  INFO seth::rejected: road rejected transactions road=2842 txs=59018 rejected=29058 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=29058
+2026-12-09T03:48:47.630162Z  INFO seth::rejected: road rejected transactions road=2843 txs=51003 rejected=16884 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=16884
+2026-12-09T03:48:49.037071Z  INFO seth::rejected: road rejected transactions road=2844 txs=80956 rejected=33034 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=33034
+2026-12-09T03:48:49.967227Z  INFO seth::rejected: road rejected transactions road=2845 txs=99446 rejected=38231 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=38231
+2026-12-09T03:48:50.662588Z  INFO seth::rejected: road rejected transactions road=2846 txs=58076 rejected=14952 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=14952
+2026-12-09T03:48:51.597220Z  WARN seth_validator::node: view timed out road=2847 view=0 leader="ed357e1c4e5e18a78bf5ca5ac5588220267322e4c124f4130ce306ea73b69d9f" proposal=true prepares=18 commits=0 timeouts=23 quorum=27 timed_out=1
+2026-12-09T03:48:52.479523Z  INFO seth::rejected: road rejected transactions road=2847 txs=74001 rejected=31998 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=31998
+2026-12-09T03:48:52.481767Z  INFO seth_follow: app hash matches the committee road=2847 checked=2846 roads_per_sec=1.0
+2026-12-09T03:48:53.281590Z  INFO seth::rejected: road rejected transactions road=2848 txs=65566 rejected=23774 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=23774
+2026-12-09T03:48:54.496870Z  INFO seth::rejected: road rejected transactions road=2849 txs=67222 rejected=35766 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=35766
+2026-12-09T03:48:55.149068Z  INFO seth::rejected: road rejected transactions road=2850 txs=65901 rejected=28475 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=28475
+2026-12-09T03:48:56.376589Z  INFO seth::rejected: road rejected transactions road=2851 txs=61637 rejected=29921 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=29921
+2026-12-09T03:48:57.199015Z  INFO seth::rejected: road rejected transactions road=2852 txs=100518 rejected=62593 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=62593
+2026-12-09T03:48:58.280323Z  INFO seth::rejected: road rejected transactions road=2853 txs=125370 rejected=57372 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=57372
+2026-12-09T03:48:59.400812Z  INFO seth::rejected: road rejected transactions road=2854 txs=87891 rejected=30350 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=30350
+2026-12-09T03:49:00.444258Z  INFO seth::rejected: road rejected transactions road=2855 txs=80239 rejected=35574 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=35574
+2026-12-09T03:49:01.157500Z  INFO seth::rejected: road rejected transactions road=2856 txs=103115 rejected=43016 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=43016
+2026-12-09T03:49:02.307724Z  INFO seth::rejected: road rejected transactions road=2857 txs=94391 rejected=44201 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=44201
+2026-12-09T03:49:03.381027Z  INFO seth::rejected: road rejected transactions road=2858 txs=100117 rejected=56416 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=56416
+2026-12-09T03:49:03.384121Z  INFO seth_follow: app hash matches the committee road=2858 checked=2857 roads_per_sec=1.0
+2026-12-09T03:49:04.341844Z  INFO seth::rejected: road rejected transactions road=2859 txs=89206 rejected=54688 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=54688
+2026-12-09T03:49:05.286295Z  INFO seth::rejected: road rejected transactions road=2860 txs=125348 rejected=91511 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=91511
+2026-12-09T03:49:06.816943Z  INFO seth::rejected: road rejected transactions road=2861 txs=121263 rejected=77911 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=77911
+2026-12-09T03:49:07.824584Z  INFO seth::rejected: road rejected transactions road=2862 txs=105238 rejected=55884 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=55884
+2026-12-09T03:49:08.910588Z  INFO seth::rejected: road rejected transactions road=2863 txs=99984 rejected=56034 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=56034
+2026-12-09T03:49:09.898745Z  INFO seth::rejected: road rejected transactions road=2864 txs=55929 rejected=17960 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=17960
+2026-12-09T03:49:10.686726Z  INFO seth::rejected: road rejected transactions road=2865 txs=67425 rejected=29598 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=29598
+2026-12-09T03:49:11.997385Z  INFO seth::rejected: road rejected transactions road=2866 txs=119848 rejected=77365 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=77365
+2026-12-09T03:49:12.748043Z  INFO seth::rejected: road rejected transactions road=2867 txs=111998 rejected=73738 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=73738
+2026-12-09T03:49:13.980667Z  INFO seth::rejected: road rejected transactions road=2868 txs=110442 rejected=76938 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=76938
+2026-12-09T03:49:13.984426Z  INFO seth_follow: app hash matches the committee road=2868 checked=2867 roads_per_sec=1.0
+2026-12-09T03:49:15.474091Z  INFO seth::rejected: road rejected transactions road=2869 txs=149103 rejected=108196 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=108196
+2026-12-09T03:49:17.307462Z  INFO seth::rejected: road rejected transactions road=2870 txs=138175 rejected=86347 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=86347
+2026-12-09T03:49:18.280647Z  INFO seth::rejected: road rejected transactions road=2871 txs=113184 rejected=65566 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=65566
+2026-12-09T03:49:19.224189Z  INFO seth::rejected: road rejected transactions road=2872 txs=99077 rejected=43956 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=43956
+2026-12-09T03:49:20.828644Z  INFO seth::rejected: road rejected transactions road=2873 txs=126111 rejected=73659 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=73659
+2026-12-09T03:49:22.003900Z  INFO seth::rejected: road rejected transactions road=2874 txs=154238 rejected=112135 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=112135
+2026-12-09T03:49:23.411792Z  INFO seth::rejected: road rejected transactions road=2875 txs=141760 rejected=100178 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=100178
+2026-12-09T03:49:25.427773Z  INFO seth::rejected: road rejected transactions road=2876 txs=171010 rejected=132088 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=132088
+2026-12-09T03:49:25.434794Z  INFO seth_follow: app hash matches the committee road=2876 checked=2875 roads_per_sec=1.0
+2026-12-09T03:49:26.491736Z  INFO seth::rejected: road rejected transactions road=2877 txs=172144 rejected=123475 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=123475
+2026-12-09T03:49:27.732390Z  INFO seth::rejected: road rejected transactions road=2878 txs=142674 rejected=95003 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=95003
+2026-12-09T03:49:29.203770Z  INFO seth::rejected: road rejected transactions road=2879 txs=109113 rejected=57237 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=57237
+2026-12-09T03:49:30.395515Z  INFO seth::rejected: road rejected transactions road=2880 txs=113954 rejected=75587 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=75587
+2026-12-09T03:49:32.523497Z  INFO seth::rejected: road rejected transactions road=2881 txs=162692 rejected=120009 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=120009
+2026-12-09T03:49:35.430350Z  INFO seth::rejected: road rejected transactions road=2882 txs=133333 rejected=96481 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=96481
+2026-12-09T03:49:35.437012Z  INFO seth_follow: app hash matches the committee road=2882 checked=2882 roads_per_sec=1.0
+2026-12-09T03:49:35.460238Z  INFO seth::rejected: road rejected transactions road=2883 txs=186217 rejected=152166 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=152166
+2026-12-09T03:49:36.341441Z  INFO seth::rejected: road rejected transactions road=2884 txs=173241 rejected=131123 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=131123
+2026-12-09T03:49:36.471138Z  WARN seth_validator::node: view timed out road=2885 view=0 leader="48d6a1d5fb18d96469633aacb7952dc8950f9df813bf2c2410d78c561691d8ca" proposal=true prepares=27 commits=3 timeouts=0 quorum=27 timed_out=1
+2026-12-09T03:49:38.234782Z  INFO seth::rejected: road rejected transactions road=2885 txs=162790 rejected=117180 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=117180
+2026-12-09T03:49:39.173602Z  INFO seth::rejected: road rejected transactions road=2886 txs=76987 rejected=38551 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=38551
+2026-12-09T03:49:40.508942Z  INFO seth::rejected: road rejected transactions road=2887 txs=127590 rejected=86118 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=86118
+2026-12-09T03:49:41.943362Z  INFO seth::rejected: road rejected transactions road=2888 txs=121371 rejected=73642 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=73642
+2026-12-09T03:49:43.642842Z  INFO seth::rejected: road rejected transactions road=2889 txs=148258 rejected=111685 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=111685
+2026-12-09T03:49:45.373937Z  INFO seth::rejected: road rejected transactions road=2890 txs=180302 rejected=137342 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=137342
+2026-12-09T03:49:47.005914Z  INFO seth::rejected: road rejected transactions road=2891 txs=183496 rejected=150933 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=150933
+2026-12-09T03:49:47.013631Z  INFO seth_follow: app hash matches the committee road=2891 checked=2890 roads_per_sec=1.0
+2026-12-09T03:49:48.838855Z  INFO seth::rejected: road rejected transactions road=2892 txs=204807 rejected=162000 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=162000
+2026-12-09T03:49:50.824125Z  INFO seth::rejected: road rejected transactions road=2893 txs=183821 rejected=130785 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=130785
+2026-12-09T03:49:53.262432Z  INFO seth::rejected: road rejected transactions road=2894 txs=185282 rejected=125309 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=125309
+2026-12-09T03:49:54.061363Z  INFO seth::rejected: road rejected transactions road=2895 txs=168363 rejected=109255 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=109255
+2026-12-09T03:49:56.157269Z  INFO seth::rejected: road rejected transactions road=2896 txs=178299 rejected=127685 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=127685
+2026-12-09T03:49:57.991816Z  INFO seth::rejected: road rejected transactions road=2897 txs=187469 rejected=140837 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=140837
+2026-12-09T03:49:57.999682Z  INFO seth_follow: app hash matches the committee road=2897 checked=2896 roads_per_sec=1.0
+2026-12-09T03:49:59.165688Z  INFO seth::rejected: road rejected transactions road=2898 txs=120272 rejected=81631 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=81631
+2026-12-09T03:50:00.914390Z  INFO seth::rejected: road rejected transactions road=2899 txs=211858 rejected=169493 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=169493
+2026-12-09T03:50:06.474326Z  WARN seth_validator::node: view timed out road=2903 view=1 leader="857a6821148ec3e36703b6cb543f977aacf86d9d91153c8d63836cf48d044305" proposal=false prepares=0 commits=0 timeouts=0 quorum=27 timed_out=1
+2026-12-09T03:50:09.852098Z  WARN seth_follow::validator: validator connection from=100.65.179.111:36472 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.853204Z  WARN seth_follow::validator: validator connection from=100.65.175.22:52536 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.853259Z  WARN seth_follow::validator: validator connection from=100.65.177.240:34674 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.853299Z  WARN seth_follow::validator: validator connection from=100.65.180.69:58006 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.853341Z  WARN seth_follow::validator: validator connection from=100.65.172.207:36974 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.853440Z  WARN seth_follow::validator: validator connection from=100.65.176.155:34742 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.853438Z  WARN seth_follow::validator: validator connection from=100.65.178.33:44368 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.853481Z  WARN seth_follow::validator: validator connection from=100.65.179.180:33264 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.853511Z  WARN seth_follow::validator: validator connection from=100.65.172.178:60676 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.853576Z  WARN seth_follow: trying the next validator peer=devin-pq40-v-2.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.853925Z  WARN seth_follow::validator: validator connection from=100.65.175.166:35780 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.854327Z  WARN seth_follow::validator: validator connection from=100.65.182.249:42474 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.854343Z  WARN seth_follow::validator: validator connection from=100.65.174.148:32888 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.854361Z  WARN seth_follow::validator: validator connection from=100.65.173.184:35984 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.854395Z  WARN seth_follow::validator: validator connection from=100.65.173.50:40742 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.854408Z  WARN seth_follow::validator: validator connection from=100.65.174.90:40280 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.854437Z  WARN seth_follow::validator: validator connection from=100.65.178.218:58160 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.854863Z  WARN seth_follow::validator: validator connection from=100.65.176.199:45994 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.854917Z  WARN seth_follow::validator: validator connection from=100.65.175.219:53598 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.857481Z  WARN seth_follow::validator: validator connection from=100.65.174.233:38422 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.858984Z  WARN seth_follow::validator: validator connection from=100.65.179.31:59948 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.859804Z  WARN seth_follow::validator: validator connection from=100.65.180.182:42514 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.859919Z  WARN seth_follow::validator: validator connection from=100.65.182.37:46440 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.860446Z  WARN seth_follow::validator: validator connection from=100.65.177.22:45534 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.860604Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-2.devin-pq40:26000 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:09.860988Z  WARN seth_follow::validator: validator connection from=100.65.180.251:52124 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.861856Z  WARN seth_follow::validator: validator connection from=100.65.179.111:54674 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:09.863034Z  WARN seth_follow::validator: validator connection from=100.65.181.7:46150 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:09.863625Z  WARN seth_follow::validator: validator connection from=100.65.178.95:35314 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:10.867309Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-2.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:11.869154Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-2.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:12.872206Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-2.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:13.874844Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-2.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:14.877244Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-2.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:15.880029Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-2.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:16.882523Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-2.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:20.874343Z  WARN seth_follow::validator: validator connection from=100.65.172.207:36272 error=handshake timed out
+2026-12-09T03:50:23.257868Z  INFO seth::rejected: road rejected transactions road=2900 txs=141773 rejected=103137 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=103137
+2026-12-09T03:50:24.127778Z  INFO seth::rejected: road rejected transactions road=2901 txs=182979 rejected=135428 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=135428
+2026-12-09T03:50:24.175177Z  INFO seth::rejected: road rejected transactions road=2902 txs=190400 rejected=144077 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=144077
+2026-12-09T03:50:25.865009Z  INFO seth::rejected: road rejected transactions road=2903 txs=165620 rejected=114213 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=114213
+2026-12-09T03:50:25.885111Z  WARN seth_follow::validator: validator connection from=100.65.173.50:41958 error=handshake timed out
+2026-12-09T03:50:25.886278Z  WARN seth_follow::validator: validator connection from=100.65.182.249:36548 error=handshake timed out
+2026-12-09T03:50:27.190794Z  WARN seth_follow::validator: validator connection from=100.65.179.111:42378 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:27.670105Z  WARN seth_follow::validator: validator connection from=100.65.175.109:43248 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:27.680428Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-21.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:27.683332Z  WARN seth_follow::validator: validator connection from=100.65.175.109:56470 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:27.855022Z  INFO seth::rejected: road rejected transactions road=2904 txs=177225 rejected=117724 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=117724
+2026-12-09T03:50:28.753360Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-21.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:29.115647Z  WARN seth_follow::validator: validator connection from=100.65.182.37:55542 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:29.184923Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-7.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:29.213198Z  WARN seth_follow::validator: validator connection from=100.65.182.37:46422 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:29.667033Z  WARN seth_follow::validator: validator connection from=100.65.181.7:41690 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:29.673025Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-25.devin-pq40:26000 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:29.673867Z  WARN seth_follow::validator: validator connection from=100.65.181.7:35770 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:29.739171Z  WARN seth_follow::validator: validator connection from=100.65.178.95:56558 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:29.744246Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-23.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:29.747667Z  WARN seth_follow::validator: validator connection from=100.65.178.95:51624 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:29.754537Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-21.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:29.815168Z  WARN seth_follow::validator: validator connection from=100.65.180.251:36706 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:29.820884Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-26.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:29.821821Z  WARN seth_follow::validator: validator connection from=100.65.180.251:57424 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:30.100618Z  INFO seth::rejected: road rejected transactions road=2905 txs=169809 rejected=123081 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=123081
+2026-12-09T03:50:30.187024Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-7.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:30.775732Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-25.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:30.781721Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-21.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:30.908307Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-26.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:30.908927Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-23.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:31.028225Z  WARN seth_follow::validator: validator connection from=100.65.174.233:35832 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:31.040787Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-29.devin-pq40:26000 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:31.076110Z  WARN seth_follow::validator: validator connection from=100.65.174.233:59994 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:31.240351Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-7.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:31.778862Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-25.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:31.784194Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-21.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:31.808411Z  INFO seth::rejected: road rejected transactions road=2906 txs=186740 rejected=125624 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=125624
+2026-12-09T03:50:31.835830Z  INFO seth_follow: app hash matches the committee road=2906 checked=2905 roads_per_sec=1.0
+2026-12-09T03:50:31.910603Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-26.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:31.911648Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-23.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:32.042714Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-29.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:32.251443Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-7.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:32.807203Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-21.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:32.807469Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-25.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:32.912858Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-26.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:32.913308Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-23.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:32.952761Z  INFO seth::rejected: road rejected transactions road=2907 txs=155063 rejected=80449 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=80449
+2026-12-09T03:50:33.046955Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-29.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:33.255089Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-7.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:33.924444Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-25.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:33.924739Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-21.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:33.931307Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-26.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:33.931355Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-23.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:34.128122Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-29.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:34.342024Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-7.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:34.928039Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-25.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:34.933357Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-26.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:34.938225Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-23.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:35.130838Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-29.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:35.284403Z  WARN seth_follow::validator: validator connection from=100.65.180.182:33848 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:35.299733Z  WARN seth_follow::validator: validator connection from=100.65.180.182:42498 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:35.300952Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-6.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:35.302849Z  WARN seth_follow::validator: validator connection from=100.65.179.31:57748 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:35.310133Z  WARN seth_follow::validator: validator connection from=100.65.179.31:59940 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:35.316610Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-4.devin-pq40:26000 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:35.344284Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-7.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:35.443506Z  WARN seth_follow::validator: validator connection from=100.65.175.109:52370 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:35.474094Z  INFO seth::rejected: road rejected transactions road=2908 txs=187340 rejected=144776 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=144776
+2026-12-09T03:50:35.746305Z  WARN seth_follow::validator: validator connection from=100.65.179.111:53658 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:35.934282Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-25.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:35.939493Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-23.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:35.939957Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-26.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:36.150657Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-29.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:36.316838Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-6.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:36.345448Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-4.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:36.469497Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-7.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:36.936263Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-25.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:36.944619Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-23.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:36.944924Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-26.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:37.435297Z  WARN seth_follow::validator: validator connection from=100.65.182.37:39402 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:37.437154Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-29.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:37.437273Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-4.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:37.437284Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-6.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:37.636471Z  WARN seth_follow::validator: validator connection from=100.65.175.109:52388 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:37.803738Z  INFO seth::rejected: road rejected transactions road=2909 txs=175050 rejected=142804 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=142804
+2026-12-09T03:50:37.833989Z  WARN seth_follow::validator: validator connection from=100.65.180.251:36174 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:37.850523Z  WARN seth_follow::validator: validator connection from=100.65.178.95:52410 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:38.222522Z  WARN seth_follow::validator: validator connection from=100.65.179.111:34912 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:38.492086Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-6.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:38.509307Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-4.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:38.888752Z  WARN seth_follow::validator: validator connection from=100.65.181.7:47906 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:39.031471Z  WARN seth_follow::validator: validator connection from=100.65.174.233:50850 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:39.148385Z  WARN seth_validator::node: view timed out road=2911 view=0 leader="5d5baec06791f6ca80ca5ee73d2bdb9f7e0a614dfde60e263d3d8f209c4cb4a5" proposal=false prepares=0 commits=0 timeouts=12 quorum=27 timed_out=14
+2026-12-09T03:50:39.267886Z  WARN seth_follow::validator: validator connection from=100.65.175.109:52406 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:39.494178Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-6.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:39.511372Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-4.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:39.527244Z  WARN seth_follow::validator: validator connection from=100.65.182.37:39420 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:39.610905Z  INFO seth::rejected: road rejected transactions road=2910 txs=186395 rejected=154232 gas_used=3148288120 gas_limit=1000000000000 gas_limit_reached=0 nonce_too_high=0 nonce_too_low=0 insufficient_funds=0 other=154232
+2026-12-09T03:50:39.652118Z  WARN seth_follow::validator: validator connection from=100.65.179.218:42584 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:39.902336Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-37.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:39.903239Z  WARN seth_follow::validator: validator connection from=100.65.179.218:50430 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:39.911844Z  INFO seth_follow: stopping road=2911
+2026-12-09T03:50:40.017321Z  WARN seth_follow::validator: validator connection from=100.65.181.7:47884 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:40.025751Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-25.devin-pq40:26000 error=stream closed
+2026-12-09T03:50:40.328543Z  WARN seth_follow::validator: validator connection from=100.65.173.96:33160 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.343218Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-7.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.343248Z  WARN seth_follow::validator: validator connection from=100.65.173.96:33214 error=Broken pipe (os error 32)
+2026-12-09T03:50:40.343814Z  WARN seth_follow::validator: validator connection from=100.65.182.37:39374 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.344781Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-22.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.432563Z  WARN seth_follow::validator: validator connection from=100.65.182.189:47378 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:40.439093Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-15.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.440246Z  WARN seth_follow::validator: validator connection from=100.65.175.109:52340 error=Broken pipe (os error 32)
+2026-12-09T03:50:40.462970Z  WARN seth_follow::validator: validator connection from=100.65.182.189:47398 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.462981Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-21.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.466029Z  WARN seth_follow::validator: validator connection from=100.65.179.180:50708 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.472679Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-36.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.511190Z  WARN seth_follow::validator: validator connection from=100.65.178.174:45324 error=Broken pipe (os error 32)
+2026-12-09T03:50:40.540645Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-30.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.558931Z  WARN seth_follow::validator: validator connection from=100.65.178.174:45342 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.558977Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-29.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.561944Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-27.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.567447Z  WARN seth_follow::validator: validator connection from=100.65.173.232:43686 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.568934Z  WARN seth_follow::validator: validator connection from=100.65.174.233:50886 error=Broken pipe (os error 32)
+2026-12-09T03:50:40.570612Z  WARN seth_follow::validator: validator connection from=100.65.173.232:43672 error=Broken pipe (os error 32)
+2026-12-09T03:50:40.571903Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-12.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.581590Z  WARN seth_follow::validator: validator connection from=100.65.175.22:37082 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.597923Z  WARN seth_follow::validator: validator connection from=100.65.174.233:50840 error=Broken pipe (os error 32)
+2026-12-09T03:50:40.600152Z  WARN seth_follow::validator: validator connection from=100.65.182.87:34904 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.604023Z  WARN seth_follow::validator: validator connection from=100.65.180.251:36204 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.605776Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-6.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:40.612465Z  WARN seth_follow::validator: validator connection from=100.65.180.251:36150 error=Broken pipe (os error 32)
+2026-12-09T03:50:40.612635Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-4.devin-pq40:26000 error=Connection refused (os error 111)
+2026-12-09T03:50:40.619631Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-33.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.619657Z  WARN seth_follow::validator: validator connection from=100.65.182.249:51130 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:40.620587Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-16.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.630004Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-26.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.630143Z  WARN seth_follow::validator: validator connection from=100.65.175.219:43670 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.630145Z  WARN seth_follow::validator: validator connection from=100.65.175.22:52510 error=Broken pipe (os error 32)
+2026-12-09T03:50:40.631258Z  WARN seth_follow::validator: validator connection from=100.65.182.87:60970 error=Broken pipe (os error 32)
+2026-12-09T03:50:40.631417Z  WARN seth_follow::validator: validator connection from=100.65.176.50:60306 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:40.643947Z  WARN seth_follow::validator: validator connection from=100.65.174.36:38806 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.645719Z  WARN seth_follow::validator: validator connection from=100.65.176.50:53756 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.645732Z  WARN seth_follow::validator: validator connection from=100.65.181.83:42948 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.647168Z  WARN seth_follow::validator: validator connection from=100.65.172.178:39018 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.648376Z  WARN seth_follow::validator: validator connection from=100.65.172.178:58110 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:40.650575Z  WARN seth_follow::validator: validator connection from=100.65.181.83:42926 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:40.650595Z  WARN seth_follow::validator: validator connection from=100.65.179.180:33250 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.650699Z  WARN seth_follow::validator: validator connection from=100.65.175.219:40678 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:40.650709Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-0.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.650873Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-8.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.651589Z  WARN seth_follow::validator: validator connection from=100.65.177.184:60434 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.651719Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-24.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.651759Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-34.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.682578Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-1.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.684869Z  WARN seth_follow::validator: validator connection from=100.65.177.84:39160 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.685713Z  WARN seth_follow::validator: validator connection from=100.65.177.84:39178 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.689356Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-17.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.691304Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-11.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.696492Z  WARN seth_follow::validator: validator connection from=100.65.180.2:34320 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.698153Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-5.devin-pq40:26000 error=Connection reset by peer (os error 104)
+2026-12-09T03:50:40.698212Z  WARN seth_follow::validator: validator connection from=100.65.180.2:34322 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.704331Z  WARN seth_follow::validator: validator connection from=100.65.176.199:35972 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.705538Z  WARN seth_follow::validator: validator connection from=100.65.176.199:52448 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.707713Z  WARN seth_follow::validator: validator connection from=100.65.177.240:59040 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.710637Z  WARN seth_follow::validator: validator connection peer=devin-pq40-v-32.devin-pq40:26000 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.711722Z  WARN seth_validator::node: lane block not held error=task 770378 was cancelled
+2026-12-09T03:50:40.712426Z  WARN seth_follow::validator: validator connection from=100.65.174.36:48430 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+2026-12-09T03:50:40.713743Z  WARN seth_follow::validator: validator connection from=100.65.174.148:39190 error=peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof

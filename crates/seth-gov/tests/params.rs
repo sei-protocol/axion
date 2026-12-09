@@ -44,6 +44,7 @@ fn staking() -> Staking {
         max_entries: 7,
         max_voting_power_ratio: U256::from(E18 / 5),
         max_voting_power_enforcement_threshold: U256::from(1_000_000),
+        create_validator_enabled: false,
     }
 }
 

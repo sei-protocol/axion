@@ -39,6 +39,8 @@ const STAGED_DELEGATIONS: u64 = 23;
 const STAGED_INBOUND: u64 = 24;
 const STAGED_WORK: u64 = 25;
 const PARAMS: u64 = 26;
+const PENDING_COMMISSION_SET: u64 = 32;
+const PENDING_COMMISSIONS: u64 = 34;
 
 /// A struct member: its slot from the struct's base, and its byte offset in
 /// that slot.
@@ -49,6 +51,7 @@ pub struct Member(pub u64, pub usize);
 const V_CONSENSUS_PUBKEY: Member = Member(0, 0);
 const V_JAILED: Member = Member(1, 0);
 const V_STATUS: Member = Member(1, 1);
+const V_UNRANKED: Member = Member(1, 2);
 const V_TOKENS: Member = Member(2, 0);
 const V_DELEGATOR_SHARES: Member = Member(3, 0);
 pub const V_MONIKER: Member = Member(4, 0);
@@ -64,6 +67,14 @@ pub const V_COMMISSION_MAX_CHANGE: Member = Member(12, 0);
 pub const V_COMMISSION_UPDATE: Member = Member(13, 0);
 const V_MIN_SELF_DELEGATION: Member = Member(14, 0);
 const VALIDATOR_SLOTS: u64 = 15;
+
+// StakingStorage.PendingCommission.
+const PC_RATE: Member = Member(0, 0);
+const PC_EPOCH: Member = Member(1, 0);
+const PENDING_COMMISSION_SLOTS: u64 = 2;
+
+/// The most validators the power index holds.
+pub const MAX_RANKED_VALIDATORS: u64 = 2 * MAX_BONDED_VALIDATORS as u64;
 
 // ValidatorPower.
 const VP_OPERATOR: Member = Member(0, 0);
@@ -151,6 +162,8 @@ pub struct Validator {
     pub consensus_pubkey: B256,
     pub jailed: bool,
     pub status: u8,
+    /// Whether the power index holds the validator.
+    pub ranked: bool,
     pub tokens: U256,
     pub delegator_shares: U256,
     pub unbonding_height: u64,
@@ -195,6 +208,54 @@ impl Validator {
             Wide::from(self.delegator_shares),
         )
     }
+}
+
+/// A validator's description, its fields as stored bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Description {
+    pub moniker: Vec<u8>,
+    pub identity: Vec<u8>,
+    pub website: Vec<u8>,
+    pub security_contact: Vec<u8>,
+    pub details: Vec<u8>,
+}
+
+impl Description {
+    pub fn fields(&self) -> [&[u8]; 5] {
+        [
+            &self.moniker,
+            &self.identity,
+            &self.website,
+            &self.security_contact,
+            &self.details,
+        ]
+    }
+}
+
+const DESCRIPTION_MEMBERS: [Member; 5] = [
+    V_MONIKER,
+    V_IDENTITY,
+    V_WEBSITE,
+    V_SECURITY_CONTACT,
+    V_DETAILS,
+];
+
+/// A validator's 1e18-scaled commission rates and the time, in nanoseconds,
+/// its rate was last set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Commission {
+    pub rate: U256,
+    pub max_rate: U256,
+    pub max_change_rate: U256,
+    pub update_time: u64,
+}
+
+/// A commission rate an editValidator call set and the epoch at whose end it
+/// takes effect.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingCommission {
+    pub rate: U256,
+    pub epoch: u64,
 }
 
 /// A member of the bonded set.
@@ -252,6 +313,10 @@ pub(super) fn validator_base(op: Address) -> U256 {
     map_address(slot(VALIDATORS), op)
 }
 
+fn pending_commission_base(op: Address) -> U256 {
+    map_address(slot(PENDING_COMMISSIONS), op)
+}
+
 fn validator_by_pubkey_slot(pubkey: B256) -> U256 {
     map_word(slot(VALIDATORS_BY_CONSENSUS_PUBKEY), pubkey)
 }
@@ -300,6 +365,9 @@ impl<'s> StakingStore<'s> {
             max_voting_power_enforcement_threshold: self
                 .s
                 .u256(at(base, P_MAX_VOTING_POWER_ENFORCEMENT_THRESHOLD)),
+            // Staking's copy leaves it out: the gate reads the param as it
+            // stands.
+            create_validator_enabled: false,
         }
     }
 
@@ -356,6 +424,9 @@ impl<'s> StakingStore<'s> {
             consensus_pubkey: s.word(at(base, V_CONSENSUS_PUBKEY)).into(),
             jailed: s.bool(at(base, V_JAILED), V_JAILED.1),
             status,
+            // Stored negated: a record whose byte was never written reads as
+            // ranked.
+            ranked: !s.bool(at(base, V_UNRANKED), V_UNRANKED.1),
             tokens: s.u256(at(base, V_TOKENS)),
             delegator_shares: s.u256(at(base, V_DELEGATOR_SHARES)),
             unbonding_height: s.u64(at(base, V_UNBONDING_HEIGHT), V_UNBONDING_HEIGHT.1),
@@ -370,6 +441,7 @@ impl<'s> StakingStore<'s> {
         s.set_word(at(base, V_CONSENSUS_PUBKEY), v.consensus_pubkey.0);
         s.set_bool(at(base, V_JAILED), V_JAILED.1, v.jailed);
         s.set_u8(at(base, V_STATUS), V_STATUS.1, v.status);
+        s.set_bool(at(base, V_UNRANKED), V_UNRANKED.1, !v.ranked);
         s.set_u256(at(base, V_TOKENS), v.tokens);
         s.set_u256(at(base, V_DELEGATOR_SHARES), v.delegator_shares);
         s.set_u64(
@@ -388,19 +460,96 @@ impl<'s> StakingStore<'s> {
     /// Clears every slot of the validator, its description's strings included.
     pub fn delete_validator(&mut self, op: Address) -> Result<(), InvalidString> {
         let base = validator_base(op);
-        for m in [
-            V_MONIKER,
-            V_IDENTITY,
-            V_WEBSITE,
-            V_SECURITY_CONTACT,
-            V_DETAILS,
-        ] {
+        for m in DESCRIPTION_MEMBERS {
             self.s.set_string(at(base, m), "")?;
         }
         for i in 0..VALIDATOR_SLOTS {
             self.s.set_word(offset(base, i), [0; 32]);
         }
         Ok(())
+    }
+
+    /// `op`'s stored description. A field that does not decode reads as
+    /// empty.
+    pub fn description(&mut self, op: Address) -> Description {
+        let base = validator_base(op);
+        let [moniker, identity, website, security_contact, details] =
+            DESCRIPTION_MEMBERS.map(|m| self.s.bytes(at(base, m)).unwrap_or_default());
+        Description {
+            moniker,
+            identity,
+            website,
+            security_contact,
+            details,
+        }
+    }
+
+    pub fn set_description(&mut self, op: Address, d: &Description) -> Result<(), InvalidString> {
+        let base = validator_base(op);
+        for (m, value) in DESCRIPTION_MEMBERS.into_iter().zip(d.fields()) {
+            self.s.set_bytes(at(base, m), value)?;
+        }
+        Ok(())
+    }
+
+    pub fn commission(&mut self, op: Address) -> Commission {
+        let base = validator_base(op);
+        Commission {
+            rate: self.s.u256(at(base, V_COMMISSION_RATE)),
+            max_rate: self.s.u256(at(base, V_COMMISSION_MAX_RATE)),
+            max_change_rate: self.s.u256(at(base, V_COMMISSION_MAX_CHANGE)),
+            update_time: self
+                .s
+                .u64(at(base, V_COMMISSION_UPDATE), V_COMMISSION_UPDATE.1),
+        }
+    }
+
+    pub fn set_commission(&mut self, op: Address, c: &Commission) {
+        let base = validator_base(op);
+        self.s.set_u256(at(base, V_COMMISSION_RATE), c.rate);
+        self.s.set_u256(at(base, V_COMMISSION_MAX_RATE), c.max_rate);
+        self.s
+            .set_u256(at(base, V_COMMISSION_MAX_CHANGE), c.max_change_rate);
+        self.s.set_u64(
+            at(base, V_COMMISSION_UPDATE),
+            V_COMMISSION_UPDATE.1,
+            c.update_time,
+        );
+    }
+
+    /// Every operator with a pending commission rate change.
+    pub fn pending_commission_set() -> Set {
+        Set {
+            base: slot(PENDING_COMMISSION_SET),
+        }
+    }
+
+    /// `op`'s pending commission rate change, if it has one.
+    pub fn pending_commission(&mut self, op: Address) -> Option<PendingCommission> {
+        if !Self::pending_commission_set().contains(&mut self.s, address_key(op)) {
+            return None;
+        }
+        let base = pending_commission_base(op);
+        Some(PendingCommission {
+            rate: self.s.u256(at(base, PC_RATE)),
+            epoch: self.s.u64(at(base, PC_EPOCH), PC_EPOCH.1),
+        })
+    }
+
+    pub fn set_pending_commission(&mut self, op: Address, p: &PendingCommission) {
+        let base = pending_commission_base(op);
+        self.s.set_u256(at(base, PC_RATE), p.rate);
+        self.s.set_u64(at(base, PC_EPOCH), PC_EPOCH.1, p.epoch);
+        Self::pending_commission_set().add(&mut self.s, address_key(op));
+    }
+
+    /// Removes `op`'s pending commission rate change, if it has one.
+    pub fn clear_pending_commission(&mut self, op: Address) {
+        let base = pending_commission_base(op);
+        for i in 0..PENDING_COMMISSION_SLOTS {
+            self.s.set_word(offset(base, i), [0; 32]);
+        }
+        Self::pending_commission_set().remove(&mut self.s, address_key(op));
     }
 
     pub fn validator_power(&mut self, op: Address) -> U256 {
@@ -1023,7 +1172,9 @@ impl StakingStore<'_> {
 }
 
 impl StakingStore<'_> {
-    /// Sets `v`'s tokens and shares, moving it in the power index unless jailed.
+    /// Sets `v`'s tokens and shares. A ranked `v` moves to its new place in
+    /// the power index, and an unranked one that is not jailed is ranked if
+    /// `rank` admits it.
     pub fn set_tokens_and_shares(
         &mut self,
         op: Address,
@@ -1031,11 +1182,44 @@ impl StakingStore<'_> {
         tokens: U256,
         shares: U256,
     ) -> Result<(), String> {
-        if !v.jailed {
+        if v.ranked {
             self.power_move(op, consensus_power(v.tokens), consensus_power(tokens))?;
+        } else if !v.jailed {
+            v.ranked = self.rank(op, consensus_power(tokens))?;
         }
         (v.tokens, v.delegator_shares) = (tokens, shares);
         self.set_validator(op, v);
+        Ok(())
+    }
+
+    /// Adds `op`, which the power index does not hold, to it at `power`, and
+    /// reports whether it did. It does so when `power` is positive and either
+    /// fewer than `MAX_RANKED_VALIDATORS` are ranked or `op` ranks before the
+    /// last of them, which then stops being ranked.
+    fn rank(&mut self, op: Address, power: U256) -> Result<bool, String> {
+        if power.is_zero() {
+            return Ok(false);
+        }
+        let n = self.power_len();
+        if n >= MAX_RANKED_VALIDATORS {
+            let last = self.power_at(n - 1);
+            if !ranks_before(power, op, self.validator_power(last), last) {
+                return Ok(false);
+            }
+            self.unrank(last)?;
+        }
+        self.power_insert(op, power);
+        Ok(true)
+    }
+
+    /// Takes `op`'s validator, which must be ranked, out of the power index.
+    fn unrank(&mut self, op: Address) -> Result<(), String> {
+        let mut v = self
+            .validator(op)
+            .ok_or_else(|| format!("{}: {op}", super::endblock::ERR_UNKNOWN_VALIDATOR))?;
+        self.power_remove(op, consensus_power(v.tokens))?;
+        v.ranked = false;
+        self.set_validator(op, &v);
         Ok(())
     }
 
@@ -1142,6 +1326,8 @@ mod tests {
             ("migrating", 29),
             ("migrationCursor", 30),
             ("migrationFailures", 31),
+            ("pendingCommissionSet", PENDING_COMMISSION_SET),
+            ("pendingCommissions", PENDING_COMMISSIONS),
         ]);
         assert_eq!(got, want);
 
@@ -1156,6 +1342,7 @@ mod tests {
                         ("consensusPubkey", V_CONSENSUS_PUBKEY),
                         ("jailed", V_JAILED),
                         ("status", V_STATUS),
+                        ("unranked", V_UNRANKED),
                         ("tokens", V_TOKENS),
                         ("delegatorShares", V_DELEGATOR_SHARES),
                         ("description", V_MONIKER),
@@ -1317,6 +1504,13 @@ mod tests {
             (
                 "struct StakingStorage.QueueBounds",
                 (vec![("head", QUEUE_HEAD), ("tail", QUEUE_TAIL)], 1),
+            ),
+            (
+                "struct StakingStorage.PendingCommission",
+                (
+                    vec![("rate", PC_RATE), ("epoch", PC_EPOCH)],
+                    PENDING_COMMISSION_SLOTS,
+                ),
             ),
             (
                 "struct AddressSet",

@@ -43,6 +43,7 @@ fn test_params() -> Staking {
         max_entries: 7,
         max_voting_power_ratio: dec::ONE,
         max_voting_power_enforcement_threshold: U256::ZERO,
+        create_validator_enabled: false,
     }
 }
 
@@ -107,6 +108,7 @@ impl Harness {
                 tokens,
                 delegator_shares: shares(tokens),
                 min_self_delegation: sei(1),
+                ranked: true,
                 ..Default::default()
             };
             st.set_validator(op, &v);
@@ -280,14 +282,15 @@ impl Harness {
     }
 
     /// sei-chain's `requireInvariants`: shares, delegator indexes, escrows and
-    /// the power index agree with the validators.
+    /// the power index agree with the validators, and the power index holds
+    /// the ranked validators, none of them jailed.
     fn require_invariants(&mut self, delegators: &[Address]) {
         let delegators: Vec<Address> = delegators
             .iter()
             .copied()
             .chain([VAL1, VAL2, VAL3])
             .collect();
-        let (mut bonded, mut not_bonded, mut unjailed) = (U256::ZERO, U256::ZERO, vec![]);
+        let (mut bonded, mut not_bonded, mut ranked) = (U256::ZERO, U256::ZERO, vec![]);
         for op in [VAL1, VAL2, VAL3] {
             let Some(v) = self.store().validator(op) else {
                 continue;
@@ -313,8 +316,9 @@ impl Harness {
             } else {
                 not_bonded += v.tokens;
             }
-            if !v.jailed {
-                unjailed.push(op);
+            if v.ranked {
+                assert!(!v.jailed, "ranked {op} is not jailed");
+                ranked.push(op);
             }
             assert_eq!(st.validator_by_pubkey(v.consensus_pubkey), op);
         }
@@ -338,10 +342,7 @@ impl Harness {
             );
         }
         index.sort();
-        assert_eq!(
-            index, unjailed,
-            "the power index holds every unjailed validator"
-        );
+        assert_eq!(index, ranked, "the power index holds the ranked validators");
     }
 }
 
@@ -1188,6 +1189,16 @@ fn expected_changes(v: &serde_json::Value) -> Changes {
 /// The slot of staking's staged work.
 const STAGED_WORK_SLOT: u64 = 25;
 
+/// Sets the CreateValidatorEnabled param as a passed gov proposal would.
+fn set_create_validator_enabled(state: &mut MemState, on: bool) {
+    let change = params::Change {
+        subspace: b"staking".to_vec(),
+        key: b"CreateValidatorEnabled".to_vec(),
+        value: U256::from(on as u8).to_be_bytes::<32>().to_vec(),
+    };
+    params::apply(state, &[change]).unwrap();
+}
+
 /// Replays the calls and EndBlocks `parity/sei-chain/stakingcalls` ran against
 /// sei-chain, or the file `STAKING_CALLS` names, and checks each returns, logs,
 /// fails and changes the same.
@@ -1209,6 +1220,10 @@ fn calls_match_sei_chain() {
     for (i, c) in vectors["calls"].as_array().unwrap().iter().enumerate() {
         if let Some(work) = c["stagedWork"].as_u64() {
             state.set_storage(ADDRESS, U256::from(STAGED_WORK_SLOT), U256::from(work));
+        }
+        let gated = c["createValidatorDisabled"].as_bool().unwrap_or(false);
+        if gated {
+            set_create_validator_enabled(&mut state, false);
         }
         let before = state.clone();
         let caller = parse(&c["caller"]);
@@ -1266,6 +1281,9 @@ fn calls_match_sei_chain() {
             expected_changes(&c["changed"]),
             "call {i}"
         );
+        if gated {
+            set_create_validator_enabled(&mut state, true);
+        }
         let (slots, seized) = expected_changes(&c["tamper"]);
         let restore: Vec<_> = slots
             .iter()

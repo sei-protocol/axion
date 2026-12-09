@@ -6,11 +6,7 @@ use super::dec::{self, Wide};
 use super::delegation::{ERR_NO_DELEGATION, ERR_NO_VALIDATOR_FOUND};
 use super::methods::{halt, Query, Stop, Value};
 use super::staged::STAGED_DELEGATE;
-use super::storage::{
-    at, validator_base, Queue, StakingStore, Validator, V_COMMISSION_MAX_CHANGE,
-    V_COMMISSION_MAX_RATE, V_COMMISSION_RATE, V_COMMISSION_UPDATE, V_DETAILS, V_IDENTITY,
-    V_MONIKER, V_SECURITY_CONTACT, V_WEBSITE,
-};
+use super::storage::{Description, Queue, StakingStore, Validator};
 use super::{bonded_escrow, not_bonded_escrow};
 use crate::abi::{encode, Token};
 use crate::solstorage::{member_address, Set};
@@ -56,15 +52,19 @@ fn page(st: &mut StakingStore<'_>, set: Set, key: &[u8]) -> Result<(u64, u64, Ve
 /// A validator as the ABI's `Validator` tuple.
 struct ValidatorData {
     words: [U256; 6],
-    description: [String; 5],
-    tail: [U256; 7],
+    description: Description,
+    tail: [U256; 10],
 }
 
 impl ValidatorData {
     fn token(&self) -> Token<'_> {
         let mut items: Vec<Token<'_>> = self.words.iter().map(|w| Token::Uint(*w)).collect();
         items.push(Token::Tuple(
-            self.description.iter().map(|s| Token::String(s)).collect(),
+            self.description
+                .fields()
+                .into_iter()
+                .map(Token::Bytes)
+                .collect(),
         ));
         items.extend(self.tail.iter().map(|w| Token::Uint(*w)));
         Token::Tuple(items)
@@ -72,15 +72,8 @@ impl ValidatorData {
 }
 
 fn validator_data(st: &mut StakingStore<'_>, op: Address, v: &Validator) -> ValidatorData {
-    let base = validator_base(op);
-    let mut string = |m| st.s.string(at(base, m)).unwrap_or_default();
-    let description = [
-        string(V_MONIKER),
-        string(V_IDENTITY),
-        string(V_WEBSITE),
-        string(V_SECURITY_CONTACT),
-        string(V_DETAILS),
-    ];
+    let c = st.commission(op);
+    let pending = st.pending_commission(op);
     ValidatorData {
         words: [
             address_word(op),
@@ -90,15 +83,18 @@ fn validator_data(st: &mut StakingStore<'_>, op: Address, v: &Validator) -> Vali
             v.tokens,
             v.delegator_shares,
         ],
-        description,
+        description: st.description(op),
         tail: [
             U256::from(v.unbonding_height),
             U256::from(v.unbonding_time),
-            st.s.u256(at(base, V_COMMISSION_RATE)),
-            st.s.u256(at(base, V_COMMISSION_MAX_RATE)),
-            st.s.u256(at(base, V_COMMISSION_MAX_CHANGE)),
-            U256::from(st.s.u64(at(base, V_COMMISSION_UPDATE), V_COMMISSION_UPDATE.1)),
+            c.rate,
+            c.max_rate,
+            c.max_change_rate,
+            U256::from(c.update_time),
             v.min_self_delegation,
+            U256::from(pending.is_some()),
+            pending.as_ref().map_or(U256::ZERO, |p| p.rate),
+            U256::from(pending.map_or(0, |p| p.epoch)),
         ],
     }
 }

@@ -16,6 +16,7 @@ use super::storage::{
     RQ_DELEGATOR, RQ_DST_VALIDATOR, RQ_SRC_VALIDATOR, STATUS_BONDED, STATUS_UNBONDED,
     STATUS_UNBONDING, VQ_OPERATOR, VQ_UNBONDING_HEIGHT,
 };
+use super::validator::apply_commission_changes;
 use super::{bonded_escrow, consensus_power, not_bonded_escrow};
 use crate::params;
 
@@ -26,7 +27,9 @@ pub const END_BLOCK_BUDGET: u64 = 3_000;
 pub(super) const DEGRADED: &str = "stored data does not add up";
 const ERR_NO_BONDED_POWER: &str = "the bonded set would have no power";
 const ERR_JAILED_IN_POWER_INDEX: &str = "jailed validator in the power index";
-const ERR_UNKNOWN_VALIDATOR: &str = "validator in the bonded set or power index does not exist";
+const ERR_UNRANKED_IN_POWER_INDEX: &str = "unranked validator in the power index";
+pub(super) const ERR_UNKNOWN_VALIDATOR: &str =
+    "validator in the bonded set or power index does not exist";
 const ERR_POWER_OVERFLOW: &str = "consensus power does not fit 64 bits";
 const ERR_REDELEGATION_COUNTED: &str = "redelegation entry was not counted";
 
@@ -79,8 +82,9 @@ pub fn end_block(state: &mut dyn NativeState, block: Block) -> Vec<String> {
 /// operations will leave it.
 fn close_epoch(block: Block, st: &mut StakingStore<'_>, epoch: u64, failures: &mut Vec<String>) {
     st.set_staged_work(0);
-    let params = st.params();
     let ended = st.current_epoch();
+    apply_commission_changes(block, st, ended, failures);
+    let params = st.params();
     apply_staged(block, st, &params, ended, failures);
     update_bonded_set_reporting(block, st, &params, failures);
     drain(
@@ -157,6 +161,9 @@ fn apply_bonded_set(
             .ok_or_else(|| format!("{ERR_UNKNOWN_VALIDATOR}: {op}"))?;
         if v.jailed {
             return Err(format!("{ERR_JAILED_IN_POWER_INDEX}: {op}"));
+        }
+        if !v.ranked {
+            return Err(format!("{ERR_UNRANKED_IN_POWER_INDEX}: {op}"));
         }
         let power = consensus_power(v.tokens);
         if power.is_zero() {

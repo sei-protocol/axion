@@ -73,7 +73,11 @@ pub fn stage(
     Ok(op.epoch)
 }
 
-fn charge_staging(block: Block, st: &mut StakingStore<'_>, units: u64) -> Result<(), String> {
+pub(super) fn charge_staging(
+    block: Block,
+    st: &mut StakingStore<'_>,
+    units: u64,
+) -> Result<(), String> {
     let staged = st.staged_work();
     match st
         .s

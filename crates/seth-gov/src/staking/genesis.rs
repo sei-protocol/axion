@@ -4,14 +4,12 @@ use alloy_primitives::{Address, B256, I256, U256};
 use seth_engine::NativeState;
 
 use super::delegation::{self, Block};
-use super::methods::check_amount;
-use super::storage::{StakingStore, Validator, STATUS_UNBONDED};
-use super::{consensus_power, set_params, ERR_STAKING_STARTED};
+use super::storage::{Commission, Description, StakingStore, STATUS_UNBONDED};
+use super::validator::{
+    check_new_validator, create_validator, ERR_PUBKEY_EXISTS, ERR_VALIDATOR_EXISTS,
+};
+use super::{set_params, ERR_STAKING_STARTED};
 use crate::params;
-use crate::solstorage::address_key;
-
-const ERR_VALIDATOR_EXISTS: &str = "validator already exists for this operator";
-const ERR_PUBKEY_EXISTS: &str = "validator already exists for this consensus key";
 const ERR_INVALID_GENESIS: &str = "invalid genesis validator";
 const ERR_GENESIS_UNBONDED: &str = "more genesis validators than max_validators bonds";
 const ERR_STAKING_NOT_WRITTEN: &str = "staking's params must be written before its validators";
@@ -24,6 +22,9 @@ pub fn default_params() -> params::Staking {
         max_entries: 7,
         max_voting_power_ratio: U256::from(200_000_000_000_000_000u64),
         max_voting_power_enforcement_threshold: U256::from(1_000_000u64),
+        // Off until committee members can be found without the static
+        // autobahn config.
+        create_validator_enabled: false,
     }
 }
 
@@ -75,29 +76,15 @@ impl Genesis {
 }
 
 impl GenesisValidator {
-    /// Requires an operator, a consensus key, a positive minimum
-    /// self-delegation, and a self-delegation of whole usei, at least that
-    /// minimum, worth at least one unit of consensus power.
+    /// Requires what a createValidator call requires of its validator.
     fn check(&self) -> Result<(), String> {
-        let invalid = |why: &str| Err(format!("{ERR_INVALID_GENESIS}: {why}"));
-        if self.operator.is_zero() {
-            return invalid("no operator");
-        }
-        if self.consensus_pubkey.is_zero() {
-            return invalid("no consensus key");
-        }
-        if self.min_self_delegation.is_zero() {
-            return invalid("minimum self-delegation must be positive");
-        }
-        check_amount(self.self_delegation)
-            .map_err(|e| format!("{ERR_INVALID_GENESIS}: self-delegation: {e}"))?;
-        if self.self_delegation < self.min_self_delegation {
-            return invalid("self-delegation below its minimum");
-        }
-        if consensus_power(self.self_delegation).is_zero() {
-            return invalid("self-delegation worth no consensus power");
-        }
-        Ok(())
+        check_new_validator(
+            self.operator,
+            self.consensus_pubkey,
+            self.self_delegation,
+            self.min_self_delegation,
+        )
+        .map_err(|e| format!("{ERR_INVALID_GENESIS}: {e}"))
     }
 }
 
@@ -117,7 +104,9 @@ pub fn write_genesis(
 
 /// Creates `g`'s validator unbonded and delegates its self-delegation from the
 /// operator's balance, as a genesis `MsgCreateValidator` does. The next
-/// EndBlock bonds it if it ranks among the first `max_validators`.
+/// EndBlock bonds it if it ranks among the first `max_validators`. It skips
+/// the gate a createValidator call passes, and gives the validator an empty
+/// description and a zero commission.
 pub fn add_genesis_validator(
     block: Block,
     state: &mut dyn NativeState,
@@ -131,22 +120,14 @@ pub fn add_genesis_validator(
     if st.started() {
         return Err(ERR_STAKING_STARTED.into());
     }
-    if st.validator(g.operator).is_some() {
-        return Err(format!("{ERR_VALIDATOR_EXISTS}: {}", g.operator));
-    }
-    if !st.validator_by_pubkey(g.consensus_pubkey).is_zero() {
-        return Err(format!("{ERR_PUBKEY_EXISTS}: {}", g.consensus_pubkey));
-    }
-    let mut v = Validator {
-        consensus_pubkey: g.consensus_pubkey,
-        status: STATUS_UNBONDED,
-        min_self_delegation: g.min_self_delegation,
-        ..Validator::default()
-    };
-    st.set_validator(g.operator, &v);
-    StakingStore::validator_set().add(&mut st.s, address_key(g.operator));
-    st.set_validator_by_pubkey(g.consensus_pubkey, g.operator);
-    st.power_insert(g.operator, U256::ZERO);
+    let mut v = create_validator(
+        &mut st,
+        g.operator,
+        g.consensus_pubkey,
+        g.min_self_delegation,
+        &Description::default(),
+        &Commission::default(),
+    )?;
     let params = st.params();
     let bonded = I256::from_raw(st.last_total_power());
     delegation::delegate(

@@ -16,6 +16,7 @@ import (
 	"math/rand"
 	"os"
 	"slices"
+	"strings"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
@@ -30,6 +31,8 @@ import (
 )
 
 const second = uint64(1_000_000_000)
+
+const day = 24 * 60 * 60 * second
 
 // epochBlocks is how many blocks each epoch of the generated calls has, so
 // that EndBlock also snapshots the bonded set.
@@ -59,9 +62,10 @@ var (
 
 	validators = []common.Address{val1, val2, val3}
 	callers    = []common.Address{alice, bob, carol, val1, val2, val3}
-	targets    = []common.Address{val1, val2, val3, val1, val2, val3, bob}
+	targets    = []common.Address{val1, val2, val3, val1, val2, val3, alice, bob, carol}
 	usei       = big.NewInt(1_000_000_000_000)
 	sei        = new(big.Int).Mul(usei, big.NewInt(1_000_000))
+	percent    = new(big.Int).Div(sei, big.NewInt(100))
 )
 
 type memState struct {
@@ -167,12 +171,14 @@ type call struct {
 	Value        *hexutil.Big   `json:"value"`
 	ReadOnly     bool           `json:"readOnly"`
 	DelegateCall bool           `json:"delegateCall"`
-	Input        hexutil.Bytes  `json:"input"`
-	Outcome      string         `json:"outcome"`
-	Output       hexutil.Bytes  `json:"output"`
-	Error        string         `json:"error"`
-	Logs         []log          `json:"logs"`
-	Changed      state          `json:"changed"`
+	// CreateValidatorDisabled turns CreateValidatorEnabled off for the call.
+	CreateValidatorDisabled bool          `json:"createValidatorDisabled,omitempty"`
+	Input                   hexutil.Bytes `json:"input"`
+	Outcome                 string        `json:"outcome"`
+	Output                  hexutil.Bytes `json:"output"`
+	Error                   string        `json:"error"`
+	Logs                    []log         `json:"logs"`
+	Changed                 state         `json:"changed"`
 	// Unmetered calls run with no gas meter.
 	Unmetered bool `json:"unmetered,omitempty"`
 	// StagingGas is the gas the call charged through its meter.
@@ -259,6 +265,7 @@ func main() {
 		MaxEntries:                         3,
 		MaxVotingPowerRatio:                big.NewInt(900_000_000_000_000_000),
 		MaxVotingPowerEnforcementThreshold: big.NewInt(200),
+		CreateValidatorEnabled:             true,
 	}
 	st := newMemState()
 	block := precompiles.BlockContext{Number: 1, UnixNano: 1_700_000_000 * second, GasLimit: gasLimit}
@@ -282,10 +289,14 @@ func main() {
 	retired := []string{
 		"delegate(string)", "undelegate(string,uint256)", "redelegate(string,string,uint256)",
 		"revokeStakingAuthorization(address)", "validator(string)", "historicalInfo(int64)",
+		"createValidator(string,string,string,string,string,uint256)", "editValidator(string,string,uint256)",
 	}
 	for range *count {
 		block.Number++
 		block.UnixNano += uint64(rng.Intn(30)+1)*second + uint64(rng.Int63n(int64(second)))
+		if rng.Intn(60) == 0 {
+			block.UnixNano += day
+		}
 		c := call{Number: block.Number, UnixNano: block.UnixNano, Caller: pick(callers), Fund: (*hexutil.Big)(new(big.Int)), Value: (*hexutil.Big)(new(big.Int))}
 		c.Epoch = (block.Number - 1) / epochBlocks
 		block.Epoch, block.ClosingEpoch = utils.Some(c.Epoch), utils.None[uint64]()
@@ -294,7 +305,7 @@ func main() {
 			block.ClosingEpoch, c.ClosingEpoch = utils.Some(epoch), &epoch
 		}
 		var input []byte
-		switch rng.Intn(13) {
+		switch rng.Intn(16) {
 		case 0, 1, 2, 3:
 			v := amount()
 			c.Fund, c.Value = (*hexutil.Big)(v), (*hexutil.Big)(v)
@@ -305,6 +316,13 @@ func main() {
 			input = pack(staking.RedelegateMethod, pick(targets), pick(targets), amount())
 		case 9, 10, 11:
 			input = query(rng, pick)
+		case 12, 13:
+			v := amount()
+			c.Fund, c.Value = (*hexutil.Big)(v), (*hexutil.Big)(v)
+			input = createValidator(rng)
+			c.CreateValidatorDisabled = rng.Intn(10) == 0
+		case 14:
+			input = editValidator(rng)
 		default:
 			input = malformed(rng, retired)
 			if rng.Intn(2) == 0 {
@@ -319,7 +337,11 @@ func main() {
 			c.StagedWork = &work
 			st.SetState(staking.Address, common.BigToHash(big.NewInt(stagedWorkSlot)), common.BigToHash(new(big.Int).SetUint64(work)))
 		}
+		if c.CreateValidatorDisabled {
+			setCreateValidatorEnabled(st, false)
+		}
 		run(p, block, st, &c)
+		setCreateValidatorEnabled(st, true)
 		switch rng.Intn(40) {
 		case 0:
 			seize(st, &c, staking.BondedEscrow)
@@ -473,6 +495,123 @@ func query(rng *rand.Rand, pick func([]common.Address) common.Address) []byte {
 		return pack(staking.PoolMethod)
 	default:
 		return pack(staking.ParamsMethod)
+	}
+}
+
+// setCreateValidatorEnabled sets the CreateValidatorEnabled param as a passed
+// gov proposal would.
+func setCreateValidatorEnabled(st *memState, on bool) {
+	var v [32]byte
+	if on {
+		v[31] = 1
+	}
+	must(chainparams.Apply(st, []chainparams.Change{{Subspace: "staking", Key: "CreateValidatorEnabled", Value: v[:]}}))
+}
+
+// pubkey returns a consensus key that is sometimes zero or a genesis
+// validator's.
+func pubkey(rng *rand.Rand) common.Hash {
+	switch rng.Intn(5) {
+	case 0:
+		return common.Hash{}
+	case 1:
+		return common.BytesToHash(validators[rng.Intn(len(validators))][:])
+	default:
+		return common.BigToHash(big.NewInt(int64(0x1000 + rng.Intn(6))))
+	}
+}
+
+// description returns a description whose fields are sometimes empty, one
+// byte over their limit, or, for an edit, DO_NOT_MODIFY.
+func description(rng *rand.Rand, edit bool) staking.Description {
+	field := func(name string, limit int) string {
+		switch rng.Intn(8) {
+		case 0, 1:
+			return ""
+		case 2:
+			if rng.Intn(4) == 0 {
+				return strings.Repeat("x", limit+1)
+			}
+			return strings.Repeat("x", limit)
+		case 3, 4:
+			if edit {
+				return "[do-not-modify]"
+			}
+		}
+		return name
+	}
+	return staking.Description{
+		Moniker:         field("moniker", 70),
+		Identity:        field("identity", 3000),
+		Website:         field("website", 140),
+		SecurityContact: field("security", 140),
+		Details:         field("details", 280),
+	}
+}
+
+// createValidator returns a createValidator call whose arguments are mostly
+// valid.
+func createValidator(rng *rand.Rand) []byte {
+	maxRate := new(big.Int).Mul(percent, big.NewInt(rng.Int63n(30)+1))
+	under := func() *big.Int {
+		if rng.Intn(5) == 0 {
+			return rate(rng)
+		}
+		return new(big.Int).Rand(rng, new(big.Int).Add(maxRate, big.NewInt(1)))
+	}
+	if rng.Intn(5) == 0 {
+		maxRate = rate(rng)
+	}
+	minimum := new(big.Int).Set(sei)
+	if rng.Intn(4) == 0 {
+		minimum = minSelf(rng)
+	}
+	return pack(staking.CreateValidatorMethod, pubkey(rng), description(rng, false), under(), maxRate, under(), minimum)
+}
+
+// editValidator returns an editValidator call that mostly keeps the
+// minimum self-delegation and keeps or nudges the commission rate.
+func editValidator(rng *rand.Rand) []byte {
+	r, minimum := abi.MaxUint256, new(big.Int)
+	switch rng.Intn(6) {
+	case 0, 1:
+		r = new(big.Int).Mul(percent, big.NewInt(rng.Int63n(3)))
+	case 2:
+		r = rate(rng)
+	}
+	if rng.Intn(3) == 0 {
+		minimum = minSelf(rng)
+	}
+	return pack(staking.EditValidatorMethod, description(rng, true), r, minimum)
+}
+
+// rate returns a 1e18-scaled commission rate, sometimes over one or
+// KEEP_COMMISSION_RATE.
+func rate(rng *rand.Rand) *big.Int {
+	switch rng.Intn(10) {
+	case 0:
+		return new(big.Int).Add(sei, big.NewInt(1))
+	case 1:
+		return abi.MaxUint256
+	case 2:
+		return new(big.Int).Set(sei)
+	default:
+		return new(big.Int).Mul(percent, big.NewInt(rng.Int63n(25)))
+	}
+}
+
+// minSelf returns a minimum self-delegation, sometimes zero, not whole usei,
+// or above any self-delegation.
+func minSelf(rng *rand.Rand) *big.Int {
+	switch rng.Intn(6) {
+	case 0:
+		return new(big.Int)
+	case 1:
+		return big.NewInt(1)
+	case 2:
+		return new(big.Int).Mul(sei, big.NewInt(500))
+	default:
+		return new(big.Int).Mul(sei, big.NewInt(rng.Int63n(4)+1))
 	}
 }
 

@@ -1,0 +1,7 @@
+## Stall root cause (measured, unb-erc20-c3 28k repeat 2, 05:16:35-05:17:33 UTC)
+- Snapshot 051701: every validator room=0, app_road(first road without AppQC)=1687, consensus road 1694; 23/40 validators' executors at next_road=1687, 18 at 1695. Quorum 27 -> no AppQC for 1687 -> propose backpressure (room) false everywhere -> views 0..20 time out with proposal=false.
+- The 23 stuck executors all followed peer v-1 (fixed peer order v-0,v-1,..; at cell start v-0 refused connections, so they moved to v-1). v-1 held road 1687+ back: unserved_roads=8, 127 MB, "not served: a lane block in it is missing road=1687" logged at 05:17:56 (serve_known waits until >MAX_UNSERVED=1024 roads or > served bytes cap).
+- Executors time out after STALL=60 s ("no road for a minute", 05:17:33) and rotate to v-2 -> roads resume; road 1697 then had 222,738 txs, 202,616 rejected (Rejection::Other).
+- b80-transfer 100k stall (road 5155): same signature: 30x "no road for a minute" from v-0, 11x from v-1 in preserved logs.
+- Inference: liveness depends on the single validator an executor follows; one validator missing a lane block stalls >1/3 of executors for 60 s and thus the whole committee. Seth is not a listed Immunefi asset -> NOT WITHIN.
+- Evidence: pq40/raw/unb-erc20/logs/

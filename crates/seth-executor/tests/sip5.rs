@@ -1110,7 +1110,7 @@ fn refused(txs: &[Vec<u8>], output: &BlockOutput) -> Vec<Option<&'static str>> {
 #[test]
 fn a_block_verifies_only_the_bytes_it_has_counted() {
     const FULL: Option<&str> = Some("MaxPQAuthBytesPerBlock reached");
-    const UNSIGNED: Option<&str> = Some("signatures do not authorize the sender in its mode");
+    const UNSIGNED: Option<&str> = Some(seth_evm_tx::UNVERIFIED);
     let keys: Vec<_> = (1..=3).map(|b| (classical(b), pq(ML_DSA_87, b))).collect();
     let [a, b] = [0, 1].map(|i| address(&keys[i].0));
     let lone = |i: usize, nonce| pq_transfer(address(&keys[i].0), &keys[i].1, None, nonce, a);

@@ -4696,6 +4696,7 @@ dependencies = [
  "serde_json",
  "seth-crypto",
  "seth-engine",
+ "seth-evm-tx",
  "seth-executor",
  "seth-giga",
  "seth-gov",

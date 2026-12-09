@@ -1,12 +1,19 @@
 {
  "runs": {
   "16000": [
+   true,
+   true,
    true
   ],
   "32000": [
    false
+  ],
+  "24000": [
+   true,
+   true,
+   true
   ]
  },
- "cells": 1,
+ "cells": 2,
  "done": false
 }

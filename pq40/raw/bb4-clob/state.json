@@ -7,11 +7,12 @@
   ],
   "38000": [
    false,
+   false,
    false
   ]
  },
- "cells": 5,
- "done": false,
+ "cells": 6,
+ "done": true,
  "bmodel_knee": 48000,
  "shape": "1:2.5,8:0.25,3:2.5"
 }

@@ -7,12 +7,17 @@
    true
   ],
   "48000": [
+   true,
+   true,
    true
   ],
   "64000": [
    false
+  ],
+  "56000": [
+   false
   ]
  },
- "cells": 1,
+ "cells": 2,
  "done": false
 }

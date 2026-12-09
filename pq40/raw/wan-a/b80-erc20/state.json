@@ -1,19 +1,30 @@
 {
  "runs": {
   "80000": [
-   true,
-   false
+   true
   ]
  },
- "cells": 1,
+ "cells": 3,
  "done": false,
  "lan_knee": 80000,
  "floor": 40000,
  "rate": 80000,
- "crashed": [
+ "crashed": [],
+ "invalid": [
   [
    "wan-a-b80-erc20-c1",
-   80000
+   80000,
+   "repeat 2 only: a kubectl 502 made the driver start c2 while this repeat was still loading, and c2 stopped its network"
+  ],
+  [
+   "wan-a-b80-erc20-c2",
+   71000,
+   "started over c1 (same driver error); its loader could not connect while the networks were swapped"
+  ],
+  [
+   "wan-a-b80-erc20-c3",
+   63000,
+   "off-search: run only because c1 and c2 were wrongly counted as failures; kept as extra data"
   ]
  ]
 }

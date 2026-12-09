@@ -5,11 +5,17 @@
   ],
   "112000": [
    false
+  ],
+  "100000": [
+   true,
+   true,
+   true
   ]
  },
- "cells": 2,
- "done": false,
+ "cells": 3,
+ "done": true,
  "lan_knee": 125000,
  "floor": 62000,
- "rate": 112000
+ "rate": 100000,
+ "wan_rate": 100000
 }

@@ -11,12 +11,16 @@ use seth_executor::{execute_block_over, ChainSpec, FlatState, SpecId};
 use seth_giga::apphash::AppHashData;
 use seth_giga::base_fee::Rules;
 use seth_giga::cursor::{cursor_value, legacy_hash};
-use seth_giga::epochs::{staking_weights, EpochError, EpochParams, Registry};
+use seth_giga::epochs::{staking_weights, Epoch, EpochError, EpochParams, Member, Registry};
 use seth_gov::params::{self, Evm};
 use seth_gov::staking;
-use seth_p2p::autobahn::{self as ab, msg_hash, Consensus, MsgKind};
+use seth_p2p::autobahn::{self as ab, msg_hash, Consensus, MsgKind, StateSyncProof};
 use seth_p2p::giga;
 use seth_state_layout::flat::{self, Entries, Write};
+use seth_state_sync::{
+    build_snapshot, object_id, verify_full_import, verify_manifest_and_chunks, AnchorSource,
+    Params, TrustAnchor,
+};
 use seth_types::{BlockContext, OrderedBlock};
 use std::convert::Infallible;
 use std::{
@@ -2038,6 +2042,208 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
     Ok(())
 }
 
+fn state_sync_params(input: &Value) -> Result<Params, String> {
+    Ok(Params {
+        min_chunk: u64_of(&input["min_chunk"])? as usize,
+        max_chunk: u64_of(&input["max_chunk"])? as usize,
+        boundary_bits: u64_of(&input["boundary_bits"])? as u32,
+        max_manifest: u64_of(&input["max_manifest"])? as usize,
+    })
+}
+
+fn state_sync_build_from_input(
+    input: &Value,
+) -> Result<seth_state_sync::BuiltSnapshot, seth_state_sync::Error> {
+    let params = state_sync_params(input).expect("state sync params");
+    let dbs = ["account", "code", "storage", "misc"];
+    let mut owned: [Vec<(Vec<u8>, Vec<u8>)>; 4] = Default::default();
+    for (idx, name) in dbs.iter().enumerate() {
+        let mut rows = Vec::new();
+        for r in input["rows"][*name].as_array().expect("rows array") {
+            let k = hex_value(&r["key"]).expect("key hex");
+            let v = hex_value(&r["value"]).expect("value hex");
+            rows.push((k, v));
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        owned[idx] = rows;
+    }
+    let refs: [Vec<(&[u8], &[u8])>; 4] = std::array::from_fn(|i| {
+        owned[i]
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect()
+    });
+    let opt_hash = |field: &str| -> [u8; 32] {
+        if input.get(field).is_some() {
+            fixed_hex(&input[field], field).expect(field)
+        } else {
+            [0u8; 32]
+        }
+    };
+    let app_data = AppHashData {
+        chain_id: input
+            .get("chain_id")
+            .map(|v| u64_of(v).expect("chain_id"))
+            .unwrap_or(0),
+        height: input
+            .get("road")
+            .map(|v| u64_of(v).expect("road"))
+            .unwrap_or(0),
+        block_hash: opt_hash("block_hash"),
+        state_hash: [0u8; 32],
+        bud_hash: opt_hash("bud_hash"),
+        receipt_hash: opt_hash("receipt_hash"),
+        previous: opt_hash("previous_app_hash"),
+    };
+    build_snapshot(app_data, [&refs[0], &refs[1], &refs[2], &refs[3]], &params)
+}
+
+fn check_state_sync(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let computes = case["computes"].as_str().ok_or("computes missing")?;
+    match computes {
+        "manifest" => {
+            let built = state_sync_build_from_input(input).map_err(|e| e.to_string())?;
+            let want_manifest = hex_value(&case["output"])?;
+            if built.manifest_bytes != want_manifest {
+                return Err(format!(
+                    "manifest mismatch: got {} bytes, want {} bytes",
+                    built.manifest_bytes.len(),
+                    want_manifest.len()
+                ));
+            }
+            let want_chunks: Vec<Vec<u8>> = case["chunks"]
+                .as_array()
+                .ok_or("chunks missing")?
+                .iter()
+                .map(hex_value)
+                .collect::<Result<_, _>>()?;
+            if built.chunks != want_chunks {
+                return Err("chunks mismatch".to_owned());
+            }
+            if built.manifest_id != fixed_hex::<32>(&case["manifest_id"], "manifest_id")? {
+                return Err("manifest_id mismatch".to_owned());
+            }
+            if built.state_hash != fixed_hex::<32>(&case["state_hash"], "state_hash")? {
+                return Err("state_hash mismatch".to_owned());
+            }
+            if built.app_hash != fixed_hex::<32>(&case["app_hash"], "app_hash")? {
+                return Err("app_hash mismatch".to_owned());
+            }
+            let params = state_sync_params(input)?;
+            verify_manifest_and_chunks(
+                &built.manifest_bytes,
+                object_id(&built.manifest_bytes),
+                &built.chunks,
+                u64_of(&input["chain_id"])?,
+                u64_of(&input["road"])?,
+                built.app_hash,
+                &params,
+            )
+            .map_err(|e| format!("self-import failed: {e}"))?;
+            Ok(())
+        }
+        "error" => {
+            let want = case["error"].as_str().ok_or("error missing")?;
+            let res = if input.get("rows").is_some() {
+                state_sync_build_from_input(input).map(|_| ())
+            } else {
+                let params = state_sync_params(input)?;
+                let manifest = hex_value(&input["manifest"])?;
+                let manifest_id = fixed_hex::<32>(&input["manifest_id"], "manifest_id")?;
+                let chunks: Vec<Vec<u8>> = input["chunks"]
+                    .as_array()
+                    .ok_or("chunks missing")?
+                    .iter()
+                    .map(hex_value)
+                    .collect::<Result<_, _>>()?;
+                verify_manifest_and_chunks(
+                    &manifest,
+                    manifest_id,
+                    &chunks,
+                    u64_of(&input["chain_id"])?,
+                    u64_of(&input["road"])?,
+                    fixed_hex::<32>(&input["app_hash"], "app_hash")?,
+                    &params,
+                )
+                .map(|_| ())
+            };
+            match res {
+                Ok(()) => Err(format!("accepted, want {want}")),
+                Err(e) if e.step.code() == want => Ok(()),
+                Err(e) => Err(format!("failed at {}, want {want} ({})", e.step, e.detail)),
+            }
+        }
+        "import" => {
+            let want = case["error"].as_str().ok_or("error missing")?;
+            let params = state_sync_params(input)?;
+            let proof_bytes = hex_value(&input["proof"])?;
+            let proof = StateSyncProof::decode(proof_bytes.as_slice())
+                .map_err(|e| format!("decode StateSyncProof: {e}"))?;
+            let manifest = hex_value(&input["manifest"])?;
+            let manifest_id = fixed_hex::<32>(&input["manifest_id"], "manifest_id")?;
+            let chunks: Vec<Vec<u8>> = input["chunks"]
+                .as_array()
+                .ok_or("chunks missing")?
+                .iter()
+                .map(hex_value)
+                .collect::<Result<_, _>>()?;
+            let anchor_val = &input["anchor"];
+            let anchor = if let Some(reg) = anchor_val.get("epoch_registry") {
+                let epochs = reg
+                    .as_array()
+                    .ok_or("anchor.epoch_registry array")?
+                    .iter()
+                    .map(|e| {
+                        let members = e["members"]
+                            .as_array()
+                            .ok_or("epoch.members array")?
+                            .iter()
+                            .map(|m| {
+                                Ok(Member {
+                                    key: fixed_hex::<32>(&m["key"], "member.key")?,
+                                    joined: u64_of(&m["joined"])?,
+                                    weight: u64_of(&m["weight"])?,
+                                })
+                            })
+                            .collect::<Result<Vec<_>, String>>()?;
+                        Ok(Epoch {
+                            index: u64_of(&e["index"])?,
+                            first_road: u64_of(&e["first_road"])?,
+                            next_road: u64_of(&e["next_road"])?,
+                            members,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                TrustAnchor::EpochRegistry {
+                    epochs,
+                    source: AnchorSource::Unchecked,
+                }
+            } else {
+                TrustAnchor::AppHash(fixed_hex::<32>(&anchor_val["app_hash"], "anchor.app_hash")?)
+            };
+            let res = verify_full_import(
+                &anchor,
+                0,
+                &proof,
+                &manifest,
+                manifest_id,
+                &chunks,
+                u64_of(&input["chain_id"])?,
+                u64_of(&input["road"])?,
+                &params,
+            );
+            match res {
+                Ok(_) if want == "accept" => Ok(()),
+                Ok(_) => Err(format!("accepted, want {want}")),
+                Err(e) if e.step.code() == want => Ok(()),
+                Err(e) => Err(format!("failed at {}, want {want} ({})", e.step, e.detail)),
+            }
+        }
+        other => Err(format!("unknown state-sync computes {other}")),
+    }
+}
+
 #[test]
 fn vectors() {
     let vectors = specs_dir().join("vectors");
@@ -2089,6 +2295,7 @@ fn vectors() {
                 "03" if stem == "03-node-config" => check_node_config(case),
                 "03" if stem == "03-staking-rules" => check_staking_rules(case),
                 "03" if stem == "03-staking" => check_staking(case),
+                "04" if stem == "04-state-sync" => check_state_sync(case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };
             if let Err(error) = result {

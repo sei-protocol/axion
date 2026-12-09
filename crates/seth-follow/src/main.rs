@@ -71,6 +71,7 @@ mod priority;
 mod profile;
 mod recorder;
 mod snapshot;
+mod state_sync;
 mod storage;
 mod store;
 mod threads;
@@ -88,8 +89,8 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer host:port] [--first-road N] \
                      [--data DIR [--min-free-gib N]] [--metrics host:port [--cpu-profile]] \
                      [--store redb|changelog] [--role validator|rpc|archive] [--history ROADS|all|none] [--rpc host:port [--receipts-mib N]] [--forward URL] [--sequential] \
-                     [--import DUMP --app-hash HEX | --restore SNAPSHOT|-] [--upgrades FILE] \
-                     [--snapshots DIR [--snapshot-every ROADS]] [--unsafe-skip-upgrades H[,H...]] \
+                     [--import DUMP --app-hash HEX | --restore SNAPSHOT|- [--app-hash HEX]] [--upgrades FILE] \
+                     [--snapshots DIR | --state-sync-snapshots DIR] [--snapshot-every ROADS] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
                      --validator-addr host:port --evm-rpc URL \
                      [--tick-ms MS] [--mempool-txs N] [--served-mib N] [--served-roads N] [--served-disk-gib N]]\n\n\
@@ -262,6 +263,8 @@ struct Chain {
     senders: Arc<Senders>,
     /// Writes snapshots of the state, with `--snapshots`.
     snapshots: Option<snapshot::Producer>,
+    /// Writes chapter 04 state-sync snapshots, with `--state-sync-snapshots`.
+    state_sync: Option<state_sync::Producer>,
     /// Hashes a road while the next one executes.
     sealer: ThreadPool,
     /// Decodes roads ahead of execution and recovers their senders.
@@ -463,6 +466,9 @@ impl Chain {
             txs,
             receipts,
         };
+        if let Some(s) = &mut self.state_sync {
+            s.executed(index, executed.app_data);
+        }
         self.tip = executed.tip;
         drop_apart((output, self.head.replace(Arc::new(road))));
         self.computed.insert(
@@ -501,6 +507,9 @@ impl Chain {
     /// road executes.
     fn receive_qc(&mut self, road: u64, signed: Hash, qc: &AppQc) -> std::result::Result<(), Halt> {
         if let Some(s) = &mut self.snapshots {
+            s.signed(road, qc);
+        }
+        if let Some(s) = &mut self.state_sync {
             s.signed(road, qc);
         }
         self.receive(road, signed)
@@ -625,6 +634,9 @@ impl Chain {
         if let Some(s) = &mut self.snapshots {
             s.poll(road);
         }
+        if let Some(s) = &mut self.state_sync {
+            s.poll(road);
+        }
         Ok(())
     }
 
@@ -655,7 +667,9 @@ impl Chain {
     /// Whether the last road executed is to be snapshotted and not saved yet.
     fn snapshot_due(&self) -> bool {
         let road = self.next - 1;
-        self.saved < road && self.snapshots.as_ref().is_some_and(|s| s.wants(road))
+        self.saved < road
+            && (self.snapshots.as_ref().is_some_and(|s| s.wants(road))
+                || self.state_sync.as_ref().is_some_and(|s| s.wants(road)))
     }
 
     /// Starts saving the state to `--data`, if set, with the roads not yet
@@ -768,6 +782,10 @@ impl Chain {
             .map_err(|_| Halt::Fatal("saving the state panicked".into()))?
             .map_err(|e| Halt::Fatal(format!("saving the state: {e}")))?;
         if let Some(s) = &mut self.snapshots {
+            s.saved(saving.road, &base);
+            s.poll(self.checked);
+        }
+        if let Some(s) = &mut self.state_sync {
             s.saved(saving.road, &base);
             s.poll(self.checked);
         }
@@ -892,8 +910,17 @@ fn keep_proving(
 ) -> Decoded {
     executing.push_back(created);
     if let Some((qc, blocks)) = proving {
-        if let Some(s) = &mut rpc.chain_mut().snapshots {
-            s.verified(road.block().height, qc, blocks);
+        let mut guard = rpc.chain_mut();
+        let chain = &mut *guard;
+        let height = road.block().height;
+        match (&mut chain.snapshots, &mut chain.state_sync) {
+            (Some(s), Some(ss)) => {
+                s.verified(height, qc.clone(), blocks.clone());
+                ss.verified(height, qc, blocks);
+            }
+            (Some(s), None) => s.verified(height, qc, blocks),
+            (None, Some(ss)) => ss.verified(height, qc, blocks),
+            (None, None) => {}
         }
     }
     road
@@ -1687,6 +1714,7 @@ struct Flags {
     serving: bool,
     restore: Option<PathBuf>,
     snapshots: Option<PathBuf>,
+    state_sync_snapshots: Option<PathBuf>,
     snapshot_every: u64,
     min_free_gib: Option<u64>,
     skip_upgrades: Vec<u64>,
@@ -1725,7 +1753,8 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
     let (mut dump, mut app_hash, mut history, mut role) = (None, None, None, None);
     let mut restore: Option<PathBuf> = None;
     let mut snapshots: Option<PathBuf> = None;
-    let mut snapshot_every = SNAPSHOT_EVERY;
+    let mut state_sync_snapshots: Option<PathBuf> = None;
+    let mut snapshot_every: Option<u64> = None;
     let mut min_free_gib = None;
     let (mut skip_upgrades, mut test_upgrades) = (Vec::new(), false);
     let mut release_names = None;
@@ -1779,7 +1808,8 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
             "--import" => dump = Some(PathBuf::from(value()?)),
             "--restore" => restore = Some(PathBuf::from(value()?)),
             "--snapshots" => snapshots = Some(PathBuf::from(value()?)),
-            "--snapshot-every" => snapshot_every = positive(&value()?).map_err(bad)?,
+            "--state-sync-snapshots" => state_sync_snapshots = Some(PathBuf::from(value()?)),
+            "--snapshot-every" => snapshot_every = Some(positive(&value()?).map_err(bad)?),
             "--min-free-gib" => {
                 let gib = value()?
                     .parse()
@@ -1832,7 +1862,9 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
             .history(history, validator.is_some(), forward.is_some())
             .map_err(usage)?;
     }
-    let conflict = if dump.is_some() != app_hash.is_some() {
+    let conflict = if dump.is_some() && app_hash.is_none()
+        || app_hash.is_some() && dump.is_none() && restore.is_none()
+    {
         Some("--import and --app-hash go together")
     } else if (dump.is_some() || restore.is_some()) && data.is_none() {
         Some("--import and --restore need --data")
@@ -1840,6 +1872,8 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
         Some("--import and --restore exclude each other")
     } else if snapshots.is_some() && data.is_none() {
         Some("--snapshots needs --data")
+    } else if state_sync_snapshots.is_some() && data.is_none() {
+        Some("--state-sync-snapshots needs --data")
     } else if min_free_gib.is_some() && data.is_none() {
         Some("--min-free-gib needs --data")
     } else if history.is_some() && data.is_none() {
@@ -1848,9 +1882,18 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
         Some("--cpu-profile needs --metrics")
     } else if snapshots.is_some() && matches!(backend, Backend::Changelog) {
         Some("--snapshots needs --store redb")
+    } else if state_sync_snapshots.is_some() && matches!(backend, Backend::Changelog) {
+        Some("--state-sync-snapshots needs --store redb")
     } else {
         None
     };
+    let snapshot_every = snapshot_every.unwrap_or_else(|| {
+        if state_sync_snapshots.is_some() && snapshots.is_none() {
+            seth_state_sync::SNAPSHOT_INTERVAL
+        } else {
+            SNAPSHOT_EVERY
+        }
+    });
     if let Some(conflict) = conflict {
         return Err(usage(conflict));
     }
@@ -1875,6 +1918,7 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
         },
         restore,
         snapshots,
+        state_sync_snapshots,
         snapshot_every,
         min_free_gib,
         skip_upgrades,
@@ -1914,6 +1958,7 @@ async fn run() -> std::result::Result<(), String> {
         serving,
         restore,
         snapshots,
+        state_sync_snapshots,
         snapshot_every,
         min_free_gib,
         skip_upgrades,
@@ -1970,6 +2015,14 @@ async fn run() -> std::result::Result<(), String> {
     let snapshot_chain_id = snapshot_chain_id
         .transpose()
         .map_err(|e| format!("{}: {e}", genesis.display()))?;
+    let genesis_time_secs =
+        if restore.as_deref().is_some_and(state_sync::is_snapshot_dir) && app_hash.is_none() {
+            let t = validator::genesis_time(&genesis)
+                .map_err(|e| format!("{}: {e}", genesis.display()))?;
+            Some(t.seconds.and_then(|s| u64::try_from(s).ok()).unwrap_or(0))
+        } else {
+            None
+        };
     let mut network = Network::giga_testnet_0(gas.max_gas);
     let autobahn = fs::read(&config).map_err(|e| format!("{config}: {e}"))?;
     let (chain_id, alloc) =
@@ -2032,6 +2085,7 @@ async fn run() -> std::result::Result<(), String> {
         published: Published::new(),
         senders: Arc::default(),
         snapshots: None,
+        state_sync: None,
         sealer: sealer()?,
         recovering: Recovering::new(recoverer.clone()),
         recoverer,
@@ -2049,6 +2103,32 @@ async fn run() -> std::result::Result<(), String> {
         );
         let dump = dump.as_deref().zip(app_hash);
         let (store, fresh) = match &restore {
+            Some(path) if state_sync::is_snapshot_dir(path) => {
+                let anchor = match app_hash {
+                    Some(h) => seth_state_sync::TrustAnchor::AppHash(h),
+                    None => seth_state_sync::TrustAnchor::EpochRegistry {
+                        epochs: chain.epochs.snapshot_epochs(),
+                        source: seth_state_sync::AnchorSource::Genesis {
+                            genesis_time_secs: genesis_time_secs.unwrap_or(0),
+                        },
+                    },
+                };
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                state_sync::open_dir(
+                    backend,
+                    dir,
+                    retention,
+                    path,
+                    &anchor,
+                    now_secs,
+                    chain.network.evm.chain_id,
+                    gas.max_gas,
+                    &followed,
+                    &seth_state_sync::Params::PROTOCOL,
+                )
+            }
             Some(path) => {
                 let source: Box<dyn Read> = if path.as_os_str() == "-" {
                     Box::new(std::io::stdin().lock())
@@ -2093,6 +2173,11 @@ async fn run() -> std::result::Result<(), String> {
                 (first_road, epoch_length),
             );
             chain.snapshots = Some(producer.map_err(|e| format!("{}: {e}", dir.display()))?);
+        }
+        if let Some(dir) = state_sync_snapshots {
+            let producer =
+                state_sync::Producer::new(dir.clone(), snapshot_every, (first_road, epoch_length));
+            chain.state_sync = Some(producer.map_err(|e| format!("{}: {e}", dir.display()))?);
         }
         let store: Arc<dyn Store> = Arc::from(store);
         if chain.history > 0 {
@@ -2619,7 +2704,11 @@ async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) 
             let chain = rpc.chain();
             (
                 chain.network.clone(),
-                chain.snapshots.as_ref().map(|s| s.every()),
+                chain
+                    .snapshots
+                    .as_ref()
+                    .map(|s| s.every())
+                    .or_else(|| chain.state_sync.as_ref().map(|s| s.every())),
                 chain.senders.clone(),
                 chain.recoverer.clone(),
                 chain.saved_rows.clone(),
@@ -3953,6 +4042,7 @@ mod tests {
             published: Published::new(),
             senders: Arc::default(),
             snapshots: None,
+            state_sync: None,
             sealer: sealer().unwrap(),
             recovering: Recovering::new(recoverer.clone()),
             recoverer,

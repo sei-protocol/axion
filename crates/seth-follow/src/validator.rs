@@ -422,7 +422,7 @@ fn limits(gas: GasLimits) -> Limits {
 }
 
 /// The `genesis_time` of a CometBFT genesis file, an RFC 3339 UTC time.
-fn genesis_time(path: &Path) -> Result<Timestamp> {
+pub(crate) fn genesis_time(path: &Path) -> Result<Timestamp> {
     let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?).map_err(invalid)?;
     let time = doc["genesis_time"]
         .as_str()

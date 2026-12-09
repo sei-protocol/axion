@@ -575,6 +575,27 @@ fn upgrade_name_length_uses_abi_bytes() {
 }
 
 #[test]
+fn cancellation_name_length_uses_abi_bytes() {
+    let mut chain = Chain::new();
+    for (size, reason) in [
+        (
+            128,
+            "upgrade name may hold only ASCII letters, digits, '.', '+' and '-'",
+        ),
+        (129, "upgrade name is longer than 128 bytes"),
+    ] {
+        let input = call(
+            "submitCancelSoftwareUpgradeProposal(string,string,bool,string)",
+            (b"t".to_vec(), b"d".to_vec(), false, vec![0xff; size]).abi_encode_params(),
+        );
+        assert!(
+            matches!(chain.call(voter(0), E18, &input), NativeOutcome::Revert(out) if out == abi::revert(reason)),
+            "unexpected revert data for a {size}-byte name"
+        );
+    }
+}
+
+#[test]
 fn call_guards() {
     let mut chain = Chain::new();
     let vote = call("vote(uint64,int32)", (1u64, OPTION_YES).abi_encode_params());

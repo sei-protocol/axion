@@ -233,6 +233,7 @@ All results in this subsection were measured on Seth [`152a8e27`](https://github
 | --- | --- |
 | Hardware and topology | One Harbor cluster, one 32-vCPU c7i.8xlarge per validator, 40 validators plus one follower |
 | Transport | Two-connection TLS in every cell |
+| Signatures | Both classical configurations use secp256k1 for accounts and Ed25519 for the committee. The singles, both batched configurations and the less concentrated mix use ML-DSA-65 for both accounts and committee |
 | Load | Classical: four loaders with 8,000 accounts each, or one with 4,000. ML-DSA-65: one loader with 4,000 accounts except in the less concentrated mix |
 | Pass rule | All three 120 s repeats must include at least 99% of offered transactions, have p99 below 2 s, agree on block hash and state root on all 41 nodes at a common height (not a full AppHash check), and have follower lag grow by no more than 5 blocks |
 | Latency | Transaction creation to inclusion in a block on the follower. With multiple loaders, use the worst loader's p99 per repeat |
@@ -251,7 +252,7 @@ Batching senders send 500 tx/s and sign every 100 ms (50 transactions per signat
 In the less concentrated mix, four loaders offer 80% of their traffic from senders at 40 tx/s signing every 500 ms (4.17 transactions per signature planned and measured).
 
 - No-op: 68k knee (p99 1.04 to 1.20 s); 72k failed on p99 (2.29 s). At 80k, two of three repeats passed and one hit the road-fetch stall.
-- Native transfer: the [completed search](https://github.com/sei-protocol/seth/blob/de99b70f2438e0034f9b485e97015e6c615a31fe/pq40/raw/bm4-transfer/state.json) found an 80k knee and a first failure at 85k. All three 80k repeats passed (79.5k to 79.7k included, p99 1.16 to 1.29 s). At 85k, two passed and one stalled (39.0k included); 90k also stalled (30.0k included).
+- Native transfer: the [completed search](https://github.com/sei-protocol/seth/blob/de99b70f2438e0034f9b485e97015e6c615a31fe/pq40/raw/bm4-transfer/state.json) found an 80k knee and a first failure at 85k. All three 80k repeats passed (79.5k to 79.7k tx/s included, p99 1.16 to 1.29 s). At 85k, two passed and one stalled (39.0k tx/s included); 90k also stalled (30.0k tx/s included).
 
 No-op resource use at the knees, from one passing repeat each. Socket writes and core counts are summed over all 40 validators.
 
@@ -268,8 +269,10 @@ Committee signing and verification used about 0.15 cores per validator in each P
 
 No-op load in Harbor, with one 32-vCPU c7i.8xlarge per validator. Bandwidth is writes to peer sockets after framing on the first validator; CPU is summed over validators. See the [transport report](https://github.com/sei-protocol/seth/blob/8a4d9c41c520b16d662fa18d53837155f02c7907/pq-transport.md) and [raw 25-validator runs](https://github.com/sei-protocol/seth/tree/8a4d9c41c520b16d662fa18d53837155f02c7907/pq-transport/raw/harbor/pq25) at [`8a4d9c41`](https://github.com/sei-protocol/seth/commit/8a4d9c41c520b16d662fa18d53837155f02c7907).
 
-| Committee and offered load | Comparison (Seth builds) | MB/s per validator | Validator cores | Inclusion latency |
+The Ed25519 SecretConnection and TLS runs do not isolate the effect of transport. The TLS run used the newer CNSA-only TLS profile, and its build changed the load generator to submit each sender's transactions in order.
+
+| Account / committee signatures and offered load | Comparison (Seth builds) | First validator's peer-socket writes (MB/s) | Validator cores | Inclusion latency |
 | --- | --- | --- | --- | --- |
-| Ed25519, 5k tx/s | SecretConnection ([`dbf056d`](https://github.com/sei-protocol/seth/commit/dbf056d23a28a457524f5ba205f1687438571277)) to TLS ([`852c000`](https://github.com/sei-protocol/seth/commit/852c0001d604cb827cbeb2fa67df4e8dffc41919)) | 28.1 to 5.0 | | p50 / p99: 213 / 452 ms to 260 / 475 ms |
-| ML-DSA-65, 2k tx/s | SecretConnection to TLS (both [`dbf056d`](https://github.com/sei-protocol/seth/commit/dbf056d23a28a457524f5ba205f1687438571277)) | 22.9 to 20.3 | 23.6 to 20.0 | |
-| Ed25519, 5k tx/s | TLS, lane votes to all ([`852c000`](https://github.com/sei-protocol/seth/commit/852c0001d604cb827cbeb2fa67df4e8dffc41919)) to lane votes to owner ([`14c4615`](https://github.com/sei-protocol/seth/commit/14c46158ffe08090e81cf6ffee34e4567e44a5df)) | 5.0 to 2.8 | 55.1 to 26.1 | p50: 260 to 267 ms |
+| secp256k1 / Ed25519, 5k tx/s | Cross-build: SecretConnection ([`dbf056d`](https://github.com/sei-protocol/seth/commit/dbf056d23a28a457524f5ba205f1687438571277)) to TLS ([`852c000`](https://github.com/sei-protocol/seth/commit/852c0001d604cb827cbeb2fa67df4e8dffc41919)) | 28.1 to 5.0 | | p50 / p99: 213 / 452 ms to 260 / 475 ms |
+| ML-DSA-44 / ML-DSA-65, 2k tx/s | SecretConnection to TLS (both [`dbf056d`](https://github.com/sei-protocol/seth/commit/dbf056d23a28a457524f5ba205f1687438571277)) | 22.9 to 20.3 | 23.6 to 20.0 | |
+| secp256k1 / Ed25519, 5k tx/s | TLS, lane votes to all ([`852c000`](https://github.com/sei-protocol/seth/commit/852c0001d604cb827cbeb2fa67df4e8dffc41919)) to lane votes to owner ([`14c4615`](https://github.com/sei-protocol/seth/commit/14c46158ffe08090e81cf6ffee34e4567e44a5df)) | 5.0 to 2.8 | 55.1 to 26.1 | p50: 260 to 267 ms |

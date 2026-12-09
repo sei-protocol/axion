@@ -3979,9 +3979,18 @@ mod tests {
         let client = HttpClientBuilder::default()
             .build(format!("http://{addr}"))
             .unwrap();
-        let criteria = json!({"fromBlock": "earliest", "extra": "x".repeat(1_048_576)});
+        let criteria = |size: usize| {
+            let mut value = json!({"fromBlock": "earliest", "extra": ""});
+            let overhead = serde_json::to_vec(&value).unwrap().len();
+            value["extra"] = json!("x".repeat(size - overhead));
+            value
+        };
+        client
+            .request::<String, _>("eth_newFilter", rpc_params![criteria(1_048_576)])
+            .await
+            .unwrap();
         let result = client
-            .request::<Value, _>("eth_newFilter", rpc_params![criteria])
+            .request::<Value, _>("eth_newFilter", rpc_params![criteria(1_048_577)])
             .await;
         let Err(ClientError::Call(error)) = result else {
             panic!("expected a JSON-RPC error, got {result:?}");

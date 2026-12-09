@@ -24,11 +24,15 @@ pub const MAX_FILTER_BYTES: usize = 1 << 20;
 /// An installed filter: a log filter's criteria, or none for a block filter,
 /// and the first block its next poll scans.
 pub(crate) struct Filter {
-    pub logs: Option<Value>,
+    logs: Option<Box<[u8]>>,
     pub cursor: Mutex<u64>,
 }
 
 impl Filter {
+    pub fn criteria(&self) -> Result<Option<Value>, serde_json::Error> {
+        self.logs.as_deref().map(serde_json::from_slice).transpose()
+    }
+
     pub fn cursor(&self) -> MutexGuard<'_, u64> {
         self.cursor.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -59,8 +63,15 @@ impl Filters {
 
     /// Installs a filter and returns its ID.
     pub fn add(&self, logs: Option<Value>, cursor: u64) -> Result<String, String> {
-        let bytes = serde_json::to_vec(&logs).map_err(|error| error.to_string())?;
-        if bytes.len() > MAX_FILTER_BYTES {
+        let logs = logs
+            .as_ref()
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        if logs
+            .as_ref()
+            .is_some_and(|bytes| bytes.len() > MAX_FILTER_BYTES)
+        {
             return Err(format!(
                 "filter is too large: maximum is {MAX_FILTER_BYTES} bytes"
             ));
@@ -83,7 +94,7 @@ impl Filters {
             }
         };
         let filter = Arc::new(Filter {
-            logs,
+            logs: logs.map(Vec::into_boxed_slice),
             cursor: Mutex::new(cursor),
         });
         installed.insert(

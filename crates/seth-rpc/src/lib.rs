@@ -926,7 +926,8 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
     })?;
     module.register_blocking_method("eth_getFilterLogs", |params, rpc, _| {
         let id = filter_id(&args(&params))?;
-        match rpc.filters.get(&id).and_then(|filter| filter.logs.clone()) {
+        let filter = rpc.filters.get(&id).ok_or_else(no_filter)?;
+        match filter.criteria().map_err(|e| failed(e.to_string()))? {
             Some(criteria) => get_logs(&rpc, &criteria),
             None => Err(no_filter()),
         }
@@ -1949,9 +1950,9 @@ fn poll_start(node: &dyn Chain, criteria: &Value) -> Result<u64, ErrorObjectOwne
 fn filter_changes<C: Chain>(rpc: &Rpc<C>, id: &str) -> RpcResult {
     let filter = rpc.filters.get(id).ok_or_else(no_filter)?;
     let mut cursor = filter.cursor();
-    match &filter.logs {
+    match filter.criteria().map_err(|e| failed(e.to_string()))? {
         None => block_changes(rpc, id, &mut cursor),
-        Some(criteria) => log_changes(rpc, criteria, &mut cursor),
+        Some(criteria) => log_changes(rpc, &criteria, &mut cursor),
     }
 }
 

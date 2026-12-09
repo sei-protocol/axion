@@ -30,8 +30,15 @@
    true,
    true,
    true
+  ],
+  "58000": [
+   true,
+   true,
+   true
   ]
  },
- "cells": 5,
- "done": false
+ "cells": 6,
+ "done": true,
+ "knee": 58000,
+ "first_fail": 63000
 }

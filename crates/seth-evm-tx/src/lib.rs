@@ -267,7 +267,9 @@ struct SignedTuple<'a> {
 
 const CLASSICAL_TUPLE: &str = "an authority's mode refuses a classical tuple";
 const PQ_TUPLE: &str = "an authority's mode refuses a post-quantum tuple";
-const TUPLE_SIGNATURE: &str = "an authorization's signature does not verify";
+/// Why a transaction with an authorization whose signature does not verify
+/// is refused.
+pub const TUPLE_SIGNATURE: &str = "an authorization's signature does not verify";
 
 /// Whether the mode of each authority of `tx`'s authorization list permits
 /// its tuple, adding to `signed` those whose signature a binding verifies.
@@ -350,6 +352,9 @@ impl<'a> Signed5<'a> {
 
 const UNSIGNED: &str = "signatures do not authorize the sender in its mode";
 
+/// Why a transaction whose own signatures do not verify is refused.
+pub const UNVERIFIED: &str = "the sender's signatures do not verify";
+
 /// A transaction, or a whole batch of them, that [`check`] or
 /// [`check_batch`] passed.
 pub struct Checked<'a> {
@@ -397,7 +402,7 @@ impl Checked<'_> {
             signed.tx.as_ref(),
         );
         if !authorized {
-            return Ok(Err(UNSIGNED));
+            return Ok(Err(UNVERIFIED));
         }
         for SignedTuple { tuple, binding } in &self.tuples {
             let key = binding.key(tuple.authority, &mut slot)?;

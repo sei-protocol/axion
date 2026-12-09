@@ -2049,10 +2049,15 @@ fn check_pq_transaction(case: &Value) -> Result<(), String> {
     let mut put = |key: &str, hash: alloy_primitives::B256| {
         got.insert(key.into(), hex::encode(hash).into());
     };
+    let mut signer_of = None;
     let (surcharge, tuples) = match &tx {
         Tx::Auth(tx) => {
             put("message", tx.message());
             let tuples: Vec<_> = tx.pq_tuples().map(|t| hex::encode(t.message())).collect();
+            if !tx.classical_signature.is_empty() {
+                let signer = seth_sip5::tx::recover(&tx.message(), &tx.classical_signature);
+                signer_of = Some(signer.map_or(Value::Null, |a| hex::encode(a).into()));
+            }
             (Some(tx.surcharge()), tuples)
         }
         Tx::SetKey(tx) => {
@@ -2070,6 +2075,9 @@ fn check_pq_transaction(case: &Value) -> Result<(), String> {
         }
     };
     got.insert("auth_bytes".into(), tx.auth_bytes().into());
+    if let Some(signer) = signer_of {
+        got.insert("classical_signer".into(), signer);
+    }
     if let Some(surcharge) = surcharge {
         got.insert("surcharge".into(), surcharge.into());
     }
@@ -2077,6 +2085,112 @@ fn check_pq_transaction(case: &Value) -> Result<(), String> {
         got.insert("authorization_messages".into(), tuples.into());
     }
     let got = Value::Object(got);
+    (&got == want).then_some(()).ok_or(format!("got {got}"))
+}
+
+/// A `05-pq-blocks` case: the block of its transactions in canonical order,
+/// on each engine.
+fn check_pq_block(case: &Value) -> Result<(), String> {
+    check_pq_block_with(&Sequential, case)?;
+    check_pq_block_with(&Evm2Sequential, case).map_err(|e| format!("evm2: {e}"))
+}
+
+fn check_pq_block_with(engine: &dyn Engine, case: &Value) -> Result<(), String> {
+    use seth_executor::{decode_block, plan_decoded, Refusal};
+    let (input, want) = (&case["input"], &case["output"]);
+    let (mut state, block, chain) = evm_only_input(input)?;
+    let base_fee = U256::from_be_bytes(block.context.base_fee);
+    let decoded = decode_block(&block.txs, &chain).map_err(|e| format!("{e:?}"))?;
+    let metas: Vec<_> = decoded
+        .iter()
+        .map(|tx| {
+            let fee_cap = U256::from(tx.max_fee_per_gas());
+            let tip_cap = tx.max_priority_fee_per_gas().map_or(fee_cap, U256::from);
+            seth_ordering::TxMeta {
+                hash: tx.hash,
+                sender: tx.sender,
+                nonce: tx.nonce(),
+                tip: fee_cap.checked_sub(base_fee).map(|room| room.min(tip_cap)),
+            }
+        })
+        .collect();
+    let order = seth_ordering::order(&metas, |i| state.nonce(&metas[i].sender))
+        .map_err(|e| format!("{e:?}"))?
+        .txs;
+    let (mut ordered, mut left_out) = (Vec::new(), Vec::new());
+    for &i in &order {
+        ordered.push(decoded[i].clone());
+    }
+    for (i, tx) in decoded.iter().enumerate() {
+        if !order.contains(&i) {
+            left_out.push(tx.clone());
+        }
+    }
+    let planned = plan_decoded(
+        engine,
+        &NoNatives,
+        state.view(),
+        &|_| None,
+        &block.context,
+        &ordered,
+        &left_out,
+        &chain,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    state
+        .apply(block.context.number, &planned.writes)
+        .map_err(|e| e.to_string())?;
+
+    let hash = |hash: &[u8; 32]| Value::from(format!("0x{}", hex::encode(hash)));
+    let hashes = |txs: &[seth_executor::DecodedTx]| -> Value {
+        txs.iter()
+            .map(|tx| hash(&tx.hash))
+            .collect::<Vec<_>>()
+            .into()
+    };
+    let rejected: Vec<Value> = planned
+        .rejected
+        .iter()
+        .map(|rejected| {
+            // Only these refusals follow the verification of a signature.
+            let checked = matches!(
+                rejected.refusal,
+                Refusal::Unauthorized(seth_evm_tx::UNVERIFIED | seth_evm_tx::TUPLE_SIGNATURE)
+            );
+            serde_json::json!({"hash": hash(&rejected.hash), "signatures_checked": checked})
+        })
+        .collect();
+    let receipts: Vec<Value> = planned
+        .receipts
+        .iter()
+        .zip(&planned.txs)
+        .map(|(receipt, &i)| {
+            serde_json::json!({
+                "hash": hash(&ordered[i].hash),
+                "status": u8::from(receipt.status),
+                "gas_used": receipt.gas_used,
+            })
+        })
+        .collect();
+    let mut post = Vec::new();
+    for account in want["post_state"].as_array().ok_or("post_state missing")? {
+        let address: [u8; 20] = fixed_hex(&account["address"], "address")?;
+        post.push(serde_json::json!({
+            "address": account["address"],
+            "balance": state.balance(&address).map_err(|e| e.to_string())?.to_string(),
+            "nonce": state.nonce(&address).map_err(|e| e.to_string())?,
+        }));
+    }
+    // The bytes that stay are those of the other outputs, which the specs
+    // checker recomputes.
+    let got = serde_json::json!({
+        "order": hashes(&ordered),
+        "removed": hashes(&left_out),
+        "rejected": rejected,
+        "receipts": receipts,
+        "auth_bytes_left": want["auth_bytes_left"],
+        "post_state": post,
+    });
     (&got == want).then_some(()).ok_or(format!("got {got}"))
 }
 
@@ -2131,6 +2245,7 @@ fn vectors() {
                 "03" if stem == "03-node-config" => check_node_config(case),
                 "03" if stem == "03-staking-rules" => check_staking_rules(case),
                 "03" if stem == "03-staking" => check_staking(case),
+                "05" if stem == "05-pq-blocks" => check_pq_block(case),
                 "05" if stem == "05-pq-transactions" => check_pq_transaction(case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };

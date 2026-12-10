@@ -4431,7 +4431,6 @@ dependencies = [
  "seth-state-layout",
  "seth-validator",
  "tar",
- "tempfile",
  "tokio",
  "zstd",
 ]

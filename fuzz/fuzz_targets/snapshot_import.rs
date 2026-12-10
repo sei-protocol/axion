@@ -1,6 +1,6 @@
 #![no_main]
 
-use std::io::Cursor;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
@@ -53,14 +53,11 @@ fuzz_target!(|data: &[u8]| {
     if data.len() > 16 << 20 {
         return;
     }
-    let Ok(dir) = tempfile::tempdir() else {
-        return;
-    };
     let _ = snapshot::open(
-        Backend::Redb,
-        dir.path(),
+        Backend::Memory,
+        Path::new(""),
         Retention::ALL,
-        Cursor::new(data),
+        data,
         epochs(),
         GAS_LIMIT,
         COMMITTEE,

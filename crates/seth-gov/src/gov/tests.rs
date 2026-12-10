@@ -257,7 +257,7 @@ impl Chain {
             time_nanos: self.time_nanos(),
             gas_limit: 30_000_000,
             coinbase: Address::ZERO,
-            base_fee: 0,
+            base_fee: U256::ZERO,
             prevrandao: B256::ZERO,
             parent_hash: B256::ZERO,
             epoch: None,
@@ -275,6 +275,7 @@ impl Chain {
             value: U256::from(value),
             read_only: false,
             delegate_call: false,
+            call_code: false,
             input,
             env: &env,
         };
@@ -542,6 +543,7 @@ fn call_guards() {
         value: U256::ZERO,
         read_only: false,
         delegate_call: false,
+        call_code: false,
         input: &vote,
         env: &env,
     };
@@ -599,6 +601,28 @@ fn call_guards() {
     assert!(matches!(
         run(&chain.electorate, &native, &mut chain.state),
         NativeOutcome::Return(_)
+    ));
+}
+
+#[test]
+fn callcode_is_rejected_like_delegatecall() {
+    let mut chain = Chain::new();
+    let id = chain.submit("d", E18);
+    let vote = call("vote(uint64,int32)", (id, OPTION_YES).abi_encode_params());
+    let env = chain.env();
+    let native = NativeCall {
+        caller: voter(0),
+        address: ADDRESS,
+        value: U256::ZERO,
+        read_only: false,
+        delegate_call: false,
+        call_code: true,
+        input: &vote,
+        env: &env,
+    };
+    assert!(matches!(
+        run(&chain.electorate, &native, &mut chain.state),
+        NativeOutcome::Halt(_)
     ));
 }
 

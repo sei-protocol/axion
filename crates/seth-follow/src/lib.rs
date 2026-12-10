@@ -455,11 +455,7 @@ impl Chain {
             gas_limit: self.network.gas_limit,
             gas_used: output.gas_used,
             state_root: executed.state_hash,
-            base_fees: executed
-                .base_fees
-                .iter()
-                .map(|f| f.saturating_to())
-                .collect(),
+            base_fees: executed.base_fees.to_vec(),
             txs,
             receipts,
         };
@@ -480,7 +476,7 @@ impl Chain {
         self.next = index + 1;
         self.published.road(accounts, self.next);
         self.published
-            .set_base_fee(admission_base_fee(&executed.base_fees).saturating_to());
+            .set_base_fee(admission_base_fee(&executed.base_fees));
         METRICS.next_road.store(self.next, Relaxed);
         METRICS.head_time.store(timestamp, Relaxed);
         Ok(())
@@ -4304,7 +4300,7 @@ mod tests {
         let raw = |nonce| alloy_primitives::hex::encode_prefixed(transfer(&key, nonce));
         let mut chain = chain();
         chain.network.gas_limit = 21_000;
-        let sender = seth_executor::admit(&transfer(&key, 0), &chain.network.evm, 0)
+        let sender = seth_executor::admit(&transfer(&key, 0), &chain.network.evm, U256::ZERO)
             .unwrap()
             .sender;
         let write = |key: &[u8], value: &[u8]| Write {
@@ -4315,7 +4311,7 @@ mod tests {
         let poor = k256::ecdsa::SigningKey::from_slice(&[8; 32]).unwrap();
         let cost = U256::from(21_000 * u128::from(seth_rpc::GAS_PRICE));
         let little = cost * U256::from(3) / U256::from(2);
-        let poor_sender = seth_executor::admit(&transfer(&poor, 0), &chain.network.evm, 0)
+        let poor_sender = seth_executor::admit(&transfer(&poor, 0), &chain.network.evm, U256::ZERO)
             .unwrap()
             .sender;
         let account = [
@@ -4709,7 +4705,7 @@ mod tests {
             time_nanos: 1_700_000_000_000_000_000,
             gas_limit: chain.network.gas_limit,
             coinbase: Address::ZERO,
-            base_fee: 0,
+            base_fee: U256::ZERO,
             prevrandao: Default::default(),
             parent_hash: Default::default(),
             epoch: None,

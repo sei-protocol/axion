@@ -1910,7 +1910,7 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
                         time_nanos,
                         gas_limit,
                         coinbase: Address::ZERO,
-                        base_fee: 0,
+                        base_fee: U256::ZERO,
                         prevrandao: B256::ZERO,
                         parent_hash: B256::ZERO,
                         spec: SpecId::AMSTERDAM,
@@ -1925,6 +1925,10 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
                         read_only: qin["read_only"].as_bool().unwrap_or(true),
                         delegate_call: qin
                             .get("delegate_call")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        call_code: qin
+                            .get("call_code")
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
                         env: &env,

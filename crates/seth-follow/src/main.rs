@@ -122,6 +122,10 @@ const STOP_SAVE_WITHIN: Duration = Duration::from_secs(25);
 const SNAPSHOT_EVERY: u64 = 10 * SAVE_EVERY;
 /// Roads decoded ahead of the one executing.
 const DECODED_AHEAD: usize = 4;
+
+/// Roads fetched and verified ahead of transaction decoding, so lane-block
+/// fetches overlap sender recovery on high-latency links.
+const FETCHED_AHEAD: usize = 4;
 /// Why the follower refuses transactions sent to it without `--forward`.
 const REFUSAL: &str =
     "this node takes no transactions; start it with --forward or --validator-key to take them";
@@ -902,7 +906,7 @@ fn keep_proving(
 /// Fetches roads from `follower` and decodes their transactions ahead of
 /// execution, until `roads` closes or a road fails to arrive. Those of every
 /// `snapshot_every`th road come with what proves them.
-async fn decode_roads<E: Epochs + Send + 'static>(
+async fn decode_roads<E: Epochs + Send + Sync + 'static>(
     mut follower: Follower<E>,
     network: Network,
     snapshot_every: Option<u64>,
@@ -911,28 +915,37 @@ async fn decode_roads<E: Epochs + Send + 'static>(
     saved_rows: SavedRows,
     roads: mpsc::Sender<Result<Fetched>>,
 ) {
-    loop {
-        let started = Instant::now();
-        let fetched = tokio::time::timeout(STALL, follower.next()).await;
-        let arrived = follower.arrived().unwrap_or(started);
-        Metrics::add_nanos(&METRICS.decode_road_wait_nanos, arrived - started);
-        Metrics::add_nanos(&METRICS.decode_blocks_wait_nanos, arrived.elapsed());
-        let block = match fetched {
-            Ok(road) => road.and_then(|road| {
-                let index = road.road.index();
-                let span = tracing::debug_span!(
-                    "road",
-                    stage = "decode",
-                    road = index,
-                    epoch = road.road.header.epoch_index
-                );
-                let snapshotted = snapshot_every.is_some_and(|e| index.is_multiple_of(e));
-                let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
-                let created = lane_created(&road);
-                Ok((road_block(road)?, proving, created, span))
-            }),
-            Err(_) => Err(Error::new(ErrorKind::TimedOut, "no road for a minute")),
-        };
+    let (fetched_tx, mut fetched_rx) = mpsc::channel(FETCHED_AHEAD);
+    let _fetching = Aborting(tokio::spawn(async move {
+        loop {
+            let started = Instant::now();
+            let fetched = tokio::time::timeout(STALL, follower.next()).await;
+            let arrived = follower.arrived().unwrap_or(started);
+            Metrics::add_nanos(&METRICS.decode_road_wait_nanos, arrived - started);
+            Metrics::add_nanos(&METRICS.decode_blocks_wait_nanos, arrived.elapsed());
+            let block = match fetched {
+                Ok(road) => road.and_then(|road| {
+                    let index = road.road.index();
+                    let span = tracing::debug_span!(
+                        "road",
+                        stage = "decode",
+                        road = index,
+                        epoch = road.road.header.epoch_index
+                    );
+                    let snapshotted = snapshot_every.is_some_and(|e| index.is_multiple_of(e));
+                    let proving = snapshotted.then(|| (road.qc.clone(), road.blocks.clone()));
+                    let created = lane_created(&road);
+                    Ok((road_block(road)?, proving, created, span))
+                }),
+                Err(_) => Err(Error::new(ErrorKind::TimedOut, "no road for a minute")),
+            };
+            let failed = block.is_err();
+            if fetched_tx.send(block).await.is_err() || failed {
+                return;
+            }
+        }
+    }));
+    while let Some(block) = fetched_rx.recv().await {
         let decoded = match block {
             Ok((block, proving, created, span)) => {
                 let (network, senders) = (network.clone(), senders.clone());
@@ -1042,23 +1055,29 @@ fn sealer() -> std::result::Result<ThreadPool, String> {
 }
 
 /// CPUs per thread in the pool that recovers the senders of roads ahead of
-/// execution, unless `SETH_RECOVER_THREADS` says otherwise. A follower
-/// recovers every sender at about 45 µs a core, so 8 threads cap it near 180k
-/// transactions a second. Recovering on the execution pool slows the road
-/// executing beside it.
+/// execution, unless `SETH_RECOVER_THREADS` says otherwise. A validator shares
+/// the machine with consensus, lane sealing, and RPC admission; a follower
+/// does not, so it takes twice as many bulk-priority threads to keep up with
+/// high classical transaction rates.
 const CPUS_PER_RECOVER_THREAD: usize = 4;
+const CPUS_PER_FOLLOWER_RECOVER_THREAD: usize = 2;
 
-fn recover_threads(budget: usize) -> usize {
-    bulk_share(budget, CPUS_PER_RECOVER_THREAD)
+fn recover_threads(budget: usize, validator: bool) -> usize {
+    let per = if validator {
+        CPUS_PER_RECOVER_THREAD
+    } else {
+        CPUS_PER_FOLLOWER_RECOVER_THREAD
+    };
+    bulk_share(budget, per)
 }
 
-fn recoverer() -> std::result::Result<Arc<ThreadPool>, String> {
+fn recoverer(validator: bool) -> std::result::Result<Arc<ThreadPool>, String> {
     let threads = match env::var("SETH_RECOVER_THREADS") {
         Ok(threads) => threads
             .parse::<NonZero<usize>>()
             .map_err(|e| format!("SETH_RECOVER_THREADS: {e}"))?
             .get(),
-        Err(_) => recover_threads(cpus::budget()),
+        Err(_) => recover_threads(cpus::budget(), validator),
     };
     METRICS.recover_threads.store(threads as u64, Relaxed);
     ThreadPoolBuilder::new()
@@ -2000,7 +2019,7 @@ async fn run() -> std::result::Result<(), String> {
         first_road,
         length: epoch_length,
     };
-    let recoverer = recoverer()?;
+    let recoverer = recoverer(validator.is_some())?;
     let mut chain = Chain {
         engine: if sequential {
             Box::new(Sequential)
@@ -3255,10 +3274,10 @@ mod tests {
         let execution = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         let sealer = execution.install(sealer).unwrap();
         assert_eq!(sealer.current_num_threads(), seal_threads(cpus::budget()));
-        let recoverer = execution.install(recoverer).unwrap();
+        let recoverer = execution.install(|| recoverer(true)).unwrap();
         assert_eq!(
             recoverer.current_num_threads(),
-            recover_threads(cpus::budget())
+            recover_threads(cpus::budget(), true)
         );
     }
 
@@ -3280,7 +3299,10 @@ mod tests {
             );
         }
         assert_eq!(seal_threads(64), 8);
-        assert_eq!(recover_threads(64), 16);
+        assert_eq!(recover_threads(32, true), 8);
+        assert_eq!(recover_threads(32, false), 16);
+        assert_eq!(recover_threads(64, true), 16);
+        assert_eq!(recover_threads(64, false), 32);
     }
 
     #[test]
@@ -3302,7 +3324,7 @@ mod tests {
             None
         };
         let network = Network::giga_testnet_0(1);
-        decode_apart(&recoverer().unwrap(), &network, block, &known);
+        decode_apart(&recoverer(false).unwrap(), &network, block, &known);
         let threads = threads.into_inner().unwrap();
         let apart =
             |name: &Option<String>| name.as_deref().is_some_and(|n| n.starts_with("recover-"));
@@ -3310,6 +3332,58 @@ mod tests {
             !threads.is_empty() && threads.iter().all(apart),
             "{threads:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn decodes_roads_while_fetching_ahead() {
+        use seth_p2p::secret::SecretConnection;
+        let mut v = Validators::new(1);
+        v.start(0).await;
+        let key = seth_p2p::ed25519::public(&v.seeds[0]);
+        let (x, y) = tokio::io::duplex(1 << 20);
+        let (x, y) = tokio::join!(SecretConnection::new(x), SecretConnection::new(y));
+        let (x, y) = (x.unwrap(), y.unwrap());
+        let client = Mux::new(client_config());
+        let server = Mux::new(seth_p2p::giga::server_config());
+        let (c, s) = (client.clone(), server.clone());
+        v.tasks.push(tokio::spawn(async move {
+            drop(c.run(x.reader, x.writer).await)
+        }));
+        v.tasks.push(tokio::spawn(async move {
+            drop(s.run(y.reader, y.writer).await)
+        }));
+        let node = v.nodes[0].clone();
+        v.tasks.push(tokio::spawn(async move {
+            drop(seth_validator::node::serve(&server, key, node).await)
+        }));
+        let follower = Follower::new(client, v.epochs.clone(), 1).await.unwrap();
+        let (roads_tx, mut roads_rx) = mpsc::channel(1);
+        let saved_rows: SavedRows = Arc::new(Mutex::new(None));
+        let decoder = tokio::spawn(decode_roads(
+            follower,
+            Network::giga_testnet_0(1),
+            None,
+            Arc::new(Senders::default()),
+            recoverer(false).unwrap(),
+            saved_rows,
+            roads_tx,
+        ));
+        for want in 1..=4 {
+            let (decoded, _, _) = tokio::time::timeout(Duration::from_secs(10), roads_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(decoded.block().height, want);
+        }
+        drop(roads_rx);
+        tokio::time::timeout(Duration::from_secs(5), decoder)
+            .await
+            .unwrap()
+            .unwrap();
+        for t in v.tasks.drain(..) {
+            t.abort();
+        }
     }
 
     #[test]
@@ -3914,7 +3988,7 @@ mod tests {
 
     /// A chain at road 9 that executed roads 6 to 8 and checked up to road 6.
     fn chain() -> Chain {
-        let recoverer = recoverer().unwrap();
+        let recoverer = recoverer(false).unwrap();
         Chain {
             engine: Box::new(Sequential),
             network: Network::giga_testnet_0(1),
@@ -4140,7 +4214,7 @@ mod tests {
         };
         let road = decode(&Network::giga_testnet_0(1), block);
         let rows = ReadKeys::default();
-        read_ahead(&recoverer().unwrap(), &rows, &road);
+        read_ahead(&recoverer(false).unwrap(), &rows, &road);
 
         let mut read = rows.0.into_inner().unwrap();
         read.sort();

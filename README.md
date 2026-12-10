@@ -41,7 +41,8 @@ for i in 0 1 2 3; do
   key "node$i"
   validators="$validators${validators:+,}{\"validator_key\":\"validator:ed25519:public:$(xxd -p -c 32 validator$i.pub)\",\"node_key\":\"node:ed25519:public:$(xxd -p -c 32 node$i.pub)\",\"address\":\"127.0.0.1:2700$i\"}"
 done
-echo "{\"evm_chain_id\":713714,\"validators\":[$validators]}" > autobahn.json
+funded=0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+echo "{\"evm_chain_id\":713714,\"evm_alloc\":{\"$funded\":\"0x1000000000000000000000000\"},\"validators\":[$validators]}" > autobahn.json
 echo '{"genesis_time":"2026-01-01T00:00:00Z","consensus_params":{"block":{"max_gas":"35000000","max_gas_wanted":"35000000"}}}' > genesis.json
 chmod 644 autobahn.json genesis.json
 
@@ -62,7 +63,7 @@ curl -s -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' http://127.0.0.1:8550
 ```
 
-Without `evm_alloc` in `autobahn.json`, every account reads as holding 2^200 wei, as on giga-testnet-0, so any key can send transactions. To start from set balances instead, add `"evm_alloc": {"0x<address>": "0x<wei>"}` to the `echo` line that writes `autobahn.json` before the validators first start. If the network already runs, stop it and remove `localnet` first. Then only the listed accounts hold funds, and every other account starts empty. To stop the four validators, run `kill $(cat localnet/validators.pid)`. To start again from nothing, stop them and remove `localnet`.
+`evm_alloc` in `autobahn.json` sets the balances the chain starts with, and every other account starts empty. A node refuses to start without one, or with one that funds no account. The script funds `funded`, the first development account of Hardhat and Anvil, whose private key is public; set it to an address of your own before the validators first start. To change the balances of a network that already runs, stop it and remove `localnet`, because a node refuses to resume a chain that started with another `evm_alloc`. To stop the four validators, run `kill $(cat localnet/validators.pid)`. To start again from nothing, stop them and remove `localnet`.
 
 ### Follow a network
 
@@ -133,7 +134,7 @@ The execution engine and the state store are behind interfaces, so you can repla
 
 ## Configuration
 
-`seth-follow` has no configuration file of its own. It reads two input files and its flags. The committee file, `autobahn.json`, is the first argument. It lists the genesis committee and gives the EVM chain ID (`evm_chain_id`, required) and, if you want, the genesis balances (`evm_alloc`). The genesis file, given with `--genesis`, is a CometBFT genesis file. Seth reads the genesis time, the block gas limits and the Autobahn parameters from it.
+`seth-follow` has no configuration file of its own. It reads two input files and its flags. The committee file, `autobahn.json`, is the first argument. It lists the genesis committee and gives the EVM chain ID (`evm_chain_id`) and the genesis balances (`evm_alloc`), which are both required. The genesis file, given with `--genesis`, is a CometBFT genesis file. Seth reads the genesis time, the block gas limits and the Autobahn parameters from it.
 
 ### Flags
 

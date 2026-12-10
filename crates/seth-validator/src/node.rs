@@ -16,17 +16,17 @@ use alloy_primitives::U256;
 use prost::Message;
 use seth_p2p::autobahn::{
     self, AppProposal, AppQc, Block, BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg,
-    FullCommitQc, Hash, LaneBlockPos, LaneId, LaneQc, PublicKey, Signature, SignedAppVote,
-    SignedBlock, Timestamp,
+    FullCommitQc, Hash, LaneBlockPos, LaneId, LaneQc, PublicKey, RoadBlockHeader, Signature,
+    SignedAppVote, SignedBlock, Timestamp,
 };
 use seth_p2p::follow::Epochs;
 use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
 use seth_p2p::mux::Mux;
 use seth_p2p::serve::{self, Routed, Votes};
 use seth_p2p::verify::{
-    app_vote_signer, block_header_hash, lane_range, lane_vote_signer, verify_app_qc, verify_block,
-    verify_commit_qc, verify_full_commit_qc, verify_lane_qc, verify_lane_vote, Committee, Epoch,
-    View,
+    app_vote_signer, block_header_hash, lane_range, lane_vote_signer, last_lane_qc, verify_app_qc,
+    verify_block, verify_commit_qc, verify_full_commit_qc, verify_lane_qc, verify_lane_vote,
+    Committee, Epoch, View,
 };
 use seth_p2p::{ed25519, serve::Validator};
 use seth_wal::{Log, Syncer};
@@ -781,8 +781,11 @@ fn take(c: &mut Consensus, m: ConsensusMsg) -> Option<seth_p2p::verify::Result<S
     })
 }
 
-fn voted(step: &Step) -> bool {
-    step.send.iter().any(|o| matches!(o, Out::Prepare(_)))
+fn voted_header(step: &Step) -> Option<&RoadBlockHeader> {
+    step.send.iter().find_map(|o| match o {
+        Out::Prepare(v) => v.msg.as_ref()?.header.as_ref(),
+        _ => None,
+    })
 }
 
 pub(crate) fn kind(m: &ConsensusMsg) -> usize {
@@ -2522,11 +2525,16 @@ impl Node {
         // A message for a past view, or a bad one, changes nothing.
         match take(&mut st.consensus, msg.clone()) {
             Some(Ok(step)) => {
-                // A proposal voted for has had its LaneQCs verified.
-                if let (Some(Msg::Proposal(p)), true) = (&msg.t, voted(&step)) {
-                    for h in p.lane_qcs.iter().filter_map(LaneQc::header) {
-                        if let (Some(lane), Ok(hash)) = (lane_of(h), block_header_hash(h)) {
-                            st.tally.hear(lane, h, hash);
+                if let (Some(Msg::Proposal(p)), Some(header)) = (&msg.t, voted_header(&step)) {
+                    for m in st.epoch.committee.members() {
+                        let Ok((first, next, hash)) = lane_range(Some(header), (m.key, m.joined))
+                        else {
+                            continue;
+                        };
+                        if first < next {
+                            if let Some(h) = last_lane_qc(p, m).and_then(LaneQc::header) {
+                                st.tally.hear(m.key, h, hash);
+                            }
                         }
                     }
                 }
@@ -3898,6 +3906,73 @@ mod tests {
         assert!(b.add(t + Duration::from_millis(250)));
         assert!(!b.add(t + Duration::from_millis(250)));
         assert!(b.add(t + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn retains_only_lane_headers_used_to_verify_the_proposal() {
+        let net = Net::new();
+        let nodes: Vec<_> = (0..4).map(|i| net.open(i)).collect();
+        let node = &nodes[0];
+        let leader_key = node.lock().consensus.leader();
+        let leader = nodes.iter().find(|n| n.key == leader_key).unwrap();
+        let header = lane_header(node);
+        let mut votes = nodes
+            .iter()
+            .map(|n| n.lock().lanes.vote(&header, 0).lane_vote.unwrap());
+        let first = votes.next().unwrap();
+        let qc = LaneQc {
+            vote: first.msg,
+            sigs: first
+                .sig
+                .into_iter()
+                .chain(votes.map(|v| v.sig.unwrap()))
+                .collect(),
+        };
+        let qcs = HashMap::from([(node.key, qc.clone())]);
+        let mut proposal = leader
+            .lock()
+            .consensus
+            .propose(SystemTime::now(), &qcs)
+            .unwrap()
+            .unwrap();
+
+        let extra = |lane, payload| {
+            let mut q = qc.clone();
+            let header = q.vote.as_mut().unwrap().header.as_mut().unwrap();
+            header.lane_id = Some(lane_id(&lane, 0));
+            header.payload_hash = Some(vec![payload; 32]);
+            q
+        };
+        let earlier = extra(node.key, 1);
+        let unused = extra(nodes[1].key, 2);
+        let outside = extra([99; 32], 3);
+        for q in [&earlier, &unused, &outside] {
+            proposal.lane_qcs.insert(0, q.clone());
+        }
+        let mut st = node.lock();
+        node.deliver(
+            &mut st,
+            leader_key,
+            ConsensusMsg {
+                t: Some(Msg::Proposal(proposal)),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            st.tally
+                .header(&node.key, 0, &block_header_hash(&header).unwrap()),
+            Some(&header)
+        );
+        for q in [&earlier, &unused, &outside] {
+            let h = q.header().unwrap();
+            let lane = lane_of(h).unwrap();
+            assert!(
+                st.tally
+                    .header(&lane, 0, &block_header_hash(h).unwrap())
+                    .is_none(),
+                "retained a header not checked by proposal verification"
+            );
+        }
     }
 
     fn lane_header(n: &Node) -> BlockHeader {

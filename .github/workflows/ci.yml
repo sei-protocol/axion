@@ -105,7 +105,7 @@ jobs:
               test(=node::tests::a_member_killed_mid_write_never_equivocates)
               | test(=node::tests::crash_matrix::members_killed_at_each_write_keep_their_votes)
               | test(=node::tests::crash_one::a_member_killed_while_the_others_finalise_catches_up)))
-            | (package(seth-follow) & binary(seth-follow) & (
+            | (package(seth-follow) & kind(lib) & (
               test(=store::tests::resumes_a_merge_after_a_crash)
               | test(=store::tests::catches_the_index_up_after_a_kill_before_indexing)
               | test(=store::tests::resumes_indexing_on_opening_after_a_crash)

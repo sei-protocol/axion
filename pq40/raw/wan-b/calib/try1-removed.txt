@@ -1,0 +1,13 @@
+networkchaos.chaos-mesh.org "devin-wan-b-eu-to-us-east" deleted
+networkchaos.chaos-mesh.org "devin-wan-b-eu-to-us-west" deleted
+networkchaos.chaos-mesh.org "devin-wan-b-eu-to-ap" deleted
+networkchaos.chaos-mesh.org "devin-wan-b-us-east-to-eu" deleted
+networkchaos.chaos-mesh.org "devin-wan-b-us-east-to-us-west" deleted
+networkchaos.chaos-mesh.org "devin-wan-b-us-east-to-ap" deleted
+networkchaos.chaos-mesh.org "devin-wan-b-us-west-to-eu" deleted
+networkchaos.chaos-mesh.org "devin-wan-b-us-west-to-us-east" deleted
+networkchaos.chaos-mesh.org "devin-wan-b-us-west-to-ap" deleted
+networkchaos.chaos-mesh.org "devin-wan-b-ap-to-eu" deleted
+networkchaos.chaos-mesh.org "devin-wan-b-ap-to-us-east" deleted
+networkchaos.chaos-mesh.org "devin-wan-b-ap-to-us-west" deleted
+networkchaos.chaos-mesh.org "devin-wan-b-egress-1gbit" deleted

@@ -1,0 +1,20 @@
+from v-0 (region 0): total 128.5 MB/s
+  to region 0: 9 peers, connect rtt median 1.8 ms, per-peer MB/s min 3.6 median 4.2, sum 37.5
+  to region 1: 10 peers, connect rtt median 2.0 ms, per-peer MB/s min 1.2 median 4.2, sum 30.6
+  to region 2: 10 peers, connect rtt median 1.9 ms, per-peer MB/s min 1.3 median 4.2, sum 33.5
+  to region 3: 10 peers, connect rtt median 36.1 ms, per-peer MB/s min 1.3 median 2.5, sum 26.9
+from v-10 (region 1): total 452.5 MB/s
+  to region 0: 10 peers, connect rtt median 41.6 ms, per-peer MB/s min 16.0 median 32.1, sum 324.8
+  to region 1: 9 peers, connect rtt median 1.7 ms, per-peer MB/s min 5.1 median 5.2, sum 46.4
+  to region 2: 10 peers, connect rtt median 1.7 ms, per-peer MB/s min 1.6 median 5.1, sum 44.4
+  to region 3: 10 peers, connect rtt median 1.8 ms, per-peer MB/s min 1.5 median 5.1, sum 36.9
+from v-20 (region 2): total 801.9 MB/s
+  to region 0: 10 peers, connect rtt median 70.8 ms, per-peer MB/s min 10.8 median 15.8, sum 167.3
+  to region 1: 10 peers, connect rtt median 39.5 ms, per-peer MB/s min 10.0 median 27.9, sum 278.8
+  to region 2: 9 peers, connect rtt median 1.9 ms, per-peer MB/s min 13.9 median 13.9, sum 125.2
+  to region 3: 10 peers, connect rtt median 54.1 ms, per-peer MB/s min 11.0 median 24.4, sum 230.7
+from v-30 (region 3): total 595.9 MB/s
+  to region 0: 10 peers, connect rtt median 71.5 ms, per-peer MB/s min 16.0 median 24.5, sum 259.9
+  to region 1: 10 peers, connect rtt median 73.0 ms, per-peer MB/s min 9.1 median 21.2, sum 209.7
+  to region 2: 10 peers, connect rtt median 2.0 ms, per-peer MB/s min 2.0 median 6.9, sum 64.1
+  to region 3: 9 peers, connect rtt median 1.9 ms, per-peer MB/s min 6.9 median 6.9, sum 62.1

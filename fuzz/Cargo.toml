@@ -15,7 +15,7 @@ prost = "=0.13.5"
 seth-evm-tx = { path = "../crates/seth-evm-tx" }
 seth-follow = { path = "../crates/seth-follow" }
 seth-p2p = { path = "../crates/seth-p2p" }
-seth-rpc = { path = "../crates/seth-rpc", features = ["fuzzing"] }
+seth-rpc = { path = "../crates/seth-rpc", features = ["fuzzing"], optional = true }
 seth-state-layout = { path = "../crates/seth-state-layout" }
 seth-validator = { path = "../crates/seth-validator" }
 tempfile = "=3.27.0"
@@ -23,6 +23,9 @@ serde_json = "=1.0.157"
 tar = "=0.4.45"
 tokio = { version = "=1.53.3", features = ["io-util", "rt"] }
 zstd = "=0.13.4"
+
+[features]
+rpc-params = ["dep:seth-rpc"]
 
 [[bin]]
 name = "evm_tx_decode"
@@ -62,6 +65,7 @@ bench = false
 [[bin]]
 name = "rpc_params"
 path = "fuzz_targets/rpc_params.rs"
+required-features = ["rpc-params"]
 test = false
 doc = false
 bench = false

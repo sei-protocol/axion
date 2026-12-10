@@ -156,7 +156,11 @@ jobs:
           targets=$(cargo fuzz list)
           test -n "$targets"
           for target in $targets; do
-            cargo fuzz run "$target" -- -max_total_time=30
+            if [ "$target" = rpc_params ]; then
+              cargo fuzz run "$target" --features rpc-params -- -max_total_time=30
+            else
+              cargo fuzz run "$target" -- -max_total_time=30
+            fi
           done
 
       - name: Upload crash inputs

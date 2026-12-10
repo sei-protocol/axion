@@ -38,20 +38,40 @@ def profile_a():
             'delay': {'latency': '20ms', 'jitter': '2ms', 'correlation': '0'}})
 
 
+def fl_sel():
+    """The follower and the loader (pod index 0 of their StatefulSets), which sit in region 0."""
+    return {'namespaces': [NS], 'labelSelectors': {'app.kubernetes.io/instance': P},
+            'expressionSelectors': [{'key': 'role', 'operator': 'In', 'values': [f'{P}-f', f'{P}-load']},
+                                    {'key': 'apps.kubernetes.io/pod-index', 'operator': 'In', 'values': ['0']}]}
+
+
+# Chaos Mesh drops netem rules on pods that also carry a bandwidth rule, so a validator's 1 Gbit/s egress is
+# split by peer count into netem rates: 10/39 of it to each other region and 9/39 inside its own.
+CAP_MBIT = 1000
+REMOTE_RATE = f'{CAP_MBIT * 10 // 39}mbit'
+LOCAL_RATE = f'{CAP_MBIT * 9 // 39}mbit'
+
+
 def profile_b():
+    vals = [[p for p in grp if '-v-' in p] for grp in GROUPS]
     for g in range(4):
         for h in range(4):
+            wan = {'delay': {'latency': f'{B_MS[g][h]}ms', 'jitter': '5ms', 'correlation': '0'},
+                   'loss': {'loss': '0.05', 'correlation': '0'}}
             if g != h:
                 yield obj(f'devin-wan-b-{REGIONS[g]}-to-{REGIONS[h]}', {
-                    'action': 'netem', 'mode': 'all', 'selector': sel(GROUPS[g]), 'direction': 'to',
+                    'action': 'netem', 'mode': 'all', 'selector': sel(vals[g]), 'direction': 'to',
                     'target': {'mode': 'all', 'selector': sel(GROUPS[h])},
-                    'delay': {'latency': f'{B_MS[g][h]}ms', 'jitter': '5ms', 'correlation': '0'},
-                    'loss': {'loss': '0.05', 'correlation': '0'}})
-    yield obj('devin-wan-b-egress-1gbit', {
-        'action': 'bandwidth', 'mode': 'all', 'direction': 'to',
-        'selector': sel([p for grp in GROUPS for p in grp if '-v-' in p]),
-        'target': {'mode': 'all', 'selector': sel([p for grp in GROUPS for p in grp])},
-        'bandwidth': {'rate': '1gbit', 'limit': 6250000, 'buffer': 1250000}})
+                    **wan, 'rate': {'rate': REMOTE_RATE}})
+                if g == 0:
+                    yield obj(f'devin-wan-b-eu-clients-to-{REGIONS[h]}', {
+                        'action': 'netem', 'mode': 'all', 'selector': fl_sel(), 'direction': 'to',
+                        'target': {'mode': 'all', 'selector': sel(GROUPS[h])}, **wan})
+            else:
+                yield obj(f'devin-wan-b-{REGIONS[g]}-local-cap', {
+                    'action': 'netem', 'mode': 'all', 'selector': sel(vals[g]), 'direction': 'to',
+                    'target': {'mode': 'all', 'selector': sel(GROUPS[g])},
+                    'rate': {'rate': LOCAL_RATE}})
 
 
 if __name__ == '__main__':

@@ -1,0 +1,1788 @@
+{
+ "apiVersion": "v1",
+ "kind": "List",
+ "items": [
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-eu-local-cap",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-v"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-f",
+         "devin-pq40-load",
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "0",
+         "1",
+         "2",
+         "3",
+         "4",
+         "5",
+         "6",
+         "7",
+         "8",
+         "9"
+        ]
+       }
+      ]
+     }
+    },
+    "rate": {
+     "rate": "230mbit"
+    }
+   }
+  },
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-eu-to-us-east",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-v"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "10",
+         "11",
+         "12",
+         "13",
+         "14",
+         "15",
+         "16",
+         "17",
+         "18",
+         "19"
+        ]
+       }
+      ]
+     }
+    },
+    "delay": {
+     "latency": "45ms",
+     "jitter": "5ms",
+     "correlation": "0"
+    },
+    "loss": {
+     "loss": "0.05",
+     "correlation": "0"
+    },
+    "rate": {
+     "rate": "256mbit"
+    }
+   }
+  },
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-eu-clients-to-us-east",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-f",
+        "devin-pq40-load"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "0"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "10",
+         "11",
+         "12",
+         "13",
+         "14",
+         "15",
+         "16",
+         "17",
+         "18",
+         "19"
+        ]
+       }
+      ]
+     }
+    },
+    "delay": {
+     "latency": "45ms",
+     "jitter": "5ms",
+     "correlation": "0"
+    },
+    "loss": {
+     "loss": "0.05",
+     "correlation": "0"
+    }
+   }
+  },
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-eu-to-us-west",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-v"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "20",
+         "21",
+         "22",
+         "23",
+         "24",
+         "25",
+         "26",
+         "27",
+         "28",
+         "29"
+        ]
+       }
+      ]
+     }
+    },
+    "delay": {
+     "latency": "70ms",
+     "jitter": "5ms",
+     "correlation": "0"
+    },
+    "loss": {
+     "loss": "0.05",
+     "correlation": "0"
+    },
+    "rate": {
+     "rate": "256mbit"
+    }
+   }
+  },
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-eu-clients-to-us-west",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-f",
+        "devin-pq40-load"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "0"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "20",
+         "21",
+         "22",
+         "23",
+         "24",
+         "25",
+         "26",
+         "27",
+         "28",
+         "29"
+        ]
+       }
+      ]
+     }
+    },
+    "delay": {
+     "latency": "70ms",
+     "jitter": "5ms",
+     "correlation": "0"
+    },
+    "loss": {
+     "loss": "0.05",
+     "correlation": "0"
+    }
+   }
+  },
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-eu-to-ap",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-v"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "30",
+         "31",
+         "32",
+         "33",
+         "34",
+         "35",
+         "36",
+         "37",
+         "38",
+         "39"
+        ]
+       }
+      ]
+     }
+    },
+    "delay": {
+     "latency": "75ms",
+     "jitter": "5ms",
+     "correlation": "0"
+    },
+    "loss": {
+     "loss": "0.05",
+     "correlation": "0"
+    },
+    "rate": {
+     "rate": "256mbit"
+    }
+   }
+  },
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-eu-clients-to-ap",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-f",
+        "devin-pq40-load"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "0"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "30",
+         "31",
+         "32",
+         "33",
+         "34",
+         "35",
+         "36",
+         "37",
+         "38",
+         "39"
+        ]
+       }
+      ]
+     }
+    },
+    "delay": {
+     "latency": "75ms",
+     "jitter": "5ms",
+     "correlation": "0"
+    },
+    "loss": {
+     "loss": "0.05",
+     "correlation": "0"
+    }
+   }
+  },
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-us-east-to-eu",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-v"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "10",
+        "11",
+        "12",
+        "13",
+        "14",
+        "15",
+        "16",
+        "17",
+        "18",
+        "19"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-f",
+         "devin-pq40-load",
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "0",
+         "1",
+         "2",
+         "3",
+         "4",
+         "5",
+         "6",
+         "7",
+         "8",
+         "9"
+        ]
+       }
+      ]
+     }
+    },
+    "delay": {
+     "latency": "42ms",
+     "jitter": "5ms",
+     "correlation": "0"
+    },
+    "loss": {
+     "loss": "0.05",
+     "correlation": "0"
+    },
+    "rate": {
+     "rate": "256mbit"
+    }
+   }
+  },
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-us-east-local-cap",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-v"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "10",
+        "11",
+        "12",
+        "13",
+        "14",
+        "15",
+        "16",
+        "17",
+        "18",
+        "19"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "10",
+         "11",
+         "12",
+         "13",
+         "14",
+         "15",
+         "16",
+         "17",
+         "18",
+         "19"
+        ]
+       }
+      ]
+     }
+    },
+    "rate": {
+     "rate": "230mbit"
+    }
+   }
+  },
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-us-east-to-us-west",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-v"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "10",
+        "11",
+        "12",
+        "13",
+        "14",
+        "15",
+        "16",
+        "17",
+        "18",
+        "19"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "20",
+         "21",
+         "22",
+         "23",
+         "24",
+         "25",
+         "26",
+         "27",
+         "28",
+         "29"
+        ]
+       }
+      ]
+     }
+    },
+    "delay": {
+     "latency": "40ms",
+     "jitter": "5ms",
+     "correlation": "0"
+    },
+    "loss": {
+     "loss": "0.05",
+     "correlation": "0"
+    },
+    "rate": {
+     "rate": "256mbit"
+    }
+   }
+  },
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-us-east-to-ap",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-v"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "10",
+        "11",
+        "12",
+        "13",
+        "14",
+        "15",
+        "16",
+        "17",
+        "18",
+        "19"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "30",
+         "31",
+         "32",
+         "33",
+         "34",
+         "35",
+         "36",
+         "37",
+         "38",
+         "39"
+        ]
+       }
+      ]
+     }
+    },
+    "delay": {
+     "latency": "75ms",
+     "jitter": "5ms",
+     "correlation": "0"
+    },
+    "loss": {
+     "loss": "0.05",
+     "correlation": "0"
+    },
+    "rate": {
+     "rate": "256mbit"
+    }
+   }
+  },
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-us-west-to-eu",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-v"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "20",
+        "21",
+        "22",
+        "23",
+        "24",
+        "25",
+        "26",
+        "27",
+        "28",
+        "29"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-f",
+         "devin-pq40-load",
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "0",
+         "1",
+         "2",
+         "3",
+         "4",
+         "5",
+         "6",
+         "7",
+         "8",
+         "9"
+        ]
+       }
+      ]
+     }
+    },
+    "delay": {
+     "latency": "72ms",
+     "jitter": "5ms",
+     "correlation": "0"
+    },
+    "loss": {
+     "loss": "0.05",
+     "correlation": "0"
+    },
+    "rate": {
+     "rate": "256mbit"
+    }
+   }
+  },
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-us-west-to-us-east",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-v"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "20",
+        "21",
+        "22",
+        "23",
+        "24",
+        "25",
+        "26",
+        "27",
+        "28",
+        "29"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "10",
+         "11",
+         "12",
+         "13",
+         "14",
+         "15",
+         "16",
+         "17",
+         "18",
+         "19"
+        ]
+       }
+      ]
+     }
+    },
+    "delay": {
+     "latency": "41ms",
+     "jitter": "5ms",
+     "correlation": "0"
+    },
+    "loss": {
+     "loss": "0.05",
+     "correlation": "0"
+    },
+    "rate": {
+     "rate": "256mbit"
+    }
+   }
+  },
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-us-west-local-cap",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-v"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "20",
+        "21",
+        "22",
+        "23",
+        "24",
+        "25",
+        "26",
+        "27",
+        "28",
+        "29"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "20",
+         "21",
+         "22",
+         "23",
+         "24",
+         "25",
+         "26",
+         "27",
+         "28",
+         "29"
+        ]
+       }
+      ]
+     }
+    },
+    "rate": {
+     "rate": "230mbit"
+    }
+   }
+  },
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-us-west-to-ap",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-v"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "20",
+        "21",
+        "22",
+        "23",
+        "24",
+        "25",
+        "26",
+        "27",
+        "28",
+        "29"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "30",
+         "31",
+         "32",
+         "33",
+         "34",
+         "35",
+         "36",
+         "37",
+         "38",
+         "39"
+        ]
+       }
+      ]
+     }
+    },
+    "delay": {
+     "latency": "55ms",
+     "jitter": "5ms",
+     "correlation": "0"
+    },
+    "loss": {
+     "loss": "0.05",
+     "correlation": "0"
+    },
+    "rate": {
+     "rate": "256mbit"
+    }
+   }
+  },
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-ap-to-eu",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-v"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "30",
+        "31",
+        "32",
+        "33",
+        "34",
+        "35",
+        "36",
+        "37",
+        "38",
+        "39"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-f",
+         "devin-pq40-load",
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "0",
+         "1",
+         "2",
+         "3",
+         "4",
+         "5",
+         "6",
+         "7",
+         "8",
+         "9"
+        ]
+       }
+      ]
+     }
+    },
+    "delay": {
+     "latency": "73ms",
+     "jitter": "5ms",
+     "correlation": "0"
+    },
+    "loss": {
+     "loss": "0.05",
+     "correlation": "0"
+    },
+    "rate": {
+     "rate": "256mbit"
+    }
+   }
+  },
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-ap-to-us-east",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-v"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "30",
+        "31",
+        "32",
+        "33",
+        "34",
+        "35",
+        "36",
+        "37",
+        "38",
+        "39"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "10",
+         "11",
+         "12",
+         "13",
+         "14",
+         "15",
+         "16",
+         "17",
+         "18",
+         "19"
+        ]
+       }
+      ]
+     }
+    },
+    "delay": {
+     "latency": "74ms",
+     "jitter": "5ms",
+     "correlation": "0"
+    },
+    "loss": {
+     "loss": "0.05",
+     "correlation": "0"
+    },
+    "rate": {
+     "rate": "256mbit"
+    }
+   }
+  },
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-ap-to-us-west",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-v"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "30",
+        "31",
+        "32",
+        "33",
+        "34",
+        "35",
+        "36",
+        "37",
+        "38",
+        "39"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "20",
+         "21",
+         "22",
+         "23",
+         "24",
+         "25",
+         "26",
+         "27",
+         "28",
+         "29"
+        ]
+       }
+      ]
+     }
+    },
+    "delay": {
+     "latency": "58ms",
+     "jitter": "5ms",
+     "correlation": "0"
+    },
+    "loss": {
+     "loss": "0.05",
+     "correlation": "0"
+    },
+    "rate": {
+     "rate": "256mbit"
+    }
+   }
+  },
+  {
+   "apiVersion": "chaos-mesh.org/v1alpha1",
+   "kind": "NetworkChaos",
+   "metadata": {
+    "name": "devin-wan-b-ap-local-cap",
+    "namespace": "eng-masih",
+    "labels": {
+     "experiment": "devin-pq40-wan"
+    }
+   },
+   "spec": {
+    "action": "netem",
+    "mode": "all",
+    "selector": {
+     "namespaces": [
+      "eng-masih"
+     ],
+     "labelSelectors": {
+      "app.kubernetes.io/instance": "devin-pq40"
+     },
+     "expressionSelectors": [
+      {
+       "key": "role",
+       "operator": "In",
+       "values": [
+        "devin-pq40-v"
+       ]
+      },
+      {
+       "key": "apps.kubernetes.io/pod-index",
+       "operator": "In",
+       "values": [
+        "30",
+        "31",
+        "32",
+        "33",
+        "34",
+        "35",
+        "36",
+        "37",
+        "38",
+        "39"
+       ]
+      }
+     ]
+    },
+    "direction": "to",
+    "target": {
+     "mode": "all",
+     "selector": {
+      "namespaces": [
+       "eng-masih"
+      ],
+      "labelSelectors": {
+       "app.kubernetes.io/instance": "devin-pq40"
+      },
+      "expressionSelectors": [
+       {
+        "key": "role",
+        "operator": "In",
+        "values": [
+         "devin-pq40-v"
+        ]
+       },
+       {
+        "key": "apps.kubernetes.io/pod-index",
+        "operator": "In",
+        "values": [
+         "30",
+         "31",
+         "32",
+         "33",
+         "34",
+         "35",
+         "36",
+         "37",
+         "38",
+         "39"
+        ]
+       }
+      ]
+     }
+    },
+    "rate": {
+     "rate": "230mbit"
+    }
+   }
+  }
+ ]
+}

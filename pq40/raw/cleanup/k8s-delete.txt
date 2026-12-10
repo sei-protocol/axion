@@ -1,0 +1,6 @@
+2026-12-10T00:38:12Z
+statefulset.apps "devin-pq40-v" deleted
+statefulset.apps "devin-pq40-f" deleted
+statefulset.apps "devin-pq40-load" deleted
+service "devin-pq40" deleted
+configmap "devin-pq40-node" deleted

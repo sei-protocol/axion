@@ -3,7 +3,7 @@
 //! fixed schedule whatever the chain answers, and watches the follower's
 //! blocks for them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::Command;
@@ -33,6 +33,11 @@ const TICK: Duration = Duration::from_millis(20);
 /// How long after a step's window its in-flight transactions may still land
 /// and count as drained.
 const DRAIN: Duration = Duration::from_secs(10);
+/// Pending transactions kept below Seth's 1,000-per-sender cap, leaving
+/// headroom for follower-vs-validator execution lag.
+const MAX_SENDER_PENDING: u64 = 900;
+/// Wait before re-checking deferred units or retrying a pending-cap refusal.
+const PACING_WAIT: Duration = Duration::from_millis(20);
 /// The kernel's clock ticks a second, in which `/proc` counts CPU time.
 const CLK_TCK: f64 = 100.0;
 
@@ -754,61 +759,230 @@ struct Unit {
     txs: Vec<usize>,
 }
 
+/// Tracks each sender's included transactions so workers stay below Seth's
+/// per-sender pending cap.
+struct Pending {
+    /// The sender index of each transaction `k` in the step.
+    senders: Vec<usize>,
+    /// Transactions of each sender already seen in finalized blocks.
+    included: Vec<AtomicU64>,
+    /// Stop waiting for pending-cap headroom after this instant.
+    deadline: Instant,
+}
+
+impl Pending {
+    fn new(senders: Vec<usize>, accounts: usize, deadline: Instant) -> Self {
+        Self {
+            senders,
+            included: (0..accounts).map(|_| AtomicU64::new(0)).collect(),
+            deadline,
+        }
+    }
+
+    fn note_included(&self, k: usize) {
+        self.included[self.senders[k]].fetch_add(1, Relaxed);
+    }
+
+    /// Whether sending `unit` keeps every sender it carries within
+    /// `MAX_SENDER_PENDING` given `sent` and `extra` already queued in this
+    /// RPC batch.
+    fn fits(&self, unit: &Unit, sent: &HashMap<usize, u64>, extra: &HashMap<usize, u64>) -> bool {
+        let within = |sender: usize, count: u64| {
+            let committed = sent.get(&sender).copied().unwrap_or(0);
+            let pending = (committed + extra.get(&sender).copied().unwrap_or(0))
+                .saturating_sub(self.included[sender].load(Relaxed));
+            pending == 0 || pending + count <= MAX_SENDER_PENDING
+        };
+        if unit.sender < self.included.len() {
+            return within(unit.sender, unit.txs.len() as u64);
+        }
+        let mut counts: HashMap<usize, u64> = HashMap::new();
+        for &k in &unit.txs {
+            *counts.entry(self.senders[k]).or_default() += 1;
+        }
+        counts.into_iter().all(|(s, c)| within(s, c))
+    }
+
+    fn record_counts(&self, unit: &Unit, map: &mut HashMap<usize, u64>) {
+        if unit.sender < self.included.len() {
+            *map.entry(unit.sender).or_default() += unit.txs.len() as u64;
+            return;
+        }
+        for &k in &unit.txs {
+            *map.entry(self.senders[k]).or_default() += 1;
+        }
+    }
+}
+
+fn is_pending_cap(message: &str) -> bool {
+    message.contains("account limit exceeded")
+}
+
 /// Sends the queued units to `owner` one request after another, each of at
-/// most `BATCH` transactions' worth.
+/// most `BATCH` transactions' worth, pacing per sender below Seth's pending
+/// cap and retrying pending-cap refusals without gapping nonces.
 async fn send_in_order(
     net: Arc<Net>,
     units: Arc<(Vec<Unit>, Vec<Vec<u8>>)>,
     owner: usize,
-    mut queued: mpsc::UnboundedReceiver<usize>,
+    queued: mpsc::UnboundedReceiver<usize>,
+    pending: Arc<Pending>,
     refused: Arc<AtomicU64>,
     refusals: Arc<Mutex<Vec<String>>>,
 ) {
-    let txs = |i: &usize| units.0[*i].txs.len();
+    let send = |batch: &[usize]| {
+        let net = net.clone();
+        let units = units.clone();
+        let mut request = BatchRequestBuilder::new();
+        for i in batch {
+            let raw = format!("0x{}", hex::encode(&units.1[*i]));
+            request
+                .insert("eth_sendRawTransaction", vec![raw])
+                .expect("a string is JSON");
+        }
+        async move {
+            match net.validators[owner]
+                .rpc
+                .batch_request::<Value>(request)
+                .await
+            {
+                Ok(answers) => Ok(answers
+                    .into_iter()
+                    .map(|a| a.map(|_| ()).map_err(|e| e.message().to_owned()))
+                    .collect()),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    };
+    send_in_order_with(&units.0, queued, &pending, &refused, &refusals, send).await;
+}
+
+async fn send_in_order_with<F, Fut>(
+    units: &[Unit],
+    mut queued: mpsc::UnboundedReceiver<usize>,
+    pending: &Pending,
+    refused: &AtomicU64,
+    refusals: &Mutex<Vec<String>>,
+    mut send: F,
+) where
+    F: FnMut(&[usize]) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Result<(), String>>, String>>,
+{
+    let txs = |i: &usize| units[*i].txs.len();
     let note = |why: String| {
         let mut refusals = refusals.lock().unwrap();
         if refusals.len() < 5 && !refusals.contains(&why) {
             refusals.push(why);
         }
     };
-    let mut held = None;
-    while let Some(first) = match held.take() {
-        Some(i) => Some(i),
-        None => queued.recv().await,
-    } {
-        let mut batch = vec![first];
-        let mut size = txs(&first);
-        while let Ok(i) = queued.try_recv() {
-            if size + txs(&i) > BATCH {
-                held = Some(i);
+    let mut sent: HashMap<usize, u64> = HashMap::new();
+    let mut deferred: BTreeMap<usize, VecDeque<usize>> = BTreeMap::new();
+    let mut retry_after: HashMap<usize, Instant> = HashMap::new();
+    let mut closed = false;
+
+    while !closed || !deferred.is_empty() {
+        while !closed {
+            match queued.try_recv() {
+                Ok(i) => deferred.entry(units[i].sender).or_default().push_back(i),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => closed = true,
+            }
+        }
+
+        let now = Instant::now();
+        let mut batch = Vec::new();
+        let mut size = 0;
+        let mut extra: HashMap<usize, u64> = HashMap::new();
+        let senders: Vec<usize> = deferred.keys().copied().collect();
+        for sender in senders {
+            if retry_after.get(&sender).is_some_and(|until| *until > now) {
+                continue;
+            }
+            let Some(queue) = deferred.get_mut(&sender) else {
+                continue;
+            };
+            while let Some(&i) = queue.front() {
+                let n = txs(&i);
+                if (!batch.is_empty() && size + n > BATCH)
+                    || !pending.fits(&units[i], &sent, &extra)
+                {
+                    break;
+                }
+                queue.pop_front();
+                pending.record_counts(&units[i], &mut extra);
+                size += n;
+                batch.push(i);
+            }
+            if queue.is_empty() {
+                deferred.remove(&sender);
+            }
+            if size >= BATCH {
                 break;
             }
-            size += txs(&i);
-            batch.push(i);
         }
-        let mut request = BatchRequestBuilder::new();
-        for i in &batch {
-            let raw = format!("0x{}", hex::encode(&units.1[*i]));
-            request
-                .insert("eth_sendRawTransaction", vec![raw])
-                .expect("a string is JSON");
+
+        if batch.is_empty() {
+            if deferred.is_empty() {
+                if closed {
+                    break;
+                }
+                match queued.recv().await {
+                    Some(i) => deferred.entry(units[i].sender).or_default().push_back(i),
+                    None => closed = true,
+                }
+                continue;
+            }
+            if Instant::now() >= pending.deadline {
+                let dropped: usize = deferred.values().flatten().map(txs).sum();
+                if dropped > 0 {
+                    refused.fetch_add(dropped as u64, Relaxed);
+                    note("account limit exceeded: timed out waiting for pending cap".into());
+                }
+                break;
+            }
+            tokio::select! {
+                msg = queued.recv(), if !closed => match msg {
+                    Some(i) => deferred.entry(units[i].sender).or_default().push_back(i),
+                    None => closed = true,
+                },
+                () = tokio::time::sleep(PACING_WAIT) => {}
+            }
+            continue;
         }
-        match net.validators[owner]
-            .rpc
-            .batch_request::<Value>(request)
-            .await
-        {
+
+        match send(&batch).await {
             Ok(answers) => {
+                let mut capped: HashSet<usize> = HashSet::new();
+                let mut requeue: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
                 for (i, answer) in batch.iter().zip(answers) {
-                    if let Err(refusal) = answer {
-                        refused.fetch_add(txs(i) as u64, Relaxed);
-                        note(refusal.message().to_owned());
+                    let sender = units[*i].sender;
+                    match answer {
+                        Ok(()) => {
+                            pending.record_counts(&units[*i], &mut sent);
+                            retry_after.remove(&sender);
+                        }
+                        Err(msg) if is_pending_cap(&msg) || capped.contains(&sender) => {
+                            capped.insert(sender);
+                            requeue.entry(sender).or_default().push(*i);
+                        }
+                        Err(msg) => {
+                            refused.fetch_add(txs(i) as u64, Relaxed);
+                            note(msg);
+                        }
                     }
+                }
+                let until = Instant::now() + PACING_WAIT;
+                for (sender, retry) in requeue {
+                    let queue = deferred.entry(sender).or_default();
+                    for i in retry.into_iter().rev() {
+                        queue.push_front(i);
+                    }
+                    retry_after.insert(sender, until);
                 }
             }
             Err(e) => {
                 refused.fetch_add(batch.iter().map(txs).sum::<usize>() as u64, Relaxed);
-                note(e.to_string());
+                note(e);
             }
         }
     }
@@ -968,6 +1142,8 @@ async fn step(
                 .map(|(raw, k)| (tx_hash(raw), *k)),
         );
     }
+    let index = Arc::new(index);
+    let tx_senders: Vec<usize> = who.iter().map(|(s, _)| *s).collect();
     let mut due_of = vec![Duration::ZERO; total];
     for unit in &units {
         unit.txs.iter().for_each(|k| due_of[*k] = unit.due);
@@ -985,12 +1161,14 @@ async fn step(
     let before = net.snapshot().await;
     let start = Instant::now();
     let window = Duration::from_secs(secs);
+    let pending = Arc::new(Pending::new(tx_senders, n, start + window + DRAIN));
     eprintln!("sending {rate}/s for {secs} s");
 
     // The follower's blocks from here on, read as they appear.
     let sending = Arc::new(AtomicU64::new(1));
     let watcher = {
         let (net, sending) = (net.clone(), sending.clone());
+        let (index, pending) = (index.clone(), pending.clone());
         let mut next = before.heads.1 + 1;
         tokio::spawn(async move {
             // The hash of each transaction seen, and when.
@@ -1017,7 +1195,12 @@ async fn step(
                     quiet = now;
                 }
                 let hash = |h: &Value| h.as_str().and_then(|h| h.parse::<B256>().ok());
-                seen.extend(hashes.iter().filter_map(hash).map(|h| (h, now)));
+                for h in hashes.iter().filter_map(hash) {
+                    if let Some(&k) = index.get(&h) {
+                        pending.note_included(k);
+                    }
+                    seen.push((h, now));
+                }
                 next += 1;
             }
         })
@@ -1045,6 +1228,7 @@ async fn step(
                         units.clone(),
                         unit.owner,
                         queued,
+                        pending.clone(),
                         refused.clone(),
                         refusals.clone(),
                     );
@@ -1226,5 +1410,184 @@ mod tests {
         assert_eq!(b["cycles"][0]["min"], 0);
         assert_eq!(b["cycles"][0]["last"], 1);
         assert_eq!(b["cycles"][1]["min"], 1);
+    }
+
+    #[tokio::test]
+    async fn paces_per_sender_below_pending_cap() {
+        // Sender 0 queues 30 batches of 50 txs (1,500 > Seth's 1,000 cap);
+        // sender 1 queues 1 batch of 50 txs behind it on the same worker.
+        const BATCH_TXS: usize = 50;
+        const S0_BATCHES: usize = 30;
+        let mut units = Vec::new();
+        let mut tx_senders = Vec::new();
+        for b in 0..S0_BATCHES {
+            let start_k = tx_senders.len();
+            tx_senders.extend(std::iter::repeat_n(0, BATCH_TXS));
+            units.push(Unit {
+                owner: 0,
+                sender: 0,
+                due: Duration::ZERO,
+                txs: (start_k..start_k + BATCH_TXS).collect(),
+            });
+            if b == 20 {
+                let s1_start = tx_senders.len();
+                tx_senders.extend(std::iter::repeat_n(1, BATCH_TXS));
+                units.push(Unit {
+                    owner: 0,
+                    sender: 1,
+                    due: Duration::ZERO,
+                    txs: (s1_start..s1_start + BATCH_TXS).collect(),
+                });
+            }
+        }
+        let pending = Arc::new(Pending::new(
+            tx_senders,
+            2,
+            Instant::now() + Duration::from_secs(5),
+        ));
+        let (tx, rx) = mpsc::unbounded_channel();
+        for i in 0..units.len() {
+            tx.send(i).unwrap();
+        }
+        drop(tx);
+
+        // Mock validator enforcing Seth's 1,000-pending cap and sequential nonces.
+        let accepted = Arc::new(Mutex::new([0u64; 2]));
+        let executed = Arc::new(Mutex::new([0u64; 2]));
+        let peak_pending_s0 = Arc::new(AtomicU64::new(0));
+        let s1_seen_before_s0_done = Arc::new(AtomicU64::new(0));
+
+        // Background drainer: executes 200 txs of sender 0 every 15 ms.
+        let drainer = {
+            let (accepted, executed, pending) =
+                (accepted.clone(), executed.clone(), pending.clone());
+            tokio::spawn(async move {
+                let mut cursor = 0usize;
+                while cursor < S0_BATCHES * BATCH_TXS {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let avail = accepted.lock().unwrap()[0] as usize;
+                    let drain = (avail - cursor).min(200);
+                    if drain > 0 {
+                        executed.lock().unwrap()[0] += drain as u64;
+                        for _ in 0..drain {
+                            pending.included[0].fetch_add(1, Relaxed);
+                        }
+                        cursor += drain;
+                    }
+                }
+            })
+        };
+
+        let refused = AtomicU64::new(0);
+        let refusals = Mutex::new(Vec::new());
+        let units_ref = &units;
+        send_in_order_with(units_ref, rx, &pending, &refused, &refusals, |batch| {
+            let (accepted, executed) = (accepted.clone(), executed.clone());
+            let (peak, s1_early) = (peak_pending_s0.clone(), s1_seen_before_s0_done.clone());
+            let items: Vec<(usize, usize)> = batch
+                .iter()
+                .map(|&i| (units_ref[i].sender, units_ref[i].txs.len()))
+                .collect();
+            async move {
+                let mut acc = accepted.lock().unwrap();
+                let exec = executed.lock().unwrap();
+                let mut out = Vec::with_capacity(items.len());
+                for (s, len) in items {
+                    let cur_pending = acc[s] - exec[s];
+                    if cur_pending + len as u64 > 1_000 {
+                        out.push(Err(
+                            "account limit exceeded: 1000 transactions not yet executed".into(),
+                        ));
+                    } else {
+                        acc[s] += len as u64;
+                        if s == 0 {
+                            peak.fetch_max(acc[0] - exec[0], Relaxed);
+                        } else if acc[0] < (S0_BATCHES * BATCH_TXS) as u64 {
+                            s1_early.store(1, Relaxed);
+                        }
+                        out.push(Ok(()));
+                    }
+                }
+                Ok(out)
+            }
+        })
+        .await;
+        drainer.await.unwrap();
+
+        assert_eq!(refused.load(Relaxed), 0, "{:?}", refusals.lock().unwrap());
+        assert_eq!(accepted.lock().unwrap()[0], (S0_BATCHES * BATCH_TXS) as u64);
+        assert_eq!(accepted.lock().unwrap()[1], BATCH_TXS as u64);
+        assert!(
+            peak_pending_s0.load(Relaxed) <= MAX_SENDER_PENDING,
+            "peak pending {}",
+            peak_pending_s0.load(Relaxed)
+        );
+        assert_eq!(
+            s1_seen_before_s0_done.load(Relaxed),
+            1,
+            "sender 1 should not be head-of-line blocked by sender 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_pending_cap_refusal_without_nonce_cascade() {
+        // 4 batches of 50 txs from sender 0. On the first RPC call containing
+        // batches 0..4, batches 0 and 1 succeed, batch 2 hits Seth's pending
+        // cap (simulating validator lag behind follower), and batch 3 gets
+        // "bad nonce" as a consequence. Both 2 and 3 must be retried in order.
+        const BATCH_TXS: usize = 50;
+        let units: Vec<Unit> = (0..4)
+            .map(|b| Unit {
+                owner: 0,
+                sender: 0,
+                due: Duration::ZERO,
+                txs: (b * BATCH_TXS..(b + 1) * BATCH_TXS).collect(),
+            })
+            .collect();
+        let pending = Pending::new(
+            vec![0; 4 * BATCH_TXS],
+            1,
+            Instant::now() + Duration::from_secs(5),
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        for i in 0..units.len() {
+            tx.send(i).unwrap();
+        }
+        drop(tx);
+
+        let next_expected = Arc::new(AtomicU64::new(0));
+        let capped_once = Arc::new(AtomicU64::new(0));
+        let refused = AtomicU64::new(0);
+        let refusals = Mutex::new(Vec::new());
+        let units_ref = &units;
+        send_in_order_with(units_ref, rx, &pending, &refused, &refusals, |batch| {
+            let (next_expected, capped_once) = (next_expected.clone(), capped_once.clone());
+            let first_nonces: Vec<(u64, u64)> = batch
+                .iter()
+                .map(|&i| (units_ref[i].txs[0] as u64, units_ref[i].txs.len() as u64))
+                .collect();
+            async move {
+                let mut out = Vec::with_capacity(first_nonces.len());
+                for (first, len) in first_nonces {
+                    let want = next_expected.load(Relaxed);
+                    if first != want {
+                        out.push(Err(format!("bad nonce: got {first}, want {want}")));
+                    } else if first == 100 && capped_once.swap(1, Relaxed) == 0 {
+                        out.push(Err(
+                            "account limit exceeded: 1000 transactions not yet executed".into(),
+                        ));
+                    } else {
+                        next_expected.store(want + len, Relaxed);
+                        out.push(Ok(()));
+                    }
+                }
+                Ok(out)
+            }
+        })
+        .await;
+
+        assert_eq!(refused.load(Relaxed), 0, "{:?}", refusals.lock().unwrap());
+        assert_eq!(next_expected.load(Relaxed), 4 * BATCH_TXS as u64);
+        assert_eq!(capped_once.load(Relaxed), 1);
     }
 }

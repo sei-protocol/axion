@@ -130,17 +130,17 @@ pub struct Block {
     pub state_root: [u8; 32],
     /// The base fee schedule after the block: its own base fee, then those
     /// of the blocks after it.
-    pub base_fees: Vec<u128>,
+    pub base_fees: Vec<U256>,
     pub txs: Vec<Vec<u8>>,
     pub receipts: Vec<Receipt>,
 }
 
 impl Block {
-    pub fn base_fee(&self) -> u128 {
+    pub fn base_fee(&self) -> U256 {
         self.base_fees.first().copied().unwrap_or_default()
     }
 
-    pub fn next_base_fee(&self) -> u128 {
+    pub fn next_base_fee(&self) -> U256 {
         self.base_fees.get(1).copied().unwrap_or_default()
     }
 }
@@ -684,7 +684,7 @@ fn head_env(chain: &dyn Chain) -> Env {
         time_nanos: head.time_nanos,
         gas_limit: chain.gas_limit(),
         coinbase: Address::ZERO,
-        base_fee: 0,
+        base_fee: U256::ZERO,
         prevrandao,
         parent_hash,
         epoch: None,
@@ -1422,13 +1422,23 @@ fn count(value: &Value) -> Result<u64, ErrorObjectOwned> {
 
 /// 110% of the least gas price a transaction admitted now pays: the highest
 /// base fee the head schedules, and at least [`GAS_PRICE`].
-fn gas_price(chain: &dyn Chain) -> u128 {
+fn gas_price(chain: &dyn Chain) -> U256 {
     let scheduled = chain
         .block(chain.head().number)
         .and_then(|head| head.base_fees.get(1..)?.iter().copied().max())
         .unwrap_or_default();
-    let fee = scheduled.max(u128::from(GAS_PRICE));
-    fee.saturating_add(fee / 10)
+    gas_price_quote(scheduled)
+}
+
+fn gas_price_quote(scheduled: U256) -> U256 {
+    let fee = scheduled.max(U256::from(GAS_PRICE));
+    let quote = fee.saturating_add(fee / U256::from(10));
+    let max_cap = U256::from(u128::MAX);
+    if fee <= max_cap {
+        quote.min(max_cap)
+    } else {
+        quote
+    }
 }
 
 fn quantity(value: impl std::fmt::LowerHex) -> Value {
@@ -1721,7 +1731,7 @@ fn fee_history<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> RpcResult {
     };
     let count = count.clamp(1, 1_024).min(newest + 1);
     let mut oldest = None;
-    let (mut ratios, mut base_fees, mut next) = (Vec::new(), Vec::new(), 0);
+    let (mut ratios, mut base_fees, mut next) = (Vec::new(), Vec::new(), U256::ZERO);
     for number in newest + 1 - count..=newest {
         let chain = rpc.chain();
         let Some(block) = chain.block(number) else {
@@ -2389,15 +2399,9 @@ fn hex_or_null(out: &mut String, bytes: Option<&[u8]>) {
 }
 
 /// Writes `value` as a quoted hex JSON string, as [`quantity`] makes it.
-fn quantity_to(out: &mut String, value: impl Into<u128>) {
-    let value = value.into();
-    let digits = (128 - value.leading_zeros()).div_ceil(4).max(1);
-    out.push_str("\"0x");
-    for digit in (0..digits).rev() {
-        let nibble = (value >> (4 * digit)) as usize & 0xf;
-        out.push(char::from(b"0123456789abcdef"[nibble]));
-    }
-    out.push('"');
+fn quantity_to(out: &mut String, value: impl std::fmt::LowerHex) {
+    use std::fmt::Write as _;
+    write!(out, "\"{value:#x}\"").expect("writing to a string");
 }
 
 /// The transaction at `index` in `block`, null past its end.
@@ -2448,6 +2452,18 @@ fn tx_json(tx: &DecodedTx, gas_price: Value, included: Option<(&Block, usize)>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gas_price_markup_respects_the_transaction_fee_width() {
+        let max_cap = U256::from(u128::MAX);
+        assert_eq!(gas_price_quote(max_cap), max_cap);
+        let wide_fee = max_cap + U256::ONE;
+        assert_eq!(
+            gas_price_quote(wide_fee),
+            wide_fee + wide_fee / U256::from(10)
+        );
+        assert_eq!(gas_price_quote(U256::MAX), U256::MAX);
+    }
 
     #[test]
     fn pending_filter_arguments_match_seid() {
@@ -2583,7 +2599,7 @@ mod tests {
             status: true,
             gas_used: 50_000,
             cumulative_gas_used: 100_000,
-            effective_gas_price: u128::MAX,
+            effective_gas_price: U256::MAX,
             logs,
             bloom: [0xab; 256],
             tx_hash,
@@ -2618,6 +2634,10 @@ mod tests {
         assert!(written.len() <= receipts_len(&block));
         assert_eq!(receipt_json(&block, 1), values[1]);
         assert_eq!(values[0]["to"], json!(format!("0x{}", "11".repeat(20))));
+        assert_eq!(
+            values[0]["effectiveGasPrice"],
+            json!(format!("0x{}", "ff".repeat(32)))
+        );
         assert_eq!(values[1]["logs"][1]["logIndex"], json!("0x2"));
     }
 
@@ -2633,7 +2653,7 @@ mod tests {
             status: true,
             gas_used: 21_000,
             cumulative_gas_used: 21_000,
-            effective_gas_price: 1,
+            effective_gas_price: U256::ONE,
             logs: Vec::new(),
             bloom: [0; 256],
             tx_hash: decode(&raw).unwrap().hash,

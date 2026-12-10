@@ -102,6 +102,13 @@ impl Engine for BlockStm {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<EngineOutput, EngineError> {
+        if self.interpreter == Interpreter::Revm && env.needs_wide_base_fee() {
+            return Self {
+                interpreter: Interpreter::Evm2,
+                ..*self
+            }
+            .execute(env, txs, state, natives);
+        }
         match self.speculate(env, txs, state, natives)? {
             Some(output) => Ok(output),
             None => self
@@ -708,7 +715,7 @@ mod tests {
             time_nanos: 1_700_000_000_000_000_000,
             gas_limit: 30_000_000,
             coinbase: Address::repeat_byte(0xcb),
-            base_fee: 7,
+            base_fee: U256::from(7),
             prevrandao: B256::repeat_byte(1),
             parent_hash: B256::repeat_byte(2),
             epoch: None,

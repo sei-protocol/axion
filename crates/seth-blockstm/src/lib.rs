@@ -587,8 +587,12 @@ impl Database for MemoryDb<'_> {
     type Error = MemoryError;
 
     fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, MemoryError> {
-        let mut info = self.memory.account(address, self.tx)?;
-        self.reads.push(Read::Account(address, seen(&info)));
+        let (mut info, from_pre) = self.memory.account(address, self.tx)?;
+        self.reads.push(Read::Account {
+            address,
+            seen: seen(&info),
+            from_pre,
+        });
         if let Some(info) = info.as_mut().filter(|info| info.code_hash != KECCAK_EMPTY) {
             let (memory, hash, code) = (self.memory, info.code_hash, info.code.take());
             info.code = Some(
@@ -612,8 +616,13 @@ impl Database for MemoryDb<'_> {
         address: Address,
         index: StorageKey,
     ) -> Result<StorageValue, MemoryError> {
-        let value = self.memory.storage(address, index, self.tx)?;
-        self.reads.push(Read::Slot(address, index, value));
+        let (value, from_pre) = self.memory.storage(address, index, self.tx)?;
+        self.reads.push(Read::Slot {
+            address,
+            slot: index,
+            value,
+            from_pre,
+        });
         Ok(value)
     }
 

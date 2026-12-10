@@ -16,21 +16,21 @@ use alloy_primitives::U256;
 use prost::Message;
 use seth_p2p::autobahn::{
     self, AppProposal, AppQc, Block, BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg,
-    FullCommitQc, Hash, LaneBlockPos, LaneId, LaneQc, PublicKey, Signature, SignedAppVote,
-    SignedBlock, Timestamp,
+    FullCommitQc, Hash, LaneBlockPos, LaneId, LaneQc, PublicKey, RoadBlockHeader, Signature,
+    SignedAppVote, SignedBlock, Timestamp,
 };
 use seth_p2p::follow::Epochs;
 use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
 use seth_p2p::mux::Mux;
 use seth_p2p::serve::{self, Routed, Votes};
 use seth_p2p::verify::{
-    app_vote_signer, block_header_hash, lane_range, lane_vote_signer, verify_app_qc, verify_block,
-    verify_commit_qc, verify_full_commit_qc, verify_lane_qc, verify_lane_vote, Committee, Epoch,
-    View,
+    app_vote_signer, block_header_hash, lane_range, lane_vote_signer, last_lane_qc, verify_app_qc,
+    verify_block, verify_commit_qc, verify_full_commit_qc, verify_lane_qc, verify_lane_vote,
+    Committee, Epoch, View,
 };
 use seth_p2p::{ed25519, serve::Validator};
 use seth_wal::{Log, Syncer};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, oneshot, watch, Semaphore};
 
 use crate::app::{self, AppVotes};
 use crate::blocks::{hex, Blocks, Stored};
@@ -69,6 +69,9 @@ const TIMEOUT_LOG_EVERY: Duration = Duration::from_secs(30);
 /// The most roads committed ahead of the CommitQC log's sync before one is
 /// synced in place.
 const MAX_UNSYNCED_ROADS: u64 = 64;
+/// The most served roads decoded concurrently for peer requests.
+const MAX_SERVED_READS: usize = 8;
+static SERVED_READS: ServedReads = ServedReads::new();
 
 /// What a CommitQC prunes from a lane: its member, the first block kept
 /// and that block's parent.
@@ -778,8 +781,11 @@ fn take(c: &mut Consensus, m: ConsensusMsg) -> Option<seth_p2p::verify::Result<S
     })
 }
 
-fn voted(step: &Step) -> bool {
-    step.send.iter().any(|o| matches!(o, Out::Prepare(_)))
+fn voted_header(step: &Step) -> Option<&RoadBlockHeader> {
+    step.send.iter().find_map(|o| match o {
+        Out::Prepare(v) => v.msg.as_ref()?.header.as_ref(),
+        _ => None,
+    })
 }
 
 pub(crate) fn kind(m: &ConsensusMsg) -> usize {
@@ -1506,15 +1512,8 @@ impl Node {
         }
     }
 
-    /// Takes a CommitQC for `road`, in an epoch after the current one, once
-    /// that epoch's committee has verified it.
-    fn leap(&self, st: &mut State, road: u64, qc: CommitQc) -> Result<Option<Step>> {
-        let Some(epoch) = self.epochs.epoch(road) else {
-            return Ok(None);
-        };
-        if verify_commit_qc(&qc, &epoch).is_err() {
-            return Ok(None);
-        }
+    /// Enters a later epoch and applies a CommitQC already verified for it.
+    fn leap(&self, st: &mut State, epoch: Epoch, qc: CommitQc) -> Result<Option<Step>> {
         self.enter(st, epoch, None)?;
         Ok(st.consensus.on_commit_qc(qc).ok())
     }
@@ -2292,7 +2291,19 @@ impl Node {
     fn take_commit_qc(&self, peer: [u8; 32], qc: CommitQc) -> Result<()> {
         let mut st = self.lock();
         let step = match road_of(&qc) {
-            Some(road) if road >= st.epoch.next_road => self.leap(&mut st, road, qc)?,
+            Some(road) if road >= st.epoch.next_road => {
+                let Some(epoch) = self.epochs.epoch(road) else {
+                    return Ok(());
+                };
+                match verify_commit_qc(&qc, &epoch) {
+                    Err(e) if e.is_bad_signature() => {
+                        self.refuse(&mut st, peer, Signed::CommitQc)?;
+                        None
+                    }
+                    Err(_) => None,
+                    Ok(_) => self.leap(&mut st, epoch, qc)?,
+                }
+            }
             _ => match st.consensus.on_commit_qc(qc) {
                 Ok(step) => Some(step),
                 Err(e) if e.is_bad_signature() => {
@@ -2514,11 +2525,16 @@ impl Node {
         // A message for a past view, or a bad one, changes nothing.
         match take(&mut st.consensus, msg.clone()) {
             Some(Ok(step)) => {
-                // A proposal voted for has had its LaneQCs verified.
-                if let (Some(Msg::Proposal(p)), true) = (&msg.t, voted(&step)) {
-                    for h in p.lane_qcs.iter().filter_map(LaneQc::header) {
-                        if let (Some(lane), Ok(hash)) = (lane_of(h), block_header_hash(h)) {
-                            st.tally.hear(lane, h, hash);
+                if let (Some(Msg::Proposal(p)), Some(header)) = (&msg.t, voted_header(&step)) {
+                    for m in st.epoch.committee.members() {
+                        let Ok((first, next, hash)) = lane_range(Some(header), (m.key, m.joined))
+                        else {
+                            continue;
+                        };
+                        if first < next {
+                            if let Some(h) = last_lane_qc(p, m).and_then(LaneQc::header) {
+                                st.tally.hear(m.key, h, hash);
+                            }
                         }
                     }
                 }
@@ -2582,10 +2598,31 @@ impl serve::Data for Node {
 
 /// Reads served road `index` from `disk` on a blocking thread.
 async fn read_served(disk: Arc<served::Disk>, index: u64) -> Option<Arc<served::Road>> {
-    tokio::task::spawn_blocking(move || disk.road(index))
+    SERVED_READS
+        .decode(move || disk.road(index))
+        .await
+        .flatten()
+}
+
+struct ServedReads(Semaphore);
+
+impl ServedReads {
+    const fn new() -> Self {
+        Self(Semaphore::const_new(MAX_SERVED_READS))
+    }
+
+    async fn decode<T: Send + 'static>(
+        &'static self,
+        decode: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let permit = self.0.acquire().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            decode()
+        })
         .await
         .ok()
-        .flatten()
+    }
 }
 
 /// Serves a node outside the committee on a server mux.
@@ -2612,6 +2649,48 @@ mod tests {
     use seth_p2p::secret::SecretConnection;
     use seth_p2p::verify::{Committee, Member};
     use tokio::task::JoinHandle;
+
+    #[test]
+    fn caps_concurrent_served_road_decodes() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(9)
+            .build()
+            .unwrap();
+        static READS: ServedReads = ServedReads::new();
+        let (started, starts) = std::sync::mpsc::channel();
+        let mut releases = Vec::new();
+        let mut requests = Vec::new();
+        let mut cx = Context::from_waker(Waker::noop());
+
+        {
+            let _runtime = runtime.enter();
+            for _ in 0..9 {
+                let (release, wait) = std::sync::mpsc::channel::<()>();
+                let started = started.clone();
+                let mut request = Box::pin(READS.decode(move || {
+                    started.send(()).unwrap();
+                    let _ = wait.recv();
+                }));
+                assert_eq!(request.as_mut().poll(&mut cx), Poll::Pending);
+                requests.push(request);
+                releases.push(release);
+            }
+
+            drop(requests.remove(0));
+            assert_eq!(
+                requests.last_mut().unwrap().as_mut().poll(&mut cx),
+                Poll::Pending
+            );
+        }
+
+        drop(requests);
+        drop(releases);
+        drop(started);
+        assert_eq!(starts.into_iter().count(), 8);
+    }
 
     /// Connects member `from` to `b`, returning its mux and the tasks that
     /// serve the connection.
@@ -3829,6 +3908,73 @@ mod tests {
         assert!(b.add(t + Duration::from_secs(2)));
     }
 
+    #[test]
+    fn retains_only_lane_headers_used_to_verify_the_proposal() {
+        let net = Net::new();
+        let nodes: Vec<_> = (0..4).map(|i| net.open(i)).collect();
+        let node = &nodes[0];
+        let leader_key = node.lock().consensus.leader();
+        let leader = nodes.iter().find(|n| n.key == leader_key).unwrap();
+        let header = lane_header(node);
+        let mut votes = nodes
+            .iter()
+            .map(|n| n.lock().lanes.vote(&header, 0).lane_vote.unwrap());
+        let first = votes.next().unwrap();
+        let qc = LaneQc {
+            vote: first.msg,
+            sigs: first
+                .sig
+                .into_iter()
+                .chain(votes.map(|v| v.sig.unwrap()))
+                .collect(),
+        };
+        let qcs = HashMap::from([(node.key, qc.clone())]);
+        let mut proposal = leader
+            .lock()
+            .consensus
+            .propose(SystemTime::now(), &qcs)
+            .unwrap()
+            .unwrap();
+
+        let extra = |lane, payload| {
+            let mut q = qc.clone();
+            let header = q.vote.as_mut().unwrap().header.as_mut().unwrap();
+            header.lane_id = Some(lane_id(&lane, 0));
+            header.payload_hash = Some(vec![payload; 32]);
+            q
+        };
+        let earlier = extra(node.key, 1);
+        let unused = extra(nodes[1].key, 2);
+        let outside = extra([99; 32], 3);
+        for q in [&earlier, &unused, &outside] {
+            proposal.lane_qcs.insert(0, q.clone());
+        }
+        let mut st = node.lock();
+        node.deliver(
+            &mut st,
+            leader_key,
+            ConsensusMsg {
+                t: Some(Msg::Proposal(proposal)),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            st.tally
+                .header(&node.key, 0, &block_header_hash(&header).unwrap()),
+            Some(&header)
+        );
+        for q in [&earlier, &unused, &outside] {
+            let h = q.header().unwrap();
+            let lane = lane_of(h).unwrap();
+            assert!(
+                st.tally
+                    .header(&lane, 0, &block_header_hash(h).unwrap())
+                    .is_none(),
+                "retained a header not checked by proposal verification"
+            );
+        }
+    }
+
     fn lane_header(n: &Node) -> BlockHeader {
         BlockHeader {
             lane_id: Some(lane_id(&n.key, 0)),
@@ -4003,6 +4149,42 @@ mod tests {
         let (classes, _) = bad_signatures(&n);
         assert_eq!(classes[Signed::LaneBlock as usize], 1);
         assert!(classes[Signed::CommitQc as usize] > BAD_SIGNATURES as u64);
+    }
+
+    #[tokio::test]
+    async fn counts_signature_failures_on_later_epoch_commit_qcs() {
+        use seth_p2p::autobahn::{CommitVote, RoadBlockHeader};
+
+        let net = Net::with_epochs(100);
+        let n = net.open(0);
+        let peer = ed25519::public(&net.seeds[1]);
+        let road = n.lock().epoch.next_road;
+        let epoch = n.epochs.epoch(road).unwrap();
+        let qc = CommitQc {
+            vote: Some(CommitVote {
+                header: Some(RoadBlockHeader {
+                    timestamp: Some(net.genesis.clone()),
+                    epoch_index: Some(epoch.index),
+                    index: Some(road),
+                    ..Default::default()
+                }),
+                view_number: Some(0),
+            }),
+            sigs: vec![Signature {
+                key: Some(PublicKey {
+                    ed25519: Some(peer.to_vec()),
+                }),
+                sig: Some(vec![0; 64]),
+            }],
+        };
+        assert!(verify_commit_qc(&qc, &epoch)
+            .unwrap_err()
+            .is_bad_signature());
+
+        n.take_commit_qc(peer, qc).unwrap();
+
+        assert_eq!(bad_signatures(&n).0[Signed::CommitQc as usize], 1);
+        assert_eq!(n.lock().epoch.next_road, road);
     }
 
     /// Votes for other epochs, from signers outside the committee, or found

@@ -276,7 +276,7 @@ impl Backend {
             Self::Redb => RedbStore::build(dir, build),
             Self::Changelog => changelog::build(dir, build),
             #[cfg(feature = "fuzzing")]
-            Self::Memory => unreachable!(),
+            Self::Memory => Err("memory backend does not support standalone builds".into()),
         }
     }
 
@@ -292,15 +292,11 @@ impl Backend {
 
     /// Refuses `dir` if it holds the state of another backend.
     fn check(self, dir: &Path) -> Result<()> {
-        #[cfg(feature = "fuzzing")]
-        if matches!(self, Self::Memory) {
-            return Ok(());
-        }
         let (other, name) = match self {
             Self::Redb => (changelog::DIR, "changelog"),
             Self::Changelog => (store::FILE, "redb"),
             #[cfg(feature = "fuzzing")]
-            Self::Memory => unreachable!(),
+            Self::Memory => return Ok(()),
         };
         if dir.join(other).exists() {
             return Err(format!(

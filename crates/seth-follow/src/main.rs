@@ -1,6 +1,6 @@
-//! Follows giga-testnet-0 from genesis: syncs every road from a committee
-//! validator, executes it in the compatibility mode and checks the app hashes
-//! the committee signs in AppQCs.
+// Follows giga-testnet-0 from genesis: syncs every road from a committee
+// validator, executes it in the compatibility mode and checks the app hashes
+// the committee signs in AppQCs.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
@@ -70,7 +70,7 @@ mod priority;
 #[cfg(target_os = "linux")]
 mod profile;
 mod recorder;
-mod snapshot;
+pub mod snapshot;
 mod storage;
 mod store;
 mod threads;
@@ -80,7 +80,7 @@ use genesis::Genesis as GenesisFile;
 use history::Road;
 use metrics::{Lap, Metrics, Step, METRICS};
 use recorder::Recorder;
-use storage::{Backend, Retention, Store};
+pub use storage::{Backend, Retention, Store};
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -154,7 +154,7 @@ struct Peer {
 
 /// The hashes Seth computed for one road, to explain a divergence.
 #[derive(Debug, Clone, PartialEq)]
-struct Computed {
+pub struct Computed {
     app: Hash,
     state: Hash,
     bud: Hash,

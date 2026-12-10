@@ -363,6 +363,7 @@ fn execute(
         value: opts.value,
         read_only: opts.read_only,
         delegate_call: opts.delegate_call,
+        call_code: false,
         input,
         env,
     };

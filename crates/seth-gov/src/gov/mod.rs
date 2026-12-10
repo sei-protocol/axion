@@ -269,7 +269,7 @@ fn dispatch(
     if !params::has_gov(state) {
         return Err(halt("gov starts after the first block"));
     }
-    if call.delegate_call {
+    if call.delegate_call || call.call_code {
         return Err(halt("cannot delegatecall gov"));
     }
     let method = method(call.input).ok_or_else(|| halt("unknown gov method"))?;

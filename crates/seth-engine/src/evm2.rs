@@ -267,6 +267,7 @@ impl PrecompileProvider<BaseEvmTypes> for Evm2Provider<'_> {
         }
         let read_only = message.is_static();
         let delegate_call = message.kind == MessageKind::DelegateCall;
+        let call_code = message.kind == MessageKind::CallCode;
         let features = evm.version().features;
         let remaining_before = gas.remaining();
 
@@ -281,6 +282,7 @@ impl PrecompileProvider<BaseEvmTypes> for Evm2Provider<'_> {
             value: message.value,
             read_only,
             delegate_call,
+            call_code,
             input: &input,
             env: self.env,
         };

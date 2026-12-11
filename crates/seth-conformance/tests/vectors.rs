@@ -1206,9 +1206,8 @@ fn check_genesis_alloc(case: &Value) -> Result<(), String> {
     );
     let output = &case["output"];
     let alloc = match (parsed, output["valid"].as_bool().ok_or("valid missing")?) {
-        (Ok(None), true) if output["absent"] == true => return Ok(()),
-        (Ok(Some(alloc)), true) if output["absent"] != true => alloc,
-        (Err(_), false) => return Ok(()),
+        (Ok(Some(alloc)), true) => alloc,
+        (Ok(None) | Err(_), false) => return Ok(()),
         (got, _) => return Err(format!("got {got:?}")),
     };
     let digest = format!("0x{}", hex::encode(alloc.digest()));

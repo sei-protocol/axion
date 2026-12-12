@@ -100,7 +100,7 @@ pub struct Env {
     pub time_nanos: u64,
     pub gas_limit: u64,
     pub coinbase: Address,
-    pub base_fee: u64,
+    pub base_fee: U256,
     pub prevrandao: B256,
     pub parent_hash: B256,
     /// The epoch the block is in, when the block knows it.
@@ -110,6 +110,10 @@ pub struct Env {
 }
 
 impl Env {
+    pub fn needs_wide_base_fee(&self) -> bool {
+        self.base_fee > U256::from(u64::MAX)
+    }
+
     /// `BLOCKHASH(number)`: the parent's hash, or the word `history` reads
     /// from the EIP-2935 slot of `number`, for the last 256 blocks.
     pub fn block_hash<E>(
@@ -139,7 +143,7 @@ impl Env {
             timestamp: U256::from(self.timestamp),
             gas_limit: self.gas_limit,
             beneficiary: self.coinbase,
-            basefee: self.base_fee,
+            basefee: self.base_fee.saturating_to(),
             difficulty: U256::ZERO,
             prevrandao: Some(self.prevrandao),
             blob_excess_gas_and_price: Some(BlobExcessGasAndPrice {
@@ -152,7 +156,7 @@ impl Env {
 
     /// The whole fee of a transaction, credited to `COINBASE`.
     pub fn fee(&self, tx: &DecodedTx, gas_used: u64) -> U256 {
-        U256::from(effective_gas_price(tx, self.base_fee)) * U256::from(gas_used)
+        effective_gas_price(tx, self.base_fee) * U256::from(gas_used)
     }
 }
 
@@ -385,10 +389,10 @@ pub trait Engine: Sync {
 }
 
 /// Geth's effective gas price: `min(fee_cap, base_fee + tip)`, or the gas price of a legacy tx.
-pub fn effective_gas_price(tx: &DecodedTx, base_fee: u64) -> u128 {
-    let fee_cap = tx.max_fee_per_gas();
+pub fn effective_gas_price(tx: &DecodedTx, base_fee: U256) -> U256 {
+    let fee_cap = U256::from(tx.max_fee_per_gas());
     match tx.max_priority_fee_per_gas() {
-        Some(tip) => u128::from(base_fee).saturating_add(tip).min(fee_cap),
+        Some(tip) => base_fee.saturating_add(U256::from(tip)).min(fee_cap),
         None => fee_cap,
     }
 }
@@ -494,6 +498,9 @@ pub fn tx_gas_cap(spec: SpecId) -> u64 {
 /// A SIP-5 surcharge is added as a number, not as the access-list entry the
 /// engines run it with: this runs before anything shows who sent `tx`.
 pub fn check_tx(env: &Env, tx: &DecodedTx) -> Result<(), InvalidTransaction> {
+    if env.needs_wide_base_fee() && U256::from(tx.max_fee_per_gas()) < env.base_fee {
+        return Err(InvalidTransaction::GasPriceLessThanBasefee);
+    }
     let own = tx_env_with(tx, tx.access_list().cloned().unwrap_or_default());
     let context = Context::mainnet()
         .with_cfg(env.cfg())
@@ -562,6 +569,10 @@ impl Engine for Sequential {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<EngineOutput, EngineError> {
+        // Revm's block environment stores the base fee as a u64.
+        if env.needs_wide_base_fee() {
+            return Evm2Sequential.execute(env, txs, state, natives);
+        }
         let mut evm = evm(env, CacheDB::new(StateDb { state, env }), natives);
         let mut remaining = env.gas_limit;
         let mut outcomes = Vec::with_capacity(txs.len());
@@ -589,7 +600,7 @@ impl Engine for Sequential {
                 return Err(EngineError::BalanceOverflow);
             }
             let gas_used = outcome.result.tx_gas_used();
-            let base_fee_reward = U256::from(env.base_fee) * U256::from(gas_used);
+            let base_fee_reward = env.base_fee * U256::from(gas_used);
             check_balances_conserved(
                 outcome.state.values().filter(|a| a.is_touched()).map(|a| {
                     let after = if a.is_selfdestructed() {
@@ -707,7 +718,7 @@ mod tests {
             time_nanos: 0,
             gas_limit: 30_000_000,
             coinbase: Address::ZERO,
-            base_fee: 1,
+            base_fee: U256::from(1),
             prevrandao: B256::ZERO,
             parent_hash: B256::ZERO,
             epoch: None,
@@ -765,7 +776,7 @@ mod tests {
             time_nanos: 0,
             gas_limit: 1,
             coinbase: Address::ZERO,
-            base_fee: 0,
+            base_fee: U256::ZERO,
             prevrandao: B256::ZERO,
             parent_hash: B256::from([9; 32]),
             epoch: None,
@@ -811,7 +822,7 @@ mod tests {
             time_nanos: 0,
             gas_limit: 30_000_000,
             coinbase: Address::ZERO,
-            base_fee: 0,
+            base_fee: U256::ZERO,
             prevrandao: B256::ZERO,
             parent_hash: B256::ZERO,
             epoch: None,

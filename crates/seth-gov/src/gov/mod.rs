@@ -269,7 +269,7 @@ fn dispatch(
     if !params::has_gov(state) {
         return Err(halt("gov starts after the first block"));
     }
-    if call.delegate_call {
+    if call.delegate_call || call.call_code {
         return Err(halt("cannot delegatecall gov"));
     }
     let method = method(call.input).ok_or_else(|| halt("unknown gov method"))?;
@@ -374,7 +374,10 @@ fn dispatch(
             let (title, description, is_expedited, plan) =
                 decode::<(sol_data::Bytes, sol_data::Bytes, Bool, UpgradePlan)>(args)?;
             content::check_text(&title, &description).map_err(revert)?;
-            content::plan(&plan).validate_basic().map_err(revert)?;
+            content::plan(&plan)
+                .map_err(revert)?
+                .validate_basic()
+                .map_err(revert)?;
             submit(
                 &ctx,
                 &mut g,
@@ -390,7 +393,7 @@ fn dispatch(
             let (title, description, is_expedited, name) =
                 decode::<(sol_data::Bytes, sol_data::Bytes, Bool, sol_data::Bytes)>(args)?;
             content::check_text(&title, &description).map_err(revert)?;
-            upgrade::validate_name(&String::from_utf8_lossy(&name)).map_err(revert)?;
+            content::upgrade_name(&name).map_err(revert)?;
             submit(
                 &ctx,
                 &mut g,

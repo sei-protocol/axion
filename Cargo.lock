@@ -4907,6 +4907,7 @@ dependencies = [
  "serde_json",
  "seth-pq",
  "sha2 0.10.9",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tracing",

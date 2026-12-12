@@ -977,7 +977,7 @@ pub struct Receipt {
     pub status: bool,
     pub gas_used: u64,
     pub cumulative_gas_used: u64,
-    pub effective_gas_price: u128,
+    pub effective_gas_price: U256,
     pub logs: Vec<Log>,
     pub bloom: [u8; 256],
     pub tx_hash: [u8; 32],
@@ -1012,8 +1012,14 @@ impl BlockOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvalidTx {
     Decode(String),
-    WrongChainId { have: u64, want: u64 },
-    FeeCapBelowBaseFee { fee_cap: u128, base_fee: u64 },
+    WrongChainId {
+        have: u64,
+        want: u64,
+    },
+    FeeCapBelowBaseFee {
+        fee_cap: Box<U256>,
+        base_fee: Box<U256>,
+    },
     Ethereum(String),
 }
 
@@ -1165,7 +1171,7 @@ pub fn decode_block_with(
 
 /// Decodes a transaction offered for blocks at up to `base_fee`, refusing
 /// one that would make a block invalid or whose fee cap is below `base_fee`.
-pub fn admit(raw: &[u8], chain: &ChainSpec, base_fee: u64) -> Result<DecodedTx, BlockError> {
+pub fn admit(raw: &[u8], chain: &ChainSpec, base_fee: U256) -> Result<DecodedTx, BlockError> {
     let tx = decode_tx(0, raw, chain, Path::Admission, &|_| None)?;
     check_fee_cap(&tx, base_fee)?;
     Ok(tx)
@@ -1176,7 +1182,7 @@ pub fn admit(raw: &[u8], chain: &ChainSpec, base_fee: u64) -> Result<DecodedTx, 
 pub fn admit_decoded(
     tx: DecodedTx,
     chain: &ChainSpec,
-    base_fee: u64,
+    base_fee: U256,
 ) -> Result<DecodedTx, BlockError> {
     let tx = validate_decoded(0, tx, chain)?;
     check_fee_cap(&tx, base_fee)?;
@@ -1306,8 +1312,7 @@ pub fn plan_decoded(
         time_nanos: context.time_nanos,
         gas_limit: context.gas_limit,
         coinbase: Address::from(context.coinbase),
-        base_fee: u64::try_from(U256::from_be_slice(&context.base_fee))
-            .map_err(|_| BlockError::Internal("base fee exceeds u64".to_owned()))?,
+        base_fee: U256::from_be_slice(&context.base_fee),
         prevrandao: B256::from(context.prevrandao),
         parent_hash: B256::from(context.parent_hash),
         epoch: context.epoch,
@@ -1460,13 +1465,16 @@ fn decode_tx(
     validate_decoded(index, tx, chain)
 }
 
-fn check_fee_cap(tx: &DecodedTx, base_fee: u64) -> Result<(), BlockError> {
-    let fee_cap = tx.max_fee_per_gas();
-    if fee_cap < u128::from(base_fee) {
+fn check_fee_cap(tx: &DecodedTx, base_fee: U256) -> Result<(), BlockError> {
+    let fee_cap = U256::from(tx.max_fee_per_gas());
+    if fee_cap < base_fee {
         return Err(invalid(
             0,
             tx,
-            InvalidTx::FeeCapBelowBaseFee { fee_cap, base_fee },
+            InvalidTx::FeeCapBelowBaseFee {
+                fee_cap: Box::new(fee_cap),
+                base_fee: Box::new(base_fee),
+            },
         ));
     }
     Ok(())
@@ -1509,7 +1517,7 @@ fn receipt(
     tx: &DecodedTx,
     index: u64,
     cumulative: u64,
-    effective: u128,
+    effective: U256,
     result: &revm::context::result::ExecutionResult,
 ) -> Receipt {
     let logs = result
@@ -1727,7 +1735,7 @@ mod tests {
         SignableTransaction, Signed, TxEip1559, TxEip7702, TxEnvelope, TxLegacy,
     };
     use alloy_eips::{eip2718::Encodable2718, eip7702::Authorization};
-    use alloy_primitives::{address, Signature, TxKind};
+    use alloy_primitives::{address, hex, Signature, TxKind};
     use k256::ecdsa::SigningKey;
     use seth_evm_tx::decode;
 
@@ -2196,20 +2204,20 @@ mod tests {
             spec: SpecId::AMSTERDAM,
             h_batch: Some(0),
         };
-        let cap = seth_evm_tx::decode(&raw).unwrap().max_fee_per_gas() as u64;
-        assert!(admit(&raw, &chain(713_715), 0).is_ok());
+        let cap = U256::from(seth_evm_tx::decode(&raw).unwrap().max_fee_per_gas());
+        assert!(admit(&raw, &chain(713_715), U256::ZERO).is_ok());
         assert!(admit(&raw, &chain(713_715), cap).is_ok());
-        assert!(admit(&raw, &chain(713_715), cap + 1).is_err());
-        assert!(admit(&raw, &chain(1), 0).is_err());
-        assert!(admit(&[0x02], &chain(713_715), 0).is_err());
+        assert!(admit(&raw, &chain(713_715), cap + U256::ONE).is_err());
+        assert!(admit(&raw, &chain(1), U256::ZERO).is_err());
+        assert!(admit(&[0x02], &chain(713_715), U256::ZERO).is_err());
         let decoded = || DecodedTx {
             sender: [9; 20],
             ..seth_evm_tx::decode(&raw).unwrap()
         };
-        let admitted = admit_decoded(decoded(), &chain(713_715), 0).unwrap();
+        let admitted = admit_decoded(decoded(), &chain(713_715), U256::ZERO).unwrap();
         assert_eq!(admitted.sender, [9; 20]);
-        assert!(admit_decoded(decoded(), &chain(713_715), cap + 1).is_err());
-        assert!(admit_decoded(decoded(), &chain(1), 0).is_err());
+        assert!(admit_decoded(decoded(), &chain(713_715), cap + U256::ONE).is_err());
+        assert!(admit_decoded(decoded(), &chain(1), U256::ZERO).is_err());
     }
 
     #[test]
@@ -2394,6 +2402,134 @@ mod tests {
         assert_eq!(state.checksum(), before.checksum());
     }
 
+    fn wide_fee_context(base_fee: [u8; 32]) -> BlockContext {
+        BlockContext {
+            number: 1,
+            timestamp: 1,
+            time_nanos: 1,
+            gas_limit: 30_000_000,
+            chain_id: 713_715,
+            coinbase: [0; 20],
+            base_fee,
+            prevrandao: [0; 32],
+            parent_hash: [0; 32],
+            epoch: None,
+            closing_epoch: None,
+        }
+    }
+
+    #[test]
+    fn transaction_validation_compares_the_full_base_fee() {
+        let env = Env {
+            chain_id: 713_715,
+            spec: SpecId::AMSTERDAM,
+            number: 1,
+            timestamp: 1,
+            time_nanos: 1,
+            gas_limit: 30_000_000,
+            coinbase: Address::ZERO,
+            base_fee: U256::ONE << 64usize,
+            prevrandao: B256::ZERO,
+            parent_hash: B256::ZERO,
+            epoch: None,
+            closing_epoch: None,
+        };
+        let tx = |max_fee_per_gas| {
+            let (raw, _) = sign(TxEip1559 {
+                chain_id: env.chain_id,
+                max_fee_per_gas,
+                gas_limit: 21_000,
+                to: TxKind::Call(Address::ZERO),
+                ..Default::default()
+            });
+            decode(&raw).unwrap()
+        };
+        assert!(seth_engine::check_tx(&env, &tx(u128::from(u64::MAX))).is_err());
+        assert!(seth_engine::check_tx(&env, &tx(1u128 << 64)).is_ok());
+    }
+
+    #[test]
+    fn transfer_with_wide_base_fee_matches_giga() {
+        let sender = Address::from(hex!("f39fd6e51aad88f6f4ce6ab8827279cfffb92266"));
+        let recipient = hex!("00000000000000000000000000000000000000a5");
+        let coinbase = hex!("00000000000000000000000000000000000000cb");
+        let mut context = wide_fee_context((U256::ONE << 64usize).to_be_bytes());
+        context.chain_id = 713_700;
+        context.time_nanos = 1_000_000_000;
+        context.coinbase = coinbase;
+        let block = OrderedBlock {
+            context,
+            txs: vec![hex!("02f86e830ae3e48001890100000000000000018252089400000000000000000000000000000000000000a50180c080a0a2a4af84f35e9725f611969dfaeb80af2ecb4deb7cf6ccf23cf7321b68de8531a01ca26df5b5f058fe9c8e77fecc6b0fef320393dc0008d0d1f7dc560f1ae45434").to_vec()],
+        };
+        let mut state = FlatState::default();
+        let output = execute_block_over(
+            &Sequential,
+            &NoNatives,
+            &mut state,
+            &move |address| {
+                (address == sender).then(|| AccountInfo {
+                    balance: U256::ONE << 90usize,
+                    ..Default::default()
+                })
+            },
+            &block,
+            &ChainSpec {
+                chain_id: 713_700,
+                spec: SpecId::AMSTERDAM,
+                h_batch: None,
+            },
+        )
+        .unwrap();
+        let [receipt] = output.receipts.as_slice() else {
+            panic!("expected one receipt, got {output:?}");
+        };
+        let vector = (
+            u8::from(receipt.status),
+            receipt.gas_used,
+            output.gas_used,
+            state.balance(&recipient).unwrap(),
+            state.balance(&coinbase).unwrap(),
+            receipt.logs.len(),
+        );
+        eprintln!(
+            "status={} gas={} block_gas={} recipient={} coinbase={} logs={}",
+            vector.0, vector.1, vector.2, vector.3, vector.4, vector.5
+        );
+        assert_eq!(
+            vector,
+            (
+                1,
+                21_000,
+                21_000,
+                U256::ONE,
+                U256::from(387381625547900583957000u128),
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn empty_block_accepts_wide_base_fee() {
+        let mut fee = [0; 32];
+        fee[23] = 1;
+        let state = FlatState::default();
+        let absent = |_: Address| None;
+        let result = plan_decoded(
+            &Sequential,
+            &NoNatives,
+            state.view(),
+            &absent,
+            &wide_fee_context(fee),
+            &[],
+            &ChainSpec {
+                chain_id: 713_715,
+                spec: SpecId::AMSTERDAM,
+                h_batch: None,
+            },
+        );
+        assert!(result.is_ok(), "wide base fee was rejected: {result:?}");
+    }
+
     #[test]
     fn unprotected_legacy_transaction_invalidates_the_block() {
         let (raw, sender) = sign(TxLegacy {
@@ -2424,7 +2560,7 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(state.checksum(), before.checksum());
-        assert!(admit(&raw, &chain, 0).is_err());
+        assert!(admit(&raw, &chain, U256::ZERO).is_err());
     }
 
     #[test]

@@ -1201,17 +1201,19 @@ fn check_node_config(case: &Value) -> Result<(), String> {
 
 fn check_genesis_alloc(case: &Value) -> Result<(), String> {
     let input = &case["input"];
-    let text = input["evm_alloc"].as_str().ok_or("evm_alloc missing")?;
+    let text = match input.get("evm_alloc") {
+        Some(text) => Some(text.as_str().ok_or("evm_alloc")?.trim()),
+        None => None,
+    };
+    let absent = matches!(text, None | Some("null"));
+    let doc = text.map_or("{}".into(), |text| format!(r#"{{"evm_alloc":{text}}}"#));
     let height = json_u64(&input["initial_height"])?;
-    let parsed = seth_giga::autobahn::Alloc::from_autobahn(
-        format!(r#"{{"evm_alloc":{text}}}"#).as_bytes(),
-        height,
-    );
+    let parsed = seth_giga::autobahn::Alloc::from_autobahn(doc.as_bytes(), height);
     let output = &case["output"];
     let alloc = match (parsed, output["valid"].as_bool().ok_or("valid missing")?) {
-        (Ok(None), true) if output["absent"] == true => return Ok(()),
-        (Ok(Some(alloc)), true) if output["absent"] != true => alloc,
-        (Err(_), false) => return Ok(()),
+        (Ok(Some(alloc)), true) => alloc,
+        (Ok(None), false) if absent => return Ok(()),
+        (Err(_), false) if !absent => return Ok(()),
         (got, _) => return Err(format!("got {got:?}")),
     };
     let digest = format!("0x{}", hex::encode(alloc.digest()));
@@ -1914,7 +1916,7 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
                         time_nanos,
                         gas_limit,
                         coinbase: Address::ZERO,
-                        base_fee: 0,
+                        base_fee: U256::ZERO,
                         prevrandao: B256::ZERO,
                         parent_hash: B256::ZERO,
                         spec: SpecId::AMSTERDAM,
@@ -1932,6 +1934,10 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
                         registry_tx: false,
+                        call_code: qin
+                            .get("call_code")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                         env: &env,
                     };
                     let mut native = FlatNative::new(&mut state);

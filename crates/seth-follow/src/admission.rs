@@ -385,7 +385,6 @@ pub struct Gate {
     pub evm: ChainSpec,
     /// The gas limit of every block.
     pub gas_limit: u64,
-    pub missing_account_balance: Option<U256>,
     pub alloc: Option<Arc<Alloc>>,
     pub validator: Option<Arc<Node>>,
     pub routes: Arc<Routes>,
@@ -680,7 +679,7 @@ impl Gate {
         }
         let absent = match &self.alloc {
             Some(alloc) if view.next <= alloc.height => alloc.balance(address),
-            _ => self.missing_account_balance,
+            _ => None,
         };
         Ok(absent.unwrap_or(U256::ZERO))
     }
@@ -1012,11 +1011,10 @@ mod tests {
 
     const SENDER: Address = Address::repeat_byte(0xaa);
 
-    fn admission(alloc: Option<Alloc>, missing_account_balance: Option<U256>) -> Gate {
+    fn admission(alloc: Option<Alloc>) -> Gate {
         Gate {
             evm: Network::giga_testnet_0(1).evm,
             gas_limit: u64::MAX,
-            missing_account_balance,
             alloc: alloc.map(Arc::new),
             validator: None,
             routes: Arc::default(),
@@ -1230,13 +1228,10 @@ mod tests {
 
     #[test]
     fn reads_the_balance_a_sender_pays_from() {
-        let gate = admission(None, None);
+        let gate = admission(None);
         let balance = |view: &View, address| gate.balance_in(view, address).unwrap();
         assert_eq!(balance(&view(9, Some(63_005)), SENDER), U256::from(63_005));
         assert_eq!(balance(&view(9, None), SENDER), U256::ZERO);
-        let funded = admission(None, Some(U256::from(1) << 200));
-        let funded = funded.balance_in(&view(9, None), SENDER).unwrap();
-        assert_eq!(funded, U256::from(1) << 200);
         assert_eq!(
             insufficient_funds(SENDER, U256::from(63_004), U256::from(63_005)),
             format!(
@@ -1249,12 +1244,12 @@ mod tests {
     #[test]
     fn pays_from_the_alloc_until_its_road_executes() {
         let alloc = Alloc::from_balances(3, vec![(SENDER, U256::from(100))]);
-        let gate = admission(Some(alloc), Some(U256::from(1) << 200));
+        let gate = admission(Some(alloc));
         let balance = |view: &View, address| gate.balance_in(view, address).unwrap();
         let absent = |next| view(next, None);
         assert_eq!(balance(&absent(3), SENDER), U256::from(100));
         assert_eq!(balance(&absent(3), Address::ZERO), U256::ZERO);
-        assert_eq!(balance(&absent(4), SENDER), U256::from(1) << 200);
+        assert_eq!(balance(&absent(4), SENDER), U256::ZERO);
         assert_eq!(balance(&view(4, Some(0)), SENDER), U256::ZERO);
     }
 }

@@ -29,6 +29,7 @@ use seth_giga::block::{
     admission_base_fee, apply, decode_with, plan, prevrandao, seal, seal_and_plan, unix_nanos,
     Block, Decoded, ExecuteError, Network, Plan, Seal, Tip,
 };
+use seth_giga::cursor::{CURSOR_STORE, GENESIS_ALLOC_KEY};
 use seth_giga::epochs::EpochParams;
 use seth_giga::governance;
 use seth_gov::upgrade;
@@ -45,6 +46,7 @@ use seth_p2p::tcp;
 use seth_p2p::tls::{self, Plane};
 use seth_p2p::verify::{verify_app_qc, Committee, Member};
 use seth_rpc::{Admission as _, BlockRef, Head, Lookup, Rpc};
+use seth_state_layout::flat;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc::{self, error::TryRecvError};
@@ -376,17 +378,19 @@ impl Chain {
         (sealed, next)
     }
 
-    /// Resumes the chain from the state `store` saved, if any.
-    fn resume(&mut self, store: &dyn Store) -> storage::Result<()> {
-        if let Some((next, checked, tip, computed, state)) = store.load()? {
-            let app_hash = hex::encode(tip.app_hash);
-            info!(road = next, checked, %app_hash, "resuming");
-            (self.next, self.checked, self.tip) = (next, checked, tip);
-            (self.computed, self.state, self.saved) = (computed, state, next - 1);
-            self.published.reset(&self.state, next);
-            self.head = store.road(next - 1)?.map(Arc::new);
-        }
-        Ok(())
+    /// Resumes the chain from the state `store` saved, if any, and tells
+    /// whether there was one.
+    fn resume(&mut self, store: &dyn Store) -> storage::Result<bool> {
+        let Some((next, checked, tip, computed, state)) = store.load()? else {
+            return Ok(false);
+        };
+        let app_hash = hex::encode(tip.app_hash);
+        info!(road = next, checked, %app_hash, "resuming");
+        (self.next, self.checked, self.tip) = (next, checked, tip);
+        (self.computed, self.state, self.saved) = (computed, state, next - 1);
+        self.published.reset(&self.state, next);
+        self.head = store.road(next - 1)?.map(Arc::new);
+        Ok(true)
     }
 
     /// Extends the chain with a road [`Chain::seal`] hashed on it.
@@ -1350,11 +1354,9 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn absent(&self, address: Address) -> Option<AccountInfo> {
-        let balance = match &self.network.alloc {
-            Some(alloc) if self.next <= alloc.height => alloc.balance(address),
-            _ => self.network.missing_account_balance,
-        };
-        balance.map(AccountInfo::from_balance)
+        let alloc = self.network.alloc.as_ref()?;
+        let balance = (self.next <= alloc.height).then(|| alloc.balance(address));
+        balance.flatten().map(AccountInfo::from_balance)
     }
 
     fn natives(&self) -> Arc<dyn Natives + Send> {
@@ -1390,7 +1392,6 @@ impl Chain {
         Gate {
             evm: self.network.evm,
             gas_limit: self.network.gas_limit,
-            missing_account_balance: self.network.missing_account_balance,
             alloc: self.network.alloc.clone(),
             validator: self.validator.clone(),
             routes: self.routes.clone(),
@@ -1986,12 +1987,12 @@ async fn run() -> std::result::Result<(), String> {
     let autobahn = fs::read(&config).map_err(|e| format!("{config}: {e}"))?;
     let (chain_id, alloc) =
         evm_genesis(&autobahn, initial_height).map_err(|e| format!("{config}: {e}"))?;
+    let alloc = alloc.ok_or_else(|| format!("{config}: sets no evm_alloc"))?;
     network.evm.chain_id = chain_id;
     network.initial_height = Some(initial_height);
-    network.alloc = alloc.map(Arc::new);
-    if network.alloc.is_some() {
-        network.missing_account_balance = None;
-    }
+    let alloc = Arc::new(alloc);
+    network.alloc = Some(alloc.clone());
+    network.missing_account_balance = None;
     network.governance = {
         let names = release_names
             .map(|file| fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display())))
@@ -2049,6 +2050,7 @@ async fn run() -> std::result::Result<(), String> {
         recoverer,
         saved_rows: SavedRows::default(),
     };
+    let mut resumed = false;
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
@@ -2088,7 +2090,7 @@ async fn run() -> std::result::Result<(), String> {
             .check_committee(&followed, fresh)
             .map_err(|e| at(&e))?;
         chain.epochs = Registry::open(genesis, Some(dir)).map_err(|e| at(&e))?;
-        chain.resume(&*store).map_err(|e| at(&e))?;
+        resumed = chain.resume(&*store).map_err(|e| at(&e))?;
         chain.saved_rows = Arc::new(Mutex::new(chain.state.base().cloned()));
         chain.record_epochs().map_err(|e| at(&e))?;
         chain.saved_checked = chain.checked;
@@ -2114,8 +2116,10 @@ async fn run() -> std::result::Result<(), String> {
         }
         chain.store = Some(store);
     }
-    if chain.next == first_road && chain.state.is_empty() {
-        check_alloc_start(chain.network.alloc.as_deref(), chain.next)?;
+    if resumed {
+        check_alloc_resume(&chain.state, &alloc, chain.next)?;
+    } else {
+        check_alloc_start(&alloc, chain.next)?;
     }
     let seed = match &node_key {
         Some(path) => seth_validator::key::load_node(path),
@@ -2365,15 +2369,40 @@ fn stop_outcome(
 
 /// Refuses to execute from an empty state at road `next` when `alloc` funds
 /// an earlier road, which would then never be credited.
-fn check_alloc_start(alloc: Option<&Alloc>, next: u64) -> std::result::Result<(), String> {
-    match alloc {
-        Some(alloc) if next > alloc.height => Err(format!(
-            "evm_alloc funds road {}, but execution starts from an empty state at road {next}; \
-             start at --first-road {} or --import a state",
-            alloc.height, alloc.height
-        )),
-        _ => Ok(()),
+fn check_alloc_start(alloc: &Alloc, next: u64) -> std::result::Result<(), String> {
+    if next <= alloc.height {
+        return Ok(());
     }
+    Err(format!(
+        "evm_alloc funds road {}, but execution starts from an empty state at road {next}; \
+         start at --first-road {} or --import a state",
+        alloc.height, alloc.height
+    ))
+}
+
+/// Refuses to resume a state that did not start with `alloc` at road `next`:
+/// the genesis alloc row must hold `alloc`'s digest once the alloc's road has
+/// executed, and must be missing before it.
+fn check_alloc_resume(
+    state: &FlatState,
+    alloc: &Alloc,
+    next: u64,
+) -> std::result::Result<(), String> {
+    let key = flat::physical_key(CURSOR_STORE, GENESIS_ALLOC_KEY).1;
+    let row = state
+        .row(&key)
+        .map_err(|e| format!("read the genesis alloc row: {e}"))?;
+    let stored = row
+        .as_deref()
+        .map(|(_, value)| value.get(flat::value_header(0).len()..));
+    match (stored, next > alloc.height) {
+        (Some(Some(digest)), true) if digest == alloc.digest().as_slice() => return Ok(()),
+        (None, false) => return Ok(()),
+        _ => {}
+    }
+    Err("the stored state did not start with this evm_alloc; \
+         start a new chain from an empty --data directory"
+        .into())
 }
 
 /// The epoch registry row the network writes from its genesis road on.
@@ -3387,12 +3416,45 @@ mod tests {
     }
 
     #[test]
+    fn resumes_only_a_state_that_started_with_the_alloc() {
+        let alloc = Alloc::from_balances(1, vec![(Address::ZERO, U256::from(1))]);
+        let other = Alloc::from_balances(1, vec![(Address::ZERO, U256::from(2))]);
+        let mut state = FlatState::new();
+        let write = |value: &[u8]| Write {
+            key: GENESIS_ALLOC_KEY.to_vec(),
+            value: Some(value.to_vec()),
+        };
+        assert!(check_alloc_resume(&state, &alloc, 1).is_ok());
+        assert!(check_alloc_resume(&state, &alloc, 2).is_err());
+        state
+            .apply_store(CURSOR_STORE, 1, &[write(&alloc.digest())])
+            .unwrap();
+        assert!(check_alloc_resume(&state, &other, 2).is_err());
+        assert!(check_alloc_resume(&state, &alloc, 1).is_err());
+        let mut short = FlatState::new();
+        short.apply_store(CURSOR_STORE, 1, &[write(&[])]).unwrap();
+        assert!(check_alloc_resume(&short, &alloc, 1).is_err());
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = RedbStore::open(temp.path(), Retention::ALL).unwrap();
+        let store: Arc<dyn Store> = Arc::new(store);
+        let mut saved = chain();
+        saved.state = state;
+        saved.store = Some(store.clone());
+        saved.save().unwrap();
+        let mut resumed = chain();
+        assert!(resumed.resume(&*store).unwrap());
+        assert!(resumed.state.is_empty());
+        assert!(check_alloc_resume(&resumed.state, &alloc, resumed.next).is_ok());
+        assert!(check_alloc_resume(&resumed.state, &other, resumed.next).is_err());
+    }
+
+    #[test]
     fn refuses_an_empty_start_past_the_alloc() {
         let alloc = Alloc::from_balances(3, vec![(Address::ZERO, alloy_primitives::U256::from(1))]);
-        assert!(check_alloc_start(None, 9).is_ok());
-        assert!(check_alloc_start(Some(&alloc), 2).is_ok());
-        assert!(check_alloc_start(Some(&alloc), 3).is_ok());
-        assert!(check_alloc_start(Some(&alloc), 4).is_err());
+        assert!(check_alloc_start(&alloc, 2).is_ok());
+        assert!(check_alloc_start(&alloc, 3).is_ok());
+        assert!(check_alloc_start(&alloc, 4).is_err());
     }
 
     #[test]
@@ -3984,7 +4046,10 @@ mod tests {
         let recoverer = recoverer(false).unwrap();
         Chain {
             engine: Box::new(Sequential),
-            network: Network::giga_testnet_0(1),
+            network: Network {
+                missing_account_balance: None,
+                ..Network::giga_testnet_0(1)
+            },
             max_gas_wanted: u64::MAX,
             epochs: Registry::open(
                 Genesis {
@@ -4132,15 +4197,11 @@ mod tests {
             assert_eq!(get(method, params).await.unwrap(), Value::Null, "{method}");
         }
 
-        // Accounts with no state read as funded, as the chain executes them.
+        // Accounts with no state hold nothing, as the chain executes them.
         let fresh = hex(&[0xf1; 20]);
         let balance = get("eth_getBalance", rpc_params![fresh.clone(), "latest"]);
-        assert_eq!(
-            balance.await.unwrap(),
-            json!(format!("0x1{}", "0".repeat(50)))
-        );
-        let transfer =
-            json!({"from": fresh, "to": hex(&[2; 20]), "value": "0x1", "gasPrice": "0x3b9aca00"});
+        assert_eq!(balance.await.unwrap(), json!("0x0"));
+        let transfer = json!({"from": fresh, "to": hex(&[2; 20])});
         let gas = get("eth_estimateGas", rpc_params![transfer]);
         assert_eq!(gas.await.unwrap(), json!("0x5208"));
         assert!(get("eth_sendRawTransaction", rpc_params!["0x02"])
@@ -4285,7 +4346,10 @@ mod tests {
         use seth_state_layout::code_key;
 
         let mut chain = chain();
-        chain.network.missing_account_balance = Some(U256::from(5));
+        chain.network.alloc = Some(Arc::new(Alloc::from_balances(
+            9,
+            vec![([3; 20].into(), U256::from(5))],
+        )));
         let write = |key: &[u8], value: &[u8]| Write {
             key: key.to_vec(),
             value: Some(value.to_vec()),
@@ -4320,12 +4384,16 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_sender_pays_with_the_missing_account_balance() {
+    fn a_fresh_sender_pays_only_from_the_alloc() {
         let mut chain = chain();
-        chain.network.missing_account_balance = Some(seth_giga::block::missing_account_balance());
         let cost = U256::from(1).to_be_bytes();
+        assert!(!chain.pays(&[7; 20], &cost).unwrap());
+        chain.network.alloc = Some(Arc::new(Alloc::from_balances(
+            chain.next,
+            vec![([7; 20].into(), U256::from(1))],
+        )));
         assert!(chain.pays(&[7; 20], &cost).unwrap());
-        chain.network.missing_account_balance = None;
+        chain.next += 1;
         assert!(!chain.pays(&[7; 20], &cost).unwrap());
     }
 
@@ -4783,6 +4851,10 @@ mod tests {
             closing_epoch: None,
         };
         let seeded = seth_engine::begin_block(&env, &chain.state.view(), &Schedule(&due)).unwrap();
+        let nonce = Write {
+            key: nonce_key(&upgrade::ADDRESS.into_array()).to_vec(),
+            value: Some(1u64.to_be_bytes().to_vec()),
+        };
         let writes: Vec<_> = seeded[&upgrade::ADDRESS]
             .storage
             .iter()
@@ -4790,6 +4862,7 @@ mod tests {
                 key: storage_key(&upgrade::ADDRESS.into_array(), &key.to_be_bytes()).to_vec(),
                 value: Some(value.to_be_bytes::<32>().to_vec()),
             })
+            .chain([nonce])
             .collect();
         chain.state.apply(env.number, &writes).unwrap();
         chain.network.governance = Some(Arc::new(Governance::new(
@@ -4863,6 +4936,14 @@ mod tests {
             },
         );
 
+        let sender = seth_executor::admit(&tx, &chain.network.evm, U256::ZERO)
+            .unwrap()
+            .sender;
+        let funded = Write {
+            key: balance_key(&sender).to_vec(),
+            value: Some([9; 32].to_vec()),
+        };
+        chain.state.apply(chain.next - 1, &[funded]).unwrap();
         let number = chain.next;
         let block = Block {
             height: number,
@@ -4883,7 +4964,7 @@ mod tests {
         assert!(receipt.status);
         assert!(receipt.logs.is_empty());
         assert_eq!(chain.next, number + 1);
-        let app_hash = hex!("d84adf35e8a555f14edfb7a72df71cbd40dbc40908721ea564645001c6d2b06f");
+        let app_hash = hex!("50f47dcce22d44a36020abaabd84d7427d22064948dc08183af886f06a6bdb76");
         chain.receive(number, app_hash).unwrap();
         assert_eq!(chain.checked, number);
     }

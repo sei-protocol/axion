@@ -82,9 +82,6 @@ use metrics::{Lap, Metrics, Step, METRICS};
 use recorder::Recorder;
 pub use storage::{Backend, Retention, Store};
 
-#[global_allocator]
-static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer host:port] [--first-road N] \
                      [--data DIR [--min-free-gib N]] [--metrics host:port [--cpu-profile]] \
                      [--store redb|changelog] [--role validator|rpc|archive] [--history ROADS|all|none] [--rpc host:port [--receipts-mib N]] [--forward URL] [--sequential] \

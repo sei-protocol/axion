@@ -70,6 +70,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "snapshot_archive"
+path = "fuzz_targets/snapshot_archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "snapshot_import"
 path = "fuzz_targets/snapshot_import.rs"
 test = false

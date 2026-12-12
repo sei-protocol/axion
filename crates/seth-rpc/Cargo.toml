@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+fuzzing = []
+
 [dependencies]
 alloy-primitives.workspace = true
 bytes.workspace = true

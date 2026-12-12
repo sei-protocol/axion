@@ -720,7 +720,7 @@ impl Consensus {
             .and_then(|q| q.latest_prepare_qc.as_ref())
         {
             Some(pqc) => (
-                pqc.vote.as_ref().unwrap().header.clone().unwrap(),
+                road_header(pqc.vote.as_ref().unwrap().header.as_ref().unwrap())?,
                 Vec::new(),
             ),
             None => self.build(now, lane_qcs)?,
@@ -1026,11 +1026,33 @@ mod tests {
         }
         assert!(net.nodes.iter().all(|n| n.inner.prepare_qc.is_some()));
         assert!(net.committed.iter().all(Vec::is_empty));
+        for node in &mut net.nodes {
+            node.inner
+                .prepare_qc
+                .as_mut()
+                .unwrap()
+                .vote
+                .as_mut()
+                .unwrap()
+                .header
+                .as_mut()
+                .unwrap()
+                .lane_ranges
+                .swap(0, 1);
+        }
         net.time_out(&ALL);
         let rp = net.propose(&HashMap::new(), &ALL);
         let msg = |p: &FullProposal| p.proposal.clone().unwrap().msg.unwrap();
         assert_eq!(msg(&rp).header, msg(&p).header);
         assert_eq!(msg(&rp).view_number, Some(1));
+        assert_eq!(
+            hash(msg(&rp).header.as_ref().unwrap()),
+            hash(msg(&p).header.as_ref().unwrap())
+        );
+        assert_eq!(
+            hex::encode(msg_hash(MsgKind::Proposal, &msg(&rp))),
+            "2704cf5575e3e97b5129d36fea7e447fd492b570dfe59f96085528e8df4c2c53"
+        );
         for c in &net.committed {
             assert_eq!(header(&c[0]), msg(&p).header.as_ref().unwrap());
         }

@@ -87,6 +87,7 @@ impl<CTX: ContextTr> PrecompileProvider<CTX> for Provider<'_> {
             return halt(gas, InstructionResult::PrecompileOOG);
         }
         let delegate_call = inputs.scheme == CallScheme::DelegateCall;
+        let call_code = inputs.scheme == CallScheme::CallCode;
         let mut state = JournalState::new(context, inputs.is_static, Some(gas.remaining()));
         if !inputs.is_static {
             state.materialize(address);
@@ -97,6 +98,7 @@ impl<CTX: ContextTr> PrecompileProvider<CTX> for Provider<'_> {
             value: inputs.value.get(),
             read_only: inputs.is_static,
             delegate_call,
+            call_code,
             input: &input,
             env: self.env,
         };

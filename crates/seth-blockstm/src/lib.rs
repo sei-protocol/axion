@@ -102,6 +102,13 @@ impl Engine for BlockStm {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<EngineOutput, EngineError> {
+        if self.interpreter == Interpreter::Revm && env.needs_wide_base_fee() {
+            return Self {
+                interpreter: Interpreter::Evm2,
+                ..*self
+            }
+            .execute(env, txs, state, natives);
+        }
         match self.speculate(env, txs, state, natives)? {
             Some(output) => Ok(output),
             None => self
@@ -587,8 +594,12 @@ impl Database for MemoryDb<'_> {
     type Error = MemoryError;
 
     fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, MemoryError> {
-        let mut info = self.memory.account(address, self.tx)?;
-        self.reads.push(Read::Account(address, seen(&info)));
+        let (mut info, from_pre) = self.memory.account(address, self.tx)?;
+        self.reads.push(Read::Account {
+            address,
+            seen: seen(&info),
+            from_pre,
+        });
         if let Some(info) = info.as_mut().filter(|info| info.code_hash != KECCAK_EMPTY) {
             let (memory, hash, code) = (self.memory, info.code_hash, info.code.take());
             info.code = Some(
@@ -612,8 +623,13 @@ impl Database for MemoryDb<'_> {
         address: Address,
         index: StorageKey,
     ) -> Result<StorageValue, MemoryError> {
-        let value = self.memory.storage(address, index, self.tx)?;
-        self.reads.push(Read::Slot(address, index, value));
+        let (value, from_pre) = self.memory.storage(address, index, self.tx)?;
+        self.reads.push(Read::Slot {
+            address,
+            slot: index,
+            value,
+            from_pre,
+        });
         Ok(value)
     }
 
@@ -708,7 +724,7 @@ mod tests {
             time_nanos: 1_700_000_000_000_000_000,
             gas_limit: 30_000_000,
             coinbase: Address::repeat_byte(0xcb),
-            base_fee: 7,
+            base_fee: U256::from(7),
             prevrandao: B256::repeat_byte(1),
             parent_hash: B256::repeat_byte(2),
             epoch: None,

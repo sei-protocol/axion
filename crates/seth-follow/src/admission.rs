@@ -5,7 +5,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::iter;
 use std::panic;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
@@ -248,7 +247,7 @@ pub struct Published {
     merge: SyncSender<()>,
     /// The base fee a transaction must pay to be eligible at every road the
     /// head schedules one for.
-    base_fee: AtomicU64,
+    base_fee: RwLock<U256>,
 }
 
 impl Published {
@@ -259,7 +258,7 @@ impl Published {
         let published = Arc::new(Self {
             view: RwLock::default(),
             merge,
-            base_fee: AtomicU64::new(0),
+            base_fee: RwLock::new(U256::ZERO),
         });
         let weak = Arc::downgrade(&published);
         thread::Builder::new()
@@ -291,9 +290,9 @@ impl Published {
     /// Publishes `state`, which executed the roads below `next`, copying the
     /// account and code rows it holds in memory.
     pub fn reset(&self, state: &FlatState, next: u64) {
-        // A cursor that cannot be read refuses fee caps below u64::MAX until the next road.
-        let base_fee = scheduled_base_fees(state.view())
-            .map_or(u64::MAX, |fees| admission_base_fee(&fees).saturating_to());
+        // A cursor that cannot be read refuses fee caps below the maximum until the next road.
+        let base_fee =
+            scheduled_base_fees(state.view()).map_or(U256::MAX, |fees| admission_base_fee(&fees));
         self.set_base_fee(base_fee);
         let mut accounts = Accounts::default();
         for (key, row) in state.changes() {
@@ -324,12 +323,15 @@ impl Published {
         });
     }
 
-    pub fn set_base_fee(&self, base_fee: u64) {
-        self.base_fee.store(base_fee, Relaxed);
+    pub fn set_base_fee(&self, base_fee: U256) {
+        *self
+            .base_fee
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = base_fee;
     }
 
-    fn base_fee(&self) -> u64 {
-        self.base_fee.load(Relaxed)
+    fn base_fee(&self) -> U256 {
+        *self.base_fee.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Merges the view's layers into one, while roads keep publishing.
@@ -383,7 +385,6 @@ pub struct Gate {
     pub evm: ChainSpec,
     /// The gas limit of every block.
     pub gas_limit: u64,
-    pub missing_account_balance: Option<U256>,
     pub alloc: Option<Arc<Alloc>>,
     pub validator: Option<Arc<Node>>,
     pub routes: Arc<Routes>,
@@ -678,7 +679,7 @@ impl Gate {
         }
         let absent = match &self.alloc {
             Some(alloc) if view.next <= alloc.height => alloc.balance(address),
-            _ => self.missing_account_balance,
+            _ => None,
         };
         Ok(absent.unwrap_or(U256::ZERO))
     }
@@ -1010,11 +1011,10 @@ mod tests {
 
     const SENDER: Address = Address::repeat_byte(0xaa);
 
-    fn admission(alloc: Option<Alloc>, missing_account_balance: Option<U256>) -> Gate {
+    fn admission(alloc: Option<Alloc>) -> Gate {
         Gate {
             evm: Network::giga_testnet_0(1).evm,
             gas_limit: u64::MAX,
-            missing_account_balance,
             alloc: alloc.map(Arc::new),
             validator: None,
             routes: Arc::default(),
@@ -1109,7 +1109,7 @@ mod tests {
             time_nanos: 0,
             gas_limit: 30_000_000,
             coinbase: Address::ZERO,
-            base_fee: 0,
+            base_fee: U256::ZERO,
             prevrandao: B256::ZERO,
             parent_hash: B256::ZERO,
             epoch: None,
@@ -1228,13 +1228,10 @@ mod tests {
 
     #[test]
     fn reads_the_balance_a_sender_pays_from() {
-        let gate = admission(None, None);
+        let gate = admission(None);
         let balance = |view: &View, address| gate.balance_in(view, address).unwrap();
         assert_eq!(balance(&view(9, Some(63_005)), SENDER), U256::from(63_005));
         assert_eq!(balance(&view(9, None), SENDER), U256::ZERO);
-        let funded = admission(None, Some(U256::from(1) << 200));
-        let funded = funded.balance_in(&view(9, None), SENDER).unwrap();
-        assert_eq!(funded, U256::from(1) << 200);
         assert_eq!(
             insufficient_funds(SENDER, U256::from(63_004), U256::from(63_005)),
             format!(
@@ -1247,12 +1244,12 @@ mod tests {
     #[test]
     fn pays_from_the_alloc_until_its_road_executes() {
         let alloc = Alloc::from_balances(3, vec![(SENDER, U256::from(100))]);
-        let gate = admission(Some(alloc), Some(U256::from(1) << 200));
+        let gate = admission(Some(alloc));
         let balance = |view: &View, address| gate.balance_in(view, address).unwrap();
         let absent = |next| view(next, None);
         assert_eq!(balance(&absent(3), SENDER), U256::from(100));
         assert_eq!(balance(&absent(3), Address::ZERO), U256::ZERO);
-        assert_eq!(balance(&absent(4), SENDER), U256::from(1) << 200);
+        assert_eq!(balance(&absent(4), SENDER), U256::ZERO);
         assert_eq!(balance(&view(4, Some(0)), SENDER), U256::ZERO);
     }
 }

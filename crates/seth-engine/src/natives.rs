@@ -16,6 +16,7 @@ pub struct NativeCall<'a> {
     pub value: U256,
     pub read_only: bool,
     pub delegate_call: bool,
+    pub call_code: bool,
     pub input: &'a [u8],
     pub env: &'a Env,
 }

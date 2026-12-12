@@ -16,9 +16,39 @@ on:
 permissions: {}
 
 jobs:
+  # seidroid reviews a pull request once and waits for `@seidroid review` before
+  # each later review. While its latest verdict requests changes, review every
+  # push too, so a fix can lift the block without anyone asking.
+  changes-requested:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.action == 'synchronize' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      blocked: ${{ steps.verdict.outputs.blocked }}
+    steps:
+      - id: verdict
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          state="$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" --jq '.[]
+            | select(.user.login == "seidroid[bot]" and ((.body // "") | startswith("<!-- seidroid-review -->")))
+            | .state' | tail -n 1)"
+          if [ "$state" = CHANGES_REQUESTED ]; then blocked=true; else blocked=false; fi
+          echo "blocked=$blocked" >> "$GITHUB_OUTPUT"
+
   seidroid:
     # A pull_request run from a fork gets no OIDC token, which the review needs.
+    # It still runs when changes-requested is skipped or fails, without re-review.
+    needs: changes-requested
     if: >-
+      !cancelled() &&
       github.event_name != 'push' && (
         github.event_name != 'pull_request' ||
         github.event.pull_request.head.repo.full_name == github.repository
@@ -31,6 +61,7 @@ jobs:
     with:
       shadow: false
       approve-on-success: true
+      re-review-on-push: ${{ needs.changes-requested.outputs.blocked == 'true' }}
       allowed-bots: seidroid[bot]
       # Trial Hydrogen at medium thinking before it becomes the default, and
       # Terra and Astra as extra scouts.

@@ -262,7 +262,7 @@ pub struct FlatState {
     lattice: LtHash,
     /// Analyzed once, and content addressed, so the entry of code since
     /// replaced stays valid.
-    code_by_hash: BTreeMap<[u8; 32], Bytecode>,
+    code_by_hash: Arc<BTreeMap<[u8; 32], Bytecode>>,
     /// Names these rows, so [`Pending`] rows apply only on the state they
     /// were staged on.
     revision: Revision,
@@ -299,7 +299,7 @@ impl FlatState {
         for (key, (_, value)) in &entries {
             lattice.update(key, None, Some(value));
         }
-        let code_by_hash = code_index(&entries);
+        let code_by_hash = Arc::new(code_index(&entries));
         Self {
             rows: Shards::from(entries),
             lattice,
@@ -317,9 +317,9 @@ impl FlatState {
             .filter_map(|(key, (_, value))| code_entry(key, value))
             .collect();
         Ok(Self {
+            code_by_hash: Arc::new(code_by_hash),
             base: Some(base),
             lattice,
-            code_by_hash,
             ..Self::default()
         })
     }
@@ -465,8 +465,11 @@ impl FlatState {
         let based = self.base.is_some();
         // A big block's index takes a while to free, so free it alongside.
         rayon::join(|| drop(index), || self.rows.apply(changes, based));
-        for (hash, code) in code {
-            self.code_by_hash.entry(hash).or_insert(code);
+        if !code.is_empty() {
+            let index = Arc::make_mut(&mut self.code_by_hash);
+            for (hash, code) in code {
+                index.entry(hash).or_insert(code);
+            }
         }
         self.revision = revision;
         Ok(())

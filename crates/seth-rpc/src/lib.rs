@@ -66,6 +66,9 @@ fn simulations(set: Option<&str>, cpus: Option<&str>) -> usize {
 }
 /// How many times a simulation runs off the chain lock before it holds it.
 const UNLOCKED_RUNS: usize = 1;
+/// The most rows a state may hold over its base for a simulation to run
+/// from a copy of it, off the chain lock, once a run off the lock failed.
+const SNAPSHOT_ROWS: usize = 16_384;
 /// The most blocks one `eth_getLogs` call scans.
 pub const MAX_LOG_BLOCKS: u64 = 10_000;
 /// The most logs one `eth_getLogs` call returns.
@@ -305,12 +308,9 @@ pub trait Chain: Send + Sync + 'static {
         self.state().nonce(sender)
     }
 
-    /// What an account with no state reads as; `None` reads as empty.
-    fn absent(&self, _address: Address) -> Option<AccountInfo> {
-        None
-    }
-    /// Captures the balances supplied for accounts absent from the head state.
-    fn absent_policy(&self) -> Arc<dyn Fn(Address) -> Option<AccountInfo> + Send + Sync> {
+    /// What an account with no head state reads as; `None` reads as empty.
+    /// It stays valid after the chain lock is released.
+    fn absent(&self) -> Absent {
         Arc::new(|_| None)
     }
 
@@ -628,7 +628,8 @@ async fn request(
 ///
 /// A run takes the chain lock only for each state read, so it does not hold
 /// up whatever extends the chain. A run during which the head moved is
-/// repeated from a cloned head state.
+/// repeated from a copy of the head state when that is cheap, or else under
+/// the chain lock.
 fn call<C: Chain>(
     rpc: &Rpc<C>,
     tx: &TxEnv,
@@ -636,13 +637,14 @@ fn call<C: Chain>(
 ) -> Result<ExecutionResult, EngineError> {
     let natives = rpc.chain().natives();
     for _ in 0..UNLOCKED_RUNS {
-        let (env, head) = {
+        let (env, head, absent) = {
             let chain = rpc.chain();
-            (head_env(&*chain), chain.head())
+            (head_env(&*chain), chain.head(), chain.absent())
         };
         let live = Live {
             rpc,
             head,
+            absent,
             moved: AtomicBool::new(false),
         };
         let result = run(&env, &live, &*natives, tx, balances);
@@ -650,17 +652,27 @@ fn call<C: Chain>(
             return result;
         }
     }
-    let (env, state, absent) = head_snapshot(rpc);
-    run(&env, &Snapshot { state, absent }, &*natives, tx, balances)
+    let chain = rpc.chain();
+    let env = head_env(&*chain);
+    let absent = chain.absent();
+    match snapshot(chain.state()) {
+        Some(state) => {
+            drop(chain);
+            run(&env, &Snapshot { state, absent }, &*natives, tx, balances)
+        }
+        None => {
+            let state = AsExecuted(&*chain, &absent);
+            run(&env, &state, &*natives, tx, balances)
+        }
+    }
 }
 
-fn head_snapshot<C: Chain>(rpc: &Rpc<C>) -> (Env, FlatState, AbsentPolicy) {
-    let chain = rpc.chain();
-    (
-        head_env(&*chain),
-        chain.state().clone(),
-        chain.absent_policy(),
-    )
+/// A copy of `state` when it holds at most [`SNAPSHOT_ROWS`] rows over its
+/// base, so copying it costs little next to reading through the base.
+fn snapshot(state: &FlatState) -> Option<FlatState> {
+    let (rows, deleted) = state.held();
+    let small = state.base().is_some() && rows + deleted <= SNAPSHOT_ROWS;
+    small.then(|| state.clone())
 }
 
 fn run(
@@ -699,12 +711,16 @@ fn head_env(chain: &dyn Chain) -> Env {
     }
 }
 
-/// The head state as the chain executes it.
-struct AsExecuted<'a>(&'a dyn Chain);
+/// The head state as the chain executes it, with what absent accounts read as.
+struct AsExecuted<'a>(&'a dyn Chain, &'a Absent);
 
 impl PreState for AsExecuted<'_> {
     fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
-        account(self.0, address)
+        Ok(self
+            .0
+            .state()
+            .account(address)?
+            .or_else(|| (self.1)(address)))
     }
 
     fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
@@ -716,11 +732,13 @@ impl PreState for AsExecuted<'_> {
     }
 }
 
-type AbsentPolicy = Arc<dyn Fn(Address) -> Option<AccountInfo> + Send + Sync>;
+/// What an account with no head state reads as.
+pub type Absent = Arc<dyn Fn(Address) -> Option<AccountInfo> + Send + Sync>;
 
+/// A copy of the head state, read without the chain lock.
 struct Snapshot {
     state: FlatState,
-    absent: AbsentPolicy,
+    absent: Absent,
 }
 
 impl PreState for Snapshot {
@@ -745,6 +763,7 @@ impl PreState for Snapshot {
 struct Live<'a, C> {
     rpc: &'a Rpc<C>,
     head: Head,
+    absent: Absent,
     moved: AtomicBool,
 }
 
@@ -754,7 +773,7 @@ impl<C: Chain> Live<'_, C> {
         if chain.head() != self.head {
             self.moved.store(true, Relaxed);
         }
-        read(&AsExecuted(&*chain))
+        read(&AsExecuted(&*chain, &self.absent))
     }
 }
 
@@ -800,10 +819,7 @@ impl PreState for Overridden<'_> {
 
 /// The head state's account at `address`, as the chain executes it.
 fn account(chain: &dyn Chain, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
-    Ok(chain
-        .state()
-        .account(address)?
-        .or_else(|| chain.absent(address)))
+    AsExecuted(chain, &chain.absent()).account(address)
 }
 
 fn balance(chain: &dyn Chain, address: Address) -> Result<U256, StateReadError> {
@@ -2578,11 +2594,7 @@ mod tests {
             self.native.clone()
         }
 
-        fn absent(&self, address: Address) -> Option<AccountInfo> {
-            missing_account(address, self.number)
-        }
-
-        fn absent_policy(&self) -> AbsentPolicy {
+        fn absent(&self) -> Absent {
             let number = self.number;
             Arc::new(move |address| missing_account(address, number))
         }
@@ -2643,25 +2655,28 @@ mod tests {
         }
     }
 
-    #[test]
-    fn snapshot_execution_releases_chain_lock() {
+    /// Runs a call whose every run moves the head and writes `STORED`, from
+    /// `state`, and returns its output and whether a run found the chain lock
+    /// held.
+    fn retried_call(state: FlatState) -> (Value, bool) {
         let native = Arc::new(TestNative::default());
         let rpc = Rpc::new(TestChain {
             spec: ChainSpec {
                 chain_id: 1,
                 spec: SpecId::AMSTERDAM,
             },
-            state: FlatState::default(),
+            state,
             number: 0,
             native: native.clone(),
         });
-        let shared = Arc::downgrade(&rpc);
+        let locked = Arc::new(AtomicBool::new(false));
+        let (shared, seen) = (Arc::downgrade(&rpc), locked.clone());
         *native.0.lock().unwrap() = Some(Box::new(move || {
             let rpc = shared.upgrade().unwrap();
-            let mut chain = rpc
-                .chain
-                .try_write()
-                .expect("simulation holds the chain lock");
+            let Ok(mut chain) = rpc.chain.try_write() else {
+                seen.store(true, Relaxed);
+                return;
+            };
             chain.number += 1;
             let height = chain.number;
             chain
@@ -2676,17 +2691,26 @@ mod tests {
                 .unwrap();
         }));
         let output = eth_call(&rpc, &[json!({"to": format!("{TEST_NATIVE:#x}")})]).unwrap();
-        assert_eq!(rpc.chain().number, 2, "the first run must retry");
-        assert_eq!(
-            output,
-            data(
-                &[
-                    U256::from(2).to_be_bytes::<32>(),
-                    U256::ONE.to_be_bytes::<32>(),
-                ]
-                .concat()
-            )
-        );
+        (output, locked.load(Relaxed))
+    }
+
+    fn balances(missing: u64, stored: u64) -> Value {
+        let words = [U256::from(missing), U256::from(stored)];
+        data(&words.map(|w| w.to_be_bytes::<32>()).concat())
+    }
+
+    #[test]
+    fn a_retry_over_a_base_runs_from_a_copy_off_the_chain_lock() {
+        let mut state = FlatState::default();
+        state.freeze();
+        // The retry reads the state as the first run left it, while its own
+        // run moves the head on to 2 and writes `STORED` again.
+        assert_eq!(retried_call(state), (balances(2, 1), false));
+    }
+
+    #[test]
+    fn a_retry_without_a_base_runs_under_the_chain_lock() {
+        assert_eq!(retried_call(FlatState::default()), (balances(2, 1), true));
     }
 
     #[test]

@@ -223,6 +223,8 @@ impl<S: Send + Sync, H: History> History for Split<S, H> {
 pub enum Backend {
     Redb,
     Changelog,
+    #[cfg(feature = "fuzzing")]
+    Memory,
 }
 
 /// The roads of history a store keeps.
@@ -261,6 +263,8 @@ impl Backend {
         Ok(match self {
             Self::Redb => Box::new(RedbStore::open(dir, keep)?),
             Self::Changelog => Box::new(changelog::open(dir, keep)?),
+            #[cfg(feature = "fuzzing")]
+            Self::Memory => Box::new(RedbStore::open_memory(keep)?),
         })
     }
 
@@ -271,6 +275,8 @@ impl Backend {
         match self {
             Self::Redb => RedbStore::build(dir, build),
             Self::Changelog => changelog::build(dir, build),
+            #[cfg(feature = "fuzzing")]
+            Self::Memory => Err("memory backend does not support standalone builds".into()),
         }
     }
 
@@ -279,6 +285,8 @@ impl Backend {
         match self {
             Self::Redb => store::importing(dir),
             Self::Changelog => changelog::importing(dir),
+            #[cfg(feature = "fuzzing")]
+            Self::Memory => false,
         }
     }
 
@@ -287,6 +295,8 @@ impl Backend {
         let (other, name) = match self {
             Self::Redb => (changelog::DIR, "changelog"),
             Self::Changelog => (store::FILE, "redb"),
+            #[cfg(feature = "fuzzing")]
+            Self::Memory => return Ok(()),
         };
         if dir.join(other).exists() {
             return Err(format!(

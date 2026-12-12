@@ -4993,6 +4993,7 @@ dependencies = [
  "seth-evm-tx",
  "seth-executor",
  "seth-sip5",
+ "seth-state-layout",
  "tokio",
  "tower",
 ]

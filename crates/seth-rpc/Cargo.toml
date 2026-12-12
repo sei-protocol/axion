@@ -24,5 +24,8 @@ seth-sip5 = { path = "../seth-sip5" }
 tokio.workspace = true
 tower.workspace = true
 
+[dev-dependencies]
+seth-state-layout = { path = "../seth-state-layout" }
+
 [lints]
 workspace = true

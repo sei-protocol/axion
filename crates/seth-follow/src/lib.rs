@@ -1355,10 +1355,9 @@ impl seth_rpc::Chain for Chain {
         Some(Arc::new(self.gate()))
     }
 
-    fn absent(&self, address: Address) -> Option<AccountInfo> {
-        let alloc = self.network.alloc.as_ref()?;
-        let balance = (self.next <= alloc.height).then(|| alloc.balance(address));
-        balance.flatten().map(AccountInfo::from_balance)
+    fn absent(&self) -> seth_rpc::Absent {
+        let (alloc, next) = (self.network.alloc.clone(), self.next);
+        Arc::new(move |address| absent(alloc.as_deref(), next, address))
     }
 
     fn natives(&self) -> Arc<dyn Natives + Send> {
@@ -1378,13 +1377,12 @@ impl Chain {
         cost: &[u8; 32],
     ) -> std::result::Result<bool, StateReadError> {
         use seth_engine::PreState as _;
-        use seth_rpc::Chain as _;
 
         let address = Address::from(*sender);
         let account = self
             .state
             .account(address)?
-            .or_else(|| self.absent(address));
+            .or_else(|| absent(self.network.alloc.as_deref(), self.next, address));
         let balance = account.map_or(U256::ZERO, |account| account.balance);
         Ok(balance >= U256::from_be_bytes(*cost))
     }
@@ -2393,6 +2391,14 @@ fn stop_outcome(
 
 /// Refuses to execute from an empty state at road `next` when `alloc` funds
 /// an earlier road, which would then never be credited.
+/// What `address` reads as with no state when road `next` executes: its
+/// `alloc` balance until the alloc's road has run, and empty after.
+fn absent(alloc: Option<&Alloc>, next: u64, address: Address) -> Option<AccountInfo> {
+    let alloc = alloc?;
+    let balance = (next <= alloc.height).then(|| alloc.balance(address));
+    balance.flatten().map(AccountInfo::from_balance)
+}
+
 fn check_alloc_start(alloc: &Alloc, next: u64) -> std::result::Result<(), String> {
     if next <= alloc.height {
         return Ok(());
@@ -4441,7 +4447,7 @@ mod tests {
                     .state
                     .account(address)
                     .unwrap()
-                    .or_else(|| chain.absent(address));
+                    .or_else(|| absent(chain.network.alloc.as_deref(), chain.next, address));
                 let want = want.map_or(U256::ZERO, |info| info.balance);
                 assert_eq!(gate.balance(address).unwrap(), want, "{address}");
             }

@@ -11,13 +11,16 @@ pub mod trust;
 
 use std::fmt;
 
-pub use chunk::{cut_database, is_boundary, object_id};
+pub use chunk::{cut_database, is_boundary, object_id, Cutter};
 pub use import::{
-    verify_full_import, verify_manifest_and_chunks, verify_manifest_header, ParsedCursor,
-    VerifiedImport, VerifiedSnapshot,
+    certify, chunk_jobs, verify_anchor, verify_chunk, verify_full_import,
+    verify_manifest_and_chunks, verify_manifest_header, ChunkJob, ChunkOutcome, ChunkTally,
+    ParsedCursor, VerifiedImport, VerifiedSnapshot,
 };
-pub use manifest::{build_snapshot, BuiltSnapshot, ChunkRef, Manifest};
-pub use rows::{database_of, frame_row, parse_chunk_rows, RowSlice};
+pub use manifest::{
+    build_snapshot, BuiltManifest, BuiltSnapshot, ChunkRef, Manifest, SnapshotWriter,
+};
+pub use rows::{database_of, frame_row, parse_chunk_rows, row_at, RowSlice};
 pub use transport::{
     decode_chunk, decode_manifest, decode_object, encode_chunk, encode_manifest, encode_object,
     max_compressed_len, ZSTD_MAGIC,

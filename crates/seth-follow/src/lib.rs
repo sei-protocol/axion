@@ -89,7 +89,7 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer h
                      [--data DIR [--min-free-gib N]] [--metrics host:port [--cpu-profile]] \
                      [--store redb|changelog] [--role validator|rpc|archive] [--history ROADS|all|none] [--rpc host:port [--receipts-mib N]] [--forward URL] [--sequential] \
                      [--import DUMP --app-hash HEX | --restore SNAPSHOT|- [--app-hash HEX]] [--upgrades FILE] \
-                     [--snapshots DIR | --state-sync-snapshots DIR] [--snapshot-every ROADS] [--unsafe-skip-upgrades H[,H...]] \
+                     [--snapshots DIR] [--state-sync-snapshots DIR] [--snapshot-every ROADS] [--unsafe-skip-upgrades H[,H...]] \
                      [--giga-test-upgrades] [--node-key FILE] [--validator-key FILE --validator-listen host:port \
                      --validator-addr host:port --evm-rpc URL \
                      [--tick-ms MS] [--mempool-txs N] [--served-mib N] [--served-roads N] [--served-disk-gib N]]\n\n\
@@ -2028,6 +2028,7 @@ async fn run() -> std::result::Result<(), String> {
     let snapshot_chain_id = snapshot_chain_id
         .transpose()
         .map_err(|e| format!("{}: {e}", genesis.display()))?;
+    check_restore_pin(restore.as_deref(), app_hash.is_some())?;
     let genesis_time_secs =
         if restore.as_deref().is_some_and(state_sync::is_snapshot_dir) && app_hash.is_none() {
             let t = validator::genesis_time(&genesis)
@@ -2454,6 +2455,17 @@ fn stop_outcome(
 
 /// Refuses to execute from an empty state at road `next` when `alloc` funds
 /// an earlier road, which would then never be credited.
+/// Refuses an `--app-hash` that a `--restore` would not check: only a state
+/// sync snapshot directory is restored against it.
+fn check_restore_pin(restore: Option<&Path>, pinned: bool) -> std::result::Result<(), String> {
+    match restore {
+        Some(path) if pinned && !state_sync::is_snapshot_dir(path) => Err(usage(
+            "--restore with --app-hash needs a state sync snapshot directory",
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn check_alloc_start(alloc: &Alloc, next: u64) -> std::result::Result<(), String> {
     if next <= alloc.height {
         return Ok(());
@@ -2965,6 +2977,19 @@ mod tests {
 
     fn parse(args: &[&str]) -> std::result::Result<Flags, String> {
         flags(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn app_hash_is_refused_for_a_restore_that_does_not_check_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("snapshot.tar");
+        fs::write(&archive, b"").unwrap();
+        assert!(check_restore_pin(Some(&archive), true).is_err());
+        assert!(check_restore_pin(Some(Path::new("-")), true).is_err());
+        assert!(check_restore_pin(Some(&archive), false).is_ok());
+        fs::write(dir.path().join("manifest.id"), b"").unwrap();
+        assert!(check_restore_pin(Some(dir.path()), true).is_ok());
+        assert!(check_restore_pin(None, true).is_ok());
     }
 
     #[test]

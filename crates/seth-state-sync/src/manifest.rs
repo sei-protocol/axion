@@ -4,8 +4,8 @@ use seth_giga::apphash::{AppHashData, Hash, DATA_LEN};
 use seth_lthash::{framed_entry_hash, LtHash};
 use seth_state_layout::flat::Database;
 
-use crate::chunk::{cut_database, object_id};
-use crate::rows::{parse_chunk_rows, DATABASES};
+use crate::chunk::{cut_database, object_id, Cutter};
+use crate::rows::{database_of, db_index, parse_chunk_rows, DATABASES};
 use crate::{Error, ObjectId, Params, Step, MAGIC};
 
 /// One chunk reference in a manifest (chapter 04 §4.3).
@@ -164,54 +164,141 @@ pub struct BuiltSnapshot {
     pub app_hash: Hash,
 }
 
+/// The manifest of a snapshot that [`SnapshotWriter`] wrote.
+#[derive(Debug, Clone)]
+pub struct BuiltManifest {
+    pub manifest: Manifest,
+    pub manifest_bytes: Vec<u8>,
+    pub manifest_id: ObjectId,
+    pub state_hash: Hash,
+    pub app_hash: Hash,
+}
+
 /// Builds a chapter 04 snapshot from per-database strictly ascending row slices.
 ///
 /// `app_data.state_hash` is overwritten with the LtHash checksum computed from
 /// the rows so callers can pass a template `AppHashData` (or pass the already
 /// known state hash and verify equality).
 pub fn build_snapshot<'a>(
-    mut app_data: AppHashData,
+    app_data: AppHashData,
     by_db: [&[(&'a [u8], &'a [u8])]; 4],
     params: &Params,
 ) -> Result<BuiltSnapshot, Error> {
-    let mut acc = LtHash::new();
-    let mut sections: [Vec<ChunkRef>; 4] = Default::default();
-    let mut flat_chunks: Vec<Vec<u8>> = Vec::new();
-
+    let mut writer = SnapshotWriter::new(*params);
+    let mut chunks = Vec::new();
     for (db_idx, (&db, rows)) in DATABASES.iter().zip(by_db.iter()).enumerate() {
-        let chunks = cut_database(db, rows.iter().copied(), params)?;
-        for chunk in chunks {
-            let parsed = parse_chunk_rows(&chunk)?;
-            for row in &parsed {
-                acc.add(&framed_entry_hash(row.framed));
-            }
-            let first_key = parsed[0].key.to_vec();
-            let length = u32::try_from(chunk.len())
-                .map_err(|_| Error::new(Step::W1, "chunk length exceeds u32::MAX"))?;
-            let id = object_id(&chunk);
-            sections[db_idx].push(ChunkRef {
-                id,
-                length,
-                first_key,
-            });
-            flat_chunks.push(chunk);
+        for chunk in cut_database(db, rows.iter().copied(), params)? {
+            chunks.push(writer.seal(db_idx, chunk)?);
+        }
+    }
+    let built = writer.manifest(app_data)?;
+    Ok(BuiltSnapshot {
+        manifest: built.manifest,
+        manifest_bytes: built.manifest_bytes,
+        manifest_id: built.manifest_id,
+        chunks,
+        state_hash: built.state_hash,
+        app_hash: built.app_hash,
+    })
+}
+
+/// Builds a chapter 04 snapshot from rows that arrive one database after
+/// another in canonical order, each in strictly ascending key order. It holds
+/// at most one chunk, and hands each chunk to its caller to store.
+pub struct SnapshotWriter {
+    params: Params,
+    db: usize,
+    cutter: Cutter,
+    lattice: LtHash,
+    sections: [Vec<ChunkRef>; 4],
+}
+
+impl SnapshotWriter {
+    pub fn new(params: Params) -> Self {
+        Self {
+            params,
+            db: 0,
+            cutter: Cutter::new(DATABASES[0], params),
+            lattice: LtHash::new(),
+            sections: Default::default(),
         }
     }
 
-    let state_hash = acc.checksum();
-    app_data.state_hash = state_hash;
-    let data = app_data.encode();
-    let app_hash = app_data.hash();
-    let manifest = Manifest { data, sections };
-    let manifest_bytes = manifest.encode(params)?;
-    let manifest_id = object_id(&manifest_bytes);
+    /// Adds a row and returns the chunk that it closes, if any.
+    pub fn push(&mut self, key: &[u8], value: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        let db = database_of(key).map(db_index).ok_or_else(|| {
+            Error::new(
+                Step::C4,
+                "row key is empty or under forbidden _meta/ prefix",
+            )
+        })?;
+        if db < self.db {
+            return Err(Error::new(
+                Step::C4,
+                "rows are not in canonical database order",
+            ));
+        }
+        // A database ends its last chunk; the first row of the next one
+        // cannot close a chunk, so at most one chunk closes here.
+        let mut closed = None;
+        if db > self.db {
+            closed = self.next_cutter(db).map(|chunk| (self.db, chunk));
+            self.db = db;
+        }
+        if let Some(chunk) = self.cutter.push(key, value)? {
+            closed = Some((db, chunk));
+        }
+        closed.map(|(db, chunk)| self.seal(db, chunk)).transpose()
+    }
 
-    Ok(BuiltSnapshot {
-        manifest,
-        manifest_bytes,
-        manifest_id,
-        chunks: flat_chunks,
-        state_hash,
-        app_hash,
-    })
+    /// Returns the last chunk, if any, and the manifest over every chunk.
+    pub fn finish(
+        mut self,
+        app_data: AppHashData,
+    ) -> Result<(Option<Vec<u8>>, BuiltManifest), Error> {
+        let last = self.next_cutter(self.db);
+        let last = last.map(|chunk| self.seal(self.db, chunk)).transpose()?;
+        Ok((last, self.manifest(app_data)?))
+    }
+
+    fn next_cutter(&mut self, db: usize) -> Option<Vec<u8>> {
+        let next = Cutter::new(DATABASES[db], self.params);
+        std::mem::replace(&mut self.cutter, next).finish()
+    }
+
+    fn seal(&mut self, db: usize, chunk: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let parsed = parse_chunk_rows(&chunk)?;
+        for row in &parsed {
+            self.lattice.add(&framed_entry_hash(row.framed));
+        }
+        let first_key = parsed[0].key.to_vec();
+        let length = u32::try_from(chunk.len())
+            .map_err(|_| Error::new(Step::W1, "chunk length exceeds u32::MAX"))?;
+        self.sections[db].push(ChunkRef {
+            id: object_id(&chunk),
+            length,
+            first_key,
+        });
+        Ok(chunk)
+    }
+
+    fn manifest(self, mut app_data: AppHashData) -> Result<BuiltManifest, Error> {
+        let state_hash = self.lattice.checksum();
+        app_data.state_hash = state_hash;
+        let data = app_data.encode();
+        let app_hash = app_data.hash();
+        let manifest = Manifest {
+            data,
+            sections: self.sections,
+        };
+        let manifest_bytes = manifest.encode(&self.params)?;
+        let manifest_id = object_id(&manifest_bytes);
+        Ok(BuiltManifest {
+            manifest,
+            manifest_bytes,
+            manifest_id,
+            state_hash,
+            app_hash,
+        })
+    }
 }

@@ -24,9 +24,11 @@ use prost::Message;
 use rayon::prelude::*;
 use seth_giga::apphash::AppHashData;
 use seth_p2p::autobahn::{AppQc, Block, FullCommitQc, StateSyncProof};
+use seth_state_sync::rows::DATABASES;
 use seth_state_sync::{
-    build_snapshot, decode_chunk, decode_manifest, encode_chunk, encode_manifest, object_id,
-    parse_chunk_rows, verify_full_import, Manifest, ObjectId, Params, TrustAnchor,
+    certify, chunk_jobs, decode_chunk, decode_manifest, encode_chunk, encode_manifest, object_id,
+    row_at, verify_anchor, verify_chunk, verify_manifest_header, ChunkJob, ChunkTally, Manifest,
+    ObjectId, Params, SnapshotWriter, TrustAnchor,
 };
 
 use crate::import::{database_of, open_with, Checker};
@@ -42,6 +44,8 @@ const MAX_PROOF_BYTES: u64 = 16 << 20;
 const KEPT: usize = 2;
 /// Zstandard compression level for exported chapter 04 objects.
 const ZSTD_LEVEL: i32 = 1;
+/// The most chunks an export or a restore holds at once.
+const MAX_BATCH: usize = 16;
 
 /// Returns true when `path` looks like a chapter 04 snapshot directory.
 pub fn is_snapshot_dir(path: &Path) -> bool {
@@ -78,12 +82,31 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn write_object_if_absent(objects_root: &Path, id: &ObjectId, wire: &[u8]) -> Result<()> {
+fn write_object_if_absent(
+    objects_root: &Path,
+    id: &ObjectId,
+    wire: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<()> {
     let path = object_path(objects_root, id);
     if path.exists() {
         return Ok(());
     }
-    write_atomic(&path, wire)
+    write_atomic(&path, &wire()?)
+}
+
+/// Writes the chunks of `batch` in parallel, skipping those already stored.
+fn write_chunks(objects_root: &Path, batch: &mut Vec<Vec<u8>>) -> Result<()> {
+    batch.par_iter().try_for_each(|chunk| {
+        write_object_if_absent(objects_root, &object_id(chunk), || {
+            Ok(encode_chunk(chunk, ZSTD_LEVEL)?)
+        })
+    })?;
+    batch.clear();
+    Ok(())
+}
+
+fn batch_len() -> usize {
+    rayon::current_num_threads().clamp(1, MAX_BATCH)
 }
 
 /// Exports `rows` at `app_data` with `proof` as a chapter 04 snapshot:
@@ -97,27 +120,38 @@ pub fn export_snapshot(
     rows: &dyn seth_executor::Rows,
     params: &Params,
 ) -> Result<ObjectId> {
-    let mut by_db: [Vec<(Vec<u8>, Vec<u8>)>; 4] = Default::default();
-    rows.each(&mut |key, (_, value)| {
-        let Some(db) = seth_state_sync::database_of(key) else {
-            return Err(format!("snapshot row under forbidden key {:?}", key).into());
-        };
-        let idx = seth_state_sync::rows::db_index(db);
-        by_db[idx].push((key.to_vec(), value.to_vec()));
-        Ok(())
-    })?;
-    for db_rows in &mut by_db {
-        db_rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut proof_bytes = Vec::new();
+    proof.encode(&mut proof_bytes).expect("Vec grows");
+    if proof_bytes.len() as u64 > MAX_PROOF_BYTES {
+        return Err(format!(
+            "{PROOF_FILE} of {} bytes exceeds {MAX_PROOF_BYTES}",
+            proof_bytes.len()
+        )
+        .into());
     }
-    let refs: [Vec<(&[u8], &[u8])>; 4] = std::array::from_fn(|i| {
-        by_db[i]
-            .iter()
-            .map(|(k, v)| (k.as_slice(), v.as_slice()))
-            .collect()
-    });
+
+    // `each` yields rows in key order, which interleaves the databases, so
+    // one pass per database feeds the writer in manifest order.
     let expected_state_hash = app_data.state_hash;
-    let built = build_snapshot(app_data, [&refs[0], &refs[1], &refs[2], &refs[3]], params)
-        .map_err(|e| e.to_string())?;
+    let mut writer = SnapshotWriter::new(*params);
+    let (mut batch, most) = (Vec::new(), batch_len());
+    for db in DATABASES {
+        rows.each(&mut |key, (_, value)| {
+            let Some(row_db) = seth_state_sync::database_of(key) else {
+                return Err(format!("snapshot row under forbidden key {key:?}").into());
+            };
+            if row_db == db {
+                batch.extend(writer.push(key, value)?);
+                if batch.len() >= most {
+                    write_chunks(objects_root, &mut batch)?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    let (last, built) = writer.finish(app_data)?;
+    batch.extend(last);
+    write_chunks(objects_root, &mut batch)?;
     if expected_state_hash != [0u8; 32] && built.state_hash != expected_state_hash {
         return Err(format!(
             "exported state hash {} != expected {}",
@@ -127,26 +161,14 @@ pub fn export_snapshot(
         .into());
     }
 
-    // Encode and write chunks in parallel; existing identical chunks are skipped.
-    built
-        .chunks
-        .par_iter()
-        .try_for_each(|chunk| -> Result<()> {
-            let id = object_id(chunk);
-            let wire = encode_chunk(chunk, ZSTD_LEVEL).map_err(|e| e.to_string())?;
-            write_object_if_absent(objects_root, &id, &wire)
-        })?;
-
-    let manifest_wire =
-        encode_manifest(&built.manifest_bytes, ZSTD_LEVEL).map_err(|e| e.to_string())?;
-    write_object_if_absent(objects_root, &built.manifest_id, &manifest_wire)?;
+    write_object_if_absent(objects_root, &built.manifest_id, || {
+        Ok(encode_manifest(&built.manifest_bytes, ZSTD_LEVEL)?)
+    })?;
 
     // Publish proof.pb first, then manifest.id atomically last so
     // is_snapshot_dir() only sees a complete snapshot (and never removes a
     // co-located objects/ subdirectory).
     fs::create_dir_all(snapshot_dir)?;
-    let mut proof_bytes = Vec::new();
-    proof.encode(&mut proof_bytes).expect("Vec grows");
     write_atomic(&snapshot_dir.join(PROOF_FILE), &proof_bytes)?;
     write_atomic(
         &snapshot_dir.join(MANIFEST_ID_FILE),
@@ -230,56 +252,33 @@ pub fn open_dir(
 
         // Validate proof (under epoch-registry anchor) and manifest M1..M5
         // before decoding any chunk objects from disk.
-        let certified_app_hash = match anchor {
-            TrustAnchor::EpochRegistry { epochs, .. } => {
-                seth_state_sync::verify_proof(&proof, epochs, road, None)
-                    .map_err(|e| e.to_string())?
-                    .app_hash
-            }
-            TrustAnchor::AppHash(h) => *h,
-        };
-        let (parsed, _) = seth_state_sync::verify_manifest_header(
+        let (certified_app_hash, proved) = certify(anchor, &proof, road)?;
+        let (manifest, app_data) = verify_manifest_header(
             &manifest_bytes,
             manifest_id,
             chain_id,
             road,
             certified_app_hash,
             params,
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
 
-        // Decode all chunks referenced by the manifest in parallel, enforcing
-        // chapter 04 §4.6 transport bounds on every object.
-        let refs: Vec<(ObjectId, usize)> = parsed
-            .iter_refs()
-            .map(|(_, _, r)| (r.id, r.length as usize))
-            .collect();
-        let chunks: Vec<Vec<u8>> = refs
-            .par_iter()
-            .map(|&(id, len)| -> Result<Vec<u8>> {
-                let f = File::open(object_path(&objects_root, &id))?;
-                decode_chunk(f, len).map_err(|e| e.to_string().into())
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let verified = verify_full_import(
-            anchor,
-            now_secs,
-            &proof,
-            &manifest_bytes,
-            manifest_id,
-            &chunks,
-            chain_id,
-            road,
+        // Verify and import chunks a bounded batch at a time; a failure
+        // leaves only the temporary store, which `open_with` discards.
+        let jobs = chunk_jobs(&manifest);
+        let (mut tally, mut checker) = (ChunkTally::default(), Checker::new(road));
+        store.import(&mut ChunkRows {
+            objects_root: &objects_root,
+            jobs: jobs.iter(),
             params,
-        )
-        .map_err(|e| e.to_string())?;
-
-        // Stream all verified rows into the replaceable storage backend.
-        let mut checker = Checker::new(road);
-        let mut iter = ChunkRows::new(&chunks, &mut checker);
-        store.import(&mut iter)?;
+            batch: Vec::new().into_iter(),
+            chunk: Vec::new(),
+            offset: 0,
+            tally: &mut tally,
+            checker: &mut checker,
+        })?;
         crash::point("rows");
+        let snapshot = tally.finish(manifest, app_data, certified_app_hash)?;
+        let verified = verify_anchor(anchor, &proof, proved, snapshot, road)?;
         if checker.lattice.checksum() != verified.snapshot.app_data.state_hash {
             return Err("imported state hash does not match verified snapshot".into());
         }
@@ -304,25 +303,41 @@ pub fn open_dir(
     )
 }
 
-/// Streams `(key, Row)` pairs out of verified chapter 04 chunks for
-/// [`State::import`].
+/// Streams `(key, Row)` pairs for [`State::import`] out of chapter 04
+/// chunks, which it reads, decodes and verifies at most [`MAX_BATCH`] at a
+/// time.
 struct ChunkRows<'a> {
-    chunks: &'a [Vec<u8>],
-    chunk_idx: usize,
-    row_idx: usize,
-    current_rows: Vec<seth_state_sync::RowSlice<'a>>,
+    objects_root: &'a Path,
+    jobs: std::slice::Iter<'a, ChunkJob<'a>>,
+    params: &'a Params,
+    batch: std::vec::IntoIter<Vec<u8>>,
+    chunk: Vec<u8>,
+    offset: usize,
+    tally: &'a mut ChunkTally,
     checker: &'a mut Checker,
 }
 
-impl<'a> ChunkRows<'a> {
-    fn new(chunks: &'a [Vec<u8>], checker: &'a mut Checker) -> Self {
-        Self {
-            chunks,
-            chunk_idx: 0,
-            row_idx: 0,
-            current_rows: Vec::new(),
-            checker,
+impl ChunkRows<'_> {
+    /// Reads and verifies the next batch of chunks; false once none is left.
+    fn refill(&mut self) -> Result<bool> {
+        let jobs: Vec<_> = self.jobs.by_ref().take(batch_len()).collect();
+        let (objects_root, params) = (self.objects_root, self.params);
+        let verified = jobs
+            .par_iter()
+            .map(|job| -> Result<_> {
+                let f = File::open(object_path(objects_root, &job.chunk_ref.id))?;
+                let chunk = decode_chunk(f, job.chunk_ref.length as usize)?;
+                let outcome = verify_chunk(job, &chunk, params)?;
+                Ok((chunk, outcome))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut chunks = Vec::with_capacity(verified.len());
+        for (chunk, outcome) in verified {
+            self.tally.add(outcome);
+            chunks.push(chunk);
         }
+        self.batch = chunks.into_iter();
+        Ok(!jobs.is_empty())
     }
 }
 
@@ -330,25 +345,26 @@ impl Iterator for ChunkRows<'_> {
     type Item = Result<(Vec<u8>, seth_executor::Row)>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(row) = self.current_rows.get(self.row_idx) {
-                self.row_idx += 1;
-                let Some(db) = database_of(row.key) else {
-                    return Some(Err("row key of no database".into()));
-                };
-                return Some(self.checker.row(db, row.key.to_vec(), row.value.to_vec()));
+        while self.offset == self.chunk.len() {
+            if let Some(chunk) = self.batch.next() {
+                (self.chunk, self.offset) = (chunk, 0);
+                continue;
             }
-            if self.chunk_idx >= self.chunks.len() {
-                return None;
-            }
-            let chunk = &self.chunks[self.chunk_idx];
-            self.chunk_idx += 1;
-            self.row_idx = 0;
-            match parse_chunk_rows(chunk) {
-                Ok(rows) => self.current_rows = rows,
-                Err(e) => return Some(Err(e.to_string().into())),
+            match self.refill() {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(e) => return Some(Err(e)),
             }
         }
+        let row = match row_at(&self.chunk, self.offset) {
+            Ok(row) => row,
+            Err(e) => return Some(Err(e.into())),
+        };
+        self.offset += row.framed.len();
+        let Some(db) = database_of(row.key) else {
+            return Some(Err("row key of no database".into()));
+        };
+        Some(self.checker.row(db, row.key.to_vec(), row.value.to_vec()))
     }
 }
 
@@ -371,6 +387,16 @@ struct Pending {
 
 impl Producer {
     pub fn new(root: PathBuf, every: u64, epochs: (u64, u64)) -> Result<Self> {
+        // Every multiple of an `every` that the epoch length divides falls on
+        // the same offset in its epoch; when that is the closing road, none
+        // is wanted.
+        let (first, length) = epochs;
+        if every.is_multiple_of(length) && first % length == 1 % length {
+            return Err(format!(
+                "every multiple of {every} roads closes an epoch, so no snapshot would be written"
+            )
+            .into());
+        }
         fs::create_dir_all(root.join(OBJECTS_DIR))?;
         fs::create_dir_all(root.join(SNAPSHOTS_DIR))?;
         for entry in fs::read_dir(root.join(SNAPSHOTS_DIR))? {
@@ -512,10 +538,16 @@ fn prune_old_snapshots(snapshots_root: &Path, objects_root: &Path) -> Result<()>
     for entry in fs::read_dir(snapshots_root)? {
         let entry = entry?;
         let name = entry.file_name();
-        if let Some(s) = name.to_str() {
-            if s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit()) {
-                dirs.push(name);
-            }
+        let Some(s) = name.to_str() else { continue };
+        if s.len() != 20 || !s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        // An export publishes `manifest.id` last, so a directory without it
+        // is one that failed, and it does not count toward the snapshots kept.
+        if is_snapshot_dir(&entry.path()) {
+            dirs.push(name);
+        } else {
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
     dirs.sort();
@@ -524,33 +556,18 @@ fn prune_old_snapshots(snapshots_root: &Path, objects_root: &Path) -> Result<()>
         let _ = fs::remove_dir_all(snapshots_root.join(old));
     }
 
-    // Collect every object still referenced by kept snapshots, then GC the rest.
-    let mut live: HashSet<ObjectId> = HashSet::new();
-    for kept in &dirs[drop_count..] {
-        let id_path = snapshots_root.join(kept).join(MANIFEST_ID_FILE);
-        let Ok(hex_id) = fs::read_to_string(&id_path) else {
-            continue;
-        };
-        let Ok(raw_id) = hex::decode(hex_id.trim()) else {
-            continue;
-        };
-        let Ok(manifest_id): std::result::Result<ObjectId, _> = raw_id.try_into() else {
-            continue;
-        };
-        live.insert(manifest_id);
-        if let Ok(f) = File::open(object_path(objects_root, &manifest_id)) {
-            if let Ok(m_bytes) = decode_manifest(f) {
-                if let Ok(m) = Manifest::parse(&m_bytes) {
-                    for (_, _, r) in m.iter_refs() {
-                        live.insert(r.id);
-                    }
-                }
-            }
+    // Collect every object still referenced by kept snapshots, then GC the
+    // rest, unless a kept snapshot could not be read.
+    let kept = dirs[drop_count..]
+        .iter()
+        .map(|kept| snapshots_root.join(kept));
+    let live = match live_objects(objects_root, kept) {
+        Ok(live) => live,
+        Err(e) => {
+            tracing::warn!(error = %e, "not collecting chapter 04 objects");
+            return Ok(());
         }
-    }
-    if live.is_empty() {
-        return Ok(());
-    }
+    };
     for shard in fs::read_dir(objects_root)? {
         let shard_path = shard?.path();
         if !shard_path.is_dir() {
@@ -558,18 +575,44 @@ fn prune_old_snapshots(snapshots_root: &Path, objects_root: &Path) -> Result<()>
         }
         for obj in fs::read_dir(&shard_path)? {
             let obj_path = obj?.path();
-            if let Some(name) = obj_path.file_name().and_then(|n| n.to_str()) {
-                if let Ok(raw) = hex::decode(name) {
-                    if let Ok(id) = ObjectId::try_from(raw) {
-                        if !live.contains(&id) {
-                            let _ = fs::remove_file(&obj_path);
-                        }
-                    }
-                }
+            let Some(name) = obj_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            // Only this producer writes objects, so a temporary file is one a
+            // crashed write left.
+            let unused = name.ends_with(".tmp")
+                || hex::decode(name)
+                    .ok()
+                    .and_then(|raw| ObjectId::try_from(raw).ok())
+                    .is_some_and(|id| !live.contains(&id));
+            if unused {
+                let _ = fs::remove_file(&obj_path);
             }
         }
     }
     Ok(())
+}
+
+/// The manifests and chunks that the snapshots in `dirs` reference.
+fn live_objects(
+    objects_root: &Path,
+    dirs: impl Iterator<Item = PathBuf>,
+) -> Result<HashSet<ObjectId>> {
+    let mut live = HashSet::new();
+    for dir in dirs {
+        let hex_id = fs::read_to_string(dir.join(MANIFEST_ID_FILE))?;
+        let manifest_id: ObjectId = hex::decode(hex_id.trim())?
+            .try_into()
+            .map_err(|_| format!("{}: not a 32-byte manifest id", dir.display()))?;
+        let manifest = decode_manifest(File::open(object_path(objects_root, &manifest_id))?)?;
+        live.insert(manifest_id);
+        live.extend(
+            Manifest::parse(&manifest)?
+                .iter_refs()
+                .map(|(_, _, r)| r.id),
+        );
+    }
+    Ok(live)
 }
 
 #[cfg(test)]
@@ -844,6 +887,41 @@ mod tests {
         let untouched = Backend::Redb.open(&data3, keep).unwrap();
         assert!(!untouched.has_tip().unwrap());
         assert!(untouched.load().unwrap().is_none());
+    }
+
+    #[test]
+    fn producer_refuses_an_interval_that_only_hits_closing_roads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        assert!(Producer::new(root.clone(), 10, (1, 10)).is_err());
+        assert!(Producer::new(root.clone(), 20, (11, 10)).is_err());
+        assert!(Producer::new(root.clone(), 1, (5, 1)).is_err());
+        assert!(Producer::new(root.clone(), 5, (1, 10)).is_ok());
+        assert!(Producer::new(root, 10, (0, 10)).is_ok());
+    }
+
+    #[test]
+    fn pruning_skips_failed_exports_and_keeps_objects_of_unreadable_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let (snapshots, objects) = (dir.path().join(SNAPSHOTS_DIR), dir.path().join(OBJECTS_DIR));
+        for road in [1u64, 2] {
+            let snap = snapshots.join(format!("{road:020}"));
+            fs::create_dir_all(&snap).unwrap();
+            fs::write(snap.join(MANIFEST_ID_FILE), b"not hex").unwrap();
+        }
+        let failed = snapshots.join(format!("{:020}", 3));
+        fs::create_dir_all(&failed).unwrap();
+        fs::write(failed.join(PROOF_FILE), b"").unwrap();
+        let object = object_path(&objects, &[7; 32]);
+        fs::create_dir_all(object.parent().unwrap()).unwrap();
+        fs::write(&object, b"chunk").unwrap();
+
+        prune_old_snapshots(&snapshots, &objects).unwrap();
+
+        assert!(snapshots.join(format!("{:020}", 1)).exists());
+        assert!(snapshots.join(format!("{:020}", 2)).exists());
+        assert!(!failed.exists());
+        assert!(object.exists());
     }
 
     #[test]

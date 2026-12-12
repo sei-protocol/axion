@@ -15,7 +15,7 @@ Seth implements the Giga protocol of `sei-protocol/specs`: Autobahn consensus, c
 
 ## Deviations
 
-To follow giga-testnet-0, Seth runs a compatibility mode that differs from the specification. `crates/seth-giga/src/lib.rs` lists every deviation; each is deleted once sei-chain matches the specification.
+To follow a Giga network that sei-chain runs, Seth runs a compatibility mode that differs from the specification. `seth-follow` no longer follows giga-testnet-0, which started without an `evm_alloc` and relied on a 2^200 wei balance for every account with no state; only the parity harness, the bench and the executor tests still replay its roads. `crates/seth-giga/src/lib.rs` lists every deviation; each is deleted once sei-chain matches the specification.
 
 ## Open
 

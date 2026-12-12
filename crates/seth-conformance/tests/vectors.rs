@@ -1198,16 +1198,19 @@ fn check_node_config(case: &Value) -> Result<(), String> {
 
 fn check_genesis_alloc(case: &Value) -> Result<(), String> {
     let input = &case["input"];
-    let doc = match input.get("evm_alloc") {
-        Some(text) => format!(r#"{{"evm_alloc":{}}}"#, text.as_str().ok_or("evm_alloc")?),
-        None => "{}".into(),
+    let text = match input.get("evm_alloc") {
+        Some(text) => Some(text.as_str().ok_or("evm_alloc")?),
+        None => None,
     };
+    let absent = matches!(text, None | Some("null"));
+    let doc = text.map_or("{}".into(), |text| format!(r#"{{"evm_alloc":{text}}}"#));
     let height = json_u64(&input["initial_height"])?;
     let parsed = seth_giga::autobahn::Alloc::from_autobahn(doc.as_bytes(), height);
     let output = &case["output"];
     let alloc = match (parsed, output["valid"].as_bool().ok_or("valid missing")?) {
         (Ok(Some(alloc)), true) => alloc,
-        (Ok(None) | Err(_), false) => return Ok(()),
+        (Ok(None), false) if absent => return Ok(()),
+        (Err(_), false) if !absent => return Ok(()),
         (got, _) => return Err(format!("got {got:?}")),
     };
     let digest = format!("0x{}", hex::encode(alloc.digest()));

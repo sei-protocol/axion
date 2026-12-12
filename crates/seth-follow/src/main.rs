@@ -381,17 +381,19 @@ impl Chain {
         (sealed, next)
     }
 
-    /// Resumes the chain from the state `store` saved, if any.
-    fn resume(&mut self, store: &dyn Store) -> storage::Result<()> {
-        if let Some((next, checked, tip, computed, state)) = store.load()? {
-            let app_hash = hex::encode(tip.app_hash);
-            info!(road = next, checked, %app_hash, "resuming");
-            (self.next, self.checked, self.tip) = (next, checked, tip);
-            (self.computed, self.state, self.saved) = (computed, state, next - 1);
-            self.published.reset(&self.state, next);
-            self.head = store.road(next - 1)?.map(Arc::new);
-        }
-        Ok(())
+    /// Resumes the chain from the state `store` saved, if any, and tells
+    /// whether there was one.
+    fn resume(&mut self, store: &dyn Store) -> storage::Result<bool> {
+        let Some((next, checked, tip, computed, state)) = store.load()? else {
+            return Ok(false);
+        };
+        let app_hash = hex::encode(tip.app_hash);
+        info!(road = next, checked, %app_hash, "resuming");
+        (self.next, self.checked, self.tip) = (next, checked, tip);
+        (self.computed, self.state, self.saved) = (computed, state, next - 1);
+        self.published.reset(&self.state, next);
+        self.head = store.road(next - 1)?.map(Arc::new);
+        Ok(true)
     }
 
     /// Extends the chain with a road [`Chain::seal`] hashed on it.
@@ -2051,6 +2053,7 @@ async fn run() -> std::result::Result<(), String> {
         recoverer,
         saved_rows: SavedRows::default(),
     };
+    let mut resumed = false;
     if let Some(dir) = &data {
         let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
         fs::create_dir_all(dir).map_err(|e| at(&e))?;
@@ -2090,7 +2093,7 @@ async fn run() -> std::result::Result<(), String> {
             .check_committee(&followed, fresh)
             .map_err(|e| at(&e))?;
         chain.epochs = Registry::open(genesis, Some(dir)).map_err(|e| at(&e))?;
-        chain.resume(&*store).map_err(|e| at(&e))?;
+        resumed = chain.resume(&*store).map_err(|e| at(&e))?;
         chain.saved_rows = Arc::new(Mutex::new(chain.state.base().cloned()));
         chain.record_epochs().map_err(|e| at(&e))?;
         chain.saved_checked = chain.checked;
@@ -2116,9 +2119,9 @@ async fn run() -> std::result::Result<(), String> {
         }
         chain.store = Some(store);
     }
-    if !chain.state.is_empty() {
-        check_alloc_resume(&chain.state, &alloc)?;
-    } else if chain.next == first_road {
+    if resumed {
+        check_alloc_resume(&chain.state, &alloc, chain.next)?;
+    } else {
         check_alloc_start(&alloc, chain.next)?;
     }
     let seed = match &node_key {
@@ -2380,9 +2383,14 @@ fn check_alloc_start(alloc: &Alloc, next: u64) -> std::result::Result<(), String
     ))
 }
 
-/// Refuses to resume a state that did not start with `alloc`: its genesis
-/// alloc row is missing or holds another alloc's digest.
-fn check_alloc_resume(state: &FlatState, alloc: &Alloc) -> std::result::Result<(), String> {
+/// Refuses to resume a state that did not start with `alloc` at road `next`:
+/// its genesis alloc row holds another alloc's digest, or is missing although
+/// the alloc's road has executed.
+fn check_alloc_resume(
+    state: &FlatState,
+    alloc: &Alloc,
+    next: u64,
+) -> std::result::Result<(), String> {
     let key = flat::physical_key(CURSOR_STORE, GENESIS_ALLOC_KEY).1;
     let row = state
         .row(&key)
@@ -2390,8 +2398,10 @@ fn check_alloc_resume(state: &FlatState, alloc: &Alloc) -> std::result::Result<(
     let stored = row
         .as_deref()
         .and_then(|(_, value)| value.get(flat::value_header(0).len()..));
-    if stored == Some(alloc.digest().as_slice()) {
-        return Ok(());
+    match stored {
+        Some(digest) if digest == alloc.digest().as_slice() => return Ok(()),
+        None if next <= alloc.height => return Ok(()),
+        _ => {}
     }
     Err("the stored state did not start with this evm_alloc; \
          start a new chain from an empty --data directory"
@@ -3417,12 +3427,25 @@ mod tests {
             key: GENESIS_ALLOC_KEY.to_vec(),
             value: Some(value.to_vec()),
         };
-        assert!(check_alloc_resume(&state, &alloc).is_err());
+        assert!(check_alloc_resume(&state, &alloc, 1).is_ok());
+        assert!(check_alloc_resume(&state, &alloc, 2).is_err());
         state
             .apply_store(CURSOR_STORE, 1, &[write(&alloc.digest())])
             .unwrap();
-        assert!(check_alloc_resume(&state, &alloc).is_ok());
-        assert!(check_alloc_resume(&state, &other).is_err());
+        assert!(check_alloc_resume(&state, &other, 2).is_err());
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = RedbStore::open(temp.path(), Retention::ALL).unwrap();
+        let store: Arc<dyn Store> = Arc::new(store);
+        let mut saved = chain();
+        saved.state = state;
+        saved.store = Some(store.clone());
+        saved.save().unwrap();
+        let mut resumed = chain();
+        assert!(resumed.resume(&*store).unwrap());
+        assert!(resumed.state.is_empty());
+        assert!(check_alloc_resume(&resumed.state, &alloc, resumed.next).is_ok());
+        assert!(check_alloc_resume(&resumed.state, &other, resumed.next).is_err());
     }
 
     #[test]

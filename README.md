@@ -6,7 +6,7 @@ Seth is a Sei client written in Rust. It runs the EVM-only Giga protocol, as a f
 
 Seth is written from the [Sei specification](https://github.com/sei-protocol/specs), not from the [sei-chain source](https://github.com/sei-protocol/sei-chain). The specification's test vectors are Seth's conformance tests. A separate [parity harness](parity/README.md) runs the same blocks through Seth and sei-chain and reports every difference.
 
-To follow giga-testnet-0, Seth has a compatibility mode that copies sei-chain where sei-chain differs from the specification. The [list of giga-testnet-0 deviations](crates/seth-giga/src/lib.rs) names each one. The [project plan](docs/PLAN.md) shows what is done and what is still open.
+To follow a Giga network that sei-chain runs, Seth has a compatibility mode that copies sei-chain where sei-chain differs from the specification. The [list of deviations](crates/seth-giga/src/lib.rs) names each one. `seth-follow` no longer follows giga-testnet-0: that network started without an `evm_alloc` and gave every account with no state a balance of 2^200 wei, which Seth no longer does, so adding an `evm_alloc` does not make it followable. The [project plan](docs/PLAN.md) shows what is done and what is still open.
 
 ## Quick start
 

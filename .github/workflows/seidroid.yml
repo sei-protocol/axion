@@ -31,6 +31,7 @@ jobs:
     with:
       shadow: false
       approve-on-success: true
+      re-review-on-push: true
       allowed-bots: seidroid[bot]
       # Trial Hydrogen at medium thinking before it becomes the default, and
       # Terra and Astra as extra scouts.

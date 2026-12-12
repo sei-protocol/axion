@@ -27,7 +27,8 @@ use crate::cursor::{
 };
 use crate::epochs::{EpochError, EpochParams, EPOCH_KEY, EPOCH_STORE};
 
-/// The balance an account with no state reads as on giga-testnet-0.
+/// The balance an account with no state reads as on giga-testnet-0, which
+/// started without `evm_alloc`.
 pub fn missing_account_balance() -> U256 {
     U256::from(1) << 200
 }

@@ -30,3 +30,39 @@ fn bad_flags_say_what_is_wrong() {
         );
     }
 }
+
+#[test]
+fn refuses_a_committee_without_an_evm_alloc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let key = |prefix: &str| format!("{prefix}{}", "01".repeat(32));
+    let validators = format!(
+        r#"[{{"validator_key":"{}","node_key":"{}","address":"127.0.0.1:1"}}]"#,
+        key("validator:ed25519:public:"),
+        key("node:ed25519:public:"),
+    );
+    let genesis = dir.join("genesis.json");
+    std::fs::write(
+        &genesis,
+        r#"{"consensus_params":{"block":{"max_gas":"35000000"}}}"#,
+    )
+    .unwrap();
+    for (alloc, want) in [
+        ("", "sets no evm_alloc"),
+        (r#","evm_alloc":null"#, "sets no evm_alloc"),
+        (r#","evm_alloc":{}"#, "evm_alloc funds no account"),
+    ] {
+        let config = dir.join("autobahn.json");
+        let text = format!(r#"{{"evm_chain_id":713714{alloc},"validators":{validators}}}"#);
+        std::fs::write(&config, text).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_seth-follow"))
+            .arg(&config)
+            .arg("--genesis")
+            .arg(&genesis)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{alloc}");
+        assert!(stderr.contains(want), "{alloc}: {stderr}");
+    }
+}

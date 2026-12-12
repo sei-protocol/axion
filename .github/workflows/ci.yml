@@ -14,7 +14,9 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - name: Checkout seth
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Create specs read token
         id: specs-token
@@ -27,20 +29,22 @@ jobs:
           permission-contents: read
 
       - name: Checkout specs
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: sei-protocol/specs
-          ref: ed2000363ddd79b3599b3a4df43fbad00daf2895
+          ref: 528c598537216ed21434cee64752f85c52635e5e
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -59,6 +63,9 @@ jobs:
       - name: Run tests
         run: cargo nextest run --workspace
 
+      - name: Test in-memory snapshot seed import
+        run: cargo test -p seth-follow --lib --features fuzzing snapshot::tests::imports_the_fuzz_seed_in_memory -- --exact
+
       - name: Run doctests
         run: cargo test --workspace --doc
 
@@ -73,13 +80,17 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - name: Checkout seth
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test
           save-if: false
@@ -105,7 +116,7 @@ jobs:
               test(=node::tests::a_member_killed_mid_write_never_equivocates)
               | test(=node::tests::crash_matrix::members_killed_at_each_write_keep_their_votes)
               | test(=node::tests::crash_one::a_member_killed_while_the_others_finalise_catches_up)))
-            | (package(seth-follow) & binary(seth-follow) & (
+            | (package(seth-follow) & kind(lib) & (
               test(=store::tests::resumes_a_merge_after_a_crash)
               | test(=store::tests::catches_the_index_up_after_a_kill_before_indexing)
               | test(=store::tests::resumes_indexing_on_opening_after_a_crash)
@@ -118,13 +129,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout seth
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Run cargo-deny
-        uses: EmbarkStudios/cargo-deny-action@c3bbe7e4e3f7baeee1a3dd9aec0a3b2aded580fb # v2.1.1
+        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
 
       - name: Run cargo-deny on the fuzz lockfile
-        uses: EmbarkStudios/cargo-deny-action@c3bbe7e4e3f7baeee1a3dd9aec0a3b2aded580fb # v2.1.1
+        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           manifest-path: fuzz/Cargo.toml
           command: check advisories sources
@@ -134,15 +147,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout seth
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: nightly-2026-11-17
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -156,12 +171,17 @@ jobs:
           targets=$(cargo fuzz list)
           test -n "$targets"
           for target in $targets; do
-            cargo fuzz run "$target" -- -max_total_time=30
+            if [ "$target" = rpc_params ]; then
+              cargo fuzz run "$target" -- -max_total_time=30 \
+                -dict=dictionaries/rpc_params.dict
+            else
+              cargo fuzz run "$target" -- -max_total_time=30
+            fi
           done
 
       - name: Upload crash inputs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fuzz-artifacts
           path: fuzz/artifacts
@@ -173,7 +193,9 @@ jobs:
       SPECS_DIR: ${{ github.workspace }}/specs
     steps:
       - name: Checkout seth
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Create specs read token
         id: specs-token
@@ -186,20 +208,22 @@ jobs:
           permission-contents: read
 
       - name: Checkout specs
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: sei-protocol/specs
-          ref: ed2000363ddd79b3599b3a4df43fbad00daf2895
+          ref: 528c598537216ed21434cee64752f85c52635e5e
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: clippy
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 

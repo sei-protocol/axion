@@ -55,7 +55,7 @@ fn env() -> Env {
         time_nanos: TIMESTAMP * SECOND,
         gas_limit: 30_000_000,
         coinbase: Address::ZERO,
-        base_fee: 0,
+        base_fee: U256::ZERO,
         prevrandao: B256::ZERO,
         parent_hash: B256::ZERO,
         epoch: None,
@@ -363,6 +363,7 @@ fn execute(
         value: opts.value,
         read_only: opts.read_only,
         delegate_call: opts.delegate_call,
+        call_code: false,
         input,
         env,
     };

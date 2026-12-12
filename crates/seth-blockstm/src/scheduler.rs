@@ -100,6 +100,15 @@ impl Scheduler {
         self.decrease_cnt.fetch_add(1, SeqCst);
     }
 
+    /// Lowers `index` to `to` and, when it moved, tells `check_done` so it
+    /// cannot finish on the value it read before. The caller must still be
+    /// counted in `num_active`.
+    fn roll_back(&self, index: &AtomicUsize, to: usize) {
+        if lower(index, to) {
+            self.decrease_cnt.fetch_add(1, SeqCst);
+        }
+    }
+
     fn mark_executed_once(&self, tx: usize) {
         let word = tx / 64;
         let bit = 1u64 << (tx % 64);
@@ -142,8 +151,12 @@ impl Scheduler {
     }
 
     fn next_execution(&self) -> Option<Task> {
-        self.num_active.fetch_add(1, SeqCst);
         let words = self.ready_exec.len();
+        if self.min_exec_word.load(SeqCst) >= words {
+            self.check_done();
+            return None;
+        }
+        self.num_active.fetch_add(1, SeqCst);
         let mut w = self.min_exec_word.load(SeqCst);
         while w < words {
             loop {
@@ -167,7 +180,7 @@ impl Scheduler {
                 .is_ok()
                 && self.ready_exec[w].load(SeqCst) != 0
             {
-                lower(&self.min_exec_word, w);
+                self.roll_back(&self.min_exec_word, w);
             }
             w += 1;
         }
@@ -181,7 +194,7 @@ impl Scheduler {
         loop {
             let tx = self.validation_idx.fetch_add(1, SeqCst);
             if tx >= watermark {
-                lower(&self.validation_idx, watermark);
+                self.roll_back(&self.validation_idx, watermark);
                 self.num_active.fetch_sub(1, SeqCst);
                 return None;
             }
@@ -298,15 +311,16 @@ impl Scheduler {
 
 /// `fetch_min` that skips the read-modify-write when `index` is already at
 /// most `to`, so finished tasks stop pulling the index's cache line away from
-/// workers claiming tasks with `fetch_add`.
-fn lower(index: &AtomicUsize, to: usize) {
+/// workers claiming tasks with `fetch_add`. Returns whether `index` moved.
+fn lower(index: &AtomicUsize, to: usize) -> bool {
     let mut current = index.load(SeqCst);
     while current > to {
         match index.compare_exchange_weak(current, to, SeqCst, SeqCst) {
-            Ok(_) => return,
+            Ok(_) => return true,
             Err(actual) => current = actual,
         }
     }
+    false
 }
 
 #[cfg(test)]
@@ -316,10 +330,81 @@ mod tests {
     #[test]
     fn lower_only_decreases() {
         let index = AtomicUsize::new(5);
-        lower(&index, 7);
+        assert!(!lower(&index, 7));
         assert_eq!(index.load(SeqCst), 5);
-        lower(&index, 2);
+        assert!(lower(&index, 2));
         assert_eq!(index.load(SeqCst), 2);
+    }
+
+    fn mix(a: usize, b: usize) -> usize {
+        let mut x = (a as u64) << 32 ^ b as u64 ^ 0x9e37_79b9_7f4a_7c15;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (x ^ (x >> 31)) as usize
+    }
+
+    /// Drives `scheduler` as a worker would, with dependencies, new writes
+    /// and validation aborts drawn from `seed`, and records the highest
+    /// incarnation of each transaction that passed validation.
+    fn work(scheduler: &Scheduler, validated: &[AtomicUsize], seed: usize) {
+        let mut task = None;
+        while !scheduler.done() {
+            task = match task {
+                None => {
+                    let next = scheduler.next_task();
+                    if next.is_none() {
+                        std::thread::yield_now();
+                    }
+                    next
+                }
+                Some(Task::Execute(tx, incarnation)) => {
+                    let draw = mix(seed, tx << 8 | incarnation);
+                    if incarnation == 0
+                        && tx > 0
+                        && draw.is_multiple_of(3)
+                        && scheduler.add_dependency(tx, draw % tx)
+                    {
+                        None
+                    } else {
+                        scheduler.finish_execution(tx, incarnation, draw.is_multiple_of(2))
+                    }
+                }
+                Some(Task::Validate(tx, incarnation)) => {
+                    let draw = mix(seed ^ 1, tx << 8 | incarnation);
+                    let aborted = incarnation < 2
+                        && draw.is_multiple_of(4)
+                        && scheduler.try_validation_abort(tx, incarnation);
+                    if !aborted {
+                        validated[tx].fetch_max(incarnation + 1, SeqCst);
+                    }
+                    scheduler.finish_validation(tx, aborted)
+                }
+            };
+        }
+    }
+
+    #[test]
+    fn concurrent_workers_validate_every_final_incarnation() {
+        for seed in 0..300 {
+            let len = 1 + seed % 200;
+            let scheduler = Scheduler::new(len);
+            let validated: Vec<_> = (0..len).map(|_| AtomicUsize::new(0)).collect();
+            std::thread::scope(|scope| {
+                for worker in 0..8 {
+                    let (scheduler, validated) = (&scheduler, &validated);
+                    scope.spawn(move || work(scheduler, validated, seed << 4 | worker));
+                }
+            });
+            for (tx, validated) in validated.iter().enumerate() {
+                let (incarnation, status) = *scheduler.status(tx);
+                assert_eq!(status, Status::Executed, "seed {seed} tx {tx}");
+                assert_eq!(
+                    validated.load(SeqCst),
+                    incarnation + 1,
+                    "seed {seed} tx {tx}"
+                );
+            }
+        }
     }
 
     #[test]

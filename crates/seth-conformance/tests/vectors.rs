@@ -1199,7 +1199,7 @@ fn check_node_config(case: &Value) -> Result<(), String> {
 fn check_genesis_alloc(case: &Value) -> Result<(), String> {
     let input = &case["input"];
     let text = match input.get("evm_alloc") {
-        Some(text) => Some(text.as_str().ok_or("evm_alloc")?),
+        Some(text) => Some(text.as_str().ok_or("evm_alloc")?.trim()),
         None => None,
     };
     let absent = matches!(text, None | Some("null"));

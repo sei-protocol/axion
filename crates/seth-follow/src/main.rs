@@ -2384,8 +2384,8 @@ fn check_alloc_start(alloc: &Alloc, next: u64) -> std::result::Result<(), String
 }
 
 /// Refuses to resume a state that did not start with `alloc` at road `next`:
-/// its genesis alloc row holds another alloc's digest, or is missing although
-/// the alloc's road has executed.
+/// the genesis alloc row must hold `alloc`'s digest once the alloc's road has
+/// executed, and must be missing before it.
 fn check_alloc_resume(
     state: &FlatState,
     alloc: &Alloc,
@@ -2397,10 +2397,10 @@ fn check_alloc_resume(
         .map_err(|e| format!("read the genesis alloc row: {e}"))?;
     let stored = row
         .as_deref()
-        .and_then(|(_, value)| value.get(flat::value_header(0).len()..));
-    match stored {
-        Some(digest) if digest == alloc.digest().as_slice() => return Ok(()),
-        None if next <= alloc.height => return Ok(()),
+        .map(|(_, value)| value.get(flat::value_header(0).len()..));
+    match (stored, next > alloc.height) {
+        (Some(Some(digest)), true) if digest == alloc.digest().as_slice() => return Ok(()),
+        (None, false) => return Ok(()),
         _ => {}
     }
     Err("the stored state did not start with this evm_alloc; \
@@ -3433,6 +3433,10 @@ mod tests {
             .apply_store(CURSOR_STORE, 1, &[write(&alloc.digest())])
             .unwrap();
         assert!(check_alloc_resume(&state, &other, 2).is_err());
+        assert!(check_alloc_resume(&state, &alloc, 1).is_err());
+        let mut short = FlatState::new();
+        short.apply_store(CURSOR_STORE, 1, &[write(&[])]).unwrap();
+        assert!(check_alloc_resume(&short, &alloc, 1).is_err());
 
         let temp = tempfile::tempdir().unwrap();
         let store = RedbStore::open(temp.path(), Retention::ALL).unwrap();

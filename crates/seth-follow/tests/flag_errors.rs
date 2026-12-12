@@ -33,8 +33,8 @@ fn bad_flags_say_what_is_wrong() {
 
 #[test]
 fn refuses_a_committee_without_an_evm_alloc() {
-    let dir = std::env::temp_dir().join(format!("seth-no-alloc-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let key = |prefix: &str| format!("{prefix}{}", "01".repeat(32));
     let validators = format!(
         r#"[{{"validator_key":"{}","node_key":"{}","address":"127.0.0.1:1"}}]"#,
@@ -65,5 +65,4 @@ fn refuses_a_committee_without_an_evm_alloc() {
         assert!(!out.status.success(), "{alloc}");
         assert!(stderr.contains(want), "{alloc}: {stderr}");
     }
-    std::fs::remove_dir_all(&dir).unwrap();
 }

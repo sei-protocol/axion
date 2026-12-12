@@ -1576,6 +1576,19 @@ pub fn fuzz_params(data: &[u8]) {
                 let _ = u64_quantity(value);
             }
         }
+        let _ = call_gas_price(param);
+        if let Some(value) = param.get("accessList") {
+            let _ = access_list(value);
+        }
+        for field in ["value", "input", "data"] {
+            if let Some(value) = param.get(field) {
+                let _ = if field == "value" {
+                    u256(value).map(|_| ())
+                } else {
+                    bytes(value).map(|_| ())
+                };
+            }
+        }
     }
 }
 

@@ -10,8 +10,10 @@ cargo-fuzz = true
 [dependencies]
 arbitrary = { version = "=1.5.0", features = ["derive"] }
 libfuzzer-sys = "=0.4.10"
+hex = "=0.4.3"
 prost = "=0.13.5"
 seth-evm-tx = { path = "../crates/seth-evm-tx" }
+seth-follow = { path = "../crates/seth-follow", features = ["fuzzing"] }
 seth-p2p = { path = "../crates/seth-p2p" }
 seth-rpc = { path = "../crates/seth-rpc", features = ["fuzzing"] }
 seth-state-layout = { path = "../crates/seth-state-layout" }
@@ -59,6 +61,13 @@ bench = false
 [[bin]]
 name = "rpc_params"
 path = "fuzz_targets/rpc_params.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_archive"
+path = "fuzz_targets/snapshot_archive.rs"
 test = false
 doc = false
 bench = false

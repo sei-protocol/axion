@@ -744,6 +744,15 @@ pub(crate) mod tests {
         assert!(store.load().unwrap().is_some());
     }
 
+    #[cfg(feature = "fuzzing")]
+    #[test]
+    fn imports_the_fuzz_seed_in_memory() {
+        let seed = include_bytes!("../../../fuzz/corpus/snapshot_import/seed.tar.zst");
+        let (store, fresh) = restore(Backend::Memory, Path::new(""), seed).unwrap();
+        assert!(fresh);
+        assert!(store.load().unwrap().is_some());
+    }
+
     /// `dir` holds no state, and no restore waits to finish.
     fn assert_empty(backend: Backend, dir: &Path, name: &str) {
         assert!(!backend.importing(dir), "{name}");

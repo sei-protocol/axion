@@ -63,6 +63,9 @@ jobs:
       - name: Run tests
         run: cargo nextest run --workspace
 
+      - name: Test in-memory snapshot seed import
+        run: cargo test -p seth-follow --lib --features fuzzing snapshot::tests::imports_the_fuzz_seed_in_memory -- --exact
+
       - name: Run doctests
         run: cargo test --workspace --doc
 
@@ -169,7 +172,7 @@ jobs:
           test -n "$targets"
           for target in $targets; do
             if [ "$target" = rpc_params ]; then
-              cargo fuzz run "$target" --features rpc-params -- -max_total_time=30 \
+              cargo fuzz run "$target" -- -max_total_time=30 \
                 -dict=dictionaries/rpc_params.dict
             else
               cargo fuzz run "$target" -- -max_total_time=30

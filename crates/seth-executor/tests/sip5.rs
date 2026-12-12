@@ -1318,6 +1318,32 @@ fn one_signature_authorizes_a_whole_batch_and_nothing_less() {
 }
 
 #[test]
+fn a_member_that_names_another_batch_does_not_spoil_this_one() {
+    let mut chain = Chain::new();
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (me, other) = (address(&owner), address(&classical(2)));
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    let batch = pq_batch(me, &key, 1, 3, other);
+    // Unsigned, at a nonce the batch does not use, naming a longer batch
+    // with the same sender and first nonce.
+    let mut intruder = batch[1].clone();
+    intruder.fees.nonce = 4;
+    intruder.batch = Some(seth_sip5::tx::Batch {
+        first_nonce: 1,
+        count: 4,
+    });
+    let mut txs: Vec<_> = batch.iter().map(PqAuthTx::encode).collect();
+    txs.insert(1, intruder.encode());
+    assert_eq!(
+        ran(&txs, &chain.block(txs.clone())),
+        [true, false, true, true]
+    );
+}
+
+#[test]
 fn a_batch_is_authorized_from_the_height_its_chain_sets() {
     const EARLY: Option<&str> = Some(seth_evm_tx::BEFORE_BATCHES);
     let (owner, key) = (classical(1), pq(ML_DSA_87, 1));

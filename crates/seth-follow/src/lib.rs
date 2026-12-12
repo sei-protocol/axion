@@ -2519,11 +2519,11 @@ fn h_batch(autobahn: &[u8]) -> Result<Option<u64>> {
 /// SLH-DSA-SHA2-256s root key, and a `pq_hot_cert`, that key's certificate
 /// of the validator's hot key.
 fn install_hot_keys(config: &Value, validators: &[Value]) -> Result<()> {
-    let scheme = match config["pq_consensus"].as_str() {
-        None => return Ok(()),
-        Some("mldsa87") => Scheme::MlDsa87,
-        Some("mldsa65") => Scheme::MlDsa65,
-        Some(other) => return Err(invalid(format!("unknown pq_consensus {other}"))),
+    let scheme = match &config["pq_consensus"] {
+        Value::Null => return Ok(()),
+        Value::String(name) if name == "mldsa87" => Scheme::MlDsa87,
+        Value::String(name) if name == "mldsa65" => Scheme::MlDsa65,
+        other => return Err(invalid(format!("unknown pq_consensus {other}"))),
     };
     let mut keys = Vec::new();
     for v in validators {

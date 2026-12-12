@@ -522,13 +522,13 @@ pub fn batch_message(lead: &PqAuthTx, leaves: &[B256]) -> Option<B256> {
 
 /// Makes `txs`, one sender's calls with consecutive nonces, one batch that
 /// the signature `sign` makes over its message authorizes. Any signatures
-/// they had are dropped. `false` leaves them unchanged: `txs` is empty or
-/// longer than `MAX_BATCH`.
+/// they had are dropped. `false` leaves them unchanged: `txs` holds fewer
+/// than 2 or more than `MAX_BATCH`, which no batch can.
 pub fn sign_batch(txs: &mut [PqAuthTx], sign: impl FnOnce(&B256) -> Vec<u8>) -> bool {
     let (Some(first), Ok(count)) = (txs.first(), u16::try_from(txs.len())) else {
         return false;
     };
-    if count > MAX_BATCH {
+    if !(2..=MAX_BATCH).contains(&count) {
         return false;
     }
     let first_nonce = first.fees.nonce;
@@ -558,9 +558,18 @@ pub fn decode_batch(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
     let (&PQ_BATCH_TYPE, mut buf) = raw.split_first()? else {
         return None;
     };
-    let txs = Vec::<Bytes>::decode(&mut buf).ok()?;
-    let whole = buf.is_empty() && (2..=usize::from(MAX_BATCH)).contains(&txs.len());
-    whole.then(|| txs.into_iter().map(Vec::from).collect())
+    let header = alloy_rlp::Header::decode(&mut buf).ok()?;
+    if !header.list || header.payload_length != buf.len() {
+        return None;
+    }
+    let mut txs = Vec::new();
+    while !buf.is_empty() {
+        if txs.len() == usize::from(MAX_BATCH) {
+            return None;
+        }
+        txs.push(Vec::from(Bytes::decode(&mut buf).ok()?));
+    }
+    (txs.len() >= 2).then_some(txs)
 }
 
 impl SetPqKeyTx {
@@ -914,6 +923,19 @@ mod tests {
                 ]
             })
             .collect()
+    }
+
+    #[test]
+    fn a_batch_holds_2_to_max_batch_transactions() {
+        let raw = |n: usize| encode_batch(&vec![vec![0x02, 0x01]; n]);
+        assert_eq!(decode_batch(&raw(1)), None);
+        assert_eq!(decode_batch(&raw(2)).map(|txs| txs.len()), Some(2));
+        let most = usize::from(MAX_BATCH);
+        assert_eq!(decode_batch(&raw(most)).map(|txs| txs.len()), Some(most));
+        assert_eq!(decode_batch(&raw(most + 1)), None);
+        let mut trailing = raw(2);
+        trailing.push(0);
+        assert_eq!(decode_batch(&trailing), None);
     }
 
     #[test]

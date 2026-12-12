@@ -1211,16 +1211,18 @@ fn unauthorized(
     }
     // A batch whose every transaction is in the block is authorized as one,
     // wherever the block's order puts them; anything else on its own. A
-    // sender's transactions keep their nonce order.
-    let mut batches: HashMap<([u8; 20], u64), Vec<usize>> = HashMap::new();
+    // sender's transactions keep their nonce order. Members are grouped by
+    // the whole batch their signature names, so a member that names another
+    // count or algorithm forms its own group and cannot spoil this one.
+    let mut batches: HashMap<_, Vec<usize>> = HashMap::new();
     for (i, tx) in txs.iter().enumerate() {
-        if let Some(first) = seth_evm_tx::batch_of(tx) {
-            batches.entry((tx.sender, first)).or_default().push(i);
+        if let Some(batch) = seth_evm_tx::batch_identity(tx) {
+            batches.entry(batch).or_default().push(i);
         }
     }
     let mut units = Vec::with_capacity(txs.len());
     for (i, tx) in txs.iter().enumerate() {
-        match seth_evm_tx::batch_of(tx).map(|first| &batches[&(tx.sender, first)]) {
+        match seth_evm_tx::batch_identity(tx).map(|batch| &batches[&batch]) {
             None => units.push(vec![i]),
             Some(batch) if batch[0] == i => units.push(batch.clone()),
             Some(_) => {}

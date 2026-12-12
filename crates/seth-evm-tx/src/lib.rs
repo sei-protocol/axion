@@ -431,6 +431,18 @@ pub fn batch_of(tx: &DecodedTx) -> Option<u64> {
     }
 }
 
+/// The batch `tx` belongs to as its signature names it: sender, algorithm,
+/// first nonce and count, if it belongs to one.
+pub fn batch_identity(tx: &DecodedTx) -> Option<([u8; 20], u8, u64, u16)> {
+    match tx.pq.as_deref() {
+        Some(PqTx::Auth(auth)) => {
+            let batch = auth.batch?;
+            Some((tx.sender, auth.alg_id, batch.first_nonce, batch.count))
+        }
+        _ => None,
+    }
+}
+
 /// How many transactions at the start of `txs` are one whole batch: its
 /// first transaction and every one after it, in nonce order. Zero when
 /// `txs` starts with anything else, an incomplete batch included.

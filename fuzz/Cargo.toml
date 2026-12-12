@@ -8,13 +8,20 @@ edition = "2021"
 cargo-fuzz = true
 
 [dependencies]
+arbitrary = { version = "=1.5.0", features = ["derive"] }
 libfuzzer-sys = "=0.4.10"
+hex = "=0.4.3"
 prost = "=0.13.5"
 seth-evm-tx = { path = "../crates/seth-evm-tx" }
+seth-follow = { path = "../crates/seth-follow", features = ["fuzzing"] }
 seth-p2p = { path = "../crates/seth-p2p" }
+seth-rpc = { path = "../crates/seth-rpc", features = ["fuzzing"] }
 seth-state-layout = { path = "../crates/seth-state-layout" }
 seth-validator = { path = "../crates/seth-validator" }
+serde_json = "=1.0.157"
+tar = "=0.4.45"
 tokio = { version = "=1.53.3", features = ["io-util", "rt"] }
+zstd = "=0.13.4"
 
 [[bin]]
 name = "evm_tx_decode"
@@ -40,6 +47,34 @@ bench = false
 [[bin]]
 name = "snapshot_rows"
 path = "fuzz_targets/snapshot_rows.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "p2p_messages"
+path = "fuzz_targets/p2p_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rpc_params"
+path = "fuzz_targets/rpc_params.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_archive"
+path = "fuzz_targets/snapshot_archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_import"
+path = "fuzz_targets/snapshot_import.rs"
 test = false
 doc = false
 bench = false

@@ -6,27 +6,28 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::io::{Error, ErrorKind, Result};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use alloy_primitives::U256;
 use prost::Message;
 use seth_p2p::autobahn::{
     self, AppProposal, AppQc, Block, BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg,
-    FullCommitQc, Hash, LaneBlockPos, LaneId, LaneQc, PublicKey, Signature, SignedAppVote,
-    SignedBlock, Timestamp,
+    FullCommitQc, Hash, LaneBlockPos, LaneId, LaneQc, PublicKey, RoadBlockHeader, Signature,
+    SignedAppVote, SignedBlock, Timestamp,
 };
 use seth_p2p::follow::Epochs;
 use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
 use seth_p2p::mux::Mux;
 use seth_p2p::serve::{self, Routed, Votes};
 use seth_p2p::verify::{
-    app_vote_signer, block_header_hash, lane_range, lane_vote_signer, verify_app_qc, verify_block,
-    verify_commit_qc, verify_full_commit_qc, verify_lane_qc, verify_lane_vote, Committee, Epoch,
-    View,
+    app_vote_signer, block_header_hash, lane_range, lane_vote_signer, last_lane_qc, verify_app_qc,
+    verify_block, verify_commit_qc, verify_full_commit_qc, verify_lane_qc, verify_lane_vote,
+    Committee, Epoch, View,
 };
 use seth_p2p::{ed25519, serve::Validator};
 use seth_wal::{Log, Syncer};
@@ -280,8 +281,11 @@ pub struct Heard {
     pub messages: [u64; 5],
     /// When the last consensus message came.
     pub last: Option<Instant>,
-    /// Connections open with the peer, dialled by either side.
+    /// Outbound connections and the occupied inbound slot, if any.
     pub connections: u32,
+    inbound: Option<watch::Sender<()>>,
+    /// The gate shared by an inbound session and its replacements.
+    inbound_serving: Weak<tokio::sync::Mutex<()>>,
     /// Its signatures that failed lately.
     pub bad_signatures: BadSignatures,
 }
@@ -311,14 +315,28 @@ impl BadSignatures {
 }
 
 /// Closes a peer's connection in `Heard` when dropped.
-struct Connected<'a>(&'a Node, [u8; 32]);
+struct Connected<'a> {
+    node: &'a Node,
+    peer: [u8; 32],
+    inbound: Option<watch::Sender<()>>,
+}
 
 impl Drop for Connected<'_> {
     fn drop(&mut self) {
-        if let Some(h) = self.0.lock().heard.get_mut(&self.1) {
+        {
+            let mut state = self.node.lock();
+            let Some(h) = state.heard.get_mut(&self.peer) else {
+                return;
+            };
+            if let Some(cancel) = &self.inbound {
+                if !h.inbound.as_ref().is_some_and(|i| i.same_channel(cancel)) {
+                    return;
+                }
+                h.inbound = None;
+            }
             h.connections -= 1;
         }
-        self.0.changed.send_modify(|n| *n += 1);
+        self.node.changed.send_modify(|n| *n += 1);
     }
 }
 
@@ -781,8 +799,11 @@ fn take(c: &mut Consensus, m: ConsensusMsg) -> Option<seth_p2p::verify::Result<S
     })
 }
 
-fn voted(step: &Step) -> bool {
-    step.send.iter().any(|o| matches!(o, Out::Prepare(_)))
+fn voted_header(step: &Step) -> Option<&RoadBlockHeader> {
+    step.send.iter().find_map(|o| match o {
+        Out::Prepare(v) => v.msg.as_ref()?.header.as_ref(),
+        _ => None,
+    })
 }
 
 pub(crate) fn kind(m: &ConsensusMsg) -> usize {
@@ -1395,8 +1416,11 @@ impl Node {
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(epoch.committee.clone());
         log_entered(&epoch);
-        st.heard
-            .retain(|k, h| h.connections > 0 || epoch.committee.member(k).is_some());
+        st.heard.retain(|k, h| {
+            h.connections > 0
+                || h.inbound_serving.strong_count() > 0
+                || epoch.committee.member(k).is_some()
+        });
         st.epoch = epoch;
         if revote {
             self.revote(st);
@@ -1509,15 +1533,8 @@ impl Node {
         }
     }
 
-    /// Takes a CommitQC for `road`, in an epoch after the current one, once
-    /// that epoch's committee has verified it.
-    fn leap(&self, st: &mut State, road: u64, qc: CommitQc) -> Result<Option<Step>> {
-        let Some(epoch) = self.epochs.epoch(road) else {
-            return Ok(None);
-        };
-        if verify_commit_qc(&qc, &epoch).is_err() {
-            return Ok(None);
-        }
+    /// Enters a later epoch and applies a CommitQC already verified for it.
+    fn leap(&self, st: &mut State, epoch: Epoch, qc: CommitQc) -> Result<Option<Step>> {
         self.enter(st, epoch, None)?;
         Ok(st.consensus.on_commit_qc(qc).ok())
     }
@@ -1952,7 +1969,11 @@ impl Node {
             .member(&peer)
             .ok_or_else(|| other("peer is not in the committee"))?;
         self.lock().heard.entry(peer).or_default().connections += 1;
-        let _connected = Connected(&self, peer);
+        let _connected = Connected {
+            node: &self,
+            peer,
+            inbound: None,
+        };
         let r = tokio::try_join!(
             self.send_to(&mux),
             self.take_blocks(&mux, lane_id(&peer, member.joined), peer),
@@ -2295,7 +2316,19 @@ impl Node {
     fn take_commit_qc(&self, peer: [u8; 32], qc: CommitQc) -> Result<()> {
         let mut st = self.lock();
         let step = match road_of(&qc) {
-            Some(road) if road >= st.epoch.next_road => self.leap(&mut st, road, qc)?,
+            Some(road) if road >= st.epoch.next_road => {
+                let Some(epoch) = self.epochs.epoch(road) else {
+                    return Ok(());
+                };
+                match verify_commit_qc(&qc, &epoch) {
+                    Err(e) if e.is_bad_signature() => {
+                        self.refuse(&mut st, peer, Signed::CommitQc)?;
+                        None
+                    }
+                    Err(_) => None,
+                    Ok(_) => self.leap(&mut st, epoch, qc)?,
+                }
+            }
             _ => match st.consensus.on_commit_qc(qc) {
                 Ok(step) => Some(step),
                 Err(e) if e.is_bad_signature() => {
@@ -2517,11 +2550,16 @@ impl Node {
         // A message for a past view, or a bad one, changes nothing.
         match take(&mut st.consensus, msg.clone()) {
             Some(Ok(step)) => {
-                // A proposal voted for has had its LaneQCs verified.
-                if let (Some(Msg::Proposal(p)), true) = (&msg.t, voted(&step)) {
-                    for h in p.lane_qcs.iter().filter_map(LaneQc::header) {
-                        if let (Some(lane), Ok(hash)) = (lane_of(h), block_header_hash(h)) {
-                            st.tally.hear(lane, h, hash);
+                if let (Some(Msg::Proposal(p)), Some(header)) = (&msg.t, voted_header(&step)) {
+                    for m in st.epoch.committee.members() {
+                        let Ok((first, next, hash)) = lane_range(Some(header), (m.key, m.joined))
+                        else {
+                            continue;
+                        };
+                        if first < next {
+                            if let Some(h) = last_lane_qc(p, m).and_then(LaneQc::header) {
+                                st.tally.hear(m.key, h, hash);
+                            }
                         }
                     }
                 }
@@ -2619,9 +2657,47 @@ pub async fn serve_node(mux: &Mux, node: Arc<Node>) -> Result<()> {
 
 /// Serves the committee member `from` on a server mux.
 pub async fn serve(mux: &Mux, from: [u8; 32], node: Arc<Node>) -> Result<()> {
-    node.lock().heard.entry(from).or_default().connections += 1;
-    let _connected = Connected(&node, from);
-    let r = serve::serve_validator(mux, from, node.clone()).await;
+    serve_with_transport(mux, from, node, std::future::pending()).await
+}
+
+/// Serves a committee member and drives its transport for the same lifetime.
+pub async fn serve_with_transport(
+    mux: &Mux,
+    from: [u8; 32],
+    node: Arc<Node>,
+    transport: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let (cancel, mut cancelled) = watch::channel(());
+    let serving = {
+        let mut state = node.lock();
+        let heard = state.heard.entry(from).or_default();
+        if let Some(old) = heard.inbound.replace(cancel.clone()) {
+            let _ = old.send(());
+        } else {
+            heard.connections += 1;
+        }
+        heard.inbound_serving.upgrade().unwrap_or_else(|| {
+            let serving = Arc::new(tokio::sync::Mutex::new(()));
+            heard.inbound_serving = Arc::downgrade(&serving);
+            serving
+        })
+    };
+    let _connected = Connected {
+        node: &node,
+        peer: from,
+        inbound: Some(cancel),
+    };
+    let r = tokio::select! {
+        biased;
+        _ = cancelled.changed() => Ok(()),
+        r = async {
+            let _serving = serving.lock().await;
+            tokio::select! {
+                r = serve::serve_validator(mux, from, node.clone()) => r,
+                r = transport => r,
+            }
+        } => r,
+    };
     node.ended(r)
 }
 
@@ -3895,6 +3971,73 @@ mod tests {
         assert!(b.add(t + Duration::from_secs(2)));
     }
 
+    #[test]
+    fn retains_only_lane_headers_used_to_verify_the_proposal() {
+        let net = Net::new();
+        let nodes: Vec<_> = (0..4).map(|i| net.open(i)).collect();
+        let node = &nodes[0];
+        let leader_key = node.lock().consensus.leader();
+        let leader = nodes.iter().find(|n| n.key == leader_key).unwrap();
+        let header = lane_header(node);
+        let mut votes = nodes
+            .iter()
+            .map(|n| n.lock().lanes.vote(&header, 0).lane_vote.unwrap());
+        let first = votes.next().unwrap();
+        let qc = LaneQc {
+            vote: first.msg,
+            sigs: first
+                .sig
+                .into_iter()
+                .chain(votes.map(|v| v.sig.unwrap()))
+                .collect(),
+        };
+        let qcs = HashMap::from([(node.key, qc.clone())]);
+        let mut proposal = leader
+            .lock()
+            .consensus
+            .propose(SystemTime::now(), &qcs)
+            .unwrap()
+            .unwrap();
+
+        let extra = |lane, payload| {
+            let mut q = qc.clone();
+            let header = q.vote.as_mut().unwrap().header.as_mut().unwrap();
+            header.lane_id = Some(lane_id(&lane, 0));
+            header.payload_hash = Some(vec![payload; 32]);
+            q
+        };
+        let earlier = extra(node.key, 1);
+        let unused = extra(nodes[1].key, 2);
+        let outside = extra([99; 32], 3);
+        for q in [&earlier, &unused, &outside] {
+            proposal.lane_qcs.insert(0, q.clone());
+        }
+        let mut st = node.lock();
+        node.deliver(
+            &mut st,
+            leader_key,
+            ConsensusMsg {
+                t: Some(Msg::Proposal(proposal)),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            st.tally
+                .header(&node.key, 0, &block_header_hash(&header).unwrap()),
+            Some(&header)
+        );
+        for q in [&earlier, &unused, &outside] {
+            let h = q.header().unwrap();
+            let lane = lane_of(h).unwrap();
+            assert!(
+                st.tally
+                    .header(&lane, 0, &block_header_hash(h).unwrap())
+                    .is_none(),
+                "retained a header not checked by proposal verification"
+            );
+        }
+    }
+
     fn lane_header(n: &Node) -> BlockHeader {
         BlockHeader {
             lane_id: Some(lane_id(&n.key, 0)),
@@ -4069,6 +4212,42 @@ mod tests {
         let (classes, _) = bad_signatures(&n);
         assert_eq!(classes[Signed::LaneBlock as usize], 1);
         assert!(classes[Signed::CommitQc as usize] > BAD_SIGNATURES as u64);
+    }
+
+    #[tokio::test]
+    async fn counts_signature_failures_on_later_epoch_commit_qcs() {
+        use seth_p2p::autobahn::{CommitVote, RoadBlockHeader};
+
+        let net = Net::with_epochs(100);
+        let n = net.open(0);
+        let peer = ed25519::public(&net.seeds[1]);
+        let road = n.lock().epoch.next_road;
+        let epoch = n.epochs.epoch(road).unwrap();
+        let qc = CommitQc {
+            vote: Some(CommitVote {
+                header: Some(RoadBlockHeader {
+                    timestamp: Some(net.genesis.clone()),
+                    epoch_index: Some(epoch.index),
+                    index: Some(road),
+                    ..Default::default()
+                }),
+                view_number: Some(0),
+            }),
+            sigs: vec![Signature {
+                key: Some(PublicKey {
+                    ed25519: Some(peer.to_vec()),
+                }),
+                sig: Some(vec![0; 64]),
+            }],
+        };
+        assert!(verify_commit_qc(&qc, &epoch)
+            .unwrap_err()
+            .is_bad_signature());
+
+        n.take_commit_qc(peer, qc).unwrap();
+
+        assert_eq!(bad_signatures(&n).0[Signed::CommitQc as usize], 1);
+        assert_eq!(n.lock().epoch.next_road, road);
     }
 
     /// Votes for other epochs, from signers outside the committee, or found
@@ -4776,6 +4955,58 @@ mod tests {
             .collect();
         assert_eq!(heard[&[1; 32]], [0, 0, 0, 2, 0]);
         assert_eq!(heard[&[2; 32]], [0, 0, 0, 1, 0]);
+    }
+
+    #[tokio::test]
+    async fn replaces_inbound_connections_per_member() {
+        use std::cell::Cell;
+        use std::task::{Context, Poll, Waker};
+
+        let net = Net::new();
+        let node = net.open(0);
+        let from = ed25519::public(&net.seeds[1]);
+        let other = ed25519::public(&net.seeds[2]);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mux = Mux::new(server_config());
+        let (transport, mut closed) = oneshot::channel::<()>();
+        let mut first = Box::pin(serve_with_transport(&mux, from, node.clone(), async move {
+            let _transport = transport;
+            std::future::pending().await
+        }));
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+
+        let extra = Mux::new(server_config());
+        let next_started = Cell::new(false);
+        let mut next = Box::pin(serve_with_transport(&extra, from, node.clone(), async {
+            next_started.set(true);
+            std::future::pending().await
+        }));
+        let count = || {
+            node.heard()
+                .into_iter()
+                .find(|(key, _)| *key == from)
+                .unwrap()
+                .1
+                .connections
+        };
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        assert!(!next_started.get());
+        assert_eq!(count(), 1);
+        let another = Mux::new(server_config());
+        let separate_started = Cell::new(false);
+        let mut separate = Box::pin(serve_with_transport(&another, other, node.clone(), async {
+            separate_started.set(true);
+            std::future::pending().await
+        }));
+        assert!(separate.as_mut().poll(&mut cx).is_pending());
+        assert!(separate_started.get());
+        assert!(matches!(first.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        assert_eq!(closed.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        assert_eq!(count(), 1);
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        assert!(next_started.get());
+        drop(next);
+        assert_eq!(count(), 0);
     }
 
     #[test]

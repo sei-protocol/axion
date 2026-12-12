@@ -4607,6 +4607,7 @@ dependencies = [
  "seth-engine",
  "seth-evm-tx",
  "seth-executor",
+ "seth-state-layout",
  "tokio",
  "tower",
 ]

@@ -4,10 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+pq = ["dep:shake", "dep:slh-dsa", "dep:zeroize"]
+
 [dependencies]
-shake = "=0.1.0"
-slh-dsa = "=0.2.0"
-zeroize = "=1.9.0"
+shake = { optional = true, version = "=0.1.0" }
+slh-dsa = { optional = true, version = "=0.2.0" }
+zeroize = { optional = true, version = "=1.9.0" }
 
 [dev-dependencies]
 sha2.workspace = true

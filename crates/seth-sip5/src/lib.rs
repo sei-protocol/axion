@@ -1,3 +1,5 @@
+#![cfg(feature = "pq")]
+
 //! SIP-5: post-quantum account authorization. This crate holds what needs no
 //! execution engine: the constants, the three transaction encodings and
 //! their signing messages ([`tx`]), the registry's storage layout

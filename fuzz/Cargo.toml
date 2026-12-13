@@ -7,6 +7,9 @@ edition = "2021"
 [package.metadata]
 cargo-fuzz = true
 
+[features]
+pq = ["seth-follow/pq"]
+
 [dependencies]
 arbitrary = { version = "=1.5.0", features = ["derive"] }
 libfuzzer-sys = "=0.4.10"

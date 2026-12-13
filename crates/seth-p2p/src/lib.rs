@@ -7,10 +7,15 @@ pub mod ed25519;
 pub mod follow;
 pub mod giga;
 pub mod handshake;
+#[cfg(feature = "pq")]
+pub mod hot;
+#[cfg(not(feature = "pq"))]
+#[path = "classical.rs"]
 pub mod hot;
 pub mod mux;
 pub mod secret;
 pub mod serve;
 pub mod tcp;
+#[cfg(feature = "pq")]
 pub mod tls;
 pub mod verify;

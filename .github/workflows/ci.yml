@@ -8,6 +8,17 @@ on:
 
 jobs:
   check:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: check
+            features: ''
+            lint: ''
+          - name: check-pq
+            features: '--features pq'
+            lint: '--all-features'
     runs-on: ubuntu-latest
     env:
       SPECS_DIR: ${{ github.workspace }}/specs
@@ -37,7 +48,7 @@ jobs:
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false
 
-      # Advance chapter 03 without changing the consensus or state sync vectors.
+      # Advance execution without changing the consensus or state sync vectors.
       - name: Checkout state transition vectors
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -47,8 +58,8 @@ jobs:
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false
 
-      - name: Update chapter 03 vectors
-        run: cp transition/vectors/03-*.json specs/vectors/
+      - name: Update chapter 03 and SIP-5 block vectors
+        run: cp transition/vectors/03-*.json transition/vectors/05-pq-blocks.json specs/vectors/
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -59,7 +70,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: test
+          shared-key: test-${{ matrix.name }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
@@ -70,24 +81,34 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Check classical node dependencies
+        if: matrix.name == 'check'
+        run: |
+          cargo tree --locked -e normal -p seth-follow -p seth-node --prefix none > dependencies.txt
+          if grep -E '^seth-(pq|sip5|slh) ' dependencies.txt; then
+            exit 1
+          fi
+
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets ${{ matrix.lint }} -- -D warnings
 
       - name: Run tests
-        run: cargo nextest run --workspace
+        run: cargo nextest run --workspace ${{ matrix.features }}
 
       - name: Test in-memory snapshot seed import
+        if: matrix.name == 'check'
         run: cargo test -p seth-follow --lib --features fuzzing snapshot::tests::imports_the_fuzz_seed_in_memory -- --exact
 
       # An optimized build once refused every signature that a debug build took.
       - name: Run the signature tests optimized
-        run: cargo nextest run --release -p seth-pq
+        if: matrix.name == 'check-pq'
+        run: cargo nextest run --release -p seth-pq --features pq
 
       - name: Run doctests
-        run: cargo test --workspace --doc
+        run: cargo test --workspace --doc ${{ matrix.features }}
 
       - name: Run conformance
-        run: scripts/conformance.sh
+        run: scripts/conformance.sh ${{ matrix.features }}
 
   # Runs the ignored crash tests, each in its own process as nextest runs every
   # test, so a child forked by one never holds another's file locks.
@@ -189,10 +210,10 @@ jobs:
           test -n "$targets"
           for target in $targets; do
             if [ "$target" = rpc_params ]; then
-              cargo fuzz run "$target" -- -max_total_time=30 \
+              cargo fuzz run "$target" --features pq -- -max_total_time=30 \
                 -dict=dictionaries/rpc_params.dict
             else
-              cargo fuzz run "$target" -- -max_total_time=30
+              cargo fuzz run "$target" --features pq -- -max_total_time=30
             fi
           done
 

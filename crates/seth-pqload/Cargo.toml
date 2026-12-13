@@ -4,22 +4,47 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+pq = [
+    "seth-evm-tx/pq",
+    "seth-p2p/pq",
+    "dep:alloy-consensus",
+    "dep:alloy-eips",
+    "dep:alloy-primitives",
+    "dep:base64",
+    "dep:hex",
+    "dep:jsonrpsee",
+    "dep:k256",
+    "dep:rayon",
+    "dep:serde_json",
+    "dep:seth-evm-tx",
+    "dep:seth-p2p",
+    "dep:seth-pq",
+    "dep:seth-sip5",
+    "dep:sha2",
+    "dep:tokio",
+]
+
 [dependencies]
-alloy-consensus.workspace = true
-alloy-eips.workspace = true
-alloy-primitives.workspace = true
-base64 = "=0.22.1"
-hex.workspace = true
-jsonrpsee = { workspace = true, features = ["http-client"] }
-k256.workspace = true
-rayon.workspace = true
-serde_json.workspace = true
-seth-evm-tx = { path = "../seth-evm-tx" }
-seth-p2p = { path = "../seth-p2p" }
-seth-pq = { path = "../seth-pq" }
-seth-sip5 = { path = "../seth-sip5" }
-sha2.workspace = true
-tokio.workspace = true
+alloy-consensus = { optional = true, workspace = true }
+alloy-eips = { optional = true, workspace = true }
+alloy-primitives = { optional = true, workspace = true }
+base64 = { optional = true, version = "=0.22.1" }
+hex = { optional = true, workspace = true }
+jsonrpsee = { optional = true, workspace = true, features = ["http-client"] }
+k256 = { optional = true, workspace = true }
+rayon = { optional = true, workspace = true }
+serde_json = { optional = true, workspace = true }
+seth-evm-tx = { optional = true, path = "../seth-evm-tx" }
+seth-p2p = { optional = true, path = "../seth-p2p" }
+seth-pq = { optional = true, path = "../seth-pq", features = ["pq"] }
+seth-sip5 = { optional = true, path = "../seth-sip5", features = ["pq"] }
+sha2 = { optional = true, workspace = true }
+tokio = { optional = true, workspace = true }
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "seth-pqload"
+required-features = ["pq"]

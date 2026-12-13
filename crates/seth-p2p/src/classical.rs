@@ -1,0 +1,23 @@
+//! Committee signatures when only Ed25519 is compiled.
+use crate::{ed25519, verify::TAG};
+
+pub const fn enabled() -> bool {
+    false
+}
+
+pub fn sign_tagged(seed: &[u8; 32], tag: &[u8], msg: &[u8]) -> Vec<u8> {
+    ed25519::sign(seed, Some(tag), msg).to_vec()
+}
+
+pub fn sign(seed: &[u8; 32], msg: &[u8]) -> Vec<u8> {
+    sign_tagged(seed, TAG, msg)
+}
+
+pub fn verify_tagged(validator: &[u8; 32], tag: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    sig.try_into()
+        .is_ok_and(|sig| ed25519::verify(validator, Some(tag), msg, sig))
+}
+
+pub fn verify(validator: &[u8; 32], msg: &[u8], sig: &[u8]) -> bool {
+    verify_tagged(validator, TAG, msg, sig)
+}

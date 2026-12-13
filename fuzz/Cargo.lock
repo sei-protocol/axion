@@ -4728,6 +4728,7 @@ dependencies = [
  "seth-rpc",
  "seth-sip5",
  "seth-state-layout",
+ "seth-state-sync",
  "seth-validator",
  "seth-wal",
  "tar",
@@ -4869,6 +4870,20 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "seth-state-sync"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "prost",
+ "rayon",
+ "seth-giga",
+ "seth-lthash",
+ "seth-p2p",
+ "seth-state-layout",
+ "zstd",
 ]
 
 [[package]]

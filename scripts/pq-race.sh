@@ -68,7 +68,7 @@ chain=PQRACE
 
 mkdir -p "$work/results"
 cd "$root"
-cargo build --release --locked -p seth-follow -p seth-pqload
+cargo build --release --locked --features pq -p seth-follow -p seth-pqload
 load=$root/target/release/seth-pqload
 
 stop() {

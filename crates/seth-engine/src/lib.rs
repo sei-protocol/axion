@@ -43,6 +43,7 @@ use seth_evm_tx::DecodedTx;
 pub mod evm2;
 mod hooks;
 mod natives;
+#[cfg(feature = "pq")]
 pub mod pq;
 mod provider;
 
@@ -815,6 +816,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "pq")]
     fn a_sip5_surcharge_is_checked_as_the_gas_the_engines_charge_for_it() {
         let env = Env {
             chain_id: 1,

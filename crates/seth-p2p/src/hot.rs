@@ -153,6 +153,10 @@ pub fn install(scheme: Scheme, keys: impl IntoIterator<Item = ([u8; 32], Public)
     *HOT.write().unwrap_or_else(PoisonError::into_inner) = Some(Hot { scheme, keys });
 }
 
+pub fn enabled() -> bool {
+    scheme().is_some()
+}
+
 /// The scheme committee members sign with, if it is post-quantum.
 pub fn scheme() -> Option<Scheme> {
     let hot = HOT.read().unwrap_or_else(PoisonError::into_inner);

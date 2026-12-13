@@ -10,6 +10,7 @@ alloy-primitives.workspace = true
 evm2.workspace = true
 revm.workspace = true
 seth-evm-tx = { path = "../seth-evm-tx" }
+seth-sip5 = { path = "../seth-sip5" }
 
 [lints]
 workspace = true

@@ -155,169 +155,196 @@ pub fn verify_manifest_and_chunks<C: AsRef<[u8]> + Sync>(
         params,
     )?;
 
-    let expected_chunks = manifest.chunk_count();
-    if chunks.len() != expected_chunks {
+    let jobs = chunk_jobs(&manifest);
+    if chunks.len() != jobs.len() {
         return Err(Error::new(
             Step::C1,
             format!(
-                "got {} chunks, manifest references {expected_chunks}",
-                chunks.len()
+                "got {} chunks, manifest references {}",
+                chunks.len(),
+                jobs.len()
             ),
         ));
     }
 
-    // Flatten chunk verification jobs in canonical order so we can verify in
-    // parallel and still report the earliest chunk failure deterministically.
-    struct Job<'a> {
-        db: Database,
-        chunk_ref: &'a ChunkRef,
-        prev_len: Option<usize>,
-        next_first_key: Option<&'a [u8]>,
-        bytes: &'a [u8],
-    }
+    let results: Vec<Result<ChunkOutcome, Error>> = jobs
+        .par_iter()
+        .zip(chunks)
+        .map(|(job, bytes)| verify_chunk(job, bytes.as_ref(), params))
+        .collect();
 
-    let mut jobs = Vec::with_capacity(expected_chunks);
-    let mut flat_idx = 0usize;
+    // Combine in canonical order so any error reported is the earliest chunk's error.
+    let mut tally = ChunkTally::default();
+    for outcome in results {
+        tally.add(outcome?);
+    }
+    tally.finish(manifest, app_data, certified_app_hash)
+}
+
+/// What the checks of one chunk need from its manifest (chapter 04 §4.5).
+#[derive(Debug, Clone, Copy)]
+pub struct ChunkJob<'m> {
+    pub db: Database,
+    pub chunk_ref: &'m ChunkRef,
+    prev_len: Option<usize>,
+    next_first_key: Option<&'m [u8]>,
+}
+
+/// The chunks that `manifest` references, in canonical order.
+pub fn chunk_jobs(manifest: &Manifest) -> Vec<ChunkJob<'_>> {
+    let mut jobs = Vec::with_capacity(manifest.chunk_count());
     for (&db, refs) in DATABASES.iter().zip(manifest.sections.iter()) {
         for (j, chunk_ref) in refs.iter().enumerate() {
-            jobs.push(Job {
+            jobs.push(ChunkJob {
                 db,
                 chunk_ref,
                 prev_len: j.checked_sub(1).map(|p| refs[p].length as usize),
                 next_first_key: refs.get(j + 1).map(|r| r.first_key.as_slice()),
-                bytes: chunks[flat_idx].as_ref(),
             });
-            flat_idx += 1;
         }
     }
+    jobs
+}
 
-    struct ChunkOutcome {
-        lthash: LtHash,
-        cursor_row: Option<Vec<u8>>,
-        epoch_registry_row: Option<Vec<u8>>,
-    }
+/// What steps C1..C5 found in one chunk.
+#[derive(Debug)]
+pub struct ChunkOutcome {
+    lthash: LtHash,
+    cursor_row: Option<Vec<u8>>,
+    epoch_registry_row: Option<Vec<u8>>,
+}
 
-    let results: Vec<Result<ChunkOutcome, Error>> = jobs
-        .par_iter()
-        .map(|job| {
-            // C1. Byte length and Blake3-256 id.
-            if job.bytes.len() != job.chunk_ref.length as usize
-                || object_id(job.bytes) != job.chunk_ref.id
-            {
-                return Err(Error::new(
-                    Step::C1,
-                    "chunk bytes do not match manifest length or id",
-                ));
-            }
-
-            // C2. Row framing.
-            let rows = parse_chunk_rows(job.bytes)?;
-
-            // C3. First key matches ref, strictly ascending keys, last key < next chunk's first key.
-            if rows[0].key != job.chunk_ref.first_key.as_slice() {
-                return Err(Error::new(
-                    Step::C3,
-                    "chunk first row key does not match manifest first_key",
-                ));
-            }
-            for pair in rows.windows(2) {
-                if pair[0].key >= pair[1].key {
-                    return Err(Error::new(
-                        Step::C3,
-                        "chunk rows are not in strictly ascending key order",
-                    ));
-                }
-            }
-            if let Some(next_first) = job.next_first_key {
-                if rows.last().expect("non-empty chunk").key >= next_first {
-                    return Err(Error::new(
-                        Step::C3,
-                        "chunk last row key is not less than next chunk first_key",
-                    ));
-                }
-            }
-
-            // C4. Every row belongs to this database (and not `_meta/`).
-            for row in &rows {
-                if database_of(row.key) != Some(job.db) {
-                    return Err(Error::new(
-                        Step::C4,
-                        "chunk contains row from another database or _meta/",
-                    ));
-                }
-            }
-
-            // C5. Boundary-key and chunk-cut validity.
-            for row in &rows[1..] {
-                if row.offset >= params.min_chunk && is_boundary(row.key, params.boundary_bits) {
-                    return Err(Error::new(
-                        Step::C5,
-                        "boundary key at or after min_chunk inside a chunk",
-                    ));
-                }
-            }
-            if let Some(prev_len) = job.prev_len {
-                let first_len = rows.get(1).map_or(job.bytes.len(), |r| r.offset);
-                let cut_by_boundary =
-                    prev_len >= params.min_chunk && is_boundary(rows[0].key, params.boundary_bits);
-                let cut_by_size = prev_len.saturating_add(first_len) > params.max_chunk;
-                if !cut_by_boundary && !cut_by_size {
-                    return Err(Error::new(Step::C5, "chunk cut where no cut is due"));
-                }
-            }
-
-            let mut acc = LtHash::new();
-            let mut cursor_row = None;
-            let mut epoch_registry_row = None;
-            for row in &rows {
-                acc.add(&framed_entry_hash(row.framed));
-                if job.db == Database::Misc {
-                    if row.key == CURSOR_PHYSICAL_KEY {
-                        cursor_row = Some(row.value.to_vec());
-                    } else if row.key == EPOCH_REGISTRY_PHYSICAL_KEY {
-                        epoch_registry_row = Some(row.value.to_vec());
-                    }
-                }
-            }
-            Ok(ChunkOutcome {
-                lthash: acc,
-                cursor_row,
-                epoch_registry_row,
-            })
-        })
-        .collect();
-
-    // Combine in canonical order so any error reported is the earliest chunk's error.
-    let mut lattice = LtHash::new();
-    let mut cursor_row = None;
-    let mut epoch_registry_row = None;
-    for outcome in results {
-        let outcome = outcome?;
-        lattice.merge(&outcome.lthash);
-        if outcome.cursor_row.is_some() {
-            cursor_row = outcome.cursor_row;
-        }
-        if outcome.epoch_registry_row.is_some() {
-            epoch_registry_row = outcome.epoch_registry_row;
-        }
-    }
-
-    // F1. LtHash checksum equals state_hash in data(S).
-    if lattice.checksum() != app_data.state_hash {
+/// Runs steps C1..C5 on `bytes`, the chunk of `job`, and hashes its rows.
+pub fn verify_chunk(
+    job: &ChunkJob<'_>,
+    bytes: &[u8],
+    params: &Params,
+) -> Result<ChunkOutcome, Error> {
+    // C1. Byte length and Blake3-256 id.
+    if bytes.len() != job.chunk_ref.length as usize || object_id(bytes) != job.chunk_ref.id {
         return Err(Error::new(
-            Step::F1,
-            "LtHash checksum of snapshot rows does not match manifest state_hash",
+            Step::C1,
+            "chunk bytes do not match manifest length or id",
         ));
     }
 
-    Ok(VerifiedSnapshot {
-        manifest,
-        app_data,
-        app_hash: certified_app_hash,
-        lattice,
-        cursor_row,
-        epoch_registry_row,
-    })
+    // C2. Row framing.
+    let rows = parse_chunk_rows(bytes)?;
+
+    // C3. First key matches ref, strictly ascending keys, last key < next chunk's first key.
+    if rows[0].key != job.chunk_ref.first_key.as_slice() {
+        return Err(Error::new(
+            Step::C3,
+            "chunk first row key does not match manifest first_key",
+        ));
+    }
+    for pair in rows.windows(2) {
+        if pair[0].key >= pair[1].key {
+            return Err(Error::new(
+                Step::C3,
+                "chunk rows are not in strictly ascending key order",
+            ));
+        }
+    }
+    if let Some(next_first) = job.next_first_key {
+        if rows.last().expect("non-empty chunk").key >= next_first {
+            return Err(Error::new(
+                Step::C3,
+                "chunk last row key is not less than next chunk first_key",
+            ));
+        }
+    }
+
+    // C4. Every row belongs to this database (and not `_meta/`).
+    for row in &rows {
+        if database_of(row.key) != Some(job.db) {
+            return Err(Error::new(
+                Step::C4,
+                "chunk contains row from another database or _meta/",
+            ));
+        }
+    }
+
+    // C5. Boundary-key and chunk-cut validity.
+    for row in &rows[1..] {
+        if row.offset >= params.min_chunk && is_boundary(row.key, params.boundary_bits) {
+            return Err(Error::new(
+                Step::C5,
+                "boundary key at or after min_chunk inside a chunk",
+            ));
+        }
+    }
+    if let Some(prev_len) = job.prev_len {
+        let first_len = rows.get(1).map_or(bytes.len(), |r| r.offset);
+        let cut_by_boundary =
+            prev_len >= params.min_chunk && is_boundary(rows[0].key, params.boundary_bits);
+        let cut_by_size = prev_len.saturating_add(first_len) > params.max_chunk;
+        if !cut_by_boundary && !cut_by_size {
+            return Err(Error::new(Step::C5, "chunk cut where no cut is due"));
+        }
+    }
+
+    let mut outcome = ChunkOutcome {
+        lthash: LtHash::new(),
+        cursor_row: None,
+        epoch_registry_row: None,
+    };
+    for row in &rows {
+        outcome.lthash.add(&framed_entry_hash(row.framed));
+        if job.db == Database::Misc {
+            if row.key == CURSOR_PHYSICAL_KEY {
+                outcome.cursor_row = Some(row.value.to_vec());
+            } else if row.key == EPOCH_REGISTRY_PHYSICAL_KEY {
+                outcome.epoch_registry_row = Some(row.value.to_vec());
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+/// Folds the outcomes of every chunk, in canonical order, into a verified
+/// snapshot.
+#[derive(Debug, Default)]
+pub struct ChunkTally {
+    lattice: LtHash,
+    cursor_row: Option<Vec<u8>>,
+    epoch_registry_row: Option<Vec<u8>>,
+}
+
+impl ChunkTally {
+    pub fn add(&mut self, outcome: ChunkOutcome) {
+        self.lattice.merge(&outcome.lthash);
+        if outcome.cursor_row.is_some() {
+            self.cursor_row = outcome.cursor_row;
+        }
+        if outcome.epoch_registry_row.is_some() {
+            self.epoch_registry_row = outcome.epoch_registry_row;
+        }
+    }
+
+    /// Runs step F1 once every chunk of `manifest` was added.
+    pub fn finish(
+        self,
+        manifest: Manifest,
+        app_data: AppHashData,
+        certified_app_hash: Hash,
+    ) -> Result<VerifiedSnapshot, Error> {
+        // F1. LtHash checksum equals state_hash in data(S).
+        if self.lattice.checksum() != app_data.state_hash {
+            return Err(Error::new(
+                Step::F1,
+                "LtHash checksum of snapshot rows does not match manifest state_hash",
+            ));
+        }
+        Ok(VerifiedSnapshot {
+            manifest,
+            app_data,
+            app_hash: certified_app_hash,
+            lattice: self.lattice,
+            cursor_row: self.cursor_row,
+            epoch_registry_row: self.epoch_registry_row,
+        })
+    }
 }
 
 /// Runs the complete chapter 04 §4.4 + §4.5 import verification against `anchor`.
@@ -337,15 +364,7 @@ pub fn verify_full_import<C: AsRef<[u8]> + Sync>(
     params: &Params,
 ) -> Result<VerifiedImport, Error> {
     anchor.check_age(now_secs)?;
-
-    let (certified_app_hash, pre_verified_proof) = match anchor {
-        TrustAnchor::EpochRegistry { epochs, .. } => {
-            let vp = verify_proof(proof, epochs, road, None)?;
-            (vp.app_hash, Some(vp))
-        }
-        TrustAnchor::AppHash(h) => (*h, None),
-    };
-
+    let (certified_app_hash, proved) = certify(anchor, proof, road)?;
     let snapshot = verify_manifest_and_chunks(
         manifest_bytes,
         manifest_id,
@@ -355,7 +374,36 @@ pub fn verify_full_import<C: AsRef<[u8]> + Sync>(
         certified_app_hash,
         params,
     )?;
+    verify_anchor(anchor, proof, proved, snapshot, road)
+}
 
+/// The application hash that `anchor` certifies for `road`: the one `proof`
+/// proves under an epoch-registry anchor (steps R, P1..P6), with its proof,
+/// or the anchor itself.
+pub fn certify(
+    anchor: &TrustAnchor,
+    proof: &StateSyncProof,
+    road: u64,
+) -> Result<(Hash, Option<VerifiedProof>), Error> {
+    match anchor {
+        TrustAnchor::EpochRegistry { epochs, .. } => {
+            let proved = verify_proof(proof, epochs, road, None)?;
+            Ok((proved.app_hash, Some(proved)))
+        }
+        TrustAnchor::AppHash(h) => Ok((*h, None)),
+    }
+}
+
+/// Runs steps A1..A3 on a verified `snapshot`, after verifying `proof`
+/// against its epoch registry row when [`certify`] did not.
+pub fn verify_anchor(
+    anchor: &TrustAnchor,
+    proof: &StateSyncProof,
+    proved: Option<VerifiedProof>,
+    snapshot: VerifiedSnapshot,
+    road: u64,
+) -> Result<VerifiedImport, Error> {
+    let certified_app_hash = snapshot.app_hash;
     let row_epochs: Vec<epochs::Epoch> = match snapshot
         .epoch_registry_row
         .as_deref()
@@ -365,7 +413,7 @@ pub fn verify_full_import<C: AsRef<[u8]> + Sync>(
         _ => Vec::new(),
     };
 
-    let verified_proof = match pre_verified_proof {
+    let verified_proof = match proved {
         Some(vp) => vp,
         None => verify_proof(proof, &row_epochs, road, Some(certified_app_hash))?,
     };

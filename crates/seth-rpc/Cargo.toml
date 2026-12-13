@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+fuzzing = []
+
 [dependencies]
 alloy-primitives.workspace = true
 bytes.workspace = true
@@ -17,8 +20,12 @@ serde_json.workspace = true
 seth-engine = { path = "../seth-engine" }
 seth-evm-tx = { path = "../seth-evm-tx" }
 seth-executor = { path = "../seth-executor" }
+seth-sip5 = { path = "../seth-sip5" }
 tokio.workspace = true
 tower.workspace = true
+
+[dev-dependencies]
+seth-state-layout = { path = "../seth-state-layout" }
 
 [lints]
 workspace = true

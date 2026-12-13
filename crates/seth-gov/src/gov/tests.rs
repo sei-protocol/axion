@@ -257,7 +257,7 @@ impl Chain {
             time_nanos: self.time_nanos(),
             gas_limit: 30_000_000,
             coinbase: Address::ZERO,
-            base_fee: 0,
+            base_fee: U256::ZERO,
             prevrandao: B256::ZERO,
             parent_hash: B256::ZERO,
             epoch: None,
@@ -275,7 +275,9 @@ impl Chain {
             value: U256::from(value),
             read_only: false,
             delegate_call: false,
+            call_code: false,
             input,
+            registry_tx: false,
             env: &env,
         };
         self.state.add_balance(ADDRESS, U256::from(value));
@@ -532,6 +534,71 @@ fn a_passed_upgrade_is_scheduled() {
 }
 
 #[test]
+fn upgrade_name_validation_rejects_non_ascii_bytes() {
+    let raw = vec![0xff; 4];
+    let converted = content::plan(&UpgradePlan {
+        name: raw.into(),
+        height: 1,
+        info: Vec::new().into(),
+    });
+    assert_eq!(
+        converted,
+        Err("upgrade name may hold only ASCII letters, digits, '.', '+' and '-'".to_owned())
+    );
+}
+
+#[test]
+fn upgrade_name_length_uses_abi_bytes() {
+    let mut chain = Chain::new();
+    for (size, reason) in [
+        (
+            4,
+            "upgrade name may hold only ASCII letters, digits, '.', '+' and '-'",
+        ),
+        (
+            128,
+            "upgrade name may hold only ASCII letters, digits, '.', '+' and '-'",
+        ),
+        (129, "upgrade name is longer than 128 bytes"),
+    ] {
+        let plan = UpgradePlan {
+            name: vec![0xff; size].into(),
+            height: 1,
+            info: Vec::new().into(),
+        };
+        let input = call(
+            "submitSoftwareUpgradeProposal(string,string,bool,(string,uint64,string))",
+            (b"t".to_vec(), b"d".to_vec(), false, plan).abi_encode_params(),
+        );
+        assert!(
+            matches!(chain.call(voter(0), E18, &input), NativeOutcome::Revert(out) if out == abi::revert(reason)),
+            "unexpected revert data for a {size}-byte name"
+        );
+    }
+}
+
+#[test]
+fn cancellation_name_length_uses_abi_bytes() {
+    let mut chain = Chain::new();
+    for (size, reason) in [
+        (
+            128,
+            "upgrade name may hold only ASCII letters, digits, '.', '+' and '-'",
+        ),
+        (129, "upgrade name is longer than 128 bytes"),
+    ] {
+        let input = call(
+            "submitCancelSoftwareUpgradeProposal(string,string,bool,string)",
+            (b"t".to_vec(), b"d".to_vec(), false, vec![0xff; size]).abi_encode_params(),
+        );
+        assert!(
+            matches!(chain.call(voter(0), E18, &input), NativeOutcome::Revert(out) if out == abi::revert(reason)),
+            "unexpected revert data for a {size}-byte name"
+        );
+    }
+}
+
+#[test]
 fn call_guards() {
     let mut chain = Chain::new();
     let vote = call("vote(uint64,int32)", (1u64, OPTION_YES).abi_encode_params());
@@ -543,7 +610,9 @@ fn call_guards() {
         value: U256::ZERO,
         read_only: false,
         delegate_call: false,
+        call_code: false,
         input: &vote,
+        registry_tx: false,
         env: &env,
     };
     let halts = |out: NativeOutcome| matches!(out, NativeOutcome::Halt(_));
@@ -600,6 +669,29 @@ fn call_guards() {
     assert!(matches!(
         run(&chain.electorate, &native, &mut chain.state),
         NativeOutcome::Return(_)
+    ));
+}
+
+#[test]
+fn callcode_is_rejected_like_delegatecall() {
+    let mut chain = Chain::new();
+    let id = chain.submit("d", E18);
+    let vote = call("vote(uint64,int32)", (id, OPTION_YES).abi_encode_params());
+    let env = chain.env();
+    let native = NativeCall {
+        caller: voter(0),
+        address: ADDRESS,
+        value: U256::ZERO,
+        read_only: false,
+        delegate_call: false,
+        call_code: true,
+        registry_tx: false,
+        input: &vote,
+        env: &env,
+    };
+    assert!(matches!(
+        run(&chain.electorate, &native, &mut chain.state),
+        NativeOutcome::Halt(_)
     ));
 }
 

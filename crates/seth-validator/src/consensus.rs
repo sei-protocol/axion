@@ -18,7 +18,7 @@ use seth_p2p::verify::{
     ViewSpec,
 };
 
-use seth_p2p::{ed25519, verify::TAG};
+use seth_p2p::{ed25519, hot};
 
 use crate::persisted::Inner;
 use crate::signature;
@@ -497,11 +497,11 @@ impl Consensus {
         };
         let key = sig.key.as_ref().and_then(|k| k.ed25519.as_deref());
         let leader = self.epoch.committee.leader(view.index, view.number);
-        let sig: Option<[u8; 64]> = sig.sig.as_deref().and_then(|s| s.try_into().ok());
         key == Some(&leader[..])
-            && sig.is_some_and(|s| {
-                ed25519::verify(&leader, Some(TAG), &msg_hash(MsgKind::Proposal, msg), &s)
-            })
+            && sig
+                .sig
+                .as_deref()
+                .is_some_and(|s| hot::verify(&leader, &msg_hash(MsgKind::Proposal, msg), s))
     }
 
     /// Prepare-votes for the leader's proposal of the current view, holding a
@@ -720,7 +720,7 @@ impl Consensus {
             .and_then(|q| q.latest_prepare_qc.as_ref())
         {
             Some(pqc) => (
-                pqc.vote.as_ref().unwrap().header.clone().unwrap(),
+                road_header(pqc.vote.as_ref().unwrap().header.as_ref().unwrap())?,
                 Vec::new(),
             ),
             None => self.build(now, lane_qcs)?,
@@ -738,6 +738,8 @@ impl Consensus {
                 sig: signature(&self.seed, &msg_hash(MsgKind::Proposal, &msg)),
                 msg: Some(msg),
             }),
+            tip_votes: Vec::new(),
+            tip_headers: Vec::new(),
         }))
     }
 
@@ -1026,11 +1028,33 @@ mod tests {
         }
         assert!(net.nodes.iter().all(|n| n.inner.prepare_qc.is_some()));
         assert!(net.committed.iter().all(Vec::is_empty));
+        for node in &mut net.nodes {
+            node.inner
+                .prepare_qc
+                .as_mut()
+                .unwrap()
+                .vote
+                .as_mut()
+                .unwrap()
+                .header
+                .as_mut()
+                .unwrap()
+                .lane_ranges
+                .swap(0, 1);
+        }
         net.time_out(&ALL);
         let rp = net.propose(&HashMap::new(), &ALL);
         let msg = |p: &FullProposal| p.proposal.clone().unwrap().msg.unwrap();
         assert_eq!(msg(&rp).header, msg(&p).header);
         assert_eq!(msg(&rp).view_number, Some(1));
+        assert_eq!(
+            hash(msg(&rp).header.as_ref().unwrap()),
+            hash(msg(&p).header.as_ref().unwrap())
+        );
+        assert_eq!(
+            hex::encode(msg_hash(MsgKind::Proposal, &msg(&rp))),
+            "2704cf5575e3e97b5129d36fea7e447fd492b570dfe59f96085528e8df4c2c53"
+        );
         for c in &net.committed {
             assert_eq!(header(&c[0]), msg(&p).header.as_ref().unwrap());
         }

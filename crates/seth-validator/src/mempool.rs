@@ -30,6 +30,18 @@ pub struct Tx {
     /// The most the transaction can take from its sender's balance, as a
     /// big-endian 256-bit integer.
     pub cost: [u8; 32],
+    /// Its place in the batch one signature authorizes, see [`Batch`].
+    pub batch: Batch,
+}
+
+/// The place of a transaction among those one signature authorizes together:
+/// how many of them come before it and after it. A lane block takes all of
+/// them or none, since a part of them is not authorized. Both are zero for
+/// a transaction with its own signature.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Batch {
+    pub before: u16,
+    pub after: u16,
 }
 
 /// The most a block may hold, below the limits every member enforces.
@@ -200,6 +212,51 @@ impl Mempool {
         if !self.held.is_empty() {
             self.release(sender, executed, balance);
         }
+        Ok(())
+    }
+
+    /// Queues `txs`, one sender's whole batch in nonce order, or none of
+    /// them. A batch is never held for an earlier nonce.
+    pub fn insert_batch(
+        &mut self,
+        txs: Vec<Tx>,
+        executed: u64,
+        balance: U256,
+    ) -> Result<(), Refused> {
+        let Some(first) = txs.first() else {
+            return Ok(());
+        };
+        let (sender, count) = (first.sender, txs.len() as u64);
+        let want = self.next_nonce(&sender, executed);
+        if first.nonce != want {
+            return Err(Refused::Nonce { want });
+        }
+        if want - executed + count > MAX_SENDER_TXS {
+            return Err(Refused::Sender);
+        }
+        let (mut bytes, mut wanted, mut estimated) = (0usize, 0u64, 0u64);
+        let mut owed = self.pending.get(&sender).map_or(U256::ZERO, |p| p.owed);
+        for tx in &txs {
+            bytes += tx.raw.len();
+            wanted = wanted.saturating_add(tx.gas_wanted);
+            estimated = estimated.saturating_add(tx.gas_estimated);
+            owed = owed
+                .checked_add(U256::from_be_bytes(tx.cost))
+                .ok_or(Refused::Funds { want: U256::MAX })?;
+        }
+        if !self.limits.fits(txs.len(), bytes, wanted, estimated) {
+            return Err(Refused::TooLarge);
+        }
+        if owed > balance {
+            return Err(Refused::Funds { want: owed });
+        }
+        if self.queue.len() + txs.len() > self.capacity {
+            return Err(Refused::Full);
+        }
+        for tx in txs {
+            self.queue_tx(tx, executed, balance)?;
+        }
+        self.release(sender, executed, balance);
         Ok(())
     }
 
@@ -481,8 +538,11 @@ impl Mempool {
             let mut txs = txs;
             txs.sort_unstable_by_key(|tx| tx.nonce);
             let (mut next, mut owed) = (executed, U256::ZERO);
+            // The cost of the batch being requeued, which is dropped whole
+            // if not all of it follows.
+            let mut part = U256::ZERO;
             for tx in txs.into_iter().skip_while(|tx| tx.nonce < executed) {
-                if tx.nonce != next {
+                if tx.nonce != next || (tx.nonce == executed && tx.batch.before > 0) {
                     break;
                 }
                 let Some(with) = owed.checked_add(U256::from_be_bytes(tx.cost)) else {
@@ -496,8 +556,20 @@ impl Mempool {
                     }
                 }
                 (next, owed) = (next + 1, with);
+                part = match tx.batch.after {
+                    0 => U256::ZERO,
+                    _ => part + U256::from_be_bytes(tx.cost),
+                };
                 front.push(tx);
             }
+            while front
+                .last()
+                .is_some_and(|tx| tx.sender == sender && tx.batch.after > 0)
+            {
+                front.pop();
+                next -= 1;
+            }
+            owed -= part;
             if next > executed {
                 self.runs += 1;
                 let p = Pending {
@@ -525,15 +597,20 @@ impl Mempool {
         let (mut bytes, mut wanted, mut estimated) = (0, 0u64, 0u64);
         for (i, tx) in self.queue.iter().enumerate() {
             bytes += tx.raw.len();
-            let (Some(w), Some(e)) = (
+            let sums = (
                 wanted.checked_add(tx.gas_wanted),
                 estimated.checked_add(tx.gas_estimated),
-            ) else {
-                return i;
+            );
+            let fits = match sums {
+                (Some(w), Some(e)) => {
+                    (wanted, estimated) = (w, e);
+                    self.limits.fits(i + 1, bytes, wanted, estimated)
+                }
+                _ => false,
             };
-            (wanted, estimated) = (w, e);
-            if !self.limits.fits(i + 1, bytes, wanted, estimated) {
-                return i;
+            if !fits {
+                // A batch that does not fit whole waits for the next block.
+                return i - usize::from(tx.batch.before).min(i);
             }
         }
         self.queue.len()
@@ -593,6 +670,7 @@ mod tests {
             gas_wanted: gas,
             gas_estimated: gas,
             cost: [0; 32],
+            batch: Default::default(),
         }
     }
 
@@ -718,6 +796,7 @@ mod tests {
         // The pool holds at most a tenth of its capacity.
         let costing = |nonce| Tx {
             cost: U256::from(60).to_be_bytes(),
+            batch: Default::default(),
             ..from(10, nonce)
         };
         assert!(pool.insert(costing(1), 0, U256::from(100)).is_ok());
@@ -749,6 +828,7 @@ mod tests {
         let mut pool = Mempool::new(limits, 10);
         let costing = |nonce, cost: u64| Tx {
             cost: U256::from(cost).to_be_bytes(),
+            batch: Default::default(),
             ..from(1, nonce)
         };
         let funds = |want: u64| {
@@ -782,6 +862,7 @@ mod tests {
         // A total past U256::MAX is refused even at the largest balance.
         let rich = |nonce, cost: U256| Tx {
             cost: cost.to_be_bytes(),
+            batch: Default::default(),
             ..from(2, nonce)
         };
         assert!(pool.insert(rich(0, U256::MAX), 0, U256::MAX).is_ok());
@@ -963,5 +1044,68 @@ mod tests {
         pool.executed(6, |_| 1);
         assert_eq!(pool.next_nonce(&sender, 1), 3);
         assert_eq!(pool.len(), 2);
+    }
+
+    /// The whole batch of `count` transactions `sender` sends from `nonce`.
+    fn batch(sender: u8, nonce: u64, count: u16) -> Vec<Tx> {
+        (0..count)
+            .map(|i| Tx {
+                batch: Batch {
+                    before: i,
+                    after: count - 1 - i,
+                },
+                ..from(sender, nonce + u64::from(i))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_batch_is_queued_sealed_and_requeued_whole() {
+        let limits = Limits {
+            txs: 4,
+            gas_wanted: u64::MAX,
+            gas_estimated: u64::MAX,
+        };
+        let mut pool = Mempool::new(limits, 8);
+        let queued = |pool: &Mempool| -> Vec<_> {
+            pool.queue.iter().map(|t| (t.sender[0], t.nonce)).collect()
+        };
+        // A batch is refused whole: at a nonce that is not the next, larger
+        // than a block, or past the pool's capacity.
+        let gap = Err(Refused::Nonce { want: 0 });
+        assert_eq!(pool.insert_batch(batch(1, 1, 3), 0, U256::ZERO), gap);
+        let large = Err(Refused::TooLarge);
+        assert_eq!(pool.insert_batch(batch(1, 0, 5), 0, U256::ZERO), large);
+        assert!(pool.is_empty());
+        let mut poor = batch(1, 0, 3);
+        poor[2].cost = U256::from(9).to_be_bytes();
+        let funds = Err(Refused::Funds {
+            want: U256::from(9),
+        });
+        assert_eq!(pool.insert_batch(poor, 0, U256::from(8)), funds);
+        assert_eq!(pool.next_nonce(&[1; 20], 0), 0);
+
+        assert!(pool.insert(from(1, 0), 0, U256::ZERO).is_ok());
+        assert!(pool.insert(from(2, 0), 0, U256::ZERO).is_ok());
+        assert!(pool.insert_batch(batch(1, 1, 3), 0, U256::ZERO).is_ok());
+        assert!(pool.insert_batch(batch(2, 1, 3), 0, U256::ZERO).is_ok());
+        let full = Err(Refused::Full);
+        assert_eq!(pool.insert_batch(batch(3, 0, 2), 0, U256::ZERO), full);
+
+        // A block of four ends before the batch it has no room for.
+        assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs.len(), 2);
+        assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs.len(), 3);
+        assert_eq!(queued(&pool), [(2, 1), (2, 2), (2, 3)]);
+        pool.finalise(5);
+        pool.finalise(6);
+
+        // Sender 1's nonce 0 ran and its batch's first did not, sender 2's
+        // nonce 0 did not run: sender 1 starts again inside its batch, which
+        // cannot be authorized in part and is dropped; sender 2's is whole.
+        pool.executed(5, |s| u64::from(*s == [1; 20]));
+        pool.executed(6, |s| if *s == [1; 20] { 2 } else { 0 });
+        assert_eq!(queued(&pool), [(2, 0), (2, 1), (2, 2), (2, 3)]);
+        assert_eq!(pool.next_nonce(&[1; 20], 2), 2);
+        assert_eq!(pool.next_nonce(&[2; 20], 0), 4);
     }
 }

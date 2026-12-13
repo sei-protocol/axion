@@ -229,7 +229,7 @@ pub fn run(call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome 
 }
 
 fn dispatch(call: &NativeCall<'_>, state: &mut dyn NativeState) -> Result<Vec<u8>, Stop> {
-    if call.delegate_call {
+    if call.delegate_call || call.call_code {
         return Err(halt(ERR_DELEGATE_CALL));
     }
     let method = method(call.input).ok_or_else(|| halt(ERR_UNKNOWN_METHOD))?;

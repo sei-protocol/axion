@@ -5,9 +5,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::iter;
 use std::panic;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
 use std::time::Instant;
 
@@ -15,14 +14,16 @@ use alloy_primitives::{Address, B256, U256};
 use rayon::ThreadPool;
 use seth_engine::{Cfg, Env, InvalidTransaction};
 use seth_executor::{
-    ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
+    unsupported_type, ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
 };
 use seth_giga::autobahn::Alloc;
 use seth_giga::block::{admission_base_fee, scheduled_base_fees};
 use seth_rpc::Decoded;
+use seth_sip5::state::Params;
+use seth_sip5::REGISTRY;
 use seth_state_layout::flat::{self, AccountRow};
-use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX};
-use seth_validator::mempool::{Refused, Tx, MAX_SENDER_TXS};
+use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX};
+use seth_validator::mempool::{Batch, Refused, Tx, MAX_SENDER_TXS};
 use seth_validator::node::Node;
 use seth_validator::stats::Actor;
 
@@ -37,6 +38,21 @@ const LAYERS: usize = 16;
 const ACCOUNT: [u8; 5] = [b'e', b'v', b'm', b'/', NONCE_PREFIX];
 /// The physical key of a code row, before its address.
 const CODE: [u8; 5] = [b'e', b'v', b'm', b'/', CODE_PREFIX];
+/// The physical key of a storage row of the SIP-5 registry, before its slot.
+const REGISTRY_SLOT: [u8; 25] = {
+    let mut key = [0; 25];
+    let prefix = [b'e', b'v', b'm', b'/', STORAGE_PREFIX];
+    let mut i = 0;
+    while i < 5 {
+        key[i] = prefix[i];
+        i += 1;
+    }
+    while i < 25 {
+        key[i] = REGISTRY.0 .0[i - 5];
+        i += 1;
+    }
+    key
+};
 
 /// How many roads of this node's own progress [`Senders`] keeps an admitted
 /// sender for, so a node that falls behind keeps them until it catches up.
@@ -138,6 +154,8 @@ pub struct Accounts {
     rows: HashMap<[u8; 20], Option<AccountRow>>,
     /// The code each address holds.
     code: HashMap<[u8; 20], Code>,
+    /// The SIP-5 registry's storage, by slot. Zero for a deleted slot.
+    registry: HashMap<[u8; 32], [u8; 32]>,
 }
 
 impl Accounts {
@@ -156,8 +174,19 @@ impl Accounts {
         } else if let Some(address) = address(key, &CODE) {
             self.code
                 .insert(address, value.map_or(Code::None, Code::of));
+        } else if let Some(slot) = key.strip_prefix(&REGISTRY_SLOT[..]) {
+            if let Ok(slot) = slot.try_into() {
+                self.registry.insert(slot, value.map_or([0; 32], word));
+            }
         }
     }
+}
+
+/// The word a storage row holds after its 9-byte header.
+fn word(row: &[u8]) -> [u8; 32] {
+    row.get(9..)
+        .and_then(|word| word.try_into().ok())
+        .unwrap_or([0; 32])
 }
 
 fn address(key: &[u8], prefix: &[u8; 5]) -> Option<[u8; 20]> {
@@ -193,9 +222,20 @@ struct View {
     base: Option<Arc<dyn Rows>>,
     /// The rows changed since `base`, oldest first.
     layers: Vec<Arc<Accounts>>,
+    /// The SIP-5 parameters, once read.
+    params: OnceLock<Params>,
 }
 
 impl View {
+    /// The SIP-5 parameters, read from the registry once.
+    fn params(&self) -> Result<&Params, StateReadError> {
+        if let Some(params) = self.params.get() {
+            return Ok(params);
+        }
+        let params = Params::read(|slot| self.registry(slot))?;
+        Ok(self.params.get_or_init(|| params))
+    }
+
     fn account(&self, address: &[u8; 20]) -> Result<Option<AccountRow>, StateReadError> {
         if let Some(row) = self.layers.iter().rev().find_map(|l| l.rows.get(address)) {
             return Ok(*row);
@@ -217,6 +257,18 @@ impl View {
             .map_or(Code::None, |row| Code::of(&row)))
     }
 
+    /// A storage word of the SIP-5 registry.
+    fn registry(&self, slot: U256) -> Result<U256, StateReadError> {
+        let slot = slot.to_be_bytes();
+        let word = match self.layers.iter().rev().find_map(|l| l.registry.get(&slot)) {
+            Some(word) => *word,
+            None => self
+                .base_row(&flat::storage_row_key(&REGISTRY.into_array(), &slot))?
+                .map_or([0; 32], |row| word(&row)),
+        };
+        Ok(U256::from_be_bytes(word))
+    }
+
     fn base_row(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateReadError> {
         let Some(base) = &self.base else {
             return Ok(None);
@@ -235,6 +287,7 @@ impl View {
         for layer in &self.layers {
             merged.rows.extend(&layer.rows);
             merged.code.extend(&layer.code);
+            merged.registry.extend(&layer.registry);
         }
         merged
     }
@@ -248,7 +301,7 @@ pub struct Published {
     merge: SyncSender<()>,
     /// The base fee a transaction must pay to be eligible at every road the
     /// head schedules one for.
-    base_fee: AtomicU64,
+    base_fee: RwLock<U256>,
 }
 
 impl Published {
@@ -259,7 +312,7 @@ impl Published {
         let published = Arc::new(Self {
             view: RwLock::default(),
             merge,
-            base_fee: AtomicU64::new(0),
+            base_fee: RwLock::new(U256::ZERO),
         });
         let weak = Arc::downgrade(&published);
         thread::Builder::new()
@@ -291,9 +344,9 @@ impl Published {
     /// Publishes `state`, which executed the roads below `next`, copying the
     /// account and code rows it holds in memory.
     pub fn reset(&self, state: &FlatState, next: u64) {
-        // A cursor that cannot be read refuses fee caps below u64::MAX until the next road.
-        let base_fee = scheduled_base_fees(state.view())
-            .map_or(u64::MAX, |fees| admission_base_fee(&fees).saturating_to());
+        // A cursor that cannot be read refuses fee caps below the maximum until the next road.
+        let base_fee =
+            scheduled_base_fees(state.view()).map_or(U256::MAX, |fees| admission_base_fee(&fees));
         self.set_base_fee(base_fee);
         let mut accounts = Accounts::default();
         for (key, row) in state.changes() {
@@ -303,6 +356,7 @@ impl Published {
             next,
             base: state.base().cloned(),
             layers: vec![Arc::new(accounts)],
+            params: OnceLock::new(),
         });
     }
 
@@ -321,15 +375,19 @@ impl Published {
             next,
             base: view.base.clone(),
             layers,
+            params: OnceLock::new(),
         });
     }
 
-    pub fn set_base_fee(&self, base_fee: u64) {
-        self.base_fee.store(base_fee, Relaxed);
+    pub fn set_base_fee(&self, base_fee: U256) {
+        *self
+            .base_fee
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = base_fee;
     }
 
-    fn base_fee(&self) -> u64 {
-        self.base_fee.load(Relaxed)
+    fn base_fee(&self) -> U256 {
+        *self.base_fee.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Merges the view's layers into one, while roads keep publishing.
@@ -359,6 +417,7 @@ impl Published {
             next: current.next,
             base: current.base.clone(),
             layers,
+            params: current.params.clone(),
         });
     }
 
@@ -374,6 +433,7 @@ impl Published {
             next: view.next,
             base: Some(base),
             layers: view.layers.clone(),
+            params: view.params.clone(),
         });
     }
 }
@@ -383,7 +443,6 @@ pub struct Gate {
     pub evm: ChainSpec,
     /// The gas limit of every block.
     pub gas_limit: u64,
-    pub missing_account_balance: Option<U256>,
     pub alloc: Option<Arc<Alloc>>,
     pub validator: Option<Arc<Node>>,
     pub routes: Arc<Routes>,
@@ -546,8 +605,15 @@ impl seth_rpc::Admission for Gate {
         counted(started, || {
             let node = self.validator.as_ref().ok_or(REFUSAL)?;
             let base_fee = self.published.base_fee();
-            let tx =
-                seth_executor::admit(&raw, &self.evm, base_fee).map_err(|e| format!("{e:?}"))?;
+            let admit = |raw: &[u8]| {
+                seth_executor::admit(raw, &self.evm, base_fee).map_err(|e| format!("{e:?}"))
+            };
+            if let Some(raws) = seth_sip5::tx::decode_batch(&raw) {
+                let txs = raws.iter().map(|raw| admit(raw));
+                let txs = txs.collect::<Result<Vec<_>, _>>()?;
+                return self.pool_batch(node, raws, txs);
+            }
+            let tx = admit(&raw)?;
             self.pool(node, raw, tx)
         })
     }
@@ -635,10 +701,31 @@ impl Gate {
                 gas_wanted: gas,
                 gas_estimated: gas,
                 cost: cost.to_be_bytes(),
+                batch: Default::default(),
             };
             let nonce = view
                 .nonce(&tx.sender)
                 .map_err(|_| "reading the state database")?;
+            // The cheap refusals come first: a signature is checked only for
+            // a transaction its sender can pay for at its next nonce. A
+            // SIP-5 transaction names its sender, so nothing but its
+            // signature shows the sender sent it: it is always checked, and
+            // execution finds the check remembered.
+            let params = view.params().map_err(|_| "reading the state database")?;
+            if *params == Params::inactive() {
+                // No account has a mode, and the chain has no SIP-5 types.
+                if tx.pq.is_some() {
+                    return Err(format!("{:?}", unsupported_type(0, &tx)));
+                }
+            } else if seth_evm_tx::batch_of(&tx).is_some()
+                && !seth_evm_tx::batches_at(self.evm.h_batch, view.next)
+            {
+                return Err(format!("unauthorized: {}", seth_evm_tx::BEFORE_BATCHES));
+            } else if tx.pq.is_some() || (tx.nonce() == nonce && balance >= cost) {
+                seth_evm_tx::authorize(&tx, params, view.next, |slot| view.registry(slot))
+                    .map_err(|_| "reading the state database")?
+                    .map_err(|why| format!("unauthorized: {why}"))?;
+            }
             match node.submit(pending, nonce, balance, view.next) {
                 Ok(()) => {
                     self.senders.keep(tx.hash, tx.sender, view.next);
@@ -667,6 +754,86 @@ impl Gate {
         })
     }
 
+    /// Puts one sender's whole batch `txs`, with bytes `raws`, in `node`'s
+    /// pool, all or none, and returns the hash of its first transaction. Its
+    /// one signature is always checked: nothing else ties it to its sender.
+    fn pool_batch(
+        &self,
+        node: &Node,
+        raws: Vec<Vec<u8>>,
+        txs: Vec<DecodedTx>,
+    ) -> Result<[u8; 32], String> {
+        if seth_evm_tx::batch_len(&txs) != txs.len() {
+            return Err("not one whole batch".into());
+        }
+        let env = self.env();
+        let (first, sender) = (&txs[0], Address::from(txs[0].sender));
+        let mut pending = Vec::with_capacity(txs.len());
+        let mut total = U256::ZERO;
+        for (i, (tx, raw)) in txs.iter().zip(raws).enumerate() {
+            check_tx(tx, &env)?;
+            let cost = cost(tx)?;
+            total = total.saturating_add(cost);
+            pending.push(Tx {
+                raw,
+                sender: tx.sender,
+                nonce: tx.nonce(),
+                gas_wanted: tx.gas_limit(),
+                gas_estimated: tx.gas_limit(),
+                cost: cost.to_be_bytes(),
+                batch: Batch {
+                    before: i as u16,
+                    after: (txs.len() - 1 - i) as u16,
+                },
+            });
+        }
+        let (refused, balance) = loop {
+            let view = self.published.load();
+            let read = |_| "reading the state database";
+            if view.code(&first.sender).map_err(read)? == Code::Contract {
+                return Err(format!("sender not an eoa: address {sender}"));
+            }
+            let balance = self.balance_in(&view, sender).map_err(read)?;
+            let nonce = view.nonce(&first.sender).map_err(read)?;
+            if first.nonce() < nonce {
+                break (Refused::Nonce { want: nonce }, balance);
+            }
+            if balance < total {
+                break (Refused::Funds { want: total }, balance);
+            }
+            let params = view.params().map_err(read)?;
+            if *params == Params::inactive() {
+                return Err(format!("{:?}", unsupported_type(0, first)));
+            }
+            if !seth_evm_tx::batches_at(self.evm.h_batch, view.next) {
+                return Err(format!("unauthorized: {}", seth_evm_tx::BEFORE_BATCHES));
+            }
+            seth_evm_tx::authorize_batch(&txs, params, view.next, |slot| view.registry(slot))
+                .map_err(read)?
+                .map_err(|why| format!("unauthorized: {why}"))?;
+            match node.submit_batch(pending.clone(), nonce, balance, view.next) {
+                Ok(()) => {
+                    for tx in &txs {
+                        self.senders.keep(tx.hash, tx.sender, view.next);
+                    }
+                    return Ok(first.hash);
+                }
+                Err(Refused::Stale) => {}
+                Err(refused) => break (refused, balance),
+            }
+        };
+        Err(match refused {
+            Refused::Full => FULL.into(),
+            Refused::TooLarge => "no lane block can hold the batch".into(),
+            Refused::Nonce { want } => format!("bad nonce: got {}, want {want}", first.nonce()),
+            Refused::Funds { want } => insufficient_funds(sender, balance, want),
+            Refused::Sender => {
+                format!("account limit exceeded: {MAX_SENDER_TXS} transactions not yet executed")
+            }
+            Refused::Stale => unreachable!("stale views are read again"),
+        })
+    }
+
     /// The balance of `address` in `view`, or what an absent account holds:
     /// its `evm_alloc` balance until the alloc's road has executed.
     fn balance_in(&self, view: &View, address: Address) -> Result<U256, StateReadError> {
@@ -678,7 +845,7 @@ impl Gate {
         }
         let absent = match &self.alloc {
             Some(alloc) if view.next <= alloc.height => alloc.balance(address),
-            _ => self.missing_account_balance,
+            _ => None,
         };
         Ok(absent.unwrap_or(U256::ZERO))
     }
@@ -1010,11 +1177,10 @@ mod tests {
 
     const SENDER: Address = Address::repeat_byte(0xaa);
 
-    fn admission(alloc: Option<Alloc>, missing_account_balance: Option<U256>) -> Gate {
+    fn admission(alloc: Option<Alloc>) -> Gate {
         Gate {
             evm: Network::giga_testnet_0(1).evm,
             gas_limit: u64::MAX,
-            missing_account_balance,
             alloc: alloc.map(Arc::new),
             validator: None,
             routes: Arc::default(),
@@ -1034,6 +1200,7 @@ mod tests {
             next,
             base: None,
             layers: vec![Arc::new(rows(SENDER.into_array(), row))],
+            params: OnceLock::new(),
         }
     }
 
@@ -1049,6 +1216,7 @@ mod tests {
             hash: [0; 32],
             sender: SENDER.into_array(),
             tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+            pq: None,
         }
     }
 
@@ -1091,6 +1259,7 @@ mod tests {
                 hash: [0; 32],
                 sender: SENDER.into_array(),
                 tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+                pq: None,
             };
             assert_eq!(
                 check_tx(&tx, &env(SpecId::AMSTERDAM)),
@@ -1109,7 +1278,7 @@ mod tests {
             time_nanos: 0,
             gas_limit: 30_000_000,
             coinbase: Address::ZERO,
-            base_fee: 0,
+            base_fee: U256::ZERO,
             prevrandao: B256::ZERO,
             parent_hash: B256::ZERO,
             epoch: None,
@@ -1123,6 +1292,7 @@ mod tests {
             hash: [0; 32],
             sender: SENDER.into_array(),
             tx,
+            pq: None,
         };
         let eip1559 = |tx: TxEip1559| decoded(tx.into_signed(Signature::test_signature()).into());
         let base = TxEip1559 {
@@ -1208,6 +1378,7 @@ mod tests {
                 hash: [0; 32],
                 sender: SENDER.into_array(),
                 tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+                pq: None,
             };
             assert_eq!(
                 check_tx(&tx, &env(SpecId::AMSTERDAM)),
@@ -1228,13 +1399,10 @@ mod tests {
 
     #[test]
     fn reads_the_balance_a_sender_pays_from() {
-        let gate = admission(None, None);
+        let gate = admission(None);
         let balance = |view: &View, address| gate.balance_in(view, address).unwrap();
         assert_eq!(balance(&view(9, Some(63_005)), SENDER), U256::from(63_005));
         assert_eq!(balance(&view(9, None), SENDER), U256::ZERO);
-        let funded = admission(None, Some(U256::from(1) << 200));
-        let funded = funded.balance_in(&view(9, None), SENDER).unwrap();
-        assert_eq!(funded, U256::from(1) << 200);
         assert_eq!(
             insufficient_funds(SENDER, U256::from(63_004), U256::from(63_005)),
             format!(
@@ -1247,12 +1415,12 @@ mod tests {
     #[test]
     fn pays_from_the_alloc_until_its_road_executes() {
         let alloc = Alloc::from_balances(3, vec![(SENDER, U256::from(100))]);
-        let gate = admission(Some(alloc), Some(U256::from(1) << 200));
+        let gate = admission(Some(alloc));
         let balance = |view: &View, address| gate.balance_in(view, address).unwrap();
         let absent = |next| view(next, None);
         assert_eq!(balance(&absent(3), SENDER), U256::from(100));
         assert_eq!(balance(&absent(3), Address::ZERO), U256::ZERO);
-        assert_eq!(balance(&absent(4), SENDER), U256::from(1) << 200);
+        assert_eq!(balance(&absent(4), SENDER), U256::ZERO);
         assert_eq!(balance(&view(4, Some(0)), SENDER), U256::ZERO);
     }
 }

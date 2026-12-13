@@ -47,7 +47,7 @@ enum Kind {
     /// A Go slice, whose elements a later array decodes into.
     List(&'static Kind),
     Scalar(Scalar),
-    /// `evm_alloc`: an optional map of accounts.
+    /// `evm_alloc`: a Go map of accounts, which `null` sets to nil.
     Alloc,
 }
 
@@ -89,6 +89,8 @@ const VALIDATOR: Kind = Kind::Group(&[
     ),
     ("address", Kind::Scalar(Scalar::HostPort)),
     ("evmrpc", Kind::Scalar(Scalar::Extra)),
+    ("pq_root_key", Kind::Scalar(Scalar::Extra)),
+    ("pq_hot_cert", Kind::Scalar(Scalar::Extra)),
     ("evm_voter", Kind::Optional(&Kind::Scalar(Scalar::Address))),
     ("evm_stake", Kind::Optional(&STAKE)),
 ]);
@@ -130,6 +132,8 @@ const FILE: Kind = Kind::Group(&[
     ("evm_alloc", Kind::Alloc),
     ("evm_governance", Kind::Optional(&GOVERNANCE)),
     ("evm_staking", Kind::Optional(&STAKING)),
+    ("pq_consensus", Kind::Scalar(Scalar::Extra)),
+    ("h_batch", Kind::Scalar(Scalar::Extra)),
 ]);
 
 /// The value a field holds while members are read.
@@ -268,6 +272,9 @@ impl<'de> DeserializeSeed<'de> for Member<'_> {
             (Kind::Alloc, Slot::Alloc(present, accounts)) => {
                 let alloc = Option::<Accounts>::deserialize(d)?;
                 *present = alloc.is_some();
+                if !*present {
+                    accounts.clear();
+                }
                 accounts.extend(alloc.into_iter().flat_map(|Accounts(a)| a));
                 Ok(())
             }

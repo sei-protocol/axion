@@ -45,6 +45,10 @@ fn applied_height_slot(name: impl AsRef<[u8]>) -> U256 {
 }
 
 pub fn validate_name(name: &str) -> Result<(), String> {
+    validate_name_bytes(name.as_bytes())
+}
+
+pub(crate) fn validate_name_bytes(name: &[u8]) -> Result<(), String> {
     if name.is_empty() {
         return Err("upgrade name is empty".into());
     }
@@ -54,8 +58,8 @@ pub fn validate_name(name: &str) -> Result<(), String> {
         ));
     }
     if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-'))
+        .iter()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'+' | b'-'))
     {
         return Err("upgrade name may hold only ASCII letters, digits, '.', '+' and '-'".into());
     }

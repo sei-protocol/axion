@@ -91,51 +91,57 @@ pub fn parse_chunk_rows(chunk: &[u8]) -> Result<Vec<RowSlice<'_>>, Error> {
         return Err(Error::new(Step::C2, "empty chunk"));
     }
     let mut rows = Vec::new();
-    let mut i = 0usize;
-    while i < chunk.len() {
-        let offset = i;
-        let klen_bytes: [u8; 4] = chunk
-            .get(i..i + 4)
-            .ok_or_else(|| Error::new(Step::C2, "truncated row key length"))?
-            .try_into()
-            .expect("4 bytes");
-        let klen = u32::from_le_bytes(klen_bytes) as usize;
-        i += 4;
-        if klen == 0 {
-            return Err(Error::new(Step::C2, "row with empty key"));
-        }
-        let key_end = i
-            .checked_add(klen)
-            .ok_or_else(|| Error::new(Step::C2, "row key length overflow"))?;
-        let key = chunk
-            .get(i..key_end)
-            .ok_or_else(|| Error::new(Step::C2, "truncated row key"))?;
-        i = key_end;
-
-        let vlen_bytes: [u8; 4] = chunk
-            .get(i..i + 4)
-            .ok_or_else(|| Error::new(Step::C2, "truncated row value length"))?
-            .try_into()
-            .expect("4 bytes");
-        let vlen = u32::from_le_bytes(vlen_bytes) as usize;
-        i += 4;
-        if vlen == 0 {
-            return Err(Error::new(Step::C2, "row with empty value"));
-        }
-        let val_end = i
-            .checked_add(vlen)
-            .ok_or_else(|| Error::new(Step::C2, "row value length overflow"))?;
-        let value = chunk
-            .get(i..val_end)
-            .ok_or_else(|| Error::new(Step::C2, "truncated row value"))?;
-        i = val_end;
-
-        rows.push(RowSlice {
-            key,
-            value,
-            framed: &chunk[offset..i],
-            offset,
-        });
+    let mut offset = 0usize;
+    while offset < chunk.len() {
+        let row = row_at(chunk, offset)?;
+        offset += row.framed.len();
+        rows.push(row);
     }
     Ok(rows)
+}
+
+/// Parses the framed row that starts at `offset` in `chunk` (chapter 04 §4.5
+/// step C2).
+pub fn row_at(chunk: &[u8], offset: usize) -> Result<RowSlice<'_>, Error> {
+    let mut i = offset;
+    let klen_bytes: [u8; 4] = chunk
+        .get(i..i + 4)
+        .ok_or_else(|| Error::new(Step::C2, "truncated row key length"))?
+        .try_into()
+        .expect("4 bytes");
+    let klen = u32::from_le_bytes(klen_bytes) as usize;
+    i += 4;
+    if klen == 0 {
+        return Err(Error::new(Step::C2, "row with empty key"));
+    }
+    let key_end = i
+        .checked_add(klen)
+        .ok_or_else(|| Error::new(Step::C2, "row key length overflow"))?;
+    let key = chunk
+        .get(i..key_end)
+        .ok_or_else(|| Error::new(Step::C2, "truncated row key"))?;
+    i = key_end;
+
+    let vlen_bytes: [u8; 4] = chunk
+        .get(i..i + 4)
+        .ok_or_else(|| Error::new(Step::C2, "truncated row value length"))?
+        .try_into()
+        .expect("4 bytes");
+    let vlen = u32::from_le_bytes(vlen_bytes) as usize;
+    i += 4;
+    if vlen == 0 {
+        return Err(Error::new(Step::C2, "row with empty value"));
+    }
+    let val_end = i
+        .checked_add(vlen)
+        .ok_or_else(|| Error::new(Step::C2, "row value length overflow"))?;
+    let value = chunk
+        .get(i..val_end)
+        .ok_or_else(|| Error::new(Step::C2, "truncated row value"))?;
+    Ok(RowSlice {
+        key,
+        value,
+        framed: &chunk[offset..val_end],
+        offset,
+    })
 }

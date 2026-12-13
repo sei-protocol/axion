@@ -55,6 +55,7 @@ impl Node {
         let chain = ChainSpec {
             chain_id: field("chain_id")?,
             spec: SpecId::AMSTERDAM,
+            h_batch: genesis["h_batch"].as_u64(),
         };
         let gas_limit = field("gas_limit")?;
         let mut writes = Vec::new();
@@ -310,6 +311,17 @@ impl Chain for Node {
         }
         if tx.gas_limit() > self.gas_limit {
             return Err("gas limit above block gas limit".to_owned());
+        }
+        let balance = self
+            .state
+            .balance(&tx.sender)
+            .map_err(|_| "reading the state database")?;
+        let cost = U256::from(tx.gas_limit())
+            .checked_mul(U256::from(tx.max_fee_per_gas()))
+            .and_then(|fee| fee.checked_add(tx.value()))
+            .ok_or("transaction cost overflow")?;
+        if cost > balance {
+            return Err("insufficient balance".to_owned());
         }
         let hash = tx.hash;
         let mut pool = self.pool();

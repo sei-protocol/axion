@@ -69,8 +69,17 @@ pub(crate) fn seen(info: &Option<AccountInfo>) -> Seen {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Read {
-    Account(Address, Seen),
-    Slot(Address, U256, U256),
+    Account {
+        address: Address,
+        seen: Seen,
+        from_pre: bool,
+    },
+    Slot {
+        address: Address,
+        slot: U256,
+        value: U256,
+        from_pre: bool,
+    },
 }
 
 /// The entries of one location, sorted by writer. Most locations have one.
@@ -201,13 +210,14 @@ impl<'a> Memory<'a> {
         }
     }
 
-    /// The account `tx` sees. Its `code` may be `None` where
-    /// [`Memory::code_by_hash`] returns it.
+    /// The account `tx` sees, and whether it came directly from immutable
+    /// pre-state (no earlier writer and not the coinbase). Its `code` may be
+    /// `None` where [`Memory::code_by_hash`] returns it.
     pub(crate) fn account(
         &self,
         address: Address,
         tx: usize,
-    ) -> Result<Option<AccountInfo>, MemoryError> {
+    ) -> Result<(Option<AccountInfo>, bool), MemoryError> {
         let latest = self.latest(Location::Account(address), tx, |entry| match entry {
             Entry::Account(info) => info.clone(),
             _ => unreachable!("account location holds accounts"),
@@ -222,7 +232,7 @@ impl<'a> Memory<'a> {
             ),
         };
         if address != self.coinbase {
-            return Ok(info);
+            return Ok((info, writer.is_none()));
         }
         let from = writer.map_or(0, |writer| writer + 1);
         let mut credit = U256::ZERO;
@@ -237,7 +247,7 @@ impl<'a> Memory<'a> {
                 }
             }
         }
-        with_credit(info, credit)
+        Ok((with_credit(info, credit)?, false))
     }
 
     pub(crate) fn storage(
@@ -245,7 +255,7 @@ impl<'a> Memory<'a> {
         address: Address,
         slot: U256,
         tx: usize,
-    ) -> Result<U256, MemoryError> {
+    ) -> Result<(U256, bool), MemoryError> {
         let written = self.latest(Location::Slot(address, slot), tx, |entry| match entry {
             Entry::Slot(value) => Some(*value),
             _ => None,
@@ -257,9 +267,16 @@ impl<'a> Memory<'a> {
             None
         };
         match (written, reset) {
-            (Some((writer, Some(value))), reset) if reset.is_none_or(|r| writer >= r) => Ok(value),
-            (_, Some(_)) => Ok(U256::ZERO),
-            (_, None) => self.pre.storage(address, slot).map_err(MemoryError::State),
+            (Some((writer, Some(value))), reset) if reset.is_none_or(|r| writer >= r) => {
+                Ok((value, false))
+            }
+            (_, Some(_)) => Ok((U256::ZERO, false)),
+            (_, None) => Ok((
+                self.pre
+                    .storage(address, slot)
+                    .map_err(MemoryError::State)?,
+                true,
+            )),
         }
     }
 
@@ -283,14 +300,80 @@ impl<'a> Memory<'a> {
 
     /// Whether every read of `tx` still sees the same value.
     pub(crate) fn validate(&self, tx: usize, reads: &[Read]) -> Result<bool, StateReadError> {
+        let has_resets = self.resets.load(Ordering::SeqCst);
         for read in reads {
             let same = match read {
-                Read::Account(address, observed) => self
+                Read::Account {
+                    address,
+                    seen: observed,
+                    from_pre,
+                } if *address != self.coinbase => {
+                    match self.latest(Location::Account(*address), tx, |entry| match entry {
+                        Entry::Account(info) => seen(info),
+                        _ => unreachable!("account location holds accounts"),
+                    }) {
+                        Ok(Some((_, current))) => Ok(current == *observed),
+                        Ok(None) if *from_pre => Ok(true),
+                        Ok(None) => self
+                            .pre
+                            .account_without_code(*address)
+                            .map(|info| seen(&info) == *observed)
+                            .map_err(MemoryError::State),
+                        Err(error) => Err(error),
+                    }
+                }
+                Read::Account {
+                    address,
+                    seen: observed,
+                    ..
+                } => self
                     .account(*address, tx)
-                    .map(|info| seen(&info) == *observed),
-                Read::Slot(address, slot, observed) => self
-                    .storage(*address, *slot, tx)
-                    .map(|value| value == *observed),
+                    .map(|(info, _)| seen(&info) == *observed),
+                Read::Slot {
+                    address,
+                    slot,
+                    value: observed,
+                    from_pre,
+                } => {
+                    let written =
+                        self.latest(Location::Slot(*address, *slot), tx, |entry| match entry {
+                            Entry::Slot(value) => Some(*value),
+                            _ => None,
+                        });
+                    match written {
+                        Err(error) => Err(error),
+                        Ok(written) => {
+                            let reset = if has_resets {
+                                match self.latest(Location::Reset(*address), tx, |_| ()) {
+                                    Ok(r) => r.map(|(writer, _)| writer),
+                                    Err(error) => {
+                                        return match error {
+                                            MemoryError::Blocked(_)
+                                            | MemoryError::BalanceOverflow => Ok(false),
+                                            MemoryError::State(error) => Err(error),
+                                        }
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            match (written, reset) {
+                                (Some((writer, Some(value))), reset)
+                                    if reset.is_none_or(|r| writer >= r) =>
+                                {
+                                    Ok(value == *observed)
+                                }
+                                (_, Some(_)) => Ok(observed.is_zero()),
+                                (_, None) if *from_pre => Ok(true),
+                                (_, None) => self
+                                    .pre
+                                    .storage(*address, *slot)
+                                    .map(|value| value == *observed)
+                                    .map_err(MemoryError::State),
+                            }
+                        }
+                    }
+                }
             };
             match same {
                 Ok(true) => {}
@@ -426,15 +509,15 @@ impl<'a> Memory<'a> {
             .iter()
             .any(|fee| matches!(*fee.lock().unwrap_or_else(|e| e.into_inner()), Fee::Paid(_)));
         if paid || infos.contains_key(&self.coinbase) {
-            let info =
-                self.account(self.coinbase, self.fees.len())
-                    .map_err(|error| match error {
-                        MemoryError::State(error) => EngineError::State(error),
-                        MemoryError::BalanceOverflow => EngineError::BalanceOverflow,
-                        MemoryError::Blocked(_) => {
-                            EngineError::Invariant("estimate left after scheduling")
-                        }
-                    })?;
+            let (info, _) = self
+                .account(self.coinbase, self.fees.len())
+                .map_err(|error| match error {
+                    MemoryError::State(error) => EngineError::State(error),
+                    MemoryError::BalanceOverflow => EngineError::BalanceOverflow,
+                    MemoryError::Blocked(_) => {
+                        EngineError::Invariant("estimate left after scheduling")
+                    }
+                })?;
             infos.insert(self.coinbase, info);
         }
         for (address, info) in &mut infos {
@@ -467,5 +550,83 @@ impl Drop for Memory<'_> {
         std::mem::take(&mut self.written)
             .into_par_iter()
             .for_each(drop);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    struct CountingPreState {
+        reads: AtomicUsize,
+        slot_value: U256,
+    }
+
+    impl PreState for CountingPreState {
+        fn account(&self, _address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(AccountInfo::default()))
+        }
+
+        fn code_by_hash(&self, _hash: B256) -> Result<Bytecode, StateReadError> {
+            Ok(Bytecode::default())
+        }
+
+        fn storage(&self, _address: Address, _slot: U256) -> Result<U256, StateReadError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(self.slot_value)
+        }
+    }
+
+    #[test]
+    fn validate_skips_prestate_for_unwritten_reads_and_rechecks_removed_writes() {
+        let pre = CountingPreState {
+            reads: AtomicUsize::new(0),
+            slot_value: U256::from(7),
+        };
+        let memory = Memory::new(&pre, 2, Address::ZERO);
+        let addr = Address::repeat_byte(0x11);
+        let slot = U256::from(1);
+
+        let (info, acc_from_pre) = memory.account(addr, 1).unwrap();
+        let (val, slot_from_pre) = memory.storage(addr, slot, 1).unwrap();
+        assert!(acc_from_pre && slot_from_pre);
+        let reads_after_exec = pre.reads.load(Ordering::SeqCst);
+
+        let reads = vec![
+            Read::Account {
+                address: addr,
+                seen: seen(&info),
+                from_pre: acc_from_pre,
+            },
+            Read::Slot {
+                address: addr,
+                slot,
+                value: val,
+                from_pre: slot_from_pre,
+            },
+        ];
+        assert!(memory.validate(1, &reads).unwrap());
+        assert_eq!(pre.reads.load(Ordering::SeqCst), reads_after_exec);
+
+        // If tx 0 wrote slot = 9, tx 1 read it (from_pre = false), then tx 0
+        // dropped its write, validation must re-read pre-state (7 != 9) and fail.
+        memory.record(
+            0,
+            vec![(Location::Slot(addr, slot), Entry::Slot(U256::from(9)))],
+        );
+        let (written_val, from_pre) = memory.storage(addr, slot, 1).unwrap();
+        assert_eq!(written_val, U256::from(9));
+        assert!(!from_pre);
+        memory.record(0, Vec::new());
+        let stale = vec![Read::Slot {
+            address: addr,
+            slot,
+            value: written_val,
+            from_pre,
+        }];
+        assert!(!memory.validate(1, &stale).unwrap());
     }
 }

@@ -224,15 +224,17 @@ fn identity(remote: &Remote) -> Identity {
 /// Runs `mux` over `conn`, and over `bulk` too when the peer has one.
 fn run_mux(mux: &Mux, conn: Conn, bulk: Option<Conn>) -> JoinHandle<Result<()>> {
     let run = mux.clone();
-    tokio::spawn(async move {
-        match bulk {
-            Some(bulk) => {
-                let planes = ((conn.reader, conn.writer), (bulk.reader, bulk.writer));
-                run.run_planes(planes.0, planes.1, &BULK_KINDS).await
-            }
-            None => run.run(conn.reader, conn.writer).await,
+    tokio::spawn(async move { drive_mux(&run, conn, bulk).await })
+}
+
+async fn drive_mux(mux: &Mux, conn: Conn, bulk: Option<Conn>) -> Result<()> {
+    match bulk {
+        Some(bulk) => {
+            let planes = ((conn.reader, conn.writer), (bulk.reader, bulk.writer));
+            mux.run_planes(planes.0, planes.1, &BULK_KINDS).await
         }
-    })
+        None => mux.run(conn.reader, conn.writer).await,
+    }
 }
 
 fn timed_out<T>(taken: std::result::Result<Result<T>, tokio::time::error::Elapsed>) -> Result<T> {
@@ -375,13 +377,18 @@ impl Me {
                         })?),
                     };
                     let mux = Mux::new(server_config());
-                    let run = run_mux(&mux, conn, bulk);
-                    let r = match member {
-                        Some(key) => node::serve(&mux, key, me.node.clone()).await,
-                        None => node::serve_node(&mux, me.node.clone()).await,
-                    };
-                    run.abort();
-                    r
+                    match member {
+                        Some(key) => {
+                            let transport = drive_mux(&mux, conn, bulk);
+                            node::serve_with_transport(&mux, key, me.node.clone(), transport).await
+                        }
+                        None => {
+                            let run = run_mux(&mux, conn, bulk);
+                            let r = node::serve_node(&mux, me.node.clone()).await;
+                            run.abort();
+                            r
+                        }
+                    }
                 };
                 if let Err(e) = served.await {
                     tracing::warn!(%from, error = %e, "validator connection");
@@ -698,6 +705,7 @@ mod tests {
             gas_wanted: gas,
             gas_estimated: gas,
             cost: [0; 32],
+            batch: Default::default(),
         };
         assert_eq!(
             pool.insert(tx(0, 50_000_001), 0, U256::ZERO),

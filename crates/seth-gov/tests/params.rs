@@ -164,7 +164,7 @@ fn run(state: &mut MemState, input: &[u8], value: u64) -> NativeOutcome {
         time_nanos: 1_000_000_000,
         gas_limit: 30_000_000,
         coinbase: Address::ZERO,
-        base_fee: 0,
+        base_fee: U256::ZERO,
         prevrandao: B256::ZERO,
         parent_hash: B256::ZERO,
         epoch: None,
@@ -176,7 +176,9 @@ fn run(state: &mut MemState, input: &[u8], value: u64) -> NativeOutcome {
         value: U256::from(value),
         read_only: true,
         delegate_call: false,
+        call_code: false,
         input,
+        registry_tx: false,
         env: &env,
     };
     params::run(&call, state)

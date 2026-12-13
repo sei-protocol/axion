@@ -9,10 +9,11 @@ use crate::autobahn::{
     hash, msg_hash, AppProposal, AppQc, Block, BlockHeader, CommitQc, CommitVote, Consensus,
     FullCommitQc, FullProposal, FullTimeoutVote, Hash, LaneQc, LaneRange, LaneVote, MsgKind,
     PrepareQc, PrepareVote, Proposal, PublicKey, RoadBlockHeader, Signature, SignedAppVote,
-    SignedCommitVote, SignedLaneVote, SignedPrepareVote, SignedTimeoutVote, StateSyncProof,
-    TimeoutQc, Timestamp,
+    SignedCommitVote, SignedLaneVote, SignedPrepareVote, SignedTimeoutVote, SignedTipVote,
+    StateSyncProof, TimeoutQc, Timestamp, Tip, TipVote,
 };
 use crate::ed25519;
+use crate::hot;
 
 pub const TAG: &[u8] = b"sei_giga_autobahn";
 const MAX_VALIDATORS: usize = 100;
@@ -189,7 +190,7 @@ impl Committee {
             if signers.contains(&k) {
                 bail!("duplicate signature");
             }
-            if !ed25519::verify(&k, Some(TAG), hash, &bytes(&s.sig, "sig")?) {
+            if !hot::verify(&k, hash, req(s.sig.as_deref(), "sig")?) {
                 return Err(Error::bad_signature("bad signature"));
             }
             signers.push(k);
@@ -589,7 +590,7 @@ fn signer(sig: &Option<Signature>, hash: &Hash, c: &Committee) -> Result<[u8; 32
     if c.member(&signer).is_none() {
         bail!("vote from a non-validator");
     }
-    if !ed25519::verify(&signer, Some(TAG), hash, &bytes(&sig.sig, "sig")?) {
+    if !hot::verify(&signer, hash, req(sig.sig.as_deref(), "sig")?) {
         return Err(Error::bad_signature("bad vote signature"));
     }
     Ok(signer)
@@ -676,11 +677,10 @@ fn timeout_vote(v: &SignedTimeoutVote, ep: &Epoch) -> Result<([u8; 32], View, Op
     if ep.committee.member(&signer).is_none() {
         bail!("timeout vote from a non-validator");
     }
-    if !ed25519::verify(
+    if !hot::verify(
         &signer,
-        Some(TAG),
         &msg_hash(MsgKind::TimeoutVote, msg),
-        &bytes(&sig.sig, "sig")?,
+        req(sig.sig.as_deref(), "sig")?,
     ) {
         bail!("bad timeout vote signature");
     }
@@ -916,7 +916,7 @@ fn check(sig: &Signature, hash: &Hash, c: &Committee) -> Result<()> {
     if c.member(&signer).is_none() {
         bail!("signer is not a validator");
     }
-    if !ed25519::verify(&signer, Some(TAG), hash, &bytes(&sig.sig, "sig")?) {
+    if !hot::verify(&signer, hash, req(sig.sig.as_deref(), "sig")?) {
         return Err(Error::bad_signature("bad signature"));
     }
     Ok(())
@@ -953,11 +953,10 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     if signer != c.leader(view.index, view.number) {
         bail!("proposal not from the view's leader");
     }
-    if !ed25519::verify(
+    if !hot::verify(
         &signer,
-        Some(TAG),
         &msg_hash(MsgKind::Proposal, &proposal),
-        &bytes(&sig.sig, "sig")?,
+        req(sig.sig.as_deref(), "sig")?,
     ) {
         bail!("bad proposal signature");
     }
@@ -982,6 +981,15 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     }
     ep.check(view.epoch, view.index)?;
     check_range_lanes(header, c)?;
+    // A post-quantum committee certifies lane blocks by tip votes.
+    let tips = match hot::scheme() {
+        Some(_) => Some(TipVotes::verify(p, ep)?),
+        None => None,
+    };
+    let mut tip_headers = match &tips {
+        Some(_) => &p.tip_headers[..],
+        None => &[],
+    };
     for m in c.members() {
         let lane = (m.key, m.joined);
         let (first, next, last) = lane_range(Some(header), lane)?;
@@ -992,15 +1000,145 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
             continue;
         }
         let qc = last_lane_qc(p, m).ok_or(Error::new("missing lane QC"))?;
-        if qc.header().unwrap().block_number != Some(next - 1) || verify_lane_qc(qc, ep)? != last {
+        let certified = match &tips {
+            Some(tips) => tips.certify(qc, m, &mut tip_headers)?,
+            None => verify_lane_qc(qc, ep)?,
+        };
+        if qc.header().unwrap().block_number != Some(next - 1) || certified != last {
             bail!("lane QC for another block than the range ends at");
         }
+    }
+    if !tip_headers.is_empty() {
+        bail!("tip headers that no lane range uses");
     }
     Ok(proposal)
 }
 
+/// The most headers that chain one lane's tips to its LaneQC's block.
+pub const MAX_TIP_CHAIN: usize = 128;
+
+/// The verified tip votes of a proposal.
+pub struct TipVotes<'a> {
+    ep: &'a Epoch,
+    /// Each vote's signer weight and tips.
+    votes: Vec<(u64, &'a [Tip])>,
+}
+
+impl<'a> TipVotes<'a> {
+    /// Verifies every tip vote of `p`: each by another member of `ep`.
+    pub fn verify(p: &'a FullProposal, ep: &'a Epoch) -> Result<Self> {
+        let c = &ep.committee;
+        if p.tip_votes.len() > c.members().len() {
+            bail!(
+                "{} tip votes from {} validators",
+                p.tip_votes.len(),
+                c.members().len()
+            );
+        }
+        let mut signers = Vec::with_capacity(p.tip_votes.len());
+        let mut votes = Vec::with_capacity(p.tip_votes.len());
+        for v in &p.tip_votes {
+            let signer = tip_vote_signer(v, ep)?;
+            if signers.contains(&signer) {
+                bail!("duplicate tip vote");
+            }
+            signers.push(signer);
+            let weight = c.member(&signer).expect("a signer is a member").weight;
+            votes.push((weight, &v.msg.as_ref().expect("a signed vote").tips[..]));
+        }
+        Ok(Self { ep, votes })
+    }
+
+    /// The hash of the header `q` names on `m`'s lane, once members of
+    /// LaneQC weight voted a tip that is that block or chains to it through
+    /// the head of `headers`, which this takes.
+    pub fn certify(&self, q: &LaneQc, m: &Member, headers: &mut &[BlockHeader]) -> Result<Hash> {
+        let c = &self.ep.committee;
+        if !q.sigs.is_empty() {
+            bail!("a lane QC with signatures beside tip votes");
+        }
+        let cut = lane_vote_in(req(q.vote.as_ref(), "vote")?, self.ep)?;
+        let cut_hash = block_header_hash(cut)?;
+        let mut number = req(cut.block_number, "block_number")?;
+        // The hash of each block from the QC's on, by its distance from it.
+        let mut chain = vec![cut_hash];
+        while let Some((next, rest)) = headers.split_first() {
+            if next.lane_id != cut.lane_id {
+                break;
+            }
+            let Some(next_number) = number.checked_add(1) else {
+                bail!("a tip header block number overflowed");
+            };
+            number = next_number;
+            let parent = next.parent_hash.as_deref();
+            if next.block_number != Some(number) || parent != chain.last().map(|h| &h[..]) {
+                bail!("a tip header that does not extend its lane");
+            }
+            if chain.len() > MAX_TIP_CHAIN {
+                bail!("more than {MAX_TIP_CHAIN} tip headers on a lane");
+            }
+            chain.push(block_header_hash(next)?);
+            *headers = rest;
+        }
+        let lane = c.members().iter().position(|other| other.key == m.key);
+        let lane = lane.expect("a member of the committee");
+        let first = number - (chain.len() as u64 - 1);
+        let covers = |tips: &[Tip]| {
+            let tip = &tips[lane];
+            let at = tip.number.and_then(|n| n.checked_sub(first));
+            let voted = at.and_then(|at| chain.get(usize::try_from(at).ok()?));
+            voted.is_some_and(|hash| tip.hash.as_deref() == Some(&hash[..]))
+        };
+        let voted = self.votes.iter().filter(|(_, tips)| covers(tips));
+        let weight: u64 = voted.map(|(weight, _)| weight).sum();
+        if weight <= c.faulty() {
+            bail!(
+                "tip vote weight {weight} below the lane quorum {}",
+                c.faulty() + 1
+            );
+        }
+        Ok(cut_hash)
+    }
+}
+
+/// Verifies a tip vote of a member of `ep`'s committee: one tip for each
+/// lane, in `ep`. Returns its signer.
+pub fn tip_vote_signer(v: &SignedTipVote, ep: &Epoch) -> Result<[u8; 32]> {
+    let vote = req(v.msg.as_ref(), "msg")?;
+    let index = req(vote.epoch_index, "epoch_index")?;
+    if index != ep.index {
+        bail!("epoch_index: got {index}, want {}", ep.index);
+    }
+    req(vote.seq, "seq")?;
+    if vote.tips.len() != ep.committee.members().len() {
+        bail!(
+            "{} tips for {} lanes",
+            vote.tips.len(),
+            ep.committee.members().len()
+        );
+    }
+    // A tip is a number and a hash or neither, so a vote has a bounded size.
+    let well_formed = |tip: &Tip| match (&tip.number, &tip.hash) {
+        (None, None) => true,
+        (Some(_), Some(hash)) => hash.len() == 32,
+        _ => false,
+    };
+    if !vote.tips.iter().all(well_formed) {
+        bail!("a tip that is not a block number and a hash");
+    }
+    signer(&v.sig, &tip_vote_hash(vote), &ep.committee)
+}
+
+/// The hash a member signs to vote `v`.
+pub fn tip_vote_hash(v: &TipVote) -> Hash {
+    msg_hash(MsgKind::TipVote, v)
+}
+
 /// Checks that each of `p`'s LaneQCs names its block and lane.
 fn check_lane_qc_headers(p: &FullProposal) -> Result<()> {
+    if p.lane_qcs.len() > MAX_VALIDATORS {
+        bail!("{} lane QCs", p.lane_qcs.len());
+    }
     for q in &p.lane_qcs {
         let h = req(q.header(), "lane QC vote")?;
         req(h.block_number, "block_number")?;
@@ -1024,7 +1162,7 @@ fn check_range_lanes(header: &RoadBlockHeader, c: &Committee) -> Result<()> {
 
 /// The LaneQC `p` carries for `m`'s lane. sei-tendermint keys the QCs by
 /// lane, so the last one for a lane wins.
-fn last_lane_qc<'a>(p: &'a FullProposal, m: &Member) -> Option<&'a LaneQc> {
+pub fn last_lane_qc<'a>(p: &'a FullProposal, m: &Member) -> Option<&'a LaneQc> {
     p.lane_qcs.iter().rev().find(|q| {
         q.header()
             .and_then(|h| h.lane_id.as_ref())
@@ -1635,6 +1773,13 @@ pub(crate) mod tests {
         padded.lane_qcs.insert(0, forged);
         check_proposal(&padded, &ep.committee, view).unwrap();
         verify_full_proposal(&padded, &vs).unwrap();
+        let mut many = p.clone();
+        many.lane_qcs.resize(MAX_VALIDATORS, p.lane_qcs[0].clone());
+        assert!(check_lane_qc_headers(&many).is_ok());
+        many.lane_qcs.push(p.lane_qcs[0].clone());
+        assert!(check_lane_qc_headers(&many).is_err());
+        assert!(check_proposal(&many, &ep.committee, view).is_err());
+        assert!(verify_full_proposal(&many, &vs).is_err());
         // Both reject a malformed LaneQC, or a range without its LaneQC,
         // before verifying any LaneQC.
         let mut malformed = p.clone();

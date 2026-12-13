@@ -694,7 +694,7 @@ pub fn required_gas(input: &[u8]) -> u64 {
 }
 
 pub fn run(call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
-    if call.delegate_call {
+    if call.delegate_call || call.call_code {
         return NativeOutcome::Halt("cannot delegatecall params".into());
     }
     match is_param(call.input) {

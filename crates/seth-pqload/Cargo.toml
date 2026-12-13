@@ -16,6 +16,7 @@ pq = [
     "dep:jsonrpsee",
     "dep:k256",
     "dep:rayon",
+    "dep:serde",
     "dep:serde_json",
     "dep:seth-evm-tx",
     "dep:seth-p2p",
@@ -34,6 +35,8 @@ hex = { optional = true, workspace = true }
 jsonrpsee = { optional = true, workspace = true, features = ["http-client"] }
 k256 = { optional = true, workspace = true }
 rayon = { optional = true, workspace = true }
+# jsonrpsee-types needs serde's std support even in a standalone build.
+serde = { optional = true, workspace = true }
 serde_json = { optional = true, workspace = true }
 seth-evm-tx = { optional = true, path = "../seth-evm-tx" }
 seth-p2p = { optional = true, path = "../seth-p2p" }

@@ -4958,6 +4958,7 @@ dependencies = [
  "jsonrpsee",
  "k256 0.13.4",
  "rayon",
+ "serde",
  "serde_json",
  "seth-evm-tx",
  "seth-p2p",

@@ -211,16 +211,18 @@ fn open_chain(
         head: None,
         next: first_road,
         started: first_road,
-        computed: BTreeMap::new(),
-        checked: first_road - 1,
-        signed: BTreeMap::new(),
+        hashes: AppHashTracker {
+            checked: first_road - 1,
+            ..Default::default()
+        },
         store: None,
         recorder: None,
         recent_roads: Arc::default(),
-        saved: first_road - 1,
-        saved_checked: first_road - 1,
-        saving: None,
-        queued: None,
+        saves: SaveState {
+            saved: first_road - 1,
+            checked: first_road - 1,
+            ..Default::default()
+        },
         save_before_halt: false,
         history: flags.retention.roads,
         validator: None,
@@ -259,11 +261,14 @@ fn open_chain(
         seth_executor::require_classical_state(chain.state.view()).map_err(|e| e.to_string())?;
         chain.saved_rows = Arc::new(Mutex::new(chain.state.base().cloned()));
         chain.record_epochs().map_err(|e| at(&e))?;
-        chain.saved_checked = chain.checked;
-        chain.epochs.check(chain.checked + 1).map_err(|e| at(&e))?;
+        chain.saves.checked = chain.hashes.checked;
         chain
             .epochs
-            .reach(chain.next - 1, chain.checked + 1)
+            .check(chain.hashes.checked + 1)
+            .map_err(|e| at(&e))?;
+        chain
+            .epochs
+            .reach(chain.next - 1, chain.hashes.checked + 1)
             .map_err(|e| at(&e))?;
         if let Some((dir, chain_id)) = flags.snapshots.as_ref().zip(snapshot_chain_id) {
             let producer = snapshot::Producer::new(
@@ -380,7 +385,7 @@ async fn start_services(
         member = Some(running);
     }
     METRICS.next_road.store(chain.next, Relaxed);
-    METRICS.checked_road.store(chain.checked, Relaxed);
+    METRICS.checked_road.store(chain.hashes.checked, Relaxed);
     // Tasks that run until the process stops; any of them ending stops it.
     let mut actors = JoinSet::new();
     if let Some(addr) = &flags.metrics {

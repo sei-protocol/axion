@@ -26,7 +26,7 @@ const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts 
                      \x20                      [--presigned DIR] [--maker-share PCT --maker-rate R [--batch-ms MS]]\n\
                      \x20      --maker-share sends that percentage of each step from accounts sending R a second\n\
                      \x20      each; --batch-ms has each sign what it sends in that long under one signature.\n\
-                     AUTH defaults to mldsa65; net enables the selected PQ scheme at genesis.";
+                     net defaults to mldsa65. run uses the scheme saved by net; older directories require --auth.";
 
 pub const CHAIN_ID: u64 = 713_799;
 
@@ -221,9 +221,26 @@ fn flag<T: std::str::FromStr>(flags: &HashMap<&str, &str>, flag: &str) -> Result
         .map_err(|_| format!("--{flag} {value} is not valid"))
 }
 
-fn auth(flags: &HashMap<&str, &str>) -> Result<Auth, String> {
-    let name = flags.get("auth").copied().unwrap_or("mldsa65");
-    Auth::parse(name).ok_or(format!("--auth {name} is not valid\n{USAGE}"))
+fn auth<'a>(
+    flags: &HashMap<&str, &'a str>,
+    network: Option<&'a serde_json::Value>,
+) -> Result<(Auth, &'a str), String> {
+    let requested = flags.get("auth").copied();
+    let name = match network {
+        None => requested.unwrap_or("mldsa65"),
+        Some(calibration) => match calibration.get("auth") {
+            Some(saved) => {
+                let saved = saved.as_str().ok_or("invalid auth in calibration.json")?;
+                if requested.is_some_and(|name| name != saved) {
+                    return Err(format!("--auth must match the network's {saved}"));
+                }
+                saved
+            }
+            None => requested.ok_or("this network predates saved auth; pass --auth")?,
+        },
+    };
+    let auth = Auth::parse(name).ok_or_else(|| format!("--auth {name} is not valid\n{USAGE}"))?;
+    Ok((auth, name))
 }
 
 #[cfg(test)]
@@ -231,7 +248,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_to_ml_dsa_65() {
-        assert!(matches!(auth(&HashMap::new()), Ok(Auth::Pq(ML_DSA_65))));
+    fn only_new_networks_default_to_ml_dsa_65() {
+        let flags = HashMap::new();
+        assert!(matches!(
+            auth(&flags, None),
+            Ok((Auth::Pq(ML_DSA_65), "mldsa65"))
+        ));
+        let saved = serde_json::json!({"auth": "mldsa87"});
+        assert!(matches!(
+            auth(&flags, Some(&saved)),
+            Ok((Auth::Pq(ML_DSA_87), "mldsa87"))
+        ));
+        let explicit = HashMap::from([("auth", "classical")]);
+        assert!(auth(&explicit, Some(&saved)).is_err());
+        let old = serde_json::json!({});
+        assert!(auth(&flags, Some(&old)).is_err());
+        assert!(matches!(
+            auth(&explicit, Some(&old)),
+            Ok((Auth::Classical, "classical"))
+        ));
     }
 }

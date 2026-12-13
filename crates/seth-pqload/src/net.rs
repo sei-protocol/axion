@@ -43,7 +43,7 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
     let dir = Path::new(&dir);
     let validators: u64 = flag(flags, "validators")?;
     let accounts: u64 = flag(flags, "accounts")?;
-    let auth = auth(flags)?;
+    let (auth, auth_name) = auth(flags, None)?;
     let base: u16 = flags
         .get("base-port")
         .map_or(Ok(26000), |p| p.parse())
@@ -144,7 +144,9 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         "consensus_params": {"block": {"max_gas": "1000000000000", "max_gas_wanted": "-1"}},
     });
     fs::write(dir.join("genesis.json"), genesis.to_string()).map_err(io)?;
-    fs::write(dir.join("calibration.json"), calibration(auth).to_string()).map_err(io)
+    let mut costs = calibration(auth);
+    costs["auth"] = auth_name.into();
+    fs::write(dir.join("calibration.json"), costs.to_string()).map_err(io)
 }
 
 /// What checking one transaction's signature costs one idle core, in

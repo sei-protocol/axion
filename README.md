@@ -22,6 +22,8 @@ The default build is classical. It omits post-quantum (PQ) RPC methods and refus
 
 The feature adds support, not activation. The registry controls account authorization, `h_batch` controls batching, and `pq_consensus` selects committee signatures and hybrid peer key agreement. Relay transactions remain unauthorized. The `seth-pqload` and `seth-pqscale` tools also require `--features pq`.
 
+**Upgrading a PQ committee:** The offline root signs the scheme byte. Certificates with the old IDs `0x65` and `0x87` cannot be converted by editing that byte. Before upgrading, have each validator reissue its certificate offline with `seth_p2p::hot::Cert::certify`, its existing validator and hot public keys, a higher serial and the matching scheme (`0x08` for ML-DSA-65 or `0x09` for ML-DSA-87). Hex-encode the result of `Cert::encode` and replace that validator's `pq_hot_cert` in the committee configuration. Distribute the complete configuration to all validators and followers and switch binaries together. A missing valid certificate prevents startup.
+
 ### Run a local validator network
 
 The script below starts a committee of four validators on your machine. First it makes a validator key and a node key for each member, in the key file format that sei-tendermint uses. Then it writes the committee file (`autobahn.json`) and a minimal genesis file, and starts the four validators in the background. The script runs in a subshell: it stops if a setup step fails, for example if `localnet` already exists, and its `umask 077` keeps the private keys readable only by you without changing your shell. The committee and genesis files stay readable by all, so the Docker image below can read them. You need OpenSSL 3 and `xxd`.

@@ -11,6 +11,7 @@ use alloy_primitives::U256;
 use seth_executor::FlatState;
 use seth_giga::autobahn::Alloc;
 use seth_giga::cursor::{cursor_value, CURSOR_KEY, CURSOR_STORE, GENESIS_ALLOC_KEY};
+use seth_giga::epochs::{ConsensusParams, EpochParams, EPOCH_KEY, EPOCH_STORE};
 use seth_state_layout::flat::{database_name, Database, Write};
 use seth_state_layout::{balance_key, storage_key};
 
@@ -34,6 +35,18 @@ fn dump(dir: &Path) {
         value: Some(value.to_vec()),
     };
     let mut state = FlatState::new();
+    let epochs = EpochParams {
+        first_road: 1,
+        params: ConsensusParams {
+            max_gas: GAS.parse().unwrap(),
+            ..Default::default()
+        },
+        weights: vec![([1; 32], 1)],
+    };
+    let registry = epochs.genesis().unwrap().encode();
+    state
+        .apply_store(EPOCH_STORE, 1, &[write(EPOCH_KEY, &registry)])
+        .unwrap();
     let a = [1; 20];
     state
         .apply(1, &[write(&balance_key(&a), &[1; 32])])

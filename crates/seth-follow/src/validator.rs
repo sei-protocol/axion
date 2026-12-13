@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use seth_giga::epochs::ConsensusParams;
 use seth_p2p::autobahn::Timestamp;
 use seth_p2p::follow::Epochs;
 use seth_p2p::giga::{client_config, server_config, BULK_KINDS};
@@ -30,7 +31,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Semaphore};
 use tokio::task::JoinHandle;
 
-use crate::genesis::GasLimits;
 use crate::hosts::{Hosts, Place};
 use crate::{invalid, Peer, DIAL_TIMEOUT, RECONNECT};
 
@@ -61,10 +61,8 @@ pub struct Options {
     pub addr: String,
     pub evm_rpc: String,
     pub genesis: PathBuf,
-    pub gas: GasLimits,
-    pub view_timeout: Duration,
+    pub params: ConsensusParams,
     pub lane_votes_to_owner: bool,
-    pub min_road_block_interval: Duration,
     pub tick: Duration,
     pub mempool: usize,
     pub served_mib: usize,
@@ -94,19 +92,16 @@ pub async fn start(
     }
     let genesis =
         genesis_time(&opts.genesis).map_err(|e| format!("{}: {e}", opts.genesis.display()))?;
-    if opts.gas.max_gas_wanted == 0 {
-        tracing::warn!("genesis max_gas_wanted is 0, so this member's lane takes no transactions");
-    }
     let node = Node::open(Config {
         seed: key,
         dir: dir.to_owned(),
         epochs,
         start,
         genesis,
-        view_timeout: opts.view_timeout,
+        view_timeout: opts.params.view_timeout,
         lane_votes_to_owner: opts.lane_votes_to_owner,
-        min_road_block_interval: opts.min_road_block_interval,
-        limits: limits(opts.gas),
+        road_interval: opts.params.road_interval,
+        limits: limits(opts.params),
         mempool: opts.mempool,
         tick: opts.tick,
         served_bytes: opts.served_mib.saturating_mul(1 << 20),
@@ -452,11 +447,11 @@ impl Me {
 
 /// What this member's lane blocks may hold: a transaction declares its gas
 /// limit as both the gas it wants and the gas it is estimated to use.
-fn limits(gas: GasLimits) -> Limits {
+fn limits(params: ConsensusParams) -> Limits {
     Limits {
-        txs: seth_p2p::verify::MAX_TXS,
-        gas_wanted: gas.max_gas_wanted,
-        gas_estimated: gas.max_gas,
+        txs: params.max_txs as usize,
+        gas_wanted: params.max_gas_wanted,
+        gas_estimated: params.max_gas,
     }
 }
 
@@ -560,16 +555,17 @@ mod tests {
             },
             view_timeout: Duration::from_secs(2),
             lane_votes_to_owner: false,
-            limits: limits(GasLimits {
+            limits: limits(ConsensusParams {
                 max_gas: 1,
                 max_gas_wanted: 1,
+                ..Default::default()
             }),
             mempool: 1,
             tick: Duration::from_millis(20),
             served_bytes: 1,
             served_disk_roads: 1,
             served_disk_bytes: 1,
-            min_road_block_interval: Duration::ZERO,
+            road_interval: Duration::ZERO,
         })
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -728,9 +724,10 @@ mod tests {
 
     #[test]
     fn lane_blocks_keep_to_the_genesis_gas_limits() {
-        let gas = GasLimits {
-            max_gas: 100_000_000,
-            max_gas_wanted: 50_000_000,
+        let gas = ConsensusParams {
+            max_gas: 41_000_000,
+            max_gas_wanted: 45_000_000,
+            ..Default::default()
         };
         let mut pool = Mempool::new(limits(gas), 10);
         let tx = |nonce, gas| Tx {
@@ -743,7 +740,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            pool.insert(tx(0, 50_000_001), 0, U256::ZERO),
+            pool.insert(tx(0, 41_000_001), 0, U256::ZERO),
             Err(Refused::TooLarge)
         );
         for nonce in 0..3 {
@@ -751,6 +748,11 @@ mod tests {
         }
         let block = pool.seal(SystemTime::UNIX_EPOCH);
         assert_eq!(block.total_gas_wanted, Some(40_000_000));
+        assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs.len(), 1);
+        let mut pool = Mempool::new(limits(ConsensusParams { max_txs: 1, ..gas }), 10);
+        for nonce in 0..2 {
+            pool.insert(tx(nonce, 1), 0, U256::ZERO).unwrap();
+        }
         assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs.len(), 1);
     }
 

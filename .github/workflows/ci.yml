@@ -53,13 +53,13 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: sei-protocol/specs
-          ref: c0dbe4d8d650f0fb5d6b8d297ecffc7eaba2ddd2
+          ref: ce9e2b45432342eb23e91ca2f3a861d2c23433c4
           path: transition
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false
 
       - name: Update the supported vectors
-        run: cp transition/vectors/{02-epoch-registry,02-genesis-autobahn,03-*,04-state-sync,05-pq-blocks}.json specs/vectors/
+        run: bash scripts/epoch-vectors.sh transition specs
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -267,13 +267,13 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: sei-protocol/specs
-          ref: c0dbe4d8d650f0fb5d6b8d297ecffc7eaba2ddd2
+          ref: ce9e2b45432342eb23e91ca2f3a861d2c23433c4
           path: transition
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false
 
       - name: Update the supported vectors
-        run: cp transition/vectors/{02-epoch-registry,02-genesis-autobahn,03-*,04-state-sync,05-pq-blocks}.json specs/vectors/
+        run: bash scripts/epoch-vectors.sh transition specs
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master

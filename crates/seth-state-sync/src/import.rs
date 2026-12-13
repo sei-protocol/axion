@@ -67,7 +67,6 @@ pub struct VerifiedSnapshot {
 /// Result of a complete chapter 04 import (steps R, P1..P6, M1..M5, C1..C5, F1, A1..A3).
 #[derive(Debug, Clone)]
 pub struct VerifiedImport {
-    pub registry: epochs::Registry,
     pub snapshot: VerifiedSnapshot,
     pub proof: VerifiedProof,
     pub cursor: ParsedCursor,
@@ -465,7 +464,6 @@ pub fn verify_anchor(
     }
 
     Ok(VerifiedImport {
-        registry,
         snapshot,
         proof: verified_proof,
         cursor,

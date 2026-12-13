@@ -222,9 +222,8 @@ pub fn open_dir(
     anchor: &TrustAnchor,
     now_secs: u64,
     chain_id: u64,
-    gas_limit: u64,
+    expected: crate::import::ChainParams,
     committee: &[u8],
-    genesis: (u64, seth_giga::epochs::ConsensusParams),
     params: &Params,
 ) -> Result<(Box<dyn Store>, bool)> {
     let mut build = |store: &dyn State| -> Result<u64> {
@@ -280,14 +279,13 @@ pub fn open_dir(
         crash::point("rows");
         let snapshot = tally.finish(manifest, app_data, certified_app_hash)?;
         let verified = verify_anchor(anchor, &proof, proved, snapshot, road)?;
-        verified.registry.check_genesis(genesis.0, genesis.1)?;
         if checker.lattice.checksum() != verified.snapshot.app_data.state_hash {
             return Err("imported state hash does not match verified snapshot".into());
         }
         checker.start(
             store,
             verified.proof.app_hash,
-            gas_limit,
+            expected,
             Some(verified.proof.header_hash),
         )?;
         Ok(road)
@@ -837,9 +835,8 @@ mod tests {
             &epoch_anchor,
             1_700_000_000 + MAX_ANCHOR_AGE,
             chain_id,
-            gas_limit,
+            crate::import::tests::chain(gas_limit),
             b"committee",
-            (1, Default::default()),
             &Params::PROTOCOL,
         )
         .unwrap();
@@ -861,9 +858,12 @@ mod tests {
             &app_anchor,
             u64::MAX,
             chain_id,
-            gas_limit,
+            crate::import::ChainParams {
+                first_road: 1,
+                params: changed,
+                gas_limit,
+            },
             b"committee",
-            (1, changed),
             &Params::PROTOCOL,
         )
         .err()
@@ -878,9 +878,8 @@ mod tests {
             &app_anchor,
             u64::MAX,
             chain_id,
-            gas_limit,
+            crate::import::tests::chain(gas_limit),
             b"committee",
-            (1, Default::default()),
             &Params::PROTOCOL,
         )
         .unwrap();
@@ -899,9 +898,8 @@ mod tests {
             &epoch_anchor,
             1_700_000_000 + MAX_ANCHOR_AGE + 1,
             chain_id,
-            gas_limit,
+            crate::import::tests::chain(gas_limit),
             b"committee",
-            (1, Default::default()),
             &Params::PROTOCOL,
         )
         .err()
@@ -974,9 +972,8 @@ mod tests {
             &TrustAnchor::AppHash(app_data.hash()),
             0,
             chain_id,
-            gas_limit,
+            crate::import::tests::chain(gas_limit),
             b"committee",
-            (1, Default::default()),
             &Params::PROTOCOL,
         )
         .unwrap();
@@ -1006,9 +1003,8 @@ mod tests {
             },
             0,
             chain_id,
-            gas_limit,
+            crate::import::tests::chain(gas_limit),
             b"committee",
-            (1, Default::default()),
             &Params::PROTOCOL,
         )
         .unwrap();

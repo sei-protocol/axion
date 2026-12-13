@@ -23,13 +23,13 @@ use seth_p2p::{ed25519, hot};
 use crate::persisted::Inner;
 use crate::signature;
 
-/// The most blocks of one lane a proposal may certify.
-pub(crate) const MAX_LANE_RANGE: u64 = 10;
-
 /// Whether a road whose lane starts at `first` may take `qc`'s block.
-fn advances(first: u64, qc: &LaneQc) -> bool {
-    let end = qc.header().and_then(|h| h.block_number).map(|n| n + 1);
-    end.is_some_and(|end| end > first && end - first <= MAX_LANE_RANGE)
+fn advances(first: u64, qc: &LaneQc, cap: u64) -> bool {
+    let end = qc
+        .header()
+        .and_then(|h| h.block_number)
+        .and_then(|n| n.checked_add(1));
+    end.is_some_and(|end| end > first && end - first <= cap)
 }
 /// How many view numbers past the current one votes and proposals are held for.
 const AHEAD: u64 = 4;
@@ -757,7 +757,8 @@ impl Consensus {
         for m in self.epoch.committee.members() {
             let (_, first, _) = lane_range(spec.committed, (m.key, m.joined))?;
             let (mut next, mut last) = (first, Hash::default());
-            if let Some(qc) = lane_qcs.get(&m.key).filter(|qc| advances(first, qc)) {
+            let cap = self.epoch.committee.lane_limits().range();
+            if let Some(qc) = lane_qcs.get(&m.key).filter(|qc| advances(first, qc, cap)) {
                 let header = qc.header().unwrap();
                 (next, last) = (header.block_number.unwrap() + 1, block_header_hash(header)?);
                 qcs.push(qc.clone());

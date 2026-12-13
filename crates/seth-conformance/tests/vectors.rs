@@ -12,7 +12,7 @@ use seth_giga::apphash::AppHashData;
 use seth_giga::base_fee::Rules;
 use seth_giga::cursor::{cursor_value, legacy_hash};
 use seth_giga::epochs::{
-    staking_weights, ConsensusParams, Epoch, EpochError, EpochParams, Member, Registry,
+    staking_weights, ConsensusParams, Epoch, EpochError, EpochParams, LaneLimits, Member, Registry,
 };
 use seth_gov::params::{self, Evm};
 use seth_gov::staking;
@@ -585,8 +585,10 @@ fn consensus_params(v: &Value) -> Result<ConsensusParams, String> {
         epoch_length: json_u64(&v["epoch_length"])?,
         view_timeout: Duration::from_nanos(json_u64(&v["view_timeout"])?),
         road_interval: Duration::from_nanos(json_u64(&v["road_interval"])?),
-        lane_range_cap: json_u64(&v["lane_range_cap"])?,
-        lane_buffer_cap: json_u64(&v["lane_buffer_cap"])?,
+        lanes: LaneLimits::new(
+            json_u64(&v["lane_range_cap"])?,
+            json_u64(&v["lane_buffer_cap"])?,
+        )?,
         max_gas: json_u64(&v["max_gas"])?,
         max_gas_wanted: json_u64(&v["max_gas_wanted"])?,
         max_txs: json_u64(&v["max_txs"])?,
@@ -999,6 +1001,21 @@ fn hashed(name: &str, v: &Value) -> Built<(Vec<u8>, ab::Hash)> {
 /// Seth's encoding of the message `name` built from `v`.
 fn encode(name: &str, v: &Value) -> Built<Vec<u8>> {
     Ok(match name {
+        "autobahn.Epoch" => Epoch {
+            params: consensus_params(&v["params"])?,
+            index: json_u64(&v["index"])?,
+            first_road: json_u64(&v["first_road"])?,
+            next_road: json_u64(&v["next_road"])?,
+            members: many(&v["committee"], "members", |m| {
+                let lane = &m["lane_id"];
+                Ok(Member {
+                    key: fixed_hex(&lane["validator"]["ed25519"], "validator")?,
+                    joined: json_u64(&lane["joined"])?,
+                    weight: json_u64(&m["weight"])?,
+                })
+            })?,
+        }
+        .encode(),
         "autobahn.LaneQC" => lane_qc(v)?.encode_to_vec(),
         "autobahn.FullCommitQC" => full_commit_qc(v)?.encode_to_vec(),
         "autobahn.AppQC" => app_qc(v)?.encode_to_vec(),
@@ -1141,11 +1158,16 @@ fn check_road_parent(case: &Value) -> Result<(), String> {
             })
         })
         .collect::<Built<Vec<_>>>()?;
+    let mut committee = seth_p2p::verify::Committee::new(members).map_err(|e| e.to_string())?;
+    if let Some(cap) = input.get("lane_range_cap") {
+        let limits = LaneLimits::new(json_u64(cap)?, committee.lane_limits().buffer())?;
+        committee = committee.with_lane_limits(limits);
+    }
     let ep = seth_p2p::verify::Epoch {
         index: json_u64(&input["epoch_index"])?,
         first_road: json_u64(&input["first_road"])?,
         next_road: u64::MAX,
-        committee: seth_p2p::verify::Committee::new(members).map_err(|e| e.to_string())?,
+        committee,
     };
     let parent = match &input["parent"] {
         Value::Null => None,
@@ -2401,14 +2423,7 @@ fn vectors() {
         let prefix = stem.get(..2).unwrap_or_default();
         for case in doc["cases"].as_array().expect("cases array") {
             let name = case["name"].as_str().unwrap_or("unnamed");
-            // Seth writes an Epoch only inside the epoch registry row, which
-            // `02-epoch-registry` checks.
-            if stem == "02-messages" && case["input"]["message"] == "autobahn.Epoch" {
-                skipped.push(format!("{stem}/{name}"));
-                continue;
-            }
-            #[cfg(not(feature = "pq"))]
-            if stem == "05-pq-blocks" {
+            if !cfg!(feature = "pq") && stem == "05-pq-blocks" {
                 skipped.push(format!("{stem}/{name}"));
                 continue;
             }

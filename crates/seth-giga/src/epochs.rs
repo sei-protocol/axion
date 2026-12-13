@@ -8,6 +8,8 @@ use alloy_primitives::{hex, keccak256, U256};
 
 use seth_executor::{Row, View};
 use seth_state_layout::flat;
+use seth_types::MAX_TXS_PER_LANE_BLOCK;
+pub use seth_types::{LaneLimits, MAX_VALIDATORS};
 
 /// The FlatKV store of the epoch registry row.
 pub const EPOCH_STORE: &str = "autobahn";
@@ -15,8 +17,6 @@ pub const EPOCH_STORE: &str = "autobahn";
 pub const EPOCH_KEY: &[u8] = b"epoch_registry";
 /// Roads per epoch when genesis leaves `autobahn.epoch_length` unset.
 pub const DEFAULT_EPOCH_LENGTH: u64 = 108_000;
-/// The most validators a committee holds.
-pub const MAX_VALIDATORS: usize = 100;
 /// The newest epochs the registry keeps.
 const KEPT: usize = 3;
 
@@ -27,8 +27,7 @@ pub struct ConsensusParams {
     pub epoch_length: u64,
     pub view_timeout: Duration,
     pub road_interval: Duration,
-    pub lane_range_cap: u64,
-    pub lane_buffer_cap: u64,
+    pub lanes: LaneLimits,
     pub max_gas: u64,
     pub max_gas_wanted: u64,
     pub max_txs: u64,
@@ -40,11 +39,10 @@ impl Default for ConsensusParams {
             epoch_length: DEFAULT_EPOCH_LENGTH,
             view_timeout: Duration::from_millis(1500),
             road_interval: Duration::from_millis(150),
-            lane_range_cap: 10,
-            lane_buffer_cap: 40,
+            lanes: LaneLimits::default(),
             max_gas: 100_000_000,
             max_gas_wanted: 50_000_000,
-            max_txs: 2000,
+            max_txs: MAX_TXS_PER_LANE_BLOCK as u64,
         }
     }
 }
@@ -62,17 +60,10 @@ impl ConsensusParams {
                 "expected 0 < road_interval < view_timeout in int64 nanoseconds",
             ));
         }
-        if !(1..=20).contains(&self.lane_range_cap) {
-            return Err(error("lane_range_cap must be in 1..=20"));
-        }
-        if !(self.lane_range_cap..=u64::MAX / MAX_VALIDATORS as u64).contains(&self.lane_buffer_cap)
-        {
-            return Err(error("invalid lane_buffer_cap"));
-        }
         if self.max_gas == 0 || self.max_gas_wanted == 0 {
             return Err(error("max_gas and max_gas_wanted must be positive"));
         }
-        if !(1..=2000).contains(&self.max_txs) {
+        if !(1..=MAX_TXS_PER_LANE_BLOCK as u64).contains(&self.max_txs) {
             return Err(error("max_txs must be in 1..=2000"));
         }
         Ok(())
@@ -83,8 +74,8 @@ impl ConsensusParams {
         field_uint(&mut out, 1, self.epoch_length);
         field_uint(&mut out, 2, self.view_timeout.as_nanos() as u64);
         field_uint(&mut out, 3, self.road_interval.as_nanos() as u64);
-        field_uint(&mut out, 4, self.lane_range_cap);
-        field_uint(&mut out, 5, self.lane_buffer_cap);
+        field_uint(&mut out, 4, self.lanes.range());
+        field_uint(&mut out, 5, self.lanes.buffer());
         field_uint(&mut out, 6, self.max_gas);
         field_uint(&mut out, 7, self.max_gas_wanted);
         field_uint(&mut out, 8, self.max_txs);
@@ -108,8 +99,7 @@ impl ConsensusParams {
             epoch_length,
             view_timeout: Duration::from_nanos(timeout),
             road_interval: Duration::from_nanos(interval),
-            lane_range_cap,
-            lane_buffer_cap,
+            lanes: LaneLimits::new(lane_range_cap, lane_buffer_cap).map_err(error)?,
             max_gas,
             max_gas_wanted,
             max_txs,
@@ -409,7 +399,10 @@ impl Registry {
             e.validate_params()?;
             check_members(&e.members)?;
             if let Some(prev) = i.checked_sub(1).map(|p| &epochs[p]) {
-                if prev.index.checked_add(1) != Some(e.index) || prev.next_road != e.first_road {
+                if prev.index.checked_add(1) != Some(e.index)
+                    || prev.next_road != e.first_road
+                    || prev.params != e.params
+                {
                     return Err(error(format!(
                         "epoch {} does not follow epoch {}",
                         e.index, prev.index
@@ -452,27 +445,7 @@ impl Registry {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         for e in &self.epochs {
-            let mut members = Vec::new();
-            for m in &e.members {
-                let mut lane = Vec::new();
-                field_bytes(&mut lane, 1, &{
-                    let mut key = Vec::new();
-                    field_bytes(&mut key, 1, &m.key);
-                    key
-                });
-                field_uint(&mut lane, 2, m.joined);
-                let mut member = Vec::new();
-                field_bytes(&mut member, 1, &lane);
-                field_uint(&mut member, 2, m.weight);
-                field_bytes(&mut members, 1, &member);
-            }
-            let mut epoch = Vec::new();
-            field_uint(&mut epoch, 1, e.index);
-            field_bytes(&mut epoch, 2, &members);
-            field_uint(&mut epoch, 3, e.first_road);
-            field_uint(&mut epoch, 4, e.next_road);
-            field_bytes(&mut epoch, 5, &e.params.encode());
-            field_bytes(&mut out, 1, &epoch);
+            field_bytes(&mut out, 1, &e.encode());
         }
         out
     }
@@ -495,6 +468,31 @@ impl Registry {
 }
 
 impl Epoch {
+    /// Canonical protobuf bytes of one epoch in the registry.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut members = Vec::new();
+        for m in &self.members {
+            let mut lane = Vec::new();
+            field_bytes(&mut lane, 1, &{
+                let mut key = Vec::new();
+                field_bytes(&mut key, 1, &m.key);
+                key
+            });
+            field_uint(&mut lane, 2, m.joined);
+            let mut member = Vec::new();
+            field_bytes(&mut member, 1, &lane);
+            field_uint(&mut member, 2, m.weight);
+            field_bytes(&mut members, 1, &member);
+        }
+        let mut epoch = Vec::new();
+        field_uint(&mut epoch, 1, self.index);
+        field_bytes(&mut epoch, 2, &members);
+        field_uint(&mut epoch, 3, self.first_road);
+        field_uint(&mut epoch, 4, self.next_road);
+        field_bytes(&mut epoch, 5, &self.params.encode());
+        epoch
+    }
+
     pub fn validate_params(&self) -> Result<(), EpochError> {
         self.params.validate()?;
         if self.next_road.checked_sub(self.first_road) != Some(self.params.epoch_length) {

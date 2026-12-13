@@ -88,7 +88,6 @@ fn bench_chain(state: FlatState, store: Option<Arc<RedbStore>>) -> Chain {
     Chain {
         engine: Box::new(BlockStm::default()),
         network: Network::giga_testnet_0(u64::MAX / 4),
-        max_gas_wanted: u64::MAX,
         epochs: Registry::open(genesis, None).unwrap(),
         state,
         tip: Tip::default(),

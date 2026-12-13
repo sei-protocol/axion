@@ -234,7 +234,7 @@ impl Registry {
             index,
             first_road,
             next_road,
-            committee,
+            committee: committee.with_lane_limits(self.0.params.lanes),
         })
     }
 
@@ -376,6 +376,26 @@ mod tests {
     }
 
     #[test]
+    fn rollover_and_restart_keep_the_genesis_lane_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = ConsensusParams {
+            epoch_length: LENGTH,
+            lanes: seth_giga::epochs::LaneLimits::new(13, 27).unwrap(),
+            ..Default::default()
+        };
+        let open = || Registry::with_params(genesis(1, 5), params, Some(dir.path())).unwrap();
+        let r = open();
+        r.reach(5 + LENGTH - 1, 5).unwrap();
+        drop(r);
+        let r = open();
+        for i in 0..=2 {
+            let epoch = r.epoch(5 + LENGTH * i).unwrap();
+            assert_eq!(epoch.committee.lane_limits(), params.lanes);
+        }
+        assert!(r.snapshot_epochs().iter().all(|e| e.params == params));
+    }
+
+    #[test]
     fn the_state_row_sets_the_committees() {
         let r = Registry::open(genesis(1, 5), None).unwrap();
         let params = seth_giga::epochs::EpochParams {
@@ -430,7 +450,7 @@ mod tests {
         let r = Registry::open(genesis(1, 5), Some(&dir)).unwrap();
         assert_eq!((weight(&r, 2), weight(&r, 3)), (Some(1), None));
         let mut changed = r.0.params;
-        changed.lane_buffer_cap += 1;
+        changed.lanes = seth_giga::epochs::LaneLimits::new(3, 5).unwrap();
         assert!(Registry::with_params(genesis(1, 5), changed, Some(&dir)).is_err());
         // Saved epochs are served as saved, not derived again.
         let mut saved = r.0.epochs.read().unwrap().clone();

@@ -90,7 +90,7 @@ fn to_p2p_epoch(e: &epochs::Epoch) -> Result<P2pEpoch, String> {
         index: e.index,
         first_road: e.first_road,
         next_road: e.next_road,
-        committee,
+        committee: committee.with_lane_limits(e.params.lanes),
     })
 }
 

@@ -18,13 +18,10 @@ use crate::{changelog, Computed};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// Why a store refuses a state that followed another network, or that a
-/// Seth followed before the epoch registry row was always in the state or
-/// before the app hash held the chain ID.
+/// Why a store refuses state from a different network or an older commitment.
 pub(crate) const OTHER_NETWORK: &str = "the network's committee, first road, chain ID, gas limit, \
-    genesis alloc or genesis epoch length differs from the one this state followed, or the state \
-    predates the epoch registry row or the chain ID in the app hash; reset the network and follow \
-    it from an empty data directory";
+    genesis alloc or epoch parameters differ from those this state followed, or the state \
+    predates the current app hash format; reset the network and follow it from an empty data directory";
 
 /// Whether a FlatKV value has a valid length for its database, including its header.
 pub(crate) fn valid_row_length(database: Database, len: usize) -> bool {

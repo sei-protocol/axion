@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 
-use crate::epochs::ConsensusParams;
+use crate::epochs::{ConsensusParams, LaneLimits};
 
 /// The effective Autobahn parameters, defaults applied.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -36,9 +36,17 @@ struct Fields {
 impl AutobahnParams {
     /// Reads the parameters from the JSON text of a genesis file.
     pub fn parse(genesis: &[u8]) -> Result<Self, String> {
+        Self::parse_with_block_gas(genesis).map(|(params, _)| params)
+    }
+
+    /// The execution limit comes from the same ordered JSON fields as the
+    /// producer fallback. Execution, unlike production, requires positive gas.
+    pub fn parse_with_block_gas(genesis: &[u8]) -> Result<(Self, Option<u64>), String> {
         let mut de = serde_json::Deserializer::from_slice(genesis);
         let (f, gas) = de.deserialize_any(Document).map_err(|e| e.to_string())?;
         de.end().map_err(|e| e.to_string())?;
+        let max_gas = Gas::limit(gas.max)?;
+        let max_gas_wanted = Gas::limit(gas.wanted)?;
         let d = ConsensusParams::default();
         let nanos = |ns: Option<i64>, default| match ns {
             Some(n) if n <= 0 => Err("autobahn: expected a positive duration"),
@@ -49,24 +57,51 @@ impl AutobahnParams {
             epoch_length: f.epoch_length.unwrap_or(d.epoch_length),
             view_timeout: nanos(f.view_timeout, d.view_timeout)?,
             road_interval: nanos(f.road_interval, d.road_interval)?,
-            lane_range_cap: f.lane_range_cap.unwrap_or(d.lane_range_cap),
-            lane_buffer_cap: f.lane_buffer_cap.unwrap_or(d.lane_buffer_cap),
-            max_gas: f.max_gas.or(gas.max).unwrap_or(d.max_gas),
-            max_gas_wanted: f.max_gas_wanted.or(gas.wanted).unwrap_or(d.max_gas_wanted),
+            lanes: LaneLimits::new(
+                f.lane_range_cap.unwrap_or(d.lanes.range()),
+                f.lane_buffer_cap.unwrap_or(d.lanes.buffer()),
+            )
+            .map_err(|e| format!("autobahn: {e}"))?,
+            max_gas: f.max_gas.or(max_gas).unwrap_or(d.max_gas),
+            max_gas_wanted: f
+                .max_gas_wanted
+                .or(max_gas_wanted)
+                .unwrap_or(d.max_gas_wanted),
             max_txs: f.max_txs.unwrap_or(d.max_txs),
         };
         epoch.validate().map_err(|e| format!("autobahn: {e}"))?;
-        Ok(Self {
-            epoch,
-            lane_votes_to_owner: f.lane_votes_to_owner.unwrap_or_default(),
-        })
+        let block_gas = if gas.present {
+            max_gas.filter(|&limit| limit != u64::MAX)
+        } else {
+            Some(d.max_gas)
+        };
+        Ok((
+            Self {
+                epoch,
+                lane_votes_to_owner: f.lane_votes_to_owner.unwrap_or_default(),
+            },
+            block_gas,
+        ))
     }
 }
 
 #[derive(Default)]
 struct Gas {
-    max: Option<u64>,
-    wanted: Option<u64>,
+    present: bool,
+    max: i64,
+    wanted: i64,
+}
+
+impl Gas {
+    /// The reference validates the merged block, not each occurrence.
+    fn limit(value: i64) -> Result<Option<u64>, String> {
+        match value {
+            ..=-2 => Err("consensus_params: block gas below -1".into()),
+            -1 => Ok(Some(u64::MAX)),
+            0 => Ok(None),
+            n => Ok(Some(n as u64)),
+        }
+    }
 }
 
 /// Whether `key` names `name` under Unicode simple case folding, for a
@@ -152,6 +187,7 @@ impl<'de> Visitor<'de> for Section<'_> {
         let f = match self {
             Self::Autobahn(f) => f,
             Self::Consensus(gas) => {
+                gas.present = true;
                 while let Some(key) = map.next_key::<String>()? {
                     if names(&key, "block") {
                         map.next_value_seed(Section::Block(gas))?;
@@ -172,11 +208,7 @@ impl<'de> Visitor<'de> for Section<'_> {
                         continue;
                     };
                     if let Some(s) = map.next_value::<Option<String>>()? {
-                        *field = match s.parse::<i64>().map_err(de::Error::custom)? {
-                            0 => None,
-                            -1 => Some(u64::MAX),
-                            n => Some(u64::try_from(n).map_err(de::Error::custom)?),
-                        };
+                        *field = s.parse().map_err(de::Error::custom)?;
                     }
                 }
                 return Ok(true);

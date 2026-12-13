@@ -15,10 +15,11 @@ use crate::autobahn::{
 use crate::ed25519;
 use crate::hot;
 
+use seth_types::MAX_VALIDATORS;
+pub use seth_types::{LaneLimits, MAX_TXS_PER_LANE_BLOCK as MAX_TXS};
+
 pub const TAG: &[u8] = b"sei_giga_autobahn";
-const MAX_VALIDATORS: usize = 100;
-const MAX_LANE_RANGE: u64 = 10;
-pub const MAX_TXS: usize = 2000;
+/// The wire byte limit is independent of the producer's epoch transaction cap.
 pub const MAX_TXS_BYTES: usize = MAX_TXS * 1024;
 const NANOS: i64 = 1_000_000_000;
 
@@ -92,6 +93,7 @@ pub struct Member {
 pub struct Committee {
     members: Vec<Member>,
     total: u64,
+    limits: LaneLimits,
 }
 
 impl Committee {
@@ -112,7 +114,21 @@ impl Committee {
                 .checked_add(m.weight)
                 .ok_or(Error::new("total weight overflow"))?;
         }
-        Ok(Self { members, total })
+        Ok(Self {
+            members,
+            total,
+            limits: LaneLimits::default(),
+        })
+    }
+
+    /// The signature precheck shares this committee outside the consensus lock.
+    pub fn with_lane_limits(mut self, limits: LaneLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn lane_limits(&self) -> LaneLimits {
+        self.limits
     }
 
     pub fn members(&self) -> &[Member] {
@@ -320,16 +336,7 @@ pub fn verify_commit_qc(qc: &CommitQc, ep: &Epoch) -> Result<RoadBlockHeader> {
     let header = road_header(req(vote.header.as_ref(), "header")?)?;
     ep.check(header.epoch_index.unwrap(), header.index.unwrap())?;
     let c = &ep.committee;
-    for r in &header.lane_ranges {
-        let (k, joined) = lane(r)?;
-        if c.member(&k).is_none_or(|m| m.joined != joined) {
-            bail!("lane range for a lane outside the committee");
-        }
-        let len = r.next.unwrap() - r.first.unwrap();
-        if len > MAX_LANE_RANGE {
-            bail!("lane range of {len} blocks");
-        }
-    }
+    check_range_lanes(&header, c)?;
     let signed = CommitVote {
         header: Some(header),
         view_number: Some(req(vote.view_number, "view_number")?),
@@ -360,6 +367,7 @@ pub fn check_parent(
     if header.parent_hash != parent.map(|h| hash(h).to_vec()) {
         bail!("road block does not name the previous road as its parent");
     }
+    check_range_lanes(header, &ep.committee)?;
     let index = next_road(ep, parent)?;
     if header.index != Some(index) {
         bail!("road block at {:?}, want {index}", header.index);
@@ -577,6 +585,7 @@ fn prepare_vote(v: &PrepareVote, ep: &Epoch) -> Result<(PrepareVote, View)> {
         number: req(v.view_number, "view_number")?,
     };
     ep.check(view.epoch, view.index)?;
+    check_range_lanes(&header, &ep.committee)?;
     let vote = PrepareVote {
         header: Some(header),
         view_number: Some(view.number),
@@ -883,9 +892,6 @@ fn check_proposal(p: &FullProposal, c: &Committee, view: View) -> Result<()> {
     check_range_lanes(header, c)?;
     for m in c.members() {
         let (first, next, _) = lane_range(Some(header), (m.key, m.joined))?;
-        if next - first > MAX_LANE_RANGE {
-            bail!("lane range of {} blocks", next - first);
-        }
         if first == next {
             continue;
         }
@@ -980,7 +986,6 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
         return Ok(proposal);
     }
     ep.check(view.epoch, view.index)?;
-    check_range_lanes(header, c)?;
     // A post-quantum committee certifies lane blocks by tip votes.
     let tips = if hot::enabled() {
         Some(TipVotes::verify(p, ep)?)
@@ -994,9 +999,6 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     for m in c.members() {
         let lane = (m.key, m.joined);
         let (first, next, last) = lane_range(Some(header), lane)?;
-        if next - first > MAX_LANE_RANGE {
-            bail!("lane range of {} blocks", next - first);
-        }
         if first == next {
             continue;
         }
@@ -1150,12 +1152,18 @@ fn check_lane_qc_headers(p: &FullProposal) -> Result<()> {
     Ok(())
 }
 
-/// Checks that every lane `header` takes blocks from is a lane of `c`.
+/// Checks the lane membership and range cap of the epoch.
 fn check_range_lanes(header: &RoadBlockHeader, c: &Committee) -> Result<()> {
     for r in &header.lane_ranges {
         let (k, joined) = lane(r)?;
         if c.member(&k).is_none_or(|m| m.joined != joined) {
             bail!("lane range for a lane outside the committee");
+        }
+        let len = req(r.next, "next")?
+            .checked_sub(req(r.first, "first")?)
+            .ok_or_else(|| Error::new("reversed lane range"))?;
+        if len > c.limits.range() {
+            bail!("lane range of {len} blocks");
         }
     }
     Ok(())
@@ -1588,6 +1596,8 @@ pub(crate) mod tests {
 
     #[test]
     fn checks_a_lane_range_before_its_lane_qc_signatures() {
+        const FIRST: u64 = 27;
+        const MAX_LANE_RANGE: u64 = 13;
         use crate::autobahn::{LaneId, SignedProposal};
         let seed = [7; 32];
         let me = ed25519::public(&seed);
@@ -1596,7 +1606,8 @@ pub(crate) mod tests {
             joined: 0,
             weight: 1,
         }])
-        .unwrap();
+        .unwrap()
+        .with_lane_limits(LaneLimits::new(MAX_LANE_RANGE, 20).unwrap());
         let view = View {
             epoch: 0,
             index: 0,
@@ -1623,7 +1634,7 @@ pub(crate) mod tests {
                         nanos: Some(0),
                     }),
                     lane_ranges: vec![LaneRange {
-                        first: Some(0),
+                        first: Some(FIRST),
                         next: Some(next),
                         last_hash: Some(vec![1; 32]),
                         lane_id: lane_id(),
@@ -1663,13 +1674,14 @@ pub(crate) mod tests {
             };
             check_proposal(&p, &c, view).unwrap_err().to_string()
         };
-        assert_eq!(why(MAX_LANE_RANGE, MAX_LANE_RANGE - 1), "bad signature");
+        let end = FIRST + MAX_LANE_RANGE;
+        assert_eq!(why(end, end - 1), "bad signature");
         assert_eq!(
-            why(MAX_LANE_RANGE + 1, MAX_LANE_RANGE),
+            why(end + 1, end),
             format!("lane range of {} blocks", MAX_LANE_RANGE + 1)
         );
         assert_eq!(
-            why(MAX_LANE_RANGE, MAX_LANE_RANGE - 2),
+            why(end, end - 2),
             "lane QC for another block than the range ends at"
         );
     }

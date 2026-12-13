@@ -59,7 +59,11 @@ fuzz_target!(|data: &[u8]| {
         Retention::ALL,
         data,
         epochs(),
-        GAS_LIMIT,
+        snapshot::ChainParams {
+            gas_limit: GAS_LIMIT,
+            first_road: 1,
+            params: Default::default(),
+        },
         COMMITTEE,
     );
 });

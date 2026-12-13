@@ -1050,6 +1050,19 @@ mod tests {
 
     #[test]
     fn relay_fields_and_signatures_follow_the_index() {
+        // Neither the prototype leader's leaves nor the follower's leader
+        // hash is a field in the type 0x75 list.
+        let check = |tx: &PqAuthTx, proof: Bytes| {
+            assert_eq!(Tx::decode(&tx.encode()), Ok(Tx::Auth(tx.clone())));
+            let mut fields = tx.unsigned();
+            fields.push(&tx.classical_signature);
+            fields.push(&tx.pq_signature);
+            fields.push(&proof);
+            assert_eq!(
+                Tx::decode(&typed(tx.ty(), &fields)),
+                Err(Error("list of the wrong length"))
+            );
+        };
         let mut tx = auth(ML_DSA_87);
         let relay = Relay {
             relayer: Address::repeat_byte(4),
@@ -1060,14 +1073,14 @@ mod tests {
         };
         tx.relay = Some(relay);
         assert_eq!(tx.encode()[0], PQ_RELAY_TX_TYPE);
-        assert_eq!(Tx::decode(&tx.encode()), Ok(Tx::Auth(tx.clone())));
+        check(&tx, bytes(64));
         tx.classical_signature = parity(0);
         assert!(Tx::decode(&tx.encode()).is_err());
         tx.classical_signature = Bytes::new();
         tx.relay = Some(Relay { index: 1, ..relay });
         assert!(Tx::decode(&tx.encode()).is_err());
         tx.pq_signature = Bytes::new();
-        assert_eq!(Tx::decode(&tx.encode()), Ok(Tx::Auth(tx.clone())));
+        check(&tx, bytes(32));
         tx.relay = Some(Relay { index: 2, ..relay });
         assert!(Tx::decode(&tx.encode()).is_err());
     }

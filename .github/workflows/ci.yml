@@ -66,6 +66,10 @@ jobs:
       - name: Test in-memory snapshot seed import
         run: cargo test -p seth-follow --lib --features fuzzing snapshot::tests::imports_the_fuzz_seed_in_memory -- --exact
 
+      # An optimized build once refused every signature that a debug build took.
+      - name: Run the signature tests optimized
+        run: cargo nextest run --release -p seth-pq
+
       - name: Run doctests
         run: cargo test --workspace --doc
 

@@ -34,6 +34,9 @@ use serde_json::{json, value::RawValue, Value};
 use seth_engine::{tx_gas_cap, EngineError, Env, Natives, NoNatives, PreState, StateReadError};
 use seth_evm_tx::{decode, decode_with, DecodedTx, Path, Signed, TxError};
 use seth_executor::{ChainSpec, FlatState, Receipt};
+use seth_sip5::mode::Mode;
+use seth_sip5::state::{Binding, Params as PqParams};
+use seth_sip5::{CREATE_PQ_ACCOUNT_TX_TYPE, REGISTRY};
 
 use calls::Counted;
 pub use calls::{Calls, Count, CALLS};
@@ -828,7 +831,7 @@ fn balance(chain: &dyn Chain, address: Address) -> Result<U256, StateReadError> 
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMethodError> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 15] = [
+    let methods: [(&'static str, Method); 18] = [
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
@@ -856,6 +859,49 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
                     .storage(&address, &slot)
                     .map_err(state_failed)?,
             ))
+        }),
+        ("sei_getPQParameters", |node, _| {
+            let params = PqParams::read(registry(node))?;
+            Ok(json!({
+                "registrationHeight": quantity(params.h_reg),
+                "classicalCutoffHeight": quantity(params.h_q),
+                "cutoffNotice": quantity(params.cutoff_notice),
+                "deprecationNotice": quantity(params.deprecate_notice),
+                "maxPQAuthBytesPerBlock": quantity(params.max_auth_bytes_per_block),
+                "maxCreateProbes": quantity(params.max_create_probes),
+                "allowedAlgorithms": (0..64u8)
+                    .filter(|alg| params.allowed >> alg & 1 == 1)
+                    .map(quantity)
+                    .collect::<Vec<_>>(),
+                "algorithmDeprecations": params.deprecations.iter()
+                    .map(|(alg, height)| (format!("{alg:#x}"), quantity(height)))
+                    .collect::<serde_json::Map<_, _>>(),
+            }))
+        }),
+        ("sei_getPQBinding", |node, args| {
+            let address = Address::from(address(arg(args, 0)?)?);
+            head_state(node, args.get(1))?;
+            let Some(binding) = Binding::read(address, registry(node))? else {
+                return Ok(Value::Null);
+            };
+            let key = binding.key(address, registry(node))?;
+            Ok(json!({
+                "algId": quantity(binding.alg),
+                "transitionMode": quantity(binding.transition_mode),
+                "migrationNonce": quantity(binding.migration_nonce),
+                "activateHeight": quantity(binding.activate_height),
+                "pkHash": data(&binding.key_hash),
+                "pk": key.map_or(Value::Null, |key| data(&key)),
+            }))
+        }),
+        ("sei_getPQAuthorizationMode", |node, args| {
+            let address = Address::from(address(arg(args, 0)?)?);
+            head_state(node, args.get(1))?;
+            let params = PqParams::read(registry(node))?;
+            let binding = Binding::read(address, registry(node))?;
+            // The mode the next block authorizes with.
+            let next = node.head().number + 1;
+            Ok(json!(Mode::at(&params, binding.as_ref(), next).name()))
         }),
         ("eth_getBlockTransactionCountByNumber", |node, args| {
             let number = block_number(node, arg(args, 0)?)?;
@@ -1434,6 +1480,24 @@ fn pending_filter_args(params: &Params) -> Result<(), ErrorObjectOwned> {
 
 fn failed(message: impl Into<String>) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(-32000, message, None::<()>)
+}
+
+/// Reads a storage word of the SIP-5 registry from the head state.
+fn registry(node: &dyn Chain) -> impl FnMut(U256) -> Result<U256, ErrorObjectOwned> + '_ {
+    |slot| {
+        let word = node
+            .state()
+            .storage(&REGISTRY.into_array(), &slot.to_be_bytes());
+        word.map(U256::from_be_bytes).map_err(state_failed)
+    }
+}
+
+/// The address a successful `CreatePQAccountTx` created, which its last log
+/// names.
+fn created_pq_address(receipt: &Receipt) -> Option<&[u8]> {
+    let created = receipt.tx_type == CREATE_PQ_ACCOUNT_TX_TYPE && receipt.status;
+    let log = receipt.logs.last().filter(|_| created)?;
+    Some(&log.topics.get(1)?[12..])
 }
 
 fn state_failed(_error: StateReadError) -> ErrorObjectOwned {
@@ -2377,6 +2441,10 @@ fn write_receipt(out: &mut String, block: &Block, index: usize, first_log: usize
     quantity_to(out, block.number);
     out.push_str(",\"contractAddress\":");
     hex_or_null(out, receipt.contract_address.as_ref().map(|a| &a[..]));
+    if let Some(created) = created_pq_address(receipt) {
+        out.push_str(",\"createdPQAddress\":");
+        hex(out, created);
+    }
     out.push_str(",\"cumulativeGasUsed\":");
     quantity_to(out, receipt.cumulative_gas_used);
     out.push_str(",\"effectiveGasPrice\":");
@@ -2664,6 +2732,7 @@ mod tests {
             spec: ChainSpec {
                 chain_id: 1,
                 spec: SpecId::AMSTERDAM,
+                h_batch: None,
             },
             state,
             number: 0,
@@ -2776,7 +2845,7 @@ mod tests {
                 .map(|r| r.logs.len())
                 .sum::<usize>();
             let to = stored(block, index).ok().and_then(|tx| tx.to());
-            json!({
+            let mut receipt_json = json!({
                 "transactionHash": data(&receipt.tx_hash),
                 "transactionIndex": quantity(index),
                 "blockHash": data(&block.hash),
@@ -2793,7 +2862,11 @@ mod tests {
                     .map(|(offset, log)| log_json(block, index, first_log + offset, log))
                     .collect::<Vec<_>>(),
                 "logsBloom": data(&receipt.bloom),
-            })
+            });
+            if let Some(created) = created_pq_address(receipt) {
+                receipt_json["createdPQAddress"] = data(created);
+            }
+            receipt_json
         }
         let mut raw = vec![0xdf, 0x80, 0x01, 0x82, 0x52, 0x08, 0x94];
         raw.extend([0x11; 20]);

@@ -20,6 +20,7 @@ serde_json.workspace = true
 seth-engine = { path = "../seth-engine" }
 seth-evm-tx = { path = "../seth-evm-tx" }
 seth-executor = { path = "../seth-executor" }
+seth-sip5 = { path = "../seth-sip5" }
 tokio.workspace = true
 tower.workspace = true
 

@@ -7,6 +7,7 @@ use std::fmt;
 use std::future::Future;
 use std::io::{Error, Result};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
@@ -250,12 +251,29 @@ async fn feed<T: Clone, M: prost::Message>(
     }
 }
 
+/// How often a member of a post-quantum committee sends a peer a CommitQC.
+const COMMIT_QC_PACE: Duration = Duration::from_secs(1);
+
+/// Sends a member the CommitQCs this validator holds. A member forms each
+/// CommitQC from the votes it hears, and takes one from a peer only to
+/// catch up, to any later road. A post-quantum CommitQC is some fifty times
+/// the size of a classical one, so of those a peer gets the newest at each
+/// `COMMIT_QC_PACE`, not every one.
 async fn commit_qcs<V: Validator>(s: Stream, v: Arc<V>) -> Result<()> {
     s.recv_msg::<Empty>().await?;
+    let road_of = |qc: &CommitQc| road(qc.vote.as_ref().and_then(|v| v.header.as_ref()?.index));
     let mut next = 0;
     loop {
-        let qc = v.commit_qc(next).await?;
-        next = road(qc.vote.as_ref().and_then(|v| v.header.as_ref()?.index))? + 1;
+        let mut qc = v.commit_qc(next).await?;
+        next = road_of(&qc)? + 1;
+        if crate::hot::scheme().is_some() {
+            tokio::time::sleep(COMMIT_QC_PACE).await;
+            // Those formed meanwhile are held, and come at the first poll.
+            while let Ok(newer) = tokio::time::timeout(Duration::ZERO, v.commit_qc(next)).await {
+                qc = newer?;
+                next = road_of(&qc)? + 1;
+            }
+        }
         s.send_msg(&qc).await?;
     }
 }
@@ -434,10 +452,12 @@ mod tests {
         let vote = LaneVote {
             lane_vote: Some(crate::autobahn::SignedLaneVote::default()),
             lane_qc: None,
+            tip_vote: None,
         };
         let qc = LaneVote {
             lane_vote: None,
             lane_qc: Some(crate::autobahn::LaneQc::default()),
+            tip_vote: None,
         };
         // The peer is member 9: what goes to member 8 alone is not sent.
         for routed in [

@@ -365,6 +365,7 @@ fn execute(
         delegate_call: opts.delegate_call,
         call_code: false,
         input,
+        registry_tx: false,
         env,
     };
     let (outcome, output) = match run(&call, state) {

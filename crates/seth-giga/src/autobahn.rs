@@ -466,6 +466,10 @@ impl Natives for Genesis<'_> {
         self.natives.required_gas(address, input)
     }
 
+    fn max_input(&self, address: Address) -> usize {
+        self.natives.max_input(address)
+    }
+
     fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
         self.natives.run(call, state)
     }

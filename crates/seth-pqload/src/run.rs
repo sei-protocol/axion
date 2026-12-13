@@ -1,0 +1,855 @@
+//! Drives one workload against a running network at stepped open-loop
+//! rates. Each step signs its transactions first, then sends them on a
+//! fixed schedule whatever the chain answers, and watches the follower's
+//! blocks for them.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use alloy_primitives::{Address, Bytes, TxKind, B256};
+use jsonrpsee::core::client::ClientT;
+use jsonrpsee::core::params::{ArrayParams, BatchRequestBuilder};
+use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
+use rayon::prelude::*;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::{auth, flag, net, tx_hash, Account, Auth, Call};
+
+const ERC20: &str = include_str!("../contracts/erc20.hex");
+const CLOB: &str = include_str!("../contracts/clob.hex");
+/// The most transactions one batch request carries.
+const BATCH: usize = 200;
+/// The most bytes of transactions one batch request carries: their hex is
+/// under the server's 5 MiB body limit.
+const BATCH_BYTES: usize = 2 << 20;
+const TICK: Duration = Duration::from_millis(20);
+/// The kernel's clock ticks a second, in which `/proc` counts CPU time.
+const CLK_TCK: f64 = 100.0;
+
+struct Node {
+    name: String,
+    metrics: u16,
+    rpc: HttpClient,
+}
+
+fn client(port: u16) -> Result<HttpClient, String> {
+    HttpClientBuilder::default()
+        .max_request_size(16 << 20)
+        .max_response_size(64 << 20)
+        .request_timeout(Duration::from_secs(30))
+        .build(format!("http://127.0.0.1:{port}"))
+        .map_err(|e| e.to_string())
+}
+
+async fn call(rpc: &HttpClient, method: &str, args: Vec<Value>) -> Result<Value, String> {
+    let mut params = ArrayParams::new();
+    for arg in args {
+        params.insert(arg).map_err(|e| e.to_string())?;
+    }
+    let answer = rpc.request(method, params).await;
+    answer.map_err(|e| format!("{method}: {e}"))
+}
+
+fn quantity(value: &Value) -> u64 {
+    let digits = value.as_str().and_then(|s| s.strip_prefix("0x"));
+    digits
+        .and_then(|d| u64::from_str_radix(d, 16).ok())
+        .unwrap_or(0)
+}
+
+/// What the harness reads off the machine at one moment.
+struct Snapshot {
+    at: Instant,
+    /// CPU seconds of all validators, and of the follower.
+    cpu: (f64, f64),
+    /// Bytes the validators' consensus ports carried, if counted.
+    p2p: Option<u64>,
+    /// The messages and payload bytes every node has sent on each kind of
+    /// stream, where the nodes write them.
+    wire: BTreeMap<u64, [u64; 2]>,
+    /// What validators spent checking transaction signatures: the seconds
+    /// their clocks counted, the classical senders they recovered and the
+    /// SIP-5 signatures they verified.
+    verify: [f64; 3],
+    heads: (u64, u64),
+}
+
+/// CPU seconds `pid` has used.
+fn cpu_seconds(pid: &str) -> f64 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    // The fields after the command name, which may hold spaces.
+    let fields: Vec<&str> = stat
+        .rsplit(')')
+        .next()
+        .unwrap_or_default()
+        .split(' ')
+        .collect();
+    let ticks = |i: usize| {
+        fields
+            .get(i)
+            .and_then(|f| f.parse::<f64>().ok())
+            .unwrap_or(0.0)
+    };
+    (ticks(12) + ticks(13)) / CLK_TCK
+}
+
+/// The bytes the `PQRACE` chain counted: every packet to or from a
+/// validator's consensus port.
+fn p2p_bytes() -> Option<u64> {
+    let out = Command::new("sudo")
+        .args(["-n", "iptables", "-nvxL", "PQRACE"])
+        .output()
+        .ok()?;
+    out.status.success().then(|| {
+        let rows = String::from_utf8_lossy(&out.stdout);
+        let bytes = |row: &str| {
+            row.split_whitespace()
+                .nth(1)
+                .and_then(|b| b.parse::<u64>().ok())
+        };
+        rows.lines().skip(2).filter_map(bytes).sum()
+    })
+}
+
+/// The seconds `node` says it spent recovering senders and verifying SIP-5
+/// signatures, and how many of each it did.
+fn verified(node: &Node) -> [f64; 3] {
+    let fetch = || -> std::io::Result<String> {
+        let mut stream = TcpStream::connect(("127.0.0.1", node.metrics))?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.write_all(b"GET /metrics HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+        let mut body = String::new();
+        stream.read_to_string(&mut body)?;
+        Ok(body)
+    };
+    let body = fetch().unwrap_or_default();
+    let value = |row: &str| row.rsplit(' ').next().and_then(|v| v.parse::<f64>().ok());
+    let sum = |names: [&str; 2]| {
+        let named = |row: &&str| names.iter().any(|name| row.starts_with(name));
+        body.lines().filter(named).filter_map(value).sum()
+    };
+    [
+        sum([
+            "seth_follow_recover_seconds_total{",
+            "seth_follow_pq_verify_seconds_total ",
+        ]),
+        sum(["seth_follow_recoveries_total{"; 2]),
+        sum(["seth_follow_pq_verifies_total "; 2]),
+    ]
+}
+
+struct Net {
+    dir: String,
+    validators: Vec<Node>,
+    follower: Node,
+    /// The index in `validators` of each lane owner, in committee order.
+    owners: Vec<usize>,
+    pids: HashMap<String, String>,
+    /// What `net` measured a signature check to cost.
+    calibration: Value,
+}
+
+impl Net {
+    fn read(dir: &str, pids: Option<&&str>) -> Result<Self, String> {
+        let nodes =
+            std::fs::read_to_string(format!("{dir}/nodes.tsv")).map_err(|e| e.to_string())?;
+        let mut all = Vec::new();
+        for row in nodes.lines() {
+            let fields: Vec<&str> = row.split('\t').collect();
+            let [name, _p2p, rpc, metrics] = fields[..] else {
+                return Err(format!("nodes.tsv: {row}"));
+            };
+            let port = |p: &str| p.parse::<u16>().map_err(|_| format!("nodes.tsv: {row}"));
+            all.push(Node {
+                name: name.into(),
+                metrics: port(metrics)?,
+                rpc: client(port(rpc)?)?,
+            });
+        }
+        let follower = all.pop().ok_or("nodes.tsv is empty")?;
+        // A sender's lane is its hash's place among the validator keys.
+        let mut owners: Vec<usize> = (0..all.len()).collect();
+        owners.sort_by_key(|i| seth_p2p::ed25519::public(&net::seed(b"validator", *i as u64)));
+        let pids = match pids {
+            Some(path) => std::fs::read_to_string(path)
+                .map_err(|e| e.to_string())?
+                .lines()
+                .filter_map(|row| row.split_once(' '))
+                .map(|(name, pid)| (name.to_owned(), pid.to_owned()))
+                .collect(),
+            None => HashMap::new(),
+        };
+        let calibration = std::fs::read_to_string(format!("{dir}/calibration.json"));
+        let calibration = serde_json::from_str(&calibration.map_err(|e| e.to_string())?);
+        Ok(Self {
+            calibration: calibration.map_err(|e| e.to_string())?,
+            dir: dir.to_owned(),
+            validators: all,
+            follower,
+            owners,
+            pids,
+        })
+    }
+
+    /// The validator whose lane sequences `sender`.
+    fn owner(&self, sender: Address) -> usize {
+        let hash = Sha256::digest(sender);
+        let n = self.owners.len() as u128;
+        let place = hash
+            .iter()
+            .fold(0u128, |r, b| ((r << 8) | u128::from(*b)) % n);
+        self.owners[place as usize]
+    }
+
+    /// The sum of the nodes' `wire` files: a node given `SETH_WIRE_STATS`
+    /// rewrites its own each second.
+    fn wire(&self) -> BTreeMap<u64, [u64; 2]> {
+        let mut sent = BTreeMap::new();
+        let names = self.validators.iter().chain([&self.follower]);
+        for node in names {
+            let rows = std::fs::read_to_string(format!("{}/{}/wire", self.dir, node.name));
+            for row in rows.unwrap_or_default().lines() {
+                let n: Vec<u64> = row.split(' ').filter_map(|n| n.parse().ok()).collect();
+                if let [kind, msgs, bytes] = n[..] {
+                    let sum: &mut [u64; 2] = sent.entry(kind).or_default();
+                    *sum = [sum[0] + msgs, sum[1] + bytes];
+                }
+            }
+        }
+        sent
+    }
+
+    async fn snapshot(&self) -> Snapshot {
+        let cpu = |name: &str| self.pids.get(name).map_or(0.0, |pid| cpu_seconds(pid));
+        Snapshot {
+            at: Instant::now(),
+            cpu: (
+                self.validators.iter().map(|v| cpu(&v.name)).sum(),
+                cpu(&self.follower.name),
+            ),
+            p2p: p2p_bytes(),
+            wire: self.wire(),
+            verify: self
+                .validators
+                .iter()
+                .map(verified)
+                .fold([0.0; 3], |sum, v| {
+                    [sum[0] + v[0], sum[1] + v[1], sum[2] + v[2]]
+                }),
+            heads: (
+                head_of(&self.validators[0]).await,
+                head_of(&self.follower).await,
+            ),
+        }
+    }
+
+    /// Sends `raw` to its lane and waits for the follower to execute it.
+    async fn deploy(
+        &self,
+        deployer: &Account,
+        code: Vec<u8>,
+        max_fee: u128,
+    ) -> Result<Address, String> {
+        let address = json!(format!("{:#x}", deployer.address));
+        let nonce = call(
+            &self.follower.rpc,
+            "eth_getTransactionCount",
+            vec![address, json!("latest")],
+        )
+        .await?;
+        let raw = deployer.sign(&Call {
+            nonce: quantity(&nonce),
+            to: TxKind::Create,
+            data: code.into(),
+            gas_limit: 12_000_000,
+            max_fee,
+        });
+        let owner = &self.validators[self.owner(deployer.address)].rpc;
+        // A validator that has only just started refuses until its view of
+        // the state holds the genesis.
+        let mut tries = 0;
+        let hash = loop {
+            let raw = json!(format!("0x{}", hex::encode(&raw)));
+            match call(owner, "eth_sendRawTransaction", vec![raw]).await {
+                Ok(hash) => break hash,
+                Err(why) if tries == 60 => return Err(why),
+                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+            }
+            tries += 1;
+        };
+        for _ in 0..300 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let receipt = call(
+                &self.follower.rpc,
+                "eth_getTransactionReceipt",
+                vec![hash.clone()],
+            )
+            .await?;
+            if receipt.is_null() {
+                continue;
+            }
+            let created = receipt["contractAddress"]
+                .as_str()
+                .and_then(|a| a.parse().ok());
+            return match (quantity(&receipt["status"]), created) {
+                (1, Some(address)) => Ok(address),
+                _ => Err(format!("the deployment failed: {receipt}")),
+            };
+        }
+        Err("the deployment was not executed within 30 s".into())
+    }
+}
+
+/// The number of `node`'s head block, or 0 if it does not answer.
+async fn head_of(node: &Node) -> u64 {
+    quantity(
+        &call(&node.rpc, "eth_blockNumber", vec![])
+            .await
+            .unwrap_or_default(),
+    )
+}
+
+/// What each transaction of a workload calls.
+enum Workload {
+    Noop,
+    Erc20(Address),
+    Clob(Address),
+}
+
+impl Workload {
+    /// The call of `sender`, whose neighbour among the step's accounts is
+    /// `next`.
+    fn call(&self, sender: Address, next: Address, nonce: u64, max_fee: u128) -> Call {
+        let word = |bytes: &[u8]| [&[0; 32][bytes.len()..], bytes].concat();
+        let (to, data, gas_limit) = match self {
+            Self::Noop => (sender, Vec::new(), 21_000),
+            Self::Erc20(token) => {
+                let transfer = [
+                    &[0xa9, 0x05, 0x9c, 0xbb][..],
+                    &word(next.as_slice()),
+                    &word(&[1]),
+                ];
+                (*token, transfer.concat(), 300_000)
+            }
+            Self::Clob(clob) => {
+                let place_next = [&[0xb5, 0x73, 0x90, 0xd2][..], &word(&[])];
+                (*clob, place_next.concat(), 600_000)
+            }
+        };
+        Call {
+            nonce,
+            to: TxKind::Call(to),
+            data: Bytes::from(data),
+            gas_limit,
+            max_fee,
+        }
+    }
+}
+
+/// `p` of the sorted `latencies`, in milliseconds.
+fn percentile(latencies: &[Duration], p: f64) -> Value {
+    match latencies.len() {
+        0 => Value::Null,
+        n => json!(latencies[((n - 1) as f64 * p) as usize].as_secs_f64() * 1e3),
+    }
+}
+
+pub fn run(flags: &HashMap<&str, &str>) -> Result<(), String> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    runtime.block_on(drive(flags))
+}
+
+async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
+    let dir: String = flag(flags, "dir")?;
+    let auth = auth(flags)?;
+    let name: String = flag(flags, "workload")?;
+    let rates: String = flag(flags, "rates")?;
+    let rates: Vec<u64> = (rates.split(',').map(str::parse).collect::<Result<_, _>>())
+        .map_err(|_| "--rates takes numbers")?;
+    let first: u64 = flag(flags, "first-account")?;
+    let per_step: u64 = flag(flags, "accounts")?;
+    let secs: u64 = flag(flags, "step-secs")?;
+    let out: String = flag(flags, "out")?;
+    let net = Arc::new(Net::read(&dir, flags.get("pids"))?);
+
+    let price = call(&net.follower.rpc, "eth_gasPrice", vec![]).await?;
+    let max_fee = (u128::from(quantity(&price)) * 4).max(1_000_000_000);
+    let deployer = Account::new(0, auth);
+    let code = |hex_code: &str, args: &[u8]| {
+        let code = hex::decode(hex_code.trim()).expect("the contract is hex");
+        [&code[..], args].concat()
+    };
+    let workload = match name.as_str() {
+        "noop" => Workload::Noop,
+        "erc20" => {
+            // (string name, string symbol), both "T".
+            let mut args = [0u8; 192];
+            (args[31], args[63], args[95], args[96]) = (0x40, 0x80, 1, b'T');
+            (args[159], args[160]) = (1, b'T');
+            Workload::Erc20(net.deploy(&deployer, code(ERC20, &args), max_fee).await?)
+        }
+        "clob" => Workload::Clob(net.deploy(&deployer, code(CLOB, &[]), max_fee).await?),
+        _ => return Err(format!("--workload {name} is not valid")),
+    };
+
+    // Signed transactions are kept by all that they sign over.
+    let target = match &workload {
+        Workload::Noop => Address::ZERO,
+        Workload::Erc20(target) | Workload::Clob(target) => *target,
+    };
+    let auth_name: String = flag(flags, "auth")?;
+    let optional = |name: &str| match flags.contains_key(name) {
+        true => flag::<u64>(flags, name),
+        false => Ok(0),
+    };
+    let mix = Mix {
+        maker_share: optional("maker-share")?.min(100),
+        maker_rate: optional("maker-rate")?.max(1),
+        batch_ms: optional("batch-ms")?,
+    };
+    let Mix {
+        maker_share,
+        maker_rate,
+        batch_ms,
+    } = mix;
+    let kept = flags.get("presigned").map(|dir| {
+        format!(
+            "{dir}/{auth_name}-{name}-{target:x}-{max_fee}-{maker_share}-{maker_rate}-{batch_ms}"
+        )
+    });
+    if let Some(dir) = flags.get("presigned") {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let mut steps = Vec::new();
+    for (i, rate) in rates.iter().enumerate() {
+        let accounts = first + i as u64 * per_step..first + (i as u64 + 1) * per_step;
+        let load = Load {
+            rate: *rate,
+            secs,
+            max_fee,
+            kept: kept.as_deref(),
+            mix,
+        };
+        let step = step(&net, &workload, auth, accounts, load).await?;
+        eprintln!("{name} {rate}/s: {step}");
+        steps.push(step);
+    }
+    let best = |step: &&Value| (step["included_per_sec"].as_f64().unwrap_or(0.0) * 1e3) as u64;
+    let saturation = steps.iter().max_by_key(best).cloned();
+    let (agreed, height) = agreement(&net).await?;
+    let report = json!({
+        "workload": name,
+        "validators": net.validators.len(),
+        "step_secs": secs,
+        "maker_share_pct": mix.maker_share,
+        "maker_rate": mix.maker_rate,
+        "batch_ms": mix.batch_ms,
+        "steps": steps,
+        "saturation": saturation,
+        "app_hash_agreement": agreed,
+        "app_hash_checked_at": height,
+    });
+    std::fs::write(out, format!("{report:#}\n")).map_err(|e| e.to_string())
+}
+
+/// Whether every node has the same block at the highest height all have.
+async fn agreement(net: &Net) -> Result<(bool, u64), String> {
+    let nodes: Vec<&Node> = net.validators.iter().chain([&net.follower]).collect();
+    let mut height = u64::MAX;
+    for node in &nodes {
+        height = height.min(quantity(&call(&node.rpc, "eth_blockNumber", vec![]).await?));
+    }
+    let mut blocks = Vec::new();
+    for node in &nodes {
+        let args = vec![json!(format!("{height:#x}")), json!(false)];
+        let block = call(&node.rpc, "eth_getBlockByNumber", args).await?;
+        blocks.push((block["hash"].clone(), block["stateRoot"].clone()));
+    }
+    let agreed = !blocks[0].0.is_null() && blocks.iter().all(|block| *block == blocks[0]);
+    Ok((agreed, height))
+}
+
+/// One step's load.
+struct Load<'a> {
+    /// Transactions a second, for `secs` seconds.
+    rate: u64,
+    secs: u64,
+    max_fee: u128,
+    /// The start of the path signed transactions are kept at, if they are.
+    kept: Option<&'a str>,
+    mix: Mix,
+}
+
+/// Who sends a step's transactions.
+#[derive(Clone, Copy)]
+struct Mix {
+    /// The percentage sent by makers, the step's first accounts; the rest
+    /// take turns at what is left.
+    maker_share: u64,
+    /// The transactions a second each maker sends.
+    maker_rate: u64,
+    /// How long a maker gathers transactions under one signature, if it
+    /// does.
+    batch_ms: u64,
+}
+
+/// What one `eth_sendRawTransaction` carries: a transaction, or one
+/// sender's batch.
+struct Unit {
+    /// The validator whose lane sequences the sender.
+    owner: usize,
+    /// When it is sent, after the step's start.
+    due: Duration,
+    /// Its transactions, by their place in the step.
+    txs: Vec<usize>,
+}
+
+/// The transactions kept in the file at `path`, each behind its length;
+/// none if there is no such file, and none from a torn tail on.
+fn read_kept(path: &str) -> Vec<Vec<u8>> {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let (mut txs, mut rest) = (Vec::new(), &bytes[..]);
+    while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+        let len = u32::from_be_bytes(*len) as usize;
+        let Some((tx, tail)) = tail.split_at_checked(len) else {
+            break;
+        };
+        txs.push(tx.to_vec());
+        rest = tail;
+    }
+    txs
+}
+
+/// Appends `txs` to the file at `path`, after the whole ones it holds.
+fn keep(path: &str, txs: &[Vec<u8>]) -> Result<(), String> {
+    let mut all: Vec<Vec<u8>> = read_kept(path);
+    all.extend_from_slice(txs);
+    let mut bytes = Vec::new();
+    for tx in &all {
+        bytes.extend((tx.len() as u32).to_be_bytes());
+        bytes.extend(tx);
+    }
+    std::fs::write(path, bytes).map_err(|e| e.to_string())
+}
+
+/// Sends `rate` transactions a second for `secs` seconds from `accounts`,
+/// which have sent nothing yet, and measures the network meanwhile.
+async fn step(
+    net: &Arc<Net>,
+    workload: &Workload,
+    auth: Auth,
+    accounts: std::ops::Range<u64>,
+    load: Load<'_>,
+) -> Result<Value, String> {
+    let Load {
+        rate,
+        secs,
+        max_fee,
+        kept,
+        mix,
+    } = load;
+    let senders_from = accounts.start;
+    let senders: Vec<Account> = accounts
+        .into_par_iter()
+        .map(|i| Account::new(i, auth))
+        .collect();
+    let total = (rate * secs) as usize;
+    let n = senders.len();
+    let makers = if mix.maker_share == 0 {
+        0
+    } else {
+        (rate * mix.maker_share / 100)
+            .div_ceil(mix.maker_rate)
+            .max(1) as usize
+    };
+    if makers >= n {
+        return Err(format!("{makers} makers leave none of {n} accounts"));
+    }
+    // Transaction `k` is its account's next: nonces rise in sending order.
+    // Makers take their share of the places evenly, and turns among
+    // themselves, as the others do at the rest.
+    let (mut made, mut nonces) = (0, vec![0u64; n]);
+    // The sender and nonce of each.
+    let mut who = Vec::with_capacity(total);
+    let mut units: Vec<Unit> = Vec::new();
+    let mut open: HashMap<usize, usize> = HashMap::new();
+    let mut created = Vec::with_capacity(total);
+    for k in 0..total {
+        let share = |k: usize| k as u64 * mix.maker_share / 100;
+        let sender = if share(k + 1) > share(k) {
+            made += 1;
+            (made - 1) % makers
+        } else {
+            makers + (k - made) % (n - makers)
+        };
+        who.push((sender, nonces[sender]));
+        nonces[sender] += 1;
+        let at = Duration::from_secs_f64(k as f64 / rate as f64);
+        created.push(at);
+        // A maker's transactions of one window go under one signature, sent
+        // when the window ends.
+        let window = Duration::from_millis(mix.batch_ms);
+        let due = match sender < makers && !window.is_zero() {
+            true => window * (at.as_nanos() / window.as_nanos() + 1) as u32,
+            false => at,
+        };
+        let joins = |unit: &&mut Unit| {
+            unit.due == due && due != at && unit.txs.len() < usize::from(seth_sip5::MAX_BATCH)
+        };
+        match open.get(&sender).map(|i| &mut units[*i]).filter(joins) {
+            Some(unit) => unit.txs.push(k),
+            None => {
+                open.insert(sender, units.len());
+                units.push(Unit {
+                    owner: net.owner(senders[sender].address),
+                    due,
+                    txs: vec![k],
+                });
+            }
+        }
+    }
+    let sign = |unit: &Unit| {
+        let call = |k: &usize| {
+            let (i, nonce) = who[*k];
+            let next = senders[(i + 1) % n].address;
+            workload.call(senders[i].address, next, nonce, max_fee)
+        };
+        let calls: Vec<Call> = unit.txs.iter().map(call).collect();
+        senders[who[unit.txs[0]].0].sign_batch(&calls).0
+    };
+    // A fresh network takes the transactions an earlier one of the same
+    // accounts took, so those kept from it are not signed again: an
+    // SLH-DSA signature takes a core half a second.
+    let kept = kept.map(|prefix| format!("{prefix}-{senders_from}-{n}-{rate}.txs"));
+    let mut signed = kept.as_deref().map_or_else(Vec::new, read_kept);
+    signed.truncate(units.len());
+    let fresh: Vec<Vec<u8>> = units[signed.len()..].par_iter().map(sign).collect();
+    if let Some(path) = kept.as_deref().filter(|_| !fresh.is_empty()) {
+        keep(path, &fresh)?;
+    }
+    signed.extend(fresh);
+    let tx_bytes = signed.iter().map(Vec::len).sum::<usize>() / total.max(1);
+    let signatures = units.len();
+    let mut index: HashMap<B256, usize> = HashMap::with_capacity(total);
+    for (unit, raw) in units.iter().zip(&signed) {
+        let raws = seth_sip5::tx::decode_batch(raw).unwrap_or_else(|| vec![raw.clone()]);
+        if raws.len() != unit.txs.len() {
+            return Err("the kept transactions are another step's".into());
+        }
+        index.extend(
+            raws.iter()
+                .zip(&unit.txs)
+                .map(|(raw, k)| (tx_hash(raw), *k)),
+        );
+    }
+    let mut order: Vec<usize> = (0..units.len()).collect();
+    order.sort_by_key(|i| units[*i].due);
+    let units = Arc::new((units, signed));
+
+    let refused = Arc::new(AtomicU64::new(0));
+    let refusals = Arc::new(Mutex::new(Vec::<String>::new()));
+    let before = net.snapshot().await;
+    let start = Instant::now();
+    let window = Duration::from_secs(secs);
+
+    // The follower's blocks from here on, read as they appear.
+    let sending = Arc::new(AtomicU64::new(1));
+    let watcher = {
+        let (net, sending) = (net.clone(), sending.clone());
+        let mut next = before.heads.1 + 1;
+        tokio::spawn(async move {
+            // The hash of each transaction seen, and when.
+            let mut seen: Vec<(B256, Instant)> = Vec::new();
+            let mut quiet = Instant::now();
+            loop {
+                let args = vec![json!(format!("{next:#x}")), json!(false)];
+                let block = call(&net.follower.rpc, "eth_getBlockByNumber", args).await;
+                let hashes = match &block {
+                    Ok(block) if !block.is_null() => block["transactions"].as_array(),
+                    _ => None,
+                };
+                let Some(hashes) = hashes else {
+                    let idle = quiet.elapsed() > Duration::from_secs(3);
+                    let late = start.elapsed() > window + Duration::from_secs(30);
+                    if sending.load(Relaxed) == 0 && (idle || late) {
+                        return seen;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                };
+                let now = Instant::now();
+                if !hashes.is_empty() {
+                    quiet = now;
+                }
+                let hash = |h: &Value| h.as_str().and_then(|h| h.parse::<B256>().ok());
+                seen.extend(hashes.iter().filter_map(hash).map(|h| (h, now)));
+                next += 1;
+            }
+        })
+    };
+
+    // A transaction's latency runs from when its sender has it, which for
+    // one of a batch is before the batch is signed and sent.
+    let sent_at: Vec<Instant> = created.iter().map(|at| start + *at).collect();
+    let mut sent = 0;
+    while sent < order.len() {
+        tokio::time::sleep(TICK).await;
+        let now = start.elapsed();
+        let mut lanes: HashMap<usize, Vec<usize>> = HashMap::new();
+        while sent < order.len() && units.0[order[sent]].due <= now {
+            lanes
+                .entry(units.0[order[sent]].owner)
+                .or_default()
+                .push(order[sent]);
+            sent += 1;
+        }
+        for (owner, lane) in lanes {
+            // Requests of at most `BATCH` transactions' worth and
+            // `BATCH_BYTES`.
+            let mut requests = vec![Vec::new()];
+            let (mut txs, mut bytes) = (0, 0);
+            for i in lane {
+                let (more, long) = (units.0[i].txs.len(), units.1[i].len());
+                if txs > 0 && (txs + more > BATCH || bytes + long > BATCH_BYTES) {
+                    requests.push(Vec::new());
+                    (txs, bytes) = (0, 0);
+                }
+                (txs, bytes) = (txs + more, bytes + long);
+                requests.last_mut().expect("one at least").push(i);
+            }
+            for batch in requests {
+                let (net, units) = (net.clone(), units.clone());
+                let (refused, refusals) = (refused.clone(), refusals.clone());
+                tokio::spawn(async move {
+                    let mut request = BatchRequestBuilder::new();
+                    for i in &batch {
+                        let raw = format!("0x{}", hex::encode(&units.1[*i]));
+                        request
+                            .insert("eth_sendRawTransaction", vec![raw])
+                            .expect("a string is JSON");
+                    }
+                    let note = |why: String| {
+                        let mut refusals = refusals.lock().unwrap();
+                        if refusals.len() < 5 && !refusals.contains(&why) {
+                            refusals.push(why);
+                        }
+                    };
+                    let txs = |i: &usize| units.0[*i].txs.len() as u64;
+                    match net.validators[owner]
+                        .rpc
+                        .batch_request::<Value>(request)
+                        .await
+                    {
+                        Ok(answers) => {
+                            for (i, answer) in batch.iter().zip(answers) {
+                                if let Err(refusal) = answer {
+                                    refused.fetch_add(txs(i), Relaxed);
+                                    note(refusal.message().to_owned());
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            refused.fetch_add(batch.iter().map(txs).sum(), Relaxed);
+                            note(e.to_string());
+                        }
+                    }
+                });
+            }
+        }
+    }
+    let after = net.snapshot().await;
+    sending.store(0, Relaxed);
+    let seen = watcher.await.map_err(|e| e.to_string())?;
+
+    let mine = |(hash, at): &(B256, Instant)| {
+        index
+            .get(hash)
+            .map(|k| (*at, at.duration_since(sent_at[*k])))
+    };
+    let included: Vec<(Instant, Duration)> = seen.iter().filter_map(mine).collect();
+    let in_window = included.iter().filter(|(at, _)| *at <= after.at).count();
+    let mut latencies: Vec<Duration> = included.iter().map(|(_, took)| *took).collect();
+    latencies.sort();
+
+    // A sample of receipts says whether the transactions did their work.
+    let mut succeeded = 0;
+    let sample: Vec<&(B256, Instant)> = seen
+        .iter()
+        .filter(|(h, _)| index.contains_key(h))
+        .step_by(seen.len() / 20 + 1)
+        .collect();
+    for (hash, _) in &sample {
+        let receipt = call(
+            &net.follower.rpc,
+            "eth_getTransactionReceipt",
+            vec![json!(format!("{hash:#x}"))],
+        )
+        .await?;
+        succeeded += quantity(&receipt["status"]);
+    }
+
+    let took = (after.at - before.at).as_secs_f64();
+    // The nodes time verification by the clock, which on a machine with
+    // fewer cores than threads counts the time a thread waits for one. The
+    // cores it takes are the signatures checked times what one costs an
+    // idle core.
+    let recovered = after.verify[1] - before.verify[1];
+    let verified = after.verify[2] - before.verify[2];
+    let cost = |name: &str| net.calibration[name].as_f64().unwrap_or(0.0) / 1e6;
+    let verify_cores =
+        (recovered * cost("classical_recover_micros") + verified * cost("pq_verify_micros")) / took;
+    let per_sec = in_window as f64 / took;
+    let cores = (after.cpu.0 - before.cpu.0) / took;
+    let p2p = after
+        .p2p
+        .zip(before.p2p)
+        .map(|(after, before)| after - before);
+    let sent: serde_json::Map<String, Value> = after
+        .wire
+        .iter()
+        .map(|(kind, now)| {
+            let was = before.wire.get(kind).copied().unwrap_or_default();
+            let (msgs, bytes) = (now[0] - was[0], now[1] - was[1]);
+            let per_tx = (in_window > 0).then(|| bytes as f64 / in_window as f64);
+            (
+                kind.to_string(),
+                json!({ "msgs": msgs, "bytes": bytes, "bytes_per_tx": per_tx }),
+            )
+        })
+        .collect();
+    let validators = net.validators.len() as f64;
+    let lag = |s: &Snapshot| s.heads.0.saturating_sub(s.heads.1);
+    Ok(json!({
+        "offered_per_sec": rate,
+        "sent": total,
+        "refused_by_rpc": refused.load(Relaxed),
+        "refusals": *refusals.lock().unwrap(),
+        "included": included.len(),
+        "included_per_sec": per_sec,
+        "finality_p50_ms": percentile(&latencies, 0.50),
+        "finality_p99_ms": percentile(&latencies, 0.99),
+        "validator_cores": cores,
+        "validator_cores_per_10k_tps": (per_sec > 0.0).then(|| cores / per_sec * 1e4),
+        "follower_cores": (after.cpu.1 - before.cpu.1) / took,
+        "verify_cores": verify_cores,
+        "verify_wall_cores": (after.verify[0] - before.verify[0]) / took,
+        "signatures_checked_per_sec": (recovered + verified) / took,
+        "tx_bytes": tx_bytes,
+        "makers": makers,
+        "signatures": signatures,
+        "txs_per_signature": total as f64 / signatures.max(1) as f64,
+        "wire_bytes_per_tx": p2p.filter(|_| in_window > 0).map(|bytes| bytes as f64 / in_window as f64),
+        "outbound_mb_per_sec_per_validator": p2p.map(|bytes| bytes as f64 / validators / took / 1e6),
+        "sent_by_stream_kind": sent,
+        "follower_lag_blocks": [lag(&before), lag(&after)],
+        "follower_keeps_up": lag(&after) <= lag(&before) + 5,
+        "receipts_sampled": sample.len(),
+        "receipts_succeeded": succeeded,
+    }))
+}

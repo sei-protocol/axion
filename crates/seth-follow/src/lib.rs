@@ -36,7 +36,9 @@ use seth_gov::upgrade;
 use seth_lthash::LtHash;
 use seth_p2p::autobahn::{AppQc, LaneBlockPos};
 use seth_p2p::follow::{skipped_road, Epochs, Follower, Genesis, Held, RoadBlock};
+use seth_p2p::hot::Cert;
 use seth_p2p::serve::Data;
+use seth_pq::hot::Scheme;
 
 use crate::epochs::{Ahead, Registry};
 use seth_p2p::giga::{client_config, stream_app_qcs, BULK_KINDS};
@@ -1598,12 +1600,33 @@ pub fn entrypoint() -> ExitCode {
         exec = exec.num_threads(cpus::budget().min(EXEC_THREADS));
     }
     let _ = exec.build_global();
+    if let Some(path) = env::var_os("SETH_WIRE_STATS") {
+        std::thread::spawn(move || write_wire_stats(path.as_ref()));
+    }
     match runtime.block_on(run()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Writes, every second, the messages and bytes this node has sent on each
+/// stream kind to `path`: one `kind messages bytes` line per kind in use.
+fn write_wire_stats(path: &Path) {
+    loop {
+        let rows: String = seth_p2p::mux::sent()
+            .iter()
+            .enumerate()
+            .filter(|(_, (msgs, _))| *msgs > 0)
+            .map(|(kind, (msgs, bytes))| format!("{kind} {msgs} {bytes}\n"))
+            .collect();
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, rows).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
@@ -1987,6 +2010,7 @@ async fn run() -> std::result::Result<(), String> {
         evm_genesis(&autobahn, initial_height).map_err(|e| format!("{config}: {e}"))?;
     let alloc = alloc.ok_or_else(|| format!("{config}: sets no evm_alloc"))?;
     network.evm.chain_id = chain_id;
+    network.evm.h_batch = h_batch(&autobahn).map_err(|e| format!("{config}: {e}"))?;
     network.initial_height = Some(initial_height);
     let alloc = Arc::new(alloc);
     network.alloc = Some(alloc.clone());
@@ -2478,7 +2502,60 @@ fn load(path: &str) -> Result<(Committee, Vec<Peer>, Routes)> {
                 .to_owned(),
         });
     }
+    install_hot_keys(&config, validators)?;
     Ok((Committee::new(members).map_err(invalid)?, peers, routes))
+}
+
+/// The height from which the network authorizes a batch, which its
+/// `h_batch` sets: `None`, and so never, without one.
+fn h_batch(autobahn: &[u8]) -> Result<Option<u64>> {
+    let doc = seth_giga::autobahn_json::read(autobahn).map_err(invalid)?;
+    let config: Value = serde_json::from_str(&doc.text).map_err(invalid)?;
+    match &config["h_batch"] {
+        Value::Null => Ok(None),
+        height => height
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| invalid("h_batch is not a height")),
+    }
+}
+
+/// Makes the committee sign post-quantum if the network names a scheme in
+/// `pq_consensus`: every validator then has a `pq_root_key`, its
+/// SLH-DSA-SHA2-256s root key, and a `pq_hot_cert`, that key's certificate
+/// of the validator's hot key.
+fn install_hot_keys(config: &Value, validators: &[Value]) -> Result<()> {
+    let scheme = match &config["pq_consensus"] {
+        Value::Null => return Ok(()),
+        Value::String(name) if name == "mldsa87" => Scheme::MlDsa87,
+        Value::String(name) if name == "mldsa65" => Scheme::MlDsa65,
+        other => return Err(invalid(format!("unknown pq_consensus {other}"))),
+    };
+    let mut keys = Vec::new();
+    for v in validators {
+        let member = key(&v["validator_key"], "validator:ed25519:public:")?;
+        let field = |name: &str| {
+            let hex = v[name]
+                .as_str()
+                .ok_or_else(|| invalid(format!("validator without {name}")));
+            hex::decode(hex?).map_err(invalid)
+        };
+        let root: [u8; seth_pq::root::PUBLIC_LEN] = field("pq_root_key")?
+            .try_into()
+            .map_err(|_| invalid("pq_root_key is not 64 bytes"))?;
+        // One certificate, or the first and each rotation since.
+        let certs: Vec<Cert> = match &v["pq_hot_cert"] {
+            Value::Array(certs) => certs.iter().filter_map(Value::as_str).collect(),
+            cert => cert.as_str().into_iter().collect::<Vec<_>>(),
+        }
+        .into_iter()
+        .filter_map(|cert| Cert::decode(&hex::decode(cert).ok()?))
+        .collect();
+        let hot = Cert::newest(&certs, &root, &member, scheme);
+        keys.push((member, hot.ok_or_else(|| invalid("no valid pq_hot_cert"))?));
+    }
+    seth_p2p::hot::install(scheme, keys);
+    Ok(())
 }
 
 fn key(v: &Value, prefix: &str) -> Result<[u8; 32]> {
@@ -3612,6 +3689,7 @@ mod tests {
                                 gas_wanted: 21_000,
                                 gas_estimated: 21_000,
                                 cost: [0; 32],
+                                batch: Default::default(),
                             };
                             let _ = node.submit(tx, 0, U256::ZERO, 0);
                             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -3939,6 +4017,7 @@ mod tests {
                     gas_wanted: 21_000,
                     gas_estimated: 21_000,
                     cost: [0; 32],
+                    batch: Default::default(),
                 };
                 let _ = node.submit(tx, 0, U256::ZERO, 0);
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -4573,6 +4652,7 @@ mod tests {
             gas_wanted: 21_000,
             gas_estimated: 21_000,
             cost: [0; 32],
+            batch: Default::default(),
         };
         assert_eq!(node.submit(tx(0), 0, U256::ZERO, next), Err(Refused::Stale));
         assert_eq!(node.pending_nonce(&[2; 20], 0, next), None);

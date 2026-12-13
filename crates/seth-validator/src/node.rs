@@ -18,18 +18,18 @@ use prost::Message;
 use seth_p2p::autobahn::{
     self, AppProposal, AppQc, Block, BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg,
     FullCommitQc, Hash, LaneBlockPos, LaneId, LaneQc, PublicKey, RoadBlockHeader, Signature,
-    SignedAppVote, SignedBlock, Timestamp,
+    SignedAppVote, SignedBlock, SignedTipVote, Timestamp,
 };
 use seth_p2p::follow::Epochs;
 use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
 use seth_p2p::mux::Mux;
 use seth_p2p::serve::{self, Routed, Votes};
 use seth_p2p::verify::{
-    app_vote_signer, block_header_hash, lane_range, lane_vote_signer, last_lane_qc, verify_app_qc,
-    verify_block, verify_commit_qc, verify_full_commit_qc, verify_lane_qc, verify_lane_vote,
-    Committee, Epoch, View,
+    app_vote_signer, block_header_hash, lane_range, lane_vote_signer, last_lane_qc,
+    tip_vote_signer, verify_app_qc, verify_block, verify_commit_qc, verify_full_commit_qc,
+    verify_lane_qc, verify_lane_vote, Committee, Epoch, View,
 };
-use seth_p2p::{ed25519, serve::Validator};
+use seth_p2p::{ed25519, hot, serve::Validator};
 use seth_wal::{Log, Syncer};
 use tokio::sync::{broadcast, oneshot, watch, Semaphore};
 
@@ -42,6 +42,7 @@ use crate::persisted::{Inner, Persisted};
 use crate::persister::{Persister, Point};
 use crate::served::{self, Found, Served};
 use crate::stats::{LockTimes, Signed, Stats};
+use crate::tips::Tips;
 
 const SEGMENT_SIZE: u64 = 64 << 20;
 /// CommitQCs kept to serve peers catching up.
@@ -432,6 +433,8 @@ struct State {
     /// By lane, the LaneQC of the next epoch for the highest block a peer
     /// sent one for. Not verified until this member enters that epoch.
     early_qcs: HashMap<[u8; 32], LaneQc>,
+    /// The tip votes of a post-quantum committee.
+    tips: Tips,
 }
 
 /// Paces the roads a member takes part in as sei-chain's consensus does,
@@ -951,6 +954,7 @@ impl Node {
             waiting: VecDeque::new(),
             early_votes: VecDeque::new(),
             early_qcs: HashMap::new(),
+            tips: Tips::default(),
             produced: VecDeque::new(),
             unsynced: None,
             syncing: HashMap::new(),
@@ -1178,6 +1182,22 @@ impl Node {
             return Err(Refused::Stale);
         }
         mempool.insert(tx, executed, balance)
+    }
+
+    /// [`Self::submit`] for one sender's whole batch `txs`, queued together
+    /// or not at all.
+    pub fn submit_batch(
+        &self,
+        txs: Vec<Tx>,
+        executed: u64,
+        balance: U256,
+        next: u64,
+    ) -> std::result::Result<(), Refused> {
+        let mut mempool = self.lock_mempool();
+        if mempool.stale(next) {
+            return Err(Refused::Stale);
+        }
+        mempool.insert_batch(txs, executed, balance)
     }
 
     /// The next nonce of `sender`, whose nonce is `executed` in the state that
@@ -1488,6 +1508,7 @@ impl Node {
     /// votes kept for this epoch.
     fn revote(&self, st: &mut State) {
         st.tally.clear();
+        st.tips.clear();
         let index = st.epoch.index;
         st.unsettled.clear();
         st.overdue.clear();
@@ -1541,6 +1562,16 @@ impl Node {
 
     /// Counts and serves this member's own lane vote.
     fn vote(&self, st: &mut State, v: LaneVote) {
+        if hot::scheme().is_some() {
+            if let Some((lane, header)) = vote_header(&v).and_then(|h| Some((lane_of(h)?, h))) {
+                st.tips.hold(lane, header);
+            }
+            // At most one tip vote a tick, however many blocks come.
+            if st.tips.sent.is_none_or(|at| at.elapsed() >= self.tick) {
+                self.tip_vote(st);
+            }
+            return;
+        }
         self.count(st, &v, None);
         let to = self.owner_alone(st, &v);
         if to.is_some() {
@@ -1604,9 +1635,43 @@ impl Node {
         let v = LaneVote {
             lane_vote: None,
             lane_qc: Some(qc),
+            tip_vote: None,
         };
         st.lane_votes.push(v.clone());
         let _ = self.lane_votes.send((v, None));
+    }
+
+    /// On a post-quantum committee, signs and serves this member's tip vote
+    /// if it holds a block its last one does not cover. The newest vote
+    /// stands for those before it.
+    fn tip_vote(&self, st: &mut State) {
+        let member = st.epoch.committee.member(&self.key).is_some();
+        if hot::scheme().is_none() || !st.tips.due || !member {
+            return;
+        }
+        let v = LaneVote {
+            lane_vote: None,
+            lane_qc: None,
+            tip_vote: Some(st.tips.vote(&self.seed, self.key, &st.epoch)),
+        };
+        st.lane_votes = vec![v.clone()];
+        let _ = self.lane_votes.send((v, None));
+    }
+
+    /// Takes a peer's tip vote for the current epoch.
+    fn take_tip_vote(&self, peer: [u8; 32], v: &SignedTipVote) -> Result<()> {
+        let epoch = self.lock().epoch.clone();
+        let signed = tip_vote_signer(v, &epoch);
+        let mut st = self.lock();
+        if st.epoch.index != epoch.index {
+            return Ok(());
+        }
+        match signed {
+            Ok(signer) => st.tips.take(signer, v),
+            Err(e) if e.is_bad_signature() => self.refuse(&mut st, peer, Signed::LaneVote)?,
+            Err(_) => {}
+        }
+        Ok(())
     }
 
     /// Counts a lane vote for a committee lane and keeps one for the next
@@ -1839,6 +1904,7 @@ impl Node {
             }
             let mut st = self.lock();
             let st = &mut *st;
+            self.tip_vote(st);
             if st.held.is_some_and(|at| at <= Instant::now()) {
                 self.release(st)?;
             }
@@ -1848,12 +1914,29 @@ impl Node {
             if !has_room(st) {
                 continue;
             }
-            let qcs = st.tally.usable();
-            if let Some(p) = st
+            let (mut cuts, tip_votes) = match hot::scheme() {
+                Some(_) => {
+                    let first = |lane: &[u8; 32]| st.tally.lanes.get(lane).map_or(0, |(f, _)| *f);
+                    st.tips.cuts(&st.epoch, &st.lanes, first)
+                }
+                None => Default::default(),
+            };
+            let qcs = match hot::scheme() {
+                Some(_) => cuts.iter().map(|(k, cut)| (*k, cut.qc.clone())).collect(),
+                None => st.tally.usable(),
+            };
+            if let Some(mut p) = st
                 .consensus
                 .propose(SystemTime::now(), &qcs)
                 .map_err(other)?
             {
+                // The tip votes and headers that certify the LaneQCs taken.
+                let lanes = p.lane_qcs.iter().filter_map(|q| lane_of(q.header()?));
+                let headers = lanes.filter_map(|lane| cuts.remove(&lane));
+                p.tip_headers = headers.flat_map(|cut| cut.headers).collect();
+                if hot::scheme().is_some() && !p.lane_qcs.is_empty() {
+                    p.tip_votes = tip_votes;
+                }
                 Stats::bump(&self.stats.proposals);
                 let step = st.consensus.on_proposal(p.clone()).map_err(other)?;
                 self.handle(st, step)?;
@@ -2163,6 +2246,12 @@ impl Node {
     }
 
     fn take_lane_vote(&self, peer: [u8; 32], v: &LaneVote) -> Result<()> {
+        if hot::scheme().is_some() {
+            return v
+                .tip_vote
+                .as_ref()
+                .map_or(Ok(()), |v| self.take_tip_vote(peer, v));
+        }
         match (&v.lane_vote, &v.lane_qc) {
             (Some(_), None) => {}
             (None, Some(qc)) => return self.take_lane_qc(peer, qc),
@@ -2559,6 +2648,14 @@ impl Node {
                         if first < next {
                             if let Some(h) = last_lane_qc(p, m).and_then(LaneQc::header) {
                                 st.tally.hear(m.key, h, hash);
+                            }
+                        }
+                    }
+                    // Only a post-quantum committee has its tip headers verified.
+                    if hot::scheme().is_some() {
+                        for h in &p.tip_headers {
+                            if let (Some(lane), Ok(hash)) = (lane_of(h), block_header_hash(h)) {
+                                st.tally.hear(lane, h, hash);
                             }
                         }
                     }
@@ -2973,6 +3070,7 @@ mod tests {
                     gas_wanted: 21_000,
                     gas_estimated: 21_000,
                     cost: [0; 32],
+                    batch: Default::default(),
                 };
                 let _ = node.submit(tx, 0, U256::ZERO, 0);
                 tokio::time::sleep(every).await;
@@ -3297,6 +3395,7 @@ mod tests {
             gas_wanted: 21_000,
             gas_estimated: 21_000,
             cost: [0; 32],
+            batch: Default::default(),
         };
         assert!(n.submit(tx, 0, U256::ZERO, 0).is_ok());
         let block = tokio::time::timeout(Duration::from_secs(10), waiting)
@@ -3321,6 +3420,7 @@ mod tests {
             gas_wanted: 21_000,
             gas_estimated: 21_000,
             cost: [0; 32],
+            batch: Default::default(),
         };
         assert!(up[0].0.submit(tx, 0, U256::ZERO, 0).is_ok());
         let lane = up[0].0.key;
@@ -3357,6 +3457,7 @@ mod tests {
                     gas_wanted: 21_000,
                     gas_estimated: 21_000,
                     cost: [0; 32],
+                    batch: Default::default(),
                 };
                 assert!(n.submit(tx, 0, U256::ZERO, 0).is_ok());
             }
@@ -3536,6 +3637,7 @@ mod tests {
         let forged = LaneVote {
             lane_vote: None,
             lane_qc: Some(qc),
+            tip_vote: None,
         };
         let before = bad_signatures(&n).0[Signed::LaneVote as usize];
         n.take_lane_vote(owner.key, &forged).unwrap();
@@ -4868,6 +4970,7 @@ mod tests {
                 ..Default::default()
             }),
             lane_qc: None,
+            tip_vote: None,
         }
     }
 
@@ -4929,6 +5032,7 @@ mod tests {
             gas_wanted: 21_000,
             gas_estimated: 21_000,
             cost: [0; 32],
+            batch: Default::default(),
         };
         n.lock_mempool().insert(tx, 0, U256::ZERO).unwrap();
         n.lock_mempool().seal(SystemTime::now());
@@ -5024,6 +5128,7 @@ mod tests {
                 gas_wanted: 21_000,
                 gas_estimated: 21_000,
                 cost: [0; 32],
+                batch: Default::default(),
             };
             node.evm_shard(&[1; 20]);
             let submitted = node.submit(tx, 0, U256::ZERO, 0);

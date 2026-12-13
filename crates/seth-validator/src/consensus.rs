@@ -498,10 +498,9 @@ impl Consensus {
         let key = sig.key.as_ref().and_then(|k| k.ed25519.as_deref());
         let leader = self.epoch.committee.leader(view.index, view.number);
         key == Some(&leader[..])
-            && sig
-                .sig
-                .as_deref()
-                .is_some_and(|s| hot::verify(&leader, &msg_hash(MsgKind::Proposal, msg), s))
+            && sig.sig.as_deref().is_some_and(|s| {
+                hot::verify(view.epoch, &leader, &msg_hash(MsgKind::Proposal, msg), s)
+            })
     }
 
     /// Prepare-votes for the leader's proposal of the current view, holding a
@@ -541,7 +540,11 @@ impl Consensus {
             view_number: proposal.view_number,
         };
         let signed = SignedPrepareVote {
-            sig: signature(&self.seed, &msg_hash(MsgKind::PrepareVote, &vote)),
+            sig: signature(
+                self.epoch.index,
+                &self.seed,
+                &msg_hash(MsgKind::PrepareVote, &vote),
+            ),
             msg: Some(vote),
         };
         self.inner.prepare_vote = Some(signed.clone());
@@ -587,7 +590,11 @@ impl Consensus {
             view_number: p.view_number,
         };
         let signed = SignedCommitVote {
-            sig: signature(&self.seed, &msg_hash(MsgKind::CommitVote, &vote)),
+            sig: signature(
+                self.epoch.index,
+                &self.seed,
+                &msg_hash(MsgKind::CommitVote, &vote),
+            ),
             msg: Some(vote),
         };
         self.inner.prepare_qc = Some(qc);
@@ -651,7 +658,11 @@ impl Consensus {
         let full = FullTimeoutVote {
             latest_prepare_qc: latest,
             vote: Some(SignedTimeoutVote {
-                sig: signature(&self.seed, &msg_hash(MsgKind::TimeoutVote, &vote)),
+                sig: signature(
+                    self.epoch.index,
+                    &self.seed,
+                    &msg_hash(MsgKind::TimeoutVote, &vote),
+                ),
                 msg: Some(vote),
             }),
         };
@@ -735,7 +746,11 @@ impl Consensus {
             app_qc: None,
             timeout_qc,
             proposal: Some(SignedProposal {
-                sig: signature(&self.seed, &msg_hash(MsgKind::Proposal, &msg)),
+                sig: signature(
+                    self.epoch.index,
+                    &self.seed,
+                    &msg_hash(MsgKind::Proposal, &msg),
+                ),
                 msg: Some(msg),
             }),
             tip_votes: Vec::new(),
@@ -1097,7 +1112,11 @@ mod tests {
         let votes: Vec<_> = seeds
             .iter()
             .map(|s| SignedPrepareVote {
-                sig: signature(s, &msg_hash(MsgKind::PrepareVote, &vote)),
+                sig: signature(
+                    vote.header.as_ref().unwrap().epoch_index.unwrap(),
+                    s,
+                    &msg_hash(MsgKind::PrepareVote, &vote),
+                ),
                 msg: Some(vote.clone()),
             })
             .collect();
@@ -1117,7 +1136,7 @@ mod tests {
         FullTimeoutVote {
             latest_prepare_qc: Some(qc),
             vote: Some(SignedTimeoutVote {
-                sig: signature(seed, &msg_hash(MsgKind::TimeoutVote, &vote)),
+                sig: signature(view.epoch, seed, &msg_hash(MsgKind::TimeoutVote, &vote)),
                 msg: Some(vote),
             }),
         }
@@ -1148,7 +1167,11 @@ mod tests {
             prepare_qc: Some(qc),
             prepare_vote: Some(own),
             commit_vote: Some(SignedCommitVote {
-                sig: signature(&net.seeds[0], &msg_hash(MsgKind::CommitVote, &commit)),
+                sig: signature(
+                    commit.header.as_ref().unwrap().epoch_index.unwrap(),
+                    &net.seeds[0],
+                    &msg_hash(MsgKind::CommitVote, &commit),
+                ),
                 msg: Some(commit),
             }),
             ..Inner::default()

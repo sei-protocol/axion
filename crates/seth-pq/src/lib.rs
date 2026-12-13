@@ -6,16 +6,17 @@
 //!   SLH-DSA-SHAKE-192f (`0x0b`) backup, and optional ML-DSA-87 (`0x09`), pure
 //!   mode under the SIP-5 context.
 //! - [`hot`]: the validator hot key that signs every consensus message,
-//!   primary ML-DSA-65 or optional ML-DSA-87.
-//! - [`root`]: the offline SLH-DSA-SHA2-256s validator root key that certifies
+//!   primary ML-DSA-65, optional ML-DSA-87 or backup SLH-DSA-SHAKE-192f.
+//! - [`root`]: the offline SLH-DSA-SHAKE-192f validator root key that certifies
 //!   hot keys.
 //! - [`kem`]: ML-KEM-768 for the hybrid transport handshake.
 //!
 //! No audited Rust crate offers all of these. ML-DSA for consensus and ML-KEM
 //! come from AWS-LC; its safe Rust API has no FIPS 204 context parameter, so
 //! the account profile, which SIP-5 pins to a context, uses the unaudited
-//! `fips204` crate. SLH-DSA uses the unaudited RustCrypto `slh-dsa` crate and
-//! the tests cross-check it against `fips205`.
+//! `fips204` crate. SLH-DSA uses the unaudited RustCrypto `slh-dsa` crate
+//! and `seth-slh` for optional threaded signing. Tests cross-check against
+//! `fips205`.
 
 pub mod account;
 pub mod hot;
@@ -23,6 +24,16 @@ pub mod kem;
 pub mod root;
 
 use sha2::{Digest, Sha256};
+
+fn committee_seeds(domain: &[u8], seed: &[u8; 32]) -> [[u8; 24]; 3] {
+    use shake::{ExtendableOutput, Shake256, Update};
+    let mut h = Shake256::default();
+    h.update(domain);
+    h.update(seed);
+    let mut seeds = [[0; 24]; 3];
+    h.finalize_xof_into(seeds.as_flattened_mut());
+    seeds
+}
 
 /// `len` bytes derived from `seed` under `label`, for deterministic keys.
 fn expand(seed: &[u8; 32], label: &[u8], len: usize) -> Vec<u8> {

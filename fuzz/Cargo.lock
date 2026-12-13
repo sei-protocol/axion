@@ -4830,7 +4830,9 @@ dependencies = [
  "aws-lc-rs",
  "fips204",
  "libcrux-ml-dsa",
+ "seth-slh",
  "sha2 0.10.9",
+ "shake",
  "slh-dsa",
 ]
 
@@ -4863,6 +4865,15 @@ dependencies = [
  "alloy-primitives",
  "alloy-rlp",
  "seth-pq",
+]
+
+[[package]]
+name = "seth-slh"
+version = "0.1.0"
+dependencies = [
+ "shake",
+ "slh-dsa",
+ "zeroize",
 ]
 
 [[package]]

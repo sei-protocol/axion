@@ -1,14 +1,14 @@
 //! Post-quantum committee signatures. A validator keeps its ed25519 key as
 //! its name; once a committee's hot keys are installed, every signature it
-//! makes as a committee member is ML-DSA under the hot key its offline
-//! SLH-DSA-SHA2-256s root key certified, and an ed25519 signature no longer
+//! makes as a committee member uses a hot key its offline
+//! SLH-DSA-SHAKE-192f root key certified, and an ed25519 signature no longer
 //! verifies. A signature names its signer by the 32-byte validator key, so
-//! no ML-DSA key travels with it.
+//! no hot key travels with it.
 //!
 //! The hot keys are process-wide: a process follows one network.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use seth_pq::hot::{Key, Public, Scheme};
 use seth_pq::root;
@@ -24,13 +24,52 @@ const CERT_TAG: &[u8] = b"sei_giga_pq_hot_cert";
 /// validators over some hundred lane blocks.
 const REMEMBERED: usize = 16_384;
 
-struct Hot {
-    scheme: Scheme,
-    keys: HashMap<[u8; 32], Public>,
+/// Activation epochs, in the order specified by the network.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Schedule(Vec<(u64, Scheme)>);
+
+impl Schedule {
+    pub fn uses_shake(&self) -> bool {
+        self.0.iter().any(|e| e.1 == Scheme::Shake192f)
+    }
+
+    pub fn new(entries: Vec<(u64, Scheme)>) -> Result<Self, &'static str> {
+        if entries.first().map(|e| e.0) != Some(0) {
+            return Err("pq_consensus must start at epoch 0");
+        }
+        for (i, &(epoch, scheme)) in entries.iter().enumerate().skip(1) {
+            if epoch <= entries[i - 1].0 {
+                return Err("pq_consensus epochs must strictly increase");
+            }
+            if entries[..i].iter().any(|e| e.1 == scheme) {
+                return Err("pq_consensus must not repeat a scheme");
+            }
+        }
+        Ok(Self(entries))
+    }
+
+    pub fn at(&self, epoch: u64) -> Scheme {
+        self.0[self.0.partition_point(|e| e.0 <= epoch) - 1].1
+    }
+
+    pub fn required(&self) -> impl Iterator<Item = Scheme> + '_ {
+        self.0
+            .iter()
+            .map(|e| e.1)
+            .filter(|s| *s != Scheme::Shake192f)
+            .chain([Scheme::Shake192f])
+    }
 }
 
-static HOT: RwLock<Option<Hot>> = RwLock::new(None);
-static SIGNERS: LazyLock<Mutex<HashMap<[u8; 32], Arc<Key>>>> = LazyLock::new(Mutex::default);
+type KeyId = (Scheme, [u8; 32]);
+
+struct Hot {
+    schedule: Schedule,
+    keys: HashMap<KeyId, Public>,
+}
+
+static HOT: OnceLock<Hot> = OnceLock::new();
+static SIGNERS: LazyLock<Mutex<HashMap<KeyId, Arc<Key>>>> = LazyLock::new(Mutex::default);
 static VERIFIED: LazyLock<Mutex<Remembered>> = LazyLock::new(Mutex::default);
 
 #[derive(Default)]
@@ -64,7 +103,7 @@ impl Cert {
 
     /// Certifies the hot key of the validator with `seed` under `root`.
     pub fn issue(root: &root::Key, seed: &[u8; 32], scheme: Scheme, serial: u64) -> Self {
-        let hot = Key::from_seed(scheme, &hot_seed(seed)).public();
+        let hot = hot_key(scheme, seed).public();
         Self::certify(root, &ed25519::public(seed), scheme, serial, hot)
     }
 
@@ -135,67 +174,126 @@ impl Cert {
     }
 }
 
-/// The seed of the hot key of the validator with ed25519 `seed`. A
-/// production validator keeps an independent hot seed; deriving it keeps
-/// this network's key files those of a classical one.
-pub fn hot_seed(seed: &[u8; 32]) -> [u8; 32] {
-    Sha256::new()
+/// Derive a hot key from the validator seed. SHAKE expands the seed with
+/// its own hot-key domain. Keep the existing ML-DSA key derivation.
+pub fn hot_key(scheme: Scheme, seed: &[u8; 32]) -> Key {
+    if scheme == Scheme::Shake192f {
+        return Key::from_seed(scheme, seed);
+    }
+    let derived = Sha256::new()
         .chain_update(b"sei_giga_pq_hot_seed")
         .chain_update(seed)
         .finalize()
-        .into()
+        .into();
+    Key::from_seed(scheme, &derived)
 }
 
-/// Makes every committee signature of this process post-quantum under
-/// `keys`, the certified hot key of each validator, all of `scheme`.
-pub fn install(scheme: Scheme, keys: impl IntoIterator<Item = ([u8; 32], Public)>) {
-    let keys = keys.into_iter().collect();
-    *HOT.write().unwrap_or_else(PoisonError::into_inner) = Some(Hot { scheme, keys });
+/// Installs the network once, before opening any connections.
+pub fn install(
+    schedule: Schedule,
+    keys: impl IntoIterator<Item = ([u8; 32], Public)>,
+) -> Result<(), &'static str> {
+    let mut registered = HashMap::new();
+    for (validator, key) in keys {
+        if registered.insert((key.scheme(), validator), key).is_some() {
+            return Err("duplicate validator hot key");
+        }
+    }
+    if registered.is_empty()
+        || registered.keys().any(|&(_, validator)| {
+            schedule
+                .required()
+                .any(|scheme| !registered.contains_key(&(scheme, validator)))
+        })
+    {
+        return Err("incomplete PQ committee");
+    }
+    HOT.set(Hot {
+        schedule,
+        keys: registered,
+    })
+    .map_err(|_| "PQ committee already installed")
 }
 
 pub fn enabled() -> bool {
-    scheme().is_some()
+    HOT.get().is_some()
 }
 
-/// The scheme committee members sign with, if it is post-quantum.
-pub fn scheme() -> Option<Scheme> {
-    let hot = HOT.read().unwrap_or_else(PoisonError::into_inner);
-    hot.as_ref().map(|hot| hot.scheme)
+pub(crate) fn shake_scheduled() -> bool {
+    HOT.get().is_some_and(|hot| hot.schedule.uses_shake())
 }
 
-/// The signature of the validator with `seed` over `msg` under `tag`.
+/// A member needs to be able to sign with every registered key, not just
+/// the active one, before joining consensus.
+pub fn check_signer(seed: &[u8; 32]) -> Result<(), &'static str> {
+    if let Some(hot) = HOT.get() {
+        let validator = ed25519::public(seed);
+        for scheme in hot.schedule.required() {
+            let key = hot_key(scheme, seed);
+            if hot
+                .keys
+                .get(&(scheme, validator))
+                .is_none_or(|k| k.bytes() != key.public())
+            {
+                return Err("validator key does not match certified PQ hot keys");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bind the local store to the complete static schedule, not its current entry.
+pub fn fingerprint(out: &mut Vec<u8>) {
+    if let Some(hot) = HOT.get() {
+        out.extend_from_slice(b"pq-committee-v1");
+        for (epoch, scheme) in &hot.schedule.0 {
+            out.extend_from_slice(&epoch.to_be_bytes());
+            out.push(*scheme as u8);
+        }
+    }
+}
+
+// A handshake and a lane block have no epoch and can cross any number of
+// transitions. Use the final scheduled key so neither needs a retired key.
 pub fn sign_tagged(seed: &[u8; 32], tag: &[u8], msg: &[u8]) -> Vec<u8> {
-    let Some(scheme) = scheme() else {
+    sign_in(u64::MAX, seed, tag, msg)
+}
+
+fn sign_in(epoch: u64, seed: &[u8; 32], tag: &[u8], msg: &[u8]) -> Vec<u8> {
+    let Some(hot) = HOT.get() else {
         return ed25519::sign(seed, Some(tag), msg).to_vec();
     };
+    let scheme = hot.schedule.at(epoch);
     let key = {
         let mut signers = SIGNERS.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = || Arc::new(Key::from_seed(scheme, &hot_seed(seed)));
-        signers.entry(*seed).or_insert_with(key).clone()
+        let key = || Arc::new(hot_key(scheme, seed));
+        signers.entry((scheme, *seed)).or_insert_with(key).clone()
     };
     key.sign(tag, msg)
 }
 
-/// The consensus signature of the validator with `seed` over `msg`.
-pub fn sign(seed: &[u8; 32], msg: &[u8]) -> Vec<u8> {
-    sign_tagged(seed, TAG, msg)
+pub fn sign(epoch: u64, seed: &[u8; 32], msg: &[u8]) -> Vec<u8> {
+    sign_in(epoch, seed, TAG, msg)
 }
 
-/// Whether `sig` is `validator`'s signature over `msg` under `tag`: ML-DSA
-/// under its hot key once hot keys are installed, ed25519 before.
 pub fn verify_tagged(validator: &[u8; 32], tag: &[u8], msg: &[u8], sig: &[u8]) -> bool {
-    let hot = HOT.read().unwrap_or_else(PoisonError::into_inner);
-    let Some(hot) = hot.as_ref() else {
+    verify_in(u64::MAX, validator, tag, msg, sig)
+}
+
+fn verify_in(epoch: u64, validator: &[u8; 32], tag: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    let Some(hot) = HOT.get() else {
         let sig: Result<[u8; 64], _> = sig.try_into();
         return sig.is_ok_and(|sig| ed25519::verify(validator, Some(tag), msg, &sig));
     };
-    let Some(key) = hot.keys.get(validator) else {
+    let scheme = hot.schedule.at(epoch);
+    let Some(key) = hot.keys.get(&(scheme, *validator)) else {
         return false;
     };
-    if sig.len() != hot.scheme.signature_len() {
+    if sig.len() != scheme.signature_len() || tag.len() > u8::MAX as usize {
         return false;
     }
     let digest: [u8; 32] = Sha256::new()
+        .chain_update([scheme as u8])
         .chain_update(validator)
         .chain_update([tag.len() as u8])
         .chain_update(tag)
@@ -224,8 +322,8 @@ pub fn verify_tagged(validator: &[u8; 32], tag: &[u8], msg: &[u8], sig: &[u8]) -
 }
 
 /// Whether `sig` is `validator`'s consensus signature over `msg`.
-pub fn verify(validator: &[u8; 32], msg: &[u8], sig: &[u8]) -> bool {
-    verify_tagged(validator, TAG, msg, sig)
+pub fn verify(epoch: u64, validator: &[u8; 32], msg: &[u8], sig: &[u8]) -> bool {
+    verify_in(epoch, validator, TAG, msg, sig)
 }
 
 #[cfg(test)]

@@ -109,17 +109,53 @@ pub fn server_config() -> Config {
 }
 
 impl Rpc {
+    // A 40-member SHAKE QC carries up to 40 signatures of 35,664 bytes.
+    // Keep the receive windows small enough for roughly the same queued bytes.
+    fn limits(&self) -> Self {
+        #[cfg(feature = "pq")]
+        if crate::hot::shake_scheduled() {
+            let mut rpc = *self;
+            match self.kind {
+                k if k == STREAM_LANE_VOTES.kind || k == STREAM_APP_VOTES.kind => {
+                    rpc.resp = Msg {
+                        size: 40 * KB,
+                        window: 24,
+                    };
+                }
+                k if k == STREAM_COMMIT_QCS.kind
+                    || k == STREAM_APP_QCS.kind
+                    || k == STREAM_FULL_COMMIT_QCS.kind =>
+                {
+                    rpc.resp = Msg {
+                        size: 2 * MB,
+                        window: 5,
+                    };
+                }
+                k if k == CONSENSUS.kind => rpc.req.size = SHAKE_PROPOSAL_LIMIT,
+                _ => {}
+            }
+            return rpc;
+        }
+        *self
+    }
+
     /// Starts a call, once the server offers a stream for it.
     pub async fn call(&self, mux: &Mux) -> Result<Stream> {
-        mux.accept(self.kind, self.resp.size, self.resp.window)
-            .await
+        let resp = self.limits().resp;
+        mux.accept(self.kind, resp.size, resp.window).await
     }
 
     /// Offers a stream for one call to the client.
     pub async fn serve(&self, mux: &Mux) -> Result<Stream> {
-        mux.connect(self.kind, self.req.size, self.req.window).await
+        let req = self.limits().req;
+        mux.connect(self.kind, req.size, req.window).await
     }
 }
+
+#[cfg(feature = "pq")]
+pub const SHAKE_MEMBERS: usize = 40;
+#[cfg(feature = "pq")]
+pub const SHAKE_PROPOSAL_LIMIT: u64 = 6 * MB;
 
 /// Asks a validator for the blocks of its lane `lane_id` from
 /// `first_block_number` on.

@@ -51,10 +51,25 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let scheme = match flags.get("consensus").copied() {
         None | Some("classical") => None,
-        Some("mldsa87") => Some(Scheme::MlDsa87),
-        Some("mldsa65") => Some(Scheme::MlDsa65),
-        Some(other) => return Err(format!("--consensus {other} is not valid")),
+        Some(name) => {
+            Some(Scheme::parse(name).ok_or_else(|| format!("--consensus {name} is not valid"))?)
+        }
     };
+    let fallback = flags
+        .get("fallback-epoch")
+        .map(|_| flag::<u64>(flags, "fallback-epoch"))
+        .transpose()?;
+    if fallback.is_some()
+        && (fallback == Some(0) || matches!(scheme, None | Some(Scheme::Shake192f)))
+    {
+        return Err("--fallback-epoch requires ML-DSA consensus and a positive epoch".into());
+    }
+    let limit = seth_p2p::giga::SHAKE_MEMBERS;
+    if validators > limit as u64 && (fallback.is_some() || scheme == Some(Scheme::Shake192f)) {
+        return Err(format!(
+            "SHAKE consensus supports at most {limit} validators"
+        ));
+    }
 
     let mut members = Vec::new();
     let mut nodes = String::new();
@@ -74,8 +89,12 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         if let Some(scheme) = scheme {
             let root = root::Key::from_seed(&seed(b"root", i));
             member["pq_root_key"] = hex::encode(root.public()).into();
-            let cert = Cert::issue(&root, &validator, scheme, 0);
-            member["pq_hot_cert"] = hex::encode(cert.encode()).into();
+            let cert = |s| hex::encode(Cert::issue(&root, &validator, s, 0).encode());
+            let mut certs = vec![cert(scheme)];
+            if scheme != Scheme::Shake192f {
+                certs.push(cert(Scheme::Shake192f));
+            }
+            member["pq_hot_cert"] = json!(certs);
         }
         members.push(member);
         // name, p2p port, RPC port, metrics port.
@@ -130,6 +149,9 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
     }
     if let Some(name) = flags.get("consensus").filter(|_| scheme.is_some()) {
         autobahn["pq_consensus"] = (*name).into();
+        if let Some(epoch) = fallback {
+            autobahn["pq_consensus_schedule"] = json!([[epoch, "shake192f"]]);
+        }
     }
     fs::write(dir.join("autobahn.json"), autobahn.to_string()).map_err(io)?;
 

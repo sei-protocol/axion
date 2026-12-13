@@ -20,7 +20,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 
 /// Why a store refuses state from a different network or an older commitment.
 pub(crate) const OTHER_NETWORK: &str = "the network's committee, first road, chain ID, gas limit, \
-    genesis alloc or epoch parameters differ from those this state followed, or the state \
+    genesis alloc, epoch parameters or PQ schedule differ from those this state followed, or the state \
     predates the current app hash format; reset the network and follow it from an empty data directory";
 
 /// Whether a FlatKV value has a valid length for its database, including its header.

@@ -26,7 +26,7 @@ pub fn vote(seed: &[u8; 32], epoch: u64, road: u64, app_hash: Hash) -> SignedApp
         epoch_index: Some(epoch),
     };
     SignedAppVote {
-        sig: signature(seed, &msg_hash(MsgKind::AppVote, &msg)),
+        sig: signature(epoch, seed, &msg_hash(MsgKind::AppVote, &msg)),
         msg: Some(msg),
     }
 }

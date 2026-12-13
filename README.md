@@ -194,11 +194,14 @@ The same port serves two health probes. `/healthz` answers `ok` while the proces
 
 ## Testing
 
-The tests need a checkout of the [Sei specification](https://github.com/sei-protocol/specs) at the commit that the [CI workflow](.github/workflows/ci.yml) pins. Give its absolute path in `SPECS_DIR`. The first command runs every test. The second runs only the conformance vectors.
+The tests use the [Sei specification](https://github.com/sei-protocol/specs) revisions pinned in [CI](.github/workflows/ci.yml). Chapter 03 includes the validator calls from a later revision. From a Seth checkout with a sibling specs clone, assemble the vectors without changing either checkout:
 
 ```sh
-SPECS_DIR=$PWD/../specs cargo test --workspace
-SPECS_DIR=$PWD/../specs scripts/conformance.sh
+export SPECS_DIR=$(mktemp -d)
+git -C ../specs archive 528c598537216ed21434cee64752f85c52635e5e vectors | tar -x -C "$SPECS_DIR"
+git -C ../specs archive deabb035ac5bd4bd3626687d1bf0f36f53086488 'vectors/03-*.json' | tar -x -C "$SPECS_DIR"
+cargo test --workspace
+scripts/conformance.sh
 ```
 
 CI also runs the tests with `cargo nextest`, runs the crash tests, checks dependencies with `cargo deny`, and builds for aarch64.

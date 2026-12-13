@@ -1016,7 +1016,12 @@ async fn a_simulation_sees_one_head_while_blocks_land() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn takes_a_transaction_while_a_reader_holds_the_chain() {
-    let genesis = json!({"chain_id": CHAIN_ID, "gas_limit": 30_000_000, "alloc": []});
+    let key = SigningKey::from_slice(&[7; 32]).expect("key");
+    let genesis = json!({
+        "chain_id": CHAIN_ID,
+        "gas_limit": 30_000_000,
+        "alloc": [{"address": hex::encode(address(&key)), "balance": "1000000000000000000"}],
+    });
     let data = std::env::temp_dir().join(format!("seth-node-shared-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
     let rpc = Rpc::new(Node::open(&genesis, &data).expect("open"));
@@ -1025,8 +1030,6 @@ async fn takes_a_transaction_while_a_reader_holds_the_chain() {
     let client = HttpClientBuilder::default()
         .build(format!("http://{addr}"))
         .expect("client");
-    let key = SigningKey::from_slice(&[7; 32]).expect("key");
-
     let (held, holding) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let reader = {
@@ -1166,62 +1169,36 @@ async fn announces_each_head_in_order() {
     std::fs::remove_dir_all(data).unwrap();
 }
 
-/// An unsigned SIP-5 transfer of `sender` under `alg`.
-fn pq_transfer(sender: [u8; 20], nonce: u64, alg: u8) -> seth_sip5::tx::PqAuthTx {
-    seth_sip5::tx::PqAuthTx {
-        fees: seth_sip5::tx::Fees {
-            chain_id: CHAIN_ID,
-            nonce,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 1_000_000_000,
-            gas_limit: 100_000,
-        },
-        to: TxKind::Call([0xb0; 20].into()),
-        value: U256::from(1),
-        data: Default::default(),
-        access_list: Default::default(),
-        authorization_list: Vec::new(),
-        sender: sender.into(),
-        alg_id: alg,
-        batch: None,
-        relay: None,
-        classical_signature: Default::default(),
-        pq_signature: Default::default(),
-    }
-}
-
 /// A batch of `count` SIP-5 transfers from one sender, as it is sent: the
 /// envelope and each transaction's hash.
 fn pq_batch(first_nonce: u64, count: u64) -> (String, Vec<String>) {
-    use seth_sip5::tx::{encode_batch, sign_batch, PqAuthTx};
+    use seth_sip5::tx::{encode_batch, sign_batch, Fees, PqAuthTx};
     let key = seth_pq::account::Key::from_seed(seth_pq::account::ML_DSA_87, &[7; 32]).expect("key");
     let mut txs: Vec<PqAuthTx> = (first_nonce..first_nonce + count)
-        .map(|nonce| pq_transfer([0xa1; 20], nonce, key.alg()))
+        .map(|nonce| PqAuthTx {
+            fees: Fees {
+                chain_id: CHAIN_ID,
+                nonce,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 1_000_000_000,
+                gas_limit: 100_000,
+            },
+            to: TxKind::Call([0xb0; 20].into()),
+            value: U256::from(1),
+            data: Default::default(),
+            access_list: Default::default(),
+            authorization_list: Vec::new(),
+            sender: [0xa1; 20].into(),
+            alg_id: key.alg(),
+            batch: None,
+            relay: None,
+            hash_id: seth_sip5::tx::KECCAK_256,
+            leaves: Default::default(),
+            classical_signature: Default::default(),
+            pq_signature: Default::default(),
+        })
         .collect();
     assert!(sign_batch(&mut txs, |message| key.sign(message.as_slice())));
-    let raws: Vec<Vec<u8>> = txs.iter().map(PqAuthTx::encode).collect();
-    let hashes = raws.iter().map(|raw| keccak256(raw).to_string()).collect();
-    (format!("0x{}", hex::encode(encode_batch(&raws))), hashes)
-}
-
-/// A batch a relayer signs for `senders`, each sending its nonce 7, as it
-/// is sent: the envelope and each transaction's hash.
-fn pq_relay(relayer: [u8; 20], senders: &[[u8; 20]]) -> (String, Vec<String>) {
-    use seth_sip5::tx::{encode_batch, sign_relay, PqAuthTx};
-    let key = seth_pq::account::Key::from_seed(seth_pq::account::ML_DSA_87, &[7; 32]).expect("key");
-    let mut txs: Vec<PqAuthTx> = (senders.iter())
-        .map(|sender| pq_transfer(*sender, 7, key.alg()))
-        .collect();
-    let sign = |message: &alloy_primitives::B256| key.sign(message.as_slice());
-    let grants = vec![1; txs.len()];
-    assert!(sign_relay(
-        &mut txs,
-        &grants,
-        relayer.into(),
-        key.alg(),
-        0,
-        sign
-    ));
     let raws: Vec<Vec<u8>> = txs.iter().map(PqAuthTx::encode).collect();
     let hashes = raws.iter().map(|raw| keccak256(raw).to_string()).collect();
     (format!("0x{}", hex::encode(encode_batch(&raws))), hashes)
@@ -1333,33 +1310,6 @@ async fn a_follower_names_and_serves_every_transaction_of_a_batch() {
     let listed: Vec<_> = batch["transactions"].as_array().unwrap().iter().collect();
     for (tx, hash) in listed.iter().zip(&hashes) {
         assert_eq!(tx["hash"], json!(hash));
-        assert_eq!(tx["status"], json!("pending"));
-    }
-    assert_eq!(batch["from"], json!(hex20([0xa1; 20])));
-    assert_eq!(batch["firstNonce"], json!("0x0"));
-    assert_eq!(batch["relayer"], Value::Null);
-
-    // A relayed batch names its relayer, and each transaction its sender.
-    let (relayer, senders) = ([0xc1; 20], [[0xa2; 20], [0xa3; 20]]);
-    let (envelope, hashes) = pq_relay(relayer, &senders);
-    let all: Vec<String> = client
-        .request("sei_sendRawTransactionBatch", rpc_params![envelope])
-        .await
-        .expect("sent");
-    assert_eq!(all, hashes);
-    let batch: Value = client
-        .request("sei_getBatchByHash", rpc_params![hashes[1].clone()])
-        .await
-        .expect("batch");
-    assert_eq!(batch["relayer"], json!(hex20(relayer)));
-    assert_eq!(batch["from"], Value::Null);
-    assert_eq!(batch["firstNonce"], Value::Null);
-    assert_eq!(batch["count"], json!("0x2"));
-    for (i, sender) in senders.iter().enumerate() {
-        let tx = &batch["transactions"][i];
-        assert_eq!(tx["hash"], json!(hashes[i]));
-        assert_eq!(tx["from"], json!(hex20(*sender)));
-        assert_eq!(tx["nonce"], json!("0x7"));
         assert_eq!(tx["status"], json!("pending"));
     }
 

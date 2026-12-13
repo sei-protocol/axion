@@ -6,7 +6,7 @@ use std::sync::Arc;
 use alloy_consensus::{SignableTransaction, TxEip1559, TxEip7702, TxEnvelope};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_eips::eip7702::Authorization;
-use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
+use alloy_primitives::{hex, keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use k256::ecdsa::SigningKey;
 use revm::context::result::{ExecutionResult, HaltReason, OutOfGasError, SuccessReason};
 use seth_blockstm::{BlockStm, Interpreter};
@@ -15,7 +15,8 @@ use seth_engine::{
     NoNatives, Outcome, PreState, Refusal, Sequential,
 };
 use seth_executor::{
-    decode_block, execute_block, execute_block_with, AccountInfo, ChainSpec, FlatState, SpecId,
+    decode_block, execute_block, execute_block_over, execute_block_with, AccountInfo, ChainSpec,
+    FlatState, SpecId,
 };
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key};
 use seth_types::{BlockContext, OrderedBlock};
@@ -280,6 +281,58 @@ fn chain() -> ChainSpec {
     }
 }
 
+#[test]
+fn production_block_stm_accepts_wide_base_fee() {
+    let sender = hex!("f39fd6e51aad88f6f4ce6ab8827279cfffb92266");
+    let recipient = hex!("00000000000000000000000000000000000000a5");
+    let coinbase = hex!("00000000000000000000000000000000000000cb");
+    let block = OrderedBlock {
+        context: BlockContext {
+            number: 1,
+            timestamp: 1,
+            time_nanos: 1_000_000_000,
+            gas_limit: 30_000_000,
+            chain_id: 713_700,
+            coinbase,
+            base_fee: (U256::ONE << 64usize).to_be_bytes(),
+            prevrandao: [0; 32],
+            parent_hash: [0; 32],
+            epoch: None,
+            closing_epoch: None,
+        },
+        txs: vec![hex!("02f86e830ae3e48001890100000000000000018252089400000000000000000000000000000000000000a50180c080a0a2a4af84f35e9725f611969dfaeb80af2ecb4deb7cf6ccf23cf7321b68de8531a01ca26df5b5f058fe9c8e77fecc6b0fef320393dc0008d0d1f7dc560f1ae45434").to_vec()],
+    };
+    let mut state = FlatState::default();
+    state
+        .apply(0, &account_writes(sender, U256::ONE << 90usize, &[]))
+        .expect("sender");
+    let output = execute_block_over(
+        &BlockStm::default(),
+        &NoNatives,
+        &mut state,
+        &|_| None,
+        &block,
+        &ChainSpec {
+            chain_id: 713_700,
+            spec: SpecId::AMSTERDAM,
+            h_batch: None,
+        },
+    )
+    .expect("wide base fee");
+    let [receipt] = output.receipts.as_slice() else {
+        panic!("expected one receipt, got {output:?}");
+    };
+    assert!(receipt.status);
+    assert_eq!(receipt.gas_used, 21_000);
+    assert_eq!(output.gas_used, 21_000);
+    assert_eq!(state.balance(&recipient).unwrap(), U256::ONE);
+    assert_eq!(
+        state.balance(&coinbase).unwrap(),
+        U256::from(387381625547900583957000u128)
+    );
+    assert_eq!(receipt.logs.len(), 1);
+}
+
 const INTERPRETERS: [Interpreter; 2] = [Interpreter::Revm, Interpreter::Evm2];
 
 fn engine(interpreter: Interpreter) -> BlockStm {
@@ -307,7 +360,7 @@ fn engines_agree(state: &FlatState, block: &OrderedBlock, case: &str) -> Option<
         time_nanos: context.time_nanos,
         gas_limit: context.gas_limit,
         coinbase: context.coinbase.into(),
-        base_fee: U256::from_be_bytes(context.base_fee).to(),
+        base_fee: U256::from_be_bytes(context.base_fee),
         prevrandao: context.prevrandao.into(),
         parent_hash: context.parent_hash.into(),
         epoch: None,

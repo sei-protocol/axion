@@ -11,12 +11,16 @@ use seth_executor::{execute_block_over, ChainSpec, FlatState, SpecId};
 use seth_giga::apphash::AppHashData;
 use seth_giga::base_fee::Rules;
 use seth_giga::cursor::{cursor_value, legacy_hash};
-use seth_giga::epochs::{staking_weights, EpochError, EpochParams, Registry};
+use seth_giga::epochs::{staking_weights, Epoch, EpochError, EpochParams, Member, Registry};
 use seth_gov::params::{self, Evm};
 use seth_gov::staking;
-use seth_p2p::autobahn::{self as ab, msg_hash, Consensus, MsgKind};
+use seth_p2p::autobahn::{self as ab, msg_hash, Consensus, MsgKind, StateSyncProof};
 use seth_p2p::giga;
 use seth_state_layout::flat::{self, Entries, Write};
+use seth_state_sync::{
+    build_snapshot, object_id, verify_full_import, verify_manifest_and_chunks, AnchorSource,
+    Params, TrustAnchor,
+};
 use seth_types::{BlockContext, OrderedBlock};
 use std::convert::Infallible;
 use std::{
@@ -144,6 +148,98 @@ fn check_base_fee(case: &Value) -> Result<(), String> {
     (got == case["output"])
         .then_some(())
         .ok_or_else(|| format!("got {got}"))
+}
+
+fn check_pq_block(case: &Value) -> Result<(), String> {
+    use seth_blockstm::{BlockStm, Interpreter};
+    let stm = |interpreter| BlockStm {
+        workers: std::num::NonZeroUsize::new(4).unwrap(),
+        min_txs: 0,
+        min_gas: 0,
+        interpreter,
+    };
+    for engine in [
+        &Sequential as &dyn Engine,
+        &Evm2Sequential,
+        &stm(Interpreter::Revm),
+        &stm(Interpreter::Evm2),
+    ] {
+        check_pq_execution(case, engine)?;
+    }
+    Ok(())
+}
+
+fn check_pq_execution(case: &Value, engine: &dyn Engine) -> Result<(), String> {
+    let expected = &case["output"];
+    let (mut state, block, chain) = evm_only_input(&case["input"])?;
+    let txs = seth_executor::decode_block(&block.txs, &chain).map_err(|e| e.to_string())?;
+    let (plan, removed) = seth_executor::plan_cut(
+        engine,
+        &NoNatives,
+        state.view(),
+        &|_| None,
+        &block.context,
+        txs,
+        &chain,
+    )
+    .map_err(|e| e.to_string())?;
+    let receipts = expected["receipts"].as_array().ok_or("missing receipts")?;
+    if receipts.len() != plan.receipts.len() || receipts.len() != plan.txs.len() {
+        return Err(format!(
+            "got {} receipts, {} rejected: {:?}",
+            plan.receipts.len(),
+            plan.rejected.len(),
+            plan.rejected
+        ));
+    }
+    for (index, want) in receipts.iter().enumerate() {
+        let receipt = &plan.receipts[index];
+        let position = plan.txs[index];
+        if receipt.tx_index != index as u64
+            || receipt.tx_hash != fixed_hex::<32>(&want["hash"], "hash")?
+            || keccak256(&block.txs[position]).0 != receipt.tx_hash
+            || want["status"] != u8::from(receipt.status)
+            || want["gas_used"] != receipt.gas_used
+        {
+            return Err(format!(
+                "receipt at {position}: status {}, gas {}",
+                receipt.status, receipt.gas_used
+            ));
+        }
+    }
+    let rejected = expected["rejected"]
+        .as_array()
+        .ok_or("missing rejections")?;
+    let mut hashes = rejected
+        .iter()
+        .map(|r| fixed_hex::<32>(&r["hash"], "hash"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut actual: Vec<_> = plan.rejected.iter().map(|r| r.hash).collect();
+    hashes.sort_unstable();
+    actual.sort_unstable();
+    if actual != hashes
+        || removed.iter().sum::<u64>() as usize + actual.len() + receipts.len() != block.txs.len()
+    {
+        return Err("rejections or removals differ".into());
+    }
+    state
+        .apply(block.context.number, &plan.writes)
+        .map_err(|e| e.to_string())?;
+    for account in expected["post_state"]
+        .as_array()
+        .ok_or("missing post-state")?
+    {
+        let address = fixed_hex(&account["address"], "account")?;
+        let balance = state.balance(&address).map_err(|e| e.to_string())?;
+        let nonce = state.nonce(&address).map_err(|e| e.to_string())?;
+        if account["balance"] != balance.to_string() || account["nonce"] != nonce {
+            return Err(format!(
+                "{}: balance {balance}, nonce {nonce}",
+                account["address"]
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_evm_only(case: &Value) -> Result<(), String> {
@@ -1201,17 +1297,19 @@ fn check_node_config(case: &Value) -> Result<(), String> {
 
 fn check_genesis_alloc(case: &Value) -> Result<(), String> {
     let input = &case["input"];
-    let text = input["evm_alloc"].as_str().ok_or("evm_alloc missing")?;
+    let text = match input.get("evm_alloc") {
+        Some(text) => Some(text.as_str().ok_or("evm_alloc")?.trim()),
+        None => None,
+    };
+    let absent = matches!(text, None | Some("null"));
+    let doc = text.map_or("{}".into(), |text| format!(r#"{{"evm_alloc":{text}}}"#));
     let height = json_u64(&input["initial_height"])?;
-    let parsed = seth_giga::autobahn::Alloc::from_autobahn(
-        format!(r#"{{"evm_alloc":{text}}}"#).as_bytes(),
-        height,
-    );
+    let parsed = seth_giga::autobahn::Alloc::from_autobahn(doc.as_bytes(), height);
     let output = &case["output"];
     let alloc = match (parsed, output["valid"].as_bool().ok_or("valid missing")?) {
-        (Ok(None), true) if output["absent"] == true => return Ok(()),
-        (Ok(Some(alloc)), true) if output["absent"] != true => alloc,
-        (Err(_), false) => return Ok(()),
+        (Ok(Some(alloc)), true) => alloc,
+        (Ok(None), false) if absent => return Ok(()),
+        (Err(_), false) if !absent => return Ok(()),
         (got, _) => return Err(format!("got {got:?}")),
     };
     let digest = format!("0x{}", hex::encode(alloc.digest()));
@@ -1914,7 +2012,7 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
                         time_nanos,
                         gas_limit,
                         coinbase: Address::ZERO,
-                        base_fee: 0,
+                        base_fee: U256::ZERO,
                         prevrandao: B256::ZERO,
                         parent_hash: B256::ZERO,
                         spec: SpecId::AMSTERDAM,
@@ -1932,6 +2030,10 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
                         registry_tx: false,
+                        call_code: qin
+                            .get("call_code")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                         env: &env,
                     };
                     let mut native = FlatNative::new(&mut state);
@@ -2032,166 +2134,206 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
     Ok(())
 }
 
-/// A chapter 05 transaction: whether it decodes, and what a decoded one
-/// signs and is charged for.
-fn check_pq_transaction(case: &Value) -> Result<(), String> {
-    use seth_sip5::tx::Tx;
-    let raw = hex::decode(case["input"]["encoding"].as_str().ok_or("encoding")?)
-        .map_err(|e| e.to_string())?;
-    let (tx, want) = (Tx::decode(&raw), &case["output"]);
-    if let Some(valid) = want["valid"].as_bool() {
-        return (tx.is_ok() == valid)
-            .then_some(())
-            .ok_or(format!("decodes: {}", tx.is_ok()));
-    }
-    let tx = tx.map_err(|e| e.to_string())?;
-    let mut got = serde_json::Map::new();
-    let mut put = |key: &str, hash: alloy_primitives::B256| {
-        got.insert(key.into(), hex::encode(hash).into());
-    };
-    let mut signer_of = None;
-    let (surcharge, tuples) = match &tx {
-        Tx::Auth(tx) => {
-            put("message", tx.message());
-            let tuples: Vec<_> = tx.pq_tuples().map(|t| hex::encode(t.message())).collect();
-            if !tx.classical_signature.is_empty() {
-                let signer = seth_sip5::tx::recover(&tx.message(), &tx.classical_signature);
-                signer_of = Some(signer.map_or(Value::Null, |a| hex::encode(a).into()));
-            }
-            (Some(tx.surcharge()), tuples)
-        }
-        Tx::SetKey(tx) => {
-            put("message", tx.message());
-            put("pop_message", tx.pop_message());
-            if want.get("binding_message").is_some() {
-                put("binding_message", tx.binding_message());
-            }
-            (None, Vec::new())
-        }
-        Tx::Create(tx) => {
-            put("message", tx.message());
-            put("pop_message", tx.pop_message());
-            (None, Vec::new())
-        }
-    };
-    got.insert("auth_bytes".into(), tx.auth_bytes().into());
-    if let Some(signer) = signer_of {
-        got.insert("classical_signer".into(), signer);
-    }
-    if let Some(surcharge) = surcharge {
-        got.insert("surcharge".into(), surcharge.into());
-    }
-    if !tuples.is_empty() {
-        got.insert("authorization_messages".into(), tuples.into());
-    }
-    let got = Value::Object(got);
-    (&got == want).then_some(()).ok_or(format!("got {got}"))
+fn state_sync_params(input: &Value) -> Result<Params, String> {
+    Ok(Params {
+        min_chunk: u64_of(&input["min_chunk"])? as usize,
+        max_chunk: u64_of(&input["max_chunk"])? as usize,
+        boundary_bits: u64_of(&input["boundary_bits"])? as u32,
+        max_manifest: u64_of(&input["max_manifest"])? as usize,
+    })
 }
 
-/// A `05-pq-blocks` case: the block of its transactions in canonical order,
-/// on each engine.
-fn check_pq_block(case: &Value) -> Result<(), String> {
-    check_pq_block_with(&Sequential, case)?;
-    check_pq_block_with(&Evm2Sequential, case).map_err(|e| format!("evm2: {e}"))
-}
-
-fn check_pq_block_with(engine: &dyn Engine, case: &Value) -> Result<(), String> {
-    use seth_executor::{decode_block, plan_decoded, Refusal};
-    let (input, want) = (&case["input"], &case["output"]);
-    let (mut state, block, chain) = evm_only_input(input)?;
-    let base_fee = U256::from_be_bytes(block.context.base_fee);
-    let decoded = decode_block(&block.txs, &chain).map_err(|e| format!("{e:?}"))?;
-    let metas: Vec<_> = decoded
-        .iter()
-        .map(|tx| {
-            let fee_cap = U256::from(tx.max_fee_per_gas());
-            let tip_cap = tx.max_priority_fee_per_gas().map_or(fee_cap, U256::from);
-            seth_ordering::TxMeta {
-                hash: tx.hash,
-                sender: tx.sender,
-                nonce: tx.nonce(),
-                tip: fee_cap.checked_sub(base_fee).map(|room| room.min(tip_cap)),
-            }
-        })
-        .collect();
-    let order = seth_ordering::order(&metas, |i| state.nonce(&metas[i].sender))
-        .map_err(|e| format!("{e:?}"))?
-        .txs;
-    let (mut ordered, mut left_out) = (Vec::new(), Vec::new());
-    for &i in &order {
-        ordered.push(decoded[i].clone());
-    }
-    for (i, tx) in decoded.iter().enumerate() {
-        if !order.contains(&i) {
-            left_out.push(tx.clone());
+fn state_sync_build_from_input(
+    input: &Value,
+) -> Result<seth_state_sync::BuiltSnapshot, seth_state_sync::Error> {
+    let params = state_sync_params(input).expect("state sync params");
+    let dbs = ["account", "code", "storage", "misc"];
+    let mut owned: [Vec<(Vec<u8>, Vec<u8>)>; 4] = Default::default();
+    for (idx, name) in dbs.iter().enumerate() {
+        let mut rows = Vec::new();
+        for r in input["rows"][*name].as_array().expect("rows array") {
+            let k = hex_value(&r["key"]).expect("key hex");
+            let v = hex_value(&r["value"]).expect("value hex");
+            rows.push((k, v));
         }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        owned[idx] = rows;
     }
-    let planned = plan_decoded(
-        engine,
-        &NoNatives,
-        state.view(),
-        &|_| None,
-        &block.context,
-        &ordered,
-        &left_out,
-        &chain,
-    )
-    .map_err(|e| format!("{e:?}"))?;
-    state
-        .apply(block.context.number, &planned.writes)
-        .map_err(|e| e.to_string())?;
-
-    let hash = |hash: &[u8; 32]| Value::from(format!("0x{}", hex::encode(hash)));
-    let hashes = |txs: &[seth_executor::DecodedTx]| -> Value {
-        txs.iter()
-            .map(|tx| hash(&tx.hash))
-            .collect::<Vec<_>>()
-            .into()
-    };
-    let rejected: Vec<Value> = planned
-        .rejected
-        .iter()
-        .map(|rejected| {
-            // Only these refusals follow the verification of a signature.
-            let checked = matches!(
-                rejected.refusal,
-                Refusal::Unauthorized(seth_evm_tx::UNVERIFIED | seth_evm_tx::TUPLE_SIGNATURE)
-            );
-            serde_json::json!({"hash": hash(&rejected.hash), "signatures_checked": checked})
-        })
-        .collect();
-    let receipts: Vec<Value> = planned
-        .receipts
-        .iter()
-        .zip(&planned.txs)
-        .map(|(receipt, &i)| {
-            serde_json::json!({
-                "hash": hash(&ordered[i].hash),
-                "status": u8::from(receipt.status),
-                "gas_used": receipt.gas_used,
-            })
-        })
-        .collect();
-    let mut post = Vec::new();
-    for account in want["post_state"].as_array().ok_or("post_state missing")? {
-        let address: [u8; 20] = fixed_hex(&account["address"], "address")?;
-        post.push(serde_json::json!({
-            "address": account["address"],
-            "balance": state.balance(&address).map_err(|e| e.to_string())?.to_string(),
-            "nonce": state.nonce(&address).map_err(|e| e.to_string())?,
-        }));
-    }
-    // The bytes that stay are those of the other outputs, which the specs
-    // checker recomputes.
-    let got = serde_json::json!({
-        "order": hashes(&ordered),
-        "removed": hashes(&left_out),
-        "rejected": rejected,
-        "receipts": receipts,
-        "auth_bytes_left": want["auth_bytes_left"],
-        "post_state": post,
+    let refs: [Vec<(&[u8], &[u8])>; 4] = std::array::from_fn(|i| {
+        owned[i]
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect()
     });
-    (&got == want).then_some(()).ok_or(format!("got {got}"))
+    let opt_hash = |field: &str| -> [u8; 32] {
+        if input.get(field).is_some() {
+            fixed_hex(&input[field], field).expect(field)
+        } else {
+            [0u8; 32]
+        }
+    };
+    let app_data = AppHashData {
+        chain_id: input
+            .get("chain_id")
+            .map(|v| u64_of(v).expect("chain_id"))
+            .unwrap_or(0),
+        height: input
+            .get("road")
+            .map(|v| u64_of(v).expect("road"))
+            .unwrap_or(0),
+        block_hash: opt_hash("block_hash"),
+        state_hash: [0u8; 32],
+        bud_hash: opt_hash("bud_hash"),
+        receipt_hash: opt_hash("receipt_hash"),
+        previous: opt_hash("previous_app_hash"),
+    };
+    build_snapshot(app_data, [&refs[0], &refs[1], &refs[2], &refs[3]], &params)
+}
+
+fn check_state_sync(case: &Value) -> Result<(), String> {
+    let input = &case["input"];
+    let computes = case["computes"].as_str().ok_or("computes missing")?;
+    match computes {
+        "manifest" => {
+            let built = state_sync_build_from_input(input).map_err(|e| e.to_string())?;
+            let want_manifest = hex_value(&case["output"])?;
+            if built.manifest_bytes != want_manifest {
+                return Err(format!(
+                    "manifest mismatch: got {} bytes, want {} bytes",
+                    built.manifest_bytes.len(),
+                    want_manifest.len()
+                ));
+            }
+            let want_chunks: Vec<Vec<u8>> = case["chunks"]
+                .as_array()
+                .ok_or("chunks missing")?
+                .iter()
+                .map(hex_value)
+                .collect::<Result<_, _>>()?;
+            if built.chunks != want_chunks {
+                return Err("chunks mismatch".to_owned());
+            }
+            if built.manifest_id != fixed_hex::<32>(&case["manifest_id"], "manifest_id")? {
+                return Err("manifest_id mismatch".to_owned());
+            }
+            if built.state_hash != fixed_hex::<32>(&case["state_hash"], "state_hash")? {
+                return Err("state_hash mismatch".to_owned());
+            }
+            if built.app_hash != fixed_hex::<32>(&case["app_hash"], "app_hash")? {
+                return Err("app_hash mismatch".to_owned());
+            }
+            let params = state_sync_params(input)?;
+            verify_manifest_and_chunks(
+                &built.manifest_bytes,
+                object_id(&built.manifest_bytes),
+                &built.chunks,
+                u64_of(&input["chain_id"])?,
+                u64_of(&input["road"])?,
+                built.app_hash,
+                &params,
+            )
+            .map_err(|e| format!("self-import failed: {e}"))?;
+            Ok(())
+        }
+        "error" => {
+            let want = case["error"].as_str().ok_or("error missing")?;
+            let res = if input.get("rows").is_some() {
+                state_sync_build_from_input(input).map(|_| ())
+            } else {
+                let params = state_sync_params(input)?;
+                let manifest = hex_value(&input["manifest"])?;
+                let manifest_id = fixed_hex::<32>(&input["manifest_id"], "manifest_id")?;
+                let chunks: Vec<Vec<u8>> = input["chunks"]
+                    .as_array()
+                    .ok_or("chunks missing")?
+                    .iter()
+                    .map(hex_value)
+                    .collect::<Result<_, _>>()?;
+                verify_manifest_and_chunks(
+                    &manifest,
+                    manifest_id,
+                    &chunks,
+                    u64_of(&input["chain_id"])?,
+                    u64_of(&input["road"])?,
+                    fixed_hex::<32>(&input["app_hash"], "app_hash")?,
+                    &params,
+                )
+                .map(|_| ())
+            };
+            match res {
+                Ok(()) => Err(format!("accepted, want {want}")),
+                Err(e) if e.step.code() == want => Ok(()),
+                Err(e) => Err(format!("failed at {}, want {want} ({})", e.step, e.detail)),
+            }
+        }
+        "import" => {
+            let want = case["error"].as_str().ok_or("error missing")?;
+            let params = state_sync_params(input)?;
+            let proof_bytes = hex_value(&input["proof"])?;
+            let proof = StateSyncProof::decode(proof_bytes.as_slice())
+                .map_err(|e| format!("decode StateSyncProof: {e}"))?;
+            let manifest = hex_value(&input["manifest"])?;
+            let manifest_id = fixed_hex::<32>(&input["manifest_id"], "manifest_id")?;
+            let chunks: Vec<Vec<u8>> = input["chunks"]
+                .as_array()
+                .ok_or("chunks missing")?
+                .iter()
+                .map(hex_value)
+                .collect::<Result<_, _>>()?;
+            let anchor_val = &input["anchor"];
+            let anchor = if let Some(reg) = anchor_val.get("epoch_registry") {
+                let epochs = reg
+                    .as_array()
+                    .ok_or("anchor.epoch_registry array")?
+                    .iter()
+                    .map(|e| {
+                        let members = e["members"]
+                            .as_array()
+                            .ok_or("epoch.members array")?
+                            .iter()
+                            .map(|m| {
+                                Ok(Member {
+                                    key: fixed_hex::<32>(&m["key"], "member.key")?,
+                                    joined: u64_of(&m["joined"])?,
+                                    weight: u64_of(&m["weight"])?,
+                                })
+                            })
+                            .collect::<Result<Vec<_>, String>>()?;
+                        Ok(Epoch {
+                            index: u64_of(&e["index"])?,
+                            first_road: u64_of(&e["first_road"])?,
+                            next_road: u64_of(&e["next_road"])?,
+                            members,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                TrustAnchor::EpochRegistry {
+                    epochs,
+                    source: AnchorSource::Unchecked,
+                }
+            } else {
+                TrustAnchor::AppHash(fixed_hex::<32>(&anchor_val["app_hash"], "anchor.app_hash")?)
+            };
+            let res = verify_full_import(
+                &anchor,
+                0,
+                &proof,
+                &manifest,
+                manifest_id,
+                &chunks,
+                u64_of(&input["chain_id"])?,
+                u64_of(&input["road"])?,
+                &params,
+            );
+            match res {
+                Ok(_) if want == "accept" => Ok(()),
+                Ok(_) => Err(format!("accepted, want {want}")),
+                Err(e) if e.step.code() == want => Ok(()),
+                Err(e) => Err(format!("failed at {}, want {want} ({})", e.step, e.detail)),
+            }
+        }
+        other => Err(format!("unknown state-sync computes {other}")),
+    }
 }
 
 #[test]
@@ -2245,8 +2387,8 @@ fn vectors() {
                 "03" if stem == "03-node-config" => check_node_config(case),
                 "03" if stem == "03-staking-rules" => check_staking_rules(case),
                 "03" if stem == "03-staking" => check_staking(case),
+                "04" if stem == "04-state-sync" => check_state_sync(case),
                 "05" if stem == "05-pq-blocks" => check_pq_block(case),
-                "05" if stem == "05-pq-transactions" => check_pq_transaction(case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };
             if let Err(error) = result {

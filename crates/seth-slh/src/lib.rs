@@ -173,17 +173,15 @@ impl Key {
     }
 
     /// The key with private key bytes `sk`: the two secret seeds, the public
-    /// seed and the root.
+    /// seed and the root. `None` when `sk` is not `4n` bytes, or when its root
+    /// is not the one its seeds give.
     pub fn from_bytes(params: Params, sk: &[u8]) -> Option<Self> {
         let n = params.n;
-        (sk.len() == 4 * n).then(|| Self {
-            params,
-            sk_seed: Zeroizing::new(sk[..n].to_vec()),
-            sk_prf: Zeroizing::new(sk[n..2 * n].to_vec()),
-            pk_seed: sk[2 * n..3 * n].to_vec(),
-            pk_root: sk[3 * n..].to_vec(),
-            seeded: Shake256::default().chain(&sk[2 * n..3 * n]),
-        })
+        if sk.len() != 4 * n {
+            return None;
+        }
+        let key = Self::generate(params, &sk[..n], &sk[n..2 * n], &sk[2 * n..3 * n]);
+        (key.pk_root == sk[3 * n..]).then_some(key)
     }
 
     pub fn public(&self) -> Vec<u8> {
@@ -267,7 +265,7 @@ impl Key {
     /// Signs `msg`, the message of Algorithm 19 with no added randomness, on
     /// at most `threads` threads, the caller's among them, and never more than
     /// [`MAX_SIGN_THREADS`].
-    pub fn sign_internal(&self, msg: &[u8], threads: usize) -> Vec<u8> {
+    fn sign_internal(&self, msg: &[u8], threads: usize) -> Vec<u8> {
         let p = self.params;
         let (n, hp) = (p.n, p.hp());
         let mut r = vec![0; n];
@@ -535,6 +533,17 @@ mod tests {
     #[should_panic(expected = "SLH-DSA-SHAKE-192f takes 24-byte seeds")]
     fn a_key_refuses_a_short_seed() {
         Key::generate(SHAKE_192F, &[], &[2; 24], &[3; 24]);
+    }
+
+    #[test]
+    fn a_key_loads_only_with_the_root_its_seeds_give() {
+        let key = Key::generate(SHAKE_192F, &[1; 24], &[2; 24], &[3; 24]);
+        let mut sk = [&[1; 24][..], &[2; 24], &[3; 24], &key.public()[24..]].concat();
+        assert!(Key::from_bytes(SHAKE_192F, &sk).is_some());
+        assert!(Key::from_bytes(SHAKE_192S, &sk).is_none());
+        sk[95] ^= 1;
+        assert!(Key::from_bytes(SHAKE_192F, &sk).is_none());
+        assert!(Key::from_bytes(SHAKE_192F, &sk[1..]).is_none());
     }
 
     /// Slow: the small parameter sets sign in seconds.

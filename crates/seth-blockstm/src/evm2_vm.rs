@@ -242,11 +242,12 @@ impl Database for MemoryDb<'_> {
     type Error = MemoryError;
 
     fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, MemoryError> {
-        let info = self.memory.account(*address, self.view.tx.get())?;
-        self.view
-            .reads
-            .borrow_mut()
-            .push(Read::Account(*address, seen(&info)));
+        let (info, from_pre) = self.memory.account(*address, self.view.tx.get())?;
+        self.view.reads.borrow_mut().push(Read::Account {
+            address: *address,
+            seen: seen(&info),
+            from_pre,
+        });
         Ok(info.map(|info| AccountInfo::new(info.balance, info.nonce, info.code_hash, None)))
     }
 
@@ -259,11 +260,13 @@ impl Database for MemoryDb<'_> {
     }
 
     fn get_storage(&mut self, address: &Address, key: &Word) -> Result<Word, MemoryError> {
-        let value = self.memory.storage(*address, *key, self.view.tx.get())?;
-        self.view
-            .reads
-            .borrow_mut()
-            .push(Read::Slot(*address, *key, value));
+        let (value, from_pre) = self.memory.storage(*address, *key, self.view.tx.get())?;
+        self.view.reads.borrow_mut().push(Read::Slot {
+            address: *address,
+            slot: *key,
+            value,
+            from_pre,
+        });
         Ok(value)
     }
 

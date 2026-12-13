@@ -41,8 +41,6 @@ pub const ACCOUNT_CREATED: B256 =
 pub const MAX_REGISTRY_INPUT: usize = (3 * seth_sip5::MAX_SIGNATURE).next_power_of_two();
 
 const GOVERN: u8 = 0xF0;
-/// `GRANT || terms`: the caller's grant, see [`Grant::terms`].
-pub const GRANT: u8 = 0xE0;
 const SET_CUTOFF: u8 = 1;
 const DEPRECATE: u8 = 2;
 const ENABLE_SCHEME: u8 = 3;
@@ -98,16 +96,15 @@ impl Natives for Registry<'_> {
                 let params = ok(Params::read(|slot| Ok(state.storage(REGISTRY, slot))));
                 govern(call, state, params)
             }
-            Some(&GRANT) => {
-                let _ = ok(Params::read(|slot| Ok(state.storage(REGISTRY, slot))));
-                grant(call, state)
-            }
             // A payer signs for one transaction. Its bytes in any other call
             // would run again, at any depth, as often as the caller likes.
             _ if !call.registry_tx => {
                 return NativeOutcome::Halt("not a registry transaction".into());
             }
             _ => match Tx::decode(call.input) {
+                Ok(tx) if tx.hash_id() != seth_sip5::tx::KECCAK_256 => {
+                    return NativeOutcome::Halt("unsupported message hash".into());
+                }
                 Ok(Tx::SetKey(tx)) => {
                     let required = payer_gas(tx.payer_alg_id, &tx.payer_pq_signature)
                         + gas::verify(tx.alg_id)
@@ -437,37 +434,6 @@ fn create(
         Bytes::new(),
     ));
     Ok(Bytes::copy_from_slice(created.into_word().as_slice()))
-}
-
-/// Sets the caller's grant to a relayer, replacing any it had, at the
-/// version after it. A zero relayer or a past expiry revokes it. The caller
-/// is an account with no code: neither a contract nor an account that runs
-/// delegated code may grant.
-fn grant(call: &NativeCall<'_>, state: &mut dyn NativeState) -> Done {
-    use seth_sip5::state::Grant;
-    require(call.value.is_zero(), "a grant takes no value")?;
-    require(
-        state.code(call.caller).is_empty(),
-        "an account with code grants nothing",
-    )?;
-    let before = Grant::read(call.caller, |slot| {
-        Ok::<_, std::convert::Infallible>(state.storage(REGISTRY, slot))
-    });
-    let Ok(before) = before;
-    let version = before
-        .version
-        .checked_add(1)
-        .ok_or("no grant version left")?;
-    let grant = Grant::from_terms(&call.input[1..], version).ok_or("malformed grant")?;
-    require(
-        grant.relayer == Address::ZERO
-            || (grant.target != Address::ZERO && grant.target != REGISTRY),
-        "a grant names its target",
-    )?;
-    for (slot, word) in grant.words(call.caller) {
-        state.set_storage(REGISTRY, slot, word);
-    }
-    Ok(Bytes::new())
 }
 
 fn govern(call: &NativeCall<'_>, state: &mut dyn NativeState, mut params: Params) -> Done {

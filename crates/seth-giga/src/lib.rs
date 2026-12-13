@@ -9,8 +9,9 @@
 //!   BUD hash and a receipt hash without rejected transactions (spec 2.6 OPEN).
 //! - The `evmonly/cursor` row with its SHA-256 hash chain and base fee
 //!   schedule, written every block.
-//! - Accounts with no state read as 2^200 wei unless autobahn.json sets
-//!   `evm_alloc` ([`block::Network`], [`autobahn`]).
+//! - [`block::Network::giga_testnet_0`] reads accounts with no state as
+//!   2^200 wei, to replay giga-testnet-0, which started without `evm_alloc`.
+//!   `seth-follow` refuses to start without one.
 //! - The genesis committee with weight 1 in every epoch (`seth-follow`).
 //! - With `evm_governance`, sei-chain's gov, params and upgrade contracts
 //!   ([`governance`], `seth-gov`): a genesis electorate of each validator's

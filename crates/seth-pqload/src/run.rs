@@ -412,17 +412,15 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
         maker_share: optional("maker-share")?.min(100),
         maker_rate: optional("maker-rate")?.max(1),
         batch_ms: optional("batch-ms")?,
-        relay_ms: optional("relay-ms")?,
     };
     let Mix {
         maker_share,
         maker_rate,
         batch_ms,
-        relay_ms,
     } = mix;
     let kept = flags.get("presigned").map(|dir| {
         format!(
-            "{dir}/{auth_name}-{name}-{target:x}-{max_fee}-{maker_share}-{maker_rate}-{batch_ms}-{relay_ms}"
+            "{dir}/{auth_name}-{name}-{target:x}-{max_fee}-{maker_share}-{maker_rate}-{batch_ms}"
         )
     });
     if let Some(dir) = flags.get("presigned") {
@@ -452,7 +450,6 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
         "maker_share_pct": mix.maker_share,
         "maker_rate": mix.maker_rate,
         "batch_ms": mix.batch_ms,
-        "relay_ms": mix.relay_ms,
         "steps": steps,
         "saturation": saturation,
         "app_hash_agreement": agreed,
@@ -500,9 +497,6 @@ struct Mix {
     /// How long a maker gathers transactions under one signature, if it
     /// does.
     batch_ms: u64,
-    /// How long account 0 gathers the others' transactions of one lane
-    /// under its one signature, if it relays them.
-    relay_ms: u64,
 }
 
 /// What one `eth_sendRawTransaction` carries: a transaction, or one
@@ -600,31 +594,26 @@ async fn step(
         created.push(at);
         // A maker's transactions of one window go under one signature, sent
         // when the window ends.
-        let maker = sender < makers;
-        let window = Duration::from_millis(if maker { mix.batch_ms } else { mix.relay_ms });
-        let due = match window.is_zero() {
-            false => window * (at.as_nanos() / window.as_nanos() + 1) as u32,
-            true => at,
+        let window = Duration::from_millis(mix.batch_ms);
+        let due = match sender < makers && !window.is_zero() {
+            true => window * (at.as_nanos() / window.as_nanos() + 1) as u32,
+            false => at,
         };
         let joins = |unit: &&mut Unit| {
             unit.due == due && due != at && unit.txs.len() < usize::from(seth_sip5::MAX_BATCH)
         };
-        // A relayed batch gathers the senders of one lane.
-        let owner = net.owner(senders[sender].address);
-        let gathers = if maker { sender } else { n + owner };
-        match open.get(&gathers).map(|i| &mut units[*i]).filter(joins) {
+        match open.get(&sender).map(|i| &mut units[*i]).filter(joins) {
             Some(unit) => unit.txs.push(k),
             None => {
-                open.insert(gathers, units.len());
+                open.insert(sender, units.len());
                 units.push(Unit {
-                    owner,
+                    owner: net.owner(senders[sender].address),
                     due,
                     txs: vec![k],
                 });
             }
         }
     }
-    let relayer = Account::new(0, auth);
     let sign = |unit: &Unit| {
         let call = |k: &usize| {
             let (i, nonce) = who[*k];
@@ -632,14 +621,7 @@ async fn step(
             workload.call(senders[i].address, next, nonce, max_fee)
         };
         let calls: Vec<Call> = unit.txs.iter().map(call).collect();
-        let first = who[unit.txs[0]].0;
-        if first >= makers && unit.txs.len() > 1 {
-            let of = |k: &usize| &senders[who[*k].0];
-            // Its first transaction's place tells the relayer's batches apart.
-            let id = (senders_from << 32) | unit.txs[0] as u64;
-            return relayer.sign_relay(id, unit.txs.iter().map(of).zip(&calls));
-        }
-        senders[first].sign_batch(&calls).0
+        senders[who[unit.txs[0]].0].sign_batch(&calls).0
     };
     // A fresh network takes the transactions an earlier one of the same
     // accounts took, so those kept from it are not signed again: an

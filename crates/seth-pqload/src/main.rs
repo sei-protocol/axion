@@ -23,7 +23,7 @@ use seth_sip5::{ML_DSA_65, ML_DSA_87, SLH_DSA_SHAKE_192F};
 const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts N [--auth classical|mldsa65|mldsa87|shake192f] [--base-port P] [--consensus classical|mldsa65|mldsa87]\n\
                      \x20      seth-pqload run --dir DIR --workload noop|erc20|clob [--auth classical|mldsa65|mldsa87|shake192f] --rates R[,R...]\n\
                      \x20                      --first-account I --accounts N --step-secs S --out FILE [--pids FILE]\n\
-                     \x20                      [--presigned DIR] [--maker-share PCT --maker-rate R [--batch-ms MS]] [--relay-ms MS]\n\
+                     \x20                      [--presigned DIR] [--maker-share PCT --maker-rate R [--batch-ms MS]]\n\
                      \x20      --maker-share sends that percentage of each step from accounts sending R a second\n\
                      \x20      each; --batch-ms has each sign what it sends in that long under one signature.\n\
                      AUTH defaults to mldsa65; net enables the selected PQ scheme at genesis.";
@@ -42,9 +42,9 @@ impl Auth {
     fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "classical" => Self::Classical,
+            "mldsa65" => Self::Pq(ML_DSA_65),
             "mldsa87" => Self::Pq(ML_DSA_87),
             "shake192f" => Self::Pq(SLH_DSA_SHAKE_192F),
-            "mldsa65" => Self::Pq(ML_DSA_65),
             _ => return None,
         })
     }
@@ -131,6 +131,8 @@ impl Account {
             classical_signature: Bytes::new(),
             pq_signature: Bytes::new(),
             batch: None,
+            hash_id: seth_sip5::tx::KECCAK_256,
+            leaves: Bytes::new(),
             relay: None,
         };
         Some((key, tx))
@@ -157,30 +159,6 @@ impl Account {
         let raws: Vec<Vec<u8>> = txs.iter().map(PqAuthTx::encode).collect();
         let hashes = raws.iter().map(|raw| tx_hash(raw)).collect();
         (seth_sip5::tx::encode_batch(&raws), hashes)
-    }
-}
-
-impl Account {
-    /// The transactions of `calls`, each of the account beside it, under
-    /// this account's one signature as its batch `id`: what `eth_sendRawTransaction` takes.
-    pub fn sign_relay<'a>(
-        &self,
-        id: u64,
-        calls: impl Iterator<Item = (&'a Account, &'a Call)>,
-    ) -> Vec<u8> {
-        let key = self.pq.as_ref().expect("a relayer signs with a bound key");
-        let mut txs: Vec<PqAuthTx> = calls
-            .map(|(sender, call)| sender.pq_tx(call).expect("a bound sender").1)
-            .collect();
-        // The grants are the genesis ones, at version 0.
-        let grants = vec![0; txs.len()];
-        let sign = |message: &B256| key.sign(message.as_slice());
-        assert!(
-            seth_sip5::tx::sign_relay(&mut txs, &grants, self.address, key.alg(), id, sign),
-            "a batch within the limit"
-        );
-        let raws: Vec<Vec<u8>> = txs.iter().map(PqAuthTx::encode).collect();
-        seth_sip5::tx::encode_batch(&raws)
     }
 }
 

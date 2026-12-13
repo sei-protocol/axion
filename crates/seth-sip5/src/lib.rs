@@ -27,13 +27,10 @@ pub const PQ_BATCH_TX_TYPE: u8 = 0x73;
 /// PIN: the type of the message a batch's signature covers, and of the list
 /// of a batch's transactions that a sender submits whole.
 pub const PQ_BATCH_TYPE: u8 = 0x74;
+/// Relayed transactions decode but cannot yet be authorized.
+pub const PQ_RELAY_TX_TYPE: u8 = 0x75;
 /// PIN: the most transactions one signature authorizes.
 pub const MAX_BATCH: u16 = 256;
-/// A transaction of a relayed batch: its sender let a relayer sign for it.
-pub const PQ_RELAY_TX_TYPE: u8 = 0x75;
-/// The message a relayer signs for a relayed batch, and the batch as its
-/// relayer submits it.
-pub const PQ_RELAY_TYPE: u8 = 0x76;
 
 pub const SOLO: u8 = 0x00;
 pub const DUAL: u8 = 0x01;
@@ -63,8 +60,6 @@ pub mod gas {
     pub const CREATE_PROBE: u64 = 2 * BINDING_READ;
     /// PIN: hashing one batched transaction into its batch's root.
     pub const BATCH_LEAF: u64 = 100;
-    /// Reading a sender's grant to its relayer: four cold storage slots.
-    pub const RELAY_READ: u64 = 4 * BINDING_READ;
 
     /// `G_pq_verify`, which the scheme registry states.
     pub const fn verify(alg: u8) -> u64 {

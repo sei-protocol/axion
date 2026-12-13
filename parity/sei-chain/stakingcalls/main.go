@@ -1,8 +1,7 @@
 // Prints seeded random calls to the evmonly staking precompile, each followed
 // by its block's EndBlock, with what each returned, logged, failed and
 // changed: the vectors in crates/seth-gov/tests/testdata/staking_calls.json.
-// Run from a sei-chain checkout as parity/run.sh copies this directory:
-// go run ./sei-tendermint/internal/_seth_parity/stakingcalls [-seed 11] [-count 600]
+// Run with parity/run.sh.
 package main
 
 import (
@@ -265,8 +264,8 @@ func main() {
 		MaxEntries:                         3,
 		MaxVotingPowerRatio:                big.NewInt(900_000_000_000_000_000),
 		MaxVotingPowerEnforcementThreshold: big.NewInt(200),
-		CreateValidatorEnabled:             true,
 	}
+	create, edit := validatorMethods(&params)
 	st := newMemState()
 	block := precompiles.BlockContext{Number: 1, UnixNano: 1_700_000_000 * second, GasLimit: gasLimit}
 	p := staking.Precompile{}
@@ -289,7 +288,9 @@ func main() {
 	retired := []string{
 		"delegate(string)", "undelegate(string,uint256)", "redelegate(string,string,uint256)",
 		"revokeStakingAuthorization(address)", "validator(string)", "historicalInfo(int64)",
-		"createValidator(string,string,string,string,string,uint256)", "editValidator(string,string,uint256)",
+	}
+	if create != "" {
+		retired = append(retired, "createValidator(string,string,string,string,string,uint256)", "editValidator(string,string,uint256)")
 	}
 	for range *count {
 		block.Number++
@@ -305,7 +306,11 @@ func main() {
 			block.ClosingEpoch, c.ClosingEpoch = utils.Some(epoch), &epoch
 		}
 		var input []byte
-		switch rng.Intn(16) {
+		kind := rng.Intn(16)
+		if create == "" && kind >= 12 {
+			kind = 15 // g2 has neither validator method.
+		}
+		switch kind {
 		case 0, 1, 2, 3:
 			v := amount()
 			c.Fund, c.Value = (*hexutil.Big)(v), (*hexutil.Big)(v)
@@ -319,10 +324,10 @@ func main() {
 		case 12, 13:
 			v := amount()
 			c.Fund, c.Value = (*hexutil.Big)(v), (*hexutil.Big)(v)
-			input = createValidator(rng)
+			input = createValidator(rng, create)
 			c.CreateValidatorDisabled = rng.Intn(10) == 0
 		case 14:
-			input = editValidator(rng)
+			input = editValidator(rng, edit)
 		default:
 			input = malformed(rng, retired)
 			if rng.Intn(2) == 0 {
@@ -341,7 +346,9 @@ func main() {
 			setCreateValidatorEnabled(st, false)
 		}
 		run(p, block, st, &c)
-		setCreateValidatorEnabled(st, true)
+		if c.CreateValidatorDisabled {
+			setCreateValidatorEnabled(st, true)
+		}
 		switch rng.Intn(40) {
 		case 0:
 			seize(st, &c, staking.BondedEscrow)
@@ -551,7 +558,7 @@ func description(rng *rand.Rand, edit bool) staking.Description {
 
 // createValidator returns a createValidator call whose arguments are mostly
 // valid.
-func createValidator(rng *rand.Rand) []byte {
+func createValidator(rng *rand.Rand, method string) []byte {
 	maxRate := new(big.Int).Mul(percent, big.NewInt(rng.Int63n(30)+1))
 	under := func() *big.Int {
 		if rng.Intn(5) == 0 {
@@ -566,12 +573,12 @@ func createValidator(rng *rand.Rand) []byte {
 	if rng.Intn(4) == 0 {
 		minimum = minSelf(rng)
 	}
-	return pack(staking.CreateValidatorMethod, pubkey(rng), description(rng, false), under(), maxRate, under(), minimum)
+	return pack(method, pubkey(rng), description(rng, false), under(), maxRate, under(), minimum)
 }
 
 // editValidator returns an editValidator call that mostly keeps the
 // minimum self-delegation and keeps or nudges the commission rate.
-func editValidator(rng *rand.Rand) []byte {
+func editValidator(rng *rand.Rand, method string) []byte {
 	r, minimum := abi.MaxUint256, new(big.Int)
 	switch rng.Intn(6) {
 	case 0, 1:
@@ -582,7 +589,7 @@ func editValidator(rng *rand.Rand) []byte {
 	if rng.Intn(3) == 0 {
 		minimum = minSelf(rng)
 	}
-	return pack(staking.EditValidatorMethod, description(rng, true), r, minimum)
+	return pack(method, description(rng, true), r, minimum)
 }
 
 // rate returns a 1e18-scaled commission rate, sometimes over one or

@@ -24,7 +24,6 @@ import (
 	"github.com/sei-protocol/sei-chain/sei-tendermint/config"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/crypto/ed25519"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/internal/evmonlyapp"
-	"github.com/sei-protocol/sei-chain/sei-tendermint/internal/p2p"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils"
 	jsonutil "github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils/json"
 	"github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils/tcp"
@@ -48,12 +47,14 @@ func loadAutobahn(text string) (*config.AutobahnFileConfig, error) {
 	if err := fc.Validate(); err != nil {
 		return nil, err
 	}
+	if missingAlloc(&fc) {
+		return nil, errors.New("autobahn config sets no evm_alloc")
+	}
 	return &fc, nil
 }
 
-// customPrecompiles returns the registry a node starts with from fc, as
-// sei-tendermint/node builds it: every validator weighs 1, and staking runs
-// when fc sets evm_staking.
+// customPrecompiles builds the fixture registry with equal voter weights
+// and staking when fc sets evm_staking.
 func customPrecompiles(fc *config.AutobahnFileConfig) (precompiles.Registry, error) {
 	governance, ok := fc.EVMGovernance.Get()
 	if !ok {
@@ -113,7 +114,7 @@ func stakingGenesis(fc *config.AutobahnFileConfig) (utils.Option[staking.Genesis
 	if err := genesis.Validate(); err != nil {
 		return utils.None[staking.Genesis](), err
 	}
-	if alloc, ok := fc.EVMGenesisAlloc().Get(); ok {
+	if alloc := genesisAlloc(fc); alloc != nil {
 		for _, v := range genesis.Validators {
 			balance := new(big.Int)
 			if b := alloc[v.Operator].Balance; b != nil {
@@ -160,7 +161,7 @@ func stakingConfig(name string, operators []stakingAccount, stakes []int64, fund
 		}
 		fc.Validators = append(fc.Validators, config.AutobahnValidator{
 			ValidatorKey: atypes.SecretKeyFromED25519(ed25519.TestSecretKey([]byte(fmt.Sprintf("%s/validator/%d", name, i)))).Public(),
-			NodeKey:      p2p.NodeSecretKey(ed25519.TestSecretKey([]byte(fmt.Sprintf("%s/node/%d", name, i)))).Public(),
+			NodeKey:      nodeKey(ed25519.TestSecretKey([]byte(fmt.Sprintf("%s/node/%d", name, i)))),
 			Address:      host,
 			EVMVoter:     utils.Some(common.BigToAddress(big.NewInt(int64(0xc1 + i)))),
 			EVMStake: utils.Some(config.EVMGenesisStake{
@@ -203,7 +204,7 @@ func stakingConfig(name string, operators []stakingAccount, stakes []int64, fund
 		},
 	}
 	alloc[common.HexToAddress("0xb0b")] = config.EVMGenesisAccount{Nonce: 2, Balance: utils.Some(hexAmount(new(big.Int)))}
-	fc.EVMAlloc = utils.Some(alloc)
+	setAlloc(fc, alloc)
 	return fc
 }
 
@@ -281,9 +282,12 @@ func stakingChain(seed int64, c int) []tcase {
 		panic(fmt.Errorf("staking chain %s: %w", name, err))
 	}
 	var pre []account
-	for addr, a := range fc.EVMAlloc.OrPanic("evm_alloc") {
-		b, _ := a.Balance.Get()
-		pre = append(pre, account{Address: strings.ToLower(addr.Hex()), Balance: (*uint256.Int)(&b).ToBig().String(), Nonce: uint64(a.Nonce), Code: "0x", Storage: []slot{}})
+	for addr, a := range genesisAlloc(fc) {
+		balance := "0"
+		if a.Balance != nil {
+			balance = a.Balance.Dec()
+		}
+		pre = append(pre, account{Address: strings.ToLower(addr.Hex()), Balance: balance, Nonce: a.Nonce, Code: "0x", Storage: []slot{}})
 	}
 	callers := append(append([]stakingAccount{}, operators...), delegators...)
 	targets := []common.Address{stakingContract}
@@ -528,7 +532,7 @@ func stakingConfigCases() []tcase {
 // protocolAccountInAlloc returns an error when fc's evm_alloc sets a protocol
 // account, which makes a node panic as it builds its executor.
 func protocolAccountInAlloc(fc *config.AutobahnFileConfig) error {
-	alloc, _ := fc.EVMGenesisAlloc().Get()
+	alloc := genesisAlloc(fc)
 	for addr := range evmonly.ProtocolAccounts() {
 		if _, ok := alloc[addr]; ok {
 			return fmt.Errorf("genesis alloc sets protocol account %s", addr)

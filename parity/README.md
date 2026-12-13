@@ -14,13 +14,14 @@ The runner also generates chains that run EVM-only staking from an
 autobahn.json with `evm_governance` and `evm_staking`. Each block of a chain
 is a case whose pre-state is the post-state of the block before it, and whose
 context gives the consensus epoch the block is in and the one it closes. The
-runner builds the custom precompiles from the autobahn.json as a node does, so
+runner builds the custom precompiles from the autobahn.json, so
 the chains cover staking's genesis at the first block, its place in the
 begin- and end-block order, and its epoch snapshots. It also writes
 autobahn.json files that change one part of a valid one, each with whether a
 node starts from it, and Seth reads each and compares whether it accepts it.
 The runner is built under `sei-tendermint/internal` for that, since the node's
-registry is internal to sei-tendermint.
+registry is internal to sei-tendermint. The fixture uses equal voter weights;
+it does not test stake-weighted governance or full application hashes.
 
 Every case runs under Sei Amsterdam (`sei-amsterdam`). Seth fixes that fork at
 genesis, so it has no counterpart of the `osaka_time` and `sei_amsterdam_time`
@@ -32,17 +33,23 @@ Before some EndBlocks it empties an escrow or corrupts a queue, and puts the
 state back after, so the vectors also cover EndBlock's failures.
 Seth's `seth-gov` staking test replays them and compares each call's result,
 logs, storage and balance changes, and each EndBlock's failures and changes.
-The runner needs a sei-chain with EVM-only staking in its autobahn config
-(`BlockContext.ClosingEpoch`), as on main since 3f25e14bf.
+The default profile targets sei-chain `main`. Select `g2` for
+`release/giga-testnet/g2` and revisions with its older Go API.
 
 ```sh
 SPECS_DIR=../specs parity/run.sh ../sei-chain [seed] [count]
+SEI_CHAIN_PROFILE=g2 SPECS_DIR=../specs parity/run.sh ../sei-chain-g2 1494 500
 ```
 
-The runner is copied into the sei-chain checkout and built against its
-`go.mod`, so any sei-chain commit can be checked without changing sei-chain.
-The `sei-chain parity` workflow runs nightly against sei-chain `main` and can
-be started by hand with another branch, tag or commit.
+The script uses Python 3 to build a Go overlay. Go compiles the runner against
+the checkout's `go.mod` without copying files into it. The `sei-chain parity`
+workflow runs nightly against `main`. For a manual run, select both the
+revision and its API profile.
+
+The profile only changes the Go runner. On `g2` it skips generating validator
+creation and edits, which that ABI lacks. Differences in staking gas, validator
+query results and `evm_alloc` validation still fail the run. The direct call
+test stops at its first mismatch.
 
 ## giga-testnet-0 replay
 

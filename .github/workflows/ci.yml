@@ -48,18 +48,18 @@ jobs:
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false
 
-      # Advance execution without changing the consensus or state sync vectors.
-      - name: Checkout state transition vectors
+      # Keep the existing message formats until the new wire messages land.
+      - name: Checkout epoch, state sync and state transition vectors
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: sei-protocol/specs
-          ref: deabb035ac5bd4bd3626687d1bf0f36f53086488
+          ref: c0dbe4d8d650f0fb5d6b8d297ecffc7eaba2ddd2
           path: transition
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false
 
-      - name: Update chapter 03 and SIP-5 block vectors
-        run: cp transition/vectors/03-*.json transition/vectors/05-pq-blocks.json specs/vectors/
+      - name: Update the supported vectors
+        run: cp transition/vectors/{02-epoch-registry,02-genesis-autobahn,03-*,04-state-sync,05-pq-blocks}.json specs/vectors/
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -263,17 +263,17 @@ jobs:
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false
 
-      - name: Checkout state transition vectors
+      - name: Checkout epoch, state sync and state transition vectors
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: sei-protocol/specs
-          ref: deabb035ac5bd4bd3626687d1bf0f36f53086488
+          ref: c0dbe4d8d650f0fb5d6b8d297ecffc7eaba2ddd2
           path: transition
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false
 
-      - name: Update chapter 03 vectors
-        run: cp transition/vectors/03-*.json specs/vectors/
+      - name: Update the supported vectors
+        run: cp transition/vectors/{02-epoch-registry,02-genesis-autobahn,03-*,04-state-sync,05-pq-blocks}.json specs/vectors/
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master

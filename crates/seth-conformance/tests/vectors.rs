@@ -11,7 +11,9 @@ use seth_executor::{execute_block_over, ChainSpec, FlatState, SpecId};
 use seth_giga::apphash::AppHashData;
 use seth_giga::base_fee::Rules;
 use seth_giga::cursor::{cursor_value, legacy_hash};
-use seth_giga::epochs::{staking_weights, Epoch, EpochError, EpochParams, Member, Registry};
+use seth_giga::epochs::{
+    staking_weights, ConsensusParams, Epoch, EpochError, EpochParams, Member, Registry,
+};
 use seth_gov::params::{self, Evm};
 use seth_gov::staking;
 use seth_p2p::autobahn::{self as ab, msg_hash, Consensus, MsgKind, StateSyncProof};
@@ -578,6 +580,19 @@ fn json_u64(value: &Value) -> Result<u64, String> {
     }
 }
 
+fn consensus_params(v: &Value) -> Result<ConsensusParams, String> {
+    Ok(ConsensusParams {
+        epoch_length: json_u64(&v["epoch_length"])?,
+        view_timeout: Duration::from_nanos(json_u64(&v["view_timeout"])?),
+        road_interval: Duration::from_nanos(json_u64(&v["road_interval"])?),
+        lane_range_cap: json_u64(&v["lane_range_cap"])?,
+        lane_buffer_cap: json_u64(&v["lane_buffer_cap"])?,
+        max_gas: json_u64(&v["max_gas"])?,
+        max_gas_wanted: json_u64(&v["max_gas_wanted"])?,
+        max_txs: json_u64(&v["max_txs"])?,
+    })
+}
+
 fn check_genesis_autobahn(case: &Value) -> Result<(), String> {
     use seth_giga::autobahn_params::AutobahnParams;
     let genesis = case["input"]["genesis"].as_str().ok_or("genesis")?;
@@ -586,12 +601,7 @@ fn check_genesis_autobahn(case: &Value) -> Result<(), String> {
     let want = match output["valid"].as_bool() {
         Some(false) => None,
         _ => Some(AutobahnParams {
-            view_timeout: Duration::from_nanos(json_u64(&output["view_timeout"])?),
-            min_road_block_interval: Duration::from_nanos(json_u64(
-                &output["min_road_block_interval"],
-            )?),
-            epoch_length: json_u64(&output["epoch_length"])?,
-            lane_block_interval: Duration::from_nanos(json_u64(&output["lane_block_interval"])?),
+            epoch: consensus_params(output)?,
             lane_votes_to_owner: output
                 .get("lane_vote_routing")
                 .is_some_and(|r| r == "owner"),
@@ -606,7 +616,10 @@ fn check_block_epoch(case: &Value) -> Result<(), String> {
     let input = &case["input"];
     let params = EpochParams {
         first_road: json_u64(&input["first_road"])?,
-        length: json_u64(&input["epoch_length"])?,
+        params: ConsensusParams {
+            epoch_length: json_u64(&input["epoch_length"])?,
+            ..Default::default()
+        },
         weights: vec![([0; 32], 1)],
     };
     let road = input["roads"]
@@ -626,6 +639,12 @@ fn check_block_epoch(case: &Value) -> Result<(), String> {
 
 fn check_epoch_registry(case: &Value) -> Result<(), String> {
     let input = &case["input"];
+    if let Some(row) = input.get("row") {
+        let bytes = hex::decode(row.as_str().ok_or("row")?).map_err(|e| e.to_string())?;
+        return (case["computes"] == "error" && Registry::decode(&bytes).is_err())
+            .then_some(())
+            .ok_or("expected invalid row".into());
+    }
     let weights = |keys: &Value, weights: &Value| -> Result<Vec<([u8; 32], u64)>, String> {
         let keys = keys.as_array().ok_or("validators missing")?;
         let weights = weights.as_array().ok_or("weights missing")?;
@@ -636,8 +655,20 @@ fn check_epoch_registry(case: &Value) -> Result<(), String> {
     };
     let params = EpochParams {
         first_road: json_u64(&input["first_road"])?,
-        length: json_u64(&input["epoch_length"])?,
+        params: ConsensusParams {
+            epoch_length: json_u64(&input["epoch_length"])?,
+            ..Default::default()
+        },
         weights: weights(&input["validators"], &input["weights"])?,
+    };
+    let params = if let Some(mut fields) = input.get("overrides").cloned() {
+        fields["epoch_length"] = input["epoch_length"].clone();
+        EpochParams {
+            params: consensus_params(&fields)?,
+            ..params
+        }
+    } else {
+        params
     };
     let storage = input["staking_storage"]
         .as_array()
@@ -2313,6 +2344,7 @@ fn check_state_sync(case: &Value) -> Result<(), String> {
                             })
                             .collect::<Result<Vec<_>, String>>()?;
                         Ok(Epoch {
+                            params: consensus_params(&e["params"])?,
                             index: u64_of(&e["index"])?,
                             first_road: u64_of(&e["first_road"])?,
                             next_road: u64_of(&e["next_road"])?,

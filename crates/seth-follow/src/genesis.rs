@@ -117,7 +117,10 @@ mod tests {
     fn reads_autobahn_params_as_sei_tendermint_does() {
         let parse = |doc: Value| Genesis::parse(doc.to_string().as_bytes()).map(|g| g.autobahn);
         let p = parse(json!({"autobahn": {"view_timeout": "2s", "epoch_length": "300"}})).unwrap();
-        assert_eq!((p.view_timeout.as_millis(), p.epoch_length), (2000, 300));
+        assert_eq!(
+            (p.epoch.view_timeout.as_millis(), p.epoch.epoch_length),
+            (2000, 300)
+        );
         assert_eq!(parse(json!({})).unwrap(), AutobahnParams::default());
         assert!(parse(json!({"autobahn": {"epoch_length": "0"}})).is_err());
     }

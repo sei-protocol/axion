@@ -6,37 +6,16 @@ use std::time::Duration;
 
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 
-use crate::epochs::DEFAULT_EPOCH_LENGTH;
+use crate::epochs::ConsensusParams;
 
-/// The effective `autobahn` fields of a genesis file, defaults applied.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The effective Autobahn parameters, defaults applied.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct AutobahnParams {
-    /// `view_timeout`: how long a view lasts before validators time it out.
-    pub view_timeout: Duration,
-    /// `min_road_block_interval`: the least time between two roads a member
-    /// takes part in, after a burst of five. Zero sets no limit.
-    pub min_road_block_interval: Duration,
-    /// `epoch_length`: the roads in each epoch.
-    pub epoch_length: u64,
-    /// `lane_block_interval`: how long a producer waits before it seals a
-    /// lane block that is not full.
-    pub lane_block_interval: Duration,
+    pub epoch: ConsensusParams,
     /// `lane_vote_routing`: whether a member sends a lane vote to the lane's
     /// owner alone, `"owner"`, and not to every member, `"all"` (specs 02
     /// §2.9).
     pub lane_votes_to_owner: bool,
-}
-
-impl Default for AutobahnParams {
-    fn default() -> Self {
-        Self {
-            view_timeout: Duration::from_millis(1500),
-            min_road_block_interval: Duration::from_millis(200),
-            epoch_length: DEFAULT_EPOCH_LENGTH,
-            lane_block_interval: Duration::from_millis(150),
-            lane_votes_to_owner: false,
-        }
-    }
 }
 
 /// The fields that the `autobahn` members of a genesis file set, in
@@ -44,9 +23,13 @@ impl Default for AutobahnParams {
 #[derive(Default)]
 struct Fields {
     view_timeout: Option<i64>,
-    min_road_block_interval: Option<i64>,
+    road_interval: Option<i64>,
     epoch_length: Option<u64>,
-    lane_block_interval: Option<i64>,
+    lane_range_cap: Option<u64>,
+    lane_buffer_cap: Option<u64>,
+    max_gas: Option<u64>,
+    max_gas_wanted: Option<u64>,
+    max_txs: Option<u64>,
     lane_votes_to_owner: Option<bool>,
 }
 
@@ -54,42 +37,36 @@ impl AutobahnParams {
     /// Reads the parameters from the JSON text of a genesis file.
     pub fn parse(genesis: &[u8]) -> Result<Self, String> {
         let mut de = serde_json::Deserializer::from_slice(genesis);
-        let (present, fields) = de.deserialize_any(Document).map_err(|e| e.to_string())?;
+        let (f, gas) = de.deserialize_any(Document).map_err(|e| e.to_string())?;
         de.end().map_err(|e| e.to_string())?;
-        let mut p = Self::default();
-        if !present {
-            return Ok(p);
-        }
-        let positive = |name, ns: i64| match ns {
-            ..=0 => Err(format!("autobahn: {name} must be greater than 0")),
-            ns => Ok(Duration::from_nanos(ns as u64)),
+        let d = ConsensusParams::default();
+        let nanos = |ns: Option<i64>, default| match ns {
+            Some(n) if n <= 0 => Err("autobahn: expected a positive duration"),
+            Some(n) => Ok(Duration::from_nanos(n as u64)),
+            None => Ok(default),
         };
-        if let Some(ns) = fields.view_timeout {
-            p.view_timeout = positive("view_timeout", ns)?;
-        }
-        if let Some(ns) = fields.min_road_block_interval {
-            p.min_road_block_interval = u64::try_from(ns)
-                .map(Duration::from_nanos)
-                .map_err(|_| "autobahn: min_road_block_interval must not be negative")?;
-        }
-        if p.min_road_block_interval >= p.view_timeout {
-            return Err(
-                "autobahn: min_road_block_interval must be shorter than view_timeout".into(),
-            );
-        }
-        match fields.epoch_length {
-            Some(0) => return Err("autobahn: epoch_length must be greater than 0".into()),
-            Some(n) => p.epoch_length = n,
-            None => {}
-        }
-        if let Some(ns) = fields.lane_block_interval {
-            p.lane_block_interval = positive("lane_block_interval", ns)?;
-        }
-        if let Some(owner) = fields.lane_votes_to_owner {
-            p.lane_votes_to_owner = owner;
-        }
-        Ok(p)
+        let epoch = ConsensusParams {
+            epoch_length: f.epoch_length.unwrap_or(d.epoch_length),
+            view_timeout: nanos(f.view_timeout, d.view_timeout)?,
+            road_interval: nanos(f.road_interval, d.road_interval)?,
+            lane_range_cap: f.lane_range_cap.unwrap_or(d.lane_range_cap),
+            lane_buffer_cap: f.lane_buffer_cap.unwrap_or(d.lane_buffer_cap),
+            max_gas: f.max_gas.or(gas.max).unwrap_or(d.max_gas),
+            max_gas_wanted: f.max_gas_wanted.or(gas.wanted).unwrap_or(d.max_gas_wanted),
+            max_txs: f.max_txs.unwrap_or(d.max_txs),
+        };
+        epoch.validate().map_err(|e| format!("autobahn: {e}"))?;
+        Ok(Self {
+            epoch,
+            lane_votes_to_owner: f.lane_votes_to_owner.unwrap_or_default(),
+        })
     }
+}
+
+#[derive(Default)]
+struct Gas {
+    max: Option<u64>,
+    wanted: Option<u64>,
 }
 
 /// Whether `key` names `name` under Unicode simple case folding, for a
@@ -109,7 +86,7 @@ pub(crate) fn names(key: &str, name: &str) -> bool {
 struct Document;
 
 impl<'de> Visitor<'de> for Document {
-    type Value = (bool, Fields);
+    type Value = (Fields, Gas);
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("a genesis object or null")
@@ -117,25 +94,32 @@ impl<'de> Visitor<'de> for Document {
 
     /// `null` decodes into `GenesisDoc` as `{}` does.
     fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok((false, Fields::default()))
+        Ok(Default::default())
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let (mut present, mut fields) = (false, Fields::default());
+        let (mut present, mut fields, mut gas) = (false, Fields::default(), Gas::default());
         while let Some(key) = map.next_key::<String>()? {
             if names(&key, "autobahn") {
-                present = map.next_value_seed(Section(&mut fields))?;
+                present = map.next_value_seed(Section::Autobahn(&mut fields))?;
+            } else if names(&key, "consensus_params") {
+                if !map.next_value_seed(Section::Consensus(&mut gas))? {
+                    gas = Gas::default();
+                }
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
         }
-        Ok((present, fields))
+        Ok((if present { fields } else { Fields::default() }, gas))
     }
 }
 
-/// One `autobahn` member, which sets the fields that it holds and is
-/// present unless `null`.
-struct Section<'a>(&'a mut Fields);
+/// Decode repeated objects into the same fields, as encoding/json does.
+enum Section<'a> {
+    Autobahn(&'a mut Fields),
+    Consensus(&'a mut Gas),
+    Block(&'a mut Gas),
+}
 
 impl<'de> DeserializeSeed<'de> for Section<'_> {
     type Value = bool;
@@ -149,7 +133,7 @@ impl<'de> Visitor<'de> for Section<'_> {
     type Value = bool;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("an autobahn object or null")
+        f.write_str("a genesis section or null")
     }
 
     fn visit_none<E: de::Error>(self) -> Result<bool, E> {
@@ -165,7 +149,39 @@ impl<'de> Visitor<'de> for Section<'_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
-        let f = self.0;
+        let f = match self {
+            Self::Autobahn(f) => f,
+            Self::Consensus(gas) => {
+                while let Some(key) = map.next_key::<String>()? {
+                    if names(&key, "block") {
+                        map.next_value_seed(Section::Block(gas))?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                return Ok(true);
+            }
+            Self::Block(gas) => {
+                while let Some(key) = map.next_key::<String>()? {
+                    let field = if names(&key, "max_gas") {
+                        &mut gas.max
+                    } else if names(&key, "max_gas_wanted") {
+                        &mut gas.wanted
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                        continue;
+                    };
+                    if let Some(s) = map.next_value::<Option<String>>()? {
+                        *field = match s.parse::<i64>().map_err(de::Error::custom)? {
+                            0 => None,
+                            -1 => Some(u64::MAX),
+                            n => Some(u64::try_from(n).map_err(de::Error::custom)?),
+                        };
+                    }
+                }
+                return Ok(true);
+            }
+        };
         while let Some(key) = map.next_key::<String>()? {
             let value = |v: Option<String>, parse: fn(&str) -> Option<i64>| {
                 v.map(|s| parse(&s).ok_or_else(|| de::Error::custom(format!("{key}: {s:?}"))))
@@ -173,10 +189,10 @@ impl<'de> Visitor<'de> for Section<'_> {
             };
             if names(&key, "view_timeout") {
                 f.view_timeout = value(map.next_value()?, duration)?;
-            } else if names(&key, "min_road_block_interval") {
-                f.min_road_block_interval = value(map.next_value()?, duration)?;
-            } else if names(&key, "lane_block_interval") {
-                f.lane_block_interval = value(map.next_value()?, duration)?;
+            } else if names(&key, "road_interval") {
+                f.road_interval = value(map.next_value()?, duration)?;
+            } else if names(&key, "min_road_block_interval") || names(&key, "lane_block_interval") {
+                value(map.next_value()?, duration)?;
             } else if names(&key, "lane_vote_routing") {
                 f.lane_votes_to_owner = match map.next_value::<Option<String>>()?.as_deref() {
                     None => None,
@@ -184,13 +200,27 @@ impl<'de> Visitor<'de> for Section<'_> {
                     Some("owner") => Some(true),
                     Some(s) => return Err(de::Error::custom(format!("{key}: {s:?}"))),
                 };
-            } else if names(&key, "epoch_length") {
-                f.epoch_length = map
+            } else {
+                let field = if names(&key, "epoch_length") {
+                    &mut f.epoch_length
+                } else if names(&key, "lane_range_cap") {
+                    &mut f.lane_range_cap
+                } else if names(&key, "lane_buffer_cap") {
+                    &mut f.lane_buffer_cap
+                } else if names(&key, "max_gas") {
+                    &mut f.max_gas
+                } else if names(&key, "max_gas_wanted") {
+                    &mut f.max_gas_wanted
+                } else if names(&key, "max_txs") {
+                    &mut f.max_txs
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
+                };
+                *field = map
                     .next_value::<Option<String>>()?
                     .map(|s| count(&s).ok_or_else(|| de::Error::custom(format!("{key}: {s:?}"))))
                     .transpose()?;
-            } else {
-                map.next_value::<IgnoredAny>()?;
             }
         }
         Ok(true)
@@ -319,8 +349,7 @@ mod tests {
     fn applies_each_default_on_its_own() {
         let parse = |doc: &str| AutobahnParams::parse(doc.as_bytes());
         let p = parse(r#"{"autobahn":{"view_timeout":"2s"}}"#).unwrap();
-        assert_eq!(p.min_road_block_interval, Duration::from_millis(200));
-        assert_eq!(p.lane_block_interval, Duration::from_millis(150));
+        assert_eq!(p.epoch.road_interval, Duration::from_millis(150));
         assert_eq!(parse("{}").unwrap(), AutobahnParams::default());
         assert!(parse(r#"{"autobahn":{"epoch_length":"0"}}"#).is_err());
         assert!(parse(r#"{"autobahn":{"view_timeout":"150ms"}}"#).is_err());

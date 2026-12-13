@@ -200,12 +200,12 @@ The same port serves two health probes. `/healthz` answers `ok` while the proces
 
 ## Testing
 
-The tests use the [Sei specification](https://github.com/sei-protocol/specs) revisions pinned in [CI](.github/workflows/ci.yml). Chapter 03 includes the validator calls from a later revision. From a Seth checkout with a sibling specs clone, assemble the vectors without changing either checkout:
+The tests use the [Sei specification](https://github.com/sei-protocol/specs) revisions pinned in [CI](.github/workflows/ci.yml). Epochs, state sync, state transitions and SIP-5 blocks use a newer revision than the wire messages. From a Seth checkout with a sibling specs clone, assemble the vectors without changing either checkout:
 
 ```sh
 export SPECS_DIR=$(mktemp -d)
 git -C ../specs archive 528c598537216ed21434cee64752f85c52635e5e vectors | tar -x -C "$SPECS_DIR"
-git -C ../specs archive deabb035ac5bd4bd3626687d1bf0f36f53086488 'vectors/03-*.json' | tar -x -C "$SPECS_DIR"
+git -C ../specs archive c0dbe4d8d650f0fb5d6b8d297ecffc7eaba2ddd2 vectors/02-epoch-registry.json vectors/02-genesis-autobahn.json 'vectors/03-*.json' vectors/04-state-sync.json vectors/05-pq-blocks.json | tar -x -C "$SPECS_DIR"
 cargo test --workspace
 scripts/conformance.sh
 ```

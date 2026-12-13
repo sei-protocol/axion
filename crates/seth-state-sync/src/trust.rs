@@ -75,6 +75,7 @@ pub struct VerifiedProof {
 }
 
 fn to_p2p_epoch(e: &epochs::Epoch) -> Result<P2pEpoch, String> {
+    e.validate_params().map_err(|err| err.to_string())?;
     let members = e
         .members
         .iter()

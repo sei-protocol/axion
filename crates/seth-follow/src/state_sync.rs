@@ -224,6 +224,7 @@ pub fn open_dir(
     chain_id: u64,
     gas_limit: u64,
     committee: &[u8],
+    genesis: (u64, seth_giga::epochs::ConsensusParams),
     params: &Params,
 ) -> Result<(Box<dyn Store>, bool)> {
     let mut build = |store: &dyn State| -> Result<u64> {
@@ -279,6 +280,7 @@ pub fn open_dir(
         crash::point("rows");
         let snapshot = tally.finish(manifest, app_data, certified_app_hash)?;
         let verified = verify_anchor(anchor, &proof, proved, snapshot, road)?;
+        verified.registry.check_genesis(genesis.0, genesis.1)?;
         if checker.lattice.checksum() != verified.snapshot.app_data.state_hash {
             return Err("imported state hash does not match verified snapshot".into());
         }
@@ -699,7 +701,7 @@ mod tests {
 
         let ep_params = seth_giga::epochs::EpochParams {
             first_road: 1,
-            length: 108_000,
+            params: Default::default(),
             weights: vec![(pk, 1)],
         };
         let reg = ep_params.genesis().unwrap();
@@ -837,6 +839,7 @@ mod tests {
             chain_id,
             gas_limit,
             b"committee",
+            (1, Default::default()),
             &Params::PROTOCOL,
         )
         .unwrap();
@@ -848,6 +851,25 @@ mod tests {
         let data2 = tmp.path().join("data-apphash");
         fs::create_dir_all(&data2).unwrap();
         let app_anchor = TrustAnchor::AppHash(app_data.hash());
+        let mut changed = epochs[0].params;
+        changed.max_txs -= 1;
+        let err = open_dir(
+            Backend::Redb,
+            &data2,
+            keep,
+            &snap_dir,
+            &app_anchor,
+            u64::MAX,
+            chain_id,
+            gas_limit,
+            b"committee",
+            (1, changed),
+            &Params::PROTOCOL,
+        )
+        .err()
+        .expect("a valid hash does not override genesis parameters");
+        assert!(err.to_string().contains("differ from genesis"), "{err}");
+        assert!(!Backend::Redb.open(&data2, keep).unwrap().has_tip().unwrap());
         let (store2, fresh2) = open_dir(
             Backend::Redb,
             &data2,
@@ -858,6 +880,7 @@ mod tests {
             chain_id,
             gas_limit,
             b"committee",
+            (1, Default::default()),
             &Params::PROTOCOL,
         )
         .unwrap();
@@ -878,6 +901,7 @@ mod tests {
             chain_id,
             gas_limit,
             b"committee",
+            (1, Default::default()),
             &Params::PROTOCOL,
         )
         .err()
@@ -952,6 +976,7 @@ mod tests {
             chain_id,
             gas_limit,
             b"committee",
+            (1, Default::default()),
             &Params::PROTOCOL,
         )
         .unwrap();
@@ -983,6 +1008,7 @@ mod tests {
             chain_id,
             gas_limit,
             b"committee",
+            (1, Default::default()),
             &Params::PROTOCOL,
         )
         .unwrap();

@@ -18,7 +18,7 @@ use seth_p2p::verify::{
     ViewSpec,
 };
 
-use seth_p2p::{ed25519, verify::TAG};
+use seth_p2p::{ed25519, hot};
 
 use crate::persisted::Inner;
 use crate::signature;
@@ -497,11 +497,11 @@ impl Consensus {
         };
         let key = sig.key.as_ref().and_then(|k| k.ed25519.as_deref());
         let leader = self.epoch.committee.leader(view.index, view.number);
-        let sig: Option<[u8; 64]> = sig.sig.as_deref().and_then(|s| s.try_into().ok());
         key == Some(&leader[..])
-            && sig.is_some_and(|s| {
-                ed25519::verify(&leader, Some(TAG), &msg_hash(MsgKind::Proposal, msg), &s)
-            })
+            && sig
+                .sig
+                .as_deref()
+                .is_some_and(|s| hot::verify(&leader, &msg_hash(MsgKind::Proposal, msg), s))
     }
 
     /// Prepare-votes for the leader's proposal of the current view, holding a
@@ -738,6 +738,8 @@ impl Consensus {
                 sig: signature(&self.seed, &msg_hash(MsgKind::Proposal, &msg)),
                 msg: Some(msg),
             }),
+            tip_votes: Vec::new(),
+            tip_headers: Vec::new(),
         }))
     }
 

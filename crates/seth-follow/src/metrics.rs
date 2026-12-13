@@ -838,6 +838,16 @@ fn recovery_rows() -> String {
         let seconds = RECOVERED[path as usize].nanos.load(Relaxed) as f64 / 1e9;
         out += &format!("seth_follow_recover_seconds_total{{path=\"{label}\"}} {seconds}\n");
     }
+    let (verifies, nanos) = seth_sip5::auth::verified_so_far();
+    out += &format!(
+        "# HELP seth_follow_pq_verifies_total SIP-5 account signatures verified.\n\
+         # TYPE seth_follow_pq_verifies_total counter\n\
+         seth_follow_pq_verifies_total {verifies}\n\
+         # HELP seth_follow_pq_verify_seconds_total Time verifying SIP-5 account signatures.\n\
+         # TYPE seth_follow_pq_verify_seconds_total counter\n\
+         seth_follow_pq_verify_seconds_total {}\n",
+        nanos as f64 / 1e9
+    );
     out
 }
 

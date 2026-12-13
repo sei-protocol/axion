@@ -34,12 +34,21 @@ pub fn begin_block(
 }
 
 /// Runs `natives`' end-block work over `state` and returns what it changed.
+/// Before that work, each of `charges` moves its amount, or what balance its
+/// account has left, to the coinbase, as a fee does.
 pub fn end_block(
     env: &Env,
     state: &dyn PreState,
     natives: &dyn Natives,
+    charges: &[(Address, U256)],
 ) -> Result<Changes, EngineError> {
     hook(env, state, natives, false, |natives, state| {
+        for &(payer, charge) in charges {
+            let paid = charge.min(state.balance(payer));
+            if !paid.is_zero() && state.sub_balance(payer, paid) {
+                state.add_balance(env.coinbase, paid);
+            }
+        }
         natives.end_block(env, state)
     })
 }

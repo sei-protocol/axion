@@ -13,11 +13,15 @@ revm.workspace = true
 seth-engine = { path = "../seth-engine" }
 seth-evm-tx = { path = "../seth-evm-tx" }
 seth-lthash = { path = "../seth-lthash" }
+seth-ordering = { path = "../seth-ordering" }
+seth-sip5 = { path = "../seth-sip5" }
 seth-state-layout = { path = "../seth-state-layout" }
 seth-types = { path = "../seth-types" }
 
 [dev-dependencies]
 k256.workspace = true
+seth-blockstm = { path = "../seth-blockstm" }
+seth-pq = { path = "../seth-pq" }
 
 [lints]
 workspace = true

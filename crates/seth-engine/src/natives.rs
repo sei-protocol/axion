@@ -5,7 +5,7 @@ use alloy_primitives::{Address, Bytes, Log, U256};
 
 use crate::Env;
 
-/// The largest input a native contract accepts.
+/// The largest input a native contract accepts, unless it says otherwise.
 pub const MAX_INPUT: usize = 20 << 10;
 
 /// One call to a native contract.
@@ -18,6 +18,9 @@ pub struct NativeCall<'a> {
     pub delegate_call: bool,
     pub call_code: bool,
     pub input: &'a [u8],
+    /// Whether this is the outermost call of a SIP-5 transaction addressed to
+    /// the registry, whose bytes are `input`.
+    pub registry_tx: bool,
     pub env: &'a Env,
 }
 
@@ -69,6 +72,10 @@ pub trait Natives: Sync {
     /// The flat cost of a call, before its storage and log access.
     fn required_gas(&self, address: Address, input: &[u8]) -> u64;
     fn run(&self, call: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome;
+    /// The largest input the contract at `address` accepts.
+    fn max_input(&self, _address: Address) -> usize {
+        MAX_INPUT
+    }
     /// Runs at block start before the EIP-2935 parent hash is stored, free of
     /// gas. An error fails the block.
     fn set_up(&self, _env: &Env, _state: &mut dyn NativeState) -> Result<(), HookError> {

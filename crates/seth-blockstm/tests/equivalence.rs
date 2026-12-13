@@ -277,6 +277,7 @@ fn chain() -> ChainSpec {
     ChainSpec {
         chain_id: CHAIN_ID,
         spec: SpecId::AMSTERDAM,
+        h_batch: Some(0),
     }
 }
 
@@ -314,6 +315,7 @@ fn production_block_stm_accepts_wide_base_fee() {
         &ChainSpec {
             chain_id: 713_700,
             spec: SpecId::AMSTERDAM,
+            h_batch: None,
         },
     )
     .expect("wide base fee");
@@ -813,6 +815,7 @@ fn balance_credit_overflow_halts_all_engines() {
     let chain = ChainSpec {
         chain_id: CHAIN_ID,
         spec: SpecId::AMSTERDAM,
+        h_batch: Some(0),
     };
     let blockstm = BlockStm {
         workers: NonZeroUsize::new(2).expect("workers"),

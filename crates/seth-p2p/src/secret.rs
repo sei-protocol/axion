@@ -1,5 +1,12 @@
 //! Tendermint SecretConnection: station-to-station key agreement over
 //! ephemeral X25519 keys, then ChaCha20-Poly1305 frames of up to 1024 bytes.
+//!
+//! On a network whose committee signs post-quantum the agreement is hybrid:
+//! each peer also sends an ephemeral ML-KEM-768 key and encapsulates to the
+//! other's, and the session keys and the challenge derive from the X25519
+//! secret and both ML-KEM secrets, so reading the session needs X25519 and
+//! ML-KEM both broken. A peer offers exactly one of the two agreements and
+//! refuses the other, so there is nothing to downgrade to.
 
 use std::io::{Error, ErrorKind, Result};
 
@@ -8,6 +15,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use hkdf::Hkdf;
 use merlin::Transcript;
 use prost::Message;
+use seth_pq::kem;
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use x25519_dalek::{EphemeralSecret, PublicKey};
@@ -17,7 +25,7 @@ const DATA_MAX: usize = 1024;
 const FRAME: usize = LEN_SIZE + DATA_MAX;
 const TAG: usize = 16;
 const SEALED: usize = FRAME + TAG;
-const PREFACE_MAX: u64 = 1024;
+const PREFACE_MAX: u64 = 2048;
 const MAX_VARINT: usize = 10;
 
 /// The value both peers sign to authenticate a connection.
@@ -27,6 +35,18 @@ pub type Challenge = [u8; 32];
 struct Preface {
     #[prost(bytes = "vec", tag = "1")]
     sts_public_key: Vec<u8>,
+    /// The ephemeral ML-KEM-768 key of a hybrid agreement.
+    #[prost(bytes = "vec", tag = "2")]
+    mlkem_public_key: Vec<u8>,
+}
+
+/// One peer's ML-KEM half of a hybrid agreement.
+struct Kem {
+    public: Vec<u8>,
+    /// What this peer encapsulated to the other's key.
+    sent: Vec<u8>,
+    /// The secret this peer encapsulated.
+    secret: [u8; 32],
 }
 
 /// An established SecretConnection, split into its two directions.
@@ -37,6 +57,16 @@ pub struct SecretConnection<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite> SecretConnection<S> {
+    /// Exchanges ephemeral keys over `io` and derives the session keys,
+    /// with the hybrid agreement if this process's committee signs
+    /// post-quantum.
+    pub async fn new(io: S) -> Result<Self>
+    where
+        S: Unpin,
+    {
+        Self::agree(io, crate::hot::scheme().is_some()).await
+    }
+
     /// A connection over `io`, which already seals and authenticates what
     /// it carries and buffers writes until flushed, with the `challenge`
     /// that names its session.
@@ -50,25 +80,22 @@ impl<S: AsyncRead + AsyncWrite> SecretConnection<S> {
     }
 
     /// Exchanges ephemeral keys over `io` and derives the session keys.
-    pub async fn new(mut io: S) -> Result<Self>
+    pub async fn agree(mut io: S, hybrid: bool) -> Result<Self>
     where
         S: Unpin,
     {
         let local = EphemeralSecret::random();
         let local_public = PublicKey::from(&local).to_bytes();
+        let kem = hybrid.then(kem::Secret::new);
         let preface = Preface {
             sts_public_key: local_public.to_vec(),
-        }
-        .encode_to_vec();
-        let mut out = Vec::with_capacity(preface.len() + 1);
-        put_uvarint(&mut out, preface.len() as u64);
-        out.extend_from_slice(&preface);
-        io.write_all(&out).await?;
-        io.flush().await?;
+            mlkem_public_key: kem.as_ref().map(kem::Secret::public).unwrap_or_default(),
+        };
+        write_sized(&mut io, &preface.encode_to_vec()).await?;
 
         let remote = read_sized(&mut io, PREFACE_MAX).await?;
-        let remote = Preface::decode(remote.as_slice()).map_err(invalid)?;
-        let remote: [u8; 32] = remote
+        let remote_preface = Preface::decode(remote.as_slice()).map_err(invalid)?;
+        let remote: [u8; 32] = remote_preface
             .sts_public_key
             .try_into()
             .map_err(|_| invalid("bad ephemeral key size"))?;
@@ -76,7 +103,37 @@ impl<S: AsyncRead + AsyncWrite> SecretConnection<S> {
         if !dh.was_contributory() {
             return Err(invalid("low-order ephemeral key"));
         }
-        let keys = derive(&local_public, &remote, dh.as_bytes());
+        let (local_kem, remote_kem) = match kem {
+            None if remote_preface.mlkem_public_key.is_empty() => (None, None),
+            None => return Err(invalid("the peer offers a hybrid agreement")),
+            Some(kem) => {
+                let remote_public = remote_preface.mlkem_public_key;
+                let (sent, secret) =
+                    kem::encapsulate(&remote_public).ok_or_else(|| invalid("bad ML-KEM key"))?;
+                write_sized(&mut io, &sent).await?;
+                let received = read_sized(&mut io, kem::CIPHERTEXT_LEN as u64).await?;
+                let remote_secret = kem
+                    .decapsulate(&received)
+                    .ok_or_else(|| invalid("bad ML-KEM ciphertext"))?;
+                let local = Kem {
+                    public: preface.mlkem_public_key,
+                    sent,
+                    secret,
+                };
+                let remote = Kem {
+                    public: remote_public,
+                    sent: received,
+                    secret: remote_secret,
+                };
+                (Some(local), Some(remote))
+            }
+        };
+        let keys = derive(
+            &local_public,
+            &remote,
+            dh.as_bytes(),
+            local_kem.as_ref().zip(remote_kem.as_ref()),
+        );
         let (r, w) = tokio::io::split(io);
         Ok(Self {
             challenge: keys.challenge,
@@ -92,7 +149,10 @@ struct Keys {
     challenge: Challenge,
 }
 
-fn derive(local: &[u8; 32], remote: &[u8; 32], dh: &[u8; 32]) -> Keys {
+/// The session keys of the peers with X25519 keys `local` and `remote` and
+/// shared secret `dh`, and with the ML-KEM halves `kem` (local, remote) of
+/// a hybrid agreement.
+fn derive(local: &[u8; 32], remote: &[u8; 32], dh: &[u8; 32], kem: Option<(&Kem, &Kem)>) -> Keys {
     let local_is_least = local <= remote;
     let (lo, hi) = if local_is_least {
         (local, remote)
@@ -103,9 +163,24 @@ fn derive(local: &[u8; 32], remote: &[u8; 32], dh: &[u8; 32]) -> Keys {
     transcript.append_message(b"EPHEMERAL_LOWER_PUBLIC_KEY", lo);
     transcript.append_message(b"EPHEMERAL_UPPER_PUBLIC_KEY", hi);
     transcript.append_message(b"DH_SECRET", dh);
+    let mut secret = dh.to_vec();
+    if let Some((local, remote)) = kem {
+        let (lo, hi) = if local_is_least {
+            (local, remote)
+        } else {
+            (remote, local)
+        };
+        for (label, kem) in [(&b"LOWER"[..], lo), (b"UPPER", hi)] {
+            transcript.append_message(b"MLKEM_SIDE", label);
+            transcript.append_message(b"MLKEM_PUBLIC_KEY", &kem.public);
+            transcript.append_message(b"MLKEM_CIPHERTEXT", &kem.sent);
+            transcript.append_message(b"MLKEM_SECRET", &kem.secret);
+            secret.extend_from_slice(&kem.secret);
+        }
+    }
     let mut challenge = [0; 32];
     transcript.challenge_bytes(b"SECRET_CONNECTION_MAC", &mut challenge);
-    let (send, recv) = aead_secrets(dh, local_is_least);
+    let (send, recv) = aead_secrets(&secret, local_is_least);
     Keys {
         send,
         recv,
@@ -113,7 +188,7 @@ fn derive(local: &[u8; 32], remote: &[u8; 32], dh: &[u8; 32]) -> Keys {
     }
 }
 
-fn aead_secrets(dh: &[u8; 32], local_is_least: bool) -> ([u8; 32], [u8; 32]) {
+fn aead_secrets(dh: &[u8], local_is_least: bool) -> ([u8; 32], [u8; 32]) {
     let mut okm = [0; 64];
     Hkdf::<Sha256>::new(None, dh)
         .expand(
@@ -128,6 +203,15 @@ fn aead_secrets(dh: &[u8; 32], local_is_least: bool) -> ([u8; 32], [u8; 32]) {
     } else {
         (a, b)
     }
+}
+
+/// Writes `bytes` behind their uvarint length.
+async fn write_sized(io: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<()> {
+    let mut out = Vec::with_capacity(bytes.len() + MAX_VARINT);
+    put_uvarint(&mut out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+    io.write_all(&out).await?;
+    io.flush().await
 }
 
 fn nonce(counter: u64) -> Nonce {
@@ -376,6 +460,50 @@ mod tests {
             assert_eq!(b.reader.read_sized(5000).await.unwrap(), big);
         };
         tokio::join!(send, recv);
+    }
+
+    #[tokio::test]
+    async fn hybrid_peers_agree_and_refuse_a_classical_peer() {
+        let (a, b) = tokio::io::duplex(4096);
+        let (a, b) = tokio::join!(
+            SecretConnection::agree(a, true),
+            SecretConnection::agree(b, true)
+        );
+        let (mut a, mut b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.challenge, b.challenge);
+        a.writer.write_sized(b"hello").await.unwrap();
+        a.writer.flush().await.unwrap();
+        assert_eq!(b.reader.read_sized(16).await.unwrap(), b"hello");
+
+        for (first, second) in [(true, false), (false, true)] {
+            let (a, b) = tokio::io::duplex(4096);
+            let (a, b) = tokio::join!(
+                SecretConnection::agree(a, first),
+                SecretConnection::agree(b, second)
+            );
+            assert!(a.is_err() && b.is_err());
+        }
+    }
+
+    #[test]
+    fn a_hybrid_session_depends_on_every_secret() {
+        let kem = |secret: u8| Kem {
+            public: vec![1],
+            sent: vec![2],
+            secret: [secret; 32],
+        };
+        let keys = |dh: u8, lo: u8, hi: u8| {
+            let keys = derive(&[1; 32], &[2; 32], &[dh; 32], Some((&kem(lo), &kem(hi))));
+            (keys.send, keys.recv, keys.challenge)
+        };
+        let base = keys(3, 4, 5);
+        for other in [keys(9, 4, 5), keys(3, 9, 5), keys(3, 4, 9)] {
+            assert_ne!(base.0, other.0);
+            assert_ne!(base.1, other.1);
+            assert_ne!(base.2, other.2);
+        }
+        let classical = derive(&[1; 32], &[2; 32], &[3; 32], None);
+        assert_ne!(base.0, classical.send);
     }
 
     #[tokio::test]

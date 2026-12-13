@@ -705,6 +705,7 @@ mod tests {
             gas_wanted: gas,
             gas_estimated: gas,
             cost: [0; 32],
+            batch: Default::default(),
         };
         assert_eq!(
             pool.insert(tx(0, 50_000_001), 0, U256::ZERO),

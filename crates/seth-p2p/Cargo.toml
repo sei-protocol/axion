@@ -10,6 +10,7 @@ chacha20poly1305 = "=0.10.1"
 curve25519-dalek = "=5.1.0"
 ed25519-dalek.workspace = true
 hkdf = "=0.12.4"
+seth-pq = { path = "../seth-pq" }
 merlin = "=3.0.0"
 prost = "=0.13.5"
 rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }

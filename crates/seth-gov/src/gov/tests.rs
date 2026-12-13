@@ -277,6 +277,7 @@ impl Chain {
             delegate_call: false,
             call_code: false,
             input,
+            registry_tx: false,
             env: &env,
         };
         self.state.add_balance(ADDRESS, U256::from(value));
@@ -610,6 +611,7 @@ fn call_guards() {
         delegate_call: false,
         call_code: false,
         input: &vote,
+        registry_tx: false,
         env: &env,
     };
     let halts = |out: NativeOutcome| matches!(out, NativeOutcome::Halt(_));
@@ -682,6 +684,7 @@ fn callcode_is_rejected_like_delegatecall() {
         read_only: false,
         delegate_call: false,
         call_code: true,
+        registry_tx: false,
         input: &vote,
         env: &env,
     };

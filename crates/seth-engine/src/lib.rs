@@ -14,8 +14,9 @@ use alloy_primitives::{address, hex, Address, Bytes, TxKind, B256, U256};
 use revm::{
     bytecode::opcode::SLOTNUM,
     context::{
-        result::{EVMError, ExecutionResult},
-        BlockEnv, CfgEnv, Context, JournalTr, TxEnv,
+        result::{EVMError, ExecResultAndState, ExecutionResult, HaltReason},
+        transaction::{RecoveredAuthority, RecoveredAuthorization},
+        BlockEnv, CfgEnv, Context, ContextSetters, ContextTr, JournalTr, TxEnv,
     },
     context_interface::{
         block::BlobExcessGasAndPrice,
@@ -25,15 +26,16 @@ use revm::{
     handler::{
         instructions::EthInstructions,
         validation::{validate_initial_tx_gas_with_gas_params, validate_tx_env},
-        EthFrame, MainnetContext,
+        EthFrame, EvmTr, EvmTrError, FrameResult, FrameTr, Handler, MainnetContext,
     },
     interpreter::{
         instructions::{gas_table_spec, instruction_table},
         interpreter::EthInterpreter,
+        interpreter_action::FrameInit,
         InitialAndFloorGas, Instruction,
     },
     primitives::{StorageKey, StorageValue},
-    state::{AccountInfo, Bytecode},
+    state::{AccountInfo, Bytecode, EvmState},
     Database, DatabaseRef, ExecuteCommitEvm, ExecuteEvm, MainContext,
 };
 use seth_evm_tx::DecodedTx;
@@ -41,6 +43,7 @@ use seth_evm_tx::DecodedTx;
 pub mod evm2;
 mod hooks;
 mod natives;
+pub mod pq;
 mod provider;
 
 pub use evm2::Evm2Sequential;
@@ -256,6 +259,8 @@ pub enum Refusal {
     GasLimitReached,
     /// Execution refuses it before charging gas.
     Invalid(InvalidTransaction),
+    /// SIP-5 refuses its authorization, for this reason.
+    Unauthorized(&'static str),
 }
 
 impl Refusal {
@@ -264,6 +269,7 @@ impl Refusal {
         match self {
             Self::GasLimitReached => Rejection::GasLimitReached,
             Self::Invalid(error) => Rejection::of(error),
+            Self::Unauthorized(_) => Rejection::Other,
         }
     }
 }
@@ -273,6 +279,7 @@ impl fmt::Display for Refusal {
         match self {
             Self::GasLimitReached => f.write_str("gas limit reached"),
             Self::Invalid(error) => fmt::Display::fmt(error, f),
+            Self::Unauthorized(why) => write!(f, "unauthorized: {why}"),
         }
     }
 }
@@ -391,9 +398,9 @@ pub fn effective_gas_price(tx: &DecodedTx, base_fee: U256) -> U256 {
     }
 }
 
-pub fn tx_env(tx: &DecodedTx) -> TxEnv {
+fn unsigned_env(tx: &DecodedTx) -> TxEnv {
     let mut env = TxEnv {
-        tx_type: tx.tx_type(),
+        tx_type: tx.evm_type(),
         caller: Address::from(tx.sender),
         gas_limit: tx.gas_limit(),
         gas_price: tx.max_fee_per_gas(),
@@ -414,6 +421,21 @@ pub fn tx_env(tx: &DecodedTx) -> TxEnv {
     };
     if let Some(auth) = tx.authorization_list() {
         env.set_signed_authorization(auth.to_vec());
+    }
+    env
+}
+
+pub fn tx_env(tx: &DecodedTx) -> TxEnv {
+    let mut env = unsigned_env(tx);
+    // What authorized a SIP-5 transaction names each authority of its
+    // list: none is recovered again.
+    if let (Some(list), Some(authorities)) = (tx.authorization_list(), tx.authorities()) {
+        let recovered = list.iter().zip(authorities).map(|(tuple, authority)| {
+            let authority =
+                authority.map_or(RecoveredAuthority::Invalid, RecoveredAuthority::Valid);
+            RecoveredAuthorization::new_unchecked(tuple.inner().clone(), authority)
+        });
+        env.set_recovered_authorization(recovered.collect());
     }
     env
 }
@@ -447,20 +469,108 @@ fn instructions<DB: Database>(spec: SpecId) -> EthInstructions<EthInterpreter, M
 /// refuses it for want of that gas or of its EIP-7623 calldata floor.
 pub fn initial_gas(tx: &DecodedTx, spec: SpecId) -> Result<InitialAndFloorGas, InvalidTransaction> {
     let cfg = cfg(spec);
-    let tx = tx_env(tx);
+    let env = unsigned_env(tx);
     let eip2780 = cfg.is_amsterdam_eip2780_enabled().then(|| Eip2780TxInfo {
-        value: tx.value,
-        is_self_transfer: tx.kind.to() == Some(&tx.caller),
+        value: env.value,
+        is_self_transfer: env.kind.to() == Some(&env.caller),
     });
-    validate_initial_tx_gas_with_gas_params(
-        tx,
+    let gas = validate_initial_tx_gas_with_gas_params(
+        env,
         spec,
         cfg.gas_params(),
         cfg.is_eip7623_disabled(),
         cfg.is_amsterdam_eip8037_enabled(),
         cfg.tx_gas_limit_cap(),
         eip2780,
-    )
+    )?;
+    surcharged(gas, tx.surcharge(), tx.gas_limit())
+}
+
+/// `gas` with a SIP-5 `surcharge` on its intrinsic gas and on its floor, or
+/// why a transaction that declares `gas_limit` cannot pay them.
+fn surcharged(
+    mut gas: InitialAndFloorGas,
+    surcharge: u64,
+    gas_limit: u64,
+) -> Result<InitialAndFloorGas, InvalidTransaction> {
+    gas.set_initial_regular_gas(gas.initial_regular_gas().saturating_add(surcharge));
+    gas.set_floor_gas(gas.floor_gas().saturating_add(surcharge));
+    if gas.initial_total_gas() > gas_limit {
+        return Err(InvalidTransaction::CallGasCostMoreThanGasLimit {
+            gas_limit,
+            initial_gas: gas.initial_total_gas(),
+        });
+    }
+    if gas.floor_gas() > gas_limit {
+        return Err(InvalidTransaction::GasFloorMoreThanGasLimit {
+            gas_floor: gas.floor_gas(),
+            gas_limit,
+        });
+    }
+    Ok(gas)
+}
+
+/// The mainnet handler of the transaction of [`DecodedTx::surcharge`]
+/// `surcharge`, which pays the coinbase its tip only if `reward`.
+pub struct TxHandler<EVM, ERROR, FRAME> {
+    surcharge: u64,
+    reward: bool,
+    types: std::marker::PhantomData<(EVM, ERROR, FRAME)>,
+}
+
+impl<EVM, ERROR, FRAME> TxHandler<EVM, ERROR, FRAME> {
+    pub fn new(surcharge: u64, reward: bool) -> Self {
+        Self {
+            surcharge,
+            reward,
+            types: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<EVM, ERROR, FRAME> Handler for TxHandler<EVM, ERROR, FRAME>
+where
+    EVM: EvmTr<Context: ContextTr<Journal: JournalTr<State = EvmState>>, Frame = FRAME>,
+    ERROR: EvmTrError<EVM>,
+    FRAME: FrameTr<FrameResult = FrameResult, FrameInit = FrameInit>,
+{
+    type Evm = EVM;
+    type Error = ERROR;
+    type HaltReason = HaltReason;
+
+    fn validate_initial_tx_gas(
+        &self,
+        evm: &mut Self::Evm,
+    ) -> Result<InitialAndFloorGas, Self::Error> {
+        use revm::context::Transaction;
+        let ctx = evm.ctx_ref();
+        let (cfg, tx) = (ctx.cfg(), ctx.tx());
+        let eip2780 = cfg.is_amsterdam_eip2780_enabled().then(|| Eip2780TxInfo {
+            value: tx.value(),
+            is_self_transfer: tx.kind().to() == Some(&tx.caller()),
+        });
+        let gas = validate_initial_tx_gas_with_gas_params(
+            tx,
+            cfg.spec().into(),
+            cfg.gas_params(),
+            cfg.is_eip7623_disabled(),
+            cfg.is_amsterdam_eip8037_enabled(),
+            cfg.tx_gas_limit_cap(),
+            eip2780,
+        )?;
+        Ok(surcharged(gas, self.surcharge, tx.gas_limit())?)
+    }
+
+    fn reward_beneficiary(
+        &self,
+        evm: &mut Self::Evm,
+        exec_result: &mut FrameResult,
+    ) -> Result<(), Self::Error> {
+        if self.reward {
+            revm::handler::post_execution::reward_beneficiary(evm.ctx(), exec_result.gas())?;
+        }
+        Ok(())
+    }
 }
 
 /// The EIP-7825 cap on the gas a transaction under `spec` may declare.
@@ -477,7 +587,7 @@ pub fn check_tx(env: &Env, tx: &DecodedTx) -> Result<(), InvalidTransaction> {
     let context = Context::mainnet()
         .with_cfg(env.cfg())
         .with_block(env.block())
-        .with_tx(tx_env(tx));
+        .with_tx(unsigned_env(tx));
     validate_tx_env(context, env.spec)?;
     initial_gas(tx, env.spec).map(|_| ())
 }
@@ -520,6 +630,29 @@ pub fn evm<'a, DB: Database>(env: &'a Env, db: DB, natives: &'a dyn Natives) -> 
     }
 }
 
+/// An EIP-7702 authorization can advance another sender's nonce during
+/// execution. After a rejected member, a matching nonce alone is not
+/// enough to resume its batch.
+#[derive(Default)]
+pub struct InterruptedBatches(std::collections::BTreeSet<([u8; 20], u64)>);
+
+impl InterruptedBatches {
+    pub fn reject(&mut self, tx: &DecodedTx) {
+        if let Some(first) = seth_evm_tx::batch_of(tx) {
+            self.0.insert((tx.sender, first));
+        }
+    }
+
+    pub fn refusal(&self, tx: &DecodedTx) -> Option<Refusal> {
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0
+            .contains(&(tx.sender, seth_evm_tx::batch_of(tx)?))
+            .then_some(Refusal::Unauthorized("earlier batch member rejected"))
+    }
+}
+
 /// The reference engine: one transaction after another on one thread.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Sequential;
@@ -539,14 +672,25 @@ impl Engine for Sequential {
         let mut evm = evm(env, CacheDB::new(StateDb { state, env }), natives);
         let mut remaining = env.gas_limit;
         let mut outcomes = Vec::with_capacity(txs.len());
+        let mut interrupted = InterruptedBatches::default();
         for tx in txs {
+            if let Some(reason) = interrupted.refusal(tx) {
+                outcomes.push(Outcome::Rejected(reason));
+                continue;
+            }
             if tx.gas_limit() > remaining {
+                interrupted.reject(tx);
                 outcomes.push(Outcome::Rejected(Refusal::GasLimitReached));
                 continue;
             }
-            let outcome = match evm.transact(tx_env(tx)) {
-                Ok(outcome) => outcome,
+            evm.precompiles.begin_tx(tx);
+            evm.ctx.set_tx(tx_env(tx));
+            let result = TxHandler::new(tx.surcharge(), true).run(&mut evm);
+            let state = evm.finalize();
+            let outcome = match result {
+                Ok(result) => ExecResultAndState::new(result, state),
                 Err(EVMError::Transaction(error)) => {
+                    interrupted.reject(tx);
                     outcomes.push(Outcome::Rejected(Refusal::Invalid(error)));
                     continue;
                 }
@@ -667,6 +811,66 @@ mod tests {
         assert_eq!(
             (stale.reason(), stale.to_string()),
             (Rejection::NonceTooLow, "nonce 3 too low, expected 5".into())
+        );
+    }
+
+    #[test]
+    fn a_sip5_surcharge_is_checked_as_the_gas_the_engines_charge_for_it() {
+        let env = Env {
+            chain_id: 1,
+            spec: SpecId::AMSTERDAM,
+            number: 1,
+            timestamp: 0,
+            time_nanos: 0,
+            gas_limit: 30_000_000,
+            coinbase: Address::ZERO,
+            base_fee: U256::from(1),
+            prevrandao: B256::ZERO,
+            parent_hash: B256::ZERO,
+            epoch: None,
+            closing_epoch: None,
+        };
+        let tx = |gas_limit| {
+            let tx = seth_sip5::tx::PqAuthTx {
+                hash_id: seth_sip5::tx::KECCAK_256,
+                leaves: Bytes::from(vec![0; 64]),
+                relay: None,
+                fees: seth_sip5::tx::Fees {
+                    chain_id: 1,
+                    nonce: 1,
+                    max_priority_fee_per_gas: 1,
+                    max_fee_per_gas: 1,
+                    gas_limit,
+                },
+                to: TxKind::Call(Address::ZERO),
+                value: U256::ZERO,
+                data: Bytes::from_static(&[1, 0, 2]),
+                access_list: Default::default(),
+                authorization_list: Vec::new(),
+                sender: Address::repeat_byte(7),
+                alg_id: seth_sip5::SLH_DSA_SHAKE_192F,
+                batch: Some(seth_sip5::tx::Batch {
+                    first_nonce: 1,
+                    count: 2,
+                }),
+                classical_signature: Bytes::new(),
+                pq_signature: Bytes::from(vec![
+                    0;
+                    seth_sip5::lengths(seth_sip5::SLH_DSA_SHAKE_192F)
+                        .unwrap()
+                        .1
+                ]),
+            };
+            seth_evm_tx::decode(&tx.encode()).unwrap()
+        };
+        let gas = initial_gas(&tx(10_000_000), env.spec).unwrap();
+        let charged = gas.initial_total_gas().max(gas.floor_gas());
+        assert!(charged > 2_000_000);
+        assert_eq!(check_tx(&env, &tx(charged)), Ok(()));
+        let short = tx(charged - 1);
+        assert_eq!(
+            check_tx(&env, &short).unwrap_err(),
+            initial_gas(&short, env.spec).unwrap_err()
         );
     }
 

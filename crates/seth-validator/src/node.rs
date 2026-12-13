@@ -1,7 +1,7 @@
 //! A committee member at work: drives [`Consensus`], its lane and the lane
 //! votes over the committee RPCs, and persists what it signs before sending it.
 //! Executing finalised roads is the caller's; it hands each app hash to
-//! [`Node::app_vote`] once the road is durable. The member moves from one
+//! [`Node::app_vote`] after applying the road. The member moves from one
 //! epoch to the next as consensus finalises the last road of each.
 
 use std::collections::btree_map::Entry;
@@ -43,6 +43,8 @@ use crate::persister::{Persister, Point};
 use crate::served::{self, Found, Served};
 use crate::stats::{LockTimes, Signed, Stats};
 use crate::tips::Tips;
+
+mod recovery;
 
 const SEGMENT_SIZE: u64 = 64 << 20;
 /// CommitQCs kept to serve peers catching up.
@@ -550,71 +552,6 @@ fn lane_of(h: &BlockHeader) -> Option<[u8; 32]> {
         .ok()
 }
 
-/// The header hash of block `next - 1` on `lane`, read back from what the
-/// lane `stored` or else from the last of `qcs` whose range for it ends at
-/// `next` with a hash.
-fn restored_parent(
-    stored: &Stored,
-    qcs: &VecDeque<CommitQc>,
-    lane: ([u8; 32], u64),
-    next: u64,
-) -> Result<Option<Hash>> {
-    if let Some(h) = stored.parent(next)? {
-        return Ok(Some(h));
-    }
-    let mut ranges = Vec::with_capacity(qcs.len());
-    for qc in qcs.iter().rev() {
-        ranges.push(lane_range(qc_header(qc), lane).map_err(other)?);
-    }
-    Ok(ranges
-        .into_iter()
-        .skip_while(|(_, n, _)| *n != next)
-        .take_while(|(_, n, _)| *n == next)
-        .map(|(.., last)| last)
-        .find(|last| *last != Hash::default()))
-}
-
-fn qc_header(qc: &CommitQc) -> Option<&seth_p2p::autobahn::RoadBlockHeader> {
-    qc.vote.as_ref()?.header.as_ref()
-}
-
-/// The first road that a reopened member has finalised but not served, as
-/// [`Node::requeue`] counts it.
-fn first_unserved(qcs: &VecDeque<CommitQc>, served: Option<u64>) -> u64 {
-    let Some(last) = qcs.back().and_then(road_of) else {
-        return 0;
-    };
-    let first = qcs.front().and_then(road_of).unwrap_or(last);
-    served
-        .unwrap_or(first)
-        .max((last + 1).saturating_sub(MAX_UNSERVED as u64))
-}
-
-/// The next block that `qcs` finalise on `lane`, and the first block of
-/// that lane the roads from `unserved` on hold, which a reopened member
-/// keeps to serve them.
-fn restored_range(
-    qcs: &VecDeque<CommitQc>,
-    lane: ([u8; 32], u64),
-    unserved: u64,
-) -> Result<(u64, u64)> {
-    let mut next = 0;
-    let mut from = None;
-    let id = lane_id(&lane.0, lane.1);
-    for qc in qcs {
-        let header = qc_header(qc);
-        next = next.max(lane_range(header, lane).map_err(other)?.1);
-        if from.is_none() && road_of(qc).is_some_and(|r| r >= unserved) {
-            from = header
-                .into_iter()
-                .flat_map(|h| &h.lane_ranges)
-                .find(|r| r.lane_id.as_ref() == Some(&id))
-                .and_then(|r| r.first);
-        }
-    }
-    Ok((next, from.unwrap_or(next).min(next)))
-}
-
 /// A finalised road on its way to `served`: the lane blocks of it held here,
 /// by header position, and its FullCommitQC once every header in it is known.
 struct Unserved {
@@ -850,70 +787,15 @@ impl Node {
             .epoch(road)
             .ok_or_else(|| other(format!("no committee for road {road}")))?;
         log_entered(&epoch);
-        let anchor = served.app_qc_roads().last().copied().unwrap_or(cfg.start);
-        let retained = restored_lanes(&*cfg.epochs, anchor, None, &epoch);
-        let members = per_validator(&retained);
-        let anchor_next = cfg.epochs.epoch(anchor).map_or(0, |e| e.next_road);
-        let mut lanes = Lanes::new(
-            cfg.seed,
-            members
-                .iter()
-                .map(|(key, joined)| (lane_id(key, *joined), 0)),
-        )
-        .map_err(other)?;
-        let (mut blocks, held) = Blocks::open(&cfg.dir.join("lanes"), &retained)?;
-        let limits = epoch.committee.lane_limits();
-        lanes.set_buffer(limits.buffer());
-        let mut tally = Tally {
-            limits,
-            ..Default::default()
-        };
-        let unserved = first_unserved(&qcs, served.next());
-        let mut finalised = Vec::with_capacity(members.len());
-        for (&lane, (_, stored)) in members.iter().zip(&held) {
-            let (next, from) = restored_range(&qcs, lane, unserved)?;
-            // A log that starts past `from` misses the blocks before it, so the
-            // lane is kept from its first stored block for those to replay.
-            let from = stored
-                .first()
-                .map_or(from, |first| from.max(first).min(next));
-            // As seid's producer does after a restart, a lane block whose
-            // parent nothing names chains to zero; receivers hold no
-            // predecessor to check it against by then.
-            let parent = restored_parent(stored, &qcs, lane, next)?.unwrap_or_else(|| {
-                if next > 0 && lane.0 == key {
-                    tracing::warn!(
-                        missing = next - 1,
-                        block = next,
-                        lane = hex(&lane.0),
-                        "no stored block, CommitQC or saved parent names the missing block, so the block chains to a zero parent"
-                    );
-                }
-                Hash::default()
-            });
-            let from_parent = match from == next {
-                true => Some(parent),
-                false => restored_parent(stored, &qcs, lane, from)?,
-            };
-            lanes.prune(&lane.0, from, from_parent);
-            blocks.prune(&lane.0, from, from_parent)?;
-            tally.prune(lane.0, next);
-            finalised.push((lane.0, next, parent));
-        }
-        let mut lane_votes = Vec::new();
-        for b in held.into_iter().flat_map(|(_, l)| l.blocks) {
-            if lanes.push(b.clone()).map_err(other)? == Pushed::Added {
-                let header = b.msg.and_then(|b| b.header).unwrap_or_default();
-                let lane = lane_of(&header);
-                let n = header.block_number.unwrap_or_default();
-                if finalised
-                    .iter()
-                    .any(|(k, next, _)| Some(*k) == lane && n >= *next)
-                {
-                    lane_votes.push(lanes.vote(&header, epoch.index));
-                }
-            }
-        }
+        let recovery::RecoveredLanes {
+            lanes,
+            blocks,
+            tally,
+            lane_votes,
+            finalised,
+            anchor,
+            anchor_next,
+        } = recovery::restore_lanes(&cfg, key, &epoch, &served, &qcs)?;
         let consensus = Consensus::new(
             cfg.seed,
             epoch.clone(),
@@ -1003,6 +885,7 @@ impl Node {
             for v in lane_votes {
                 node.vote(&mut st, v);
             }
+            // Rebuild the serving queue before pruning the blocks its roads need.
             node.requeue(&mut st);
             for (key, next, parent) in finalised {
                 st.lanes.prune(&key, next, Some(parent));
@@ -1324,6 +1207,37 @@ impl Node {
             let now = Instant::now();
             st.held = Some(st.pace.reserve(now)).filter(|&at| at > now);
         }
+        let (missed, synced) = self.append_commit(st, index, &qc)?;
+        Self::queue_committed_road(st, index, &qc, missed);
+        self.prune_finalised_lanes(st, index, &qc)?;
+        self.synced(st, synced)?;
+        if st.qcs.len() == KEEP_QCS {
+            st.qcs.pop_front();
+        }
+        st.qcs.push_back(qc);
+        self.kept_qcs.send_replace(index + 1);
+        Stats::bump(&self.stats.roads);
+        self.stats.road.store(index, Relaxed);
+        let qcs = st.app.finalise(index + 1);
+        self.keep_app_qcs(st, qcs);
+        self.retire_lanes(st)?;
+        if index + 1 == st.epoch.next_road {
+            let road = index + 1;
+            let next = self
+                .epochs
+                .epoch(road)
+                .ok_or_else(|| other(format!("no committee for road {road}")))?;
+            self.enter(st, next, st.qcs.back().cloned())?;
+            self.persister.store(Inner {
+                index: Some(road),
+                ..Inner::default()
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Return the first missed road and the exclusive upper bound on durable commits.
+    fn append_commit(&self, st: &mut State, index: u64, qc: &CommitQc) -> Result<(u64, u64)> {
         // Roads the committee finalised while this member caught up.
         let missed = st.commits.next().filter(|n| *n < index).unwrap_or(index);
         let cleared = st.commits.next().is_some_and(|n| n != index);
@@ -1342,18 +1256,26 @@ impl Node {
             st.synced
         };
         st.commits.prune(index.saturating_sub(KEEP_QCS as u64))?;
+        Ok((missed, synced))
+    }
+
+    fn queue_committed_road(st: &mut State, index: u64, qc: &CommitQc, missed: u64) {
         let missed = missed.max(index.saturating_sub(MAX_UNSERVED as u64));
         st.unserved.extend((missed..index).map(|index| Unserved {
             index,
             full: None,
             blocks: Vec::new(),
         }));
-        let road = served_road(st, &st.epoch, index, &qc);
+        let road = served_road(st, &st.epoch, index, qc);
         if !road.complete() {
             tracing::debug!(road = index, "waits for a lane block from another member");
         }
         st.unserved_bytes += road.bytes();
         st.unserved.push_back(road);
+    }
+
+    /// Forget votes now, but leave the disk prunes queued until the CommitQC is durable.
+    fn prune_finalised_lanes(&self, st: &mut State, index: u64, qc: &CommitQc) -> Result<()> {
         let header = qc.vote.as_ref().and_then(|v| v.header.as_ref());
         let mut prunes = Vec::with_capacity(st.epoch.committee.members().len());
         for m in st.epoch.committee.members() {
@@ -1379,29 +1301,6 @@ impl Node {
             st.sent_qcs.retain(|(lane, n)| *lane != m.key || *n >= next);
         }
         st.unpruned.push_back((index, prunes));
-        self.synced(st, synced)?;
-        if st.qcs.len() == KEEP_QCS {
-            st.qcs.pop_front();
-        }
-        st.qcs.push_back(qc);
-        self.kept_qcs.send_replace(index + 1);
-        Stats::bump(&self.stats.roads);
-        self.stats.road.store(index, Relaxed);
-        let qcs = st.app.finalise(index + 1);
-        self.keep_app_qcs(st, qcs);
-        self.retire_lanes(st)?;
-        if index + 1 == st.epoch.next_road {
-            let road = index + 1;
-            let next = self
-                .epochs
-                .epoch(road)
-                .ok_or_else(|| other(format!("no committee for road {road}")))?;
-            self.enter(st, next, st.qcs.back().cloned())?;
-            self.persister.store(Inner {
-                index: Some(road),
-                ..Inner::default()
-            })?;
-        }
         Ok(())
     }
 
@@ -1784,7 +1683,16 @@ impl Node {
 
     /// Writes the held `block` to disk, returning its header and what syncs
     /// it. Both run without the state lock, before `voted` is called.
-    fn write(blocks: &mut Blocks, block: &SignedBlock) -> Result<(BlockHeader, Syncer)> {
+    fn append_lane_block(
+        &self,
+        blocks: &mut Blocks,
+        lane: &[u8; 32],
+        block: &SignedBlock,
+    ) -> Result<(BlockHeader, Syncer)> {
+        if blocks.rolls_next(lane) {
+            self.persister.at(Point::LaneRoll)?;
+        }
+        self.persister.at(Point::LaneAppend)?;
         let header = block
             .msg
             .as_ref()
@@ -1837,7 +1745,7 @@ impl Node {
     }
 
     /// Votes for a written block once it is synced to disk.
-    async fn hold(&self, (header, sync): (BlockHeader, Syncer)) -> Result<()> {
+    async fn sync_and_vote(&self, (header, sync): (BlockHeader, Syncer)) -> Result<()> {
         Self::sync(sync).await?;
         let mut st = self.lock();
         if lane_of(&header) == Some(self.key) {
@@ -1886,50 +1794,8 @@ impl Node {
                     false
                 }
             };
-            let written = {
-                let mut guard = self.lock();
-                let st = &mut *guard;
-                if ticked {
-                    self.send_overdue(st);
-                }
-                let payload = if !ticked {
-                    None
-                } else if !st.lanes.has_capacity()
-                    || st.epoch.committee.member(&self.key).is_none()
-                    || !has_room(st)
-                {
-                    available_since = None;
-                    None
-                } else {
-                    // Time waiting for lane capacity does not fill a partial block.
-                    let since = available_since.get_or_insert_with(Instant::now);
-                    self.lock_mempool().seal_ready(
-                        since.elapsed() >= st.pace.interval,
-                        st.tally.limits.buffer(),
-                    )
-                };
-                if let Some(payload) = payload {
-                    available_since = Some(Instant::now());
-                    let block = st.lanes.produce(payload).map_err(other)?;
-                    let header = block.msg.as_ref().and_then(|b| b.header.as_ref());
-                    let n = header.and_then(|h| h.block_number).unwrap_or_default();
-                    st.unsynced = Some(n);
-                    st.produced.push_back((n, Instant::now()));
-                    let mut blocks = self.lock_blocks();
-                    drop(guard);
-                    if blocks.rolls_next(&self.key) {
-                        self.persister.at(Point::LaneRoll)?;
-                    }
-                    self.persister.at(Point::LaneAppend)?;
-                    let written = Self::write(&mut blocks, &block)?;
-                    Stats::bump(&self.stats.lane_blocks);
-                    Some(written)
-                } else {
-                    None
-                }
-            };
-            if let Some(written) = written {
-                self.hold(written).await?;
+            if let Some(written) = self.produce_lane_block(ticked, &mut available_since)? {
+                self.sync_and_vote(written).await?;
             }
             let mut st = self.lock();
             let st = &mut *st;
@@ -1937,43 +1803,92 @@ impl Node {
             if st.held.is_some_and(|at| at <= Instant::now()) {
                 self.release(st)?;
             }
-            if st.held.is_some() {
+            if st.held.is_some() || !has_room(st) {
                 continue;
             }
-            if !has_room(st) {
-                continue;
-            }
-            let (mut cuts, tip_votes) = if hot::enabled() {
-                let first = |lane: &[u8; 32]| st.tally.lanes.get(lane).map_or(0, |(f, _)| *f);
-                st.tips.cuts(&st.epoch, &st.lanes, first)
-            } else {
-                Default::default()
-            };
-            let qcs = if hot::enabled() {
-                cuts.iter().map(|(k, cut)| (*k, cut.qc.clone())).collect()
-            } else {
-                st.tally.usable()
-            };
-            if let Some(mut p) = st
-                .consensus
-                .propose(SystemTime::now(), &qcs)
-                .map_err(other)?
-            {
-                // The tip votes and headers that certify the LaneQCs taken.
-                let lanes = p.lane_qcs.iter().filter_map(|q| lane_of(q.header()?));
-                let headers = lanes.filter_map(|lane| cuts.remove(&lane));
-                p.tip_headers = headers.flat_map(|cut| cut.headers).collect();
-                if hot::enabled() && !p.lane_qcs.is_empty() {
-                    p.tip_votes = tip_votes;
-                }
+            if let Some(proposal) = Self::proposal(st)? {
                 Stats::bump(&self.stats.proposals);
-                let step = st.consensus.on_proposal(p.clone()).map_err(other)?;
+                let step = st.consensus.on_proposal(proposal.clone()).map_err(other)?;
                 self.handle(st, step)?;
                 self.persister.send(ConsensusMsg {
-                    t: Some(Msg::Proposal(p)),
+                    t: Some(Msg::Proposal(proposal)),
                 })?;
             }
         }
+    }
+
+    /// A view change can trigger a proposal but only a tick seals a lane block.
+    /// Acquire the blocks lock under the state lock to preserve append order,
+    /// then release state before writing. Neither lock crosses the sync await.
+    fn produce_lane_block(
+        &self,
+        ticked: bool,
+        available_since: &mut Option<Instant>,
+    ) -> Result<Option<(BlockHeader, Syncer)>> {
+        let mut guard = self.lock();
+        let st = &mut *guard;
+        if !ticked {
+            return Ok(None);
+        }
+        self.send_overdue(st);
+        if !st.lanes.has_capacity()
+            || st.epoch.committee.member(&self.key).is_none()
+            || !has_room(st)
+        {
+            *available_since = None;
+            return Ok(None);
+        }
+        // Time waiting for lane capacity does not fill a partial block.
+        let since = available_since.get_or_insert_with(Instant::now);
+        let payload = self.lock_mempool().seal_ready(
+            since.elapsed() >= st.pace.interval,
+            st.tally.limits.buffer(),
+        );
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        *available_since = Some(Instant::now());
+        let block = st.lanes.produce(payload).map_err(other)?;
+        let header = block.msg.as_ref().and_then(|b| b.header.as_ref());
+        let n = header.and_then(|h| h.block_number).unwrap_or_default();
+        st.unsynced = Some(n);
+        st.produced.push_back((n, Instant::now()));
+        let mut blocks = self.lock_blocks();
+        drop(guard);
+        let written = self.append_lane_block(&mut blocks, &self.key, &block)?;
+        Stats::bump(&self.stats.lane_blocks);
+        Ok(Some(written))
+    }
+
+    /// Build a proposal from the lane certificates available under the state lock.
+    /// The caller handles the local vote before queuing the proposal for broadcast.
+    fn proposal(st: &mut State) -> Result<Option<autobahn::FullProposal>> {
+        let (mut cuts, tip_votes) = if hot::enabled() {
+            let first = |lane: &[u8; 32]| st.tally.lanes.get(lane).map_or(0, |(f, _)| *f);
+            st.tips.cuts(&st.epoch, &st.lanes, first)
+        } else {
+            Default::default()
+        };
+        let qcs = if hot::enabled() {
+            cuts.iter().map(|(k, cut)| (*k, cut.qc.clone())).collect()
+        } else {
+            st.tally.usable()
+        };
+        let Some(mut p) = st
+            .consensus
+            .propose(SystemTime::now(), &qcs)
+            .map_err(other)?
+        else {
+            return Ok(None);
+        };
+        // The tip votes and headers that certify the LaneQCs taken.
+        let lanes = p.lane_qcs.iter().filter_map(|q| lane_of(q.header()?));
+        let headers = lanes.filter_map(|lane| cuts.remove(&lane));
+        p.tip_headers = headers.flat_map(|cut| cut.headers).collect();
+        if hot::enabled() && !p.lane_qcs.is_empty() {
+            p.tip_votes = tip_votes;
+        }
+        Ok(Some(p))
     }
 
     /// Whether this member, connected to a quorum, has no connection to the
@@ -2524,11 +2439,9 @@ impl Node {
                         let before = st.syncing.insert(lane, synced);
                         let mut blocks = self.lock_blocks();
                         drop(st);
-                        if blocks.rolls_next(&lane) {
-                            self.persister.at(Point::LaneRoll)?;
-                        }
-                        self.persister.at(Point::LaneAppend)?;
-                        Some((Self::write(&mut blocks, checked.block())?, before, done))
+                        let written =
+                            self.append_lane_block(&mut blocks, &lane, checked.block())?;
+                        Some((written, before, done))
                     }
                     Pushed::Dropped => return Ok(()),
                     Pushed::Later => None,
@@ -2540,7 +2453,7 @@ impl Node {
                     if let Some(before) = before {
                         let _ = before.await;
                     }
-                    if let Err(e) = node.hold(written).await {
+                    if let Err(e) = node.sync_and_vote(written).await {
                         tracing::warn!(error = %e, "lane block not held");
                     }
                     drop(done);

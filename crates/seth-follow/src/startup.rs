@@ -1,0 +1,482 @@
+//! Both roles execute the same roads. Only a committee member also runs consensus.
+use super::*;
+use cli::{Flags, Role};
+use seth_giga::autobahn::evm_genesis;
+use tokio::net::TcpListener;
+use tokio::signal::unix::{signal, SignalKind};
+
+mod cli;
+
+pub(super) async fn run() -> std::result::Result<(), String> {
+    let flags = parse_flags()?;
+    let Config {
+        flags,
+        chain,
+        validator,
+        peers,
+    } = read_config(flags)?;
+    let chain = open_chain(&flags, chain, validator.is_some())?;
+    let seed = match &flags.node_key {
+        Some(path) => seth_validator::key::load_node(path),
+        None => seed(flags.data.as_deref()),
+    }
+    .map_err(|e| format!("node key: {e}"))?;
+
+    let services = start_services(chain, &flags, validator, &peers, seed).await?;
+    run_until_stopped(services, &peers, &seed, flags.data.as_deref()).await
+}
+
+fn parse_flags() -> std::result::Result<Flags, String> {
+    // Refuses an unknown `SETH_TRANSPORT` before anything starts.
+    #[cfg(feature = "pq")]
+    tls::enabled();
+    #[cfg(not(feature = "pq"))]
+    if env::var_os("SETH_TRANSPORT").is_some_and(|v| !v.is_empty()) {
+        return Err("SETH_TRANSPORT only supports tls and requires --features pq".into());
+    }
+    cli::parse(env::args().skip(1))
+}
+
+struct Config {
+    flags: Flags,
+    chain: ChainConfig,
+    validator: Option<validator::Options>,
+    peers: Vec<Peer>,
+}
+
+struct ChainConfig {
+    network: Network,
+    genesis: Genesis,
+    expected: import::ChainParams,
+    routes: Routes,
+    alloc: Arc<Alloc>,
+    snapshot_chain_id: Option<String>,
+    genesis_time_secs: Option<u64>,
+}
+
+fn read_config(mut flags: Flags) -> std::result::Result<Config, String> {
+    let genesis = &flags.genesis;
+    let config = &flags.config;
+    let first_road = flags.first_road;
+    let _ = METRICS.duty.set(metrics::Duty {
+        role: flags.role.map_or("none", Role::name),
+        history: if flags.data.is_some() {
+            flags.retention.roads
+        } else {
+            0
+        },
+    });
+    #[cfg(target_os = "linux")]
+    if flags.cpu_profile {
+        profile::check_temp_dir(&std::env::temp_dir())?;
+    }
+    let GenesisFile {
+        gas_limit,
+        initial_height,
+        autobahn,
+    } = GenesisFile::read(genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
+    let params = autobahn.epoch;
+    let validator = flags.validator.take().map(|v| validator::Options {
+        key: v.key,
+        listen: v.listen,
+        addr: v.addr,
+        evm_rpc: v.evm_rpc,
+        genesis: genesis.clone(),
+        params,
+        lane_votes_to_owner: autobahn.lane_votes_to_owner,
+        tick: flags.tick,
+        mempool: flags.mempool,
+        served_mib: flags.served_mib,
+        served_roads: flags.served_roads,
+        served_disk_gib: flags.served_disk_gib,
+    });
+    let autobahn = fs::read(config).map_err(|e| format!("{config}: {e}"))?;
+    let (committee, mut peers, routes) = load(&autobahn).map_err(|e| format!("{config}: {e}"))?;
+    if let Some(address) = &flags.peer {
+        peers.retain(|p| &p.address == address);
+        if peers.is_empty() {
+            return Err(format!("{address} is not a validator in {config}"));
+        }
+    }
+    let snapshot_chain_id = flags
+        .snapshots
+        .as_ref()
+        .map(|_| genesis::chain_id(genesis))
+        .transpose()
+        .map_err(|e| format!("{}: {e}", genesis.display()))?;
+    cli::check_restore_pin(flags.restore.as_deref(), flags.app_hash.is_some())?;
+    let genesis_time_secs = if flags
+        .restore
+        .as_deref()
+        .is_some_and(state_sync::is_snapshot_dir)
+        && flags.app_hash.is_none()
+    {
+        let t =
+            validator::genesis_time(genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
+        Some(t.seconds.and_then(|s| u64::try_from(s).ok()).unwrap_or(0))
+    } else {
+        None
+    };
+    let mut network = Network::giga_testnet_0(gas_limit);
+    let (chain_id, alloc) =
+        evm_genesis(&autobahn, initial_height).map_err(|e| format!("{config}: {e}"))?;
+    let alloc = alloc.ok_or_else(|| format!("{config}: sets no evm_alloc"))?;
+    #[cfg(not(feature = "pq"))]
+    if alloc.accounts.iter().any(|(addr, account)| {
+        *addr == seth_executor::REGISTRY
+            && account
+                .storage
+                .iter()
+                .any(|(slot, value)| slot.is_zero() && !value.is_zero())
+    }) {
+        return Err("SIP-5 genesis requires --features pq".into());
+    }
+    network.evm.chain_id = chain_id;
+    network.evm.h_batch = h_batch(&autobahn).map_err(|e| format!("{config}: {e}"))?;
+    network.initial_height = Some(initial_height);
+    let alloc = Arc::new(alloc);
+    network.alloc = Some(alloc.clone());
+    network.missing_account_balance = None;
+    network.governance = {
+        let names = flags
+            .release_names
+            .as_ref()
+            .map(|file| fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display())))
+            .transpose()?;
+        governance::from_autobahn(
+            &autobahn,
+            names.as_deref().unwrap_or(governance::RELEASE_NAMES),
+            std::mem::take(&mut flags.skip_upgrades),
+            flags.test_upgrades,
+        )
+        .map_err(|e| format!("{config}: {e}"))?
+        .map(Arc::new)
+    };
+    network.epochs = Some(Arc::new(epoch_params(first_road, params, &committee)));
+    let genesis = Genesis {
+        committee,
+        first_road,
+        length: params.epoch_length,
+    };
+
+    Ok(Config {
+        flags,
+        peers,
+        validator,
+        chain: ChainConfig {
+            network,
+            genesis,
+            routes,
+            alloc,
+            snapshot_chain_id,
+            genesis_time_secs,
+            expected: import::ChainParams {
+                gas_limit,
+                first_road,
+                params,
+            },
+        },
+    })
+}
+
+fn open_chain(
+    flags: &Flags,
+    config: ChainConfig,
+    member: bool,
+) -> std::result::Result<Chain, String> {
+    let ChainConfig {
+        network,
+        genesis,
+        routes,
+        alloc,
+        snapshot_chain_id,
+        genesis_time_secs,
+        expected,
+    } = config;
+    let import::ChainParams {
+        first_road, params, ..
+    } = expected;
+    let followed = fingerprint(&genesis.committee, first_road, &network);
+    let recoverer = recoverer(member)?;
+    let mut chain = Chain {
+        engine: if flags.sequential {
+            Box::new(Sequential)
+        } else {
+            Box::new(BlockStm::default())
+        },
+        network,
+        epochs: Registry::with_params(genesis.clone(), params, None).map_err(|e| e.to_string())?,
+        state: FlatState::new(),
+        tip: Tip::default(),
+        head: None,
+        next: first_road,
+        started: first_road,
+        computed: BTreeMap::new(),
+        checked: first_road - 1,
+        signed: BTreeMap::new(),
+        store: None,
+        recorder: None,
+        recent_roads: Arc::default(),
+        saved: first_road - 1,
+        saved_checked: first_road - 1,
+        saving: None,
+        queued: None,
+        save_before_halt: false,
+        history: flags.retention.roads,
+        validator: None,
+        routes: Arc::new(routes),
+        published: Published::new(),
+        senders: Arc::default(),
+        snapshots: None,
+        state_sync: None,
+        sealer: sealer()?,
+        recovering: Recovering::new(recoverer.clone()),
+        recoverer,
+        saved_rows: SavedRows::default(),
+    };
+
+    let resumed = if let Some(dir) = &flags.data {
+        let epoch_length = params.epoch_length;
+        let snapshot_every = flags.snapshot_every;
+        let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
+        fs::create_dir_all(dir).map_err(|e| at(&e))?;
+        disk::watch(
+            dir.clone(),
+            flags.snapshots.clone(),
+            flags
+                .min_free_gib
+                .unwrap_or(disk::MIN_FREE_GIB)
+                .saturating_mul(1 << 30),
+        );
+        let (store, fresh) = open_store(&chain, flags, dir, expected, &followed, genesis_time_secs)
+            .map_err(|e| at(&e))?;
+        store
+            .check_committee(&followed, fresh)
+            .map_err(|e| at(&e))?;
+        chain.epochs = Registry::with_params(genesis, params, Some(dir)).map_err(|e| at(&e))?;
+        let resumed = chain.resume(&*store).map_err(|e| at(&e))?;
+        #[cfg(not(feature = "pq"))]
+        seth_executor::require_classical_state(chain.state.view()).map_err(|e| e.to_string())?;
+        chain.saved_rows = Arc::new(Mutex::new(chain.state.base().cloned()));
+        chain.record_epochs().map_err(|e| at(&e))?;
+        chain.saved_checked = chain.checked;
+        chain.epochs.check(chain.checked + 1).map_err(|e| at(&e))?;
+        chain
+            .epochs
+            .reach(chain.next - 1, chain.checked + 1)
+            .map_err(|e| at(&e))?;
+        if let Some((dir, chain_id)) = flags.snapshots.as_ref().zip(snapshot_chain_id) {
+            let producer = snapshot::Producer::new(
+                dir.clone(),
+                chain_id,
+                snapshot_every,
+                (first_road, epoch_length),
+            );
+            chain.snapshots = Some(producer.map_err(|e| format!("{}: {e}", dir.display()))?);
+        }
+        if let Some(dir) = &flags.state_sync_snapshots {
+            let producer =
+                state_sync::Producer::new(dir.clone(), snapshot_every, (first_road, epoch_length));
+            chain.state_sync = Some(producer.map_err(|e| format!("{}: {e}", dir.display()))?);
+        }
+        let store: Arc<dyn Store> = Arc::from(store);
+        if chain.history > 0 {
+            let recorder = Arc::new(Recorder::spawn(store.clone(), !flags.serving));
+            let _ = METRICS.recorder.set(Arc::downgrade(&recorder));
+            chain.recorder = Some(recorder);
+        }
+        chain.store = Some(store);
+        resumed
+    } else {
+        false
+    };
+    if resumed {
+        check_alloc_resume(&chain.state, &alloc, chain.next)?;
+    } else {
+        check_alloc_start(&alloc, chain.next)?;
+    }
+    Ok(chain)
+}
+
+/// Choose the restore source before opening the on-disk epoch registry.
+/// A snapshot may have to prove its epochs starting from genesis.
+fn open_store(
+    chain: &Chain,
+    flags: &Flags,
+    dir: &Path,
+    expected: import::ChainParams,
+    followed: &[u8],
+    genesis_time_secs: Option<u64>,
+) -> storage::Result<(Box<dyn Store>, bool)> {
+    let backend = flags.backend;
+    let retention = flags.retention;
+    let app_hash = flags.app_hash;
+    let dump = flags.dump.as_deref().zip(app_hash);
+    match &flags.restore {
+        Some(path) if state_sync::is_snapshot_dir(path) => {
+            let anchor = match app_hash {
+                Some(h) => seth_state_sync::TrustAnchor::AppHash(h),
+                None => seth_state_sync::TrustAnchor::EpochRegistry {
+                    epochs: chain.epochs.snapshot_epochs(),
+                    source: seth_state_sync::AnchorSource::Genesis {
+                        genesis_time_secs: genesis_time_secs.unwrap_or(0),
+                    },
+                },
+            };
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            state_sync::open_dir(
+                backend,
+                dir,
+                retention,
+                path,
+                &anchor,
+                now_secs,
+                chain.network.evm.chain_id,
+                expected,
+                followed,
+                &seth_state_sync::Params::PROTOCOL,
+            )
+        }
+        Some(path) => {
+            let source: Box<dyn Read> = if path.as_os_str() == "-" {
+                Box::new(std::io::stdin().lock())
+            } else {
+                Box::new(OpenOnRead {
+                    path: path.clone(),
+                    file: None,
+                })
+            };
+            let epochs = Ahead(&chain.epochs);
+            snapshot::open(backend, dir, retention, source, &epochs, expected, followed)
+        }
+        None => import::open(backend, dir, retention, dump, expected, followed),
+    }
+}
+
+struct Services {
+    rpc: Arc<Rpc<Chain>>,
+    member: Option<JoinHandle<String>>,
+    actors: JoinSet<String>,
+}
+
+async fn start_services(
+    mut chain: Chain,
+    flags: &Flags,
+    validator: Option<validator::Options>,
+    peers: &[Peer],
+    seed: [u8; 32],
+) -> std::result::Result<Services, String> {
+    // Re-vote for the restored, unchecked suffix before exposing the RPC.
+    let mut member = None;
+    if let (Some(opts), Some(dir)) = (&validator, &flags.data) {
+        let epochs = Arc::new(chain.epochs.clone());
+        let dir = dir.join("validator");
+        let (node, running) = validator::start(opts, &dir, seed, epochs, chain.next, peers).await?;
+        let _ = METRICS.validator.set(node.clone());
+        chain.validator = Some(node);
+        chain.vote_unchecked();
+        member = Some(running);
+    }
+    METRICS.next_road.store(chain.next, Relaxed);
+    METRICS.checked_road.store(chain.checked, Relaxed);
+    // Tasks that run until the process stops; any of them ending stops it.
+    let mut actors = JoinSet::new();
+    if let Some(addr) = &flags.metrics {
+        let listener = TcpListener::bind(addr).await;
+        let listener = listener.map_err(|e| format!("metrics on {addr}: {e}"))?;
+        let serving = tokio::spawn(metrics::serve(listener, KEEP / 2, flags.cpu_profile));
+        actors.spawn(ended("the metrics server", serving));
+    }
+    let rpc = match &flags.forward {
+        Some(url) => Rpc::forwarding(chain, url)?,
+        None => Rpc::new(chain),
+    };
+    rpc.hold_receipts(flags.receipts_mib.saturating_mul(1 << 20));
+    if let Some(addr) = flags.rpc_addr {
+        let (addr, server) = seth_rpc::serve(rpc.clone(), addr)
+            .await
+            .map_err(|e| format!("rpc on {addr}: {e}"))?;
+        info!(%addr, "serving rpc over http and ws");
+        actors.spawn(async move {
+            server.stopped().await;
+            "the rpc server stopped".to_string()
+        });
+    }
+    Ok(Services {
+        rpc,
+        member,
+        actors,
+    })
+}
+
+async fn follow_peers(
+    rpc: &Rpc<Chain>,
+    peers: &[Peer],
+    seed: &[u8; 32],
+    data: Option<&Path>,
+) -> std::result::Result<(), String> {
+    let mut skips = Skips::new(peers.len());
+    for (i, peer) in peers.iter().enumerate().cycle() {
+        let halt = follow(rpc, peer, peers, seed).await;
+        METRICS.peers.store(0, Relaxed);
+        if let Some(road) = skips.note(i, &halt) {
+            if METRICS.unserved_road.swap(road, Relaxed) != road {
+                error!(road, "no validator serves the next road any more");
+            }
+        }
+        match halt {
+            Halt::Fatal(why) => return Err(why),
+            Halt::Upgrade { plan, block } => return Err(halt_for_upgrade(data, &plan, block)),
+            Halt::Peer(e) | Halt::Unreachable(e) => {
+                METRICS.peer_switches.fetch_add(1, Relaxed);
+                warn!(peer = %peer.address, error = %e, "trying the next validator");
+            }
+        }
+        tokio::time::sleep(RECONNECT).await;
+    }
+    unreachable!("peers is not empty")
+}
+
+async fn run_until_stopped(
+    services: Services,
+    peers: &[Peer],
+    seed: &[u8; 32],
+    data: Option<&Path>,
+) -> std::result::Result<(), String> {
+    let Services {
+        rpc,
+        member,
+        mut actors,
+    } = services;
+    let mut terminate = signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM: {e}"))?;
+    let following = follow_peers(&rpc, peers, seed, data);
+    tokio::pin!(following);
+    // Stopping between roads, once a running save is done, closes the
+    // databases cleanly, so the next start need not check them.
+    let member_stopped = async {
+        match member {
+            Some(running) => running.await.unwrap_or_else(|e| format!("validator: {e}")),
+            None => std::future::pending().await,
+        }
+    };
+    // A signal requests a final save. A failed service only drains outstanding work.
+    let stopped = tokio::select! {
+        halted = &mut following => return after_saving(&rpc, halted).await,
+        why = member_stopped => Err(why),
+        Some(why) = actors.join_next() => Err(why.unwrap_or_else(|e| e.to_string())),
+        _ = terminate.recv() => Ok(()),
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    };
+    // A stop during the save before a halt lets the halt end the run, so
+    // that it is still reported.
+    if rpc.chain().save_before_halt {
+        info!("stopping once the save before the halt is done");
+        return after_saving(&rpc, following.await).await;
+    }
+    info!(road = rpc.chain().next, "stopping");
+    let deadline = Instant::now() + STOP_SAVE_WITHIN;
+    let done = save_for_stop(&rpc, stopped.is_ok(), deadline).await;
+    stop_outcome(stopped, done)
+}

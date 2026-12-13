@@ -16,6 +16,7 @@ pub struct NativeCall<'a> {
     pub value: U256,
     pub read_only: bool,
     pub delegate_call: bool,
+    pub call_code: bool,
     pub input: &'a [u8],
     /// Whether this is the outermost call of a SIP-5 transaction addressed to
     /// the registry, whose bytes are `input`.

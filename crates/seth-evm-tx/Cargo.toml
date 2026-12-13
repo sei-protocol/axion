@@ -8,6 +8,7 @@ license.workspace = true
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
+once_cell = "1.21"
 seth-sip5 = { path = "../seth-sip5" }
 
 [dev-dependencies]

@@ -535,7 +535,7 @@ mod tests {
     #[test]
     fn reads_repeated_and_folded_names_as_go_does() {
         let file =
-            br#"{"EVM_CHAIN_ID":7,"evm_alloc":{"0x00000000000000000000000000000000000000a1":"0x1"},
+            br#"{"EVM_CHAIN_ID":7,"evm_alloc":{"0x00000000000000000000000000000000000000a3":"0x1"},
             "evm_alloc":null,"Evm_Alloc":{"0x00000000000000000000000000000000000000A1":"0x2",
             "0x00000000000000000000000000000000000000a2":"0x3"},"evm_chain_id":null}"#;
         let (chain_id, alloc) = evm_genesis(file, 1).unwrap();

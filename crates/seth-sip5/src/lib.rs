@@ -13,7 +13,8 @@ pub mod tx;
 use alloy_primitives::{address, keccak256, Address};
 
 pub use seth_pq::account::{
-    lengths, scheme, Scheme, MAX_SIGNATURE, ML_DSA_87, RETIRED, SCHEMES, SLH_DSA_SHAKE_192F,
+    lengths, scheme, Scheme, MAX_SIGNATURE, ML_DSA_65, ML_DSA_87, RETIRED, SCHEMES,
+    SLH_DSA_SHAKE_192F,
 };
 
 pub const PQ_AUTH_TX_TYPE: u8 = 0x70;
@@ -26,6 +27,8 @@ pub const PQ_BATCH_TX_TYPE: u8 = 0x73;
 /// PIN: the type of the message a batch's signature covers, and of the list
 /// of a batch's transactions that a sender submits whole.
 pub const PQ_BATCH_TYPE: u8 = 0x74;
+/// Relayed transactions decode but cannot yet be authorized.
+pub const PQ_RELAY_TX_TYPE: u8 = 0x75;
 /// PIN: the most transactions one signature authorizes.
 pub const MAX_BATCH: u16 = 256;
 

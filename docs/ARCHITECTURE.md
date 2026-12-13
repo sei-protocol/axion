@@ -49,7 +49,7 @@ Bulk work runs at nice 19 so consensus and networking get the CPU first (`priori
 3. Road. Autobahn consensus (`consensus.rs`) finalises a road: a CommitQC over a range of lane blocks. The road holds the transactions of those lane blocks.
 4. Decode. The follower decodes and recovers senders of up to 4 roads ahead on the `recover-*` pool.
 5. Execute. `seth-giga/src/block.rs` orders the road by SIP-6 (`seth-ordering`) and runs it on Block-STM (or `Sequential` with `--sequential`). Writes stay staged.
-6. Seal. While road N+1 executes on the staged state of N, the `seal-*` pool computes N's state hash (LtHash), receipt hash and AppHash. The AppHash covers chain ID, height, block hash, state hash, BUD hash, receipt hash and the previous AppHash. `seth-follow` runs the giga-testnet-0 compatibility mode, which hashes it in sei-chain's format; `crates/seth-giga/src/lib.rs` lists each deviation from the specification.
+6. Seal. While road N+1 executes on the staged state of N, the `seal-*` pool computes N's state hash (LtHash), receipt hash and AppHash. The AppHash covers chain ID, height, block hash, state hash, BUD hash, receipt hash and the previous AppHash. `seth-follow` runs the sei-chain compatibility mode, which hashes it in sei-chain's format; `crates/seth-giga/src/lib.rs` lists each deviation from the specification.
 7. Apply and vote. The follower applies the staged writes. A member signs an app vote once the road is durable (`seth-validator/src/app.rs`). A quorum of matching votes is the road's AppQC.
 8. Check. The follower checks each AppQC against its own AppHash and stops at the first mismatch. It queues up to 64 AppQCs ahead of execution and keeps the hashes of the last 4,096 roads for AppQCs that arrive late.
 9. Receipts. The recorder writes transactions, receipts and logs to the history database. RPC readers see the new head when the road is announced.
@@ -101,6 +101,8 @@ Seth's validators hold up to 4096 MiB of served roads by default, and its follow
 
 At the [limits](#limits), Seth's validators include more than seid's on transfer-noop and CLOB zipfian, and the two match on transfer. On ERC20, Seth's validators hold 146k to 153k, while seid falls from 125k as its RPC node's volume fills, so that comparison may be storage-bound. Seth's follower falls behind first.
 
+The [40-validator PQ benchmarks](#40-validator-pq-benchmarks) ran on Seth [`152a8e27`](https://github.com/sei-protocol/seth/commit/152a8e27001a9b92cab61fb5ff0b93be5ccece10) with different hardware, load and pass criteria, and did not run seid. They do not replace the four-validator comparison.
+
 ## Measurements
 
 ### Parity
@@ -108,7 +110,7 @@ At the [limits](#limits), Seth's validators include more than seid's on transfer
 Seth `dd80706b` against sei-chain `014c57c08d5a`, with the `specs` vectors at `d5bd24c4` (the CI pin):
 
 ```sh
-GOTOOLCHAIN=go1.27.4 SPECS_DIR=../specs parity/run.sh ../sei-chain
+GOTOOLCHAIN=go1.27.5 SPECS_DIR=../specs parity/run.sh ../sei-chain
 ```
 
 Result: 543 cases, 0 differences, for both the sequential and the Block-STM engine; the staking-call parity test passes. The cases are 500 generated with seed 1 and the 43 cases of `vectors/03-evm-only-execution.json`. Each case compares block validity, gas, every receipt field and the full post-state.
@@ -122,7 +124,7 @@ go run ./cmd/offline-inputs -kind transfer -senders 20000 -out ceil/transfer    
 cargo run --release -p seth-giga --example ceiling -- ceil/transfer,ceil/erc20-transfer,ceil/clob 2000 8
 ```
 
-Nine rounds, 2,000 transactions a road, 8 threads, Block-STM:
+Seth [`dd80706b`](https://github.com/sei-protocol/seth/commit/dd80706b02fbfe424732cec6af3ed95d715e4d58): nine rounds, 2,000 transactions a road, 8 threads, Block-STM:
 
 | Workload | Gas/tx | Median tx/s | Range |
 | --- | --- | --- | --- |
@@ -222,3 +224,55 @@ Disk growth per phase is `kubelet_volume_stats_used_bytes` per volume, from the 
 | ERC20 (seid: 125k step only) | 7.14 GB/min, 999 B/tx | about 0 | 11.70 GB/min, 1,557 B/tx | -1.3 to 5.9 GB/min, with pruning cycles |
 
 Seth prunes its validators' stores, so they stayed between 35 and 43 GB after transfer-noop. Its follower keeps all history and reached 623 GB of 1.5 TB. seid's RPC node stopped with `no space left on device` at 487 GB on a 500 GiB volume: 331 GB of receipts, 95 GB of FlatKV and 52 GB of block store.
+
+### 40-validator PQ benchmarks
+
+All results in this subsection were measured on Seth [`152a8e27`](https://github.com/sei-protocol/seth/commit/152a8e27001a9b92cab61fb5ff0b93be5ccece10), a build of the [PQ stack](https://github.com/sei-protocol/seth/pull/370) and the changes stacked on top of it, not `main`. See the [raw benchmark data](https://github.com/sei-protocol/seth/tree/de99b70f2438e0034f9b485e97015e6c615a31fe/pq40/raw) at [`de99b70f`](https://github.com/sei-protocol/seth/commit/de99b70f2438e0034f9b485e97015e6c615a31fe).
+
+| Item | Value |
+| --- | --- |
+| Hardware and topology | One Harbor cluster, one 32-vCPU c7i.8xlarge per validator, 40 validators plus one follower |
+| Transport | Two-connection TLS in every cell |
+| Signatures | Both classical configurations use secp256k1 for accounts and Ed25519 for the committee. The singles, both batched configurations and the less concentrated mix use ML-DSA-65 for both accounts and committee |
+| Load | Classical: four loaders with 8,000 accounts each, or one with 4,000. ML-DSA-65: one loader with 4,000 accounts except in the less concentrated mix |
+| Pass rule | All three 120 s repeats must include at least 99% of offered transactions, have p99 below 2 s, agree on block hash and state root on all 41 nodes at a common height (not a full AppHash check), and have follower lag grow by no more than 5 blocks |
+| Latency | Transaction creation to inclusion in a block on the follower. With multiple loaders, use the worst loader's p99 per repeat |
+
+The knee is the highest passing offered rate, in tx/s. Parentheses show the median repeat's p99.
+
+| Workload | Classical, four loaders | Classical, one loader | ML-DSA-65 singles | ML-DSA-65, 80% batched | ML-DSA-65, 98% batched |
+| --- | --- | --- | --- | --- | --- |
+| No-op | 112k (1.12 s) | 90k (0.84 s), loader-bound | 22k (0.63 s) | 80k (0.81 s) | 175k (1.13 s) |
+| Native transfer | 125k (1.46 s) | 90k (0.94 s), loader-bound | 26k (0.69 s) | 80k (0.99 s) | 138k (1.14 s) |
+| ERC20 | 72k (0.75 s) | 85k (1.03 s) | 26k (0.75 s) | 80k (1.02 s) | 100k (1.06 s) |
+| CLOB | 58k (1.04 s) | 80k (1.28 s) | 26k (0.80 s) | 44k (1.04 s) | 44k (0.91 s) |
+
+Batching senders send 500 tx/s and sign every 100 ms (50 transactions per signature). The 80% and 98% shares are of offered transactions; the planned ratios are 4.63 and 25.25 transactions per signature, respectively. The measured ratios at the knees match at this precision except at 98% for native transfer (25.23 at 138k) and CLOB (25.14 at 44k).
+
+In the less concentrated mix, four loaders offer 80% of their traffic from senders at 40 tx/s signing every 500 ms (4.17 transactions per signature planned and measured).
+
+- No-op: 68k knee (p99 1.04 to 1.20 s); 72k failed on p99 (2.29 s). At 80k, two of three repeats passed and one hit the road-fetch stall.
+- Native transfer: the [completed search](https://github.com/sei-protocol/seth/blob/de99b70f2438e0034f9b485e97015e6c615a31fe/pq40/raw/bm4-transfer/state.json) found an 80k knee and a first failure at 85k. All three 80k repeats passed (79.5k to 79.7k tx/s included, p99 1.16 to 1.29 s). At 85k, two passed and one stalled (39.0k tx/s included); 90k also stalled (30.0k tx/s included).
+
+No-op resource use at the knees, from one passing repeat each. Socket writes and core counts are summed over all 40 validators.
+
+| Measurement | Classical, four loaders | ML-DSA-65 singles | ML-DSA-65, 80% batched | ML-DSA-65, 98% batched | Less concentrated mix |
+| --- | --- | --- | --- | --- | --- |
+| Transaction bytes | 110 | 3,381 | 790 | 207 | 869 |
+| Peer socket writes per included transaction | 7.4 kB | 197 kB | 48 kB | 16 kB | 54 kB |
+| Validator cores | 399 | 180 | 302 | 476 | 241 |
+| Account-signature verification cores | 160 | 57 | 44 | 18 | 41 |
+
+Committee signing and verification used about 0.15 cores per validator in each PQ cell. The [run findings](https://github.com/sei-protocol/seth/blob/de99b70f2438e0034f9b485e97015e6c615a31fe/pq40/findings.md) describe a road-fetch stall when executors read from a fixed peer: in `bm4-noop-c1`, 25 of 40 waited on `v-1`, leaving fewer than the 27 needed for an AppQC. Runs also hit the limit of 1,000 pending transactions per sender, and validators [ran out of memory at 48k unbatched transfers](https://github.com/sei-protocol/seth/blob/de99b70f2438e0034f9b485e97015e6c615a31fe/pq40/raw/unb-transfer/state.json).
+
+### 25-validator transport comparison
+
+No-op load in Harbor, with one 32-vCPU c7i.8xlarge per validator. Bandwidth is writes to peer sockets after framing on the first validator; CPU is summed over validators. See the [transport report](https://github.com/sei-protocol/seth/blob/8a4d9c41c520b16d662fa18d53837155f02c7907/pq-transport.md) and [raw 25-validator runs](https://github.com/sei-protocol/seth/tree/8a4d9c41c520b16d662fa18d53837155f02c7907/pq-transport/raw/harbor/pq25) at [`8a4d9c41`](https://github.com/sei-protocol/seth/commit/8a4d9c41c520b16d662fa18d53837155f02c7907).
+
+The Ed25519 SecretConnection and TLS runs do not isolate the effect of transport. The TLS run used the newer CNSA-only TLS profile, and its build changed the load generator to submit each sender's transactions in order.
+
+| Account / committee signatures and offered load | Comparison (Seth builds) | First validator's peer-socket writes (MB/s) | Validator cores | Inclusion latency |
+| --- | --- | --- | --- | --- |
+| secp256k1 / Ed25519, 5k tx/s | Cross-build: SecretConnection ([`dbf056d`](https://github.com/sei-protocol/seth/commit/dbf056d23a28a457524f5ba205f1687438571277)) to TLS ([`852c000`](https://github.com/sei-protocol/seth/commit/852c0001d604cb827cbeb2fa67df4e8dffc41919)) | 28.1 to 5.0 | | p50 / p99: 213 / 452 ms to 260 / 475 ms |
+| ML-DSA-44 / ML-DSA-65, 2k tx/s | SecretConnection to TLS (both [`dbf056d`](https://github.com/sei-protocol/seth/commit/dbf056d23a28a457524f5ba205f1687438571277)) | 22.9 to 20.3 | 23.6 to 20.0 | |
+| secp256k1 / Ed25519, 5k tx/s | TLS, lane votes to all ([`852c000`](https://github.com/sei-protocol/seth/commit/852c0001d604cb827cbeb2fa67df4e8dffc41919)) to lane votes to owner ([`14c4615`](https://github.com/sei-protocol/seth/commit/14c46158ffe08090e81cf6ffee34e4567e44a5df)) | 5.0 to 2.8 | 55.1 to 26.1 | p50: 260 to 267 ms |

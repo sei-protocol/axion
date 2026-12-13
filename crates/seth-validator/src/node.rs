@@ -1169,18 +1169,21 @@ impl Node {
 
     /// Queues a transaction for this member's lane. `executed` and `balance`
     /// are its sender's nonce and balance in the state that executed the
-    /// roads below `next`.
+    /// roads below `next`, and `replaces` whether SIP-5 is active in it, which
+    /// lets a transaction replace queued ones.
     pub fn submit(
         &self,
         tx: Tx,
         executed: u64,
         balance: U256,
         next: u64,
+        replaces: bool,
     ) -> std::result::Result<(), Refused> {
         let mut mempool = self.lock_mempool();
         if mempool.stale(next) {
             return Err(Refused::Stale);
         }
+        mempool.set_replaces(replaces);
         mempool.insert(tx, executed, balance)
     }
 
@@ -1192,11 +1195,13 @@ impl Node {
         executed: u64,
         balance: U256,
         next: u64,
+        replaces: bool,
     ) -> std::result::Result<(), Refused> {
         let mut mempool = self.lock_mempool();
         if mempool.stale(next) {
             return Err(Refused::Stale);
         }
+        mempool.set_replaces(replaces);
         mempool.insert_batch(txs, executed, balance)
     }
 
@@ -3070,9 +3075,9 @@ mod tests {
                     gas_wanted: 21_000,
                     gas_estimated: 21_000,
                     cost: [0; 32],
-                    batch: Default::default(),
+                    ..Default::default()
                 };
-                let _ = node.submit(tx, 0, U256::ZERO, 0);
+                let _ = node.submit(tx, 0, U256::ZERO, 0, false);
                 tokio::time::sleep(every).await;
             }
         })
@@ -3395,9 +3400,9 @@ mod tests {
             gas_wanted: 21_000,
             gas_estimated: 21_000,
             cost: [0; 32],
-            batch: Default::default(),
+            ..Default::default()
         };
-        assert!(n.submit(tx, 0, U256::ZERO, 0).is_ok());
+        assert!(n.submit(tx, 0, U256::ZERO, 0, false).is_ok());
         let block = tokio::time::timeout(Duration::from_secs(10), waiting)
             .await
             .expect("the waiter wakes")
@@ -3420,9 +3425,9 @@ mod tests {
             gas_wanted: 21_000,
             gas_estimated: 21_000,
             cost: [0; 32],
-            batch: Default::default(),
+            ..Default::default()
         };
-        assert!(up[0].0.submit(tx, 0, U256::ZERO, 0).is_ok());
+        assert!(up[0].0.submit(tx, 0, U256::ZERO, 0, false).is_ok());
         let lane = up[0].0.key;
         let stats = up[0].0.stats();
         for (n, _) in &up {
@@ -3457,9 +3462,9 @@ mod tests {
                     gas_wanted: 21_000,
                     gas_estimated: 21_000,
                     cost: [0; 32],
-                    batch: Default::default(),
+                    ..Default::default()
                 };
-                assert!(n.submit(tx, 0, U256::ZERO, 0).is_ok());
+                assert!(n.submit(tx, 0, U256::ZERO, 0, false).is_ok());
             }
             for (n, _) in &up {
                 let mut next = 0;
@@ -5032,7 +5037,7 @@ mod tests {
             gas_wanted: 21_000,
             gas_estimated: 21_000,
             cost: [0; 32],
-            batch: Default::default(),
+            ..Default::default()
         };
         n.lock_mempool().insert(tx, 0, U256::ZERO).unwrap();
         n.lock_mempool().seal(SystemTime::now());
@@ -5128,10 +5133,10 @@ mod tests {
                 gas_wanted: 21_000,
                 gas_estimated: 21_000,
                 cost: [0; 32],
-                batch: Default::default(),
+                ..Default::default()
             };
             node.evm_shard(&[1; 20]);
-            let submitted = node.submit(tx, 0, U256::ZERO, 0);
+            let submitted = node.submit(tx, 0, U256::ZERO, 0, false);
             let _ = done.send((submitted, node.pending_nonce(&[1; 20], 0, 0)));
         });
         let admitted = admitted.recv_timeout(Duration::from_secs(10));

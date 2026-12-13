@@ -13,7 +13,7 @@ use seth_blockstm::{BlockStm, Interpreter};
 use seth_engine::{Engine, Evm2Sequential, Sequential};
 use seth_executor::{
     execute_block_over, BlockError, BlockOutput, ChainSpec, FlatState, InvalidTx, NoNatives,
-    Refusal, Rejection, SpecId,
+    Planned, Refusal, Rejection, SpecId,
 };
 use seth_pq::account::Key;
 use seth_sip5::{
@@ -1349,6 +1349,83 @@ fn one_signature_authorizes_a_whole_batch_and_nothing_less() {
     }
 }
 
+fn plan_cut(chain: &Chain, raw: &[Vec<u8>]) -> Planned {
+    let spec = ChainSpec {
+        chain_id: CHAIN_ID,
+        spec: SpecId::AMSTERDAM,
+        h_batch: Some(0),
+    };
+    let context = BlockContext {
+        number: chain.height,
+        timestamp: 1,
+        time_nanos: 1_000_000_000,
+        gas_limit: 60_000_000,
+        chain_id: CHAIN_ID,
+        coinbase: [0xd2; 20],
+        base_fee: U256::from(7).to_be_bytes(),
+        prevrandao: [1; 32],
+        parent_hash: [2; 32],
+        epoch: None,
+        closing_epoch: None,
+    };
+    let decoded = seth_executor::decode_block(raw, &spec).unwrap();
+    seth_executor::plan_cut(
+        &Sequential,
+        &NoNatives,
+        chain.state.view(),
+        &|_| None,
+        &context,
+        decoded,
+        &spec,
+    )
+    .unwrap()
+    .0
+}
+
+#[test]
+fn a_cut_executes_only_complete_replacements() {
+    let mut chain = Chain::new();
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (me, other) = (address(&owner), address(&classical(2)));
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    let batch = |tips: &[u128]| {
+        let mut txs = pq_batch(me, &key, 1, tips.len() as u64, other);
+        for (tx, &tip) in txs.iter_mut().zip(tips) {
+            tx.fees.max_priority_fee_per_gas = tip;
+            tx.fees.max_fee_per_gas = 11;
+        }
+        assert!(tx::sign_batch(&mut txs, |message| key.sign(message.as_slice())));
+        txs.iter().map(PqAuthTx::encode).collect::<Vec<_>>()
+    };
+    let old = batch(&[1, 0, 1, 0]);
+    let mixed = batch(&[0, 1, 0, 1]);
+    for pair in [
+        [old.as_slice(), mixed.as_slice()],
+        [mixed.as_slice(), old.as_slice()],
+    ] {
+        let output = plan_cut(&chain, &pair.concat());
+        assert!(output.receipts.is_empty());
+        assert_eq!(output.rejected.len(), 4);
+    }
+    // A shorter replacement leaves a tail that must cost nothing.
+    for replacement in [batch(&[2; 4]), batch(&[2; 2])] {
+        let alone = plan_cut(&chain, &replacement);
+        assert_eq!(alone.receipts.len(), replacement.len());
+        for pair in [
+            [old.as_slice(), replacement.as_slice()],
+            [replacement.as_slice(), old.as_slice()],
+        ] {
+            let output = plan_cut(&chain, &pair.concat());
+            assert_eq!(output.receipts, alone.receipts);
+            assert_eq!(output.writes, alone.writes);
+            assert_eq!(output.rejected.len(), old.len() - replacement.len());
+        }
+    }
+}
+
 #[test]
 fn a_member_that_names_another_batch_does_not_spoil_this_one() {
     let mut chain = Chain::new();
@@ -1388,38 +1465,7 @@ fn a_cut_orders_authorized_candidates_and_keeps_original_positions() {
         chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
         Ran::Ok
     );
-    let spec = ChainSpec {
-        chain_id: CHAIN_ID,
-        spec: SpecId::AMSTERDAM,
-        h_batch: Some(0),
-    };
-    let context = BlockContext {
-        number: chain.height,
-        timestamp: 1,
-        time_nanos: 1_000_000_000,
-        gas_limit: 60_000_000,
-        chain_id: CHAIN_ID,
-        coinbase: [0xd2; 20],
-        base_fee: U256::from(7).to_be_bytes(),
-        prevrandao: [1; 32],
-        parent_hash: [2; 32],
-        epoch: None,
-        closing_epoch: None,
-    };
-    let plan = |raw: &[Vec<u8>]| {
-        let decoded = seth_executor::decode_block(raw, &spec).unwrap();
-        seth_executor::plan_cut(
-            &Sequential,
-            &NoNatives,
-            chain.state.view(),
-            &|_| None,
-            &context,
-            decoded,
-            &spec,
-        )
-        .unwrap()
-        .0
-    };
+    let plan = |raw: &[Vec<u8>]| plan_cut(&chain, raw);
     let single = pq_transfer(me, &key, None, 1, other);
     let Tx::Auth(mut alternative) = Tx::decode(&single).unwrap() else {
         unreachable!()

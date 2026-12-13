@@ -834,6 +834,7 @@ mod tests {
             let tx = seth_sip5::tx::PqAuthTx {
                 hash_id: seth_sip5::tx::KECCAK_256,
                 leaves: Bytes::from(vec![0; 64]),
+                relay: None,
                 fees: seth_sip5::tx::Fees {
                     chain_id: 1,
                     nonce: 1,

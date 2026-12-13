@@ -32,6 +32,7 @@ fn txs(key: &Key, count: u64) -> Vec<PqAuthTx> {
             batch: None,
             hash_id: seth_sip5::tx::KECCAK_256,
             leaves: Bytes::new(),
+            relay: None,
             classical_signature: Bytes::new(),
             pq_signature: Bytes::new(),
         })

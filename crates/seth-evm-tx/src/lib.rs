@@ -3,6 +3,7 @@
 
 use std::borrow::Borrow;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::Instant;
 
 use alloy_consensus::{
@@ -15,6 +16,7 @@ use alloy_eips::{
     eip7702::{Authorization as Eip7702Authorization, SignedAuthorization},
 };
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
+use once_cell::sync::OnceCell;
 use seth_sip5::{
     auth,
     mode::Mode,
@@ -221,6 +223,9 @@ pub fn check<'a, E>(
         return Ok(Err("unsupported message hash"));
     }
     let (alg, message, classical, signature) = match pq {
+        PqTx::Auth(tx) if tx.relay.is_some() => {
+            return Ok(Err("relayed transactions are not active"));
+        }
         PqTx::Auth(tx) if tx.batch.is_some() => {
             return Ok(Err("batched transaction outside its whole batch"));
         }
@@ -279,7 +284,15 @@ const TUPLE_SIGNATURE: &str = "an authorization's signature does not verify";
 #[derive(Clone)]
 struct Member<'a> {
     auth_bytes: u64,
-    tuples: Option<std::sync::Arc<[Tuple<'a>]>>,
+    tuples: Option<Arc<MemberTuples<'a>>>,
+}
+
+/// One member in one cut. Only an authorized signer starts these checks.
+/// A failed state read aborts the cut and is not a signature verdict.
+#[derive(Default)]
+struct MemberTuples<'a> {
+    entries: Vec<Tuple<'a>>,
+    verdict: OnceCell<Result<(), &'static str>>,
 }
 
 fn member_checks<'a, E>(
@@ -314,7 +327,12 @@ fn member_checks<'a, E>(
     }
     Ok(Ok(Member {
         auth_bytes: tx.auth_bytes(),
-        tuples: (!signed.is_empty()).then(|| signed.into()),
+        tuples: (!signed.is_empty()).then(|| {
+            Arc::new(MemberTuples {
+                entries: signed,
+                verdict: OnceCell::new(),
+            })
+        }),
     }))
 }
 
@@ -364,7 +382,7 @@ pub struct Checked<'a> {
     mode: Mode,
     /// `None` for a classical transaction, which the decoder verified.
     signed: Option<Signed5<'a>>,
-    tuples: Vec<std::sync::Arc<[Tuple<'a>]>>,
+    tuples: Vec<Arc<MemberTuples<'a>>>,
     auth_bytes: u64,
 }
 
@@ -376,7 +394,7 @@ impl Checked<'_> {
     }
 
     /// Whether every signature verifies, reading the origin's key through
-    /// `slot`.
+    /// `slot`. Use the same block-start registry and height as in [`check`].
     pub fn verify<E>(
         &self,
         params: &Params,
@@ -406,7 +424,34 @@ impl Checked<'_> {
         if !authorized {
             return Ok(Err(UNSIGNED));
         }
-        for entry in self.tuples.iter().flat_map(|list| list.iter()) {
+        for member in &self.tuples {
+            if let Err(why) = member.verify(params, height, &mut slot)? {
+                return Ok(Err(why));
+            }
+        }
+        Ok(Ok(()))
+    }
+}
+
+impl MemberTuples<'_> {
+    fn verify<E>(
+        &self,
+        params: &Params,
+        height: u64,
+        slot: impl FnMut(U256) -> Result<U256, E>,
+    ) -> Result<Result<(), &'static str>, E> {
+        self.verdict
+            .get_or_try_init(|| self.check(params, height, slot))
+            .copied()
+    }
+
+    fn check<E>(
+        &self,
+        params: &Params,
+        height: u64,
+        mut slot: impl FnMut(U256) -> Result<U256, E>,
+    ) -> Result<Result<(), &'static str>, E> {
+        for entry in &self.entries {
             let (tuple, binding) = match entry {
                 Tuple::Pq(tuple, binding) => (tuple, binding),
                 Tuple::Classical(tuple) => {
@@ -421,8 +466,6 @@ impl Checked<'_> {
                 }
             };
             let key = binding.key(tuple.authority, &mut slot)?;
-            // Keyed by the signature itself: two tuples of one transaction
-            // may differ in nothing else.
             let verifies = key.is_some_and(|key| {
                 auth::verify(binding.alg, &key, &tuple.message(), &tuple.pq_signature)
             });
@@ -629,7 +672,10 @@ fn check_batch<'a, E, T: Borrow<DecodedTx>>(
 fn is_pq(raw: &[u8]) -> bool {
     matches!(
         raw.first(),
-        Some(&(seth_sip5::PQ_AUTH_TX_TYPE..=seth_sip5::PQ_BATCH_TX_TYPE))
+        Some(
+            &(seth_sip5::PQ_AUTH_TX_TYPE
+                ..=seth_sip5::PQ_BATCH_TX_TYPE | seth_sip5::PQ_RELAY_TX_TYPE)
+        )
     )
 }
 
@@ -854,8 +900,7 @@ impl DecodedTx {
     /// The EIP-2718 transaction type byte (0 for legacy).
     pub fn tx_type(&self) -> u8 {
         match self.pq.as_deref() {
-            Some(PqTx::Auth(auth)) if auth.batch.is_some() => seth_sip5::PQ_BATCH_TX_TYPE,
-            Some(PqTx::Auth(_)) => seth_sip5::PQ_AUTH_TX_TYPE,
+            Some(PqTx::Auth(auth)) => auth.ty(),
             Some(PqTx::SetKey(_)) => seth_sip5::SET_PQ_KEY_TX_TYPE,
             Some(PqTx::Create(_)) => seth_sip5::CREATE_PQ_ACCOUNT_TX_TYPE,
             None => self.evm_type(),
@@ -1102,6 +1147,40 @@ mod tests {
         assert_eq!(decoded.chain_id(), Some(CHAIN_ID));
         assert!(decoded.is_protected());
         assert_eq!(check_chain_id(&decoded, CHAIN_ID), Ok(()));
+    }
+
+    #[test]
+    fn leaders_share_one_tuple_verdict_per_member_and_cut() {
+        let tuple = Authorization {
+            chain_id: U256::from(CHAIN_ID),
+            address: Address::ZERO,
+            nonce: 0,
+        };
+        let signature = ecdsa(&key(5), tuple.signature_hash());
+        let tuple = tuple.into_signed(signature);
+        let params = Params::genesis(0, 10);
+        for (height, expected) in [(9, Ok(())), (10, Err(CLASSICAL_TUPLE))] {
+            let member = Arc::new(MemberTuples {
+                entries: vec![Tuple::Classical(&tuple)],
+                ..Default::default()
+            });
+            assert_eq!(member.verify(&params, height, |_| Err("read")), Err("read"));
+            let reads = AtomicU64::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    let member = Arc::clone(&member);
+                    let (params, reads) = (&params, &reads);
+                    scope.spawn(move || {
+                        let verdict = member.verify(params, height, |_| {
+                            reads.fetch_add(1, Relaxed);
+                            Ok::<_, ()>(U256::ZERO)
+                        });
+                        assert_eq!(verdict, Ok(expected));
+                    });
+                }
+            });
+            assert_eq!(reads.load(Relaxed), 1);
+        }
     }
 
     #[test]
@@ -1368,6 +1447,7 @@ mod tests {
         let tx = seth_sip5::tx::PqAuthTx {
             hash_id: seth_sip5::tx::KECCAK_256,
             leaves: Bytes::from(vec![0; 64]),
+            relay: None,
             fees: seth_sip5::tx::Fees {
                 chain_id: CHAIN_ID,
                 nonce: 1,

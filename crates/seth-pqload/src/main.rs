@@ -133,6 +133,7 @@ impl Account {
             batch: None,
             hash_id: seth_sip5::tx::KECCAK_256,
             leaves: Bytes::new(),
+            relay: None,
         };
         Some((key, tx))
     }

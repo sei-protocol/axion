@@ -4678,6 +4678,7 @@ dependencies = [
  "alloy-consensus",
  "alloy-eips",
  "alloy-primitives",
+ "once_cell",
  "seth-sip5",
 ]
 

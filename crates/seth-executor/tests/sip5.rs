@@ -265,6 +265,7 @@ fn pq_transfer(
         batch: None,
         hash_id: tx::KECCAK_256,
         leaves: Bytes::new(),
+        relay: None,
         classical_signature: Bytes::new(),
         pq_signature: Bytes::new(),
     };
@@ -1090,13 +1091,13 @@ fn a_block_verifies_only_the_bytes_it_has_counted() {
 
     // What is refused before any signature is verified spends nothing:
     // another algorithm than the binding's, a batch short of a transaction,
-    // and a whole batch below its sender's nonce, which verified once.
+    // and both a transfer and a whole batch below the sender's nonce.
     let other = pq_transfer(a, &pq(SLH_DSA_SHAKE_192F, 1), None, 1, b);
     let short = encode(&pq_batch(a, &keys[0].1, 1, 3, b)[..2]);
     let spent = encode(&pq_batch(b, &keys[1].1, 2, 2, a));
     assert_eq!(refused(&spent, &chain.block(spent.clone())), [None; 2]);
     let txs = [
-        vec![other],
+        vec![other, lone(1, 1)],
         short,
         spent,
         vec![lone(1, 4), lone(2, 1), lone(0, 1)],
@@ -1107,10 +1108,11 @@ fn a_block_verifies_only_the_bytes_it_has_counted() {
         refused(&txs, &output),
         [
             Some("algorithm is not the binding's"),
+            Some("transaction below its sender's nonce"),
             Some("batched transaction outside its whole batch"),
             Some("batched transaction outside its whole batch"),
-            Some("batched transaction below its sender's nonce"),
-            Some("batched transaction below its sender's nonce"),
+            Some("transaction below its sender's nonce"),
+            Some("transaction below its sender's nonce"),
             None,
             None,
             FULL,

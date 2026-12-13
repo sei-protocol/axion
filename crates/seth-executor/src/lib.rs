@@ -1252,14 +1252,15 @@ fn unauthorized(
             if seth_evm_tx::batch_of(members[0]).is_some() && !batches {
                 return Ok(Err(seth_evm_tx::BEFORE_BATCHES));
             }
-            if seth_evm_tx::batch_len(members) != members.len() {
-                return seth_evm_tx::check(members[0], &params, env.number, slot);
+            let first = members[0];
+            if first.pq.is_some() {
+                let sender = state.account_without_code(Address::from(first.sender))?;
+                if first.nonce() < sender.map_or(0, |account| account.nonce) {
+                    return Ok(Err("transaction below its sender's nonce"));
+                }
             }
-            // A batch whose first nonce is spent is not whole: it cannot be
-            // included again for what its bytes cost a block.
-            let sender = state.account_without_code(Address::from(members[0].sender))?;
-            if members[0].nonce() < sender.map_or(0, |account| account.nonce) {
-                return Ok(Err("batched transaction below its sender's nonce"));
+            if seth_evm_tx::batch_len(members) != members.len() {
+                return seth_evm_tx::check(first, &params, env.number, slot);
             }
             followers.check(members, &params, env.number, slot)
         })
@@ -1559,7 +1560,10 @@ fn validate_decoded(
             },
         ));
     }
-    if !matches!(tx.tx_type(), 0 | 1 | 2 | 4 | 0x70..=0x73) {
+    if !matches!(
+        tx.tx_type(),
+        0 | 1 | 2 | 4 | 0x70..=0x73 | seth_sip5::PQ_RELAY_TX_TYPE
+    ) {
         return Err(unsupported_type(index, &tx));
     }
     Ok(tx)

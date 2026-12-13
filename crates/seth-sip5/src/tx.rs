@@ -13,7 +13,7 @@ use alloy_rlp::{Decodable, Encodable, Header};
 use crate::{
     gas, lengths, AUTH_KIND_BIND, AUTH_KIND_CREATE_POP, AUTH_KIND_POP, AUTH_KIND_TUPLE,
     CREATE_PQ_ACCOUNT_TX_TYPE, MAX_BATCH, MAX_SIGNATURE, PQ_AUTH_TX_TYPE, PQ_BATCH_TX_TYPE,
-    PQ_BATCH_TYPE, SET_PQ_KEY_TX_TYPE,
+    PQ_BATCH_TYPE, PQ_RELAY_TX_TYPE, SET_PQ_KEY_TX_TYPE,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +49,28 @@ pub struct Batch {
     pub count: u16,
 }
 
+/// The five fields of a relayed transaction on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Relay {
+    pub relayer: Address,
+    pub id: u64,
+    pub count: u16,
+    pub index: u16,
+    pub grant: u32,
+}
+
+impl Relay {
+    fn fields(&self) -> [&dyn Encodable; 5] {
+        [
+            &self.relayer,
+            &self.id,
+            &self.count,
+            &self.index,
+            &self.grant,
+        ]
+    }
+}
+
 /// An EIP-7702 authorization that its authority's bound key signs: the
 /// authority is a field, since no key recovers from the signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +104,7 @@ pub struct PqAuthTx {
     /// `Some` for a `PQ_BATCH_TX_TYPE` transaction, whose signatures are
     /// empty unless it is its batch's first.
     pub batch: Option<Batch>,
+    pub relay: Option<Relay>,
     pub hash_id: u8,
     pub classical_signature: Bytes,
     pub pq_signature: Bytes,
@@ -356,14 +379,17 @@ impl PqAuthTx {
         ]);
         if let Some(batch) = &self.batch {
             f.extend::<[&dyn Encodable; 2]>([&batch.first_nonce, &batch.count]);
+        } else if let Some(relay) = &self.relay {
+            f.extend(relay.fields());
         }
         f.push(&self.hash_id);
         f
     }
 
-    fn ty(&self) -> u8 {
+    pub fn ty(&self) -> u8 {
         match self.batch {
             Some(_) => PQ_BATCH_TX_TYPE,
+            None if self.relay.is_some() => PQ_RELAY_TX_TYPE,
             None => PQ_AUTH_TX_TYPE,
         }
     }
@@ -411,6 +437,7 @@ impl PqAuthTx {
             0
         };
         batch
+            + self.relay.as_ref().map_or(0, |r| encoded(&r.fields()))
             + proof
             + tuples
             + encoded(&[
@@ -450,7 +477,7 @@ impl PqAuthTx {
         gas::AUTH_BYTE * self.auth_bytes() + batch_leaf + verification + tuples + ecdsa
     }
 
-    fn decode(buf: &mut &[u8], batched: bool) -> Result<Self> {
+    fn decode(buf: &mut &[u8], ty: u8) -> Result<Self> {
         let fees = Fees::decode(buf)?;
         let (to, value, data, access_list): (TxKind, _, _, _) =
             (field(buf)?, field(buf)?, field(buf)?, field(buf)?);
@@ -465,7 +492,7 @@ impl PqAuthTx {
         let sender = field(buf)?;
         let alg_id: u8 = field(buf)?;
         let signature = profile(alg_id)?.1;
-        let batch = if batched {
+        let batch = if ty == PQ_BATCH_TX_TYPE {
             let (first_nonce, count): (u64, u16) = (field(buf)?, field(buf)?);
             let last = first_nonce.checked_add(u64::from(count));
             if !(2..=MAX_BATCH).contains(&count) || last.is_none() {
@@ -478,14 +505,34 @@ impl PqAuthTx {
         } else {
             None
         };
+        let relay = if ty == PQ_RELAY_TX_TYPE {
+            let relay = Relay {
+                relayer: field(buf)?,
+                id: field(buf)?,
+                count: field(buf)?,
+                index: field(buf)?,
+                grant: field(buf)?,
+            };
+            if !(2..=MAX_BATCH).contains(&relay.count) || relay.index >= relay.count {
+                return Err(Error("relayed batch index or count"));
+            }
+            Some(relay)
+        } else {
+            None
+        };
         let hash_id = field(buf)?;
-        let follows = batch.is_some_and(|b| b.first_nonce != fees.nonce);
+        let follows = batch.is_some_and(|b| b.first_nonce != fees.nonce)
+            || relay.is_some_and(|r| r.index != 0);
         let (classical_signature, pq_signature) = if follows {
             let what = "signature on a transaction that follows in its batch";
             (optional(buf, 0, what)?, optional(buf, 0, what)?)
         } else {
             (
-                classical(buf)?,
+                if relay.is_some() {
+                    optional(buf, 0, "classical signature on a relay")?
+                } else {
+                    classical(buf)?
+                },
                 exact(buf, signature, "PQ signature length")?,
             )
         };
@@ -508,6 +555,7 @@ impl PqAuthTx {
             sender,
             alg_id,
             batch,
+            relay,
             hash_id,
             classical_signature,
             pq_signature,
@@ -569,6 +617,7 @@ pub fn sign_batch(txs: &mut [PqAuthTx], sign: impl FnOnce(&B256) -> Vec<u8>) -> 
     if first_nonce.checked_add(u64::from(count)).is_none()
         || txs.iter().enumerate().any(|(i, tx)| {
             tx.hash_id != KECCAK_256
+                || tx.relay.is_some()
                 || tx.sender != first.sender
                 || tx.alg_id != first.alg_id
                 || tx.fees.chain_id != first.fees.chain_id
@@ -819,8 +868,9 @@ impl Tx {
             return Err(Error("not one list of the transaction's length"));
         }
         let tx = match *ty {
-            PQ_AUTH_TX_TYPE => Self::Auth(PqAuthTx::decode(&mut buf, false)?),
-            PQ_BATCH_TX_TYPE => Self::Auth(PqAuthTx::decode(&mut buf, true)?),
+            PQ_AUTH_TX_TYPE | PQ_BATCH_TX_TYPE | PQ_RELAY_TX_TYPE => {
+                Self::Auth(PqAuthTx::decode(&mut buf, *ty)?)
+            }
             SET_PQ_KEY_TX_TYPE => Self::SetKey(SetPqKeyTx::decode(&mut buf)?),
             CREATE_PQ_ACCOUNT_TX_TYPE => Self::Create(CreatePqAccountTx::decode(&mut buf)?),
             _ => return Err(Error("not a SIP-5 transaction type")),
@@ -941,6 +991,7 @@ mod tests {
             batch: None,
             hash_id: KECCAK_256,
             leaves: Bytes::new(),
+            relay: None,
             classical_signature: Bytes::new(),
             pq_signature: bytes(lengths(alg).unwrap().1),
         }
@@ -995,6 +1046,30 @@ mod tests {
                 ]
             })
             .collect()
+    }
+
+    #[test]
+    fn relay_fields_and_signatures_follow_the_index() {
+        let mut tx = auth(ML_DSA_87);
+        let relay = Relay {
+            relayer: Address::repeat_byte(4),
+            id: 5,
+            count: 2,
+            index: 0,
+            grant: 6,
+        };
+        tx.relay = Some(relay);
+        assert_eq!(tx.encode()[0], PQ_RELAY_TX_TYPE);
+        assert_eq!(Tx::decode(&tx.encode()), Ok(Tx::Auth(tx.clone())));
+        tx.classical_signature = parity(0);
+        assert!(Tx::decode(&tx.encode()).is_err());
+        tx.classical_signature = Bytes::new();
+        tx.relay = Some(Relay { index: 1, ..relay });
+        assert!(Tx::decode(&tx.encode()).is_err());
+        tx.pq_signature = Bytes::new();
+        assert_eq!(Tx::decode(&tx.encode()), Ok(Tx::Auth(tx.clone())));
+        tx.relay = Some(Relay { index: 2, ..relay });
+        assert!(Tx::decode(&tx.encode()).is_err());
     }
 
     #[test]

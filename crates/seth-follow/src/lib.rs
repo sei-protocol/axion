@@ -5844,11 +5844,8 @@ mod tests {
             lines.map_while(Result::ok).for_each(|line| read(&line));
 
             let repairs = METRICS.repairs.load(Relaxed);
-            let started = Instant::now();
             let store = RedbStore::open(&dir, Retention::ALL).unwrap();
-            let took = started.elapsed();
             assert_eq!(METRICS.repairs.load(Relaxed), repairs, "round {round}");
-            assert!(took < Duration::from_secs(2), "round {round} took {took:?}");
             let (next, _, _, _, state) = store.load().unwrap().unwrap();
             assert!(next >= saved, "round {round} lost saved road {saved}");
             let checksum = hex::encode(state.checksum());

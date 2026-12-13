@@ -153,13 +153,7 @@ pub fn decode_with(
                 .into_array()
         }
     };
-    Ok(DecodedTx {
-        hash,
-        sender,
-        tx: envelope,
-        #[cfg(feature = "pq")]
-        pq: None,
-    })
+    Ok(DecodedTx::classical(hash, sender, envelope))
 }
 
 /// The destination of the EIP-2718 transaction `raw`, `None` for a contract
@@ -288,6 +282,17 @@ pub fn check_chain_id(tx: &DecodedTx, evm_chain_id: u64) -> Result<(), TxError> 
 }
 
 impl DecodedTx {
+    /// A classical envelope with its transaction hash and recovered signer.
+    pub fn classical(hash: [u8; 32], sender: [u8; 20], tx: TxEnvelope) -> Self {
+        Self {
+            hash,
+            sender,
+            tx,
+            #[cfg(feature = "pq")]
+            pq: None,
+        }
+    }
+
     /// Whether the transaction is replay protected: false only for a legacy
     /// transaction whose chain id is `None` or `0`; true for every typed
     /// transaction.

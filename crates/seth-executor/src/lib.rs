@@ -2368,7 +2368,7 @@ mod tests {
     fn classical_state_has_no_registration_height() {
         require_classical_state(FlatState::new().view()).unwrap();
         let state = FlatState::with_account(
-            0,
+            4,
             REGISTRY.into_array(),
             U256::ZERO,
             0,
@@ -2380,6 +2380,19 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("--features pq"));
+        #[cfg(not(feature = "pq"))]
+        {
+            let chain = ChainSpec {
+                chain_id: 713_715,
+                spec: SpecId::AMSTERDAM,
+                h_batch: None,
+            };
+            let mut state = state;
+            let result = execute_block(&mut state, &block(vec![signed_transfer().0]), &chain);
+            assert!(
+                matches!(result, Err(BlockError::Internal(msg)) if msg.contains("SIP-5 registry"))
+            );
+        }
     }
 
     #[test]

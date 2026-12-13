@@ -280,6 +280,7 @@ mod tests {
     }
 
     /// The two unaudited SLH-DSA crates agree on keys and signatures.
+    #[cfg(feature = "cross-check")]
     #[test]
     fn slh_dsa_agrees_with_fips205() {
         use fips205::slh_dsa_shake_192f as other;

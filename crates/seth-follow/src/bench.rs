@@ -106,6 +106,7 @@ fn bench_chain(state: FlatState, store: Option<Arc<RedbStore>>) -> Chain {
         published: Published::new(),
         senders: Arc::default(),
         snapshots: None,
+        state_sync: None,
         sealer: sealer().unwrap(),
         recovering: Recovering::new(recoverer.clone()),
         recoverer,

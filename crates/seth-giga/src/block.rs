@@ -124,6 +124,7 @@ pub struct Executed {
     pub state_hash: Hash,
     pub bud_hash: Hash,
     pub receipt_hash: Hash,
+    pub app_data: AppHashData,
     pub tip: Tip,
     /// The base fee schedule the block's cursor row holds: its own base fee,
     /// then those of the blocks after it.
@@ -213,6 +214,7 @@ pub struct Seal {
     state_hash: Hash,
     bud_hash: Hash,
     receipt_hash: Hash,
+    app_data: AppHashData,
     tip: Tip,
 }
 
@@ -451,7 +453,7 @@ pub fn seal(
         })
         .collect();
     let receipt_hash = receipt_hash(&receipts);
-    let app_hash = AppHashData {
+    let app_data = AppHashData {
         chain_id: network.evm.chain_id,
         height: plan.height,
         block_hash: plan.hash,
@@ -459,13 +461,14 @@ pub fn seal(
         bud_hash,
         receipt_hash,
         previous: tip.app_hash,
-    }
-    .hash();
+    };
+    let app_hash = app_data.hash();
     Ok(Seal {
         evm_lattice,
         state_hash,
         bud_hash,
         receipt_hash,
+        app_data,
         tip: Tip {
             app_hash,
             legacy_hash: plan.legacy,
@@ -504,6 +507,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
         state_hash: seal.state_hash,
         bud_hash: seal.bud_hash,
         receipt_hash: seal.receipt_hash,
+        app_data: seal.app_data,
         tip: seal.tip,
         base_fees,
         removed,

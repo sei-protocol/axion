@@ -23,7 +23,7 @@ jobs:
         github.event_name != 'pull_request' ||
         github.event.pull_request.head.repo.full_name == github.repository
       )
-    uses: sei-protocol/seidroid/.github/workflows/review.yml@9f9bea4767173527225acebfa957b17847c9d2b4 # main
+    uses: sei-protocol/seidroid/.github/workflows/review.yml@f434810e130cd28690f1ae2b53b21b73f4c7584c # main
     permissions:
       contents: read
       pull-requests: read
@@ -33,9 +33,6 @@ jobs:
       approve-on-success: true
       re-review-on-push: true
       allowed-bots: seidroid[bot]
-      # Trial Hydrogen at medium thinking before it becomes the default, and
-      # Terra and Astra as extra scouts.
-      scout-models: openai/gpt-6.2-sol,google-vertex/gemini-4-hydrogen:medium,openai/gpt-6.1-terra,openai/gpt-6.3-astra:medium
       # The review's sandbox hides the runner's Rust toolchain, clears env, and
       # has no network, so install a pinned toolchain into the sandbox's home,
       # write ~/.cargo/config.toml so warm and every review/reply cargo command

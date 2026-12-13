@@ -67,6 +67,8 @@ enum Scalar {
     Amount,
     /// A `*big.Int`, which `null` sets to nil.
     Integer,
+    /// A `bool`, which refuses strings and numbers.
+    Bool,
     /// A field Go does not have: any value, the last one kept.
     Extra,
 }
@@ -121,6 +123,7 @@ const STAKING_PARAMS: Kind = Kind::Group(&[
         "max_voting_power_enforcement_threshold",
         Kind::Optional(&Kind::Scalar(Scalar::Amount)),
     ),
+    ("create_validator_enabled", Kind::Scalar(Scalar::Bool)),
 ]);
 const STAKING: Kind = Kind::Group(&[("params", Kind::Optional(&STAKING_PARAMS))]);
 const FILE: Kind = Kind::Group(&[
@@ -170,6 +173,7 @@ fn valid(scalar: Scalar, raw: &str) -> bool {
             let digits = raw.strip_prefix('-').unwrap_or(raw);
             !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
         }
+        Scalar::Bool => matches!(raw, "true" | "false"),
         Scalar::Extra => true,
     }
 }
@@ -249,7 +253,8 @@ impl<'de> DeserializeSeed<'de> for Member<'_> {
                         | Scalar::String
                         | Scalar::Key(_)
                         | Scalar::HostPort
-                        | Scalar::Duration,
+                        | Scalar::Duration
+                        | Scalar::Bool,
                     ) => {}
                     _ => *value = Some(canonical(*scalar, raw)?),
                 }

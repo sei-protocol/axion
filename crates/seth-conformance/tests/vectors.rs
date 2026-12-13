@@ -1253,6 +1253,7 @@ fn check_node_config(case: &Value) -> Result<(), String> {
             "max_entries": p["max_entries"].as_u64().unwrap_or(0),
             "max_voting_power_ratio": amount(&p["max_voting_power_ratio"]),
             "max_voting_power_enforcement_threshold": p.get("max_voting_power_enforcement_threshold").map(amount),
+            "create_validator_enabled": p["create_validator_enabled"].as_bool().unwrap_or(false),
         })),
     }));
     let alloc = doc.alloc.map(|accounts| {
@@ -1716,6 +1717,7 @@ fn parse_staking_params(v: &Value) -> Result<params::Staking, String> {
         max_voting_power_enforcement_threshold: decimal(
             &v["max_voting_power_enforcement_threshold"],
         )?,
+        create_validator_enabled: v["create_validator_enabled"].as_bool().unwrap_or(false),
     })
 }
 
@@ -1845,7 +1847,7 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
         let gas_limit = u64_of(&blk_in["gas_limit"])?;
         if let Some(po) = blk_in.get("params_override").filter(|v| !v.is_null()) {
             let np = parse_staking_params(po)?;
-            let changes = vec![
+            let mut changes = vec![
                 params::Change {
                     subspace: "staking".into(),
                     key: "UnbondingTime".into(),
@@ -1875,6 +1877,15 @@ fn check_staking_scenario_with(engine: &dyn Engine, case: &Value) -> Result<(), 
                         .to_vec(),
                 },
             ];
+            if po.get("create_validator_enabled").is_some() {
+                changes.push(params::Change {
+                    subspace: "staking".into(),
+                    key: "CreateValidatorEnabled".into(),
+                    value: U256::from(np.create_validator_enabled)
+                        .to_be_bytes::<32>()
+                        .to_vec(),
+                });
+            }
             let mut native = FlatNative::new(&mut state);
             params::apply(&mut native, &changes)?;
             native.flush(number)?;

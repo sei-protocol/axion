@@ -399,6 +399,7 @@ fn a_passed_staking_param_change_applies() {
         max_entries: 7,
         max_voting_power_ratio: U256::from(E18 / 5),
         max_voting_power_enforcement_threshold: U256::from(1_000_000),
+        create_validator_enabled: false,
     };
     params::write_staking(&mut chain.state, &staking).unwrap();
     chain.ok(voter(0), E18, &input);
@@ -431,9 +432,9 @@ fn a_proposal_holds_one_change_per_declared_param() {
             (b"t".to_vec(), b"d".to_vec(), false, vec![change; n]).abi_encode_params(),
         )
     };
-    let too_many = |outcome: NativeOutcome| matches!(outcome, NativeOutcome::Revert(ref out) if String::from_utf8_lossy(out).contains("too many param changes: max 19"));
-    assert!(!too_many(chain.call(voter(0), E18, &submit(19))));
-    assert!(too_many(chain.call(voter(0), E18, &submit(20))));
+    let too_many = |outcome: NativeOutcome| matches!(outcome, NativeOutcome::Revert(ref out) if String::from_utf8_lossy(out).contains("too many param changes: max 20"));
+    assert!(!too_many(chain.call(voter(0), E18, &submit(20))));
+    assert!(too_many(chain.call(voter(0), E18, &submit(21))));
 }
 
 #[test]

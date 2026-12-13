@@ -31,11 +31,13 @@ pub enum Kind {
     Coins,
     Int,
     Uint32,
+    Bool,
 }
 
 impl Kind {
     pub fn sol_type(self) -> &'static str {
         match self {
+            Kind::Bool => "bool",
             Kind::Uint32 => "uint32",
             Kind::Duration => "uint64",
             Kind::Dec | Kind::Coins | Kind::Int => "uint256",
@@ -44,10 +46,17 @@ impl Kind {
 
     fn bits(self) -> usize {
         match self {
+            Kind::Bool => 1,
             Kind::Uint32 => 32,
             Kind::Duration => 64,
             Kind::Dec | Kind::Coins | Kind::Int => 256,
         }
+    }
+
+    /// The bytes the param takes in its slot: a bool's one bit takes a whole
+    /// byte.
+    fn width(self) -> usize {
+        self.bits().div_ceil(8)
     }
 }
 
@@ -71,7 +80,7 @@ pub struct Subspace {
 impl Param {
     fn value_in(&self, word: &[u8; 32]) -> U256 {
         let end = 32 - self.offset;
-        U256::from_be_slice(&word[end - self.kind.bits() / 8..end])
+        U256::from_be_slice(&word[end - self.kind.width()..end])
     }
 }
 
@@ -122,6 +131,7 @@ const MAX_VALIDATORS: &str = "MaxValidators";
 const MAX_ENTRIES: &str = "MaxEntries";
 const MAX_VOTING_POWER: &str = "MaxVotingPower";
 const MAX_VOTING_POWER_ENFORCEMENT_THRESHOLD: &str = "MaxVotingPowerEnforcementThreshold";
+const CREATE_VALIDATOR_ENABLED: &str = "CreateValidatorEnabled";
 
 pub static STAKING: Subspace = Subspace {
     name: "staking",
@@ -132,6 +142,9 @@ pub static STAKING: Subspace = Subspace {
         param(MAX_ENTRIES, Kind::Uint32, 0, 12),
         param(MAX_VOTING_POWER, Kind::Dec, 1, 0),
         param(MAX_VOTING_POWER_ENFORCEMENT_THRESHOLD, Kind::Int, 2, 0),
+        // Sei V2 has no such key. It keeps createValidator off until a
+        // validator it creates can be reached by the rest of the committee.
+        param(CREATE_VALIDATOR_ENABLED, Kind::Bool, 3, 0),
     ],
     check: |v| Staking::from_values(v).validate(),
 };
@@ -188,7 +201,7 @@ impl Subspace {
         let mut word = store.word(slot);
         let end = 32 - p.offset;
         let bytes = value.to_be_bytes::<32>();
-        let width = p.kind.bits() / 8;
+        let width = p.kind.width();
         word[end - width..end].copy_from_slice(&bytes[32 - width..]);
         store.set_word(slot, word);
     }
@@ -470,6 +483,8 @@ pub struct Staking {
     pub max_entries: u32,
     pub max_voting_power_ratio: U256,
     pub max_voting_power_enforcement_threshold: U256,
+    /// Whether staking's createValidator accepts calls.
+    pub create_validator_enabled: bool,
 }
 
 impl Staking {
@@ -481,6 +496,7 @@ impl Staking {
             max_entries: get(MAX_ENTRIES).saturating_to(),
             max_voting_power_ratio: get(MAX_VOTING_POWER),
             max_voting_power_enforcement_threshold: get(MAX_VOTING_POWER_ENFORCEMENT_THRESHOLD),
+            create_validator_enabled: !get(CREATE_VALIDATOR_ENABLED).is_zero(),
         }
     }
 
@@ -493,6 +509,7 @@ impl Staking {
                 MAX_VALIDATORS => U256::from(self.max_validators),
                 MAX_ENTRIES => U256::from(self.max_entries),
                 MAX_VOTING_POWER => self.max_voting_power_ratio,
+                CREATE_VALIDATOR_ENABLED => U256::from(self.create_validator_enabled),
                 _ => self.max_voting_power_enforcement_threshold,
             })
             .collect()
@@ -526,6 +543,14 @@ pub fn read_staking(state: &mut dyn NativeState) -> Staking {
 
 pub fn has_staking(state: &mut dyn NativeState) -> bool {
     let p = &STAKING.params[STAKING.index(UNBONDING_TIME.as_bytes()).expect("declared")];
+    !STAKING.get(&mut store(state), p).is_zero()
+}
+
+/// Whether staking's createValidator accepts calls, as the param stands now.
+pub fn create_validator_enabled(state: &mut dyn NativeState) -> bool {
+    let p = &STAKING.params[STAKING
+        .index(CREATE_VALIDATOR_ENABLED.as_bytes())
+        .expect("declared")];
     !STAKING.get(&mut store(state), p).is_zero()
 }
 

@@ -115,8 +115,17 @@ fn reads_compiler_writes() {
             unbonding_height: 33,
             unbonding_time: 34,
             min_self_delegation: U256::from(37),
+            ranked: false,
         })
     );
+    assert_eq!(
+        s.pending_commission(op),
+        Some(storage::PendingCommission {
+            rate: U256::from(97),
+            epoch: 98,
+        })
+    );
+    assert_eq!(s.pending_commission(other), None);
     let base = validator_base(op);
     assert_eq!(
         s.s.string(at(base, storage::V_MONIKER)).unwrap(),

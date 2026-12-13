@@ -892,6 +892,7 @@ fn replacement_refusal(refused: Refused) -> String {
             want.tip, want.cap
         ),
         Refused::Sealed => "replacement too late: the nonce is in a lane block".into(),
+        Refused::FeeLimit => "replacement fee exceeds the maximum gas price".into(),
         Refused::MidBatch => "replacement must start where a batch starts".into(),
         other => format!("{other:?}"),
     }
@@ -1264,6 +1265,23 @@ mod tests {
             tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
             pq: None,
         }
+    }
+
+    #[test]
+    fn legacy_gas_price_counts_as_both_replacement_caps() {
+        let mut signed = tx(21_000, 11, U256::ZERO);
+        assert_eq!(fees(&signed), Fees { tip: 0, cap: 11 });
+        let legacy = alloy_consensus::TxLegacy {
+            gas_price: 11,
+            ..Default::default()
+        };
+        signed.tx = TxEnvelope::Legacy(legacy.into_signed(Signature::test_signature()));
+        let want = fees(&signed);
+        assert_eq!(want, Fees { tip: 11, cap: 11 });
+        assert_eq!(
+            replacement_refusal(Refused::Underpriced { want }),
+            "replacement transaction underpriced: every transaction needs maxPriorityFeePerGas 11 and maxFeePerGas 11"
+        );
     }
 
     #[test]

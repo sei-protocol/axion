@@ -45,24 +45,14 @@ pub struct Fees {
     pub cap: u128,
 }
 
-/// The percent by which a replacement outbids each fee cap it replaces, as
-/// in geth.
-pub const PRICE_BUMP: u128 = 10;
-
 impl Fees {
-    /// The least fees that replace these: [`PRICE_BUMP`] percent more,
-    /// rounded up, and at least one more. A strictly greater tip wins the
-    /// SIP-6 nonce conflict whichever hash is lower, should both reach a
-    /// road.
-    pub fn bumped(self) -> Self {
-        let bump = |fee: u128| {
-            let more = fee.saturating_mul(PRICE_BUMP).div_ceil(100).max(1);
-            fee.saturating_add(more)
-        };
-        Self {
-            tip: bump(self.tip),
-            cap: bump(self.cap),
-        }
+    /// Ten percent more, rounded up, and at least one more per cap.
+    fn bumped(self) -> Option<Self> {
+        let bump = |fee: u128| fee.checked_add(fee.div_ceil(10).max(1));
+        Some(Self {
+            tip: bump(self.tip)?,
+            cap: bump(self.cap)?,
+        })
     }
 
     fn max(self, other: Self) -> Self {
@@ -123,6 +113,8 @@ pub enum Refused {
     /// A replacement, or a transaction taking a nonce one vacated, must
     /// offer at least `want` in every transaction.
     Underpriced { want: Fees },
+    /// No representable fee can outbid a queued fee by ten percent.
+    FeeLimit,
     /// The transaction to replace is in a lane block already.
     Sealed,
     /// A replacement must start where a transaction signed alone, or a
@@ -360,7 +352,9 @@ impl Mempool {
         let (sender, count) = (first.sender, txs.len() as u64);
         let want = self.next_nonce(&sender, executed);
         if first.nonce < want {
-            return self.replace(txs, executed, balance);
+            self.replace(txs, executed, balance)?;
+            self.release(sender, executed, balance);
+            return Ok(());
         }
         if first.nonce != want {
             return Err(Refused::Nonce { want });
@@ -368,22 +362,8 @@ impl Mempool {
         if want - executed + count > MAX_SENDER_TXS {
             return Err(Refused::Sender);
         }
-        let (mut bytes, mut wanted, mut estimated) = (0usize, 0u64, 0u64);
-        let mut owed = self.pending.get(&sender).map_or(U256::ZERO, |p| p.owed);
-        for tx in &txs {
-            bytes += tx.raw.len();
-            wanted = wanted.saturating_add(tx.gas_wanted);
-            estimated = estimated.saturating_add(tx.gas_estimated);
-            owed = owed
-                .checked_add(U256::from_be_bytes(tx.cost))
-                .ok_or(Refused::Funds { want: U256::MAX })?;
-        }
-        if !self.limits.fits(txs.len(), bytes, wanted, estimated) {
-            return Err(Refused::TooLarge);
-        }
-        if owed > balance {
-            return Err(Refused::Funds { want: owed });
-        }
+        let owed = self.pending.get(&sender).map_or(U256::ZERO, |p| p.owed);
+        self.check_batch(&txs, owed, balance)?;
         if self.queue.len() + txs.len() > self.capacity {
             return Err(Refused::Full);
         }
@@ -397,6 +377,25 @@ impl Mempool {
             self.queue_tx(tx, executed, balance)?;
         }
         self.release(sender, executed, balance);
+        Ok(())
+    }
+
+    fn check_batch(&self, txs: &[Tx], mut owed: U256, balance: U256) -> Result<(), Refused> {
+        let (mut bytes, mut wanted, mut estimated) = (0usize, 0u64, 0u64);
+        for tx in txs {
+            bytes += tx.raw.len();
+            wanted = wanted.saturating_add(tx.gas_wanted);
+            estimated = estimated.saturating_add(tx.gas_estimated);
+            owed = owed
+                .checked_add(U256::from_be_bytes(tx.cost))
+                .ok_or(Refused::Funds { want: U256::MAX })?;
+        }
+        if !self.limits.fits(txs.len(), bytes, wanted, estimated) {
+            return Err(Refused::TooLarge);
+        }
+        if owed > balance {
+            return Err(Refused::Funds { want: owed });
+        }
         Ok(())
     }
 
@@ -478,10 +477,9 @@ impl Mempool {
     ///
     /// The transaction at that nonce must still be queued, not in a lane
     /// block, and start a batch if it is in one, since the part of a batch
-    /// before it would be left unauthorized. Every queued transaction from
-    /// that nonce on goes, the rest of a batch because a part is not
-    /// authorized and the ones after because they would follow a gap, and
-    /// the sender sends again those it still wants. Each of `txs` outbids
+    /// before it would be left unauthorized. Replacement cancels the entire
+    /// suffix, even independent transactions after the replaced batch.
+    /// The sender resubmits those it still wants. Each of `txs` outbids
     /// the highest fee caps among all that go by [`Fees::bumped`], and so
     /// does whatever later takes a nonce they leave empty: a replacement
     /// costs its sender as much per nonce whether or not it fills it.
@@ -525,7 +523,7 @@ impl Mempool {
             Some(false) => return Err(Refused::MidBatch),
             Some(true) => {}
         }
-        let mut least = least.bumped();
+        let mut least = least.bumped().ok_or(Refused::FeeLimit)?;
         if let Some((_, floor)) = floor.filter(|(below, _)| first < *below) {
             least = least.max(floor);
         }
@@ -535,36 +533,29 @@ impl Mempool {
         if first - executed + txs.len() as u64 > MAX_SENDER_TXS {
             return Err(Refused::Sender);
         }
-        let (mut bytes, mut wanted, mut estimated) = (0usize, 0u64, 0u64);
-        let mut owed = owed.saturating_sub(cost);
-        for tx in &txs {
-            bytes += tx.raw.len();
-            wanted = wanted.saturating_add(tx.gas_wanted);
-            estimated = estimated.saturating_add(tx.gas_estimated);
-            owed = owed.saturating_add(U256::from_be_bytes(tx.cost));
-        }
-        if !self.limits.fits(txs.len(), bytes, wanted, estimated) {
-            return Err(Refused::TooLarge);
-        }
-        if owed > balance {
-            return Err(Refused::Funds { want: owed });
-        }
-        let floors = self.floors.len() - usize::from(floor.is_some());
-        if self.queue.len() - goes + txs.len() > self.capacity || floors >= self.capacity {
+        let remaining = owed.saturating_sub(cost);
+        self.check_batch(&txs, remaining, balance)?;
+        let below = next.max(floor.map_or(0, |f| f.0));
+        let leaves_gap = below - first > txs.len() as u64;
+        if self.queue.len() - goes + txs.len() > self.capacity
+            || (leaves_gap && floor.is_none() && self.floors.len() >= self.capacity)
+        {
             return Err(Refused::Full);
         }
         self.queue
             .retain(|tx| tx.sender != sender || tx.nonce < first);
         let p = self.pending.get_mut(&sender).expect("looked up above");
-        p.owed = p.owed.saturating_sub(cost);
+        p.owed = remaining;
         p.next = first;
         p.queued.truncate(p.queued.len() - goes);
-        let floor = Floor {
-            below: next.max(floor.map_or(0, |f| f.0)),
-            fees: least,
-            until: self.executed_below + HELD_ROADS,
-        };
-        self.floors.insert(sender, floor);
+        if leaves_gap {
+            let floor = Floor {
+                below,
+                fees: least,
+                until: self.executed_below + HELD_ROADS,
+            };
+            self.floors.insert(sender, floor);
+        }
         self.replaced += goes as u64;
         for tx in txs {
             self.queue_tx(tx, executed, balance)?;
@@ -731,6 +722,7 @@ impl Mempool {
                     break;
                 }
             };
+            live(&mut self.floors, &sender, executed);
             let f = self.finalised.pop_front().unwrap();
             if executed < after {
                 let id = self.pending.remove(&sender).unwrap().id;
@@ -1196,6 +1188,76 @@ mod tests {
         pool.unseal();
         assert!(pool.insert_batch(priced(1, 0, 4, 500), 0, rich).is_ok());
         assert_eq!(nonces(&pool).len(), 4);
+    }
+
+    #[test]
+    fn both_replacement_caps_must_allow_the_full_bump() {
+        let cap = u128::MAX / 2;
+        assert_eq!(
+            Fees { tip: 1, cap }.bumped(),
+            Some(Fees {
+                tip: 2,
+                cap: cap + cap.div_ceil(10)
+            })
+        );
+        let mut pool = roomy();
+        let mut tx = single(1, 0, 1);
+        tx.fees.cap = u128::MAX;
+        pool.insert(tx, 0, U256::MAX).unwrap();
+        assert_eq!(
+            pool.insert(single(1, 0, u128::MAX), 0, U256::MAX),
+            Err(Refused::FeeLimit)
+        );
+    }
+
+    #[test]
+    fn only_vacated_nonces_need_floor_space() {
+        let mut pool = roomy();
+        pool.capacity = 2;
+        for sender in 1..=3 {
+            pool.insert(single(sender, 0, 10), 0, U256::MAX).unwrap();
+            pool.insert(single(sender, 0, 11), 0, U256::MAX).unwrap();
+            pool.seal(SystemTime::UNIX_EPOCH);
+            let road = u64::from(sender);
+            pool.finalise(road);
+            pool.executed(road, |_| 1);
+        }
+        assert!(pool.floors.is_empty());
+        pool.insert_batch(priced(4, 0, 2, 10), 0, U256::MAX)
+            .unwrap();
+        pool.insert(single(4, 0, 11), 0, U256::MAX).unwrap();
+        pool.insert(single(4, 1, 11), 0, U256::MAX).unwrap();
+        pool.seal(SystemTime::UNIX_EPOCH);
+        pool.finalise(4);
+        pool.executed(4, |_| 2);
+        assert!(pool.floors.is_empty());
+    }
+
+    #[test]
+    fn a_longer_replacement_releases_its_held_successors() {
+        let mut pool = roomy();
+        pool.executed(0, |_| 0);
+        pool.insert(single(1, 0, 10), 0, U256::MAX).unwrap();
+        pool.insert(single(1, 2, 10), 0, U256::MAX).unwrap();
+        assert_eq!(pool.held_len, 1);
+        pool.insert_batch(priced(1, 0, 2, 11), 0, U256::MAX)
+            .unwrap();
+        assert_eq!(pool.held_len, 0);
+        assert_eq!(nonces(&pool), [(0, 11), (1, 11), (2, 10)]);
+    }
+
+    #[test]
+    fn a_replacement_must_fit_before_any_member_is_queued() {
+        let mut pool = roomy();
+        pool.insert(single(1, 0, 10), 0, U256::MAX).unwrap();
+        let mut batch = priced(1, 0, 2, 11);
+        batch[1].cost = U256::MAX.to_be_bytes();
+        assert_eq!(
+            pool.insert_batch(batch, 0, U256::MAX),
+            Err(Refused::Funds { want: U256::MAX })
+        );
+        assert_eq!(nonces(&pool), [(0, 10)]);
+        assert_eq!(pool.replaced(), 0);
     }
 
     #[test]

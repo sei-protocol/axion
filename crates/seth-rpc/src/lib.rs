@@ -2732,6 +2732,7 @@ mod tests {
             spec: ChainSpec {
                 chain_id: 1,
                 spec: SpecId::AMSTERDAM,
+                h_batch: None,
             },
             state,
             number: 0,

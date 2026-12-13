@@ -27,6 +27,9 @@ impl std::fmt::Display for Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
+/// The only message hash assigned in chapter 05.
+pub const KECCAK_256: u8 = 1;
+
 /// The fee fields every SIP-5 transaction starts with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fees {
@@ -79,8 +82,11 @@ pub struct PqAuthTx {
     /// `Some` for a `PQ_BATCH_TX_TYPE` transaction, whose signatures are
     /// empty unless it is its batch's first.
     pub batch: Option<Batch>,
+    pub hash_id: u8,
     pub classical_signature: Bytes,
     pub pq_signature: Bytes,
+    /// Concatenated signing hashes in nonce order. Only the leader carries them.
+    pub leaves: Bytes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +100,7 @@ pub struct SetPqKeyTx {
     pub activate_height: u64,
     pub transition_mode: u8,
     pub payer_alg_id: u8,
+    pub hash_id: u8,
     pub payer_classical_signature: Bytes,
     pub payer_pq_signature: Bytes,
     pub auth_classical_signature: Bytes,
@@ -110,6 +117,7 @@ pub struct CreatePqAccountTx {
     pub creation_salt: B256,
     pub initial_value: U256,
     pub payer_alg_id: u8,
+    pub hash_id: u8,
     pub payer_classical_signature: Bytes,
     pub payer_pq_signature: Bytes,
     pub pop: Bytes,
@@ -173,7 +181,9 @@ impl PqTuple {
 
     /// SIP-5 `authorization_message`, which `pq_signature` covers.
     pub fn message(&self) -> B256 {
-        auth_message(AUTH_KIND_TUPLE, &self.unsigned())
+        let mut fields = self.unsigned().to_vec();
+        fields.push(&KECCAK_256);
+        auth_message(AUTH_KIND_TUPLE, &fields)
     }
 
     fn decode(buf: &mut &[u8]) -> Result<Self> {
@@ -347,6 +357,7 @@ impl PqAuthTx {
         if let Some(batch) = &self.batch {
             f.extend::<[&dyn Encodable; 2]>([&batch.first_nonce, &batch.count]);
         }
+        f.push(&self.hash_id);
         f
     }
 
@@ -372,6 +383,9 @@ impl PqAuthTx {
     pub fn encode(&self) -> Vec<u8> {
         let mut f = self.unsigned();
         f.extend::<[&dyn Encodable; 2]>([&self.classical_signature, &self.pq_signature]);
+        if self.leads() {
+            f.push(&self.leaves);
+        }
         typed(self.ty(), &f)
     }
 
@@ -391,11 +405,18 @@ impl PqAuthTx {
             .batch
             .map_or(0, |b| encoded(&[&b.first_nonce, &b.count]));
         let tuples: u64 = self.pq_tuples().map(|t| t.length() as u64).sum();
+        let proof = if self.leads() {
+            self.leaves.length() as u64
+        } else {
+            0
+        };
         batch
+            + proof
             + tuples
             + encoded(&[
                 &self.sender,
                 &self.alg_id,
+                &self.hash_id,
                 &self.classical_signature,
                 &self.pq_signature,
             ])
@@ -457,6 +478,7 @@ impl PqAuthTx {
         } else {
             None
         };
+        let hash_id = field(buf)?;
         let follows = batch.is_some_and(|b| b.first_nonce != fees.nonce);
         let (classical_signature, pq_signature) = if follows {
             let what = "signature on a transaction that follows in its batch";
@@ -466,6 +488,15 @@ impl PqAuthTx {
                 classical(buf)?,
                 exact(buf, signature, "PQ signature length")?,
             )
+        };
+        let leaves = if let Some(b) = batch.filter(|_| !follows) {
+            let raw = Header::decode_bytes(buf, false).map_err(|_| Error("batch leaves"))?;
+            if raw.len() != usize::from(b.count) * 32 {
+                return Err(Error("batch leaves length"));
+            }
+            Bytes::copy_from_slice(raw)
+        } else {
+            Bytes::new()
         };
         Ok(Self {
             fees,
@@ -477,8 +508,10 @@ impl PqAuthTx {
             sender,
             alg_id,
             batch,
+            hash_id,
             classical_signature,
             pq_signature,
+            leaves,
         })
     }
 }
@@ -515,6 +548,7 @@ pub fn batch_message(lead: &PqAuthTx, leaves: &[B256]) -> Option<B256> {
             &lead.alg_id,
             &batch.first_nonce,
             &batch.count,
+            &lead.hash_id,
             &root,
         ],
     )))
@@ -532,13 +566,30 @@ pub fn sign_batch(txs: &mut [PqAuthTx], sign: impl FnOnce(&B256) -> Vec<u8>) -> 
         return false;
     }
     let first_nonce = first.fees.nonce;
+    if first_nonce.checked_add(u64::from(count)).is_none()
+        || txs.iter().enumerate().any(|(i, tx)| {
+            tx.hash_id != KECCAK_256
+                || tx.sender != first.sender
+                || tx.alg_id != first.alg_id
+                || tx.fees.chain_id != first.fees.chain_id
+                || tx.fees.nonce != first_nonce + i as u64
+        })
+    {
+        return false;
+    }
     for tx in txs.iter_mut() {
         tx.batch = Some(Batch { first_nonce, count });
         tx.classical_signature = Bytes::new();
         tx.pq_signature = Bytes::new();
+        tx.leaves = Bytes::new();
     }
     let leaves: Vec<B256> = txs.iter().map(PqAuthTx::message).collect();
     let message = batch_message(&txs[0], &leaves).expect("a batch");
+    txs[0].leaves = leaves
+        .iter()
+        .flat_map(|leaf| leaf.0)
+        .collect::<Vec<_>>()
+        .into();
     txs[0].pq_signature = sign(&message).into();
     true
 }
@@ -575,7 +626,7 @@ pub fn decode_batch(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
 impl SetPqKeyTx {
     fn unsigned(&self) -> Vec<&dyn Encodable> {
         let mut f = self.fees.fields().to_vec();
-        f.extend::<[&dyn Encodable; 8]>([
+        f.extend::<[&dyn Encodable; 9]>([
             &self.payer,
             &self.address,
             &self.alg_id,
@@ -584,6 +635,7 @@ impl SetPqKeyTx {
             &self.activate_height,
             &self.transition_mode,
             &self.payer_alg_id,
+            &self.hash_id,
         ]);
         f
     }
@@ -599,6 +651,7 @@ impl SetPqKeyTx {
                 &self.migration_nonce,
                 &self.activate_height,
                 &self.transition_mode,
+                &self.hash_id,
             ],
         )
     }
@@ -646,6 +699,7 @@ impl SetPqKeyTx {
         let (migration_nonce, activate_height, transition_mode) =
             (field(buf)?, field(buf)?, field(buf)?);
         let payer_alg_id: u8 = field(buf)?;
+        let hash_id = field(buf)?;
         let payer_classical_signature = classical(buf)?;
         let payer_pq_signature = payer_signature(buf, payer_alg_id)?;
         let auth_classical_signature = classical(buf)?;
@@ -663,6 +717,7 @@ impl SetPqKeyTx {
             activate_height,
             transition_mode,
             payer_alg_id,
+            hash_id,
             payer_classical_signature,
             payer_pq_signature,
             auth_classical_signature,
@@ -675,13 +730,14 @@ impl SetPqKeyTx {
 impl CreatePqAccountTx {
     fn unsigned(&self) -> Vec<&dyn Encodable> {
         let mut f = self.fees.fields().to_vec();
-        f.extend::<[&dyn Encodable; 6]>([
+        f.extend::<[&dyn Encodable; 7]>([
             &self.payer,
             &self.alg_id,
             &self.pk_pq,
             &self.creation_salt,
             &self.initial_value,
             &self.payer_alg_id,
+            &self.hash_id,
         ]);
         f
     }
@@ -707,6 +763,7 @@ impl CreatePqAccountTx {
                 &self.pk_pq,
                 &self.creation_salt,
                 &self.initial_value,
+                &self.hash_id,
             ],
         )
     }
@@ -737,6 +794,7 @@ impl CreatePqAccountTx {
             creation_salt,
             initial_value,
             payer_alg_id,
+            hash_id: field(buf)?,
             payer_classical_signature: classical(buf)?,
             payer_pq_signature: payer_signature(buf, payer_alg_id)?,
             pop: exact(buf, sig_len, "proof of possession length")?,
@@ -745,6 +803,14 @@ impl CreatePqAccountTx {
 }
 
 impl Tx {
+    pub fn hash_id(&self) -> u8 {
+        match self {
+            Self::Auth(tx) => tx.hash_id,
+            Self::SetKey(tx) => tx.hash_id,
+            Self::Create(tx) => tx.hash_id,
+        }
+    }
+
     /// Decodes the EIP-2718 bytes of a SIP-5 transaction.
     pub fn decode(raw: &[u8]) -> Result<Self> {
         let (ty, mut buf) = raw.split_first().ok_or(Error("empty transaction"))?;
@@ -784,6 +850,7 @@ impl Tx {
                 &tx.alg_id,
                 &tx.pk_pq,
                 &tx.payer_alg_id,
+                &tx.hash_id,
                 &tx.payer_classical_signature,
                 &tx.payer_pq_signature,
                 &tx.auth_classical_signature,
@@ -795,6 +862,7 @@ impl Tx {
                 &tx.alg_id,
                 &tx.pk_pq,
                 &tx.payer_alg_id,
+                &tx.hash_id,
                 &tx.payer_classical_signature,
                 &tx.payer_pq_signature,
                 &tx.pop,
@@ -871,6 +939,8 @@ mod tests {
             sender: Address::repeat_byte(2),
             alg_id: alg,
             batch: None,
+            hash_id: KECCAK_256,
+            leaves: Bytes::new(),
             classical_signature: Bytes::new(),
             pq_signature: bytes(lengths(alg).unwrap().1),
         }
@@ -879,6 +949,7 @@ mod tests {
     fn set_key(alg: u8) -> SetPqKeyTx {
         let (pk, sig) = lengths(alg).unwrap();
         SetPqKeyTx {
+            hash_id: KECCAK_256,
             fees: fees(),
             payer: Address::repeat_byte(3),
             address: Address::repeat_byte(4),
@@ -899,6 +970,7 @@ mod tests {
     fn create(alg: u8) -> CreatePqAccountTx {
         let (pk, sig) = lengths(alg).unwrap();
         CreatePqAccountTx {
+            hash_id: KECCAK_256,
             fees: fees(),
             payer: Address::repeat_byte(5),
             alg_id: alg,
@@ -961,8 +1033,22 @@ mod tests {
         });
         if nonce != 7 {
             tx.pq_signature = Bytes::new();
+        } else {
+            tx.leaves = bytes(usize::from(count) * 32);
         }
         tx
+    }
+
+    #[test]
+    fn leader_carries_exactly_one_hash_per_member() {
+        for count in [2, MAX_BATCH] {
+            let mut tx = batched(7, count);
+            let len = usize::from(count) * 32;
+            for size in [0, len - 1, len, len + 1] {
+                tx.leaves = bytes(size);
+                assert_eq!(Tx::decode(&tx.encode()).is_ok(), size == len);
+            }
+        }
     }
 
     #[test]

@@ -146,6 +146,98 @@ fn check_base_fee(case: &Value) -> Result<(), String> {
         .ok_or_else(|| format!("got {got}"))
 }
 
+fn check_pq_block(case: &Value) -> Result<(), String> {
+    use seth_blockstm::{BlockStm, Interpreter};
+    let stm = |interpreter| BlockStm {
+        workers: std::num::NonZeroUsize::new(4).unwrap(),
+        min_txs: 0,
+        min_gas: 0,
+        interpreter,
+    };
+    for engine in [
+        &Sequential as &dyn Engine,
+        &Evm2Sequential,
+        &stm(Interpreter::Revm),
+        &stm(Interpreter::Evm2),
+    ] {
+        check_pq_execution(case, engine)?;
+    }
+    Ok(())
+}
+
+fn check_pq_execution(case: &Value, engine: &dyn Engine) -> Result<(), String> {
+    let expected = &case["output"];
+    let (mut state, block, chain) = evm_only_input(&case["input"])?;
+    let txs = seth_executor::decode_block(&block.txs, &chain).map_err(|e| e.to_string())?;
+    let (plan, removed) = seth_executor::plan_cut(
+        engine,
+        &NoNatives,
+        state.view(),
+        &|_| None,
+        &block.context,
+        txs,
+        &chain,
+    )
+    .map_err(|e| e.to_string())?;
+    let receipts = expected["receipts"].as_array().ok_or("missing receipts")?;
+    if receipts.len() != plan.receipts.len() || receipts.len() != plan.txs.len() {
+        return Err(format!(
+            "got {} receipts, {} rejected: {:?}",
+            plan.receipts.len(),
+            plan.rejected.len(),
+            plan.rejected
+        ));
+    }
+    for (index, want) in receipts.iter().enumerate() {
+        let receipt = &plan.receipts[index];
+        let position = plan.txs[index];
+        if receipt.tx_index != index as u64
+            || receipt.tx_hash != fixed_hex::<32>(&want["hash"], "hash")?
+            || keccak256(&block.txs[position]).0 != receipt.tx_hash
+            || want["status"] != u8::from(receipt.status)
+            || want["gas_used"] != receipt.gas_used
+        {
+            return Err(format!(
+                "receipt at {position}: status {}, gas {}",
+                receipt.status, receipt.gas_used
+            ));
+        }
+    }
+    let rejected = expected["rejected"]
+        .as_array()
+        .ok_or("missing rejections")?;
+    let mut hashes = rejected
+        .iter()
+        .map(|r| fixed_hex::<32>(&r["hash"], "hash"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut actual: Vec<_> = plan.rejected.iter().map(|r| r.hash).collect();
+    hashes.sort_unstable();
+    actual.sort_unstable();
+    if actual != hashes
+        || removed.iter().sum::<u64>() as usize + actual.len() + receipts.len() != block.txs.len()
+    {
+        return Err("rejections or removals differ".into());
+    }
+    state
+        .apply(block.context.number, &plan.writes)
+        .map_err(|e| e.to_string())?;
+    for account in expected["post_state"]
+        .as_array()
+        .ok_or("missing post-state")?
+    {
+        let address = fixed_hex(&account["address"], "account")?;
+        let balance = state.balance(&address).map_err(|e| e.to_string())?;
+        let nonce = state.nonce(&address).map_err(|e| e.to_string())?;
+        if account["balance"] != balance.to_string() || account["nonce"] != nonce {
+            return Err(format!(
+                "{}: balance {balance}, nonce {nonce}",
+                account["address"]
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_evm_only(case: &Value) -> Result<(), String> {
     check_evm_only_with(&Sequential, case)?;
     check_evm_only_with(&Evm2Sequential, case).map_err(|e| format!("evm2: {e}"))
@@ -2089,6 +2181,7 @@ fn vectors() {
                 "03" if stem == "03-node-config" => check_node_config(case),
                 "03" if stem == "03-staking-rules" => check_staking_rules(case),
                 "03" if stem == "03-staking" => check_staking(case),
+                "05" if stem == "05-pq-blocks" => check_pq_block(case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };
             if let Err(error) = result {

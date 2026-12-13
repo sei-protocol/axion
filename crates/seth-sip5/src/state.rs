@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use alloy_primitives::{keccak256, Address, U256};
 
-use crate::{lengths, scheme, NO_CUTOFF, SCHEMES};
+use crate::{lengths, scheme, ML_DSA_65, NO_CUTOFF, SCHEMES, SLH_DSA_SHAKE_192F};
 
 /// The algorithms this client implements, the only ones governance can allow.
 pub fn implemented() -> impl Iterator<Item = u8> {
@@ -65,8 +65,8 @@ impl Params {
         Self::genesis(NO_CUTOFF, NO_CUTOFF)
     }
 
-    /// Parameters with every scheme allowed, notice windows of
-    /// 100 blocks, 8 probes and 64 MiB of authentication bytes a block.
+    /// Parameters with ML-DSA-65 and SLH-DSA-SHAKE-192f allowed by default,
+    /// notice windows of 100 blocks, 8 probes and 64 MiB of authentication bytes a block.
     pub fn genesis(h_reg: u64, h_q: u64) -> Self {
         Self {
             h_reg,
@@ -76,9 +76,17 @@ impl Params {
             max_auth_bytes_per_block: GENESIS_AUTH_BYTES,
             max_create_probes: 8,
             admin: Address::ZERO,
-            allowed: implemented().fold(0, |bits, alg| bits | 1 << alg),
+            allowed: (1 << ML_DSA_65) | (1 << SLH_DSA_SHAKE_192F),
             deprecations: BTreeMap::new(),
         }
+    }
+
+    /// These parameters with the registered scheme `alg` allowed as well.
+    pub fn allowing(mut self, alg: u8) -> Self {
+        if scheme(alg).is_some() {
+            self.allowed |= 1 << alg;
+        }
+        self
     }
 
     pub fn allowed(&self, alg: u8) -> bool {
@@ -270,7 +278,7 @@ mod tests {
     use std::convert::Infallible;
 
     use super::*;
-    use crate::{ML_DSA_87, RETIRED, SLH_DSA_SHAKE_192F};
+    use crate::{ML_DSA_65, ML_DSA_87, RETIRED, SLH_DSA_SHAKE_192F};
 
     type Store = HashMap<U256, U256>;
 
@@ -290,13 +298,25 @@ mod tests {
         params.deprecations.insert(SLH_DSA_SHAKE_192F, 900);
         store.extend(params.words());
         assert_eq!(Params::read(read(&store)), Ok(params.clone()));
-        assert!(params.accepts_new(ML_DSA_87) && !params.accepts_new(SLH_DSA_SHAKE_192F));
+        assert_eq!(
+            params.allowed,
+            (1u64 << ML_DSA_65) | (1u64 << SLH_DSA_SHAKE_192F)
+        );
+        assert!(params.allowed(ML_DSA_65) && params.allowed(SLH_DSA_SHAKE_192F));
+        assert!(!params.allowed(ML_DSA_87));
+        assert!(params.accepts_new(ML_DSA_65) && !params.accepts_new(SLH_DSA_SHAKE_192F));
         assert!(!params.disabled(SLH_DSA_SHAKE_192F, 899));
         assert!(params.disabled(SLH_DSA_SHAKE_192F, 900));
         for alg in RETIRED {
-            params.allowed |= 1 << alg;
+            // Genesis cannot name a retired id, and its bit means nothing.
+            assert_eq!(params.clone().allowing(alg), params);
+            params.allowed |= 1u64 << alg;
             assert!(!params.allowed(alg) && params.disabled(alg, 0));
         }
+        let params = params.allowing(ML_DSA_87);
+        assert!(params.accepts_new(ML_DSA_87) && params.allowed(ML_DSA_65));
+        store.extend(params.words());
+        assert_eq!(Params::read(read(&store)), Ok(params));
     }
 
     #[test]

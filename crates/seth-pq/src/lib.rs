@@ -1,3 +1,5 @@
+#![cfg(feature = "pq")]
+
 //! Post-quantum primitives for the PQ signature proof of concept.
 //!
 //! - [`account`]: the SIP-5 account schemes, ML-DSA-65 (`0x08`) primary,

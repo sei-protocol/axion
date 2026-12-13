@@ -3,7 +3,7 @@
 
 use alloy_primitives::U256;
 use rayon::prelude::*;
-use seth_ordering::{order, Removal, Removed, TxMeta};
+use seth_ordering::{order, Removed, TxMeta};
 
 use super::{Authorization, BlockError, DecodedTx, View};
 
@@ -35,6 +35,7 @@ impl Cut {
 
     /// On a SIP-5 chain spend the budget in decreasing tip, then increasing
     /// hash order. Neither lane order nor a repeated hash can change it.
+    #[cfg(feature = "pq")]
     pub fn candidates(&mut self, base_fee: U256) {
         let mut keys: Vec<_> = self
             .txs
@@ -45,11 +46,12 @@ impl Cut {
                 Some((std::cmp::Reverse(m.tip?), m.hash, i))
             })
             .collect();
-        self.removed[Removal::InvalidFee as usize] = (self.txs.len() - keys.len()) as u64;
+        self.removed[seth_ordering::Removal::InvalidFee as usize] =
+            (self.txs.len() - keys.len()) as u64;
         keys.par_sort_unstable();
         let before = keys.len();
         keys.dedup_by_key(|k| k.1);
-        self.removed[Removal::Duplicate as usize] = (before - keys.len()) as u64;
+        self.removed[seth_ordering::Removal::Duplicate as usize] = (before - keys.len()) as u64;
         self.positions = keys.into_iter().map(|(_, _, i)| i).collect();
         arrange(&mut self.txs, &self.positions);
     }

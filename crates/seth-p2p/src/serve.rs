@@ -266,7 +266,7 @@ async fn commit_qcs<V: Validator>(s: Stream, v: Arc<V>) -> Result<()> {
     loop {
         let mut qc = v.commit_qc(next).await?;
         next = road_of(&qc)? + 1;
-        if crate::hot::scheme().is_some() {
+        if crate::hot::enabled() {
             tokio::time::sleep(COMMIT_QC_PACE).await;
             // Those formed meanwhile are held, and come at the first poll.
             while let Ok(newer) = tokio::time::timeout(Duration::ZERO, v.commit_qc(next)).await {

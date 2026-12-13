@@ -982,9 +982,10 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
     ep.check(view.epoch, view.index)?;
     check_range_lanes(header, c)?;
     // A post-quantum committee certifies lane blocks by tip votes.
-    let tips = match hot::scheme() {
-        Some(_) => Some(TipVotes::verify(p, ep)?),
-        None => None,
+    let tips = if hot::enabled() {
+        Some(TipVotes::verify(p, ep)?)
+    } else {
+        None
     };
     let mut tip_headers = match &tips {
         Some(_) => &p.tip_headers[..],

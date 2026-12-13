@@ -14,12 +14,17 @@ use alloy_primitives::{keccak256, map, Address, Bloom, Bytes, B256, U256};
 use rayon::prelude::*;
 use revm::state::Bytecode;
 use seth_engine::{
-    effective_gas_price, pq::Registry, AccountChange, Engine, EngineError, Env, Natives, Outcome,
-    Overlay, PreState, Sequential,
+    effective_gas_price, AccountChange, Engine, Env, Natives, Outcome, Overlay, PreState,
+    Sequential,
 };
+#[cfg(feature = "pq")]
+use seth_engine::{pq::Registry, EngineError};
 use seth_evm_tx::{check_chain_id, decode_with, TxError};
 use seth_lthash::LtHash;
-use seth_sip5::{state::Params, REGISTRY};
+#[cfg(feature = "pq")]
+use seth_sip5::state::Params;
+#[cfg(feature = "pq")]
+pub use seth_sip5::REGISTRY;
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
 use seth_types::{BlockContext, OrderedBlock};
 
@@ -1203,6 +1208,7 @@ pub fn admit_decoded(
 ///
 /// `MaxPQAuthBytesPerBlock` bounds the signature bytes the block verifies,
 /// whether or not they verify: a refusal that verified nothing uses none.
+#[cfg(feature = "pq")]
 fn unauthorized(
     env: &Env,
     txs: &[DecodedTx],
@@ -1316,7 +1322,7 @@ fn unauthorized(
     Ok(Authorization { refused, whole })
 }
 
-/// What [`unauthorized`] found of a block's transactions.
+/// SIP-5 authorization of a block's transactions.
 #[derive(Default)]
 struct Authorization {
     /// Why SIP-5 refuses each, `None` for one it permits; empty when it
@@ -1388,6 +1394,24 @@ impl Input<'_> {
     }
 }
 
+#[cfg(not(feature = "pq"))]
+pub const REGISTRY: Address =
+    alloy_primitives::address!("0000000000000000000000000000000000005105");
+
+/// Slot zero stores the registration height plus one, even for height zero.
+/// Check resumed state as well as genesis before starting a node.
+pub fn require_classical_state(state: View<'_>) -> Result<(), BlockError> {
+    let height = state
+        .storage(&REGISTRY.into_array(), &[0; 32])
+        .map_err(|e| BlockError::Engine(seth_engine::EngineError::State(e)))?;
+    if height != [0; 32] {
+        return Err(BlockError::Internal(
+            "SIP-5 registry requires a build with --features pq".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn plan_input(
     engine: &dyn Engine,
     natives: &dyn Natives,
@@ -1415,11 +1439,16 @@ fn plan_input(
         closing_epoch: context.closing_epoch,
     };
     let pre = WithAbsent { state, absent };
+    #[cfg(not(feature = "pq"))]
+    require_classical_state(state)?;
     // A chain that never wrote the registry's parameters has no registry.
+    #[cfg(feature = "pq")]
     let params = Params::read(|slot| pre.storage(REGISTRY, slot));
+    #[cfg(feature = "pq")]
     let active =
         params.map_err(|e| BlockError::Engine(EngineError::State(e)))? != Params::inactive();
     // Until SIP-5 is active its transactions are of no type the chain has.
+    #[cfg(feature = "pq")]
     if let Some((index, tx)) = input
         .txs()
         .iter()
@@ -1430,17 +1459,20 @@ fn plan_input(
             return Err(unsupported_type(index, tx));
         }
     }
+    #[cfg(feature = "pq")]
     let natives: &dyn Natives = &Registry::new(natives, active);
     let begun = seth_engine::begin_block(&env, &pre, natives).map_err(BlockError::Engine)?;
     let start = Overlay {
         base: &pre,
         changes: &begun,
     };
+    #[cfg(feature = "pq")]
     if let Input::Cut(cut) = &mut input {
         if active {
             cut.candidates(env.base_fee);
         }
     }
+    #[cfg(feature = "pq")]
     let mut auth = unauthorized(
         &env,
         input.txs(),
@@ -1449,6 +1481,8 @@ fn plan_input(
         matches!(input, Input::Ordered(_)),
     )
     .map_err(BlockError::Engine)?;
+    #[cfg(not(feature = "pq"))]
+    let mut auth = Authorization::default();
     let mut denied = Vec::new();
     if let Input::Cut(cut) = &mut input {
         for (tx, reason) in cut.txs.iter().zip(&auth.refused) {
@@ -1574,10 +1608,11 @@ fn validate_decoded(
             },
         ));
     }
-    if !matches!(
-        tx.tx_type(),
-        0 | 1 | 2 | 4 | 0x70..=0x73 | seth_sip5::PQ_RELAY_TX_TYPE
-    ) {
+    if !matches!(tx.tx_type(), 0 | 1 | 2 | 4) {
+        #[cfg(feature = "pq")]
+        if matches!(tx.tx_type(), 0x70..=0x73 | seth_sip5::PQ_RELAY_TX_TYPE) {
+            return Ok(tx);
+        }
         return Err(unsupported_type(index, &tx));
     }
     Ok(tx)
@@ -2327,6 +2362,24 @@ mod tests {
             },
             txs,
         }
+    }
+
+    #[test]
+    fn classical_state_has_no_registration_height() {
+        require_classical_state(FlatState::new().view()).unwrap();
+        let state = FlatState::with_account(
+            0,
+            REGISTRY.into_array(),
+            U256::ZERO,
+            0,
+            Vec::new(),
+            [([0; 32], U256::ONE.to_be_bytes())],
+        )
+        .unwrap();
+        assert!(require_classical_state(state.view())
+            .unwrap_err()
+            .to_string()
+            .contains("--features pq"));
     }
 
     #[test]

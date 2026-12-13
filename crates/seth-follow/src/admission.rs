@@ -6,24 +6,32 @@ use std::collections::{HashMap, VecDeque};
 use std::iter;
 use std::panic;
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
+#[cfg(feature = "pq")]
+use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
 use std::time::Instant;
 
 use alloy_primitives::{Address, B256, U256};
 use rayon::ThreadPool;
 use seth_engine::{Cfg, Env, InvalidTransaction};
+#[cfg(feature = "pq")]
+use seth_executor::unsupported_type;
 use seth_executor::{
-    unsupported_type, ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
+    ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
 };
 use seth_giga::autobahn::Alloc;
 use seth_giga::block::{admission_base_fee, scheduled_base_fees};
 use seth_rpc::Decoded;
-use seth_sip5::state::Params;
-use seth_sip5::REGISTRY;
+#[cfg(feature = "pq")]
+use seth_sip5::{state::Params, REGISTRY};
 use seth_state_layout::flat::{self, AccountRow};
-use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX, STORAGE_PREFIX};
-use seth_validator::mempool::{Batch, Refused, Tx, MAX_SENDER_TXS};
+#[cfg(feature = "pq")]
+use seth_state_layout::STORAGE_PREFIX;
+use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX};
+#[cfg(feature = "pq")]
+use seth_validator::mempool::Batch;
+use seth_validator::mempool::{Refused, Tx, MAX_SENDER_TXS};
 use seth_validator::node::Node;
 use seth_validator::stats::Actor;
 
@@ -39,6 +47,7 @@ const ACCOUNT: [u8; 5] = [b'e', b'v', b'm', b'/', NONCE_PREFIX];
 /// The physical key of a code row, before its address.
 const CODE: [u8; 5] = [b'e', b'v', b'm', b'/', CODE_PREFIX];
 /// The physical key of a storage row of the SIP-5 registry, before its slot.
+#[cfg(feature = "pq")]
 const REGISTRY_SLOT: [u8; 25] = {
     let mut key = [0; 25];
     let prefix = [b'e', b'v', b'm', b'/', STORAGE_PREFIX];
@@ -155,6 +164,7 @@ pub struct Accounts {
     /// The code each address holds.
     code: HashMap<[u8; 20], Code>,
     /// The SIP-5 registry's storage, by slot. Zero for a deleted slot.
+    #[cfg(feature = "pq")]
     registry: HashMap<[u8; 32], [u8; 32]>,
 }
 
@@ -174,7 +184,9 @@ impl Accounts {
         } else if let Some(address) = address(key, &CODE) {
             self.code
                 .insert(address, value.map_or(Code::None, Code::of));
-        } else if let Some(slot) = key.strip_prefix(&REGISTRY_SLOT[..]) {
+        }
+        #[cfg(feature = "pq")]
+        if let Some(slot) = key.strip_prefix(&REGISTRY_SLOT[..]) {
             if let Ok(slot) = slot.try_into() {
                 self.registry.insert(slot, value.map_or([0; 32], word));
             }
@@ -183,6 +195,7 @@ impl Accounts {
 }
 
 /// The word a storage row holds after its 9-byte header.
+#[cfg(feature = "pq")]
 fn word(row: &[u8]) -> [u8; 32] {
     row.get(9..)
         .and_then(|word| word.try_into().ok())
@@ -223,11 +236,13 @@ struct View {
     /// The rows changed since `base`, oldest first.
     layers: Vec<Arc<Accounts>>,
     /// The SIP-5 parameters, once read.
+    #[cfg(feature = "pq")]
     params: OnceLock<Params>,
 }
 
 impl View {
     /// The SIP-5 parameters, read from the registry once.
+    #[cfg(feature = "pq")]
     fn params(&self) -> Result<&Params, StateReadError> {
         if let Some(params) = self.params.get() {
             return Ok(params);
@@ -258,6 +273,7 @@ impl View {
     }
 
     /// A storage word of the SIP-5 registry.
+    #[cfg(feature = "pq")]
     fn registry(&self, slot: U256) -> Result<U256, StateReadError> {
         let slot = slot.to_be_bytes();
         let word = match self.layers.iter().rev().find_map(|l| l.registry.get(&slot)) {
@@ -287,6 +303,7 @@ impl View {
         for layer in &self.layers {
             merged.rows.extend(&layer.rows);
             merged.code.extend(&layer.code);
+            #[cfg(feature = "pq")]
             merged.registry.extend(&layer.registry);
         }
         merged
@@ -356,6 +373,7 @@ impl Published {
             next,
             base: state.base().cloned(),
             layers: vec![Arc::new(accounts)],
+            #[cfg(feature = "pq")]
             params: OnceLock::new(),
         });
     }
@@ -375,6 +393,7 @@ impl Published {
             next,
             base: view.base.clone(),
             layers,
+            #[cfg(feature = "pq")]
             params: OnceLock::new(),
         });
     }
@@ -417,6 +436,7 @@ impl Published {
             next: current.next,
             base: current.base.clone(),
             layers,
+            #[cfg(feature = "pq")]
             params: current.params.clone(),
         });
     }
@@ -433,6 +453,7 @@ impl Published {
             next: view.next,
             base: Some(base),
             layers: view.layers.clone(),
+            #[cfg(feature = "pq")]
             params: view.params.clone(),
         });
     }
@@ -608,6 +629,7 @@ impl seth_rpc::Admission for Gate {
             let admit = |raw: &[u8]| {
                 seth_executor::admit(raw, &self.evm, base_fee).map_err(|e| format!("{e:?}"))
             };
+            #[cfg(feature = "pq")]
             if let Some(raws) = seth_sip5::tx::decode_batch(&raw) {
                 let txs = raws.iter().map(|raw| admit(raw));
                 let txs = txs.collect::<Result<Vec<_>, _>>()?;
@@ -706,25 +728,28 @@ impl Gate {
             let nonce = view
                 .nonce(&tx.sender)
                 .map_err(|_| "reading the state database")?;
-            // The cheap refusals come first: a signature is checked only for
-            // a transaction its sender can pay for at its next nonce. A
-            // SIP-5 transaction names its sender, so nothing but its
-            // signature shows the sender sent it: it is always checked, and
-            // execution finds the check remembered.
-            let params = view.params().map_err(|_| "reading the state database")?;
-            if *params == Params::inactive() {
-                // No account has a mode, and the chain has no SIP-5 types.
-                if tx.pq.is_some() {
-                    return Err(format!("{:?}", unsupported_type(0, &tx)));
-                }
-            } else if seth_evm_tx::batch_of(&tx).is_some()
-                && !seth_evm_tx::batches_at(self.evm.h_batch, view.next)
+            #[cfg(feature = "pq")]
             {
-                return Err(format!("unauthorized: {}", seth_evm_tx::BEFORE_BATCHES));
-            } else if tx.pq.is_some() || (tx.nonce() == nonce && balance >= cost) {
-                seth_evm_tx::authorize(&tx, params, view.next, |slot| view.registry(slot))
-                    .map_err(|_| "reading the state database")?
-                    .map_err(|why| format!("unauthorized: {why}"))?;
+                // The cheap refusals come first: a signature is checked only for
+                // a transaction its sender can pay for at its next nonce. A
+                // SIP-5 transaction names its sender, so nothing but its
+                // signature shows the sender sent it: it is always checked, and
+                // execution finds the check remembered.
+                let params = view.params().map_err(|_| "reading the state database")?;
+                if *params == Params::inactive() {
+                    // No account has a mode, and the chain has no SIP-5 types.
+                    if tx.pq.is_some() {
+                        return Err(format!("{:?}", unsupported_type(0, &tx)));
+                    }
+                } else if seth_evm_tx::batch_of(&tx).is_some()
+                    && !seth_evm_tx::batches_at(self.evm.h_batch, view.next)
+                {
+                    return Err(format!("unauthorized: {}", seth_evm_tx::BEFORE_BATCHES));
+                } else if tx.pq.is_some() || (tx.nonce() == nonce && balance >= cost) {
+                    seth_evm_tx::authorize(&tx, params, view.next, |slot| view.registry(slot))
+                        .map_err(|_| "reading the state database")?
+                        .map_err(|why| format!("unauthorized: {why}"))?;
+                }
             }
             match node.submit(pending, nonce, balance, view.next) {
                 Ok(()) => {
@@ -757,6 +782,7 @@ impl Gate {
     /// Puts one sender's whole batch `txs`, with bytes `raws`, in `node`'s
     /// pool, all or none, and returns the hash of its first transaction. Its
     /// one signature is always checked: nothing else ties it to its sender.
+    #[cfg(feature = "pq")]
     fn pool_batch(
         &self,
         node: &Node,
@@ -1200,6 +1226,7 @@ mod tests {
             next,
             base: None,
             layers: vec![Arc::new(rows(SENDER.into_array(), row))],
+            #[cfg(feature = "pq")]
             params: OnceLock::new(),
         }
     }
@@ -1216,6 +1243,7 @@ mod tests {
             hash: [0; 32],
             sender: SENDER.into_array(),
             tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+            #[cfg(feature = "pq")]
             pq: None,
         }
     }
@@ -1259,6 +1287,7 @@ mod tests {
                 hash: [0; 32],
                 sender: SENDER.into_array(),
                 tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+                #[cfg(feature = "pq")]
                 pq: None,
             };
             assert_eq!(
@@ -1292,6 +1321,7 @@ mod tests {
             hash: [0; 32],
             sender: SENDER.into_array(),
             tx,
+            #[cfg(feature = "pq")]
             pq: None,
         };
         let eip1559 = |tx: TxEip1559| decoded(tx.into_signed(Signature::test_signature()).into());
@@ -1378,6 +1408,7 @@ mod tests {
                 hash: [0; 32],
                 sender: SENDER.into_array(),
                 tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+                #[cfg(feature = "pq")]
                 pq: None,
             };
             assert_eq!(

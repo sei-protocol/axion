@@ -150,6 +150,7 @@ fn check_base_fee(case: &Value) -> Result<(), String> {
         .ok_or_else(|| format!("got {got}"))
 }
 
+#[cfg(feature = "pq")]
 fn check_pq_block(case: &Value) -> Result<(), String> {
     use seth_blockstm::{BlockStm, Interpreter};
     let stm = |interpreter| BlockStm {
@@ -169,6 +170,7 @@ fn check_pq_block(case: &Value) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "pq")]
 fn check_pq_execution(case: &Value, engine: &dyn Engine) -> Result<(), String> {
     let expected = &case["output"];
     let (mut state, block, chain) = evm_only_input(&case["input"])?;
@@ -2373,6 +2375,11 @@ fn vectors() {
                 skipped.push(format!("{stem}/{name}"));
                 continue;
             }
+            #[cfg(not(feature = "pq"))]
+            if stem == "05-pq-blocks" {
+                skipped.push(format!("{stem}/{name}"));
+                continue;
+            }
             cases += 1;
             let result = match prefix {
                 "01" => check_chapter_01(&stem, &case["input"], &case["output"]),
@@ -2399,6 +2406,7 @@ fn vectors() {
                 "03" if stem == "03-staking-rules" => check_staking_rules(case),
                 "03" if stem == "03-staking" => check_staking(case),
                 "04" if stem == "04-state-sync" => check_state_sync(case),
+                #[cfg(feature = "pq")]
                 "05" if stem == "05-pq-blocks" => check_pq_block(case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };

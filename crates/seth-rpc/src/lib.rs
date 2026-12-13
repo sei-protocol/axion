@@ -2,6 +2,7 @@
 //!
 //! State queries only see the head block: there is no historical state.
 
+#[cfg(feature = "pq")]
 mod batches;
 mod calls;
 mod filters;
@@ -35,10 +36,14 @@ use serde_json::{json, value::RawValue, Value};
 use seth_engine::{tx_gas_cap, EngineError, Env, Natives, NoNatives, PreState, StateReadError};
 use seth_evm_tx::{decode, decode_with, DecodedTx, Path, Signed, TxError};
 use seth_executor::{ChainSpec, FlatState, Receipt};
+#[cfg(feature = "pq")]
 use seth_sip5::mode::Mode;
+#[cfg(feature = "pq")]
 use seth_sip5::state::{Binding, Params as PqParams};
+#[cfg(feature = "pq")]
 use seth_sip5::{CREATE_PQ_ACCOUNT_TX_TYPE, REGISTRY};
 
+#[cfg(feature = "pq")]
 use batches::{Batches, Sent};
 use calls::Counted;
 pub use calls::{Calls, Count, CALLS};
@@ -355,6 +360,7 @@ pub struct Rpc<C> {
     simulations: Arc<Semaphore>,
     filters: Filters,
     /// The batches sent through this node.
+    #[cfg(feature = "pq")]
     batches: Batches,
     /// The hash of each transaction this node took or sent on, for
     /// `newPendingTransactions` subscribers.
@@ -439,6 +445,7 @@ impl<C: Chain> Rpc<C> {
             owners: Arc::default(),
             simulations: Arc::new(Semaphore::new(max_simulations())),
             filters: Filters::default(),
+            #[cfg(feature = "pq")]
             batches: Batches::default(),
             sent: broadcast::channel(4096).0,
             receipts: Mutex::new(Receipts::new(RECEIPTS_MIB << 20)),
@@ -840,7 +847,7 @@ fn balance(chain: &dyn Chain, address: Address) -> Result<U256, StateReadError> 
 
 fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMethodError> {
     let mut module = RpcModule::from_arc(rpc);
-    let methods: [(&'static str, Method); 18] = [
+    let methods: &[(&'static str, Method)] = &[
         ("web3_clientVersion", |_, _| {
             Ok(json!(concat!("seth/", env!("CARGO_PKG_VERSION"))))
         }),
@@ -869,6 +876,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
                     .map_err(state_failed)?,
             ))
         }),
+        #[cfg(feature = "pq")]
         ("sei_getPQParameters", |node, _| {
             let params = PqParams::read(registry(node))?;
             Ok(json!({
@@ -887,6 +895,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
                     .collect::<serde_json::Map<_, _>>(),
             }))
         }),
+        #[cfg(feature = "pq")]
         ("sei_getPQBinding", |node, args| {
             let address = Address::from(address(arg(args, 0)?)?);
             head_state(node, args.get(1))?;
@@ -903,6 +912,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
                 "pk": key.map_or(Value::Null, |key| data(&key)),
             }))
         }),
+        #[cfg(feature = "pq")]
         ("sei_getPQAuthorizationMode", |node, args| {
             let address = Address::from(address(arg(args, 0)?)?);
             head_state(node, args.get(1))?;
@@ -955,7 +965,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
     module.register_method("debug_getRawTransaction", |params, _, _| {
         unsupported_raw_transaction(&params)
     })?;
-    for (name, method) in methods {
+    for &(name, method) in methods {
         module.register_async_method(name, move |params: Params, rpc, _| {
             let args = args(&params);
             read(rpc, move |chain| method(chain, &args))
@@ -1093,14 +1103,14 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
             Some(client) => relay(client, "eth_getTransactionByHash", args.clone()).await?,
             None => local,
         };
-        if !relayed.is_null() {
-            return Ok(relayed);
+        #[cfg(feature = "pq")]
+        if relayed.is_null() {
+            let pending = pending_member(&rpc, &args).await?;
+            if let Some(tx) = pending.and_then(|raw| served(&raw).ok()) {
+                return Ok(tx_json(&tx, quantity(tx.max_fee_per_gas()), None));
+            }
         }
-        let pending = pending_member(&rpc, &args).await?;
-        Ok::<_, ErrorObjectOwned>(match pending.and_then(|raw| served(&raw).ok()) {
-            Some(tx) => tx_json(&tx, quantity(tx.max_fee_per_gas()), None),
-            None => relayed,
-        })
+        Ok::<_, ErrorObjectOwned>(relayed)
     })?;
     module.register_async_method("eth_getRawTransactionByHash", |params, rpc, _| async move {
         let args = args(&params);
@@ -1118,13 +1128,13 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
             Some(client) => relay(client, "eth_getRawTransactionByHash", args.clone()).await?,
             None => local,
         };
-        if !relayed.is_null() {
-            return Ok(relayed);
+        #[cfg(feature = "pq")]
+        if relayed.is_null() {
+            if let Some(raw) = pending_member(&rpc, &args).await? {
+                return Ok(data(&raw));
+            }
         }
-        Ok::<_, ErrorObjectOwned>(match pending_member(&rpc, &args).await? {
-            Some(raw) => data(&raw),
-            None => relayed,
-        })
+        Ok::<_, ErrorObjectOwned>(relayed)
     })?;
     module.register_async_method("eth_sendRawTransaction", |params, rpc, _| async move {
         let given = args(&params);
@@ -1135,6 +1145,11 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
             return Err(failed(refusal));
         }
         let raw = bytes(raw)?;
+        #[cfg(not(feature = "pq"))]
+        if matches!(raw.first(), Some(0x70..=0x75)) {
+            return Err(invalid("SIP-5 requires --features pq"));
+        }
+        #[cfg(feature = "pq")]
         if raw.first() == Some(&seth_sip5::PQ_BATCH_TYPE) {
             // The hash of the batch's first transaction, as the node that
             // sequences it answers.
@@ -1217,6 +1232,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         }
         Ok(sent)
     })?;
+    #[cfg(feature = "pq")]
     module.register_async_method("sei_sendRawTransactionBatch", |params, rpc, _| async move {
         let given = args(&params);
         let raw = arg(&given, 0)?;
@@ -1232,6 +1248,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
             .map(|h| data(h))
             .collect::<Vec<_>>()))
     })?;
+    #[cfg(feature = "pq")]
     module.register_async_method("sei_getBatchByHash", |params, rpc, _| async move {
         let args = args(&params);
         let Some((sent, _)) = rpc.batches.of(&hash(arg(&args, 0)?)?) else {
@@ -1310,6 +1327,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
 /// One that answers another hash decoded another batch than this node
 /// did, and the batch is refused rather than served under hashes no block
 /// will hold.
+#[cfg(feature = "pq")]
 async fn send_batch<C: Chain>(
     rpc: &Arc<Rpc<C>>,
     raw: Vec<u8>,
@@ -1353,11 +1371,13 @@ async fn send_batch<C: Chain>(
     Ok(sent)
 }
 
+#[cfg(feature = "pq")]
 fn nonce_used(node: &dyn Chain, sent: &Sent) -> Result<bool, ErrorObjectOwned> {
     Ok(node.state().nonce(&sent.sender).map_err(state_failed)? > sent.first_nonce)
 }
 
 /// Serve a pending member only while the entire batch can still be included.
+#[cfg(feature = "pq")]
 async fn pending_member<C: Chain>(
     rpc: &Arc<Rpc<C>>,
     args: &[Value],
@@ -1381,6 +1401,7 @@ async fn pending_member<C: Chain>(
 }
 
 /// Format the snapshot after releasing the chain lock.
+#[cfg(feature = "pq")]
 fn batch_json(sent: &Sent, blocks: &[Option<u64>], spent: bool) -> Value {
     let expired = sent.expired();
     let members: Vec<Value> = (sent.hashes.iter().zip(sent.first_nonce..))
@@ -1691,6 +1712,7 @@ fn failed(message: impl Into<String>) -> ErrorObjectOwned {
 }
 
 /// Reads a storage word of the SIP-5 registry from the head state.
+#[cfg(feature = "pq")]
 fn registry(node: &dyn Chain) -> impl FnMut(U256) -> Result<U256, ErrorObjectOwned> + '_ {
     |slot| {
         let word = node
@@ -1702,6 +1724,7 @@ fn registry(node: &dyn Chain) -> impl FnMut(U256) -> Result<U256, ErrorObjectOwn
 
 /// The address a successful `CreatePQAccountTx` created, which its last log
 /// names.
+#[cfg(feature = "pq")]
 fn created_pq_address(receipt: &Receipt) -> Option<&[u8]> {
     let created = receipt.tx_type == CREATE_PQ_ACCOUNT_TX_TYPE && receipt.status;
     let log = receipt.logs.last().filter(|_| created)?;
@@ -2649,6 +2672,7 @@ fn write_receipt(out: &mut String, block: &Block, index: usize, first_log: usize
     quantity_to(out, block.number);
     out.push_str(",\"contractAddress\":");
     hex_or_null(out, receipt.contract_address.as_ref().map(|a| &a[..]));
+    #[cfg(feature = "pq")]
     if let Some(created) = created_pq_address(receipt) {
         out.push_str(",\"createdPQAddress\":");
         hex(out, created);
@@ -2948,6 +2972,37 @@ mod tests {
         })
     }
 
+    #[test]
+    fn pq_methods_follow_the_build() {
+        let api = module(test_rpc(FlatState::new())).unwrap();
+        for name in [
+            "sei_getPQParameters",
+            "sei_getPQBinding",
+            "sei_getPQAuthorizationMode",
+            "sei_sendRawTransactionBatch",
+            "sei_getBatchByHash",
+        ] {
+            assert_eq!(
+                api.method_names().any(|method| method == name),
+                cfg!(feature = "pq"),
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "pq"))]
+    #[tokio::test]
+    async fn classical_rpc_rejects_sip5_before_submission() {
+        let api = module(test_rpc(FlatState::new())).unwrap();
+        for ty in 0x70..=0x75 {
+            let result: Result<Value, _> = api
+                .call("eth_sendRawTransaction", [format!("0x{ty:02x}")])
+                .await;
+            assert!(result.unwrap_err().to_string().contains("--features pq"));
+        }
+    }
+
+    #[cfg(feature = "pq")]
     #[tokio::test]
     async fn pending_lookup_and_batch_status_agree() {
         let sender = [1; 20];
@@ -3128,7 +3183,7 @@ mod tests {
                 .map(|r| r.logs.len())
                 .sum::<usize>();
             let to = stored(block, index).ok().and_then(|tx| tx.to());
-            let mut receipt_json = json!({
+            let receipt_json = json!({
                 "transactionHash": data(&receipt.tx_hash),
                 "transactionIndex": quantity(index),
                 "blockHash": data(&block.hash),
@@ -3146,6 +3201,9 @@ mod tests {
                     .collect::<Vec<_>>(),
                 "logsBloom": data(&receipt.bloom),
             });
+            #[cfg(feature = "pq")]
+            let mut receipt_json = receipt_json;
+            #[cfg(feature = "pq")]
             if let Some(created) = created_pq_address(receipt) {
                 receipt_json["createdPQAddress"] = data(created);
             }

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+pq = ["seth-sip5/pq", "seth-pq/pq", "seth-rpc/pq", "seth-executor/pq"]
+
 [dependencies]
 alloy-primitives.workspace = true
 hex.workspace = true

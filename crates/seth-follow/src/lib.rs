@@ -36,15 +36,22 @@ use seth_gov::upgrade;
 use seth_lthash::LtHash;
 use seth_p2p::autobahn::{AppQc, LaneBlockPos};
 use seth_p2p::follow::{skipped_road, Epochs, Follower, Genesis, Held, RoadBlock};
+#[cfg(feature = "pq")]
 use seth_p2p::hot::Cert;
 use seth_p2p::serve::Data;
+#[cfg(feature = "pq")]
 use seth_pq::hot::Scheme;
 
 use crate::epochs::{Ahead, Registry};
-use seth_p2p::giga::{client_config, stream_app_qcs, BULK_KINDS};
-use seth_p2p::handshake::{handshake, handshake_over};
+#[cfg(feature = "pq")]
+use seth_p2p::giga::BULK_KINDS;
+use seth_p2p::giga::{client_config, stream_app_qcs};
+use seth_p2p::handshake::handshake;
+#[cfg(feature = "pq")]
+use seth_p2p::handshake::handshake_over;
 use seth_p2p::mux::Mux;
 use seth_p2p::tcp;
+#[cfg(feature = "pq")]
 use seth_p2p::tls::{self, Plane};
 use seth_p2p::verify::{verify_app_qc, Committee, Member};
 use seth_rpc::{Admission as _, BlockRef, Head, Lookup, Rpc};
@@ -1973,7 +1980,12 @@ fn flags(args: impl IntoIterator<Item = String>) -> std::result::Result<Flags, S
 /// Follows the network until it halts or the process is told to stop.
 async fn run() -> std::result::Result<(), String> {
     // Refuses an unknown `SETH_TRANSPORT` before anything starts.
+    #[cfg(feature = "pq")]
     tls::enabled();
+    #[cfg(not(feature = "pq"))]
+    if env::var_os("SETH_TRANSPORT").is_some_and(|v| !v.is_empty()) {
+        return Err("SETH_TRANSPORT only supports tls and requires --features pq".into());
+    }
     let Flags {
         config,
         peer,
@@ -2038,7 +2050,8 @@ async fn run() -> std::result::Result<(), String> {
         served_roads,
         served_disk_gib,
     });
-    let (committee, mut peers, routes) = load(&config).map_err(|e| format!("{config}: {e}"))?;
+    let autobahn = fs::read(&config).map_err(|e| format!("{config}: {e}"))?;
+    let (committee, mut peers, routes) = load(&autobahn).map_err(|e| format!("{config}: {e}"))?;
     if let Some(address) = peer {
         peers.retain(|p| p.address == address);
         if peers.is_empty() {
@@ -2059,10 +2072,19 @@ async fn run() -> std::result::Result<(), String> {
             None
         };
     let mut network = Network::giga_testnet_0(gas.max_gas);
-    let autobahn = fs::read(&config).map_err(|e| format!("{config}: {e}"))?;
     let (chain_id, alloc) =
         evm_genesis(&autobahn, initial_height).map_err(|e| format!("{config}: {e}"))?;
     let alloc = alloc.ok_or_else(|| format!("{config}: sets no evm_alloc"))?;
+    #[cfg(not(feature = "pq"))]
+    if alloc.accounts.iter().any(|(addr, account)| {
+        *addr == seth_executor::REGISTRY
+            && account
+                .storage
+                .iter()
+                .any(|(slot, value)| slot.is_zero() && !value.is_zero())
+    }) {
+        return Err("SIP-5 genesis requires --features pq".into());
+    }
     network.evm.chain_id = chain_id;
     network.evm.h_batch = h_batch(&autobahn).map_err(|e| format!("{config}: {e}"))?;
     network.initial_height = Some(initial_height);
@@ -2194,6 +2216,8 @@ async fn run() -> std::result::Result<(), String> {
             .map_err(|e| at(&e))?;
         chain.epochs = Registry::open(genesis, Some(dir)).map_err(|e| at(&e))?;
         resumed = chain.resume(&*store).map_err(|e| at(&e))?;
+        #[cfg(not(feature = "pq"))]
+        seth_executor::require_classical_state(chain.state.view()).map_err(|e| e.to_string())?;
         chain.saved_rows = Arc::new(Mutex::new(chain.state.base().cloned()));
         chain.record_epochs().map_err(|e| at(&e))?;
         chain.saved_checked = chain.checked;
@@ -2572,9 +2596,13 @@ fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec
 /// The genesis committee, its addresses and EVM RPCs, from the network's
 /// autobahn.json.
 /// Every genesis validator has weight 1.
-fn load(path: &str) -> Result<(Committee, Vec<Peer>, Routes)> {
-    let doc = seth_giga::autobahn_json::read(&fs::read(path)?).map_err(invalid)?;
+fn load(autobahn: &[u8]) -> Result<(Committee, Vec<Peer>, Routes)> {
+    let doc = seth_giga::autobahn_json::read(autobahn).map_err(invalid)?;
     let config: Value = serde_json::from_str(&doc.text).map_err(invalid)?;
+    #[cfg(not(feature = "pq"))]
+    if !config["pq_consensus"].is_null() {
+        return Err(invalid("pq_consensus requires --features pq"));
+    }
     let validators = config["validators"]
         .as_array()
         .ok_or_else(|| invalid("no validators"))?;
@@ -2599,6 +2627,7 @@ fn load(path: &str) -> Result<(Committee, Vec<Peer>, Routes)> {
                 .to_owned(),
         });
     }
+    #[cfg(feature = "pq")]
     install_hot_keys(&config, validators)?;
     Ok((Committee::new(members).map_err(invalid)?, peers, routes))
 }
@@ -2610,6 +2639,9 @@ fn h_batch(autobahn: &[u8]) -> Result<Option<u64>> {
     let config: Value = serde_json::from_str(&doc.text).map_err(invalid)?;
     match &config["h_batch"] {
         Value::Null => Ok(None),
+        #[cfg(not(feature = "pq"))]
+        _ => Err(invalid("h_batch requires --features pq")),
+        #[cfg(feature = "pq")]
         height => height
             .as_u64()
             .map(Some)
@@ -2621,6 +2653,7 @@ fn h_batch(autobahn: &[u8]) -> Result<Option<u64>> {
 /// `pq_consensus`: every validator then has a `pq_root_key`, its
 /// SLH-DSA-SHA2-256s root key, and a `pq_hot_cert`, that key's certificate
 /// of the validator's hot key.
+#[cfg(feature = "pq")]
 fn install_hot_keys(config: &Value, validators: &[Value]) -> Result<()> {
     let scheme = match &config["pq_consensus"] {
         Value::Null => return Ok(()),
@@ -2706,6 +2739,7 @@ async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> 
     let timed_out = |_| Error::new(ErrorKind::TimedOut, "handshake timed out");
     let mux = Mux::new(client_config());
     let run = mux.clone();
+    #[cfg(feature = "pq")]
     if tls::enabled() {
         let open = |plane| async move {
             let conn = tls::connect(tcp::dial(&peer.address).await?, plane).await?;
@@ -3057,6 +3091,23 @@ mod tests {
     use seth_state_layout::flat::{self, Write};
     use seth_state_layout::{balance_key, nonce_key, storage_key};
     use seth_validator::mempool::Refused;
+
+    #[test]
+    fn batch_activation_requires_explicit_support() {
+        assert_eq!(h_batch(b"{}").unwrap(), None);
+        let height = h_batch(br#"{"h_batch":0}"#);
+        #[cfg(feature = "pq")]
+        assert_eq!(height.unwrap(), Some(0));
+        #[cfg(not(feature = "pq"))]
+        assert!(height.unwrap_err().to_string().contains("--features pq"));
+    }
+
+    #[cfg(not(feature = "pq"))]
+    #[test]
+    fn refuses_pq_consensus_before_loading_validators() {
+        let err = load(br#"{"pq_consensus":"mldsa65"}"#).err().unwrap();
+        assert!(err.to_string().contains("--features pq"));
+    }
 
     fn parse(args: &[&str]) -> std::result::Result<Flags, String> {
         flags(args.iter().map(|a| a.to_string()))
@@ -5214,12 +5265,8 @@ mod tests {
             )
         };
         let (k1, k2) = ("11".repeat(32), "22".repeat(32));
-        let file = env::temp_dir().join(format!("seth-follow-config-{}", std::process::id()));
-        let load = |json: String| {
-            fs::write(&file, json).unwrap();
-            load(file.to_str().unwrap())
-        };
-        let ok = load(format!(
+        let load = |json: &str| load(json.as_bytes());
+        let ok = load(&format!(
             r#"{{"validators":[{},{}]}}"#,
             v(&k1, &k1),
             v(&k2, &k2)
@@ -5238,9 +5285,8 @@ mod tests {
             "{}".into(),
             "not json".into(),
         ] {
-            assert!(load(bad.clone()).is_err(), "{bad}");
+            assert!(load(&bad).is_err(), "{bad}");
         }
-        fs::remove_file(&file).unwrap();
     }
 
     #[test]

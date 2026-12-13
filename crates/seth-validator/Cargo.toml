@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "What a Seth node needs to sign as a Giga committee member"
 
+[features]
+pq = ["seth-p2p/pq"]
+
 [dependencies]
 alloy-primitives.workspace = true
 base64 = "=0.22.1"

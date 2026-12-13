@@ -71,7 +71,7 @@ nothing tells it so today except the missing receipts.
 
 ### Bytes and cost by batch size
 
-`cargo run --release -p seth-pqscale -- batch`, a 68-byte call per
+`cargo run --release -p seth-pqscale --features pq -- batch`, a 68-byte call per
 transaction, one core **[measured]**:
 
 | Scheme | Per signature | Auth B/tx | Block B/tx | Surcharge gas/tx | Sign µs/tx | Verify µs/tx |

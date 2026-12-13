@@ -15,6 +15,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use hkdf::Hkdf;
 use merlin::Transcript;
 use prost::Message;
+#[cfg(feature = "pq")]
 use seth_pq::kem;
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -41,6 +42,7 @@ struct Preface {
 }
 
 /// One peer's ML-KEM half of a hybrid agreement.
+#[cfg(feature = "pq")]
 struct Kem {
     public: Vec<u8>,
     /// What this peer encapsulated to the other's key.
@@ -64,7 +66,7 @@ impl<S: AsyncRead + AsyncWrite> SecretConnection<S> {
     where
         S: Unpin,
     {
-        Self::agree(io, crate::hot::scheme().is_some()).await
+        Self::agree(io, crate::hot::enabled()).await
     }
 
     /// A connection over `io`, which already seals and authenticates what
@@ -84,11 +86,19 @@ impl<S: AsyncRead + AsyncWrite> SecretConnection<S> {
     where
         S: Unpin,
     {
+        #[cfg(not(feature = "pq"))]
+        if hybrid {
+            return Err(invalid("hybrid agreement requires --features pq"));
+        }
         let local = EphemeralSecret::random();
         let local_public = PublicKey::from(&local).to_bytes();
+        #[cfg(feature = "pq")]
         let kem = hybrid.then(kem::Secret::new);
         let preface = Preface {
             sts_public_key: local_public.to_vec(),
+            #[cfg(not(feature = "pq"))]
+            mlkem_public_key: Vec::new(),
+            #[cfg(feature = "pq")]
             mlkem_public_key: kem.as_ref().map(kem::Secret::public).unwrap_or_default(),
         };
         write_sized(&mut io, &preface.encode_to_vec()).await?;
@@ -103,6 +113,7 @@ impl<S: AsyncRead + AsyncWrite> SecretConnection<S> {
         if !dh.was_contributory() {
             return Err(invalid("low-order ephemeral key"));
         }
+        #[cfg(feature = "pq")]
         let (local_kem, remote_kem) = match kem {
             None if remote_preface.mlkem_public_key.is_empty() => (None, None),
             None => return Err(invalid("the peer offers a hybrid agreement")),
@@ -128,10 +139,15 @@ impl<S: AsyncRead + AsyncWrite> SecretConnection<S> {
                 (Some(local), Some(remote))
             }
         };
+        #[cfg(not(feature = "pq"))]
+        if !remote_preface.mlkem_public_key.is_empty() {
+            return Err(invalid("the peer offers a hybrid agreement"));
+        }
         let keys = derive(
             &local_public,
             &remote,
             dh.as_bytes(),
+            #[cfg(feature = "pq")]
             local_kem.as_ref().zip(remote_kem.as_ref()),
         );
         let (r, w) = tokio::io::split(io);
@@ -152,7 +168,12 @@ struct Keys {
 /// The session keys of the peers with X25519 keys `local` and `remote` and
 /// shared secret `dh`, and with the ML-KEM halves `kem` (local, remote) of
 /// a hybrid agreement.
-fn derive(local: &[u8; 32], remote: &[u8; 32], dh: &[u8; 32], kem: Option<(&Kem, &Kem)>) -> Keys {
+fn derive(
+    local: &[u8; 32],
+    remote: &[u8; 32],
+    dh: &[u8; 32],
+    #[cfg(feature = "pq")] kem: Option<(&Kem, &Kem)>,
+) -> Keys {
     let local_is_least = local <= remote;
     let (lo, hi) = if local_is_least {
         (local, remote)
@@ -163,7 +184,11 @@ fn derive(local: &[u8; 32], remote: &[u8; 32], dh: &[u8; 32], kem: Option<(&Kem,
     transcript.append_message(b"EPHEMERAL_LOWER_PUBLIC_KEY", lo);
     transcript.append_message(b"EPHEMERAL_UPPER_PUBLIC_KEY", hi);
     transcript.append_message(b"DH_SECRET", dh);
+    #[cfg(not(feature = "pq"))]
+    let secret = dh;
+    #[cfg(feature = "pq")]
     let mut secret = dh.to_vec();
+    #[cfg(feature = "pq")]
     if let Some((local, remote)) = kem {
         let (lo, hi) = if local_is_least {
             (local, remote)
@@ -180,7 +205,7 @@ fn derive(local: &[u8; 32], remote: &[u8; 32], dh: &[u8; 32], kem: Option<(&Kem,
     }
     let mut challenge = [0; 32];
     transcript.challenge_bytes(b"SECRET_CONNECTION_MAC", &mut challenge);
-    let (send, recv) = aead_secrets(&secret, local_is_least);
+    let (send, recv) = aead_secrets(secret.as_slice(), local_is_least);
     Keys {
         send,
         recv,
@@ -462,6 +487,26 @@ mod tests {
         tokio::join!(send, recv);
     }
 
+    #[cfg(not(feature = "pq"))]
+    #[tokio::test]
+    async fn classical_peers_refuse_hybrid_agreement() {
+        let (a, b) = tokio::io::duplex(4096);
+        assert!(SecretConnection::agree(a, true).await.is_err());
+        drop(b);
+
+        let (mut a, b) = tokio::io::duplex(4096);
+        let hybrid = Preface {
+            sts_public_key: PublicKey::from(&EphemeralSecret::random())
+                .as_bytes()
+                .to_vec(),
+            mlkem_public_key: vec![1],
+        };
+        write_sized(&mut a, &hybrid.encode_to_vec()).await.unwrap();
+        let err = SecretConnection::new(b).await.err().unwrap();
+        assert!(err.to_string().contains("hybrid"));
+    }
+
+    #[cfg(feature = "pq")]
     #[tokio::test]
     async fn hybrid_peers_agree_and_refuse_a_classical_peer() {
         let (a, b) = tokio::io::duplex(4096);
@@ -486,6 +531,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "pq")]
     fn a_hybrid_session_depends_on_every_secret() {
         let kem = |secret: u8| Kem {
             public: vec![1],

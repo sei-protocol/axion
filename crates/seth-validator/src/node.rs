@@ -1562,7 +1562,7 @@ impl Node {
 
     /// Counts and serves this member's own lane vote.
     fn vote(&self, st: &mut State, v: LaneVote) {
-        if hot::scheme().is_some() {
+        if hot::enabled() {
             if let Some((lane, header)) = vote_header(&v).and_then(|h| Some((lane_of(h)?, h))) {
                 st.tips.hold(lane, header);
             }
@@ -1646,7 +1646,7 @@ impl Node {
     /// stands for those before it.
     fn tip_vote(&self, st: &mut State) {
         let member = st.epoch.committee.member(&self.key).is_some();
-        if hot::scheme().is_none() || !st.tips.due || !member {
+        if !hot::enabled() || !st.tips.due || !member {
             return;
         }
         let v = LaneVote {
@@ -1914,16 +1914,16 @@ impl Node {
             if !has_room(st) {
                 continue;
             }
-            let (mut cuts, tip_votes) = match hot::scheme() {
-                Some(_) => {
-                    let first = |lane: &[u8; 32]| st.tally.lanes.get(lane).map_or(0, |(f, _)| *f);
-                    st.tips.cuts(&st.epoch, &st.lanes, first)
-                }
-                None => Default::default(),
+            let (mut cuts, tip_votes) = if hot::enabled() {
+                let first = |lane: &[u8; 32]| st.tally.lanes.get(lane).map_or(0, |(f, _)| *f);
+                st.tips.cuts(&st.epoch, &st.lanes, first)
+            } else {
+                Default::default()
             };
-            let qcs = match hot::scheme() {
-                Some(_) => cuts.iter().map(|(k, cut)| (*k, cut.qc.clone())).collect(),
-                None => st.tally.usable(),
+            let qcs = if hot::enabled() {
+                cuts.iter().map(|(k, cut)| (*k, cut.qc.clone())).collect()
+            } else {
+                st.tally.usable()
             };
             if let Some(mut p) = st
                 .consensus
@@ -1934,7 +1934,7 @@ impl Node {
                 let lanes = p.lane_qcs.iter().filter_map(|q| lane_of(q.header()?));
                 let headers = lanes.filter_map(|lane| cuts.remove(&lane));
                 p.tip_headers = headers.flat_map(|cut| cut.headers).collect();
-                if hot::scheme().is_some() && !p.lane_qcs.is_empty() {
+                if hot::enabled() && !p.lane_qcs.is_empty() {
                     p.tip_votes = tip_votes;
                 }
                 Stats::bump(&self.stats.proposals);
@@ -2246,7 +2246,7 @@ impl Node {
     }
 
     fn take_lane_vote(&self, peer: [u8; 32], v: &LaneVote) -> Result<()> {
-        if hot::scheme().is_some() {
+        if hot::enabled() {
             return v
                 .tip_vote
                 .as_ref()
@@ -2652,7 +2652,7 @@ impl Node {
                         }
                     }
                     // Only a post-quantum committee has its tip headers verified.
-                    if hot::scheme().is_some() {
+                    if hot::enabled() {
                         for h in &p.tip_headers {
                             if let (Some(lane), Ok(hash)) = (lane_of(h), block_header_hash(h)) {
                                 st.tally.hear(lane, h, hash);

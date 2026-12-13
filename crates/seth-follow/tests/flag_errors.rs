@@ -32,7 +32,7 @@ fn bad_flags_say_what_is_wrong() {
 }
 
 #[test]
-fn refuses_a_committee_without_an_evm_alloc() {
+fn refuses_an_incompatible_evm_alloc() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let key = |prefix: &str| format!("{prefix}{}", "01".repeat(32));
@@ -47,10 +47,17 @@ fn refuses_a_committee_without_an_evm_alloc() {
         r#"{"consensus_params":{"block":{"max_gas":"35000000"}}}"#,
     )
     .unwrap();
+    #[cfg(not(feature = "pq"))]
+    let registry = format!(
+        r#","evm_alloc":{{"0x{:040x}":{{"balance":"0x1","storage":{{"0x{:064x}":"0x{:064x}"}}}}}}"#,
+        0x5105, 0, 1
+    );
     for (alloc, want) in [
         ("", "sets no evm_alloc"),
         (r#","evm_alloc":null"#, "sets no evm_alloc"),
         (r#","evm_alloc":{}"#, "evm_alloc funds no account"),
+        #[cfg(not(feature = "pq"))]
+        (registry.as_str(), "SIP-5 genesis requires --features pq"),
     ] {
         let config = dir.join("autobahn.json");
         let text = format!(r#"{{"evm_chain_id":713714{alloc},"validators":{validators}}}"#);

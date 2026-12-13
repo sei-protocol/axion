@@ -1171,6 +1171,7 @@ async fn announces_each_head_in_order() {
 
 /// A batch of `count` SIP-5 transfers from one sender, as it is sent: the
 /// envelope and each transaction's hash.
+#[cfg(feature = "pq")]
 fn pq_batch(first_nonce: u64, count: u64) -> (String, Vec<String>) {
     use seth_sip5::tx::{encode_batch, sign_batch, Fees, PqAuthTx};
     let key = seth_pq::account::Key::from_seed(seth_pq::account::ML_DSA_87, &[7; 32]).expect("key");
@@ -1208,6 +1209,7 @@ fn pq_batch(first_nonce: u64, count: u64) -> (String, Vec<String>) {
 /// batch, serves each while it is pending and announces each, with a node
 /// behind it that knows nothing but `eth_sendRawTransaction`.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "pq")]
 async fn a_follower_names_and_serves_every_transaction_of_a_batch() {
     use jsonrpsee::core::client::SubscriptionClientT;
     use jsonrpsee::server::{RpcModule, ServerBuilder};

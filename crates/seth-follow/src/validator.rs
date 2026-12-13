@@ -2,11 +2,14 @@
 //! consensus with the other members while the follower executes the roads
 //! they finalise and app-votes for each.
 
+#[cfg(feature = "pq")]
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Result};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(feature = "pq")]
+use std::sync::Mutex;
 use std::time::Duration;
 
 use seth_p2p::autobahn::Timestamp;
@@ -14,7 +17,10 @@ use seth_p2p::follow::Epochs;
 use seth_p2p::giga::{client_config, server_config, BULK_KINDS};
 use seth_p2p::handshake::{handshake_as_validator_over, node_id, Peer as Remote, Validator};
 use seth_p2p::mux::Mux;
-use seth_p2p::secret::{Challenge, SecretConnection};
+#[cfg(feature = "pq")]
+use seth_p2p::secret::Challenge;
+use seth_p2p::secret::SecretConnection;
+#[cfg(feature = "pq")]
 use seth_p2p::tls::{self, Io, Plane};
 use seth_p2p::{ed25519, tcp};
 use seth_validator::mempool::Limits;
@@ -119,7 +125,9 @@ pub async fn start(
         evm_rpc: opts.evm_rpc.clone(),
         outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
         handshaking: Hosts::new(MAX_HANDSHAKES_PER_HOST),
+        #[cfg(feature = "pq")]
         waiting: Hosts::new(MAX_HANDSHAKES_PER_HOST),
+        #[cfg(feature = "pq")]
         unpaired: Mutex::default(),
     };
     let me = Arc::new(me);
@@ -199,24 +207,33 @@ struct Me {
     handshaking: Arc<Hosts>,
     /// The inbound TLS control connections waiting for their bulk
     /// connection, as many from one host as may handshake.
+    #[cfg(feature = "pq")]
     waiting: Arc<Hosts>,
     /// The inbound TLS control connections waiting for their bulk
     /// connection, by challenge.
+    #[cfg(feature = "pq")]
     unpaired: Mutex<HashMap<Challenge, Unpaired>>,
 }
 
 /// An authenticated connection to a peer.
+#[cfg(feature = "pq")]
 type Conn = SecretConnection<Io>;
 
+#[cfg(not(feature = "pq"))]
+type Conn = SecretConnection<TcpStream>;
+
 /// Who opened a control connection, and where its bulk connection goes.
+#[cfg(feature = "pq")]
 struct Unpaired {
     who: Identity,
     bulk: oneshot::Sender<Conn>,
 }
 
 /// The node key and validator key a peer proved in its handshake.
+#[cfg(feature = "pq")]
 type Identity = ([u8; 32], Option<[u8; 32]>);
 
+#[cfg(feature = "pq")]
 fn identity(remote: &Remote) -> Identity {
     (remote.node_key, remote.validator.as_ref().map(|v| v.key))
 }
@@ -253,11 +270,20 @@ impl Me {
     /// Opens a connection to the peer at `address`, and over TLS its bulk
     /// connection too.
     async fn open(&self, address: &str) -> Result<(Conn, Option<Conn>, Remote)> {
-        if !tls::enabled() {
-            let conn = SecretConnection::new(Io::Tcp(tcp::dial(address).await?)).await?;
-            let (conn, remote) = self.handshake(conn).await?;
-            return Ok((conn, None, remote));
+        #[cfg(feature = "pq")]
+        if tls::enabled() {
+            return self.open_tls(address).await;
         }
+        let io = tcp::dial(address).await?;
+        #[cfg(feature = "pq")]
+        let io = Io::Tcp(io);
+        let conn = SecretConnection::new(io).await?;
+        let (conn, remote) = self.handshake(conn).await?;
+        Ok((conn, None, remote))
+    }
+
+    #[cfg(feature = "pq")]
+    async fn open_tls(&self, address: &str) -> Result<(Conn, Option<Conn>, Remote)> {
         let open = |plane| async move {
             let conn = tls::connect(tcp::dial(address).await?, plane).await?;
             self.handshake(conn).await
@@ -291,14 +317,20 @@ impl Me {
         from: SocketAddr,
         admitted: &mut Option<Place>,
     ) -> Result<Option<(Conn, Option<Conn>, Remote)>> {
-        if !tls::enabled() {
-            let conn = SecretConnection::new(Io::Tcp(io)).await?;
-            let (conn, remote) = self.handshake(conn).await?;
-            return Ok(Some((conn, None, remote)));
+        #[cfg(feature = "pq")]
+        if tls::enabled() {
+            return self.take_tls(io, from, admitted).await;
         }
-        self.take_tls(io, from, admitted).await
+        #[cfg(not(feature = "pq"))]
+        let _ = (from, admitted);
+        #[cfg(feature = "pq")]
+        let io = Io::Tcp(io);
+        let conn = SecretConnection::new(io).await?;
+        let (conn, remote) = self.handshake(conn).await?;
+        Ok(Some((conn, None, remote)))
     }
 
+    #[cfg(feature = "pq")]
     async fn take_tls(
         &self,
         io: TcpStream,
@@ -549,7 +581,9 @@ mod tests {
             evm_rpc: String::new(),
             outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
             handshaking: Hosts::new(MAX_HANDSHAKES_PER_HOST),
+            #[cfg(feature = "pq")]
             waiting: Hosts::new(MAX_HANDSHAKES_PER_HOST),
+            #[cfg(feature = "pq")]
             unpaired: Mutex::default(),
         };
         (me, listener, dir)
@@ -590,6 +624,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "pq")]
     async fn a_bulk_connection_joins_only_its_own_control_connection() {
         let (me, listener, dir) = listening("planes").await;
         let (me, listener) = (Arc::new(me), Arc::new(listener));

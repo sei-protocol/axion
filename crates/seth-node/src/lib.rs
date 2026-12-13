@@ -47,6 +47,10 @@ pub struct Node {
 impl Node {
     /// Builds the genesis state and replays the block log in `data`.
     pub fn open(genesis: &Value, data: &Path) -> Result<Self, String> {
+        #[cfg(not(feature = "pq"))]
+        if !genesis["h_batch"].is_null() || !genesis["pq_consensus"].is_null() {
+            return Err("post-quantum genesis requires --features pq".into());
+        }
         let field = |name: &str| {
             genesis[name]
                 .as_u64()

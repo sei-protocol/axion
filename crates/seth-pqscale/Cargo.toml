@@ -4,16 +4,33 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+pq = [
+    "dep:alloy-primitives",
+    "dep:aws-lc-rs",
+    "dep:fips204",
+    "dep:fips205",
+    "dep:libcrux-ml-dsa",
+    "dep:serde_json",
+    "dep:seth-pq",
+    "dep:seth-sip5",
+    "dep:slh-dsa",
+]
+
 [dependencies]
-alloy-primitives.workspace = true
-aws-lc-rs = "=1.19.0"
-fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-87"] }
-fips205 = "=0.4.1"
-libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["std", "mldsa87"] }
-serde_json.workspace = true
-seth-pq = { path = "../seth-pq" }
-seth-sip5 = { path = "../seth-sip5" }
-slh-dsa = "=0.2.0"
+alloy-primitives = { optional = true, workspace = true }
+aws-lc-rs = { optional = true, version = "=1.19.0" }
+fips204 = { optional = true, version = "=0.4.6", default-features = false, features = ["ml-dsa-87"] }
+fips205 = { optional = true, version = "=0.4.1" }
+libcrux-ml-dsa = { optional = true, version = "=0.0.12", default-features = false, features = ["std", "mldsa87"] }
+serde_json = { optional = true, workspace = true }
+seth-pq = { optional = true, path = "../seth-pq", features = ["pq"] }
+seth-sip5 = { optional = true, path = "../seth-sip5", features = ["pq"] }
+slh-dsa = { optional = true, version = "=0.2.0" }
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "seth-pqscale"
+required-features = ["pq"]

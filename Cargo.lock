@@ -4740,7 +4740,6 @@ dependencies = [
  "k256 0.13.4",
  "once_cell",
  "seth-crypto",
- "seth-pq",
  "seth-sip5",
 ]
 

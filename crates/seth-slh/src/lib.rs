@@ -1,3 +1,5 @@
+#![cfg(feature = "pq")]
+
 //! SLH-DSA signing for the SHAKE parameter sets of FIPS 205, with the FORS
 //! trees and the XMSS leaves of every hypertree layer computed on a bounded
 //! number of threads. Each of them depends only on the keys and on indices
@@ -613,7 +615,7 @@ mod bench {
     use std::time::Instant;
 
     /// Prints the median and 99th percentile of signing at 192f by thread
-    /// count: `cargo test -p seth-slh --release sign_times -- --ignored --nocapture`.
+    /// count: `cargo test -p seth-slh --features pq --release sign_times -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn sign_times() {

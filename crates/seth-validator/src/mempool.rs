@@ -4,6 +4,8 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+#[cfg(feature = "pq")]
+use std::hash::{BuildHasher, RandomState};
 use std::time::SystemTime;
 
 use alloy_primitives::U256;
@@ -19,7 +21,7 @@ pub const MAX_HELD_AHEAD: u64 = 64;
 /// The roads a held transaction waits for the nonces below it.
 pub const HELD_ROADS: u64 = 1_000;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Tx {
     pub raw: Vec<u8>,
     pub sender: [u8; 20],
@@ -32,6 +34,40 @@ pub struct Tx {
     pub cost: [u8; 32],
     /// Its place in the batch one signature authorizes, see [`Batch`].
     pub batch: Batch,
+    /// What a replacement must outbid, see [`Fees`].
+    #[cfg(feature = "pq")]
+    pub fees: Fees,
+}
+
+/// The fee caps of a transaction: `max_priority_fee_per_gas` and
+/// `max_fee_per_gas`, both the gas price of a legacy transaction.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Fees {
+    pub tip: u128,
+    pub cap: u128,
+}
+
+#[cfg(feature = "pq")]
+impl Fees {
+    /// Ten percent more, rounded up, and at least one more per cap.
+    fn bumped(self) -> Option<Self> {
+        let bump = |fee: u128| fee.checked_add(fee.div_ceil(10).max(1));
+        Some(Self {
+            tip: bump(self.tip)?,
+            cap: bump(self.cap)?,
+        })
+    }
+
+    fn max(self, other: Self) -> Self {
+        Self {
+            tip: self.tip.max(other.tip),
+            cap: self.cap.max(other.cap),
+        }
+    }
+
+    fn covers(self, least: Self) -> bool {
+        self.tip >= least.tip && self.cap >= least.cap
+    }
 }
 
 /// The place of a transaction among those one signature authorizes together:
@@ -77,6 +113,18 @@ pub enum Refused {
     Sender,
     /// The executed state given is older than the one the pool last saw.
     Stale,
+    /// A replacement, or a transaction taking a nonce one vacated, must
+    /// offer at least `want` in every transaction.
+    Underpriced { want: Fees },
+    /// No representable fee can outbid a queued fee by ten percent.
+    FeeLimit,
+    /// The transaction to replace is in a lane block already.
+    Sealed,
+    /// A replacement must start where a transaction signed alone, or a
+    /// whole batch, starts.
+    MidBatch,
+    /// The same bytes are still pending in this lane.
+    Known,
 }
 
 /// The nonces a sender has in the pool or in lane blocks not yet executed.
@@ -89,6 +137,77 @@ struct Pending {
     /// The cost of the transactions from `first`, and of those finalised
     /// but not yet seen executed.
     owed: U256,
+    /// The sender's pending transactions, by ascending nonce, so that
+    /// sending one again or replacing them does not read the whole queue.
+    #[cfg(feature = "pq")]
+    queued: VecDeque<Queued>,
+}
+
+#[cfg(feature = "pq")]
+impl Pending {
+    fn mark_sealed(&mut self, nonce: u64, sealed: bool) {
+        let offset = self.next - self.queued.len() as u64;
+        if let Some(tx) = nonce
+            .checked_sub(offset)
+            .and_then(|i| self.queued.get_mut(i as usize))
+        {
+            tx.sealed = sealed;
+        }
+    }
+}
+
+/// What a replacement needs of a queued transaction.
+#[cfg(feature = "pq")]
+struct Queued {
+    nonce: u64,
+    sealed: bool,
+    /// Whether it starts a batch or is in none.
+    starts: bool,
+    fees: Fees,
+    cost: U256,
+    /// Its bytes, hashed with the pool's key.
+    print: u64,
+}
+
+/// Minimum bid for a vacated range. The map key holds its last nonce.
+#[cfg(feature = "pq")]
+struct Floor {
+    first: u64,
+    fees: Fees,
+    /// The road whose execution forgets it.
+    until: u64,
+}
+
+#[cfg(feature = "pq")]
+type Floors = BTreeMap<([u8; 20], u64), Floor>;
+
+#[cfg(feature = "pq")]
+fn prune(floors: &mut Floors, sender: [u8; 20], executed: u64) {
+    while let Some((&key, _)) = floors.range((sender, 0)..(sender, executed)).next() {
+        floors.remove(&key);
+    }
+}
+
+#[cfg(feature = "pq")]
+fn bid(floors: &Floors, tx: &Tx) -> Option<Fees> {
+    let (_, floor) = floors
+        .range((tx.sender, tx.nonce)..=(tx.sender, u64::MAX))
+        .next()?;
+    (tx.nonce >= floor.first).then_some(floor.fees)
+}
+
+#[cfg(feature = "pq")]
+impl Queued {
+    fn of(tx: &Tx, prints: &RandomState) -> Self {
+        Self {
+            nonce: tx.nonce,
+            sealed: false,
+            starts: tx.batch.before == 0,
+            fees: tx.fees,
+            cost: U256::from_be_bytes(tx.cost),
+            print: prints.hash_one(&tx.raw),
+        }
+    }
 }
 
 /// A transaction held until its sender's nonces below it arrive.
@@ -130,6 +249,9 @@ pub struct Mempool {
     held: HashMap<[u8; 20], BTreeMap<u64, Held>>,
     /// The transactions in `held`, at most a tenth of the capacity.
     held_len: usize,
+    /// At most `capacity` disjoint ranges, each for [`HELD_ROADS`] roads.
+    #[cfg(feature = "pq")]
+    floors: Floors,
     /// The `executed_below` when `held` last dropped what had waited long
     /// enough.
     expired_below: u64,
@@ -138,6 +260,15 @@ pub struct Mempool {
     runs: u64,
     /// The roads below this one have executed.
     executed_below: u64,
+    /// The queued transactions replacements have taken out.
+    #[cfg(feature = "pq")]
+    replaced: u64,
+    /// Whether a transaction may replace queued ones.
+    #[cfg(feature = "pq")]
+    replaces: bool,
+    /// A per-pool fingerprint for recognizing resubmissions.
+    #[cfg(feature = "pq")]
+    prints: RandomState,
 }
 
 impl Mempool {
@@ -152,11 +283,36 @@ impl Mempool {
             finalised: VecDeque::new(),
             held: HashMap::new(),
             held_len: 0,
+            #[cfg(feature = "pq")]
+            floors: Floors::new(),
             expired_below: 0,
             ids: 0,
             runs: 0,
             executed_below: 0,
+            #[cfg(feature = "pq")]
+            replaced: 0,
+            #[cfg(feature = "pq")]
+            replaces: false,
+            #[cfg(feature = "pq")]
+            prints: RandomState::new(),
         }
+    }
+
+    /// The queued transactions replacements have taken out since the pool
+    /// opened.
+    #[cfg(feature = "pq")]
+    pub fn replaced(&self) -> u64 {
+        self.replaced
+    }
+
+    /// Only an active SIP-5 registry permits replacement.
+    pub(crate) fn set_replaces(&mut self, replaces: bool) {
+        #[cfg(feature = "pq")]
+        {
+            self.replaces = replaces;
+        }
+        #[cfg(not(feature = "pq"))]
+        let _ = replaces;
     }
 
     /// Whether a state that executed only the roads below `next` is older
@@ -228,18 +384,52 @@ impl Mempool {
         };
         let (sender, count) = (first.sender, txs.len() as u64);
         let want = self.next_nonce(&sender, executed);
+        if first.nonce.checked_add(count).is_none()
+            || txs
+                .iter()
+                .enumerate()
+                .any(|(i, tx)| tx.sender != sender || tx.nonce != first.nonce + i as u64)
+        {
+            return Err(Refused::Nonce { want });
+        }
+        #[cfg(feature = "pq")]
+        if self.replaces && first.nonce < want {
+            self.replace(txs, executed, balance)?;
+            self.release(sender, executed, balance);
+            return Ok(());
+        }
         if first.nonce != want {
             return Err(Refused::Nonce { want });
         }
         if want - executed + count > MAX_SENDER_TXS {
             return Err(Refused::Sender);
         }
-        let (mut bytes, mut wanted, mut estimated) = (0usize, 0u64, 0u64);
-        let mut owed = self.pending.get(&sender).map_or(U256::ZERO, |p| p.owed);
+        let owed = self.pending.get(&sender).map_or(U256::ZERO, |p| p.owed);
+        self.check_batch(&txs, owed, balance)?;
+        if self.queue.len() + txs.len() > self.capacity {
+            return Err(Refused::Full);
+        }
+        #[cfg(feature = "pq")]
         for tx in &txs {
+            if let Some(want) = bid(&self.floors, tx).filter(|want| !tx.fees.covers(*want)) {
+                return Err(Refused::Underpriced { want });
+            }
+        }
+        for tx in txs {
+            self.queue_tx(tx, executed, balance)?;
+        }
+        self.release(sender, executed, balance);
+        Ok(())
+    }
+
+    fn check_batch(&self, txs: &[Tx], mut owed: U256, balance: U256) -> Result<(), Refused> {
+        let (mut bytes, mut wanted, mut estimated) = (0usize, 0u64, 0u64);
+        for tx in txs {
             bytes += tx.raw.len();
-            wanted = wanted.saturating_add(tx.gas_wanted);
-            estimated = estimated.saturating_add(tx.gas_estimated);
+            wanted = wanted.checked_add(tx.gas_wanted).ok_or(Refused::TooLarge)?;
+            estimated = estimated
+                .checked_add(tx.gas_estimated)
+                .ok_or(Refused::TooLarge)?;
             owed = owed
                 .checked_add(U256::from_be_bytes(tx.cost))
                 .ok_or(Refused::Funds { want: U256::MAX })?;
@@ -250,13 +440,6 @@ impl Mempool {
         if owed > balance {
             return Err(Refused::Funds { want: owed });
         }
-        if self.queue.len() + txs.len() > self.capacity {
-            return Err(Refused::Full);
-        }
-        for tx in txs {
-            self.queue_tx(tx, executed, balance)?;
-        }
-        self.release(sender, executed, balance);
         Ok(())
     }
 
@@ -264,6 +447,13 @@ impl Mempool {
     /// queues none of the held transactions it lets follow.
     #[inline(always)]
     fn queue_tx(&mut self, tx: Tx, executed: u64, balance: U256) -> Result<(), Refused> {
+        #[cfg(feature = "pq")]
+        if !self.floors.is_empty() {
+            prune(&mut self.floors, tx.sender, executed);
+            if let Some(want) = bid(&self.floors, &tx).filter(|want| !tx.fees.covers(*want)) {
+                return Err(Refused::Underpriced { want });
+            }
+        }
         // The sender is looked up once, with the rule of `next_nonce`.
         let entry = match self.pending.entry(tx.sender) {
             Entry::Occupied(p) if p.get().next <= executed => {
@@ -278,12 +468,16 @@ impl Mempool {
         };
         // One branch for both refusals keeps the accepted path as fast as
         // with the nonce check alone.
-        if tx.nonce != want || want - executed >= MAX_SENDER_TXS {
+        if tx.nonce != want || want - executed >= MAX_SENDER_TXS || want == u64::MAX {
             return if tx.nonce == want {
                 Err(Refused::Sender)
             } else if tx.nonce > want {
                 self.hold(tx, executed, want, balance)
             } else {
+                #[cfg(feature = "pq")]
+                if self.replaces {
+                    return self.replace(vec![tx], executed, balance);
+                }
                 Err(Refused::Nonce { want })
             };
         }
@@ -312,12 +506,114 @@ impl Mempool {
                 next: tx.nonce,
                 id: self.runs,
                 owed: U256::ZERO,
+                #[cfg(feature = "pq")]
+                queued: VecDeque::new(),
             }
         });
         self.ids += 1;
         p.next += 1;
         p.owed = want;
+        #[cfg(feature = "pq")]
+        p.queued.push_back(Queued::of(&tx, &self.prints));
         self.queue.push_back(tx);
+        Ok(())
+    }
+
+    /// Replaces the sender's queued transactions from the first nonce of
+    /// `txs` on with `txs`: one transaction signed alone or one whole batch,
+    /// in nonce order, whose first nonce the pool already has.
+    ///
+    /// The transaction at that nonce must still be queued, not in a lane
+    /// block, and start a batch if it is in one, since the part of a batch
+    /// before it would be left unauthorized. Replacement cancels the entire
+    /// suffix, even independent transactions after the replaced batch.
+    /// The sender resubmits those it still wants. Each of `txs` outbids
+    /// the highest fee caps among all that go by [`Fees::bumped`], and so
+    /// does whatever later takes a nonce they leave empty: a replacement
+    /// costs its sender as much per nonce whether or not it fills it.
+    ///
+    /// Finding the sender's transactions reads the whole queue.
+    #[cold]
+    #[inline(never)]
+    #[cfg(feature = "pq")]
+    fn replace(&mut self, txs: Vec<Tx>, executed: u64, balance: U256) -> Result<(), Refused> {
+        let (sender, first) = (txs[0].sender, txs[0].nonce);
+        let Some(p) = self.pending.get(&sender) else {
+            return Err(Refused::Nonce { want: executed });
+        };
+        let (next, owed) = (p.next, p.owed);
+        if first < executed {
+            return Err(Refused::Nonce { want: next });
+        }
+        let (mut goes, mut cost, mut least) = (0, U256::ZERO, Fees::default());
+        let (mut starts, mut same) = (None, 0);
+        for queued in p.queued.iter().rev().take_while(|q| q.nonce >= first) {
+            if queued.nonce == first {
+                starts = Some((queued.starts, queued.sealed));
+            }
+            let again = txs.get((queued.nonce - first) as usize);
+            let again = again.map(|again| self.prints.hash_one(&again.raw));
+            same += usize::from(again == Some(queued.print));
+            goes += 1;
+            cost = cost.saturating_add(queued.cost);
+            least = least.max(queued.fees);
+        }
+        match starts {
+            Some(_) if same == txs.len() => return Err(Refused::Known),
+            None | Some((_, true)) => return Err(Refused::Sealed),
+            Some((false, false)) => return Err(Refused::MidBatch),
+            Some((true, false)) => {}
+        }
+        let least = txs
+            .iter()
+            .filter_map(|tx| bid(&self.floors, tx))
+            .fold(least.bumped().ok_or(Refused::FeeLimit)?, Fees::max);
+        if !txs.iter().all(|tx| tx.fees.covers(least)) {
+            return Err(Refused::Underpriced { want: least });
+        }
+        if first - executed + txs.len() as u64 > MAX_SENDER_TXS {
+            return Err(Refused::Sender);
+        }
+        let remaining = owed.saturating_sub(cost);
+        self.check_batch(&txs, remaining, balance)?;
+        let end = first.checked_add(txs.len() as u64).ok_or(Refused::Sender)?;
+        if self.queue.len() - goes + txs.len() > self.capacity {
+            return Err(Refused::Full);
+        }
+        // Leave the price and expiry of any older gap beyond `next` alone.
+        if end < next {
+            let gap = (sender, end)..(sender, next);
+            if self.floors.len() >= self.capacity && self.floors.range(gap.clone()).next().is_none()
+            {
+                return Err(Refused::Full);
+            }
+            while let Some((&key, _)) = self.floors.range(gap.clone()).next() {
+                self.floors.remove(&key);
+            }
+            if let Some((_, older)) = self
+                .floors
+                .range_mut((sender, next)..=(sender, u64::MAX))
+                .next()
+            {
+                older.first = older.first.max(next);
+            }
+            let floor = Floor {
+                first: end,
+                fees: least,
+                until: self.executed_below.saturating_add(HELD_ROADS),
+            };
+            self.floors.insert((sender, next - 1), floor);
+        }
+        self.queue
+            .retain(|tx| tx.sender != sender || tx.nonce < first);
+        let p = self.pending.get_mut(&sender).expect("looked up above");
+        p.owed = remaining;
+        p.next = first;
+        p.queued.truncate(p.queued.len() - goes);
+        self.replaced += goes as u64;
+        for tx in txs {
+            self.queue_tx(tx, executed, balance)?;
+        }
         Ok(())
     }
 
@@ -480,6 +776,8 @@ impl Mempool {
                     break;
                 }
             };
+            #[cfg(feature = "pq")]
+            prune(&mut self.floors, sender, executed);
             let f = self.finalised.pop_front().unwrap();
             if executed < after {
                 let id = self.pending.remove(&sender).unwrap().id;
@@ -488,6 +786,10 @@ impl Mempool {
             } else if executed >= p.next {
                 self.pending.remove(&sender);
             } else {
+                #[cfg(feature = "pq")]
+                if p.queued.front().is_some_and(|q| q.nonce == f.tx.nonce) {
+                    p.queued.pop_front();
+                }
                 p.owed = p.owed.saturating_sub(U256::from_be_bytes(f.tx.cost));
             }
         }
@@ -498,6 +800,11 @@ impl Mempool {
         }
         result?;
         self.executed_below = self.executed_below.max(road + 1);
+        #[cfg(feature = "pq")]
+        if !self.floors.is_empty() {
+            let below = self.executed_below;
+            self.floors.retain(|_, floor| floor.until >= below);
+        }
         Ok(())
     }
 
@@ -534,10 +841,14 @@ impl Mempool {
         self.queue.retain(|tx| !restarted.contains_key(&tx.sender));
         let mut result = Ok(());
         let mut front = Vec::new();
-        for (sender, Restart { executed, txs, .. }) in restarted {
-            let mut txs = txs;
+        for (sender, restart) in restarted {
+            let Restart {
+                executed, mut txs, ..
+            } = restart;
             txs.sort_unstable_by_key(|tx| tx.nonce);
             let (mut next, mut owed) = (executed, U256::ZERO);
+            #[cfg(feature = "pq")]
+            let mut queued = VecDeque::new();
             // The cost of the batch being requeued, which is dropped whole
             // if not all of it follows.
             let mut part = U256::ZERO;
@@ -560,6 +871,8 @@ impl Mempool {
                     0 => U256::ZERO,
                     _ => part + U256::from_be_bytes(tx.cost),
                 };
+                #[cfg(feature = "pq")]
+                queued.push_back(Queued::of(&tx, &self.prints));
                 front.push(tx);
             }
             while front
@@ -567,6 +880,8 @@ impl Mempool {
                 .is_some_and(|tx| tx.sender == sender && tx.batch.after > 0)
             {
                 front.pop();
+                #[cfg(feature = "pq")]
+                queued.pop_back();
                 next -= 1;
             }
             owed -= part;
@@ -577,6 +892,8 @@ impl Mempool {
                     next,
                     id: self.runs,
                     owed,
+                    #[cfg(feature = "pq")]
+                    queued,
                 };
                 self.pending.insert(sender, p);
             }
@@ -621,7 +938,9 @@ impl Mempool {
     pub fn unseal(&mut self) {
         for block in self.sealed.drain(..).rev() {
             for (tx, id) in block.into_iter().rev() {
-                if self.pending.get(&tx.sender).is_some_and(|p| p.id == id) {
+                if let Some(_pending) = self.pending.get_mut(&tx.sender).filter(|p| p.id == id) {
+                    #[cfg(feature = "pq")]
+                    _pending.mark_sealed(tx.nonce, false);
                     self.queue.push_front(tx);
                 }
             }
@@ -631,9 +950,14 @@ impl Mempool {
     /// Takes the next block's worth of transactions, in arrival order.
     pub fn seal(&mut self, now: SystemTime) -> Payload {
         let txs: Vec<Tx> = self.queue.drain(..self.count()).collect();
+        let pending = &mut self.pending;
         let held = txs.iter().map(|t| {
-            let id = self.pending.get(&t.sender).map_or(0, |p| p.id);
-            (t.clone(), id)
+            let Some(p) = pending.get_mut(&t.sender) else {
+                return (t.clone(), 0);
+            };
+            #[cfg(feature = "pq")]
+            p.mark_sealed(t.nonce, true);
+            (t.clone(), p.id)
         });
         self.sealed.push_back(held.collect());
         let since = now
@@ -658,6 +982,30 @@ mod tests {
 
     use super::*;
 
+    /// Every pool a test leaves indexes each sender's queued transactions.
+    #[cfg(feature = "pq")]
+    impl Drop for Mempool {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                return;
+            }
+            for (sender, p) in &self.pending {
+                let queued = self.queue.iter().filter(|tx| tx.sender == *sender);
+                let queued: Vec<_> = queued
+                    .filter(|tx| tx.nonce >= p.first)
+                    .map(|tx| (tx.nonce, self.prints.hash_one(&tx.raw)))
+                    .collect();
+                let indexed: Vec<_> = p
+                    .queued
+                    .iter()
+                    .filter(|q| !q.sealed)
+                    .map(|q| (q.nonce, q.print))
+                    .collect();
+                assert_eq!(indexed, queued, "of {sender:?}");
+            }
+        }
+    }
+
     /// A transaction from a sender of its own.
     fn tx(len: usize, gas: u64) -> Tx {
         static SENDERS: AtomicU64 = AtomicU64::new(0);
@@ -670,7 +1018,7 @@ mod tests {
             gas_wanted: gas,
             gas_estimated: gas,
             cost: [0; 32],
-            batch: Default::default(),
+            ..Default::default()
         }
     }
 
@@ -679,6 +1027,380 @@ mod tests {
             sender: [sender; 20],
             nonce,
             ..tx(1, 21_000)
+        }
+    }
+
+    #[cfg(feature = "pq")]
+    mod replacement {
+        use super::*;
+        /// `sender`'s batch of `count` from nonce `first`, each offering `fee`
+        /// for both caps and costing 1.
+        fn priced(sender: u8, first: u64, count: u16, fee: u128) -> Vec<Tx> {
+            (0..count)
+                .map(|i| Tx {
+                    raw: vec![fee as u8, i as u8],
+                    cost: U256::from(1).to_be_bytes(),
+                    batch: Batch {
+                        before: i,
+                        after: count - 1 - i,
+                    },
+                    fees: Fees { tip: fee, cap: fee },
+                    ..from(sender, first + u64::from(i))
+                })
+                .collect()
+        }
+
+        fn single(sender: u8, nonce: u64, fee: u128) -> Tx {
+            priced(sender, nonce, 1, fee).remove(0)
+        }
+
+        fn roomy() -> Mempool {
+            let limits = Limits {
+                txs: 100,
+                gas_wanted: 100_000_000,
+                gas_estimated: 100_000_000,
+            };
+            let mut pool = Mempool::new(limits, 100);
+            pool.set_replaces(true);
+            pool
+        }
+
+        fn nonces(pool: &Mempool) -> Vec<(u64, u128)> {
+            pool.queue
+                .iter()
+                .map(|tx| (tx.nonce, tx.fees.tip))
+                .collect()
+        }
+
+        #[test]
+        fn a_batch_outbidding_every_member_replaces_a_queued_batch() {
+            let mut pool = roomy();
+            let rich = U256::from(100);
+            assert!(pool.insert_batch(priced(1, 0, 4, 100), 0, rich).is_ok());
+            let want = Fees { tip: 110, cap: 110 };
+            // One member short of the bump refuses the whole replacement.
+            let mut short = priced(1, 0, 4, 110);
+            short[2].fees.tip = 109;
+            assert_eq!(
+                pool.insert_batch(short, 0, rich),
+                Err(Refused::Underpriced { want })
+            );
+            assert_eq!(nonces(&pool), [(0, 100), (1, 100), (2, 100), (3, 100)]);
+            assert!(pool.insert_batch(priced(1, 0, 4, 110), 0, rich).is_ok());
+            assert_eq!(nonces(&pool), [(0, 110), (1, 110), (2, 110), (3, 110)]);
+            assert_eq!(pool.replaced(), 4);
+            assert_eq!(pool.next_nonce(&[1; 20], 0), 4);
+            // The balance is owed for the replacement alone.
+            assert_eq!(pool.pending[&[1; 20]].owed, U256::from(4));
+            // A fee of zero is outbid by one.
+            assert!(pool.insert_batch(priced(2, 0, 2, 0), 0, rich).is_ok());
+            assert!(pool.insert_batch(priced(2, 0, 2, 1), 0, rich).is_ok());
+        }
+
+        #[test]
+        fn a_replacement_takes_the_tail_and_prices_the_nonces_it_empties() {
+            let mut pool = roomy();
+            let rich = U256::from(100);
+            assert!(pool.insert(single(1, 0, 50), 0, rich).is_ok());
+            assert!(pool.insert_batch(priced(1, 1, 4, 100), 0, rich).is_ok());
+            assert!(pool.insert(single(1, 5, 200), 0, rich).is_ok());
+            // Not inside the batch, where its first members would be left alone.
+            assert_eq!(
+                pool.insert(single(1, 3, 999), 0, rich),
+                Err(Refused::MidBatch)
+            );
+            assert_eq!(
+                pool.insert_batch(priced(1, 2, 2, 999), 0, rich),
+                Err(Refused::MidBatch)
+            );
+            // A shorter batch cancels the batch's tail and what follows it, and
+            // outbids the highest of all that goes.
+            let want = Fees { tip: 220, cap: 220 };
+            assert_eq!(
+                pool.insert_batch(priced(1, 1, 2, 219), 0, rich),
+                Err(Refused::Underpriced { want })
+            );
+            assert!(pool.insert_batch(priced(1, 1, 2, 220), 0, rich).is_ok());
+            assert_eq!(nonces(&pool), [(0, 50), (1, 220), (2, 220)]);
+            assert_eq!(pool.next_nonce(&[1; 20], 0), 3);
+            // The emptied nonces take no less, the ones past them anything.
+            assert_eq!(
+                pool.insert(single(1, 3, 219), 0, rich),
+                Err(Refused::Underpriced { want })
+            );
+            assert!(pool.insert_batch(priced(1, 3, 3, 220), 0, rich).is_ok());
+            assert!(pool.insert(single(1, 6, 1), 0, rich).is_ok());
+            assert!(pool.insert(single(1, 6, 2), 0, rich).is_ok());
+            // One transaction signed alone cancels a whole batch.
+            assert!(pool.insert_batch(priced(3, 0, 16, 10), 0, rich).is_ok());
+            assert!(pool.insert(single(3, 0, 11), 0, rich).is_ok());
+            assert_eq!(pool.next_nonce(&[3; 20], 0), 1);
+            assert_eq!(pool.pending[&[3; 20]].owed, U256::from(1));
+        }
+
+        #[test]
+        fn a_replacement_of_all_a_sender_queued_prices_the_nonces_it_empties() {
+            let mut pool = roomy();
+            pool.executed_below = 1;
+            let rich = U256::from(100);
+            assert!(pool.insert_batch(priced(1, 0, 4, 100), 0, rich).is_ok());
+            assert!(pool.insert(single(1, 0, 110), 0, rich).is_ok());
+            let want = Fees { tip: 110, cap: 110 };
+            let underpriced = Err(Refused::Underpriced { want });
+            assert_eq!(pool.insert(single(1, 1, 109), 0, rich), underpriced);
+            // Nor is one held past a gap for less.
+            assert_eq!(pool.insert(single(1, 2, 109), 0, rich), underpriced);
+            assert_eq!(pool.held_len, 0);
+            assert_eq!(pool.insert(single(1, 4, 1), 0, rich), Ok(()));
+            assert_eq!(pool.held_len, 1);
+            assert!(pool.insert(single(1, 1, 110), 0, rich).is_ok());
+        }
+
+        #[test]
+        fn the_price_of_an_emptied_nonce_outlives_the_record_it_was_set_on() {
+            let rich = U256::from(100);
+            let want = Fees { tip: 110, cap: 110 };
+            let underpriced = Err(Refused::Underpriced { want });
+            // Nonces 1 to 3 are emptied, and nonce 0 executes.
+            let emptied = || {
+                let mut pool = roomy();
+                assert!(pool.insert_batch(priced(1, 0, 4, 100), 0, rich).is_ok());
+                assert!(pool.insert(single(1, 0, 110), 0, rich).is_ok());
+                assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs.len(), 1);
+                pool.finalise(0);
+                pool.executed(0, |_| 1);
+                assert!(!pool.pending.contains_key(&[1; 20]));
+                pool
+            };
+            // One transaction pays it, however often it is tried for less.
+            let mut pool = emptied();
+            assert_eq!(pool.insert(single(1, 1, 0), 1, rich), underpriced);
+            assert_eq!(pool.insert(single(1, 1, 0), 1, rich), underpriced);
+            assert!(pool.insert(single(1, 1, 110), 1, rich).is_ok());
+            // So does a batch, and one held past a gap.
+            let mut pool = emptied();
+            assert_eq!(pool.insert_batch(priced(1, 1, 2, 0), 1, rich), underpriced);
+            assert_eq!(pool.insert(single(1, 2, 0), 1, rich), underpriced);
+            assert!(pool.insert_batch(priced(1, 1, 2, 110), 1, rich).is_ok());
+            // It is forgotten once every nonce it priced has executed, or the
+            // sender has left them empty for HELD_ROADS roads.
+            let mut pool = emptied();
+            assert!(pool.insert(single(1, 4, 0), 4, rich).is_ok());
+            assert!(pool.floors.is_empty());
+            let mut pool = emptied();
+            pool.executed(HELD_ROADS - 1, |_| 1);
+            assert_eq!(pool.floors.len(), 1);
+            pool.executed(HELD_ROADS, |_| 1);
+            assert!(pool.insert(single(1, 1, 0), 1, rich).is_ok());
+        }
+
+        #[test]
+        fn replacement_checks_the_full_nonce_sequence_before_evicting() {
+            let mut pool = roomy();
+            pool.insert(single(1, 0, 10), 0, U256::MAX).unwrap();
+            let mut batch = priced(1, 0, 2, 11);
+            batch[1].nonce = 2;
+            assert_eq!(
+                pool.insert_batch(batch, 0, U256::MAX),
+                Err(Refused::Nonce { want: 1 })
+            );
+            assert_eq!(nonces(&pool), [(0, 10)]);
+        }
+
+        #[test]
+        fn old_gaps_keep_their_bid_and_expiry() {
+            let mut pool = roomy();
+            let rich = U256::MAX;
+            pool.insert_batch(priced(1, 0, 4, 100), 0, rich).unwrap();
+            pool.insert(single(1, 0, 110), 0, rich).unwrap();
+            pool.executed(5, |_| 0);
+            pool.insert(single(1, 0, 121), 0, rich).unwrap();
+            pool.insert(single(1, 1, 110), 0, rich).unwrap();
+            pool.insert(single(1, 0, 134), 0, rich).unwrap();
+            assert_eq!(
+                pool.insert(single(1, 1, 110), 0, rich),
+                Err(Refused::Underpriced {
+                    want: Fees { tip: 134, cap: 134 }
+                })
+            );
+            pool.insert(single(1, 1, 134), 0, rich).unwrap();
+            pool.insert(single(1, 2, 110), 0, rich).unwrap();
+            pool.executed(HELD_ROADS, |_| 0);
+            pool.insert(single(1, 3, 1), 0, rich).unwrap();
+        }
+
+        #[test]
+        fn only_the_sealed_bid_is_known_after_replacement() {
+            for n in [1, 4] {
+                let mut pool = roomy();
+                let submit = |pool: &mut Mempool, fee| {
+                    if n == 1 {
+                        pool.insert(single(1, 0, fee), 0, U256::MAX)
+                    } else {
+                        pool.insert_batch(priced(1, 0, n, fee), 0, U256::MAX)
+                    }
+                };
+                submit(&mut pool, 10).unwrap();
+                submit(&mut pool, 11).unwrap();
+                pool.seal(SystemTime::UNIX_EPOCH);
+                assert_eq!(submit(&mut pool, 10), Err(Refused::Sealed));
+                assert_eq!(submit(&mut pool, 11), Err(Refused::Known));
+            }
+        }
+
+        #[test]
+        fn what_is_queued_sent_again_is_no_replacement() {
+            let mut pool = roomy();
+            let rich = U256::from(100);
+            assert!(pool.insert_batch(priced(1, 0, 4, 100), 0, rich).is_ok());
+            assert!(pool.insert(single(1, 4, 100), 0, rich).is_ok());
+            let known = Err(Refused::Known);
+            assert_eq!(pool.insert_batch(priced(1, 0, 4, 100), 0, rich), known);
+            assert_eq!(pool.insert(single(1, 4, 100), 0, rich), known);
+            assert_eq!(pool.replaced(), 0);
+        }
+
+        #[test]
+        fn only_a_chain_sip5_is_active_on_replaces_a_queued_transaction() {
+            let mut pool = roomy();
+            let rich = U256::from(100);
+            assert!(pool.insert(single(1, 0, 100), 0, rich).is_ok());
+            assert!(pool.insert(single(1, 1, 100), 0, rich).is_ok());
+            // Off, a queued nonce is refused whatever it offers, alone or batched.
+            pool.set_replaces(false);
+            let want = || Err(Refused::Nonce { want: 2 });
+            assert_eq!(pool.insert(single(1, 1, 200), 0, rich), want());
+            assert_eq!(pool.insert_batch(priced(1, 0, 2, 200), 0, rich), want());
+            assert_eq!(
+                (nonces(&pool), pool.replaced()),
+                (vec![(0, 100), (1, 100)], 0)
+            );
+            pool.set_replaces(true);
+            assert!(pool.insert(single(1, 1, 110), 0, rich).is_ok());
+            assert_eq!(
+                (nonces(&pool), pool.replaced()),
+                (vec![(0, 100), (1, 110)], 1)
+            );
+            // A pool is off until it is told.
+            let mut pool = Mempool::new(pool.limits, 100);
+            assert!(pool.insert(single(1, 0, 100), 0, rich).is_ok());
+            let want = Refused::Nonce { want: 1 };
+            assert_eq!(pool.insert(single(1, 0, 200), 0, rich), Err(want));
+        }
+
+        #[test]
+        fn a_sealed_transaction_is_not_replaced() {
+            let mut pool = roomy();
+            let rich = U256::from(100);
+            assert!(pool.insert_batch(priced(1, 0, 4, 100), 0, rich).is_ok());
+            let sealed = pool.seal(SystemTime::UNIX_EPOCH);
+            assert_eq!(sealed.txs.len(), 4);
+            assert_eq!(
+                pool.insert_batch(priced(1, 0, 4, 500), 0, rich),
+                Err(Refused::Sealed)
+            );
+            assert_eq!(
+                pool.insert(single(1, 0, 500), 0, rich),
+                Err(Refused::Sealed)
+            );
+            // What follows the sealed batch is still replaced.
+            assert!(pool.insert(single(1, 4, 100), 0, rich).is_ok());
+            assert!(pool.insert(single(1, 4, 110), 0, rich).is_ok());
+            // A lane that will not finalise the block queues it again.
+            pool.unseal();
+            assert!(pool.insert_batch(priced(1, 0, 4, 500), 0, rich).is_ok());
+            assert_eq!(nonces(&pool).len(), 4);
+        }
+
+        #[test]
+        fn both_replacement_caps_must_allow_the_full_bump() {
+            let cap = u128::MAX / 2;
+            assert_eq!(
+                Fees { tip: 1, cap }.bumped(),
+                Some(Fees {
+                    tip: 2,
+                    cap: cap + cap.div_ceil(10)
+                })
+            );
+            let mut pool = roomy();
+            let mut tx = single(1, 0, 1);
+            tx.fees.cap = u128::MAX;
+            pool.insert(tx, 0, U256::MAX).unwrap();
+            assert_eq!(
+                pool.insert(single(1, 0, u128::MAX), 0, U256::MAX),
+                Err(Refused::FeeLimit)
+            );
+        }
+
+        #[test]
+        fn only_vacated_nonces_need_floor_space() {
+            let mut pool = roomy();
+            pool.capacity = 2;
+            for sender in 1..=3 {
+                pool.insert(single(sender, 0, 10), 0, U256::MAX).unwrap();
+                pool.insert(single(sender, 0, 11), 0, U256::MAX).unwrap();
+                pool.seal(SystemTime::UNIX_EPOCH);
+                let road = u64::from(sender);
+                pool.finalise(road);
+                pool.executed(road, |_| 1);
+            }
+            assert!(pool.floors.is_empty());
+            pool.insert_batch(priced(4, 0, 2, 10), 0, U256::MAX)
+                .unwrap();
+            pool.insert(single(4, 0, 11), 0, U256::MAX).unwrap();
+            pool.insert(single(4, 1, 11), 0, U256::MAX).unwrap();
+            pool.seal(SystemTime::UNIX_EPOCH);
+            pool.finalise(4);
+            pool.executed(4, |_| 2);
+            assert!(pool.floors.is_empty());
+        }
+
+        #[test]
+        fn a_longer_replacement_releases_its_held_successors() {
+            let mut pool = roomy();
+            pool.executed(0, |_| 0);
+            pool.insert(single(1, 0, 10), 0, U256::MAX).unwrap();
+            pool.insert(single(1, 2, 10), 0, U256::MAX).unwrap();
+            assert_eq!(pool.held_len, 1);
+            pool.insert_batch(priced(1, 0, 2, 11), 0, U256::MAX)
+                .unwrap();
+            assert_eq!(pool.held_len, 0);
+            assert_eq!(nonces(&pool), [(0, 11), (1, 11), (2, 10)]);
+        }
+
+        #[test]
+        fn a_replacement_must_fit_before_any_member_is_queued() {
+            let mut pool = roomy();
+            pool.insert(single(1, 0, 10), 0, U256::MAX).unwrap();
+            let mut batch = priced(1, 0, 2, 11);
+            batch[1].cost = U256::MAX.to_be_bytes();
+            assert_eq!(
+                pool.insert_batch(batch, 0, U256::MAX),
+                Err(Refused::Funds { want: U256::MAX })
+            );
+            assert_eq!(nonces(&pool), [(0, 10)]);
+            assert_eq!(pool.replaced(), 0);
+        }
+
+        #[test]
+        fn a_replacement_keeps_within_the_balance_and_the_pool() {
+            let mut pool = roomy();
+            assert!(pool
+                .insert_batch(priced(1, 0, 4, 100), 0, U256::from(4))
+                .is_ok());
+            assert_eq!(
+                pool.insert_batch(priced(1, 0, 5, 110), 0, U256::from(4)),
+                Err(Refused::Funds {
+                    want: U256::from(5)
+                })
+            );
+            assert_eq!(nonces(&pool).len(), 4);
+            // Sending a queued transaction again is no replacement.
+            assert!(pool.insert(single(2, 0, 7), 0, U256::from(1)).is_ok());
+            assert_eq!(
+                pool.insert(single(2, 0, 7), 0, U256::from(1)),
+                Err(Refused::Known)
+            );
         }
     }
 

@@ -28,7 +28,7 @@ use seth_state_layout::flat::{self, AccountRow};
 use seth_state_layout::STORAGE_PREFIX;
 use seth_state_layout::{CODE_PREFIX, NONCE_PREFIX};
 #[cfg(feature = "pq")]
-use seth_validator::mempool::Batch;
+use seth_validator::mempool::{Batch, Fees};
 use seth_validator::mempool::{Refused, Tx, MAX_SENDER_TXS};
 use seth_validator::node::Node;
 use seth_validator::stats::Actor;
@@ -721,20 +721,22 @@ impl Gate {
                 gas_wanted: gas,
                 gas_estimated: gas,
                 cost: cost.to_be_bytes(),
-                batch: Default::default(),
+                #[cfg(feature = "pq")]
+                fees: fees(&tx),
+                ..Default::default()
             };
             let nonce = view
                 .nonce(&tx.sender)
                 .map_err(|_| "reading the state database")?;
+            #[cfg(not(feature = "pq"))]
+            let active = false;
             #[cfg(feature = "pq")]
-            {
-                // The cheap refusals come first: a signature is checked only for
-                // a transaction its sender can pay for at its next nonce. A
-                // SIP-5 transaction names its sender, so nothing but its
-                // signature shows the sender sent it: it is always checked, and
-                // execution finds the check remembered.
+            let active = {
+                // Check the binding even for a future nonce: the transaction
+                // may replace an entry in the sender's queued suffix.
                 let params = view.params().map_err(|_| "reading the state database")?;
-                if *params == Params::inactive() {
+                let active = *params != Params::inactive();
+                if !active {
                     // No account has a mode, and the chain has no SIP-5 types.
                     if tx.pq.is_some() {
                         return Err(format!("{:?}", unsupported_type(0, &tx)));
@@ -743,22 +745,21 @@ impl Gate {
                     && !seth_evm_tx::batches_at(self.evm.h_batch, view.next)
                 {
                     return Err(format!("unauthorized: {}", seth_evm_tx::BEFORE_BATCHES));
-                } else if tx.pq.is_some() || (tx.nonce() == nonce && balance >= cost) {
+                } else if tx.pq.is_some() || (tx.nonce() >= nonce && balance >= cost) {
                     seth_evm_tx::authorize(&tx, params, view.next, |slot| view.registry(slot))
                         .map_err(|_| "reading the state database")?
                         .map_err(|why| format!("unauthorized: {why}"))?;
                 }
-            }
-            match node.submit(pending, nonce, balance, view.next) {
+                active
+            };
+            match node.submit(pending, nonce, balance, view.next, active) {
                 Ok(()) => {
                     self.senders.keep(tx.hash, tx.sender, view.next);
                     return Ok(tx.hash);
                 }
                 Err(Refused::Stale) => {}
-                // A sender is kept until a road's decode takes it, which
-                // covers the pool and the lane blocks not yet executed.
                 Err(Refused::Nonce { want })
-                    if tx.nonce() < want && self.senders.knows(&tx.hash) =>
+                    if !active && tx.nonce() < want && self.senders.knows(&tx.hash) =>
                 {
                     return Err("already known".into());
                 }
@@ -774,6 +775,7 @@ impl Gate {
                 format!("account limit exceeded: {MAX_SENDER_TXS} transactions not yet executed")
             }
             Refused::Stale => unreachable!("stale views are read again"),
+            refused => replacement_refusal(refused),
         })
     }
 
@@ -787,8 +789,13 @@ impl Gate {
         raws: Vec<Vec<u8>>,
         txs: Vec<DecodedTx>,
     ) -> Result<[u8; 32], String> {
-        if seth_evm_tx::batch_len(&txs) != txs.len() {
+        if txs.is_empty() || seth_evm_tx::batch_len(&txs) != txs.len() {
             return Err("not one whole batch".into());
+        }
+        // A member the base fee prices out, or one a replacement outbids at
+        // its nonce alone, leaves the rest of the batch unauthorized.
+        if txs.iter().any(|tx| fees(tx) != fees(&txs[0])) {
+            return Err("batch transactions must share their fee caps".into());
         }
         let env = self.env();
         let (first, sender) = (&txs[0], Address::from(txs[0].sender));
@@ -809,6 +816,7 @@ impl Gate {
                     before: i as u16,
                     after: (txs.len() - 1 - i) as u16,
                 },
+                fees: fees(tx),
             });
         }
         let (refused, balance) = loop {
@@ -835,7 +843,7 @@ impl Gate {
             seth_evm_tx::authorize_batch(&txs, params, view.next, |slot| view.registry(slot))
                 .map_err(read)?
                 .map_err(|why| format!("unauthorized: {why}"))?;
-            match node.submit_batch(pending.clone(), nonce, balance, view.next) {
+            match node.submit_batch(pending.clone(), nonce, balance, view.next, true) {
                 Ok(()) => {
                     for tx in &txs {
                         self.senders.keep(tx.hash, tx.sender, view.next);
@@ -855,6 +863,7 @@ impl Gate {
                 format!("account limit exceeded: {MAX_SENDER_TXS} transactions not yet executed")
             }
             Refused::Stale => unreachable!("stale views are read again"),
+            refused => replacement_refusal(refused),
         })
     }
 
@@ -872,6 +881,32 @@ impl Gate {
             _ => None,
         };
         Ok(absent.unwrap_or(U256::ZERO))
+    }
+}
+
+/// The fee caps a replacement of `tx` must outbid.
+#[cfg(feature = "pq")]
+fn fees(tx: &DecodedTx) -> Fees {
+    let cap = tx.max_fee_per_gas();
+    Fees {
+        tip: tx.max_priority_fee_per_gas().unwrap_or(cap),
+        cap,
+    }
+}
+
+/// Why the pool did not let a transaction or batch replace queued ones.
+fn replacement_refusal(refused: Refused) -> String {
+    match refused {
+        Refused::Known => "already known".into(),
+        Refused::Underpriced { want } => format!(
+            "replacement transaction underpriced: every transaction needs \
+             maxPriorityFeePerGas {} and maxFeePerGas {}",
+            want.tip, want.cap
+        ),
+        Refused::Sealed => "replacement too late: the nonce is in a lane block".into(),
+        Refused::FeeLimit => "replacement fee exceeds the maximum gas price".into(),
+        Refused::MidBatch => "replacement must start where a batch starts".into(),
+        other => format!("{other:?}"),
     }
 }
 
@@ -1266,6 +1301,24 @@ mod tests {
             ..Default::default()
         };
         decoded(tx.into_signed(Signature::test_signature()).into())
+    }
+
+    #[cfg(feature = "pq")]
+    #[test]
+    fn legacy_gas_price_counts_as_both_replacement_caps() {
+        let mut signed = tx(21_000, 11, U256::ZERO);
+        assert_eq!(fees(&signed), Fees { tip: 0, cap: 11 });
+        let legacy = alloy_consensus::TxLegacy {
+            gas_price: 11,
+            ..Default::default()
+        };
+        signed.tx = TxEnvelope::Legacy(legacy.into_signed(Signature::test_signature()));
+        let want = fees(&signed);
+        assert_eq!(want, Fees { tip: 11, cap: 11 });
+        assert_eq!(
+            replacement_refusal(Refused::Underpriced { want }),
+            "replacement transaction underpriced: every transaction needs maxPriorityFeePerGas 11 and maxFeePerGas 11"
+        );
     }
 
     #[test]

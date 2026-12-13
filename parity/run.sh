@@ -6,30 +6,41 @@
 # With SPECS_DIR set, the specs execution vectors are included.
 set -euo pipefail
 
-sei_chain=$(cd "$1" && pwd)
+sei_chain=$(cd "$1" && pwd -P)
 seed=${2:-1}
 count=${3:-500}
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=$root/target/parity
 mkdir -p "$out"
 
-# The runner is built inside the checkout so it uses sei-chain's own go.mod,
-# under sei-tendermint/internal so it can build the custom precompiles as a
-# node does.
+# Compile as an internal package without writing to the sei-chain checkout.
 pkg=./sei-tendermint/internal/_seth_parity
-runner=$sei_chain/$pkg
-rm -rf "$runner"
-cp -r "$root/parity/sei-chain" "$runner"
-trap 'rm -rf "$runner"' EXIT
+overlay=$(mktemp "$out/overlay.XXXXXXXX")
+trap 'rm -f "$overlay"' EXIT
+python3 - "$root/parity/sei-chain" "$sei_chain/$pkg" >"$overlay" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+src, dst = map(Path, sys.argv[1:])
+files = {str(dst / p.relative_to(src)): str(p) for p in src.rglob("*.go")}
+json.dump({"Replace": files}, sys.stdout)
+PY
+go_args=(-mod=readonly -overlay "$overlay")
+case ${SEI_CHAIN_PROFILE:-main} in
+	main) ;;
+	g2) go_args+=(-tags=g2) ;;
+	*) echo "SEI_CHAIN_PROFILE must be main or g2" >&2; exit 2 ;;
+esac
 
 args=(-ref "$(git -C "$sei_chain" rev-parse HEAD)" -seed "$seed" -count "$count" -out "$out/sei-chain.json")
 if [[ -n ${SPECS_DIR:-} ]]; then
 	args+=(-vectors "$SPECS_DIR/vectors/03-evm-only-execution.json")
 fi
-(cd "$sei_chain" && go run "$pkg" "${args[@]}")
-(cd "$sei_chain" && go run "$pkg/stakingcalls" -seed "$seed" -count "$count" >"$out/staking-calls.json")
+(cd "$sei_chain" && go run "${go_args[@]}" "$pkg" "${args[@]}")
+(cd "$sei_chain" && go run "${go_args[@]}" "$pkg/stakingcalls" -seed "$seed" -count "$count" >"$out/staking-calls.json")
 {
-	echo "seed $seed, count $count"
+	echo "seed $seed, count $count, profile ${SEI_CHAIN_PROFILE:-main}"
 	status=0
 	for engine in sequential block-stm evm2-block-stm; do
 		echo "engine $engine"

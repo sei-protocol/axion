@@ -93,7 +93,8 @@ fn main() -> ExitCode {
 /// Reads an autobahn.json as `seth-follow` does at startup: the chain ID and
 /// `evm_alloc`, governance and staking, and a committee that is not empty.
 fn start(config: &[u8]) -> Result<(), String> {
-    evm_genesis(config, 1).map_err(|e| e.to_string())?;
+    let (_, alloc) = evm_genesis(config, 1).map_err(|e| e.to_string())?;
+    alloc.ok_or("no evm_alloc")?;
     from_autobahn(config, RELEASE_NAMES, vec![], false)?;
     let doc = autobahn_json::read(config).map_err(|e| e.to_string())?;
     let file: Value = serde_json::from_str(&doc.text).map_err(|e| e.to_string())?;

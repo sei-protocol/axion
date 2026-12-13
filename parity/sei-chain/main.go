@@ -204,7 +204,7 @@ func run(in input) (*output, error) {
 		if cfg.CustomPrecompiles, err = customPrecompiles(fc); err != nil {
 			return nil, err
 		}
-		alloc = fc.EVMGenesisAlloc().Or(nil)
+		alloc = genesisAlloc(fc)
 	}
 	// A chain's first block is 1, and it sets up the protocol accounts and
 	// the evm_alloc accounts, as a node does at its initial height.

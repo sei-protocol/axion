@@ -1,0 +1,27 @@
+//go:build g2
+
+package main
+
+import (
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/sei-protocol/sei-chain/giga/evmonly"
+	"github.com/sei-protocol/sei-chain/sei-tendermint/config"
+	"github.com/sei-protocol/sei-chain/sei-tendermint/crypto/ed25519"
+	"github.com/sei-protocol/sei-chain/sei-tendermint/internal/p2p"
+	"github.com/sei-protocol/sei-chain/sei-tendermint/libs/utils"
+)
+
+// g2 permits a committee without evm_alloc.
+func missingAlloc(*config.AutobahnFileConfig) bool { return false }
+
+func nodeKey(key ed25519.SecretKey) p2p.NodePublicKey {
+	return p2p.NodeSecretKey(key).Public()
+}
+
+func setAlloc(fc *config.AutobahnFileConfig, alloc map[common.Address]config.EVMGenesisAccount) {
+	fc.EVMAlloc = utils.Some(alloc)
+}
+
+func genesisAlloc(fc *config.AutobahnFileConfig) map[common.Address]evmonly.GenesisAccount {
+	return fc.EVMGenesisAlloc().Or(nil)
+}

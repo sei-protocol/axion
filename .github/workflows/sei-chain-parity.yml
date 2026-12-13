@@ -16,6 +16,11 @@ on:
         description: sei-chain branch, tag or commit
         required: true
         default: main
+      sei_chain_profile:
+        description: Go API of the selected revision
+        type: choice
+        options: [main, g2]
+        default: main
       seed:
         description: Seed for the generated blocks (default the run number)
         required: false
@@ -29,6 +34,7 @@ jobs:
     env:
       SPECS_DIR: ${{ github.workspace }}/specs
       SEED: ${{ inputs.seed || github.run_number }}
+      SEI_CHAIN_PROFILE: ${{ inputs.sei_chain_profile || 'main' }}
     steps:
       - name: Checkout seth
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

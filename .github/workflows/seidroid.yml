@@ -36,23 +36,29 @@ jobs:
       # Trial Hydrogen at medium thinking before it becomes the default, and
       # Terra and Astra as extra scouts.
       scout-models: openai/gpt-6.2-sol,google-vertex/gemini-4-hydrogen:medium,openai/gpt-6.1-terra,openai/gpt-6.3-astra:medium
-      # The review's sandbox hides the runner's Rust toolchain and has no network,
-      # so install a pinned toolchain into the sandbox's home and fetch the crates
-      # first. Keep this version in sync with warm-cache's RUST_TOOLCHAIN below.
+      # The review's sandbox hides the runner's Rust toolchain, clears env, and
+      # has no network, so install a pinned toolchain into the sandbox's home,
+      # write ~/.cargo/config.toml so warm and every review/reply cargo command
+      # share the same lean profile, and fetch the crates first. Keep this
+      # version and profile in sync with warm-cache below.
       prepare: >-
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
         sh -s -- -y --default-toolchain 1.100.1 --profile minimal -c clippy,rustfmt --no-modify-path &&
+        printf '[build]\nincremental = false\n\n[profile.dev]\ndebug = "line-tables-only"\n' > ~/.cargo/config.toml &&
         ~/.cargo/bin/cargo fetch --locked
-      warm: ~/.cargo/bin/cargo test --workspace --no-run --offline
+      warm: >-
+        CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only
+        ~/.cargo/bin/cargo test --workspace --no-run --offline &&
+        rm -rf target/debug/incremental
       cache-path: |
         target
         ~/.cargo/registry/index
         ~/.cargo/registry/cache
         ~/.cargo/git/db
       cache-hash-files: Cargo.lock
-      cache-key: seidroid-cargo-{os}-{arch}-1.100.1-{hash}
+      cache-key: seidroid-cargo-{os}-{arch}-1.100.1-line-tables-{hash}
       cache-restore-keys: |
-        seidroid-cargo-{os}-{arch}-1.100.1-
+        seidroid-cargo-{os}-{arch}-1.100.1-line-tables-
       extra-instructions: >-
         Rust's toolchain is in ~/.cargo/bin, which is not on PATH; run
         `export PATH="$HOME/.cargo/bin:$PATH"` before using cargo.
@@ -83,15 +89,16 @@ jobs:
             ${{ runner.temp }}/seidroid-home/.cargo/registry/index
             ${{ runner.temp }}/seidroid-home/.cargo/registry/cache
             ${{ runner.temp }}/seidroid-home/.cargo/git/db
-          key: seidroid-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('review/tree/Cargo.lock') }}
+          key: seidroid-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-line-tables-${{ hashFiles('review/tree/Cargo.lock') }}
           restore-keys: |
-            seidroid-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+            seidroid-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-line-tables-
       - name: Warm Cargo build cache
         if: steps.cache.outputs.cache-hit != 'true'
         working-directory: review/tree
         env:
           HOME: ${{ runner.temp }}/seidroid-home
           CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: |
           mkdir -p "$HOME"
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "$RUST_TOOLCHAIN" --profile minimal -c clippy,rustfmt --no-modify-path

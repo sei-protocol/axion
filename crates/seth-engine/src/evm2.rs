@@ -139,7 +139,7 @@ fn block_env(env: &Env) -> Evm2BlockEnv<BaseEvmTypes> {
         beneficiary: env.coinbase,
         timestamp: U256::from(env.timestamp),
         gas_limit: U256::from(env.gas_limit),
-        basefee: U256::from(env.base_fee),
+        basefee: env.base_fee,
         prevrandao: U256::from_be_bytes(env.prevrandao.0),
         blob_basefee: U256::ZERO,
         ..Default::default()
@@ -271,6 +271,7 @@ impl PrecompileProvider<BaseEvmTypes> for Evm2Provider<'_> {
         }
         let read_only = message.is_static();
         let delegate_call = message.kind == MessageKind::DelegateCall;
+        let call_code = message.kind == MessageKind::CallCode;
         let features = evm.version().features;
         let remaining_before = gas.remaining();
 
@@ -285,6 +286,7 @@ impl PrecompileProvider<BaseEvmTypes> for Evm2Provider<'_> {
             value: message.value,
             read_only,
             delegate_call,
+            call_code,
             input: &input,
             registry_tx,
             env: self.env,
@@ -1108,9 +1110,15 @@ impl Engine for Evm2Sequential {
 
         let mut remaining = env.gas_limit;
         let mut outcomes = Vec::with_capacity(txs.len());
+        let mut interrupted = crate::InterruptedBatches::default();
 
         for tx in txs {
+            if let Some(reason) = interrupted.refusal(tx) {
+                outcomes.push(Outcome::Rejected(reason));
+                continue;
+            }
             if tx.gas_limit() > remaining {
+                interrupted.reject(tx);
                 outcomes.push(Outcome::Rejected(Refusal::GasLimitReached));
                 continue;
             }
@@ -1123,6 +1131,7 @@ impl Engine for Evm2Sequential {
                         return Err(EngineError::BalanceOverflow);
                     }
                     let refusal = map_handler_error(err)?;
+                    interrupted.reject(tx);
                     outcomes.push(Outcome::Rejected(refusal));
                     continue;
                 }
@@ -1131,7 +1140,7 @@ impl Engine for Evm2Sequential {
                 return Err(EngineError::BalanceOverflow);
             }
             let gas_used = executed.result().tx_gas_used();
-            let base_fee_reward = U256::from(env.base_fee) * U256::from(gas_used);
+            let base_fee_reward = env.base_fee * U256::from(gas_used);
             check_balances_conserved(
                 executed.account_changes().map(|a| {
                     (

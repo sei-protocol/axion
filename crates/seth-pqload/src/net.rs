@@ -97,12 +97,8 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
     let mut alloc = serde_json::Map::new();
     let mut registry = serde_json::Map::new();
     let word = |w: U256| format!("{w:#066x}");
-    if auth != Auth::Classical {
-        let mut params = Params::genesis(0, NO_CUTOFF);
-        if let Auth::Pq(alg) = auth {
-            params = params.allowing(alg);
-        }
-        for (slot, value) in params.words() {
+    if let Auth::Pq(alg) = auth {
+        for (slot, value) in Params::genesis(0, NO_CUTOFF).allowing(alg).words() {
             registry.insert(word(slot), word(value).into());
         }
     }
@@ -121,26 +117,6 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
         };
         for (slot, value) in binding.words(address, &pk, None) {
             registry.insert(word(slot), word(value).into());
-        }
-    }
-    // With `--relayed`, every account lets account 0 sign its calls to
-    // itself, which the noop workload makes.
-    if flags.contains_key("relayed") && auth != Auth::Classical {
-        let relayer = Account::new(0, auth).address;
-        for i in 0..accounts {
-            let address = Account::new(i, auth).address;
-            let grant = seth_sip5::state::Grant {
-                relayer,
-                expiry: u64::MAX,
-                target: address,
-                selector: None,
-                value_cap: U256::ZERO,
-                fee_cap: u128::MAX,
-                version: 0,
-            };
-            for (slot, value) in grant.words(address) {
-                registry.insert(word(slot), word(value).into());
-            }
         }
     }
     if !registry.is_empty() {

@@ -81,6 +81,14 @@ pub fn open_with(
         }
         return Ok((store, fresh));
     }
+    #[cfg(feature = "fuzzing")]
+    if matches!(backend, Backend::Memory) {
+        let road = build(store.as_ref())?;
+        store.check_committee(committee, true)?;
+        crash::point("imported");
+        tracing::info!(road, "imported the state");
+        return Ok((store, fresh));
+    }
     // The open store keeps other followers out of `data` until the import
     // is in place.
     let mut road = 0;

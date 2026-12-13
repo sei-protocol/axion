@@ -13,15 +13,15 @@ seth-state-layout = { path = "../seth-state-layout" }
 seth-types = { path = "../seth-types" }
 
 [dev-dependencies]
+seth-blockstm = { path = "../seth-blockstm" }
 seth-ordering = { path = "../seth-ordering" }
 seth-crypto = { path = "../seth-crypto" }
 seth-engine = { path = "../seth-engine" }
-seth-evm-tx = { path = "../seth-evm-tx" }
 seth-giga = { path = "../seth-giga" }
 seth-gov = { path = "../seth-gov" }
 seth-lthash = { path = "../seth-lthash" }
 seth-p2p = { path = "../seth-p2p" }
-seth-sip5 = { path = "../seth-sip5" }
+seth-state-sync = { path = "../seth-state-sync" }
 prost = "=0.13.5"
 
 [lints]

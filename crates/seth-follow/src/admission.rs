@@ -5,7 +5,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::iter;
 use std::panic;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread;
@@ -302,7 +301,7 @@ pub struct Published {
     merge: SyncSender<()>,
     /// The base fee a transaction must pay to be eligible at every road the
     /// head schedules one for.
-    base_fee: AtomicU64,
+    base_fee: RwLock<U256>,
 }
 
 impl Published {
@@ -313,7 +312,7 @@ impl Published {
         let published = Arc::new(Self {
             view: RwLock::default(),
             merge,
-            base_fee: AtomicU64::new(0),
+            base_fee: RwLock::new(U256::ZERO),
         });
         let weak = Arc::downgrade(&published);
         thread::Builder::new()
@@ -345,9 +344,9 @@ impl Published {
     /// Publishes `state`, which executed the roads below `next`, copying the
     /// account and code rows it holds in memory.
     pub fn reset(&self, state: &FlatState, next: u64) {
-        // A cursor that cannot be read refuses fee caps below u64::MAX until the next road.
-        let base_fee = scheduled_base_fees(state.view())
-            .map_or(u64::MAX, |fees| admission_base_fee(&fees).saturating_to());
+        // A cursor that cannot be read refuses fee caps below the maximum until the next road.
+        let base_fee =
+            scheduled_base_fees(state.view()).map_or(U256::MAX, |fees| admission_base_fee(&fees));
         self.set_base_fee(base_fee);
         let mut accounts = Accounts::default();
         for (key, row) in state.changes() {
@@ -380,12 +379,15 @@ impl Published {
         });
     }
 
-    pub fn set_base_fee(&self, base_fee: u64) {
-        self.base_fee.store(base_fee, Relaxed);
+    pub fn set_base_fee(&self, base_fee: U256) {
+        *self
+            .base_fee
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = base_fee;
     }
 
-    fn base_fee(&self) -> u64 {
-        self.base_fee.load(Relaxed)
+    fn base_fee(&self) -> U256 {
+        *self.base_fee.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Merges the view's layers into one, while roads keep publishing.
@@ -441,7 +443,6 @@ pub struct Gate {
     pub evm: ChainSpec,
     /// The gas limit of every block.
     pub gas_limit: u64,
-    pub missing_account_balance: Option<U256>,
     pub alloc: Option<Arc<Alloc>>,
     pub validator: Option<Arc<Node>>,
     pub routes: Arc<Routes>,
@@ -759,80 +760,6 @@ impl Gate {
         })
     }
 
-    /// [`Self::pool_batch`] for a relayed batch: each transaction is its
-    /// own sender's next, paid from its own balance.
-    fn pool_relay(
-        &self,
-        node: &Node,
-        raws: Vec<Vec<u8>>,
-        txs: Vec<DecodedTx>,
-    ) -> Result<[u8; 32], String> {
-        let env = self.env();
-        let relayer = seth_evm_tx::batch_of(&txs[0]).map(|batch| batch.0.into_array());
-        let mut pending = Vec::with_capacity(txs.len());
-        for (i, (tx, raw)) in txs.iter().zip(raws).enumerate() {
-            check_tx(tx, &env)?;
-            pending.push(Tx {
-                raw,
-                sender: tx.sender,
-                nonce: tx.nonce(),
-                gas_wanted: tx.gas_limit(),
-                gas_estimated: tx.gas_limit(),
-                cost: cost(tx)?.to_be_bytes(),
-                batch: Batch {
-                    before: i as u16,
-                    after: (txs.len() - 1 - i) as u16,
-                    relayer,
-                },
-                fees: fees(tx),
-            });
-        }
-        loop {
-            let view = self.published.load();
-            let read = |_| "reading the state database";
-            let mut queued = Vec::with_capacity(txs.len());
-            for (tx, pending) in txs.iter().zip(&pending) {
-                if view.code(&tx.sender).map_err(read)? == Code::Contract {
-                    return Err("sender not an eoa".into());
-                }
-                let balance = self.balance_in(&view, tx.sender.into()).map_err(read)?;
-                let nonce = view.nonce(&tx.sender).map_err(read)?;
-                queued.push((pending.clone(), nonce, balance));
-            }
-            let params = view.params().map_err(read)?;
-            if *params == Params::inactive() {
-                return Err(format!("{:?}", unsupported_type(0, &txs[0])));
-            }
-            if !seth_evm_tx::batches_at(self.evm.h_batch, view.next) {
-                return Err(format!("unauthorized: {}", seth_evm_tx::BEFORE_BATCHES));
-            }
-            seth_evm_tx::authorize_batch(&txs, params, view.next, |slot| view.registry(slot))
-                .map_err(read)?
-                .map_err(|why| format!("unauthorized: {why}"))?;
-            match node.submit_relay(queued, view.next, true) {
-                Ok(()) => {
-                    for tx in &txs {
-                        self.senders.keep(tx.hash, tx.sender, view.next);
-                    }
-                    return Ok(txs[0].hash);
-                }
-                Err(Refused::Stale) => {}
-                // The whole batch sent again, as one sender's is.
-                Err(Refused::Nonce { want })
-                    if txs[0].nonce() < want
-                        && txs.iter().all(|tx| self.senders.knows(&tx.hash)) =>
-                {
-                    return Err("already known".into());
-                }
-                Err(Refused::Sealed) if txs.iter().all(|tx| self.senders.knows(&tx.hash)) => {
-                    return Err("already known".into());
-                }
-                Err(Refused::Nonce { want }) => return Err(format!("bad nonce: want {want}")),
-                Err(refused) => return Err(replacement_refusal(refused)),
-            }
-        }
-    }
-
     /// Puts one sender's whole batch `txs`, with bytes `raws`, in `node`'s
     /// pool, all or none, and returns the hash of its first transaction. Its
     /// one signature is always checked: nothing else ties it to its sender.
@@ -852,9 +779,6 @@ impl Gate {
         }
         let env = self.env();
         let (first, sender) = (&txs[0], Address::from(txs[0].sender));
-        if matches!(seth_evm_tx::batch_of(first), Some((.., true))) {
-            return self.pool_relay(node, raws, txs);
-        }
         let mut pending = Vec::with_capacity(txs.len());
         let mut total = U256::ZERO;
         for (i, (tx, raw)) in txs.iter().zip(raws).enumerate() {
@@ -871,7 +795,6 @@ impl Gate {
                 batch: Batch {
                     before: i as u16,
                     after: (txs.len() - 1 - i) as u16,
-                    relayer: None,
                 },
                 fees: fees(tx),
             });
@@ -945,7 +868,7 @@ impl Gate {
         }
         let absent = match &self.alloc {
             Some(alloc) if view.next <= alloc.height => alloc.balance(address),
-            _ => self.missing_account_balance,
+            _ => None,
         };
         Ok(absent.unwrap_or(U256::ZERO))
     }
@@ -970,9 +893,6 @@ fn replacement_refusal(refused: Refused) -> String {
         ),
         Refused::Sealed => "replacement too late: the nonce is in a lane block".into(),
         Refused::MidBatch => "replacement must start where a batch starts".into(),
-        Refused::Relayed => "replacement of a relayed batch: only its relayer replaces it, \
-                             whole, while it is the last of each of its senders"
-            .into(),
         other => format!("{other:?}"),
     }
 }
@@ -1303,11 +1223,10 @@ mod tests {
 
     const SENDER: Address = Address::repeat_byte(0xaa);
 
-    fn admission(alloc: Option<Alloc>, missing_account_balance: Option<U256>) -> Gate {
+    fn admission(alloc: Option<Alloc>) -> Gate {
         Gate {
             evm: Network::giga_testnet_0(1).evm,
             gas_limit: u64::MAX,
-            missing_account_balance,
             alloc: alloc.map(Arc::new),
             validator: None,
             routes: Arc::default(),
@@ -1405,7 +1324,7 @@ mod tests {
             time_nanos: 0,
             gas_limit: 30_000_000,
             coinbase: Address::ZERO,
-            base_fee: 0,
+            base_fee: U256::ZERO,
             prevrandao: B256::ZERO,
             parent_hash: B256::ZERO,
             epoch: None,
@@ -1526,13 +1445,10 @@ mod tests {
 
     #[test]
     fn reads_the_balance_a_sender_pays_from() {
-        let gate = admission(None, None);
+        let gate = admission(None);
         let balance = |view: &View, address| gate.balance_in(view, address).unwrap();
         assert_eq!(balance(&view(9, Some(63_005)), SENDER), U256::from(63_005));
         assert_eq!(balance(&view(9, None), SENDER), U256::ZERO);
-        let funded = admission(None, Some(U256::from(1) << 200));
-        let funded = funded.balance_in(&view(9, None), SENDER).unwrap();
-        assert_eq!(funded, U256::from(1) << 200);
         assert_eq!(
             insufficient_funds(SENDER, U256::from(63_004), U256::from(63_005)),
             format!(
@@ -1545,12 +1461,12 @@ mod tests {
     #[test]
     fn pays_from_the_alloc_until_its_road_executes() {
         let alloc = Alloc::from_balances(3, vec![(SENDER, U256::from(100))]);
-        let gate = admission(Some(alloc), Some(U256::from(1) << 200));
+        let gate = admission(Some(alloc));
         let balance = |view: &View, address| gate.balance_in(view, address).unwrap();
         let absent = |next| view(next, None);
         assert_eq!(balance(&absent(3), SENDER), U256::from(100));
         assert_eq!(balance(&absent(3), Address::ZERO), U256::ZERO);
-        assert_eq!(balance(&absent(4), SENDER), U256::from(1) << 200);
+        assert_eq!(balance(&absent(4), SENDER), U256::ZERO);
         assert_eq!(balance(&view(4, Some(0)), SENDER), U256::ZERO);
     }
 }

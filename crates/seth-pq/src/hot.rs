@@ -152,8 +152,9 @@ mod tests {
             assert!(Public::new(scheme, &key.public()[1..]).is_none());
             assert_eq!(Scheme::from_id(scheme as u8), Some(scheme));
         }
-        assert_eq!(Scheme::from_id(0x44), None);
-        for id in [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0a, 0x0b, 0x0c] {
+        for id in [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0a, 0x0b, 0x0c, 0x44, 0x65, 0x87,
+        ] {
             assert_eq!(Scheme::from_id(id), None);
         }
     }

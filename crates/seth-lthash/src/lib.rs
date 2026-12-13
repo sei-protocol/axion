@@ -31,6 +31,35 @@ impl Default for LtHash {
 /// (chapter 02 §2.5.1).
 pub struct EntryHash([u16; LIMBS]);
 
+/// The entry hash of an already-framed row
+/// `uint32_le(len(key)) || key || uint32_le(len(value)) || value` (chapter 02
+/// §2.5.1, chapter 04 §4.8), hashed in place with no copy.
+pub fn framed_entry_hash(framed: &[u8]) -> EntryHash {
+    let mut limbs = [0u16; LIMBS];
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    if framed.len() <= xof::CHUNK_LEN {
+        #[expect(unsafe_code, reason = "this build enables NEON")]
+        // SAFETY: this target has NEON.
+        unsafe {
+            xof::fill(framed, &mut limbs)
+        };
+        return EntryHash(limbs);
+    }
+    let mut output = [0u8; 2048];
+    blake3::Hasher::new()
+        .update(framed)
+        .finalize_xof()
+        .fill(&mut output);
+    for (limb, pair) in limbs.iter_mut().zip(output.as_chunks::<2>().0) {
+        *limb = u16::from_le_bytes(*pair);
+    }
+    EntryHash(limbs)
+}
+
 /// The entry hash of `(key, value)`, or `None` when `key` or `value` is
 /// empty: such a pair is not an entry and is not under the commitment
 /// (chapter 02 §2.5.1).
@@ -47,29 +76,7 @@ pub fn entry_hash(key: &[u8], value: &[u8]) -> Option<EntryHash> {
     framed.extend_from_slice(key);
     framed.extend_from_slice(&(value.len() as u32).to_le_bytes());
     framed.extend_from_slice(value);
-    let mut limbs = [0u16; LIMBS];
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_feature = "neon",
-        target_endian = "little"
-    ))]
-    if framed.len() <= xof::CHUNK_LEN {
-        #[expect(unsafe_code, reason = "this build enables NEON")]
-        // SAFETY: this target has NEON.
-        unsafe {
-            xof::fill(&framed, &mut limbs)
-        };
-        return Some(EntryHash(limbs));
-    }
-    let mut output = [0u8; 2048];
-    blake3::Hasher::new()
-        .update(&framed)
-        .finalize_xof()
-        .fill(&mut output);
-    for (limb, pair) in limbs.iter_mut().zip(output.as_chunks::<2>().0) {
-        *limb = u16::from_le_bytes(*pair);
-    }
-    Some(EntryHash(limbs))
+    Some(framed_entry_hash(&framed))
 }
 
 impl LtHash {

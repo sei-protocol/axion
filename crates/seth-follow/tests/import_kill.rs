@@ -7,8 +7,10 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::{env, fs};
 
+use alloy_primitives::U256;
 use seth_executor::FlatState;
-use seth_giga::cursor::{cursor_value, CURSOR_KEY, CURSOR_STORE};
+use seth_giga::autobahn::Alloc;
+use seth_giga::cursor::{cursor_value, CURSOR_KEY, CURSOR_STORE, GENESIS_ALLOC_KEY};
 use seth_state_layout::flat::{database_name, Database, Write};
 use seth_state_layout::{balance_key, storage_key};
 
@@ -20,6 +22,11 @@ const DATABASES: [Database; 4] = [
     Database::Misc,
 ];
 
+/// The `evm_alloc` the dumped chain started with at road 1.
+fn alloc() -> Alloc {
+    Alloc::from_balances(1, vec![([1; 20].into(), U256::from_be_bytes([1; 32]))])
+}
+
 /// The dump of a state at road 2, as `seidb dump-flatkv` writes it.
 fn dump(dir: &Path) {
     let write = |key: &[u8], value: &[u8]| Write {
@@ -30,6 +37,13 @@ fn dump(dir: &Path) {
     let a = [1; 20];
     state
         .apply(1, &[write(&balance_key(&a), &[1; 32])])
+        .unwrap();
+    state
+        .apply_store(
+            CURSOR_STORE,
+            1,
+            &[write(GENESIS_ALLOC_KEY, &alloc().digest())],
+        )
         .unwrap();
     state
         .apply(2, &[write(&storage_key(&a, &[1; 32]), &[2; 32])])
@@ -140,7 +154,9 @@ fn resumes_after_a_kill_at_any_step_of_an_import() {
             let _ = fs::remove_dir_all(&dir);
             dump(&dir.join("dump"));
             let key = |prefix: &str| format!("{prefix}{}", hex::encode([1; 32]));
-            let config = serde_json::json!({"evm_chain_id": 713_715, "validators": [{
+            let funded = format!("0x{}", hex::encode([1; 20]));
+            let balance = format!("{:#x}", U256::from_be_bytes([1; 32]));
+            let config = serde_json::json!({"evm_chain_id": 713_715, "evm_alloc": {funded: balance}, "validators": [{
                 "validator_key": key("validator:ed25519:public:"),
                 "node_key": key("node:ed25519:public:"),
                 "address": "127.0.0.1:1",

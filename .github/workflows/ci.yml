@@ -89,6 +89,15 @@ jobs:
             exit 1
           fi
 
+      - name: Check the standalone follower
+        run: cargo check --locked -p seth-follow --bin seth-follow ${{ matrix.features }}
+
+      - name: Check classical admission with a PQ decoder
+        if: matrix.name == 'check-pq'
+        run: >-
+          cargo test --locked -p seth-follow --lib --features seth-evm-tx/pq
+          admission::tests::classical_admission_refuses_a_sip5_batch_member -- --exact
+
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets ${{ matrix.lint }} -- -D warnings
 
@@ -102,7 +111,7 @@ jobs:
       # An optimized build once refused every signature that a debug build took.
       - name: Run the signature tests optimized
         if: matrix.name == 'check-pq'
-        run: cargo nextest run --release -p seth-pq --features pq
+        run: cargo nextest run --release -p seth-pq --features cross-check
 
       - name: Run doctests
         run: cargo test --workspace --doc ${{ matrix.features }}

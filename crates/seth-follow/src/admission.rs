@@ -15,10 +15,8 @@ use std::time::Instant;
 use alloy_primitives::{Address, B256, U256};
 use rayon::ThreadPool;
 use seth_engine::{Cfg, Env, InvalidTransaction};
-#[cfg(feature = "pq")]
-use seth_executor::unsupported_type;
 use seth_executor::{
-    ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
+    unsupported_type, ChainSpec, DecodedTx, FlatState, Layer, Pending, Rows, Signed, StateReadError,
 };
 use seth_giga::autobahn::Alloc;
 use seth_giga::block::{admission_base_fee, scheduled_base_fees};
@@ -888,6 +886,11 @@ fn insufficient_funds(sender: Address, have: U256, want: U256) -> String {
 /// Refuses `tx` when a block at `env` would reject it before charging it gas,
 /// apart from its nonce and its sender's code.
 fn check_tx(tx: &DecodedTx, env: &Env) -> Result<(), String> {
+    // Another package can enable SIP-5 decoding in the same Cargo build.
+    #[cfg(not(feature = "pq"))]
+    if matches!(tx.tx_type(), 0x70..=0x75) {
+        return Err(format!("{:?}", unsupported_type(0, tx)));
+    }
     match seth_engine::check_tx(env, tx) {
         Ok(_) => Ok(()),
         Err(InvalidTransaction::CallGasCostMoreThanGasLimit {
@@ -1231,6 +1234,29 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "pq"))]
+    #[test]
+    fn classical_admission_refuses_a_sip5_batch_member() {
+        // Second member of a two-transaction ML-DSA-65 batch.
+        let raw = alloy_primitives::hex!(
+            "73f83c01010101830f4240940000000000000000000000000000000000000000"
+            "8080c0c0940707070707070707070707070707070707070707088002018080"
+        );
+        match seth_evm_tx::decode(&raw) {
+            Err(e) => assert!(e.to_string().contains("--features pq"), "{e}"),
+            Ok(tx) => {
+                assert_eq!(
+                    check_tx(&tx, &env(SpecId::AMSTERDAM)),
+                    Err(format!("{:?}", unsupported_type(0, &tx)))
+                );
+            }
+        }
+    }
+
+    fn decoded(tx: TxEnvelope) -> DecodedTx {
+        DecodedTx::classical([0; 32], SENDER.into_array(), tx)
+    }
+
     fn tx(gas_limit: u64, max_fee_per_gas: u128, value: U256) -> DecodedTx {
         let tx = TxEip1559 {
             gas_limit,
@@ -1239,13 +1265,7 @@ mod tests {
             value,
             ..Default::default()
         };
-        DecodedTx {
-            hash: [0; 32],
-            sender: SENDER.into_array(),
-            tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
-            #[cfg(feature = "pq")]
-            pq: None,
-        }
+        decoded(tx.into_signed(Signature::test_signature()).into())
     }
 
     #[test]
@@ -1283,13 +1303,7 @@ mod tests {
                 input: input.into(),
                 ..Default::default()
             };
-            let tx = DecodedTx {
-                hash: [0; 32],
-                sender: SENDER.into_array(),
-                tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
-                #[cfg(feature = "pq")]
-                pq: None,
-            };
+            let tx = decoded(tx.into_signed(Signature::test_signature()).into());
             assert_eq!(
                 check_tx(&tx, &env(SpecId::AMSTERDAM)),
                 refusal.map_or(Ok(()), |r| Err(r.into())),
@@ -1317,13 +1331,6 @@ mod tests {
 
     #[test]
     fn refuses_what_execution_rejects_before_charging_gas() {
-        let decoded = |tx: TxEnvelope| DecodedTx {
-            hash: [0; 32],
-            sender: SENDER.into_array(),
-            tx,
-            #[cfg(feature = "pq")]
-            pq: None,
-        };
         let eip1559 = |tx: TxEip1559| decoded(tx.into_signed(Signature::test_signature()).into());
         let base = TxEip1559 {
             gas_limit: 21_000,
@@ -1404,13 +1411,7 @@ mod tests {
                 input: vec![0; len].into(),
                 ..Default::default()
             };
-            let tx = DecodedTx {
-                hash: [0; 32],
-                sender: SENDER.into_array(),
-                tx: TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
-                #[cfg(feature = "pq")]
-                pq: None,
-            };
+            let tx = decoded(tx.into_signed(Signature::test_signature()).into());
             assert_eq!(
                 check_tx(&tx, &env(SpecId::AMSTERDAM)),
                 refusal.map_or(Ok(()), |r| Err(r.into())),

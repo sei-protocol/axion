@@ -50,16 +50,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn signs_and_agrees_with_fips205() {
-        use fips205::slh_dsa_sha2_256s as other;
-        use fips205::traits::{SerDes as _, Verifier as _};
+    fn signs_and_verifies_a_certificate() {
         let key = Key::from_seed(&[4; 32]);
         let (pk, sig) = (key.public(), key.sign(b"cert"));
         assert_eq!(sig.len(), SIGNATURE_LEN);
         assert!(verify(&pk, b"cert", &sig));
         assert!(!verify(&pk, b"ceru", &sig));
         assert!(!verify(&pk, b"cert", &sig[1..]));
-        let other_pk = other::PublicKey::try_from_bytes(&pk).unwrap();
-        assert!(other_pk.verify(b"cert", &sig.try_into().unwrap(), CONTEXT));
+        #[cfg(feature = "cross-check")]
+        {
+            use fips205::slh_dsa_sha2_256s as other;
+            use fips205::traits::{SerDes as _, Verifier as _};
+            let other_pk = other::PublicKey::try_from_bytes(&pk).unwrap();
+            assert!(other_pk.verify(b"cert", &sig.try_into().unwrap(), CONTEXT));
+        }
     }
 }

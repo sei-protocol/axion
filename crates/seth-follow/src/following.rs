@@ -297,8 +297,13 @@ async fn schedule_save(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
 }
 
 #[tokio::test]
-async fn applies_the_road_ahead_before_reporting_a_stream_error_without_an_app_qc() {
-    let chain = crate::tests::chain();
+async fn records_the_road_ahead_before_reporting_a_stream_error_without_an_app_qc() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn Store> =
+        Arc::new(store::RedbStore::open(dir.path(), Retention::ALL).unwrap());
+    let recorder = Arc::new(Recorder::spawn(store.clone(), true));
+    let mut chain = crate::tests::chain();
+    chain.recorder = Some(recorder.clone());
     let (tx, mut roads) = mpsc::channel(3);
     let (_sender, mut certificates) = mpsc::channel(1);
     for height in 9..=10 {
@@ -323,6 +328,8 @@ async fn applies_the_road_ahead_before_reporting_a_stream_error_without_an_app_q
     .await
     .unwrap();
     assert!(matches!(result, Err(Halt::Peer(e)) if e.to_string() == "end of input"));
+    recorder.flush_indexed().unwrap();
+    assert!(store.road(10).unwrap().is_some());
     let chain = rpc.chain();
     assert_eq!(chain.head.as_ref().unwrap().number, 10);
     assert_eq!(chain.checked, 6);

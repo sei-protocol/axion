@@ -513,31 +513,81 @@ struct Unit {
     txs: Vec<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    New,
+    Refused,
+    Uncertain,
+}
+
 #[derive(Default)]
 struct Pending {
-    sent: u64,
+    accepted: u64,
     retry: Option<Instant>,
-    queue: VecDeque<usize>,
+    queue: VecDeque<(usize, Attempt)>,
 }
 
 impl Pending {
-    fn fits(&self, included: u64, count: usize) -> bool {
-        self.sent.saturating_sub(included) + count as u64 <= MAX_SENDER_PENDING
+    // Each step starts with unused accounts. Inclusions therefore confirm
+    // a prefix of this sender's nonces, even if an RPC response was lost.
+    fn reconcile(&mut self, units: &[Unit], seen: u64) {
+        while let Some(&(i, Attempt::Uncertain)) = self.queue.front() {
+            let end = self.accepted + units[i].txs.len() as u64;
+            if seen < end {
+                break;
+            }
+            self.accepted = end;
+            self.queue.pop_front();
+        }
     }
 }
 
 #[derive(Default)]
-struct Refusals {
-    count: u64,
+struct Submissions {
+    unsubmitted: usize,
+    uncertain: Vec<(usize, std::ops::Range<u64>)>,
+    refused: usize,
     reasons: Vec<String>,
 }
 
-impl Refusals {
-    fn add(&mut self, count: usize, reason: String) {
-        self.count += count as u64;
+impl Submissions {
+    fn finish_queue(&mut self, units: &[Unit], sender: usize, account: Pending) {
+        let mut end = account.accepted;
+        let mut capped = 0;
+        for (i, state) in account.queue {
+            let count = units[i].txs.len();
+            match state {
+                Attempt::New => self.unsubmitted += count,
+                Attempt::Refused => capped += count,
+                Attempt::Uncertain => end += count as u64,
+            }
+        }
+        if end > account.accepted {
+            self.uncertain.push((sender, account.accepted..end));
+        }
+        if capped > 0 {
+            self.refuse(
+                capped,
+                "RPC refused pending work at the account limit".into(),
+            );
+        }
+    }
+
+    fn refuse(&mut self, count: usize, reason: String) {
+        self.refused += count;
         if self.reasons.len() < 5 && !self.reasons.contains(&reason) {
             self.reasons.push(reason);
         }
+    }
+
+    fn unresolved(&self, included: &[AtomicU64]) -> u64 {
+        self.uncertain
+            .iter()
+            .map(|(sender, range)| {
+                let seen = included[*sender].load(Relaxed);
+                range.end.saturating_sub(seen.max(range.start))
+            })
+            .sum()
     }
 }
 
@@ -550,7 +600,7 @@ async fn send_in_order<F, Fut>(
     start: Instant,
     deadline: Instant,
     mut send: F,
-) -> Refusals
+) -> Submissions
 where
     F: FnMut(&[usize]) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<Result<(), String>>, String>>,
@@ -558,48 +608,62 @@ where
     let mut due = order.into_iter().peekable();
     let mut pending = HashMap::<usize, Pending>::new();
     let mut ready = VecDeque::new();
-    let mut refused = Refusals::default();
+    let mut result = Submissions::default();
     while due.peek().is_some() || !ready.is_empty() {
         let now = Instant::now();
+        if now >= deadline {
+            result.unsubmitted = due.map(|i| units[i].txs.len()).sum();
+            for (sender, account) in pending {
+                result.finish_queue(units, sender, account);
+            }
+            break;
+        }
         while let Some(i) = due.next_if(|i| units[*i].due <= now - start) {
             let sender = units[i].sender;
             let account = pending.entry(sender).or_default();
             if account.queue.is_empty() {
                 ready.push_back(sender);
             }
-            account.queue.push_back(i);
-        }
-        if now >= deadline {
-            let waiting = pending.values().flat_map(|p| p.queue.iter().copied());
-            let count = waiting.chain(due).map(|i| units[i].txs.len()).sum();
-            refused.add(count, "timed out waiting for pending capacity".into());
-            break;
+            account.queue.push_back((i, Attempt::New));
         }
 
         let mut batch = Vec::new();
         let (mut size, mut bytes) = (0, 0);
-        for _ in 0..ready.len() {
+        'senders: for _ in 0..ready.len() {
             let sender = ready.pop_front().unwrap();
             let account = pending.get_mut(&sender).unwrap();
             let seen = included[sender].load(Relaxed);
+            account.reconcile(units, seen);
+            let mut selected = 0;
             if account.retry.is_none_or(|until| until <= now) {
                 account.retry = None;
-                while let Some(&i) = account.queue.front() {
+                let mut outstanding = account.accepted.saturating_sub(seen);
+                for &(i, attempt) in &account.queue {
                     let unit = &units[i];
                     let count = unit.txs.len();
-                    if !account.fits(seen, count)
-                        || (size > 0 && (size + count > BATCH || bytes + unit.bytes > BATCH_BYTES))
-                    {
+                    if outstanding + count as u64 > MAX_SENDER_PENDING {
                         break;
                     }
-                    account.queue.pop_front();
-                    account.sent += count as u64;
+                    if size > 0 && (size + count > BATCH || bytes + unit.bytes > BATCH_BYTES) {
+                        if selected == 0 {
+                            ready.push_front(sender);
+                            break 'senders;
+                        }
+                        break;
+                    }
+                    selected += 1;
+                    outstanding += count as u64;
                     size += count;
                     bytes += unit.bytes;
                     batch.push(i);
+                    // Never send new nonces past an uncertain prefix. Retry
+                    // its first unit alone until acknowledged or included.
+                    if attempt == Attempt::Uncertain {
+                        break;
+                    }
                 }
             }
-            if !account.queue.is_empty() {
+            if selected < account.queue.len() {
                 ready.push_back(sender);
             }
             if size >= BATCH || bytes >= BATCH_BYTES {
@@ -615,44 +679,53 @@ where
             send(&batch),
         )
         .await;
-        let answers = match response.unwrap_or_else(|_| Err("RPC deadline elapsed".into())) {
-            Ok(answers) if answers.len() == batch.len() => answers,
-            other => {
-                let reason = other.err().unwrap_or_else(|| "incomplete RPC batch".into());
-                refused.add(size, reason);
-                for i in batch {
-                    pending.get_mut(&units[i].sender).unwrap().sent -= units[i].txs.len() as u64;
-                }
-                continue;
-            }
-        };
+        let mut answers = response
+            .ok()
+            .and_then(Result::ok)
+            .filter(|answers| answers.len() == batch.len())
+            .into_iter()
+            .flatten();
         let until = Instant::now() + PACING_WAIT;
         let mut retry = Vec::new();
-        for (i, answer) in batch.into_iter().zip(answers) {
+        for i in batch {
             let unit = &units[i];
             let account = pending.get_mut(&unit.sender).unwrap();
-            if let Err(reason) = answer {
-                account.sent -= unit.txs.len() as u64;
-                if reason.contains("account limit exceeded")
-                    || (account.retry.is_some() && reason.contains("bad nonce"))
-                {
-                    account.retry = Some(until);
-                    retry.push(i);
-                } else {
-                    refused.add(unit.txs.len(), reason);
+            let (_, attempt) = account.queue.pop_front().unwrap();
+            let next = match answers.next() {
+                Some(Ok(())) => None,
+                Some(Err(reason)) if attempt == Attempt::Uncertain && reason == "already known" => {
+                    None
                 }
+                None => Some(Attempt::Uncertain),
+                Some(Err(_)) if attempt == Attempt::Uncertain => Some(Attempt::Uncertain),
+                Some(Err(reason))
+                    if reason.contains("account limit exceeded")
+                        || (account.retry.is_some() && reason.contains("bad nonce")) =>
+                {
+                    Some(Attempt::Refused)
+                }
+                Some(Err(reason)) => {
+                    result.refuse(unit.txs.len(), reason);
+                    continue;
+                }
+            };
+            if let Some(state) = next {
+                account.retry = Some(until);
+                retry.push((i, state));
+            } else {
+                account.accepted += unit.txs.len() as u64;
             }
         }
-        for i in retry.into_iter().rev() {
+        for (i, state) in retry.into_iter().rev() {
             let sender = units[i].sender;
             let account = pending.get_mut(&sender).unwrap();
             if account.queue.is_empty() {
                 ready.push_back(sender);
             }
-            account.queue.push_front(i);
+            account.queue.push_front((i, state));
         }
     }
-    refused
+    result
 }
 
 /// The transactions kept in the file at `path`, each behind its length;
@@ -884,29 +957,38 @@ async fn step(
                         .batch_request::<Value>(request)
                         .await
                         .map_err(|e| e.to_string())?;
-                    Ok(answers
+                    answers
                         .into_iter()
-                        .map(|a| a.map(|_| ()).map_err(|e| e.message().to_owned()))
-                        .collect())
+                        .map(|answer| match answer {
+                            // jsonrpsee fills missing IDs with an empty error.
+                            Err(e) if e.code() == 0 && e.message().is_empty() => {
+                                Err("incomplete RPC batch".to_owned())
+                            }
+                            other => Ok(other.map(|_| ()).map_err(|e| e.message().to_owned())),
+                        })
+                        .collect()
                 }
             };
             send_in_order(&units.0, lane, &included, start, deadline, send).await
         });
     }
-    let mut refused = Refusals::default();
+    let mut submissions = Submissions::default();
     while let Some(worker) = workers.join_next().await {
         let result = worker.map_err(|e| {
             watcher.abort();
             e.to_string()
         })?;
-        refused.count += result.count;
+        submissions.refused += result.refused;
+        submissions.unsubmitted += result.unsubmitted;
+        submissions.uncertain.extend(result.uncertain);
         for reason in result.reasons {
-            refused.add(0, reason);
+            submissions.refuse(0, reason);
         }
     }
     let after = net.snapshot().await;
     sending.store(0, Relaxed);
     let seen = watcher.await.map_err(|e| e.to_string())?;
+    let unresolved = submissions.unresolved(&included);
 
     let mine = |(hash, at): &(B256, Instant)| {
         index
@@ -968,9 +1050,11 @@ async fn step(
     let lag = |s: &Snapshot| s.heads.0.saturating_sub(s.heads.1);
     Ok(json!({
         "offered_per_sec": rate,
-        "sent": total,
-        "refused_by_rpc": refused.count,
-        "refusals": refused.reasons,
+        "sent": total - submissions.unsubmitted,
+        "unsubmitted": submissions.unsubmitted,
+        "uncertain": unresolved,
+        "refused_by_rpc": submissions.refused,
+        "refusals": submissions.reasons,
         "included": included.len(),
         "included_per_sec": per_sec,
         "finality_p50_ms": percentile(&latencies, 0.50),
@@ -1018,7 +1102,7 @@ mod tests {
         let start = Instant::now();
         let mut sent = 0;
         let mut sent_other = false;
-        let refused = send_in_order(
+        let result = send_in_order(
             &units,
             (0..units.len()).collect(),
             &included,
@@ -1041,7 +1125,7 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(refused.count, 0);
+        assert_eq!(result.refused, 0);
         assert_eq!(sent, 1000);
     }
 
@@ -1051,7 +1135,7 @@ mod tests {
         let included = [AtomicU64::new(0), AtomicU64::new(0)];
         let mut calls = Vec::new();
         let start = Instant::now();
-        let refused = send_in_order(
+        let result = send_in_order(
             &units,
             (0..4).collect(),
             &included,
@@ -1072,8 +1156,113 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(refused.count, 0);
+        assert_eq!(result.refused, 0);
         assert_eq!(calls, [vec![0, 1, 2, 3], vec![1, 2]]);
+    }
+
+    #[tokio::test]
+    async fn retries_lost_responses_before_later_nonces() {
+        let units = [unit(0, 150), unit(0, 150), unit(1, 100)];
+        for duplicate in [Ok(()), Err("already known".to_owned())] {
+            let included = [AtomicU64::new(0), AtomicU64::new(0)];
+            let start = Instant::now();
+            let mut calls = Vec::new();
+            let result = send_in_order(
+                &units,
+                vec![0, 1, 2],
+                &included,
+                start,
+                start + Duration::from_secs(2),
+                |batch| {
+                    calls.push(batch.to_vec());
+                    std::future::ready(match calls.len() {
+                        1 => Err("lost response".into()),
+                        3 => Ok(vec![duplicate.clone()]),
+                        _ => Ok(vec![Ok(()); batch.len()]),
+                    })
+                },
+            )
+            .await;
+            assert_eq!(calls, [vec![0], vec![2], vec![0], vec![1]]);
+            assert_eq!(result.refused, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn inclusion_resolves_an_incomplete_response_without_freeing_extra_capacity() {
+        let units: Vec<_> = (0..12).map(|_| unit(0, 100)).collect();
+        let included = [AtomicU64::new(0)];
+        let start = Instant::now();
+        let mut sent = 0;
+        let result = send_in_order(
+            &units,
+            (0..units.len()).collect(),
+            &included,
+            start,
+            start + Duration::from_secs(2),
+            |batch| {
+                assert_eq!(batch[0], sent / 100);
+                sent += batch.len() * 100;
+                assert!(sent as u64 <= MAX_SENDER_PENDING + included[0].load(Relaxed));
+                if sent == 200 {
+                    included[0].store(200, Relaxed);
+                    return std::future::ready(Ok(vec![]));
+                }
+                if sent == 1100 {
+                    included[0].store(1100, Relaxed);
+                }
+                std::future::ready(Ok(vec![Ok(()); batch.len()]))
+            },
+        )
+        .await;
+        assert_eq!(sent, 1200);
+        assert_eq!(result.refused, 0);
+    }
+
+    #[tokio::test]
+    async fn rotates_senders_when_only_one_unit_fits() {
+        let units = [unit(0, 101), unit(0, 101), unit(1, 101), unit(1, 101)];
+        let included = [AtomicU64::new(0), AtomicU64::new(0)];
+        let start = Instant::now();
+        let mut sent = Vec::new();
+        send_in_order(
+            &units,
+            (0..units.len()).collect(),
+            &included,
+            start,
+            start + Duration::from_secs(2),
+            |batch| {
+                sent.extend_from_slice(batch);
+                std::future::ready(Ok(vec![Ok(()); batch.len()]))
+            },
+        )
+        .await;
+        assert_eq!(sent, [0, 2, 1, 3]);
+    }
+
+    #[tokio::test]
+    async fn deadline_does_not_turn_lost_or_unsent_work_into_refusals() {
+        let mut units = [unit(0, 200), unit(0, 2), unit(1, 3)];
+        units[2].due = Duration::from_secs(60);
+        let included = [AtomicU64::new(0), AtomicU64::new(0)];
+        let start = Instant::now();
+        let result = send_in_order(
+            &units,
+            vec![0, 1, 2],
+            &included,
+            start,
+            start + Duration::from_millis(100),
+            |batch| {
+                assert_eq!(batch, [0]);
+                std::future::pending()
+            },
+        )
+        .await;
+        assert_eq!(result.refused, 0);
+        assert_eq!(result.unsubmitted, 5);
+        assert_eq!(result.unresolved(&included), 200);
+        included[0].store(200, Relaxed);
+        assert_eq!(result.unresolved(&included), 0);
     }
 
     #[tokio::test]
@@ -1082,7 +1271,7 @@ mod tests {
         units[0].bytes = BATCH_BYTES;
         let included = [AtomicU64::new(0), AtomicU64::new(0)];
         let start = Instant::now();
-        let refused = send_in_order(
+        let result = send_in_order(
             &units,
             vec![0, 1],
             &included,
@@ -1098,6 +1287,7 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(refused.count, 2);
+        assert_eq!(result.refused, 2);
+        assert_eq!(result.unsubmitted, 0);
     }
 }

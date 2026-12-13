@@ -22,7 +22,7 @@ use seth_sip5::{
     pq_address,
     state::{Binding, Params},
     tx::{self, CreatePqAccountTx, Fees, PqAuthTx, PqTuple, SetPqKeyTx, Tx},
-    DUAL, ML_DSA_87, NO_CUTOFF, REGISTRY, SLH_DSA_SHAKE_192F, SOLO,
+    DUAL, ML_DSA_65, ML_DSA_87, NO_CUTOFF, REGISTRY, SLH_DSA_SHAKE_192F, SOLO,
 };
 use seth_types::{BlockContext, OrderedBlock};
 
@@ -94,9 +94,21 @@ impl Chain {
         Self::with(engine, |_| {})
     }
 
-    /// A chain whose genesis parameters `set` changes.
+    /// A chain whose genesis allows ML-DSA-87 and whose parameters `set` changes.
     fn with(engine: &'static dyn Engine, set: impl FnOnce(&mut Params)) -> Self {
-        let mut params = Params::genesis(0, NO_CUTOFF).allowing(ML_DSA_87);
+        let params = Params::genesis(0, NO_CUTOFF).allowing(ML_DSA_87);
+        Self::from_params(engine, params, set)
+    }
+
+    fn genesis(engine: &'static dyn Engine) -> Self {
+        Self::from_params(engine, Params::genesis(0, NO_CUTOFF), |_| {})
+    }
+
+    fn from_params(
+        engine: &'static dyn Engine,
+        mut params: Params,
+        set: impl FnOnce(&mut Params),
+    ) -> Self {
         params.admin = address(&classical(ADMIN));
         set(&mut params);
         let words = params
@@ -411,6 +423,24 @@ fn registers_each_profile_and_spends_with_it() {
 }
 
 #[test]
+fn genesis_allows_the_primary_and_backup_but_not_optional_ml_dsa_87() {
+    let mut chain = Chain::genesis(&Sequential);
+    let params = Params::read(chain.slot()).unwrap();
+    assert!(params.allowed(ML_DSA_65));
+    assert!(params.allowed(SLH_DSA_SHAKE_192F));
+    assert!(!params.allowed(ML_DSA_87));
+
+    let (owner, key) = (classical(1), pq(ML_DSA_65, 1));
+    let (me, other) = (address(&owner), address(&classical(2)));
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    assert_eq!(chain.binding(me).map(|b| b.alg), Some(ML_DSA_65));
+    assert_eq!(chain.run(pq_transfer(me, &key, None, 1, other)), Ran::Ok);
+}
+
+#[test]
 fn a_binding_needs_proof_of_possession_and_the_targets_consent() {
     let mut chain = Chain::new();
     let (owner, sponsor, key) = (classical(1), classical(2), pq(ML_DSA_87, 1));
@@ -645,7 +675,7 @@ fn governance_rejects_invalid_scheme_enables() {
     );
 
     let mut unknown = Chain::new();
-    assert_eq!(unknown.run(govern(0, enable_scheme(0x07))), Ran::Reverted);
+    assert_eq!(unknown.run(govern(0, enable_scheme(0x0c))), Ran::Reverted);
 
     let mut non_governance = Chain::new();
     assert_eq!(

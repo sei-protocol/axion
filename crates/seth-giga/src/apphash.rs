@@ -7,7 +7,9 @@ use sha2::{Digest, Sha256};
 
 pub type Hash = [u8; 32];
 
-const VERSION: u8 = 1;
+pub const VERSION: u8 = 1;
+/// Serialized length of `data(S)` (chapter 02 §2.6, version 1).
+pub const DATA_LEN: usize = 177;
 
 /// Leaves from which a tree is hashed in parallel.
 const PARALLEL_LEAVES: usize = 1024;
@@ -26,20 +28,48 @@ pub struct AppHashData {
 }
 
 impl AppHashData {
-    pub fn hash(&self) -> Hash {
-        Sha256::new()
-            .chain_update(b"sei-apphash")
-            .chain_update([VERSION])
-            .chain_update(self.chain_id.to_be_bytes())
-            .chain_update(self.height.to_be_bytes())
-            .chain_update(self.block_hash)
-            .chain_update(self.state_hash)
-            .chain_update(self.bud_hash)
-            .chain_update(self.receipt_hash)
-            .chain_update(self.previous)
-            .finalize()
-            .into()
+    /// Serializes `data(S)` in the 177-byte version-1 format (chapter 02 §2.6).
+    pub fn encode(&self) -> [u8; DATA_LEN] {
+        let mut out = [0u8; DATA_LEN];
+        out[0] = VERSION;
+        out[1..9].copy_from_slice(&self.chain_id.to_be_bytes());
+        out[9..17].copy_from_slice(&self.height.to_be_bytes());
+        out[17..49].copy_from_slice(&self.block_hash);
+        out[49..81].copy_from_slice(&self.state_hash);
+        out[81..113].copy_from_slice(&self.bud_hash);
+        out[113..145].copy_from_slice(&self.receipt_hash);
+        out[145..177].copy_from_slice(&self.previous);
+        out
     }
+
+    /// Parses a 177-byte version-1 `data(S)` buffer (chapter 02 §2.6).
+    pub fn decode(bytes: &[u8; DATA_LEN]) -> Result<Self, &'static str> {
+        if bytes[0] != VERSION {
+            return Err("unsupported app hash data version");
+        }
+        Ok(Self {
+            chain_id: u64::from_be_bytes(bytes[1..9].try_into().expect("8 bytes")),
+            height: u64::from_be_bytes(bytes[9..17].try_into().expect("8 bytes")),
+            block_hash: bytes[17..49].try_into().expect("32 bytes"),
+            state_hash: bytes[49..81].try_into().expect("32 bytes"),
+            bud_hash: bytes[81..113].try_into().expect("32 bytes"),
+            receipt_hash: bytes[113..145].try_into().expect("32 bytes"),
+            previous: bytes[145..177].try_into().expect("32 bytes"),
+        })
+    }
+
+    pub fn hash(&self) -> Hash {
+        hash_data(&self.encode())
+    }
+}
+
+/// `SHA-256("sei-apphash" || data(S))` (chapter 02 §2.6).
+pub fn hash_data(data: &[u8; DATA_LEN]) -> Hash {
+    Sha256::new()
+        .chain_update(b"sei-apphash")
+        .chain_update(data)
+        .finalize()
+        .into()
 }
 
 /// The RFC 6962 Merkle Tree Hash; an odd node is carried up unhashed.

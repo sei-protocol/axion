@@ -47,7 +47,7 @@ enum Kind {
     /// A Go slice, whose elements a later array decodes into.
     List(&'static Kind),
     Scalar(Scalar),
-    /// `evm_alloc`: an optional map of accounts.
+    /// `evm_alloc`: a Go map of accounts, which `null` sets to nil.
     Alloc,
 }
 
@@ -267,6 +267,9 @@ impl<'de> DeserializeSeed<'de> for Member<'_> {
             (Kind::Alloc, Slot::Alloc(present, accounts)) => {
                 let alloc = Option::<Accounts>::deserialize(d)?;
                 *present = alloc.is_some();
+                if !*present {
+                    accounts.clear();
+                }
                 accounts.extend(alloc.into_iter().flat_map(|Accounts(a)| a));
                 Ok(())
             }

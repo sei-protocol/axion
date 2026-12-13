@@ -3,7 +3,7 @@
 //! validation task, so re-executions start at once on any free worker.
 
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +35,16 @@ impl<T> Deref for Padded<T> {
 
 pub(crate) struct Scheduler {
     len: usize,
-    execution_idx: Padded<AtomicUsize>,
+    /// Bit `tx` is set while `tx` is in `Status::Ready` and unclaimed.
+    ready_exec: Vec<AtomicU64>,
+    /// Lower bound on the first non-zero word in `ready_exec`.
+    min_exec_word: Padded<AtomicUsize>,
+    /// Bit `tx` is set once `tx` has finished its first execution.
+    exec_done: Vec<AtomicU64>,
+    /// Lowest transaction that has not yet finished its first execution.
+    /// Validation stays below this watermark so it does not validate past
+    /// unexecuted transactions whose first writes would reset it.
+    first_unexecuted: Padded<AtomicUsize>,
     validation_idx: Padded<AtomicUsize>,
     decrease_cnt: Padded<AtomicUsize>,
     num_active: Padded<AtomicUsize>,
@@ -46,9 +55,25 @@ pub(crate) struct Scheduler {
 
 impl Scheduler {
     pub(crate) fn new(len: usize) -> Self {
+        let words = len.div_ceil(64);
+        let ready_exec = (0..words)
+            .map(|w| {
+                let rem = len - w * 64;
+                let mask = if rem >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << rem) - 1
+                };
+                AtomicU64::new(mask)
+            })
+            .collect();
+        let exec_done = (0..words).map(|_| AtomicU64::new(0)).collect();
         Self {
             len,
-            execution_idx: Padded(AtomicUsize::new(0)),
+            ready_exec,
+            min_exec_word: Padded(AtomicUsize::new(0)),
+            exec_done,
+            first_unexecuted: Padded(AtomicUsize::new(0)),
             validation_idx: Padded(AtomicUsize::new(0)),
             decrease_cnt: Padded(AtomicUsize::new(0)),
             num_active: Padded(AtomicUsize::new(0)),
@@ -70,23 +95,54 @@ impl Scheduler {
         self.status[tx].lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn decrease_execution_idx(&self, tx: usize) {
-        lower(&self.execution_idx, tx);
-        self.decrease_cnt.fetch_add(1, SeqCst);
-    }
-
     fn decrease_validation_idx(&self, tx: usize) {
         lower(&self.validation_idx, tx);
         self.decrease_cnt.fetch_add(1, SeqCst);
     }
 
+    /// Lowers `index` to `to` and, when it moved, tells `check_done` so it
+    /// cannot finish on the value it read before. The caller must still be
+    /// counted in `num_active`.
+    fn roll_back(&self, index: &AtomicUsize, to: usize) {
+        if lower(index, to) {
+            self.decrease_cnt.fetch_add(1, SeqCst);
+        }
+    }
+
+    fn mark_executed_once(&self, tx: usize) {
+        let word = tx / 64;
+        let bit = 1u64 << (tx % 64);
+        if (self.exec_done[word].fetch_or(bit, SeqCst) & bit) != 0 {
+            return;
+        }
+        loop {
+            let cur = self.first_unexecuted.load(SeqCst);
+            if cur >= self.len {
+                break;
+            }
+            let w = cur / 64;
+            let off = cur % 64;
+            let run = (self.exec_done[w].load(SeqCst) >> off).trailing_ones() as usize;
+            if run == 0 {
+                break;
+            }
+            let next = (cur + run).min(self.len);
+            if self
+                .first_unexecuted
+                .compare_exchange(cur, next, SeqCst, SeqCst)
+                .is_ok()
+                && (next == self.len || !next.is_multiple_of(64))
+            {
+                break;
+            }
+        }
+    }
+
     fn check_done(&self) {
         let observed = self.decrease_cnt.load(SeqCst);
-        if self
-            .execution_idx
-            .load(SeqCst)
-            .min(self.validation_idx.load(SeqCst))
-            >= self.len
+        if self.first_unexecuted.load(SeqCst) >= self.len
+            && self.validation_idx.load(SeqCst) >= self.len
+            && self.min_exec_word.load(SeqCst) >= self.ready_exec.len()
             && self.num_active.load(SeqCst) == 0
             && observed == self.decrease_cnt.load(SeqCst)
         {
@@ -94,57 +150,69 @@ impl Scheduler {
         }
     }
 
-    /// Moves `tx` from ready to executing. The caller owns the active count.
-    fn try_incarnate(&self, tx: usize) -> Option<usize> {
-        if tx >= self.len {
-            return None;
-        }
-        let mut status = self.status(tx);
-        (status.1 == Status::Ready).then(|| {
-            status.1 = Status::Executing;
-            status.0
-        })
-    }
-
     fn next_execution(&self) -> Option<Task> {
-        if self.execution_idx.load(SeqCst) >= self.len {
+        let words = self.ready_exec.len();
+        if self.min_exec_word.load(SeqCst) >= words {
             self.check_done();
             return None;
         }
         self.num_active.fetch_add(1, SeqCst);
-        let tx = self.execution_idx.fetch_add(1, SeqCst);
-        match self.try_incarnate(tx) {
-            Some(incarnation) => Some(Task::Execute(tx, incarnation)),
-            None => {
-                self.num_active.fetch_sub(1, SeqCst);
-                None
+        let mut w = self.min_exec_word.load(SeqCst);
+        while w < words {
+            loop {
+                let bits = self.ready_exec[w].load(SeqCst);
+                if bits == 0 {
+                    break;
+                }
+                let bit = bits.trailing_zeros() as usize;
+                let mask = 1u64 << bit;
+                if (self.ready_exec[w].fetch_and(!mask, SeqCst) & mask) != 0 {
+                    let tx = w * 64 + bit;
+                    let mut status = self.status(tx);
+                    debug_assert_eq!(status.1, Status::Ready);
+                    status.1 = Status::Executing;
+                    return Some(Task::Execute(tx, status.0));
+                }
             }
+            if self
+                .min_exec_word
+                .compare_exchange(w, w + 1, SeqCst, SeqCst)
+                .is_ok()
+                && self.ready_exec[w].load(SeqCst) != 0
+            {
+                self.roll_back(&self.min_exec_word, w);
+            }
+            w += 1;
         }
+        self.num_active.fetch_sub(1, SeqCst);
+        self.check_done();
+        None
     }
 
-    fn next_validation(&self) -> Option<Task> {
-        if self.validation_idx.load(SeqCst) >= self.len {
-            self.check_done();
-            return None;
-        }
+    fn next_validation(&self, watermark: usize) -> Option<Task> {
         self.num_active.fetch_add(1, SeqCst);
-        let tx = self.validation_idx.fetch_add(1, SeqCst);
-        if tx < self.len {
+        loop {
+            let tx = self.validation_idx.fetch_add(1, SeqCst);
+            if tx >= watermark {
+                self.roll_back(&self.validation_idx, watermark);
+                self.num_active.fetch_sub(1, SeqCst);
+                return None;
+            }
             let (incarnation, status) = *self.status(tx);
             if status == Status::Executed {
                 return Some(Task::Validate(tx, incarnation));
             }
         }
-        self.num_active.fetch_sub(1, SeqCst);
-        None
     }
 
     pub(crate) fn next_task(&self) -> Option<Task> {
-        if self.validation_idx.load(SeqCst) < self.execution_idx.load(SeqCst) {
-            self.next_validation()
-        } else {
-            self.next_execution()
+        let watermark = self.first_unexecuted.load(SeqCst);
+        if self.validation_idx.load(SeqCst) < watermark {
+            if let Some(task) = self.next_validation(watermark) {
+                return Some(task);
+            }
         }
+        self.next_execution()
     }
 
     /// Parks `tx` until `blocking` finishes executing. Returns false when
@@ -163,8 +231,22 @@ impl Scheduler {
     }
 
     fn set_ready(&self, tx: usize) {
+        {
+            let mut status = self.status(tx);
+            *status = (status.0 + 1, Status::Ready);
+        }
+        let word = tx / 64;
+        let bit = 1u64 << (tx % 64);
+        self.ready_exec[word].fetch_or(bit, SeqCst);
+        lower(&self.min_exec_word, word);
+        self.decrease_cnt.fetch_add(1, SeqCst);
+    }
+
+    fn incarnate_directly(&self, tx: usize) -> Task {
         let mut status = self.status(tx);
-        *status = (status.0 + 1, Status::Ready);
+        let inc = status.0 + 1;
+        *status = (inc, Status::Executing);
+        Task::Execute(tx, inc)
     }
 
     pub(crate) fn finish_execution(
@@ -179,18 +261,29 @@ impl Scheduler {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         );
-        for &dependent in &dependents {
-            self.set_ready(dependent);
-        }
-        if let Some(&min) = dependents.iter().min() {
-            self.decrease_execution_idx(min);
-        }
+        let mut next = None;
         if self.validation_idx.load(SeqCst) > tx {
             if wrote_new_location {
                 self.decrease_validation_idx(tx);
             } else {
-                return Some(Task::Validate(tx, incarnation));
+                next = Some(Task::Validate(tx, incarnation));
             }
+        }
+        self.mark_executed_once(tx);
+        if next.is_none() {
+            if let Some(&min) = dependents.iter().min() {
+                for &dependent in &dependents {
+                    if dependent != min {
+                        self.set_ready(dependent);
+                    }
+                }
+                return Some(self.incarnate_directly(min));
+            }
+        } else {
+            for &dependent in &dependents {
+                self.set_ready(dependent);
+            }
+            return next;
         }
         self.num_active.fetch_sub(1, SeqCst);
         None
@@ -208,13 +301,8 @@ impl Scheduler {
 
     pub(crate) fn finish_validation(&self, tx: usize, aborted: bool) -> Option<Task> {
         if aborted {
-            self.set_ready(tx);
             self.decrease_validation_idx(tx + 1);
-            if self.execution_idx.load(SeqCst) > tx {
-                if let Some(incarnation) = self.try_incarnate(tx) {
-                    return Some(Task::Execute(tx, incarnation));
-                }
-            }
+            return Some(self.incarnate_directly(tx));
         }
         self.num_active.fetch_sub(1, SeqCst);
         None
@@ -223,15 +311,16 @@ impl Scheduler {
 
 /// `fetch_min` that skips the read-modify-write when `index` is already at
 /// most `to`, so finished tasks stop pulling the index's cache line away from
-/// workers claiming tasks with `fetch_add`.
-fn lower(index: &AtomicUsize, to: usize) {
+/// workers claiming tasks with `fetch_add`. Returns whether `index` moved.
+fn lower(index: &AtomicUsize, to: usize) -> bool {
     let mut current = index.load(SeqCst);
     while current > to {
         match index.compare_exchange_weak(current, to, SeqCst, SeqCst) {
-            Ok(_) => return,
+            Ok(_) => return true,
             Err(actual) => current = actual,
         }
     }
+    false
 }
 
 #[cfg(test)]
@@ -241,9 +330,128 @@ mod tests {
     #[test]
     fn lower_only_decreases() {
         let index = AtomicUsize::new(5);
-        lower(&index, 7);
+        assert!(!lower(&index, 7));
         assert_eq!(index.load(SeqCst), 5);
-        lower(&index, 2);
+        assert!(lower(&index, 2));
         assert_eq!(index.load(SeqCst), 2);
+    }
+
+    fn mix(a: usize, b: usize) -> usize {
+        let mut x = (a as u64) << 32 ^ b as u64 ^ 0x9e37_79b9_7f4a_7c15;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (x ^ (x >> 31)) as usize
+    }
+
+    /// Drives `scheduler` as a worker would, with dependencies, new writes
+    /// and validation aborts drawn from `seed`, and records the highest
+    /// incarnation of each transaction that passed validation.
+    fn work(scheduler: &Scheduler, validated: &[AtomicUsize], seed: usize) {
+        let mut task = None;
+        while !scheduler.done() {
+            task = match task {
+                None => {
+                    let next = scheduler.next_task();
+                    if next.is_none() {
+                        std::thread::yield_now();
+                    }
+                    next
+                }
+                Some(Task::Execute(tx, incarnation)) => {
+                    let draw = mix(seed, tx << 8 | incarnation);
+                    if incarnation == 0
+                        && tx > 0
+                        && draw.is_multiple_of(3)
+                        && scheduler.add_dependency(tx, draw % tx)
+                    {
+                        None
+                    } else {
+                        scheduler.finish_execution(tx, incarnation, draw.is_multiple_of(2))
+                    }
+                }
+                Some(Task::Validate(tx, incarnation)) => {
+                    let draw = mix(seed ^ 1, tx << 8 | incarnation);
+                    let aborted = incarnation < 2
+                        && draw.is_multiple_of(4)
+                        && scheduler.try_validation_abort(tx, incarnation);
+                    if !aborted {
+                        validated[tx].fetch_max(incarnation + 1, SeqCst);
+                    }
+                    scheduler.finish_validation(tx, aborted)
+                }
+            };
+        }
+    }
+
+    #[test]
+    fn concurrent_workers_validate_every_final_incarnation() {
+        for seed in 0..300 {
+            let len = 1 + seed % 200;
+            let scheduler = Scheduler::new(len);
+            let validated: Vec<_> = (0..len).map(|_| AtomicUsize::new(0)).collect();
+            std::thread::scope(|scope| {
+                for worker in 0..8 {
+                    let (scheduler, validated) = (&scheduler, &validated);
+                    scope.spawn(move || work(scheduler, validated, seed << 4 | worker));
+                }
+            });
+            for (tx, validated) in validated.iter().enumerate() {
+                let (incarnation, status) = *scheduler.status(tx);
+                assert_eq!(status, Status::Executed, "seed {seed} tx {tx}");
+                assert_eq!(
+                    validated.load(SeqCst),
+                    incarnation + 1,
+                    "seed {seed} tx {tx}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validation_waits_for_first_execution_across_words() {
+        let scheduler = Scheduler::new(70);
+        // Claim tx 0 and leave it running while tx 1..70 finish.
+        assert_eq!(scheduler.next_task(), Some(Task::Execute(0, 0)));
+        for tx in 1..70 {
+            assert_eq!(scheduler.next_task(), Some(Task::Execute(tx, 0)));
+            assert_eq!(scheduler.finish_execution(tx, 0, true), None);
+        }
+        // Validation must not run while tx 0 has not executed once.
+        assert_eq!(scheduler.next_task(), None);
+        assert!(!scheduler.done());
+        // Finishing tx 0 advances the watermark across all 70 transactions.
+        assert_eq!(scheduler.finish_execution(0, 0, true), None);
+        for tx in 0..70 {
+            assert_eq!(scheduler.next_task(), Some(Task::Validate(tx, 0)));
+            assert_eq!(scheduler.finish_validation(tx, false), None);
+        }
+        assert_eq!(scheduler.next_task(), None);
+        assert!(scheduler.done());
+    }
+
+    #[test]
+    fn dependent_chains_hand_off_and_finish() {
+        let scheduler = Scheduler::new(3);
+        assert_eq!(scheduler.next_task(), Some(Task::Execute(0, 0)));
+        assert_eq!(scheduler.next_task(), Some(Task::Execute(1, 0)));
+        assert_eq!(scheduler.next_task(), Some(Task::Execute(2, 0)));
+        assert!(scheduler.add_dependency(1, 0));
+        assert!(scheduler.add_dependency(2, 0));
+        // Finishing tx 0 hands tx 1 directly to the worker and queues tx 2.
+        assert_eq!(
+            scheduler.finish_execution(0, 0, true),
+            Some(Task::Execute(1, 1))
+        );
+        assert_eq!(scheduler.finish_execution(1, 1, true), None);
+        assert_eq!(scheduler.next_task(), Some(Task::Validate(0, 0)));
+        assert_eq!(scheduler.finish_validation(0, false), None);
+        assert_eq!(scheduler.next_task(), Some(Task::Validate(1, 1)));
+        assert_eq!(scheduler.finish_validation(1, false), None);
+        assert_eq!(scheduler.next_task(), Some(Task::Execute(2, 1)));
+        assert_eq!(scheduler.finish_execution(2, 1, true), None);
+        assert_eq!(scheduler.next_task(), Some(Task::Validate(2, 1)));
+        assert_eq!(scheduler.finish_validation(2, false), None);
+        assert_eq!(scheduler.next_task(), None);
+        assert!(scheduler.done());
     }
 }

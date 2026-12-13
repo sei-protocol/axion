@@ -363,19 +363,25 @@ impl Registry {
 
     /// Reads a row, which must be canonical.
     pub fn decode(row: &[u8]) -> Result<Self, EpochError> {
-        let epochs = fields(row)?
-            .into_iter()
-            .map(|field| match field {
-                (1, Value::Bytes(epoch)) => decode_epoch(epoch),
-                _ => Err(error("unexpected EpochRegistry field")),
-            })
-            .collect::<Result<_, _>>()?;
+        let epochs = decode_epochs(row)?;
         let registry = Self::new(epochs)?;
         if registry.encode() != row {
             return Err(error("epoch registry row is not canonical"));
         }
         Ok(registry)
     }
+}
+
+/// Decodes the epochs encoded in an `autobahn/epoch_registry` payload
+/// (specs 02 §2.4.1) without enforcing the on-chain window-length check.
+pub fn decode_epochs(row: &[u8]) -> Result<Vec<Epoch>, EpochError> {
+    fields(row)?
+        .into_iter()
+        .map(|field| match field {
+            (1, Value::Bytes(epoch)) => decode_epoch(epoch),
+            _ => Err(error("unexpected EpochRegistry field")),
+        })
+        .collect()
 }
 
 fn decode_epoch(bytes: &[u8]) -> Result<Epoch, EpochError> {

@@ -419,7 +419,7 @@ async fn follow_peers(
 ) -> std::result::Result<(), String> {
     let mut skips = Skips::new(peers.len());
     for (i, peer) in peers.iter().enumerate().cycle() {
-        let halt = follow(rpc, peer, peers, seed).await;
+        let halt = following::follow_peer(rpc, peer, peers, seed).await;
         METRICS.peers.store(0, Relaxed);
         if let Some(road) = skips.note(i, &halt) {
             if METRICS.unserved_road.swap(road, Relaxed) != road {

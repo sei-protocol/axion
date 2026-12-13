@@ -13,7 +13,7 @@ use seth_blockstm::{BlockStm, Interpreter};
 use seth_engine::{Engine, Evm2Sequential, Sequential};
 use seth_executor::{
     execute_block_over, BlockError, BlockOutput, ChainSpec, FlatState, InvalidTx, NoNatives,
-    Receipt, Refusal, Rejection, SpecId,
+    Planned, Refusal, Rejection, SpecId,
 };
 use seth_pq::account::Key;
 use seth_sip5::{
@@ -96,7 +96,7 @@ impl Chain {
 
     /// A chain whose genesis parameters `set` changes.
     fn with(engine: &'static dyn Engine, set: impl FnOnce(&mut Params)) -> Self {
-        let mut params = Params::genesis(0, NO_CUTOFF);
+        let mut params = Params::genesis(0, NO_CUTOFF).allowing(ML_DSA_87);
         params.admin = address(&classical(ADMIN));
         set(&mut params);
         let words = params
@@ -263,6 +263,9 @@ fn pq_transfer(
         sender,
         alg_id: key.alg(),
         batch: None,
+        hash_id: tx::KECCAK_256,
+        leaves: Bytes::new(),
+        relay: None,
         classical_signature: Bytes::new(),
         pq_signature: Bytes::new(),
     };
@@ -323,6 +326,7 @@ impl<'a> Bind<'a> {
 
     fn tx(&self) -> Vec<u8> {
         let mut tx = SetPqKeyTx {
+            hash_id: tx::KECCAK_256,
             fees: fees(self.payer_nonce, 16_700_000),
             payer: address(self.payer),
             address: self.address,
@@ -353,6 +357,7 @@ impl<'a> Bind<'a> {
 
 fn create(payer: &SigningKey, nonce: u64, new: &Key, salt: u8, value: u64) -> CreatePqAccountTx {
     let mut tx = CreatePqAccountTx {
+        hash_id: tx::KECCAK_256,
         fees: fees(nonce, 16_700_000),
         payer: address(payer),
         alg_id: new.alg(),
@@ -891,7 +896,9 @@ fn dust_bricks_a_derived_address_but_only_delays_a_created_one() {
 
 #[test]
 fn a_deprecated_algorithm_locks_its_accounts() {
-    let mut chain = Chain::new();
+    let mut chain = Chain::with(&Sequential, |params| {
+        params.allowed &= !(1 << ML_DSA_87);
+    });
     let owner = classical(1);
     let (me, other) = (address(&owner), address(&classical(2)));
     let key = pq(SLH_DSA_SHAKE_192F, 1);
@@ -923,7 +930,7 @@ fn a_deprecated_algorithm_locks_its_accounts() {
     assert_eq!(chain.run(pq_transfer(me, &key, None, 1, other)), Ran::Ok);
     // The last live algorithm cannot be deprecated.
     assert_eq!(
-        chain.run(govern(1, deprecate(ML_DSA_87, at + 500))),
+        chain.run(govern(1, deprecate(seth_sip5::ML_DSA_65, at + 500))),
         Ran::Reverted
     );
 
@@ -1084,13 +1091,13 @@ fn a_block_verifies_only_the_bytes_it_has_counted() {
 
     // What is refused before any signature is verified spends nothing:
     // another algorithm than the binding's, a batch short of a transaction,
-    // and a whole batch below its sender's nonce, which verified once.
+    // and both a transfer and a whole batch below the sender's nonce.
     let other = pq_transfer(a, &pq(SLH_DSA_SHAKE_192F, 1), None, 1, b);
     let short = encode(&pq_batch(a, &keys[0].1, 1, 3, b)[..2]);
     let spent = encode(&pq_batch(b, &keys[1].1, 2, 2, a));
     assert_eq!(refused(&spent, &chain.block(spent.clone())), [None; 2]);
     let txs = [
-        vec![other],
+        vec![other, lone(1, 1)],
         short,
         spent,
         vec![lone(1, 4), lone(2, 1), lone(0, 1)],
@@ -1101,10 +1108,11 @@ fn a_block_verifies_only_the_bytes_it_has_counted() {
         refused(&txs, &output),
         [
             Some("algorithm is not the binding's"),
+            Some("transaction below its sender's nonce"),
             Some("batched transaction outside its whole batch"),
             Some("batched transaction outside its whole batch"),
-            Some("batched transaction below its sender's nonce"),
-            Some("batched transaction below its sender's nonce"),
+            Some("transaction below its sender's nonce"),
+            Some("transaction below its sender's nonce"),
             None,
             None,
             FULL,
@@ -1212,11 +1220,35 @@ fn a_batch_rejected_at_its_first_nonce_executes_no_member() {
                 .iter()
                 .map(|rejected| rejected.refusal.reason())
                 .collect::<Vec<_>>(),
-            [Rejection::NonceTooHigh; 2]
+            [Rejection::Other; 2]
         );
         assert_eq!(output.writes, no_transaction_writes);
         assert_eq!(chain.balance(me), balance);
         assert_eq!(chain.balance(other), other_balance);
+    }
+}
+
+#[test]
+fn a_delegation_before_a_batch_cannot_start_it_at_the_second_member() {
+    for engine in engines() {
+        let mut chain = Chain::on(engine);
+        let (owner, payer) = (classical(1), classical(2));
+        let (key, payer_key) = (pq(ML_DSA_87, 1), pq(ML_DSA_87, 2));
+        let (me, sponsor, other) = (address(&owner), address(&payer), address(&classical(3)));
+        for (owner, key) in [(&owner, &key), (&payer, &payer_key)] {
+            assert_eq!(
+                chain.run(Bind::own(owner, 0, key, chain.height).tx()),
+                Ran::Ok
+            );
+        }
+        let list = vec![tx::Authorization::Pq(pq_tuple(me, &key, 1, Address::ZERO))];
+        let mut txs = vec![pq_delegating(sponsor, &payer_key, 1, other, list)];
+        txs.extend(pq_batch(me, &key, 1, 3, other).iter().map(PqAuthTx::encode));
+        let output = chain.block(txs);
+        assert_eq!(output.receipts.len(), 1);
+        assert_eq!(output.rejected.len(), 3);
+        assert_eq!(output.rejected[0].refusal.reason(), Rejection::NonceTooLow);
+        assert_eq!(chain.state.nonce(&me.into_array()).unwrap(), 2);
     }
 }
 
@@ -1317,110 +1349,181 @@ fn one_signature_authorizes_a_whole_batch_and_nothing_less() {
     }
 }
 
-/// `txs` as a road holds them, in SIP-6 canonical order at the base fee of
-/// [`Chain::block`] for a sender whose nonce is `next`.
-fn canonical(txs: &[Vec<u8>], next: u64) -> Vec<Vec<u8>> {
-    let metas: Vec<_> = txs
-        .iter()
-        .map(|raw| {
-            let seth_sip5::tx::Tx::Auth(tx) = seth_sip5::tx::Tx::decode(raw).unwrap() else {
-                unreachable!()
-            };
-            let headroom = tx.fees.max_fee_per_gas.checked_sub(7);
-            seth_ordering::TxMeta {
-                hash: keccak256(raw).0,
-                sender: tx.sender.into_array(),
-                nonce: tx.fees.nonce,
-                tip: headroom.map(|h| U256::from(h.min(tx.fees.max_priority_fee_per_gas))),
-            }
-        })
-        .collect();
-    let order = seth_ordering::order(&metas, |_| Ok::<_, std::convert::Infallible>(next));
-    let order = order.unwrap().txs;
-    order.into_iter().map(|i| txs[i].clone()).collect()
-}
-
-/// [`pq_batch`] offering `tip` and `cap`.
-fn priced(key: &Key, mut txs: Vec<PqAuthTx>, tip: u128, cap: u128) -> Vec<PqAuthTx> {
-    for tx in &mut txs {
-        tx.fees.max_priority_fee_per_gas = tip;
-        tx.fees.max_fee_per_gas = cap;
-    }
-    assert!(seth_sip5::tx::sign_batch(&mut txs, |message| key.sign(message.as_slice())));
-    txs
+fn plan_cut(chain: &Chain, raw: &[Vec<u8>]) -> Planned {
+    let spec = ChainSpec {
+        chain_id: CHAIN_ID,
+        spec: SpecId::AMSTERDAM,
+        h_batch: Some(0),
+    };
+    let context = BlockContext {
+        number: chain.height,
+        timestamp: 1,
+        time_nanos: 1_000_000_000,
+        gas_limit: 60_000_000,
+        chain_id: CHAIN_ID,
+        coinbase: [0xd2; 20],
+        base_fee: U256::from(7).to_be_bytes(),
+        prevrandao: [1; 32],
+        parent_hash: [2; 32],
+        epoch: None,
+        closing_epoch: None,
+    };
+    let decoded = seth_executor::decode_block(raw, &spec).unwrap();
+    seth_executor::plan_cut(
+        &Sequential,
+        &NoNatives,
+        chain.state.view(),
+        &|_| None,
+        &context,
+        decoded,
+        &spec,
+    )
+    .unwrap()
+    .0
 }
 
 #[test]
-fn a_road_with_a_batch_and_its_replacement_runs_only_one_that_outbids_every_nonce() {
+fn a_cut_executes_only_complete_replacements() {
     let mut chain = Chain::new();
     let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
     let (me, other) = (address(&owner), address(&classical(2)));
-    let bind = Bind::own(&owner, 0, &key, chain.height).tx();
-    assert_eq!(chain.run(bind), Ran::Ok);
-    let encode = |txs: &[PqAuthTx]| txs.iter().map(PqAuthTx::encode).collect::<Vec<_>>();
-    let ran_hashes = |output: &BlockOutput| -> Vec<[u8; 32]> {
-        output.receipts.iter().map(|r| r.tx_hash).collect()
-    };
-    let hashes = |txs: &[Vec<u8>]| txs.iter().map(|tx| keccak256(tx).0).collect::<Vec<_>>();
-    // What the transactions that ran cost: their gas and the 1 each sends.
-    let spent = |output: &BlockOutput| -> U256 {
-        let cost = |r: &Receipt| U256::from(u128::from(r.gas_used) * r.effective_gas_price + 1);
-        output.receipts.iter().map(cost).sum()
-    };
-
-    // Two batches of the same nonces, each outbidding the other at two of
-    // them: SIP-6 keeps a part of each batch, and neither is authorized.
-    let mixed = |value: u8, tips: [u128; 4]| {
-        let mut txs = pq_batch(me, &key, 1, 4, other);
-        for (tx, tip) in txs.iter_mut().zip(tips) {
-            tx.value = U256::from(value);
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    let batch = |tips: &[u128]| {
+        let mut txs = pq_batch(me, &key, 1, tips.len() as u64, other);
+        for (tx, &tip) in txs.iter_mut().zip(tips) {
             tx.fees.max_priority_fee_per_gas = tip;
             tx.fees.max_fee_per_gas = 11;
         }
-        assert!(seth_sip5::tx::sign_batch(&mut txs, |message| key.sign(message.as_slice())));
-        encode(&txs)
+        assert!(tx::sign_batch(&mut txs, |message| key.sign(message.as_slice())));
+        txs.iter().map(PqAuthTx::encode).collect::<Vec<_>>()
     };
-    let (old, same) = (mixed(1, [1, 0, 1, 0]), mixed(2, [0, 1, 0, 1]));
-    let road = canonical(&[old.clone(), same.clone()].concat(), 1);
-    assert!(road == [&old[0], &same[1], &old[2], &same[3]].map(Vec::clone));
-    assert_eq!(chain.block(road).receipts.len(), 0);
-
-    // A replacement outbidding every nonce wins them all, in either lane
-    // order, and runs whole.
-    let new = pq_batch(me, &key, 1, 4, other);
-    let new = encode(&priced(&key, new, 1, 11));
-    for road in [[old.clone(), new.clone()], [new.clone(), old.clone()]] {
-        assert_eq!(canonical(&road.concat(), 1), new);
+    let old = batch(&[1, 0, 1, 0]);
+    let mixed = batch(&[0, 1, 0, 1]);
+    for pair in [
+        [old.as_slice(), mixed.as_slice()],
+        [mixed.as_slice(), old.as_slice()],
+    ] {
+        let output = plan_cut(&chain, &pair.concat());
+        assert!(output.receipts.is_empty());
+        assert_eq!(output.rejected.len(), 4);
     }
-    let output = chain.block(canonical(&[old.clone(), new.clone()].concat(), 1));
-    assert_eq!(ran_hashes(&output), hashes(&new));
+    // A shorter replacement leaves a tail that must cost nothing.
+    for replacement in [batch(&[2; 4]), batch(&[2; 2])] {
+        let alone = plan_cut(&chain, &replacement);
+        assert_eq!(alone.receipts.len(), replacement.len());
+        for pair in [
+            [old.as_slice(), replacement.as_slice()],
+            [replacement.as_slice(), old.as_slice()],
+        ] {
+            let output = plan_cut(&chain, &pair.concat());
+            assert_eq!(output.receipts, alone.receipts);
+            assert_eq!(output.writes, alone.writes);
+            assert_eq!(output.rejected.len(), old.len() - replacement.len());
+        }
+    }
+}
 
-    // A shorter replacement cancels the tail: what is left of the old batch
-    // follows it in the road, a part, and is refused at no cost.
-    let old = encode(&pq_batch(me, &key, 5, 4, other));
-    let short = pq_batch(me, &key, 5, 2, other);
-    let short = encode(&priced(&key, short, 1, 11));
-    let road = canonical(&[old.clone(), short.clone()].concat(), 5);
-    assert_eq!(road, [short.clone(), old[2..].to_vec()].concat());
-    let before = chain.balance(me);
-    let output = chain.block(road.clone());
-    assert_eq!(ran_hashes(&output), hashes(&short));
-    assert_eq!(ran(&road, &output), [true, true, false, false]);
-    assert_eq!(before - chain.balance(me), spent(&output));
+#[test]
+fn a_member_that_names_another_batch_does_not_spoil_this_one() {
+    let mut chain = Chain::new();
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (me, other) = (address(&owner), address(&classical(2)));
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    let batch = pq_batch(me, &key, 1, 3, other);
+    // Unsigned, at a nonce the batch does not use, naming a longer batch
+    // with the same sender and first nonce.
+    let mut intruder = batch[1].clone();
+    intruder.fees.nonce = 4;
+    intruder.batch = Some(seth_sip5::tx::Batch {
+        first_nonce: 1,
+        count: 4,
+    });
+    let mut txs: Vec<_> = batch.iter().map(PqAuthTx::encode).collect();
+    txs.insert(1, intruder.encode());
+    assert_eq!(
+        ran(&txs, &chain.block(txs.clone())),
+        [true, false, true, true]
+    );
+}
 
-    // One transaction signed alone at the first nonce cancels a batch.
-    let old = encode(&pq_batch(me, &key, 7, 4, other));
-    let mut cancel = pq_batch(me, &key, 7, 1, other);
-    cancel[0].fees.max_priority_fee_per_gas = 1;
-    cancel[0].fees.max_fee_per_gas = 11;
-    cancel[0].batch = None;
-    cancel[0].pq_signature = key.sign(cancel[0].message().as_slice()).into();
-    let cancel = encode(&cancel);
-    let road = canonical(&[old, cancel.clone()].concat(), 7);
-    let before = chain.balance(me);
-    let output = chain.block(road);
-    assert_eq!(ran_hashes(&output), hashes(&cancel));
-    assert_eq!(before - chain.balance(me), spent(&output));
+#[test]
+fn a_cut_orders_authorized_candidates_and_keeps_original_positions() {
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (me, other) = (address(&owner), address(&classical(2)));
+    let batch = pq_batch(me, &key, 1, 3, other);
+    let mut chain = Chain::with(&Sequential, |params| {
+        params.max_auth_bytes_per_block =
+            batch.iter().map(PqAuthTx::auth_bytes).sum::<u64>() + batch[0].auth_bytes();
+    });
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+    let plan = |raw: &[Vec<u8>]| plan_cut(&chain, raw);
+    let single = pq_transfer(me, &key, None, 1, other);
+    let Tx::Auth(mut alternative) = Tx::decode(&single).unwrap() else {
+        unreachable!()
+    };
+    alternative.fees.max_priority_fee_per_gas = 2;
+    let mut member = batch[1].clone();
+    member.fees.max_priority_fee_per_gas = 2;
+    let mut other_batch = batch.clone();
+    other_batch[0].fees.max_priority_fee_per_gas = 2;
+    assert!(tx::sign_batch(&mut other_batch, |_| {
+        vec![0; batch[0].pq_signature.len()]
+    }));
+    let mut unknown = batch[1].clone();
+    unknown.hash_id = 2;
+    let mut changed = batch[0].clone();
+    changed.leaves = Bytes::from(vec![0; changed.leaves.len()]);
+    let mut repeated = batch[0].clone();
+    let mut leaves = repeated.leaves.to_vec();
+    leaves.copy_within(32..64, 64);
+    repeated.leaves = leaves.into();
+    let mut replacement = alternative.clone();
+    replacement.pq_signature = key.sign(replacement.message().as_slice()).into();
+    let mut replaced: Vec<_> = batch.iter().map(PqAuthTx::encode).collect();
+    replaced.push(replacement.encode());
+    let result = plan(&replaced);
+    assert_eq!(result.txs, [3]);
+    assert_eq!(result.rejected.len(), 2);
+    for (valid, others) in [
+        (vec![single], vec![alternative.encode()]),
+        (
+            batch.iter().map(PqAuthTx::encode).collect(),
+            vec![
+                member.encode(),
+                other_batch[0].encode(),
+                unknown.encode(),
+                changed.encode(),
+                repeated.encode(),
+            ],
+        ),
+    ] {
+        let reference = plan(&valid);
+        assert_eq!(reference.receipts.len(), valid.len());
+        let mut raw = [valid.clone(), others.clone(), vec![valid[0].clone()]].concat();
+        for _ in 0..raw.len() {
+            let output = plan(&raw);
+            assert_eq!(output.receipts, reference.receipts);
+            assert_eq!(output.writes, reference.writes);
+            assert_eq!(output.rejected.len(), others.len());
+            for rejected in &output.rejected {
+                assert!(others.iter().any(|tx| keccak256(tx).0 == rejected.hash));
+            }
+            for (&position, tx) in output.txs.iter().zip(&valid) {
+                assert_eq!(&raw[position], tx);
+                assert_eq!(raw.iter().position(|raw| raw == tx), Some(position));
+            }
+            raw.rotate_left(1);
+        }
+    }
 }
 
 #[test]

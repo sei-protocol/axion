@@ -3,6 +3,7 @@
 
 use std::borrow::Borrow;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::Instant;
 
 use alloy_consensus::{
@@ -11,14 +12,15 @@ use alloy_consensus::{
 };
 use alloy_eips::{
     eip2718::Decodable2718,
-    eip2930::{AccessList, AccessListItem},
+    eip2930::AccessList,
     eip7702::{Authorization as Eip7702Authorization, SignedAuthorization},
 };
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
+use once_cell::sync::OnceCell;
 use seth_sip5::{
     auth,
     mode::Mode,
-    state::{self, Binding, Params},
+    state::{Binding, Params},
     tx::{Authorization, PqAuthTx, PqTuple, Tx as PqTx},
     REGISTRY,
 };
@@ -175,7 +177,9 @@ pub fn authorize<E>(
         Ok(checked) => checked,
         Err(why) => return Ok(Err(why)),
     };
-    Ok(checked.verify(slot)?.map(|()| checked.auth_bytes()))
+    Ok(checked
+        .verify(params, height, slot)?
+        .map(|()| checked.auth_bytes()))
 }
 
 /// The first half of [`authorize`]: every check that verifies no signature.
@@ -215,7 +219,13 @@ pub fn check<'a, E>(
     if height < params.h_reg {
         return Ok(Err("SIP-5 transaction before H_reg"));
     }
+    if pq.hash_id() != seth_sip5::tx::KECCAK_256 {
+        return Ok(Err("unsupported message hash"));
+    }
     let (alg, message, classical, signature) = match pq {
+        PqTx::Auth(tx) if tx.relay.is_some() => {
+            return Ok(Err("relayed transactions are not active"));
+        }
         PqTx::Auth(tx) if tx.batch.is_some() => {
             return Ok(Err("batched transaction outside its whole batch"));
         }
@@ -251,8 +261,9 @@ pub fn check<'a, E>(
         Err(why) => return Ok(Err(why)),
     };
     if let PqTx::Auth(auth) = pq {
-        if let Err(why) = tuples(auth, params, height, &mut slot, &mut checked.tuples)? {
-            return Ok(Err(why));
+        match member_checks(auth, params, height, &mut slot)? {
+            Ok(member) => checked.tuples.extend(member.tuples),
+            Err(why) => return Ok(Err(why)),
         }
     }
     Ok(Ok(checked))
@@ -260,36 +271,41 @@ pub fn check<'a, E>(
 
 /// An authorization its authority's bound key signs, which passed every
 /// check that verifies no signature.
-struct SignedTuple<'a> {
-    tuple: &'a PqTuple,
-    binding: Binding,
+enum Tuple<'a> {
+    Pq(&'a PqTuple, Binding),
+    Classical(&'a SignedAuthorization),
 }
 
 const CLASSICAL_TUPLE: &str = "an authority's mode refuses a classical tuple";
 const PQ_TUPLE: &str = "an authority's mode refuses a post-quantum tuple";
 const TUPLE_SIGNATURE: &str = "an authorization's signature does not verify";
 
-/// Whether the mode of each authority of `tx`'s authorization list permits
-/// its tuple, adding to `signed` those whose signature a binding verifies.
-/// A classical tuple that recovers no authority is left to the EVM, which
-/// skips it.
-fn tuples<'a, E>(
+/// Several leaders can refer to the same member. Prepare its fields only once.
+#[derive(Clone)]
+struct Member<'a> {
+    auth_bytes: u64,
+    tuples: Option<Arc<MemberTuples<'a>>>,
+}
+
+/// One member in one cut. Only an authorized signer starts these checks.
+/// A failed state read aborts the cut and is not a signature verdict.
+#[derive(Default)]
+struct MemberTuples<'a> {
+    entries: Vec<Tuple<'a>>,
+    verdict: OnceCell<Result<(), &'static str>>,
+}
+
+fn member_checks<'a, E>(
     tx: &'a PqAuthTx,
     params: &Params,
     height: u64,
     mut slot: impl FnMut(U256) -> Result<U256, E>,
-    signed: &mut Vec<SignedTuple<'a>>,
-) -> Result<Result<(), &'static str>, E> {
+) -> Result<Result<Member<'a>, &'static str>, E> {
+    let mut signed = Vec::new();
     for entry in &tx.authorization_list {
         match entry {
             Authorization::Classical(tuple) => {
-                let Ok(authority) = tuple.recover_authority() else {
-                    continue;
-                };
-                let binding = Binding::read(authority, &mut slot)?;
-                if !Mode::at(params, binding.as_ref(), height).permits_legacy() {
-                    return Ok(Err(CLASSICAL_TUPLE));
-                }
+                signed.push(Tuple::Classical(tuple));
             }
             Authorization::Pq(tuple) => {
                 // The transaction's chain is the network's: zero, which
@@ -305,11 +321,19 @@ fn tuples<'a, E>(
                 if tuple.alg_id != binding.alg {
                     return Ok(Err("an authorization's algorithm is not the binding's"));
                 }
-                signed.push(SignedTuple { tuple, binding });
+                signed.push(Tuple::Pq(tuple, binding));
             }
         }
     }
-    Ok(Ok(()))
+    Ok(Ok(Member {
+        auth_bytes: tx.auth_bytes(),
+        tuples: (!signed.is_empty()).then(|| {
+            Arc::new(MemberTuples {
+                entries: signed,
+                verdict: OnceCell::new(),
+            })
+        }),
+    }))
 }
 
 /// What an origin signed in a SIP-5 transaction, or in a batch of them.
@@ -358,8 +382,7 @@ pub struct Checked<'a> {
     mode: Mode,
     /// `None` for a classical transaction, which the decoder verified.
     signed: Option<Signed5<'a>>,
-    /// The authorizations of its lists that a bound key signs.
-    tuples: Vec<SignedTuple<'a>>,
+    tuples: Vec<Arc<MemberTuples<'a>>>,
     auth_bytes: u64,
 }
 
@@ -371,9 +394,11 @@ impl Checked<'_> {
     }
 
     /// Whether every signature verifies, reading the origin's key through
-    /// `slot`.
+    /// `slot`. Use the same block-start registry and height as in [`check`].
     pub fn verify<E>(
         &self,
+        params: &Params,
+        height: u64,
         mut slot: impl FnMut(U256) -> Result<U256, E>,
     ) -> Result<Result<(), &'static str>, E> {
         let Some(signed) = &self.signed else {
@@ -399,10 +424,48 @@ impl Checked<'_> {
         if !authorized {
             return Ok(Err(UNSIGNED));
         }
-        for SignedTuple { tuple, binding } in &self.tuples {
+        for member in &self.tuples {
+            if let Err(why) = member.verify(params, height, &mut slot)? {
+                return Ok(Err(why));
+            }
+        }
+        Ok(Ok(()))
+    }
+}
+
+impl MemberTuples<'_> {
+    fn verify<E>(
+        &self,
+        params: &Params,
+        height: u64,
+        slot: impl FnMut(U256) -> Result<U256, E>,
+    ) -> Result<Result<(), &'static str>, E> {
+        self.verdict
+            .get_or_try_init(|| self.check(params, height, slot))
+            .copied()
+    }
+
+    fn check<E>(
+        &self,
+        params: &Params,
+        height: u64,
+        mut slot: impl FnMut(U256) -> Result<U256, E>,
+    ) -> Result<Result<(), &'static str>, E> {
+        for entry in &self.entries {
+            let (tuple, binding) = match entry {
+                Tuple::Pq(tuple, binding) => (tuple, binding),
+                Tuple::Classical(tuple) => {
+                    let Ok(authority) = tuple.recover_authority() else {
+                        continue;
+                    };
+                    let binding = Binding::read(authority, &mut slot)?;
+                    if !Mode::at(params, binding.as_ref(), height).permits_legacy() {
+                        return Ok(Err(CLASSICAL_TUPLE));
+                    }
+                    continue;
+                }
+            };
             let key = binding.key(tuple.authority, &mut slot)?;
-            // Keyed by the signature itself: two tuples of one transaction
-            // may differ in nothing else.
             let verifies = key.is_some_and(|key| {
                 auth::verify(binding.alg, &key, &tuple.message(), &tuple.pq_signature)
             });
@@ -423,14 +486,18 @@ pub fn batches_at(h_batch: Option<u64>, height: u64) -> bool {
     h_batch.is_some_and(|h_batch| height >= h_batch)
 }
 
-/// The first nonce and the count of the batch `tx` belongs to, if it
-/// belongs to one. The pair groups a block's transactions and names no
-/// one batch: a batch and a shorter one replacing it share the first
-/// nonce, and two batches of the same nonces share both, whose mix the
-/// signature check of [`authorize_batch`] refuses.
-pub fn batch_of(tx: &DecodedTx) -> Option<(u64, u16)> {
+/// The first nonce of the batch `tx` belongs to, if it belongs to one.
+pub fn batch_of(tx: &DecodedTx) -> Option<u64> {
     match tx.pq.as_deref() {
-        Some(PqTx::Auth(auth)) => auth.batch.map(|batch| (batch.first_nonce, batch.count)),
+        Some(PqTx::Auth(auth)) => Some(auth.batch?.first_nonce),
+        _ => None,
+    }
+}
+
+/// The unsigned fields of a batch member include the full batch identity.
+pub fn batch_member(tx: &DecodedTx) -> Option<&PqAuthTx> {
+    match tx.pq.as_deref() {
+        Some(PqTx::Auth(auth)) if auth.batch.is_some() => Some(auth),
         _ => None,
     }
 }
@@ -470,20 +537,67 @@ pub fn authorize_batch<E, T: Borrow<DecodedTx>>(
     height: u64,
     mut slot: impl FnMut(U256) -> Result<U256, E>,
 ) -> Result<Result<u64, &'static str>, E> {
-    let checked = match check_batch(txs, params, height, &mut slot)? {
+    let checked = match check_batch(txs, params, height, &mut slot, None)? {
         Ok(checked) => checked,
         Err(why) => return Ok(Err(why)),
     };
-    Ok(checked.verify(slot)?.map(|()| checked.auth_bytes()))
+    Ok(checked
+        .verify(params, height, slot)?
+        .map(|()| checked.auth_bytes()))
 }
 
-/// [`check`] for the whole batch `txs`: the first half of
-/// [`authorize_batch`].
-pub fn check_batch<'a, E, T: Borrow<DecodedTx>>(
+/// Index of the followers in one cut, after deduplication. The member
+/// message includes the batch identity and nonce, but not any signatures.
+pub struct Followers<'a> {
+    txs: &'a [DecodedTx],
+    by_message: std::collections::HashMap<B256, (usize, Result<Member<'a>, &'static str>)>,
+}
+
+impl<'a> Followers<'a> {
+    pub fn new<E>(
+        txs: &'a [DecodedTx],
+        params: &Params,
+        height: u64,
+        mut slot: impl FnMut(U256) -> Result<U256, E>,
+    ) -> Result<Self, E> {
+        let mut by_message = std::collections::HashMap::new();
+        for (i, tx) in txs.iter().enumerate() {
+            if let Some(auth) =
+                batch_member(tx).filter(|a| !a.leads() && a.hash_id == seth_sip5::tx::KECCAK_256)
+            {
+                let checks = member_checks(auth, params, height, &mut slot)?;
+                by_message.entry(auth.message()).or_insert((i, checks));
+            }
+        }
+        Ok(Self { txs, by_message })
+    }
+
+    pub fn indices<'b>(&'b self, lead: &'b PqAuthTx) -> impl Iterator<Item = usize> + 'b {
+        lead.leaves
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .skip(1)
+            .map_while(|leaf| self.by_message.get(&B256::from(*leaf)).map(|(i, _)| *i))
+    }
+
+    pub fn check<E>(
+        &self,
+        txs: &'a [&'a DecodedTx],
+        params: &Params,
+        height: u64,
+        slot: impl FnMut(U256) -> Result<U256, E>,
+    ) -> Result<Result<Checked<'a>, &'static str>, E> {
+        check_batch(txs, params, height, slot, Some(self))
+    }
+}
+
+fn check_batch<'a, E, T: Borrow<DecodedTx>>(
     txs: &'a [T],
     params: &Params,
     height: u64,
     mut slot: impl FnMut(U256) -> Result<U256, E>,
+    followers: Option<&Followers<'a>>,
 ) -> Result<Result<Checked<'a>, &'static str>, E> {
     let auths = txs.iter().map(|tx| match tx.borrow().pq.as_deref() {
         Some(PqTx::Auth(auth)) => Some(auth),
@@ -499,9 +613,44 @@ pub fn check_batch<'a, E, T: Borrow<DecodedTx>>(
         return Ok(Err("SIP-5 transaction before H_reg"));
     }
     let (lead, origin) = (auths[0], auths[0].sender);
+    if auths
+        .iter()
+        .any(|auth| auth.hash_id != seth_sip5::tx::KECCAK_256)
+    {
+        return Ok(Err("unsupported message hash"));
+    }
     let binding = Binding::read(origin, &mut slot)?;
     let mode = Mode::at(params, binding.as_ref(), height);
-    let leaves: Vec<B256> = auths.iter().map(|auth| auth.message()).collect();
+    let (words, tail) = lead.leaves.as_chunks::<32>();
+    if !tail.is_empty() || words.len() != auths.len() {
+        return Ok(Err("batch leaves do not match"));
+    }
+    let mut tuples = Vec::new();
+    let mut auth_bytes = 0;
+    for (i, auth) in auths.iter().enumerate() {
+        let leaf = B256::from(words[i]);
+        let checks = if let Some(members) = followers.filter(|_| i != 0) {
+            let Some((index, checks)) = members.by_message.get(&leaf) else {
+                return Ok(Err("missing batch member"));
+            };
+            if txs[i].borrow().hash != members.txs[*index].hash {
+                return Ok(Err("batch leaves do not match"));
+            }
+            checks.clone()
+        } else {
+            if auth.message() != leaf {
+                return Ok(Err("batch leaves do not match"));
+            }
+            member_checks(auth, params, height, &mut slot)?
+        };
+        let member = match checks {
+            Ok(member) => member,
+            Err(why) => return Ok(Err(why)),
+        };
+        auth_bytes += member.auth_bytes;
+        tuples.extend(member.tuples);
+    }
+    let leaves: Vec<_> = words.iter().copied().map(B256::from).collect();
     let Some(message) = seth_sip5::tx::batch_message(lead, &leaves) else {
         return Ok(Err("not a batch"));
     };
@@ -512,42 +661,33 @@ pub fn check_batch<'a, E, T: Borrow<DecodedTx>>(
         signature: &lead.pq_signature,
         tx: Some(B256::from(txs[0].borrow().hash)),
     };
-    let auth_bytes = auths.iter().map(|auth| auth.auth_bytes()).sum();
     let mut checked = match signed.checked(origin, binding, mode, auth_bytes) {
         Ok(checked) => checked,
         Err(why) => return Ok(Err(why)),
     };
-    for auth in auths {
-        if let Err(why) = tuples(auth, params, height, &mut slot, &mut checked.tuples)? {
-            return Ok(Err(why));
-        }
-    }
+    checked.tuples = tuples;
     Ok(Ok(checked))
 }
 
 fn is_pq(raw: &[u8]) -> bool {
     matches!(
         raw.first(),
-        Some(&(seth_sip5::PQ_AUTH_TX_TYPE..=seth_sip5::PQ_BATCH_TX_TYPE))
+        Some(
+            &(seth_sip5::PQ_AUTH_TX_TYPE
+                ..=seth_sip5::PQ_BATCH_TX_TYPE | seth_sip5::PQ_RELAY_TX_TYPE)
+        )
     )
 }
-
-/// The gas one access-list address and one storage key cost.
-const ACCESS_ADDRESS_GAS: u64 = 2_400;
-const ACCESS_KEY_GAS: u64 = 1_900;
 
 /// The EIP-1559 transaction the engines run for the SIP-5 transaction `pq`
 /// with bytes `raw`, so nonce, fee and gas rules need no second
 /// implementation. Its signature is a placeholder nothing recovers.
 ///
 /// A `PQAuthTx` keeps its call, and with an authorization list it is the
-/// EIP-7702 transaction of that list, see [`DecodedTx::authorities`]. Its
-/// SIP-5 intrinsic surcharge is charged through
-/// [`DecodedTx::charged_access_list`], at most 1,899 gas over the schedule,
-/// and is no part of the stand-in, whose size is that of `raw`.
-/// The other two become a call from the payer to the registry carrying
-/// `raw`, which the registry decodes and applies; calldata gas stands for
-/// `G_auth_byte`.
+/// EIP-7702 transaction of that list, see [`DecodedTx::authorities`]. The
+/// engines add [`DecodedTx::surcharge`] to its intrinsic gas. The other two
+/// become a call from the payer to the registry carrying `raw`, which the
+/// registry decodes and applies; calldata gas stands for `G_auth_byte`.
 fn stand_in(pq: &PqTx, raw: &[u8], hash: B256) -> TxEnvelope {
     let fees = pq.fees();
     let (to, value, input, access_list) = match pq {
@@ -760,8 +900,7 @@ impl DecodedTx {
     /// The EIP-2718 transaction type byte (0 for legacy).
     pub fn tx_type(&self) -> u8 {
         match self.pq.as_deref() {
-            Some(PqTx::Auth(auth)) if auth.batch.is_some() => seth_sip5::PQ_BATCH_TX_TYPE,
-            Some(PqTx::Auth(_)) => seth_sip5::PQ_AUTH_TX_TYPE,
+            Some(PqTx::Auth(auth)) => auth.ty(),
             Some(PqTx::SetKey(_)) => seth_sip5::SET_PQ_KEY_TX_TYPE,
             Some(PqTx::Create(_)) => seth_sip5::CREATE_PQ_ACCOUNT_TX_TYPE,
             None => self.evm_type(),
@@ -777,6 +916,14 @@ impl DecodedTx {
     /// The transaction nonce.
     pub fn nonce(&self) -> u64 {
         self.tx.nonce()
+    }
+
+    /// The gas SIP-5 adds to the transaction's intrinsic gas.
+    pub fn surcharge(&self) -> u64 {
+        match self.pq.as_deref() {
+            Some(PqTx::Auth(tx)) => tx.surcharge(),
+            _ => 0,
+        }
     }
 
     /// The gas limit.
@@ -812,40 +959,6 @@ impl DecodedTx {
     /// The EIP-2930 access list, `None` for legacy transactions.
     pub fn access_list(&self) -> Option<&AccessList> {
         self.tx.access_list()
-    }
-
-    /// How many storage keys of the registry the engines charge a `PQAuthTx`
-    /// for in place of its SIP-5 surcharge, rounded up to a whole key.
-    fn surcharge_keys(&self) -> Option<u64> {
-        let Some(PqTx::Auth(tx)) = self.pq.as_deref() else {
-            return None;
-        };
-        let keys = tx.surcharge().saturating_sub(ACCESS_ADDRESS_GAS);
-        Some(keys.div_ceil(ACCESS_KEY_GAS))
-    }
-
-    /// The gas [`Self::charged_access_list`] costs over the transaction's
-    /// own access list.
-    pub fn charged_surcharge(&self) -> u64 {
-        self.surcharge_keys()
-            .map_or(0, |keys| ACCESS_ADDRESS_GAS + keys * ACCESS_KEY_GAS)
-    }
-
-    /// The access list the engines run the transaction with: its own, and
-    /// for a `PQAuthTx` an entry of the sender's binding slots in the
-    /// registry that costs [`Self::charged_surcharge`]. Building the entry
-    /// costs in proportion to the surcharge, so it is for a transaction that
-    /// is authorized.
-    pub fn charged_access_list(&self) -> AccessList {
-        let mut list = self.access_list().cloned().unwrap_or_default();
-        if let (Some(keys), Some(PqTx::Auth(tx))) = (self.surcharge_keys(), self.pq.as_deref()) {
-            let base = state::slot(tx.sender, 0);
-            list.0.push(AccessListItem {
-                address: REGISTRY,
-                storage_keys: (0..keys).map(|i| (base + U256::from(i)).into()).collect(),
-            });
-        }
-        list
     }
 
     /// The EIP-7702 authorization list, `None` for other types.
@@ -1034,6 +1147,40 @@ mod tests {
         assert_eq!(decoded.chain_id(), Some(CHAIN_ID));
         assert!(decoded.is_protected());
         assert_eq!(check_chain_id(&decoded, CHAIN_ID), Ok(()));
+    }
+
+    #[test]
+    fn leaders_share_one_tuple_verdict_per_member_and_cut() {
+        let tuple = Authorization {
+            chain_id: U256::from(CHAIN_ID),
+            address: Address::ZERO,
+            nonce: 0,
+        };
+        let signature = ecdsa(&key(5), tuple.signature_hash());
+        let tuple = tuple.into_signed(signature);
+        let params = Params::genesis(0, 10);
+        for (height, expected) in [(9, Ok(())), (10, Err(CLASSICAL_TUPLE))] {
+            let member = Arc::new(MemberTuples {
+                entries: vec![Tuple::Classical(&tuple)],
+                ..Default::default()
+            });
+            assert_eq!(member.verify(&params, height, |_| Err("read")), Err("read"));
+            let reads = AtomicU64::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    let member = Arc::clone(&member);
+                    let (params, reads) = (&params, &reads);
+                    scope.spawn(move || {
+                        let verdict = member.verify(params, height, |_| {
+                            reads.fetch_add(1, Relaxed);
+                            Ok::<_, ()>(U256::ZERO)
+                        });
+                        assert_eq!(verdict, Ok(expected));
+                    });
+                }
+            });
+            assert_eq!(reads.load(Relaxed), 1);
+        }
     }
 
     #[test]
@@ -1295,10 +1442,12 @@ mod tests {
     }
 
     #[test]
-    fn a_sip5_surcharge_takes_no_room_until_it_is_charged() {
-        // The first transaction of a batch carries an SLH-DSA signature
-        // whose surcharge occupies over a thousand storage keys.
+    fn a_decoded_sip5_transaction_keeps_its_surcharge() {
+        // The first transaction of a batch carries an SLH-DSA signature.
         let tx = seth_sip5::tx::PqAuthTx {
+            hash_id: seth_sip5::tx::KECCAK_256,
+            leaves: Bytes::from(vec![0; 64]),
+            relay: None,
             fees: seth_sip5::tx::Fees {
                 chain_id: CHAIN_ID,
                 nonce: 1,
@@ -1327,14 +1476,7 @@ mod tests {
         };
         let decoded = decode(&tx.encode()).unwrap();
         assert_eq!(decoded.access_list().map(|list| list.len()), Some(0));
-        let charged = decoded.charged_access_list();
-        let [entry] = &charged.0[..] else {
-            panic!("one entry for the surcharge")
-        };
-        let gas = ACCESS_ADDRESS_GAS + ACCESS_KEY_GAS * entry.storage_keys.len() as u64;
-        assert!(entry.storage_keys.len() > 1_000);
-        assert!((tx.surcharge()..tx.surcharge() + ACCESS_KEY_GAS).contains(&gas));
-        assert_eq!(decoded.charged_surcharge(), gas);
+        assert_eq!(decoded.surcharge(), tx.surcharge());
     }
 
     #[test]

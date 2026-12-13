@@ -97,8 +97,8 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
     let mut alloc = serde_json::Map::new();
     let mut registry = serde_json::Map::new();
     let word = |w: U256| format!("{w:#066x}");
-    if auth != Auth::Classical {
-        for (slot, value) in Params::genesis(0, NO_CUTOFF).words() {
+    if let Auth::Pq(alg) = auth {
+        for (slot, value) in Params::genesis(0, NO_CUTOFF).allowing(alg).words() {
             registry.insert(word(slot), word(value).into());
         }
     }

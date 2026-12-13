@@ -1,7 +1,8 @@
 # Scaling post-quantum authorization in Seth
 
-The account schemes are ML-DSA-87 (FIPS 204, `alg_id` 0x04) and
-SLH-DSA-SHAKE-192f (FIPS 205, `alg_id` 0x06). Their signatures are 4,627 and
+Genesis enables ML-DSA-65 (`alg_id` 0x08) and SLH-DSA-SHAKE-192f by default.
+The measurements used ML-DSA-87 (FIPS 204, now `alg_id` 0x09) and
+SLH-DSA-SHAKE-192f (FIPS 205, now `alg_id` 0x0b). Their signatures are 4,627 and
 35,664 bytes, so what a signature costs in bytes bounds throughput before
 its verification does. This report records what one signature over a
 sender's transactions (`PQBatchTx`) buys for each.
@@ -15,6 +16,9 @@ report raced schemes that are now retired on a 96-vCPU host; their numbers
 are not kept here.
 
 ## Summary
+
+These measurements predate `hash_id`, the leader's list of signing hashes
+and exact gas accounting. They do not measure the current encoding.
 
 | Scheme | Mode | Transaction bytes | Highest rate included in full | Rate at saturation |
 |---|---|---:|---:|---:|
@@ -33,10 +37,10 @@ application hash agreed on all seven nodes at the end of each run. Batching
 ### Design
 
 A sender signs once per lane tick over
-`(chain_id, sender, alg_id, first_nonce, count, Merkle root of the members' signing hashes)`.
+`(chain_id, sender, alg_id, first_nonce, count, hash_id, Merkle root of the members' signing hashes)`.
 Each member is an ordinary typed transaction (`0x73`) with its own hash,
 receipt, gas limit and fees; only the member at `first_nonce` carries the
-signature. The members travel to the node in an envelope (`0x74`) that never
+signature and the signing hashes in nonce order. The members travel to the node in an envelope (`0x74`) that never
 enters a block.
 
 A block authorizes a batch only when it holds every member. This costs no
@@ -49,17 +53,17 @@ failed until the executor collected members across the block.
 |---|---|
 | Partial inclusion | The members present are unauthorized. The pool seals a batch into one lane block or none. |
 | One member reverts or runs out of gas | Only that member fails; it still pays, like any transaction. |
-| One member is malformed or was altered | The root no longer matches; the whole batch is unauthorized. Admission refuses it before it reaches a lane. |
+| A member differs from the signed one | Only the transaction matching the leader's signing hash counts. If it is missing, the batch is incomplete. |
 | Nonce gap | A batch is admitted only at the sender's next pooled nonce and is never held behind a gap. |
 | Replacement, cancellation | Not built. A member cannot be replaced alone because the root covers it; the amendment allows whole-batch replacement as pool policy. |
-| Gas | Each member pays for its own authentication bytes, 100 gas per leaf (draft) and an equal share of one verification and one binding read. |
-| A member the block rejects | When another member of the batch runs in the block, the sender pays the rejected member's surcharge at the base fee, up to its balance, after the block's last transaction. No receipt, no nonce change. |
+| Gas | Each member pays for its authentication bytes and leaf. The first pays for the list of hashes, verification and binding read. |
+| A member the block rejects | It pays nothing. No later member of that batch runs. |
 | `MaxPQAuthBytesPerBlock` | A batch counts as a unit and is unauthorized whole when it does not fit. |
 | Pool requeue | When a block runs part of a batch's nonce range, the rest of the batch and the sender's later pooled transactions are dropped. |
 | Hash and receipt | Per member, `keccak256` of its own encoding; `eth_sendRawTransaction` returns the leader's hash. |
 
-Known gaps: whole-batch replacement, an RPC that returns every member's
-hash, and spec vectors. A sender whose batch is dropped must sign again;
+Known gaps: whole-batch replacement and an RPC that returns every member's
+hash. A sender whose batch is dropped must sign again;
 nothing tells it so today except the missing receipts.
 
 
@@ -146,78 +150,67 @@ one submission envelope and changes no existing rule.
 > ### `PQBatchTx`
 >
 > A `PQBatchTx` is an EIP-2718 typed transaction with the fields of
-> `PQAuthTx` and two more after `alg_id`:
+> `PQAuthTx`, two more after `alg_id` and, on the leader, a list of hashes:
 >
 > ```text
 > PQ_BATCH_TX_TYPE || rlp([
 >     chain_id, nonce, max_priority_fee_per_gas, max_fee_per_gas, gas_limit,
 >     to, value, data, access_list, authorization_list,
 >     sender, alg_id,
->     batch_first_nonce, batch_count,
->     classical_signature, pq_signature
+>     batch_first_nonce, batch_count, hash_id,
+>     classical_signature, pq_signature [, leaves]
 > ])
 > ```
 >
 > A batch is the `batch_count` transactions of one `sender` with the same
-> `chain_id`, `alg_id`, `batch_first_nonce` and `batch_count`, and the
+> `chain_id`, `alg_id`, `hash_id`, `batch_first_nonce` and `batch_count`, and the
 > consecutive nonces `batch_first_nonce .. batch_first_nonce + batch_count - 1`.
-> `batch_count` MUST be in `1..=MAX_PQ_BATCH` and `nonce` MUST be inside the
+> `batch_count` MUST be in `2..=MAX_PQ_BATCH` and `nonce` MUST be inside the
 > range. The transaction whose `nonce` equals `batch_first_nonce` is the
 > leader. The leader's signature fields follow the `PQAuthTx` rules. Every
 > other member's `classical_signature` and `pq_signature` MUST be empty.
 >
 > ```text
-> leaf_i        = keccak256(PQ_BATCH_TX_TYPE || rlp([fields of member i through batch_count]))
+> leaf_i        = keccak256(PQ_BATCH_TX_TYPE || rlp([fields of member i through hash_id]))
+> leaves        = leaf_0 || ... || leaf_{count-1} (leader only)
 > node(l, r)    = keccak256(PQ_BATCH_ENVELOPE || l || r)
 > batch_root    = binary Merkle root of leaf_0 .. leaf_{count-1} in nonce order;
 >                 a node without a right sibling is promoted unchanged
 > batch_message = keccak256(PQ_BATCH_ENVELOPE || rlp([
->     chain_id, sender, alg_id, batch_first_nonce, batch_count, batch_root]))
+>     chain_id, sender, alg_id, batch_first_nonce, batch_count, hash_id, batch_root]))
 > ```
 >
 > The leader's signatures are over `batch_message`, with `PQ_TX_CONTEXT`.
 > The signed `batch_count` fixes the shape of the tree, and the prefixes keep
 > a `batch_message`, an inner node and a `tx_message` of any other type apart.
 >
-> **Validity.** A block authorizes a batch if and only if the block contains
-> every member of the batch, and the leader's signatures verify over the
+> **Validity.** A block can authorize a batch only if it contains every
+> member of the batch, and the leader's signatures verify over the
 > `batch_message` recomputed from the members in the block, under
 > `PQBinding[sender]` and the sender's mode at that block. Members need not
-> be adjacent in the block. If any member is absent, appears twice, or the
-> signatures do not verify, every member of that batch present in the block
-> is unauthorized and is handled as any unauthorized transaction is.
-> Authorization is decided before the first transaction of the block
-> executes, as for `PQAuthTx`.
+> be adjacent in the block. After fee filtering and deduplication, match
+> members by `leaves` and authorize complete batches before resolving nonce
+> conflicts. Only a complete set that survives ordering may execute.
 >
 > **Execution.** After authorization each member is an ordinary transaction:
 > it has its own transaction hash (`keccak256` of its own encoding), its own
 > receipt, gas limit, fee fields and nonce check, and it succeeds or reverts
 > on its own. A member that reverts or runs out of gas does not affect the
-> others. A member whose nonce check fails (for example because an earlier
-> member could not pay its fee) is invalid on its own, and so are the
-> members after it.
+> others. A rejection without a receipt stops the rest of the batch.
 >
 > **Gas.** Each member pays `G_auth_byte` for its own authentication fields
-> (including `batch_first_nonce` and `batch_count`), `G_batch_leaf`, and
-> `ceil((G_pq_verify[alg_id] + G_binding_read) / batch_count)`. The leader
-> also pays `G_additional_ecdsa` if it carries a classical signature.
+> (including `batch_first_nonce`, `batch_count`, `hash_id` and any `leaves`)
+> and `G_batch_leaf`. The leader pays `G_pq_verify[alg_id] + G_binding_read`
+> and `G_additional_ecdsa` if it carries a classical signature.
 > `MaxPQAuthBytesPerBlock` counts a batch's authentication bytes once, as a
 > unit: a batch that does not fit whole is unauthorized whole. A batch is
 > counted before its signature is verified, and stays counted when it fails.
->
-> **Rejected members.** In an authorized batch of which at least one member
-> has a receipt in the block, each member without one is charged its
-> surcharge times `min(BASEFEE, max_fee_per_gas)`, or its sender's balance
-> if that is less, after the block's last transaction and before the work
-> of the block's end. The amount moves from the sender to the coinbase and
-> changes nothing but the two balances: no receipt, no nonce, no block gas.
 >
 > **Submission.** `eth_sendRawTransaction` accepts
 > `PQ_BATCH_ENVELOPE || rlp([member_0, ..., member_{count-1}])`, each member
 > in its block encoding, `count` in `2..=MAX_PQ_BATCH`, and returns the leader's transaction hash. The
 > envelope is not a transaction and never enters a block. A node MUST admit
-> or refuse the members together. A batch of one is valid in a block but a
-> wallet SHOULD use `PQAuthTx` instead.
+> or refuse the members together. A wallet MUST use `PQAuthTx` for one transaction.
 >
 > **Mempool policy (non-consensus).** A batch is admitted only at the
 > sender's next pooled nonce, is never held behind a gap, and is placed in
@@ -243,11 +236,6 @@ one submission envelope and changes no existing rule.
   have distinct prefixes and the signed count fixes the tree shape.
 - A stripped follower stream and pruned archives weaken what a non-validator
   checks, as section 4 states.
-- No issue found in this work is within the Immunefi policy. `seth` is not
-  an asset in `program/scope-assets.md` (go-ethereum, sei-chain, sei-js),
-  and `program/scope-impacts-body.md` excludes Giga functionality other than
-  the Giga executor and FlatKV in supported environments. This branch is
-  experimental code on neither.
 
 ## Limitations
 

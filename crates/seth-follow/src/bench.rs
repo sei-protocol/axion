@@ -84,7 +84,7 @@ fn bench_chain(state: FlatState, store: Option<Arc<RedbStore>>) -> Chain {
     let recorder = store
         .clone()
         .map(|s| Arc::new(Recorder::spawn(s as Arc<dyn storage::History>, true)));
-    let recoverer = recoverer().unwrap();
+    let recoverer = recoverer(false).unwrap();
     Chain {
         engine: Box::new(BlockStm::default()),
         network: Network::giga_testnet_0(u64::MAX / 4),
@@ -106,6 +106,7 @@ fn bench_chain(state: FlatState, store: Option<Arc<RedbStore>>) -> Chain {
         published: Published::new(),
         senders: Arc::default(),
         snapshots: None,
+        state_sync: None,
         sealer: sealer().unwrap(),
         recovering: Recovering::new(recoverer.clone()),
         recoverer,

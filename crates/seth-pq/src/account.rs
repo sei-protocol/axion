@@ -2,6 +2,7 @@
 //! under [`CONTEXT`]; a key or signature of any other length is refused
 //! before any cryptographic work.
 
+use fips204::ml_dsa_65;
 use fips204::ml_dsa_87;
 use fips204::traits::{KeyGen as _, SerDes as _, Signer as _};
 use slh_dsa::Shake192f;
@@ -10,16 +11,16 @@ use slh_dsa::Shake192f;
 /// without defining, and the context of the SLH-DSA scheme.
 pub const CONTEXT: &[u8] = b"SEI_SIP_5_V1";
 
-/// PIN: ML-DSA-87 of FIPS 204, the signature CNSA 2.0 names, at category 5.
-pub const ML_DSA_87: u8 = 0x04;
-/// PIN: SLH-DSA-SHAKE-192f of FIPS 205, the hash-based backup, at
-/// category 3.
-pub const SLH_DSA_SHAKE_192F: u8 = 0x06;
+/// PIN: ML-DSA-65 of FIPS 204, the primary account scheme at category 3.
+pub const ML_DSA_65: u8 = 0x08;
+/// PIN: ML-DSA-87 of FIPS 204, the optional scheme CNSA 2.0 names, at
+/// category 5.
+pub const ML_DSA_87: u8 = 0x09;
+/// PIN: SLH-DSA-SHAKE-192f of FIPS 205, the hash-based backup, at category 3.
+pub const SLH_DSA_SHAKE_192F: u8 = 0x0b;
 
-/// Identifiers that named a scheme once and name none now: ML-DSA-44,
-/// SLH-DSA-SHA2-128s, FN-DSA-512 and SLH-DSA-SHA2-192f. No scheme takes one
-/// again, so a signature made under an old one can never pass for a new.
-pub const RETIRED: [u8; 4] = [0x01, 0x02, 0x03, 0x05];
+/// Reserved identifiers name no scheme and are not reused.
+pub const RETIRED: [u8; 9] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0a, 0x0c];
 
 /// What the protocol needs to know of an account scheme.
 #[derive(Debug, PartialEq, Eq)]
@@ -36,6 +37,13 @@ pub struct Scheme {
 
 /// Every account scheme, the one place that states a length or a price.
 pub const SCHEMES: &[Scheme] = &[
+    Scheme {
+        id: ML_DSA_65,
+        name: "ML-DSA-65",
+        public_len: 1952,
+        signature_len: 3309,
+        verify_gas: 80_000,
+    },
     Scheme {
         id: ML_DSA_87,
         name: "ML-DSA-87",
@@ -91,6 +99,7 @@ pub fn verify(alg: u8, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     }
     match alg {
         ML_DSA_87 => verify_ml_dsa_87(pk, msg, sig),
+        ML_DSA_65 => verify_ml_dsa_65(pk, msg, sig),
         SLH_DSA_SHAKE_192F => verify_slh_dsa_shake_192f(pk, msg, sig),
         _ => false,
     }
@@ -115,6 +124,16 @@ fn verify_ml_dsa_87(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
 }
 
 #[inline(never)]
+fn verify_ml_dsa_65(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    use libcrux_ml_dsa::ml_dsa_65::{verify, MLDSA65Signature, MLDSA65VerificationKey};
+    let (Ok(pk), Ok(sig)) = (pk.try_into(), sig.try_into()) else {
+        return false;
+    };
+    let (pk, sig) = (MLDSA65VerificationKey::new(pk), MLDSA65Signature::new(sig));
+    verify(&pk, msg, CONTEXT, &sig).is_ok()
+}
+
+#[inline(never)]
 fn verify_slh_dsa_shake_192f(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let (Ok(pk), Ok(sig)) = (
         slh_dsa::VerifyingKey::<Shake192f>::try_from(pk),
@@ -129,6 +148,7 @@ fn verify_slh_dsa_shake_192f(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
 pub enum Key {
     MlDsa87(Box<ml_dsa_87::PrivateKey>, Vec<u8>),
     Shake192f(Box<slh_dsa::SigningKey<Shake192f>>),
+    MlDsa65(Box<ml_dsa_65::PrivateKey>, Vec<u8>),
 }
 
 impl Key {
@@ -138,6 +158,10 @@ impl Key {
             ML_DSA_87 => {
                 let (pk, sk) = ml_dsa_87::KG::keygen_from_seed(seed);
                 Some(Self::MlDsa87(Box::new(sk), pk.into_bytes().to_vec()))
+            }
+            ML_DSA_65 => {
+                let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(seed);
+                Some(Self::MlDsa65(Box::new(sk), pk.into_bytes().to_vec()))
             }
             SLH_DSA_SHAKE_192F => {
                 let part = |l: &[u8]| crate::expand(seed, l, 24);
@@ -157,12 +181,14 @@ impl Key {
         match self {
             Self::MlDsa87(..) => ML_DSA_87,
             Self::Shake192f(_) => SLH_DSA_SHAKE_192F,
+            Self::MlDsa65(..) => ML_DSA_65,
         }
     }
 
     pub fn public(&self) -> Vec<u8> {
         match self {
             Self::MlDsa87(_, pk) => pk.clone(),
+            Self::MlDsa65(_, pk) => pk.clone(),
             Self::Shake192f(sk) => {
                 let vk: &slh_dsa::VerifyingKey<Shake192f> = (**sk).as_ref();
                 vk.to_vec()
@@ -174,6 +200,10 @@ impl Key {
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
         match self {
             Self::MlDsa87(sk, _) => sk
+                .try_sign_with_seed(&[0; 32], msg, CONTEXT)
+                .expect("the context is under 256 bytes")
+                .to_vec(),
+            Self::MlDsa65(sk, _) => sk
                 .try_sign_with_seed(&[0; 32], msg, CONTEXT)
                 .expect("the context is under 256 bytes")
                 .to_vec(),
@@ -210,6 +240,13 @@ mod tests {
 
     #[test]
     fn a_retired_identifier_names_no_scheme() {
+        assert_eq!(ML_DSA_65, 0x08);
+        assert_eq!(ML_DSA_87, 0x09);
+        assert_eq!(SLH_DSA_SHAKE_192F, 0x0b);
+        assert_eq!(
+            RETIRED,
+            [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0a, 0x0c]
+        );
         for alg in RETIRED {
             assert_eq!(scheme(alg), None);
             assert!(Key::from_seed(alg, &[7; 32]).is_none());
@@ -218,8 +255,11 @@ mod tests {
                 assert!(!verify(alg, &pk, &[1; 32], &sig));
             }
         }
-        let ids: Vec<u8> = SCHEMES.iter().map(|s| s.id).collect();
-        assert!(ids.is_sorted_by(|a, b| a < b));
+        assert_eq!(scheme(0), None);
+        assert_eq!(
+            SCHEMES.iter().map(|s| s.id).collect::<Vec<_>>(),
+            [ML_DSA_65, ML_DSA_87, SLH_DSA_SHAKE_192F]
+        );
         assert_eq!(MAX_SIGNATURE, 35_664);
     }
 

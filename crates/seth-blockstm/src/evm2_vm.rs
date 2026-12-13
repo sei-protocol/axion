@@ -16,7 +16,7 @@ use revm::{
 };
 use seth_engine::{
     check_balances_conserved,
-    evm2::{convert_result, deferred_fee_evm, map_handler_error, to_envelope},
+    evm2::{convert_result, deferred_fee_evm, map_handler_error, transact},
     EngineError, Env, Outcome, Refusal, HISTORY_STORAGE_ADDRESS,
 };
 
@@ -84,7 +84,7 @@ impl Worker for Evm2Worker<'_> {
         cache.accounts.clear();
         cache.storage.clear();
         cache.block_hashes.clear();
-        let executed = self.evm.transact(&to_envelope(decoded));
+        let executed = transact(&mut self.evm, decoded);
         let reads = self.view.reads.take();
         if self.balance_overflow.get() {
             // A speculative read can observe a double-counted balance; let
@@ -242,11 +242,12 @@ impl Database for MemoryDb<'_> {
     type Error = MemoryError;
 
     fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, MemoryError> {
-        let info = self.memory.account(*address, self.view.tx.get())?;
-        self.view
-            .reads
-            .borrow_mut()
-            .push(Read::Account(*address, seen(&info)));
+        let (info, from_pre) = self.memory.account(*address, self.view.tx.get())?;
+        self.view.reads.borrow_mut().push(Read::Account {
+            address: *address,
+            seen: seen(&info),
+            from_pre,
+        });
         Ok(info.map(|info| AccountInfo::new(info.balance, info.nonce, info.code_hash, None)))
     }
 
@@ -259,11 +260,13 @@ impl Database for MemoryDb<'_> {
     }
 
     fn get_storage(&mut self, address: &Address, key: &Word) -> Result<Word, MemoryError> {
-        let value = self.memory.storage(*address, *key, self.view.tx.get())?;
-        self.view
-            .reads
-            .borrow_mut()
-            .push(Read::Slot(*address, *key, value));
+        let (value, from_pre) = self.memory.storage(*address, *key, self.view.tx.get())?;
+        self.view.reads.borrow_mut().push(Read::Slot {
+            address: *address,
+            slot: *key,
+            value,
+            from_pre,
+        });
         Ok(value)
     }
 

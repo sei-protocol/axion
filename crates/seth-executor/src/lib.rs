@@ -3,7 +3,7 @@
 //! TARGET [Giga]).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::ops::Bound::{Included, Unbounded};
@@ -22,6 +22,8 @@ use seth_lthash::LtHash;
 use seth_sip5::{state::Params, REGISTRY};
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
 use seth_types::{BlockContext, OrderedBlock};
+
+mod cut;
 
 pub use revm::state::AccountInfo;
 pub use seth_engine::{NoNatives, Refusal, Rejection, SpecId, StateReadError};
@@ -265,7 +267,7 @@ pub struct FlatState {
     lattice: LtHash,
     /// Analyzed once, and content addressed, so the entry of code since
     /// replaced stays valid.
-    code_by_hash: BTreeMap<[u8; 32], Bytecode>,
+    code_by_hash: Arc<BTreeMap<[u8; 32], Bytecode>>,
     /// Names these rows, so [`Pending`] rows apply only on the state they
     /// were staged on.
     revision: Revision,
@@ -302,7 +304,7 @@ impl FlatState {
         for (key, (_, value)) in &entries {
             lattice.update(key, None, Some(value));
         }
-        let code_by_hash = code_index(&entries);
+        let code_by_hash = Arc::new(code_index(&entries));
         Self {
             rows: Shards::from(entries),
             lattice,
@@ -320,9 +322,9 @@ impl FlatState {
             .filter_map(|(key, (_, value))| code_entry(key, value))
             .collect();
         Ok(Self {
+            code_by_hash: Arc::new(code_by_hash),
             base: Some(base),
             lattice,
-            code_by_hash,
             ..Self::default()
         })
     }
@@ -468,8 +470,11 @@ impl FlatState {
         let based = self.base.is_some();
         // A big block's index takes a while to free, so free it alongside.
         rayon::join(|| drop(index), || self.rows.apply(changes, based));
-        for (hash, code) in code {
-            self.code_by_hash.entry(hash).or_insert(code);
+        if !code.is_empty() {
+            let index = Arc::make_mut(&mut self.code_by_hash);
+            for (hash, code) in code {
+                index.entry(hash).or_insert(code);
+            }
         }
         self.revision = revision;
         Ok(())
@@ -977,7 +982,7 @@ pub struct Receipt {
     pub status: bool,
     pub gas_used: u64,
     pub cumulative_gas_used: u64,
-    pub effective_gas_price: u128,
+    pub effective_gas_price: U256,
     pub logs: Vec<Log>,
     pub bloom: [u8; 256],
     pub tx_hash: [u8; 32],
@@ -1012,8 +1017,14 @@ impl BlockOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvalidTx {
     Decode(String),
-    WrongChainId { have: u64, want: u64 },
-    FeeCapBelowBaseFee { fee_cap: u128, base_fee: u64 },
+    WrongChainId {
+        have: u64,
+        want: u64,
+    },
+    FeeCapBelowBaseFee {
+        fee_cap: Box<U256>,
+        base_fee: Box<U256>,
+    },
     Ethereum(String),
 }
 
@@ -1165,7 +1176,7 @@ pub fn decode_block_with(
 
 /// Decodes a transaction offered for blocks at up to `base_fee`, refusing
 /// one that would make a block invalid or whose fee cap is below `base_fee`.
-pub fn admit(raw: &[u8], chain: &ChainSpec, base_fee: u64) -> Result<DecodedTx, BlockError> {
+pub fn admit(raw: &[u8], chain: &ChainSpec, base_fee: U256) -> Result<DecodedTx, BlockError> {
     let tx = decode_tx(0, raw, chain, Path::Admission, &|_| None)?;
     check_fee_cap(&tx, base_fee)?;
     Ok(tx)
@@ -1176,7 +1187,7 @@ pub fn admit(raw: &[u8], chain: &ChainSpec, base_fee: u64) -> Result<DecodedTx, 
 pub fn admit_decoded(
     tx: DecodedTx,
     chain: &ChainSpec,
-    base_fee: u64,
+    base_fee: U256,
 ) -> Result<DecodedTx, BlockError> {
     let tx = validate_decoded(0, tx, chain)?;
     check_fee_cap(&tx, base_fee)?;
@@ -1197,28 +1208,34 @@ fn unauthorized(
     txs: &[DecodedTx],
     state: &dyn PreState,
     h_batch: Option<u64>,
+    ordered: bool,
 ) -> Result<Authorization, EngineError> {
     let slot = |slot| state.storage(REGISTRY, slot);
     let params = Params::read(slot).map_err(EngineError::State)?;
     if params == Params::inactive() && txs.iter().all(|tx| tx.pq.is_none()) {
         return Ok(Authorization::default());
     }
-    // A batch whose every transaction is in the block is authorized as one,
-    // wherever the block's order puts them; anything else on its own. A
-    // sender's transactions keep their nonce order.
-    let mut batches: HashMap<_, Vec<usize>> = HashMap::new();
-    for (i, tx) in txs.iter().enumerate() {
-        if let Some(batch) = seth_evm_tx::batch_of(tx) {
-            batches.entry((tx.sender, batch)).or_default().push(i);
-        }
-    }
+    // Each leader names its own members. A follower has no signature or
+    // proof field, so its signing hash identifies its entire envelope.
+    let followers =
+        seth_evm_tx::Followers::new(txs, &params, env.number, slot).map_err(EngineError::State)?;
     let mut units = Vec::with_capacity(txs.len());
     for (i, tx) in txs.iter().enumerate() {
-        match seth_evm_tx::batch_of(tx).map(|batch| &batches[&(tx.sender, batch)]) {
-            None => units.push(vec![i]),
-            Some(batch) if batch[0] == i => units.push(batch.clone()),
-            Some(_) => {}
+        let Some(lead) = seth_evm_tx::batch_member(tx) else {
+            units.push(vec![i]);
+            continue;
+        };
+        if !lead.leads() {
+            continue;
         }
+        let mut unit = vec![i];
+        for j in followers.indices(lead) {
+            if ordered && j <= unit[unit.len() - 1] {
+                break;
+            }
+            unit.push(j);
+        }
+        units.push(unit);
     }
     // Three passes, so that a unit's signatures are verified only once its
     // bytes are counted, and the bytes of a failed signature stay counted:
@@ -1235,45 +1252,68 @@ fn unauthorized(
             if seth_evm_tx::batch_of(members[0]).is_some() && !batches {
                 return Ok(Err(seth_evm_tx::BEFORE_BATCHES));
             }
+            let first = members[0];
+            if first.pq.is_some() {
+                let sender = state.account_without_code(Address::from(first.sender))?;
+                if first.nonce() < sender.map_or(0, |account| account.nonce) {
+                    return Ok(Err("transaction below its sender's nonce"));
+                }
+            }
             if seth_evm_tx::batch_len(members) != members.len() {
-                return seth_evm_tx::check(members[0], &params, env.number, slot);
+                return seth_evm_tx::check(first, &params, env.number, slot);
             }
-            // A batch whose first nonce is spent is not whole: it cannot be
-            // included again for what its bytes cost a block.
-            let sender = state.account_without_code(Address::from(members[0].sender))?;
-            if members[0].nonce() < sender.map_or(0, |account| account.nonce) {
-                return Ok(Err("batched transaction below its sender's nonce"));
-            }
-            seth_evm_tx::check_batch(members, &params, env.number, slot)
+            followers.check(members, &params, env.number, slot)
         })
         .collect();
     let mut budget = params.max_auth_bytes_per_block;
     let mut fits = Vec::with_capacity(units.len());
-    for check in checks {
-        fits.push(match check.map_err(EngineError::State)? {
-            Err(why) => Err(why),
-            Ok(checked) if checked.auth_bytes() > budget => Err("MaxPQAuthBytesPerBlock reached"),
-            Ok(checked) => {
-                budget -= checked.auth_bytes();
-                Ok(checked)
+    // Several leaders can name one follower, which is debited once. Its
+    // bytes, never zero, are saved so later leaders subtract them.
+    let mut debited = vec![0; txs.len()];
+    for (check, unit) in checks.into_iter().zip(&units) {
+        fits.push(check.map_err(EngineError::State)?.and_then(|checked| {
+            let followers = &unit[1..];
+            let paid: u64 = followers.iter().map(|&i| debited[i]).sum();
+            let cost = checked.auth_bytes() - paid;
+            if cost > budget {
+                return Err("MaxPQAuthBytesPerBlock reached");
             }
-        });
+            budget -= cost;
+            for &i in followers {
+                if debited[i] == 0 {
+                    debited[i] = txs[i]
+                        .pq
+                        .as_ref()
+                        .expect("checked batch member")
+                        .auth_bytes();
+                }
+            }
+            Ok(checked)
+        }));
     }
     let verdicts: Vec<_> = fits
         .par_iter()
         .map(|fit| match fit {
-            Ok(checked) => checked.verify(slot).map(Result::err),
+            Ok(checked) => checked.verify(&params, env.number, slot).map(Result::err),
             Err(why) => Ok(Some(*why)),
         })
         .collect();
-    let mut refused = vec![None; txs.len()];
+    let mut refused = vec![Some("batched transaction outside its whole batch"); txs.len()];
+    let mut whole = Vec::new();
     for (verdict, unit) in verdicts.into_iter().zip(units) {
         let why = verdict.map_err(EngineError::State)?;
         for &i in &unit {
-            refused[i] = why;
+            // Several leaders may name the same follower. A successful
+            // authorization is sufficient, regardless of their order.
+            if refused[i].is_some() {
+                refused[i] = why;
+            }
+        }
+        if !ordered && why.is_none() && unit.len() > 1 {
+            whole.push(unit);
         }
     }
-    Ok(Authorization { refused })
+    Ok(Authorization { refused, whole })
 }
 
 /// What [`unauthorized`] found of a block's transactions.
@@ -1282,6 +1322,7 @@ struct Authorization {
     /// Why SIP-5 refuses each, `None` for one it permits; empty when it
     /// permits all.
     refused: Vec<Option<&'static str>>,
+    whole: Vec<Vec<usize>>,
 }
 
 /// Executes a block of transactions [`decode_block`] decoded on `state`
@@ -1295,6 +1336,67 @@ pub fn plan_decoded(
     decoded: &[DecodedTx],
     chain: &ChainSpec,
 ) -> Result<Planned, BlockError> {
+    plan_input(
+        engine,
+        natives,
+        state,
+        absent,
+        context,
+        Input::Ordered(decoded),
+        chain,
+    )
+}
+
+/// Authorize a cut before resolving nonce conflicts. Transaction positions
+/// in the plan refer to the original cut, not the candidate or execution order.
+pub fn plan_cut(
+    engine: &dyn Engine,
+    natives: &dyn Natives,
+    state: View<'_>,
+    absent: &Absent,
+    context: &BlockContext,
+    decoded: Vec<DecodedTx>,
+    chain: &ChainSpec,
+) -> Result<(Planned, seth_ordering::Removed), BlockError> {
+    let mut cut = cut::Cut::new(decoded);
+    let mut plan = plan_input(
+        engine,
+        natives,
+        state,
+        absent,
+        context,
+        Input::Cut(&mut cut),
+        chain,
+    )?;
+    for position in &mut plan.txs {
+        *position = cut.positions[*position];
+    }
+    Ok((plan, cut.removed))
+}
+
+enum Input<'a> {
+    Ordered(&'a [DecodedTx]),
+    Cut(&'a mut cut::Cut),
+}
+
+impl Input<'_> {
+    fn txs(&self) -> &[DecodedTx] {
+        match self {
+            Self::Ordered(txs) => txs,
+            Self::Cut(cut) => &cut.txs,
+        }
+    }
+}
+
+fn plan_input(
+    engine: &dyn Engine,
+    natives: &dyn Natives,
+    state: View<'_>,
+    absent: &Absent,
+    context: &BlockContext,
+    mut input: Input<'_>,
+    chain: &ChainSpec,
+) -> Result<Planned, BlockError> {
     if context.gas_limit == 0 {
         return Err(BlockError::ZeroGasLimit);
     }
@@ -1306,8 +1408,7 @@ pub fn plan_decoded(
         time_nanos: context.time_nanos,
         gas_limit: context.gas_limit,
         coinbase: Address::from(context.coinbase),
-        base_fee: u64::try_from(U256::from_be_slice(&context.base_fee))
-            .map_err(|_| BlockError::Internal("base fee exceeds u64".to_owned()))?,
+        base_fee: U256::from_be_slice(&context.base_fee),
         prevrandao: B256::from(context.prevrandao),
         parent_hash: B256::from(context.parent_hash),
         epoch: context.epoch,
@@ -1319,7 +1420,12 @@ pub fn plan_decoded(
     let active =
         params.map_err(|e| BlockError::Engine(EngineError::State(e)))? != Params::inactive();
     // Until SIP-5 is active its transactions are of no type the chain has.
-    if let Some((index, tx)) = decoded.iter().enumerate().find(|(_, tx)| tx.pq.is_some()) {
+    if let Some((index, tx)) = input
+        .txs()
+        .iter()
+        .enumerate()
+        .find(|(_, tx)| tx.pq.is_some())
+    {
         if !active {
             return Err(unsupported_type(index, tx));
         }
@@ -1330,8 +1436,36 @@ pub fn plan_decoded(
         base: &pre,
         changes: &begun,
     };
-    let Authorization { refused } =
-        unauthorized(&env, decoded, &start, chain.h_batch).map_err(BlockError::Engine)?;
+    if let Input::Cut(cut) = &mut input {
+        if active {
+            cut.candidates(env.base_fee);
+        }
+    }
+    let mut auth = unauthorized(
+        &env,
+        input.txs(),
+        &start,
+        chain.h_batch,
+        matches!(input, Input::Ordered(_)),
+    )
+    .map_err(BlockError::Engine)?;
+    let mut denied = Vec::new();
+    if let Input::Cut(cut) = &mut input {
+        for (tx, reason) in cut.txs.iter().zip(&auth.refused) {
+            if let Some(why) = reason {
+                denied.push(Rejected {
+                    hash: tx.hash,
+                    sender: tx.sender,
+                    nonce: tx.nonce(),
+                    gas_limit: tx.gas_limit(),
+                    refusal: Refusal::Unauthorized(why),
+                });
+            }
+        }
+        cut.order(state, env.base_fee, &mut auth)?;
+    }
+    let decoded = input.txs();
+    let refused = auth.refused;
     let mut output = if refused.iter().all(Option::is_none) {
         engine.execute(&env, decoded, &start, natives)
     } else {
@@ -1409,7 +1543,8 @@ pub fn plan_decoded(
         executed.par_iter().enumerate().map(to_receipt).collect()
     };
     let txs = executed.iter().map(|&(position, _)| position).collect();
-    let rejected = rejected(decoded, &output.outcomes);
+    let mut rejected = rejected(decoded, &output.outcomes);
+    rejected.append(&mut denied);
     let writes = diff_writes(state, absent, &output.changes)?;
     rayon::spawn(move || drop(output));
     Ok(Planned {
@@ -1439,7 +1574,10 @@ fn validate_decoded(
             },
         ));
     }
-    if !matches!(tx.tx_type(), 0 | 1 | 2 | 4 | 0x70..=0x73) {
+    if !matches!(
+        tx.tx_type(),
+        0 | 1 | 2 | 4 | 0x70..=0x73 | seth_sip5::PQ_RELAY_TX_TYPE
+    ) {
         return Err(unsupported_type(index, &tx));
     }
     Ok(tx)
@@ -1460,13 +1598,16 @@ fn decode_tx(
     validate_decoded(index, tx, chain)
 }
 
-fn check_fee_cap(tx: &DecodedTx, base_fee: u64) -> Result<(), BlockError> {
-    let fee_cap = tx.max_fee_per_gas();
-    if fee_cap < u128::from(base_fee) {
+fn check_fee_cap(tx: &DecodedTx, base_fee: U256) -> Result<(), BlockError> {
+    let fee_cap = U256::from(tx.max_fee_per_gas());
+    if fee_cap < base_fee {
         return Err(invalid(
             0,
             tx,
-            InvalidTx::FeeCapBelowBaseFee { fee_cap, base_fee },
+            InvalidTx::FeeCapBelowBaseFee {
+                fee_cap: Box::new(fee_cap),
+                base_fee: Box::new(base_fee),
+            },
         ));
     }
     Ok(())
@@ -1509,7 +1650,7 @@ fn receipt(
     tx: &DecodedTx,
     index: u64,
     cumulative: u64,
-    effective: u128,
+    effective: U256,
     result: &revm::context::result::ExecutionResult,
 ) -> Receipt {
     let logs = result
@@ -1727,7 +1868,7 @@ mod tests {
         SignableTransaction, Signed, TxEip1559, TxEip7702, TxEnvelope, TxLegacy,
     };
     use alloy_eips::{eip2718::Encodable2718, eip7702::Authorization};
-    use alloy_primitives::{address, Signature, TxKind};
+    use alloy_primitives::{address, hex, Signature, TxKind};
     use k256::ecdsa::SigningKey;
     use seth_evm_tx::decode;
 
@@ -2196,20 +2337,20 @@ mod tests {
             spec: SpecId::AMSTERDAM,
             h_batch: Some(0),
         };
-        let cap = seth_evm_tx::decode(&raw).unwrap().max_fee_per_gas() as u64;
-        assert!(admit(&raw, &chain(713_715), 0).is_ok());
+        let cap = U256::from(seth_evm_tx::decode(&raw).unwrap().max_fee_per_gas());
+        assert!(admit(&raw, &chain(713_715), U256::ZERO).is_ok());
         assert!(admit(&raw, &chain(713_715), cap).is_ok());
-        assert!(admit(&raw, &chain(713_715), cap + 1).is_err());
-        assert!(admit(&raw, &chain(1), 0).is_err());
-        assert!(admit(&[0x02], &chain(713_715), 0).is_err());
+        assert!(admit(&raw, &chain(713_715), cap + U256::ONE).is_err());
+        assert!(admit(&raw, &chain(1), U256::ZERO).is_err());
+        assert!(admit(&[0x02], &chain(713_715), U256::ZERO).is_err());
         let decoded = || DecodedTx {
             sender: [9; 20],
             ..seth_evm_tx::decode(&raw).unwrap()
         };
-        let admitted = admit_decoded(decoded(), &chain(713_715), 0).unwrap();
+        let admitted = admit_decoded(decoded(), &chain(713_715), U256::ZERO).unwrap();
         assert_eq!(admitted.sender, [9; 20]);
-        assert!(admit_decoded(decoded(), &chain(713_715), cap + 1).is_err());
-        assert!(admit_decoded(decoded(), &chain(1), 0).is_err());
+        assert!(admit_decoded(decoded(), &chain(713_715), cap + U256::ONE).is_err());
+        assert!(admit_decoded(decoded(), &chain(1), U256::ZERO).is_err());
     }
 
     #[test]
@@ -2394,6 +2535,134 @@ mod tests {
         assert_eq!(state.checksum(), before.checksum());
     }
 
+    fn wide_fee_context(base_fee: [u8; 32]) -> BlockContext {
+        BlockContext {
+            number: 1,
+            timestamp: 1,
+            time_nanos: 1,
+            gas_limit: 30_000_000,
+            chain_id: 713_715,
+            coinbase: [0; 20],
+            base_fee,
+            prevrandao: [0; 32],
+            parent_hash: [0; 32],
+            epoch: None,
+            closing_epoch: None,
+        }
+    }
+
+    #[test]
+    fn transaction_validation_compares_the_full_base_fee() {
+        let env = Env {
+            chain_id: 713_715,
+            spec: SpecId::AMSTERDAM,
+            number: 1,
+            timestamp: 1,
+            time_nanos: 1,
+            gas_limit: 30_000_000,
+            coinbase: Address::ZERO,
+            base_fee: U256::ONE << 64usize,
+            prevrandao: B256::ZERO,
+            parent_hash: B256::ZERO,
+            epoch: None,
+            closing_epoch: None,
+        };
+        let tx = |max_fee_per_gas| {
+            let (raw, _) = sign(TxEip1559 {
+                chain_id: env.chain_id,
+                max_fee_per_gas,
+                gas_limit: 21_000,
+                to: TxKind::Call(Address::ZERO),
+                ..Default::default()
+            });
+            decode(&raw).unwrap()
+        };
+        assert!(seth_engine::check_tx(&env, &tx(u128::from(u64::MAX))).is_err());
+        assert!(seth_engine::check_tx(&env, &tx(1u128 << 64)).is_ok());
+    }
+
+    #[test]
+    fn transfer_with_wide_base_fee_matches_giga() {
+        let sender = Address::from(hex!("f39fd6e51aad88f6f4ce6ab8827279cfffb92266"));
+        let recipient = hex!("00000000000000000000000000000000000000a5");
+        let coinbase = hex!("00000000000000000000000000000000000000cb");
+        let mut context = wide_fee_context((U256::ONE << 64usize).to_be_bytes());
+        context.chain_id = 713_700;
+        context.time_nanos = 1_000_000_000;
+        context.coinbase = coinbase;
+        let block = OrderedBlock {
+            context,
+            txs: vec![hex!("02f86e830ae3e48001890100000000000000018252089400000000000000000000000000000000000000a50180c080a0a2a4af84f35e9725f611969dfaeb80af2ecb4deb7cf6ccf23cf7321b68de8531a01ca26df5b5f058fe9c8e77fecc6b0fef320393dc0008d0d1f7dc560f1ae45434").to_vec()],
+        };
+        let mut state = FlatState::default();
+        let output = execute_block_over(
+            &Sequential,
+            &NoNatives,
+            &mut state,
+            &move |address| {
+                (address == sender).then(|| AccountInfo {
+                    balance: U256::ONE << 90usize,
+                    ..Default::default()
+                })
+            },
+            &block,
+            &ChainSpec {
+                chain_id: 713_700,
+                spec: SpecId::AMSTERDAM,
+                h_batch: None,
+            },
+        )
+        .unwrap();
+        let [receipt] = output.receipts.as_slice() else {
+            panic!("expected one receipt, got {output:?}");
+        };
+        let vector = (
+            u8::from(receipt.status),
+            receipt.gas_used,
+            output.gas_used,
+            state.balance(&recipient).unwrap(),
+            state.balance(&coinbase).unwrap(),
+            receipt.logs.len(),
+        );
+        eprintln!(
+            "status={} gas={} block_gas={} recipient={} coinbase={} logs={}",
+            vector.0, vector.1, vector.2, vector.3, vector.4, vector.5
+        );
+        assert_eq!(
+            vector,
+            (
+                1,
+                21_000,
+                21_000,
+                U256::ONE,
+                U256::from(387381625547900583957000u128),
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn empty_block_accepts_wide_base_fee() {
+        let mut fee = [0; 32];
+        fee[23] = 1;
+        let state = FlatState::default();
+        let absent = |_: Address| None;
+        let result = plan_decoded(
+            &Sequential,
+            &NoNatives,
+            state.view(),
+            &absent,
+            &wide_fee_context(fee),
+            &[],
+            &ChainSpec {
+                chain_id: 713_715,
+                spec: SpecId::AMSTERDAM,
+                h_batch: None,
+            },
+        );
+        assert!(result.is_ok(), "wide base fee was rejected: {result:?}");
+    }
+
     #[test]
     fn unprotected_legacy_transaction_invalidates_the_block() {
         let (raw, sender) = sign(TxLegacy {
@@ -2424,7 +2693,7 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(state.checksum(), before.checksum());
-        assert!(admit(&raw, &chain, 0).is_err());
+        assert!(admit(&raw, &chain, U256::ZERO).is_err());
     }
 
     #[test]

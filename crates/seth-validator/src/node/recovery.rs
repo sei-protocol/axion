@@ -50,16 +50,16 @@ pub(super) fn restore_lanes(
         // parent nothing names chains to zero; receivers hold no
         // predecessor to check it against by then.
         let parent = restored_parent(stored, qcs, lane, next)?.unwrap_or_else(|| {
-                if next > 0 && lane.0 == key {
-                    tracing::warn!(
-                        missing = next - 1,
-                        block = next,
-                        lane = hex(&lane.0),
-                        "no stored block, CommitQC or saved parent names the missing block, so the block chains to a zero parent"
-                    );
-                }
-                Hash::default()
-            });
+            if next > 0 && lane.0 == key {
+                tracing::warn!(
+                    missing = next - 1,
+                    block = next,
+                    lane = hex(&lane.0),
+                    "no stored block, CommitQC or saved parent names the missing block, so the block chains to a zero parent"
+                );
+            }
+            Hash::default()
+        });
         let from_parent = match from == next {
             true => Some(parent),
             false => restored_parent(stored, qcs, lane, from)?,

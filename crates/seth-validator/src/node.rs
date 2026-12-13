@@ -1,7 +1,7 @@
 //! A committee member at work: drives [`Consensus`], its lane and the lane
 //! votes over the committee RPCs, and persists what it signs before sending it.
 //! Executing finalised roads is the caller's; it hands each app hash to
-//! [`Node::app_vote`] after applying the road. The member moves from one
+//! [`Node::app_vote`] once the road is durable. The member moves from one
 //! epoch to the next as consensus finalises the last road of each.
 
 use std::collections::btree_map::Entry;

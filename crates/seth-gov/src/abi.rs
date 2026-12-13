@@ -2,7 +2,7 @@
 //! `accounts/abi` decodes it.
 
 use crate::goprint::is_print;
-use alloy_primitives::{keccak256, U256};
+use alloy_primitives::{keccak256, U256, U512};
 
 /// The 4-byte selector of `signature`.
 pub fn selector(signature: &str) -> [u8; 4] {
@@ -18,38 +18,60 @@ pub fn string(args: &[u8], index: usize) -> Result<Vec<u8>, String> {
             "abi: attempting to unmarshall an empty string while arguments are expected".into(),
         );
     }
-    let offset = word_usize(args, index * 32)?;
-    let length = word_usize(args, offset)?;
-    let start = offset + 32;
-    let end = start
-        .checked_add(length)
-        .filter(|end| *end <= args.len())
-        .ok_or_else(|| {
-            format!(
-                "abi: cannot marshal into go type: length insufficient {} require {}",
-                args.len(),
-                start.saturating_add(length)
-            )
-        })?;
-    Ok(args[start..end].to_vec())
+    length_prefixed(args, word_at(args, index * 32)?)
 }
 
-fn word_usize(args: &[u8], at: usize) -> Result<usize, String> {
-    let word = at
-        .checked_add(32)
-        .and_then(|end| args.get(at..end))
-        .ok_or_else(|| {
-            format!(
-                "abi: cannot marshal in to go type: length insufficient {} require {}",
-                args.len(),
-                at.saturating_add(32)
-            )
-        })?;
-    let value = U256::from_be_slice(word);
-    usize::try_from(value)
-        .ok()
-        .filter(|v| *v <= i64::MAX as usize)
-        .ok_or_else(|| "abi: offset larger than int64".into())
+/// The word at `at` of `output`, failing as go-ethereum's `toGoType` does
+/// when `output` is too short.
+pub fn word_at(output: &[u8], at: usize) -> Result<usize, String> {
+    if at.saturating_add(32) > output.len() {
+        return Err(format!(
+            "abi: cannot marshal in to go type: length insufficient {} require {}",
+            output.len(),
+            at.saturating_add(32)
+        ));
+    }
+    Ok(at)
+}
+
+/// The `string` or `bytes` whose offset is the word at `at` of `output`, as
+/// go-ethereum's `lengthPrefixPointsTo` finds it.
+pub fn length_prefixed(output: &[u8], at: usize) -> Result<Vec<u8>, String> {
+    let len = U512::from(output.len());
+    let offset_end = U512::from(U256::from_be_slice(&output[at..at + 32])) + U512::from(32);
+    if offset_end > len {
+        return Err(format!(
+            "abi: cannot marshal in to go slice: offset {offset_end} would go over slice boundary (len={len})"
+        ));
+    }
+    if offset_end.bit_len() > 63 {
+        return Err(format!("abi offset larger than int64: {offset_end}"));
+    }
+    let start = offset_end.to::<usize>();
+    let length = U512::from(U256::from_be_slice(&output[start - 32..start]));
+    let total = offset_end + length;
+    if total.bit_len() > 63 {
+        return Err(format!("abi: length larger than int64: {total}"));
+    }
+    if total > len {
+        return Err(format!(
+            "abi: cannot marshal in to go type: length insufficient {len} require {total}"
+        ));
+    }
+    Ok(output[start..total.to::<usize>()].to_vec())
+}
+
+/// The dynamic tuple whose offset is the word at `at` of `output`, as
+/// go-ethereum's `tuplePointsTo` finds it.
+pub fn tuple_at(output: &[u8], at: usize) -> Result<&[u8], String> {
+    let len = U256::from(output.len());
+    let offset = U256::from_be_slice(&output[at..at + 32]);
+    if offset > len {
+        return Err(format!(
+            "abi: cannot marshal in to go slice: offset {offset} would go over slice boundary (len={len})"
+        ));
+    }
+    Ok(&output[offset.to::<usize>()..])
 }
 
 /// An ABI value to encode.

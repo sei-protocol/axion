@@ -8,6 +8,7 @@ mod methods;
 mod query;
 pub mod staged;
 pub mod storage;
+mod validator;
 
 use alloy_primitives::{address, keccak256, Address, U256};
 use seth_engine::NativeState;

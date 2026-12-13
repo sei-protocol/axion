@@ -64,6 +64,8 @@ struct StakingParams {
     max_entries: u32,
     max_voting_power_ratio: Option<Value>,
     max_voting_power_enforcement_threshold: Option<Value>,
+    #[serde(default)]
+    create_validator_enabled: bool,
 }
 
 /// A validator's stake when staking starts. Absent fields are zero, as in
@@ -201,6 +203,7 @@ fn staking_genesis(file: &File, autobahn: &[u8]) -> Result<Option<staking::Genes
                     Some(v) => amount("max_voting_power_enforcement_threshold", Some(v))?,
                     None => return Err("max_voting_power_enforcement_threshold is missing".into()),
                 },
+                create_validator_enabled: p.create_validator_enabled,
             };
             params.validate()?;
             params

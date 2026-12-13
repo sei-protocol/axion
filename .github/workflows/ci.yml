@@ -37,6 +37,19 @@ jobs:
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false
 
+      # Advance chapter 03 without changing the consensus or state sync vectors.
+      - name: Checkout state transition vectors
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: sei-protocol/specs
+          ref: deabb035ac5bd4bd3626687d1bf0f36f53086488
+          path: transition
+          token: ${{ steps.specs-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Update chapter 03 vectors
+        run: cp transition/vectors/03-*.json specs/vectors/
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -219,6 +232,18 @@ jobs:
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
           persist-credentials: false
+
+      - name: Checkout state transition vectors
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: sei-protocol/specs
+          ref: deabb035ac5bd4bd3626687d1bf0f36f53086488
+          path: transition
+          token: ${{ steps.specs-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Update chapter 03 vectors
+        run: cp transition/vectors/03-*.json specs/vectors/
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master

@@ -370,9 +370,10 @@ pub fn remove_validator(
             v.status, v.tokens
         ));
     }
-    if !v.jailed {
+    if v.ranked {
         st.power_remove(op, consensus_power(v.tokens))?;
     }
+    st.clear_pending_commission(op);
     st.set_validator_by_pubkey(v.consensus_pubkey, Address::ZERO);
     StakingStore::validator_set().remove(&mut st.s, address_key(op));
     st.delete_validator(op).map_err(|e| e.0)

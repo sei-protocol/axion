@@ -1377,9 +1377,13 @@ fn a_member_that_names_another_batch_does_not_spoil_this_one() {
 
 #[test]
 fn a_cut_orders_authorized_candidates_and_keeps_original_positions() {
-    let mut chain = Chain::new();
     let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
     let (me, other) = (address(&owner), address(&classical(2)));
+    let batch = pq_batch(me, &key, 1, 3, other);
+    let mut chain = Chain::with(&Sequential, |params| {
+        params.max_auth_bytes_per_block =
+            batch.iter().map(PqAuthTx::auth_bytes).sum::<u64>() + batch[0].auth_bytes();
+    });
     assert_eq!(
         chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
         Ran::Ok
@@ -1421,11 +1425,13 @@ fn a_cut_orders_authorized_candidates_and_keeps_original_positions() {
         unreachable!()
     };
     alternative.fees.max_priority_fee_per_gas = 2;
-    let batch = pq_batch(me, &key, 1, 3, other);
     let mut member = batch[1].clone();
     member.fees.max_priority_fee_per_gas = 2;
-    let mut lead = batch[0].clone();
-    lead.pq_signature = Bytes::from(vec![0; lead.pq_signature.len()]);
+    let mut other_batch = batch.clone();
+    other_batch[0].fees.max_priority_fee_per_gas = 2;
+    assert!(tx::sign_batch(&mut other_batch, |_| {
+        vec![0; batch[0].pq_signature.len()]
+    }));
     let mut unknown = batch[1].clone();
     unknown.hash_id = 2;
     let mut changed = batch[0].clone();
@@ -1447,7 +1453,7 @@ fn a_cut_orders_authorized_candidates_and_keeps_original_positions() {
             batch.iter().map(PqAuthTx::encode).collect(),
             vec![
                 member.encode(),
-                lead.encode(),
+                other_batch[0].encode(),
                 unknown.encode(),
                 changed.encode(),
                 repeated.encode(),

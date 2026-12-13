@@ -1267,15 +1267,29 @@ fn unauthorized(
         .collect();
     let mut budget = params.max_auth_bytes_per_block;
     let mut fits = Vec::with_capacity(units.len());
-    for check in checks {
-        fits.push(match check.map_err(EngineError::State)? {
-            Err(why) => Err(why),
-            Ok(checked) if checked.auth_bytes() > budget => Err("MaxPQAuthBytesPerBlock reached"),
-            Ok(checked) => {
-                budget -= checked.auth_bytes();
-                Ok(checked)
+    // Several leaders can name one follower, which is debited once. Its
+    // bytes, never zero, are saved so later leaders subtract them.
+    let mut debited = vec![0; txs.len()];
+    for (check, unit) in checks.into_iter().zip(&units) {
+        fits.push(check.map_err(EngineError::State)?.and_then(|checked| {
+            let followers = &unit[1..];
+            let paid: u64 = followers.iter().map(|&i| debited[i]).sum();
+            let cost = checked.auth_bytes() - paid;
+            if cost > budget {
+                return Err("MaxPQAuthBytesPerBlock reached");
             }
-        });
+            budget -= cost;
+            for &i in followers {
+                if debited[i] == 0 {
+                    debited[i] = txs[i]
+                        .pq
+                        .as_ref()
+                        .expect("checked batch member")
+                        .auth_bytes();
+                }
+            }
+            Ok(checked)
+        }));
     }
     let verdicts: Vec<_> = fits
         .par_iter()

@@ -10,6 +10,7 @@ members = [
     "crates/seth-lthash",
     "crates/seth-ordering",
     "crates/seth-state-layout",
+    "crates/seth-state-sync",
     "crates/seth-engine",
     "crates/seth-executor",
     "crates/seth-blockstm",

@@ -102,6 +102,9 @@ impl Natives for Registry<'_> {
                 return NativeOutcome::Halt("not a registry transaction".into());
             }
             _ => match Tx::decode(call.input) {
+                Ok(tx) if tx.hash_id() != seth_sip5::tx::KECCAK_256 => {
+                    return NativeOutcome::Halt("unsupported message hash".into());
+                }
                 Ok(Tx::SetKey(tx)) => {
                     let required = payer_gas(tx.payer_alg_id, &tx.payer_pq_signature)
                         + gas::verify(tx.alg_id)

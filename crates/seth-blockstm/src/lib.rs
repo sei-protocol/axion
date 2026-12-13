@@ -24,18 +24,16 @@ use alloy_primitives::{Address, B256, U256};
 use revm::{
     context::{
         result::{EVMError, InvalidTransaction},
-        ContextSetters, ContextTr, JournalTr,
+        ContextSetters, JournalTr,
     },
-    context_interface::result::HaltReason,
-    handler::{EvmTr, EvmTrError, FrameResult, FrameTr, Handler},
-    interpreter::interpreter_action::FrameInit,
+    handler::Handler,
     primitives::{StorageKey, StorageValue, KECCAK_EMPTY},
     state::{AccountInfo, Bytecode, EvmState},
     Database, ExecuteEvm,
 };
 use seth_engine::{
     check_balances_conserved, tx_env, Engine, EngineError, EngineOutput, Env, Evm2Sequential,
-    Natives, Outcome, PreState, Refusal, Sequential, StateReadError,
+    Natives, Outcome, PreState, Refusal, Sequential, StateReadError, TxHandler,
 };
 use seth_evm_tx::DecodedTx;
 
@@ -102,6 +100,13 @@ impl Engine for BlockStm {
         state: &dyn PreState,
         natives: &dyn Natives,
     ) -> Result<EngineOutput, EngineError> {
+        if self.interpreter == Interpreter::Revm && env.needs_wide_base_fee() {
+            return Self {
+                interpreter: Interpreter::Evm2,
+                ..*self
+            }
+            .execute(env, txs, state, natives);
+        }
         match self.speculate(env, txs, state, natives)? {
             Some(output) => Ok(output),
             None => self
@@ -348,8 +353,12 @@ impl Block<'_> {
         db.reads.clear();
         evm.precompiles.begin_tx(decoded);
         evm.ctx.set_tx(tx_env(decoded));
-        let result =
-            NoReward::<_, EVMError<MemoryError, InvalidTransaction>, _>::default().run(evm);
+        // [`Block::writes`] credits the coinbase its tip.
+        let mut handler = TxHandler::<_, EVMError<MemoryError, InvalidTransaction>, _>::new(
+            decoded.surcharge(),
+            false,
+        );
+        let result = handler.run(evm);
         let state = evm.finalize();
         let reads = std::mem::take(&mut evm.ctx.journaled_state.db_mut().reads);
         match result {
@@ -479,7 +488,16 @@ impl Block<'_> {
             .ok_or(EngineError::Invariant("a transaction never ran"))?;
         let mut remaining = self.env.gas_limit;
         let mut cut = None;
+        let mut interrupted = seth_engine::InterruptedBatches::default();
         for (index, outcome) in runs.iter_mut().enumerate() {
+            if let Some(reason) = interrupted.refusal(&self.txs[index]) {
+                if matches!(outcome, Outcome::Executed(_)) {
+                    cut = Some(index);
+                    break;
+                }
+                *outcome = Outcome::Rejected(reason);
+                continue;
+            }
             let fits = self.txs[index].gas_limit() <= remaining;
             match outcome {
                 Outcome::Executed(_) if !fits => {
@@ -491,15 +509,21 @@ impl Block<'_> {
                 }
                 // The sequential engine checks the block gas before the nonce
                 // and the balance.
-                Outcome::Rejected(refusal) if !fits => *refusal = Refusal::GasLimitReached,
-                Outcome::Rejected(_) => {}
+                Outcome::Rejected(refusal) => {
+                    interrupted.reject(&self.txs[index]);
+                    if !fits {
+                        *refusal = Refusal::GasLimitReached;
+                    }
+                }
             }
         }
         if let Some(cut) = cut {
             for tx in cut..self.txs.len() {
                 self.memory.record(tx, Vec::new());
             }
-            let rerun = self.with_worker(|worker| self.rerun(worker, &mut runs, cut, remaining))?;
+            let rerun = self.with_worker(|worker| {
+                self.rerun(worker, &mut runs, cut, remaining, &mut interrupted)
+            })?;
             if !rerun {
                 return Ok(None);
             }
@@ -518,9 +542,12 @@ impl Block<'_> {
         runs: &mut [Outcome],
         cut: usize,
         mut remaining: u64,
+        interrupted: &mut seth_engine::InterruptedBatches,
     ) -> Result<bool, EngineError> {
         for (tx, outcome) in runs.iter_mut().enumerate().skip(cut) {
-            let run = if self.txs[tx].gas_limit() > remaining {
+            let run = if let Some(reason) = interrupted.refusal(&self.txs[tx]) {
+                Ok((Run::rejected(reason), Vec::new()))
+            } else if self.txs[tx].gas_limit() > remaining {
                 Ok((Run::rejected(Refusal::GasLimitReached), Vec::new()))
             } else {
                 worker.execute(self, tx)
@@ -536,6 +563,8 @@ impl Block<'_> {
             self.memory.record(tx, writes);
             if let Outcome::Executed(result) = &run.outcome {
                 remaining = remaining.saturating_sub(result.tx_gas_used());
+            } else {
+                interrupted.reject(&self.txs[tx]);
             }
             *outcome = run.outcome;
         }
@@ -588,8 +617,12 @@ impl Database for MemoryDb<'_> {
     type Error = MemoryError;
 
     fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, MemoryError> {
-        let mut info = self.memory.account(address, self.tx)?;
-        self.reads.push(Read::Account(address, seen(&info)));
+        let (mut info, from_pre) = self.memory.account(address, self.tx)?;
+        self.reads.push(Read::Account {
+            address,
+            seen: seen(&info),
+            from_pre,
+        });
         if let Some(info) = info.as_mut().filter(|info| info.code_hash != KECCAK_EMPTY) {
             let (memory, hash, code) = (self.memory, info.code_hash, info.code.take());
             info.code = Some(
@@ -613,8 +646,13 @@ impl Database for MemoryDb<'_> {
         address: Address,
         index: StorageKey,
     ) -> Result<StorageValue, MemoryError> {
-        let value = self.memory.storage(address, index, self.tx)?;
-        self.reads.push(Read::Slot(address, index, value));
+        let (value, from_pre) = self.memory.storage(address, index, self.tx)?;
+        self.reads.push(Read::Slot {
+            address,
+            slot: index,
+            value,
+            from_pre,
+        });
         Ok(value)
     }
 
@@ -623,35 +661,6 @@ impl Database for MemoryDb<'_> {
         env.block_hash(number, |slot| {
             self.storage(seth_engine::HISTORY_STORAGE_ADDRESS, slot)
         })
-    }
-}
-
-/// The mainnet handler without the coinbase tip, which [`Block::writes`]
-/// credits instead.
-struct NoReward<EVM, ERROR, FRAME>(std::marker::PhantomData<(EVM, ERROR, FRAME)>);
-
-impl<EVM, ERROR, FRAME> Default for NoReward<EVM, ERROR, FRAME> {
-    fn default() -> Self {
-        Self(std::marker::PhantomData)
-    }
-}
-
-impl<EVM, ERROR, FRAME> Handler for NoReward<EVM, ERROR, FRAME>
-where
-    EVM: EvmTr<Context: ContextTr<Journal: JournalTr<State = EvmState>>, Frame = FRAME>,
-    ERROR: EvmTrError<EVM>,
-    FRAME: FrameTr<FrameResult = FrameResult, FrameInit = FrameInit>,
-{
-    type Evm = EVM;
-    type Error = ERROR;
-    type HaltReason = HaltReason;
-
-    fn reward_beneficiary(
-        &self,
-        _evm: &mut Self::Evm,
-        _exec_result: &mut FrameResult,
-    ) -> Result<(), Self::Error> {
-        Ok(())
     }
 }
 
@@ -710,7 +719,7 @@ mod tests {
             time_nanos: 1_700_000_000_000_000_000,
             gas_limit: 30_000_000,
             coinbase: Address::repeat_byte(0xcb),
-            base_fee: 7,
+            base_fee: U256::from(7),
             prevrandao: B256::repeat_byte(1),
             parent_hash: B256::repeat_byte(2),
             epoch: None,

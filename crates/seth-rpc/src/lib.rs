@@ -71,6 +71,9 @@ fn simulations(set: Option<&str>, cpus: Option<&str>) -> usize {
 }
 /// How many times a simulation runs off the chain lock before it holds it.
 const UNLOCKED_RUNS: usize = 1;
+/// The most rows a state may hold over its base for a simulation to run
+/// from a copy of it, off the chain lock, once a run off the lock failed.
+const SNAPSHOT_ROWS: usize = 16_384;
 /// The most blocks one `eth_getLogs` call scans.
 pub const MAX_LOG_BLOCKS: u64 = 10_000;
 /// The most logs one `eth_getLogs` call returns.
@@ -135,17 +138,17 @@ pub struct Block {
     pub state_root: [u8; 32],
     /// The base fee schedule after the block: its own base fee, then those
     /// of the blocks after it.
-    pub base_fees: Vec<u128>,
+    pub base_fees: Vec<U256>,
     pub txs: Vec<Vec<u8>>,
     pub receipts: Vec<Receipt>,
 }
 
 impl Block {
-    pub fn base_fee(&self) -> u128 {
+    pub fn base_fee(&self) -> U256 {
         self.base_fees.first().copied().unwrap_or_default()
     }
 
-    pub fn next_base_fee(&self) -> u128 {
+    pub fn next_base_fee(&self) -> U256 {
         self.base_fees.get(1).copied().unwrap_or_default()
     }
 }
@@ -310,9 +313,10 @@ pub trait Chain: Send + Sync + 'static {
         self.state().nonce(sender)
     }
 
-    /// What an account with no state reads as; `None` reads as empty.
-    fn absent(&self, _address: Address) -> Option<AccountInfo> {
-        None
+    /// What an account with no head state reads as; `None` reads as empty.
+    /// It stays valid after the chain lock is released.
+    fn absent(&self) -> Absent {
+        Arc::new(|_| None)
     }
 
     /// The EVM RPC of the node that sequences `sender`'s transactions, when
@@ -636,7 +640,8 @@ async fn request(
 ///
 /// A run takes the chain lock only for each state read, so it does not hold
 /// up whatever extends the chain. A run during which the head moved is
-/// repeated, and the last attempt holds the lock throughout.
+/// repeated from a copy of the head state when that is cheap, or else under
+/// the chain lock.
 fn call<C: Chain>(
     rpc: &Rpc<C>,
     tx: &TxEnv,
@@ -644,13 +649,14 @@ fn call<C: Chain>(
 ) -> Result<ExecutionResult, EngineError> {
     let natives = rpc.chain().natives();
     for _ in 0..UNLOCKED_RUNS {
-        let (env, head) = {
+        let (env, head, absent) = {
             let chain = rpc.chain();
-            (head_env(&*chain), chain.head())
+            (head_env(&*chain), chain.head(), chain.absent())
         };
         let live = Live {
             rpc,
             head,
+            absent,
             moved: AtomicBool::new(false),
         };
         let result = run(&env, &live, &*natives, tx, balances);
@@ -659,13 +665,26 @@ fn call<C: Chain>(
         }
     }
     let chain = rpc.chain();
-    run(
-        &head_env(&*chain),
-        &AsExecuted(&*chain),
-        &*natives,
-        tx,
-        balances,
-    )
+    let env = head_env(&*chain);
+    let absent = chain.absent();
+    match snapshot(chain.state()) {
+        Some(state) => {
+            drop(chain);
+            run(&env, &Snapshot { state, absent }, &*natives, tx, balances)
+        }
+        None => {
+            let state = AsExecuted(&*chain, &absent);
+            run(&env, &state, &*natives, tx, balances)
+        }
+    }
+}
+
+/// A copy of `state` when it holds at most [`SNAPSHOT_ROWS`] rows over its
+/// base, so copying it costs little next to reading through the base.
+fn snapshot(state: &FlatState) -> Option<FlatState> {
+    let (rows, deleted) = state.held();
+    let small = state.base().is_some() && rows + deleted <= SNAPSHOT_ROWS;
+    small.then(|| state.clone())
 }
 
 fn run(
@@ -696,7 +715,7 @@ fn head_env(chain: &dyn Chain) -> Env {
         time_nanos: head.time_nanos,
         gas_limit: chain.gas_limit(),
         coinbase: Address::ZERO,
-        base_fee: 0,
+        base_fee: U256::ZERO,
         prevrandao,
         parent_hash,
         epoch: None,
@@ -704,12 +723,16 @@ fn head_env(chain: &dyn Chain) -> Env {
     }
 }
 
-/// The head state as the chain executes it.
-struct AsExecuted<'a>(&'a dyn Chain);
+/// The head state as the chain executes it, with what absent accounts read as.
+struct AsExecuted<'a>(&'a dyn Chain, &'a Absent);
 
 impl PreState for AsExecuted<'_> {
     fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
-        account(self.0, address)
+        Ok(self
+            .0
+            .state()
+            .account(address)?
+            .or_else(|| (self.1)(address)))
     }
 
     fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
@@ -721,11 +744,38 @@ impl PreState for AsExecuted<'_> {
     }
 }
 
+/// What an account with no head state reads as.
+pub type Absent = Arc<dyn Fn(Address) -> Option<AccountInfo> + Send + Sync>;
+
+/// A copy of the head state, read without the chain lock.
+struct Snapshot {
+    state: FlatState,
+    absent: Absent,
+}
+
+impl PreState for Snapshot {
+    fn account(&self, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
+        Ok(self
+            .state
+            .account(address)?
+            .or_else(|| (self.absent)(address)))
+    }
+
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, StateReadError> {
+        PreState::storage(&self.state, address, slot)
+    }
+
+    fn code_by_hash(&self, hash: B256) -> Result<Bytecode, StateReadError> {
+        self.state.code_by_hash(hash)
+    }
+}
+
 /// The head state, read under the chain lock one access at a time. Notes
 /// when a read finds the head is no longer `head`.
 struct Live<'a, C> {
     rpc: &'a Rpc<C>,
     head: Head,
+    absent: Absent,
     moved: AtomicBool,
 }
 
@@ -735,7 +785,7 @@ impl<C: Chain> Live<'_, C> {
         if chain.head() != self.head {
             self.moved.store(true, Relaxed);
         }
-        read(&AsExecuted(&*chain))
+        read(&AsExecuted(&*chain, &self.absent))
     }
 }
 
@@ -781,10 +831,7 @@ impl PreState for Overridden<'_> {
 
 /// The head state's account at `address`, as the chain executes it.
 fn account(chain: &dyn Chain, address: Address) -> Result<Option<AccountInfo>, StateReadError> {
-    Ok(chain
-        .state()
-        .account(address)?
-        .or_else(|| chain.absent(address)))
+    AsExecuted(chain, &chain.absent()).account(address)
 }
 
 fn balance(chain: &dyn Chain, address: Address) -> Result<U256, StateReadError> {
@@ -981,7 +1028,8 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
     })?;
     module.register_blocking_method("eth_getFilterLogs", |params, rpc, _| {
         let id = filter_id(&args(&params))?;
-        match rpc.filters.get(&id).and_then(|filter| filter.logs.clone()) {
+        let filter = rpc.filters.get(&id).ok_or_else(no_filter)?;
+        match filter.criteria().map_err(|e| failed(e.to_string()))? {
             Some(criteria) => get_logs(&rpc, &criteria),
             None => Err(no_filter()),
         }
@@ -1699,13 +1747,23 @@ fn count(value: &Value) -> Result<u64, ErrorObjectOwned> {
 
 /// 110% of the least gas price a transaction admitted now pays: the highest
 /// base fee the head schedules, and at least [`GAS_PRICE`].
-fn gas_price(chain: &dyn Chain) -> u128 {
+fn gas_price(chain: &dyn Chain) -> U256 {
     let scheduled = chain
         .block(chain.head().number)
         .and_then(|head| head.base_fees.get(1..)?.iter().copied().max())
         .unwrap_or_default();
-    let fee = scheduled.max(u128::from(GAS_PRICE));
-    fee.saturating_add(fee / 10)
+    gas_price_quote(scheduled)
+}
+
+fn gas_price_quote(scheduled: U256) -> U256 {
+    let fee = scheduled.max(U256::from(GAS_PRICE));
+    let quote = fee.saturating_add(fee / U256::from(10));
+    let max_cap = U256::from(u128::MAX);
+    if fee <= max_cap {
+        quote.min(max_cap)
+    } else {
+        quote
+    }
 }
 
 fn quantity(value: impl std::fmt::LowerHex) -> Value {
@@ -1821,6 +1879,42 @@ fn call_tx(node: &dyn Chain, call: &Value) -> Result<TxEnv, ErrorObjectOwned> {
         nonce: node.state().nonce(&caller).map_err(state_failed)?,
         ..TxEnv::default()
     })
+}
+
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn fuzz_params(data: &[u8]) {
+    let Ok(Value::Array(params)) = serde_json::from_slice(data) else {
+        return;
+    };
+    for param in &params {
+        let _ = address(param);
+        let _ = u64_quantity(param);
+        let _ = overrides(Some(param));
+        for field in ["from", "to", "address"] {
+            if let Some(value) = param.get(field) {
+                let _ = address(value);
+            }
+        }
+        for field in ["gas", "blockNumber"] {
+            if let Some(value) = param.get(field) {
+                let _ = u64_quantity(value);
+            }
+        }
+        let _ = call_gas_price(param);
+        if let Some(value) = param.get("accessList") {
+            let _ = access_list(value);
+        }
+        for field in ["value", "input", "data"] {
+            if let Some(value) = param.get(field) {
+                let _ = if field == "value" {
+                    u256(value).map(|_| ())
+                } else {
+                    bytes(value).map(|_| ())
+                };
+            }
+        }
+    }
 }
 
 /// The price a call pays per gas with no base fee: `gasPrice`, or the
@@ -1975,7 +2069,7 @@ fn fee_history<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> RpcResult {
     };
     let count = count.clamp(1, 1_024).min(newest + 1);
     let mut oldest = None;
-    let (mut ratios, mut base_fees, mut next) = (Vec::new(), Vec::new(), 0);
+    let (mut ratios, mut base_fees, mut next) = (Vec::new(), Vec::new(), U256::ZERO);
     for number in newest + 1 - count..=newest {
         let chain = rpc.chain();
         let Some(block) = chain.block(number) else {
@@ -2227,9 +2321,9 @@ fn poll_start(node: &dyn Chain, criteria: &Value) -> Result<u64, ErrorObjectOwne
 fn filter_changes<C: Chain>(rpc: &Rpc<C>, id: &str) -> RpcResult {
     let filter = rpc.filters.get(id).ok_or_else(no_filter)?;
     let mut cursor = filter.cursor();
-    match &filter.logs {
+    match filter.criteria().map_err(|e| failed(e.to_string()))? {
         None => block_changes(rpc, id, &mut cursor),
-        Some(criteria) => log_changes(rpc, criteria, &mut cursor),
+        Some(criteria) => log_changes(rpc, &criteria, &mut cursor),
     }
 }
 
@@ -2647,15 +2741,9 @@ fn hex_or_null(out: &mut String, bytes: Option<&[u8]>) {
 }
 
 /// Writes `value` as a quoted hex JSON string, as [`quantity`] makes it.
-fn quantity_to(out: &mut String, value: impl Into<u128>) {
-    let value = value.into();
-    let digits = (128 - value.leading_zeros()).div_ceil(4).max(1);
-    out.push_str("\"0x");
-    for digit in (0..digits).rev() {
-        let nibble = (value >> (4 * digit)) as usize & 0xf;
-        out.push(char::from(b"0123456789abcdef"[nibble]));
-    }
-    out.push('"');
+fn quantity_to(out: &mut String, value: impl std::fmt::LowerHex) {
+    use std::fmt::Write as _;
+    write!(out, "\"{value:#x}\"").expect("writing to a string");
 }
 
 /// The transaction at `index` in `block`, null past its end.
@@ -2706,6 +2794,109 @@ fn tx_json(tx: &DecodedTx, gas_price: Value, included: Option<(&Block, usize)>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use seth_engine::{NativeCall, NativeOutcome, NativeState};
+    use seth_executor::SpecId;
+
+    const TEST_NATIVE: Address = Address::new([0x42; 20]);
+    const MISSING: Address = Address::new([0x43; 20]);
+    const STORED: Address = Address::new([0x44; 20]);
+
+    type Probe = Box<dyn Fn() + Sync + Send>;
+
+    struct TestChain {
+        spec: ChainSpec,
+        state: FlatState,
+        number: u64,
+        native: Arc<TestNative>,
+    }
+
+    #[derive(Default)]
+    struct TestNative(Mutex<Option<Probe>>);
+
+    impl Natives for TestNative {
+        fn addresses(&self) -> &[Address] {
+            &[TEST_NATIVE]
+        }
+
+        fn required_gas(&self, _: Address, _: &[u8]) -> u64 {
+            0
+        }
+
+        fn run(&self, _: &NativeCall<'_>, state: &mut dyn NativeState) -> NativeOutcome {
+            self.0.lock().unwrap().as_ref().unwrap()();
+            NativeOutcome::Return(Bytes::from(
+                [
+                    state.balance(MISSING).to_be_bytes::<32>(),
+                    state.balance(STORED).to_be_bytes::<32>(),
+                ]
+                .concat(),
+            ))
+        }
+    }
+
+    impl Chain for TestChain {
+        fn chain(&self) -> &ChainSpec {
+            &self.spec
+        }
+
+        fn gas_limit(&self) -> u64 {
+            30_000_000
+        }
+
+        fn head(&self) -> Head {
+            Head {
+                number: self.number,
+                hash: [0; 32],
+                timestamp: 0,
+                time_nanos: 0,
+            }
+        }
+
+        fn state(&self) -> &FlatState {
+            &self.state
+        }
+
+        fn block(&self, _: u64) -> Option<BlockRef<'_>> {
+            None
+        }
+
+        fn block_by_hash(&self, _: &[u8; 32]) -> Option<BlockRef<'_>> {
+            None
+        }
+
+        fn transaction(&self, _: &[u8; 32]) -> Option<(BlockRef<'_>, usize)> {
+            None
+        }
+
+        fn submit(&self, _: Vec<u8>) -> Result<[u8; 32], String> {
+            Err("test".to_owned())
+        }
+
+        fn natives(&self) -> Arc<dyn Natives + Send> {
+            self.native.clone()
+        }
+
+        fn absent(&self) -> Absent {
+            let number = self.number;
+            Arc::new(move |address| missing_account(address, number))
+        }
+    }
+
+    fn missing_account(address: Address, number: u64) -> Option<AccountInfo> {
+        (address == MISSING).then(|| AccountInfo::from_balance(U256::from(number + 1)))
+    }
+
+    #[test]
+    fn gas_price_markup_respects_the_transaction_fee_width() {
+        let max_cap = U256::from(u128::MAX);
+        assert_eq!(gas_price_quote(max_cap), max_cap);
+        let wide_fee = max_cap + U256::ONE;
+        assert_eq!(
+            gas_price_quote(wide_fee),
+            wide_fee + wide_fee / U256::from(10)
+        );
+        assert_eq!(gas_price_quote(U256::MAX), U256::MAX);
+    }
 
     #[test]
     fn pending_filter_arguments_match_seid() {
@@ -2744,6 +2935,65 @@ mod tests {
             assert_eq!(error.message(), message, "{raw}");
             assert!(error.data().is_none(), "{raw}");
         }
+    }
+
+    /// Runs a call whose every run moves the head and writes `STORED`, from
+    /// `state`, and returns its output and whether a run found the chain lock
+    /// held.
+    fn retried_call(state: FlatState) -> (Value, bool) {
+        let native = Arc::new(TestNative::default());
+        let rpc = Rpc::new(TestChain {
+            spec: ChainSpec {
+                chain_id: 1,
+                spec: SpecId::AMSTERDAM,
+                h_batch: None,
+            },
+            state,
+            number: 0,
+            native: native.clone(),
+        });
+        let locked = Arc::new(AtomicBool::new(false));
+        let (shared, seen) = (Arc::downgrade(&rpc), locked.clone());
+        *native.0.lock().unwrap() = Some(Box::new(move || {
+            let rpc = shared.upgrade().unwrap();
+            let Ok(mut chain) = rpc.chain.try_write() else {
+                seen.store(true, Relaxed);
+                return;
+            };
+            chain.number += 1;
+            let height = chain.number;
+            chain
+                .state
+                .apply(
+                    height,
+                    &[seth_state_layout::flat::Write {
+                        key: seth_state_layout::balance_key(&STORED.into_array()).to_vec(),
+                        value: Some(U256::from(height).to_be_bytes::<32>().to_vec()),
+                    }],
+                )
+                .unwrap();
+        }));
+        let output = eth_call(&rpc, &[json!({"to": format!("{TEST_NATIVE:#x}")})]).unwrap();
+        (output, locked.load(Relaxed))
+    }
+
+    fn balances(missing: u64, stored: u64) -> Value {
+        let words = [U256::from(missing), U256::from(stored)];
+        data(&words.map(|w| w.to_be_bytes::<32>()).concat())
+    }
+
+    #[test]
+    fn a_retry_over_a_base_runs_from_a_copy_off_the_chain_lock() {
+        let mut state = FlatState::default();
+        state.freeze();
+        // The retry reads the state as the first run left it, while its own
+        // run moves the head on to 2 and writes `STORED` again.
+        assert_eq!(retried_call(state), (balances(2, 1), false));
+    }
+
+    #[test]
+    fn a_retry_without_a_base_runs_under_the_chain_lock() {
+        assert_eq!(retried_call(FlatState::default()), (balances(2, 1), true));
     }
 
     #[test]
@@ -2845,7 +3095,7 @@ mod tests {
             status: true,
             gas_used: 50_000,
             cumulative_gas_used: 100_000,
-            effective_gas_price: u128::MAX,
+            effective_gas_price: U256::MAX,
             logs,
             bloom: [0xab; 256],
             tx_hash,
@@ -2880,6 +3130,10 @@ mod tests {
         assert!(written.len() <= receipts_len(&block));
         assert_eq!(receipt_json(&block, 1), values[1]);
         assert_eq!(values[0]["to"], json!(format!("0x{}", "11".repeat(20))));
+        assert_eq!(
+            values[0]["effectiveGasPrice"],
+            json!(format!("0x{}", "ff".repeat(32)))
+        );
         assert_eq!(values[1]["logs"][1]["logIndex"], json!("0x2"));
     }
 
@@ -2895,7 +3149,7 @@ mod tests {
             status: true,
             gas_used: 21_000,
             cumulative_gas_used: 21_000,
-            effective_gas_price: 1,
+            effective_gas_price: U256::ONE,
             logs: Vec::new(),
             bloom: [0; 256],
             tx_hash: decode(&raw).unwrap().hash,

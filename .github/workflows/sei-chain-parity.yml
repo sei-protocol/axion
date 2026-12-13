@@ -31,7 +31,9 @@ jobs:
       SEED: ${{ inputs.seed || github.run_number }}
     steps:
       - name: Checkout seth
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Create specs read token
         id: specs-token
@@ -44,15 +46,16 @@ jobs:
           permission-contents: read
 
       - name: Checkout specs
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: sei-protocol/specs
-          ref: 526e99c1f3c20576003c1a462e49a40bb2007505
+          ref: 528c598537216ed21434cee64752f85c52635e5e
           path: specs
           token: ${{ steps.specs-token.outputs.token }}
+          persist-credentials: false
 
       - name: Checkout sei-chain
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: sei-protocol/sei-chain
           ref: ${{ inputs.sei_chain_ref || 'main' }}
@@ -60,16 +63,18 @@ jobs:
           persist-credentials: false
 
       - name: Install Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: sei-chain/go.mod
           cache-dependency-path: sei-chain/go.sum
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -78,7 +83,7 @@ jobs:
 
       - name: Upload report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sei-chain-parity
           path: target/parity/

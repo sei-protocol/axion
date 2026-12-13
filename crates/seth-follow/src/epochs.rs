@@ -67,6 +67,34 @@ impl Registry {
         Ok(registry)
     }
 
+    /// Returns the known epochs in ascending index order for chapter 04
+    /// state-sync trust-anchor verification.
+    pub fn snapshot_epochs(&self) -> Vec<seth_giga::epochs::Epoch> {
+        let epochs = self.0.epochs.read().unwrap_or_else(PoisonError::into_inner);
+        epochs
+            .iter()
+            .map(|(&index, committee)| {
+                let first_road = self.0.first_road + index * self.0.length;
+                let next_road = first_road + self.0.length;
+                let members = committee
+                    .members()
+                    .iter()
+                    .map(|m| seth_giga::epochs::Member {
+                        key: m.key,
+                        joined: m.joined,
+                        weight: m.weight,
+                    })
+                    .collect();
+                seth_giga::epochs::Epoch {
+                    index,
+                    first_road,
+                    next_road,
+                    members,
+                }
+            })
+            .collect()
+    }
+
     /// Registers the epochs up to the one after that of the road after
     /// `road`, so a node that executed `road` knows the committee of every
     /// road it may certify next, and drops the epochs before that of

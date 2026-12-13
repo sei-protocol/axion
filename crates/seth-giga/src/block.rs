@@ -2,19 +2,17 @@
 //! and computes the app hash its validators vote on.
 
 use alloy_primitives::{hex, keccak256, U256};
-use rayon::prelude::*;
 use rayon::ThreadPool;
 use seth_engine::{Engine, Natives, NoNatives};
 use seth_executor::{
-    decode_block_with, plan_decoded, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
+    decode_block_with, plan_cut, AccountInfo, BlockError, BlockOutput, ChainSpec, DecodedTx,
     FlatState, Path, Pending, Planned, RowChange, SpecId, View,
 };
 use seth_gov::Governance;
-use seth_ordering::{order, Ordered, Removed, TxMeta};
+use seth_ordering::Removed;
 use seth_state_layout::flat::{physical_key, value_header, Write};
 use seth_state_layout::storage_key;
 use seth_types::BlockContext;
-use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,7 +25,8 @@ use crate::cursor::{
 };
 use crate::epochs::{EpochError, EpochParams, EPOCH_KEY, EPOCH_STORE};
 
-/// The balance an account with no state reads as on giga-testnet-0.
+/// The balance an account with no state reads as on giga-testnet-0, which
+/// started without `evm_alloc`.
 pub fn missing_account_balance() -> U256 {
     U256::from(1) << 200
 }
@@ -125,6 +124,7 @@ pub struct Executed {
     pub state_hash: Hash,
     pub bud_hash: Hash,
     pub receipt_hash: Hash,
+    pub app_data: AppHashData,
     pub tip: Tip,
     /// The base fee schedule the block's cursor row holds: its own base fee,
     /// then those of the blocks after it.
@@ -214,6 +214,7 @@ pub struct Seal {
     state_hash: Hash,
     bud_hash: Hash,
     receipt_hash: Hash,
+    app_data: AppHashData,
     tip: Tip,
 }
 
@@ -243,7 +244,7 @@ fn plan_on(
     (parent_legacy, parent_hash): (&Hash, &Hash),
     Decoded { block, txs }: Decoded,
 ) -> Result<Plan, ExecuteError> {
-    let mut txs = txs.map_err(ExecuteError::Invalid)?;
+    let txs = txs.map_err(ExecuteError::Invalid)?;
     let scheduled = scheduled_base_fees(state)?;
     let rules = Rules::on(state).map_err(|e| internal(e.to_string()))?;
     let base_fee = scheduled[1];
@@ -266,11 +267,6 @@ fn plan_on(
             .as_ref()
             .and_then(|e| e.closing_epoch(block.height)),
     };
-    let Ordered {
-        txs: order,
-        removed,
-    } = canonical_order(&txs, base_fee, state)?;
-    arrange(&mut txs, &order);
     let absent = network
         .missing_account_balance
         .map(AccountInfo::from_balance);
@@ -287,19 +283,16 @@ fn plan_on(
     } else {
         network.natives()
     };
-    let mut planned = plan_decoded(
+    let (planned, removed) = plan_cut(
         engine,
         natives,
         state,
         &move |_| absent.clone(),
         &context,
-        &txs,
+        txs,
         &network.evm,
     )
     .map_err(ExecuteError::Invalid)?;
-    for position in &mut planned.txs {
-        *position = order[*position];
-    }
     let base_fees = rules.schedule(&scheduled, planned.gas_used, network.gas_limit);
     let (legacy, staged) = rayon::join(
         || {
@@ -393,57 +386,6 @@ fn staking_storage_after(
     Ok(U256::from_be_bytes(value))
 }
 
-/// Moves `txs[order[k]]` to position `k` in place and drops every position
-/// `order` does not name. `order` names each position at most once.
-fn arrange(txs: &mut Vec<DecodedTx>, order: &[usize]) {
-    let mut to = vec![usize::MAX; txs.len()];
-    for (k, &i) in order.iter().enumerate() {
-        to[i] = k;
-    }
-    for (k, slot) in (order.len()..).zip(to.iter_mut().filter(|slot| **slot == usize::MAX)) {
-        *slot = k;
-    }
-    for i in 0..txs.len() {
-        while to[i] != i {
-            let j = to[i];
-            txs.swap(i, j);
-            to.swap(i, j);
-        }
-    }
-    txs.truncate(order.len());
-}
-
-/// The SIP-6 canonical order of `txs` at `base_fee` on the parent state
-/// `state`. A transaction whose fee cap is below `base_fee` is left out.
-fn canonical_order(
-    txs: &[DecodedTx],
-    base_fee: U256,
-    state: View<'_>,
-) -> Result<Ordered, ExecuteError> {
-    let metas: Vec<TxMeta> = txs
-        .iter()
-        .map(|tx| {
-            let fee_cap = U256::from(tx.max_fee_per_gas());
-            let tip_cap = tx.max_priority_fee_per_gas().map_or(fee_cap, U256::from);
-            TxMeta {
-                hash: tx.hash,
-                sender: tx.sender,
-                nonce: tx.nonce(),
-                tip: fee_cap
-                    .checked_sub(base_fee)
-                    .map(|headroom| headroom.min(tip_cap)),
-            }
-        })
-        .collect();
-    // The lookups are independent, so read them in parallel up front.
-    let nonces: Vec<u64> = metas
-        .par_iter()
-        .map(|meta| state.nonce(&meta.sender))
-        .collect::<Result<_, _>>()
-        .map_err(|e| internal(e.to_string()))?;
-    order(&metas, |i| Ok::<_, Infallible>(nonces[i])).map_err(|e| match e {})
-}
-
 /// The highest base fee `base_fees`, a block's schedule, sets for the blocks
 /// after it: what a transaction must pay to be eligible at each of them.
 pub fn admission_base_fee(base_fees: &[U256]) -> U256 {
@@ -511,7 +453,7 @@ pub fn seal(
         })
         .collect();
     let receipt_hash = receipt_hash(&receipts);
-    let app_hash = AppHashData {
+    let app_data = AppHashData {
         chain_id: network.evm.chain_id,
         height: plan.height,
         block_hash: plan.hash,
@@ -519,13 +461,14 @@ pub fn seal(
         bud_hash,
         receipt_hash,
         previous: tip.app_hash,
-    }
-    .hash();
+    };
+    let app_hash = app_data.hash();
     Ok(Seal {
         evm_lattice,
         state_hash,
         bud_hash,
         receipt_hash,
+        app_data,
         tip: Tip {
             app_hash,
             legacy_hash: plan.legacy,
@@ -564,6 +507,7 @@ pub fn apply(state: &mut FlatState, plan: Plan, seal: Seal) -> Result<Executed, 
         state_hash: seal.state_hash,
         bud_hash: seal.bud_hash,
         receipt_hash: seal.receipt_hash,
+        app_data: seal.app_data,
         tip: seal.tip,
         base_fees,
         removed,

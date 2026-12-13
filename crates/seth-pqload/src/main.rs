@@ -42,9 +42,9 @@ impl Auth {
     fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "classical" => Self::Classical,
+            "mldsa65" => Self::Pq(ML_DSA_65),
             "mldsa87" => Self::Pq(ML_DSA_87),
             "shake192f" => Self::Pq(SLH_DSA_SHAKE_192F),
-            "mldsa65" => Self::Pq(ML_DSA_65),
             _ => return None,
         })
     }
@@ -131,6 +131,9 @@ impl Account {
             classical_signature: Bytes::new(),
             pq_signature: Bytes::new(),
             batch: None,
+            hash_id: seth_sip5::tx::KECCAK_256,
+            leaves: Bytes::new(),
+            relay: None,
         };
         Some((key, tx))
     }

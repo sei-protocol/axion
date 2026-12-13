@@ -146,6 +146,11 @@ pub struct RedbHistory {
 
 pub type RedbStore = Split<RedbState, RedbHistory>;
 
+#[cfg(feature = "fuzzing")]
+fn memory_database() -> Result<redb::Database> {
+    Ok(redb::Builder::new().create_with_backend(redb::backends::InMemoryBackend::new())?)
+}
+
 impl RedbHistory {
     pub fn open(dir: &Path, keep: Retention) -> Result<Self> {
         let db = create_history(&dir.join(HISTORY), keep)?;
@@ -267,6 +272,14 @@ pub(crate) fn importing(dir: &Path) -> bool {
 }
 
 impl RedbStore {
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn open_memory(keep: Retention) -> Result<Self> {
+        Ok(Split(
+            RedbState::new(memory_database()?),
+            RedbHistory::new(memory_database()?, memory_database()?, keep)?,
+        ))
+    }
+
     pub fn open(dir: &Path, keep: Retention) -> Result<Self> {
         let state = create_db(&dir.join(FILE), None)?;
         let history = create_history(&dir.join(HISTORY), keep)?;

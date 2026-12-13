@@ -256,6 +256,7 @@ impl Mempool {
         for tx in txs {
             self.queue_tx(tx, executed, balance)?;
         }
+        self.release(sender, executed, balance);
         Ok(())
     }
 

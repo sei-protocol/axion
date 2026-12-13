@@ -14,7 +14,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use seth_p2p::autobahn::{BlockHeader, Hash, LaneQc, LaneVote, SignedTipVote, Tip, TipVote};
 use seth_p2p::verify::{block_header_hash, tip_vote_hash, Epoch, MAX_TIP_CHAIN};
 
-use crate::consensus::MAX_LANE_RANGE;
 use crate::lanes::Lanes;
 use crate::signature;
 
@@ -138,7 +137,13 @@ impl Tips {
                 held.push(v.msg.as_ref().and_then(|v| holds(v.tips.get(i)?)));
             }
         }
-        let far = |v: usize| held[v].iter().flatten().map(|n| n + 1).sum::<u64>();
+        let far = |v: usize| {
+            held[v]
+                .iter()
+                .flatten()
+                .map(|&n| u128::from(n) + 1)
+                .sum::<u128>()
+        };
         let mut order: Vec<usize> = (0..votes.len()).collect();
         order.sort_unstable_by_key(|&v| (std::cmp::Reverse(far(v)), votes[v].0));
         let mut weight = 0;
@@ -163,11 +168,11 @@ impl Tips {
                 continue;
             };
             let first = first(&m.key);
-            let cut = (*certified).min(first + MAX_LANE_RANGE - 1);
+            let cut = (*certified).min(first.saturating_add(c.lane_limits().range()) - 1);
             let Some(cut_header) = header(&m.key, cut).filter(|_| cut >= first) else {
                 continue;
             };
-            let top = (*top).min(cut + MAX_TIP_CHAIN as u64 - 1);
+            let top = (*top).min(cut.saturating_add(MAX_TIP_CHAIN as u64 - 1));
             let headers: Option<Vec<BlockHeader>> = (cut + 1..=top)
                 .map(|n| header(&m.key, n).cloned())
                 .collect();
@@ -207,6 +212,7 @@ mod tests {
 
     #[test]
     fn a_lane_is_cut_at_the_highest_block_a_lane_quorum_voted_to() {
+        const MAX_LANE_RANGE: u64 = 8;
         let keys = SEEDS.map(|seed| ed25519::public(&seed));
         let member = |key| Member {
             key,
@@ -217,7 +223,9 @@ mod tests {
             index: 3,
             first_road: 0,
             next_road: 100,
-            committee: Committee::new(keys.map(member).to_vec()).unwrap(),
+            committee: Committee::new(keys.map(member).to_vec())
+                .unwrap()
+                .with_lane_limits(seth_p2p::verify::LaneLimits::new(MAX_LANE_RANGE, 20).unwrap()),
         };
         // The first member's lane has 14 blocks; its peers hold 14, 12, 5
         // and none of them.
@@ -379,8 +387,8 @@ mod tests {
                 header: Some(header()),
             }),
         };
-        // A lane holds BLOCKS_PER_LANE blocks, one of them the LaneQC's.
-        let chained = MEMBERS * (crate::lanes::BLOCKS_PER_LANE as usize - 1);
+        // The first block of the tip window is the LaneQC's.
+        let chained = MEMBERS * (crate::lanes::TIP_WINDOW as usize - 1);
         let quorum = MEMBERS - (MEMBERS - 1) / 3;
         let proposal = FullProposal {
             lane_qcs: all(MEMBERS).map(|()| lane_qc()).collect(),

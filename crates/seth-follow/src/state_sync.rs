@@ -222,7 +222,7 @@ pub fn open_dir(
     anchor: &TrustAnchor,
     now_secs: u64,
     chain_id: u64,
-    gas_limit: u64,
+    expected: crate::import::ChainParams,
     committee: &[u8],
     params: &Params,
 ) -> Result<(Box<dyn Store>, bool)> {
@@ -285,7 +285,7 @@ pub fn open_dir(
         checker.start(
             store,
             verified.proof.app_hash,
-            gas_limit,
+            expected,
             Some(verified.proof.header_hash),
         )?;
         Ok(road)
@@ -699,7 +699,7 @@ mod tests {
 
         let ep_params = seth_giga::epochs::EpochParams {
             first_road: 1,
-            length: 108_000,
+            params: Default::default(),
             weights: vec![(pk, 1)],
         };
         let reg = ep_params.genesis().unwrap();
@@ -835,7 +835,7 @@ mod tests {
             &epoch_anchor,
             1_700_000_000 + MAX_ANCHOR_AGE,
             chain_id,
-            gas_limit,
+            crate::import::tests::chain(gas_limit),
             b"committee",
             &Params::PROTOCOL,
         )
@@ -848,6 +848,28 @@ mod tests {
         let data2 = tmp.path().join("data-apphash");
         fs::create_dir_all(&data2).unwrap();
         let app_anchor = TrustAnchor::AppHash(app_data.hash());
+        let mut changed = epochs[0].params;
+        changed.max_txs -= 1;
+        let err = open_dir(
+            Backend::Redb,
+            &data2,
+            keep,
+            &snap_dir,
+            &app_anchor,
+            u64::MAX,
+            chain_id,
+            crate::import::ChainParams {
+                first_road: 1,
+                params: changed,
+                gas_limit,
+            },
+            b"committee",
+            &Params::PROTOCOL,
+        )
+        .err()
+        .expect("a valid hash does not override genesis parameters");
+        assert!(err.to_string().contains("differ from genesis"), "{err}");
+        assert!(!Backend::Redb.open(&data2, keep).unwrap().has_tip().unwrap());
         let (store2, fresh2) = open_dir(
             Backend::Redb,
             &data2,
@@ -856,7 +878,7 @@ mod tests {
             &app_anchor,
             u64::MAX,
             chain_id,
-            gas_limit,
+            crate::import::tests::chain(gas_limit),
             b"committee",
             &Params::PROTOCOL,
         )
@@ -876,7 +898,7 @@ mod tests {
             &epoch_anchor,
             1_700_000_000 + MAX_ANCHOR_AGE + 1,
             chain_id,
-            gas_limit,
+            crate::import::tests::chain(gas_limit),
             b"committee",
             &Params::PROTOCOL,
         )
@@ -950,7 +972,7 @@ mod tests {
             &TrustAnchor::AppHash(app_data.hash()),
             0,
             chain_id,
-            gas_limit,
+            crate::import::tests::chain(gas_limit),
             b"committee",
             &Params::PROTOCOL,
         )
@@ -981,7 +1003,7 @@ mod tests {
             },
             0,
             chain_id,
-            gas_limit,
+            crate::import::tests::chain(gas_limit),
             b"committee",
             &Params::PROTOCOL,
         )

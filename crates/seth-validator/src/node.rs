@@ -27,7 +27,7 @@ use seth_p2p::serve::{self, Routed, Votes};
 use seth_p2p::verify::{
     app_vote_signer, block_header_hash, lane_range, lane_vote_signer, last_lane_qc,
     tip_vote_signer, verify_app_qc, verify_block, verify_commit_qc, verify_full_commit_qc,
-    verify_lane_qc, verify_lane_vote, Committee, Epoch, View,
+    verify_lane_qc, verify_lane_vote, Committee, Epoch, LaneLimits, View,
 };
 use seth_p2p::{ed25519, hot, serve::Validator};
 use seth_wal::{Log, Syncer};
@@ -35,8 +35,8 @@ use tokio::sync::{broadcast, oneshot, watch, Semaphore};
 
 use crate::app::{self, AppVotes};
 use crate::blocks::{hex, Blocks, Stored};
-use crate::consensus::{Consensus, Out, Step, MAX_LANE_RANGE};
-use crate::lanes::{Lanes, Pushed, BLOCKS_PER_LANE};
+use crate::consensus::{Consensus, Out, Step};
+use crate::lanes::{Lanes, Pushed};
 use crate::mempool::{Limits, Mempool, Refused, Tx};
 use crate::persisted::{Inner, Persisted};
 use crate::persister::{Persister, Point};
@@ -51,7 +51,6 @@ const KEEP_QCS: usize = 256;
 /// AppQC, and lane blocks in them, a member holds before it stops producing
 /// lane blocks and proposing. It always takes two roads.
 const MAX_ROAD_BLOCKS: u64 = 100;
-const MAX_LANE_BLOCKS: u64 = 1000;
 /// The most finalised roads that wait for `served` behind one with an
 /// unknown header or a missing lane block, before that one is given up.
 const MAX_UNSERVED: usize = 1024;
@@ -62,7 +61,7 @@ const ASK_RETRY: Duration = Duration::from_secs(1);
 /// Refused consensus messages kept to retry in the next epoch.
 const KEEP_REFUSED: usize = 256;
 /// The roads a member may take part in back to back before
-/// `min_road_block_interval` paces it.
+/// `road_interval` paces it.
 const PACE_BURST: u32 = 5;
 /// Peers' lane votes for the next epoch kept until this member enters it.
 const KEEP_EARLY_VOTES: usize = 4096;
@@ -95,7 +94,7 @@ pub struct Config {
     pub lane_votes_to_owner: bool,
     /// The least time between two roads this member takes part in, after a
     /// burst of [`PACE_BURST`]. Zero sets no limit.
-    pub min_road_block_interval: Duration,
+    pub road_interval: Duration,
     pub limits: Limits,
     /// The most transactions the mempool holds.
     pub mempool: usize,
@@ -141,6 +140,7 @@ type LaneVotes = BTreeMap<
 
 #[derive(Default)]
 struct Tally {
+    limits: LaneLimits,
     lanes: HashMap<[u8; 32], (u64, LaneVotes)>,
     /// The LaneQCs formed on each lane, by block number.
     qcs: HashMap<[u8; 32], BTreeMap<u64, LaneQc>>,
@@ -159,7 +159,7 @@ impl Tally {
         let Vote { header, sig, vote } = vote;
         let n = header.block_number.unwrap_or_default();
         let (first, votes) = self.lanes.entry(lane).or_default();
-        if n < *first || n >= *first + 2 * BLOCKS_PER_LANE {
+        if n < *first || n - *first >= self.limits.buffer() {
             return None;
         }
         let (signers, by_hash) = votes.entry(n).or_default();
@@ -186,7 +186,7 @@ impl Tally {
     /// Whether block `n` of `lane` is in the window of blocks votes count for.
     fn in_window(&self, lane: &[u8; 32], n: u64) -> bool {
         let first = self.lanes.get(lane).map_or(0, |(first, _)| *first);
-        n >= first && n < first + 2 * BLOCKS_PER_LANE
+        n >= first && n - first < self.limits.buffer()
     }
 
     /// Whether a LaneQC is held for block `n` of `lane`.
@@ -219,7 +219,10 @@ impl Tally {
         let mut out = HashMap::new();
         for (lane, qcs) in &self.qcs {
             let first = self.lanes.get(lane).map_or(0, |(f, _)| *f);
-            if let Some((_, qc)) = qcs.range(..first + MAX_LANE_RANGE).next_back() {
+            if let Some((_, qc)) = qcs
+                .range(..first.saturating_add(self.limits.range()))
+                .next_back()
+            {
                 out.insert(*lane, qc.clone());
             }
         }
@@ -239,7 +242,7 @@ impl Tally {
     fn hear(&mut self, lane: [u8; 32], header: &BlockHeader, hash: Hash) {
         let n = header.block_number.unwrap_or_default();
         let (first, votes) = self.lanes.entry(lane).or_default();
-        if n < *first || n >= *first + 2 * BLOCKS_PER_LANE {
+        if n < *first || n - *first >= self.limits.buffer() {
             return;
         }
         let (_, by_hash) = votes.entry(n).or_default();
@@ -682,7 +685,7 @@ fn served_road(st: &State, epoch: &Epoch, index: u64, qc: &CommitQc) -> Unserved
 
 /// Whether `st` has room for another finalised road: fewer than
 /// [`MAX_ROAD_BLOCKS`] roads from the first without an AppQC and at most
-/// [`MAX_LANE_BLOCKS`] lane blocks in them, or fewer than two such roads. The
+/// the committee's lane buffer in them, or fewer than two such roads. The
 /// count starts no earlier than the road a member opens at, as it holds no
 /// votes for the roads before.
 fn has_room(st: &State) -> bool {
@@ -693,20 +696,24 @@ fn has_room(st: &State) -> bool {
 fn room(st: &State, index: u64) -> bool {
     let from = st.app.next().max(st.opened);
     let unchecked = index.saturating_sub(from);
+    if !(2..MAX_ROAD_BLOCKS).contains(&unchecked) {
+        return unchecked < 2;
+    }
+    // Each verified range counts once, even if its blocks have not arrived.
     let lane_blocks: u64 = st
         .qcs
         .iter()
         .filter(|q| road_of(q).is_some_and(|r| r >= from))
-        .map(|q| {
-            let header = q.vote.as_ref().and_then(|v| v.header.as_ref());
-            let ranges = st.epoch.committee.members().iter().map(|m| {
-                lane_range(header, (m.key, m.joined))
-                    .map_or(0, |(first, next, _)| next.saturating_sub(first))
-            });
-            ranges.sum::<u64>()
+        .filter_map(|q| q.vote.as_ref()?.header.as_ref())
+        .flat_map(|h| &h.lane_ranges)
+        .map(|r| {
+            r.next
+                .unwrap_or_default()
+                .saturating_sub(r.first.unwrap_or_default())
         })
         .sum();
-    unchecked < 2 || (unchecked < MAX_ROAD_BLOCKS && lane_blocks <= MAX_LANE_BLOCKS)
+    let c = &st.epoch.committee;
+    lane_blocks <= c.members().len() as u64 * c.lane_limits().buffer()
 }
 
 fn vote_road(v: &SignedAppVote) -> u64 {
@@ -855,7 +862,12 @@ impl Node {
         )
         .map_err(other)?;
         let (mut blocks, held) = Blocks::open(&cfg.dir.join("lanes"), &retained)?;
-        let mut tally = Tally::default();
+        let limits = epoch.committee.lane_limits();
+        lanes.set_buffer(limits.buffer());
+        let mut tally = Tally {
+            limits,
+            ..Default::default()
+        };
         let unserved = first_unserved(&qcs, served.next());
         let mut finalised = Vec::with_capacity(members.len());
         for (&lane, (_, stored)) in members.iter().zip(&held) {
@@ -947,7 +959,7 @@ impl Node {
             refused: VecDeque::new(),
             heard: HashMap::new(),
             pace: Pace {
-                interval: cfg.min_road_block_interval,
+                interval: cfg.road_interval,
                 due: None,
             },
             held: None,
@@ -1446,6 +1458,8 @@ impl Node {
                 || h.inbound_serving.strong_count() > 0
                 || epoch.committee.member(k).is_some()
         });
+        st.tally.limits = epoch.committee.lane_limits();
+        st.lanes.set_buffer(st.tally.limits.buffer());
         st.epoch = epoch;
         if revote {
             self.revote(st);
@@ -1858,6 +1872,7 @@ impl Node {
         let mut tick = tokio::time::interval(self.tick);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut views = self.view.subscribe();
+        let mut available_since = None;
         loop {
             // A view entered on a TimeoutQC is proposed in at once, as its
             // road has already waited out a view.
@@ -1877,15 +1892,24 @@ impl Node {
                 if ticked {
                     self.send_overdue(st);
                 }
-                let mut mempool = self.lock_mempool();
-                if ticked
-                    && !mempool.is_empty()
-                    && st.epoch.committee.member(&self.key).is_some()
-                    && st.lanes.has_capacity()
-                    && has_room(st)
+                let payload = if !ticked {
+                    None
+                } else if !st.lanes.has_capacity()
+                    || st.epoch.committee.member(&self.key).is_none()
+                    || !has_room(st)
                 {
-                    let payload = mempool.seal(SystemTime::now());
-                    drop(mempool);
+                    available_since = None;
+                    None
+                } else {
+                    // Time waiting for lane capacity does not fill a partial block.
+                    let since = available_since.get_or_insert_with(Instant::now);
+                    self.lock_mempool().seal_ready(
+                        since.elapsed() >= st.pace.interval,
+                        st.tally.limits.buffer(),
+                    )
+                };
+                if let Some(payload) = payload {
+                    available_since = Some(Instant::now());
                     let block = st.lanes.produce(payload).map_err(other)?;
                     let header = block.msg.as_ref().and_then(|b| b.header.as_ref());
                     let n = header.and_then(|h| h.block_number).unwrap_or_default();
@@ -3021,7 +3045,7 @@ mod tests {
                 genesis: self.genesis.clone(),
                 view_timeout: self.view_timeout,
                 lane_votes_to_owner: self.to_owner[i],
-                min_road_block_interval: self.pace,
+                road_interval: self.pace,
                 limits: Limits {
                     txs: 100,
                     gas_wanted: u64::MAX,
@@ -3077,7 +3101,7 @@ mod tests {
                     cost: [0; 32],
                     ..Default::default()
                 };
-                let _ = node.submit(tx, 0, U256::ZERO, 0, false);
+                let _ = node.submit(tx, 0, U256::ZERO, node.index(), false);
                 tokio::time::sleep(every).await;
             }
         })
@@ -3123,6 +3147,7 @@ mod tests {
             while let Ok(q) = n.commit_qc(next).await {
                 let road = road_of(&q).unwrap();
                 for r in next..=road {
+                    n.executed(r, |_| 1);
                     n.app_vote(r, [5; 32]);
                 }
                 next = road + 1;
@@ -3306,7 +3331,7 @@ mod tests {
     }
 
     #[test]
-    fn consensus_waits_out_the_min_road_block_interval() {
+    fn consensus_waits_out_the_road_interval() {
         let mut net = Net::new();
         net.pace = Duration::from_secs(3600);
         let n = net.open(0);
@@ -3685,17 +3710,15 @@ mod tests {
         reach(&up[0].0, MAX_ROAD_BLOCKS + 20).await;
     }
 
-    /// Members also stop once the roads without an AppQC hold more than
-    /// [`MAX_LANE_BLOCKS`] lane blocks.
     #[test]
-    fn members_wait_for_an_app_qc_past_a_thousand_lane_blocks() {
+    fn members_wait_for_an_app_qc_past_the_aggregate_lane_buffer() {
         use seth_p2p::autobahn::{CommitVote, LaneRange, RoadBlockHeader};
         let net = Net::new();
         let n = net.open(0);
-        let qc = |index, blocks| {
+        let qc = |index, first, next| {
             let ranges = net.seeds.iter().map(|s| LaneRange {
-                first: Some(0),
-                next: Some(blocks),
+                first: Some(first),
+                next: Some(next),
                 last_hash: Some(vec![0; 32]),
                 lane_id: Some(lane_id(&ed25519::public(s), 0)),
             });
@@ -3712,12 +3735,17 @@ mod tests {
             }
         };
         let mut st = n.lock();
-        st.qcs.extend([qc(0, 125), qc(1, 125)]);
+        st.epoch.committee = st
+            .epoch
+            .committee
+            .clone()
+            .with_lane_limits(LaneLimits::new(4, 8).unwrap());
+        st.qcs.extend([qc(0, 0, 4), qc(1, 4, 8), qc(2, 8, 8)]);
         assert!(room(&st, 3));
-        st.qcs.push_back(qc(2, 1));
-        assert!(!room(&st, 3));
+        st.qcs.push_back(qc(3, 8, 9));
+        assert!(!room(&st, 4));
         st.app.prune(1);
-        assert!(room(&st, 3));
+        assert!(room(&st, 4));
     }
 
     /// A reopened member counts the roads without an AppQC from the AppQCs
@@ -4479,7 +4507,7 @@ mod tests {
         let busy = up[0].0.clone();
         let past = async {
             let mut qc = reach(&busy, 0).await;
-            while lane_next(&qc, busy.key) <= 3 * MAX_LANE_RANGE {
+            while lane_next(&qc, busy.key) <= 3 * busy.committee().lane_limits().range() {
                 qc = reach(&busy, road_of(&qc).unwrap() + 1).await;
             }
         };

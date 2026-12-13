@@ -2,11 +2,14 @@
 //! keeps under `autobahn/epoch_registry` (specs 02 §2.4.1).
 
 use std::fmt;
+use std::time::Duration;
 
 use alloy_primitives::{hex, keccak256, U256};
 
 use seth_executor::{Row, View};
 use seth_state_layout::flat;
+use seth_types::MAX_TXS_PER_LANE_BLOCK;
+pub use seth_types::{LaneLimits, MAX_VALIDATORS};
 
 /// The FlatKV store of the epoch registry row.
 pub const EPOCH_STORE: &str = "autobahn";
@@ -14,10 +17,95 @@ pub const EPOCH_STORE: &str = "autobahn";
 pub const EPOCH_KEY: &[u8] = b"epoch_registry";
 /// Roads per epoch when genesis leaves `autobahn.epoch_length` unset.
 pub const DEFAULT_EPOCH_LENGTH: u64 = 108_000;
-/// The most validators a committee holds.
-pub const MAX_VALIDATORS: usize = 100;
 /// The newest epochs the registry keeps.
 const KEPT: usize = 3;
+
+/// The parameters committed in field 5 of each epoch. Durations are signed
+/// nanoseconds on the wire, but only positive values are valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsensusParams {
+    pub epoch_length: u64,
+    pub view_timeout: Duration,
+    pub road_interval: Duration,
+    pub lanes: LaneLimits,
+    pub max_gas: u64,
+    pub max_gas_wanted: u64,
+    pub max_txs: u64,
+}
+
+impl Default for ConsensusParams {
+    fn default() -> Self {
+        Self {
+            epoch_length: DEFAULT_EPOCH_LENGTH,
+            view_timeout: Duration::from_millis(1500),
+            road_interval: Duration::from_millis(150),
+            lanes: LaneLimits::default(),
+            max_gas: 100_000_000,
+            max_gas_wanted: 50_000_000,
+            max_txs: MAX_TXS_PER_LANE_BLOCK as u64,
+        }
+    }
+}
+
+impl ConsensusParams {
+    pub fn validate(&self) -> Result<(), EpochError> {
+        if self.epoch_length == 0 {
+            return Err(error("epoch length must be greater than 0"));
+        }
+        if self.road_interval.is_zero()
+            || self.road_interval >= self.view_timeout
+            || self.view_timeout.as_nanos() > i64::MAX as u128
+        {
+            return Err(error(
+                "expected 0 < road_interval < view_timeout in int64 nanoseconds",
+            ));
+        }
+        if self.max_gas == 0 || self.max_gas_wanted == 0 {
+            return Err(error("max_gas and max_gas_wanted must be positive"));
+        }
+        if !(1..=MAX_TXS_PER_LANE_BLOCK as u64).contains(&self.max_txs) {
+            return Err(error("max_txs must be in 1..=2000"));
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        field_uint(&mut out, 1, self.epoch_length);
+        field_uint(&mut out, 2, self.view_timeout.as_nanos() as u64);
+        field_uint(&mut out, 3, self.road_interval.as_nanos() as u64);
+        field_uint(&mut out, 4, self.lanes.range());
+        field_uint(&mut out, 5, self.lanes.buffer());
+        field_uint(&mut out, 6, self.max_gas);
+        field_uint(&mut out, 7, self.max_gas_wanted);
+        field_uint(&mut out, 8, self.max_txs);
+        out
+    }
+
+    fn decode(mut bytes: &[u8]) -> Result<Self, EpochError> {
+        let mut values = [0; 8];
+        for (i, v) in values.iter_mut().enumerate() {
+            if varint(&mut bytes)? != (i as u64 + 1) << 3 {
+                return Err(error("unexpected EpochParams field"));
+            }
+            *v = varint(&mut bytes)?;
+        }
+        if !bytes.is_empty() {
+            return Err(error("extra EpochParams fields"));
+        }
+        let [epoch_length, timeout, interval, lane_range_cap, lane_buffer_cap, max_gas, max_gas_wanted, max_txs] =
+            values;
+        Ok(Self {
+            epoch_length,
+            view_timeout: Duration::from_nanos(timeout),
+            road_interval: Duration::from_nanos(interval),
+            lanes: LaneLimits::new(lane_range_cap, lane_buffer_cap).map_err(error)?,
+            max_gas,
+            max_gas_wanted,
+            max_txs,
+        })
+    }
+}
 
 /// A committee member: a validator, the epoch its lane began in, and its
 /// weight.
@@ -32,6 +120,7 @@ pub struct Member {
 /// committee, sorted by key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Epoch {
+    pub params: ConsensusParams,
     pub index: u64,
     pub first_road: u64,
     pub next_road: u64,
@@ -43,7 +132,7 @@ pub struct Epoch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochParams {
     pub first_road: u64,
-    pub length: u64,
+    pub params: ConsensusParams,
     pub weights: Vec<([u8; 32], u64)>,
 }
 
@@ -80,25 +169,25 @@ impl EpochParams {
     /// The registry of a state that holds no row: epochs 0 and 1, both run
     /// by the genesis committee.
     pub fn genesis(&self) -> Result<Registry, EpochError> {
-        if self.length == 0 {
-            return Err(error("epoch length must be greater than 0"));
-        }
+        self.params.validate()?;
         let members = committee(&[], &self.weights, 0)?;
         let first = self.first_road;
         let second = first
-            .checked_add(self.length)
+            .checked_add(self.params.epoch_length)
             .ok_or(error("road out of range"))?;
         let third = second
-            .checked_add(self.length)
+            .checked_add(self.params.epoch_length)
             .ok_or(error("road out of range"))?;
         Registry::new(vec![
             Epoch {
+                params: self.params,
                 index: 0,
                 first_road: first,
                 next_road: second,
                 members: members.clone(),
             },
             Epoch {
+                params: self.params,
                 index: 1,
                 first_road: second,
                 next_road: third,
@@ -110,20 +199,20 @@ impl EpochParams {
     /// The epoch `road` is in, or `None` before epoch 0.
     pub fn epoch_of(&self, road: u64) -> Option<u64> {
         road.checked_sub(self.first_road)
-            .and_then(|r| r.checked_div(self.length))
+            .and_then(|r| r.checked_div(self.params.epoch_length))
     }
 
     /// The epoch `road` is the last road of, if it closes one.
     pub fn closing_epoch(&self, road: u64) -> Option<u64> {
         let r = road.checked_sub(self.first_road)?;
-        (r.checked_add(1)?.checked_rem(self.length)? == 0).then(|| r / self.length)
+        (r.checked_add(1)?.checked_rem(self.params.epoch_length)? == 0)
+            .then(|| r / self.params.epoch_length)
     }
 
     /// Whether `road` can write the row: the genesis road, or a road
     /// before an epoch boundary. Every other road leaves the row as it is.
     pub fn may_write(&self, road: u64) -> bool {
-        road.checked_sub(self.first_road)
-            .is_some_and(|r| r == 0 || (r + 1).is_multiple_of(self.length))
+        road == self.first_road || self.closing_epoch(road).is_some()
     }
 
     /// The registry `road` writes to the state, given the registry before
@@ -151,7 +240,7 @@ impl EpochParams {
             return Err(error(format!(
                 "road {road}: epoch {} is already registered, the registry needs road {}",
                 newest.index,
-                newest.first_road - 1
+                newest.first_road.saturating_sub(1)
             )));
         }
         if road + 1 != newest.first_road {
@@ -161,10 +250,10 @@ impl EpochParams {
             .index
             .checked_add(1)
             .ok_or(error("epoch out of range"))?;
-        let length = newest.next_road - newest.first_road;
+        let params = newest.params;
         let first_road = newest.next_road;
         let next_road = first_road
-            .checked_add(length)
+            .checked_add(params.epoch_length)
             .ok_or(error("road out of range"))?;
         let staked =
             staked().map_err(|e| error(format!("read staking's committee at road {road}: {e}")))?;
@@ -176,6 +265,7 @@ impl EpochParams {
         let members = committee(&newest.members, weights, index)?;
         let mut epochs = registry.epochs;
         epochs.push(Epoch {
+            params,
             index,
             first_road,
             next_road,
@@ -306,12 +396,13 @@ impl Registry {
             return Err(error(format!("epoch registry of {} epochs", epochs.len())));
         }
         for (i, e) in epochs.iter().enumerate() {
-            if e.first_road >= e.next_road {
-                return Err(error(format!("epoch {} has no roads", e.index)));
-            }
+            e.validate_params()?;
             check_members(&e.members)?;
             if let Some(prev) = i.checked_sub(1).map(|p| &epochs[p]) {
-                if prev.index.checked_add(1) != Some(e.index) || prev.next_road != e.first_road {
+                if prev.index.checked_add(1) != Some(e.index)
+                    || prev.next_road != e.first_road
+                    || prev.params != e.params
+                {
                     return Err(error(format!(
                         "epoch {} does not follow epoch {}",
                         e.index, prev.index
@@ -327,6 +418,23 @@ impl Registry {
         &self.epochs
     }
 
+    /// All retained epochs inherit the genesis parameters in this protocol.
+    pub fn check_genesis(&self, first: u64, params: ConsensusParams) -> Result<(), EpochError> {
+        for epoch in &self.epochs {
+            let start = epoch
+                .index
+                .checked_mul(params.epoch_length)
+                .and_then(|n| first.checked_add(n));
+            if epoch.params != params || start != Some(epoch.first_road) {
+                return Err(error(format!(
+                    "epoch {} parameters or roads differ from genesis",
+                    epoch.index
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn newest(&self) -> &Epoch {
         self.epochs
             .last()
@@ -337,33 +445,20 @@ impl Registry {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         for e in &self.epochs {
-            let mut members = Vec::new();
-            for m in &e.members {
-                let mut lane = Vec::new();
-                field_bytes(&mut lane, 1, &{
-                    let mut key = Vec::new();
-                    field_bytes(&mut key, 1, &m.key);
-                    key
-                });
-                field_uint(&mut lane, 2, m.joined);
-                let mut member = Vec::new();
-                field_bytes(&mut member, 1, &lane);
-                field_uint(&mut member, 2, m.weight);
-                field_bytes(&mut members, 1, &member);
-            }
-            let mut epoch = Vec::new();
-            field_uint(&mut epoch, 1, e.index);
-            field_bytes(&mut epoch, 2, &members);
-            field_uint(&mut epoch, 3, e.first_road);
-            field_uint(&mut epoch, 4, e.next_road);
-            field_bytes(&mut out, 1, &epoch);
+            field_bytes(&mut out, 1, &e.encode());
         }
         out
     }
 
     /// Reads a row, which must be canonical.
     pub fn decode(row: &[u8]) -> Result<Self, EpochError> {
-        let epochs = decode_epochs(row)?;
+        let epochs = fields(row)?
+            .into_iter()
+            .map(|field| match field {
+                (1, Value::Bytes(epoch)) => decode_epoch(epoch),
+                _ => Err(error("unexpected EpochRegistry field")),
+            })
+            .collect::<Result<_, _>>()?;
         let registry = Self::new(epochs)?;
         if registry.encode() != row {
             return Err(error("epoch registry row is not canonical"));
@@ -372,42 +467,61 @@ impl Registry {
     }
 }
 
-/// Decodes the epochs encoded in an `autobahn/epoch_registry` payload
-/// (specs 02 §2.4.1) without enforcing the on-chain window-length check.
-pub fn decode_epochs(row: &[u8]) -> Result<Vec<Epoch>, EpochError> {
-    fields(row)?
-        .into_iter()
-        .map(|field| match field {
-            (1, Value::Bytes(epoch)) => decode_epoch(epoch),
-            _ => Err(error("unexpected EpochRegistry field")),
-        })
-        .collect()
+impl Epoch {
+    /// Canonical protobuf bytes of one epoch in the registry.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut members = Vec::new();
+        for m in &self.members {
+            let mut lane = Vec::new();
+            field_bytes(&mut lane, 1, &{
+                let mut key = Vec::new();
+                field_bytes(&mut key, 1, &m.key);
+                key
+            });
+            field_uint(&mut lane, 2, m.joined);
+            let mut member = Vec::new();
+            field_bytes(&mut member, 1, &lane);
+            field_uint(&mut member, 2, m.weight);
+            field_bytes(&mut members, 1, &member);
+        }
+        let mut epoch = Vec::new();
+        field_uint(&mut epoch, 1, self.index);
+        field_bytes(&mut epoch, 2, &members);
+        field_uint(&mut epoch, 3, self.first_road);
+        field_uint(&mut epoch, 4, self.next_road);
+        field_bytes(&mut epoch, 5, &self.params.encode());
+        epoch
+    }
+
+    pub fn validate_params(&self) -> Result<(), EpochError> {
+        self.params.validate()?;
+        if self.next_road.checked_sub(self.first_road) != Some(self.params.epoch_length) {
+            return Err(error("epoch road range differs from epoch_length"));
+        }
+        Ok(())
+    }
 }
 
 fn decode_epoch(bytes: &[u8]) -> Result<Epoch, EpochError> {
-    let mut epoch = Epoch {
-        index: 0,
-        first_road: 0,
-        next_road: 0,
-        members: Vec::new(),
+    let [(1, Value::Uint(index)), (2, Value::Bytes(committee)), (3, Value::Uint(first_road)), (4, Value::Uint(next_road)), (5, Value::Bytes(params))] =
+        fields(bytes)?[..]
+    else {
+        return Err(error("epoch registry row is not canonical"));
     };
-    for field in fields(bytes)? {
-        match field {
-            (1, Value::Uint(n)) => epoch.index = n,
-            (2, Value::Bytes(committee)) => {
-                for member in fields(committee)? {
-                    let (1, Value::Bytes(member)) = member else {
-                        return Err(error("unexpected Committee field"));
-                    };
-                    epoch.members.push(decode_member(member)?);
-                }
-            }
-            (3, Value::Uint(n)) => epoch.first_road = n,
-            (4, Value::Uint(n)) => epoch.next_road = n,
-            _ => return Err(error("unexpected Epoch field")),
-        }
+    let mut members = Vec::new();
+    for member in fields(committee)? {
+        let (1, Value::Bytes(member)) = member else {
+            return Err(error("unexpected Committee field"));
+        };
+        members.push(decode_member(member)?);
     }
-    Ok(epoch)
+    Ok(Epoch {
+        index,
+        first_road,
+        next_road,
+        members,
+        params: ConsensusParams::decode(params)?,
+    })
 }
 
 fn decode_member(bytes: &[u8]) -> Result<Member, EpochError> {
@@ -450,6 +564,9 @@ enum Value<'a> {
 fn fields(mut bytes: &[u8]) -> Result<Vec<(u64, Value<'_>)>, EpochError> {
     let mut out = Vec::new();
     while !bytes.is_empty() {
+        if out.len() == MAX_VALIDATORS {
+            return Err(error("too many registry fields"));
+        }
         let tag = varint(&mut bytes)?;
         let value = match tag & 7 {
             0 => Value::Uint(varint(&mut bytes)?),
@@ -474,6 +591,9 @@ fn varint(bytes: &mut &[u8]) -> Result<u64, EpochError> {
     let mut n = 0u64;
     for shift in (0..64).step_by(7) {
         let (&b, rest) = bytes.split_first().ok_or(error("truncated varint"))?;
+        if shift == 63 && b > 1 {
+            return Err(error("varint out of range"));
+        }
         *bytes = rest;
         n |= u64::from(b & 0x7f) << shift;
         if b < 0x80 {
@@ -581,7 +701,10 @@ mod tests {
     fn names_the_epoch_of_a_road_and_the_epoch_it_closes() {
         let p = EpochParams {
             first_road: 5,
-            length: 3,
+            params: ConsensusParams {
+                epoch_length: 3,
+                ..Default::default()
+            },
             weights: vec![],
         };
         let at = |road| (p.epoch_of(road), p.closing_epoch(road));
@@ -616,7 +739,10 @@ mod tests {
     fn params() -> EpochParams {
         EpochParams {
             first_road: 1,
-            length: 3,
+            params: ConsensusParams {
+                epoch_length: 3,
+                ..Default::default()
+            },
             weights: vec![([1; 32], 1)],
         }
     }
@@ -656,15 +782,31 @@ mod tests {
     }
 
     #[test]
+    fn requires_all_eight_parameter_fields_in_order() {
+        let mut fields: Vec<_> = (1..=8).map(|tag| [tag << 3, tag]).collect();
+        assert!(ConsensusParams::decode(&fields.concat()).is_ok());
+        for i in 0..fields.len() {
+            let mut invalid = fields.clone();
+            invalid.remove(i);
+            assert!(ConsensusParams::decode(&invalid.concat()).is_err());
+            let mut invalid = fields.clone();
+            invalid.insert(i, fields[i]);
+            assert!(ConsensusParams::decode(&invalid.concat()).is_err());
+        }
+        fields.push([72, 1]);
+        assert!(ConsensusParams::decode(&fields.concat()).is_err());
+        fields.pop();
+        fields.swap(0, 1);
+        assert!(ConsensusParams::decode(&fields.concat()).is_err());
+    }
+
+    #[test]
     fn decodes_only_canonical_rows() {
         let row = params().genesis().unwrap().encode();
         assert_eq!(Registry::decode(&row).unwrap().encode(), row);
-        // Epoch 0 without its zero index decodes to the same registry.
-        assert_eq!(row[2..4], [0x08, 0x00]);
-        let mut short = [&row[..2], &row[4..]].concat();
-        short[1] -= 2;
-        let err = Registry::decode(&short).unwrap_err();
-        assert_eq!(err.to_string(), "epoch registry row is not canonical");
+        let mut noncanonical = row.clone();
+        noncanonical.splice(0..1, [0x8a, 0]);
+        assert!(Registry::decode(&noncanonical).is_err());
         assert!(Registry::decode(&[row.as_slice(), &[0x10, 0x00]].concat()).is_err());
         assert!(Registry::decode(&row[..row.len() - 1]).is_err());
     }

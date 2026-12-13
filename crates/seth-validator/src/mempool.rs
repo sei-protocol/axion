@@ -243,6 +243,8 @@ pub struct Mempool {
     /// Each transaction, with its sender's pending record, in each sealed
     /// lane block not yet finalised, oldest first.
     sealed: VecDeque<Vec<(Tx, u64)>>,
+    /// One road per local lane block between finality and execution.
+    awaiting_execution: VecDeque<u64>,
     /// Finalised transactions not yet executed, oldest first.
     finalised: VecDeque<Finalised>,
     /// Transactions past a gap in their sender's nonces, by sender and nonce.
@@ -280,6 +282,7 @@ impl Mempool {
             queue: VecDeque::new(),
             pending: HashMap::new(),
             sealed: VecDeque::new(),
+            awaiting_execution: VecDeque::new(),
             finalised: VecDeque::new(),
             held: HashMap::new(),
             held_len: 0,
@@ -717,7 +720,13 @@ impl Mempool {
 
     /// Records that `road` finalised the oldest sealed lane block.
     pub fn finalise(&mut self, road: u64) {
-        for (tx, id) in self.sealed.pop_front().unwrap_or_default() {
+        let Some(block) = self.sealed.pop_front() else {
+            return;
+        };
+        if road >= self.executed_below {
+            self.awaiting_execution.push_back(road);
+        }
+        for (tx, id) in block {
             let p = self.pending.get_mut(&tx.sender);
             let Some(p) = p.filter(|p| p.id == id && p.first == tx.nonce) else {
                 continue;
@@ -800,6 +809,9 @@ impl Mempool {
         }
         result?;
         self.executed_below = self.executed_below.max(road + 1);
+        while self.awaiting_execution.front().is_some_and(|&r| r <= road) {
+            self.awaiting_execution.pop_front();
+        }
         #[cfg(feature = "pq")]
         if !self.floors.is_empty() {
             let below = self.executed_below;
@@ -906,7 +918,8 @@ impl Mempool {
 
     /// Whether the queued transactions already fill a block.
     pub fn is_full(&self) -> bool {
-        self.count() < self.queue.len() || self.count() == self.limits.txs.min(MAX_TXS)
+        let count = self.count();
+        count < self.queue.len() || count == self.limits.txs.min(MAX_TXS)
     }
 
     /// How many queued transactions, in order, fit in one block.
@@ -949,7 +962,20 @@ impl Mempool {
 
     /// Takes the next block's worth of transactions, in arrival order.
     pub fn seal(&mut self, now: SystemTime) -> Payload {
-        let txs: Vec<Tx> = self.queue.drain(..self.count()).collect();
+        self.seal_count(now, self.count())
+    }
+
+    /// Seal early only when the next transaction would exceed a limit.
+    pub(crate) fn seal_ready(&mut self, elapsed: bool, buffer: u64) -> Option<Payload> {
+        if (self.sealed.len() + self.awaiting_execution.len()) as u64 >= buffer {
+            return None;
+        }
+        let n = self.count();
+        (n > 0 && (elapsed || n < self.queue.len())).then(|| self.seal_count(SystemTime::now(), n))
+    }
+
+    fn seal_count(&mut self, now: SystemTime, count: usize) -> Payload {
+        let txs: Vec<Tx> = self.queue.drain(..count).collect();
         let pending = &mut self.pending;
         let held = txs.iter().map(|t| {
             let Some(p) = pending.get_mut(&t.sender) else {
@@ -1425,13 +1451,34 @@ mod tests {
         assert!(pool.is_full());
         assert_eq!(pool.admitted(), 5);
 
-        let first = pool.seal(SystemTime::UNIX_EPOCH);
+        let first = pool.seal_ready(false, 2).unwrap();
         assert_eq!(first.txs.len(), 2);
         assert_eq!(first.total_gas_wanted, Some(42_000));
         assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs.len(), 2);
-        assert_eq!(pool.seal(SystemTime::UNIX_EPOCH).txs.len(), 1);
+        assert!(pool.seal_ready(true, 2).is_none());
+        pool.finalise(3);
+        pool.finalise(3);
+        assert!(pool.seal_ready(true, 2).is_none());
+        pool.executed(3, |_| 1);
+        assert!(pool.seal_ready(false, 2).is_none());
+        assert_eq!(pool.seal_ready(true, 1).unwrap().txs.len(), 1);
         assert!(pool.is_empty() && !pool.is_full());
         assert!(pool.seal(SystemTime::UNIX_EPOCH).txs.is_empty());
+    }
+
+    #[test]
+    fn an_exact_fit_waits_for_the_interval_or_another_transaction() {
+        let limits = Limits {
+            txs: 1,
+            gas_wanted: 21_000,
+            gas_estimated: 21_000,
+        };
+        let mut pool = Mempool::new(limits, 2);
+        pool.insert(tx(1, 21_000), 0, U256::ZERO).unwrap();
+        assert!(pool.seal_ready(false, 2).is_none());
+        pool.insert(tx(1, 21_000), 0, U256::ZERO).unwrap();
+        assert_eq!(pool.seal_ready(false, 2).unwrap().txs.len(), 1);
+        assert_eq!(pool.seal_ready(true, 2).unwrap().txs.len(), 1);
     }
 
     #[test]

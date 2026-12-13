@@ -404,18 +404,16 @@ pub fn verify_anchor(
     road: u64,
 ) -> Result<VerifiedImport, Error> {
     let certified_app_hash = snapshot.app_hash;
-    let row_epochs: Vec<epochs::Epoch> = match snapshot
+    let registry = snapshot
         .epoch_registry_row
         .as_deref()
         .and_then(|v| v.get(ROW_HEADER_LEN..))
-    {
-        Some(payload) if !payload.is_empty() => epochs::decode_epochs(payload).unwrap_or_default(),
-        _ => Vec::new(),
-    };
+        .and_then(|payload| epochs::Registry::decode(payload).ok());
+    let row_epochs = registry.as_ref().map_or(&[][..], epochs::Registry::epochs);
 
     let verified_proof = match proved {
         Some(vp) => vp,
-        None => verify_proof(proof, &row_epochs, road, Some(certified_app_hash))?,
+        None => verify_proof(proof, row_epochs, road, Some(certified_app_hash))?,
     };
 
     // A1. Snapshot holds `evmonly/cursor` and its height is `road`.
@@ -433,6 +431,8 @@ pub fn verify_anchor(
 
     // A2. Under an epoch-registry anchor, epoch E in the anchor equals epoch E in
     // the snapshot's `autobahn/epoch_registry` row.
+    let registry =
+        registry.ok_or_else(|| Error::new(Step::A2, "missing or invalid epoch registry"))?;
     if let TrustAnchor::EpochRegistry {
         epochs: anchor_epochs,
         ..
@@ -442,7 +442,8 @@ pub fn verify_anchor(
             .iter()
             .filter(|e| e.index == verified_proof.epoch_index)
             .collect();
-        let row_ep: Vec<&epochs::Epoch> = row_epochs
+        let row_ep: Vec<&epochs::Epoch> = registry
+            .epochs()
             .iter()
             .filter(|e| e.index == verified_proof.epoch_index)
             .collect();

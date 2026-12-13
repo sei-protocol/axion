@@ -11,10 +11,18 @@ use seth_executor::Row;
 use seth_giga::apphash::Hash;
 use seth_giga::block::Tip;
 use seth_giga::cursor::{cursor_base_fees, CURSOR_KEY, CURSOR_STORE};
+use seth_giga::epochs::{ConsensusParams, Registry};
 use seth_lthash::LtHash;
 use seth_state_layout::flat::{self, database_name, Database, Kind};
 
 use crate::storage::{crash, valid_row_length, Backend, Result, Retention, State, Store};
+
+#[derive(Clone, Copy)]
+pub struct ChainParams {
+    pub gas_limit: u64,
+    pub first_road: u64,
+    pub params: ConsensusParams,
+}
 
 /// Longer than any row's line: a key and a value of contract code, in hex.
 const MAX_LINE: u64 = 1 << 20;
@@ -34,12 +42,12 @@ pub fn open(
     data: &Path,
     keep: Retention,
     dump: Option<(&Path, Hash)>,
-    gas_limit: u64,
+    chain: ChainParams,
     committee: &[u8],
 ) -> Result<(Box<dyn Store>, bool)> {
     let mut build = dump.map(|(dump, app_hash)| {
         let build = move |store: &dyn State| {
-            import_into(store, dump, app_hash, gas_limit)
+            import_into(store, dump, app_hash, chain)
                 .map_err(|e| format!("{}: {e}", dump.display()).into())
         };
         (app_hash, build)
@@ -102,11 +110,11 @@ pub fn open_with(
     Ok((backend.open(data, keep)?, fresh))
 }
 
-fn import_into(store: &dyn State, dir: &Path, app_hash: Hash, gas_limit: u64) -> Result<u64> {
+fn import_into(store: &dyn State, dir: &Path, app_hash: Hash, chain: ChainParams) -> Result<u64> {
     let mut dump = Dump::open(dir)?;
     store.import(&mut dump)?;
     crash::point("rows");
-    dump.checker.start(store, app_hash, gas_limit, None)?;
+    dump.checker.start(store, app_hash, chain, None)?;
     Ok(dump.checker.road)
 }
 
@@ -118,6 +126,7 @@ pub(crate) struct Checker {
     /// The bytes of the keys and values of the rows.
     pub bytes: u64,
     cursor: Option<Vec<u8>>,
+    registry: Option<Registry>,
 }
 
 impl Checker {
@@ -128,6 +137,7 @@ impl Checker {
             rows: 0,
             bytes: 0,
             cursor: None,
+            registry: None,
         }
     }
 
@@ -155,6 +165,8 @@ impl Checker {
         if key == flat::physical_key(CURSOR_STORE, CURSOR_KEY).1 {
             cursor_base_fees(&value[9..]).ok_or("malformed cursor row")?;
             self.cursor = Some(value[9..].to_vec());
+        } else if key == seth_state_sync::import::EPOCH_REGISTRY_PHYSICAL_KEY {
+            self.registry = Some(Registry::decode(&value[9..])?);
         }
         self.lattice.update(&key, None, Some(&value));
         self.rows += 1;
@@ -168,7 +180,7 @@ impl Checker {
         &self,
         store: &dyn State,
         app_hash: Hash,
-        gas_limit: u64,
+        chain: ChainParams,
         block_hash: Option<Hash>,
     ) -> Result<()> {
         let road = self.road;
@@ -176,6 +188,20 @@ impl Checker {
         let field = |at: usize| u64::from_be_bytes(cursor[at..at + 8].try_into().unwrap());
         if field(0) != road {
             return Err(format!("cursor at height {}, state at road {road}", field(0)).into());
+        }
+        let ChainParams {
+            gas_limit,
+            first_road,
+            params,
+        } = chain;
+        let registry = self.registry.as_ref().ok_or("no epoch registry row")?;
+        registry.check_genesis(first_road, params)?;
+        if !registry
+            .epochs()
+            .iter()
+            .any(|e| (e.first_road..e.next_road).contains(&road))
+        {
+            return Err("epoch registry does not cover the imported road".into());
         }
         if field(72) != gas_limit {
             return Err(format!("cursor gas limit {}, not {gas_limit}", field(72)).into());
@@ -287,7 +313,7 @@ pub(crate) fn database_of(key: &[u8]) -> Option<Database> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{env, fs};
 
     use seth_executor::FlatState;
@@ -301,6 +327,28 @@ mod tests {
     const GAS: u64 = 35_000_000;
     const COMMITTEE: &[u8] = b"committee";
 
+    pub(crate) fn chain(gas_limit: u64) -> ChainParams {
+        ChainParams {
+            gas_limit,
+            first_road: 1,
+            params: ConsensusParams::default(),
+        }
+    }
+
+    pub(crate) fn add_registry(state: &mut FlatState) {
+        use seth_giga::epochs::{EpochParams, EPOCH_KEY, EPOCH_STORE};
+        let epochs = EpochParams {
+            first_road: 1,
+            params: ConsensusParams::default(),
+            weights: vec![([1; 32], 1)],
+        };
+        let row = Write {
+            key: EPOCH_KEY.to_vec(),
+            value: Some(epochs.genesis().unwrap().encode()),
+        };
+        state.apply_store(EPOCH_STORE, 1, &[row]).unwrap();
+    }
+
     /// A state at road 2 and its dump, as `seidb dump-flatkv` writes it.
     fn dumped(dir: &Path) -> FlatState {
         let write = |key: &[u8], value: &[u8]| Write {
@@ -308,6 +356,7 @@ mod tests {
             value: Some(value.to_vec()),
         };
         let mut state = FlatState::new();
+        add_registry(&mut state);
         let (a, b) = ([1; 20], [2; 20]);
         state
             .apply(
@@ -361,7 +410,7 @@ mod tests {
     ) -> Result<u64> {
         let mut road = 0;
         backend.build(data, |store| {
-            road = import_into(store, dump, app_hash, gas_limit)?;
+            road = import_into(store, dump, app_hash, chain(gas_limit))?;
             store.check_committee(committee, true)
         })?;
         crash::point("imported");
@@ -516,7 +565,7 @@ mod tests {
                 let open = |dump: Option<Hash>| {
                     let dump = dump.map(|hash| (dir.join("dump"), hash));
                     let dump = dump.as_ref().map(|(path, hash)| (path.as_path(), *hash));
-                    open(backend, &data, Retention::ALL, dump, GAS, COMMITTEE)
+                    open(backend, &data, Retention::ALL, dump, chain(GAS), COMMITTEE)
                 };
                 crash::AT.set(Some(step));
                 let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -538,6 +587,34 @@ mod tests {
                 fs::remove_dir_all(&dir).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn refuses_a_dump_from_another_epoch_schedule_before_installation() {
+        let dir = dir("schedule");
+        let dump = dir.join("dump");
+        dumped(&dump);
+        let mut other = chain(GAS);
+        other.params.max_txs -= 1;
+        let result = open(
+            Backend::Redb,
+            &dir,
+            Retention::ALL,
+            Some((&dump, [5; 32])),
+            other,
+            COMMITTEE,
+        );
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("differ from genesis"));
+        assert!(!Backend::Redb
+            .open(&dir, Retention::ALL)
+            .unwrap()
+            .has_tip()
+            .unwrap());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

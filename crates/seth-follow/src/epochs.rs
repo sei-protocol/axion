@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use seth_giga::epochs::Registry as Row;
+use seth_giga::epochs::{ConsensusParams, Registry as Row};
 use seth_p2p::follow::{Epochs, Genesis};
 use seth_p2p::verify::{Committee, Epoch, Member};
 use seth_wal::Slot;
@@ -23,28 +23,57 @@ pub struct Registry(Arc<Inner>);
 
 struct Inner {
     first_road: u64,
-    length: u64,
+    params: ConsensusParams,
     epochs: RwLock<BTreeMap<u64, Committee>>,
     slot: Option<Mutex<Slot>>,
 }
 
 impl Registry {
-    /// The epochs saved in `dir`, or the genesis ones if it holds none, or
-    /// kept only in memory without `dir`. Fails if the saved epochs began
-    /// from another genesis.
+    #[cfg(test)]
     pub fn open(genesis: Genesis, dir: Option<&Path>) -> Result<Self> {
+        let params = ConsensusParams {
+            epoch_length: genesis.length,
+            ..Default::default()
+        };
+        Self::with_params(genesis, params, dir)
+    }
+
+    /// Load saved committees only if the genesis and inherited parameters agree.
+    pub fn with_params(
+        genesis: Genesis,
+        params: ConsensusParams,
+        dir: Option<&Path>,
+    ) -> Result<Self> {
+        params.validate()?;
+        if genesis.length != params.epoch_length {
+            return Err("genesis epoch length mismatch".into());
+        }
+        let end = |index: u64| {
+            index
+                .checked_add(1)?
+                .checked_mul(genesis.length)?
+                .checked_add(genesis.first_road)
+        };
+        end(1).ok_or("genesis epoch roads out of range")?;
         let mut epochs = BTreeMap::from([(0, genesis.committee.clone()), (1, genesis.committee)]);
         let slot = match dir {
             Some(dir) => {
                 let (slot, record) = Slot::open(dir, SLOT)?;
                 if let Some(record) = record {
-                    let (first_road, saved) = decode(&record)?;
+                    let bytes = params.encode();
+                    let record = record
+                        .strip_prefix(b"epoch-params-v1")
+                        .and_then(|r| r.strip_prefix(bytes.as_slice()))
+                        .ok_or("saved epoch parameters differ from genesis")?;
+                    let (first_road, saved) = decode(record)?;
                     let same = |i| epochs.get(&i).map(members) == saved.get(&i).map(members);
                     if first_road != genesis.first_road || !same(0) || !same(1) {
                         return Err("the network's committee or first road differs from \
                                     the epochs this state followed"
                             .into());
                     }
+                    end(*saved.keys().next_back().expect("genesis epochs"))
+                        .ok_or("saved epoch roads out of range")?;
                     epochs = saved;
                 }
                 Some(Mutex::new(slot))
@@ -53,7 +82,7 @@ impl Registry {
         };
         let registry = Self(Arc::new(Inner {
             first_road: genesis.first_road,
-            length: genesis.length,
+            params,
             epochs: RwLock::new(epochs),
             slot,
         }));
@@ -74,8 +103,8 @@ impl Registry {
         epochs
             .iter()
             .map(|(&index, committee)| {
-                let first_road = self.0.first_road + index * self.0.length;
-                let next_road = first_road + self.0.length;
+                let first_road = self.0.first_road + index * self.0.params.epoch_length;
+                let next_road = first_road + self.0.params.epoch_length;
                 let members = committee
                     .members()
                     .iter()
@@ -86,6 +115,7 @@ impl Registry {
                     })
                     .collect();
                 seth_giga::epochs::Epoch {
+                    params: self.0.params,
                     index,
                     first_road,
                     next_road,
@@ -125,7 +155,9 @@ impl Registry {
         let latest = *epochs.keys().next_back().expect("genesis epochs");
         let mut next = epochs.clone();
         let committee = next[&latest].clone();
-        for i in latest + 1..=index + 1 {
+        let target = index.checked_add(1).ok_or("epoch out of range")?;
+        self.roads(target).ok_or("epoch roads out of range")?;
+        for i in (latest + 1).max(oldest)..=target {
             next.insert(i, committee.clone());
         }
         next.retain(|&i, _| i < 2 || i >= oldest);
@@ -137,6 +169,7 @@ impl Registry {
     /// Takes the committees of the epochs in a state's registry row, which
     /// override those the registry held for them.
     pub fn record(&self, row: &Row) -> Result<()> {
+        row.check_genesis(self.0.first_road, self.0.params)?;
         let mut epochs = self
             .0
             .epochs
@@ -144,14 +177,6 @@ impl Registry {
             .unwrap_or_else(PoisonError::into_inner);
         let mut next = epochs.clone();
         for e in row.epochs() {
-            if self.roads(e.index) != Some((e.first_road, e.next_road)) {
-                return Err(format!(
-                    "the state's epoch {} runs from road {} to {}, which the network's \
-                     first road and epoch length do not give",
-                    e.index, e.first_road, e.next_road
-                )
-                .into());
-            }
             let members = e.members.iter().map(|m| Member {
                 key: m.key,
                 joined: m.joined,
@@ -195,8 +220,11 @@ impl Registry {
         let first_road = self
             .0
             .first_road
-            .checked_add(index.checked_mul(self.0.length)?)?;
-        Some((first_road, first_road.checked_add(self.0.length)?))
+            .checked_add(index.checked_mul(self.0.params.epoch_length)?)?;
+        Some((
+            first_road,
+            first_road.checked_add(self.0.params.epoch_length)?,
+        ))
     }
 
     /// Epoch `index`, run by `committee`.
@@ -206,19 +234,22 @@ impl Registry {
             index,
             first_road,
             next_road,
-            committee,
+            committee: committee.with_lane_limits(self.0.params.lanes),
         })
     }
 
     fn index(&self, road: u64) -> Option<u64> {
-        Some(road.checked_sub(self.0.first_road)? / self.0.length)
+        Some(road.checked_sub(self.0.first_road)? / self.0.params.epoch_length)
     }
 
     fn persist(&self, epochs: &BTreeMap<u64, Committee>) -> Result<()> {
         let Some(slot) = &self.0.slot else {
             return Ok(());
         };
-        let record = encode(self.0.first_road, epochs);
+        // Every epoch inherits the same genesis parameters.
+        let mut record = b"epoch-params-v1".to_vec();
+        record.extend(self.0.params.encode());
+        record.extend(encode(self.0.first_road, epochs));
         Ok(slot
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -345,11 +376,34 @@ mod tests {
     }
 
     #[test]
+    fn rollover_and_restart_keep_the_genesis_lane_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = ConsensusParams {
+            epoch_length: LENGTH,
+            lanes: seth_giga::epochs::LaneLimits::new(13, 27).unwrap(),
+            ..Default::default()
+        };
+        let open = || Registry::with_params(genesis(1, 5), params, Some(dir.path())).unwrap();
+        let r = open();
+        r.reach(5 + LENGTH - 1, 5).unwrap();
+        drop(r);
+        let r = open();
+        for i in 0..=2 {
+            let epoch = r.epoch(5 + LENGTH * i).unwrap();
+            assert_eq!(epoch.committee.lane_limits(), params.lanes);
+        }
+        assert!(r.snapshot_epochs().iter().all(|e| e.params == params));
+    }
+
+    #[test]
     fn the_state_row_sets_the_committees() {
         let r = Registry::open(genesis(1, 5), None).unwrap();
         let params = seth_giga::epochs::EpochParams {
             first_road: 5,
-            length: LENGTH,
+            params: ConsensusParams {
+                epoch_length: LENGTH,
+                ..Default::default()
+            },
             weights: vec![([1; 32], 4)],
         };
         let row = params
@@ -358,6 +412,9 @@ mod tests {
             .unwrap();
         r.record(&row).unwrap();
         assert_eq!((weight(&r, 1), weight(&r, 2)), (Some(4), Some(4)));
+        let mut changed = params.clone();
+        changed.params.max_txs = 1;
+        assert!(r.record(&changed.genesis().unwrap()).is_err());
         let other = seth_giga::epochs::EpochParams {
             first_road: 6,
             ..params
@@ -392,6 +449,9 @@ mod tests {
         drop(r);
         let r = Registry::open(genesis(1, 5), Some(&dir)).unwrap();
         assert_eq!((weight(&r, 2), weight(&r, 3)), (Some(1), None));
+        let mut changed = r.0.params;
+        changed.lanes = seth_giga::epochs::LaneLimits::new(3, 5).unwrap();
+        assert!(Registry::with_params(genesis(1, 5), changed, Some(&dir)).is_err());
         // Saved epochs are served as saved, not derived again.
         let mut saved = r.0.epochs.read().unwrap().clone();
         saved.insert(3, committee(7));

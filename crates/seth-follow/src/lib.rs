@@ -30,7 +30,7 @@ use seth_giga::block::{
     Block, Decoded, ExecuteError, Network, Plan, Seal, Tip,
 };
 use seth_giga::cursor::{CURSOR_STORE, GENESIS_ALLOC_KEY};
-use seth_giga::epochs::EpochParams;
+use seth_giga::epochs::{ConsensusParams, EpochParams};
 use seth_giga::governance;
 use seth_gov::upgrade;
 use seth_lthash::LtHash;
@@ -230,8 +230,6 @@ impl From<Error> for Halt {
 struct Chain {
     engine: Box<dyn Engine + Send>,
     network: Network,
-    /// The most gas a lane block's transactions may want in total.
-    max_gas_wanted: u64,
     epochs: Registry,
     state: FlatState,
     tip: Tip,
@@ -1227,12 +1225,11 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn max_tx_gas(&self) -> u64 {
-        // A lane block that may want no gas takes no transactions, but calls
-        // still run.
-        match self.max_gas_wanted {
-            0 => self.network.gas_limit,
-            wanted => self.network.gas_limit.min(wanted),
-        }
+        // Admission uses the declared gas as the estimate, so both limits apply.
+        let gas = self.network.gas_limit;
+        self.network.epochs.as_ref().map_or(gas, |e| {
+            gas.min(e.params.max_gas_wanted).min(e.params.max_gas)
+        })
     }
 
     fn head(&self) -> Head {
@@ -2029,21 +2026,20 @@ async fn run() -> std::result::Result<(), String> {
         profile::check_temp_dir(&std::env::temp_dir())?;
     }
     let GenesisFile {
-        gas,
+        gas_limit,
         initial_height,
         autobahn,
     } = GenesisFile::read(&genesis).map_err(|e| format!("{}: {e}", genesis.display()))?;
-    let epoch_length = autobahn.epoch_length;
+    let params = autobahn.epoch;
+    let epoch_length = params.epoch_length;
     let validator = validator.map(|v| validator::Options {
         key: v.key,
         listen: v.listen,
         addr: v.addr,
         evm_rpc: v.evm_rpc,
         genesis: genesis.clone(),
-        gas,
-        view_timeout: autobahn.view_timeout,
+        params,
         lane_votes_to_owner: autobahn.lane_votes_to_owner,
-        min_road_block_interval: autobahn.min_road_block_interval,
         tick,
         mempool,
         served_mib,
@@ -2071,7 +2067,7 @@ async fn run() -> std::result::Result<(), String> {
         } else {
             None
         };
-    let mut network = Network::giga_testnet_0(gas.max_gas);
+    let mut network = Network::giga_testnet_0(gas_limit);
     let (chain_id, alloc) =
         evm_genesis(&autobahn, initial_height).map_err(|e| format!("{config}: {e}"))?;
     let alloc = alloc.ok_or_else(|| format!("{config}: sets no evm_alloc"))?;
@@ -2104,7 +2100,7 @@ async fn run() -> std::result::Result<(), String> {
         .map_err(|e| format!("{config}: {e}"))?
         .map(Arc::new)
     };
-    network.epochs = Some(Arc::new(epoch_params(first_road, epoch_length, &committee)));
+    network.epochs = Some(Arc::new(epoch_params(first_road, params, &committee)));
     let followed = fingerprint(&committee, first_road, &network);
     let genesis = Genesis {
         committee,
@@ -2119,8 +2115,7 @@ async fn run() -> std::result::Result<(), String> {
             Box::new(BlockStm::default())
         },
         network,
-        max_gas_wanted: gas.max_gas_wanted,
-        epochs: Registry::open(genesis.clone(), None).map_err(|e| e.to_string())?,
+        epochs: Registry::with_params(genesis.clone(), params, None).map_err(|e| e.to_string())?,
         state: FlatState::new(),
         tip: Tip::default(),
         head: None,
@@ -2161,6 +2156,11 @@ async fn run() -> std::result::Result<(), String> {
                 .saturating_mul(1 << 30),
         );
         let dump = dump.as_deref().zip(app_hash);
+        let expected = import::ChainParams {
+            gas_limit,
+            first_road,
+            params,
+        };
         let (store, fresh) = match &restore {
             Some(path) if state_sync::is_snapshot_dir(path) => {
                 let anchor = match app_hash {
@@ -2183,7 +2183,7 @@ async fn run() -> std::result::Result<(), String> {
                     &anchor,
                     now_secs,
                     chain.network.evm.chain_id,
-                    gas.max_gas,
+                    expected,
                     &followed,
                     &seth_state_sync::Params::PROTOCOL,
                 )
@@ -2199,22 +2199,16 @@ async fn run() -> std::result::Result<(), String> {
                 };
                 let epochs = Ahead(&chain.epochs);
                 snapshot::open(
-                    backend,
-                    dir,
-                    retention,
-                    source,
-                    &epochs,
-                    gas.max_gas,
-                    &followed,
+                    backend, dir, retention, source, &epochs, expected, &followed,
                 )
             }
-            None => import::open(backend, dir, retention, dump, gas.max_gas, &followed),
+            None => import::open(backend, dir, retention, dump, expected, &followed),
         }
         .map_err(|e| at(&e))?;
         store
             .check_committee(&followed, fresh)
             .map_err(|e| at(&e))?;
-        chain.epochs = Registry::open(genesis, Some(dir)).map_err(|e| at(&e))?;
+        chain.epochs = Registry::with_params(genesis, params, Some(dir)).map_err(|e| at(&e))?;
         resumed = chain.resume(&*store).map_err(|e| at(&e))?;
         #[cfg(not(feature = "pq"))]
         seth_executor::require_classical_state(chain.state.view()).map_err(|e| e.to_string())?;
@@ -2557,7 +2551,7 @@ fn check_alloc_resume(
 }
 
 /// The epoch registry row the network writes from its genesis road on.
-fn epoch_params(first_road: u64, length: u64, committee: &Committee) -> EpochParams {
+fn epoch_params(first_road: u64, params: ConsensusParams, committee: &Committee) -> EpochParams {
     let weights = committee
         .members()
         .iter()
@@ -2565,13 +2559,13 @@ fn epoch_params(first_road: u64, length: u64, committee: &Committee) -> EpochPar
         .collect();
     EpochParams {
         first_road,
-        length,
+        params,
         weights,
     }
 }
 
 /// The genesis committee, first road, EVM chain ID, gas limit, any alloc and
-/// the roads per epoch a state follows, as its store keeps them.
+/// the epoch parameters a state follows, as its store keeps them.
 fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec<u8> {
     let mut out = first_road.to_be_bytes().to_vec();
     out.extend_from_slice(&network.evm.chain_id.to_be_bytes());
@@ -2584,8 +2578,8 @@ fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec
         out.extend_from_slice(&alloc.digest());
     }
     if let Some(epochs) = &network.epochs {
-        out.extend_from_slice(b"epoch-length");
-        out.extend_from_slice(&epochs.length.to_be_bytes());
+        out.extend_from_slice(b"epoch-params");
+        out.extend_from_slice(&epochs.params.encode());
     }
     // A state from before app hashes committed to the chain ID chains on
     // hashes no current seid signs.
@@ -3828,7 +3822,7 @@ mod tests {
             },
             mempool: 1_000,
             tick: Duration::from_millis(5),
-            min_road_block_interval: Duration::ZERO,
+            road_interval: Duration::ZERO,
             served_bytes: usize::MAX,
             served_disk_roads: u64::MAX,
             served_disk_bytes: u64::MAX,
@@ -3978,7 +3972,7 @@ mod tests {
             },
             mempool: 1_000,
             tick: Duration::from_millis(5),
-            min_road_block_interval: Duration::ZERO,
+            road_interval: Duration::ZERO,
             served_bytes: usize::MAX,
             served_disk_roads: u64::MAX,
             served_disk_bytes: u64::MAX,
@@ -4283,11 +4277,20 @@ mod tests {
     #[test]
     fn simulates_with_the_most_gas_a_lane_block_takes() {
         let mut chain = chain();
-        (chain.network.gas_limit, chain.max_gas_wanted) = (100_000_000, 50_000_000);
-        assert_eq!(seth_rpc::Chain::max_tx_gas(&chain), 50_000_000);
-        for wanted in [0, u64::MAX] {
-            chain.max_gas_wanted = wanted;
-            assert_eq!(seth_rpc::Chain::max_tx_gas(&chain), 100_000_000);
+        chain.network.gas_limit = 100_000_000;
+        for (max_gas, max_gas_wanted, expected) in [
+            (100_000_000, 50_000_000, 50_000_000),
+            (40_000_000, 50_000_000, 40_000_000),
+            (u64::MAX, u64::MAX, 100_000_000),
+        ] {
+            let params = ConsensusParams {
+                max_gas,
+                max_gas_wanted,
+                ..Default::default()
+            };
+            let committee = chain.epochs.epoch(1).unwrap().committee;
+            chain.network.epochs = Some(Arc::new(epoch_params(1, params, &committee)));
+            assert_eq!(seth_rpc::Chain::max_tx_gas(&chain), expected);
         }
     }
 
@@ -4300,7 +4303,6 @@ mod tests {
                 missing_account_balance: None,
                 ..Network::giga_testnet_0(1)
             },
-            max_gas_wanted: u64::MAX,
             epochs: Registry::open(
                 Genesis {
                     committee: Committee::new(vec![Member {
@@ -4730,7 +4732,7 @@ mod tests {
                 },
                 mempool: 100,
                 tick: Duration::from_millis(20),
-                min_road_block_interval: Duration::ZERO,
+                road_interval: Duration::ZERO,
                 served_bytes: 1,
                 served_disk_roads: 1,
                 served_disk_bytes: 1,
@@ -4970,6 +4972,7 @@ mod tests {
         let mut source = chain();
         source.computed.clear();
         (source.next, source.checked) = (150, 149);
+        import::tests::add_registry(&mut source.state);
         let write = Write {
             key: balance_key(&[1; 20]).to_vec(),
             value: Some([1; 32].to_vec()),
@@ -5029,7 +5032,7 @@ mod tests {
             Retention::ALL,
             &archive[..],
             &epochs,
-            gas_limit,
+            import::tests::chain(gas_limit),
             b"committee",
         )
         .unwrap();
@@ -5953,7 +5956,14 @@ mod tests {
         assert!(store.check_committee(&followed, false).is_err());
         let registry = |length| {
             let mut n = network(713_715, 30_000_000);
-            n.epochs = Some(Arc::new(epoch_params(1, length, &committee([1; 32]))));
+            n.epochs = Some(Arc::new(epoch_params(
+                1,
+                ConsensusParams {
+                    epoch_length: length,
+                    ..Default::default()
+                },
+                &committee([1; 32]),
+            )));
             fingerprint(&committee([1; 32]), 1, &n)
         };
         let refused = store.check_committee(&registry(20), false).unwrap_err();

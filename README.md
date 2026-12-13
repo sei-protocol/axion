@@ -180,7 +180,13 @@ The usage text also lists the upgrade flags (`--upgrades`, `--unsafe-skip-upgrad
 
 ### Autobahn parameters
 
-The genesis file can set Autobahn parameters under `autobahn`. `view_timeout` is how long a view runs before the members vote to end it; the default is 1.5 s. `min_road_block_interval` is the shortest time between two roads that a member takes part in, after the first five; the default is 200 ms, and 0 removes the limit. `lane_vote_routing` set to `"owner"` sends each lane vote only to the lane's owner. The default, `"all"`, sends it to every member. Use `"owner"` only when every validator supports it; seid does not support it today. The [Autobahn parameter reader](crates/seth-giga/src/autobahn_params.rs) lists every field that Seth reads.
+The genesis file sets the parameters of the first two epochs under `autobahn`. Later epochs inherit them. Data directories and snapshots from before the epoch parameter commitment need a fresh sync.
+
+`lane_range_cap` limits how many blocks a road can take from each lane. `lane_buffer_cap` limits outstanding blocks per lane. With PQ consensus, Seth holds at most 60 unfinalised blocks per lane so tip proofs fit in one message.
+
+`max_txs`, `max_gas` and `max_gas_wanted` limit the blocks a validator produces. They do not change the wire limits of 2,000 transactions and 2,048,000 transaction bytes per lane block. Execution still uses `consensus_params.block.max_gas`.
+
+`view_timeout` is how long a view runs before the members vote to end it; the default is 1.5 s. `road_interval` paces roads and partial lane blocks. It defaults to 150 ms and must be positive and shorter than `view_timeout`. The old `min_road_block_interval` and `lane_block_interval` fields are parsed but ignored. `lane_vote_routing` set to `"owner"` sends each lane vote only to the lane's owner. The default, `"all"`, sends it to every member. Use `"owner"` only when every validator supports it; seid does not support it today. The [Autobahn parameter reader](crates/seth-giga/src/autobahn_params.rs) lists every field that Seth reads.
 
 ### Environment variables
 
@@ -200,12 +206,14 @@ The same port serves two health probes. `/healthz` answers `ok` while the proces
 
 ## Testing
 
-The tests use the [Sei specification](https://github.com/sei-protocol/specs) revisions pinned in [CI](.github/workflows/ci.yml). Chapter 03 includes the validator calls from a later revision. From a Seth checkout with a sibling specs clone, assemble the vectors without changing either checkout:
+The tests use the [Sei specification](https://github.com/sei-protocol/specs) revisions pinned in [CI](.github/workflows/ci.yml). Epochs, state sync, state transitions and SIP-5 blocks use a newer revision than the wire messages. From a Seth checkout with a sibling specs clone, assemble the vectors without changing either checkout:
 
 ```sh
 export SPECS_DIR=$(mktemp -d)
 git -C ../specs archive 528c598537216ed21434cee64752f85c52635e5e vectors | tar -x -C "$SPECS_DIR"
-git -C ../specs archive deabb035ac5bd4bd3626687d1bf0f36f53086488 'vectors/03-*.json' | tar -x -C "$SPECS_DIR"
+transition=$(mktemp -d)
+git -C ../specs archive ce9e2b45432342eb23e91ca2f3a861d2c23433c4 vectors | tar -x -C "$transition"
+bash scripts/epoch-vectors.sh "$transition" "$SPECS_DIR"
 cargo test --workspace
 scripts/conformance.sh
 ```

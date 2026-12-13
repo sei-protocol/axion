@@ -1,7 +1,6 @@
 //! The lane blocks a committee member holds: those it produces on its own lane
 //! and the other members' blocks, which it keeps so it can vote that they are
-//! available. As in sei-tendermint, a lane holds at most [`BLOCKS_PER_LANE`]
-//! unpruned blocks, and a block is pruned once a CommitQC has passed it.
+//! available. The epoch limits the unpruned blocks of each lane.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -17,8 +16,9 @@ use seth_p2p::verify::{block_header_hash, lane_vote_hash, verify_block};
 
 use crate::signature;
 
-/// The unpruned blocks a lane may hold: six proposals' worth of lane range.
-pub const BLOCKS_PER_LANE: u64 = 60;
+/// Even with a larger epoch buffer, the tip proofs for all lanes together
+/// must fit a single PQ consensus RPC.
+pub(crate) const TIP_WINDOW: u64 = 60;
 
 #[derive(Debug)]
 pub struct Error {
@@ -99,6 +99,7 @@ impl Lane {
 }
 
 pub struct Lanes {
+    buffer: u64,
     seed: [u8; 32],
     key: [u8; 32],
     lanes: HashMap<[u8; 32], Lane>,
@@ -113,6 +114,14 @@ fn lane_key(id: &LaneId) -> Result<[u8; 32]> {
 }
 
 impl Lanes {
+    pub(crate) fn set_buffer(&mut self, buffer: u64) {
+        self.buffer = if hot::enabled() {
+            buffer.min(TIP_WINDOW)
+        } else {
+            buffer
+        };
+    }
+
     /// The committee's lanes, each starting empty at block `first`.
     pub fn new(seed: [u8; 32], lanes: impl IntoIterator<Item = (LaneId, u64)>) -> Result<Self> {
         let mut map = HashMap::new();
@@ -126,6 +135,7 @@ impl Lanes {
             map.insert(lane_key(&lane.id)?, lane);
         }
         Ok(Self {
+            buffer: seth_p2p::verify::LaneLimits::default().buffer(),
             key: ed25519::public(&seed),
             seed,
             lanes: map,
@@ -174,7 +184,7 @@ impl Lanes {
     pub fn has_capacity(&self) -> bool {
         self.lanes
             .get(&self.key)
-            .is_some_and(|l| (l.blocks.len() as u64) < BLOCKS_PER_LANE && l.parent().is_some())
+            .is_some_and(|l| (l.blocks.len() as u64) < self.buffer && l.parent().is_some())
     }
 
     /// Signs `payload` as the next block on this member's own lane and holds it.
@@ -183,7 +193,7 @@ impl Lanes {
         let Some(lane) = self.lanes.get_mut(&self.key) else {
             return err("this validator has no lane in the committee");
         };
-        if lane.blocks.len() as u64 >= BLOCKS_PER_LANE {
+        if lane.blocks.len() as u64 >= self.buffer {
             return err("lane full");
         }
         let Some(parent) = lane.parent() else {
@@ -267,7 +277,7 @@ impl Lanes {
         if n < lane.next() {
             return Ok(Pushed::Dropped);
         }
-        if n > lane.next() || lane.blocks.len() as u64 >= BLOCKS_PER_LANE {
+        if n > lane.next() || lane.blocks.len() as u64 >= self.buffer {
             return Ok(Pushed::Later);
         }
         // As in sei-tendermint, the parent is only checked against a held
@@ -413,7 +423,8 @@ mod tests {
     fn a_lane_holds_at_most_blocks_per_lane() {
         let a = [1; 32];
         let mut lanes = Lanes::new(a, [(id(&a), 0)]).unwrap();
-        for i in 0..BLOCKS_PER_LANE {
+        lanes.set_buffer(3);
+        for i in 0..3 {
             lanes.produce(payload(i as u8)).unwrap();
         }
         assert!(!lanes.has_capacity());
@@ -426,7 +437,7 @@ mod tests {
         lanes.prune(&ed25519::public(&a), 1, None);
         let next = lanes.produce(payload(0)).unwrap();
         let header = next.msg.unwrap().header.unwrap();
-        assert_eq!(header.block_number, Some(BLOCKS_PER_LANE));
+        assert_eq!(header.block_number, Some(3));
         assert_eq!(header.parent_hash, Some(tip.to_vec()));
     }
 

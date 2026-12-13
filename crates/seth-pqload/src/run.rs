@@ -707,11 +707,12 @@ where
                 }
                 Reply::Missing => Some(Attempt::Uncertain),
                 Reply::Refused(reason)
-                    if attempt == Attempt::Uncertain && reason.contains("bad nonce") =>
+                    if attempt == Attempt::Uncertain
+                        && (reason.contains("bad nonce")
+                            || reason.contains("account limit exceeded")) =>
                 {
-                    // A duplicate signed batch can get a nonce error, not
-                    // "already known". Give the follower time to confirm it
-                    // before making the validator verify the signature again.
+                    // Neither reply rules out acceptance of the first request.
+                    // Allow time for inclusion before verifying the batch again.
                     wait = Duration::from_secs(1);
                     Some(Attempt::Uncertain)
                 }
@@ -773,8 +774,10 @@ fn keep(path: &str, txs: &[Vec<u8>]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| e.to_string())
 }
 
-fn watcher_idle(sending: &AtomicBool, quiet: Instant) -> bool {
-    !sending.load(Relaxed) && quiet.elapsed() > Duration::from_secs(3)
+fn watcher_done(sending: &AtomicBool, available: bool, quiet: Instant, cutoff: Instant) -> bool {
+    !available
+        && !sending.load(Relaxed)
+        && (Instant::now() >= cutoff || quiet.elapsed() > Duration::from_secs(3))
 }
 
 /// Sends `rate` transactions a second for `secs` seconds from `accounts`,
@@ -915,6 +918,7 @@ async fn step(
     let before = net.snapshot().await;
     let start = Instant::now();
     let window = Duration::from_secs(secs);
+    let deadline = start + window + Duration::from_secs(30);
 
     // The follower's blocks from here on, read as they appear.
     let sending = Arc::new(AtomicBool::new(true));
@@ -925,11 +929,11 @@ async fn step(
         tokio::spawn(async move {
             let mut seen = Vec::new();
             let mut quiet = Instant::now();
+            let cutoff = deadline + Duration::from_secs(3);
+            let mut drain_to = None;
             loop {
                 if sending.load(Relaxed) {
                     quiet = Instant::now();
-                } else if start.elapsed() > window + Duration::from_secs(33) {
-                    return seen;
                 }
                 let args = vec![json!(format!("{next:#x}")), json!(false)];
                 let block = call(&net.follower.rpc, "eth_getBlockByNumber", args).await;
@@ -937,10 +941,10 @@ async fn step(
                     Ok(block) if !block.is_null() => block["transactions"].as_array(),
                     _ => None,
                 };
+                if watcher_done(&sending, hashes.is_some(), quiet, cutoff) {
+                    return seen;
+                }
                 let Some(hashes) = hashes else {
-                    if watcher_idle(&sending, quiet) {
-                        return seen;
-                    }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                     continue;
                 };
@@ -956,12 +960,22 @@ async fn step(
                         seen.push((h, now, now.duration_since(start + created[k])));
                     }
                 }
+                // Drain the backlog without chasing a head that advances
+                // faster than the watcher can fetch blocks.
+                if now >= cutoff && !sending.load(Relaxed) && drain_to.is_none() {
+                    let head = head_of(&net.follower).await;
+                    if head >= next {
+                        drain_to = Some(head);
+                    }
+                }
+                if drain_to == Some(next) || index.is_empty() {
+                    return seen;
+                }
                 next += 1;
             }
         })
     };
 
-    let deadline = start + window + Duration::from_secs(30);
     let mut workers = tokio::task::JoinSet::new();
     for ((owner, _), lane) in lanes {
         let (rpc, units, included) = (submitters[owner].clone(), units.clone(), included.clone());
@@ -1094,13 +1108,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slow_follower_reply_is_not_idle_while_sending() {
+    fn watcher_drains_available_blocks_even_after_the_cutoff() {
         let sending = AtomicBool::new(true);
-        let before_call = Instant::now() - Duration::from_secs(4);
-        assert!(!watcher_idle(&sending, before_call));
+        let now = Instant::now();
+        let past = now - Duration::from_secs(4);
+        let future = now + Duration::from_secs(30);
+        assert!(!watcher_done(&sending, false, past, past));
         sending.store(false, Relaxed);
-        assert!(watcher_idle(&sending, before_call));
-        assert!(!watcher_idle(&sending, Instant::now()));
+        assert!(!watcher_done(&sending, true, past, past));
+        assert!(watcher_done(&sending, false, now, past));
+        assert!(watcher_done(&sending, false, past, future));
+        assert!(!watcher_done(&sending, false, now, future));
     }
 
     fn unit(sender: usize, count: usize) -> Unit {
@@ -1206,6 +1224,36 @@ mod tests {
         .await;
         assert_eq!(calls, [vec![0, 1, 2], vec![2]]);
         assert_eq!(result.refused, 5);
+        assert_eq!(result.unresolved(&included), 0);
+    }
+
+    #[tokio::test]
+    async fn capacity_refusal_does_not_disprove_a_lost_submission() {
+        let units = [unit(0, 150)];
+        let included = [AtomicU64::new(0)];
+        let start = Instant::now();
+        let mut attempts = 0;
+        let result = send_in_order(
+            &units,
+            vec![0],
+            &included,
+            start,
+            start + Duration::from_secs(2),
+            |_| {
+                attempts += 1;
+                std::future::ready(match attempts {
+                    1 => vec![Reply::Missing],
+                    2 => {
+                        included[0].store(150, Relaxed);
+                        vec![Reply::Refused("account limit exceeded".into())]
+                    }
+                    _ => vec![Reply::Refused("bad nonce: got 0, want 150".into())],
+                })
+            },
+        )
+        .await;
+        assert_eq!(result.refused, 0);
+        assert_eq!(attempts, 2);
         assert_eq!(result.unresolved(&included), 0);
     }
 

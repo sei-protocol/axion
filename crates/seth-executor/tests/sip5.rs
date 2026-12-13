@@ -1557,6 +1557,60 @@ fn a_cut_orders_authorized_candidates_and_keeps_original_positions() {
 }
 
 #[test]
+fn relays_spend_no_budget_and_take_no_nonce() {
+    let to = address(&classical(3));
+    let keys = [1, 2].map(|i| (classical(i), pq(ML_DSA_65, i)));
+    let transfers = keys
+        .iter()
+        .map(|(owner, key)| pq_transfer(address(owner), key, None, 1, to))
+        .collect::<Vec<_>>();
+    let mut chain = Chain::with(&Sequential, |params| {
+        params.max_auth_bytes_per_block = transfers
+            .iter()
+            .map(|raw| Tx::decode(raw).unwrap().auth_bytes())
+            .sum();
+    });
+    for (owner, key) in &keys {
+        assert_eq!(
+            chain.run(Bind::own(owner, 0, key, chain.height).tx()),
+            Ran::Ok
+        );
+    }
+
+    // Put both relay members ahead of the two transfers that exactly fill
+    // the budget. Each competes with its sender's transfer at the same nonce.
+    let mut raw = Vec::new();
+    for (i, transfer) in transfers.iter().enumerate() {
+        let Tx::Auth(mut tx) = Tx::decode(transfer).unwrap() else {
+            unreachable!()
+        };
+        tx.fees.max_priority_fee_per_gas = 1;
+        tx.relay = Some(tx::Relay {
+            relayer: address(&classical(4)),
+            id: 1,
+            count: 2,
+            index: i as u16,
+            grant: 1,
+        });
+        if i != 0 {
+            tx.pq_signature = Bytes::new();
+        }
+        raw.push(tx.encode());
+    }
+    let alone = plan_cut(&chain, &transfers);
+    assert_eq!(alone.receipts.len(), 2);
+    raw.extend(transfers);
+    let with_relays = plan_cut(&chain, &raw);
+    assert_eq!(with_relays.receipts, alone.receipts);
+    assert_eq!(with_relays.writes, alone.writes);
+    let inactive = Some("relayed transactions are not active");
+    assert_eq!(
+        refused(&raw, &chain.block(raw.clone())),
+        [inactive, inactive, None, None]
+    );
+}
+
+#[test]
 fn a_batch_is_authorized_from_the_height_its_chain_sets() {
     const EARLY: Option<&str> = Some(seth_evm_tx::BEFORE_BATCHES);
     let (owner, key) = (classical(1), pq(ML_DSA_87, 1));

@@ -13,21 +13,21 @@ use std::sync::{Arc, OnceLock};
 use alloy_primitives::{keccak256, map, Address, Bloom, Bytes, B256, U256};
 use rayon::prelude::*;
 use revm::state::Bytecode;
-use seth_engine::{
-    effective_gas_price, AccountChange, Engine, Env, Natives, Outcome, Overlay, PreState,
-    Sequential,
-};
 #[cfg(feature = "pq")]
-use seth_engine::{pq::Registry, EngineError};
+use seth_engine::pq::Registry;
+use seth_engine::{
+    effective_gas_price, AccountChange, Engine, EngineOutput, Env, Natives, Outcome, Overlay,
+    PreState, Sequential,
+};
 use seth_evm_tx::{check_chain_id, decode_with, TxError};
 use seth_lthash::LtHash;
-#[cfg(feature = "pq")]
-use seth_sip5::state::Params;
 #[cfg(feature = "pq")]
 pub use seth_sip5::REGISTRY;
 use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
 use seth_types::{BlockContext, OrderedBlock};
 
+#[cfg(feature = "pq")]
+mod authorization;
 mod cut;
 
 pub use revm::state::AccountInfo;
@@ -1199,129 +1199,6 @@ pub fn admit_decoded(
     Ok(tx)
 }
 
-/// Why SIP-5 refuses each of `txs` in the block at `env`, `None` for one it
-/// permits; empty when it permits all. Every signature is checked against
-/// the registry as `state` has it when the block begins, so the checks run
-/// in parallel and a binding takes effect in the block after the one that
-/// writes it. The registry itself checks a `SetPQKeyTx` or
-/// `CreatePQAccountTx` again as it runs.
-///
-/// `MaxPQAuthBytesPerBlock` bounds the signature bytes the block verifies,
-/// whether or not they verify: a refusal that verified nothing uses none.
-#[cfg(feature = "pq")]
-fn unauthorized(
-    env: &Env,
-    txs: &[DecodedTx],
-    state: &dyn PreState,
-    h_batch: Option<u64>,
-    ordered: bool,
-) -> Result<Authorization, EngineError> {
-    let slot = |slot| state.storage(REGISTRY, slot);
-    let params = Params::read(slot).map_err(EngineError::State)?;
-    if params == Params::inactive() && txs.iter().all(|tx| tx.pq.is_none()) {
-        return Ok(Authorization::default());
-    }
-    // Each leader names its own members. A follower has no signature or
-    // proof field, so its signing hash identifies its entire envelope.
-    let followers =
-        seth_evm_tx::Followers::new(txs, &params, env.number, slot).map_err(EngineError::State)?;
-    let mut units = Vec::with_capacity(txs.len());
-    for (i, tx) in txs.iter().enumerate() {
-        let Some(lead) = seth_evm_tx::batch_member(tx) else {
-            units.push(vec![i]);
-            continue;
-        };
-        if !lead.leads() {
-            continue;
-        }
-        let mut unit = vec![i];
-        for j in followers.indices(lead) {
-            if ordered && j <= unit[unit.len() - 1] {
-                break;
-            }
-            unit.push(j);
-        }
-        units.push(unit);
-    }
-    // Three passes, so that a unit's signatures are verified only once its
-    // bytes are counted, and the bytes of a failed signature stay counted:
-    // what verifies no signature, in parallel; the budget, in block order;
-    // the signatures of what fits, in parallel.
-    let members: Vec<Vec<&DecodedTx>> = units
-        .iter()
-        .map(|unit| unit.iter().map(|&i| &txs[i]).collect())
-        .collect();
-    let batches = seth_evm_tx::batches_at(h_batch, env.number);
-    let checks: Vec<_> = members
-        .par_iter()
-        .map(|members| {
-            if seth_evm_tx::batch_of(members[0]).is_some() && !batches {
-                return Ok(Err(seth_evm_tx::BEFORE_BATCHES));
-            }
-            let first = members[0];
-            if first.pq.is_some() {
-                let sender = state.account_without_code(Address::from(first.sender))?;
-                if first.nonce() < sender.map_or(0, |account| account.nonce) {
-                    return Ok(Err("transaction below its sender's nonce"));
-                }
-            }
-            if seth_evm_tx::batch_len(members) != members.len() {
-                return seth_evm_tx::check(first, &params, env.number, slot);
-            }
-            followers.check(members, &params, env.number, slot)
-        })
-        .collect();
-    let mut budget = params.max_auth_bytes_per_block;
-    let mut fits = Vec::with_capacity(units.len());
-    // Several leaders can name one follower, which is debited once. Its
-    // bytes, never zero, are saved so later leaders subtract them.
-    let mut debited = vec![0; txs.len()];
-    for (check, unit) in checks.into_iter().zip(&units) {
-        fits.push(check.map_err(EngineError::State)?.and_then(|checked| {
-            let followers = &unit[1..];
-            let paid: u64 = followers.iter().map(|&i| debited[i]).sum();
-            let cost = checked.auth_bytes() - paid;
-            if cost > budget {
-                return Err("MaxPQAuthBytesPerBlock reached");
-            }
-            budget -= cost;
-            for &i in followers {
-                if debited[i] == 0 {
-                    debited[i] = txs[i]
-                        .pq
-                        .as_ref()
-                        .expect("checked batch member")
-                        .auth_bytes();
-                }
-            }
-            Ok(checked)
-        }));
-    }
-    let verdicts: Vec<_> = fits
-        .par_iter()
-        .map(|fit| match fit {
-            Ok(checked) => checked.verify(&params, env.number, slot).map(Result::err),
-            Err(why) => Ok(Some(*why)),
-        })
-        .collect();
-    let mut refused = vec![Some("batched transaction outside its whole batch"); txs.len()];
-    let mut whole = Vec::new();
-    for (verdict, unit) in verdicts.into_iter().zip(units) {
-        let why = verdict.map_err(EngineError::State)?;
-        for &i in &unit {
-            // Several leaders may name the same follower. A successful
-            // authorization is sufficient, regardless of their order.
-            if refused[i].is_some() {
-                refused[i] = why;
-            }
-        }
-        if !ordered && why.is_none() && unit.len() > 1 {
-            whole.push(unit);
-        }
-    }
-    Ok(Authorization { refused, whole })
-}
-
 /// SIP-5 authorization of a block's transactions.
 #[derive(Default)]
 struct Authorization {
@@ -1392,6 +1269,32 @@ impl Input<'_> {
             Self::Cut(cut) => &cut.txs,
         }
     }
+
+    /// Save refusals before ordering removes those transactions from the cut.
+    /// Already ordered input keeps its original slots through execution.
+    fn order(
+        &mut self,
+        state: View<'_>,
+        base_fee: U256,
+        auth: &mut Authorization,
+    ) -> Result<Vec<Rejected>, BlockError> {
+        let mut denied = Vec::new();
+        if let Input::Cut(cut) = self {
+            for (tx, reason) in cut.txs.iter().zip(&auth.refused) {
+                if let Some(why) = reason {
+                    denied.push(Rejected {
+                        hash: tx.hash,
+                        sender: tx.sender,
+                        nonce: tx.nonce(),
+                        gas_limit: tx.gas_limit(),
+                        refusal: Refusal::Unauthorized(why),
+                    });
+                }
+            }
+            cut.order(state, base_fee, auth)?;
+        }
+        Ok(denied)
+    }
 }
 
 #[cfg(not(feature = "pq"))]
@@ -1421,44 +1324,12 @@ fn plan_input(
     mut input: Input<'_>,
     chain: &ChainSpec,
 ) -> Result<Planned, BlockError> {
-    if context.gas_limit == 0 {
-        return Err(BlockError::ZeroGasLimit);
-    }
-    let env = Env {
-        chain_id: chain.chain_id,
-        spec: chain.spec,
-        number: context.number,
-        timestamp: context.timestamp,
-        time_nanos: context.time_nanos,
-        gas_limit: context.gas_limit,
-        coinbase: Address::from(context.coinbase),
-        base_fee: U256::from_be_slice(&context.base_fee),
-        prevrandao: B256::from(context.prevrandao),
-        parent_hash: B256::from(context.parent_hash),
-        epoch: context.epoch,
-        closing_epoch: context.closing_epoch,
-    };
+    let env = environment(context, chain)?;
     let pre = WithAbsent { state, absent };
     #[cfg(not(feature = "pq"))]
     require_classical_state(state)?;
-    // A chain that never wrote the registry's parameters has no registry.
     #[cfg(feature = "pq")]
-    let params = Params::read(|slot| pre.storage(REGISTRY, slot));
-    #[cfg(feature = "pq")]
-    let active =
-        params.map_err(|e| BlockError::Engine(EngineError::State(e)))? != Params::inactive();
-    // Until SIP-5 is active its transactions are of no type the chain has.
-    #[cfg(feature = "pq")]
-    if let Some((index, tx)) = input
-        .txs()
-        .iter()
-        .enumerate()
-        .find(|(_, tx)| tx.pq.is_some())
-    {
-        if !active {
-            return Err(unsupported_type(index, tx));
-        }
-    }
+    let active = authorization::active(&pre, input.txs())?;
     #[cfg(feature = "pq")]
     let natives: &dyn Natives = &Registry::new(natives, active);
     let begun = seth_engine::begin_block(&env, &pre, natives).map_err(BlockError::Engine)?;
@@ -1467,65 +1338,12 @@ fn plan_input(
         changes: &begun,
     };
     #[cfg(feature = "pq")]
-    if let Input::Cut(cut) = &mut input {
-        if active {
-            cut.candidates(env.base_fee);
-        }
-    }
-    #[cfg(feature = "pq")]
-    let mut auth = unauthorized(
-        &env,
-        input.txs(),
-        &start,
-        chain.h_batch,
-        matches!(input, Input::Ordered(_)),
-    )
-    .map_err(BlockError::Engine)?;
+    let mut auth = authorization::authorize(&mut input, &env, &start, chain.h_batch, active)?;
     #[cfg(not(feature = "pq"))]
     let mut auth = Authorization::default();
-    let mut denied = Vec::new();
-    if let Input::Cut(cut) = &mut input {
-        for (tx, reason) in cut.txs.iter().zip(&auth.refused) {
-            if let Some(why) = reason {
-                denied.push(Rejected {
-                    hash: tx.hash,
-                    sender: tx.sender,
-                    nonce: tx.nonce(),
-                    gas_limit: tx.gas_limit(),
-                    refusal: Refusal::Unauthorized(why),
-                });
-            }
-        }
-        cut.order(state, env.base_fee, &mut auth)?;
-    }
+    let denied = input.order(state, env.base_fee, &mut auth)?;
     let decoded = input.txs();
-    let refused = auth.refused;
-    let mut output = if refused.iter().all(Option::is_none) {
-        engine.execute(&env, decoded, &start, natives)
-    } else {
-        // The engines run only what SIP-5 permits. A refusal is the rare
-        // case, so it alone pays for copying the rest.
-        let permitted: Vec<DecodedTx> = decoded
-            .iter()
-            .zip(&refused)
-            .filter(|(_, refused)| refused.is_none())
-            .map(|(tx, _)| tx.clone())
-            .collect();
-        engine
-            .execute(&env, &permitted, &start, natives)
-            .map(|mut output| {
-                let mut ran = std::mem::take(&mut output.outcomes).into_iter();
-                output.outcomes = refused
-                    .iter()
-                    .filter_map(|refused| match refused {
-                        Some(why) => Some(Outcome::Rejected(Refusal::Unauthorized(why))),
-                        None => ran.next(),
-                    })
-                    .collect();
-                output
-            })
-    }
-    .map_err(BlockError::Engine)?;
+    let mut output = execute_authorized(engine, &env, decoded, &start, natives, &auth.refused)?;
     let changes = seth_engine::merge(begun, std::mem::take(&mut output.changes));
     let over = Overlay {
         base: &pre,
@@ -1538,6 +1356,75 @@ fn plan_input(
     }
     let ended = seth_engine::end_block(&env, &over, natives, &[]).map_err(BlockError::Engine)?;
     output.changes = seth_engine::merge(changes, ended);
+    build_plan(state, absent, env.base_fee, decoded, output, denied)
+}
+
+fn environment(context: &BlockContext, chain: &ChainSpec) -> Result<Env, BlockError> {
+    if context.gas_limit == 0 {
+        return Err(BlockError::ZeroGasLimit);
+    }
+    Ok(Env {
+        chain_id: chain.chain_id,
+        spec: chain.spec,
+        number: context.number,
+        timestamp: context.timestamp,
+        time_nanos: context.time_nanos,
+        gas_limit: context.gas_limit,
+        coinbase: Address::from(context.coinbase),
+        base_fee: U256::from_be_slice(&context.base_fee),
+        prevrandao: B256::from(context.prevrandao),
+        parent_hash: B256::from(context.parent_hash),
+        epoch: context.epoch,
+        closing_epoch: context.closing_epoch,
+    })
+}
+
+fn execute_authorized(
+    engine: &dyn Engine,
+    env: &Env,
+    decoded: &[DecodedTx],
+    start: &dyn PreState,
+    natives: &dyn Natives,
+    refused: &[Option<&'static str>],
+) -> Result<EngineOutput, BlockError> {
+    if refused.iter().all(Option::is_none) {
+        engine.execute(env, decoded, start, natives)
+    } else {
+        // The engines run only what SIP-5 permits. A refusal is the rare
+        // case, so it alone pays for copying the rest.
+        let permitted: Vec<DecodedTx> = decoded
+            .iter()
+            .zip(refused)
+            .filter(|(_, refused)| refused.is_none())
+            .map(|(tx, _)| tx.clone())
+            .collect();
+        engine
+            .execute(env, &permitted, start, natives)
+            .map(|mut output| {
+                let mut ran = std::mem::take(&mut output.outcomes).into_iter();
+                output.outcomes = refused
+                    .iter()
+                    .filter_map(|refused| match refused {
+                        Some(why) => Some(Outcome::Rejected(Refusal::Unauthorized(why))),
+                        None => ran.next(),
+                    })
+                    .collect();
+                output
+            })
+    }
+    .map_err(BlockError::Engine)
+}
+
+/// Outcomes include refusals. Receipt indices count executed transactions,
+/// while positions refer to the ordered input including refusals.
+fn build_plan(
+    state: View<'_>,
+    absent: &Absent,
+    base_fee: U256,
+    decoded: &[DecodedTx],
+    output: EngineOutput,
+    mut denied: Vec<Rejected>,
+) -> Result<Planned, BlockError> {
     let cumulative_gas = output
         .outcomes
         .iter()
@@ -1558,11 +1445,9 @@ fn plan_input(
             Outcome::Rejected(_) => None,
         })
         .collect();
-    // A rejected transaction is left out of the block, so the transaction
-    // index counts only the executed ones.
     let to_receipt = |(index, &(position, result)): (usize, &(usize, _))| {
         let tx = &decoded[position];
-        let effective = effective_gas_price(tx, env.base_fee);
+        let effective = effective_gas_price(tx, base_fee);
         receipt(
             tx,
             index as u64,

@@ -248,25 +248,7 @@ fn plan_on(
     let scheduled = scheduled_base_fees(state)?;
     let rules = Rules::on(state).map_err(|e| internal(e.to_string()))?;
     let base_fee = scheduled[1];
-    let context = BlockContext {
-        number: block.height,
-        timestamp: block.timestamp,
-        time_nanos: block.time_nanos,
-        gas_limit: network.gas_limit,
-        chain_id: network.evm.chain_id,
-        coinbase: FEE_COLLECTOR,
-        base_fee: base_fee.to_be_bytes(),
-        prevrandao: block.prevrandao,
-        parent_hash: *parent_hash,
-        epoch: network
-            .epochs
-            .as_ref()
-            .and_then(|e| e.epoch_of(block.height)),
-        closing_epoch: network
-            .epochs
-            .as_ref()
-            .and_then(|e| e.closing_epoch(block.height)),
-    };
+    let context = block_context(network, &block, parent_hash, base_fee);
     let absent = network
         .missing_account_balance
         .map(AccountInfo::from_balance);
@@ -283,6 +265,7 @@ fn plan_on(
     } else {
         network.natives()
     };
+    // The cut still contains nonce conflicts. Authorization must precede ordering.
     let (planned, removed) = plan_cut(
         engine,
         natives,
@@ -294,6 +277,7 @@ fn plan_on(
     )
     .map_err(ExecuteError::Invalid)?;
     let base_fees = rules.schedule(&scheduled, planned.gas_used, network.gas_limit);
+    // Stage writes for the next road to read while this one is being hashed.
     let (legacy, staged) = rayon::join(
         || {
             legacy_hash(
@@ -307,42 +291,8 @@ fn plan_on(
         },
         || state.stage(block.height, &[("evm", &planned.writes)]),
     );
-    let mut misc = vec![
-        Write {
-            key: CHAIN_ID_KEY.to_vec(),
-            value: Some(network.evm.chain_id.to_be_bytes().to_vec()),
-        },
-        Write {
-            key: CURSOR_KEY.to_vec(),
-            value: Some(cursor_value(
-                block.height,
-                &legacy,
-                &block.hash,
-                network.gas_limit,
-                &base_fees,
-            )),
-        },
-    ];
-    if let Some(alloc) = network.alloc.as_ref().filter(|a| a.height == block.height) {
-        misc.push(Write {
-            key: GENESIS_ALLOC_KEY.to_vec(),
-            value: Some(alloc.digest().to_vec()),
-        });
-    }
-    let epochs: Vec<Write> = match &network.epochs {
-        Some(params) => params
-            .row_on(state, block.height, |slot| {
-                staking_storage_after(state, &planned.writes, slot)
-            })
-            .map_err(|e| internal(e.to_string()))?
-            .map(|row| Write {
-                key: EPOCH_KEY.to_vec(),
-                value: Some(row),
-            })
-            .into_iter()
-            .collect(),
-        None => Vec::new(),
-    };
+    let misc = cursor_writes(network, &block, &legacy, &base_fees);
+    let epochs = epoch_writes(network, state, block.height, &planned.writes)?;
     let pending = staged
         .and_then(|staged| {
             state.stage_onto(
@@ -360,6 +310,87 @@ fn plan_on(
         base_fees,
         pending,
         removed,
+    })
+}
+
+fn block_context(
+    network: &Network,
+    block: &Block,
+    parent_hash: &Hash,
+    base_fee: U256,
+) -> BlockContext {
+    BlockContext {
+        number: block.height,
+        timestamp: block.timestamp,
+        time_nanos: block.time_nanos,
+        gas_limit: network.gas_limit,
+        chain_id: network.evm.chain_id,
+        coinbase: FEE_COLLECTOR,
+        base_fee: base_fee.to_be_bytes(),
+        prevrandao: block.prevrandao,
+        parent_hash: *parent_hash,
+        epoch: network
+            .epochs
+            .as_ref()
+            .and_then(|e| e.epoch_of(block.height)),
+        closing_epoch: network
+            .epochs
+            .as_ref()
+            .and_then(|e| e.closing_epoch(block.height)),
+    }
+}
+
+fn cursor_writes(
+    network: &Network,
+    block: &Block,
+    legacy: &Hash,
+    base_fees: &[U256],
+) -> Vec<Write> {
+    let mut misc = vec![
+        Write {
+            key: CHAIN_ID_KEY.to_vec(),
+            value: Some(network.evm.chain_id.to_be_bytes().to_vec()),
+        },
+        Write {
+            key: CURSOR_KEY.to_vec(),
+            value: Some(cursor_value(
+                block.height,
+                legacy,
+                &block.hash,
+                network.gas_limit,
+                base_fees,
+            )),
+        },
+    ];
+    if let Some(alloc) = network.alloc.as_ref().filter(|a| a.height == block.height) {
+        misc.push(Write {
+            key: GENESIS_ALLOC_KEY.to_vec(),
+            value: Some(alloc.digest().to_vec()),
+        });
+    }
+    misc
+}
+
+/// The new committee depends on staking changes made by this very block.
+fn epoch_writes(
+    network: &Network,
+    state: View<'_>,
+    height: u64,
+    writes: &[Write],
+) -> Result<Vec<Write>, ExecuteError> {
+    Ok(match &network.epochs {
+        Some(params) => params
+            .row_on(state, height, |slot| {
+                staking_storage_after(state, writes, slot)
+            })
+            .map_err(|e| internal(e.to_string()))?
+            .map(|row| Write {
+                key: EPOCH_KEY.to_vec(),
+                value: Some(row),
+            })
+            .into_iter()
+            .collect(),
+        None => Vec::new(),
     })
 }
 

@@ -533,9 +533,13 @@ fn decodes_a_known_sender_without_recovering_it() {
 }
 
 fn signed_transfer() -> (Vec<u8>, [u8; 20]) {
+    transfer_at(0)
+}
+
+fn transfer_at(nonce: u64) -> (Vec<u8>, [u8; 20]) {
     sign(TxEip1559 {
         chain_id: 713_715,
-        nonce: 0,
+        nonce,
         max_priority_fee_per_gas: 1,
         max_fee_per_gas: 10,
         gas_limit: 21_000,
@@ -893,6 +897,33 @@ fn a_stale_transaction_over_the_block_gas_is_refused_for_gas() {
     let output = execute_block(&mut state, &block, &chain).expect("rejection");
     assert!(output.receipts.is_empty());
     assert_eq!(output.rejected[0].refusal, Refusal::GasLimitReached);
+}
+
+#[test]
+fn receipt_indices_skip_rejections_but_input_positions_do_not() {
+    let (first, sender) = transfer_at(0);
+    let (second, _) = transfer_at(1);
+    let mut state =
+        FlatState::with_account(0, sender, U256::from(1_000_000u64), 0, Vec::new(), []).unwrap();
+    let chain = ChainSpec {
+        chain_id: 713_715,
+        spec: SpecId::AMSTERDAM,
+        h_batch: Some(0),
+    };
+    let output = execute_block(
+        &mut state,
+        &block(vec![first.clone(), first, second]),
+        &chain,
+    )
+    .unwrap();
+    assert_eq!(output.txs, [0, 2]);
+    assert_eq!(output.rejected.len(), 1);
+    assert_eq!(output.receipts.len(), 2);
+    let (a, b) = (&output.receipts[0], &output.receipts[1]);
+    assert_eq!((a.tx_index, b.tx_index), (0, 1));
+    assert_eq!(a.cumulative_gas_used, a.gas_used);
+    assert_eq!(b.cumulative_gas_used, a.gas_used + b.gas_used);
+    assert_eq!(output.gas_used, b.cumulative_gas_used);
 }
 
 #[test]

@@ -1,14 +1,13 @@
-//! Drives one workload against a running network at stepped open-loop
-//! rates. Each step signs its transactions first, then sends them on a
-//! fixed schedule whatever the chain answers, and watches the follower's
-//! blocks for them.
+//! Drives one workload against a running network at stepped target
+//! rates. Each step signs its transactions first, then paces each sender
+//! against the transactions already seen in the follower's blocks.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, Bytes, TxKind, B256};
@@ -19,32 +18,33 @@ use rayon::prelude::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::{auth, flag, net, tx_hash, Account, Auth, Call};
+use crate::{auth, flag, net, submit, tx_hash, Account, Auth, Call};
 
 const ERC20: &str = include_str!("../contracts/erc20.hex");
 const CLOB: &str = include_str!("../contracts/clob.hex");
-/// The most transactions one batch request carries.
+/// Target request size. An indivisible signed batch may be larger.
 const BATCH: usize = 200;
 /// The most bytes of transactions one batch request carries: their hex is
 /// under the server's 5 MiB body limit.
 const BATCH_BYTES: usize = 2 << 20;
-const TICK: Duration = Duration::from_millis(20);
+const WORKERS: usize = 16;
+const MAX_SENDER_PENDING: u64 = 900;
+const PACING_WAIT: Duration = Duration::from_millis(20);
 /// The kernel's clock ticks a second, in which `/proc` counts CPU time.
 const CLK_TCK: f64 = 100.0;
 
 struct Node {
     name: String,
     metrics: u16,
+    port: u16,
     rpc: HttpClient,
 }
 
-fn client(port: u16) -> Result<HttpClient, String> {
+pub(super) fn http() -> HttpClientBuilder {
     HttpClientBuilder::default()
         .max_request_size(16 << 20)
         .max_response_size(64 << 20)
         .request_timeout(Duration::from_secs(30))
-        .build(format!("http://127.0.0.1:{port}"))
-        .map_err(|e| e.to_string())
 }
 
 async fn call(rpc: &HttpClient, method: &str, args: Vec<Value>) -> Result<Value, String> {
@@ -166,10 +166,14 @@ impl Net {
                 return Err(format!("nodes.tsv: {row}"));
             };
             let port = |p: &str| p.parse::<u16>().map_err(|_| format!("nodes.tsv: {row}"));
+            let rpc = port(rpc)?;
             all.push(Node {
                 name: name.into(),
                 metrics: port(metrics)?,
-                rpc: client(port(rpc)?)?,
+                port: rpc,
+                rpc: http()
+                    .build(format!("http://127.0.0.1:{rpc}"))
+                    .map_err(|e| e.to_string())?,
             });
         }
         let follower = all.pop().ok_or("nodes.tsv is empty")?;
@@ -501,12 +505,244 @@ struct Mix {
 /// What one `eth_sendRawTransaction` carries: a transaction, or one
 /// sender's batch.
 struct Unit {
+    sender: usize,
+    nonce: u64,
+    bytes: usize,
     /// The validator whose lane sequences the sender.
     owner: usize,
     /// When it is sent, after the step's start.
     due: Duration,
     /// Its transactions, by their place in the step.
     txs: Vec<usize>,
+}
+
+#[derive(Clone)]
+enum Reply {
+    Accepted,
+    Refused(String),
+    Missing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    New,
+    Refused,
+    Uncertain,
+}
+
+#[derive(Default)]
+struct Pending {
+    accepted: u64,
+    retry: Option<Instant>,
+    queue: VecDeque<(usize, Attempt)>,
+}
+
+impl Pending {
+    // Each step starts with unused accounts. Inclusions therefore confirm
+    // a prefix of this sender's nonces, even if an RPC response was lost.
+    fn reconcile(&mut self, units: &[Unit], seen: u64) {
+        while let Some(&(i, Attempt::Uncertain)) = self.queue.front() {
+            let count = units[i].txs.len() as u64;
+            if seen < units[i].nonce + count {
+                break;
+            }
+            self.accepted += count;
+            self.retry = None;
+            self.queue.pop_front();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Submissions {
+    unsubmitted: usize,
+    uncertain: Vec<(usize, std::ops::Range<u64>)>,
+    refused: usize,
+    reasons: Vec<String>,
+}
+
+impl Submissions {
+    fn finish_queue(&mut self, units: &[Unit], sender: usize, account: Pending) {
+        let mut capped = 0;
+        for (i, state) in account.queue {
+            let count = units[i].txs.len();
+            match state {
+                Attempt::New => self.unsubmitted += count,
+                Attempt::Refused => capped += count,
+                Attempt::Uncertain => {
+                    let first = units[i].nonce;
+                    self.uncertain.push((sender, first..first + count as u64));
+                }
+            }
+        }
+        if capped > 0 {
+            self.refuse(
+                capped,
+                "RPC refused pending work at the account limit".into(),
+            );
+        }
+    }
+
+    fn refuse(&mut self, count: usize, reason: String) {
+        self.refused += count;
+        if self.reasons.len() < 5 && !self.reasons.contains(&reason) {
+            self.reasons.push(reason);
+        }
+    }
+
+    fn unresolved(&self, included: &[AtomicU64]) -> u64 {
+        self.uncertain
+            .iter()
+            .map(|(sender, range)| {
+                let seen = included[*sender].load(Relaxed);
+                range.end.saturating_sub(seen.max(range.start))
+            })
+            .sum()
+    }
+}
+
+/// A sender belongs to one worker, with one RPC in flight at a time.
+/// Rotate through ready senders so a full account delays only its own queue.
+async fn send_in_order<F, Fut>(
+    units: &[Unit],
+    order: Vec<usize>,
+    included: &[AtomicU64],
+    start: Instant,
+    deadline: Instant,
+    mut send: F,
+) -> Submissions
+where
+    F: FnMut(&[usize]) -> Fut,
+    Fut: std::future::Future<Output = Vec<Reply>>,
+{
+    let mut due = order.into_iter().peekable();
+    let mut pending = HashMap::<usize, Pending>::new();
+    let mut ready = VecDeque::new();
+    let mut result = Submissions::default();
+    while due.peek().is_some() || !ready.is_empty() {
+        let now = Instant::now();
+        if now >= deadline {
+            result.unsubmitted = due.map(|i| units[i].txs.len()).sum();
+            for (sender, account) in pending {
+                result.finish_queue(units, sender, account);
+            }
+            break;
+        }
+        while let Some(i) = due.next_if(|i| units[*i].due <= now - start) {
+            let sender = units[i].sender;
+            let account = pending.entry(sender).or_default();
+            if account.queue.is_empty() {
+                ready.push_back(sender);
+            }
+            account.queue.push_back((i, Attempt::New));
+        }
+
+        let mut batch = Vec::new();
+        let (mut size, mut bytes) = (0, 0);
+        'senders: for _ in 0..ready.len() {
+            let sender = ready.pop_front().unwrap();
+            let account = pending.get_mut(&sender).unwrap();
+            let seen = included[sender].load(Relaxed);
+            account.reconcile(units, seen);
+            let mut selected = 0;
+            if account.retry.is_none_or(|until| until <= now) {
+                account.retry = None;
+                let mut outstanding = account.accepted.saturating_sub(seen);
+                for &(i, attempt) in &account.queue {
+                    let unit = &units[i];
+                    let count = unit.txs.len();
+                    if outstanding + count as u64 > MAX_SENDER_PENDING {
+                        break;
+                    }
+                    if size > 0 && (size + count > BATCH || bytes + unit.bytes > BATCH_BYTES) {
+                        if selected == 0 {
+                            ready.push_front(sender);
+                            break 'senders;
+                        }
+                        break;
+                    }
+                    selected += 1;
+                    outstanding += count as u64;
+                    size += count;
+                    bytes += unit.bytes;
+                    batch.push(i);
+                    // Never send new nonces past an uncertain prefix. Retry
+                    // its first unit alone until acknowledged or included.
+                    if attempt == Attempt::Uncertain {
+                        break;
+                    }
+                }
+            }
+            if selected < account.queue.len() {
+                ready.push_back(sender);
+            }
+            if size >= BATCH || bytes >= BATCH_BYTES {
+                break;
+            }
+        }
+        if batch.is_empty() {
+            tokio::time::sleep(PACING_WAIT).await;
+            continue;
+        }
+        let response = tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            send(&batch),
+        )
+        .await;
+        let mut answers = response.unwrap_or_default().into_iter();
+        let now = Instant::now();
+        let mut retry = Vec::new();
+        for i in batch {
+            let unit = &units[i];
+            let account = pending.get_mut(&unit.sender).unwrap();
+            let (_, attempt) = account.queue.pop_front().unwrap();
+            let mut wait = PACING_WAIT;
+            let next = match answers.next().unwrap_or(Reply::Missing) {
+                Reply::Accepted => None,
+                Reply::Refused(reason)
+                    if attempt == Attempt::Uncertain && reason == "already known" =>
+                {
+                    None
+                }
+                Reply::Missing => Some(Attempt::Uncertain),
+                Reply::Refused(reason)
+                    if attempt == Attempt::Uncertain
+                        && (reason.contains("bad nonce")
+                            || reason.contains("account limit exceeded")) =>
+                {
+                    // Neither reply rules out acceptance of the first request.
+                    // Allow time for inclusion before verifying the batch again.
+                    wait = Duration::from_secs(1);
+                    Some(Attempt::Uncertain)
+                }
+                Reply::Refused(reason)
+                    if reason.contains("account limit exceeded")
+                        || (account.retry.is_some() && reason.contains("bad nonce")) =>
+                {
+                    Some(Attempt::Refused)
+                }
+                Reply::Refused(reason) => {
+                    result.refuse(unit.txs.len(), reason);
+                    continue;
+                }
+            };
+            if let Some(state) = next {
+                account.retry = Some(now + wait);
+                retry.push((i, state));
+            } else {
+                account.accepted += unit.txs.len() as u64;
+            }
+        }
+        for (i, state) in retry.into_iter().rev() {
+            let sender = units[i].sender;
+            let account = pending.get_mut(&sender).unwrap();
+            if account.queue.is_empty() {
+                ready.push_back(sender);
+            }
+            account.queue.push_front((i, state));
+        }
+    }
+    result
 }
 
 /// The transactions kept in the file at `path`, each behind its length;
@@ -535,6 +771,12 @@ fn keep(path: &str, txs: &[Vec<u8>]) -> Result<(), String> {
         bytes.extend(tx);
     }
     std::fs::write(path, bytes).map_err(|e| e.to_string())
+}
+
+fn watcher_done(sending: &AtomicBool, available: bool, quiet: Instant, cutoff: Instant) -> bool {
+    !available
+        && !sending.load(Relaxed)
+        && (Instant::now() >= cutoff || quiet.elapsed() > Duration::from_secs(3))
 }
 
 /// Sends `rate` transactions a second for `secs` seconds from `accounts`,
@@ -606,6 +848,9 @@ async fn step(
             None => {
                 open.insert(sender, units.len());
                 units.push(Unit {
+                    sender,
+                    nonce: who[k].1,
+                    bytes: 0,
                     owner: net.owner(senders[sender].address),
                     due,
                     txs: vec![k],
@@ -636,7 +881,11 @@ async fn step(
     let tx_bytes = signed.iter().map(Vec::len).sum::<usize>() / total.max(1);
     let signatures = units.len();
     let mut index: HashMap<B256, usize> = HashMap::with_capacity(total);
-    for (unit, raw) in units.iter().zip(&signed) {
+    for (unit, raw) in units.iter_mut().zip(&signed) {
+        if raw.len() > BATCH_BYTES {
+            return Err("signed batch exceeds the RPC request size limit".into());
+        }
+        unit.bytes = raw.len();
         let raws = seth_sip5::tx::decode_batch(raw).unwrap_or_else(|| vec![raw.clone()]);
         if raws.len() != unit.txs.len() {
             return Err("the kept transactions are another step's".into());
@@ -651,34 +900,50 @@ async fn step(
     order.sort_by_key(|i| units[*i].due);
     let units = Arc::new((units, signed));
 
-    let refused = Arc::new(AtomicU64::new(0));
-    let refusals = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut lanes = HashMap::<_, Vec<_>>::new();
+    for i in order {
+        let unit = &units.0[i];
+        lanes
+            .entry((unit.owner, unit.sender % WORKERS))
+            .or_default()
+            .push(i);
+    }
+    let included = Arc::new((0..n).map(|_| AtomicU64::new(0)).collect::<Vec<_>>());
+    let submitters = net
+        .validators
+        .iter()
+        .map(|v| submit::client(v.port))
+        .collect::<Result<Vec<_>, _>>()?;
     let before = net.snapshot().await;
     let start = Instant::now();
     let window = Duration::from_secs(secs);
+    let deadline = start + window + Duration::from_secs(30);
 
     // The follower's blocks from here on, read as they appear.
-    let sending = Arc::new(AtomicU64::new(1));
+    let sending = Arc::new(AtomicBool::new(true));
     let watcher = {
         let (net, sending) = (net.clone(), sending.clone());
+        let included = included.clone();
         let mut next = before.heads.1 + 1;
         tokio::spawn(async move {
-            // The hash of each transaction seen, and when.
-            let mut seen: Vec<(B256, Instant)> = Vec::new();
+            let mut seen = Vec::new();
             let mut quiet = Instant::now();
+            let cutoff = deadline + Duration::from_secs(3);
+            let mut drain_to = None;
             loop {
+                if sending.load(Relaxed) {
+                    quiet = Instant::now();
+                }
                 let args = vec![json!(format!("{next:#x}")), json!(false)];
                 let block = call(&net.follower.rpc, "eth_getBlockByNumber", args).await;
                 let hashes = match &block {
                     Ok(block) if !block.is_null() => block["transactions"].as_array(),
                     _ => None,
                 };
+                if watcher_done(&sending, hashes.is_some(), quiet, cutoff) {
+                    return seen;
+                }
                 let Some(hashes) = hashes else {
-                    let idle = quiet.elapsed() > Duration::from_secs(3);
-                    let late = start.elapsed() > window + Duration::from_secs(30);
-                    if sending.load(Relaxed) == 0 && (idle || late) {
-                        return seen;
-                    }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                     continue;
                 };
@@ -687,103 +952,85 @@ async fn step(
                     quiet = now;
                 }
                 let hash = |h: &Value| h.as_str().and_then(|h| h.parse::<B256>().ok());
-                seen.extend(hashes.iter().filter_map(hash).map(|h| (h, now)));
+                for h in hashes.iter().filter_map(hash) {
+                    if let Some(k) = index.remove(&h) {
+                        included[who[k].0].fetch_add(1, Relaxed);
+                        // Measure from creation, before signing or waiting for capacity.
+                        seen.push((h, now, now.duration_since(start + created[k])));
+                    }
+                }
+                // Drain the backlog without chasing a head that advances
+                // faster than the watcher can fetch blocks.
+                if now >= cutoff && !sending.load(Relaxed) && drain_to.is_none() {
+                    let head = head_of(&net.follower).await;
+                    if head >= next {
+                        drain_to = Some(head);
+                    }
+                }
+                if drain_to == Some(next) || index.is_empty() {
+                    return seen;
+                }
                 next += 1;
             }
         })
     };
 
-    // A transaction's latency runs from when its sender has it, which for
-    // one of a batch is before the batch is signed and sent.
-    let sent_at: Vec<Instant> = created.iter().map(|at| start + *at).collect();
-    let mut sent = 0;
-    while sent < order.len() {
-        tokio::time::sleep(TICK).await;
-        let now = start.elapsed();
-        let mut lanes: HashMap<usize, Vec<usize>> = HashMap::new();
-        while sent < order.len() && units.0[order[sent]].due <= now {
-            lanes
-                .entry(units.0[order[sent]].owner)
-                .or_default()
-                .push(order[sent]);
-            sent += 1;
-        }
-        for (owner, lane) in lanes {
-            // Requests of at most `BATCH` transactions' worth and
-            // `BATCH_BYTES`.
-            let mut requests = vec![Vec::new()];
-            let (mut txs, mut bytes) = (0, 0);
-            for i in lane {
-                let (more, long) = (units.0[i].txs.len(), units.1[i].len());
-                if txs > 0 && (txs + more > BATCH || bytes + long > BATCH_BYTES) {
-                    requests.push(Vec::new());
-                    (txs, bytes) = (0, 0);
+    let mut workers = tokio::task::JoinSet::new();
+    for ((owner, _), lane) in lanes {
+        let (rpc, units, included) = (submitters[owner].clone(), units.clone(), included.clone());
+        workers.spawn(async move {
+            let rpc = &rpc;
+            let send = |batch: &[usize]| {
+                let mut request = BatchRequestBuilder::new();
+                for &i in batch {
+                    let raw = format!("0x{}", hex::encode(&units.1[i]));
+                    request
+                        .insert("eth_sendRawTransaction", vec![raw])
+                        .expect("a string is JSON");
                 }
-                (txs, bytes) = (txs + more, bytes + long);
-                requests.last_mut().expect("one at least").push(i);
-            }
-            for batch in requests {
-                let (net, units) = (net.clone(), units.clone());
-                let (refused, refusals) = (refused.clone(), refusals.clone());
-                tokio::spawn(async move {
-                    let mut request = BatchRequestBuilder::new();
-                    for i in &batch {
-                        let raw = format!("0x{}", hex::encode(&units.1[*i]));
-                        request
-                            .insert("eth_sendRawTransaction", vec![raw])
-                            .expect("a string is JSON");
-                    }
-                    let note = |why: String| {
-                        let mut refusals = refusals.lock().unwrap();
-                        if refusals.len() < 5 && !refusals.contains(&why) {
-                            refusals.push(why);
-                        }
+                async move {
+                    let Ok(answers) = rpc.batch_request::<Value>(request).await else {
+                        return Vec::new();
                     };
-                    let txs = |i: &usize| units.0[*i].txs.len() as u64;
-                    match net.validators[owner]
-                        .rpc
-                        .batch_request::<Value>(request)
-                        .await
-                    {
-                        Ok(answers) => {
-                            for (i, answer) in batch.iter().zip(answers) {
-                                if let Err(refusal) = answer {
-                                    refused.fetch_add(txs(i), Relaxed);
-                                    note(refusal.message().to_owned());
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            refused.fetch_add(batch.iter().map(txs).sum(), Relaxed);
-                            note(e.to_string());
-                        }
-                    }
-                });
-            }
+                    answers
+                        .into_iter()
+                        .map(|answer| match answer {
+                            Err(e) if e.code() == 0 && e.message().is_empty() => Reply::Missing,
+                            Err(e) => Reply::Refused(e.message().to_owned()),
+                            Ok(_) => Reply::Accepted,
+                        })
+                        .collect()
+                }
+            };
+            send_in_order(&units.0, lane, &included, start, deadline, send).await
+        });
+    }
+    let mut submissions = Submissions::default();
+    while let Some(worker) = workers.join_next().await {
+        let result = worker.map_err(|e| {
+            watcher.abort();
+            e.to_string()
+        })?;
+        submissions.refused += result.refused;
+        submissions.unsubmitted += result.unsubmitted;
+        submissions.uncertain.extend(result.uncertain);
+        for reason in result.reasons {
+            submissions.refuse(0, reason);
         }
     }
     let after = net.snapshot().await;
-    sending.store(0, Relaxed);
+    sending.store(false, Relaxed);
     let seen = watcher.await.map_err(|e| e.to_string())?;
+    let unresolved = submissions.unresolved(&included);
 
-    let mine = |(hash, at): &(B256, Instant)| {
-        index
-            .get(hash)
-            .map(|k| (*at, at.duration_since(sent_at[*k])))
-    };
-    let included: Vec<(Instant, Duration)> = seen.iter().filter_map(mine).collect();
-    let in_window = included.iter().filter(|(at, _)| *at <= after.at).count();
-    let mut latencies: Vec<Duration> = included.iter().map(|(_, took)| *took).collect();
+    let in_window = seen.iter().filter(|(_, at, _)| *at <= after.at).count();
+    let mut latencies: Vec<Duration> = seen.iter().map(|(_, _, took)| *took).collect();
     latencies.sort();
 
     // A sample of receipts says whether the transactions did their work.
     let mut succeeded = 0;
-    let sample: Vec<&(B256, Instant)> = seen
-        .iter()
-        .filter(|(h, _)| index.contains_key(h))
-        .step_by(seen.len() / 20 + 1)
-        .collect();
-    for (hash, _) in &sample {
+    let sample = seen.iter().step_by(seen.len() / 20 + 1);
+    for (hash, _, _) in sample.clone() {
         let receipt = call(
             &net.follower.rpc,
             "eth_getTransactionReceipt",
@@ -826,10 +1073,12 @@ async fn step(
     let lag = |s: &Snapshot| s.heads.0.saturating_sub(s.heads.1);
     Ok(json!({
         "offered_per_sec": rate,
-        "sent": total,
-        "refused_by_rpc": refused.load(Relaxed),
-        "refusals": *refusals.lock().unwrap(),
-        "included": included.len(),
+        "sent": total - submissions.unsubmitted,
+        "unsubmitted": submissions.unsubmitted,
+        "uncertain": unresolved,
+        "refused_by_rpc": submissions.refused,
+        "refusals": submissions.reasons,
+        "included": seen.len(),
         "included_per_sec": per_sec,
         "finality_p50_ms": percentile(&latencies, 0.50),
         "finality_p99_ms": percentile(&latencies, 0.99),
@@ -851,4 +1100,324 @@ async fn step(
         "receipts_sampled": sample.len(),
         "receipts_succeeded": succeeded,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watcher_drains_available_blocks_even_after_the_cutoff() {
+        let sending = AtomicBool::new(true);
+        let now = Instant::now();
+        let past = now - Duration::from_secs(4);
+        let future = now + Duration::from_secs(30);
+        assert!(!watcher_done(&sending, false, past, past));
+        sending.store(false, Relaxed);
+        assert!(!watcher_done(&sending, true, past, past));
+        assert!(watcher_done(&sending, false, now, past));
+        assert!(watcher_done(&sending, false, past, future));
+        assert!(!watcher_done(&sending, false, now, future));
+    }
+
+    fn unit(sender: usize, count: usize) -> Unit {
+        Unit {
+            sender,
+            nonce: 0,
+            owner: 0,
+            bytes: 1,
+            due: Duration::ZERO,
+            txs: (0..count).collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn paces_per_sender_below_pending_cap() {
+        let mut units: Vec<_> = (0..20).map(|_| unit(0, 50)).collect();
+        let other = units.len();
+        units.push(unit(1, 50));
+        let included = [AtomicU64::new(0), AtomicU64::new(0)];
+        let start = Instant::now();
+        let mut sent = 0;
+        let mut sent_other = false;
+        let result = send_in_order(
+            &units,
+            (0..units.len()).collect(),
+            &included,
+            start,
+            start + Duration::from_secs(2),
+            |batch| {
+                for &i in batch {
+                    if i == other {
+                        sent_other = true;
+                    } else {
+                        sent += 50;
+                        assert!(sent - included[0].load(Relaxed) <= MAX_SENDER_PENDING);
+                    }
+                }
+                if sent == MAX_SENDER_PENDING {
+                    assert!(sent_other);
+                    included[0].store(sent, Relaxed);
+                }
+                std::future::ready(vec![Reply::Accepted; batch.len()])
+            },
+        )
+        .await;
+        assert_eq!(result.refused, 0);
+        assert_eq!(sent, 1000);
+    }
+
+    #[tokio::test]
+    async fn retries_pending_cap_refusal_without_nonce_cascade() {
+        let units = [unit(0, 50), unit(0, 50), unit(0, 50), unit(1, 50)];
+        let included = [AtomicU64::new(0), AtomicU64::new(0)];
+        let mut calls = Vec::new();
+        let start = Instant::now();
+        let result = send_in_order(
+            &units,
+            (0..4).collect(),
+            &included,
+            start,
+            start + Duration::from_secs(2),
+            |batch| {
+                calls.push(batch.to_vec());
+                std::future::ready(if calls.len() == 1 {
+                    vec![
+                        Reply::Accepted,
+                        Reply::Refused("account limit exceeded".into()),
+                        Reply::Refused("bad nonce".into()),
+                        Reply::Accepted,
+                    ]
+                } else {
+                    vec![Reply::Accepted; batch.len()]
+                })
+            },
+        )
+        .await;
+        assert_eq!(result.refused, 0);
+        assert_eq!(calls, [vec![0, 1, 2, 3], vec![1, 2]]);
+    }
+
+    #[tokio::test]
+    async fn retries_only_missing_answers_and_counts_permanent_refusals_once() {
+        let units = [unit(0, 1), unit(1, 2), unit(2, 3)];
+        let included = [const { AtomicU64::new(0) }; 3];
+        let mut calls = Vec::new();
+        let start = Instant::now();
+        let result = send_in_order(
+            &units,
+            vec![0, 1, 2],
+            &included,
+            start,
+            start + Duration::from_secs(1),
+            |batch| {
+                calls.push(batch.to_vec());
+                let refusal = Reply::Refused("insufficient funds".into());
+                std::future::ready(match calls.len() {
+                    1 => vec![Reply::Accepted, refusal, Reply::Missing],
+                    2 => vec![refusal],
+                    _ => panic!("retried a permanent refusal"),
+                })
+            },
+        )
+        .await;
+        assert_eq!(calls, [vec![0, 1, 2], vec![2]]);
+        assert_eq!(result.refused, 5);
+        assert_eq!(result.unresolved(&included), 0);
+    }
+
+    #[tokio::test]
+    async fn capacity_refusal_does_not_disprove_a_lost_submission() {
+        let units = [unit(0, 150)];
+        let included = [AtomicU64::new(0)];
+        let start = Instant::now();
+        let mut attempts = 0;
+        let result = send_in_order(
+            &units,
+            vec![0],
+            &included,
+            start,
+            start + Duration::from_secs(2),
+            |_| {
+                attempts += 1;
+                std::future::ready(match attempts {
+                    1 => vec![Reply::Missing],
+                    2 => {
+                        included[0].store(150, Relaxed);
+                        vec![Reply::Refused("account limit exceeded".into())]
+                    }
+                    _ => vec![Reply::Refused("bad nonce: got 0, want 150".into())],
+                })
+            },
+        )
+        .await;
+        assert_eq!(result.refused, 0);
+        assert_eq!(attempts, 2);
+        assert_eq!(result.unresolved(&included), 0);
+    }
+
+    #[tokio::test]
+    async fn backs_off_after_a_lost_batch_gets_a_nonce_error() {
+        let units = [unit(0, 150), unit(0, 150)];
+        let included = [AtomicU64::new(0)];
+        let start = Instant::now();
+        let mut attempts = 0;
+        let result = send_in_order(
+            &units,
+            vec![0, 1],
+            &included,
+            start,
+            start + Duration::from_millis(200),
+            |batch| {
+                assert_eq!(batch, [0]);
+                attempts += 1;
+                std::future::ready(match attempts {
+                    1 => vec![],
+                    2 => vec![Reply::Refused("bad nonce: got 0, want 150".into())],
+                    _ => panic!("repeated signature verification while awaiting inclusion"),
+                })
+            },
+        )
+        .await;
+        assert_eq!(attempts, 2);
+        assert_eq!(result.unresolved(&included), 150);
+        assert_eq!(result.unsubmitted, 150);
+        assert_eq!(result.refused, 0);
+    }
+
+    #[tokio::test]
+    async fn retries_lost_responses_before_later_nonces() {
+        let units = [unit(0, 150), unit(0, 150), unit(1, 100)];
+        for duplicate in [Reply::Accepted, Reply::Refused("already known".to_owned())] {
+            let included = [AtomicU64::new(0), AtomicU64::new(0)];
+            let start = Instant::now();
+            let mut calls = Vec::new();
+            let result = send_in_order(
+                &units,
+                vec![0, 1, 2],
+                &included,
+                start,
+                start + Duration::from_secs(2),
+                |batch| {
+                    calls.push(batch.to_vec());
+                    std::future::ready(match calls.len() {
+                        1 => vec![],
+                        3 => vec![duplicate.clone()],
+                        _ => vec![Reply::Accepted; batch.len()],
+                    })
+                },
+            )
+            .await;
+            assert_eq!(calls, [vec![0], vec![2], vec![0], vec![1]]);
+            assert_eq!(result.refused, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn inclusion_resolves_an_incomplete_response_without_freeing_extra_capacity() {
+        let units: Vec<_> = (0..12)
+            .map(|i| Unit {
+                nonce: i * 100,
+                ..unit(0, 100)
+            })
+            .collect();
+        let included = [AtomicU64::new(0)];
+        let start = Instant::now();
+        let mut sent = 0;
+        let result = send_in_order(
+            &units,
+            (0..units.len()).collect(),
+            &included,
+            start,
+            start + Duration::from_secs(2),
+            |batch| {
+                assert_eq!(batch[0], sent / 100);
+                sent += batch.len() * 100;
+                assert!(sent as u64 <= MAX_SENDER_PENDING + included[0].load(Relaxed));
+                if sent == 200 {
+                    included[0].store(100, Relaxed);
+                    return std::future::ready(vec![Reply::Missing, Reply::Accepted]);
+                }
+                if sent == 1000 {
+                    included[0].store(1000, Relaxed);
+                }
+                std::future::ready(vec![Reply::Accepted; batch.len()])
+            },
+        )
+        .await;
+        assert_eq!(sent, 1200);
+        assert_eq!(result.refused, 0);
+    }
+
+    #[tokio::test]
+    async fn rotates_senders_when_only_one_unit_fits() {
+        let units = [unit(0, 101), unit(0, 101), unit(1, 101), unit(1, 101)];
+        let included = [AtomicU64::new(0), AtomicU64::new(0)];
+        let start = Instant::now();
+        let mut sent = Vec::new();
+        send_in_order(
+            &units,
+            (0..units.len()).collect(),
+            &included,
+            start,
+            start + Duration::from_secs(2),
+            |batch| {
+                sent.extend_from_slice(batch);
+                std::future::ready(vec![Reply::Accepted; batch.len()])
+            },
+        )
+        .await;
+        assert_eq!(sent, [0, 2, 1, 3]);
+    }
+
+    #[tokio::test]
+    async fn deadline_does_not_turn_lost_or_unsent_work_into_refusals() {
+        let mut units = [unit(0, 200), unit(0, 2), unit(1, 3)];
+        units[2].due = Duration::from_secs(60);
+        let included = [AtomicU64::new(0), AtomicU64::new(0)];
+        let start = Instant::now();
+        let result = send_in_order(
+            &units,
+            vec![0, 1, 2],
+            &included,
+            start,
+            start + Duration::from_millis(100),
+            |batch| {
+                assert_eq!(batch, [0]);
+                std::future::pending()
+            },
+        )
+        .await;
+        assert_eq!(result.refused, 0);
+        assert_eq!(result.unsubmitted, 5);
+        assert_eq!(result.unresolved(&included), 200);
+        included[0].store(200, Relaxed);
+        assert_eq!(result.unresolved(&included), 0);
+    }
+
+    #[tokio::test]
+    async fn respects_the_request_byte_limit_and_stops_retrying() {
+        let mut units = [unit(0, 2), unit(1, 1)];
+        units[0].bytes = BATCH_BYTES;
+        let included = [AtomicU64::new(0), AtomicU64::new(0)];
+        let start = Instant::now();
+        let result = send_in_order(
+            &units,
+            vec![0, 1],
+            &included,
+            start,
+            start + Duration::from_millis(100),
+            |batch| {
+                assert_eq!(batch.len(), 1);
+                std::future::ready(vec![if batch[0] == 0 {
+                    Reply::Refused("account limit exceeded".into())
+                } else {
+                    Reply::Accepted
+                }])
+            },
+        )
+        .await;
+        assert_eq!(result.refused, 2);
+        assert_eq!(result.unsubmitted, 0);
+    }
 }

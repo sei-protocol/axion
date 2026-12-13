@@ -8,6 +8,7 @@
 
 mod net;
 mod run;
+mod submit;
 
 use std::collections::HashMap;
 use std::process::ExitCode;

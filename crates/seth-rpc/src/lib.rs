@@ -2,6 +2,7 @@
 //!
 //! State queries only see the head block: there is no historical state.
 
+mod batches;
 mod calls;
 mod filters;
 mod receipts_body;
@@ -38,6 +39,7 @@ use seth_sip5::mode::Mode;
 use seth_sip5::state::{Binding, Params as PqParams};
 use seth_sip5::{CREATE_PQ_ACCOUNT_TX_TYPE, REGISTRY};
 
+use batches::{Batches, Sent};
 use calls::Counted;
 pub use calls::{Calls, Count, CALLS};
 use filters::{Filters, MAX_BLOCK_FILTER_HASHES, MAX_POLL_BLOCKS};
@@ -352,6 +354,11 @@ pub struct Rpc<C> {
     owners: Arc<Mutex<HashMap<String, Slot>>>,
     simulations: Arc<Semaphore>,
     filters: Filters,
+    /// The batches sent through this node.
+    batches: Batches,
+    /// The hash of each transaction this node took or sent on, for
+    /// `newPendingTransactions` subscribers.
+    sent: broadcast::Sender<[u8; 32]>,
     receipts: Mutex<Receipts>,
 }
 
@@ -432,6 +439,8 @@ impl<C: Chain> Rpc<C> {
             owners: Arc::default(),
             simulations: Arc::new(Semaphore::new(max_simulations())),
             filters: Filters::default(),
+            batches: Batches::default(),
+            sent: broadcast::channel(4096).0,
             receipts: Mutex::new(Receipts::new(RECEIPTS_MIB << 20)),
         })
     }
@@ -1075,12 +1084,23 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
             let args = args.clone();
             read(rpc.clone(), move |chain| transaction_by_hash(chain, &args)).await?
         };
-        match &rpc.forward {
-            Some(client) if local.is_null() => {
-                relay(client, "eth_getTransactionByHash", args).await
-            }
-            _ => Ok(local),
+        if !local.is_null() {
+            return Ok(local);
         }
+        // The node this one forwards to is asked first: it may have a
+        // block that holds the transaction before this node follows it.
+        let relayed = match &rpc.forward {
+            Some(client) => relay(client, "eth_getTransactionByHash", args.clone()).await?,
+            None => local,
+        };
+        if !relayed.is_null() {
+            return Ok(relayed);
+        }
+        let pending = pending_member(&rpc, &args).await?;
+        Ok::<_, ErrorObjectOwned>(match pending.and_then(|raw| served(&raw).ok()) {
+            Some(tx) => tx_json(&tx, quantity(tx.max_fee_per_gas()), None),
+            None => relayed,
+        })
     })?;
     module.register_async_method("eth_getRawTransactionByHash", |params, rpc, _| async move {
         let args = args(&params);
@@ -1091,12 +1111,20 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
             })
             .await?
         };
-        match &rpc.forward {
-            Some(client) if local.is_null() => {
-                relay(client, "eth_getRawTransactionByHash", args).await
-            }
-            _ => Ok(local),
+        if !local.is_null() {
+            return Ok(local);
         }
+        let relayed = match &rpc.forward {
+            Some(client) => relay(client, "eth_getRawTransactionByHash", args.clone()).await?,
+            None => local,
+        };
+        if !relayed.is_null() {
+            return Ok(relayed);
+        }
+        Ok::<_, ErrorObjectOwned>(match pending_member(&rpc, &args).await? {
+            Some(raw) => data(&raw),
+            None => relayed,
+        })
     })?;
     module.register_async_method("eth_sendRawTransaction", |params, rpc, _| async move {
         let given = args(&params);
@@ -1107,80 +1135,152 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
             return Err(failed(refusal));
         }
         let raw = bytes(raw)?;
-        match &rpc.forward {
-            Some(client) => forward(client, &raw).await,
-            None => {
-                let refusal = match &rpc.admission {
-                    Some(admission) => admission.refusal(),
-                    None => rpc.chain().refusal(),
-                };
-                if let Some(refusal) = refusal {
-                    return Err(failed(refusal));
-                }
-                // A transaction without a sender is the chain's to refuse.
-                let started = Instant::now();
-                let decoded = match &rpc.admission {
-                    Some(admission) => {
-                        let (send, decoded) = oneshot::channel();
-                        admission
-                            .decode(raw, Box::new(|tx| _ = send.send(tx)))
-                            .map_err(failed)?;
-                        decoded
-                            .await
-                            .map_err(|_| failed("decoding the transaction failed"))?
+        if raw.first() == Some(&seth_sip5::PQ_BATCH_TYPE) {
+            // The hash of the batch's first transaction, as the node that
+            // sequences it answers.
+            return Ok(data(&send_batch(&rpc, raw).await?.hashes[0]));
+        }
+        let rpc = &rpc;
+        let sending = async move {
+            match &rpc.forward {
+                Some(client) => forward(client, &raw).await,
+                None => {
+                    let refusal = match &rpc.admission {
+                        Some(admission) => admission.refusal(),
+                        None => rpc.chain().refusal(),
+                    };
+                    if let Some(refusal) = refusal {
+                        return Err(failed(refusal));
                     }
-                    None => Signed::decode(raw),
-                };
-                let (raw, hash) = match decoded {
-                    Ok(tx) => {
-                        let args = vec![data(tx.raw())];
-                        let asked = rpc.ask_owner(&tx.tx().sender, "eth_sendRawTransaction", args);
-                        if let Some(answer) = asked.await {
-                            return answer;
+                    // A transaction without a sender is the chain's to refuse.
+                    let started = Instant::now();
+                    let decoded = match &rpc.admission {
+                        Some(admission) => {
+                            let (send, decoded) = oneshot::channel();
+                            admission
+                                .decode(raw, Box::new(|tx| _ = send.send(tx)))
+                                .map_err(failed)?;
+                            decoded
+                                .await
+                                .map_err(|_| failed("decoding the transaction failed"))?
                         }
-                        let (hash, sender, nonce) = (tx.tx().hash, tx.tx().sender, tx.tx().nonce());
-                        if let Some(admission) = &rpc.admission {
-                            return match admission.submit_signed(tx, started) {
-                                Ok(hash) => Ok(data(&hash)),
-                                // Only a nonce the sender has used can be in a block.
-                                Err(refusal)
-                                    if admission.nonce(&sender).is_ok_and(|n| nonce < n) =>
-                                {
-                                    refused(rpc, hash, refusal).await
-                                }
-                                Err(refusal) => Err(failed(refusal)),
-                            };
+                        None => Signed::decode(raw),
+                    };
+                    let (raw, hash) = match decoded {
+                        Ok(tx) => {
+                            let args = vec![data(tx.raw())];
+                            let asked =
+                                rpc.ask_owner(&tx.tx().sender, "eth_sendRawTransaction", args);
+                            if let Some(answer) = asked.await {
+                                return answer;
+                            }
+                            let (hash, sender, nonce) =
+                                (tx.tx().hash, tx.tx().sender, tx.tx().nonce());
+                            if let Some(admission) = &rpc.admission {
+                                return match admission.submit_signed(tx, started) {
+                                    Ok(hash) => Ok(data(&hash)),
+                                    // Only a nonce the sender has used can be in a block.
+                                    Err(refusal)
+                                        if admission.nonce(&sender).is_ok_and(|n| nonce < n) =>
+                                    {
+                                        refused(rpc.clone(), hash, refusal).await
+                                    }
+                                    Err(refusal) => Err(failed(refusal)),
+                                };
+                            }
+                            (tx.into_parts().0, Some(hash))
                         }
-                        (tx.into_parts().0, Some(hash))
+                        Err((raw, _)) => {
+                            if let Some(admission) = &rpc.admission {
+                                let submitted = admission.submit(raw, started);
+                                return submitted.map(|hash| data(&hash)).map_err(failed);
+                            }
+                            (raw, None)
+                        }
+                    };
+                    let submitted = read(rpc.clone(), move |chain| match chain.refusal() {
+                        Some(refusal) => Err(failed(refusal)),
+                        None => Ok(chain.submit(raw)),
+                    })
+                    .await?;
+                    match (submitted, hash) {
+                        (Ok(hash), _) => Ok(data(&hash)),
+                        (Err(refusal), Some(hash)) => refused(rpc.clone(), hash, refusal).await,
+                        (Err(refusal), None) => Err(failed(refusal)),
                     }
-                    Err((raw, _)) => {
-                        if let Some(admission) = &rpc.admission {
-                            let submitted = admission.submit(raw, started);
-                            return submitted.map(|hash| data(&hash)).map_err(failed);
-                        }
-                        (raw, None)
-                    }
-                };
-                let submitted = read(rpc.clone(), move |chain| match chain.refusal() {
-                    Some(refusal) => Err(failed(refusal)),
-                    None => Ok(chain.submit(raw)),
-                })
-                .await?;
-                match (submitted, hash) {
-                    (Ok(hash), _) => Ok(data(&hash)),
-                    (Err(refusal), Some(hash)) => refused(rpc, hash, refusal).await,
-                    (Err(refusal), None) => Err(failed(refusal)),
                 }
             }
+        };
+        let sent = sending.await?;
+        if let Ok(hash) = hash(&sent) {
+            _ = rpc.sent.send(hash);
         }
+        Ok(sent)
+    })?;
+    module.register_async_method("sei_sendRawTransactionBatch", |params, rpc, _| async move {
+        let given = args(&params);
+        let raw = arg(&given, 0)?;
+        let size = text(raw)?.len() / 2;
+        if size > MAX_RAW_TX {
+            let refusal = format!("oversized data: transaction size {size}, limit {MAX_RAW_TX}");
+            return Err(failed(refusal));
+        }
+        let sent = send_batch(&rpc, bytes(raw)?).await?;
+        Ok::<_, ErrorObjectOwned>(json!(sent
+            .hashes
+            .iter()
+            .map(|h| data(h))
+            .collect::<Vec<_>>()))
+    })?;
+    module.register_async_method("sei_getBatchByHash", |params, rpc, _| async move {
+        let args = args(&params);
+        let Some((sent, _)) = rpc.batches.of(&hash(arg(&args, 0)?)?) else {
+            return Ok(Value::Null);
+        };
+        let (sent, blocks, spent) = read(rpc, move |chain| {
+            let blocks: Vec<_> = sent
+                .hashes
+                .iter()
+                .map(|hash| chain.transaction(hash).map(|(block, _)| block.number))
+                .collect();
+            let spent = blocks.iter().any(Option::is_some) || nonce_used(chain, &sent)?;
+            Ok((sent, blocks, spent))
+        })
+        .await?;
+        Ok::<_, ErrorObjectOwned>(batch_json(&sent, &blocks, spent))
     })?;
     module.register_subscription(
         "eth_subscribe",
         "eth_subscription",
         "eth_unsubscribe",
         |params, pending, rpc, _| async move {
-            if params.sequence().next::<String>().ok().as_deref() != Some("newHeads") {
-                pending.reject(invalid("only newHeads is supported")).await;
+            let mut given = params.sequence();
+            let kind = given.next::<String>().ok();
+            if kind.as_deref() == Some("newPendingTransactions") {
+                if given.optional_next::<bool>().ok().flatten() == Some(true) {
+                    let only = "newPendingTransactions sends hashes only";
+                    pending.reject(invalid(only)).await;
+                    return Ok(());
+                }
+                let mut sent = rpc.sent.subscribe();
+                let sink = pending.accept().await?;
+                let _live = CALLS.get().map(Calls::subscribed);
+                loop {
+                    tokio::select! {
+                        () = sink.closed() => return Ok(()),
+                        hash = sent.recv() => match hash {
+                            Ok(hash) => {
+                                sink.send(serde_json::value::to_raw_value(&data(&hash))?).await?
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                        },
+                    }
+                }
+            }
+            if kind.as_deref() != Some("newHeads") {
+                let only = "only newHeads and newPendingTransactions are supported";
+                pending.reject(invalid(only)).await;
                 return Ok(());
             }
             let mut heads = rpc.heads.subscribe();
@@ -1199,6 +1299,114 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         },
     )?;
     Ok(module)
+}
+
+/// Sends the batch envelope `raw` where a transaction goes: to the node
+/// transactions are forwarded to, to the owner of its sender's shard, or to
+/// this node's own pool. Once that node takes it, every transaction of the
+/// batch is remembered by hash and announced as pending.
+///
+/// The node that takes a batch answers the hash of its first transaction.
+/// One that answers another hash decoded another batch than this node
+/// did, and the batch is refused rather than served under hashes no block
+/// will hold.
+async fn send_batch<C: Chain>(
+    rpc: &Arc<Rpc<C>>,
+    raw: Vec<u8>,
+) -> Result<Arc<Sent>, ErrorObjectOwned> {
+    let sent = Sent::decode(&raw).map_err(invalid)?;
+    let send = vec![data(&raw)];
+    let taken = match &rpc.forward {
+        Some(client) => relay(client, "eth_sendRawTransaction", send).await?,
+        None => {
+            let refusal = match &rpc.admission {
+                Some(admission) => admission.refusal(),
+                None => rpc.chain().refusal(),
+            };
+            if let Some(refusal) = refusal {
+                return Err(failed(refusal));
+            }
+            let asked = rpc.ask_owner(&sent.sender, "eth_sendRawTransaction", send);
+            match (asked.await, &rpc.admission) {
+                (Some(answer), _) => answer?,
+                (None, Some(admission)) => {
+                    let submitted = admission.submit(raw, Instant::now());
+                    data(&submitted.map_err(failed)?)
+                }
+                (None, None) => {
+                    let submitted = read(rpc.clone(), move |chain| Ok(chain.submit(raw))).await?;
+                    data(&submitted.map_err(failed)?)
+                }
+            }
+        }
+    };
+    if hash(&taken).ok() != Some(sent.hashes[0]) {
+        return Err(failed(format!(
+            "the node sequencing the batch answered {taken}, not the hash of its first transaction"
+        )));
+    }
+    // Remembered first, so a subscriber finds what it is told of.
+    let sent = rpc.batches.remember(sent);
+    for hash in &sent.hashes {
+        _ = rpc.sent.send(*hash);
+    }
+    Ok(sent)
+}
+
+fn nonce_used(node: &dyn Chain, sent: &Sent) -> Result<bool, ErrorObjectOwned> {
+    Ok(node.state().nonce(&sent.sender).map_err(state_failed)? > sent.first_nonce)
+}
+
+/// Serve a pending member only while the entire batch can still be included.
+async fn pending_member<C: Chain>(
+    rpc: &Arc<Rpc<C>>,
+    args: &[Value],
+) -> Result<Option<Vec<u8>>, ErrorObjectOwned> {
+    let Some((sent, at)) = rpc.batches.of(&hash(arg(args, 0)?)?) else {
+        return Ok(None);
+    };
+    read(rpc.clone(), move |chain| {
+        if sent.expired()
+            || sent
+                .hashes
+                .iter()
+                .any(|hash| chain.transaction(hash).is_some())
+            || nonce_used(chain, &sent)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(sent.raws[at].clone()))
+    })
+    .await
+}
+
+/// Format the snapshot after releasing the chain lock.
+fn batch_json(sent: &Sent, blocks: &[Option<u64>], spent: bool) -> Value {
+    let expired = sent.expired();
+    let members: Vec<Value> = (sent.hashes.iter().zip(sent.first_nonce..))
+        .zip(blocks)
+        .map(|((hash, at), &included)| {
+            let status = match included {
+                Some(_) => "included",
+                None if spent => "replaced",
+                None if expired => "dropped",
+                None => "pending",
+            };
+            json!({
+                "hash": data(hash),
+                "nonce": quantity(at),
+                "status": status,
+                "blockNumber": included.map(quantity),
+            })
+        })
+        .collect();
+    json!({
+        "from": data(&sent.sender),
+        "firstNonce": quantity(sent.first_nonce),
+        "count": quantity(sent.hashes.len()),
+        "leader": data(&sent.hashes[0]),
+        "transactions": members,
+    })
 }
 
 /// Refuses transaction `hash` with `refusal`, or as already known if a
@@ -2594,6 +2802,7 @@ mod tests {
         state: FlatState,
         number: u64,
         native: Arc<TestNative>,
+        included: Option<Block>,
     }
 
     #[derive(Default)]
@@ -2650,8 +2859,10 @@ mod tests {
             None
         }
 
-        fn transaction(&self, _: &[u8; 32]) -> Option<(BlockRef<'_>, usize)> {
-            None
+        fn transaction(&self, hash: &[u8; 32]) -> Option<(BlockRef<'_>, usize)> {
+            let block = self.included.as_ref()?;
+            let index = block.txs.iter().position(|raw| keccak256(raw).0 == *hash)?;
+            Some((BlockRef::Borrowed(block), index))
         }
 
         fn submit(&self, _: Vec<u8>) -> Result<[u8; 32], String> {
@@ -2723,12 +2934,8 @@ mod tests {
         }
     }
 
-    /// Runs a call whose every run moves the head and writes `STORED`, from
-    /// `state`, and returns its output and whether a run found the chain lock
-    /// held.
-    fn retried_call(state: FlatState) -> (Value, bool) {
-        let native = Arc::new(TestNative::default());
-        let rpc = Rpc::new(TestChain {
+    fn test_rpc(state: FlatState) -> Arc<Rpc<TestChain>> {
+        Rpc::new(TestChain {
             spec: ChainSpec {
                 chain_id: 1,
                 spec: SpecId::AMSTERDAM,
@@ -2736,8 +2943,84 @@ mod tests {
             },
             state,
             number: 0,
-            native: native.clone(),
-        });
+            native: Arc::default(),
+            included: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn pending_lookup_and_batch_status_agree() {
+        let sender = [1; 20];
+        let raws = vec![vec![1], vec![2]];
+        let hashes: Vec<_> = raws.iter().map(|raw| keccak256(raw).0).collect();
+        let args = [data(&hashes[1])];
+        for (expired, used, held, expected) in [
+            (false, false, 0, ["pending", "pending"]),
+            (true, false, 0, ["dropped", "dropped"]),
+            (false, true, 0, ["replaced", "replaced"]),
+            (false, false, 1, ["included", "replaced"]),
+            (true, true, 2, ["included", "included"]),
+            (false, true, 2, ["included", "included"]),
+        ] {
+            let mut state = FlatState::new();
+            if used {
+                state
+                    .apply(
+                        1,
+                        &[seth_state_layout::flat::Write {
+                            key: seth_state_layout::nonce_key(&sender).to_vec(),
+                            value: Some(1u64.to_be_bytes().to_vec()),
+                        }],
+                    )
+                    .unwrap();
+            }
+            let rpc = test_rpc(state);
+            rpc.chain_mut().included = Some(Block {
+                number: 1,
+                hash: [1; 32],
+                parent_hash: [0; 32],
+                timestamp: 0,
+                time_nanos: 0,
+                mix_hash: [0; 32],
+                gas_limit: 30_000_000,
+                gas_used: 0,
+                state_root: [0; 32],
+                base_fees: Vec::new(),
+                txs: raws[..held].to_vec(),
+                receipts: Vec::new(),
+            });
+            let mut at = Instant::now();
+            if expired {
+                at -= batches::BATCH_TTL + Duration::from_secs(1);
+            }
+            rpc.batches.remember(Sent {
+                raws: raws.clone(),
+                hashes: hashes.clone(),
+                sender,
+                first_nonce: 0,
+                at,
+            });
+            let module = module(rpc.clone()).unwrap();
+            let batch: Value = module
+                .call("sei_getBatchByHash", args.clone())
+                .await
+                .unwrap();
+            for (i, status) in expected.iter().enumerate() {
+                assert_eq!(batch["transactions"][i]["status"], *status);
+            }
+            assert_eq!(
+                pending_member(&rpc, &args).await.unwrap(),
+                (expected[1] == "pending").then(|| raws[1].clone())
+            );
+        }
+    }
+
+    /// Runs a call whose every run moves the head and writes `STORED`, from
+    /// `state`, and returns its output and whether a run found the chain lock
+    /// held.
+    fn retried_call(state: FlatState) -> (Value, bool) {
+        let rpc = test_rpc(state);
+        let native = rpc.chain().native.clone();
         let locked = Arc::new(AtomicBool::new(false));
         let (shared, seen) = (Arc::downgrade(&rpc), locked.clone());
         *native.0.lock().unwrap() = Some(Box::new(move || {

@@ -3,10 +3,10 @@
 //! Post-quantum primitives for the PQ signature proof of concept.
 //!
 //! - [`account`]: the SIP-5 account schemes, ML-DSA-65 (`0x08`) primary,
-//!   SLH-DSA-SHAKE-192f (`0x0b`) backup, and optional ML-DSA-87 (`0x09`),
-//!   pure mode under the SIP-5 context.
+//!   SLH-DSA-SHAKE-192f (`0x0b`) backup, and optional ML-DSA-87 (`0x09`), pure
+//!   mode under the SIP-5 context.
 //! - [`hot`]: the validator hot key that signs every consensus message,
-//!   ML-DSA-87 or ML-DSA-65.
+//!   primary ML-DSA-65 or optional ML-DSA-87.
 //! - [`root`]: the offline SLH-DSA-SHA2-256s validator root key that certifies
 //!   hot keys.
 //! - [`kem`]: ML-KEM-768 for the hybrid transport handshake.

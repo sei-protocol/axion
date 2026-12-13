@@ -367,7 +367,6 @@ pub fn run(flags: &HashMap<&str, &str>) -> Result<(), String> {
 
 async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
     let dir: String = flag(flags, "dir")?;
-    let auth = auth(flags)?;
     let name: String = flag(flags, "workload")?;
     let rates: String = flag(flags, "rates")?;
     let rates: Vec<u64> = (rates.split(',').map(str::parse).collect::<Result<_, _>>())
@@ -377,6 +376,7 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
     let secs: u64 = flag(flags, "step-secs")?;
     let out: String = flag(flags, "out")?;
     let net = Arc::new(Net::read(&dir, flags.get("pids"))?);
+    let (auth, auth_name) = auth(flags, Some(&net.calibration))?;
 
     let price = call(&net.follower.rpc, "eth_gasPrice", vec![]).await?;
     let max_fee = (u128::from(quantity(&price)) * 4).max(1_000_000_000);
@@ -403,7 +403,6 @@ async fn drive(flags: &HashMap<&str, &str>) -> Result<(), String> {
         Workload::Noop => Address::ZERO,
         Workload::Erc20(target) | Workload::Clob(target) => *target,
     };
-    let auth_name: String = flag(flags, "auth")?;
     let optional = |name: &str| match flags.contains_key(name) {
         true => flag::<u64>(flags, name),
         false => Ok(0),

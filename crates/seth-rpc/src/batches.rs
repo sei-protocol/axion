@@ -27,7 +27,7 @@ pub struct Sent {
     pub hashes: Vec<[u8; 32]>,
     pub sender: [u8; 20],
     pub first_nonce: u64,
-    at: Instant,
+    pub(super) at: Instant,
 }
 
 impl Sent {

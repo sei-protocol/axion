@@ -1237,7 +1237,17 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         let Some((sent, _)) = rpc.batches.of(&hash(arg(&args, 0)?)?) else {
             return Ok(Value::Null);
         };
-        read(rpc.clone(), move |chain| Ok(batch_json(chain, &sent))).await
+        let (sent, blocks, spent) = read(rpc, move |chain| {
+            let blocks: Vec<_> = sent
+                .hashes
+                .iter()
+                .map(|hash| chain.transaction(hash).map(|(block, _)| block.number))
+                .collect();
+            let spent = blocks.iter().any(Option::is_some) || nonce_used(chain, &sent)?;
+            Ok((sent, blocks, spent))
+        })
+        .await?;
+        Ok::<_, ErrorObjectOwned>(batch_json(&sent, &blocks, spent))
     })?;
     module.register_subscription(
         "eth_subscribe",
@@ -1343,59 +1353,43 @@ async fn send_batch<C: Chain>(
     Ok(sent)
 }
 
-/// The remembered batch holding the transaction whose hash `args` gives,
-/// and its place in it.
-fn member<C: Chain>(rpc: &Rpc<C>, args: &[Value]) -> Option<(Arc<Sent>, usize)> {
-    rpc.batches.of(&hash(args.first()?).ok()?)
+fn nonce_used(node: &dyn Chain, sent: &Sent) -> Result<bool, ErrorObjectOwned> {
+    Ok(node.state().nonce(&sent.sender).map_err(state_failed)? > sent.first_nonce)
 }
 
-/// The transaction of a remembered batch whose hash `args` gives, while
-/// the batch can still be included: it was sent within
-/// [`batches::BATCH_TTL`] and is not [`replaced`].
+/// Serve a pending member only while the entire batch can still be included.
 async fn pending_member<C: Chain>(
     rpc: &Arc<Rpc<C>>,
     args: &[Value],
 ) -> Result<Option<Vec<u8>>, ErrorObjectOwned> {
-    let Some((sent, at)) = member(rpc, args).filter(|(sent, _)| !sent.expired()) else {
+    let Some((sent, at)) = rpc.batches.of(&hash(arg(args, 0)?)?) else {
         return Ok(None);
     };
-    let pending = read(rpc.clone(), move |chain| {
-        let included = |hash: &[u8; 32]| chain.transaction(hash).is_some();
-        Ok((!replaced(chain, &sent, included)).then(|| sent.raws[at].clone()))
-    });
-    pending.await
+    read(rpc.clone(), move |chain| {
+        if sent.expired()
+            || sent
+                .hashes
+                .iter()
+                .any(|hash| chain.transaction(hash).is_some())
+            || nonce_used(chain, &sent)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(sent.raws[at].clone()))
+    })
+    .await
 }
 
-/// Whether the batch can no longer be included, which it is only whole: a
-/// part of it is in a block, or none is and its sender has used its first
-/// nonce.
-fn replaced(node: &dyn Chain, sent: &Sent, included: impl Fn(&[u8; 32]) -> bool) -> bool {
-    let held = sent.hashes.iter().filter(|hash| included(hash)).count();
-    match held {
-        0 => node.state().nonce(&sent.sender).unwrap_or(0) > sent.first_nonce,
-        held => held < sent.hashes.len(),
-    }
-}
-
-/// A remembered batch: each transaction's hash and where it stands. One a
-/// block holds is `included`; every other one of a batch that is
-/// [`replaced`] is `replaced`; one sent longer ago than
-/// [`batches::BATCH_TTL`] is `dropped`; any other is `pending`.
-fn batch_json(node: &dyn Chain, sent: &Sent) -> Value {
-    let blocks: Vec<Option<u64>> = (sent.hashes.iter())
-        .map(|hash| node.transaction(hash).map(|(block, _)| block.number))
-        .collect();
-    let at = |hash: &[u8; 32]| sent.hashes.iter().position(|h| h == hash);
-    let replaced = replaced(node, sent, |hash| {
-        at(hash).is_some_and(|i| blocks[i].is_some())
-    });
+/// Format the snapshot after releasing the chain lock.
+fn batch_json(sent: &Sent, blocks: &[Option<u64>], spent: bool) -> Value {
+    let expired = sent.expired();
     let members: Vec<Value> = (sent.hashes.iter().zip(sent.first_nonce..))
-        .zip(&blocks)
+        .zip(blocks)
         .map(|((hash, at), &included)| {
             let status = match included {
                 Some(_) => "included",
-                None if replaced => "replaced",
-                None if sent.expired() => "dropped",
+                None if spent => "replaced",
+                None if expired => "dropped",
                 None => "pending",
             };
             json!({
@@ -2808,6 +2802,7 @@ mod tests {
         state: FlatState,
         number: u64,
         native: Arc<TestNative>,
+        included: Option<Block>,
     }
 
     #[derive(Default)]
@@ -2864,8 +2859,10 @@ mod tests {
             None
         }
 
-        fn transaction(&self, _: &[u8; 32]) -> Option<(BlockRef<'_>, usize)> {
-            None
+        fn transaction(&self, hash: &[u8; 32]) -> Option<(BlockRef<'_>, usize)> {
+            let block = self.included.as_ref()?;
+            let index = block.txs.iter().position(|raw| keccak256(raw).0 == *hash)?;
+            Some((BlockRef::Borrowed(block), index))
         }
 
         fn submit(&self, _: Vec<u8>) -> Result<[u8; 32], String> {
@@ -2937,12 +2934,8 @@ mod tests {
         }
     }
 
-    /// Runs a call whose every run moves the head and writes `STORED`, from
-    /// `state`, and returns its output and whether a run found the chain lock
-    /// held.
-    fn retried_call(state: FlatState) -> (Value, bool) {
-        let native = Arc::new(TestNative::default());
-        let rpc = Rpc::new(TestChain {
+    fn test_rpc(state: FlatState) -> Arc<Rpc<TestChain>> {
+        Rpc::new(TestChain {
             spec: ChainSpec {
                 chain_id: 1,
                 spec: SpecId::AMSTERDAM,
@@ -2950,8 +2943,84 @@ mod tests {
             },
             state,
             number: 0,
-            native: native.clone(),
-        });
+            native: Arc::default(),
+            included: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn pending_lookup_and_batch_status_agree() {
+        let sender = [1; 20];
+        let raws = vec![vec![1], vec![2]];
+        let hashes: Vec<_> = raws.iter().map(|raw| keccak256(raw).0).collect();
+        let args = [data(&hashes[1])];
+        for (expired, used, held, expected) in [
+            (false, false, 0, ["pending", "pending"]),
+            (true, false, 0, ["dropped", "dropped"]),
+            (false, true, 0, ["replaced", "replaced"]),
+            (false, false, 1, ["included", "replaced"]),
+            (true, true, 2, ["included", "included"]),
+            (false, true, 2, ["included", "included"]),
+        ] {
+            let mut state = FlatState::new();
+            if used {
+                state
+                    .apply(
+                        1,
+                        &[seth_state_layout::flat::Write {
+                            key: seth_state_layout::nonce_key(&sender).to_vec(),
+                            value: Some(1u64.to_be_bytes().to_vec()),
+                        }],
+                    )
+                    .unwrap();
+            }
+            let rpc = test_rpc(state);
+            rpc.chain_mut().included = Some(Block {
+                number: 1,
+                hash: [1; 32],
+                parent_hash: [0; 32],
+                timestamp: 0,
+                time_nanos: 0,
+                mix_hash: [0; 32],
+                gas_limit: 30_000_000,
+                gas_used: 0,
+                state_root: [0; 32],
+                base_fees: Vec::new(),
+                txs: raws[..held].to_vec(),
+                receipts: Vec::new(),
+            });
+            let mut at = Instant::now();
+            if expired {
+                at -= batches::BATCH_TTL + Duration::from_secs(1);
+            }
+            rpc.batches.remember(Sent {
+                raws: raws.clone(),
+                hashes: hashes.clone(),
+                sender,
+                first_nonce: 0,
+                at,
+            });
+            let module = module(rpc.clone()).unwrap();
+            let batch: Value = module
+                .call("sei_getBatchByHash", args.clone())
+                .await
+                .unwrap();
+            for (i, status) in expected.iter().enumerate() {
+                assert_eq!(batch["transactions"][i]["status"], *status);
+            }
+            assert_eq!(
+                pending_member(&rpc, &args).await.unwrap(),
+                (expected[1] == "pending").then(|| raws[1].clone())
+            );
+        }
+    }
+
+    /// Runs a call whose every run moves the head and writes `STORED`, from
+    /// `state`, and returns its output and whether a run found the chain lock
+    /// held.
+    fn retried_call(state: FlatState) -> (Value, bool) {
+        let rpc = test_rpc(state);
+        let native = rpc.chain().native.clone();
         let locked = Arc::new(AtomicBool::new(false));
         let (shared, seen) = (Arc::downgrade(&rpc), locked.clone());
         *native.0.lock().unwrap() = Some(Box::new(move || {

@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-pq = ["dep:aws-lc-rs", "dep:fips204", "dep:libcrux-ml-dsa", "dep:sha2", "dep:slh-dsa"]
+pq = ["dep:aws-lc-rs", "dep:fips204", "dep:libcrux-ml-dsa", "dep:sha2", "dep:shake", "dep:slh-dsa", "dep:seth-slh"]
 cross-check = ["pq", "dep:fips205"]
 
 [dependencies]
@@ -14,6 +14,8 @@ fips204 = { optional = true, version = "=0.4.6", default-features = false, featu
 fips205 = { optional = true, version = "=0.4.1" }
 libcrux-ml-dsa = { optional = true, version = "=0.0.12", default-features = false, features = ["mldsa65", "mldsa87", "std"] }
 sha2 = { optional = true, workspace = true }
+shake = { optional = true, version = "=0.1.0" }
+seth-slh = { optional = true, path = "../seth-slh", features = ["pq"] }
 slh-dsa = { optional = true, version = "=0.2.0" }
 
 [lints]

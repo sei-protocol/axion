@@ -9,19 +9,22 @@ use seth_p2p::verify::{
     block_header_hash, tip_vote_hash, Committee, Epoch, Member, TipVotes, MAX_TIP_CHAIN,
 };
 use seth_p2p::{ed25519, hot};
-use seth_pq::hot::{Key, Public, Scheme};
+use seth_pq::hot::{Public, Scheme};
 
 const SEEDS: [[u8; 32]; 4] = [[1; 32], [2; 32], [3; 32], [4; 32]];
 
 fn epoch() -> Epoch {
     let scheme = Scheme::MlDsa65;
     hot::install(
-        scheme,
-        SEEDS.map(|seed| {
-            let hot = Key::from_seed(scheme, &hot::hot_seed(&seed)).public();
-            (ed25519::public(&seed), Public::new(scheme, &hot).unwrap())
+        hot::Schedule::new(vec![(0, scheme)]).unwrap(),
+        SEEDS.into_iter().flat_map(|seed| {
+            [scheme, Scheme::Shake192f].map(|scheme| {
+                let hot = hot::hot_key(scheme, &seed).public();
+                (ed25519::public(&seed), Public::new(scheme, &hot).unwrap())
+            })
         }),
-    );
+    )
+    .unwrap();
     let member = |seed| Member {
         key: ed25519::public(&seed),
         joined: 0,
@@ -77,7 +80,7 @@ fn vote(seed: &[u8; 32], epoch: u64, lane: usize, tip: Option<&BlockHeader>) -> 
             key: Some(PublicKey {
                 ed25519: Some(ed25519::public(seed).to_vec()),
             }),
-            sig: Some(hot::sign(seed, &tip_vote_hash(&msg))),
+            sig: Some(hot::sign(epoch, seed, &tip_vote_hash(&msg))),
         }),
         msg: Some(msg),
     }
@@ -182,7 +185,7 @@ fn tip_votes_certify_a_lane_block_as_a_lane_qc_does() {
             key: Some(PublicKey {
                 ed25519: Some(ed25519::public(&SEEDS[1]).to_vec()),
             }),
-            sig: Some(hot::sign(&SEEDS[1], &tip_vote_hash(&padded))),
+            sig: Some(hot::sign(ep.index, &SEEDS[1], &tip_vote_hash(&padded))),
         }),
         msg: Some(padded),
     };

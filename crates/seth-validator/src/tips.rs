@@ -79,7 +79,7 @@ impl Tips {
             tips: members.iter().map(|m| own(&m.key, m.joined)).collect(),
         };
         let signed = SignedTipVote {
-            sig: signature(seed, &tip_vote_hash(&vote)),
+            sig: signature(epoch.index, seed, &tip_vote_hash(&vote)),
             msg: Some(vote),
         };
         self.votes.insert(key, signed.clone());
@@ -320,15 +320,31 @@ mod tests {
     /// a TimeoutQC, its PrepareQC and an AppQC that every member signed.
     #[test]
     fn the_largest_proposal_of_a_hundred_members_fits_its_message() {
+        let len = proposal_size::<100>(4627, 67);
+        let most = seth_p2p::giga::CONSENSUS.req.size;
+        assert!(len <= most, "{len} bytes in a message of {most}");
+        assert!(len > most * 9 / 10, "{len} bytes in a message of {most}");
+    }
+
+    #[cfg(feature = "pq")]
+    #[test]
+    fn the_largest_shake_proposal_fits_its_message() {
+        use seth_p2p::giga::{SHAKE_MEMBERS, SHAKE_PROPOSAL_LIMIT};
+
+        // A weighted quorum may need the last member's vote.
+        let len = proposal_size::<SHAKE_MEMBERS>(35_664, SHAKE_MEMBERS);
+        assert!(len <= SHAKE_PROPOSAL_LIMIT, "{len} bytes");
+    }
+
+    fn proposal_size<const MEMBERS: usize>(signature_len: usize, votes: usize) -> u64 {
         use prost::Message;
         use seth_p2p::autobahn::*;
-        const MEMBERS: usize = 100;
         let all = |n: usize| std::iter::repeat_n((), n);
         let sig = || Signature {
             key: Some(PublicKey {
                 ed25519: Some(vec![0xff; 32]),
             }),
-            sig: Some(vec![0xff; 4627]),
+            sig: Some(vec![0xff; signature_len]),
         };
         let lane_id = || LaneId {
             validator: sig().key,
@@ -389,7 +405,6 @@ mod tests {
         };
         // The first block of the tip window is the LaneQC's.
         let chained = MEMBERS * (crate::lanes::TIP_WINDOW as usize - 1);
-        let quorum = MEMBERS - (MEMBERS - 1) / 3;
         let proposal = FullProposal {
             lane_qcs: all(MEMBERS).map(|()| lane_qc()).collect(),
             app_qc: Some(AppQc {
@@ -417,14 +432,12 @@ mod tests {
                 }),
                 sig: Some(sig()),
             }),
-            tip_votes: all(quorum).map(|()| tip_vote()).collect(),
+            tip_votes: all(votes).map(|()| tip_vote()).collect(),
             tip_headers: all(chained).map(|()| header()).collect(),
         };
         let msg = ConsensusMsg {
             t: Some(Consensus::Proposal(proposal)),
         };
-        let (len, most) = (msg.encoded_len() as u64, seth_p2p::giga::CONSENSUS.req.size);
-        assert!(len <= most, "{len} bytes in a message of {most}");
-        assert!(len > most * 9 / 10, "{len} bytes in a message of {most}");
+        msg.encoded_len() as u64
     }
 }

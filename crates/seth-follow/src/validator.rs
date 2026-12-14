@@ -90,6 +90,8 @@ pub async fn start(
     if epoch.committee.member(&ed25519::public(&key)).is_none() {
         return Err(format!("{} is not in the committee", opts.key.display()));
     }
+    #[cfg(feature = "pq")]
+    seth_p2p::hot::check_signer(&key)?;
     let genesis =
         genesis_time(&opts.genesis).map_err(|e| format!("{}: {e}", opts.genesis.display()))?;
     let node = Node::open(Config {

@@ -211,7 +211,11 @@ impl Lanes {
             payload: Some(payload),
         };
         verify_block(&block, &hash).map_err(|e| Error::new(e.to_string()))?;
-        let sig = signature(&self.seed, &msg_hash(MsgKind::LaneProposal, &block));
+        let sig = signature(
+            u64::MAX,
+            &self.seed,
+            &msg_hash(MsgKind::LaneProposal, &block),
+        );
         let signed = SignedBlock {
             msg: Some(block),
             sig,
@@ -248,7 +252,12 @@ impl Lanes {
         let Some(sig) = sig.sig.as_deref() else {
             return err("malformed lane proposal signature");
         };
-        if !hot::verify(&validator, &msg_hash(MsgKind::LaneProposal, block), sig) {
+        if !hot::verify(
+            u64::MAX,
+            &validator,
+            &msg_hash(MsgKind::LaneProposal, block),
+            sig,
+        ) {
             return Err(Error {
                 msg: "bad lane proposal signature".into(),
                 bad_signature: true,
@@ -333,7 +342,7 @@ impl Lanes {
                 sig: if hot::enabled() {
                     None
                 } else {
-                    signature(&self.seed, &lane_vote_hash(&vote))
+                    signature(epoch, &self.seed, &lane_vote_hash(&vote))
                 },
                 msg: Some(vote),
             }),

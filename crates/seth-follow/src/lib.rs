@@ -36,7 +36,7 @@ use seth_lthash::LtHash;
 use seth_p2p::autobahn::{AppQc, LaneBlockPos};
 use seth_p2p::follow::{skipped_road, Epochs, Follower, Genesis, Held, RoadBlock};
 #[cfg(feature = "pq")]
-use seth_p2p::hot::Cert;
+use seth_p2p::hot::{Cert, Schedule};
 use seth_p2p::serve::Data;
 #[cfg(feature = "pq")]
 use seth_pq::hot::Scheme;
@@ -1864,6 +1864,8 @@ fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec
     // A state from before app hashes committed to the chain ID chains on
     // hashes no current seid signs.
     out.extend_from_slice(b"app-hash-chain-id");
+    #[cfg(feature = "pq")]
+    seth_p2p::hot::fingerprint(&mut out);
     out
 }
 
@@ -1874,7 +1876,7 @@ fn load(autobahn: &[u8]) -> Result<(Committee, Vec<Peer>, Routes)> {
     let doc = seth_giga::autobahn_json::read(autobahn).map_err(invalid)?;
     let config: Value = serde_json::from_str(&doc.text).map_err(invalid)?;
     #[cfg(not(feature = "pq"))]
-    if !config["pq_consensus"].is_null() {
+    if !config["pq_consensus"].is_null() || !config["pq_consensus_schedule"].is_null() {
         return Err(invalid("pq_consensus requires --features pq"));
     }
     let validators = config["validators"]
@@ -1901,9 +1903,10 @@ fn load(autobahn: &[u8]) -> Result<(Committee, Vec<Peer>, Routes)> {
                 .to_owned(),
         });
     }
+    let committee = Committee::new(members).map_err(invalid)?;
     #[cfg(feature = "pq")]
     install_hot_keys(&config, validators)?;
-    Ok((Committee::new(members).map_err(invalid)?, peers, routes))
+    Ok((committee, peers, routes))
 }
 
 /// The height from which the network authorizes a batch, which its
@@ -1923,18 +1926,45 @@ fn h_batch(autobahn: &[u8]) -> Result<Option<u64>> {
     }
 }
 
-/// Makes the committee sign post-quantum if the network names a scheme in
-/// `pq_consensus`: every validator then has a `pq_root_key`, its
-/// SLH-DSA-SHA2-256s root key, and a `pq_hot_cert`, that key's certificate
-/// of the validator's hot key.
+/// `pq_consensus` supplies epoch zero. The schedule lists only changes.
+#[cfg(feature = "pq")]
+fn schedule(initial: &Value, changes: &Value) -> Result<Schedule> {
+    let scheme = |v: &Value| {
+        v.as_str()
+            .and_then(Scheme::parse)
+            .ok_or_else(|| invalid("unknown pq_consensus scheme"))
+    };
+    let mut entries = vec![(0, scheme(initial)?)];
+    let rows = match changes {
+        Value::Null => return Schedule::new(entries).map_err(invalid),
+        Value::Array(rows) => rows,
+        _ => return Err(invalid("expected an array in pq_consensus_schedule")),
+    };
+    for row in rows {
+        let Some([from, name]) = row.as_array().map(Vec::as_slice) else {
+            return Err(invalid("expected [epoch, scheme] in pq_consensus_schedule"));
+        };
+        let epoch = from
+            .as_u64()
+            .ok_or_else(|| invalid("invalid pq_consensus epoch"))?;
+        entries.push((epoch, scheme(name)?));
+    }
+    Schedule::new(entries).map_err(invalid)
+}
+
 #[cfg(feature = "pq")]
 fn install_hot_keys(config: &Value, validators: &[Value]) -> Result<()> {
-    let scheme = match &config["pq_consensus"] {
-        Value::Null => return Ok(()),
-        Value::String(name) if name == "mldsa87" => Scheme::MlDsa87,
-        Value::String(name) if name == "mldsa65" => Scheme::MlDsa65,
-        other => return Err(invalid(format!("unknown pq_consensus {other}"))),
-    };
+    let changes = &config["pq_consensus_schedule"];
+    if config["pq_consensus"].is_null() && changes.is_null() {
+        return Ok(());
+    }
+    let schedule = schedule(&config["pq_consensus"], changes)?;
+    let limit = seth_p2p::giga::SHAKE_MEMBERS;
+    if schedule.uses_shake() && validators.len() > limit {
+        return Err(invalid(format!(
+            "SHAKE committee messages support at most {limit} validators"
+        )));
+    }
     let mut keys = Vec::new();
     for v in validators {
         let member = key(&v["validator_key"], "validator:ed25519:public:")?;
@@ -1946,7 +1976,7 @@ fn install_hot_keys(config: &Value, validators: &[Value]) -> Result<()> {
         };
         let root: [u8; seth_pq::root::PUBLIC_LEN] = field("pq_root_key")?
             .try_into()
-            .map_err(|_| invalid("pq_root_key is not 64 bytes"))?;
+            .map_err(|_| invalid("pq_root_key is not 48 bytes"))?;
         // One certificate, or the first and each rotation since.
         let certs: Vec<Cert> = match &v["pq_hot_cert"] {
             Value::Array(certs) => certs.iter().filter_map(Value::as_str).collect(),
@@ -1955,11 +1985,17 @@ fn install_hot_keys(config: &Value, validators: &[Value]) -> Result<()> {
         .into_iter()
         .filter_map(|cert| Cert::decode(&hex::decode(cert).ok()?))
         .collect();
-        let hot = Cert::newest(&certs, &root, &member, scheme);
-        keys.push((member, hot.ok_or_else(|| invalid("no valid pq_hot_cert"))?));
+        for scheme in schedule.required() {
+            let hot = Cert::newest(&certs, &root, &member, scheme).ok_or_else(|| {
+                invalid(format!(
+                    "no valid pq_hot_cert for {scheme:?} on {}",
+                    hex::encode(member)
+                ))
+            })?;
+            keys.push((member, hot));
+        }
     }
-    seth_p2p::hot::install(scheme, keys);
-    Ok(())
+    seth_p2p::hot::install(schedule, keys).map_err(invalid)
 }
 
 fn key(v: &Value, prefix: &str) -> Result<[u8; 32]> {
@@ -2379,8 +2415,42 @@ mod tests {
     #[cfg(not(feature = "pq"))]
     #[test]
     fn refuses_pq_consensus_before_loading_validators() {
-        let err = load(br#"{"pq_consensus":"mldsa65"}"#).err().unwrap();
-        assert!(err.to_string().contains("--features pq"));
+        for config in [
+            r#"{"pq_consensus":"mldsa65"}"#,
+            r#"{"pq_consensus_schedule":[[1,"shake192f"]]}"#,
+        ] {
+            let err = load(config.as_bytes()).err().unwrap();
+            assert!(err.to_string().contains("--features pq"));
+        }
+    }
+
+    #[cfg(feature = "pq")]
+    #[test]
+    fn pq_consensus_only_moves_forward() {
+        use serde_json::json;
+        use Scheme::{MlDsa65, MlDsa87, Shake192f};
+        let initial = json!("mldsa65");
+        let fixed = schedule(&initial, &Value::Null).unwrap();
+        assert_eq!(fixed.required().collect::<Vec<_>>(), [MlDsa65, Shake192f]);
+        assert!(!fixed.uses_shake());
+        let steps = schedule(&initial, &json!([[3, "mldsa87"], [5, "shake192f"]])).unwrap();
+        assert_eq!(
+            [0, 2, 3, 4, 5, u64::MAX].map(|e| steps.at(e)),
+            [MlDsa65, MlDsa65, MlDsa87, MlDsa87, Shake192f, Shake192f]
+        );
+        assert!(schedule(&Value::Null, &json!([[1, "shake192f"]])).is_err());
+        for bad in [
+            json!("mldsa87"),
+            json!([[0, "shake192f"]]),
+            json!([[3, "mldsa87"], [2, "shake192f"]]),
+            json!([[1, "shake192f"], [2, "mldsa65"]]),
+            json!([[2, "mldsa65"]]),
+            json!([[1, "unknown"]]),
+            json!([["1", "mldsa87"]]),
+            json!([[1, "shake192f", 1]]),
+        ] {
+            assert!(schedule(&initial, &bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

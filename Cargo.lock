@@ -4943,7 +4943,9 @@ dependencies = [
  "fips204",
  "fips205",
  "libcrux-ml-dsa",
+ "seth-slh",
  "sha2 0.10.9",
+ "shake",
  "slh-dsa",
 ]
 

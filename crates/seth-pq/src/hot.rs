@@ -1,20 +1,22 @@
-//! The validator hot key uses primary ML-DSA-65 or optional ML-DSA-87.
+//! The validator hot key uses ML-DSA or the SLH-DSA-SHAKE-192f backup.
 //! AWS-LC signs under the empty FIPS 204 context, so the domain tag is the
 //! head of the signed message instead: `len(tag) || tag || msg`.
 
-use crate::account::{ML_DSA_65 as ML_DSA_65_ID, ML_DSA_87 as ML_DSA_87_ID};
+use crate::account::{
+    self, ML_DSA_65 as ML_DSA_65_ID, ML_DSA_87 as ML_DSA_87_ID, SLH_DSA_SHAKE_192F,
+};
 use aws_lc_rs::signature::{KeyPair as _, ParsedPublicKey};
 use aws_lc_rs::signature::{
-    PqdsaKeyPair, PqdsaSigningAlgorithm, PqdsaVerificationAlgorithm, ML_DSA_65, ML_DSA_65_SIGNING,
-    ML_DSA_87, ML_DSA_87_SIGNING,
+    PqdsaKeyPair, ML_DSA_65, ML_DSA_65_SIGNING, ML_DSA_87, ML_DSA_87_SIGNING,
 };
 
-/// Which ML-DSA parameter set a hot key uses; the byte is its wire id.
+/// The byte is the same scheme ID as for accounts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Scheme {
     MlDsa65 = ML_DSA_65_ID,
     MlDsa87 = ML_DSA_87_ID,
+    Shake192f = SLH_DSA_SHAKE_192F,
 }
 
 impl Scheme {
@@ -22,36 +24,26 @@ impl Scheme {
         match id {
             ML_DSA_65_ID => Some(Self::MlDsa65),
             ML_DSA_87_ID => Some(Self::MlDsa87),
+            SLH_DSA_SHAKE_192F => Some(Self::Shake192f),
+            _ => None,
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "mldsa65" => Some(Self::MlDsa65),
+            "mldsa87" => Some(Self::MlDsa87),
+            "shake192f" => Some(Self::Shake192f),
             _ => None,
         }
     }
 
     pub const fn public_len(self) -> usize {
-        match self {
-            Self::MlDsa65 => 1952,
-            Self::MlDsa87 => 2592,
-        }
+        account::scheme(self as u8).unwrap().public_len
     }
 
     pub const fn signature_len(self) -> usize {
-        match self {
-            Self::MlDsa65 => 3309,
-            Self::MlDsa87 => 4627,
-        }
-    }
-
-    fn signing(self) -> &'static PqdsaSigningAlgorithm {
-        match self {
-            Self::MlDsa65 => &ML_DSA_65_SIGNING,
-            Self::MlDsa87 => &ML_DSA_87_SIGNING,
-        }
-    }
-
-    fn verification(self) -> &'static PqdsaVerificationAlgorithm {
-        match self {
-            Self::MlDsa65 => &ML_DSA_65,
-            Self::MlDsa87 => &ML_DSA_87,
-        }
+        account::scheme(self as u8).unwrap().signature_len
     }
 }
 
@@ -61,31 +53,50 @@ fn tagged(tag: &[u8], msg: &[u8]) -> Vec<u8> {
 }
 
 /// A hot signing key.
-pub struct Key {
-    scheme: Scheme,
-    pair: PqdsaKeyPair,
+pub struct Key(Signing);
+
+enum Signing {
+    Ml(Scheme, PqdsaKeyPair),
+    Slh(seth_slh::Signer),
 }
 
 impl Key {
     pub fn from_seed(scheme: Scheme, seed: &[u8; 32]) -> Self {
-        let pair =
-            PqdsaKeyPair::from_seed(scheme.signing(), seed).expect("an ML-DSA seed is 32 bytes");
-        Self { scheme, pair }
+        let algorithm = match scheme {
+            Scheme::MlDsa65 => &ML_DSA_65_SIGNING,
+            Scheme::MlDsa87 => &ML_DSA_87_SIGNING,
+            Scheme::Shake192f => {
+                let [sk, prf, pk] = crate::committee_seeds(b"sei_giga_pq_hot_192f", seed);
+                return Self(Signing::Slh(seth_slh::Signer::new(&sk, &prf, &pk)));
+            }
+        };
+        let pair = PqdsaKeyPair::from_seed(algorithm, seed).expect("an ML-DSA seed is 32 bytes");
+        Self(Signing::Ml(scheme, pair))
     }
 
     pub fn scheme(&self) -> Scheme {
-        self.scheme
+        match &self.0 {
+            Signing::Ml(scheme, _) => *scheme,
+            Signing::Slh(_) => Scheme::Shake192f,
+        }
     }
 
     pub fn public(&self) -> Vec<u8> {
-        self.pair.public_key().as_ref().to_vec()
+        match &self.0 {
+            Signing::Ml(_, pair) => pair.public_key().as_ref().to_vec(),
+            Signing::Slh(key) => key.public(),
+        }
     }
 
     pub fn sign(&self, tag: &[u8], msg: &[u8]) -> Vec<u8> {
-        let mut sig = vec![0; self.scheme.signature_len()];
-        let n = self
-            .pair
-            .sign(&tagged(tag, msg), &mut sig)
+        let message = tagged(tag, msg);
+        let (scheme, pair) = match &self.0 {
+            Signing::Slh(key) => return key.sign(&message),
+            Signing::Ml(scheme, pair) => (scheme, pair),
+        };
+        let mut sig = vec![0; scheme.signature_len()];
+        let n = pair
+            .sign(&message, &mut sig)
             .expect("the buffer holds a signature");
         debug_assert_eq!(n, sig.len());
         sig
@@ -97,7 +108,13 @@ impl Key {
 pub struct Public {
     scheme: Scheme,
     bytes: Vec<u8>,
-    parsed: ParsedPublicKey,
+    parsed: Verification,
+}
+
+#[derive(Clone)]
+enum Verification {
+    Ml(ParsedPublicKey),
+    Slh(slh_dsa::VerifyingKey<slh_dsa::Shake192f>),
 }
 
 impl Public {
@@ -106,7 +123,11 @@ impl Public {
         if bytes.len() != scheme.public_len() {
             return None;
         }
-        let parsed = ParsedPublicKey::new(scheme.verification(), bytes).ok()?;
+        let parsed = match scheme {
+            Scheme::MlDsa65 => Verification::Ml(ParsedPublicKey::new(&ML_DSA_65, bytes).ok()?),
+            Scheme::MlDsa87 => Verification::Ml(ParsedPublicKey::new(&ML_DSA_87, bytes).ok()?),
+            Scheme::Shake192f => Verification::Slh(bytes.try_into().ok()?),
+        };
         Some(Self {
             scheme,
             bytes: bytes.to_vec(),
@@ -123,8 +144,16 @@ impl Public {
     }
 
     pub fn verify(&self, tag: &[u8], msg: &[u8], sig: &[u8]) -> bool {
-        sig.len() == self.scheme.signature_len()
-            && self.parsed.verify_sig(&tagged(tag, msg), sig).is_ok()
+        if sig.len() != self.scheme.signature_len() || tag.len() > u8::MAX as usize {
+            return false;
+        }
+        let message = tagged(tag, msg);
+        match &self.parsed {
+            Verification::Ml(key) => key.verify_sig(&message, sig).is_ok(),
+            Verification::Slh(key) => sig
+                .try_into()
+                .is_ok_and(|sig| key.try_verify_with_context(&message, &[], &sig).is_ok()),
+        }
     }
 }
 
@@ -140,12 +169,20 @@ mod tests {
 
     #[test]
     fn signs_under_a_tag_at_the_exact_lengths() {
-        for scheme in [Scheme::MlDsa65, Scheme::MlDsa87] {
+        for scheme in [Scheme::MlDsa65, Scheme::MlDsa87, Scheme::Shake192f] {
             let key = Key::from_seed(scheme, &[1; 32]);
             let public = Public::new(scheme, &key.public()).unwrap();
             let sig = key.sign(b"tag", b"msg");
             assert_eq!(sig.len(), scheme.signature_len());
             assert!(public.verify(b"tag", b"msg", &sig));
+            #[cfg(feature = "cross-check")]
+            if scheme == Scheme::Shake192f {
+                use fips205::slh_dsa_shake_192f as other;
+                use fips205::traits::{SerDes as _, Verifier as _};
+                let pk =
+                    other::PublicKey::try_from_bytes(public.bytes().try_into().unwrap()).unwrap();
+                assert!(pk.verify(b"\x03tagmsg", &sig.clone().try_into().unwrap(), b""));
+            }
             assert!(!public.verify(b"ta", b"gmsg", &sig));
             assert!(!public.verify(b"tag", b"msh", &sig));
             assert!(!public.verify(b"tag", b"msg", &sig[1..]));
@@ -153,7 +190,7 @@ mod tests {
             assert_eq!(Scheme::from_id(scheme as u8), Some(scheme));
         }
         for id in [
-            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0a, 0x0b, 0x0c, 0x44, 0x65, 0x87,
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0a, 0x0c, 0x44, 0x65, 0x87,
         ] {
             assert_eq!(Scheme::from_id(id), None);
         }

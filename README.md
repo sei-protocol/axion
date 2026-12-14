@@ -22,7 +22,11 @@ The default build is classical. It omits post-quantum (PQ) RPC methods and refus
 
 The feature adds support, not activation. The registry controls account authorization, `h_batch` controls batching, and `pq_consensus` selects committee signatures and hybrid peer key agreement. Relay transactions remain unauthorized. The `seth-pqload` and `seth-pqscale` tools also require `--features pq`.
 
-**Upgrading a PQ committee:** The offline root signs the scheme byte. Certificates with the old IDs `0x65` and `0x87` cannot be converted by editing that byte. Before upgrading, have each validator reissue its certificate offline with `seth_p2p::hot::Cert::certify`, its existing validator and hot public keys, a higher serial and the matching scheme (`0x08` for ML-DSA-65 or `0x09` for ML-DSA-87). Hex-encode the result of `Cert::encode` and replace that validator's `pq_hot_cert` in the committee configuration. Distribute the complete configuration to all validators and followers and switch binaries together. A missing valid certificate prevents startup.
+**Upgrading a PQ committee:** Use a fresh data directory and distribute the same configuration to all validators and followers. Old SHA2 roots and certificates are incompatible. Each validator needs a separate offline SLH-DSA-SHAKE-192f root. Set `pq_root_key` to its 48-byte public key in hex. Use `seth_p2p::hot::Cert::certify` offline and put the hex-encoded `Cert::encode` results in `pq_hot_cert` as an array. Certify every scheduled key and the SHAKE backup even when no switch is planned. Seth selects the highest valid serial per scheme. The node derives its hot keys from the validator seed, not from the offline root.
+
+**Scheduling a switch:** Set `pq_consensus` to `mldsa65` (`0x08`), `mldsa87` (`0x09`) or `shake192f` (`0x0b`). For example, with `mldsa65` and `pq_consensus_schedule: [[5, "shake192f"]]`, votes, road proposals and certificates from epochs 0–4 keep using ML-DSA-65. Epoch 5 and later use SHAKE. Handshakes and signed lane blocks have no epoch and use the last scheduled scheme from startup. Schedules that use SHAKE support at most 40 validators.
+
+List changes in increasing epoch order and never repeat a scheme. The schedule is fixed at startup and pinned to the data directory, not selected by governance or by a timeout. To generate a local test network with that switch, add `--consensus mldsa65 --fallback-epoch 5` to `seth-pqload net`.
 
 ### Run a local validator network
 

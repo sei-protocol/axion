@@ -147,8 +147,8 @@ impl Committee {
         self.total - (self.total - 1) / 3
     }
 
-    fn verify_qc(&self, hash: &Hash, sigs: &[Signature]) -> Result<()> {
-        self.verify_qc_at(hash, sigs, self.quorum())
+    fn verify_qc(&self, epoch: u64, hash: &Hash, sigs: &[Signature]) -> Result<()> {
+        self.verify_qc_at(epoch, hash, sigs, self.quorum())
     }
 
     /// The weight of faulty validators the committee tolerates: `3f < n`.
@@ -188,7 +188,7 @@ impl Committee {
         unreachable!("y < total weight")
     }
 
-    fn verify_qc_at(&self, hash: &Hash, sigs: &[Signature], quorum: u64) -> Result<()> {
+    fn verify_qc_at(&self, epoch: u64, hash: &Hash, sigs: &[Signature], quorum: u64) -> Result<()> {
         if sigs.len() > self.members.len() {
             bail!(
                 "{} signatures from {} validators",
@@ -206,7 +206,7 @@ impl Committee {
             if signers.contains(&k) {
                 bail!("duplicate signature");
             }
-            if !hot::verify(&k, hash, req(s.sig.as_deref(), "sig")?) {
+            if !hot::verify(epoch, &k, hash, req(s.sig.as_deref(), "sig")?) {
                 return Err(Error::bad_signature("bad signature"));
             }
             signers.push(k);
@@ -341,7 +341,7 @@ pub fn verify_commit_qc(qc: &CommitQc, ep: &Epoch) -> Result<RoadBlockHeader> {
         header: Some(header),
         view_number: Some(req(vote.view_number, "view_number")?),
     };
-    c.verify_qc(&msg_hash(MsgKind::CommitVote, &signed), &qc.sigs)?;
+    c.verify_qc(ep.index, &msg_hash(MsgKind::CommitVote, &signed), &qc.sigs)?;
     Ok(signed.header.unwrap())
 }
 
@@ -467,7 +467,7 @@ pub fn verify_app_qc(q: &AppQc, ep: &Epoch) -> Result<AppProposal> {
         req(p.road_index, "road_index")?,
     )?;
     ep.committee
-        .verify_qc(&msg_hash(MsgKind::AppVote, p), &q.sigs)?;
+        .verify_qc(ep.index, &msg_hash(MsgKind::AppVote, p), &q.sigs)?;
     Ok(p.clone())
 }
 
@@ -498,7 +498,12 @@ pub fn verify_state_sync_proof(p: &StateSyncProof, ep: &Epoch) -> Result<(Road, 
 pub fn verify_app_vote(v: &SignedAppVote, ep: &Epoch) -> Result<([u8; 32], AppProposal)> {
     let vote = app_vote(v)?;
     ep.check(vote.epoch_index.unwrap(), vote.road_index.unwrap())?;
-    let signer = signer(&v.sig, &msg_hash(MsgKind::AppVote, &vote), &ep.committee)?;
+    let signer = signer(
+        ep.index,
+        &v.sig,
+        &msg_hash(MsgKind::AppVote, &vote),
+        &ep.committee,
+    )?;
     Ok((signer, vote))
 }
 
@@ -506,7 +511,12 @@ pub fn verify_app_vote(v: &SignedAppVote, ep: &Epoch) -> Result<([u8; 32], AppPr
 /// and road to the caller; returns its signer and the vote it signs.
 pub fn app_vote_signer(v: &SignedAppVote, c: &Committee) -> Result<([u8; 32], AppProposal)> {
     let vote = app_vote(v)?;
-    let signer = signer(&v.sig, &msg_hash(MsgKind::AppVote, &vote), c)?;
+    let signer = signer(
+        vote.epoch_index.unwrap(),
+        &v.sig,
+        &msg_hash(MsgKind::AppVote, &vote),
+        c,
+    )?;
     Ok((signer, vote))
 }
 
@@ -542,7 +552,7 @@ pub fn verify_lane_qc(q: &LaneQc, ep: &Epoch) -> Result<Hash> {
     let c = &ep.committee;
     let vote = req(q.vote.as_ref(), "vote")?;
     let hash = block_header_hash(lane_vote_in(vote, ep)?)?;
-    c.verify_qc_at(&lane_vote_hash(vote), &q.sigs, c.faulty() + 1)?;
+    c.verify_qc_at(ep.index, &lane_vote_hash(vote), &q.sigs, c.faulty() + 1)?;
     Ok(hash)
 }
 
@@ -559,7 +569,12 @@ pub fn verify_lane_vote(v: &SignedLaneVote, ep: &Epoch) -> Result<([u8; 32], Has
 pub fn lane_vote_signer(v: &SignedLaneVote, c: &Committee) -> Result<([u8; 32], Hash)> {
     let vote = req(v.msg.as_ref(), "msg")?;
     let hash = block_header_hash(req(vote.header.as_ref(), "header")?)?;
-    let signer = signer(&v.sig, &lane_vote_hash(vote), c)?;
+    let signer = signer(
+        req(vote.epoch_index, "epoch_index")?,
+        &v.sig,
+        &lane_vote_hash(vote),
+        c,
+    )?;
     Ok((signer, hash))
 }
 
@@ -593,13 +608,13 @@ fn prepare_vote(v: &PrepareVote, ep: &Epoch) -> Result<(PrepareVote, View)> {
     Ok((vote, view))
 }
 
-fn signer(sig: &Option<Signature>, hash: &Hash, c: &Committee) -> Result<[u8; 32]> {
+fn signer(epoch: u64, sig: &Option<Signature>, hash: &Hash, c: &Committee) -> Result<[u8; 32]> {
     let sig = req(sig.as_ref(), "sig")?;
     let signer = key(&sig.key)?;
     if c.member(&signer).is_none() {
         bail!("vote from a non-validator");
     }
-    if !hot::verify(&signer, hash, req(sig.sig.as_deref(), "sig")?) {
+    if !hot::verify(epoch, &signer, hash, req(sig.sig.as_deref(), "sig")?) {
         return Err(Error::bad_signature("bad vote signature"));
     }
     Ok(signer)
@@ -613,6 +628,7 @@ pub fn verify_prepare_vote(
 ) -> Result<([u8; 32], PrepareVote, View)> {
     let (vote, view) = prepare_vote(req(v.msg.as_ref(), "msg")?, ep)?;
     let signer = signer(
+        ep.index,
         &v.sig,
         &msg_hash(MsgKind::PrepareVote, &vote),
         &ep.committee,
@@ -638,7 +654,12 @@ pub fn verify_commit_vote(
         header: p.header,
         view_number: p.view_number,
     };
-    let signer = signer(&v.sig, &msg_hash(MsgKind::CommitVote, &vote), &ep.committee)?;
+    let signer = signer(
+        ep.index,
+        &v.sig,
+        &msg_hash(MsgKind::CommitVote, &vote),
+        &ep.committee,
+    )?;
     Ok((signer, vote, view))
 }
 
@@ -646,7 +667,7 @@ pub fn verify_commit_vote(
 pub fn verify_prepare_qc(q: &PrepareQc, ep: &Epoch) -> Result<View> {
     let (vote, view) = prepare_vote(req(q.vote.as_ref(), "vote")?, ep)?;
     ep.committee
-        .verify_qc(&msg_hash(MsgKind::PrepareVote, &vote), &q.sigs)?;
+        .verify_qc(ep.index, &msg_hash(MsgKind::PrepareVote, &vote), &q.sigs)?;
     Ok(view)
 }
 
@@ -687,6 +708,7 @@ fn timeout_vote(v: &SignedTimeoutVote, ep: &Epoch) -> Result<([u8; 32], View, Op
         bail!("timeout vote from a non-validator");
     }
     if !hot::verify(
+        ep.index,
         &signer,
         &msg_hash(MsgKind::TimeoutVote, msg),
         req(sig.sig.as_deref(), "sig")?,
@@ -828,6 +850,7 @@ pub fn check_signatures(m: &Consensus, c: &Committee, view: View) -> Result<()> 
                 view_number: m.view_number,
             };
             check(
+                view.epoch,
                 req(v.sig.as_ref(), "sig")?,
                 &msg_hash(MsgKind::PrepareVote, &vote),
                 c,
@@ -844,6 +867,7 @@ pub fn check_signatures(m: &Consensus, c: &Committee, view: View) -> Result<()> 
                 view_number: m.view_number,
             };
             check(
+                view.epoch,
                 req(v.sig.as_ref(), "sig")?,
                 &msg_hash(MsgKind::CommitVote, &vote),
                 c,
@@ -873,7 +897,7 @@ fn check_proposal(p: &FullProposal, c: &Committee, view: View) -> Result<()> {
         header: Some(header),
         view_number: Some(number),
     };
-    check(sig, &msg_hash(MsgKind::Proposal, &proposal), c)?;
+    check(view.epoch, sig, &msg_hash(MsgKind::Proposal, &proposal), c)?;
     let members = c.members().len();
     // Checking more than the cache keeps would evict the first signatures
     // before consensus looks them up.
@@ -910,19 +934,19 @@ fn check_proposal(p: &FullProposal, c: &Committee, view: View) -> Result<()> {
                 bail!("duplicate signature");
             }
             signers.push(signer);
-            check(s, &hash, c)?;
+            check(view.epoch, s, &hash, c)?;
         }
     }
     Ok(())
 }
 
 /// Checks `sig` over `hash` if a member of `c` made it.
-fn check(sig: &Signature, hash: &Hash, c: &Committee) -> Result<()> {
+fn check(epoch: u64, sig: &Signature, hash: &Hash, c: &Committee) -> Result<()> {
     let signer = key(&sig.key)?;
     if c.member(&signer).is_none() {
         bail!("signer is not a validator");
     }
-    if !hot::verify(&signer, hash, req(sig.sig.as_deref(), "sig")?) {
+    if !hot::verify(epoch, &signer, hash, req(sig.sig.as_deref(), "sig")?) {
         return Err(Error::bad_signature("bad signature"));
     }
     Ok(())
@@ -960,6 +984,7 @@ pub fn verify_full_proposal(p: &FullProposal, vs: &ViewSpec) -> Result<Proposal>
         bail!("proposal not from the view's leader");
     }
     if !hot::verify(
+        ep.index,
         &signer,
         &msg_hash(MsgKind::Proposal, &proposal),
         req(sig.sig.as_deref(), "sig")?,
@@ -1129,7 +1154,7 @@ pub fn tip_vote_signer(v: &SignedTipVote, ep: &Epoch) -> Result<[u8; 32]> {
     if !vote.tips.iter().all(well_formed) {
         bail!("a tip that is not a block number and a hash");
     }
-    signer(&v.sig, &tip_vote_hash(vote), &ep.committee)
+    signer(ep.index, &v.sig, &tip_vote_hash(vote), &ep.committee)
 }
 
 /// The hash a member signs to vote `v`.

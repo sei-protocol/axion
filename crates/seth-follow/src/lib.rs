@@ -63,6 +63,7 @@ use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::prelude::*;
 
 mod admission;
+mod app_hash;
 #[cfg(test)]
 mod bench;
 mod changelog;
@@ -70,6 +71,9 @@ mod cpus;
 mod disk;
 mod epochs;
 mod following;
+mod saves;
+use app_hash::AppHashTracker;
+use saves::SaveState;
 mod genesis;
 mod history;
 mod hosts;
@@ -207,27 +211,17 @@ struct Chain {
     tip: Tip,
     /// Road `next - 1` as the RPC serves it, if it executed or was recorded.
     head: Option<Arc<Road>>,
+    /// Execution has applied through `next - 1`. Confirmation and saves can lag.
     next: u64,
     /// The road this run started executing from.
     started: u64,
-    computed: BTreeMap<u64, Computed>,
-    checked: u64,
-    /// AppQCs for roads not executed yet. They outlive the peer that sent
-    /// them, and a stream is read only while fewer than [`QUEUED_APP_QCS`]
-    /// are queued.
-    signed: BTreeMap<u64, Hash>,
+    hashes: AppHashTracker,
     store: Option<Arc<dyn Store>>,
     /// Records executed roads into the store's history.
     recorder: Option<Arc<Recorder>>,
     /// The recorded roads the RPC read last.
     recent_roads: Arc<RecentRoads>,
-    saved: u64,
-    /// The checked road of the last finished save.
-    saved_checked: u64,
-    saving: Option<Saving>,
-    /// A save frozen at a snapshot's road while another ran, which starts
-    /// as that one finishes.
-    queued: Option<Frozen>,
+    saves: SaveState,
     /// Set from when road `next` does not execute until the follow loop has
     /// saved the chain before it halts.
     save_before_halt: bool,
@@ -371,8 +365,8 @@ impl Chain {
         };
         let app_hash = hex::encode(tip.app_hash);
         info!(road = next, checked, %app_hash, "resuming");
-        (self.next, self.checked, self.tip) = (next, checked, tip);
-        (self.computed, self.state, self.saved) = (computed, state, next - 1);
+        (self.next, self.hashes.checked, self.tip) = (next, checked, tip);
+        (self.hashes.computed, self.state, self.saves.saved) = (computed, state, next - 1);
         self.published.reset(&self.state, next);
         self.head = store.road(next - 1)?.map(Arc::new);
         Ok(true)
@@ -454,7 +448,7 @@ impl Chain {
         }
         self.tip = executed.tip;
         drop_apart((output, self.head.replace(Arc::new(road))));
-        self.computed.insert(
+        self.hashes.record(
             index,
             Computed {
                 app: executed.tip.app_hash,
@@ -463,9 +457,6 @@ impl Chain {
                 receipts: executed.receipt_hash,
             },
         );
-        while self.computed.len() as u64 > KEEP {
-            self.computed.pop_first();
-        }
         self.next = index + 1;
         self.published.road(accounts, self.next);
         self.published
@@ -484,47 +475,6 @@ impl Chain {
         };
         let keep_from = (road.number + 1).saturating_sub(self.history);
         Some((recorder.clone(), road.clone(), keep_from))
-    }
-
-    /// Checks an AppQC against the computed app hash, or queues it until its
-    /// road executes.
-    fn receive_qc(&mut self, road: u64, signed: Hash, qc: &AppQc) -> std::result::Result<(), Halt> {
-        if let Some(s) = &mut self.snapshots {
-            s.signed(road, qc);
-        }
-        if let Some(s) = &mut self.state_sync {
-            s.signed(road, qc);
-        }
-        self.receive(road, signed)
-    }
-
-    fn receive(&mut self, road: u64, signed: Hash) -> std::result::Result<(), Halt> {
-        if road < self.next {
-            return self.check(road, signed);
-        }
-        let replaced = self.signed.insert(road, signed);
-        METRICS
-            .app_qcs_queued
-            .store(self.signed.len() as u64, Relaxed);
-        match replaced {
-            Some(other) if other != signed => Err(Halt::Fatal(format!(
-                "road {road}: the committee signed both app hash {} and {}",
-                hex::encode(other),
-                hex::encode(signed)
-            ))),
-            _ => Ok(()),
-        }
-    }
-
-    /// How many executed roads no AppQC has confirmed yet.
-    fn unchecked(&self) -> u64 {
-        self.next - self.checked - 1
-    }
-
-    /// Whether to wait for an AppQC before executing more roads: half of
-    /// [`KEEP`] roads are unchecked and none queued will check once they run.
-    fn awaits_app_qc(&self) -> bool {
-        self.unchecked() >= KEEP / 2 && self.signed.range(self.next..).next().is_none()
     }
 
     /// Registers the epochs the executed head reaches, then hands the head
@@ -566,61 +516,9 @@ impl Chain {
         let Some(v) = &self.validator else {
             return;
         };
-        for (&road, computed) in self.computed.range(self.checked + 1..) {
+        for (&road, computed) in self.hashes.computed.range(self.hashes.checked + 1..) {
             v.app_vote(road, computed.app);
         }
-    }
-
-    /// Checks the queued AppQCs whose roads have executed.
-    fn settle(&mut self) -> std::result::Result<(), Halt> {
-        while let Some((road, signed)) = self.signed.pop_first() {
-            if road >= self.next {
-                self.signed.insert(road, signed);
-                break;
-            }
-            self.check(road, signed)?;
-        }
-        METRICS
-            .app_qcs_queued
-            .store(self.signed.len() as u64, Relaxed);
-        Ok(())
-    }
-
-    /// Compares an AppQC with the road it certifies, already executed.
-    /// Each app hash chains its predecessor, so a match also confirms every
-    /// earlier road; an AppQC at or below the checked road adds nothing.
-    fn check(&mut self, road: u64, signed: Hash) -> std::result::Result<(), Halt> {
-        let Some(c) = self.computed.get(&road) else {
-            if road <= self.checked {
-                return Ok(());
-            }
-            return Err(Halt::Fatal(format!(
-                "road {road}: AppQC for a road whose hashes are no longer kept"
-            )));
-        };
-        if c.app != signed {
-            return Err(Halt::Fatal(format!(
-                "road {road}: committee signed app hash {}, Seth computed {} \
-                 (state {}, BUD {}, receipts {})",
-                hex::encode(signed),
-                hex::encode(c.app),
-                hex::encode(c.state),
-                hex::encode(c.bud),
-                hex::encode(c.receipts),
-            )));
-        }
-        if road <= self.checked {
-            return Ok(());
-        }
-        self.checked = road;
-        METRICS.checked_road.store(road, Relaxed);
-        if let Some(s) = &mut self.snapshots {
-            s.poll(road);
-        }
-        if let Some(s) = &mut self.state_sync {
-            s.poll(road);
-        }
-        Ok(())
     }
 
     /// Takes the committees of the state's epoch registry row into the
@@ -637,186 +535,10 @@ impl Chain {
     /// checked road of the last finished save, or of now without a store.
     fn keep_from(&self) -> u64 {
         match self.store {
-            Some(_) => self.saved_checked + 1,
-            None => self.checked + 1,
+            Some(_) => self.saves.checked + 1,
+            None => self.hashes.checked + 1,
         }
     }
-
-    /// Whether enough roads have executed since the last save to save again.
-    fn save_due(&self) -> bool {
-        self.store.is_some() && self.next > self.saved + SAVE_EVERY
-    }
-
-    /// Whether the last road executed is to be snapshotted and not saved yet.
-    fn snapshot_due(&self) -> bool {
-        let road = self.next - 1;
-        self.saved < road
-            && (self.snapshots.as_ref().is_some_and(|s| s.wants(road))
-                || self.state_sync.as_ref().is_some_and(|s| s.wants(road)))
-    }
-
-    /// Starts saving the state to `--data`, if set, with the roads not yet
-    /// checked, unless a save is running. Execution goes on meanwhile.
-    fn start_save(&mut self) {
-        if self.saving.is_none() {
-            if let Some(frozen) = self.freeze_save() {
-                self.spawn_save(frozen);
-            }
-        }
-    }
-
-    /// Saves the state as it is now, at once or as soon as the running save
-    /// finishes, so a snapshot of this road never waits for that save.
-    fn start_snapshot_save(&mut self) {
-        match self.saving {
-            None => self.start_save(),
-            Some(_) => self.queued = self.freeze_save(),
-        }
-    }
-
-    /// Freezes the state for a save, if the chain has a store.
-    fn freeze_save(&mut self) -> Option<Frozen> {
-        self.store.as_ref()?;
-        // A validator may save as checked only the roads whose AppQCs it has
-        // on disk, as a restart re-votes only the roads after the checked one.
-        // Roads before the hashes kept can't be voted again, so stay checked.
-        let kept = self.computed.keys().next().map_or(self.checked, |r| r - 1);
-        let floor = if self.validator.is_some() {
-            kept.min(self.checked)
-        } else {
-            self.checked
-        };
-        let unchecked = self.computed.range(floor + 1..);
-        let unchecked = unchecked
-            .map(|(road, c)| (*road, c.clone()))
-            .collect::<Vec<_>>();
-        let lattice = self.state.lattice().clone();
-        let layer = self.state.freeze();
-        self.published.reset(&self.state, self.next);
-        Some(Frozen {
-            layer,
-            at: (self.next, self.checked, self.tip),
-            floor,
-            unchecked,
-            lattice,
-        })
-    }
-
-    /// Starts writing `frozen` beside execution. A frozen layer reads
-    /// through the one frozen before it, so it starts only once that one's
-    /// save finished.
-    fn spawn_save(&mut self, frozen: Frozen) {
-        let Some(store) = self.store.clone() else {
-            return;
-        };
-        let (recorder, validator) = (self.recorder.clone(), self.validator.clone());
-        let Frozen {
-            layer,
-            at,
-            floor,
-            unchecked,
-            lattice,
-        } = frozen;
-        let road = at.0 - 1;
-        let frozen = layer.clone();
-        let done = priority::spawn("save", move || {
-            let (next, mut checked, tip) = at;
-            if let Some(recorder) = recorder {
-                recorder.flush()?;
-            }
-            if let Some(v) = validator {
-                let synced = v.sync_app_qcs(floor + 1).inspect_err(|e| {
-                    warn!(error = %e, "saving every road kept as unchecked");
-                });
-                checked = synced.map_or(floor, |gap| checked.min(gap.saturating_sub(1)));
-                checked = checked.max(floor);
-            }
-            let unchecked = unchecked.iter().filter(|(road, _)| *road > checked);
-            let mut unchecked = unchecked.map(|(road, c)| (road, c));
-            let mut changes = frozen.changes();
-            let base = store.save(
-                (next, checked, &tip),
-                &mut unchecked,
-                &mut changes,
-                &lattice,
-            )?;
-            Ok((base, checked))
-        });
-        self.saving = Some(Saving {
-            layer,
-            road,
-            started: Instant::now(),
-            done,
-        });
-    }
-
-    /// Moves the state onto the rows a finished save wrote, first waiting
-    /// for a running one if `wait`, then starts the save queued behind it.
-    fn finish_save(&mut self, wait: bool) -> std::result::Result<(), Halt> {
-        if !wait && !self.saving.as_ref().is_some_and(|s| s.done.is_finished()) {
-            return Ok(());
-        }
-        let Some(saving) = self.saving.take() else {
-            return Ok(());
-        };
-        let (base, checked) = saving
-            .done
-            .join()
-            .map_err(|_| Halt::Fatal("saving the state panicked".into()))?
-            .map_err(|e| Halt::Fatal(format!("saving the state: {e}")))?;
-        if let Some(s) = &mut self.snapshots {
-            s.saved(saving.road, &base);
-            s.poll(self.checked);
-        }
-        if let Some(s) = &mut self.state_sync {
-            s.saved(saving.road, &base);
-            s.poll(self.checked);
-        }
-        *self
-            .saved_rows
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(base.clone());
-        self.published.unfreeze(&saving.layer, base.clone());
-        self.state.unfreeze(&saving.layer, base);
-        Metrics::add_nanos(&METRICS.save_nanos, saving.started.elapsed());
-        METRICS.saves.fetch_add(1, Relaxed);
-        self.saved = saving.road;
-        self.saved_checked = checked;
-        // The layer holds every row the save wrote; freeing them would hold
-        // the chain for tens of milliseconds.
-        priority::spawn("drop-layer", move || drop(saving.layer));
-        if let Some(frozen) = self.queued.take() {
-            self.spawn_save(frozen);
-        }
-        Ok(())
-    }
-
-    /// Saves the state and waits for the save.
-    #[cfg(test)]
-    fn save(&mut self) -> std::result::Result<(), Halt> {
-        self.finish_save(true)?;
-        self.start_save();
-        self.finish_save(true)
-    }
-}
-
-/// The state frozen for a save: the rows changed since the save before it,
-/// the head as of the freeze, and the roads not yet checked then.
-struct Frozen {
-    layer: Arc<Layer>,
-    at: (u64, u64, Tip),
-    floor: u64,
-    unchecked: Vec<(u64, Computed)>,
-    lattice: LtHash,
-}
-
-/// A save of the state up to `road`, writing `layer` beside execution.
-struct Saving {
-    layer: Arc<Layer>,
-    road: u64,
-    started: Instant,
-    /// The rows saved and the road saved as checked.
-    done: thread::JoinHandle<storage::Result<(Arc<dyn Rows>, u64)>>,
 }
 
 /// Writes the upgrade-info.json of a halt at road `block` for `plan` into
@@ -1332,6 +1054,7 @@ impl seth_rpc::Chain for Chain {
         }
         let current = self.next - 1;
         let highest = self
+            .hashes
             .signed
             .last_key_value()
             .map_or(current, |(road, _)| *road);
@@ -1691,7 +1414,7 @@ async fn done_by<T: Send + 'static>(
 /// cut short, as a kill would, and none starts past it; the restart then
 /// resumes from the last save that finished.
 async fn save_head(rpc: &Rpc<Chain>, deadline: Option<Instant>) -> std::result::Result<(), Halt> {
-    while rpc.chain().saving.is_some() {
+    while rpc.chain().saves.running.is_some() {
         if !save_done(rpc, deadline).await {
             let road = rpc.chain().next - 1;
             warn!(road, "stopping before the running save finished");
@@ -1701,7 +1424,7 @@ async fn save_head(rpc: &Rpc<Chain>, deadline: Option<Instant>) -> std::result::
     }
     {
         let mut chain = rpc.chain_mut();
-        if chain.store.is_none() || chain.next <= chain.saved + 1 {
+        if chain.store.is_none() || chain.next <= chain.saves.saved + 1 {
             return Ok(());
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -1742,7 +1465,7 @@ async fn after_saving<T>(rpc: &Rpc<Chain>, halted: T) -> T {
 /// Waits for the running save and any queued behind it, then moves the
 /// state onto the rows they wrote.
 async fn finish_saving(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
-    while rpc.chain().saving.is_some() {
+    while rpc.chain().saves.running.is_some() {
         save_done(rpc, None).await;
         rpc.chain_mut().finish_save(true)?;
     }
@@ -1752,12 +1475,7 @@ async fn finish_saving(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
 /// Waits for a running save to finish, or until `deadline`, without holding
 /// the chain from RPC readers, so that joining it then takes no time.
 async fn save_done(rpc: &Rpc<Chain>, deadline: Option<Instant>) -> bool {
-    while rpc
-        .chain()
-        .saving
-        .as_ref()
-        .is_some_and(|s| !s.done.is_finished())
-    {
+    while rpc.chain().saves.writing() {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return false;
         }
@@ -2656,7 +2374,7 @@ mod tests {
         assert_eq!(pipelined.tip, sequential.tip);
         assert_eq!(pipelined.next, 12);
         assert_eq!(pipelined.state.checksum(), sequential.state.checksum());
-        assert_eq!(pipelined.computed, sequential.computed);
+        assert_eq!(pipelined.hashes.computed, sequential.hashes.computed);
     }
 
     /// A single member stopped with its head executed but not checked makes
@@ -2773,9 +2491,9 @@ mod tests {
 
         let node = Node::open(config(head + 1)).unwrap();
         assert_eq!(node.app_progress().0, head);
-        (chain.next, chain.checked) = (head + 1, head - 1);
+        (chain.next, chain.hashes.checked) = (head + 1, head - 1);
         let app = [5; 32];
-        chain.computed = BTreeMap::from([(
+        chain.hashes.computed = BTreeMap::from([(
             head,
             Computed {
                 app,
@@ -2962,9 +2680,9 @@ mod tests {
                 let store = RedbStore::open(&self.dir(i), Retention::ALL).unwrap();
                 let mut chain = chain();
                 chain.epochs = self.epochs.clone();
-                (chain.next, chain.checked, chain.computed) = (1, 0, BTreeMap::new());
+                (chain.next, chain.hashes.checked, chain.hashes.computed) = (1, 0, BTreeMap::new());
                 chain.resume(&store).unwrap();
-                chain.saved_checked = chain.checked;
+                chain.saves.checked = chain.hashes.checked;
                 chain.store = Some(Arc::new(store));
                 chain.validator = Some(node.clone());
                 chain.vote_unchecked();
@@ -3016,7 +2734,11 @@ mod tests {
         /// and its chain has checked them.
         fn checked(&self, road: u64) -> bool {
             let formed = self.nodes.iter().all(|n| n.app_progress().0 >= road);
-            formed && self.chains.iter().all(|c| c.chain().checked + 1 >= road)
+            formed
+                && self
+                    .chains
+                    .iter()
+                    .all(|c| c.chain().hashes.checked + 1 >= road)
         }
     }
 
@@ -3034,12 +2756,12 @@ mod tests {
                             app: APP,
                             ..computed(road)
                         };
-                        chain.computed.insert(road, c);
+                        chain.hashes.computed.insert(road, c);
                         chain.next += 1;
                         node.app_vote(road, APP);
                     }
                     let formed = node.app_progress().0.min(chain.next) - 1;
-                    chain.checked = chain.checked.max(formed);
+                    chain.hashes.checked = chain.hashes.checked.max(formed);
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -3144,15 +2866,15 @@ mod tests {
         let store = RedbStore::open(temp.path(), Retention::ALL).unwrap();
         chain.store = Some(Arc::new(store));
         chain.validator = Some(seth_validator::node::Node::open(config).unwrap());
-        chain.checked = 8;
+        chain.hashes.checked = 8;
         chain.save().unwrap();
-        assert_eq!(chain.saved_checked, 5);
+        assert_eq!(chain.saves.checked, 5);
         let store = chain.store.take().unwrap();
         let mut resumed = super::tests::chain();
         resumed.resume(&*store).unwrap();
-        assert_eq!(resumed.checked, 5);
+        assert_eq!(resumed.hashes.checked, 5);
         assert_eq!(
-            resumed.computed.keys().copied().collect::<Vec<_>>(),
+            resumed.hashes.computed.keys().copied().collect::<Vec<_>>(),
             [6, 7, 8]
         );
     }
@@ -3209,9 +2931,11 @@ mod tests {
             head: None,
             next: 9,
             started: 9,
-            computed: (6..9).map(|road| (road, computed(road))).collect(),
-            checked: 6,
-            signed: BTreeMap::new(),
+            hashes: AppHashTracker {
+                computed: (6..9).map(|road| (road, computed(road))).collect(),
+                checked: 6,
+                ..Default::default()
+            },
             store: None,
             recorder: None,
             recent_roads: Arc::default(),
@@ -3225,10 +2949,7 @@ mod tests {
             recovering: Recovering::new(recoverer.clone()),
             recoverer,
             saved_rows: SavedRows::default(),
-            saved: 0,
-            saved_checked: 0,
-            saving: None,
-            queued: None,
+            saves: SaveState::default(),
             save_before_halt: false,
             history: HISTORY,
         }
@@ -3546,7 +3267,7 @@ mod tests {
             })
         };
         assert_eq!(chain.syncing(), behind(8));
-        chain.signed.insert(20, [0; 32]);
+        chain.hashes.signed.insert(20, [0; 32]);
         assert_eq!(chain.syncing(), behind(20));
     }
 
@@ -3743,7 +3464,7 @@ mod tests {
         assert!(chain.block(7).is_none());
     }
 
-    fn computed(road: u64) -> Computed {
+    pub(super) fn computed(road: u64) -> Computed {
         let h = [road as u8; 32];
         Computed {
             app: h,
@@ -3788,51 +3509,6 @@ mod tests {
     }
 
     #[test]
-    fn app_qcs_are_checked_in_road_order_whatever_order_they_arrive_in() {
-        let mut c = chain();
-        c.receive(10, [10; 32]).unwrap();
-        c.receive(10, [10; 32]).unwrap();
-        c.receive(8, [8; 32]).unwrap();
-        c.receive(7, [7; 32]).unwrap();
-        c.receive(5, [0; 32]).unwrap();
-        assert_eq!((c.checked, c.signed.len()), (8, 1));
-        c.settle().unwrap();
-        assert_eq!(c.checked, 8);
-        c.computed.extend([(9, computed(9)), (10, computed(10))]);
-        c.next = 11;
-        c.settle().unwrap();
-        assert_eq!((c.checked, c.signed.len()), (10, 0));
-    }
-
-    #[test]
-    fn awaits_an_app_qc_only_when_none_queued_will_check() {
-        let mut c = chain();
-        assert!(!c.awaits_app_qc());
-        c.next = c.checked + 1 + KEEP / 2;
-        assert!(c.awaits_app_qc());
-        c.receive(c.next + 10, [0; 32]).unwrap();
-        assert!(!c.awaits_app_qc());
-    }
-
-    #[test]
-    fn halts_on_app_qcs_it_cannot_agree_with() {
-        let fatal = |r: std::result::Result<(), Halt>| matches!(r, Err(Halt::Fatal(_)));
-        assert!(fatal(chain().receive(7, [0; 32])));
-        let mut c = chain();
-        c.receive(8, [8; 32]).unwrap();
-        assert!(
-            fatal(c.receive(7, [0; 32])),
-            "conflicts with a checked road"
-        );
-        let mut c = chain();
-        c.receive(10, [10; 32]).unwrap();
-        assert!(fatal(c.receive(10, [0; 32])), "two hashes for one road");
-        let mut c = chain();
-        c.computed.remove(&7);
-        assert!(fatal(c.receive(7, [7; 32])), "hashes no longer kept");
-    }
-
-    #[test]
     fn follows_on_from_the_snapshot_it_wrote() {
         use seth_state_layout::{balance_key, flat::Write};
 
@@ -3854,8 +3530,8 @@ mod tests {
             c.apply_road(sealed).unwrap();
         };
         let mut source = chain();
-        source.computed.clear();
-        (source.next, source.checked) = (150, 149);
+        source.hashes.computed.clear();
+        (source.next, source.hashes.checked) = (150, 149);
         import::tests::add_registry(&mut source.state);
         let write = Write {
             key: balance_key(&[1; 20]).to_vec(),
@@ -3865,7 +3541,7 @@ mod tests {
         run(&mut source, 150);
         // The app hash the committee signed for road 150.
         source.tip.app_hash = app_hash;
-        source.computed.get_mut(&150).unwrap().app = app_hash;
+        source.hashes.computed.get_mut(&150).unwrap().app = app_hash;
 
         let dir = env::temp_dir().join(format!("seth-follow-restored-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -3922,18 +3598,20 @@ mod tests {
         .unwrap();
         let mut restored = chain();
         restored.resume(&*store).unwrap();
-        assert_eq!((restored.next, restored.checked), (151, 150));
+        assert_eq!((restored.next, restored.hashes.checked), (151, 150));
         for chain in [&mut source, &mut restored] {
             for road in [151, 152] {
                 run(chain, road);
             }
         }
-        assert_eq!(restored.computed[&152], source.computed[&152]);
+        assert_eq!(restored.hashes.computed[&152], source.hashes.computed[&152]);
         for road in [151, 152] {
-            restored.receive(road, source.computed[&road].app).unwrap();
+            restored
+                .receive(road, source.hashes.computed[&road].app)
+                .unwrap();
         }
         restored.settle().unwrap();
-        assert_eq!(restored.checked, 152);
+        assert_eq!(restored.hashes.checked, 152);
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
@@ -4099,7 +3777,7 @@ mod tests {
         assert_eq!(chain.next, number + 1);
         let app_hash = hex!("50f47dcce22d44a36020abaabd84d7427d22064948dc08183af886f06a6bdb76");
         chain.receive(number, app_hash).unwrap();
-        assert_eq!(chain.checked, number);
+        assert_eq!(chain.hashes.checked, number);
     }
 
     #[test]
@@ -4199,239 +3877,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn saves_the_head_on_a_graceful_stop() {
-        let dir = env::temp_dir().join(format!("seth-follow-stop-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir, Retention::ALL).unwrap());
-        let mut chain = chain();
-        chain.store = Some(store.clone());
-        let head = 1234;
-        for road in chain.next..=head {
-            let write = Write {
-                key: balance_key(&[(road % 7) as u8; 20]).to_vec(),
-                value: Some(road.to_be_bytes().repeat(4)),
-            };
-            chain.state.apply(road, &[write]).unwrap();
-            chain.tip.app_hash = [(road % 251) as u8; 32];
-            chain.next = road + 1;
-            if chain.save_due() {
-                chain.start_save();
-            }
-        }
-        let (tip, checksum) = (chain.tip, chain.state.checksum());
-        let rpc = Rpc::new(chain);
-        save_head(&rpc, Some(Instant::now() + STOP_SAVE_WITHIN))
-            .await
-            .unwrap();
-        drop(rpc);
-        let (next, _, saved, _, state) = store.load().unwrap().unwrap();
-        assert_eq!(next, head + 1);
-        assert_eq!(saved.app_hash, tip.app_hash);
-        assert_eq!(state.checksum(), checksum);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// Records nothing until its sender drops, so a save waits.
-    struct Held(Mutex<std::sync::mpsc::Receiver<()>>);
-
-    impl History for Held {
-        fn record(&self, _: &[Arc<Road>], _: u64) -> storage::Result<()> {
-            let _ = self.0.lock().unwrap().recv();
-            Ok(())
-        }
-        fn merge(&self, _: u64) -> storage::Result<bool> {
-            Ok(false)
-        }
-        fn road(&self, _: u64) -> storage::Result<Option<Road>> {
-            Ok(None)
-        }
-        fn road_by_hash(&self, _: &[u8; 32]) -> storage::Result<Option<Road>> {
-            Ok(None)
-        }
-        fn first(&self) -> storage::Result<Option<u64>> {
-            Ok(None)
-        }
-        fn tx(&self, _: &[u8; 32], _: u64) -> storage::Result<Option<(u64, usize)>> {
-            Ok(None)
-        }
-        fn sync(&self) -> storage::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn leaves_late_saves_and_records_to_the_exit() {
-        let dir = env::temp_dir().join(format!("seth-follow-late-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir, Retention::ALL).unwrap());
-        let (release, held) = std::sync::mpsc::channel();
-        let held = Arc::new(Held(Mutex::new(held)));
-        let recorder = Arc::new(Recorder::spawn(held.clone(), true));
-        let mut chain = chain();
-        chain.store = Some(store.clone());
-        chain.recorder = Some(recorder.clone());
-        let saved = chain.saved;
-        recorder.push(Arc::new(road(chain.next - 1)), 0).unwrap();
-        let rpc = Rpc::new(chain);
-        save_head(&rpc, Some(Instant::now())).await.unwrap();
-        assert!(
-            rpc.chain().saving.is_none(),
-            "a save started past the deadline"
-        );
-        save_head(&rpc, Some(Instant::now() + Duration::from_secs(1)))
-            .await
-            .unwrap();
-        let late = tokio::spawn({
-            let rpc = rpc.clone();
-            async move { save_head(&rpc, Some(Instant::now() + Duration::from_millis(50))).await }
-        });
-        let late = tokio::time::timeout(Duration::from_secs(5), late).await;
-        late.expect("waited past the deadline for the running save")
-            .unwrap()
-            .unwrap();
-        assert!(!recorder
-            .flush_until(Instant::now() + Duration::from_millis(50))
-            .unwrap());
-        let chain = rpc.chain();
-        assert!(chain.saving.as_ref().is_some_and(|s| !s.done.is_finished()));
-        assert_eq!(chain.saved, saved);
-        let head = chain.next;
-        drop((chain, release));
-        rpc.chain_mut().finish_save(true).unwrap();
-        assert_eq!(store.load().unwrap().unwrap().0, head);
-        drop(rpc);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn serves_readers_while_a_stop_waits_for_a_save() {
-        let dir = env::temp_dir().join(format!("seth-follow-wait-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir, Retention::ALL).unwrap());
-        let (release, held) = std::sync::mpsc::channel();
-        let recorder = Arc::new(Recorder::spawn(Arc::new(Held(Mutex::new(held))), true));
-        let mut chain = chain();
-        chain.store = Some(store.clone());
-        chain.recorder = Some(recorder.clone());
-        recorder.push(Arc::new(road(chain.next - 1)), 0).unwrap();
-        chain.start_save();
-        let head = chain.next;
-        let rpc = Rpc::new(chain);
-        let stop = tokio::spawn({
-            let rpc = rpc.clone();
-            async move { save_head(&rpc, Some(Instant::now() + STOP_SAVE_WITHIN)).await }
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let read = tokio::task::spawn_blocking({
-            let rpc = rpc.clone();
-            move || rpc.chain().next
-        });
-        let read = tokio::time::timeout(Duration::from_secs(5), read).await;
-        drop(release);
-        assert_eq!(read.expect("a reader waited for the save").unwrap(), head);
-        stop.await.unwrap().unwrap();
-        assert_eq!(store.load().unwrap().unwrap().0, head);
-        drop(rpc);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn queues_a_snapshot_save_behind_a_running_one() {
-        let dir = env::temp_dir().join(format!("seth-follow-queued-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir, Retention::ALL).unwrap());
-        let (release, held) = std::sync::mpsc::channel();
-        let recorder = Arc::new(Recorder::spawn(Arc::new(Held(Mutex::new(held))), true));
-        let mut chain = chain();
-        chain.store = Some(store.clone());
-        chain.recorder = Some(recorder.clone());
-        let snapshots = dir.join("snapshots");
-        let every = 10;
-        let producer =
-            snapshot::Producer::new(snapshots, "test".into(), every, (1, DEFAULT_EPOCH_LENGTH));
-        chain.snapshots = Some(producer.unwrap());
-        recorder.push(Arc::new(road(chain.next - 1)), 0).unwrap();
-        chain.start_save();
-        let writes = [Write {
-            key: balance_key(&[1; 20]).to_vec(),
-            value: Some([1; 32].to_vec()),
-        }];
-        let mut want = FlatState::new();
-        want.apply(chain.next, &writes).unwrap();
-        chain.state.apply(chain.next, &writes).unwrap();
-        chain.next = every + 1;
-        assert!(chain.snapshot_due());
-        chain.start_snapshot_save();
-        assert!(
-            chain.queued.is_some(),
-            "the snapshot waited for the running save"
-        );
-        drop(release);
-        chain.finish_save(true).unwrap();
-        assert!(chain.saving.is_some(), "the snapshot's save did not start");
-        chain.finish_save(true).unwrap();
-        assert_eq!(chain.saved, every);
-        assert!(!chain.snapshot_due());
-        assert_eq!(store.load().unwrap().unwrap().0, every + 1);
-        assert!(chain.state.is_empty());
-        let key = flat::physical_key("evm", &writes[0].key).1;
-        assert_eq!(chain.state.row(&key).unwrap(), want.row(&key).unwrap());
-        drop((chain, recorder));
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn serves_readers_while_a_halt_saves_the_chain() {
-        let dir = env::temp_dir().join(format!("seth-follow-halt-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let store: Arc<dyn Store> = Arc::new(RedbStore::open(&dir, Retention::ALL).unwrap());
-        let (release, held) = std::sync::mpsc::channel();
-        let recorder = Arc::new(Recorder::spawn(Arc::new(Held(Mutex::new(held))), true));
-        let mut chain = chain();
-        let (due, sealed) = upgrade_due(&mut chain);
-        chain.store = Some(store.clone());
-        chain.recorder = Some(recorder.clone());
-        recorder.push(Arc::new(road(chain.next - 1)), 0).unwrap();
-        let (head, tip) = (chain.next, chain.tip);
-        let rpc = Rpc::new(chain);
-        let halted = tokio::spawn({
-            let rpc = rpc.clone();
-            async move {
-                let halt = rpc.chain_mut().apply_road(sealed).unwrap_err();
-                save_and_halt(&rpc, halt).await
-            }
-        });
-        let read = tokio::task::spawn_blocking({
-            let rpc = rpc.clone();
-            move || {
-                let until = Instant::now() + Duration::from_secs(5);
-                loop {
-                    let chain = rpc.chain();
-                    if chain.saving.is_some() || Instant::now() >= until {
-                        return chain.saving.is_some().then_some(chain.next);
-                    }
-                    drop(chain);
-                    thread::sleep(Duration::from_millis(1));
-                }
-            }
-        });
-        let read = tokio::time::timeout(Duration::from_secs(5), read).await;
-        drop(release);
-        let read = read.expect("a reader waited for the save").unwrap();
-        assert_eq!(read, Some(head), "no save ran before the halt");
-        let halt = halted.await.unwrap();
-        assert!(matches!(halt, Halt::Upgrade { plan, .. } if plan == due));
-        let (next, _, saved, ..) = store.load().unwrap().unwrap();
-        assert_eq!((next, saved), (head, tip));
-        drop(rpc);
-        fs::remove_dir_all(&dir).unwrap();
-    }
+    mod saving;
 
     fn reads_saved_rows_from(backend: Backend) {
         let dir = env::temp_dir().join(format!("seth-follow-{backend:?}-{}", std::process::id()));
@@ -4477,13 +3923,13 @@ mod tests {
             chain.save().unwrap();
             assert!(chain.state.is_empty());
         }
-        chain.checked = 8;
+        chain.hashes.checked = 8;
         assert_eq!(chain.keep_from(), 7);
         let (next, checked, tip, computed, state) = store.load().unwrap().unwrap();
         assert_eq!((next, checked), (9, 6));
         assert_eq!(
             computed.iter().collect::<Vec<_>>(),
-            chain.computed.range(7..).collect::<Vec<_>>()
+            chain.hashes.computed.range(7..).collect::<Vec<_>>()
         );
         assert_eq!(
             (tip.app_hash, tip.legacy_hash, tip.block_hash),
@@ -4695,8 +4141,8 @@ mod tests {
             let store = RedbStore::open(Path::new(&dir), Retention::ALL).unwrap();
             let mut chain = chain();
             if let Some((next, checked, tip, computed, state)) = store.load().unwrap() {
-                (chain.next, chain.checked, chain.tip) = (next, checked, tip);
-                (chain.computed, chain.state) = (computed, state);
+                (chain.next, chain.hashes.checked, chain.tip) = (next, checked, tip);
+                (chain.hashes.computed, chain.state) = (computed, state);
             }
             chain.store = Some(Arc::new(store));
             // Saves until killed, each rewriting every slot with its road.

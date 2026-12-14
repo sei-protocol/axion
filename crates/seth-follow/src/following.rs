@@ -27,7 +27,7 @@ pub(super) async fn follow_peer(
     let (tx, mut rx) = mpsc::channel::<Result<(u64, Hash, AppQc)>>(QUEUED_APP_QCS);
     let (epochs, from, next) = {
         let chain = rpc.chain();
-        (chain.epochs.clone(), chain.checked + 1, chain.next)
+        (chain.epochs.clone(), chain.hashes.checked + 1, chain.next)
     };
     // A member executes the lane blocks consensus has already brought it.
     let held = rpc.chain().validator.clone().map(|node| -> Held {
@@ -132,7 +132,10 @@ async fn follow(
         let awaits = {
             let chain = rpc.chain();
             if chain.unchecked() >= KEEP {
-                let why = format!("no AppQC within {KEEP} roads of road {}", chain.checked);
+                let why = format!(
+                    "no AppQC within {KEEP} roads of road {}",
+                    chain.hashes.checked
+                );
                 return Err(invalid(why).into());
             }
             chain.awaits_app_qc()
@@ -187,7 +190,7 @@ async fn follow(
                 let rate = (chain.next - logged_road) as f64 / logged.elapsed().as_secs_f64();
                 info!(
                     road = chain.next - 1,
-                    checked = chain.checked,
+                    checked = chain.hashes.checked,
                     roads_per_sec = rate.round(),
                     "app hash matches the committee"
                 );
@@ -231,7 +234,7 @@ async fn receive_road(roads: &mut Roads) -> Result<Fetched> {
 /// Waits for the next AppQC and checks it, so execution stays within
 /// [`KEEP`] roads of the last checked one.
 async fn await_app_qc(rpc: &Rpc<Chain>, rx: &mut Certificates) -> std::result::Result<(), Halt> {
-    let checked = rpc.chain().checked;
+    let checked = rpc.chain().hashes.checked;
     let started = Instant::now();
     let qc = tokio::time::timeout(STALL, rx.recv()).await;
     Metrics::add_nanos(&METRICS.app_qc_wait_nanos, started.elapsed());
@@ -246,7 +249,7 @@ async fn await_app_qc(rpc: &Rpc<Chain>, rx: &mut Certificates) -> std::result::R
 /// This runs under the same write lock as apply and never waits for input.
 fn check_available(chain: &mut Chain, rx: &mut Certificates) -> std::result::Result<(), Halt> {
     chain.settle()?;
-    while chain.signed.len() < QUEUED_APP_QCS {
+    while chain.hashes.signed.len() < QUEUED_APP_QCS {
         match rx.try_recv() {
             Ok(qc) => {
                 let (road, hash, qc) = qc?;
@@ -282,7 +285,7 @@ fn hand_off_and_record(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
 async fn schedule_save(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
     while {
         let chain = rpc.chain();
-        chain.snapshot_due() && chain.queued.is_some()
+        chain.snapshot_due() && chain.saves.queued.is_some()
     } {
         tokio::time::sleep(SAVE_POLL).await;
         rpc.chain_mut().finish_save(false)?;
@@ -332,5 +335,5 @@ async fn records_the_road_ahead_before_reporting_a_stream_error_without_an_app_q
     assert!(store.road(10).unwrap().is_some());
     let chain = rpc.chain();
     assert_eq!(chain.head.as_ref().unwrap().number, 10);
-    assert_eq!(chain.checked, 6);
+    assert_eq!(chain.hashes.checked, 6);
 }

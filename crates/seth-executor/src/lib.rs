@@ -1341,7 +1341,7 @@ fn plan_input(
     let mut auth = authorization::authorize(&mut input, &env, &start, chain.h_batch, active)?;
     #[cfg(not(feature = "pq"))]
     let mut auth = Authorization::default();
-    let denied = input.order(state, env.base_fee, &mut auth)?;
+    let mut denied = input.order(state, env.base_fee, &mut auth)?;
     let decoded = input.txs();
     let mut output = execute_authorized(engine, &env, decoded, &start, natives, &auth.refused)?;
     let changes = seth_engine::merge(begun, std::mem::take(&mut output.changes));
@@ -1356,7 +1356,56 @@ fn plan_input(
     }
     let ended = seth_engine::end_block(&env, &over, natives, &[]).map_err(BlockError::Engine)?;
     output.changes = seth_engine::merge(changes, ended);
-    build_plan(state, absent, env.base_fee, decoded, output, denied)
+
+    // Positions count refusals too. Receipt indices count only executed transactions.
+    let cumulative_gas = output
+        .outcomes
+        .iter()
+        .scan(0u64, |cumulative, outcome| {
+            if let Outcome::Executed(result) = outcome {
+                *cumulative = cumulative.saturating_add(result.tx_gas_used());
+            }
+            Some(*cumulative)
+        })
+        .collect::<Vec<_>>();
+    let cumulative = cumulative_gas.last().copied().unwrap_or(0);
+    let executed: Vec<_> = output
+        .outcomes
+        .iter()
+        .enumerate()
+        .filter_map(|(position, outcome)| match outcome {
+            Outcome::Executed(result) => Some((position, result)),
+            Outcome::Rejected(_) => None,
+        })
+        .collect();
+    let to_receipt = |(index, &(position, result)): (usize, &(usize, _))| {
+        let tx = &decoded[position];
+        let effective = effective_gas_price(tx, env.base_fee);
+        receipt(
+            tx,
+            index as u64,
+            cumulative_gas[position],
+            effective,
+            result,
+        )
+    };
+    let receipts: Vec<_> = if executed.len() < PARALLEL_TXS {
+        executed.iter().enumerate().map(to_receipt).collect()
+    } else {
+        executed.par_iter().enumerate().map(to_receipt).collect()
+    };
+    let txs = executed.iter().map(|&(position, _)| position).collect();
+    let mut rejected = rejected(decoded, &output.outcomes);
+    rejected.append(&mut denied);
+    let writes = diff_writes(state, absent, &output.changes)?;
+    rayon::spawn(move || drop(output));
+    Ok(Planned {
+        receipts,
+        txs,
+        gas_used: cumulative,
+        writes,
+        rejected,
+    })
 }
 
 fn environment(context: &BlockContext, chain: &ChainSpec) -> Result<Env, BlockError> {
@@ -1413,66 +1462,6 @@ fn execute_authorized(
             })
     }
     .map_err(BlockError::Engine)
-}
-
-/// Outcomes include refusals. Receipt indices count executed transactions,
-/// while positions refer to the ordered input including refusals.
-fn build_plan(
-    state: View<'_>,
-    absent: &Absent,
-    base_fee: U256,
-    decoded: &[DecodedTx],
-    output: EngineOutput,
-    mut denied: Vec<Rejected>,
-) -> Result<Planned, BlockError> {
-    let cumulative_gas = output
-        .outcomes
-        .iter()
-        .scan(0u64, |cumulative, outcome| {
-            if let Outcome::Executed(result) = outcome {
-                *cumulative = cumulative.saturating_add(result.tx_gas_used());
-            }
-            Some(*cumulative)
-        })
-        .collect::<Vec<_>>();
-    let cumulative = cumulative_gas.last().copied().unwrap_or(0);
-    let executed: Vec<_> = output
-        .outcomes
-        .iter()
-        .enumerate()
-        .filter_map(|(position, outcome)| match outcome {
-            Outcome::Executed(result) => Some((position, result)),
-            Outcome::Rejected(_) => None,
-        })
-        .collect();
-    let to_receipt = |(index, &(position, result)): (usize, &(usize, _))| {
-        let tx = &decoded[position];
-        let effective = effective_gas_price(tx, base_fee);
-        receipt(
-            tx,
-            index as u64,
-            cumulative_gas[position],
-            effective,
-            result,
-        )
-    };
-    let receipts: Vec<_> = if executed.len() < PARALLEL_TXS {
-        executed.iter().enumerate().map(to_receipt).collect()
-    } else {
-        executed.par_iter().enumerate().map(to_receipt).collect()
-    };
-    let txs = executed.iter().map(|&(position, _)| position).collect();
-    let mut rejected = rejected(decoded, &output.outcomes);
-    rejected.append(&mut denied);
-    let writes = diff_writes(state, absent, &output.changes)?;
-    rayon::spawn(move || drop(output));
-    Ok(Planned {
-        receipts,
-        txs,
-        gas_used: cumulative,
-        writes,
-        rejected,
-    })
 }
 
 fn validate_decoded(

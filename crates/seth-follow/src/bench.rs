@@ -195,7 +195,7 @@ fn follow_bench() {
                     Ok(road) => {
                         s.wait += started.elapsed();
                         let t = Instant::now();
-                        let planned = chain.plan(road);
+                        let planned = chain.execute_road(road);
                         s.seal += t.elapsed();
                         planned
                     }
@@ -204,10 +204,10 @@ fn follow_bench() {
             };
             let next = roads.try_recv().ok();
             let t = Instant::now();
-            let (sealed, next) = chain.seal(planned, next);
+            let (sealed, next) = chain.hash_and_execute_next(planned, next);
             ahead = next;
             let t1 = Instant::now();
-            chain.extend(sealed).map_err(|_| "extend").unwrap();
+            chain.apply_road(sealed).map_err(|_| "extend").unwrap();
             chain.settle().map_err(|_| "settle").unwrap();
             chain.finish_save(false).map_err(|_| "save").unwrap();
             let t2 = Instant::now();

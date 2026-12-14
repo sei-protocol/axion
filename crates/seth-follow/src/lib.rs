@@ -69,6 +69,7 @@ mod changelog;
 mod cpus;
 mod disk;
 mod epochs;
+mod following;
 mod genesis;
 mod history;
 mod hosts;
@@ -273,10 +274,10 @@ impl Chain {
     }
 
     /// Executes `road` on the chain without changing it, for
-    /// [`Chain::seal`].
-    fn plan(&self, road: Decoded) -> Planned {
+    /// [`Chain::hash_and_execute_next`].
+    fn execute_road(&self, road: Decoded) -> ExecutedRoad {
         let _span = self.span("execute", road.block().height, None).entered();
-        Planned::of(road, |road| {
+        ExecutedRoad::of(road, |road| {
             let started = Instant::now();
             let plan = plan(&*self.engine, &self.state, &self.network, &self.tip, road);
             Metrics::add_nanos(&METRICS.plan_nanos, started.elapsed());
@@ -284,11 +285,14 @@ impl Chain {
         })
     }
 
-    /// Hashes a road [`Chain::plan`] executed for [`Chain::extend`] to apply.
-    /// Given `next`, it executes that road meanwhile on the state `planned`
-    /// leaves.
-    fn seal(&self, planned: Planned, next: Option<Decoded>) -> (Sealed, Option<Planned>) {
-        let Planned {
+    /// Hash the pending changes while executing `next` against those same
+    /// changes. Neither road mutates the live state until [`Chain::apply_road`].
+    fn hash_and_execute_next(
+        &self,
+        planned: ExecutedRoad,
+        next: Option<Decoded>,
+    ) -> (HashedRoad, Option<ExecutedRoad>) {
+        let ExecutedRoad {
             index,
             timestamp,
             time_nanos,
@@ -307,7 +311,7 @@ impl Chain {
                 let (mut sealed, mut accounts) = (None, None);
                 let next = self.sealer.in_place_scope(|scope| {
                     scope.spawn(|_| accounts = Some(Accounts::of(plan.pending())));
-                    Planned::of(next, |next| {
+                    ExecutedRoad::of(next, |next| {
                         let ((seal, sealing, sealed_at), (next, planning, planned_at)) =
                             seal_and_plan(
                                 &*self.engine,
@@ -346,7 +350,7 @@ impl Chain {
             }
             (Err(e), _) => (Err(e), None),
         };
-        let sealed = Planned {
+        let sealed = ExecutedRoad {
             index,
             timestamp,
             time_nanos,
@@ -374,9 +378,9 @@ impl Chain {
         Ok(true)
     }
 
-    /// Extends the chain with a road [`Chain::seal`] hashed on it.
-    fn extend(&mut self, sealed: Sealed) -> std::result::Result<(), Halt> {
-        let Planned {
+    /// Apply the hashed changes and publish the new execution head to RPC.
+    fn apply_road(&mut self, sealed: HashedRoad) -> std::result::Result<(), Halt> {
+        let ExecutedRoad {
             index,
             timestamp,
             time_nanos,
@@ -1140,7 +1144,7 @@ fn decode_apart(
 }
 
 /// A road executed on the chain, not yet applied to it.
-struct Planned<P = Plan> {
+struct ExecutedRoad<P = Plan> {
     index: u64,
     timestamp: u64,
     time_nanos: u64,
@@ -1152,9 +1156,9 @@ struct Planned<P = Plan> {
 }
 
 /// A road executed and hashed on the chain, not yet applied to it.
-type Sealed = Planned<(Plan, Seal, Accounts)>;
+type HashedRoad = ExecutedRoad<(Plan, Seal, Accounts)>;
 
-impl Planned {
+impl ExecutedRoad {
     /// Times `plan` executing `road`.
     fn of(
         road: Decoded,
@@ -1171,7 +1175,7 @@ impl Planned {
         let txs = txs.clone();
         let started = Instant::now();
         let plan = plan(road);
-        Planned {
+        ExecutedRoad {
             index: height,
             timestamp,
             time_nanos,
@@ -2093,261 +2097,6 @@ async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> 
     Ok((mux, run))
 }
 
-/// Waits for the next AppQC and checks it, so execution stays within
-/// [`KEEP`] roads of the last checked one.
-async fn await_app_qc(
-    rpc: &Rpc<Chain>,
-    rx: &mut mpsc::Receiver<Result<(u64, Hash, AppQc)>>,
-) -> std::result::Result<(), Halt> {
-    let checked = rpc.chain().checked;
-    let started = Instant::now();
-    let qc = tokio::time::timeout(STALL, rx.recv()).await;
-    Metrics::add_nanos(&METRICS.app_qc_wait_nanos, started.elapsed());
-    let qc = qc.map_err(|_| invalid(format!("no AppQC since road {checked}")))?;
-    let (road, hash, qc) = qc.ok_or_else(|| invalid("AppQC stream ended"))??;
-    let mut chain = rpc.chain_mut();
-    chain.receive_qc(road, hash, &qc)?;
-    chain.settle()
-}
-
-/// Follows one peer, fetching lane blocks it lacks from the other `peers`,
-/// until it fails or the chain diverges. The chain is locked only while a
-/// road executes, so the RPC reads it between roads.
-async fn follow(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) -> Halt {
-    let (mux, run) = match connect(peer, seed).await {
-        Ok(c) => c,
-        Err(e) => return Halt::Unreachable(e),
-    };
-    let mut dials = JoinSet::new();
-    for other in peers.iter().filter(|p| p.address != peer.address) {
-        let (other, seed) = (other.clone(), *seed);
-        dials.spawn(async move { connect(&other, &seed).await });
-    }
-    let (others, other_runs): (Vec<_>, Vec<_>) =
-        dials.join_all().await.into_iter().flatten().unzip();
-    METRICS.peers.store(1 + others.len() as u64, Relaxed);
-    let (tx, mut rx) = mpsc::channel::<Result<(u64, Hash, AppQc)>>(QUEUED_APP_QCS);
-    let (epochs, from, next) = {
-        let chain = rpc.chain();
-        (chain.epochs.clone(), chain.checked + 1, chain.next)
-    };
-    // A member executes the lane blocks consensus has already brought it.
-    let held = rpc.chain().validator.clone().map(|node| -> Held {
-        Arc::new(move |index, offset| {
-            let node = node.clone();
-            Box::pin(async move {
-                let pos = LaneBlockPos {
-                    index: Some(index),
-                    offset: Some(offset),
-                };
-                Data::block(&*node, &pos).await.ok().flatten()
-            })
-        })
-    });
-    let follower = Follower::new(mux.clone(), epochs.clone(), next);
-    let app_qcs = tokio::spawn({
-        let mux = mux.clone();
-        async move {
-            let item = async {
-                let qcs = stream_app_qcs(&mux, from).await?;
-                loop {
-                    let qc = qcs.recv_msg::<AppQc>().await?;
-                    let road = qc.vote.as_ref().and_then(|v| v.road_index);
-                    let road = road.ok_or_else(|| invalid("AppQC without road index"))?;
-                    let epoch = epochs
-                        .epoch(road)
-                        .ok_or_else(|| invalid(format!("no committee for road {road}")))?;
-                    let vote = verify_app_qc(&qc, &epoch).map_err(invalid)?;
-                    let hash = vote.app_hash.unwrap_or_default().try_into();
-                    let hash: Hash = hash.map_err(|_| invalid("app hash is not 32 bytes"))?;
-                    if tx.send(Ok((road, hash, qc))).await.is_err() {
-                        return Ok::<_, Error>(());
-                    }
-                }
-            };
-            if let Err(e) = item.await {
-                let _ = tx.send(Err(e)).await;
-            }
-        }
-    });
-    let halt: std::result::Result<std::convert::Infallible, Halt> = async {
-        let follower = tokio::time::timeout(DIAL_TIMEOUT, follower)
-            .await
-            .map_err(|_| Error::new(ErrorKind::TimedOut, "no FullCommitQC stream"))??;
-        let follower = follower.with_others(others);
-        let follower = match held {
-            Some(held) => follower.with_held(held),
-            None => follower,
-        };
-        let (roads_tx, mut roads) = mpsc::channel(DECODED_AHEAD);
-        let (network, every, senders, recoverer, saved_rows) = {
-            let chain = rpc.chain();
-            (
-                chain.network.clone(),
-                chain
-                    .snapshots
-                    .as_ref()
-                    .map(|s| s.every())
-                    .or_else(|| chain.state_sync.as_ref().map(|s| s.every())),
-                chain.senders.clone(),
-                chain.recoverer.clone(),
-                chain.saved_rows.clone(),
-            )
-        };
-        let decoding = decode_roads(
-            follower, network, every, senders, recoverer, saved_rows, roads_tx,
-        );
-        let _decoding = Aborting(tokio::spawn(decoding));
-        let (mut logged, mut logged_road) = (Instant::now(), next);
-        // The road executed ahead on the state the last one left, and the
-        // error that the stream ended with after it.
-        let (mut ahead, mut failed) = (None, None);
-        let mut lap = Lap::start();
-        // When the lane blocks of each road fetched and not yet executed were
-        // created, in road order.
-        let mut executing = VecDeque::new();
-        loop {
-            let awaits = {
-                let chain = rpc.chain();
-                if chain.unchecked() >= KEEP {
-                    let why = format!("no AppQC within {KEEP} roads of road {}", chain.checked);
-                    return Err(invalid(why).into());
-                }
-                chain.awaits_app_qc()
-            };
-            if awaits {
-                await_app_qc(rpc, &mut rx).await?;
-                lap.step(Step::AppQc);
-                continue;
-            }
-            let planned = match ahead.take() {
-                Some(planned) => planned,
-                None => {
-                    if let Some(e) = failed.take() {
-                        return Err(e);
-                    }
-                    let road = match roads.try_recv() {
-                        Ok(road) => Some(road),
-                        Err(_) => {
-                            METRICS
-                                .idle_since
-                                .store(metrics::unix_now().unwrap_or(0), Relaxed);
-                            roads.recv().await
-                        }
-                    };
-                    // A stall ends the stream with an error; the idle mark
-                    // stays, so a stopped chain keeps the follower ready
-                    // while it moves to the next peer.
-                    if matches!(road, Some(Ok(_))) {
-                        METRICS.idle_since.store(0, Relaxed);
-                        METRICS.unserved_road.store(0, Relaxed);
-                    }
-                    let road = road.ok_or_else(|| invalid("road stream ended"))??;
-                    lap.step(Step::Input);
-                    let road = keep_proving(rpc, road, &mut executing);
-                    let planned = rpc.chain().plan(road);
-                    lap.step(Step::Plan);
-                    planned
-                }
-            };
-            // A road already decoded executes while this one is hashed; one
-            // still to come does not hold this one back.
-            let next = match roads.try_recv() {
-                Ok(Ok(road)) => Some(keep_proving(rpc, road, &mut executing)),
-                Ok(Err(e)) => {
-                    failed = Some(e.into());
-                    None
-                }
-                Err(_) => None,
-            };
-            let (sealed, next) = rpc.chain().seal(planned, next);
-            lap.step(Step::Seal);
-            ahead = next;
-            let halted = 'extend: {
-                let mut chain = rpc.chain_mut();
-                if let Err(halt) = chain.extend(sealed) {
-                    break 'extend Some(halt);
-                }
-                let now = SystemTime::now().duration_since(UNIX_EPOCH);
-                let created = executing.pop_front().unwrap_or_default();
-                METRICS
-                    .execute_latency
-                    .observe(&created, now.unwrap_or_default());
-                chain.settle()?;
-                while chain.signed.len() < QUEUED_APP_QCS {
-                    match rx.try_recv() {
-                        Ok(qc) => {
-                            let (road, hash, qc) = qc?;
-                            chain.receive_qc(road, hash, &qc)?;
-                        }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            return Err(invalid("AppQC stream ended").into())
-                        }
-                    }
-                }
-                if logged.elapsed() >= LOG_INTERVAL {
-                    let rate = (chain.next - logged_road) as f64 / logged.elapsed().as_secs_f64();
-                    info!(
-                        road = chain.next - 1,
-                        checked = chain.checked,
-                        roads_per_sec = rate.round(),
-                        "app hash matches the committee"
-                    );
-                    (logged, logged_road) = (Instant::now(), chain.next);
-                }
-                chain.finish_save(false)?;
-                None
-            };
-            if let Some(halt) = halted {
-                return Err(save_and_halt(rpc, halt).await);
-            }
-            lap.step(Step::Extend);
-            let record = {
-                let chain = rpc.chain();
-                chain.hand_off()?;
-                chain.head_record()
-            };
-            if let Some((recorder, road, keep_from)) = record {
-                let index = road.number;
-                recorder
-                    .push(road, keep_from)
-                    .map_err(|e| Halt::Fatal(format!("recording road {index}: {e}")))?;
-            }
-            lap.step(Step::Record);
-            // The save covers the head, so it starts once the head is recorded.
-            // A snapshot needs a save of its own road, which queues behind a
-            // running save. Only a second snapshot due before that one
-            // finishes waits, without holding RPC readers up.
-            while {
-                let chain = rpc.chain();
-                chain.snapshot_due() && chain.queued.is_some()
-            } {
-                tokio::time::sleep(SAVE_POLL).await;
-                rpc.chain_mut().finish_save(false)?;
-            }
-            {
-                let mut chain = rpc.chain_mut();
-                if chain.snapshot_due() {
-                    chain.start_snapshot_save();
-                } else if chain.save_due() {
-                    chain.start_save();
-                }
-            }
-            rpc.announce();
-            lap.step(Step::Save);
-        }
-    }
-    .await;
-    app_qcs.abort();
-    run.abort();
-    other_runs.iter().for_each(JoinHandle::abort);
-    match halt {
-        Ok(never) => match never {},
-        Err(h) => h,
-    }
-}
-
 /// Logs a road of `txs` transactions that rejected some without running them,
 /// and each of those at debug level.
 fn log_rejected(road: u64, txs: usize, output: &BlockOutput, gas_limit: u64) {
@@ -2848,9 +2597,9 @@ mod tests {
             hash: [9; 32],
             txs: vec![],
         };
-        let planned = chain.plan(decode(&chain.network, block));
-        let (sealed, _) = chain.seal(planned, None);
-        chain.extend(sealed).unwrap();
+        let planned = chain.execute_road(decode(&chain.network, block));
+        let (sealed, _) = chain.hash_and_execute_next(planned, None);
+        chain.apply_road(sealed).unwrap();
         let store = chain.store.clone().unwrap();
         store.record(&[chain.head.clone().unwrap()], 0).unwrap();
         chain.save().unwrap();
@@ -2874,10 +2623,10 @@ mod tests {
         };
         let mut sequential = chain();
         for height in 9..12 {
-            let planned = sequential.plan(road(&sequential, height));
-            let (sealed, ahead) = sequential.seal(planned, None);
+            let planned = sequential.execute_road(road(&sequential, height));
+            let (sealed, ahead) = sequential.hash_and_execute_next(planned, None);
             assert!(ahead.is_none());
-            sequential.extend(sealed).unwrap();
+            sequential.apply_road(sealed).unwrap();
         }
         let stages = || {
             let n = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed);
@@ -2890,14 +2639,15 @@ mod tests {
         };
         let before = stages();
         let mut pipelined = chain();
-        let mut planned = pipelined.plan(road(&pipelined, 9));
+        let mut planned = pipelined.execute_road(road(&pipelined, 9));
         for height in 10..12 {
-            let (sealed, ahead) = pipelined.seal(planned, Some(road(&pipelined, height)));
-            pipelined.extend(sealed).unwrap();
+            let (sealed, ahead) =
+                pipelined.hash_and_execute_next(planned, Some(road(&pipelined, height)));
+            pipelined.apply_road(sealed).unwrap();
             planned = ahead.unwrap();
         }
-        let (sealed, _) = pipelined.seal(planned, None);
-        pipelined.extend(sealed).unwrap();
+        let (sealed, _) = pipelined.hash_and_execute_next(planned, None);
+        pipelined.apply_road(sealed).unwrap();
         let after = stages();
         assert!(
             before.iter().zip(&after).all(|(b, a)| a > b),
@@ -3428,7 +3178,7 @@ mod tests {
     }
 
     /// A chain at road 9 that executed roads 6 to 8 and checked up to road 6.
-    fn chain() -> Chain {
+    pub(super) fn chain() -> Chain {
         let recoverer = recoverer(false).unwrap();
         Chain {
             engine: Box::new(Sequential),
@@ -4099,8 +3849,9 @@ mod tests {
             txs: Vec::new(),
         };
         let run = |c: &mut Chain, road| {
-            let (sealed, _) = c.seal(c.plan(decode(&c.network, block(road))), None);
-            c.extend(sealed).unwrap();
+            let (sealed, _) =
+                c.hash_and_execute_next(c.execute_road(decode(&c.network, block(road))), None);
+            c.apply_road(sealed).unwrap();
         };
         let mut source = chain();
         source.computed.clear();
@@ -4187,7 +3938,7 @@ mod tests {
     }
 
     /// Schedules an upgrade at road `chain.next` and seals that road.
-    fn upgrade_due(chain: &mut Chain) -> (upgrade::Plan, Sealed) {
+    fn upgrade_due(chain: &mut Chain) -> (upgrade::Plan, HashedRoad) {
         use seth_engine::{Env, HookError, NativeCall, NativeOutcome, NativeState};
         use seth_gov::{gov::Electorate, Governance};
 
@@ -4264,7 +4015,7 @@ mod tests {
                 txs: vec![],
             },
         );
-        let (sealed, _) = chain.seal(chain.plan(decoded), None);
+        let (sealed, _) = chain.hash_and_execute_next(chain.execute_road(decoded), None);
         (due, sealed)
     }
 
@@ -4274,7 +4025,7 @@ mod tests {
         let (due, sealed) = upgrade_due(&mut chain);
         let before = (chain.tip, chain.state.checksum());
         assert!(matches!(
-            chain.extend(sealed),
+            chain.apply_road(sealed),
             Err(Halt::Upgrade { plan, block }) if plan == due && block == due.height
         ));
         assert_eq!(chain.next, due.height);
@@ -4335,9 +4086,9 @@ mod tests {
             hash: [9; 32],
             txs: vec![tx],
         };
-        let planned = chain.plan(decode(&chain.network, block));
-        let (sealed, _) = chain.seal(planned, None);
-        chain.extend(sealed).unwrap();
+        let planned = chain.execute_road(decode(&chain.network, block));
+        let (sealed, _) = chain.hash_and_execute_next(planned, None);
+        chain.apply_road(sealed).unwrap();
         chain.hand_off().unwrap();
 
         let [receipt] = chain.head.as_ref().unwrap().receipts.as_slice() else {
@@ -4652,7 +4403,7 @@ mod tests {
         let halted = tokio::spawn({
             let rpc = rpc.clone();
             async move {
-                let halt = rpc.chain_mut().extend(sealed).unwrap_err();
+                let halt = rpc.chain_mut().apply_road(sealed).unwrap_err();
                 save_and_halt(&rpc, halt).await
             }
         });

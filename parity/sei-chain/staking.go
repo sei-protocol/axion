@@ -81,7 +81,7 @@ func customPrecompiles(fc *config.AutobahnFileConfig) (precompiles.Registry, err
 	if err != nil {
 		return nil, err
 	}
-	return evmonlyapp.NewGovRegistry(params, governance.StartingProposalID, electorate,
+	return newGovRegistry(params, governance.StartingProposalID, electorate,
 		evmonlyapp.GovUpgrades{Applied: governance.AppliedUpgrades}, genesis), nil
 }
 

@@ -27,13 +27,9 @@ pub(super) async fn run() -> std::result::Result<(), String> {
 }
 
 fn parse_flags() -> std::result::Result<Flags, String> {
-    // Refuses an unknown `SETH_TRANSPORT` before anything starts.
-    #[cfg(feature = "pq")]
+    // Refuses an unknown `SETH_TRANSPORT` or `SETH_TLS_SIG_ALG` before anything starts.
     tls::enabled();
-    #[cfg(not(feature = "pq"))]
-    if env::var_os("SETH_TRANSPORT").is_some_and(|v| !v.is_empty()) {
-        return Err("SETH_TRANSPORT only supports tls and requires --features pq".into());
-    }
+    tls::sig_alg();
     cli::parse(env::args().skip(1))
 }
 

@@ -2,26 +2,20 @@
 //! consensus with the other members while the follower executes the roads
 //! they finalise and app-votes for each.
 
-#[cfg(feature = "pq")]
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Result};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-#[cfg(feature = "pq")]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use seth_giga::epochs::ConsensusParams;
 use seth_p2p::autobahn::Timestamp;
 use seth_p2p::follow::Epochs;
-use seth_p2p::giga::{client_config, server_config, BULK_KINDS};
+use seth_p2p::giga::{client_config, server_config, BULK_KINDS, SYNC_KINDS};
 use seth_p2p::handshake::{handshake_as_validator_over, node_id, Peer as Remote, Validator};
 use seth_p2p::mux::Mux;
-#[cfg(feature = "pq")]
-use seth_p2p::secret::Challenge;
-use seth_p2p::secret::SecretConnection;
-#[cfg(feature = "pq")]
+use seth_p2p::secret::{Challenge, SecretConnection};
 use seth_p2p::tls::{self, Io, Plane};
 use seth_p2p::{ed25519, tcp};
 use seth_validator::mempool::Limits;
@@ -114,17 +108,18 @@ pub async fn start(
     let listener = TcpListener::bind(&opts.listen)
         .await
         .map_err(|e| format!("validator on {}: {e}", opts.listen))?;
+    let tls_id = tls::Identity::from_seed(&node_seed, tls::sig_alg())
+        .map_err(|e| format!("TLS identity: {e}"))?;
     let me = Me {
         node: node.clone(),
         key,
         node_seed,
+        tls_id,
         addr: advertised(&opts.addr, &node_seed),
         evm_rpc: opts.evm_rpc.clone(),
         outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
         handshaking: Hosts::new(MAX_HANDSHAKES_PER_HOST),
-        #[cfg(feature = "pq")]
         waiting: Hosts::new(MAX_HANDSHAKES_PER_HOST),
-        #[cfg(feature = "pq")]
         unpaired: Mutex::default(),
     };
     let me = Arc::new(me);
@@ -196,56 +191,59 @@ struct Me {
     node: Arc<Node>,
     key: [u8; 32],
     node_seed: [u8; 32],
+    tls_id: tls::Identity,
     addr: String,
     evm_rpc: String,
     /// Permits for the nodes outside the committee being served.
     outsiders: Arc<Semaphore>,
     /// The inbound connections still handshaking.
     handshaking: Arc<Hosts>,
-    /// The inbound TLS control connections waiting for their bulk
-    /// connection, as many from one host as may handshake.
-    #[cfg(feature = "pq")]
+    /// The inbound TLS control connections waiting for their bulk and sync
+    /// connections, as many from one host as may handshake.
     waiting: Arc<Hosts>,
-    /// The inbound TLS control connections waiting for their bulk
-    /// connection, by challenge.
-    #[cfg(feature = "pq")]
+    /// The inbound TLS control connections waiting for their bulk and sync
+    /// connections, by challenge.
     unpaired: Mutex<HashMap<Challenge, Unpaired>>,
 }
 
 /// An authenticated connection to a peer.
-#[cfg(feature = "pq")]
 type Conn = SecretConnection<Io>;
 
-#[cfg(not(feature = "pq"))]
-type Conn = SecretConnection<TcpStream>;
+/// Bulk and sync auxiliary connections paired with a TLS control connection.
+type AuxPlanes = (Conn, Conn);
 
-/// Who opened a control connection, and where its bulk connection goes.
-#[cfg(feature = "pq")]
+/// Who opened a control connection, and where its bulk and sync connections go.
 struct Unpaired {
     who: Identity,
-    bulk: oneshot::Sender<Conn>,
+    rpk: Vec<u8>,
+    bulk: Option<oneshot::Sender<Conn>>,
+    sync: Option<oneshot::Sender<Conn>>,
 }
 
 /// The node key and validator key a peer proved in its handshake.
-#[cfg(feature = "pq")]
 type Identity = ([u8; 32], Option<[u8; 32]>);
 
-#[cfg(feature = "pq")]
 fn identity(remote: &Remote) -> Identity {
     (remote.node_key, remote.validator.as_ref().map(|v| v.key))
 }
 
-/// Runs `mux` over `conn`, and over `bulk` too when the peer has one.
-fn run_mux(mux: &Mux, conn: Conn, bulk: Option<Conn>) -> JoinHandle<Result<()>> {
+/// Runs `mux` over `conn`, and over `aux` (bulk and sync) too when the peer has them.
+fn run_mux(mux: &Mux, conn: Conn, aux: Option<AuxPlanes>) -> JoinHandle<Result<()>> {
     let run = mux.clone();
-    tokio::spawn(async move { drive_mux(&run, conn, bulk).await })
+    tokio::spawn(async move { drive_mux(&run, conn, aux).await })
 }
 
-async fn drive_mux(mux: &Mux, conn: Conn, bulk: Option<Conn>) -> Result<()> {
-    match bulk {
-        Some(bulk) => {
-            let planes = ((conn.reader, conn.writer), (bulk.reader, bulk.writer));
-            mux.run_planes(planes.0, planes.1, &BULK_KINDS).await
+async fn drive_mux(mux: &Mux, conn: Conn, aux: Option<AuxPlanes>) -> Result<()> {
+    match aux {
+        Some((bulk, sync)) => {
+            mux.run_three_planes(
+                (conn.reader, conn.writer),
+                (bulk.reader, bulk.writer),
+                (sync.reader, sync.writer),
+                &BULK_KINDS,
+                &SYNC_KINDS,
+            )
+            .await
         }
         None => mux.run(conn.reader, conn.writer).await,
     }
@@ -264,108 +262,137 @@ impl Me {
         handshake_as_validator_over(conn, &self.node_seed, &self.addr, validator).await
     }
 
-    /// Opens a connection to the peer at `address`, and over TLS its bulk
-    /// connection too.
-    async fn open(&self, address: &str) -> Result<(Conn, Option<Conn>, Remote)> {
-        #[cfg(feature = "pq")]
+    /// Opens a connection to `peer`, and over TLS its bulk and sync
+    /// connections too.
+    async fn open(&self, peer: &Peer) -> Result<(Conn, Option<AuxPlanes>, Remote)> {
         if tls::enabled() {
-            return self.open_tls(address).await;
+            return self.open_tls(peer).await;
         }
-        let io = tcp::dial(address).await?;
-        #[cfg(feature = "pq")]
-        let io = Io::Tcp(io);
+        let io = Io::Tcp(tcp::dial(&peer.address).await?);
         let conn = SecretConnection::new(io).await?;
         let (conn, remote) = self.handshake(conn).await?;
         Ok((conn, None, remote))
     }
 
-    #[cfg(feature = "pq")]
-    async fn open_tls(&self, address: &str) -> Result<(Conn, Option<Conn>, Remote)> {
-        let open = |plane| async move {
-            let conn = tls::connect(tcp::dial(address).await?, plane).await?;
-            self.handshake(conn).await
-        };
-        let (mut conn, remote) = open(Plane::Control).await?;
-        // The peer says when it waits for the bulk connection, which it
-        // would refuse before.
+    async fn open_tls_plane(
+        &self,
+        address: &str,
+        plane: Plane,
+        pin: Option<&[u8]>,
+    ) -> Result<(Conn, Remote, Vec<u8>)> {
+        let (conn, rpk) = tls::connect(tcp::dial(address).await?, plane, &self.tls_id, pin).await?;
+        let (conn, remote) = self.handshake(conn).await?;
+        Ok((conn, remote, rpk))
+    }
+
+    async fn open_tls(&self, peer: &Peer) -> Result<(Conn, Option<AuxPlanes>, Remote)> {
+        let (mut conn, remote, peer_rpk) = self
+            .open_tls_plane(&peer.address, Plane::Control, peer.tls_rpk.as_deref())
+            .await?;
+        // The peer says when it waits for the bulk and sync connections, which
+        // it would refuse before.
         conn.reader.read_sized(1).await?;
-        let (mut bulk, same) = open(Plane::Bulk).await?;
-        if identity(&remote) != identity(&same) {
-            return Err(invalid("the two connections reached different peers"));
+        let (mut bulk, same_bulk, _) = self
+            .open_tls_plane(&peer.address, Plane::Bulk, Some(&peer_rpk))
+            .await?;
+        if identity(&remote) != identity(&same_bulk) {
+            return Err(invalid("the bulk connection reached a different peer"));
         }
-        // The bulk connection names its control connection by that one's
+        // Each auxiliary connection names its control connection by that one's
         // challenge, which only the two ends of it know.
         bulk.writer.write_sized(&conn.challenge).await?;
         bulk.writer.flush().await?;
-        Ok((conn, Some(bulk), remote))
+        let (mut sync, same_sync, _) = self
+            .open_tls_plane(&peer.address, Plane::Sync, Some(&peer_rpk))
+            .await?;
+        if identity(&remote) != identity(&same_sync) {
+            return Err(invalid("the sync connection reached a different peer"));
+        }
+        sync.writer.write_sized(&conn.challenge).await?;
+        sync.writer.flush().await?;
+        Ok((conn, Some((bulk, sync)), remote))
     }
 
-    /// Takes an inbound connection. A TLS bulk connection yields `None`: it
-    /// goes to the control connection it names, which the same peer must
+    /// Takes an inbound connection. A TLS bulk or sync connection yields `None`:
+    /// it goes to the control connection it names, which the same peer must
     /// have opened and which is still waiting for it.
     ///
     /// `admitted` is the connection's place among the handshakes of the host
     /// it came `from`. A control connection changes it for a place among
-    /// that host's waiting connections, since its bulk connection needs one
-    /// to handshake.
+    /// that host's waiting connections, since its bulk and sync connections
+    /// need one to handshake.
     async fn take(
         &self,
         io: TcpStream,
         from: SocketAddr,
         admitted: &mut Option<Place>,
-    ) -> Result<Option<(Conn, Option<Conn>, Remote)>> {
-        #[cfg(feature = "pq")]
+    ) -> Result<Option<(Conn, Option<AuxPlanes>, Remote)>> {
         if tls::enabled() {
             return self.take_tls(io, from, admitted).await;
         }
-        #[cfg(not(feature = "pq"))]
-        let _ = (from, admitted);
-        #[cfg(feature = "pq")]
         let io = Io::Tcp(io);
         let conn = SecretConnection::new(io).await?;
         let (conn, remote) = self.handshake(conn).await?;
         Ok(Some((conn, None, remote)))
     }
 
-    #[cfg(feature = "pq")]
     async fn take_tls(
         &self,
         io: TcpStream,
         from: SocketAddr,
         admitted: &mut Option<Place>,
-    ) -> Result<Option<(Conn, Option<Conn>, Remote)>> {
-        let (conn, plane) = tls::accept(io).await?;
+    ) -> Result<Option<(Conn, Option<AuxPlanes>, Remote)>> {
+        let (conn, plane, peer_rpk) = tls::accept(io, &self.tls_id, None).await?;
         let (mut conn, remote) = self.handshake(conn).await?;
         let who = identity(&remote);
         if plane == Plane::Control {
             let place = (self.waiting.admit(from))
-                .ok_or_else(|| invalid("too many of the host's connections wait for a bulk"))?;
+                .ok_or_else(|| invalid("too many of the host's connections wait for pairing"))?;
             *admitted = Some(place);
-            let (bulk, paired) = oneshot::channel();
-            let waiting = Unpaired { who, bulk };
+            let (bulk_tx, bulk_rx) = oneshot::channel();
+            let (sync_tx, sync_rx) = oneshot::channel();
+            let waiting = Unpaired {
+                who,
+                rpk: peer_rpk,
+                bulk: Some(bulk_tx),
+                sync: Some(sync_tx),
+            };
             {
                 let mut unpaired = self.unpaired.lock().unwrap();
-                unpaired.retain(|_, waiting| !waiting.bulk.is_closed());
+                unpaired.retain(|_, w| {
+                    w.bulk.as_ref().is_some_and(|tx| !tx.is_closed())
+                        || w.sync.as_ref().is_some_and(|tx| !tx.is_closed())
+                });
                 unpaired.insert(conn.challenge, waiting);
             }
             conn.writer.write_sized(&[0]).await?;
             conn.writer.flush().await?;
-            let bulk = paired
-                .await
-                .map_err(|_| invalid("the control connection got no bulk connection"))?;
-            return Ok(Some((conn, Some(bulk), remote)));
+            let (bulk, sync) = tokio::try_join!(bulk_rx, sync_rx)
+                .map_err(|_| invalid("the control connection did not receive bulk and sync"))?;
+            return Ok(Some((conn, Some((bulk, sync)), remote)));
         }
         let of = conn.reader.read_sized(32).await?;
         let of: Challenge = of.try_into().map_err(|_| invalid("not a challenge"))?;
-        let control = {
+        let tx = {
             let mut unpaired = self.unpaired.lock().unwrap();
-            match unpaired.get(&of) {
-                Some(waiting) if waiting.who == who => unpaired.remove(&of),
-                _ => None,
+            let Some(waiting) = unpaired.get_mut(&of) else {
+                return Err(invalid("an auxiliary connection without its control"));
+            };
+            if waiting.who != who || waiting.rpk != peer_rpk {
+                return Err(invalid("an auxiliary connection from a different peer"));
             }
+            let tx = match plane {
+                Plane::Bulk => waiting.bulk.take(),
+                Plane::Sync => waiting.sync.take(),
+                Plane::Control => unreachable!(),
+            };
+            if waiting.bulk.is_none() && waiting.sync.is_none() {
+                unpaired.remove(&of);
+            }
+            tx
         };
-        let control = control.ok_or_else(|| invalid("a bulk connection without its control"))?;
-        match control.bulk.send(conn) {
+        let tx = tx.ok_or_else(|| invalid("duplicate auxiliary connection for control"))?;
+        match tx.send(conn) {
             Ok(()) => Ok(None),
             Err(_) => Err(invalid("the control connection was given up")),
         }
@@ -430,11 +457,11 @@ impl Me {
     async fn dial(self: Arc<Self>, peer: Peer) {
         loop {
             let dialled = async {
-                let opened = tokio::time::timeout(DIAL_TIMEOUT, self.open(&peer.address)).await;
-                let (conn, bulk, remote) = timed_out(opened)?;
+                let opened = tokio::time::timeout(DIAL_TIMEOUT, self.open(&peer)).await;
+                let (conn, aux, remote) = timed_out(opened)?;
                 let key = self.member(&remote)?;
                 let mux = Mux::new(client_config());
-                let run = run_mux(&mux, conn, bulk);
+                let run = run_mux(&mux, conn, aux);
                 let r = self.node.clone().run_peer(mux, key).await;
                 run.abort();
                 r
@@ -571,17 +598,17 @@ mod tests {
         })
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_id = tls::Identity::from_seed(&node_seed, tls::sig_alg()).unwrap();
         let me = Me {
             node,
             key: seed,
             node_seed,
+            tls_id,
             addr: advertised(&listener.local_addr().unwrap().to_string(), &node_seed),
             evm_rpc: String::new(),
             outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
             handshaking: Hosts::new(MAX_HANDSHAKES_PER_HOST),
-            #[cfg(feature = "pq")]
             waiting: Hosts::new(MAX_HANDSHAKES_PER_HOST),
-            #[cfg(feature = "pq")]
             unpaired: Mutex::default(),
         };
         (me, listener, dir)
@@ -622,23 +649,29 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(feature = "pq")]
-    async fn a_bulk_connection_joins_only_its_own_control_connection() {
+    async fn bulk_and_sync_connections_join_only_their_own_control_connection() {
         let (me, listener, dir) = listening("planes").await;
+        let server_rpk = me.tls_id.rpk().to_vec();
         let (me, listener) = (Arc::new(me), Arc::new(listener));
         let addr = listener.local_addr().unwrap();
-        // Dials as the node with `seed`; a bulk connection then names `of`.
-        let dial = |plane, seed: [u8; 32], of: Option<Challenge>| async move {
-            let io = TcpStream::connect(addr).await.unwrap();
-            let conn = tls::connect(io, plane).await.unwrap();
-            let (mut conn, _) = seth_p2p::handshake::handshake_over(conn, &seed, None)
-                .await
-                .unwrap();
-            if let Some(of) = of {
-                conn.writer.write_sized(&of).await.unwrap();
-                conn.writer.flush().await.unwrap();
+        // Dials as the node with `seed`; bulk/sync connections then name `of`.
+        let dial = |plane, seed: [u8; 32], of: Option<Challenge>| {
+            let server_rpk = server_rpk.clone();
+            async move {
+                let local = tls::Identity::from_seed(&seed, tls::sig_alg()).unwrap();
+                let io = TcpStream::connect(addr).await.unwrap();
+                let (conn, _) = tls::connect(io, plane, &local, Some(&server_rpk))
+                    .await
+                    .unwrap();
+                let (mut conn, _) = seth_p2p::handshake::handshake_over(conn, &seed, None)
+                    .await
+                    .unwrap();
+                if let Some(of) = of {
+                    conn.writer.write_sized(&of).await.unwrap();
+                    conn.writer.flush().await.unwrap();
+                }
+                conn
             }
-            conn
         };
         let take = || {
             let (me, listener) = (me.clone(), listener.clone());
@@ -655,7 +688,7 @@ mod tests {
 
         let control = tokio::spawn(take());
         let mut conn = dial(Plane::Control, [3; 32], None).await;
-        // The peer answers once it waits for the bulk connection.
+        // The peer answers once it waits for the bulk and sync connections.
         conn.reader.read_sized(1).await.unwrap();
         assert_eq!(me.unpaired.lock().unwrap().len(), 1);
         assert!(me.handshaking.is_empty() && !me.waiting.is_empty());
@@ -665,8 +698,14 @@ mod tests {
         drop(other);
         let (_bulk, taken) = tokio::join!(dial(Plane::Bulk, [3; 32], of), take());
         assert!(matches!(taken, Ok(None)));
-        let (_, bulk, remote) = control.await.unwrap().unwrap().unwrap();
-        assert!(bulk.is_some());
+        // Duplicate bulk for the same control is refused.
+        let (dup, taken) = tokio::join!(dial(Plane::Bulk, [3; 32], of), take());
+        assert!(taken.is_err(), "duplicate bulk for same control");
+        drop(dup);
+        let (_sync, taken) = tokio::join!(dial(Plane::Sync, [3; 32], of), take());
+        assert!(matches!(taken, Ok(None)));
+        let (_, aux, remote) = control.await.unwrap().unwrap().unwrap();
+        assert!(aux.is_some());
         assert_eq!(remote.node_key, ed25519::public(&[3; 32]));
         assert!(me.unpaired.lock().unwrap().is_empty());
         assert!(me.waiting.is_empty());

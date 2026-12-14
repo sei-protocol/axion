@@ -5,10 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-pq = ["dep:seth-pq", "dep:aws-lc-rs", "dep:rustls", "dep:tokio-rustls"]
+pq = ["dep:seth-pq"]
 
 [dependencies]
-aws-lc-rs = { optional = true, version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
 chacha20poly1305 = "=0.10.1"
 curve25519-dalek = "=5.1.0"
 ed25519-dalek.workspace = true
@@ -17,10 +17,10 @@ seth-pq = { optional = true, features = ["pq"], path = "../seth-pq" }
 seth-types = { path = "../seth-types" }
 merlin = "=3.0.0"
 prost = "=0.13.5"
-rustls = { optional = true, version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
 sha2.workspace = true
-socket2 = "=0.6.5"
-tokio-rustls = { optional = true, version = "=0.26.6", default-features = false }
+socket2 = { version = "=0.6.5", features = ["all"] }
+tokio-rustls = { version = "=0.26.6", default-features = false }
 tokio = { version = "=1.53.3", features = ["io-util", "net", "rt", "sync", "macros", "time"] }
 tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
 x25519-dalek = { version = "=3.0.0", features = ["getrandom"] }

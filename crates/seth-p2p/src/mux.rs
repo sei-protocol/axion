@@ -322,6 +322,45 @@ impl Mux {
         result
     }
 
+    /// Runs the connection over three sockets until any fails: streams of
+    /// the kinds in `bulk_kinds` travel on `bulk`, streams in `sync_kinds`
+    /// travel on `sync`, and the handshake and every other stream on
+    /// `control`. Each stream keeps to one socket, so its frames stay in
+    /// order.
+    pub async fn run_three_planes<R, W>(
+        &self,
+        control: (Reader<R>, Writer<W>),
+        bulk: (Reader<R>, Writer<W>),
+        sync: (Reader<R>, Writer<W>),
+        bulk_kinds: &[Kind],
+        sync_kinds: &[Kind],
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let (mut reader, mut writer) = control;
+        let (mut bulk_reader, mut bulk_writer) = bulk;
+        let (mut sync_reader, mut sync_writer) = sync;
+        let is_bulk = |kind: Option<Kind>| kind.is_some_and(|k| bulk_kinds.contains(&k));
+        let is_sync = |kind: Option<Kind>| kind.is_some_and(|k| sync_kinds.contains(&k));
+        let result = async {
+            self.handshake(&mut reader, &mut writer).await?;
+            tokio::try_join!(
+                self.run_recv(&mut reader),
+                self.run_recv(&mut bulk_reader),
+                self.run_recv(&mut sync_reader),
+                self.run_send_some(&mut writer, |kind| !is_bulk(kind) && !is_sync(kind)),
+                self.run_send_some(&mut bulk_writer, is_bulk),
+                self.run_send_some(&mut sync_writer, is_sync),
+            )
+            .map(|_| ())
+        }
+        .await;
+        self.fail(&result);
+        result
+    }
+
     fn fail(&self, result: &Result<()>) {
         let error = result
             .as_ref()
@@ -835,6 +874,88 @@ mod tests {
             assert!(s.send(&[0; 50]).await.is_err());
             assert!(c.recv().await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn three_planes_isolate_control_bulk_and_sync() {
+        let make = |connects, accepts| {
+            let kind = KindConfig {
+                max_connects: connects,
+                max_accepts: accepts,
+            };
+            Mux::new(Config {
+                frame_size: 10 * 1024,
+                kinds: BTreeMap::from([(7, kind), (8, kind), (9, kind)]),
+            })
+        };
+        let ends = || {
+            let ((a, mut from_a), (mut to_b, b)) =
+                (tokio::io::duplex(1 << 16), tokio::io::duplex(1 << 16));
+            let sent = Arc::new(AtomicUsize::new(0));
+            let count = sent.clone();
+            let relay = tokio::spawn(async move {
+                let (mut buf, mut back) = ([0; 4096], [0; 4096]);
+                loop {
+                    tokio::select! {
+                        n = from_a.read(&mut buf) => {
+                            let Ok(n @ 1..) = n else { return };
+                            count.fetch_add(n, Ordering::Relaxed);
+                            if to_b.write_all(&buf[..n]).await.is_err() { return }
+                        }
+                        n = to_b.read(&mut back) => {
+                            let Ok(n @ 1..) = n else { return };
+                            if from_a.write_all(&back[..n]).await.is_err() { return }
+                        }
+                    }
+                }
+            });
+            let (a, b) = (
+                SecretConnection::sealed_below(a, [0; 32]),
+                SecretConnection::sealed_below(b, [0; 32]),
+            );
+            (((a.reader, a.writer), (b.reader, b.writer)), (relay, sent))
+        };
+        let (((ca, cb), (_rc, sc)), ((ba, bb), (_rb, sb)), ((sa, sb2), (rs, ss))) =
+            (ends(), ends(), ends());
+        let (server, client) = (make(1, 0), make(0, 1));
+        let serving = tokio::spawn({
+            let m = server.clone();
+            async move { m.run_three_planes(ca, ba, sa, &[8], &[9]).await }
+        });
+        let running = tokio::spawn({
+            let m = client.clone();
+            async move { m.run_three_planes(cb, bb, sb2, &[8], &[9]).await }
+        });
+        let sent = || {
+            (
+                sc.load(Ordering::Relaxed),
+                sb.load(Ordering::Relaxed),
+                ss.load(Ordering::Relaxed),
+            )
+        };
+        let mut open = Vec::new();
+        for kind in [7, 8, 9] {
+            let before = sent();
+            let (s, c) = tokio::join!(server.connect(kind, 1000, 1), client.accept(kind, 1000, 1));
+            let (s, c) = (s.unwrap(), c.unwrap());
+            s.send(&[kind as u8; 500]).await.unwrap();
+            assert_eq!(c.recv().await.unwrap(), [kind as u8; 500]);
+            let (dc, db, ds) = (
+                sent().0 - before.0,
+                sent().1 - before.1,
+                sent().2 - before.2,
+            );
+            match kind {
+                7 => assert!(dc >= 500 && db == 0 && ds == 0, "{dc} {db} {ds}"),
+                8 => assert!(dc == 0 && db >= 500 && ds == 0, "{dc} {db} {ds}"),
+                9 => assert!(dc == 0 && db == 0 && ds >= 500, "{dc} {db} {ds}"),
+                _ => unreachable!(),
+            }
+            open.push((s, c));
+        }
+        rs.abort();
+        assert!(serving.await.unwrap().is_err());
+        assert!(running.await.unwrap().is_err());
     }
 
     #[tokio::test]

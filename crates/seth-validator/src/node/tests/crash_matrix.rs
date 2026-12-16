@@ -161,7 +161,7 @@ async fn members_killed_at_each_write_keep_their_votes() {
     for at in POINTS {
         for hit in 1..=HITS {
             let base = tempfile::tempdir().unwrap();
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "node::tests::crash_matrix::matrix_child",
                     "--exact",
@@ -174,6 +174,7 @@ async fn members_killed_at_each_write_keep_their_votes() {
                 .stdout(std::process::Stdio::null())
                 .spawn()
                 .unwrap();
+            let child = Killed(child);
             let stopped = base.path().join("stopped");
             let killed = async {
                 while !stopped.exists() {
@@ -183,8 +184,7 @@ async fn members_killed_at_each_write_keep_their_votes() {
             tokio::time::timeout(Duration::from_secs(60), killed)
                 .await
                 .unwrap_or_else(|_| panic!("member 0 reaches {at} {hit} times"));
-            child.kill().unwrap();
-            child.wait().unwrap();
+            drop(child);
 
             let mut before = HashMap::new();
             for m in records(&base.path().join("sent")) {

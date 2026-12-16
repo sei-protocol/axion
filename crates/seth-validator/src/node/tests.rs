@@ -2633,7 +2633,9 @@ async fn a_blocked_hook_holds_up_only_its_own_thread() {
     });
     let m = n.clone();
     let appending = std::thread::spawn(move || m.persister.at(Point::LaneAppend));
-    blocked.recv().unwrap();
+    blocked
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the append hook runs");
     let (passed, past) = std::sync::mpsc::channel();
     let m = n.clone();
     std::thread::spawn(move || passed.send(m.persister.at(Point::Proposal).is_ok()));
@@ -2661,7 +2663,9 @@ async fn a_closed_gate_stops_threads_at_their_next_hook_point() {
     let (passed, past) = std::sync::mpsc::channel();
     let (m, during) = (n.clone(), passed.clone());
     std::thread::spawn(move || during.send(m.persister.at(Point::Proposal).is_ok()));
-    running.recv().unwrap();
+    running
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the proposal hook runs");
     n.persister.gate().close();
     drop(release);
     std::thread::spawn(move || passed.send(n.persister.at(Point::LaneAppend).is_ok()));
@@ -2685,7 +2689,9 @@ async fn a_vote_waits_for_its_record_but_not_the_state() {
         Ok(())
     });
     let vote = time_out(&n);
-    stopped.recv().unwrap();
+    stopped
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the store hook runs");
     assert!(n.state.try_lock().is_ok());
     assert_eq!(sent_timeout_vote(&n), None);
     drop(release);
@@ -2776,6 +2782,20 @@ async fn a_road_is_served_once_its_commit_qc_is_on_disk() {
     assert!(served.next() > Some(index));
 }
 
+/// Kill and reap the child even if a timeout unwinds the test.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let killed = self.0.kill();
+        let reaped = self.0.wait();
+        if !std::thread::panicking() {
+            killed.unwrap();
+            reaped.unwrap();
+        }
+    }
+}
+
 /// With SETH_CRASH_DIR set, the half of
 /// `a_member_killed_mid_write_never_equivocates` that is killed: it votes
 /// to end its view, writes the vote to `vote`, and stops for good at the
@@ -2803,10 +2823,10 @@ fn crash_child() {
         Ok(())
     });
     let vote = time_out(&n);
-    std::fs::write(dir.join("vote"), vote.encode_to_vec()).unwrap();
-    loop {
-        std::thread::park();
-    }
+    let tmp = dir.join("vote.tmp");
+    std::fs::write(&tmp, vote.encode_to_vec()).unwrap();
+    std::fs::rename(tmp, dir.join("vote")).unwrap();
+    park_forever();
 }
 
 /// Member 0's config in `dir`, with genesis at `seconds`.
@@ -2828,7 +2848,7 @@ async fn a_member_killed_mid_write_never_equivocates() {
     let genesis = Net::new().genesis.seconds.unwrap();
     for (at, kept) in [("store", false), ("send", true)] {
         let dir = tempfile::tempdir().unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["node::tests::crash_child", "--exact", "--nocapture"])
             .env("SETH_CRASH_DIR", dir.path())
             .env("SETH_CRASH_AT", at)
@@ -2836,6 +2856,7 @@ async fn a_member_killed_mid_write_never_equivocates() {
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
+        let child = Killed(child);
         let (stopped, vote) = (dir.path().join("stopped"), dir.path().join("vote"));
         let written = async {
             while !stopped.exists() || !vote.exists() {
@@ -2845,8 +2866,7 @@ async fn a_member_killed_mid_write_never_equivocates() {
         tokio::time::timeout(Duration::from_secs(30), written)
             .await
             .expect("the child stops mid-write");
-        child.kill().unwrap();
-        child.wait().unwrap();
+        drop(child);
         let vote = FullTimeoutVote::decode(&std::fs::read(vote).unwrap()[..]).unwrap();
         let record = stored(dir.path());
         let kept_vote = record.as_ref().and_then(|i| i.timeout_vote.clone());

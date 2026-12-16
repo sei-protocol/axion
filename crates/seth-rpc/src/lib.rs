@@ -1374,7 +1374,6 @@ async fn submit_local<C: Chain>(rpc: &Arc<Rpc<C>>, raw: Vec<u8>) -> RpcResult {
     if let Some(refusal) = refusal {
         return Err(failed(refusal));
     }
-    // A transaction without a sender is the chain's to refuse.
     let started = Instant::now();
     let decoded = match &rpc.admission {
         Some(admission) => {
@@ -1411,6 +1410,7 @@ async fn submit_local<C: Chain>(rpc: &Arc<Rpc<C>>, raw: Vec<u8>) -> RpcResult {
             (tx.into_parts().0, Some(hash))
         }
         Err((raw, _)) => {
+            // Let local admission, or the chain without admission, return its usual refusal.
             if let Some(admission) = &rpc.admission {
                 let submitted = admission.submit(raw, started);
                 return submitted.map(|hash| data(&hash)).map_err(failed);

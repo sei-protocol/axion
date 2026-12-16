@@ -1,11 +1,11 @@
 //! Both roles execute the same roads. Only a committee member also runs consensus.
 //!
-//! | Cursor | Meaning at restart |
-//! | --- | --- |
-//! | Executed | Live `Chain::next` is exclusive and can advance during a save. |
-//! | Saved | The store resumes execution at its saved `next`, one past the durable state. |
-//! | Checked | The inclusive AppHash watermark may be saved lower if served AppQCs are not synced. |
-//! | Committed | The validator resumes consensus after its last persisted CommitQC, using its separate vote record. |
+//! | Cursor | Owner | Meaning at restart |
+//! | --- | --- | --- |
+//! | Executed | `Chain::next` | Exclusive; live execution can advance during a save. |
+//! | Saved | Application store | Resume at saved `next`, one past the durable state. |
+//! | Checked | AppHash tracker | Inclusive; a save can lower it if served AppQCs are not synced. |
+//! | Committed | Validator CommitQC log | Resume after the last persisted CommitQC; restore votes separately. |
 use super::*;
 use cli::{Flags, Role};
 use seth_giga::autobahn::evm_genesis;
@@ -322,8 +322,8 @@ fn open_store(
     let dump = flags.dump.as_deref().zip(app_hash);
     match &flags.restore {
         Some(chapter04_dir) if state_sync::is_snapshot_dir(chapter04_dir) => {
-            // Genesis verifies the proof before chunks; a pin defers proof
-            // verification until the snapshot's epoch registry is available.
+            // On fresh import, a genesis anchor verifies the proof before
+            // chunks; a pin defers proof verification to the imported registry.
             let anchor = match app_hash {
                 Some(h) => seth_state_sync::TrustAnchor::AppHash(h),
                 None => seth_state_sync::TrustAnchor::EpochRegistry {
@@ -350,6 +350,7 @@ fn open_store(
             )
         }
         Some(archive) => {
+            // The legacy zstd/tar proof uses the startup epoch registry.
             let source: Box<dyn Read> = if archive.as_os_str() == "-" {
                 Box::new(std::io::stdin().lock())
             } else {

@@ -173,8 +173,7 @@ async fn follow(
         let (hashed, next) = rpc.chain().hash_and_execute_next(executed, next);
         lap.step(Step::Seal);
         ahead = next;
-        // Only an execution failure saves the previous head before halting.
-        // A failed certificate check must propagate without saving this head.
+        // Certificate failures bypass the final-save path.
         let halted = 'apply: {
             let mut chain = rpc.chain_mut();
             if let Err(halt) = chain.apply_road(hashed) {
@@ -221,9 +220,8 @@ async fn receive_road(roads: &mut Roads) -> Result<Fetched> {
             roads.recv().await
         }
     };
-    // A stall ends the stream with an error; the idle mark
-    // stays, so a stopped chain keeps the follower ready
-    // while it moves to the next peer.
+    // Keep the idle mark across peer retries; readiness also checks the
+    // head, road availability and AppQC lag.
     if matches!(road, Some(Ok(_))) {
         METRICS.idle_since.store(0, Relaxed);
         METRICS.unserved_road.store(0, Relaxed);
@@ -278,7 +276,8 @@ fn hand_off_and_record(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
     Ok(())
 }
 
-/// The save covers the head, so it starts once the head is recorded.
+/// Schedule after enqueueing the head. The save worker waits for recording;
+/// the store syncs history before committing state.
 /// A snapshot needs a save of its own road, which queues behind a
 /// running save. Only a second snapshot due before that one
 /// finishes waits, without holding RPC readers up.

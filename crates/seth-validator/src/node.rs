@@ -1138,8 +1138,9 @@ impl Node {
             .ok_or_else(|| Error::other("AppQCs not synced to the served log"))
     }
 
-    /// Signs and sends this member's AppHash vote for an executed road.
-    /// It does not wait for the application's state save.
+    /// Signs and sends this member's AppHash vote without waiting for the
+    /// application's state save. Road votes go through the persister; lane
+    /// votes follow lane-log sync.
     pub fn app_vote(&self, road: u64, app_hash: Hash) {
         let Some(epoch) = self.epochs.epoch(road) else {
             return;
@@ -2601,7 +2602,8 @@ impl Node {
                             }
                         }
                     }
-                    // Only a post-quantum committee has its tip headers verified.
+                    // PQ proposals can carry tip headers. This check selects
+                    // the mode, not the proposal's verification path.
                     if hot::enabled() {
                         for h in &p.tip_headers {
                             if let (Some(lane), Ok(hash)) = (lane_of(h), block_header_hash(h)) {

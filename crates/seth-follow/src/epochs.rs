@@ -129,8 +129,8 @@ impl Registry {
     /// `road`, so a node that executed `road` knows the committee of every
     /// road it may certify next, and drops the epochs before that of
     /// `keep_from`, the oldest road the node may still verify or execute.
-    /// A new epoch keeps the latest committee: no executed state changes it
-    /// yet. Persists before the epochs are served.
+    /// Fills missing future epochs with the latest known committee.
+    /// Persists before the epochs are served.
     pub fn reach(&self, road: u64, keep_from: u64) -> Result<()> {
         let next = road.checked_add(1).ok_or("road out of range")?;
         let Some(index) = self.index(next) else {

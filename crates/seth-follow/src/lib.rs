@@ -395,8 +395,8 @@ impl Chain {
         }) {
             Ok(executed) => executed,
             Err(ExecuteError::Invalid(e)) => {
-                // A halt such as an upgrade's is resumed by a restart from
-                // here, on a binary that has its handler.
+                // Only invalid execution requests a final save of the previous
+                // head, so a restart can retry this road (e.g. after an upgrade).
                 self.save_before_halt = true;
                 if let BlockError::Engine(EngineError::Hook(error)) = &e {
                     if let Some(upgrade::Halt::Needed { plan, block }) = error.downcast_ref() {

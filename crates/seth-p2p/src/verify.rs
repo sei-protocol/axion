@@ -832,9 +832,9 @@ impl ViewSpec<'_> {
     }
 }
 
-/// Screens signatures against `c` before consensus verifies the message.
-/// Proposals must match `view`; proposal-carried PQ tip votes are checked
-/// only during full proposal verification. Returns the first failure.
+/// Screens proposals for `view` and prepare/commit votes against `c`.
+/// Timeout messages bypass the screen. Full verification checks PQ tip votes
+/// on the lane-range path, not when a TimeoutQC requires a reproposal.
 pub fn check_signatures(m: &Consensus, c: &Committee, view: View) -> Result<()> {
     match m {
         Consensus::Proposal(p) => check_proposal(p, c, view),

@@ -165,8 +165,8 @@ pub fn export_snapshot(
         Ok(encode_manifest(&built.manifest_bytes, ZSTD_LEVEL)?)
     })?;
 
-    // Publish manifest.id after the objects and proof. This orders
-    // visibility, not crash durability: the directories are not synced.
+    // Publish manifest.id last on first export. A re-export replaces proof.pb
+    // while the old marker remains visible. Directories are not synced.
     // A co-located objects/ directory is left in place.
     fs::create_dir_all(snapshot_dir)?;
     write_atomic(&snapshot_dir.join(PROOF_FILE), &proof_bytes)?;

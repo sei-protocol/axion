@@ -165,9 +165,9 @@ pub fn export_snapshot(
         Ok(encode_manifest(&built.manifest_bytes, ZSTD_LEVEL)?)
     })?;
 
-    // Publish proof.pb first, then manifest.id atomically last so
-    // is_snapshot_dir() only sees a complete snapshot (and never removes a
-    // co-located objects/ subdirectory).
+    // Publish manifest.id after the objects and proof. This orders
+    // visibility, not crash durability: the directories are not synced.
+    // A co-located objects/ directory is left in place.
     fs::create_dir_all(snapshot_dir)?;
     write_atomic(&snapshot_dir.join(PROOF_FILE), &proof_bytes)?;
     write_atomic(

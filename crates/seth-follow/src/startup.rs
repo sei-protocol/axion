@@ -1,4 +1,11 @@
 //! Both roles execute the same roads. Only a committee member also runs consensus.
+//!
+//! | Cursor | Meaning at restart |
+//! | --- | --- |
+//! | Executed | Live `Chain::next` is exclusive and can advance during a save. |
+//! | Saved | The store resumes execution at its saved `next`, one past the durable state. |
+//! | Checked | The inclusive AppHash watermark may be saved lower if served AppQCs are not synced. |
+//! | Committed | The validator resumes consensus after its last persisted CommitQC, using its separate vote record. |
 use super::*;
 use cli::{Flags, Role};
 use seth_giga::autobahn::evm_genesis;
@@ -314,7 +321,9 @@ fn open_store(
     let app_hash = flags.app_hash;
     let dump = flags.dump.as_deref().zip(app_hash);
     match &flags.restore {
-        Some(path) if state_sync::is_snapshot_dir(path) => {
+        Some(chapter04_dir) if state_sync::is_snapshot_dir(chapter04_dir) => {
+            // Genesis verifies the proof before chunks; a pin defers proof
+            // verification until the snapshot's epoch registry is available.
             let anchor = match app_hash {
                 Some(h) => seth_state_sync::TrustAnchor::AppHash(h),
                 None => seth_state_sync::TrustAnchor::EpochRegistry {
@@ -331,7 +340,7 @@ fn open_store(
                 backend,
                 dir,
                 retention,
-                path,
+                chapter04_dir,
                 &anchor,
                 now_secs,
                 chain.network.evm.chain_id,
@@ -340,12 +349,12 @@ fn open_store(
                 &seth_state_sync::Params::PROTOCOL,
             )
         }
-        Some(path) => {
-            let source: Box<dyn Read> = if path.as_os_str() == "-" {
+        Some(archive) => {
+            let source: Box<dyn Read> = if archive.as_os_str() == "-" {
                 Box::new(std::io::stdin().lock())
             } else {
                 Box::new(OpenOnRead {
-                    path: path.clone(),
+                    path: archive.clone(),
                     file: None,
                 })
             };

@@ -1138,7 +1138,8 @@ impl Node {
             .ok_or_else(|| Error::other("AppQCs not synced to the served log"))
     }
 
-    /// Signs and sends this member's app vote for the executed, durable `road`.
+    /// Signs and sends this member's AppHash vote for an executed road.
+    /// It does not wait for the application's state save.
     pub fn app_vote(&self, road: u64, app_hash: Hash) {
         let Some(epoch) = self.epochs.epoch(road) else {
             return;

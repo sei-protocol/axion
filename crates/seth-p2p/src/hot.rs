@@ -189,7 +189,8 @@ pub fn hot_key(scheme: Scheme, seed: &[u8; 32]) -> Key {
     Key::from_seed(scheme, &derived)
 }
 
-/// Installs the scheme schedule and certified keys once, at startup.
+/// Installs the scheme schedule and certified keys before opening any
+/// connections. Until then, tagged signing and verification use Ed25519.
 /// Loading replacement certificates requires restarting the process.
 pub fn install(
     schedule: Schedule,

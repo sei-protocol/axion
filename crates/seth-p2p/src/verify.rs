@@ -832,9 +832,11 @@ impl ViewSpec<'_> {
     }
 }
 
-/// Screens proposals for `view` and prepare/commit votes against `c`.
-/// Timeout messages bypass the screen. Full verification checks PQ tip votes
-/// on the lane-range path, not when a TimeoutQC requires a reproposal.
+/// Checks signatures against `c`, not the claims they sign, so consensus
+/// finds them cached when verifying again. Screens proposals for `view` and
+/// prepare/commit votes, but not timeouts or proposal-carried PQ tip votes.
+/// Success does not imply acceptance. `Node::push` dispatches independently
+/// of the screen, except when the peer exceeds its bad-signature limit.
 pub fn check_signatures(m: &Consensus, c: &Committee, view: View) -> Result<()> {
     match m {
         Consensus::Proposal(p) => check_proposal(p, c, view),

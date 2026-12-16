@@ -482,17 +482,7 @@ impl Chain {
         let Some(head) = &self.head else {
             return Ok(());
         };
-        let wrote = self
-            .network
-            .epochs
-            .as_ref()
-            .is_some_and(|p| p.may_write(head.number));
-        if wrote {
-            self.record_epochs()
-                .map_err(|e| Halt::Fatal(format!("registering epochs: {e}")))?;
-        }
-        self.epochs
-            .reach(head.number, self.keep_from())
+        self.publish_epochs_through(head.number)
             .map_err(|e| Halt::Fatal(format!("registering epochs: {e}")))?;
         let Some(v) = &self.validator else {
             return Ok(());
@@ -516,6 +506,18 @@ impl Chain {
         for (&road, computed) in self.hashes.computed.range(self.hashes.checked + 1..) {
             v.app_vote(road, computed.app);
         }
+    }
+
+    fn publish_epochs_through(&self, road: u64) -> storage::Result<()> {
+        if self
+            .network
+            .epochs
+            .as_ref()
+            .is_some_and(|p| p.may_write(road))
+        {
+            self.record_epochs()?;
+        }
+        self.epochs.reach(road, self.keep_from())
     }
 
     /// Takes the committees of the state's epoch registry row into the
@@ -3501,6 +3503,21 @@ mod tests {
         assert_eq!(chain.block(8).as_deref(), Some(&head));
         assert_eq!(chain.block_by_hash(&head.hash).as_deref(), Some(&head));
         assert!(chain.block(7).is_none());
+    }
+
+    #[test]
+    fn a_follower_publishes_future_committees_at_the_closing_road() {
+        let mut chain = chain();
+        let closing = DEFAULT_EPOCH_LENGTH;
+        let published = |chain: &Chain| chain.epochs.snapshot_epochs().last().unwrap().index;
+
+        chain.head = Some(Arc::new(road(closing - 1)));
+        chain.hand_off().unwrap();
+        assert_eq!(published(&chain), 1);
+
+        chain.head = Some(Arc::new(road(closing)));
+        chain.hand_off().unwrap();
+        assert_eq!(published(&chain), 2);
     }
 
     pub(super) fn computed(road: u64) -> Computed {

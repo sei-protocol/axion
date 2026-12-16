@@ -1003,6 +1003,8 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
     })?;
     module.register_async_method("eth_getTransactionReceipt", |params, rpc, _| {
         let args = args(&params);
+        // Stored lookups run after releasing the chain. The backend may
+        // report unavailable history as a miss, which is returned as null.
         found(
             rpc,
             move |chain| Ok(chain.lookup_transaction(&hash(arg(&args, 0)?)?)),

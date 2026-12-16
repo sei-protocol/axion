@@ -995,14 +995,8 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn transaction(&self, hash: &[u8; 32]) -> Option<(BlockRef<'_>, usize)> {
-        if let Some(head) = &self.head {
-            if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
-                return Some((BlockRef::Borrowed(head), index));
-            }
-        }
-        let recent = self.recorder.as_ref().and_then(|r| r.tx(hash));
-        if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
-            return Some((BlockRef::Shared(road), index));
+        if let Some(held) = self.held_transaction(hash) {
+            return Some(held);
         }
         let store = self.store.as_ref()?;
         let (number, index) = store.tx(hash, self.next).unwrap_or_else(fail_read)?;
@@ -1010,14 +1004,8 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn lookup_transaction(&self, hash: &[u8; 32]) -> Option<Lookup<'_, usize>> {
-        if let Some(head) = &self.head {
-            if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
-                return Some(Lookup::Held(BlockRef::Borrowed(head), index));
-            }
-        }
-        let recent = self.recorder.as_ref().and_then(|r| r.tx(hash));
-        if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
-            return Some(Lookup::Held(BlockRef::Shared(road), index));
+        if let Some((road, index)) = self.held_transaction(hash) {
+            return Some(Lookup::Held(road, index));
         }
         let (stored, earliest) = (self.stored()?, seth_rpc::Chain::earliest(self));
         let hash = *hash;
@@ -1131,6 +1119,17 @@ impl Chain {
     fn recent(&self, find: impl FnOnce(&Recorder) -> Option<Arc<Road>>) -> Option<BlockRef<'_>> {
         let road = find(self.recorder.as_deref()?)?;
         (road.number < self.next).then_some(BlockRef::Shared(road))
+    }
+
+    /// The executed head takes precedence over the recorder's in-memory roads.
+    fn held_transaction(&self, hash: &[u8; 32]) -> Option<(BlockRef<'_>, usize)> {
+        if let Some(head) = &self.head {
+            if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
+                return Some((BlockRef::Borrowed(head), index));
+            }
+        }
+        let (road, index) = self.recorder.as_ref()?.tx(hash)?;
+        (road.number < self.next).then_some((BlockRef::Shared(road), index))
     }
 
     /// The recorded road `named`, if it is up to the head. Roads past the
@@ -2136,6 +2135,25 @@ mod tests {
         assert_eq!((&*road, index), (&roads[1], 0));
         assert!(Arc::ptr_eq(&road, &block().unwrap().0));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn looks_up_transactions_on_the_head_without_history() {
+        use seth_rpc::Chain as _;
+
+        let mut chain = chain();
+        let head = road(8);
+        let hash = head.receipts[0].tx_hash;
+        chain.head = Some(Arc::new(head));
+
+        assert!(matches!(
+            chain.transaction(&hash),
+            Some((BlockRef::Borrowed(road), 0)) if road.number == 8
+        ));
+        assert!(matches!(
+            chain.lookup_transaction(&hash),
+            Some(Lookup::Held(BlockRef::Borrowed(road), 0)) if road.number == 8
+        ));
     }
 
     #[test]

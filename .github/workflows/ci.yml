@@ -180,14 +180,16 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-deny@0.20.2
+
       - name: Run cargo-deny
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        run: cargo deny --locked --all-features check
 
       - name: Run cargo-deny on the fuzz lockfile
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
-        with:
-          manifest-path: fuzz/Cargo.toml
-          command: check advisories sources
+        run: cargo deny --locked --all-features --manifest-path fuzz/Cargo.toml check advisories sources
 
   # Runs each wire decoder fuzz target briefly.
   fuzz:

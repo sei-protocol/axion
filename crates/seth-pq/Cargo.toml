@@ -10,7 +10,7 @@ cross-check = ["pq", "dep:fips205"]
 
 [dependencies]
 aws-lc-rs = { optional = true, version = "=1.19.0" }
-fips204 = { optional = true, version = "=0.4.6", default-features = false, features = ["ml-dsa-65", "ml-dsa-87"] }
+fips204 = { optional = true, workspace = true, features = ["ml-dsa-65", "ml-dsa-87"] }
 fips205 = { optional = true, version = "=0.4.1" }
 libcrux-ml-dsa = { optional = true, version = "=0.0.12", default-features = false, features = ["mldsa65", "mldsa87", "std"] }
 sha2 = { optional = true, workspace = true }

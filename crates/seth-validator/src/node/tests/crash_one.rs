@@ -63,16 +63,6 @@ async fn connect(nodes: &[Arc<Node>], addr: &Path, k0: [u8; 32]) -> Vec<JoinHand
         .collect()
 }
 
-/// Kills the child process when dropped, so a failing test leaves none behind.
-struct Killed(std::process::Child);
-
-impl Drop for Killed {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 async fn wait_for(path: &Path) {
     tokio::time::timeout(Duration::from_secs(60), async {
         while !path.exists() {

@@ -2588,7 +2588,6 @@ impl Node {
             keep_waiting(st, from, msg);
             return Ok(());
         }
-        // A message for a past view, or a bad one, changes nothing.
         match consensus_step(&mut st.consensus, msg.clone()) {
             Some(Ok(step)) => {
                 if let (Some(Msg::Proposal(p)), Some(header)) = (&msg.t, voted_header(&step)) {
@@ -2615,6 +2614,7 @@ impl Node {
                 self.apply_consensus_step(st, step)?
             }
             Some(Err(_)) => {
+                // Verification errors can be retried on epoch entry.
                 if st.refused.len() == KEEP_REFUSED {
                     st.refused.pop_front();
                 }

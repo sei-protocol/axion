@@ -1137,100 +1137,7 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         Ok::<_, ErrorObjectOwned>(relayed)
     })?;
     module.register_async_method("eth_sendRawTransaction", |params, rpc, _| async move {
-        let given = args(&params);
-        let raw = arg(&given, 0)?;
-        let size = text(raw)?.len() / 2;
-        if size > MAX_RAW_TX {
-            let refusal = format!("oversized data: transaction size {size}, limit {MAX_RAW_TX}");
-            return Err(failed(refusal));
-        }
-        let raw = bytes(raw)?;
-        #[cfg(not(feature = "pq"))]
-        if matches!(raw.first(), Some(0x70..=0x75)) {
-            return Err(invalid("SIP-5 requires --features pq"));
-        }
-        #[cfg(feature = "pq")]
-        if raw.first() == Some(&seth_sip5::PQ_BATCH_TYPE) {
-            // The hash of the batch's first transaction, as the node that
-            // sequences it answers.
-            return Ok(data(&send_batch(&rpc, raw).await?.hashes[0]));
-        }
-        let rpc = &rpc;
-        let sending = async move {
-            match &rpc.forward {
-                Some(client) => forward(client, &raw).await,
-                None => {
-                    let refusal = match &rpc.admission {
-                        Some(admission) => admission.refusal(),
-                        None => rpc.chain().refusal(),
-                    };
-                    if let Some(refusal) = refusal {
-                        return Err(failed(refusal));
-                    }
-                    // A transaction without a sender is the chain's to refuse.
-                    let started = Instant::now();
-                    let decoded = match &rpc.admission {
-                        Some(admission) => {
-                            let (send, decoded) = oneshot::channel();
-                            admission
-                                .decode(raw, Box::new(|tx| _ = send.send(tx)))
-                                .map_err(failed)?;
-                            decoded
-                                .await
-                                .map_err(|_| failed("decoding the transaction failed"))?
-                        }
-                        None => Signed::decode(raw),
-                    };
-                    let (raw, hash) = match decoded {
-                        Ok(tx) => {
-                            let args = vec![data(tx.raw())];
-                            let asked =
-                                rpc.ask_owner(&tx.tx().sender, "eth_sendRawTransaction", args);
-                            if let Some(answer) = asked.await {
-                                return answer;
-                            }
-                            let (hash, sender, nonce) =
-                                (tx.tx().hash, tx.tx().sender, tx.tx().nonce());
-                            if let Some(admission) = &rpc.admission {
-                                return match admission.submit_signed(tx, started) {
-                                    Ok(hash) => Ok(data(&hash)),
-                                    // Only a nonce the sender has used can be in a block.
-                                    Err(refusal)
-                                        if admission.nonce(&sender).is_ok_and(|n| nonce < n) =>
-                                    {
-                                        refused(rpc.clone(), hash, refusal).await
-                                    }
-                                    Err(refusal) => Err(failed(refusal)),
-                                };
-                            }
-                            (tx.into_parts().0, Some(hash))
-                        }
-                        Err((raw, _)) => {
-                            if let Some(admission) = &rpc.admission {
-                                let submitted = admission.submit(raw, started);
-                                return submitted.map(|hash| data(&hash)).map_err(failed);
-                            }
-                            (raw, None)
-                        }
-                    };
-                    let submitted = read(rpc.clone(), move |chain| match chain.refusal() {
-                        Some(refusal) => Err(failed(refusal)),
-                        None => Ok(chain.submit(raw)),
-                    })
-                    .await?;
-                    match (submitted, hash) {
-                        (Ok(hash), _) => Ok(data(&hash)),
-                        (Err(refusal), Some(hash)) => refused(rpc.clone(), hash, refusal).await,
-                        (Err(refusal), None) => Err(failed(refusal)),
-                    }
-                }
-            }
-        };
-        let sent = sending.await?;
-        if let Ok(hash) = hash(&sent) {
-            _ = rpc.sent.send(hash);
-        }
-        Ok(sent)
+        send_transaction(&rpc, &params).await
     })?;
     #[cfg(feature = "pq")]
     module.register_async_method("sei_sendRawTransactionBatch", |params, rpc, _| async move {
@@ -1428,6 +1335,99 @@ fn batch_json(sent: &Sent, blocks: &[Option<u64>], spent: bool) -> Value {
         "leader": data(&sent.hashes[0]),
         "transactions": members,
     })
+}
+
+async fn send_transaction<C: Chain>(rpc: &Arc<Rpc<C>>, params: &Params<'_>) -> RpcResult {
+    let given = args(params);
+    let raw = arg(&given, 0)?;
+    let size = text(raw)?.len() / 2;
+    if size > MAX_RAW_TX {
+        let refusal = format!("oversized data: transaction size {size}, limit {MAX_RAW_TX}");
+        return Err(failed(refusal));
+    }
+    let raw = bytes(raw)?;
+    #[cfg(not(feature = "pq"))]
+    if matches!(raw.first(), Some(0x70..=0x75)) {
+        return Err(invalid("SIP-5 requires --features pq"));
+    }
+    #[cfg(feature = "pq")]
+    if raw.first() == Some(&seth_sip5::PQ_BATCH_TYPE) {
+        // The hash of the batch's first transaction, as the node that
+        // sequences it answers.
+        return Ok(data(&send_batch(rpc, raw).await?.hashes[0]));
+    }
+    let sent = match &rpc.forward {
+        Some(client) => forward(client, &raw).await,
+        None => submit_local(rpc, raw).await,
+    }?;
+    if let Ok(hash) = hash(&sent) {
+        _ = rpc.sent.send(hash);
+    }
+    Ok(sent)
+}
+
+async fn submit_local<C: Chain>(rpc: &Arc<Rpc<C>>, raw: Vec<u8>) -> RpcResult {
+    let refusal = match &rpc.admission {
+        Some(admission) => admission.refusal(),
+        None => rpc.chain().refusal(),
+    };
+    if let Some(refusal) = refusal {
+        return Err(failed(refusal));
+    }
+    // A transaction without a sender is the chain's to refuse.
+    let started = Instant::now();
+    let decoded = match &rpc.admission {
+        Some(admission) => {
+            let (send, decoded) = oneshot::channel();
+            admission
+                .decode(raw, Box::new(|tx| _ = send.send(tx)))
+                .map_err(failed)?;
+            decoded
+                .await
+                .map_err(|_| failed("decoding the transaction failed"))?
+        }
+        None => Signed::decode(raw),
+    };
+    let (raw, hash) = match decoded {
+        Ok(tx) => {
+            let args = vec![data(tx.raw())];
+            if let Some(answer) = rpc
+                .ask_owner(&tx.tx().sender, "eth_sendRawTransaction", args)
+                .await
+            {
+                return answer;
+            }
+            let (hash, sender, nonce) = (tx.tx().hash, tx.tx().sender, tx.tx().nonce());
+            if let Some(admission) = &rpc.admission {
+                return match admission.submit_signed(tx, started) {
+                    Ok(hash) => Ok(data(&hash)),
+                    // Only a nonce the sender has used can be in a block.
+                    Err(refusal) if admission.nonce(&sender).is_ok_and(|n| nonce < n) => {
+                        refused(rpc.clone(), hash, refusal).await
+                    }
+                    Err(refusal) => Err(failed(refusal)),
+                };
+            }
+            (tx.into_parts().0, Some(hash))
+        }
+        Err((raw, _)) => {
+            if let Some(admission) = &rpc.admission {
+                let submitted = admission.submit(raw, started);
+                return submitted.map(|hash| data(&hash)).map_err(failed);
+            }
+            (raw, None)
+        }
+    };
+    let submitted = read(rpc.clone(), move |chain| match chain.refusal() {
+        Some(refusal) => Err(failed(refusal)),
+        None => Ok(chain.submit(raw)),
+    })
+    .await?;
+    match (submitted, hash) {
+        (Ok(hash), _) => Ok(data(&hash)),
+        (Err(refusal), Some(hash)) => refused(rpc.clone(), hash, refusal).await,
+        (Err(refusal), None) => Err(failed(refusal)),
+    }
 }
 
 /// Refuses transaction `hash` with `refusal`, or as already known if a
@@ -2970,6 +2970,31 @@ mod tests {
             native: Arc::default(),
             included: None,
         })
+    }
+
+    #[tokio::test]
+    async fn raw_submission_keeps_local_and_forwarded_decode_errors_distinct() {
+        use jsonrpsee::core::server::MethodsError;
+
+        let local = test_rpc(FlatState::new());
+        let mut forward = test_rpc(FlatState::new());
+        Arc::get_mut(&mut forward).unwrap().forward = Some(
+            HttpClientBuilder::default()
+                .build("http://127.0.0.1:1")
+                .unwrap(),
+        );
+        let decode_error = decode(&[]).unwrap_err().to_string();
+        for (rpc, code, message) in [(local, -32000, "test"), (forward, -32602, &decode_error)] {
+            let result: Result<Value, _> = module(rpc)
+                .unwrap()
+                .call("eth_sendRawTransaction", ["0x"])
+                .await;
+            let MethodsError::JsonRpc(error) = result.unwrap_err() else {
+                panic!("expected a JSON-RPC error");
+            };
+            assert_eq!(error.code(), code);
+            assert_eq!(error.message(), message);
+        }
     }
 
     #[test]

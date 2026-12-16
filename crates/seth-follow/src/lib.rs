@@ -1704,7 +1704,7 @@ fn install_hot_keys(config: &Value, validators: &[Value]) -> Result<()> {
         let root: [u8; seth_pq::root::PUBLIC_LEN] = field("pq_root_key")?
             .try_into()
             .map_err(|_| invalid("pq_root_key is not 48 bytes"))?;
-        // One certificate, or the first and each rotation since.
+        // Select the highest valid serial per scheme from startup config.
         let certs: Vec<Cert> = match &v["pq_hot_cert"] {
             Value::Array(certs) => certs.iter().filter_map(Value::as_str).collect(),
             cert => cert.as_str().into_iter().collect::<Vec<_>>(),

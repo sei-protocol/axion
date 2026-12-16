@@ -832,10 +832,9 @@ impl ViewSpec<'_> {
     }
 }
 
-/// Checks the signatures by members of `c` that `m` carries, but nothing
-/// they sign, so that verifying `m` again as consensus does finds them
-/// already checked. Only a proposal for `view` is checked, as consensus
-/// verifies no other. Returns the first check that failed.
+/// Screens signatures against `c` before consensus verifies the message.
+/// Proposals must match `view`; proposal-carried PQ tip votes are checked
+/// only during full proposal verification. Returns the first failure.
 pub fn check_signatures(m: &Consensus, c: &Committee, view: View) -> Result<()> {
     match m {
         Consensus::Proposal(p) => check_proposal(p, c, view),

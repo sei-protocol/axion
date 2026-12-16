@@ -211,6 +211,8 @@ impl Lanes {
             payload: Some(payload),
         };
         verify_block(&block, &hash).map_err(|e| Error::new(e.to_string()))?;
+        // Lane proposals can cross epoch boundaries: they always use the
+        // final scheduled scheme, unlike the epoch's votes.
         let sig = signature(
             u64::MAX,
             &self.seed,

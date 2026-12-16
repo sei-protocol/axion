@@ -128,7 +128,8 @@ impl Cert {
     /// The hot key `validator` signs with: that of the certificate with the
     /// highest serial among those of `certs` that `root` signed for it in
     /// `scheme`. A certificate that does not verify is passed over, so
-    /// nobody but the root key retires a hot key.
+    /// nobody but the root key retires a hot key. Callers select certificates
+    /// at startup; this does not replace an installed key.
     pub fn newest<'a>(
         certs: impl IntoIterator<Item = &'a Cert>,
         root: &[u8; root::PUBLIC_LEN],
@@ -188,7 +189,8 @@ pub fn hot_key(scheme: Scheme, seed: &[u8; 32]) -> Key {
     Key::from_seed(scheme, &derived)
 }
 
-/// Installs the network once, before opening any connections.
+/// Installs the scheme schedule and certified keys once, at startup.
+/// Loading replacement certificates requires restarting the process.
 pub fn install(
     schedule: Schedule,
     keys: impl IntoIterator<Item = ([u8; 32], Public)>,
@@ -242,7 +244,7 @@ pub fn check_signer(seed: &[u8; 32]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Bind the local store to the complete static schedule, not its current entry.
+/// Binds the store to the complete scheme schedule, not to hot keys or serials.
 pub fn fingerprint(out: &mut Vec<u8>) {
     if let Some(hot) = HOT.get() {
         out.extend_from_slice(b"pq-committee-v1");
@@ -253,8 +255,8 @@ pub fn fingerprint(out: &mut Vec<u8>) {
     }
 }
 
-// A handshake and a lane block have no epoch and can cross any number of
-// transitions. Use the final scheduled key so neither needs a retired key.
+/// Signs an epochless validator claim with the final scheduled scheme so
+/// the signature does not depend on either peer's current epoch.
 pub fn sign_tagged(seed: &[u8; 32], tag: &[u8], msg: &[u8]) -> Vec<u8> {
     sign_in(u64::MAX, seed, tag, msg)
 }
@@ -276,6 +278,7 @@ pub fn sign(epoch: u64, seed: &[u8; 32], msg: &[u8]) -> Vec<u8> {
     sign_in(epoch, seed, TAG, msg)
 }
 
+/// Checks the validator claim with the same final scheme from startup onward.
 pub fn verify_tagged(validator: &[u8; 32], tag: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     verify_in(u64::MAX, validator, tag, msg, sig)
 }

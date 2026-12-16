@@ -1004,6 +1004,8 @@ impl seth_rpc::Chain for Chain {
     }
 
     fn lookup_transaction(&self, hash: &[u8; 32]) -> Option<Lookup<'_, usize>> {
+        // The head and recorder precede retained history. Visibility does not
+        // require an AppQC or a state save.
         if let Some((road, index)) = self.held_transaction(hash) {
             return Some(Lookup::Held(road, index));
         }

@@ -832,8 +832,9 @@ impl ViewSpec<'_> {
     }
 }
 
-/// Checks signatures against `c`, not the claims they sign, so consensus
-/// finds them cached when verifying again. Screens proposals for `view` and
+/// Checks signatures against `c`, not the claims they sign. Returns the
+/// first check that failed. Consensus can reuse cached results only for
+/// signatures checked before that failure. Screens proposals for `view` and
 /// prepare/commit votes, but not timeouts or proposal-carried PQ tip votes.
 /// Success does not imply acceptance. `Node::push` dispatches independently
 /// of the screen, except when the peer exceeds its bad-signature limit.

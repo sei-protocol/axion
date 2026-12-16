@@ -211,8 +211,8 @@ fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
 
 /// Opens `backend` in `data`, restoring the chapter 04 snapshot at
 /// `snapshot_dir` into a temporary store and swapping it in atomically if
-/// `data` is empty. Any verification failure discards all temporary state and
-/// leaves `data` untouched.
+/// `data` is empty. Validation failure prevents promotion; staging cleanup
+/// is best-effort. Reopening an installed restore does not read it again.
 #[allow(clippy::too_many_arguments)]
 pub fn open_dir(
     backend: Backend,
@@ -259,7 +259,7 @@ fn certify_directory(
     chain_id: u64,
     params: &Params,
 ) -> Result<CertifiedManifest> {
-    // Enforce trust-anchor age before reading any untrusted snapshot files.
+    // On fresh import, check anchor age before reading snapshot contents.
     anchor.check_age(now_secs).map_err(|e| e.to_string())?;
 
     let objects_root = resolve_objects_root(snapshot_dir)?;
@@ -319,8 +319,7 @@ fn stage_snapshot(
         proved,
     } = snapshot;
     let road = app_data.height;
-    // Verify and import chunks a bounded batch at a time; a failure
-    // leaves only the temporary store, which `open_with` discards.
+    // Verify and import chunks in bounded batches before promoting the store.
     let jobs = chunk_jobs(&manifest);
     let (mut tally, mut checker) = (ChunkTally::default(), Checker::new(road));
     store.import(&mut ChunkRows {
@@ -932,7 +931,7 @@ mod tests {
         assert_eq!(store2.load().unwrap().unwrap().0, app_data.height + 1);
         drop(store2);
 
-        // 3. Reject an expired anchor before even looking for its snapshot.
+        // 3. A fresh import checks age before opening the snapshot.
         let data3 = tmp.path().join("data-expired");
         fs::create_dir_all(&data3).unwrap();
         for snapshot in [&snap_dir, &tmp.path().join("missing-snapshot")] {

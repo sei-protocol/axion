@@ -533,7 +533,7 @@ fn consensus_waits_out_the_road_interval() {
         t: Some(Msg::TimeoutVote(Default::default())),
     };
     for from in [[1; 32], [1; 32], [2; 32]] {
-        n.deliver(&mut st, from, timeout()).unwrap();
+        n.dispatch_or_hold(&mut st, from, timeout()).unwrap();
     }
     assert_eq!(st.waiting.len(), 2);
     n.release(&mut st).unwrap();
@@ -1314,7 +1314,7 @@ fn retains_only_lane_headers_used_to_verify_the_proposal() {
         proposal.lane_qcs.insert(0, q.clone());
     }
     let mut st = node.lock();
-    node.deliver(
+    node.dispatch_or_hold(
         &mut st,
         leader_key,
         ConsensusMsg {
@@ -2588,7 +2588,7 @@ fn time_out(n: &Node) -> FullTimeoutVote {
         Out::Timeout(v) => Some(v.clone()),
         _ => None,
     });
-    n.handle(&mut st, step).unwrap();
+    n.apply_consensus_step(&mut st, step).unwrap();
     vote.expect("a timeout vote")
 }
 
@@ -2714,7 +2714,7 @@ async fn a_failed_write_sends_nothing_after_it() {
             n.persister.sync_commits(1, st.commits.syncer()).unwrap();
             let view = st.consensus.view();
             let step = st.consensus.on_view_timeout(view).unwrap();
-            let _ = n.handle(&mut st, step);
+            let _ = n.apply_consensus_step(&mut st, step);
         }
         let ran = tokio::time::timeout(Duration::from_secs(10), n.clone().run()).await;
         assert!(ran.expect("the member stops").is_err(), "{failed:?}");

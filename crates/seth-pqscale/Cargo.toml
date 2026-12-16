@@ -20,7 +20,7 @@ pq = [
 [dependencies]
 alloy-primitives = { optional = true, workspace = true }
 aws-lc-rs = { optional = true, version = "=1.19.0" }
-fips204 = { optional = true, version = "=0.4.6", default-features = false, features = ["ml-dsa-87"] }
+fips204 = { optional = true, workspace = true, features = ["ml-dsa-87"] }
 fips205 = { optional = true, version = "=0.4.1" }
 libcrux-ml-dsa = { optional = true, version = "=0.0.12", default-features = false, features = ["std", "mldsa87"] }
 serde_json = { optional = true, workspace = true }

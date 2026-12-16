@@ -41,7 +41,7 @@ fn ml_dsa() -> Vec<Scheme> {
     let mut out = vec![
         Scheme {
             name: "ml-dsa-87/fips204",
-            library: "fips204 0.4.6, portable Rust, key parsed per verify",
+            library: "fips204 0.5.1, portable Rust, key parsed per verify",
             standard: "FIPS 204",
             public: 2592,
             sign: fips_sign(sk.clone()),
@@ -54,7 +54,7 @@ fn ml_dsa() -> Vec<Scheme> {
         },
         Scheme {
             name: "ml-dsa-87/fips204-parsed",
-            library: "fips204 0.4.6, portable Rust, key parsed once",
+            library: "fips204 0.5.1, portable Rust, key parsed once",
             standard: "FIPS 204",
             public: 2592,
             sign: fips_sign(sk.clone()),

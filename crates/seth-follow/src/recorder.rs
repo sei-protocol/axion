@@ -144,7 +144,7 @@ impl Recorder {
 
     /// Waits until every road queued so far is recorded. A save makes the
     /// recorded roads durable, and needs nothing of their index.
-    pub fn flush(&self) -> Result<()> {
+    pub fn wait_recorded(&self) -> Result<()> {
         let mut queue = self.shared.lock();
         let queued = queue.queued;
         while queue.failed.is_none() && queue.recorded < queued {
@@ -156,7 +156,7 @@ impl Recorder {
     /// Waits until every road queued so far is indexed too, so the queue no
     /// longer serves it.
     #[cfg(test)]
-    pub fn flush_indexed(&self) -> Result<()> {
+    pub fn wait_indexed(&self) -> Result<()> {
         let mut queue = self.shared.lock();
         let queued = queue.queued;
         while queue.failed.is_none() && queue.indexed < queued {
@@ -165,9 +165,9 @@ impl Recorder {
         queue.failed.clone().map_or(Ok(()), |e| Err(e.into()))
     }
 
-    /// Waits as `flush` does, but only until `deadline`, and says whether
+    /// Waits as `wait_recorded` does, but only until `deadline`, and says whether
     /// every road queued so far was recorded by then.
-    pub fn flush_until(&self, deadline: Instant) -> Result<bool> {
+    pub fn wait_recorded_until(&self, deadline: Instant) -> Result<bool> {
         let mut queue = self.shared.lock();
         let queued = queue.queued;
         while queue.failed.is_none() && queue.recorded < queued {
@@ -625,7 +625,7 @@ mod tests {
         assert!(recorder.tx(&first).is_some_and(|(_, at)| at == 0));
         drop(let_go);
         pushing.join().unwrap();
-        recorder.flush_indexed().unwrap();
+        recorder.wait_indexed().unwrap();
         assert!(recorder.tx(&first).is_none());
     }
 
@@ -687,7 +687,7 @@ mod tests {
         recorder
             .push(Arc::new(crate::history::tests::road(1)), 0)
             .unwrap();
-        let flushed = recorder.flush().unwrap_err();
+        let flushed = recorder.wait_recorded().unwrap_err();
         assert_eq!(flushed.to_string(), "the recorder stopped");
         assert!(recorder
             .push(Arc::new(crate::history::tests::road(1)), 0)
@@ -716,7 +716,7 @@ mod tests {
         history.open();
         assert!(held);
         pushing.join().unwrap();
-        recorder.flush().unwrap();
+        recorder.wait_recorded().unwrap();
     }
 
     /// Roads recorded and not indexed yet count toward the byte bound, so a
@@ -747,7 +747,7 @@ mod tests {
         drop(let_go);
         assert!(held);
         pushing.join().unwrap();
-        recorder.flush_indexed().unwrap();
+        recorder.wait_indexed().unwrap();
     }
 
     /// An indexer behind the writer still makes its index durable at the
@@ -761,13 +761,13 @@ mod tests {
         // A road a write, so the writer makes the first SYNC_EVERY durable.
         for number in 1..=SYNC_EVERY + SYNC_EVERY / 2 {
             recorder.push(Arc::new(road(number)), 0).unwrap();
-            recorder.flush().unwrap();
+            recorder.wait_recorded().unwrap();
         }
         assert_eq!(recorder.shared.lock().synced, SYNC_EVERY);
         // Its first step, with no roads yet, may have synced already.
         let synced = *history.index_syncs.lock().unwrap();
         drop(let_go);
-        recorder.flush_indexed().unwrap();
+        recorder.wait_indexed().unwrap();
         assert!(*history.index_syncs.lock().unwrap() > synced);
     }
 
@@ -782,7 +782,7 @@ mod tests {
             .push(Arc::new(crate::history::tests::road(1)), 0)
             .unwrap();
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
-        assert!(recorder.flush_until(deadline).unwrap());
+        assert!(recorder.wait_recorded_until(deadline).unwrap());
         drop(let_go);
     }
 }

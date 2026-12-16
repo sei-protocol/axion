@@ -228,7 +228,7 @@ fn open_chain(
         snapshots: None,
         state_sync: None,
         sealer: sealer()?,
-        recovering: Recovering::new(recoverer.clone()),
+        recovering: SenderRecovery::new(recoverer.clone()),
         recoverer,
         saved_rows: SavedRows::default(),
     };

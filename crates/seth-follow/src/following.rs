@@ -331,7 +331,7 @@ async fn records_the_road_ahead_before_reporting_a_stream_error_without_an_app_q
     .await
     .unwrap();
     assert!(matches!(result, Err(Halt::Peer(e)) if e.to_string() == "end of input"));
-    recorder.flush_indexed().unwrap();
+    recorder.wait_indexed().unwrap();
     assert!(store.road(10).unwrap().is_some());
     let chain = rpc.chain();
     assert_eq!(chain.head.as_ref().unwrap().number, 10);

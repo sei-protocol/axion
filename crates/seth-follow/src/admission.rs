@@ -467,7 +467,7 @@ pub struct Gate {
     pub routes: Arc<Routes>,
     pub published: Arc<Published>,
     pub senders: Arc<Senders>,
-    pub recovering: Arc<Recovering>,
+    pub recovering: Arc<SenderRecovery>,
 }
 
 /// Submitted transactions waiting for their senders to be recovered on the
@@ -475,7 +475,7 @@ pub struct Gate {
 /// recovers one submission, and at most one job per thread waits in the pool,
 /// so a road waits behind at most one submission on each thread, whether its
 /// own work is queued behind them or a thread waiting inside it takes one.
-pub struct Recovering {
+pub struct SenderRecovery {
     shared: Arc<Shared>,
 }
 
@@ -499,7 +499,7 @@ struct Waiting {
     closed: bool,
 }
 
-impl Recovering {
+impl SenderRecovery {
     pub fn new(pool: Arc<ThreadPool>) -> Arc<Self> {
         Self::bounded(pool, MAX_RECOVERING, MAX_RECOVERING_BYTES)
     }
@@ -533,7 +533,7 @@ impl Recovering {
     }
 }
 
-impl Drop for Recovering {
+impl Drop for SenderRecovery {
     fn drop(&mut self) {
         self.shared.lock().closed = true;
         self.shared.wake.notify_one();
@@ -1174,7 +1174,7 @@ mod tests {
     fn refuses_submissions_once_recovering_is_full() {
         for (max, max_bytes) in [(2, usize::MAX), (usize::MAX, 2)] {
             let (pool, hold) = held_pool();
-            let recovering = Recovering::bounded(pool, max, max_bytes);
+            let recovering = SenderRecovery::bounded(pool, max, max_bytes);
             let (send, decoded) = mpsc::channel();
             let push = |raw| {
                 let send = send.clone();
@@ -1203,7 +1203,7 @@ mod tests {
             let held = held.clone();
             pool.spawn(move || _ = held.lock().unwrap().recv());
         }
-        let recovering = Recovering::bounded(pool, usize::MAX, usize::MAX);
+        let recovering = SenderRecovery::bounded(pool, usize::MAX, usize::MAX);
         for i in 0..10 {
             recovering.push(vec![i], Box::new(|_| {})).unwrap();
         }
@@ -1219,7 +1219,7 @@ mod tests {
     #[test]
     fn recovers_roads_before_waiting_submissions() {
         let (pool, hold) = held_pool();
-        let recovering = Recovering::bounded(pool, usize::MAX, usize::MAX);
+        let recovering = SenderRecovery::bounded(pool, usize::MAX, usize::MAX);
         let (send, order) = mpsc::channel();
         for i in 0..4 {
             let send = send.clone();
@@ -1250,7 +1250,9 @@ mod tests {
             routes: Arc::default(),
             published: Published::new(),
             senders: Arc::default(),
-            recovering: Recovering::new(Arc::new(rayon::ThreadPoolBuilder::new().build().unwrap())),
+            recovering: SenderRecovery::new(Arc::new(
+                rayon::ThreadPoolBuilder::new().build().unwrap(),
+            )),
         }
     }
 

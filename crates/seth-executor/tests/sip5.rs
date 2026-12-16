@@ -1413,6 +1413,43 @@ fn plan_cut(chain: &Chain, raw: &[Vec<u8>]) -> Planned {
 }
 
 #[test]
+fn a_cut_and_an_ordered_block_agree_on_receipts_around_a_refusal() {
+    let mut chain = Chain::new();
+    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (me, other) = (address(&owner), address(&classical(2)));
+    assert_eq!(
+        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
+        Ran::Ok
+    );
+
+    // The classical key can no longer spend. The PQ transfers arrive out of nonce order.
+    let mut raw = vec![
+        pq_transfer(me, &key, None, 2, other),
+        transfer(&owner, 2, other),
+        pq_transfer(me, &key, None, 1, other),
+    ];
+    let cut = plan_cut(&chain, &raw);
+    assert_eq!(cut.txs, [2, 0]);
+    assert_eq!(cut.rejected.len(), 1);
+    assert_eq!(cut.rejected[0].hash, keccak256(&raw[1]).0);
+    assert!(matches!(cut.rejected[0].refusal, Refusal::Unauthorized(_)));
+    assert_eq!(cut.receipts.len(), 2);
+    let (first, second) = (&cut.receipts[0], &cut.receipts[1]);
+    assert_eq!((first.tx_index, second.tx_index), (0, 1));
+    assert_eq!(first.cumulative_gas_used, first.gas_used);
+    assert_eq!(second.cumulative_gas_used, first.gas_used + second.gas_used);
+    assert_eq!(cut.gas_used, second.cumulative_gas_used);
+
+    // With ordered input the executor reinserts the refusal after execution.
+    raw.reverse();
+    let ordered = chain.block(raw);
+    assert_eq!(ordered.txs, [0, 2]);
+    assert_eq!(ordered.rejected, cut.rejected);
+    assert_eq!(ordered.receipts, cut.receipts);
+    assert_eq!(ordered.gas_used, cut.gas_used);
+}
+
+#[test]
 fn a_cut_executes_only_complete_replacements() {
     let mut chain = Chain::new();
     let (owner, key) = (classical(1), pq(ML_DSA_87, 1));

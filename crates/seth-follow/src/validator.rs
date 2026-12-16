@@ -110,11 +110,16 @@ pub async fn start(
         .map_err(|e| format!("validator on {}: {e}", opts.listen))?;
     let tls_id = tls::Identity::from_seed(&node_seed, tls::sig_alg())
         .map_err(|e| format!("TLS identity: {e}"))?;
+    let pins = peers
+        .iter()
+        .filter_map(|p| p.tls_rpk.as_ref().map(|rpk| (p.node_key, rpk.clone())))
+        .collect();
     let me = Me {
         node: node.clone(),
         key,
         node_seed,
         tls_id,
+        pins,
         addr: advertised(&opts.addr, &node_seed),
         evm_rpc: opts.evm_rpc.clone(),
         outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
@@ -192,6 +197,8 @@ struct Me {
     key: [u8; 32],
     node_seed: [u8; 32],
     tls_id: tls::Identity,
+    /// Optional configured TLS raw public key pins indexed by peer `node_key`.
+    pins: HashMap<[u8; 32], Vec<u8>>,
     addr: String,
     evm_rpc: String,
     /// Permits for the nodes outside the committee being served.
@@ -344,6 +351,11 @@ impl Me {
     ) -> Result<Option<(Conn, Option<AuxPlanes>, Remote)>> {
         let (conn, plane, peer_rpk) = tls::accept(io, &self.tls_id, None).await?;
         let (mut conn, remote) = self.handshake(conn).await?;
+        if let Some(expected) = self.pins.get(&remote.node_key) {
+            if peer_rpk != *expected {
+                return Err(invalid("peer TLS key does not match configured pin"));
+            }
+        }
         let who = identity(&remote);
         if plane == Plane::Control {
             let place = (self.waiting.admit(from))
@@ -604,6 +616,7 @@ mod tests {
             key: seed,
             node_seed,
             tls_id,
+            pins: HashMap::new(),
             addr: advertised(&listener.local_addr().unwrap().to_string(), &node_seed),
             evm_rpc: String::new(),
             outsiders: Arc::new(Semaphore::new(MAX_OUTSIDERS)),
@@ -650,20 +663,25 @@ mod tests {
 
     #[tokio::test]
     async fn bulk_and_sync_connections_join_only_their_own_control_connection() {
-        let (me, listener, dir) = listening("planes").await;
+        let (mut me, listener, dir) = listening("planes").await;
+        let pinned_node = [5; 32];
+        let pinned_tls = tls::Identity::from_seed(&[5; 32], tls::sig_alg()).unwrap();
+        me.pins
+            .insert(ed25519::public(&pinned_node), pinned_tls.rpk().to_vec());
         let server_rpk = me.tls_id.rpk().to_vec();
         let (me, listener) = (Arc::new(me), Arc::new(listener));
         let addr = listener.local_addr().unwrap();
-        // Dials as the node with `seed`; bulk/sync connections then name `of`.
-        let dial = |plane, seed: [u8; 32], of: Option<Challenge>| {
+        // Dials with separate `node_seed` and `tls_seed`; bulk/sync connections
+        // then name `of`.
+        let dial = |plane, node_seed: [u8; 32], tls_seed: [u8; 32], of: Option<Challenge>| {
             let server_rpk = server_rpk.clone();
             async move {
-                let local = tls::Identity::from_seed(&seed, tls::sig_alg()).unwrap();
+                let local = tls::Identity::from_seed(&tls_seed, tls::sig_alg()).unwrap();
                 let io = TcpStream::connect(addr).await.unwrap();
                 let (conn, _) = tls::connect(io, plane, &local, Some(&server_rpk))
                     .await
                     .unwrap();
-                let (mut conn, _) = seth_p2p::handshake::handshake_over(conn, &seed, None)
+                let (mut conn, _) = seth_p2p::handshake::handshake_over(conn, &node_seed, None)
                     .await
                     .unwrap();
                 if let Some(of) = of {
@@ -682,27 +700,38 @@ mod tests {
             }
         };
 
-        let (stray, taken) = tokio::join!(dial(Plane::Bulk, [3; 32], Some([9; 32])), take());
+        // Inbound peer with a configured pin is rejected when its TLS key differs.
+        let (bad_pin, taken) =
+            tokio::join!(dial(Plane::Control, pinned_node, [6; 32], None), take());
+        assert!(taken.is_err(), "pinned peer used wrong TLS key");
+        drop(bad_pin);
+
+        let (stray, taken) =
+            tokio::join!(dial(Plane::Bulk, [3; 32], [3; 32], Some([9; 32])), take());
         assert!(taken.is_err(), "names no control connection");
         drop(stray);
 
         let control = tokio::spawn(take());
-        let mut conn = dial(Plane::Control, [3; 32], None).await;
+        let mut conn = dial(Plane::Control, [3; 32], [3; 32], None).await;
         // The peer answers once it waits for the bulk and sync connections.
         conn.reader.read_sized(1).await.unwrap();
         assert_eq!(me.unpaired.lock().unwrap().len(), 1);
         assert!(me.handshaking.is_empty() && !me.waiting.is_empty());
         let of = Some(conn.challenge);
-        let (other, taken) = tokio::join!(dial(Plane::Bulk, [4; 32], of), take());
+        let (other, taken) = tokio::join!(dial(Plane::Bulk, [4; 32], [4; 32], of), take());
         assert!(taken.is_err(), "another node names the control connection");
         drop(other);
-        let (_bulk, taken) = tokio::join!(dial(Plane::Bulk, [3; 32], of), take());
+        // Same node key but different TLS RPK is refused by the RPK check.
+        let (wrong_rpk, taken) = tokio::join!(dial(Plane::Bulk, [3; 32], [4; 32], of), take());
+        assert!(taken.is_err(), "same node key but different TLS key");
+        drop(wrong_rpk);
+        let (_bulk, taken) = tokio::join!(dial(Plane::Bulk, [3; 32], [3; 32], of), take());
         assert!(matches!(taken, Ok(None)));
         // Duplicate bulk for the same control is refused.
-        let (dup, taken) = tokio::join!(dial(Plane::Bulk, [3; 32], of), take());
+        let (dup, taken) = tokio::join!(dial(Plane::Bulk, [3; 32], [3; 32], of), take());
         assert!(taken.is_err(), "duplicate bulk for same control");
         drop(dup);
-        let (_sync, taken) = tokio::join!(dial(Plane::Sync, [3; 32], of), take());
+        let (_sync, taken) = tokio::join!(dial(Plane::Sync, [3; 32], [3; 32], of), take());
         assert!(matches!(taken, Ok(None)));
         let (_, aux, remote) = control.await.unwrap().unwrap().unwrap();
         assert!(aux.is_some());
@@ -714,11 +743,11 @@ mod tests {
         let mut waiting = Vec::new();
         for _ in 0..MAX_HANDSHAKES_PER_HOST {
             let control = tokio::spawn(take());
-            let mut conn = dial(Plane::Control, [3; 32], None).await;
+            let mut conn = dial(Plane::Control, [3; 32], [3; 32], None).await;
             conn.reader.read_sized(1).await.unwrap();
             waiting.push((control, conn));
         }
-        let (_more, taken) = tokio::join!(dial(Plane::Control, [3; 32], None), take());
+        let (_more, taken) = tokio::join!(dial(Plane::Control, [3; 32], [3; 32], None), take());
         assert!(taken.is_err(), "one control connection too many waits");
         let _ = std::fs::remove_dir_all(dir);
     }

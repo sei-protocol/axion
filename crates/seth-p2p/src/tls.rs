@@ -56,9 +56,9 @@ pub enum Plane {
 impl Plane {
     fn alpn(self) -> &'static [u8] {
         match self {
-            Self::Control => b"seth-giga-control/1",
-            Self::Bulk => b"seth-giga-bulk/1",
-            Self::Sync => b"seth-giga-sync/1",
+            Self::Control => b"seth-giga-control/2",
+            Self::Bulk => b"seth-giga-bulk/2",
+            Self::Sync => b"seth-giga-sync/2",
         }
     }
 }

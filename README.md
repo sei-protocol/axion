@@ -198,7 +198,7 @@ The genesis file sets the parameters of the first two epochs under `autobahn`. L
 
 `RUST_LOG` sets the log filter. By default Seth logs at `info` and other crates at `warn`. Logs go to standard output.
 
-With `--features pq`, `SETH_TRANSPORT=tls` carries peer connections over TLS 1.3, instead of the SecretConnection that sei-chain uses. Every node in the network must set it, so it works only on a network of Seth nodes. This transport uses post-quantum algorithms only (ML-KEM-1024 and ML-DSA-87); it is experimental and off by default.
+`SETH_TRANSPORT=tls` carries peer connections over mutually authenticated TLS 1.3 across three sockets (control, bulk, and sync), instead of the SecretConnection that sei-chain uses. It works in both classical and `--features pq` builds, uses post-quantum algorithms only (ML-KEM-1024, AES-256-GCM-SHA384, and RFC 7250 raw public keys derived from the node seed), and supports optional `tls_rpk` hex pins per validator in `autobahn.json`. `SETH_TLS_SIG_ALG` selects `ml-dsa-65` or `ml-dsa-87` (default `ml-dsa-87`). Every node in the network must enable `SETH_TRANSPORT=tls` and set the same `SETH_TLS_SIG_ALG` (restarting together when upgrading); it is experimental and off by default.
 
 At build time, `GIT_SHA` sets the commit that the `seth_follow_build_info` metric reports.
 

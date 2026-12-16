@@ -42,15 +42,10 @@ use seth_p2p::serve::Data;
 use seth_pq::hot::Scheme;
 
 use crate::epochs::{Ahead, Registry};
-#[cfg(feature = "pq")]
-use seth_p2p::giga::BULK_KINDS;
-use seth_p2p::giga::{client_config, stream_app_qcs};
-use seth_p2p::handshake::handshake;
-#[cfg(feature = "pq")]
-use seth_p2p::handshake::handshake_over;
+use seth_p2p::giga::{client_config, stream_app_qcs, BULK_KINDS, SYNC_KINDS};
+use seth_p2p::handshake::{handshake, handshake_over};
 use seth_p2p::mux::Mux;
 use seth_p2p::tcp;
-#[cfg(feature = "pq")]
 use seth_p2p::tls::{self, Plane};
 use seth_p2p::verify::{verify_app_qc, Committee, Member};
 use seth_rpc::{Admission as _, BlockRef, Head, Lookup, Rpc};
@@ -139,6 +134,8 @@ fn invalid(e: impl ToString) -> Error {
 struct Peer {
     node_key: [u8; 32],
     address: String,
+    /// Optional hex-decoded RFC 7250 SPKI DER to pin during TLS handshakes.
+    tls_rpk: Option<Vec<u8>>,
 }
 
 /// The hashes Seth computed for one road, to explain a divergence.
@@ -1617,12 +1614,20 @@ fn load(autobahn: &[u8]) -> Result<(Committee, Vec<Peer>, Routes)> {
         if let Some(url) = v["evmrpc"].as_str() {
             routes.insert(member, url.to_owned());
         }
+        let tls_rpk = match &v["tls_rpk"] {
+            Value::Null => None,
+            Value::String(s) if !s.is_empty() => {
+                Some(hex::decode(s).map_err(|_| invalid("bad tls_rpk hex"))?)
+            }
+            _ => return Err(invalid("tls_rpk must be a non-empty hex string")),
+        };
         peers.push(Peer {
             node_key: key(&v["node_key"], "node:ed25519:public:")?,
             address: v["address"]
                 .as_str()
                 .ok_or_else(|| invalid("validator without address"))?
                 .to_owned(),
+            tls_rpk,
         });
     }
     let committee = Committee::new(members).map_err(invalid)?;
@@ -1771,33 +1776,67 @@ async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> 
     let timed_out = |_| Error::new(ErrorKind::TimedOut, "handshake timed out");
     let mux = Mux::new(client_config());
     let run = mux.clone();
-    #[cfg(feature = "pq")]
     if tls::enabled() {
-        let open = |plane| async move {
-            let conn = tls::connect(tcp::dial(&peer.address).await?, plane).await?;
-            handshake_over(conn, seed, None).await
-        };
-        // The bulk connection names its control connection by challenge.
-        let (conn, bulk) = tokio::time::timeout(DIAL_TIMEOUT, async {
-            let (mut conn, remote) = open(Plane::Control).await?;
+        let local = tls::Identity::from_seed(seed, tls::sig_alg())?;
+        async fn open_plane(
+            address: &str,
+            plane: Plane,
+            local: &tls::Identity,
+            pin: Option<&[u8]>,
+            seed: &[u8; 32],
+        ) -> Result<(
+            seth_p2p::secret::SecretConnection<tls::Io>,
+            seth_p2p::handshake::Peer,
+            Vec<u8>,
+        )> {
+            let (conn, rpk) = tls::connect(tcp::dial(address).await?, plane, local, pin).await?;
+            let (conn, remote) = handshake_over(conn, seed, None).await?;
+            Ok((conn, remote, rpk))
+        }
+        // The bulk and sync connections name their control connection by challenge
+        // and pin the exact ML-DSA raw public key authenticated on control.
+        let (conn, bulk, sync) = tokio::time::timeout(DIAL_TIMEOUT, async {
+            let (mut conn, remote, peer_rpk) = open_plane(
+                &peer.address,
+                Plane::Control,
+                &local,
+                peer.tls_rpk.as_deref(),
+                seed,
+            )
+            .await?;
             if remote.node_key != peer.node_key {
                 return Err(invalid("peer has a different node key"));
             }
-            // The peer says when it waits for the bulk connection.
+            // The peer says when it waits for the bulk and sync connections.
             conn.reader.read_sized(1).await?;
-            let (mut bulk, same) = open(Plane::Bulk).await?;
-            if same.node_key != peer.node_key {
+            let (mut bulk, same_bulk, _) =
+                open_plane(&peer.address, Plane::Bulk, &local, Some(&peer_rpk), seed).await?;
+            if same_bulk.node_key != peer.node_key {
                 return Err(invalid("peer has a different node key"));
             }
             bulk.writer.write_sized(&conn.challenge).await?;
             bulk.writer.flush().await?;
-            Ok::<_, Error>((conn, bulk))
+            let (mut sync, same_sync, _) =
+                open_plane(&peer.address, Plane::Sync, &local, Some(&peer_rpk), seed).await?;
+            if same_sync.node_key != peer.node_key {
+                return Err(invalid("peer has a different node key"));
+            }
+            sync.writer.write_sized(&conn.challenge).await?;
+            sync.writer.flush().await?;
+            Ok::<_, Error>((conn, bulk, sync))
         })
         .await
         .map_err(timed_out)??;
         let run = tokio::spawn(async move {
-            let planes = ((conn.reader, conn.writer), (bulk.reader, bulk.writer));
-            let _ = run.run_planes(planes.0, planes.1, &BULK_KINDS).await;
+            let _ = run
+                .run_three_planes(
+                    (conn.reader, conn.writer),
+                    (bulk.reader, bulk.writer),
+                    (sync.reader, sync.writer),
+                    &BULK_KINDS,
+                    &SYNC_KINDS,
+                )
+                .await;
         });
         return Ok((mux, run));
     }

@@ -1497,11 +1497,7 @@ async fn commit_qcs_and_blocks_whose_signatures_fail_are_refused() {
         .count();
     assert!((BAD_SIGNATURES as usize..64).contains(&taken));
 
-    let block = {
-        let mut st = peer.lock();
-        let payload = peer.lock_mempool().seal(SystemTime::now());
-        st.lanes.produce(payload).unwrap()
-    };
+    let block = peer_block(&peer);
     let mut unsigned = block.clone();
     unsigned.sig = None;
     let r = n.take_block(unsigned).await;
@@ -1634,15 +1630,17 @@ async fn votes_count_in_their_epoch_and_are_recast_in_the_next() {
     assert_eq!(msg.and_then(|m| m.epoch_index), Some(index + 1));
 }
 
+fn peer_block(peer: &Node) -> SignedBlock {
+    let mut st = peer.lock();
+    let payload = peer.lock_mempool().seal(SystemTime::now());
+    st.lanes.produce(payload).unwrap()
+}
+
 #[tokio::test]
 async fn a_peer_block_is_voted_for_after_its_stream_is_dropped() {
     let net = Net::new();
     let (n, peer) = (net.open(0), net.open(1));
-    let block = {
-        let mut st = peer.lock();
-        let payload = peer.lock_mempool().seal(SystemTime::now());
-        st.lanes.produce(payload).unwrap()
-    };
+    let block = peer_block(&peer);
     let mut changed = n.changed.subscribe();
     let _ = tokio::time::timeout(Duration::ZERO, n.take_block(block)).await;
     let voted = |n: &Node| {
@@ -1658,6 +1656,60 @@ async fn a_peer_block_is_voted_for_after_its_stream_is_dropped() {
     })
     .await
     .expect("the block is voted for");
+}
+
+async fn assert_stopped_without_voting(n: Arc<Node>) {
+    let stopped = tokio::time::timeout(Duration::from_secs(10), n.clone().run())
+        .await
+        .expect("the member stops, not just the peer stream");
+    assert_eq!(stopped.unwrap_err().kind(), ErrorKind::StorageFull);
+    assert!(n.lock().lane_votes.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_peer_sync_stops_votes_for_the_whole_lane() {
+    let net = Net::new();
+    let (n, peer) = (net.open(0), net.open(1));
+    let first = std::sync::atomic::AtomicBool::new(true);
+    n.persister.set_hook(move |point| {
+        if point == Point::LaneSync && first.swap(false, Relaxed) {
+            return Err(ErrorKind::StorageFull.into());
+        }
+        Ok(())
+    });
+    n.take_block(peer_block(&peer)).await.unwrap();
+    n.take_block(peer_block(&peer)).await.unwrap();
+    let second = n.lock().syncing.remove(&peer.key).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), second)
+        .await
+        .expect("both writes finish")
+        .expect_err("the second block depends on the first");
+    assert_stopped_without_voting(n).await;
+}
+
+#[tokio::test]
+async fn a_failed_peer_append_stops_the_member_until_it_reopens_the_lane() {
+    let net = Net::new();
+    let (n, peer) = (net.open(0), net.open(1));
+    let block = peer_block(&peer);
+    n.persister.set_hook(|point| match point {
+        Point::LaneAppend => Err(ErrorKind::StorageFull.into()),
+        _ => Ok(()),
+    });
+    let err = n.take_block(block.clone()).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::StorageFull);
+    assert_stopped_without_voting(n).await;
+
+    let n = net.open(0);
+    assert_eq!(n.lock().lanes.next(&peer.key), Some(0));
+    let header = block.msg.as_ref().unwrap().header.clone().unwrap();
+    let mut sent = n.lane_votes.subscribe();
+    n.take_block(block).await.unwrap();
+    let (vote, _) = tokio::time::timeout(Duration::from_secs(10), sent.recv())
+        .await
+        .expect("the retried block is voted for")
+        .unwrap();
+    assert_eq!(vote_header(&vote), Some(&header));
 }
 
 /// Three busy members finalise while the fourth is away, so its views time

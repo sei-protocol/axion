@@ -1746,6 +1746,7 @@ impl Node {
 
     /// Votes for a written block once it is synced to disk.
     async fn sync_and_vote(&self, (header, sync): (BlockHeader, Syncer)) -> Result<()> {
+        self.persister.at(Point::LaneSync)?;
         Self::sync(sync).await?;
         let mut st = self.lock();
         if lane_of(&header) == Some(self.key) {
@@ -2439,8 +2440,11 @@ impl Node {
                         let before = st.syncing.insert(lane, synced);
                         let mut blocks = self.lock_blocks();
                         drop(st);
-                        let written =
-                            self.append_lane_block(&mut blocks, &lane, checked.block())?;
+                        // The lane has advanced. Only reopening its log can
+                        // establish which blocks survived a failed write.
+                        let written = self
+                            .append_lane_block(&mut blocks, &lane, checked.block())
+                            .inspect_err(|e| self.persister.fail(e))?;
                         Some((written, before, done))
                     }
                     Pushed::Dropped => return Ok(()),
@@ -2451,12 +2455,15 @@ impl Node {
                 let node = self.clone();
                 tokio::spawn(async move {
                     if let Some(before) = before {
-                        let _ = before.await;
+                        if before.await.is_err() {
+                            return;
+                        }
                     }
                     if let Err(e) = node.sync_and_vote(written).await {
-                        tracing::warn!(error = %e, "lane block not held");
+                        node.persister.fail(&e);
+                        return;
                     }
-                    drop(done);
+                    let _ = done.send(());
                 });
                 return Ok(());
             }

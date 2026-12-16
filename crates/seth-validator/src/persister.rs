@@ -21,15 +21,14 @@ use crate::stats::Actor;
 /// each kind.
 const MAX_QUEUED: usize = 1024;
 
-/// Where a test hook runs: before the CommitQC sync, the record write or the
-/// sends, or, on the node, before a lane block is appended or rolls its log
-/// to a new segment, before a CommitQC is appended, or as a proposal is taken.
+/// Test hooks run just before each operation, on the thread doing the work.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Point {
     Sync,
     Store,
     Send,
     LaneAppend,
+    LaneSync,
     LaneRoll,
     CommitAppend,
     Proposal,
@@ -101,6 +100,20 @@ struct Queue {
 impl Queue {
     fn is_empty(&self) -> bool {
         self.commits.is_none() && self.record.is_none() && self.send.is_empty()
+    }
+}
+
+impl Shared {
+    fn fail(&self, error: &Error) {
+        let mut q = lock(&self.queue);
+        if q.failed.is_none() {
+            *q = Queue {
+                failed: Some((error.kind(), error.to_string())),
+                closed: true,
+                ..Queue::default()
+            };
+            self.queued.notify_one();
+        }
     }
 }
 
@@ -183,6 +196,12 @@ impl Persister {
     /// write fails.
     pub fn synced(&self) -> watch::Receiver<u64> {
         self.synced.clone()
+    }
+
+    /// A local write failed outside the persister thread. Refuse further
+    /// work and wake the thread so closing `synced` stops consensus too.
+    pub(crate) fn fail(&self, error: &Error) {
+        self.shared.fail(error);
     }
 
     /// Why the thread stopped.
@@ -281,10 +300,7 @@ fn run(
         })();
         if let Err(e) = written {
             eprintln!("error: consensus state is not written, so nothing more is sent: {e}");
-            *lock(&shared.queue) = Queue {
-                failed: Some((e.kind(), e.to_string())),
-                ..Queue::default()
-            };
+            shared.fail(&e);
             return;
         }
         for m in send.drain(..) {

@@ -203,7 +203,9 @@ impl Log {
     }
 
     /// Deletes every record, so the next append may have any index.
+    /// After a failed append or sync, reopen the log first.
     pub fn clear(&mut self) -> Result<()> {
+        self.usable()?;
         self.file = None;
         for first in self.segments.drain(..) {
             fs::remove_file(segment(&self.dir, first))?;
@@ -329,6 +331,27 @@ mod tests {
         drop(log);
         let (_, records) = Log::open(dir.path(), 64).unwrap();
         assert_eq!(records, [(100, b"anew".to_vec())]);
+    }
+
+    #[test]
+    fn a_failed_append_prevents_clearing_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = Log::open(dir.path(), 1).unwrap();
+        log.append(0, b"first").unwrap();
+        log.append(1, b"second").unwrap();
+        log.sync().unwrap();
+
+        // Occupy the next segment so the roll fails at create_new.
+        let path = segment(dir.path(), 2);
+        File::create(&path).unwrap();
+        let err = log.append(2, b"third").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        fs::remove_file(path).unwrap();
+
+        assert!(log.clear().is_err());
+        drop(log);
+        let (_, records) = Log::open(dir.path(), 1).unwrap();
+        assert_eq!(indices(&records), [0, 1]);
     }
 
     #[test]

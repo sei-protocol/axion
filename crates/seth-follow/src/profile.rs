@@ -128,16 +128,20 @@ mod tests {
         let _guard = TEST_LOCK.lock().await;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        let signer = std::thread::spawn(move || {
-            let key = seth_pq::hot::Key::from_seed(seth_pq::hot::Scheme::MlDsa65, &[7; 32]);
-            let mut count = 0u64;
-            while !flag.load(Relaxed) {
-                let sig = key.sign(b"profile-test", &count.to_le_bytes());
-                std::hint::black_box(sig);
-                count += 1;
-            }
-            count
-        });
+        // aws-lc picks Keccak x4 by CPU features, so some CPUs miss the crashing routine.
+        let signer = std::thread::Builder::new()
+            .name("mldsa-signer".into())
+            .spawn(move || {
+                let key = seth_pq::hot::Key::from_seed(seth_pq::hot::Scheme::MlDsa65, &[7; 32]);
+                let mut count = 0u64;
+                while !flag.load(Relaxed) {
+                    let sig = key.sign(b"profile-test", &count.to_le_bytes());
+                    std::hint::black_box(sig);
+                    count += 1;
+                }
+                count
+            })
+            .unwrap();
         let result = cpu(2).await;
         stop.store(true, Relaxed);
         let signed = signer.join().unwrap();
@@ -146,5 +150,9 @@ mod tests {
         assert!(stacks.lines().all(|l| l
             .rsplit_once(' ')
             .is_some_and(|(_, n)| n.parse::<u64>().is_ok())));
+        assert!(
+            stacks.lines().any(|l| l.starts_with("mldsa-signer")),
+            "{stacks}"
+        );
     }
 }

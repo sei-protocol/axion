@@ -143,8 +143,8 @@ pub async fn start(
     Ok((node, running))
 }
 
-/// Runs consensus on its own thread and runtime, so that no other task
-/// delays its ticks and timeouts.
+/// Schedules ticks, timeouts and serving synced roads on a dedicated runtime.
+/// Peer handlers call `Node::push` and contend for the same state lock.
 fn run_consensus(node: Arc<Node>) -> std::result::Result<JoinHandle<String>, String> {
     on_consensus_thread(move || node.run())
 }

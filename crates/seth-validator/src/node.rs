@@ -1,8 +1,8 @@
 //! A committee member at work: drives [`Consensus`], its lane and the lane
-//! votes over the committee RPCs, and persists what it signs before sending it.
-//! Executing finalised roads is the caller's; it hands each app hash to
-//! [`Node::app_vote`] once the road is durable. The member moves from one
-//! epoch to the next as consensus finalises the last road of each.
+//! votes over the committee RPCs, and persists consensus votes before sending
+//! them. The caller executes finalised roads and hands each app hash to
+//! [`Node::app_vote`] without waiting for recording or a state save. The member
+//! moves to the next epoch as consensus finalises the last road of the current one.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -1138,7 +1138,9 @@ impl Node {
             .ok_or_else(|| Error::other("AppQCs not synced to the served log"))
     }
 
-    /// Signs and sends this member's app vote for the executed, durable `road`.
+    /// Signs and sends this member's AppHash vote without waiting for the
+    /// application's state save. Prepare and commit votes go through the
+    /// consensus persister; lane votes follow lane-log sync.
     pub fn app_vote(&self, road: u64, app_hash: Hash) {
         let Some(epoch) = self.epochs.epoch(road) else {
             return;
@@ -2600,7 +2602,8 @@ impl Node {
                             }
                         }
                     }
-                    // Only a post-quantum committee has its tip headers verified.
+                    // The same flag enables TipVotes checks in full lane-range
+                    // verification. TimeoutQC reproposals skip those checks.
                     if hot::enabled() {
                         for h in &p.tip_headers {
                             if let (Some(lane), Ok(hash)) = (lane_of(h), block_header_hash(h)) {

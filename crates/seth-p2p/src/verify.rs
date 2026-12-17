@@ -832,10 +832,12 @@ impl ViewSpec<'_> {
     }
 }
 
-/// Checks the signatures by members of `c` that `m` carries, but nothing
-/// they sign, so that verifying `m` again as consensus does finds them
-/// already checked. Only a proposal for `view` is checked, as consensus
-/// verifies no other. Returns the first check that failed.
+/// Checks signatures against `c`, not the claims they sign. Returns the
+/// first check that failed. Consensus can reuse cached results only for
+/// signatures checked before that failure. Screens proposals for `view` and
+/// prepare/commit votes, but not timeouts or proposal-carried PQ tip votes.
+/// Success does not imply acceptance. `Node::push` dispatches independently
+/// of the screen, except when the peer exceeds its bad-signature limit.
 pub fn check_signatures(m: &Consensus, c: &Committee, view: View) -> Result<()> {
     match m {
         Consensus::Proposal(p) => check_proposal(p, c, view),

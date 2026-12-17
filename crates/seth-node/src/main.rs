@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use seth_node::Node;
 use seth_rpc::{self as rpc, Chain, Rpc};
 
+/// Runs a single-node devnet without Autobahn consensus.
 fn main() -> ExitCode {
     let mut genesis = None;
     let mut data = PathBuf::from("seth-data");

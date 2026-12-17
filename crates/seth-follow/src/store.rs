@@ -1571,6 +1571,54 @@ mod tests {
     use crate::history::tests::{road, shared};
     use crate::recorder::Recorder;
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reports_transaction_history_read_errors_over_rpc() {
+        use jsonrpsee::core::client::{ClientT, Error};
+        use jsonrpsee::http_client::HttpClientBuilder;
+        use jsonrpsee::rpc_params;
+        use serde_json::Value;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbStore::open(dir.path(), Retention::ALL).unwrap();
+        let road = road(8);
+        let hash = format!("0x{}", hex::encode(road.receipts[0].tx_hash));
+        let roads = shared(&[road]);
+        store.record(&roads, 0).unwrap();
+        store.index(&roads).unwrap();
+        let txn = begin_write(&store.1.db).unwrap();
+        txn.open_table(ROADS).unwrap().insert(8, &b""[..]).unwrap();
+        txn.commit().unwrap();
+
+        let mut chain = crate::tests::chain();
+        chain.store = Some(Arc::new(store));
+        let (addr, _server) =
+            seth_rpc::serve(seth_rpc::Rpc::new(chain), ([127, 0, 0, 1], 0).into())
+                .await
+                .unwrap();
+        let client = HttpClientBuilder::default()
+            .build(format!("http://{addr}"))
+            .unwrap();
+        let absent = format!("0x{}", hex::encode([0xee; 32]));
+        for method in [
+            "eth_getTransactionReceipt",
+            "eth_getTransactionByHash",
+            "eth_getRawTransactionByHash",
+        ] {
+            assert_eq!(
+                client
+                    .request::<Value, _>(method, rpc_params![&absent])
+                    .await
+                    .unwrap(),
+                Value::Null,
+            );
+            let result = client.request::<Value, _>(method, rpc_params![&hash]).await;
+            assert!(
+                matches!(result, Err(Error::Call(e)) if e.code() == -32603),
+                "{method}"
+            );
+        }
+    }
+
     /// A cached snapshot reads what its rows hold, also once its shards have
     /// started over or a later snapshot has superseded it. More keys than
     /// shards make some shard start over.

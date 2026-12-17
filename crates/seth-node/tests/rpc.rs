@@ -643,7 +643,7 @@ impl seth_rpc::Chain for Routed {
     fn block_by_hash(&self, hash: &[u8; 32]) -> Option<seth_rpc::BlockRef<'_>> {
         self.node.block_by_hash(hash)
     }
-    fn transaction(&self, hash: &[u8; 32]) -> Option<(seth_rpc::BlockRef<'_>, usize)> {
+    fn transaction(&self, hash: &[u8; 32]) -> seth_rpc::Transaction<'_> {
         self.node.transaction(hash)
     }
     fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String> {

@@ -26,7 +26,7 @@ use jsonrpsee::server::middleware::rpc::RpcServiceBuilder;
 use jsonrpsee::server::{
     BatchRequestConfig, RandomStringIdProvider, RpcModule, Server, ServerConfig, ServerHandle,
 };
-use jsonrpsee::types::{ErrorObjectOwned, Params};
+use jsonrpsee::types::{error::INTERNAL_ERROR_CODE, ErrorObjectOwned, Params};
 use jsonrpsee::ws_client::{WsClient, WsClientBuilder};
 use revm::context::result::ExecutionResult;
 use revm::context::transaction::{AccessList, AccessListItem};
@@ -225,8 +225,17 @@ pub enum Lookup<'a, T = ()> {
     Stored(Read<T>),
 }
 
+/// A recorded history read failed and the chain logged the underlying error.
+#[derive(Clone, Copy, Debug)]
+pub struct HistoryReadError;
+
+pub type HistoryRead<T> = Result<Option<T>, HistoryReadError>;
+
 /// The read of a stored block.
-pub type Read<T = ()> = Box<dyn FnOnce() -> Option<(Arc<Block>, T)> + Send>;
+pub type Read<T = ()> = Box<dyn FnOnce() -> HistoryRead<(Arc<Block>, T)> + Send>;
+
+/// The block holding a transaction and its index, if found.
+pub type Transaction<'a> = HistoryRead<(BlockRef<'a>, usize)>;
 
 impl<'a, T> Lookup<'a, T> {
     /// The block held, or the read of it.
@@ -287,12 +296,13 @@ pub trait Chain: Send + Sync + 'static {
         self.block_by_hash(hash).map(Lookup::from)
     }
     /// The block holding a transaction and its index in that block.
-    fn transaction(&self, hash: &[u8; 32]) -> Option<(BlockRef<'_>, usize)>;
+    fn transaction(&self, hash: &[u8; 32]) -> Transaction<'_>;
     /// As [`Chain::transaction`], leaving the read of a stored block for
     /// later.
-    fn lookup_transaction(&self, hash: &[u8; 32]) -> Option<Lookup<'_, usize>> {
-        let (block, index) = self.transaction(hash)?;
-        Some(Lookup::Held(block, index))
+    fn lookup_transaction(&self, hash: &[u8; 32]) -> HistoryRead<Lookup<'_, usize>> {
+        Ok(self
+            .transaction(hash)?
+            .map(|(block, index)| Lookup::Held(block, index)))
     }
     /// Takes a raw transaction for inclusion and returns its hash.
     fn submit(&self, raw: Vec<u8>) -> Result<[u8; 32], String>;
@@ -1005,7 +1015,11 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
         let args = args(&params);
         found(
             rpc,
-            move |chain| Ok(chain.lookup_transaction(&hash(arg(&args, 0)?)?)),
+            move |chain| {
+                chain
+                    .lookup_transaction(&hash(arg(&args, 0)?)?)
+                    .map_err(history_failed)
+            },
             receipt_json,
         )
     })?;
@@ -1165,7 +1179,13 @@ fn module<C: Chain>(rpc: Arc<Rpc<C>>) -> Result<RpcModule<Rpc<C>>, RegisterMetho
             let blocks: Vec<_> = sent
                 .hashes
                 .iter()
-                .map(|hash| chain.transaction(hash).map(|(block, _)| block.number))
+                .map(|hash| {
+                    chain
+                        .transaction(hash)
+                        .ok()
+                        .flatten()
+                        .map(|(block, _)| block.number)
+                })
                 .collect();
             let spent = blocks.iter().any(Option::is_some) || nonce_used(chain, &sent)?;
             Ok((sent, blocks, spent))
@@ -1297,7 +1317,7 @@ async fn pending_member<C: Chain>(
             || sent
                 .hashes
                 .iter()
-                .any(|hash| chain.transaction(hash).is_some())
+                .any(|hash| chain.transaction(hash).is_ok_and(|tx| tx.is_some()))
             || nonce_used(chain, &sent)?
         {
             return Ok(None);
@@ -1433,7 +1453,10 @@ async fn submit_local<C: Chain>(rpc: &Arc<Rpc<C>>, raw: Vec<u8>) -> RpcResult {
 /// Refuses transaction `hash` with `refusal`, or as already known if a
 /// block holds it.
 async fn refused<C: Chain>(rpc: Arc<Rpc<C>>, hash: [u8; 32], refusal: String) -> RpcResult {
-    let included = read(rpc, move |chain| Ok(chain.transaction(&hash).is_some())).await?;
+    let included = read(rpc, move |chain| {
+        Ok(chain.transaction(&hash).is_ok_and(|tx| tx.is_some()))
+    })
+    .await?;
     Err(failed(if included {
         "already known".into()
     } else {
@@ -1466,12 +1489,15 @@ async fn block_receipts<C: Chain>(
         return Ok(None);
     };
     let receipts = move || {
-        let (block, ()) = block.or_else(|read| read().ok_or(())).ok()?;
-        Some(shared_receipts(&held, &block))
+        let block = match block {
+            Ok(block) => Some(block),
+            Err(read) => read().map_err(history_failed)?,
+        };
+        Ok(block.map(|(block, ())| shared_receipts(&held, &block)))
     };
     tokio::task::spawn_blocking(receipts)
         .await
-        .map_err(|e| failed(e.to_string()))
+        .map_err(|e| failed(e.to_string()))?
 }
 
 /// The block `eth_getBlockReceipts` asks for, shared so that it is read
@@ -1522,7 +1548,9 @@ async fn found<C: Chain, T: Send + 'static>(
             Some(Lookup::Stored(read)) => read,
         };
         drop(chain);
-        Ok(read().map_or(Value::Null, |(block, with)| answer(&block, with)))
+        Ok(read()
+            .map_err(history_failed)?
+            .map_or(Value::Null, |(block, with)| answer(&block, with)))
     };
     tokio::task::spawn_blocking(found)
         .await
@@ -1568,7 +1596,7 @@ fn at_head(tag: Option<&Value>) -> bool {
 
 fn transaction_by_hash(node: &dyn Chain, args: &[Value]) -> RpcResult {
     let hash = hash(arg(args, 0)?)?;
-    if let Some((block, index)) = node.transaction(&hash) {
+    if let Some((block, index)) = node.transaction(&hash).map_err(history_failed)? {
         return Ok(transaction_json(&block, index));
     }
     Ok(node.pending_tx(&hash).map_or(Value::Null, |raw| {
@@ -1580,7 +1608,7 @@ fn transaction_by_hash(node: &dyn Chain, args: &[Value]) -> RpcResult {
 
 fn raw_transaction_by_hash(node: &dyn Chain, args: &[Value]) -> RpcResult {
     let hash = hash(arg(args, 0)?)?;
-    if let Some((block, index)) = node.transaction(&hash) {
+    if let Some((block, index)) = node.transaction(&hash).map_err(history_failed)? {
         return Ok(block.txs.get(index).map_or(Value::Null, |raw| data(raw)));
     }
     Ok(node.pending_tx(&hash).map_or(Value::Null, |raw| data(&raw)))
@@ -1709,6 +1737,14 @@ fn pending_filter_args(params: &Params) -> Result<(), ErrorObjectOwned> {
 
 fn failed(message: impl Into<String>) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(-32000, message, None::<()>)
+}
+
+fn history_failed(_: HistoryReadError) -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(
+        INTERNAL_ERROR_CODE,
+        "reading the transaction history",
+        None::<()>,
+    )
 }
 
 /// Reads a storage word of the SIP-5 registry from the head state.
@@ -2234,7 +2270,7 @@ impl Matcher {
                 Some(Err(read)) => {
                     // A stored block is read once the chain is let go.
                     drop(chain);
-                    read().map(|(block, ())| scan(&block))
+                    read().ok().flatten().map(|(block, ())| scan(&block))
                 }
                 None => None,
             };
@@ -2883,10 +2919,11 @@ mod tests {
             None
         }
 
-        fn transaction(&self, hash: &[u8; 32]) -> Option<(BlockRef<'_>, usize)> {
-            let block = self.included.as_ref()?;
-            let index = block.txs.iter().position(|raw| keccak256(raw).0 == *hash)?;
-            Some((BlockRef::Borrowed(block), index))
+        fn transaction(&self, hash: &[u8; 32]) -> Transaction<'_> {
+            Ok(self.included.as_ref().and_then(|block| {
+                let index = block.txs.iter().position(|raw| keccak256(raw).0 == *hash)?;
+                Some((BlockRef::Borrowed(block), index))
+            }))
         }
 
         fn submit(&self, _: Vec<u8>) -> Result<[u8; 32], String> {

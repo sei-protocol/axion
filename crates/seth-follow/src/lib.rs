@@ -48,7 +48,9 @@ use seth_p2p::mux::Mux;
 use seth_p2p::tcp;
 use seth_p2p::tls::{self, Plane};
 use seth_p2p::verify::{verify_app_qc, Committee, Member};
-use seth_rpc::{Admission as _, BlockRef, Head, Lookup, Rpc};
+use seth_rpc::{
+    Admission as _, BlockRef, Head, HistoryRead, HistoryReadError, Lookup, Rpc, Transaction,
+};
 use seth_state_layout::flat;
 use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
@@ -953,7 +955,10 @@ impl seth_rpc::Chain for Chain {
         let queued = self.recorder.as_ref().and_then(|r| r.first());
         let recorded = match self.store.as_ref().map(|store| store.first()) {
             // Claims nothing pruned, so a filter does not skip what it failed to read.
-            Some(Err(e)) => return fail_read(e).unwrap_or(0),
+            Some(Err(e)) => {
+                log_history_error(e);
+                return 0;
+            }
             Some(Ok(first)) => first,
             None => None,
         };
@@ -994,40 +999,41 @@ impl seth_rpc::Chain for Chain {
         }
     }
 
-    fn transaction(&self, hash: &[u8; 32]) -> Option<(BlockRef<'_>, usize)> {
+    fn transaction(&self, hash: &[u8; 32]) -> Transaction<'_> {
         if let Some(head) = &self.head {
             if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
-                return Some((BlockRef::Borrowed(head), index));
+                return Ok(Some((BlockRef::Borrowed(head), index)));
             }
         }
         let recent = self.recorder.as_ref().and_then(|r| r.tx(hash));
         if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
-            return Some((BlockRef::Shared(road), index));
+            return Ok(Some((BlockRef::Shared(road), index)));
         }
-        let store = self.store.as_ref()?;
-        let (number, index) = store.tx(hash, self.next).unwrap_or_else(fail_read)?;
-        Some((self.history(Named::Number(number))?, index))
+        let Some(stored) = self.stored() else {
+            return Ok(None);
+        };
+        Ok(stored
+            .transaction(hash, seth_rpc::Chain::earliest(self))?
+            .map(|(road, index)| (BlockRef::Shared(road), index)))
     }
 
-    fn lookup_transaction(&self, hash: &[u8; 32]) -> Option<Lookup<'_, usize>> {
+    fn lookup_transaction(&self, hash: &[u8; 32]) -> HistoryRead<Lookup<'_, usize>> {
         if let Some(head) = &self.head {
             if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
-                return Some(Lookup::Held(BlockRef::Borrowed(head), index));
+                return Ok(Some(Lookup::Held(BlockRef::Borrowed(head), index)));
             }
         }
         let recent = self.recorder.as_ref().and_then(|r| r.tx(hash));
         if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
-            return Some(Lookup::Held(BlockRef::Shared(road), index));
+            return Ok(Some(Lookup::Held(BlockRef::Shared(road), index)));
         }
-        let (stored, earliest) = (self.stored()?, seth_rpc::Chain::earliest(self));
-        let hash = *hash;
-        let read = move || {
-            // A road past the head may hold the transaction again by now.
-            let found = stored.store.tx(&hash, stored.next);
-            let (number, index) = found.unwrap_or_else(fail_read)?;
-            Some((stored.road(Named::Number(number), earliest)?, index))
+        let Some(stored) = self.stored() else {
+            return Ok(None);
         };
-        Some(Lookup::Stored(Box::new(read)))
+        let earliest = seth_rpc::Chain::earliest(self);
+        let hash = *hash;
+        let read = move || stored.transaction(&hash, earliest);
+        Ok(Some(Lookup::Stored(Box::new(read))))
     }
 
     fn submit(&self, raw: Vec<u8>) -> std::result::Result<[u8; 32], String> {
@@ -1145,7 +1151,7 @@ impl Chain {
     /// As [`Chain::history`], read once the chain is let go.
     fn history_later(&self, named: Named) -> Option<Lookup<'_>> {
         let (stored, earliest) = (self.stored()?, seth_rpc::Chain::earliest(self));
-        let read = move || Some((stored.road(named, earliest)?, ()));
+        let read = move || Ok(stored.road(named, earliest).map(|road| (road, ())));
         Some(Lookup::Stored(Box::new(read)))
     }
 
@@ -1190,32 +1196,55 @@ struct Stored {
 }
 
 impl Stored {
+    fn transaction(&self, hash: &[u8; 32], earliest: u64) -> HistoryRead<(Arc<Road>, usize)> {
+        // A road past the head may hold the transaction again by now.
+        let Some((number, index)) = self
+            .store
+            .tx(hash, self.next)
+            .map_err(history_read_failed)?
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .read_road(Named::Number(number), earliest)?
+            .map(|road| (road, index)))
+    }
+
+    fn road(&self, named: Named, earliest: u64) -> Option<Arc<Road>> {
+        self.read_road(named, earliest).ok().flatten()
+    }
+
     /// The recent road `named` or else the one in the store, which readers
     /// asking for it at once read and decode together.
-    fn road(&self, named: Named, earliest: u64) -> Option<Arc<Road>> {
+    fn read_road(&self, named: Named, earliest: u64) -> HistoryRead<Arc<Road>> {
         // A kept road the store has pruned since is served no longer, nor
         // is one another reader kept from above this head.
         let held = |road: &Arc<Road>| (earliest..self.next).contains(&road.number);
         if let Some(road) = self.recent.find(|road| named.names(road)) {
-            let road = Some(road).filter(held)?;
-            METRICS.history_reads_kept.fetch_add(1, Relaxed);
-            return Some(road);
+            let road = Some(road).filter(held);
+            if road.is_some() {
+                METRICS.history_reads_kept.fetch_add(1, Relaxed);
+            }
+            return Ok(road);
         }
         let reading = self.recent.reading(named);
         let road = reading.get_or_init(|| {
             // Read by another since this one looked.
             if let Some(road) = self.recent.find(|road| named.names(road)) {
-                return Some(road);
+                return Ok(Some(road));
             }
-            let road = Arc::new(named.read(&*self.store).unwrap_or_else(fail_read)?);
+            let Some(road) = named.read(&*self.store).map_err(history_read_failed)? else {
+                return Ok(None);
+            };
+            let road = Arc::new(road);
             METRICS.history_reads_stored.fetch_add(1, Relaxed);
             if road.number < self.next {
                 self.recent.keep(road.clone());
             }
-            Some(road)
+            Ok(Some(road))
         });
         self.recent.read(named, &reading);
-        road.clone().filter(held)
+        road.clone().map(|road| road.filter(held))
     }
 }
 
@@ -1229,7 +1258,7 @@ struct RecentRoads {
     reading: Mutex<HashMap<Named, Reading>>,
 }
 
-type Reading = Arc<OnceLock<Option<Arc<Road>>>>;
+type Reading = Arc<OnceLock<HistoryRead<Arc<Road>>>>;
 
 /// The recorded roads [`RecentRoads`] keeps, the newest read.
 const RECENT_ROADS: usize = 16;
@@ -1270,9 +1299,13 @@ impl RecentRoads {
     }
 }
 
-fn fail_read<T>(e: impl std::fmt::Display) -> Option<T> {
+fn log_history_error(e: impl std::fmt::Display) {
     error!(error = %e, "reading the road history");
-    None
+}
+
+fn history_read_failed(e: impl std::fmt::Display) -> HistoryReadError {
+    log_history_error(e);
+    HistoryReadError
 }
 
 /// The most threads in the process's rayon pool unless `RAYON_NUM_THREADS`
@@ -2099,7 +2132,8 @@ mod tests {
         let recent = chain.recent_roads.clone();
         drop(chain);
         assert!(recent.find(|_| true).is_none());
-        let [by_number, by_hash, past_head] = reads.map(|read| read().map(|(road, ())| road));
+        let [by_number, by_hash, past_head] =
+            reads.map(|read| read().unwrap().map(|(road, ())| road));
         let by_number = by_number.unwrap();
         assert_eq!(*by_number, roads[1]);
         assert!(Arc::ptr_eq(&by_number, &by_hash.unwrap()));
@@ -2120,21 +2154,21 @@ mod tests {
         let mut chain = chain();
         chain.store = Some(Arc::new(store));
         let hash = roads[1].receipts[0].tx_hash;
-        let (held, index) = chain.transaction(&hash).unwrap();
+        let (held, index) = chain.transaction(&hash).unwrap().unwrap();
         assert_eq!((held.number, index), (8, 0));
-        let reads = (chain.lookup_transaction(&hash), chain.lookup(8));
-        let Some(Lookup::Stored(unknown)) = chain.lookup_transaction(&[0xee; 32]) else {
+        let reads = (chain.lookup_transaction(&hash).unwrap(), chain.lookup(8));
+        let Some(Lookup::Stored(unknown)) = chain.lookup_transaction(&[0xee; 32]).unwrap() else {
             panic!("not left for later");
         };
-        assert!(unknown().is_none());
+        assert!(unknown().unwrap().is_none());
         drop(held);
         let (Some(Lookup::Stored(transaction)), Some(Lookup::Stored(block))) = reads else {
             panic!("not left for later");
         };
         drop(chain);
-        let (road, index) = transaction().unwrap();
+        let (road, index) = transaction().unwrap().unwrap();
         assert_eq!((&*road, index), (&roads[1], 0));
-        assert!(Arc::ptr_eq(&road, &block().unwrap().0));
+        assert!(Arc::ptr_eq(&road, &block().unwrap().unwrap().0));
         fs::remove_dir_all(&dir).unwrap();
     }
 

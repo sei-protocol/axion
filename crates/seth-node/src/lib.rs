@@ -373,9 +373,11 @@ impl Chain for Node {
     }
 
     /// The block holding a transaction and its index in that block.
-    fn transaction(&self, hash: &[u8; 32]) -> Option<(seth_rpc::BlockRef<'_>, usize)> {
-        let &(number, index) = self.tx_index.get(hash)?;
-        Some((self.block(number)?, index))
+    fn transaction(&self, hash: &[u8; 32]) -> seth_rpc::Transaction<'_> {
+        Ok(self
+            .tx_index
+            .get(hash)
+            .and_then(|&(number, index)| Some((self.block(number)?, index))))
     }
 
     /// The raw bytes of a pooled transaction.

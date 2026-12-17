@@ -73,7 +73,24 @@ fn already_published(objects_root: &Path, snapshot_dir: &Path, marker: &Path) ->
     {
         return Ok(false);
     }
-    Ok(object_path(objects_root, &id).try_exists()?)
+    let file = match File::open(object_path(objects_root, &id)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let Ok(manifest) = read_manifest(file) else {
+        return Ok(false);
+    };
+    for (_, _, chunk) in manifest.iter_refs() {
+        if !object_path(objects_root, &chunk.id).try_exists()? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn read_manifest(file: File) -> Result<Manifest> {
+    Ok(Manifest::parse(&decode_manifest(file)?)?)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -141,6 +158,7 @@ pub fn export_snapshot(
 ) -> Result<Option<ObjectId>> {
     let marker = snapshot_dir.join(MANIFEST_ID_FILE);
     if already_published(objects_root, snapshot_dir, &marker)? {
+        File::open(snapshot_dir)?.sync_all()?;
         return Ok(None);
     }
 
@@ -186,9 +204,10 @@ pub fn export_snapshot(
         .into());
     }
 
-    write_object_if_absent(objects_root, &built.manifest_id, || {
-        Ok(encode_manifest(&built.manifest_bytes, ZSTD_LEVEL)?)
-    })?;
+    write_atomic(
+        &object_path(objects_root, &built.manifest_id),
+        &encode_manifest(&built.manifest_bytes, ZSTD_LEVEL)?,
+    )?;
 
     // Sync each referenced shard once, including objects reused from earlier exports.
     let mut synced = [false; 256];
@@ -683,13 +702,9 @@ fn live_objects(
         let manifest_id: ObjectId = hex::decode(hex_id.trim())?
             .try_into()
             .map_err(|_| format!("{}: not a 32-byte manifest id", dir.display()))?;
-        let manifest = decode_manifest(File::open(object_path(objects_root, &manifest_id))?)?;
+        let manifest = read_manifest(File::open(object_path(objects_root, &manifest_id))?)?;
         live.insert(manifest_id);
-        live.extend(
-            Manifest::parse(&manifest)?
-                .iter_refs()
-                .map(|(_, _, r)| r.id),
-        );
+        live.extend(manifest.iter_refs().map(|(_, _, r)| r.id));
     }
     Ok(live)
 }
@@ -928,17 +943,26 @@ mod tests {
             previous: [0; 32],
         };
         let proof = StateSyncProof::default();
-        let rows = MemRows(Vec::new());
+        let rows = MemRows(vec![(
+            b"evmonly/cursor".to_vec(),
+            flat_row(Database::Misc, road, b"cursor"),
+        )]);
         let publish = || publish_periodic(root, road, app_data, &proof, &rows).unwrap();
         let id = publish().unwrap();
         let snapshots = root.join(SNAPSHOTS_DIR);
         let snap = snapshots.join(format!("{road:020}"));
-        let manifest = object_path(&root.join(OBJECTS_DIR), &id);
-        for missing in [snap.join(PROOF_FILE), manifest] {
+        let objects = root.join(OBJECTS_DIR);
+        let manifest = object_path(&objects, &id);
+        let parsed = read_manifest(File::open(&manifest).unwrap()).unwrap();
+        let chunk = object_path(&objects, &parsed.iter_refs().next().unwrap().2.id);
+        for missing in [snap.join(PROOF_FILE), manifest.clone(), chunk] {
             fs::remove_file(&missing).unwrap();
             assert_eq!(publish(), Some(id));
             assert!(missing.is_file());
         }
+        fs::write(&manifest, encode_manifest(b"invalid", ZSTD_LEVEL).unwrap()).unwrap();
+        assert_eq!(publish(), Some(id));
+        assert!(read_manifest(File::open(&manifest).unwrap()).is_ok());
 
         for old in 1..road {
             let dir = snapshots.join(format!("{old:020}"));

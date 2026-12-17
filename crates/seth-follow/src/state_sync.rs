@@ -36,6 +36,7 @@ use crate::import::{database_of, open_with, Checker};
 use crate::storage::{crash, Backend, Result, Retention, State, Store};
 
 const MANIFEST_ID_FILE: &str = "manifest.id";
+const MAX_MANIFEST_ID_BYTES: u64 = 256;
 const PROOF_FILE: &str = "proof.pb";
 const OBJECTS_DIR: &str = "objects";
 const SNAPSHOTS_DIR: &str = "snapshots";
@@ -56,6 +57,23 @@ pub fn is_snapshot_dir(path: &Path) -> bool {
 fn object_path(objects_root: &Path, id: &ObjectId) -> PathBuf {
     let hex_id = hex::encode(id);
     objects_root.join(&hex_id[..2]).join(&hex_id)
+}
+
+fn already_published(objects_root: &Path, snapshot_dir: &Path, marker: &Path) -> Result<bool> {
+    if !marker.try_exists()? || !snapshot_dir.join(PROOF_FILE).try_exists()? {
+        return Ok(false);
+    }
+    let mut bytes = Vec::new();
+    File::open(marker)?
+        .take(MAX_MANIFEST_ID_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    let mut id = ObjectId::default();
+    if bytes.len() as u64 > MAX_MANIFEST_ID_BYTES
+        || hex::decode_to_slice(bytes.trim_ascii(), &mut id).is_err()
+    {
+        return Ok(false);
+    }
+    Ok(object_path(objects_root, &id).try_exists()?)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -122,7 +140,7 @@ pub fn export_snapshot(
     params: &Params,
 ) -> Result<Option<ObjectId>> {
     let marker = snapshot_dir.join(MANIFEST_ID_FILE);
-    if marker.try_exists()? {
+    if already_published(objects_root, snapshot_dir, &marker)? {
         return Ok(None);
     }
 
@@ -279,7 +297,7 @@ fn certify_directory(
     anchor.check_age(now_secs).map_err(|e| e.to_string())?;
 
     let objects_root = resolve_objects_root(snapshot_dir)?;
-    let id_raw = read_bounded(&snapshot_dir.join(MANIFEST_ID_FILE), 256)?;
+    let id_raw = read_bounded(&snapshot_dir.join(MANIFEST_ID_FILE), MAX_MANIFEST_ID_BYTES)?;
     let id_hex = std::str::from_utf8(&id_raw)
         .map_err(|e| format!("{MANIFEST_ID_FILE}: invalid utf-8: {e}"))?;
     let id_bytes =
@@ -590,9 +608,7 @@ fn publish_periodic(
         rows,
         &Params::PROTOCOL,
     )?;
-    if id.is_some() {
-        prune_old_snapshots(&snapshots_root, &objects_root)?;
-    }
+    prune_old_snapshots(&snapshots_root, &objects_root)?;
     Ok(id)
 }
 
@@ -895,6 +911,46 @@ mod tests {
         assert_eq!(exported, None);
         assert_eq!(fs::read(proof_path).unwrap(), proof_before);
         assert_eq!(fs::read(marker_path).unwrap(), marker_before);
+    }
+
+    #[test]
+    fn repairs_incomplete_snapshots_and_prunes_on_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let road = 3;
+        let app_data = AppHashData {
+            chain_id: 1,
+            height: road,
+            block_hash: [0; 32],
+            state_hash: [0; 32],
+            bud_hash: [0; 32],
+            receipt_hash: [0; 32],
+            previous: [0; 32],
+        };
+        let proof = StateSyncProof::default();
+        let rows = MemRows(Vec::new());
+        let publish = || publish_periodic(root, road, app_data, &proof, &rows).unwrap();
+        let id = publish().unwrap();
+        let snapshots = root.join(SNAPSHOTS_DIR);
+        let snap = snapshots.join(format!("{road:020}"));
+        let manifest = object_path(&root.join(OBJECTS_DIR), &id);
+        for missing in [snap.join(PROOF_FILE), manifest] {
+            fs::remove_file(&missing).unwrap();
+            assert_eq!(publish(), Some(id));
+            assert!(missing.is_file());
+        }
+
+        for old in 1..road {
+            let dir = snapshots.join(format!("{old:020}"));
+            fs::create_dir(&dir).unwrap();
+            for file in [MANIFEST_ID_FILE, PROOF_FILE] {
+                fs::copy(snap.join(file), dir.join(file)).unwrap();
+            }
+        }
+        assert_eq!(publish(), None);
+        assert!(!snapshots.join(format!("{:020}", 1)).exists());
+        assert!(snapshots.join(format!("{:020}", 2)).is_dir());
+        assert!(snap.is_dir());
     }
 
     #[test]

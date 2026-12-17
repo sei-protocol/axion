@@ -971,7 +971,7 @@ mod tests {
                 Lanes::new(*s, ids).unwrap()
             })
             .collect();
-        let block = lanes[0]
+        let proposal = lanes[0]
             .produce(vec![Payload {
                 created_at: Some(Timestamp {
                     seconds: Some(T0),
@@ -983,7 +983,7 @@ mod tests {
             }])
             .unwrap()
             .remove(0);
-        let h = block.msg.unwrap().header.unwrap();
+        let h = crate::lanes::header(&proposal).unwrap().clone();
         let index = net.nodes[0].epoch.index;
         let qc = LaneQc {
             sigs: lanes[..2]

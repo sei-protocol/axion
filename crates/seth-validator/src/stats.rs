@@ -170,6 +170,10 @@ impl Stats {
         counter.fetch_add(1, Relaxed);
     }
 
+    pub(crate) fn bump_by(counter: &AtomicU64, amount: u64) {
+        counter.fetch_add(amount, Relaxed);
+    }
+
     pub(crate) fn add(counter: &AtomicU64, d: Duration) {
         counter.fetch_add(d.as_nanos().try_into().unwrap_or(u64::MAX), Relaxed);
     }

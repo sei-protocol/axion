@@ -72,11 +72,7 @@ pub(super) fn restore_lanes(
     let mut lane_votes = Vec::new();
     for b in held.into_iter().flat_map(|(_, l)| l.blocks) {
         if lanes.push(b.clone()).map_err(other)? == Pushed::Added {
-            let header = b
-                .lane_proposal
-                .and_then(|b| b.msg)
-                .and_then(|b| b.header)
-                .unwrap_or_default();
+            let header = header(&b).cloned().unwrap_or_default();
             let lane = lane_of(&header);
             let n = header.block_number.unwrap_or_default();
             if finalised

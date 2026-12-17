@@ -171,8 +171,9 @@ pub struct StreamLaneProposalsReq {
 pub struct LaneProposal {
     #[prost(message, optional, tag = "3")]
     pub lane_proposal: Option<SignedBlock>,
-    /// Headers of the blocks after this one under the same post-quantum signature, in order.
-    /// Empty for a classical proposal and for the batch's final block.
+    /// Headers of the blocks after this one under the same post-quantum
+    /// signature, in order. Empty for a classical proposal and for the
+    /// batch's final block.
     #[prost(message, repeated, tag = "101")]
     pub later: Vec<BlockHeader>,
 }

@@ -114,6 +114,17 @@ pub struct Lanes {
     lanes: HashMap<[u8; 32], Lane>,
 }
 
+/// The block header in a lane proposal.
+pub fn header(proposal: &giga::LaneProposal) -> Option<&BlockHeader> {
+    proposal
+        .lane_proposal
+        .as_ref()?
+        .msg
+        .as_ref()?
+        .header
+        .as_ref()
+}
+
 fn lane_key(id: &LaneId) -> Result<[u8; 32]> {
     id.validator
         .as_ref()
@@ -220,7 +231,7 @@ impl Lanes {
     /// holds them. Post-quantum blocks share one signature; classical mode
     /// accepts exactly one payload. The caller must persist each proposal
     /// before sending it.
-    pub fn produce(&mut self, payloads: Vec<Payload>) -> Result<Vec<SignedBlock>> {
+    pub fn produce(&mut self, payloads: Vec<Payload>) -> Result<Vec<giga::LaneProposal>> {
         if payloads.is_empty() {
             return err("lane batch is empty");
         }
@@ -286,26 +297,25 @@ impl Lanes {
                 ),
             )
         };
-        let signed: Vec<_> = blocks
-            .into_iter()
-            .map(|msg| SignedBlock {
+        let lane = self.lanes.get_mut(&self.key).expect("lane checked above");
+        let mut proposals = Vec::with_capacity(blocks.len());
+        for (i, (msg, hash)) in blocks.into_iter().zip(hashes).enumerate() {
+            let signed = SignedBlock {
                 msg: Some(msg),
                 sig: sig.clone(),
-            })
-            .collect();
-        let lane = self.lanes.get_mut(&self.key).expect("lane checked above");
-        for i in 0..signed.len() {
+            };
             let proposal = giga::LaneProposal {
-                lane_proposal: Some(signed[i].clone()),
+                lane_proposal: Some(signed),
                 later: if hot::enabled() {
                     headers[i + 1..].to_vec()
                 } else {
                     Vec::new()
                 },
             };
-            lane.blocks.push_back((hashes[i], proposal));
+            proposals.push(proposal.clone());
+            lane.blocks.push_back((hash, proposal));
         }
-        Ok(signed)
+        Ok(proposals)
     }
 
     /// Takes a lane proposal a validator sent. An invalid block, or one signed by
@@ -500,16 +510,19 @@ mod tests {
         let lanes = || [(id(&a), 0), (id(&b), 0)];
         let mut producer = Lanes::new(a, lanes()).unwrap();
         let mut peer = Lanes::new(b, lanes()).unwrap();
-        let blocks: Vec<_> = (0..3)
+        let proposals: Vec<_> = (0..3)
             .map(|i| producer.produce(vec![payload(i)]).unwrap().remove(0))
             .collect();
+        let blocks: Vec<_> = proposals
+            .iter()
+            .map(|p| p.lane_proposal.as_ref().unwrap().clone())
+            .collect();
         let key = ed25519::public(&a);
-        let proposal = |n| producer.proposal(&key, n).unwrap().clone();
 
-        assert_eq!(peer.push(proposal(1)).unwrap(), Pushed::Later);
-        assert_eq!(peer.push(proposal(0)).unwrap(), Pushed::Added);
-        assert_eq!(peer.push(proposal(0)).unwrap(), Pushed::Dropped);
-        assert_eq!(peer.push(proposal(1)).unwrap(), Pushed::Added);
+        assert_eq!(peer.push(proposals[1].clone()).unwrap(), Pushed::Later);
+        assert_eq!(peer.push(proposals[0].clone()).unwrap(), Pushed::Added);
+        assert_eq!(peer.push(proposals[0].clone()).unwrap(), Pushed::Dropped);
+        assert_eq!(peer.push(proposals[1].clone()).unwrap(), Pushed::Added);
         assert_eq!(peer.block(&key, 1), Some(&blocks[1]));
 
         let mut forged = blocks[2].clone();
@@ -524,6 +537,9 @@ mod tests {
         let mut stolen = Lanes::new(b, lanes()).unwrap();
         let mut theirs = stolen.produce(vec![payload(0)]).unwrap().remove(0);
         theirs
+            .lane_proposal
+            .as_mut()
+            .unwrap()
             .msg
             .as_mut()
             .unwrap()
@@ -531,18 +547,13 @@ mod tests {
             .as_mut()
             .unwrap()
             .lane_id = Some(id(&a));
-        assert!(peer
-            .push(giga::LaneProposal {
-                lane_proposal: Some(theirs),
-                later: Vec::new(),
-            })
-            .is_err());
+        assert!(peer.push(theirs).is_err());
 
         peer.prune(&key, 2, Some([7; 32]));
         assert_eq!(peer.block(&key, 1), None);
-        assert_eq!(peer.push(proposal(2)).unwrap(), Pushed::Added);
+        assert_eq!(peer.push(proposals[2].clone()).unwrap(), Pushed::Added);
 
-        let header = blocks[2].msg.as_ref().unwrap().header.as_ref().unwrap();
+        let header = header(&proposals[2]).unwrap();
         let vote = peer.vote(header, 0).lane_vote.unwrap();
         let sig: [u8; 64] = vote.sig.unwrap().sig.unwrap().try_into().unwrap();
         let hash = lane_vote_hash(vote.msg.as_ref().unwrap());
@@ -571,9 +582,9 @@ mod tests {
             .unwrap();
         lanes.prune(&ed25519::public(&a), 1, None);
         let next = lanes.produce(vec![payload(0)]).unwrap().remove(0);
-        let header = next.msg.unwrap().header.unwrap();
+        let header = header(&next).unwrap();
         assert_eq!(header.block_number, Some(3));
-        assert_eq!(header.parent_hash, Some(tip.to_vec()));
+        assert_eq!(header.parent_hash.as_deref(), Some(&tip[..]));
     }
 
     #[test]
@@ -581,8 +592,8 @@ mod tests {
         let seed = [1; 32];
         let mut lanes = Lanes::new(seed, [(id(&seed), 5)]).unwrap();
         lanes.prune(&ed25519::public(&seed), 5, Some([7; 32]));
-        let b = lanes.produce(vec![payload(1)]).unwrap().remove(0);
-        let header = b.msg.unwrap().header.unwrap();
+        let proposal = lanes.produce(vec![payload(1)]).unwrap().remove(0);
+        let header = header(&proposal).unwrap();
         assert_eq!(header.block_number, Some(5));
         assert_eq!(header.parent_hash, Some(vec![7; 32]));
     }
@@ -593,8 +604,8 @@ mod tests {
         let key = ed25519::public(&seed);
         let mut lanes = Lanes::new(seed, [(id(&seed), 0)]).unwrap();
         let parent = |lanes: &mut Lanes| {
-            let b = lanes.produce(vec![payload(1)])?.remove(0).msg.unwrap();
-            Ok::<_, Error>(b.header.unwrap().parent_hash.unwrap())
+            let proposal = lanes.produce(vec![payload(1)])?.remove(0);
+            Ok::<_, Error>(header(&proposal).unwrap().parent_hash.clone().unwrap())
         };
         assert_eq!(parent(&mut lanes).unwrap(), [0; 32]);
         let held = lanes.lanes[&key].blocks[0].0;
@@ -616,11 +627,7 @@ mod tests {
     fn classical_proposals_reject_later_headers() {
         let seed = [1; 32];
         let mut lanes = Lanes::new(seed, [(id(&seed), 0)]).unwrap();
-        let block = lanes.produce(vec![payload(1)]).unwrap().remove(0);
-        let mut proposal = giga::LaneProposal {
-            lane_proposal: Some(block),
-            later: Vec::new(),
-        };
+        let mut proposal = lanes.produce(vec![payload(1)]).unwrap().remove(0);
         proposal.later.push(BlockHeader::default());
         let error = Lanes::check(proposal).err().unwrap();
         assert!(!error.is_bad_signature());

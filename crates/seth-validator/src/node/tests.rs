@@ -600,11 +600,7 @@ async fn a_lane_proposal_waiter_wakes_for_the_next_block() {
         .unwrap()
         .unwrap()
         .expect("the block is served");
-    let header = block
-        .lane_proposal
-        .and_then(|b| b.msg)
-        .and_then(|b| b.header)
-        .unwrap();
+    let header = header(&block).cloned().unwrap();
     assert_eq!(header.block_number, Some(0));
 }
 
@@ -1644,14 +1640,7 @@ async fn votes_count_in_their_epoch_and_are_recast_in_the_next() {
 fn peer_block(peer: &Node) -> LaneProposal {
     let mut st = peer.lock();
     let payload = peer.lock_mempool().seal(SystemTime::now());
-    let block = st.lanes.produce(vec![payload]).unwrap().remove(0);
-    let number = block
-        .msg
-        .as_ref()
-        .and_then(|b| b.header.as_ref())
-        .and_then(|h| h.block_number)
-        .unwrap();
-    st.lanes.proposal(&peer.key, number).unwrap().clone()
+    st.lanes.produce(vec![payload]).unwrap().remove(0)
 }
 
 #[tokio::test]
@@ -1720,16 +1709,7 @@ async fn a_failed_peer_append_stops_the_member_until_it_reopens_the_lane() {
 
     let n = net.open(0);
     assert_eq!(n.lock().lanes.next(&peer.key), Some(0));
-    let header = block
-        .lane_proposal
-        .as_ref()
-        .unwrap()
-        .msg
-        .as_ref()
-        .unwrap()
-        .header
-        .clone()
-        .unwrap();
+    let header = header(&block).cloned().unwrap();
     let mut sent = n.lane_votes.subscribe();
     n.take_block(block).await.unwrap();
     let (vote, _) = tokio::time::timeout(Duration::from_secs(10), sent.recv())
@@ -2133,11 +2113,11 @@ fn a_member_restarted_after_an_empty_commit_chains_to_its_last_block() {
         let n = net.open(0);
         let mut st = n.lock();
         let payload = n.lock_mempool().seal(SystemTime::now());
-        let block = st
+        let proposal = st
             .lanes
             .produce(vec![payload])
-            .map(|mut b| b.remove(0).msg.unwrap());
-        block.map(|b| b.header.unwrap().parent_hash.unwrap())
+            .map(|mut proposals| proposals.remove(0));
+        proposal.map(|p| header(&p).unwrap().parent_hash.clone().unwrap())
     };
     let (full, empty) = (qc(1, 0, 3, [7; 32]), qc(2, 3, 3, [0; 32]));
     assert_eq!(parent(&[full, empty.clone()], true).unwrap(), [7; 32]);
@@ -2439,10 +2419,8 @@ async fn a_member_restarted_mid_epoch_serves_a_lane_the_epoch_dropped() {
     let mut hashes = Vec::new();
     for n in 0..3 {
         let payload = Mempool::new(net.config(0).limits, 1).seal(SystemTime::now());
-        let block = lane.produce(vec![payload]).unwrap().remove(0);
-        let proposal = lane.proposal(&gone, n).unwrap().clone();
-        let header = block.msg.as_ref().and_then(|b| b.header.as_ref()).unwrap();
-        hashes.push(block_header_hash(header).unwrap());
+        let proposal = lane.produce(vec![payload]).unwrap().remove(0);
+        hashes.push(block_header_hash(header(&proposal).unwrap()).unwrap());
         if n == 0 {
             blocks.prune(&gone, 1, Some(hashes[0])).unwrap();
         } else {
@@ -2510,10 +2488,8 @@ async fn a_reopened_lane_keeps_a_log_that_starts_past_its_unserved_road() {
     let mut hashes = Vec::new();
     for n in 0..4 {
         let payload = Mempool::new(net.config(0).limits, 1).seal(SystemTime::now());
-        let block = lane.produce(vec![payload]).unwrap().remove(0);
-        let proposal = lane.proposal(&peer, n).unwrap().clone();
-        let header = block.msg.as_ref().and_then(|b| b.header.as_ref()).unwrap();
-        hashes.push(block_header_hash(header).unwrap());
+        let proposal = lane.produce(vec![payload]).unwrap().remove(0);
+        hashes.push(block_header_hash(header(&proposal).unwrap()).unwrap());
         if n >= 2 {
             blocks.append(&peer, n, &proposal).unwrap();
         }

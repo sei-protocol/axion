@@ -36,7 +36,7 @@ use tokio::sync::{broadcast, oneshot, watch, Semaphore};
 use crate::app::{self, AppVotes};
 use crate::blocks::{hex, Blocks, Stored};
 use crate::consensus::{Consensus, Out, Step};
-use crate::lanes::{Lanes, Pushed};
+use crate::lanes::{header, Lanes, Pushed};
 use crate::mempool::{Limits, Mempool, Refused, Tx};
 use crate::persisted::{Inner, Persisted};
 use crate::persister::{Persister, Point};
@@ -418,7 +418,8 @@ struct State {
     anchor: u64,
     /// The first road after the epoch of `anchor`.
     anchor_next: u64,
-    /// The first own lane block written but not yet synced, so none at or after it are served.
+    /// The first own lane block written but not yet synced, so none at or after
+    /// it are served.
     unsynced: Option<u64>,
     /// Per peer lane, ends when the last block written to it is synced. A sync
     /// waits for the one before it, so a failed sync fails the next.
@@ -1693,12 +1694,7 @@ impl Node {
             self.persister.at(Point::LaneRoll)?;
         }
         self.persister.at(Point::LaneAppend)?;
-        let header = proposal
-            .lane_proposal
-            .as_ref()
-            .and_then(|b| b.msg.as_ref())
-            .and_then(|b| b.header.clone())
-            .unwrap_or_default();
+        let header = header(proposal).cloned().unwrap_or_default();
         let lane = lane_of(&header).ok_or_else(|| other("block without a lane"))?;
         let n = header.block_number.unwrap_or_default();
         blocks.append(&lane, n, proposal)?;
@@ -1865,26 +1861,13 @@ impl Node {
         }
         drop(mempool);
 
-        let signed = st.lanes.produce(payloads).map_err(other)?;
-        let headers = signed
+        let proposals = st.lanes.produce(payloads).map_err(other)?;
+        let headers = proposals
             .iter()
-            .map(|b| {
-                b.msg
-                    .as_ref()
-                    .and_then(|b| b.header.clone())
-                    .ok_or_else(|| other("produced lane block without a header"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let proposals = headers
-            .iter()
-            .map(|h| {
-                let n = h
-                    .block_number
-                    .ok_or_else(|| other("produced lane block without a number"))?;
-                st.lanes
-                    .proposal(&self.key, n)
+            .map(|proposal| {
+                header(proposal)
                     .cloned()
-                    .ok_or_else(|| other("produced lane proposal is not held"))
+                    .ok_or_else(|| other("produced lane block without a header"))
             })
             .collect::<Result<Vec<_>>>()?;
         let first = headers
@@ -1902,9 +1885,7 @@ impl Node {
         for proposal in &proposals {
             sync = Some(self.append_lane_block(&mut blocks, &self.key, proposal)?.1);
         }
-        for _ in &headers {
-            Stats::bump(&self.stats.lane_blocks);
-        }
+        Stats::bump_by(&self.stats.lane_blocks, headers.len() as u64);
         Stats::bump(&self.stats.lane_signatures);
         Ok(Some((headers, sync.expect("a produced batch is nonempty"))))
     }

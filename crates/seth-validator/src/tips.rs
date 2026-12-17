@@ -240,10 +240,7 @@ mod tests {
             total_gas_estimated: Some(21_000),
         };
         let blocks: Vec<_> = (0..14)
-            .map(|n| {
-                held[0].produce(vec![payload()]).unwrap();
-                held[0].proposal(&keys[0], n).unwrap().clone()
-            })
+            .map(|_| held[0].produce(vec![payload()]).unwrap().remove(0))
             .collect();
         let mut tips = SEEDS.map(|_| Tips::default());
         for (i, holds) in [14, 12, 5, 0].into_iter().enumerate() {
@@ -251,19 +248,7 @@ mod tests {
                 if i > 0 {
                     held[i].push(block.clone()).unwrap();
                 }
-                tips[i].hold(
-                    keys[0],
-                    block
-                        .lane_proposal
-                        .as_ref()
-                        .unwrap()
-                        .msg
-                        .as_ref()
-                        .unwrap()
-                        .header
-                        .as_ref()
-                        .unwrap(),
-                );
+                tips[i].hold(keys[0], crate::lanes::header(block).unwrap());
             }
         }
         let votes: Vec<_> = (0..4)
@@ -310,19 +295,7 @@ mod tests {
         // An older vote does not replace a newer one, and votes of an
         // epoch that ended are not counted.
         let older = proposer.votes.clone();
-        tips[1].hold(
-            keys[0],
-            blocks[13]
-                .lane_proposal
-                .as_ref()
-                .unwrap()
-                .msg
-                .as_ref()
-                .unwrap()
-                .header
-                .as_ref()
-                .unwrap(),
-        );
+        tips[1].hold(keys[0], crate::lanes::header(&blocks[13]).unwrap());
         let newer = tips[1].vote(&SEEDS[1], keys[1], &epoch);
         proposer.take(keys[1], &newer);
         proposer.take(keys[1], &older[&keys[1]]);

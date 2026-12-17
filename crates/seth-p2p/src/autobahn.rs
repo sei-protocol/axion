@@ -375,7 +375,8 @@ pub enum MsgKind {
     LaneVote = 12,
     /// Not a sei-tendermint kind: the tip vote of a post-quantum committee.
     TipVote = 13,
-    /// Not a sei-tendermint kind: the one signature over a post-quantum lane owner's consecutive lane blocks.
+    /// Not a sei-tendermint kind: the one signature over a post-quantum
+    /// lane owner's consecutive lane blocks.
     LaneBatch = 114,
 }
 

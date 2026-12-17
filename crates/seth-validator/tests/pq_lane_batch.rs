@@ -9,7 +9,7 @@ use seth_p2p::hot;
 use seth_p2p::verify::{block_header_hash, MAX_LANE_BATCH};
 use seth_pq::hot::{Public, Scheme};
 use seth_validator::blocks::Blocks;
-use seth_validator::lanes::{Lanes, Pushed};
+use seth_validator::lanes::{header, Lanes, Pushed};
 
 const SEEDS: [[u8; 32]; 4] = [[1; 32], [2; 32], [3; 32], [4; 32]];
 
@@ -57,24 +57,22 @@ fn payload(n: u8) -> Payload {
     }
 }
 
-fn produce_batch() -> (Vec<seth_p2p::autobahn::SignedBlock>, Vec<LaneProposal>) {
+fn produce_batch() -> Vec<LaneProposal> {
     install_hot_keys();
-    let key = ed25519::public(&SEEDS[0]);
     let mut owner = Lanes::new(SEEDS[0], lane_ids()).unwrap();
-    let blocks = owner
+    owner
         .produce(vec![payload(1), payload(2), payload(3)])
-        .unwrap();
-    let proposals = (0..blocks.len())
-        .map(|n| owner.proposal(&key, n as u64).unwrap().clone())
-        .collect();
-    (blocks, proposals)
+        .unwrap()
 }
 
 #[test]
 fn three_lane_blocks_share_one_signature_and_peers_accept_them() {
-    let (blocks, proposals) = produce_batch();
-    assert_eq!(blocks.len(), 3);
-    assert!(blocks.iter().all(|b| b.sig == blocks[0].sig));
+    let proposals = produce_batch();
+    assert_eq!(proposals.len(), 3);
+    let signature = &proposals[0].lane_proposal.as_ref().unwrap().sig;
+    assert!(proposals
+        .iter()
+        .all(|p| &p.lane_proposal.as_ref().unwrap().sig == signature));
 
     let mut peer = Lanes::new(SEEDS[1], lane_ids()).unwrap();
     for proposal in proposals {
@@ -85,7 +83,7 @@ fn three_lane_blocks_share_one_signature_and_peers_accept_them() {
 
 #[test]
 fn rejects_malformed_or_tampered_lane_batches() {
-    let (_, proposals) = produce_batch();
+    let proposals = produce_batch();
     let original = &proposals[0];
 
     let mut wrong_parent = original.clone();
@@ -119,7 +117,7 @@ fn rejects_malformed_or_tampered_lane_batches() {
 
 #[test]
 fn partial_and_complete_batches_restore_with_their_later_headers() {
-    let (blocks, proposals) = produce_batch();
+    let proposals = produce_batch();
     let key = ed25519::public(&SEEDS[0]);
 
     let partial_dir = tempfile::tempdir().unwrap();
@@ -143,14 +141,13 @@ fn partial_and_complete_batches_restore_with_their_later_headers() {
     assert_eq!(restored.next(&key), Some(2));
 
     let next = restored.produce(vec![payload(4)]).unwrap().remove(0);
-    let next_header = next.msg.as_ref().unwrap().header.as_ref().unwrap();
-    let second_header = blocks[1].msg.as_ref().unwrap().header.as_ref().unwrap();
+    let next_header = header(&next).unwrap();
+    let second_header = header(&proposals[1]).unwrap();
     assert_eq!(
         next_header.parent_hash.as_deref(),
         Some(&block_header_hash(second_header).unwrap()[..])
     );
-    let next_proposal = restored.proposal(&key, 2).unwrap().clone();
-    assert_eq!(peer.push(next_proposal).unwrap(), Pushed::Added);
+    assert_eq!(peer.push(next).unwrap(), Pushed::Added);
 
     let full_dir = tempfile::tempdir().unwrap();
     let (mut store, _) = Blocks::open(full_dir.path(), &[(key, 0)]).unwrap();
@@ -168,4 +165,30 @@ fn partial_and_complete_batches_restore_with_their_later_headers() {
         assert_eq!(peer.push(proposal).unwrap(), Pushed::Added);
     }
     assert_eq!(peer.next(&key), Some(3));
+}
+
+#[test]
+fn produce_rejects_batches_larger_than_the_limit() {
+    install_hot_keys();
+    let mut owner = Lanes::new(SEEDS[0], lane_ids()).unwrap();
+    let payloads = (0..=MAX_LANE_BATCH).map(|n| payload(n as u8)).collect();
+    assert!(owner.produce(payloads).is_err());
+}
+
+#[test]
+fn produce_rejects_batches_larger_than_lane_room_without_advancing() {
+    install_hot_keys();
+    let key = ed25519::public(&SEEDS[0]);
+    let mut owner = Lanes::new(SEEDS[0], lane_ids()).unwrap();
+    while owner.room() >= MAX_LANE_BATCH as u64 {
+        let payloads = (0..MAX_LANE_BATCH).map(|n| payload(n as u8)).collect();
+        owner.produce(payloads).unwrap();
+    }
+
+    let room = owner.room();
+    let next = owner.next(&key);
+    let payloads: Vec<_> = (0..=room).map(|n| payload(n as u8)).collect();
+    assert!(payloads.len() <= MAX_LANE_BATCH);
+    assert!(owner.produce(payloads).is_err());
+    assert_eq!(owner.next(&key), next);
 }

@@ -15,6 +15,8 @@ use seth_p2p::giga;
 use seth_p2p::verify::block_header_hash;
 use seth_wal::{Log, Slot, Syncer};
 
+use crate::lanes::header;
+
 #[cfg(not(test))]
 const SEGMENT_SIZE: u64 = 64 << 20;
 /// Small enough that lane appends in tests roll segments.
@@ -54,17 +56,6 @@ struct LaneRecord {
     later: Vec<BlockHeader>,
 }
 
-impl From<&giga::LaneProposal> for LaneRecord {
-    fn from(proposal: &giga::LaneProposal) -> Self {
-        let signed = proposal.lane_proposal.as_ref();
-        Self {
-            msg: signed.and_then(|b| b.msg.clone()),
-            sig: signed.and_then(|b| b.sig.clone()),
-            later: proposal.later.clone(),
-        }
-    }
-}
-
 impl From<LaneRecord> for giga::LaneProposal {
     fn from(record: LaneRecord) -> Self {
         Self {
@@ -75,6 +66,23 @@ impl From<LaneRecord> for giga::LaneProposal {
             later: record.later,
         }
     }
+}
+
+fn encode_record(proposal: &giga::LaneProposal) -> Vec<u8> {
+    let signed = proposal.lane_proposal.as_ref();
+    let mut buf = Vec::with_capacity(
+        signed.map_or(0, |b| b.encoded_len())
+            + prost::encoding::message::encoded_len_repeated(101, &proposal.later),
+    );
+    if let Some(signed) = signed {
+        signed
+            .encode(&mut buf)
+            .expect("encoding to a Vec cannot fail");
+    }
+    for later in &proposal.later {
+        prost::encoding::message::encode(101, later, &mut buf);
+    }
+    buf
 }
 
 /// What each lane held at opening.
@@ -197,7 +205,7 @@ impl Blocks {
             Some(n) if number > n => log.clear()?,
             _ => {}
         }
-        log.append(number, &LaneRecord::from(proposal).encode_to_vec())
+        log.append(number, &encode_record(proposal))
     }
 
     /// Whether the lane's next append rolls its log to a new segment.
@@ -249,15 +257,7 @@ fn decode_parent(record: &[u8]) -> Result<(u64, Hash)> {
 impl Stored {
     /// The number of the first stored block.
     pub fn first(&self) -> Option<u64> {
-        self.blocks
-            .first()?
-            .lane_proposal
-            .as_ref()?
-            .msg
-            .as_ref()?
-            .header
-            .as_ref()?
-            .block_number
+        header(self.blocks.first()?)?.block_number
     }
 
     /// The header hash of the lane's block `next - 1`, if a stored block or
@@ -266,7 +266,7 @@ impl Stored {
         let header = self
             .blocks
             .iter()
-            .filter_map(|p| p.lane_proposal.as_ref()?.msg.as_ref()?.header.as_ref())
+            .filter_map(header)
             .find(|h| h.block_number.is_some_and(|n| n + 1 == next));
         if let Some(h) = header {
             return block_header_hash(h).map(Some).map_err(invalid_data);
@@ -316,12 +316,10 @@ mod tests {
                 ..Default::default()
             };
             assert!(pool.insert(tx, 0, Default::default()).is_ok());
-            let b = lanes
+            let proposal = lanes
                 .produce(vec![pool.seal(SystemTime::now())])
                 .unwrap()
                 .remove(0);
-            let proposal = lanes.proposal(&key, i.into()).unwrap().clone();
-            assert_eq!(proposal.lane_proposal, Some(b));
             store.append(&key, i.into(), &proposal).unwrap();
             produced.push(proposal);
         }
@@ -336,16 +334,7 @@ mod tests {
         }
         assert_eq!(restored.next(&key), Some(3));
 
-        let tip = produced[2]
-            .lane_proposal
-            .as_ref()
-            .unwrap()
-            .msg
-            .as_ref()
-            .unwrap()
-            .header
-            .as_ref()
-            .unwrap();
+        let tip = crate::lanes::header(&produced[2]).unwrap();
         let tip = block_header_hash(tip).unwrap();
         store.prune(&key, 3, Some(tip)).unwrap();
         drop(store);
@@ -442,9 +431,13 @@ mod tests {
             sig: Some(Signature::default()),
         };
         let classical = proposal(signed.clone());
+        assert_eq!(encode_record(&classical), signed.encode_to_vec());
         assert_eq!(
-            LaneRecord::from(&classical).encode_to_vec(),
-            signed.encode_to_vec()
+            encode_record(&giga::LaneProposal {
+                lane_proposal: None,
+                later: Vec::new(),
+            }),
+            SignedBlock::default().encode_to_vec()
         );
 
         let batch = giga::LaneProposal {
@@ -454,7 +447,14 @@ mod tests {
                 ..Default::default()
             }],
         };
-        let encoded = LaneRecord::from(&batch).encode_to_vec();
+        let signed = batch.lane_proposal.as_ref().unwrap();
+        let record = LaneRecord {
+            msg: signed.msg.clone(),
+            sig: signed.sig.clone(),
+            later: batch.later.clone(),
+        };
+        let encoded = encode_record(&batch);
+        assert_eq!(encoded, record.encode_to_vec());
         let restored = LaneRecord::decode(&encoded[..]).unwrap();
         assert_eq!(giga::LaneProposal::from(restored), batch);
     }

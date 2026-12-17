@@ -71,6 +71,12 @@ fn read_config(mut flags: Flags) -> std::result::Result<Config, String> {
     });
     #[cfg(target_os = "linux")]
     if flags.cpu_profile {
+        #[cfg(not(frame_pointers))]
+        warn!(
+            "--cpu-profile on a build without frame pointers: stacks may be cut short or wrong; \
+             build with RUSTFLAGS=\"-C force-frame-pointers=yes\" and \
+             CFLAGS=-fno-omit-frame-pointer, see README"
+        );
         profile::check_temp_dir(&std::env::temp_dir())?;
     }
     let GenesisFile {

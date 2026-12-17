@@ -21,7 +21,8 @@ const USAGE: &str = "usage: seth-follow <autobahn.json> --genesis FILE [--peer h
                      comma-separated. Seth applies each as an upgrade that changes nothing it executes, so list only \
                      such upgrades. --cpu-profile answers CPU profiles to \
                      callers on a loopback address, so a proxy on the same host that forwards to 127.0.0.1 must \
-                     not forward /debug/pprof/profile.";
+                     not forward /debug/pprof/profile. Build with RUSTFLAGS=\"-C force-frame-pointers=yes\" \
+                     cargo build --profile profiling for full frame-pointer stacks.";
 
 /// A flag's value, which must be a number above 0.
 fn positive<T: std::str::FromStr + PartialOrd + Default>(

@@ -30,6 +30,7 @@ use seth_state_sync::{
     row_at, verify_anchor, verify_chunk, verify_manifest_header, ChunkJob, ChunkTally, Manifest,
     ObjectId, Params, SnapshotWriter, TrustAnchor, VerifiedProof,
 };
+use seth_wal::log::create_dir;
 
 use crate::import::{database_of, open_with, Checker};
 use crate::storage::{crash, Backend, Result, Retention, State, Store};
@@ -111,7 +112,7 @@ fn batch_len() -> usize {
 
 /// Exports `rows` at `app_data` with `proof` as a chapter 04 snapshot:
 /// content-addressed objects under `objects_root`, and `manifest.id` +
-/// `proof.pb` under `snapshot_dir`.
+/// `proof.pb` under `snapshot_dir`. Returns `None` if already published.
 pub fn export_snapshot(
     objects_root: &Path,
     snapshot_dir: &Path,
@@ -119,7 +120,12 @@ pub fn export_snapshot(
     proof: &StateSyncProof,
     rows: &dyn seth_executor::Rows,
     params: &Params,
-) -> Result<ObjectId> {
+) -> Result<Option<ObjectId>> {
+    let marker = snapshot_dir.join(MANIFEST_ID_FILE);
+    if marker.try_exists()? {
+        return Ok(None);
+    }
+
     let mut proof_bytes = Vec::new();
     proof.encode(&mut proof_bytes).expect("Vec grows");
     if proof_bytes.len() as u64 > MAX_PROOF_BYTES {
@@ -129,6 +135,7 @@ pub fn export_snapshot(
         )
         .into());
     }
+    create_dir(objects_root)?;
 
     // `each` yields rows in key order, which interleaves the databases, so
     // one pass per database feeds the writer in manifest order.
@@ -165,16 +172,25 @@ pub fn export_snapshot(
         Ok(encode_manifest(&built.manifest_bytes, ZSTD_LEVEL)?)
     })?;
 
-    // Publish manifest.id last on first export. A re-export replaces proof.pb
-    // while the old marker remains visible. Directories are not synced.
-    // A co-located objects/ directory is left in place.
-    fs::create_dir_all(snapshot_dir)?;
+    // Sync each referenced shard once, including objects reused from earlier exports.
+    let mut synced = [false; 256];
+    for id in std::iter::once(&built.manifest_id)
+        .chain(built.manifest.iter_refs().map(|(_, _, chunk)| &chunk.id))
+    {
+        if !std::mem::replace(&mut synced[usize::from(id[0])], true) {
+            File::open(objects_root.join(format!("{:02x}", id[0])))?.sync_all()?;
+        }
+    }
+    File::open(objects_root)?.sync_all()?;
+
+    // Publish the marker only after the objects and proof are durable.
+    create_dir(snapshot_dir)?;
     write_atomic(&snapshot_dir.join(PROOF_FILE), &proof_bytes)?;
-    write_atomic(
-        &snapshot_dir.join(MANIFEST_ID_FILE),
-        hex::encode(built.manifest_id).as_bytes(),
-    )?;
-    Ok(built.manifest_id)
+    let dir = File::open(snapshot_dir)?;
+    dir.sync_all()?;
+    write_atomic(&marker, hex::encode(built.manifest_id).as_bytes())?;
+    dir.sync_all()?;
+    Ok(Some(built.manifest_id))
 }
 
 /// Resolves the `objects/` directory for `snapshot_dir`: either
@@ -441,8 +457,8 @@ impl Producer {
             )
             .into());
         }
-        fs::create_dir_all(root.join(OBJECTS_DIR))?;
-        fs::create_dir_all(root.join(SNAPSHOTS_DIR))?;
+        create_dir(&root.join(OBJECTS_DIR))?;
+        create_dir(&root.join(SNAPSHOTS_DIR))?;
         for entry in fs::read_dir(root.join(SNAPSHOTS_DIR))? {
             let path = entry?.path();
             if path.extension().is_some_and(|e| e == "tmp") {
@@ -537,11 +553,12 @@ impl Producer {
         self.writing = Some(crate::priority::spawn(
             "state-sync",
             move || match publish_periodic(&root, road, app_data, &proof, &*rows) {
-                Ok(id) => tracing::info!(
+                Ok(Some(id)) => tracing::info!(
                     road,
                     manifest_id = %hex::encode(id),
                     "wrote chapter 04 snapshot"
                 ),
+                Ok(None) => tracing::debug!(road, "chapter 04 snapshot already published"),
                 Err(e) => tracing::error!(road, error = %e, "writing chapter 04 snapshot"),
             },
         ));
@@ -561,7 +578,7 @@ fn publish_periodic(
     app_data: AppHashData,
     proof: &StateSyncProof,
     rows: &dyn seth_executor::Rows,
-) -> Result<ObjectId> {
+) -> Result<Option<ObjectId>> {
     let objects_root = root.join(OBJECTS_DIR);
     let snapshots_root = root.join(SNAPSHOTS_DIR);
     let snap_dir = snapshots_root.join(format!("{road:020}"));
@@ -573,7 +590,9 @@ fn publish_periodic(
         rows,
         &Params::PROTOCOL,
     )?;
-    prune_old_snapshots(&snapshots_root, &objects_root)?;
+    if id.is_some() {
+        prune_old_snapshots(&snapshots_root, &objects_root)?;
+    }
     Ok(id)
 }
 
@@ -833,7 +852,7 @@ mod tests {
         let snap_dir = dir.join("snap");
         let objects_dir = snap_dir.join(OBJECTS_DIR);
         let rows = MemRows(rows_vec);
-        export_snapshot(
+        assert!(export_snapshot(
             &objects_dir,
             &snap_dir,
             app_data,
@@ -841,7 +860,8 @@ mod tests {
             &rows,
             &Params::PROTOCOL,
         )
-        .unwrap();
+        .unwrap()
+        .is_some());
         assert!(is_snapshot_dir(&snap_dir));
         (
             snap_dir,
@@ -851,6 +871,30 @@ mod tests {
             chain_id,
             gas_limit,
         )
+    }
+
+    #[test]
+    fn keeps_an_already_published_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (snap_dir, app_data, _, _, _, _) = signed_fixture(tmp.path());
+        let proof_path = snap_dir.join(PROOF_FILE);
+        let marker_path = snap_dir.join(MANIFEST_ID_FILE);
+        let proof_before = fs::read(&proof_path).unwrap();
+        let marker_before = fs::read(&marker_path).unwrap();
+
+        let exported = export_snapshot(
+            &snap_dir.join(OBJECTS_DIR),
+            &snap_dir,
+            app_data,
+            &StateSyncProof::default(),
+            &MemRows(Vec::new()),
+            &Params::PROTOCOL,
+        )
+        .unwrap();
+
+        assert_eq!(exported, None);
+        assert_eq!(fs::read(proof_path).unwrap(), proof_before);
+        assert_eq!(fs::read(marker_path).unwrap(), marker_before);
     }
 
     #[test]

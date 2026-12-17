@@ -29,7 +29,7 @@ pub struct Log {
     file: Option<Arc<File>>,
     written: u64,
     next: Option<u64>,
-    /// Set once an append or sync fails, as what reached the disk is unknown.
+    /// Set after an append, sync, or segment removal fails.
     failed: Arc<AtomicBool>,
 }
 
@@ -120,8 +120,8 @@ impl Log {
     }
 
     /// Appends the record `index`, the one after the newest, or any index
-    /// if the log is empty. It is durable once `sync` returns. Once an append
-    /// or sync fails, every later one does too, until the log is reopened.
+    /// if the log is empty. It is durable once `sync` returns. Reopen the log
+    /// after an append, sync, or segment removal fails.
     pub fn append(&mut self, index: u64, record: &[u8]) -> Result<()> {
         self.usable()?;
         if self.next.is_some_and(|n| n != index) {
@@ -190,29 +190,45 @@ impl Log {
     }
 
     /// Deletes the sealed segments holding only records below `index`.
+    /// A failed prune may have deleted the oldest segments; reopen the log
+    /// before using it again.
     pub fn prune(&mut self, index: u64) -> Result<()> {
+        self.usable()?;
         let drop = self
             .segments
             .windows(2)
             .take_while(|w| w[1] <= index)
             .count();
-        for first in self.segments.drain(..drop) {
-            fs::remove_file(segment(&self.dir, first))?;
-        }
-        Ok(())
+        self.remove_segments(drop)
     }
 
     /// Deletes every record, so the next append may have any index.
-    /// After a failed append or sync, reopen the log first.
+    /// Reopen the log first if an append, sync, or segment removal failed.
     pub fn clear(&mut self) -> Result<()> {
         self.usable()?;
         self.file = None;
-        for first in self.segments.drain(..) {
-            fs::remove_file(segment(&self.dir, first))?;
+        self.remove_segments(self.segments.len())?;
+        let synced = File::open(&self.dir).and_then(|dir| dir.sync_all());
+        if synced.is_err() {
+            self.failed.store(true, Relaxed);
         }
-        File::open(&self.dir)?.sync_all()?;
+        synced?;
         self.next = None;
         Ok(())
+    }
+
+    fn remove_segments(&mut self, count: usize) -> Result<()> {
+        let mut removed = 0;
+        let result = self.segments[..count].iter().try_for_each(|&first| {
+            fs::remove_file(segment(&self.dir, first))?;
+            removed += 1;
+            Ok(())
+        });
+        drop(self.segments.drain(..removed));
+        if result.is_err() {
+            self.failed.store(true, Relaxed);
+        }
+        result
     }
 }
 
@@ -242,7 +258,7 @@ impl Syncer {
 fn usable(failed: &AtomicBool, dir: &Path) -> Result<()> {
     if failed.load(Relaxed) {
         return Err(Error::other(format!(
-            "{}: a write failed; reopen the log",
+            "{}: a log operation failed; reopen the log",
             dir.display()
         )));
     }
@@ -352,6 +368,76 @@ mod tests {
         drop(log);
         let (_, records) = Log::open(dir.path(), 1).unwrap();
         assert_eq!(indices(&records), [0, 1]);
+    }
+
+    #[test]
+    fn segment_removal_failure_requires_reopening() {
+        for clear in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut log, _) = Log::open(dir.path(), 1).unwrap();
+            for i in 0..4 {
+                log.append(i, b"record").unwrap();
+            }
+            log.sync().unwrap();
+            let remove = |log: &mut Log| {
+                if clear {
+                    log.clear()
+                } else {
+                    log.prune(3)
+                }
+            };
+            let blocked = segment(dir.path(), 1);
+            let saved = dir.path().join("saved");
+            fs::rename(&blocked, &saved).unwrap();
+            fs::create_dir(&blocked).unwrap();
+            assert!(remove(&mut log).is_err());
+            fs::remove_dir(&blocked).unwrap();
+            fs::rename(&saved, &blocked).unwrap();
+
+            assert!(remove(&mut log).is_err(), "clear={clear}");
+            assert_eq!(log.segments, [1, 2, 3]);
+            assert!(log.sync().is_err());
+            assert!(log.append(4, b"next").is_err());
+            drop(log);
+
+            let (mut log, records) = Log::open(dir.path(), 1).unwrap();
+            assert_eq!(indices(&records), [1, 2, 3]);
+            remove(&mut log).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn clear_directory_open_failure_requires_reopening() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = Log::open(dir.path(), 1).unwrap();
+        log.append(0, b"first").unwrap();
+        log.append(1, b"second").unwrap();
+        log.sync().unwrap();
+
+        let permissions = fs::metadata(dir.path()).unwrap().permissions();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let can_open_dir = File::open(dir.path()).is_ok();
+        let cleared = (!can_open_dir).then(|| log.clear());
+        fs::set_permissions(dir.path(), permissions).unwrap();
+        let Some(cleared) = cleared else {
+            eprintln!("skipping directory-open failure test: the directory is still readable");
+            return;
+        };
+
+        assert_eq!(cleared.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert!(log.segments.is_empty());
+        for first in 0..2 {
+            assert!(!segment(dir.path(), first).try_exists().unwrap());
+        }
+        assert!(log.append(2, b"next").is_err());
+        drop(log);
+
+        let (mut log, records) = Log::open(dir.path(), 1).unwrap();
+        assert!(records.is_empty());
+        log.append(2, b"next").unwrap();
     }
 
     #[test]

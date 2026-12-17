@@ -190,6 +190,8 @@ impl Log {
     }
 
     /// Deletes the sealed segments holding only records below `index`.
+    /// A failed prune may have deleted the oldest segments; reopen the log
+    /// before using it again.
     pub fn prune(&mut self, index: u64) -> Result<()> {
         self.usable()?;
         let drop = self
@@ -421,6 +423,7 @@ mod tests {
         let cleared = (!can_open_dir).then(|| log.clear());
         fs::set_permissions(dir.path(), permissions).unwrap();
         let Some(cleared) = cleared else {
+            eprintln!("skipping directory-open failure test: the directory is still readable");
             return;
         };
 

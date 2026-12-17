@@ -28,7 +28,7 @@ use seth_state_sync::rows::DATABASES;
 use seth_state_sync::{
     certify, chunk_jobs, decode_chunk, decode_manifest, encode_chunk, encode_manifest, object_id,
     row_at, verify_anchor, verify_chunk, verify_manifest_header, ChunkJob, ChunkTally, Manifest,
-    ObjectId, Params, SnapshotWriter, TrustAnchor,
+    ObjectId, Params, SnapshotWriter, TrustAnchor, VerifiedProof,
 };
 
 use crate::import::{database_of, open_with, Checker};
@@ -211,8 +211,8 @@ fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
 
 /// Opens `backend` in `data`, restoring the chapter 04 snapshot at
 /// `snapshot_dir` into a temporary store and swapping it in atomically if
-/// `data` is empty. Any verification failure discards all temporary state and
-/// leaves `data` untouched.
+/// `data` is empty. Validation failure prevents promotion; staging cleanup
+/// is best-effort. Reopening an installed restore does not read it again.
 #[allow(clippy::too_many_arguments)]
 pub fn open_dir(
     backend: Backend,
@@ -226,69 +226,9 @@ pub fn open_dir(
     committee: &[u8],
     params: &Params,
 ) -> Result<(Box<dyn Store>, bool)> {
-    let mut build = |store: &dyn State| -> Result<u64> {
-        // Enforce trust-anchor age before reading any untrusted snapshot files.
-        anchor.check_age(now_secs).map_err(|e| e.to_string())?;
-
-        let objects_root = resolve_objects_root(snapshot_dir)?;
-        let id_raw = read_bounded(&snapshot_dir.join(MANIFEST_ID_FILE), 256)?;
-        let id_hex = std::str::from_utf8(&id_raw)
-            .map_err(|e| format!("{MANIFEST_ID_FILE}: invalid utf-8: {e}"))?;
-        let id_bytes = hex::decode(id_hex.trim())
-            .map_err(|e| format!("{MANIFEST_ID_FILE}: invalid hex: {e}"))?;
-        let manifest_id: ObjectId = id_bytes
-            .try_into()
-            .map_err(|_| format!("{MANIFEST_ID_FILE}: expected 32-byte Blake3-256 hex"))?;
-
-        let proof_bytes = read_bounded(&snapshot_dir.join(PROOF_FILE), MAX_PROOF_BYTES)?;
-        let proof = StateSyncProof::decode(proof_bytes.as_slice())
-            .map_err(|e| format!("{PROOF_FILE}: {e}"))?;
-
-        let manifest_file = File::open(object_path(&objects_root, &manifest_id))?;
-        let manifest_bytes = decode_manifest(manifest_file).map_err(|e| e.to_string())?;
-        let parsed = Manifest::parse(&manifest_bytes).map_err(|e| e.to_string())?;
-        let app_data = parsed.app_data().map_err(|e| e.to_owned())?;
-        let road = app_data.height;
-
-        // Validate proof (under epoch-registry anchor) and manifest M1..M5
-        // before decoding any chunk objects from disk.
-        let (certified_app_hash, proved) = certify(anchor, &proof, road)?;
-        let (manifest, app_data) = verify_manifest_header(
-            &manifest_bytes,
-            manifest_id,
-            chain_id,
-            road,
-            certified_app_hash,
-            params,
-        )?;
-
-        // Verify and import chunks a bounded batch at a time; a failure
-        // leaves only the temporary store, which `open_with` discards.
-        let jobs = chunk_jobs(&manifest);
-        let (mut tally, mut checker) = (ChunkTally::default(), Checker::new(road));
-        store.import(&mut ChunkRows {
-            objects_root: &objects_root,
-            jobs: jobs.iter(),
-            params,
-            batch: Vec::new().into_iter(),
-            chunk: Vec::new(),
-            offset: 0,
-            tally: &mut tally,
-            checker: &mut checker,
-        })?;
-        crash::point("rows");
-        let snapshot = tally.finish(manifest, app_data, certified_app_hash)?;
-        let verified = verify_anchor(anchor, &proof, proved, snapshot, road)?;
-        if checker.lattice.checksum() != verified.snapshot.app_data.state_hash {
-            return Err("imported state hash does not match verified snapshot".into());
-        }
-        checker.start(
-            store,
-            verified.proof.app_hash,
-            expected,
-            Some(verified.proof.header_hash),
-        )?;
-        Ok(road)
+    let mut build = |store: &dyn State| {
+        let snapshot = certify_directory(snapshot_dir, anchor, now_secs, chain_id, params)?;
+        stage_snapshot(store, snapshot, anchor, expected, params)
     };
     let expected_app_hash = match anchor {
         TrustAnchor::AppHash(h) => Some(*h),
@@ -301,6 +241,110 @@ pub fn open_dir(
         Some((expected_app_hash, &mut build)),
         committee,
     )
+}
+
+struct CertifiedManifest {
+    objects_root: PathBuf,
+    proof: StateSyncProof,
+    manifest: Manifest,
+    app_data: AppHashData,
+    certified_app_hash: [u8; 32],
+    proved: Option<VerifiedProof>,
+}
+
+fn certify_directory(
+    snapshot_dir: &Path,
+    anchor: &TrustAnchor,
+    now_secs: u64,
+    chain_id: u64,
+    params: &Params,
+) -> Result<CertifiedManifest> {
+    // On fresh import, check anchor age before reading snapshot contents.
+    anchor.check_age(now_secs).map_err(|e| e.to_string())?;
+
+    let objects_root = resolve_objects_root(snapshot_dir)?;
+    let id_raw = read_bounded(&snapshot_dir.join(MANIFEST_ID_FILE), 256)?;
+    let id_hex = std::str::from_utf8(&id_raw)
+        .map_err(|e| format!("{MANIFEST_ID_FILE}: invalid utf-8: {e}"))?;
+    let id_bytes =
+        hex::decode(id_hex.trim()).map_err(|e| format!("{MANIFEST_ID_FILE}: invalid hex: {e}"))?;
+    let manifest_id: ObjectId = id_bytes
+        .try_into()
+        .map_err(|_| format!("{MANIFEST_ID_FILE}: expected 32-byte Blake3-256 hex"))?;
+
+    let proof_bytes = read_bounded(&snapshot_dir.join(PROOF_FILE), MAX_PROOF_BYTES)?;
+    let proof =
+        StateSyncProof::decode(proof_bytes.as_slice()).map_err(|e| format!("{PROOF_FILE}: {e}"))?;
+
+    let manifest_file = File::open(object_path(&objects_root, &manifest_id))?;
+    let manifest_bytes = decode_manifest(manifest_file).map_err(|e| e.to_string())?;
+    let parsed = Manifest::parse(&manifest_bytes).map_err(|e| e.to_string())?;
+    let app_data = parsed.app_data().map_err(|e| e.to_owned())?;
+    let road = app_data.height;
+
+    // Validate proof (under epoch-registry anchor) and manifest M1..M5
+    // before decoding any chunk objects from disk.
+    let (certified_app_hash, proved) = certify(anchor, &proof, road)?;
+    let (manifest, app_data) = verify_manifest_header(
+        &manifest_bytes,
+        manifest_id,
+        chain_id,
+        road,
+        certified_app_hash,
+        params,
+    )?;
+    Ok(CertifiedManifest {
+        objects_root,
+        proof,
+        manifest,
+        app_data,
+        certified_app_hash,
+        proved,
+    })
+}
+
+fn stage_snapshot(
+    store: &dyn State,
+    snapshot: CertifiedManifest,
+    anchor: &TrustAnchor,
+    expected: crate::import::ChainParams,
+    params: &Params,
+) -> Result<u64> {
+    let CertifiedManifest {
+        objects_root,
+        proof,
+        manifest,
+        app_data,
+        certified_app_hash,
+        proved,
+    } = snapshot;
+    let road = app_data.height;
+    // Verify and import chunks in bounded batches before promoting the store.
+    let jobs = chunk_jobs(&manifest);
+    let (mut tally, mut checker) = (ChunkTally::default(), Checker::new(road));
+    store.import(&mut ChunkRows {
+        objects_root: &objects_root,
+        jobs: jobs.iter(),
+        params,
+        batch: Vec::new().into_iter(),
+        chunk: Vec::new(),
+        offset: 0,
+        tally: &mut tally,
+        checker: &mut checker,
+    })?;
+    crash::point("rows");
+    let snapshot = tally.finish(manifest, app_data, certified_app_hash)?;
+    let verified = verify_anchor(anchor, &proof, proved, snapshot, road)?;
+    if checker.lattice.checksum() != verified.snapshot.app_data.state_hash {
+        return Err("imported state hash does not match verified snapshot".into());
+    }
+    checker.start(
+        store,
+        verified.proof.app_hash,
+        expected,
+        Some(verified.proof.header_hash),
+    )?;
+    Ok(road)
 }
 
 /// Streams `(key, Row)` pairs for [`State::import`] out of chapter 04
@@ -887,24 +931,26 @@ mod tests {
         assert_eq!(store2.load().unwrap().unwrap().0, app_data.height + 1);
         drop(store2);
 
-        // 3. Expired genesis anchor (> MAX_ANCHOR_AGE) is rejected atomically.
+        // 3. A fresh import checks age before opening the snapshot.
         let data3 = tmp.path().join("data-expired");
         fs::create_dir_all(&data3).unwrap();
-        let err = open_dir(
-            Backend::Redb,
-            &data3,
-            keep,
-            &snap_dir,
-            &epoch_anchor,
-            1_700_000_000 + MAX_ANCHOR_AGE + 1,
-            chain_id,
-            crate::import::tests::chain(gas_limit),
-            b"committee",
-            &Params::PROTOCOL,
-        )
-        .err()
-        .expect("expired anchor must fail");
-        assert!(err.to_string().contains("ANCHOR_TOO_OLD"), "{err}");
+        for snapshot in [&snap_dir, &tmp.path().join("missing-snapshot")] {
+            let err = open_dir(
+                Backend::Redb,
+                &data3,
+                keep,
+                snapshot,
+                &epoch_anchor,
+                1_700_000_000 + MAX_ANCHOR_AGE + 1,
+                chain_id,
+                crate::import::tests::chain(gas_limit),
+                b"committee",
+                &Params::PROTOCOL,
+            )
+            .err()
+            .expect("expired anchor must fail");
+            assert!(err.to_string().contains("ANCHOR_TOO_OLD"), "{err}");
+        }
         // Atomicity check: the store must have no committed tip or state.
         let untouched = Backend::Redb.open(&data3, keep).unwrap();
         assert!(!untouched.has_tip().unwrap());

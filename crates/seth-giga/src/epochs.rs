@@ -219,6 +219,9 @@ impl EpochParams {
     /// it, or `None` if it writes none.
     /// `staked` gives the weights of the staking snapshot after `road`, and
     /// is read only when `road` closes an epoch.
+    /// At epoch 0 close, epoch 1 is already registered. The projected
+    /// staking weights determine epoch 2's committee without applying
+    /// staking operations that are not yet due.
     pub fn after(
         &self,
         before: Option<Registry>,

@@ -405,6 +405,39 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn clear_directory_open_failure_requires_reopening() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = Log::open(dir.path(), 1).unwrap();
+        log.append(0, b"first").unwrap();
+        log.append(1, b"second").unwrap();
+        log.sync().unwrap();
+
+        let permissions = fs::metadata(dir.path()).unwrap().permissions();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let can_open_dir = File::open(dir.path()).is_ok();
+        let cleared = (!can_open_dir).then(|| log.clear());
+        fs::set_permissions(dir.path(), permissions).unwrap();
+        let Some(cleared) = cleared else {
+            return;
+        };
+
+        assert_eq!(cleared.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert!(log.segments.is_empty());
+        for first in 0..2 {
+            assert!(!segment(dir.path(), first).try_exists().unwrap());
+        }
+        assert!(log.append(2, b"next").is_err());
+        drop(log);
+
+        let (mut log, records) = Log::open(dir.path(), 1).unwrap();
+        assert!(records.is_empty());
+        log.append(2, b"next").unwrap();
+    }
+
+    #[test]
     fn a_syncer_syncs_without_the_log_and_outlives_its_segment() {
         let dir = tempfile::tempdir().unwrap();
         let (mut log, _) = Log::open(dir.path(), 64).unwrap();

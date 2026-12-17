@@ -80,7 +80,8 @@ shake = { opt-level = 3 }
 slh-dsa = { opt-level = 3 }
 
 # Release-like build with line tables for CPU profiles. Pair with
-# `RUSTFLAGS="-C force-frame-pointers=yes"` for full frame-pointer stacks.
+# `RUSTFLAGS="-C force-frame-pointers=yes" CFLAGS="-fno-omit-frame-pointer"`
+# for full frame-pointer stacks.
 [profile.profiling]
 inherits = "release"
 debug = "line-tables-only"

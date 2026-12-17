@@ -2,7 +2,7 @@
 //! returned as folded stacks, one `thread;outer;..;inner count` line per
 //! stack, which flamegraph.pl, inferno and speedscope read. Unwinding walks
 //! frame pointers so `SIGPROF` never calls `_Unwind_Backtrace`; build with
-//! `RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling`
+//! `RUSTFLAGS="-C force-frame-pointers=yes" CFLAGS="-fno-omit-frame-pointer"`
 //! for full stacks.
 
 use std::fmt::Write;

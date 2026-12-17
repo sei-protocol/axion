@@ -1,6 +1,9 @@
 //! CPU profiles taken on request: every thread sampled for a while, and
 //! returned as folded stacks, one `thread;outer;..;inner count` line per
-//! stack, which flamegraph.pl, inferno and speedscope read.
+//! stack, which flamegraph.pl, inferno and speedscope read. Unwinding walks
+//! frame pointers so `SIGPROF` never calls `_Unwind_Backtrace`; build with
+//! `RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling`
+//! for full stacks.
 
 use std::fmt::Write;
 use std::path::Path;
@@ -86,6 +89,10 @@ fn folded(report: &pprof::Report) -> String {
 mod tests {
     use super::*;
 
+    /// Serialises tests that take a CPU profile, since [`TAKING`] allows one
+    /// at a time per process.
+    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[test]
     fn needs_a_writable_temp_dir() {
         check_temp_dir(&std::env::temp_dir()).unwrap();
@@ -96,6 +103,7 @@ mod tests {
 
     #[tokio::test]
     async fn takes_one_profile_at_a_time() {
+        let _guard = TEST_LOCK.lock().await;
         let first = tokio::spawn(cpu(1));
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(cpu(1).await, Err(Refused::Busy));
@@ -109,5 +117,34 @@ mod tests {
             cpu(0).await.is_ok(),
             "the next profile is taken once one ends"
         );
+    }
+
+    #[cfg(feature = "pq")]
+    #[tokio::test]
+    async fn profiles_while_signing_ml_dsa_65() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::Arc;
+
+        let _guard = TEST_LOCK.lock().await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let signer = std::thread::spawn(move || {
+            let key = seth_pq::hot::Key::from_seed(seth_pq::hot::Scheme::MlDsa65, &[7; 32]);
+            let mut count = 0u64;
+            while !flag.load(Relaxed) {
+                let sig = key.sign(b"profile-test", &count.to_le_bytes());
+                std::hint::black_box(sig);
+                count += 1;
+            }
+            count
+        });
+        let result = cpu(2).await;
+        stop.store(true, Relaxed);
+        let signed = signer.join().unwrap();
+        let stacks = result.unwrap();
+        assert!(signed > 0);
+        assert!(stacks.lines().all(|l| l
+            .rsplit_once(' ')
+            .is_some_and(|(_, n)| n.parse::<u64>().is_ok())));
     }
 }

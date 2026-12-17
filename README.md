@@ -206,7 +206,11 @@ At build time, `GIT_SHA` sets the commit that the `seth_follow_build_info` metri
 
 With `--metrics host:port`, the node serves Prometheus metrics on `/metrics`. Metrics that start with `seth_follow_` cover sync, execution, storage, RPC and CPU time per thread pool. A validator also exports metrics that start with `seth_validator_`, for consensus, lanes and peers. `seth_follow_latency_seconds` is the same histogram that seid exports for the Giga execution-finality SLO.
 
-The same port serves two health probes. `/healthz` answers `ok` while the process runs. `/readyz` answers `ready` while the node is in sync, and `503 syncing` when it is not. With `--cpu-profile`, `/debug/pprof/profile?seconds=N` returns a CPU profile, but only to callers on a loopback address.
+The same port serves two health probes. `/healthz` answers `ok` while the process runs. `/readyz` answers `ready` while the node is in sync, and `503 syncing` when it is not. With `--cpu-profile`, `/debug/pprof/profile?seconds=N` returns a CPU profile, but only to callers on a loopback address. Because the profiler walks frame pointers so `SIGPROF` never invokes `_Unwind_Backtrace`, build with frame pointers for full stacks:
+
+```sh
+RUSTFLAGS="-C force-frame-pointers=yes" cargo build --locked --profile profiling -p seth-follow
+```
 
 ## Testing
 

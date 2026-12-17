@@ -1162,6 +1162,14 @@ pub fn tip_vote_hash(v: &TipVote) -> Hash {
     msg_hash(MsgKind::TipVote, v)
 }
 
+/// The hash of the final header signed for a post-quantum lane batch.
+pub fn lane_batch_hash(last: &BlockHeader) -> Hash {
+    msg_hash(MsgKind::LaneBatch, last)
+}
+
+/// The maximum number of blocks under one post-quantum lane signature.
+pub const MAX_LANE_BATCH: usize = 8;
+
 /// Checks that each of `p`'s LaneQCs names its block and lane.
 fn check_lane_qc_headers(p: &FullProposal) -> Result<()> {
     if p.lane_qcs.len() > MAX_VALIDATORS {

@@ -240,7 +240,10 @@ mod tests {
             total_gas_estimated: Some(21_000),
         };
         let blocks: Vec<_> = (0..14)
-            .map(|_| held[0].produce(payload()).unwrap())
+            .map(|n| {
+                held[0].produce(vec![payload()]).unwrap();
+                held[0].proposal(&keys[0], n).unwrap().clone()
+            })
             .collect();
         let mut tips = SEEDS.map(|_| Tips::default());
         for (i, holds) in [14, 12, 5, 0].into_iter().enumerate() {
@@ -250,7 +253,16 @@ mod tests {
                 }
                 tips[i].hold(
                     keys[0],
-                    block.msg.as_ref().unwrap().header.as_ref().unwrap(),
+                    block
+                        .lane_proposal
+                        .as_ref()
+                        .unwrap()
+                        .msg
+                        .as_ref()
+                        .unwrap()
+                        .header
+                        .as_ref()
+                        .unwrap(),
                 );
             }
         }
@@ -300,7 +312,16 @@ mod tests {
         let older = proposer.votes.clone();
         tips[1].hold(
             keys[0],
-            blocks[13].msg.as_ref().unwrap().header.as_ref().unwrap(),
+            blocks[13]
+                .lane_proposal
+                .as_ref()
+                .unwrap()
+                .msg
+                .as_ref()
+                .unwrap()
+                .header
+                .as_ref()
+                .unwrap(),
         );
         let newer = tips[1].vote(&SEEDS[1], keys[1], &epoch);
         proposer.take(keys[1], &newer);

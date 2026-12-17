@@ -972,7 +972,7 @@ mod tests {
             })
             .collect();
         let block = lanes[0]
-            .produce(Payload {
+            .produce(vec![Payload {
                 created_at: Some(Timestamp {
                     seconds: Some(T0),
                     nanos: Some(0),
@@ -980,8 +980,9 @@ mod tests {
                 txs: vec![vec![1]],
                 total_gas_wanted: Some(21_000),
                 total_gas_estimated: Some(21_000),
-            })
-            .unwrap();
+            }])
+            .unwrap()
+            .remove(0);
         let h = block.msg.unwrap().header.unwrap();
         let index = net.nodes[0].epoch.index;
         let qc = LaneQc {

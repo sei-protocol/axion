@@ -10,7 +10,8 @@ use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
 
 use prost::Message;
-use seth_p2p::autobahn::{Hash, SignedBlock};
+use seth_p2p::autobahn::{Block, BlockHeader, Hash, Signature, SignedBlock};
+use seth_p2p::giga;
 use seth_p2p::verify::block_header_hash;
 use seth_wal::{Log, Slot, Syncer};
 
@@ -38,9 +39,42 @@ struct Lane {
 #[derive(Debug, PartialEq)]
 pub struct Stored {
     /// The lane's blocks, in block-number order.
-    pub blocks: Vec<SignedBlock>,
+    pub blocks: Vec<giga::LaneProposal>,
     /// A `first` and the header hash of the lane's block `first - 1`.
     pub parent: Option<(u64, Hash)>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct LaneRecord {
+    #[prost(message, optional, tag = "1")]
+    msg: Option<Block>,
+    #[prost(message, optional, tag = "2")]
+    sig: Option<Signature>,
+    #[prost(message, repeated, tag = "101")]
+    later: Vec<BlockHeader>,
+}
+
+impl From<&giga::LaneProposal> for LaneRecord {
+    fn from(proposal: &giga::LaneProposal) -> Self {
+        let signed = proposal.lane_proposal.as_ref();
+        Self {
+            msg: signed.and_then(|b| b.msg.clone()),
+            sig: signed.and_then(|b| b.sig.clone()),
+            later: proposal.later.clone(),
+        }
+    }
+}
+
+impl From<LaneRecord> for giga::LaneProposal {
+    fn from(record: LaneRecord) -> Self {
+        Self {
+            lane_proposal: Some(SignedBlock {
+                msg: record.msg,
+                sig: record.sig,
+            }),
+            later: record.later,
+        }
+    }
 }
 
 /// What each lane held at opening.
@@ -121,7 +155,7 @@ impl Blocks {
             let stored = Stored {
                 blocks: records
                     .into_iter()
-                    .map(|(_, r)| SignedBlock::decode(&r[..]))
+                    .map(|(_, r)| LaneRecord::decode(&r[..]).map(Into::into))
                     .collect::<std::result::Result<_, _>>()
                     .map_err(invalid_data)?,
                 parent: saved,
@@ -144,9 +178,14 @@ impl Blocks {
             .ok_or_else(|| Error::new(ErrorKind::NotFound, "lane not in the committee"))
     }
 
-    /// Appends `block`, numbered `number`, to its lane's log. It is durable
+    /// Appends `proposal`, numbered `number`, to its lane's log. It is durable
     /// once [`Blocks::sync`] returns.
-    pub fn append(&mut self, key: &[u8; 32], number: u64, block: &SignedBlock) -> Result<()> {
+    pub fn append(
+        &mut self,
+        key: &[u8; 32],
+        number: u64,
+        proposal: &giga::LaneProposal,
+    ) -> Result<()> {
         let log = &mut self.lane(key)?.log;
         match log.next() {
             Some(n) if number < n => {
@@ -158,7 +197,7 @@ impl Blocks {
             Some(n) if number > n => log.clear()?,
             _ => {}
         }
-        log.append(number, &block.encode_to_vec())
+        log.append(number, &LaneRecord::from(proposal).encode_to_vec())
     }
 
     /// Whether the lane's next append rolls its log to a new segment.
@@ -212,6 +251,8 @@ impl Stored {
     pub fn first(&self) -> Option<u64> {
         self.blocks
             .first()?
+            .lane_proposal
+            .as_ref()?
             .msg
             .as_ref()?
             .header
@@ -225,7 +266,7 @@ impl Stored {
         let header = self
             .blocks
             .iter()
-            .filter_map(|b| b.msg.as_ref()?.header.as_ref())
+            .filter_map(|p| p.lane_proposal.as_ref()?.msg.as_ref()?.header.as_ref())
             .find(|h| h.block_number.is_some_and(|n| n + 1 == next));
         if let Some(h) = header {
             return block_header_hash(h).map(Some).map_err(invalid_data);
@@ -275,9 +316,14 @@ mod tests {
                 ..Default::default()
             };
             assert!(pool.insert(tx, 0, Default::default()).is_ok());
-            let b = lanes.produce(pool.seal(SystemTime::now())).unwrap();
-            store.append(&key, i.into(), &b).unwrap();
-            produced.push(b);
+            let b = lanes
+                .produce(vec![pool.seal(SystemTime::now())])
+                .unwrap()
+                .remove(0);
+            let proposal = lanes.proposal(&key, i.into()).unwrap().clone();
+            assert_eq!(proposal.lane_proposal, Some(b));
+            store.append(&key, i.into(), &proposal).unwrap();
+            produced.push(proposal);
         }
         store.sync(&key).unwrap();
         drop(store);
@@ -290,7 +336,16 @@ mod tests {
         }
         assert_eq!(restored.next(&key), Some(3));
 
-        let tip = produced[2].msg.as_ref().unwrap().header.as_ref().unwrap();
+        let tip = produced[2]
+            .lane_proposal
+            .as_ref()
+            .unwrap()
+            .msg
+            .as_ref()
+            .unwrap()
+            .header
+            .as_ref()
+            .unwrap();
         let tip = block_header_hash(tip).unwrap();
         store.prune(&key, 3, Some(tip)).unwrap();
         drop(store);
@@ -320,11 +375,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let key = [3; 32];
         let (mut store, _) = Blocks::open(dir.path(), &[(key, 0)]).unwrap();
-        store.append(&key, 0, &SignedBlock::default()).unwrap();
+        store
+            .append(&key, 0, &proposal(SignedBlock::default()))
+            .unwrap();
         store.sync(&key).unwrap();
         store.set(&[(key, 2)]).unwrap();
         assert!(!dir.path().join(hex(&key)).exists());
-        store.append(&key, 0, &SignedBlock::default()).unwrap();
+        store
+            .append(&key, 0, &proposal(SignedBlock::default()))
+            .unwrap();
         store.set(&[]).unwrap();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
@@ -334,11 +393,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let key = [3; 32];
         let (mut store, _) = Blocks::open(dir.path(), &[(key, 0)]).unwrap();
-        store.append(&key, 0, &SignedBlock::default()).unwrap();
+        store
+            .append(&key, 0, &proposal(SignedBlock::default()))
+            .unwrap();
         store.sync(&key).unwrap();
         store.set(&[(key, 2), (key, 0)]).unwrap();
-        store.append(&key, 0, &SignedBlock::default()).unwrap();
-        store.append(&key, 1, &SignedBlock::default()).unwrap();
+        store
+            .append(&key, 0, &proposal(SignedBlock::default()))
+            .unwrap();
+        store
+            .append(&key, 1, &proposal(SignedBlock::default()))
+            .unwrap();
         store.sync(&key).unwrap();
         drop(store);
         let (mut store, held) = Blocks::open(dir.path(), &[(key, 2), (key, 0)]).unwrap();
@@ -362,5 +427,42 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(left, [lane_dir(&key, 5)]);
+    }
+
+    #[test]
+    fn lane_records_preserve_classical_bytes_and_round_trip_later_headers() {
+        let signed = SignedBlock {
+            msg: Some(Block {
+                header: Some(BlockHeader {
+                    block_number: Some(2),
+                    ..Default::default()
+                }),
+                payload: Some(Default::default()),
+            }),
+            sig: Some(Signature::default()),
+        };
+        let classical = proposal(signed.clone());
+        assert_eq!(
+            LaneRecord::from(&classical).encode_to_vec(),
+            signed.encode_to_vec()
+        );
+
+        let batch = giga::LaneProposal {
+            lane_proposal: Some(signed),
+            later: vec![BlockHeader {
+                block_number: Some(3),
+                ..Default::default()
+            }],
+        };
+        let encoded = LaneRecord::from(&batch).encode_to_vec();
+        let restored = LaneRecord::decode(&encoded[..]).unwrap();
+        assert_eq!(giga::LaneProposal::from(restored), batch);
+    }
+
+    fn proposal(block: SignedBlock) -> giga::LaneProposal {
+        giga::LaneProposal {
+            lane_proposal: Some(block),
+            later: Vec::new(),
+        }
     }
 }

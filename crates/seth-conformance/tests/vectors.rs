@@ -1030,6 +1030,7 @@ fn encode(name: &str, v: &Value) -> Built<Vec<u8>> {
         .encode_to_vec(),
         "p2p.giga.LaneProposal" => giga::LaneProposal {
             lane_proposal: opt(v, "lane_proposal_v3", signed_block)?,
+            later: Vec::new(),
         }
         .encode_to_vec(),
         "p2p.giga.AppVote" => giga::AppVote {

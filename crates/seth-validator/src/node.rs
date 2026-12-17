@@ -18,7 +18,7 @@ use prost::Message;
 use seth_p2p::autobahn::{
     self, AppProposal, AppQc, Block, BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg,
     FullCommitQc, Hash, LaneBlockPos, LaneId, LaneQc, PublicKey, RoadBlockHeader, Signature,
-    SignedAppVote, SignedBlock, SignedTipVote, Timestamp,
+    SignedAppVote, SignedTipVote, Timestamp,
 };
 use seth_p2p::follow::Epochs;
 use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
@@ -27,7 +27,7 @@ use seth_p2p::serve::{self, Routed, Votes};
 use seth_p2p::verify::{
     app_vote_signer, block_header_hash, lane_range, lane_vote_signer, last_lane_qc,
     tip_vote_signer, verify_app_qc, verify_block, verify_commit_qc, verify_full_commit_qc,
-    verify_lane_qc, verify_lane_vote, Committee, Epoch, LaneLimits, View,
+    verify_lane_qc, verify_lane_vote, Committee, Epoch, LaneLimits, View, MAX_LANE_BATCH,
 };
 use seth_p2p::{ed25519, hot, serve::Validator};
 use seth_wal::{Log, Syncer};
@@ -418,7 +418,7 @@ struct State {
     anchor: u64,
     /// The first road after the epoch of `anchor`.
     anchor_next: u64,
-    /// The own lane block written but not yet synced, which is not served.
+    /// The first own lane block written but not yet synced, so none at or after it are served.
     unsynced: Option<u64>,
     /// Per peer lane, ends when the last block written to it is synced. A sync
     /// waits for the one before it, so a failed sync fails the next.
@@ -1681,33 +1681,34 @@ impl Node {
         Ok(())
     }
 
-    /// Writes the held `block` to disk, returning its header and what syncs
+    /// Writes the held `proposal` to disk, returning its header and what syncs
     /// it. Both run without the state lock, before `voted` is called.
     fn append_lane_block(
         &self,
         blocks: &mut Blocks,
         lane: &[u8; 32],
-        block: &SignedBlock,
+        proposal: &LaneProposal,
     ) -> Result<(BlockHeader, Syncer)> {
         if blocks.rolls_next(lane) {
             self.persister.at(Point::LaneRoll)?;
         }
         self.persister.at(Point::LaneAppend)?;
-        let header = block
-            .msg
+        let header = proposal
+            .lane_proposal
             .as_ref()
+            .and_then(|b| b.msg.as_ref())
             .and_then(|b| b.header.clone())
             .unwrap_or_default();
         let lane = lane_of(&header).ok_or_else(|| other("block without a lane"))?;
         let n = header.block_number.unwrap_or_default();
-        blocks.append(&lane, n, block)?;
+        blocks.append(&lane, n, proposal)?;
         let sync = blocks
             .syncer(&lane)
             .expect("the lane's log was appended to");
         Ok((header, sync))
     }
 
-    /// Syncs a written block to disk on a blocking thread.
+    /// Syncs written blocks to disk on a blocking thread.
     async fn sync(sync: Syncer) -> Result<()> {
         tokio::task::spawn_blocking(move || sync.sync())
             .await
@@ -1744,15 +1745,17 @@ impl Node {
             .send_if_modified(|was| std::mem::replace(was, view) != view);
     }
 
-    /// Votes for a written block once it is synced to disk.
-    async fn sync_and_vote(&self, (header, sync): (BlockHeader, Syncer)) -> Result<()> {
+    /// Votes for written blocks once they are synced to disk.
+    async fn sync_and_vote(&self, (headers, sync): (Vec<BlockHeader>, Syncer)) -> Result<()> {
         self.persister.at(Point::LaneSync)?;
         Self::sync(sync).await?;
         let mut st = self.lock();
-        if lane_of(&header) == Some(self.key) {
+        if headers.first().and_then(lane_of) == Some(self.key) {
             st.unsynced = None;
         }
-        self.voted(&mut st, &header);
+        for header in &headers {
+            self.voted(&mut st, header);
+        }
         Ok(())
     }
 
@@ -1825,7 +1828,7 @@ impl Node {
         &self,
         ticked: bool,
         available_since: &mut Option<Instant>,
-    ) -> Result<Option<(BlockHeader, Syncer)>> {
+    ) -> Result<Option<(Vec<BlockHeader>, Syncer)>> {
         let mut guard = self.lock();
         let st = &mut *guard;
         if !ticked {
@@ -1841,7 +1844,8 @@ impl Node {
         }
         // Time waiting for lane capacity does not fill a partial block.
         let since = available_since.get_or_insert_with(Instant::now);
-        let payload = self.lock_mempool().seal_ready(
+        let mut mempool = self.lock_mempool();
+        let payload = mempool.seal_ready(
             since.elapsed() >= st.pace.interval,
             st.tally.limits.buffer(),
         );
@@ -1849,16 +1853,60 @@ impl Node {
             return Ok(None);
         };
         *available_since = Some(Instant::now());
-        let block = st.lanes.produce(payload).map_err(other)?;
-        let header = block.msg.as_ref().and_then(|b| b.header.as_ref());
-        let n = header.and_then(|h| h.block_number).unwrap_or_default();
-        st.unsynced = Some(n);
-        st.produced.push_back((n, Instant::now()));
+        let mut payloads = vec![payload];
+        if hot::enabled() {
+            let max = MAX_LANE_BATCH.min(usize::try_from(st.lanes.room()).unwrap_or(usize::MAX));
+            while payloads.len() < max {
+                let Some(payload) = mempool.seal_ready(false, st.tally.limits.buffer()) else {
+                    break;
+                };
+                payloads.push(payload);
+            }
+        }
+        drop(mempool);
+
+        let signed = st.lanes.produce(payloads).map_err(other)?;
+        let headers = signed
+            .iter()
+            .map(|b| {
+                b.msg
+                    .as_ref()
+                    .and_then(|b| b.header.clone())
+                    .ok_or_else(|| other("produced lane block without a header"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let proposals = headers
+            .iter()
+            .map(|h| {
+                let n = h
+                    .block_number
+                    .ok_or_else(|| other("produced lane block without a number"))?;
+                st.lanes
+                    .proposal(&self.key, n)
+                    .cloned()
+                    .ok_or_else(|| other("produced lane proposal is not held"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let first = headers
+            .first()
+            .and_then(|h| h.block_number)
+            .ok_or_else(|| other("produced lane block without a number"))?;
+        st.unsynced = Some(first);
+        for header in &headers {
+            st.produced
+                .push_back((header.block_number.unwrap_or_default(), Instant::now()));
+        }
         let mut blocks = self.lock_blocks();
         drop(guard);
-        let written = self.append_lane_block(&mut blocks, &self.key, &block)?;
-        Stats::bump(&self.stats.lane_blocks);
-        Ok(Some(written))
+        let mut sync = None;
+        for proposal in &proposals {
+            sync = Some(self.append_lane_block(&mut blocks, &self.key, proposal)?.1);
+        }
+        for _ in &headers {
+            Stats::bump(&self.stats.lane_blocks);
+        }
+        Stats::bump(&self.stats.lane_signatures);
+        Ok(Some((headers, sync.expect("a produced batch is nonempty"))))
     }
 
     /// Build a proposal from the lane certificates available under the state lock.
@@ -2402,9 +2450,7 @@ impl Node {
             let first = self.lock().lanes.next(&peer).unwrap_or_default();
             let s = giga::stream_lane_proposals(mux, lane.clone(), first).await?;
             while let Ok(m) = s.recv_msg::<LaneProposal>().await {
-                if let Some(block) = m.lane_proposal {
-                    self.take_block(block).await?;
-                }
+                self.take_block(m).await?;
             }
             loop {
                 let mut changed = self.changed.subscribe();
@@ -2418,8 +2464,8 @@ impl Node {
 
     /// Holds a peer's lane block once the blocks before it are held. Its sync
     /// and vote run on their own task, which a dropped peer stream cannot cancel.
-    async fn take_block(self: &Arc<Self>, block: SignedBlock) -> Result<()> {
-        let checked = Lanes::check(block).map_err(|e| {
+    async fn take_block(self: &Arc<Self>, proposal: LaneProposal) -> Result<()> {
+        let checked = Lanes::check(proposal).map_err(|e| {
             if !e.is_bad_signature() {
                 return other(e);
             }
@@ -2443,9 +2489,9 @@ impl Node {
                         // The lane has advanced. Only reopening its log can
                         // establish which blocks survived a failed write.
                         let written = self
-                            .append_lane_block(&mut blocks, &lane, checked.block())
+                            .append_lane_block(&mut blocks, &lane, checked.proposal())
                             .inspect_err(|e| self.persister.fail(e))?;
-                        Some((written, before, done))
+                        Some(((vec![written.0], written.1), before, done))
                     }
                     Pushed::Dropped => return Ok(()),
                     Pushed::Later => None,
@@ -2484,7 +2530,7 @@ impl Drop for Node {
 }
 
 impl Validator for Node {
-    async fn lane_proposal(&self, lane: &LaneId, number: u64) -> Result<Option<SignedBlock>> {
+    async fn lane_proposal(&self, lane: &LaneId, number: u64) -> Result<Option<LaneProposal>> {
         let joined = self
             .lock()
             .epoch
@@ -2499,9 +2545,9 @@ impl Validator for Node {
             {
                 own.borrow_and_update();
                 let st = self.lock();
-                if st.unsynced != Some(number) {
-                    if let Some(b) = st.lanes.block(&self.key, number) {
-                        return Ok(Some(b.clone()));
+                if st.unsynced.is_none_or(|u| number < u) {
+                    if let Some(proposal) = st.lanes.proposal(&self.key, number) {
+                        return Ok(Some(proposal.clone()));
                     }
                     if st.lanes.next(&self.key).is_some_and(|n| number < n) {
                         return Ok(None);

@@ -59,6 +59,8 @@ impl Drop for Up {
 pub struct Stats {
     /// Blocks produced on this member's own lane.
     pub lane_blocks: AtomicU64,
+    /// Signatures produced over this member's lane blocks.
+    pub lane_signatures: AtomicU64,
     /// Own lane blocks that a CommitQC has finalised.
     pub lane_blocks_final: AtomicU64,
     /// Time from producing each finalised own lane block to its CommitQC.

@@ -8,8 +8,8 @@ use std::io::Result;
 use prost::Message;
 
 use crate::autobahn::{
-    Block, GetBlockReq, GetBlockResp, LaneBlockPos, LaneId, LaneQc, SignedAppVote, SignedBlock,
-    SignedLaneVote, SignedTipVote, StreamQcsReq,
+    Block, BlockHeader, GetBlockReq, GetBlockResp, LaneBlockPos, LaneId, LaneQc, SignedAppVote,
+    SignedBlock, SignedLaneVote, SignedTipVote, StreamQcsReq,
 };
 use crate::mux::{Config, Kind, KindConfig, Mux, Stream};
 
@@ -171,6 +171,10 @@ pub struct StreamLaneProposalsReq {
 pub struct LaneProposal {
     #[prost(message, optional, tag = "3")]
     pub lane_proposal: Option<SignedBlock>,
+    /// Headers of the blocks after this one under the same post-quantum signature, in order.
+    /// Empty for a classical proposal and for the batch's final block.
+    #[prost(message, repeated, tag = "101")]
+    pub later: Vec<BlockHeader>,
 }
 
 /// A member's vote that a lane block is available, or the LaneQC a lane's

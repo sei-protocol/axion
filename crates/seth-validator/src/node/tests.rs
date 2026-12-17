@@ -600,7 +600,11 @@ async fn a_lane_proposal_waiter_wakes_for_the_next_block() {
         .unwrap()
         .unwrap()
         .expect("the block is served");
-    let header = block.msg.and_then(|b| b.header).unwrap();
+    let header = block
+        .lane_proposal
+        .and_then(|b| b.msg)
+        .and_then(|b| b.header)
+        .unwrap();
     assert_eq!(header.block_number, Some(0));
 }
 
@@ -1499,11 +1503,18 @@ async fn commit_qcs_and_blocks_whose_signatures_fail_are_refused() {
 
     let block = peer_block(&peer);
     let mut unsigned = block.clone();
-    unsigned.sig = None;
+    unsigned.lane_proposal.as_mut().unwrap().sig = None;
     let r = n.take_block(unsigned).await;
     assert!(r.is_err() && !refused(&r));
     let mut forged = block;
-    forged.sig.as_mut().unwrap().sig = Some(vec![0; 64]);
+    forged
+        .lane_proposal
+        .as_mut()
+        .unwrap()
+        .sig
+        .as_mut()
+        .unwrap()
+        .sig = Some(vec![0; 64]);
     assert!(refused(&n.take_block(forged).await));
 
     let (classes, _) = bad_signatures(&n);
@@ -1630,10 +1641,17 @@ async fn votes_count_in_their_epoch_and_are_recast_in_the_next() {
     assert_eq!(msg.and_then(|m| m.epoch_index), Some(index + 1));
 }
 
-fn peer_block(peer: &Node) -> SignedBlock {
+fn peer_block(peer: &Node) -> LaneProposal {
     let mut st = peer.lock();
     let payload = peer.lock_mempool().seal(SystemTime::now());
-    st.lanes.produce(payload).unwrap()
+    let block = st.lanes.produce(vec![payload]).unwrap().remove(0);
+    let number = block
+        .msg
+        .as_ref()
+        .and_then(|b| b.header.as_ref())
+        .and_then(|h| h.block_number)
+        .unwrap();
+    st.lanes.proposal(&peer.key, number).unwrap().clone()
 }
 
 #[tokio::test]
@@ -1702,7 +1720,16 @@ async fn a_failed_peer_append_stops_the_member_until_it_reopens_the_lane() {
 
     let n = net.open(0);
     assert_eq!(n.lock().lanes.next(&peer.key), Some(0));
-    let header = block.msg.as_ref().unwrap().header.clone().unwrap();
+    let header = block
+        .lane_proposal
+        .as_ref()
+        .unwrap()
+        .msg
+        .as_ref()
+        .unwrap()
+        .header
+        .clone()
+        .unwrap();
     let mut sent = n.lane_votes.subscribe();
     n.take_block(block).await.unwrap();
     let (vote, _) = tokio::time::timeout(Duration::from_secs(10), sent.recv())
@@ -2106,7 +2133,10 @@ fn a_member_restarted_after_an_empty_commit_chains_to_its_last_block() {
         let n = net.open(0);
         let mut st = n.lock();
         let payload = n.lock_mempool().seal(SystemTime::now());
-        let block = st.lanes.produce(payload).map(|b| b.msg.unwrap());
+        let block = st
+            .lanes
+            .produce(vec![payload])
+            .map(|mut b| b.remove(0).msg.unwrap());
         block.map(|b| b.header.unwrap().parent_hash.unwrap())
     };
     let (full, empty) = (qc(1, 0, 3, [7; 32]), qc(2, 3, 3, [0; 32]));
@@ -2409,13 +2439,14 @@ async fn a_member_restarted_mid_epoch_serves_a_lane_the_epoch_dropped() {
     let mut hashes = Vec::new();
     for n in 0..3 {
         let payload = Mempool::new(net.config(0).limits, 1).seal(SystemTime::now());
-        let block = lane.produce(payload).unwrap();
+        let block = lane.produce(vec![payload]).unwrap().remove(0);
+        let proposal = lane.proposal(&gone, n).unwrap().clone();
         let header = block.msg.as_ref().and_then(|b| b.header.as_ref()).unwrap();
         hashes.push(block_header_hash(header).unwrap());
         if n == 0 {
             blocks.prune(&gone, 1, Some(hashes[0])).unwrap();
         } else {
-            blocks.append(&gone, n, &block).unwrap();
+            blocks.append(&gone, n, &proposal).unwrap();
         }
     }
     blocks.sync(&gone).unwrap();
@@ -2479,11 +2510,12 @@ async fn a_reopened_lane_keeps_a_log_that_starts_past_its_unserved_road() {
     let mut hashes = Vec::new();
     for n in 0..4 {
         let payload = Mempool::new(net.config(0).limits, 1).seal(SystemTime::now());
-        let block = lane.produce(payload).unwrap();
+        let block = lane.produce(vec![payload]).unwrap().remove(0);
+        let proposal = lane.proposal(&peer, n).unwrap().clone();
         let header = block.msg.as_ref().and_then(|b| b.header.as_ref()).unwrap();
         hashes.push(block_header_hash(header).unwrap());
         if n >= 2 {
-            blocks.append(&peer, n, &block).unwrap();
+            blocks.append(&peer, n, &proposal).unwrap();
         }
     }
     blocks.sync(&peer).unwrap();

@@ -12,7 +12,9 @@ use seth_p2p::autobahn::{
 use seth_p2p::ed25519;
 use seth_p2p::giga;
 use seth_p2p::hot;
-use seth_p2p::verify::{block_header_hash, lane_vote_hash, verify_block};
+use seth_p2p::verify::{
+    block_header_hash, lane_batch_hash, lane_vote_hash, verify_block, MAX_LANE_BATCH,
+};
 
 use crate::signature;
 
@@ -54,15 +56,22 @@ impl Error {
     }
 }
 
-/// A block that `Lanes::check` passed, with its header hash.
+/// A proposal that `Lanes::check` passed, with its header hash.
 pub struct Checked {
-    block: SignedBlock,
+    proposal: giga::LaneProposal,
     hash: Hash,
 }
 
 impl Checked {
     pub fn block(&self) -> &SignedBlock {
-        &self.block
+        self.proposal
+            .lane_proposal
+            .as_ref()
+            .expect("checked proposal has a block")
+    }
+
+    pub fn proposal(&self) -> &giga::LaneProposal {
+        &self.proposal
     }
 }
 
@@ -85,7 +94,7 @@ struct Lane {
     /// The header hash of the block at `first - 1`, zero at block 0, or none
     /// if it is unknown.
     parent_of_first: Option<Hash>,
-    blocks: VecDeque<(Hash, SignedBlock)>,
+    blocks: VecDeque<(Hash, giga::LaneProposal)>,
 }
 
 impl Lane {
@@ -176,21 +185,54 @@ impl Lanes {
     pub fn block(&self, validator: &[u8; 32], number: u64) -> Option<&SignedBlock> {
         let lane = self.lanes.get(validator)?;
         let i = number.checked_sub(lane.first)?;
-        lane.blocks.get(usize::try_from(i).ok()?).map(|(_, b)| b)
+        lane.blocks
+            .get(usize::try_from(i).ok()?)?
+            .1
+            .lane_proposal
+            .as_ref()
+    }
+
+    /// A held lane proposal, including the headers needed to verify its batch.
+    pub fn proposal(&self, validator: &[u8; 32], number: u64) -> Option<&giga::LaneProposal> {
+        let lane = self.lanes.get(validator)?;
+        let i = number.checked_sub(lane.first)?;
+        lane.blocks.get(usize::try_from(i).ok()?).map(|(_, p)| p)
+    }
+
+    /// The number of blocks this member can still hold on its own lane.
+    pub fn room(&self) -> u64 {
+        self.lanes.get(&self.key).map_or(0, |lane| {
+            if lane.parent().is_none() {
+                0
+            } else {
+                self.buffer.saturating_sub(lane.blocks.len() as u64)
+            }
+        })
     }
 
     /// Whether this member's lane can take another block: it has room, and
     /// the block's parent is known.
     pub fn has_capacity(&self) -> bool {
-        self.lanes
-            .get(&self.key)
-            .is_some_and(|l| (l.blocks.len() as u64) < self.buffer && l.parent().is_some())
+        self.room() > 0
     }
 
-    /// Signs `payload` as the next block on this member's own lane and holds it.
-    /// The caller must persist the block before sending it.
-    pub fn produce(&mut self, payload: Payload) -> Result<SignedBlock> {
-        let Some(lane) = self.lanes.get_mut(&self.key) else {
+    /// Signs payloads as consecutive blocks on this member's own lane and
+    /// holds them. Post-quantum blocks share one signature; classical mode
+    /// accepts exactly one payload. The caller must persist each proposal
+    /// before sending it.
+    pub fn produce(&mut self, payloads: Vec<Payload>) -> Result<Vec<SignedBlock>> {
+        if payloads.is_empty() {
+            return err("lane batch is empty");
+        }
+        if payloads.len() > 1 && !hot::enabled() {
+            return err("classical lane proposals cannot be batched");
+        }
+        if payloads.len() > MAX_LANE_BATCH {
+            return err("lane batch is too large");
+        }
+        let count =
+            u64::try_from(payloads.len()).map_err(|_| Error::new("lane batch is too large"))?;
+        let Some(lane) = self.lanes.get(&self.key) else {
             return err("this validator has no lane in the committee");
         };
         if lane.blocks.len() as u64 >= self.buffer {
@@ -199,40 +241,91 @@ impl Lanes {
         let Some(parent) = lane.parent() else {
             return err("the parent of this lane's next block is unknown");
         };
-        let header = BlockHeader {
-            block_number: Some(lane.next()),
-            parent_hash: Some(parent.to_vec()),
-            payload_hash: Some(seth_p2p::autobahn::hash(&payload).to_vec()),
-            lane_id: Some(lane.id.clone()),
+        if self.room() < count {
+            return err("lane full");
+        }
+
+        let first = lane.next();
+        let lane_id = lane.id.clone();
+        let mut previous = parent;
+        let mut blocks = Vec::with_capacity(payloads.len());
+        let mut headers = Vec::with_capacity(payloads.len());
+        let mut hashes = Vec::with_capacity(payloads.len());
+        for (index, payload) in payloads.into_iter().enumerate() {
+            let number = first
+                .checked_add(index as u64)
+                .ok_or_else(|| Error::new("lane block number overflow"))?;
+            let header = BlockHeader {
+                block_number: Some(number),
+                parent_hash: Some(previous.to_vec()),
+                payload_hash: Some(seth_p2p::autobahn::hash(&payload).to_vec()),
+                lane_id: Some(lane_id.clone()),
+            };
+            let hash = block_header_hash(&header).map_err(|e| Error::new(e.to_string()))?;
+            let block = Block {
+                header: Some(header.clone()),
+                payload: Some(payload),
+            };
+            verify_block(&block, &hash).map_err(|e| Error::new(e.to_string()))?;
+            previous = hash;
+            hashes.push(hash);
+            headers.push(header);
+            blocks.push(block);
+        }
+
+        let sig = if hot::enabled() {
+            let last = headers.last().expect("nonempty payloads");
+            signature(u64::MAX, &self.seed, &lane_batch_hash(last))
+        } else {
+            signature(
+                u64::MAX,
+                &self.seed,
+                &msg_hash(
+                    MsgKind::LaneProposal,
+                    blocks.first().expect("nonempty payloads"),
+                ),
+            )
         };
-        let hash = block_header_hash(&header).map_err(|e| Error::new(e.to_string()))?;
-        let block = Block {
-            header: Some(header),
-            payload: Some(payload),
-        };
-        verify_block(&block, &hash).map_err(|e| Error::new(e.to_string()))?;
-        let sig = signature(
-            u64::MAX,
-            &self.seed,
-            &msg_hash(MsgKind::LaneProposal, &block),
-        );
-        let signed = SignedBlock {
-            msg: Some(block),
-            sig,
-        };
-        lane.blocks.push_back((hash, signed.clone()));
+        let signed: Vec<_> = blocks
+            .into_iter()
+            .map(|msg| SignedBlock {
+                msg: Some(msg),
+                sig: sig.clone(),
+            })
+            .collect();
+        let lane = self.lanes.get_mut(&self.key).expect("lane checked above");
+        for i in 0..signed.len() {
+            let proposal = giga::LaneProposal {
+                lane_proposal: Some(signed[i].clone()),
+                later: if hot::enabled() {
+                    headers[i + 1..].to_vec()
+                } else {
+                    Vec::new()
+                },
+            };
+            lane.blocks.push_back((hashes[i], proposal));
+        }
         Ok(signed)
     }
 
-    /// Takes a block a lane's validator sent. An invalid block, or one signed by
+    /// Takes a lane proposal a validator sent. An invalid block, or one signed by
     /// anyone but its lane's validator, is an error and its sender misbehaved.
-    pub fn push(&mut self, signed: SignedBlock) -> Result<Pushed> {
-        self.push_checked(&Self::check(signed)?)
+    pub fn push(&mut self, proposal: giga::LaneProposal) -> Result<Pushed> {
+        self.push_checked(&Self::check(proposal)?)
     }
 
-    /// Checks a block a lane's validator sent, as `push` does, for
+    /// Checks a lane proposal a validator sent, as `push` does, for
     /// `push_checked`.
-    pub fn check(signed: SignedBlock) -> Result<Checked> {
+    pub fn check(proposal: giga::LaneProposal) -> Result<Checked> {
+        if !hot::enabled() && !proposal.later.is_empty() {
+            return err("classical lane proposal has later headers");
+        }
+        if hot::enabled() && proposal.later.len() >= MAX_LANE_BATCH {
+            return err("lane proposal has too many later headers");
+        }
+        let Some(signed) = &proposal.lane_proposal else {
+            return err("lane proposal without a block or signature");
+        };
         let (Some(block), Some(sig)) = (&signed.msg, &signed.sig) else {
             return err("lane proposal without a block or signature");
         };
@@ -249,29 +342,50 @@ impl Lanes {
         }
         let hash = block_header_hash(header).map_err(|e| Error::new(e.to_string()))?;
         verify_block(block, &hash).map_err(|e| Error::new(e.to_string()))?;
+
+        let signed_hash = if hot::enabled() {
+            let mut previous = header;
+            for later in &proposal.later {
+                if later.lane_id.as_ref() != Some(id) {
+                    return err("lane batch changes lanes");
+                }
+                let number = previous
+                    .block_number
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or_else(|| Error::new("lane batch block number overflow"))?;
+                if later.block_number != Some(number) {
+                    return err("lane batch block numbers are not consecutive");
+                }
+                let parent = block_header_hash(previous).map_err(|e| Error::new(e.to_string()))?;
+                if later.parent_hash.as_deref() != Some(&parent[..]) {
+                    return err("lane batch has a wrong parent");
+                }
+                previous = later;
+            }
+            lane_batch_hash(proposal.later.last().unwrap_or(header))
+        } else {
+            msg_hash(MsgKind::LaneProposal, block)
+        };
         let Some(sig) = sig.sig.as_deref() else {
             return err("malformed lane proposal signature");
         };
-        if !hot::verify(
-            u64::MAX,
-            &validator,
-            &msg_hash(MsgKind::LaneProposal, block),
-            sig,
-        ) {
+        if !hot::verify(u64::MAX, &validator, &signed_hash, sig) {
             return Err(Error {
                 msg: "bad lane proposal signature".into(),
                 bad_signature: true,
             });
         }
-        Ok(Checked {
-            block: signed,
-            hash,
-        })
+        Ok(Checked { proposal, hash })
     }
 
     /// Takes a block that `check` passed.
     pub fn push_checked(&mut self, checked: &Checked) -> Result<Pushed> {
-        let header = checked.block.msg.as_ref().and_then(|b| b.header.as_ref());
+        let header = checked
+            .proposal
+            .lane_proposal
+            .as_ref()
+            .and_then(|b| b.msg.as_ref())
+            .and_then(|b| b.header.as_ref());
         let Some((header, id)) = header.and_then(|h| Some((h, h.lane_id.as_ref()?))) else {
             return err("block without a lane");
         };
@@ -298,7 +412,8 @@ impl Lanes {
         {
             return Ok(Pushed::Dropped);
         }
-        lane.blocks.push_back((checked.hash, checked.block.clone()));
+        lane.blocks
+            .push_back((checked.hash, checked.proposal.clone()));
         Ok(Pushed::Added)
     }
 
@@ -386,22 +501,28 @@ mod tests {
         let mut producer = Lanes::new(a, lanes()).unwrap();
         let mut peer = Lanes::new(b, lanes()).unwrap();
         let blocks: Vec<_> = (0..3)
-            .map(|i| producer.produce(payload(i)).unwrap())
+            .map(|i| producer.produce(vec![payload(i)]).unwrap().remove(0))
             .collect();
         let key = ed25519::public(&a);
+        let proposal = |n| producer.proposal(&key, n).unwrap().clone();
 
-        assert_eq!(peer.push(blocks[1].clone()).unwrap(), Pushed::Later);
-        assert_eq!(peer.push(blocks[0].clone()).unwrap(), Pushed::Added);
-        assert_eq!(peer.push(blocks[0].clone()).unwrap(), Pushed::Dropped);
-        assert_eq!(peer.push(blocks[1].clone()).unwrap(), Pushed::Added);
+        assert_eq!(peer.push(proposal(1)).unwrap(), Pushed::Later);
+        assert_eq!(peer.push(proposal(0)).unwrap(), Pushed::Added);
+        assert_eq!(peer.push(proposal(0)).unwrap(), Pushed::Dropped);
+        assert_eq!(peer.push(proposal(1)).unwrap(), Pushed::Added);
         assert_eq!(peer.block(&key, 1), Some(&blocks[1]));
 
         let mut forged = blocks[2].clone();
         forged.msg.as_mut().unwrap().payload = Some(payload(9));
-        assert!(peer.push(forged).is_err());
+        assert!(peer
+            .push(giga::LaneProposal {
+                lane_proposal: Some(forged),
+                later: Vec::new(),
+            })
+            .is_err());
 
         let mut stolen = Lanes::new(b, lanes()).unwrap();
-        let mut theirs = stolen.produce(payload(0)).unwrap();
+        let mut theirs = stolen.produce(vec![payload(0)]).unwrap().remove(0);
         theirs
             .msg
             .as_mut()
@@ -410,11 +531,16 @@ mod tests {
             .as_mut()
             .unwrap()
             .lane_id = Some(id(&a));
-        assert!(peer.push(theirs).is_err());
+        assert!(peer
+            .push(giga::LaneProposal {
+                lane_proposal: Some(theirs),
+                later: Vec::new(),
+            })
+            .is_err());
 
         peer.prune(&key, 2, Some([7; 32]));
         assert_eq!(peer.block(&key, 1), None);
-        assert_eq!(peer.push(blocks[2].clone()).unwrap(), Pushed::Added);
+        assert_eq!(peer.push(proposal(2)).unwrap(), Pushed::Added);
 
         let header = blocks[2].msg.as_ref().unwrap().header.as_ref().unwrap();
         let vote = peer.vote(header, 0).lane_vote.unwrap();
@@ -434,17 +560,17 @@ mod tests {
         let mut lanes = Lanes::new(a, [(id(&a), 0)]).unwrap();
         lanes.set_buffer(3);
         for i in 0..3 {
-            lanes.produce(payload(i as u8)).unwrap();
+            lanes.produce(vec![payload(i as u8)]).unwrap();
         }
         assert!(!lanes.has_capacity());
-        assert!(lanes.produce(payload(0)).is_err());
+        assert!(lanes.produce(vec![payload(0)]).is_err());
         let tip = *lanes.lanes[&ed25519::public(&a)]
             .blocks
             .back()
             .map(|(h, _)| h)
             .unwrap();
         lanes.prune(&ed25519::public(&a), 1, None);
-        let next = lanes.produce(payload(0)).unwrap();
+        let next = lanes.produce(vec![payload(0)]).unwrap().remove(0);
         let header = next.msg.unwrap().header.unwrap();
         assert_eq!(header.block_number, Some(3));
         assert_eq!(header.parent_hash, Some(tip.to_vec()));
@@ -455,7 +581,7 @@ mod tests {
         let seed = [1; 32];
         let mut lanes = Lanes::new(seed, [(id(&seed), 5)]).unwrap();
         lanes.prune(&ed25519::public(&seed), 5, Some([7; 32]));
-        let b = lanes.produce(payload(1)).unwrap();
+        let b = lanes.produce(vec![payload(1)]).unwrap().remove(0);
         let header = b.msg.unwrap().header.unwrap();
         assert_eq!(header.block_number, Some(5));
         assert_eq!(header.parent_hash, Some(vec![7; 32]));
@@ -467,7 +593,7 @@ mod tests {
         let key = ed25519::public(&seed);
         let mut lanes = Lanes::new(seed, [(id(&seed), 0)]).unwrap();
         let parent = |lanes: &mut Lanes| {
-            let b = lanes.produce(payload(1))?.msg.unwrap();
+            let b = lanes.produce(vec![payload(1)])?.remove(0).msg.unwrap();
             Ok::<_, Error>(b.header.unwrap().parent_hash.unwrap())
         };
         assert_eq!(parent(&mut lanes).unwrap(), [0; 32]);
@@ -477,6 +603,27 @@ mod tests {
         lanes.prune(&key, 5, None);
         assert!(!lanes.has_capacity());
         assert!(parent(&mut lanes).is_err());
+    }
+
+    #[test]
+    fn classical_production_rejects_multiple_payloads() {
+        let seed = [1; 32];
+        let mut lanes = Lanes::new(seed, [(id(&seed), 0)]).unwrap();
+        assert!(lanes.produce(vec![payload(1), payload(2)]).is_err());
+    }
+
+    #[test]
+    fn classical_proposals_reject_later_headers() {
+        let seed = [1; 32];
+        let mut lanes = Lanes::new(seed, [(id(&seed), 0)]).unwrap();
+        let block = lanes.produce(vec![payload(1)]).unwrap().remove(0);
+        let mut proposal = giga::LaneProposal {
+            lane_proposal: Some(block),
+            later: Vec::new(),
+        };
+        proposal.later.push(BlockHeader::default());
+        let error = Lanes::check(proposal).err().unwrap();
+        assert!(!error.is_bad_signature());
     }
 
     /// Signs sei-chain's lane vote vector byte for byte.

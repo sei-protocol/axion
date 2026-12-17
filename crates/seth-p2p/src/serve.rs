@@ -14,7 +14,7 @@ use tokio::task::JoinSet;
 
 use crate::autobahn::{
     AppQc, Block, CommitQc, ConsensusMsg, FullCommitQc, GetBlockReq, GetBlockResp, LaneBlockPos,
-    LaneId, SignedAppVote, SignedBlock, StreamQcsReq,
+    LaneId, SignedAppVote, StreamQcsReq,
 };
 use crate::giga::{
     AppVote, Empty, LaneProposal, LaneVote, PingReq, PingResp, Rpc, StreamLaneProposalsReq,
@@ -160,7 +160,7 @@ pub trait Validator: Data {
         &self,
         lane: &LaneId,
         number: u64,
-    ) -> impl Future<Output = Result<Option<SignedBlock>>> + Send;
+    ) -> impl Future<Output = Result<Option<LaneProposal>>> + Send;
 
     /// The lane votes and LaneQCs this validator holds for its peers, and
     /// those it signs or forms from now on.
@@ -214,13 +214,10 @@ async fn lane_proposals<V: Validator>(s: Stream, v: Arc<V>) -> Result<()> {
         .lane_id
         .ok_or_else(|| invalid("StreamLaneProposalsReq without a lane"))?;
     for number in req.first_block_number.. {
-        let Some(block) = v.lane_proposal(&lane, number).await? else {
+        let Some(proposal) = v.lane_proposal(&lane, number).await? else {
             break;
         };
-        s.send_msg(&LaneProposal {
-            lane_proposal: Some(block),
-        })
-        .await?;
+        s.send_msg(&proposal).await?;
     }
     s.close();
     Ok(())
@@ -289,7 +286,9 @@ fn invalid(msg: &str) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::autobahn::{AppProposal, CommitQc, CommitVote, Consensus, Payload, RoadBlockHeader};
+    use crate::autobahn::{
+        AppProposal, CommitQc, CommitVote, Consensus, Payload, RoadBlockHeader, SignedBlock,
+    };
     use crate::giga::{
         client_config, get_block, server_config, stream_app_qcs, stream_full_commit_qcs,
         tests::pair,
@@ -359,8 +358,11 @@ mod tests {
     }
 
     impl Validator for Member {
-        async fn lane_proposal(&self, _: &LaneId, number: u64) -> Result<Option<SignedBlock>> {
-            Ok((number < 3).then(SignedBlock::default))
+        async fn lane_proposal(&self, _: &LaneId, number: u64) -> Result<Option<LaneProposal>> {
+            Ok((number < 3).then(|| LaneProposal {
+                lane_proposal: Some(SignedBlock::default()),
+                later: Vec::new(),
+            }))
         }
 
         fn lane_votes(&self) -> Votes<Routed> {

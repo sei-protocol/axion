@@ -217,6 +217,9 @@ impl Shards {
 impl Shard {
     fn apply(&mut self, changes: Vec<RowChange>, based: bool) {
         for (key, old, new) in changes {
+            if old.is_none() && new.is_none() {
+                continue;
+            }
             if based {
                 if new.is_none() {
                     if old.is_some() && !self.fresh.remove(&key) {

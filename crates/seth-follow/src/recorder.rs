@@ -238,7 +238,7 @@ impl Drop for Recorder {
 }
 
 /// Fails recording when a thread ends without being stopped, as on a
-/// panic, so `push` and `flush` return an error instead of waiting on it.
+/// panic, so `push` and `wait_recorded` return an error instead of waiting on it.
 /// The writer's also tells the indexer that no more roads come.
 struct Ended<'a> {
     shared: &'a Shared,
@@ -771,7 +771,7 @@ mod tests {
         assert!(*history.index_syncs.lock().unwrap() > synced);
     }
 
-    /// A flush waits for the roads to be recorded, not indexed, as a save
+    /// `wait_recorded` waits for roads to be recorded, not indexed; a save
     /// needs only the roads.
     #[test]
     fn flushes_without_waiting_for_the_index() {

@@ -117,6 +117,34 @@ fn deletes_only_the_base_rows_it_must() {
 }
 
 #[test]
+fn deleting_an_absent_row_does_not_create_a_tombstone() {
+    let write = |addr: u8, value| flat::Write {
+        key: balance_key(&[addr; 20]).to_vec(),
+        value,
+    };
+    let mut base = FlatState::new();
+    base.apply(1, &[write(1, Some(vec![1; 32]))]).unwrap();
+    let mut state = FlatState::over(Arc::new(base.entries()), base.lattice().clone()).unwrap();
+
+    state.apply(2, &[write(2, None)]).unwrap();
+    assert_eq!(state.changes().count(), 0);
+    assert_eq!(state.checksum(), base.checksum());
+
+    state.apply(3, &[write(1, None)]).unwrap();
+    let checksum = state.checksum();
+    state.apply(4, &[write(1, None), write(2, None)]).unwrap();
+    let key = flat::physical_key("evm", &balance_key(&[1; 20])).1;
+    assert_eq!(
+        state.changes().collect::<Vec<_>>(),
+        [(key.as_slice(), None)]
+    );
+    assert_eq!(state.checksum(), checksum);
+    let layer = state.freeze();
+    assert!(layer.get(&key).unwrap().is_none());
+    assert!(layer.prefixed(b"evm/").unwrap().is_empty());
+}
+
+#[test]
 fn rows_over_a_base_match_rows_without_one() {
     let key = |addr: u8| flat::physical_key("evm", &balance_key(&[addr; 20])).1;
     let write = |addr: u8, value: Option<u8>| flat::Write {

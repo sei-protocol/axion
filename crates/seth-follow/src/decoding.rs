@@ -1,15 +1,38 @@
+//! Turns verified roads into ordered, decoded blocks using bounded queues.
+//! Read-ahead clones saved rows under their lock, then reads without it;
+//! snapshot proofs are handed off under the chain write lock.
+
+use std::collections::VecDeque;
+use std::io::{Error, ErrorKind, Result};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use rayon::ThreadPool;
+use seth_executor::Rows;
+use seth_giga::block::{prevrandao, unix_nanos, Block, Decoded, Network};
+use seth_p2p::follow::{Epochs, Follower, RoadBlock};
+use seth_rpc::Rpc;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::admission::Senders;
+use crate::chain::Chain;
+use crate::failure::invalid;
+use crate::metrics::{Metrics, METRICS};
+use crate::pools::decode_apart;
+
 /// How long a peer may go without finalising a road before trying another.
-const STALL: Duration = Duration::from_secs(60);
+pub(super) const STALL: Duration = Duration::from_secs(60);
 
 /// Roads decoded ahead of the one executing.
-const DECODED_AHEAD: usize = 4;
+pub(super) const DECODED_AHEAD: usize = 4;
 
 /// Roads fetched and verified ahead of transaction decoding, so lane-block
 /// fetches overlap sender recovery on high-latency links.
 const FETCHED_AHEAD: usize = 4;
 
 /// The block a road orders, its lanes' transactions in order.
-fn road_block(road: RoadBlock) -> Result<Block> {
+pub(super) fn road_block(road: RoadBlock) -> Result<Block> {
     let index = road.road.index();
     let t = road.road.header.timestamp.as_ref();
     let (seconds, nanos) = t
@@ -39,7 +62,7 @@ fn road_block(road: RoadBlock) -> Result<Block> {
 }
 
 /// When each of a road's lane blocks was created, since the Unix epoch.
-fn lane_created(road: &RoadBlock) -> Vec<Duration> {
+pub(super) fn lane_created(road: &RoadBlock) -> Vec<Duration> {
     let created = |b: &seth_p2p::autobahn::Block| {
         let t = b.payload.as_ref()?.created_at.as_ref()?;
         Some(Duration::new(
@@ -51,17 +74,17 @@ fn lane_created(road: &RoadBlock) -> Vec<Duration> {
 }
 
 /// The FullCommitQC and lane blocks of a road, to prove a snapshot with.
-type Proving = (
+pub(super) type Proving = (
     seth_p2p::autobahn::FullCommitQc,
     Vec<seth_p2p::autobahn::Block>,
 );
 
 /// A decoded road, what proves it, and when its lane blocks were created.
-type Fetched = (Decoded, Option<Proving>, Vec<Duration>);
+pub(super) type Fetched = (Decoded, Option<Proving>, Vec<Duration>);
 
 /// Hands the producer of snapshots what proves `road`, if it came with it,
 /// and queues when its lane blocks were created for its execution.
-fn keep_proving(
+pub(super) fn keep_proving(
     rpc: &Rpc<Chain>,
     (road, proving, created): Fetched,
     executing: &mut VecDeque<Vec<Duration>>,
@@ -87,7 +110,7 @@ fn keep_proving(
 /// Fetches roads from `follower` and decodes their transactions ahead of
 /// execution, until `roads` closes or a road fails to arrive. Those of every
 /// `snapshot_every`th road come with what proves them.
-async fn decode_roads<E: Epochs + Send + Sync + 'static>(
+pub(super) async fn decode_roads<E: Epochs + Send + Sync + 'static>(
     mut follower: Follower<E>,
     network: Network,
     snapshot_every: Option<u64>,
@@ -108,6 +131,7 @@ async fn decode_roads<E: Epochs + Send + Sync + 'static>(
                 Ok(road) => road.and_then(|road| {
                     let index = road.road.index();
                     let span = tracing::debug_span!(
+                        target: "seth_follow",
                         "road",
                         stage = "decode",
                         road = index,
@@ -170,7 +194,7 @@ async fn decode_roads<E: Epochs + Send + Sync + 'static>(
 }
 
 /// Aborts a task when dropped.
-struct Aborting<T>(JoinHandle<T>);
+pub(super) struct Aborting<T>(pub(super) JoinHandle<T>);
 
 impl<T> Drop for Aborting<T> {
     fn drop(&mut self) {
@@ -180,12 +204,12 @@ impl<T> Drop for Aborting<T> {
 
 /// The saved rows a state reads through, once a save or a restart has put
 /// them under it.
-type SavedRows = Arc<Mutex<Option<Arc<dyn Rows>>>>;
+pub(super) type SavedRows = Arc<Mutex<Option<Arc<dyn Rows>>>>;
 
 /// Reads the account and code rows of `road`'s senders and recipients from
 /// `rows` on `recoverer`, so the saved rows keep them in memory before the
 /// road executes and its execution does not wait on the disk for them.
-fn read_ahead(recoverer: &ThreadPool, rows: &dyn Rows, road: &Decoded) {
+pub(super) fn read_ahead(recoverer: &ThreadPool, rows: &dyn Rows, road: &Decoded) {
     use rayon::prelude::*;
     use seth_state_layout::flat::{account_row_key, code_row_key};
     recoverer.install(|| {

@@ -33,9 +33,11 @@ use seth_validator::mempool::{Refused, Tx, MAX_SENDER_TXS};
 use seth_validator::node::Node;
 use seth_validator::stats::Actor;
 
+use crate::chain::Chain;
+use crate::genesis::absent;
 use crate::metrics::METRICS;
 use crate::priority;
-use crate::{Routes, REFUSAL};
+use crate::Routes;
 
 /// Layers past which a view's layers are merged into one.
 const LAYERS: usize = 16;
@@ -966,7 +968,7 @@ const REFUSAL: &str =
 impl Chain {
     /// Whether `sender`'s balance after the executed roads covers `cost`,
     /// read as execution and admission read it.
-    fn pays(
+    pub(super) fn pays(
         &self,
         sender: &[u8; 20],
         cost: &[u8; 32],
@@ -983,7 +985,7 @@ impl Chain {
     }
 
     /// Admission, reading the state [`Chain::published`] last.
-    fn gate(&self) -> Gate {
+    pub(super) fn gate(&self) -> Gate {
         Gate {
             evm: self.network.evm,
             gas_limit: self.network.gas_limit,

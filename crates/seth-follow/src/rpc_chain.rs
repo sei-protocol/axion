@@ -1,3 +1,24 @@
+//! Serves the executed head and recorded history to RPC readers. Deferred
+//! reads release the chain lock; cache locks never cover store reads.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Instant;
+
+use seth_engine::{Natives, NoNatives};
+use seth_executor::{ChainSpec, FlatState, StateReadError};
+use seth_rpc::{Admission as _, BlockRef, Head, HistoryRead, HistoryReadError, Lookup};
+use tracing::error;
+
+use crate::app_hash::KEEP;
+use crate::chain::Chain;
+use crate::genesis::absent;
+use crate::history::Road;
+use crate::metrics::{self, METRICS};
+use crate::recorder::Recorder;
+use crate::{storage, Store};
+
 /// The follower serves what it executed. As a committee member it puts the
 /// transactions sent to it on its own lane; otherwise it takes none.
 impl seth_rpc::Chain for Chain {
@@ -212,7 +233,7 @@ impl Chain {
     }
 
     /// The store's history up to the head, read without the chain.
-    fn stored(&self) -> Option<Stored> {
+    pub(super) fn stored(&self) -> Option<Stored> {
         Some(Stored {
             store: self.store.clone()?,
             recent: self.recent_roads.clone(),
@@ -223,7 +244,7 @@ impl Chain {
 
 /// What a read names a recorded road by.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Named {
+pub(super) enum Named {
     Number(u64),
     Hash([u8; 32]),
 }
@@ -245,10 +266,10 @@ impl Named {
 }
 
 /// The recorded roads below `next`, the chain's head when this was taken.
-struct Stored {
-    store: Arc<dyn Store>,
-    recent: Arc<RecentRoads>,
-    next: u64,
+pub(super) struct Stored {
+    pub(super) store: Arc<dyn Store>,
+    pub(super) recent: Arc<RecentRoads>,
+    pub(super) next: u64,
 }
 
 impl Stored {
@@ -266,7 +287,7 @@ impl Stored {
             .map(|road| (road, index)))
     }
 
-    fn road(&self, named: Named, earliest: u64) -> Option<Arc<Road>> {
+    pub(super) fn road(&self, named: Named, earliest: u64) -> Option<Arc<Road>> {
         self.read_road(named, earliest).ok().flatten()
     }
 
@@ -308,24 +329,24 @@ impl Stored {
 /// each once. Only RPC reads take its locks, and only to clone an `Arc`: the
 /// validator and execution never read the history through the chain.
 #[derive(Default)]
-struct RecentRoads {
-    kept: Mutex<VecDeque<Arc<Road>>>,
+pub(super) struct RecentRoads {
+    pub(super) kept: Mutex<VecDeque<Arc<Road>>>,
     /// The roads being read from the store, each for all who wait for it.
-    reading: Mutex<HashMap<Named, Reading>>,
+    pub(super) reading: Mutex<HashMap<Named, Reading>>,
 }
 
-type Reading = Arc<OnceLock<HistoryRead<Arc<Road>>>>;
+pub(super) type Reading = Arc<OnceLock<HistoryRead<Arc<Road>>>>;
 
 /// The recorded roads [`RecentRoads`] keeps, the newest read.
-const RECENT_ROADS: usize = 16;
+pub(super) const RECENT_ROADS: usize = 16;
 
 impl RecentRoads {
-    fn find(&self, find: impl Fn(&Road) -> bool) -> Option<Arc<Road>> {
+    pub(super) fn find(&self, find: impl Fn(&Road) -> bool) -> Option<Arc<Road>> {
         let roads = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         roads.iter().find(|road| find(road)).cloned()
     }
 
-    fn keep(&self, road: Arc<Road>) {
+    pub(super) fn keep(&self, road: Arc<Road>) {
         let mut roads = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         if roads.iter().any(|kept| kept.number == road.number) {
             return;
@@ -337,14 +358,14 @@ impl RecentRoads {
     }
 
     /// The read of `named` in progress, or else a new one.
-    fn reading(&self, named: Named) -> Reading {
+    pub(super) fn reading(&self, named: Named) -> Reading {
         let mut reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
         reading.entry(named).or_default().clone()
     }
 
     /// Forgets `read`, the finished read of `named`, as the road is now
     /// kept. A read of `named` begun since is left for those waiting on it.
-    fn read(&self, named: Named, read: &Reading) {
+    pub(super) fn read(&self, named: Named, read: &Reading) {
         let mut reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
         if reading
             .get(&named)
@@ -356,7 +377,7 @@ impl RecentRoads {
 }
 
 fn log_history_error(e: impl std::fmt::Display) {
-    error!(error = %e, "reading the road history");
+    error!(target: "seth_follow", error = %e, "reading the road history");
 }
 
 fn history_read_failed(e: impl std::fmt::Display) -> HistoryReadError {

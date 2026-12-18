@@ -1,13 +1,24 @@
 //! What seth-follow takes from a CometBFT genesis file, read as
 //! sei-tendermint reads it.
+//! Allocation checks keep the live and saved namespaces tied to the same
+//! genesis without changing the persisted fingerprint or taking a chain lock.
 
 use std::io::Result;
 use std::path::Path;
 
+use alloy_primitives::Address;
 use serde_json::Value;
 
-use crate::invalid;
+use seth_executor::{AccountInfo, FlatState};
+use seth_giga::autobahn::Alloc;
 use seth_giga::autobahn_params::AutobahnParams;
+use seth_giga::block::Network;
+use seth_giga::cursor::{CURSOR_STORE, GENESIS_ALLOC_KEY};
+use seth_giga::epochs::{ConsensusParams, EpochParams};
+use seth_p2p::verify::Committee;
+use seth_state_layout::flat;
+
+use crate::failure::invalid;
 
 /// What a network's genesis file fixes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +78,7 @@ fn int(v: &Value, name: &str) -> Result<i64> {
 
 /// What `address` reads as with no state when road `next` executes: its
 /// `alloc` balance until the alloc's road has run, and empty after.
-fn absent(alloc: Option<&Alloc>, next: u64, address: Address) -> Option<AccountInfo> {
+pub(super) fn absent(alloc: Option<&Alloc>, next: u64, address: Address) -> Option<AccountInfo> {
     let alloc = alloc?;
     let balance = (next <= alloc.height).then(|| alloc.balance(address));
     balance.flatten().map(AccountInfo::from_balance)
@@ -75,7 +86,7 @@ fn absent(alloc: Option<&Alloc>, next: u64, address: Address) -> Option<AccountI
 
 /// Refuses to execute from an empty state at road `next` when `alloc` funds
 /// an earlier road, which would then never be credited.
-fn check_alloc_start(alloc: &Alloc, next: u64) -> std::result::Result<(), String> {
+pub(super) fn check_alloc_start(alloc: &Alloc, next: u64) -> std::result::Result<(), String> {
     if next <= alloc.height {
         return Ok(());
     }
@@ -89,7 +100,7 @@ fn check_alloc_start(alloc: &Alloc, next: u64) -> std::result::Result<(), String
 /// Refuses to resume a state that did not start with `alloc` at road `next`:
 /// the genesis alloc row must hold `alloc`'s digest once the alloc's road has
 /// executed, and must be missing before it.
-fn check_alloc_resume(
+pub(super) fn check_alloc_resume(
     state: &FlatState,
     alloc: &Alloc,
     next: u64,
@@ -112,7 +123,11 @@ fn check_alloc_resume(
 }
 
 /// The epoch registry row the network writes from its genesis road on.
-fn epoch_params(first_road: u64, params: ConsensusParams, committee: &Committee) -> EpochParams {
+pub(super) fn epoch_params(
+    first_road: u64,
+    params: ConsensusParams,
+    committee: &Committee,
+) -> EpochParams {
     let weights = committee
         .members()
         .iter()
@@ -127,7 +142,7 @@ fn epoch_params(first_road: u64, params: ConsensusParams, committee: &Committee)
 
 /// The genesis committee, first road, EVM chain ID, gas limit, any alloc and
 /// the epoch parameters a state follows, as its store keeps them.
-fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec<u8> {
+pub(super) fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec<u8> {
     let mut out = first_road.to_be_bytes().to_vec();
     out.extend_from_slice(&network.evm.chain_id.to_be_bytes());
     out.extend_from_slice(&network.gas_limit.to_be_bytes());

@@ -1,7 +1,7 @@
 //! Task exit tests check that a stopped task and a panicking task report
 //! distinct outcomes.
 
-use crate::ended;
+use crate::startup::ended;
 
 #[tokio::test]
 async fn an_ended_task_says_why() {

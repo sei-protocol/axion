@@ -1,7 +1,28 @@
+//! Loads network identity and hot-key configuration and persists the node seed.
+//! With no process lock here, restart safety relies on syncing the temporary
+//! seed before rename and syncing the directory afterwards.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Result, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+use serde_json::Value;
+#[cfg(feature = "pq")]
+use seth_p2p::hot::{Cert, Schedule};
+use seth_p2p::verify::{Committee, Member};
+#[cfg(feature = "pq")]
+use seth_pq::hot::Scheme;
+
+use crate::failure::invalid;
+use crate::following::Peer;
+use crate::Routes;
+
 /// The genesis committee, its addresses and EVM RPCs, from the network's
 /// autobahn.json.
 /// Every genesis validator has weight 1.
-fn load(autobahn: &[u8]) -> Result<(Committee, Vec<Peer>, Routes)> {
+pub(super) fn load(autobahn: &[u8]) -> Result<(Committee, Vec<Peer>, Routes)> {
     let doc = seth_giga::autobahn_json::read(autobahn).map_err(invalid)?;
     let config: Value = serde_json::from_str(&doc.text).map_err(invalid)?;
     #[cfg(not(feature = "pq"))]
@@ -48,7 +69,7 @@ fn load(autobahn: &[u8]) -> Result<(Committee, Vec<Peer>, Routes)> {
 
 /// The height from which the network authorizes a batch, which its
 /// `h_batch` sets: `None`, and so never, without one.
-fn h_batch(autobahn: &[u8]) -> Result<Option<u64>> {
+pub(super) fn h_batch(autobahn: &[u8]) -> Result<Option<u64>> {
     let doc = seth_giga::autobahn_json::read(autobahn).map_err(invalid)?;
     let config: Value = serde_json::from_str(&doc.text).map_err(invalid)?;
     match &config["h_batch"] {
@@ -65,7 +86,7 @@ fn h_batch(autobahn: &[u8]) -> Result<Option<u64>> {
 
 /// `pq_consensus` supplies epoch zero. The schedule lists only changes.
 #[cfg(feature = "pq")]
-fn schedule(initial: &Value, changes: &Value) -> Result<Schedule> {
+pub(super) fn schedule(initial: &Value, changes: &Value) -> Result<Schedule> {
     let scheme = |v: &Value| {
         v.as_str()
             .and_then(Scheme::parse)
@@ -135,7 +156,7 @@ fn install_hot_keys(config: &Value, validators: &[Value]) -> Result<()> {
     seth_p2p::hot::install(schedule, keys).map_err(invalid)
 }
 
-fn key(v: &Value, prefix: &str) -> Result<[u8; 32]> {
+pub(super) fn key(v: &Value, prefix: &str) -> Result<[u8; 32]> {
     let hex = v
         .as_str()
         .and_then(|s| s.strip_prefix(prefix))
@@ -147,7 +168,7 @@ fn key(v: &Value, prefix: &str) -> Result<[u8; 32]> {
 
 /// The node key seed, kept in `dir/node_key` so the follower keeps its
 /// identity across restarts; without a data directory each run gets a new one.
-fn seed(dir: Option<&Path>) -> Result<[u8; 32]> {
+pub(super) fn seed(dir: Option<&Path>) -> Result<[u8; 32]> {
     let Some(dir) = dir else {
         return random();
     };

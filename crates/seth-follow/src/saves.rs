@@ -1,5 +1,23 @@
 //! A save covers a particular executed head and the AppQCs durable with it.
-use super::*;
+//! Stop waits for writes without holding the chain lock, and only a finished
+//! save moves the restart cursor.
+use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use seth_executor::{Layer, Rows};
+use seth_giga::{block::Tip, governance};
+use seth_gov::upgrade;
+use seth_lthash::LtHash;
+use seth_rpc::Rpc;
+use tracing::{error, warn};
+
+use crate::chain::{Chain, Computed};
+use crate::failure::Halt;
+use crate::metrics::{Metrics, METRICS};
+use crate::{priority, storage};
 
 #[derive(Default)]
 pub(super) struct SaveState {
@@ -213,16 +231,16 @@ pub(super) struct Saving {
 /// Checked roads between saves of the state to `--data`.
 const SAVE_EVERY: u64 = 1000;
 /// How often the follow loop looks whether a save it waits for finished.
-const SAVE_POLL: Duration = Duration::from_millis(10);
+pub(super) const SAVE_POLL: Duration = Duration::from_millis(10);
 /// How long after a graceful stop begins the save of the head may run,
 /// under the 30 s Kubernetes gives a pod to stop by default.
-const STOP_SAVE_WITHIN: Duration = Duration::from_secs(25);
+pub(super) const STOP_SAVE_WITHIN: Duration = Duration::from_secs(25);
 /// Roads between two snapshots without `--snapshot-every`.
-const SNAPSHOT_EVERY: u64 = 10 * SAVE_EVERY;
+pub(super) const SNAPSHOT_EVERY: u64 = 10 * SAVE_EVERY;
 
 /// Writes the upgrade-info.json of a halt at road `block` for `plan` into
 /// `data`, if set, and returns the line sei-chain prints for the halt.
-fn halt_for_upgrade(data: Option<&Path>, plan: &upgrade::Plan, block: u64) -> String {
+pub(super) fn halt_for_upgrade(data: Option<&Path>, plan: &upgrade::Plan, block: u64) -> String {
     let needed = upgrade::Halt::Needed {
         plan: plan.clone(),
         block,
@@ -237,7 +255,7 @@ fn halt_for_upgrade(data: Option<&Path>, plan: &upgrade::Plan, block: u64) -> St
 /// Saves the head if `head`, else waits for a running save, then records
 /// the roads queued and syncs this member's AppQCs, giving up on what is
 /// not done by `deadline`.
-async fn save_for_stop(
+pub(super) async fn save_for_stop(
     rpc: &Rpc<Chain>,
     head: bool,
     deadline: Instant,
@@ -249,7 +267,7 @@ async fn save_for_stop(
     let recorder = rpc.chain().recorder.clone();
     let recorded = recorder.map_or(Ok(true), |r| r.wait_recorded_until(deadline));
     if recorded.as_ref().is_ok_and(|done| !done) {
-        warn!("stopping before the roads queued were recorded, out of time");
+        warn!(target: "seth_follow", "stopping before the roads queued were recorded, out of time");
     }
     let recorded = recorded.map(drop);
     // Otherwise the AppQCs formed since the last road reach disk only with
@@ -258,7 +276,7 @@ async fn save_for_stop(
     if let Some(v) = validator {
         let synced = done_by(deadline, move || v.sync_app_qcs(0)).await;
         if !synced.is_some_and(|s| s.is_ok()) {
-            warn!("stopping before the AppQCs kept were synced");
+            warn!(target: "seth_follow", "stopping before the AppQCs kept were synced");
         }
     }
     saved
@@ -269,7 +287,7 @@ async fn save_for_stop(
 /// Runs `f` on a thread of its own and returns its result, or `None` if it
 /// is not done by `deadline`. Unlike a blocking task, which the runtime
 /// waits for as it shuts down, the thread is left for the exit to end.
-async fn done_by<T: Send + 'static>(
+pub(super) async fn done_by<T: Send + 'static>(
     deadline: Instant,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
@@ -288,11 +306,14 @@ async fn done_by<T: Send + 'static>(
 /// it. A save still running at `deadline`, if any, is left for the exit to
 /// cut short, as a kill would, and none starts past it; the restart then
 /// resumes from the last save that finished.
-async fn save_head(rpc: &Rpc<Chain>, deadline: Option<Instant>) -> std::result::Result<(), Halt> {
+pub(super) async fn save_head(
+    rpc: &Rpc<Chain>,
+    deadline: Option<Instant>,
+) -> std::result::Result<(), Halt> {
     while rpc.chain().saves.running.is_some() {
         if !save_done(rpc, deadline).await {
             let road = rpc.chain().next - 1;
-            warn!(road, "stopping before the running save finished");
+            warn!(target: "seth_follow", road, "stopping before the running save finished");
             return Ok(());
         }
         rpc.chain_mut().finish_save(true)?;
@@ -304,14 +325,14 @@ async fn save_head(rpc: &Rpc<Chain>, deadline: Option<Instant>) -> std::result::
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             let road = chain.next - 1;
-            warn!(road, "stopping without saving the head, out of time");
+            warn!(target: "seth_follow", road, "stopping without saving the head, out of time");
             return Ok(());
         }
         chain.start_save();
     }
     if !save_done(rpc, deadline).await {
         let road = rpc.chain().next - 1;
-        warn!(road, "stopping before the save of the head finished");
+        warn!(target: "seth_follow", road, "stopping before the save of the head finished");
         return Ok(());
     }
     rpc.chain_mut().finish_save(true)
@@ -320,7 +341,7 @@ async fn save_head(rpc: &Rpc<Chain>, deadline: Option<Instant>) -> std::result::
 /// Saves the chain before a halt at a road that does not execute, so a
 /// restart resumes from that road, without holding the chain from RPC
 /// readers while the save runs.
-async fn save_and_halt(rpc: &Rpc<Chain>, halt: Halt) -> Halt {
+pub(super) async fn save_and_halt(rpc: &Rpc<Chain>, halt: Halt) -> Halt {
     if !rpc.chain().save_before_halt {
         return halt;
     }
@@ -330,9 +351,9 @@ async fn save_and_halt(rpc: &Rpc<Chain>, halt: Halt) -> Halt {
 }
 
 /// Returns `halted` once a running save is done.
-async fn after_saving<T>(rpc: &Rpc<Chain>, halted: T) -> T {
+pub(super) async fn after_saving<T>(rpc: &Rpc<Chain>, halted: T) -> T {
     if let Err(saving) = finish_saving(rpc).await {
-        error!(error = ?saving, "saving");
+        error!(target: "seth_follow", error = ?saving, "saving");
     }
     halted
 }
@@ -361,7 +382,7 @@ async fn save_done(rpc: &Rpc<Chain>, deadline: Option<Instant>) -> bool {
 
 /// Why the follower stopped, given why it began to and how its stop went,
 /// keeping both reasons when both failed.
-fn stop_outcome(
+pub(super) fn stop_outcome(
     stopped: std::result::Result<(), String>,
     done: std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {

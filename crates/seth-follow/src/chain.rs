@@ -1,58 +1,91 @@
+//! Executes, seals, and applies roads in order. Only apply advances the live
+//! head under the chain write lock; saving and recording own disk durability.
+
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
+use std::time::Instant;
+
+use alloy_primitives::{Address, B256};
+use rayon::ThreadPool;
+use seth_engine::{Engine, EngineError};
+use seth_executor::{BlockError, BlockOutput, FlatState, Rejection};
+use seth_giga::apphash::Hash;
+use seth_giga::block::{
+    admission_base_fee, apply, plan, seal, seal_and_plan, Block, Decoded, ExecuteError, Network,
+    Plan, Seal, Tip,
+};
+use seth_gov::upgrade;
+use seth_p2p::follow::Epochs;
+use tracing::info;
+
+use crate::admission::{Accounts, Published, SenderRecovery, Senders};
+use crate::app_hash::AppHashTracker;
+use crate::decoding::SavedRows;
+use crate::epochs::Registry;
+use crate::failure::Halt;
+use crate::history::Road;
+use crate::metrics::{Metrics, METRICS};
+use crate::pools::drop_apart;
+use crate::recorder::Recorder;
+use crate::rpc_chain::RecentRoads;
+use crate::saves::SaveState;
+use crate::{snapshot, state_sync, storage, Routes, Store};
+
 /// The hashes Seth computed for one road, to explain a divergence.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Computed {
-    app: Hash,
-    state: Hash,
-    bud: Hash,
-    receipts: Hash,
+    pub(super) app: Hash,
+    pub(super) state: Hash,
+    pub(super) bud: Hash,
+    pub(super) receipts: Hash,
 }
 
-struct Chain {
-    engine: Box<dyn Engine + Send>,
-    network: Network,
-    epochs: Registry,
-    state: FlatState,
-    tip: Tip,
+pub(super) struct Chain {
+    pub(super) engine: Box<dyn Engine + Send>,
+    pub(super) network: Network,
+    pub(super) epochs: Registry,
+    pub(super) state: FlatState,
+    pub(super) tip: Tip,
     /// Road `next - 1` as the RPC serves it, if it executed or was recorded.
-    head: Option<Arc<Road>>,
+    pub(super) head: Option<Arc<Road>>,
     /// Execution has applied through `next - 1`. Confirmation and saves can lag.
-    next: u64,
+    pub(super) next: u64,
     /// The road this run started executing from.
-    started: u64,
-    hashes: AppHashTracker,
-    store: Option<Arc<dyn Store>>,
+    pub(super) started: u64,
+    pub(super) hashes: AppHashTracker,
+    pub(super) store: Option<Arc<dyn Store>>,
     /// Records executed roads into the store's history.
-    recorder: Option<Arc<Recorder>>,
+    pub(super) recorder: Option<Arc<Recorder>>,
     /// The recorded roads the RPC read last.
-    recent_roads: Arc<RecentRoads>,
-    saves: SaveState,
+    pub(super) recent_roads: Arc<RecentRoads>,
+    pub(super) saves: SaveState,
     /// Set from when road `next` does not execute until the follow loop has
     /// saved the chain before it halts.
-    save_before_halt: bool,
+    pub(super) save_before_halt: bool,
     /// Roads of history the store keeps for the RPC, `u64::MAX` for `all` and 0
     /// for `none`.
-    history: u64,
+    pub(super) history: u64,
     /// The committee member app-voting for each executed road.
-    validator: Option<Arc<seth_validator::node::Node>>,
+    pub(super) validator: Option<Arc<seth_validator::node::Node>>,
     /// The EVM RPC of each other member, which takes the transactions of the
     /// senders in its shard.
-    routes: Arc<Routes>,
+    pub(super) routes: Arc<Routes>,
     /// The executed state as transaction admission reads it.
-    published: Arc<Published>,
+    pub(super) published: Arc<Published>,
     /// The senders of transactions this node admitted, for decoding roads.
-    senders: Arc<Senders>,
+    pub(super) senders: Arc<Senders>,
     /// Writes snapshots of the state, with `--snapshots`.
-    snapshots: Option<snapshot::Producer>,
+    pub(super) snapshots: Option<snapshot::Producer>,
     /// Writes chapter 04 state-sync snapshots, with `--state-sync-snapshots`.
-    state_sync: Option<state_sync::Producer>,
+    pub(super) state_sync: Option<state_sync::Producer>,
     /// Hashes a road while the next one executes.
-    sealer: ThreadPool,
+    pub(super) sealer: ThreadPool,
     /// Decodes roads ahead of execution and recovers their senders.
-    recoverer: Arc<ThreadPool>,
+    pub(super) recoverer: Arc<ThreadPool>,
     /// Submissions waiting for `recoverer` to recover their senders.
-    recovering: Arc<SenderRecovery>,
+    pub(super) recovering: Arc<SenderRecovery>,
     /// The saved rows the state reads through, for decoding to read ahead.
-    saved_rows: SavedRows,
+    pub(super) saved_rows: SavedRows,
 }
 
 impl Chain {
@@ -60,6 +93,7 @@ impl Chain {
     /// `RUST_LOG` turns it on; while off, its fields are not computed.
     fn span(&self, stage: &'static str, road: u64, next: Option<u64>) -> tracing::Span {
         tracing::debug_span!(
+            target: "seth_follow",
             "road",
             stage,
             road,
@@ -70,7 +104,7 @@ impl Chain {
 
     /// Executes `road` on the chain without changing it, for
     /// [`Chain::hash_and_execute_next`].
-    fn execute_road(&self, road: Decoded) -> ExecutedRoad {
+    pub(super) fn execute_road(&self, road: Decoded) -> ExecutedRoad {
         let _span = self.span("execute", road.block().height, None).entered();
         ExecutedRoad::of(road, |road| {
             let started = Instant::now();
@@ -82,7 +116,7 @@ impl Chain {
 
     /// Hash the pending changes while executing `next` against those same
     /// changes. Neither road mutates the live state until [`Chain::apply_road`].
-    fn hash_and_execute_next(
+    pub(super) fn hash_and_execute_next(
         &self,
         planned: ExecutedRoad,
         next: Option<Decoded>,
@@ -160,12 +194,12 @@ impl Chain {
 
     /// Resumes the chain from the state `store` saved, if any, and tells
     /// whether there was one.
-    fn resume(&mut self, store: &dyn Store) -> storage::Result<bool> {
+    pub(super) fn resume(&mut self, store: &dyn Store) -> storage::Result<bool> {
         let Some((next, checked, tip, computed, state)) = store.load()? else {
             return Ok(false);
         };
         let app_hash = hex::encode(tip.app_hash);
-        info!(road = next, checked, %app_hash, "resuming");
+        info!(target: "seth_follow", road = next, checked, %app_hash, "resuming");
         (self.next, self.hashes.checked, self.tip) = (next, checked, tip);
         (self.hashes.computed, self.state, self.saves.saved) = (computed, state, next - 1);
         self.published.reset(&self.state, next);
@@ -174,7 +208,7 @@ impl Chain {
     }
 
     /// Apply the hashed changes and publish the new execution head to RPC.
-    fn apply_road(&mut self, sealed: HashedRoad) -> std::result::Result<(), Halt> {
+    pub(super) fn apply_road(&mut self, sealed: HashedRoad) -> std::result::Result<(), Halt> {
         let ExecutedRoad {
             index,
             timestamp,
@@ -270,7 +304,7 @@ impl Chain {
     /// The last executed road to record for the RPC's history, with its
     /// recorder and the first road to keep. It is queued once the chain is
     /// released, as the recorder may wait for room.
-    fn head_record(&self) -> Option<(Arc<Recorder>, Arc<Road>, u64)> {
+    pub(super) fn head_record(&self) -> Option<(Arc<Recorder>, Arc<Road>, u64)> {
         let (Some(recorder), Some(road)) = (&self.recorder, &self.head) else {
             return None;
         };
@@ -282,7 +316,7 @@ impl Chain {
     /// to this committee member, which votes for it and learns its senders'
     /// nonces. It takes only shared access, so reads go on while the member
     /// waits for its own lock.
-    fn hand_off(&self) -> std::result::Result<(), Halt> {
+    pub(super) fn hand_off(&self) -> std::result::Result<(), Halt> {
         let Some(head) = &self.head else {
             return Ok(());
         };
@@ -303,7 +337,7 @@ impl Chain {
     /// Votes again for the roads executed but not yet checked. A save can
     /// hold them before the member wrote their AppQCs, and nothing else
     /// votes for them after a restart, so their AppQCs would never form.
-    fn vote_unchecked(&self) {
+    pub(super) fn vote_unchecked(&self) {
         let Some(v) = &self.validator else {
             return;
         };
@@ -327,7 +361,7 @@ impl Chain {
     /// Takes the committees of the state's epoch registry row into the
     /// registry. A state without the row keeps the registry as it is, as
     /// sei-chain starts from the genesis registry then.
-    fn record_epochs(&self) -> storage::Result<()> {
+    pub(super) fn record_epochs(&self) -> storage::Result<()> {
         match seth_giga::epochs::read(self.state.view())? {
             Some(row) => self.epochs.record(&row),
             None => Ok(()),
@@ -336,7 +370,7 @@ impl Chain {
 
     /// The oldest road a restart may resume checking at: the one after the
     /// checked road of the last finished save, or of now without a store.
-    fn keep_from(&self) -> u64 {
+    pub(super) fn keep_from(&self) -> u64 {
         match self.store {
             Some(_) => self.saves.checked + 1,
             None => self.hashes.checked + 1,
@@ -345,7 +379,7 @@ impl Chain {
 }
 
 /// A road executed on the chain, not yet applied to it.
-struct ExecutedRoad<P = Plan> {
+pub(super) struct ExecutedRoad<P = Plan> {
     index: u64,
     timestamp: u64,
     time_nanos: u64,
@@ -357,7 +391,7 @@ struct ExecutedRoad<P = Plan> {
 }
 
 /// A road executed and hashed on the chain, not yet applied to it.
-type HashedRoad = ExecutedRoad<(Plan, Seal, Accounts)>;
+pub(super) type HashedRoad = ExecutedRoad<(Plan, Seal, Accounts)>;
 
 impl ExecutedRoad {
     /// Times `plan` executing `road`.

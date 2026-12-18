@@ -1,17 +1,47 @@
 //! Follow one validator until it disconnects, a road fails, or an upgrade is due.
-use super::*;
+//! Peers authenticate before streaming; waits and recorder backpressure run
+//! without the chain lock, while commits and AppQC checks take its write side.
+use std::collections::VecDeque;
+use std::io::{Error, ErrorKind, Result};
+use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use seth_giga::apphash::Hash;
+use seth_p2p::autobahn::{AppQc, LaneBlockPos};
+use seth_p2p::follow::{skipped_road, Epochs, Follower, Held};
+use seth_p2p::giga::{client_config, stream_app_qcs, BULK_KINDS, SYNC_KINDS};
+use seth_p2p::handshake::{handshake, handshake_over};
+use seth_p2p::mux::Mux;
+use seth_p2p::serve::Data;
+use seth_p2p::tcp;
+use seth_p2p::tls::{self, Plane};
+use seth_p2p::verify::verify_app_qc;
+use seth_rpc::Rpc;
+use tokio::sync::mpsc::{self, error::TryRecvError};
+use tokio::task::{JoinHandle, JoinSet};
+use tracing::{error, info, warn};
+
+use crate::app_hash::KEEP;
+use crate::chain::Chain;
+use crate::decoding::{decode_roads, keep_proving, Aborting, Fetched, DECODED_AHEAD, STALL};
+use crate::epochs::Registry;
+use crate::failure::{invalid, Halt};
+use crate::metrics::{self, Lap, Metrics, Step, METRICS};
+use crate::saves::{halt_for_upgrade, save_and_halt, SAVE_POLL};
+
+#[cfg(test)]
+use crate::{recorder::Recorder, store, Retention, Store};
+#[cfg(test)]
+use seth_giga::block::Block;
 
 type Certificates = mpsc::Receiver<Result<(u64, Hash, AppQc)>>;
 type Roads = mpsc::Receiver<Result<Fetched>>;
 
 /// Follows one peer, fetching lane blocks it lacks from the other `peers`,
 /// until it fails or the chain diverges.
-pub(super) async fn follow_peer(
-    rpc: &Rpc<Chain>,
-    peer: &Peer,
-    peers: &[Peer],
-    seed: &[u8; 32],
-) -> Halt {
+async fn follow_peer(rpc: &Rpc<Chain>, peer: &Peer, peers: &[Peer], seed: &[u8; 32]) -> Halt {
     let (mux, run) = match connect(peer, seed).await {
         Ok(c) => c,
         Err(e) => return Halt::Unreachable(e),
@@ -337,25 +367,25 @@ async fn records_the_road_ahead_before_reporting_a_stream_error_without_an_app_q
     assert_eq!(chain.hashes.checked, 6);
 }
 
-const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
-const RECONNECT: Duration = Duration::from_secs(1);
+pub(super) const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const RECONNECT: Duration = Duration::from_secs(1);
 
 /// The most AppQCs queued ahead of execution. More than one lets a new
 /// validator's AppQCs in ahead of a distant one an earlier validator sent.
-const QUEUED_APP_QCS: usize = 64;
+pub(super) const QUEUED_APP_QCS: usize = 64;
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
-struct Peer {
-    node_key: [u8; 32],
-    address: String,
+pub(super) struct Peer {
+    pub(super) node_key: [u8; 32],
+    pub(super) address: String,
     /// Optional hex-decoded RFC 7250 SPKI DER to pin during TLS handshakes.
-    tls_rpk: Option<Vec<u8>>,
+    pub(super) tls_rpk: Option<Vec<u8>>,
 }
 
 /// How following each validator last ended, to tell when none of them
 /// serves the follower's next road any more.
-struct Skips(Vec<Ended>);
+pub(super) struct Skips(Vec<Ended>);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Ended {
@@ -365,14 +395,14 @@ enum Ended {
 }
 
 impl Skips {
-    fn new(validators: usize) -> Self {
+    pub(super) fn new(validators: usize) -> Self {
         Skips(vec![Ended::Otherwise; validators])
     }
 
     /// Notes how following validator `peer` ended, and returns the road it
     /// skipped once every validator either skipped that road on its latest
     /// stream or could not be reached since.
-    fn note(&mut self, peer: usize, halt: &Halt) -> Option<u64> {
+    pub(super) fn note(&mut self, peer: usize, halt: &Halt) -> Option<u64> {
         self.0[peer] = match halt {
             Halt::Unreachable(_) => Ended::Unreachable,
             Halt::Peer(e) => skipped_road(e).map_or(Ended::Otherwise, Ended::Skipped),
@@ -469,7 +499,7 @@ async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> 
     Ok((mux, run))
 }
 
-async fn follow_peers(
+pub(super) async fn follow_peers(
     rpc: &Rpc<Chain>,
     peers: &[Peer],
     seed: &[u8; 32],
@@ -477,11 +507,11 @@ async fn follow_peers(
 ) -> std::result::Result<(), String> {
     let mut skips = Skips::new(peers.len());
     for (i, peer) in peers.iter().enumerate().cycle() {
-        let halt = following::follow_peer(rpc, peer, peers, seed).await;
+        let halt = follow_peer(rpc, peer, peers, seed).await;
         METRICS.peers.store(0, Relaxed);
         if let Some(road) = skips.note(i, &halt) {
             if METRICS.unserved_road.swap(road, Relaxed) != road {
-                error!(road, "no validator serves the next road any more");
+                error!(target: "seth_follow", road, "no validator serves the next road any more");
             }
         }
         match halt {
@@ -489,7 +519,7 @@ async fn follow_peers(
             Halt::Upgrade { plan, block } => return Err(halt_for_upgrade(data, &plan, block)),
             Halt::Peer(e) | Halt::Unreachable(e) => {
                 METRICS.peer_switches.fetch_add(1, Relaxed);
-                warn!(peer = %peer.address, error = %e, "trying the next validator");
+                warn!(target: "seth_follow", peer = %peer.address, error = %e, "trying the next validator");
             }
         }
         tokio::time::sleep(RECONNECT).await;

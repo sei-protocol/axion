@@ -48,9 +48,7 @@ use seth_p2p::mux::Mux;
 use seth_p2p::tcp;
 use seth_p2p::tls::{self, Plane};
 use seth_p2p::verify::{verify_app_qc, Committee, Member};
-use seth_rpc::{
-    Admission as _, BlockRef, Head, HistoryRead, HistoryReadError, Lookup, Rpc, Transaction,
-};
+use seth_rpc::{Admission as _, BlockRef, Head, HistoryRead, HistoryReadError, Lookup, Rpc};
 use seth_state_layout::flat;
 use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::{JoinHandle, JoinSet};
@@ -999,33 +997,21 @@ impl seth_rpc::Chain for Chain {
         }
     }
 
-    fn transaction(&self, hash: &[u8; 32]) -> Transaction<'_> {
-        if let Some(head) = &self.head {
-            if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
-                return Ok(Some((BlockRef::Borrowed(head), index)));
+    fn transaction(&self, hash: &[u8; 32]) -> seth_rpc::Transaction<'_> {
+        match seth_rpc::Chain::lookup_transaction(self, hash)? {
+            Some(Lookup::Held(block, index)) => Ok(Some((block, index))),
+            Some(Lookup::Stored(read)) => {
+                read().map(|found| found.map(|(road, index)| (BlockRef::Shared(road), index)))
             }
+            None => Ok(None),
         }
-        let recent = self.recorder.as_ref().and_then(|r| r.tx(hash));
-        if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
-            return Ok(Some((BlockRef::Shared(road), index)));
-        }
-        let Some(stored) = self.stored() else {
-            return Ok(None);
-        };
-        Ok(stored
-            .transaction(hash, seth_rpc::Chain::earliest(self))?
-            .map(|(road, index)| (BlockRef::Shared(road), index)))
     }
 
     fn lookup_transaction(&self, hash: &[u8; 32]) -> HistoryRead<Lookup<'_, usize>> {
-        if let Some(head) = &self.head {
-            if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
-                return Ok(Some(Lookup::Held(BlockRef::Borrowed(head), index)));
-            }
-        }
-        let recent = self.recorder.as_ref().and_then(|r| r.tx(hash));
-        if let Some((road, index)) = recent.filter(|(road, _)| road.number < self.next) {
-            return Ok(Some(Lookup::Held(BlockRef::Shared(road), index)));
+        // The head and recorder precede retained history. Visibility does not
+        // require an AppQC or a state save.
+        if let Some((road, index)) = self.held_transaction(hash) {
+            return Ok(Some(Lookup::Held(road, index)));
         }
         let Some(stored) = self.stored() else {
             return Ok(None);
@@ -1137,6 +1123,17 @@ impl Chain {
     fn recent(&self, find: impl FnOnce(&Recorder) -> Option<Arc<Road>>) -> Option<BlockRef<'_>> {
         let road = find(self.recorder.as_deref()?)?;
         (road.number < self.next).then_some(BlockRef::Shared(road))
+    }
+
+    /// The executed head takes precedence over the recorder's in-memory roads.
+    fn held_transaction(&self, hash: &[u8; 32]) -> Option<(BlockRef<'_>, usize)> {
+        if let Some(head) = &self.head {
+            if let Some(index) = head.receipts.iter().position(|r| r.tx_hash == *hash) {
+                return Some((BlockRef::Borrowed(head), index));
+            }
+        }
+        let (road, index) = self.recorder.as_ref()?.tx(hash)?;
+        (road.number < self.next).then_some((BlockRef::Shared(road), index))
     }
 
     /// The recorded road `named`, if it is up to the head. Roads past the
@@ -2170,6 +2167,25 @@ mod tests {
         assert_eq!((&*road, index), (&roads[1], 0));
         assert!(Arc::ptr_eq(&road, &block().unwrap().unwrap().0));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn looks_up_transactions_on_the_head_without_history() {
+        use seth_rpc::Chain as _;
+
+        let mut chain = chain();
+        let head = road(8);
+        let hash = head.receipts[0].tx_hash;
+        chain.head = Some(Arc::new(head));
+
+        assert!(matches!(
+            chain.transaction(&hash).unwrap(),
+            Some((BlockRef::Borrowed(road), 0)) if road.number == 8
+        ));
+        assert!(matches!(
+            chain.lookup_transaction(&hash),
+            Ok(Some(Lookup::Held(BlockRef::Borrowed(road), 0))) if road.number == 8
+        ));
     }
 
     #[test]

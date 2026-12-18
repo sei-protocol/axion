@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{self, BufWriter, Write as _};
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -119,56 +120,7 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
     writeln!(nodes, "follower\t{port}\t{}\t{}", port + 1, port + 2).unwrap();
     fs::write(dir.join("nodes.tsv"), nodes).map_err(io)?;
 
-    // Every load account is funded, and under a PQ profile bound at genesis.
-    let keys: Vec<_> = (0..total_accounts)
-        .into_par_iter()
-        .map(|i| {
-            let account = match account_seed {
-                // The benchmark profiles use a shared, non-disjoint pool. NextPair
-                // advances twice, using odd indices as senders and even as receivers.
-                Some(seed) => Account::sei_load(
-                    seed,
-                    i / accounts,
-                    i % accounts,
-                    if i % 2 == 0 { Auth::Classical } else { auth },
-                ),
-                None => Account::new(i, auth),
-            };
-            (account.address, account.public())
-        })
-        .collect();
-    let mut alloc = serde_json::Map::new();
-    let mut registry = serde_json::Map::new();
-    let word = |w: U256| format!("{w:#066x}");
-    if let Auth::Pq(alg) = auth {
-        for (slot, value) in Params::genesis(0, NO_CUTOFF).allowing(alg).words() {
-            registry.insert(word(slot), word(value).into());
-        }
-    }
-    let balance = if account_seed.is_some() {
-        "0x56bc75e2d63100000"
-    } else {
-        "0x1000000000000000000000000"
-    };
-    for (address, public) in keys {
-        alloc.insert(format!("{address:#x}"), json!({"balance": balance}));
-        let Some((alg, pk)) = public else { continue };
-        let binding = Binding {
-            alg,
-            transition_mode: SOLO,
-            migration_nonce: 0,
-            activate_height: 0,
-            key_hash: keccak256(&pk).0,
-        };
-        for (slot, value) in binding.words(address, &pk, None) {
-            registry.insert(word(slot), word(value).into());
-        }
-    }
-    if !registry.is_empty() {
-        let account = json!({"balance": "0x0", "nonce": "0x1", "storage": registry});
-        alloc.insert(format!("{REGISTRY:#x}"), account);
-    }
-    let mut autobahn = json!({"validators": members, "evm_chain_id": CHAIN_ID, "evm_alloc": alloc});
+    let mut autobahn = json!({"validators": members, "evm_chain_id": CHAIN_ID});
     if auth != Auth::Classical {
         // The load batches from the first block.
         autobahn["h_batch"] = 0.into();
@@ -179,7 +131,7 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
             autobahn["pq_consensus_schedule"] = json!([[epoch, "shake192f"]]);
         }
     }
-    fs::write(dir.join("autobahn.json"), autobahn.to_string()).map_err(io)?;
+    write_autobahn(dir, &autobahn, total_accounts, accounts, account_seed, auth).map_err(io)?;
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -195,6 +147,92 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
     let mut costs = calibration(auth);
     costs["auth"] = auth_name.into();
     fs::write(dir.join("calibration.json"), costs.to_string()).map_err(io)
+}
+
+fn write_autobahn(
+    dir: &Path,
+    header: &serde_json::Value,
+    total_accounts: u64,
+    accounts: u64,
+    account_seed: Option<&str>,
+    auth: Auth,
+) -> io::Result<()> {
+    let tmp = dir.join("autobahn.json.tmp");
+    let mut out = BufWriter::new(fs::File::create(&tmp)?);
+    let header = header.to_string();
+    write!(out, "{},\"evm_alloc\":{{", &header[..header.len() - 1])?;
+    if auth != Auth::Classical {
+        write!(
+            out,
+            "\"{REGISTRY:#x}\":{{\"balance\":\"0x0\",\"nonce\":\"0x1\",\"storage\":{{"
+        )?;
+    }
+    let mut addresses = Vec::new();
+    let mut separator = "";
+    let mut word = |slot: U256, value: U256| {
+        write!(out, "{separator}\"{slot:#066x}\":\"{value:#066x}\"")?;
+        separator = ",";
+        Ok::<_, io::Error>(())
+    };
+    if let Auth::Pq(alg) = auth {
+        for (slot, value) in Params::genesis(0, NO_CUTOFF).allowing(alg).words() {
+            word(slot, value)?;
+        }
+    }
+    let balance = if account_seed.is_some() {
+        "0x56bc75e2d63100000"
+    } else {
+        "0x1000000000000000000000000"
+    };
+    const CHUNK: u64 = 4096;
+    for start in (0..total_accounts).step_by(CHUNK as usize) {
+        let keys: Vec<_> = (start..start.saturating_add(CHUNK).min(total_accounts))
+            .into_par_iter()
+            .map(|i| {
+                let account = match account_seed {
+                    // NextPair advances twice in the shared pool and uses odd indices as senders.
+                    Some(seed) => Account::sei_load(
+                        seed,
+                        i / accounts,
+                        i % accounts,
+                        if i % 2 == 0 { Auth::Classical } else { auth },
+                    ),
+                    None => Account::new(i, auth),
+                };
+                (account.address, account.public())
+            })
+            .collect();
+        for (address, public) in keys {
+            addresses.push(address);
+            let Some((alg, pk)) = public else { continue };
+            let binding = Binding {
+                alg,
+                transition_mode: SOLO,
+                migration_nonce: 0,
+                activate_height: 0,
+                key_hash: keccak256(&pk).0,
+            };
+            for (slot, value) in binding.words(address, &pk, None) {
+                word(slot, value)?;
+            }
+        }
+    }
+    let mut separator = if auth == Auth::Classical {
+        ""
+    } else {
+        write!(out, "}}}}")?;
+        ","
+    };
+    for address in addresses {
+        write!(
+            out,
+            "{separator}\"{address:#x}\":{{\"balance\":\"{balance}\"}}"
+        )?;
+        separator = ",";
+    }
+    write!(out, "}}}}")?;
+    out.flush()?;
+    fs::rename(tmp, dir.join("autobahn.json"))
 }
 
 /// What checking one transaction's signature costs one idle core, in
@@ -252,4 +290,60 @@ fn rfc3339(secs: u64) -> String {
         rest % 3_600 / 60,
         rest % 60
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::convert::Infallible;
+
+    #[test]
+    fn seeded_genesis_funds_each_shard_and_binds_only_senders() {
+        let dir = tempfile::tempdir().unwrap();
+        let flags = HashMap::from([
+            ("dir", dir.path().to_str().unwrap()),
+            ("validators", "1"),
+            ("accounts", "2"),
+            ("account-seed", "parity-test"),
+            ("account-shards", "2"),
+            ("auth", "mldsa65"),
+        ]);
+        write(&flags).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("autobahn.json")).unwrap()).unwrap();
+        let alloc = doc["evm_alloc"].as_object().unwrap();
+        assert_eq!(alloc.len(), 5);
+        let slot = |slot: U256| {
+            Ok::<_, Infallible>(
+                alloc[&format!("{REGISTRY:#x}")]["storage"][&format!("{slot:#066x}")]
+                    .as_str()
+                    .map_or(U256::ZERO, |value| {
+                        U256::from_str_radix(&value[2..], 16).unwrap()
+                    }),
+            )
+        };
+        let receiver = "0x610d5415c13a2d864fdef60552ceab7b4feb6980";
+        let sender = "0x366aa042911440686a87ba1ae5dd07c60ef1bc92";
+        for address in [receiver, sender] {
+            assert_eq!(alloc[address]["balance"], "0x56bc75e2d63100000");
+        }
+        assert!(Binding::read(receiver.parse().unwrap(), slot)
+            .unwrap()
+            .is_none());
+        let binding = Binding::read(sender.parse().unwrap(), slot)
+            .unwrap()
+            .unwrap();
+        let (auth, _) = auth(&flags, None).unwrap();
+        let (alg, public) = Account::sei_load("parity-test", 1, 1, auth)
+            .public()
+            .unwrap();
+        assert_eq!(binding.alg, alg);
+        assert_eq!(
+            binding
+                .stored_key(sender.parse().unwrap(), slot)
+                .unwrap()
+                .unwrap(),
+            public
+        );
+    }
 }

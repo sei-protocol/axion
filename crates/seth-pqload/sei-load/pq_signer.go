@@ -6,7 +6,6 @@ import (
 	"math"
 	"math/big"
 	"strings"
-	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
@@ -26,9 +25,7 @@ const (
 	authByteGas    = 16
 )
 
-type pqSigner struct {
-	keys sync.Map
-}
+type pqSigner struct{}
 
 // CheckPQConfig restricts runs to the sender layout the PQ genesis provisions.
 func CheckPQConfig(cfg *config.LoadConfig) error {
@@ -57,20 +54,12 @@ func CheckPQConfig(cfg *config.LoadConfig) error {
 }
 
 func (s *pqSigner) key(account types.Account) (*mldsa.PrivateKey, error) {
-	if key, ok := s.keys.Load(account.Address); ok {
-		return key.(*mldsa.PrivateKey), nil
-	}
 	if !account.Tracked || account.PrivKey == nil {
 		return nil, fmt.Errorf("PQ load requires a tracked, prefunded sender: %s", account.Address)
 	}
 	var seed [32]byte
 	account.PrivKey.D.FillBytes(seed[:])
-	key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed[:])
-	if err != nil {
-		return nil, err
-	}
-	s.keys.Store(account.Address, key)
-	return key, nil
+	return mldsa.NewPrivateKey(mldsa.MLDSA65(), seed[:])
 }
 
 type pqBody struct {

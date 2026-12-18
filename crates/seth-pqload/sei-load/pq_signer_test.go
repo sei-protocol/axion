@@ -9,18 +9,135 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/sei-protocol/sei-load/config"
 	"github.com/sei-protocol/sei-load/generator"
+	"github.com/sei-protocol/sei-load/stats"
 	"github.com/sei-protocol/sei-load/types"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
 )
+
+type pqTestRPC struct {
+	wire  chan common.Hash
+	heads chan *ethtypes.Header
+	hash  atomic.Pointer[common.Hash]
+}
+
+func (p *pqTestRPC) SendRawTransaction(raw hexutil.Bytes) (common.Hash, error) {
+	if len(raw) == 0 || raw[0] != pqAuthType {
+		return common.Hash{}, fmt.Errorf("expected PQ wire bytes")
+	}
+	hash := crypto.Keccak256Hash(raw)
+	p.wire <- hash
+	return hash, nil
+}
+
+func (p *pqTestRPC) GetBlockReceipts(block string) []map[string]any {
+	if block != "0x2" {
+		return []map[string]any{}
+	}
+	return []map[string]any{{"transactionHash": p.hash.Load(), "status": "0x1"}}
+}
+
+func (p *pqTestRPC) NewHeads(ctx context.Context) (*rpc.Subscription, error) {
+	notifier, ok := rpc.NotifierFromContext(ctx)
+	if !ok {
+		return nil, rpc.ErrNotificationsUnsupported
+	}
+	sub := notifier.CreateSubscription()
+	go func() {
+		for {
+			select {
+			case head := <-p.heads:
+				_ = notifier.Notify(sub.ID, head)
+			case <-sub.Err():
+				return
+			}
+		}
+	}()
+	return sub, nil
+}
+
+func TestPQSenderTracksWireHash(t *testing.T) {
+	t.Setenv("SETH_PQLOAD_MLDSA65", "1")
+	for _, tc := range []struct {
+		name string
+		size int
+	}{{"single", 1}, {"batched", 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			api := &pqTestRPC{wire: make(chan common.Hash, 1), heads: make(chan *ethtypes.Header, 2)}
+			server := rpc.NewServer()
+			defer server.Stop()
+			require.NoError(t, server.RegisterName("eth", api))
+			ws := server.WebsocketHandler([]string{"*"})
+			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Upgrade") == "websocket" {
+					ws.ServeHTTP(w, r)
+					return
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				if bytes.Contains(body, []byte(`"eth_sendRawTransaction"`)) &&
+					bytes.HasPrefix(bytes.TrimSpace(body), []byte("[")) != (tc.size > 1) {
+					http.Error(w, "unexpected JSON-RPC submission mode", http.StatusBadRequest)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				server.ServeHTTP(w, r)
+			}))
+			defer endpoint.Close()
+			settings := config.DefaultSettings()
+			settings.SendBatchSize = tc.size
+			cfg := &config.LoadConfig{ChainID: 713799, SeiChainID: "test-chain", Endpoints: []string{endpoint.URL}, Settings: &settings}
+			collector := stats.NewCollector()
+			tracker := stats.NewOutcomeTracker(cfg.SeiChainID, time.Minute, 8, 1, collector)
+			sender := NewShardedSender(cfg, rate.NewLimiter(rate.Inf, 1), collector, tracker)
+			run := make(chan error, 2)
+			go func() { run <- tracker.Run(ctx, endpoint.URL) }()
+			go func() { run <- sender.Run(ctx) }()
+			defer func() {
+				cancel()
+				for range 2 {
+					require.ErrorIs(t, <-run, context.Canceled)
+				}
+			}()
+			tx := unsignedLoadTx(types.NewAccount(true), 0)
+			tx.Scenario.Operation = "transfer"
+			require.NoError(t, sender.Send(ctx, tx))
+			require.NoError(t, sender.Flush(ctx))
+			select {
+			case hash := <-api.wire:
+				api.hash.Store(&hash)
+			case <-ctx.Done():
+				t.Fatal("no PQ envelope reached RPC")
+			}
+			require.Eventually(t, func() bool { return tracker.Summary().InflightAtShutdown == 1 }, time.Second, time.Millisecond)
+			for _, n := range []int64{1, 2} {
+				api.heads <- &ethtypes.Header{Number: big.NewInt(n), Difficulty: big.NewInt(0)}
+			}
+			require.Eventually(t, func() bool { return tracker.Summary().Included == 1 }, time.Second, time.Millisecond)
+		})
+	}
+}
 
 var doneComparing = errors.New("finished comparing bodies")
 
@@ -134,6 +251,10 @@ func (c *compareBodies) Send(_ context.Context, tx *types.LoadTx) error {
 }
 
 func TestPQSignsPinnedGeneratorBodies(t *testing.T) {
+	accounts, err := types.DeriveAccounts("parity-test", 1, 2, true)
+	require.NoError(t, err)
+	require.Equal(t, "0x610D5415c13a2d864fDeF60552cEaB7B4feb6980", accounts[0].Address.Hex())
+	require.Equal(t, "0x366Aa042911440686A87BA1aE5DD07c60Ef1bc92", accounts[1].Address.Hex())
 	var vectors *os.File
 	if path := os.Getenv("PQLOAD_TEST_VECTORS"); path != "" {
 		var err error

@@ -9,6 +9,11 @@ adapter=$(realpath "$(dirname "$0")")
 source=$(realpath "$1")
 mkdir "$2"
 cd "$2"
+export GOTOOLCHAIN=go1.27.5
+if [[ $(go env GOVERSION) != "$GOTOOLCHAIN" ]]; then
+    printf 'The PQ adapter requires %s\n' "$GOTOOLCHAIN" >&2
+    exit 1
+fi
 git -C "$source" archive bb241618213467ec5e11651a9510977d60755850 | tar -x
 cp "$adapter"/pq_signer*.go sender/
 python3 "$adapter/patch.py"

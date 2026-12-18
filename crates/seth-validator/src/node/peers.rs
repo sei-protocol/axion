@@ -9,12 +9,13 @@ use prost::Message;
 use seth_p2p::autobahn::{
     AppProposal, AppQc, Block, CommitQc, FullCommitQc, Hash, LaneId, SignedAppVote, SignedBlock,
 };
+use seth_p2p::follow::Epochs;
 use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
 use seth_p2p::hot;
 use seth_p2p::mux::Mux;
 use seth_p2p::verify::{
     app_vote_signer, block_header_hash, lane_vote_signer, verify_app_qc, verify_block,
-    verify_commit_qc, verify_full_commit_qc, Committee,
+    verify_commit_qc, verify_full_commit_qc, Committee, Epoch,
 };
 use std::io::Result;
 use std::sync::{Arc, PoisonError, Weak};
@@ -98,6 +99,31 @@ impl Drop for Connected<'_> {
         }
         self.node.changed.send_modify(|n| *n += 1);
     }
+}
+
+fn lane_proposal_epoch(epochs: &dyn Epochs, current: &Epoch, index: u64) -> Option<Epoch> {
+    if index == current.index {
+        return Some(current.clone());
+    }
+    let len = current.next_road.checked_sub(current.first_road)?;
+    let offset = len.checked_mul(index.abs_diff(current.index))?;
+    let road = if index < current.index {
+        current.first_road.checked_sub(offset)?
+    } else {
+        current.first_road.checked_add(offset)?
+    };
+    epochs.epoch(road).filter(|epoch| epoch.index == index)
+}
+
+fn committee_has_lane(epoch: &Epoch, block: &SignedBlock) -> bool {
+    let Some(header) = block.msg.as_ref().and_then(|b| b.header.as_ref()) else {
+        return false;
+    };
+    lane_of(header)
+        .and_then(|key| epoch.committee.member(&key))
+        .is_some_and(|member| {
+            header.lane_id.as_ref().and_then(|lane| lane.joined) == Some(member.joined)
+        })
 }
 
 impl Node {
@@ -490,7 +516,7 @@ impl Node {
             let first = self.lock().lanes.next(&peer).unwrap_or_default();
             let s = giga::stream_lane_proposals(mux, lane.clone(), first).await?;
             while let Ok(m) = s.recv_msg::<LaneProposal>().await {
-                if let Some(block) = m.lane_proposal {
+                if let Some(block) = m.into_block() {
                     self.take_block(block).await?;
                 }
             }
@@ -507,6 +533,21 @@ impl Node {
     /// Holds a peer's lane block once the blocks before it are held. Its sync
     /// and vote run on their own task, which a dropped peer stream cannot cancel.
     pub(super) async fn take_block(self: &Arc<Self>, block: SignedBlock) -> Result<()> {
+        if let Some(index) = block.epoch_index {
+            let frontier = self.lock_mempool().next_execution().max(self.start);
+            let current = self
+                .epochs
+                .epoch(frontier)
+                .ok_or_else(|| other("unknown execution epoch"))?;
+            let Some(epoch) = lane_proposal_epoch(&*self.epochs, &current, index) else {
+                return Err(other("unknown lane proposal epoch"));
+            };
+            if !committee_has_lane(&epoch, &block)
+                || (index < current.index && !committee_has_lane(&current, &block))
+            {
+                return Err(other("lane proposal is not on a committee lane"));
+            }
+        }
         let checked = Lanes::check(block).map_err(|e| {
             if !e.is_bad_signature() {
                 return other(e);
@@ -518,6 +559,16 @@ impl Node {
             let mut changed = self.changed.subscribe();
             let written = {
                 let mut st = self.lock();
+                if let Some(index) = checked.block().epoch_index {
+                    let frontier = self.lock_mempool().next_execution().max(self.start);
+                    let current = self
+                        .epochs
+                        .epoch(frontier)
+                        .ok_or_else(|| other("unknown execution epoch"))?;
+                    if index < current.index && !committee_has_lane(&current, checked.block()) {
+                        return Ok(());
+                    }
+                }
                 match st.lanes.push_checked(&checked).map_err(other)? {
                     Pushed::Added => {
                         let header = checked.block().msg.as_ref().and_then(|b| b.header.as_ref());

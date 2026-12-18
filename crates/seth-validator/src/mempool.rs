@@ -324,6 +324,10 @@ impl Mempool {
         next < self.executed_below
     }
 
+    pub(crate) fn next_execution(&self) -> u64 {
+        self.executed_below
+    }
+
     pub fn len(&self) -> usize {
         self.queue.len()
     }

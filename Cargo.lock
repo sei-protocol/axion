@@ -4692,6 +4692,7 @@ dependencies = [
  "alloy-primitives",
  "hex",
  "prost",
+ "revm",
  "serde_json",
  "seth-blockstm",
  "seth-crypto",
@@ -4702,6 +4703,8 @@ dependencies = [
  "seth-lthash",
  "seth-ordering",
  "seth-p2p",
+ "seth-pq",
+ "seth-sip5",
  "seth-state-layout",
  "seth-state-sync",
  "seth-types",
@@ -4824,6 +4827,7 @@ dependencies = [
  "seth-executor",
  "seth-gov",
  "seth-ordering",
+ "seth-p2p",
  "seth-state-layout",
  "seth-types",
  "sha2 0.10.9",
@@ -4900,6 +4904,8 @@ dependencies = [
 name = "seth-p2p"
 version = "0.1.0"
 dependencies = [
+ "alloy-primitives",
+ "alloy-rlp",
  "aws-lc-rs",
  "chacha20poly1305",
  "curve25519-dalek",

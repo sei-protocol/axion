@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
 use seth_p2p::autobahn::{
-    msg_hash, Block, BlockHeader, Hash, LaneId, LaneVote, MsgKind, Payload, SignedBlock,
+    lane_proposal_hash, Block, BlockHeader, Hash, LaneId, LaneVote, Payload, SignedBlock,
     SignedLaneVote,
 };
 use seth_p2p::ed25519;
@@ -189,7 +189,7 @@ impl Lanes {
 
     /// Signs `payload` as the next block on this member's own lane and holds it.
     /// The caller must persist the block before sending it.
-    pub fn produce(&mut self, payload: Payload) -> Result<SignedBlock> {
+    pub fn produce(&mut self, payload: Payload, epoch: u64) -> Result<SignedBlock> {
         let Some(lane) = self.lanes.get_mut(&self.key) else {
             return err("this validator has no lane in the committee");
         };
@@ -211,16 +211,12 @@ impl Lanes {
             payload: Some(payload),
         };
         verify_block(&block, &hash).map_err(|e| Error::new(e.to_string()))?;
-        // Lane proposals can cross epoch boundaries: they always use the
-        // final scheduled scheme, unlike the epoch's votes.
-        let sig = signature(
-            u64::MAX,
-            &self.seed,
-            &msg_hash(MsgKind::LaneProposal, &block),
-        );
+        let epoch_index = hot::enabled().then_some(epoch);
+        let sig = signature(epoch, &self.seed, &lane_proposal_hash(&block, epoch_index));
         let signed = SignedBlock {
             msg: Some(block),
             sig,
+            epoch_index,
         };
         lane.blocks.push_back((hash, signed.clone()));
         Ok(signed)
@@ -254,10 +250,13 @@ impl Lanes {
         let Some(sig) = sig.sig.as_deref() else {
             return err("malformed lane proposal signature");
         };
+        if hot::enabled() != signed.epoch_index.is_some() {
+            return err("incorrect lane proposal encoding for this chain");
+        }
         if !hot::verify(
-            u64::MAX,
+            signed.epoch_index.unwrap_or_default(),
             &validator,
-            &msg_hash(MsgKind::LaneProposal, block),
+            &lane_proposal_hash(block, signed.epoch_index),
             sig,
         ) {
             return Err(Error {
@@ -388,7 +387,7 @@ mod tests {
         let mut producer = Lanes::new(a, lanes()).unwrap();
         let mut peer = Lanes::new(b, lanes()).unwrap();
         let blocks: Vec<_> = (0..3)
-            .map(|i| producer.produce(payload(i)).unwrap())
+            .map(|i| producer.produce(payload(i), 0).unwrap())
             .collect();
         let key = ed25519::public(&a);
 
@@ -403,7 +402,7 @@ mod tests {
         assert!(peer.push(forged).is_err());
 
         let mut stolen = Lanes::new(b, lanes()).unwrap();
-        let mut theirs = stolen.produce(payload(0)).unwrap();
+        let mut theirs = stolen.produce(payload(0), 0).unwrap();
         theirs
             .msg
             .as_mut()
@@ -436,17 +435,17 @@ mod tests {
         let mut lanes = Lanes::new(a, [(id(&a), 0)]).unwrap();
         lanes.set_buffer(3);
         for i in 0..3 {
-            lanes.produce(payload(i as u8)).unwrap();
+            lanes.produce(payload(i as u8), 0).unwrap();
         }
         assert!(!lanes.has_capacity());
-        assert!(lanes.produce(payload(0)).is_err());
+        assert!(lanes.produce(payload(0), 0).is_err());
         let tip = *lanes.lanes[&ed25519::public(&a)]
             .blocks
             .back()
             .map(|(h, _)| h)
             .unwrap();
         lanes.prune(&ed25519::public(&a), 1, None);
-        let next = lanes.produce(payload(0)).unwrap();
+        let next = lanes.produce(payload(0), 0).unwrap();
         let header = next.msg.unwrap().header.unwrap();
         assert_eq!(header.block_number, Some(3));
         assert_eq!(header.parent_hash, Some(tip.to_vec()));
@@ -457,7 +456,7 @@ mod tests {
         let seed = [1; 32];
         let mut lanes = Lanes::new(seed, [(id(&seed), 5)]).unwrap();
         lanes.prune(&ed25519::public(&seed), 5, Some([7; 32]));
-        let b = lanes.produce(payload(1)).unwrap();
+        let b = lanes.produce(payload(1), 0).unwrap();
         let header = b.msg.unwrap().header.unwrap();
         assert_eq!(header.block_number, Some(5));
         assert_eq!(header.parent_hash, Some(vec![7; 32]));
@@ -469,7 +468,7 @@ mod tests {
         let key = ed25519::public(&seed);
         let mut lanes = Lanes::new(seed, [(id(&seed), 0)]).unwrap();
         let parent = |lanes: &mut Lanes| {
-            let b = lanes.produce(payload(1))?.msg.unwrap();
+            let b = lanes.produce(payload(1), 0)?.msg.unwrap();
             Ok::<_, Error>(b.header.unwrap().parent_hash.unwrap())
         };
         assert_eq!(parent(&mut lanes).unwrap(), [0; 32]);

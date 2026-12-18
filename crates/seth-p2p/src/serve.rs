@@ -217,10 +217,7 @@ async fn lane_proposals<V: Validator>(s: Stream, v: Arc<V>) -> Result<()> {
         let Some(block) = v.lane_proposal(&lane, number).await? else {
             break;
         };
-        s.send_msg(&LaneProposal {
-            lane_proposal: Some(block),
-        })
-        .await?;
+        s.send_msg(&LaneProposal::from_block(block)).await?;
     }
     s.close();
     Ok(())

@@ -547,6 +547,96 @@ fn classical_state_has_no_registration_height() {
     }
 }
 
+#[cfg(feature = "pq")]
+#[test]
+fn genesis_setup_enables_pq_before_authorizing_the_first_block() {
+    use seth_engine::{HookError, NativeCall, NativeOutcome, NativeState};
+    use seth_pq::account::Key;
+    use seth_sip5::state::{Binding, Params};
+    use seth_sip5::tx::{Fees, PqAuthTx, KECCAK_256};
+    use seth_sip5::{ML_DSA_65, SOLO};
+
+    struct Genesis(Vec<(U256, U256)>, Address);
+    impl Natives for Genesis {
+        fn addresses(&self) -> &[Address] {
+            &[]
+        }
+        fn required_gas(&self, _: Address, _: &[u8]) -> u64 {
+            unreachable!()
+        }
+        fn run(&self, _: &NativeCall<'_>, _: &mut dyn NativeState) -> NativeOutcome {
+            unreachable!()
+        }
+        fn set_up(&self, _: &Env, state: &mut dyn NativeState) -> Result<(), HookError> {
+            state.set_nonce(REGISTRY, 1);
+            state.add_balance(self.1, U256::from(10_000_000));
+            for &(slot, word) in &self.0 {
+                state.put_storage(REGISTRY, slot, word);
+            }
+            Ok(())
+        }
+    }
+
+    let key = Key::from_seed(ML_DSA_65, &[1; 32]).unwrap();
+    let pk = key.public();
+    let sender = seth_sip5::pq_address(ML_DSA_65, &pk);
+    let mut registry = Params::genesis(0, 0).words();
+    registry.extend(
+        Binding {
+            alg: ML_DSA_65,
+            transition_mode: SOLO,
+            migration_nonce: 0,
+            activate_height: 0,
+            key_hash: keccak256(&pk).0,
+        }
+        .words(sender, &pk, None),
+    );
+    let chain = ChainSpec {
+        chain_id: 713_715,
+        spec: SpecId::AMSTERDAM,
+        h_batch: None,
+    };
+    let genesis = Genesis(registry, sender);
+    let execute = |raw| {
+        execute_block_over(
+            &seth_engine::Sequential,
+            &genesis,
+            &mut FlatState::new(),
+            &|_| None,
+            &block(vec![raw]),
+            &chain,
+        )
+    };
+    let mut tx = PqAuthTx {
+        fees: Fees {
+            chain_id: chain.chain_id,
+            nonce: 0,
+            max_priority_fee_per_gas: 0,
+            max_fee_per_gas: 10,
+            gas_limit: 600_000,
+        },
+        to: TxKind::Call(Address::repeat_byte(2)),
+        value: U256::ONE,
+        data: Bytes::new(),
+        access_list: Default::default(),
+        authorization_list: Vec::new(),
+        sender,
+        alg_id: ML_DSA_65,
+        batch: None,
+        relay: None,
+        hash_id: KECCAK_256,
+        leaves: Bytes::new(),
+        classical_signature: Bytes::new(),
+        pq_signature: Bytes::new(),
+    };
+    tx.pq_signature = key.sign(tx.message().as_slice()).into();
+    assert!(execute(tx.encode()).unwrap().receipts[0].status);
+    assert!(matches!(
+        execute(signed_transfer().0),
+        Err(BlockError::InvalidTx { .. })
+    ));
+}
+
 #[test]
 fn admits_what_a_block_may_hold() {
     let (raw, _) = signed_transfer();

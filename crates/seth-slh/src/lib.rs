@@ -466,12 +466,19 @@ impl Signer {
 
     /// Signs `msg` under the empty context, deterministically.
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        self.sign_with_context(msg, &[])
+    }
+
+    pub fn sign_with_context(&self, msg: &[u8], context: &[u8]) -> Vec<u8> {
         match &self.0 {
             Inner::Library(sk) => sk
-                .try_sign_with_context(msg, &[], None)
-                .expect("the context is empty")
+                .try_sign_with_context(msg, context, None)
+                .expect("the context is under 256 bytes")
                 .to_vec(),
-            Inner::Threaded(key, threads) => key.sign(msg, *threads),
+            Inner::Threaded(key, threads) => {
+                let len = u8::try_from(context.len()).expect("the context is under 256 bytes");
+                key.sign_internal(&[&[0, len][..], context, msg].concat(), *threads)
+            }
         }
     }
 }

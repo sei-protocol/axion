@@ -20,9 +20,33 @@ fn refuses_pq_consensus_before_loading_validators() {
         r#"{"pq_consensus":"mldsa65"}"#,
         r#"{"pq_consensus_schedule":[[1,"shake192f"]]}"#,
     ] {
-        let err = load(config.as_bytes()).err().unwrap();
+        let err = load(config.as_bytes(), 1).err().unwrap();
         assert!(err.to_string().contains("--features pq"));
     }
+}
+
+#[cfg(feature = "pq")]
+#[test]
+fn pq_genesis_requires_accounts_and_committee_to_agree() {
+    use crate::startup::check_pq_genesis;
+    use seth_giga::autobahn::Account;
+    use seth_sip5::state::Params;
+
+    let mut alloc = Alloc::from_balances(1, []);
+    assert!(check_pq_genesis(&alloc, false).is_ok());
+    assert!(check_pq_genesis(&alloc, true).is_err());
+
+    let mut storage = Params::genesis(0, 0).words();
+    storage.sort_by_key(|&(slot, _)| slot);
+    alloc.accounts.push((
+        seth_sip5::REGISTRY,
+        Account {
+            storage,
+            ..Default::default()
+        },
+    ));
+    assert!(check_pq_genesis(&alloc, false).is_err());
+    assert!(check_pq_genesis(&alloc, true).is_ok());
 }
 
 #[cfg(feature = "pq")]
@@ -104,7 +128,7 @@ fn rejects_bad_configs() {
         )
     };
     let (k1, k2) = ("11".repeat(32), "22".repeat(32));
-    let load = |json: &str| load(json.as_bytes());
+    let load = |json: &str| load(json.as_bytes(), 1);
     let ok = load(&format!(
         r#"{{"validators":[{},{}]}}"#,
         v(&k1, &k1),

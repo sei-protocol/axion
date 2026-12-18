@@ -1358,7 +1358,7 @@ async fn a_follower_names_and_serves_every_transaction_of_a_batch() {
     assert_eq!(tx, Value::Null);
     // Neither is an envelope that is no whole batch.
     let error = client
-        .request::<Value, _>("sei_sendRawTransactionBatch", rpc_params!["0x74c0"])
+        .request::<Value, _>("sei_sendRawTransactionBatch", rpc_params!["0x75c0"])
         .await
         .expect_err("empty");
     assert!(error.to_string().contains("not a batch"));

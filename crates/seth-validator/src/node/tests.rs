@@ -1671,7 +1671,8 @@ async fn votes_count_in_their_epoch_and_are_recast_in_the_next() {
 fn peer_block(peer: &Node) -> SignedBlock {
     let mut st = peer.lock();
     let payload = peer.lock_mempool().seal(SystemTime::now());
-    st.lanes.produce(payload).unwrap()
+    let epoch = st.epoch.index;
+    st.lanes.produce(payload, epoch).unwrap()
 }
 
 #[tokio::test]
@@ -2185,7 +2186,8 @@ fn a_member_restarted_after_an_empty_commit_chains_to_its_last_block() {
         let n = net.open(0);
         let mut st = n.lock();
         let payload = n.lock_mempool().seal(SystemTime::now());
-        let block = st.lanes.produce(payload).map(|b| b.msg.unwrap());
+        let epoch = st.epoch.index;
+        let block = st.lanes.produce(payload, epoch).map(|b| b.msg.unwrap());
         block.map(|b| b.header.unwrap().parent_hash.unwrap())
     };
     let (full, empty) = (qc(1, 0, 3, [7; 32]), qc(2, 3, 3, [0; 32]));
@@ -2488,7 +2490,7 @@ async fn a_member_restarted_mid_epoch_serves_a_lane_the_epoch_dropped() {
     let mut hashes = Vec::new();
     for n in 0..3 {
         let payload = Mempool::new(net.config(0).limits, 1).seal(SystemTime::now());
-        let block = lane.produce(payload).unwrap();
+        let block = lane.produce(payload, 0).unwrap();
         let header = block.msg.as_ref().and_then(|b| b.header.as_ref()).unwrap();
         hashes.push(block_header_hash(header).unwrap());
         if n == 0 {
@@ -2558,7 +2560,7 @@ async fn a_reopened_lane_keeps_a_log_that_starts_past_its_unserved_road() {
     let mut hashes = Vec::new();
     for n in 0..4 {
         let payload = Mempool::new(net.config(0).limits, 1).seal(SystemTime::now());
-        let block = lane.produce(payload).unwrap();
+        let block = lane.produce(payload, 0).unwrap();
         let header = block.msg.as_ref().and_then(|b| b.header.as_ref()).unwrap();
         hashes.push(block_header_hash(header).unwrap());
         if n >= 2 {

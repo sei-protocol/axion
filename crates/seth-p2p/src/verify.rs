@@ -107,6 +107,10 @@ impl Committee {
         }
         let mut total = 0u64;
         for m in &members {
+            #[cfg(feature = "pq")]
+            if !hot::has_keys(&m.key) {
+                bail!("validator is missing registered PQ keys");
+            }
             if m.weight == 0 {
                 bail!("zero weight");
             }

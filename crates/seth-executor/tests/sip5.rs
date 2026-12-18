@@ -3,7 +3,7 @@
 
 use std::num::NonZeroUsize;
 
-use alloy_consensus::{SignableTransaction, TxEip1559, TxEip7702, TxEnvelope};
+use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_eips::eip7702::Authorization;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
@@ -22,8 +22,9 @@ use seth_sip5::{
     pq_address,
     state::{Binding, Params},
     tx::{self, CreatePqAccountTx, Fees, PqAuthTx, PqTuple, SetPqKeyTx, Tx},
-    DUAL, ML_DSA_65, ML_DSA_87, NO_CUTOFF, REGISTRY, SLH_DSA_SHAKE_192F, SOLO,
+    ML_DSA_65, ML_DSA_87, REGISTRY, SLH_DSA_SHAKE_192F, SOLO,
 };
+use seth_state_layout::{balance_key, flat::Write, nonce_key, storage_key};
 use seth_types::{BlockContext, OrderedBlock};
 
 const CHAIN_ID: u64 = 713_715;
@@ -96,12 +97,12 @@ impl Chain {
 
     /// A chain whose genesis allows ML-DSA-87 and whose parameters `set` changes.
     fn with(engine: &'static dyn Engine, set: impl FnOnce(&mut Params)) -> Self {
-        let params = Params::genesis(0, NO_CUTOFF).allowing(ML_DSA_87);
+        let params = Params::genesis(0, 0).allowing(ML_DSA_87);
         Self::from_params(engine, params, set)
     }
 
     fn genesis(engine: &'static dyn Engine) -> Self {
-        Self::from_params(engine, Params::genesis(0, NO_CUTOFF), |_| {})
+        Self::from_params(engine, Params::genesis(0, 0), |_| {})
     }
 
     fn from_params(
@@ -111,23 +112,59 @@ impl Chain {
     ) -> Self {
         params.admin = address(&classical(ADMIN));
         set(&mut params);
+        let admin = params.admin == address(&classical(ADMIN));
         let words = params
             .words()
             .into_iter()
             .map(|(slot, word)| (slot.to_be_bytes(), word.to_be_bytes()));
         let registry = REGISTRY.into_array();
         let state = FlatState::with_account(0, registry, U256::ZERO, 1, Vec::new(), words).unwrap();
-        Self {
+        let mut chain = Self {
             state,
             height: 10,
             engine,
             h_batch: Some(0),
+        };
+        if admin && params.allowed(ML_DSA_65) {
+            chain.bind_genesis(params.admin, &pq(ML_DSA_65, ADMIN), 0);
         }
+        chain
     }
 
     /// Executes one block of `txs` and moves to the next height.
     fn block(&mut self, txs: Vec<Vec<u8>>) -> BlockOutput {
         self.try_block(txs).unwrap()
+    }
+
+    fn bind_genesis(&mut self, address: Address, key: &Key, nonce: u64) {
+        let public = key.public();
+        let binding = Binding {
+            alg: key.alg(),
+            key_hash: keccak256(&public).0,
+            migration_nonce: 0,
+            activate_height: 0,
+            transition_mode: SOLO,
+        };
+        let mut writes: Vec<_> = binding
+            .words(address, &public, None)
+            .into_iter()
+            .map(|(slot, word)| Write {
+                key: storage_key(&REGISTRY.into_array(), &slot.to_be_bytes()).to_vec(),
+                value: (!word.is_zero()).then(|| word.to_be_bytes::<32>().to_vec()),
+            })
+            .collect();
+        writes.push(Write {
+            key: balance_key(&address.into_array()).to_vec(),
+            value: Some(U256::from(FUNDS).to_be_bytes::<32>().to_vec()),
+        });
+        if nonce != 0 {
+            writes.push(Write {
+                key: nonce_key(&address.into_array()).to_vec(),
+                value: Some(nonce.to_be_bytes().to_vec()),
+            });
+        }
+        writes.sort_by(|a, b| a.key.cmp(&b.key));
+        self.state.apply(0, &writes).unwrap();
     }
 
     /// [`Self::block`], or why the block is not valid.
@@ -249,7 +286,34 @@ fn transfer(key: &SigningKey, nonce: u64, to: Address) -> Vec<u8> {
 }
 
 fn govern(nonce: u64, input: Vec<u8>) -> Vec<u8> {
-    call(&classical(ADMIN), nonce, REGISTRY, 0, input)
+    pq_call(
+        address(&classical(ADMIN)),
+        &pq(ML_DSA_65, ADMIN),
+        nonce,
+        TxKind::Call(REGISTRY),
+        0,
+        input,
+        1_000_000,
+    )
+}
+
+fn pq_call(
+    sender: Address,
+    key: &Key,
+    nonce: u64,
+    to: TxKind,
+    value: u64,
+    input: Vec<u8>,
+    gas: u64,
+) -> Vec<u8> {
+    let mut tx = delegating(sender, nonce, Address::ZERO, Vec::new());
+    tx.fees.gas_limit = gas;
+    tx.to = to;
+    tx.value = U256::from(value);
+    tx.data = input.into();
+    tx.alg_id = key.alg();
+    tx.pq_signature = key.sign(tx.message().as_slice()).into();
+    tx.encode()
 }
 
 fn enable_scheme(alg: u8) -> Vec<u8> {
@@ -305,69 +369,42 @@ fn pq_batch(sender: Address, key: &Key, nonce: u64, count: u64, to: Address) -> 
     txs
 }
 
-/// A `SetPQKeyTx` and who authorizes it.
-struct Bind<'a> {
-    payer: &'a SigningKey,
-    payer_nonce: u64,
-    /// The payer's bound key, when it signs with that.
-    payer_pq: Option<&'a Key>,
-    address: Address,
-    new: &'a Key,
-    migration_nonce: u64,
-    activate_height: u64,
-    transition_mode: u8,
-    /// The target's classical key, for a payer that is not the target.
-    auth_classical: Option<&'a SigningKey>,
-}
-
-impl<'a> Bind<'a> {
-    /// `payer` binds `new` to its own address, SOLO, active at `height`.
-    fn own(payer: &'a SigningKey, payer_nonce: u64, new: &'a Key, height: u64) -> Self {
-        Bind {
-            payer,
-            payer_nonce,
-            payer_pq: None,
-            address: address(payer),
-            new,
-            migration_nonce: 0,
-            activate_height: height,
-            transition_mode: SOLO,
-            auth_classical: None,
-        }
+fn rotation(
+    payer: Address,
+    signer: &Key,
+    nonce: u64,
+    target: Address,
+    new: &Key,
+    rotation_nonce: u64,
+    consent: Option<&Key>,
+) -> SetPqKeyTx {
+    let mut tx = SetPqKeyTx {
+        hash_id: tx::KECCAK_256,
+        fees: fees(nonce, GAS),
+        payer,
+        address: target,
+        alg_id: new.alg(),
+        pk_pq: new.public().into(),
+        migration_nonce: rotation_nonce,
+        activate_height: 0,
+        transition_mode: SOLO,
+        payer_alg_id: signer.alg(),
+        payer_classical_signature: Bytes::new(),
+        payer_pq_signature: Bytes::new(),
+        auth_classical_signature: Bytes::new(),
+        auth_pq_signature: Bytes::new(),
+        pop: Bytes::new(),
+    };
+    if let Some(key) = consent {
+        tx.auth_pq_signature = key.sign(tx.binding_message().as_slice()).into();
     }
-
-    fn tx(&self) -> Vec<u8> {
-        let mut tx = SetPqKeyTx {
-            hash_id: tx::KECCAK_256,
-            fees: fees(self.payer_nonce, 16_700_000),
-            payer: address(self.payer),
-            address: self.address,
-            alg_id: self.new.alg(),
-            pk_pq: self.new.public().into(),
-            migration_nonce: self.migration_nonce,
-            activate_height: self.activate_height,
-            transition_mode: self.transition_mode,
-            payer_alg_id: self.payer_pq.map_or(0, Key::alg),
-            payer_classical_signature: Bytes::new(),
-            payer_pq_signature: Bytes::new(),
-            auth_classical_signature: Bytes::new(),
-            auth_pq_signature: Bytes::new(),
-            pop: Bytes::new(),
-        };
-        if let Some(key) = self.auth_classical {
-            tx.auth_classical_signature = ecdsa(key, tx.binding_message());
-        }
-        tx.pop = self.new.sign(tx.pop_message().as_slice()).into();
-        // The payer signs last: its message covers the other signatures.
-        match self.payer_pq {
-            Some(key) => tx.payer_pq_signature = key.sign(tx.message().as_slice()).into(),
-            None => tx.payer_classical_signature = ecdsa(self.payer, tx.message()),
-        }
-        tx.encode()
-    }
+    tx.pop = new.sign(tx.pop_message().as_slice()).into();
+    tx.payer_pq_signature = signer.sign(tx.message().as_slice()).into();
+    tx
 }
 
 fn create(payer: &SigningKey, nonce: u64, new: &Key, salt: u8, value: u64) -> CreatePqAccountTx {
+    let key = pq(ML_DSA_65, 1);
     let mut tx = CreatePqAccountTx {
         hash_id: tx::KECCAK_256,
         fees: fees(nonce, 16_700_000),
@@ -376,47 +413,36 @@ fn create(payer: &SigningKey, nonce: u64, new: &Key, salt: u8, value: u64) -> Cr
         pk_pq: new.public().into(),
         creation_salt: B256::repeat_byte(salt),
         initial_value: U256::from(value),
-        payer_alg_id: 0,
+        payer_alg_id: key.alg(),
         payer_classical_signature: Bytes::new(),
         payer_pq_signature: Bytes::new(),
         pop: Bytes::new(),
     };
     tx.pop = new.sign(tx.pop_message().as_slice()).into();
-    tx.payer_classical_signature = ecdsa(payer, tx.message());
+    tx.payer_pq_signature = key.sign(tx.message().as_slice()).into();
     tx
 }
 
 #[test]
-fn registers_each_profile_and_spends_with_it() {
-    for alg in [ML_DSA_87, SLH_DSA_SHAKE_192F] {
+fn genesis_bound_accounts_spend_with_each_scheme() {
+    for alg in [ML_DSA_65, ML_DSA_87, SLH_DSA_SHAKE_192F] {
         let mut chain = Chain::new();
-        let (owner, key) = (classical(1), pq(alg, 1));
-        let (me, other) = (address(&owner), address(&classical(2)));
-        // Nothing is bound: a PQAuthTx is refused, a classical one runs.
+        let key = pq(alg, 1);
+        let (me, other) = (address(&classical(1)), Address::repeat_byte(0x42));
         assert_eq!(
             chain.run(pq_transfer(me, &key, None, 0, other)),
             Ran::Unauthorized
         );
-        assert_eq!(chain.run(transfer(&owner, 0, other)), Ran::Ok);
-        assert_eq!(chain.mode(me), Mode::Legacy);
-
-        assert_eq!(
-            chain.run(Bind::own(&owner, 1, &key, chain.height).tx()),
-            Ran::Ok
-        );
+        chain.bind_genesis(me, &key, 0);
         let binding = chain.binding(me).expect("bound");
         assert_eq!((binding.alg, binding.migration_nonce), (alg, 0));
         assert_eq!(binding.key_hash, keccak256(key.public()).0);
         assert_eq!(chain.mode(me), Mode::PqOnly);
-
         let before = chain.balance(other);
-        assert_eq!(chain.run(pq_transfer(me, &key, None, 2, other)), Ran::Ok);
+        assert_eq!(chain.run(pq_transfer(me, &key, None, 0, other)), Ran::Ok);
         assert_eq!(chain.balance(other), before + U256::from(1));
-        // The account has cut over: its classical key no longer spends, and
-        // neither does a PQ key that is not the bound one.
-        assert_eq!(chain.run(transfer(&owner, 3, other)), Ran::Unauthorized);
         assert_eq!(
-            chain.run(pq_transfer(me, &pq(alg, 9), None, 3, other)),
+            chain.run(pq_transfer(me, &pq(alg, 9), None, 1, other)),
             Ran::Unauthorized
         );
     }
@@ -432,50 +458,45 @@ fn genesis_allows_the_primary_and_backup_but_not_optional_ml_dsa_87() {
 
     let (owner, key) = (classical(1), pq(ML_DSA_65, 1));
     let (me, other) = (address(&owner), address(&classical(2)));
-    assert_eq!(
-        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
-        Ran::Ok
-    );
+    chain.bind_genesis(me, &key, 0);
     assert_eq!(chain.binding(me).map(|b| b.alg), Some(ML_DSA_65));
-    assert_eq!(chain.run(pq_transfer(me, &key, None, 1, other)), Ran::Ok);
+    assert_eq!(chain.run(pq_transfer(me, &key, None, 0, other)), Ran::Ok);
 }
 
 #[test]
-fn a_binding_needs_proof_of_possession_and_the_targets_consent() {
+fn a_rotation_needs_proof_of_possession_and_the_targets_consent() {
     let mut chain = Chain::new();
-    let (owner, sponsor, key) = (classical(1), classical(2), pq(ML_DSA_87, 1));
-    let sponsored = |nonce, auth_classical, height| Bind {
-        address: address(&owner),
-        auth_classical,
-        ..Bind::own(&sponsor, nonce, &key, height)
-    };
-    // A sponsor cannot bind a key to an account that did not sign for it,
-    // nor with another account's signature.
-    assert_eq!(
-        chain.run(sponsored(0, None, chain.height).tx()),
-        Ran::Reverted
-    );
-    assert_eq!(
-        chain.run(sponsored(1, Some(&sponsor), chain.height).tx()),
-        Ran::Reverted
-    );
-
-    // A proof of possession by another key installs nothing.
-    let mut forged = Tx::decode(&Bind::own(&owner, 0, &key, chain.height).tx()).unwrap();
-    if let Tx::SetKey(tx) = &mut forged {
-        tx.pop = pq(ML_DSA_87, 2).sign(tx.pop_message().as_slice()).into();
-        tx.payer_classical_signature = ecdsa(&owner, tx.message());
+    let [target, sponsor, unbound] = [1, 2, 3].map(|i| address(&classical(i)));
+    let (old, payer, new) = (pq(ML_DSA_65, 1), pq(ML_DSA_65, 2), pq(ML_DSA_65, 3));
+    chain.bind_genesis(target, &old, 0);
+    chain.bind_genesis(sponsor, &payer, 0);
+    let sponsored =
+        |nonce, account, consent| rotation(sponsor, &payer, nonce, account, &new, 1, consent);
+    let binding = chain.binding(target);
+    for (nonce, account, consent) in [
+        (0, unbound, Some(&old)),
+        (1, target, None),
+        (2, target, Some(&payer)),
+    ] {
+        assert_eq!(
+            chain.run(sponsored(nonce, account, consent).encode()),
+            Ran::Reverted
+        );
     }
+    let mut forged = sponsored(3, target, Some(&old));
+    forged.pop = payer.sign(forged.pop_message().as_slice()).into();
+    forged.payer_pq_signature = payer.sign(forged.message().as_slice()).into();
     assert_eq!(chain.run(forged.encode()), Ran::Reverted);
-    assert_eq!(chain.binding(address(&owner)), None);
-
-    // With the owner's signature the sponsor pays and the owner is bound.
+    assert_eq!(chain.binding(target), binding);
+    assert_eq!(chain.binding(unbound), None);
     assert_eq!(
-        chain.run(sponsored(2, Some(&owner), chain.height).tx()),
+        chain.run(sponsored(4, target, Some(&old)).encode()),
         Ran::Ok
     );
-    assert_eq!(chain.mode(address(&owner)), Mode::PqOnly);
-    assert_eq!(chain.mode(address(&sponsor)), Mode::Legacy);
+    assert_eq!(
+        chain.binding(target).unwrap().key_hash,
+        keccak256(new.public()).0
+    );
 }
 
 #[test]
@@ -484,39 +505,19 @@ fn rotates_and_refuses_a_replay_across_the_rotation() {
     let owner = classical(1);
     let (me, other) = (address(&owner), address(&classical(2)));
     let (first, second) = (pq(ML_DSA_87, 1), pq(SLH_DSA_SHAKE_192F, 2));
-    // A replacement may not activate later than the binding it replaces.
-    let bound_at = chain.height;
-    assert_eq!(
-        chain.run(Bind::own(&owner, 0, &first, bound_at).tx()),
-        Ran::Ok
-    );
-
-    let rotate = |nonce, migration_nonce, signer: &Key, new: &Key, height| {
-        let bind = Bind {
-            payer_pq: Some(signer),
-            migration_nonce,
-            ..Bind::own(&owner, nonce, new, height)
-        };
-        bind.tx()
+    chain.bind_genesis(me, &first, 1);
+    let rotate = |nonce, next, signer: &Key, new: &Key| {
+        rotation(me, signer, nonce, me, new, next, None).encode()
     };
     // Signed by the old key before the rotation, run after it.
     let stale_spend = pq_transfer(me, &first, None, 4, other);
-    let stale_rotation = rotate(4, 1, &first, &pq(ML_DSA_87, 3), bound_at);
+    let stale_rotation = rotate(4, 1, &first, &pq(ML_DSA_87, 3));
 
     // A rotation takes the next migration nonce and the current key.
-    assert_eq!(
-        chain.run(rotate(1, 0, &first, &second, bound_at)),
-        Ran::Reverted
-    );
-    assert_eq!(
-        chain.run(rotate(2, 2, &first, &second, bound_at)),
-        Ran::Reverted
-    );
-    assert_eq!(
-        chain.run(rotate(3, 1, &second, &second, bound_at)),
-        Ran::Unauthorized
-    );
-    let rotation = rotate(3, 1, &first, &second, bound_at);
+    assert_eq!(chain.run(rotate(1, 0, &first, &second)), Ran::Reverted);
+    assert_eq!(chain.run(rotate(2, 2, &first, &second)), Ran::Reverted);
+    assert_eq!(chain.run(rotate(3, 1, &second, &second)), Ran::Unauthorized);
+    let rotation = rotate(3, 1, &first, &second);
     assert_eq!(chain.run(rotation.clone()), Ran::Ok);
     let binding = chain.binding(me).unwrap();
     assert_eq!(
@@ -534,117 +535,45 @@ fn rotates_and_refuses_a_replay_across_the_rotation() {
 }
 
 #[test]
-fn cuts_an_account_over_at_its_height() {
+fn classical_migration_cannot_bind_an_account_on_seth_pq() {
     let mut chain = Chain::new();
-    let owner = classical(1);
-    let (me, other) = (address(&owner), address(&classical(2)));
-    let key = pq(ML_DSA_87, 1);
-    let cutover = chain.height + 4;
-    let bind = Bind {
-        activate_height: cutover,
-        transition_mode: DUAL,
-        ..Bind::own(&owner, 0, &key, 0)
-    };
-    assert_eq!(chain.run(bind.tx()), Ran::Ok);
-
-    // Before the height: classical alone or both keys, never PQ alone.
-    assert_eq!(chain.mode(me), Mode::LegacyOrDual);
-    assert_eq!(chain.run(transfer(&owner, 1, other)), Ran::Ok);
-    assert_eq!(
-        chain.run(pq_transfer(me, &key, None, 2, other)),
-        Ran::Unauthorized
-    );
-    assert_eq!(
-        chain.run(pq_transfer(me, &key, Some(&owner), 2, other)),
-        Ran::Ok
-    );
-    assert_eq!(chain.height, cutover);
-
-    // From the height on: both keys only.
-    assert_eq!(chain.mode(me), Mode::DualOnly);
-    assert_eq!(chain.run(transfer(&owner, 3, other)), Ran::Unauthorized);
-    assert_eq!(
-        chain.run(pq_transfer(me, &key, None, 3, other)),
-        Ran::Unauthorized
-    );
-    let stranger = classical(3);
-    assert_eq!(
-        chain.run(pq_transfer(me, &key, Some(&stranger), 3, other)),
-        Ran::Unauthorized
-    );
-    assert_eq!(
-        chain.run(pq_transfer(me, &key, Some(&owner), 3, other)),
-        Ran::Ok
-    );
-
-    // A replacement cannot postpone the cutover.
-    let later = Bind {
-        payer_pq: Some(&key),
-        migration_nonce: 1,
-        activate_height: cutover + 100,
-        ..Bind::own(&owner, 4, &key, 0)
-    };
-    let mut tx = Tx::decode(&later.tx()).unwrap();
-    if let Tx::SetKey(tx) = &mut tx {
-        tx.payer_classical_signature = ecdsa(&owner, tx.message());
-    }
-    assert_eq!(chain.run(tx.encode()), Ran::Reverted);
-    assert_eq!(chain.binding(me).unwrap().activate_height, cutover);
+    let (owner, new) = (classical(1), pq(ML_DSA_65, 1));
+    let me = address(&owner);
+    let mut legacy = rotation(me, &new, 0, me, &new, 1, None);
+    legacy.payer_alg_id = 0;
+    legacy.payer_pq_signature = Bytes::new();
+    legacy.payer_classical_signature = ecdsa(&owner, legacy.message());
+    assert!(matches!(
+        chain.try_block(vec![legacy.encode()]),
+        Err(BlockError::InvalidTx {
+            reason: InvalidTx::Decode(_),
+            ..
+        })
+    ));
+    assert_eq!(chain.binding(me), None);
 }
 
 #[test]
-fn the_global_cutoff_refuses_classical_senders_but_not_recipients() {
+fn seth_pq_rejects_classical_senders_and_cutoff_changes_from_genesis() {
     let mut chain = Chain::new();
     let (bound, unbound) = (classical(1), classical(2));
-    let key = pq(ML_DSA_87, 1);
-    let late = Bind {
-        activate_height: NO_CUTOFF,
-        ..Bind::own(&bound, 0, &key, 0)
-    };
-    assert_eq!(chain.run(late.tx()), Ran::Ok);
-    assert_eq!(chain.mode(address(&bound)), Mode::LegacyOrPq);
-
-    // Governance needs the notice period, and only the admin governs.
-    let cutoff = chain.height + 100 + 3;
-    let set = |at: u64| [&[0xF0, 1][..], &at.to_be_bytes()].concat();
-    assert_eq!(chain.run(govern(0, set(chain.height + 50))), Ran::Reverted);
-    assert_eq!(
-        chain.run(call(&unbound, 0, REGISTRY, 0, set(cutoff))),
-        Ran::Reverted
-    );
-    assert_eq!(chain.run(govern(1, set(cutoff))), Ran::Ok);
-    assert_eq!(Params::read(chain.slot()).unwrap().h_q, cutoff);
-
-    chain.height = cutoff - 1;
-    assert_eq!(chain.run(transfer(&unbound, 1, address(&bound))), Ran::Ok);
-
-    // At the cutoff the unbound account is INVALID as a sender and the
-    // bound one is PQ_ONLY, though its own cutover was never to come.
-    assert_eq!(chain.height, cutoff);
-    assert_eq!(chain.mode(address(&unbound)), Mode::Invalid);
-    assert_eq!(chain.mode(address(&bound)), Mode::PqOnly);
-    assert_eq!(
-        chain.run(transfer(&unbound, 2, address(&bound))),
-        Ran::Unauthorized
-    );
-    assert_eq!(
-        chain.run(transfer(&bound, 1, address(&unbound))),
-        Ran::Unauthorized
-    );
-    // Nor can it still bind a key with its classical signature.
-    let key2 = pq(ML_DSA_87, 2);
-    assert_eq!(
-        chain.run(Bind::own(&unbound, 2, &key2, cutoff).tx()),
-        Ran::Unauthorized
-    );
-
-    // The unbound account is still a transfer target, and keeps its funds.
-    let before = chain.balance(address(&unbound));
-    let pay = pq_transfer(address(&bound), &key, None, 1, address(&unbound));
-    assert_eq!(chain.run(pay), Ran::Ok);
-    assert_eq!(chain.balance(address(&unbound)), before + U256::from(1));
-    // The admin is unbound too: after the cutoff it governs nothing.
-    assert_eq!(chain.run(govern(2, set(NO_CUTOFF))), Ran::Unauthorized);
+    let (me, other) = (address(&bound), address(&unbound));
+    let key = pq(ML_DSA_65, 1);
+    chain.bind_genesis(me, &key, 0);
+    for (sender, target) in [(&bound, other), (&unbound, me)] {
+        assert!(matches!(
+            chain.try_block(vec![transfer(sender, 0, target)]),
+            Err(BlockError::InvalidTx {
+                reason: InvalidTx::Decode(_),
+                ..
+            })
+        ));
+    }
+    let cutoff = [&[0xf0, 1][..], &(chain.height + 1_000).to_be_bytes()].concat();
+    assert_eq!(chain.run(govern(0, cutoff)), Ran::Reverted);
+    assert_eq!(Params::read(chain.slot()).unwrap().h_q, 0);
+    assert_eq!(chain.run(pq_transfer(me, &key, None, 0, other)), Ran::Ok);
+    assert_eq!(chain.balance(other), U256::from(FUNDS + 1));
 }
 
 #[test]
@@ -678,26 +607,32 @@ fn governance_rejects_invalid_scheme_enables() {
     assert_eq!(unknown.run(govern(0, enable_scheme(0x0c))), Ran::Reverted);
 
     let mut non_governance = Chain::new();
+    let sender = address(&classical(1));
+    let key = pq(ML_DSA_65, 1);
+    non_governance.bind_genesis(sender, &key, 0);
     assert_eq!(
-        non_governance.run(call(
-            &classical(1),
+        non_governance.run(pq_call(
+            sender,
+            &key,
             0,
-            REGISTRY,
+            TxKind::Call(REGISTRY),
             0,
-            enable_scheme(ML_DSA_87)
+            enable_scheme(ML_DSA_87),
+            GAS
         )),
         Ran::Reverted
     );
 
     let mut nonzero_value = Chain::new();
     assert_eq!(
-        nonzero_value.run(call_with(
-            &classical(ADMIN),
+        nonzero_value.run(pq_call(
+            address(&classical(ADMIN)),
+            &pq(ML_DSA_65, ADMIN),
             0,
-            1_000_000,
-            REGISTRY,
+            TxKind::Call(REGISTRY),
             1,
-            enable_scheme(ML_DSA_87)
+            enable_scheme(ML_DSA_87),
+            GAS
         )),
         Ran::Reverted
     );
@@ -719,6 +654,8 @@ fn governance_rejects_invalid_scheme_enables() {
 fn a_sponsor_creates_a_funded_pq_account() {
     let mut chain = Chain::new();
     let (sponsor, key) = (classical(1), pq(ML_DSA_87, 7));
+    let payer = pq(ML_DSA_65, 1);
+    chain.bind_genesis(address(&sponsor), &payer, 0);
     let tx = create(&sponsor, 0, &key, 1, 5_000_000);
     let created = create_address(&tx.pop_message().0, 0);
     let output = chain.block(vec![tx.encode()]);
@@ -746,7 +683,7 @@ fn a_sponsor_creates_a_funded_pq_account() {
     forged.pop = pq(ML_DSA_87, 8)
         .sign(forged.pop_message().as_slice())
         .into();
-    forged.payer_classical_signature = ecdsa(&sponsor, forged.message());
+    forged.payer_pq_signature = payer.sign(forged.message().as_slice()).into();
     let target = create_address(&forged.pop_message().0, 0);
     assert_eq!(chain.run(forged.encode()), Ran::Reverted);
     assert_eq!(
@@ -767,38 +704,8 @@ fn forwarder() -> Vec<u8> {
     code
 }
 
-/// A call from `key` to itself, which it delegates to `code` in the same
-/// transaction.
-fn delegated(key: &SigningKey, nonce: u64, code: Address, value: u64, input: Vec<u8>) -> Vec<u8> {
-    let authorization = Authorization {
-        chain_id: U256::from(CHAIN_ID),
-        address: code,
-        nonce: nonce + 1,
-    };
-    let sig = ecdsa(key, authorization.signature_hash());
-    let signature = Signature::from_bytes_and_parity(&sig[1..], sig[0] == 1);
-    let tx = TxEip7702 {
-        chain_id: CHAIN_ID,
-        nonce,
-        gas_limit: GAS,
-        max_fee_per_gas: 10,
-        max_priority_fee_per_gas: 0,
-        to: address(key),
-        value: U256::from(value),
-        access_list: Default::default(),
-        input: input.into(),
-        authorization_list: vec![authorization.into_signed(signature)],
-    };
-    let sig = ecdsa(key, tx.signature_hash());
-    let signature = Signature::from_bytes_and_parity(&sig[1..], sig[0] == 1);
-    let mut raw = Vec::new();
-    TxEnvelope::from(tx.into_signed(signature)).encode_2718(&mut raw);
-    raw
-}
-
 #[test]
 fn the_registry_runs_a_transaction_only_as_that_transaction() {
-    let plain = |nonce, value, input| call_with(&classical(1), nonce, GAS, REGISTRY, value, input);
     let stm = BlockStm {
         workers: NonZeroUsize::new(4).unwrap(),
         min_txs: 0,
@@ -819,6 +726,22 @@ fn the_registry_runs_a_transaction_only_as_that_transaction() {
         let mut chain = Chain::on(engine);
         let (sponsor, key) = (classical(1), pq(ML_DSA_87, 7));
         let payer = address(&sponsor);
+        let payer_key = pq(ML_DSA_65, 1);
+        chain.bind_genesis(payer, &payer_key, 0);
+        let delegate_sender = address(&classical(2));
+        let delegate_key = pq(ML_DSA_65, 2);
+        chain.bind_genesis(delegate_sender, &delegate_key, 0);
+        let plain = |nonce, value, input| {
+            pq_call(
+                payer,
+                &payer_key,
+                nonce,
+                TxKind::Call(REGISTRY),
+                value,
+                input,
+                GAS,
+            )
+        };
         let tx = create(&sponsor, 0, &key, 1, 5_000_000);
         let (pop, raw) = (tx.pop_message().0, tx.encode());
         assert_eq!(chain.run(raw.clone()), Ran::Ok);
@@ -839,30 +762,46 @@ fn the_registry_runs_a_transaction_only_as_that_transaction() {
             chain.binding(create_address(&unrun.pop_message().0, 0)),
             None
         );
-        let bind = Bind::own(&sponsor, 3, &key, chain.height).tx();
+        let bind = rotation(payer, &payer_key, 3, payer, &key, 1, None).encode();
         assert_eq!(chain.run(plain(3, 0, bind)), Ran::Reverted);
-        assert_eq!(chain.binding(payer), None);
+        assert_eq!(chain.binding(payer).unwrap().migration_nonce, 0);
 
         // Nor through code the payer delegates to, which calls as the payer.
         let mut init = vec![0x60, 0x28, 0x80, 0x60, 0x09, 0x5f, 0x39, 0x5f, 0xf3];
         init.extend(forwarder());
-        let deploy = TxEip1559 {
-            chain_id: CHAIN_ID,
-            nonce: 4,
-            gas_limit: 1_000_000,
-            max_fee_per_gas: 10,
-            to: TxKind::Create,
-            input: init.into(),
-            ..Default::default()
-        };
-        let sig = ecdsa(&sponsor, deploy.signature_hash());
-        let signature = Signature::from_bytes_and_parity(&sig[1..], sig[0] == 1);
-        let mut deploy_raw = Vec::new();
-        TxEnvelope::from(deploy.into_signed(signature)).encode_2718(&mut deploy_raw);
-        assert_eq!(chain.run(deploy_raw), Ran::Ok);
+        assert_eq!(
+            chain.run(pq_call(
+                payer,
+                &payer_key,
+                4,
+                TxKind::Create,
+                0,
+                init,
+                1_000_000
+            )),
+            Ran::Ok
+        );
         let code = payer.create(4);
         assert_eq!(
-            chain.run(delegated(&sponsor, 5, code, 5_000_000, raw)),
+            chain.run(pq_delegating(
+                delegate_sender,
+                &delegate_key,
+                0,
+                Address::repeat_byte(0x42),
+                vec![tx::Authorization::Pq(pq_tuple(payer, &payer_key, 5, code))]
+            )),
+            Ran::Ok
+        );
+        assert_eq!(
+            chain.run(pq_call(
+                payer,
+                &payer_key,
+                6,
+                TxKind::Call(payer),
+                5_000_000,
+                raw,
+                GAS
+            )),
             Ran::Reverted
         );
         assert_eq!(chain.binding(create_address(&pop, 1)), None);
@@ -874,37 +813,39 @@ fn the_registry_runs_a_transaction_only_as_that_transaction() {
 }
 
 #[test]
-fn dust_bricks_a_derived_address_but_only_delays_a_created_one() {
+fn rotation_cannot_create_a_binding_and_creation_skips_dusted_probes() {
     let mut chain = Chain::new();
     let (sponsor, griefer) = (classical(1), classical(2));
 
-    // Derived path: the address is the key's, and needs no signature of it.
-    let key = pq(ML_DSA_87, 7);
-    let derived = |nonce, key: &Key, height| {
-        let bind = Bind {
-            address: pq_address(key.alg(), &key.public()),
-            ..Bind::own(&sponsor, nonce, key, height)
-        };
-        bind.tx()
-    };
-    assert_eq!(chain.run(derived(0, &key, chain.height)), Ran::Ok);
-    assert_eq!(
-        chain.mode(pq_address(ML_DSA_87, &key.public())),
-        Mode::PqOnly
-    );
-
-    // One wei sent first disqualifies a derived address for good.
+    let payer = pq(ML_DSA_65, 1);
+    let griefer_key = pq(ML_DSA_65, 2);
+    let (payer_address, griefer_address) = (address(&sponsor), address(&griefer));
+    chain.bind_genesis(payer_address, &payer, 0);
+    chain.bind_genesis(griefer_address, &griefer_key, 0);
     let victim = pq(ML_DSA_87, 8);
-    let dusted = pq_address(ML_DSA_87, &victim.public());
-    assert_eq!(chain.run(transfer(&griefer, 0, dusted)), Ran::Ok);
-    assert_eq!(chain.run(derived(1, &victim, chain.height)), Ran::Reverted);
-    assert_eq!(chain.binding(dusted), None);
+    let derived = pq_address(victim.alg(), &victim.public());
+    let attempt = rotation(payer_address, &payer, 0, derived, &victim, 1, Some(&victim));
+    assert_eq!(chain.run(attempt.encode()), Ran::Reverted);
+    assert_eq!(chain.binding(derived), None);
+    assert_eq!(
+        chain.run(pq_transfer(griefer_address, &griefer_key, None, 0, derived)),
+        Ran::Ok
+    );
+    let attempt = rotation(payer_address, &payer, 1, derived, &victim, 1, Some(&victim));
+    assert_eq!(chain.run(attempt.encode()), Ran::Reverted);
+    assert_eq!(chain.binding(derived), None);
 
     // Assigned creation skips a dusted candidate and takes the next.
     let tx = create(&sponsor, 2, &victim, 1, 9);
     let message = tx.pop_message().0;
     assert_eq!(
-        chain.run(transfer(&griefer, 1, create_address(&message, 0))),
+        chain.run(pq_transfer(
+            griefer_address,
+            &griefer_key,
+            None,
+            1,
+            create_address(&message, 0)
+        )),
         Ran::Ok
     );
     assert_eq!(chain.run(tx.encode()), Ran::Ok);
@@ -915,7 +856,15 @@ fn dust_bricks_a_derived_address_but_only_delays_a_created_one() {
     // With every candidate dusted the attempt fails; a new salt succeeds.
     let tx = create(&sponsor, 3, &victim, 2, 9);
     let message = tx.pop_message().0;
-    let dust = (0..8).map(|i| transfer(&griefer, 2 + i, create_address(&message, i)));
+    let dust = (0..8).map(|i| {
+        pq_transfer(
+            griefer_address,
+            &griefer_key,
+            None,
+            2 + i,
+            create_address(&message, i),
+        )
+    });
     assert_eq!(chain.block(dust.collect()).receipts.len(), 8);
     assert_eq!(chain.run(tx.encode()), Ran::Reverted);
     assert_eq!(
@@ -932,10 +881,7 @@ fn a_deprecated_algorithm_locks_its_accounts() {
     let owner = classical(1);
     let (me, other) = (address(&owner), address(&classical(2)));
     let key = pq(SLH_DSA_SHAKE_192F, 1);
-    assert_eq!(
-        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
-        Ran::Ok
-    );
+    chain.bind_genesis(me, &key, 1);
 
     let at = chain.height + 100 + 1;
     let deprecate = |alg, at: u64| [&[0xF0, 2][..], &at.to_be_bytes(), &[alg]].concat();
@@ -945,16 +891,11 @@ fn a_deprecated_algorithm_locks_its_accounts() {
     );
     // Announced: no new binding takes it, existing ones still sign.
     let late = pq(SLH_DSA_SHAKE_192F, 2);
-    let bind = Bind::own(&owner, 0, &late, chain.height);
+    let sponsor = address(&classical(3));
+    let sponsor_key = pq(ML_DSA_65, 3);
+    chain.bind_genesis(sponsor, &sponsor_key, 0);
     assert_eq!(
-        chain.run(
-            Bind {
-                payer: &classical(3),
-                address: address(&classical(3)),
-                ..bind
-            }
-            .tx()
-        ),
+        chain.run(rotation(sponsor, &sponsor_key, 0, sponsor, &late, 1, None).encode()),
         Ran::Reverted
     );
     assert_eq!(chain.run(pq_transfer(me, &key, None, 1, other)), Ran::Ok);
@@ -970,12 +911,15 @@ fn a_deprecated_algorithm_locks_its_accounts() {
         chain.run(pq_transfer(me, &key, None, 2, other)),
         Ran::Unauthorized
     );
-    assert_eq!(chain.run(transfer(&owner, 2, other)), Ran::Unauthorized);
+    assert!(matches!(
+        chain.try_block(vec![transfer(&owner, 2, other)]),
+        Err(BlockError::InvalidTx { .. })
+    ));
     assert!(chain.binding(me).is_some());
 }
 
 #[test]
-fn the_slh_dsa_profile_binds_rotates_both_ways_and_outlives_the_cutoff() {
+fn the_slh_dsa_profile_rotates_both_ways_from_genesis() {
     let mut chain = Chain::new();
     let (owner, late) = (classical(1), classical(2));
     let (me, other) = (address(&owner), address(&late));
@@ -984,16 +928,9 @@ fn the_slh_dsa_profile_binds_rotates_both_ways_and_outlives_the_cutoff() {
         pq(ML_DSA_87, 2),
         pq(SLH_DSA_SHAKE_192F, 3),
     );
-    let bound_at = chain.height;
-
-    // Bind SLH-DSA with the classical key, then spend with it alone.
-    assert_eq!(
-        chain.run(Bind::own(&owner, 0, &slh, bound_at).tx()),
-        Ran::Ok
-    );
+    chain.bind_genesis(me, &slh, 1);
     assert_eq!(chain.binding(me).unwrap().alg, SLH_DSA_SHAKE_192F);
     assert_eq!(chain.mode(me), Mode::PqOnly);
-    assert_eq!(chain.run(transfer(&owner, 1, other)), Ran::Unauthorized);
     assert_eq!(chain.run(pq_transfer(me, &slh, None, 1, other)), Ran::Ok);
     // A signature of the other profile, or of another SLH-DSA key, is not
     // the bound key's.
@@ -1006,13 +943,8 @@ fn the_slh_dsa_profile_binds_rotates_both_ways_and_outlives_the_cutoff() {
         Ran::Unauthorized
     );
 
-    let rotate = |nonce, migration_nonce, signer: &Key, new: &Key| {
-        let bind = Bind {
-            payer_pq: Some(signer),
-            migration_nonce,
-            ..Bind::own(&owner, nonce, new, bound_at)
-        };
-        bind.tx()
+    let rotate = |nonce, next, signer: &Key, new: &Key| {
+        rotation(me, signer, nonce, me, new, next, None).encode()
     };
     // SLH-DSA to ML-DSA: the SLH-DSA key signs the rotation.
     assert_eq!(chain.run(rotate(2, 1, &ml, &ml)), Ran::Unauthorized);
@@ -1046,25 +978,6 @@ fn the_slh_dsa_profile_binds_rotates_both_ways_and_outlives_the_cutoff() {
         Ran::Unauthorized
     );
     assert_eq!(chain.run(pq_transfer(me, &slh2, None, 5, other)), Ran::Ok);
-
-    // A second account binds SLH-DSA for a height that never comes; the
-    // global cutoff makes it PQ_ONLY all the same.
-    let key = pq(SLH_DSA_SHAKE_192F, 4);
-    let never = Bind {
-        activate_height: NO_CUTOFF,
-        ..Bind::own(&late, 0, &key, 0)
-    };
-    assert_eq!(chain.run(never.tx()), Ran::Ok);
-    assert_eq!(chain.mode(other), Mode::LegacyOrPq);
-    let cutoff = chain.height + 100 + 2;
-    let set = [&[0xF0, 1][..], &cutoff.to_be_bytes()].concat();
-    assert_eq!(chain.run(govern(0, set)), Ran::Ok);
-    chain.height = cutoff;
-    assert_eq!(chain.mode(other), Mode::PqOnly);
-    assert_eq!(chain.mode(me), Mode::PqOnly);
-    assert_eq!(chain.run(transfer(&late, 1, me)), Ran::Unauthorized);
-    assert_eq!(chain.run(pq_transfer(other, &key, None, 1, me)), Ran::Ok);
-    assert_eq!(chain.run(pq_transfer(me, &slh2, None, 6, other)), Ran::Ok);
 }
 
 /// Which of `txs` ran in the block of them that gave `output`: the others
@@ -1087,33 +1000,31 @@ fn refused(txs: &[Vec<u8>], output: &BlockOutput) -> Vec<Option<&'static str>> {
 fn a_block_verifies_only_the_bytes_it_has_counted() {
     const FULL: Option<&str> = Some("MaxPQAuthBytesPerBlock reached");
     const UNSIGNED: Option<&str> = Some("signatures do not authorize the sender in its mode");
-    let keys: Vec<_> = (1..=3).map(|b| (classical(b), pq(ML_DSA_87, b))).collect();
+    let keys: Vec<_> = (1..=3).map(|b| (classical(b), pq(ML_DSA_65, b))).collect();
     let [a, b] = [0, 1].map(|i| address(&keys[i].0));
     let lone = |i: usize, nonce| pq_transfer(address(&keys[i].0), &keys[i].1, None, nonce, a);
     let bytes = |raw: &[u8]| match Tx::decode(raw).unwrap() {
         Tx::Auth(tx) => tx.auth_bytes(),
         _ => unreachable!(),
     };
-    // Two lone transfers fit a block, and so does the one binding of each
-    // block below.
+    // Two lone transfers fit a block.
     let each = bytes(&lone(0, 1));
     let mut chain = Chain::with(&Sequential, |params| {
         params.max_auth_bytes_per_block = 2 * each;
     });
     for (owner, key) in &keys {
-        let bind = Bind::own(owner, 0, key, chain.height).tx();
-        assert_eq!(chain.run(bind), Ran::Ok);
+        chain.bind_genesis(address(owner), key, 1);
     }
     let encode = |txs: &[PqAuthTx]| txs.iter().map(PqAuthTx::encode).collect::<Vec<_>>();
 
     // A signature that does not verify was read all the same: its bytes are
     // spent, and the block has room for one more transfer, not two.
-    let forged = pq_transfer(a, &pq(ML_DSA_87, 9), None, 1, b);
+    let forged = pq_transfer(a, &pq(ML_DSA_65, 9), None, 1, b);
     let txs = vec![forged, lone(1, 1), lone(2, 1)];
     let output = chain.block(txs.clone());
     assert_eq!(refused(&txs, &output), [UNSIGNED, None, FULL]);
     // So is a forged batch's, which counts every transaction of it.
-    let forged = encode(&pq_batch(a, &pq(ML_DSA_87, 9), 1, 2, b));
+    let forged = encode(&pq_batch(a, &pq(ML_DSA_65, 9), 1, 2, b));
     assert!(forged.iter().map(|tx| bytes(tx)).sum::<u64>() > each);
     let txs = [forged, vec![lone(1, 2), lone(2, 1)]].concat();
     let output = chain.block(txs.clone());
@@ -1162,10 +1073,9 @@ fn a_block_verifies_only_the_bytes_it_has_counted() {
 #[test]
 fn a_batch_first_member_pays_for_verification_and_each_pays_for_its_leaf() {
     let mut chain = Chain::new();
-    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (owner, key) = (classical(1), pq(ML_DSA_65, 1));
     let (me, other) = (address(&owner), address(&classical(2)));
-    let bind = Bind::own(&owner, 0, &key, chain.height).tx();
-    assert_eq!(chain.run(bind), Ran::Ok);
+    chain.bind_genesis(me, &key, 1);
     let txs = pq_batch(me, &key, 1, 3, other);
     let decoded: Vec<_> = txs
         .iter()
@@ -1181,7 +1091,7 @@ fn a_batch_first_member_pays_for_verification_and_each_pays_for_its_leaf() {
         txs.iter().zip(&decoded).zip(&output.receipts).enumerate()
     {
         let verification = if index == 0 {
-            seth_sip5::gas::verify(ML_DSA_87) + seth_sip5::gas::BINDING_READ
+            seth_sip5::gas::verify(ML_DSA_65) + seth_sip5::gas::BINDING_READ
         } else {
             0
         };
@@ -1219,10 +1129,9 @@ fn a_batch_rejected_at_its_first_nonce_executes_no_member() {
         stm2,
     ] {
         let mut chain = Chain::on(engine);
-        let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+        let (owner, key) = (classical(1), pq(ML_DSA_65, 1));
         let (me, other) = (address(&owner), address(&classical(2)));
-        let bind = Bind::own(&owner, 0, &key, chain.height).tx();
-        assert_eq!(chain.run(bind), Ran::Ok);
+        chain.bind_genesis(me, &key, 1);
         let balance = chain.balance(me);
         let other_balance = chain.balance(other);
         let mut txs = pq_batch(me, &key, 1, 3, other);
@@ -1263,14 +1172,10 @@ fn a_delegation_before_a_batch_cannot_start_it_at_the_second_member() {
     for engine in engines() {
         let mut chain = Chain::on(engine);
         let (owner, payer) = (classical(1), classical(2));
-        let (key, payer_key) = (pq(ML_DSA_87, 1), pq(ML_DSA_87, 2));
+        let (key, payer_key) = (pq(ML_DSA_65, 1), pq(ML_DSA_65, 2));
         let (me, sponsor, other) = (address(&owner), address(&payer), address(&classical(3)));
-        for (owner, key) in [(&owner, &key), (&payer, &payer_key)] {
-            assert_eq!(
-                chain.run(Bind::own(owner, 0, key, chain.height).tx()),
-                Ran::Ok
-            );
-        }
+        chain.bind_genesis(me, &key, 1);
+        chain.bind_genesis(sponsor, &payer_key, 1);
         let list = vec![tx::Authorization::Pq(pq_tuple(me, &key, 1, Address::ZERO))];
         let mut txs = vec![pq_delegating(sponsor, &payer_key, 1, other, list)];
         txs.extend(pq_batch(me, &key, 1, 3, other).iter().map(PqAuthTx::encode));
@@ -1285,25 +1190,23 @@ fn a_delegation_before_a_batch_cannot_start_it_at_the_second_member() {
 #[test]
 fn a_payer_signs_for_the_signatures_its_transaction_carries() {
     let mut chain = Chain::new();
-    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
-    let had = chain.balance(address(&owner));
-    // Another proof of possession, or another target signature, is another
-    // transaction, which the payer did not sign: it is not charged for it.
-    let Tx::SetKey(bind) = Tx::decode(&Bind::own(&owner, 0, &key, chain.height + 5).tx()).unwrap()
-    else {
-        unreachable!()
-    };
+    let (owner, target) = (classical(1), address(&classical(2)));
+    let (payer, old, new) = (pq(ML_DSA_65, 1), pq(ML_DSA_65, 2), pq(ML_DSA_65, 3));
+    let me = address(&owner);
+    chain.bind_genesis(me, &payer, 0);
+    chain.bind_genesis(target, &old, 0);
+    let had = chain.balance(me);
+    let bind = rotation(me, &payer, 0, target, &new, 1, Some(&old));
     let mut other = bind.clone();
-    other.pop = pq(ML_DSA_87, 2).sign(bind.pop_message().as_slice()).into();
+    other.pop = payer.sign(bind.pop_message().as_slice()).into();
     assert_eq!(chain.run(other.encode()), Ran::Unauthorized);
     let mut other = bind.clone();
-    other.auth_classical_signature = ecdsa(&classical(2), bind.binding_message());
+    other.auth_pq_signature = payer.sign(bind.binding_message().as_slice()).into();
     assert_eq!(chain.run(other.encode()), Ran::Unauthorized);
-    let made = create(&owner, 0, &key, 1, 5);
-    let mut other = made.clone();
-    other.pop = pq(ML_DSA_87, 2).sign(made.pop_message().as_slice()).into();
-    assert_eq!(chain.run(other.encode()), Ran::Unauthorized);
-    assert_eq!(chain.balance(address(&owner)), had);
+    let mut made = create(&owner, 0, &new, 1, 5);
+    made.pop = payer.sign(made.pop_message().as_slice()).into();
+    assert_eq!(chain.run(made.encode()), Ran::Unauthorized);
+    assert_eq!(chain.balance(me), had);
     assert_eq!(chain.run(bind.encode()), Ran::Ok);
 }
 
@@ -1322,22 +1225,36 @@ fn ran(txs: &[Vec<u8>], output: &BlockOutput) -> Vec<bool> {
 
 #[test]
 fn one_signature_authorizes_a_whole_batch_and_nothing_less() {
-    for alg in [ML_DSA_87, SLH_DSA_SHAKE_192F] {
+    for alg in [ML_DSA_65, SLH_DSA_SHAKE_192F] {
         let mut chain = Chain::new();
         let (owner, key) = (classical(1), pq(alg, 1));
         let (me, other) = (address(&owner), address(&classical(2)));
-        let bind = Bind::own(&owner, 0, &key, chain.height).tx();
-        assert_eq!(chain.run(bind), Ran::Ok);
+        chain.bind_genesis(me, &key, 1);
+        let interleaved = pq(ML_DSA_65, 3);
+        let third_account = address(&classical(3));
+        chain.bind_genesis(third_account, &interleaved, 0);
         let encode = |txs: &[PqAuthTx]| txs.iter().map(PqAuthTx::encode).collect::<Vec<_>>();
 
         // A batch runs among other transactions, wherever the block's order
         // puts its own, each with its receipt.
-        assert_eq!(chain.run(transfer(&classical(3), 0, other)), Ran::Ok);
+        assert_eq!(
+            chain.run(pq_transfer(third_account, &interleaved, None, 0, other)),
+            Ran::Ok
+        );
         let mut third = 1..;
         let before = chain.balance(other);
         let batch = pq_batch(me, &key, 1, 4, other);
         let mut txs = encode(&batch);
-        txs.insert(2, transfer(&classical(3), third.next().unwrap(), other));
+        txs.insert(
+            2,
+            pq_transfer(
+                third_account,
+                &interleaved,
+                None,
+                third.next().unwrap(),
+                other,
+            ),
+        );
         txs.push(pq_transfer(me, &key, None, 5, other));
         let output = chain.block(txs.clone());
         assert_eq!(ran(&txs, &output), [true; 6]);
@@ -1362,7 +1279,13 @@ fn one_signature_authorizes_a_whole_batch_and_nothing_less() {
             encode(&changed),
         ] {
             let mut txs = broken.clone();
-            txs.push(transfer(&classical(3), third.next().unwrap(), other));
+            txs.push(pq_transfer(
+                third_account,
+                &interleaved,
+                None,
+                third.next().unwrap(),
+                other,
+            ));
             let output = chain.block(txs.clone());
             let mut want = vec![false; broken.len()];
             want.push(true);
@@ -1415,17 +1338,14 @@ fn plan_cut(chain: &Chain, raw: &[Vec<u8>]) -> Planned {
 #[test]
 fn a_cut_and_an_ordered_block_agree_on_receipts_around_a_refusal() {
     let mut chain = Chain::new();
-    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (owner, key) = (classical(1), pq(ML_DSA_65, 1));
     let (me, other) = (address(&owner), address(&classical(2)));
-    assert_eq!(
-        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
-        Ran::Ok
-    );
+    chain.bind_genesis(me, &key, 1);
 
-    // The classical key can no longer spend. The PQ transfers arrive out of nonce order.
+    // The wrong PQ key cannot spend. The PQ transfers arrive out of nonce order.
     let mut raw = vec![
         pq_transfer(me, &key, None, 2, other),
-        transfer(&owner, 2, other),
+        pq_transfer(me, &pq(ML_DSA_65, 9), None, 2, other),
         pq_transfer(me, &key, None, 1, other),
     ];
     let cut = plan_cut(&chain, &raw);
@@ -1452,12 +1372,9 @@ fn a_cut_and_an_ordered_block_agree_on_receipts_around_a_refusal() {
 #[test]
 fn a_cut_executes_only_complete_replacements() {
     let mut chain = Chain::new();
-    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (owner, key) = (classical(1), pq(ML_DSA_65, 1));
     let (me, other) = (address(&owner), address(&classical(2)));
-    assert_eq!(
-        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
-        Ran::Ok
-    );
+    chain.bind_genesis(me, &key, 1);
     let batch = |tips: &[u128]| {
         let mut txs = pq_batch(me, &key, 1, tips.len() as u64, other);
         for (tx, &tip) in txs.iter_mut().zip(tips) {
@@ -1496,12 +1413,9 @@ fn a_cut_executes_only_complete_replacements() {
 #[test]
 fn a_member_that_names_another_batch_does_not_spoil_this_one() {
     let mut chain = Chain::new();
-    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (owner, key) = (classical(1), pq(ML_DSA_65, 1));
     let (me, other) = (address(&owner), address(&classical(2)));
-    assert_eq!(
-        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
-        Ran::Ok
-    );
+    chain.bind_genesis(me, &key, 1);
     let batch = pq_batch(me, &key, 1, 3, other);
     // Unsigned, at a nonce the batch does not use, naming a longer batch
     // with the same sender and first nonce.
@@ -1521,17 +1435,14 @@ fn a_member_that_names_another_batch_does_not_spoil_this_one() {
 
 #[test]
 fn a_cut_orders_authorized_candidates_and_keeps_original_positions() {
-    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (owner, key) = (classical(1), pq(ML_DSA_65, 1));
     let (me, other) = (address(&owner), address(&classical(2)));
     let batch = pq_batch(me, &key, 1, 3, other);
     let mut chain = Chain::with(&Sequential, |params| {
         params.max_auth_bytes_per_block =
             batch.iter().map(PqAuthTx::auth_bytes).sum::<u64>() + batch[0].auth_bytes();
     });
-    assert_eq!(
-        chain.run(Bind::own(&owner, 0, &key, chain.height).tx()),
-        Ran::Ok
-    );
+    chain.bind_genesis(me, &key, 1);
     let plan = |raw: &[Vec<u8>]| plan_cut(&chain, raw);
     let single = pq_transfer(me, &key, None, 1, other);
     let Tx::Auth(mut alternative) = Tx::decode(&single).unwrap() else {
@@ -1608,10 +1519,7 @@ fn relays_spend_no_budget_and_take_no_nonce() {
             .sum();
     });
     for (owner, key) in &keys {
-        assert_eq!(
-            chain.run(Bind::own(owner, 0, key, chain.height).tx()),
-            Ran::Ok
-        );
+        chain.bind_genesis(address(owner), key, 1);
     }
 
     // Put both relay members ahead of the two transfers that exactly fill
@@ -1650,18 +1558,20 @@ fn relays_spend_no_budget_and_take_no_nonce() {
 #[test]
 fn a_batch_is_authorized_from_the_height_its_chain_sets() {
     const EARLY: Option<&str> = Some(seth_evm_tx::BEFORE_BATCHES);
-    let (owner, key) = (classical(1), pq(ML_DSA_87, 1));
+    let (owner, key) = (classical(1), pq(ML_DSA_65, 1));
     let (me, other) = (address(&owner), address(&classical(2)));
     let encode = |txs: &[PqAuthTx]| txs.iter().map(PqAuthTx::encode).collect::<Vec<_>>();
     for h_batch in [None, Some(13)] {
-        // A block has room for the signatures of a binding: more than one
-        // transfer's, less than a batch's and a transfer's.
-        let bind = Bind::own(&owner, 0, &key, 10).tx();
+        let batch = encode(&pq_batch(me, &key, 2, 2, other));
         let mut chain = Chain::with(&Sequential, |params| {
-            params.max_auth_bytes_per_block = Tx::decode(&bind).unwrap().auth_bytes();
+            params.max_auth_bytes_per_block = batch
+                .iter()
+                .map(|raw| Tx::decode(raw).unwrap().auth_bytes())
+                .sum();
         });
+        chain.bind_genesis(me, &key, 1);
+        chain.height = 11;
         chain.h_batch = h_batch;
-        assert_eq!(chain.run(bind), Ran::Ok);
         assert_eq!(chain.run(pq_transfer(me, &key, None, 1, other)), Ran::Ok);
         // Below the height a batch is refused with nothing verified, so the
         // transfer after it has the room: a transaction on its own does not
@@ -1689,7 +1599,7 @@ fn a_chain_sip5_is_not_active_on_has_no_transaction_of_its_types() {
     let (me, other) = (address(&owner), address(&classical(2)));
     let txs = || {
         let mut txs = vec![
-            Bind::own(&owner, 0, &key, 10).tx(),
+            rotation(me, &key, 0, me, &key, 1, None).encode(),
             pq_transfer(me, &key, None, 1, other),
         ];
         txs.extend(pq_batch(me, &key, 2, 2, other).iter().map(PqAuthTx::encode));
@@ -1714,6 +1624,7 @@ fn a_chain_sip5_is_not_active_on_has_no_transaction_of_its_types() {
     }
     // Where it is active, a block holds them all.
     let mut chain = Chain::new();
+    chain.bind_genesis(me, &key, 0);
     let mut txs = txs();
     assert_eq!(chain.run(txs.remove(0)), Ran::Ok);
     let output = chain.block(txs);
@@ -1789,25 +1700,16 @@ fn delegate(chain: &Chain, account: Address) -> Option<Address> {
 }
 
 #[test]
-fn a_bound_key_delegates_its_account_after_the_cutoff() {
+fn a_genesis_bound_key_delegates_its_account() {
     use tx::Authorization::Pq;
     for engine in engines() {
         let mut chain = Chain::on(engine);
         let (owner, payer) = (classical(1), classical(2));
-        let (key, payer_key) = (pq(ML_DSA_87, 1), pq(SLH_DSA_SHAKE_192F, 2));
+        let (key, payer_key) = (pq(ML_DSA_65, 1), pq(SLH_DSA_SHAKE_192F, 2));
         let (me, sponsor, other) = (address(&owner), address(&payer), address(&classical(3)));
         let [first, second] = [0x11, 0x22].map(Address::repeat_byte);
-        for (owner, key) in [(&owner, &key), (&payer, &payer_key)] {
-            let bind = Bind {
-                activate_height: NO_CUTOFF,
-                ..Bind::own(owner, 0, key, 0)
-            };
-            assert_eq!(chain.run(bind.tx()), Ran::Ok);
-        }
-        let cutoff = chain.height + 100 + 1;
-        let set = [&[0xF0, 1][..], &cutoff.to_be_bytes()].concat();
-        assert_eq!(chain.run(govern(0, set)), Ran::Ok);
-        chain.height = cutoff;
+        chain.bind_genesis(me, &key, 1);
+        chain.bind_genesis(sponsor, &payer_key, 1);
         assert_eq!(chain.mode(me), Mode::PqOnly);
         let nonce = |chain: &Chain| chain.state.nonce(&me.into_array()).unwrap();
 
@@ -1881,63 +1783,31 @@ fn a_tuple_its_authority_may_not_sign_refuses_its_transaction() {
     let mut chain = Chain::with(&Sequential, |params| {
         params.max_auth_bytes_per_block = room;
     });
-    let height = chain.height;
-    let binds = [
-        Bind::own(&owners[0], 0, &keys[0], height),
-        Bind {
-            activate_height: NO_CUTOFF,
-            ..Bind::own(&owners[1], 0, &keys[1], 0)
-        },
-        Bind {
-            transition_mode: DUAL,
-            ..Bind::own(&owners[2], 0, &keys[2], height + 2)
-        },
-        Bind {
-            activate_height: height + 1_000,
-            transition_mode: DUAL,
-            ..Bind::own(&owners[4], 0, &keys[4], 0)
-        },
-    ];
-    for bind in &binds {
-        assert_eq!(chain.run(bind.tx()), Ran::Ok);
-    }
-    let modes: Vec<_> = at.iter().map(|a| chain.mode(*a)).collect();
-    use Mode::*;
-    assert_eq!(modes, [PqOnly, LegacyOrPq, DualOnly, Legacy, LegacyOrDual]);
-
+    chain.bind_genesis(at[0], &keys[0], 1);
+    chain.bind_genesis(at[1], &keys[1], 1);
     let nonce_of = |chain: &Chain, i: usize| chain.state.nonce(&at[i].into_array()).unwrap();
     let send = |chain: &mut Chain, list| {
         let tx = pq_delegating(sender, sender_key, nonce_of(chain, 0), at[1], list);
         let output = chain.block(vec![tx.clone()]);
         refused(&[tx], &output)[0]
     };
-    // What each mode lets its account sign a tuple with.
-    let cases: Vec<(&str, tx::Authorization, Option<&str>)> = vec![
-        ("LEGACY_OR_PQ, its key", Pq(tuple(1, 1)), None),
-        ("LEGACY_OR_PQ, classical", old(1, 2), None),
-        ("PQ_ONLY, its key", Pq(tuple(0, 4)), None),
-        (
-            "PQ_ONLY, classical",
-            old(0, 6),
-            Some("an authority's mode refuses a classical tuple"),
-        ),
-        ("DUAL_ONLY, its key", Pq(tuple(2, 1)), PQ),
-        (
-            "DUAL_ONLY, classical",
-            old(2, 1),
-            Some("an authority's mode refuses a classical tuple"),
-        ),
-        ("LEGACY, a key", Pq(tuple(3, 0)), PQ),
-        ("LEGACY, classical", old(3, 0), None),
-        ("LEGACY_OR_DUAL, its key", Pq(tuple(4, 1)), PQ),
-        ("LEGACY_OR_DUAL, classical", old(4, 1), None),
-    ];
-    for (what, entry, want) in cases {
-        assert_eq!(send(&mut chain, vec![entry]), want, "{what}");
-    }
-    for i in [0, 1, 3, 4] {
-        assert_eq!(delegate(&chain, at[i]), Some(code), "account {i}");
-    }
+    assert_eq!(send(&mut chain, vec![Pq(tuple(1, 1))]), None);
+    assert_eq!(delegate(&chain, at[1]), Some(code));
+    let raw = pq_delegating(
+        sender,
+        sender_key,
+        nonce_of(&chain, 0),
+        at[1],
+        vec![old(1, 2)],
+    );
+    assert!(matches!(
+        chain.try_block(vec![raw]),
+        Err(BlockError::InvalidTx {
+            reason: InvalidTx::Decode(_),
+            ..
+        })
+    ));
+    assert_eq!(send(&mut chain, vec![Pq(tuple(2, 0))]), PQ);
     assert_eq!(delegate(&chain, at[2]), None);
 
     // What is refused before a signature is verified.
@@ -1981,7 +1851,7 @@ fn a_tuple_its_authority_may_not_sign_refuses_its_transaction() {
     assert_eq!((chain.balance(sender), nonce_of(&chain, 0)), before);
     // One refused for its mode spends none.
     let txs = vec![
-        tx(vec![Pq(tuple(2, 1))]),
+        tx(vec![Pq(tuple(2, 0))]),
         lone(1, next + 1),
         lone(0, before.1),
     ];

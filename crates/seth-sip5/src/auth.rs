@@ -26,6 +26,18 @@ fn verified(id: &B256) -> &'static Mutex<HashSet<B256>> {
 static VERIFIES: AtomicU64 = AtomicU64::new(0);
 static VERIFY_NANOS: AtomicU64 = AtomicU64::new(0);
 
+pub fn debit(remaining: &mut u64, cost: u64) -> bool {
+    let Some(left) = remaining.checked_sub(cost) else {
+        return false;
+    };
+    *remaining = left;
+    true
+}
+
+pub fn tuple_chain_matches(chain_id: u64, tuple_chain_id: u64) -> bool {
+    tuple_chain_id != 0 && tuple_chain_id == chain_id
+}
+
 /// How many account signatures this process has verified, and the
 /// nanoseconds verifying them took.
 pub fn verified_so_far() -> (u64, u64) {

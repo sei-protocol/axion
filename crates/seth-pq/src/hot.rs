@@ -56,7 +56,7 @@ fn tagged(tag: &[u8], msg: &[u8]) -> Vec<u8> {
 pub struct Key(Signing);
 
 enum Signing {
-    Ml(Scheme, PqdsaKeyPair),
+    Ml(Scheme, PqdsaKeyPair, account::Key),
     Slh(seth_slh::Signer),
 }
 
@@ -71,19 +71,20 @@ impl Key {
             }
         };
         let pair = PqdsaKeyPair::from_seed(algorithm, seed).expect("an ML-DSA seed is 32 bytes");
-        Self(Signing::Ml(scheme, pair))
+        let consensus = account::Key::from_seed(scheme as u8, seed).expect("ML-DSA scheme");
+        Self(Signing::Ml(scheme, pair, consensus))
     }
 
     pub fn scheme(&self) -> Scheme {
         match &self.0 {
-            Signing::Ml(scheme, _) => *scheme,
+            Signing::Ml(scheme, ..) => *scheme,
             Signing::Slh(_) => Scheme::Shake192f,
         }
     }
 
     pub fn public(&self) -> Vec<u8> {
         match &self.0 {
-            Signing::Ml(_, pair) => pair.public_key().as_ref().to_vec(),
+            Signing::Ml(_, pair, _) => pair.public_key().as_ref().to_vec(),
             Signing::Slh(key) => key.public(),
         }
     }
@@ -92,7 +93,7 @@ impl Key {
         let message = tagged(tag, msg);
         let (scheme, pair) = match &self.0 {
             Signing::Slh(key) => return key.sign(&message),
-            Signing::Ml(scheme, pair) => (scheme, pair),
+            Signing::Ml(scheme, pair, _) => (scheme, pair),
         };
         let mut sig = vec![0; scheme.signature_len()];
         let n = pair
@@ -100,6 +101,13 @@ impl Key {
             .expect("the buffer holds a signature");
         debug_assert_eq!(n, sig.len());
         sig
+    }
+
+    pub fn sign_consensus(&self, msg: &[u8]) -> Vec<u8> {
+        match &self.0 {
+            Signing::Ml(_, _, key) => key.sign(msg),
+            Signing::Slh(key) => key.sign_with_context(msg, account::CONTEXT),
+        }
     }
 }
 

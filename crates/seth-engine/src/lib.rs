@@ -910,6 +910,68 @@ mod tests {
     }
 
     #[test]
+    fn ecrecover_accepts_high_s() {
+        struct Empty;
+        impl PreState for Empty {
+            fn account(&self, _: Address) -> Result<Option<AccountInfo>, StateReadError> {
+                Ok(None)
+            }
+            fn storage(&self, _: Address, _: U256) -> Result<U256, StateReadError> {
+                Ok(U256::ZERO)
+            }
+            fn code_by_hash(&self, _: B256) -> Result<Bytecode, StateReadError> {
+                Ok(Bytecode::default())
+            }
+        }
+        let env = Env {
+            chain_id: 1,
+            spec: SpecId::AMSTERDAM,
+            number: 1,
+            timestamp: 0,
+            time_nanos: 0,
+            gas_limit: 30_000_000,
+            coinbase: Address::ZERO,
+            base_fee: U256::ZERO,
+            prevrandao: B256::ZERO,
+            parent_hash: B256::ZERO,
+            epoch: None,
+            closing_epoch: None,
+        };
+        // Private key, signing nonce and message hash are all 1.
+        let r = U256::from_be_bytes(hex!(
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        ));
+        let order = U256::from_be_bytes(hex!(
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"
+        ));
+        let low = r + U256::ONE;
+        for (parity, s) in [(27, low), (28, order - low)] {
+            let mut input = [0; 128];
+            input[31] = 1;
+            input[63] = parity;
+            input[64..96].copy_from_slice(&r.to_be_bytes::<32>());
+            input[96..].copy_from_slice(&s.to_be_bytes::<32>());
+            let result = call(
+                &env,
+                &Empty,
+                &NoNatives,
+                TxEnv {
+                    kind: TxKind::Call(address!("0000000000000000000000000000000000000001")),
+                    gas_limit: 100_000,
+                    data: Bytes::copy_from_slice(&input),
+                    ..TxEnv::default()
+                },
+            )
+            .unwrap();
+            let expected = address!("7e5f4552091a69125d5dfcb7b8c2659029395bdf").into_word();
+            assert_eq!(
+                result.output().map(Bytes::as_ref),
+                Some(expected.as_slice())
+            );
+        }
+    }
+
+    #[test]
     fn sei_amsterdam_prices_and_defines_opcodes_as_osaka() {
         struct Code(Bytecode);
         impl PreState for Code {

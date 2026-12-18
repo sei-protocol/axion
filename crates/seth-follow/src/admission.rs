@@ -925,7 +925,7 @@ fn insufficient_funds(sender: Address, have: U256, want: U256) -> String {
 fn check_tx(tx: &DecodedTx, env: &Env) -> Result<(), String> {
     // Another package can enable SIP-5 decoding in the same Cargo build.
     #[cfg(not(feature = "pq"))]
-    if matches!(tx.tx_type(), 0x70..=0x75) {
+    if matches!(tx.tx_type(), 0x70..=0x76) {
         return Err(format!("{:?}", unsupported_type(0, tx)));
     }
     match seth_engine::check_tx(env, tx) {

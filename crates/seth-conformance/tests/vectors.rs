@@ -32,6 +32,9 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "pq")]
+mod pq;
+
 fn decimal(value: &Value) -> Result<U256, String> {
     value
         .as_str()
@@ -176,17 +179,37 @@ fn check_pq_block(case: &Value) -> Result<(), String> {
 fn check_pq_execution(case: &Value, engine: &dyn Engine) -> Result<(), String> {
     let expected = &case["output"];
     let (mut state, block, chain) = evm_only_input(&case["input"])?;
-    let txs = seth_executor::decode_block(&block.txs, &chain).map_err(|e| e.to_string())?;
-    let (plan, removed) = seth_executor::plan_cut(
-        engine,
-        &NoNatives,
-        state.view(),
-        &|_| None,
-        &block.context,
-        txs,
-        &chain,
-    )
-    .map_err(|e| e.to_string())?;
+    let result = seth_executor::decode_block(&block.txs, &chain).and_then(|txs| {
+        seth_executor::plan_cut(
+            engine,
+            &NoNatives,
+            state.view(),
+            &|_| None,
+            &block.context,
+            txs,
+            &chain,
+        )
+    });
+    if expected["valid"] == false {
+        return match result {
+            Err(seth_executor::BlockError::InvalidTx {
+                tx_hash: Some(hash),
+                reason: seth_executor::InvalidTx::Decode(reason),
+                index,
+            }) if reason == "unsupported transaction type 0"
+                && block.txs.get(index).is_some_and(|raw| {
+                    raw.first().is_some_and(|tag| *tag >= 0xc0) && keccak256(raw).0 == hash
+                }) =>
+            {
+                Ok(())
+            }
+            other => Err(format!(
+                "expected invalid transaction, got {:?}",
+                other.err()
+            )),
+        };
+    }
+    let (plan, removed) = result.map_err(|e| e.to_string())?;
     let receipts = expected["receipts"].as_array().ok_or("missing receipts")?;
     if receipts.len() != plan.receipts.len() || receipts.len() != plan.txs.len() {
         return Err(format!(
@@ -796,6 +819,13 @@ fn lane_block(v: &Value) -> Built<ab::Block> {
     })
 }
 
+fn lane_proposal(v: &Value) -> Built<ab::LaneProposal> {
+    Ok(ab::LaneProposal {
+        epoch_index: opt(v, "epoch_index", json_u64)?,
+        block: opt(v, "block", lane_block)?,
+    })
+}
+
 fn lane_vote(v: &Value) -> Built<ab::LaneVote> {
     Ok(ab::LaneVote {
         epoch_index: opt(v, "epoch_index", json_u64)?,
@@ -881,13 +911,21 @@ macro_rules! signed {
 }
 
 signed! {
-    signed_block: SignedBlock(lane_block);
+    signed_lane_proposal: SignedLaneProposal(lane_proposal);
     signed_lane_vote: SignedLaneVote(lane_vote);
     signed_proposal: SignedProposal(proposal);
     signed_prepare_vote: SignedPrepareVote(prepare_vote);
     signed_commit_vote: SignedCommitVote(commit_vote);
     signed_timeout_vote: SignedTimeoutVote(timeout_vote);
     signed_app_vote: SignedAppVote(app_proposal);
+}
+
+fn signed_block(v: &Value) -> Built<ab::SignedBlock> {
+    Ok(ab::SignedBlock {
+        msg: opt(v, "msg", lane_block)?,
+        sig: opt(v, "sig", signature)?,
+        epoch_index: None,
+    })
 }
 
 fn prepare_qc(v: &Value) -> Built<ab::PrepareQc> {
@@ -1030,6 +1068,7 @@ fn encode(name: &str, v: &Value) -> Built<Vec<u8>> {
         .encode_to_vec(),
         "p2p.giga.LaneProposal" => giga::LaneProposal {
             lane_proposal: opt(v, "lane_proposal_v3", signed_block)?,
+            lane_proposal_v4: opt(v, "lane_proposal_v4", signed_lane_proposal)?,
         }
         .encode_to_vec(),
         "p2p.giga.AppVote" => giga::AppVote {
@@ -1065,6 +1104,13 @@ fn signing_digest(field: &str, v: &Value) -> Built<ab::Hash> {
         "prepare_vote_v2" => msg_hash(MsgKind::PrepareVote, &prepare_vote(v)?),
         "commit_vote_v2" => msg_hash(MsgKind::CommitVote, &commit_vote(v)?),
         "lane_proposal_v2" => msg_hash(MsgKind::LaneProposal, &lane_block(v)?),
+        "lane_proposal_v3" => {
+            let proposal = lane_proposal(v)?;
+            ab::lane_proposal_hash(
+                &proposal.block.ok_or("missing lane proposal block")?,
+                Some(proposal.epoch_index.ok_or("missing lane proposal epoch")?),
+            )
+        }
         "lane_vote_v3" => msg_hash(MsgKind::LaneVote, &lane_vote(v)?),
         _ => return Err(format!("no Msg field {field}")),
     })
@@ -2423,7 +2469,7 @@ fn vectors() {
         let prefix = stem.get(..2).unwrap_or_default();
         for case in doc["cases"].as_array().expect("cases array") {
             let name = case["name"].as_str().unwrap_or("unnamed");
-            if !cfg!(feature = "pq") && stem == "05-pq-blocks" {
+            if !cfg!(feature = "pq") && prefix == "05" {
                 skipped.push(format!("{stem}/{name}"));
                 continue;
             }
@@ -2455,6 +2501,8 @@ fn vectors() {
                 "04" if stem == "04-state-sync" => check_state_sync(case),
                 #[cfg(feature = "pq")]
                 "05" if stem == "05-pq-blocks" => check_pq_block(case),
+                #[cfg(feature = "pq")]
+                "05" => pq::check(&stem, case),
                 _ => Err(format!("unsupported chapter {prefix}")),
             };
             if let Err(error) = result {

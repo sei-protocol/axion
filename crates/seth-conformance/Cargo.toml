@@ -5,17 +5,20 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-pq = ["seth-executor/pq"]
+pq = ["seth-executor/pq", "seth-p2p/pq", "dep:seth-pq", "dep:seth-sip5"]
 
 [dependencies]
 alloy-primitives.workspace = true
 hex.workspace = true
 serde_json.workspace = true
 seth-executor = { path = "../seth-executor" }
+seth-pq = { optional = true, path = "../seth-pq" }
+seth-sip5 = { optional = true, features = ["pq"], path = "../seth-sip5" }
 seth-state-layout = { path = "../seth-state-layout" }
 seth-types = { path = "../seth-types" }
 
 [dev-dependencies]
+revm.workspace = true
 seth-blockstm = { path = "../seth-blockstm" }
 seth-ordering = { path = "../seth-ordering" }
 seth-crypto = { path = "../seth-crypto" }

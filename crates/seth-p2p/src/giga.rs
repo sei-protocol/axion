@@ -8,8 +8,8 @@ use std::io::Result;
 use prost::Message;
 
 use crate::autobahn::{
-    Block, GetBlockReq, GetBlockResp, LaneBlockPos, LaneId, LaneQc, SignedAppVote, SignedBlock,
-    SignedLaneVote, SignedTipVote, StreamQcsReq,
+    self as ab, Block, GetBlockReq, GetBlockResp, LaneBlockPos, LaneId, LaneQc, SignedAppVote,
+    SignedBlock, SignedLaneProposal, SignedLaneVote, SignedTipVote, StreamQcsReq,
 };
 use crate::mux::{Config, Kind, KindConfig, Mux, Stream};
 
@@ -171,6 +171,48 @@ pub struct StreamLaneProposalsReq {
 pub struct LaneProposal {
     #[prost(message, optional, tag = "3")]
     pub lane_proposal: Option<SignedBlock>,
+    #[prost(message, optional, tag = "4")]
+    pub lane_proposal_v4: Option<SignedLaneProposal>,
+}
+
+impl LaneProposal {
+    pub(crate) fn from_block(block: SignedBlock) -> Self {
+        if let Some(epoch_index) = block.epoch_index {
+            return Self {
+                lane_proposal: None,
+                lane_proposal_v4: Some(SignedLaneProposal {
+                    msg: Some(ab::LaneProposal {
+                        epoch_index: Some(epoch_index),
+                        block: block.msg,
+                    }),
+                    sig: block.sig,
+                }),
+            };
+        }
+        Self {
+            lane_proposal: Some(block),
+            lane_proposal_v4: None,
+        }
+    }
+
+    pub fn into_block(self) -> Option<SignedBlock> {
+        match (
+            crate::hot::enabled(),
+            self.lane_proposal,
+            self.lane_proposal_v4,
+        ) {
+            (false, Some(block), None) if block.epoch_index.is_none() => Some(block),
+            (true, None, Some(signed)) => {
+                let proposal = signed.msg?;
+                Some(SignedBlock {
+                    msg: Some(proposal.block?),
+                    sig: signed.sig,
+                    epoch_index: Some(proposal.epoch_index?),
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A member's vote that a lane block is available, or the LaneQC a lane's

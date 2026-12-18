@@ -2,7 +2,8 @@
 //! process-wide, so these checks have a test binary of their own.
 
 use seth_p2p::autobahn::{
-    msg_hash, AppProposal, AppQc, MsgKind, PublicKey, Signature, StreamQcsReq,
+    lane_proposal_hash, msg_hash, AppProposal, AppQc, Block, LaneProposal, MsgKind, PublicKey,
+    Signature, StreamQcsReq,
 };
 use seth_p2p::hot::{self, Cert};
 use seth_p2p::verify::{verify_app_qc, Committee, Epoch, Member, TAG};
@@ -27,19 +28,67 @@ async fn an_installed_committee_signs_and_agrees_post_quantum() {
     // Only `a` is installed.
     let schedule =
         || hot::Schedule::new(vec![(0, Scheme::MlDsa87), (5, Scheme::Shake192f)]).unwrap();
-    assert!(hot::install(schedule(), [certified[0].clone()]).is_err());
-    hot::install(schedule(), certified).unwrap();
+    assert!(hot::install(1, schedule(), [certified[0].clone()]).is_err());
+    for (_, key) in &certified {
+        assert_eq!(
+            hot::install(
+                1,
+                schedule(),
+                certified.clone().into_iter().chain([(b, key.clone())])
+            ),
+            Err("duplicate PQ public key")
+        );
+    }
+    hot::install(1, schedule(), certified).unwrap();
     assert!(hot::check_signer(&seeds[0]).is_ok());
     assert!(hot::check_signer(&seeds[1]).is_err());
+    let [registered, unregistered] = [a, b].map(|key| Member {
+        key,
+        weight: 1,
+        joined: 0,
+    });
+    assert!(Committee::new(vec![registered, unregistered]).is_err());
+    assert!(Committee::new(vec![registered, registered]).is_err());
 
     let sig = hot::sign(4, &seeds[0], &msg);
     assert_eq!(sig.len(), Scheme::MlDsa87.signature_len());
     assert!(hot::verify(4, &a, &msg, &sig));
+    let key = hot::hot_key(Scheme::MlDsa87, &seeds[0]).public();
+    assert!(seth_pq::account::verify(
+        Scheme::MlDsa87 as u8,
+        &key,
+        &msg,
+        &sig
+    ));
     let backup = hot::sign(5, &seeds[0], &msg);
     assert_eq!(backup.len(), Scheme::Shake192f.signature_len());
     assert!(hot::verify(5, &a, &msg, &backup));
+    let key = hot::hot_key(Scheme::Shake192f, &seeds[0]).public();
+    assert!(seth_pq::account::verify(
+        Scheme::Shake192f as u8,
+        &key,
+        &msg,
+        &backup
+    ));
     assert!(!hot::verify(4, &a, &msg, &backup));
     assert!(!hot::verify(5, &a, &msg, &sig));
+    let block = Block::default();
+    let before = lane_proposal_hash(&block, Some(0));
+    let after = lane_proposal_hash(&block, Some(5));
+    assert_eq!(
+        before,
+        msg_hash(
+            MsgKind::LaneProposalV3,
+            &LaneProposal {
+                epoch_index: Some(0),
+                block: Some(block.clone())
+            },
+        ),
+    );
+    let proposed = hot::sign(0, &seeds[0], &before);
+    assert!(hot::verify(0, &a, &before, &proposed));
+    assert!(!hot::verify(0, &a, &after, &proposed));
+    assert!(!hot::verify(5, &a, &before, &proposed));
     assert!(
         hot::verify(4, &a, &msg, &sig),
         "a remembered signature verifies"

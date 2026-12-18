@@ -1,9 +1,13 @@
+use super::state::MissingCode;
 use super::*;
 use alloy_consensus::{SignableTransaction, Signed, TxEip1559, TxEip7702, TxEnvelope, TxLegacy};
 use alloy_eips::{eip2718::Encodable2718, eip7702::Authorization};
-use alloy_primitives::{address, hex, Signature, TxKind};
+use alloy_primitives::{address, hex, keccak256, Bytes, Signature, TxKind};
 use k256::ecdsa::SigningKey;
 use seth_evm_tx::decode;
+use seth_lthash::LtHash;
+use seth_state_layout::{balance_key, code_hash_key, code_key, nonce_key, storage_key};
+use std::sync::Arc;
 
 #[test]
 fn a_frozen_state_reads_through_its_layer_until_saved() {

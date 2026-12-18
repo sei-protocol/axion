@@ -1,0 +1,561 @@
+//! Drives outbound committee streams, tracks connections, and fills gaps in finalised roads.
+//! Screens signatures before taking the state lock and syncs lane blocks in append order before voting.
+use super::commits::road_of;
+use super::state::State;
+use super::{lane_id, lane_of, other, Node};
+use crate::lanes::{Lanes, Pushed};
+use crate::stats::{Signed, Stats};
+use prost::Message;
+use seth_p2p::autobahn::{
+    AppProposal, AppQc, Block, CommitQc, FullCommitQc, Hash, LaneId, SignedAppVote, SignedBlock,
+};
+use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
+use seth_p2p::hot;
+use seth_p2p::mux::Mux;
+use seth_p2p::verify::{
+    app_vote_signer, block_header_hash, lane_vote_signer, verify_app_qc, verify_block,
+    verify_commit_qc, verify_full_commit_qc, Committee,
+};
+use std::io::Result;
+use std::sync::{Arc, PoisonError, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, oneshot, watch};
+
+/// How long a member waits for a peer to give it a road it could not serve.
+const ASK_PEER: Duration = Duration::from_secs(2);
+/// How long a member waits before asking a peer for that road again.
+const ASK_RETRY: Duration = Duration::from_secs(1);
+
+/// What verifying a peer's vote before the state lock against `committee`
+/// found; it stands, either way, only while that is still the current
+/// committee.
+pub(super) struct Checked<T> {
+    pub(super) committee: Arc<Committee>,
+    pub(super) signed: seth_p2p::verify::Result<T>,
+}
+
+/// What this member has heard from a peer.
+#[derive(Clone, Debug, Default)]
+pub struct Heard {
+    /// Consensus messages received, by `kind`.
+    pub messages: [u64; 5],
+    /// When the last consensus message came.
+    pub last: Option<Instant>,
+    /// Outbound connections and the occupied inbound slot, if any.
+    pub connections: u32,
+    pub(super) inbound: Option<watch::Sender<()>>,
+    /// The gate shared by an inbound session and its replacements.
+    pub(super) inbound_serving: Weak<tokio::sync::Mutex<()>>,
+    /// Its signatures that failed lately.
+    pub bad_signatures: BadSignatures,
+}
+
+/// More signatures by members than this failing within a second, from one
+/// peer, close the connection the last came on.
+pub(super) const BAD_SIGNATURES: f64 = 8.0;
+
+/// A peer's failed signatures, in a bucket draining `BAD_SIGNATURES` a
+/// second.
+#[derive(Clone, Debug, Default)]
+pub struct BadSignatures {
+    held: f64,
+    last: Option<Instant>,
+}
+
+impl BadSignatures {
+    /// Adds one that failed at `now`; false once the bucket overflows.
+    pub(super) fn add(&mut self, now: Instant) -> bool {
+        let drained = self.last.map_or(0.0, |t| {
+            now.saturating_duration_since(t).as_secs_f64() * BAD_SIGNATURES
+        });
+        self.held = (self.held - drained).max(0.0) + 1.0;
+        self.last = Some(now);
+        self.held <= BAD_SIGNATURES
+    }
+}
+
+/// Closes a peer's connection in `Heard` when dropped.
+pub(super) struct Connected<'a> {
+    pub(super) node: &'a Node,
+    pub(super) peer: [u8; 32],
+    pub(super) inbound: Option<watch::Sender<()>>,
+}
+
+impl Drop for Connected<'_> {
+    fn drop(&mut self) {
+        {
+            let mut state = self.node.lock();
+            let Some(h) = state.heard.get_mut(&self.peer) else {
+                return;
+            };
+            if let Some(cancel) = &self.inbound {
+                if !h.inbound.as_ref().is_some_and(|i| i.same_channel(cancel)) {
+                    return;
+                }
+                h.inbound = None;
+            }
+            h.connections -= 1;
+        }
+        self.node.changed.send_modify(|n| *n += 1);
+    }
+}
+
+impl Node {
+    /// Talks to the committee member `peer` over a client mux until the
+    /// connection fails: sends it this member's consensus messages and takes
+    /// its lane blocks, lane and app votes and CommitQCs.
+    pub async fn run_peer(self: Arc<Self>, mux: Mux, peer: [u8; 32]) -> Result<()> {
+        let member = *self
+            .lock()
+            .epoch
+            .committee
+            .member(&peer)
+            .ok_or_else(|| other("peer is not in the committee"))?;
+        self.lock().heard.entry(peer).or_default().connections += 1;
+        let _connected = Connected {
+            node: &self,
+            peer,
+            inbound: None,
+        };
+        let r = tokio::try_join!(
+            self.send_to(&mux),
+            self.take_blocks(&mux, lane_id(&peer, member.joined), peer),
+            self.take_lane_votes(&mux, peer),
+            self.take_app_votes(&mux, peer),
+            self.take_app_qcs(&mux),
+            self.take_commit_qcs(&mux, peer),
+            self.fill_from(&mux),
+        )
+        .map(drop);
+        self.ended(r)
+    }
+
+    /// Passes on how a connection to a peer ended, counting it if this
+    /// member refused the peer.
+    pub(super) fn ended(&self, r: Result<()>) -> Result<()> {
+        if r.as_ref().is_err_and(seth_p2p::serve::is_refused) {
+            Stats::bump(&self.stats.closed_bad_signatures);
+        }
+        r
+    }
+
+    /// Fills in, from the member on `mux`, the first incomplete finalised
+    /// road: its FullCommitQC, and the lane blocks of it missing here that
+    /// the member holds. A peer that cannot is asked again later.
+    pub(super) async fn fill_from(&self, mux: &Mux) -> Result<()> {
+        loop {
+            let (index, full, held) = self.incomplete_road().await?;
+            let asked = self.ask(mux, index, full, &held).await;
+            if asked.is_err()
+                || self
+                    .lock()
+                    .unserved
+                    .front()
+                    .is_some_and(|u| u.index == index)
+            {
+                tokio::time::sleep(ASK_RETRY).await;
+            }
+        }
+    }
+
+    /// Waits for an incomplete finalised road to reach the front of
+    /// `unserved`, returning it and which of its blocks are held.
+    async fn incomplete_road(&self) -> Result<(u64, Option<FullCommitQc>, Vec<bool>)> {
+        let mut front = self.unserved_front.subscribe();
+        loop {
+            front.borrow_and_update();
+            let found = {
+                let st = self.lock();
+                let u = st.unserved.front().filter(|u| !u.complete());
+                u.map(|u| {
+                    let held = u.blocks.iter().map(Option::is_some).collect();
+                    (u.index, u.full.clone(), held)
+                })
+            };
+            if let Some(found) = found {
+                return Ok(found);
+            }
+            front.changed().await.map_err(other)?;
+        }
+    }
+
+    /// Asks the member on `mux` for the lane blocks of road `index` not
+    /// `held`, and for its FullCommitQC unless `full` is known here, keeping
+    /// each block as it arrives. Each request has [`ASK_PEER`] to be answered.
+    async fn ask(
+        &self,
+        mux: &Mux,
+        index: u64,
+        full: Option<FullCommitQc>,
+        held: &[bool],
+    ) -> Result<()> {
+        let full = match full {
+            Some(full) => full,
+            None => self.ask_full_commit_qc(mux, index).await?,
+        };
+        for (offset, h) in full.headers.iter().enumerate() {
+            let Ok(want) = block_header_hash(h) else {
+                continue;
+            };
+            if held.get(offset).copied().unwrap_or(false) {
+                continue;
+            }
+            let started = Instant::now();
+            let got = tokio::time::timeout(ASK_PEER, giga::get_block(mux, index, offset as u64));
+            let got = got.await.map_err(other).and_then(|got| got);
+            Stats::bump(&self.stats.fetches);
+            Stats::add(&self.stats.fetch_nanos, started.elapsed());
+            match got {
+                Ok(Some(b)) if verify_block(&b, &want).is_ok() => {
+                    self.keep_block(index, full.headers.len(), offset, b);
+                }
+                Ok(_) => Stats::bump(&self.stats.fetch_misses),
+                Err(e) => {
+                    Stats::bump(&self.stats.fetch_failures);
+                    return Err(e);
+                }
+            }
+        }
+        let mut st = self.lock();
+        if let Some(u) = st.unserved.front_mut().filter(|u| u.index == index) {
+            u.blocks.resize(full.headers.len(), None);
+            u.full.get_or_insert(full);
+        }
+        self.serve_known(&mut st);
+        Ok(())
+    }
+
+    /// Asks the member on `mux` for road `index`'s FullCommitQC, from the
+    /// roads it serves.
+    async fn ask_full_commit_qc(&self, mux: &Mux, index: u64) -> Result<FullCommitQc> {
+        let full = tokio::time::timeout(ASK_PEER, async {
+            giga::stream_full_commit_qcs(mux, index)
+                .await?
+                .recv_msg::<FullCommitQc>()
+                .await
+        });
+        let full = full.await.map_err(other)??;
+        let epoch = self
+            .epochs
+            .epoch(index)
+            .ok_or_else(|| other(format!("no committee for road {index}")))?;
+        let road = verify_full_commit_qc(&full, &epoch).map_err(other)?;
+        if road.index() != index {
+            return Err(other(format!(
+                "asked for road {index}, got {}",
+                road.index()
+            )));
+        }
+        Ok(full)
+    }
+
+    /// Keeps lane block `b`, at `offset` among the `len` headers of road
+    /// `index`, if that road still waits for a header or lane block.
+    fn keep_block(&self, index: u64, len: usize, offset: usize, b: Block) {
+        let st = &mut *self.lock();
+        let Some(u) = st
+            .unserved
+            .front_mut()
+            .filter(|u| u.index == index && !u.complete())
+        else {
+            return;
+        };
+        u.blocks.resize(len, None);
+        let size = b.encoded_len();
+        if let Some(old) = u.blocks[offset].replace(b) {
+            st.unserved_bytes -= old.encoded_len();
+        }
+        st.unserved_bytes += size;
+    }
+
+    async fn take_lane_votes(&self, mux: &Mux, peer: [u8; 32]) -> Result<()> {
+        let s = giga::stream_lane_votes(mux).await?;
+        loop {
+            self.take_lane_vote(peer, &s.recv_msg::<LaneVote>().await?)?;
+        }
+    }
+
+    pub(super) fn take_lane_vote(&self, peer: [u8; 32], v: &LaneVote) -> Result<()> {
+        if hot::enabled() {
+            return v
+                .tip_vote
+                .as_ref()
+                .map_or(Ok(()), |v| self.take_tip_vote(peer, v));
+        }
+        match (&v.lane_vote, &v.lane_qc) {
+            (Some(_), None) => {}
+            (None, Some(qc)) => return self.take_lane_qc(peer, qc),
+            _ => return Err(other("a lane vote message without one vote or LaneQC")),
+        }
+        let checked = self.check_lane_vote(v);
+        let mut st = self.lock();
+        if self.bad_signature(&checked) {
+            self.refuse(&mut st, peer, Signed::LaneVote)?;
+        }
+        self.count(&mut st, v, checked);
+        Ok(())
+    }
+
+    /// Verifies a peer's lane vote for the current epoch before the state
+    /// lock is taken, so that `count` need not.
+    fn check_lane_vote(&self, v: &LaneVote) -> Option<Checked<([u8; 32], Hash)>> {
+        let committee = self.committee();
+        let s = v.lane_vote.as_ref()?;
+        let epoch = (*self.view.borrow())?.epoch;
+        if s.msg.as_ref().and_then(|m| m.epoch_index) != Some(epoch) {
+            return None;
+        }
+        let signed = lane_vote_signer(s, &committee);
+        Some(Checked { committee, signed })
+    }
+
+    async fn take_app_votes(&self, mux: &Mux, peer: [u8; 32]) -> Result<()> {
+        let s = giga::stream_app_votes(mux).await?;
+        loop {
+            if let Some(v) = s.recv_msg::<AppVote>().await?.app_vote {
+                self.take_app_vote(peer, &v)?;
+            }
+        }
+    }
+
+    pub(super) fn take_app_vote(&self, peer: [u8; 32], v: &SignedAppVote) -> Result<()> {
+        let checked = self.check_app_vote(v);
+        let mut st = self.lock();
+        if self.bad_signature(&checked) {
+            self.refuse(&mut st, peer, Signed::AppVote)?;
+        }
+        self.count_app_vote(&mut st, v, checked);
+        Ok(())
+    }
+
+    pub(super) fn count_app_vote(
+        &self,
+        st: &mut State,
+        v: &SignedAppVote,
+        checked: Option<Checked<([u8; 32], AppProposal)>>,
+    ) {
+        let qc = st.app.push_signed(v, self.current(checked)).ok().flatten();
+        self.keep_app_qcs(st, qc);
+    }
+
+    /// Verifies a peer's app vote for the current epoch before the state lock
+    /// is taken, so that `AppVotes` need not.
+    fn check_app_vote(&self, v: &SignedAppVote) -> Option<Checked<([u8; 32], AppProposal)>> {
+        let epoch = (*self.view.borrow())?.epoch;
+        if v.msg.as_ref().and_then(|m| m.epoch_index) != Some(epoch) {
+            return None;
+        }
+        let committee = self.committee();
+        let signed = app_vote_signer(v, &committee);
+        Some(Checked { committee, signed })
+    }
+
+    /// What `checked` found, if it was verified against the committee still
+    /// current. Called under the state lock, which entering an epoch holds
+    /// while it replaces the committee.
+    pub(super) fn current<T>(
+        &self,
+        checked: Option<Checked<T>>,
+    ) -> Option<seth_p2p::verify::Result<T>> {
+        checked
+            .filter(|k| self.is_current(&k.committee))
+            .map(|k| k.signed)
+    }
+
+    fn is_current(&self, c: &Arc<Committee>) -> bool {
+        Arc::ptr_eq(
+            c,
+            &self
+                .committee
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Whether `checked` found a member's signature that failed, against the
+    /// committee still current. Called under the state lock.
+    pub(super) fn bad_signature<T>(&self, checked: &Option<Checked<T>>) -> bool {
+        checked.as_ref().is_some_and(|k| {
+            k.signed
+                .as_ref()
+                .is_err_and(seth_p2p::verify::Error::is_bad_signature)
+                && self.is_current(&k.committee)
+        })
+    }
+
+    /// Counts a failed signature `peer` sent in a `what`, failing once more
+    /// than `BAD_SIGNATURES` have within a second so that the connection it
+    /// came on closes. The peer may connect again.
+    pub(super) fn refuse(&self, st: &mut State, peer: [u8; 32], what: Signed) -> Result<()> {
+        Stats::bump(&self.stats.bad_signatures[what as usize]);
+        let heard = st.heard.entry(peer).or_default();
+        if heard.bad_signatures.add(Instant::now()) {
+            return Ok(());
+        }
+        Err(seth_p2p::serve::refused(format!(
+            "more than {BAD_SIGNATURES} bad signatures within a second"
+        )))
+    }
+
+    /// Takes the AppQCs the member on `mux` serves, so a member that missed
+    /// the votes for a road still moves past it.
+    async fn take_app_qcs(&self, mux: &Mux) -> Result<()> {
+        let next = self.lock().app.next();
+        let s = giga::stream_app_qcs(mux, next).await?;
+        loop {
+            let qc = s.recv_msg::<AppQc>().await?;
+            self.take_app_qc(qc);
+        }
+    }
+
+    /// Drops the app votes for a peer's AppQC's road, once verified against
+    /// its epoch, and keeps the AppQC to serve.
+    pub(super) fn take_app_qc(&self, qc: AppQc) {
+        let Some(road) = qc.vote.as_ref().and_then(|v| v.road_index) else {
+            return;
+        };
+        let Some(epoch) = self.epochs.epoch(road) else {
+            return;
+        };
+        let mut st = self.lock();
+        if road < st.app.next() || verify_app_qc(&qc, &epoch).is_err() {
+            return;
+        }
+        st.app.settle(road);
+        self.keep_app_qcs(&st, Some(qc));
+    }
+
+    async fn take_commit_qcs(&self, mux: &Mux, peer: [u8; 32]) -> Result<()> {
+        let s = giga::stream_commit_qcs(mux).await?;
+        loop {
+            self.take_commit_qc(peer, s.recv_msg::<CommitQc>().await?)?;
+        }
+    }
+
+    /// Takes a peer's CommitQC. Unlike votes, it is verified under the state
+    /// lock: every peer sends the same one, and the first to verify it
+    /// leaves its signatures remembered for the rest.
+    pub(super) fn take_commit_qc(&self, peer: [u8; 32], qc: CommitQc) -> Result<()> {
+        let mut st = self.lock();
+        let step = match road_of(&qc) {
+            Some(road) if road >= st.epoch.next_road => {
+                let Some(epoch) = self.epochs.epoch(road) else {
+                    return Ok(());
+                };
+                match verify_commit_qc(&qc, &epoch) {
+                    Err(e) if e.is_bad_signature() => {
+                        self.refuse(&mut st, peer, Signed::CommitQc)?;
+                        None
+                    }
+                    Err(_) => None,
+                    Ok(_) => self.leap(&mut st, epoch, qc)?,
+                }
+            }
+            _ => match st.consensus.on_commit_qc(qc) {
+                Ok(step) => Some(step),
+                Err(e) if e.is_bad_signature() => {
+                    self.refuse(&mut st, peer, Signed::CommitQc)?;
+                    None
+                }
+                Err(_) => None,
+            },
+        };
+        if let Some(step) = step {
+            self.apply_consensus_step(&mut st, step)?;
+        }
+        Ok(())
+    }
+
+    async fn send_to(&self, mux: &Mux) -> Result<()> {
+        let mut out = self.out.subscribe();
+        let s = giga::consensus(mux).await?;
+        loop {
+            for m in self.persister.last() {
+                s.send_msg(&m).await?;
+            }
+            loop {
+                match out.recv().await {
+                    Ok(m) => s.send_msg(&m).await?,
+                    Err(broadcast::error::RecvError::Lagged(_)) => break,
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+        }
+    }
+
+    /// Takes `peer`'s lane blocks. The peer ends the stream at a block it no
+    /// longer holds, so it is reopened once a commit moves the lane past it.
+    async fn take_blocks(self: &Arc<Self>, mux: &Mux, lane: LaneId, peer: [u8; 32]) -> Result<()> {
+        loop {
+            let first = self.lock().lanes.next(&peer).unwrap_or_default();
+            let s = giga::stream_lane_proposals(mux, lane.clone(), first).await?;
+            while let Ok(m) = s.recv_msg::<LaneProposal>().await {
+                if let Some(block) = m.lane_proposal {
+                    self.take_block(block).await?;
+                }
+            }
+            loop {
+                let mut changed = self.changed.subscribe();
+                if self.lock().lanes.next(&peer).unwrap_or_default() > first {
+                    break;
+                }
+                changed.changed().await.map_err(other)?;
+            }
+        }
+    }
+
+    /// Holds a peer's lane block once the blocks before it are held. Its sync
+    /// and vote run on their own task, which a dropped peer stream cannot cancel.
+    pub(super) async fn take_block(self: &Arc<Self>, block: SignedBlock) -> Result<()> {
+        let checked = Lanes::check(block).map_err(|e| {
+            if !e.is_bad_signature() {
+                return other(e);
+            }
+            Stats::bump(&self.stats.bad_signatures[Signed::LaneBlock as usize]);
+            seth_p2p::serve::refused(e.to_string())
+        })?;
+        loop {
+            let mut changed = self.changed.subscribe();
+            let written = {
+                let mut st = self.lock();
+                match st.lanes.push_checked(&checked).map_err(other)? {
+                    Pushed::Added => {
+                        let header = checked.block().msg.as_ref().and_then(|b| b.header.as_ref());
+                        let lane = header
+                            .and_then(lane_of)
+                            .ok_or_else(|| other("block without a lane"))?;
+                        let (done, synced) = oneshot::channel();
+                        let before = st.syncing.insert(lane, synced);
+                        let mut blocks = self.lock_blocks();
+                        drop(st);
+                        // The lane has advanced. Only reopening its log can
+                        // establish which blocks survived a failed write.
+                        let written = self
+                            .append_lane_block(&mut blocks, &lane, checked.block())
+                            .inspect_err(|e| self.persister.fail(e))?;
+                        Some((written, before, done))
+                    }
+                    Pushed::Dropped => return Ok(()),
+                    Pushed::Later => None,
+                }
+            };
+            if let Some((written, before, done)) = written {
+                let node = self.clone();
+                tokio::spawn(async move {
+                    if let Some(before) = before {
+                        if before.await.is_err() {
+                            return;
+                        }
+                    }
+                    if let Err(e) = node.sync_and_vote(written).await {
+                        node.persister.fail(&e);
+                        return;
+                    }
+                    let _ = done.send(());
+                });
+                return Ok(());
+            }
+            changed.changed().await.map_err(other)?;
+        }
+    }
+}

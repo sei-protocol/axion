@@ -28,6 +28,7 @@ type compareBodies struct {
 	t      *testing.T
 	pq     pqSigner
 	left   int
+	sent   int
 	ops    map[string]int
 	vector io.Writer
 }
@@ -92,7 +93,7 @@ func (c *compareBodies) Send(_ context.Context, tx *types.LoadTx) error {
 		signature, &mldsa.Options{Context: "SEI_SIP_5_V1"}); err != nil {
 		c.t.Fatal(err)
 	}
-	if c.vector != nil {
+	if c.vector != nil && (c.sent < 64 || c.ops[tx.Scenario.Operation] == 0) {
 		// The pinned MockDeploy assigns a random address to each contract.
 		// After checking the actual body, freeze that address in the fixture.
 		if len(normalized.Data()) != 0 {
@@ -118,13 +119,13 @@ func (c *compareBodies) Send(_ context.Context, tx *types.LoadTx) error {
 		if _, err := fmt.Fprintln(c.vector, hex.EncodeToString(classicalRaw), hex.EncodeToString(goldenPQ)); err != nil {
 			c.t.Fatal(err)
 		}
-		c.vector = nil
 	}
 	tx.SignedRaw = raw
 	if tx.Hash() != crypto.Keccak256Hash(raw) {
 		c.t.Fatal("receipt tracker must use the transmitted envelope hash")
 	}
 	c.ops[tx.Scenario.Operation]++
+	c.sent++
 	c.left--
 	if c.left == 0 {
 		return doneComparing

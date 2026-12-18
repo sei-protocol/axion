@@ -17,9 +17,10 @@ hash for the receipt tracker. It does not rebuild either workload or the
 sender. The Go test passes a fixed-seed stream from the native transfer and
 CLOB-uniform generators through both the native EIP-1559 signer and the PQ
 adapter. Mocked chain quotes and a test clock make the vectors reproducible,
-including sei-load's wall-clock transfer value. The Rust test
-decodes one pair of each workload in Seth, compares against the actual engine
-stand-in, and verifies the signature with the Rust genesis key.
+including sei-load's wall-clock transfer value. The fixtures contain the first
+64 pairs per workload plus the first example of any later CLOB operation. The
+Rust test checks every pair against Seth's engine stand-in, the raw transaction
+hash used for receipt tracking, and the Rust genesis key.
 
 Generate genesis accounts with `seth-pqload net --auth mldsa65 --account-seed
 SEED --account-shards 40` and the usual network options. With a seed,

@@ -1890,6 +1890,47 @@ async fn a_member_serves_the_lane_blocks_it_missed() {
     assert_eq!(member.stats.fetch_failures.load(Relaxed), 0);
 }
 
+#[test]
+fn serving_a_complete_road_notifies_waiters_of_the_next_incomplete_road() {
+    let net = Net::new();
+    let member = net.open(0);
+    let mut st = member.lock();
+    st.unserved.extend([
+        Unserved {
+            index: 0,
+            full: Some(FullCommitQc::default()),
+            blocks: vec![],
+        },
+        Unserved {
+            index: 1,
+            full: None,
+            blocks: vec![],
+        },
+    ]);
+    member.bump(&st);
+    let mut front = member.unserved_front.subscribe();
+    let changed = member.changed.subscribe();
+    assert_eq!(*front.borrow_and_update(), Some((0, true)));
+
+    member.serve_known(&mut st);
+
+    assert_eq!(member.lock_served().next(), Some(1));
+    assert!(
+        front.has_changed().unwrap(),
+        "front waiters were not notified"
+    );
+    assert_eq!(*front.borrow_and_update(), Some((1, false)));
+    assert!(!changed.has_changed().unwrap());
+
+    member.serve_known(&mut st);
+    assert!(!front.has_changed().unwrap());
+
+    st.unserved[0].full = Some(FullCommitQc::default());
+    member.serve_known(&mut st);
+    assert!(front.has_changed().unwrap());
+    assert_eq!(*front.borrow_and_update(), None);
+}
+
 /// A member that gives up a road with a missing lane block does not
 /// serve it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

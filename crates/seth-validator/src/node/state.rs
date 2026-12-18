@@ -162,9 +162,7 @@ impl Node {
         let own = (st.lanes.next(&self.key), st.unsynced);
         self.own_lane
             .send_if_modified(|was| std::mem::replace(was, own) != own);
-        let front = st.unserved.front().map(|u| (u.index, u.complete()));
-        self.unserved_front
-            .send_if_modified(|was| std::mem::replace(was, front) != front);
+        self.publish_unserved_front(st);
         let view = Some(st.consensus.view());
         self.view
             .send_if_modified(|was| std::mem::replace(was, view) != view);

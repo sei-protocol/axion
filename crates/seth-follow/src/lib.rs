@@ -85,7 +85,7 @@ mod storage;
 mod store;
 mod threads;
 mod validator;
-use admission::{Accounts, Gate, Published, Recovering, Senders};
+use admission::{Accounts, Gate, Published, SenderRecovery, Senders};
 use genesis::Genesis as GenesisFile;
 use history::Road;
 use metrics::{Lap, Metrics, Step, METRICS};
@@ -243,7 +243,7 @@ struct Chain {
     /// Decodes roads ahead of execution and recovers their senders.
     recoverer: Arc<ThreadPool>,
     /// Submissions waiting for `recoverer` to recover their senders.
-    recovering: Arc<Recovering>,
+    recovering: Arc<SenderRecovery>,
     /// The saved rows the state reads through, for decoding to read ahead.
     saved_rows: SavedRows,
 }
@@ -1401,7 +1401,7 @@ async fn save_for_stop(
         false => finish_saving(rpc).await,
     };
     let recorder = rpc.chain().recorder.clone();
-    let recorded = recorder.map_or(Ok(true), |r| r.flush_until(deadline));
+    let recorded = recorder.map_or(Ok(true), |r| r.wait_recorded_until(deadline));
     if recorded.as_ref().is_ok_and(|done| !done) {
         warn!("stopping before the roads queued were recorded, out of time");
     }
@@ -3037,7 +3037,7 @@ mod tests {
             snapshots: None,
             state_sync: None,
             sealer: sealer().unwrap(),
-            recovering: Recovering::new(recoverer.clone()),
+            recovering: SenderRecovery::new(recoverer.clone()),
             recoverer,
             saved_rows: SavedRows::default(),
             saves: SaveState::default(),
@@ -4171,7 +4171,7 @@ mod tests {
                 );
             }
         }
-        recorder.flush_indexed().unwrap();
+        recorder.wait_indexed().unwrap();
         assert_eq!(recorder.status(), (0, false));
         let after = recorded();
         assert!(after.0 >= before.0 + 4 && after.1 > before.1);
@@ -4208,7 +4208,7 @@ mod tests {
             for number in 2..=17 {
                 recorder.push(Arc::new(road(number)), 0).unwrap();
             }
-            recorder.flush().unwrap();
+            recorder.wait_recorded().unwrap();
             if env::var_os(SAVE).is_some() {
                 // Roads only the save makes durable.
                 for number in 18..=20 {
@@ -4217,7 +4217,7 @@ mod tests {
                 chain.save().unwrap();
             }
             recorder.push(Arc::new(road(21)), 0).unwrap();
-            recorder.flush().unwrap();
+            recorder.wait_recorded().unwrap();
             std::process::abort();
         }
         for (save, durable) in [(false, 2..=17), (true, 2..=20)] {

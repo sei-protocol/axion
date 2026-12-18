@@ -93,7 +93,7 @@ async fn leaves_late_saves_and_records_to_the_exit() {
         .unwrap()
         .unwrap();
     assert!(!recorder
-        .flush_until(Instant::now() + Duration::from_millis(50))
+        .wait_recorded_until(Instant::now() + Duration::from_millis(50))
         .unwrap());
     let chain = rpc.chain();
     assert!(chain.saves.writing());

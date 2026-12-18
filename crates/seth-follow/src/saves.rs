@@ -121,7 +121,7 @@ impl Chain {
         let done = priority::spawn("save", move || {
             let (next, mut checked, tip) = at;
             if let Some(recorder) = recorder {
-                recorder.flush()?;
+                recorder.wait_recorded()?;
             }
             if let Some(v) = validator {
                 let synced = v.sync_app_qcs(floor + 1).inspect_err(|e| {

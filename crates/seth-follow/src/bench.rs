@@ -105,7 +105,7 @@ fn bench_chain(state: FlatState, store: Option<Arc<RedbStore>>) -> Chain {
         snapshots: None,
         state_sync: None,
         sealer: sealer().unwrap(),
-        recovering: Recovering::new(recoverer.clone()),
+        recovering: SenderRecovery::new(recoverer.clone()),
         recoverer,
         saved_rows: SavedRows::default(),
         saves: SaveState::default(),
@@ -226,7 +226,7 @@ fn follow_bench() {
         }
         let t = Instant::now();
         if let Some(recorder) = &chain.recorder {
-            recorder.flush().unwrap();
+            recorder.wait_recorded().unwrap();
         }
         chain.finish_save(true).map_err(|_| "save").unwrap();
         s.save += t.elapsed();

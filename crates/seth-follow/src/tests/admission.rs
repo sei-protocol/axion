@@ -1,3 +1,11 @@
+//! Admission tests check balance reads and transaction acceptance, including
+//! RPC submission while road execution holds the chain lock.
+
+use super::*;
+use seth_state_layout::flat::Write;
+use seth_state_layout::{balance_key, nonce_key};
+use seth_validator::mempool::Refused;
+
 /// [`transfer`] as a legacy transaction without EIP-155 replay protection.
 fn unprotected_transfer(key: &k256::ecdsa::SigningKey, nonce: u64) -> Vec<u8> {
     use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
@@ -12,8 +20,7 @@ fn unprotected_transfer(key: &k256::ecdsa::SigningKey, nonce: u64) -> Vec<u8> {
     };
     let hash = tx.signature_hash();
     let (sig, recid) = key.sign_prehash_recoverable(hash.as_slice()).unwrap();
-    let signature =
-        alloy_primitives::Signature::from_signature_and_parity(sig, recid.is_y_odd());
+    let signature = alloy_primitives::Signature::from_signature_and_parity(sig, recid.is_y_odd());
     let mut raw = Vec::new();
     TxEnvelope::Legacy(tx.into_signed(signature)).encode_2718(&mut raw);
     raw

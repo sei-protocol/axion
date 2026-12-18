@@ -1,3 +1,11 @@
+//! Store and recorder tests check durable rows, network identity and history
+//! retention, including reads while a batch is queued for disk.
+
+use super::*;
+use crate::history::tests::{road, shared};
+use seth_state_layout::flat::Write;
+use seth_state_layout::{balance_key, nonce_key};
+
 #[test]
 fn reads_saved_rows_from_disk_and_saves_only_changed_ones() {
     for backend in [Backend::Redb, Backend::Changelog] {
@@ -167,8 +175,7 @@ fn records_queued_roads_in_one_write_and_serves_them_meanwhile() {
         // Roads below 4 may be pruned as soon as they are written.
         if road.number >= 4 {
             assert!(
-                recorder.road(road.number).is_some()
-                    || store.road(road.number).unwrap().is_some()
+                recorder.road(road.number).is_some() || store.road(road.number).unwrap().is_some()
             );
         }
     }

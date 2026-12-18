@@ -1,3 +1,9 @@
+//! Snapshot tests check lazy file opening and that a restored follower can
+//! continue from the state and proof it wrote to disk.
+
+use super::*;
+use seth_giga::block::decode;
+
 #[test]
 fn follows_on_from_the_snapshot_it_wrote() {
     use seth_state_layout::{balance_key, flat::Write};

@@ -1,3 +1,10 @@
+//! Live validator and follower tests check road delivery, epoch handover and
+//! AppQC progress after restart. A checkpoint must not mark roads checked
+//! past the AppQCs durable on disk.
+
+use super::*;
+use crate::history::tests::road;
+
 #[tokio::test]
 async fn decodes_roads_while_fetching_ahead() {
     use seth_p2p::secret::SecretConnection;
@@ -543,7 +550,7 @@ async fn a_validator_saves_as_checked_only_roads_with_app_qcs_on_disk() {
     chain.save().unwrap();
     assert_eq!(chain.saves.checked, 5);
     let store = chain.store.take().unwrap();
-    let mut resumed = super::tests::chain();
+    let mut resumed = super::chain();
     resumed.resume(&*store).unwrap();
     assert_eq!(resumed.hashes.checked, 5);
     assert_eq!(

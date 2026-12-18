@@ -1,5 +1,12 @@
+//! Upgrade tests check that a scheduled upgrade halts before the road extends
+//! and that the halt records the upgrade information on disk.
+
+use super::*;
+use seth_giga::block::decode;
+use seth_state_layout::{balance_key, nonce_key};
+
 /// Schedules an upgrade at road `chain.next` and seals that road.
-fn upgrade_due(chain: &mut Chain) -> (upgrade::Plan, HashedRoad) {
+pub(super) fn upgrade_due(chain: &mut Chain) -> (upgrade::Plan, HashedRoad) {
     use seth_engine::{Env, HookError, NativeCall, NativeOutcome, NativeState};
     use seth_gov::{gov::Electorate, Governance};
 
@@ -99,13 +106,13 @@ fn follows_a_road_calling_the_inactive_staking_address() {
     use seth_gov::{abi, staking};
 
     let autobahn = br#"{
-        "validators":[{"evm_voter":"0x1a642f0E3c3aF545E7AcBD38b07251B3990914F1"}],
-        "evm_governance":{"params":{"voting_period":"48h","expedited_voting_period":"24h",
-            "min_deposit":10000000000000000000,"max_deposit_period":"48h",
-            "min_expedited_deposit":20000000000000000000,"quorum":334000000000000000,
-            "threshold":500000000000000000,"veto_threshold":334000000000000000,
-            "expedited_quorum":667000000000000000,"expedited_threshold":667000000000000000}}
-    }"#;
+            "validators":[{"evm_voter":"0x1a642f0E3c3aF545E7AcBD38b07251B3990914F1"}],
+            "evm_governance":{"params":{"voting_period":"48h","expedited_voting_period":"24h",
+                "min_deposit":10000000000000000000,"max_deposit_period":"48h",
+                "min_expedited_deposit":20000000000000000000,"quorum":334000000000000000,
+                "threshold":500000000000000000,"veto_threshold":334000000000000000,
+                "expedited_quorum":667000000000000000,"expedited_threshold":667000000000000000}}
+        }"#;
     let mut chain = chain();
     chain.network.gas_limit = 30_000_000;
     chain.network.governance = Some(Arc::new(

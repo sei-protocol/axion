@@ -1,3 +1,8 @@
+//! Startup tests check configuration, activation and allocation validation,
+//! including the identity key persisted across restarts.
+
+use super::*;
+
 #[test]
 fn batch_activation_requires_explicit_support() {
     assert_eq!(h_batch(b"{}").unwrap(), None);
@@ -127,10 +132,10 @@ fn rejects_bad_configs() {
 fn node_key_survives_restarts() {
     let dir = env::temp_dir().join(format!("seth-follow-key-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
-    let seed = super::seed(Some(&dir)).unwrap();
-    assert_eq!(super::seed(Some(&dir)).unwrap(), seed);
+    let seed = crate::seed(Some(&dir)).unwrap();
+    assert_eq!(crate::seed(Some(&dir)).unwrap(), seed);
     fs::write(dir.join("node_key"), [1; 31]).unwrap();
-    assert!(super::seed(Some(&dir)).is_err());
+    assert!(crate::seed(Some(&dir)).is_err());
     fs::remove_dir_all(&dir).unwrap();
 }
 

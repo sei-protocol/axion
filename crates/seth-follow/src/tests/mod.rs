@@ -1,12 +1,14 @@
+//! Shared follower fixtures and the crash tests. The crash tests keep their
+//! root paths for CI and run in isolation so forked children cannot hold
+//! another test's file locks.
+
 use super::*;
-use crate::history::tests::{road, shared};
-use crate::storage::{History, Retention, State};
+use crate::history::tests::road;
+use crate::storage::{History, State};
 use crate::store::RedbStore;
-use seth_giga::block::decode;
 use seth_giga::epochs::DEFAULT_EPOCH_LENGTH;
-use seth_state_layout::flat::{self, Write};
-use seth_state_layout::{balance_key, nonce_key, storage_key};
-use seth_validator::mempool::Refused;
+use seth_state_layout::flat::Write;
+use seth_state_layout::storage_key;
 
 mod admission;
 mod ended_tests;
@@ -100,8 +102,7 @@ fn sign_eip1559(key: &k256::ecdsa::SigningKey, tx: alloy_consensus::TxEip1559) -
 
     let hash = tx.signature_hash();
     let (sig, recid) = key.sign_prehash_recoverable(hash.as_slice()).unwrap();
-    let signature =
-        alloy_primitives::Signature::from_signature_and_parity(sig, recid.is_y_odd());
+    let signature = alloy_primitives::Signature::from_signature_and_parity(sig, recid.is_y_odd());
     let mut raw = Vec::new();
     TxEnvelope::Eip1559(tx.into_signed(signature)).encode_2718(&mut raw);
     raw
@@ -148,8 +149,7 @@ fn keeps_recorded_roads_through_a_crash() {
         std::process::abort();
     }
     for (save, durable) in [(false, 2..=17), (true, 2..=20)] {
-        let dir =
-            env::temp_dir().join(format!("seth-follow-crash-{save}-{}", std::process::id()));
+        let dir = env::temp_dir().join(format!("seth-follow-crash-{save}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let mut child = std::process::Command::new(env::current_exe().unwrap());
@@ -264,7 +264,9 @@ fn reopens_without_a_repair_after_a_kill_mid_save() {
             let Some(line) = lines.next() else {
                 let status = child.wait().unwrap();
                 let stderr = fs::read_to_string(&stderr).unwrap_or_default();
-                panic!("round {round}: the child ended with {status} after {started} saves\n{stderr}");
+                panic!(
+                    "round {round}: the child ended with {status} after {started} saves\n{stderr}"
+                );
             };
             let line = line.unwrap();
             if line.starts_with("saving") {

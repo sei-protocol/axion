@@ -1,3 +1,10 @@
+//! Road pipeline tests check timestamps, skipped roads and ordered execution.
+//! They cover row prefetch and verify that bulk pools can work apart from execution.
+
+use super::*;
+use seth_executor::Row;
+use seth_giga::block::decode;
+
 #[test]
 fn names_an_out_of_range_road_timestamp() {
     let road = |seconds, nanos| RoadBlock {
@@ -133,8 +140,7 @@ fn recovers_senders_apart_from_execution() {
     let network = Network::giga_testnet_0(1);
     decode_apart(&recoverer(false).unwrap(), &network, block, &known);
     let threads = threads.into_inner().unwrap();
-    let apart =
-        |name: &Option<String>| name.as_deref().is_some_and(|n| n.starts_with("recover-"));
+    let apart = |name: &Option<String>| name.as_deref().is_some_and(|n| n.starts_with("recover-"));
     assert!(
         !threads.is_empty() && threads.iter().all(apart),
         "{threads:?}"
@@ -191,8 +197,6 @@ fn roads_executed_ahead_extend_as_sequential_ones() {
     assert_eq!(pipelined.state.checksum(), sequential.state.checksum());
     assert_eq!(pipelined.hashes.computed, sequential.hashes.computed);
 }
-
-use seth_executor::Row;
 
 /// Rows that record the keys read from them and hold none.
 #[derive(Default)]

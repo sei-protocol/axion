@@ -1,3 +1,9 @@
+//! RPC tests check that queries serve consistent head and stored history.
+//! Stored reads must release the chain lock and share in-flight work.
+
+use super::*;
+use crate::history::tests::{road, shared};
+
 #[test]
 fn counts_reads_of_kept_and_stored_roads() {
     use seth_rpc::Chain as _;
@@ -60,8 +66,7 @@ fn reads_a_stored_road_once_the_chain_is_let_go() {
     let recent = chain.recent_roads.clone();
     drop(chain);
     assert!(recent.find(|_| true).is_none());
-    let [by_number, by_hash, past_head] =
-        reads.map(|read| read().unwrap().map(|(road, ())| road));
+    let [by_number, by_hash, past_head] = reads.map(|read| read().unwrap().map(|(road, ())| road));
     let by_number = by_number.unwrap();
     assert_eq!(*by_number, roads[1]);
     assert!(Arc::ptr_eq(&by_number, &by_hash.unwrap()));

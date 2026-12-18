@@ -27,24 +27,8 @@ pub(super) fn check(stem: &str, case: &Value) -> Result<(), String> {
     let compute = case["computes"].as_str().unwrap_or_default();
     match stem {
         "05-pq-authorization" => authorization(compute, input, output),
-        "05-pq-transactions" => transaction(input, output),
-        "05-pq-batches" => batch(compute, input, output),
-        "05-pq-registry" if compute == "registry_gas" => registry_gas(case),
-        "05-pq-registry" => registry(compute, input, output),
-        "05-pq-addresses" => {
-            let address = match compute {
-                "pq_address" => seth_sip5::pq_address(
-                    byte(&input["alg_id"])?,
-                    &hex_value(&input["public_key"])?,
-                ),
-                "create_address" => seth_sip5::create_address(
-                    &fixed_hex(&input["create_pop_message"], "create pop message")?,
-                    u64_of(&input["i"])?,
-                ),
-                _ => return Err(format!("unsupported address case {compute}")),
-            };
-            matches(address.0 .0 == fixed_hex(output, "address")?, "address")
-        }
+        "05-pq-transactions" | "05-pq-batches" | "05-pq-registry" | "05-pq-addresses"
+        | "05-pq-validators" => matches(compute_output(stem, case)? == *output, compute),
         "05-pq-signatures" => {
             let valid = seth_pq::account::verify(
                 byte(&input["alg_id"])?,
@@ -54,6 +38,28 @@ pub(super) fn check(stem: &str, case: &Value) -> Result<(), String> {
             );
             matches(output.as_bool() == Some(valid), "signature validity")
         }
+        _ => Err(format!("unsupported PQ vectors {stem}")),
+    }
+}
+
+pub(super) fn compute_output(stem: &str, case: &Value) -> Result<Value, String> {
+    let input = &case["input"];
+    let output = &case["output"];
+    let compute = case["computes"].as_str().unwrap_or_default();
+    match stem {
+        "05-pq-transactions" => transaction(input, output),
+        "05-pq-batches" => batch(compute, input),
+        "05-pq-registry" if compute == "registry_gas" => registry_gas(case),
+        "05-pq-registry" => registry(compute, input),
+        "05-pq-addresses" => Ok(json!(hex::encode(match compute {
+            "pq_address" =>
+                seth_sip5::pq_address(byte(&input["alg_id"])?, &hex_value(&input["public_key"])?,),
+            "create_address" => seth_sip5::create_address(
+                &fixed_hex(&input["create_pop_message"], "create pop message")?,
+                u64_of(&input["i"])?,
+            ),
+            _ => return Err(format!("unsupported address case {compute}")),
+        }))),
         "05-pq-validators" => {
             let message = match compute {
                 "validator_sign" => validator_sign_message(
@@ -74,10 +80,6 @@ pub(super) fn check(stem: &str, case: &Value) -> Result<(), String> {
                 _ => return Err(format!("unsupported validator case {compute}")),
             };
             matches(
-                message == fixed_hex(output.get("message").ok_or("missing message")?, "message")?,
-                "validator message",
-            )?;
-            matches(
                 seth_pq::account::verify(
                     byte(&output["scheme"])?,
                     &hex_value(&output["public_key"])?,
@@ -85,7 +87,13 @@ pub(super) fn check(stem: &str, case: &Value) -> Result<(), String> {
                     &hex_value(&output["signature"])?,
                 ),
                 "validator signature",
-            )
+            )?;
+            Ok(json!({
+                "message": hex::encode(message),
+                "scheme": output["scheme"],
+                "public_key": output["public_key"],
+                "signature": output["signature"],
+            }))
         }
         _ => Err(format!("unsupported PQ vectors {stem}")),
     }
@@ -141,7 +149,7 @@ fn array<'a>(input: &'a Value, field: &str) -> Result<&'a [Value], String> {
         .ok_or_else(|| format!("missing {field}"))
 }
 
-fn registry_gas(case: &Value) -> Result<(), String> {
+fn registry_gas(case: &Value) -> Result<Value, String> {
     let input = &case["input"];
     let name = case["name"].as_str().ok_or("missing name")?;
     let valid = input["valid"].as_bool().ok_or("missing validity")?;
@@ -233,15 +241,11 @@ fn registry_gas(case: &Value) -> Result<(), String> {
         },
     )
     .map_err(|err| err.to_string())?;
-    let want = intrinsic + u64_of(&case["output"])?;
     let have = result.tx_gas_used();
-    matches(
-        result.is_success() == valid && have == want,
-        &format!(
-            "registry validity {}, gas {have}, expected {valid}/{want}",
-            result.is_success()
-        ),
-    )
+    matches(result.is_success() == valid, "registry call validity")?;
+    Ok(json!(have
+        .checked_sub(intrinsic)
+        .ok_or("gas below intrinsic")?))
 }
 
 fn binding_status(input: &Value, output: &Value) -> Result<(), String> {
@@ -280,7 +284,7 @@ fn binding_status(input: &Value, output: &Value) -> Result<(), String> {
     matches(output == status, "binding status")
 }
 
-fn batch(compute: &str, input: &Value, output: &Value) -> Result<(), String> {
+fn batch(compute: &str, input: &Value) -> Result<Value, String> {
     match compute {
         "batch_root" => {
             let leaves = input["leaves"]
@@ -289,10 +293,7 @@ fn batch(compute: &str, input: &Value, output: &Value) -> Result<(), String> {
                 .iter()
                 .map(|leaf| fixed_hex(leaf, "leaf").map(B256::from))
                 .collect::<Result<Vec<_>, _>>()?;
-            matches(
-                batch_root(&leaves).0 == fixed_hex(output, "batch root")?,
-                "batch root",
-            )
+            Ok(json!(hex::encode(batch_root(&leaves))))
         }
         "batch_message" | "relay_message" => {
             let mut txs = input["transactions"]
@@ -318,10 +319,7 @@ fn batch(compute: &str, input: &Value, output: &Value) -> Result<(), String> {
             } else {
                 batch_message(lead, &leaves)
             };
-            matches(
-                message.map(|hash| hash.0) == Some(fixed_hex(output, "batch message")?),
-                compute,
-            )
+            Ok(json!(hex::encode(message.ok_or("missing batch message")?)))
         }
         "batch_submission" => {
             let txs = input["transactions"]
@@ -330,11 +328,9 @@ fn batch(compute: &str, input: &Value, output: &Value) -> Result<(), String> {
                 .iter()
                 .map(hex_value)
                 .collect::<Result<Vec<_>, _>>()?;
-            let raw = hex_value(output)?;
-            matches(
-                encode_batch(&txs) == raw && decode_batch(&raw) == Some(txs),
-                "batch submission",
-            )
+            let raw = encode_batch(&txs);
+            matches(decode_batch(&raw) == Some(txs), "batch submission")?;
+            Ok(json!(hex::encode(raw)))
         }
         "batch_whole" => {
             let first_nonce = u64_of(&input["first_nonce"])?;
@@ -356,15 +352,15 @@ fn batch(compute: &str, input: &Value, output: &Value) -> Result<(), String> {
                     .is_some_and(|mut range| {
                         range.all(|n| nonces.get(&n).is_some_and(|&count| count > 0))
                     });
-            matches(output.as_bool() == Some(whole), "whole batch")
+            Ok(json!(whole))
         }
-        "relay_members" => relay_members(input, output),
-        "member_shares" => member_shares(input, output),
+        "relay_members" => relay_members(input),
+        "member_shares" => member_shares(input),
         _ => Err(format!("unsupported batch case {compute}")),
     }
 }
 
-fn relay_members(input: &Value, output: &Value) -> Result<(), String> {
+fn relay_members(input: &Value) -> Result<Value, String> {
     let txs = array(input, "transactions")?;
     let count = u64_of(&input["count"])?;
     let mut members = BTreeMap::<u64, Vec<usize>>::new();
@@ -402,13 +398,10 @@ fn relay_members(input: &Value, output: &Value) -> Result<(), String> {
         .iter()
         .all(|&position| txs[position]["stale"] != true);
     positions.sort_unstable();
-    matches(
-        *output == json!({"whole": whole, "members": positions}),
-        "proposed relay membership",
-    )
+    Ok(json!({"whole": whole, "members": positions}))
 }
 
-fn member_shares(input: &Value, output: &Value) -> Result<(), String> {
+fn member_shares(input: &Value) -> Result<Value, String> {
     let base_fee = u64_of(&input["base_fee"])?;
     let coinbase = input["coinbase"].as_str().ok_or("missing coinbase")?;
     let mut balances: BTreeMap<_, u128> = input["balances"]
@@ -436,13 +429,10 @@ fn member_shares(input: &Value, output: &Value) -> Result<(), String> {
             paid.push(payment);
         }
     }
-    matches(
-        *output == json!({"paid": paid, "balances": balances}),
-        "proposed relay share",
-    )
+    Ok(json!({"paid": paid, "balances": balances}))
 }
 
-fn registry(compute: &str, input: &Value, output: &Value) -> Result<(), String> {
+fn registry(compute: &str, input: &Value) -> Result<Value, String> {
     let got = match compute {
         "parameters" => params(input)?.words(),
         "binding" => {
@@ -478,12 +468,8 @@ fn registry(compute: &str, input: &Value, output: &Value) -> Result<(), String> 
         }
         "grant_call" => {
             let terms = hex_value(&input["terms"])?;
-            let raw = hex_value(output)?;
-            return matches(
-                raw.split_first() == Some((&GRANT, terms.as_slice()))
-                    && grant_words(1, &terms).is_some(),
-                "grant call",
-            );
+            grant_words(1, &terms).ok_or("invalid grant call")?;
+            return Ok(json!(hex::encode([&[GRANT], terms.as_slice()].concat())));
         }
         "registry_call" => {
             let raw = hex_value(&input["call_data"])?;
@@ -497,17 +483,14 @@ fn registry(compute: &str, input: &Value, output: &Value) -> Result<(), String> 
             let disallowed_frame = ["read_only", "delegate_call"]
                 .iter()
                 .any(|field| input[field].as_bool() == Some(true));
-            let dispatch = match output.as_str() {
-                Some("envelope") => RegistryCall::Envelope,
-                Some("governance") => RegistryCall::Governance,
-                Some("grant") => RegistryCall::Grant,
-                Some("halt") => RegistryCall::Halt,
-                _ => return Err("unknown registry dispatch".into()),
-            };
-            return matches(
-                registry_call(disallowed_frame, registry_tx, &raw) == dispatch,
-                "registry dispatch",
-            );
+            return Ok(json!(
+                match registry_call(disallowed_frame, registry_tx, &raw) {
+                    RegistryCall::Envelope => "envelope",
+                    RegistryCall::Governance => "governance",
+                    RegistryCall::Grant => "grant",
+                    RegistryCall::Halt => "halt",
+                }
+            ));
         }
         "governance_call" => {
             let op = byte(&input["op"])?;
@@ -516,32 +499,25 @@ fn registry(compute: &str, input: &Value, output: &Value) -> Result<(), String> 
                 calldata.extend_from_slice(&u64_of(&input["at"])?.to_be_bytes());
             }
             calldata.push(byte(&input["alg_id"])?);
-            return matches(calldata == hex_value(output)?, "governance call data");
+            return Ok(json!(hex::encode(calldata)));
         }
         "governance_enable" => {
             let mut params = params(input)?;
             let raw = hex_value(&input["call_data"])?;
-            let outcome = update_governance(&mut params, 0, &raw);
-            if output.as_str() == Some("revert") {
-                return matches(outcome.is_err(), "governance revert");
+            if update_governance(&mut params, 0, &raw).is_err() {
+                return Ok(json!("revert"));
             }
-            outcome?;
             params.words()
         }
         _ => return Err(format!("unsupported registry case {compute}")),
     };
-    let expected = output
-        .as_array()
-        .ok_or("missing storage words")?
-        .iter()
-        .map(|word| {
-            Ok((
-                U256::from_be_bytes(fixed_hex::<32>(&word["slot"], "slot")?),
-                U256::from_be_bytes(fixed_hex::<32>(&word["value"], "value")?),
-            ))
+    Ok(json!(got
+        .into_iter()
+        .map(|(slot, value)| {
+            json!({"slot": hex::encode(slot.to_be_bytes::<32>()),
+                   "value": hex::encode(value.to_be_bytes::<32>())})
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    matches(got == expected, "storage words")
+        .collect::<Vec<_>>()))
 }
 
 fn params(input: &Value) -> Result<Params, String> {
@@ -566,69 +542,44 @@ fn params(input: &Value) -> Result<Params, String> {
     Ok(params)
 }
 
-fn transaction(input: &Value, output: &Value) -> Result<(), String> {
+fn transaction(input: &Value, output: &Value) -> Result<Value, String> {
     let raw = hex_value(&input["encoding"])?;
     let decoded = Tx::decode(&raw);
-    if let Some(valid) = output["valid"].as_bool() {
-        matches(decoded.is_ok() == valid, "transaction decoding")?;
-        if let Some(has_message) = output["has_message"].as_bool() {
+    if output.get("valid").is_some() {
+        let mut result = json!({"valid": decoded.is_ok()});
+        if output.get("has_message").is_some() {
             let tx = decoded.map_err(|err| err.to_string())?;
-            matches(
-                (tx.hash_id() == KECCAK_256) == has_message,
-                "message availability",
-            )?;
+            result["has_message"] = json!(tx.hash_id() == KECCAK_256);
         }
-        return Ok(());
+        return Ok(result);
     }
     let tx = decoded.map_err(|err| err.to_string())?;
     matches(tx.encode() == raw, "transaction encoding")?;
-    matches(
-        tx.auth_bytes() == u64_of(&output["auth_bytes"])?,
-        "authentication bytes",
-    )?;
+    let mut result = json!({"auth_bytes": tx.auth_bytes()});
     let message = match &tx {
         Tx::Auth(auth) => {
-            matches(
-                auth.surcharge() == u64_of(&output["surcharge"])?,
-                "surcharge",
-            )?;
-            if let Some(messages) = output["authorization_messages"].as_array() {
-                let expected: Vec<[u8; 32]> = messages
-                    .iter()
-                    .map(|message| fixed_hex(message, "authorization message"))
-                    .collect::<Result<_, _>>()?;
-                matches(
-                    auth.pq_tuples().map(|tuple| tuple.message().0).eq(expected),
-                    "authorization messages",
-                )?;
+            result["surcharge"] = json!(auth.surcharge());
+            let messages: Vec<_> = auth
+                .pq_tuples()
+                .map(|tuple| hex::encode(tuple.message()))
+                .collect();
+            if !messages.is_empty() {
+                result["authorization_messages"] = json!(messages);
             }
             auth.message()
         }
         Tx::SetKey(tx) => {
-            matches(
-                tx.binding_message().0 == fixed_hex(&output["binding_message"], "binding message")?,
-                "binding message",
-            )?;
-            matches(
-                tx.pop_message().0
-                    == fixed_hex(&output["pop_message"], "proof-of-possession message")?,
-                "proof-of-possession message",
-            )?;
+            result["binding_message"] = json!(hex::encode(tx.binding_message()));
+            result["pop_message"] = json!(hex::encode(tx.pop_message()));
             tx.message()
         }
         Tx::Create(tx) => {
-            matches(
-                tx.pop_message().0
-                    == fixed_hex(&output["pop_message"], "proof-of-possession message")?,
-                "proof-of-possession message",
-            )?;
+            result["pop_message"] = json!(hex::encode(tx.pop_message()));
             tx.message()
         }
     };
-    matches(
-        message.0 == fixed_hex(&output["message"], "transaction message")?,
-        "transaction message",
-    )
+    result["message"] = json!(hex::encode(message));
+    Ok(result)
 }
 
 fn byte(value: &Value) -> Result<u8, String> {

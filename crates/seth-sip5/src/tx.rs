@@ -307,22 +307,21 @@ fn field<T: Decodable>(buf: &mut &[u8]) -> Result<T> {
     T::decode(buf).map_err(|_| Error("malformed field"))
 }
 
-/// A byte string that is empty or exactly `len` bytes.
-fn optional(buf: &mut &[u8], len: usize, what: &'static str) -> Result<Bytes> {
-    let bytes: Bytes = field(buf)?;
-    if bytes.is_empty() || bytes.len() == len {
-        Ok(bytes)
+fn checked_bytes(
+    buf: &mut &[u8],
+    accepts: impl FnOnce(usize) -> bool,
+    what: &'static str,
+) -> Result<Bytes> {
+    let bytes = Header::decode_bytes(buf, false).map_err(|_| Error("malformed field"))?;
+    if accepts(bytes.len()) {
+        Ok(Bytes::copy_from_slice(bytes))
     } else {
         Err(Error(what))
     }
 }
 
 fn exact(buf: &mut &[u8], len: usize, what: &'static str) -> Result<Bytes> {
-    let bytes = optional(buf, len, what)?;
-    if bytes.is_empty() {
-        return Err(Error(what));
-    }
-    Ok(bytes)
+    checked_bytes(buf, |actual| actual == len, what)
 }
 
 /// The key and signature lengths of `alg`, which this client must implement.
@@ -505,7 +504,7 @@ impl PqAuthTx {
         let follows = batch.is_some_and(|b| b.first_nonce != fees.nonce)
             || relay.is_some_and(|r| r.index != 0);
         let pq_signature = if follows {
-            optional(
+            exact(
                 buf,
                 0,
                 "signature on a transaction that follows in its batch",
@@ -733,10 +732,11 @@ impl SetPqKeyTx {
         let payer_alg_id: u8 = field(buf)?;
         let hash_id = field(buf)?;
         let payer_pq_signature = payer_signature(buf, payer_alg_id)?;
-        let auth_pq_signature: Bytes = field(buf)?;
-        if auth_pq_signature.len() > MAX_SIGNATURE {
-            return Err(Error("authorization PQ signature length"));
-        }
+        let auth_pq_signature = checked_bytes(
+            buf,
+            |len| len <= MAX_SIGNATURE,
+            "authorization PQ signature length",
+        )?;
         Ok(Self {
             fees,
             payer,

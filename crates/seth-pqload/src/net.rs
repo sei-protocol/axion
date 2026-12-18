@@ -146,6 +146,9 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
     fs::write(dir.join("genesis.json"), genesis.to_string()).map_err(io)?;
     let mut costs = calibration(auth);
     costs["auth"] = auth_name.into();
+    if let Some(seed) = account_seed {
+        costs["account_seed"] = seed.into();
+    }
     fs::write(dir.join("calibration.json"), costs.to_string()).map_err(io)
 }
 
@@ -350,6 +353,23 @@ mod tests {
             ("auth", "mldsa65"),
         ]);
         write(&flags).unwrap();
+        let calibration: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("calibration.json")).unwrap())
+                .unwrap();
+        assert_eq!(calibration["account_seed"], "parity-test");
+        let run_flags = HashMap::from([
+            ("dir", dir.path().to_str().unwrap()),
+            ("workload", "noop"),
+            ("rates", "1"),
+            ("first-account", "0"),
+            ("accounts", "1"),
+            ("step-secs", "1"),
+            ("out", "unused.json"),
+        ]);
+        assert_eq!(
+            crate::run::run(&run_flags).unwrap_err(),
+            "seth-pqload run does not support seeded genesis directories; use seth-pqload sei-load"
+        );
         let doc: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.path().join("autobahn.json")).unwrap()).unwrap();
         let alloc = doc["evm_alloc"].as_object().unwrap();

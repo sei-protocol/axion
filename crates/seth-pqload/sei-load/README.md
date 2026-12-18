@@ -5,10 +5,8 @@ Build the adapter with Go 1.27.5 (for `crypto/mldsa`) and a local sei-load clone
 
 ```sh
 cargo build --release --locked -p seth-pqload --features pq
-PQLOAD_TEST_VECTORS="$PWD/pqload-vectors.txt" \
-  bash crates/seth-pqload/sei-load/build.sh ../sei-load "$PWD/seiload-pq-build"
-PQLOAD_TEST_VECTORS="$PWD/pqload-vectors.txt" \
-  cargo test --locked -p seth-pqload --features pq
+bash crates/seth-pqload/sei-load/build.sh ../sei-load "$PWD/seiload-pq-build"
+cargo test --locked -p seth-pqload --features pq
 ```
 
 The build copies the pinned source into a new directory and adds only the
@@ -20,7 +18,11 @@ adapter. Mocked chain quotes and a test clock make the vectors reproducible,
 including sei-load's wall-clock transfer value. The fixtures contain the first
 64 pairs per workload plus the first example of any later CLOB operation. The
 Rust test checks every pair against Seth's engine stand-in, the raw transaction
-hash used for receipt tracking, and the Rust genesis key.
+hash used for receipt tracking, and the Rust genesis key. The adapter build
+always regenerates the Go vectors and fails if they differ from
+`parity-vectors.txt`. For an intentional update, review the diff against
+`generated-parity-vectors.txt` in the build directory before replacing the
+fixture and rerunning the checks.
 The RPC test submits through the real sharded sender in single and batch mode
 and matches receipts keyed by the hash of the received wire payload. The
 unsigned body remains the source of the nonce for queueing and reconciliation;
@@ -37,7 +39,9 @@ sei-load's CLOBv1 through the classical setup path and pass its address in
 the CLOB profile.
 
 The 40 × 40,000-account ML-DSA-65 genesis still needs about 7.08 GB of disk
-space. The writer emits registry words in chunks instead of retaining them all
+space. Regenerating it in place needs room for both the current file and its
+replacement until the rename (about 14 GB total). The writer emits registry
+words in chunks instead of retaining them all
 in memory; this does not change the node's memory needs when loading genesis.
 
 The signer derives the key per signature instead of keeping an expanded key

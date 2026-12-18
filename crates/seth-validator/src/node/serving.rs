@@ -43,17 +43,15 @@ impl Unserved {
     pub(super) fn complete(&self) -> bool {
         self.full.is_some() && self.blocks.iter().all(Option::is_some)
     }
-}
 
-/// Road `qc` with the headers and lane blocks of it that `st` holds. A header
-/// comes from a held block, a lane vote or a LaneQC, each walked back from the
-/// hash its lane range ends on.
-impl Unserved {
     pub(super) fn bytes(&self) -> usize {
         self.blocks.iter().flatten().map(Message::encoded_len).sum()
     }
 }
 
+/// Road `qc` with the headers and lane blocks of it that `st` holds. A header
+/// comes from a held block, a lane vote or a LaneQC, each walked back from the
+/// hash its lane range ends on.
 fn served_road(st: &State, epoch: &Epoch, index: u64, qc: &CommitQc) -> Unserved {
     let header = qc.vote.as_ref().and_then(|v| v.header.as_ref());
     let (mut headers, mut blocks, mut known) = (Vec::new(), Vec::new(), true);
@@ -99,6 +97,12 @@ fn served_road(st: &State, epoch: &Epoch, index: u64, qc: &CommitQc) -> Unserved
 }
 
 impl Node {
+    pub(super) fn publish_unserved_front(&self, st: &State) {
+        let front = st.unserved.front().map(|u| (u.index, u.complete()));
+        self.unserved_front
+            .send_if_modified(|was| std::mem::replace(was, front) != front);
+    }
+
     /// Keeps new AppQCs to serve, and serves past the roads `st` has moved
     /// past without one.
     pub(super) fn keep_app_qcs(&self, st: &State, qcs: impl IntoIterator<Item = AppQc>) {
@@ -168,6 +172,7 @@ impl Node {
         if added {
             self.served_changed.send_modify(|n| *n += 1);
         }
+        self.publish_unserved_front(st);
     }
 
     pub(super) fn queue_committed_road(st: &mut State, index: u64, qc: &CommitQc, missed: u64) {

@@ -1,0 +1,361 @@
+#[test]
+fn counts_reads_of_kept_and_stored_roads() {
+    use seth_rpc::Chain as _;
+
+    let dir = env::temp_dir().join(format!("seth-follow-reads-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let store = RedbStore::open(&dir, Retention::ALL).unwrap();
+    store.record(&shared(&[road(7)]), 0).unwrap();
+    let mut chain = chain();
+    chain.store = Some(Arc::new(store));
+    let reads = || {
+        let (kept, stored) = (&METRICS.history_reads_kept, &METRICS.history_reads_stored);
+        (kept.load(Relaxed), stored.load(Relaxed))
+    };
+    let before = reads();
+    assert_eq!(chain.block(7).map(|r| r.number), Some(7));
+    let read = reads();
+    assert!(read.1 > before.1, "{before:?} {read:?}");
+    assert_eq!(chain.block(7).map(|r| r.number), Some(7));
+    let kept = reads();
+    assert!(kept.0 > read.0, "{read:?} {kept:?}");
+    drop(chain);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn keeps_the_recent_roads_read_last() {
+    let recent = RecentRoads::default();
+    for number in 1..=RECENT_ROADS as u64 + 1 {
+        recent.keep(Arc::new(road(number)));
+    }
+    recent.keep(Arc::new(road(5)));
+    assert!(recent.find(|r| r.number == 1).is_none());
+    assert_eq!(recent.find(|r| r.number == 2).map(|r| r.number), Some(2));
+    assert_eq!(recent.kept.lock().unwrap().len(), RECENT_ROADS);
+}
+
+#[test]
+fn reads_a_stored_road_once_the_chain_is_let_go() {
+    use seth_rpc::Chain as _;
+
+    let dir = env::temp_dir().join(format!("seth-follow-later-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let store = RedbStore::open(&dir, Retention::ALL).unwrap();
+    // Road 12 was recorded before a restart that resumed at road 9.
+    let roads = [road(7), road(8), road(12)];
+    store.record(&shared(&roads), 0).unwrap();
+    let mut chain = chain();
+    chain.store = Some(Arc::new(store));
+    let reads = [
+        chain.lookup(8),
+        chain.lookup_by_hash(&roads[1].hash),
+        chain.lookup(12),
+    ];
+    let reads = reads.map(|read| match read {
+        Some(Lookup::Stored(read)) => read,
+        _ => panic!("not left for later"),
+    });
+    let recent = chain.recent_roads.clone();
+    drop(chain);
+    assert!(recent.find(|_| true).is_none());
+    let [by_number, by_hash, past_head] =
+        reads.map(|read| read().unwrap().map(|(road, ())| road));
+    let by_number = by_number.unwrap();
+    assert_eq!(*by_number, roads[1]);
+    assert!(Arc::ptr_eq(&by_number, &by_hash.unwrap()));
+    assert!(past_head.is_none());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn reads_a_stored_transaction_once_the_chain_is_let_go() {
+    use seth_rpc::Chain as _;
+
+    let dir = env::temp_dir().join(format!("seth-follow-later-tx-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let store = RedbStore::open(&dir, Retention::ALL).unwrap();
+    let roads = [road(7), road(8)];
+    store.record(&shared(&roads), 0).unwrap();
+    store.index(&shared(&roads)).unwrap();
+    let mut chain = chain();
+    chain.store = Some(Arc::new(store));
+    let hash = roads[1].receipts[0].tx_hash;
+    let (held, index) = chain.transaction(&hash).unwrap().unwrap();
+    assert_eq!((held.number, index), (8, 0));
+    let reads = (chain.lookup_transaction(&hash).unwrap(), chain.lookup(8));
+    let Some(Lookup::Stored(unknown)) = chain.lookup_transaction(&[0xee; 32]).unwrap() else {
+        panic!("not left for later");
+    };
+    assert!(unknown().unwrap().is_none());
+    drop(held);
+    let (Some(Lookup::Stored(transaction)), Some(Lookup::Stored(block))) = reads else {
+        panic!("not left for later");
+    };
+    drop(chain);
+    let (road, index) = transaction().unwrap().unwrap();
+    assert_eq!((&*road, index), (&roads[1], 0));
+    assert!(Arc::ptr_eq(&road, &block().unwrap().unwrap().0));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn looks_up_transactions_on_the_head_without_history() {
+    use seth_rpc::Chain as _;
+
+    let mut chain = chain();
+    let head = road(8);
+    let hash = head.receipts[0].tx_hash;
+    chain.head = Some(Arc::new(head));
+
+    assert!(matches!(
+        chain.transaction(&hash).unwrap(),
+        Some((BlockRef::Borrowed(road), 0)) if road.number == 8
+    ));
+    assert!(matches!(
+        chain.lookup_transaction(&hash),
+        Ok(Some(Lookup::Held(BlockRef::Borrowed(road), 0))) if road.number == 8
+    ));
+}
+
+#[test]
+fn readers_of_a_stored_road_share_one_read() {
+    let dir = env::temp_dir().join(format!("seth-follow-shared-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let store = RedbStore::open(&dir, Retention::ALL).unwrap();
+    store.record(&shared(&[road(8)]), 0).unwrap();
+    let mut chain = chain();
+    chain.store = Some(Arc::new(store));
+    let stored = chain.stored().unwrap();
+    let start = std::sync::Barrier::new(8);
+    let read = || {
+        start.wait();
+        stored.road(Named::Number(8), 0).unwrap()
+    };
+    let roads: Vec<_> = thread::scope(|scope| {
+        let readers: Vec<_> = (0..8).map(|_| scope.spawn(read)).collect();
+        readers.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    assert!(roads.iter().all(|road| Arc::ptr_eq(road, &roads[0])));
+    assert!(stored.recent.reading.lock().unwrap().is_empty());
+    // Kept, yet pruned since or above the head of whoever asks.
+    assert!(stored.road(Named::Number(8), 9).is_none());
+    let behind = Stored { next: 8, ..stored };
+    assert!(behind.road(Named::Number(8), 0).is_none());
+    assert!(behind.road(Named::Hash(road(8).hash), 0).is_none());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn forgets_only_its_own_finished_read() {
+    let recent = RecentRoads::default();
+    let first = recent.reading(Named::Number(8));
+    recent.read(Named::Number(8), &first);
+    let second = recent.reading(Named::Number(8));
+    assert!(!Arc::ptr_eq(&first, &second));
+    recent.read(Named::Number(8), &first);
+    assert!(Arc::ptr_eq(&second, &recent.reading(Named::Number(8))));
+    recent.read(Named::Number(8), &second);
+    assert!(recent.reading.lock().unwrap().is_empty());
+}
+
+#[test]
+fn simulates_with_the_most_gas_a_lane_block_takes() {
+    let mut chain = chain();
+    chain.network.gas_limit = 100_000_000;
+    for (max_gas, max_gas_wanted, expected) in [
+        (100_000_000, 50_000_000, 50_000_000),
+        (40_000_000, 50_000_000, 40_000_000),
+        (u64::MAX, u64::MAX, 100_000_000),
+    ] {
+        let params = ConsensusParams {
+            max_gas,
+            max_gas_wanted,
+            ..Default::default()
+        };
+        let committee = chain.epochs.epoch(1).unwrap().committee;
+        chain.network.epochs = Some(Arc::new(epoch_params(1, params, &committee)));
+        assert_eq!(seth_rpc::Chain::max_tx_gas(&chain), expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_oversized_log_filter_criteria() {
+    use jsonrpsee::core::client::{ClientT, Error as ClientError};
+    use jsonrpsee::http_client::HttpClientBuilder;
+    use jsonrpsee::rpc_params;
+    use serde_json::{json, Value};
+
+    let (addr, _server) = seth_rpc::serve(Rpc::new(chain()), ([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .unwrap();
+    let criteria = |size: usize| {
+        let mut value = json!({"fromBlock": "earliest", "extra": ""});
+        let overhead = serde_json::to_vec(&value).unwrap().len();
+        value["extra"] = json!("x".repeat(size - overhead));
+        value
+    };
+    client
+        .request::<String, _>("eth_newFilter", rpc_params![criteria(1_048_576)])
+        .await
+        .unwrap();
+    let result = client
+        .request::<Value, _>("eth_newFilter", rpc_params![criteria(1_048_577)])
+        .await;
+    let Err(ClientError::Call(error)) = result else {
+        panic!("expected a JSON-RPC error, got {result:?}");
+    };
+    assert_eq!(error.code(), -32000);
+    assert_eq!(
+        error.message(),
+        "filter is too large: maximum is 1048576 bytes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serves_executed_roads_over_rpc() {
+    use jsonrpsee::core::client::ClientT;
+    use jsonrpsee::http_client::HttpClientBuilder;
+    use jsonrpsee::rpc_params;
+    use serde_json::json;
+
+    let dir = env::temp_dir().join(format!("seth-follow-rpc-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let store = RedbStore::open(&dir, Retention::ALL).unwrap();
+    // Road 12 was recorded before a restart that resumed at road 9.
+    let (eight, twelve) = (road(8), road(12));
+    let roads = [road(7), eight.clone(), twelve.clone()];
+    store.record(&shared(&roads), 0).unwrap();
+    let store: Arc<dyn Store> = Arc::new(store);
+    let mut chain = chain();
+    (chain.store, chain.network.gas_limit) = (Some(store.clone()), 30_000_000_000);
+    let (addr, _server) = seth_rpc::serve(Rpc::new(chain), ([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .unwrap();
+    let hex = |bytes: &[u8]| json!(format!("0x{}", hex::encode(bytes)));
+    let get = |method: &'static str, params| client.request::<Value, _>(method, params);
+
+    assert_eq!(
+        get("eth_blockNumber", rpc_params![]).await.unwrap(),
+        json!("0x8")
+    );
+    let block = get("eth_getBlockByNumber", rpc_params!["0x8", false]);
+    assert_eq!(block.await.unwrap()["hash"], hex(&eight.hash));
+    let block = get("eth_getBlockByHash", rpc_params![hex(&eight.hash), false]);
+    assert_eq!(block.await.unwrap()["number"], json!("0x8"));
+    let receipt = || {
+        get(
+            "eth_getTransactionReceipt",
+            rpc_params![hex(&eight.receipts[1].tx_hash)],
+        )
+    };
+    // A transaction whose road is not indexed yet is not found yet.
+    assert_eq!(receipt().await.unwrap(), Value::Null);
+    store.index(&shared(&roads)).unwrap();
+    let receipt = receipt().await.unwrap();
+    assert_eq!(
+        (&receipt["blockNumber"], &receipt["transactionIndex"]),
+        (&json!("0x8"), &json!("0x1"))
+    );
+    for (method, past_head) in [
+        ("eth_getBlockByHash", hex(&twelve.hash)),
+        (
+            "eth_getTransactionReceipt",
+            hex(&twelve.receipts[0].tx_hash),
+        ),
+    ] {
+        let params = if method == "eth_getBlockByHash" {
+            rpc_params![past_head, false]
+        } else {
+            rpc_params![past_head]
+        };
+        assert_eq!(get(method, params).await.unwrap(), Value::Null, "{method}");
+    }
+
+    // Accounts with no state hold nothing, as the chain executes them.
+    let fresh = hex(&[0xf1; 20]);
+    let balance = get("eth_getBalance", rpc_params![fresh.clone(), "latest"]);
+    assert_eq!(balance.await.unwrap(), json!("0x0"));
+    let transfer = json!({"from": fresh, "to": hex(&[2; 20])});
+    let gas = get("eth_estimateGas", rpc_params![transfer]);
+    assert_eq!(gas.await.unwrap(), json!("0x5208"));
+    assert!(get("eth_sendRawTransaction", rpc_params!["0x02"])
+        .await
+        .is_err());
+    // Roads 5 and 6 predate the history, so the fees start at road 7.
+    let fees = get("eth_feeHistory", rpc_params!["0x4", "latest", [50]]);
+    let fees = fees.await.unwrap();
+    assert_eq!(fees["oldestBlock"], json!("0x7"));
+    assert_eq!(fees["baseFeePerGas"].as_array().unwrap().len(), 3);
+    assert_eq!(fees["reward"].as_array().unwrap().len(), 2);
+    // Their logs are refused rather than read as none.
+    let logs = |from: &str| get("eth_getLogs", rpc_params![json!({"fromBlock": from})]);
+    let refused = logs("0x6").await.unwrap_err().to_string();
+    assert!(refused.contains("starts at block 7"), "{refused}");
+    // So are their blocks, while block 0 and earliest name road 7.
+    let block = |tag: &str| get("eth_getBlockByNumber", rpc_params![tag, false]);
+    let refused = block("0x6").await.unwrap_err().to_string();
+    assert!(refused.contains("starts at block 7"), "{refused}");
+    for tag in ["0x0", "earliest"] {
+        assert_eq!(block(tag).await.unwrap()["number"], json!("0x7"), "{tag}");
+    }
+    let held = logs("0x7").await.unwrap();
+    assert_eq!(held.as_array().map(Vec::len), Some(2));
+    // A filter below them fails once, then reads from road 7 on.
+    let filter = get(
+        "eth_newFilter",
+        rpc_params![json!({"fromBlock": "earliest"})],
+    );
+    let filter = filter.await.unwrap();
+    let changes = || get("eth_getFilterChanges", rpc_params![filter.clone()]);
+    assert!(changes().await.is_err());
+    assert_eq!(changes().await.unwrap(), held);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn reports_syncing_up_to_the_last_road_an_app_qc_checks() {
+    use seth_rpc::{Chain as _, Syncing};
+    let mut chain = chain();
+    // Nothing has executed, so the follower is not ready.
+    let behind = |highest| {
+        Some(Syncing {
+            starting: 8,
+            current: 8,
+            highest,
+        })
+    };
+    assert_eq!(chain.syncing(), behind(8));
+    chain.hashes.signed.insert(20, [0; 32]);
+    assert_eq!(chain.syncing(), behind(20));
+}
+
+#[test]
+fn a_follower_counts_the_validators_it_is_connected_with() {
+    use seth_rpc::Chain as _;
+    let chain = chain();
+    assert_eq!(chain.peer_count(), 0);
+    METRICS.peers.store(3, Relaxed);
+    assert_eq!(chain.peer_count(), 3);
+    METRICS.peers.store(0, Relaxed);
+}
+
+#[test]
+fn serves_the_head_road_without_a_store() {
+    use seth_rpc::Chain as _;
+
+    let mut chain = chain();
+    let head = road(8);
+    chain.head = Some(Arc::new(head.clone()));
+    assert_eq!(chain.head().timestamp, head.timestamp);
+    assert_eq!(chain.block(8).as_deref(), Some(&head));
+    assert_eq!(chain.block_by_hash(&head.hash).as_deref(), Some(&head));
+    assert!(chain.block(7).is_none());
+}

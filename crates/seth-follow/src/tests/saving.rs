@@ -1,4 +1,66 @@
 use super::*;
+
+#[test]
+fn a_restart_keeps_the_head_time_in_nanoseconds() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut chain = chain();
+    chain.store = Some(Arc::new(
+        RedbStore::open(temp.path(), Retention::ALL).unwrap(),
+    ));
+    let time_nanos = unix_nanos(1_700_000_009, 999_999_999);
+    let block = Block {
+        height: 9,
+        timestamp: 1_700_000_009,
+        time_nanos,
+        prevrandao: [0; 32],
+        hash: [9; 32],
+        txs: vec![],
+    };
+    let planned = chain.execute_road(decode(&chain.network, block));
+    let (sealed, _) = chain.hash_and_execute_next(planned, None);
+    chain.apply_road(sealed).unwrap();
+    let store = chain.store.clone().unwrap();
+    store.record(&[chain.head.clone().unwrap()], 0).unwrap();
+    chain.save().unwrap();
+    let mut resumed = super::tests::chain();
+    resumed.resume(&*store).unwrap();
+    assert_eq!(seth_rpc::Chain::head(&resumed).time_nanos, time_nanos);
+}
+
+#[test]
+fn a_hung_stop_sync_does_not_hold_the_exit_past_its_deadline() {
+    let (release, hung) = std::sync::mpsc::channel::<()>();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let synced = runtime.block_on(done_by(deadline, move || hung.recv()));
+    assert!(synced.is_none());
+    let start = Instant::now();
+    drop(runtime);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    drop(release);
+}
+
+#[test]
+fn a_stop_reports_why_it_began_and_how_it_went() {
+    let (ok, err) = (Ok(()), |e: &str| Err(e.to_string()));
+    for (stopped, done, want) in [
+        (ok.clone(), ok.clone(), ok.clone()),
+        (
+            err("validator stopped"),
+            ok.clone(),
+            err("validator stopped"),
+        ),
+        (ok.clone(), err("saving"), err("saving")),
+        (
+            err("validator stopped"),
+            err("saving"),
+            err("validator stopped; then saving"),
+        ),
+    ] {
+        assert_eq!(stop_outcome(stopped, done), want);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn saves_the_head_on_a_graceful_stop() {
     let dir = env::temp_dir().join(format!("seth-follow-stop-{}", std::process::id()));

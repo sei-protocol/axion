@@ -44,6 +44,20 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
     let validators: u64 = flag(flags, "validators")?;
     let accounts: u64 = flag(flags, "accounts")?;
     let (auth, auth_name) = auth(flags, None)?;
+    let account_seed = flags.get("account-seed").copied();
+    let account_shards = flags
+        .get("account-shards")
+        .map(|_| flag::<u64>(flags, "account-shards"))
+        .transpose()?;
+    let total_accounts = match (account_seed, account_shards) {
+        (None, None) => accounts,
+        (Some(seed), Some(shards))
+            if !seed.is_empty() && shards > 0 && accounts > 0 && accounts.is_multiple_of(2) =>
+        {
+            accounts.checked_mul(shards).ok_or("too many accounts")?
+        }
+        _ => return Err("--account-seed and --account-shards need a nonempty seed, positive shard count and positive even --accounts (per shard)".into()),
+    };
     let base: u16 = flags
         .get("base-port")
         .map_or(Ok(26000), |p| p.parse())
@@ -106,10 +120,20 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
     fs::write(dir.join("nodes.tsv"), nodes).map_err(io)?;
 
     // Every load account is funded, and under a PQ profile bound at genesis.
-    let keys: Vec<_> = (0..accounts)
+    let keys: Vec<_> = (0..total_accounts)
         .into_par_iter()
         .map(|i| {
-            let account = Account::new(i, auth);
+            let account = match account_seed {
+                // The benchmark profiles use a shared, non-disjoint pool. NextPair
+                // advances twice, using odd indices as senders and even as receivers.
+                Some(seed) => Account::sei_load(
+                    seed,
+                    i / accounts,
+                    i % accounts,
+                    if i % 2 == 0 { Auth::Classical } else { auth },
+                ),
+                None => Account::new(i, auth),
+            };
             (account.address, account.public())
         })
         .collect();
@@ -121,11 +145,13 @@ pub fn write(flags: &HashMap<&str, &str>) -> Result<(), String> {
             registry.insert(word(slot), word(value).into());
         }
     }
+    let balance = if account_seed.is_some() {
+        "0x56bc75e2d63100000"
+    } else {
+        "0x1000000000000000000000000"
+    };
     for (address, public) in keys {
-        alloc.insert(
-            format!("{address:#x}"),
-            json!({"balance": "0x1000000000000000000000000"}),
-        );
+        alloc.insert(format!("{address:#x}"), json!({"balance": balance}));
         let Some((alg, pk)) = public else { continue };
         let binding = Binding {
             alg,

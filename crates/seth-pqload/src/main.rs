@@ -11,7 +11,7 @@ mod run;
 mod submit;
 
 use std::collections::HashMap;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
 use alloy_eips::eip2718::Encodable2718;
@@ -22,11 +22,13 @@ use seth_sip5::tx::{Fees, PqAuthTx};
 use seth_sip5::{ML_DSA_65, ML_DSA_87, SLH_DSA_SHAKE_192F};
 
 const USAGE: &str = "usage: seth-pqload net --dir DIR --validators N --accounts N [--auth classical|mldsa65|mldsa87|shake192f] [--base-port P] [--consensus classical|mldsa65|mldsa87|shake192f] [--fallback-epoch N]\n\
+                     \x20                      [--account-seed SEED --account-shards N]\n\
                      \x20      seth-pqload run --dir DIR --workload noop|erc20|clob [--auth classical|mldsa65|mldsa87|shake192f] --rates R[,R...]\n\
                      \x20                      --first-account I --accounts N --step-secs S --out FILE [--pids FILE]\n\
                      \x20                      [--presigned DIR] [--maker-share PCT --maker-rate R [--batch-ms MS]]\n\
                      \x20      --maker-share sends that percentage of each step from accounts sending R a second\n\
                      \x20      each; --batch-ms has each sign what it sends in that long under one signature.\n\
+                     \x20      seth-pqload sei-load ADAPTER --config FILE [sei-load flags...]\n\
                      net defaults to mldsa65. run uses the scheme saved by net; older directories require --auth.";
 
 pub const CHAIN_ID: u64 = 713_799;
@@ -62,6 +64,25 @@ pub struct Account {
 impl Account {
     pub fn new(index: u64, auth: Auth) -> Self {
         let seed = keccak256([&b"seth-pqload"[..], &index.to_be_bytes()].concat());
+        Self::from_seed(seed, auth)
+    }
+
+    fn sei_load(seed: &str, shard: u64, index: u64, auth: Auth) -> Self {
+        Self::from_seed(
+            keccak256(
+                [
+                    b"seiload/accounts/".as_slice(),
+                    seed.as_bytes(),
+                    &shard.to_be_bytes(),
+                    &index.to_be_bytes(),
+                ]
+                .concat(),
+            ),
+            auth,
+        )
+    }
+
+    fn from_seed(seed: B256, auth: Auth) -> Self {
         let classical = SigningKey::from_slice(seed.as_slice()).expect("a hash is a key");
         let point = classical.verifying_key().to_encoded_point(false);
         let address = Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..]);
@@ -195,6 +216,17 @@ fn flags(args: &[String]) -> Option<HashMap<&str, &str>> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [mode, binary, rest @ ..] = args.as_slice() {
+        if mode == "sei-load" {
+            match launch_sei_load(binary, rest) {
+                Ok(status) => return status,
+                Err(why) => {
+                    eprintln!("seth-pqload: {why}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
     let ran = match (
         args.first().map(String::as_str),
         flags(args.get(1..).unwrap_or_default()),
@@ -209,6 +241,36 @@ fn main() -> ExitCode {
             eprintln!("seth-pqload: {why}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn launch_sei_load(binary: &str, flags: &[String]) -> Result<ExitCode, String> {
+    let adapter = Command::new(binary)
+        .arg("--seth-pqload-adapter-version")
+        .output()
+        .map_err(|e| format!("run {binary}: {e}"))?;
+    if !adapter.status.success() || adapter.stdout != b"seth-pqload-mldsa65-v1\n" {
+        return Err(format!("{binary} is not the pinned sei-load PQ adapter"));
+    }
+    let mut command = Command::new(binary);
+    command.env("SETH_PQLOAD_MLDSA65", "1").args(flags);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        Err(format!("run {binary}: {}", command.exec()))
+    }
+    #[cfg(not(unix))]
+    {
+        command
+            .status()
+            .map(|status| {
+                if status.success() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            })
+            .map_err(|e| format!("run {binary}: {e}"))
     }
 }
 
@@ -247,6 +309,47 @@ fn auth<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_sei_load_adapter_matches_the_engine_body() {
+        let generated = std::env::var_os("PQLOAD_TEST_VECTORS")
+            .map(|path| std::fs::read_to_string(path).expect("adapter test vectors"));
+        let vectors = generated
+            .as_deref()
+            .unwrap_or(include_str!("../sei-load/parity-vectors.txt"));
+        assert_eq!(vectors.lines().count(), 2, "transfer and CLOB vectors");
+        let account = Account::sei_load("parity-test", 0, 1, Auth::Pq(ML_DSA_65));
+        let (_, public) = account.public().unwrap();
+        for (index, line) in vectors.lines().enumerate() {
+            let (classical, pq) = line.split_once(' ').unwrap();
+            let classical = seth_evm_tx::decode(&hex::decode(classical).unwrap()).unwrap();
+            let pq = seth_evm_tx::decode(&hex::decode(pq).unwrap()).unwrap();
+            assert_eq!(classical.sender, pq.sender);
+            assert_eq!(pq.sender, account.address.0);
+            assert_eq!(classical.tx_type(), 2);
+            assert_eq!(pq.tx_type(), seth_sip5::PQ_AUTH_TX_TYPE);
+            let TxEnvelope::Eip1559(classical) = classical.tx else {
+                panic!("classical transaction was not EIP-1559");
+            };
+            let surcharge = pq.surcharge();
+            let TxEnvelope::Eip1559(stand_in) = pq.tx else {
+                panic!("SIP-5 did not produce an EIP-1559 stand-in");
+            };
+            let mut normalized = stand_in.tx().clone();
+            normalized.gas_limit -= surcharge;
+            assert_eq!(&normalized, classical.tx());
+            assert_eq!(normalized.input.is_empty(), index == 0);
+            let Some(seth_sip5::tx::Tx::Auth(auth)) = pq.pq.as_deref() else {
+                panic!("expected SIP-5 auth");
+            };
+            assert!(seth_pq::account::verify(
+                ML_DSA_65,
+                &public,
+                auth.message().as_slice(),
+                &auth.pq_signature,
+            ));
+        }
+    }
 
     #[test]
     fn only_new_networks_default_to_ml_dsa_65() {

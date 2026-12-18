@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 2 ]]; then
+    printf 'Usage: bash %s SEI_LOAD_CLONE BUILD_DIR\n' "$0" >&2
+    exit 2
+fi
+adapter=$(realpath "$(dirname "$0")")
+source=$(realpath "$1")
+mkdir "$2"
+cd "$2"
+git -C "$source" archive bb241618213467ec5e11651a9510977d60755850 | tar -x
+cp "$adapter"/pq_signer*.go sender/
+python3 "$adapter/patch.py"
+gofmt -w sender/{eth_client,sharded_sender,pq_signer,pq_signer_test}.go types/scenario.go stats/outcome_tracker.go
+go test ./sender ./stats
+go build -o seiload-pq .

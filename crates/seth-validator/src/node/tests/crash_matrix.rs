@@ -148,6 +148,84 @@ fn matrix_child() {
         .block_on(run_until_killed(Path::new(&base), genesis, at, hit));
 }
 
+#[test]
+fn commit_gap_child() {
+    let Ok(base) = std::env::var("SETH_COMMIT_GAP_DIR") else {
+        return;
+    };
+    let base = Path::new(&base);
+    let genesis = std::env::var("SETH_MATRIX_GENESIS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let net = Net::at(1 << 20, base, genesis);
+        let n = net.open(3);
+        let qc = |name| CommitQc::decode(&*std::fs::read(base.join(name)).unwrap()).unwrap();
+        let peer = ed25519::public(&net.seeds[0]);
+        n.take_commit_qc(peer, qc("first")).unwrap();
+        let mut synced = n.persister.synced();
+        synced.wait_for(|&next| next == 1).await.unwrap();
+
+        let stopped = base.join("stopped");
+        n.persister.set_hook(move |p| {
+            if p == Point::CommitAppend {
+                std::fs::write(&stopped, []).unwrap();
+                park_forever();
+            }
+            Ok(())
+        });
+        n.take_commit_qc(peer, qc("later")).unwrap();
+        panic!("the later CommitQC must reach CommitAppend");
+    });
+}
+
+async fn keep_commits_when_killed_before_a_gap_append() {
+    let net = Net::new();
+    let genesis = net.genesis.seconds.unwrap();
+    let up = start_loaded(&net, 0..3).await;
+    let first = reach(&up[0].0, 0).await;
+    let later = reach(&up[0].0, 2).await;
+    assert_eq!(road_of(&first), Some(0));
+    assert_eq!(road_of(&later), Some(2));
+
+    let base = tempfile::tempdir().unwrap();
+    std::fs::write(base.path().join("first"), first.encode_to_vec()).unwrap();
+    std::fs::write(base.path().join("later"), later.encode_to_vec()).unwrap();
+    let child = Killed(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["node::tests::crash_matrix::commit_gap_child", "--exact"])
+            .env("SETH_COMMIT_GAP_DIR", base.path())
+            .env("SETH_MATRIX_GENESIS", genesis.to_string())
+            .spawn()
+            .unwrap(),
+    );
+    let stopped = base.path().join("stopped");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !stopped.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the member reaches CommitAppend for the later road");
+    drop(child);
+
+    let reopened = Net::at(1 << 20, base.path(), genesis).open(3);
+    assert_eq!(*reopened.persister.synced().borrow(), 1);
+    assert_eq!(reopened.lock().qcs.back(), Some(&first));
+    let peer = up[0].0.key;
+    reopened.take_commit_qc(peer, later.clone()).unwrap();
+    assert_eq!(reopened.lock().commits.next(), Some(3));
+    drop(reopened);
+    let reopened = Net::at(1 << 20, base.path(), genesis).open(3);
+    assert_eq!(*reopened.persister.synced().borrow(), 3);
+    assert_eq!(reopened.lock().qcs.back(), Some(&later));
+}
+
 /// Member 0 is killed at each persister point, the whole committee is then
 /// restarted from disk, and member 0 must sign no vote that differs from one
 /// it sent before, keep every CommitQC it had synced, and finalise again.
@@ -157,6 +235,7 @@ fn matrix_child() {
 #[ignore = "forks; CI runs it alone"]
 async fn members_killed_at_each_write_keep_their_votes() {
     let _one = COMMITTEE.lock().await;
+    keep_commits_when_killed_before_a_gap_append().await;
     let genesis = Net::new().genesis.seconds.unwrap();
     for at in POINTS {
         for hit in 1..=HITS {

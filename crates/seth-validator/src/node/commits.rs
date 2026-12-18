@@ -142,14 +142,14 @@ impl Node {
     fn append_commit(&self, st: &mut State, index: u64, qc: &CommitQc) -> Result<(u64, u64)> {
         // Roads the committee finalised while this member caught up.
         let missed = st.commits.next().filter(|n| *n < index).unwrap_or(index);
-        let cleared = st.commits.next().is_some_and(|n| n != index);
-        if cleared {
-            st.commits.clear()?;
-        }
         self.persister.at(Point::CommitAppend)?;
-        st.commits.append(index, &qc.encode_to_vec())?;
-        // A cleared log keeps nothing on disk until this CommitQC is synced.
-        let synced = if cleared || index >= st.synced.saturating_add(MAX_UNSYNCED_ROADS) {
+        let record = qc.encode_to_vec();
+        if st.commits.next().is_some_and(|n| n != index) {
+            st.commits.replace(index, &record)?;
+            return Ok((missed, index + 1));
+        }
+        st.commits.append(index, &record)?;
+        let synced = if index >= st.synced.saturating_add(MAX_UNSYNCED_ROADS) {
             st.commits.sync()?;
             index + 1
         } else {

@@ -132,10 +132,10 @@ fn rejects_bad_configs() {
 fn node_key_survives_restarts() {
     let dir = env::temp_dir().join(format!("seth-follow-key-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
-    let seed = crate::seed(Some(&dir)).unwrap();
-    assert_eq!(crate::seed(Some(&dir)).unwrap(), seed);
+    let seed = crate::keys::seed(Some(&dir)).unwrap();
+    assert_eq!(crate::keys::seed(Some(&dir)).unwrap(), seed);
     fs::write(dir.join("node_key"), [1; 31]).unwrap();
-    assert!(crate::seed(Some(&dir)).is_err());
+    assert!(crate::keys::seed(Some(&dir)).is_err());
     fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -1,13 +1,24 @@
 //! What seth-follow takes from a CometBFT genesis file, read as
 //! sei-tendermint reads it.
+//! Allocation checks keep the live and saved namespaces tied to the same
+//! genesis without changing the persisted fingerprint or taking a chain lock.
 
 use std::io::Result;
 use std::path::Path;
 
+use alloy_primitives::Address;
 use serde_json::Value;
 
-use crate::invalid;
+use seth_executor::{AccountInfo, FlatState};
+use seth_giga::autobahn::Alloc;
 use seth_giga::autobahn_params::AutobahnParams;
+use seth_giga::block::Network;
+use seth_giga::cursor::{CURSOR_STORE, GENESIS_ALLOC_KEY};
+use seth_giga::epochs::{ConsensusParams, EpochParams};
+use seth_p2p::verify::Committee;
+use seth_state_layout::flat;
+
+use crate::failure::invalid;
 
 /// What a network's genesis file fixes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +74,95 @@ fn int(v: &Value, name: &str) -> Result<i64> {
             .map_err(|_| invalid(format!("{name} is not an int64: {s}"))),
         _ => Err(invalid(format!("{name} must be a quoted int64, got {v}"))),
     }
+}
+
+/// What `address` reads as with no state when road `next` executes: its
+/// `alloc` balance until the alloc's road has run, and empty after.
+pub(super) fn absent(alloc: Option<&Alloc>, next: u64, address: Address) -> Option<AccountInfo> {
+    let alloc = alloc?;
+    let balance = (next <= alloc.height).then(|| alloc.balance(address));
+    balance.flatten().map(AccountInfo::from_balance)
+}
+
+/// Refuses to execute from an empty state at road `next` when `alloc` funds
+/// an earlier road, which would then never be credited.
+pub(super) fn check_alloc_start(alloc: &Alloc, next: u64) -> std::result::Result<(), String> {
+    if next <= alloc.height {
+        return Ok(());
+    }
+    Err(format!(
+        "evm_alloc funds road {}, but execution starts from an empty state at road {next}; \
+         start at --first-road {} or --import a state",
+        alloc.height, alloc.height
+    ))
+}
+
+/// Refuses to resume a state that did not start with `alloc` at road `next`:
+/// the genesis alloc row must hold `alloc`'s digest once the alloc's road has
+/// executed, and must be missing before it.
+pub(super) fn check_alloc_resume(
+    state: &FlatState,
+    alloc: &Alloc,
+    next: u64,
+) -> std::result::Result<(), String> {
+    let key = flat::physical_key(CURSOR_STORE, GENESIS_ALLOC_KEY).1;
+    let row = state
+        .row(&key)
+        .map_err(|e| format!("read the genesis alloc row: {e}"))?;
+    let stored = row
+        .as_deref()
+        .map(|(_, value)| value.get(flat::value_header(0).len()..));
+    match (stored, next > alloc.height) {
+        (Some(Some(digest)), true) if digest == alloc.digest().as_slice() => return Ok(()),
+        (None, false) => return Ok(()),
+        _ => {}
+    }
+    Err("the stored state did not start with this evm_alloc; \
+         start a new chain from an empty --data directory"
+        .into())
+}
+
+/// The epoch registry row the network writes from its genesis road on.
+pub(super) fn epoch_params(
+    first_road: u64,
+    params: ConsensusParams,
+    committee: &Committee,
+) -> EpochParams {
+    let weights = committee
+        .members()
+        .iter()
+        .map(|m| (m.key, m.weight))
+        .collect();
+    EpochParams {
+        first_road,
+        params,
+        weights,
+    }
+}
+
+/// The genesis committee, first road, EVM chain ID, gas limit, any alloc and
+/// the epoch parameters a state follows, as its store keeps them.
+pub(super) fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec<u8> {
+    let mut out = first_road.to_be_bytes().to_vec();
+    out.extend_from_slice(&network.evm.chain_id.to_be_bytes());
+    out.extend_from_slice(&network.gas_limit.to_be_bytes());
+    for member in committee.members() {
+        out.extend_from_slice(&member.key);
+        out.extend_from_slice(&member.weight.to_be_bytes());
+    }
+    if let Some(alloc) = &network.alloc {
+        out.extend_from_slice(&alloc.digest());
+    }
+    if let Some(epochs) = &network.epochs {
+        out.extend_from_slice(b"epoch-params");
+        out.extend_from_slice(&epochs.params.encode());
+    }
+    // A state from before app hashes committed to the chain ID chains on
+    // hashes no current seid signs.
+    out.extend_from_slice(b"app-hash-chain-id");
+    #[cfg(feature = "pq")]
+    seth_p2p::hot::fingerprint(&mut out);
+    out
 }
 
 #[cfg(test)]

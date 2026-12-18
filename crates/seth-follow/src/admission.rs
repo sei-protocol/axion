@@ -33,9 +33,11 @@ use seth_validator::mempool::{Refused, Tx, MAX_SENDER_TXS};
 use seth_validator::node::Node;
 use seth_validator::stats::Actor;
 
+use crate::chain::Chain;
+use crate::genesis::absent;
 use crate::metrics::METRICS;
 use crate::priority;
-use crate::{Routes, REFUSAL};
+use crate::Routes;
 
 /// Layers past which a view's layers are merged into one.
 const LAYERS: usize = 16;
@@ -957,6 +959,44 @@ fn cost(tx: &DecodedTx) -> Result<U256, String> {
     (U256::from(tx.gas_limit()) * U256::from(tx.max_fee_per_gas()))
         .checked_add(tx.value())
         .ok_or_else(|| "ethereum transaction cost exceeds 256 bits".into())
+}
+
+/// Why the follower refuses transactions sent to it without `--forward`.
+const REFUSAL: &str =
+    "this node takes no transactions; start it with --forward or --validator-key to take them";
+
+impl Chain {
+    /// Whether `sender`'s balance after the executed roads covers `cost`,
+    /// read as execution and admission read it.
+    pub(super) fn pays(
+        &self,
+        sender: &[u8; 20],
+        cost: &[u8; 32],
+    ) -> std::result::Result<bool, StateReadError> {
+        use seth_engine::PreState as _;
+
+        let address = Address::from(*sender);
+        let account = self
+            .state
+            .account(address)?
+            .or_else(|| absent(self.network.alloc.as_deref(), self.next, address));
+        let balance = account.map_or(U256::ZERO, |account| account.balance);
+        Ok(balance >= U256::from_be_bytes(*cost))
+    }
+
+    /// Admission, reading the state [`Chain::published`] last.
+    pub(super) fn gate(&self) -> Gate {
+        Gate {
+            evm: self.network.evm,
+            gas_limit: self.network.gas_limit,
+            alloc: self.network.alloc.clone(),
+            validator: self.validator.clone(),
+            routes: self.routes.clone(),
+            published: self.published.clone(),
+            senders: self.senders.clone(),
+            recovering: self.recovering.clone(),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! Command-line parsing and role defaults, before opening the node.
-use crate::{
-    state_sync, store, validator, Backend, Retention, HISTORY, SNAPSHOT_EVERY, VALIDATOR_HISTORY,
-};
+use super::{HISTORY, VALIDATOR_HISTORY};
+use crate::saves::SNAPSHOT_EVERY;
+use crate::{state_sync, store, validator, Backend, Retention};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

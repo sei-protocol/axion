@@ -25,8 +25,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Semaphore};
 use tokio::task::JoinHandle;
 
+use crate::failure::invalid;
+use crate::following::{Peer, DIAL_TIMEOUT, RECONNECT};
 use crate::hosts::{Hosts, Place};
-use crate::{invalid, Peer, DIAL_TIMEOUT, RECONNECT};
+use crate::startup::ended;
 
 /// The most transactions this member's mempool holds.
 pub const MEMPOOL: usize = 10_000;
@@ -133,7 +135,7 @@ pub async fn start(
     let running = tokio::spawn(async move {
         tokio::select! {
             why = running => why.unwrap_or_else(|e| format!("validator: {e}")),
-            why = crate::ended("accepting validator peers", accepting) => why,
+            why = ended("accepting validator peers", accepting) => why,
         }
     });
     let own = ed25519::public(&node_seed);

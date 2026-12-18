@@ -1381,6 +1381,24 @@ fn respond(request: &[u8], ready: impl FnOnce() -> bool) -> (&'static str, Strin
     }
 }
 
+/// Writes, every second, the messages and bytes this node has sent on each
+/// stream kind to `path`: one `kind messages bytes` line per kind in use.
+pub(super) fn write_wire_stats(path: &std::path::Path) {
+    loop {
+        let rows: String = seth_p2p::mux::sent()
+            .iter()
+            .enumerate()
+            .filter(|(_, (msgs, _))| *msgs > 0)
+            .map(|(kind, (msgs, bytes))| format!("{kind} {msgs} {bytes}\n"))
+            .collect();
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, rows).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

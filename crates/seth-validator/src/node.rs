@@ -471,6 +471,8 @@ pub struct Node {
     view_timeout: Duration,
     lane_votes_to_owner: bool,
     tick: Duration,
+    /// The tick loop and peer tasks both take this lock to make decisions.
+    /// Only the persister releases outbound consensus messages after syncing.
     state: Mutex<State>,
     /// The committee of the road being decided, apart from `state` so routing
     /// a sender never waits for consensus. Replaced while `state` is held, as
@@ -736,7 +738,7 @@ fn keep_waiting(st: &mut State, from: [u8; 32], m: ConsensusMsg) {
 }
 
 /// Hands a peer's consensus message to `c`.
-fn take(c: &mut Consensus, m: ConsensusMsg) -> Option<seth_p2p::verify::Result<Step>> {
+fn consensus_step(c: &mut Consensus, m: ConsensusMsg) -> Option<seth_p2p::verify::Result<Step>> {
     Some(match m.t? {
         Msg::Proposal(p) => c.on_proposal(p),
         Msg::PrepareVote(v) => c.on_prepare_vote(v),
@@ -891,7 +893,7 @@ impl Node {
                 st.lanes.prune(&key, next, Some(parent));
             }
             let step = st.consensus.resume().map_err(other)?;
-            node.handle(&mut st, step)?;
+            node.apply_consensus_step(&mut st, step)?;
         }
         node.keep_app_qcs(&node.lock(), None);
         Ok(node)
@@ -1161,7 +1163,7 @@ impl Node {
     /// Queues what `step` changed to persist, then its messages to send once
     /// it is durable. A CommitQC is synced before the record for the road
     /// after it, which a restart keeps only once that CommitQC is on disk.
-    fn handle(&self, st: &mut State, step: Step) -> Result<()> {
+    fn apply_consensus_step(&self, st: &mut State, step: Step) -> Result<()> {
         let epoch = st.epoch.index;
         if let Some(qc) = step.committed {
             self.committed(st, qc)?;
@@ -1194,8 +1196,8 @@ impl Node {
             for (from, m) in std::mem::take(&mut st.refused) {
                 if st.held.is_some() {
                     keep_waiting(st, from, m);
-                } else if let Some(Ok(step)) = take(&mut st.consensus, m) {
-                    self.handle(st, step)?;
+                } else if let Some(Ok(step)) = consensus_step(&mut st.consensus, m) {
+                    self.apply_consensus_step(st, step)?;
                 }
             }
         }
@@ -1812,7 +1814,7 @@ impl Node {
             if let Some(proposal) = Self::proposal(st)? {
                 Stats::bump(&self.stats.proposals);
                 let step = st.consensus.on_proposal(proposal.clone()).map_err(other)?;
-                self.handle(st, step)?;
+                self.apply_consensus_step(st, step)?;
                 self.persister.send(ConsensusMsg {
                     t: Some(Msg::Proposal(proposal)),
                 })?;
@@ -1969,7 +1971,7 @@ impl Node {
                                 logged = Some(Instant::now());
                                 unlogged = 0;
                             }
-                            self.handle(&mut st, step)?;
+                            self.apply_consensus_step(&mut st, step)?;
                         }
                         break;
                     }
@@ -2375,7 +2377,7 @@ impl Node {
             },
         };
         if let Some(step) = step {
-            self.handle(&mut st, step)?;
+            self.apply_consensus_step(&mut st, step)?;
         }
         Ok(())
     }
@@ -2554,19 +2556,20 @@ impl Validator for Node {
             self.persister.at(Point::Proposal)?;
         }
         let view = *self.view.borrow();
-        let checked = msg.t.as_ref().zip(view).map(|(m, view)| {
+        // Screen signatures against a snapshot; dispatch checks the live view.
+        let screened = msg.t.as_ref().zip(view).map(|(m, view)| {
             let committee = self.committee();
             let signed = seth_p2p::verify::check_signatures(m, &committee, view);
             Checked { committee, signed }
         });
         let mut st = self.lock();
-        if self.bad_signature(&checked) {
+        if self.bad_signature(&screened) {
             self.refuse(&mut st, from, Signed::Consensus)?;
         }
         let heard = st.heard.entry(from).or_default();
         heard.messages[kind(&msg)] += 1;
         heard.last = Some(Instant::now());
-        self.deliver(&mut st, from, msg)
+        self.dispatch_or_hold(&mut st, from, msg)
     }
 }
 
@@ -2575,20 +2578,19 @@ impl Node {
     fn release(&self, st: &mut State) -> Result<()> {
         st.held = None;
         for (from, m) in std::mem::take(&mut st.waiting) {
-            self.deliver(st, from, m)?;
+            self.dispatch_or_hold(st, from, m)?;
         }
         self.bump(st);
         Ok(())
     }
 
     /// Hands a peer's message to consensus, or keeps it while consensus is held.
-    fn deliver(&self, st: &mut State, from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
+    fn dispatch_or_hold(&self, st: &mut State, from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
         if st.held.is_some() {
             keep_waiting(st, from, msg);
             return Ok(());
         }
-        // A message for a past view, or a bad one, changes nothing.
-        match take(&mut st.consensus, msg.clone()) {
+        match consensus_step(&mut st.consensus, msg.clone()) {
             Some(Ok(step)) => {
                 if let (Some(Msg::Proposal(p)), Some(header)) = (&msg.t, voted_header(&step)) {
                     for m in st.epoch.committee.members() {
@@ -2612,9 +2614,10 @@ impl Node {
                         }
                     }
                 }
-                self.handle(st, step)?
+                self.apply_consensus_step(st, step)?
             }
             Some(Err(_)) => {
+                // Verification errors can be retried on epoch entry.
                 if st.refused.len() == KEEP_REFUSED {
                     st.refused.pop_front();
                 }

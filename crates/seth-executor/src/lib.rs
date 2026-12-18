@@ -2,28 +2,19 @@
 //! FlatKV state and produces the receipts and the state hash (chapter 03,
 //! TARGET [Giga]).
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
-use std::error::Error;
 use std::fmt;
-use std::ops::Bound::{Included, Unbounded};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 
-use alloy_primitives::{keccak256, map, Address, Bloom, Bytes, B256, U256};
+use alloy_primitives::{Address, Bloom, B256, U256};
 use rayon::prelude::*;
-use revm::state::Bytecode;
 #[cfg(feature = "pq")]
 use seth_engine::pq::Registry;
 use seth_engine::{
-    effective_gas_price, AccountChange, Engine, EngineOutput, Env, Natives, Outcome, Overlay,
-    PreState, Sequential,
+    effective_gas_price, Engine, EngineOutput, Env, Natives, Outcome, Overlay, PreState, Sequential,
 };
 use seth_evm_tx::{check_chain_id, decode_with, TxError};
-use seth_lthash::LtHash;
 #[cfg(feature = "pq")]
 pub use seth_sip5::REGISTRY;
-use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
+use seth_state_layout::flat;
 use seth_types::{BlockContext, OrderedBlock};
 
 #[cfg(feature = "pq")]
@@ -31,9 +22,12 @@ mod authorization;
 mod cut;
 mod state;
 
+use state::{diff_writes, WithAbsent};
+
 pub use revm::state::AccountInfo;
 pub use seth_engine::{NoNatives, Refusal, Rejection, SpecId, StateReadError};
 pub use seth_evm_tx::{DecodedTx, Path, Signed, RECOVERED};
+pub use state::{Absent, FlatState, Layer, Pending, Row, RowChange, Rows, View, Visit, VisitError};
 
 // Below these sizes, sender recovery and lattice hashing stay on the
 // calling thread, where they cost less than waking the thread pool.

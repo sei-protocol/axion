@@ -1,5 +1,31 @@
+//! Holds FlatKV rows, the lattice commitment, and analyzed code by hash.
+//! Frozen layers keep reads consistent until the caller saves and replaces the base.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::fmt;
+use std::ops::Bound::{Included, Unbounded};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use alloy_primitives::{keccak256, Bytes, U256};
+use rayon::prelude::*;
+use revm::state::Bytecode;
+use seth_lthash::LtHash;
+use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
+
+use super::{BlockError, StateReadError};
+
 mod view;
 mod writes;
+
+pub(super) use view::WithAbsent;
+pub use view::{Absent, Pending, RowChange, View};
+pub(super) use writes::diff_writes;
+
+#[cfg(test)]
+pub(super) use view::MissingCode;
 
 const CODE_PREFIX: &[u8] = b"evm/\x07";
 
@@ -70,8 +96,8 @@ impl Rows for flat::Entries {
 /// The rows a [`FlatState`] changed over its base, frozen by
 /// [`FlatState::freeze`] so they can be saved while the state goes on.
 pub struct Layer {
-    rows: Shards,
-    base: Option<Arc<dyn Rows>>,
+    pub(super) rows: Shards,
+    pub(super) base: Option<Arc<dyn Rows>>,
 }
 
 impl Layer {
@@ -114,7 +140,7 @@ const SHARDS: usize = 64;
 /// Rows held in memory, split by key hash so that a block's changes apply
 /// to every shard at once.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Shards(Vec<Shard>);
+pub(super) struct Shards(Vec<Shard>);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Shard {
@@ -461,7 +487,10 @@ impl FlatState {
 }
 
 impl FlatState {
-    fn storage_slots(&self, addr: &[u8; 20]) -> Result<BTreeSet<[u8; 32]>, StateReadError> {
+    pub(super) fn storage_slots(
+        &self,
+        addr: &[u8; 20],
+    ) -> Result<BTreeSet<[u8; 32]>, StateReadError> {
         let prefix = [&b"evm/\x03"[..], addr].concat();
         let slot = |key: &[u8]| key.get(25..).and_then(|slot| slot.try_into().ok());
         let held = self.rows.prefixed(&prefix);

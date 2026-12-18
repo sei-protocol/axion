@@ -1,3 +1,22 @@
+//! Stages and reads row changes for execution without saving them.
+//! Pending changes apply only to their original state revision; their index
+//! and lattice delta are initialized once.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::{Arc, OnceLock};
+
+use alloy_primitives::{map, Address, Bytes, B256, U256};
+use rayon::prelude::*;
+use revm::state::Bytecode;
+use seth_engine::PreState;
+use seth_lthash::LtHash;
+use seth_state_layout::flat;
+
+use super::{analyzed, code_entry, FlatState, Revision, Row};
+use crate::{AccountInfo, BlockError, StateReadError, PARALLEL_WRITES};
+
 /// A row change one block makes: the physical key, and its row before and
 /// after.
 pub type RowChange = (Vec<u8>, Option<Row>, Option<Row>);
@@ -219,7 +238,10 @@ impl<'a> View<'a> {
             .map_or(self.state.revision, |pending| pending.revision)
     }
 
-    fn account_row(&self, addr: &[u8; 20]) -> Result<Option<flat::AccountRow>, StateReadError> {
+    pub(super) fn account_row(
+        &self,
+        addr: &[u8; 20],
+    ) -> Result<Option<flat::AccountRow>, StateReadError> {
         Ok(self
             .row(&flat::account_row_key(addr))?
             .and_then(|row| flat::AccountRow::parse(&row.1)))
@@ -231,7 +253,10 @@ impl<'a> View<'a> {
             .or_else(|| self.state.code_by_hash.get(hash))
     }
 
-    fn storage_slots(&self, addr: &[u8; 20]) -> Result<BTreeSet<[u8; 32]>, StateReadError> {
+    pub(crate) fn storage_slots(
+        &self,
+        addr: &[u8; 20],
+    ) -> Result<BTreeSet<[u8; 32]>, StateReadError> {
         let mut slots = self.state.storage_slots(addr)?;
         let Some(pending) = self.pending else {
             return Ok(slots);
@@ -270,9 +295,9 @@ pub type Absent = dyn Fn(Address) -> Option<AccountInfo> + Sync;
 
 /// FlatState as execution sees it: an account with no row reads as `absent`
 /// says.
-struct WithAbsent<'a> {
-    state: View<'a>,
-    absent: &'a Absent,
+pub(crate) struct WithAbsent<'a> {
+    pub(crate) state: View<'a>,
+    pub(crate) absent: &'a Absent,
 }
 
 impl PreState for WithAbsent<'_> {
@@ -403,7 +428,7 @@ fn empty_code_hash(hash: B256) -> bool {
 }
 
 #[derive(Debug)]
-struct MissingCode(B256);
+pub(crate) struct MissingCode(B256);
 
 impl fmt::Display for MissingCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

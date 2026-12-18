@@ -1,4 +1,17 @@
-fn diff_writes(
+//! Translates engine account changes into key-ordered FlatKV writes.
+//! Reads the original view without mutating it or writing to disk.
+
+use std::collections::BTreeMap;
+
+use alloy_primitives::{keccak256, Address, B256, U256};
+use rayon::prelude::*;
+use seth_engine::AccountChange;
+use seth_state_layout::{balance_key, code_hash_key, code_key, flat, nonce_key, storage_key};
+
+use super::{Absent, View};
+use crate::{BlockError, StateReadError, PARALLEL_WRITES};
+
+pub(crate) fn diff_writes(
     original: View<'_>,
     absent: &Absent,
     changes: &BTreeMap<Address, AccountChange>,

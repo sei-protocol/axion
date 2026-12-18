@@ -336,3 +336,163 @@ async fn records_the_road_ahead_before_reporting_a_stream_error_without_an_app_q
     assert_eq!(chain.head.as_ref().unwrap().number, 10);
     assert_eq!(chain.hashes.checked, 6);
 }
+
+const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const RECONNECT: Duration = Duration::from_secs(1);
+
+/// The most AppQCs queued ahead of execution. More than one lets a new
+/// validator's AppQCs in ahead of a distant one an earlier validator sent.
+const QUEUED_APP_QCS: usize = 64;
+const LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+struct Peer {
+    node_key: [u8; 32],
+    address: String,
+    /// Optional hex-decoded RFC 7250 SPKI DER to pin during TLS handshakes.
+    tls_rpk: Option<Vec<u8>>,
+}
+
+/// How following each validator last ended, to tell when none of them
+/// serves the follower's next road any more.
+struct Skips(Vec<Ended>);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Ended {
+    Otherwise,
+    Unreachable,
+    Skipped(u64),
+}
+
+impl Skips {
+    fn new(validators: usize) -> Self {
+        Skips(vec![Ended::Otherwise; validators])
+    }
+
+    /// Notes how following validator `peer` ended, and returns the road it
+    /// skipped once every validator either skipped that road on its latest
+    /// stream or could not be reached since.
+    fn note(&mut self, peer: usize, halt: &Halt) -> Option<u64> {
+        self.0[peer] = match halt {
+            Halt::Unreachable(_) => Ended::Unreachable,
+            Halt::Peer(e) => skipped_road(e).map_or(Ended::Otherwise, Ended::Skipped),
+            _ => Ended::Otherwise,
+        };
+        let Ended::Skipped(road) = self.0[peer] else {
+            return None;
+        };
+        let unserved = |e: &Ended| matches!(e, Ended::Unreachable) || *e == Ended::Skipped(road);
+        self.0.iter().all(unserved).then_some(road)
+    }
+}
+
+/// Connects to a peer, returning its mux and the task that drives it.
+async fn connect(peer: &Peer, seed: &[u8; 32]) -> Result<(Mux, JoinHandle<()>)> {
+    let timed_out = |_| Error::new(ErrorKind::TimedOut, "handshake timed out");
+    let mux = Mux::new(client_config());
+    let run = mux.clone();
+    if tls::enabled() {
+        let local = tls::Identity::from_seed(seed, tls::sig_alg())?;
+        async fn open_plane(
+            address: &str,
+            plane: Plane,
+            local: &tls::Identity,
+            pin: Option<&[u8]>,
+            seed: &[u8; 32],
+        ) -> Result<(
+            seth_p2p::secret::SecretConnection<tls::Io>,
+            seth_p2p::handshake::Peer,
+            Vec<u8>,
+        )> {
+            let (conn, rpk) = tls::connect(tcp::dial(address).await?, plane, local, pin).await?;
+            let (conn, remote) = handshake_over(conn, seed, None).await?;
+            Ok((conn, remote, rpk))
+        }
+        // The bulk and sync connections name their control connection by challenge
+        // and pin the exact ML-DSA raw public key authenticated on control.
+        let (conn, bulk, sync) = tokio::time::timeout(DIAL_TIMEOUT, async {
+            let (mut conn, remote, peer_rpk) = open_plane(
+                &peer.address,
+                Plane::Control,
+                &local,
+                peer.tls_rpk.as_deref(),
+                seed,
+            )
+            .await?;
+            if remote.node_key != peer.node_key {
+                return Err(invalid("peer has a different node key"));
+            }
+            // The peer says when it waits for the bulk and sync connections.
+            conn.reader.read_sized(1).await?;
+            let (mut bulk, same_bulk, _) =
+                open_plane(&peer.address, Plane::Bulk, &local, Some(&peer_rpk), seed).await?;
+            if same_bulk.node_key != peer.node_key {
+                return Err(invalid("peer has a different node key"));
+            }
+            bulk.writer.write_sized(&conn.challenge).await?;
+            bulk.writer.flush().await?;
+            let (mut sync, same_sync, _) =
+                open_plane(&peer.address, Plane::Sync, &local, Some(&peer_rpk), seed).await?;
+            if same_sync.node_key != peer.node_key {
+                return Err(invalid("peer has a different node key"));
+            }
+            sync.writer.write_sized(&conn.challenge).await?;
+            sync.writer.flush().await?;
+            Ok::<_, Error>((conn, bulk, sync))
+        })
+        .await
+        .map_err(timed_out)??;
+        let run = tokio::spawn(async move {
+            let _ = run
+                .run_three_planes(
+                    (conn.reader, conn.writer),
+                    (bulk.reader, bulk.writer),
+                    (sync.reader, sync.writer),
+                    &BULK_KINDS,
+                    &SYNC_KINDS,
+                )
+                .await;
+        });
+        return Ok((mux, run));
+    }
+    let (conn, remote) = tokio::time::timeout(DIAL_TIMEOUT, async {
+        handshake(tcp::dial(&peer.address).await?, seed, None).await
+    })
+    .await
+    .map_err(timed_out)??;
+    if remote.node_key != peer.node_key {
+        return Err(invalid("peer has a different node key"));
+    }
+    let run = tokio::spawn(async move {
+        let _ = run.run(conn.reader, conn.writer).await;
+    });
+    Ok((mux, run))
+}
+
+async fn follow_peers(
+    rpc: &Rpc<Chain>,
+    peers: &[Peer],
+    seed: &[u8; 32],
+    data: Option<&Path>,
+) -> std::result::Result<(), String> {
+    let mut skips = Skips::new(peers.len());
+    for (i, peer) in peers.iter().enumerate().cycle() {
+        let halt = following::follow_peer(rpc, peer, peers, seed).await;
+        METRICS.peers.store(0, Relaxed);
+        if let Some(road) = skips.note(i, &halt) {
+            if METRICS.unserved_road.swap(road, Relaxed) != road {
+                error!(road, "no validator serves the next road any more");
+            }
+        }
+        match halt {
+            Halt::Fatal(why) => return Err(why),
+            Halt::Upgrade { plan, block } => return Err(halt_for_upgrade(data, &plan, block)),
+            Halt::Peer(e) | Halt::Unreachable(e) => {
+                METRICS.peer_switches.fetch_add(1, Relaxed);
+                warn!(peer = %peer.address, error = %e, "trying the next validator");
+            }
+        }
+        tokio::time::sleep(RECONNECT).await;
+    }
+    unreachable!("peers is not empty")
+}

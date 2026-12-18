@@ -428,34 +428,6 @@ async fn start_services(
     })
 }
 
-async fn follow_peers(
-    rpc: &Rpc<Chain>,
-    peers: &[Peer],
-    seed: &[u8; 32],
-    data: Option<&Path>,
-) -> std::result::Result<(), String> {
-    let mut skips = Skips::new(peers.len());
-    for (i, peer) in peers.iter().enumerate().cycle() {
-        let halt = following::follow_peer(rpc, peer, peers, seed).await;
-        METRICS.peers.store(0, Relaxed);
-        if let Some(road) = skips.note(i, &halt) {
-            if METRICS.unserved_road.swap(road, Relaxed) != road {
-                error!(road, "no validator serves the next road any more");
-            }
-        }
-        match halt {
-            Halt::Fatal(why) => return Err(why),
-            Halt::Upgrade { plan, block } => return Err(halt_for_upgrade(data, &plan, block)),
-            Halt::Peer(e) | Halt::Unreachable(e) => {
-                METRICS.peer_switches.fetch_add(1, Relaxed);
-                warn!(peer = %peer.address, error = %e, "trying the next validator");
-            }
-        }
-        tokio::time::sleep(RECONNECT).await;
-    }
-    unreachable!("peers is not empty")
-}
-
 async fn run_until_stopped(
     services: Services,
     peers: &[Peer],
@@ -496,4 +468,41 @@ async fn run_until_stopped(
     let deadline = Instant::now() + STOP_SAVE_WITHIN;
     let done = save_for_stop(&rpc, stopped.is_ok(), deadline).await;
     stop_outcome(stopped, done)
+}
+
+/// Roads of history kept without `--history`: sei-chain's default
+/// `LookbackWindow` in `sei-db/config/gc_config.go`, 12 hours at 100 blocks/s.
+const HISTORY: u64 = 12 * 60 * 60 * 100;
+/// The roads of history a validator keeps without `--history`.
+const VALIDATOR_HISTORY: u64 = 1_024;
+
+/// A file opened on its first read, so that a restart that does not read it
+/// does not need it.
+struct OpenOnRead {
+    path: PathBuf,
+    file: Option<std::io::BufReader<fs::File>>,
+}
+
+impl Read for OpenOnRead {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => {
+                let file = fs::File::open(&self.path)
+                    .map_err(|e| Error::new(e.kind(), format!("{}: {e}", self.path.display())))?;
+                self.file.insert(std::io::BufReader::new(file))
+            }
+        };
+        file.read(buf)
+    }
+}
+
+/// Why `task`, named `name`, ended, when it should run until the process
+/// stops.
+async fn ended(name: &str, task: JoinHandle<()>) -> String {
+    match task.await {
+        Ok(()) => format!("{name} stopped"),
+        Err(e) if e.is_panic() => format!("{name} panicked"),
+        Err(e) => format!("{name}: {e}"),
+    }
 }

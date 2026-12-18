@@ -131,6 +131,9 @@ impl Chain {
         Ok(())
     }
 }
+/// Roads whose hashes are kept to check AppQCs that arrive after them.
+const KEEP: u64 = 4096;
+
 #[cfg(test)]
 mod tests {
     use super::*;

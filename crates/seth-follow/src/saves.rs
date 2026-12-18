@@ -209,3 +209,164 @@ pub(super) struct Saving {
     /// The rows saved and the road saved as checked.
     done: thread::JoinHandle<storage::Result<(Arc<dyn Rows>, u64)>>,
 }
+
+/// Checked roads between saves of the state to `--data`.
+const SAVE_EVERY: u64 = 1000;
+/// How often the follow loop looks whether a save it waits for finished.
+const SAVE_POLL: Duration = Duration::from_millis(10);
+/// How long after a graceful stop begins the save of the head may run,
+/// under the 30 s Kubernetes gives a pod to stop by default.
+const STOP_SAVE_WITHIN: Duration = Duration::from_secs(25);
+/// Roads between two snapshots without `--snapshot-every`.
+const SNAPSHOT_EVERY: u64 = 10 * SAVE_EVERY;
+
+/// Writes the upgrade-info.json of a halt at road `block` for `plan` into
+/// `data`, if set, and returns the line sei-chain prints for the halt.
+fn halt_for_upgrade(data: Option<&Path>, plan: &upgrade::Plan, block: u64) -> String {
+    let needed = upgrade::Halt::Needed {
+        plan: plan.clone(),
+        block,
+    }
+    .to_string();
+    match data.map(|dir| governance::write_upgrade_info(dir, plan, block)) {
+        Some(Err(e)) => format!("{needed}\nwriting {}: {e}", governance::UPGRADE_INFO_FILE),
+        _ => needed,
+    }
+}
+
+/// Saves the head if `head`, else waits for a running save, then records
+/// the roads queued and syncs this member's AppQCs, giving up on what is
+/// not done by `deadline`.
+async fn save_for_stop(
+    rpc: &Rpc<Chain>,
+    head: bool,
+    deadline: Instant,
+) -> std::result::Result<(), String> {
+    let saved = match head {
+        true => save_head(rpc, Some(deadline)).await,
+        false => finish_saving(rpc).await,
+    };
+    let recorder = rpc.chain().recorder.clone();
+    let recorded = recorder.map_or(Ok(true), |r| r.wait_recorded_until(deadline));
+    if recorded.as_ref().is_ok_and(|done| !done) {
+        warn!("stopping before the roads queued were recorded, out of time");
+    }
+    let recorded = recorded.map(drop);
+    // Otherwise the AppQCs formed since the last road reach disk only with
+    // the next one, and the restart votes again for their roads.
+    let validator = rpc.chain().validator.clone();
+    if let Some(v) = validator {
+        let synced = done_by(deadline, move || v.sync_app_qcs(0)).await;
+        if !synced.is_some_and(|s| s.is_ok()) {
+            warn!("stopping before the AppQCs kept were synced");
+        }
+    }
+    saved
+        .map_err(|h| format!("{h:?}"))
+        .and(recorded.map_err(|e| format!("recording roads: {e}")))
+}
+
+/// Runs `f` on a thread of its own and returns its result, or `None` if it
+/// is not done by `deadline`. Unlike a blocking task, which the runtime
+/// waits for as it shuts down, the thread is left for the exit to end.
+async fn done_by<T: Send + 'static>(
+    deadline: Instant,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    thread::Builder::new()
+        .name("stop-sync".into())
+        .spawn(move || drop(tx.send(f())))
+        .ok()?;
+    tokio::time::timeout_at(deadline.into(), rx)
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Saves the head once a running save is done, so a restart resumes from
+/// it. A save still running at `deadline`, if any, is left for the exit to
+/// cut short, as a kill would, and none starts past it; the restart then
+/// resumes from the last save that finished.
+async fn save_head(rpc: &Rpc<Chain>, deadline: Option<Instant>) -> std::result::Result<(), Halt> {
+    while rpc.chain().saves.running.is_some() {
+        if !save_done(rpc, deadline).await {
+            let road = rpc.chain().next - 1;
+            warn!(road, "stopping before the running save finished");
+            return Ok(());
+        }
+        rpc.chain_mut().finish_save(true)?;
+    }
+    {
+        let mut chain = rpc.chain_mut();
+        if chain.store.is_none() || chain.next <= chain.saves.saved + 1 {
+            return Ok(());
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            let road = chain.next - 1;
+            warn!(road, "stopping without saving the head, out of time");
+            return Ok(());
+        }
+        chain.start_save();
+    }
+    if !save_done(rpc, deadline).await {
+        let road = rpc.chain().next - 1;
+        warn!(road, "stopping before the save of the head finished");
+        return Ok(());
+    }
+    rpc.chain_mut().finish_save(true)
+}
+
+/// Saves the chain before a halt at a road that does not execute, so a
+/// restart resumes from that road, without holding the chain from RPC
+/// readers while the save runs.
+async fn save_and_halt(rpc: &Rpc<Chain>, halt: Halt) -> Halt {
+    if !rpc.chain().save_before_halt {
+        return halt;
+    }
+    let saved = save_head(rpc, None).await;
+    rpc.chain_mut().save_before_halt = false;
+    saved.err().unwrap_or(halt)
+}
+
+/// Returns `halted` once a running save is done.
+async fn after_saving<T>(rpc: &Rpc<Chain>, halted: T) -> T {
+    if let Err(saving) = finish_saving(rpc).await {
+        error!(error = ?saving, "saving");
+    }
+    halted
+}
+
+/// Waits for the running save and any queued behind it, then moves the
+/// state onto the rows they wrote.
+async fn finish_saving(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
+    while rpc.chain().saves.running.is_some() {
+        save_done(rpc, None).await;
+        rpc.chain_mut().finish_save(true)?;
+    }
+    Ok(())
+}
+
+/// Waits for a running save to finish, or until `deadline`, without holding
+/// the chain from RPC readers, so that joining it then takes no time.
+async fn save_done(rpc: &Rpc<Chain>, deadline: Option<Instant>) -> bool {
+    while rpc.chain().saves.writing() {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return false;
+        }
+        tokio::time::sleep(SAVE_POLL).await;
+    }
+    true
+}
+
+/// Why the follower stopped, given why it began to and how its stop went,
+/// keeping both reasons when both failed.
+fn stop_outcome(
+    stopped: std::result::Result<(), String>,
+    done: std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    match (stopped, done) {
+        (Err(why), Err(e)) => Err(format!("{why}; then {e}")),
+        (stopped, done) => done.and(stopped),
+    }
+}

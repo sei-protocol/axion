@@ -65,6 +65,91 @@ fn int(v: &Value, name: &str) -> Result<i64> {
     }
 }
 
+/// What `address` reads as with no state when road `next` executes: its
+/// `alloc` balance until the alloc's road has run, and empty after.
+fn absent(alloc: Option<&Alloc>, next: u64, address: Address) -> Option<AccountInfo> {
+    let alloc = alloc?;
+    let balance = (next <= alloc.height).then(|| alloc.balance(address));
+    balance.flatten().map(AccountInfo::from_balance)
+}
+
+/// Refuses to execute from an empty state at road `next` when `alloc` funds
+/// an earlier road, which would then never be credited.
+fn check_alloc_start(alloc: &Alloc, next: u64) -> std::result::Result<(), String> {
+    if next <= alloc.height {
+        return Ok(());
+    }
+    Err(format!(
+        "evm_alloc funds road {}, but execution starts from an empty state at road {next}; \
+         start at --first-road {} or --import a state",
+        alloc.height, alloc.height
+    ))
+}
+
+/// Refuses to resume a state that did not start with `alloc` at road `next`:
+/// the genesis alloc row must hold `alloc`'s digest once the alloc's road has
+/// executed, and must be missing before it.
+fn check_alloc_resume(
+    state: &FlatState,
+    alloc: &Alloc,
+    next: u64,
+) -> std::result::Result<(), String> {
+    let key = flat::physical_key(CURSOR_STORE, GENESIS_ALLOC_KEY).1;
+    let row = state
+        .row(&key)
+        .map_err(|e| format!("read the genesis alloc row: {e}"))?;
+    let stored = row
+        .as_deref()
+        .map(|(_, value)| value.get(flat::value_header(0).len()..));
+    match (stored, next > alloc.height) {
+        (Some(Some(digest)), true) if digest == alloc.digest().as_slice() => return Ok(()),
+        (None, false) => return Ok(()),
+        _ => {}
+    }
+    Err("the stored state did not start with this evm_alloc; \
+         start a new chain from an empty --data directory"
+        .into())
+}
+
+/// The epoch registry row the network writes from its genesis road on.
+fn epoch_params(first_road: u64, params: ConsensusParams, committee: &Committee) -> EpochParams {
+    let weights = committee
+        .members()
+        .iter()
+        .map(|m| (m.key, m.weight))
+        .collect();
+    EpochParams {
+        first_road,
+        params,
+        weights,
+    }
+}
+
+/// The genesis committee, first road, EVM chain ID, gas limit, any alloc and
+/// the epoch parameters a state follows, as its store keeps them.
+fn fingerprint(committee: &Committee, first_road: u64, network: &Network) -> Vec<u8> {
+    let mut out = first_road.to_be_bytes().to_vec();
+    out.extend_from_slice(&network.evm.chain_id.to_be_bytes());
+    out.extend_from_slice(&network.gas_limit.to_be_bytes());
+    for member in committee.members() {
+        out.extend_from_slice(&member.key);
+        out.extend_from_slice(&member.weight.to_be_bytes());
+    }
+    if let Some(alloc) = &network.alloc {
+        out.extend_from_slice(&alloc.digest());
+    }
+    if let Some(epochs) = &network.epochs {
+        out.extend_from_slice(b"epoch-params");
+        out.extend_from_slice(&epochs.params.encode());
+    }
+    // A state from before app hashes committed to the chain ID chains on
+    // hashes no current seid signs.
+    out.extend_from_slice(b"app-hash-chain-id");
+    #[cfg(feature = "pq")]
+    seth_p2p::hot::fingerprint(&mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

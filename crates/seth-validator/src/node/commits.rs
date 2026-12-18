@@ -1,14 +1,33 @@
+//! Applies consensus steps and advances the durable CommitQC frontier.
+//! Under the state lock, it queues writes before sends and prunes only after sync.
+use super::state::State;
+use super::votes::vote_header;
+use super::{kind, lane_of, other, Node, KEEP_QCS};
+use crate::consensus::{Consensus, Out, Step};
+use crate::persisted::Inner;
+use crate::persister::Point;
+use crate::stats::Stats;
+use prost::Message;
+use seth_p2p::autobahn::{CommitQc, Consensus as Msg, ConsensusMsg, Hash, LaneQc, RoadBlockHeader};
+use seth_p2p::hot;
+use seth_p2p::verify::{block_header_hash, lane_range, last_lane_qc};
+use std::io::Result;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
+use std::time::Instant;
+
 /// Refused consensus messages kept to retry in the next epoch.
 const KEEP_REFUSED: usize = 256;
 
+/// The most roads committed ahead of the CommitQC log's sync before one is
 /// synced in place.
 const MAX_UNSYNCED_ROADS: u64 = 64;
 
 /// What a CommitQC prunes from a lane: its member, the first block kept
 /// and that block's parent.
-type Prune = ([u8; 32], u64, Option<Hash>);
+pub(super) type Prune = ([u8; 32], u64, Option<Hash>);
 
-fn road_of(qc: &CommitQc) -> Option<u64> {
+pub(super) fn road_of(qc: &CommitQc) -> Option<u64> {
     qc.vote.as_ref()?.header.as_ref()?.index
 }
 
@@ -42,7 +61,7 @@ impl Node {
     /// Queues what `step` changed to persist, then its messages to send once
     /// it is durable. A CommitQC is synced before the record for the road
     /// after it, which a restart keeps only once that CommitQC is on disk.
-    fn apply_consensus_step(&self, st: &mut State, step: Step) -> Result<()> {
+    pub(super) fn apply_consensus_step(&self, st: &mut State, step: Step) -> Result<()> {
         let epoch = st.epoch.index;
         if let Some(qc) = step.committed {
             self.committed(st, qc)?;
@@ -84,7 +103,7 @@ impl Node {
     }
 
     /// Records a finalised road and drops the lane blocks and votes it passed.
-    fn committed(&self, st: &mut State, qc: CommitQc) -> Result<()> {
+    pub(super) fn committed(&self, st: &mut State, qc: CommitQc) -> Result<()> {
         let index = road_of(&qc).ok_or_else(|| other("CommitQC without a road"))?;
         if st.held.is_none() {
             let now = Instant::now();
@@ -194,7 +213,7 @@ impl Node {
 
     /// Serves each road once its CommitQC is on disk, and fails once the
     /// persister does.
-    async fn serve_synced(self: Arc<Self>) -> Result<()> {
+    pub(super) async fn serve_synced(self: Arc<Self>) -> Result<()> {
         let mut synced = self.persister.synced();
         loop {
             synced.changed().await.map_err(|_| self.persister.error())?;
@@ -217,7 +236,7 @@ impl Drop for Node {
 
 impl Node {
     /// Lets consensus take up its road and hands it what came meanwhile.
-    fn release(&self, st: &mut State) -> Result<()> {
+    pub(super) fn release(&self, st: &mut State) -> Result<()> {
         st.held = None;
         for (from, m) in std::mem::take(&mut st.waiting) {
             self.dispatch_or_hold(st, from, m)?;
@@ -227,7 +246,12 @@ impl Node {
     }
 
     /// Hands a peer's message to consensus, or keeps it while consensus is held.
-    fn dispatch_or_hold(&self, st: &mut State, from: [u8; 32], msg: ConsensusMsg) -> Result<()> {
+    pub(super) fn dispatch_or_hold(
+        &self,
+        st: &mut State,
+        from: [u8; 32],
+        msg: ConsensusMsg,
+    ) -> Result<()> {
         if st.held.is_some() {
             keep_waiting(st, from, msg);
             return Ok(());

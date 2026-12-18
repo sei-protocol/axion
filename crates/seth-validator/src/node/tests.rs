@@ -1,11 +1,49 @@
 mod crash_matrix;
 mod crash_one;
+use super::commits::road_of;
+use super::epoch::{held_lanes, restored_lanes};
+use super::peers::{Checked, BAD_SIGNATURES};
+use super::serving::{ServedReads, Unserved, MAX_UNSERVED};
+use super::tick::{room, MAX_ROAD_BLOCKS, PACE_BURST};
+use super::votes::vote_header;
 use super::*;
+use crate::app::{self, AppVotes};
+use crate::blocks::{hex, Blocks};
+use crate::consensus::Out;
+use crate::lanes::Lanes;
+use crate::mempool::{Limits, Mempool, Tx};
+use crate::persisted::{Inner, Persisted};
 use crate::persister::park_forever;
+use crate::persister::Point;
+use crate::served::Served;
+use crate::stats::Signed;
+use alloy_primitives::U256;
 use seth_p2p::autobahn::FullTimeoutVote;
+use seth_p2p::autobahn::{
+    AppQc, Block, BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg, FullCommitQc, Hash,
+    LaneBlockPos, LaneQc, PublicKey, Signature, SignedBlock, Timestamp,
+};
+use seth_p2p::follow::Epochs;
+use seth_p2p::giga::LaneVote;
 use seth_p2p::giga::{client_config, server_config};
+use seth_p2p::mux::Mux;
 use seth_p2p::secret::SecretConnection;
+use seth_p2p::serve;
+use seth_p2p::verify::{
+    app_vote_signer, block_header_hash, lane_range, lane_vote_signer, verify_commit_qc, Epoch,
+    LaneLimits,
+};
 use seth_p2p::verify::{Committee, Member};
+use seth_p2p::{ed25519, serve::Validator};
+use seth_wal::Log;
+use std::collections::HashMap;
+use std::future::Future;
+use std::io::{Error, ErrorKind, Result};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 #[test]

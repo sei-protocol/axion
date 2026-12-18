@@ -1,6 +1,30 @@
+//! Serves committee and follower RPCs and assembles finalised roads for them.
+//! Only durable commits enter the served window; disk reads are bounded and run outside the locks.
+use super::commits::road_of;
+use super::peers::{Checked, Connected};
+use super::state::State;
+use super::{kind, lane_id, other, Node};
+use crate::persister::Point;
+use crate::served::{self, Found, Served};
+use crate::stats::Signed;
+use prost::Message;
+use seth_p2p::autobahn::{
+    AppQc, Block, BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg, FullCommitQc,
+    LaneBlockPos, LaneId, SignedAppVote, SignedBlock,
+};
+use seth_p2p::giga::LaneVote;
+use seth_p2p::mux::Mux;
+use seth_p2p::serve::{self, Routed, Validator, Votes};
+use seth_p2p::verify::{block_header_hash, lane_range, verify_full_commit_qc, Epoch};
+use std::future::Future;
+use std::io::{Error, ErrorKind, Result};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::{watch, Semaphore};
+
 /// The most finalised roads that wait for `served` behind one with an
 /// unknown header or a missing lane block, before that one is given up.
-const MAX_UNSERVED: usize = 1024;
+pub(super) const MAX_UNSERVED: usize = 1024;
 
 /// The most served roads decoded concurrently for peer requests.
 const MAX_SERVED_READS: usize = 8;
@@ -8,15 +32,15 @@ static SERVED_READS: ServedReads = ServedReads::new();
 
 /// A finalised road on its way to `served`: the lane blocks of it held here,
 /// by header position, and its FullCommitQC once every header in it is known.
-struct Unserved {
-    index: u64,
-    full: Option<FullCommitQc>,
-    blocks: Vec<Option<Block>>,
+pub(super) struct Unserved {
+    pub(super) index: u64,
+    pub(super) full: Option<FullCommitQc>,
+    pub(super) blocks: Vec<Option<Block>>,
 }
 
 impl Unserved {
     /// Whether every header and lane block of the road is held.
-    fn complete(&self) -> bool {
+    pub(super) fn complete(&self) -> bool {
         self.full.is_some() && self.blocks.iter().all(Option::is_some)
     }
 }
@@ -25,7 +49,7 @@ impl Unserved {
 /// comes from a held block, a lane vote or a LaneQC, each walked back from the
 /// hash its lane range ends on.
 impl Unserved {
-    fn bytes(&self) -> usize {
+    pub(super) fn bytes(&self) -> usize {
         self.blocks.iter().flatten().map(Message::encoded_len).sum()
     }
 }
@@ -77,7 +101,7 @@ fn served_road(st: &State, epoch: &Epoch, index: u64, qc: &CommitQc) -> Unserved
 impl Node {
     /// Keeps new AppQCs to serve, and serves past the roads `st` has moved
     /// past without one.
-    fn keep_app_qcs(&self, st: &State, qcs: impl IntoIterator<Item = AppQc>) {
+    pub(super) fn keep_app_qcs(&self, st: &State, qcs: impl IntoIterator<Item = AppQc>) {
         let mut served = self.lock_served();
         let mut changed = served.skip_app_qcs(st.app.next());
         for qc in qcs {
@@ -107,7 +131,7 @@ impl Node {
     /// Hands `served` the finalised roads whose headers and lane blocks are
     /// all held, in order. An incomplete road holds back the ones after it,
     /// until more than [`MAX_UNSERVED`] wait and it is not served at all.
-    fn serve_known(&self, st: &mut State) {
+    pub(super) fn serve_known(&self, st: &mut State) {
         let mut added = false;
         // A road waits for its CommitQC to be on disk, so that the served
         // log never runs ahead of the commits log a restart resumes from.
@@ -118,6 +142,7 @@ impl Node {
                     break;
                 }
                 tracing::warn!(
+                    target: "seth_validator::node",
                     road = u.index,
                     epoch = ?self.epochs.epoch(u.index).map(|e| e.index),
                     "not served: a lane block in it is missing"
@@ -131,6 +156,7 @@ impl Node {
             };
             if let Err(e) = self.lock_served().push_road(u.index, full, u.blocks) {
                 tracing::warn!(
+                    target: "seth_validator::node",
                     road = u.index,
                     epoch = ?self.epochs.epoch(u.index).map(|e| e.index),
                     error = %e,
@@ -144,7 +170,7 @@ impl Node {
         }
     }
 
-    fn queue_committed_road(st: &mut State, index: u64, qc: &CommitQc, missed: u64) {
+    pub(super) fn queue_committed_road(st: &mut State, index: u64, qc: &CommitQc, missed: u64) {
         let missed = missed.max(index.saturating_sub(MAX_UNSERVED as u64));
         st.unserved.extend((missed..index).map(|index| Unserved {
             index,
@@ -153,7 +179,7 @@ impl Node {
         }));
         let road = served_road(st, &st.epoch, index, qc);
         if !road.complete() {
-            tracing::debug!(road = index, "waits for a lane block from another member");
+            tracing::debug!(target: "seth_validator::node", road = index, "waits for a lane block from another member");
         }
         st.unserved_bytes += road.bytes();
         st.unserved.push_back(road);
@@ -161,7 +187,7 @@ impl Node {
 
     /// Queues the roads of the commits log after the last one `served` holds,
     /// as a restart drops the roads that were waiting to be served.
-    fn requeue(&self, st: &mut State) {
+    pub(super) fn requeue(&self, st: &mut State) {
         let Some(last) = st.qcs.back().and_then(road_of) else {
             return;
         };
@@ -328,14 +354,14 @@ async fn read_served(disk: Arc<served::Disk>, index: u64) -> Option<Arc<served::
         .flatten()
 }
 
-struct ServedReads(Semaphore);
+pub(super) struct ServedReads(Semaphore);
 
 impl ServedReads {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self(Semaphore::const_new(MAX_SERVED_READS))
     }
 
-    async fn decode<T: Send + 'static>(
+    pub(super) async fn decode<T: Send + 'static>(
         &'static self,
         decode: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {

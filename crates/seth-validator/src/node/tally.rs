@@ -1,3 +1,10 @@
+//! Accumulates votes and LaneQCs within each lane's retained block window.
+//! Each signer counts once per block number; callers hold the state lock.
+use seth_p2p::autobahn::{self, BlockHeader, Hash, LaneQc, Signature};
+use seth_p2p::verify::{block_header_hash, LaneLimits};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 /// The votes for one lane's blocks: who voted per block number, and the weight,
 /// signatures and header behind each header hash.
 type LaneVotes = BTreeMap<
@@ -9,15 +16,15 @@ type LaneVotes = BTreeMap<
 >;
 
 #[derive(Default)]
-struct Tally {
-    limits: LaneLimits,
-    lanes: HashMap<[u8; 32], (u64, LaneVotes)>,
+pub(super) struct Tally {
+    pub(super) limits: LaneLimits,
+    pub(super) lanes: HashMap<[u8; 32], (u64, LaneVotes)>,
     /// The LaneQCs formed on each lane, by block number.
-    qcs: HashMap<[u8; 32], BTreeMap<u64, LaneQc>>,
+    pub(super) qcs: HashMap<[u8; 32], BTreeMap<u64, LaneQc>>,
 }
 
 impl Tally {
-    fn push(
+    pub(super) fn push(
         &mut self,
         lane: [u8; 32],
         signer: [u8; 32],
@@ -54,18 +61,18 @@ impl Tally {
     }
 
     /// Whether block `n` of `lane` is in the window of blocks votes count for.
-    fn in_window(&self, lane: &[u8; 32], n: u64) -> bool {
+    pub(super) fn in_window(&self, lane: &[u8; 32], n: u64) -> bool {
         let first = self.lanes.get(lane).map_or(0, |(first, _)| *first);
         n >= first && n - first < self.limits.buffer()
     }
 
     /// Whether a LaneQC is held for block `n` of `lane`.
-    fn has_qc(&self, lane: &[u8; 32], n: u64) -> bool {
+    pub(super) fn has_qc(&self, lane: &[u8; 32], n: u64) -> bool {
         (self.qcs.get(lane)).is_some_and(|qcs| qcs.contains_key(&n))
     }
 
     /// Keeps a verified LaneQC for block `n` of `lane` that a peer sent.
-    fn take(&mut self, lane: [u8; 32], n: u64, qc: &LaneQc) {
+    pub(super) fn take(&mut self, lane: [u8; 32], n: u64, qc: &LaneQc) {
         if self.in_window(&lane, n) {
             let qcs = self.qcs.entry(lane).or_default();
             qcs.entry(n).or_insert_with(|| qc.clone());
@@ -73,19 +80,19 @@ impl Tally {
     }
 
     /// Whether block `n` of `lane` is finalised.
-    fn finalised(&self, lane: &[u8; 32], n: u64) -> bool {
+    pub(super) fn finalised(&self, lane: &[u8; 32], n: u64) -> bool {
         n < self.lanes.get(lane).map_or(0, |(first, _)| *first)
     }
 
     /// The LaneQC held for block `n` of `lane`, or else for a later block,
     /// with the number of its block.
-    fn qc_from(&self, lane: &[u8; 32], n: u64) -> Option<(u64, &LaneQc)> {
+    pub(super) fn qc_from(&self, lane: &[u8; 32], n: u64) -> Option<(u64, &LaneQc)> {
         let (at, qc) = self.qcs.get(lane)?.range(n..).next()?;
         Some((*at, qc))
     }
 
     /// The highest LaneQC on each lane that a proposal may extend it to.
-    fn usable(&self) -> HashMap<[u8; 32], LaneQc> {
+    pub(super) fn usable(&self) -> HashMap<[u8; 32], LaneQc> {
         let mut out = HashMap::new();
         for (lane, qcs) in &self.qcs {
             let first = self.lanes.get(lane).map_or(0, |(f, _)| *f);
@@ -100,7 +107,7 @@ impl Tally {
     }
 
     /// Drops every vote and LaneQC, keeping each lane's window.
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         for (_, votes) in self.lanes.values_mut() {
             votes.clear();
         }
@@ -109,7 +116,7 @@ impl Tally {
 
     /// Records `header`, with hash `hash`, from a verified LaneQC a proposal
     /// carries.
-    fn hear(&mut self, lane: [u8; 32], header: &BlockHeader, hash: Hash) {
+    pub(super) fn hear(&mut self, lane: [u8; 32], header: &BlockHeader, hash: Hash) {
         let n = header.block_number.unwrap_or_default();
         let (first, votes) = self.lanes.entry(lane).or_default();
         if n < *first || n - *first >= self.limits.buffer() {
@@ -123,7 +130,7 @@ impl Tally {
 
     /// The header of block `n` on `lane` with hash `hash`, if a vote or a
     /// LaneQC gave it.
-    fn header(&self, lane: &[u8; 32], n: u64, hash: &Hash) -> Option<&BlockHeader> {
+    pub(super) fn header(&self, lane: &[u8; 32], n: u64, hash: &Hash) -> Option<&BlockHeader> {
         let (_, votes) = self.lanes.get(lane)?;
         if let Some((.., h)) = votes.get(&n).and_then(|(_, by_hash)| by_hash.get(hash)) {
             return Some(h);
@@ -133,12 +140,12 @@ impl Tally {
     }
 
     /// Drops the lanes not in `keys`.
-    fn retain(&mut self, keys: &[[u8; 32]]) {
+    pub(super) fn retain(&mut self, keys: &[[u8; 32]]) {
         self.lanes.retain(|k, _| keys.contains(k));
         self.qcs.retain(|k, _| keys.contains(k));
     }
 
-    fn prune(&mut self, lane: [u8; 32], first: u64) {
+    pub(super) fn prune(&mut self, lane: [u8; 32], first: u64) {
         let (f, votes) = self.lanes.entry(lane).or_default();
         *f = first.max(*f);
         votes.retain(|n, _| *n >= first);
@@ -149,8 +156,8 @@ impl Tally {
 }
 
 /// The parts of a lane vote a LaneQC is built from.
-struct Vote<'a> {
-    header: &'a BlockHeader,
-    sig: &'a Signature,
-    vote: &'a autobahn::LaneVote,
+pub(super) struct Vote<'a> {
+    pub(super) header: &'a BlockHeader,
+    pub(super) sig: &'a Signature,
+    pub(super) vote: &'a autobahn::LaneVote,
 }

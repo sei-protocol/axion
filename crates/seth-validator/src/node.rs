@@ -4,60 +4,54 @@
 //! [`Node::app_vote`] without waiting for recording or a state save. The member
 //! moves to the next epoch as consensus finalises the last road of the current one.
 
-use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::future::Future;
-use std::io::{Error, ErrorKind, Result};
-use std::path::PathBuf;
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
-use std::time::{Duration, Instant, SystemTime};
-
+use crate::app::{self, AppVotes};
+use crate::blocks::Blocks;
+use crate::consensus::Consensus;
+use crate::mempool::{Limits, Mempool, Refused, Tx};
+use crate::persisted::Persisted;
+use crate::persister::Persister;
+use crate::served::{self, Served};
+use crate::stats::Stats;
+use crate::tips::Tips;
 use alloy_primitives::U256;
 use prost::Message;
 use seth_p2p::autobahn::{
-    self, AppProposal, AppQc, Block, BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg,
-    FullCommitQc, Hash, LaneBlockPos, LaneId, LaneQc, PublicKey, RoadBlockHeader, Signature,
-    SignedAppVote, SignedBlock, SignedTipVote, Timestamp,
+    BlockHeader, CommitQc, Consensus as Msg, ConsensusMsg, Hash, LaneId, PublicKey, SignedAppVote,
+    Timestamp,
 };
+use seth_p2p::ed25519;
 use seth_p2p::follow::Epochs;
-use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
-use seth_p2p::mux::Mux;
-use seth_p2p::serve::{self, Routed, Votes};
-use seth_p2p::verify::{
-    app_vote_signer, block_header_hash, lane_range, lane_vote_signer, last_lane_qc,
-    tip_vote_signer, verify_app_qc, verify_block, verify_commit_qc, verify_full_commit_qc,
-    verify_lane_qc, verify_lane_vote, Committee, Epoch, LaneLimits, View,
-};
-use seth_p2p::{ed25519, hot, serve::Validator};
-use seth_wal::{Log, Syncer};
-use tokio::sync::{broadcast, oneshot, watch, Semaphore};
-
-use crate::app::{self, AppVotes};
-use crate::blocks::{hex, Blocks, Stored};
-use crate::consensus::{Consensus, Out, Step};
-use crate::lanes::{Lanes, Pushed};
-use crate::mempool::{Limits, Mempool, Refused, Tx};
-use crate::persisted::{Inner, Persisted};
-use crate::persister::{Persister, Point};
-use crate::served::{self, Found, Served};
-use crate::stats::{LockTimes, Signed, Stats};
-use crate::tips::Tips;
+use seth_p2p::serve::Routed;
+use seth_p2p::verify::{Committee, View};
+use seth_wal::Log;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Error, Result};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::sync::{broadcast, watch};
 
 mod commits;
 mod epoch;
 mod peers;
+mod recovery;
 mod serving;
 mod state;
 mod tally;
 mod tick;
 mod votes;
-mod recovery;
+
+use commits::road_of;
+use epoch::log_entered;
+use state::State;
+use tick::{has_room, Pace};
+
+pub use peers::{BadSignatures, Heard};
+pub use serving::{serve, serve_node, serve_with_transport};
 
 const SEGMENT_SIZE: u64 = 64 << 20;
 /// CommitQCs kept to serve peers catching up.
 const KEEP_QCS: usize = 256;
-/// The most roads committed ahead of the CommitQC log's sync before one is
 
 pub struct Config {
     pub seed: [u8; 32],
@@ -74,7 +68,7 @@ pub struct Config {
     /// sends every member the LaneQCs of its own lane (specs 02 §2.9).
     pub lane_votes_to_owner: bool,
     /// The least time between two roads this member takes part in, after a
-    /// burst of [`PACE_BURST`]. Zero sets no limit.
+    /// burst of [`tick::PACE_BURST`]. Zero sets no limit.
     pub road_interval: Duration,
     pub limits: Limits,
     /// The most transactions the mempool holds.
@@ -483,6 +477,7 @@ impl Node {
         st.app_votes.push_back(v.clone());
         let _ = self.app_votes.send(v);
     }
+}
 
 #[cfg(test)]
 mod tests;

@@ -1,26 +1,40 @@
+//! Drives proposal, lane production, and view timing for the current road.
+//! Decisions use the state lock; lane-log sync finishes before a vote is sent.
+use super::commits::road_of;
+use super::state::State;
+use super::{lane_of, other, Node};
+use crate::blocks::hex;
+use crate::stats::Stats;
+use seth_p2p::autobahn::{self, BlockHeader, Consensus as Msg, ConsensusMsg};
+use seth_p2p::hot;
+use seth_wal::Syncer;
+use std::io::Result;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
 /// As in sei-tendermint's data state: the most finalised roads without an
 /// AppQC, and lane blocks in them, a member holds before it stops producing
 /// lane blocks and proposing. It always takes two roads.
-const MAX_ROAD_BLOCKS: u64 = 100;
+pub(super) const MAX_ROAD_BLOCKS: u64 = 100;
 
 /// The roads a member may take part in back to back before
 /// `road_interval` paces it.
-const PACE_BURST: u32 = 5;
+pub(super) const PACE_BURST: u32 = 5;
 
 /// How often at most a timed out view is logged.
 const TIMEOUT_LOG_EVERY: Duration = Duration::from_secs(30);
 
 /// Paces the roads a member takes part in as sei-chain's consensus does,
 /// with `rate.NewLimiter(rate.Every(interval), PACE_BURST)`.
-struct Pace {
-    interval: Duration,
+pub(super) struct Pace {
+    pub(super) interval: Duration,
     /// When the next turn is due once the burst is spent.
-    due: Option<Instant>,
+    pub(super) due: Option<Instant>,
 }
 
 impl Pace {
     /// Takes a turn asked for at `now`, returning when it may start.
-    fn reserve(&mut self, now: Instant) -> Instant {
+    pub(super) fn reserve(&mut self, now: Instant) -> Instant {
         if self.interval.is_zero() {
             return now;
         }
@@ -36,12 +50,12 @@ impl Pace {
 /// the committee's lane buffer in them, or fewer than two such roads. The
 /// count starts no earlier than the road a member opens at, as it holds no
 /// votes for the roads before.
-fn has_room(st: &State) -> bool {
+pub(super) fn has_room(st: &State) -> bool {
     room(st, st.consensus.index())
 }
 
 /// Whether `st` has room for road `index`, as in [`has_room`].
-fn room(st: &State, index: u64) -> bool {
+pub(super) fn room(st: &State, index: u64) -> bool {
     let from = st.app.next().max(st.opened);
     let unchecked = index.saturating_sub(from);
     if !(2..MAX_ROAD_BLOCKS).contains(&unchecked) {
@@ -251,6 +265,7 @@ impl Node {
                             }
                             if unlogged > 0 && logged.is_none_or(|t| t.elapsed() >= TIMEOUT_LOG_EVERY) {
                                 tracing::warn!(
+                                    target: "seth_validator::node",
                                     road = v.view.index,
                                     view = v.view.number,
                                     leader = hex(&v.leader),

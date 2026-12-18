@@ -1,3 +1,26 @@
+//! Drives outbound committee streams, tracks connections, and fills gaps in finalised roads.
+//! Screens signatures before taking the state lock and syncs lane blocks in append order before voting.
+use super::commits::road_of;
+use super::state::State;
+use super::{lane_id, lane_of, other, Node};
+use crate::lanes::{Lanes, Pushed};
+use crate::stats::{Signed, Stats};
+use prost::Message;
+use seth_p2p::autobahn::{
+    AppProposal, AppQc, Block, CommitQc, FullCommitQc, Hash, LaneId, SignedAppVote, SignedBlock,
+};
+use seth_p2p::giga::{self, AppVote, LaneProposal, LaneVote};
+use seth_p2p::hot;
+use seth_p2p::mux::Mux;
+use seth_p2p::verify::{
+    app_vote_signer, block_header_hash, lane_vote_signer, verify_app_qc, verify_block,
+    verify_commit_qc, verify_full_commit_qc, Committee,
+};
+use std::io::Result;
+use std::sync::{Arc, PoisonError, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, oneshot, watch};
+
 /// How long a member waits for a peer to give it a road it could not serve.
 const ASK_PEER: Duration = Duration::from_secs(2);
 /// How long a member waits before asking a peer for that road again.
@@ -6,9 +29,9 @@ const ASK_RETRY: Duration = Duration::from_secs(1);
 /// What verifying a peer's vote before the state lock against `committee`
 /// found; it stands, either way, only while that is still the current
 /// committee.
-struct Checked<T> {
-    committee: Arc<Committee>,
-    signed: seth_p2p::verify::Result<T>,
+pub(super) struct Checked<T> {
+    pub(super) committee: Arc<Committee>,
+    pub(super) signed: seth_p2p::verify::Result<T>,
 }
 
 /// What this member has heard from a peer.
@@ -20,16 +43,16 @@ pub struct Heard {
     pub last: Option<Instant>,
     /// Outbound connections and the occupied inbound slot, if any.
     pub connections: u32,
-    inbound: Option<watch::Sender<()>>,
+    pub(super) inbound: Option<watch::Sender<()>>,
     /// The gate shared by an inbound session and its replacements.
-    inbound_serving: Weak<tokio::sync::Mutex<()>>,
+    pub(super) inbound_serving: Weak<tokio::sync::Mutex<()>>,
     /// Its signatures that failed lately.
     pub bad_signatures: BadSignatures,
 }
 
 /// More signatures by members than this failing within a second, from one
 /// peer, close the connection the last came on.
-const BAD_SIGNATURES: f64 = 8.0;
+pub(super) const BAD_SIGNATURES: f64 = 8.0;
 
 /// A peer's failed signatures, in a bucket draining `BAD_SIGNATURES` a
 /// second.
@@ -41,7 +64,7 @@ pub struct BadSignatures {
 
 impl BadSignatures {
     /// Adds one that failed at `now`; false once the bucket overflows.
-    fn add(&mut self, now: Instant) -> bool {
+    pub(super) fn add(&mut self, now: Instant) -> bool {
         let drained = self.last.map_or(0.0, |t| {
             now.saturating_duration_since(t).as_secs_f64() * BAD_SIGNATURES
         });
@@ -52,10 +75,10 @@ impl BadSignatures {
 }
 
 /// Closes a peer's connection in `Heard` when dropped.
-struct Connected<'a> {
-    node: &'a Node,
-    peer: [u8; 32],
-    inbound: Option<watch::Sender<()>>,
+pub(super) struct Connected<'a> {
+    pub(super) node: &'a Node,
+    pub(super) peer: [u8; 32],
+    pub(super) inbound: Option<watch::Sender<()>>,
 }
 
 impl Drop for Connected<'_> {
@@ -109,7 +132,7 @@ impl Node {
 
     /// Passes on how a connection to a peer ended, counting it if this
     /// member refused the peer.
-    fn ended(&self, r: Result<()>) -> Result<()> {
+    pub(super) fn ended(&self, r: Result<()>) -> Result<()> {
         if r.as_ref().is_err_and(seth_p2p::serve::is_refused) {
             Stats::bump(&self.stats.closed_bad_signatures);
         }
@@ -119,7 +142,7 @@ impl Node {
     /// Fills in, from the member on `mux`, the first incomplete finalised
     /// road: its FullCommitQC, and the lane blocks of it missing here that
     /// the member holds. A peer that cannot is asked again later.
-    async fn fill_from(&self, mux: &Mux) -> Result<()> {
+    pub(super) async fn fill_from(&self, mux: &Mux) -> Result<()> {
         loop {
             let (index, full, held) = self.incomplete_road().await?;
             let asked = self.ask(mux, index, full, &held).await;
@@ -252,7 +275,7 @@ impl Node {
         }
     }
 
-    fn take_lane_vote(&self, peer: [u8; 32], v: &LaneVote) -> Result<()> {
+    pub(super) fn take_lane_vote(&self, peer: [u8; 32], v: &LaneVote) -> Result<()> {
         if hot::enabled() {
             return v
                 .tip_vote
@@ -295,7 +318,7 @@ impl Node {
         }
     }
 
-    fn take_app_vote(&self, peer: [u8; 32], v: &SignedAppVote) -> Result<()> {
+    pub(super) fn take_app_vote(&self, peer: [u8; 32], v: &SignedAppVote) -> Result<()> {
         let checked = self.check_app_vote(v);
         let mut st = self.lock();
         if self.bad_signature(&checked) {
@@ -305,7 +328,7 @@ impl Node {
         Ok(())
     }
 
-    fn count_app_vote(
+    pub(super) fn count_app_vote(
         &self,
         st: &mut State,
         v: &SignedAppVote,
@@ -330,7 +353,10 @@ impl Node {
     /// What `checked` found, if it was verified against the committee still
     /// current. Called under the state lock, which entering an epoch holds
     /// while it replaces the committee.
-    fn current<T>(&self, checked: Option<Checked<T>>) -> Option<seth_p2p::verify::Result<T>> {
+    pub(super) fn current<T>(
+        &self,
+        checked: Option<Checked<T>>,
+    ) -> Option<seth_p2p::verify::Result<T>> {
         checked
             .filter(|k| self.is_current(&k.committee))
             .map(|k| k.signed)
@@ -348,7 +374,7 @@ impl Node {
 
     /// Whether `checked` found a member's signature that failed, against the
     /// committee still current. Called under the state lock.
-    fn bad_signature<T>(&self, checked: &Option<Checked<T>>) -> bool {
+    pub(super) fn bad_signature<T>(&self, checked: &Option<Checked<T>>) -> bool {
         checked.as_ref().is_some_and(|k| {
             k.signed
                 .as_ref()
@@ -360,7 +386,7 @@ impl Node {
     /// Counts a failed signature `peer` sent in a `what`, failing once more
     /// than `BAD_SIGNATURES` have within a second so that the connection it
     /// came on closes. The peer may connect again.
-    fn refuse(&self, st: &mut State, peer: [u8; 32], what: Signed) -> Result<()> {
+    pub(super) fn refuse(&self, st: &mut State, peer: [u8; 32], what: Signed) -> Result<()> {
         Stats::bump(&self.stats.bad_signatures[what as usize]);
         let heard = st.heard.entry(peer).or_default();
         if heard.bad_signatures.add(Instant::now()) {
@@ -384,7 +410,7 @@ impl Node {
 
     /// Drops the app votes for a peer's AppQC's road, once verified against
     /// its epoch, and keeps the AppQC to serve.
-    fn take_app_qc(&self, qc: AppQc) {
+    pub(super) fn take_app_qc(&self, qc: AppQc) {
         let Some(road) = qc.vote.as_ref().and_then(|v| v.road_index) else {
             return;
         };
@@ -409,7 +435,7 @@ impl Node {
     /// Takes a peer's CommitQC. Unlike votes, it is verified under the state
     /// lock: every peer sends the same one, and the first to verify it
     /// leaves its signatures remembered for the rest.
-    fn take_commit_qc(&self, peer: [u8; 32], qc: CommitQc) -> Result<()> {
+    pub(super) fn take_commit_qc(&self, peer: [u8; 32], qc: CommitQc) -> Result<()> {
         let mut st = self.lock();
         let step = match road_of(&qc) {
             Some(road) if road >= st.epoch.next_road => {
@@ -480,7 +506,7 @@ impl Node {
 
     /// Holds a peer's lane block once the blocks before it are held. Its sync
     /// and vote run on their own task, which a dropped peer stream cannot cancel.
-    async fn take_block(self: &Arc<Self>, block: SignedBlock) -> Result<()> {
+    pub(super) async fn take_block(self: &Arc<Self>, block: SignedBlock) -> Result<()> {
         let checked = Lanes::check(block).map_err(|e| {
             if !e.is_bad_signature() {
                 return other(e);

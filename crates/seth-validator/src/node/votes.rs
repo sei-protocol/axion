@@ -1,8 +1,25 @@
+//! Routes and counts lane and tip votes and tracks the LaneQCs they certify.
+//! Lane blocks are appended in state acceptance order and synced before voting.
+use super::peers::Checked;
+use super::state::State;
+use super::tally::Vote;
+use super::{lane_of, other, Node};
+use crate::blocks::Blocks;
+use crate::persister::Point;
+use crate::stats::Signed;
+use seth_p2p::autobahn::{BlockHeader, Hash, LaneQc, SignedBlock, SignedTipVote};
+use seth_p2p::giga::LaneVote;
+use seth_p2p::hot;
+use seth_p2p::verify::{tip_vote_signer, verify_lane_qc, verify_lane_vote};
+use seth_wal::Syncer;
+use std::io::Result;
+use std::time::Instant;
+
 /// Peers' lane votes for the next epoch kept until this member enters it.
 const KEEP_EARLY_VOTES: usize = 4096;
 
 /// The header `v` votes for or certifies.
-fn vote_header(v: &LaneVote) -> Option<&BlockHeader> {
+pub(super) fn vote_header(v: &LaneVote) -> Option<&BlockHeader> {
     match &v.lane_qc {
         Some(qc) => qc.header(),
         None => v.lane_vote.as_ref()?.msg.as_ref()?.header.as_ref(),
@@ -13,7 +30,7 @@ impl Node {
     /// Drops the lane votes counted so far, votes again, in the current
     /// epoch, for every block this member voted for, and counts the peers'
     /// votes kept for this epoch.
-    fn revote(&self, st: &mut State) {
+    pub(super) fn revote(&self, st: &mut State) {
         st.tally.clear();
         st.tips.clear();
         let index = st.epoch.index;
@@ -62,7 +79,7 @@ impl Node {
     }
 
     /// Counts and serves this member's own lane vote.
-    fn vote(&self, st: &mut State, v: LaneVote) {
+    pub(super) fn vote(&self, st: &mut State, v: LaneVote) {
         if hot::enabled() {
             if let Some((lane, header)) = vote_header(&v).and_then(|h| Some((lane_of(h)?, h))) {
                 st.tips.hold(lane, header);
@@ -84,7 +101,7 @@ impl Node {
 
     /// The lane and block number of `v` when it goes to the lane's owner
     /// alone, or `None` when it goes to every member.
-    fn owner_alone(&self, st: &State, v: &LaneVote) -> Option<([u8; 32], u64)> {
+    pub(super) fn owner_alone(&self, st: &State, v: &LaneVote) -> Option<([u8; 32], u64)> {
         if !self.lane_votes_to_owner || v.lane_qc.is_some() {
             return None;
         }
@@ -99,7 +116,7 @@ impl Node {
     /// that connect later. A leader then holds the LaneQC or can form it,
     /// also when the owner sent its LaneQC to only some members. A LaneQC
     /// is sent once, so the votes one LaneQC covers send it once together.
-    fn send_overdue(&self, st: &mut State) {
+    pub(super) fn send_overdue(&self, st: &mut State) {
         let now = Instant::now();
         while (st.unsettled.front())
             .is_some_and(|(at, _)| now.duration_since(*at) >= self.view_timeout)
@@ -145,7 +162,7 @@ impl Node {
     /// On a post-quantum committee, signs and serves this member's tip vote
     /// if it holds a block its last one does not cover. The newest vote
     /// stands for those before it.
-    fn tip_vote(&self, st: &mut State) {
+    pub(super) fn tip_vote(&self, st: &mut State) {
         let member = st.epoch.committee.member(&self.key).is_some();
         if !hot::enabled() || !st.tips.due || !member {
             return;
@@ -160,7 +177,7 @@ impl Node {
     }
 
     /// Takes a peer's tip vote for the current epoch.
-    fn take_tip_vote(&self, peer: [u8; 32], v: &SignedTipVote) -> Result<()> {
+    pub(super) fn take_tip_vote(&self, peer: [u8; 32], v: &SignedTipVote) -> Result<()> {
         let epoch = self.lock().epoch.clone();
         let signed = tip_vote_signer(v, &epoch);
         let mut st = self.lock();
@@ -177,7 +194,12 @@ impl Node {
 
     /// Counts a lane vote for a committee lane and keeps one for the next
     /// epoch until this member enters it; any other is dropped.
-    fn count(&self, st: &mut State, v: &LaneVote, checked: Option<Checked<([u8; 32], Hash)>>) {
+    pub(super) fn count(
+        &self,
+        st: &mut State,
+        v: &LaneVote,
+        checked: Option<Checked<([u8; 32], Hash)>>,
+    ) {
         let c = &st.epoch.committee;
         let Some(s) = &v.lane_vote else {
             return;
@@ -227,7 +249,7 @@ impl Node {
     /// votes that way. A member that sent every member its vote for the
     /// block or an earlier one of the lane sends them the LaneQC too, since
     /// its sender may have left others without it.
-    fn take_lane_qc(&self, peer: [u8; 32], qc: &LaneQc) -> Result<()> {
+    pub(super) fn take_lane_qc(&self, peer: [u8; 32], qc: &LaneQc) -> Result<()> {
         let Some(header) = qc.header() else {
             return Ok(());
         };
@@ -266,7 +288,7 @@ impl Node {
 
     /// Writes the held `block` to disk, returning its header and what syncs
     /// it. Both run without the state lock, before `voted` is called.
-    fn append_lane_block(
+    pub(super) fn append_lane_block(
         &self,
         blocks: &mut Blocks,
         lane: &[u8; 32],
@@ -313,7 +335,7 @@ impl Node {
     }
 
     /// Votes for a written block once it is synced to disk.
-    async fn sync_and_vote(&self, (header, sync): (BlockHeader, Syncer)) -> Result<()> {
+    pub(super) async fn sync_and_vote(&self, (header, sync): (BlockHeader, Syncer)) -> Result<()> {
         self.persister.at(Point::LaneSync)?;
         Self::sync(sync).await?;
         let mut st = self.lock();

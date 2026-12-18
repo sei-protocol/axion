@@ -1,6 +1,19 @@
+//! Enters epochs and hands over the held lanes under the state lock.
+//! Keeps lanes still needed by committed roads; callers persist the new consensus record.
+use super::state::State;
+use super::votes::vote_header;
+use super::{lane_id, other, Node};
+use crate::consensus::{Consensus, Step};
+use seth_p2p::autobahn::CommitQc;
+use seth_p2p::follow::Epochs;
+use seth_p2p::verify::Epoch;
+use std::io::Result;
+use std::sync::{Arc, PoisonError};
+
 /// Logs that the node is in `epoch`, at startup or on entering it.
-fn log_entered(epoch: &Epoch) {
+pub(super) fn log_entered(epoch: &Epoch) {
     tracing::info!(
+        target: "seth_validator::node",
         epoch = epoch.index,
         first_road = epoch.first_road,
         members = epoch.committee.members().len(),
@@ -11,7 +24,7 @@ fn log_entered(epoch: &Epoch) {
 /// The lanes held in `epoch`: its committee's, and those of `previous`, whose
 /// last roads may still need their blocks, as sei-tendermint keeps the lanes
 /// of both epochs its anchor retains.
-fn held_lanes(previous: Option<&Epoch>, epoch: &Epoch) -> Vec<([u8; 32], u64)> {
+pub(super) fn held_lanes(previous: Option<&Epoch>, epoch: &Epoch) -> Vec<([u8; 32], u64)> {
     let mut lanes: Vec<_> = epoch
         .committee
         .members()
@@ -29,7 +42,7 @@ fn held_lanes(previous: Option<&Epoch>, epoch: &Epoch) -> Vec<([u8; 32], u64)> {
 /// The lanes [`held_lanes`] gives and, as sei-tendermint keeps the two
 /// epochs of its anchor, those of the epoch of `anchor`, the last road with
 /// an AppQC, and of the epoch after that one.
-fn restored_lanes<E: Epochs + ?Sized>(
+pub(super) fn restored_lanes<E: Epochs + ?Sized>(
     epochs: &E,
     anchor: u64,
     previous: Option<&Epoch>,
@@ -51,7 +64,7 @@ fn restored_lanes<E: Epochs + ?Sized>(
 }
 
 /// The first lane `lanes` names for each validator, the one a member holds.
-fn per_validator(lanes: &[([u8; 32], u64)]) -> Vec<([u8; 32], u64)> {
+pub(super) fn per_validator(lanes: &[([u8; 32], u64)]) -> Vec<([u8; 32], u64)> {
     let mut first: Vec<([u8; 32], u64)> = Vec::with_capacity(lanes.len());
     for &(key, joined) in lanes {
         if first.iter().all(|(k, _)| *k != key) {
@@ -64,7 +77,12 @@ fn per_validator(lanes: &[([u8; 32], u64)]) -> Vec<([u8; 32], u64)> {
 impl Node {
     /// Moves consensus to `epoch`, resuming after `committed`. The caller
     /// persists the record of the road it then decides.
-    fn enter(&self, st: &mut State, epoch: Epoch, committed: Option<CommitQc>) -> Result<()> {
+    pub(super) fn enter(
+        &self,
+        st: &mut State,
+        epoch: Epoch,
+        committed: Option<CommitQc>,
+    ) -> Result<()> {
         if epoch.index != st.epoch.index {
             self.hand_over_lanes(st, &epoch)?;
         }
@@ -108,7 +126,7 @@ impl Node {
     /// two epochs, dropping the rest with their blocks and votes. A new lane
     /// starts empty at block 0. Leaving the committee queues this member's
     /// unfinalised transactions again.
-    fn hand_over_lanes(&self, st: &mut State, epoch: &Epoch) -> Result<()> {
+    pub(super) fn hand_over_lanes(&self, st: &mut State, epoch: &Epoch) -> Result<()> {
         let lanes = restored_lanes(&*self.epochs, st.anchor, Some(&st.epoch), epoch);
         self.hold_lanes(st, &lanes)?;
         let own = |e: &Epoch| e.committee.member(&self.key).map(|m| m.joined);
@@ -121,7 +139,7 @@ impl Node {
 
     /// Drops the lanes of an epoch the anchor has left, once an AppQC moves
     /// it into a later epoch.
-    fn retire_lanes(&self, st: &mut State) -> Result<()> {
+    pub(super) fn retire_lanes(&self, st: &mut State) -> Result<()> {
         let anchor = self.lock_served().last_app_qc_road();
         let Some(anchor) = anchor.filter(|r| *r >= st.anchor_next) else {
             return Ok(());
@@ -136,7 +154,7 @@ impl Node {
     /// blocks, votes and tallies of every other lane, and of a lane held
     /// before under an earlier joining. The logs of all of `retained` stay
     /// on disk.
-    fn hold_lanes(&self, st: &mut State, retained: &[([u8; 32], u64)]) -> Result<()> {
+    pub(super) fn hold_lanes(&self, st: &mut State, retained: &[([u8; 32], u64)]) -> Result<()> {
         let lanes = per_validator(retained);
         let ids: Vec<_> = lanes
             .iter()
@@ -160,7 +178,7 @@ impl Node {
     }
 
     /// Enters a later epoch and applies a CommitQC already verified for it.
-    fn leap(&self, st: &mut State, epoch: Epoch, qc: CommitQc) -> Result<Option<Step>> {
+    pub(super) fn leap(&self, st: &mut State, epoch: Epoch, qc: CommitQc) -> Result<Option<Step>> {
         self.enter(st, epoch, None)?;
         Ok(st.consensus.on_commit_qc(qc).ok())
     }

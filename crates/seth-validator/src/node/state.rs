@@ -1,6 +1,30 @@
+//! Holds mutable consensus state, its timed lock guard, and change notifications.
+//! Code that needs both state and lane blocks or the mempool takes state first.
+use super::commits::Prune;
+use super::serving::Unserved;
+use super::tally::Tally;
+use super::tick::Pace;
+use super::{Heard, Node};
+use crate::app::AppVotes;
+use crate::blocks::Blocks;
+use crate::consensus::Consensus;
+use crate::lanes::Lanes;
+use crate::mempool::Mempool;
+use crate::served::Served;
+use crate::stats::LockTimes;
+use crate::tips::Tips;
+use seth_p2p::autobahn::{CommitQc, ConsensusMsg, LaneQc, SignedAppVote};
+use seth_p2p::giga::LaneVote;
+use seth_p2p::verify::{Committee, Epoch};
+use seth_wal::Log;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, MutexGuard, PoisonError};
+use std::time::Instant;
+use tokio::sync::oneshot;
+
 /// The consensus state, locked, timing how long it is held when its
 /// acquisition was sampled.
-struct Locked<'a> {
+pub(super) struct Locked<'a> {
     state: MutexGuard<'a, State>,
     since: Option<Instant>,
     times: &'a LockTimes,
@@ -28,74 +52,74 @@ impl Drop for Locked<'_> {
     }
 }
 
-struct State {
+pub(super) struct State {
     /// The epoch of the road being decided.
-    epoch: Epoch,
-    consensus: Consensus,
-    commits: Log,
+    pub(super) epoch: Epoch,
+    pub(super) consensus: Consensus,
+    pub(super) commits: Log,
     /// The road before which every CommitQC is on disk.
-    synced: u64,
+    pub(super) synced: u64,
     /// What each CommitQC not yet on disk prunes, by road, applied once it is.
-    unpruned: VecDeque<(u64, Vec<Prune>)>,
+    pub(super) unpruned: VecDeque<(u64, Vec<Prune>)>,
     /// The latest CommitQCs, oldest first.
-    qcs: VecDeque<CommitQc>,
-    lanes: Lanes,
-    tally: Tally,
-    app: AppVotes,
+    pub(super) qcs: VecDeque<CommitQc>,
+    pub(super) lanes: Lanes,
+    pub(super) tally: Tally,
+    pub(super) app: AppVotes,
     /// The last road finalised when the member opened.
-    opened: u64,
+    pub(super) opened: u64,
     /// Finalised roads not yet handed to `served`, oldest first.
-    unserved: VecDeque<Unserved>,
+    pub(super) unserved: VecDeque<Unserved>,
     /// The encoded size of the lane blocks `unserved` holds.
-    unserved_bytes: usize,
+    pub(super) unserved_bytes: usize,
     /// The lane blocks waiting in `unserved` encode to at most this many bytes.
-    max_unserved_bytes: usize,
+    pub(super) max_unserved_bytes: usize,
     /// This member's votes for the lane blocks it holds, and the LaneQCs of
     /// its own lane that it sends every member.
-    lane_votes: Vec<LaneVote>,
+    pub(super) lane_votes: Vec<LaneVote>,
     /// When this member signed each vote it sent to the lane's owner alone,
     /// by lane and block number, oldest first.
-    unsettled: VecDeque<(Instant, LaneVote)>,
+    pub(super) unsettled: VecDeque<(Instant, LaneVote)>,
     /// The blocks, by lane and number, whose vote went to every member
     /// because no LaneQC came within a view timeout.
-    overdue: HashSet<([u8; 32], u64)>,
+    pub(super) overdue: HashSet<([u8; 32], u64)>,
     /// The lane and block number of each LaneQC sent to every member.
-    sent_qcs: HashSet<([u8; 32], u64)>,
+    pub(super) sent_qcs: HashSet<([u8; 32], u64)>,
     /// This member's votes for the roads without an AppQC, to serve peers
     /// that connect.
-    app_votes: VecDeque<SignedAppVote>,
+    pub(super) app_votes: VecDeque<SignedAppVote>,
     /// Own lane blocks not yet finalised, by number, with when each was made.
-    produced: VecDeque<(u64, Instant)>,
+    pub(super) produced: VecDeque<(u64, Instant)>,
     /// The last road with an AppQC when the lanes held were last set.
-    anchor: u64,
+    pub(super) anchor: u64,
     /// The first road after the epoch of `anchor`.
-    anchor_next: u64,
+    pub(super) anchor_next: u64,
     /// The own lane block written but not yet synced, which is not served.
-    unsynced: Option<u64>,
+    pub(super) unsynced: Option<u64>,
     /// Per peer lane, ends when the last block written to it is synced. A sync
     /// waits for the one before it, so a failed sync fails the next.
-    syncing: HashMap<[u8; 32], oneshot::Receiver<()>>,
+    pub(super) syncing: HashMap<[u8; 32], oneshot::Receiver<()>>,
     /// Peers' messages this epoch's consensus refused, oldest first. Some
     /// may be for the next epoch, which peers can reach first.
-    refused: VecDeque<([u8; 32], ConsensusMsg)>,
+    pub(super) refused: VecDeque<([u8; 32], ConsensusMsg)>,
     /// By peer, the consensus messages heard and connections open.
-    heard: HashMap<[u8; 32], Heard>,
-    pace: Pace,
+    pub(super) heard: HashMap<[u8; 32], Heard>,
+    pub(super) pace: Pace,
     /// When consensus may take up the road it moved to, if not yet.
-    held: Option<Instant>,
+    pub(super) held: Option<Instant>,
     /// Peers' messages that came while consensus was held, oldest first.
-    waiting: VecDeque<([u8; 32], ConsensusMsg)>,
+    pub(super) waiting: VecDeque<([u8; 32], ConsensusMsg)>,
     /// Peers' lane votes for the next epoch, oldest first.
-    early_votes: VecDeque<LaneVote>,
+    pub(super) early_votes: VecDeque<LaneVote>,
     /// By lane, the LaneQC of the next epoch for the highest block a peer
     /// sent one for. Not verified until this member enters that epoch.
-    early_qcs: HashMap<[u8; 32], LaneQc>,
+    pub(super) early_qcs: HashMap<[u8; 32], LaneQc>,
     /// The tip votes of a post-quantum committee.
-    tips: Tips,
+    pub(super) tips: Tips,
 }
 
 impl Node {
-    fn lock(&self) -> Locked<'_> {
+    pub(super) fn lock(&self) -> Locked<'_> {
         let times = &self.stats.state_lock;
         let asked = times.sample().then(Instant::now);
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -111,20 +135,20 @@ impl Node {
         }
     }
 
-    fn lock_served(&self) -> MutexGuard<'_, Served> {
+    pub(super) fn lock_served(&self) -> MutexGuard<'_, Served> {
         self.served.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn lock_mempool(&self) -> MutexGuard<'_, Mempool> {
+    pub(super) fn lock_mempool(&self) -> MutexGuard<'_, Mempool> {
         self.mempool.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn lock_blocks(&self) -> MutexGuard<'_, Blocks> {
+    pub(super) fn lock_blocks(&self) -> MutexGuard<'_, Blocks> {
         self.blocks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The committee of the road being decided.
-    fn committee(&self) -> Arc<Committee> {
+    pub(super) fn committee(&self) -> Arc<Committee> {
         self.committee
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -133,7 +157,7 @@ impl Node {
 
     /// Wakes what waits on the state, and what waits on this member's lane
     /// only once it moved.
-    fn bump(&self, st: &State) {
+    pub(super) fn bump(&self, st: &State) {
         self.changed.send_modify(|n| *n += 1);
         let own = (st.lanes.next(&self.key), st.unsynced);
         self.own_lane

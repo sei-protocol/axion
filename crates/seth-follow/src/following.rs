@@ -511,7 +511,7 @@ pub(super) async fn follow_peers(
         METRICS.peers.store(0, Relaxed);
         if let Some(road) = skips.note(i, &halt) {
             if METRICS.unserved_road.swap(road, Relaxed) != road {
-                error!(target: "seth_follow", road, "no validator serves the next road any more");
+                error!(target: "seth_follow::startup", road, "no validator serves the next road any more");
             }
         }
         match halt {
@@ -519,7 +519,7 @@ pub(super) async fn follow_peers(
             Halt::Upgrade { plan, block } => return Err(halt_for_upgrade(data, &plan, block)),
             Halt::Peer(e) | Halt::Unreachable(e) => {
                 METRICS.peer_switches.fetch_add(1, Relaxed);
-                warn!(target: "seth_follow", peer = %peer.address, error = %e, "trying the next validator");
+                warn!(target: "seth_follow::startup", peer = %peer.address, error = %e, "trying the next validator");
             }
         }
         tokio::time::sleep(RECONNECT).await;

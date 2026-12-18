@@ -33,10 +33,10 @@ SEED --account-shards 40` and the usual network options. With a seed,
 `--accounts` means accounts per shard: 40,000 for transfers or 10,000 for CLOB.
 Both halves are prefunded; only the odd-index senders of the shared,
 non-disjoint pool need bindings. The seed and shard count must match the
-profile and shard flags. Before starting, each live adapter checks its first
-sender's ML-DSA-65 binding and key hash at the owner validator. Deploy
-sei-load's CLOBv1 through the classical setup path and pass its address in
-the CLOB profile.
+profile and shard flags. Before starting, each live adapter checks the first
+and last senders' ML-DSA-65 bindings and key hashes at their owner validators.
+Deploy sei-load's CLOBv1 through the classical setup path and pass its
+address in the CLOB profile.
 
 The 40 × 40,000-account ML-DSA-65 genesis still needs about 7.08 GB of disk
 space. Regenerating it in place needs room for both the current file and its

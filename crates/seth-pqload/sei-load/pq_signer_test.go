@@ -57,40 +57,51 @@ func TestPQSignerChainIDMatchesGeth(t *testing.T) {
 }
 
 type pqBindingRPC struct {
-	binding map[string]any
+	bindings map[common.Address]map[string]any
 }
 
 func (p *pqBindingRPC) GetPQBinding(address common.Address, block string) (map[string]any, error) {
-	if address != common.HexToAddress("0x366Aa042911440686A87BA1aE5DD07c60Ef1bc92") || block != "latest" {
+	binding, ok := p.bindings[address]
+	if !ok || block != "latest" {
 		return nil, fmt.Errorf("unexpected binding query: %s at %s", address, block)
 	}
-	return p.binding, nil
+	return binding, nil
 }
 
 func TestPQConfigChecksGenesisBinding(t *testing.T) {
-	accounts, err := types.DeriveAccounts("parity-test", 1, 2, true)
+	accounts, err := types.DeriveAccounts("parity-test", 1, 4, true)
 	require.NoError(t, err)
 	key, err := new(pqSigner).key(accounts[1])
 	require.NoError(t, err)
 	hash := crypto.Keccak256Hash(key.PublicKey().Bytes())
+	lastKey, err := new(pqSigner).key(accounts[3])
+	require.NoError(t, err)
+	lastHash := crypto.Keccak256Hash(lastKey.PublicKey().Bytes())
 	for _, tc := range []struct {
 		name string
+		count int
 		binding map[string]any
+		lastBinding map[string]any
 		want string
 	}{
-		{"matching", map[string]any{"algId": "0x8", "pkHash": hash}, ""},
-		{"missing", nil, "has no ML-DSA-65 binding"},
-		{"algorithm", map[string]any{"algId": "0x9", "pkHash": hash}, "has no ML-DSA-65 binding"},
-		{"key", map[string]any{"algId": "0x8", "pkHash": common.Hash{}}, "PQ key hash does not match"},
+		{"matching", 2, map[string]any{"algId": "0x8", "pkHash": hash}, nil, ""},
+		{"missing", 2, nil, nil, "has no ML-DSA-65 binding"},
+		{"algorithm", 2, map[string]any{"algId": "0x9", "pkHash": hash}, nil, "has no ML-DSA-65 binding"},
+		{"key", 2, map[string]any{"algId": "0x8", "pkHash": common.Hash{}}, nil, "PQ key hash does not match"},
+		{"matching endpoints", 4, map[string]any{"algId": "0x8", "pkHash": hash}, map[string]any{"algId": "0x8", "pkHash": lastHash}, ""},
+		{"oversized pool", 4, map[string]any{"algId": "0x8", "pkHash": hash}, nil, fmt.Sprintf("sender 3 (%s) has no ML-DSA-65 binding", accounts[3].Address)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := rpc.NewServer()
 			defer server.Stop()
-			require.NoError(t, server.RegisterName("sei", &pqBindingRPC{tc.binding}))
+			require.NoError(t, server.RegisterName("sei", &pqBindingRPC{map[common.Address]map[string]any{
+				accounts[1].Address: tc.binding,
+				accounts[3].Address: tc.lastBinding,
+			}}))
 			endpoint := httptest.NewServer(server)
 			defer endpoint.Close()
 			cfg := &config.LoadConfig{
-				Accounts: &config.AccountConfig{Seed: "parity-test", Accounts: 2},
+				Accounts: &config.AccountConfig{Seed: "parity-test", Accounts: tc.count},
 				Settings: &config.Settings{AccountShard: 1},
 				Scenarios: []config.Scenario{{Name: "EVMTransfer"}},
 				ShardRouting: &config.ShardRouting{Validators: []config.ShardValidator{{

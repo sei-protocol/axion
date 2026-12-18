@@ -62,6 +62,40 @@ func (tx *LoadTx) Hash() common.Hash {
 
 // JSONRPCRequest represents""")
 replace("stats/outcome_tracker.go", "hash := tx.EthTx.Hash()", "hash := tx.Hash()")
+replace("types/account.go", """	var index [16]byte
+	binary.BigEndian.PutUint64(index[:8], uint64(shard))
+	result := make([]Account, n)
+	for i := range result {
+		binary.BigEndian.PutUint64(index[8:], uint64(i))
+		key, err := crypto.ToECDSA(crypto.Keccak256([]byte("seiload/accounts/"), []byte(seed), index[:]))
+		if err != nil {
+			return nil, fmt.Errorf("derive account %d of shard %d: %w", i, shard, err)
+		}
+		result[i] = AccountFromKey(key, tracked)
+	}
+	return result, nil
+}""", """	result := make([]Account, n)
+	for i := range result {
+		account, err := DeriveAccount(seed, shard, i, tracked)
+		if err != nil {
+			return nil, err
+		}
+		result[i] = account
+	}
+	return result, nil
+}
+
+// DeriveAccount derives a single seeded account without allocating the pool.
+func DeriveAccount(seed string, shard, i int, tracked bool) (Account, error) {
+	var index [16]byte
+	binary.BigEndian.PutUint64(index[:8], uint64(shard))
+	binary.BigEndian.PutUint64(index[8:], uint64(i))
+	key, err := crypto.ToECDSA(crypto.Keccak256([]byte("seiload/accounts/"), []byte(seed), index[:]))
+	if err != nil {
+		return Account{}, fmt.Errorf("derive account %d of shard %d: %w", i, shard, err)
+	}
+	return AccountFromKey(key, tracked), nil
+}""")
 replace("main.go", "func main() {", """func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--seth-pqload-adapter-version" {
 		fmt.Println("seth-pqload-mldsa65-v1")

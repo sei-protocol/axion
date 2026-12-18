@@ -57,26 +57,31 @@ func CheckPQConfig(ctx context.Context, cfg *config.LoadConfig) error {
 	if cfg.Settings.DryRun {
 		return nil
 	}
-	return checkPQBinding(ctx, cfg)
-}
-
-func checkPQBinding(ctx context.Context, cfg *config.LoadConfig) error {
-	shard := cfg.Settings.AccountShard
-	accounts, err := types.DeriveAccounts(cfg.Accounts.Seed, shard, 2, true)
-	if err != nil {
-		return err
-	}
-	sender := accounts[1]
-	key, err := new(pqSigner).key(sender)
-	if err != nil {
-		return err
-	}
 	committee, err := config.NewCommittee(cfg.ShardRouting)
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	if err := checkPQBinding(ctx, cfg, committee, 1); err != nil {
+		return err
+	}
+	if last := pool.Accounts - 1; last > 1 {
+		return checkPQBinding(ctx, cfg, committee, last)
+	}
+	return nil
+}
+
+func checkPQBinding(ctx context.Context, cfg *config.LoadConfig, committee *config.Committee, index int) error {
+	shard := cfg.Settings.AccountShard
+	sender, err := types.DeriveAccount(cfg.Accounts.Seed, shard, index, true)
+	if err != nil {
+		return err
+	}
+	key, err := new(pqSigner).key(sender)
+	if err != nil {
+		return err
+	}
 	client, err := rpc.DialContext(ctx, committee.OwnerEndpoint(sender.Address))
 	if err != nil {
 		return fmt.Errorf("dial PQ binding endpoint for shard %d: %w", shard, err)
@@ -90,10 +95,10 @@ func checkPQBinding(ctx context.Context, cfg *config.LoadConfig) error {
 		return fmt.Errorf("read PQ binding for shard %d sender %s: %w", shard, sender.Address, err)
 	}
 	if binding == nil || binding.Algorithm != mldsa65ID {
-		return fmt.Errorf("shard %d sender %s has no ML-DSA-65 binding", shard, sender.Address)
+		return fmt.Errorf("shard %d sender %d (%s) has no ML-DSA-65 binding", shard, index, sender.Address)
 	}
 	if binding.KeyHash != crypto.Keccak256Hash(key.PublicKey().Bytes()) {
-		return fmt.Errorf("shard %d sender %s PQ key hash does not match", shard, sender.Address)
+		return fmt.Errorf("shard %d sender %d (%s) PQ key hash does not match", shard, index, sender.Address)
 	}
 	return nil
 }

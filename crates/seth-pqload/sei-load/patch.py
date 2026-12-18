@@ -68,7 +68,7 @@ replace("main.go", "func main() {", """func main() {
 		return
 	}""")
 replace("main.go", "if err := logRunPlan(cfg); err != nil {", """if os.Getenv("SETH_PQLOAD_MLDSA65") == "1" {
-		if err := sender.CheckPQConfig(cfg); err != nil {
+		if err := sender.CheckPQConfig(ctx, cfg); err != nil {
 			return err
 		}
 	}

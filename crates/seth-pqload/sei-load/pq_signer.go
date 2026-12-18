@@ -1,16 +1,20 @@
 package sender
 
 import (
+	"context"
 	"crypto/mldsa"
 	"fmt"
 	"math"
 	"math/big"
 	"strings"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/sei-protocol/sei-load/config"
 	"github.com/sei-protocol/sei-load/types"
 )
@@ -28,7 +32,7 @@ const (
 type pqSigner struct{}
 
 // CheckPQConfig restricts runs to the sender layout the PQ genesis provisions.
-func CheckPQConfig(cfg *config.LoadConfig) error {
+func CheckPQConfig(ctx context.Context, cfg *config.LoadConfig) error {
 	pool := cfg.Accounts
 	if cfg.Funding != nil || cfg.Settings.Prewarm || pool == nil || pool.Seed == "" ||
 		pool.Accounts <= 0 || pool.Accounts%2 != 0 || pool.Disjoint || pool.NewAccountRate != 0 {
@@ -49,6 +53,47 @@ func CheckPQConfig(cfg *config.LoadConfig) error {
 		}
 	default:
 		return fmt.Errorf("unsupported PQ load scenario %q", scenario.Name)
+	}
+	if cfg.Settings.DryRun {
+		return nil
+	}
+	return checkPQBinding(ctx, cfg)
+}
+
+func checkPQBinding(ctx context.Context, cfg *config.LoadConfig) error {
+	shard := cfg.Settings.AccountShard
+	accounts, err := types.DeriveAccounts(cfg.Accounts.Seed, shard, 2, true)
+	if err != nil {
+		return err
+	}
+	sender := accounts[1]
+	key, err := new(pqSigner).key(sender)
+	if err != nil {
+		return err
+	}
+	committee, err := config.NewCommittee(cfg.ShardRouting)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	client, err := rpc.DialContext(ctx, committee.OwnerEndpoint(sender.Address))
+	if err != nil {
+		return fmt.Errorf("dial PQ binding endpoint for shard %d: %w", shard, err)
+	}
+	defer client.Close()
+	var binding *struct {
+		Algorithm hexutil.Uint64 `json:"algId"`
+		KeyHash   common.Hash    `json:"pkHash"`
+	}
+	if err := client.CallContext(ctx, &binding, "sei_getPQBinding", sender.Address, "latest"); err != nil {
+		return fmt.Errorf("read PQ binding for shard %d sender %s: %w", shard, sender.Address, err)
+	}
+	if binding == nil || binding.Algorithm != mldsa65ID {
+		return fmt.Errorf("shard %d sender %s has no ML-DSA-65 binding", shard, sender.Address)
+	}
+	if binding.KeyHash != crypto.Keccak256Hash(key.PublicKey().Bytes()) {
+		return fmt.Errorf("shard %d sender %s PQ key hash does not match", shard, sender.Address)
 	}
 	return nil
 }

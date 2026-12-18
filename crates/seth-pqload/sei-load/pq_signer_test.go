@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/mldsa"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -54,10 +56,61 @@ func TestPQSignerChainIDMatchesGeth(t *testing.T) {
 	}
 }
 
+type pqBindingRPC struct {
+	binding map[string]any
+}
+
+func (p *pqBindingRPC) GetPQBinding(address common.Address, block string) (map[string]any, error) {
+	if address != common.HexToAddress("0x366Aa042911440686A87BA1aE5DD07c60Ef1bc92") || block != "latest" {
+		return nil, fmt.Errorf("unexpected binding query: %s at %s", address, block)
+	}
+	return p.binding, nil
+}
+
+func TestPQConfigChecksGenesisBinding(t *testing.T) {
+	accounts, err := types.DeriveAccounts("parity-test", 1, 2, true)
+	require.NoError(t, err)
+	key, err := new(pqSigner).key(accounts[1])
+	require.NoError(t, err)
+	hash := crypto.Keccak256Hash(key.PublicKey().Bytes())
+	for _, tc := range []struct {
+		name string
+		binding map[string]any
+		want string
+	}{
+		{"matching", map[string]any{"algId": "0x8", "pkHash": hash}, ""},
+		{"missing", nil, "has no ML-DSA-65 binding"},
+		{"algorithm", map[string]any{"algId": "0x9", "pkHash": hash}, "has no ML-DSA-65 binding"},
+		{"key", map[string]any{"algId": "0x8", "pkHash": common.Hash{}}, "PQ key hash does not match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := rpc.NewServer()
+			defer server.Stop()
+			require.NoError(t, server.RegisterName("sei", &pqBindingRPC{tc.binding}))
+			endpoint := httptest.NewServer(server)
+			defer endpoint.Close()
+			cfg := &config.LoadConfig{
+				Accounts: &config.AccountConfig{Seed: "parity-test", Accounts: 2},
+				Settings: &config.Settings{AccountShard: 1},
+				Scenarios: []config.Scenario{{Name: "EVMTransfer"}},
+				ShardRouting: &config.ShardRouting{Validators: []config.ShardValidator{{
+					ConsensusPubKey: strings.Repeat("01", 32), Power: 1, Endpoint: endpoint.URL,
+				}}},
+			}
+			err := CheckPQConfig(t.Context(), cfg)
+			if tc.want == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.want)
+			}
+		})
+	}
+}
+
 type pqTestRPC struct {
 	wire  chan common.Hash
 	heads chan *ethtypes.Header
-	hash  atomic.Pointer[common.Hash]
+	hashes atomic.Pointer[[]common.Hash]
 }
 
 func (p *pqTestRPC) SendRawTransaction(raw hexutil.Bytes) (common.Hash, error) {
@@ -73,7 +126,11 @@ func (p *pqTestRPC) GetBlockReceipts(block string) []map[string]any {
 	if block != "0x2" {
 		return []map[string]any{}
 	}
-	return []map[string]any{{"transactionHash": p.hash.Load(), "status": "0x1"}}
+	var receipts []map[string]any
+	for _, hash := range *p.hashes.Load() {
+		receipts = append(receipts, map[string]any{"transactionHash": hash, "status": "0x1"})
+	}
+	return receipts
 }
 
 func (p *pqTestRPC) NewHeads(ctx context.Context) (*rpc.Subscription, error) {
@@ -100,11 +157,13 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		size int
-	}{{"single", 1}, {"batched", 2}} {
+		sends int
+	}{{"single", 1, 1}, {"batched", 2, 24}} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			api := &pqTestRPC{wire: make(chan common.Hash, 1), heads: make(chan *ethtypes.Header, 2)}
+			api := &pqTestRPC{wire: make(chan common.Hash, tc.sends), heads: make(chan *ethtypes.Header, 2)}
+			var requests, fullBatches atomic.Int64
 			server := rpc.NewServer()
 			defer server.Stop()
 			require.NoError(t, server.RegisterName("eth", api))
@@ -119,10 +178,25 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 					http.Error(w, err.Error(), http.StatusBadRequest)
 					return
 				}
-				if bytes.Contains(body, []byte(`"eth_sendRawTransaction"`)) &&
-					bytes.HasPrefix(bytes.TrimSpace(body), []byte("[")) != (tc.size > 1) {
-					http.Error(w, "unexpected JSON-RPC submission mode", http.StatusBadRequest)
-					return
+				if bytes.Contains(body, []byte(`"eth_sendRawTransaction"`)) {
+					if bytes.HasPrefix(bytes.TrimSpace(body), []byte("[")) != (tc.size > 1) {
+						http.Error(w, "unexpected JSON-RPC submission mode", http.StatusBadRequest)
+						return
+					}
+					if tc.size > 1 {
+						var calls []json.RawMessage
+						if err := json.Unmarshal(body, &calls); err != nil {
+							http.Error(w, err.Error(), http.StatusBadRequest)
+							return
+						}
+						if len(calls) == tc.size {
+							fullBatches.Add(1)
+						}
+						// Hold initial requests so more signed sends can queue behind them.
+						if requests.Add(1) <= 4 {
+							time.Sleep(50 * time.Millisecond)
+						}
+					}
 				}
 				r.Body = io.NopCloser(bytes.NewReader(body))
 				server.ServeHTTP(w, r)
@@ -130,9 +204,10 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 			defer endpoint.Close()
 			settings := config.DefaultSettings()
 			settings.SendBatchSize = tc.size
+			settings.MaxInFlight = 8
 			cfg := &config.LoadConfig{ChainID: 713799, SeiChainID: "test-chain", Endpoints: []string{endpoint.URL}, Settings: &settings}
 			collector := stats.NewCollector()
-			tracker := stats.NewOutcomeTracker(cfg.SeiChainID, time.Minute, 8, 1, collector)
+			tracker := stats.NewOutcomeTracker(cfg.SeiChainID, time.Minute, tc.sends, 1, collector)
 			sender := NewShardedSender(cfg, rate.NewLimiter(rate.Inf, 1), collector, tracker)
 			run := make(chan error, 2)
 			go func() { run <- tracker.Run(ctx, endpoint.URL) }()
@@ -143,21 +218,33 @@ func TestPQSenderTracksWireHash(t *testing.T) {
 					require.ErrorIs(t, <-run, context.Canceled)
 				}
 			}()
-			tx := unsignedLoadTx(types.NewAccount(true), 0)
-			tx.Scenario.Operation = "transfer"
-			require.NoError(t, sender.Send(ctx, tx))
-			require.NoError(t, sender.Flush(ctx))
-			select {
-			case hash := <-api.wire:
-				api.hash.Store(&hash)
-			case <-ctx.Done():
-				t.Fatal("no PQ envelope reached RPC")
+			for range tc.sends {
+				tx := unsignedLoadTx(types.NewAccount(true), 0)
+				tx.Scenario.Operation = "transfer"
+				require.NoError(t, sender.Send(ctx, tx))
 			}
-			require.Eventually(t, func() bool { return tracker.Summary().InflightAtShutdown == 1 }, time.Second, time.Millisecond)
+			require.NoError(t, sender.Flush(ctx))
+			if tc.size > 1 {
+				require.Positive(t, fullBatches.Load(), "no two PQ envelopes shared a batch")
+			}
+			hashes := make([]common.Hash, 0, tc.sends)
+			seen := make(map[common.Hash]bool)
+			for range tc.sends {
+				select {
+				case hash := <-api.wire:
+					require.False(t, seen[hash], "duplicate PQ envelope")
+					seen[hash] = true
+					hashes = append(hashes, hash)
+				case <-ctx.Done():
+					t.Fatal("missing PQ envelope on RPC")
+				}
+			}
+			api.hashes.Store(&hashes)
+			require.Eventually(t, func() bool { return tracker.Summary().InflightAtShutdown == uint64(tc.sends) }, time.Second, time.Millisecond)
 			for _, n := range []int64{1, 2} {
 				api.heads <- &ethtypes.Header{Number: big.NewInt(n), Difficulty: big.NewInt(0)}
 			}
-			require.Eventually(t, func() bool { return tracker.Summary().Included == 1 }, time.Second, time.Millisecond)
+			require.Eventually(t, func() bool { return tracker.Summary().Included == uint64(tc.sends) }, time.Second, time.Millisecond)
 		})
 	}
 }

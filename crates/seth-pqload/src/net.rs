@@ -159,6 +159,31 @@ fn write_autobahn(
 ) -> io::Result<()> {
     let tmp = dir.join("autobahn.json.tmp");
     let mut out = BufWriter::new(fs::File::create(&tmp)?);
+    let written = write_autobahn_contents(
+        &mut out,
+        header,
+        total_accounts,
+        accounts,
+        account_seed,
+        auth,
+    )
+    .and_then(|()| out.flush());
+    drop(out);
+    let result = written.and_then(|()| fs::rename(&tmp, dir.join("autobahn.json")));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn write_autobahn_contents(
+    mut out: impl io::Write,
+    header: &serde_json::Value,
+    total_accounts: u64,
+    accounts: u64,
+    account_seed: Option<&str>,
+    auth: Auth,
+) -> io::Result<()> {
     let header = header.to_string();
     write!(out, "{},\"evm_alloc\":{{", &header[..header.len() - 1])?;
     if auth != Auth::Classical {
@@ -230,9 +255,7 @@ fn write_autobahn(
         )?;
         separator = ",";
     }
-    write!(out, "}}}}")?;
-    out.flush()?;
-    fs::rename(tmp, dir.join("autobahn.json"))
+    write!(out, "}}}}")
 }
 
 /// What checking one transaction's signature costs one idle core, in
@@ -296,6 +319,24 @@ fn rfc3339(secs: u64) -> String {
 mod tests {
     use super::*;
     use std::convert::Infallible;
+
+    #[test]
+    fn failed_genesis_rename_removes_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("autobahn.json");
+        fs::create_dir(&destination).unwrap();
+        assert!(write_autobahn(
+            dir.path(),
+            &json!({ "evm_chain_id": CHAIN_ID }),
+            1,
+            1,
+            None,
+            Auth::Classical
+        )
+        .is_err());
+        assert!(destination.is_dir());
+        assert!(!dir.path().join("autobahn.json.tmp").exists());
+    }
 
     #[test]
     fn seeded_genesis_funds_each_shard_and_binds_only_senders() {

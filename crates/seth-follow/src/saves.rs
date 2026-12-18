@@ -262,7 +262,7 @@ pub(super) async fn save_for_stop(
 ) -> std::result::Result<(), String> {
     let saved = match head {
         true => save_head(rpc, Some(deadline)).await,
-        false => finish_saving(rpc).await,
+        false => finish_saving(rpc, Some(deadline)).await,
     };
     let recorder = rpc.chain().recorder.clone();
     let recorded = recorder.map_or(Ok(true), |r| r.wait_recorded_until(deadline));
@@ -352,17 +352,24 @@ pub(super) async fn save_and_halt(rpc: &Rpc<Chain>, halt: Halt) -> Halt {
 
 /// Returns `halted` once a running save is done.
 pub(super) async fn after_saving<T>(rpc: &Rpc<Chain>, halted: T) -> T {
-    if let Err(saving) = finish_saving(rpc).await {
+    if let Err(saving) = finish_saving(rpc, None).await {
         error!(target: "seth_follow", error = ?saving, "saving");
     }
     halted
 }
 
-/// Waits for the running save and any queued behind it, then moves the
-/// state onto the rows they wrote.
-async fn finish_saving(rpc: &Rpc<Chain>) -> std::result::Result<(), Halt> {
+/// Moves the state onto the rows written by the running and queued saves,
+/// leaving any save still writing at `deadline` for the exit to cut short.
+async fn finish_saving(
+    rpc: &Rpc<Chain>,
+    deadline: Option<Instant>,
+) -> std::result::Result<(), Halt> {
     while rpc.chain().saves.running.is_some() {
-        save_done(rpc, None).await;
+        if !save_done(rpc, deadline).await {
+            let road = rpc.chain().next - 1;
+            warn!(target: "seth_follow", road, "stopping before the running save finished");
+            break;
+        }
         rpc.chain_mut().finish_save(true)?;
     }
     Ok(())

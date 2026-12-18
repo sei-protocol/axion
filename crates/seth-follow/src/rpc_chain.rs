@@ -228,7 +228,11 @@ impl Chain {
     /// As [`Chain::history`], read once the chain is let go.
     fn history_later(&self, named: Named) -> Option<Lookup<'_>> {
         let (stored, earliest) = (self.stored()?, seth_rpc::Chain::earliest(self));
-        let read = move || Ok(stored.road(named, earliest).map(|road| (road, ())));
+        let read = move || {
+            stored
+                .read_road(named, earliest)
+                .map(|road| road.map(|r| (r, ())))
+        };
         Some(Lookup::Stored(Box::new(read)))
     }
 

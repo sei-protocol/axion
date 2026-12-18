@@ -175,6 +175,36 @@ async fn leaves_late_saves_and_records_to_the_exit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_error_stop_leaves_a_late_save_to_the_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (release, held) = std::sync::mpsc::channel();
+    let recorder = Arc::new(Recorder::spawn(Arc::new(Held(Mutex::new(held))), true));
+    let mut chain = chain();
+    chain.store = Some(Arc::new(
+        RedbStore::open(dir.path(), Retention::ALL).unwrap(),
+    ));
+    recorder.push(Arc::new(road(chain.next - 1)), 0).unwrap();
+    chain.recorder = Some(recorder);
+    chain.start_save();
+    let saved = chain.saves.saved;
+    let rpc = Rpc::new(chain);
+
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(5),
+        save_for_stop(&rpc, false, Instant::now() + Duration::from_millis(50)),
+    )
+    .await;
+    let still_writing = rpc.chain().saves.writing();
+    drop(release);
+    stopped
+        .expect("error stop waited for the running save")
+        .unwrap();
+    assert!(still_writing);
+    assert_eq!(rpc.chain().saves.saved, saved);
+    rpc.chain_mut().finish_save(true).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn serves_readers_while_a_stop_waits_for_a_save() {
     let dir = env::temp_dir().join(format!("seth-follow-wait-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

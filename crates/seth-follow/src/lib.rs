@@ -3509,6 +3509,28 @@ mod tests {
     fn a_follower_publishes_future_committees_at_the_closing_road() {
         let mut chain = chain();
         let closing = DEFAULT_EPOCH_LENGTH;
+        let params = EpochParams {
+            first_road: 1,
+            params: ConsensusParams::default(),
+            weights: vec![([1; 32], 1)],
+        };
+        chain.network.epochs = Some(Arc::new(params.clone()));
+        let row = params
+            .after(None, closing, || Ok(vec![([2; 32], 2)]))
+            .unwrap()
+            .unwrap()
+            .encode();
+        chain
+            .state
+            .apply_store(
+                seth_giga::epochs::EPOCH_STORE,
+                1,
+                &[flat::Write {
+                    key: seth_giga::epochs::EPOCH_KEY.to_vec(),
+                    value: Some(row),
+                }],
+            )
+            .unwrap();
         let published = |chain: &Chain| chain.epochs.snapshot_epochs().last().unwrap().index;
 
         chain.head = Some(Arc::new(road(closing - 1)));
@@ -3518,6 +3540,14 @@ mod tests {
         chain.head = Some(Arc::new(road(closing)));
         chain.hand_off().unwrap();
         assert_eq!(published(&chain), 2);
+        assert_eq!(
+            chain.epochs.snapshot_epochs().last().unwrap().members,
+            vec![seth_giga::epochs::Member {
+                key: [2; 32],
+                joined: 2,
+                weight: 2,
+            }]
+        );
     }
 
     pub(super) fn computed(road: u64) -> Computed {

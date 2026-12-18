@@ -92,6 +92,9 @@ func (s *pqSigner) sign(tx *ethtypes.Transaction, chainID *big.Int, account type
 	if tx.Type() != ethtypes.DynamicFeeTxType {
 		return nil, fmt.Errorf("PQ adapter expects an EIP-1559 transaction, got type %d", tx.Type())
 	}
+	if id := tx.ChainId(); id.Sign() != 0 && id.Cmp(chainID) != 0 {
+		return nil, fmt.Errorf("%w: have %d want %d", ethtypes.ErrInvalidChainId, id, chainID)
+	}
 	key, err := s.key(account)
 	if err != nil {
 		return nil, err

@@ -31,6 +31,29 @@ import (
 	"golang.org/x/time/rate"
 )
 
+func TestPQSignerChainIDMatchesGeth(t *testing.T) {
+	chainID := big.NewInt(713799)
+	account := types.NewAccount(true)
+	for _, id := range []int64{0, 713799, 713800} {
+		t.Run(fmt.Sprint(id), func(t *testing.T) {
+			tx := ethtypes.NewTx(&ethtypes.DynamicFeeTx{ChainID: big.NewInt(id)})
+			classical, err := ethtypes.SignTx(tx, ethtypes.LatestSignerForChainID(chainID), account.PrivKey)
+			raw, pqErr := new(pqSigner).sign(tx, chainID, account)
+			if id == 713800 {
+				require.ErrorIs(t, err, ethtypes.ErrInvalidChainId)
+				require.ErrorIs(t, pqErr, ethtypes.ErrInvalidChainId)
+				require.Empty(t, raw)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, pqErr)
+			var body pqBody
+			require.NoError(t, rlp.DecodeBytes(raw[1:], &body))
+			require.Zero(t, classical.ChainId().Cmp(body.ChainID))
+		})
+	}
+}
+
 type pqTestRPC struct {
 	wire  chan common.Hash
 	heads chan *ethtypes.Header
